@@ -75,6 +75,7 @@ mod metal_actions;
 mod uncalled_definers;
 mod job_class_lookup;
 mod schema_conditions;
+mod sorbet_generic_application;
 mod settled_conditionals;
 mod dry_monads;
 mod dry_validation;

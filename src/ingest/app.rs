@@ -4768,6 +4768,7 @@ end
     app.included_hoist_conflicts = super::library_class::included_hoist_conflicts(&app.library_classes);
     // Here, once later passes stop giving modules methods: a concern's `to_param` before analysis types it on the model.
     splice_concern_to_param_into_includers(&mut app);
+    super::sorbet_generic_application::rewrite(&mut app);
     super::job_class_lookup::rewrite(&mut app);
     super::recurring_task_api::expand(&mut app, vfs, dir);
     super::uncalled_definers::mark(&mut app);
