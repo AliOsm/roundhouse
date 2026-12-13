@@ -919,6 +919,54 @@ pub(crate) fn file_spellings(owner: &ClassId, method: &Symbol, mut spellings: Sp
     });
 }
 
+/// Runs `run` with spellings filed: for an enclosing [`collect_spellings`]
+/// if there is one, otherwise for a collector of its own that drops them.
+pub(crate) fn filing_spellings<T>(run: impl FnOnce() -> T) -> T {
+    if FILED.with(|f| f.borrow().is_some()) { run() } else { collect_spellings(run).0 }
+}
+
+/// Whether a class is written two ways in `spellings` (its entry is empty).
+pub(crate) fn ambiguous(spellings: &Spellings) -> bool {
+    spellings.values().any(|(written, _)| written.is_empty())
+}
+
+/// Whether `spellings` write each class as `owner#method`'s filed ones
+/// do (see [`filing_spellings`] and [`spelled_alike`]).
+pub(crate) fn spelled_as_filed(owner: &ClassId, method: &Symbol, spellings: &Spellings, same_scope: bool) -> bool {
+    FILED.with(|f| {
+        f.borrow().as_ref().is_none_or(|filed| {
+            let earlier = filed.get(owner).and_then(|methods| methods.get(method)).cloned().unwrap_or_default();
+            spelled_alike(&earlier, spellings, same_scope)
+        })
+    })
+}
+
+/// Whether two signatures write each class alike. A relative name
+/// resolves through the lexical scopes around its definition, so it
+/// agrees only when those are the same (`same_scope`): `class A::B; class
+/// C` and `module A; class B::C` open one class, but a `Token` in one may
+/// be `A::B::Token` and in the other `A::Token`. An absolute name
+/// (`::Token`) reads the same from anywhere. Not when either writes a
+/// class two ways.
+pub(crate) fn spelled_alike(a: &Spellings, b: &Spellings, same_scope: bool) -> bool {
+    !ambiguous(a) && !ambiguous(b) && a.len() == b.len()
+        && a.iter().all(|(resolved, (written, _))| {
+            b.get(resolved).is_some_and(|(other, _)| other == written && (same_scope || written.starts_with("::")))
+        })
+}
+
+/// Notes that a signature named a type through an alias, which keeps no
+/// record of how its classes are written: the signature's spellings then
+/// count as [`ambiguous`]. Filed under no class, so no class's own
+/// spelling changes.
+pub(crate) fn note_alias() {
+    READ.with(|r| {
+        if let Some(read) = r.borrow_mut().as_mut() {
+            read.insert(String::new(), (String::new(), false));
+        }
+    });
+}
+
 /// `run`'s value and the spellings of the signatures it read.
 pub fn collect_spellings<T>(run: impl FnOnce() -> T) -> (T, MethodSpellings) {
     let outer = FILED.with(|f| f.replace(Some(MethodSpellings::default())));
@@ -1032,6 +1080,7 @@ fn ty_from_node(node: &Node<'_>, ctx: TyCtx<'_>) -> Result<Ty, String> {
         // declared stays an unread signature, as it always was.
         Node::AliasType(alias) => {
             let written = declared_name(&alias.name());
+            note_alias();
             ctx.aliases
                 .get(&written)
                 .cloned()
