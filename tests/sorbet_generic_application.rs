@@ -245,7 +245,7 @@ fn a_rooted_path_matches_only_the_exact_class() {
         .library_classes
         .iter()
         .find(|lc| lc.name.0.as_str() == "A::Use")
-        .and_then(|lc| lc.methods.iter().find(|m| m.name.as_str() == "bare"))
+        .and_then(|lc| lc.methods().find(|m| m.name.as_str() == "bare"))
         .expect("A::Use#bare");
     assert!(
         matches!(&*bare.body.node, roundhouse::expr::ExprNode::Send { method, .. } if method.as_str() == "[]"),
@@ -360,7 +360,7 @@ fn method_def<'a>(app: &'a roundhouse::App, class: &str, method: &str) -> &'a ro
     app.library_classes
         .iter()
         .filter(|lc| lc.name.0.as_str() == class)
-        .flat_map(|lc| lc.methods.iter())
+        .flat_map(|lc| lc.methods())
         .find(|m| m.name.as_str() == method)
         .unwrap_or_else(|| panic!("{class}#{method}"))
 }
@@ -401,4 +401,23 @@ fn a_superclass_two_scopes_could_answer_still_shadows() {
     // `class_parents` drops the `::`, so `A` and the top level could both answer `Base`; Ruby reads
     // `::Base::Holder` through `A::Child`'s ancestors before the top-level generic `Holder`.
     assert!(is_index_send(&method_def(&app, "A::Child", "run").body));
+}
+
+#[test]
+fn a_generic_class_nested_in_a_superclass_is_found_through_the_ancestors() {
+    let files = [
+        (
+            "app/services/base.rb",
+            "class Base\n  class Box\n    extend T::Generic\n    Elem = type_member\n  end\n\n  module Outcome\n    class Holder\n      extend T::Generic\n      Elem = type_member\n    end\n  end\nend\n",
+        ),
+        ("app/services/mid.rb", "class Mid < Base\nend\n"),
+        ("app/services/pkg/use.rb", "class Pkg::Use < Mid\n  def run\n    Box[Integer].new\n  end\n\n  def nested\n    Outcome::Holder[Integer].new\n  end\nend\n"),
+        ("app/services/pkg.rb", "module Pkg\nend\n"),
+    ];
+    // Ruby reads `Box` and `Outcome` through `Pkg::Use`'s ancestors `Mid` and `Base`, before the top level.
+    let out = emitted(&files, "pkg/use.rb");
+    assert!(out.contains("Box.new"), "{out}");
+    assert!(out.contains("Outcome::Holder.new"), "{out}");
+    assert!(!out.contains("Box["), "{out}");
+    assert!(!out.contains("Holder["), "{out}");
 }
