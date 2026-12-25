@@ -400,6 +400,19 @@ module ActionView
       value.is_a?(Proc) ? value.call.to_s : value.to_s
     end
 
+    def self.render_yield_into(io, value)
+      if value.is_a?(Proc)
+        if value.arity == 0
+          io << value.call.to_s
+        else
+          value.call(io)
+        end
+      elsif !value.nil?
+        io << value.to_s
+      end
+      nil
+    end
+
     # Rails' `tag_options` for a single dynamic attribute: expand nested Hash
     # values (`data: { fact: "save" }`, `aria: { label: "x" }`, `class: { a: true }`)
     # through `render_attrs`, honor boolean attributes (`disabled: true/false`),
@@ -1289,4 +1302,38 @@ module I18n
   def self.l(object, format: :default, locale: nil)
     ActionView::ViewHelpers.localize(object, format: format, locale: locale)
   end unless respond_to?(:l)
+end
+
+if defined?(ActionView::Base)
+  module ActionView
+    class Base
+      @_rh_form_with_observed = false
+
+      def self._form_with_entry
+        new.form_with if @_rh_form_with_observed
+      end
+
+      class << self
+        def method_added(name)
+          @_rh_form_with_observed = true if name == :form_with
+          super
+        end
+
+        def singleton_method_added(name)
+          @_rh_form_with_observed = true if name == :new || name == :allocate
+          super
+        end
+
+        def include(*mods)
+          @_rh_form_with_observed = true if mods.any? { |m| m.method_defined?(:form_with) || m.private_method_defined?(:form_with) }
+          super
+        end
+
+        def prepend(*mods)
+          @_rh_form_with_observed = true if mods.any? { |m| m.method_defined?(:form_with) || m.private_method_defined?(:form_with) }
+          super
+        end
+      end
+    end
+  end
 end

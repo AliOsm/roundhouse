@@ -97,7 +97,7 @@ module Db
   # cap covers the lobsters sequence's per-iteration distinct-SQL
   # working set with room; a prepared stmt is ~KBs, so worst case is a
   # few MB per connection.
-  STMT_CACHE_CAP = 512
+  STMT_CACHE_CAP = 1024
   # Skip caching SQL strings with very large post-FROM tails (e.g., wide transient
   # `IN (...)` lists) or non-SELECT statements past this byte threshold so one-off
   # multi-kilobyte statements do not bloat per-connection C memory. Wide-table
@@ -107,7 +107,7 @@ module Db
   # by `STMT_CACHE_MAX_TOTAL_BYTES` via LRU eviction.
   STMT_CACHE_MAX_SQL_BYTES = 12_288
   STMT_CACHE_MAX_TOTAL_SQL_BYTES = 32_768
-  STMT_CACHE_MAX_TOTAL_BYTES = 8 * 1024 * 1024
+  STMT_CACHE_MAX_TOTAL_BYTES = 32 * 1024 * 1024
   STMT_CACHE_SELECT_RE = /\A\s*SELECT\b/i.freeze
 
   class StmtHandle
@@ -252,6 +252,24 @@ module Db
     # takes the gem's defaults, which are the same flags minus URI.
     flags = SQLite3::Constants::Open::READWRITE | SQLite3::Constants::Open::CREATE
     flags |= SQLite3::Constants::Open::URI if path.start_with?("file:")
+    # Each pooled connection is leased exclusively to one thread at a time via
+    # `with_connection` (`Fiber[:db_owner] == Thread.current`), and the background
+    # checkpointer opens its own dedicated connection. Opening file-backed server
+    # connections with `NOMUTEX` avoids per-step/column/reset SQLite mutex locking
+    # (`pthread_mutex_lock`), while keeping `FULLMUTEX` in test/in-memory modes
+    # where transactional fixture pins (`Fiber[:db_txn_pin]`) may share a handle
+    # across helper threads. Override via `ROUNDHOUSE_SQLITE_NOMUTEX=1|0`.
+    if defined?(SQLite3::Constants::Open::NOMUTEX)
+      nomutex_env = ENV["ROUNDHOUSE_SQLITE_NOMUTEX"]
+      use_nomutex = if nomutex_env && !nomutex_env.empty?
+        v = nomutex_env.strip.downcase
+        v != "0" && v != "false" && v != "off"
+      else
+        !(defined?(Rails) && Rails.respond_to?(:env_name) && Rails.env_name.to_s == "test") &&
+          path != ":memory:" && !path.start_with?("file:")
+      end
+      flags |= SQLite3::Constants::Open::NOMUTEX if use_nomutex
+    end
     db = SQLite3::Database.new(path, flags: flags)
     db.results_as_hash = false
     # PINNED, not inherited. This lane reads `synchronous = NORMAL`
@@ -274,8 +292,8 @@ module Db
     cache_kb = ENV["ROUNDHOUSE_SQLITE_CACHE_SIZE"]
     mmap_bytes = ENV["ROUNDHOUSE_SQLITE_MMAP_SIZE"]
     temp_store = ENV["ROUNDHOUSE_SQLITE_TEMP_STORE"]
-    db.execute("PRAGMA cache_size=#{cache_kb && !cache_kb.empty? ? cache_kb.to_i : -16384}")
-    db.execute("PRAGMA mmap_size=#{mmap_bytes && !mmap_bytes.empty? ? mmap_bytes.to_i : 268435456}")
+    db.execute("PRAGMA cache_size=#{cache_kb && !cache_kb.empty? ? cache_kb.to_i : -131072}")
+    db.execute("PRAGMA mmap_size=#{mmap_bytes && !mmap_bytes.empty? ? mmap_bytes.to_i : 17179869184}")
     temp_store_val = case temp_store&.strip&.upcase
                      when "DEFAULT", "0" then "DEFAULT"
                      when "FILE", "1" then "FILE"
@@ -1566,11 +1584,11 @@ module Db
   # consumer wanting more rows promotes to a real re-executed
   # statement (rare). Enabled per-request by the dispatch; nil ⇒ off
   # (tests, scripts) with a single fiber-storage read of overhead.
-  QC_CAPTURE_ROWS = 1_024
-  QC_MAX_ENTRIES = 128
-  QC_MAX_CACHED_ROWS = 8_192
-  QC_MAX_ENTRY_BYTES = 262_144
-  QC_MAX_TOTAL_BYTES = 2 * 1024 * 1024
+  QC_CAPTURE_ROWS = 4_096
+  QC_MAX_ENTRIES = 1_024
+  QC_MAX_CACHED_ROWS = 32_768
+  QC_MAX_ENTRY_BYTES = 4 * 1024 * 1024
+  QC_MAX_TOTAL_BYTES = 32 * 1024 * 1024
 
   def self.query_cache_begin
     # The partial replays stay registered: `uncached` and `exec_params`

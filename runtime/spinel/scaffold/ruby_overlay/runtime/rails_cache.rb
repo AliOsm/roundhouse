@@ -58,9 +58,10 @@ module Rails
     # Depth cap for zero-copy immutable / plain-graph copy fast-paths; deeper or
     # cyclic/custom graphs fall back cleanly to Marshal.
     FAST_PATH_MAX_DEPTH = 32
-    # Default 32 MiB process-local cache budget (matching ActiveSupport::Cache::MemoryStore),
+    # Default 512 MiB process-local cache budget (16 MiB/shard across 32 shards)
+    # so large structured entries avoid cross-shard `@oversized_active` coordination,
     # overridable via `MemoryStore.new(size: bytes)` or `ENV["ROUNDHOUSE_CACHE_BYTES"]`.
-    DEFAULT_MAX_BYTES = 32 * 1024 * 1024
+    DEFAULT_MAX_BYTES = 512 * 1024 * 1024
 
     # Bound core reflection and allocation helpers so `Data.define(:class, :is_a?, ...)`
     # member readers or post-write constructor overrides cannot break reflection or decode.
@@ -713,8 +714,11 @@ module Rails
         return ImmutableBox.new(value, value.size)
       end
       if value.instance_of?(String)
-        return value.dup.freeze if value.instance_variables.empty? && value.singleton_methods.empty?
+        if value.instance_variables.empty? && value.singleton_methods.empty?
+          return value.frozen? ? value : value.dup.freeze
+        end
       elsif plain_safe_string?(value)
+        return value if value.frozen?
         copy = ::SafeString.new(::String.new(value))
         copy.instance_variable_set(:@html_safe, false) unless value.html_safe?
         return copy.freeze
@@ -730,7 +734,7 @@ module Rails
         end
       elsif defined?(Date) && value.instance_of?(Date)
         if value.instance_variables.empty? && value.singleton_methods.empty?
-          return value.frozen? ? ImmutableBox.new(value, 64) : CopyBox.new(value.dup, nil, 64)
+          return ImmutableBox.new(value, 64)
         end
       elsif value.instance_of?(Array) || value.instance_of?(Hash) || plain_data?(value)
         states = {}.compare_by_identity
@@ -807,8 +811,9 @@ module Rails
       return false unless klass.instance_method(:initialize).owner == ::Data
       return false unless klass.respond_to?(:new)
       m = klass.method(:new)
+      raw_loc = m.respond_to?(:__rubun_orig_source_location) ? m.__rubun_orig_source_location : m.source_location
       m.original_name == :new &&
-        m.source_location.nil? &&
+        raw_loc.nil? &&
         m.owner == klass.singleton_class &&
         m.parameters == DATA_NEW_PARAMS
     rescue NameError
@@ -852,17 +857,13 @@ module Rails
       end
       if defined?(Date) && val.instance_of?(Date)
         cached = states[val]
-        return cached == 4 ? 2 : 1 unless cached.nil?
+        return 2 unless cached.nil?
         budget[0] -= 1
         return 0 if budget[0] < 0
         return 0 unless val.instance_variables.empty? && val.singleton_methods.empty?
         bytes_acc[0] += 64 if bytes_acc
-        if val.frozen?
-          states[val] = 4
-          return 2
-        end
-        states[val] = 3
-        return 1
+        states[val] = 4
+        return 2
       end
       if plain_safe_string?(val)
         cached = states[val]
@@ -1002,8 +1003,8 @@ module Rails
         memo[val] = copy
         return copy
       end
-      if val.instance_of?(String) || (defined?(::SafeString) && val.instance_of?(::SafeString)) ||
-         (defined?(Date) && val.instance_of?(Date))
+      return val if defined?(Date) && val.instance_of?(Date)
+      if val.instance_of?(String) || (defined?(::SafeString) && val.instance_of?(::SafeString))
         copy = val.frozen? ? val : val.dup
         memo[val] = copy
         return copy

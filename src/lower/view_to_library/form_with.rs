@@ -112,8 +112,7 @@ fn form_with_entry(ctx: &ViewCtx) -> Option<Expr> {
             path: vec![Symbol::from("ActionView"), Symbol::from("Base")],
         },
     );
-    let instance = send(Some(base), "new", Vec::new(), None, false);
-    Some(send(Some(instance), "form_with", Vec::new(), None, false))
+    Some(send(Some(base), "_form_with_entry", Vec::new(), None, false))
 }
 
 /// `<%= form_with url: …, method: :delete, id: … %>` with NO block.
