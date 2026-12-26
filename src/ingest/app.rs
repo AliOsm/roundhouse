@@ -2796,7 +2796,11 @@ end
     if let Some(refusal) = shard_resolver_refusal {
         app.database_refusals.push(refusal);
     }
-    app.config_ru_url_map = extract_config_ru_url_map(vfs, dir);
+    let (config_ru_url_map, url_map_refusal) = extract_config_ru_url_map(vfs, dir);
+    app.config_ru_url_map = config_ru_url_map;
+    if let Some(refusal) = url_map_refusal {
+        app.database_refusals.push(refusal);
+    }
     // Its configurations, resolved at build time; registered as a source
     // so a refusal points into it. Before the source snapshot below.
     let database_yml = dir.join("config/database.yml");
@@ -21141,13 +21145,23 @@ fn extract_config_shard_resolver(
             }
             let mut assigns: Vec<(String, String, Vec<String>)> = Vec::new();
             let mut invalidated: Vec<String> = Vec::new();
-            for stmt in node.body().iter() {
+            let stmts: Vec<_> = node.body().iter().collect();
+            for (idx, stmt) in stmts.iter().enumerate() {
                 if self.source.is_some() || self.unresolved.is_some() {
                     return;
                 }
                 if let Some(call) = stmt.as_call_node()
                     && let Some(rhs) = is_shard_resolver_call(&call)
                 {
+                    let mut later_writes = LocalWrites(Vec::new());
+                    for later in &stmts[idx + 1..] {
+                        ruby_prism::Visit::visit(&mut later_writes, later);
+                    }
+                    for w in later_writes.0 {
+                        if !invalidated.contains(&w) {
+                            invalidated.push(w);
+                        }
+                    }
                     self.resolve_with_scope(&call, &rhs, &assigns, &invalidated);
                     return;
                 }
@@ -21168,13 +21182,13 @@ fn extract_config_shard_resolver(
                     continue;
                 }
                 let mut writes = LocalWrites(Vec::new());
-                ruby_prism::Visit::visit(&mut writes, &stmt);
+                ruby_prism::Visit::visit(&mut writes, stmt);
                 for w in writes.0 {
                     if !invalidated.contains(&w) {
                         invalidated.push(w);
                     }
                 }
-                ruby_prism::Visit::visit(self, &stmt);
+                ruby_prism::Visit::visit(self, stmt);
             }
         }
         fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
@@ -21212,10 +21226,18 @@ fn extract_config_shard_resolver(
 /// Extract the `Rack::URLMap.new(...)` expression passed to `run` in the source
 /// app's `config.ru`, when present, preserving preceding top-level local setup
 /// assignments it references (or refusing if an unresolved local is required).
-fn extract_config_ru_url_map(vfs: &dyn Vfs, dir: &Path) -> Option<String> {
-    let bytes = vfs.read(&dir.join("config.ru")).ok()?;
+fn extract_config_ru_url_map(
+    vfs: &dyn Vfs,
+    dir: &Path,
+) -> (Option<String>, Option<crate::database::DatabaseRefusal>) {
+    let config_ru = dir.join("config.ru");
+    let Ok(bytes) = vfs.read(&config_ru) else {
+        return (None, None);
+    };
     let parsed = super::prism::parse_silent(&bytes);
-    let program = parsed.node().as_program_node()?;
+    let Some(program) = parsed.node().as_program_node() else {
+        return (None, None);
+    };
 
     struct LocalRefs {
         reads: Vec<String>,
@@ -21288,13 +21310,20 @@ fn extract_config_ru_url_map(vfs: &dyn Vfs, dir: &Path) -> Option<String> {
     }
 
     let mut top_assigns: Vec<(String, String, Vec<String>)> = Vec::new();
+    let mut invalidated: Vec<String> = Vec::new();
     for stmt in program.statements().body().iter() {
         if let Some(lv) = stmt.as_local_variable_write_node() {
             if let Ok(src) = std::str::from_utf8(stmt.location().as_slice()) {
                 let name = super::util::constant_id_str(&lv.name()).to_string();
                 let mut refs = LocalRefs { reads: Vec::new(), written: Vec::new() };
                 ruby_prism::Visit::visit(&mut refs, &lv.value());
-                top_assigns.push((name, src.trim().to_string(), refs.reads));
+                if invalidated.contains(&name) || refs.reads.contains(&name) {
+                    if !invalidated.contains(&name) {
+                        invalidated.push(name);
+                    }
+                } else {
+                    top_assigns.push((name, src.trim().to_string(), refs.reads));
+                }
             }
             continue;
         }
@@ -21311,31 +21340,52 @@ fn extract_config_ru_url_map(vfs: &dyn Vfs, dir: &Path) -> Option<String> {
                 let mut refs = LocalRefs { reads: Vec::new(), written: Vec::new() };
                 ruby_prism::Visit::visit(&mut refs, arg);
                 if refs.reads.is_empty() {
-                    return Some(src.trim().to_string());
+                    return (Some(src.trim().to_string()), None);
                 }
                 // Resolve transitive local dependencies against preceding top-level
-                // assignments in `config.ru`. If any required local is missing,
-                // refuse the URLMap extraction rather than emitting `NameError`.
+                // assignments in `config.ru`. If any required local is missing or
+                // invalidated, report a visible refusal rather than dropping the map.
                 let mut needed = refs.reads;
                 let mut selected: Vec<bool> = vec![false; top_assigns.len()];
                 let mut idx = 0;
                 while idx < needed.len() {
                     let var = needed[idx].clone();
                     idx += 1;
-                    let mut found = false;
-                    for (j, (name, _, deps)) in top_assigns.iter().enumerate() {
-                        if name == &var {
-                            selected[j] = true;
-                            found = true;
-                            for d in deps {
-                                if !needed.contains(d) {
-                                    needed.push(d.clone());
+                    let mut found = !invalidated.contains(&var);
+                    if found {
+                        found = false;
+                        for (j, (name, _, deps)) in top_assigns.iter().enumerate() {
+                            if name == &var {
+                                selected[j] = true;
+                                found = true;
+                                for d in deps {
+                                    if !needed.contains(d) {
+                                        needed.push(d.clone());
+                                    }
                                 }
                             }
                         }
                     }
                     if !found {
-                        return None;
+                        let text = String::from_utf8_lossy(&bytes);
+                        let file = super::sources::register(&config_ru.display().to_string(), &text);
+                        let loc = call.location();
+                        let span = crate::span::Span {
+                            file,
+                            start: loc.start_offset() as u32,
+                            end: loc.end_offset() as u32,
+                        };
+                        return (
+                            None,
+                            Some(crate::database::DatabaseRefusal {
+                                span,
+                                construct: "config_ru_url_map".to_string(),
+                                detail: format!(
+                                    "config.ru Rack::URLMap references lexical binding `{var}` that cannot be preserved"
+                                ),
+                                warning: false,
+                            }),
+                        );
                     }
                 }
                 let mut block = String::from("begin\n");
@@ -21349,11 +21399,31 @@ fn extract_config_ru_url_map(vfs: &dyn Vfs, dir: &Path) -> Option<String> {
                 block.push_str("  ");
                 block.push_str(src.trim());
                 block.push_str("\nend");
-                return Some(block);
+                return (Some(block), None);
+            }
+        }
+        // Any non-simple statement that writes local variables invalidates them.
+        struct AnyLocalWrites(Vec<String>);
+        impl<'pr> ruby_prism::Visit<'pr> for AnyLocalWrites {
+            fn visit_local_variable_write_node(&mut self, node: &ruby_prism::LocalVariableWriteNode<'pr>) {
+                let name = super::util::constant_id_str(&node.name()).to_string();
+                if !self.0.contains(&name) { self.0.push(name); }
+                ruby_prism::visit_local_variable_write_node(self, node);
+            }
+            fn visit_local_variable_target_node(&mut self, node: &ruby_prism::LocalVariableTargetNode<'pr>) {
+                let name = super::util::constant_id_str(&node.name()).to_string();
+                if !self.0.contains(&name) { self.0.push(name); }
+            }
+        }
+        let mut writes = AnyLocalWrites(Vec::new());
+        ruby_prism::Visit::visit(&mut writes, &stmt);
+        for w in writes.0 {
+            if !invalidated.contains(&w) {
+                invalidated.push(w);
             }
         }
     }
-    None
+    (None, None)
 }
 
 /// Shared test-support modules under `test/test_helpers/`, keyed by

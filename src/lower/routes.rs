@@ -533,6 +533,9 @@ pub fn flatten_routes_asking_guards_with(
             if r.refused.is_some() && !refused_for_guards && !refused_for_rack_lambda {
                 return None;
             }
+            let indices: Option<Vec<usize>> =
+                r.guards.iter().map(|g| crate::lower::route_guards::guard_index(&app.routes.entries, g)).collect();
+            let indices = indices?;
             if refused_for_rack_lambda {
                 let src = r.rack_endpoint_source.clone().unwrap();
                 let idx = rack_sources.iter().position(|s| s == &src).unwrap_or_else(|| {
@@ -542,9 +545,7 @@ pub fn flatten_routes_asking_guards_with(
                 r.controller = ClassId(Symbol::from("__rh_rack_endpoint"));
                 r.action = Symbol::from(format!("rack_{idx}"));
             }
-            let indices: Option<Vec<usize>> =
-                r.guards.iter().map(|g| crate::lower::route_guards::guard_index(&app.routes.entries, g)).collect();
-            indices.map(|indices| (FlatRoute { refused: None, ..r }, indices))
+            Some((FlatRoute { refused: None, ..r }, indices))
         })
         .collect()
 }

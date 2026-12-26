@@ -1677,8 +1677,12 @@ module ActionView
         value.to_s
       end
 
-      def initialize(buf)
+      UNSET_URL = Object.new.freeze
+
+      def initialize(buf, host: "roundhouse", schema_date: "2026")
         @buf = buf
+        @host = host
+        @schema_date = schema_date
       end
 
       def title(text, **attrs)
@@ -1689,9 +1693,9 @@ module ActionView
         @buf << "  <subtitle#{self.class.format_attrs(attrs)}>#{ActionView::ViewHelpers.builder_text(text.to_s)}</subtitle>\n"
       end
 
-      def updated(time)
-        return if time.nil?
-        @buf << "  <updated>#{ActionView::ViewHelpers.builder_text(self.class.format_time(time))}</updated>\n"
+      def updated(time = nil)
+        t = time.nil? ? Time.now.utc : time
+        @buf << "  <updated>#{ActionView::ViewHelpers.builder_text(self.class.format_time(t))}</updated>\n"
       end
 
       def author
@@ -1704,15 +1708,23 @@ module ActionView
         @buf << "  <link#{self.class.format_attrs(attrs)}/>\n"
       end
 
-      def entry(record, id: nil, url: nil, published: nil, updated: nil, **attrs)
-        entry_id = id || (record.respond_to?(:id) ? "tag:roundhouse,2026:#{record.class}/#{record.id}" : "tag:roundhouse,2026:entry")
+      def entry(record, id: nil, url: UNSET_URL, published: nil, updated: nil, **attrs)
+        entry_id = id || (record.respond_to?(:id) ? "tag:#{@host},#{@schema_date}:#{record.class}/#{record.id}" : "tag:#{@host},#{@schema_date}:entry")
         pub_time = published.nil? && record.respond_to?(:created_at) ? record.created_at : published
         upd_time = updated.nil? && record.respond_to?(:updated_at) ? record.updated_at : updated
+        resolved_url = if url.equal?(UNSET_URL)
+          u = ActionView::ViewHelpers.url_for(record).to_s
+          u.empty? ? nil : u
+        elsif url == false
+          nil
+        else
+          url
+        end
         @buf << "  <entry#{self.class.format_attrs(attrs)}>\n"
         @buf << "    <id>#{ActionView::ViewHelpers.builder_text(entry_id.to_s)}</id>\n"
         @buf << "    <published>#{ActionView::ViewHelpers.builder_text(self.class.format_time(pub_time))}</published>\n" unless pub_time.nil?
         @buf << "    <updated>#{ActionView::ViewHelpers.builder_text(self.class.format_time(upd_time))}</updated>\n" unless upd_time.nil?
-        @buf << "    <link rel=\"alternate\" type=\"text/html\" href=\"#{ActionView::ViewHelpers.builder_attr(url.to_s)}\"/>\n" unless url.nil?
+        @buf << "    <link rel=\"alternate\" type=\"text/html\" href=\"#{ActionView::ViewHelpers.builder_attr(resolved_url.to_s)}\"/>\n" unless resolved_url.nil?
         yield AtomEntryBuilder.new(@buf) if block_given?
         @buf << "  </entry>\n"
       end
@@ -1741,7 +1753,16 @@ module ActionView
       buf = +"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
       lang_attr = language ? " xml:lang=\"#{builder_attr(language.to_s)}\"" : ""
       buf << "<feed#{lang_attr} xmlns=\"http://www.w3.org/2005/Atom\">\n"
-      feed_id = opts[:id] || "tag:roundhouse,2026:feed"
+      req_host = nil
+      req_path = nil
+      if defined?(ActionController::Base) && ActionController::Base.respond_to?(:current_request) && (req = ActionController::Base.current_request)
+        req_host = req.respond_to?(:host) ? req.host.to_s : nil
+        req_path = req.respond_to?(:path) ? req.path.to_s : nil
+      end
+      schema_date = (opts[:schema_date] || "2005").to_s
+      tag_host = (!req_host.nil? && !req_host.empty?) ? req_host : "roundhouse"
+      tag_path = (!req_path.nil? && !req_path.empty?) ? req_path : "/feed"
+      feed_id = opts[:id] || "tag:#{tag_host},#{schema_date}:#{tag_path}"
       buf << "  <id>#{builder_text(feed_id.to_s)}</id>\n"
       if opts[:root_url]
         buf << "  <link rel=\"alternate\" type=\"text/html\" href=\"#{builder_attr(opts[:root_url].to_s)}\"/>\n"
@@ -1749,7 +1770,7 @@ module ActionView
       if opts[:url]
         buf << "  <link rel=\"self\" type=\"application/atom+xml\" href=\"#{builder_attr(opts[:url].to_s)}\"/>\n"
       end
-      yield AtomFeedBuilder.new(buf) if block_given?
+      yield AtomFeedBuilder.new(buf, host: tag_host, schema_date: schema_date) if block_given?
       buf << "</feed>\n"
       buf.html_safe
     end

@@ -12,10 +12,6 @@
 
 require "rack"
 require_relative "main"
-
-if ENV["RAILS_ENV"] == "test"
-  run Rails.application
-else
 require_relative "cable"
 require_relative "runtime/gzip_cache"
 require_relative "runtime/thruster_cache"
@@ -176,4 +172,3 @@ app = lambda do |env|
 end
 
 run app
-end

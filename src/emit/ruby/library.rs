@@ -10825,12 +10825,18 @@ fn rewrite_layout_wrap(
     // wraps (the implicit html render).
     let views_call = match &*args[0].node {
         ExprNode::Send { recv: Some(r), method: vm, .. } => {
-            !vm.as_str().ends_with("_json")
+            (!vm.as_str().ends_with("_json")
                 && matches!(&*r.node, ExprNode::Const { path }
                     if path.len() >= 2
                         && path[0].as_str() == "Views"
                         && path[1].as_str() != "Layouts"
-                        && !path[1].as_str().starts_with("Layouts::"))
+                        && !path[1].as_str().starts_with("Layouts::")))
+                || (matches!(&*r.node, ExprNode::SelfRef)
+                    && vm.as_str().starts_with("__template_")
+                    && !vm.as_str().ends_with("_json"))
+        }
+        ExprNode::Send { recv: None, method: vm, .. } => {
+            vm.as_str().starts_with("__template_") && !vm.as_str().ends_with("_json")
         }
         _ => false,
     };

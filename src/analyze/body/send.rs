@@ -4883,11 +4883,15 @@ pub(super) fn array_method(method: &Symbol, elem: &Ty, block_ret: Option<&Ty>) -
         // yields elements of `map[k]`, not `String` keys.
         "flat_map" | "collect_concat" => match block_ret {
             Some(Ty::Array { elem: inner }) => Ty::Array { elem: inner.clone() },
+            Some(Ty::Relation { of }) => Ty::Array {
+                elem: std::sync::Arc::new(Ty::Class { id: of.clone(), args: vec![].into() }),
+            },
             Some(Ty::Union { variants }) => {
                 let mut flat: Vec<Ty> = Vec::new();
                 for v in variants.iter() {
                     match v {
                         Ty::Array { elem: inner } => flat.push((**inner).clone()),
+                        Ty::Relation { of } => flat.push(Ty::Class { id: of.clone(), args: vec![].into() }),
                         other => flat.push(other.clone()),
                     }
                 }

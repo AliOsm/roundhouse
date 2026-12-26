@@ -2564,7 +2564,7 @@ module ActiveRecord
             "0"
           elsif (raw.start_with?("\"") && raw.end_with?("\"")) || (raw.start_with?("'") && raw.end_with?("'"))
             "'#{_cruby_unquote(raw).gsub("'", "''")}'"
-          elsif raw.match?(/\A-?\d+(?:\.\d+)?\z/)
+          elsif raw.match?(/\A[+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?\z/)
             raw
           elsif (raw.start_with?("{") && raw.end_with?("}")) || (raw.start_with?("[") && raw.end_with?("]"))
             parsed = _cruby_parse_structured_literal(raw)
@@ -2766,10 +2766,11 @@ module ActiveRecord
             else
               raise "unsupported schema statement: #{header}"
             end
-          elsif opts.key?(:primary_key)
-            pk_cols = _cruby_parse_string_array(opts[:primary_key])
-          else
+          elsif !opts.key?(:primary_key)
             cols << "id integer PRIMARY KEY"
+          end
+          if opts.key?(:primary_key)
+            pk_cols = _cruby_parse_string_array(opts[:primary_key])
           end
 
           index += 1
@@ -3246,11 +3247,19 @@ module ActiveRecord
       def with_write_permit
         fiber = Fiber.current
         already = false
+        timeout_s = (@busy_timeout_ms && @busy_timeout_ms > 0 ? @busy_timeout_ms : 5000) / 1000.0
+        deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + timeout_s
         @write_mutex.synchronize do
           if @write_owner.equal?(fiber)
             already = true
           else
-            @write_cv.wait(@write_mutex) until @write_owner.nil? || !@write_owner.alive?
+            until @write_owner.nil? || !@write_owner.alive?
+              rem = deadline - Process.clock_gettime(Process::CLOCK_MONOTONIC)
+              if rem <= 0
+                Db.raise_statement_error("database is locked", true)
+              end
+              @write_cv.wait(@write_mutex, rem)
+            end
             @write_owner = fiber
           end
         end
@@ -3393,11 +3402,7 @@ module ActiveRecord
                   raise
                 ensure
                   unless rolled_back
-                    begin
-                      exec("COMMIT")
-                      self.txn_depth = 0
-                      commit_callbacks = true
-                    rescue Exception
+                    if Db.thread_aborting?
                       begin
                         exec("ROLLBACK")
                       rescue StandardError
@@ -3406,7 +3411,22 @@ module ActiveRecord
                       self.txn_depth = 0
                       ActiveRecord::Base._drop_after_commits_from(0)
                       ActiveRecord::Base._rollback_enlisted(0)
-                      raise
+                    else
+                      begin
+                        exec("COMMIT")
+                        self.txn_depth = 0
+                        commit_callbacks = true
+                      rescue Exception
+                        begin
+                          exec("ROLLBACK")
+                        rescue StandardError
+                          nil
+                        end
+                        self.txn_depth = 0
+                        ActiveRecord::Base._drop_after_commits_from(0)
+                        ActiveRecord::Base._rollback_enlisted(0)
+                        raise
+                      end
                     end
                   end
                 end
@@ -3472,11 +3492,25 @@ module ActiveRecord
               raise
             ensure
               unless rolled_back
-                exec("RELEASE SAVEPOINT #{sp}") if sp
-                self.txn_depth = depth
-                if run_callbacks
-                  ActiveRecord::Base._commit_enlisted_from(mark)
-                  ActiveRecord::Base._run_after_commits_from(after_mark)
+                if Db.thread_aborting?
+                  self.txn_depth = depth
+                  if sp
+                    begin
+                      exec("ROLLBACK TO SAVEPOINT #{sp}")
+                      exec("RELEASE SAVEPOINT #{sp}")
+                    rescue StandardError
+                      nil
+                    end
+                    ActiveRecord::Base._drop_after_commits_from(after_mark)
+                    ActiveRecord::Base._rollback_enlisted(mark)
+                  end
+                else
+                  exec("RELEASE SAVEPOINT #{sp}") if sp
+                  self.txn_depth = depth
+                  if run_callbacks
+                    ActiveRecord::Base._commit_enlisted_from(mark)
+                    ActiveRecord::Base._run_after_commits_from(after_mark)
+                  end
                 end
               end
             end

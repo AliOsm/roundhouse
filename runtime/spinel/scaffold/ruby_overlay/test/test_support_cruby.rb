@@ -1505,6 +1505,7 @@ if defined?(RequestDispatch)
         headers: rk_hdrs,
       )
       @response = @__response
+      @html_document = nil
       true
     end
 
@@ -1660,7 +1661,11 @@ if defined?(RequestDispatch)
       exc_env["action_dispatch.exception"] = exc
       st, resp_headers, chunks = exc_app.call(exc_env)
       body = +""
-      chunks.each { |c| body << c.to_s } if chunks.respond_to?(:each)
+      begin
+        chunks.each { |c| body << c.to_s } if chunks.respond_to?(:each)
+      ensure
+        chunks.close if chunks.respond_to?(:close)
+      end
       hdrs = {}
       resp_headers.each { |k, v| hdrs[k.to_s] = v } if resp_headers.is_a?(Hash)
       ct = (hdrs["Content-Type"] || hdrs["content-type"] || "text/html; charset=utf-8").to_s
@@ -1693,7 +1698,8 @@ if defined?(RequestDispatch)
             end
             arr
           elsif target[k].is_a?(Hash) && val.is_a?(Hash)
-            target[k].merge(val)
+            target[k] = target[k].merge(val)
+            target
           else
             target[k] = val
             target

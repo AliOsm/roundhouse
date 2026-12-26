@@ -2659,7 +2659,8 @@ module ActiveRecord
 
       def _load
         return @_loaded_proxy if @_loaded_proxy
-        if @_model._read_through_relation?
+        has_captured_scope = !@_relation_source.is_a?(Array) || !@_relation_source[1].nil?
+        if @_model._read_through_relation? || has_captured_scope
           rows = _relation.to_a
           proxy = ActiveRecord::Relation._association_proxy(
             @_model,
@@ -2700,6 +2701,11 @@ module ActiveRecord
           return self
         end
         @_relation_source.reset if !@_relation_source.is_a?(Array) && @_relation_source.respond_to?(:reset)
+        if @_cached_relation
+          @_cached_relation.reset if @_cached_relation.respond_to?(:reset)
+          @_cached_relation = nil
+          @_cached_relation_owner_id = nil
+        end
         if @_assoc_owner
           loaded_ivar = :"@#{@_assoc_name}_loaded"
           @_assoc_owner.instance_variable_set(loaded_ivar, false) if @_assoc_owner.instance_variable_defined?(loaded_ivar)

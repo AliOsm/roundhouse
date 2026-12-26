@@ -9330,14 +9330,6 @@ fn apply_shard_resolver_and_config_ru(files: &mut [(String, String)], app: &App)
     }
     if let Some(url_map_src) = &app.config_ru_url_map {
         if let Some((_, config_ru)) = files.iter_mut().find(|(p, _)| p == "config.ru") {
-            let test_needle = "  run Rails.application\n";
-            if config_ru.contains(test_needle) {
-                *config_ru = config_ru.replacen(
-                    test_needle,
-                    &format!("  run ({url_map_src})\n"),
-                    1,
-                );
-            }
             let prod_needle = "\nrun app\n";
             if config_ru.contains(prod_needle) {
                 let prod_map = url_map_src.replace("Rails.application", "app");
@@ -14581,10 +14573,25 @@ fn spinel_files(app: &App, fixture: &Path, param_binds: bool, cruby: bool) -> Re
     // walk `make assets` had nothing to copy them from and the composer's
     // imports never resolved.
     // Vendored static/asset files (`vendor/javascript`, `vendor/icons`,
-    // `vendor/fonts`, …), skipping bundler caches (`vendor/bundle`, `vendor/cache`).
+    // `vendor/fonts`, …), skipping bundler caches (`vendor/bundle`, `vendor/cache`)
+    // and applying the same secret/credential exclusions as `walk_data_files_into`.
     let vendor = fixture.join("vendor");
     if vendor.exists() {
-        walk_dir_into_skipping(&vendor, "vendor/", &["bundle", "cache"], &mut files)?;
+        let before = files.len();
+        walk_dir_into_skipping(&vendor, "vendor/", &["bundle", "cache", "gems"], &mut files)?;
+        let mut kept = files.split_off(before);
+        kept.retain(|(rel, content)| {
+            let parts = rel.split('/');
+            if parts.clone().any(|part| is_secret_data_name(part)) {
+                return false;
+            }
+            let name = rel.rsplit('/').next().unwrap_or(rel.as_str());
+            if is_yaml_name(name) && yaml_contains_literal_credentials(content) {
+                return false;
+            }
+            true
+        });
+        files.extend(kept);
     }
     // The app's own stylesheets — the two Propshaft roots `app.stylesheets`
     // is ingested from, so the files and the names the layout links are

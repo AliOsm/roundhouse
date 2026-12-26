@@ -782,8 +782,10 @@ module ActiveJob
         job_name = klass.name.to_s
         work = lambda do
           inst = klass.new
+          expected_deser = ActiveJob::Arguments.deserialize(serialized["arguments"])
           inst.deserialize(serialized)
-          if raw_args
+          deser_rewritten = (inst.arguments != expected_deser)
+          if raw_args && !deser_rewritten
             if raw_kwargs.empty?
               inst.perform(*raw_args)
             else

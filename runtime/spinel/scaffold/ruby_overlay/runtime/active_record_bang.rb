@@ -35,10 +35,6 @@ module ActiveRecord
       true
     end
 
-    def self.with_connection
-      yield connection
-    end
-
     def self.schema_coded_columns
       EMPTY_SCHEMA_SYMBOLS
     end
@@ -3583,10 +3579,6 @@ module ActiveRecord
       @busy_handler_timeout
     end
 
-    def transaction(mode = :deferred, &block)
-      _rh_with_bound_pool { super(mode, &block) }
-    end
-
     def execute(sql, *binds)
       _rh_with_bound_pool do
         Db.check_writable!(sql) if defined?(::Db) && ::Db.respond_to?(:check_writable!)
@@ -3617,6 +3609,13 @@ module ActiveRecord
       end
     end
   end
+
+  module RawConnectionPoolTransaction
+    def transaction(mode = :deferred, &block)
+      _rh_with_bound_pool { super(mode, &block) }
+    end
+  end
+  RawConnection.prepend(RawConnectionPoolTransaction) unless RawConnection.ancestors.include?(RawConnectionPoolTransaction)
 
   module Type
     class Value
