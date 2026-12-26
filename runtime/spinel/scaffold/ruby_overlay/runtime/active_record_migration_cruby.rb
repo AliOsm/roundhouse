@@ -3603,13 +3603,67 @@ module ActiveRecord
       connection
     end
 
+    def _rh_primary_raw_requires_new
+      depths = (Fiber[:rh_raw_txn_depths] ||= {})
+      raw_depth = depths[:ar_primary].to_i
+      savepoint = "rh_raw_ar_sp_#{raw_depth}"
+      Db.exec("SAVEPOINT #{savepoint}")
+      depths[:ar_primary] = raw_depth + 1
+      settled = false
+      begin
+        result = yield
+        Db.exec("RELEASE SAVEPOINT #{savepoint}")
+        settled = true
+        result
+      rescue ActiveRecord::Rollback
+        ActiveRecord::RawConnection._rollback_savepoint(savepoint)
+        settled = true
+        nil
+      rescue Exception
+        ActiveRecord::RawConnection._rollback_savepoint(savepoint)
+        settled = true
+        raise
+      ensure
+        if raw_depth == 0
+          depths.delete(:ar_primary)
+        else
+          depths[:ar_primary] = raw_depth
+        end
+        unless settled
+          if Db.thread_aborting?
+            ActiveRecord::RawConnection._rollback_savepoint(savepoint)
+          else
+            Db.exec("RELEASE SAVEPOINT #{savepoint}")
+          end
+        end
+      end
+    end
+
+    def _rh_primary_raw_requires_new?(requires_new)
+      requires_new &&
+        defined?(Db) &&
+        Db.respond_to?(:_txn_depth) &&
+        Db._txn_depth == 0 &&
+        Db.transaction_open? &&
+        !(self == ActiveRecord::Base && Db.respond_to?(:connection_slot) && Db.connection_slot(true) != Db.connection_slot(false))
+    end
+
     def transaction(isolation: nil, requires_new: nil, joinable: true, &block)
       pool = _rh_active_secondary_pool
       if pool
         return pool.transaction(requires_new: requires_new, joinable: joinable, &block)
       end
       if defined?(Db) && Db.respond_to?(:has_secondary_pools?) && Db.has_secondary_pools?
-        return Db.with_primary_db { super }
+        return Db.with_primary_db do
+          if _rh_primary_raw_requires_new?(requires_new)
+            _rh_primary_raw_requires_new(&block)
+          else
+            super(isolation: isolation, requires_new: requires_new, joinable: joinable, &block)
+          end
+        end
+      end
+      if _rh_primary_raw_requires_new?(requires_new)
+        return _rh_primary_raw_requires_new(&block)
       end
       super
     end
