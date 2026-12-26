@@ -54,7 +54,158 @@ module ActionDispatch
     end
 
     module SessionIdMethods
+      def _rh_init_lazy(raw_cookie, cookie_name)
+        @data = nil
+        @__rh_lazy_raw = raw_cookie
+        @__rh_lazy_name = cookie_name
+        @__rh_mutated = false
+        @__rh_initial_payload = nil
+        self
+      end
+
+      def _rh_mark_clean(initial_payload = nil)
+        @__rh_mutated = false
+        @__rh_initial_payload = initial_payload
+        self
+      end
+
+      def _rh_empty_unloaded?
+        @data.nil? && @__rh_lazy_raw == ""
+      end
+
+      def _rh_mutated?
+        @__rh_mutated == true
+      end
+
+      def _rh_initial_payload
+        @__rh_initial_payload
+      end
+
+      def _rh_ensure_loaded
+        return @data unless @data.nil?
+        raw = @__rh_lazy_raw
+        cname = @__rh_lazy_name
+        @__rh_lazy_raw = nil
+        @__rh_lazy_name = nil
+        @data = {}
+        if raw.is_a?(String) && !raw.empty?
+          json = ActionController::MessageEncryptor.decrypted_json(
+            Rails.application.secret_key_base, raw, "cookie." + cname
+          )
+          if json != ""
+            parsed = ActionController::EncryptedCookieJar.parse(json)
+            if parsed.is_a?(Hash)
+              parsed.each { |k, v| @data[k.to_s] = v }
+              sid = @data["session_id"]
+              @_session_id = SessionId.new(sid) if sid.is_a?(String) && !sid.empty?
+            end
+          end
+        end
+        @data
+      end
+
+      def _rh_note_mutation
+        _rh_ensure_loaded if @data.nil?
+        unless @__rh_mutated
+          @__rh_initial_payload ||= ActionDispatch::CookieStore.payload(self)
+          @__rh_mutated = true
+        end
+      end
+      private :_rh_note_mutation
+
+      def [](key)
+        return nil if @data.nil? && @__rh_lazy_raw == ""
+        _rh_ensure_loaded if @data.nil?
+        super
+      end
+
+      def []=(key, value)
+        _rh_note_mutation
+        super
+      end
+
+      def fetch(key, default = nil)
+        return default if @data.nil? && @__rh_lazy_raw == ""
+        _rh_ensure_loaded if @data.nil?
+        super
+      end
+
+      def key?(key)
+        return false if @data.nil? && @__rh_lazy_raw == ""
+        _rh_ensure_loaded if @data.nil?
+        super
+      end
+      alias_method :has_key?, :key?
+      alias_method :include?, :key?
+
+      def delete(key)
+        return nil if @data.nil? && @__rh_lazy_raw == ""
+        _rh_ensure_loaded if @data.nil?
+        k = key.to_s
+        return nil unless @data.key?(k)
+        _rh_note_mutation
+        super
+      end
+
+      def length
+        return 0 if @data.nil? && @__rh_lazy_raw == ""
+        _rh_ensure_loaded if @data.nil?
+        super
+      end
+      alias_method :size, :length
+
+      def empty?
+        return true if @data.nil? && @__rh_lazy_raw == ""
+        _rh_ensure_loaded if @data.nil?
+        super
+      end
+
+      def keys
+        return [] if @data.nil? && @__rh_lazy_raw == ""
+        _rh_ensure_loaded if @data.nil?
+        super
+      end
+
+      def values
+        return [] if @data.nil? && @__rh_lazy_raw == ""
+        _rh_ensure_loaded if @data.nil?
+        super
+      end
+
+      def each(&block)
+        return self if @data.nil? && @__rh_lazy_raw == ""
+        _rh_ensure_loaded if @data.nil?
+        super
+      end
+
+      def to_hash
+        return {} if @data.nil? && @__rh_lazy_raw == ""
+        _rh_ensure_loaded if @data.nil?
+        super
+      end
+      alias_method :to_h, :to_hash
+
+      def merge(other)
+        _rh_ensure_loaded if @data.nil?
+        super
+      end
+
+      def merge!(other)
+        _rh_note_mutation
+        other.each { |k, v| @data[k.to_s] = v } if other
+        self
+      end
+      alias_method :update, :merge!
+
+      def replace(other)
+        _rh_note_mutation
+        @data = {}
+        other.each { |k, v| @data[k.to_s] = v } if other
+        self
+      end
+
       def id
+        _rh_ensure_loaded if @data.nil?
         stored = self["session_id"]
         if stored.is_a?(String) && !stored.empty?
           @_session_id = SessionId.new(stored) if @_session_id.nil? || @_session_id.public_id != stored
@@ -69,6 +220,7 @@ module ActionDispatch
       end
 
       def clear
+        _rh_note_mutation
         res = super
         @_session_id = SessionId.new
         res
@@ -79,6 +231,10 @@ module ActionDispatch
       end
     end
     prepend SessionIdMethods
+
+    def self._rh_lazy(raw_cookie, cookie_name)
+      allocate._rh_init_lazy(raw_cookie, cookie_name)
+    end
 
     # Decode a `_session` cookie value into a Session. Tolerates a
     # missing/garbled cookie by starting empty — the benchmark never
@@ -136,6 +292,7 @@ module ActionDispatch
         session = super
         sid = session["session_id"]
         session._rh_set_session_id(sid) if sid.is_a?(String) && !sid.empty?
+        session._rh_mark_clean if session.respond_to?(:_rh_mark_clean)
         session
       end
 

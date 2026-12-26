@@ -25,7 +25,11 @@ module ActionController
         next obj.to_s if is_key
         case obj
         when ::Time
-          obj.respond_to?(:as_json) ? obj.as_json : ActiveSupport::JSON.time_json(obj)
+          if obj.instance_of?(::Time)
+            obj.utc? ? obj.xmlschema(3) : ActiveSupport::JSON.time_json(obj)
+          else
+            obj.respond_to?(:as_json) ? obj.as_json : ActiveSupport::JSON.time_json(obj)
+          end
         when ::Hash, ::Array
           jsonify_structural(obj)
         when ::String

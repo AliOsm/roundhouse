@@ -168,10 +168,284 @@ module ActiveSupport
   #
   # `parse_db_time` above already lands the instant in the app's zone,
   # so `xmlschema(3)` is the whole formatting rule.
-  def self.json_time(str)
-    t = parse_db_time(str)
+  # Zero-Time ASCII byte formatter for canonical SQLite UTC timestamps
+  # (`YYYY-MM-DD[ T]HH:MM:SS[.f+]`). Returns `nil` when `raw` is non-canonical
+  # or `digits > 6` so callers fall back to `parse_db_time` + `iso8601`.
+  def self._rh_format_canonical_db_utc_iso8601(raw, digits)
+    return nil unless raw.is_a?(String) && raw.ascii_only?
+    n = raw.bytesize
+    return nil if n < 19 || (n != 19 && (n < 21 || raw.getbyte(19) != 46))
+    return nil unless raw.getbyte(4) == 45 && raw.getbyte(7) == 45 &&
+                      raw.getbyte(13) == 58 && raw.getbyte(16) == 58
+    sep = raw.getbyte(10)
+    return nil unless sep == 32 || sep == 84
+
+    y0 = raw.getbyte(0) - 48
+    y1 = raw.getbyte(1) - 48
+    y2 = raw.getbyte(2) - 48
+    y3 = raw.getbyte(3) - 48
+    mo0 = raw.getbyte(5) - 48
+    mo1 = raw.getbyte(6) - 48
+    d0 = raw.getbyte(8) - 48
+    d1 = raw.getbyte(9) - 48
+    h0 = raw.getbyte(11) - 48
+    h1 = raw.getbyte(12) - 48
+    mi0 = raw.getbyte(14) - 48
+    mi1 = raw.getbyte(15) - 48
+    s0 = raw.getbyte(17) - 48
+    s1 = raw.getbyte(18) - 48
+    return nil if y0 < 0 || y0 > 9 || y1 < 0 || y1 > 9 || y2 < 0 || y2 > 9 || y3 < 0 || y3 > 9 ||
+                  mo0 < 0 || mo0 > 9 || mo1 < 0 || mo1 > 9 || d0 < 0 || d0 > 9 || d1 < 0 || d1 > 9 ||
+                  h0 < 0 || h0 > 9 || h1 < 0 || h1 > 9 || mi0 < 0 || mi0 > 9 || mi1 < 0 || mi1 > 9 ||
+                  s0 < 0 || s0 > 9 || s1 < 0 || s1 > 9
+    mo = mo0 * 10 + mo1
+    day = d0 * 10 + d1
+    hr = h0 * 10 + h1
+    mn = mi0 * 10 + mi1
+    sc = s0 * 10 + s1
+    return nil if mo < 1 || mo > 12 || day < 1 || day > 31 || hr > 23 || mn > 59 || sc > 59
+    if day > 28
+      year = y0 * 1000 + y1 * 100 + y2 * 10 + y3
+      max_day = case mo
+                when 2 then ((year % 4 == 0 && year % 100 != 0) || year % 400 == 0) ? 29 : 28
+                when 4, 6, 9, 11 then 30
+                else 31
+                end
+      return nil if day > max_day
+    end
+    if n > 19
+      i = 20
+      while i < n
+        dig = raw.getbyte(i) - 48
+        return nil if dig < 0 || dig > 9
+        i += 1
+      end
+    end
+
+    if digits <= 0
+      out = raw.byteslice(0, 19)
+      out.setbyte(10, 84)
+      out << "Z"
+      return out
+    end
+    return nil if digits > 6
+    out = raw.byteslice(0, 19)
+    out.setbyte(10, 84)
+    out << "."
+    avail = n > 20 ? (n - 20) : 0
+    if avail >= digits
+      out << raw.byteslice(20, digits)
+    else
+      out << raw.byteslice(20, avail) if avail > 0
+      out << ("0" * (digits - avail))
+    end
+    out << "Z"
+    out
+  end
+
+  # Zero-Time UTC ISO-8601 formatter when the caller explicitly requests `.utc.iso8601(digits)`
+  # (independent of `Time.zone`).
+  def self._raw_db_time_utc_iso8601(raw, digits = 0)
+    return nil if raw.nil? || (raw.is_a?(String) && raw.empty?)
+    d = digits.to_i
+    if raw.is_a?(String) && d <= 6
+      fast = _rh_format_canonical_db_utc_iso8601(raw, d)
+      return fast unless fast.nil?
+    end
+    t = raw.is_a?(Time) ? raw.getutc : parse_db_time(raw.to_s)&.getutc
+    return nil if t.nil?
+    d > 0 ? t.iso8601(d) : t.iso8601
+  end
+
+  # Zero-Time ISO-8601 formatter for DB timestamps in the active zone (fast path
+  # when the active zone is canonical UTC and `@__rh_thread_tz_depth == 0`).
+  def self._raw_db_time_to_iso8601(raw, digits = 0)
+    return nil if raw.nil? || (raw.is_a?(String) && raw.empty?)
+    d = digits.to_i
+    if raw.is_a?(String) && d <= 6 && respond_to?(:_rh_canonical_utc_now?) && _rh_canonical_utc_now?
+      fast = _rh_format_canonical_db_utc_iso8601(raw, d)
+      return fast unless fast.nil?
+    end
+    t = raw.is_a?(Time) ? ActiveSupport.present_db(raw) : parse_db_time(raw.to_s)
+    return nil if t.nil?
+    d > 0 ? t.iso8601(d) : t.iso8601
+  end
+
+  # Zero-Time Rails JSON timestamp formatter (`xmlschema(3)`).
+  def self._raw_db_time_to_json(raw)
+    return nil if raw.nil? || (raw.is_a?(String) && raw.empty?)
+    if raw.is_a?(String) && respond_to?(:_rh_canonical_utc_now?) && _rh_canonical_utc_now?
+      fast = _rh_format_canonical_db_utc_iso8601(raw, 3)
+      return fast unless fast.nil?
+    end
+    t = raw.is_a?(Time) ? ActiveSupport.present_db(raw) : parse_db_time(raw.to_s)
     return nil if t.nil?
     t.xmlschema(3)
+  end
+
+  # Zero-Enumerator scan for the first non-blank line of `text`, matching
+  # `text.to_s.each_line.map(&:strip).find(&:present?)` (when `stripped == true`)
+  # or `text.to_s.each_line.find { |l| l.strip.present? }` (when `stripped == false`).
+  def self._rh_first_present_line(text, stripped = true)
+    s = text.is_a?(String) ? text : text.to_s
+    len = s.bytesize
+    return nil if len == 0
+    pos = 0
+    while pos < len
+      nl = s.byteindex("\n", pos)
+      end_pos = nl.nil? ? len : (nl + 1)
+      seg_len = end_pos - pos
+      # Fast ASCII check: scan for any non-ASCII-whitespace byte in [pos, end_pos).
+      i = pos
+      has_non_ws = false
+      non_ascii = false
+      while i < end_pos
+        b = s.getbyte(i)
+        if b > 32
+          if b < 128
+            has_non_ws = true
+            break
+          else
+            non_ascii = true
+            break
+          end
+        elsif b != 32 && b != 9 && b != 10 && b != 13 && b != 11 && b != 12 && b != 0
+          has_non_ws = true
+          break
+        end
+        i += 1
+      end
+      if has_non_ws
+        line = s.byteslice(pos, seg_len)
+        return stripped ? line.strip : line
+      elsif non_ascii
+        line = s.byteslice(pos, seg_len)
+        st = line.strip
+        if ActiveSupport.present?(st)
+          return stripped ? st : line
+        end
+      end
+      pos = end_pos
+    end
+    nil
+  end
+
+  # Single-pass tokenizer for `text.to_s.split(sep).map { |x| x.strip.downcase }.reject(&:blank?).uniq`,
+  # interning normalized ASCII tokens per thread to avoid per-row allocations.
+  RH_TOKEN_INTERN_CAP = 4096
+
+  def self._rh_split_normalized_uniq(text, sep = ",")
+    s = text.is_a?(String) ? text : text.to_s
+    return [] if s.empty?
+    return s.split(sep).map { |t| t.strip.downcase }.reject { |t| ActiveSupport.blank?(t) }.uniq unless sep.bytesize == 1 && s.ascii_only?
+    sep_byte = sep.getbyte(0)
+    intern = Thread.current.thread_variable_get(:rh_split_tokens)
+    if intern.nil?
+      intern = {}
+      Thread.current.thread_variable_set(:rh_split_tokens, intern)
+    end
+    out = []
+    len = s.bytesize
+    pos = 0
+    while pos <= len
+      nxt = s.byteindex(sep, pos)
+      seg_end = nxt.nil? ? len : nxt
+      a = pos
+      b = seg_end
+      while a < b
+        c = s.getbyte(a)
+        break unless c == 32 || c == 9 || c == 10 || c == 13 || c == 11 || c == 12 || c == 0
+        a += 1
+      end
+      while b > a
+        c = s.getbyte(b - 1)
+        break unless c == 32 || c == 9 || c == 10 || c == 13 || c == 11 || c == 12 || c == 0
+        b -= 1
+      end
+      if b > a
+        raw_tok = s.byteslice(a, b - a)
+        hit = intern[raw_tok]
+        if hit.nil?
+          norm = raw_tok.downcase
+          if !norm.empty?
+            intern.clear if intern.size >= RH_TOKEN_INTERN_CAP
+            hit = -norm
+            intern[-raw_tok] = hit
+          end
+        end
+        if !hit.nil? && !out.include?(hit)
+          out << hit
+        end
+      end
+      break if nxt.nil?
+      pos = nxt + 1
+    end
+    out
+  end
+
+  # Prefiltered regex scan for constant regexps with statically required
+  # literal substrings. Avoids `Enumerator` allocation when `full_match` is
+  # true (`to_enum(:scan, re).map { Regexp.last_match[0] }`) and skips Onigmo
+  # altogether via C `String#include?` when the required substring is absent.
+  def self._rh_scan_prefiltered(text, re, exact_lit, ci_re, full_match)
+    s = text.is_a?(String) ? text : text.to_s
+    return [] if s.empty?
+    return [] if exact_lit && !s.include?(exact_lit)
+    return [] if ci_re && !ci_re.match?(s)
+    return s.scan(re) unless full_match
+    out = []
+    pos = 0
+    while (m = re.match(s, pos))
+      out << m[0]
+      nxt = m.end(0)
+      pos = nxt > pos ? nxt : (pos + 1)
+    end
+    out
+  end
+
+  RH_PURE_MEMO_CAP = 2048
+  RH_PURE_MEMO_MAX_ARG_BYTES = 65_536
+
+  # Build a lookup key for `Fiber[:__rh_pure_memo]` when all arguments are
+  # nil or bounded Strings (returns nil to skip memoization otherwise).
+  def self._rh_pure_memo_lookup_key(tag, args)
+    n = args.length
+    return nil if n > 64
+    key = ::Array.new(n + 1)
+    key[0] = tag
+    i = 0
+    while i < n
+      a = args[i]
+      if a.nil?
+        key[i + 1] = nil
+      elsif a.instance_of?(::String)
+        return nil if a.bytesize > RH_PURE_MEMO_MAX_ARG_BYTES
+        key[i + 1] = a
+      else
+        return nil
+      end
+      i += 1
+    end
+    key
+  end
+
+  # Snapshot unfrozen String elements inside a `Fiber[:__rh_pure_memo]` key
+  # before storing so subsequent in-place caller mutation cannot alias cache keys.
+  def self._rh_pure_memo_store(memo, key, val)
+    return val if memo.size >= RH_PURE_MEMO_CAP
+    n = key.length
+    i = 1
+    while i < n
+      s = key[i]
+      key[i] = s.dup.freeze if s.instance_of?(::String) && !s.frozen?
+      i += 1
+    end
+    memo[key.freeze] = val.is_a?(::Array) ? val.dup.freeze : val
+    val
+  end
+
+  def self.json_time(str)
+    _raw_db_time_to_json(str)
   end
 
   # ---- THE TEST CLOCK ------------------------------------------------
@@ -224,7 +498,8 @@ module ActiveSupport
   def self.clock
     frozen = FROZEN_AT[0]
     return Time.at(frozen) if frozen != 0
-    Time.now + TRAVEL_OFFSET[0]
+    off = TRAVEL_OFFSET[0]
+    off == 0 ? Time.now : Time.now + off
   end
 
   def self.now
@@ -581,7 +856,10 @@ class Time
 
   unless method_defined?(:time_zone)
     def time_zone
-      z = ActiveSupport.const_defined?(:RH_TIME_ZONES) ? ActiveSupport::RH_TIME_ZONES[self] : nil
+      z = if ActiveSupport.const_defined?(:RH_TIME_ZONES) &&
+             (!utc? || ActiveSupport.instance_variable_get(:@__rh_utc_alias_tz_count).to_i > 0)
+        ActiveSupport::RH_TIME_ZONES[self]
+      end
       zname = z.nil? ? nil : (z.is_a?(String) ? z : z.name)
       zname = nil if !zname.nil? && utc? && !ActiveSupport::JSON.utc_zone_name?(zname)
       name = if !zname.nil?
@@ -610,8 +888,14 @@ end
 module RoundhouseTimeZoneLifecycle
   def initialize_copy(orig)
     super
-    if ActiveSupport.const_defined?(:RH_TIME_ZONES) && !(zone = ActiveSupport::RH_TIME_ZONES[orig]).nil?
-      ActiveSupport::RH_TIME_ZONES[self] = zone
+    if ActiveSupport.const_defined?(:RH_TIME_ZONES) &&
+       (!orig.utc? || ActiveSupport.instance_variable_get(:@__rh_utc_alias_tz_count).to_i > 0) &&
+       !(zone = ActiveSupport::RH_TIME_ZONES[orig]).nil?
+      if ActiveSupport.respond_to?(:_rh_tag_time_zone)
+        ActiveSupport._rh_tag_time_zone(self, zone)
+      else
+        ActiveSupport::RH_TIME_ZONES[self] = zone
+      end
     end
   end
 
@@ -620,6 +904,7 @@ module RoundhouseTimeZoneLifecycle
   def _dump(limit = -1)
     dumped = super
     return dumped unless ActiveSupport.const_defined?(:RH_TIME_ZONES)
+    return dumped if utc? && ActiveSupport.instance_variable_get(:@__rh_utc_alias_tz_count).to_i == 0
     zone = ActiveSupport::RH_TIME_ZONES[self]
     return dumped if zone.nil?
     tagged = dumped.dup
@@ -636,7 +921,12 @@ module RoundhouseTimeZoneLoad
       base.remove_instance_variable(:@__rh_z)
       t = super(base)
       if ActiveSupport.const_defined?(:RH_TIME_ZONES)
-        ActiveSupport::RH_TIME_ZONES[t] = ActiveSupport.respond_to?(:retain_time_zone_name) ? ActiveSupport.retain_time_zone_name(zname) : zname
+        retained = ActiveSupport.respond_to?(:retain_time_zone_name) ? ActiveSupport.retain_time_zone_name(zname) : zname
+        if ActiveSupport.respond_to?(:_rh_tag_time_zone)
+          ActiveSupport._rh_tag_time_zone(t, retained)
+        else
+          ActiveSupport::RH_TIME_ZONES[t] = retained
+        end
       end
       t
     else

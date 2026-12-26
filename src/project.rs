@@ -14639,7 +14639,7 @@ fn spinel_files(app: &App, fixture: &Path, param_binds: bool, cruby: bool) -> Re
             [rb, rbs]
         })
         .collect();
-    for (path, content) in sort_files(emit::ruby::emit_library(app)) {
+    for (path, content) in sort_files(emit::ruby::emit_library_for_target(app, cruby)) {
         if model_paths.contains(&path)
             && let Some((_, existing)) = files.iter_mut().rev().find(|(p, _)| p == &path)
         {
