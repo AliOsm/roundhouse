@@ -3526,7 +3526,7 @@ impl<'a> BodyTyper<'a> {
                     if block_ret.is_some() {
                         return Ty::Nil;
                     }
-                    return match csv_row(args) {
+                    return match csv_row(call_args) {
                         _ if method.as_str() == "foreach" => Ty::Untyped,
                         Some(Ty::Class { .. }) => csv_class("CSV::Table"),
                         Some(row) => Ty::Array { elem: row.into() },
