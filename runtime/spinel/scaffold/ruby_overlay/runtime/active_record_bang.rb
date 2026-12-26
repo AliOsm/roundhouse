@@ -3579,6 +3579,13 @@ module ActiveRecord
       @busy_handler_timeout
     end
 
+    def transaction_active?
+      _rh_with_bound_pool do
+        dbh = _rh_target_dbh
+        dbh && !dbh.closed? ? !!dbh.transaction_active? : false
+      end
+    end
+
     def execute(sql, *binds)
       _rh_with_bound_pool do
         Db.check_writable!(sql) if defined?(::Db) && ::Db.respond_to?(:check_writable!)
@@ -3613,11 +3620,13 @@ module ActiveRecord
   module RawConnectionPoolTransaction
     def transaction(mode = :deferred)
       _rh_with_bound_pool do
+        key = @pool ? @pool.object_id : :primary
+        depths = (Fiber[:rh_raw_txn_depths] ||= {})
+        raw_depth = depths[key].to_i
         if Db.transaction_open?
-          depth = Db._txn_depth
-          name = "rh_raw_#{depth}"
+          name = "rh_raw_#{Db._txn_depth}_#{raw_depth}"
           Db.exec("SAVEPOINT #{name}")
-          Db._txn_depth = depth + 1
+          depths[key] = raw_depth + 1
           settled = false
           begin
             result = yield
@@ -3629,7 +3638,11 @@ module ActiveRecord
             settled = true
             raise
           ensure
-            Db._txn_depth = depth
+            if raw_depth == 0
+              depths.delete(key)
+            else
+              depths[key] = raw_depth
+            end
             unless settled
               begin
                 if Thread.current.status == "aborting"
@@ -3642,9 +3655,8 @@ module ActiveRecord
             end
           end
         else
-          depth = Db._txn_depth
           Db.exec("BEGIN #{mode.to_s.upcase} TRANSACTION")
-          Db._txn_depth = depth + 1
+          depths[key] = raw_depth + 1
           settled = false
           begin
             result = yield
@@ -3660,7 +3672,11 @@ module ActiveRecord
             settled = true
             raise
           ensure
-            Db._txn_depth = depth
+            if raw_depth == 0
+              depths.delete(key)
+            else
+              depths[key] = raw_depth
+            end
             unless settled
               begin
                 if Thread.current.status == "aborting"

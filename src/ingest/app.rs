@@ -21032,6 +21032,66 @@ fn extract_config_shard_resolver(
         }
     }
 
+    fn is_mutating_call(name: &[u8]) -> bool {
+        if name.ends_with(b"!") || name == b"<<" {
+            return true;
+        }
+        if name.ends_with(b"=")
+            && !matches!(name, b"==" | b"===" | b"!=" | b"<=" | b">=" | b"<=>" | b"=~")
+        {
+            return true;
+        }
+        matches!(
+            name,
+            b"replace"
+                | b"concat"
+                | b"push"
+                | b"pop"
+                | b"shift"
+                | b"unshift"
+                | b"insert"
+                | b"append"
+                | b"prepend"
+                | b"delete"
+                | b"delete_at"
+                | b"delete_if"
+                | b"keep_if"
+                | b"clear"
+                | b"fill"
+                | b"store"
+                | b"update"
+                | b"rehash"
+                | b"force_encoding"
+                | b"setbyte"
+                | b"add"
+                | b"subtract"
+        )
+    }
+
+    fn root_local_receiver(mut node: ruby_prism::Node<'_>) -> Option<String> {
+        loop {
+            if let Some(lv) = node.as_local_variable_read_node() {
+                return Some(super::util::constant_id_str(&lv.name()).to_string());
+            }
+            if let Some(call) = node.as_call_node() {
+                node = call.receiver()?;
+                continue;
+            }
+            if let Some(parens) = node.as_parentheses_node() {
+                let body = parens.body()?;
+                if let Some(stmts) = body.as_statements_node() {
+                    let mut iter = stmts.body().iter();
+                    let first = iter.next()?;
+                    if iter.next().is_none() {
+                        node = first;
+                        continue;
+                    }
+                }
+            }
+            return None;
+        }
+    }
+
     struct LocalWrites {
         writes: Vec<String>,
         shadowed: Vec<String>,
@@ -21092,6 +21152,15 @@ fn extract_config_shard_resolver(
         fn visit_local_variable_target_node(&mut self, node: &ruby_prism::LocalVariableTargetNode<'pr>) {
             let name = super::util::constant_id_str(&node.name()).to_string();
             self.record(name);
+        }
+        fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
+            if is_mutating_call(node.name().as_slice())
+                && let Some(recv) = node.receiver()
+                && let Some(name) = root_local_receiver(recv)
+            {
+                self.record(name);
+            }
+            ruby_prism::visit_call_node(self, node);
         }
         fn visit_class_node(&mut self, _node: &ruby_prism::ClassNode<'pr>) {}
         fn visit_module_node(&mut self, _node: &ruby_prism::ModuleNode<'pr>) {}
@@ -21248,6 +21317,14 @@ fn extract_config_shard_resolver(
                             closure_depth: 0,
                         };
                         ruby_prism::Visit::visit(&mut refs, &lv.value());
+                        // Invalidate any other locals written or mutated inside the RHS.
+                        let mut rhs_writes = LocalWrites::new();
+                        ruby_prism::Visit::visit(&mut rhs_writes, &lv.value());
+                        for w in rhs_writes.writes {
+                            if w != name && !invalidated.contains(&w) {
+                                invalidated.push(w);
+                            }
+                        }
                         // A top-level unconditional reassignment to `name` overrides
                         // any earlier non-linear write to `name`, unless the RHS
                         // itself reads `name` (in which case it still depends on the

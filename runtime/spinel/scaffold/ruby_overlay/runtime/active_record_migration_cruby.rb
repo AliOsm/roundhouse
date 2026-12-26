@@ -3361,7 +3361,17 @@ module ActiveRecord
       def transaction(requires_new: nil, joinable: true)
         with_active_db do
           depth = txn_depth
-          if depth == 0
+          if depth == 0 && transaction_open?
+            # A transaction opened below ActiveRecord (e.g. raw_connection.transaction
+            # or a manual BEGIN) already owns the handle: run unwrapped without
+            # issuing a nested BEGIN or altering AR's txn_depth, matching
+            # ActiveRecord::Base.transaction on the primary connection.
+            begin
+              yield
+            rescue ActiveRecord::Rollback
+              nil
+            end
+          elsif depth == 0
             commit_callbacks = false
             result = nil
             begin

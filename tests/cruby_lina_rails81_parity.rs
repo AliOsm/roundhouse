@@ -372,6 +372,19 @@ test:
             "class ApplicationRecord < ActiveRecord::Base\n  connects_to shards: { default: { writing: :primary }, secondary: { writing: :secondary } }",
         )
         .write(
+            "app/jobs/article_deser_retry_job.rb",
+            r#"class ArticleDeserRetryJob < ApplicationJob
+  self.queue_adapter = :test
+  retry_on ActiveJob::DeserializationError, wait: 0, attempts: 3
+
+  def perform(article)
+    $deser_retry_seen ||= []
+    $deser_retry_seen << article.title
+  end
+end
+"#,
+        )
+        .write(
             "test/integration/lina_shards_test.rb",
             r#"require "test_helper"
 
@@ -477,11 +490,54 @@ class LinaShardsTest < ActionDispatch::IntegrationTest
       assert_equal :early, helper_fn.call
       refute Db.transaction_open?
       assert_includes Article.pluck(:title), "NonLocal Return Raw"
+      # RawConnection#transaction does not inflate AR Db._txn_depth,
+      # while still nesting savepoints safely inside an open raw transaction.
+      assert_equal 0, Db._txn_depth
+      observed_depths = []
+      Article.connection.raw_connection.transaction do
+        observed_depths << Db._txn_depth
+        assert Article.connection.raw_connection.transaction_active?
+        Article.connection.raw_connection.transaction do
+          observed_depths << Db._txn_depth
+          Article.create!(title: "Inside Nested Raw", body: "Long enough body text for validation")
+        end
+      end
+      assert_equal [0, 0], observed_depths
+      assert_includes Article.pluck(:title), "Inside Nested Raw"
+
       # Subsequent transaction succeeds cleanly (previous transaction was settled)
       Article.transaction do
         Article.create!(title: "After NonLocal", body: "Long enough body text for validation")
       end
       assert_includes Article.pluck(:title), "After NonLocal"
+    end
+
+    # retry_on ActiveJob::DeserializationError preserves raw serialized payload arguments across retries
+    $deser_retry_seen = []
+    ActiveJob.clear_held
+    begin
+      missing_id = (Article.maximum(:id) || 0) + 500
+      gid_app = defined?(GlobalID) && GlobalID.respond_to?(:app) && GlobalID.app ? GlobalID.app : "app"
+      payload = {
+        "job_class" => "ArticleDeserRetryJob",
+        "arguments" => [{ "_aj_globalid" => "gid://#{gid_app}/Article/#{missing_id}" }]
+      }
+      j = ArticleDeserRetryJob.new
+      j.deserialize(payload)
+      j.enqueue
+      # First execution fails deserializing missing_id and schedules a retry preserving original arguments
+      ActiveJob.perform_held([])
+      assert_equal [], $deser_retry_seen
+      assert_equal 1, ActiveJob::HELD.size
+      held_meta = ActiveJob::HELD_SERIALIZED[ActiveJob::HELD.first.object_id]
+      assert_equal payload["arguments"], held_meta["arguments"]
+      # Create the record with missing_id, then run the held retry — it must deserialize and succeed
+      Db.exec("INSERT INTO articles (id, title, body, created_at, updated_at) VALUES (#{missing_id}, 'Recovered Article', 'Body long enough for test', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)")
+      ActiveJob.perform_held([])
+      assert_equal ["Recovered Article"], $deser_retry_seen
+    ensure
+      ActiveJob.clear_held
+      $deser_retry_seen = nil
     end
   end
 end
@@ -491,6 +547,7 @@ end
         .assert_passes();
 }
 
+#[cfg(unix)]
 #[test]
 fn shard_resolver_scoping_and_vendor_symlink_containment() {
     use std::os::unix::fs::symlink;
@@ -558,6 +615,32 @@ end
     assert!(
         files.iter().all(|(p, _)| p != "vendor/icons/logo.svg"),
         "expected vendor symlink pointing at config/master.key to be excluded"
+    );
+
+    // Receiver-mutating call on a setup local before shard_resolver= must refuse extraction.
+    std::fs::write(
+        app_dir.join("config/application.rb"),
+        r#"module SecApp
+  class Application < Rails::Application
+    shard = +"primary"
+    shard.replace("secondary")
+    config.active_record.shard_resolver = ->(_request) { shard.to_sym }
+  end
+end
+"#,
+    )
+    .unwrap();
+    let mutated_app = roundhouse::ingest::ingest_app(&app_dir).expect("ingest_app mutated");
+    assert!(
+        mutated_app.shard_resolver_source.is_none(),
+        "expected mutated setup local not to be emitted as shard_resolver_source"
+    );
+    assert!(
+        mutated_app
+            .database_refusals
+            .iter()
+            .any(|r| r.construct == "shard_resolver"),
+        "expected shard_resolver refusal when setup local is mutated in place"
     );
     let _ = std::fs::remove_dir_all(&tmp);
 }
