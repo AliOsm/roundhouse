@@ -951,10 +951,7 @@ module ActionDispatch
 
       def self.copy_stream(src, dst)
         if src.is_a?(ActionDispatch::Http::UploadedFile)
-          prev_pos = src.instance_variable_get(:@read_pos)
-          has_data = !src.instance_variable_get(:@data).nil? && src.instance_variable_get(:@tempfile).nil?
           data = src.read.to_s
-          src.instance_variable_set(:@read_pos, 0) if has_data && prev_pos == 0
           if dst.is_a?(String)
             File.binwrite(dst.to_s, data)
           elsif !dst.respond_to?(:write) && dst.respond_to?(:to_path)

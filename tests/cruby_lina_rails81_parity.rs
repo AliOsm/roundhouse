@@ -424,10 +424,140 @@ class LinaShardsTest < ActionDispatch::IntegrationTest
     assert_equal "lo", uf.read(3, buf)
     assert_nil uf.read(3, buf)
     assert_equal "", buf
+
+    # UploadedFile.copy_stream advances in-memory upload cursor to EOF
+    uf2 = ActionDispatch::Http::UploadedFile.new("abc", "a.txt", "text/plain")
+    dst = StringIO.new
+    ActionDispatch::Http::UploadedFile.copy_stream(uf2, dst)
+    assert_equal "abc", dst.string
+    assert uf2.eof?
+    assert_nil uf2.read(1)
+
+    # atom_feed normalizes Time/Date schema_date via strftime("%Y-%m-%d")
+    feed_xml = ActionView::ViewHelpers.atom_feed(schema_date: Time.utc(2024, 3, 1, 12, 30))
+    assert_includes feed_xml, ",2024-03-01:"
+    refute_includes feed_xml, "12:30"
+
+    # Cable broadcasting_for and remote_connections internal_channel isolate tenants by active shard
+    prim_art = Article.first
+    sec_art = nil
+    ApplicationRecord.connected_to(shard: :secondary, role: :writing) { sec_art = Article.first }
+    prim_addr = ActionCable::Channel::Base.broadcasting_for(prim_art)
+    sec_addr = nil
+    prim_ic = ActionCable::RemoteConnection.new("u1").internal_channel
+    sec_ic = nil
+    ApplicationRecord.connected_to(shard: :secondary, role: :writing) do
+      sec_addr = ActionCable::Channel::Base.broadcasting_for(sec_art)
+      sec_ic = ActionCable::RemoteConnection.new("u1").internal_channel
+    end
+    refute_equal prim_addr, sec_addr
+    assert_includes prim_addr, "shard:default:"
+    assert_includes sec_addr, "shard:secondary:"
+    refute_equal prim_ic, sec_ic
+
+    # Secondary raw_connection.transaction supports nested savepoints and settles on non-local return
+    raw_sec = nil
+    ApplicationRecord.connected_to(shard: :secondary, role: :writing) do
+      raw_sec = Article.connection.raw_connection
+      raw_sec.transaction do
+        assert Db.transaction_open?
+        raw_sec.transaction do
+          assert Db.transaction_open?
+          Article.create!(title: "Nested Raw", body: "Long enough body text for validation")
+        end
+      end
+      assert_includes Article.pluck(:title), "Nested Raw"
+
+      helper_fn = -> do
+        raw_sec.transaction do
+          Article.create!(title: "NonLocal Return Raw", body: "Long enough body text for validation")
+          return :early
+        end
+      end
+      assert_equal :early, helper_fn.call
+      refute Db.transaction_open?
+      assert_includes Article.pluck(:title), "NonLocal Return Raw"
+      # Subsequent transaction succeeds cleanly (previous transaction was settled)
+      Article.transaction do
+        Article.create!(title: "After NonLocal", body: "Long enough body text for validation")
+      end
+      assert_includes Article.pluck(:title), "After NonLocal"
+    end
   end
 end
 "#,
         )
         .run_test("test/models/lina_shards_test.rb")
         .assert_passes();
+}
+
+#[test]
+fn shard_resolver_scoping_and_vendor_symlink_containment() {
+    use std::os::unix::fs::symlink;
+    let tmp = std::env::temp_dir().join(format!(
+        "roundhouse-pr3278-sec-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let app_dir = tmp.join("app");
+    std::fs::create_dir_all(app_dir.join("config")).unwrap();
+    std::fs::create_dir_all(app_dir.join("vendor/icons")).unwrap();
+    std::fs::create_dir_all(app_dir.join("app/models")).unwrap();
+    std::fs::create_dir_all(app_dir.join("app/controllers")).unwrap();
+    std::fs::create_dir_all(app_dir.join("db")).unwrap();
+    std::fs::write(app_dir.join("config/master.key"), "SUPER_SECRET_MASTER_KEY").unwrap();
+    symlink(
+        app_dir.join("config/master.key"),
+        app_dir.join("vendor/icons/logo.svg"),
+    )
+    .unwrap();
+    std::fs::write(app_dir.join("vendor/icons/ok.svg"), "<svg/>").unwrap();
+    std::fs::write(
+        app_dir.join("config/application.rb"),
+        r#"module SecApp
+  class Application < Rails::Application
+    name = :primary
+    chosen = name
+    config.active_record.shard_resolver = ->(_request) { chosen }
+    name = :secondary
+    [1].each { |chosen| chosen = :shadowed }
+  end
+end
+"#,
+    )
+    .unwrap();
+    std::fs::write(app_dir.join("config/routes.rb"), "Rails.application.routes.draw do\nend\n").unwrap();
+    std::fs::write(
+        app_dir.join("db/schema.rb"),
+        "ActiveRecord::Schema.define(version: 1) do\nend\n",
+    )
+    .unwrap();
+
+    let mut app = roundhouse::ingest::ingest_app(&app_dir).expect("ingest_app");
+    assert!(
+        app.database_refusals.iter().all(|r| r.construct != "shard_resolver"),
+        "expected shadowed block param and post-copy write not to refuse shard_resolver: {:?}",
+        app.database_refusals
+    );
+    let resolver_src = app.shard_resolver_source.as_deref().expect("shard_resolver_source");
+    assert!(resolver_src.contains("name = :primary"), "got: {resolver_src}");
+    assert!(resolver_src.contains("chosen = name"), "got: {resolver_src}");
+    assert!(!resolver_src.contains("name = :secondary"), "got: {resolver_src}");
+
+    let _ = roundhouse::session::analyze_and_lower_for(&mut app, roundhouse::project::BuildTarget::Ruby);
+    let files = roundhouse::project::target_files(
+        &app,
+        &app_dir,
+        roundhouse::project::BuildTarget::Ruby,
+    )
+    .expect("target_files");
+    assert!(
+        files.iter().any(|(p, _)| p == "vendor/icons/ok.svg"),
+        "expected regular vendor file to be emitted"
+    );
+    assert!(
+        files.iter().all(|(p, _)| p != "vendor/icons/logo.svg"),
+        "expected vendor symlink pointing at config/master.key to be excluded"
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
 }

@@ -432,6 +432,16 @@ module Db
     @default_shard || :default
   end
 
+  def self.routed?
+    @routed == true
+  end
+
+  def self.active_shard_tag
+    return nil unless @routed == true
+    s = scope_shard(false)
+    s.nil? ? nil : s.to_s
+  end
+
   def self.scopes
     stack = Thread.current[:db_scopes]
     if stack.nil?

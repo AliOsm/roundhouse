@@ -215,6 +215,11 @@ module Main
       return not_found_response(request[:params]["format"].to_s, request_path, request, env)
     end
     if matched.controller == :__rh_rack_endpoint && RouteTable.respond_to?(:rack_endpoint)
+      allowed_rack = env["roundhouse.actions"]
+      if !allowed_rack.nil? && !allowed_rack.include?("#{matched.controller}##{matched.action}")
+        env["roundhouse.declined"] = true
+        return [404, "", "text/html; charset=utf-8", nil, {}, {}, {}, {}, {}]
+      end
       require "stringio" unless defined?(StringIO)
       raw_body = request[:raw_body]
       rk_env = if !raw_body.nil? && (!raw_body.empty? || !env["rack.input"].respond_to?(:read))

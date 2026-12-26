@@ -3240,20 +3240,22 @@ module ActiveRecord
       def transaction_open?
         dbh = @mutex.synchronize { @handles_by_thread[Thread.current] }
         return false unless dbh && !dbh.closed?
-        return false unless txn_depth > 0 || @write_mutex.synchronize { @write_owner.equal?(Fiber.current) }
         dbh.transaction_active?
       end
 
       def with_write_permit
         fiber = Fiber.current
         already = false
-        timeout_s = (@busy_timeout_ms && @busy_timeout_ms > 0 ? @busy_timeout_ms : 5000) / 1000.0
-        deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + timeout_s
+        timeout_ms = @timeout.nil? ? 5000 : @timeout.to_i
+        deadline = timeout_ms > 0 ? (Process.clock_gettime(Process::CLOCK_MONOTONIC) + timeout_ms / 1000.0) : nil
         @write_mutex.synchronize do
           if @write_owner.equal?(fiber)
             already = true
           else
             until @write_owner.nil? || !@write_owner.alive?
+              if deadline.nil?
+                Db.raise_statement_error("database is locked", true)
+              end
               rem = deadline - Process.clock_gettime(Process::CLOCK_MONOTONIC)
               if rem <= 0
                 Db.raise_statement_error("database is locked", true)

@@ -20931,7 +20931,9 @@ fn extract_config_shard_resolver(
 
     struct FreeLocals {
         reads: Vec<String>,
+        closure_reads: Vec<String>,
         bound: Vec<String>,
+        closure_depth: usize,
     }
     impl<'pr> ruby_prism::Visit<'pr> for FreeLocals {
         fn visit_block_node(&mut self, node: &ruby_prism::BlockNode<'pr>) {
@@ -20942,7 +20944,9 @@ fn extract_config_shard_resolver(
                     self.bound.push(name);
                 }
             }
+            self.closure_depth += 1;
             ruby_prism::visit_block_node(self, node);
+            self.closure_depth -= 1;
             self.bound.truncate(mark);
         }
         fn visit_lambda_node(&mut self, node: &ruby_prism::LambdaNode<'pr>) {
@@ -20953,7 +20957,9 @@ fn extract_config_shard_resolver(
                     self.bound.push(name);
                 }
             }
+            self.closure_depth += 1;
             ruby_prism::visit_lambda_node(self, node);
+            self.closure_depth -= 1;
             self.bound.truncate(mark);
         }
         fn visit_local_variable_write_node(&mut self, node: &ruby_prism::LocalVariableWriteNode<'pr>) {
@@ -20965,8 +20971,13 @@ fn extract_config_shard_resolver(
         }
         fn visit_local_variable_read_node(&mut self, node: &ruby_prism::LocalVariableReadNode<'pr>) {
             let name = super::util::constant_id_str(&node.name()).to_string();
-            if !self.bound.contains(&name) && !self.reads.contains(&name) {
-                self.reads.push(name);
+            if !self.bound.contains(&name) {
+                if !self.reads.contains(&name) {
+                    self.reads.push(name.clone());
+                }
+                if self.closure_depth > 0 && !self.closure_reads.contains(&name) {
+                    self.closure_reads.push(name);
+                }
             }
         }
         fn visit_required_parameter_node(&mut self, node: &ruby_prism::RequiredParameterNode<'pr>) {
@@ -21021,41 +21032,66 @@ fn extract_config_shard_resolver(
         }
     }
 
-    struct LocalWrites(Vec<String>);
+    struct LocalWrites {
+        writes: Vec<String>,
+        shadowed: Vec<String>,
+    }
+    impl LocalWrites {
+        fn new() -> Self {
+            Self { writes: Vec::new(), shadowed: Vec::new() }
+        }
+        fn record(&mut self, name: String) {
+            if !self.shadowed.contains(&name) && !self.writes.contains(&name) {
+                self.writes.push(name);
+            }
+        }
+    }
     impl<'pr> ruby_prism::Visit<'pr> for LocalWrites {
+        fn visit_block_node(&mut self, node: &ruby_prism::BlockNode<'pr>) {
+            let mark = self.shadowed.len();
+            for local in &node.locals() {
+                let name = super::util::constant_id_str(&local).to_string();
+                if !self.shadowed.contains(&name) {
+                    self.shadowed.push(name);
+                }
+            }
+            ruby_prism::visit_block_node(self, node);
+            self.shadowed.truncate(mark);
+        }
+        fn visit_lambda_node(&mut self, node: &ruby_prism::LambdaNode<'pr>) {
+            let mark = self.shadowed.len();
+            for local in &node.locals() {
+                let name = super::util::constant_id_str(&local).to_string();
+                if !self.shadowed.contains(&name) {
+                    self.shadowed.push(name);
+                }
+            }
+            ruby_prism::visit_lambda_node(self, node);
+            self.shadowed.truncate(mark);
+        }
         fn visit_local_variable_write_node(&mut self, node: &ruby_prism::LocalVariableWriteNode<'pr>) {
             let name = super::util::constant_id_str(&node.name()).to_string();
-            if !self.0.contains(&name) {
-                self.0.push(name);
-            }
+            self.record(name);
             ruby_prism::visit_local_variable_write_node(self, node);
         }
         fn visit_local_variable_operator_write_node(&mut self, node: &ruby_prism::LocalVariableOperatorWriteNode<'pr>) {
             let name = super::util::constant_id_str(&node.name()).to_string();
-            if !self.0.contains(&name) {
-                self.0.push(name);
-            }
+            self.record(name);
             ruby_prism::visit_local_variable_operator_write_node(self, node);
         }
         fn visit_local_variable_or_write_node(&mut self, node: &ruby_prism::LocalVariableOrWriteNode<'pr>) {
             let name = super::util::constant_id_str(&node.name()).to_string();
-            if !self.0.contains(&name) {
-                self.0.push(name);
-            }
+            self.record(name);
             ruby_prism::visit_local_variable_or_write_node(self, node);
         }
         fn visit_local_variable_and_write_node(&mut self, node: &ruby_prism::LocalVariableAndWriteNode<'pr>) {
             let name = super::util::constant_id_str(&node.name()).to_string();
-            if !self.0.contains(&name) {
-                self.0.push(name);
-            }
+            self.record(name);
             ruby_prism::visit_local_variable_and_write_node(self, node);
         }
         fn visit_local_variable_target_node(&mut self, node: &ruby_prism::LocalVariableTargetNode<'pr>) {
             let name = super::util::constant_id_str(&node.name()).to_string();
-            if !self.0.contains(&name) {
-                self.0.push(name);
-            }
+            self.record(name);
         }
         fn visit_class_node(&mut self, _node: &ruby_prism::ClassNode<'pr>) {}
         fn visit_module_node(&mut self, _node: &ruby_prism::ModuleNode<'pr>) {}
@@ -21074,61 +21110,107 @@ fn extract_config_shard_resolver(
         None
     }
 
+    struct ScopedAssign {
+        stmt_idx: usize,
+        name: String,
+        src: String,
+        deps: Vec<String>,
+        closure_deps: Vec<String>,
+        invalidated_before: Vec<String>,
+    }
+
     struct Finder {
         source: Option<String>,
         unresolved: Option<(usize, usize, String)>,
     }
     impl Finder {
-        fn resolve_with_scope(
+        fn resolve_with_scope<'pr>(
             &mut self,
-            call: &ruby_prism::CallNode<'_>,
-            rhs: &ruby_prism::Node<'_>,
-            assigns: &[(String, String, Vec<String>)],
-            invalidated: &[String],
+            call: &ruby_prism::CallNode<'pr>,
+            rhs: &ruby_prism::Node<'pr>,
+            assigns: &[ScopedAssign],
+            stmts: &[ruby_prism::Node<'pr>],
+            call_stmt_idx: usize,
+            invalidated_before_call: &[String],
         ) {
             let Ok(src) = std::str::from_utf8(rhs.location().as_slice()) else {
                 return;
             };
-            let mut refs = FreeLocals { reads: Vec::new(), bound: Vec::new() };
+            let mut refs = FreeLocals {
+                reads: Vec::new(),
+                closure_reads: Vec::new(),
+                bound: Vec::new(),
+                closure_depth: 0,
+            };
             ruby_prism::Visit::visit(&mut refs, rhs);
             if refs.reads.is_empty() {
                 self.source = Some(src.trim().to_string());
                 return;
             }
-            let mut needed = refs.reads;
+            // Collect writes occurring strictly after any given statement index.
+            let written_after = |after_stmt_idx: usize, var: &str| -> bool {
+                let mut lw = LocalWrites::new();
+                for s in stmts.iter().skip(after_stmt_idx + 1) {
+                    ruby_prism::Visit::visit(&mut lw, s);
+                }
+                lw.writes.iter().any(|w| w == var)
+            };
+            // Each queued item is `(var_name, max_assign_idx_exclusive, retained_by_closure, ref_stmt_idx)`.
+            let mut needed: Vec<(String, usize, bool, usize)> = refs
+                .reads
+                .iter()
+                .map(|r| {
+                    let retained = refs.closure_reads.contains(r);
+                    (r.clone(), assigns.len(), retained, call_stmt_idx)
+                })
+                .collect();
             let mut selected: Vec<bool> = vec![false; assigns.len()];
             let mut idx = 0;
             while idx < needed.len() {
-                let var = needed[idx].clone();
+                let (var, limit, retained, ref_stmt_idx) = needed[idx].clone();
                 idx += 1;
-                if invalidated.contains(&var) {
+                if retained && written_after(ref_stmt_idx, &var) {
                     let loc = call.location();
                     self.unresolved = Some((loc.start_offset(), loc.end_offset(), var));
                     return;
                 }
-                let mut found = false;
-                for (j, (name, _, deps)) in assigns.iter().enumerate() {
-                    if name == &var {
-                        selected[j] = true;
-                        found = true;
-                        for d in deps {
-                            if !needed.contains(d) {
-                                needed.push(d.clone());
-                            }
+                let invalid_set = if limit == assigns.len() {
+                    invalidated_before_call
+                } else {
+                    assigns[limit].invalidated_before.as_slice()
+                };
+                if invalid_set.iter().any(|iv| iv == &var) {
+                    let loc = call.location();
+                    self.unresolved = Some((loc.start_offset(), loc.end_offset(), var));
+                    return;
+                }
+                let Some(found_j) = assigns[..limit].iter().rposition(|a| a.name == var) else {
+                    let loc = call.location();
+                    self.unresolved = Some((loc.start_offset(), loc.end_offset(), var));
+                    return;
+                };
+                if retained && written_after(assigns[found_j].stmt_idx, &var) {
+                    let loc = call.location();
+                    self.unresolved = Some((loc.start_offset(), loc.end_offset(), var));
+                    return;
+                }
+                if !selected[found_j] {
+                    selected[found_j] = true;
+                    let a = &assigns[found_j];
+                    for d in &a.deps {
+                        let dep_retained = a.closure_deps.contains(d);
+                        let item = (d.clone(), found_j, dep_retained, a.stmt_idx);
+                        if !needed.contains(&item) {
+                            needed.push(item);
                         }
                     }
                 }
-                if !found {
-                    let loc = call.location();
-                    self.unresolved = Some((loc.start_offset(), loc.end_offset(), var));
-                    return;
-                }
             }
             let mut block = String::from("begin\n");
-            for (j, (_, assign_src, _)) in assigns.iter().enumerate() {
+            for (j, a) in assigns.iter().enumerate() {
                 if selected[j] {
                     block.push_str("  ");
-                    block.push_str(assign_src);
+                    block.push_str(&a.src);
                     block.push('\n');
                 }
             }
@@ -21143,7 +21225,7 @@ fn extract_config_shard_resolver(
             if self.source.is_some() || self.unresolved.is_some() {
                 return;
             }
-            let mut assigns: Vec<(String, String, Vec<String>)> = Vec::new();
+            let mut assigns: Vec<ScopedAssign> = Vec::new();
             let mut invalidated: Vec<String> = Vec::new();
             let stmts: Vec<_> = node.body().iter().collect();
             for (idx, stmt) in stmts.iter().enumerate() {
@@ -21153,37 +21235,47 @@ fn extract_config_shard_resolver(
                 if let Some(call) = stmt.as_call_node()
                     && let Some(rhs) = is_shard_resolver_call(&call)
                 {
-                    let mut later_writes = LocalWrites(Vec::new());
-                    for later in &stmts[idx + 1..] {
-                        ruby_prism::Visit::visit(&mut later_writes, later);
-                    }
-                    for w in later_writes.0 {
-                        if !invalidated.contains(&w) {
-                            invalidated.push(w);
-                        }
-                    }
-                    self.resolve_with_scope(&call, &rhs, &assigns, &invalidated);
+                    self.resolve_with_scope(&call, &rhs, &assigns, &stmts, idx, &invalidated);
                     return;
                 }
                 if let Some(lv) = stmt.as_local_variable_write_node() {
                     if let Ok(src) = std::str::from_utf8(stmt.location().as_slice()) {
                         let name = super::util::constant_id_str(&lv.name()).to_string();
-                        let mut refs = FreeLocals { reads: Vec::new(), bound: Vec::new() };
+                        let mut refs = FreeLocals {
+                            reads: Vec::new(),
+                            closure_reads: Vec::new(),
+                            bound: Vec::new(),
+                            closure_depth: 0,
+                        };
                         ruby_prism::Visit::visit(&mut refs, &lv.value());
-                        // Self-referential or shadowed-after-invalidation writes stay invalidated.
-                        if invalidated.contains(&name) || refs.reads.contains(&name) {
+                        // A top-level unconditional reassignment to `name` overrides
+                        // any earlier non-linear write to `name`, unless the RHS
+                        // itself reads `name` (in which case it still depends on the
+                        // earlier value).
+                        let inv_before = invalidated.clone();
+                        if !refs.reads.contains(&name) {
+                            invalidated.retain(|iv| iv != &name);
+                        }
+                        if refs.reads.iter().any(|r| inv_before.contains(r)) {
                             if !invalidated.contains(&name) {
                                 invalidated.push(name);
                             }
                         } else {
-                            assigns.push((name, src.trim().to_string(), refs.reads));
+                            assigns.push(ScopedAssign {
+                                stmt_idx: idx,
+                                name,
+                                src: src.trim().to_string(),
+                                deps: refs.reads,
+                                closure_deps: refs.closure_reads,
+                                invalidated_before: inv_before,
+                            });
                         }
                     }
                     continue;
                 }
-                let mut writes = LocalWrites(Vec::new());
+                let mut writes = LocalWrites::new();
                 ruby_prism::Visit::visit(&mut writes, stmt);
-                for w in writes.0 {
+                for w in writes.writes {
                     if !invalidated.contains(&w) {
                         invalidated.push(w);
                     }
@@ -21196,7 +21288,7 @@ fn extract_config_shard_resolver(
                 return;
             }
             if let Some(rhs) = is_shard_resolver_call(node) {
-                self.resolve_with_scope(node, &rhs, &[], &[]);
+                self.resolve_with_scope(node, &rhs, &[], &[], 0, &[]);
                 return;
             }
             ruby_prism::visit_call_node(self, node);

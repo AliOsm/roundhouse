@@ -14577,21 +14577,7 @@ fn spinel_files(app: &App, fixture: &Path, param_binds: bool, cruby: bool) -> Re
     // and applying the same secret/credential exclusions as `walk_data_files_into`.
     let vendor = fixture.join("vendor");
     if vendor.exists() {
-        let before = files.len();
-        walk_dir_into_skipping(&vendor, "vendor/", &["bundle", "cache", "gems"], &mut files)?;
-        let mut kept = files.split_off(before);
-        kept.retain(|(rel, content)| {
-            let parts = rel.split('/');
-            if parts.clone().any(|part| is_secret_data_name(part)) {
-                return false;
-            }
-            let name = rel.rsplit('/').next().unwrap_or(rel.as_str());
-            if is_yaml_name(name) && yaml_contains_literal_credentials(content) {
-                return false;
-            }
-            true
-        });
-        files.extend(kept);
+        walk_vendor_files_into(fixture, &vendor, &mut files)?;
     }
     // The app's own stylesheets — the two Propshaft roots `app.stylesheets`
     // is ingested from, so the files and the names the layout links are
@@ -19087,6 +19073,117 @@ fn walk_dir_into_skipping(
                     Err(_) => continue,
                 };
                 out.push((nested, content));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn walk_vendor_files_into(
+    app_root: &Path,
+    vendor_root: &Path,
+    out: &mut Vec<(String, String)>,
+) -> Result<(), String> {
+    const VENDOR_SKIP_DIRS: &[&str] = &["bundle", "cache", "gems"];
+    fn canonical_target_allowed(
+        canonical_root: Option<&Path>,
+        target: &Path,
+        is_dir: bool,
+    ) -> bool {
+        let Some(inside) = canonical_root.and_then(|r| target.strip_prefix(r).ok()) else {
+            return false;
+        };
+        let parts: Vec<String> = inside
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect();
+        if parts.is_empty() {
+            return false;
+        }
+        let excluded = parts.iter().enumerate().any(|(i, part)| {
+            let part_is_dir = i + 1 < parts.len() || is_dir;
+            part.starts_with('.')
+                || is_secret_data_name(part)
+                || (part_is_dir
+                    && (((i > 0 || part != "vendor") && SKIP_DIRS.contains(&part.as_str()))
+                        || VENDOR_SKIP_DIRS.contains(&part.as_str())))
+                || (i == 0 && part_is_dir && (part == "sorbet" || part == "out"))
+        });
+        !excluded && !parts.join("/").eq_ignore_ascii_case("config/database.yml")
+    }
+
+    let root_meta = match fs::symlink_metadata(vendor_root) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("failed to inspect {}: {e}", vendor_root.display())),
+    };
+    let canonical_root = fs::canonicalize(app_root).ok();
+    let Ok(canonical_vendor) = fs::canonicalize(vendor_root) else {
+        return Ok(());
+    };
+    if !canonical_target_allowed(canonical_root.as_deref(), &canonical_vendor, true) {
+        return Ok(());
+    }
+    if root_meta.file_type().is_symlink() {
+        if !fs::metadata(&canonical_vendor).is_ok_and(|m| m.is_dir()) {
+            return Ok(());
+        }
+    } else if !root_meta.file_type().is_dir() {
+        return Ok(());
+    }
+
+    let mut stack = vec![(vendor_root.to_path_buf(), "vendor/".to_string())];
+    let mut visited: crate::det::HashSet<std::path::PathBuf> = crate::det::HashSet::default();
+    while let Some((dir, prefix)) = stack.pop() {
+        let Ok(canonical_dir) = fs::canonicalize(&dir) else {
+            continue;
+        };
+        if !canonical_target_allowed(canonical_root.as_deref(), &canonical_dir, true)
+            || !visited.insert(canonical_dir)
+        {
+            continue;
+        }
+        let read_dir = fs::read_dir(&dir)
+            .map_err(|e| format!("read {}: {e}", dir.display()))?;
+        let mut entries = Vec::new();
+        for entry in read_dir {
+            entries.push(entry.map_err(|e| format!("read entry: {e}"))?);
+        }
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') || is_secret_data_name(&name) {
+                continue;
+            }
+            let path = entry.path();
+            let ty = entry.file_type().map_err(|e| format!("stat: {e}"))?;
+            if ty.is_dir() {
+                if VENDOR_SKIP_DIRS.contains(&name.as_str()) || SKIP_DIRS.contains(&name.as_str()) {
+                    continue;
+                }
+                stack.push((path, format!("{prefix}{name}/")));
+            } else if ty.is_file()
+                || (ty.is_symlink() && fs::metadata(&path).is_ok_and(|m| m.is_file()))
+            {
+                let Ok(canonical_target) = fs::canonicalize(&path) else {
+                    continue;
+                };
+                if !canonical_target_allowed(canonical_root.as_deref(), &canonical_target, false) {
+                    continue;
+                }
+                let content = match fs::read_to_string(&path) {
+                    Ok(s) => s,
+                    Err(_) => continue,
+                };
+                let target_name = canonical_target
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned());
+                let is_yaml = is_yaml_name(&name)
+                    || target_name.as_deref().is_some_and(is_yaml_name);
+                if is_yaml && yaml_contains_literal_credentials(&content) {
+                    continue;
+                }
+                out.push((format!("{prefix}{name}"), content));
             }
         }
     }

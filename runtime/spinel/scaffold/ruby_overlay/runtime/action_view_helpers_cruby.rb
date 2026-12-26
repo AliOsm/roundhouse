@@ -1759,7 +1759,14 @@ module ActionView
         req_host = req.respond_to?(:host) ? req.host.to_s : nil
         req_path = req.respond_to?(:path) ? req.path.to_s : nil
       end
-      schema_date = (opts[:schema_date] || "2005").to_s
+      raw_schema_date = opts[:schema_date]
+      schema_date = if raw_schema_date.nil?
+        "2005"
+      elsif raw_schema_date.respond_to?(:strftime)
+        raw_schema_date.strftime("%Y-%m-%d")
+      else
+        raw_schema_date.to_s
+      end
       tag_host = (!req_host.nil? && !req_host.empty?) ? req_host : "roundhouse"
       tag_path = (!req_path.nil? && !req_path.empty?) ? req_path : "/feed"
       feed_id = opts[:id] || "tag:#{tag_host},#{schema_date}:#{tag_path}"

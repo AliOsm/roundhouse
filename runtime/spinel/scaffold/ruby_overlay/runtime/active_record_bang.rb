@@ -3611,8 +3611,69 @@ module ActiveRecord
   end
 
   module RawConnectionPoolTransaction
-    def transaction(mode = :deferred, &block)
-      _rh_with_bound_pool { super(mode, &block) }
+    def transaction(mode = :deferred)
+      _rh_with_bound_pool do
+        if Db.transaction_open?
+          depth = Db._txn_depth
+          name = "rh_raw_#{depth}"
+          Db.exec("SAVEPOINT #{name}")
+          Db._txn_depth = depth + 1
+          settled = false
+          begin
+            result = yield
+            Db.exec("RELEASE SAVEPOINT #{name}")
+            settled = true
+            result
+          rescue Exception
+            RawConnection._rollback_savepoint(name)
+            settled = true
+            raise
+          ensure
+            Db._txn_depth = depth
+            unless settled
+              begin
+                if Thread.current.status == "aborting"
+                  RawConnection._rollback_savepoint(name)
+                else
+                  Db.exec("RELEASE SAVEPOINT #{name}")
+                end
+              rescue StandardError
+              end
+            end
+          end
+        else
+          depth = Db._txn_depth
+          Db.exec("BEGIN #{mode.to_s.upcase} TRANSACTION")
+          Db._txn_depth = depth + 1
+          settled = false
+          begin
+            result = yield
+            Db.exec("COMMIT")
+            settled = true
+            result
+          rescue Exception
+            begin
+              Db.exec("ROLLBACK")
+            rescue StandardError
+              # SQLite may have ended the transaction itself already.
+            end
+            settled = true
+            raise
+          ensure
+            Db._txn_depth = depth
+            unless settled
+              begin
+                if Thread.current.status == "aborting"
+                  Db.exec("ROLLBACK")
+                else
+                  Db.exec("COMMIT")
+                end
+              rescue StandardError
+              end
+            end
+          end
+        end
+      end
     end
   end
   RawConnection.prepend(RawConnectionPoolTransaction) unless RawConnection.ancestors.include?(RawConnectionPoolTransaction)

@@ -55,11 +55,11 @@ fn spinel_registers_each_shard_and_role_and_no_other_target_takes_the_app() {
 
     let checked = shards().check_errors();
     assert_eq!(checked.len(), 1, "{checked:#?}");
-    assert!(checked[0].contains("only the spinel target's runtime opens them"), "{checked:#?}");
+    assert!(checked[0].contains("only the spinel and ruby targets' runtimes open them"), "{checked:#?}");
     let (_, ruby) = shards().emit(BuildTarget::Ruby);
     assert!(ruby.is_empty(), "{ruby:#?}");
     let (_, jruby) = shards().emit(BuildTarget::Jruby);
-    assert!(jruby.iter().any(|e| e.contains("only the spinel target's runtime opens them")), "{jruby:#?}");
+    assert!(jruby.iter().any(|e| e.contains("only the spinel and ruby targets' runtimes open them")), "{jruby:#?}");
 }
 
 /// The emitted app's generated route region, run in Ruby inside `module Db`
@@ -262,7 +262,7 @@ fn a_primary_writer_with_a_reading_role_routes_once_a_block_reads_from_it() {
     let (_, ruby) = contract::app(&record, report).emit(BuildTarget::Ruby);
     assert!(ruby.is_empty(), "{ruby:#?}");
     let (_, jruby) = contract::app(&record, report).emit(BuildTarget::Jruby);
-    assert!(jruby.iter().any(|e| e.contains("only the spinel target's runtime opens them")), "{jruby:#?}");
+    assert!(jruby.iter().any(|e| e.contains("only the spinel and ruby targets' runtimes open them")), "{jruby:#?}");
 }
 
 /// Each shape outside the carried one keeps its error on Spinel, and no
