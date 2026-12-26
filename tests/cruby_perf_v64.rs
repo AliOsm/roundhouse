@@ -449,7 +449,7 @@ class PerfV64Test < ActiveSupport::TestCase
     assert_equal true, Note.head_decides?("\nHello\nWorld")
     assert_equal false, Note.head_decides?("Hello without newline")
 
-    assert_equal ["backend", "v360", "bug"], Note.tag_list_of(" Backend , V360, , backend , bug ")
+    assert_equal ["backend", "rails", "bug"], Note.tag_list_of(" Backend , Rails, , backend , bug ")
     assert_equal [], Note.tag_list_of("")
     assert_equal [], Note.tag_list_of(" , , ")
 
