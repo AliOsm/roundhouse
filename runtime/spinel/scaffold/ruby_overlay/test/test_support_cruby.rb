@@ -1259,15 +1259,29 @@ module ActiveJob
         name
       end
       meta = defined?(ActiveJob::HELD_SERIALIZED) ? ActiveJob::HELD_SERIALIZED[work.object_id] : nil
-      args = if meta && meta.key?("_rh_raw_args")
+      has_raw_args = meta.is_a?(Hash) && meta.key?("_rh_raw_args")
+      has_serialized_args = !has_raw_args && meta.is_a?(Hash) && meta["arguments"].is_a?(Array)
+      args = if has_raw_args
         raw_a = meta["_rh_raw_args"] || []
         raw_kw = meta["_rh_raw_kwargs"] || {}
         raw_kw.empty? ? raw_a.dup : (raw_a + [raw_kw])
+      elsif has_serialized_args
+        if defined?(ActiveJob::Arguments) && ActiveJob::Arguments.respond_to?(:deserialize)
+          begin
+            ActiveJob::Arguments.deserialize(meta["arguments"])
+          rescue StandardError
+            meta["arguments"].dup
+          end
+        else
+          meta["arguments"].dup
+        end
       else
         __rh_extract_held_args(klass, work)
       end
       scheduled = at && at > 0.0 ? at : nil
-      serialized_args = if defined?(ActiveJob::Arguments) && ActiveJob::Arguments.respond_to?(:serialize)
+      serialized_args = if has_serialized_args
+        meta["arguments"].dup
+      elsif defined?(ActiveJob::Arguments) && ActiveJob::Arguments.respond_to?(:serialize)
         begin
           ActiveJob::Arguments.serialize(args)
         rescue StandardError

@@ -21068,14 +21068,32 @@ fn extract_config_shard_resolver(
         )
     }
 
+    fn is_interior_ref_call(name: &[u8]) -> bool {
+        is_mutating_call(name)
+            || matches!(
+                name,
+                b"[]"
+                    | b"dig"
+                    | b"fetch"
+                    | b"at"
+                    | b"first"
+                    | b"last"
+                    | b"values"
+                    | b"tap"
+            )
+    }
+
     fn root_local_receiver(mut node: ruby_prism::Node<'_>) -> Option<String> {
         loop {
             if let Some(lv) = node.as_local_variable_read_node() {
                 return Some(super::util::constant_id_str(&lv.name()).to_string());
             }
             if let Some(call) = node.as_call_node() {
-                node = call.receiver()?;
-                continue;
+                if is_interior_ref_call(call.name().as_slice()) {
+                    node = call.receiver()?;
+                    continue;
+                }
+                return None;
             }
             if let Some(parens) = node.as_parentheses_node() {
                 let body = parens.body()?;
@@ -21094,15 +21112,26 @@ fn extract_config_shard_resolver(
 
     struct LocalWrites {
         writes: Vec<String>,
+        mutations: Vec<String>,
         shadowed: Vec<String>,
     }
     impl LocalWrites {
         fn new() -> Self {
-            Self { writes: Vec::new(), shadowed: Vec::new() }
+            Self { writes: Vec::new(), mutations: Vec::new(), shadowed: Vec::new() }
         }
         fn record(&mut self, name: String) {
             if !self.shadowed.contains(&name) && !self.writes.contains(&name) {
                 self.writes.push(name);
+            }
+        }
+        fn record_mutation(&mut self, name: String) {
+            if !self.shadowed.contains(&name) {
+                if !self.writes.contains(&name) {
+                    self.writes.push(name.clone());
+                }
+                if !self.mutations.contains(&name) {
+                    self.mutations.push(name);
+                }
             }
         }
     }
@@ -21158,7 +21187,7 @@ fn extract_config_shard_resolver(
                 && let Some(recv) = node.receiver()
                 && let Some(name) = root_local_receiver(recv)
             {
-                self.record(name);
+                self.record_mutation(name);
             }
             ruby_prism::visit_call_node(self, node);
         }
@@ -21216,13 +21245,28 @@ fn extract_config_shard_resolver(
                 self.source = Some(src.trim().to_string());
                 return;
             }
-            // Collect writes occurring strictly after any given statement index.
+            // Collect discarded writes/mutations occurring strictly after a statement,
+            // excluding the preserved `shard_resolver=` statement itself (whose body
+            // stays in the emitted resolver).
             let written_after = |after_stmt_idx: usize, var: &str| -> bool {
                 let mut lw = LocalWrites::new();
-                for s in stmts.iter().skip(after_stmt_idx + 1) {
+                for (i, s) in stmts.iter().enumerate().skip(after_stmt_idx + 1) {
+                    if i == call_stmt_idx {
+                        continue;
+                    }
                     ruby_prism::Visit::visit(&mut lw, s);
                 }
                 lw.writes.iter().any(|w| w == var)
+            };
+            let mutated_after = |after_stmt_idx: usize, var: &str| -> bool {
+                let mut lw = LocalWrites::new();
+                for (i, s) in stmts.iter().enumerate().skip(after_stmt_idx + 1) {
+                    if i == call_stmt_idx {
+                        continue;
+                    }
+                    ruby_prism::Visit::visit(&mut lw, s);
+                }
+                lw.mutations.iter().any(|w| w == var)
             };
             // Each queued item is `(var_name, max_assign_idx_exclusive, retained_by_closure, ref_stmt_idx)`.
             let mut needed: Vec<(String, usize, bool, usize)> = refs
@@ -21238,7 +21282,7 @@ fn extract_config_shard_resolver(
             while idx < needed.len() {
                 let (var, limit, retained, ref_stmt_idx) = needed[idx].clone();
                 idx += 1;
-                if retained && written_after(ref_stmt_idx, &var) {
+                if (retained && written_after(ref_stmt_idx, &var)) || mutated_after(ref_stmt_idx, &var) {
                     let loc = call.location();
                     self.unresolved = Some((loc.start_offset(), loc.end_offset(), var));
                     return;
@@ -21317,7 +21361,11 @@ fn extract_config_shard_resolver(
                             closure_depth: 0,
                         };
                         ruby_prism::Visit::visit(&mut refs, &lv.value());
-                        // Invalidate any other locals written or mutated inside the RHS.
+                        // Snapshot invalidated bindings BEFORE RHS side effects so a
+                        // dependency read during this RHS (e.g. `shard = raw.downcase!`)
+                        // checks the state prior to the statement, while `raw` is marked
+                        // invalidated for subsequent statements.
+                        let inv_before = invalidated.clone();
                         let mut rhs_writes = LocalWrites::new();
                         ruby_prism::Visit::visit(&mut rhs_writes, &lv.value());
                         for w in rhs_writes.writes {
@@ -21329,7 +21377,6 @@ fn extract_config_shard_resolver(
                         // any earlier non-linear write to `name`, unless the RHS
                         // itself reads `name` (in which case it still depends on the
                         // earlier value).
-                        let inv_before = invalidated.clone();
                         if !refs.reads.contains(&name) {
                             invalidated.retain(|iv| iv != &name);
                         }

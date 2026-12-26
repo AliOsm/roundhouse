@@ -3361,17 +3361,17 @@ module ActiveRecord
       def transaction(requires_new: nil, joinable: true)
         with_active_db do
           depth = txn_depth
-          if depth == 0 && transaction_open?
+          wants_new = requires_new ? true : false
+          if depth == 0 && transaction_open? && !wants_new
             # A transaction opened below ActiveRecord (e.g. raw_connection.transaction
-            # or a manual BEGIN) already owns the handle: run unwrapped without
-            # issuing a nested BEGIN or altering AR's txn_depth, matching
-            # ActiveRecord::Base.transaction on the primary connection.
+            # or a manual BEGIN) already owns the handle; run unwrapped unless
+            # `requires_new: true` asked for a savepoint.
             begin
               yield
             rescue ActiveRecord::Rollback
               nil
             end
-          elsif depth == 0
+          elsif depth == 0 && !transaction_open?
             commit_callbacks = false
             result = nil
             begin
@@ -3452,7 +3452,6 @@ module ActiveRecord
             result
           else
             parent_joinable = ActiveRecord::Base._txn_parent_joinable?(depth)
-            wants_new = requires_new ? true : false
             open_savepoint = wants_new || !parent_joinable
             sp = open_savepoint ? "rh_sec_sp_#{depth}_#{SecureRandom.hex(3)}" : nil
             run_callbacks = open_savepoint && !parent_joinable
@@ -3517,7 +3516,22 @@ module ActiveRecord
                     ActiveRecord::Base._rollback_enlisted(mark)
                   end
                 else
-                  exec("RELEASE SAVEPOINT #{sp}") if sp
+                  begin
+                    exec("RELEASE SAVEPOINT #{sp}") if sp
+                  rescue Exception
+                    self.txn_depth = depth
+                    if sp
+                      begin
+                        exec("ROLLBACK TO SAVEPOINT #{sp}")
+                        exec("RELEASE SAVEPOINT #{sp}")
+                      rescue StandardError
+                        nil
+                      end
+                      ActiveRecord::Base._drop_after_commits_from(after_mark)
+                      ActiveRecord::Base._rollback_enlisted(mark)
+                    end
+                    raise
+                  end
                   self.txn_depth = depth
                   if run_callbacks
                     ActiveRecord::Base._commit_enlisted_from(mark)

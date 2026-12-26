@@ -211,6 +211,20 @@ sub = Node.includes(:parent).where("nodes.id IN (SELECT \"nodes\".\"id\" FROM \"
 raise "subquery includes failed: #{sub.map(&:name).inspect}" unless sub.map(&:name) == ["alpha", "beta"]
 raise "subquery parent preload failed" unless sub.all? { |n| n.parent&.id == root.id }
 
+# Primary raw_connection.transaction at Db._txn_depth == 0 + requires_new: true
+raise "expected primary depth 0" unless Db._txn_depth == 0
+Node.connection.raw_connection.transaction do
+  raise "expected depth 0 inside raw" unless Db._txn_depth == 0
+  Node.create!(name: "raw-outer")
+  Node.transaction(requires_new: true) do
+    Node.create!(name: "raw-inner-rolled-back")
+    raise ActiveRecord::Rollback
+  end
+  raise "expected depth 0 after requires_new" unless Db._txn_depth == 0
+end
+raise "raw-outer missing" unless Node.where(name: "raw-outer").exists?
+raise "raw-inner leaked" if Node.where(name: "raw-inner-rolled-back").exists?
+
 puts "OK"
 "#,
         )
@@ -468,6 +482,33 @@ class LinaShardsTest < ActionDispatch::IntegrationTest
     assert_includes sec_addr, "shard:secondary:"
     refute_equal prim_ic, sec_ic
 
+    # ActiveRecord::Base.transaction(requires_new: true) inside raw_connection.transaction rolls back inner writes on both primary and secondary shards
+    primary_depth = Db._txn_depth
+    Article.connection.raw_connection.transaction do
+      Article.create!(title: "Raw Primary Outer", body: "Long enough body text for validation")
+      Article.transaction(requires_new: true) do
+        Article.create!(title: "Raw Primary Inner Rolled Back", body: "Long enough body text for validation")
+        raise ActiveRecord::Rollback
+      end
+      assert_equal primary_depth, Db._txn_depth
+    end
+    assert_includes Article.pluck(:title), "Raw Primary Outer"
+    refute_includes Article.pluck(:title), "Raw Primary Inner Rolled Back"
+
+    ApplicationRecord.connected_to(shard: :secondary, role: :writing) do
+      assert_equal 0, Db._txn_depth
+      Article.connection.raw_connection.transaction do
+        Article.create!(title: "Raw Secondary Outer", body: "Long enough body text for validation")
+        Article.transaction(requires_new: true) do
+          Article.create!(title: "Raw Secondary Inner Rolled Back", body: "Long enough body text for validation")
+          raise ActiveRecord::Rollback
+        end
+        assert_equal 0, Db._txn_depth
+      end
+      assert_includes Article.pluck(:title), "Raw Secondary Outer"
+      refute_includes Article.pluck(:title), "Raw Secondary Inner Rolled Back"
+    end
+
     # Secondary raw_connection.transaction supports nested savepoints and settles on non-local return
     raw_sec = nil
     ApplicationRecord.connected_to(shard: :secondary, role: :writing) do
@@ -535,6 +576,22 @@ class LinaShardsTest < ActionDispatch::IntegrationTest
       Db.exec("INSERT INTO articles (id, title, body, created_at, updated_at) VALUES (#{missing_id}, 'Recovered Article', 'Body long enough for test', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)")
       ActiveJob.perform_held([])
       assert_equal ["Recovered Article"], $deser_retry_seen
+
+      # Deserialized held job exposes retained serialized arguments via enqueued_jobs
+      ActiveJob.clear_held
+      existing = Article.first
+      gid_payload = [{ "_aj_globalid" => "gid://#{gid_app}/Article/#{existing.id}" }]
+      j2 = ArticleDeserRetryJob.new
+      j2.deserialize({ "job_class" => "ArticleDeserRetryJob", "arguments" => gid_payload })
+      j2.enqueue
+      assert_equal [existing], enqueued_jobs.last[:args]
+      assert_equal gid_payload, enqueued_jobs.last["arguments"]
+
+      j3 = ArticleDeserRetryJob.new
+      j3.deserialize({ "job_class" => "ArticleDeserRetryJob", "arguments" => [123] })
+      j3.enqueue
+      assert_equal [123], enqueued_jobs.last[:args]
+      assert_equal [123], enqueued_jobs.last["arguments"]
     ensure
       ActiveJob.clear_held
       $deser_retry_seen = nil
@@ -641,6 +698,97 @@ end
             .iter()
             .any(|r| r.construct == "shard_resolver"),
         "expected shard_resolver refusal when setup local is mutated in place"
+    );
+
+    // Mutating a detached copy (`shard.to_s.replace(...)`) must NOT invalidate `shard`.
+    std::fs::write(
+        app_dir.join("config/application.rb"),
+        r#"module SecApp
+  class Application < Rails::Application
+    shard = :primary
+    shard.to_s.replace("secondary")
+    config.active_record.shard_resolver = ->(_request) { shard }
+  end
+end
+"#,
+    )
+    .unwrap();
+    let detached_app = roundhouse::ingest::ingest_app(&app_dir).expect("ingest_app detached");
+    assert!(
+        detached_app.database_refusals.iter().all(|r| r.construct != "shard_resolver"),
+        "detached copy mutation must not refuse shard_resolver: {:?}",
+        detached_app.database_refusals
+    );
+    assert!(detached_app.shard_resolver_source.is_some());
+
+    // Mutating a captured binding INSIDE the preserved resolver lambda must NOT refuse extraction.
+    std::fs::write(
+        app_dir.join("config/application.rb"),
+        r#"module SecApp
+  class Application < Rails::Application
+    shards = [:primary]
+    config.active_record.shard_resolver = ->(_request) {
+      shards.push(:secondary)
+      shards.first
+    }
+  end
+end
+"#,
+    )
+    .unwrap();
+    let inside_lambda_app = roundhouse::ingest::ingest_app(&app_dir).expect("ingest_app inside_lambda");
+    assert!(
+        inside_lambda_app.database_refusals.iter().all(|r| r.construct != "shard_resolver"),
+        "mutation inside preserved resolver lambda must not refuse: {:?}",
+        inside_lambda_app.database_refusals
+    );
+    assert!(inside_lambda_app.shard_resolver_source.is_some());
+
+    // Mutating RHS (`shard = raw.downcase!`) with no later mutation of `raw` extracts cleanly.
+    std::fs::write(
+        app_dir.join("config/application.rb"),
+        r#"module SecApp
+  class Application < Rails::Application
+    raw = +"PRIMARY"
+    shard = raw.downcase!
+    config.active_record.shard_resolver = ->(_request) { shard.to_sym }
+  end
+end
+"#,
+    )
+    .unwrap();
+    let rhs_mut_ok = roundhouse::ingest::ingest_app(&app_dir).expect("ingest_app rhs_mut_ok");
+    assert!(
+        rhs_mut_ok.database_refusals.iter().all(|r| r.construct != "shard_resolver"),
+        "expected shard = raw.downcase! without later raw mutation to extract: {:?}",
+        rhs_mut_ok.database_refusals
+    );
+    let rhs_src = rhs_mut_ok.shard_resolver_source.as_deref().expect("shard_resolver_source");
+    assert!(rhs_src.contains("raw = +\"PRIMARY\""), "got: {rhs_src}");
+    assert!(rhs_src.contains("shard = raw.downcase!"), "got: {rhs_src}");
+
+    // Mutating aliased dependency `raw.replace("secondary")` after `shard = raw.downcase!` must refuse.
+    std::fs::write(
+        app_dir.join("config/application.rb"),
+        r#"module SecApp
+  class Application < Rails::Application
+    raw = +"PRIMARY"
+    shard = raw.downcase!
+    raw.replace("secondary")
+    config.active_record.shard_resolver = ->(_request) { shard.to_sym }
+  end
+end
+"#,
+    )
+    .unwrap();
+    let rhs_mut_bad = roundhouse::ingest::ingest_app(&app_dir).expect("ingest_app rhs_mut_bad");
+    assert!(
+        rhs_mut_bad.shard_resolver_source.is_none(),
+        "expected later mutation on aliased dependency `raw` to refuse extraction"
+    );
+    assert!(
+        rhs_mut_bad.database_refusals.iter().any(|r| r.construct == "shard_resolver"),
+        "expected shard_resolver refusal for later mutation on aliased dependency"
     );
     let _ = std::fs::remove_dir_all(&tmp);
 }

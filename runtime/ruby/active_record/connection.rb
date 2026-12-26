@@ -1340,9 +1340,9 @@ module ActiveRecord
         raise NotImplementedError, "ActiveRecord::Base.transaction opens its transaction on Base's own database, which the routed models are not on; open it on the model or its connection class"
       end
       depth = Db._txn_depth
-      if depth > 0
+      wants_new = requires_new ? true : false
+      if depth > 0 || (wants_new && Db.transaction_open?)
         parent_joinable = ActiveRecord::Base._txn_parent_joinable?(depth)
-        wants_new = requires_new ? true : false
         open_savepoint = wants_new || !parent_joinable
         savepoint = open_savepoint ? "rh_savepoint_#{depth}" : nil
         # Callbacks run at this savepoint only when the parent cannot
@@ -1439,9 +1439,8 @@ module ActiveRecord
         # A transaction opened BELOW ActiveRecord (a raw `BEGIN`, or
         # `raw_connection.transaction`) owns the connection: a BEGIN of
         # our own would fail ("cannot start a transaction within a
-        # transaction"), and its COMMIT or ROLLBACK is the caller's. The
-        # block runs inside it, unwrapped, with commit callbacks running
-        # at once as they do outside any transaction this runtime opened.
+        # transaction"), and its COMMIT or ROLLBACK is the caller's.
+        # (`requires_new: true` took the savepoint branch above.)
         begin
           yield
         rescue ActiveRecord::Rollback
