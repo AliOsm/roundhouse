@@ -930,8 +930,9 @@ module ActiveRecord
       @persisted
     end
 
+    # Not a destroyed one: it had its row.
     def new_record?
-      !@persisted
+      !@persisted && !@destroyed
     end
 
     def destroyed?
@@ -1107,6 +1108,8 @@ module ActiveRecord
     # Rails' documented contract for those writes.
     def save_after_validation
       before_save
+      # Not written again, nor made anew: Rails' save of a destroyed record answers false here.
+      return false if destroyed?
       was_new = new_record?
       if was_new
         before_create

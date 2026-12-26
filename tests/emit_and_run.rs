@@ -24328,6 +24328,10 @@ mod has_many_before_after_add;
 mod has_many_load_merges_held_records;
 #[path = "emit_and_run/has_many_through_before_add.rs"]
 mod has_many_through_before_add;
+#[path = "support/destroyed_record_save_app.rs"]
+mod destroyed_record_save_app;
+#[path = "emit_and_run/destroyed_record_save.rs"]
+mod destroyed_record_save;
 #[path = "emit_and_run/has_many_writer_under_overridden_reader.rs"]
 mod has_many_writer_under_overridden_reader;
 #[path = "emit_and_run/has_one_create_bang_holds_record.rs"]

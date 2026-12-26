@@ -2378,6 +2378,7 @@ module ActiveRecord
       return super if dynamic_attrs.empty?
 
       raise ActiveRecord::ActiveRecordError, "cannot update a new record" if new_record?
+      raise ActiveRecord::ActiveRecordError, "cannot update a destroyed record" if destroyed?
       _raise_readonly_record_error if respond_to?(:readonly?) && readonly?
       live_cols ||= self.class.respond_to?(:column_names) ? self.class.column_names : []
       dynamic_attrs.each_key do |col|

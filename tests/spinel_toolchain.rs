@@ -1001,6 +1001,10 @@ mod inline_batch_walks;
 mod has_many_find_or_create_bang_app;
 #[path = "spinel_toolchain/has_many_find_or_create_bang.rs"]
 mod has_many_find_or_create_bang;
+#[path = "support/destroyed_record_save_app.rs"]
+mod destroyed_record_save_app;
+#[path = "spinel_toolchain/destroyed_record_save.rs"]
+mod destroyed_record_save;
 #[path = "support/rich_text_markup_app.rs"]
 mod rich_text_markup_app;
 #[path = "spinel_toolchain/rich_text_markup.rs"]

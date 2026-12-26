@@ -3121,7 +3121,8 @@ module ActiveRecord
     # caught, as in Rails, where it escapes as UncaughtThrowError.
     def _perform_create_or_update
       _raise_readonly_record_error if readonly?
-      if _halted_by_abort { before_save }
+      # Rails asks whether the record is destroyed inside the save's callbacks, and writes nothing then.
+      if _halted_by_abort { before_save } || destroyed?
         @_save_halted = true
         return false
       end
