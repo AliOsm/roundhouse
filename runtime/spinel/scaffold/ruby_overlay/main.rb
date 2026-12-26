@@ -100,7 +100,7 @@ module Main
     snapshot = method == "GET" || method == "HEAD"
     Db.read_snapshot_begin if snapshot
     prev_pure_memo = Fiber[:__rh_pure_memo]
-    Fiber[:__rh_pure_memo] = {}
+    Fiber[:__rh_pure_memo] = true
     begin
       dispatch_core_inner(env, stdin, endpoint)
     ensure

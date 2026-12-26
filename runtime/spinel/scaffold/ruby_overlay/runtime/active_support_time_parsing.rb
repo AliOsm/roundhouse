@@ -403,11 +403,112 @@ module ActiveSupport
     out
   end
 
-  RH_PURE_MEMO_CAP = 2048
-  RH_PURE_MEMO_MAX_ARG_BYTES = 65_536
+  RH_PURE_MEMO_MISS = ::Object.new.freeze
+  RH_PURE_MEMO_CAP = 512
+  RH_PURE_MEMO_MAX_ARGS = 4
+  RH_PURE_MEMO_MAX_ARG_BYTES = 1_024
+  RH_PURE_MEMO_MAX_TOTAL_BYTES = 1_024
+  RH_PURE_MEMO_EMPTY_MAX_BYTES = 128
 
-  # Build a lookup key for `Fiber[:__rh_pure_memo]` when all arguments are
-  # nil or bounded Strings (returns nil to skip memoization otherwise).
+  # Look up a pure class-method call in `Fiber[:__rh_pure_memo]`.
+  # Returns `RH_PURE_MEMO_MISS` on miss, unmaterialized sentinel (`true`),
+  # missing tag sub-table, or args outside the cheap memo budget — doing
+  # zero Array allocations and zero SipHash work on the miss/skip paths.
+  def self._rh_pure_memo_get(memo, tag, args)
+    return RH_PURE_MEMO_MISS if memo.equal?(true)
+    sub = memo[tag]
+    return RH_PURE_MEMO_MISS if sub.nil?
+    if !args.instance_of?(::Array)
+      unless args.nil? || (args.instance_of?(::String) && args.bytesize <= RH_PURE_MEMO_MAX_TOTAL_BYTES)
+        return RH_PURE_MEMO_MISS
+      end
+      hit = sub.fetch(args, RH_PURE_MEMO_MISS)
+      return hit.is_a?(::Array) ? hit.dup : hit
+    end
+    n = args.length
+    return RH_PURE_MEMO_MISS if n == 0 || n > RH_PURE_MEMO_MAX_ARGS
+    if n == 1
+      a0 = args[0]
+      unless a0.nil? || (a0.instance_of?(::String) && a0.bytesize <= RH_PURE_MEMO_MAX_TOTAL_BYTES)
+        return RH_PURE_MEMO_MISS
+      end
+      hit = sub.fetch(a0, RH_PURE_MEMO_MISS)
+      return hit.is_a?(::Array) ? hit.dup : hit
+    end
+    total = 0
+    i = 0
+    while i < n
+      a = args[i]
+      if a.instance_of?(::String)
+        total += a.bytesize
+        return RH_PURE_MEMO_MISS if total > RH_PURE_MEMO_MAX_TOTAL_BYTES
+      elsif !a.nil?
+        return RH_PURE_MEMO_MISS
+      end
+      i += 1
+    end
+    hit = sub.fetch(args, RH_PURE_MEMO_MISS)
+    hit.is_a?(::Array) ? hit.dup : hit
+  end
+
+  # Store a pure class-method result in `Fiber[:__rh_pure_memo]`, lazily
+  # creating the Hash when `memo` is the sentinel `true`. Skips empty Array
+  # results for multi-arg or large inputs (where literal prefilters already
+  # reject in nanoseconds, avoiding SipHash + String dup overhead on 0%-hit
+  # scans like full-board API exports).
+  def self._rh_pure_memo_put(memo, tag, args, val)
+    if !args.instance_of?(::Array) || args.length == 1
+      a0 = args.instance_of?(::Array) ? args[0] : args
+      if a0.instance_of?(::String)
+        sz = a0.bytesize
+        return val if sz > RH_PURE_MEMO_MAX_TOTAL_BYTES
+        return val if val.is_a?(::Array) && val.empty? && sz > RH_PURE_MEMO_EMPTY_MAX_BYTES
+      elsif !a0.nil?
+        return val
+      end
+      if memo.equal?(true)
+        cur = ::Fiber[:__rh_pure_memo]
+        memo = cur.is_a?(::Hash) ? cur : (::Fiber[:__rh_pure_memo] = {})
+      end
+      sub = (memo[tag] ||= {})
+      return val if sub.size >= RH_PURE_MEMO_CAP
+      key = (a0.instance_of?(::String) && !a0.frozen?) ? a0.dup.freeze : a0
+      sub[key] = val.is_a?(::Array) ? val.dup.freeze : val
+      return val
+    end
+    n = args.length
+    return val if n == 0 || n > RH_PURE_MEMO_MAX_ARGS
+    return val if val.is_a?(::Array) && val.empty?
+    total = 0
+    i = 0
+    while i < n
+      a = args[i]
+      if a.instance_of?(::String)
+        total += a.bytesize
+        return val if total > RH_PURE_MEMO_MAX_TOTAL_BYTES
+      elsif !a.nil?
+        return val
+      end
+      i += 1
+    end
+    if memo.equal?(true)
+      cur = ::Fiber[:__rh_pure_memo]
+      memo = cur.is_a?(::Hash) ? cur : (::Fiber[:__rh_pure_memo] = {})
+    end
+    sub = (memo[tag] ||= {})
+    return val if sub.size >= RH_PURE_MEMO_CAP
+    key = ::Array.new(n)
+    i = 0
+    while i < n
+      a = args[i]
+      key[i] = (a.instance_of?(::String) && !a.frozen?) ? a.dup.freeze : a
+      i += 1
+    end
+    sub[key.freeze] = val.is_a?(::Array) ? val.dup.freeze : val
+    val
+  end
+
+  # Legacy lookup/store helpers kept for compatibility.
   def self._rh_pure_memo_lookup_key(tag, args)
     n = args.length
     return nil if n > 64
@@ -419,7 +520,7 @@ module ActiveSupport
       if a.nil?
         key[i + 1] = nil
       elsif a.instance_of?(::String)
-        return nil if a.bytesize > RH_PURE_MEMO_MAX_ARG_BYTES
+        return nil if a.bytesize > 65_536
         key[i + 1] = a
       else
         return nil
@@ -429,10 +530,8 @@ module ActiveSupport
     key
   end
 
-  # Snapshot unfrozen String elements inside a `Fiber[:__rh_pure_memo]` key
-  # before storing so subsequent in-place caller mutation cannot alias cache keys.
   def self._rh_pure_memo_store(memo, key, val)
-    return val if memo.size >= RH_PURE_MEMO_CAP
+    return val if memo.size >= 2048
     n = key.length
     i = 1
     while i < n

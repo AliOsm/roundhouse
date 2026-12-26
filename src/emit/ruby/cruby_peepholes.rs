@@ -1288,6 +1288,13 @@ fn memoize_pure_scan_class_methods(lc: &mut LibraryClass) {
         }
         let args_array_src = if m.params.len() == 1 && m.params[0].rest && !m.params[0].keyword {
             m.params[0].name.as_str().to_string()
+        } else if m.params.len() == 1
+            && !m.params[0].rest
+            && !m.params[0].keyword
+            && !m.params[0].forwarding
+            && m.params[0].default.is_none()
+        {
+            m.params[0].name.as_str().to_string()
         } else if !m.params.is_empty()
             && m.params.len() <= 2
             && m.params.iter().all(|p| !p.rest && !p.keyword && !p.forwarding && p.default.is_none())
@@ -1302,26 +1309,24 @@ fn memoize_pure_scan_class_methods(lc: &mut LibraryClass) {
         let prelude_src = format!(
             "def self.__rh_p\n\
                __rh_pm = ::Fiber[:__rh_pure_memo]\n\
-               __rh_pk = nil\n\
                if __rh_pm\n\
-                 __rh_pk = ::ActiveSupport._rh_pure_memo_lookup_key(:{tag_sym}, {args_array_src})\n\
-                 if __rh_pk && __rh_pm.key?(__rh_pk)\n\
-                   __rh_hit = __rh_pm[__rh_pk]\n\
-                   return __rh_hit.is_a?(::Array) ? __rh_hit.dup : __rh_hit\n\
-                 end\n\
+                 __rh_hit = ::ActiveSupport._rh_pure_memo_get(__rh_pm, :{tag_sym}, {args_array_src})\n\
+                 return __rh_hit unless __rh_hit.equal?(::ActiveSupport::RH_PURE_MEMO_MISS)\n\
                end\n\
              end\n"
         );
-        let epilogue_src = "def self.__rh_e\n\
+        let epilogue_src = format!(
+            "def self.__rh_e\n\
                __rh_res = RH_PURE_MEMO_BODY_PLACEHOLDER\n\
-               ::ActiveSupport._rh_pure_memo_store(__rh_pm, __rh_pk, __rh_res) if __rh_pm && __rh_pk\n\
+               ::ActiveSupport._rh_pure_memo_put(__rh_pm, :{tag_sym}, {args_array_src}, __rh_res) if __rh_pm\n\
                __rh_res\n\
-             end\n";
+             end\n"
+        );
         let prelude = crate::runtime_src::parse_methods(&prelude_src)
             .expect("cruby_peepholes: pure memo prelude parses")
             .remove(0)
             .body;
-        let mut epilogue = crate::runtime_src::parse_methods(epilogue_src)
+        let mut epilogue = crate::runtime_src::parse_methods(&epilogue_src)
             .expect("cruby_peepholes: pure memo epilogue parses")
             .remove(0)
             .body;

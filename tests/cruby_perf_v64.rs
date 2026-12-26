@@ -261,6 +261,49 @@ class PerfV64Test < ActiveSupport::TestCase
           Db.query_cache_end
         end
         assert_equal 0, events.count { |p| p[:cached] == true }
+
+        # v65: 0-query request must NOT materialize qcache or call PRAGMA data_version,
+        # and write-before-read with :lazy must not raise NoMethodError.
+        ENV["ROUNDHOUSE_XREQ_QCACHE"] = "1"
+        Db.with_connection do
+          conn = Db.send(:current_dbh)
+          dv_calls = 0
+          orig_fv = conn.method(:fixed_statement_first_value)
+          conn.define_singleton_method(:fixed_statement_first_value) do |sql|
+            dv_calls += 1 if sql == "PRAGMA data_version"
+            orig_fv.call(sql)
+          end
+          begin
+            Db.query_cache_begin
+            assert_equal true, Db.query_cache_enabled?
+            assert_equal :lazy, Fiber[:rh_qcache]
+            Db.query_cache_end
+            assert_equal 0, dv_calls, "0-query request must execute 0 PRAGMA data_version calls"
+
+            # Write before any read while :lazy must safely invalidate without raising
+            Db.query_cache_begin
+            Db.exec("INSERT INTO hosts (name) VALUES ('vm-lazy')")
+            Db.query_cache_end
+
+            # 1st query materializes xreq qcache with only 1 PRAGMA data_version (empty xreq skips 2nd in begin_snapshot)
+            Db.clear_xreq_qcache!
+            dv_calls = 0
+            Db.query_cache_begin
+            Db.read_snapshot_begin
+            Db._fetch_rows("SELECT id, name FROM hosts ORDER BY id")
+            Db.read_snapshot_end
+            Db.query_cache_end
+            assert_equal 1, dv_calls, "empty xreq snapshot must run PRAGMA data_version only once"
+          ensure
+            conn.singleton_class.remove_method(:fixed_statement_first_value)
+          end
+        end
+
+        # v65: XREQ_QC_MAX_TAIL_SQL_BYTES raised to 16_384 for wide IN (...) preloads
+        assert_equal 16_384, Db::XREQ_QC_MAX_TAIL_SQL_BYTES
+        wide_in = "SELECT id FROM hosts WHERE id IN (" + (1..600).to_a.join(",") + ")"
+        assert_operator wide_in.bytesize, :>, 2_048
+        assert Db.xreq_cacheable_sql?(wide_in), "wide IN (...) preload up to 16 KiB must be xreq-cacheable"
       ensure
         ActiveSupport::Notifications.unsubscribe(sub)
       end
@@ -402,11 +445,16 @@ class PerfV64Test < ActiveSupport::TestCase
     assert_equal 42, links[0].num
 
     prev_pm = Fiber[:__rh_pure_memo]
-    Fiber[:__rh_pure_memo] = {}
+    Fiber[:__rh_pure_memo] = true
     begin
+      # Empty multi-arg / large scan result must NOT materialize the Hash
+      assert_equal [], LinkExtractor.extract("no links here " * 20, "still none " * 20)
+      assert_equal true, Fiber[:__rh_pure_memo], "empty multi-arg scan must leave lazy sentinel untouched"
+
       mutable = +"PR: https://example.com/Acme/Core/pull/7"
       r1 = LinkExtractor.declared(mutable)
       r2 = LinkExtractor.declared(mutable)
+      assert_instance_of Hash, Fiber[:__rh_pure_memo]
       assert_equal [7], r1.map(&:num)
       assert_equal [7], r2.map(&:num)
       refute r1.equal?(r2), "memo hit must return a fresh Array dup"
