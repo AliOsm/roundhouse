@@ -577,6 +577,11 @@ fn rewrite_peepholes(
         return;
     }
 
+    // 2b. Constant `[Regexp, String|Proc]` rule-table `.reduce(init) { |cur, (pat, rep)| ... cur.sub(...) }` fusion.
+    if try_fuse_sub_rules_reduce(e) {
+        return;
+    }
+
     // 3. Constant-regexp prefiltered scan (including zero-Enumerator `to_enum(:scan, RE).map { Regexp.last_match[0] }`).
     if try_prefilter_const_regex_scan(e, regex_consts, inside_prefiltered_block) {
         return;
@@ -589,6 +594,122 @@ fn rewrite_peepholes(
 
     // 5. Zero-Time DB timestamp `.iso8601` / `.utc.iso8601` / safe-nav lowerings.
     try_lower_db_time_iso8601(e, model_dt_cols, own_dt_cols);
+}
+
+/// Fuse `<CONST_RULES>.reduce(<init>) { |cur, pair| pat, rep = pair; if rep.respond_to?(:call); cur.sub(pat) { rep.call(Regexp.last_match) }; else; cur.sub(pat, rep); end }`
+/// into `ActiveSupport._rh_sub_rules_reduce(<init>, <CONST_RULES>)`.
+fn try_fuse_sub_rules_reduce(e: &mut Expr) -> bool {
+    let ExprNode::Send {
+        recv: Some(rules_recv),
+        method,
+        args,
+        block: Some(blk),
+        ..
+    } = &*e.node
+    else {
+        return false;
+    };
+    if !matches!(method.as_str(), "reduce" | "inject") || args.len() != 1 {
+        return false;
+    }
+    if !matches!(&*rules_recv.node, ExprNode::Const { .. }) {
+        return false;
+    }
+    let ExprNode::Lambda { params, body, .. } = &*blk.node else {
+        return false;
+    };
+    if params.len() != 2 {
+        return false;
+    }
+    let cur_var = params[0].as_str();
+    let pair_var = params[1].as_str();
+    let ExprNode::Seq { exprs } = &*body.node else {
+        return false;
+    };
+    if exprs.len() != 2 {
+        return false;
+    }
+    let ExprNode::MultiAssign { targets, value } = &*exprs[0].node else {
+        return false;
+    };
+    if targets.len() != 2
+        || !matches!(&*value.node, ExprNode::Var { name, .. } if name.as_str() == pair_var)
+    {
+        return false;
+    }
+    let (LValue::Var { name: pat_name, .. }, LValue::Var { name: rep_name, .. }) =
+        (&targets[0], &targets[1])
+    else {
+        return false;
+    };
+    let pat_var = pat_name.as_str();
+    let rep_var = rep_name.as_str();
+    let ExprNode::If { cond, then_branch, else_branch } = &*exprs[1].node else {
+        return false;
+    };
+    // cond: `rep.respond_to?(:call)`
+    let cond_ok = matches!(
+        &*cond.node,
+        ExprNode::Send { recv: Some(r), method, args, block: None, .. }
+            if method.as_str() == "respond_to?"
+                && args.len() == 1
+                && matches!(&*r.node, ExprNode::Var { name, .. } if name.as_str() == rep_var)
+                && matches!(&*args[0].node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "call")
+    );
+    if !cond_ok {
+        return false;
+    }
+    // else: `cur.sub(pat, rep)`
+    let else_ok = matches!(
+        &*else_branch.node,
+        ExprNode::Send { recv: Some(r), method, args, block: None, .. }
+            if method.as_str() == "sub"
+                && args.len() == 2
+                && matches!(&*r.node, ExprNode::Var { name, .. } if name.as_str() == cur_var)
+                && matches!(&*args[0].node, ExprNode::Var { name, .. } if name.as_str() == pat_var)
+                && matches!(&*args[1].node, ExprNode::Var { name, .. } if name.as_str() == rep_var)
+    );
+    if !else_ok {
+        return false;
+    }
+    // then: `cur.sub(pat) { rep.call(Regexp.last_match) }`
+    let then_ok = match &*then_branch.node {
+        ExprNode::Send { recv: Some(r), method, args, block: Some(sb), .. }
+            if method.as_str() == "sub"
+                && args.len() == 1
+                && matches!(&*r.node, ExprNode::Var { name, .. } if name.as_str() == cur_var)
+                && matches!(&*args[0].node, ExprNode::Var { name, .. } if name.as_str() == pat_var) =>
+        {
+            if let ExprNode::Lambda { params: sp, body: sbody, .. } = &*sb.node {
+                sp.is_empty()
+                    && matches!(
+                        &*sbody.node,
+                        ExprNode::Send { recv: Some(cr), method: cm, args: cargs, block: None, .. }
+                            if cm.as_str() == "call"
+                                && cargs.len() == 1
+                                && matches!(&*cr.node, ExprNode::Var { name, .. } if name.as_str() == rep_var)
+                                && matches!(
+                                    &*cargs[0].node,
+                                    ExprNode::Send { recv: Some(rr), method: rm, args: rargs, block: None, .. }
+                                        if rm.as_str() == "last_match"
+                                            && rargs.is_empty()
+                                            && matches!(&*rr.node, ExprNode::Const { path } if path.last().is_some_and(|s| s.as_str() == "Regexp"))
+                                )
+                    )
+            } else {
+                false
+            }
+        }
+        _ => false,
+    };
+    if !then_ok {
+        return false;
+    }
+    let span = e.span;
+    let init_expr = args[0].clone();
+    let rules_expr = rules_recv.clone();
+    *e = make_active_support_call(span, "_rh_sub_rules_reduce", vec![init_expr, rules_expr]);
+    true
 }
 
 fn is_present_call(expr: &Expr, var: &str) -> bool {

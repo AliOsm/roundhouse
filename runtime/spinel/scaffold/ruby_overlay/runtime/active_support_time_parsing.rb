@@ -543,6 +543,119 @@ module ActiveSupport
     val
   end
 
+  # Precompile a fast first-byte / union rejection filter for a frozen
+  # `[Regexp, String | Proc]` rule table used in `.reduce(str) { |cur, (pat, rep)| cur.sub(...) }`.
+  # If no rule matches `s`, no `.sub` modifies `s`, so `s` is returned unchanged
+  # with zero allocations; if any rule matches, the exact full reduce loop runs.
+  def self._rh_sub_rules_compile(rules)
+    by_b1 = ::Array.new(256)
+    all_slash_anchored = true
+    patterns = []
+    i = 0
+    n = rules.length
+    while i < n
+      entry = rules[i]
+      return false unless entry.is_a?(::Array) && entry.length == 2 && entry[0].is_a?(::Regexp)
+      re = entry[0]
+      patterns << re
+      if all_slash_anchored
+        src = re.source
+        if re.options == 0
+          rest = if src.start_with?("\\A\\/")
+            src.byteslice(4, src.bytesize - 4)
+          elsif src.start_with?("\\A/")
+            src.byteslice(3, src.bytesize - 3)
+          elsif src.start_with?("\\A(\\/")
+            src.byteslice(5, src.bytesize - 5)
+          elsif src.start_with?("\\A(/")
+            src.byteslice(4, src.bytesize - 4)
+          end
+          if rest && !rest.empty?
+            b = rest.getbyte(0)
+            if b < 128 && !"\\.^$[](){}?*+|".include?(b.chr) &&
+               !(rest.bytesize >= 2 && (rest.getbyte(1) == 63 || rest.getbyte(1) == 42 || (rest.getbyte(1) == 123 && rest.getbyte(2) == 48)))
+              (by_b1[b] ||= []) << re
+            elsif rest.start_with?("(?:") && (close = rest.index(")")) && !rest[3...close].include?("(")
+              after = rest.getbyte(close + 1)
+              if after == 63 || after == 42 || (after == 123 && rest.getbyte(close + 2) == 48)
+                all_slash_anchored = false
+              else
+                alts = rest[3...close].split("|", -1)
+                ok = !alts.empty?
+                alts.each do |alt|
+                  if alt.empty? || alt.getbyte(0) >= 128 || "\\.^$[](){}?*+|".include?(alt[0]) ||
+                     (alt.bytesize >= 2 && (alt.getbyte(1) == 63 || alt.getbyte(1) == 42 || (alt.getbyte(1) == 123 && alt.getbyte(2) == 48)))
+                    ok = false
+                    break
+                  end
+                end
+                if ok
+                  alts.each { |alt| (by_b1[alt.getbyte(0)] ||= []) << re }
+                else
+                  all_slash_anchored = false
+                end
+              end
+            else
+              all_slash_anchored = false
+            end
+          else
+            all_slash_anchored = false
+          end
+        else
+          all_slash_anchored = false
+        end
+      end
+      i += 1
+    end
+    if all_slash_anchored
+      j = 0
+      while j < 256
+        bucket = by_b1[j]
+        by_b1[j] = (bucket.length == 1 ? bucket[0] : ::Regexp.union(*bucket)) if bucket
+        j += 1
+      end
+      [:slash_b1, by_b1]
+    else
+      [:union, ::Regexp.union(*patterns)]
+    end
+  end
+
+  def self._rh_sub_rules_reduce(input, rules)
+    s = input.to_s
+    if rules.is_a?(::Array) && rules.frozen? && !rules.empty?
+      cache = (@__rh_sub_rules_cache ||= {}.compare_by_identity)
+      compiled = cache[rules]
+      if compiled.nil?
+        compiled = _rh_sub_rules_compile(rules)
+        cache[rules] = compiled if cache.size < 64
+      end
+      if compiled
+        if compiled[0].equal?(:slash_b1)
+          return s unless s.getbyte(0) == 47
+          b1 = s.getbyte(1)
+          return s if b1.nil?
+          re = compiled[1][b1]
+          return s if re.nil? || !re.match?(s)
+        else
+          return s unless compiled[1].match?(s)
+        end
+      end
+    end
+    current = s
+    i = 0
+    n = rules.length
+    while i < n
+      pattern, replacement = rules[i]
+      current = if replacement.respond_to?(:call)
+        current.sub(pattern) { replacement.call(::Regexp.last_match) }
+      else
+        current.sub(pattern, replacement)
+      end
+      i += 1
+    end
+    current
+  end
+
   def self.json_time(str)
     _raw_db_time_to_json(str)
   end

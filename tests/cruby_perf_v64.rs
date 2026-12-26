@@ -108,12 +108,29 @@ const NOTE_MODEL: &str = r#"class Note < ApplicationRecord
 end
 "#;
 
-const LINK_EXTRACTOR: &str = r#"class LinkExtractor
+const LINK_EXTRACTOR: &str = r##"class LinkExtractor
   PATTERN = %r{https://example\.com/(?<org>[\w.-]+)/(?<repo>[\w.-]+)/pull/(?<num>\d+)(?!\d)}i.freeze
 
   Link = Data.define(:url, :org, :repo, :num)
 
   DECLARATION = %r{^[ \t>*_-]*PR(?:[ \t]+(?:open|ready))?[ \t*_]*:[ \t*_]*<?(?:\[[^\]\n]*\]\()?#{PATTERN.source}}i.freeze
+
+  RULES = [
+    [ /\A\/old(?=\/|\z)/, "/new" ],
+    [ /\A(\/new\/[^\/]+)\/sub(?=\/|\z)/, "\\1/sub2" ],
+    [ /\A(\/(?:alpha|beta)\/[^\/]+)\/(one|two)\z/, ->(m) { "#{m[1]}/#{m[2].upcase}" } ],
+  ].freeze
+
+  def self.rewrite_path(path)
+    translated = RULES.reduce(path.to_s) do |current, (pattern, replacement)|
+      if replacement.respond_to?(:call)
+        current.sub(pattern) { replacement.call(Regexp.last_match) }
+      else
+        current.sub(pattern, replacement)
+      end
+    end
+    translated == path.to_s ? nil : translated
+  end
 
   def self.extract(*texts)
     texts.compact.flat_map { |text| text.to_s.scan(PATTERN) }.filter_map do |(org, repo, num)|
@@ -125,7 +142,7 @@ const LINK_EXTRACTOR: &str = r#"class LinkExtractor
     extract(*texts.compact.flat_map { |text| text.to_s.to_enum(:scan, DECLARATION).map { Regexp.last_match[0] } })
   end
 end
-"#;
+"##;
 
 const PING_CONTROLLER: &str = r#"class PingController < ApplicationController
   def index
@@ -444,6 +461,13 @@ class PerfV64Test < ActiveSupport::TestCase
     assert_equal 1, links.length
     assert_equal 42, links[0].num
 
+    # v66: frozen [Regexp, String|Proc] rule-table .reduce fusion + PublicFiles.disable_watch!
+    assert_nil LinkExtractor.rewrite_path("/up")
+    assert_equal "/new/x/sub2", LinkExtractor.rewrite_path("/old/x/sub")
+    assert_equal "/alpha/item/ONE", LinkExtractor.rewrite_path("/alpha/item/one")
+    assert_equal "/beta/item/TWO", LinkExtractor.rewrite_path("/beta/item/two")
+    assert_equal false, ActionController::PublicFiles.watch_disk?
+
     prev_pm = Fiber[:__rh_pure_memo]
     Fiber[:__rh_pure_memo] = true
     begin
@@ -584,6 +608,10 @@ end
     assert!(
         link_rb.contains("__rh_pure_memo"),
         "expected LinkExtractor to auto-memoize pure scan class methods in Fiber[:__rh_pure_memo]"
+    );
+    assert!(
+        link_rb.contains("_rh_sub_rules_reduce"),
+        "expected LinkExtractor.rewrite_path to fuse via _rh_sub_rules_reduce"
     );
     let worker_rb = std::fs::read_to_string(run.emitted.join("app/models/worker.rb"))
         .expect("read emitted worker.rb");

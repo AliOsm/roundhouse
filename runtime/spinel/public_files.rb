@@ -29,7 +29,7 @@ module ActionController
     # under public/ (FileHandler unescapes the request path first, and the
     # page cache writes the decoded name), or "" for none.
     def self.lookup(path)
-      decoded = ActionDispatch::Router.decode_capture(path)
+      decoded = path.include?("%") ? ActionDispatch::Router.decode_capture(path) : path
       return "" if decoded.include?("..") || decoded.include?("\0")
       stem = decoded.chomp("/")
       found = ActionController::PublicFiles.present(decoded)
@@ -70,6 +70,13 @@ module ActionController
     # An app that writes files under public/ as it runs, another worker's too: a miss looks at the disk from the start.
     def self.watch!
       @watch_disk = true
+      nil
+    end
+
+    # An app with neither page caching nor public/ storage never writes new
+    # files under public/ at runtime, so misses skip per-request disk stats.
+    def self.disable_watch!
+      @watch_disk = false
       nil
     end
 

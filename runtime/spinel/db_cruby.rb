@@ -107,7 +107,8 @@ module Db
   # by `STMT_CACHE_MAX_TOTAL_BYTES` via LRU eviction.
   STMT_CACHE_MAX_SQL_BYTES = 12_288
   STMT_CACHE_MAX_TOTAL_SQL_BYTES = 32_768
-  STMT_CACHE_MAX_TOTAL_BYTES = 32 * 1024 * 1024
+  _rh_stmt_max_env = ENV["ROUNDHOUSE_STMT_CACHE_MAX_BYTES"].to_i
+  STMT_CACHE_MAX_TOTAL_BYTES = _rh_stmt_max_env > 0 ? _rh_stmt_max_env : (32 * 1024 * 1024)
   STMT_CACHE_SELECT_RE = /\A\s*SELECT\b/i.freeze
 
   class StmtHandle
@@ -1603,10 +1604,13 @@ module Db
   # statement (rare). Enabled per-request by the dispatch; nil ⇒ off
   # (tests, scripts) with a single fiber-storage read of overhead.
   QC_CAPTURE_ROWS = 256
-  QC_MAX_ENTRIES = 1_024
-  QC_MAX_CACHED_ROWS = 32_768
+  _rh_qc_entries_env = ENV["ROUNDHOUSE_QC_MAX_ENTRIES"].to_i
+  QC_MAX_ENTRIES = _rh_qc_entries_env > 0 ? _rh_qc_entries_env : 1_024
+  _rh_qc_rows_env = ENV["ROUNDHOUSE_QC_MAX_ROWS"].to_i
+  QC_MAX_CACHED_ROWS = _rh_qc_rows_env > 0 ? _rh_qc_rows_env : 32_768
   QC_MAX_ENTRY_BYTES = 4 * 1024 * 1024
-  QC_MAX_TOTAL_BYTES = 32 * 1024 * 1024
+  _rh_qc_bytes_env = ENV["ROUNDHOUSE_XREQ_QC_MAX_BYTES"].to_i
+  QC_MAX_TOTAL_BYTES = _rh_qc_bytes_env > 0 ? _rh_qc_bytes_env : (32 * 1024 * 1024)
   XREQ_QC_MAX_TOTAL_SQL_BYTES = 16_384
   XREQ_QC_MAX_TAIL_SQL_BYTES = 16_384
   XREQ_NON_DETERMINISTIC_RE = /\b(?:CURRENT_TIME(?:STAMP)?|CURRENT_DATE|RANDOM|RANDOMBLOB|CHANGES|LAST_INSERT_ROWID|TOTAL_CHANGES|SQLITE_VERSION|DATETIME\s*\(\s*['"]now['"]|DATE\s*\(\s*['"]now['"]|TIME\s*\(\s*['"]now['"]|JULIANDAY\s*\(\s*['"]now['"]|STRFTIME\s*\([^,]*,\s*['"]now['"]|UNIXEPOCH\s*\(\s*(?:\)|['"]now['"]))/i.freeze
