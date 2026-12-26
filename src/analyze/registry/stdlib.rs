@@ -1570,6 +1570,8 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
     let csv_row = Ty::Class { id: ClassId(Symbol::from("CSV::Row")), args: vec![].into() };
     let untyped_or_nil = Ty::Union { variants: vec![Ty::Untyped, Ty::Nil].into() };
     register_stdlib_class(classes, "CSV::Row", &[("new", csv_row.clone())], &[
+        ("each", csv_row.clone()),
+        ("each_pair", csv_row.clone()),
         ("[]", untyped_or_nil.clone()),
         ("[]=", Ty::Untyped),
         ("fetch", Ty::Untyped),
@@ -1589,6 +1591,20 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         ("to_s", Ty::Str),
         ("to_csv", Ty::Str),
         ("<<", csv_row),
+    ]);
+    // What `CSV.parse` answers under `headers:`. Not its column modes (`by_col`), in which `each` and `[]` answer columns.
+    let csv_table = Ty::Class { id: ClassId(Symbol::from("CSV::Table")), args: vec![].into() };
+    register_stdlib_class(classes, "CSV::Table", &[], &[
+        ("each", csv_table.clone()),
+        ("headers", Ty::Array { elem: std::sync::Arc::new(Ty::Untyped) }),
+        ("[]", Ty::Untyped),
+        ("size", Ty::Int),
+        ("length", Ty::Int),
+        ("empty?", Ty::Bool),
+        ("to_a", untyped_arr()),
+        ("to_s", Ty::Str),
+        ("to_csv", Ty::Str),
+        ("<<", csv_table),
     ]);
     // The response. `code` is a String here as it is in CRuby ("200",
     // not 200) — campfire compares `response.code == "200"`, which folds

@@ -275,6 +275,10 @@ mod mocha_app_answers;
 mod after_initialize_boot_contract;
 #[path = "emit_and_run/after_initialize.rs"]
 mod after_initialize;
+#[path = "support/csv_parse_app.rs"]
+mod csv_parse_app;
+#[path = "emit_and_run/csv_parse.rs"]
+mod csv_parse;
 #[path = "emit_and_run/discard.rs"]
 mod discard;
 #[path = "emit_and_run/callback_abort.rs"]
