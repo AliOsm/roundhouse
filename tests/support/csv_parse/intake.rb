@@ -10,7 +10,7 @@ class Intake
     return ["wrong"] if csv.headers != ["Id", "Code", "Name"]
     out = [csv.size.to_s]
     csv.each_with_index do |row, index|
-      out << "#{index}: #{row["Name"]} #{row["Code"].inspect} #{row.key?("Code")} #{row.fields.length}"
+      out << "#{index}: #{row["Name"]} #{row["Code"].inspect} #{row.header?("Code")} #{row.fields.length}"
     end
     out << csv.select { |row| row["Code"].present? }.map { |row| row["Id"].to_i }.sum.to_s
     out << csv.find { |row| row["Name"] == "Bo" }&.to_h.inspect
