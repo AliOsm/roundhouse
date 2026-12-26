@@ -459,7 +459,7 @@ pub(super) fn emit_type_hints(
                 if let Some(col_type) = mapped {
                     entry.ar_columns.insert(
                         cname.to_string(),
-                        ColHint { col_type, nullable: col.nullable },
+                        ColHint { col_type, nullable: !col.refuses_null() },
                     );
                 }
             }
