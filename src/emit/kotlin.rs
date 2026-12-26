@@ -78,12 +78,8 @@ pub fn emit(app: &App) -> Vec<EmittedFile> {
     // factory the controllers call.
     let params_specs =
         crate::lower::controller_to_library::params::collect_specs(&app.controllers);
-    let (model_lcs, model_registry) = crate::lower::lower_models_with_registry_params_and_views(
-        &app.models,
-        &app.schema,
-        &app.views,
-        view_extras,
-        &params_specs,
+    let (model_lcs, model_registry) = crate::lower::model_to_library::lower_with_generic_classes(
+        app, view_extras, &params_specs,
     );
     // Register the model classes (ApplicationRecord, Article, …) before
     // rendering any of them, so a model that extends another model

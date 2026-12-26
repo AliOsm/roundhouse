@@ -901,6 +901,7 @@ fn ty_to_rbs_in(ty: &Ty, enclosing: &[&str]) -> String {
         }
     };
     match ty {
+        Ty::TypeParam { .. } => "untyped".into(),
         Ty::Int => core("Integer"),
         Ty::Float => core("Float"),
         Ty::Bool => "bool".into(),

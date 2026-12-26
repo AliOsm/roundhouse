@@ -2526,7 +2526,7 @@ impl<'a> BodyTyper<'a> {
             // User?`) answers the same: `nil.try` is nil, already in the
             // union below.
             let recv_ty = recv_ty.map(|t| t.clone().strip_nil());
-            if let (Some(Ty::Class { id, .. }), Some(first)) = (recv_ty.as_ref(), args.first()) {
+            if let (Some(Ty::Class { id, args }), Some(first)) = (recv_ty.as_ref(), args.first()) {
                 // `try(:m)` and `try("m")` name the same method.
                 let name = match &*first.node {
                     ExprNode::Lit { value: crate::expr::Literal::Sym { value } } => Some(value.clone()),
@@ -2542,7 +2542,7 @@ impl<'a> BodyTyper<'a> {
                             // Same substitution as dispatch, against the
                             // receiver's class: `try(:instance)` on a
                             // subclass answers the subclass.
-                            let ty = ty.subst_self(&Ty::Class { id: id.clone(), args: Vec::new().into() });
+                            let ty = ty.subst_self(&Ty::Class { id: id.clone(), args: args.clone() });
                             return union_of(unwrap_fn_ret(&ty), Ty::Nil);
                         }
                         depth += 1;
@@ -3243,7 +3243,7 @@ impl<'a> BodyTyper<'a> {
                     // kwargs-flip checks see a concrete type.
                     // Not the ancestor's own class either: an inherited scope or finder answers the receiver's (`User.active` is a `Relation[User]`).
                     let subst = |ty: &Ty| {
-                        let ty = ty.subst_self(&Ty::Class { id: id.clone(), args: Vec::new().into() });
+                        let ty = ty.subst_self(&Ty::Class { id: id.clone(), args: args.clone() });
                         let receiver_is_model = self.classes().get(id).is_some_and(|c| c.table.is_some())
                             || (method.as_str() == "new" && ClassInfo::active_record_class(self.classes(), id)
                                 && !self.source_class_side(id, method) && !matches!(ty, Ty::Fn { .. }));
@@ -3435,7 +3435,13 @@ impl<'a> BodyTyper<'a> {
                 {
                     return ty;
                 }
-                let _ = args; // already shadowed below for new-call shortcut
+                if method.as_str() == "new" && args.is_empty()
+                    && let Some(init) = self.classes().get(id)
+                        .and_then(|c| c.instance_methods.get(&Symbol::from("initialize")))
+                    && let Some(applied) = init.constructed_type(id, call_args)
+                {
+                    return applied;
+                }
                 // Every class in Ruby responds to `.new`, returning an
                 // instance of itself. Serve this universally — covers
                 // unregistered classes (user-defined helpers) without

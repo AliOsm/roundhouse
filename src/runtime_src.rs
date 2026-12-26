@@ -709,6 +709,7 @@ pub fn parse_library_with_rbs(
     let typer = crate::analyze::BodyTyper::new(&class_registry);
     for lc in &mut library_classes {
         let scope_constants = class_constants.get(&lc.name).unwrap_or(&constants);
+        let binder = lc.class_params().cloned();
         let build_ctx = |m: &MethodDef,
                          ivars: &crate::det::HashMap<Symbol, Ty>|
          -> crate::analyze::Ctx {
@@ -720,7 +721,9 @@ pub fn parse_library_with_rbs(
             }
             ctx.self_ty = Some(Ty::Class {
                 id: lc.name.clone(),
-                args: vec![].into(),
+                args: binder.iter().flat_map(|b| (0..b.names.len()).map(|index| {
+                    Ty::TypeParam { binder: b.clone(), index }
+                })).collect(),
             });
             ctx.ivar_bindings = ivars.clone();
             ctx.constants = scope_constants.clone();

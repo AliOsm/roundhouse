@@ -50,15 +50,15 @@ pub(crate) fn parse_signatures_with_aliases(
         match decl {
             Node::Class(class) => {
                 let scope = declared_name(&class.name());
-                collect_members(class.members().iter(), &mut out, Some(&scope), &top_aliases)?;
+                collect_members(class_binder(&class, &scope), class.members().iter(), &mut out, Some(&scope), &top_aliases)?;
             }
             Node::Module(module) => {
                 let scope = declared_name(&module.name());
-                collect_members(module.members().iter(), &mut out, Some(&scope), &top_aliases)?;
+                collect_members(None, module.members().iter(), &mut out, Some(&scope), &top_aliases)?;
             }
             Node::Interface(iface) => {
                 let scope = declared_name(&iface.name());
-                collect_members(iface.members().iter(), &mut out, Some(&scope), &top_aliases)?;
+                collect_members(None, iface.members().iter(), &mut out, Some(&scope), &top_aliases)?;
             }
             _ => {}
         }
@@ -286,6 +286,29 @@ fn declared_name(type_name: &ruby_rbs::node::TypeNameNode<'_>) -> String {
     }
 }
 
+type Binder = std::sync::Arc<crate::ty::ClassParams>;
+
+/// Class parameters have lexical scope. A nested class starts a new binder.
+/// Keep the existing gradual interpretation for declarations with constraints
+/// we cannot yet enforce, including variance and parameter defaults.
+fn class_binder(class: &ruby_rbs::node::ClassNode<'_>, owner: &str) -> Option<Binder> {
+    let mut names = Vec::new();
+    for node in class.type_params().iter() {
+        let Node::TypeParam(param) = node else { return None };
+        if param.upper_bound().is_some() || param.lower_bound().is_some()
+            || param.default_type().is_some()
+            || param.variance() != ruby_rbs::node::TypeParamVariance::Invariant
+        {
+            return None;
+        }
+        names.push(Symbol::new(param.name().as_str()));
+    }
+    (!names.is_empty()).then(|| std::sync::Arc::new(crate::ty::ClassParams {
+        owner: ClassId(Symbol::new(owner)),
+        names,
+    }))
+}
+
 fn walk_decl(
     decl: &Node<'_>,
     parent: Option<(&str, bool)>,
@@ -297,15 +320,15 @@ fn walk_decl(
     match decl {
         Node::Class(class) => {
             let name = declared_path(parent, &class.name());
-            collect_class_methods(class.members().iter(), &name, nesting_matches && !class.name().namespace().absolute() && !declared_name(&class.name()).contains("::"), aliases, side, out)?;
+            collect_class_methods(class_binder(class, &name), class.members().iter(), &name, nesting_matches && !class.name().namespace().absolute() && !declared_name(&class.name()).contains("::"), aliases, side, out)?;
         }
         Node::Module(module) => {
             let name = declared_path(parent, &module.name());
-            collect_class_methods(module.members().iter(), &name, nesting_matches && !module.name().namespace().absolute() && !declared_name(&module.name()).contains("::"), aliases, side, out)?;
+            collect_class_methods(None, module.members().iter(), &name, nesting_matches && !module.name().namespace().absolute() && !declared_name(&module.name()).contains("::"), aliases, side, out)?;
         }
         Node::Interface(iface) => {
             let name = declared_path(parent, &iface.name());
-            collect_class_methods(iface.members().iter(), &name, nesting_matches && !iface.name().namespace().absolute() && !declared_name(&iface.name()).contains("::"), aliases, side, out)?;
+            collect_class_methods(None, iface.members().iter(), &name, nesting_matches && !iface.name().namespace().absolute() && !declared_name(&iface.name()).contains("::"), aliases, side, out)?;
         }
         _ => {}
     }
@@ -321,15 +344,15 @@ fn walk_ivars(
     match decl {
         Node::Class(class) => {
             let name = declared_path(parent, &class.name());
-            collect_class_ivars(class.members().iter(), &name, aliases, out)?;
+            collect_class_ivars(class_binder(class, &name), class.members().iter(), &name, aliases, out)?;
         }
         Node::Module(module) => {
             let name = declared_path(parent, &module.name());
-            collect_class_ivars(module.members().iter(), &name, aliases, out)?;
+            collect_class_ivars(None, module.members().iter(), &name, aliases, out)?;
         }
         Node::Interface(iface) => {
             let name = declared_path(parent, &iface.name());
-            collect_class_ivars(iface.members().iter(), &name, aliases, out)?;
+            collect_class_ivars(None, iface.members().iter(), &name, aliases, out)?;
         }
         _ => {}
     }
@@ -337,6 +360,7 @@ fn walk_ivars(
 }
 
 fn collect_class_ivars<'a, I: Iterator<Item = Node<'a>>>(
+    binder: Option<Binder>,
     members: I,
     class_name: &str,
     outer: &AliasTable,
@@ -347,6 +371,8 @@ fn collect_class_ivars<'a, I: Iterator<Item = Node<'a>>>(
     let aliases = resolve_aliases(&members, Some(class_name), outer);
     let aliases = &aliases;
     let ctx = TyCtx {
+        binder: binder.as_ref(),
+        method_vars: &[],
         scope: Some(class_name),
         self_is_instance: true,
         aliases,
@@ -382,6 +408,7 @@ fn collect_class_ivars<'a, I: Iterator<Item = Node<'a>>>(
 }
 
 fn collect_class_methods<'a, I: Iterator<Item = Node<'a>>>(
+    binder: Option<Binder>,
     members: I,
     class_name: &str,
     nesting_matches: bool,
@@ -401,7 +428,7 @@ fn collect_class_methods<'a, I: Iterator<Item = Node<'a>>>(
                     continue;
                 }
                 let name = Symbol::new(method.name().as_str());
-                let (ty, spelled) = spelled(|| method_signature_ty(&method, Some(class_name), aliases));
+                let (ty, spelled) = spelled(|| method_signature_ty(binder.as_ref(), &method, Some(class_name), aliases));
                 file_spellings(&class_id, &name, spelled, nesting_matches);
                 out.entry(class_id.clone()).or_default().insert(name, ty?);
             }
@@ -431,6 +458,7 @@ fn namespace_join(parent: Option<&str>, name: &str) -> String {
 }
 
 fn collect_members<'a, I: Iterator<Item = Node<'a>>>(
+    binder: Option<Binder>,
     members: I,
     out: &mut Signatures,
     scope: Option<&str>,
@@ -446,7 +474,7 @@ fn collect_members<'a, I: Iterator<Item = Node<'a>>>(
                 if method_is_abstract(&method) {
                     out.abstract_methods.insert(name.clone());
                 }
-                let ty = method_signature_ty(&method, scope, aliases)?;
+                let ty = method_signature_ty(binder.as_ref(), &method, scope, aliases)?;
                 out.methods.push((name, ty));
             }
             // Nested class / module / interface — recurse so methods
@@ -457,15 +485,15 @@ fn collect_members<'a, I: Iterator<Item = Node<'a>>>(
             // class refs inside qualify correctly.
             Node::Class(class) => {
                 let nested_scope = declared_path(scope, &class.name());
-                collect_members(class.members().iter(), out, Some(&nested_scope), aliases)?;
+                collect_members(class_binder(&class, &nested_scope), class.members().iter(), out, Some(&nested_scope), aliases)?;
             }
             Node::Module(module) => {
                 let nested_scope = declared_path(scope, &module.name());
-                collect_members(module.members().iter(), out, Some(&nested_scope), aliases)?;
+                collect_members(None, module.members().iter(), out, Some(&nested_scope), aliases)?;
             }
             Node::Interface(iface) => {
                 let nested_scope = declared_path(scope, &iface.name());
-                collect_members(iface.members().iter(), out, Some(&nested_scope), aliases)?;
+                collect_members(None, iface.members().iter(), out, Some(&nested_scope), aliases)?;
             }
             _ => {}
         }
@@ -490,13 +518,16 @@ fn method_is_abstract(method: &ruby_rbs::node::MethodDefinitionNode<'_>) -> bool
 }
 
 fn method_signature_ty(
+    binder: Option<&Binder>,
     method: &ruby_rbs::node::MethodDefinitionNode<'_>,
     scope: Option<&str>,
     aliases: &AliasTable,
 ) -> Result<Ty, String> {
     // RBS `self` on an instance member is the receiving class; on a
     // singleton member it is the class object. See `TyCtx`.
-    let ctx = TyCtx {
+    let mut ctx = TyCtx {
+        binder,
+        method_vars: &[],
         scope,
         aliases,
         self_is_instance: matches!(
@@ -537,6 +568,11 @@ fn method_signature_ty(
         ));
     };
 
+    let method_vars: Vec<_> = method_type.type_params().iter().filter_map(|node| match node {
+        Node::TypeParam(param) => Some(Symbol::new(param.name().as_str())),
+        _ => None,
+    }).collect();
+    ctx.method_vars = &method_vars;
     let method_name = method.name().as_str().to_string();
     let (mut params, ret) = parse_function_type_to_fn(&fn_type, &method_name, ctx)?;
 
@@ -869,6 +905,8 @@ fn is_builtin_class_name(name: &str) -> bool {
 /// difference later, and by then it would look like inference.
 #[derive(Clone, Copy)]
 struct TyCtx<'a> {
+    binder: Option<&'a Binder>,
+    method_vars: &'a [Symbol],
     scope: Option<&'a str>,
     self_is_instance: bool,
     /// The `type name = ...` aliases visible here, already read to `Ty`.
@@ -1052,11 +1090,19 @@ fn ty_from_node(node: &Node<'_>, ctx: TyCtx<'_>) -> Result<Ty, String> {
         // call nothing. Nothing dispatches on it, so `untyped` answers
         // the same without inventing a class.
         Node::TopType(_) => Ok(Ty::Untyped),
-        // A method-level type variable (`[T] (T) -> T`). The analyzer
-        // does not instantiate a signature's variables per call, so the
-        // variable is an unmodelled boundary: `untyped`, not a class
-        // called `T`. Stated here so it is one place to change.
-        Node::VariableType(_) => Ok(Ty::Untyped),
+        // Method variables shadow class parameters, and remain gradual
+        // until dispatch can instantiate a fresh method binder per call.
+        Node::VariableType(var) => {
+            let name = Symbol::new(var.name().as_str());
+            if let Some(binder) = ctx.binder
+                && ctx.self_is_instance
+                && !ctx.method_vars.contains(&name)
+                && let Some(index) = binder.names.iter().position(|v| v == &name)
+            {
+                return Ok(Ty::TypeParam { binder: binder.clone(), index });
+            }
+            Ok(Ty::Untyped)
+        }
         // `A & B`: see `intersection_ty`.
         Node::IntersectionType(inter) => {
             let members: Vec<Ty> = inter
@@ -1129,7 +1175,7 @@ pub(crate) fn resolve_aliases(members: &[Node<'_>], scope: Option<&str>, outer: 
     while !pending.is_empty() {
         let before = pending.len();
         pending.retain(|(name, node)| {
-            let ctx = TyCtx { scope, self_is_instance: true, aliases: &table };
+            let ctx = TyCtx { binder: None, method_vars: &[], scope, self_is_instance: true, aliases: &table };
             match ty_from_node(node, ctx) {
                 Ok(ty) => {
                     table.insert(name.clone(), ty);
@@ -1287,6 +1333,7 @@ fn type_node_kind(node: &Node<'_>) -> &'static str {
 /// Render one type in RBS syntax.
 pub fn print_ty(ty: &Ty) -> String {
     match ty {
+        Ty::TypeParam { binder, index } => binder.names[*index].as_str().to_string(),
         Ty::Int => "Integer".to_string(),
         Ty::Float => "Float".to_string(),
         Ty::Bool => "bool".to_string(),

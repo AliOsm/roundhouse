@@ -272,6 +272,47 @@ pub fn lower_models_with_registry_and_params(
     lower_models_inner(models, schema, extra_class_infos, params_specs, &Default::default(), Materialization::Emit, FinderInputs::Scalar)
 }
 
+pub(crate) fn emits_generic_class(app: &crate::App, class: &LibraryClass) -> bool {
+    !class.is_module && app.rbs_signatures.get(&class.name).is_some_and(|sigs| {
+        class.methods.iter().any(|method| {
+            method.receiver == MethodReceiver::Instance
+                && sigs.get(&method.name).and_then(|sig| sig.class_binder(&class.name)).is_some()
+        })
+    })
+}
+
+/// Include RBS-parameterized library classes in the model namespace of
+/// backends with generic declarations. Register their signatures before the
+/// model body pass retypes calls such as `Box.new(article).value`.
+pub(crate) fn lower_with_generic_classes(
+    app: &crate::App,
+    mut extras: Vec<(ClassId, crate::analyze::ClassInfo)>,
+    specs: &crate::lower::controller_to_library::params::ParamsSpecs,
+) -> (Vec<LibraryClass>, HashMap<ClassId, crate::analyze::ClassInfo>) {
+    let mut libraries = Vec::new();
+    for class in app.library_classes.iter().filter(|class| emits_generic_class(app, class)) {
+        let sigs = &app.rbs_signatures[&class.name];
+        let mut class = class.clone();
+        // Analysis may leave initialize without an inferred signature.
+        // Its explicit parameter types still control native construction.
+        for method in &mut class.methods {
+            if method.receiver == MethodReceiver::Instance
+                && let Some(sig) = sigs.get(&method.name)
+                && sig.class_binder(&class.name).is_some()
+            {
+                method.signature = Some(sig.clone());
+            }
+        }
+        extras.push((class.name.clone(), class_info_from_library_class(&class)));
+        libraries.push(class);
+    }
+    let (mut classes, registry) = lower_models_with_registry_params_and_views(
+        &app.models, &app.schema, &app.views, extras, specs,
+    );
+    classes.extend(libraries);
+    (classes, registry)
+}
+
 /// As above, for an app's emit: a model's broadcasts render its partial
 /// by the method `views` give it, which a template of the partial's name
 /// moves (`PartialStems`). Without the views a partial keeps its stem.

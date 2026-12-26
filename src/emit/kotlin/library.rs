@@ -335,12 +335,19 @@ pub fn emit_library_class(lc: &LibraryClass) -> String {
         }
     };
 
+    let declaration = match lc.class_params() {
+        Some(binder) => {
+            let names = binder.names.iter().map(|n| n.as_str()).collect::<Vec<_>>();
+            format!("{class_name}<{}>", names.join(", "))
+        }
+        None => class_name.clone(),
+    };
     let header = match init {
         Some(m) => {
-            format!("open class {class_name}({}){parent_clause}", method_params(m).join(", "))
+            format!("open class {declaration}({}){parent_clause}", method_params(m).join(", "))
         }
-        None if message_ctor => format!("open class {class_name}(message: String? = null){parent_clause}"),
-        None => format!("open class {class_name}{parent_clause}"),
+        None if message_ctor => format!("open class {declaration}(message: String? = null){parent_clause}"),
+        None => format!("open class {declaration}{parent_clause}"),
     };
     out.push_str(&header);
     out.push_str(" {\n");
@@ -380,6 +387,11 @@ pub fn emit_library_class(lc: &LibraryClass) -> String {
         if !prop_types.contains_key(n) && !inherited_props.contains(n) {
             let m = accessor_hidden(member_modifier(n), taken(n));
             match inferred_ivar_types.get(n) {
+                // An unconstrained T can itself be nullable. Neither null nor
+                // lateinit is a valid initializer for a property of that type.
+                Some(ty @ Ty::TypeParam { .. }) if ctor_param_names.contains(n) => {
+                    out.push_str(&format!("    var {n}: {}\n", kotlin_ty(ty)));
+                }
                 Some(ty) => out.push_str(&format!("    {}\n", render_member(&m, n, ty))),
                 None => out.push_str(&format!("    {m}var {n}: Any? = null\n")),
             }

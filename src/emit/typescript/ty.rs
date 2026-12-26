@@ -27,6 +27,7 @@ pub fn ts_ty(ty: &Ty) -> String {
         // A self type the analyzer should have substituted with
         // the receiving class (see `Ty::SelfInstance`). Reaching
         // here is a defect: report, never guess a class.
+        Ty::TypeParam { .. } => crate::emit::diagnostics::unsupported_type_param("typescript"),
         Ty::SelfInstance => {
             return crate::emit::diagnostics::unsupported_self_instance_ty("typescript");
         }

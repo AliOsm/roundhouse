@@ -27,6 +27,7 @@ pub fn rust_ty(ty: &Ty) -> String {
         // A self type the analyzer should have substituted with
         // the receiving class (see `Ty::SelfInstance`). Reaching
         // here is a defect: report, never guess a class.
+        Ty::TypeParam { binder, index } => binder.names[*index].as_str().to_string(),
         Ty::SelfInstance => {
             return crate::emit::diagnostics::unsupported_self_instance_ty("rust");
         }
@@ -60,7 +61,7 @@ pub fn rust_ty(ty: &Ty) -> String {
             // primitive via `.as_X().unwrap()`.
             "serde_json::Value".to_string()
         }),
-        Ty::Class { id, .. } => {
+        Ty::Class { id, args } => {
             let name = id.0.as_str();
             // Time → String for now; Rust's `chrono::DateTime<Utc>`
             // is the real target but the framework Ruby surface
@@ -76,7 +77,12 @@ pub fn rust_ty(ty: &Ty) -> String {
             // render as the bare type name (the namespace becomes
             // the import path, not part of the identifier). Matches
             // the Const-emit decision in `expr.rs`.
-            name.rsplit("::").next().unwrap_or(name).to_string()
+            let short = name.rsplit("::").next().unwrap_or(name);
+            if args.is_empty() {
+                short.to_string()
+            } else {
+                format!("{short}<{}>", args.iter().map(rust_ty).collect::<Vec<_>>().join(", "))
+            }
         }
         Ty::Fn(_) => "Box<dyn Fn()>".to_string(),
         Ty::Var { .. } => "serde_json::Value".to_string(),

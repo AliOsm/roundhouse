@@ -247,7 +247,17 @@ pub fn emit_library_class(class: &LibraryClass) -> Result<String, String> {
     // derive will fail at compile time and we'll need a per-class
     // override.
     writeln!(out, "#[derive(Clone, Default)]").unwrap();
-    writeln!(out, "pub struct {name} {{").unwrap();
+    let names = class.class_params().map(|b| b.names.iter().map(|n| n.as_str()).collect::<Vec<_>>())
+        .unwrap_or_default();
+    let (params, bounds) = if names.is_empty() {
+        (String::new(), String::new())
+    } else {
+        // Ruby field reads return owned values. The generated getter clones
+        // a non-Copy field without consuming its receiver.
+        let bounds = names.iter().map(|n| format!("{n}: Clone")).collect::<Vec<_>>();
+        (format!("<{}>", names.join(", ")), format!("<{}>", bounds.join(", ")))
+    };
+    writeln!(out, "pub struct {name}{params} {{").unwrap();
     // Fields are `pub` so legacy-emit-style controller test bodies
     // (`@article.title`, `Article.last.id`) — which use field
     // access syntax rather than getter method calls — resolve
@@ -266,7 +276,7 @@ pub fn emit_library_class(class: &LibraryClass) -> Result<String, String> {
     // receiver) — Rust's free-function-in-impl form. Callers reach
     // them via `Type::name(...)`, same dispatch path static-safe
     // instance methods use.
-    writeln!(out, "impl {name} {{").unwrap();
+    writeln!(out, "impl{bounds} {name}{params} {{").unwrap();
     let mut first = true;
     // Make this class's ivar → field-type table available to
     // `emit_assign` (via thread-local) so RHS values can be coerced

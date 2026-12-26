@@ -24,6 +24,15 @@ pub(crate) mod ty;
 
 pub use runtime_method::emit_method;
 
+/// Render a library unit with the same cross-class constructor signatures
+/// used in project emission.
+pub fn emit_library_classes(classes: &[crate::dialect::LibraryClass]) -> Result<String, String> {
+    let ctx = collect_global_class_methods(&[], None, None, &[], &[], &[], classes);
+    expr::with_emit_ctx(ctx, || {
+        classes.iter().map(library::emit_library_class).collect()
+    })
+}
+
 pub(crate) use ctx::EmitCtx;
 
 // Not `library::emit_module` itself: it needs an emit context, which a test outside the crate cannot make.
@@ -550,13 +559,9 @@ pub fn emit(app: &App) -> Vec<EmittedFile> {
     let (mut model_lcs, model_registry): (
         Vec<crate::dialect::LibraryClass>,
         crate::det::HashMap<crate::ident::ClassId, crate::analyze::ClassInfo>,
-    ) = if !app.models.is_empty() {
-        let (mut lcs, registry) = crate::lower::lower_models_with_registry_params_and_views(
-            &app.models,
-            &app.schema,
-            &app.views,
-            vec![],
-            &params_specs,
+    ) = {
+        let (mut lcs, registry) = crate::lower::model_to_library::lower_with_generic_classes(
+            app, vec![], &params_specs,
         );
         let str_color_registry = crate::emit::rust::decide::str_color::build_registry(&lcs, &[]);
         crate::emit::rust::decide::str_color::color_classes(&mut lcs, &str_color_registry);
@@ -564,8 +569,6 @@ pub fn emit(app: &App) -> Vec<EmittedFile> {
         crate::analyze::block_refine::propagate(&mut lcs);
         decide::decide_classes(&mut lcs);
         (lcs, registry)
-    } else {
-        (Vec::new(), crate::det::HashMap::default())
     };
 
     let route_helper_funcs = crate::lower::lower_rust_route_helpers(app);
@@ -2367,10 +2370,10 @@ fn emit_models_mod_rs(lcs: &[crate::dialect::LibraryClass]) -> EmittedFile {
     // in Comment's own belongs_to validate, `Vec<Comment>` in
     // Article#comments) compiles without per-target use plumbing.
     for (stem, _) in &entries {
-        lines.push(format!("pub mod {stem};"));
+        lines.push(format!("pub mod {};", expr::util::escape_rust_keyword(stem)));
     }
     for (stem, name) in &entries {
-        lines.push(format!("pub use {stem}::{name};"));
+        lines.push(format!("pub use {}::{name};", expr::util::escape_rust_keyword(stem)));
     }
     EmittedFile {
         path: PathBuf::from("src/models/mod.rs"),
