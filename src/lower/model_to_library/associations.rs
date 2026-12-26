@@ -274,6 +274,7 @@ pub(super) fn push_association_methods(
                     through_relation,
                     keeps_nil,
                     model.methods().any(|m| m.name.as_str() == format!("__hold_{name}")),
+                    models.iter().find(|m| m.name == *target).is_some_and(|m| crate::lower::default_scope::default_scope(m).is_some()),
                 );
                 if crate::lower::default_scope::reader_replaces_scope(models, assoc) {
                     reroot_unscoping(&mut reader.body, target, foreign_key);
@@ -323,7 +324,7 @@ pub(super) fn push_association_methods(
                     // wins, same as every other synthesizer here — the
                     // emit drops duplicate definitions, so an
                     // unguarded push would shadow the hand-written one.
-                    let ids = synth_has_many_id_reader(owner, name);
+                    let ids = synth_has_many_id_reader(owner, name, record_id_ty(models, target));
                     if !model_defines_instance_method(model, &ids.name)
                         && !methods.iter().any(|x| {
                             x.name == ids.name && x.receiver == MethodReceiver::Instance
@@ -387,6 +388,10 @@ pub(super) fn push_association_methods(
                                     src_fk,
                                     thr_as.as_ref(),
                                     source_type,
+                                    // No `id`: the rows cannot be destroyed one by one.
+                                    join_class.0.as_str().contains(crate::ingest::habtm::JOIN_MARK),
+                                    runtime_relation,
+                                    scope.is_some(),
                                 ));
                                 super::markers::fold_into_or_push(
                                     methods,
@@ -929,6 +934,7 @@ fn synth_has_many_reader(
     through: bool,
     unsaved_guard: bool,
     held: bool,
+    answers_relation: bool,
 ) -> MethodDef {
     // def comments; Comment.where(article_id: @id); end
     //
@@ -1057,7 +1063,16 @@ fn synth_has_many_reader(
     // reader that materializes its rows merges: a scoped association's
     // reader answers a Relation (the scope's chain), which a merged Array
     // would not be, so it keeps its rows as the query answered them.
-    let lazy_query = if held && scope.is_none() {
+    // One whose class has a default scope answers a Relation too, which merges itself.
+    let lazy_query = if held && scope.is_none() && answers_relation {
+        let span = Span::synthetic();
+        let own = Expr::new(span, ExprNode::SelfRef);
+        let kept = Expr::new(span, ExprNode::Ivar { name: Symbol::from(format!("__held_{name}")) });
+        Expr::new(
+            span,
+            ExprNode::Send { recv: Some(lazy_query), method: Symbol::from("_merged_with_held"), args: vec![own, kept], block: None, parenthesized: true },
+        )
+    } else if held && scope.is_none() {
         let span = Span::synthetic();
         Expr::new(
             span,
@@ -1198,6 +1213,19 @@ fn through_ids_writer(
     Some(method)
 }
 
+/// The type of a record's `id`: a String where the table's key is a uuid, and the key's own where it has another name.
+pub(crate) fn record_id_ty(models: &[Model], target: &ClassId) -> Ty {
+    let Some(model) = models.iter().find(|m| m.name == *target) else { return Ty::Int };
+    // A column named `id` is what `id` reads, whatever `self.primary_key` names.
+    let fields = &model.attributes.fields;
+    match fields.get(&Symbol::from("id")).or_else(|| fields.get(model.primary_key.as_ref()?)) {
+        Some(Ty::Str) => Ty::Str,
+        Some(_) => Ty::Int,
+        // A key the table alone names.
+        None => Ty::Untyped,
+    }
+}
+
 /// `<singular>_ids` — the id list Rails generates for every has_many
 /// (`room.user_ids` for `has_many :users, through: :memberships`).
 ///
@@ -1222,7 +1250,7 @@ fn through_ids_writer(
 /// `:through` collection whose writer is synthesized, on the Ruby
 /// family; anywhere else it stays a NoMethodError rather than a
 /// half-writer.
-fn synth_has_many_id_reader(owner: &ClassId, name: &Symbol) -> MethodDef {
+fn synth_has_many_id_reader(owner: &ClassId, name: &Symbol, id_ty: Ty) -> MethodDef {
     let method_name =
         Symbol::from(format!("{}_ids", crate::naming::singularize(name.as_str())));
     // No leading underscore: Elixir reads `_name` as "deliberately
@@ -1281,10 +1309,9 @@ fn synth_has_many_id_reader(owner: &ClassId, name: &Symbol) -> MethodDef {
         receiver: MethodReceiver::Instance,
         params: Vec::new(),
         body,
-        // `id` is `Integer` on every model, so unlike `pluck` (whose
-        // own RBS hands back `Array[untyped]`) this projection can name
-        // the element type it actually produces.
-        signature: Some(fn_sig(vec![], Ty::Array { elem: std::sync::Arc::new(Ty::Int) })),
+        // Unlike `pluck`, whose own RBS hands back `Array[untyped]`, this
+        // projection can name the element type it produces.
+        signature: Some(fn_sig(vec![], Ty::Array { elem: std::sync::Arc::new(id_ty) })),
         effects: EffectSet::default(),
         enclosing_class: Some(owner.0.clone()),
         kind: AccessorKind::Method,
@@ -2659,8 +2686,13 @@ fn synth_through_sync(
     src_fk: &Symbol,
     owner_as: Option<&Symbol>,
     source_type: Option<(&Symbol, &ClassId, &Symbol)>,
+    keyless: bool,
+    runtime_relation: super::RuntimeRelation,
+    scoped: bool,
 ) -> MethodDef {
     use crate::ident::VarId;
+    // Not the rows of what the association's scope leaves out: Rails replaces only what it reads.
+    let scoped = scoped && runtime_relation == super::RuntimeRelation::Present;
 
     let stale_ivar = Symbol::from(format!("{}_stale", name.as_str()));
     let id_ivar = || Expr::new(Span::synthetic(), ExprNode::Ivar { name: Symbol::from("id") });
@@ -2703,6 +2735,9 @@ fn synth_through_sync(
                                 owner_type(),
                             ));
                         }
+                        if scoped {
+                            e.push((lit_sym(src_fk.clone()), var_ref(Symbol::from("__current"))));
+                        }
                         // Not every join row of the owner: its rows of another source type belong to a sibling association.
                         if let Some((type_col, class, _)) = source_type {
                             e.push((lit_sym(type_col.clone()), super::lit_str(class.0.as_str().to_string())));
@@ -2727,16 +2762,20 @@ fn synth_through_sync(
             block_style: crate::expr::BlockStyle::Brace,
         },
     );
-    let delete_all = Expr::new(
-        Span::synthetic(),
-        ExprNode::Send {
-            recv: Some(where_call),
-            method: Symbol::from("each"),
-            args: vec![],
-            block: Some(delete_block),
-            parenthesized: false,
-        },
-    );
+    let delete_all = if keyless {
+        send(where_call, "delete_all", vec![])
+    } else {
+        Expr::new(
+            Span::synthetic(),
+            ExprNode::Send {
+                recv: Some(where_call),
+                method: Symbol::from("each"),
+                args: vec![],
+                block: Some(delete_block),
+                parenthesized: false,
+            },
+        )
+    };
 
     // @tags_cache.each { |__target| __join = Join.new; __join.<owner_fk> = @id;
     //                    __join.<src_fk> = __target.id; __join.save }
@@ -2818,6 +2857,18 @@ fn synth_through_sync(
         },
     );
 
+    // Ahead of the rows it replaces, which stay when a new target cannot be saved, as Rails' `replace` leaves them.
+    let save_first = (runtime_relation == super::RuntimeRelation::Present).then(|| {
+        let current = if scoped {
+            format!("  __kept = @{name}_cache\n  __current = self.{name}.map {{ |__one| __one.id }}\n  @{name}_cache = __kept\n  @{name}_loaded = false\n")
+        } else {
+            String::new()
+        };
+        let src = format!(
+            "def sync\n  @{name}_stale = false\n  @{name}_loaded = false\n{current}  @{name}_cache.each {{ |__new| __new.save! if __new.new_record? }}\n  @{name}_loaded = true\nend\n"
+        );
+        crate::runtime_src::parse_methods(&src).ok()?.pop().map(|m| m.body)
+    }).flatten();
     let clear_stale = Expr::new(
         Span::synthetic(),
         ExprNode::Assign {
@@ -2832,7 +2883,7 @@ fn synth_through_sync(
         Span::synthetic(),
         ExprNode::If {
             cond: Expr::new(Span::synthetic(), ExprNode::Ivar { name: stale_ivar }),
-            then_branch: seq(vec![clear_stale, delete_all, insert_all]),
+            then_branch: seq(save_first.into_iter().chain([clear_stale, delete_all, insert_all]).collect()),
             else_branch: nil_lit(),
         },
     );

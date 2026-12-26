@@ -509,6 +509,12 @@ module ActionView
     # an explicit override so rendered `<textarea>` elements never carry
     # duplicate `id=` or `name=` attributes.
     def self.text_area_tag(name, content = nil, opts = {})
+      size = opts[:size] || opts["size"]
+      if size.is_a?(String)
+        cols, rows = size.split("x")
+        opts = opts.reject { |option, _| option.to_s == "size" }
+        opts = opts.merge(cols: cols, rows: rows) unless rows.nil?
+      end
       name_s = name.to_s
       head = {}
       unless opts.is_a?(Hash) && (opts.key?(:name) || opts.key?("name"))
@@ -1017,12 +1023,12 @@ module ActionView
       if block
         inner = block.call
         body = ActionView::ViewHelpers.html_safe_value?(inner) ? inner.to_s : ActionView::ViewHelpers.html_escape(inner.to_s)
-        SafeString.new("<#{tag_name}#{attr_html}>#{body}</#{tag_name}>")
+        SafeString.new("<#{tag_name}#{attr_html}>#{ActionView::ViewHelpers.content_tag_pre(tag_name)}#{body}</#{tag_name}>")
       elsif content.nil? && VOID_ELEMENTS.include?(tag_name)
         SafeString.new("<#{tag_name}#{attr_html}>")
       else
         body = content.nil? ? "" : (ActionView::ViewHelpers.html_safe_value?(content) ? content.to_s : ActionView::ViewHelpers.html_escape(content.to_s))
-        SafeString.new("<#{tag_name}#{attr_html}>#{body}</#{tag_name}>")
+        SafeString.new("<#{tag_name}#{attr_html}>#{ActionView::ViewHelpers.content_tag_pre(tag_name)}#{body}</#{tag_name}>")
       end
     end
 

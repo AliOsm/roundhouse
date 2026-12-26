@@ -267,7 +267,7 @@ fn place_guards(entries: &mut [RouteSpec], span: crate::span::Span) {
                 place(guard, span);
                 place_guards(entries, span);
             }
-            RouteSpec::Scope { entries, .. } | RouteSpec::Exclusive { entries } => place_guards(entries, span),
+            RouteSpec::Scope { entries, .. } | RouteSpec::Exclusive { entries } | RouteSpec::Shallow { entries, .. } => place_guards(entries, span),
             RouteSpec::Resources { nested, .. } => place_guards(nested, span),
             _ => {}
         }
@@ -301,22 +301,8 @@ fn consume_installs(app: &mut App) {
 
 fn placeholder() -> LibraryClass {
     LibraryClass {
-        name: crate::ident::ClassId(crate::ident::Symbol::from("")),
         is_module: true,
-        parent: None,
-        parent_span: crate::span::Span::synthetic(),
-        includes: Vec::new(),
-        include_spans: Vec::new(),
-        include_statements: Vec::new(),
-        ran: Vec::new(),
-        methods: Vec::new(),
-        nullable_columns: Vec::new(),
-        unopened_name_segments: Vec::new(),
-        origin: None,
-        constants: Vec::new(),
-        conditional_definitions: Vec::new(),
-        unknown_calls: Vec::new(),
-        class_ivar_initializers: Vec::new(),
+        ..LibraryClass::new(crate::ident::ClassId(crate::ident::Symbol::from("")))
     }
 }
 
@@ -344,7 +330,7 @@ fn rewrite(e: &mut Expr, is_install: &mut dyn FnMut(&Expr) -> bool) {
 fn contains_deferred(entries: &[RouteSpec]) -> bool {
     entries.iter().any(|e| match e {
         RouteSpec::Deferred { .. } => true,
-        RouteSpec::Scope { entries, .. } | RouteSpec::Exclusive { entries } | RouteSpec::Guarded { entries, .. } => contains_deferred(entries),
+        RouteSpec::Scope { entries, .. } | RouteSpec::Exclusive { entries } | RouteSpec::Shallow { entries, .. } | RouteSpec::Guarded { entries, .. } => contains_deferred(entries),
         RouteSpec::Resources { nested, .. } => contains_deferred(nested),
         _ => false,
     })
@@ -371,7 +357,7 @@ fn replace(entries: &mut Vec<RouteSpec>, app: &App, initializers: &[Expr], enclo
                 failed |= replace(entries, app, initializers, &inner, gaps, devise)
             }
             RouteSpec::Exclusive { entries } => failed |= replace(entries, app, initializers, &Some((None, None, None)), gaps, devise),
-            RouteSpec::Guarded { entries, .. } => failed |= replace(entries, app, initializers, enclosing, gaps, devise),
+            RouteSpec::Guarded { entries, .. } | RouteSpec::Shallow { entries, .. } => failed |= replace(entries, app, initializers, enclosing, gaps, devise),
             RouteSpec::Resources { nested, .. } => failed |= replace(nested, app, initializers, &None, gaps, devise),
             RouteSpec::Deferred { call, span, constraints } => {
                 let drawn = draw(app, call, initializers, enclosing.clone());

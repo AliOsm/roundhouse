@@ -21,6 +21,7 @@ pub mod arel;
 pub mod renderable;
 pub mod route_guards;
 pub mod array_columns;
+pub(crate) mod attribute_column_types;
 pub mod associations;
 pub mod association_new;
 pub mod blank;
@@ -32,6 +33,7 @@ pub mod chain;
 pub mod controller;
 pub mod controller_test;
 pub mod nil_operand;
+pub mod time_iso8601;
 pub mod fixtures;
 pub(crate) mod forwarding;
 pub mod functionalize;
@@ -107,6 +109,8 @@ pub mod dead_default;
 pub mod errors_add;
 pub mod errors_full_messages;
 pub mod errors_safe_nav;
+mod safe_nav_bind;
+mod safe_nav_false;
 pub mod human_attribute_name;
 pub mod i18n_translate;
 pub mod assoc_attr_key;
@@ -223,9 +227,11 @@ pub mod oj;
 pub mod ruby_family_gems;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod gem_refusal;
+pub(crate) mod native_binding;
 pub mod constantize;
 pub mod rooted_constants;
 pub mod params_residue;
+mod forbid_raw_params;
 pub mod params_permit;
 pub mod normalizes;
 pub mod relation_select_block;
@@ -250,6 +256,7 @@ pub mod plain_text_attr;
 pub mod capture_inline;
 pub mod partial_qualify;
 pub mod time_current;
+pub mod link_method_option;
 pub mod time_tag_text;
 pub mod transaction_ground;
 pub mod update_kwargs;
@@ -383,6 +390,8 @@ const POST_ANALYZE_PASS_ORDER: &[(&str, &[&str])] = &[
     ("bool_fold", &[]),
     // Before `time_calendar`, which renames the `iso8601` this reads the time from.
     ("time_tag_text", &["bool_fold"]),
+    // Before the views and the helper bodies write a link's attributes out.
+    ("link_method_option", &["bool_fold"]),
     ("association_new", &["bool_fold"]),
     // Before every `errors` rewrite, which match an `errors` send as the receiver.
     ("errors_safe_nav", &["bool_fold"]),
@@ -395,7 +404,8 @@ const POST_ANALYZE_PASS_ORDER: &[(&str, &[&str])] = &[
     // Reads the analyzer's nested request-params types before any pass rewrites the controller bodies that carry them.
     ("params_residue", &["bool_fold"]),
     // After the ledger, which reads the calls this rewrites; before the controller lowering turns `params` into `@params`.
-    ("params_permit", &["params_residue"]),
+    ("forbid_raw_params", &["params_residue"]),
+    ("params_permit", &["params_residue", "forbid_raw_params"]),
     ("params_value_reads", &["params_permit"]),
     // Not with `symbolize_keys`: by then `update!(settings: …)`, which says a merge goes into a JSON column, is taken apart.
     ("deep_merge", &["forwarding_keywords", "params_value_reads"]),
@@ -830,8 +840,11 @@ const POST_ANALYZE_PASS_ORDER: &[(&str, &[&str])] = &[
     // so every target (Spinel, Rust, TypeScript, …) emits a concrete regex
     // rather than an undefined `EMAIL_REGEXP` identifier.
     ("stdlib_regexp_consts", &[]),
+    // Not earlier: the passes above match `a&.b` as `a && a.b`.
+    ("safe_nav_bind", &["stdlib_regexp_consts"]),
+    ("safe_nav_false", &["safe_nav_bind"]),
     // Last: the passes above read a condition as the app wrote it.
-    ("condition_assign", &["stdlib_regexp_consts"]),
+    ("condition_assign", &["safe_nav_false"]),
 ];
 
 /// True iff `POST_ANALYZE_PASS_ORDER` is a valid topological order —
@@ -884,6 +897,30 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     // leave here: the type checker and the IDE have seen them; no
     // lowering or emitter should.
     app.views.retain(|v| !v.analysis_only);
+    // Nor, on a target that compiles every file, a template no request reaches whose errors analysis made warnings (#1726).
+    if !matches!(
+        target,
+        crate::build_target::BuildTarget::Blog
+            | crate::build_target::BuildTarget::Futamura
+            | crate::build_target::BuildTarget::Ruby
+            | crate::build_target::BuildTarget::Jruby
+            | crate::build_target::BuildTarget::Spinel
+    ) {
+        let unreachable = &app.unreachable_views;
+        let mut left_out = crate::det::HashSet::default();
+        fn spans(e: &crate::expr::Expr, out: &mut crate::det::HashSet<crate::span::Span>) {
+            out.insert(e.span);
+            e.node.for_each_child(&mut |c| spans(c, out));
+        }
+        app.views.retain(|v| {
+            let keep = !unreachable.contains(&v.name) || !crate::analyze::has_errors(&v.body);
+            if !keep {
+                spans(&v.body, &mut left_out);
+            }
+            keep
+        });
+        app.time_tag_calls.retain(|(span, _)| !left_out.contains(span));
+    }
     // Likewise the methods `ingest::graphql_ruby` gave graphql-ruby
     // classes so inference could type their fields.
     for gql in &app.graphql_types {
@@ -945,6 +982,8 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     ran!("bool_fold");
     time_tag_text::apply_time_tag_text_lowering(app);
     ran!("time_tag_text");
+    link_method_option::apply_link_method_option_lowering(app);
+    ran!("link_method_option");
     association_new::apply_association_new_lowering(app);
     ran!("association_new");
     errors_safe_nav::apply_errors_safe_nav_lowering(app);
@@ -957,6 +996,11 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     ran!("forwarding_keywords");
     diags.extend(params_residue::apply_params_residue_ledger(app));
     ran!("params_residue");
+    // Before `params_permit`, which writes a `permit` and the raw read it was called on alike.
+    if target.has_runtime_relation() {
+        forbid_raw_params::apply_forbid_raw_params(app);
+    }
+    ran!("forbid_raw_params");
     params_permit::apply_params_permit_lowering(app);
     ran!("params_permit");
     controller_to_library::params::lower_value_reads(
@@ -1046,11 +1090,15 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     stub_const::apply_stub_const_lowering(app);
     ran!("stub_const");
     crate::timings::phase("post-analyze: fused context rewrites", || {
-        fused::apply_fused_context_rewrites(
+        // Not left to the emit's scope, which opens after this: a declined `to_fs` was reported to nobody (#2709).
+        let ((), declined) = crate::emit::diagnostics::scope(|| {
+            fused::apply_fused_context_rewrites(
             app,
             matches!(target, crate::build_target::BuildTarget::Ruby | crate::build_target::BuildTarget::Jruby | crate::build_target::BuildTarget::Spinel),
             matches!(target, crate::build_target::BuildTarget::Ruby | crate::build_target::BuildTarget::Jruby),
-        );
+        )
+        });
+        diags.extend(declined);
     });
     ran!("time_current");
     ran!("webmock");
@@ -1186,7 +1234,7 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     ran!("errors_add");
     diags.extend(errors_index::apply_errors_index_lowering_for(app, target));
     ran!("errors_index");
-    human_attribute_name::apply_human_attribute_name_lowering(app);
+    human_attribute_name::apply_human_attribute_name_lowering(app, target);
     ran!("human_attribute_name");
     i18n_translate::apply_i18n_translate_lowering(app);
     ran!("i18n_translate");
@@ -1199,6 +1247,9 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     params_permit::apply_keyed_calls_on_parameters(app);
     ran!("params_keyed_calls");
     diags.extend(as_json_poro::implicit_serializer_renders(app));
+    if !target.has_runtime_relation() {
+        diags.extend(as_json_poro::rooted_resources(app, target));
+    }
     as_json_poro::apply_as_json_synthesis(app, registry);
     ran!("as_json_poro");
     diags.extend(active_model_model::apply_active_model_model_synthesis(app));
@@ -1269,6 +1320,10 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     ran!("respond_to");
     lower_stdlib_regexp_consts(app);
     ran!("stdlib_regexp_consts");
+    diags.extend(safe_nav_bind::apply(app, target));
+    ran!("safe_nav_bind");
+    safe_nav_false::apply(app, target);
+    ran!("safe_nav_false");
     condition_assign::apply(app, target);
     ran!("condition_assign");
     #[cfg(debug_assertions)]
@@ -1903,17 +1958,28 @@ pub(crate) fn for_each_view_and_test_body_ref(app: &crate::App, f: &mut impl FnM
 /// Each association's scope (`has_many :widgets, -> { order(:name) }`), with its target: Rails evaluates the scope on
 /// the target's relation.
 fn for_each_association_scope(app: &mut crate::App, f: &mut impl FnMut(&crate::ident::ClassId, &mut crate::expr::Expr)) {
+    for_each_owned_association_scope(app, &mut |_, target, scope| f(target, scope));
+}
+
+/// Not the target alone: the lambda reads its constants in the model that declares it.
+fn for_each_owned_association_scope(
+    app: &mut crate::App,
+    f: &mut impl FnMut(&crate::ident::ClassId, &crate::ident::ClassId, &mut crate::expr::Expr),
+) {
     use crate::dialect::{Association, ModelBodyItem};
-    for item in app.models.iter_mut().flat_map(|model| &mut model.body) {
-        if let ModelBodyItem::Association {
-            assoc:
-                Association::BelongsTo { target, scope: Some(scope), .. }
-                | Association::HasMany { target, scope: Some(scope), .. }
-                | Association::HasOne { target, scope: Some(scope), .. },
-            ..
-        } = item
-        {
-            f(target, scope);
+    for model in &mut app.models {
+        let crate::dialect::Model { name, body, .. } = model;
+        for item in body {
+            if let ModelBodyItem::Association {
+                assoc:
+                    Association::BelongsTo { target, scope: Some(scope), .. }
+                    | Association::HasMany { target, scope: Some(scope), .. }
+                    | Association::HasOne { target, scope: Some(scope), .. },
+                ..
+            } = item
+            {
+                f(name, target, scope);
+            }
         }
     }
 }
@@ -2183,22 +2249,9 @@ pub fn module_funcs_to_library_class(
         })
         .collect();
     LibraryClass {
-        name: ClassId(crate::ident::Symbol::from(name)),
         is_module: true,
-        parent: None,
-        parent_span: Default::default(),
-        includes: Vec::new(),
-        include_spans: Vec::new(),
-        include_statements: Vec::new(),
-        ran: Vec::new(),
         methods,
-        nullable_columns: Vec::new(),
-        unopened_name_segments: Vec::new(),
-        origin: None,
-        constants: Vec::new(),
-        conditional_definitions: Vec::new(),
-        unknown_calls: Vec::new(),
-        class_ivar_initializers: Vec::new(),
+        ..LibraryClass::new(ClassId(crate::ident::Symbol::from(name)))
     }
 }
 

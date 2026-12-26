@@ -328,6 +328,12 @@ fn a_helper_a_kept_helper_extends_is_kept() {
     contract::listed(contract::class_eval_extended_helper_app()).run_ruby(contract::TRANSITIVE_ASSERTIONS).assert_passes();
 }
 
+/// A helper kept because the initializer mixes it in keeps the helpers it calls.
+#[test]
+fn a_helper_a_mixed_in_helper_calls_is_kept() {
+    contract::listed(contract::mixed_in_helper_app()).run_ruby(contract::TRANSITIVE_ASSERTIONS).assert_passes();
+}
+
 /// A helper class a kept helper inherits from is kept.
 #[test]
 fn a_helper_a_kept_helper_inherits_from_is_kept() {
@@ -413,6 +419,40 @@ fn a_class_eval_reading_a_constant_an_initializer_reopen_defines_is_left_reporte
         .map(|d| d.message)
         .collect();
     assert!(warned.iter().any(|m| m.contains("Shelf::Box.class_eval")), "{warned:#?}");
+}
+
+/// An initializer's top-level constant stays at the top level: the gem's
+/// class it reopens beside it has only the constants its body writes.
+#[test]
+fn an_initializers_top_level_constant_is_not_the_reopened_classs() {
+    contract::listed(contract::top_level_constants_app()).run_ruby(contract::TOP_LEVEL_CONSTANTS_ASSERTIONS).assert_passes();
+    let source = shelf_box(contract::top_level_constants_app());
+    assert_eq!(source.matches("TokenSource = ").count(), 1, "{source}");
+    assert!(!source.contains("TOKEN = "), "{source}");
+}
+
+#[test]
+fn an_initializers_top_level_constant_is_read_from_its_other_classes() {
+    contract::listed(contract::top_level_constant_read_beside_app()).run_ruby(contract::TRANSITIVE_ASSERTIONS).assert_passes();
+}
+
+/// A constant the class has from a module an initializer mixes into it is
+/// the class's own for a block too, so the block stays reported.
+#[test]
+fn a_class_eval_reading_a_constant_of_a_mixed_in_module_is_left_reported() {
+    for app in contract::class_eval_mixed_in_constant_apps() {
+        let source = shelf_box(app);
+        assert!(!source.contains("local_tag"), "{source}");
+    }
+    for app in contract::class_eval_mixed_in_constant_apps() {
+        let warned: Vec<String> = app
+            .ingest_diagnostics()
+            .into_iter()
+            .filter(|d| matches!(d.kind, roundhouse::diagnostic::DiagnosticKind::UnconsumedInitializer { .. }))
+            .map(|d| d.message)
+            .collect();
+        assert!(warned.iter().any(|m| m.contains("Shelf::Box.class_eval")), "{warned:#?}");
+    }
 }
 
 /// A block whose method reads a class variable is not taken: Ruby looks
@@ -690,4 +730,73 @@ fn a_models_to_param_from_a_reopen_reads_the_gems_constant() {
     contract::listed(contract::slug_reopen_prefix_app())
         .run_ruby(&contract::SLUG_ASSERTIONS.replace("{expected}", "slug-7"))
         .assert_passes();
+}
+
+/// Nor a gem file required only inside a method, until it runs.
+#[test]
+fn a_reopen_at_the_autoload_path_of_a_gem_class_required_in_a_method_is_loaded() {
+    contract::listed(contract::gem_box_models_app(contract::REQUIRED_IN_A_METHOD)).run_ruby(contract::AUTOLOADED_MODELS_ASSERTIONS).assert_passes();
+}
+
+/// An autoload to a path without `.rb` is one to a feature name: Zeitwerk 2.8.3 sets its own over it.
+#[test]
+fn a_reopen_at_the_autoload_path_of_a_gem_class_autoloaded_by_a_path_without_rb_is_loaded() {
+    let gem = "module Shelf\n  autoload :Box, File.expand_path(\"shelf/box\", __dir__)\nend\n";
+    contract::listed(contract::gem_box_models_app(gem)).run_ruby(contract::AUTOLOADED_MODELS_ASSERTIONS).assert_passes();
+}
+
+/// Rails 8.1.4 leaves the gem's class in each: the gem reads the constant it autoloads as it boots, in its body or in a
+/// method that body calls, or names the `.rb` path itself.
+#[test]
+fn a_reopen_at_the_autoload_path_of_a_gem_class_the_gem_keeps_is_not_loaded() {
+    for gem in [
+        "module Shelf\n  autoload :Box, \"shelf/box\"\n  BOX_LABEL = Box.label\nend\n",
+        "module Shelf\n  autoload :Box, \"shelf/box\"\n\n  def self.setup\n    @label = Shelf::Box.label\n  end\nend\n\nShelf.setup\n",
+        "module Shelf\n  autoload :Box, File.expand_path(\"shelf/box.rb\", __dir__)\nend\n",
+        "module Shelf\n  autoload :Box, \"shelf/box.rb\"\nend\n",
+    ] {
+        contract::listed(contract::gem_box_models_app(gem)).run_ruby(contract::MODELS_ASSERTIONS).assert_passes();
+    }
+}
+
+/// `defined?` asks for the constant and loads nothing, and a constant of the same name elsewhere is another one.
+#[test]
+fn a_gem_that_only_asks_for_its_autoloaded_constant_does_not_keep_it() {
+    let gem = "module Shelf\n  autoload :Box, \"shelf/box\"\n  HAS_BOX = defined?(Box) ? true : false\n\n  module Crate\n    class Box\n    end\n    KIND = Box.name\n  end\nend\n";
+    contract::listed(contract::gem_box_models_app(gem)).run_ruby(contract::AUTOLOADED_MODELS_ASSERTIONS).assert_passes();
+}
+
+/// The app's own autoload of the gem's constant comes after Zeitwerk's, whatever else its initializer requires.
+#[test]
+fn a_reopen_at_the_autoload_path_of_a_gem_class_an_initializer_autoloads_is_loaded() {
+    contract::listed(contract::gem_box_models_app("module Shelf\nend\n"))
+        .write("config/initializers/shelf.rb", "require \"json\"\n\nmodule Shelf\n  autoload :Box, \"shelf/box\"\nend\n")
+        .run_ruby(contract::AUTOLOADED_MODELS_ASSERTIONS)
+        .assert_passes();
+}
+
+/// What a lazily loaded gem file requires is no more loaded at boot than it is: the app's file answers before it.
+#[test]
+fn an_app_file_at_the_path_of_a_constant_only_a_lazy_gem_file_loads_is_loaded() {
+    let helper = |label: &str| format!("module Shelf\n  class Helper\n    def self.label\n      \"{label}\"\n    end\n  end\nend\n");
+    contract::listed(contract::gem_box_models_app("module Shelf\n  autoload :Box, \"shelf/box.rb\"\nend\n"))
+        .write(&format!("{}/lib/shelf/box.rb", contract::GEM_DIR), &format!("require \"shelf/helper\"\n\n{}", contract::SHELF))
+        .write(&format!("{}/lib/shelf/helper.rb", contract::GEM_DIR), &helper("gem helper"))
+        .write("app/models/shelf/helper.rb", &helper("app helper"))
+        .write("app/models/helper_label.rb", "class HelperLabel\n  def self.read\n    Shelf::Helper.label\n  end\nend\n")
+        .run_ruby("got = [Shelf::Helper.label, Shelf::Box.label, Shelf::Helper.label]\nraise got.inspect unless got == [\"app helper\", \"shelf box\", \"app helper\"]\n")
+        .assert_passes();
+}
+
+/// The class reads the file's constants before it has its own (#2269).
+#[test]
+fn a_reopen_reads_the_files_constants_as_it_loads() {
+    contract::listed(contract::constants_read_at_load_app())
+        .run_ruby("raise ArticleBox.describe unless ArticleBox.describe.end_with?(\"/ 5\")\n")
+        .assert_passes();
+    // Ruby reads the file's `DEPTH` here; the class would read its own, so it is refused.
+    let errors = contract::constants_read_at_load_app()
+        .write("config/initializers/shelf_box.rb", "DEPTH = 5\n\nclass Shelf::Box\n  DEPTH = DEPTH * 3\n\n  def self.local_tag\n    DEPTH.to_s\n  end\nend\n")
+        .check_errors();
+    assert!(errors.iter().any(|e| e.contains("Shelf::Box::DEPTH")), "{errors:#?}");
 }

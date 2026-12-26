@@ -26,6 +26,11 @@ pub use runtime_method::emit_method;
 
 pub(crate) use ctx::EmitCtx;
 
+// Not `library::emit_module` itself: it needs an emit context, which a test outside the crate cannot make.
+pub fn emit_runtime_module(methods: &[crate::dialect::MethodDef]) -> Result<String, String> {
+    expr::with_emit_ctx(EmitCtx::default(), || library::emit_module(methods))
+}
+
 /// Degrade a failed library-class / module emit into a collected
 /// `Unsupported` diagnostic plus a `compile_error!` stub, instead of
 /// `panic!`-ing the whole transpile (issue #28). The rest of the crate
@@ -1292,22 +1297,7 @@ pub fn emit(app: &App) -> Vec<EmittedFile> {
                 use crate::dialect::LibraryClass;
                 use crate::ident::ClassId;
                 all_models.push(LibraryClass {
-                    name: ClassId(crate::ident::Symbol::from(struct_name.as_str())),
-                    is_module: false,
-                    parent: None,
-                    parent_span: Default::default(),
-                    includes: Vec::new(),
-                    include_spans: Vec::new(),
-                    include_statements: Vec::new(),
-                    ran: Vec::new(),
-                    methods: Vec::new(),
-                    nullable_columns: Vec::new(),
-                    unopened_name_segments: Vec::new(),
-                    origin: None,
-                    constants: Vec::new(),
-                    conditional_definitions: Vec::new(),
-                    unknown_calls: Vec::new(),
-                    class_ivar_initializers: Vec::new(),
+                    ..LibraryClass::new(ClassId(crate::ident::Symbol::from(struct_name.as_str())))
                 });
                 let _ = stem;
             }

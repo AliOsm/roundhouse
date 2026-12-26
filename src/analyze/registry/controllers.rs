@@ -183,6 +183,7 @@ pub(in crate::analyze) fn register(
         app_ctrl.class_methods.insert(Symbol::from("session"), Ty::Class { id: session_id, args: vec![].into() });
     }
     app_ctrl.class_methods.insert(Symbol::from("render"), Ty::Nil);
+    app_ctrl.class_methods.insert(Symbol::from("__rh_response_body"), Ty::Str);
     // Rails answers the rendered String and writes no response; the
     // lowerer turns the call into the bare `Views::…` call, which is
     // that String. Typing it lets the ivar an action stores it in reach
@@ -610,6 +611,7 @@ pub(in crate::analyze) fn register(
         jar.instance_methods.insert(Symbol::from("each"), jar_ty.clone());
         classes.insert(jar_id, jar);
         app_ctrl.class_methods.insert(Symbol::from("cookies"), jar_ty);
+        app_ctrl.class_methods.entry(Symbol::from("turbo_stream")).or_insert_with(super::view::turbo_stream_builder);
     }
     // Devise scope helpers. A model declaring the `devise` DSL
     // (`class User; devise :registerable, …`) makes Devise generate

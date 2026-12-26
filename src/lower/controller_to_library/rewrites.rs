@@ -60,6 +60,21 @@ pub(super) fn partial_view_call(
     partial_view_call_with_record(partial, locals, None, module_name, partials, request, span)
 }
 
+/// The Views module a bare partial name is found in: the controller's own
+/// directory, then each ancestor's, as Rails looks it up.
+fn bare_partial_module<'a>(
+    name: &str,
+    module_name: Option<&'a str>,
+    ancestor_modules: &'a [String],
+    partials: &super::PartialMap,
+) -> Option<&'a str> {
+    let stem = name.trim_start_matches('_');
+    module_name
+        .into_iter()
+        .chain(ancestor_modules.iter().map(String::as_str))
+        .find(|module| partials.contains_key(&(module.to_string(), stem.to_string())))
+}
+
 /// `partial_view_call` with the record supplied directly, for a caller
 /// whose record is not in `locals:`.
 ///
@@ -176,7 +191,10 @@ pub(super) fn rewrite_render_to_views(
     // directory has none (`partial: "flash"` in `VotesController` finds
     // `application/_flash`).
     ancestor_modules: &[String],
+    formals: &[Symbol],
 ) -> Expr {
+    let settled = super::rendered_html::settle(expr, !is_action, formals);
+    let expr = settled.as_ref().unwrap_or(expr);
     // A controller with no Views module of its own (ApplicationController)
     // still renders: `allow_browser`'s fallback is `render template:
     // "sessions/incompatible_browser"` from there, and a slashed name
@@ -638,7 +656,7 @@ pub(super) fn rewrite_render_to_views(
                 }
                 if let Some(pname) = partial_name {
                     let view_call =
-                        partial_view_call(&pname, &locals_entries, module_name, partials, Some((is_action.then_some(current_action.as_str()), controller_name.as_str(), overlaid)), e.span)?;
+                        partial_view_call(&pname, &locals_entries, bare_partial_module(&pname, module_name, ancestor_modules, partials), partials, Some((is_action.then_some(current_action.as_str()), controller_name.as_str(), overlaid)), e.span)?;
                     if to_string {
                         return Some(view_call);
                     }
@@ -712,7 +730,7 @@ pub(super) fn rewrite_render_to_views(
                         }
                     }
                     let view_call =
-                        partial_view_call(tname, &locals_entries, module_name, partials, Some((is_action.then_some(current_action.as_str()), controller_name.as_str(), overlaid)), e.span)?;
+                        partial_view_call(tname, &locals_entries, bare_partial_module(tname, module_name, ancestor_modules, partials), partials, Some((is_action.then_some(current_action.as_str()), controller_name.as_str(), overlaid)), e.span)?;
                     let mut new_args = vec![view_call];
                     if !rest.is_empty() {
                         new_args.push(Expr::new(e.span, ExprNode::Hash { entries: rest, kwargs: true }));
@@ -1190,7 +1208,14 @@ pub(super) fn rewrite_render_to_views(
                             // "application/json"`, the writer's text.
                             "json" => {
                                 // Not encoded again: Rails' json renderer sends a String as it is (`json.to_json unless json.kind_of?(String)`); `json_render_encode`'s other callers encode one.
-                                let mut encoded = if matches!(v.ty.as_ref(), Some(Ty::Str)) { v.clone() } else { json_render_body(v, jsonp) };
+                                let options = serialization_options(entries);
+                                let mut encoded = match &options {
+                                    Some(options) if matches!(v.ty.as_ref(), Some(Ty::Str)) => crate::lower::as_json_poro::evaluated_once(options, |_| v.clone()),
+                                    // Not by the answer's type: a String an `as_json` returns is quoted, where a String rendered is the body.
+                                    Some(options) => json_render_body_as(&crate::lower::as_json_poro::as_json_with(v, options), jsonp, may_be_str(v.ty.as_ref())),
+                                    None if matches!(v.ty.as_ref(), Some(Ty::Str)) => v.clone(),
+                                    None => json_render_body(v, jsonp),
+                                };
                                 if jsonp {
                                     encoded = Expr::new(v.span, ExprNode::Send {
                                         recv: Some(Expr::new(v.span, ExprNode::Const { path: vec![Symbol::from("JsonBuilder")] })),
@@ -1200,6 +1225,8 @@ pub(super) fn rewrite_render_to_views(
                                 }
                                 body = Some((encoded, Some(if jsonp { "text/javascript" } else { JSON_RESPONSE_TYPE })))
                             }
+                            // Not the runtime `render`'s: it takes none, and the CRuby one dropped `except:`, sending the column.
+                            "only" | "except" | "methods" | "include" if winner == "json" => {}
                             // The flattener's dispatch marker, read by
                             // `render_kwargs_have_format` above.
                             "format" => {}
@@ -1224,14 +1251,14 @@ pub(super) fn rewrite_render_to_views(
                         }
                     }
                     // Not answered as a string: Rails hands back an html-safe buffer, and no runtime marker carries
-                    // that past a local, so a later `render html:` would escape it again.
+                    // that to the uses `rendered_html::settle` leaves here.
                     if to_string && winner == "html" {
                         let mut d = crate::lower::residue_diagnostic(
                             "controller_render",
                             "render_to_string_html",
                             e.span,
                             "html_safe_string_not_modelled",
-                            "`render_to_string html:` is not lowered: its html-safe result has no runtime marker to carry".into(),
+                            "`render_to_string html:` is not lowered here: its result is html-safe, which no runtime marker carries to a use other than text or a `render html:` in the same action".into(),
                         );
                         d.severity = crate::diagnostic::Severity::Error;
                         crate::emit::diagnostics::push(d);
@@ -2207,7 +2234,13 @@ pub(super) fn rewrite_render_to_views(
         }
         _ => None,
     };
+    let expr = &lower_rendered_values(expr, &lower);
     let mut out = map_expr(expr, &lower);
+    // `render json: { html: render_to_string(partial: "x") }`: `map_expr` does not enter what it replaces.
+    out = map_expr(&out, &|e| match &*e.node {
+        ExprNode::Send { recv: None, method, .. } if method.as_str() == "render_to_string" => lower(e),
+        _ => None,
+    });
     // Each round lowers the renders the last one bound, whose own locals it may bind in turn.
     loop {
         let bound = std::mem::take(&mut *hoisted.borrow_mut());
@@ -2237,6 +2270,41 @@ fn record_subclass_hook_target(stem: &str, template: &str, format: Option<String
             .entry(stem.to_string())
             .or_insert_with(|| (template.to_string(), format));
     });
+}
+
+/// `render plain: render_to_string(…)`: `map_expr` does not enter what it replaces, so the string a render sends is
+/// lowered ahead of the render.
+fn lower_rendered_values(expr: &Expr, lower: &dyn Fn(&Expr) -> Option<Expr>) -> Expr {
+    fn holds(e: &Expr) -> bool {
+        let mut found = matches!(&*e.node, ExprNode::Send { recv: None, method, .. } if method.as_str() == "render_to_string");
+        e.node.for_each_child(&mut |c| found = found || holds(c));
+        found
+    }
+    map_expr(expr, &|e| {
+        let ExprNode::Send { recv: None, method, args, .. } = &*e.node else { return None };
+        if !matches!(method.as_str(), "render" | "render_to_string") || !args.iter().any(holds) {
+            return None;
+        }
+        let mut out = e.clone();
+        let ExprNode::Send { args, .. } = &mut *out.node else { return None };
+        for arg in args {
+            let ExprNode::Hash { entries, .. } = &mut *arg.node else { continue };
+            for (key, value) in entries {
+                let sent = matches!(&*key.node, ExprNode::Lit { value: Literal::Sym { value } }
+                    if matches!(value.as_str(), "plain" | "body" | "html" | "json" | "xml"));
+                if sent && holds(value) {
+                    let inner = lower_rendered_values(value, lower);
+                    *value = map_expr(&inner, &|e| match &*e.node {
+                        ExprNode::Send { recv: None, method, .. } if method.as_str() == "render_to_string" => {
+                            lower(e).map(|lowered| Expr { ty: e.ty.clone(), ..lowered })
+                        }
+                        _ => None,
+                    });
+                }
+            }
+        }
+        Some(out)
+    })
 }
 
 /// `locals: { heading: render_to_string(:heading) }`: `map_expr` does not enter what it replaces, and the outer render's
@@ -2551,7 +2619,7 @@ fn qualified_stem_for_module(
 /// Only the mark written HERE is peeled. A method that ends in
 /// `.html_safe` (lobsters' `Hat#to_html_label`) is a value-level fact
 /// no call site can see, and stays the SafeString overlay's problem.
-fn unwrap_html_safe(value: &Expr) -> Option<Expr> {
+pub(super) fn unwrap_html_safe(value: &Expr) -> Option<Expr> {
     match &*value.node {
         ExprNode::Send { recv: Some(inner), method, args, block: None, .. }
             if method.as_str() == "html_safe" && args.is_empty() =>
@@ -2567,7 +2635,7 @@ fn unwrap_html_safe(value: &Expr) -> Option<Expr> {
     }
 }
 
-fn html_escape_call(value: &Expr) -> Expr {
+pub(super) fn html_escape_call(value: &Expr) -> Expr {
     let recv = Expr::new(
         value.span,
         ExprNode::Const {
@@ -2624,8 +2692,20 @@ fn refuse_serializer_options(rest: &mut Vec<(Expr, Expr)>) {
     crate::emit::diagnostics::push(d);
 }
 
+/// The `only:`/`except:`/`methods:`/`include:` of a `render json:`, as the Hash its value's `as_json` takes.
+fn serialization_options(entries: &[(Expr, Expr)]) -> Option<Expr> {
+    let is_one = |k: &Expr| matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if matches!(value.as_str(), "only" | "except" | "methods" | "include"));
+    let given: Vec<(Expr, Expr)> = entries.iter().filter(|(k, _)| is_one(k)).cloned().collect();
+    let span = given.first()?.0.span;
+    Some(Expr::new(span, ExprNode::Hash { entries: given, kwargs: true }))
+}
+
 /// `json_render_encode`, with a value that may be a String at run time sent as it is (`JsonRender.body`).
 fn json_render_body(value: &Expr, jsonp: bool) -> Expr {
+    json_render_body_as(value, jsonp, may_be_str(value.ty.as_ref()))
+}
+
+fn json_render_body_as(value: &Expr, jsonp: bool, may_be_text: bool) -> Expr {
     let mut encoded = json_render_encode(value);
     if let ExprNode::Send { method, .. } = &mut *encoded.node
         && method.as_str() == "encode_escaped"
@@ -2640,7 +2720,7 @@ fn json_render_body(value: &Expr, jsonp: bool) -> Expr {
             args.push(Expr::new(value.span, ExprNode::Lit { value: Literal::Bool { value: true } }));
         }
     }
-    if may_be_str(value.ty.as_ref())
+    if may_be_text
         && let ExprNode::Send { method, .. } = &mut *encoded.node
         && method.as_str() == "encode"
     {
@@ -4371,6 +4451,42 @@ pub(super) fn rewrite_redirect_to(
                 },
             ))
         }
+        // Rails passes these two's options to `redirect_to`, which ignores a key it does not know.
+        ExprNode::Send { recv: None, method, args, block, parenthesized }
+            if matches!(method.as_str(), "redirect_back" | "redirect_back_or_to") =>
+        {
+            let (last, before) = args.split_last()?;
+            let ExprNode::Hash { entries, kwargs: true } = &*last.node else { return None };
+            let known = |k: &Expr| match &*k.node {
+                ExprNode::Lit { value: Literal::Sym { value } } => {
+                    matches!(value.as_str(), "fallback_location" | "notice" | "alert" | "status" | "flash" | "allow_other_host")
+                }
+                _ => true,
+            };
+            if entries.iter().all(|(k, _)| known(k)) {
+                return None;
+            }
+            let kept: Vec<_> = entries.iter().filter(|(k, _)| known(k)).cloned().collect();
+            // Not dropped with the option: Ruby runs its value whatever Rails does with it.
+            let mut run: Vec<Expr> = entries
+                .iter()
+                .filter(|(k, v)| !known(k) && !matches!(&*v.node, ExprNode::Lit { .. } | ExprNode::Var { .. } | ExprNode::Ivar { .. } | ExprNode::Const { .. }))
+                .map(|(_, v)| v.clone())
+                .collect();
+            let mut new_args = before.to_vec();
+            if !kept.is_empty() {
+                new_args.push(Expr::new(last.span, ExprNode::Hash { entries: kept, kwargs: true }));
+            }
+            let call = Expr::new(
+                e.span,
+                ExprNode::Send { recv: None, method: method.clone(), args: new_args, block: block.clone(), parenthesized: *parenthesized },
+            );
+            if run.is_empty() {
+                return Some(call);
+            }
+            run.push(call);
+            Some(Expr::new(e.span, ExprNode::Seq { exprs: run }))
+        }
         _ => None,
     })
 }
@@ -5437,13 +5553,8 @@ fn turbo_stream_render_body(
             ),
             None => {
                 let stem = partial_name.trim_start_matches('_').to_string();
-                let found = module_name
-                    .into_iter()
-                    .map(str::to_string)
-                    .chain(ancestor_modules.iter().cloned())
-                    .find(|m| partials.contains_key(&(m.clone(), stem.clone())));
-                match found {
-                    Some(m) => (m, stem),
+                match bare_partial_module(&stem, module_name, ancestor_modules, partials) {
+                    Some(m) => (m.to_string(), stem),
                     None => return Err("the partial is not a template this app defines (or is not \
                                         reachable from this controller)"),
                 }

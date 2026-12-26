@@ -524,6 +524,10 @@ pub enum Association {
         #[serde(default, skip_serializing_if = "is_false")]
         foreign_key_explicit: bool,
         optional: bool,
+        /// Written with neither `optional:` nor `required:`, so `optional` is the app's
+        /// `belongs_to_required_by_default` (`ingest::belongs_to_default`).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        optional_unwritten: bool,
         /// `belongs_to :notifiable, polymorphic: true` — the target
         /// above is the assoc-name phantom; the real target set is
         /// resolved at ingest assembly from the inverse `as:` decls
@@ -687,6 +691,14 @@ pub enum Association {
         name: Symbol,
         target: ClassId,
         join_table: Symbol,
+        /// See `HasMany::scope`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scope: Option<Expr>,
+        /// The join table's keys of the owner and of the target, where the declaration names them.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        foreign_key: Option<Symbol>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        association_foreign_key: Option<Symbol>,
     },
 }
 
@@ -799,6 +811,10 @@ pub struct Validation {
     /// own error type in `errors.details`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message_key: Option<Symbol>,
+    /// `message: I18n.t("errors.taken")`: the key, until `ingest::message_translations` has the locale files and
+    /// writes the text into `message`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_translation: Option<String>,
 }
 
 /// Inclusive or exclusive numeric range from `inclusion: { in: 1..3 }`.
@@ -1425,6 +1441,30 @@ pub struct LibraryClass {
 }
 
 impl LibraryClass {
+    /// An empty class called `name`. A literal names the fields it sets and
+    /// ends with `..LibraryClass::new(name)`, so that adding or removing a
+    /// field does not edit the places that leave it empty.
+    pub fn new(name: ClassId) -> Self {
+        Self {
+            name,
+            is_module: false,
+            parent: None,
+            parent_span: Span::synthetic(),
+            includes: Vec::new(),
+            include_spans: Vec::new(),
+            include_statements: Vec::new(),
+            ran: Vec::new(),
+            methods: Vec::new(),
+            class_ivar_initializers: Vec::new(),
+            nullable_columns: Vec::new(),
+            unopened_name_segments: Vec::new(),
+            origin: None,
+            constants: Vec::new(),
+            conditional_definitions: Vec::new(),
+            unknown_calls: Vec::new(),
+        }
+    }
+
     /// The first of this opening's spans that points at a source, which
     /// says the file it was read from. A method's name comes before its
     /// body: an `attr_reader`'s reader has a synthesized body but the name
@@ -1641,6 +1681,16 @@ pub enum LibraryClassOrigin {
     /// write the constants at the top level of the file, and every other target
     /// refuses it (`project::refuse_file_constants`).
     FileConstants,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FileAliasUse {
+    pub file: std::path::PathBuf,
+    pub start: u32,
+    pub end: u32,
+    pub how: crate::ident::Symbol,
+    pub owner: String,
+    pub constant: String,
 }
 
 /// A graphql-ruby object type (a class descending from
@@ -2470,6 +2520,8 @@ pub enum RouteSpec {
         /// collection's own path, where `get "index"` is `…/index`.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         action_symbol: bool,
+        #[serde(default, skip_serializing_if = "Span::is_synthetic")]
+        span: Span,
     },
     /// `root "controller#action"` — shorthand for `GET /` routed to the
     /// given target. Helper name defaults to `{prefix}root`; `as:`
@@ -2480,6 +2532,8 @@ pub enum RouteSpec {
         as_name: Option<Symbol>,
         #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
         constraints: IndexMap<Symbol, String>,
+        #[serde(default, skip_serializing_if = "Span::is_synthetic")]
+        span: Span,
     },
     /// `resources :name [, only: [...]] [, except: [...]] [do ... end]`.
     /// `only` and `except` are empty-on-default (an empty `only` means
@@ -2546,7 +2600,12 @@ pub enum RouteSpec {
         /// the `new` and `edit` actions, in place of the action name (`/users/sign_up`).
         #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
         path_names: IndexMap<Symbol, String>,
+        /// Not a `Shallow` around the resource: Rails nests it under its parent before `shallow: false` takes effect.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        shallow: Option<bool>,
     },
+    /// `shallow do … end`, and the body of a `scope shallow: true` / `false`.
+    Shallow { on: bool, entries: Vec<RouteSpec> },
     /// `namespace :admin do … end` / `scope … do … end` — a routing
     /// scope wrapping nested entries. `namespace :x` is `scope` with
     /// all three facets set to `x`; `scope module: :web` sets only

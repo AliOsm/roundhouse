@@ -20,37 +20,27 @@ use ruby_prism::Node;
 use crate::det::HashSet;
 use crate::vfs::Vfs;
 
+use super::autoload_setup::AutoloadSetup;
 use super::source_gems::SourceGem;
 use super::util::{class_name_path, constant_id_str, constant_path_segments_strs, module_name_path, string_value};
 
-/// The app files under an autoload root whose constant, as Zeitwerk names
-/// it from the file's path with the app's inflections, one of `gems`'
-/// `lib/` files defines, of those the gem loads while it boots. Read before anything is hidden, so `vfs` is the
-/// whole tree.
-pub(super) fn shadowed<V: Vfs + ?Sized>(vfs: &V, dir: &Path, roots: &[PathBuf], gems: &[SourceGem]) -> HashSet<PathBuf> {
-    let mut out = HashSet::default();
-    if gems.is_empty() {
-        return out;
-    }
-    let mut gem_files = Vec::new();
-    for gem in gems {
-        let lib = gem.mount.join("lib");
-        if !vfs.is_dir(&lib) {
-            continue;
-        }
-        // Not a generator: `rails generate` loads it, the app's boot does not.
-        // Nor a file only a feature-name autoload reaches (`autoload :Box, "shelf/box"`): Zeitwerk sets its own autoload over that one.
-        gem_files.extend(
-            super::app::read_rb_files(vfs, &lib)
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|f| !f.strip_prefix(&lib).is_ok_and(|rel| rel.starts_with("generators")) && gem.loaded_at_boot(f)),
-        );
-    }
-    let defined = defined_constants(vfs, &gem_files);
-    if defined.is_empty() {
-        return out;
-    }
+/// A directory Rails' autoloader names files from.
+pub(super) struct AutoloadRoot {
+    pub(super) dir: PathBuf,
+    /// What its files are named under, for one an initializer pushes with `namespace:`.
+    pub(super) namespace: Option<String>,
+}
+
+/// The app's autoload roots: each directory under an app root, its
+/// `concerns`, the paths `config/application.rb` adds, and the ones an
+/// initializer pushes. A source gem's own directories are not the app's.
+pub(super) fn autoload_roots<V: Vfs + ?Sized>(
+    vfs: &V,
+    dir: &Path,
+    roots: &[PathBuf],
+    gems: &[SourceGem],
+    setup: &AutoloadSetup,
+) -> Vec<AutoloadRoot> {
     let in_gem = |path: &Path| gems.iter().any(|gem| path.starts_with(&gem.mount));
     let mut autoload_roots: Vec<PathBuf> = Vec::new();
     for root in roots {
@@ -73,27 +63,63 @@ pub(super) fn shadowed<V: Vfs + ?Sized>(vfs: &V, dir: &Path, roots: &[PathBuf], 
     if let Ok(source) = vfs.read(&dir.join("config/application.rb")) {
         autoload_roots.extend(super::app::extract_autoload_path_roots(&source).into_iter().map(|root| dir.join(root)));
     }
+    autoload_roots.extend(setup.pushed.iter().map(|(path, _)| dir.join(path)));
     autoload_roots.retain(|root| !in_gem(root) && vfs.is_dir(root));
     autoload_roots.sort();
     autoload_roots.dedup();
+    autoload_roots
+        .into_iter()
+        .map(|root| {
+            let namespace = setup.pushed.iter().find(|(path, _)| dir.join(path) == root).and_then(|(_, namespace)| namespace.clone());
+            AutoloadRoot { dir: root, namespace }
+        })
+        .collect()
+}
+
+/// The app files under an autoload root whose constant, as Zeitwerk names
+/// it from the file's path with the app's inflections, one of `gems`'
+/// `lib/` files defines, of those the gem loads while it boots. Read before anything is hidden, so `vfs` is the
+/// whole tree.
+pub(super) fn shadowed<V: Vfs + ?Sized>(
+    vfs: &V,
+    dir: &Path,
+    autoload_roots: &[AutoloadRoot],
+    gems: &[SourceGem],
+    setup: &AutoloadSetup,
+) -> HashSet<PathBuf> {
+    let mut out = HashSet::default();
+    if gems.is_empty() {
+        return out;
+    }
+    let mut gem_files = Vec::new();
+    for gem in gems {
+        let lib = gem.mount.join("lib");
+        if !vfs.is_dir(&lib) {
+            continue;
+        }
+        // Not a generator: `rails generate` loads it, the app's boot does not.
+        // Nor a file Ruby reads later (`SourceGem::loaded_at_boot`): Zeitwerk sets its own autoload over what that one declares.
+        gem_files.extend(
+            super::app::read_rb_files(vfs, &lib)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|f| !f.strip_prefix(&lib).is_ok_and(|rel| rel.starts_with("generators")) && gem.loaded_at_boot(f)),
+        );
+    }
+    let mut defined = defined_constants(vfs, &gem_files);
+    defined.extend(gems.iter().flat_map(SourceGem::reserved).cloned());
+    if defined.is_empty() {
+        return out;
+    }
     let mut loaded: Option<HashSet<PathBuf>> = None;
     let mut seen: HashSet<PathBuf> = HashSet::default();
-    for root in &autoload_roots {
-        for file in super::app::read_rb_files(vfs, root).unwrap_or_default() {
+    for root in autoload_roots {
+        for file in super::app::read_rb_files(vfs, &root.dir).unwrap_or_default() {
             if !seen.insert(file.clone()) {
                 continue;
             }
             // The innermost root names it: `app/models/concerns/taggable.rb` is `Taggable`.
-            let Some(rel) = autoload_roots
-                .iter()
-                .filter_map(|r| file.strip_prefix(r).ok())
-                .min_by_key(|rel| rel.components().count())
-                .and_then(|rel| rel.to_str())
-                .and_then(|rel| rel.strip_suffix(".rb"))
-            else {
-                continue;
-            };
-            if !defined.contains(&crate::naming::camelize_path(rel)) {
+            if !setup.name_of(autoload_roots, dir, &file).is_some_and(|name| defined.contains(&name)) {
                 continue;
             }
             // Only walked when some file is a candidate.
@@ -109,7 +135,7 @@ pub(super) fn shadowed<V: Vfs + ?Sized>(vfs: &V, dir: &Path, roots: &[PathBuf], 
 /// What `files` define: each `class` and `module` declaration, and each
 /// constant they assign (`Box = Class.new`, `Shelf::Box ||= …`), by its
 /// full name.
-fn defined_constants<V: Vfs + ?Sized>(vfs: &V, files: &[PathBuf]) -> HashSet<String> {
+pub(super) fn defined_constants<V: Vfs + ?Sized>(vfs: &V, files: &[PathBuf]) -> HashSet<String> {
     let mut defined = Defined { scope: Vec::new(), out: HashSet::default() };
     for file in files {
         let Ok(bytes) = vfs.read(file) else { continue };
@@ -170,6 +196,13 @@ fn rooted(target: &Node<'_>) -> bool {
     }
 }
 
+/// The constants one statement of a file's top level defines.
+pub(super) fn constants_in(statement: &Node<'_>) -> HashSet<String> {
+    let mut defined = Defined { scope: Vec::new(), out: HashSet::default() };
+    ruby_prism::Visit::visit(&mut defined, statement);
+    defined.out
+}
+
 impl<'pr> ruby_prism::Visit<'pr> for Defined {
     fn visit_class_node(&mut self, node: &ruby_prism::ClassNode<'pr>) {
         let path = class_name_path(node).unwrap_or_default();
@@ -206,7 +239,7 @@ impl<'pr> ruby_prism::Visit<'pr> for Defined {
 /// `environment.rb`, `boot.rb`, the environment files and the initializers
 /// `require`, `require_relative` or `load`, and what those files load in
 /// turn, each normalized. Parsed, so a require in a comment loads nothing.
-fn boot_loaded<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> HashSet<PathBuf> {
+pub(super) fn boot_loaded<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> HashSet<PathBuf> {
     let config = dir.join("config");
     let mut pending: Vec<PathBuf> = ["application.rb", "environment.rb", "boot.rb"].iter().map(|f| config.join(f)).collect();
     for sub in ["environments", "initializers"] {
@@ -307,13 +340,16 @@ impl<'pr> ruby_prism::Visit<'pr> for Requires<'_> {
 }
 
 /// `path` with `.` dropped and `..` taken back, without the filesystem.
-fn normalized(path: &Path) -> PathBuf {
+pub(super) fn normalized(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for component in path.components() {
         match component {
             Component::CurDir => {}
             Component::ParentDir => {
-                if !out.pop() {
+                // Not a `..` already kept: `../../lib` is two directories up.
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else if !out.has_root() {
                     out.push("..");
                 }
             }
@@ -323,7 +359,8 @@ fn normalized(path: &Path) -> PathBuf {
     out
 }
 
-/// `inner` without the [`shadowed`] files.
+/// `inner` without the files Rails never loads: the [`shadowed`] ones, and
+/// those an initializer's `ignore` takes from the autoloader.
 pub(super) struct HiddenVfs<'a, V: Vfs + ?Sized> {
     pub(super) inner: &'a V,
     pub(super) hidden: HashSet<PathBuf>,
@@ -332,7 +369,7 @@ pub(super) struct HiddenVfs<'a, V: Vfs + ?Sized> {
 impl<V: Vfs + ?Sized> HiddenVfs<'_, V> {
     fn check(&self, path: &Path) -> std::io::Result<()> {
         if self.hidden.contains(path) {
-            Err(std::io::Error::new(std::io::ErrorKind::NotFound, "a source gem defines this file's constant, so Rails never loads it"))
+            Err(std::io::Error::new(std::io::ErrorKind::NotFound, "Rails never loads this file"))
         } else {
             Ok(())
         }

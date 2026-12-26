@@ -294,6 +294,7 @@ fn parse_sequel_association(
             // Optional exactly when the FK column is nullable — Sequel
             // has no `optional:` kwarg; the schema is the authority.
             optional: fk_nullable(schema, owner_table, &format!("{name_str}_id")),
+            optional_unwritten: false,
             polymorphic: false,
             polymorphic_targets: Vec::new(),
             default: None,
@@ -313,11 +314,14 @@ fn parse_sequel_association(
             join_table: join_table
                 .map(|s| Symbol::from(s.as_str()))
                 .unwrap_or_else(|| {
-                    Symbol::from(crate::naming::habtm_join_table(
+                    Symbol::from(crate::naming::sequel_join_table(
                         owner.0.as_str(),
                         name_str.as_str(),
                     ))
                 }),
+            scope: None,
+            foreign_key: None,
+            association_foreign_key: None,
         },
         _ => unreachable!("matched above"),
     }))
@@ -487,6 +491,7 @@ fn parse_validation_helper(call: &ruby_prism::CallNode<'_>) -> Option<Vec<Valida
                         unless_cond: None,
                         message: None,
                         message_key: None,
+                        message_translation: None,
                     })
                     .collect()
             })
@@ -520,6 +525,7 @@ fn parse_validation_helper(call: &ruby_prism::CallNode<'_>) -> Option<Vec<Valida
                         unless_cond: None,
                         message: None,
                         message_key: None,
+                        message_translation: None,
                     })
                     .collect()
             })

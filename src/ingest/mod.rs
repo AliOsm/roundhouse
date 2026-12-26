@@ -18,6 +18,7 @@
 mod after_initialize;
 mod alba;
 mod built_send;
+pub(crate) mod field_error_proc;
 mod conditional_permit;
 mod controller_name_constants;
 mod params_filter_constants;
@@ -40,6 +41,10 @@ pub(crate) mod each_validator;
 pub(crate) mod mail_delivery_classes;
 pub(crate) mod mailer_callbacks;
 pub(crate) mod mailer_defaults;
+pub(crate) mod collection_writes;
+mod belongs_to_default;
+pub(crate) mod habtm;
+mod message_translations;
 pub(crate) mod has_many_hold;
 pub(crate) mod has_one_write;
 pub(crate) mod mailer_helpers;
@@ -70,6 +75,7 @@ mod schema_conditions;
 mod settled_conditionals;
 mod dry_monads;
 mod dry_validation;
+mod path_glob;
 mod phlex;
 mod representable;
 mod active_model_serializer;
@@ -91,6 +97,7 @@ mod action_controller_caching_config;
 mod json_response_config;
 mod active_job_config;
 mod caches_page;
+mod autoload_setup;
 mod boot_program;
 mod seed_helpers;
 mod engine_config;
@@ -100,6 +107,7 @@ mod controller_csp;
 pub(crate) mod simple_format_sanitize;
 pub(crate) mod sitemap_config;
 mod render_layout_choice;
+mod response_values;
 mod container_specialize;
 mod controller_class_methods;
 mod controller_aliases;
@@ -110,6 +118,7 @@ mod prepended_module;
 mod queue_adapter_reader;
 mod included_blocks;
 mod library_concern_items;
+mod hook_redefinition;
 mod unreached_gem_modules;
 mod gem_load_program;
 mod option_merger;
@@ -120,6 +129,7 @@ mod concern_accessors;
 pub mod controller;
 pub(crate) mod class_new_factory;
 mod data_factory;
+mod file_alias;
 mod file_constant_hoist;
 mod module_factory;
 mod define_method_loop;
@@ -127,6 +137,7 @@ pub mod expr;
 pub mod fixture;
 pub(crate) mod forwarding;
 pub(crate) mod controller_macro_synth;
+pub(crate) mod flash_types;
 pub mod impersonates;
 pub mod invisible_captcha;
 pub mod generated_helpers;
@@ -155,7 +166,9 @@ pub mod current_attributes;
 pub mod delegate;
 mod acts_as_tenant;
 mod acts_as_votable;
+mod closure_tree;
 mod discard;
+pub(crate) mod lockbox;
 mod to_param_macro;
 mod model_callbacks;
 pub(crate) mod multi_constants;
@@ -179,6 +192,7 @@ mod configured_superclass;
 mod gem_hooks;
 pub(crate) use gem_hooks::{held_types, method_missing_readers};
 mod gem_routes;
+mod exclude;
 mod gem_shadowed_files;
 mod column_accessors;
 pub(crate) mod model_macros;
@@ -198,6 +212,7 @@ pub mod routes;
 pub mod singleton_class;
 pub(crate) mod singleton_mixins;
 mod singleton_object;
+mod superclass_conflicts;
 pub mod schema;
 pub mod sequel_migration;
 pub mod sequel_model;
@@ -215,6 +230,8 @@ mod with_options;
 pub(crate) mod nested_attributes;
 pub(crate) mod column_attribute_defaults;
 pub mod test;
+mod inherited_respond_with;
+mod rack_builder;
 pub(crate) mod rake_tasks;
 pub mod util;
 pub mod view;
@@ -224,6 +241,8 @@ pub mod ivar_yield_helpers;
 mod computed_partials;
 mod yield_partials;
 mod form_partial_record;
+mod local_object_defs;
+mod view_defs;
 mod form_record_lists;
 pub mod time_tag;
 mod visibility;
@@ -307,21 +326,6 @@ type IngestResult<T> = Result<T, IngestError>;
 /// methods it lifts from the app's config.
 pub(crate) fn rails_application_class() -> crate::dialect::LibraryClass {
     crate::dialect::LibraryClass {
-        name: crate::ident::ClassId(crate::ident::Symbol::from("Rails::Application")),
-        is_module: false,
-        parent: None,
-        parent_span: Default::default(),
-        includes: Vec::new(),
-        include_spans: Vec::new(),
-        include_statements: Vec::new(),
-        ran: Vec::new(),
-        methods: Vec::new(),
-        nullable_columns: Vec::new(),
-        unopened_name_segments: Vec::new(),
-        origin: None,
-        constants: Vec::new(),
-        conditional_definitions: Vec::new(),
-        unknown_calls: Vec::new(),
-        class_ivar_initializers: Vec::new(),
+        ..crate::dialect::LibraryClass::new(crate::ident::ClassId(crate::ident::Symbol::from("Rails::Application")))
     }
 }

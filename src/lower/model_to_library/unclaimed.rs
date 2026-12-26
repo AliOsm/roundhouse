@@ -470,6 +470,15 @@ pub(crate) fn diagnostics(app: &App) -> Vec<Diagnostic> {
             !model.body.iter().any(|item| matches!(item, crate::dialect::ModelBodyItem::Unknown { expr, .. }
                 if expr.span == call.span && crate::ingest::validate_block::expands(app, model, expr)))
         });
+        // The same for a type declared over a column (`project::report_attribute_column_types`).
+        if unclaimed.iter().any(|call| call.name == "attribute") {
+            let replaced = crate::lower::attribute_column_types::replacements(app);
+            unclaimed.retain(|call| {
+                call.name != "attribute"
+                    || !model.body.iter().any(|item| matches!(item, crate::dialect::ModelBodyItem::Unknown { expr, .. }
+                        if expr.span == call.span && crate::lower::attribute_column_types::carries(app, &replaced, model, expr)))
+            });
+        }
         // Not an error in a gem: its conditions mostly pick what this app is not (Mongoid's scopes, a controller's helpers).
         let (in_a_gem, refused): (Vec<_>, Vec<_>) = unclaimed.into_iter().partition(|call| {
             call.reason.as_deref() == Some(IN_A_CONDITION)
@@ -478,10 +487,30 @@ pub(crate) fn diagnostics(app: &App) -> Vec<Diagnostic> {
         out.extend(diagnostics_for_calls(model, refused));
         out.extend(diagnostics_for_calls(model, in_a_gem).into_iter().map(|d| Diagnostic { severity: Severity::Warning, ..d }));
     }
+    out.extend(app.models.iter().filter_map(|model| own_initialize(app, model)));
     out.extend(subclasses::diagnostics(app));
     // The caller keeps the earlier, more specific error at a declaration's span.
     out.extend(hooks::diagnostics(app, None));
     out
+}
+
+/// A table-backed model's `initialize`: the one written from its columns takes its place, and nothing would say so.
+fn own_initialize(app: &App, model: &Model) -> Option<Diagnostic> {
+    if !app.schema.tables.contains_key(&model.table.0) {
+        return None;
+    }
+    let method = model.methods().find(|m| m.name.as_str() == "initialize" && m.receiver == crate::dialect::MethodReceiver::Instance)?;
+    // Not one that only hands its arguments on: the columns' own does the same.
+    if matches!(&*method.body.node, ExprNode::Super { args: None, .. }) {
+        return None;
+    }
+    // Not the name alone where there is one: a method the app wrote is found by the span of its body.
+    let span = if method.name_span.is_synthetic() { method.body.span } else { method.name_span };
+    let detail = format!(
+        "`initialize` of `{}` is not modelled: a record is built from its columns, so what this method does would be dropped from the output",
+        model.name.0.as_str()
+    );
+    Some(Diagnostic::unsupported(span, None, "initialize", detail))
 }
 
 /// One error per unclaimed statement of `model`.

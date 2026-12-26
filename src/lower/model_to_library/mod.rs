@@ -29,7 +29,7 @@ pub(crate) mod schema;
 pub use schema::col_storage_name;
 pub use schema::{own_column_predicate, shakeable_synthesized_names};
 pub(crate) mod validations;
-mod associations;
+pub(crate) mod associations;
 pub(crate) use associations::polymorphic_type_switch;
 pub(crate) mod broadcasts;
 pub(crate) mod markers;
@@ -289,7 +289,6 @@ pub fn lower_models_with_registry_params_and_views(
         &Default::default(),
         &Default::default(),
         false,
-        false,
     )
 }
 
@@ -344,12 +343,10 @@ pub fn lower_models_to_library_classes_unfolding(
 }
 
 /// What one model lowering with raw-input finders leaves behind besides
-/// its classes: the registry, the diagnostics it reported, and how many
-/// read ids it took.
+/// its classes: the registry and the diagnostics it reported.
 struct RequestFinderRegistry {
     registry: std::rc::Rc<HashMap<ClassId, crate::analyze::ClassInfo>>,
     diagnostics: Vec<crate::diagnostic::Diagnostic>,
-    read_ids: usize,
 }
 
 type SharedRegistry = (usize, usize, usize, std::rc::Rc<std::cell::OnceCell<std::rc::Rc<RequestFinderRegistry>>>);
@@ -426,23 +423,20 @@ pub(crate) fn share_request_finder_registry<'a>(models: &'a [Model], schema: &'a
 /// when `report` (a caller that only wants the registry drops them).
 ///
 /// Computed once per [`share_request_finder_registry`] guard. A cached
-/// call stands in for a run exactly: it pushes the same diagnostics and
-/// takes the same read ids (`lower::arel::visitor::skip_read_ids`).
+/// call stands in for a run exactly: it pushes the same diagnostics.
 pub(crate) fn request_finder_registry(
     models: &[Model],
     schema: &Schema,
     report: bool,
 ) -> std::rc::Rc<HashMap<ClassId, crate::analyze::ClassInfo>> {
     let compute = || {
-        let before = crate::lower::arel::visitor::read_ids_taken();
         let ((_, registry), diagnostics) = crate::emit::diagnostics::scope(|| {
             lower_models_inner(
                 models, schema, Vec::new(), &Default::default(), &Default::default(),
                 Materialization::Emit, FinderInputs::Request,
             )
         });
-        let read_ids = crate::lower::arel::visitor::read_ids_taken() - before;
-        std::rc::Rc::new(RequestFinderRegistry { registry: std::rc::Rc::new(registry), diagnostics, read_ids })
+        std::rc::Rc::new(RequestFinderRegistry { registry: std::rc::Rc::new(registry), diagnostics })
     };
     let shared = REQUEST_FINDER_REGISTRY.with(|slot| {
         slot.borrow()
@@ -450,16 +444,10 @@ pub(crate) fn request_finder_registry(
             .filter(|(m, n, s, _)| (*m, *n, *s) == (models.as_ptr() as usize, models.len(), schema as *const Schema as usize))
             .map(|(_, _, _, cell)| cell.clone())
     });
-    let (entry, cached) = match shared {
-        Some(cell) => {
-            let hit = cell.get().cloned();
-            (hit.clone().unwrap_or_else(|| cell.get_or_init(compute).clone()), hit.is_some())
-        }
-        None => (compute(), false),
+    let entry = match shared {
+        Some(cell) => cell.get_or_init(compute).clone(),
+        None => compute(),
     };
-    if cached {
-        crate::lower::arel::visitor::skip_read_ids(entry.read_ids);
-    }
     if report {
         for d in &entry.diagnostics {
             crate::emit::diagnostics::push(d.clone());
@@ -490,7 +478,6 @@ pub(crate) fn lower_models_inner(
         &Default::default(),
         &Default::default(),
         &Default::default(),
-        false,
         false,
     )
 }
@@ -662,7 +649,6 @@ pub(crate) fn lower_models_inner_with_ruby_values(
     keeps_defaults: &HashSet<ClassId>,
     relation_arg_slots: &crate::lower::arel::RelationArgCalleeSlots,
     has_many_relation: bool,
-    cruby_unset_defaults: bool,
 ) -> (Vec<LibraryClass>, HashMap<ClassId, crate::analyze::ClassInfo>) {
     // Every target's lowering holds a NOT NULL integer that `presence:`
     // checks unset until assigned, as Rails reads it nil until then.
@@ -744,7 +730,7 @@ pub(crate) fn lower_models_inner_with_ruby_values(
     for model in models {
         let model_schema = model_schemas.get(&model.name).unwrap_or(schema);
         let skip_default_persisted = ancestor_defines_persisted(model);
-        let mut methods = build_methods_with_finder_inputs(model, models, model_schema, params_specs, finder_inputs, param_binds, errors_readers, runtime_relation, partial_stems, keeps_defaults, cruby_unset_defaults, skip_default_persisted);
+        let mut methods = build_methods_with_finder_inputs(model, models, model_schema, params_specs, finder_inputs, param_binds, errors_readers, runtime_relation, partial_stems, keeps_defaults, skip_default_persisted);
         if let Some(ignored) = model_ignored.get(&model.name) {
             if !methods.iter().any(|m| m.receiver == MethodReceiver::Class && m.name.as_str() == "ignored_columns") {
                 methods.push(synth_ignored_columns(&model.name, ignored));
@@ -772,7 +758,7 @@ pub(crate) fn lower_models_inner_with_ruby_values(
                             if matches!(method.as_str(), "attr_accessor" | "attr_reader" | "attr_writer")),
                     _ => true,
                 });
-                let mut methods = build_methods_with_finder_inputs(&definitions, models, model_schema, params_specs, finder_inputs, param_binds, errors_readers, runtime_relation, partial_stems, keeps_defaults, cruby_unset_defaults, skip_default_persisted);
+                let mut methods = build_methods_with_finder_inputs(&definitions, models, model_schema, params_specs, finder_inputs, param_binds, errors_readers, runtime_relation, partial_stems, keeps_defaults, skip_default_persisted);
                 // Preserve original source inputs for late derivations
                 // (e.g. raw helpers) without treating them as framework
                 // claims. Both kinds traverse the canonical Arel/typer.
@@ -856,10 +842,10 @@ pub(crate) fn lower_models_inner_with_ruby_values(
                 .insert(setter_name, crate::dialect::AccessorKind::AttributeWriter);
         };
         for field in &spec.fields {
-            let ty = if spec.nested_fields.contains_key(field) {
-                crate::lower::controller_to_library::params::field_ty(spec, field)
+            let ty = if spec.file_fields.contains(field) && !spec.nested_fields.contains_key(field) {
+                Ty::Str
             } else {
-                crate::lower::controller_to_library::params::written_scalar_ty(spec, field).unwrap_or(Ty::Str)
+                crate::lower::controller_to_library::params::field_ty(spec, field)
             };
             register(crate::lower::controller_to_library::params::slot_name(field), ty);
             register(
@@ -1429,25 +1415,18 @@ fn model_class(model: &Model, mut methods: Vec<MethodDef>, table: Option<&Table>
     let mut unknown_calls = replayed_class_body(model);
     unknown_calls.extend(unmatched_visibility);
     LibraryClass {
-        name: model.name.clone(),
-        is_module: false,
         parent: model.parent.clone(),
-        parent_span: Default::default(),
         // Mixins and constants must survive in every model projection.
         includes: crate::analyze::model_includes(model),
         // A model's own includes stay `ModelBodyItem::Unknown` with a
         // real span (`analyze/mod.rs`'s model loop uses it directly,
-        // not this projection), so this envelope needs none.
-        include_spans: Vec::new(),
-        include_statements: Vec::new(),
+        // not this projection), so `include_spans` stays empty here.
         ran: crate::class_body::of_model(model),
         methods,
         // Not the reader's name: a nullable datetime is held in its `<col>_raw` text, and the reader answers a Time
         nullable_columns: table.map_or_else(Vec::new, |t| {
             t.columns.iter().filter(|c| c.holds_nil()).map(schema::col_storage_name).collect()
         }),
-        unopened_name_segments: Vec::new(),
-        origin: None,
         constants: {
             let mut constants = collect_model_constants(model);
             if let Some(table) = table {
@@ -1455,9 +1434,9 @@ fn model_class(model: &Model, mut methods: Vec<MethodDef>, table: Option<&Table>
             }
             constants
         },
-        conditional_definitions: Vec::new(),
         unknown_calls,
         class_ivar_initializers: collect_class_attr_initializers(model),
+        ..LibraryClass::new(model.name.clone())
     }
 }
 
@@ -2266,7 +2245,7 @@ pub(crate) fn build_methods(
     schema: &Schema,
     params_specs: &crate::lower::controller_to_library::params::ParamsSpecs,
 ) -> Vec<MethodDef> {
-    build_methods_with_finder_inputs(model, models, schema, params_specs, FinderInputs::Scalar, false, ErrorsReaders::FieldRead, RuntimeRelation::Absent, &Default::default(), &Default::default(), false, false)
+    build_methods_with_finder_inputs(model, models, schema, params_specs, FinderInputs::Scalar, false, ErrorsReaders::FieldRead, RuntimeRelation::Absent, &Default::default(), &Default::default(), false)
 }
 
 /// Return the instance method surface synthesized for a model, for ingest
@@ -2296,7 +2275,6 @@ fn build_methods_with_finder_inputs(
     runtime_relation: RuntimeRelation,
     partial_stems: &crate::lower::view_to_library::PartialStems,
     keeps_defaults: &HashSet<ClassId>,
-    cruby_unset_defaults: bool,
     ancestor_defines_persisted: bool,
 ) -> Vec<MethodDef> {
     // No-op outside an emit diagnostics scope, so the many direct
@@ -2326,17 +2304,7 @@ fn build_methods_with_finder_inputs(
         let writable_fields =
             permitted_fields.map(|fields| writable_permit_fields(model, Some(table), fields, &ids_writers));
         let permitted_fields = writable_fields.as_deref();
-        let has_before_callbacks = model.callbacks().any(|cb| {
-            matches!(
-                cb.hook,
-                crate::dialect::CallbackHook::BeforeValidation
-                    | crate::dialect::CallbackHook::BeforeCreate
-                    | crate::dialect::CallbackHook::BeforeSave
-            )
-        });
-        let model_cruby_unset =
-            cruby_unset_defaults && !keeps_defaults.contains(&model.name) && has_before_callbacks;
-        push_schema_methods(&mut methods, model, models, table, &through_joins, runtime_relation, schema.expression_dialect, keeps_defaults.contains(&model.name), model_cruby_unset);
+        push_schema_methods(&mut methods, model, models, table, &through_joins, runtime_relation, schema.expression_dialect, keeps_defaults.contains(&model.name));
         // Per-model Level-3 adapter primitives (`_adapter_find_by_id`, etc.)
         // — typed methods that go directly from SQL composition to typed
         // model instances over the `Sqlite` primitive surface. See
@@ -3772,6 +3740,10 @@ fn build_class_info_with_finder_inputs(
     // annotations: retyping a raw Hash can repeat already-lowered key
     // coercions. A raw Fn would likewise be mistaken by unwrap_fn_ret
     // for this method's own signature instead of its returned callable.
+    // Not every nilable scalar: the strict targets have no entry for one, and their output would change.
+    let overrides_unassigned_column = |m: &MethodDef, ty: &Ty| {
+        scalar_or_nullable_scalar(ty) && table.is_some_and(|t| t.columns.iter().any(|c| c.name == m.name && c.nil_until_saved))
+    };
     for m in methods {
         if m.signature.is_some() || contains_return(&m.body) {
             continue;
@@ -3796,7 +3768,7 @@ fn build_class_info_with_finder_inputs(
                 // A scalar has neither to repeat, and a caller reading it on implicit `self` is typed from here.
                 Ty::Int | Ty::Float | Ty::Str | Ty::Sym | Ty::Bool => true,
                 _ => false,
-            })
+            } || overrides_unassigned_column(m, ty))
         else {
             continue;
         };
@@ -3897,6 +3869,7 @@ fn build_class_info_with_finder_inputs(
         "error_full_messages_for",
         fn_sig(vec![(Symbol::from("attribute"), Ty::Str)], Ty::Array { elem: std::sync::Arc::new(Ty::Str) }),
     );
+    insert_default(&mut info.instance_methods, "errors_json", fn_sig(vec![], validations::errors_json_ty()));
     insert_default(&mut info.instance_methods, "valid?", fn_sig(vec![], Ty::Bool));
     insert_default(
         &mut info.instance_methods,
@@ -4502,6 +4475,16 @@ pub(super) fn with_ty(mut e: Expr, ty: Ty) -> Expr {
 /// `Time` for callers / analyze — while storage stays portable text. See
 /// `synth_attr_reader`'s temporal branch.
 pub fn ty_of_column(t: &ColumnType) -> Ty {
+    if let ColumnType::Decimal { precision, scale } = t
+        && schema::reads_decimals()
+    {
+        // Not a decimal without a scale to its name: Rails casts that column as an integer.
+        return if precision.is_some() && scale.unwrap_or(0) == 0 {
+            Ty::Int
+        } else {
+            Ty::Class { id: ClassId(Symbol::from("BigDecimal")), args: vec![].into() }
+        };
+    }
     match t {
         ColumnType::Integer | ColumnType::BigInt => Ty::Int,
         ColumnType::Float | ColumnType::Decimal { .. } => Ty::Float,
@@ -4558,6 +4541,14 @@ pub fn ty_of_column_slot(col: &Column) -> Ty {
     } else {
         base
     }
+}
+
+/// Not the slot type: a column nil until assigned is never NULL in a saved row, unless a declared type casts it to nil.
+pub(crate) fn ty_of_column_read(col: &Column) -> Ty {
+    if col.nil_until_saved && !col.primary_key && col.in_database.is_none() {
+        return ty_of_column(&col.col_type);
+    }
+    ty_of_column_slot(col)
 }
 
 /// What the database row holds for the column: the slot type, except
@@ -4823,6 +4814,8 @@ mod tests {
                 default_expression: None,
                 legacy_default_persistence: false,
                 nil_until_saved: false,
+                enum_input_kept: false,
+                in_database: None,
                 primary_key: false,
                 generated: None,
                 generated_text_compatible: None,

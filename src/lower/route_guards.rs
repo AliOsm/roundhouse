@@ -32,7 +32,7 @@ pub fn guards(entries: &[RouteSpec]) -> Vec<&Expr> {
                     }
                     walk(entries, out);
                 }
-                RouteSpec::Scope { entries, .. } | RouteSpec::Exclusive { entries } => walk(entries, out),
+                RouteSpec::Scope { entries, .. } | RouteSpec::Exclusive { entries } | RouteSpec::Shallow { entries, .. } => walk(entries, out),
                 RouteSpec::Resources { nested, .. } => walk(nested, out),
                 _ => {}
             }
@@ -67,7 +67,7 @@ fn precedes_a_mount(entries: &[RouteSpec], guard: &Expr) -> bool {
                 *seen |= g.span == guard.span;
                 walk(entries, guard, guarded, seen)
             }
-            RouteSpec::Scope { entries, .. } | RouteSpec::Exclusive { entries } => walk(entries, guard, guarded, seen),
+            RouteSpec::Scope { entries, .. } | RouteSpec::Exclusive { entries } | RouteSpec::Shallow { entries, .. } => walk(entries, guard, guarded, seen),
             RouteSpec::Resources { nested, .. } => walk(nested, guard, guarded, seen),
             _ => false,
         })
@@ -227,22 +227,8 @@ pub fn guard_class(entries: &[RouteSpec]) -> Option<(LibraryClass, String)> {
     }
     rbs.push_str("end\n");
     let class = LibraryClass {
-        name: ClassId(Symbol::from(GUARD_CLASS)),
-        is_module: false,
-        parent: None,
-        parent_span: Default::default(),
-        includes: Vec::new(),
-        include_spans: Vec::new(),
-        include_statements: Vec::new(),
-        ran: Vec::new(),
         methods,
-        nullable_columns: Vec::new(),
-        unopened_name_segments: Vec::new(),
-        origin: None,
-        constants: Vec::new(),
-        conditional_definitions: Vec::new(),
-        unknown_calls: Vec::new(),
-        class_ivar_initializers: Vec::new(),
+        ..LibraryClass::new(ClassId(Symbol::from(GUARD_CLASS)))
     };
     Some((class, rbs))
 }

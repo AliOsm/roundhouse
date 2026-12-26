@@ -32,6 +32,10 @@ pub const DEFAULT_ERRORS_FORMAT: &str = "%{attribute} %{message}";
 /// that answers a plain one as a Hash.
 pub const SUBTREE: &str = "names a subtree, which I18n answers as a Hash";
 
+/// Why a counted entry with only `one` or only `other` is not folded: the count that needs the other form raises when the
+/// call runs, with I18n's `InvalidPluralizationData`.
+pub const PLURAL_FORM: &str = "a count whose form a locale's entry may lack";
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Catalog {
     /// `config.i18n.default_locale`, `en` when the app sets none.
@@ -56,6 +60,9 @@ pub struct Catalog {
     /// app replaces Rails' `field_with_errors` wrapper.
     #[serde(default)]
     pub field_error_proc: Option<String>,
+    /// Whether that proc is compiled (`ingest::field_error_proc`), so a field with errors is handed to it.
+    #[serde(default)]
+    pub field_error_proc_compiled: bool,
     /// `config.i18n.available_locales`, this locale among them; empty
     /// when the app has only its default locale.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1099,6 +1106,9 @@ impl Catalog {
                     if catalog.opaque.contains(key) {
                         return Err(format!("`{key}` is not a String (an Array, a number or a boolean), which I18n answers as it is"));
                     }
+                    if call.counted && catalog.lacks_plural_form(key) {
+                        return Err(PLURAL_FORM.to_string());
+                    }
                     if catalog.is_subtree(key) {
                         return Err(format!("`{key}` {SUBTREE}"));
                     }
@@ -1164,7 +1174,13 @@ impl Catalog {
         out
     }
 
-/// Whether `key` has entries beneath it.
+    /// Whether `key` is a plural entry with one of `one` and `other`, which answers some counts and raises for the rest.
+    pub fn lacks_plural_form(&self, key: &str) -> bool {
+        let has = |form: &str| self.lookup(&format!("{key}.{form}")).is_some();
+        has("one") != has("other")
+    }
+
+    /// Whether `key` has entries beneath it.
     pub fn is_subtree(&self, key: &str) -> bool {
         let below = format!("{key}.");
         self.order.contains_key(key) || self.entries.range_from(&below).next().is_some_and(|(k, _)| k.starts_with(&below))
@@ -1527,12 +1543,61 @@ impl ModelI18n {
         self.scope()
     }
 
+    /// Each attribute the default locale names for this model, with that name.
     pub fn translated_attribute_names(&self) -> Vec<(String, String)> {
+        self.attribute_names_in(self.catalog())
+    }
+
+    /// Each attribute a locale names for this model, by what `I18n.locale` (or a call's `locale:`) can be: the locale,
+    /// the environment whose own fallbacks change the names (before the entry of every other one), and the names.
+    /// `catalog` is the app's: a model's own has the default locale alone.
+    pub fn attribute_names_by_locale(&self, catalog: &Catalog) -> Vec<(String, Option<String>, Vec<(String, String)>)> {
+        let catalog = catalog.or_rails_default();
+        let mut out: Vec<(String, Option<String>, Vec<(String, String)>)> = Vec::new();
+        let mut locales = catalog.locales();
+        // Not `locales` alone: a locale file's locale is available without `config.i18n.available_locales`.
+        for other in &catalog.others {
+            if !locales.contains(&other.locale) {
+                locales.push(other.locale.clone());
+            }
+        }
+        for variant in catalog.variants(&locales) {
+            let chain = match &variant.fallbacks {
+                Some(defaults) => fallback_chain(&variant.locale, defaults),
+                None => vec![variant.locale.clone()],
+            };
+            let mut names: std::collections::BTreeMap<String, String> = Default::default();
+            for named in chain.iter().filter_map(|locale| catalog.catalog_for(locale)) {
+                for (attr, name) in self.attribute_names_in(named) {
+                    names.entry(attr).or_insert(name);
+                }
+            }
+            let names: Vec<(String, String)> = names.into_iter().collect();
+            match variant.envs {
+                None => out.push((variant.locale, None, names)),
+                Some(envs) => {
+                    let at = out.iter().position(|(locale, env, _)| *locale == variant.locale && env.is_none()).unwrap_or(out.len());
+                    if out.get(at).is_none_or(|(_, _, usual)| *usual != names) {
+                        out.splice(at..at, envs.into_iter().map(|env| (variant.locale.clone(), Some(env), names.clone())));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Whether every locale gives `attr` the name the default one does.
+    pub fn same_attribute_name_in_every_locale(&self, catalog: &Catalog, attr: &str) -> bool {
+        let mut names = self.attribute_names_by_locale(catalog).into_iter().map(|(_, _, names)| names.into_iter().find(|(a, _)| a == attr));
+        let first = names.next();
+        names.all(|name| Some(&name) == first.as_ref())
+    }
+
+    fn attribute_names_in(&self, catalog: &Catalog) -> Vec<(String, String)> {
         let scope = self.scope();
         let prefixes: Vec<String> =
             self.keys.iter().map(|k| format!("{scope}.attributes.{k}.")).chain(std::iter::once("attributes.".to_string())).collect();
-        let mut attrs: Vec<String> = self
-            .catalog()
+        let mut attrs: Vec<String> = catalog
             .entries
             .keys()
             .filter_map(|key| prefixes.iter().find_map(|p| key.strip_prefix(p.as_str())))
@@ -1544,7 +1609,7 @@ impl ModelI18n {
         attrs
             .into_iter()
             .map(|attr| {
-                let name = self.human_attribute_name(&attr);
+                let name = catalog.human_attribute_name(scope, &self.keys, &attr);
                 (attr, name)
             })
             .collect()
@@ -1705,7 +1770,11 @@ impl FormI18n {
         self.model_for_parameter(object_name).is_some()
     }
 
-    /// The app's own `field_error_proc`, which this wrapper does not model.
+    pub fn field_error_proc_compiled(&self) -> bool {
+        self.catalog.field_error_proc_compiled
+    }
+
+    /// The file that sets the app's own `field_error_proc`, compiled or not.
     pub fn field_error_proc(&self) -> Option<&str> {
         self.catalog.field_error_proc.as_deref()
     }

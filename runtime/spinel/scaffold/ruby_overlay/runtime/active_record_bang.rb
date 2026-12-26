@@ -763,7 +763,8 @@ module ActiveRecord
     def self.human_attribute_name(attr, options = {})
       attr_str = attr.to_s
       if defined?(::I18n) && ::I18n.respond_to?(:runtime_lookup) && ::I18n.respond_to?(:locale)
-        loc = ::I18n.respond_to?(:locale_name) ? ::I18n.locale_name(::I18n.locale) : ::I18n.locale.to_s
+        given = options.is_a?(Hash) ? options[:locale] : nil
+        loc = ::I18n.respond_to?(:locale_name) ? ::I18n.locale_name(given) : (given || ::I18n.locale).to_s
         scope = respond_to?(:i18n_scope) ? i18n_scope.to_s : "activerecord"
         klass = self
         while klass && klass != ActiveRecord::Base && klass != Object && klass != BasicObject
@@ -782,7 +783,7 @@ module ActiveRecord
         found = ::I18n.runtime_lookup(loc, "attributes.#{attr_str}", nil)
         return found.to_s unless found.nil?
       end
-      if options.is_a?(Hash) && options.key?(:default) && !options[:default].nil?
+      if options.is_a?(Hash) && options[:default]
         return options[:default].to_s
       end
       ActiveSupport.humanize(attr_str.tr(".", "_"))
@@ -1042,6 +1043,10 @@ module ActiveRecord
     RH_VALID_SETTER_RE = /\A[A-Za-z_][A-Za-z0-9_]*=\z/.freeze
     RH_SEL_COMPILE_MUTEX = Mutex.new
 
+    def self._rh_slot_scale(ivar)
+      schema_decimal_scales[ivar.name.delete_prefix("@").to_sym]
+    end
+
     def self._rh_compile_selected_hydrator(col_ops, alias_ops, unloaded, declared_ops, missing_pk_ivar)
       RH_SEL_COMPILE_MUTEX.synchronize do
         count = @_rh_sel_compiled_count || 0
@@ -1101,6 +1106,8 @@ module ActiveRecord
             lines << "  __v = raw[#{idx}]; #{target} = __v.instance_of?(::Float) ? __v : ::Db._row_float(__v)\n"
           when :float_opt
             lines << "  __v = raw[#{idx}]; #{target} = (__v.nil? || __v.instance_of?(::Float)) ? __v : ::Db._row_float_opt(__v)\n"
+          when :decimal_opt
+            lines << "  #{target} = ::Db._row_decimal_opt(raw[#{idx}], #{_rh_slot_scale(op[2]).inspect})\n"
           when :binary
             lines << "  #{target} = ::Db._row_binary(raw[#{idx}])#{cow_dirty ? '; __coerced = true' : ''}\n"
           when :binary_opt
@@ -1211,6 +1218,8 @@ module ActiveRecord
           v.is_a?(::Float) ? v : ::Db._row_float(v)
         when :float_opt
           v.nil? || v.is_a?(::Float) ? v : ::Db._row_float_opt(v)
+        when :decimal_opt
+          ::Db._row_decimal_opt(v, _rh_slot_scale(op[2]))
         when :binary
           coerced = true
           ::Db._row_binary(v)
@@ -1650,7 +1659,7 @@ module ActiveRecord
       specs = _rh_hydrate_specs
       coded = respond_to?(:schema_coded_columns) ? schema_coded_columns : nil
       api_cast = respond_to?(:schema_attribute_api_casting_names) ? schema_attribute_api_casting_names : nil
-      enums = respond_to?(:defined_enums) ? defined_enums : nil
+      enums = schema_enum_columns
       col_types = respond_to?(:schema_column_types) ? schema_column_types : nil
       out = {}
       schema_columns.each_with_index do |col_sym, idx|
@@ -1661,7 +1670,7 @@ module ActiveRecord
         next unless SCALAR_DIRTY_KINDS.key?(kind)
         next if coded && coded.include?(col_sym)
         next if api_cast && api_cast.include?(col_sym)
-        next if enums && enums.key?(col_str)
+        next if enums.include?(col_sym)
         if col_types
           ct = col_types[col_sym]
           next if ct == :json || ct == :jsonb || ct == :binary || ct == :decimal
@@ -1867,12 +1876,13 @@ module ActiveRecord
     # `serialize ..., coder: JSON` columns) so `insert_all` writes valid JSON
     # instead of Ruby's `Hash#to_s` / `Array#to_s`.
     def self._written_sql(column, value)
+      return value.to_s if value.is_a?(Arel::Nodes::SqlLiteral)
       value = encode_written(column, value) if value.is_a?(Array)
       scale = schema_decimal_scales[column.to_sym]
       return ActiveRecord.adapter.escape_value(ActiveSupport.cast_decimal_to_scale(value, scale)) unless scale.nil? || value.nil?
       return _written_text_sql(column.to_sym, value) if value.is_a?(String)
-      value = JSON.generate(value) if value.is_a?(Hash) || value.is_a?(Array)
-      ActiveRecord.adapter.escape_value(value)
+      return ActiveRecord.adapter.escape_value(JSON.generate(value)) if (value.is_a?(Hash) || value.is_a?(Array)) && !schema_integer_query_limits.key?(column.to_sym)
+      ActiveRecord.adapter.escape_value(_cast_written(column.to_sym, value))
     end
 
     # Rails' `ActiveModel::Naming#model_name`: instance delegator to the class's
@@ -1936,15 +1946,15 @@ module ActiveRecord
       res
     end
 
+    alias_method :_shared_columns, :columns
+    alias_method :_shared_rows, :rows
+
     def columns
-      return @columns if @__rh_positional_rows && !@columns.nil?
-      return @rows[0].keys unless @rows.empty?
-      @columns.nil? ? [] : @columns
+      @__rh_positional_rows && !@columns.nil? ? @columns : _shared_columns
     end
 
     def rows
-      return @__rh_positional_rows if @__rh_positional_rows
-      @rows.map { |row| row.values }
+      @__rh_positional_rows || _shared_rows
     end
 
     def length
@@ -3079,6 +3089,21 @@ module ActiveRecord
   end
 
   class Base
+    # Not the value itself: Rails negates `live?`, which the app may define.
+    def toggle(attribute)
+      name = self.class._resolve_attribute_alias(attribute.to_s)
+      # Not there when no source names it: an unnamed `open?` is left out of the output, and asks what its column holds.
+      held = if respond_to?("#{name}?")
+        public_send("#{name}?")
+      else
+        # Not the column where the app has a reader of its own: the query method asks the reader.
+        value = respond_to?(name) ? public_send(name) : self[name.to_sym]
+        value.is_a?(Numeric) ? !value.zero? : !ActiveSupport.blank?(value)
+      end
+      self[name.to_sym] = !held
+      self
+    end
+
     # Not `_assign_mass_attribute`, which knows the names the model itself declares: a parent class, a module or a gem may give a writer too.
     def _assign_unlisted_attribute(name, value)
       setter = "#{name}="

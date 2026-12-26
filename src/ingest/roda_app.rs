@@ -365,22 +365,9 @@ fn ingest_roda_class(source: &[u8], file: &str, app: &mut App) -> IngestResult<S
             app.helper_method_index.insert(m.name.clone(), helper_id.clone());
         }
         app.library_classes.push(LibraryClass {
-            name: helper_id,
             is_module: true,
-            parent: None,
-            parent_span: Default::default(),
-            includes: Vec::new(),
-            include_spans: Vec::new(),
-            include_statements: Vec::new(),
-            ran: Vec::new(),
             methods: helper_methods,
-            nullable_columns: Vec::new(),
-            unopened_name_segments: Vec::new(),
-            origin: None,
-            constants: Vec::new(),
-            conditional_definitions: Vec::new(),
-            unknown_calls: Vec::new(),
-            class_ivar_initializers: Vec::new(),
+            ..LibraryClass::new(helper_id)
         });
     }
 
@@ -867,6 +854,7 @@ impl<'f> RouteWalker<'f> {
                     target: "root#index".to_string(),
                     as_name: None,
                     constraints: indexmap::IndexMap::new(),
+                    span: crate::span::Span::synthetic(),
                 });
                 continue;
             }
@@ -890,6 +878,7 @@ impl<'f> RouteWalker<'f> {
                 constraints,
                 scope: Default::default(),
                 action_symbol: false,
+                span: crate::span::Span::synthetic(),
             });
         }
         app.routes = RouteTable { entries, direct_helpers: Vec::new(), redirects: Vec::new(), diagnostics: Vec::new(), url_protocols: Vec::new() };
