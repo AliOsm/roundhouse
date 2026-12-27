@@ -34,19 +34,49 @@ pub(crate) fn expand(app: &mut App) {
         let Some(job) = super::acts_as_votable::synthesize(&source, "<delayed_job>", "Delayed::Job", app) else { return };
         app.models.push(job);
     }
-    if defines_delay(app) {
-        return;
-    }
+    let own_delay = classes_with_delay(app);
     let mailers = mailers(app);
     let models: crate::det::HashSet<ClassId> = app.models.iter().map(|m| m.name.clone()).collect();
     crate::lower::for_each_sided_hook_body(app, &mut |owner, side, body| {
-        rewrite(body, side.filter(|_| owner.is_some_and(|o| models.contains(o))), &mailers);
+        let own = side.filter(|_| owner.is_some_and(|o| models.contains(o)));
+        // An app's own `delay` is what its calls reach. `self` and a class say whether they have it; another receiver may.
+        let theirs = |target: &Expr| match &*target.node {
+            _ if own_delay.is_empty() => false,
+            ExprNode::SelfRef => owner.is_none_or(|o| own_delay.contains(o.0.as_str())),
+            ExprNode::Const { path } => {
+                let name = path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("::");
+                own_delay.iter().any(|class| *class == name || class.strip_suffix(name.as_str()).is_some_and(|scope| scope.ends_with("::")))
+            }
+            _ => true,
+        };
+        rewrite(body, own, &mailers, &theirs);
     });
 }
 
-/// An app's own `def delay` is what its calls reach.
-fn defines_delay(app: &App) -> bool {
-    app.library_classes.iter().flat_map(|c| c.methods.iter()).chain(app.models.iter().flat_map(|m| m.methods())).any(|m| m.name.as_str() == "delay")
+/// The classes and modules that write a `delay`, and those below or including one.
+fn classes_with_delay(app: &App) -> crate::det::HashSet<String> {
+    let mut found: crate::det::HashSet<String> = app
+        .library_classes
+        .iter()
+        .filter(|c| c.methods.iter().any(|m| m.name.as_str() == "delay"))
+        .map(|c| c.name.0.to_string())
+        .chain(app.models.iter().filter(|m| m.methods().any(|m| m.name.as_str() == "delay")).map(|m| m.name.0.to_string()))
+        .collect();
+    loop {
+        let has = |id: &ClassId| found.contains(id.0.as_str().trim_start_matches("::"));
+        let more: Vec<String> = app
+            .library_classes
+            .iter()
+            .filter(|c| c.parent.iter().chain(c.includes.iter()).any(has))
+            .map(|c| c.name.0.to_string())
+            .chain(app.models.iter().filter(|m| m.parent.iter().any(has)).map(|m| m.name.0.to_string()))
+            .filter(|name| !found.contains(name))
+            .collect();
+        if more.is_empty() {
+            return found;
+        }
+        found.extend(more);
+    }
 }
 
 fn mailers(app: &App) -> crate::det::HashSet<String> {
@@ -108,9 +138,9 @@ fn is_option(key: &Expr) -> bool {
 }
 
 /// `own`: the side `self` is on, in a model's method.
-fn rewrite(e: &mut Expr, own: Option<MethodReceiver>, mailers: &crate::det::HashSet<String>) {
-    e.node.for_each_child_mut(&mut |child| rewrite(child, own, mailers));
-    let Some(call) = delayed(e, own, mailers) else { return };
+fn rewrite(e: &mut Expr, own: Option<MethodReceiver>, mailers: &crate::det::HashSet<String>, theirs: &impl Fn(&Expr) -> bool) {
+    e.node.for_each_child_mut(&mut |child| rewrite(child, own, mailers, theirs));
+    let Some(call) = delayed(e, own, mailers, theirs) else { return };
     let span = e.span;
     let ty = e.ty.take();
     *e = call;
@@ -124,7 +154,7 @@ fn rewrite(e: &mut Expr, own: Option<MethodReceiver>, mailers: &crate::det::Hash
     place(e, span);
 }
 
-fn delayed(e: &Expr, own: Option<MethodReceiver>, mailers: &crate::det::HashSet<String>) -> Option<Expr> {
+fn delayed(e: &Expr, own: Option<MethodReceiver>, mailers: &crate::det::HashSet<String>, theirs: &impl Fn(&Expr) -> bool) -> Option<Expr> {
     let ExprNode::Send { recv: Some(proxy), method: message, args, block: None, .. } = &*e.node else { return None };
     let ExprNode::Send { recv: target, method, args: options, block: None, .. } = &*proxy.node else { return None };
     if method.as_str() != "delay" {
@@ -132,7 +162,7 @@ fn delayed(e: &Expr, own: Option<MethodReceiver>, mailers: &crate::det::HashSet<
     }
     let target = target.clone().unwrap_or_else(|| expr(ExprNode::SelfRef));
     let on_self = matches!(&*target.node, ExprNode::SelfRef);
-    if on_self && own.is_none() {
+    if (on_self && own.is_none()) || theirs(&target) {
         return None;
     }
     let class = match &*target.node {
@@ -213,7 +243,7 @@ pub(crate) fn refusals(app: &App) -> Vec<Diagnostic> {
     }
     let models: crate::det::HashSet<&str> = app.models.iter().map(|m| m.name.0.as_str()).collect();
     crate::lower::for_each_owned_hook_body_ref(app, &mut |owner, body| find(body, owner, app, &models, &mut out));
-    if !defines_delay(app) {
+    if classes_with_delay(app).is_empty() {
         let mailers = mailers(app);
         crate::lower::for_each_owned_hook_body_ref(app, &mut |_, body| left(body, &mailers, &mut out));
     }

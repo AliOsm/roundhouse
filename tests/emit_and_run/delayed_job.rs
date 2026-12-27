@@ -2,7 +2,8 @@
 
 use roundhouse::project::BuildTarget;
 
-use super::delayed_job_app::{app, oracle, script};
+use super::delayed_job_app::{LOCK, app, oracle, script};
+use super::emit_and_run::empty_app;
 
 #[test]
 fn a_delayed_call_is_a_row_the_gem_s_worker_runs() {
@@ -56,14 +57,18 @@ fn a_form_that_is_not_carried_is_reported() {
     assert!(silent.is_empty(), "{}", silent.join("\n"));
 }
 
-/// An app's own `delay` is a method like another.
+/// An app's own `delay` is a method like another, and leaves the gem's to a class that has none.
 #[test]
 fn an_app_s_own_delay_is_left_alone() {
-    let run = app()
-        .write("app/models/kettle.rb", "class Kettle\n  def delay(minutes = 1) = self\n  def boil = \"boiled\"\nend\n")
-        .run_ruby("raise Kettle.new.delay.boil unless Kettle.new.delay.boil == \"boiled\"\nputs \"own delay\"\n");
+    let run = empty_app()
+        .write("Gemfile.lock", LOCK)
+        .write("config/routes.rb", "Rails.application.routes.draw do\nend\n")
+        .write("db/schema.rb", include_str!("../support/delayed_job/schema.rb"))
+        .write("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\n  self.abstract_class = true\nend\n")
+        .write("app/models/document.rb", "class Document < ApplicationRecord\n  def scrape = nil\n  def later = delay.scrape\n  def self.collect = nil\nend\n")
+        .write("app/models/kettle.rb", "class Kettle\n  def delay(minutes = 1) = self\n  def boil = \"boiled\"\n  def self.both = [new.delay.boil, new.delay(2).boil, Document.delay.collect.persisted?]\nend\n")
+        .run_ruby("got = Kettle.both + [Document.create!(name: \"a\").later.persisted?, Delayed::Job.count]\nraise got.inspect unless got == [\"boiled\", \"boiled\", true, true, 2]\n");
     run.assert_passes();
-    assert!(run.stdout.contains("own delay"), "{}{}", run.stdout, run.stderr);
 }
 
 /// Not modelled, and so an error: a method of that name would run at once.
@@ -87,6 +92,6 @@ fn a_computed_delay_jobs_is_reported() {
 fn a_gem_not_required_by_bundler_is_shipped() {
     let run = app()
         .write("Gemfile", "source \"https://rubygems.org\"\ngem \"delayed_job\", require: false\ngem \"delayed_job_active_record\", require: false\n")
-        .run_ruby("job = Document.create!(name: \"a\").delay.scrape\nraise job.inspect unless job.persisted?\n");
+        .run_ruby("job = Document.create!(name: \"a\").later\nraise job.inspect unless job.persisted?\n");
     run.assert_passes();
 }
