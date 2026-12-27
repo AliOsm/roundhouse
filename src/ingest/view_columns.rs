@@ -84,7 +84,7 @@ pub(super) fn of(sql: &str, tables: &IndexMap<Symbol, Table>) -> Vec<ViewColumn>
 fn tokens(sql: &str) -> Vec<Token> {
     let chars: Vec<char> = sql.chars().collect();
     // A comment in a comment is PostgreSQL's; MySQL, whose dump quotes with backticks, ends both at the first `*/`.
-    let nests = !chars.contains(&'`');
+    let nests = !quotes_with_backticks(&chars);
     let mut out = Vec::new();
     let mut at = 0;
     while at < chars.len() {
@@ -164,6 +164,25 @@ fn tokens(sql: &str) -> Vec<Token> {
         }
     }
     out
+}
+
+/// Whether a backtick stands outside every text and quoted name.
+fn quotes_with_backticks(chars: &[char]) -> bool {
+    let mut open = None;
+    chars.iter().any(|c| match open {
+        Some(quote) => {
+            if *c == quote {
+                open = None;
+            }
+            false
+        }
+        None => {
+            if matches!(c, '\'' | '"') {
+                open = Some(*c);
+            }
+            *c == '`'
+        }
+    })
 }
 
 /// Past the comment whose text starts at `from`. Where the levels do not close, the first `*/` ends it.
@@ -438,7 +457,10 @@ fn next_source(tokens: &[Token], mut at: usize, merged: &mut Vec<String>) -> usi
                 }
             }
             Token::Open => at = closing(tokens, at).unwrap_or(tokens.len()),
-            Token::Comma => return at + 1,
+            Token::Comma => {
+                merged.insert(0, NEXT_ITEM.to_string());
+                return at + 1;
+            }
             t if t.is("JOIN") || t.is("STRAIGHT_JOIN") => return at + 1,
             _ => {}
         }
@@ -447,11 +469,18 @@ fn next_source(tokens: &[Token], mut at: usize, merged: &mut Vec<String>) -> usi
     at
 }
 
+/// Among the merged columns, a comma of the `FROM`.
+const NEXT_ITEM: &str = "";
+
 /// `*`, or `of.*`.
 fn star(from: &[Source], of: Option<&str>, merged: &[String]) -> Vec<ViewColumn> {
     let columns = from.iter().filter(|(name, _)| of.is_none_or(|of| of == name)).flat_map(|(_, columns)| columns.clone());
-    if of.is_some() || merged.is_empty() {
+    if of.is_some() || merged.iter().all(|m| m == NEXT_ITEM) {
         return columns.collect();
+    }
+    if merged.iter().any(|m| m == NEXT_ITEM) {
+        // Each item of the `FROM` has its merged columns first in its own part: the order is not followed, so no type is.
+        return columns.map(|c| ViewColumn { kind: Kind::Unknown, ..c }).collect();
     }
     // `*` over `JOIN … USING (id)` has one `id`, first.
     let (mut first, rest): (Vec<_>, Vec<_>) = columns.partition(|c| merged.contains(&c.name));
@@ -551,6 +580,11 @@ fn computed(value: &[Token]) -> Option<(ColumnType, bool)> {
     if outside.iter().any(|at| compares(&value[*at])) {
         return Some((ColumnType::Boolean, false));
     }
+    // `1::bigint + 0.5` is not the cast's.
+    let bracket = |op: &str| matches!(op, "[" | "]");
+    if outside.iter().any(|at| matches!(&value[*at], Token::Op(op) if !bracket(op))) {
+        return None;
+    }
     if let Some(cast) = outside.iter().rev().find(|at| value[**at] == Token::Cast) {
         return cast_type(&value[cast + 1..]);
     }
@@ -583,12 +617,39 @@ fn cast_type(words: &[Token]) -> Option<(ColumnType, bool)> {
     Some((ty, array))
 }
 
+/// Where each `WITH`, at any depth, names a query of its own. Not any name after a comma: `SELECT 1 AS a, now() AS t` has one.
+fn with_names(tokens: &[Token]) -> Vec<usize> {
+    let mut out = Vec::new();
+    for start in (0..tokens.len()).filter(|at| tokens[*at].is("WITH")) {
+        let mut at = if tokens.get(start + 1).is_some_and(|t| t.is("RECURSIVE")) { start + 2 } else { start + 1 };
+        while tokens.get(at).and_then(Token::name).is_some() {
+            let name = at;
+            at = closing(tokens, at + 1).map_or(at + 1, |close| close + 1);
+            if !tokens.get(at).is_some_and(|t| t.is("AS")) {
+                break;
+            }
+            at += 1;
+            while tokens.get(at).is_some_and(|t| t.is("NOT") || t.is("MATERIALIZED")) {
+                at += 1;
+            }
+            let Some(close) = closing(tokens, at) else { break };
+            out.push(name);
+            at = close + 1;
+            if tokens.get(at) != Some(&Token::Comma) {
+                break;
+            }
+            at += 1;
+        }
+    }
+    out
+}
+
 /// The query for SQLite, where every word of it is one SQLite reads as the database that wrote it does; None for any other,
 /// which is then reported. A list of what is taken, not of what is not: what one engine means otherwise has no end.
 /// A cast that only names a literal's own kind (`'web'::text`, `(0)::bigint`) is left out.
 pub(crate) fn sqlite_definition(sql: &str, tables: &IndexMap<Symbol, Table>) -> Option<String> {
-    // Not LOWER or UPPER: SQLite's change ASCII letters alone.
-    const FUNCTIONS: &[&str] = &["COUNT", "MAX", "MIN", "SUM", "COALESCE", "NULLIF", "LENGTH", "ABS"];
+    // Not LOWER or UPPER: SQLite's change ASCII letters alone. Not SUM, which overflows there and grows to a numeric elsewhere.
+    const FUNCTIONS: &[&str] = &["COUNT", "MAX", "MIN", "COALESCE", "NULLIF", "LENGTH", "ABS"];
     // Not ORDER BY, LIMIT or OFFSET: where a NULL or a letter sorts is each engine's own. Not INTERSECT, which binds
     // tighter than UNION elsewhere, nor RIGHT and FULL, which an older SQLite lacks.
     const KEYWORDS: &[&str] = &[
@@ -610,16 +671,8 @@ pub(crate) fn sqlite_definition(sql: &str, tables: &IndexMap<Symbol, Table>) -> 
     }
     let keyword = |t: &Token| matches!(t, Token::Word(w) if on(KEYWORDS, w));
     let before = |at: usize| at.checked_sub(1).map(|b| &tokens[b]);
-    // A name before a parenthesis is a function's, or a `WITH`'s own, whose columns follow it: `WITH a(x) AS (…), b(y) AS (…)`.
-    let with_name = |at: usize| {
-        tokens.first().is_some_and(|t| t.is("WITH"))
-            && before(at).is_some_and(|b| b.is("WITH") || b.is("RECURSIVE") || *b == Token::Comma)
-            && match tokens.get(at + 1) {
-                Some(Token::Open) => closing(&tokens, at + 1).is_some_and(|close| tokens.get(close + 1).is_some_and(|t| t.is("AS"))),
-                Some(t) => t.is("AS"),
-                None => false,
-            }
-    };
+    let declared = with_names(&tokens);
+    let with_name = |at: usize| declared.contains(&at);
     let lower = |t: &Token| t.name().map(str::to_ascii_lowercase);
     // What a row's source goes by, and those with every column.
     let mut sources: crate::det::HashSet<String> = tables.keys().map(|t| t.as_str().to_ascii_lowercase()).collect();
@@ -682,7 +735,9 @@ pub(crate) fn sqlite_definition(sql: &str, tables: &IndexMap<Symbol, Table>) -> 
                 at += words;
             }
             Token::Word(w) if !after_dot && w.starts_with(|c: char| c.is_ascii_digit()) => {
-                if w.parse::<f64>().is_err() || next == Some(&Token::Open) {
+                // A whole number past 64 bits is a rounded one there.
+                let number = if w.chars().all(|c| c.is_ascii_digit()) { w.parse::<i64>().is_ok() } else { w.parse::<f64>().is_ok() };
+                if !number || next == Some(&Token::Open) {
                     return None;
                 }
                 kept.push(token.clone());
@@ -700,7 +755,9 @@ pub(crate) fn sqlite_definition(sql: &str, tables: &IndexMap<Symbol, Table>) -> 
                     let of = next.filter(|n| n.is("NOT")).map_or(next, |_| tokens.get(at + 2));
                     of.is_some_and(|t| t.is("NULL") || t.is("TRUE") || t.is("FALSE"))
                 };
-                if !taken || !tested {
+                // `UNION DISTINCT`
+                let distinct = !token.is("DISTINCT") || before(at).is_some_and(|b| b.is("SELECT") || *b == Token::Open);
+                if !taken || !tested || !distinct {
                     return None;
                 }
                 kept.push(token.clone());
@@ -730,6 +787,17 @@ pub(crate) fn sqlite_definition(sql: &str, tables: &IndexMap<Symbol, Table>) -> 
                     return None;
                 }
                 kept.push(token.clone());
+            }
+            // `WHERE 'true'`: a text alone is no condition there.
+            Token::Text(_) if {
+                let opens = tokens[..at].iter().rev().take_while(|t| **t == Token::Open).count();
+                let asked = before(at - opens).is_some_and(|b| ["WHERE", "ON", "HAVING", "AND", "OR", "NOT", "WHEN"].iter().any(|k| b.is(k)));
+                let closes = tokens[at + 1..].iter().take_while(|t| **t == Token::Close).count();
+                let within = tokens[..at].iter().rposition(|t| t.is("BETWEEN")).is_some_and(|b| !tokens[b..at].iter().any(|t| t.is("WHERE")) && before(at).is_some_and(|t| t.is("AND")));
+                asked && !within && !matches!(tokens.get(at + 1 + closes), Some(Token::Op(_) | Token::Cast)) && !tokens.get(at + 1 + closes).is_some_and(|t| ["IS", "IN", "BETWEEN", "NOT"].iter().any(|k| t.is(k)))
+            } =>
+            {
+                return None;
             }
             _ => kept.push(token.clone()),
         }
@@ -908,6 +976,16 @@ end
     fn a_mysql_comment_ends_at_its_first_close() {
         let columns = read("SELECT visits.id AS a /* one /* two */, `visits`.`user_id` AS b FROM visits WHERE note = '*/'");
         assert_eq!(columns.iter().map(|c| c.0.as_str()).collect::<Vec<_>>(), ["a", "b"]);
+        // PostgreSQL's nests, with a backtick in a text.
+        let columns = read("SELECT visits.id AS a /* x /* y */ z */, '`' AS b FROM visits");
+        assert_eq!(columns.iter().map(|c| c.0.as_str()).collect::<Vec<_>>(), ["a", "b"]);
+    }
+
+    #[test]
+    fn an_order_or_a_sum_not_followed_gives_no_type() {
+        let columns = read("SELECT * FROM (SELECT 1 AS x) a JOIN (SELECT 1 AS x) b USING (x), (SELECT 'c' AS y) c JOIN (SELECT 'd' AS y) d USING (y)");
+        assert!(columns.iter().all(|c| c.1.is_none()), "{columns:?}");
+        assert_eq!(read("SELECT 1::bigint + 0.5 AS amount, '{}'::text[] AS none"), want(&[("amount", None), ("none", Some(ColumnType::Text))]));
     }
 
     #[test]
@@ -931,6 +1009,13 @@ end
             same("WITH counts(title, n) AS (SELECT s.name, count(*) FROM shops s GROUP BY s.name) SELECT counts.*, 1.5 AS rate FROM counts").as_deref(),
             Some("WITH counts (title, n) AS (SELECT s.name, count (*) FROM shops s GROUP BY s.name) SELECT counts.*, 1.5 AS rate FROM counts")
         );
+        for taken in [
+            "SELECT t.n FROM (WITH c(n) AS (SELECT id FROM shops) SELECT c.n FROM c) t",
+            "SELECT id FROM shops WHERE 'a' = name AND name BETWEEN 'a' AND 'b'",
+            "SELECT count(DISTINCT tier) AS n FROM shops",
+        ] {
+            assert!(same(taken).is_some(), "{taken}");
+        }
         for other in [
             "SELECT id::text FROM shops",
             "SELECT DISTINCT ON (tier) name FROM shops",
@@ -962,6 +1047,12 @@ end
             "(SELECT id FROM shops) UNION (SELECT id FROM visits)",
             "SELECT id FROM shops EXCEPT ALL SELECT id FROM visits",
             "SELECT 0x1F AS n",
+            "SELECT 9223372036854775808 AS n",
+            "SELECT 1 AS n UNION DISTINCT SELECT 2 AS n",
+            "SELECT sum(tier) AS n FROM shops",
+            "WITH c AS (SELECT 1 AS x) SELECT 1 AS a, now() AS t FROM c",
+            "SELECT id FROM visits WHERE 'true'",
+            "SELECT id FROM visits WHERE (short AND ('true'))",
             "SELECT \"missing\" AS n FROM shops",
             "SELECT lower(name) AS n FROM shops",
             "SELECT * FROM shops JOIN visits USING (id) JOIN shops t USING (tier)",
