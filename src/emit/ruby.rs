@@ -802,6 +802,7 @@ fn lower_controllers_for_spinel_slice(
             routed_by_controller: Some(&routed),
             format_breadth,
             route_id_segments: Some(&route_ids),
+            route_slugs: None,
             inferred_params: Some(&app.inferred_method_params),
             models: &app.models,
             wrap_parameters_by_default: app.wrap_parameters_by_default,
