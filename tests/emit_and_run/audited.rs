@@ -173,3 +173,15 @@ end
         .run_test("test/controllers/shops_controller_test.rb");
     run.assert_passes();
 }
+
+#[test]
+fn audited_instance_methods_redacted_constant_is_available() {
+    let run = app()
+        .write(
+            "app/models/redaction_check.rb",
+            "class RedactionCheck\n  PLACEHOLDER = Audited::Auditor::AuditedInstanceMethods::REDACTED\n  def self.value = PLACEHOLDER\nend\n",
+        )
+        .run_ruby("raise \"got #{RedactionCheck.value.inspect}\" unless RedactionCheck.value == \"[REDACTED]\"\nputs \"redacted_ok\"\n");
+    run.assert_passes();
+    assert!(run.stdout.contains("redacted_ok"), "{}", run.stdout);
+}

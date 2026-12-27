@@ -469,6 +469,32 @@ fn namespace_prefix_set_reuses_original_algorithm_without_changing_shadowing() {
 }
 
 #[test]
+fn shadowed_framework_superclass_is_rooted_unless_scope_declares_it() {
+    let mut app = models(1, false);
+    app.library_classes = classes(
+        "module Adapters\n  class ActiveRecord\n    class Model < ::ActiveRecord::Base\n    end\n  end\nend\n",
+    );
+    let scope = ClassScope::from_slice(&app.library_classes);
+    assert_eq!(
+        lexically_qualified("ActiveRecord::Base", &["Adapters", "ActiveRecord"], &app, scope),
+        "::ActiveRecord::Base"
+    );
+    assert_eq!(
+        lexically_qualified("ActiveRecord::Base", &["ActiveRecord"], &app, scope),
+        "ActiveRecord::Base"
+    );
+    let mut custom = models(1, false);
+    custom.library_classes = classes(
+        "module Adapters\n  class ActiveRecord\n    class Base\n    end\n    class Model < Base\n    end\n  end\nend\n",
+    );
+    let custom_scope = ClassScope::from_slice(&custom.library_classes);
+    assert_eq!(
+        lexically_qualified("ActiveRecord::Base", &["Adapters", "ActiveRecord"], &custom, custom_scope),
+        "ActiveRecord::Base"
+    );
+}
+
+#[test]
 fn class_scope_with_extra_keeps_base_indexes_hot_and_matches_combined_scan() {
     let mut app = App::default();
     let template = classes("class BaseItem\n VALUE = 1\n def run; nil; end\nend\n").remove(0);
