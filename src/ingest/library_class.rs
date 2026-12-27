@@ -5599,6 +5599,10 @@ fn walk_decl_body_hosted<'pr>(
                                 *body = Expr::new(body.span, ExprNode::Lit { value: Literal::Nil });
                             }
                         }
+                        // `self.included do` is the same call, and its readers match the bare one
+                        if let ExprNode::Send { recv, .. } = &mut *e.node {
+                            *recv = None;
+                        }
                         out.unknown_calls.push(e);
                     }
                     continue;
@@ -6379,7 +6383,7 @@ fn included_block<'pr>(body: &ruby_prism::Node<'pr>) -> Option<ruby_prism::Block
         None => body.as_statements_node()?.body().iter().collect::<Vec<_>>(),
     };
     statements.iter().find_map(|stmt| {
-        let call = stmt.as_call_node().filter(|c| c.receiver().is_none() && constant_id_str(&c.name()) == "included")?;
+        let call = stmt.as_call_node().filter(|c| super::util::on_self(c) && constant_id_str(&c.name()) == "included")?;
         call.block()?.as_block_node()
     })
 }
@@ -6509,7 +6513,7 @@ fn string_writes_included_hook(source: &str) -> bool {
         let Some(program) = root.as_program_node() else { return false };
         program.statements().body().iter().any(|stmt| {
             stmt.as_call_node().is_some_and(|call| {
-                call.receiver().is_none() && constant_id_str(&call.name()) == "included" && call.block().is_some_and(|b| b.as_block_node().is_some())
+                super::util::on_self(&call) && constant_id_str(&call.name()) == "included" && call.block().is_some_and(|b| b.as_block_node().is_some())
             })
         })
     })
@@ -8520,7 +8524,7 @@ pub fn ingest_concern_class_method_spans(
                         _ => {}
                     }
                 }
-                if call.receiver().is_none()
+                if super::util::on_self(&call)
                     && constant_id_str(&call.name()) == "class_methods"
                 {
                     if let Some(block) = call.block().and_then(|b| b.as_block_node()) {
@@ -8529,7 +8533,7 @@ pub fn ingest_concern_class_method_spans(
                 }
                 // `included do class << self … end; def self.x … end end`:
                 // the includer's singleton, hoisted by the decl walk.
-                if call.receiver().is_none()
+                if super::util::on_self(&call)
                     && call.arguments().is_none()
                     && constant_id_str(&call.name()) == "included"
                     && let Some(body) = call.block().and_then(|b| b.as_block_node()).and_then(|b| b.body())
@@ -8756,7 +8760,7 @@ pub fn ingest_concern_filters(source: &[u8], file: &str) -> ConcernFilterScan {
                 continue;
             }
             let Some(call) = stmt.as_call_node() else { continue };
-            if call.receiver().is_some() || constant_id_str(&call.name()) != "included" {
+            if !super::util::on_self(&call) || constant_id_str(&call.name()) != "included" {
                 continue;
             }
             let Some(block) = call.block().and_then(|b| b.as_block_node()) else { continue };
@@ -9753,7 +9757,7 @@ pub(in crate::ingest) fn ingest_concern_included_redefs(source: &[u8], file: &st
         let Some(body) = module.body() else { continue };
         for stmt in flatten_statements(body) {
             let Some(call) = stmt.as_call_node() else { continue };
-            if call.receiver().is_some() || constant_id_str(&call.name()) != "included" {
+            if !super::util::on_self(&call) || constant_id_str(&call.name()) != "included" {
                 continue;
             }
             let Some(block_body) = call.block().and_then(|b| b.as_block_node()).and_then(|b| b.body()) else {
@@ -9920,7 +9924,7 @@ pub(in crate::ingest) fn ingest_concern_model_items_with_constants(
                     }
                 });
             }
-            if call.receiver().is_some() {
+            if !super::util::on_self(&call) {
                 continue;
             }
             // `prepended do` is the same `class_eval` on a class that
