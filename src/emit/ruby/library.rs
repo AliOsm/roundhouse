@@ -4978,6 +4978,7 @@ pub(crate) fn apply_scope_lowering(lcs: &mut [LibraryClass], app: &App) {
         .collect();
     drop(_span);
     let _span = crate::timings::begin("scope lowering: bodies");
+    let include_graph = crate::app::IncludeGraph::new(&app.library_classes);
     for lc in lcs.iter_mut() {
         // Models gain their scope class methods (already chain-normalized).
         let is_model = model_named.contains_key(&lc.name);
@@ -5173,11 +5174,10 @@ pub(crate) fn apply_scope_lowering(lcs: &mut [LibraryClass], app: &App) {
         let mut includer_copies: Vec<MethodDef> = Vec::new();
         let mut carried_conditionals: Vec<crate::dialect::ConditionalDefinitions> = Vec::new();
         if is_model && !cardinality_alone {
-            let chain = app
-                .models
-                .iter()
-                .find(|m| m.name == lc.name)
-                .map(|m| crate::app::model_include_ancestors(m, &app.library_classes))
+            let chain = model_named
+                .get(&lc.name)
+                .copied()
+                .map(|m| include_graph.model_ancestors(m))
                 .unwrap_or_default();
             let mentions_instance = |e: &Expr| {
                 crate::lower::scope_chain::mentions_scope(e, &names)
