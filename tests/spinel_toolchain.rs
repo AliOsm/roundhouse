@@ -1991,6 +1991,10 @@ mod concurrent_mutable_struct;
 mod framework_named_actions_app;
 #[path = "spinel_toolchain/framework_named_actions.rs"]
 mod framework_named_actions;
+#[path = "support/request_readers_app.rs"]
+mod request_readers_app;
+#[path = "spinel_toolchain/request_readers.rs"]
+mod request_readers;
 #[path = "support/gem_binding_app.rs"]
 mod gem_binding_app;
 #[path = "spinel_toolchain/gem_binding.rs"]
@@ -2004,6 +2008,10 @@ mod cookie_options;
 mod unsafe_redirect_error_app;
 #[path = "spinel_toolchain/unsafe_redirect_error.rs"]
 mod unsafe_redirect_error;
+#[path = "support/request_format_app.rs"]
+mod request_format_app;
+#[path = "spinel_toolchain/request_format.rs"]
+mod request_format;
 #[path = "support/flash_types_app.rs"]
 mod flash_types_app;
 #[path = "spinel_toolchain/flash_types.rs"]
