@@ -150,7 +150,11 @@ const METHODS: &str = r##"
   end
 
   def self.listed
-    counts + counts(nil) + counts([3])
+    counts + counts(nil) + counts([3]) + options({ a: 1, b: "x" }) + options
+  end
+
+  def self.options(values = nil)
+    values.nil? ? "none" : values.length.to_s
   end
 "##;
 
@@ -176,6 +180,7 @@ const SIGNATURES: &str = "class Article < ApplicationRecord
   def self.kept_report: () -> String
   def self.counts: (?Array[Integer]? values) -> String
   def self.listed: () -> String
+  def self.options: (?Hash[Symbol, String | Integer]? values) -> String
 end
 ";
 
@@ -204,7 +209,7 @@ class ArticleTest < ActiveSupport::TestCase
   end
 
   test "value slots kept exceptions" do
-    assert_equal "bad -1|false|true|w11|2|1+2none3", Article.kept_report
+    assert_equal "bad -1|false|true|w11|2|1+2none32none", Article.kept_report
     err = assert_raises(ArgumentError) { Article.strict(-2) }
     assert_equal "bad -2", err.message
   end

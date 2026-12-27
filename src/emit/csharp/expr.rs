@@ -1230,17 +1230,14 @@ fn emit_string_interp(parts: &[InterpPart]) -> String {
     )
 }
 
-/// Not the bare value: C# formats a bool as `True`, where Ruby writes `true`.
+/// Not the bare value: C# formats a bool as `True`, where Ruby writes `true`. Of any such value, since a `case` answers an
+/// `object?` and nil where no arm matches.
 fn emit_interpolated(e: &Expr) -> String {
-    match e.ty.as_ref() {
-        // Converted: a `case` answers an `object?`, whatever its arms are
-        Some(crate::ty::Ty::Bool) => format!("(Convert.ToBoolean({}) ? \"true\" : \"false\")", emit_expr(e)),
-        Some(ty) if ty.peel_nilable() == &crate::ty::Ty::Bool => {
-            // Not `is bool x`, whose name two holes of one string would declare twice
-            format!("((object?)({}) switch {{ true => \"true\", false => \"false\", _ => \"\" }})", emit_expr(e))
-        }
-        _ => emit_expr(e),
+    if e.ty.as_ref().is_some_and(|ty| ty.peel_nilable() == &crate::ty::Ty::Bool) {
+        // Not `is bool x`, whose name two holes of one string would declare twice
+        return format!("((object?)({}) switch {{ true => \"true\", false => \"false\", _ => \"\" }})", emit_expr(e));
     }
+    emit_expr(e)
 }
 
 fn emit_bool_op(op: BoolOpKind, left: &Expr, right: &Expr, e: &Expr) -> String {
