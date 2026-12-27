@@ -3682,6 +3682,18 @@ module ActiveRecord
       rows.length == 0 ? 0 : rows[0]["n"].to_i
     end
 
+    # `sum(name)` of a column the program picks as it runs. `integers` lists the table's integer columns, `",id,score,"`: the
+    # model holds no such list, and PostgreSQL adds bigints as a numeric. Of SQL, what the database adds it up to.
+    def sum_value(expr, integers)
+      column = extreme_cast_column(expr.to_s)
+      return sum_integer(expr) if !column.nil? && integers.include?(",#{column},")
+      return sum_decimal(expr) if !column.nil? && @model.schema_decimal_columns.include?(column)
+      raise NotImplementedError, "sum(#{expr.inspect}) on a grouped relation" unless @groups.empty?
+      return 0 if @null
+      rows = ActiveRecord.adapter.select_rows(sum_sql(expr))
+      rows.length == 0 || rows[0]["n"].nil? ? 0 : rows[0]["n"]
+    end
+
     # `average(:col)`: nil with no rows to average. A Float, as `sum` is; CRuby makes it Rails' BigDecimal.
     def average(expr)
       raise NotImplementedError, "average(#{expr.inspect}) on a grouped relation" unless @groups.empty?
@@ -4411,7 +4423,7 @@ module ActiveRecord
     # does: one column plucks scalars, more pluck rows.
     def pluck(*cols)
       return [] if @null
-      return pluck_sql(cols) if cols.any? { |col| col.is_a?(Arel::Nodes::SqlLiteral) }
+      return pluck_sql(cols) if cols.any? { |col| written_projection?(col) }
       columns = cols.length == 0 ? @model.schema_columns : cols
       # Plain distinct column names need no `AS v0` alias: SQLite/PG row keys
       # are the column names themselves, matching Rails' `SELECT "t"."c1", "t"."c2"`.
@@ -4478,6 +4490,48 @@ module ActiveRecord
       end
     end
 
+    # A projection that goes into the SQL as written: an `Arel.sql` fragment, or a String of the forms Rails takes past
+    # `disallow_raw_sql!`. A lone name is neither, so that it is qualified and quoted; anything else is refused there.
+    def written_projection?(col)
+      return true if col.is_a?(Arel::Nodes::SqlLiteral)
+      return false unless col.is_a?(String)
+      text = col.to_s
+      return false if text.match?(/\A[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)?\z/)
+      written_columns?(text)
+    end
+
+    # Rails' `column_name_matcher`, but for `column_reference?`'s functions: names, qualified or quoted, and functions of one, each with an alias or not, between
+    # commas. Not that regexp: it calls its own groups, which not every target's engine has.
+    def written_columns?(text)
+      # `strip` drops a NUL at an end, and SQLite reads the statement up to one.
+      return false if text.include?("\0")
+      items = text.split(",", -1)
+      return false if items.empty?
+      items.all? { |item| written_column?(item.strip) }
+    end
+
+    def written_column?(item)
+      words = item.split(/\s+/)
+      return false if words.empty? || words.length > 3
+      return false if words.length == 3 && words[1].to_s.upcase != "AS"
+      return false if words.length > 1 && !words[words.length - 1].to_s.match?(/\A([A-Za-z0-9_]+|"[A-Za-z0-9_]+")\z/)
+      column_reference?(words[0].to_s)
+    end
+
+    # `name`, `table.name`, either part quoted, or a function of one. Not a function of nothing or of a number, which Rails takes:
+    # `order(params[:sort])` with `pg_sleep(9)` would hold the connection.
+    def column_reference?(text)
+      return true if text == "RANDOM()" || text == "random()"
+      rest = text
+      while rest.end_with?(")")
+        open = rest.index("(")
+        return false if open.nil? || !rest[0, open].to_s.match?(/\A[A-Za-z0-9_]+\z/)
+        rest = rest[open + 1, rest.length - open - 2].to_s
+      end
+      return false if rest != text && !rest.match?(/\A"?[A-Za-z_]/)
+      rest.match?(/\A([A-Za-z0-9_]+\.|"[A-Za-z0-9_]+"\.)?([A-Za-z0-9_]+|"[A-Za-z0-9_]+")\z/)
+    end
+
     # One `pluck` column as SQL.
     def pluck_column_sql(col)
       name = sql_ident(col)
@@ -4513,7 +4567,7 @@ module ActiveRecord
       plain = {}
       expected = 0
       cols.each_with_index do |col, index|
-        if col.is_a?(Arel::Nodes::SqlLiteral)
+        if written_projection?(col)
           sql = col.to_s
           projections << sql
           expected += sql_projection_width(sql)
@@ -6071,40 +6125,27 @@ module ActiveRecord
       c
     end
 
-    # An `order` hash's KEY. Same allowlist as `sql_ident`.
-    def order_hash_column(col)
-      sql_ident(col)
-    end
-
-    # Developer SQL like campfire's `order("LOWER(name)")` /
-    # `order("LOWER(rooms.name)")`, plus the documented zero-arg
-    # `RANDOM()` / `random()`. A request-steered fragment such as
-    # `(SELECT 1)` or `SLEEP()` does not match.
-    def order_fn_term?(c)
-      return true if c == "RANDOM()" || c == "random()"
-      c.match?(/\A[A-Za-z_][A-Za-z0-9_]*\([A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)?\)\z/)
-    end
-
-    # A string `order` argument: comma-separated `col` / `table.col`
-    # with optional ASC/DESC. Static corpus strings (`"id desc"`,
+    # A string `order` argument: comma-separated `column_reference?`s, each
+    # with an optional COLLATE and ASC/DESC, as Rails'
+    # `column_name_with_order_matcher` takes them on SQLite. Static corpus strings (`"id desc"`,
     # `"category asc, tags.tag asc"`) pass; `order(params[:sort])` with
     # SQL does not.
     def order_string(s)
-      bits = s.split(",")
-      raise ArgumentError, "Order \"" + s + "\" is not a column name" if bits.length == 0
+      bits = s.split(",", -1)
+      raise ArgumentError, "Order \"" + s + "\" is not a column name" if bits.length == 0 || s.include?("\0")
       parts = []
       bits.each do |bit|
         words = bit.strip.split(/\s+/)
-        if words.length == 0 || words.length > 2
-          raise ArgumentError, "Order \"" + s + "\" is not a column name"
+        term = words[0].to_s
+        raise ArgumentError, "Order \"" + s + "\" is not a column name" unless column_reference?(term)
+        at = 1
+        if words.length > 2 && words[1].to_s.upcase == "COLLATE"
+          raise ArgumentError, "Order \"" + s + "\" is not a column name" unless words[2].to_s.match?(/\A([A-Za-z0-9_]+|"[A-Za-z0-9_]+")\z/)
+          term = "#{term} COLLATE #{words[2]}"
+          at = 3
         end
-        col = words[0]
-        term = order_fn_term?(col) ? col : order_hash_column(col)
-        if words.length == 2
-          parts << "#{term} #{order_direction(words[1])}"
-        else
-          parts << term
-        end
+        raise ArgumentError, "Order \"" + s + "\" is not a column name" if words.length > at + 1
+        parts << (words.length > at ? "#{term} #{order_direction(words[at])}" : term)
       end
       parts.join(", ")
     end

@@ -24191,6 +24191,10 @@ mod unsaved_id_present;
 // Fork specs: record queries.
 #[path = "emit_and_run/integer_sum.rs"]
 mod integer_sum;
+#[path = "support/picked_columns_app.rs"]
+mod picked_columns_app;
+#[path = "emit_and_run/picked_columns.rs"]
+mod picked_columns;
 #[path = "emit_and_run/pluck_joined_columns.rs"]
 mod pluck_joined_columns;
 #[path = "emit_and_run/query_constraints_update.rs"]

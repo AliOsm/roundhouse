@@ -1955,6 +1955,10 @@ mod attachment_find_by_id;
 mod listed_sends_app;
 #[path = "spinel_toolchain/listed_sends.rs"]
 mod listed_sends;
+#[path = "support/picked_columns_app.rs"]
+mod picked_columns_app;
+#[path = "spinel_toolchain/picked_columns.rs"]
+mod picked_columns;
 #[path = "support/redirect_locations_app.rs"]
 mod redirect_locations_app;
 #[path = "spinel_toolchain/redirect_locations.rs"]

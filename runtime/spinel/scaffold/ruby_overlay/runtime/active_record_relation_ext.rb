@@ -526,7 +526,7 @@ module ActiveRecord
 
     def pluck(*cols)
       return [] if @null
-      if cols.any? { |col| col.is_a?(Arel::Nodes::Node) }
+      if cols.any? { |col| col.is_a?(Arel::Nodes::Node) || written_projection?(col) }
         mapped = cols.map do |c|
           if c.is_a?(Arel::Nodes::Node) && !c.is_a?(Arel::Nodes::SqlLiteral)
             Arel::Nodes::SqlLiteral.new(c.respond_to?(:to_sql) ? c.to_sql : c.to_s)
@@ -744,7 +744,7 @@ module ActiveRecord
       plain = {}
       expected = 0
       cols.each_with_index do |col, index|
-        if col.is_a?(Arel::Nodes::SqlLiteral)
+        if written_projection?(col)
           sql = col.to_s
           projections << sql
           expected += sql_projection_width(sql)
