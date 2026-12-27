@@ -130,8 +130,21 @@ pub(super) fn is_zeitwerk(stmt: &ruby_prism::Node<'_>, loaders: &mut Vec<String>
         let args: Vec<_> = call.arguments().map(|a| a.arguments().iter().collect()).unwrap_or_default();
         return matches!(args.as_slice(), [one] if one.as_string_node().is_some_and(|s| s.unescaped() == b"zeitwerk"));
     }
+    fn is_inert_receiver(node: &ruby_prism::Node<'_>) -> bool {
+        if node.as_constant_read_node().is_some()
+            || node.as_self_node().is_some()
+            || node.as_local_variable_read_node().is_some()
+        {
+            return true;
+        }
+        if let Some(path) = node.as_constant_path_node() {
+            return path.parent().is_none_or(|parent| is_inert_receiver(&parent));
+        }
+        false
+    }
     // `SomeGem.class_loader = class_loader` assigning a dropped Zeitwerk loader local.
     if call.block().is_none()
+        && call.receiver().is_some_and(|r| is_inert_receiver(&r))
         && constant_id_str(&call.name()).ends_with('=')
         && call.arguments().is_some_and(|a| {
             let args: Vec<_> = a.arguments().iter().collect();
@@ -952,9 +965,9 @@ mod tests {
     #[test]
     fn setter_assigning_dropped_zeitwerk_loader_is_also_dropped() {
         let read = setup_statements(
-            "class_loader = Zeitwerk::Loader.for_gem\nclass_loader.setup\nMyGem.class_loader = class_loader\nMyGem.other = 1\n",
+            "class_loader = Zeitwerk::Loader.for_gem\nclass_loader.setup\nMyGem.class_loader = class_loader\n::MyGem::Sub.class_loader = class_loader\nMyGem.configure.class_loader = class_loader\nMyGem.configure::Sub.class_loader = class_loader\nMyGem.other = 1\n",
         );
-        assert_eq!(read, vec![true, true, true, false]);
+        assert_eq!(read, vec![true, true, true, true, false, false, false]);
     }
 }
 

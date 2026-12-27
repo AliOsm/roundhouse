@@ -821,25 +821,30 @@ fn apply_table_verb(
                 let (cols, idxs) = reference_definition(&t, id, options, file)?;
                 let mut added_id_col: Option<Symbol> = None;
                 if let Some(table) = schema.tables.get_mut(&Symbol::from(t.as_str())) {
+                    // Stage columns, indexes, and foreign key on a candidate clone so a
+                    // failing foreign-key parse leaves neither the table nor pg_defaults
+                    // partially mutated (e.g. in survey mode).
+                    let mut candidate = table.clone();
                     // A column under the logical name goes only when it is a reference an
                     // earlier fold stored that way; an ordinary `author` stays, as in Rails.
                     // `if_not_exists: true` keeps a column already there, as Rails skips it.
                     let if_not_exists = kwarg_value(options.iter(), "if_not_exists").is_some_and(|v| bool_value(&v) == Some(true));
                     let cols: Vec<Column> = cols
                         .into_iter()
-                        .filter(|c| !(if_not_exists && table.columns.iter().any(|x| x.name == c.name)))
+                        .filter(|c| !(if_not_exists && candidate.columns.iter().any(|x| x.name == c.name)))
                         .collect();
                     added_id_col = cols.iter().find(|c| c.name.as_str() == physical_name).map(|c| c.name.clone());
-                    table.columns.retain(|x| {
+                    candidate.columns.retain(|x| {
                         !(x.name.as_str() == name && !name.ends_with("_id") && matches!(x.col_type, ColumnType::Reference { .. }))
                             && !cols.iter().any(|c| c.name == x.name)
                     });
-                    table.columns.extend(cols);
+                    candidate.columns.extend(cols);
                     // `if_not_exists` reaches the index too: one already under the name stays as it is (its `unique:` and all).
-                    let idxs: Vec<Index> = idxs.into_iter().filter(|n| !(if_not_exists && table.indexes.iter().any(|i| i.name == n.name))).collect();
-                    table.indexes.retain(|i| !idxs.iter().any(|n| n.name == i.name));
-                    table.indexes.extend(idxs);
-                    apply_reference_foreign_key(&args[1..], table, file)?;
+                    let idxs: Vec<Index> = idxs.into_iter().filter(|n| !(if_not_exists && candidate.indexes.iter().any(|i| i.name == n.name))).collect();
+                    candidate.indexes.retain(|i| !idxs.iter().any(|n| n.name == i.name));
+                    candidate.indexes.extend(idxs);
+                    apply_reference_foreign_key(&args[1..], &mut candidate, file)?;
+                    *table = candidate;
                 }
                 if let Some(id_col) = added_id_col {
                     if let Some(pg_sql) = pg_default {

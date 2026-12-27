@@ -191,18 +191,21 @@ fn synthesized_owner_source(
     include_state_helper: bool,
     is_class: bool,
 ) -> String {
-    let key = format!("__thread_mattr_{}", owner.replace("::", "_"));
+    let owner_slug = owner.replace("::", "_");
+    let key = format!("__thread_mattr_{owner_slug}");
+    let helper = format!("__thread_state_{owner_slug}");
     let mut owner_src = format!("module {owner}\n");
     if include_state_helper {
         // Not `nil?`-guarded: `Thread#[]` answers untyped, and only an `is_a?` test narrows the slot to the state class.
-        // Classes key per receiver (`self.name`) so subclasses do not overwrite a parent's slot.
+        // Classes key per receiver (`object_id`, never `name` which could be a declared accessor) and give each
+        // declaring owner its own helper so subclasses declaring their own accessors never shadow an inherited helper.
         if is_class {
             owner_src.push_str(&format!(
-                "  def self.__thread_state\n    slot = \"{key}_#{{name}}\"\n    s = Thread.current[slot]\n    return s if s.is_a?({state})\n    s = {state}.new\n    Thread.current[slot] = s\n    s\n  end\n\n"
+                "  def self.{helper}\n    slot = \"{key}_#{{object_id}}\"\n    s = Thread.current[slot]\n    return s if s.is_a?({state})\n    s = {state}.new\n    Thread.current[slot] = s\n    s\n  end\n\n"
             ));
         } else {
             owner_src.push_str(&format!(
-                "  def self.__thread_state\n    s = Thread.current[:{key}]\n    return s if s.is_a?({state})\n    s = {state}.new\n    Thread.current[:{key}] = s\n    s\n  end\n\n"
+                "  def self.{helper}\n    s = Thread.current[:{key}]\n    return s if s.is_a?({state})\n    s = {state}.new\n    Thread.current[:{key}] = s\n    s\n  end\n\n"
             ));
         }
     }
@@ -210,10 +213,10 @@ fn synthesized_owner_source(
     for d in decls {
         let n = d.name.as_str();
         if d.reader {
-            owner_src.push_str(&format!("  def self.{n}\n    __thread_state.{n}\n  end\n\n"));
+            owner_src.push_str(&format!("  def self.{n}\n    {helper}.{n}\n  end\n\n"));
         }
         if d.writer {
-            owner_src.push_str(&format!("  def self.{n}=(value)\n    __thread_state.{n} = value\n  end\n\n"));
+            owner_src.push_str(&format!("  def self.{n}=(value)\n    {helper}.{n} = value\n  end\n\n"));
         }
         if d.instance_reader {
             owner_src.push_str(&format!("  def {n}\n    {inst_recv}.{n}\n  end\n\n"));
@@ -224,4 +227,37 @@ fn synthesized_owner_source(
     }
     owner_src.push_str("end\n");
     owner_src
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn class_state_helper_uses_distinct_owner_name_and_object_id_key() {
+        let decl = Decl {
+            name: crate::ident::Symbol::from("name"),
+            reader: true,
+            writer: true,
+            instance_reader: true,
+            instance_writer: true,
+        };
+        let parent = synthesized_owner_source("Parent", "ParentThreadState", &[decl], true, true);
+        assert!(parent.contains("def self.__thread_state_Parent"));
+        assert!(parent.contains("__thread_mattr_Parent_#{object_id}"));
+        assert!(!parent.contains("#{name}"));
+        assert!(parent.contains("def self.name\n    __thread_state_Parent.name"));
+
+        let child_decl = Decl {
+            name: crate::ident::Symbol::from("trace"),
+            reader: true,
+            writer: true,
+            instance_reader: true,
+            instance_writer: true,
+        };
+        let child = synthesized_owner_source("Child", "ChildThreadState", &[child_decl], true, true);
+        assert!(child.contains("def self.__thread_state_Child"));
+        assert!(!child.contains("__thread_state_Parent"));
+        assert!(child.contains("def trace\n    self.class.trace"));
+    }
 }
