@@ -285,7 +285,8 @@ module ActionView
 
     # Not `bytes[i]` inline, nor `bytes[i] || 0`: the inline read types as Integer | nil, which Elixir refuses arithmetic on, and Rust's Vec<i64> has no `unwrap_or`.
     def self.erb_url_byte(bytes, i)
-      raise ArgumentError, "erb_url_byte: index outside the bytes" if i < 0 || i >= bytes.length
+      # Not a raise, though no caller passes such an index: Swift then marks every escape as throwing, which a Hash loop's closure cannot call.
+      return 0 if i < 0 || i >= bytes.length
       bytes[i]
     end
 
@@ -2541,9 +2542,7 @@ module ActionView
     # character), spelled with what every target emits and runs on every
     # page: a constant pattern, `gsub` with a String replacement, and
     # `[i, n]` slices of an ASCII String. Not a byte walk: elixir has no
-    # `while`, and swift marks a call that can raise (`erb_url_byte`)
-    # `throws`, which an attribute loop's closure cannot call. No `\A`
-    # anchor either (JavaScript has none): the first character is
+    # `while`. No `\A` anchor either (JavaScript has none): the first character is
     # sliced out and checked on its own. A valid name — every name a
     # template writes by hand — is one scan and comes back as itself.
     XML_NAME_INVALID_CHAR = /[^@:A-Z_a-z.0-9-]/.freeze

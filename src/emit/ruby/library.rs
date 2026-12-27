@@ -9110,7 +9110,8 @@ fn is_html_safe_call(e: &Expr, index: &HashMap<Symbol, ClassId>) -> bool {
     let joined =
         path.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("::");
     if joined.ends_with("ViewHelpers") {
-        return is_view_helper_element(method.as_str()) || joined == "ActionView::ViewHelpers" && method.as_str() == "content_for_get";
+        return is_view_helper_element(method.as_str())
+            || joined == "ActionView::ViewHelpers" && (is_view_helper_markup(method.as_str()) || method.as_str() == "content_for_get");
     }
     // Not every app helper: one whose every return is plain text is a String Rails escapes.
     if !index.values().any(|cid| cid.0.as_str() == joined) {

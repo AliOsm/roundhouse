@@ -4771,6 +4771,14 @@ fn nullable_column_value(ctx: &EmitCtx, e: &Expr, v: &str) -> Option<String> {
 }
 
 #[cfg(test)]
+mod regex_class_escape_tests {
+    #[test]
+    fn a_backspace_and_a_form_feed_in_a_class_are_written_in_hex() {
+        assert_eq!(super::ruby_regex_to_go(r"[\b\f]\b"), r"[\x08\x0c]\b");
+    }
+}
+
+#[cfg(test)]
 mod predicate_naming_tests {
     use super::{go_method_ident, go_field_ident};
 
