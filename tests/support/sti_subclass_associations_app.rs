@@ -15,7 +15,9 @@ pub fn app() -> Overlay {
         .write("app/models/ticket_item.rb", "class TicketItem < Item\n  has_many :photos, dependent: :destroy\n  has_many :uploads, as: :owner, dependent: :delete_all\n  has_one :seat, dependent: :destroy\nend\n")
         .write("app/models/vip_item.rb", "class VipItem < TicketItem\nend\n")
         .write("app/models/plain_item.rb", "class PlainItem < Item\nend\n")
-        .write("app/models/loose_item.rb", "class LooseItem < Item\n  has_many :notes, class_name: \"Photo\", foreign_key: :item_id, dependent: :nullify\n  has_one :pass, class_name: \"Upload\", as: :owner, dependent: :nullify\nend\n")
+        .write("app/models/loose_item.rb", "class LooseItem < Item\n  has_many :notes, class_name: \"Photo\", foreign_key: :item_id, dependent: :nullify\nend\n")
+        .write("app/models/coded_item.rb", "class CodedItem < Item\n  has_many :shots, class_name: \"Photo\", foreign_key: :item_id, primary_key: :code, dependent: :delete_all\n  has_many :files, -> { where(name: \"mine\") }, class_name: \"Upload\", as: :owner, dependent: :delete_all\nend\n")
+        .write("app/models/held_item.rb", "class HeldItem < Item\n  has_many :seats, foreign_key: :ticket_item_id, dependent: :restrict_with_error\n  has_one :record, class_name: \"Photo\", foreign_key: :item_id, dependent: :destroy\nend\n")
         .write("app/models/item_run.rb", RUN)
 }
 
@@ -23,6 +25,7 @@ const SCHEMA: &str = r#"ActiveRecord::Schema.define(version: 1) do
   create_table "items" do |t|
     t.string "type"
     t.string "name"
+    t.integer "code"
   end
   create_table "photos" do |t|
     t.integer "ticket_item_id"
@@ -60,18 +63,36 @@ const RUN: &str = r#"class ItemRun
     lines << [Photo.pluck(:name), Upload.pluck(:name), Seat.count]
     loose = LooseItem.create!(name: "l")
     loose.notes.create!(name: "n")
-    Upload.create!(name: "pass", owner_type: "Item", owner_id: loose.id)
     loose.destroy
-    lines << Photo.where(name: "n").pluck(:item_id) << Upload.where(name: "pass").pluck(:owner_id, :owner_type)
+    lines << Photo.where(name: "n").pluck(:item_id)
     held = TicketItem.create!(name: "h")
     held.photos.create!(name: "kept")
     lines << [Item.find(held.id).destroy == false, Item.exists?(held.id), Photo.where(name: "kept").count]
+    lines + more
+  end
+
+  def self.more
+    coded = CodedItem.create!(name: "c", code: 77)
+    Photo.create!(name: "coded", item_id: 77)
+    coded.files.create!(name: "mine")
+    Upload.create!(name: "other", owner_type: "Item", owner_id: coded.id)
+    coded.destroy
+    lines = [Photo.where(name: "coded").count, Upload.where(name: ["mine", "other"]).pluck(:name)]
+    held = HeldItem.create!(name: "r")
+    seat = Seat.create!(ticket_item_id: held.id)
+    lines << [held.destroy, held.errors.full_messages]
+    seat.destroy
+    held.create_record!(name: "first")
+    held.create_record!(name: "second")
+    lines << Photo.where(name: ["first", "second"]).pluck(:name)
+    Item.find(held.id).destroy
+    lines << Photo.where(name: ["first", "second"]).count
   end
 end
 "#;
 
 pub const SCRIPT: &str = r#"got = ItemRun.lines
-want = [true, "Item", ["p"], 1, [3, 2, 2], [["same id"], ["same id"], 1], [nil], [[nil, nil]], [true, true, 1]]
+want = [true, "Item", ["p"], 1, [3, 2, 2], [["same id"], ["same id"], 1], [nil], [true, true, 1], 0, ["other"], [false, ["Cannot delete record because dependent seats exist"]], ["second"], 0]
 raise got.inspect unless got == want
 puts "subclass associations passed"
 "#;

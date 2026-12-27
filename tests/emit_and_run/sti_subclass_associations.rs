@@ -6,3 +6,32 @@ fn a_subclass_s_associations_are_its_own_records() {
     run.assert_passes();
     assert!(run.stdout.contains("subclass associations passed"), "{}", run.stdout);
 }
+
+/// Rails runs the hook first, on rows that are still there; here it would run after them.
+#[test]
+fn a_dependent_that_a_hook_precedes_is_reported() {
+    let ticket = |before: &str, after: &str| format!("class TicketItem < Item\n{before}  has_many :photos, dependent: :destroy\n{after}end\n");
+    let hook = "  before_destroy { throw :abort if photos.any? }\n";
+    let errors = |ticket: String, vip: &str| {
+        let app = app().write("app/models/ticket_item.rb", &ticket).write("app/models/vip_item.rb", vip).write("app/models/item_run.rb", "class ItemRun\nend\n");
+        let app = app.write("app/models/concerns/keeping.rb", "module Keeping\n  extend ActiveSupport::Concern\n\n  included do\n    before_destroy :keep\n  end\n\n  def keep = nil\nend\n");
+        let app = app.write("app/models/concerns/holding.rb", "module Holding\n  extend ActiveSupport::Concern\n\n  included do\n    before_destroy { throw :abort if name == \"held\" }\n  end\nend\n");
+        app.emit(roundhouse::project::BuildTarget::Ruby).1.join("\n")
+    };
+    let plain = "class VipItem < TicketItem\nend\n";
+    let vip = "class VipItem < TicketItem\n  has_many :extras, class_name: \"Photo\", foreign_key: :item_id, dependent: :destroy\nend\n";
+    let mut silent = Vec::new();
+    for (what, ticket, vip) in [
+        ("before it", ticket(hook, ""), plain),
+        ("prepended", ticket("", "  before_destroy :keep, prepend: true\n  def keep = nil\n"), plain),
+        ("around", ticket("  around_destroy :keep\n  def keep = yield\n", ""), plain),
+        ("a concern's", ticket("  include Keeping\n", ""), plain),
+        ("a concern's block", ticket("  include Holding\n", ""), plain),
+        ("a class between", format!("class TicketItem < Item\n{hook}  has_many :photos\nend\n"), vip),
+    ] {
+        if !errors(ticket, vip).contains("has_many") {
+            silent.push(what);
+        }
+    }
+    assert!(silent.is_empty(), "{silent:?}");
+}

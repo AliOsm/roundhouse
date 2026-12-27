@@ -659,6 +659,7 @@ fn ingest_registered_model(
 
     let class_loc = class.location();
     Ok(Some(Model {
+        dependent_guards: Default::default(),
         name: owner,
         parent,
         parent_span,
