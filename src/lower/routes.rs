@@ -515,8 +515,11 @@ pub fn flatten_routes_asking_guards_with(
     include_rack_endpoints: bool,
 ) -> Vec<(FlatRoute, Vec<usize>)> {
     let mut rack_sources: Vec<String> = Vec::new();
-    flatten_route_entries(&app.routes.entries)
-        .into_iter()
+    let routes = flatten_route_entries(&app.routes.entries);
+    let mut guards = crate::lower::route_guards::Guards::among(&app.routes.entries, &routes);
+    routes
+        .iter()
+        .cloned()
         .filter_map(|mut r| {
             let refused_for_guards = r.refused.as_ref().is_some_and(|(param, _)| param == GUARD_REFUSAL);
             let refused_for_rack_lambda = include_rack_endpoints
@@ -526,7 +529,7 @@ pub fn flatten_routes_asking_guards_with(
                 return None;
             }
             let indices: Option<Vec<usize>> =
-                r.guards.iter().map(|g| crate::lower::route_guards::guard_index(&app.routes.entries, g)).collect();
+                r.guards.iter().map(|g| guards.index(g)).collect();
             let indices = indices?;
             if refused_for_rack_lambda {
                 let src = r.rack_endpoint_source.clone().unwrap();

@@ -2452,7 +2452,7 @@ pub(crate) fn ruby_str_literal(value: &str) -> String {
 
 /// `value` in Rust's `{:?}` quotes, with a NUL before `0`-`7` written
 /// `\000`: Ruby reads `\0` with up to two more octal digits as one escape.
-pub(crate) fn ruby_quoted(value: &str) -> String {
+fn ruby_quoted(value: &str) -> String {
     let debug = format!("{value:?}");
     let mut out = String::with_capacity(debug.len());
     let mut escape = false;

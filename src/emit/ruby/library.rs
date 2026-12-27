@@ -6198,6 +6198,7 @@ pub(crate) fn apply_has_one_builders(lcs: &mut Vec<LibraryClass>, app: &App) {
     }
 
     let mut generated: Vec<LibraryClass> = Vec::new();
+    let builders = &NamedBuilders::of(&app.sources);
     for lc in lcs.iter_mut() {
         let Some(model) = app.models.iter().find(|m| m.name == lc.name) else { continue };
         let mut assocs: Vec<(Symbol, ClassId, Symbol, Symbol, Option<Symbol>, Option<Symbol>, crate::dialect::Dependent, Span)> = Vec::new();
@@ -6237,7 +6238,7 @@ pub(crate) fn apply_has_one_builders(lcs: &mut Vec<LibraryClass>, app: &App) {
                 span,
             ));
         }
-        let belongs = belongs_to_builders(model, app);
+        let belongs = belongs_to_builders(model, builders);
         if assocs.is_empty() && belongs.is_empty() {
             continue;
         }
@@ -6416,7 +6417,7 @@ fn unstage_nested(model: &crate::dialect::Model, n: &str) -> String {
 
 /// A belongs_to's `build_<name>`, `create_<name>`, `create_<name>!`, `reload_<name>` and `reset_<name>`, as modules of
 /// source. The writer holds an unsaved record and the owner's save saves it (`apply_belongs_to_autosave`).
-fn belongs_to_builders(model: &crate::dialect::Model, app: &App) -> Vec<(String, Span)> {
+fn belongs_to_builders(model: &crate::dialect::Model, builders: &NamedBuilders<'_>) -> Vec<(String, Span)> {
     use crate::dialect::Association;
     let owner = model.name.0.as_str();
     let mut out: Vec<(Symbol, String, Span)> = Vec::new();
@@ -6425,7 +6426,7 @@ fn belongs_to_builders(model: &crate::dialect::Model, app: &App) -> Vec<(String,
         let Association::BelongsTo { name, target, polymorphic: false, scope: None, .. } = assoc else { continue };
         let n = name.as_str();
         // Not through an app's own writer: Rails' builders go to the association itself.
-        if !names_a_builder(&app.sources, n)
+        if !builders.name(n)
             || crate::lower::model_to_library::associations::model_defines_instance_method(model, &Symbol::from(format!("{n}=")))
         {
             continue;
@@ -6479,22 +6480,38 @@ fn belongs_to_builders(model: &crate::dialect::Model, app: &App) -> Vec<(String,
     out.into_iter().map(|(_, src, span)| (src, span)).collect()
 }
 
-/// Whether the app's source names one of `<name>`'s builders. The text, not the calls: a callback names it by a Symbol,
+/// The associations whose builders the app's source names. The text, not the calls: a callback names one by a Symbol,
 /// and `send("build_#{kind}")` names any.
-fn names_a_builder(sources: &[crate::span::SourceFile], name: &str) -> bool {
-    let word = |c: char| c.is_alphanumeric() || c == '_';
-    ["build_", "create_", "reload_", "reset_"].iter().any(|prefix| {
-        let built = format!("{prefix}{name}");
-        // `"build_#{kind}"`, `"build_" + kind`, `"build_%s"`.
-        let made = ["#{", "\"", "'", "%s"].map(|rest| format!("{prefix}{rest}"));
-        sources.iter().any(|source| {
-            // Not the end of a longer word (chatwoot's `"snapshot_build_#{result}"`).
-            made.iter().any(|name| source.text.match_indices(name).any(|(at, _)| !source.text[..at].ends_with(word)))
-                || source.text.match_indices(&built).any(|(at, _)| {
-                    !source.text[at + built.len()..].starts_with(word) && !source.text[..at].ends_with(word)
-                })
-        })
-    })
+struct NamedBuilders<'a> {
+    any: bool,
+    names: crate::det::HashSet<&'a str>,
+}
+
+impl<'a> NamedBuilders<'a> {
+    // Not a search of the source per association: a large app has hundreds, and tens of megabytes with its gems.
+    fn of(sources: &'a [crate::span::SourceFile]) -> Self {
+        let word = |c: char| c.is_alphanumeric() || c == '_';
+        let mut out = Self { any: false, names: Default::default() };
+        for text in sources.iter().map(|s| s.text.as_str()) {
+            for prefix in ["build_", "create_", "reload_", "reset_"] {
+                for (at, _) in text.match_indices(prefix) {
+                    // Not the end of a longer word (chatwoot's `"snapshot_build_#{result}"`).
+                    if text[..at].ends_with(word) {
+                        continue;
+                    }
+                    let rest = &text[at + prefix.len()..];
+                    // `"build_#{kind}"`, `"build_" + kind`, `"build_%s"`.
+                    out.any |= ["#{", "\"", "'", "%s"].iter().any(|made| rest.starts_with(made));
+                    out.names.insert(&rest[..rest.find(|c| !word(c)).unwrap_or(rest.len())]);
+                }
+            }
+        }
+        out
+    }
+
+    fn name(&self, association: &str) -> bool {
+        self.any || self.names.contains(association)
+    }
 }
 
 pub(crate) fn apply_belongs_to_autosave(lcs: &mut [LibraryClass], app: &App) {
@@ -16854,8 +16871,10 @@ fn emit_library_class_decl_inner(
                 let mut groups: Vec<(u32, Vec<&str>)> = Vec::new();
                 for (i, include) in factory.includes.iter().enumerate() {
                     let start = factory.include_spans.get(i).map_or(0, |span| span.start);
+                    // Not by the span alone: `concern_order` splits one statement, its span kept
+                    let same = i > 0 && factory.include_statements.get(i) == factory.include_statements.get(i - 1);
                     match groups.last_mut() {
-                        Some((at, names)) if *at == start && factory.include_spans.len() == factory.includes.len() => names.push(include.0.as_str()),
+                        Some((at, names)) if same && *at == start && factory.include_spans.len() == factory.includes.len() => names.push(include.0.as_str()),
                         _ => groups.push((start, vec![include.0.as_str()])),
                     }
                 }
@@ -20579,7 +20598,7 @@ fn apply_string_keyed_attrs_lowering(lcs: &mut [LibraryClass], app: &App) {
 /// human_attribute_name` folds a literal attribute; the runtime's ActiveRecord::Base answer humanizes, which is
 /// Rails' too where the locale names no attribute, so only a model whose locale names one gets its own.
 fn apply_dynamic_human_attribute_name(lcs: &mut [LibraryClass], app: &App) {
-    let quoted = super::expr::ruby_quoted;
+    let quoted = super::expr::ruby_str_literal;
     let index = crate::analyze::SourceMethodIndex::new(app);
     for model in &app.models {
         let locales = model.i18n.attribute_names_by_locale(&app.i18n);

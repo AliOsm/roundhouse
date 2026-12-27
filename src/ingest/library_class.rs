@@ -5597,6 +5597,10 @@ fn walk_decl_body_hosted<'pr>(
                                 *body = Expr::new(body.span, ExprNode::Lit { value: Literal::Nil });
                             }
                         }
+                        // `self.included do` is the same call, and its readers match the bare one
+                        if let ExprNode::Send { recv, .. } = &mut *e.node {
+                            *recv = None;
+                        }
                         out.unknown_calls.push(e);
                     }
                     continue;
@@ -6377,7 +6381,7 @@ fn included_block<'pr>(body: &ruby_prism::Node<'pr>) -> Option<ruby_prism::Block
         None => body.as_statements_node()?.body().iter().collect::<Vec<_>>(),
     };
     statements.iter().find_map(|stmt| {
-        let call = stmt.as_call_node().filter(|c| c.receiver().is_none() && constant_id_str(&c.name()) == "included")?;
+        let call = stmt.as_call_node().filter(|c| super::util::on_self(c) && constant_id_str(&c.name()) == "included")?;
         call.block()?.as_block_node()
     })
 }
@@ -6507,7 +6511,7 @@ fn string_writes_included_hook(source: &str) -> bool {
         let Some(program) = root.as_program_node() else { return false };
         program.statements().body().iter().any(|stmt| {
             stmt.as_call_node().is_some_and(|call| {
-                call.receiver().is_none() && constant_id_str(&call.name()) == "included" && call.block().is_some_and(|b| b.as_block_node().is_some())
+                super::util::on_self(&call) && constant_id_str(&call.name()) == "included" && call.block().is_some_and(|b| b.as_block_node().is_some())
             })
         })
     })
@@ -6516,7 +6520,7 @@ fn string_writes_included_hook(source: &str) -> bool {
 
 /// Whether a module body extends ActiveSupport::Concern and runs a `class_eval` loop `unroll_class_eval_loops`
 /// evaluates: the loop's string runs in the concern, and an `included do` it writes is the concern's hook (#2278),
-/// so the module is kept although it writes no `def` of its own.
+/// so the module is kept although it writes no `def` of its own. A plain module is where the string includes a module.
 pub(super) fn concern_body_evaluates_class_eval_loop(statements: &[ruby_prism::Node<'_>]) -> bool {
     let extends_concern = statements.iter().any(|stmt| {
         stmt.as_call_node().is_some_and(|call| {
@@ -6528,7 +6532,13 @@ pub(super) fn concern_body_evaluates_class_eval_loop(statements: &[ruby_prism::N
         })
     });
     let lists = class_attribute_lists(statements);
-    extends_concern && statements.iter().any(|stmt| class_eval_loop_sources(stmt, &lists).is_some())
+    let includes = |source: &String| {
+        let parsed = super::prism::parse_silent(source.as_bytes());
+        parsed.node().as_program_node().is_some_and(|p| {
+            p.statements().body().iter().any(|s| s.as_call_node().is_some_and(|c| super::util::on_self(&c) && constant_id_str(&c.name()) == "include"))
+        })
+    };
+    statements.iter().any(|stmt| class_eval_loop_sources(stmt, &lists).is_some_and(|sources| extends_concern || super::prism::scope(|| sources.iter().any(includes)).0))
 }
 
 /// Rails 8's `FormBuilder.field_helpers`, also the list without a lockfile; Rails 7 spells two of them
@@ -8176,6 +8186,15 @@ pub(super) fn superclass_enclosing(nesting: &[String], class: &ruby_prism::Class
     }
 }
 
+/// Whether a module of the file writes a `prepended do`, which a class that prepends it runs (#2278).
+fn writes_prepended_block(root: &ruby_prism::Node<'_>) -> bool {
+    super::util::find_all_module_declarations_with_scope(root).iter().filter_map(|(_, module)| module.body()).any(|body| {
+        flatten_statements(body).iter().any(|stmt| {
+            stmt.as_call_node().is_some_and(|call| super::util::on_self(&call) && constant_id_str(&call.name()) == "prepended" && call.block().is_some())
+        })
+    })
+}
+
 /// What a file's primary class is, wherever the file lives: a model on the
 /// model path, or a library class. `None` is a file with no class to ask
 /// (a bare constant), which only `app/models` itself says is a model's.
@@ -8195,7 +8214,7 @@ pub fn classify_class_file(source: &[u8], bases: &ModelBases) -> Option<ClassKin
         // already descends modules, so a model nested in a namespace
         // module — `module Admin; class User < ApplicationRecord` — is
         // still found above and classified Model.)
-        if !find_all_modules_with_scope(&root).is_empty() || has_marker_concern(&root) {
+        if !find_all_modules_with_scope(&root).is_empty() || has_marker_concern(&root) || writes_prepended_block(&root) {
             return Some(ClassKind::LibraryClass);
         }
         // `Breadcrumb = Data.define(:name, :path)`: the file declares a
@@ -8518,7 +8537,7 @@ pub fn ingest_concern_class_method_spans(
                         _ => {}
                     }
                 }
-                if call.receiver().is_none()
+                if super::util::on_self(&call)
                     && constant_id_str(&call.name()) == "class_methods"
                 {
                     if let Some(block) = call.block().and_then(|b| b.as_block_node()) {
@@ -8527,7 +8546,7 @@ pub fn ingest_concern_class_method_spans(
                 }
                 // `included do class << self … end; def self.x … end end`:
                 // the includer's singleton, hoisted by the decl walk.
-                if call.receiver().is_none()
+                if super::util::on_self(&call)
                     && call.arguments().is_none()
                     && constant_id_str(&call.name()) == "included"
                     && let Some(body) = call.block().and_then(|b| b.as_block_node()).and_then(|b| b.body())
@@ -8754,7 +8773,7 @@ pub fn ingest_concern_filters(source: &[u8], file: &str) -> ConcernFilterScan {
                 continue;
             }
             let Some(call) = stmt.as_call_node() else { continue };
-            if call.receiver().is_some() || constant_id_str(&call.name()) != "included" {
+            if !super::util::on_self(&call) || constant_id_str(&call.name()) != "included" {
                 continue;
             }
             let Some(block) = call.block().and_then(|b| b.as_block_node()) else { continue };
@@ -9751,7 +9770,7 @@ pub(in crate::ingest) fn ingest_concern_included_redefs(source: &[u8], file: &st
         let Some(body) = module.body() else { continue };
         for stmt in flatten_statements(body) {
             let Some(call) = stmt.as_call_node() else { continue };
-            if call.receiver().is_some() || constant_id_str(&call.name()) != "included" {
+            if !super::util::on_self(&call) || constant_id_str(&call.name()) != "included" {
                 continue;
             }
             let Some(block_body) = call.block().and_then(|b| b.as_block_node()).and_then(|b| b.body()) else {
@@ -9844,7 +9863,7 @@ pub(in crate::ingest) fn ingest_concern_model_items_with_constants(
     let mut hook_aliases_out: Vec<(ClassId, Vec<Expr>)> = Vec::new();
     let mut hook_definers_out: Vec<(ClassId, Vec<(Option<Symbol>, Span)>)> = Vec::new();
     let mut dropped_out: Vec<(ClassId, Vec<Span>)> = Vec::new();
-    for (scope, module) in find_all_modules_with_scope(&root) {
+    for (scope, module) in super::util::find_all_module_declarations_with_scope(&root) {
         let Some(name_path) = module_name_path(&module) else { continue };
         let mut full_path: Vec<String> = scope.clone();
         full_path.extend(name_path);
@@ -9888,6 +9907,7 @@ pub(in crate::ingest) fn ingest_concern_model_items_with_constants(
         // includer, in declaration order.
         let mut class_attr_defaults: IndexMap<Symbol, Expr> = IndexMap::new();
         let mut prepended_items: Vec<ModelBodyItem> = Vec::new();
+        let mut writes_prepended = false;
         let mut hook_aliases: Vec<Expr> = Vec::new();
         let mut hook_definers: Vec<(Option<Symbol>, Span)> = Vec::new();
         // The `included do` statements no includer model is given.
@@ -9918,7 +9938,7 @@ pub(in crate::ingest) fn ingest_concern_model_items_with_constants(
                     }
                 });
             }
-            if call.receiver().is_some() {
+            if !super::util::on_self(&call) {
                 continue;
             }
             // `prepended do` is the same `class_eval` on a class that
@@ -9929,6 +9949,7 @@ pub(in crate::ingest) fn ingest_concern_model_items_with_constants(
                 "prepended" if is_concern => true,
                 _ => continue,
             };
+            writes_prepended |= prepended;
             let items: &mut Vec<ModelBodyItem> = if prepended { &mut prepended_items } else { &mut items };
             let Some(block) = call.block().and_then(|b| b.as_block_node()) else { continue };
             let Some(block_body) = block.body() else { continue };
@@ -10298,7 +10319,8 @@ pub(in crate::ingest) fn ingest_concern_model_items_with_constants(
         if !class_attr_defaults.is_empty() {
             class_attr_out.push((id.clone(), class_attr_defaults));
         }
-        if !prepended_items.is_empty() {
+        // Kept with no items too: a class that is no model reports the block
+        if writes_prepended {
             prepended_out.push((id.clone(), prepended_items));
         }
         if !hook_aliases.is_empty() {

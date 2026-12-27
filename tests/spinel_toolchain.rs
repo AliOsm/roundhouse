@@ -1979,6 +1979,10 @@ mod framework_named_actions;
 mod gem_binding_app;
 #[path = "spinel_toolchain/gem_binding.rs"]
 mod gem_binding;
+#[path = "support/cookie_options_app.rs"]
+mod cookie_options_app;
+#[path = "spinel_toolchain/cookie_options.rs"]
+mod cookie_options;
 
 #[path = "support/unsafe_redirect_error_app.rs"]
 mod unsafe_redirect_error_app;
@@ -1988,6 +1992,10 @@ mod unsafe_redirect_error;
 mod flash_types_app;
 #[path = "spinel_toolchain/flash_types.rs"]
 mod flash_types;
+#[path = "support/permitted_lists_app.rs"]
+mod permitted_lists_app;
+#[path = "spinel_toolchain/permitted_lists.rs"]
+mod permitted_lists;
 #[path = "support/permit_constants_app.rs"]
 mod permit_constants_app;
 #[path = "spinel_toolchain/permit_constants.rs"]
