@@ -92,7 +92,11 @@ pub fn lower_fixtures(app: &App) -> LoweredFixtureSet {
     LoweredFixtureSet { fixtures }
 }
 
-fn lower_fixture(fixture: &Fixture, app: &App) -> LoweredFixture {
+/// Resolve a fixture's backing model, falling back to a unique non-abstract
+/// model declaring `table_name = <fixture.name>` when no explicit `model_class`
+/// is set (e.g. `test/fixtures/profiles.yml` for `Admin::Profile` with
+/// `self.table_name = "profiles"`).
+fn resolve_fixture_model<'a>(fixture: &Fixture, app: &'a App) -> (ClassId, Option<&'a Model>) {
     // From the PATH, not the flattened name: a fixture in a
     // subdirectory is namespaced (`push/subscriptions` ->
     // `Push::Subscription`), and `singularize_camelize` over the
@@ -100,10 +104,22 @@ fn lower_fixture(fixture: &Fixture, app: &App) -> LoweredFixture {
     // no model registers, so `model` below comes back `None` and every
     // field is dropped as "not a known column".
     let class = fixture.class_id();
-    let model = app
-        .models
-        .iter()
-        .find(|m| m.name == class);
+    if let Some(model) = app.models.iter().find(|m| m.name == class) {
+        return (model.name.clone(), Some(model));
+    }
+    if fixture.model_class.is_none() {
+        let mut matches = app.models.iter().filter(|m| {
+            !super::model_to_library::markers::is_abstract_class(m) && m.table.0 == fixture.name
+        });
+        if let (Some(model), None) = (matches.next(), matches.next()) {
+            return (model.name.clone(), Some(model));
+        }
+    }
+    (class, None)
+}
+
+fn lower_fixture(fixture: &Fixture, app: &App) -> LoweredFixture {
+    let (class, model) = resolve_fixture_model(fixture, app);
 
     let records = fixture
         .records
@@ -314,7 +330,12 @@ fn resolve_field_inner(
 fn fixture_name_for_target(target_class: &str, app: &App) -> Symbol {
     let normalized = target_class.trim_start_matches("::");
     let fallback = crate::naming::pluralize_snake(normalized);
-    if app.fixtures.iter().any(|f| f.name.as_str() == fallback) {
+    if app.fixtures.iter().any(|f| {
+        f.name.as_str() == fallback
+            && f.model_class
+                .as_ref()
+                .is_none_or(|mc| mc.as_str().trim_start_matches("::") == normalized)
+    }) {
         return Symbol::from(fallback.as_str());
     }
     if let Some(f) = app.fixtures.iter().find(|f| {
@@ -331,14 +352,10 @@ fn fixture_name_for_target(target_class: &str, app: &App) -> Symbol {
     {
         return f.name.clone();
     }
-    if let Some(target_model) = app
-        .models
+    if let Some(f) = app
+        .fixtures
         .iter()
-        .find(|m| m.name.0.as_str().trim_start_matches("::") == normalized)
-        && let Some(f) = app
-            .fixtures
-            .iter()
-            .find(|f| f.name.as_str() == target_model.table.0.as_str())
+        .find(|f| resolve_fixture_model(f, app).0.0.as_str().trim_start_matches("::") == normalized)
     {
         return f.name.clone();
     }
@@ -588,7 +605,30 @@ mod tests {
             }
         );
 
-        // Also verify table-name fallback when the target fixture has no explicit `_fixture: model_class:`.
+        // Go fixture emission must order loaders by FK dependencies so `profiles`
+        // loads before `notes` (even though `notes.yml` precedes `profiles.yml` alphabetically).
+        let go_file = crate::emit::go::fixture::emit_go_fixtures(&app);
+        let profiles_pos = go_file.content.find("ProfilesLoadAll()").expect("ProfilesLoadAll");
+        let notes_pos = go_file.content.find("NotesLoadAll()").expect("NotesLoadAll");
+        let rules_pos = go_file.content.find("RulesLoadAll()").expect("RulesLoadAll");
+        assert!(profiles_pos < notes_pos, "profiles must load before notes in Go setupTest");
+        assert!(profiles_pos < rules_pos, "profiles must load before rules in Go setupTest");
+
+        // Verify a conflicting conventional fixture (`admin_profiles.yml` declaring another
+        // `model_class`) does not shadow `profiles.yml` for `Admin::Profile`.
+        let mut app_with_conflict = app.clone();
+        let mut conflicting = app.fixtures[0].clone();
+        conflicting.name = Symbol::from("admin_profiles");
+        conflicting.path = Symbol::from("admin_profiles");
+        conflicting.model_class = Some(Symbol::from("Legacy::Profile"));
+        app_with_conflict.fixtures.push(conflicting);
+        assert_eq!(
+            fixture_name_for_target("Admin::Profile", &app_with_conflict),
+            Symbol::from("profiles")
+        );
+
+        // Also verify table-name inference when `profiles.yml` omits `_fixture: model_class:`:
+        // both target selection and `lower_fixtures` must resolve `Admin::Profile` and its fields.
         let mut app_without_model_class = app;
         if let Some(pf) = app_without_model_class
             .fixtures
@@ -600,6 +640,17 @@ mod tests {
         assert_eq!(
             fixture_name_for_target("Admin::Profile", &app_without_model_class),
             Symbol::from("profiles")
+        );
+        let lowered_without_mc = lower_fixtures(&app_without_model_class);
+        let profiles = lowered_without_mc
+            .fixtures
+            .iter()
+            .find(|f| f.name.as_str() == "profiles")
+            .expect("profiles fixture");
+        assert_eq!(profiles.class, ClassId(Symbol::from("Admin::Profile")));
+        assert!(
+            profiles.records[0].fields.iter().any(|f| f.column.as_str() == "name"),
+            "profiles fixture fields should lower against inferred Admin::Profile model"
         );
     }
 }

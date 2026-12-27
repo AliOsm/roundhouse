@@ -18,7 +18,7 @@ mod controller_test;
 mod entry;
 mod core_calls;
 mod expr;
-mod fixture;
+pub(crate) mod fixture;
 mod imports;
 mod library;
 pub mod lower;

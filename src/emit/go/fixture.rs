@@ -27,12 +27,12 @@ pub(crate) fn emit_go_fixtures(app: &App) -> EmittedFile {
         "// setupTest opens a fresh :memory: SQLite DB, runs the schema DDL,"
     )
     .unwrap();
-    writeln!(s, "// and reloads every fixture in declaration order. Each generated").unwrap();
+    writeln!(s, "// and reloads every fixture in FK dependency order. Each generated").unwrap();
     writeln!(s, "// test calls this at the top of its body.").unwrap();
     writeln!(s, "func setupTest() {{").unwrap();
     writeln!(s, "\tSetupTestDB(CreateTables)").unwrap();
     writeln!(s, "\tFixtureIDs = map[[2]string]int64{{}}").unwrap();
-    for f in &lowered.fixtures {
+    for f in crate::lower::fixture_to_library::load_order(&lowered) {
         let mod_ns = crate::naming::camelize(f.name.as_str());
         writeln!(s, "\t{mod_ns}LoadAll()").unwrap();
     }
