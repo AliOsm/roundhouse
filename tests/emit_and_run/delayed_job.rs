@@ -20,6 +20,7 @@ fn the_gem_answers_the_expected_lines() {
 fn errors_of(call: &str) -> Vec<String> {
     app()
         .write("app/mailers/document_mailer.rb", "class DocumentMailer < ActionMailer::Base\n  def ready(name) = mail(to: \"a@example.com\", subject: name)\nend\n")
+        .write("app/views/document_mailer/ready.text.erb", "ready\n")
         .write("app/models/caller.rb", &format!("class Caller\n  def self.call(record) = {call}\n  def self.run = call(Document.create!(name: \"a\"))\nend\n"))
         .emit(BuildTarget::Ruby)
         .1
@@ -28,17 +29,18 @@ fn errors_of(call: &str) -> Vec<String> {
 #[test]
 fn a_form_that_is_not_carried_is_reported() {
     assert!(errors_of("record.delay.scrape").is_empty(), "{:#?}", errors_of("record.delay.scrape"));
-    for call in [
-        "record.delay.missing_message",
-        "DocumentMailer.delay.ready(\"a\")",
-        "record.delay(attempts: 3).scrape",
-        "record.delay.tag(\"a\", 1, deep: 2)",
-        "record.delay.join(*[record, []])",
-        "record.delay.tag(\"a\", Time.now, { deep: 1 })",
-        "record.delay.join(record, [Date.new(2025, 1, 2)])",
-        "RunLog.new.delay.to_s",
+    for (call, why) in [
+        ("record.delay.missing_message", "missing_message"),
+        ("DocumentMailer.delay.ready(\"a\")", "delay"),
+        ("record.delay(attempts: 3).scrape", "delay"),
+        ("record.delay.tag(\"a\", 1, deep: 2)", "delay"),
+        ("record.delay.join(*[record, []])", "delay"),
+        ("record.delay.tag(\"a\", Time.now, { deep: 1 })", "`delay` given Time is not modeled"),
+        ("record.delay.join(record, [Date.new(2025, 1, 2)])", "`delay` given Array[Date] is not modeled"),
+        ("RunLog.new.delay.to_s", "`delay` on RunLog is not modeled"),
     ] {
-        assert!(!errors_of(call).is_empty(), "{call} is clean");
+        let errors = errors_of(call);
+        assert!(errors.iter().any(|e| e.contains(why)), "{call}: {errors:#?}");
     }
 }
 
