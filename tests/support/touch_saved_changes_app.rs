@@ -49,7 +49,8 @@ pub fn app() -> Overlay {
     shop.updated_at = Time.utc(2021, 1, 1)
     shop.touch
     old, first = shop.saved_change_to_updated_at
-    lines = [old.year, first.year > 2021, shop.touches]
+    # By the text: a datetime in the changes is its stored text on Spinel.
+    lines = [old.to_s[0, 4], first.to_s[0, 4] > "2021", shop.touches]
     shop.touch(:visited_at)
     lines << (shop.saved_change_to_updated_at.first == first)
     shop.update!(name: "b")
@@ -79,7 +80,7 @@ want = [
   [true, false, ["updated_at", "visited_at"], false, false, true],
   ["updated_at"],
   ["name", "updated_at"],
-  2020, true, 1, true, "b", 2, 3, []
+  "2020", true, 1, true, "b", 2, 3, []
 ]
 raise got.inspect unless got == want
 puts "touch passed"
