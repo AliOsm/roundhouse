@@ -4930,7 +4930,9 @@ fn lower_action_body(
     // everywhere, so a body with no terminal anywhere keeps the bare tail
     // it has always emitted.
     let default_render_sym = Symbol::from("default_render");
+    // Nor is `super` one: the parent's action may have rendered (`def create; super; end` over an engine's controller).
     let responds_via_helper = can_respond_via_helper
+        || calls_super(body)
         || body_calls_method(body, &default_render_sym)
         || privs
             .iter()
