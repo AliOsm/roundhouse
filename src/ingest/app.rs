@@ -8077,20 +8077,49 @@ impl ModuleOrder {
         }
     }
 
+    /// Whether a concern leaves one it names to its includer.
+    pub(crate) fn defers(&self) -> bool {
+        self.concerns.iter().any(|module| !self.ancestry().expanded(module).dependencies.is_empty())
+    }
+
+    /// The same statements where no concern defers one: Ruby's own `include`.
+    pub(crate) fn undeferred(&self) -> Self {
+        Self { statements: self.statements.clone(), ..Self::default() }
+    }
+
+    /// Adds `module` to `out` behind the concerns it leaves to its includer, theirs first.
+    pub(crate) fn with_dependencies(&self, module: &crate::ident::ClassId, out: &mut Vec<crate::ident::ClassId>) {
+        fn visit(ancestry: &Ancestry<'_>, module: &crate::ident::ClassId, out: &mut Vec<crate::ident::ClassId>) {
+            if out.contains(module) {
+                return;
+            }
+            ancestry.guarded(Walk::Include, module, || {
+                for dependency in &ancestry.expanded(module).dependencies {
+                    visit(ancestry, dependency, out);
+                }
+                out.push(module.clone());
+            });
+        }
+        visit(&self.ancestry(), module, out);
+    }
+
+    fn ancestry(&self) -> Ancestry<'_> {
+        Ancestry {
+            statements: &self.statements,
+            concerns: &self.concerns,
+            before_concern: &self.before_concern,
+            expanded: Default::default(),
+            walking: Default::default(),
+        }
+    }
+
     /// See [`Ancestry::of_statements`].
     pub(crate) fn chain(
         &self,
         statements: &[Vec<crate::ident::ClassId>],
         inherited: &crate::det::HashSet<crate::ident::ClassId>,
     ) -> Vec<crate::ident::ClassId> {
-        let ancestry = Ancestry {
-            statements: &self.statements,
-            concerns: &self.concerns,
-            before_concern: &self.before_concern,
-            expanded: Default::default(),
-            walking: Default::default(),
-        };
-        ancestry.of_statements(statements, inherited)
+        self.ancestry().of_statements(statements, inherited)
     }
 }
 

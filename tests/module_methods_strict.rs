@@ -55,3 +55,12 @@ fn the_ruby_target_runs_the_same_model_through_its_include() {
     assert!(model.contains("include Labelled") && !model.contains("def label"), "{model}");
     module_methods_app::ruby_app().run_test("test/models/article_test.rb").assert_passes();
 }
+
+/// `include OrderB; include OrderAb` in a plain class: `OrderAb` leaves `OrderA` and `OrderB` to it (#2278).
+#[test]
+fn the_ruby_target_includes_a_concerns_own_concerns_as_rails_does() {
+    module_methods_app::ruby_app()
+        .write("app/models/plain_order.rb", "class PlainOrder\n  include OrderB\n  include OrderAb\nend\n")
+        .run_ruby("shown = [PlainOrder.new.both, PlainOrder.ancestors.take(4).map(&:name)].inspect\nraise shown unless shown == '[\"a\", [\"PlainOrder\", \"OrderAb\", \"OrderA\", \"OrderB\"]]'\n")
+        .assert_passes();
+}
