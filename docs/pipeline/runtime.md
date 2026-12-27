@@ -434,7 +434,8 @@ is read in UTC. Only an app with such a column gets the file.
   SQLite a condition written as SQL text compares differently.
 - Spinel's `ActiveSupport.clock_parts` reads `H:MM[:SS[.f]]`, an hour alone, `am`/`pm`, a day in front and `Z`, `UTC`,
   `GMT` or an offset behind. Another text with a digit in it raises `ArgumentError`, where Rails asks `Date._parse`.
-- The other targets keep a datetime's codec.
+- The other targets keep a datetime's codec. `clock_columns::refusals` reports each write or condition whose value is not
+  already on 2000-01-01, and each read where the app's zone is not UTC.
 
 ### `id` is `0` before save on the strict targets, not `nil` (`""` for a string key)
 

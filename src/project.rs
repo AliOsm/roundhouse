@@ -5117,6 +5117,9 @@ fn target_files_inner(
     report_unrun_after_initialize(app, target);
     reject_model_name_collisions(app, target)?;
     report_datetime_local_reads(app, target);
+    for d in crate::lower::clock_columns::refusals(app, target.as_str()) {
+        emit::diagnostics::push(d);
+    }
     report_counted_words(app, target);
     report_own_field_error_proc(app, target);
     report_roda_form_fields(app, target);
