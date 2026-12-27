@@ -5412,7 +5412,7 @@ pub(crate) fn apply_belongs_to_memoization(lcs: &mut [LibraryClass], app: &App) 
             // lowering ran (an app with `includes`); without it the reader
             // re-queried after a writer, a has_one's inverse or a preload
             // had installed the target. A model's own reader is its own.
-            if !model.methods().any(|m| m.name == name && m.receiver == MethodReceiver::Instance) {
+            if stored_reader(lc, &name) != name || !model.methods().any(|m| m.name == name && m.receiver == MethodReceiver::Instance) {
                 ensure_cache_guard(lc, &name);
             }
             memoize_reader(lc, &name, true);
@@ -5437,7 +5437,7 @@ pub(crate) fn apply_belongs_to_memoization(lcs: &mut [LibraryClass], app: &App) 
             })
             .collect();
         for name in has_one_names {
-            if !model.methods().any(|m| m.name == name && m.receiver == MethodReceiver::Instance) {
+            if stored_reader(lc, &name) != name || !model.methods().any(|m| m.name == name && m.receiver == MethodReceiver::Instance) {
                 ensure_cache_guard(lc, &name);
                 memoize_reader(lc, &name, false);
             }
@@ -5470,14 +5470,22 @@ fn reset_on_reload(lc: &mut LibraryClass, name: &Symbol) {
     m.body = Expr::new(span, ExprNode::Seq { exprs: vec![reset, old] });
 }
 
+/// The method that reads association `name` from the database: the generated reader, under the name it is kept by where
+/// the model writes one of its own (`ingest::column_accessors`).
+fn stored_reader(lc: &LibraryClass, name: &Symbol) -> Symbol {
+    let kept = Symbol::from(format!("_read_{}_raw", name.as_str()));
+    if lc.methods.iter().any(|m| m.name == kept && m.receiver == MethodReceiver::Instance) { kept } else { name.clone() }
+}
+
 /// `body` -> `Seq[return @cache if @loaded, body]`, unless it opens
 /// with that guard already.
 fn ensure_cache_guard(lc: &mut LibraryClass, name: &Symbol) {
+    let reader = stored_reader(lc, name);
     let loaded = Symbol::from(format!("{}_loaded", name.as_str()));
     let Some(m) = lc
         .methods
         .iter_mut()
-        .find(|m| &m.name == name && m.receiver == MethodReceiver::Instance)
+        .find(|m| m.name == reader && m.receiver == MethodReceiver::Instance)
     else {
         return;
     };
@@ -5499,12 +5507,13 @@ fn ensure_cache_guard(lc: &mut LibraryClass, name: &Symbol) {
 /// (a `Db.prepare` for most, a preloaded read for others) and this pass
 /// does not need to know which.
 fn memoize_reader(lc: &mut LibraryClass, name: &Symbol, cache_nil: bool) {
+    let reader = stored_reader(lc, name);
     let cache = Symbol::from(format!("{}_cache", name.as_str()));
     let loaded = Symbol::from(format!("{}_loaded", name.as_str()));
     let Some(m) = lc
         .methods
         .iter_mut()
-        .find(|m| &m.name == name && m.receiver == MethodReceiver::Instance)
+        .find(|m| m.name == reader && m.receiver == MethodReceiver::Instance)
     else {
         return;
     };
@@ -6235,6 +6244,7 @@ pub(crate) fn apply_has_one_builders(lcs: &mut Vec<LibraryClass>, app: &App) {
                 None => String::new(),
             };
             let unstage = unstage_nested(model, n);
+            let read = kept_reader(model, &name);
             let mut src = String::new();
             // Not the model class itself: as Rails' GeneratedAssociationMethods, a module the model includes first, so
             // the model's own def and its concerns override a builder and reach it through `super`.
@@ -6242,7 +6252,7 @@ pub(crate) fn apply_has_one_builders(lcs: &mut Vec<LibraryClass>, app: &App) {
             let _ = write!(
                 src,
                 "  def __replace_{n}(record)\n\
-                 \x20   old = @{n}_loaded ? @{n}_cache : self.{n}\n\
+                 \x20   old = @{n}_loaded ? @{n}_cache : self.{read}\n\
                  \x20   if !old.nil? && old.persisted? && !old.destroyed? && (record.new_record? || old.id != record.id)\n\
                  {remove_old}\
                  \x20   end\n\
@@ -6296,7 +6306,7 @@ pub(crate) fn apply_has_one_builders(lcs: &mut Vec<LibraryClass>, app: &App) {
                  {unstage}\
                  \x20   @{n}_loaded = false\n\
                  \x20   @{n}_cache = nil\n\
-                 \x20   {n}\n\
+                 \x20   {read}\n\
                  \x20 end\n\n\
                  \x20 def reset_{n}\n\
                  {unstage}\
@@ -6342,6 +6352,15 @@ pub(crate) fn apply_has_one_builders(lcs: &mut Vec<LibraryClass>, app: &App) {
     lcs.extend(generated);
 }
 
+/// The reader a builder of association `name` calls: the generated one, whether or not the model writes its own.
+fn kept_reader(model: &crate::dialect::Model, name: &Symbol) -> String {
+    let own = crate::ingest::column_accessors::overridable_readers(model).contains(name)
+        && model.methods().any(|m| {
+            m.name == *name && m.receiver == MethodReceiver::Instance && m.params.is_empty() && !m.name_span.is_synthetic()
+        });
+    if own { format!("_read_{}_raw", name.as_str()) } else { name.as_str().to_string() }
+}
+
 /// What `<name>_attributes=` staged for the owner's save, dropped with the target a reset or reload leaves behind.
 fn unstage_nested(model: &crate::dialect::Model, n: &str) -> String {
     if !model.methods().any(|m| m.name.as_str() == format!("__nested_{n}_save")) {
@@ -6368,6 +6387,7 @@ fn belongs_to_builders(model: &crate::dialect::Model, app: &App) -> Vec<(String,
         }
         let target = target.0.as_str().trim_start_matches("::");
         let unstage = unstage_nested(model, n);
+        let read = kept_reader(model, name);
         let built = format!(
             "    merged = attrs.nil? ? {{}} : attrs.to_h.dup\n\
              \x20   merged.merge!(kwargs) unless kwargs.empty?\n\
@@ -6398,7 +6418,7 @@ fn belongs_to_builders(model: &crate::dialect::Model, app: &App) -> Vec<(String,
              {unstage}\
              \x20   @{n}_loaded = false\n\
              \x20   @{n}_cache = nil\n\
-             \x20   {n}\n\
+             \x20   {read}\n\
              \x20 end\n\n\
              \x20 def reset_{n}\n\
              {unstage}\
@@ -21127,8 +21147,9 @@ pub(crate) fn apply_preload_lowering(lcs: &mut [LibraryClass], app: &App) {
         // already carry: `return @user_cache if @user_loaded`.
         for assoc in model.associations() {
             let Association::BelongsTo { name, .. } = assoc else { continue };
+            let reader = stored_reader(lc, name);
             let Some(m) = lc.methods.iter_mut().find(|m| {
-                m.name == *name && m.receiver == MethodReceiver::Instance
+                m.name == reader && m.receiver == MethodReceiver::Instance
             }) else {
                 continue;
             };

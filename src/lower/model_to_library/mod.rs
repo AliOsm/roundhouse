@@ -2651,6 +2651,7 @@ fn push_user_methods(methods: &mut Vec<MethodDef>, model: &Model, columns: &Hash
     use crate::dialect::{AccessorKind, ModelBodyItem};
     use crate::expr::{ExprNode, LValue};
     let attributes: HashSet<crate::ident::Symbol> = markers::attribute_api_decls(&model.body).into_iter().map(|(name, _)| name).collect();
+    let readers = crate::ingest::column_accessors::overridable_readers(model);
     let mut selected_source_methods = HashSet::default();
     // The body's own synthesized methods (a class-body macro's, in place).
     let mut macro_methods: HashSet<(crate::ident::Symbol, crate::dialect::MethodReceiver)> = HashSet::default();
@@ -2733,6 +2734,21 @@ fn push_user_methods(methods: &mut Vec<MethodDef>, model: &Model, columns: &Hash
                 selected_source_methods.insert(method.name_span);
                 continue;
             }
+            // The model's own reader over a `has_one` or a `belongs_to` too: the generated one stays for its `super`.
+            if incoming_is_real
+                && !method.name_span.is_synthetic()
+                && existing.name_span.is_synthetic()
+                && method.receiver == crate::dialect::MethodReceiver::Instance
+                && method.params.is_empty()
+                && readers.contains(&method.name)
+            {
+                let mut raw = existing.clone();
+                raw.name = Symbol::from(format!("_read_{}_raw", method.name.as_str()));
+                methods.push(raw);
+                methods[idx] = method.clone();
+                selected_source_methods.insert(method.name_span);
+                continue;
+            }
             // A class-body macro's generated method (`delegated_type`'s
             // `build_<role>`, synthesized in place) yields to a `def` the
             // body writes after it, as a later definition replaces it in Ruby.
@@ -2759,6 +2775,30 @@ fn push_user_methods(methods: &mut Vec<MethodDef>, model: &Model, columns: &Hash
         }
         methods.push(method.clone());
         selected_source_methods.insert(method.name_span);
+    }
+    read_past_overrides(methods, &readers);
+}
+
+/// What is generated reads the association itself, as Rails' own code does, and not through the model's reader of it.
+/// Validations are the exception: Rails sends them the attribute's name.
+fn read_past_overrides(methods: &mut [MethodDef], readers: &[Symbol]) {
+    fn walk(e: &mut Expr, names: &[Symbol]) {
+        e.node.for_each_child_mut(&mut |c| walk(c, names));
+        if let ExprNode::Send { recv, method, args, block: None, .. } = &mut *e.node
+            && args.is_empty()
+            && recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef))
+            && names.contains(method)
+        {
+            *method = Symbol::from(format!("_read_{}_raw", method.as_str()));
+        }
+    }
+    let overridden: Vec<Symbol> =
+        readers.iter().filter(|r| methods.iter().any(|m| m.name.as_str() == format!("_read_{}_raw", r.as_str()))).cloned().collect();
+    if overridden.is_empty() {
+        return;
+    }
+    for method in methods.iter_mut().filter(|m| m.name_span.is_synthetic() && !m.name.as_str().contains("valid")) {
+        walk(&mut method.body, &overridden);
     }
 }
 
