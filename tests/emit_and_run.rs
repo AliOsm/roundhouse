@@ -24101,6 +24101,10 @@ mod errors_message;
 mod errors_computed_field;
 #[path = "support/aasm_gem.rs"]
 mod aasm_gem;
+#[path = "support/bang_finders_app.rs"]
+mod bang_finders_app;
+#[path = "emit_and_run/bang_finders.rs"]
+mod bang_finders;
 #[path = "emit_and_run/aasm_source.rs"]
 mod aasm_source;
 #[path = "emit_and_run/aasm_generated_methods.rs"]
@@ -25029,6 +25033,14 @@ mod url_options_hash_local_app;
 mod url_options_hash_local;
 #[path = "support/as_json_keyword_call_app.rs"]
 mod as_json_keyword_call_app;
+#[path = "emit_and_run/cruby_parity_edges.rs"]
+mod cruby_parity_edges;
+#[path = "emit_and_run/own_cast_kept.rs"]
+mod own_cast_kept;
+#[path = "emit_and_run/errors_add_held_symbol.rs"]
+mod errors_add_held_symbol;
+#[path = "emit_and_run/expect_index_keys.rs"]
+mod expect_index_keys;
 #[path = "support/send_data_type_app.rs"]
 mod send_data_type_app;
 #[path = "emit_and_run/send_data_type.rs"]
@@ -25232,6 +25244,10 @@ mod attribute_api_super_app;
 mod attribute_api_super;
 #[path = "support/enum_input_type_app.rs"]
 mod enum_input_type_app;
+#[path = "support/delayed_job_app.rs"]
+mod delayed_job_app;
+#[path = "emit_and_run/delayed_job.rs"]
+mod delayed_job;
 #[path = "support/lockbox_app.rs"]
 mod lockbox_app;
 #[path = "emit_and_run/lockbox.rs"]

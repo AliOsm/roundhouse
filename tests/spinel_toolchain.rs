@@ -185,6 +185,10 @@ mod helper_returned_tags_app;
 mod format_variant_to_param_app;
 #[path = "spinel_toolchain/format_variant_to_param.rs"]
 mod format_variant_to_param;
+#[path = "support/bang_finders_app.rs"]
+mod bang_finders_app;
+#[path = "spinel_toolchain/bang_finders.rs"]
+mod bang_finders;
 #[path = "spinel_toolchain/helper_returned_tags.rs"]
 mod helper_returned_tags;
 #[path = "support/extension_gem_package_app.rs"]
@@ -205,6 +209,10 @@ mod raise_undefined;
 mod nil_range_app;
 #[path = "spinel_toolchain/nil_range.rs"]
 mod nil_range;
+#[path = "support/delayed_job_app.rs"]
+mod delayed_job_app;
+#[path = "spinel_toolchain/delayed_job.rs"]
+mod delayed_job;
 #[path = "support/lockbox_app.rs"]
 mod lockbox_app;
 #[path = "spinel_toolchain/lockbox.rs"]
