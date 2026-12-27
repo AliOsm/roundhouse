@@ -1496,12 +1496,19 @@ fn unresolved_extends(lc: &LibraryClass, module_methods: &HashMap<String, Vec<Me
 // Resolved as Ruby's lexical lookup from the class: nested under it, then each enclosing namespace, then the top level.
 fn extend_candidates(lc: &LibraryClass) -> Vec<(Vec<String>, usize)> {
     let owner = lc.name.0.as_str();
-    lc.calls()
-        .rev()
+    // Ruby ignores an `extend` of a module already extended, which keeps its first place.
+    let mut seen: HashSet<&[Symbol]> = HashSet::default();
+    let extends: Vec<Vec<&Expr>> = lc
+        .calls()
         .filter_map(|e| match &*e.node {
             ExprNode::Send { recv: None, method, args, .. } if method.as_str() == "extend" => Some(args),
             _ => None,
         })
+        .map(|args| args.iter().filter(|a| !matches!(&*a.node, ExprNode::Const { path } if !seen.insert(path))).collect())
+        .collect();
+    extends
+        .into_iter()
+        .rev()
         .flatten()
         .filter_map(|a| match &*a.node {
             ExprNode::Const { path } => {

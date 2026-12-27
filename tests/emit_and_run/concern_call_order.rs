@@ -73,3 +73,19 @@ fn a_repeated_extend_keeps_the_first_ones_place() {
         .run_ruby("raise Parser.tag.inspect unless Parser.tag == \"a\"\nputs \"ALL OK\"\n")
         .assert_passes();
 }
+
+#[test]
+fn a_macro_comes_from_the_module_a_repeated_extend_leaves_nearest() {
+    real_blog()
+        .write(
+            "app/services/marks.rb",
+            "module A\n  def make(n) = define_method(n) { 'a' }\nend\nmodule B\n  def make(n) = define_method(n) { 'b' }\nend\n",
+        )
+        .write(
+            "app/models/concerns/carry.rb",
+            "module Carry\n  extend ActiveSupport::Concern\n\n  included do\n    extend A\n  end\nend\n",
+        )
+        .write("app/services/shop.rb", "class Shop\n  extend B\n  include Carry\n  extend B\n  make :tag\nend\n")
+        .run_ruby("raise Shop.new.tag.inspect unless Shop.new.tag == \"a\"\nputs \"ALL OK\"\n")
+        .assert_passes();
+}
