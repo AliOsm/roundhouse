@@ -1361,7 +1361,7 @@ pub(crate) fn is_framework_feature(feature: &str) -> bool {
     }
     matches!(
         root,
-        "rails" | "railties" | "active_support" | "activesupport" | "active_record" | "activerecord" | "arel"
+        "rails" | "railties" | "rails_i18n" | "rails-i18n" | "active_support" | "activesupport" | "active_record" | "activerecord" | "arel"
             | "active_model" | "activemodel" | "active_job" | "activejob" | "action_pack" | "actionpack"
             | "action_controller" | "action_dispatch" | "abstract_controller" | "action_view" | "actionview"
             | "action_mailer" | "actionmailer" | "action_cable" | "actioncable" | "action_text" | "actiontext"
