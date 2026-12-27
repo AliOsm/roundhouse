@@ -84,6 +84,9 @@ pub struct Table {
 pub struct ViewDefinition {
     pub sql: String,
     pub materialized: bool,
+    /// scenic's `materialized: { no_data: true }`: no rows until it is refreshed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_data: bool,
 }
 
 /// The module and argument list of a `create_virtual_table`. Rendered

@@ -2710,7 +2710,7 @@ fn build_params_class(spec: &ParamsSpec) -> LibraryClass {
         methods.push(synth_to_h(spec));
         // Not on the strict targets: `slice(*keys)` tests a Symbol and a String against one list, which Swift does not compile.
         if spec.ruby_values {
-            methods.push(synth_to_hash(&spec.class_id));
+            methods.push(synth_to_hash(spec));
             methods.push(synth_slice(spec));
             if spec.preserve_nil_index && !spec.fields.iter().any(|f| f.as_str() == "fetch") {
                 methods.push(super::params_values::fetch_method(spec));
@@ -2732,7 +2732,7 @@ fn build_params_class(spec: &ParamsSpec) -> LibraryClass {
             methods.push(synth_values_at(&spec.class_id));
         }
         if spec.wants_as_json {
-            methods.push(synth_as_json(&spec.class_id));
+            methods.push(synth_as_json(spec));
         }
         if spec.wants_merge && !spec.fields.iter().any(|f| f.as_str() == "merge") {
             methods.push(super::params_values::merge_method(spec));
@@ -4312,6 +4312,11 @@ pub(super) fn expr(node: ExprNode, ty: Option<Ty>) -> Expr {
     }
 }
 
+/// A list or a hash the permit names (`tags: []`, which only the Ruby family carries) is no String beside the scalars.
+fn to_h_value_ty(spec: &ParamsSpec) -> Ty {
+    if spec.nested_fields.is_empty() { sent_scalar_ty(spec) } else { Ty::Untyped }
+}
+
 fn synth_to_h(spec: &ParamsSpec) -> MethodDef {
     use crate::lower::typing::with_ty;
     let owner = &spec.class_id;
@@ -4352,7 +4357,7 @@ fn synth_to_h(spec: &ParamsSpec) -> MethodDef {
     let out = Symbol::from("out");
     let hash_ty = Ty::Hash {
         key: std::sync::Arc::new(Ty::Str),
-        value: std::sync::Arc::new(sent_scalar_ty(spec)),
+        value: std::sync::Arc::new(to_h_value_ty(spec)),
     };
     let out_var = || with_ty(
         Expr::new(span, ExprNode::Var { id: VarId(0), name: out.clone() }),
@@ -4368,14 +4373,13 @@ fn synth_to_h(spec: &ParamsSpec) -> MethodDef {
             ),
         },
     )];
-    // A carried nested key, or a merged-only one typed by its merge, is no
-    // String: the String-valued hash leaves it out, and the model reads it
-    // through its own member. Only fields marked provided are written so
+    // A merged-only key typed by its merge is no String: the String-valued
+    // hash leaves it out, and the model reads it through its own member. Only fields marked provided are written so
     // `slice`, `except`, and omitted request keys do not leak blank slots.
     for field in spec
         .fields
         .iter()
-        .filter(|field| !spec.nested_fields.contains_key(*field) && merged_only_ty(spec, field).is_none())
+        .filter(|field| merged_only_ty(spec, field).is_none())
     {
         let key = expr(
             ExprNode::Lit { value: Literal::Str { value: field.as_str().to_string() } },
@@ -4614,8 +4618,9 @@ fn synth_slice(spec: &ParamsSpec) -> MethodDef {
 
 /// `def to_hash; to_h; end` — implicit Hash coercion (`Hash#merge(params)`,
 /// `**params`) supported by `ActionController::Parameters` in Rails.
-fn synth_to_hash(owner: &ClassId) -> MethodDef {
-    let value_ty = Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() };
+fn synth_to_hash(spec: &ParamsSpec) -> MethodDef {
+    let owner = &spec.class_id;
+    let value_ty = if spec.nested_fields.is_empty() { Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() } } else { Ty::Untyped };
     let hash_ty = Ty::Hash { key: std::sync::Arc::new(Ty::Str), value: std::sync::Arc::new(value_ty) };
     let body = expr(
         ExprNode::Send {
@@ -4648,8 +4653,10 @@ fn synth_to_hash(owner: &ClassId) -> MethodDef {
 
 /// `def as_json; to_h; end` — Rails' `Parameters#as_json` is the
 /// permitted values as a String-keyed Hash, which `to_h` already is.
-fn synth_as_json(owner: &ClassId) -> MethodDef {
-    let hash_ty = Ty::Hash { key: std::sync::Arc::new(Ty::Str), value: std::sync::Arc::new(Ty::Str) };
+fn synth_as_json(spec: &ParamsSpec) -> MethodDef {
+    let owner = &spec.class_id;
+    let value_ty = if spec.nested_fields.is_empty() { Ty::Str } else { Ty::Untyped };
+    let hash_ty = Ty::Hash { key: std::sync::Arc::new(Ty::Str), value: std::sync::Arc::new(value_ty) };
     let body = expr(
         ExprNode::Send {
             recv: Some(expr(ExprNode::SelfRef, Some(Ty::Class { id: owner.clone(), args: vec![].into() }))),

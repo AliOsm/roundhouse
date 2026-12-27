@@ -552,6 +552,26 @@ pub(super) fn ingest_app_file_beside(
     file: &str,
     model: &str,
 ) -> IngestResult<(Vec<LibraryClass>, Vec<(Symbol, Expr)>)> {
+    ingest_file_beside(source, file, model, true)
+}
+
+/// [`ingest_library_classes_beside`] for a source-gem `lib` file that promoted
+/// a sibling model, preserving file-level constants in the same host class as
+/// `ingest_library_classes` would have placed them.
+pub(super) fn ingest_gem_file_beside(
+    source: &[u8],
+    file: &str,
+    model: &str,
+) -> IngestResult<(Vec<LibraryClass>, Vec<(Symbol, Expr)>)> {
+    ingest_file_beside(source, file, model, false)
+}
+
+fn ingest_file_beside(
+    source: &[u8],
+    file: &str,
+    model: &str,
+    for_app: bool,
+) -> IngestResult<(Vec<LibraryClass>, Vec<(Symbol, Expr)>)> {
     let beside = ingest_library_classes_beside(source, file, model)?;
     let result = super::prism::parse_silent(source);
     let root = result.node();
@@ -565,9 +585,12 @@ pub(super) fn ingest_app_file_beside(
     if written.is_empty() {
         return Ok((beside, Vec::new()));
     }
-    let (Ok(nested), Ok(mut classes)) =
-        (ingest_nested_library_classes(source, file, model), ingest_app_library_classes(source, file))
-    else {
+    let full_classes = if for_app {
+        ingest_app_library_classes(source, file)
+    } else {
+        ingest_library_classes(source, file)
+    };
+    let (Ok(nested), Ok(mut classes)) = (ingest_nested_library_classes(source, file, model), full_classes) else {
         return Ok((beside, Vec::new()));
     };
     let hoisted = classes
@@ -5597,6 +5620,10 @@ fn walk_decl_body_hosted<'pr>(
                                 *body = Expr::new(body.span, ExprNode::Lit { value: Literal::Nil });
                             }
                         }
+                        // `self.included do` is the same call, and its readers match the bare one
+                        if let ExprNode::Send { recv, .. } = &mut *e.node {
+                            *recv = None;
+                        }
                         out.unknown_calls.push(e);
                     }
                     continue;
@@ -6377,7 +6404,7 @@ fn included_block<'pr>(body: &ruby_prism::Node<'pr>) -> Option<ruby_prism::Block
         None => body.as_statements_node()?.body().iter().collect::<Vec<_>>(),
     };
     statements.iter().find_map(|stmt| {
-        let call = stmt.as_call_node().filter(|c| c.receiver().is_none() && constant_id_str(&c.name()) == "included")?;
+        let call = stmt.as_call_node().filter(|c| super::util::on_self(c) && constant_id_str(&c.name()) == "included")?;
         call.block()?.as_block_node()
     })
 }
@@ -6507,7 +6534,7 @@ fn string_writes_included_hook(source: &str) -> bool {
         let Some(program) = root.as_program_node() else { return false };
         program.statements().body().iter().any(|stmt| {
             stmt.as_call_node().is_some_and(|call| {
-                call.receiver().is_none() && constant_id_str(&call.name()) == "included" && call.block().is_some_and(|b| b.as_block_node().is_some())
+                super::util::on_self(&call) && constant_id_str(&call.name()) == "included" && call.block().is_some_and(|b| b.as_block_node().is_some())
             })
         })
     })
@@ -6516,7 +6543,7 @@ fn string_writes_included_hook(source: &str) -> bool {
 
 /// Whether a module body extends ActiveSupport::Concern and runs a `class_eval` loop `unroll_class_eval_loops`
 /// evaluates: the loop's string runs in the concern, and an `included do` it writes is the concern's hook (#2278),
-/// so the module is kept although it writes no `def` of its own.
+/// so the module is kept although it writes no `def` of its own. A plain module is where the string includes a module.
 pub(super) fn concern_body_evaluates_class_eval_loop(statements: &[ruby_prism::Node<'_>]) -> bool {
     let extends_concern = statements.iter().any(|stmt| {
         stmt.as_call_node().is_some_and(|call| {
@@ -6528,7 +6555,13 @@ pub(super) fn concern_body_evaluates_class_eval_loop(statements: &[ruby_prism::N
         })
     });
     let lists = class_attribute_lists(statements);
-    extends_concern && statements.iter().any(|stmt| class_eval_loop_sources(stmt, &lists).is_some())
+    let includes = |source: &String| {
+        let parsed = super::prism::parse_silent(source.as_bytes());
+        parsed.node().as_program_node().is_some_and(|p| {
+            p.statements().body().iter().any(|s| s.as_call_node().is_some_and(|c| super::util::on_self(&c) && constant_id_str(&c.name()) == "include"))
+        })
+    };
+    statements.iter().any(|stmt| class_eval_loop_sources(stmt, &lists).is_some_and(|sources| extends_concern || super::prism::scope(|| sources.iter().any(includes)).0))
 }
 
 /// Rails 8's `FormBuilder.field_helpers`, also the list without a lockfile; Rails 7 spells two of them
@@ -8176,6 +8209,15 @@ pub(super) fn superclass_enclosing(nesting: &[String], class: &ruby_prism::Class
     }
 }
 
+/// Whether a module of the file writes a `prepended do`, which a class that prepends it runs (#2278).
+fn writes_prepended_block(root: &ruby_prism::Node<'_>) -> bool {
+    super::util::find_all_module_declarations_with_scope(root).iter().filter_map(|(_, module)| module.body()).any(|body| {
+        flatten_statements(body).iter().any(|stmt| {
+            stmt.as_call_node().is_some_and(|call| super::util::on_self(&call) && constant_id_str(&call.name()) == "prepended" && call.block().is_some())
+        })
+    })
+}
+
 pub(super) fn is_model_class(
     scope: &[String],
     nesting: &[String],
@@ -8309,7 +8351,7 @@ fn classify_class_file_inner(source: &[u8], bases: &ModelBases, allow_sibling_mo
         // already descends modules, so a model nested in a namespace
         // module — `module Admin; class User < ApplicationRecord` — is
         // still found above and classified Model.)
-        if !find_all_modules_with_scope(&root).is_empty() || has_marker_concern(&root) {
+        if !find_all_modules_with_scope(&root).is_empty() || has_marker_concern(&root) || writes_prepended_block(&root) {
             return Some(ClassKind::LibraryClass);
         }
         // `Breadcrumb = Data.define(:name, :path)`: the file declares a
@@ -8610,7 +8652,7 @@ pub fn ingest_concern_class_method_spans(
                         _ => {}
                     }
                 }
-                if call.receiver().is_none()
+                if super::util::on_self(&call)
                     && constant_id_str(&call.name()) == "class_methods"
                 {
                     if let Some(block) = call.block().and_then(|b| b.as_block_node()) {
@@ -8619,7 +8661,7 @@ pub fn ingest_concern_class_method_spans(
                 }
                 // `included do class << self … end; def self.x … end end`:
                 // the includer's singleton, hoisted by the decl walk.
-                if call.receiver().is_none()
+                if super::util::on_self(&call)
                     && call.arguments().is_none()
                     && constant_id_str(&call.name()) == "included"
                     && let Some(body) = call.block().and_then(|b| b.as_block_node()).and_then(|b| b.body())
@@ -8846,7 +8888,7 @@ pub fn ingest_concern_filters(source: &[u8], file: &str) -> ConcernFilterScan {
                 continue;
             }
             let Some(call) = stmt.as_call_node() else { continue };
-            if call.receiver().is_some() || constant_id_str(&call.name()) != "included" {
+            if !super::util::on_self(&call) || constant_id_str(&call.name()) != "included" {
                 continue;
             }
             let Some(block) = call.block().and_then(|b| b.as_block_node()) else { continue };
@@ -9843,7 +9885,7 @@ pub(in crate::ingest) fn ingest_concern_included_redefs(source: &[u8], file: &st
         let Some(body) = module.body() else { continue };
         for stmt in flatten_statements(body) {
             let Some(call) = stmt.as_call_node() else { continue };
-            if call.receiver().is_some() || constant_id_str(&call.name()) != "included" {
+            if !super::util::on_self(&call) || constant_id_str(&call.name()) != "included" {
                 continue;
             }
             let Some(block_body) = call.block().and_then(|b| b.as_block_node()).and_then(|b| b.body()) else {
@@ -9936,7 +9978,7 @@ pub(in crate::ingest) fn ingest_concern_model_items_with_constants(
     let mut hook_aliases_out: Vec<(ClassId, Vec<Expr>)> = Vec::new();
     let mut hook_definers_out: Vec<(ClassId, Vec<(Option<Symbol>, Span)>)> = Vec::new();
     let mut dropped_out: Vec<(ClassId, Vec<Span>)> = Vec::new();
-    for (scope, module) in find_all_modules_with_scope(&root) {
+    for (scope, module) in super::util::find_all_module_declarations_with_scope(&root) {
         let Some(name_path) = module_name_path(&module) else { continue };
         let mut full_path: Vec<String> = scope.clone();
         full_path.extend(name_path);
@@ -9980,6 +10022,7 @@ pub(in crate::ingest) fn ingest_concern_model_items_with_constants(
         // includer, in declaration order.
         let mut class_attr_defaults: IndexMap<Symbol, Expr> = IndexMap::new();
         let mut prepended_items: Vec<ModelBodyItem> = Vec::new();
+        let mut writes_prepended = false;
         let mut hook_aliases: Vec<Expr> = Vec::new();
         let mut hook_definers: Vec<(Option<Symbol>, Span)> = Vec::new();
         // The `included do` statements no includer model is given.
@@ -10010,7 +10053,7 @@ pub(in crate::ingest) fn ingest_concern_model_items_with_constants(
                     }
                 });
             }
-            if call.receiver().is_some() {
+            if !super::util::on_self(&call) {
                 continue;
             }
             // `prepended do` is the same `class_eval` on a class that
@@ -10021,6 +10064,7 @@ pub(in crate::ingest) fn ingest_concern_model_items_with_constants(
                 "prepended" if is_concern => true,
                 _ => continue,
             };
+            writes_prepended |= prepended;
             let items: &mut Vec<ModelBodyItem> = if prepended { &mut prepended_items } else { &mut items };
             let Some(block) = call.block().and_then(|b| b.as_block_node()) else { continue };
             let Some(block_body) = block.body() else { continue };
@@ -10390,7 +10434,8 @@ pub(in crate::ingest) fn ingest_concern_model_items_with_constants(
         if !class_attr_defaults.is_empty() {
             class_attr_out.push((id.clone(), class_attr_defaults));
         }
-        if !prepended_items.is_empty() {
+        // Kept with no items too: a class that is no model reports the block
+        if writes_prepended {
             prepended_out.push((id.clone(), prepended_items));
         }
         if !hook_aliases.is_empty() {
@@ -11054,5 +11099,72 @@ end
         assert_eq!(classify_class_file_with_siblings(src, &bases), Some(ClassKind::LibraryClass));
         let parsed = parse(src);
         assert!(primary_model_class_with_nesting(&parsed.node(), &bases).is_none());
+    }
+
+    #[test]
+    fn promoted_sibling_model_keeps_repeated_helper_openings_and_sibling_concerns() {
+        let tree: std::collections::HashMap<std::path::PathBuf, Vec<u8>> = [
+            (
+                "db/schema.rb",
+                "ActiveRecord::Schema.define do\n  create_table \"entries\" do |t|\n    t.string \"name\"\n  end\n  create_table \"items\" do |t|\n    t.string \"name\"\n  end\nend\n",
+            ),
+            (
+                "app/models/application_record.rb",
+                "class ApplicationRecord < ActiveRecord::Base\n  self.abstract_class = true\nend\n",
+            ),
+            (
+                "app/models/entry.rb",
+                "class Helper\n  def first\n    1\n  end\nend\n\nclass Helper\n  def second\n    2\n  end\nend\n\nmodule Rules\n  extend ActiveSupport::Concern\n  included do\n    validates :name, presence: true\n  end\nend\n\nclass Entry < ApplicationRecord\nend\n",
+            ),
+            (
+                "app/models/item.rb",
+                "class Item < ApplicationRecord\n  include Rules\nend\n",
+            ),
+            ("config/routes.rb", "Rails.application.routes.draw do\nend\n"),
+        ]
+        .into_iter()
+        .map(|(p, c)| (std::path::PathBuf::from(p), c.as_bytes().to_vec()))
+        .collect();
+        let app = crate::ingest::ingest_app_from_tree(tree).expect("ingest");
+        assert!(app.models.iter().any(|m| m.name.0.as_str() == "Entry"));
+        let helper_methods: Vec<&str> = app
+            .library_classes
+            .iter()
+            .filter(|c| c.name.0.as_str() == "Helper")
+            .flat_map(|c| c.methods.iter().map(|m| m.name.as_str()))
+            .collect();
+        assert!(helper_methods.contains(&"first"), "{helper_methods:?}");
+        assert!(helper_methods.contains(&"second"), "{helper_methods:?}");
+        assert!(
+            app.concern_model_items
+                .get(&ClassId(Symbol::from("Rules")))
+                .is_some_and(|items| !items.is_empty()),
+            "expected Rules concern metadata to be registered"
+        );
+    }
+
+    #[test]
+    fn gem_file_beside_preserves_file_level_constants_on_helper() {
+        let src = br#"
+LIMIT = 3
+
+class Helper
+  def self.limit
+    LIMIT
+  end
+end
+
+class Entry < ::ActiveRecord::Base
+end
+"#;
+        let (classes, hoisted) =
+            ingest_gem_file_beside(src, "lib/sample/entry.rb", "Entry").expect("gem beside");
+        assert!(hoisted.is_empty(), "{hoisted:?}");
+        let helper = classes.iter().find(|c| c.name.0.as_str() == "Helper").expect("Helper class");
+        assert!(
+            helper.constants.iter().any(|(name, _)| name.as_str() == "LIMIT"),
+            "expected LIMIT on Helper, got {:?}",
+            helper.constants.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>()
+        );
     }
 }

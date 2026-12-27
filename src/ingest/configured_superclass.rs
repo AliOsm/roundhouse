@@ -2439,42 +2439,48 @@ impl<'a> Eval<'a> {
     }
 
     fn lookup_in(&self, class: &str, name: &str, receiver: MethodReceiver, seen: &mut HashSet<String>) -> Option<(MethodDef, String)> {
+        self.lookup_in_indexed(class, name, receiver, seen).map(|(m, scope, _)| (m, scope))
+    }
+
+    fn lookup_in_indexed(&self, class: &str, name: &str, receiver: MethodReceiver, seen: &mut HashSet<String>) -> Option<(MethodDef, String, Option<(usize, usize)>)> {
         if !seen.insert(class.to_string()) {
             return None;
         }
         // The mapper answers with what the gems mixed into it, as well as what reopens it.
         if class == MAPPER && receiver == MethodReceiver::Instance {
             for mixin in self.router.mixins.iter().filter(|m| m.as_str() != MAPPER) {
-                if let Some(found) = self.lookup_in(mixin, name, receiver, seen) {
+                if let Some(found) = self.lookup_in_indexed(mixin, name, receiver, seen) {
                     return Some(found);
                 }
             }
         }
         if let Some(m) = self.evaled.get(class).and_then(|ms| ms.iter().rev().find(|m| m.name.as_str() == name && m.receiver == receiver)) {
-            return Some((m.clone(), class.to_string()));
+            return Some((m.clone(), class.to_string(), None));
         }
-        let decls: Vec<&LibraryClass> = self.classes_named(class).collect();
-        for c in decls.iter().rev() {
-            if let Some(m) = c.methods.iter().rev().find(|m| m.name.as_str() == name && m.receiver == receiver) {
+        let decl_indices: &[usize] = self.index.by_class.get(class).map_or(&[], Vec::as_slice);
+        for &ci in decl_indices.iter().rev() {
+            let c = &self.classes[ci];
+            if let Some((mi, m)) = c.methods.iter().enumerate().rev().find(|(_, m)| m.name.as_str() == name && m.receiver == receiver) {
                 let scope = m.enclosing_class.as_ref().map(|s| s.as_str().to_string()).unwrap_or_else(|| class.to_string());
-                return Some((m.clone(), scope));
+                return Some((m.clone(), scope, Some((ci, mi))));
             }
         }
         // Not `extend`ed modules on the class side: what reaches a class there is its own `def self.`s and its ancestors'.
         if receiver == MethodReceiver::Instance {
-            for c in &decls {
+            for &ci in decl_indices {
+                let c = &self.classes[ci];
                 for inc in c.includes.iter().rev() {
                     if let Some(full) = self.resolve(inc.0.as_str(), Some(class))
-                        && let Some(found) = self.lookup_in(&full, name, MethodReceiver::Instance, seen)
+                        && let Some(found) = self.lookup_in_indexed(&full, name, MethodReceiver::Instance, seen)
                     {
                         return Some(found);
                     }
                 }
             }
         }
-        let parent = decls.iter().find_map(|c| c.parent.clone())?;
+        let parent = decl_indices.iter().find_map(|&ci| self.classes[ci].parent.clone())?;
         let parent = self.resolve(parent.0.as_str(), Some(class))?;
-        self.lookup_in(&parent, name, receiver, seen)
+        self.lookup_in_indexed(&parent, name, receiver, seen)
     }
 
     fn resolve(&self, written: &str, scope: Option<&str>) -> Option<String> {
@@ -2990,6 +2996,8 @@ impl<'a> Eval<'a> {
         }
 
         let mut visited: HashSet<(usize, usize)> = HashSet::default();
+        // Not left to `visited`: a name thousands of methods define asked it of each of them at each of its calls (#2220).
+        let mut followed: HashSet<(String, Option<&'static str>)> = HashSet::default();
         // Work queue of program methods `(ci, mi, receiver_side, class_context)` to expand.
         let mut work: Vec<(usize, usize, bool, Option<String>)> = Vec::new();
         let push_method = |ci: usize, mi: usize, class_ctx: Option<String>, visited: &mut HashSet<(usize, usize)>, work: &mut Vec<(usize, usize, bool, Option<String>)>| {
@@ -3067,27 +3075,35 @@ impl<'a> Eval<'a> {
                 _ => None,
             };
             let exact = match &on {
-                Some((c, MethodReceiver::Class)) if name == "new" => self.lookup_in(c, "initialize", MethodReceiver::Instance, &mut HashSet::default()),
-                Some((c, receiver)) => self.lookup_in(c, name, *receiver, &mut HashSet::default()),
+                Some((c, MethodReceiver::Class)) if name == "new" => self.lookup_in_indexed(c, "initialize", MethodReceiver::Instance, &mut HashSet::default()),
+                Some((c, receiver)) => self.lookup_in_indexed(c, name, *receiver, &mut HashSet::default()),
                 None => None,
             };
             if on.is_some() && exact.is_none() && !self.answers_missing(on.as_ref().map(|(c, _)| c.as_str()).unwrap_or("")) {
                 continue;
             }
             match exact {
-                Some((def, _)) => {
-                    if let Some(&(ci, mi)) = self.method_indices_named(def.name.as_str()).iter().find(|&&(ci, mi)| {
-                        let m = &self.classes[ci].methods[mi];
-                        m.name == def.name && m.receiver == def.receiver && m.body.span == def.body.span
-                    }) {
-                        let c = &self.classes[ci];
-                        let m = &c.methods[mi];
-                        let at = (!c.is_module || m.receiver == MethodReceiver::Class).then(|| c.name.0.as_str().to_string());
-                        push_method(ci, mi, at, &mut visited, &mut work);
+                Some((_, _, Some((ci, mi)))) => {
+                    let c = &self.classes[ci];
+                    let m = &c.methods[mi];
+                    let at = (!c.is_module || m.receiver == MethodReceiver::Class).then(|| c.name.0.as_str().to_string());
+                    push_method(ci, mi, at, &mut visited, &mut work);
+                }
+                Some((def, scope, None)) => {
+                    let s = def.receiver == MethodReceiver::Class;
+                    if !self.direct_writes(&without_value_lambdas(&def.body), &scope, s, &mut out) {
+                        return None;
+                    }
+                    if stop_on_first && !out.is_empty() {
+                        return Some(out);
                     }
                 }
                 None => {
-                    let core: Option<HashSet<String>> = recv.and_then(|r| self.core_value_class(r)).map(|k| {
+                    let value = recv.and_then(|r| self.core_value_class(r));
+                    if !followed.insert((name.to_string(), value)) {
+                        continue;
+                    }
+                    let core: Option<HashSet<String>> = value.map(|k| {
                         [k, "Object", "Kernel", "BasicObject", "Comparable", "Numeric"].into_iter().flat_map(|c| self.ancestry(c)).collect()
                     });
                     for &(ci, mi) in self.method_indices_named(name) {
@@ -3149,32 +3165,40 @@ impl<'a> Eval<'a> {
                     CallRecv::Other { .. } => None,
                 };
                 let exact = match &on {
-                    Some((c, MethodReceiver::Class)) if call.name == "new" => self.lookup_in(c, "initialize", MethodReceiver::Instance, &mut HashSet::default()),
-                    Some((c, receiver)) => self.lookup_in(c, &call.name, *receiver, &mut HashSet::default()),
+                    Some((c, MethodReceiver::Class)) if call.name == "new" => self.lookup_in_indexed(c, "initialize", MethodReceiver::Instance, &mut HashSet::default()),
+                    Some((c, receiver)) => self.lookup_in_indexed(c, &call.name, *receiver, &mut HashSet::default()),
                     None => None,
                 };
                 if on.is_some() && exact.is_none() && !self.answers_missing(on.as_ref().map(|(c, _)| c.as_str()).unwrap_or("")) {
                     continue;
                 }
                 match exact {
-                    Some((def, _)) => {
-                        if let Some(&(tci, tmi)) = self.method_indices_named(def.name.as_str()).iter().find(|&&(tci, tmi)| {
-                            let m = &self.classes[tci].methods[tmi];
-                            m.name == def.name && m.receiver == def.receiver && m.body.span == def.body.span
-                        }) {
-                            let c = &self.classes[tci];
-                            let m = &c.methods[tmi];
-                            let at = (!c.is_module || m.receiver == MethodReceiver::Class).then(|| c.name.0.as_str().to_string());
-                            push_method(tci, tmi, at, &mut visited, &mut work);
+                    Some((_, _, Some((tci, tmi)))) => {
+                        let c = &self.classes[tci];
+                        let m = &c.methods[tmi];
+                        let at = (!c.is_module || m.receiver == MethodReceiver::Class).then(|| c.name.0.as_str().to_string());
+                        push_method(tci, tmi, at, &mut visited, &mut work);
+                    }
+                    Some((def, scope, None)) => {
+                        let s = def.receiver == MethodReceiver::Class;
+                        if !self.direct_writes(&without_value_lambdas(&def.body), &scope, s, &mut out) {
+                            return None;
+                        }
+                        if stop_on_first && !out.is_empty() {
+                            return Some(out);
                         }
                     }
                     None => {
-                        let core_kind = match &call.recv {
+                        let value = match &call.recv {
                             CallRecv::Other { core_lit: Some(k), .. } => Some(*k),
                             CallRecv::Other { core_conv: Some((mname, k)), .. } if !self.defines_program_method(mname) => Some(*k),
                             _ => None,
                         };
-                        let core: Option<HashSet<String>> = core_kind.map(|k| {
+                        if !followed.insert((call.name.clone(), value)) {
+                            continue;
+                        }
+                        // Not the class names alone: a module the core class or `Object` includes answers on the value too.
+                        let core: Option<HashSet<String>> = value.map(|k| {
                             [k, "Object", "Kernel", "BasicObject", "Comparable", "Numeric"].into_iter().flat_map(|c| self.ancestry(c)).collect()
                         });
                         for &(tci, tmi) in self.method_indices_named(&call.name) {
@@ -4783,5 +4807,39 @@ mod tests {
             let indexed: Vec<(&str, usize)> = eval.methods_named(name).map(|(c, m)| (c.name.0.as_str(), m.body.span.start as usize)).collect();
             assert_eq!(indexed, scanned, "{name}");
         }
+    }
+
+    /// Two classes with identical-span synthesized class-side accessors (`A.x=` and `B.x=`)
+    /// must keep their declaring class identity during `writes_by` expansion so calling `B.x = 1`
+    /// tags `B`, not `A`.
+    #[test]
+    fn writes_by_distinguishes_same_span_accessors_across_classes() {
+        let tree: std::collections::HashMap<std::path::PathBuf, Vec<u8>> = [
+            ("db/schema.rb", "ActiveRecord::Schema.define do\nend\n"),
+            ("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\nend\n"),
+            ("lib/alpha.rb", "class Alpha\n  def self.flag=(v)\n    @flag = v\n  end\nend\n"),
+            ("lib/beta.rb", "class Beta\n  def self.flag=(v)\n    @flag = v\n  end\nend\n"),
+            ("config/routes.rb", "Rails.application.routes.draw do\nend\n"),
+        ]
+        .into_iter()
+        .map(|(p, c)| (std::path::PathBuf::from(p), c.as_bytes().to_vec()))
+        .collect();
+        let mut app = crate::ingest::ingest_app_from_tree(tree).expect("ingest");
+        // Force both `self.flag=` methods to share the exact same synthetic body span,
+        // matching accessors generated by `expand_load_time_definers`.
+        let shared_span = crate::span::Span::synthetic();
+        for c in &mut app.library_classes {
+            if matches!(c.name.0.as_str(), "Alpha" | "Beta") {
+                for m in &mut c.methods {
+                    if m.name.as_str() == "flag=" {
+                        m.body.span = shared_span;
+                    }
+                }
+            }
+        }
+        let eval = Eval::new(&app);
+        let writes = eval.may_write(&statement("Beta.flag = 1\n"), "*", false, &mut HashSet::default()).expect("bounded");
+        assert!(writes.iter().any(|(owner, side, name)| owner == "Beta" && *side && name == "flag"), "{writes:?}");
+        assert!(!writes.iter().any(|(owner, _, name)| owner == "Alpha" && name == "flag"), "{writes:?}");
     }
 }

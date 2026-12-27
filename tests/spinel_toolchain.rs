@@ -201,6 +201,10 @@ mod extension_gem_package_app;
 mod sql_views_app;
 #[path = "spinel_toolchain/sql_views.rs"]
 mod sql_views;
+#[path = "support/touch_saved_changes_app.rs"]
+mod touch_saved_changes_app;
+#[path = "spinel_toolchain/touch_saved_changes.rs"]
+mod touch_saved_changes;
 #[path = "support/run_callbacks_app.rs"]
 mod run_callbacks_app;
 #[path = "spinel_toolchain/run_callbacks.rs"]
@@ -1710,6 +1714,10 @@ mod url_options_hash_local_app;
 mod url_options_hash_local;
 #[path = "support/as_json_keyword_call_app.rs"]
 mod as_json_keyword_call_app;
+#[path = "support/params_merge_wins_app.rs"]
+mod params_merge_wins_app;
+#[path = "spinel_toolchain/params_merge_wins.rs"]
+mod params_merge_wins;
 #[path = "support/send_data_type_app.rs"]
 mod send_data_type_app;
 #[path = "spinel_toolchain/send_data_type.rs"]
@@ -1971,6 +1979,10 @@ mod framework_named_actions;
 mod gem_binding_app;
 #[path = "spinel_toolchain/gem_binding.rs"]
 mod gem_binding;
+#[path = "support/cookie_options_app.rs"]
+mod cookie_options_app;
+#[path = "spinel_toolchain/cookie_options.rs"]
+mod cookie_options;
 
 #[path = "support/unsafe_redirect_error_app.rs"]
 mod unsafe_redirect_error_app;
@@ -1980,6 +1992,10 @@ mod unsafe_redirect_error;
 mod flash_types_app;
 #[path = "spinel_toolchain/flash_types.rs"]
 mod flash_types;
+#[path = "support/permitted_lists_app.rs"]
+mod permitted_lists_app;
+#[path = "spinel_toolchain/permitted_lists.rs"]
+mod permitted_lists;
 #[path = "support/permit_constants_app.rs"]
 mod permit_constants_app;
 #[path = "spinel_toolchain/permit_constants.rs"]
