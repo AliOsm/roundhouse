@@ -1412,6 +1412,10 @@ module ActiveRecord
       @id_previously_changed
     end
 
+    def saved_change_to_id?
+      @id_previously_changed
+    end
+
     # Rails' `previously_new_record?` — the last save was the INSERT.
     # The same fact `id_previously_changed?` answers from the same flag:
     # an insert is exactly the save that assigns the id (lobsters'
