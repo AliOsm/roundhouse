@@ -928,6 +928,16 @@ pub(crate) fn apply_post_analyze_lowerings_for(
         });
         app.time_tag_calls.retain(|(span, _)| !left_out.contains(span));
     }
+    if !matches!(target, crate::build_target::BuildTarget::Ruby | crate::build_target::BuildTarget::Jruby) {
+        let spent = &app.spent_model_macros;
+        for model in app.models.iter_mut().filter(|m| spent.iter().any(|(class, _)| *class == m.name)) {
+            let owner = model.name.clone();
+            model.body.retain(|item| {
+                !matches!(item, crate::dialect::ModelBodyItem::Method { method, .. }
+                    if method.receiver == crate::dialect::MethodReceiver::Class && spent.iter().any(|(class, name)| *class == owner && *name == method.name))
+            });
+        }
+    }
     // Likewise the methods `ingest::graphql_ruby` gave graphql-ruby
     // classes so inference could type their fields.
     for gql in &app.graphql_types {

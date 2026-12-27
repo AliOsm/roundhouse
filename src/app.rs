@@ -568,6 +568,10 @@ pub struct App {
     /// (not a seeded `include` set on every model).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub load_hook_class_macros: Vec<ClassId>,
+    /// The models' class methods whose every call was a macro call ingest expanded, for a target that defines no
+    /// method as it runs. Kept until analysis is done: what they write types the class's variables.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub spent_model_macros: Vec<(ClassId, Symbol)>,
     /// The modules a model macro's body includes into the model (devise's
     /// `devise :database_authenticatable`), written in the call's place
     /// (`configured_superclass::expand_model_mixin_macros`).
@@ -1849,6 +1853,7 @@ impl App {
             attachable_unsigned_models: Vec::new(),
             pending_attachment_on_load: Vec::new(),
             load_hook_class_macros: Vec::new(),
+            spent_model_macros: Vec::new(),
             load_hook_extended_macros: Vec::new(),
             load_hook_constants: Vec::new(),
             macro_includes: Vec::new(),
