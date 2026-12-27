@@ -1987,6 +1987,10 @@ mod concurrent_mutable_struct;
 mod framework_named_actions_app;
 #[path = "spinel_toolchain/framework_named_actions.rs"]
 mod framework_named_actions;
+#[path = "support/request_readers_app.rs"]
+mod request_readers_app;
+#[path = "spinel_toolchain/request_readers.rs"]
+mod request_readers;
 #[path = "support/gem_binding_app.rs"]
 mod gem_binding_app;
 #[path = "spinel_toolchain/gem_binding.rs"]
