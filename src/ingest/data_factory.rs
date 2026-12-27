@@ -353,7 +353,11 @@ pub(super) fn collect(
                 declaration_span: node_span(&call.as_node(), file),
             }),
             constants: factory_constants,
-            unknown_calls,
+            ran: {
+                let mut ran = crate::class_body::ClassBody::default();
+                ran.take_calls(unknown_calls);
+                ran
+            },
             ..LibraryClass::new(id)
         };
         crate::class_body::record(&mut factory);

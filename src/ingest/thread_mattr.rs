@@ -32,7 +32,7 @@ pub fn lower_thread_mattr(app: &mut crate::App) {
         if let Some(parent) = &lc.parent {
             raw_parents.push((owner.clone(), parent.0.as_str().to_string()));
         }
-        for call in &lc.unknown_calls {
+        for call in lc.calls() {
             if let Some(found) = parse_decl_call(call) {
                 let entry = declared_attrs.entry(owner.clone()).or_default();
                 for d in found {
@@ -67,7 +67,7 @@ pub fn lower_thread_mattr(app: &mut crate::App) {
 
     let mut states: Vec<LibraryClass> = Vec::new();
     for lc in app.library_classes.iter_mut() {
-        let decls = take_decls(&mut lc.unknown_calls);
+        let decls = take_decls(lc);
         if decls.is_empty() {
             continue;
         }
@@ -282,9 +282,9 @@ fn parse_decl_call(call: &crate::expr::Expr) -> Option<Vec<Decl>> {
     )
 }
 
-fn take_decls(unknown_calls: &mut Vec<crate::expr::Expr>) -> Vec<Decl> {
+fn take_decls(lc: &mut LibraryClass) -> Vec<Decl> {
     let mut out = Vec::new();
-    unknown_calls.retain(|call| {
+    lc.retain_calls(|call| {
         if let Some(found) = parse_decl_call(call) {
             out.extend(found);
             false
