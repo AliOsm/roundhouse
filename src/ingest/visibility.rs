@@ -1609,6 +1609,22 @@ impl Visibility {
                 }
                 continue;
             }
+            if let Some(alias) = node.as_alias_method_node() {
+                let offset = node.location().start_offset();
+                if let (Some(to), Some(from)) = (
+                    symbol_or_string_value(&alias.new_name()),
+                    symbol_or_string_value(&alias.old_name()),
+                ) {
+                    if let Some(positions) = self.known.get(&(class_side, from.clone())) {
+                        let vis = self.values[&(*positions.last().unwrap(), from)];
+                        // Not where the name stands already: the alias replaces that method, and `define` would call the two ambiguous.
+                        if !self.known.contains_key(&(class_side, to.clone())) {
+                            self.define(offset, to, class_side, vis, file)?;
+                        }
+                    }
+                }
+                continue;
+            }
             let Some(call) = node.as_call_node() else {
                 if let Some((left, _, visibility)) = endless_range_bare_marker(node) {
                     if let Some(left) = left {
