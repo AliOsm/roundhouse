@@ -11,6 +11,7 @@ const JOB: &str = r####"class LoggedJob < ApplicationJob
   after_perform { LOG << :after_first }
   around_perform :wrapped
   before_perform { LOG << :late }
+  before_perform(prepend: true) { LOG << :ahead }
   after_perform { LOG << :after_late }
 
   def perform
@@ -46,7 +47,7 @@ all = [["a", "one"], ["b", "two"]]
 }.each { |name, notes| raise "#{name}: #{titles.call(notes).inspect}" unless titles.call(notes) == all }
 
 LoggedJob.perform_now
-order = [:first, :in, :late, :perform, :after_late, :out, :after_first]
+order = [:ahead, :first, :in, :late, :perform, :after_late, :out, :after_first]
 raise LoggedJob::LOG.inspect unless LoggedJob::LOG == order
 raise "the queue" unless LoggedJob.new.serialize["queue_name"] == "mailers"
 

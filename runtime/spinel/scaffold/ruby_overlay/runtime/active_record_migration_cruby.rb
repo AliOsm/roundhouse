@@ -1863,8 +1863,7 @@ module ActiveRecord
         target_name = if class_name
           class_name.to_s
         else
-          sing = assoc.end_with?("s") ? assoc[0...-1] : assoc
-          sing.split("_").map(&:capitalize).join
+          ActiveSupport::Inflector.singularize(assoc).split("_").map(&:capitalize).join
         end
         define_method(assoc) do
           klass = Object.const_get(target_name)
@@ -2564,7 +2563,10 @@ module ActiveRecord
             "0"
           elsif (raw.start_with?("\"") && raw.end_with?("\"")) || (raw.start_with?("'") && raw.end_with?("'"))
             "'#{_cruby_unquote(raw).gsub("'", "''")}'"
-          elsif raw.match?(/\A-?\d+(?:\.\d+)?\z/)
+          elsif (lambda_body = raw.match(/\A->\s*\{\s*((["']).*\2)\s*\}\z/m))
+            expression = _cruby_unquote(lambda_body[1])
+            expression.match?(/\A\w+\(.*\)\z/m) ? "(#{expression})" : expression
+          elsif raw.match?(/\A-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?\z/)
             raw
           elsif (raw.start_with?("{") && raw.end_with?("}")) || (raw.start_with?("[") && raw.end_with?("]"))
             parsed = _cruby_parse_structured_literal(raw)
@@ -3032,6 +3034,8 @@ module ActiveRecord
     end
 
     def format_default(raw_default, type_sym)
+      expression = raw_default.to_s
+      return "-> { #{expression.inspect} }" if expression.match?(/\A(?:\w+\(.*\)|CURRENT_(?:TIME|DATE|TIMESTAMP))\z/m)
       val = Connection.parse_column_default(raw_default)
       case type_sym
       when :integer, :bigint
