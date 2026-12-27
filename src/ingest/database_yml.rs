@@ -247,6 +247,47 @@ pub(crate) fn database_configurations(text: &str, file: FileId) -> Configuration
     out
 }
 
+/// Pure path-expression whitelist for `<% require ... %>` arguments:
+/// admits literals, constants, and blockless calls (such as
+/// `Rails.root.join("lib/foo").to_s` or `File.expand_path("lib/foo", __dir__)`)
+/// while rejecting control flow, assignments, and compound expressions.
+fn is_simple_require_arg(node: &ruby_prism::Node<'_>) -> bool {
+    if node.as_string_node().is_some()
+        || node.as_symbol_node().is_some()
+        || node.as_integer_node().is_some()
+        || node.as_source_file_node().is_some()
+        || node.as_source_line_node().is_some()
+        || node.as_constant_read_node().is_some()
+    {
+        return true;
+    }
+    if let Some(cp) = node.as_constant_path_node() {
+        return cp.parent().is_none_or(|p| is_simple_require_arg(&p));
+    }
+    if let Some(interp) = node.as_interpolated_string_node() {
+        return interp.parts().iter().all(|part| {
+            if part.as_string_node().is_some() {
+                true
+            } else if let Some(emb) = part.as_embedded_statements_node() {
+                emb.statements().is_some_and(|stmts| {
+                    let body = stmts.body();
+                    body.len() == 1 && body.iter().all(|e| is_simple_require_arg(&e))
+                })
+            } else {
+                false
+            }
+        });
+    }
+    if let Some(call) = node.as_call_node() {
+        return call.block().is_none()
+            && call.receiver().is_none_or(|r| is_simple_require_arg(&r))
+            && call
+                .arguments()
+                .is_none_or(|args| args.arguments().iter().all(|a| is_simple_require_arg(&a)));
+    }
+    false
+}
+
 /// The first ERB control tag: `<%` not followed by `=` (output) or `#`
 /// (a comment). `<%%` is a literal `<%`.
 fn is_require_only_erb(code: &str) -> bool {
@@ -270,7 +311,10 @@ fn is_require_only_erb(code: &str) -> bool {
             call.receiver().is_none()
                 && matches!(call.name().as_slice(), b"require" | b"require_relative")
                 && call.block().is_none()
-                && call.arguments().is_some_and(|args| !args.arguments().is_empty())
+                && call.arguments().is_some_and(|args| {
+                    let list = args.arguments();
+                    !list.is_empty() && list.iter().all(|a| is_simple_require_arg(&a))
+                })
         })
     })
 }
@@ -1270,5 +1314,10 @@ test:
         let read = database_configurations(yml, FileId(1));
         assert!(read.databases.is_empty(), "{:?}", read.databases);
         assert_eq!(read.refusals.len(), 1, "{:?}", read.refusals);
+
+        let arg_branch = "<% require(if ENV[\"PG\"]; \"pg\"; else \"sqlite3\"; end) %>\ntest:\n  adapter: postgresql\n";
+        let read2 = database_configurations(arg_branch, FileId(1));
+        assert!(read2.databases.is_empty(), "{:?}", read2.databases);
+        assert_eq!(read2.refusals.len(), 1, "{:?}", read2.refusals);
     }
 }
