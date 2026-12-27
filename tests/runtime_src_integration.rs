@@ -1655,9 +1655,9 @@ fn every_runtime_method_body_concretely_typed() {
     // Measured 1497 with `_read_attribute` beside them.
     // MEASURED 1502 with `id_previously_was` (connection.rb) and `set_values` (relation.rb), +5: a key and the values of a
     // condition's Set are of any class.
-    // MEASURED 1505 with `_note_touch_saved` (+3, connection.rb): `updated_at` before the touch, read out of `attributes` or
+    // MEASURED 1506 with `_note_touch_saved` (+4, connection.rb): `updated_at` before and after the touch, read out of `attributes` or
     // of the pending pair.
-    const CEILING: usize = 1505;
+    const CEILING: usize = 1506;
     assert!(
         total_gradual <= CEILING,
         "{total_gradual} Ty::Untyped sites exceeds ceiling of {CEILING}"
