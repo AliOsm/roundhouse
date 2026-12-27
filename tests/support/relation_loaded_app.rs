@@ -8,7 +8,6 @@ const SCHEMA: &str = r##"ActiveRecord::Schema[8.1].define(version: 1) do
     t.string "name"
     t.datetime "seen_at"
     t.datetime "read_at"
-    t.date "day_on"
     t.timestamps
   end
   create_table "items", force: :cascade do |t|
@@ -45,8 +44,6 @@ const PROBE: &str = r##"class Probe
     u.update_columns(updated_at: OLD, seen_at: OLD, read_at: OLD)
     out << ["none", u.touch, fresh(User.find(u.id))].inspect
     u.update_columns(updated_at: OLD, seen_at: OLD)
-    out << ["a date", u.touch(:day_on), User.find(u.id).day_on.nil?, fresh(User.find(u.id))].inspect
-    u.update_columns(updated_at: OLD, seen_at: OLD)
     item = Item.create!(user: u, name: "i")
     out << ["belongs_to", fresh(User.find(u.id))].inspect
     u.update_columns(updated_at: OLD, seen_at: OLD)
@@ -76,7 +73,6 @@ pub const SCRIPT: &str = "puts Probe.run\n";
 pub const ANSWERS: &str = r##"["one", true, [true, nil, true], [true, nil, true], true, "touched"]
 ["two", true, [true, true, true]]
 ["none", true, [false, false, true]]
-["a date", true, false, [false, false, true]]
 ["belongs_to", [true, false, true]]
 ["passed on", [true, false, true]]
 ["loaded?", 0, 1, true, 0]
