@@ -736,7 +736,7 @@ module Main
     controller.accepts_any_format = Main.accepts_any_format?(req.req_headers.fetch("accept", ""))
     controller.accept_header = req.req_headers.fetch("accept", "")
     controller.accepted_format_names = ActionDispatch::MimeNegotiation.requested_formats(controller.accept_header, req.req_headers.fetch("x-requested-with", ""), req.req_headers.fetch("content-type", ""))
-    controller.explicit_format = explicit_format
+    controller.explicit_format = ActionDispatch::MimeNegotiation.registered_name(explicit_format)
     controller.explicit_format_registered = explicit_format.empty? || !Mime[explicit_format].nil?
     # Not `request_format` itself, which the not-found page below reads as the format the URL pins.
     if explicit_format.empty? && matched.req_format.nil? && request_format == :html

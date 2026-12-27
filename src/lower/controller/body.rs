@@ -1328,7 +1328,7 @@ fn lower_negotiated_arm(arm: &NegotiatedArm, breadth: FormatBreadth, ctx: Action
         // `format.html` with no block renders the action's html template
         // through the implicit render that follows; `format.any` runs
         // whatever it was given for every format no arm above claimed.
-        "html" => ArmOutcome::Body(html_arm_body(&recurse_outer(&arm.body), bare, arm.span, ctx)),
+        "html" => ArmOutcome::Body(html_arm_body(&answer_in_arm_type(recurse_outer(&arm.body), "html"), bare, arm.span, ctx)),
         "any" => ArmOutcome::Body(recurse_outer(&arm.body)),
         "json" => {
             if bare {
@@ -1340,7 +1340,7 @@ fn lower_negotiated_arm(arm: &NegotiatedArm, breadth: FormatBreadth, ctx: Action
             }
         }
         "rss" if breadth.rss => {
-            ArmOutcome::Body(mark_render_format(&recurse_outer(&arm.body), "rss"))
+            ArmOutcome::Body(mark_render_format(&answer_in_arm_type(recurse_outer(&arm.body), "rss"), "rss"))
         }
         // `format.js` renders the action's `.js.erb` as `text/javascript`, as `format.turbo_stream` renders its own: a
         // bare arm the template, a block what it performs, or the template after a block that performed nothing. A GET
@@ -1349,7 +1349,7 @@ fn lower_negotiated_arm(arm: &NegotiatedArm, breadth: FormatBreadth, ctx: Action
             if bare {
                 return or_refused(implicit_template_arm(fmt, arm.span, ctx));
             }
-            let marked = mark_render_format(&recurse_outer(&arm.body), fmt);
+            let marked = mark_render_format(&answer_in_arm_type(recurse_outer(&arm.body), fmt), fmt);
             if has_toplevel_terminal(&marked) {
                 return ArmOutcome::Body(marked);
             }
@@ -1394,6 +1394,48 @@ fn lower_negotiated_arm(arm: &NegotiatedArm, breadth: FormatBreadth, ctx: Action
             ArmOutcome::Refused
         }
     }
+}
+
+/// `respond_to` sets the arm's type before its block runs, and `render plain:`, `body:`, `json:` or `xml:` gives its own
+/// only to a response that has none.
+fn answer_in_arm_type(mut body: Expr, fmt: &str) -> Expr {
+    fn walk(e: &mut Expr, mime: &str) {
+        let names = |entries: &[(Expr, Expr)], keys: &[&str]| {
+            entries.iter().any(|(k, _)| matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if keys.contains(&value.as_str())))
+        };
+        let span = e.span;
+        // `render_content_type` has already asked the runtime which type stands: the arm's is then the one it falls to.
+        if let ExprNode::Send { recv: None, method, args, .. } = &mut *e.node
+            && method.as_str() == "rendered_content_type"
+            && let [default] = args.as_mut_slice()
+        {
+            *default.node = ExprNode::Lit { value: Literal::Str { value: mime.to_string() } };
+            return;
+        }
+        if let ExprNode::Send { recv: None, method, args, .. } = &mut *e.node
+            && method.as_str() == "render"
+            && let [arg] = args.as_slice()
+            && let ExprNode::Hash { entries, .. } = &*arg.node
+            && names(entries, &["plain", "body", "json", "xml"])
+            // Not beside `html:`, whose type Rails sends over the arm's, nor JSONP, which is a script in any arm.
+            && !names(entries, &["content_type", "html", "callback"])
+        {
+            *args = add_content_type_kwarg(args, mime, span);
+        }
+        // The other arms' `head` is typed by `mark_render_format`; html's fell to the request's own format.
+        if let ExprNode::Send { recv: None, method, args, .. } = &mut *e.node
+            && method.as_str() == "head"
+            && !args.is_empty()
+            && mime.starts_with("text/html")
+            && !args.iter().any(|arg| matches!(&*arg.node, ExprNode::Hash { entries, .. } if names(entries, &["content_type"])))
+        {
+            *args = add_content_type_kwarg(args, "text/html", span);
+        }
+        e.node.for_each_child_mut(&mut |c| walk(c, mime));
+    }
+    let mime = mime_for_format(fmt);
+    walk(&mut body, mime);
+    body
 }
 
 /// The type a `respond_to` arm gives the response before its block runs, for a format whose block answers by itself

@@ -10,7 +10,7 @@ pub fn app() -> emit_and_run::Overlay {
         .edit(
             "config/routes.rb",
             "  root \"articles#index\"\n",
-            "  root \"articles#index\"\n  get \"/feeds/forced(.:format)\", to: \"feeds#forced\"\n  get \"/feeds/list(.:format)\", to: \"feeds#list\"\n  get \"/feeds/asks(.:format)\", to: \"feeds#asks\"\n  get \"/feeds/missing(.:format)\", to: \"feeds#missing\"\n",
+            "  root \"articles#index\"\n  get \"/feeds/forced(.:format)\", to: \"feeds#forced\"\n  get \"/feeds/list(.:format)\", to: \"feeds#list\"\n  get \"/feeds/asks(.:format)\", to: \"feeds#asks\"\n  get \"/feeds/missing(.:format)\", to: \"feeds#missing\"\n  get \"/feeds/typed(.:format)\", to: \"feeds#typed\"\n  get \"/feeds/headed(.:format)\", to: \"feeds#headed\"\n",
         )
         .write(
             "app/controllers/feeds_controller.rb",
@@ -38,6 +38,23 @@ pub fn app() -> emit_and_run::Overlay {
 
   def asks
     render plain: [request.format.html?, request.format.json?, request.format.csv?, request.format.to_s].join(",")
+  end
+
+  def typed
+    respond_to do |format|
+      format.html { render plain: "in html", status: :not_found }
+      format.json { render json: { a: 1 } }
+      format.rss { render plain: "<rss/>" }
+      format.js { render json: { a: 1 } }
+      format.jpeg { head :ok }
+    end
+  end
+
+  def headed
+    respond_to do |format|
+      format.html { head :ok }
+      format.json { head :no_content }
+    end
   end
 
   def missing
@@ -80,6 +97,25 @@ class FeedsControllerTest < ActionDispatch::IntegrationTest
     assert_response :success
     get "/feeds/list", headers: sent
     assert_response :not_found
+  end
+
+  test "a body in an arm has the arm's type" do
+    get "/feeds/typed"
+    assert_response :not_found
+    assert_equal "text/html", response.media_type
+    assert_equal "in html", response.body
+    get "/feeds/typed.json"
+    assert_equal "application/json", response.media_type
+    get "/feeds/typed.rss"
+    assert_equal "application/rss+xml", response.media_type
+    get "/feeds/typed.js", headers: { "X-Requested-With" => "XMLHttpRequest" }
+    assert_equal "text/javascript", response.media_type
+    get "/feeds/headed", headers: { "Accept" => "text/javascript, text/html, */*", "X-Requested-With" => "XMLHttpRequest" }
+    assert_response :success
+    assert_equal "text/html", response.media_type
+    get "/feeds/typed.jpg"
+    assert_response :success
+    assert_equal "image/jpeg", response.media_type
   end
 
   test "a format an extension names" do

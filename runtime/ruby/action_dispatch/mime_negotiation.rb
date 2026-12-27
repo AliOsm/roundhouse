@@ -133,6 +133,12 @@ module ActionDispatch
       ranked_formats(content_type)
     end
 
+    # The name Rails registers a format under (`jpeg` for `jpg`), or the name itself.
+    def self.registered_name(name)
+      type = Mime::Type.lookup_by_extension(name)
+      type.nil? ? name : type.symbol.to_s
+    end
+
     # The Symbol `request.format` answers for a format name, or `fallback` for one Rails does not register.
     def self.format_symbol(name, fallback)
       type = Mime::Type.lookup_by_extension(name)

@@ -10,6 +10,7 @@ module ActionDispatch
     def self.accepted_formats: (String accept) -> Array[String]
     def self.requested_formats: (String accept, String x_requested_with, String content_type) -> Array[String]
     def self.ranked_formats: (String accept) -> Array[String]
+    def self.registered_name: (String name) -> String
     def self.format_symbol: (String name, Symbol fallback) -> Symbol
     def self.expand_trailing_stars: (Array[String] items) -> Array[String]
     def self.star_items: (Array[String] mimes, String rest) -> Array[String]

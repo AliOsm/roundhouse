@@ -316,7 +316,7 @@ module Main
     controller.accepts_any_format = !accept.include?(",") && accept.split(";", 2)[0].to_s.strip == "*/*"
     controller.accept_header = accept
     controller.accepted_format_names = ActionDispatch::MimeNegotiation.requested_formats(accept, env["HTTP_X_REQUESTED_WITH"].to_s, env["CONTENT_TYPE"].to_s)
-    controller.explicit_format = explicit_format
+    controller.explicit_format = ActionDispatch::MimeNegotiation.registered_name(explicit_format)
     controller.explicit_format_registered = explicit_format.empty? || !Mime[explicit_format].nil?
     # Rails' `Vary: Accept` on a render whose format came from the Accept
     # header (runtime/action_dispatch/mime_negotiation.rb), as the spinel

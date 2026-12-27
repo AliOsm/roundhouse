@@ -3242,7 +3242,7 @@ module RequestDispatch
     controller.accepts_any_format = !accept.include?(",") && accept.split(";", 2)[0].to_s.strip == "*/*"
     controller.accept_header = accept
     controller.accepted_format_names = ActionDispatch::MimeNegotiation.requested_formats(accept, requested_with, "")
-    controller.explicit_format = path_format
+    controller.explicit_format = ActionDispatch::MimeNegotiation.registered_name(path_format)
     controller.explicit_format_registered = path_format.empty? || !Mime[path_format].nil?
     # The request object, built the way the dispatcher builds it (see
     # `main.rb`'s `controller.request = ActionDispatch::Request.new(...)`).
