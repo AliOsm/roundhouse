@@ -225,6 +225,10 @@ mod nil_range;
 mod delayed_job_app;
 #[path = "spinel_toolchain/delayed_job.rs"]
 mod delayed_job;
+#[path = "support/audited_app.rs"]
+mod audited_app;
+#[path = "spinel_toolchain/audited.rs"]
+mod audited;
 #[path = "support/lockbox_app.rs"]
 mod lockbox_app;
 #[path = "spinel_toolchain/lockbox.rs"]
@@ -1971,6 +1975,10 @@ mod response_values;
 mod insert_all_partial_index_app;
 #[path = "spinel_toolchain/insert_all_partial_index.rs"]
 mod insert_all_partial_index;
+#[path = "support/unverified_request_app.rs"]
+mod unverified_request_app;
+#[path = "spinel_toolchain/unverified_request.rs"]
+mod unverified_request;
 #[path = "support/concurrent_mutable_struct_app.rs"]
 mod concurrent_mutable_struct_app;
 #[path = "spinel_toolchain/concurrent_mutable_struct.rs"]
@@ -1983,6 +1991,10 @@ mod framework_named_actions;
 mod gem_binding_app;
 #[path = "spinel_toolchain/gem_binding.rs"]
 mod gem_binding;
+#[path = "support/cookie_options_app.rs"]
+mod cookie_options_app;
+#[path = "spinel_toolchain/cookie_options.rs"]
+mod cookie_options;
 
 #[path = "support/unsafe_redirect_error_app.rs"]
 mod unsafe_redirect_error_app;
@@ -1992,6 +2004,14 @@ mod unsafe_redirect_error;
 mod flash_types_app;
 #[path = "spinel_toolchain/flash_types.rs"]
 mod flash_types;
+#[path = "support/super_that_renders_app.rs"]
+mod super_that_renders_app;
+#[path = "spinel_toolchain/super_that_renders.rs"]
+mod super_that_renders;
+#[path = "support/permitted_lists_app.rs"]
+mod permitted_lists_app;
+#[path = "spinel_toolchain/permitted_lists.rs"]
+mod permitted_lists;
 #[path = "support/permit_constants_app.rs"]
 mod permit_constants_app;
 #[path = "spinel_toolchain/permit_constants.rs"]

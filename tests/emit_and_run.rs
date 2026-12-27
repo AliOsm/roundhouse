@@ -90,6 +90,10 @@ mod pundit_app;
 mod render_notifications;
 #[path = "emit_and_run/session_cookie_key.rs"]
 mod session_cookie_key;
+#[path = "support/cookie_options_app.rs"]
+mod cookie_options_app;
+#[path = "emit_and_run/cookie_options.rs"]
+mod cookie_options;
 #[path = "emit_and_run/turbo_refresh_streams.rs"]
 mod turbo_refresh_streams;
 #[path = "emit_and_run/test_helper_reopens.rs"]
@@ -4835,7 +4839,7 @@ spy = Class.new(Hash) {
   define_method(:fetch) { |key, *rest, &blk| asked[key] += 1 if key == "HTTP_X_FORWARDED_PROTO"; super(key, *rest, &blk) }
 }
 env_of = ->(pairs) { spy.new.merge!({ "REQUEST_METHOD" => "GET" }).merge!(pairs) }
-answer = ->(cookies, secure = {}, samesite = {}) { [200, "body", "text/html; charset=utf-8", nil, cookies, { "X-Test" => "1" }, secure, samesite, {}, {}] }
+answer = ->(cookies) { [200, "body", "text/html; charset=utf-8", nil, cookies, { "X-Test" => "1" }, []] }
 
 # No cookie to set: the answer is the same response, and the scheme is not read.
 status, headers, body = Main.rack_response(env_of.({ "HTTP_X_FORWARDED_PROTO" => "https" }), answer.({}))
@@ -4844,7 +4848,7 @@ check.(!headers.key?("set-cookie"), "no cookie is set: #{headers.inspect}")
 check.(asked.empty?, "a response that sets no cookie asked the env for #{asked.keys.inspect}")
 
 # A cookie to set: Secure exactly when the request is https, as before.
-line = ->(pairs, *flags) { Main.rack_response(env_of.(pairs), answer.({ "k" => "v" }, *flags))[1]["set-cookie"] }
+line = ->(pairs) { Main.rack_response(env_of.(pairs), answer.({ "k" => "v" }))[1]["set-cookie"] }
 plain = ["k=v; Path=/; HttpOnly; SameSite=Lax"]
 secure = ["k=v; Path=/; HttpOnly; SameSite=Lax; Secure"]
 { {} => plain, { "HTTPS" => "on" } => secure, { "HTTPS" => "off" } => plain, { "HTTPS" => "ON" } => plain,
@@ -4856,9 +4860,6 @@ secure = ["k=v; Path=/; HttpOnly; SameSite=Lax; Secure"]
   check.(line.(pairs) == want, "#{pairs.inspect} sets #{line.(pairs).inspect}, want #{want.inspect}")
   check.(asked["HTTPS"] > 0, "#{pairs.inspect}: a response that sets a cookie reads the scheme")
 end
-# The flags that do not depend on the scheme still hold without it.
-check.(line.({}, { "k" => true }) == secure, "a cookie the app flagged secure: #{line.({}, { "k" => true }).inspect}")
-check.(line.({}, {}, { "k" => "None" }) == ["k=v; Path=/; HttpOnly; SameSite=None; Secure"], "SameSite=None is Secure: #{line.({}, {}, { "k" => "None" }).inspect}")
 cleared = Main.rack_response(env_of.({ "HTTPS" => "on" }), answer.({ "gone" => nil }))[1]["set-cookie"]
 check.(cleared == ["gone=; Path=/; Max-Age=0"], "a cleared cookie: #{cleared.inspect}")
 puts "cookie scheme contract passed"
@@ -25076,10 +25077,14 @@ mod params_merge_wins_app;
 mod params_merge_wins;
 #[path = "emit_and_run/cruby_parity_edges.rs"]
 mod cruby_parity_edges;
+#[path = "emit_and_run/migration_reversal.rs"]
+mod migration_reversal;
 #[path = "emit_and_run/own_cast_kept.rs"]
 mod own_cast_kept;
 #[path = "emit_and_run/errors_add_held_symbol.rs"]
 mod errors_add_held_symbol;
+#[path = "emit_and_run/replaced_accessors.rs"]
+mod replaced_accessors;
 #[path = "emit_and_run/expect_index_keys.rs"]
 mod expect_index_keys;
 #[path = "support/send_data_type_app.rs"]
@@ -25289,6 +25294,10 @@ mod enum_input_type_app;
 mod delayed_job_app;
 #[path = "emit_and_run/delayed_job.rs"]
 mod delayed_job;
+#[path = "support/audited_app.rs"]
+mod audited_app;
+#[path = "emit_and_run/audited.rs"]
+mod audited;
 #[path = "support/lockbox_app.rs"]
 mod lockbox_app;
 #[path = "emit_and_run/lockbox.rs"]
@@ -25417,6 +25426,10 @@ mod response_values;
 mod insert_all_partial_index_app;
 #[path = "emit_and_run/insert_all_partial_index.rs"]
 mod insert_all_partial_index;
+#[path = "support/unverified_request_app.rs"]
+mod unverified_request_app;
+#[path = "emit_and_run/unverified_request.rs"]
+mod unverified_request;
 #[path = "support/concurrent_mutable_struct_app.rs"]
 mod concurrent_mutable_struct_app;
 #[path = "emit_and_run/concurrent_mutable_struct.rs"]
@@ -25439,6 +25452,14 @@ mod flash_types_app;
 #[path = "emit_and_run/flash_types.rs"]
 mod flash_types;
 
+#[path = "support/super_that_renders_app.rs"]
+mod super_that_renders_app;
+#[path = "emit_and_run/super_that_renders.rs"]
+mod super_that_renders;
+#[path = "support/permitted_lists_app.rs"]
+mod permitted_lists_app;
+#[path = "emit_and_run/permitted_lists.rs"]
+mod permitted_lists;
 #[path = "support/permit_constants_app.rs"]
 mod permit_constants_app;
 #[path = "emit_and_run/permit_constants.rs"]
