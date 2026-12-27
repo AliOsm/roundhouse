@@ -1,6 +1,6 @@
 //! `attr_reader(*FIELDS)` and `attr_accessor(*EXTRA)` over literal
 //! constant lists declare a reader (and writer) for each name in the
-//! list, as Ruby expands the splat. Ignored as a fork spec until the
+//! list, as Ruby expands the splat. On Spinel it is a fork spec until the
 //! compiler does; the expected values are Ruby's answers (run under
 //! ActiveRecord 8.1.4).
 

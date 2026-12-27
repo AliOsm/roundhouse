@@ -1,6 +1,6 @@
 //! A `select` that leaves out a text primary key loads records whose `id`
 //! is `nil`, not a value cast from a missing column, as Rails leaves the
-//! attribute unread. On Spinel a fork spec until the compiler does; the
+//! attribute unread. On Spinel it is a fork spec until the compiler does; the
 //! expected values are ActiveRecord 8.1.4's answers.
 
 use super::emit_and_run;

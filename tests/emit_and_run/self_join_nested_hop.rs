@@ -1,7 +1,7 @@
 //! A query that joins a belongs_to off its own table and the same
 //! belongs_to off a self-join keeps each hop on its own side: the first
 //! joins off the unaliased FROM table, the second off the self-join's
-//! alias, as Rails' join dependency writes them. Ignored as a fork spec
+//! alias, as Rails' join dependency writes them. On Spinel it is a fork spec
 //! until the compiler does; the expected values are ActiveRecord 8.1.4's
 //! answers.
 

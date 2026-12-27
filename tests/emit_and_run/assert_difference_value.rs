@@ -1,6 +1,6 @@
 //! `assert_difference` answers its block's value, as ActiveSupport's
 //! does, so a test binds the record it made, or destructures an Array
-//! the block answers. On Spinel a fork spec until the compiler does; the
+//! the block answers. On Spinel it is a fork spec until the compiler does; the
 //! test passes unchanged in the generated blog on Rails 8.1.4
 //! (`bin/rails test`).
 

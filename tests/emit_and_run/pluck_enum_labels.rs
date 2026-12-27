@@ -1,6 +1,6 @@
 //! `pluck` and `pick` of an enum column answer its labels, beside the
 //! plain value of another column, as Rails' EnumType deserializes them.
-//! On Spinel a fork spec until the compiler does; the expected values
+//! On Spinel it is a fork spec until the compiler does; the expected values
 //! are ActiveRecord 8.1.4's answers.
 
 use super::emit_and_run;

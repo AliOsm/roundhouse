@@ -1,7 +1,7 @@
 //! A pluck of `"table.column"` strings of a joined table beside an
 //! `Arel.sql` expression names that table as written and casts each
 //! column through the joined model (a boolean, a date), as Rails' pluck
-//! looks the type up through the join. Ignored as a fork spec until the
+//! looks the type up through the join. On Spinel it is a fork spec until the
 //! compiler does; the expected values are ActiveRecord 8.1.4's answers.
 
 use super::emit_and_run;

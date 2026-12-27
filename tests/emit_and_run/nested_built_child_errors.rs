@@ -3,7 +3,7 @@
 //! blank`), as Rails' autosave validation copies them; a plain has_many
 //! answers `Jars is invalid`. The owner validates only the records the
 //! collection holds and loads nothing (that half passes on `main`).
-//! On Spinel a fork spec until the compiler does; the expected values
+//! On Spinel it is a fork spec until the compiler does; the expected values
 //! are ActiveRecord 8.1.4's answers.
 
 use super::emit_and_run;

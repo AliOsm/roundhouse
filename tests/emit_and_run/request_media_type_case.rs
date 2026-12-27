@@ -6,7 +6,7 @@
 //! (`bin/rails test`). The emitted integration harness doesn't parse a
 //! raw String body yet under any content type, so the CRuby check posts
 //! the same bodies through the served app's dispatch (`Main.dispatch_core`),
-//! which parses the lowercase one today. Ignored as a fork spec until the
+//! which parses the lowercase one today. On Spinel it is a fork spec until the
 //! compiler compares it downcased.
 
 use super::emit_and_run;
