@@ -320,11 +320,9 @@ fn inline_rack_lambda_route_and_turbo_stream_all_on_cruby() {
   def broadcast
     respond_to do |format|
       format.turbo_stream do
-        gone = Article.new(id: 7)
         render turbo_stream: [
           turbo_stream.append_all(".items", html: "<li>hi</li>"),
-          turbo_stream.remove_all(".stale"),
-          turbo_stream.remove_all(gone)
+          turbo_stream.remove_all(".stale")
         ]
       end
     end
@@ -352,7 +350,6 @@ class LinaRackLambdaAndTurboAllTest < ActionDispatch::IntegrationTest
     assert_response :success
     assert_includes response.body, 'action="append" targets=".items"'
     assert_includes response.body, 'action="remove" targets=".stale"'
-    assert_match(/action="remove" targets=.#article_7./, response.body)
   end
 end
 "#,

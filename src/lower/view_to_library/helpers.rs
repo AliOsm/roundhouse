@@ -238,16 +238,7 @@ pub(super) fn emit_turbo_stream_fragment(
         }
     };
 
-    let names_record = matches!(&*ts.target.node, ExprNode::Var { .. } | ExprNode::Ivar { .. })
-        && matches!(ts.target.ty.as_ref().map(|ty| ty.peel_nilable()), Some(Ty::Class { .. }));
-    // Not `dom_id` of what has no known class: a selector held in a variable is one of those.
-    let target = if ts.targets_attr && names_record {
-        let parts = vec![
-            InterpPart::Text { value: "#".to_string() },
-            InterpPart::Expr { expr: turbo_stream_target(ts.target, ctx) },
-        ];
-        Expr::new(Span::synthetic(), ExprNode::StringInterp { parts })
-    } else if ts.targets_attr {
+    let target = if ts.targets_attr {
         rewrite_helpers_in_expr(ts.target, ctx)
     } else {
         turbo_stream_target(ts.target, ctx)
