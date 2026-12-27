@@ -1650,6 +1650,10 @@ mod url_options_hash_local_app;
 mod url_options_hash_local;
 #[path = "support/as_json_keyword_call_app.rs"]
 mod as_json_keyword_call_app;
+#[path = "support/send_data_type_app.rs"]
+mod send_data_type_app;
+#[path = "spinel_toolchain/send_data_type.rs"]
+mod send_data_type;
 #[path = "support/response_status_app.rs"]
 mod response_status_app;
 #[path = "spinel_toolchain/response_status.rs"]
