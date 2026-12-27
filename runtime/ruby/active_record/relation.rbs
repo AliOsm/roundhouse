@@ -455,6 +455,7 @@ module ActiveRecord
     def reverse_order: () -> Relation
     def rewhere: (Hash[Symbol, untyped] conditions) -> Relation
     def find_by_sql: (String | Array[untyped] sql) ?{ (Base) -> void } -> Array[Base]
+    def set_values: (untyped set) -> Array[untyped]
     def drop_conditions_replaced_by!: (Relation other) -> nil
     def on_own_column?: (String clause, String name) -> bool
     def in_order_of: (Symbol | String column, Array[untyped] values, ?filter: bool) -> Relation
