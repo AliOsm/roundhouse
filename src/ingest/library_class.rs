@@ -288,7 +288,7 @@ pub fn class_eval_openings(source: &[u8], file: &str) -> IngestResult<Vec<ClassE
         let owner = ClassId(Symbol::from(path.join("::")));
         let DeclBody {
             includes,
-            include_spans, include_statements, ran,
+            include_spans, include_statements, mut ran,
             methods,
             constants,
             unknown_calls,
@@ -299,6 +299,7 @@ pub fn class_eval_openings(source: &[u8], file: &str) -> IngestResult<Vec<ClassE
             Ok(body) => body,
             Err(_) => continue,
         };
+        ran.take_calls(unknown_calls);
         let (bare_constants, rooted_constants) = constant_reads(&statements.as_node());
         let opening = LibraryClass {
             includes,
@@ -306,7 +307,6 @@ pub fn class_eval_openings(source: &[u8], file: &str) -> IngestResult<Vec<ClassE
             methods,
             constants,
             conditional_definitions,
-            unknown_calls,
             ..LibraryClass::new(owner)
         };
         out.push(ClassEvalOpening { start: node.location().start_offset() as u32, phase, opening, bare_constants, rooted_constants });
@@ -967,11 +967,10 @@ fn ingest_library_classes_impl(
                 // The emitter interleaves these declarations by their source spans.
                 for mut reopening in out.extract_if(.., |other| other.name == class.name) {
                     class.methods.extend(reopening.methods);
-                    for call in &mut reopening.unknown_calls {
+                    for call in reopening.ran.calls_mut() {
                         call.decisions |= crate::expr::REPLAYED_CLASS_BODY;
                     }
                     class.constants.extend(reopening.constants);
-                    class.unknown_calls.extend(reopening.unknown_calls);
                     class.ran.insert(reopening.ran.into_statements());
                 }
                 crate::class_body::record(&mut class);
@@ -996,7 +995,7 @@ fn ingest_library_classes_impl(
                     admitted_data_values.insert(format!("{}::{name}", class.name.0), value.span.end);
                 }
                 // A replayed visibility declaration needs the definitions present at its source position.
-                let replayed = class.unknown_calls.iter().any(|call| call.decisions & crate::expr::REPLAYED_CLASS_BODY != 0);
+                let replayed = class.calls().any(|call| call.decisions & crate::expr::REPLAYED_CLASS_BODY != 0);
                 let mut seen = HashSet::default();
                 class.methods.reverse();
                 class.methods.retain(|method| replayed || seen.insert((method.name.clone(), method.receiver)));
@@ -1156,7 +1155,7 @@ fn mark_data_factory_constants(openings: &mut [LibraryClass], classes: &[Library
         .flat_map(|class| {
             let mut spans: Vec<u32> = class.constants.iter().map(|(_, value)| value)
                 .chain(class.ran.variables())
-                .chain(&class.unknown_calls)
+                .chain(class.calls())
                 .filter(|statement| runs(statement))
                 .map(|statement| statement.span.start)
                 .chain(class.conditional_definitions.iter().map(|definitions| definitions.span.start))
@@ -1268,7 +1267,6 @@ fn data_block_classes(
             methods,
             constants,
             conditional_definitions,
-            unknown_calls,
             ..LibraryClass::new(name)
         });
     }
@@ -1389,6 +1387,7 @@ fn data_class(statement: &ruby_prism::Node<'_>, scope: Option<&ClassId>, file: &
             call.decisions |= crate::expr::REPLAYED_CLASS_BODY;
         }
     }
+    ran.take_calls(unknown_calls);
     Ok(Some(LibraryClass {
         includes,
         include_spans, include_statements, ran,
@@ -1401,7 +1400,6 @@ fn data_class(statement: &ruby_prism::Node<'_>, scope: Option<&ClassId>, file: &
         }),
         constants,
         conditional_definitions,
-        unknown_calls,
         ..LibraryClass::new(owner)
     }))
 }
@@ -1993,6 +1991,7 @@ pub(super) fn library_class_and_struct_base(
         .map(|(members, keyword_init)| struct_base_class(&owner, members, *keyword_init))
         .or(data_base);
     take_class_ivar_initializers(&mut unknown_calls).into_iter().for_each(|write| ran.take(write));
+    ran.take_calls(unknown_calls);
     Ok((
         LibraryClass {
             parent,
@@ -2008,7 +2007,6 @@ pub(super) fn library_class_and_struct_base(
             methods,
             constants,
             conditional_definitions,
-            unknown_calls,
             ..LibraryClass::new(owner)
         },
         base,
@@ -3469,8 +3467,8 @@ fn struct_constant_class(owner: &ClassId, spec: StructConstant<'_>, file: &str) 
         class.includes.extend(body.includes);
         class.include_spans.extend(body.include_spans);
         class.constants.extend(body.constants);
-        class.unknown_calls.extend(body.unknown_calls);
         class.ran = body.ran;
+        class.ran.take_calls(body.unknown_calls);
     }
     Ok(base.into_iter().chain([class]).collect())
 }
@@ -3531,6 +3529,7 @@ pub(super) fn library_class_from_module_node_with_scope(
     take_class_ivar_initializers(&mut unknown_calls).into_iter().for_each(|write| ran.take(write));
     let mut methods = methods;
     drop_followed_autoload_registrations(module, &mut methods);
+    ran.take_calls(unknown_calls);
     Ok(LibraryClass {
         is_module: true,
         includes,
@@ -3538,7 +3537,6 @@ pub(super) fn library_class_from_module_node_with_scope(
         methods,
         constants,
         conditional_definitions,
-        unknown_calls,
         ..LibraryClass::new(owner)
     })
 }
@@ -3651,8 +3649,8 @@ fn take_class_ivar_initializers(calls: &mut Vec<Expr>) -> Vec<Expr> {
 /// Walk a class or module body, collecting `include` directives and
 /// method definitions (with `attr_*` lowered to synthesized methods).
 /// Receiverless calls the walk doesn't recognize (`rule(:x) { … }`,
-/// `alias_method`, …) are captured into `unknown_calls` rather than
-/// dropped — see `LibraryClass::unknown_calls`. Nested class/module
+/// `alias_method`, …) are captured into `LibraryClass::calls` rather than
+/// dropped — see `LibraryClass::ran`. Nested class/module
 /// declarations are still dropped; those surface separately via the
 /// plural ingest entry points.
 ///
@@ -4252,7 +4250,7 @@ fn receiver_rooted_at_self(receiver: &ruby_prism::Node<'_>) -> bool {
 }
 
 /// Receiverless class-body calls that are NOT safe to capture into
-/// `unknown_calls`, because their meaning depends on where they sit
+/// `LibraryClass::calls`, because their meaning depends on where they sit
 /// relative to the method definitions around them — and a
 /// `LibraryClass` has no source-ordered body, so a captured call
 /// replays ahead of every method. `private` replayed at the top of the
@@ -5927,7 +5925,7 @@ fn walk_decl_body_hosted<'pr>(
                     _ => {
                         // A call this walk doesn't model. Capture it so
                         // the targets that CAN replay a class-body DSL
-                        // do (`LibraryClass::unknown_calls`); the
+                        // do (`LibraryClass::ran`); the
                         // position-sensitive markers stay dropped
                         // because a capture would replay them in the
                         // wrong place.
@@ -6099,7 +6097,7 @@ fn walk_decl_body_hosted<'pr>(
                 let (parsed, _) = super::prism::scope(|| super::ingest_library_classes(wrapped.as_bytes(), file));
                 let mut classes = parsed?;
                 let Some(class) = classes.pop() else { continue };
-                (wrapped, (class.includes, class.include_spans, class.include_statements, class.unknown_calls, class.methods, class.constants))
+                (wrapped, (class.includes, class.include_spans, class.include_statements, class.ran.calls().cloned().collect(), class.methods, class.constants))
             }
         };
         // The string's `included` blocks, at their offsets in it, and a span inside the loop's own for them and the
@@ -6430,7 +6428,7 @@ fn string_top_level_starts(wrapped: &str) -> Vec<u32> {
 /// statement (`mattr_reader`, `delegate`, a block, a splat) is `None`, so a copy gives way to it, as on main.
 ///
 /// A splat of a constant the string assigns (`attr_reader *READERS`) names what the walk read it as: the walk keeps
-/// one it could not read among `unknown_calls` (#2426).
+/// one it could not read among `LibraryClass::calls` (#2426).
 fn string_top_level_definers(wrapped: &str, constants: &[(Symbol, Expr)], unknown_calls: &[Expr]) -> Vec<(Option<String>, u32)> {
     super::prism::scope(|| {
         let parsed = super::prism::parse_silent(wrapped.as_bytes());
@@ -6781,7 +6779,7 @@ enum LibraryMattrClaim {
     /// Representable `default:` / block — expand and seed that value.
     Default(Expr),
     /// Options we do not model (splats, `instance_*`, uningestible
-    /// defaults). Leave the call in `unknown_calls` rather than nil-seed
+    /// defaults). Leave the call in `LibraryClass::calls` rather than nil-seed
     /// over a dropped value.
     Unmodeled,
 }
@@ -10425,7 +10423,7 @@ fn includes_t_props(id: &ClassId, includes: &HashMap<ClassId, Vec<ClassId>>) -> 
     false
 }
 
-/// One `const` / `prop` call, read back out of `unknown_calls`.
+/// One `const` / `prop` call, read back out of `LibraryClass::calls`.
 ///
 /// The prism-side reader (`sorbet_struct_members`) runs while the AST
 /// is still in hand. A base known only through a sidecar is not
@@ -10517,8 +10515,7 @@ pub(super) fn expand_props_bases(app: &mut crate::App) {
             continue;
         }
         let members: Vec<SorbetStructMember> = lc
-            .unknown_calls
-            .iter()
+            .calls()
             .filter_map(struct_member_from_expr)
             .collect();
         if members.is_empty() {
@@ -10528,7 +10525,7 @@ pub(super) fn expand_props_bases(app: &mut crate::App) {
             .includes
             .iter()
             .any(|i| i.0.as_str() == "T::Struct::ActsAsComparable");
-        lc.unknown_calls.retain(|call| !is_struct_declaration(call));
+        lc.retain_calls(|call| !is_struct_declaration(call));
         let mut synthesized = synth_sorbet_struct_methods(&lc.name, &members, comparable, false);
         synthesized.append(&mut lc.methods);
         lc.methods = synthesized;

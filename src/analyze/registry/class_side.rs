@@ -120,11 +120,11 @@ pub(in crate::analyze) fn mark(
 fn declaration_closed(lc: &LibraryClass, declarations: &HashMap<&ClassId, Vec<&LibraryClass>>) -> bool {
     let module_ok = |id: &ClassId| {
         declarations.get(id).is_some_and(|decls| {
-            decls.iter().all(|m| m.is_module && m.unknown_calls.is_empty() && m.origin.is_none() && methods_closed(m))
+            decls.iter().all(|m| m.is_module && !m.has_calls() && m.origin.is_none() && methods_closed(m))
         })
     };
-    // Constant values and `@ivar` writes run in the class body too, outside `unknown_calls`.
-    lc.unknown_calls.is_empty()
+    // Constant values and `@ivar` writes run in the class body too, outside `LibraryClass::calls`.
+    !lc.has_calls()
         && lc.origin.is_none()
         && lc.constants.iter().all(|(_, value)| !reaches_metaprogramming(value))
         && lc.ran.variables().all(|value| !reaches_metaprogramming(value))
