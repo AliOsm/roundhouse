@@ -201,6 +201,10 @@ mod extension_gem_package_app;
 mod sql_views_app;
 #[path = "spinel_toolchain/sql_views.rs"]
 mod sql_views;
+#[path = "support/touch_saved_changes_app.rs"]
+mod touch_saved_changes_app;
+#[path = "spinel_toolchain/touch_saved_changes.rs"]
+mod touch_saved_changes;
 #[path = "support/run_callbacks_app.rs"]
 mod run_callbacks_app;
 #[path = "spinel_toolchain/run_callbacks.rs"]
@@ -405,6 +409,10 @@ mod sti_belongs_to;
 mod message_translations_app;
 #[path = "spinel_toolchain/message_translations.rs"]
 mod message_translations;
+#[path = "support/relation_loaded_app.rs"]
+mod relation_loaded_app;
+#[path = "spinel_toolchain/relation_loaded.rs"]
+mod relation_loaded;
 #[path = "support/relation_merge_app.rs"]
 mod relation_merge_app;
 #[path = "spinel_toolchain/relation_merge.rs"]
@@ -1948,10 +1956,18 @@ mod gem_binding_app;
 #[path = "spinel_toolchain/gem_binding.rs"]
 mod gem_binding;
 
+#[path = "support/unsafe_redirect_error_app.rs"]
+mod unsafe_redirect_error_app;
+#[path = "spinel_toolchain/unsafe_redirect_error.rs"]
+mod unsafe_redirect_error;
 #[path = "support/flash_types_app.rs"]
 mod flash_types_app;
 #[path = "spinel_toolchain/flash_types.rs"]
 mod flash_types;
+#[path = "support/controller_response_forms_app.rs"]
+mod controller_response_forms_app;
+#[path = "spinel_toolchain/controller_response_forms.rs"]
+mod controller_response_forms;
 #[path = "support/token_for_include_app.rs"]
 mod token_for_include_app;
 #[path = "spinel_toolchain/token_for_include.rs"]

@@ -324,6 +324,7 @@ fn ruby_family_runtime_constants_are_ledgered_on_other_targets() {
      ActiveStorage::Transformers::ImageProcessingTransformer::UnsupportedImageProcessingArgument,
      ActiveJob::EnqueueError, ActiveJob::Continuable,
      ActionDispatch::Http::Parameters::ParseError,
+     ActionController::Redirecting::UnsafeRedirectError, ActionController::Redirecting::OpenRedirectError,
      ActionView::Template, ActionView::Template::Error,
      ActionView::OutputBuffer, ActionView::LookupContext, ActionView::PartialIteration]
   end
