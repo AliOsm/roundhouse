@@ -92,10 +92,35 @@ pub fn lower_fixtures(app: &App) -> LoweredFixtureSet {
     LoweredFixtureSet { fixtures }
 }
 
-/// Resolve a fixture's backing model, falling back to a unique non-abstract
-/// model declaring `table_name = <fixture.name>` when no explicit `model_class`
-/// is set (e.g. `test/fixtures/profiles.yml` for `Admin::Profile` with
-/// `self.table_name = "profiles"`).
+/// Walk `app.library_classes`'s inheritance chain from an STI subclass (e.g.
+/// `Employee < Person`, which ingestion keeps in `library_classes` rather than
+/// `models`) to its concrete base `Model` for column/association lookup.
+fn resolve_sti_base_model<'a>(class: &ClassId, app: &'a App) -> Option<&'a Model> {
+    let mut current = class.0.as_str().trim_start_matches("::");
+    let mut seen = crate::det::HashSet::default();
+    while seen.insert(current) {
+        let lc = app
+            .library_classes
+            .iter()
+            .find(|c| c.name.0.as_str().trim_start_matches("::") == current)?;
+        let parent = lc.parent.as_ref()?.0.as_str().trim_start_matches("::");
+        if let Some(model) = app
+            .models
+            .iter()
+            .find(|m| m.name.0.as_str().trim_start_matches("::") == parent)
+        {
+            return (!super::model_to_library::markers::is_abstract_class(model)).then_some(model);
+        }
+        current = parent;
+    }
+    None
+}
+
+/// Resolve a fixture's backing model, resolving STI subclasses to their base
+/// model while retaining explicit class identity, and falling back to a unique
+/// non-abstract model declaring `table_name = <fixture.name>` when no explicit
+/// `model_class` is set (e.g. `test/fixtures/profiles.yml` for `Admin::Profile`
+/// with `self.table_name = "profiles"`).
 fn resolve_fixture_model<'a>(fixture: &Fixture, app: &'a App) -> (ClassId, Option<&'a Model>) {
     // From the PATH, not the flattened name: a fixture in a
     // subdirectory is namespaced (`push/subscriptions` ->
@@ -104,8 +129,16 @@ fn resolve_fixture_model<'a>(fixture: &Fixture, app: &'a App) -> (ClassId, Optio
     // no model registers, so `model` below comes back `None` and every
     // field is dropped as "not a known column".
     let class = fixture.class_id();
-    if let Some(model) = app.models.iter().find(|m| m.name == class) {
+    let class_norm = class.0.as_str().trim_start_matches("::");
+    if let Some(model) = app
+        .models
+        .iter()
+        .find(|m| m.name.0.as_str().trim_start_matches("::") == class_norm)
+    {
         return (model.name.clone(), Some(model));
+    }
+    if let Some(base_model) = resolve_sti_base_model(&class, app) {
+        return (class, Some(base_model));
     }
     if fixture.model_class.is_none() {
         let mut matches = app.models.iter().filter(|m| {
@@ -267,23 +300,32 @@ fn resolve_field_inner(
                 let Some((label, class)) = split_polymorphic_reference(value) else {
                     continue;
                 };
-                let target_fixture = fixture_name_for_target(class.as_str(), app);
-                let known = app
-                    .fixtures
-                    .iter()
-                    .find(|f| f.name == target_fixture)
-                    .map(|f| f.records.keys().any(|l| l.as_str() == label))
-                    .unwrap_or(false);
-                if !known && !starts_nil {
-                    continue;
-                }
+                let target_value = match fixture_name_for_target(class.as_str(), app) {
+                    Some(target_fixture) => {
+                        let known = app
+                            .fixtures
+                            .iter()
+                            .find(|f| f.name == target_fixture)
+                            .map(|f| f.records.keys().any(|l| l.as_str() == label))
+                            .unwrap_or(false);
+                        if !known && !starts_nil {
+                            continue;
+                        }
+                        LoweredFixtureValue::FkLookup {
+                            target_fixture,
+                            target_label: Symbol::from(label.as_str()),
+                        }
+                    }
+                    None if starts_nil => LoweredFixtureValue::Literal {
+                        ty: Ty::Int,
+                        raw: "0".to_string(),
+                    },
+                    None => continue,
+                };
                 return Some(vec![
                     LoweredFixtureField {
                         column: foreign_key.clone(),
-                        value: LoweredFixtureValue::FkLookup {
-                            target_fixture,
-                            target_label: Symbol::from(label.as_str()),
-                        },
+                        value: target_value,
                     },
                     LoweredFixtureField {
                         column: foreign_type.clone().unwrap_or_else(|| Symbol::from(format!("{}_type", name.as_str()))),
@@ -295,24 +337,37 @@ fn resolve_field_inner(
                 ]);
             }
             if name == key {
-                let target_fixture = fixture_name_for_target(target.0.as_str(), app);
-                let target_label = Symbol::from(value);
-                let referenced = app
-                    .fixtures
-                    .iter()
-                    .find(|f| f.name == target_fixture);
-                if starts_nil
-                    || referenced
-                        .map(|f| f.records.keys().any(|l| l.as_str() == value))
-                        .unwrap_or(false)
-                {
-                    return Some(vec![LoweredFixtureField {
-                        column: foreign_key.clone(),
-                        value: LoweredFixtureValue::FkLookup {
-                            target_fixture,
-                            target_label,
-                        },
-                    }]);
+                match fixture_name_for_target(target.0.as_str(), app) {
+                    Some(target_fixture) => {
+                        let target_label = Symbol::from(value);
+                        let referenced = app
+                            .fixtures
+                            .iter()
+                            .find(|f| f.name == target_fixture);
+                        if starts_nil
+                            || referenced
+                                .map(|f| f.records.keys().any(|l| l.as_str() == value))
+                                .unwrap_or(false)
+                        {
+                            return Some(vec![LoweredFixtureField {
+                                column: foreign_key.clone(),
+                                value: LoweredFixtureValue::FkLookup {
+                                    target_fixture,
+                                    target_label,
+                                },
+                            }]);
+                        }
+                    }
+                    None if starts_nil => {
+                        return Some(vec![LoweredFixtureField {
+                            column: foreign_key.clone(),
+                            value: LoweredFixtureValue::Literal {
+                                ty: Ty::Int,
+                                raw: "0".to_string(),
+                            },
+                        }]);
+                    }
+                    None => {}
                 }
             }
         }
@@ -322,44 +377,53 @@ fn resolve_field_inner(
 
 /// Resolve the fixture set name for a `belongs_to` target model class.
 ///
-/// Prefers the conventional pluralized snake-case fixture name when present,
-/// then a fixture whose explicit `model_class` (from `_fixture: model_class:`
-/// or `set_fixture_class`) or resolved `class_id()` matches `target_class`,
-/// then a fixture whose name matches the target model's declared `table_name`
-/// (e.g. `Admin::Profile` backed by `profiles` and `test/fixtures/profiles.yml`).
-fn fixture_name_for_target(target_class: &str, app: &App) -> Symbol {
+/// Prefers the conventional pluralized snake-case fixture name when present
+/// (unless it declares a conflicting explicit `model_class`), then a fixture
+/// whose explicit `model_class` (from `_fixture: model_class:` or
+/// `set_fixture_class`) or resolved `class_id()` matches `target_class`, then
+/// a fixture whose name matches the target model's declared `table_name` (e.g.
+/// `Admin::Profile` backed by `profiles` and `test/fixtures/profiles.yml`).
+///
+/// Returns `None` when no fixture resolves to `target_class` and the
+/// conventional fallback fixture exists with a conflicting explicit
+/// `model_class`, so callers never emit an `FkLookup` into another class's
+/// fixture set.
+fn fixture_name_for_target(target_class: &str, app: &App) -> Option<Symbol> {
     let normalized = target_class.trim_start_matches("::");
-    let fallback = crate::naming::pluralize_snake(normalized);
+    let fallback = crate::naming::pluralize_snake(normalized).replace("::", "_");
     if app.fixtures.iter().any(|f| {
         f.name.as_str() == fallback
             && f.model_class
                 .as_ref()
                 .is_none_or(|mc| mc.as_str().trim_start_matches("::") == normalized)
     }) {
-        return Symbol::from(fallback.as_str());
+        return Some(Symbol::from(fallback.as_str()));
     }
     if let Some(f) = app.fixtures.iter().find(|f| {
         f.model_class
             .as_ref()
             .is_some_and(|mc| mc.as_str().trim_start_matches("::") == normalized)
     }) {
-        return f.name.clone();
+        return Some(f.name.clone());
     }
     if let Some(f) = app
         .fixtures
         .iter()
         .find(|f| f.class_id().0.as_str().trim_start_matches("::") == normalized)
     {
-        return f.name.clone();
+        return Some(f.name.clone());
     }
     if let Some(f) = app
         .fixtures
         .iter()
         .find(|f| resolve_fixture_model(f, app).0.0.as_str().trim_start_matches("::") == normalized)
     {
-        return f.name.clone();
+        return Some(f.name.clone());
     }
-    Symbol::from(fallback.as_str())
+    if app.fixtures.iter().any(|f| f.name.as_str() == fallback) {
+        return None;
+    }
+    Some(Symbol::from(fallback.as_str()))
 }
 
 /// `first (Message)` -> `("first", "Message")`. Rails' own spelling for
@@ -624,7 +688,53 @@ mod tests {
         app_with_conflict.fixtures.push(conflicting);
         assert_eq!(
             fixture_name_for_target("Admin::Profile", &app_with_conflict),
-            Symbol::from("profiles")
+            Some(Symbol::from("profiles"))
+        );
+
+        // When no fixture targets `Admin::Profile` and `admin_profiles.yml` declares a
+        // conflicting explicit `model_class`, do not fall back to `admin_profiles`:
+        // nullable references are skipped and NOT NULL (`nil_until_saved`) columns fall
+        // back to `0` instead of an `FkLookup` into the wrong class's fixture set.
+        let mut app_conflict_only = app_with_conflict.clone();
+        app_conflict_only.fixtures.retain(|f| f.name.as_str() != "profiles");
+        assert_eq!(fixture_name_for_target("Admin::Profile", &app_conflict_only), None);
+        let lowered_conflict = lower_fixtures(&app_conflict_only);
+        let rules_conflict = lowered_conflict
+            .fixtures
+            .iter()
+            .find(|f| f.name.as_str() == "rules")
+            .expect("rules fixture");
+        assert!(
+            !rules_conflict
+                .records[0]
+                .fields
+                .iter()
+                .any(|f| f.column.as_str() == "profile_id"),
+            "nullable belongs_to must not emit FkLookup into conflicting fixture set"
+        );
+        let mut app_conflict_not_null = app_conflict_only.clone();
+        if let Some(table) = app_conflict_not_null.schema.tables.get_mut(&Symbol::from("rules")) {
+            if let Some(col) = table.columns.iter_mut().find(|c| c.name.as_str() == "profile_id") {
+                col.nil_until_saved = true;
+            }
+        }
+        let lowered_conflict_nn = lower_fixtures(&app_conflict_not_null);
+        let rules_conflict_nn = lowered_conflict_nn
+            .fixtures
+            .iter()
+            .find(|f| f.name.as_str() == "rules")
+            .expect("rules fixture");
+        let nn_fk = rules_conflict_nn.records[0]
+            .fields
+            .iter()
+            .find(|f| f.column.as_str() == "profile_id")
+            .expect("NOT NULL profile_id fallback");
+        assert_eq!(
+            nn_fk.value,
+            LoweredFixtureValue::Literal {
+                ty: Ty::Int,
+                raw: "0".to_string(),
+            }
         );
 
         // Also verify table-name inference when `profiles.yml` omits `_fixture: model_class:`:
@@ -639,7 +749,7 @@ mod tests {
         }
         assert_eq!(
             fixture_name_for_target("Admin::Profile", &app_without_model_class),
-            Symbol::from("profiles")
+            Some(Symbol::from("profiles"))
         );
         let lowered_without_mc = lower_fixtures(&app_without_model_class);
         let profiles = lowered_without_mc
@@ -651,6 +761,53 @@ mod tests {
         assert!(
             profiles.records[0].fields.iter().any(|f| f.column.as_str() == "name"),
             "profiles fixture fields should lower against inferred Admin::Profile model"
+        );
+    }
+
+    #[test]
+    fn explicit_sti_model_class_resolves_base_model_columns() {
+        let tree: std::collections::HashMap<std::path::PathBuf, Vec<u8>> = [
+            (
+                "db/schema.rb",
+                "ActiveRecord::Schema[8.1].define(version: 1) do\n  create_table \"people\" do |t|\n    t.string \"type\"\n    t.string \"name\"\n  end\nend\n",
+            ),
+            ("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n"),
+            ("app/models/person.rb", "class Person < ApplicationRecord\nend\n"),
+            ("app/models/employee.rb", "class Employee < Person\nend\n"),
+            (
+                "test/fixtures/people.yml",
+                "_fixture:\n  model_class: Employee\nalice:\n  type: Employee\n  name: Alice\n",
+            ),
+            ("config/routes.rb", "Rails.application.routes.draw do\nend\n"),
+        ]
+        .into_iter()
+        .map(|(p, c)| (std::path::PathBuf::from(p), c.as_bytes().to_vec()))
+        .collect();
+
+        let app = crate::ingest::ingest_app_from_tree(tree).expect("ingest");
+        let lowered = lower_fixtures(&app);
+        let people = lowered
+            .fixtures
+            .iter()
+            .find(|f| f.name.as_str() == "people")
+            .expect("people fixture");
+        assert_eq!(people.class, ClassId(Symbol::from("Employee")));
+        assert!(
+            people.records[0].fields.iter().any(|f| f.column.as_str() == "name"),
+            "STI subclass fixture must lower base model columns"
+        );
+        assert!(
+            people.records[0].fields.iter().any(|f| f.column.as_str() == "type"),
+            "STI subclass fixture must preserve type column"
+        );
+
+        // Unrelated explicit model_class still refuses table-name fallback.
+        let mut app_unrelated = app;
+        app_unrelated.fixtures[0].model_class = Some(Symbol::from("Legacy::Stranger"));
+        let lowered_unrelated = lower_fixtures(&app_unrelated);
+        assert!(
+            lowered_unrelated.fixtures[0].records[0].fields.is_empty(),
+            "unrelated explicit model_class must not fall back to table name"
         );
     }
 }
