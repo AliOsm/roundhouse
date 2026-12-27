@@ -1272,10 +1272,54 @@ fn build_negotiated_dispatch(
         })
     });
     // Innermost first: whatever no arm answers is UnknownFormat.
+    // A format arm in Ruby is a block (`format.html { next redirect_to(...) if cond }`),
+    // so `next` inside the arm exits only the format branch (while `return` still
+    // exits the enclosing action). Once flattened into an `if`/`elsif` branch, a
+    // top-level `next` would be a Ruby syntax error (`Invalid next`); wrap any
+    // such branch body in `1.times { ... }` so both `next` and `return` keep
+    // their exact Ruby semantics.
+    fn has_top_level_next(e: &Expr) -> bool {
+        match &*e.node {
+            ExprNode::Next { .. } => true,
+            ExprNode::Lambda { .. } | ExprNode::While { .. } => false,
+            _ => {
+                let mut found = false;
+                e.node.for_each_child(&mut |c| found |= has_top_level_next(c));
+                found
+            }
+        }
+    }
+    let wrap_if_next = |b: Expr, arm_span: Span| -> Expr {
+        if has_top_level_next(&b) {
+            Expr::new(
+                arm_span,
+                ExprNode::Send {
+                    recv: Some(Expr::new(arm_span, ExprNode::Lit { value: Literal::Int { value: 1 } })),
+                    method: Symbol::from("times"),
+                    args: Vec::new(),
+                    block: Some(Expr::new(
+                        arm_span,
+                        ExprNode::Lambda {
+                            params: Vec::new(),
+                            rest_param: None,
+                            extra_params: Vec::new(),
+                            block_param: None,
+                            block_locals: Vec::new(),
+                            body: b,
+                            block_style: Default::default(),
+                        },
+                    )),
+                    parenthesized: false,
+                },
+            )
+        } else {
+            b
+        }
+    };
     let mut chain = raise_unknown_format(span);
     for (fmt, arm_span, outcome, names) in outcomes.into_iter().rev() {
         let body = match outcome {
-            ArmOutcome::Body(b) => b,
+            ArmOutcome::Body(b) => wrap_if_next(b, arm_span),
             ArmOutcome::Refused => continue,
             ArmOutcome::FallsBackToHtml(reason) => match &html_body {
                 Some(h) => {

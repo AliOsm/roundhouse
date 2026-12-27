@@ -1070,21 +1070,33 @@ fn hoist_nested_superclasses<'a>(roots: &mut [(&'a LibraryClass, Vec<&'a Library
                 }
             }
             'search: for (earlier, &early_slot) in group.iter().enumerate() {
+                let mut refs: Vec<(&str, &ClassId, bool)> = Vec::new();
+                for inc in &roots[early_slot].0.includes {
+                    refs.push((roots[early_slot].0.name.0.as_str(), inc, true));
+                }
                 for kid in &roots[early_slot].1 {
-                    let Some(parent) = kid.parent.as_ref() else { continue };
-                    let rooted = parent.0.as_str().starts_with("::");
-                    let raw_parent = parent.0.as_str().trim_start_matches("::");
+                    if let Some(parent) = kid.parent.as_ref() {
+                        refs.push((kid.name.0.as_str(), parent, false));
+                    }
+                    for inc in &kid.includes {
+                        refs.push((kid.name.0.as_str(), inc, true));
+                    }
+                }
+                for (referrer_scope, target_ref, for_include) in refs {
+                    let rooted = target_ref.0.as_str().starts_with("::");
+                    let raw_parent = target_ref.0.as_str().trim_start_matches("::");
                     let mut target_name: Option<&str> = None;
                     if owners.contains_key(raw_parent) {
                         target_name = Some(raw_parent);
                     } else if !rooted {
-                        let mut scope = kid.name.0.as_str();
-                        while let Some((outer, _)) = scope.rsplit_once("::") {
-                            let cand = format!("{outer}::{raw_parent}");
+                        let mut scope = referrer_scope;
+                        loop {
+                            let cand = format!("{scope}::{raw_parent}");
                             if let Some((&key, _)) = owners.get_key_value(cand.as_str()) {
                                 target_name = Some(key);
                                 break;
                             }
+                            let Some((outer, _)) = scope.rsplit_once("::") else { break };
                             scope = outer;
                         }
                     }
@@ -1099,7 +1111,8 @@ fn hoist_nested_superclasses<'a>(roots: &mut [(&'a LibraryClass, Vec<&'a Library
                         continue;
                     };
                     let base = roots[later_slot].1[base_idx];
-                    if base.is_module
+                    if (for_include && !base.is_module)
+                        || (!for_include && base.is_module)
                         || base.ran.has_variables()
                         || !base.unknown_calls.is_empty()
                         || !base.conditional_definitions.is_empty()
@@ -3122,6 +3135,23 @@ fn emit_library_class_with_nested(
         // nesting. Hoisted verbatim they read `../../x` where the
         // parent needs `../x`, which is a load error the day someone
         // reaches that constant.
+        // Requires that name a file under this parent's own directory (`active_record/model`)
+        // which was NOT spliced into this file (e.g. a nested ActiveRecord model living in its
+        // own file). Keep them right ahead of this child's class declaration — NOT hoisted to
+        // the top of the file above `class Parent`, because the child model file reopens
+        // `class Parent` and would create it as a module if loaded first.
+        let mut child_inline_requires: Vec<String> = Vec::new();
+        let parent_dir = crate::naming::underscore(parent.name.0.as_str());
+        let parent_last = parent_dir.rsplit('/').next().unwrap_or(&parent_dir);
+        let spliced_rel_paths: BTreeSet<String> = kids
+            .iter()
+            .filter_map(|k| {
+                let k_path = crate::naming::underscore(k.name.0.as_str());
+                k_path
+                    .strip_prefix(&format!("{parent_dir}/"))
+                    .map(|tail| format!("{parent_last}/{tail}"))
+            })
+            .collect();
         for line in lines.iter().filter(|l| l.starts_with("require_relative ")) {
             let Some(rest) = line.strip_prefix("require_relative ") else { continue };
             let target = rest.trim().trim_matches('"');
@@ -3130,15 +3160,19 @@ fn emit_library_class_with_nested(
             // naming it would name a path that no longer exists: one
             // child referencing another is the common case in a class
             // that nests several.
-            let own_dir = format!("{}/", crate::naming::underscore(parent.name.0.as_str()));
-            let own_dir = own_dir.rsplit('/').nth(1).map(|d| format!("{d}/"));
-            if own_dir.is_some_and(|d| rebased.starts_with(&d)) {
+            if spliced_rel_paths.contains(&rebased) {
+                continue;
+            }
+            let own_dir = format!("{parent_last}/");
+            if rebased.starts_with(&own_dir) {
+                let req = format!("require_relative {rebased:?}");
+                if !child_inline_requires.contains(&req) {
+                    child_inline_requires.push(req);
+                }
                 continue;
             }
             // The child requiring its parent names THIS file.
-            let own_file = crate::naming::underscore(parent.name.0.as_str());
-            let own_file = own_file.rsplit('/').next().unwrap_or(&own_file);
-            if rebased == own_file {
+            if rebased == parent_last {
                 continue;
             }
             let line = format!("require_relative {rebased:?}");
@@ -3160,7 +3194,11 @@ fn emit_library_class_with_nested(
             .collect();
         let body = without_namespace_declarations(&body, kid.name.0.as_str());
         let Some(block) = child_block(&body, depth, kid.name.0.as_str()) else { continue };
-        let block = within_namespaces(block, parent.name.0.as_str(), kid.name.0.as_str(), classes);
+        let mut block = within_namespaces(block, parent.name.0.as_str(), kid.name.0.as_str(), classes);
+        if !child_inline_requires.is_empty() {
+            let prefix = format!("{}\n", child_inline_requires.join("\n"));
+            block = format!("{prefix}{block}");
+        }
         blocks.push(NestedBlock {
             name: kid.name.0.as_str().to_string(),
             requires: nested_dependencies(kid, kids),
@@ -15557,6 +15595,15 @@ fn emit_library_class_decl_inner(
     // macro calls: those initializers must run after all collected methods.
     // A `Data.define` block is source too: its `@ivar` writes and
     // constants run in the order that the block gives them.
+    let is_self_freeze = |call: &Expr| -> bool {
+        matches!(
+            &*call.node,
+            ExprNode::Send { recv, method, args, block: None, .. }
+                if method.as_str() == "freeze"
+                    && args.is_empty()
+                    && recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef))
+        )
+    };
     let replayed_in_place: Vec<&Expr> = lc
         .unknown_calls
         .iter()
@@ -15567,6 +15614,7 @@ fn emit_library_class_decl_inner(
                 && !call.span.is_synthetic()
                 && call.decisions & crate::expr::INHERITED_VISIBILITY == 0
                 && !is_local_only_visibility_marker(lc, call)
+                && !is_self_freeze(call)
         })
         .collect();
     // Kept out of `replayed_in_place`: that list is what turns on
@@ -17164,7 +17212,13 @@ fn emit_library_class_decl_inner(
         }
         replayed_class_body_calls(lc, app, classes).into_iter().filter(|call| !in_body(call)).collect()
     };
-    for call in &replayed {
+    // Hold back bare `freeze` / `self.freeze` calls until after methods,
+    // deferred constants, class_ivar_initializers and nested blocks have run:
+    // freezing a class/module before its own `mattr_*` defaults or nested
+    // modules run raises `FrozenError: can't modify frozen Module`.
+    let (deferred_freezes, eager_replayed): (Vec<&Expr>, Vec<&Expr>) =
+        replayed.into_iter().partition(|call| is_self_freeze(call));
+    for call in &eager_replayed {
         nested.borrow_mut().write_expr(&mut s, depth, lc, call);
         for line in super::emit_expr(call).lines() {
             if line.is_empty() {
@@ -17174,7 +17228,7 @@ fn emit_library_class_decl_inner(
             }
         }
     }
-    if !replayed.is_empty() && !lc.methods.is_empty() {
+    if !eager_replayed.is_empty() && !lc.methods.is_empty() {
         writeln!(s).unwrap();
     }
 
@@ -17240,14 +17294,23 @@ fn emit_library_class_decl_inner(
         emit_cruby_helper_module_hooks(&mut s, lc, app, &body_pad);
     }
 
+    if !deferred.is_empty() {
+        if !lc.methods.is_empty() {
+            writeln!(s).unwrap();
+        }
+        render_constants(&mut s, &deferred);
+    }
+
     // Finite class-side initialization is lowered IR, not replay of a
-    // framework DSL. Runs after class methods (a Concern macro may write
+    // framework DSL. Runs after class methods and deferred constants (a
+    // `class_attribute :x, default: MY_CONST` initializer may reference a
+    // non-literal constant such as `1.hour`, and a Concern macro may write
     // its `class_attribute`). Per-class `@ivar` seeds leave unset
     // subclasses absent; `mattr_*` / `cattr_*` seeds are `@@` and share
     // across the hierarchy by Ruby class-variable rules. Source-ordered
     // `@ivar` writes already interleaved above; remaining seeds still run.
     let remaining_inits = |init: &Expr| !ordered_body || !source_ordered_initializer(init);
-    if lc.ran.variables().any(remaining_inits) && !lc.methods.is_empty() {
+    if lc.ran.variables().any(remaining_inits) && (!lc.methods.is_empty() || !deferred.is_empty()) {
         writeln!(s).unwrap();
     }
     for init in lc.ran.variables().filter(|init| remaining_inits(init)) {
@@ -17255,13 +17318,6 @@ fn emit_library_class_decl_inner(
         for line in super::emit_expr(&top_level(init)).lines() {
             writeln!(s, "{body_pad}{line}").unwrap();
         }
-    }
-
-    if !deferred.is_empty() {
-        if !lc.methods.is_empty() {
-            writeln!(s).unwrap();
-        }
-        render_constants(&mut s, &deferred);
     }
 
     // A conditional that defines no method (it only declares) has had no
@@ -17275,6 +17331,16 @@ fn emit_library_class_decl_inner(
 
     let remaining = nested.borrow().names.clone();
     nested.borrow_mut().write_names(&mut s, depth, &remaining);
+
+    for call in &deferred_freezes {
+        for line in super::emit_expr(call).lines() {
+            if line.is_empty() {
+                writeln!(s).unwrap();
+            } else {
+                writeln!(s, "{body_pad}{line}").unwrap();
+            }
+        }
+    }
 
     for i in (0..depth).rev() {
         writeln!(s, "{}end", "  ".repeat(i)).unwrap();
@@ -18884,10 +18950,29 @@ fn include_is_unresolved(lc: &LibraryClass, inc: &ClassId) -> bool {
 /// `A::B::C` classes belongs in `A::B`'s file, because that is the
 /// body whose end must happen once.
 pub(super) fn file_owner(name: &str, app: &App, classes: &[LibraryClass]) -> String {
+    // ActiveRecord models are emitted to their own file (`app/models/<path>.rb`),
+    // never spliced into a parent `LibraryClass` file — even when the parent
+    // class/module itself owns a file (e.g. a nested `ActiveRecord::Base` subclass).
+    if app.models.iter().any(|m| m.name.0.as_str() == name) {
+        return name.to_string();
+    }
     if library_classes_named(name, app, classes).iter().any(|class|
         matches!(class.origin, Some(LibraryClassOrigin::DataFactory { .. })))
     {
         return file_owner(name.rsplit_once("::").unwrap().0, app, classes);
+    }
+    // `module Foo; Bar = Data.define(...); class Bar; ...; end; end`: a plain
+    // `Data.define` constant reopened in the same module has no separate file
+    // of its own even when its owner is a module (`owns_a_file == false`).
+    if let Some((parent, leaf)) = name.rsplit_once("::")
+        && library_classes_named(parent, app, classes).iter().any(|owner| {
+            owner
+                .constants
+                .iter()
+                .any(|(cname, val)| cname.as_str() == leaf && is_data_factory(val))
+        })
+    {
+        return file_owner(parent, app, classes);
     }
     let segments: Vec<&str> = name.split("::").collect();
     for i in 0..segments.len().saturating_sub(1) {
@@ -19273,14 +19358,28 @@ fn require_path_for_body_const(
     // `x/y.rb`). Without the require the constant is uninitialized and
     // the whole app fails to load, so resolve the qualified form before
     // giving up on the bare one.
-    let lexical = format!("{self_name}::{joined}");
-    if !self_name.is_empty() && is_model_or_library_class(&lexical, app, classes)
-    {
-        let owner = file_owner(&lexical, app, classes);
-        if owner == self_name {
-            return None;
+    // A bare reference inside a namespace resolves LEXICALLY first, walking
+    // from `self_name` outward through its enclosing namespaces
+    // (`Admin::Reports::Handlers::Summary` -> `Admin::Reports::Handlers` ->
+    // `Admin::Reports` -> `Admin`). For each enclosing scope, also resolve value
+    // constants nested under a sibling class/module (`SharedColumn::KEY`
+    // inside `Admin::Reports::Handlers::Summary` resolves to
+    // `Admin::Reports::SharedColumn`).
+    if !self_name.is_empty() {
+        let mut scope: Option<&str> = Some(self_name);
+        while let Some(prefix) = scope {
+            for len in (1..=path.len()).rev() {
+                let candidate = format!("{prefix}::{}", path[..len].join("::"));
+                if candidate != self_name && defined(&candidate) {
+                    let owner = file_owner(&candidate, app, classes);
+                    if owner == self_name {
+                        return None;
+                    }
+                    return Some(super::class_paths::class_anchor(&owner));
+                }
+            }
+            scope = prefix.rsplit_once("::").map(|(outer, _)| outer);
         }
-        return Some(super::class_paths::class_anchor(&owner));
     }
     // Any constant of a file of constants alone is that file's, not only
     // the one it is named for: `Labels = DEFAULT` beside `DEFAULT = […]`.

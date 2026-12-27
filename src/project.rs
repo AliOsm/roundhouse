@@ -6582,8 +6582,9 @@ end
 /// reopen at runtime/spinel/net_http.rb exists for spinel, whose
 /// bundled client lacks the block form of `#request` and where the stub
 /// table has to sit above the transport; over here WebMock sits there.
-const NET_HTTP_STDLIB: &str = "# Ruby's own net/http — see `project::NET_HTTP_STDLIB`.\n\
-                               require \"net/http\"\n";
+const NET_HTTP_STDLIB: &str = "# Ruby's own net/http (and optional net/smtp) — see `project::NET_HTTP_STDLIB`.\n\
+                               require \"net/http\"\n\
+                               begin\n  require \"net/smtp\"\nrescue LoadError\nend\n";
 
 /// Which VM a ruby-family tree is for. The two trees are the SAME
 /// tree — same app/, same config/, same framework runtime, same Puma +
@@ -7032,6 +7033,19 @@ fn ruby_family_runtime_files(
     let routes_dir = fixture.join("config/routes");
     if routes_dir.is_dir() {
         walk_dir_into(&routes_dir, "config/routes/", &mut files)?;
+    }
+
+    // Carry FactoryBot definition files (`test/factories/*.rb`, `spec/factories/*.rb`)
+    // for the Ruby target so test suites that `include FactoryBot::Syntax::Methods`
+    // can load their factories against the CRuby runtime.
+    for (src_rel, dst_prefix) in [
+        ("test/factories", "test/factories/"),
+        ("spec/factories", "spec/factories/"),
+    ] {
+        let factories_dir = fixture.join(src_rel);
+        if factories_dir.is_dir() {
+            walk_dir_into(&factories_dir, dst_prefix, &mut files)?;
+        }
     }
 
     // Gem façades are SPINEL-ONLY: spinel AOT can't link the native
@@ -7604,7 +7618,13 @@ fn apply_file_programs(files: &mut Vec<(String, String)>, app: &App) {
                                     })
                                     .collect();
                                 open.push(format!("module {leaf}"));
-                                writeln!(out, "{}; {}", open.join("; "), vec!["end"; open.len()].join("; ")).unwrap();
+                                writeln!(
+                                    out,
+                                    "unless defined?({owner}) && {owner}.frozen?; {}; {}; end",
+                                    open.join("; "),
+                                    vec!["end"; open.len()].join("; ")
+                                )
+                                .unwrap();
                             }
                             writeln!(out, "require RoundhouseAutoload.path({anchor:?})").unwrap();
                         }
@@ -18676,26 +18696,28 @@ fn carry_source_gem_data(app: &App, fixture: &Path, out: &mut Vec<(String, Strin
     for name in &lock.source {
         let Some(version) = lock.version_of(name) else { continue };
         let Some(installed) = crate::i18n::gems::installed_gem_locked(&vfs, &roots, lock, name, version) else { continue };
-        let lib = installed.join("lib");
-        if !lib.is_dir() {
-            continue;
+        for subdir in ["lib", "config"] {
+            let dir = installed.join(subdir);
+            if !dir.is_dir() {
+                continue;
+            }
+            let prefix = format!("{}/{name}-{version}/{subdir}/", crate::ingest::source_gems_mount());
+            let mut found = Vec::new();
+            walk_dir_into_skipping(&dir, &prefix, &["node_modules", "tmp", "log", "coverage"], &mut found)?;
+            found.retain(|(rel, _)| {
+                let file = rel.rsplit('/').next().unwrap_or(rel);
+                // Not a file reached through a symlink: its target may lie outside the gem.
+                let linked = {
+                    let mut at = dir.clone();
+                    rel.strip_prefix(&prefix).unwrap_or(rel).split('/').any(|part| {
+                        at.push(part);
+                        fs::symlink_metadata(&at).is_ok_and(|m| m.file_type().is_symlink())
+                    })
+                };
+                !linked && !rel.ends_with(".rb") && !rel.ends_with(".rbs") && !secret(file)
+            });
+            out.extend(found);
         }
-        let prefix = format!("{}/{name}-{version}/lib/", crate::ingest::source_gems_mount());
-        let mut found = Vec::new();
-        walk_dir_into_skipping(&lib, &prefix, &["node_modules", "tmp", "log", "coverage"], &mut found)?;
-        found.retain(|(rel, _)| {
-            let file = rel.rsplit('/').next().unwrap_or(rel);
-            // Not a file reached through a symlink: its target may lie outside the gem.
-            let linked = {
-                let mut at = lib.clone();
-                rel.strip_prefix(&prefix).unwrap_or(rel).split('/').any(|part| {
-                    at.push(part);
-                    fs::symlink_metadata(&at).is_ok_and(|m| m.file_type().is_symlink())
-                })
-            };
-            !linked && !rel.ends_with(".rb") && !rel.ends_with(".rbs") && !secret(file)
-        });
-        out.extend(found);
     }
     Ok(())
 }
