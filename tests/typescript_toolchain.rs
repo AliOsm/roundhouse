@@ -46,6 +46,9 @@ mod active_storage_tables_app;
 #[path = "support/safe_navigation_app.rs"]
 #[allow(dead_code)]
 mod safe_navigation_app;
+#[path = "support/module_methods_app.rs"]
+#[allow(dead_code)]
+mod module_methods_app;
 #[path = "support/record_time_iso8601_app.rs"]
 #[allow(dead_code)]
 mod record_time_iso8601_app;
@@ -1291,6 +1294,16 @@ fn real_blog_active_storage_tables_run() {
     assert!(errors.is_empty(), "{errors:?}");
     assert_tsc_passes("real-blog with Active Storage tables", &emitted);
     assert_node_test_passes("real-blog with Active Storage tables", &emitted);
+}
+
+/// #1908: the methods of the modules a model includes answer on it as Rails 8.1.4's do (`module_methods_app`).
+#[test]
+#[ignore]
+fn real_blog_module_methods_run() {
+    let (emitted, errors) = module_methods_app::app().emit(roundhouse::project::BuildTarget::Typescript);
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_tsc_passes("real-blog with a model's modules", &emitted);
+    assert_node_test_passes("real-blog with a model's modules", &emitted);
 }
 
 /// #1266: a class-side ivar and a class method of one name stay two members, as CRuby keeps them (`class_side_ivars_app`).

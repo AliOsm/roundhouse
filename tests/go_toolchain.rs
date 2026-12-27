@@ -29,6 +29,9 @@ mod active_storage_tables_app;
 #[path = "support/safe_navigation_app.rs"]
 #[allow(dead_code)]
 mod safe_navigation_app;
+#[path = "support/module_methods_app.rs"]
+#[allow(dead_code)]
+mod module_methods_app;
 #[path = "support/record_time_iso8601_app.rs"]
 #[allow(dead_code)]
 mod record_time_iso8601_app;
@@ -1559,4 +1562,21 @@ fn real_blog_active_storage_tables_run() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     let passed = stdout.matches("--- PASS: ").count();
     assert!(output.status.success() && passed == 2, "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+}
+
+/// #1908: the methods of the modules a model includes answer on it as Rails 8.1.4's do (`module_methods_app`).
+#[test]
+#[ignore]
+fn real_blog_module_methods_run() {
+    let (emitted, errors) = module_methods_app::app().emit(roundhouse::project::BuildTarget::Go);
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_go_passes("module methods", &emitted);
+    let output = Command::new("go")
+        .args(["test", "-count=1", "-v", "-run", "Module", "./app/v2/"])
+        .current_dir(&*emitted)
+        .output()
+        .expect("run go test");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let passed = stdout.matches("--- PASS: ").count();
+    assert!(output.status.success() && passed == 3, "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
 }

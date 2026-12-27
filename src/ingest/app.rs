@@ -565,7 +565,7 @@ fn opening_file<'s>(lc: &LibraryClass, sources: &'s [crate::span::SourceFile]) -
 /// each group is kept. From the App's sources: the registry is drained by
 /// the time the splices run. It takes those two fields rather than the App,
 /// so a splice can change the App's other fields while it reads them.
-fn openings_gem_first<'a>(library_classes: &'a [LibraryClass], sources: &[crate::span::SourceFile]) -> Vec<&'a LibraryClass> {
+pub(super) fn openings_gem_first<'a>(library_classes: &'a [LibraryClass], sources: &[crate::span::SourceFile]) -> Vec<&'a LibraryClass> {
     let from_source_gem =
         |lc: &LibraryClass| opening_file(lc, sources).is_some_and(super::absence_guards::is_source_gem_path);
     let mut openings: Vec<&LibraryClass> = library_classes.iter().collect();
@@ -5516,8 +5516,8 @@ fn decline_owned_validate_calls(
 /// and instance methods at runtime — only the `included do` block is
 /// inert there (the emitted module has no ActiveSupport::Concern, so
 /// its DSL never ran; that's exactly the half this splice supplies).
-/// Strict targets get the DSL items the same way; module
-/// methods-via-include remain their separate, ledger-visible gap.
+/// Strict targets get the DSL items the same way, and the module's
+/// instance methods from `module_methods::copy_into_models`.
 fn splice_concerns_into_models(
     app: &mut App,
     carriers: &[ConcernClassMethodSpans],
@@ -7681,8 +7681,8 @@ fn carry_included_block_layouts_into_controllers(app: &mut App) {
 /// `to_param` (`lower::model_to_library::markers::push_to_param_method`),
 /// skipped only for a model whose body defines one. On the ruby target
 /// that default sat in the class, ahead of the module in Ruby's lookup,
-/// and answered `id.to_s`. The strict targets carry no module instance
-/// methods, so it was the only `to_param` they had. The view and route
+/// and answered `id.to_s`. The strict targets have a module's methods from
+/// `module_methods` only after the lowerings below read the body. The view and route
 /// lowerings read the same model body to decide that a record fills its
 /// segment with `to_param` rather than its id.
 ///

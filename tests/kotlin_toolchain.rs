@@ -27,6 +27,9 @@ mod active_storage_tables_app;
 #[path = "support/safe_navigation_app.rs"]
 #[allow(dead_code)]
 mod safe_navigation_app;
+#[path = "support/module_methods_app.rs"]
+#[allow(dead_code)]
+mod module_methods_app;
 #[path = "support/false_or_default_app.rs"]
 #[allow(dead_code)]
 mod false_or_default_app;
@@ -467,4 +470,24 @@ fn real_blog_active_storage_tables_run() {
     assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
     let report = std::fs::read_to_string(emitted.join("build/test-results/test/TEST-roundhouse.ArticleTest.xml")).expect("test report");
     assert_eq!(parse_testsuite_count(&report), 2, "{report}");
+}
+
+/// #1908: the methods of the modules a model includes answer on it as Rails 8.1.4's do (`module_methods_app`).
+#[test]
+#[ignore]
+fn real_blog_module_methods_run() {
+    let (emitted, errors) = module_methods_app::app().emit(roundhouse::project::BuildTarget::Kotlin);
+    assert!(errors.is_empty(), "{errors:?}");
+    let output = Command::new("gradle")
+        .args(["--no-daemon", "--console=plain", "test", "--tests", "*ArticleTest"])
+        .current_dir(&*emitted)
+        .output()
+        .expect("run gradle test");
+    assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+    let ran: usize = ["ArticleTest"]
+        .iter()
+        .map(|class| std::fs::read_to_string(emitted.join(format!("build/test-results/test/TEST-roundhouse.{class}.xml"))).expect("test report"))
+        .map(|report| parse_testsuite_count(&report))
+        .sum();
+    assert_eq!(ran, 3);
 }

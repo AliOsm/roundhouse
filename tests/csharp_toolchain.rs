@@ -24,6 +24,9 @@ mod active_storage_tables_app;
 #[path = "support/safe_navigation_app.rs"]
 #[allow(dead_code)]
 mod safe_navigation_app;
+#[path = "support/module_methods_app.rs"]
+#[allow(dead_code)]
+mod module_methods_app;
 #[path = "support/i18n_locales_app.rs"]
 #[allow(dead_code)]
 mod i18n_locales_app;
@@ -355,4 +358,19 @@ fn real_blog_active_storage_tables_run() {
         .expect("run dotnet test");
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(output.status.success() && parse_passed_count(&stdout) == Some(2), "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+}
+
+/// #1908: the methods of the modules a model includes answer on it as Rails 8.1.4's do (`module_methods_app`).
+#[test]
+#[ignore]
+fn real_blog_module_methods_run() {
+    let (emitted, errors) = module_methods_app::app().emit(roundhouse::project::BuildTarget::CSharp);
+    assert!(errors.is_empty(), "{errors:?}");
+    let output = Command::new("dotnet")
+        .args(["test", "tests", "--nologo", "--filter", "ArticleTest"])
+        .current_dir(&*emitted)
+        .output()
+        .expect("run dotnet test");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success() && parse_passed_count(&stdout) == Some(3), "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
 }

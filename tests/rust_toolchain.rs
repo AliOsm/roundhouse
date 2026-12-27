@@ -34,6 +34,9 @@ mod active_storage_tables_app;
 #[path = "support/safe_navigation_app.rs"]
 #[allow(dead_code)]
 mod safe_navigation_app;
+#[path = "support/module_methods_app.rs"]
+#[allow(dead_code)]
+mod module_methods_app;
 #[path = "support/record_time_iso8601_app.rs"]
 #[allow(dead_code)]
 mod record_time_iso8601_app;
@@ -1175,6 +1178,17 @@ fn real_blog_active_storage_tables_run() {
     let output = Command::new("cargo").args(["test", "active_storage"]).current_dir(&*emitted).output().expect("run cargo test");
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(output.status.success() && stdout.contains("2 passed"), "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+}
+
+/// #1908: the methods of the modules a model includes answer on it as Rails 8.1.4's do (`module_methods_app`).
+#[test]
+#[ignore]
+fn real_blog_module_methods_run() {
+    let (emitted, errors) = module_methods_app::app().emit(roundhouse::project::BuildTarget::Rust);
+    assert!(errors.is_empty(), "{errors:?}");
+    let output = Command::new("cargo").args(["test", "module"]).current_dir(&*emitted).output().expect("run cargo test");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success() && stdout.contains("3 passed"), "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
 }
 
 /// #530: a session read kept in a local is asked for nil, converted and called as the String or nil it is.

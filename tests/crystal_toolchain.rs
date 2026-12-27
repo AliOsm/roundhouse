@@ -38,6 +38,9 @@ mod active_storage_tables_app;
 #[path = "support/safe_navigation_app.rs"]
 #[allow(dead_code)]
 mod safe_navigation_app;
+#[path = "support/module_methods_app.rs"]
+#[allow(dead_code)]
+mod module_methods_app;
 #[path = "support/record_time_iso8601_app.rs"]
 #[allow(dead_code)]
 mod record_time_iso8601_app;
@@ -851,4 +854,23 @@ fn real_blog_active_storage_tables_run() {
         .expect("run crystal spec");
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(output.status.success() && stdout.contains("2 examples, 0 failures, 0 errors, 0 pending"), "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+}
+
+/// #1908: the methods of the modules a model includes answer on it as Rails 8.1.4's do (`module_methods_app`).
+#[test]
+#[ignore]
+fn real_blog_module_methods_run() {
+    for app in [module_methods_app::app(), module_methods_app::inherited_super_app()] {
+        let (emitted, errors) = app.emit(roundhouse::project::BuildTarget::Crystal);
+        assert!(errors.is_empty(), "{errors:?}");
+        shards_install(&emitted);
+        let output = Command::new("crystal")
+            .args(["spec", "--no-color"])
+            .current_dir(&*emitted)
+            .env("CRYSTAL_CACHE_DIR", emitted.join(".crystal-cache"))
+            .output()
+            .expect("run crystal spec");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success() && stdout.contains(" 0 failures, 0 errors, 0 pending"), "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+    }
 }

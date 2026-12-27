@@ -244,7 +244,15 @@ pub fn analyze_and_lower_for(app: &mut App, target: crate::build_target::BuildTa
         refused.extend(crate::lower::model_to_library::schema::temporal_attribute_default_diagnostics(app, target.as_str()));
         refused.extend(crate::lower::model_to_library::schema::enum_label_spells_value_diagnostics(app, target.as_str()));
     }
+    let strict = !ruby_family && !matches!(target, crate::build_target::BuildTarget::Blog | crate::build_target::BuildTarget::Futamura);
+    if strict {
+        // Not beside `copy_down`: the passes since then may still give a module a method.
+        refused.extend(crate::ingest::module_methods::copy_into_models(app, target.as_str()));
+    }
     refused.extend(analyze_and_lower_with_target(app, target));
+    if strict {
+        crate::ingest::module_methods::drop_included(app);
+    }
     refused
 }
 
