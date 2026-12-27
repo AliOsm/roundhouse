@@ -40,7 +40,7 @@ when "--check"
 when "--work"
   want = worked(Enqueuer.handlers)
   got = worked(JSON.parse(File.read(ARGV[1])))
-  abort "the worker ran\n#{got.join("\n")}\nof the emitted rows, and of its own\n#{want.join("\n")}" unless got == want && got.size == 8
+  abort "the worker ran\n#{got.join("\n")}\nof the emitted rows, and of its own\n#{want.join("\n")}" unless got == want && got.size == 9
 else
   File.write(file, text)
   puts worked(Enqueuer.handlers)

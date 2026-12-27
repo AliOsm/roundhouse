@@ -8,16 +8,18 @@
 //! # Boundary
 //!
 //! * The gem is in `Gemfile.lock` and the schema has its `delayed_jobs`, on which `Delayed::Job` is a model.
-//! * An argument is nil, true, false, a number, a String, a Symbol, a saved record, or an Array or a Hash of these; the runtime
-//!   raises ArgumentError for another.
+//! * The receiver is a record or a class, and an argument nil, true, false, a number, a String, a Symbol, a saved record, or an
+//!   Array or a Hash of these. Another is reported where its type is known ([`refusals`]), and an ArgumentError where it is not.
 //! * Left as written, so reported: `Mailer.delay` (the gem delivers what its message answers), keyword, splat and block
 //!   arguments, an option other than `queue:`, `priority:` and `run_at:`, `handle_asynchronously`, and `Delayed::Job.enqueue`.
 //! * The worker, its plugins and its hooks are the gem's.
 
 use crate::App;
 use crate::dialect::MethodReceiver;
+use crate::diagnostic::Diagnostic;
 use crate::expr::{Expr, ExprNode, Literal};
 use crate::ident::{ClassId, Symbol};
+use crate::ty::Ty;
 
 const TABLE: &str = "delayed_jobs";
 
@@ -38,12 +40,7 @@ pub(crate) fn expand(app: &mut App) {
     let mailers = mailers(app);
     let models: crate::det::HashSet<ClassId> = app.models.iter().map(|m| m.name.clone()).collect();
     crate::lower::for_each_sided_hook_body(app, &mut |owner, side, body| {
-        let own = owner.filter(|o| models.contains(*o)).and_then(|o| match side {
-            Some(MethodReceiver::Instance) => Some(expr(ExprNode::SelfRef)),
-            Some(MethodReceiver::Class) => Some(constant(o.0.as_str())),
-            None => None,
-        });
-        rewrite(body, own.as_ref(), &mailers);
+        rewrite(body, side.filter(|_| owner.is_some_and(|o| models.contains(o))), &mailers);
     });
 }
 
@@ -86,7 +83,8 @@ fn is_option(key: &Expr) -> bool {
     matches!(&*key.node, ExprNode::Lit { value: Literal::Sym { value } } if ["queue", "priority", "run_at"].contains(&value.as_str()))
 }
 
-fn rewrite(e: &mut Expr, own: Option<&Expr>, mailers: &crate::det::HashSet<String>) {
+/// `own`: the side `self` is on, in a model's method.
+fn rewrite(e: &mut Expr, own: Option<MethodReceiver>, mailers: &crate::det::HashSet<String>) {
     e.node.for_each_child_mut(&mut |child| rewrite(child, own, mailers));
     let Some(call) = delayed(e, own, mailers) else { return };
     let span = e.span;
@@ -103,13 +101,17 @@ fn rewrite(e: &mut Expr, own: Option<&Expr>, mailers: &crate::det::HashSet<Strin
     place(e, span);
 }
 
-fn delayed(e: &Expr, own: Option<&Expr>, mailers: &crate::det::HashSet<String>) -> Option<Expr> {
+fn delayed(e: &Expr, own: Option<MethodReceiver>, mailers: &crate::det::HashSet<String>) -> Option<Expr> {
     let ExprNode::Send { recv: Some(proxy), method: message, args, block: None, .. } = &*e.node else { return None };
     let ExprNode::Send { recv: target, method, args: options, block: None, .. } = &*proxy.node else { return None };
     if method.as_str() != "delay" {
         return None;
     }
-    let target = target.as_ref().or(own)?.clone();
+    let target = target.clone().unwrap_or_else(|| expr(ExprNode::SelfRef));
+    let on_self = matches!(&*target.node, ExprNode::SelfRef);
+    if on_self && own.is_none() {
+        return None;
+    }
     let class = match &*target.node {
         ExprNode::Const { path } => Some(path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("::")),
         _ => None,
@@ -148,6 +150,10 @@ fn delayed(e: &Expr, own: Option<&Expr>, mailers: &crate::det::HashSet<String>) 
     let name = expr(ExprNode::Lit { value: Literal::Sym { value: message.clone() } });
     let list = expr(ExprNode::Array { elements: args.clone(), style: Default::default() });
     let handler = match &class {
+        // The name `self` has: a subclass's call is the subclass's.
+        None if on_self && own == Some(MethodReceiver::Class) => {
+            send(constant("Delayed::Handler"), "of_class", vec![send(expr(ExprNode::SelfRef), "name", Vec::new(), None), name, list], None)
+        }
         Some(class) => send(constant("Delayed::Handler"), "of_class", vec![expr(ExprNode::Lit { value: Literal::Str { value: class.clone() } }), name, list], None),
         None => send(constant("Delayed::Handler"), "of_record", vec![target.clone(), name, list], None),
     };
@@ -163,4 +169,53 @@ fn delayed(e: &Expr, own: Option<&Expr>, mailers: &crate::det::HashSet<String>) 
     }
     stmts.push(call);
     Some(expr(ExprNode::Seq { exprs: stmts }))
+}
+
+/// The values a row is not written for, read off the types.
+pub(crate) fn refusals(app: &App) -> Vec<Diagnostic> {
+    let mut out = Vec::new();
+    if !app.models.iter().any(|m| m.name.0.as_str() == "Delayed::Job") {
+        return out;
+    }
+    let models: crate::det::HashSet<&str> = app.models.iter().map(|m| m.name.0.as_str()).collect();
+    crate::lower::for_each_owned_hook_body_ref(app, &mut |_, body| find(body, &models, &mut out));
+    out
+}
+
+fn find(e: &Expr, models: &crate::det::HashSet<&str>, out: &mut Vec<Diagnostic>) {
+    e.node.for_each_child(&mut |child| find(child, models, out));
+    let ExprNode::Send { recv: Some(recv), method, args, .. } = &*e.node else { return };
+    let ExprNode::Const { path } = &*recv.node else { return };
+    if path.iter().map(|s| s.as_str()).ne(["Delayed", "Handler"]) {
+        return;
+    }
+    let [target, _, list] = args.as_slice() else { return };
+    let record = |ty: &Ty| matches!(ty, Ty::Class { id, .. } if models.contains(id.0.as_str()));
+    let mut refuse = |what: &str, ty: &Ty| {
+        out.push(Diagnostic::unsupported(e.span, None, "delayed_job", format!("`delay` {what} {} is not modeled", crate::ide::render_ty(ty))));
+    };
+    if method.as_str() == "of_record" {
+        if let Some(ty) = target.ty.as_ref().filter(|ty| !holds(ty, &record)) {
+            refuse("on", ty);
+        }
+    }
+    let ExprNode::Array { elements, .. } = &*list.node else { return };
+    let value = |ty: &Ty| record(ty) || matches!(ty, Ty::Int | Ty::Float | Ty::Bool | Ty::Str | Ty::Sym | Ty::Nil);
+    for ty in elements.iter().filter_map(|arg| arg.ty.as_ref()).filter(|ty| !holds(ty, &value)) {
+        refuse("given", ty);
+    }
+}
+
+/// Whether every type `ty` is made of is known to pass, or not known.
+fn holds(ty: &Ty, leaf: &impl Fn(&Ty) -> bool) -> bool {
+    let nested = leaf(&Ty::Int);
+    match ty {
+        Ty::Union { variants } => variants.iter().filter(|v| **v != Ty::Nil).all(|v| holds(v, leaf)),
+        Ty::Array { elem } if nested => holds(elem, leaf),
+        Ty::Hash { key, value } if nested => holds(key, leaf) && holds(value, leaf),
+        Ty::Tuple { elems } if nested => elems.iter().all(|v| holds(v, leaf)),
+        Ty::Record { row } if nested => row.fields.values().all(|v| holds(v, leaf)),
+        Ty::Untyped | Ty::Var { .. } | Ty::SelfInstance => true,
+        _ => leaf(ty),
+    }
 }

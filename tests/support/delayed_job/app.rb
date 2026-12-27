@@ -21,6 +21,7 @@ class Document < ApplicationRecord
   def later = delay(queue: "own").scrape
   def self.collect(count, mode) = RunLog.add("collect #{count.inspect} #{mode.inspect}")
   def self.later_all = delay.collect(3, :all)
+  def self.later_self = self.delay.collect(4, :self)
 end
 # file app/models/enqueuer.rb
 class Enqueuer
@@ -46,6 +47,7 @@ class Enqueuer
     evaluated(one).delay.scrape
     one.later
     Document.later_all
+    Document.later_self
     job = Document.delay(priority: 3).collect(0, nil)
     [
       RunLog.lines.inspect,

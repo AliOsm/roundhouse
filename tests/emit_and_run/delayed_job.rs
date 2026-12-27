@@ -34,6 +34,9 @@ fn a_form_that_is_not_carried_is_reported() {
         "record.delay(attempts: 3).scrape",
         "record.delay.tag(\"a\", 1, deep: 2)",
         "record.delay.join(*[record, []])",
+        "record.delay.tag(\"a\", Time.now, { deep: 1 })",
+        "record.delay.join(record, [Date.new(2025, 1, 2)])",
+        "RunLog.new.delay.to_s",
     ] {
         assert!(!errors_of(call).is_empty(), "{call} is clean");
     }
