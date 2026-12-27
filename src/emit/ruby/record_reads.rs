@@ -2949,17 +2949,15 @@ fn rewrite_folded_multi_hydrate(expr: &mut Expr, hydrate_all_models: &HashSet<Cl
             let assign = Expr::new(
                 s,
                 ExprNode::Assign {
-                    target: LValue::Var { id: res_id, name: res_var.clone() },
+                    target: LValue::Var { id: res_id, name: res_var },
                     value: hydrate_call,
                 },
             );
-            let tail_returns_res = i + 4 == exprs.len() - 1
-                && matches!(&*exprs[i + 4].node, ExprNode::Var { name, .. } if *name == res_var);
-            if tail_returns_res {
-                exprs.splice(i..=i + 4, [assign]);
-            } else {
-                exprs.splice(i..=i + 3, [assign]);
-            }
+            // Always keep any trailing `res_var` expression (`exprs[i + 4]`):
+            // assigning preserves `res_var` for enclosing scopes while the
+            // trailing read avoids Ruby `-wc` "assigned but unused variable"
+            // warnings when `res_var` is the tail return value.
+            exprs.splice(i..=i + 3, [assign]);
         }
         i += 1;
     }
