@@ -9113,6 +9113,9 @@ fn is_html_safe_call(e: &Expr, index: &HashMap<Symbol, ClassId>) -> bool {
         return is_view_helper_element(method.as_str())
             || joined == "ActionView::ViewHelpers" && (is_view_helper_markup(method.as_str()) || method.as_str() == "content_for_get");
     }
+    if joined == "ERB::Util" {
+        return matches!(method.as_str(), "html_escape" | "h" | "html_escape_once");
+    }
     // Not every app helper: one whose every return is plain text is a String Rails escapes.
     if !index.values().any(|cid| cid.0.as_str() == joined) {
         return false;

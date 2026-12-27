@@ -177,13 +177,15 @@ fn spinel_reports_the_ones_it_has_no_runtime_for() {
 #[test]
 fn spinel_writes_a_helpers_markup_once() {
     let page = "<%= sanitize(@article.title) %><%= strip_tags(@article.title) %><%= escape_once(@article.title) %><%= cdata_section(@article.title) %>\
-                <%= truncate(@article.title) %>\n";
+                <%= html_escape_once(@article.title) %><%= ERB::Util.html_escape_once(@article.title) %><%= truncate(@article.title) %>\n";
     let (emitted, errors) = emit_and_run::real_blog().write("app/views/articles/show.html.erb", page).emit(roundhouse::project::BuildTarget::Spinel);
     assert!(errors.is_empty(), "{errors:#?}");
     let view = std::fs::read_to_string(emitted.join("app/views/articles/show.rb")).unwrap();
     for name in ["sanitize", "strip_tags", "escape_once", "cdata_section"] {
         assert!(view.contains(&format!("io << ActionView::ViewHelpers.{name}(")), "{name}: {view}");
     }
+    assert_eq!(view.matches("io << ActionView::ViewHelpers.escape_once(").count(), 2, "{view}");
+    assert!(view.contains("io << ERB::Util.html_escape_once("), "{view}");
     assert!(view.contains("html_escape(ActionView::ViewHelpers.truncate("), "{view}");
 }
 
