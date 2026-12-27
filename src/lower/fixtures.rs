@@ -95,23 +95,37 @@ pub fn lower_fixtures(app: &App) -> LoweredFixtureSet {
 /// Walk `app.library_classes`'s inheritance chain from an STI subclass (e.g.
 /// `Employee < Person`, which ingestion keeps in `library_classes` rather than
 /// `models`) to its concrete base `Model` for column/association lookup.
-fn resolve_sti_base_model<'a>(class: &ClassId, app: &'a App) -> Option<&'a Model> {
-    let mut current = class.0.as_str().trim_start_matches("::");
+pub(crate) fn resolve_sti_base_model<'a>(class: &ClassId, app: &'a App) -> Option<&'a Model> {
+    let mut current = class.0.as_str().trim_start_matches("::").to_string();
     let mut seen = crate::det::HashSet::default();
-    while seen.insert(current) {
+    while seen.insert(current.clone()) {
         let lc = app
             .library_classes
             .iter()
-            .find(|c| c.name.0.as_str().trim_start_matches("::") == current)?;
-        let parent = lc.parent.as_ref()?.0.as_str().trim_start_matches("::");
-        if let Some(model) = app
-            .models
-            .iter()
-            .find(|m| m.name.0.as_str().trim_start_matches("::") == parent)
-        {
-            return (!super::model_to_library::markers::is_abstract_class(model)).then_some(model);
+            .find(|c| c.name.0.as_str().trim_start_matches("::") == current && c.parent.is_some())?;
+        let raw_parent = lc.parent.as_ref()?.0.as_str().trim_start_matches("::");
+        let mut candidates = Vec::new();
+        let mut scope = current.as_str();
+        while let Some((ns, _)) = scope.rsplit_once("::") {
+            candidates.push(format!("{ns}::{raw_parent}"));
+            scope = ns;
         }
-        current = parent;
+        candidates.push(raw_parent.to_string());
+        for cand in &candidates {
+            if let Some(model) = app
+                .models
+                .iter()
+                .find(|m| m.name.0.as_str().trim_start_matches("::") == cand)
+            {
+                return (!super::model_to_library::markers::is_abstract_class(model)).then_some(model);
+            }
+        }
+        let next = candidates.into_iter().find(|cand| {
+            app.library_classes
+                .iter()
+                .any(|c| c.name.0.as_str().trim_start_matches("::") == cand && c.parent.is_some())
+        })?;
+        current = next;
     }
     None
 }
@@ -420,7 +434,12 @@ fn fixture_name_for_target(target_class: &str, app: &App) -> Option<Symbol> {
     {
         return Some(f.name.clone());
     }
-    if app.fixtures.iter().any(|f| f.name.as_str() == fallback) {
+    if app.fixtures.iter().any(|f| {
+        f.name.as_str() == fallback
+            && resolve_fixture_model(f, app)
+                .1
+                .is_none_or(|m| m.name.0.as_str().trim_start_matches("::") != normalized)
+    }) {
         return None;
     }
     Some(Symbol::from(fallback.as_str()))
@@ -751,6 +770,21 @@ mod tests {
             fixture_name_for_target("Admin::Profile", &app_without_model_class),
             Some(Symbol::from("profiles"))
         );
+        let profiles_fixture = app_without_model_class
+            .fixtures
+            .iter()
+            .find(|f| f.name.as_str() == "profiles")
+            .expect("profiles fixture");
+        assert!(
+            matches!(
+                profiles_fixture.accessor_signature(&app_without_model_class.models),
+                Ty::Fn(fn_ty) if matches!(
+                    fn_ty.ret.as_ref(),
+                    Ty::Class { id, .. } if id.0.as_str() == "Admin::Profile"
+                )
+            ),
+            "inferred fixture accessor must return Admin::Profile"
+        );
         let lowered_without_mc = lower_fixtures(&app_without_model_class);
         let profiles = lowered_without_mc
             .fixtures
@@ -799,6 +833,34 @@ mod tests {
         assert!(
             people.records[0].fields.iter().any(|f| f.column.as_str() == "type"),
             "STI subclass fixture must preserve type column"
+        );
+        // Conventional fixture `people.yml` with explicit STI `model_class: Employee`
+        // must still resolve for associations targeting its base model `Person`.
+        assert_eq!(
+            fixture_name_for_target("Person", &app),
+            Some(Symbol::from("people"))
+        );
+        // Go v2 fixture emission must construct STI subclasses with `NewEmployee()`
+        // (initializing the embedded `*Person`) and preserve nullable column converters.
+        let v2_files = crate::emit::go::emit_v2_test_files(&app);
+        let go_fixtures = v2_files
+            .iter()
+            .find(|f| f.path.to_string_lossy().ends_with("fixtures_test.go"))
+            .expect("Go v2 fixtures_test.go");
+        assert!(
+            go_fixtures.content.contains("NewEmployee()"),
+            "Go STI fixture loader must use NewEmployee() constructor:\n{}",
+            go_fixtures.content
+        );
+        assert!(
+            !go_fixtures.content.contains("&Employee{}"),
+            "Go STI fixture loader must not leave embedded *Person nil:\n{}",
+            go_fixtures.content
+        );
+        assert!(
+            go_fixtures.content.contains("OptString(\"Alice\")"),
+            "Go STI fixture loader must apply base model nullable converters:\n{}",
+            go_fixtures.content
         );
 
         // Unrelated explicit model_class still refuses table-name fallback.

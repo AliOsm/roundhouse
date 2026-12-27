@@ -3009,7 +3009,24 @@ impl Fixture {
     /// models stay gradual instead of claiming a nonexistent class.
     pub(crate) fn accessor_signature(&self, models: &[Model]) -> Ty {
         let class = self.class_id();
-        let ret = models.iter().find(|model| model.name == class)
+        let class_norm = class.0.as_str().trim_start_matches("::");
+        let resolved = models
+            .iter()
+            .find(|model| model.name.0.as_str().trim_start_matches("::") == class_norm)
+            .or_else(|| {
+                if self.model_class.is_some() {
+                    return None;
+                }
+                let mut matches = models.iter().filter(|m| {
+                    !crate::lower::model_to_library::markers::is_abstract_class(m)
+                        && m.table.0 == self.name
+                });
+                match (matches.next(), matches.next()) {
+                    (Some(only), None) => Some(only),
+                    _ => None,
+                }
+            });
+        let ret = resolved
             .map(|model| Ty::Class { id: model.name.clone(), args: vec![].into() })
             .unwrap_or(Ty::Untyped);
         Ty::Fn(Box::new(FnTy {
