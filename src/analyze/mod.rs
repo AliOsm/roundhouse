@@ -15568,6 +15568,26 @@ mod guessed_receiver_site_tests {
     }
 
     #[test]
+    fn calls_that_hand_on_other_parameters_are_one_call_reached_from_each() {
+        let mut app = App::default();
+        app.pins_unresolved_params = true;
+        app.library_classes = vec![module("A", &[], vec![method("go")]), module("B", &[], vec![method("go")])];
+        let from = |class: &str| ((ClassId(Symbol::from(class)), Symbol::from("run"), MethodReceiver::Instance), 0);
+        let sites = ["A", "B", "C"].map(|caller| {
+            let mut site = unknown_site("go", vec![Ty::Untyped], SiteRecv::Instance);
+            site.3.forwarded = vec![(0, from(caller))];
+            site
+        });
+        let refs: Vec<&SendSite> = sites.iter().collect();
+        let guesses = GuessedSites::of(&refs, &app);
+        let calls = guesses.calls();
+        assert_eq!(calls.len(), 2, "one call of each class, not one for each caller");
+        let [(0, junction)] = calls[0].1.3.forwarded.as_slice() else { panic!("{:?}", calls[0].1.3.forwarded) };
+        assert!(is_junction(&junction.0));
+        assert_eq!(guesses.forwards, ["A", "B", "C"].map(|caller| (from(caller), junction.clone())));
+    }
+
+    #[test]
     fn a_repeated_untyped_call_is_expanded_once_per_defining_class() {
         let mut app = App::default();
         app.pins_unresolved_params = true;
@@ -15582,7 +15602,7 @@ mod guessed_receiver_site_tests {
         ];
         let refs: Vec<&SendSite> = sites.iter().collect();
         let got: Vec<(String, Vec<Ty>, SiteRecv)> =
-            guessed_receiver_sites(&refs, &app).into_iter().map(|(class, site)| (class.0.as_str().to_string(), site.2.clone(), site.4)).collect();
+            GuessedSites::of(&refs, &app).calls().into_iter().map(|(class, site)| (class.0.as_str().to_string(), site.2.clone(), site.4)).collect();
         let row = |class: &str, ty: Ty, recv: SiteRecv| (class.to_string(), vec![ty], recv);
         assert_eq!(
             got,
