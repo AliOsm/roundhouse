@@ -12,6 +12,29 @@ fn a_serializable_resource_answers_as_the_gem_does() {
     assert!(run.stdout.contains("resource answers OK"), "stdout:\n{}\nstderr:\n{}", run.stdout, run.stderr);
 }
 
+/// A view's text is a template, not Ruby the source walk reads: the use there emitted a call on the gem's class.
+#[test]
+fn a_view_reads_a_resource() {
+    answers::overlay()
+        .edit(
+            "app/views/articles/show.html.erb",
+            "<hr class=\"my-8\">",
+            "<hr class=\"my-8\">\n<script id=\"card\"><%= raw ActiveModelSerializers::SerializableResource.new(@article, serializer: PlainSerializer).to_json %></script>",
+        )
+        .edit(
+            "test/controllers/articles_controller_test.rb",
+            "  test \"should get index\" do",
+            r##"  test "a serializer's text in a view" do
+    get article_url(@article)
+    assert_includes response.body, "<script id=\"card\">{\"id\":#{@article.id},\"title\":\"#{@article.title}\"}</script>"
+  end
+
+  test "should get index" do"##,
+        )
+        .run_test("test/controllers/articles_controller_test.rb")
+        .assert_passes();
+}
+
 /// Not every text: where no typed writer stands only the runtime encoder answers, which the strict targets lack.
 #[test]
 fn a_resources_text_is_written_or_an_error_off_the_ruby_family() {

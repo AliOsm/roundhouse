@@ -267,6 +267,10 @@ pub(super) fn lower_active_model_serializers(app: &mut crate::App, sources: &[So
     let mut rendered: HashSet<ClassId> = HashSet::default();
     let known: HashSet<String> = app.library_classes.iter().map(|c| c.name.0.as_str().to_string()).collect();
     for source in sources {
+        // Not a template's text, which isn't Ruby: its compiled body is read below.
+        if is_template(&source.path) {
+            continue;
+        }
         if !selected.iter().any(|id| source.text.contains(id.0.as_str().rsplit("::").next().unwrap_or(id.0.as_str()))) {
             continue;
         }
@@ -296,12 +300,17 @@ pub(super) fn lower_active_model_serializers(app: &mut crate::App, sources: &[So
             resource_sites.entry(id).or_default().push(Site { options, hash, json, at: place(offset), place: (file, offset as u32) });
         }
     }
+    for view in &mut app.views {
+        let at = super::sources::path_of(view.body.span.file).unwrap_or_else(|| format!("the view {}", view.name));
+        let at = at.find("/app/").map(|i| at[i + 1..].to_string()).unwrap_or(at);
+        view_uses(&mut view.body, &selected, &at, &mut used, &mut resource_sites);
+    }
     // A site the visit let through is the rewrite's only if the rewrite
     // reaches it: one in a body it doesn't walk would still call the
     // gem's class once S is lowered.
     let held: HashSet<(FileId, u32)> = resource_sites.values().flatten().map(|s| s.place).collect();
     let mut reached: HashSet<(FileId, u32)> = HashSet::default();
-    for_each_rewritten_body(app, &mut |body| {
+    for_each_resource_body(app, &mut |body| {
         each_resource(body, &held, &mut |resource, _| {
             reached.insert((resource.span.file, resource.span.start));
         });
@@ -420,8 +429,50 @@ pub(super) fn lower_active_model_serializers(app: &mut crate::App, sources: &[So
     // serializer that reads `scope` reads nil at one with none, as
     // `S.new(x)` does.
     let lowered: HashMap<String, ScopeReads> = decls.iter().map(|(id, d)| (id.0.as_str().to_string(), d.reads)).collect();
-    for_each_rewritten_body(app, &mut |body| rewrite_resources(body, &lowered, &held));
+    for_each_resource_body(app, &mut |body| rewrite_resources(body, &lowered, &held));
     Ok(())
+}
+
+fn is_template(path: &str) -> bool {
+    path.contains("views/") && !path.ends_with(".rb")
+}
+
+fn view_uses(
+    body: &mut Expr,
+    selected: &HashSet<ClassId>,
+    at: &str,
+    used: &mut HashMap<ClassId, String>,
+    sites: &mut HashMap<ClassId, Vec<Site>>,
+) {
+    fn mentions(expr: &Expr, out: &mut Vec<ClassId>) {
+        if let ExprNode::Const { path } = &*expr.node {
+            out.push(ClassId(Symbol::from(const_name(path))));
+        }
+        expr.node.for_each_child(&mut |c| mentions(c, out));
+    }
+    let mut named = Vec::new();
+    mentions(body, &mut named);
+    named.retain(|id| selected.contains(id));
+    if named.is_empty() {
+        return;
+    }
+    each_resource(body, &HashSet::default(), &mut |resource, answers| {
+        let Some(read) = resource_new(resource) else { return };
+        let id = ClassId(Symbol::from(read.class.as_str()));
+        if let Some(i) = named.iter().position(|n| *n == id) {
+            named.swap_remove(i);
+            sites.entry(id).or_default().push(Site {
+                options: read.options,
+                hash: answers.contains(&Answer::Hash),
+                json: answers.contains(&Answer::Json),
+                at: at.to_string(),
+                place: (resource.span.file, resource.span.start),
+            });
+        }
+    });
+    for id in named {
+        used.entry(id).or_insert_with(|| at.to_string());
+    }
 }
 
 fn const_name(path: &[Symbol]) -> String {
@@ -1010,6 +1061,11 @@ fn serializer_new(resource: &Expr, lowered: &HashMap<String, ScopeReads>) -> Opt
     }
     let new = ExprNode::Send { recv: Some(class_expr), method: Symbol::from("new"), args, block: None, parenthesized: true };
     Some((Expr::new(span, new), adapter))
+}
+
+fn for_each_resource_body(app: &mut crate::App, f: &mut dyn FnMut(&mut Expr)) {
+    for_each_rewritten_body(app, f);
+    app.views.iter_mut().for_each(|view| f(&mut view.body));
 }
 
 /// The bodies the resource rewrite walks: controller actions and class
