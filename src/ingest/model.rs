@@ -84,7 +84,9 @@ fn ingest_registered_model(
     // must ingest as `Admin::Report` (the compound `class Admin::Report`
     // spelling already carries its path). Falls back to the scopeless
     // finder for shapes the scoped walk doesn't cover.
-    let (scope, nesting, class) = match super::util::primary_class_with_nesting(&root) {
+    let (scope, nesting, class) = match super::library_class::primary_model_class_with_nesting(&root, model_bases)
+        .or_else(|| super::util::primary_class_with_nesting(&root))
+    {
         Some((s, n, c)) => (s, n, Some(c)),
         None => (Vec::new(), Vec::new(), find_first_class(&root)),
     };
