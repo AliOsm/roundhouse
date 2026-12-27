@@ -4326,20 +4326,39 @@ fn render_scope_delegate(
         return Err("a keyword named `klass` would shadow Relation#klass".into());
     }
     // Positional display names: the models' own param name where every
-    // shape agrees at that position, `a<i>` otherwise (or when the name
-    // would shadow Relation#klass in the forward).
-    let pos_names: Vec<String> = (0..n_max)
-        .map(|i| {
-            let mut names = shapes
-                .iter()
-                .filter_map(|(_, s)| s.positionals.get(i).map(|p| p.name.as_str()));
-            let n = match names.next() {
-                Some(first) if names.all(|other| other == first) => first.to_string(),
-                _ => format!("a{i}"),
-            };
-            if n == "klass" { format!("a{i}") } else { n }
-        })
+    // shape agrees at that position, falling back to a fresh `a<i>` when
+    // shapes disagree or when the name would shadow `Relation#klass`,
+    // collide with a keyword in `kw_union`, or duplicate an earlier
+    // positional parameter.
+    let mut reserved: crate::det::HashSet<String> = kw_union
+        .iter()
+        .map(|k| k.name.as_str().to_string())
         .collect();
+    reserved.insert("klass".to_string());
+    let mut pos_names: Vec<String> = Vec::with_capacity(n_max);
+    for i in 0..n_max {
+        let mut names = shapes
+            .iter()
+            .filter_map(|(_, s)| s.positionals.get(i).map(|p| p.name.as_str()));
+        let preferred = match names.next() {
+            Some(first) if names.all(|other| other == first) => Some(first.to_string()),
+            _ => None,
+        };
+        let chosen = match preferred {
+            Some(n) if !reserved.contains(&n) => n,
+            _ => {
+                let mut candidate = format!("a{i}");
+                let mut suffix = 0usize;
+                while reserved.contains(&candidate) {
+                    candidate = format!("a{i}_{suffix}");
+                    suffix += 1;
+                }
+                candidate
+            }
+        };
+        reserved.insert(chosen.clone());
+        pos_names.push(chosen);
+    }
     let mut s = String::new();
     let mut decl: Vec<String> = pos_names
         .iter()
@@ -23400,4 +23419,65 @@ fn source_ordered_initializer(init: &Expr) -> bool {
             ExprNode::Assign { target: LValue::Var { name, .. }, .. } => name.as_str().starts_with("@@"),
             _ => false,
         }
+}
+
+#[cfg(test)]
+mod scope_delegate_param_collision_tests {
+    use super::*;
+    use crate::dialect::Param;
+
+    fn kw_param(name: &str) -> Param {
+        Param {
+            keyword: true,
+            ..Param::positional(Symbol::from(name))
+        }
+    }
+
+    #[test]
+    fn positional_param_avoids_colliding_with_keyword_union() {
+        let model_a = ClassId(Symbol::from("Grant"));
+        let model_b = ClassId(Symbol::from("Session"));
+        let params_a = vec![Param::positional(Symbol::from("now"))];
+        let params_b = vec![kw_param("now")];
+        let rendered = render_scope_delegate(
+            "expired",
+            &[(&model_a, params_a.as_slice()), (&model_b, params_b.as_slice())],
+        )
+        .expect("delegate renders");
+        let header = rendered.lines().next().expect("def header").trim();
+        assert_eq!(header, "def expired(a0 = SCOPE_UNSET, now: SCOPE_UNSET)");
+        assert!(rendered.contains("if SCOPE_UNSET.equal?(now)"));
+        assert!(rendered.contains("if SCOPE_UNSET.equal?(a0)"));
+    }
+
+    #[test]
+    fn fallback_positional_avoids_colliding_with_keyword_or_earlier_positional() {
+        let model_a = ClassId(Symbol::from("Grant"));
+        let model_b = ClassId(Symbol::from("Session"));
+        let params_a = vec![Param::positional(Symbol::from("a0"))];
+        let params_b = vec![kw_param("a0")];
+        let rendered = render_scope_delegate(
+            "expired",
+            &[(&model_a, params_a.as_slice()), (&model_b, params_b.as_slice())],
+        )
+        .expect("delegate renders");
+        let header = rendered.lines().next().expect("def header").trim();
+        assert_eq!(header, "def expired(a0_0 = SCOPE_UNSET, a0: SCOPE_UNSET)");
+
+        let pair_a = vec![
+            Param::positional(Symbol::from("a1")),
+            Param::positional(Symbol::from("x")),
+        ];
+        let pair_b = vec![
+            Param::positional(Symbol::from("a1")),
+            Param::positional(Symbol::from("y")),
+        ];
+        let rendered_pair = render_scope_delegate(
+            "pair",
+            &[(&model_a, pair_a.as_slice()), (&model_b, pair_b.as_slice())],
+        )
+        .expect("pair delegate renders");
+        let pair_header = rendered_pair.lines().next().expect("def header").trim();
+        assert_eq!(pair_header, "def pair(a1 = SCOPE_UNSET, a1_0 = SCOPE_UNSET)");
+    }
 }
