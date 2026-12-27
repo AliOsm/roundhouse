@@ -533,6 +533,10 @@ mod built_send_subclass_app;
 mod built_send_subclass;
 #[path = "spinel_toolchain/index_with.rs"]
 mod index_with;
+#[path = "support/controller_url_for_app.rs"]
+mod controller_url_for_app;
+#[path = "spinel_toolchain/controller_url_for.rs"]
+mod controller_url_for;
 #[path = "support/redirect_back_host_app.rs"]
 mod redirect_back_host_app;
 #[path = "spinel_toolchain/redirect_back_host.rs"]
