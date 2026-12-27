@@ -192,6 +192,8 @@ module ActiveRecord
     def _lock_row: ((bool | String)? lock) -> nil
     def self.delete_all: () -> Integer
     def self.update_counters: (Integer | String id, Hash[Symbol, untyped] counters) -> Integer
+    def self._update_counters: (Integer | String id, Hash[Symbol, untyped] counters, Array[String] touched) -> Integer
+    def self._touched_columns: (untyped touch) -> Array[String]
     def self.increment_counter: (Symbol | String counter_name, Integer | String id, ?by: Integer, ?touch: untyped) -> Integer
     def self.decrement_counter: (Symbol | String counter_name, Integer | String id, ?by: Integer, ?touch: untyped) -> Integer
     def self.upsert: (Hash[Symbol | String, untyped] attrs, ?unique_by: (String | Symbol | Array[Symbol | String]), ?on_duplicate: String?, ?update_only: (String | Symbol | Array[Symbol | String])?, ?returning: untyped, ?record_timestamps: bool?) -> ActiveRecord::Result
