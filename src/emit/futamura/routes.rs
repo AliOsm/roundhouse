@@ -502,6 +502,7 @@ pub fn plan(lowered: &App, diags: &[Diagnostic], gaps: &[(String, String)]) -> R
     // clear nor shadow overlapping routes declared after them.
     let guard_class = crate::lower::route_guards::GUARD_CLASS;
     let mut guard_clean_cache: HashMap<usize, bool> = HashMap::default();
+    let mut asked = crate::lower::route_guards::Guards::of(&lowered.routes.entries);
     for r in &mut all {
         let refused_for_guards = r
             .refused
@@ -513,7 +514,7 @@ pub fn plan(lowered: &App, diags: &[Diagnostic], gaps: &[(String, String)]) -> R
         let guard_indices: Option<Vec<usize>> = r
             .guards
             .iter()
-            .map(|g| crate::lower::route_guards::guard_index(&lowered.routes.entries, g))
+            .map(|g| asked.index(g))
             .collect();
         let Some(indices) = guard_indices else { continue };
         let guards_clean = indices.iter().all(|&idx| {
