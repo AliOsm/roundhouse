@@ -310,7 +310,7 @@ module Rails
 
       RoutePathSpec = Struct.new(:spec) do
         def names
-          spec.to_s.scan(/[:*]([a-zA-Z_]\w*)/).flatten
+          spec.to_s.scan(/[:*](\w+)/).flatten
         end
 
         def required_names
@@ -318,7 +318,7 @@ module Rails
           while stripped.include?("(")
             break unless stripped.gsub!(/\([^()]*\)/, "")
           end
-          stripped.scan(/[:*]([a-zA-Z_]\w*)/).flatten
+          stripped.scan(/[:*](\w+)/).flatten
         end
       end
       RouteDescriptor = Struct.new(:verb, :path, :defaults, :name, :internal)

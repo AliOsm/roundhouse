@@ -73,6 +73,7 @@ module ActiveRecord
     # defaults to `nil` on models without `encrypts` declarations.
     def self.encrypted_attributes
       return @encrypted_attributes if instance_variable_defined?(:@encrypted_attributes)
+      return superclass.encrypted_attributes if superclass.respond_to?(:encrypted_attributes)
       nil
     end
 
@@ -93,11 +94,11 @@ module ActiveRecord
       # Not respond_to?: an app's `respond_to_missing?` that takes every predicate made each association rich text.
       slots = if sname.start_with?("rich_text_") && method_defined?(:"#{sname}_loaded?")
         attr = sname.delete_prefix("rich_text_")
-        [:"@__rich_text_#{attr}_loaded", :"@__rich_text_#{attr}", -sname].freeze
+        [:"@__rich_text_#{attr}_loaded", :"@__rich_text_#{attr}", -sname, nil].freeze
       elsif method_defined?(:"rich_text_#{sname}_loaded?")
-        [:"@__rich_text_#{sname}_loaded", :"@__rich_text_#{sname}", -"rich_text_#{sname}"].freeze
+        [:"@__rich_text_#{sname}_loaded", :"@__rich_text_#{sname}", -"rich_text_#{sname}", nil].freeze
       else
-        [:"@#{sname}_loaded", :"@#{sname}_cache", -sname].freeze
+        [:"@#{sname}_loaded", :"@#{sname}_cache", -sname, :"@__held_#{sname}"].freeze
       end
       key = name.is_a?(Symbol) ? name : -sname
       cache[key] = slots
@@ -2237,6 +2238,7 @@ module ActiveRecord
         @loaded_ivar = slots[0]
         @cache_ivar = slots[1]
         @reader_name = slots[2]
+        @held_ivar = slots[3]
       end
 
       def loaded?
@@ -2244,13 +2246,14 @@ module ActiveRecord
       end
 
       def target
-        val = @owner.instance_variable_get(@cache_ivar)
-        return val if loaded?
-        return val if val.is_a?(Array)
-        if @owner.class.respond_to?(:reflect_on_association) &&
+        return @owner.instance_variable_get(@cache_ivar) if loaded?
+        if @held_ivar &&
+           @owner.class.respond_to?(:reflect_on_association) &&
            (refl = @owner.class.reflect_on_association(@reader_name.to_sym)) &&
            (refl.macro == :has_many || refl.macro == :has_and_belongs_to_many)
-          return @owner.instance_variable_set(@cache_ivar, [])
+          held = @owner.instance_variable_get(@held_ivar)
+          return held if held.is_a?(Array)
+          return @owner.instance_variable_set(@held_ivar, [])
         end
         nil
       end
@@ -2258,6 +2261,7 @@ module ActiveRecord
       def target=(value)
         @owner.instance_variable_set(@cache_ivar, value)
         @owner.instance_variable_set(@loaded_ivar, true)
+        @owner.instance_variable_set(@held_ivar, nil) if @held_ivar && @owner.instance_variable_defined?(@held_ivar)
       end
 
       def reader
@@ -2268,6 +2272,7 @@ module ActiveRecord
       def reset
         @owner.instance_variable_set(@loaded_ivar, false)
         @owner.instance_variable_set(@cache_ivar, nil)
+        @owner.instance_variable_set(@held_ivar, nil) if @held_ivar && @owner.instance_variable_defined?(@held_ivar)
         nil
       end
     end
