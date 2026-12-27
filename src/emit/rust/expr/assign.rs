@@ -20,6 +20,12 @@ pub(super) fn emit_assign(target: &LValue, value: &Expr) -> String {
         && matches!(value.hint(), Some(crate::expr::IrHint::MutableStringLiteral | crate::expr::IrHint::FrozenStringLiteral))
     {
         format!("String::from({})", emit_expr(value))
+    } else if matches!(&*value.node, ExprNode::BoolOp { .. } | ExprNode::If { .. })
+        && matches!(target, LValue::Var { .. })
+        && matches!(value.ty.as_ref(), Some(t @ crate::ty::Ty::Union { .. }) if super::super::ty::rust_value_shaped(t))
+    {
+        // Not Rust's `&&`, whose sides are bools: `css = active && "on"` is a bool or a String
+        super::send::into_value(value, &emit_expr)
     } else {
         emit_expr(value)
     };

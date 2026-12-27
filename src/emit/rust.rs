@@ -1059,7 +1059,13 @@ pub fn emit(app: &App) -> Vec<EmittedFile> {
             // `errors` send differently), this rewrite stops firing
             // and the bare `errors().push` falls through harmlessly
             // until updated.
-            let content = format!("{MODEL_IMPORTS}{MODEL_JSON_IMPORT}{body}{ar_shim}");
+            // Not in MODEL_IMPORTS, whose text every model carries whether or not a body calls these
+            let trait_imports = [(".ruby_to_s()", "use crate::http::RubyToS;\n"), ("write!(", "use std::fmt::Write as _;\n")]
+                .iter()
+                .filter(|(call, _)| body.contains(call))
+                .map(|(_, import)| *import)
+                .collect::<String>();
+            let content = format!("{MODEL_IMPORTS}{MODEL_JSON_IMPORT}{trait_imports}{body}{ar_shim}");
             let content = content
                 .replace("self.errors().push(", "crate::errors_ext::validation_errors_push(")
                 .replace("self.error_details().push(", "Self::push_error_detail(");

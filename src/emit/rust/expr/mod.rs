@@ -1284,7 +1284,7 @@ fn emit_expr_inner(e: &Expr) -> String {
         ExprNode::Return { value } => emit_return(value),
         ExprNode::While { cond, body, until_form } => emit_while(cond, body, *until_form),
         ExprNode::Hash { entries, .. } => emit_hash(entries),
-        ExprNode::Array { elements, .. } => emit_array(elements),
+        ExprNode::Array { elements, .. } => emit_array(elements, e.ty.as_ref()),
         ExprNode::Range { begin, end, exclusive } => {
             // Ruby `..` is inclusive end; Rust `..=` is inclusive end.
             // Ruby `...` is exclusive end; Rust `..` is exclusive end.
@@ -1308,7 +1308,7 @@ fn emit_expr_inner(e: &Expr) -> String {
             }
             format!("{b}{op}{e}")
         }
-        ExprNode::BoolOp { op, left, right, .. } => emit_bool_op(op, left, right),
+        ExprNode::BoolOp { op, left, right, .. } => emit_bool_op(e, op, left, right),
         // `case scrutinee; when Pat; body; …; end` → Rust `match`.
         // Used by the model lowerer's `synth_index_read` /
         // `synth_index_write` (get_index / set_index), which dispatch

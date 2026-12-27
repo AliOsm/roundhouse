@@ -36,7 +36,7 @@ fn wrap_as_block_if_multi(branch: &Expr, emitted: String) -> String {
 /// An assignment left in the condition (`a && (rec = @article)`) emits as
 /// `let rec = …`, which a value held as itself always matches; a nilable
 /// one is tested by the next link of the same let chain.
-fn emit_cond(cond: &Expr) -> String {
+pub(super) fn emit_cond(cond: &Expr) -> String {
     if holds_object(cond) {
         match &*cond.node {
             ExprNode::BoolOp { op, left, right, .. } => {
@@ -385,6 +385,7 @@ pub(super) fn emit_return(value: &Expr) -> String {
 }
 
 pub(super) fn emit_bool_op(
+    whole: &Expr,
     op: &crate::expr::BoolOpKind,
     left: &Expr,
     right: &Expr,
@@ -393,6 +394,13 @@ pub(super) fn emit_bool_op(
     // bool-typed. Rust's `||` / `&&` are bool-only — direct emit only
     // works when both operands are already Ty::Bool.
     //
+    // Not Rust's `&&`/`||` where the method answers a Value: either side may be the answer
+    if in_return_tail()
+        && current_return_ty().as_ref().is_some_and(super::super::ty::rust_value_shaped)
+        && whole.ty.as_ref().is_some_and(|t| matches!(t, crate::ty::Ty::Union { .. }))
+    {
+        return super::send::into_value(whole, &emit_expr);
+    }
     // For `Or` with a non-bool LHS, the idiomatic Ruby use is "default
     // value if LHS is nil/missing": `a || b` →
     //   - LHS Option<T>: `a.unwrap_or(b)`

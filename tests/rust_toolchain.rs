@@ -1234,7 +1234,7 @@ fn real_blog_value_slots_run() {
     assert!(errors.is_empty(), "{errors:?}");
     let output = Command::new("cargo").args(["test", "value_slots"]).current_dir(&*emitted).output().expect("run cargo test");
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(output.status.success() && stdout.contains("1 passed"), "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+    assert!(output.status.success() && stdout.contains("3 passed"), "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
 }
 
 /// #530: a session read kept in a local is asked for nil, converted and called as the String or nil it is.
