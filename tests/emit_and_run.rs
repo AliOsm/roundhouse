@@ -25066,6 +25066,10 @@ mod url_options_hash_local_app;
 mod url_options_hash_local;
 #[path = "support/as_json_keyword_call_app.rs"]
 mod as_json_keyword_call_app;
+#[path = "support/params_merge_wins_app.rs"]
+mod params_merge_wins_app;
+#[path = "emit_and_run/params_merge_wins.rs"]
+mod params_merge_wins;
 #[path = "emit_and_run/cruby_parity_edges.rs"]
 mod cruby_parity_edges;
 #[path = "emit_and_run/own_cast_kept.rs"]
