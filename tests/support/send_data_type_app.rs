@@ -6,6 +6,8 @@ pub const TEST: &str = "test/controllers/sents_controller_test.rb";
 
 const ROUTES: &str = r####"  root "articles#index"
   get "/d_csv", to: "sents#d_csv"
+  get "/d_headed", to: "sents#d_headed"
+  get "/d_nil_type", to: "sents#d_nil_type"
   get "/d_json", to: "sents#d_json"
   get "/d_up", to: "sents#d_up"
   get "/d_unknown", to: "sents#d_unknown"
@@ -25,6 +27,17 @@ const ROUTES: &str = r####"  root "articles#index"
 "####;
 
 const CONTROLLER: &str = r####"class SentsController < ApplicationController
+  def d_headed
+    response.headers["Content-Type"] = "text/csv"
+    send_data "a", filename: "a.png"
+  end
+
+  def d_nil_type
+    send_data "a", filename: "x.png", type: nil
+  rescue ArgumentError => e
+    render plain: e.message
+  end
+
   def d_csv
     send_data "a,b", filename: "x.csv"
   end
@@ -99,6 +112,16 @@ end
 const CASES: &str = r####"require "test_helper"
 
 class SentsControllerTest < ActionDispatch::IntegrationTest
+  test "d_headed" do
+    get "/d_headed"
+    assert_equal %q([200, "image/png", "attachment; filename=\"a.png\"; filename*=UTF-8''a.png", "a"]), [response.status, response.headers["Content-Type"], response.headers["Content-Disposition"], response.body].inspect
+  end
+
+  test "d_nil_type" do
+    get "/d_nil_type"
+    assert_equal ":type option required", response.body
+  end
+
   test "d_csv" do
     get "/d_csv"
     assert_equal %q([200, "text/csv", "attachment; filename=\"x.csv\"; filename*=UTF-8''x.csv", "a,b"]), [response.status, response.headers["Content-Type"], response.headers["Content-Disposition"], response.body].inspect

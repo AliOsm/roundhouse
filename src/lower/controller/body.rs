@@ -1370,6 +1370,19 @@ fn lower_negotiated_arm(arm: &NegotiatedArm, breadth: FormatBreadth, ctx: Action
                 None => ArmOutcome::Refused,
             }
         }
+        other if !bare && arm_media_type(other).is_some() => {
+            let marked = mark_render_format(&recurse_outer(&arm.body), other);
+            let typed = prepend_statement(set_content_type(arm_media_type(other).unwrap_or_default(), arm.span), marked);
+            if has_toplevel_terminal(&typed) {
+                return ArmOutcome::Body(typed);
+            }
+            // A path of the block or its helper may answer; where none does, the action's template would.
+            if contains_terminal(&typed) || ends_in_own_call(&arm.body) {
+                return ArmOutcome::Body(guarded_default_render(&typed, raise_unknown_format(arm.span), arm.span));
+            }
+            report_unrunnable_arm(other, arm.span, "its block answers nothing, and the action's template in this format is not modeled");
+            ArmOutcome::Refused
+        }
         other => {
             let reason = if other == "rss" {
                 "this tree does not carry the rss dispatch"
@@ -1380,6 +1393,57 @@ fn lower_negotiated_arm(arm: &NegotiatedArm, breadth: FormatBreadth, ctx: Action
             ArmOutcome::Refused
         }
     }
+}
+
+/// The type a `respond_to` arm gives the response before its block runs, for a format whose block answers by itself
+/// (`format.csv { send_data … }`). These are names `Mime::Type` registers, less the ones with an arm of their own.
+pub(crate) fn arm_media_type(fmt: &str) -> Option<&'static str> {
+    Some(match fmt {
+        "atom" => "application/atom+xml",
+        "css" => "text/css",
+        "csv" => "text/csv",
+        "gif" => "image/gif",
+        "ics" => "text/calendar",
+        "jpeg" | "jpg" => "image/jpeg",
+        "md" => "text/markdown",
+        "pdf" => "application/pdf",
+        "png" => "image/png",
+        "svg" => "image/svg+xml",
+        "text" | "txt" => "text/plain",
+        "xml" => "application/xml",
+        "yaml" | "yml" => "application/x-yaml",
+        "zip" => "application/zip",
+        _ => return None,
+    })
+}
+
+fn ends_in_own_call(body: &Expr) -> bool {
+    match &*body.node {
+        ExprNode::Seq { exprs } => exprs.last().is_some_and(ends_in_own_call),
+        ExprNode::Send { recv, .. } => recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef)),
+        _ => false,
+    }
+}
+
+/// `self.content_type = "<mime>"`.
+fn set_content_type(mime: &str, span: Span) -> Expr {
+    Expr::new(
+        span,
+        ExprNode::Assign {
+            target: LValue::Attr { recv: Expr::new(span, ExprNode::SelfRef), name: Symbol::from("content_type") },
+            value: Expr::new(span, ExprNode::Lit { value: Literal::Str { value: mime.to_string() } }),
+        },
+    )
+}
+
+fn prepend_statement(first: Expr, body: Expr) -> Expr {
+    let span = body.span;
+    let mut exprs = vec![first];
+    match *body.node {
+        ExprNode::Seq { exprs: rest } => exprs.extend(rest),
+        node => exprs.push(Expr::new(span, node)),
+    }
+    Expr::new(span, ExprNode::Seq { exprs })
 }
 
 /// A `format.any(*list)` arm's body. With no block, Rails renders the

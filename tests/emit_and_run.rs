@@ -22819,6 +22819,10 @@ fn an_html_safe_method_is_trusted_by_its_owner_on_spinel() {
     html_safe_method_owner::app().run_spinel(&html_safe_method_owner::render_script()).assert_passes();
 }
 
+#[path = "support/format_arms_app.rs"]
+mod format_arms_app;
+#[path = "emit_and_run/format_arms.rs"]
+mod format_arms;
 #[path = "support/redirect_back_host_app.rs"]
 mod redirect_back_host_app;
 #[path = "emit_and_run/redirect_back_host.rs"]
