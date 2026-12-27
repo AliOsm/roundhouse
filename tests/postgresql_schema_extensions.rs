@@ -345,6 +345,17 @@ fn folded_app(search_path: Option<&str>, body: &str) -> Result<Vec<String>, Stri
     Ok(app.schema.extensions.iter().map(|e| e.name.to_string()).collect())
 }
 
+/// An environment whose keys are ERB may name no path, which leaves the extension in `public`.
+#[test]
+fn an_unread_environment_may_hold_the_extension_in_public() {
+    let yml = "development:\n  adapter: postgresql\n  schema_search_path: extensions\nproduction:\n  adapter: <%= ENV[\"ADAPTER\"] %>\n  schema_search_path: <%= ENV[\"PATHS\"] %>\n";
+    let migration = "class Extensions < ActiveRecord::Migration[8.1]\n  def change\n    enable_extension \"pgcrypto\"\n    drop_schema \"public\"\n  end\nend\n";
+    let tree = [("config/database.yml", yml), ("db/migrate/20260101000000_extensions.rb", migration)];
+    let tree = tree.into_iter().map(|(path, text)| (std::path::PathBuf::from(path), text.as_bytes().to_vec())).collect();
+    let error = roundhouse::ingest::ingest_app_from_tree(tree).map(|_| ()).expect_err("public may hold it").to_string();
+    assert!(error.contains("pgcrypto"), "{error}");
+}
+
 /// An extension enabled without a schema is in the first schema of `schema_search_path` that exists: dropping one it
 /// may be in is refused, and one it can't be in is not (#2260).
 #[test]

@@ -2611,15 +2611,15 @@ impl Analyzer {
     }
 
     fn method_above(&self, key: &ParamKey, defined: &BTreeSet<ParamKey>) -> Option<ParamKey> {
-        let mut at = self.classes.get(&key.0)?;
-        for _ in 0..32 {
-            let mut above = at.includes.iter().rev().chain(&at.parent).map(|class| (class.clone(), key.1.clone(), key.2));
-            if let Some(found) = above.find(|above| above.0 != key.0 && defined.contains(above)) {
-                return Some(found);
-            }
-            at = self.classes.get(at.parent.as_ref()?)?;
+        fn from(classes: &HashMap<ClassId, ClassInfo>, at: &ClassId, wanted: &dyn Fn(&ClassId) -> bool, depth: usize) -> Option<ClassId> {
+            let info = classes.get(at).filter(|_| depth < 32)?;
+            // A module's own includes stand between it and the superclass
+            info.includes.iter().rev().chain(&info.parent).find_map(|above| {
+                if wanted(above) { Some(above.clone()) } else { from(classes, above, wanted, depth + 1) }
+            })
         }
-        None
+        let named = |class: &ClassId| (class.clone(), key.1.clone(), key.2);
+        from(&self.classes, &key.0, &|class| *class != key.0 && defined.contains(&named(class)), 0).map(|class| named(&class))
     }
 
     // Not after the signatures are stamped: until then, one a method has is its author's.
@@ -2637,7 +2637,11 @@ impl Analyzer {
         let mut uncalled: crate::det::HashSet<ParamKey> = crate::det::HashSet::default();
         for (owner, m) in methods().filter(|(owner, m)| !m.params.is_empty() && !is_called(&sent, owner, m)) {
             let key = (owner.clone(), m.name.clone(), m.receiver);
-            self.sidecar_slots.slots.extend((0..m.params.len()).map(|i| (key.clone(), i)));
+            // Not one its author or its default types: what it passes on is known, though nothing calls it
+            let typed = |p: &crate::dialect::Param| p.default.as_ref().and_then(|d| d.ty.as_ref()).is_some_and(|ty| *ty != Ty::Nil && !ty.has_unknown_arm());
+            let declared = m.signature.is_some() || app.rbs_signatures.get(owner).is_some_and(|methods| methods.contains_key(&m.name));
+            let open = m.params.iter().enumerate().filter(|(_, p)| !declared && !typed(p));
+            self.sidecar_slots.slots.extend(open.map(|(i, _)| (key.clone(), i)));
             uncalled.insert(key);
         }
         let tables = self.unify_memo.tables(|| (Self::param_shapes(app), Self::defined_methods(app)));

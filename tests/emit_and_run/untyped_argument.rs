@@ -74,3 +74,14 @@ fn an_authors_declaration_stays() {
 fn an_argument_nobody_typed_answers_as_ruby_does() {
     app().run_ruby(SCRIPT).assert_passes();
 }
+
+/// Nothing calls `unused`, and its default types what it passes on. An `Inner` that `Wrapper` includes stands ahead of `Base`.
+#[test]
+fn what_a_default_or_a_nested_module_settles_is_kept() {
+    let probe = "class DefaultProbe\n  def self.sink(value) = value.to_s\n  def self.unused(x = \"a\") = sink(x)\n  def self.used = sink(\"b\")\nend\n";
+    let nested = "module InnerLabel\n  def label(value) = value.to_s\nend\n\nmodule WrapperLabel\n  include InnerLabel\nend\n\nclass NestedBase\n  def label(value) = value.to_s\nend\n\nclass NestedChild < NestedBase\n  include WrapperLabel\n  def label(value) = super\n  def self.run(json) = [new.label(json[\"n\"]), NestedBase.new.label(\"a\"), InnerUser.new.label(\"b\")]\nend\n\nclass InnerUser\n  include InnerLabel\nend\n";
+    let app = || emit_and_run::real_blog().write("app/models/default_probe.rb", probe).write("app/models/nested_child.rb", nested);
+    assert_lines(app(), "app/models/default_probe.rbs", &["def self.sink: (String value)"]);
+    assert_lines(app(), "app/models/nested_base.rbs", &["def label: (String value)"]);
+    assert_lines(app(), "app/models/inner_label.rbs", &["def label: (untyped value)"]);
+}

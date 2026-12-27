@@ -159,8 +159,9 @@ Still an error, on every target:
 
 An explicit argument list in place of the packet avoids each.
 
-`spinel` takes the same shapes except a `super` that leaves the program, which
-it refuses. Those beyond a declaration the program holds have been run on
+`spinel` takes the same shapes except a `super` that leaves the program and a
+call on a class of Ruby's own or a value of one (`Array.new(...)`,
+`Enumerator.new(...)`, `"abc".sub(...)`), which it refuses. Those beyond a declaration the program holds have been run on
 CRuby only. The strict targets refuse every method that declares `...` or
 `**`; `check`, which is about no one target, does not report that.
 

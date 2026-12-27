@@ -20383,7 +20383,9 @@ fn search_path_schemas<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> Vec<String> {
     if paths.iter().all(Option::is_none) {
         return out;
     }
-    for path in paths {
+    // An environment the reader refused (its keys are ERB) may name no path, which is `public`.
+    let unread = (!read.refusals.is_empty()).then_some(None);
+    for path in paths.into_iter().chain(unread) {
         let path = path.unwrap_or("public");
         for schema in super::schema::unqualified_extension_schemas(path) {
             if !out.contains(&schema) {
