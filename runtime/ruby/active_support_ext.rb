@@ -2643,6 +2643,18 @@ module ActiveSupport
     end
   end
 
+  def self.civil_date_from_text(text)
+    # Not a day without its year, which a time takes from now.
+    return nil unless text.match?(/\d{4}/)
+    begin
+      ActiveSupport.zone_parse(text).strftime("%Y-%m-%d")
+    rescue ArgumentError => e
+      # Not nil for a form this tree cannot read: Rails may read a date there.
+      raise if e.message.start_with?("unsupported time format")
+      nil
+    end
+  end
+
   # Not a form a browser sends: only `db_now` and `format_db_time` write a space and six digits of fraction.
   def self.stored_db_time?(text)
     text.length == 26 && text[10, 1] == " " && text[19, 1] == "." && text.match?(/\A[-0-9 :.]+\z/)

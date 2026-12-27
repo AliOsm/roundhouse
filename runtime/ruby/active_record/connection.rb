@@ -2866,15 +2866,7 @@ module ActiveRecord
         day = "#{parts[1]}-#{parts[2].to_s.rjust(2, "0")}-#{parts[3].to_s.rjust(2, "0")}"
         return _civil_date?(day) ? day : nil
       end
-      # Not a day without its year, which a time takes from now.
-      return nil unless text.match?(/\d{4}/)
-      begin
-        ActiveSupport.zone_parse(text).strftime("%Y-%m-%d")
-      rescue ArgumentError => e
-        # Not nil for a form this tree cannot read: Rails may read a date there.
-        raise if e.message.start_with?("unsupported time format")
-        nil
-      end
+      ActiveSupport.civil_date_from_text(text)
     end
 
     def self._civil_date?(text)
