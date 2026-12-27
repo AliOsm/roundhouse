@@ -168,6 +168,7 @@ mod acts_as_tenant;
 mod acts_as_votable;
 mod closure_tree;
 mod discard;
+pub(crate) mod delayed_job;
 pub(crate) mod lockbox;
 mod to_param_macro;
 mod model_callbacks;

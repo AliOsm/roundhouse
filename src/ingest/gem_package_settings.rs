@@ -48,6 +48,15 @@ impl GemPackageSetting {
 }
 
 fn literal(node: &Node<'_>) -> bool {
+    // `!Rails.env.test?`: the runtime answers it before any package loads.
+    if let Some(call) = node.as_call_node() {
+        let name = super::util::constant_id_str(&call.name());
+        return match call.receiver() {
+            Some(negated) if name == "!" => literal(&negated),
+            Some(env) => name.ends_with('?') && call.arguments().is_none() && call.block().is_none() && env.location().as_slice() == b"Rails.env",
+            None => false,
+        };
+    }
     if let Some(array) = node.as_array_node() {
         return array.elements().iter().all(|e| literal(&e));
     }
@@ -100,6 +109,8 @@ mod tests {
     fn a_computed_value_or_another_receiver_is_not_a_setting() {
         assert!(statements("Rack::MiniProfiler.config.position = ENV[\"POS\"]\n").is_empty());
         assert!(statements("Rack::MiniProfiler.config.position = \"#{side}-left\"\n").is_empty());
+        assert!(statements("Rack::MiniProfiler.config.enabled = Settings.on?\n").is_empty());
+        assert_eq!(statements("Rack::MiniProfiler.config.enabled = !Rails.env.test?\n").len(), 1);
         assert!(statements("Other.config.position = \"bottom-left\"\n").is_empty());
         assert!(statements("Rack::MiniProfiler.config.skip_paths << \"/x\"\n").is_empty());
     }

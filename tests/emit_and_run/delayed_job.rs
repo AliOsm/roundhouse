@@ -1,0 +1,49 @@
+//! The Ruby half of `support/delayed_job_app.rs`.
+
+use roundhouse::project::BuildTarget;
+
+use super::delayed_job_app::{app, oracle, script, worker_runs};
+
+#[test]
+fn a_delayed_call_is_a_row_the_gem_s_worker_runs() {
+    let run = app().run_ruby(&script());
+    run.assert_passes();
+    worker_runs(&run.stdout);
+}
+
+/// The expected lines are what the installed gem answers now.
+#[test]
+fn the_gem_answers_the_expected_lines() {
+    oracle(&["--check"]);
+}
+
+fn errors_of(call: &str) -> Vec<String> {
+    app()
+        .write("app/mailers/document_mailer.rb", "class DocumentMailer < ActionMailer::Base\n  def ready(name) = mail(to: \"a@example.com\", subject: name)\nend\n")
+        .write("app/models/caller.rb", &format!("class Caller\n  def self.call(record) = {call}\n  def self.run = call(Document.create!(name: \"a\"))\nend\n"))
+        .emit(BuildTarget::Ruby)
+        .1
+}
+
+#[test]
+fn a_form_that_is_not_carried_is_reported() {
+    assert!(errors_of("record.delay.scrape").is_empty(), "{:#?}", errors_of("record.delay.scrape"));
+    for call in [
+        "record.delay.missing_message",
+        "DocumentMailer.delay.ready(\"a\")",
+        "record.delay(attempts: 3).scrape",
+        "record.delay.tag(\"a\", 1, deep: 2)",
+        "record.delay.join(*[record, []])",
+    ] {
+        assert!(!errors_of(call).is_empty(), "{call} is clean");
+    }
+}
+
+/// An app's own `delay` is a method like another.
+#[test]
+fn an_app_s_own_delay_is_left_alone() {
+    let run = app()
+        .write("app/models/kettle.rb", "class Kettle\n  def delay(minutes = 1) = self\n  def boil = \"boiled\"\nend\n")
+        .run_ruby("raise Kettle.new.delay.boil unless Kettle.new.delay.boil == \"boiled\"\nputs \"own delay\"\n");
+    assert!(run.stdout.contains("own delay"), "{}{}", run.stdout, run.stderr);
+}
