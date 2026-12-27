@@ -22794,6 +22794,8 @@ mod addressable_gem;
 mod addressable;
 #[path = "emit_and_run/solid_queue_worker.rs"]
 mod solid_queue_worker;
+#[path = "emit_and_run/enqueue_callback_abort.rs"]
+mod enqueue_callback_abort;
 #[path = "emit_and_run/payload_time_beside_time_subclass.rs"]
 mod payload_time_beside_time_subclass;
 #[path = "emit_and_run/route_helper_segment_escape.rs"]

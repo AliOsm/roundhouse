@@ -808,27 +808,29 @@ module ActiveJob
       return core.call if chain.empty?
 
       res = nil
-      aborted = true
-      catch(:abort) do
-        # In the order written, an `after` once all that follows it has run: ActiveSupport runs them the last written first.
-        run = lambda do |at|
-          kind, cb = chain[at]
-          case kind
-          when nil then res = core.call
-          when :before
+      halted = false
+      # In the order written, an `after` once all that follows it has run: ActiveSupport runs them the last written first.
+      run = lambda do |at|
+        kind, cb = chain[at]
+        case kind
+        when nil then res = core.call
+        when :before
+          # Not one catch around the chain: an abort skips what follows, and an `around` it is inside still finishes.
+          halted = true
+          catch(:abort) do
             _rh_invoke_callback(cb)
-            run.call(at + 1)
-          when :after
-            run.call(at + 1)
-            _rh_invoke_callback(cb)
-          else
-            _rh_invoke_callback(cb) { run.call(at + 1) }
+            halted = false
           end
+          run.call(at + 1) unless halted
+        when :after
+          run.call(at + 1)
+          _rh_invoke_callback(cb) unless halted
+        else
+          _rh_invoke_callback(cb) { run.call(at + 1) }
         end
-        run.call(0)
-        aborted = false
       end
-      aborted ? false : res
+      run.call(0)
+      halted ? false : res
     end
 
     def enqueue(options = {})
