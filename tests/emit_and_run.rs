@@ -25288,6 +25288,10 @@ mod enum_input_type_app;
 mod delayed_job_app;
 #[path = "emit_and_run/delayed_job.rs"]
 mod delayed_job;
+#[path = "support/audited_app.rs"]
+mod audited_app;
+#[path = "emit_and_run/audited.rs"]
+mod audited;
 #[path = "support/lockbox_app.rs"]
 mod lockbox_app;
 #[path = "emit_and_run/lockbox.rs"]
