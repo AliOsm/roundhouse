@@ -4714,7 +4714,9 @@ pub(super) fn declared_primary_key(app: &App, model: &crate::dialect::Model) -> 
         if seen > app.models.len() {
             return None;
         }
-        current = m.parent.as_ref().and_then(|p| app.models.iter().find(|o| &o.name == p));
+        // Of any opening too: a reopen often names no superclass.
+        let parent = app.models.iter().filter(|o| o.name == m.name).find_map(|o| o.parent.as_ref());
+        current = parent.and_then(|p| app.models.iter().find(|o| &o.name == p));
     }
     None
 }
@@ -20541,7 +20543,7 @@ fn migrations_of<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> IngestResult<(Vec<Path
 fn migrated_schema_has<V: Vfs + ?Sized>(vfs: &V, dir: &Path, table: &str) -> bool {
     let marks = (super::survey::mark(), super::prism::mark());
     let dialect = schema_expression_dialect(vfs, dir);
-    let mut schema = crate::schema::Schema::default();
+    let mut schema = crate::schema::Schema { unqualified_extension_schemas: search_path_schemas(vfs, dir), ..Default::default() };
     for file in migrations_of(vfs, dir).map(|(_, files)| files).unwrap_or_default() {
         let Ok(source) = vfs.read(&file) else { continue };
         // One the fold refuses is reported by the pass that keeps the schema.
