@@ -1947,6 +1947,10 @@ mod attachment_find_by_id;
 mod listed_sends_app;
 #[path = "spinel_toolchain/listed_sends.rs"]
 mod listed_sends;
+#[path = "support/redirect_locations_app.rs"]
+mod redirect_locations_app;
+#[path = "spinel_toolchain/redirect_locations.rs"]
+mod redirect_locations;
 #[path = "support/response_values_app.rs"]
 mod response_values_app;
 #[path = "spinel_toolchain/response_values.rs"]
