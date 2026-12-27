@@ -22762,6 +22762,8 @@ mod qualified_loop_constant;
 mod qualified_loop_app;
 #[path = "support/solid_queue_worker.rs"]
 mod solid_queue_worker_contract;
+#[path = "emit_and_run/scoped_class_method_heads.rs"]
+mod scoped_class_method_heads;
 #[path = "emit_and_run/solid_queue_surface.rs"]
 mod solid_queue_surface;
 #[path = "emit_and_run/included_block_attribute_writes.rs"]

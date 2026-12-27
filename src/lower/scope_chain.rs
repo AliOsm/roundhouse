@@ -620,8 +620,9 @@ fn self_rooted_query(
         },
     }
     is_relation_chain_method(method.as_str())
+        || is_uncataloged_builder(method.as_str())
         || method.as_str() == "all"
-        || is_relation_terminal(method.as_str(), args, block)
+        || ends_scoped_body(method.as_str(), args, block)
         || scopes.get(owner).is_some_and(|s| s.contains_key(method))
 }
 
@@ -4267,6 +4268,23 @@ fn extract_associated(span: crate::span::Span, rel: Expr, args: Vec<Expr>, aname
     put(span, Some(rows), Symbol::from("map"), vec![], Some(block), false)
 }
 
+/// Not in the catalog as builders, and Base's own class methods answer each over the whole table: a bare one in a class method
+/// that runs against a relation has to be sent to that relation.
+fn is_uncataloged_builder(name: &str) -> bool {
+    matches!(name, "lock" | "annotate" | "optimizer_hints")
+}
+
+/// The same for what ends a chain. Not in [`is_relation_terminal`]: an Array answers most of these, and an association
+/// read's own records are where they belong.
+fn ends_scoped_body(name: &str, args: &[Expr], block: Option<&Expr>) -> bool {
+    is_relation_terminal(name, args, block)
+        || matches!(
+            name,
+            "sole" | "pick" | "take" | "take!" | "first!" | "last!" | "second" | "second!" | "third" | "third!" | "fourth"
+                | "fourth!" | "fifth" | "fifth!" | "second_to_last!" | "third_to_last!" | "many?" | "one?" | "first_or_initialize"
+        )
+}
+
 pub(crate) fn is_relation_chain_method(name: &str) -> bool {
     crate::catalog::is_relation_builder_name(name)
 }
@@ -7206,7 +7224,8 @@ fn rewrite_send_to_one(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Optio
                         || method.as_str() == "all"
                         || is_unscoped_root(&method, &args, block.as_ref())
                         || ctx.scope_of(m, &method)
-                        || (ctx.scope_body.is_some() && is_relation_terminal(method.as_str(), &args, block.as_ref())) =>
+                        || (ctx.scope_body.is_some()
+                            && (is_uncataloged_builder(method.as_str()) || ends_scoped_body(method.as_str(), &args, block.as_ref()))) =>
                 {
                     None
                 }
@@ -7312,7 +7331,7 @@ fn rewrite_send_to_one(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Optio
                     *expr = put(span, Some(const_expr(span, self_model)), method, new_args, block, true);
                     return None;
                 }
-                if is_relation_chain_method(method.as_str()) {
+                if is_relation_chain_method(method.as_str()) || is_uncataloged_builder(method.as_str()) {
                     // Receiver is the bare `__rel` param — any `joins`
                     // sits in a separate chain link handled below.
                     let _ = lower_relation_args(self_model, &method, &mut args, ctx);
@@ -7327,7 +7346,7 @@ fn rewrite_send_to_one(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Optio
                 // with no `__rel` to thread) the bare form stays put and
                 // the arel pass folds it to a whole-table query, which is
                 // what an unscoped `Model.count` means.
-                if is_relation_terminal(method.as_str(), &args, block.as_ref()) {
+                if ends_scoped_body(method.as_str(), &args, block.as_ref()) {
                     // The condition hash keys off the model's associations here too: `find_by(act: act)` in a scope is `act_id` (#2733).
                     if let Some(lowered) = lower_finder(span, &var_expr(span, rel), true, self_model, &method, &args, block.as_ref(), parenthesized, ctx) {
                         *expr = lowered;
