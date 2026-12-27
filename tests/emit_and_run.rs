@@ -25072,6 +25072,8 @@ mod params_merge_wins_app;
 mod params_merge_wins;
 #[path = "emit_and_run/cruby_parity_edges.rs"]
 mod cruby_parity_edges;
+#[path = "emit_and_run/migration_reversal.rs"]
+mod migration_reversal;
 #[path = "emit_and_run/own_cast_kept.rs"]
 mod own_cast_kept;
 #[path = "emit_and_run/errors_add_held_symbol.rs"]
