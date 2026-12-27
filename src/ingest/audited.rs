@@ -440,8 +440,8 @@ fn methods_of(model: &Model, auditing: &Auditing, class: &str, app: &App) -> Res
     ))
 }
 
-/// Each switches and restores for itself. Not through one method that yields: Spinel gives a block passed on by a block one
-/// type for all its calls (SPINEL_ISSUE), so this can be folded once that is fixed.
+/// Each switches and restores for itself. Not through one method that yields: on Spinel `self.class.without_auditing { save }`
+/// then answers with another call's type (matz/spinel#19854; fold this once that is fixed).
 const BLOCKS: &str = r#"  def self.audit_as(user)
     before = Audited.audited_user
     Audited.audited_user = user
