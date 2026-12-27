@@ -4725,6 +4725,7 @@ end
     // Here, once later passes stop giving modules methods: a concern's `to_param` before analysis types it on the model.
     splice_concern_to_param_into_includers(&mut app);
     super::job_class_lookup::rewrite(&mut app);
+    super::recurring_task_api::expand(&mut app, vfs, dir);
     super::uncalled_definers::mark(&mut app);
     // A feature an installed locked gem ships as `lib/<feature>.rb`, whatever the gem's name or namespace.
     let locked_gem_libs: Vec<PathBuf> = {
@@ -20700,14 +20701,16 @@ fn primary_schema_has<V: Vfs + ?Sized>(vfs: &V, dir: &Path, named: Option<&Resul
     has
 }
 
-/// Whether the app's own code, or a source gem's, writes `SolidQueue::`.
+/// Whether the app's own code, or a source gem's, writes `SolidQueue::`, or a call that solid_queue sends to its records.
 fn names_solid_queue<V: Vfs + ?Sized>(vfs: &V, dir: &Path, source_gems: &[super::source_gems::SourceGem]) -> bool {
     let mut dirs: Vec<PathBuf> = ["app", "lib", "config"].iter().map(|d| dir.join(d)).collect();
     dirs.extend(source_gems.iter().flat_map(|gem| gem.source_dirs()));
     dirs.iter().any(|root| {
         vfs.is_dir(root)
             && read_rb_files(vfs, root).unwrap_or_default().iter().any(|file| {
-                vfs.read(file).is_ok_and(|text| text.windows(12).any(|w| w == b"SolidQueue::"))
+                vfs.read(file).is_ok_and(|text| {
+                    text.windows(12).any(|w| w == b"SolidQueue::") || super::recurring_task_api::named_in(&text)
+                })
             })
     })
 }

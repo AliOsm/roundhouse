@@ -22794,6 +22794,8 @@ mod addressable_gem;
 mod addressable;
 #[path = "emit_and_run/solid_queue_worker.rs"]
 mod solid_queue_worker;
+#[path = "emit_and_run/recurring_task_api.rs"]
+mod recurring_task_api;
 #[path = "emit_and_run/job_instance_enqueue.rs"]
 mod job_instance_enqueue;
 #[path = "emit_and_run/enqueue_callback_abort.rs"]

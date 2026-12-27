@@ -2158,6 +2158,12 @@ evaluate, at run time) gets no wrapper, and each call to its
   Spinel and under Solid Queue's records arguments of other types raise
   `ActiveJob::SerializationError` at the enqueue, where Rails takes
   them. Under `:sidekiq` a job object's `enqueue` is an error.
+- **Dynamic recurring tasks are stored, not run.**
+  `SolidQueue.schedule_recurring_task` and `unschedule_recurring_task`
+  write and remove the gem's `RecurringTask` row
+  (`ingest::recurring_task_api`). Solid Queue's scheduler, which runs
+  them when `config/queue.yml` sets `dynamic_tasks_enabled`, is not in
+  the emitted server; with that set, each schedule call is a warning.
 - **Recurring tasks run in process.** Solid Queue's
   `config/recurring.yml` is read as its scheduler reads it: the section
   for `Rails.env` when the file has one, else the whole file, every

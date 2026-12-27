@@ -839,6 +839,13 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         ar.is_module = true;
         ar.class_methods.entry(Symbol::from("after_all_transactions_commit")).or_insert(Ty::Nil);
     }
+    // Not on an app without solid_queue's records: only the runner that ships with them defines the two (runtime/spinel/solid_queue_runner.rb).
+    if classes.contains_key(&ClassId(Symbol::from("SolidQueue::Job"))) {
+        let base = classes.entry(ClassId(Symbol::from("ActiveJob::Base"))).or_default();
+        for name in ["batch_id", "callback_batch_id"] {
+            base.instance_methods.entry(Symbol::from(name)).or_insert(Ty::Untyped);
+        }
+    }
     register_stdlib_class(classes, "SolidQueue::Processes::ProcessPrunedError", &[], &[]);
     // solid_queue's queue API over the in-process queue (runtime/spinel/solid_queue_standin.rb).
     // Not over solid_queue's own models: an app that carries them has them registered already, and ships without the stand-in.

@@ -7390,6 +7390,7 @@ fn ruby_family_runtime_files(
     if flavor == RubyFlavor::CRuby {
         apply_locked_external_gem_wiring(&mut files, app);
     }
+    apply_solid_queue_fugit(&mut files, app);
     // AGAIN, on purpose, and this time PERFORMING them. `spinel_files`
     // appended a commented-out block to the spinel tree's boot.rb (that
     // target cannot perform a mixin — see `apply_module_mixins`), and the
@@ -16284,6 +16285,27 @@ end
     files.push(("runtime/git_gems.rb".into(), body));
     files.retain(|(path, _)| path != "Gemfile.lock");
     Ok(())
+}
+
+// Not left to the model's own `require "fugit"`: solid_queue's models are compiled in without the gem's files' requires.
+fn apply_solid_queue_fugit(files: &mut Vec<(String, String)>, app: &App) {
+    let Some(lock) = app.gem_lock.as_ref() else { return };
+    let Some(version) = lock.version_of("fugit") else { return };
+    let named = app.models.iter().any(|m| m.name.0.as_str() == "SolidQueue::RecurringTask")
+        && files.iter().any(|(path, content)| path.ends_with("solid_queue/recurring_task.rb") && names_constant(content, "Fugit"));
+    if !named || lock.is_source("fugit") {
+        return;
+    }
+    for (path, content) in files.iter_mut() {
+        if path == "Gemfile" && !content.contains("gem \"fugit\"") {
+            content.push_str(&format!("\n# Required by solid_queue's RecurringTask.\ngem \"fugit\", \"= {version}\"\n"));
+        }
+        if path == "boot.rb" && !content.contains("require \"fugit\"\n") {
+            // Not a require: only a recurring task's own methods reach fugit, and most apps on solid_queue call none.
+            insert_require_line(content, "autoload :Fugit, \"fugit\"\n");
+        }
+    }
+    files.retain(|(path, _)| path != "Gemfile.lock");
 }
 
 /// Carry direct, unmodeled gems that the emitted CRuby app actually names.
