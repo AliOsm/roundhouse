@@ -77,6 +77,7 @@ module ActionController
       @flag_max_age = {}
       @deleted = {}
       @discard = false
+      @host = ""
       # Copy via `.each` (pair iteration), not `.keys`: the inbound hash is
       # the request's `Tep.str_hash` (a `Hash.new("")`), whose `.keys`
       # intrinsic yields a null array through the loosely-typed `req.cookies`
@@ -187,6 +188,13 @@ module ActionController
       expires = options[:expires]
       record_expires(key, expires) if expires.is_a?(Time)
       key.to_s
+    end
+
+    # The host of the request the jar is for, which `domain: :all` reads. Not the parked request's: a gem above the controller
+    # writes before this request is parked, while the one before it still is.
+    def for_host(host)
+      @host = host
+      self
     end
 
     # A write replaces the options of the one before it.
@@ -594,6 +602,7 @@ module ActionDispatch
       found = @env["action_dispatch.cookies"]
       return found if found.is_a?(ActionController::CookieJar)
       jar = ActionController::CookieJar.new(ActionController::CookieJar.parse_header(@env["HTTP_COOKIE"].to_s))
+      jar.for_host(raw_host_with_port)
       @env["action_dispatch.cookies"] = jar
       jar
     end
@@ -607,6 +616,7 @@ module ActionDispatch
     def adopt_cookie_jar(jar)
       found = @env["action_dispatch.cookies"]
       return found if found.is_a?(ActionController::CookieJar)
+      jar.for_host(raw_host_with_port)
       @env["action_dispatch.cookies"] = jar
       jar
     end

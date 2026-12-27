@@ -18,6 +18,12 @@ raise body unless body == "a=1|__Host-s=|b=x y z"
 # A server that takes TLS itself says so in Rack's scheme alone.
 _, headers, = Main.run_rack("REQUEST_METHOD" => "GET", "PATH_INFO" => "/jars/write", "QUERY_STRING" => "kind=secure", "HTTP_HOST" => "www.example.com", "rack.url_scheme" => "https", "rack.input" => StringIO.new(""))
 raise headers.inspect unless headers["set-cookie"].to_a.any? { |line| line.start_with?("k=v;") && line.include?("Secure") }
+# A gem above the controller writes while the request before this one is still the parked one.
+other = ActionDispatch::Request.new({ "HTTP_HOST" => "www.other.test" }, {})
+ActionController::Current.request = other
+early = ActionDispatch::Request.new({ "HTTP_HOST" => "www.example.com" }, {})
+early.cookie_jar[:k] = { value: "v", domain: :all }
+raise early.cookie_jar.cookie_lines(false, "www.example.com").inspect unless early.cookie_jar.cookie_lines(false, "www.example.com") == ["k=v; Domain=example.com; Path=/; SameSite=Lax"]
 puts "cookies passed"
 "##);
     app().run_ruby(&script).assert_passes();

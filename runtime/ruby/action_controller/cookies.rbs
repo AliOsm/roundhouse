@@ -28,6 +28,7 @@ module ActionController
     @flag_max_age: Hash[String, String]
     @deleted: Hash[String, String]
     @discard: bool
+    @host: String
 
     def self.parse_header: (String header) -> Hash[String, String]
     def self.unescape_component: (String s) -> String
@@ -46,6 +47,7 @@ module ActionController
     def raw: (String | Symbol key) -> String
     def raw_set: (String | Symbol key, untyped value) -> String
     def record_flags: (String | Symbol key, bool httponly, String | Symbol same_site, bool secure) -> String
+    def for_host: (String host) -> ActionController::CookieJar
     def forget_options: (String | Symbol key) -> String
     def holds?: (String | Symbol key, String text) -> bool
     def record_options: (String | Symbol key, Hash[Symbol, untyped] options) -> String

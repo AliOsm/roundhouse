@@ -2,7 +2,7 @@
 # What Rails' `cookies[:k] = { value:, path:, … }` keeps of its options, and the Set-Cookie lines a jar sends.
 #
 # NOT in the shared `runtime/ruby/action_controller/cookies.rb`: an option holds a Time, a Duration, an Array or a Symbol, and
-# `domain: :all` reads the parked request, which only the ruby family carries. Both of its servers write `cookie_lines`.
+# a `domain:` Proc takes the parked request, which only the ruby family carries. Both of its servers write `cookie_lines`.
 #
 # Unlike Rails, which leaves both to `force_ssl` and the app: a cookie on an https request, and one with `same_site: :none`, is Secure.
 module ActionController
@@ -68,13 +68,12 @@ module ActionController
     def cookie_domain(options)
       domain = cookie_option(options, :domain)
       return "" if domain.nil? || domain == false
-      request = ActionController::Current.request
-      host = request.nil? ? "" : ActionController.url_host_without_port(request.host.to_s)
+      host = ActionController.url_host_without_port(@host)
       if domain.is_a?(Array)
         found = domain.find { |name| host == name.to_s.delete_prefix(".") || host.end_with?("." + name.to_s.delete_prefix(".")) }
         return found.to_s
       end
-      return domain.call(request).to_s if domain.is_a?(Proc)
+      return domain.call(ActionController::Current.request).to_s if domain.is_a?(Proc) || domain.is_a?(Method)
       return domain.to_s unless domain.to_s == "all"
       parts = host.split(".", -1)
       return "" if host.match?(/\A[\d.]+\z/) || parts.include?("") || parts.length == 1

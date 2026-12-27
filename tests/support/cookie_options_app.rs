@@ -39,7 +39,7 @@ pub const WANT: &str = r##"WANT = [
   ["domain", "", "k=v; domain=example.com; path=/; samesite=lax"],
   ["all", "", "k=v; domain=example.com; path=/; samesite=lax"],
   ["proc", "", "k=v; domain=example.com; path=/; samesite=lax"],
-  ["month", "", "k=v; expires=#{(Date.today >> 1).strftime("%d %b %Y").downcase}; path=/; samesite=lax"],
+  ["month", "", "k=v; expires=#{(Date.new(Time.now.utc.year, Time.now.utc.month, Time.now.utc.day) >> 1).strftime("%d %b %Y").downcase}; path=/; samesite=lax"],
   ["list", "", "k=v; domain=.example.com; path=/; samesite=lax"],
   ["no_same_site", "", "k=v; path=/"],
   ["max_age", "", "k=v; max-age=60; path=/; samesite=lax"],
