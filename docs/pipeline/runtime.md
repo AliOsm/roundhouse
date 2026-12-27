@@ -951,12 +951,11 @@ same read-then-write shape `increment!` below already carries, and under
 single-threaded dispatch the window it opens is not observable. A unique
 index over a NULLABLE column is skipped when building the guard:
 `where(col: nil)` asks whether a row holds SQL NULL, which is a
-different question, and in SQLite such rows never conflict anyway. A
-partial unique index (`where:`) adds its predicate to the check,
-`.where("(revoked_at IS NULL)")`, so only a row the index covers counts
-as a conflict. The check reads the existing row, not the new one, so a
-new row the predicate does not cover is still skipped when a covered row
-shares its key; Rails inserts it.
+different question, and in SQLite such rows never conflict anyway. On a
+table with a partial unique index (`where:`) `insert_all` is not inlined:
+whether the index covers the new row depends on its defaults and casts,
+so the call reaches the runtime's single `INSERT … ON CONFLICT DO
+NOTHING` below and the database decides.
 
 **`insert_all!` has no guard.** A duplicate raises, as Rails'
 `RecordNotUnique` does. Its value is Rails': an `ActiveRecord::Result`
@@ -965,7 +964,8 @@ out, SQLite's default), whose `rows` are Arrays of values. Only a
 literal column list lowers; anything else declines.
 
 **The other forms are one statement.** A call the lowering declines
-(`insert_all(rows, unique_by: …)`, `insert(attrs)`, `insert!(attrs)`,
+(`insert_all(rows)` on a table with a partial unique index,
+`insert_all(rows, unique_by: …)`, `insert(attrs)`, `insert!(attrs)`,
 `insert_all!` with `returning:` SQL or `record_timestamps:`) reaches
 `connection.rb`'s Ruby-family `insert_all` family: one multi-row
 `INSERT`, `ON CONFLICT … DO NOTHING` for the skipping forms (on the
@@ -1692,9 +1692,9 @@ data `[id, password_salt.last(10)]`, purpose `"User\npassword_reset\n900"`.
 
 Only `reset_token: true`, the default, is reproduced. `reset_token: false`
 defines nothing, as in Rails; a custom `expires_in:` hash is left without
-methods rather than given the default lifetime. General
-`generates_token_for :purpose do … end` is still analyzer-typed with no
-runtime. `<attr>_reset_token_expires_in` answers the Integer `900` where
+methods rather than given the default lifetime. An app's own
+`generates_token_for :purpose do … end` is `lower::generates_token_for`,
+over the same runtime. `<attr>_reset_token_expires_in` answers the Integer `900` where
 Rails answers the Duration `15.minutes`; every reader in the generator
 takes seconds.
 
@@ -2027,7 +2027,13 @@ evaluate, at run time) gets no wrapper, and each call to its
   (`sidekiq-adapter-not-honored`) and run the jobs in process. A pushed
   job carries `"retry":true`, or the job's literal `sidekiq_options`
   (`retry`, `retry_queue`, `retry_for`, `dead`), where Sidekiq writes
-  them. TLS (`rediss://`) and per-job durable adapters are still missing.
+  them. A native worker's `perform_bulk(rows, batch_size: n)` and the
+  sidekiq-bulk gem's `push_bulk` push in Sidekiq's batches. A row written
+  as an Array literal gives each argument its own type; any other (a
+  local, a splat) takes its element type for all of them, and one with no
+  known type is an error, as is `at:` or `spread_interval:`. On a target
+  with no push, only literal rows are taken.
+  TLS (`rediss://`) and per-job durable adapters are still missing.
   A literal Symbol or String `inline`/`test` setter on the exact job class
   selects immediate/held dispatch, including that class's reopenings.
   This exemption does not resolve inherited, constant, computed or runtime
@@ -2066,7 +2072,11 @@ evaluate, at run time) gets no wrapper, and each call to its
   error goes on to Sidekiq's rules. A handler with a block, a computed
   option or an exception class the tree doesn't define is an error
   (`job-handler-unsupported`) at its call; `after_discard` is dropped
-  with a warning. A heartbeat thread writes what a Sidekiq 8.1.7
+  with a warning. A job's `sidekiq_retry_in` and
+  `sidekiq_retries_exhausted` blocks, its own or inherited, run where
+  Sidekiq runs them: a native worker's by its class, an ActiveJob job's by
+  the envelope's `wrapped`. A block with a rest, keyword or block
+  parameter is an error. A heartbeat thread writes what a Sidekiq 8.1.7
   process writes every 10 seconds, so the Web UI's Busy page and
   `Sidekiq::ProcessSet` list the worker: the processed and failed
   counts (`stat:processed`, `stat:failed`, per day too), its running
@@ -2156,18 +2166,16 @@ evaluate, at run time) gets no wrapper, and each call to its
   time zone are run: `every N seconds` and `every N minutes` with N
   dividing 60 (`every second`, `every minute`), `every hour` and
   `every hour at minute M`. Under several processes it fires in one:
-  the Spinel parent, whose job loop thread its prefork children do not
-  inherit; under CRuby the process that loaded config.ru when it
+  the first of Spinel's prefork workers, each of which drains the jobs
+  it enqueued itself; under CRuby the process that loaded config.ru when it
   serves alone, and in a clustered Puma or under Falcon the one worker
   that takes a lock file at boot (config/puma.rb, falcon.rb; config.ru
   leaves them to it under `ROUNDHOUSE_RECURRING=0`), so its jobs drain
   and broadcast as any worker's do; the others retry every five
   seconds (`ActiveJob.claim_recurring_tasks`), so when it exits a
-  surviving or replacement worker takes over.
-  The Spinel parent's job loop runs while it waits on its children only
-  when the process has more than one OS worker (the default on a
-  multi-core host): under `SPINEL_WORKERS=1 --workers N` the tasks do
-  not fire until the children exit. `lower::recurring_tasks` ledgers, as warnings,
+  surviving or replacement worker takes over. Spinel's parent starts no
+  replacement: when its first worker exits, the tasks stop.
+  `lower::recurring_tasks` ledgers, as warnings,
   every task not run: another schedule, a `command:` without
   `SolidQueue::RecurringJob`, `args:` holding a Hash or a list, a file
   with ERB, all of them under `:sidekiq` (no Solid Queue scheduler) or

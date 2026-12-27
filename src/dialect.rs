@@ -524,6 +524,10 @@ pub enum Association {
         #[serde(default, skip_serializing_if = "is_false")]
         foreign_key_explicit: bool,
         optional: bool,
+        /// Written with neither `optional:` nor `required:`, so `optional` is the app's
+        /// `belongs_to_required_by_default` (`ingest::belongs_to_default`).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        optional_unwritten: bool,
         /// `belongs_to :notifiable, polymorphic: true` — the target
         /// above is the assoc-name phantom; the real target set is
         /// resolved at ingest assembly from the inverse `as:` decls
@@ -807,6 +811,10 @@ pub struct Validation {
     /// own error type in `errors.details`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message_key: Option<Symbol>,
+    /// `message: I18n.t("errors.taken")`: the key, until `ingest::message_translations` has the locale files and
+    /// writes the text into `message`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_translation: Option<String>,
 }
 
 /// Inclusive or exclusive numeric range from `inclusion: { in: 1..3 }`.
@@ -1433,6 +1441,30 @@ pub struct LibraryClass {
 }
 
 impl LibraryClass {
+    /// An empty class called `name`. A literal names the fields it sets and
+    /// ends with `..LibraryClass::new(name)`, so that adding or removing a
+    /// field does not edit the places that leave it empty.
+    pub fn new(name: ClassId) -> Self {
+        Self {
+            name,
+            is_module: false,
+            parent: None,
+            parent_span: Span::synthetic(),
+            includes: Vec::new(),
+            include_spans: Vec::new(),
+            include_statements: Vec::new(),
+            ran: Vec::new(),
+            methods: Vec::new(),
+            class_ivar_initializers: Vec::new(),
+            nullable_columns: Vec::new(),
+            unopened_name_segments: Vec::new(),
+            origin: None,
+            constants: Vec::new(),
+            conditional_definitions: Vec::new(),
+            unknown_calls: Vec::new(),
+        }
+    }
+
     /// The first of this opening's spans that points at a source, which
     /// says the file it was read from. A method's name comes before its
     /// body: an `attr_reader`'s reader has a synthesized body but the name

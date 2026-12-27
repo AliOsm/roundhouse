@@ -68,7 +68,9 @@ pub(super) fn emit_hash(entries: &[(Expr, Expr)]) -> String {
     let all_str_keys = entries
         .iter()
         .all(|(k, _)| matches!(k.ty.as_ref(), Some(crate::ty::Ty::Str | crate::ty::Ty::Sym)));
-    let is_heterogeneous = any_str_value && any_nonstr_primitive && all_str_keys;
+    // Not left as `None`: beside a bare value it is another type, and alone it has none.
+    let any_nil = entries.iter().any(|(_, v)| matches!(&*v.node, ExprNode::Lit { value: Literal::Nil }));
+    let is_heterogeneous = (any_str_value && any_nonstr_primitive || any_nil) && all_str_keys;
     if is_heterogeneous && return_hash_kv.is_none() {
         let pairs: Vec<String> = entries
             .iter()
@@ -76,7 +78,7 @@ pub(super) fn emit_hash(entries: &[(Expr, Expr)]) -> String {
                 let k_s = emit_expr(k);
                 // A Value holds a time as its stored text.
                 let v_s = super::send::time_into_value(v)
-                    .unwrap_or_else(|| format!("serde_json::Value::from({})", emit_expr(v)));
+                    .unwrap_or_else(|| super::util::boxed(&emit_expr(v)));
                 format!("(({k_s}).to_string(), {v_s})")
             })
             .collect();
@@ -406,12 +408,24 @@ pub(super) fn string_interp_fmt_and_args(parts: &[InterpPart]) -> (String, Vec<S
                     _ if expr_recv_is_value(expr) => {
                         args.push(format!("({arg}).ruby_to_s()"));
                     }
+                    // Not every optional: one the typer calls nilable may be held as the bare value.
+                    Some(ty) if super::util::is_option_ty(ty) && is_held_as_option(expr) => {
+                        args.push(format!("{arg}.map(|v| v.to_string()).unwrap_or_default()"));
+                    }
                     _ => args.push(arg),
                 }
             }
         }
     }
     (fmt, args)
+}
+
+pub(super) fn is_held_as_option(expr: &Expr) -> bool {
+    match &*expr.node {
+        ExprNode::Let { name, .. } => name.as_str().starts_with(crate::expr::SAFE_NAV_TEMP),
+        ExprNode::Var { name, .. } => super::local_var_ty(name.as_str()).as_ref().is_some_and(super::util::is_option_ty),
+        _ => false,
+    }
 }
 
 /// Returns `true` when `expr` is an index/send into a recv whose

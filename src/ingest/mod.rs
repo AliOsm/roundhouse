@@ -42,7 +42,9 @@ pub(crate) mod mail_delivery_classes;
 pub(crate) mod mailer_callbacks;
 pub(crate) mod mailer_defaults;
 pub(crate) mod collection_writes;
+mod belongs_to_default;
 pub(crate) mod habtm;
+mod message_translations;
 pub(crate) mod has_many_hold;
 pub(crate) mod has_one_write;
 pub(crate) mod mailer_helpers;
@@ -73,6 +75,7 @@ mod schema_conditions;
 mod settled_conditionals;
 mod dry_monads;
 mod dry_validation;
+mod path_glob;
 mod phlex;
 mod representable;
 mod active_model_serializer;
@@ -94,6 +97,7 @@ mod action_controller_caching_config;
 mod json_response_config;
 mod active_job_config;
 mod caches_page;
+mod autoload_setup;
 mod boot_program;
 mod seed_helpers;
 mod engine_config;
@@ -103,6 +107,7 @@ mod controller_csp;
 pub(crate) mod simple_format_sanitize;
 pub(crate) mod sitemap_config;
 mod render_layout_choice;
+mod response_values;
 mod container_specialize;
 mod controller_class_methods;
 mod controller_aliases;
@@ -132,6 +137,7 @@ pub mod expr;
 pub mod fixture;
 pub(crate) mod forwarding;
 pub(crate) mod controller_macro_synth;
+pub(crate) mod flash_types;
 pub mod impersonates;
 pub mod invisible_captcha;
 pub mod generated_helpers;
@@ -186,6 +192,7 @@ mod configured_superclass;
 mod gem_hooks;
 pub(crate) use gem_hooks::{held_types, method_missing_readers};
 mod gem_routes;
+mod exclude;
 mod gem_shadowed_files;
 mod column_accessors;
 pub(crate) mod model_macros;
@@ -319,21 +326,6 @@ type IngestResult<T> = Result<T, IngestError>;
 /// methods it lifts from the app's config.
 pub(crate) fn rails_application_class() -> crate::dialect::LibraryClass {
     crate::dialect::LibraryClass {
-        name: crate::ident::ClassId(crate::ident::Symbol::from("Rails::Application")),
-        is_module: false,
-        parent: None,
-        parent_span: Default::default(),
-        includes: Vec::new(),
-        include_spans: Vec::new(),
-        include_statements: Vec::new(),
-        ran: Vec::new(),
-        methods: Vec::new(),
-        nullable_columns: Vec::new(),
-        unopened_name_segments: Vec::new(),
-        origin: None,
-        constants: Vec::new(),
-        conditional_definitions: Vec::new(),
-        unknown_calls: Vec::new(),
-        class_ivar_initializers: Vec::new(),
+        ..crate::dialect::LibraryClass::new(crate::ident::ClassId(crate::ident::Symbol::from("Rails::Application")))
     }
 }

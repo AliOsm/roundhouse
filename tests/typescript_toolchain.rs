@@ -34,6 +34,21 @@ mod ts_controller_ivars;
 #[path = "support/emit_and_run.rs"]
 #[allow(dead_code)]
 mod emit_and_run;
+#[path = "support/app_helpers_app.rs"]
+#[allow(dead_code)]
+mod app_helpers_app;
+#[path = "support/class_side_ivars_app.rs"]
+#[allow(dead_code)]
+mod class_side_ivars_app;
+#[path = "support/active_storage_tables_app.rs"]
+#[allow(dead_code)]
+mod active_storage_tables_app;
+#[path = "support/safe_navigation_app.rs"]
+#[allow(dead_code)]
+mod safe_navigation_app;
+#[path = "support/record_time_iso8601_app.rs"]
+#[allow(dead_code)]
+mod record_time_iso8601_app;
 #[path = "support/content_tag_options.rs"]
 #[allow(dead_code)]
 mod content_tag_options;
@@ -1220,4 +1235,84 @@ process.exit(0);
         assert!(line.starts_with(&status.to_string()) && line.contains(body), "{path}: {line}");
     }
     assert_eq!(lines.len(), format_constraint::ANSWERS.len(), "{out}");
+}
+
+/// #1681: an app helper called from a template and a layout renders as Rails
+/// 8.1.4 does (`app_helpers_app::RENDERS`).
+#[test]
+#[ignore]
+fn real_blog_app_helpers_render() {
+    let (emitted, errors) = app_helpers_app::app().emit(roundhouse::project::BuildTarget::Typescript);
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_tsc_passes("real_blog_app_helpers_render", &emitted);
+    let output = Command::new("./node_modules/.bin/tsx")
+        .args(["--test", "test/probes_controller.test.ts"])
+        .current_dir(&*emitted)
+        .output()
+        .expect("run tsx --test");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success() && stdout.contains("pass 1"), "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+}
+
+/// #1671: a record time's `iso8601`, bare, in the tag builder, in `time_tag`
+/// and in a helper, is Rails' text (`record_time_iso8601_app::RENDERS`).
+#[test]
+#[ignore]
+fn real_blog_record_time_iso8601_renders() {
+    let (emitted, errors) = record_time_iso8601_app::app().emit(roundhouse::project::BuildTarget::Typescript);
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_tsc_passes("real_blog_record_time_iso8601_renders", &emitted);
+    let output = Command::new("./node_modules/.bin/tsx")
+        .args(["--test", "test/articles_controller.test.ts"])
+        .current_dir(&*emitted)
+        .output()
+        .expect("run tsx --test");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success() && stdout.contains("pass 1"), "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+}
+
+/// #938: `&.` on a receiver that is no plain read, and a write through one, answer as Rails 8.1.4 does (`safe_navigation_app`).
+#[test]
+#[ignore]
+fn real_blog_safe_navigation_runs() {
+    for app in [safe_navigation_app::app(), safe_navigation_app::writes_app()] {
+        let (emitted, errors) = app.emit(roundhouse::project::BuildTarget::Typescript);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_tsc_passes("real-blog with safe navigation", &emitted);
+        assert_node_test_passes("real-blog with safe navigation", &emitted);
+    }
+}
+
+/// #1707: the Active Storage tables alone bring no model a target cannot build (`active_storage_tables_app`).
+#[test]
+#[ignore]
+fn real_blog_active_storage_tables_run() {
+    let (emitted, errors) = active_storage_tables_app::app().emit(roundhouse::project::BuildTarget::Typescript);
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_tsc_passes("real-blog with Active Storage tables", &emitted);
+    assert_node_test_passes("real-blog with Active Storage tables", &emitted);
+}
+
+/// #1266: a class-side ivar and a class method of one name stay two members, as CRuby keeps them (`class_side_ivars_app`).
+#[test]
+#[ignore]
+fn real_blog_class_side_ivars_run_under_tsx() {
+    let (emitted, errors) = class_side_ivars_app::app().emit(roundhouse::project::BuildTarget::Typescript);
+    assert!(errors.is_empty(), "{errors:?}");
+    let calls: Vec<String> =
+        class_side_ivars_app::CALLS.iter().map(|c| match c.strip_suffix(".length") {
+            Some(list) => format!("{list}().length"),
+            None if c.ends_with(')') => c.to_string(),
+            None => format!("{c}()"),
+        }).collect();
+    let out = run_under_tsx(
+        &emitted,
+        &format!(
+            "import {{ Hue }} from \"./app/models/hue.js\";\nimport {{ Tone }} from \"./app/models/tone.js\";\nconsole.log([{}].join(\" \"));\n",
+            calls.join(", ")
+        ),
+    );
+    assert_eq!(out, class_side_ivars_app::ANSWERS);
+    std::fs::remove_file(emitted.join("check.ts")).unwrap();
+    assert_tsc_passes("real-blog with class-side ivars", &emitted);
 }

@@ -1446,119 +1446,14 @@ fn reject_model_name_collisions(app: &App, target: BuildTarget) -> Result<(), St
     if messages.is_empty() { Ok(()) } else { Err(messages.join("\n")) }
 }
 
-/// Roda converts views from their ERB, and its translator writes plain
-/// HTML for `form.label`, `text_field`, `textarea` and `submit` only
-/// (`emit::roda::views::translate_form_field`). A `color_field` or
-/// `datetime_local_field` stays in the page as `form.…`, which has no
-/// form builder behind it there, so it is refused on Roda.
+/// A form or a form builder's call that Roda's views have no plain HTML for (`emit::roda::form_fields`): the page has no
+/// form builder, so it would raise when it renders.
 fn report_roda_form_fields(app: &App, target: BuildTarget) {
     if target != BuildTarget::Roda {
         return;
     }
-    // Only a form builder's call: the block parameter of a form helper, or
-    // the local a partial is handed the builder under (`render "fields",
-    // form: form`). A model or helper method that shares the name
-    // (`article.color_field`) is an ordinary call.
-    use crate::expr::{Expr, ExprNode, Literal};
-    type Handoffs = crate::det::HashMap<String, Vec<String>>;
-    // A local read naming a builder: a `Var`, or a partial's unbound local
-    // read as a bare call (`form`).
-    fn names_builder(e: &Expr, builders: &[String]) -> bool {
-        match &*e.node {
-            ExprNode::Var { name, .. } => builders.iter().any(|b| b == name.as_str()),
-            ExprNode::Send { recv: None, method, args, block: None, .. } => {
-                args.is_empty() && builders.iter().any(|b| b == method.as_str())
-            }
-            _ => false,
-        }
-    }
-    // A form helper's block (`form_with … do |form|`), or a builder's own
-    // nested one (`form.fields_for :child do |child|`): its parameter is a
-    // builder.
-    fn form_block<'a>(e: &'a Expr, builders: &[String]) -> Option<(&'a str, &'a Expr)> {
-        let ExprNode::Send { recv, method, block: Some(block), .. } = &*e.node else { return None };
-        let helper = match recv {
-            None => matches!(method.as_str(), "form_with" | "form_for" | "fields_for" | "fields"),
-            Some(r) => matches!(method.as_str(), "fields_for" | "fields") && names_builder(r, builders),
-        };
-        if !helper {
-            return None;
-        }
-        let ExprNode::Lambda { params, body, .. } = &*block.node else { return None };
-        Some((params.first()?.as_str(), body))
-    }
-    // A partial's view name from a `render` path, as the caller's dir resolves it.
-    fn partial_view(dir: &str, path: &str) -> String {
-        match path.rsplit_once('/') {
-            Some((d, base)) => format!("{d}/_{base}"),
-            None => format!("{dir}/_{path}"),
-        }
-    }
-    fn handoffs(e: &Expr, dir: &str, builders: &mut Vec<String>, out: &mut Handoffs) {
-        if let Some((param, body)) = form_block(e, builders) {
-            builders.push(param.to_string());
-            handoffs(body, dir, builders, out);
-            builders.pop();
-            return;
-        }
-        if let ExprNode::Send { recv: None, method, args, .. } = &*e.node
-            && method.as_str() == "render"
-            && let (Some(first), Some(last)) = (args.first(), args.last())
-            && let ExprNode::Lit { value: Literal::Str { value: path } } = &*first.node
-            && let ExprNode::Hash { entries, .. } = &*last.node
-        {
-            for (k, v) in entries {
-                if let ExprNode::Lit { value: Literal::Sym { value: local } } = &*k.node
-                    && names_builder(v, builders)
-                {
-                    let locals = out.entry(partial_view(dir, path)).or_default();
-                    if !locals.iter().any(|l| l == local.as_str()) {
-                        locals.push(local.as_str().to_string());
-                    }
-                }
-            }
-        }
-        e.node.for_each_child(&mut |c| handoffs(c, dir, builders, out));
-    }
-    fn visit(e: &Expr, builders: &mut Vec<String>) {
-        if let Some((param, body)) = form_block(e, builders) {
-            builders.push(param.to_string());
-            visit(body, builders);
-            builders.pop();
-            return;
-        }
-        if let ExprNode::Send { recv: Some(recv), method, .. } = &*e.node
-            && matches!(method.as_str(), "color_field" | "datetime_local_field" | "datetime_field" | "date_field" | "month_field" | "week_field" | "time_field")
-            && names_builder(recv, builders)
-            && !e.span.is_synthetic()
-        {
-            emit::diagnostics::push(crate::diagnostic::Diagnostic::unsupported(
-                e.span,
-                Some(crate::ident::Symbol::from(BuildTarget::Roda.as_str())),
-                "form builder field",
-                format!("`form.{}`: Roda's view translator has no plain-HTML form of it, and the page has no form builder", method.as_str()),
-            ));
-        }
-        e.node.for_each_child(&mut |c| visit(c, builders));
-    }
-    // To a fixed point: a partial handed the builder can hand it on
-    // (`_form` → `_outer` → `_inner`), so each view is scanned with the
-    // builder locals it was handed so far.
-    let mut handed = Handoffs::default();
-    loop {
-        let before: usize = handed.values().map(Vec::len).sum();
-        for view in &app.views {
-            let dir = view.name.as_str().rsplit_once('/').map(|(d, _)| d).unwrap_or("");
-            let mut builders = handed.get(view.name.as_str()).cloned().unwrap_or_default();
-            handoffs(&view.body, dir, &mut builders, &mut handed);
-        }
-        if handed.values().map(Vec::len).sum::<usize>() == before {
-            break;
-        }
-    }
-    for view in &app.views {
-        let mut builders = handed.get(view.name.as_str()).cloned().unwrap_or_default();
-        visit(&view.body, &mut builders);
+    for refused in emit::roda::form_refusals(app) {
+        emit::diagnostics::report_unsupported(refused.span, target.as_str(), refused.construct, refused.detail);
     }
 }
 
@@ -1867,16 +1762,41 @@ fn report_current_page_calls(app: &App, target: BuildTarget) {
     }
 }
 
+// Not Roda: its templates run in the app, which has a `request`.
+fn report_view_request_reads(app: &App, target: BuildTarget) {
+    if matches!(
+        target,
+        BuildTarget::Blog | BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Spinel | BuildTarget::Futamura | BuildTarget::Roda
+    ) || app.helper_method_index.contains_key(&crate::ident::Symbol::from("request"))
+    {
+        return;
+    }
+    // Not `current_page?`'s own reads, which `report_current_page_calls` names by the call the app wrote.
+    let named: crate::det::HashSet<crate::span::Span> =
+        crate::ingest::current_page::rewritten_calls(app).into_iter().map(|(span, _)| span).collect();
+    for (span, unreachable) in crate::lower::view_to_library::app_helpers::bare_reads(app, "request") {
+        if named.contains(&span) {
+            continue;
+        }
+        let mut d = crate::diagnostic::Diagnostic::unsupported(
+            span,
+            Some(crate::ident::Symbol::from(target.as_str())),
+            "request in a view",
+            "this target's views are not given the request; read it in the controller and assign what the template shows",
+        );
+        if unreachable {
+            d.severity = crate::diagnostic::Severity::Warning;
+        }
+        emit::diagnostics::push(d);
+    }
+}
+
 /// `time_tag`'s `datetime` is the time's `iso8601`, which Rails 8.1.4
 /// writes without a fraction and with `Z` for UTC (`2026-11-01T09:30:15Z`).
-/// Measured on a datetime column through each target's own test runner,
-/// TypeScript writes `2026-11-01T09:30:15.500Z` and Python
-/// `2026-11-01T09:30:15.500000+00:00`, and Crystal's, Go's and Rust's emits
-/// of the read don't build, so off the ruby family (and on Roda, which has
-/// no ActionView) the call is refused.
+/// `lower::time_iso8601` writes a record's so on the targets it has been run
+/// on; a clock's is refused there, and every call elsewhere and on Roda, which
+/// has no ActionView.
 fn report_time_tag_calls(app: &App, target: BuildTarget) {
-    // Not Roda: it converts the views from their ERB source, with no
-    // ActionView behind them to answer `time_tag`.
     if matches!(
         target,
         BuildTarget::Blog | BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Spinel | BuildTarget::Futamura
@@ -1891,17 +1811,31 @@ fn report_time_tag_calls(app: &App, target: BuildTarget) {
         }
         e.node.for_each_child(&mut |c| collect(c, calls, out));
     }
-    let calls: crate::det::HashSet<crate::span::Span> = app.time_tag_calls.iter().map(|(span, _)| *span).collect();
+    // Not by the receiver: the rewritten call's `datetime` has the call's span, and is a send only where `time_iso8601` left it.
+    fn unwritten(e: &crate::expr::Expr, out: &mut crate::det::HashSet<crate::span::Span>) {
+        if let crate::expr::ExprNode::Send { recv: Some(_), method, .. } = &*e.node
+            && matches!(method.as_str(), "iso8601" | "to_rfc3339")
+        {
+            out.insert(e.span);
+        }
+        e.node.for_each_child(&mut |c| unwritten(c, out));
+    }
+    let mut calls: crate::det::HashSet<crate::span::Span> = app.time_tag_calls.iter().map(|(span, _)| *span).collect();
+    if crate::lower::time_iso8601::writes_as_rails(target) {
+        let mut left = crate::det::HashSet::default();
+        crate::lower::for_each_emit_body_ref(app, &mut |body| unwritten(body, &mut left));
+        calls.retain(|span| left.contains(span));
+    }
     let mut unreachable = crate::det::HashSet::default();
     for v in app.views.iter().filter(|v| app.unreachable_views.contains(&v.name)) {
         collect(&v.body, &calls, &mut unreachable);
     }
-    for (span, _) in &app.time_tag_calls {
+    for (span, _) in app.time_tag_calls.iter().filter(|(span, _)| calls.contains(span)) {
         let mut d = crate::diagnostic::Diagnostic::unsupported(
             *span,
             Some(crate::ident::Symbol::from(target.as_str())),
             "time_tag",
-            "its `datetime` is the time's `iso8601`, which this target writes otherwise than Rails (fraction or zone suffix)",
+            "its `datetime` is the time's `iso8601`, which this target does not write as Rails does",
         );
         if unreachable.contains(span) {
             d.severity = crate::diagnostic::Severity::Warning;
@@ -2910,6 +2844,50 @@ fn report_optimistic_locking(app: &App, target: BuildTarget) {
     }
 }
 
+/// Not the emitted calls alone: the store is YAML text, and no strict target's runtime reads or writes it (#1265).
+fn report_typed_store(app: &App, target: BuildTarget) {
+    if matches!(target, BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Spinel | BuildTarget::Blog | BuildTarget::Roda | BuildTarget::Futamura) {
+        return;
+    }
+    for model in &app.models {
+        for (span, column) in crate::lower::typed_store::declarations(model) {
+            emit::diagnostics::report_unsupported(
+                span,
+                target.as_str(),
+                "typed_store",
+                format!("the store on `{column}` is YAML text, which the {} runtime does not read or write", target.as_str()),
+            );
+        }
+    }
+}
+
+/// Not `flash` too, which the Rust runtime carries in its cookie (#530).
+fn report_rust_session(app: &App, target: BuildTarget) {
+    if target != BuildTarget::Rust {
+        return;
+    }
+    fn reads(e: &crate::expr::Expr, out: &mut Vec<crate::span::Span>) {
+        if let crate::expr::ExprNode::Send { recv, method, args, block: None, .. } = &*e.node
+            && method.as_str() == "session"
+            && args.is_empty()
+            && recv.as_ref().is_none_or(|r| matches!(&*r.node, crate::expr::ExprNode::SelfRef))
+        {
+            out.push(e.span);
+        }
+        e.node.for_each_child(&mut |c| reads(c, out));
+    }
+    let mut found = Vec::new();
+    let controllers: crate::det::HashSet<&crate::ident::ClassId> = app.controllers.iter().map(|c| &c.name).collect();
+    crate::lower::for_each_owned_hook_body_ref(app, &mut |owner, body| {
+        if owner.is_some_and(|o| controllers.contains(o)) {
+            reads(body, &mut found);
+        }
+    });
+    for span in found {
+        emit::diagnostics::report_unsupported(span, target.as_str(), "session", "a controller on this target is given no session, and no cookie carries one");
+    }
+}
+
 /// The S3 client on a target whose tree has none.
 fn report_aws_s3(app: &App, target: BuildTarget) {
     if matches!(target, BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Spinel) {
@@ -3592,6 +3570,22 @@ fn report_boot_program(app: &App, target: BuildTarget) {
     }
 }
 
+fn report_flash_types(app: &App, target: BuildTarget) {
+    if matches!(target, BuildTarget::Blog | BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Spinel) {
+        return;
+    }
+    for item in app.controllers.iter().flat_map(|c| &c.body) {
+        if let crate::dialect::ControllerBodyItem::Unknown { expr, .. } = item
+            && matches!(&*expr.node, crate::expr::ExprNode::Send { recv: None, method, .. } if method.as_str() == "add_flash_types")
+        {
+            emit::diagnostics::report_unsupported(
+                expr.span, target.as_str(), "add_flash_types",
+                "only the Ruby targets' flash holds a key other than notice and alert",
+            );
+        }
+    }
+}
+
 fn report_ruby_only_sends(app: &App, target: BuildTarget) {
     if matches!(target, BuildTarget::Blog | BuildTarget::Ruby | BuildTarget::Jruby
         | BuildTarget::Spinel | BuildTarget::Roda) {
@@ -3606,7 +3600,7 @@ fn report_ruby_only_sends(app: &App, target: BuildTarget) {
             || app.library_classes.iter().any(|class| class.methods.iter().any(|method| method.name.as_str() == name))
             || app.controllers.iter().any(|controller| controller.actions().any(|action| action.name.as_str() == name))
     };
-    let kernel: Vec<&str> = ["Rational", "Integer", "Float", "throw", "catch", "update_attribute", "attribute_in_database", "increment!", "decrement!", "mark_for_destruction", "marked_for_destruction?", "create_or_find_by", "create_or_find_by!", "cache_page", "expire_page", "page_cache_directory", "view_context"]
+    let kernel: Vec<&str> = ["Rational", "Integer", "Float", "throw", "catch", "update_attribute", "attribute_in_database", "attribute_present?", "increment!", "decrement!", "mark_for_destruction", "marked_for_destruction?", "create_or_find_by", "create_or_find_by!", "find_by_sql", "cache_page", "expire_page", "page_cache_directory", "view_context"]
         .into_iter()
         .filter(|name| !defines(name))
         .collect();
@@ -3693,8 +3687,10 @@ fn report_ruby_only_sends(app: &App, target: BuildTarget) {
                 // The bare form: `touch: true` is written out where it is called (`lower::column_ops`).
                 (_, name @ ("increment!" | "decrement!")) if kernel.contains(&name) => Some("ActiveRecord::Base#increment!"),
                 (_, "attribute_in_database") if kernel.contains(&"attribute_in_database") => Some("ActiveRecord::Base#attribute_in_database"),
+                (_, "attribute_present?") if kernel.contains(&"attribute_present?") => Some("ActiveRecord::Base#attribute_present?"),
                 (_, "create_or_find_by") if kernel.contains(&"create_or_find_by") => Some("ActiveRecord::Relation#create_or_find_by"),
                 (_, "create_or_find_by!") if kernel.contains(&"create_or_find_by!") => Some("ActiveRecord::Relation#create_or_find_by!"),
+                (_, "find_by_sql") if kernel.contains(&"find_by_sql") => Some("ActiveRecord::Base.find_by_sql"),
                 // Not filtered by what the app defines: the model's own `_run_x_callbacks` is the generated chain, built on yield and catch.
                 (_, name) if name.starts_with("_run_") && name.ends_with("_callbacks") => Some("ActiveRecord::Base#run_callbacks"),
                 // The page cache is runtime/spinel/action_controller_page_caching.rb, which only the ruby family and spinel load.
@@ -4788,6 +4784,15 @@ fn target_files_inner(
         }
         None => app,
     };
+    // After the shake, so a gem's code the tree leaves out reports nothing.
+    let without_binding;
+    let app = match (target == BuildTarget::Spinel).then(|| crate::lower::native_binding::without_binding(app, target.as_str())).flatten() {
+        Some(rewritten) => {
+            without_binding = rewritten;
+            &without_binding
+        }
+        None => app,
+    };
     // The gems only the ruby family ships (Faraday, Retryable, JWT, ...) run
     // as the real gems on ruby and jruby; every other target refuses each
     // reference (`lower::ruby_family_gems`).
@@ -4796,6 +4801,15 @@ fn target_files_inner(
         Some(trimmed) => {
             without_ruby_family_gems = trimmed;
             &without_ruby_family_gems
+        }
+        None => app,
+    };
+    let without_active_storage;
+    let ledgered = |name: &str| unavailable_class_module_construct(name, target.as_str()).is_some() && target != BuildTarget::Roda;
+    let app = match crate::lower::active_storage_targets::without_active_storage(app, target, ledgered) {
+        Some(trimmed) => {
+            without_active_storage = trimmed;
+            &without_active_storage
         }
         None => app,
     };
@@ -4844,6 +4858,24 @@ fn target_files_inner(
         Some(lowered) => {
             with_redirects = lowered;
             &with_redirects
+        }
+        None => app,
+    };
+    let with_iso8601;
+    let app = match crate::lower::time_iso8601::lower_for_target(app, target) {
+        Some((lowered, refused)) => {
+            refused.into_iter().for_each(emit::diagnostics::push);
+            with_iso8601 = lowered;
+            &with_iso8601
+        }
+        None => app,
+    };
+    let with_helper_views;
+    let app = match crate::lower::view_to_library::app_helpers::lower_for_target(app, target) {
+        Some((lowered, refused)) => {
+            refused.into_iter().for_each(emit::diagnostics::push);
+            with_helper_views = lowered;
+            &with_helper_views
         }
         None => app,
     };
@@ -4902,6 +4934,8 @@ fn target_files_inner(
     report_activerecord_import(app, target);
     report_paperclip(app, target);
     report_aws_s3(app, target);
+    report_typed_store(app, target);
+    report_rust_session(app, target);
     report_controller_layouts(app, target);
     // Snapshot the optional measurement override at the target boundary. The
     // lowerers receive a value; they never consult process-global environment.
@@ -4925,6 +4959,7 @@ fn target_files_inner(
     report_seed_helpers(app, target);
     report_block_render_partials(app, target);
     report_current_page_calls(app, target);
+    report_view_request_reads(app, target);
     report_time_tag_calls(app, target);
     report_unemitted_library_classes(app, target);
     report_relation_class_calls(app, target);
@@ -4992,6 +5027,7 @@ fn target_files_inner(
     report_digest_blake3(app, target);
     report_test_unknown_constants(app, target);
     report_boot_program(app, target);
+    report_flash_types(app, target);
     report_uri_reader_sends(app, target);
     report_descendant_ivar_reads(app, target);
     report_url_helpers_includes(app, target);
@@ -5915,8 +5951,43 @@ fn blog_files(fixture: &Path) -> Result<Vec<(String, String)>, String> {
 /// runs the residue) and the `.keep` files that hold Rails' empty
 /// directories open. What it leaves out is run-time state, named by
 /// the paths a generated Rails app's `.gitignore` excludes. Binary
-/// files travel separately, as `App::binary_assets`.
+/// files and symlinks travel separately ([`write_futamura_rest`]).
 fn futamura_files(app_root: &Path) -> Result<Vec<(String, String)>, String> {
+    let mut files: Vec<(String, String)> = futamura_paths(app_root)?
+        .into_iter()
+        // Not a symlink's text: `write_futamura_rest` makes the link again.
+        .filter(|(_, path)| !path.is_symlink())
+        .filter_map(|(rel, path)| fs::read_to_string(&path).ok().map(|content| (rel, content)))
+        .collect();
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(files)
+}
+
+static FUTAMURA_OUTPUT: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+/// Name the directory a Futamura emit writes, which may be inside the app: it is no source of the next copy.
+pub fn set_futamura_output(dest: &Path) {
+    *FUTAMURA_OUTPUT.lock().unwrap() = Some(dest.to_path_buf());
+}
+
+/// Remove each symlink an earlier emit left where `files` go, or above: a write would follow it out of the tree.
+pub fn drop_stale_links(files: &[(String, String)], dest: &Path) -> Result<(), String> {
+    files.iter().try_for_each(|(rel, _)| drop_links_on(dest, rel))
+}
+
+fn drop_links_on(dest: &Path, rel: &str) -> Result<(), String> {
+    let mut at = dest.to_path_buf();
+    for part in Path::new(rel).components() {
+        at.push(part);
+        if at.is_symlink() {
+            fs::remove_file(&at).map_err(|e| format!("remove {}: {e}", at.display()))?;
+        }
+    }
+    Ok(())
+}
+
+fn futamura_paths(app_root: &Path) -> Result<Vec<(String, PathBuf)>, String> {
+    let output = FUTAMURA_OUTPUT.lock().unwrap().as_ref().and_then(|out| out.canonicalize().ok());
     const UNWALKED: [&str; 2] = [".git", "node_modules"];
     const STATE: [&str; 5] = ["log/", "tmp/", "storage/", "app/assets/builds/", "public/assets/"];
     let generated_state = |rel: &str| {
@@ -5924,7 +5995,7 @@ fn futamura_files(app_root: &Path) -> Result<Vec<(String, String)>, String> {
             || rel.starts_with(".bundle")
             || rel == "config/master.key"
     };
-    fn walk(root: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) -> Result<(), String> {
+    fn walk(root: &Path, dir: &Path, output: Option<&Path>, out: &mut Vec<(String, PathBuf)>) -> Result<(), String> {
         for entry in fs::read_dir(dir).map_err(|e| format!("read {}: {e}", dir.display()))? {
             let entry = entry.map_err(|e| format!("read entry: {e}"))?;
             let path = entry.path();
@@ -5934,8 +6005,9 @@ fn futamura_files(app_root: &Path) -> Result<Vec<(String, String)>, String> {
                 .to_string_lossy()
                 .replace('\\', "/");
             if entry.file_type().map_err(|e| format!("stat: {e}"))?.is_dir() {
-                if !UNWALKED.contains(&rel.as_str()) {
-                    walk(root, &path, out)?;
+                let is_output = output.is_some_and(|o| o.file_name() == path.file_name() && path.canonicalize().is_ok_and(|p| p == o));
+                if !UNWALKED.contains(&rel.as_str()) && !is_output {
+                    walk(root, &path, output, out)?;
                 }
             } else {
                 out.push((rel, path));
@@ -5944,14 +6016,61 @@ fn futamura_files(app_root: &Path) -> Result<Vec<(String, String)>, String> {
         Ok(())
     }
     let mut paths = Vec::new();
-    walk(app_root, app_root, &mut paths)?;
-    let mut files: Vec<(String, String)> = paths
-        .into_iter()
-        .filter(|(rel, _)| !generated_state(rel))
-        .filter_map(|(rel, path)| fs::read_to_string(&path).ok().map(|content| (rel, content)))
-        .collect();
-    files.sort_by(|a, b| a.0.cmp(&b.0));
-    Ok(files)
+    walk(app_root, app_root, output.as_deref(), &mut paths)?;
+    paths.retain(|(rel, _)| !generated_state(rel));
+    paths.sort();
+    Ok(paths)
+}
+
+/// What [`futamura_files`] cannot hold as text: the bytes of each file
+/// that is not UTF-8, with its mode, and each symlink as a symlink.
+/// Returns how many it wrote.
+pub fn write_futamura_rest(app_root: &Path, emitted: &[(String, String)], dest: &Path) -> Result<usize, String> {
+    // Not state either, though only its bytes tell it from the source: a database file, and installed gems' builds.
+    let state = |rel: &str| {
+        let name = rel.rsplit('/').next().unwrap_or(rel);
+        rel.starts_with("vendor/bundle/") || name == ".DS_Store" || name.contains(".sqlite3") || name == "dump.rdb"
+    };
+    let written: crate::det::HashSet<&str> = emitted.iter().map(|(rel, _)| rel.as_str()).collect();
+    let mut count = 0;
+    for (rel, path) in futamura_paths(app_root)? {
+        if state(&rel) || written.contains(rel.as_str()) {
+            continue;
+        }
+        let to = dest.join(&rel);
+        if let Some(parent) = Path::new(&rel).parent().and_then(Path::to_str) {
+            drop_links_on(dest, parent)?;
+        }
+        let failed = |e: std::io::Error| format!("write {}: {e}", to.display());
+        if let Some(parent) = to.parent() {
+            fs::create_dir_all(parent).map_err(failed)?;
+        }
+        if path.is_symlink() {
+            let target = fs::read_link(&path).map_err(failed)?;
+            if fs::read_link(&to).ok().as_ref() == Some(&target) {
+                count += 1;
+                continue;
+            }
+            if to.is_symlink() || to.is_file() {
+                fs::remove_file(&to).map_err(failed)?;
+            }
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&target, &to).map_err(failed)?;
+            #[cfg(not(unix))]
+            if path.is_file() {
+                fs::copy(&path, &to).map_err(failed)?;
+            }
+        } else {
+            // Not through a link an earlier emit left there: it would write the link's target.
+            if to.is_symlink() {
+                fs::remove_file(&to).map_err(failed)?;
+            }
+            write_if_changed(&to, &fs::read(&path).map_err(failed)?)?;
+            fs::set_permissions(&to, fs::metadata(&path).map_err(failed)?.permissions()).map_err(failed)?;
+        }
+        count += 1;
+    }
+    Ok(count)
 }
 
 /// "ruby" archive: emitted CRuby-runnable tree. Starts from the
@@ -8170,7 +8289,7 @@ fn apply_app_initializers(files: &mut [(String, String)], app: &App, target: Req
         // Both lines are in `Main.start`, the body of the server's entry.
         RequireTarget::Spinel => &[
             ("main.rb", "      SidekiqWorker.cli(argv)", false),
-            ("main.rb", "    Thread.new do", true),
+            ("main.rb", "    Main.start_background(true) unless workers > 1", true),
             ("test/test_helper.rb", "class TestSkipped < Exception", false),
         ],
         RequireTarget::RubyFamily => &[
@@ -20117,22 +20236,8 @@ mod tests {
     fn puma_boot_hooks_refuse_a_missing_native_startup_anchor() {
         let mut app = App::new();
         app.library_classes.push(crate::dialect::LibraryClass {
-            name: crate::ident::ClassId(crate::ident::Symbol::from(crate::ingest::puma_boot::CLASS)),
-            is_module: false,
-            parent: None,
-            parent_span: Default::default(),
-            includes: Vec::new(),
-            include_spans: Vec::new(),
-            include_statements: Vec::new(),
-            ran: Vec::new(),
             methods: crate::runtime_src::parse_methods("def __roundhouse_puma_after_booted\n  nil\nend").unwrap(),
-            nullable_columns: Vec::new(),
-            unopened_name_segments: Vec::new(),
-            origin: None,
-            constants: Vec::new(),
-            conditional_definitions: Vec::new(),
-            unknown_calls: Vec::new(),
-            class_ivar_initializers: Vec::new(),
+            ..crate::dialect::LibraryClass::new(crate::ident::ClassId(crate::ident::Symbol::from(crate::ingest::puma_boot::CLASS)))
         });
         let mut files = vec![("main.rb".into(), "Main.configure_default_adapter!\n".into())];
         let error = apply_puma_boot_hooks(&mut files, &app, RequireTarget::Spinel).unwrap_err();
@@ -20168,7 +20273,7 @@ mod tests {
         let server = &start[at(start, "\n    Main.configure_default_adapter!\n")..];
         assert!(!server.contains(not_serving), "{server}");
         assert!(at(server, "\n    ActiveJob.register_drain\n") < at(server, &format!("\n    {serving}\n")));
-        assert!(at(server, &format!("\n    {serving}\n")) < at(server, "\n    Thread.new do\n      Main.job_loop\n"));
+        assert!(at(server, &format!("\n    {serving}\n")) < at(server, "\n    Main.start_background(true)"));
 
         let overlay = "runtime/spinel/scaffold/ruby_overlay";
         let mut ruby: Vec<(String, String)> = ["main.rb", "config.ru", "sidekiq.rb"]
@@ -22448,22 +22553,8 @@ mod tests {
 
         let cable = crate::runtime_files::read_to_string("runtime/spinel/action_cable.rb").unwrap();
         let connection_class = |name: &str| LibraryClass {
-            name: ClassId(Symbol::from(name)),
-            is_module: false,
             parent: Some(ClassId(Symbol::from("ActionCable::Connection::Base"))),
-            parent_span: Default::default(),
-            includes: Vec::new(),
-            include_spans: Vec::new(),
-            include_statements: Vec::new(),
-            ran: Vec::new(),
-            methods: Vec::new(),
-            nullable_columns: Vec::new(),
-            unopened_name_segments: Vec::new(),
-            origin: None,
-            constants: Vec::new(),
-            conditional_definitions: Vec::new(),
-            unknown_calls: Vec::new(),
-            class_ivar_initializers: Vec::new(),
+            ..LibraryClass::new(ClassId(Symbol::from(name)))
         };
 
         // The app declares one: the arm names it.
@@ -22626,22 +22717,8 @@ mod tests {
             kind: MixinKind::Include,
         });
         modapp.library_classes.push(crate::dialect::LibraryClass {
-            name: crate::ident::ClassId(Symbol::from("Greetable")),
             is_module: true,
-            parent: None,
-            parent_span: Default::default(),
-            includes: Vec::new(),
-            include_spans: Vec::new(),
-            include_statements: Vec::new(),
-            ran: Vec::new(),
-            methods: Vec::new(),
-            nullable_columns: Vec::new(),
-            unopened_name_segments: Vec::new(),
-            origin: None,
-            constants: Vec::new(),
-            conditional_definitions: Vec::new(),
-            unknown_calls: Vec::new(),
-            class_ivar_initializers: Vec::new(),
+            ..crate::dialect::LibraryClass::new(crate::ident::ClassId(Symbol::from("Greetable")))
         });
         let mut files = vec![("boot.rb".to_string(), "# boot\n".to_string())];
         apply_module_mixins(&mut files, &modapp, MixinForm::Reopen);
