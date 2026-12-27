@@ -1,0 +1,187 @@
+//! What a controller merges into `params` stands over what the request sent. The answers are Rails 8.1.4.1's. The reads
+//! are shared with the Spinel lane, which has no `permit` on such a Hash.
+
+use super::emit_and_run;
+
+pub const READS: &str = "test/controllers/merged_reads_controller_test.rb";
+pub const PERMITS: &str = "test/controllers/merged_permits_controller_test.rb";
+
+const READ_ROUTES: &str = r####"  root "articles#index"
+  get "/merged_reads/read", to: "merged_reads#read"
+  get "/merged_reads/var", to: "merged_reads#var"
+  get "/merged_reads/bang", to: "merged_reads#bang"
+  get "/merged_reads/new_key", to: "merged_reads#new_key"
+  get "/merged_reads/kept", to: "merged_reads#kept"
+"####;
+
+const READ_CONTROLLER: &str = r####"class MergedReadsController < ApplicationController
+  def read
+    render plain: params.merge(admin: "0")[:admin].to_s
+  end
+
+  def var
+    ours = { admin: "0", z: "1" }
+    merged = params.merge(ours)
+    render plain: [merged[:admin], merged[:z], merged[:page]].join(",")
+  end
+
+  def bang
+    params.merge!(admin: "0")
+    render plain: params[:admin].to_s
+  end
+
+  def new_key
+    render plain: params.merge(z: "1")[:z].to_s
+  end
+
+  def kept
+    render plain: params.merge(z: "1")[:page].to_s
+  end
+end
+"####;
+
+const READ_CASES: &str = r####"require "test_helper"
+
+class MergedReadsControllerTest < ActionDispatch::IntegrationTest
+  test "read" do
+    get "/merged_reads/read?admin=1&page=2&title=theirs"
+    assert_equal "0", response.body
+  end
+
+  test "var" do
+    get "/merged_reads/var?admin=1&page=2&title=theirs"
+    assert_equal "0,1,2", response.body
+  end
+
+  test "bang" do
+    get "/merged_reads/bang?admin=1&page=2&title=theirs"
+    assert_equal "0", response.body
+  end
+
+  test "new_key" do
+    get "/merged_reads/new_key?admin=1&page=2&title=theirs"
+    assert_equal "1", response.body
+  end
+
+  test "kept" do
+    get "/merged_reads/kept?admin=1&page=2&title=theirs"
+    assert_equal "2", response.body
+  end
+end
+"####;
+
+const PERMIT_ROUTES: &str = r####"  root "articles#index"
+  get "/merged_permits/p_var", to: "merged_permits#p_var"
+  get "/merged_permits/p_bang", to: "merged_permits#p_bang"
+  get "/merged_permits/p_later", to: "merged_permits#p_later"
+  get "/merged_permits/p_splat", to: "merged_permits#p_splat"
+  get "/merged_permits/p_helper", to: "merged_permits#p_helper"
+  get "/merged_permits/p_expect", to: "merged_permits#p_expect"
+  get "/merged_permits/p_new", to: "merged_permits#p_new"
+  get "/merged_permits/p_defaults", to: "merged_permits#p_defaults"
+"####;
+
+const PERMIT_CONTROLLER: &str = r####"class MergedPermitsController < ApplicationController
+  def p_var
+    ours = { admin: "0" }
+    render plain: params.merge(ours).permit(:admin)[:admin].to_s
+  end
+
+  def p_bang
+    params.merge!(admin: "0")
+    render plain: params.permit(:admin)[:admin].to_s
+  end
+
+  def p_later
+    merged = params.merge(admin: "0")
+    render plain: merged.permit(:admin)[:admin].to_s
+  end
+
+  def p_splat
+    ours = { admin: "0" }
+    render plain: params.merge(**ours).permit(:admin)[:admin].to_s
+  end
+
+  def p_helper
+    render plain: forced.permit(:admin)[:admin].to_s
+  end
+
+  def p_expect
+    render plain: params.merge(admin: "0").expect(:admin).to_s
+  end
+
+  def p_new
+    render plain: Article.new(params.merge(title: "ours").permit(:title)).title
+  end
+
+  def p_defaults
+    render plain: params.with_defaults(admin: "0", z: "d").permit(:admin, :z).to_h.values.join(",")
+  end
+
+  private
+
+  def forced
+    params.merge(admin: "0")
+  end
+end
+"####;
+
+const PERMIT_CASES: &str = r####"require "test_helper"
+
+class MergedPermitsControllerTest < ActionDispatch::IntegrationTest
+  test "p_var" do
+    get "/merged_permits/p_var?admin=1&page=2&title=theirs"
+    assert_equal "0", response.body
+  end
+
+  test "p_bang" do
+    get "/merged_permits/p_bang?admin=1&page=2&title=theirs"
+    assert_equal "0", response.body
+  end
+
+  test "p_later" do
+    get "/merged_permits/p_later?admin=1&page=2&title=theirs"
+    assert_equal "0", response.body
+  end
+
+  test "p_splat" do
+    get "/merged_permits/p_splat?admin=1&page=2&title=theirs"
+    assert_equal "0", response.body
+  end
+
+  test "p_helper" do
+    get "/merged_permits/p_helper?admin=1&page=2&title=theirs"
+    assert_equal "0", response.body
+  end
+
+  test "p_expect" do
+    get "/merged_permits/p_expect?admin=1&page=2&title=theirs"
+    assert_equal "0", response.body
+  end
+
+  test "p_new" do
+    get "/merged_permits/p_new?admin=1&page=2&title=theirs"
+    assert_equal "ours", response.body
+  end
+
+  test "p_defaults" do
+    get "/merged_permits/p_defaults?admin=1&page=2&title=theirs"
+    assert_equal "1,d", response.body
+  end
+end
+"####;
+
+pub fn reads() -> emit_and_run::Overlay {
+    emit_and_run::real_blog()
+        .edit("config/routes.rb", "  root \"articles#index\"\n", READ_ROUTES)
+        .write("app/controllers/merged_reads_controller.rb", READ_CONTROLLER)
+        .write(READS, READ_CASES)
+}
+
+#[allow(dead_code)]
+pub fn permits() -> emit_and_run::Overlay {
+    emit_and_run::real_blog()
+        .edit("config/routes.rb", "  root \"articles#index\"\n", PERMIT_ROUTES)
+        .write("app/controllers/merged_permits_controller.rb", PERMIT_CONTROLLER)
+        .write(PERMITS, PERMIT_CASES)
+}
