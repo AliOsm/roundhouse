@@ -201,6 +201,10 @@ mod extension_gem_package_app;
 mod sql_views_app;
 #[path = "spinel_toolchain/sql_views.rs"]
 mod sql_views;
+#[path = "support/touch_saved_changes_app.rs"]
+mod touch_saved_changes_app;
+#[path = "spinel_toolchain/touch_saved_changes.rs"]
+mod touch_saved_changes;
 #[path = "support/run_callbacks_app.rs"]
 mod run_callbacks_app;
 #[path = "spinel_toolchain/run_callbacks.rs"]

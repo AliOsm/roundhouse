@@ -24260,6 +24260,10 @@ mod integer_bind_key_object;
 mod sql_views_app;
 #[path = "emit_and_run/sql_views.rs"]
 mod sql_views;
+#[path = "support/touch_saved_changes_app.rs"]
+mod touch_saved_changes_app;
+#[path = "emit_and_run/touch_saved_changes.rs"]
+mod touch_saved_changes;
 #[path = "support/run_callbacks_app.rs"]
 mod run_callbacks_app;
 #[path = "emit_and_run/run_callbacks.rs"]

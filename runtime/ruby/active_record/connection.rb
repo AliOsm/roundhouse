@@ -3138,10 +3138,12 @@ module ActiveRecord
     # bodies are base.rb's, restated for the transaction.
     def touch
       _raise_readonly_record_error if readonly?
+      before = attributes["updated_at"]
       self.class.transaction do
         fill_timestamps(false)
         _adapter_touch
         _note_touched
+        _note_touch_saved(before)
         # Enlisted ahead of after_touch, as destroy is ahead of after_destroy.
         owned = Db._txn_depth > 0
         _save_committed(false) if owned
@@ -3165,16 +3167,25 @@ module ActiveRecord
         if _dirty_baseline.nil?
           _note_touched
         else
-          @__last_saved_attributes = _attributes_snapshot
-          _clear_lazy_dirty
-          @__touched_updated_at = nil
-          @__unloaded_writes = nil
-          @__forced_changes = nil
+          # `saved_changes` too, as Rails' touch answers them from `after_touch` on.
+          __track_saved_changes(false)
         end
         after_touch
         _save_committed(false)
       end
       true
+    end
+
+    # The touch is the last save now: `saved_changes` is its timestamp alone, not what the save before it wrote.
+    def _note_touch_saved(before)
+      return nil unless self.class.schema_columns.include?(:updated_at)
+
+      current = attributes
+      changes = {}
+      changes["updated_at"] = [before, current["updated_at"]]
+      @saved_changes = changes
+      @id_previously_changed = false
+      nil
     end
 
     # The timestamp a touch wrote is saved, not pending: Rails clears
