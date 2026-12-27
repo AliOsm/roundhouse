@@ -17,6 +17,9 @@ module Audited
     Thread.current[:audited_user] = user
   end
 
+  # A datetime column's value as the gem's JSON has it. The record's changes hold what the database stores.
+  def self.time(value) = value.is_a?(String) ? ActiveSupport.json_time(value) : value
+
   # The tables a block switched, and to what.
   def self.switches = Thread.current[:audited_switches] ||= {}
 

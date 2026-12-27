@@ -350,6 +350,12 @@ fn methods_of(model: &Model, auditing: &Auditing, class: &str, app: &App) -> Res
         one.push_str(&format!("      value = {{ {stored} }}.fetch(value, value) if name == \"{name}\"\n"));
         pair.push_str(&format!("      pair = pair.map {{ |value| {{ {stored} }}.fetch(value, value) }} if name == \"{name}\"\n"));
     }
+    let table_columns = app.schema.tables.get(&model.table.0).map(|t| t.columns.as_slice()).unwrap_or_default();
+    for time in table_columns.iter().filter(|c| matches!(c.col_type, ColumnType::DateTime)) {
+        let name = time.name.as_str();
+        one.push_str(&format!("      value = Audited.time(value) if name == \"{name}\"\n"));
+        pair.push_str(&format!("      pair = [Audited.time(pair[0]), Audited.time(pair[1])] if name == \"{name}\"\n"));
+    }
     let redaction = &auditing.redaction;
     for name in auditing.redacted.iter().filter(|name| column(name)) {
         one.push_str(&format!("      value = {redaction} if name == \"{name}\"\n"));

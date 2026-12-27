@@ -472,6 +472,7 @@ pub const GEM_CATALOG: &[GemClass] = &[
             ("request_uuid", GemTy::Str),
             ("remote_address", GemTy::Str),
             ("auditing?", GemTy::Bool),
+            ("time", GemTy::Untyped),
             ("switch", GemTy::Bool),
             ("table_audited?", GemTy::Bool),
             ("during", GemTy::Untyped),

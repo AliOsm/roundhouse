@@ -61,6 +61,10 @@ class Recorder
     @seen = ShopAudit.maximum(:id)
     shop.touch
     lines << "touch of no audited column"
+    shop.update_columns(visited_at: Time.utc(2024, 1, 1))
+    shop.update!(visited_at: Time.utc(2025, 1, 2, 3, 4, 5.678901r), opened_on: nil, rate: 2)
+    lines << ShopAudit.last.audited_changes.slice("visited_at").transform_values(&:last).inspect
+    shop.update!(visited_at: Time.utc(2026, 1, 2))
     trail(lines)
     item = shop.items.create!(label: "a", price: 1)
     item.update!(price: 2)
