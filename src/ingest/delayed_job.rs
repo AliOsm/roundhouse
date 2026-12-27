@@ -159,6 +159,9 @@ fn delayed(e: &Expr, own: Option<MethodReceiver>, mailers: &crate::det::HashSet<
     };
     let block = expr(ExprNode::Lambda {
         params: Vec::new(),
+        rest_param: None,
+        extra_params: Vec::new(),
+        block_locals: Vec::new(),
         block_param: None,
         body: Expr::new(e.span, ExprNode::Send { recv: Some(target), method: message.clone(), args, block: None, parenthesized: true }),
         block_style: crate::expr::BlockStyle::Brace,
