@@ -1524,6 +1524,13 @@ pub const AR_CATALOG: &[CatalogedMethod] = &[
         return_kind: Some(ReturnKind::RelationOfSelf),
     },
     CatalogedMethod {
+        name: "loaded?",
+        receiver: ReceiverContext::Relation,
+        effect: EffectClass::Pure,
+        chain: ChainKind::Terminal,
+        return_kind: Some(ReturnKind::Bool),
+    },
+    CatalogedMethod {
         name: "reload",
         receiver: ReceiverContext::Relation,
         effect: EffectClass::DbRead,
