@@ -216,6 +216,7 @@ pub mod view_helper_proxy;
 pub mod kwsplat;
 pub mod arel_sql_order;
 pub mod literal_append;
+mod html_attribute_keys;
 pub mod html_safe;
 pub(crate) mod markup_text;
 pub mod rails_cache;
@@ -398,6 +399,7 @@ const POST_ANALYZE_PASS_ORDER: &[(&str, &[&str])] = &[
     ("time_tag_text", &["bool_fold"]),
     // Before the views and the helper bodies write a link's attributes out.
     ("link_method_option", &["bool_fold"]),
+    ("html_attribute_keys", &["bool_fold"]),
     ("association_new", &["bool_fold"]),
     // Before every `errors` rewrite, which match an `errors` send as the receiver.
     ("errors_safe_nav", &["bool_fold"]),
@@ -1002,6 +1004,11 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     ran!("time_tag_text");
     link_method_option::apply_link_method_option_lowering(app);
     ran!("link_method_option");
+    // Not on CRuby, whose helpers take either key, nor on a strict target, whose Symbol is its String.
+    if target == crate::build_target::BuildTarget::Spinel {
+        html_attribute_keys::apply(app);
+    }
+    ran!("html_attribute_keys");
     association_new::apply_association_new_lowering(app);
     ran!("association_new");
     errors_safe_nav::apply_errors_safe_nav_lowering(app);
