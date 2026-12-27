@@ -727,6 +727,14 @@ impl Lockfile {
         self.loads(name, &PRODUCTION_GROUPS.iter().copied().chain(named).collect::<Vec<_>>())
     }
 
+    /// Does the Gemfile leave `name` to groups a deployed app does not require (`group :development`)? Not for a
+    /// dependency of an in-repo engine, which requires it whatever the app's Gemfile groups it under.
+    pub fn is_outside_production(&self, name: &str) -> bool {
+        self.gemfile_groups.get(name).is_some_and(|own| {
+            !own.iter().any(|g| PRODUCTION_GROUPS.contains(&g.as_str()) || self.required_groups.contains(g))
+        }) && !self.in_repo.iter().any(|repo| self.spec_deps.get(repo).is_some_and(|deps| deps.iter().any(|d| d == name)))
+    }
+
     /// Does `name` live in this repository (a `PATH` source)?
     pub fn is_in_repo(&self, name: &str) -> bool {
         self.in_repo.iter().any(|n| n == name)
