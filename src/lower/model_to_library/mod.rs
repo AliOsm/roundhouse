@@ -4924,6 +4924,7 @@ mod tests {
                 nil_until_saved: false,
                 enum_input_kept: false,
                 in_database: None,
+                integer_limit: None,
                 primary_key: false,
                 generated: None,
                 generated_text_compatible: None,

@@ -2636,6 +2636,7 @@ fn table_from_create_table(
                 nil_until_saved: false,
                 enum_input_kept: false,
                 in_database: None,
+                integer_limit: None,
                 primary_key: true,
                 generated: None,
                 generated_text_compatible: None,
@@ -2921,6 +2922,7 @@ fn virtual_table_from_call(call: &ruby_prism::CallNode<'_>) -> Option<(Symbol, T
             nil_until_saved: false,
             enum_input_kept: false,
             in_database: None,
+            integer_limit: None,
             primary_key: false,
             generated: None,
             generated_text_compatible: None,
@@ -2963,6 +2965,7 @@ pub(super) fn view_columns_from_sql(sql: &str, tables: &IndexMap<Symbol, Table>)
             nil_until_saved: false,
             enum_input_kept: false,
             in_database: None,
+            integer_limit: None,
             primary_key: false,
             generated: None,
             generated_text_compatible: None,
@@ -3007,6 +3010,7 @@ fn timestamp_columns_with(nullable: bool) -> [Column; 2] {
         nil_until_saved: false,
         enum_input_kept: false,
         in_database: None,
+        integer_limit: None,
         primary_key: false,
         generated: None,
         generated_text_compatible: None,
@@ -3131,6 +3135,7 @@ fn reference_column(name: &str) -> Column {
         nil_until_saved: false,
         enum_input_kept: false,
         in_database: None,
+        integer_limit: None,
         primary_key: false,
         generated: None,
         generated_text_compatible: None,
@@ -3563,6 +3568,10 @@ fn column_with_type(
                 .map(|()| sql)
         }).map_err(|why| IngestError::Unsupported { file: file.into(), message: format!("line {}: default for {table}.{col_name}: {why}", super::sources::line_at(file, span.0).unwrap_or(1)) })
     }).transpose().or_else(|gap| super::survey::continue_or_fail(gap).map(|()| None))?;
+    let integer_limit = match (type_name, opts.limit) {
+        ("integer", Some(limit @ 1..=7)) => Some(limit as u8),
+        _ => None,
+    };
     let col_type = match type_name {
         // An integer's `limit:` is its size in bytes, and Rails' PostgreSQL
         // and MySQL adapters make 5 to 8 a `bigint`. Rails 4.2 and earlier
@@ -3660,6 +3669,7 @@ fn column_with_type(
         nil_until_saved: false,
         enum_input_kept: false,
         in_database: None,
+        integer_limit,
         primary_key: false,
         generated: None,
         generated_text_compatible,

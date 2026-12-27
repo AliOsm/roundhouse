@@ -12,6 +12,10 @@ use crate::ty::Ty;
 /// Not one way: one `App` may be lowered for several targets.
 pub fn mark(app: &mut App, ruby_family: bool) {
     for column in app.schema.tables.values_mut().flat_map(|table| &mut table.columns) {
+        if !ruby_family {
+            // Not kept: only the ruby family's runtime checks a value's width.
+            column.integer_limit = None;
+        }
         match column.col_type {
             ColumnType::Time if ruby_family && !column.array => column.col_type = ColumnType::Clock,
             ColumnType::Clock if !ruby_family => column.col_type = ColumnType::Time,

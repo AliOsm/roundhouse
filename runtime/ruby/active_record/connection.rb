@@ -2845,7 +2845,8 @@ module ActiveRecord
       limit = schema_integer_query_limits[column]
       return value if limit.nil?
       return value if value.bit_length < limit * 8
-      raise ActiveModel::RangeError, "#{value} is out of range for ActiveModel::Type::Integer with limit #{limit} bytes"
+      type = Db.adapter_name == "postgresql" ? "ActiveModel::Type::Integer" : "ActiveRecord::ConnectionAdapters::SQLite3Adapter::SQLite3Integer"
+      raise ActiveModel::RangeError, "#{value} is out of range for #{type} with limit #{limit} bytes"
     end
 
     # A text for a column of neither text, number nor flag: a float reads its number, and a blank is no value.

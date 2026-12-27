@@ -128,6 +128,9 @@ pub struct Column {
     /// The table's own type and default, for the DDL, where `lower::attribute_column_types` replaced them.
     #[serde(skip)]
     pub in_database: Option<Box<(ColumnType, Option<String>)>>,
+    /// An integer column's `limit:`, in bytes, below 8. Not a `smallint`'s: Rails' SQLite type reads none from that name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integer_limit: Option<u8>,
     pub primary_key: bool,
     /// The SQL expression and storage mode of a generated column. The
     /// declared `col_type` remains the column's result type; generated
@@ -229,6 +232,17 @@ fn is_computed_sql_default(sql: &str) -> bool {
 }
 
 impl Column {
+    /// The bytes Rails' integer type checks a value against: SQLite's takes the declared `limit:`, PostgreSQL's its own type's.
+    pub fn integer_bytes(&self, postgres: bool) -> Option<i64> {
+        match (&self.col_type, self.integer_limit) {
+            (ColumnType::Integer, Some(1 | 2)) if postgres => Some(2),
+            (ColumnType::Integer, _) if postgres => Some(4),
+            (ColumnType::BigInt, _) if postgres => Some(8),
+            (ColumnType::Integer | ColumnType::BigInt, limit) => Some(limit.map_or(8, i64::from)),
+            _ => None,
+        }
+    }
+
     /// Whether the record's slot for a column that is not the key holds nil.
     pub fn holds_nil(&self) -> bool {
         (self.nullable || self.nil_until_saved) && !self.primary_key

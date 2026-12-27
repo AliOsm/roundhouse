@@ -429,7 +429,6 @@ fn query_decorated_columns(model: &Model) -> Option<crate::det::HashSet<Symbol>>
 /// known. A dumped schema writes the key as `t.bigint "<name>_id"`,
 /// which is listed.
 fn push_schema_integer_query_limits(methods: &mut Vec<MethodDef>, model: &Model, table: &Table) {
-    use crate::schema::ColumnType;
     let postgres = crate::emit::shared::schema_sql::Dialect::current() == crate::emit::shared::schema_sql::Dialect::Postgres;
     let decorated = query_decorated_columns(model);
     let entries = table
@@ -437,11 +436,7 @@ fn push_schema_integer_query_limits(methods: &mut Vec<MethodDef>, model: &Model,
         .iter()
         .filter(|c| !c.array && !model.enums.contains_key(&c.name))
         .filter(|c| decorated.as_ref().is_some_and(|names| !names.contains(&c.name)))
-        .filter_map(|c| match c.col_type {
-            ColumnType::Integer if postgres => Some((c, 4)),
-            ColumnType::Integer | ColumnType::BigInt => Some((c, 8)),
-            _ => None,
-        })
+        .filter_map(|c| c.integer_bytes(postgres).map(|bytes| (c, bytes)))
         .map(|(c, limit)| (lit_sym(c.name.clone()), lit_int(limit)))
         .collect();
     push_schema_integer_hash(methods, model, "schema_integer_query_limits", entries);
