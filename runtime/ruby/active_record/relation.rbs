@@ -422,6 +422,7 @@ module ActiveRecord
     def take: () -> Base?
     def take!: () -> Base
     def first!: () -> Base
+    def last!: () -> Base
     def last: () -> Base?
     def second: () -> Base?
     def third: () -> Base?

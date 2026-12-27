@@ -3287,6 +3287,12 @@ module ActiveRecord
       record
     end
 
+    def last!
+      record = last
+      raise RecordNotFound.new("Couldn't find #{@model.name}", @model.name, @model.primary_key) if record.nil?
+      record
+    end
+
     def last
       rows = last_n(1)
       rows.length == 0 ? nil : rows[0]

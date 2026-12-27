@@ -64,7 +64,7 @@ module ActionView
       end
       query = to_query_pairs(rest, "")
       out = query.empty? ? "" : "?#{query}"
-      anchor.empty? ? out : "#{out}##{escape_segment(anchor)}"
+      anchor.empty? ? out : "#{out}##{escape_fragment(anchor)}"
     end
 
     def self.to_query_value(name, value)
@@ -125,7 +125,7 @@ module ActionView
         ActiveSupport.to_param(value)
       end
       value_attr = param_val.nil? ? "" : %( value="#{button_to_attr_escape(param_val.to_s)}")
-      "#{name.split("\u0000").join}\u0000#{position.to_s.rjust(9, "0")}\u0000<input type=\"hidden\" name=\"#{button_to_attr_escape(name)}\"#{value_attr}#{hidden_autocomplete_attr}>"
+      "#{name.split("\u0000").join}\u0000#{position.to_s.rjust(9, "0")}\u0000<input type=\"hidden\" name=\"#{button_to_attr_escape(name)}\"#{value_attr}#{hidden_autocomplete_attr} />"
     end
   end
 end
