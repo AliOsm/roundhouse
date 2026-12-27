@@ -1940,6 +1940,10 @@ mod gem_binding_app;
 #[path = "spinel_toolchain/gem_binding.rs"]
 mod gem_binding;
 
+#[path = "support/unsafe_redirect_error_app.rs"]
+mod unsafe_redirect_error_app;
+#[path = "spinel_toolchain/unsafe_redirect_error.rs"]
+mod unsafe_redirect_error;
 #[path = "support/flash_types_app.rs"]
 mod flash_types_app;
 #[path = "spinel_toolchain/flash_types.rs"]

@@ -274,6 +274,7 @@ module ActionController
     def request_for_csrf: () -> untyped
     def absolute_redirect_location: (String loc) -> String
     def same_host_location: (String loc) -> String
+    def refuse_redirect: (String message) -> void
     def request_host_for_redirect: () -> String
     def default_url_options: () -> Hash[Symbol, String]
     def request_protocol_for_url: () -> String
