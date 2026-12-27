@@ -148,7 +148,28 @@ fn is_config(node: &ruby_prism::Node<'_>) -> bool {
 
 /// Whether a call runs its block once: Rails' own hooks and `tap`. Any other block may run never, or later.
 fn runs_its_block(node: &ruby_prism::CallNode<'_>) -> bool {
-    matches!(constant_id_str(&node.name()), "tap" | "to_prepare" | "after_initialize" | "before_initialize" | "configure" | "on_load" | "initializer")
+    if node.is_safe_navigation() {
+        return false;
+    }
+    match constant_id_str(&node.name()) {
+        "tap" => true,
+        "initializer" => node.receiver().is_none(),
+        "to_prepare" | "after_initialize" | "before_initialize" | "configure" | "on_load" => node.receiver().is_some_and(|r| is_rails(&r)),
+        _ => false,
+    }
+}
+
+/// `Rails.application.config`, `ActiveSupport::Reloader`, and the `config` a `Rails.application.configure` block reads.
+// Not the method's name alone: an app's `Store.configure` may keep its block.
+fn is_rails(node: &ruby_prism::Node<'_>) -> bool {
+    if let Some(path) = constant_path_of(node) {
+        return path.first().is_some_and(|root| matches!(root.as_str(), "Rails" | "ActiveSupport"));
+    }
+    let Some(call) = node.as_call_node() else { return false };
+    match call.receiver() {
+        Some(receiver) => is_rails(&receiver),
+        None => constant_id_str(&call.name()) == "config",
+    }
 }
 
 impl Settings<'_> {
@@ -184,11 +205,12 @@ impl Settings<'_> {
 
     fn block(&mut self, node: &ruby_prism::CallNode<'_>, block: &ruby_prism::BlockNode<'_>) {
         let outer = self.locals.clone();
+        // The block's own names, its parameters among them: each is another local than the one around it.
+        let own: Vec<Vec<u8>> = block.locals().iter().map(|l| l.as_slice().to_vec()).collect();
         let holds = (constant_id_str(&node.name()) == "tap").then(|| node.receiver().and_then(|r| self.config_of(&r))).flatten();
         let params = block.parameters().and_then(|p| p.as_block_parameters_node()).and_then(|p| p.parameters());
         for (i, param) in params.iter().flat_map(|p| p.requireds().iter()).enumerate() {
             if let Some(param) = param.as_required_parameter_node() {
-                self.locals.remove(param.name().as_slice());
                 if let Some(sure) = holds.filter(|_| i == 0) {
                     self.locals.insert(param.name().as_slice().to_vec(), sure);
                 }
@@ -199,7 +221,17 @@ impl Settings<'_> {
         } else {
             self.branch(|v| ruby_prism::visit_block_node(v, block));
         }
-        self.locals = outer;
+        // Not all it wrote kept: a hook's block runs once this file is done.
+        if !matches!(constant_id_str(&node.name()), "tap" | "configure") {
+            self.locals = outer;
+            return;
+        }
+        for name in own {
+            match outer.get(&name) {
+                Some(sure) => self.locals.insert(name, *sure),
+                None => self.locals.remove(&name),
+            };
+        }
     }
 }
 
