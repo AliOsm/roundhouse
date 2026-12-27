@@ -372,6 +372,7 @@ module ActiveRecord
     def touch: () -> bool
     def touch_written: () -> bool
     def _note_touched: () -> nil
+    def _note_touch_saved: (untyped before) -> nil
     @__touch_owner: Base?
     @__marked_for_destruction: bool?
     def _adopt_touch_owner: (Base owner) -> nil
