@@ -277,6 +277,7 @@ fn tiny_blog_round_trips() {
         yield_originals: std::collections::BTreeSet::new(),
         helper_diagnostics: None,
         unknown_association_targets: Vec::new(),
+        missing_attribute_writers: Vec::new(),
         helper_modules: Default::default(),
         helper_views: Default::default(),
         job_plans: Vec::new(),

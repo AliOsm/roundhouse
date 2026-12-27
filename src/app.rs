@@ -959,6 +959,9 @@ pub struct App {
     /// as naming that constant is; set by analysis.
     #[serde(skip)]
     pub unknown_association_targets: Vec<crate::diagnostic::Diagnostic>,
+    /// Not found by `diagnose`, which has no class registry: `analyze::attr_writes` sets it.
+    #[serde(skip)]
+    pub missing_attribute_writers: Vec<crate::diagnostic::Diagnostic>,
     /// Every `app/helpers/**/*_helper.rb` module, including one whose
     /// method names a later helper all redefines (and so owns in
     /// `helper_method_index`).
@@ -1924,6 +1927,7 @@ impl App {
             yield_originals: BTreeSet::new(),
             helper_diagnostics: None,
             unknown_association_targets: Vec::new(),
+            missing_attribute_writers: Vec::new(),
             helper_modules: BTreeSet::new(),
             helper_views: Default::default(),
             concern_spliced_class_methods: HashMap::default(),
