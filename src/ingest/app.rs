@@ -26,12 +26,13 @@ use super::fixture::ingest_fixture_file;
 use super::jbuilder::ingest_jbuilder;
 use super::library_class::{
     ClassKind, ConcernClassMethodSpans, ConcernEnumDecl, classify_class_file,
-    ingest_concern_class_method_spans, ingest_concern_filters,
-    ingest_concern_included_redefs, ingest_concern_model_items_with_constants,
-    ingest_helper_method_names, ingest_library_classes, ingest_nested_library_classes,
+    classify_class_file_with_siblings, ingest_concern_class_method_spans,
+    ingest_concern_filters, ingest_concern_included_redefs,
+    ingest_concern_model_items_with_constants, ingest_helper_method_names,
+    ingest_library_classes, ingest_nested_library_classes,
     ingest_rails_application_singleton_methods,
 };
-use super::model::ingest_model_with_enum_constants;
+use super::model::{ingest_model_with_enum_constants, ingest_model_with_enum_constants_and_siblings};
 use super::routes::{EngineRouteSource, RouteHelperSource, ingest_route_file, merge_route_files};
 use super::schema::{
     ingest_migration_with_generated_expression_dialect, ingest_schema_with_generated_expression_dialect,
@@ -1442,10 +1443,11 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
         for entry in read_rb_files(vfs, &models_dir)? {
             let Some(source) = read_or_ledger(vfs, &entry)? else { continue };
             let path_str = entry.display().to_string();
-            match classify_class_file(&source, &model_bases) {
+            let promoted_sibling = classify_class_file(&source, &model_bases) != Some(ClassKind::Model);
+            match classify_class_file_with_siblings(&source, &model_bases) {
                 Some(ClassKind::Model) | None => {
                     if let Some(maybe_model) =
-                        unwrap_or_record(ingest_model_with_enum_constants(
+                        unwrap_or_record(ingest_model_with_enum_constants_and_siblings(
                             &source, &path_str, &app.schema, &table_prefixes, &base_prefixes, &enum_constants,
                             &model_bases,
                         ))?
@@ -1463,13 +1465,18 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
                             let nested = unwrap_or_record(ingest_nested_library_classes(&source, &path_str, outer.0.as_str()))?;
                             // A refusal survey mode records: the value classes
                             // the model walk left to that walk register alone.
+                            let mut seen_names: crate::det::HashSet<crate::ident::ClassId> =
+                                crate::det::HashSet::default();
                             if nested.is_none() {
-                                app.library_classes.extend(super::library_class::ingest_model_value_classes(
+                                let values = super::library_class::ingest_model_value_classes(
                                     &source,
                                     &path_str,
                                     outer.0.as_str(),
-                                ));
+                                );
+                                seen_names.extend(values.iter().map(|c| c.name.clone()));
+                                app.library_classes.extend(values);
                             }
+                            let had_nested = nested.is_some();
                             if let Some(mut classes) = nested {
                                 append_marker_concerns(&mut classes, &source, &path_str);
                                 let nested = nested_under(&source, &outer, classes);
@@ -1487,7 +1494,58 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
                                     .into_iter()
                                     .filter(|(id, _)| nested.iter().any(|class| class.name == *id)),
                                 );
+                                seen_names.extend(nested.iter().map(|c| c.name.clone()));
                                 app.library_classes.extend(nested);
+                            }
+                            if promoted_sibling {
+                                // Record all concern filters in the promoted file once (including nested
+                                // concerns such as `Entry::Guard`) just as the LibraryClass route did.
+                                record_concern_filters(&mut app, ingest_concern_filters(&source, &path_str), |_| true);
+                                if let Ok((mut beside, constants)) =
+                                    super::library_class::ingest_app_file_beside(&source, &path_str, outer.0.as_str())
+                                {
+                                    if let Some(model) = app.models.last_mut() {
+                                        model.body.splice(
+                                            0..0,
+                                            constants.into_iter().map(|(name, value)| file_constant_item(name, value)),
+                                        );
+                                    }
+                                    // Exclude only declarations already supplied by the nested/value walks so
+                                    // repeated openings of the same helper class in `beside` stay intact.
+                                    beside.retain(|c| !seen_names.contains(&c.name));
+                                    if !beside.is_empty() {
+                                        append_marker_concerns(&mut beside, &source, &path_str);
+                                        let beside_names: crate::det::HashSet<crate::ident::ClassId> =
+                                            beside.iter().map(|c| c.name.clone()).collect();
+                                        let scan =
+                                            ingest_concern_model_items_with_constants(
+                                                &source, &path_str, &enum_constants,
+                                            );
+                                        if !had_nested {
+                                            for (id, name) in ingest_concern_included_redefs(&source, &path_str) {
+                                                app.concern_included_redefs.entry(id).or_default().push(name);
+                                            }
+                                        }
+                                        concern_enums.extend(
+                                            append_concern_items(&mut app, scan, |id| beside_names.contains(id))
+                                                .into_iter()
+                                                .filter(|(id, _)| beside_names.contains(id)),
+                                        );
+                                        let conditional: crate::det::HashSet<crate::ident::ClassId> = beside
+                                            .iter()
+                                            .flat_map(|c| c.conditional_definitions.iter().flat_map(|d| d.declared_names()))
+                                            .cloned()
+                                            .collect();
+                                        let unconditional: Vec<crate::ident::ClassId> = beside
+                                            .iter()
+                                            .map(|c| c.name.clone())
+                                            .filter(|name| !conditional.contains(name))
+                                            .collect();
+                                        app.library_class_files.push((path_str.clone(), unconditional));
+                                        app.library_classes.extend(beside);
+                                        sti_validations.extend(super::sti_validations::harvest(&source, &path_str));
+                                    }
+                                }
                             }
                         }
                     }
@@ -1660,11 +1718,26 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
             // `None` — a file with no class, a bare module — stays a
             // library class here, unlike under `app/models` where the
             // directory itself is the app saying what the file is.
-            if classify_class_file(&source, &model_bases) == Some(ClassKind::Model) {
-                match ingest_model_with_enum_constants(
-                    &source, &path_str, &app.schema, &table_prefixes, &base_prefixes, &enum_constants,
-                    &model_bases,
-                ) {
+            let is_gem_lib = gem_libs.iter().any(|lib| entry.starts_with(lib));
+            let promoted_sibling = is_gem_lib && classify_class_file(&source, &model_bases) != Some(ClassKind::Model);
+            let kind = if is_gem_lib {
+                classify_class_file_with_siblings(&source, &model_bases)
+            } else {
+                classify_class_file(&source, &model_bases)
+            };
+            if kind == Some(ClassKind::Model) {
+                let model_res = if is_gem_lib {
+                    ingest_model_with_enum_constants_and_siblings(
+                        &source, &path_str, &app.schema, &table_prefixes, &base_prefixes, &enum_constants,
+                        &model_bases,
+                    )
+                } else {
+                    ingest_model_with_enum_constants(
+                        &source, &path_str, &app.schema, &table_prefixes, &base_prefixes, &enum_constants,
+                        &model_bases,
+                    )
+                };
+                match model_res {
                     Ok(Some(mut model)) => {
                         super::model::unroot_framework_mixins(&mut model);
                         let outer = model.name.clone();
@@ -1693,9 +1766,13 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
                         // takes the file's program out with it, as
                         // the program would name the refused class.
                         let (beside, aliases) = super::inherited_alias::capturing(|| {
-                            if gem_libs.iter().any(|lib| entry.starts_with(lib)) {
-                                super::library_class::ingest_library_classes_beside(&source, &path_str, outer.0.as_str())
-                                    .map(|classes| (classes, Vec::new()))
+                            if is_gem_lib {
+                                if promoted_sibling {
+                                    super::library_class::ingest_gem_file_beside(&source, &path_str, outer.0.as_str())
+                                } else {
+                                    super::library_class::ingest_library_classes_beside(&source, &path_str, outer.0.as_str())
+                                        .map(|classes| (classes, Vec::new()))
+                                }
                             } else {
                                 super::library_class::ingest_app_file_beside(&source, &path_str, outer.0.as_str())
                             }
@@ -2843,6 +2920,16 @@ end
     app.database_timeouts = super::database_yml::database_timeouts(vfs, dir);
     // Its pool size, the connections a test's threads can hold at once.
     app.database_pool_sizes = super::database_yml::database_pool_sizes(vfs, dir);
+    let (shard_resolver_source, shard_resolver_refusal) = extract_config_shard_resolver(vfs, dir);
+    app.shard_resolver_source = shard_resolver_source;
+    if let Some(refusal) = shard_resolver_refusal {
+        app.database_refusals.push(refusal);
+    }
+    let (config_ru_url_map, url_map_refusal) = extract_config_ru_url_map(vfs, dir);
+    app.config_ru_url_map = config_ru_url_map;
+    if let Some(refusal) = url_map_refusal {
+        app.database_refusals.push(refusal);
+    }
     // Its configurations, resolved at build time; registered as a source
     // so a refusal points into it. Before the source snapshot below.
     let database_yml = dir.join("config/database.yml");
@@ -4913,6 +5000,22 @@ fn collect_binary_assets<V: Vfs + ?Sized>(vfs: &V, dir: &Path, app: &mut App) {
             walk_binary_assets(vfs, dir, &start, app);
         }
     }
+    // Vendored runtime assets (e.g. `vendor/icons/`, `vendor/fonts/`) carry
+    // binary files such as `.woff2` fonts; skip bundler directories (`bundle`, `cache`).
+    let vendor = dir.join("vendor");
+    if vfs.is_dir(&vendor) {
+        if let Ok(entries) = vfs.read_dir(&vendor) {
+            for entry in entries {
+                let name = entry.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                if matches!(name, "bundle" | "cache") {
+                    continue;
+                }
+                if vfs.is_dir(&entry) {
+                    walk_binary_assets(vfs, dir, &entry, app);
+                }
+            }
+        }
+    }
     // Deterministic order: the emit is byte-compared across runs, and
     // `read_dir` order is explicitly unspecified by the trait.
     app.binary_assets.sort_by(|a, b| a.0.cmp(&b.0));
@@ -5038,8 +5141,21 @@ fn collect_source_gem_data<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gem
 
 fn walk_binary_assets<V: Vfs + ?Sized>(vfs: &V, root: &Path, dir: &Path, app: &mut App) {
     let Ok(entries) = vfs.read_dir(dir) else { return };
+    // Not through a link out of the app, nor into a linked directory, which may hold its own parent.
+    let kept_out = |entry: &Path, is_dir: bool| {
+        std::fs::symlink_metadata(entry).is_ok_and(|meta| meta.file_type().is_symlink())
+            && (is_dir
+                || match (std::fs::canonicalize(root), std::fs::canonicalize(entry)) {
+                    (Ok(root), Ok(target)) => !target.starts_with(root),
+                    _ => true,
+                })
+    };
     for entry in entries {
-        if vfs.is_dir(&entry) {
+        let is_dir = vfs.is_dir(&entry);
+        if kept_out(&entry, is_dir) {
+            continue;
+        }
+        if is_dir {
             walk_binary_assets(vfs, root, &entry, app);
             continue;
         }
@@ -21284,6 +21400,780 @@ pub(super) fn extract_config_time_zone(source: &[u8]) -> Option<String> {
         }
     }
     None
+}
+
+#[derive(Default)]
+struct ConditionalShardResolver {
+    depth: usize,
+    set: usize,
+    at: Option<(usize, usize)>,
+}
+
+impl<'pr> ruby_prism::Visit<'pr> for ConditionalShardResolver {
+    fn visit_if_node(&mut self, node: &ruby_prism::IfNode<'pr>) {
+        self.depth += 1;
+        ruby_prism::visit_if_node(self, node);
+        self.depth -= 1;
+    }
+    fn visit_unless_node(&mut self, node: &ruby_prism::UnlessNode<'pr>) {
+        self.depth += 1;
+        ruby_prism::visit_unless_node(self, node);
+        self.depth -= 1;
+    }
+    fn visit_case_node(&mut self, node: &ruby_prism::CaseNode<'pr>) {
+        self.depth += 1;
+        ruby_prism::visit_case_node(self, node);
+        self.depth -= 1;
+    }
+    fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
+        if node.name().as_slice() == b"shard_resolver=" {
+            self.set += 1;
+            if self.depth > 0 || self.set > 1 {
+                self.at = Some((node.location().start_offset(), node.location().end_offset()));
+            }
+        }
+        ruby_prism::visit_call_node(self, node);
+    }
+}
+
+/// Extract the RHS Ruby expression of `config.active_record.shard_resolver = <expr>`
+/// from `config/application.rb`, when present, preserving preceding straight-line
+/// local bindings in the enclosing scope or recording a `DatabaseRefusal` when a
+/// captured lexical binding cannot be preserved.
+fn extract_config_shard_resolver(
+    vfs: &dyn Vfs,
+    dir: &Path,
+) -> (Option<String>, Option<crate::database::DatabaseRefusal>) {
+    let app_rb = dir.join("config/application.rb");
+    let Ok(bytes) = vfs.read(&app_rb) else {
+        return (None, None);
+    };
+    let parsed = super::prism::parse_silent(&bytes);
+    let mut conditional = ConditionalShardResolver::default();
+    ruby_prism::Visit::visit(&mut conditional, &parsed.node());
+    if let Some((start, end)) = conditional.at {
+        return (
+            None,
+            Some(crate::database::DatabaseRefusal {
+                span: crate::span::Span { file: super::sources::register(&app_rb.display().to_string(), &String::from_utf8_lossy(&bytes)), start: start as u32, end: end as u32 },
+                construct: "shard_resolver".to_string(),
+                detail: "config.active_record.shard_resolver is set under a condition or more than once, and the emitted application would take the first as it stands".to_string(),
+                warning: false,
+            }),
+        );
+    }
+
+    struct FreeLocals {
+        reads: Vec<String>,
+        closure_reads: Vec<String>,
+        bound: Vec<String>,
+        closure_depth: usize,
+    }
+    impl<'pr> ruby_prism::Visit<'pr> for FreeLocals {
+        fn visit_block_node(&mut self, node: &ruby_prism::BlockNode<'pr>) {
+            let mark = self.bound.len();
+            for local in &node.locals() {
+                let name = super::util::constant_id_str(&local).to_string();
+                if !self.bound.contains(&name) {
+                    self.bound.push(name);
+                }
+            }
+            self.closure_depth += 1;
+            ruby_prism::visit_block_node(self, node);
+            self.closure_depth -= 1;
+            self.bound.truncate(mark);
+        }
+        fn visit_lambda_node(&mut self, node: &ruby_prism::LambdaNode<'pr>) {
+            let mark = self.bound.len();
+            for local in &node.locals() {
+                let name = super::util::constant_id_str(&local).to_string();
+                if !self.bound.contains(&name) {
+                    self.bound.push(name);
+                }
+            }
+            self.closure_depth += 1;
+            ruby_prism::visit_lambda_node(self, node);
+            self.closure_depth -= 1;
+            self.bound.truncate(mark);
+        }
+        fn visit_local_variable_write_node(&mut self, node: &ruby_prism::LocalVariableWriteNode<'pr>) {
+            ruby_prism::visit_local_variable_write_node(self, node);
+            let name = super::util::constant_id_str(&node.name()).to_string();
+            if !self.bound.contains(&name) {
+                self.bound.push(name);
+            }
+        }
+        fn visit_local_variable_read_node(&mut self, node: &ruby_prism::LocalVariableReadNode<'pr>) {
+            let name = super::util::constant_id_str(&node.name()).to_string();
+            if !self.bound.contains(&name) {
+                if !self.reads.contains(&name) {
+                    self.reads.push(name.clone());
+                }
+                if self.closure_depth > 0 && !self.closure_reads.contains(&name) {
+                    self.closure_reads.push(name);
+                }
+            }
+        }
+        fn visit_required_parameter_node(&mut self, node: &ruby_prism::RequiredParameterNode<'pr>) {
+            let name = super::util::constant_id_str(&node.name()).to_string();
+            if !self.bound.contains(&name) {
+                self.bound.push(name);
+            }
+        }
+        fn visit_optional_parameter_node(&mut self, node: &ruby_prism::OptionalParameterNode<'pr>) {
+            let name = super::util::constant_id_str(&node.name()).to_string();
+            if !self.bound.contains(&name) {
+                self.bound.push(name);
+            }
+            ruby_prism::visit_optional_parameter_node(self, node);
+        }
+        fn visit_rest_parameter_node(&mut self, node: &ruby_prism::RestParameterNode<'pr>) {
+            if let Some(id) = node.name() {
+                let name = super::util::constant_id_str(&id).to_string();
+                if !self.bound.contains(&name) {
+                    self.bound.push(name);
+                }
+            }
+        }
+        fn visit_keyword_rest_parameter_node(&mut self, node: &ruby_prism::KeywordRestParameterNode<'pr>) {
+            if let Some(id) = node.name() {
+                let name = super::util::constant_id_str(&id).to_string();
+                if !self.bound.contains(&name) {
+                    self.bound.push(name);
+                }
+            }
+        }
+        fn visit_required_keyword_parameter_node(&mut self, node: &ruby_prism::RequiredKeywordParameterNode<'pr>) {
+            let name = super::util::constant_id_str(&node.name()).to_string();
+            if !self.bound.contains(&name) {
+                self.bound.push(name);
+            }
+        }
+        fn visit_optional_keyword_parameter_node(&mut self, node: &ruby_prism::OptionalKeywordParameterNode<'pr>) {
+            let name = super::util::constant_id_str(&node.name()).to_string();
+            if !self.bound.contains(&name) {
+                self.bound.push(name);
+            }
+            ruby_prism::visit_optional_keyword_parameter_node(self, node);
+        }
+        fn visit_block_parameter_node(&mut self, node: &ruby_prism::BlockParameterNode<'pr>) {
+            if let Some(id) = node.name() {
+                let name = super::util::constant_id_str(&id).to_string();
+                if !self.bound.contains(&name) {
+                    self.bound.push(name);
+                }
+            }
+        }
+    }
+
+    fn is_mutating_call(name: &[u8]) -> bool {
+        if name.ends_with(b"!") || name == b"<<" {
+            return true;
+        }
+        if name.ends_with(b"=")
+            && !matches!(name, b"==" | b"===" | b"!=" | b"<=" | b">=" | b"<=>" | b"=~")
+        {
+            return true;
+        }
+        matches!(
+            name,
+            b"replace"
+                | b"concat"
+                | b"push"
+                | b"pop"
+                | b"shift"
+                | b"unshift"
+                | b"insert"
+                | b"append"
+                | b"prepend"
+                | b"delete"
+                | b"delete_at"
+                | b"delete_if"
+                | b"keep_if"
+                | b"clear"
+                | b"fill"
+                | b"store"
+                | b"update"
+                | b"rehash"
+                | b"force_encoding"
+                | b"setbyte"
+                | b"add"
+                | b"subtract"
+        )
+    }
+
+    fn is_interior_ref_call(name: &[u8]) -> bool {
+        is_mutating_call(name)
+            || matches!(
+                name,
+                b"[]"
+                    | b"dig"
+                    | b"fetch"
+                    | b"at"
+                    | b"first"
+                    | b"last"
+                    | b"values"
+                    | b"tap"
+            )
+    }
+
+    fn root_local_receiver(mut node: ruby_prism::Node<'_>) -> Option<String> {
+        loop {
+            if let Some(lv) = node.as_local_variable_read_node() {
+                return Some(super::util::constant_id_str(&lv.name()).to_string());
+            }
+            if let Some(call) = node.as_call_node() {
+                if is_interior_ref_call(call.name().as_slice()) {
+                    node = call.receiver()?;
+                    continue;
+                }
+                return None;
+            }
+            if let Some(parens) = node.as_parentheses_node() {
+                let body = parens.body()?;
+                if let Some(stmts) = body.as_statements_node() {
+                    let mut iter = stmts.body().iter();
+                    let first = iter.next()?;
+                    if iter.next().is_none() {
+                        node = first;
+                        continue;
+                    }
+                }
+            }
+            return None;
+        }
+    }
+
+    struct LocalWrites {
+        writes: Vec<String>,
+        mutations: Vec<String>,
+        shadowed: Vec<String>,
+    }
+    impl LocalWrites {
+        fn new() -> Self {
+            Self { writes: Vec::new(), mutations: Vec::new(), shadowed: Vec::new() }
+        }
+        fn record(&mut self, name: String) {
+            if !self.shadowed.contains(&name) && !self.writes.contains(&name) {
+                self.writes.push(name);
+            }
+        }
+        fn record_mutation(&mut self, name: String) {
+            if !self.shadowed.contains(&name) {
+                if !self.writes.contains(&name) {
+                    self.writes.push(name.clone());
+                }
+                if !self.mutations.contains(&name) {
+                    self.mutations.push(name);
+                }
+            }
+        }
+    }
+    impl<'pr> ruby_prism::Visit<'pr> for LocalWrites {
+        fn visit_block_node(&mut self, node: &ruby_prism::BlockNode<'pr>) {
+            let mark = self.shadowed.len();
+            for local in &node.locals() {
+                let name = super::util::constant_id_str(&local).to_string();
+                if !self.shadowed.contains(&name) {
+                    self.shadowed.push(name);
+                }
+            }
+            ruby_prism::visit_block_node(self, node);
+            self.shadowed.truncate(mark);
+        }
+        fn visit_lambda_node(&mut self, node: &ruby_prism::LambdaNode<'pr>) {
+            let mark = self.shadowed.len();
+            for local in &node.locals() {
+                let name = super::util::constant_id_str(&local).to_string();
+                if !self.shadowed.contains(&name) {
+                    self.shadowed.push(name);
+                }
+            }
+            ruby_prism::visit_lambda_node(self, node);
+            self.shadowed.truncate(mark);
+        }
+        fn visit_local_variable_write_node(&mut self, node: &ruby_prism::LocalVariableWriteNode<'pr>) {
+            let name = super::util::constant_id_str(&node.name()).to_string();
+            self.record(name);
+            ruby_prism::visit_local_variable_write_node(self, node);
+        }
+        fn visit_local_variable_operator_write_node(&mut self, node: &ruby_prism::LocalVariableOperatorWriteNode<'pr>) {
+            let name = super::util::constant_id_str(&node.name()).to_string();
+            self.record(name);
+            ruby_prism::visit_local_variable_operator_write_node(self, node);
+        }
+        fn visit_local_variable_or_write_node(&mut self, node: &ruby_prism::LocalVariableOrWriteNode<'pr>) {
+            let name = super::util::constant_id_str(&node.name()).to_string();
+            self.record(name);
+            ruby_prism::visit_local_variable_or_write_node(self, node);
+        }
+        fn visit_local_variable_and_write_node(&mut self, node: &ruby_prism::LocalVariableAndWriteNode<'pr>) {
+            let name = super::util::constant_id_str(&node.name()).to_string();
+            self.record(name);
+            ruby_prism::visit_local_variable_and_write_node(self, node);
+        }
+        fn visit_local_variable_target_node(&mut self, node: &ruby_prism::LocalVariableTargetNode<'pr>) {
+            let name = super::util::constant_id_str(&node.name()).to_string();
+            self.record(name);
+        }
+        fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
+            if is_mutating_call(node.name().as_slice())
+                && let Some(recv) = node.receiver()
+                && let Some(name) = root_local_receiver(recv)
+            {
+                self.record_mutation(name);
+            }
+            ruby_prism::visit_call_node(self, node);
+        }
+        fn visit_class_node(&mut self, _node: &ruby_prism::ClassNode<'pr>) {}
+        fn visit_module_node(&mut self, _node: &ruby_prism::ModuleNode<'pr>) {}
+        fn visit_def_node(&mut self, _node: &ruby_prism::DefNode<'pr>) {}
+    }
+
+    fn is_shard_resolver_call<'pr>(node: &ruby_prism::CallNode<'pr>) -> Option<ruby_prism::Node<'pr>> {
+        if node.name().as_slice() == b"shard_resolver="
+            && let Some(recv) = node.receiver().and_then(|r| r.as_call_node())
+            && recv.name().as_slice() == b"active_record"
+            && let Some(args) = node.arguments()
+            && args.arguments().len() == 1
+        {
+            return args.arguments().iter().next();
+        }
+        None
+    }
+
+    struct ScopedAssign {
+        stmt_idx: usize,
+        name: String,
+        src: String,
+        deps: Vec<String>,
+        closure_deps: Vec<String>,
+        invalidated_before: Vec<String>,
+    }
+
+    struct Finder {
+        source: Option<String>,
+        unresolved: Option<(usize, usize, String)>,
+    }
+    impl Finder {
+        fn resolve_with_scope<'pr>(
+            &mut self,
+            call: &ruby_prism::CallNode<'pr>,
+            rhs: &ruby_prism::Node<'pr>,
+            assigns: &[ScopedAssign],
+            stmts: &[ruby_prism::Node<'pr>],
+            call_stmt_idx: usize,
+            invalidated_before_call: &[String],
+        ) {
+            let Ok(src) = std::str::from_utf8(rhs.location().as_slice()) else {
+                return;
+            };
+            let mut refs = FreeLocals {
+                reads: Vec::new(),
+                closure_reads: Vec::new(),
+                bound: Vec::new(),
+                closure_depth: 0,
+            };
+            ruby_prism::Visit::visit(&mut refs, rhs);
+            if refs.reads.is_empty() {
+                self.source = Some(src.trim().to_string());
+                return;
+            }
+            // Collect discarded writes/mutations occurring strictly after a statement,
+            // excluding the preserved `shard_resolver=` statement itself (whose body
+            // stays in the emitted resolver).
+            let written_after = |after_stmt_idx: usize, var: &str| -> bool {
+                let mut lw = LocalWrites::new();
+                for (i, s) in stmts.iter().enumerate().skip(after_stmt_idx + 1) {
+                    if i == call_stmt_idx {
+                        continue;
+                    }
+                    ruby_prism::Visit::visit(&mut lw, s);
+                }
+                lw.writes.iter().any(|w| w == var)
+            };
+            let mutated_after = |after_stmt_idx: usize, var: &str| -> bool {
+                let mut lw = LocalWrites::new();
+                for (i, s) in stmts.iter().enumerate().skip(after_stmt_idx + 1) {
+                    if i == call_stmt_idx {
+                        continue;
+                    }
+                    ruby_prism::Visit::visit(&mut lw, s);
+                }
+                lw.mutations.iter().any(|w| w == var)
+            };
+            // Each queued item is `(var_name, max_assign_idx_exclusive, retained_by_closure, ref_stmt_idx)`.
+            let mut needed: Vec<(String, usize, bool, usize)> = refs
+                .reads
+                .iter()
+                .map(|r| {
+                    let retained = refs.closure_reads.contains(r);
+                    (r.clone(), assigns.len(), retained, call_stmt_idx)
+                })
+                .collect();
+            let mut selected: Vec<bool> = vec![false; assigns.len()];
+            let mut idx = 0;
+            while idx < needed.len() {
+                let (var, limit, retained, ref_stmt_idx) = needed[idx].clone();
+                idx += 1;
+                if (retained && written_after(ref_stmt_idx, &var)) || mutated_after(ref_stmt_idx, &var) {
+                    let loc = call.location();
+                    self.unresolved = Some((loc.start_offset(), loc.end_offset(), var));
+                    return;
+                }
+                let invalid_set = if limit == assigns.len() {
+                    invalidated_before_call
+                } else {
+                    assigns[limit].invalidated_before.as_slice()
+                };
+                if invalid_set.iter().any(|iv| iv == &var) {
+                    let loc = call.location();
+                    self.unresolved = Some((loc.start_offset(), loc.end_offset(), var));
+                    return;
+                }
+                let Some(found_j) = assigns[..limit].iter().rposition(|a| a.name == var) else {
+                    let loc = call.location();
+                    self.unresolved = Some((loc.start_offset(), loc.end_offset(), var));
+                    return;
+                };
+                if retained && written_after(assigns[found_j].stmt_idx, &var) {
+                    let loc = call.location();
+                    self.unresolved = Some((loc.start_offset(), loc.end_offset(), var));
+                    return;
+                }
+                if !selected[found_j] {
+                    selected[found_j] = true;
+                    let a = &assigns[found_j];
+                    for d in &a.deps {
+                        let dep_retained = a.closure_deps.contains(d);
+                        let item = (d.clone(), found_j, dep_retained, a.stmt_idx);
+                        if !needed.contains(&item) {
+                            needed.push(item);
+                        }
+                    }
+                }
+            }
+            let mut block = String::from("begin\n");
+            for (j, a) in assigns.iter().enumerate() {
+                if selected[j] {
+                    block.push_str("  ");
+                    block.push_str(&a.src);
+                    block.push('\n');
+                }
+            }
+            block.push_str("  ");
+            block.push_str(src.trim());
+            block.push_str("\nend");
+            self.source = Some(block);
+        }
+    }
+    impl<'pr> ruby_prism::Visit<'pr> for Finder {
+        fn visit_statements_node(&mut self, node: &ruby_prism::StatementsNode<'pr>) {
+            if self.source.is_some() || self.unresolved.is_some() {
+                return;
+            }
+            let mut assigns: Vec<ScopedAssign> = Vec::new();
+            let mut invalidated: Vec<String> = Vec::new();
+            let stmts: Vec<_> = node.body().iter().collect();
+            for (idx, stmt) in stmts.iter().enumerate() {
+                if self.source.is_some() || self.unresolved.is_some() {
+                    return;
+                }
+                if let Some(call) = stmt.as_call_node()
+                    && let Some(rhs) = is_shard_resolver_call(&call)
+                {
+                    self.resolve_with_scope(&call, &rhs, &assigns, &stmts, idx, &invalidated);
+                    return;
+                }
+                if let Some(lv) = stmt.as_local_variable_write_node() {
+                    if let Ok(src) = std::str::from_utf8(stmt.location().as_slice()) {
+                        let name = super::util::constant_id_str(&lv.name()).to_string();
+                        let mut refs = FreeLocals {
+                            reads: Vec::new(),
+                            closure_reads: Vec::new(),
+                            bound: Vec::new(),
+                            closure_depth: 0,
+                        };
+                        ruby_prism::Visit::visit(&mut refs, &lv.value());
+                        // Snapshot invalidated bindings BEFORE RHS side effects so a
+                        // dependency read during this RHS (e.g. `shard = raw.downcase!`)
+                        // checks the state prior to the statement, while `raw` is marked
+                        // invalidated for subsequent statements.
+                        let inv_before = invalidated.clone();
+                        let mut rhs_writes = LocalWrites::new();
+                        ruby_prism::Visit::visit(&mut rhs_writes, &lv.value());
+                        for w in rhs_writes.writes {
+                            if w != name && !invalidated.contains(&w) {
+                                invalidated.push(w);
+                            }
+                        }
+                        // A top-level unconditional reassignment to `name` overrides
+                        // any earlier non-linear write to `name`, unless the RHS
+                        // itself reads `name` (in which case it still depends on the
+                        // earlier value).
+                        if !refs.reads.contains(&name) {
+                            invalidated.retain(|iv| iv != &name);
+                        }
+                        if refs.reads.iter().any(|r| inv_before.contains(r)) {
+                            if !invalidated.contains(&name) {
+                                invalidated.push(name);
+                            }
+                        } else {
+                            assigns.push(ScopedAssign {
+                                stmt_idx: idx,
+                                name,
+                                src: src.trim().to_string(),
+                                deps: refs.reads,
+                                closure_deps: refs.closure_reads,
+                                invalidated_before: inv_before,
+                            });
+                        }
+                    }
+                    continue;
+                }
+                let mut writes = LocalWrites::new();
+                ruby_prism::Visit::visit(&mut writes, stmt);
+                for w in writes.writes {
+                    if !invalidated.contains(&w) {
+                        invalidated.push(w);
+                    }
+                }
+                ruby_prism::Visit::visit(self, stmt);
+            }
+        }
+        fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
+            if self.source.is_some() || self.unresolved.is_some() {
+                return;
+            }
+            if let Some(rhs) = is_shard_resolver_call(node) {
+                self.resolve_with_scope(node, &rhs, &[], &[], 0, &[]);
+                return;
+            }
+            ruby_prism::visit_call_node(self, node);
+        }
+    }
+    let mut finder = Finder { source: None, unresolved: None };
+    ruby_prism::Visit::visit(&mut finder, &parsed.node());
+    if let Some((start, end, var)) = finder.unresolved {
+        let text = String::from_utf8_lossy(&bytes);
+        let file = super::sources::register(&app_rb.display().to_string(), &text);
+        let span = crate::span::Span { file, start: start as u32, end: end as u32 };
+        return (
+            None,
+            Some(crate::database::DatabaseRefusal {
+                span,
+                construct: "shard_resolver".to_string(),
+                detail: format!(
+                    "config.active_record.shard_resolver captures lexical binding `{var}` that cannot be preserved"
+                ),
+                warning: false,
+            }),
+        );
+    }
+    (finder.source, None)
+}
+
+/// Extract the `Rack::URLMap.new(...)` expression passed to `run` in the source
+/// app's `config.ru`, when present, preserving preceding top-level local setup
+/// assignments it references (or refusing if an unresolved local is required).
+fn extract_config_ru_url_map(
+    vfs: &dyn Vfs,
+    dir: &Path,
+) -> (Option<String>, Option<crate::database::DatabaseRefusal>) {
+    let config_ru = dir.join("config.ru");
+    let Ok(bytes) = vfs.read(&config_ru) else {
+        return (None, None);
+    };
+    let parsed = super::prism::parse_silent(&bytes);
+    let Some(program) = parsed.node().as_program_node() else {
+        return (None, None);
+    };
+
+    struct LocalRefs {
+        reads: Vec<String>,
+        written: Vec<String>,
+    }
+    impl<'pr> ruby_prism::Visit<'pr> for LocalRefs {
+        fn visit_local_variable_write_node(&mut self, node: &ruby_prism::LocalVariableWriteNode<'pr>) {
+            ruby_prism::visit_local_variable_write_node(self, node);
+            let name = super::util::constant_id_str(&node.name()).to_string();
+            if !self.written.contains(&name) {
+                self.written.push(name);
+            }
+        }
+        fn visit_local_variable_read_node(&mut self, node: &ruby_prism::LocalVariableReadNode<'pr>) {
+            let name = super::util::constant_id_str(&node.name()).to_string();
+            if !self.written.contains(&name) && !self.reads.contains(&name) {
+                self.reads.push(name);
+            }
+        }
+        fn visit_required_parameter_node(&mut self, node: &ruby_prism::RequiredParameterNode<'pr>) {
+            let name = super::util::constant_id_str(&node.name()).to_string();
+            if !self.written.contains(&name) {
+                self.written.push(name);
+            }
+        }
+        fn visit_optional_parameter_node(&mut self, node: &ruby_prism::OptionalParameterNode<'pr>) {
+            let name = super::util::constant_id_str(&node.name()).to_string();
+            if !self.written.contains(&name) {
+                self.written.push(name);
+            }
+            ruby_prism::visit_optional_parameter_node(self, node);
+        }
+        fn visit_rest_parameter_node(&mut self, node: &ruby_prism::RestParameterNode<'pr>) {
+            if let Some(id) = node.name() {
+                let name = super::util::constant_id_str(&id).to_string();
+                if !self.written.contains(&name) {
+                    self.written.push(name);
+                }
+            }
+        }
+        fn visit_keyword_rest_parameter_node(&mut self, node: &ruby_prism::KeywordRestParameterNode<'pr>) {
+            if let Some(id) = node.name() {
+                let name = super::util::constant_id_str(&id).to_string();
+                if !self.written.contains(&name) {
+                    self.written.push(name);
+                }
+            }
+        }
+        fn visit_required_keyword_parameter_node(&mut self, node: &ruby_prism::RequiredKeywordParameterNode<'pr>) {
+            let name = super::util::constant_id_str(&node.name()).to_string();
+            if !self.written.contains(&name) {
+                self.written.push(name);
+            }
+        }
+        fn visit_optional_keyword_parameter_node(&mut self, node: &ruby_prism::OptionalKeywordParameterNode<'pr>) {
+            let name = super::util::constant_id_str(&node.name()).to_string();
+            if !self.written.contains(&name) {
+                self.written.push(name);
+            }
+            ruby_prism::visit_optional_keyword_parameter_node(self, node);
+        }
+        fn visit_block_parameter_node(&mut self, node: &ruby_prism::BlockParameterNode<'pr>) {
+            if let Some(id) = node.name() {
+                let name = super::util::constant_id_str(&id).to_string();
+                if !self.written.contains(&name) {
+                    self.written.push(name);
+                }
+            }
+        }
+    }
+
+    let mut top_assigns: Vec<(String, String, Vec<String>)> = Vec::new();
+    let mut invalidated: Vec<String> = Vec::new();
+    for stmt in program.statements().body().iter() {
+        if let Some(lv) = stmt.as_local_variable_write_node() {
+            if let Ok(src) = std::str::from_utf8(stmt.location().as_slice()) {
+                let name = super::util::constant_id_str(&lv.name()).to_string();
+                let mut refs = LocalRefs { reads: Vec::new(), written: Vec::new() };
+                ruby_prism::Visit::visit(&mut refs, &lv.value());
+                if invalidated.contains(&name) || refs.reads.contains(&name) {
+                    if !invalidated.contains(&name) {
+                        invalidated.push(name);
+                    }
+                } else {
+                    top_assigns.push((name, src.trim().to_string(), refs.reads));
+                }
+            }
+            continue;
+        }
+        if let Some(call) = stmt.as_call_node()
+            && call.receiver().is_none()
+            && call.name().as_slice() == b"run"
+            && let Some(args) = call.arguments()
+        {
+            let items: Vec<_> = args.arguments().iter().collect();
+            if let [arg] = items.as_slice()
+                && let Ok(src) = std::str::from_utf8(arg.location().as_slice())
+                && src.contains("Rack::URLMap")
+            {
+                let mut refs = LocalRefs { reads: Vec::new(), written: Vec::new() };
+                ruby_prism::Visit::visit(&mut refs, arg);
+                if refs.reads.is_empty() {
+                    return (Some(src.trim().to_string()), None);
+                }
+                // Resolve transitive local dependencies against preceding top-level
+                // assignments in `config.ru`. If any required local is missing or
+                // invalidated, report a visible refusal rather than dropping the map.
+                let mut needed = refs.reads;
+                let mut selected: Vec<bool> = vec![false; top_assigns.len()];
+                let mut idx = 0;
+                while idx < needed.len() {
+                    let var = needed[idx].clone();
+                    idx += 1;
+                    let mut found = !invalidated.contains(&var);
+                    if found {
+                        found = false;
+                        for (j, (name, _, deps)) in top_assigns.iter().enumerate() {
+                            if name == &var {
+                                selected[j] = true;
+                                found = true;
+                                for d in deps {
+                                    if !needed.contains(d) {
+                                        needed.push(d.clone());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !found {
+                        let text = String::from_utf8_lossy(&bytes);
+                        let file = super::sources::register(&config_ru.display().to_string(), &text);
+                        let loc = call.location();
+                        let span = crate::span::Span {
+                            file,
+                            start: loc.start_offset() as u32,
+                            end: loc.end_offset() as u32,
+                        };
+                        return (
+                            None,
+                            Some(crate::database::DatabaseRefusal {
+                                span,
+                                construct: "config_ru_url_map".to_string(),
+                                detail: format!(
+                                    "config.ru Rack::URLMap references lexical binding `{var}` that cannot be preserved"
+                                ),
+                                warning: false,
+                            }),
+                        );
+                    }
+                }
+                let mut block = String::from("begin\n");
+                for (j, (_, assign_src, _)) in top_assigns.iter().enumerate() {
+                    if selected[j] {
+                        block.push_str("  ");
+                        block.push_str(assign_src);
+                        block.push('\n');
+                    }
+                }
+                block.push_str("  ");
+                block.push_str(src.trim());
+                block.push_str("\nend");
+                return (Some(block), None);
+            }
+        }
+        // Any non-simple statement that writes local variables invalidates them.
+        struct AnyLocalWrites(Vec<String>);
+        impl<'pr> ruby_prism::Visit<'pr> for AnyLocalWrites {
+            fn visit_local_variable_write_node(&mut self, node: &ruby_prism::LocalVariableWriteNode<'pr>) {
+                let name = super::util::constant_id_str(&node.name()).to_string();
+                if !self.0.contains(&name) { self.0.push(name); }
+                ruby_prism::visit_local_variable_write_node(self, node);
+            }
+            fn visit_local_variable_target_node(&mut self, node: &ruby_prism::LocalVariableTargetNode<'pr>) {
+                let name = super::util::constant_id_str(&node.name()).to_string();
+                if !self.0.contains(&name) { self.0.push(name); }
+            }
+        }
+        let mut writes = AnyLocalWrites(Vec::new());
+        ruby_prism::Visit::visit(&mut writes, &stmt);
+        for w in writes.0 {
+            if !invalidated.contains(&w) {
+                invalidated.push(w);
+            }
+        }
+    }
+    (None, None)
 }
 
 /// Shared test-support modules under `test/test_helpers/`, keyed by

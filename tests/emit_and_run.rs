@@ -25079,6 +25079,16 @@ mod migration_reversal;
 mod own_cast_kept;
 #[path = "emit_and_run/errors_add_held_symbol.rs"]
 mod errors_add_held_symbol;
+#[path = "support/database_routes.rs"]
+mod database_routes_contract;
+#[path = "emit_and_run/database_routes_cruby.rs"]
+mod database_routes_cruby;
+#[path = "emit_and_run/cruby_guards.rs"]
+mod cruby_guards;
+#[path = "emit_and_run/json_only_parent.rs"]
+mod json_only_parent;
+#[path = "emit_and_run/join_paths.rs"]
+mod join_paths;
 #[path = "emit_and_run/replaced_accessors.rs"]
 mod replaced_accessors;
 #[path = "emit_and_run/expect_index_keys.rs"]
@@ -25422,6 +25432,10 @@ mod response_values;
 mod insert_all_partial_index_app;
 #[path = "emit_and_run/insert_all_partial_index.rs"]
 mod insert_all_partial_index;
+#[path = "support/unverified_request_app.rs"]
+mod unverified_request_app;
+#[path = "emit_and_run/unverified_request.rs"]
+mod unverified_request;
 #[path = "support/concurrent_mutable_struct_app.rs"]
 mod concurrent_mutable_struct_app;
 #[path = "emit_and_run/concurrent_mutable_struct.rs"]
