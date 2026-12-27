@@ -173,6 +173,18 @@ fn spinel_reports_the_ones_it_has_no_runtime_for() {
     }
 }
 
+/// `break` answers the block's own String, which carries no mark.
+#[test]
+fn a_break_from_a_highlight_block_is_escaped() {
+    let page = "<% content_for(:slot) { highlight(@article.title, \"abc\") { break @article.title } } %><%= content_for(:slot) %>\n";
+    let run = emit_and_run::real_blog().write("app/views/articles/show.html.erb", page).run_ruby(
+        "page = Views::Articles.show(Article.new(title: \"<i>abc\", body: \"A body long enough.\"))\n\
+         raise page unless page.strip == \"&lt;i&gt;abc\"\nputs \"break passed\"\n",
+    );
+    run.assert_passes();
+    assert!(run.stdout.contains("break passed"), "{}", run.stdout);
+}
+
 /// Spinel has no mark to read at run time: `sanitize`'s answer was escaped again there (`&` as `&amp;amp;`).
 #[test]
 fn spinel_writes_a_helpers_markup_once() {

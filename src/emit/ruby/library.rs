@@ -9111,10 +9111,12 @@ fn is_html_safe_call(e: &Expr, index: &HashMap<Symbol, ClassId>) -> bool {
         path.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("::");
     if joined.ends_with("ViewHelpers") {
         return is_view_helper_element(method.as_str())
-            || joined == "ActionView::ViewHelpers" && (is_view_helper_markup(method.as_str()) || method.as_str() == "content_for_get");
+            // Not on CRuby and JRuby, whose runtime marks these: a `break` from `highlight`'s block answers plain text.
+            || joined == "ActionView::ViewHelpers"
+                && (method.as_str() == "content_for_get" || !MARKS_AT_RUN_TIME.with(|m| m.get()) && is_view_helper_markup(method.as_str()));
     }
     if joined == "ERB::Util" {
-        return matches!(method.as_str(), "html_escape" | "h" | "html_escape_once");
+        return !MARKS_AT_RUN_TIME.with(|m| m.get()) && matches!(method.as_str(), "html_escape" | "h" | "html_escape_once");
     }
     // Not every app helper: one whose every return is plain text is a String Rails escapes.
     if !index.values().any(|cid| cid.0.as_str() == joined) {
