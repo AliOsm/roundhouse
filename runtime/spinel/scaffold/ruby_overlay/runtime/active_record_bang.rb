@@ -3640,6 +3640,10 @@ module ActiveRecord
   end
 
   module RawConnectionPoolTransaction
+    def exec_params(...)
+      _rh_with_bound_pool { super }
+    end
+
     def transaction(mode = :deferred)
       _rh_with_bound_pool do
         key = @pool ? @pool.object_id : :primary
