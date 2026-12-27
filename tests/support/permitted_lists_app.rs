@@ -15,7 +15,7 @@ pub fn app() -> emit_and_run::Overlay {
             "app/controllers/labels_controller.rb",
             r##"class LabelsController < ApplicationController
   def shown
-    render json: label_params
+    render json: label_params.to_h
   end
 
   def keys
@@ -24,7 +24,7 @@ pub fn app() -> emit_and_run::Overlay {
   end
 
   def scalars
-    render json: params.require(:label).permit(:name)
+    render json: params.require(:label).permit(:name).to_h
   end
 
   private
