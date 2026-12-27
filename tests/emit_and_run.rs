@@ -25082,6 +25082,10 @@ mod errors_add_held_symbol;
 mod database_routes_contract;
 #[path = "emit_and_run/database_routes_cruby.rs"]
 mod database_routes_cruby;
+#[path = "emit_and_run/cruby_guards.rs"]
+mod cruby_guards;
+#[path = "emit_and_run/json_only_parent.rs"]
+mod json_only_parent;
 #[path = "emit_and_run/join_paths.rs"]
 mod join_paths;
 #[path = "emit_and_run/expect_index_keys.rs"]

@@ -222,15 +222,17 @@ module Main
       end
       require "stringio" unless defined?(StringIO)
       raw_body = request[:raw_body]
-      rk_env = if !raw_body.nil? && (!raw_body.empty? || !env["rack.input"].respond_to?(:read))
-        env.merge("rack.input" => StringIO.new(raw_body.to_s))
-      else
-        env
+      rk_env = env.merge("action_dispatch.request.path_parameters" => matched.path_params.transform_keys(&:to_sym))
+      if !raw_body.nil? && (!raw_body.empty? || !env["rack.input"].respond_to?(:read))
+        rk_env["rack.input"] = StringIO.new(raw_body.to_s)
       end
       rk_status, rk_headers, rk_body = RouteTable.rack_endpoint(matched.action, rk_env)
       rk_text = +""
-      rk_body.each { |chunk| rk_text << chunk.to_s } if rk_body.respond_to?(:each)
-      rk_body.close if rk_body.respond_to?(:close)
+      begin
+        rk_body.each { |chunk| rk_text << chunk.to_s } if rk_body.respond_to?(:each)
+      ensure
+        rk_body.close if rk_body.respond_to?(:close)
+      end
       rk_extra = {}
       rk_ct = "text/html; charset=utf-8"
       rk_loc = nil

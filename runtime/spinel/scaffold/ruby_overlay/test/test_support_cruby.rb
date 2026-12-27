@@ -1441,6 +1441,7 @@ if defined?(RequestDispatch)
     def _rh_dispatch_rack_endpoint(matched, env, method, params, as, headers)
       return false unless RouteTable.respond_to?(:rack_endpoint)
       rk_env = env.dup
+      rk_env["action_dispatch.request.path_parameters"] = matched.path_params.transform_keys(&:to_sym)
       cookie_jar = respond_to?(:cookies) ? cookies : nil
       if rk_env["HTTP_COOKIE"].to_s.empty? && cookie_jar && !cookie_jar.to_h.empty?
         rk_env["HTTP_COOKIE"] = cookie_jar.to_h.map { |k, v| "#{k}=#{CgiIo.url_encode(v.to_s)}" }.join("; ")
@@ -1474,8 +1475,11 @@ if defined?(RequestDispatch)
       end
       rk_status, rk_headers, rk_body = RouteTable.rack_endpoint(matched.action, rk_env)
       rk_text = +""
-      rk_body.each { |chunk| rk_text << chunk.to_s } if rk_body.respond_to?(:each)
-      rk_body.close if rk_body.respond_to?(:close)
+      begin
+        rk_body.each { |chunk| rk_text << chunk.to_s } if rk_body.respond_to?(:each)
+      ensure
+        rk_body.close if rk_body.respond_to?(:close)
+      end
       rk_hdrs = {}
       set_cookies = []
       (rk_headers || {}).each do |k, v|

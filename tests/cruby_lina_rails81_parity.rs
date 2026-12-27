@@ -312,7 +312,7 @@ fn inline_rack_lambda_route_and_turbo_stream_all_on_cruby() {
         .edit(
             "config/routes.rb",
             "  resources :articles do",
-            "  get \"/rack_ping\", to: ->(env) { [200, { \"content-type\" => \"text/plain\", \"X-Echo-Path\" => env[\"PATH_INFO\"] }, [\"pong\"]] }\n  post \"/streams/broadcast\", to: \"streams#broadcast\"\n  resources :articles do",
+            "  get \"/rack_ping\", to: ->(env) { [200, { \"content-type\" => \"text/plain\", \"X-Echo-Path\" => env[\"PATH_INFO\"] }, [\"pong\"]] }\n  get \"/rack_items/:id\", to: ->(env) { [200, { \"content-type\" => \"text/plain\" }, [env.fetch(\"action_dispatch.request.path_parameters\")[:id]]] }\n  post \"/streams/broadcast\", to: \"streams#broadcast\"\n  resources :articles do",
         )
         .write(
             "app/controllers/streams_controller.rb",
@@ -320,9 +320,11 @@ fn inline_rack_lambda_route_and_turbo_stream_all_on_cruby() {
   def broadcast
     respond_to do |format|
       format.turbo_stream do
+        gone = Article.new(id: 7)
         render turbo_stream: [
           turbo_stream.append_all(".items", html: "<li>hi</li>"),
-          turbo_stream.remove_all(".stale")
+          turbo_stream.remove_all(".stale"),
+          turbo_stream.remove_all(gone)
         ]
       end
     end
@@ -341,6 +343,8 @@ class LinaRackLambdaAndTurboAllTest < ActionDispatch::IntegrationTest
     assert_equal "pong", response.body
     assert_equal "/rack_ping", response.headers["x-echo-path"]
     assert_equal "/rack_ping", response.headers["X-Echo-Path"]
+    get "/rack_items/42"
+    assert_equal "42", response.body
   end
 
   test "turbo_stream *_all helpers emit targets attribute" do
@@ -348,6 +352,7 @@ class LinaRackLambdaAndTurboAllTest < ActionDispatch::IntegrationTest
     assert_response :success
     assert_includes response.body, 'action="append" targets=".items"'
     assert_includes response.body, 'action="remove" targets=".stale"'
+    assert_match(/action="remove" targets=.#article_7./, response.body)
   end
 end
 "#,
@@ -355,8 +360,8 @@ end
         .run_test("test/models/lina_rack_lambda_and_turbo_all_test.rb");
 
     assert!(
-        run.errors.len() == 2
-            && run.errors.iter().any(|e| e.contains("lambda endpoint"))
+        run.errors.len() == 3
+            && run.errors.iter().filter(|e| e.contains("lambda endpoint")).count() == 2
             && run.errors.iter().any(|e| e.contains("format.turbo_stream")),
         "expected only strict-target lambda endpoint + turbo_stream *_all diagnostics, got:\n{}",
         run.errors.join("\n")

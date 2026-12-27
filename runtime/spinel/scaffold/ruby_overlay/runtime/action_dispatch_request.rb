@@ -186,7 +186,8 @@ module ActionDispatch
     def path
       sn = script_name
       pi = path_info
-      sn.empty? ? pi : "#{sn.chomp("/")}#{pi}"
+      # Not `path_info`'s root under a mount: Rails answers `/tenant`, not `/tenant/`.
+      sn.empty? ? pi : "#{sn.chomp("/")}#{@env["PATH_INFO"]}"
     end
 
     def query_string
@@ -846,7 +847,7 @@ module ActionDispatch
       end
 
       def to_io
-        tempfile
+        tempfile.respond_to?(:to_io) ? tempfile.to_io : tempfile
       end
 
       def path

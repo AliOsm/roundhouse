@@ -5058,8 +5058,21 @@ fn collect_source_gem_data<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gem
 
 fn walk_binary_assets<V: Vfs + ?Sized>(vfs: &V, root: &Path, dir: &Path, app: &mut App) {
     let Ok(entries) = vfs.read_dir(dir) else { return };
+    // Not through a link out of the app, nor into a linked directory, which may hold its own parent.
+    let kept_out = |entry: &Path, is_dir: bool| {
+        std::fs::symlink_metadata(entry).is_ok_and(|meta| meta.file_type().is_symlink())
+            && (is_dir
+                || match (std::fs::canonicalize(root), std::fs::canonicalize(entry)) {
+                    (Ok(root), Ok(target)) => !target.starts_with(root),
+                    _ => true,
+                })
+    };
     for entry in entries {
-        if vfs.is_dir(&entry) {
+        let is_dir = vfs.is_dir(&entry);
+        if kept_out(&entry, is_dir) {
+            continue;
+        }
+        if is_dir {
             walk_binary_assets(vfs, root, &entry, app);
             continue;
         }

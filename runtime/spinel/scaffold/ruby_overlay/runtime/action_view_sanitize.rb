@@ -72,7 +72,7 @@ unless RH_SANITIZER_VENDOR.nil?
       # that touches it.
       def self.sanitize(html, options = {})
         return nil if html.nil?
-        SafeString.new(RH_SAFE_LIST_SANITIZER.sanitize(html.to_s, **options).to_s)
+        SafeString.new(RH_SAFE_LIST_SANITIZER.sanitize(html.to_s, **ActionView::Base.sanitizer_options, **options).to_s)
       end
 
       def self.strip_tags(html)
@@ -255,6 +255,11 @@ module ActionView
 
       def sanitized_allowed_tags=(tags)
         @sanitized_allowed_tags = tags.nil? ? nil : Set.new(tags)
+      end
+
+      # What an app has set or taken hold of: the vendor's sanitizer reads its own lists otherwise.
+      def sanitizer_options
+        { tags: @sanitized_allowed_tags, attributes: @sanitized_allowed_attributes }.compact
       end
 
       def sanitized_allowed_attributes

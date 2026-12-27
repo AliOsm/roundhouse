@@ -5420,6 +5420,9 @@ fn rack_lambda_source_if_closed(lam: &ruby_prism::LambdaNode<'_>) -> Option<Stri
             checker.bound.push(name);
         }
     }
+    if let Some(parameters) = lam.parameters() {
+        ruby_prism::Visit::visit(&mut checker, &parameters);
+    }
     if let Some(body) = lam.body() {
         ruby_prism::Visit::visit(&mut checker, &body);
     }

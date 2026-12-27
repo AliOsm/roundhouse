@@ -467,9 +467,8 @@ module Db
   end
 
   def self.check_writable!(sql)
-    return nil unless @routed
     # Nor on a replica, whose own configuration refuses it where the scope does not.
-    if (scope_prevent(false) || @replica_pools.key?(active_db_pool)) && write_sql?(sql) && txn_word(sql).nil?
+    if (scope_prevent(false) || (@routed && @replica_pools.key?(active_db_pool))) && write_sql?(sql) && txn_word(sql).nil?
       raise ActiveRecord::ReadOnlyError, "Write query attempted while in readonly mode: #{sql}"
     end
     nil
@@ -2463,6 +2462,7 @@ module Db
     if !@secondary_pools.empty? && (sec = _active_secondary_pool(sql))
       return sec.prepare(sql)
     end
+    check_writable!(sql)
     qcache = own_qcache
     parameterized = sql.include?("?")
     if !qcache.nil? && !parameterized && (hit = qcache[sql])

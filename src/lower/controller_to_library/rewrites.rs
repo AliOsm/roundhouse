@@ -1627,6 +1627,8 @@ pub(super) fn rewrite_render_to_views(
                     }
                 }
             } else if !has_module_override
+                // Not for a parent with a JSON template alone: the hook is named for the other, which this one has not.
+                && !json_only
                 && !inheritor_modules.is_empty()
                 && inheritor_modules
                     .iter()
