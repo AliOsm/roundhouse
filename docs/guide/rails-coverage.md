@@ -127,6 +127,43 @@ whole Positionable concern (locking/rebalancing/callbacks), strict-target
 execution or compiled Writebook compatibility. Writebook remains a
 diagnostic corpus until its independent framework and Spinel gaps close.
 
+## Argument forwarding
+
+A packet (`...`, an anonymous `*`, `**` or `&`, and `**options`) names none of
+its arguments, so passing it on is right only where the method it reaches
+kept the parameters it was written with. These shapes are supported on
+`ruby` and `jruby`, where Ruby binds the packet itself:
+
+| Destination | Example |
+|---|---|
+| A method the program defines, found from the receiver's class. Its declaration is checked | `target(...)`, `Sink.build(...)`, `super(...)` |
+| The same when a class is reopened, or only a subclass or an includer defines the method | `around_row(...)` calling `row_template(...)` |
+| A receiver whose class is not known | `@object.public_send(*, **)`, `view_context.tag(...)` |
+| `new` of a class of Ruby's own, or of a plain class of the program | `Array.new(...)`, `def self.call(...) = new(...).call` |
+| A method every object has | `public_send(name, ...)`, `respond_to?(...)` |
+| A method Ruby's own String, Symbol, Integer, Float, Array or Hash has, on a value of that type | `name.sub(...)` |
+| Whatever the class's own `method_missing` takes | `def method_missing(name, ...)` |
+| `super(**options)` with nothing of Rails above the class | `class Failed < StandardError` |
+
+Still an error, on every target:
+
+- a method Rails answers: `link_to(...)`, `render(...)`, `Article.where(...)`,
+  `Article.new(...)` with no `initialize` of its own, `"text".truncate(...)`;
+- `try(...)`, and any call on `errors` (`record.errors.add(...)`);
+- a class method other than `new` of a class of Ruby's own (`Time.at(...)`), and
+  of a class outside the program;
+- `new(...)` inside a `Data.define` class;
+- a call on `self` inside a `has_many` extension block;
+- a method that takes an anonymous `&`, `**nil`, or a destructured parameter
+  beside `...`.
+
+An explicit argument list in place of the packet avoids each.
+
+`spinel` takes the same shapes except a `super` that leaves the program, which
+it refuses. Those beyond a declaration the program holds have been run on
+CRuby only. The strict targets refuse every method that declares `...` or
+`**`; `check`, which is about no one target, does not report that.
+
 ## Active Record
 
 | | Blog tier (all targets) | Campfire tier (ruby, spinel) |

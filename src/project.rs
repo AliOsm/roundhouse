@@ -5086,7 +5086,9 @@ fn target_files_inner(
             let emit = match policy {
                 crate::analyze::forwarding::KeywordPolicy::Native => target != BuildTarget::Spinel,
                 crate::analyze::forwarding::KeywordPolicy::Refuse
-                | crate::analyze::forwarding::KeywordPolicy::RefuseOrdinarySuper => {
+                | crate::analyze::forwarding::KeywordPolicy::RefuseOrdinarySuper
+                | crate::analyze::forwarding::KeywordPolicy::RubyBinds
+                | crate::analyze::forwarding::KeywordPolicy::RubyBindsSuper => {
                     target == BuildTarget::Roda
                 }
                 crate::analyze::forwarding::KeywordPolicy::Legacy
@@ -5094,7 +5096,7 @@ fn target_files_inner(
                 | crate::analyze::forwarding::KeywordPolicy::NativeLibrary => false,
             };
             if emit {
-                let (construct, detail) = if policy == crate::analyze::forwarding::KeywordPolicy::RefuseOrdinarySuper {
+                let (construct, detail) = if policy.is_super() {
                     ("keyword splat in ordinary super",
                      "super destination's native or lowered argument ABI cannot be verified")
                 } else {
@@ -5104,6 +5106,12 @@ fn target_files_inner(
                 crate::emit::diagnostics::report_unsupported(span, target.as_str(),
                     construct, detail);
             }
+        }
+    }
+    if matches!(target, BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Spinel) {
+        for span in crate::analyze::forwarding::displaced_packets(app) {
+            crate::emit::diagnostics::report_unsupported(span, target.as_str(), "full argument forwarding",
+                "this call is rewritten argument by argument, and `...` does not name its arguments");
         }
     }
     // Controller actions too: their `*rest`, `**` and `...` reach the
