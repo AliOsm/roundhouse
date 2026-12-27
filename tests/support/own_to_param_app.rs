@@ -1,6 +1,8 @@
 //! A model that writes its own `to_param` (#1907): every URL the app makes for it is filled with that.
 //!
-//! The answers are Rails 8.1.4's for the same tests, the fixtures' ids written as 1.
+//! The answers are Rails 8.1.4's for the same tests, interpolating the loaded fixture ids so the
+//! same assertions hold whether fixtures use sequential ids (strict targets / Spinel) or
+//! `ActiveRecord::FixtureSet.identify` (CRuby / Rails).
 
 use super::emit_and_run;
 
@@ -49,22 +51,23 @@ const PROBES_TEST: &str = r##"require "test_helper"
 class ProbesControllerTest < ActionDispatch::IntegrationTest
   setup do
     @article = articles(:one)
+    @comment = comments(:one)
   end
 
   test "views fill the segment with to_param" do
     get probe_url(@article.id)
     assert_response :success
-    assert_includes response.body, "<p>a:/articles/s-1</p>"
-    assert_includes response.body, "<p>b:s-1</p>"
-    assert_includes response.body, "<p>c:<a href=\"/articles/s-1\">x</a></p>"
-    assert_includes response.body, "<p>d:<a href=\"/articles/s-1\">y</a></p>"
-    assert_includes response.body, "<p>e:/articles/s-1/edit</p>"
-    assert_includes response.body, "<p>f:/articles/s-1/comments</p>"
-    assert_includes response.body, "<p>g:/articles/1</p>"
-    assert_includes response.body, "<p>h:/articles/s-1/comments/1</p>"
-    assert_includes response.body, "action=\"/articles/s-1\""
-    assert_includes response.body, "action=\"/articles/s-1/comments\""
-    assert_includes response.body, "action=\"/articles/s-1/comments/1\""
+    assert_includes response.body, "<p>a:/articles/s-#{@article.id}</p>"
+    assert_includes response.body, "<p>b:s-#{@article.id}</p>"
+    assert_includes response.body, "<p>c:<a href=\"/articles/s-#{@article.id}\">x</a></p>"
+    assert_includes response.body, "<p>d:<a href=\"/articles/s-#{@article.id}\">y</a></p>"
+    assert_includes response.body, "<p>e:/articles/s-#{@article.id}/edit</p>"
+    assert_includes response.body, "<p>f:/articles/s-#{@article.id}/comments</p>"
+    assert_includes response.body, "<p>g:/articles/#{@article.id}</p>"
+    assert_includes response.body, "<p>h:/articles/s-#{@article.id}/comments/#{@comment.id}</p>"
+    assert_includes response.body, "action=\"/articles/s-#{@article.id}\""
+    assert_includes response.body, "action=\"/articles/s-#{@article.id}/comments\""
+    assert_includes response.body, "action=\"/articles/s-#{@article.id}/comments/#{@comment.id}\""
   end
 
   test "redirects fill the segment with to_param" do
