@@ -1260,6 +1260,9 @@ pub(crate) fn apply_post_analyze_lowerings_for(
         diags.extend(as_json_poro::rooted_resources(app, target));
     }
     as_json_poro::apply_as_json_synthesis(app, registry);
+    if !target.has_runtime_relation() {
+        diags.extend(as_json_poro::encoded_resources(app, target));
+    }
     ran!("as_json_poro");
     diags.extend(active_model_model::apply_active_model_model_synthesis(app));
     ran!("active_model_model");

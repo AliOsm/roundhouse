@@ -23939,6 +23939,10 @@ mod compiled_rooted_constants;
 mod serializable_resource_scope_app;
 #[path = "emit_and_run/serializable_resource_as_json.rs"]
 mod serializable_resource_as_json;
+#[path = "support/serializable_resource_answers_app.rs"]
+mod serializable_resource_answers_app;
+#[path = "emit_and_run/serializable_resource_answers.rs"]
+mod serializable_resource_answers;
 #[path = "emit_and_run/belongs_to_target.rs"]
 mod belongs_to_target;
 #[path = "support/shop_labels_app.rs"]
