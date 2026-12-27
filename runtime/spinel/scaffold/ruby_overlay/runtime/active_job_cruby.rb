@@ -401,8 +401,9 @@ module ActiveJob
     %i[before_enqueue after_enqueue around_enqueue before_perform after_perform around_perform].each do |cb_kind|
       define_method(cb_kind) do |*filters, **opts, &block|
         @rh_job_callbacks ||= Hash.new { |h, k| h[k] = [] }
-        filters.each { |f| @rh_job_callbacks[cb_kind] << { filter: f, opts: opts } }
-        @rh_job_callbacks[cb_kind] << { filter: block, opts: opts } if block
+        (block ? filters + [block] : filters).each do |f|
+          @rh_job_callbacks[cb_kind] << { filter: f, opts: opts, at: @rh_job_callbacks.sum { |_, list| list.length } }
+        end
         nil
       end
     end
@@ -420,6 +421,20 @@ module ActiveJob
         list.concat(own[cb_kind]) if own && own[cb_kind]
       end
       list
+    end
+
+    def rh_callbacks_as_written(stage)
+      depth = Hash.new { |h, k| h[k] = k.ancestors.length }
+      klass = self
+      written = []
+      while klass && klass.respond_to?(:rh_all_callbacks)
+        own = klass.instance_variable_get(:@rh_job_callbacks)
+        %i[before around after].each do |kind|
+          (own && own.key?(:"#{kind}_#{stage}") ? own[:"#{kind}_#{stage}"] : []).each { |cb| written << [depth[klass], cb[:at], kind, cb] }
+        end
+        klass = klass.superclass
+      end
+      written.sort_by { |level, at, _, _| [level, at] }.map { |_, _, kind, cb| [kind, cb] }
     end
 
     def rh_has_lifecycle_hooks?
@@ -715,26 +730,29 @@ module ActiveJob
     end
 
     def _rh_run_job_callbacks(stage, &core)
-      befores = self.class.rh_all_callbacks(:"before_#{stage}")
-      arounds = self.class.rh_all_callbacks(:"around_#{stage}")
-      afters = self.class.rh_all_callbacks(:"after_#{stage}")
-      return core.call if befores.empty? && arounds.empty? && afters.empty?
+      chain = self.class.rh_callbacks_as_written(stage)
+      return core.call if chain.empty?
 
       res = nil
       aborted = true
       catch(:abort) do
-        chain = lambda do
-          befores.each { |cb| _rh_invoke_callback(cb) }
-          res = core.call
-          afters.each { |cb| _rh_invoke_callback(cb) }
-          aborted = false
-          res
+        # In the order written, an `after` once all that follows it has run: ActiveSupport runs them the last written first.
+        run = lambda do |at|
+          kind, cb = chain[at]
+          case kind
+          when nil then res = core.call
+          when :before
+            _rh_invoke_callback(cb)
+            run.call(at + 1)
+          when :after
+            run.call(at + 1)
+            _rh_invoke_callback(cb)
+          else
+            _rh_invoke_callback(cb) { run.call(at + 1) }
+          end
         end
-        arounds.reverse_each do |cb|
-          inner = chain
-          chain = -> { _rh_invoke_callback(cb) { inner.call } }
-        end
-        chain.call
+        run.call(0)
+        aborted = false
       end
       aborted ? false : res
     end

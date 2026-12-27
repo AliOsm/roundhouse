@@ -563,8 +563,6 @@ if defined?(Params)
       if qs.match?(/(?:%(?![0-9a-fA-F]{2}))/)
         raise ActionController::BadRequest.new("Invalid query parameters: invalid %-encoding")
       end
-      scalars = {}
-      nested = {}
       qs.split("&").each do |pair|
         next if pair.empty?
         raw_k, raw_v = pair.split("=", 2)
@@ -576,16 +574,8 @@ if defined?(Params)
             raise ActionController::BadRequest.new("Invalid query parameters: invalid byte sequence in UTF-8")
           end
         end
-        dk = raw_k.to_s.tr("+", " ").gsub(/%([0-9a-fA-F]{2})/) { [$1.hex].pack("C") }
-        if dk.include?("[")
-          head = dk.split("[", 2)[0]
-          raise ActionController::BadRequest.new("Invalid query parameters: expected Hash for #{head}") if scalars[head]
-          nested[head] = true
-        else
-          raise ActionController::BadRequest.new("Invalid query parameters: expected String for #{dk}") if nested[dk]
-          scalars[dk] = true
-        end
       end
+      # Which keys conflict is left to Rack: `a[]=1&a=2` does not.
       if defined?(Rack::Utils) && Rack::Utils.respond_to?(:parse_nested_query)
         begin
           Rack::Utils.parse_nested_query(qs)

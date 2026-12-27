@@ -283,7 +283,8 @@ module Db
     return nil if explicit == :primary
     return explicit if explicit && (!explicit.respond_to?(:closed?) || !explicit.closed?)
     if sql.is_a?(String) && !@secondary_table_map.empty?
-      sql.scan(SECONDARY_TABLE_RE) do |dq, bt, bare|
+      # Not over a value's text: a body that says "from events" names no table.
+      sql.gsub(/'(?:[^']|'')*'/, "''").scan(SECONDARY_TABLE_RE) do |dq, bt, bare|
         name = (dq || bt || bare).to_s.downcase
         pool = @secondary_table_map[name]
         next if pool.nil? || pool == :ambiguous

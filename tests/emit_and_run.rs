@@ -24999,6 +24999,8 @@ mod url_options_hash_local_app;
 mod url_options_hash_local;
 #[path = "support/as_json_keyword_call_app.rs"]
 mod as_json_keyword_call_app;
+#[path = "emit_and_run/cruby_parity_edges.rs"]
+mod cruby_parity_edges;
 #[path = "emit_and_run/errors_add_held_symbol.rs"]
 mod errors_add_held_symbol;
 #[path = "emit_and_run/expect_index_keys.rs"]

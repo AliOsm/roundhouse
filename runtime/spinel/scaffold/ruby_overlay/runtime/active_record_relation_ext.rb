@@ -3812,6 +3812,22 @@ module ActiveRecord
   # `_preload_<assoc>` directly from the row instead of issuing a second
   # `WHERE id IN (...)` preload query.
   module RelationEagerLoadBelongsTo
+    EAGER_JOINS = {}
+
+    # Whether the association's own join stands among the joins, alone on its table. Not any join that names the table:
+    # under an alias, or with a condition added, its columns are not the association's record.
+    def joins_as_association?(refl, target)
+      own = (EAGER_JOINS[[@model, refl.name]] ||= @model.all.joins(refl.name).instance_variable_get(:@joins).map { |j| bare_join(j) })
+      written = @joins.map { |j| bare_join(j) }
+      written.count { |j| j.match?(/\b#{Regexp.escape(target.table_name)}\b/i) } == 1 && own.length == 1 && written.include?(own[0])
+    end
+
+    def bare_join(join)
+      join.to_s.delete("\"").strip.sub(/\A(?:INNER |LEFT OUTER |LEFT )?JOIN/i, "JOIN")
+    end
+    private :bare_join
+    private :joins_as_association?
+
     def load_records
       return super if @null || @skip_preloading || @includes.empty? || !@from.nil? || !@group.nil? || @distinct
       return super unless @model.respond_to?(:reflect_on_association)
@@ -3827,7 +3843,7 @@ module ActiveRecord
           preload_m = :"_preload_#{sym}"
           if target && target.respond_to?(:table_name) && target.respond_to?(:schema_columns) &&
              !target.schema_columns.empty? && @model.method_defined?(preload_m) &&
-             (joined_sql.include?("\"#{target.table_name}\"") || joined_sql.include?(" #{target.table_name} "))
+             target.table_name != @model.table_name && joins_as_association?(refl, target)
             eager_specs << [sym, target, preload_m]
             next
           end
