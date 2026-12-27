@@ -1659,9 +1659,10 @@ fn every_runtime_method_body_concretely_typed() {
     // of the pending pair.
     // MEASURED 1508 with the signed jar's check that a write changes nothing (cookies.rb), +2: `expires:` in a write's options Hash holds
     // a Time or a Duration.
-    // MEASURED 1511 with `sum_value` and `written_projection?` (relation.rb), +3: the total of a column picked as the program runs is an
+    // MEASURED 1509 with `CookieJar#fetch` (+1, cookies.rb): the default a caller gives is of any class.
+    // MEASURED 1512 with `sum_value` and `written_projection?` (relation.rb), +3: the total of a column picked as the program runs is an
     // Integer, a Float or a BigDecimal, and `pluck` is given a Symbol, a String or a node.
-    const CEILING: usize = 1511;
+    const CEILING: usize = 1512;
     assert!(
         total_gradual <= CEILING,
         "{total_gradual} Ty::Untyped sites exceeds ceiling of {CEILING}"
