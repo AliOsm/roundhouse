@@ -56,7 +56,7 @@ class Audited::Audit < ActiveRecord::Base
     if action == "create"
       self.version = 1
     else
-      self.version = (Audited::Audit.unscoped.auditable_finder(auditable_id, auditable_type).maximum(:version) || 0) + 1
+      self.version = (self.class.unscoped.auditable_finder(auditable_id, auditable_type).maximum(:version) || 0) + 1
     end
   end
 

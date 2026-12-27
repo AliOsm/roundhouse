@@ -217,6 +217,10 @@ mod nil_range;
 mod delayed_job_app;
 #[path = "spinel_toolchain/delayed_job.rs"]
 mod delayed_job;
+#[path = "support/audited_app.rs"]
+mod audited_app;
+#[path = "spinel_toolchain/audited.rs"]
+mod audited;
 #[path = "support/lockbox_app.rs"]
 mod lockbox_app;
 #[path = "spinel_toolchain/lockbox.rs"]

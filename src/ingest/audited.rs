@@ -17,12 +17,13 @@ use std::path::{Path, PathBuf};
 
 use super::{IngestError, IngestResult, is_ident, survey};
 use crate::App;
-use crate::dialect::{Model, ModelBodyItem};
+use crate::dialect::{Action, ControllerBodyItem, Model, ModelBodyItem, RenderTarget};
 use crate::expr::{Expr, ExprNode, Literal};
 use crate::ident::Symbol;
 use crate::schema::ColumnType;
 
 const GEM: &str = "audited";
+const USER: &str = "__audited_user";
 const AUDIT: &str = include_str!("audited/audit.rb");
 const EVENTS: [&str; 4] = ["create", "update", "touch", "destroy"];
 
@@ -30,7 +31,13 @@ const EVENTS: [&str; 4] = ["create", "update", "touch", "destroy"];
 pub(super) fn model_file<V: crate::vfs::Vfs + ?Sized>(vfs: &V, dir: &Path, lock: Option<&crate::gems::Lockfile>) -> Option<(PathBuf, Vec<u8>)> {
     let path = dir.join("app/models/audited/audit.rb");
     let schema = vfs.read_to_string(&dir.join("db/schema.rb")).ok()?;
-    (lock?.has(GEM) && schema.contains("create_table \"audits\"") && !vfs.exists(&path)).then(|| (path, AUDIT.as_bytes().to_vec()))
+    if !lock?.has(GEM) || !schema.contains("create_table \"audits\"") || vfs.exists(&path) {
+        return None;
+    }
+    // Where the app names a class of its own, the gem's is what it derives from: a subclass of a model has no scopes here.
+    let named = survey::surveying(|| settings(vfs, dir)).is_ok_and(|s| s.class != Settings::default().class);
+    let text = if named { AUDIT.replacen("  self.table_name", "  self.abstract_class = true\n  self.table_name", 1) } else { AUDIT.to_string() };
+    Some((path, text.into_bytes()))
 }
 
 pub(super) struct Settings {
@@ -55,6 +62,409 @@ struct Auditing {
     on: Vec<String>,
     associated: Option<String>,
     redacted: Vec<String>,
-    redaction: Expr,
+    redaction: String,
     comment_alone: bool,
+}
+
+pub(crate) fn expand<V: crate::vfs::Vfs + ?Sized>(app: &mut App, vfs: &V, dir: &Path) -> IngestResult<()> {
+    if !app.models.iter().any(|m| m.name.0.as_str() == "Audited::Audit") {
+        return Ok(());
+    }
+    let settings = settings(vfs, dir)?;
+    let mut json = false;
+    if let Some(table) = app.schema.tables.get(&Symbol::from("audits")) {
+        json = table.columns.iter().any(|c| c.name.as_str() == "audited_changes" && matches!(c.col_type, ColumnType::Json | ColumnType::Jsonb));
+    }
+    for at in 0..app.models.len() {
+        let model = &app.models[at];
+        let calls = macros(model);
+        if calls.is_empty() {
+            continue;
+        }
+        let source = match source_of(model, &calls, &settings, json, app) {
+            Ok(source) => source,
+            Err(why) => {
+                survey::continue_or_fail(IngestError::Unsupported {
+                    file: model.name.0.to_string(),
+                    message: format!("`audited` on {} is not supported: {why}", model.name.0),
+                })?;
+                continue;
+            }
+        };
+        let Some(expanded) = super::acts_as_votable::synthesize(&source, "<audited>", "audited", app) else { continue };
+        let model = &mut app.models[at];
+        let first = calls[0].0;
+        // The gem's methods come from modules, so one the model writes itself is called instead.
+        let added: Vec<ModelBodyItem> = expanded.body.into_iter().filter(|item| !model.body.iter().any(|own| same_method(own, item))).collect();
+        for (index, ..) in calls.iter().rev() {
+            model.body.remove(*index);
+        }
+        model.body.splice(first..first, added);
+    }
+    answer_user(app, &settings.user_method);
+    let class: Vec<Symbol> = settings.class.split("::").map(Symbol::from).collect();
+    crate::lower::for_each_emit_body(app, &mut |body| name_class(body, &class));
+    Ok(())
+}
+
+/// `__audited_user` on each controller that has the app's `current_user`, for `Audited.current_user` to ask when an audit is
+/// written, as the gem's Sweeper does. Not asked before each action: `current_user` may read a row, or sign someone out.
+fn answer_user(app: &mut App, user_method: &str) {
+    for controller in &mut app.controllers {
+        let defines = |name: &str| controller.body.iter().any(|item| matches!(item, ControllerBodyItem::Action { action, .. } if action.name.as_str() == name));
+        if !defines(user_method) || defines(USER) {
+            continue;
+        }
+        let Some(method) = crate::runtime_src::parse_methods(&format!("def {USER}\n  {user_method}\nend\n")).ok().and_then(|mut m| m.pop()) else { continue };
+        let item = ControllerBodyItem::Action {
+            action: Action {
+                name: Symbol::from(USER),
+                params: crate::ty::Row::default(),
+                opt_params: Vec::new(),
+                kw_params: Vec::new(),
+                kwrest_param: None,
+                block_param: None,
+                rest_param: None,
+                anonymous_formal: None,
+                name_span: crate::span::Span::synthetic(),
+                body: method.body,
+                renders: RenderTarget::Inferred,
+                effects: crate::effect::EffectSet::pure(),
+            },
+            leading_comments: Vec::new(),
+            leading_blank_line: true,
+        };
+        // Public: the runtime calls it.
+        let at = controller.body.iter().position(|item| matches!(item, ControllerBodyItem::PrivateMarker { .. })).unwrap_or(controller.body.len());
+        controller.body.insert(at, item);
+    }
+}
+
+/// `Audited.audit_class`, which the initializer has named.
+fn name_class(e: &mut Expr, class: &[Symbol]) {
+    e.node.for_each_child_mut(&mut |child| name_class(child, class));
+    let ExprNode::Send { recv: Some(recv), method, args, .. } = &*e.node else { return };
+    let ExprNode::Const { path } = &*recv.node else { return };
+    if method.as_str() == "audit_class" && args.is_empty() && path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).eq(["Audited"]) {
+        *e.node = ExprNode::Const { path: class.to_vec() };
+        e.decisions |= crate::expr::GENERATED_CONST_REF;
+    }
+}
+
+fn same_method(a: &ModelBodyItem, b: &ModelBodyItem) -> bool {
+    matches!((a, b), (ModelBodyItem::Method { method: a, .. }, ModelBodyItem::Method { method: b, .. }) if a.name == b.name && a.receiver == b.receiver)
+}
+
+fn macros(model: &Model) -> Vec<(usize, String, Vec<Expr>)> {
+    let mut out = Vec::new();
+    for (at, item) in model.body.iter().enumerate() {
+        let ModelBodyItem::Unknown { expr, .. } = item else { continue };
+        if let ExprNode::Send { recv: None, method, args, block: None, .. } = &*expr.node
+            && matches!(method.as_str(), "audited" | "has_associated_audits")
+        {
+            out.push((at, method.to_string(), args.clone()));
+        }
+    }
+    out
+}
+
+fn names(value: &Expr) -> Option<Vec<String>> {
+    match &*value.node {
+        ExprNode::Lit { value: Literal::Sym { value } } => Some(vec![value.to_string()]),
+        ExprNode::Lit { value: Literal::Str { value } } => Some(vec![value.clone()]),
+        ExprNode::Array { elements, .. } => elements.iter().map(names).collect::<Option<Vec<_>>>().map(|all| all.concat()),
+        _ => None,
+    }
+    .filter(|all| all.iter().all(|name| is_ident(name)))
+}
+
+fn literal(value: &Expr) -> Option<String> {
+    Some(match &*value.node {
+        ExprNode::Lit { value: Literal::Str { value } } => format!("{value:?}").replace('#', "\\#"),
+        ExprNode::Lit { value: Literal::Int { value } } => value.to_string(),
+        ExprNode::Array { elements, .. } => format!("[{}]", elements.iter().map(literal).collect::<Option<Vec<_>>>()?.join(", ")),
+        _ => return None,
+    })
+}
+
+fn auditing(args: &[Expr], settings: &Settings) -> Result<Auditing, String> {
+    let mut out = Auditing {
+        only: Vec::new(),
+        except: Vec::new(),
+        on: Vec::new(),
+        associated: None,
+        redacted: Vec::new(),
+        redaction: "\"[REDACTED]\"".to_string(),
+        comment_alone: true,
+    };
+    let options = match args {
+        [] => &[][..],
+        [only] => match &*only.node {
+            ExprNode::Hash { entries, .. } => entries,
+            _ => return Err("its options are not written out".into()),
+        },
+        _ => return Err("its options are not written out".into()),
+    };
+    for (key, value) in options {
+        let ExprNode::Lit { value: Literal::Sym { value: key } } = &*key.node else { return Err("its options are not written out".into()) };
+        let named = || names(value).ok_or_else(|| format!("`{key}:` is not names written out"));
+        match key.as_str() {
+            "only" => out.only = named()?,
+            "except" => out.except = named()?,
+            "on" => out.on = named()?,
+            "redacted" => out.redacted = named()?,
+            "associated_with" => out.associated = named()?.into_iter().next(),
+            "redaction_value" => out.redaction = literal(value).ok_or("`redaction_value:` is not a literal")?,
+            "update_with_comment_only" => match &*value.node {
+                ExprNode::Lit { value: Literal::Bool { value } } => out.comment_alone = *value,
+                _ => return Err("`update_with_comment_only:` is not true or false".into()),
+            },
+            other => return Err(format!("`{other}:` is not modelled")),
+        }
+    }
+    if let Some(other) = out.on.iter().find(|on| !EVENTS.contains(&on.as_str())) {
+        return Err(format!("`on: :{other}` is no event of the gem's"));
+    }
+    if out.on.is_empty() {
+        out.on = EVENTS.map(str::to_string).to_vec();
+    }
+    // `only:` alone counts where both are given.
+    if out.only.is_empty() {
+        out.except.extend(["id", "type"].map(str::to_string));
+        out.except.extend(settings.ignored.iter().cloned());
+    }
+    Ok(out)
+}
+
+/// The model code the macros stand for.
+fn source_of(model: &Model, calls: &[(usize, String, Vec<Expr>)], settings: &Settings, json: bool, app: &App) -> Result<String, String> {
+    let class = &settings.class;
+    let base = model.parent.as_ref().map_or_else(|| "ApplicationRecord".to_string(), |p| p.0.to_string());
+    let mut body = String::new();
+    if calls.iter().any(|(_, name, _)| name == "has_associated_audits") {
+        body.push_str(&format!("  has_many :associated_audits, as: :associated, class_name: \"::{class}\"\n"));
+    }
+    let mut audited = calls.iter().filter(|(_, name, _)| name == "audited");
+    if let Some((_, _, args)) = audited.next() {
+        if audited.next().is_some() {
+            return Err("it is declared twice".into());
+        }
+        if !json {
+            return Err("`audits.audited_changes` is not a json or jsonb column".into());
+        }
+        if let Some(hook) = ["after_audit", "around_audit"].iter().find(|hook| model.methods().any(|m| m.name.as_str() == **hook)) {
+            return Err(format!("its `{hook}` is not modelled"));
+        }
+        let encrypts = |item: &ModelBodyItem| {
+            matches!(item, ModelBodyItem::Unknown { expr, .. } if matches!(&*expr.node, ExprNode::Send { recv: None, method, .. } if method.as_str() == "encrypts"))
+        };
+        if model.body.iter().any(encrypts) {
+            return Err("it encrypts a column, which the gem hides".into());
+        }
+        body.push_str(&methods_of(model, &auditing(args, settings)?, class, app)?);
+    }
+    let name = model.name.0.as_str();
+    Ok(format!("class {name} < {base}\n  self.table_name = \"{}\"\n{body}end\n", model.table.0.as_str()))
+}
+
+fn methods_of(model: &Model, auditing: &Auditing, class: &str, app: &App) -> Result<String, String> {
+    if let Some(associated) = &auditing.associated
+        && !model.associations().any(|a| a.name().as_str() == associated)
+        && !model.methods().any(|m| m.name.as_str() == associated)
+    {
+        return Err(format!("`associated_with: :{associated}` names no association or method of it"));
+    }
+    let table = model.table.0.as_str();
+    let kept = if auditing.only.is_empty() {
+        format!("!%w[{}].include?(name)", auditing.except.join(" "))
+    } else {
+        format!("%w[{}].include?(name)", auditing.only.join(" "))
+    };
+    let column = |name: &str| app.schema.tables.get(&model.table.0).is_some_and(|t| t.columns.iter().any(|c| c.name.as_str() == name));
+    let (mut one, mut pair) = (String::new(), String::new());
+    // The stored value, not its label, as the gem writes it.
+    for (name, labels) in &model.enums {
+        let stored = labels
+            .iter()
+            .map(|(label, value)| {
+                let value = match value {
+                    Literal::Int { value } => value.to_string(),
+                    Literal::Str { value } => format!("{value:?}"),
+                    _ => return Err(format!("the enum `{}` stores a value that is neither an Integer nor a String", name.as_str())),
+                };
+                Ok(format!("{label:?} => {value}"))
+            })
+            .collect::<Result<Vec<_>, String>>()?
+            .join(", ");
+        let name = name.as_str();
+        one.push_str(&format!("      value = {{ {stored} }}.fetch(value, value) if name == \"{name}\"\n"));
+        pair.push_str(&format!("      pair = pair.map {{ |value| {{ {stored} }}.fetch(value, value) }} if name == \"{name}\"\n"));
+    }
+    let redaction = &auditing.redaction;
+    for name in auditing.redacted.iter().filter(|name| column(name)) {
+        one.push_str(&format!("      value = {redaction} if name == \"{name}\"\n"));
+        pair.push_str(&format!("      pair = [{redaction}, {redaction}] if name == \"{name}\"\n"));
+    }
+    let callback = |event: &str| match event {
+        "create" => "  after_create :audit_create\n",
+        "update" => "  before_update :audit_update\n",
+        "touch" => "  after_touch :audit_touch\n",
+        _ => "  before_destroy :audit_destroy\n",
+    };
+    // The gem's order, whatever `on:` has.
+    let callbacks: String = EVENTS.iter().filter(|event| auditing.on.iter().any(|on| on == *event)).map(|event| callback(event)).collect();
+    let associated = auditing.associated.as_ref().map(|name| format!("associated: {name}, ")).unwrap_or_default();
+    let comment_alone = if auditing.comment_alone { "audit_comment.blank?" } else { "true" };
+    Ok(format!(
+        r#"  has_many :audits, -> {{ order(version: :asc) }}, as: :auditable, class_name: "::{class}", inverse_of: :auditable
+  attr_accessor :audit_version, :audit_comment
+{callbacks}
+  def self.auditing_enabled = Audited.auditing?("{table}")
+
+  def self.without_auditing
+    Audited.switched("{table}", false) {{ yield }}
+  end
+
+  def self.with_auditing
+    Audited.switched("{table}", true) {{ yield }}
+  end
+
+  def self.audit_as(user)
+    ::{class}.as_user(user) {{ yield }}
+  end
+
+  def save_without_auditing
+    self.class.without_auditing {{ save }}
+  end
+
+  def save_with_auditing
+    self.class.with_auditing {{ save }}
+  end
+
+  def without_auditing
+    self.class.without_auditing {{ yield }}
+  end
+
+  def with_auditing
+    self.class.with_auditing {{ yield }}
+  end
+
+  def audited_attributes
+    kept = {{}}
+    attributes.each do |name, value|
+      next unless {kept}
+{one}      kept[name] = value
+    end
+    kept
+  end
+
+  def own_and_associated_audits
+    ::{class}.unscoped.where(auditable: self).or(::{class}.unscoped.where(associated: self)).order(created_at: :desc)
+  end
+
+  private
+
+  def __audited_changes(changes)
+    kept = {{}}
+    changes.each do |name, pair|
+      next unless {kept}
+{pair}      kept[name] = pair
+    end
+    kept
+  end
+
+  def audit_create
+    write_audit("create", audited_attributes)
+  end
+
+  def audit_update
+    changed = __audited_changes(changes_to_save)
+    write_audit("update", changed) unless changed.empty? && {comment_alone}
+  end
+
+  # Not what the last audit already has: a touch follows the save whose changes these are.
+  def audit_touch
+    changed = __audited_changes(previous_changes)
+    last = audits.last&.audited_changes
+    changed = changed.reject {{ |name, pair| last[name].to_json == pair.to_json || last[name].to_json == pair[1].to_json }} if last
+    write_audit("update", changed) unless changed.empty?
+  end
+
+  def audit_destroy
+    write_audit("destroy", audited_attributes) unless new_record?
+  end
+
+  def write_audit(action, changed)
+    comment = audit_comment
+    self.audit_comment = nil
+    audits.create({associated}action: action, audited_changes: changed, comment: comment) if self.class.auditing_enabled
+  end
+"#
+    ))
+}
+
+/// `Audited.config { |config| config.audit_class = "ShopAudit" }`, and the same set on `Audited` itself.
+fn settings<V: crate::vfs::Vfs + ?Sized>(vfs: &V, dir: &Path) -> IngestResult<Settings> {
+    let mut out = Settings::default();
+    let mut files = Vec::new();
+    super::module_factory::collect_rb(vfs, &dir.join("config/initializers"), &mut files);
+    files.sort();
+    for (path, bytes) in files {
+        if !String::from_utf8_lossy(&bytes).contains("Audited") {
+            continue;
+        }
+        let file = path.display().to_string();
+        let parsed = ruby_prism::parse(&bytes);
+        let mut found = Writes { holders: vec!["Audited".to_string()], writes: Vec::new() };
+        ruby_prism::Visit::visit(&mut found, &parsed.node());
+        for (name, value) in found.writes {
+            let given = super::expr::ingest_expr(&value, &file).ok();
+            let refused = |what: &str| IngestError::Unsupported { file: file.clone(), message: format!("`Audited.config`: {what}") };
+            let done = match name.as_str() {
+                "audit_class" => match given.as_ref().map(|e| &*e.node) {
+                    Some(ExprNode::Lit { value: Literal::Str { value } }) => Some(value.clone()),
+                    Some(ExprNode::Const { path }) => Some(path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("::")),
+                    _ => None,
+                }
+                .map(|class| out.class = class.trim_start_matches("::").to_string()),
+                "ignored_attributes" => given.as_ref().and_then(names).map(|all| out.ignored = all),
+                "current_user_method" => given.as_ref().and_then(names).and_then(|all| all.into_iter().next()).map(|name| out.user_method = name),
+                other => {
+                    survey::continue_or_fail(refused(&format!("`{other}` is not modelled")))?;
+                    continue;
+                }
+            };
+            if done.is_none() {
+                survey::continue_or_fail(refused(&format!("`{name}` is not written out")))?;
+            }
+        }
+    }
+    Ok(out)
+}
+
+struct Writes<'pr> {
+    /// `Audited`, and what its block calls it.
+    holders: Vec<String>,
+    writes: Vec<(String, ruby_prism::Node<'pr>)>,
+}
+
+impl<'pr> ruby_prism::Visit<'pr> for Writes<'pr> {
+    fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
+        let name = super::util::constant_id_str(&node.name()).to_string();
+        let receiver = node.receiver().map(|r| String::from_utf8_lossy(r.location().as_slice()).trim_start_matches("::").to_string());
+        if receiver.is_some_and(|r| self.holders.contains(&r)) {
+            if let Some(setting) = name.strip_suffix('=')
+                && let Some(value) = node.arguments().and_then(|a| a.arguments().iter().next())
+            {
+                self.writes.push((setting.to_string(), value));
+            }
+            if name == "config"
+                && let Some(params) = node.block().and_then(|b| b.as_block_node()).and_then(|b| b.parameters()).and_then(|p| p.as_block_parameters_node()).and_then(|p| p.parameters())
+                && let Some(param) = params.requireds().iter().next().and_then(|p| p.as_required_parameter_node())
+            {
+                self.holders.push(super::util::constant_id_str(&param.name()).to_string());
+            }
+        }
+        ruby_prism::visit_call_node(self, node);
+    }
 }

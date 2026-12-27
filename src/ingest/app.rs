@@ -997,7 +997,8 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
     let mut path_gems = path_gem_dirs(&mount_vfs, dir);
     path_gems.extend(source_gems.iter().map(|gem| gem.mount.clone()));
     let source_vfs = PathGemVfs::new(&mount_vfs, dir, &path_gems);
-    let factory_vfs = super::module_factory::expand(&source_vfs, dir);
+    let mut factory_vfs = super::module_factory::expand(&source_vfs, dir);
+    factory_vfs.files.extend(super::audited::model_file(&source_vfs, dir, lock.as_ref()));
     let (alias_vfs, file_alias_uses) = super::file_alias::resolve(&factory_vfs, dir, &app_roots(&factory_vfs, dir, &path_gems));
     let vfs = &alias_vfs;
     let engine_config_libs: Vec<PathBuf> = std::iter::once(dir.join("lib")).chain(path_gems.iter().map(|gem| gem.join("lib"))).collect();
@@ -4304,6 +4305,7 @@ end
     super::discard::expand_discard_models(&mut app)?;
     super::closure_tree::expand(&mut app)?;
     super::lockbox::expand(&mut app)?;
+    super::audited::expand(&mut app, vfs, dir)?;
     super::delayed_job::expand(&mut app);
     // After the splice (a concern's `included do` can write it), before a concern's own `to_param` is copied in.
     super::to_param_macro::expand_to_param_macros(&mut app);

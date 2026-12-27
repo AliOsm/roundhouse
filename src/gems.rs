@@ -41,6 +41,7 @@ pub(crate) fn preloaded_constant(name: &str) -> bool {
     PRELOADED.iter().any(|(_, namespace, classes)| *namespace == name || classes.contains(&name))
 }
 
+mod audited;
 mod delayed_job;
 mod rack_mini_profiler;
 mod paper_trail;
@@ -59,6 +60,7 @@ pub(crate) struct GemPackage {
 }
 
 pub(crate) const GEM_PACKAGES: &[GemPackage] = &[
+    audited::PACKAGE,
     delayed_job::PACKAGE,
     paper_trail::PACKAGE,
     rack_mini_profiler::PACKAGE,
@@ -1075,6 +1077,7 @@ const FATES: &[(&str, GemFate)] = &[
     ("nokogiri", GemFate::Modeled),    // catalog/gems: Nokogiri
     ("oj", GemFate::Modeled),          // ingest/oj + lower/oj: under Oj.mimic_JSON, load/generate on ruby, jruby and spinel; dump and every other target refused
     ("aws-sdk-s3", GemFate::Modeled), // lower/aws_s3 + runtime/gems/aws_sdk_s3: Client, Resource, Bucket, Object and Presigner for put/get/head/delete/copy/list and URLs, with their common options; every other operation and option reported
+    ("audited", GemFate::Modeled), // ingest/audited + runtime/gems/audited: audited and has_associated_audits as model code, and Audited::Audit
     ("delayed_job", GemFate::Modeled), // ingest/delayed_job + runtime/gems/delayed_job: Delayed::Worker's settings, and x.delay.m as a row the gem's own worker runs
     ("delayed_job_active_record", GemFate::Modeled), // its table, as delayed_job
     ("lockbox", GemFate::Modeled), // ingest/lockbox + runtime/gems/lockbox: has_encrypted on text columns, byte-compatible with the gem; no attachments
