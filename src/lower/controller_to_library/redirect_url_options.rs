@@ -9,6 +9,7 @@
 //! requirement too, or has a `(.:part)`, where the request's own route has a default for one of their parts, or where the
 //! app's `default_url_options` name more than a host, the redirect raises, as every one of a Hash did.
 
+use super::{ancestor_chain, descendant_method_names};
 use super::rewrites::{const_path, sym_or_str_arg};
 use super::util::map_expr;
 use crate::App;
@@ -30,17 +31,26 @@ pub fn lower_for_target(app: &App, target: BuildTarget) -> Option<App> {
         return None;
     }
     let mut lowered = app.clone();
-    let apps_own = |item: &ControllerBodyItem| matches!(item, ControllerBodyItem::Action { action, .. } if action.name.as_str() == URL_FOR);
-    let url_for = !app.controllers.iter().flat_map(|c| &c.body).any(apps_own);
-    for item in lowered.controllers.iter_mut().flat_map(|c| &mut c.body) {
-        match item {
-            ControllerBodyItem::Action { action, .. } => action.body = rewrite(&action.body, url_for),
-            // A filter's or a rescue's block.
-            ControllerBodyItem::Unknown { expr, .. } => *expr = rewrite(expr, url_for),
-            _ => {}
+    for (at, controller) in lowered.controllers.iter_mut().enumerate() {
+        let url_for = !defines_url_for(&app.controllers[at], &app.controllers);
+        for item in &mut controller.body {
+            match item {
+                ControllerBodyItem::Action { action, .. } => action.body = rewrite(&action.body, url_for),
+                // A filter's or a rescue's block.
+                ControllerBodyItem::Unknown { expr, .. } => *expr = rewrite(expr, url_for),
+                _ => {}
+            }
         }
     }
     Some(lowered)
+}
+
+/// Whether a `url_for` called in the controller may be the app's: its own, a parent's or a subclass's.
+fn defines_url_for(controller: &Controller, all: &[Controller]) -> bool {
+    let defines = |c: &Controller| c.actions().any(|a| a.name.as_str() == URL_FOR);
+    defines(controller)
+        || ancestor_chain(controller, all).into_iter().any(defines)
+        || descendant_method_names(controller, all).contains(&Symbol::from(URL_FOR))
 }
 
 fn any_body(controller: &Controller, holds: &dyn Fn(&Expr) -> bool) -> bool {
@@ -59,7 +69,8 @@ fn any_body(controller: &Controller, holds: &dyn Fn(&Expr) -> bool) -> bool {
 /// A `status:` among the options is the response's, as `redirect_to` reads it.
 fn rewrite(body: &Expr, url_for: bool) -> Expr {
     map_expr(body, &|e| {
-        let options = url_options(e)?;
+        // A value's own `url_for` too: `map_expr` does not go into what replaces a call.
+        let options: Vec<(Expr, Expr)> = url_options(e)?.iter().map(|(key, value)| (key.clone(), rewrite(value, url_for))).collect();
         let ExprNode::Send { method, args, .. } = &*e.node else { return None };
         let call = |recv, method: Symbol, args: Vec<Expr>| {
             let parenthesized = !args.is_empty();
@@ -76,7 +87,7 @@ fn rewrite(body: &Expr, url_for: bool) -> Expr {
             let recall = Expr::new(e.span, ExprNode::Ivar { name: Symbol::from("path_parameters") });
             let asked = vec![own("controller_path", vec![]), own("action_name", vec![]), options, recall];
             let path = call(Some(const_path(&["RouteHelpers"], e.span)), Symbol::from(RESOLVER), asked);
-            let bare = path_only.iter().any(|(_, value)| matches!(&*value.node, ExprNode::Lit { value: Literal::Bool { value: true } }));
+            let bare = path_only.last().is_some_and(|(_, value)| matches!(&*value.node, ExprNode::Lit { value: Literal::Bool { value: true } }));
             return Some(if bare { path } else { own("url_from_path", vec![path]) });
         }
         let hash = |entries, kwargs| Expr::new(args[0].span, ExprNode::Hash { entries, kwargs });
@@ -84,7 +95,7 @@ fn rewrite(body: &Expr, url_for: bool) -> Expr {
         let recall = Expr::new(e.span, ExprNode::Ivar { name: Symbol::from("path_parameters") });
         let asked = vec![own("controller_path", vec![]), own("action_name", vec![]), hash(route, false), recall];
         let path = call(Some(const_path(&["RouteHelpers"], e.span)), Symbol::from(RESOLVER), asked);
-        let response = if status.is_empty() { args[1..].to_vec() } else { vec![hash(status, true)] };
+        let response = if status.is_empty() { args[1..].iter().map(|arg| rewrite(arg, url_for)).collect() } else { vec![hash(status, true)] };
         Some(call(None, method.clone(), std::iter::once(own("url_from_path", vec![path])).chain(response).collect()))
     })
 }

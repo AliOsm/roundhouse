@@ -7,6 +7,9 @@ pub const TEST: &str = "test/controllers/acts_controller_test.rb";
 const ROUTES: &str = r####"  root "articles#index"
   get "/home", to: "acts#home", as: :home
   get "/acts/own", to: "acts#own"
+  get "/acts/inner", to: "acts#inner"
+  get "/acts/twice", to: "acts#twice"
+  get "/acts/sent", to: "acts#sent"
   get "/acts/sym", to: "acts#sym"
   get "/acts/qry", to: "acts#qry"
   get "/acts/ctl", to: "acts#ctl"
@@ -24,6 +27,18 @@ const ROUTES: &str = r####"  root "articles#index"
 "####;
 
 const CONTROLLER: &str = r####"class ActsController < ApplicationController
+  def inner
+    render plain: url_for(action: :home, back: url_for(action: :home, only_path: true))
+  end
+
+  def twice
+    render plain: url_for(action: :home, only_path: true, only_path: false)
+  end
+
+  def sent
+    redirect_to({ action: :home, back: url_for(action: :home) }, notice: url_for(action: :home))
+  end
+
   def own
     render plain: url_for(action: "home")
   end
@@ -99,6 +114,24 @@ end
 const CASES: &str = r####"require "test_helper"
 
 class ActsControllerTest < ActionDispatch::IntegrationTest
+  test "inner" do
+    get "/acts/inner"
+    assert_equal 200, response.status
+    assert_equal %q(http://www.example.com/home?back=%2Fhome), response.body
+  end
+
+  test "twice" do
+    get "/acts/twice"
+    assert_equal 200, response.status
+    assert_equal %q(http://www.example.com/home), response.body
+  end
+
+  test "sent" do
+    get "/acts/sent"
+    assert_equal 302, response.status
+    assert_equal %q(http://www.example.com/home?back=http%3A%2F%2Fwww.example.com%2Fhome), response.headers["Location"]
+  end
+
   test "own" do
     get "/acts/own"
     assert_equal %q(http://www.example.com/home), response.body
