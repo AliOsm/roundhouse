@@ -1313,6 +1313,7 @@ impl<'a> BodyTyper<'a> {
         }
         match recv_ty {
             Ty::Str if method.as_str() == "bytes" => Some(vec![Ty::Int]),
+            Ty::Str if matches!(method.as_str(), "gsub" | "sub") => Some(vec![Ty::Str]),
             Ty::Array { elem } => match method.as_str() {
                 "each" | "map" | "collect" | "flat_map" | "collect_concat"
                 | "select" | "filter" | "find_all" | "reject" | "reverse_each"
@@ -1323,7 +1324,7 @@ impl<'a> BodyTyper<'a> {
                 | "to_h" => Some(vec![(**elem).clone()]),
                 "each_with_index" | "with_index" => Some(vec![(**elem).clone(), Ty::Int]),
                 // Not one element as `minmax_by`: its block compares two.
-                "minmax" => Some(vec![(**elem).clone(), (**elem).clone()]),
+                "minmax" | "sort" | "sort!" | "max" | "min" => Some(vec![(**elem).clone(), (**elem).clone()]),
                 "each_slice" | "each_cons" => Some(vec![recv_ty.clone()]),
                 "with_object" => Some(vec![(**elem).clone(), Ty::Untyped]),
                 "sort_by!" | "select!" | "reject!" | "keep_if" | "delete_if" => Some(vec![(**elem).clone()]),
@@ -3682,6 +3683,7 @@ impl<'a> BodyTyper<'a> {
                 }
                 unknown()
             }
+            Some(Ty::Array { .. }) if method.as_str() == "*" && matches!(args, [sep] if sep.ty == Some(Ty::Str)) => Ty::Str,
             Some(Ty::Array { elem }) => {
                 let elem: &Ty = elem;
                 if is_model_relation_elem(elem) && (array_find(method, args, block_ret) || creates_rows(method, args)) {
@@ -4893,7 +4895,7 @@ pub(super) fn array_method(method: &Symbol, elem: &Ty, block_ret: Option<&Ty>) -
         // neighbours in every way that matters here: an index read that
         // can miss. See `Array#third` in the CRuby overlay's
         // active_support_core_ext.rb.
-        "first" | "last" | "second" | "third" | "fourth" | "fifth" => Ty::Union {
+        "first" | "last" | "second" | "third" | "fourth" | "fifth" | crate::emit::shared::core_calls::READ_OR_NIL => Ty::Union {
             variants: vec![elem.clone(), Ty::Nil].into(),
         },
         "[]" => Ty::Union {
@@ -4994,7 +4996,7 @@ pub(super) fn array_method(method: &Symbol, elem: &Ty, block_ret: Option<&Ty>) -
         // `push` / `unshift` / `prepend` / `append` likewise return the
         // modified array.
         "+" | "-" | "&" | "|" | "<<" | "concat" | "push" | "unshift" | "prepend"
-        | "append" => {
+        | "append" | crate::emit::shared::core_calls::APPEND_VALUE => {
             Ty::Array { elem: std::sync::Arc::new(elem.clone()) }
         }
         // Array `*` with an Int is array repetition (preserves Array[elem]);
@@ -5215,7 +5217,7 @@ pub(super) fn hash_method(
     args: &[Expr],
 ) -> Ty {
     match method.as_str() {
-        "[]" => Ty::Union { variants: vec![value.clone(), Ty::Nil].into() },
+        "[]" | crate::emit::shared::core_calls::READ_OR_NIL => Ty::Union { variants: vec![value.clone(), Ty::Nil].into() },
         // `h[k] = v` returns the assigned value in Ruby, but here we
         // can't tell the argument's type from just the receiver's
         // generic Value — and the result is rarely chained. Return
@@ -5622,7 +5624,7 @@ pub(super) fn str_method(method: &Symbol) -> Ty {
         // Operators. `+` concats; `<<` mutates in place but still returns self.
         // `*` is repetition ("a" * 3); `%` is sprintf (returns Str). Comparisons
         // return Bool; `<=>` answers -1, 0 or 1.
-        "+" | "<<" | "*" | "%" | "concat" | "prepend" => Ty::Str,
+        "+" | "<<" | "*" | "%" | "concat" | "prepend" | crate::emit::shared::core_calls::APPEND_VALUE => Ty::Str,
         "==" | "!=" | "<" | ">" | "<=" | ">=" | "eql?" | "equal?" => Ty::Bool,
         "<=>" => Ty::Int,
         // ActiveSupport String extensions. Pluralization/inflection

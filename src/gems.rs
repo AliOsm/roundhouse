@@ -1756,8 +1756,7 @@ fn source_for_library_class<'a>(
         })
         .or_else(|| {
             class
-                .class_ivar_initializers
-                .iter()
+                .ran.variables()
                 .find_map(|expr| from_file(expr.span.file))
         })
         .or_else(|| source_declaring_class(app, class.name.0.as_str()))

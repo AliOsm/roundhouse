@@ -21,6 +21,12 @@ compile() {
   # Not without setarch -R: with address randomization the count moves between runs (Spinel's own SPINEL_WORK_RUN).
   ( cd "$work/tree-$log" && setarch "$(uname -m)" -R "$work/$name/build/spinel-work" "$@" contract.rb -c -o "$work/$log.c" ) > "$work/$log.log" 2>&1 ||
     { grep -v '^spinel-work' "$work/$log.log" | tail -20; return 1; }
+  # Not a count of the shipped build: Spinel warns and compiles on without the signatures when their reader is not beside it,
+  # and that count stood in for this one once, a hair off the bare one.
+  if [ "${1:-}" = --rbs ] && grep -q 'type seeds are unavailable' "$work/$log.log"; then
+    grep 'type seeds are unavailable' "$work/$log.log"
+    return 1
+  fi
   # Not written where the verdict reads until the compile passed: the counting compiler prints its count at exit from a failed compile too.
   mv "$work/$log.log" "$out/$log.log"
 }
@@ -28,7 +34,8 @@ compile() {
 count() {
   local name=$1
   {
-    make -C "$work/$name" deps && make -C "$work/$name" -j2 build/spinel-work
+    # Not the counting compiler alone: `--rbs` reads the signatures through spinel_rbs_extract, which it looks for beside itself.
+    make -C "$work/$name" deps && make -C "$work/$name" -j2 build/spinel-work build/spinel_rbs_extract
   } > "$work/$name.build.log" 2>&1 || { tail -20 "$work/$name.build.log"; return 1; }
   # Not the bare compile for the verdict: the emitted Makefile builds with `--rbs .`, and without the signatures a Spinel that is
   # lighter on the shipped build counted a sixth heavier. The bare count is kept beside it, for what compiles without them.
