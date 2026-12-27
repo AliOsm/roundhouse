@@ -2560,19 +2560,18 @@ fn rewrite_folded_multi_hydrate(expr: &mut Expr, hydrate_all_models: &HashSet<Cl
                     parenthesized: true,
                 },
             );
+            let assign = Expr::new(
+                s,
+                ExprNode::Assign {
+                    target: LValue::Var { id: res_id, name: res_var.clone() },
+                    value: hydrate_call,
+                },
+            );
             let tail_returns_res = i + 4 == exprs.len() - 1
-                && matches!(&*exprs[i + 4].node, ExprNode::Var { name, .. } if *name == res_var)
-                && !exprs[..i].iter().any(|e| expr_mentions_var(e, &res_var));
+                && matches!(&*exprs[i + 4].node, ExprNode::Var { name, .. } if *name == res_var);
             if tail_returns_res {
-                exprs.splice(i..=i + 4, [hydrate_call]);
+                exprs.splice(i..=i + 4, [assign]);
             } else {
-                let assign = Expr::new(
-                    s,
-                    ExprNode::Assign {
-                        target: LValue::Var { id: res_id, name: res_var },
-                        value: hydrate_call,
-                    },
-                );
                 exprs.splice(i..=i + 3, [assign]);
             }
         }
