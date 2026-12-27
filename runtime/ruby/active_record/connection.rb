@@ -3193,7 +3193,9 @@ module ActiveRecord
 
       current = attributes
       changes = {}
-      changes["updated_at"] = [before, current["updated_at"]]
+      now = current["updated_at"]
+      # Written again with the same value, as under a frozen clock: no change.
+      changes["updated_at"] = [before, now] if before != now
       @saved_changes = changes
       @__before_last_save = _dirty_baseline
       nil
