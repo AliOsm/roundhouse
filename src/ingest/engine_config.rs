@@ -2002,11 +2002,22 @@ fn proven_registry_classes(
     }
     let reader_name = reader_sym.as_str();
 
-    // Collect the backing ivar name(s) from `owner`'s class-side reader definition(s).
+    let known_classes: crate::det::HashSet<&str> = app.library_classes.iter().map(|c| c.name.0.as_str()).collect();
+    let extended_modules = collect_extended_modules(app, owner, &known_classes)?;
+
+    // Collect the backing ivar name(s) from `owner`'s class-side reader definition(s),
+    // including instance methods of modules `owner` `extend`s (e.g. `Doorkeeper::Rails::Routes::Registry`).
     let mut ivars: crate::det::HashSet<String> = crate::det::HashSet::default();
     let mut reader_bodies: Vec<*const Expr> = Vec::new();
-    for c in app.library_classes.iter().filter(|c| c.name.0.as_str() == owner) {
-        for m in c.methods.iter().filter(|m| m.receiver == crate::dialect::MethodReceiver::Class && m.name.as_str() == reader_name) {
+    for c in &app.library_classes {
+        let want_receiver = if c.name.0.as_str() == owner {
+            crate::dialect::MethodReceiver::Class
+        } else if extended_modules.contains(c.name.0.as_str()) {
+            crate::dialect::MethodReceiver::Instance
+        } else {
+            continue;
+        };
+        for m in c.methods.iter().filter(|m| m.receiver == want_receiver && m.name.as_str() == reader_name) {
             reader_bodies.push(&m.body as *const Expr);
             collect_registry_ivars(&m.body, &mut ivars);
         }
@@ -2015,15 +2026,20 @@ fn proven_registry_classes(
         return None;
     }
 
-    let known_classes: crate::det::HashSet<&str> = app.library_classes.iter().map(|c| c.name.0.as_str()).collect();
-
-    // Identify 1-hop delegating registration methods on `owner`, such as:
+    // Identify 1-hop delegating registration methods on `owner` (or its `extend`ed modules), such as:
     // `def self.register_routes(*routes); registered_routes.concat(routes); end`
-    // or `def self.register_routes(route); registered_routes << route; end`.
+    // or `def register_routes(routes); raise ... if ...; LOCK.synchronize { registered_routes << routes }; end`.
     let mut delegating_registrars: crate::det::HashSet<String> = crate::det::HashSet::default();
     let mut registrar_bodies: Vec<*const Expr> = Vec::new();
-    for c in app.library_classes.iter().filter(|c| c.name.0.as_str() == owner) {
-        for m in c.methods.iter().filter(|m| m.receiver == crate::dialect::MethodReceiver::Class) {
+    for c in &app.library_classes {
+        let want_receiver = if c.name.0.as_str() == owner {
+            crate::dialect::MethodReceiver::Class
+        } else if extended_modules.contains(c.name.0.as_str()) {
+            crate::dialect::MethodReceiver::Instance
+        } else {
+            continue;
+        };
+        for m in c.methods.iter().filter(|m| m.receiver == want_receiver) {
             if reader_bodies.contains(&(&m.body as *const Expr)) {
                 continue;
             }
@@ -2054,7 +2070,7 @@ fn proven_registry_classes(
     };
 
     for c in &app.library_classes {
-        let in_owner = c.name.0.as_str() == owner;
+        let in_owner = c.name.0.as_str() == owner || extended_modules.contains(c.name.0.as_str());
         for m in &c.methods {
             let ptr = &m.body as *const Expr;
             if reader_bodies.contains(&ptr) || registrar_bodies.contains(&ptr) {
@@ -2112,6 +2128,76 @@ fn proven_registry_classes(
     sound.then_some(proven)
 }
 
+fn resolve_const_in_scope(
+    scope: &str,
+    path: &[crate::ident::Symbol],
+    known_classes: &crate::det::HashSet<&str>,
+) -> Option<String> {
+    let rooted = path.first().is_some_and(|s| s.as_str().is_empty() || s.as_str().starts_with("::"));
+    let rel = path
+        .iter()
+        .map(|s| s.as_str().trim_start_matches("::"))
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("::");
+    if rel.is_empty() {
+        return None;
+    }
+    if !rooted && !scope.is_empty() {
+        let mut prefix: Vec<&str> = scope.split("::").collect();
+        loop {
+            let candidate = if prefix.is_empty() { rel.clone() } else { format!("{}::{rel}", prefix.join("::")) };
+            if known_classes.contains(candidate.as_str()) {
+                return Some(candidate);
+            }
+            if prefix.pop().is_none() {
+                break;
+            }
+        }
+    }
+    known_classes.contains(rel.as_str()).then_some(rel)
+}
+
+fn collect_extended_modules(
+    app: &App,
+    owner: &str,
+    known_classes: &crate::det::HashSet<&str>,
+) -> Option<crate::det::HashSet<String>> {
+    let mut extended: crate::det::HashSet<String> = crate::det::HashSet::default();
+    let mut queue: Vec<String> = Vec::new();
+    for c in app.library_classes.iter().filter(|c| c.name.0.as_str() == owner) {
+        for call in &c.unknown_calls {
+            let ExprNode::Send { recv: None, method, args, block: None, .. } = &*call.node else {
+                continue;
+            };
+            if method.as_str() != "extend" {
+                continue;
+            }
+            for arg in args {
+                let ExprNode::Const { path } = &*arg.node else {
+                    return None;
+                };
+                if let Some(resolved) = resolve_const_in_scope(owner, path, known_classes)
+                    && extended.insert(resolved.clone())
+                {
+                    queue.push(resolved);
+                }
+            }
+        }
+    }
+    while let Some(mod_name) = queue.pop() {
+        for c in app.library_classes.iter().filter(|c| c.name.0.as_str() == mod_name.as_str()) {
+            for inc in &c.includes {
+                let name = inc.0.as_str().trim_start_matches("::");
+                if known_classes.contains(name) && extended.insert(name.to_string()) {
+                    queue.push(name.to_string());
+                }
+            }
+        }
+    }
+    Some(extended)
+}
+
 fn collect_registry_ivars(expr: &Expr, out: &mut crate::det::HashSet<String>) {
     match &*expr.node {
         ExprNode::Ivar { name } => {
@@ -2123,6 +2209,91 @@ fn collect_registry_ivars(expr: &Expr, out: &mut crate::det::HashSet<String>) {
         _ => {}
     }
     expr.node.for_each_child(&mut |child| collect_registry_ivars(child, out));
+}
+
+fn mentions_registry_or_reflection(
+    expr: &Expr,
+    reader_name: &str,
+    ivars: &crate::det::HashSet<String>,
+) -> bool {
+    match &*expr.node {
+        ExprNode::Ivar { name } if ivars.contains(name.as_str()) => return true,
+        ExprNode::Assign { .. } | ExprNode::OpAssign { .. } => {
+            return true;
+        }
+        ExprNode::Send { method, .. }
+            if method.as_str() == reader_name
+                || matches!(
+                    method.as_str(),
+                    "send" | "__send__" | "public_send" | "instance_variable_get" | "instance_variable_set"
+                ) =>
+        {
+            return true;
+        }
+        _ => {}
+    }
+    let mut found = false;
+    expr.node.for_each_child(&mut |child| {
+        if !found && mentions_registry_or_reflection(child, reader_name, ivars) {
+            found = true;
+        }
+    });
+    found
+}
+
+fn is_pure_raise_guard(
+    expr: &Expr,
+    reader_name: &str,
+    ivars: &crate::det::HashSet<String>,
+) -> bool {
+    let ExprNode::If { then_branch, else_branch, .. } = &*expr.node else {
+        return false;
+    };
+    let is_raise = |e: &Expr| {
+        matches!(&*e.node, ExprNode::Send { recv: None, method, .. } if matches!(method.as_str(), "raise" | "fail"))
+    };
+    let is_nil = |e: &Expr| matches!(&*e.node, ExprNode::Lit { value: Literal::Nil });
+    ((is_raise(then_branch) && is_nil(else_branch)) || (is_nil(then_branch) && is_raise(else_branch)))
+        && !mentions_registry_or_reflection(expr, reader_name, ivars)
+}
+
+fn is_registry_push_stmt(
+    stmt: &Expr,
+    reader_name: &str,
+    ivars: &crate::det::HashSet<String>,
+    param_names: &crate::det::HashSet<&str>,
+) -> bool {
+    let stmt = match &*stmt.node {
+        ExprNode::Seq { exprs } if exprs.len() == 1 => &exprs[0],
+        _ => stmt,
+    };
+    // Allow `LOCK.synchronize { registered_routes << routes }`.
+    if let ExprNode::Send { recv: Some(lock), method, args, block: Some(block), .. } = &*stmt.node
+        && method.as_str() == "synchronize"
+        && args.is_empty()
+        && matches!(&*lock.node, ExprNode::Const { .. })
+        && let ExprNode::Lambda { params, rest_param: None, extra_params, block_param: None, body, .. } = &*block.node
+        && params.is_empty()
+        && extra_params.is_empty()
+    {
+        return is_registry_push_stmt(body, reader_name, ivars, param_names);
+    }
+    let ExprNode::Send { recv: Some(recv), method, args, block: None, .. } = &*stmt.node else {
+        return false;
+    };
+    if !matches!(method.as_str(), "<<" | "push" | "add" | "append" | "concat" | "merge" | "unshift") {
+        return false;
+    }
+    let targets_registry = match &*recv.node {
+        ExprNode::Ivar { name } => ivars.contains(name.as_str()),
+        ExprNode::Send { recv: None, method, args, block: None, .. } => {
+            method.as_str() == reader_name && args.is_empty()
+        }
+        _ => false,
+    };
+    targets_registry
+        && !args.is_empty()
+        && args.iter().all(|a| matches!(&*a.node, ExprNode::Var { name, .. } if param_names.contains(name.as_str())))
 }
 
 fn is_param_forwarding_registrar(
@@ -2138,25 +2309,17 @@ fn is_param_forwarding_registrar(
         ExprNode::Seq { exprs } => exprs,
         _ => std::slice::from_ref(&m.body),
     };
+    let mut saw_push = false;
     !stmts.is_empty()
         && stmts.iter().all(|stmt| {
-            let ExprNode::Send { recv: Some(recv), method, args, block: None, .. } = &*stmt.node else {
-                return false;
-            };
-            if !matches!(method.as_str(), "<<" | "push" | "add" | "append" | "concat" | "merge" | "unshift") {
-                return false;
+            if is_registry_push_stmt(stmt, reader_name, ivars, &param_names) {
+                saw_push = true;
+                true
+            } else {
+                is_pure_raise_guard(stmt, reader_name, ivars)
             }
-            let targets_registry = match &*recv.node {
-                ExprNode::Ivar { name } => ivars.contains(name.as_str()),
-                ExprNode::Send { recv: None, method, args, block: None, .. } => {
-                    method.as_str() == reader_name && args.is_empty()
-                }
-                _ => false,
-            };
-            targets_registry
-                && !args.is_empty()
-                && args.iter().all(|a| matches!(&*a.node, ExprNode::Var { name, .. } if param_names.contains(name.as_str())))
         })
+        && saw_push
 }
 
 fn const_class_name<'a>(expr: &Expr, known_classes: &crate::det::HashSet<&'a str>) -> Option<String> {

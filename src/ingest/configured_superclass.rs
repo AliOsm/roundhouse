@@ -3681,7 +3681,7 @@ pub(super) fn expand_model_mixin_macros<V: Vfs + ?Sized>(vfs: &V, dir: &Path, ge
     }
     // The gems' files' top-level calls first, as they ran by the time a model loads (devise's `add_module`s fill `Devise::ALL`).
     let initializers = initializer_statements(vfs, dir, gem_dirs);
-    let mut rewrites: Vec<(usize, usize, Vec<Expr>, Vec<Expr>, Vec<String>)> = Vec::new();
+    let mut rewrites: Vec<(usize, usize, Vec<Expr>, Vec<Expr>, Vec<Expr>, Vec<String>)> = Vec::new();
     let mut seen_macros: HashSet<String> = HashSet::default();
     let ancestors = model_ancestors(&app.models);
     // Not in source order: a superclass's body has run by the time a subclass's does.
@@ -3802,8 +3802,9 @@ pub(super) fn expand_model_mixin_macros<V: Vfs + ?Sized>(vfs: &V, dir: &Path, ge
             // What the call left set on the model's class side (`self.devise_modules |= selected`), after the modules that declare it.
             let mut settings: Vec<(&String, &Val)> = eval.class_ivars.iter().filter(|((c, n), _)| *c == name && eval.written.get(&(Holder::Class(c.clone()), n.clone())).is_some_and(|t| *t > tick_before)).map(|((_, n), v)| (n, v)).collect();
             settings.sort_by(|a, b| a.0.cmp(b.0));
+            let mut setting_exprs = Vec::new();
             let mut complete = true;
-            for (setting, value) in settings {
+            for (idx, (setting, value)) in settings.into_iter().enumerate() {
                 let Some(literal) = ruby_literal(value) else {
                     complete = false;
                     break;
@@ -3817,8 +3818,12 @@ pub(super) fn expand_model_mixin_macros<V: Vfs + ?Sized>(vfs: &V, dir: &Path, ge
                 };
                 match super::expr::ingest_expr(&statement, "<model macro>") {
                     Ok(mut e) => {
-                        e.span = expr.span;
-                        includes.push(e);
+                        let at = Span { start: expr.span.end, ..expr.span };
+                        e.span = at;
+                        crate::expr::ExprCold::update(&mut e.cold, |cold| {
+                            cold.macro_step = Some(crate::expr::MacroStep { at, index: idx as u32 + 1 });
+                        });
+                        setting_exprs.push(e);
                     }
                     Err(_) => {
                         complete = false;
@@ -3827,7 +3832,7 @@ pub(super) fn expand_model_mixin_macros<V: Vfs + ?Sized>(vfs: &V, dir: &Path, ge
                 }
             }
             if complete {
-                rewrites.push((mi, bi, includes, std::mem::take(&mut eval.class_body), eval.hooked.iter().cloned().collect()));
+                rewrites.push((mi, bi, includes, setting_exprs, std::mem::take(&mut eval.class_body), eval.hooked.iter().cloned().collect()));
             }
         }
     }
@@ -3835,7 +3840,7 @@ pub(super) fn expand_model_mixin_macros<V: Vfs + ?Sized>(vfs: &V, dir: &Path, ge
     // Not rewritten where its hook's declarations do not read back as the model's: the call stays, and so does the hook.
     let mut rewrites: Vec<_> = rewrites
         .into_iter()
-        .filter_map(|(mi, bi, includes, class_body, hooked)| {
+        .filter_map(|(mi, bi, includes, setting_exprs, class_body, hooked)| {
             // Not a statement reading a constant by its name in the hook's module: read back in the model it names nothing there, and a format's `with:` drops.
             let lexical = class_body.iter().any(|statement| {
                 let mut hit = false;
@@ -3853,22 +3858,22 @@ pub(super) fn expand_model_mixin_macros<V: Vfs + ?Sized>(vfs: &V, dir: &Path, ge
                 return None;
             }
             let declared = class_body_items(&class_body, &app.models[mi].name)?;
-            Some((mi, bi, includes, declared, hooked))
+            Some((mi, bi, includes, setting_exprs, declared, hooked))
         })
         .collect();
-    let eligible: Vec<(usize, usize, Vec<String>)> = rewrites.iter().map(|r| (r.0, r.1, r.4.clone())).collect();
+    let eligible: Vec<(usize, usize, Vec<String>)> = rewrites.iter().map(|r| (r.0, r.1, r.5.clone())).collect();
     // Not a model whose hooked module another class includes as it is: the hook stays for that one, and would run again on this one's `include`.
     // Per module: a model whose own rewrite ran some other hook still includes this one as written.
     loop {
         let hooking: HashSet<(ClassId, String)> =
-            rewrites.iter().flat_map(|r| r.4.iter().map(|m| (app.models[r.0].name.clone(), m.clone()))).collect();
+            rewrites.iter().flat_map(|r| r.5.iter().map(|m| (app.models[r.0].name.clone(), m.clone()))).collect();
         let shared = |module: &String| {
             let id = ClassId(Symbol::from(module.as_str()));
             app.library_classes.iter().any(|c| c.includes.contains(&id))
                 || app.models.iter().any(|m| !hooking.contains(&(m.name.clone(), module.clone())) && crate::analyze::model_includes(m).contains(&id))
         };
         let before = rewrites.len();
-        rewrites.retain(|r| !r.4.iter().any(&shared));
+        rewrites.retain(|r| !r.5.iter().any(&shared));
         if rewrites.len() == before {
             break;
         }
@@ -3923,7 +3928,7 @@ pub(super) fn expand_model_mixin_macros<V: Vfs + ?Sized>(vfs: &V, dir: &Path, ge
         }
     }
     let mut hooked_by: HashMap<String, Vec<ClassId>> = HashMap::default();
-    for (mi, bi, includes, declared, hooked) in rewrites {
+    for (mi, bi, includes, setting_exprs, declared, hooked) in rewrites {
         let owner = app.models[mi].name.clone();
         for m in hooked {
             hooked_by.entry(m).or_default().push(owner.clone());
@@ -3946,7 +3951,12 @@ pub(super) fn expand_model_mixin_macros<V: Vfs + ?Sized>(vfs: &V, dir: &Path, ge
         let items = includes
             .into_iter()
             .map(|include| crate::dialect::ModelBodyItem::Unknown { expr: include, leading_comments: Vec::new(), leading_blank_line: false })
-            .chain(declared);
+            .chain(declared)
+            .chain(setting_exprs.into_iter().map(|setting| crate::dialect::ModelBodyItem::Unknown {
+                expr: setting,
+                leading_comments: Vec::new(),
+                leading_blank_line: false,
+            }));
         for (k, item) in items.enumerate() {
             model.body.insert(bi + k, item);
         }
