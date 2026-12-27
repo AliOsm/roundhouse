@@ -2082,7 +2082,7 @@ fn push_belongs_to_touches(methods: &mut Vec<MethodDef>, model: &Model) {
         // (runtime/ruby/active_record/connection.rb); outside one, and on
         // a strict target (base.rb), it is `touch`, which writes
         // `updated_at` alone, as Rails' does.
-        let finish = if matches!(touch, Touch::Column(_)) { "touch_written" } else { "touch_later" };
+        let finish = if matches!(touch, Touch::Column(_)) { "touch_written_for_child" } else { "touch_later" };
         guarded.push(Expr::new(
             span,
             ExprNode::Send {
