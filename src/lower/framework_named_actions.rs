@@ -11,7 +11,7 @@
 
 use crate::app::App;
 use crate::dialect::{Controller, ControllerBodyItem};
-use crate::expr::{Expr, ExprNode};
+use crate::expr::{Expr, ExprNode, LValue};
 use crate::ident::{ClassId, Symbol};
 
 use super::controller_to_library::util::method_name_for_action;
@@ -56,8 +56,14 @@ pub(super) fn rename_ivars(app: &mut App) {
     for body in app.controllers.iter().flat_map(bodies).chain(app.views.iter().map(|v| &v.body)) {
         ivars_in(body, &mut named);
     }
+    // Not `@params = params`: it is the request's either way, and the lowerings read `@params.expect` as such.
+    let params_kept = !app.controllers.iter().flat_map(bodies).any(|body| holds_other_params(body));
     // One only read is nil in Rails, and not the runtime's.
-    let named: Vec<&str> = STATE.iter().copied().filter(|name| named.contains(&Symbol::from(*name))).collect();
+    let named: Vec<&str> = STATE
+        .iter()
+        .copied()
+        .filter(|name| named.contains(&Symbol::from(*name)) && !(*name == "params" && params_kept))
+        .collect();
     if named.is_empty() {
         return;
     }
@@ -83,6 +89,22 @@ pub(super) fn rename_ivars(app: &mut App) {
     for method in app.library_classes.iter_mut().filter(|lc| helpers.contains(&lc.name)).flat_map(|lc| &mut lc.methods) {
         rename(&mut method.body, &map);
     }
+}
+
+/// Whether `e` puts into `@params` something other than the request's `params`.
+fn holds_other_params(e: &Expr) -> bool {
+    let is_params = |target: &LValue| matches!(target, LValue::Ivar { name } if name.as_str() == "params");
+    let mut found = match &*e.node {
+        ExprNode::Assign { target, value } => {
+            is_params(target)
+                && !matches!(&*value.node, ExprNode::Send { recv: None, method, args, .. } if method.as_str() == "params" && args.is_empty())
+        }
+        ExprNode::OpAssign { target, .. } => is_params(target),
+        ExprNode::MultiAssign { targets, .. } => targets.iter().any(is_params),
+        _ => false,
+    };
+    e.node.for_each_child(&mut |c| found = found || holds_other_params(c));
+    found
 }
 
 /// The names `controller` or one of its app parents defines.
