@@ -257,6 +257,7 @@ module ActionController
                       ?stale_while_revalidate: Integer, ?stale_if_error: Integer,
                       ?immutable: bool) -> void
     def no_store: () -> nil
+    def expires_now: () -> nil
     def cache_control_max_age: () -> Integer
     def cache_control_public: () -> bool
     def set_header: (String name, String value) -> String

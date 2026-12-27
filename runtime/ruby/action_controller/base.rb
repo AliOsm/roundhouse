@@ -1283,6 +1283,13 @@ module ActionController
       nil
     end
 
+    # Explicit `()` as in `no_store`.
+    def expires_now
+      @cache_control.clear()
+      @cache_control.no_cache = true
+      nil
+    end
+
     def set_header(name, value)
       @headers[name] = value
       value
