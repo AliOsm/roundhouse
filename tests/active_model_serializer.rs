@@ -435,21 +435,33 @@ fn a_serializable_resource_read_with_as_json_is_rewritten() {
 }
 
 /// The forms the rewrite leaves to the gem stay a use of its class:
-/// `to_json`, an option outside the subset, a resource kept in a local, and a
+/// an option outside the subset, a resource let out of its local, and a
 /// serializer written by a shorter name than its own.
 #[test]
 fn a_serializable_resource_the_rewrite_leaves_is_refused() {
     let resource = "ActiveModelSerializers::SerializableResource.new(@article, serializer: ArticleSerializer";
     for (body, needle) in [
-        (format!("{resource}).to_json"), "article_card.rb:7"),
+        (format!("{resource}).to_json(escape: false)"), "article_card.rb:7"),
         (format!("{resource}, adapter: :json_api).as_json"), "article_card.rb:7"),
         (format!("{resource}, adapter: nil).as_json"), "article_card.rb:7"),
-        (format!("{resource}, root: \"thing\").as_json"), "article_card.rb:7"),
+        (format!("{resource}, root: @article.title).as_json"), "article_card.rb:7"),
+        (format!("{resource}, root: true).as_json"), "article_card.rb:7"),
         (format!("{resource}, scope: \"ann\", scope_name: @article.title).as_json"), "article_card.rb:7"),
         (format!("{resource}, scope: \"ann\", scope: \"bob\").as_json"), "article_card.rb:7"),
         // The gem reads the scope for the attribute it shares its name with.
         (format!("{resource}, scope: \"ann\", scope_name: :title).as_json"), "article_card.rb:7"),
-        (format!("resource = {resource})\n    resource.as_json"), "article_card.rb:7"),
+        // A local that lets the resource out, or that may hold something else.
+        (format!("resource = {resource})\n    resource"), "article_card.rb:7"),
+        (format!("resource = {resource})"), "article_card.rb:7"),
+        (format!("resource = {resource})\n    resource&.as_json"), "article_card.rb:7"),
+        (format!("resource = {resource})\n    resource.adapter"), "article_card.rb:7"),
+        (format!("resource = {resource})\n    [resource].map(&:as_json)"), "article_card.rb:7"),
+        (format!("resource = {resource})\n    resource = nil if @article.nil?\n    resource.as_json"), "article_card.rb:7"),
+        (format!("resource ||= {resource})\n    resource.as_json"), "article_card.rb:7"),
+        (format!("if @article\n      resource = {resource})\n      @article.id\n    end\n    resource.as_json"), "article_card.rb:8"),
+        (format!("resource = {resource})\n    [1].each {{ |resource| resource.to_json }}\n    resource.as_json"), "article_card.rb:7"),
+        (format!("resource = {resource})\n    eval(\"1\", binding)\n    resource.as_json"), "article_card.rb:7"),
+        (format!("@resource = {resource})\n    @resource.as_json"), "article_card.rb:7"),
         (format!("{resource}).as_json(include: [])"), "article_card.rb:7"),
     ] {
         let card = format!("class ArticleCard\n  def initialize(article)\n    @article = article\n  end\n\n  def as_json\n    {body}\n  end\nend\n");

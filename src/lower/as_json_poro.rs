@@ -103,7 +103,26 @@ pub fn rooted_resources(app: &App, target: crate::build_target::BuildTarget) -> 
         .collect()
 }
 
+// Not emitted off the Ruby family: a text no typed writer settled is the runtime encoder's, which only those trees carry.
+pub fn encoded_resources(app: &App, target: crate::build_target::BuildTarget) -> Vec<crate::diagnostic::Diagnostic> {
+    app.library_classes
+        .iter()
+        .filter(|c| !c.methods.iter().any(|m| m.name.as_str() == WRITER_METHOD))
+        .filter_map(|c| c.methods.iter().find(|m| m.name.as_str() == AMS_JSON))
+        .map(|m| {
+            crate::diagnostic::Diagnostic::unsupported(
+                m.name_span,
+                Some(crate::ident::Symbol::from(target.as_str())),
+                "SerializableResource#to_json",
+                "an attribute's value has no JSON text written from its type; the ruby and spinel targets encode it at run time",
+            )
+        })
+        .collect()
+}
+
 pub(crate) const ROOTED_HASH: &str = "ams_rooted_hash";
+pub(crate) const AMS_JSON: &str = "ams_json";
+pub(crate) const ROOTED_JSON: &str = "ams_rooted_json";
 
 pub fn apply_as_json_synthesis(app: &mut App, registry: &HashMap<ClassId, ClassInfo>) {
     let wanted = json_rendered_classes(app);
@@ -730,6 +749,10 @@ fn settle_ams_writers(app: &mut App, registry: &HashMap<ClassId, ClassInfo>) -> 
             continue;
         }
         valid.insert(name);
+        for m in lc.methods.iter_mut().filter(|m| m.name.as_str() == AMS_JSON) {
+            let writer = ExprNode::Send { recv: None, method: Symbol::from(WRITER_METHOD), args: vec![], block: None, parenthesized: false };
+            m.body = with_ty(Expr::new(m.body.span, writer), Ty::Str);
+        }
         for m in lc.methods.iter_mut().filter(|m| m.name.as_str() == WRITER_METHOD) {
             replace_in(&mut m.body, &mut |e| {
                 let ExprNode::Send { recv: Some(r), method, args, block, parenthesized } = &*e.node else { return None };

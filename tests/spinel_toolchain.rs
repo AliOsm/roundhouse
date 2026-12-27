@@ -959,6 +959,10 @@ mod concern_define_loop;
 mod serializable_resource_scope_app;
 #[path = "spinel_toolchain/serializable_resource_scope.rs"]
 mod serializable_resource_scope;
+#[path = "support/serializable_resource_answers_app.rs"]
+mod serializable_resource_answers_app;
+#[path = "spinel_toolchain/serializable_resource_answers.rs"]
+mod serializable_resource_answers;
 #[path = "support/active_model_serializer.rs"]
 mod active_model_serializer_app;
 #[path = "spinel_toolchain/active_model_serializer.rs"]
