@@ -163,6 +163,21 @@ fn an_extended_modules_method_answers_only_the_class_side() {
         .assert_passes();
 }
 
+/// A class's own through `prepend` or `define_method` is what its bare call reaches, for `tag` as for the link.
+#[test]
+fn a_class_that_prepends_or_generates_the_method_keeps_its_calls() {
+    let module = format!("module StyleOverride\n{OWN_LINK}\n  def tag(*names)\n    \"t\"\n  end\nend\n");
+    linked("module LookHelper\nend\n", &module)
+        .write("app/models/badge.rb", "class Badge\n  prepend StyleOverride\n\n  def styled\n    stylesheet_link_tag(\"theme\") + tag(:br)\n  end\nend\n")
+        .write("app/models/medal.rb", "class Medal\n  define_method(:stylesheet_link_tag) do |name|\n    \"made:\" + name\n  end\n\n  def styled\n    stylesheet_link_tag(\"theme\")\n  end\nend\n")
+        .write(
+            "test/models/badge_test.rb",
+            "require \"test_helper\"\n\nclass BadgeTest < ActiveSupport::TestCase\n  test \"own\" do\n    assert_equal \"<own>themet\", Badge.new.styled\n    assert_equal \"made:theme\", Medal.new.styled\n  end\nend\n",
+        )
+        .run_test("test/models/badge_test.rb")
+        .assert_passes();
+}
+
 /// Any name's: a template and another helper reach what a helper module prepends, or includes through another module.
 #[test]
 fn a_helper_module_answers_with_what_it_prepends_or_includes_through_another() {

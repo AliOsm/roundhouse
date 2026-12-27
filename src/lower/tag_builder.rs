@@ -87,6 +87,8 @@ use crate::app::App;
 use crate::diagnostic::Diagnostic;
 use crate::expr::{Expr, ExprNode, InterpPart, Literal};
 use crate::ident::{ClassId, Symbol};
+use crate::ingest::helper_method_scope::included_names;
+use crate::ingest::helper_overrides::{is_mixin, resolve};
 use crate::lower::view_to_library::attr_parts::{append_attr_parts, string_interp};
 use crate::lower::view_to_library::turbo_frames;
 use crate::lower::view_to_library::{lit_str, view_helpers_call};
@@ -402,6 +404,22 @@ fn rewrite_view_tag_expr(
 const FRAMEWORK_REOPENS: &[&str] =
     &["ActionView::Base", "ActionController::Base", "ActionMailer::Base", "ActiveRecord::Base", "ActiveJob::Base"];
 
+fn class_body_calls(app: &App) -> impl Iterator<Item = (&ClassId, &Expr)> {
+    let models = app.models.iter().flat_map(|m| {
+        m.body.iter().filter_map(move |item| match item {
+            crate::dialect::ModelBodyItem::Unknown { expr, .. } => Some((&m.name, expr)),
+            _ => None,
+        })
+    });
+    let controllers = app.controllers.iter().flat_map(|c| {
+        c.body.iter().filter_map(move |item| match item {
+            crate::dialect::ControllerBodyItem::Unknown { expr, .. } => Some((&c.name, expr)),
+            _ => None,
+        })
+    });
+    app.library_classes.iter().flat_map(|lc| lc.calls().map(move |e| (&lc.name, e))).chain(models).chain(controllers)
+}
+
 fn classes_owning(
     app: &App,
     registry: &HashMap<ClassId, ClassInfo>,
@@ -416,6 +434,21 @@ fn classes_owning(
         .chain(app.controllers.iter().map(|c| &c.name))
         .collect();
     let tag = Symbol::from(method);
+    // Not in the registry: a `prepend`, an `extend` and a `define_method` stay calls of the class body.
+    let mut mixed: HashMap<&ClassId, Vec<&ClassId>> = HashMap::default();
+    let mut defined: HashSet<&ClassId> = HashSet::default();
+    for (class, call) in class_body_calls(app) {
+        if is_mixin(call, "prepend") || (class_side && is_mixin(call, "extend")) {
+            let modules = included_names(call).into_iter().filter_map(|id| resolve(&app.library_classes, class, &id));
+            mixed.entry(class).or_default().extend(modules.filter_map(|id| app_classes.get(&id).copied()));
+        }
+        if is_mixin(call, "define_method")
+            && let ExprNode::Send { args, .. } = &*call.node
+            && args.first().is_some_and(|a| matches!(&*a.node, ExprNode::Lit { value: Literal::Sym { value } } if *value == tag))
+        {
+            defined.insert(class);
+        }
+    }
     let has_tag = |class: &ClassId| {
         // Self, then app ancestors (includes and parents), each once. A
         // class method counts on the class and its parents only: an
@@ -426,6 +459,10 @@ fn classes_owning(
             if !app_classes.contains(c) || !seen.insert(c) {
                 continue;
             }
+            if defined.contains(c) {
+                return true;
+            }
+            stack.extend(mixed.get(c).into_iter().flatten().map(|m| (*m, true)));
             let Some(info) = registry.get(c) else { continue };
             // Not the framework's own `tag` on a framework class the app or a gem reopens (`class ActionView::Base;
             // include M; end` from an `on_load` or a Railtie): the reopen's methods only, and what it mixes in.
