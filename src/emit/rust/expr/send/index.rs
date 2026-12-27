@@ -396,7 +396,7 @@ pub(super) fn try_recv_typed_method(
                             if super::super::super::ty::rust_ty(t)
                                 == "serde_json::Value" =>
                         {
-                            format!("serde_json::Value::from({raw})")
+                            super::super::util::boxed(&raw)
                         }
                         _ => raw,
                     }
@@ -803,7 +803,7 @@ pub(super) fn try_recv_typed_method(
 
 /// Session / Flash `#[]` and `#get` rust-emit as `Option<T>` via the
 /// hand-written `.get` shim. IR still types those reads as Untyped.
-fn rust_emits_session_or_flash_get(recv: &Expr) -> bool {
+pub(in crate::emit::rust) fn rust_emits_session_or_flash_get(recv: &Expr) -> bool {
     let ExprNode::Send {
         method,
         recv: Some(inner),
