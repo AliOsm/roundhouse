@@ -1025,6 +1025,8 @@ module ActionView
           return resolved
         end
       end
+      # Not `to_s`: a Hash held in a variable would answer its own text as the link.
+      raise NotImplementedError, "url_for with a Hash the compiler did not see is not carried" if target.is_a?(Hash)
       target.to_s
     end
 
@@ -1580,207 +1582,114 @@ end
 
 module ActionView
   module ViewHelpers
-    class AtomAuthorBuilder
-      def initialize(buf, indent)
-        @buf = buf
-        @indent = indent
+    # `BasicObject`, or `xml.id` and `xml.display` would answer as an Object's own.
+    class AtomXml < BasicObject
+      def initialize(buffer)
+        @buffer = buffer
+        @level = 0
       end
 
-      def name(text)
-        @buf << "#{@indent}<name>#{ActionView::ViewHelpers.builder_text(text.to_s)}</name>\n"
+      def instruct!(target = :xml, attrs = nil)
+        attrs ||= { version: "1.0", encoding: "UTF-8" } if target.to_s == "xml"
+        @buffer << "<?#{target}#{_attributes(attrs || {})}?>\n"
       end
 
-      def email(text)
-        @buf << "#{@indent}<email>#{ActionView::ViewHelpers.builder_text(text.to_s)}</email>\n"
-      end
-
-      def uri(text)
-        @buf << "#{@indent}<uri>#{ActionView::ViewHelpers.builder_text(text.to_s)}</uri>\n"
-      end
-
-      def method_missing(tag_name, text = nil, **attrs)
-        attr_str = AtomFeedBuilder.format_attrs(attrs)
-        if text.nil?
-          @buf << "#{@indent}<#{tag_name}#{attr_str}/>\n"
-        else
-          @buf << "#{@indent}<#{tag_name}#{attr_str}>#{ActionView::ViewHelpers.builder_text(text.to_s)}</#{tag_name}>\n"
-        end
-      end
-
-      def respond_to_missing?(_name, _include_private = false)
-        true
-      end
-    end
-
-    class AtomEntryBuilder
-      def initialize(buf)
-        @buf = buf
-      end
-
-      def title(text, **attrs)
-        @buf << "    <title#{AtomFeedBuilder.format_attrs(attrs)}>#{ActionView::ViewHelpers.builder_text(text.to_s)}</title>\n"
-      end
-
-      def content(text, **attrs)
-        @buf << "    <content#{AtomFeedBuilder.format_attrs(attrs)}>#{ActionView::ViewHelpers.builder_text(text.to_s)}</content>\n"
-      end
-
-      def summary(text, **attrs)
-        @buf << "    <summary#{AtomFeedBuilder.format_attrs(attrs)}>#{ActionView::ViewHelpers.builder_text(text.to_s)}</summary>\n"
-      end
-
-      def author
-        @buf << "    <author>\n"
-        yield AtomAuthorBuilder.new(@buf, "      ") if block_given?
-        @buf << "    </author>\n"
-      end
-
-      def link(**attrs)
-        @buf << "    <link#{AtomFeedBuilder.format_attrs(attrs)}/>\n"
-      end
-
-      def category(**attrs)
-        @buf << "    <category#{AtomFeedBuilder.format_attrs(attrs)}/>\n"
-      end
-
-      def method_missing(tag_name, text = nil, **attrs, &block)
-        attr_str = AtomFeedBuilder.format_attrs(attrs)
+      def tag!(name, *args, **attrs, &block)
+        text = nil
+        args.each { |arg| ::Hash === arg ? attrs = arg.merge(attrs) : text = "#{text}#{arg}" unless arg.nil? }
+        pad = "  " * @level
         if block
-          @buf << "    <#{tag_name}#{attr_str}>\n"
-          yield AtomAuthorBuilder.new(@buf, "      ")
-          @buf << "    </#{tag_name}>\n"
+          @buffer << "#{pad}<#{name}#{_attributes(attrs)}>\n"
+          @level += 1
+          begin
+            block.call(self)
+          ensure
+            @level -= 1
+          end
+          @buffer << "#{pad}</#{name}>\n"
         elsif text.nil?
-          @buf << "    <#{tag_name}#{attr_str}/>\n"
+          @buffer << "#{pad}<#{name}#{_attributes(attrs)}/>\n"
         else
-          @buf << "    <#{tag_name}#{attr_str}>#{ActionView::ViewHelpers.builder_text(text.to_s)}</#{tag_name}>\n"
+          @buffer << "#{pad}<#{name}#{_attributes(attrs)}>#{::ActionView::ViewHelpers.builder_text(text)}</#{name}>\n"
         end
       end
 
-      def respond_to_missing?(_name, _include_private = false)
-        true
+      def method_missing(name, *args, **attrs, &block)
+        tag!(name, *args, **attrs, &block)
+      end
+
+      def respond_to_missing?(_name, _include_private = false) = true
+
+      private
+
+      def _attributes(attrs)
+        attrs.map { |name, value| " #{name}=\"#{::ActionView::ViewHelpers.builder_attr(value.to_s)}\"" }.join
       end
     end
 
-    class AtomFeedBuilder
-      def self.format_attrs(attrs)
-        return "" if attrs.nil? || attrs.empty?
-        out = +""
-        attrs.each do |k, v|
-          next if v.nil?
-          out << " #{k}=\"#{ActionView::ViewHelpers.builder_attr(v.to_s)}\""
+    class AtomBuilder < BasicObject
+      XHTML_TAG_NAMES = %w[content rights title subtitle summary].freeze
+
+      def initialize(xml)
+        @xml = xml
+      end
+
+      def method_missing(name, *args, **attrs, &block)
+        if block && XHTML_TAG_NAMES.include?(name.to_s) && attrs[:type].to_s == "xhtml"
+          @xml.tag!(name, *args, **attrs) { @xml.div(xmlns: "http://www.w3.org/1999/xhtml") { |xhtml| block.call(xhtml) } }
+        else
+          @xml.tag!(name, *args, **attrs, &block)
         end
-        out
       end
 
-      def self.format_time(value)
-        return value.xmlschema if value.respond_to?(:xmlschema)
-        return value.iso8601 if value.respond_to?(:iso8601)
-        value.to_s
-      end
+      def respond_to_missing?(_name, _include_private = false) = true
+    end
 
-      UNSET_URL = Object.new.freeze
-
-      def initialize(buf, host: "roundhouse", schema_date: "2026")
-        @buf = buf
-        @host = host
+    class AtomFeedBuilder < AtomBuilder
+      def initialize(xml, request, schema_date)
+        super(xml)
+        @request = request
         @schema_date = schema_date
       end
 
-      def title(text, **attrs)
-        @buf << "  <title#{self.class.format_attrs(attrs)}>#{ActionView::ViewHelpers.builder_text(text.to_s)}</title>\n"
-      end
-
-      def subtitle(text, **attrs)
-        @buf << "  <subtitle#{self.class.format_attrs(attrs)}>#{ActionView::ViewHelpers.builder_text(text.to_s)}</subtitle>\n"
-      end
-
       def updated(time = nil)
-        t = time.nil? ? Time.now.utc : time
-        @buf << "  <updated>#{ActionView::ViewHelpers.builder_text(self.class.format_time(t))}</updated>\n"
+        @xml.updated((time || ::Time.now.utc).xmlschema)
       end
 
-      def author
-        @buf << "  <author>\n"
-        yield AtomAuthorBuilder.new(@buf, "    ") if block_given?
-        @buf << "  </author>\n"
-      end
-
-      def link(**attrs)
-        @buf << "  <link#{self.class.format_attrs(attrs)}/>\n"
-      end
-
-      def entry(record, id: nil, url: UNSET_URL, published: nil, updated: nil, **attrs)
-        entry_id = id || (record.respond_to?(:id) ? "tag:#{@host},#{@schema_date}:#{record.class}/#{record.id}" : "tag:#{@host},#{@schema_date}:entry")
-        pub_time = published.nil? && record.respond_to?(:created_at) ? record.created_at : published
-        upd_time = updated.nil? && record.respond_to?(:updated_at) ? record.updated_at : updated
-        resolved_url = if url.equal?(UNSET_URL)
-          u = ActionView::ViewHelpers.url_for(record).to_s
-          u.empty? ? nil : u
-        elsif url == false
-          nil
-        else
-          url
+      def entry(record, options = {})
+        @xml.entry do
+          @xml.id(options[:id] || "tag:#{@request.host},#{@schema_date}:#{record.class}/#{record.id}")
+          published = options[:published] || (record.respond_to?(:created_at) ? record.created_at : nil)
+          @xml.published(published.xmlschema) if published
+          updated = options[:updated] || (record.respond_to?(:updated_at) ? record.updated_at : nil)
+          @xml.updated(updated.xmlschema) if updated
+          url = options.fetch(:url) { "#{@request.protocol}#{@request.host_with_port}#{::ActionView::ViewHelpers.url_for(record)}" }
+          @xml.link(rel: "alternate", type: options.fetch(:type, "text/html"), href: url) if url
+          yield AtomBuilder.new(@xml)
         end
-        @buf << "  <entry#{self.class.format_attrs(attrs)}>\n"
-        @buf << "    <id>#{ActionView::ViewHelpers.builder_text(entry_id.to_s)}</id>\n"
-        @buf << "    <published>#{ActionView::ViewHelpers.builder_text(self.class.format_time(pub_time))}</published>\n" unless pub_time.nil?
-        @buf << "    <updated>#{ActionView::ViewHelpers.builder_text(self.class.format_time(upd_time))}</updated>\n" unless upd_time.nil?
-        @buf << "    <link rel=\"alternate\" type=\"text/html\" href=\"#{ActionView::ViewHelpers.builder_attr(resolved_url.to_s)}\"/>\n" unless resolved_url.nil?
-        yield AtomEntryBuilder.new(@buf) if block_given?
-        @buf << "  </entry>\n"
-      end
-
-      def method_missing(tag_name, text = nil, **attrs, &block)
-        attr_str = self.class.format_attrs(attrs)
-        if block
-          @buf << "  <#{tag_name}#{attr_str}>\n"
-          yield AtomAuthorBuilder.new(@buf, "    ")
-          @buf << "  </#{tag_name}>\n"
-        elsif text.nil?
-          @buf << "  <#{tag_name}#{attr_str}/>\n"
-        else
-          @buf << "  <#{tag_name}#{attr_str}>#{ActionView::ViewHelpers.builder_text(text.to_s)}</#{tag_name}>\n"
-        end
-      end
-
-      def respond_to_missing?(_name, _include_private = false)
-        true
       end
     end
 
     def self.atom_feed(options = {}, **kwargs)
-      opts = options.is_a?(Hash) ? options.merge(kwargs) : kwargs
-      language = opts.key?(:language) ? opts[:language] : "en-US"
-      buf = +"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
-      lang_attr = language ? " xml:lang=\"#{builder_attr(language.to_s)}\"" : ""
-      buf << "<feed#{lang_attr} xmlns=\"http://www.w3.org/2005/Atom\">\n"
-      req_host = nil
-      req_path = nil
-      if defined?(ActionController::Base) && ActionController::Base.respond_to?(:current_request) && (req = ActionController::Base.current_request)
-        req_host = req.respond_to?(:host) ? req.host.to_s : nil
-        req_path = req.respond_to?(:path) ? req.path.to_s : nil
+      options = options.merge(kwargs)
+      request = ActionController::Current.request || ActionDispatch::Request.new({})
+      schema_date = options[:schema_date] || "2005"
+      schema_date = schema_date.strftime("%Y-%m-%d") if schema_date.respond_to?(:strftime)
+      buffer = +""
+      xml = AtomXml.new(buffer)
+      xml.instruct!
+      (options[:instruct] || {}).each do |target, attrs|
+        (attrs.respond_to?(:keys) ? [attrs] : attrs).each { |group| xml.instruct!(target, group) }
       end
-      raw_schema_date = opts[:schema_date]
-      schema_date = if raw_schema_date.nil?
-        "2005"
-      elsif raw_schema_date.respond_to?(:strftime)
-        raw_schema_date.strftime("%Y-%m-%d")
-      else
-        raw_schema_date.to_s
+      feed_attributes = { "xml:lang" => options[:language] || "en-US", "xmlns" => "http://www.w3.org/2005/Atom" }
+      feed_attributes.merge!(options).select! { |name, _| name.start_with?("xml") }
+      xml.feed(feed_attributes) do
+        xml.id(options[:id] || "tag:#{request.host},#{schema_date}:#{request.fullpath.split(".")[0]}")
+        xml.link(rel: "alternate", type: "text/html", href: options[:root_url] || "#{request.protocol}#{request.host_with_port}")
+        xml.link(rel: "self", type: "application/atom+xml", href: options[:url] || request.url)
+        yield AtomFeedBuilder.new(xml, request, schema_date) if block_given?
       end
-      tag_host = (!req_host.nil? && !req_host.empty?) ? req_host : "roundhouse"
-      tag_path = (!req_path.nil? && !req_path.empty?) ? req_path : "/feed"
-      feed_id = opts[:id] || "tag:#{tag_host},#{schema_date}:#{tag_path}"
-      buf << "  <id>#{builder_text(feed_id.to_s)}</id>\n"
-      if opts[:root_url]
-        buf << "  <link rel=\"alternate\" type=\"text/html\" href=\"#{builder_attr(opts[:root_url].to_s)}\"/>\n"
-      end
-      if opts[:url]
-        buf << "  <link rel=\"self\" type=\"application/atom+xml\" href=\"#{builder_attr(opts[:url].to_s)}\"/>\n"
-      end
-      yield AtomFeedBuilder.new(buf, host: tag_host, schema_date: schema_date) if block_given?
-      buf << "</feed>\n"
-      buf.html_safe
+      buffer.html_safe
     end
   end
 end

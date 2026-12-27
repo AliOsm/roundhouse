@@ -139,6 +139,7 @@ end
   @articles.each do |article|
     feed.entry(article) do |entry|
       entry.title article.title
+      entry.content(type: "xhtml") { |xhtml| xhtml.p "in a div" }
     end
   end
 end
@@ -155,6 +156,14 @@ class LinaAtomFeedTest < ActionDispatch::IntegrationTest
     assert_response :success
     assert_includes response.body, "<title>Blog Feed</title>"
     assert_includes response.body, "<title>Atom Entry</title>"
+    # Each feed names itself: Rails 8.1.4.1's answers for this request
+    assert_includes response.body, "  <id>tag:www.example.com,2005:/feed</id>\n"
+    assert_includes response.body, "  <link rel=\"alternate\" type=\"text/html\" href=\"http://www.example.com\"/>\n"
+    assert_includes response.body, "  <link rel=\"self\" type=\"application/atom+xml\" href=\"http://www.example.com/feed.atom\"/>\n"
+    entry = Article.order(:id).last
+    assert_includes response.body, "    <id>tag:www.example.com,2005:Article/#{entry.id}</id>\n"
+    assert_includes response.body, "    <link rel=\"alternate\" type=\"text/html\" href=\"http://www.example.com/articles/#{entry.id}\"/>\n"
+    assert_includes response.body, "      <div xmlns=\"http://www.w3.org/1999/xhtml\">\n        <p>in a div</p>\n      </div>\n"
   end
 end
 "#,
