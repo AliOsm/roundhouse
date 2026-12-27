@@ -78,3 +78,22 @@ fn a_packet_the_framework_answers_stays_refused() {
         assert!(errors.iter().any(|e| e.contains("full argument forwarding")), "{source}\n{errors:?}");
     }
 }
+
+/// The packets the Spinel lane runs, on Ruby.
+#[test]
+fn the_packets_spinel_binds_answer_the_same_on_ruby() {
+    super::argument_packets_spinel::app().run_ruby(super::argument_packets_spinel::SCRIPT).assert_passes();
+}
+
+/// `Array.new(...)`: Spinel refuses the call where its counts differ, and `Enumerator.new(...)` runs there without its block.
+#[test]
+fn a_packet_to_a_class_of_rubys_own_is_refused_on_spinel_alone() {
+    use roundhouse::project::BuildTarget;
+    for call in ["Array.new(...)", "Enumerator.new(...)", "\"abc\".sub(...)"] {
+        let app = || emit_and_run::real_blog().write("app/models/packet.rb", &format!("class Packet\n  def made(...) = {call}\nend\n"));
+        let (_, errors) = app().emit(BuildTarget::Spinel);
+        assert!(errors.iter().any(|e| e.contains("full argument forwarding")), "{call}: {errors:?}");
+        let (_, errors) = app().emit(BuildTarget::Ruby);
+        assert!(errors.is_empty(), "{call}: {errors:?}");
+    }
+}

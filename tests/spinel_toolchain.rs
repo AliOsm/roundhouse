@@ -783,6 +783,10 @@ mod stdlib_scan_zlib;
 mod stdlib_rexml_include_contract;
 #[path = "spinel_toolchain/stdlib_rexml_include.rs"]
 mod stdlib_rexml_include;
+#[path = "support/argument_packets_spinel.rs"]
+mod argument_packets_spinel;
+#[path = "spinel_toolchain/argument_packets.rs"]
+mod argument_packets;
 #[path = "support/untyped_argument_app.rs"]
 mod untyped_argument_app;
 #[path = "spinel_toolchain/untyped_argument.rs"]

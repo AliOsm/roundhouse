@@ -56,7 +56,7 @@ pub(crate) fn copy_into_models(app: &mut App, target: &str) -> Vec<Diagnostic> {
         });
     });
     for class in app.library_classes.iter().filter(|c| c.is_module && taken.contains(&c.name)) {
-        for (at, id) in class.includes.iter().enumerate().filter(|(_, id)| taken.contains(id) && !modules.contains_key(id)) {
+        for (at, id) in class.includes.iter().enumerate().filter(|(_, id)| !modules.contains_key(id)) {
             let span = class.include_spans.get(at).copied().unwrap_or_default();
             refuse(span, "module include", format!("`{}` includes `{}`, which is not a module of the app: a model that includes `{0}` takes none of its methods", class.name.0, id.0));
         }

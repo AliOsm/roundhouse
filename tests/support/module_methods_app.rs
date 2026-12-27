@@ -108,8 +108,6 @@ end
 "##;
 
 const TAGGED: &str = r##"module Tagged
-  include Enumerable
-
   def tag_text
     "#{commenter.to_s}!#{body.to_s.empty? ? "e" : "b"}"
   end

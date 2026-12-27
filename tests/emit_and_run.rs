@@ -487,6 +487,8 @@ mod superclass_respond_to;
 mod route_files_as_drawn_app;
 #[path = "emit_and_run/route_files_as_drawn.rs"]
 mod route_files_as_drawn;
+#[path = "support/argument_packets_spinel.rs"]
+mod argument_packets_spinel;
 #[path = "support/untyped_argument_app.rs"]
 mod untyped_argument_app;
 #[path = "emit_and_run/untyped_argument.rs"]

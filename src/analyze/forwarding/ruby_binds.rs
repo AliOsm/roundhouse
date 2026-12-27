@@ -39,7 +39,10 @@ pub(super) fn ruby_binds(
     if on_self && context.is_some_and(|(owner, method)| association_method(app, owner, method)) {
         return false;
     }
+    let spinel = app.native_library_keywords && !app.native_data_super_keywords;
     match &*call.node {
+        // Not on Spinel, whose own `Array.new` or `sub` takes no packet: it refuses the call, or runs it without the block.
+        ExprNode::Send { recv: Some(recv), .. } if spinel && is_builtin(contracts, recv) => false,
         ExprNode::Send { recv, method, args, .. } => {
             if !contracts.selector_safe_for_native_keywords(method) || rewritten_by_argument(recv.as_ref(), method) {
                 return false;
@@ -60,7 +63,7 @@ pub(super) fn ruby_binds(
         }
         ExprNode::Super { .. } => {
             // Not on Spinel: an ancestor outside the program (`StandardError`) refuses `super(**{})` there.
-            if app.native_library_keywords && !app.native_data_super_keywords {
+            if spinel {
                 return false;
             }
             context.is_some_and(|(owner, enclosing)| {
@@ -171,6 +174,16 @@ fn sent_to_type(contracts: &SourceContractIndex<'_>, context: Option<(&ClassId, 
         Ty::Fn(_) => matches!(selector.as_str(), "call" | "()" | "yield" | "===" | "[]") || instance_methods::object_answers(selector.as_str()),
         _ => false,
     }
+}
+
+/// A class of Ruby's own the program does not reopen, or a value of one.
+fn is_builtin(contracts: &SourceContractIndex<'_>, recv: &Expr) -> bool {
+    if matches!(&*recv.node, ExprNode::Const { .. }) {
+        return constant_spelling(recv).is_some_and(|spelled| is_ruby_constant(&spelled) && contracts.declared_as(&spelled).next().is_none());
+    }
+    recv.ty.as_ref().is_some_and(|ty| {
+        matches!(ty.peel_nilable(), Ty::Str | Ty::Sym | Ty::Int | Ty::Float | Ty::Array { .. } | Ty::Tuple { .. } | Ty::Hash { .. })
+    })
 }
 
 fn is_ruby_constant(name: &str) -> bool {

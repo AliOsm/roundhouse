@@ -249,6 +249,7 @@ fn tiny_blog_round_trips() {
         paperclip_bucket: false,
         paperclip_sources: Vec::new(),
         generated_route_helpers: Vec::new(),
+        generated_route_helper_calls: Vec::new(),
         importmap: None,
         engine_importmaps: Vec::new(),
         inertia: None,
