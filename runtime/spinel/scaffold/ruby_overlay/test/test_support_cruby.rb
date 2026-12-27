@@ -1684,12 +1684,12 @@ unless _rh_factory_paths.empty?
       return false if str == "active_support" || str.start_with?("active_support/")
       _rh_orig_req.bind_call(self, path)
     end
-    Kernel.send(:private, :require)
+    Kernel.send(:module_function, :require)
     begin
       require "factory_bot"
     ensure
       Kernel.define_method(:require, _rh_orig_req)
-      Kernel.send(:private, :require)
+      Kernel.send(:module_function, :require)
     end
     FactoryBot.definition_file_paths = _rh_factory_paths
     FactoryBot.find_definitions

@@ -310,12 +310,20 @@ class Module
     def thread_mattr_reader(*syms, instance_reader: true, instance_accessor: true, default: nil)
       expose_instance = instance_reader && instance_accessor
       owner = self
+      is_cls = owner.is_a?(Class)
       syms.each do |sym|
-        key = :"__rh_thread_mattr_#{owner.object_id}_#{sym}"
         define_singleton_method(sym) do
+          holder = is_cls ? self : owner
+          key = :"__rh_thread_mattr_#{holder.object_id}_#{sym}"
           Thread.current.key?(key) ? Thread.current[key] : default
         end
-        define_method(sym) { owner.public_send(sym) } if expose_instance
+        if expose_instance
+          if is_cls
+            define_method(sym) { self.class.public_send(sym) }
+          else
+            define_method(sym) { owner.public_send(sym) }
+          end
+        end
       end
     end
   end
@@ -324,10 +332,20 @@ class Module
     def thread_mattr_writer(*syms, instance_writer: true, instance_accessor: true)
       expose_instance = instance_writer && instance_accessor
       owner = self
+      is_cls = owner.is_a?(Class)
       syms.each do |sym|
-        key = :"__rh_thread_mattr_#{owner.object_id}_#{sym}"
-        define_singleton_method(:"#{sym}=") { |v| Thread.current[key] = v }
-        define_method(:"#{sym}=") { |v| owner.public_send(:"#{sym}=", v) } if expose_instance
+        define_singleton_method(:"#{sym}=") do |v|
+          holder = is_cls ? self : owner
+          key = :"__rh_thread_mattr_#{holder.object_id}_#{sym}"
+          Thread.current[key] = v
+        end
+        if expose_instance
+          if is_cls
+            define_method(:"#{sym}=") { |v| self.class.public_send(:"#{sym}=", v) }
+          else
+            define_method(:"#{sym}=") { |v| owner.public_send(:"#{sym}=", v) }
+          end
+        end
       end
     end
   end
@@ -407,22 +425,26 @@ module ActiveSupport
       return unless block
 
       key = name.to_sym
+      entry = [block, options]
+      ((@__rh_load_hooks ||= Hash.new { |h, k| h[k] = [] })[key]) << entry
       loaded = (@__rh_loaded_hooks ||= {})[key]
-      if loaded
-        loaded.each { |base| _rh_run_load_hook(block, base, options) }
-      else
-        ((@__rh_load_hooks ||= Hash.new { |h, k| h[k] = [] })[key]) << [block, options]
-      end
+      loaded&.each { |base| _rh_run_load_hook(block, base, options) }
     end
 
     def self.run_load_hooks(name, base = Object)
       key = name.to_sym
-      ((@__rh_loaded_hooks ||= {})[key] ||= []) << base
+      bases = ((@__rh_loaded_hooks ||= {})[key] ||= [])
+      bases << base unless bases.any? { |b| b.equal?(base) }
       hooks = (@__rh_load_hooks ||= {})[key]
       hooks&.each { |block, options| _rh_run_load_hook(block, base, options) }
     end
 
     def self._rh_run_load_hook(block, base, options)
+      if options[:run_once]
+        ran = (@__rh_load_hooks_ran ||= {})
+        return if ran[[block.object_id, base.object_id]]
+        ran[[block.object_id, base.object_id]] = true
+      end
       if options[:yield]
         block.call(base)
       else

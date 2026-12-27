@@ -1059,8 +1059,14 @@ end
 if defined?(Rails::FrameworkConfig)
   module Rails
     class FrameworkConfig
+      IMPLICIT_CONVERSIONS = %w[
+        to_ary to_a to_hash to_h to_str to_s to_int to_i to_proc to_io
+        to_regexp marshal_dump marshal_load _dump _load
+      ].freeze
+
       def method_missing(name, *args, &block)
         str = name.to_s
+        return super if IMPLICIT_CONVERSIONS.include?(str)
         @__rh_engine_configs ||= {}
         if str.end_with?("=") && args.length == 1 && !block
           @__rh_engine_configs[str.chop] = args[0]
@@ -1073,37 +1079,8 @@ if defined?(Rails::FrameworkConfig)
 
       def respond_to_missing?(name, include_private = false)
         str = name.to_s
-        !str.end_with?("?", "!") || super
+        (!str.end_with?("?", "!") && !IMPLICIT_CONVERSIONS.include?(str)) || super
       end
-    end
-  end
-end
-
-module Rails
-  class Autoloader
-    def ignore(*); nil; end
-    def collapse(*); nil; end
-    def eager_load; nil; end
-    def on_load(*, &); nil; end
-  end unless const_defined?(:Autoloader, false)
-
-  class Autoloaders
-    def zeitwerk_enabled?
-      false
-    end
-
-    def main
-      @main ||= Rails::Autoloader.new
-    end
-
-    def once
-      @once ||= Rails::Autoloader.new
-    end
-  end unless const_defined?(:Autoloaders, false)
-
-  unless respond_to?(:autoloaders)
-    def self.autoloaders
-      @__rh_autoloaders ||= Rails::Autoloaders.new
     end
   end
 end

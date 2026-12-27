@@ -630,7 +630,11 @@ module ActionMailer
       def perform(mailer, mail_method, delivery_method, args: [], kwargs: nil, params: nil)
         klass = Object.const_get(mailer.to_s)
         target = params ? klass.with(params) : klass
-        message = kwargs ? target.public_send(mail_method, *args, **kwargs) : target.public_send(mail_method, *args)
+        message = if kwargs && !kwargs.empty?
+          target.public_send(mail_method, *args, **kwargs.transform_keys(&:to_sym))
+        else
+          target.public_send(mail_method, *args)
+        end
         message.public_send(delivery_method)
       end
     end
