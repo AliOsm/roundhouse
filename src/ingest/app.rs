@@ -1088,6 +1088,7 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
             lock.source.extend(auto_sourced.iter().cloned());
             // A Rails engine the app depends on (a gem that depends on railties, rails-settings-cached): requiring it
             // loads Rails, which no emitted tree carries, so it reads as a `rails_dependent` fact would say.
+            let gem_roots = crate::i18n::gems::gem_roots(vfs, dir);
             for gem in &lock.dependencies {
                 let sourced = lock.version_of(gem).is_some_and(|v| {
                     let dir = format!("{gem}-{v}");
@@ -1098,11 +1099,15 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
                     && !lock.source.contains(gem)
                     && !lock.is_in_repo(gem)
                     && !app.extensions.is_rails_dependent(gem)
-                    && lock.reaches(gem, "railties")
+                    && let Some(why) = if lock.reaches(gem, "railties") {
+                        Some("it depends on railties")
+                    } else {
+                        super::loads_active_support::loads_active_support(vfs, &gem_roots, &lock, gem).then_some("it requires Active Support")
+                    }
                 {
                     app.extensions.rails_dependent.push(crate::extensions::RailsDependentGem {
                         gem: gem.clone(),
-                        why: "it depends on railties".to_string(),
+                        why: why.to_string(),
                         inferred: true,
                     });
                 }

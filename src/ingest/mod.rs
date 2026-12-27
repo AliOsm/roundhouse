@@ -190,6 +190,7 @@ mod external_include;
 mod included_hook_includes;
 mod hook_class_attribute;
 mod load_hooks;
+pub(crate) mod loads_active_support;
 pub(crate) mod inherited_accessors;
 pub(crate) mod concern_order;
 pub(crate) mod module_methods;
