@@ -7640,7 +7640,7 @@ impl Analyzer {
         for site in cache.iter().chain(&unowned).flat_map(|o| &o.sites) {
             if site.0 == unknown { unknown_sites.push(site) } else { direct.push(site) }
         }
-        let guessed = guessed_receiver_sites(&unknown_sites, app);
+        let guesses = GuessedSites::of(&unknown_sites, app);
         let mut open = OpenSlots::default();
         let mut observations = self.param_observations(&direct, params_by_method, defined, &mut open);
         // Not a row of its own: the site may be another class's method of the name, so it only widens a parameter some typed site reaches.
@@ -7650,7 +7650,7 @@ impl Analyzer {
             rest.filter(|r| i >= *r).unwrap_or(i)
         };
         let mut guessed_open = OpenSlots::default();
-        let guessed = self.call_observations(&guessed, params_by_method, defined, &mut guessed_open);
+        let guessed = self.call_observations(&guesses.calls(), params_by_method, defined, &mut guessed_open);
         let extra: Vec<(ParamKey, Vec<Ty>)> = {
             let typed: BTreeSet<(&ParamKey, usize)> = observations
                 .iter()
@@ -7661,6 +7661,7 @@ impl Analyzer {
             let reached = |(key, i): &(ParamKey, usize)| typed.contains(&(key, slot(key, *i)));
             open.slots.extend(guessed_open.slots.into_iter().filter(|at| reached(at)));
             open.forwards.extend(guessed_open.forwards.into_iter().filter(|(_, to)| reached(to)));
+            open.forwards.extend(guesses.forwards);
             open.sidecar.slots.extend(guessed_open.sidecar.slots.into_iter().filter(|at| reached(at)));
             open.sidecar.elements.extend(guessed_open.sidecar.elements.into_iter().filter(|at| reached(at)));
             // A guessed observation that repeats one already kept is
@@ -7717,6 +7718,7 @@ impl Analyzer {
             }
             self.fold_concern_param_sites(app);
         }
+        self.open_param_slots.retain(|(key, _)| !is_junction(key));
     }
 
     /// Replay production+view param observations, then overlay typed
@@ -10764,35 +10766,79 @@ fn unknown_receiver() -> ClassId {
 /// are joined, and a join is idempotent, so a repeat adds nothing; the
 /// first of each is kept, in site order, so the rows come out in the
 /// same order too.
-fn guessed_receiver_sites<'a>(unknown: &[&'a SendSite], app: &'a App) -> Vec<(&'a ClassId, &'a SendSite)> {
-    if unknown.is_empty() || !app.pins_unresolved_params {
-        return Vec::new();
-    }
-    let mut defining: HashMap<&Symbol, Vec<&ClassId>> = HashMap::default();
-    for lc in &app.library_classes {
-        // Not a private method: a call with a receiver never reaches one (MissionControl's private `offset(executions_or_jobs)` took the Integer of `executions_or_jobs.offset(offset_value)`).
-        for m in lc.methods.iter().filter(|m| m.receiver == MethodReceiver::Instance && m.visibility != crate::dialect::MethodVisibility::Private) {
-            defining.entry(&m.name).or_default().push(&lc.name);
+struct GuessedSites<'a> {
+    distinct: Vec<(Vec<&'a ClassId>, std::borrow::Cow<'a, SendSite>)>,
+    /// Not an edge from each caller's parameter to each class's: calls handing on a parameter of their own differ in
+    /// nothing else, and the two lists multiply. Both meet at a junction.
+    forwards: Vec<((ParamKey, usize), (ParamKey, usize))>,
+}
+
+const JUNCTION: &str = "<call>";
+
+fn is_junction(key: &ParamKey) -> bool {
+    key.0.0.as_str() == JUNCTION
+}
+
+impl<'a> GuessedSites<'a> {
+    fn of(unknown: &[&'a SendSite], app: &'a App) -> Self {
+        let mut out = Self { distinct: Vec::new(), forwards: Vec::new() };
+        if unknown.is_empty() || !app.pins_unresolved_params {
+            return out;
         }
-    }
-    let mut seen: HashMap<(&Symbol, SiteRecv, u64), Vec<&SendSite>> = HashMap::default();
-    let mut kept: Vec<(&Vec<&ClassId>, &SendSite)> = Vec::new();
-    for &site in unknown {
-        let Some(classes) = defining.get(&site.1) else { continue };
-        let bucket = seen.entry((&site.1, site.4, site_shape_hash(site))).or_default();
-        if bucket.iter().any(|kept| kept.2 == site.2 && kept.3 == site.3) {
-            continue;
+        let mut defining: HashMap<&Symbol, Vec<&ClassId>> = HashMap::default();
+        for lc in &app.library_classes {
+            // Not a private method: a call with a receiver never reaches one (MissionControl's private `offset(executions_or_jobs)` took the Integer of `executions_or_jobs.offset(offset_value)`).
+            for m in lc.methods.iter().filter(|m| m.receiver == MethodReceiver::Instance && m.visibility != crate::dialect::MethodVisibility::Private) {
+                defining.entry(&m.name).or_default().push(&lc.name);
+            }
         }
-        bucket.push(site);
-        kept.push((classes, site));
+        let mut seen: HashMap<(&Symbol, SiteRecv, u64), Vec<usize>> = HashMap::default();
+        let mut kept: Vec<(&Vec<&ClassId>, Vec<&SendSite>)> = Vec::new();
+        for &site in unknown {
+            let Some(classes) = defining.get(&site.1) else { continue };
+            let bucket = seen.entry((&site.1, site.4, site_shape_hash(site))).or_default();
+            if let Some(&i) = bucket.iter().find(|&&i| kept[i].1[0].2 == site.2 && kept[i].1[0].3.passes_as(&site.3)) {
+                if !site.3.forwarded.is_empty() {
+                    kept[i].1.push(site);
+                }
+                continue;
+            }
+            bucket.push(kept.len());
+            kept.push((classes, vec![site]));
+        }
+        let mut junctions = 0;
+        for (classes, sites) in kept {
+            let mut site = std::borrow::Cow::Borrowed(sites[0]);
+            if sites.iter().any(|s| s.3.forwarded != sites[0].3.forwarded) {
+                let mut met: Vec<(usize, (ParamKey, usize))> = Vec::new();
+                for (at, from) in sites.iter().flat_map(|s| &s.3.forwarded) {
+                    let junction = match met.iter().find(|(i, _)| i == at) {
+                        Some((_, junction)) => junction.clone(),
+                        None => {
+                            junctions += 1;
+                            let key = (ClassId(Symbol::from(JUNCTION)), site.1.clone(), MethodReceiver::Instance);
+                            met.push((*at, (key.clone(), junctions)));
+                            (key, junctions)
+                        }
+                    };
+                    out.forwards.push((from.clone(), junction));
+                }
+                site.to_mut().3.forwarded = met;
+            }
+            out.distinct.push((classes.clone(), site));
+        }
+        out
     }
-    // The site itself, read as a call of each class: a copy of its
-    // arguments per class was most of a round's time on a large app.
-    let mut guessed = Vec::with_capacity(kept.iter().map(|(classes, _)| classes.len()).sum());
-    for (classes, site) in kept {
-        guessed.extend(classes.iter().map(|&class| (class, site)));
+
+    /// The site itself, read as a call of each class: a copy of its
+    /// arguments per class was most of a round's time on a large app.
+    fn calls(&self) -> Vec<(&ClassId, &SendSite)> {
+        let mut calls = Vec::with_capacity(self.distinct.iter().map(|(classes, _)| classes.len()).sum());
+        for (classes, site) in &self.distinct {
+            calls.extend(classes.iter().map(|&class| (class, &**site)));
+        }
+        calls
     }
-    guessed
 }
 
 /// A hash of a site's argument and keyword types for bucketing repeats;
@@ -12458,6 +12504,18 @@ struct SiteKeywords {
     /// Not open slots themselves: a caller's own untyped parameter opens the slot it is handed to only once it is open.
     forwarded: Vec<(usize, (ParamKey, usize))>,
     loose: LooseArgs,
+}
+
+impl SiteKeywords {
+    /// Not `==`: which of the caller's parameters an argument is says nothing of what the callee takes.
+    fn passes_as(&self, other: &Self) -> bool {
+        let of = |k: &Self| (k.group, k.anonymous_forward);
+        of(self) == of(other)
+            && self.keys == other.keys
+            && self.splat == other.splat
+            && self.loose.untyped == other.loose.untyped
+            && self.loose.elements == other.loose.elements
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
