@@ -16,12 +16,14 @@ struct Decl {
     name: Symbol,
     reader: bool,
     writer: bool,
+    instance_reader: bool,
+    instance_writer: bool,
 }
 
 pub fn lower_thread_mattr(app: &mut crate::App) {
     let mut states: Vec<LibraryClass> = Vec::new();
     for lc in app.library_classes.iter_mut() {
-        let decls = take_decls(lc);
+        let decls = take_decls(&mut lc.unknown_calls);
         if decls.is_empty() {
             continue;
         }
@@ -44,33 +46,107 @@ pub fn lower_thread_mattr(app: &mut crate::App) {
             Err(err) => super::survey::record(&err),
         }
     }
+    for model in app.models.iter_mut() {
+        let mut decls = Vec::new();
+        model.body.retain(|item| {
+            let crate::dialect::ModelBodyItem::Unknown { expr, .. } = item else { return true };
+            if let Some(found) = parse_decl_call(expr) {
+                decls.extend(found);
+                false
+            } else {
+                true
+            }
+        });
+        if decls.is_empty() {
+            continue;
+        }
+        let owner = model.name.0.as_str().to_string();
+        let state = format!("{}ThreadState", owner.replace("::", ""));
+        let (state_src, owner_src) = synthesized_source(&owner, &state, &decls);
+        match crate::ingest::ingest_library_classes(state_src.as_bytes(), "<thread_mattr>") {
+            Ok(classes) => states.extend(classes),
+            Err(err) => {
+                super::survey::record(&err);
+                continue;
+            }
+        }
+        match crate::ingest::ingest_library_classes(owner_src.as_bytes(), "<thread_mattr>") {
+            Ok(classes) => {
+                for c in classes {
+                    for method in c.methods {
+                        model.body.push(crate::dialect::ModelBodyItem::Method {
+                            method,
+                            leading_comments: Vec::new(),
+                            leading_blank_line: false,
+                        });
+                    }
+                }
+            }
+            Err(err) => super::survey::record(&err),
+        }
+    }
     app.library_classes.extend(states);
 }
 
-// Not taken when any option is passed: `default:` and `instance_accessor:` change what a read answers.
-fn take_decls(lc: &mut LibraryClass) -> Vec<Decl> {
-    let mut out = Vec::new();
-    lc.unknown_calls.retain(|call| {
-        let ExprNode::Send { recv: None, method, args, .. } = &*call.node else { return true };
-        let kw = method.as_str();
-        if !DECLS.contains(&kw) {
-            return true;
-        }
-        let mut names = Vec::new();
-        for a in args {
-            match &*a.node {
-                ExprNode::Lit { value: Literal::Sym { value } } => names.push(value.clone()),
-                _ => return true,
+fn parse_decl_call(call: &crate::expr::Expr) -> Option<Vec<Decl>> {
+    let ExprNode::Send { recv: None, method, args, block: None, .. } = &*call.node else { return None };
+    let kw = method.as_str();
+    if !DECLS.contains(&kw) {
+        return None;
+    }
+    let mut names = Vec::new();
+    let mut instance_reader = true;
+    let mut instance_writer = true;
+    for (idx, a) in args.iter().enumerate() {
+        match &*a.node {
+            ExprNode::Lit { value: Literal::Sym { value } } => names.push(value.clone()),
+            ExprNode::Hash { entries, .. } if idx + 1 == args.len() => {
+                for (k, v) in entries {
+                    let ExprNode::Lit { value: Literal::Sym { value: key } } = &*k.node else { return None };
+                    let ExprNode::Lit { value: Literal::Bool { value: flag } } = &*v.node else { return None };
+                    match key.as_str() {
+                        "instance_accessor" => {
+                            instance_reader = *flag;
+                            instance_writer = *flag;
+                        }
+                        "instance_reader" => instance_reader = *flag,
+                        "instance_writer" => instance_writer = *flag,
+                        // `default:` and any other option stay unexpanded for now.
+                        _ => return None,
+                    }
+                }
             }
+            _ => return None,
         }
-        for name in names {
-            out.push(Decl {
+    }
+    if names.is_empty() {
+        return None;
+    }
+    let reader = !kw.ends_with("_writer");
+    let writer = !kw.ends_with("_reader");
+    Some(
+        names
+            .into_iter()
+            .map(|name| Decl {
                 name,
-                reader: !kw.ends_with("_writer"),
-                writer: !kw.ends_with("_reader"),
-            });
+                reader,
+                writer,
+                instance_reader: reader && instance_reader,
+                instance_writer: writer && instance_writer,
+            })
+            .collect(),
+    )
+}
+
+fn take_decls(unknown_calls: &mut Vec<crate::expr::Expr>) -> Vec<Decl> {
+    let mut out = Vec::new();
+    unknown_calls.retain(|call| {
+        if let Some(found) = parse_decl_call(call) {
+            out.extend(found);
+            false
+        } else {
+            true
         }
-        false
     });
     out
 }
@@ -96,6 +172,12 @@ fn synthesized_source(owner: &str, state: &str, decls: &[Decl]) -> (String, Stri
         }
         if d.writer {
             owner_src.push_str(&format!("  def self.{n}=(value)\n    __thread_state.{n} = value\n  end\n\n"));
+        }
+        if d.instance_reader {
+            owner_src.push_str(&format!("  def {n}\n    {owner}.{n}\n  end\n\n"));
+        }
+        if d.instance_writer {
+            owner_src.push_str(&format!("  def {n}=(value)\n    {owner}.{n} = value\n  end\n\n"));
         }
     }
     owner_src.push_str("end\n");

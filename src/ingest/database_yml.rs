@@ -247,50 +247,73 @@ pub(crate) fn database_configurations(text: &str, file: FileId) -> Configuration
     out
 }
 
-/// Pure path-expression whitelist for `<% require ... %>` arguments:
-/// admits literals, constants, and blockless calls (such as
-/// `Rails.root.join("lib/foo").to_s` or `File.expand_path("lib/foo", __dir__)`)
-/// while rejecting control flow, assignments, and compound expressions.
-fn is_simple_require_arg(node: &ruby_prism::Node<'_>) -> bool {
+/// Simple non-branching expression allowed inside a setup-only `<% ... %>`
+/// ERB tag in `config/database.yml` (`require(...)` arguments and local
+/// helper variable initializers such as `prefix = ENV["X"].presence || "d"`).
+/// Excludes control flow, blocks, and arbitrary definitions so the tag
+/// cannot change which YAML configurations exist.
+fn is_simple_erb_setup_expr(node: &ruby_prism::Node<'_>) -> bool {
     if node.as_string_node().is_some()
         || node.as_symbol_node().is_some()
         || node.as_integer_node().is_some()
+        || node.as_float_node().is_some()
+        || node.as_true_node().is_some()
+        || node.as_false_node().is_some()
+        || node.as_nil_node().is_some()
         || node.as_source_file_node().is_some()
         || node.as_source_line_node().is_some()
         || node.as_constant_read_node().is_some()
+        || node.as_local_variable_read_node().is_some()
     {
         return true;
     }
-    if let Some(cp) = node.as_constant_path_node() {
-        return cp.parent().is_none_or(|p| is_simple_require_arg(&p));
-    }
     if let Some(interp) = node.as_interpolated_string_node() {
         return interp.parts().iter().all(|part| {
-            if part.as_string_node().is_some() {
-                true
-            } else if let Some(emb) = part.as_embedded_statements_node() {
-                emb.statements().is_some_and(|stmts| {
-                    let body = stmts.body();
-                    body.len() == 1 && body.iter().all(|e| is_simple_require_arg(&e))
+            part.as_string_node().is_some()
+                || part.as_embedded_statements_node().is_some_and(|emb| {
+                    emb.statements().is_some_and(|stmts| {
+                        let body = stmts.body();
+                        body.len() == 1 && body.iter().all(|s| is_simple_erb_setup_expr(&s))
+                    })
                 })
-            } else {
-                false
-            }
         });
     }
+    if let Some(path) = node.as_constant_path_node() {
+        return path.parent().is_none_or(|p| is_simple_erb_setup_expr(&p));
+    }
+    if let Some(paren) = node.as_parentheses_node() {
+        return paren.body().is_some_and(|body| {
+            body.as_statements_node().is_some_and(|stmts| {
+                let body = stmts.body();
+                body.len() == 1 && body.iter().all(|s| is_simple_erb_setup_expr(&s))
+            })
+        });
+    }
+    if let Some(or) = node.as_or_node() {
+        return is_simple_erb_setup_expr(&or.left()) && is_simple_erb_setup_expr(&or.right());
+    }
+    if let Some(and) = node.as_and_node() {
+        return is_simple_erb_setup_expr(&and.left()) && is_simple_erb_setup_expr(&and.right());
+    }
     if let Some(call) = node.as_call_node() {
-        return call.block().is_none()
-            && call.receiver().is_none_or(|r| is_simple_require_arg(&r))
-            && call
-                .arguments()
-                .is_none_or(|args| args.arguments().iter().all(|a| is_simple_require_arg(&a)));
+        if call.block().is_some() {
+            return false;
+        }
+        if !call.receiver().is_none_or(|r| is_simple_erb_setup_expr(&r)) {
+            return false;
+        }
+        return call
+            .arguments()
+            .is_none_or(|args| args.arguments().iter().all(|a| is_simple_erb_setup_expr(&a)));
     }
     false
 }
 
-/// The first ERB control tag: `<%` not followed by `=` (output) or `#`
-/// (a comment). `<%%` is a literal `<%`.
-fn is_require_only_erb(code: &str) -> bool {
+/// A non-output `<% ... %>` ERB tag that cannot alter the YAML structure
+/// (only top-level `require` / `require_relative` calls or local helper
+/// variable assignments `var = <simple_expr>` whose values feed later
+/// `<%= ... %>` output tags).
+fn is_non_structural_erb(code: &str) -> bool {
     let trimmed = code.trim();
     if trimmed.is_empty() {
         return false;
@@ -307,15 +330,19 @@ fn is_require_only_erb(code: &str) -> bool {
         return false;
     }
     stmts.iter().all(|stmt| {
-        stmt.as_call_node().is_some_and(|call| {
-            call.receiver().is_none()
+        if let Some(call) = stmt.as_call_node() {
+            return call.receiver().is_none()
                 && matches!(call.name().as_slice(), b"require" | b"require_relative")
                 && call.block().is_none()
                 && call.arguments().is_some_and(|args| {
                     let list = args.arguments();
-                    !list.is_empty() && list.iter().all(|a| is_simple_require_arg(&a))
-                })
-        })
+                    !list.is_empty() && list.iter().all(|a| is_simple_erb_setup_expr(&a))
+                });
+        }
+        if let Some(assign) = stmt.as_local_variable_write_node() {
+            return is_simple_erb_setup_expr(&assign.value());
+        }
+        false
     })
 }
 
@@ -329,7 +356,7 @@ fn control_tag(text: &str) -> Option<usize> {
                     let raw = &text[i + 2..i + 2 + rel_end];
                     let body = raw.strip_prefix('-').unwrap_or(raw);
                     let body = body.strip_suffix('-').unwrap_or(body);
-                    if is_require_only_erb(body) {
+                    if is_non_structural_erb(body) {
                         from = i + 2 + rel_end + 2;
                         continue;
                     }
@@ -1317,6 +1344,30 @@ test:
 
         let arg_branch = "<% require(if ENV[\"PG\"]; \"pg\"; else \"sqlite3\"; end) %>\ntest:\n  adapter: postgresql\n";
         let read2 = database_configurations(arg_branch, FileId(1));
+        assert!(read2.databases.is_empty(), "{:?}", read2.databases);
+        assert_eq!(read2.refusals.len(), 1, "{:?}", read2.refusals);
+    }
+
+    #[test]
+    fn non_branching_local_variable_setup_erb_does_not_block_yaml_resolution() {
+        let yaml = r#"<%
+  prefix = ENV["DB_PREFIX"].presence || "app_production"
+  user = ENV["DB_USER"].presence || "app"
+%>
+production:
+  adapter: postgresql
+  database: <%= prefix %>
+  username: <%= user %>
+"#;
+        let read = database_configurations(yaml, FileId(1));
+        assert!(read.refusals.is_empty(), "{:?}", read.refusals);
+        assert_eq!(
+            shape(yaml),
+            vec![row("production", "primary", "postgresql", true, false, true)]
+        );
+
+        let branched = "<% prefix = ENV[\"A\"] ? \"a\" : \"b\" %>\nproduction:\n  adapter: postgresql\n";
+        let read2 = database_configurations(branched, FileId(1));
         assert!(read2.databases.is_empty(), "{:?}", read2.databases);
         assert_eq!(read2.refusals.len(), 1, "{:?}", read2.refusals);
     }

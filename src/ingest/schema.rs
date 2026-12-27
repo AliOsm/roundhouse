@@ -62,7 +62,7 @@ pub fn ingest_schema_with_generated_expression_dialect(
         match constant_id_str(&call.name()) {
             "create_table" => {
                 if let Some((name, table)) =
-                    table_from_create_table(call, file, &mut gaps, dialect)
+                    table_from_create_table(call, file, &mut gaps, dialect, &mut schema.postgres_default_expressions)
                 {
                     schema.tables.insert(name, table);
                 }
@@ -256,7 +256,7 @@ fn apply_migration_verb(
         "execute" => apply_execute(&args, file),
         "create_table" => {
             let mut gaps: Vec<IngestError> = Vec::new();
-            let built = table_from_create_table(call, file, &mut gaps, dialect);
+            let built = table_from_create_table(call, file, &mut gaps, dialect, &mut schema.postgres_default_expressions);
             if let Some(gap) = gaps.into_iter().next() {
                 return Err(gap);
             }
@@ -1137,7 +1137,13 @@ fn fold_column(
         generated_column_from_options(c, t, file, if ty == "virtual" { None } else { Some(ty) }, option_args)?
     } else {
         let mut opts = parse_column_opts(option_args.iter());
-        leave_out_column_default(&mut opts, dialect, file, t, &c);
+        if let Some(pg_sql) = leave_out_column_default(&mut opts, dialect, file, t, &c) {
+            schema
+                .postgres_default_expressions
+                .entry(Symbol::from(t))
+                .or_default()
+                .insert(Symbol::from(c.as_str()), pg_sql);
+        }
         let mut col = column_with_type(ty, c, &opts, t, file)?;
         // Every Rails adapter's `change_column` keeps the column's
         // nullability and default unless the call gives them (MySQL
@@ -2259,7 +2265,15 @@ fn leave_out_default(gap: &SqlDefaultGap, dialect: GeneratedExpressionDialect, f
 }
 
 /// [`leave_out_default`] for a parsed column's options.
-fn leave_out_column_default(opts: &mut ColumnOpts, dialect: GeneratedExpressionDialect, file: &str, table: &str, column: &str) {
+/// Returns the left-out database-specific SQL default (when `dialect == OtherDatabase`)
+/// so PostgreSQL DDL can still emit it while SQLite DDL leaves `col.default_expression` empty.
+fn leave_out_column_default(
+    opts: &mut ColumnOpts,
+    dialect: GeneratedExpressionDialect,
+    file: &str,
+    table: &str,
+    column: &str,
+) -> Option<String> {
     // `now()` is MySQL's and PostgreSQL's clock, the one CURRENT_TIMESTAMP is. SQLite has no such function: Rails'
     // table takes the text there and an insert relying on it fails, so a SQLite app's DDL keeps it as written. An app
     // whose database is not known keeps the refusal.
@@ -2273,14 +2287,17 @@ fn leave_out_column_default(opts: &mut ColumnOpts, dialect: GeneratedExpressionD
         };
         if let Some(sql) = carried {
             opts.default_expression = Some((*span, Ok(sql.to_string())));
-            return;
+            return None;
         }
     }
     if let Some((span, Err(gap))) = &opts.default_expression {
         if leave_out_default(gap, dialect, file, *span, table, column) {
+            let saved = gap.sql.clone();
             opts.default_expression = None;
+            return saved;
         }
     }
+    None
 }
 
 fn warn_left_out(file: &str, (start, end): (usize, usize), construct: &str, message: String) {
@@ -2297,6 +2314,7 @@ fn table_from_create_table(
     file: &str,
     gaps: &mut Vec<IngestError>,
     dialect: GeneratedExpressionDialect,
+    postgres_default_expressions: &mut std::collections::BTreeMap<Symbol, std::collections::BTreeMap<Symbol, String>>,
 ) -> Option<(Symbol, Table)> {
     let args = call.arguments()?;
     let first = args.arguments().iter().next();
@@ -2506,7 +2524,7 @@ fn table_from_create_table(
                                 continue;
                             }
                             let names: Vec<String> = rargs.iter().filter_map(name_value).collect();
-                            match column_from_call(&call, &table_name, file, dialect) {
+                            match column_from_call(&call, &table_name, file, dialect, postgres_default_expressions) {
                                 Ok(Some(col)) => {
                                     for name in &names {
                                         // Each name its own target, not the first name's.
@@ -2528,7 +2546,7 @@ fn table_from_create_table(
                                 Err(gap) => gaps.push(gap),
                             }
                         } else {
-                            match column_from_call(&call, &table_name, file, dialect) {
+                            match column_from_call(&call, &table_name, file, dialect, postgres_default_expressions) {
                                 Ok(Some(col)) => columns.push(col),
                                 Ok(None) => {}
                                 Err(gap) => gaps.push(gap),
@@ -3555,6 +3573,7 @@ fn column_from_call(
     table: &str,
     file: &str,
     dialect: GeneratedExpressionDialect,
+    postgres_default_expressions: &mut std::collections::BTreeMap<Symbol, std::collections::BTreeMap<Symbol, String>>,
 ) -> Result<Option<Column>, IngestError> {
     // Expected: t.string "title", null: false  (schema.rb)
     //       or: t.string :title               (migration)
@@ -3631,11 +3650,21 @@ fn column_from_call(
             });
         };
         let mut opts = parse_column_opts(args.iter().skip(2));
-        leave_out_column_default(&mut opts, dialect, file, table, &col_name);
+        if let Some(pg_sql) = leave_out_column_default(&mut opts, dialect, file, table, &col_name) {
+            postgres_default_expressions
+                .entry(Symbol::from(table))
+                .or_default()
+                .insert(Symbol::from(col_name.as_str()), pg_sql);
+        }
         return column_with_type(&type_name, col_name, &opts, table, file).map(Some);
     }
     let mut opts = parse_column_opts(args.iter().skip(1));
-    leave_out_column_default(&mut opts, dialect, file, table, &col_name);
+    if let Some(pg_sql) = leave_out_column_default(&mut opts, dialect, file, table, &col_name) {
+        postgres_default_expressions
+            .entry(Symbol::from(table))
+            .or_default()
+            .insert(Symbol::from(col_name.as_str()), pg_sql);
+    }
     column_with_type(&col_type_name, col_name, &opts, table, file).map(Some)
 }
 

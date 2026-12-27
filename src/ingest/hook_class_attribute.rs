@@ -188,8 +188,15 @@ fn expand_model_bodies(app: &mut App) {
                 continue;
             };
             let defs = methods(&model.name, None, &own, &added, &decl, decl.span);
-            added.extend(defs);
+            added.extend(defs.iter().cloned());
             declared.extend(decl.names.iter().map(|name| (model.name.clone(), name.clone())));
+            for method in defs {
+                body.push(ModelBodyItem::Method {
+                    method,
+                    leading_comments: Vec::new(),
+                    leading_blank_line: false,
+                });
+            }
             for (i, seed) in class_body_seeds(&decl).into_iter().enumerate() {
                 body.push(ModelBodyItem::Unknown {
                     expr: seed,
@@ -198,10 +205,6 @@ fn expand_model_bodies(app: &mut App) {
                 });
             }
         }
-        body.splice(
-            0..0,
-            added.into_iter().map(|method| ModelBodyItem::Method { method, leading_comments: Vec::new(), leading_blank_line: false }),
-        );
         model.body = body;
     }
     if declared.is_empty() {

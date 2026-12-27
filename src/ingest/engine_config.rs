@@ -1897,7 +1897,7 @@ fn extends_the_route_dsl(app: &App, statement: &Expr) -> bool {
     };
     // Not a body that also does anything else, which dropping the call would drop too. Its other statements may only run
     // more of the same over a registry (Doorkeeper's `registered_routes.each(&:install!)`, its extensions' routers).
-    fn only_mixes_in<'a>(app: &'a App, body: &'a Expr, mapper: &dyn Fn(&Expr) -> bool, seen: &mut Vec<*const Expr>) -> bool {
+    fn only_mixes_in<'a>(app: &'a App, owner: &str, body: &'a Expr, mapper: &dyn Fn(&Expr) -> bool, seen: &mut Vec<*const Expr>) -> bool {
         let statements: &[Expr] = match &*body.node {
             ExprNode::Seq { exprs } => exprs,
             _ => std::slice::from_ref(body),
@@ -1927,15 +1927,26 @@ fn extends_the_route_dsl(app: &App, statement: &Expr) -> bool {
                     }
                     let Some(name) = symbol_to_proc(block) else { return false };
                     // Each definition of the name is read, the outer one too; only one already being read counts as
-                    // proven, as a cycle.
-                    app.library_classes.iter().flat_map(|c| c.methods.iter()).filter(|m| m.name.as_str() == name).all(|m| {
-                        let at: *const Expr = &m.body;
-                        if seen.contains(&at) {
-                            return true;
-                        }
-                        seen.push(at);
-                        m.params.is_empty() && only_mixes_in(app, &m.body, mapper, seen)
-                    })
+                    // proven, as a cycle. Scope to classes in the same top-level namespace or sharing a mixin with
+                    // the owner so an unrelated gem's `.install!` (e.g. a cache-digest hook) does not reject a
+                    // route-DSL installer.
+                    let owner_root = owner.split("::").next().unwrap_or("");
+                    app.library_classes
+                        .iter()
+                        .filter(|c| {
+                            c.name.0.as_str().split("::").next() == Some(owner_root)
+                                || c.includes.iter().any(|inc| inc.0.as_str().split("::").next() == Some(owner_root))
+                        })
+                        .flat_map(|c| c.methods.iter())
+                        .filter(|m| m.receiver == crate::dialect::MethodReceiver::Class && m.name.as_str() == name)
+                        .all(|m| {
+                            let at: *const Expr = &m.body;
+                            if seen.contains(&at) {
+                                return true;
+                            }
+                            seen.push(at);
+                            m.params.is_empty() && only_mixes_in(app, owner, &m.body, mapper, seen)
+                        })
                 }
                 _ => false,
             })
@@ -1952,7 +1963,7 @@ fn extends_the_route_dsl(app: &App, statement: &Expr) -> bool {
     if definitions.iter().any(|m| !m.params.is_empty()) {
         return false;
     }
-    !definitions.is_empty() && definitions.iter().all(|m| only_mixes_in(app, &m.body, &mapper, &mut vec![&m.body as *const Expr]))
+    !definitions.is_empty() && definitions.iter().all(|m| only_mixes_in(app, &owner, &m.body, &mapper, &mut vec![&m.body as *const Expr]))
 }
 
 /// Whether `recv` only reads a registry an instance variable holds: a reader whose every definition answers `@x`, or
