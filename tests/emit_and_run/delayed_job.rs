@@ -21,7 +21,7 @@ fn errors_of(call: &str) -> Vec<String> {
     app()
         .write("app/mailers/document_mailer.rb", "class DocumentMailer < ActionMailer::Base\n  def ready(name) = mail(to: \"a@example.com\", subject: name)\nend\n")
         .write("app/views/document_mailer/ready.text.erb", "ready\n")
-        .write("app/models/hooked.rb", "class Hooked < Document\n  def enqueue(job) = job.queue = \"other\"\n  def self.queue_name = \"mine\"\nend\n")
+        .write("app/models/hooked.rb", "class Hooked < ApplicationRecord\n  self.table_name = \"documents\"\n  def scrape = nil\n  def self.collect(count, mode) = nil\n  def enqueue(job) = job.queue = \"other\"\n  def self.queue_name = \"mine\"\nend\n")
         .write("app/models/caller.rb", &format!("class Caller\n  def self.call(record) = {call}\n  def self.run = call(Document.create!(name: \"a\"))\nend\n"))
         .emit(BuildTarget::Ruby)
         .1
