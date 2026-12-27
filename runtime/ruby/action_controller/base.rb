@@ -861,7 +861,8 @@ module ActionController
     # (Rails renders other formats' status pages too — xml, text — which
     # no app here reaches).
     def unacceptable_requested_json?
-      requested = @pinned_format.empty? ? @explicit_format : @pinned_format
+      return @pinned_format == "json" unless @pinned_format.empty?
+      requested = @explicit_format
       if requested.empty?
         names = accepted_format_names
         requested = names[0].to_s if names.length > 0
