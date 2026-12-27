@@ -107,27 +107,6 @@ end
     ("app/views/things/headers.html.erb", "<p><%= @location %></p>\n"),
     ("app/views/logins/shown.html.erb", "<p><%= @session %></p>\n"),
     (
-        "config/routes.rb",
-        r##"Rails.application.routes.draw do
-  get "/things/status", to: "things#status"
-  get "/things/notice", to: "things#notice"
-  get "/things/location", to: "things#location"
-  get "/things/headers", to: "things#headers"
-  get "/things/other", to: "things#other"
-  get "/sub_things/show", to: "sub_things#show"
-  get "/logins/start", to: "logins#start"
-  get "/logins/after", to: "logins#after"
-  get "/logins/shown", to: "logins#shown"
-  get "/logins/tracked", to: "logins#tracked"
-  get "/logins/raised", to: "logins#raised"
-  get "/logins/verb", to: "logins#verb"
-  patch "/logins/verb", to: "logins#verb"
-  resources :articles
-  root "articles#index"
-end
-"##,
-    ),
-    (
         TEST_PATH,
         r##"require "test_helper"
 
@@ -181,5 +160,10 @@ end
 ];
 
 pub fn app() -> emit_and_run::Overlay {
-    FILES.iter().fold(emit_and_run::real_blog(), |app, (path, content)| app.write(path, content))
+    let app = emit_and_run::real_blog().edit(
+        "config/routes.rb",
+        "  root \"articles#index\"\n",
+        "  root \"articles#index\"\n  get \"/things/status\", to: \"things#status\"\n  get \"/things/notice\", to: \"things#notice\"\n  get \"/things/location\", to: \"things#location\"\n  get \"/things/headers\", to: \"things#headers\"\n  get \"/things/other\", to: \"things#other\"\n  get \"/sub_things/show\", to: \"sub_things#show\"\n  get \"/logins/start\", to: \"logins#start\"\n  get \"/logins/after\", to: \"logins#after\"\n  get \"/logins/shown\", to: \"logins#shown\"\n  get \"/logins/tracked\", to: \"logins#tracked\"\n  get \"/logins/raised\", to: \"logins#raised\"\n  get \"/logins/verb\", to: \"logins#verb\"\n  patch \"/logins/verb\", to: \"logins#verb\"\n",
+    );
+    FILES.iter().fold(app, |app, (path, content)| app.write(path, content))
 }
