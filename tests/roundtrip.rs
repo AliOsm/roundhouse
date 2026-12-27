@@ -192,6 +192,7 @@ fn tiny_blog_round_trips() {
         native_data_super_keywords: false,
         native_object_extend: false,
         pins_unresolved_params: false,
+        sidecar_untyped: Default::default(),
         ractor_lowered: false,
         file_programs: vec![],
         boot_gem_entries: vec![],

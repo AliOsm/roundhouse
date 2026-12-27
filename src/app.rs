@@ -119,6 +119,12 @@ pub struct ExcludedConstant {
     pub pattern: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Untyped {
+    Whole,
+    Elements,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct App {
     pub schema_version: u32,
@@ -141,6 +147,9 @@ pub struct App {
     /// (#617). Set for the Ruby family: Spinel trusts the RBS it ships.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pins_unresolved_params: bool,
+    /// Parameters by name, and returns (`None`). Not in the signatures, which the lowerings read: for the `.rbs` alone (#1652).
+    #[serde(skip)]
+    pub sidecar_untyped: BTreeMap<(ClassId, Symbol, crate::dialect::MethodReceiver, Option<Symbol>), Untyped>,
     /// `lower::ractor_shareable` rewrote `Ractor.make_shareable` and
     /// `&Ractor.shareable_proc` for a target without `Ractor`, so the
     /// analysis reports one it missed.
@@ -1762,6 +1771,7 @@ impl App {
             models: Vec::new(),
             library_classes: Vec::new(),
             pins_unresolved_params: false,
+            sidecar_untyped: BTreeMap::new(),
             ractor_lowered: false,
             native_library_keywords: false,
             partial_rows: false,

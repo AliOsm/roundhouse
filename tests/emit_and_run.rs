@@ -487,6 +487,10 @@ mod superclass_respond_to;
 mod route_files_as_drawn_app;
 #[path = "emit_and_run/route_files_as_drawn.rs"]
 mod route_files_as_drawn;
+#[path = "support/untyped_argument_app.rs"]
+mod untyped_argument_app;
+#[path = "emit_and_run/untyped_argument.rs"]
+mod untyped_argument;
 #[path = "support/forwarded_untyped_param_app.rs"]
 mod forwarded_untyped_param_app;
 #[path = "emit_and_run/forwarded_untyped_param.rs"]

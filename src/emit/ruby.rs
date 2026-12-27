@@ -2187,7 +2187,7 @@ fn emit_spinel_with_param_binds_inner(app: &App, param_binds: bool, cruby: bool)
                     // the stand-in's `[]` itself and mis-compiles the
                     // heterogeneous `Integer | String` return as one C
                     // type (matz/spinel#1255).
-                    files.push(library::emit_rbs_sidecar(inner, &inner_rb_path));
+                    files.push(library::emit_rbs_sidecar(inner, app, &inner_rb_path));
                 }
                 // `Bid.prepend(BidHooks)` from the test class body, after
                 // the modules it names: the model keeps them for the run,
@@ -2383,7 +2383,7 @@ fn emit_spinel_with_param_binds_inner(app: &App, param_binds: bool, cruby: bool)
             if !class_helpers.is_empty() {
                 lc_for_emit.methods.extend(class_helpers);
             }
-            files.push(library::emit_rbs_sidecar(&lc_for_emit, &rbs_path));
+            files.push(library::emit_rbs_sidecar(&lc_for_emit, app, &rbs_path));
         }
     }
 
