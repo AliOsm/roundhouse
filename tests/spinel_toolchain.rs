@@ -189,6 +189,10 @@ mod format_variant_to_param;
 mod helper_returned_tags;
 #[path = "support/extension_gem_package_app.rs"]
 mod extension_gem_package_app;
+#[path = "support/run_callbacks_app.rs"]
+mod run_callbacks_app;
+#[path = "spinel_toolchain/run_callbacks.rs"]
+mod run_callbacks;
 #[path = "support/raise_undefined_app.rs"]
 mod raise_undefined_app;
 #[path = "spinel_toolchain/raise_undefined.rs"]
@@ -205,6 +209,10 @@ mod delayed_job;
 mod lockbox_app;
 #[path = "spinel_toolchain/lockbox.rs"]
 mod lockbox;
+#[path = "support/csv_parse_app.rs"]
+mod csv_parse_app;
+#[path = "spinel_toolchain/csv_parse.rs"]
+mod csv_parse;
 #[path = "support/date_ago_app.rs"]
 mod date_ago_app;
 #[path = "support/shop_labels_app.rs"]
@@ -393,6 +401,10 @@ mod attribute_present;
 mod has_one_replace_app;
 #[path = "spinel_toolchain/has_one_replace.rs"]
 mod has_one_replace;
+#[path = "support/association_reader_override_app.rs"]
+mod association_reader_override_app;
+#[path = "spinel_toolchain/association_reader_override.rs"]
+mod association_reader_override;
 #[path = "support/find_by_sql_app.rs"]
 mod find_by_sql_app;
 #[path = "spinel_toolchain/find_by_sql.rs"]
@@ -537,6 +549,10 @@ mod built_send_subclass_app;
 mod built_send_subclass;
 #[path = "spinel_toolchain/index_with.rs"]
 mod index_with;
+#[path = "support/controller_url_for_app.rs"]
+mod controller_url_for_app;
+#[path = "spinel_toolchain/controller_url_for.rs"]
+mod controller_url_for;
 #[path = "support/redirect_back_host_app.rs"]
 mod redirect_back_host_app;
 #[path = "spinel_toolchain/redirect_back_host.rs"]
@@ -1654,6 +1670,10 @@ mod url_options_hash_local_app;
 mod url_options_hash_local;
 #[path = "support/as_json_keyword_call_app.rs"]
 mod as_json_keyword_call_app;
+#[path = "support/send_data_type_app.rs"]
+mod send_data_type_app;
+#[path = "spinel_toolchain/send_data_type.rs"]
+mod send_data_type;
 #[path = "support/response_status_app.rs"]
 mod response_status_app;
 #[path = "spinel_toolchain/response_status.rs"]
