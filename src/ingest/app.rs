@@ -998,7 +998,7 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
     path_gems.extend(source_gems.iter().map(|gem| gem.mount.clone()));
     let source_vfs = PathGemVfs::new(&mount_vfs, dir, &path_gems);
     let mut factory_vfs = super::module_factory::expand(&source_vfs, dir);
-    factory_vfs.files.extend(super::audited::model_file(&source_vfs, dir, lock.as_ref()));
+    factory_vfs.files.extend(super::audited::model_files(&source_vfs, dir, lock.as_ref()));
     let (alias_vfs, file_alias_uses) = super::file_alias::resolve(&factory_vfs, dir, &app_roots(&factory_vfs, dir, &path_gems));
     let vfs = &alias_vfs;
     let engine_config_libs: Vec<PathBuf> = std::iter::once(dir.join("lib")).chain(path_gems.iter().map(|gem| gem.join("lib"))).collect();

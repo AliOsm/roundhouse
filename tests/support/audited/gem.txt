@@ -20,6 +20,7 @@ destroy
 "create"
 ["Item"]
 ["Item", "Shop"]
+["ShopAudit of Shop", "ShopAudit of Item", true, true]
 1
 true
 true

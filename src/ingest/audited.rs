@@ -1,8 +1,8 @@
 //! `audited` and `has_associated_audits` (audited 5.8), written as the model code they stand for: the associations over the
 //! gem's `audits`, and the callbacks that write a row of what changed.
 //!
-//! The gem's `Audited::Audit` joins the tree as a model file of the app's ([`model_file`]), so a class the app derives from it
-//! (`audit_class = "ShopAudit"`) is read as any model is. Who and where from is `runtime/gems/audited/audited.rb`.
+//! The gem's `Audited::Audit` joins the tree as a model file of the app's, or becomes the class the app derives from it
+//! (`audit_class = "ShopAudit"`), so either is read as any model is ([`model_files`]). Who and where from is `runtime/gems/audited/audited.rb`.
 //!
 //! # Boundary
 //!
@@ -24,20 +24,33 @@ use crate::schema::ColumnType;
 
 const GEM: &str = "audited";
 const USER: &str = "__audited_user";
-const AUDIT: &str = include_str!("audited/audit.rb");
+const GEM_CLASS: &str = "Audited::Audit";
+const ROW: &str = include_str!("audited/row.rb");
 const EVENTS: [&str; 4] = ["create", "update", "touch", "destroy"];
 
-/// The gem's model, for an app that has its table and no file of that name.
-pub(super) fn model_file<V: crate::vfs::Vfs + ?Sized>(vfs: &V, dir: &Path, lock: Option<&crate::gems::Lockfile>) -> Option<(PathBuf, Vec<u8>)> {
-    let path = dir.join("app/models/audited/audit.rb");
-    let schema = vfs.read_to_string(&dir.join("db/schema.rb")).ok()?;
-    if !lock?.has(GEM) || !schema.contains("create_table \"audits\"") || vfs.exists(&path) {
-        return None;
+/// The gem's model, for an app that has its table and no file of that name: its body as a concern, and the class that has it.
+/// That is the app's own where `audit_class` names one (`class ShopAudit < Audited::Audit`), whose superclass is then the
+/// concern. Not a subclass of the gem's: the rows are its, and a subclass of a model has no scopes here.
+pub(super) fn model_files<V: crate::vfs::Vfs + ?Sized>(vfs: &V, dir: &Path, lock: Option<&crate::gems::Lockfile>) -> Vec<(PathBuf, Vec<u8>)> {
+    let row = dir.join("app/models/audited/row.rb");
+    let audit = dir.join("app/models/audited/audit.rb");
+    let schema = vfs.read_to_string(&dir.join("db/schema.rb")).unwrap_or_default();
+    if !lock.is_some_and(|lock| lock.has(GEM)) || !schema.contains("create_table \"audits\"") || vfs.exists(&row) || vfs.exists(&audit) {
+        return Vec::new();
     }
-    // Where the app names a class of its own, the gem's is what it derives from: a subclass of a model has no scopes here.
-    let named = survey::surveying(|| settings(vfs, dir)).is_ok_and(|s| s.class != Settings::default().class);
-    let text = if named { AUDIT.replacen("  self.table_name", "  self.abstract_class = true\n  self.table_name", 1) } else { AUDIT.to_string() };
-    Some((path, text.into_bytes()))
+    let class = survey::surveying(|| settings(vfs, dir)).unwrap_or_default().class;
+    let own = if class == GEM_CLASS {
+        Some((audit, format!("class {GEM_CLASS} < ActiveRecord::Base\n  include Audited::Row\nend\n")))
+    } else {
+        let path = dir.join(format!("app/models/{}.rb", crate::naming::underscore(&class)));
+        vfs.read_to_string(&path).ok().and_then(|text| {
+            let superclass = ["< Audited::Audit", "< ::Audited::Audit"].into_iter().find(|s| text.contains(&format!("{s}\n")))?;
+            // On the line it was, so what follows keeps its line numbers.
+            Some((path, text.replacen(superclass, "< ActiveRecord::Base; include Audited::Row", 1)))
+        })
+    };
+    let Some((path, text)) = own else { return Vec::new() };
+    vec![(row, ROW.as_bytes().to_vec()), (path, text.into_bytes())]
 }
 
 pub(super) struct Settings {
@@ -49,7 +62,7 @@ pub(super) struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Settings {
-            class: "Audited::Audit".to_string(),
+            class: GEM_CLASS.to_string(),
             ignored: ["lock_version", "created_at", "updated_at", "created_on", "updated_on"].map(str::to_string).to_vec(),
             user_method: "current_user".to_string(),
         }
@@ -69,10 +82,16 @@ struct Auditing {
 }
 
 pub(crate) fn expand<V: crate::vfs::Vfs + ?Sized>(app: &mut App, vfs: &V, dir: &Path) -> IngestResult<()> {
-    if !app.models.iter().any(|m| m.name.0.as_str() == "Audited::Audit") {
+    if !app.gem_lock.as_ref().is_some_and(|lock| lock.has(GEM)) || !app.schema.tables.contains_key(&Symbol::from("audits")) {
         return Ok(());
     }
     let settings = settings(vfs, dir)?;
+    if !app.models.iter().any(|m| m.name.0.as_str() == settings.class) {
+        return survey::continue_or_fail(IngestError::Unsupported {
+            file: "config/initializers".into(),
+            message: format!("`Audited.config`: `{}` is not a class of `app/models` written `< Audited::Audit`", settings.class),
+        });
+    }
     let mut json = false;
     if let Some(table) = app.schema.tables.get(&Symbol::from("audits")) {
         json = table.columns.iter().any(|c| c.name.as_str() == "audited_changes" && matches!(c.col_type, ColumnType::Json | ColumnType::Jsonb));
@@ -166,12 +185,12 @@ fn answer_user(app: &mut App, user_method: &str) {
     }
 }
 
-/// `Audited.audit_class`, which the initializer has named.
+/// `Audited.audit_class`, which the initializer has named, and the gem's class, which is then that one.
 fn name_class(e: &mut Expr, class: &[Symbol]) {
     e.node.for_each_child_mut(&mut |child| name_class(child, class));
-    let ExprNode::Send { recv: Some(recv), method, args, .. } = &*e.node else { return };
-    let ExprNode::Const { path } = &*recv.node else { return };
-    if method.as_str() == "audit_class" && args.is_empty() && path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).eq(["Audited"]) {
+    let names = |e: &Expr, want: &[&str]| matches!(&*e.node, ExprNode::Const { path } if path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).eq(want.iter().copied()));
+    let asked = matches!(&*e.node, ExprNode::Send { recv: Some(recv), method, args, .. } if method.as_str() == "audit_class" && args.is_empty() && names(recv, &["Audited"]));
+    if asked || names(e, &["Audited", "Audit"]) {
         *e.node = ExprNode::Const { path: class.to_vec() };
         e.decisions |= crate::expr::GENERATED_CONST_REF;
     }

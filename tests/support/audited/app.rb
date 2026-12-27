@@ -7,6 +7,8 @@ class User < ApplicationRecord
 end
 # file app/models/shop_audit.rb
 class ShopAudit < Audited::Audit
+  def shown_by = "#{self.class.name} of #{auditable_type}"
+
   scope :of_items, ->(shop_ids) { where(associated_type: "Shop", associated_id: shop_ids, auditable_type: "Item") }
 end
 # file app/models/shop.rb
@@ -80,6 +82,7 @@ class Recorder
     shop = Shop.create!(name: "r")
     item = shop.items.create!(label: "a")
     lines = [shop.audits.count, shop.audits.last&.action, shop.associated_audits.map(&:auditable_type), shop.own_and_associated_audits.map(&:auditable_type).sort].map(&:inspect)
+    lines << [shop.audits.first.shown_by, ShopAudit.last.shown_by, Audited::Audit.count == ShopAudit.count, shop.audits.first.is_a?(Audited::Audit)].inspect
     lines << ShopAudit.of_items([shop.id]).count.to_s << (item.audits.first.associated == shop).inspect << (shop.audits.first.auditable == shop).inspect
     user = User.create!(name: "u")
     answer = Audited.audit_class.as_user(user) { shop.update!(name: "by u"); 7 }

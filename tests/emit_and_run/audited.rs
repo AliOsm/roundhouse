@@ -42,7 +42,7 @@ fn what_is_not_modelled_is_reported() {
             silent.push(format!("{body}: {refused}"));
         }
     }
-    for (setting, why) in [("Audited.max_audits = 3", "`max_audits` is not modelled"), ("Audited.config { |c| c.ignored_attributes = COLUMNS }", "`ignored_attributes` is not written out")] {
+    for (setting, why) in [("Audited.max_audits = 3", "`max_audits` is not modelled"), ("Audited.config { |c| c.audit_class = \"Nothing\" }", "`Nothing` is not a class of `app/models`"), ("Audited.config { |c| c.ignored_attributes = COLUMNS }", "`ignored_attributes` is not written out")] {
         let refused = refused(&model("audited"), setting);
         if !refused.contains(why) {
             silent.push(format!("{setting}: {refused}"));
