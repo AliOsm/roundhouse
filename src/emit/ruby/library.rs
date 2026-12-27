@@ -16824,8 +16824,10 @@ fn emit_library_class_decl_inner(
                 let mut groups: Vec<(u32, Vec<&str>)> = Vec::new();
                 for (i, include) in factory.includes.iter().enumerate() {
                     let start = factory.include_spans.get(i).map_or(0, |span| span.start);
+                    // Not by the span alone: `concern_order` splits one statement, its span kept
+                    let same = i > 0 && factory.include_statements.get(i) == factory.include_statements.get(i - 1);
                     match groups.last_mut() {
-                        Some((at, names)) if *at == start && factory.include_spans.len() == factory.includes.len() => names.push(include.0.as_str()),
+                        Some((at, names)) if same && *at == start && factory.include_spans.len() == factory.includes.len() => names.push(include.0.as_str()),
                         _ => groups.push((start, vec![include.0.as_str()])),
                     }
                 }

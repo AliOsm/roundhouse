@@ -55,9 +55,6 @@ pub(super) fn splice(
         // An `include` in the block mixes into the includer, and the module
         // it names runs its own block there in turn, as on a model.
         let mut includes: Vec<ClassId> = lc.includes.clone();
-        let mut added: Vec<(ClassId, Span, usize)> = Vec::new();
-        // The class's own include that brought each of `includes`.
-        let mut through: Vec<usize> = (0..includes.len()).collect();
         let mut k = 0;
         while k < includes.len() {
             let module = includes[k].clone();
@@ -80,9 +77,7 @@ pub(super) fn splice(
                     }
                     let id = ClassId(Symbol::from(segs.join("::")));
                     if !includes.contains(&id) {
-                        includes.push(id.clone());
-                        through.push(through[k - 1]);
-                        added.push((id, expr.span, through[k - 1]));
+                        includes.push(id);
                     }
                 }
             }
@@ -195,6 +190,7 @@ pub(super) fn splice(
         // The instance defs the same hooks make, in the order they run.
         let mut hook_runs: Vec<(Option<Span>, ClassId, MethodDef)> = Vec::new();
         let mut direct_exec: Vec<(ClassId, Option<Span>)> = Vec::new();
+        let mut hooked: HookIncludes = Vec::new();
         {
             let has_spans = direct.include_spans.len() == direct.includes.len();
             let stmt_first = super::included_hook_includes::include_stmt_first_indices(direct);
@@ -214,6 +210,7 @@ pub(super) fn splice(
                     (2u8, u32::MAX, idx, std::cmp::Reverse(0usize), 0usize)
                 }
             });
+            let mut direct_at: Vec<usize> = Vec::new();
             for idx in ordered_indices {
                 let module = &direct.includes[idx];
                 if !seen_direct.insert(module.clone()) {
@@ -227,6 +224,7 @@ pub(super) fn splice(
                     None
                 };
                 direct_exec.push((module.clone(), span));
+                direct_at.push(idx);
             }
             let mut ancestry: crate::det::HashSet<ClassId> = inherited.union(&earlier).cloned().collect();
             let mut ran_hooks: crate::det::HashSet<ClassId> = crate::det::HashSet::default();
@@ -241,6 +239,8 @@ pub(super) fn splice(
                 ran_hooks: &mut crate::det::HashSet<ClassId>,
                 out: &mut Vec<(Option<Span>, Expr, crate::det::HashSet<ClassId>)>,
                 runs: &mut Vec<(Option<Span>, ClassId, MethodDef)>,
+                own: usize,
+                hooked: &mut HookIncludes,
             ) {
                 if ancestry.contains(module) {
                     return;
@@ -250,7 +250,7 @@ pub(super) fn splice(
                     // dependencies first (`@_dependencies`).
                     if let Some(deps) = concern_deps.get(module) {
                         for dep in deps {
-                            walk_hook_markers(app, dep, exec_span, concerns, concern_deps, ancestry, ran_hooks, out, runs);
+                            walk_hook_markers(app, dep, exec_span, concerns, concern_deps, ancestry, ran_hooks, out, runs, own, hooked);
                         }
                     }
                     // `module` and any non-deferred module-body ancestors now
@@ -286,7 +286,10 @@ pub(super) fn splice(
                                     continue;
                                 }
                                 let id = resolve_include_const_arg(app, module, arg, path);
-                                walk_hook_markers(app, &id, exec_span, concerns, concern_deps, ancestry, ran_hooks, out, runs);
+                                if !ancestry.contains(&id) {
+                                    hooked.push((ClassId(Symbol::from(segs.join("::"))), expr.span, own));
+                                }
+                                walk_hook_markers(app, &id, exec_span, concerns, concern_deps, ancestry, ran_hooks, out, runs, own, hooked);
                             }
                         }
                     }
@@ -301,8 +304,8 @@ pub(super) fn splice(
                     add_plain_module_ancestors(app, module, None, ancestry);
                 }
             }
-            for (module, span) in &direct_exec {
-                walk_hook_markers(app, module, *span, concerns, concern_deps, &mut ancestry, &mut ran_hooks, &mut marker_order, &mut hook_runs);
+            for ((module, span), own) in direct_exec.iter().zip(direct_at) {
+                walk_hook_markers(app, module, *span, concerns, concern_deps, &mut ancestry, &mut ran_hooks, &mut marker_order, &mut hook_runs, own, &mut hooked);
             }
         }
         let redefined = redefined_by_hooks(app, i, &includes, &hook_runs);
@@ -333,13 +336,7 @@ pub(super) fn splice(
                 lc.methods.push(def);
             }
         }
-        for (id, span, own) in added {
-            crate::dialect::include_statements::appended(&mut lc.include_statements, &lc.include_spans, lc.includes.len(), span);
-            lc.includes.push(id);
-            lc.include_spans.push(span);
-            let at = lc.include_spans.get(own).filter(|own| !own.is_synthetic()).map_or(u32::MAX, |own| own.end);
-            crate::class_body::record_at(lc, at);
-        }
+        add_hook_includes(lc, hooked);
         // After the block's accessors: an `attr_reader` the block declares
         // after its def replaces the def on the includer, as it does here,
         // and one declared above the def gives way to it.
@@ -522,6 +519,52 @@ pub(super) fn splice(
             copied.retain(|(j, n)| !(*n == name && app.library_classes[*j].name == class));
         }
         copied.extend(pushed.into_iter().map(|name| (i, name)));
+    }
+}
+
+/// The modules the hooks of a class's includes include, in order: each with its statement and the class's own include
+/// that led to it.
+type HookIncludes = Vec<(ClassId, Span, usize)>;
+
+/// Puts what the hooks include where they ran: right behind the include whose hook it was (#2278).
+fn add_hook_includes(lc: &mut LibraryClass, added: HookIncludes) {
+    if added.is_empty() {
+        return;
+    }
+    let firsts = super::included_hook_includes::include_stmt_first_indices(lc);
+    let spanned = lc.include_spans.len() == lc.includes.len();
+    if lc.include_statements.is_empty() && spanned {
+        // Spans alone read a hook's `include A, B`, run one by one here, as one statement
+        lc.include_statements = crate::dialect::include_statements::of_spans(&lc.include_spans);
+    }
+    // From the last one on, so the places ahead stay as they are.
+    let mut owners: Vec<usize> = added.iter().map(|(_, _, own)| *own).collect();
+    owners.sort_unstable();
+    owners.dedup();
+    for own in owners.into_iter().rev() {
+        let here = added.iter().filter(|(_, _, o)| *o == own);
+        let at = lc.include_spans.get(own).filter(|own| !own.is_synthetic()).map_or(u32::MAX, |own| own.end);
+        if firsts[own] < own && spanned {
+            // Of `include A, Hooked`, Ruby takes `Hooked` first: its hook's modules go in ahead of `A`
+            for (id, _, _) in here {
+                if lc.include_statements.len() == lc.includes.len() {
+                    lc.include_statements.insert(own, lc.include_statements[own]);
+                }
+                lc.include_spans.insert(own, lc.include_spans[own]);
+                lc.includes.insert(own, id.clone());
+            }
+            continue;
+        }
+        let mut next = firsts.iter().rposition(|first| *first == firsts[own]).map_or(lc.includes.len(), |last| last + 1);
+        for (id, span, _) in here {
+            crate::dialect::include_statements::added(&mut lc.include_statements, lc.includes.len(), next);
+            if spanned {
+                lc.include_spans.insert(next, *span);
+            }
+            lc.includes.insert(next, id.clone());
+            next += 1;
+        }
+        crate::class_body::record_at(lc, at);
     }
 }
 

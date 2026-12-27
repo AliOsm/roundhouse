@@ -6453,7 +6453,8 @@ fn splice_concerns_into_models_named(
                         }
                     }
                 }
-                for id in named.iter().rev() {
+                for (at, id) in named.iter().enumerate().rev() {
+                    let before = items.len();
                     expand_included_concern(
                         id,
                         seed_at,
@@ -6475,6 +6476,18 @@ fn splice_concerns_into_models_named(
                         &mut model.class_attr_defaults,
                         &mut items,
                     );
+                    if at > 0
+                        && let ModelBodyItem::Unknown { expr, .. } = &mut model.body[i]
+                        && let ExprNode::Send { args, .. } = &mut *expr.node
+                        && args.iter().all(|arg| matches!(&*arg.node, ExprNode::Const { .. }))
+                    {
+                        // Not left below the statement: Ruby includes them before the arguments left of this one
+                        for item in items.extract_if(before.., |item| is_const_include(item)) {
+                            let ModelBodyItem::Unknown { expr, .. } = item else { continue };
+                            let ExprNode::Send { args: hooked, .. } = *expr.node else { continue };
+                            args.splice(at..at, hooked);
+                        }
+                    }
                 }
             }
             let written = |at: &crate::span::Span| {
@@ -6535,6 +6548,13 @@ fn splice_concerns_into_models_named(
             blocks.push(block);
         }
     }
+}
+
+/// `include A, B` of constants only.
+fn is_const_include(item: &crate::dialect::ModelBodyItem) -> bool {
+    matches!(item, crate::dialect::ModelBodyItem::Unknown { expr, .. }
+        if matches!(&*expr.node, crate::expr::ExprNode::Send { recv: None, method, args, block: None, .. }
+            if method.as_str() == "include" && args.iter().all(|arg| matches!(&*arg.node, crate::expr::ExprNode::Const { .. }))))
 }
 
 /// The modules declared `extend ActiveSupport::Concern`: what Rails'
@@ -8196,6 +8216,8 @@ pub(crate) struct ModuleOrder {
     statements: HashMap<crate::ident::ClassId, Vec<Vec<crate::ident::ClassId>>>,
     concerns: crate::det::HashSet<crate::ident::ClassId>,
     before_concern: crate::det::HashSet<(crate::ident::ClassId, usize)>,
+    /// Each module of an `include A, B` is a statement of its own, the first written first.
+    one_by_one: bool,
 }
 
 impl ModuleOrder {
@@ -8223,6 +8245,12 @@ impl ModuleOrder {
     /// The same statements where no concern defers one: Ruby's own `include`.
     pub(crate) fn undeferred(&self) -> Self {
         Self { statements: self.statements.clone(), ..Self::default() }
+    }
+
+    /// The order of the Ruby this emits: no concern defers, and each module has an `include` line of its own.
+    pub(crate) fn emitted(&self) -> Self {
+        let statements = self.statements.iter().map(|(module, groups)| (module.clone(), one_by_one(groups))).collect();
+        Self { statements, one_by_one: true, ..Self::default() }
     }
 
     /// Adds `module` to `out` behind the concerns it leaves to its includer, theirs first.
@@ -8257,8 +8285,15 @@ impl ModuleOrder {
         statements: &[Vec<crate::ident::ClassId>],
         inherited: &crate::det::HashSet<crate::ident::ClassId>,
     ) -> Vec<crate::ident::ClassId> {
+        if self.one_by_one {
+            return self.ancestry().of_statements(&one_by_one(statements), inherited);
+        }
         self.ancestry().of_statements(statements, inherited)
     }
+}
+
+fn one_by_one(statements: &[Vec<crate::ident::ClassId>]) -> Vec<Vec<crate::ident::ClassId>> {
+    statements.iter().flatten().map(|module| vec![module.clone()]).collect()
 }
 
 /// `alias_method :to, :from` of two literal names: `(to, from)`.
