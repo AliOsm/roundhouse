@@ -48,10 +48,10 @@ pub fn app() -> Overlay {
     shop = create!(name: "a", updated_at: Time.utc(2020, 1, 1))
     shop.updated_at = Time.utc(2021, 1, 1)
     shop.touch
-    old, first = shop.saved_changes["updated_at"]
+    old, first = shop.saved_change_to_updated_at
     lines = [old.year, first.year > 2021, shop.touches]
     shop.touch(:visited_at)
-    lines << (shop.saved_changes["updated_at"].first == first)
+    lines << (shop.saved_change_to_updated_at.first == first)
     shop.update!(name: "b")
     shop.touch
     lines << shop.name_before_last_save << shop.touches
