@@ -12,6 +12,7 @@
 //!   Array or a Hash of these. Another is reported where its type is known ([`refusals`]), and an ArgumentError where it is not.
 //! * Left as written, so reported: `Mailer.delay` (the gem delivers what its message answers), keyword, splat and block
 //!   arguments, an option other than `queue:`, `priority:` and `run_at:`, `handle_asynchronously`, and `Delayed::Job.enqueue`.
+//! * A receiver whose class defines what the gem asks a payload for ([`PAYLOAD`]) is reported.
 //! * The worker, its plugins and its hooks are the gem's.
 
 use crate::App;
@@ -185,7 +186,7 @@ pub(crate) fn refusals(app: &App) -> Vec<Diagnostic> {
         return out;
     }
     let models: crate::det::HashSet<&str> = app.models.iter().map(|m| m.name.0.as_str()).collect();
-    crate::lower::for_each_owned_hook_body_ref(app, &mut |_, body| find(body, &models, &mut out));
+    crate::lower::for_each_owned_hook_body_ref(app, &mut |owner, body| find(body, owner, app, &models, &mut out));
     if !defines_delay(app) {
         let mailers = mailers(app);
         crate::lower::for_each_owned_hook_body_ref(app, &mut |_, body| left(body, &mailers, &mut out));
@@ -209,8 +210,28 @@ fn left(e: &Expr, mailers: &crate::det::HashSet<String>, out: &mut Vec<Diagnosti
     }
 }
 
-fn find(e: &Expr, models: &crate::det::HashSet<&str>, out: &mut Vec<Diagnostic>) {
-    e.node.for_each_child(&mut |child| find(child, models, out));
+/// The gem's payload hands these to the object: `queue_name` names the job's queue, `enqueue` runs as it is made, and the
+/// rest around the call where `delay_jobs` is off.
+const PAYLOAD: &[&str] = &["queue_name", "enqueue", "before", "success", "after", "error"];
+
+/// The first of [`PAYLOAD`] the class or a parent model writes on that side, or has as a column.
+fn payload_method(app: &App, class: &str, side: MethodReceiver) -> Option<&'static str> {
+    let mut at = Some(class.to_string());
+    for _ in 0..32 {
+        let name = at?;
+        let model = app.models.iter().find(|m| m.name.0.as_str() == name)?;
+        let written = |what: &str| model.methods().any(|m| m.receiver == side && m.name.as_str() == what);
+        let column = side == MethodReceiver::Instance && model.attributes.fields.keys().any(|c| c.as_str() == "queue_name");
+        if let Some(found) = PAYLOAD.iter().find(|what| written(what) || (column && **what == "queue_name")) {
+            return Some(found);
+        }
+        at = model.parent.as_ref().map(|p| p.0.to_string());
+    }
+    None
+}
+
+fn find(e: &Expr, owner: Option<&ClassId>, app: &App, models: &crate::det::HashSet<&str>, out: &mut Vec<Diagnostic>) {
+    e.node.for_each_child(&mut |child| find(child, owner, app, models, out));
     let ExprNode::Send { recv: Some(recv), method, args, .. } = &*e.node else { return };
     let ExprNode::Const { path } = &*recv.node else { return };
     if path.iter().map(|s| s.as_str()).ne(["Delayed", "Handler"]) {
@@ -225,6 +246,15 @@ fn find(e: &Expr, models: &crate::det::HashSet<&str>, out: &mut Vec<Diagnostic>)
         if let Some(ty) = target.ty.as_ref().filter(|ty| !holds(ty, &record)) {
             refuse("on", ty);
         }
+    }
+    let class = match (&*target.node, &target.ty) {
+        (ExprNode::Lit { value: Literal::Str { value } }, _) => Some((value.to_string(), MethodReceiver::Class)),
+        (ExprNode::Send { .. }, _) if method.as_str() == "of_class" => owner.map(|o| (o.0.to_string(), MethodReceiver::Class)),
+        (_, Some(Ty::Class { id, .. })) => Some((id.0.to_string(), MethodReceiver::Instance)),
+        _ => None,
+    };
+    if let Some(own) = class.as_ref().and_then(|(name, side)| payload_method(app, name, *side)) {
+        out.push(Diagnostic::unsupported(e.span, None, "delayed_job", format!("`delay` on an object with its own `{own}`, which the gem calls, is not modeled")));
     }
     let ExprNode::Array { elements, .. } = &*list.node else { return };
     let value = |ty: &Ty| record(ty) || matches!(ty, Ty::Int | Ty::Float | Ty::Bool | Ty::Str | Ty::Sym | Ty::Nil);

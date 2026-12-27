@@ -4,15 +4,22 @@
 # The worker itself, its plugins and its lifecycle are the gem's.
 module Delayed
   class Worker
-    @max_attempts = 25
-    # The gem's is `4.hours`, whose Integer this is.
-    @max_run_time = 14_400
-    @default_priority = 0
     @default_queue_name = nil
-    @delay_jobs = true
     @destroy_failed_jobs = true
-    @sleep_delay = 5
-    @read_ahead = 5
+
+    # As the gem's, which leaves the two above as they are.
+    def self.reset
+      @max_attempts = 25
+      # `4.hours`, as an Integer.
+      @max_run_time = 14_400
+      @default_priority = 0
+      @delay_jobs = true
+      @queue_attributes = {}
+      @sleep_delay = 5
+      @read_ahead = 5
+      nil
+    end
+    reset
 
     def self.max_attempts = @max_attempts
 
@@ -42,6 +49,28 @@ module Delayed
 
     def self.delay_jobs=(value)
       @delay_jobs = value
+    end
+
+    def self.queue_attributes = @queue_attributes
+
+    def self.queue_attributes=(value)
+      @queue_attributes = value
+    end
+
+    # The priority `queue_attributes` gives the queue, whose names and keys are Strings or Symbols alike.
+    def self.queue_priority(queue)
+      found = nil
+      @queue_attributes.each do |name, attributes|
+        found = attributes[:priority] || attributes["priority"] if name.to_s == queue
+      end
+      found
+    end
+
+    def self.delay_job?(job)
+      answer = @delay_jobs
+      return answer ? true : false unless answer.is_a?(Proc)
+
+      (answer.arity == 1 ? answer.call(job) : answer.call) ? true : false
     end
 
     def self.destroy_failed_jobs = @destroy_failed_jobs
@@ -147,15 +176,15 @@ module Delayed
 
   # `x.delay(options).m(args)`: the block is that call, made at once where `delay_jobs` is off, as the gem makes it.
   def self.enqueue_call(handler, options)
-    queue = options[:queue]
-    priority = options[:priority]
+    queue = options[:queue].nil? ? Worker.default_queue_name : options[:queue].to_s
+    priority = options[:priority] || Worker.queue_priority(queue) || Worker.default_priority
     job = Delayed::Job.new(
       handler: handler,
-      queue: queue.nil? ? Worker.default_queue_name : queue.to_s,
-      priority: priority.nil? ? Worker.default_priority : priority,
+      queue: queue,
+      priority: priority,
       run_at: options[:run_at]
     )
-    if Worker.delay_jobs
+    if Worker.delay_job?(job)
       job.run_at = Time.now.utc if job.run_at.nil?
       job.save
     else

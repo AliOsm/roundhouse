@@ -482,7 +482,8 @@ pub const GEM_CATALOG: &[GemClass] = &[
             ("default_priority=", GemTy::Untyped),
             ("default_queue_name", GemTy::Str),
             ("default_queue_name=", GemTy::Untyped),
-            ("delay_jobs", GemTy::Bool),
+            // A Proc as well.
+            ("delay_jobs", GemTy::Untyped),
             ("delay_jobs=", GemTy::Untyped),
             ("destroy_failed_jobs", GemTy::Bool),
             ("destroy_failed_jobs=", GemTy::Untyped),
@@ -490,6 +491,8 @@ pub const GEM_CATALOG: &[GemClass] = &[
             ("sleep_delay=", GemTy::Untyped),
             ("read_ahead", GemTy::Int),
             ("read_ahead=", GemTy::Untyped),
+            ("queue_attributes", GemTy::Untyped),
+            ("queue_attributes=", GemTy::Untyped),
         ],
         instance_methods: &[],
     },
