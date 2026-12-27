@@ -58,6 +58,11 @@ pub fn app() -> Overlay {
     lines << shop.name_before_last_save << shop.touches
     shop.items.create!(label: "x")
     lines << shop.touches
+    shop.name = "p"
+    shop.touch(:visited_at)
+    lines << find(shop.id).name << shop.changed
+    shop.tags.create!
+    lines << find(shop.id).name << shop.changed
     shop.boom = true
     begin
       shop.touch
@@ -80,7 +85,7 @@ want = [
   [true, false, ["updated_at", "visited_at"], false, false, true],
   ["updated_at"],
   ["name", "updated_at"],
-  "2020", true, 1, true, "b", 2, 3, []
+  "2020", true, 1, true, "b", 2, 3, "b", ["name"], "b", ["name"], []
 ]
 raise got.inspect unless got == want
 puts "touch passed"

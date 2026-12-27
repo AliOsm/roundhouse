@@ -3154,30 +3154,30 @@ module ActiveRecord
       true
     end
 
-    # The partial UPDATE writes every pending column (the one the call
-    # site assigned among them), so afterwards none of them is pending:
-    # the baseline moves to what was written. Left behind, a later
-    # assignment back to the old value (campfire's `decrement!` after an
-    # `increment!`) would match the stale baseline and never be written.
-    def touch_written
+    # Not every pending column: `names` and `updated_at` alone, as Rails' touch writes. Another change stays pending.
+    def touch_written(names)
       _raise_readonly_record_error if readonly?
       self.class.transaction do
         _enlist_direct_write
         fill_timestamps(false)
-        pending = changes_to_save
+        written = names.dup
+        written.push("updated_at") if self.class.schema_columns.include?(:updated_at) && !written.include?("updated_at")
+        changed = changes_to_save.select { |name, _pair| written.include?(name) }
         previous = _dirty_baseline
-        _adapter_update
+        @__write_only = written
+        begin
+          _adapter_update
+        ensure
+          @__write_only = nil
+        end
         if _dirty_baseline.nil?
           _note_touched
         else
-          @__last_saved_attributes = _attributes_snapshot
-          _clear_lazy_dirty
-          @__touched_updated_at = nil
-          @__unloaded_writes = nil
+          written.each { |name| clear_attribute_change(name) }
           @__forced_changes = nil
           # Not `previously_new_record?`, which a touch leaves as it was.
           unless @__touch_unnoted
-            @saved_changes = pending
+            @saved_changes = changed
             @__before_last_save = previous
           end
         end
@@ -3210,9 +3210,9 @@ module ActiveRecord
       @__touch_unnoted = false
     end
 
-    def touch_written_for_child
+    def touch_written_for_child(names)
       @__touch_unnoted = true
-      touch_written
+      touch_written(names)
     ensure
       @__touch_unnoted = false
     end
