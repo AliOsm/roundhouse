@@ -31,7 +31,8 @@ fn a_form_that_is_not_carried_is_reported() {
     assert!(errors_of("record.delay.scrape").is_empty(), "{:#?}", errors_of("record.delay.scrape"));
     for (call, why) in [
         ("record.delay.missing_message", "missing_message"),
-        ("DocumentMailer.delay.ready(\"a\")", "delay"),
+        ("DocumentMailer.delay.ready(\"a\")", "a mailer's `delay`"),
+        ("JSON.parse(\"{}\")[\"x\"].delay.tag(\"a\", 1, deep: 2)", "this form of `delay` is not modeled"),
         ("record.delay(attempts: 3).scrape", "delay"),
         ("record.delay.tag(\"a\", 1, deep: 2)", "delay"),
         ("record.delay.join(*[record, []])", "delay"),

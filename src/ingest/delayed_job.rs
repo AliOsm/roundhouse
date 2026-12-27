@@ -32,9 +32,7 @@ pub(crate) fn expand(app: &mut App) {
         let Some(job) = super::acts_as_votable::synthesize(&source, "<delayed_job>", "Delayed::Job", app) else { return };
         app.models.push(job);
     }
-    // An app's own `def delay` is what its calls reach.
-    let own = app.library_classes.iter().flat_map(|c| c.methods.iter()).chain(app.models.iter().flat_map(|m| m.methods()));
-    if own.into_iter().any(|m| m.name.as_str() == "delay") {
+    if defines_delay(app) {
         return;
     }
     let mailers = mailers(app);
@@ -42,6 +40,11 @@ pub(crate) fn expand(app: &mut App) {
     crate::lower::for_each_sided_hook_body(app, &mut |owner, side, body| {
         rewrite(body, side.filter(|_| owner.is_some_and(|o| models.contains(o))), &mailers);
     });
+}
+
+/// An app's own `def delay` is what its calls reach.
+fn defines_delay(app: &App) -> bool {
+    app.library_classes.iter().flat_map(|c| c.methods.iter()).chain(app.models.iter().flat_map(|m| m.methods())).any(|m| m.name.as_str() == "delay")
 }
 
 fn mailers(app: &App) -> crate::det::HashSet<String> {
@@ -175,7 +178,7 @@ fn delayed(e: &Expr, own: Option<MethodReceiver>, mailers: &crate::det::HashSet<
     Some(expr(ExprNode::Seq { exprs: stmts }))
 }
 
-/// The values a row is not written for, read off the types.
+/// The values a row is not written for, read off the types, and a `delay` left as written that no other report covers.
 pub(crate) fn refusals(app: &App) -> Vec<Diagnostic> {
     let mut out = Vec::new();
     if !app.models.iter().any(|m| m.name.0.as_str() == "Delayed::Job") {
@@ -183,7 +186,27 @@ pub(crate) fn refusals(app: &App) -> Vec<Diagnostic> {
     }
     let models: crate::det::HashSet<&str> = app.models.iter().map(|m| m.name.0.as_str()).collect();
     crate::lower::for_each_owned_hook_body_ref(app, &mut |_, body| find(body, &models, &mut out));
+    if !defines_delay(app) {
+        let mailers = mailers(app);
+        crate::lower::for_each_owned_hook_body_ref(app, &mut |_, body| left(body, &mailers, &mut out));
+    }
     out
+}
+
+fn left(e: &Expr, mailers: &crate::det::HashSet<String>, out: &mut Vec<Diagnostic>) {
+    e.node.for_each_child(&mut |child| left(child, mailers, out));
+    let ExprNode::Send { recv: Some(recv), method, .. } = &*e.node else { return };
+    if method.as_str() != "delay" {
+        return;
+    }
+    let mailer = matches!(&*recv.node, ExprNode::Const { path }
+        if mailers.contains(&path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("::")));
+    // Not a receiver of a known class: that `delay` is reported as a method it lacks.
+    if mailer {
+        out.push(Diagnostic::unsupported(e.span, None, "delayed_job", "a mailer's `delay`, whose message the gem's worker delivers, is not modeled"));
+    } else if matches!(&recv.ty, None | Some(Ty::Untyped | Ty::Var { .. })) {
+        out.push(Diagnostic::unsupported(e.span, None, "delayed_job", "this form of `delay` is not modeled"));
+    }
 }
 
 fn find(e: &Expr, models: &crate::det::HashSet<&str>, out: &mut Vec<Diagnostic>) {
