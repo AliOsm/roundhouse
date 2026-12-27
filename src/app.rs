@@ -119,6 +119,12 @@ pub struct ExcludedConstant {
     pub pattern: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Untyped {
+    Whole,
+    Elements,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct App {
     pub schema_version: u32,
@@ -141,6 +147,9 @@ pub struct App {
     /// (#617). Set for the Ruby family: Spinel trusts the RBS it ships.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pins_unresolved_params: bool,
+    /// Parameters by name, and returns (`None`). Not in the signatures, which the lowerings read: for the `.rbs` alone (#1652).
+    #[serde(skip)]
+    pub sidecar_untyped: BTreeMap<(ClassId, Symbol, crate::dialect::MethodReceiver, Option<Symbol>), Untyped>,
     /// `lower::ractor_shareable` rewrote `Ractor.make_shareable` and
     /// `&Ractor.shareable_proc` for a target without `Ractor`, so the
     /// analysis reports one it missed.
@@ -237,6 +246,15 @@ pub struct App {
     /// Their blocks are in [`App::gem_middleware_blocks`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub app_outermost_middlewares: Vec<String>,
+    /// `config.active_record.shard_resolver = <expr>` from `config/application.rb`,
+    /// preserved as Ruby source for CRuby/JRuby request-level shard routing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shard_resolver_source: Option<String>,
+    /// `run Rack::URLMap.new(...)` from the source app's `config.ru`, preserved
+    /// as Ruby source so CRuby/JRuby apps mounted under multiple prefixes (e.g.
+    /// `/` and `/circles`) serve and test through the same URLMap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_ru_url_map: Option<String>,
     /// The insertions it could not read, reported by analyze.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub gem_middleware_refusals: Vec<crate::diagnostic::Diagnostic>,
@@ -270,6 +288,9 @@ pub struct App {
     /// `RouteHelpers` methods a gem's load generates from its route tables (Devise's `new_session_path(resource_or_scope)`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub generated_route_helpers: Vec<crate::dialect::MethodDef>,
+    /// The calls those helpers come from: a generated method's own span is not in the app.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub generated_route_helper_calls: Vec<crate::span::Span>,
     /// Pins from `config/importmap.rb`, expanded (each
     /// `pin_all_from` has been resolved into explicit per-file
     /// pins via `app/javascript/**` walking). Consumed by the
@@ -1699,7 +1720,7 @@ impl App {
         for lc in self.library_classes.iter().filter(|lc| !lc.is_module) {
             included.extend(lc.includes.iter().cloned());
             let mut extends = Vec::new();
-            mixed(&mut lc.unknown_calls.iter(), "extend", &mut extends);
+            mixed(&mut lc.calls(), "extend", &mut extends);
             for m in extends {
                 extenders.entry(m).or_default().insert(lc.name.clone());
             }
@@ -1729,7 +1750,7 @@ impl App {
                     }
                 }
                 let mut extends = Vec::new();
-                mixed(&mut lc.unknown_calls.iter(), "extend", &mut extends);
+                mixed(&mut lc.calls(), "extend", &mut extends);
                 for m in extends {
                     extenders.entry(m.clone()).or_default().insert(lc.name.clone());
                     if seen.insert(m.clone()) {
@@ -1765,6 +1786,7 @@ impl App {
             models: Vec::new(),
             library_classes: Vec::new(),
             pins_unresolved_params: false,
+            sidecar_untyped: BTreeMap::new(),
             ractor_lowered: false,
             native_library_keywords: false,
             partial_rows: false,
@@ -1788,6 +1810,8 @@ impl App {
             gem_middleware_args: Default::default(),
             rack_env_writes: Default::default(),
             app_outermost_middlewares: Vec::new(),
+            shard_resolver_source: None,
+            config_ru_url_map: None,
             gem_middleware_refusals: Vec::new(),
             included_hoist_conflicts: Vec::new(),
             superclass_refusals: Vec::new(),
@@ -1799,6 +1823,7 @@ impl App {
             paperclip_bucket: false,
             paperclip_sources: Vec::new(),
             generated_route_helpers: Vec::new(),
+            generated_route_helper_calls: Vec::new(),
             importmap: None,
             engine_importmaps: Vec::new(),
             inertia: None,
@@ -2406,7 +2431,7 @@ pub(crate) fn include_ancestors(
 /// Whether a module runs `extend ActiveSupport::Concern` (or
 /// `self.extend`), which the ingest keeps as one of its unmodelled calls.
 pub(crate) fn extends_active_support_concern(lc: &crate::dialect::LibraryClass) -> bool {
-    lc.unknown_calls.iter().any(|call| {
+    lc.calls().any(|call| {
         let crate::expr::ExprNode::Send { recv, method, args, block: None, .. } = &*call.node else { return false };
         if !recv.as_ref().is_none_or(|r| matches!(&*r.node, crate::expr::ExprNode::SelfRef)) {
             return false;

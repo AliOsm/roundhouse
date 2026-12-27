@@ -384,6 +384,7 @@ pub fn census(stage: &str, app: &crate::App) {
         isolated_namespaces,
         migrations,
         pins_unresolved_params,
+        sidecar_untyped,
         ractor_lowered,
         partial_rows,
         boot_gem_constants,
@@ -402,6 +403,7 @@ pub fn census(stage: &str, app: &crate::App) {
         paperclip_stores,
         paperclip_sources,
         generated_route_helpers,
+        generated_route_helper_calls,
         relation_params,
         native_plans,
         extension_gems,
@@ -412,6 +414,8 @@ pub fn census(stage: &str, app: &crate::App) {
         unknown_association_targets,
         hidden_field_autocomplete,
         paperclip_bucket,
+        shard_resolver_source,
+        config_ru_url_map,
     } = app;
     let mut library_sizes = unit_sizes(library_classes);
     let mut model_sizes = unit_sizes(models);
@@ -562,6 +566,7 @@ pub fn census(stage: &str, app: &crate::App) {
         ("isolated_namespaces", live_delta(|| isolated_namespaces.clone())),
         ("migrations", live_delta(|| migrations.clone())),
         ("pins_unresolved_params", live_delta(|| pins_unresolved_params.clone())),
+        ("sidecar_untyped", live_delta(|| sidecar_untyped.clone())),
         ("ractor_lowered", live_delta(|| ractor_lowered.clone())),
         ("partial_rows", live_delta(|| partial_rows.clone())),
         ("boot_gem_constants", live_delta(|| boot_gem_constants.clone())),
@@ -580,6 +585,7 @@ pub fn census(stage: &str, app: &crate::App) {
         ("paperclip_stores", live_delta(|| paperclip_stores.clone())),
         ("paperclip_sources", live_delta(|| paperclip_sources.clone())),
         ("generated_route_helpers", live_delta(|| generated_route_helpers.clone())),
+        ("generated_route_helper_calls", live_delta(|| generated_route_helper_calls.clone())),
         ("relation_params", live_delta(|| relation_params.clone())),
         ("native_plans", live_delta(|| native_plans.clone())),
         ("extension_gems", live_delta(|| extension_gems.clone())),
@@ -590,6 +596,8 @@ pub fn census(stage: &str, app: &crate::App) {
         ("unknown_association_targets", live_delta(|| unknown_association_targets.clone())),
         ("hidden_field_autocomplete", live_delta(|| hidden_field_autocomplete.clone())),
         ("paperclip_bucket", live_delta(|| paperclip_bucket.clone())),
+        ("shard_resolver_source", live_delta(|| shard_resolver_source.clone())),
+        ("config_ru_url_map", live_delta(|| config_ru_url_map.clone())),
     ];
     let total: i64 = fields.iter().map(|(_, size)| size).sum();
     fields.sort_by_key(|(name, size)| (-size, *name));

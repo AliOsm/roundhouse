@@ -82,8 +82,7 @@ module ActionController
   REDIRECT_LINE_BREAK_PATTERN = /[\r\n\0\t]/.freeze
 
   # Puma's illegal-header rule: drop a key/value that cannot be one
-  # HTTP/1.1 line. Keys scan UTF-8 bytes; values walk characters and
-  # recognize the CRLF grapheme. CRuby/JRuby replace these portable
+  # HTTP/1.1 line. Both scan UTF-8 bytes. CRuby/JRuby replace these portable
   # predicates with regex checks in the target overlay.
   def self.header_key_ok?(k)
     return false if k.nil?
@@ -109,14 +108,21 @@ module ActionController
     # Nil is an unset (`headers["X-Rev"] = ENV["GIT_REVISION"]` when
     # the env is absent). Drop it; do not ask it for length.
     return false if v.nil?
-    n = v.length
+    # Not `v[i, 1]`: one new String per character of every response header (#1042).
+    bytes = v.bytes
+    n = bytes.length
     i = 0
     while i < n
-      c = v[i, 1].to_s
-      return false if c != "\t" && header_control?(c)
+      byte = bytes[i]
+      return false unless header_value_byte_ok?(byte)
       i += 1
     end
     true
+  end
+
+  # Not inline: TypeScript and Python type `bytes[i]` as nilable and refuse `<` on it.
+  def self.header_value_byte_ok?(byte)
+    (byte >= 32 || byte == 9) && byte != 127
   end
 
   def self.header_control?(c)
@@ -1283,6 +1289,13 @@ module ActionController
       nil
     end
 
+    # Explicit `()` as in `no_store`.
+    def expires_now
+      @cache_control.clear()
+      @cache_control.no_cache = true
+      nil
+    end
+
     def set_header(name, value)
       @headers[name] = value
       value
@@ -1395,11 +1408,11 @@ module ActionController
       nil
     end
 
-    # A single-slash path (`/login`, not protocol-relative `//host`)
-    # joined to the request's protocol and host. Anything else — an
+    # A query alone (`?page=2`) or a single-slash path (`/login`, not
+    # protocol-relative `//host`) joined to the request's protocol and host. Anything else — an
     # absolute URL, `//host`, a path with no host to join — is unchanged.
     def absolute_redirect_location(loc)
-      return loc unless loc.start_with?("/") && !loc.start_with?("//")
+      return loc unless loc.start_with?("?") || (loc.start_with?("/") && !loc.start_with?("//"))
       url_from_path(loc)
     end
 
@@ -1427,7 +1440,7 @@ module ActionController
     # shape, and the host half alone does not cover it. Anything else
     # with no authority is refused too. Rails first joins a scheme-less
     # string to the request URL, so it refuses a bare `foo` as host
-    # `hostfoo` but lets `#fragment` or `?q` through; here those are
+    # `hostfoo` but lets `#fragment` through; here it is
     # refused, the stricter side of that difference.
     def same_host_location(loc)
       host = ActionController.location_host(loc)
@@ -1440,9 +1453,14 @@ module ActionController
                       ActionController.url_host_without_port(req_host.downcase)
                 end
       unless allowed
-        raise ArgumentError, "Unsafe redirect to \"" + loc + "\", pass allow_other_host: true to redirect anyway."
+        refuse_redirect("Unsafe redirect to \"" + loc + "\", pass allow_other_host: true to redirect anyway.")
       end
       loc
+    end
+
+    # The Ruby family raises Rails' own class (`action_controller_head.rb`), which no strict target has.
+    def refuse_redirect(message)
+      raise ArgumentError, message
     end
 
     def request_host_for_redirect

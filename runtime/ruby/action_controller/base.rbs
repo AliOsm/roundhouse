@@ -7,6 +7,7 @@ module ActionController
   def self.header_key_ok?: (String? k) -> bool
   def self.header_key_byte_ok?: (Integer byte) -> bool
   def self.header_value_ok?: (String? v) -> bool
+  def self.header_value_byte_ok?: (Integer byte) -> bool
   def self.header_control?: (String c) -> bool
   def self.sanitize_location: (String path) -> String
   def self.first_requested_format: (Array[String] accepted, Array[String] order) -> String
@@ -257,6 +258,7 @@ module ActionController
                       ?stale_while_revalidate: Integer, ?stale_if_error: Integer,
                       ?immutable: bool) -> void
     def no_store: () -> nil
+    def expires_now: () -> nil
     def cache_control_max_age: () -> Integer
     def cache_control_public: () -> bool
     def set_header: (String name, String value) -> String
@@ -274,6 +276,7 @@ module ActionController
     def request_for_csrf: () -> untyped
     def absolute_redirect_location: (String loc) -> String
     def same_host_location: (String loc) -> String
+    def refuse_redirect: (String message) -> void
     def request_host_for_redirect: () -> String
     def default_url_options: () -> Hash[Symbol, String]
     def request_protocol_for_url: () -> String

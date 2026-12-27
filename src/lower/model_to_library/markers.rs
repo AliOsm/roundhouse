@@ -135,14 +135,8 @@ pub(super) fn push_dom_prefix_method(methods: &mut Vec<MethodDef>, model: &Model
 /// `User#to_param` answers the username). Skipped for abstract models
 /// like the other instance-shaped synthesizers.
 ///
-/// `@id.to_s` (the declared key's slot, under `self.primary_key = …`),
-/// not `id&.to_s`: the ivar is the lowered id slot every model carries, and on a persisted record — the only kind a URL
-/// helper ever renders — the two are byte-identical. (For an unsaved
-/// record Rails answers nil where this answers ""; no corpus call
-/// site reaches that.) Belongs to every target: the definition that
-/// existed before lived in the CRuby overlay's core_ext, which the
-/// strict targets never apply — so campfire's avatar helper
-/// (`Zlib.crc32(user.to_param)`) 500'd every avatar on the binary.
+/// `@id.to_s` of the declared key's slot (`self.primary_key = ...`), nil for an unsaved record where the slot holds a nil
+/// till then (#1478). A strict target's slot holds 0 or "", so there it is that text.
 pub(super) fn push_to_param_method(methods: &mut Vec<MethodDef>, model: &Model, table: Option<&crate::schema::Table>) {
     if is_primary_abstract_class(model) {
         return;
@@ -153,6 +147,23 @@ pub(super) fn push_to_param_method(methods: &mut Vec<MethodDef>, model: &Model, 
     {
         return;
     }
+    // `@cityhash` under `self.primary_key = "cityhash"`, or under a composite table whose key a reopen or ancestor declared.
+    let key = model.primary_key.clone().or_else(|| composite_key(table)).unwrap_or_else(|| Symbol::from("id"));
+    let nil_until_saved = table.is_some_and(|t| t.columns.iter().any(|c| c.name == key && c.nil_until_saved));
+    let of_key = |method: &str, ty: Ty| {
+        let slot = Expr::new(Span::synthetic(), ExprNode::Ivar { name: key.clone() });
+        let send = ExprNode::Send { recv: Some(slot), method: Symbol::from(method), args: Vec::new(), block: None, parenthesized: false };
+        with_ty(Expr::new(Span::synthetic(), send), ty)
+    };
+    let text = of_key("to_s", Ty::Str);
+    let (body, returns) = if nil_until_saved {
+        let returns = Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() };
+        let nil = with_ty(Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Nil }), Ty::Nil);
+        let node = ExprNode::If { cond: of_key("nil?", Ty::Bool), then_branch: nil, else_branch: text };
+        (with_ty(Expr::new(Span::synthetic(), node), returns.clone()), returns)
+    } else {
+        (text, Ty::Str)
+    };
     methods.push(MethodDef {
         visibility: crate::dialect::MethodVisibility::Public,
         unsupported_formals: None,
@@ -161,25 +172,8 @@ pub(super) fn push_to_param_method(methods: &mut Vec<MethodDef>, model: &Model, 
         name: Symbol::from("to_param"),
         receiver: MethodReceiver::Instance,
         params: Vec::new(),
-        body: with_ty(
-            Expr::new(
-                Span::synthetic(),
-                ExprNode::Send {
-                    // The key column's slot: `@cityhash` under `self.primary_key = "cityhash"`,
-                    // or under a composite table whose key a reopen or ancestor declared.
-                    recv: Some(Expr::new(
-                        Span::synthetic(),
-                        ExprNode::Ivar { name: model.primary_key.clone().or_else(|| composite_key(table)).unwrap_or_else(|| Symbol::from("id")) },
-                    )),
-                    method: Symbol::from("to_s"),
-                    args: Vec::new(),
-                    block: None,
-                    parenthesized: false,
-                },
-            ),
-            Ty::Str,
-        ),
-        signature: Some(fn_sig(vec![], Ty::Str)),
+        body,
+        signature: Some(fn_sig(vec![], returns)),
         effects: EffectSet::default(),
         enclosing_class: Some(model.name.0.clone()),
         kind: AccessorKind::Method,
@@ -2075,20 +2069,23 @@ fn push_belongs_to_touches(methods: &mut Vec<MethodDef>, model: &Model) {
             ));
         }
         // A stamped column has to reach the row with the timestamp, so
-        // that form finishes with the whole-row `touch_written`, at once.
+        // that form finishes with `touch_written`, at once.
         // The bare form is Rails' `touch_later`: inside the save's
         // transaction the parent is stamped once, just before COMMIT,
         // however many of this record's hooks (and its siblings') asked
         // (runtime/ruby/active_record/connection.rb); outside one, and on
         // a strict target (base.rb), it is `touch`, which writes
         // `updated_at` alone, as Rails' does.
-        let finish = if matches!(touch, Touch::Column(_)) { "touch_written" } else { "touch_later" };
+        let (finish, args) = match touch {
+            Touch::Column(col) => ("touch_written_for_child", vec![crate::lower::column_ops::column_names(span, std::slice::from_ref(col))]),
+            _ => ("touch_later", vec![]),
+        };
         guarded.push(Expr::new(
             span,
             ExprNode::Send {
                 recv: Some(read_local()),
                 method: Symbol::from(finish),
-                args: vec![],
+                args,
                 block: None,
                 parenthesized: false,
             },

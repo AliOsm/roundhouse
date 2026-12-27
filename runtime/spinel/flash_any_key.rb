@@ -134,6 +134,19 @@ module ActionDispatch
       nil
     end
 
+    def clear
+      @notice = nil
+      @alert = nil
+      @others = {}
+      @discard = []
+      self
+    end
+
+    def update(other)
+      other.each { |k, v| self[k] = v }
+      self
+    end
+
     def length
       n = @others.size
       n += 1 if !@notice.nil?
@@ -150,6 +163,16 @@ module ActionDispatch
 
     def empty?
       @notice.nil? && @alert.nil? && @others.empty?
+    end
+
+    def clear
+      @notice = nil
+      @alert = nil
+      @notice_was = nil
+      @alert_was = nil
+      @others.clear
+      @discard.clear
+      self
     end
 
     def keys

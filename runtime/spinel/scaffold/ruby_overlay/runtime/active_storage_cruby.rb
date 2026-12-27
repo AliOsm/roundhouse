@@ -69,6 +69,17 @@ module ActiveStorage
       end
       nil
     end
+
+    # Rails reads 5 MB at a time, so a caller never holds a large file whole.
+    def download(key)
+      return File.binread(path_for(key)) unless block_given?
+
+      File.open(path_for(key), "rb") do |file|
+        while (chunk = file.read(5 * 1024 * 1024))
+          yield chunk
+        end
+      end
+    end
   end
 
   class Blob
@@ -556,6 +567,10 @@ module ActiveStorage
       BlobAttachmentsRelation.new(self)
     end
 
+    def download(&block)
+      Blob.service.download(@key, &block)
+    end
+
     # Rails' `ActiveStorage::Blob#open(tmpdir: nil, &block)`: streams the
     # blob's bytes into a Tempfile, rewinds, yields it, and unlinks on exit.
     def open(tmpdir: nil, &block)
@@ -772,6 +787,12 @@ module ActiveStorage
     end
   end
 
+  class Attached
+    def download(&block)
+      blob&.download(&block)
+    end
+  end
+
   # Full Enumerable & block/enumerator parity on CRuby for `has_many_attached`
   # and `<attr>_attachments` proxies (e.g. `ActionText::RichText#embeds_attachments`).
   class AttachedMany
@@ -844,7 +865,9 @@ module ActionText
           GlobalID::Locator.locate(uri, opts)
         rescue ActiveRecord::RecordNotFound
           return nil
-        rescue NameError
+        rescue NameError => e
+          # Not every NameError: one raised inside the model's own finder is the app's bug, not an unknown model.
+          raise if e.is_a?(NoMethodError) || !uri.split(%r{[/:]+}).include?(e.name.to_s)
           nil
         end
         return located unless located.nil?

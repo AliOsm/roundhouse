@@ -155,6 +155,12 @@ module ActionDispatch
       end
     end
 
+    # The verb the client sent: what a `_method` parameter put in its place is `request_method`.
+    def method(*args)
+      return super unless args.empty?
+      @env["rack.methodoverride.original_method"] || request_method
+    end
+
     def get? = request_method == "GET"
     def post? = request_method == "POST"
     # Do not route `put?` through `request_method` — that helper upcases,
@@ -172,8 +178,16 @@ module ActionDispatch
     # that runs is the one still missing it.
     def head? = request_method == "HEAD"
 
+    def path_info
+      p = @env["PATH_INFO"].to_s
+      p.empty? ? "/" : p
+    end
+
     def path
-      @env["PATH_INFO"] || "/"
+      sn = script_name
+      pi = path_info
+      # Not `path_info`'s root under a mount: Rails answers `/tenant`, not `/tenant/`.
+      sn.empty? ? pi : "#{sn.chomp("/")}#{@env["PATH_INFO"]}"
     end
 
     def query_string
@@ -190,11 +204,6 @@ module ActionDispatch
 
     def fullpath
       query_string.empty? ? path : "#{path}?#{query_string}"
-    end
-
-    # Rack's PATH_INFO, which `path` reads here.
-    def path_info
-      path
     end
 
     # No middleware rewrites paths here, so original_* == current.
@@ -592,51 +601,6 @@ module ActionController
     def request=(value)
       @_request = value
     end
-
-    # Rails 7+ `ActionController::Redirecting#url_from(location)`:
-    # returns `location` when it is a safe internal URL (relative path or
-    # same-origin http/https URL matching this request's host and port),
-    # and `nil` for foreign hosts, non-HTTP(S) schemes, or malformed URIs.
-    def url_from(location)
-      return nil if location.nil?
-      str = location.to_s
-      return nil if str.strip.empty?
-      # Reject protocol-relative ("//host") and backslash-prefixed ("/\host")
-      # bypass forms before URI parsing.
-      return nil if str.start_with?("//", "/\\", "\\")
-      uri = URI.parse(str)
-      return nil if uri.userinfo || uri.opaque
-      if uri.scheme.nil? && uri.host.nil?
-        return str
-      end
-      return nil unless uri.scheme == "http" || uri.scheme == "https"
-      return nil if uri.host.nil? || uri.host.empty?
-
-      req = request
-      req_hostport = if req && req.respond_to?(:host) && !req.host.to_s.empty?
-        req.host.to_s
-      else
-        request_host_for_redirect.to_s
-      end
-      req_host = ActionController.url_host_without_port(req_hostport)
-      req_port = ActionController.url_port_of(req_hostport)
-      req_proto = if req && req.respond_to?(:protocol) && !req.protocol.to_s.empty?
-        req.protocol.to_s.delete_suffix("://")
-      else
-        request_protocol_for_url.delete_suffix("://")
-      end
-      return nil if req_host.empty?
-      return nil unless uri.host.casecmp?(req_host)
-      return nil unless uri.scheme.casecmp?(req_proto)
-
-      uri_port = uri.port
-      expected_port = req_port.empty? ? (req_proto == "https" ? 443 : 80) : req_port.to_i
-      return nil unless uri_port == expected_port
-
-      str
-    rescue URI::InvalidURIError
-      nil
-    end
   end
 
   # Per-request context reachable from module-function helpers. Rails
@@ -845,6 +809,121 @@ if defined?(Mime::Type) && Mime::Type.const_defined?(:CANONICAL, false) && Mime:
 
       def self.lookup_by_extension(extension)
         RH_BY_EXTENSION[extension.to_s]
+      end
+    end
+  end
+end
+
+module ActionDispatch
+  module Http
+    # Rails' `ActionDispatch::Http::UploadedFile.new(tempfile:, filename:, type:, head:)`
+    # alongside Roundhouse's internal 3-argument `(data, original_filename, content_type)`
+    # constructor, plus IO-compatible `read(length = nil, outbuf = nil)` / `rewind` / `eof?`.
+    class UploadedFile
+      attr_accessor :original_filename, :content_type, :headers
+
+      def initialize(data_or_hash, original_filename = nil, content_type = nil)
+        @read_pos = 0
+        if data_or_hash.is_a?(Hash) && original_filename.nil? && content_type.nil?
+          tf = data_or_hash[:tempfile] || data_or_hash["tempfile"]
+          raise ArgumentError, ":tempfile is required" if tf.nil?
+          @tempfile = tf
+          @original_filename = data_or_hash[:filename] || data_or_hash["filename"]
+          @original_filename = @original_filename.dup.force_encoding(Encoding::UTF_8) if @original_filename.is_a?(String)
+          @content_type = data_or_hash[:type] || data_or_hash["type"]
+          @headers = data_or_hash[:head] || data_or_hash["head"]
+          @data = nil
+        else
+          @data = data_or_hash.nil? ? "".b : data_or_hash.to_s
+          @original_filename = original_filename
+          @content_type = content_type
+          @headers = nil
+          @tempfile = nil
+        end
+      end
+
+      def tempfile
+        @tempfile ||= UploadedTempfile.new(@data, @original_filename)
+      end
+
+      def to_io
+        tempfile.respond_to?(:to_io) ? tempfile.to_io : tempfile
+      end
+
+      def path
+        tempfile.path
+      end
+      alias to_path path
+
+      def read(length = nil, outbuf = nil)
+        if !@tempfile.nil? && @data.nil?
+          if outbuf.nil?
+            length.nil? ? @tempfile.read : @tempfile.read(length)
+          else
+            @tempfile.read(length, outbuf)
+          end
+        else
+          bytes = @data.to_s
+          if length.nil?
+            chunk = @read_pos >= bytes.bytesize ? "".b : bytes.byteslice(@read_pos, bytes.bytesize - @read_pos)
+            @read_pos = bytes.bytesize
+          else
+            if @read_pos >= bytes.bytesize && length > 0
+              outbuf.clear if outbuf
+              return nil
+            end
+            chunk = bytes.byteslice(@read_pos, length) || "".b
+            @read_pos += chunk.bytesize
+          end
+          if outbuf.nil?
+            chunk
+          else
+            outbuf.replace(chunk)
+          end
+        end
+      end
+
+      def rewind
+        @read_pos = 0
+        @tempfile.rewind if !@tempfile.nil? && @tempfile.respond_to?(:rewind)
+        0
+      end
+
+      def eof?
+        if !@tempfile.nil? && @data.nil?
+          @tempfile.respond_to?(:eof?) ? @tempfile.eof? : false
+        else
+          @read_pos >= @data.to_s.bytesize
+        end
+      end
+
+      def close(unlink_now = false)
+        if !@tempfile.nil? && @tempfile.respond_to?(:close)
+          @tempfile.respond_to?(:close!) && unlink_now ? @tempfile.close! : @tempfile.close
+        end
+      end
+
+      def size
+        if !@tempfile.nil? && @data.nil?
+          @tempfile.respond_to?(:size) ? @tempfile.size : File.size(@tempfile.path)
+        else
+          @data.to_s.bytesize
+        end
+      end
+
+      def self.copy_stream(src, dst)
+        if src.is_a?(ActionDispatch::Http::UploadedFile)
+          data = src.read.to_s
+          if dst.is_a?(String)
+            File.binwrite(dst.to_s, data)
+          elsif !dst.respond_to?(:write) && dst.respond_to?(:to_path)
+            File.binwrite(dst.to_path.to_s, data)
+          else
+            ::IO.copy_stream(::StringIO.new(data), dst)
+          end
+        else
+          ::IO.copy_stream(src, dst)
+        end
       end
     end
   end
