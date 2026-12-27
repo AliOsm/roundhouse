@@ -329,18 +329,20 @@ module Rails
           len = s.length
           while i < len
             ch = s[i]
-            if ch == "\\"
-              i += 2
-            elsif ch == "("
+            if ch == "("
               depth += 1
               i += 1
             elsif ch == ")"
               depth -= 1 if depth > 0
               i += 1
+            elsif ch == "/" || ch == "." || ch == "|"
+              i += 1
             elsif (ch == ":" || ch == "*") && (m = s.match(/\G\w+/, i + 1))
               name = m[0]
               all << name
               optional << name if depth > 0
+              i = m.end(0)
+            elsif (m = s.match(/\G(?:[\w%\-~!$&'*+,;=@]|\\[:()])+/, i))
               i = m.end(0)
             else
               i += 1

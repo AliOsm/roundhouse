@@ -2264,8 +2264,12 @@ module ActiveRecord
         if @held_ivar && @owner.instance_variable_defined?(@held_ivar)
           held = @owner.instance_variable_get(@held_ivar)
           if held.is_a?(Array) && value.is_a?(Array)
-            kept = held.select { |h| value.any? { |v| v.equal?(h) } }
-            @owner.instance_variable_set(@held_ivar, kept.empty? ? nil : kept)
+            unless value.equal?(held)
+              keep_ids = {}
+              value.each { |v| keep_ids[v.object_id] = true }
+              kept = held.select { |h| keep_ids[h.object_id] }
+              @owner.instance_variable_set(@held_ivar, kept.empty? ? nil : kept)
+            end
           else
             @owner.instance_variable_set(@held_ivar, nil)
           end
