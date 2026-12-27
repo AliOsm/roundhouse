@@ -200,6 +200,7 @@ fn tiny_blog_round_trips() {
         initializer_defs: Vec::new(),
         gem_package_settings: Vec::new(),
         auto_source_gems: Vec::new(),
+        auto_source_extenders: Vec::new(),
         extension_gems: Vec::new(),
         gem_load_statements: Vec::new(),
         gem_loaded_files: Default::default(),
@@ -274,6 +275,7 @@ fn tiny_blog_round_trips() {
         helper_diagnostics: None,
         unknown_association_targets: Vec::new(),
         helper_modules: Default::default(),
+        helper_views: Default::default(),
         job_plans: Vec::new(),
         native_plans: Vec::new(),
         queue_adapter: None,
@@ -341,6 +343,7 @@ fn tiny_blog_round_trips() {
         root: String::new(),
         app_roots: vec!["app".to_string()],
         isolated_namespaces: Vec::new(),
+        excluded_constants: Vec::new(),
         spinel_int_overflow: None,
     };
 

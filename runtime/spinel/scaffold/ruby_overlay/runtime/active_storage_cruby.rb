@@ -829,8 +829,29 @@ module ActionText
     def self.from_attachable_sgid(sgid, options = {})
       token = sgid.to_s
       return nil if token.empty?
-      model_name = ActionText::SignedGlobalId.model_of(token)
-      id = ActionText::SignedGlobalId.id_of(token)
+      opts = options.is_a?(Hash) ? options.merge(for: LOCATOR_NAME) : { for: LOCATOR_NAME }
+      purpose = opts[:for].to_s
+      uri = if defined?(GlobalID::Locator) && GlobalID::Locator.respond_to?(:verified_signed_uri)
+        GlobalID::Locator.verified_signed_uri(token, purpose)
+      else
+        ActionText::SignedGlobalId.verified_uri(token)
+      end
+      return nil if uri.nil? || uri.empty?
+      if defined?(GlobalID::Locator) && GlobalID::Locator.respond_to?(:locate)
+        gid = defined?(GlobalID) && GlobalID.respond_to?(:parse) ? GlobalID.parse(uri) : nil
+        custom_locator = gid && GlobalID::Locator.respond_to?(:find_locator) && !GlobalID::Locator.find_locator(gid.app).nil?
+        located = begin
+          GlobalID::Locator.locate(uri, opts)
+        rescue ActiveRecord::RecordNotFound
+          return nil
+        rescue NameError
+          nil
+        end
+        return located unless located.nil?
+        return nil if custom_locator || opts.key?(:only)
+      end
+      model_name = ActionText::SignedGlobalId.model_in(uri)
+      id = ActionText::SignedGlobalId.id_in(uri)
       return nil if model_name.empty? || id == 0
       return ActiveStorage::Blob.find_by(id: id) if model_name == "ActiveStorage::Blob"
       located = ActionText::Attachable.locate(model_name, id)

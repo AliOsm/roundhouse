@@ -1228,6 +1228,7 @@ pub(super) fn ingest_model_body_items(
                             unless_cond: None,
                             message: None,
                             message_key: None,
+                            message_translation: None,
                         })
                         .collect()
                 } else {
@@ -1888,6 +1889,7 @@ pub(super) fn ingest_model_body_item(
                         unless_cond,
                         message: None,
                         message_key: None,
+                        message_translation: None,
                     },
                     leading_comments,
                     leading_blank_line: false,
@@ -2543,6 +2545,7 @@ pub(super) fn expand_enum_decl(
                         unless_cond,
                         message: None,
                         message_key: None,
+                        message_translation: None,
                     },
                     leading_comments: Vec::new(),
                     leading_blank_line: false,
@@ -4954,6 +4957,11 @@ impl ClassConsts {
     /// or class, its own body defines nothing by that name, and no app
     /// class or module defines it either (which covers every app
     /// superclass and included module, however deep).
+    /// The app defines a `name` that code in this body, a concern's `included do` included, could mean by it.
+    pub(super) fn app_defines(&self, name: &str) -> bool {
+        self.defined_names.contains(name) || self.app_nested_names.contains(name)
+    }
+
     pub(super) fn resolves_at_top_level(&self, first: &str) -> bool {
         self.top_level && !self.defined_names.contains(first) && !self.app_nested_names.contains(first)
     }
@@ -7000,6 +7008,7 @@ fn unrolled_validations(expr: &Expr) -> Option<Vec<crate::dialect::Validation>> 
                 unless_cond: unless_cond.clone(),
                 message: message.clone(),
                 message_key: None,
+                message_translation: None,
             })
             .collect(),
     )
@@ -7114,6 +7123,7 @@ fn unrolled_association(expr: &Expr, owner: &ClassId) -> Option<crate::dialect::
                 .unwrap_or_else(|| Symbol::from(format!("{name_str}_id"))),
             foreign_key_explicit,
             optional: optional.unwrap_or(false),
+            optional_unwritten: optional.is_none(),
             polymorphic: polymorphic.unwrap_or(false),
             polymorphic_targets: Vec::new(),
             default: None,
@@ -7434,6 +7444,7 @@ fn parse_association(
     let mut source_type: Option<String> = None;
     let mut dependent: Option<Dependent> = None;
     let mut optional: Option<bool> = None;
+    let mut required: Option<bool> = None;
     let mut join_table: Option<String> = None;
     let mut association_foreign_key: Option<String> = None;
     let mut scope: Option<crate::expr::Expr> = None;
@@ -7586,6 +7597,9 @@ fn parse_association(
                         .and_then(|l| l.body())
                         .and_then(|b| ingest_expr(&b, file).ok());
                 }
+                "required" if method == "belongs_to" && class_consts.truthiness(&value).is_some() => {
+                    required = class_consts.truthiness(&value);
+                }
                 // Options that change what Rails does and that nothing here
                 // models: reported rather than dropped silently.
                 "index_errors" | "counter_cache" | "validate" | "required" | "before_add" | "after_add"
@@ -7734,7 +7748,9 @@ fn parse_association(
                 .map(|s| Symbol::from(s.as_str()))
                 .unwrap_or_else(|| Symbol::from(format!("{name_str}_id"))),
             foreign_key_explicit,
-            optional: optional.unwrap_or(false),
+            // `required:` replaces an `optional:` beside it, whichever is written first.
+            optional: required.map(|r| !r).or(optional).unwrap_or(false),
+            optional_unwritten: required.or(optional).is_none(),
             polymorphic: polymorphic.unwrap_or(false),
             // Filled by `resolve_polymorphic_targets` once every
             // model's inverse `as:` declarations are ingested.

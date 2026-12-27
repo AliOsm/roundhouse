@@ -143,6 +143,7 @@ module ActiveRecord
     def _assign_unlisted_attribute: (Symbol name, untyped value) -> nil
     def _unknown_mass_attribute: (String name) -> nil
     def read_attribute: (Symbol | String name) -> untyped
+    def attribute_present?: (Symbol | String name) -> bool
     def write_attribute: (Symbol name, untyped value) -> untyped
     def slice: (*(Symbol | String | Array[Symbol | String]) names) -> Hash[String, untyped]
     def saved_changes?: () -> bool
@@ -152,6 +153,7 @@ module ActiveRecord
     def self.schema_column_types: () -> Hash[Symbol, Symbol]
     def self.schema_integer_query_limits: () -> Hash[Symbol, Integer]
     def self.schema_decimal_scales: () -> Hash[Symbol, Integer]
+    def self._no_raw_params?: (untyped value) -> bool
     def self._decimal_value: (Symbol _column, untyped value) -> untyped
     def self._condition_model: (String _name) -> Base?
     def self.schema_uuid_query_columns: () -> Array[Symbol]
@@ -282,6 +284,7 @@ module ActiveRecord
     def self.one?: () -> bool
     def self.or: (Relation other) -> Relation
     def self.order: (*(String | Symbol | Hash[Symbol, Symbol | Hash[Symbol, Symbol]]) parts) -> Relation
+    def self.in_order_of: (Symbol | String column, Array[untyped] values, ?filter: bool) -> Relation
     def self.pick: (*(String | Symbol) cols) -> untyped
     def self.pluck: (*(String | Symbol | Arel::Nodes::SqlLiteral) cols) -> Array[untyped]
     def self.preload: (*(Symbol | Hash[Symbol, Symbol | EagerFilter]) names) -> Relation
@@ -336,6 +339,7 @@ module ActiveRecord
     def self.first: () -> Base?
     def self.take: () -> Base?
     def self._hydrate_all: (String sql) -> Array[Base]
+    def self.find_by_sql: (String | Array[untyped] sql) ?{ (Base) -> void } -> Array[Base]
     def self.preload_associations: (Array[untyped] _records, Array[untyped] _specs, ?Relation? _query) -> void
     def self._adapter_all: () -> Array[Base]
     def self._adapter_find_by_id: (Integer id) -> Base?

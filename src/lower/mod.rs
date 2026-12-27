@@ -33,6 +33,7 @@ pub mod chain;
 pub mod controller;
 pub mod controller_test;
 pub mod nil_operand;
+pub mod time_iso8601;
 pub mod fixtures;
 pub(crate) mod forwarding;
 pub mod functionalize;
@@ -108,6 +109,7 @@ pub mod dead_default;
 pub mod errors_add;
 pub mod errors_full_messages;
 pub mod errors_safe_nav;
+mod safe_nav_bind;
 mod safe_nav_false;
 pub mod human_attribute_name;
 pub mod i18n_translate;
@@ -225,9 +227,11 @@ pub mod oj;
 pub mod ruby_family_gems;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod gem_refusal;
+pub(crate) mod native_binding;
 pub mod constantize;
 pub mod rooted_constants;
 pub mod params_residue;
+mod forbid_raw_params;
 pub mod params_permit;
 pub mod normalizes;
 pub mod relation_select_block;
@@ -235,6 +239,7 @@ pub mod send_dispatch;
 pub mod record_slice;
 pub mod relation_counted_terminal;
 pub(crate) mod secure_password;
+pub mod active_storage_targets;
 pub mod attached;
 pub mod attachment_model;
 pub mod attached_url;
@@ -400,7 +405,8 @@ const POST_ANALYZE_PASS_ORDER: &[(&str, &[&str])] = &[
     // Reads the analyzer's nested request-params types before any pass rewrites the controller bodies that carry them.
     ("params_residue", &["bool_fold"]),
     // After the ledger, which reads the calls this rewrites; before the controller lowering turns `params` into `@params`.
-    ("params_permit", &["params_residue"]),
+    ("forbid_raw_params", &["params_residue"]),
+    ("params_permit", &["params_residue", "forbid_raw_params"]),
     ("params_value_reads", &["params_permit"]),
     // Not with `symbolize_keys`: by then `update!(settings: …)`, which says a merge goes into a JSON column, is taken apart.
     ("deep_merge", &["forwarding_keywords", "params_value_reads"]),
@@ -836,7 +842,8 @@ const POST_ANALYZE_PASS_ORDER: &[(&str, &[&str])] = &[
     // rather than an undefined `EMAIL_REGEXP` identifier.
     ("stdlib_regexp_consts", &[]),
     // Not earlier: the passes above match `a&.b` as `a && a.b`.
-    ("safe_nav_false", &["stdlib_regexp_consts"]),
+    ("safe_nav_bind", &["stdlib_regexp_consts"]),
+    ("safe_nav_false", &["safe_nav_bind"]),
     // Last: the passes above read a condition as the app wrote it.
     ("condition_assign", &["safe_nav_false"]),
 ];
@@ -990,6 +997,11 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     ran!("forwarding_keywords");
     diags.extend(params_residue::apply_params_residue_ledger(app));
     ran!("params_residue");
+    // Before `params_permit`, which writes a `permit` and the raw read it was called on alike.
+    if target.has_runtime_relation() {
+        forbid_raw_params::apply_forbid_raw_params(app);
+    }
+    ran!("forbid_raw_params");
     params_permit::apply_params_permit_lowering(app);
     ran!("params_permit");
     controller_to_library::params::lower_value_reads(
@@ -1238,6 +1250,9 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     params_permit::apply_keyed_calls_on_parameters(app);
     ran!("params_keyed_calls");
     diags.extend(as_json_poro::implicit_serializer_renders(app));
+    if !target.has_runtime_relation() {
+        diags.extend(as_json_poro::rooted_resources(app, target));
+    }
     as_json_poro::apply_as_json_synthesis(app, registry);
     ran!("as_json_poro");
     diags.extend(active_model_model::apply_active_model_model_synthesis(app));
@@ -1308,6 +1323,8 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     ran!("respond_to");
     lower_stdlib_regexp_consts(app);
     ran!("stdlib_regexp_consts");
+    diags.extend(safe_nav_bind::apply(app, target));
+    ran!("safe_nav_bind");
     safe_nav_false::apply(app, target);
     ran!("safe_nav_false");
     condition_assign::apply(app, target);
@@ -2240,22 +2257,9 @@ pub fn module_funcs_to_library_class(
         })
         .collect();
     LibraryClass {
-        name: ClassId(crate::ident::Symbol::from(name)),
         is_module: true,
-        parent: None,
-        parent_span: Default::default(),
-        includes: Vec::new(),
-        include_spans: Vec::new(),
-        include_statements: Vec::new(),
-        ran: Vec::new(),
         methods,
-        nullable_columns: Vec::new(),
-        unopened_name_segments: Vec::new(),
-        origin: None,
-        constants: Vec::new(),
-        conditional_definitions: Vec::new(),
-        unknown_calls: Vec::new(),
-        class_ivar_initializers: Vec::new(),
+        ..LibraryClass::new(ClassId(crate::ident::Symbol::from(name)))
     }
 }
 

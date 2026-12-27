@@ -877,6 +877,14 @@ module ActiveRecord
       self[key]
     end
 
+    # Not `present?`: a String of spaces and `false` are present here.
+    def attribute_present?(name)
+      value = read_attribute(name)
+      return false if value.nil?
+      return !value.empty? if value.is_a?(String) || value.is_a?(Array) || value.is_a?(Hash)
+      true
+    end
+
     def write_attribute(name, value)
       self[name] = value
     end
@@ -937,6 +945,13 @@ module ActiveRecord
 
     def self.schema_decimal_scales
       {}
+    end
+
+    def self._no_raw_params?(value)
+      if value.is_a?(Hash) && !value.empty? && !Rails.application.action_controller_permit_all_parameters
+        raise ActiveModel::ForbiddenAttributesError
+      end
+      value.nil?
     end
 
     # A model with a decimal column answers its BigDecimal instead.
@@ -1616,6 +1631,10 @@ module ActiveRecord
     def _lock_row(lock)
       return nil unless Db.adapter_name == "postgresql"
       return nil unless persisted?
+      # Not in `lock!`: SQLite's reload drops the edits, as it always has.
+      if has_changes_to_save?
+        raise "Locking a record with unpersisted changes is not supported. Use `save` to persist the changes, or `reload` to discard them explicitly. Changed attributes: #{changed.inspect.delete("[]")}."
+      end
       return nil if lock == false
       clause = lock.is_a?(String) ? lock : "FOR UPDATE"
       key = ActiveRecord.adapter.quote_column_name(self.class.primary_key.to_s)
@@ -2547,6 +2566,10 @@ module ActiveRecord
       all.order(*parts)
     end
 
+    def self.in_order_of(column, values, filter: true)
+      all.in_order_of(column, values, filter: filter)
+    end
+
     def self.pick(*cols)
       all.pick(*cols)
     end
@@ -2647,6 +2670,16 @@ module ActiveRecord
       # Through a local, as `Relation#load_records` explains.
       adapter = ActiveRecord.adapter
       adapter.each_row(sql) { |row| records << instantiate(row) }
+      records
+    end
+
+    # The rows a SQL statement answers, as records. An Array is the statement and the values of its `?` or `:name`.
+    def self.find_by_sql(sql)
+      text = sql.is_a?(Array) ? ActiveRecord::Relation.new(self, false).substitute_binds(sql[0].to_s, sql.drop(1)) : sql.to_s
+      records = []
+      adapter = ActiveRecord.adapter
+      adapter.each_row(text) { |row| records << instantiate(row) }
+      records.each { |record| yield record } if block_given?
       records
     end
 

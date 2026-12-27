@@ -294,6 +294,7 @@ fn parse_sequel_association(
             // Optional exactly when the FK column is nullable — Sequel
             // has no `optional:` kwarg; the schema is the authority.
             optional: fk_nullable(schema, owner_table, &format!("{name_str}_id")),
+            optional_unwritten: false,
             polymorphic: false,
             polymorphic_targets: Vec::new(),
             default: None,
@@ -490,6 +491,7 @@ fn parse_validation_helper(call: &ruby_prism::CallNode<'_>) -> Option<Vec<Valida
                         unless_cond: None,
                         message: None,
                         message_key: None,
+                        message_translation: None,
                     })
                     .collect()
             })
@@ -523,6 +525,7 @@ fn parse_validation_helper(call: &ruby_prism::CallNode<'_>) -> Option<Vec<Valida
                         unless_cond: None,
                         message: None,
                         message_key: None,
+                        message_translation: None,
                     })
                     .collect()
             })

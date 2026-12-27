@@ -109,6 +109,16 @@ pub struct ClassMethodFactoryFallback {
     pub original_body: crate::expr::Expr,
 }
 
+/// A constant defined by a file `roundhouse.yml`'s `exclude` leaves out.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExcludedConstant {
+    /// Its full name.
+    pub name: String,
+    /// The file, relative to the app, and the pattern that covers it.
+    pub path: String,
+    pub pattern: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct App {
     pub schema_version: u32,
@@ -354,6 +364,10 @@ pub struct App {
     /// when it lists none.
     #[serde(default, skip_serializing_if = "crate::extensions::Extensions::is_empty")]
     pub extensions: crate::extensions::Extensions,
+    /// What the files `roundhouse.yml`'s `exclude` leaves out define, for
+    /// the diagnostic at a use of one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub excluded_constants: Vec<ExcludedConstant>,
     /// `roundhouse.yml`'s `spinel.int_overflow` (`promote`, `wrap`), handed
     /// to Spinel as `--int-overflow`. Provisional: an app should not have
     /// to choose this, and the setting is to go once the need is decided
@@ -710,6 +724,9 @@ pub struct App {
     /// gem instead.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub auto_source_gems: Vec<String>,
+    /// Those of `auto_source_gems` that nothing names, compiled for a gem they depend on.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub auto_source_extenders: Vec<String>,
     /// Not in the classes themselves: ingest reads them with the alias resolved, and Spinel refuses the alias by name.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub file_alias_uses: Vec<crate::dialect::FileAliasUse>,
@@ -931,6 +948,9 @@ pub struct App {
     /// `helper_method_index`).
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub helper_modules: BTreeSet<ClassId>,
+    /// The helper method behind each view `lower::view_to_library::app_helpers` adds, which holds a value and not a page.
+    #[serde(skip)]
+    pub helper_views: std::collections::BTreeMap<Symbol, crate::dialect::MethodDef>,
     /// The class-side twin of `concern_spliced_actions`: concern methods
     /// `splice_concern_class_methods_into_includers` copied onto a model
     /// or library class, keyed includer → method → the source module.
@@ -1801,6 +1821,7 @@ impl App {
             assume_ssl_envs: Vec::new(),
             gem_boundary: Default::default(),
             extensions: Default::default(),
+            excluded_constants: Vec::new(),
             spinel_int_overflow: None,
             content_helper_allowed_attributes: Vec::new(),
             content_helper_allowed_tags: Vec::new(),
@@ -1844,6 +1865,7 @@ impl App {
             initializer_defs: Vec::new(),
             gem_package_settings: Vec::new(),
             auto_source_gems: Vec::new(),
+            auto_source_extenders: Vec::new(),
             file_alias_uses: Vec::new(),
             extension_gems: Vec::new(),
             initializer_response_headers: Vec::new(),
@@ -1881,6 +1903,7 @@ impl App {
             helper_diagnostics: None,
             unknown_association_targets: Vec::new(),
             helper_modules: BTreeSet::new(),
+            helper_views: Default::default(),
             concern_spliced_class_methods: HashMap::default(),
             concern_class_side_spans: crate::det::HashSet::default(),
             concern_model_items: HashMap::default(),
@@ -1955,26 +1978,12 @@ mod includers_of_modules_tests {
     use super::App;
     use crate::dialect::LibraryClass;
     use crate::ident::{ClassId, Symbol};
-    use crate::span::Span;
 
     fn opening(name: &str, is_module: bool, includes: &[&str]) -> LibraryClass {
         LibraryClass {
-            name: ClassId(Symbol::from(name)),
             is_module,
-            parent: None,
-            parent_span: Span::synthetic(),
             includes: includes.iter().map(|n| ClassId(Symbol::from(*n))).collect(),
-            include_spans: Vec::new(),
-            include_statements: Vec::new(),
-            ran: Vec::new(),
-            methods: Vec::new(),
-            nullable_columns: Vec::new(),
-            unopened_name_segments: Vec::new(),
-            origin: None,
-            constants: Vec::new(),
-            conditional_definitions: Vec::new(),
-            unknown_calls: Vec::new(),
-            class_ivar_initializers: Vec::new(),
+            ..LibraryClass::new(ClassId(Symbol::from(name)))
         }
     }
 

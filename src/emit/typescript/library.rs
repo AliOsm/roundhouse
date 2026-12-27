@@ -213,22 +213,9 @@ fn synthesize_module_lc(
         })
         .collect();
     LibraryClass {
-        name: module_id,
         is_module: true,
-        parent: None,
-        parent_span: Default::default(),
-        includes: Vec::new(),
-        include_spans: Vec::new(),
-        include_statements: Vec::new(),
-        ran: Vec::new(),
         methods,
-        nullable_columns: Vec::new(),
-        unopened_name_segments: Vec::new(),
-        origin: None,
-        constants: Vec::new(),
-        conditional_definitions: Vec::new(),
-        unknown_calls: Vec::new(),
-        class_ivar_initializers: Vec::new(),
+        ..LibraryClass::new(module_id)
     }
 }
 
@@ -495,22 +482,7 @@ fn collect_imports_for_function(
     // import collector verbatim. The synthesized class never reaches
     // the file output — only its method body is walked for refs.
     let synthetic_lc = LibraryClass {
-        name: crate::ident::ClassId(crate::ident::Symbol::from(
-            func.module_path
-                .iter()
-                .map(|s| s.as_str())
-                .collect::<Vec<_>>()
-                .join("::"),
-        )),
         is_module: true,
-        parent: None,
-        parent_span: Default::default(),
-        includes: Vec::new(),
-        include_spans: Vec::new(),
-        include_statements: Vec::new(),
-        ran: Vec::new(),
-        nullable_columns: Vec::new(),
-        unopened_name_segments: Vec::new(),
         methods: vec![crate::dialect::MethodDef {
             visibility: crate::dialect::MethodVisibility::Public,
             unsupported_formals: func.unsupported_formals,
@@ -534,11 +506,13 @@ fn collect_imports_for_function(
             mutates_self: false,
             block_param: None,
         }],
-        origin: None,
-        constants: Vec::new(),
-        conditional_definitions: Vec::new(),
-        unknown_calls: Vec::new(),
-        class_ivar_initializers: Vec::new(),
+        ..LibraryClass::new(crate::ident::ClassId(crate::ident::Symbol::from(
+            func.module_path
+                .iter()
+                .map(|s| s.as_str())
+                .collect::<Vec<_>>()
+                .join("::"),
+        )))
     };
     collect_imports(&synthetic_lc, app, out_path)
 }
@@ -1063,14 +1037,16 @@ fn collect_imports_with_companions(
                 && super::signature_ret_is_time(m.signature.as_ref())
         })
     };
-    let datetime_import =
+    let mut datetime_import =
         has_temporal_reader(lc) || companions.iter().any(has_temporal_reader);
 
     let record_base_alias = super::expr::runtime_base_alias("ActiveRecord::Base");
     let controller_base_alias = super::expr::runtime_base_alias("ActionController::Base");
     for r in refs {
         let r_str: &str = &r;
-        if JUNTOS_EXPORTS.contains(&r_str) {
+        if r_str == "RhDateTime" {
+            datetime_import = true;
+        } else if JUNTOS_EXPORTS.contains(&r_str) {
             juntos_imports.push(r);
         } else if let Some(&(_, stem)) = RUNTIME_SRC_IMPORTS.iter().find(|(n, _)| *n == r_str) {
             runtime_src_imports.push((r, stem.to_string()));
@@ -1519,8 +1495,13 @@ fn collect_class_refs(e: &Expr, out: &mut BTreeSet<String>) {
                 out.insert((*first).to_string());
             }
         }
-        ExprNode::Send { recv, args, block, .. } => {
+        ExprNode::Send { recv, method, args, block, .. } => {
             if let Some(r) = recv {
+                if matches!(method.as_str(), "format_db_time" | "db_now" | "parse_db_time")
+                    && matches!(&*r.node, ExprNode::Const { path } if path.last().is_some_and(|s| s.as_str() == "ActiveSupport"))
+                {
+                    out.insert("RhDateTime".to_string());
+                }
                 collect_class_refs(r, out);
             }
             for a in args {

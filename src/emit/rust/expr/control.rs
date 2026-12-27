@@ -152,6 +152,7 @@ pub(super) fn emit_if(cond: &Expr, then_branch: &Expr, else_branch: &Expr) -> St
             if tail_produces_option(then_branch) {
                 return format!("if {cond_s} {{ {then_wrapped} }} else {{ None }}");
             }
+            let then_wrapped = owned_literal(then_branch, then_wrapped);
             return format!("if {cond_s} {{ Some({then_wrapped}) }} else {{ None }}");
         }
         // Not the statement form when the branch answers an Option: the `if` is a value, and its absent arm is nil
@@ -172,6 +173,7 @@ pub(super) fn emit_if(cond: &Expr, then_branch: &Expr, else_branch: &Expr) -> St
             if tail_produces_option(else_branch) {
                 return format!("if !({cond_s}) {{ {else_wrapped} }} else {{ None }}");
             }
+            let else_wrapped = owned_literal(else_branch, else_wrapped);
             return format!("if !({cond_s}) {{ Some({else_wrapped}) }} else {{ None }}");
         }
         if answers_option_value(else_branch) {
@@ -192,9 +194,18 @@ pub(super) fn emit_if(cond: &Expr, then_branch: &Expr, else_branch: &Expr) -> St
             && (s.starts_with("format!(") || s.ends_with(".to_string()") || s.starts_with("String::")
                 || (matches!(&*e.node, ExprNode::If { .. }) && (s.contains("format!(") || s.contains(".to_string() }"))))
     };
+    // Not read off the IR, where an escape folded to a literal is still a call.
+    let is_folded = |s: &str| {
+        s.strip_prefix('"').and_then(|s| s.strip_suffix('"')).is_some_and(|s| !s.replace("\\\\", "").replace("\\\"", "").contains('"'))
+    };
+    let is_owned = |s: &str| s.ends_with(".to_string()") || s.starts_with("format!(") || s.starts_with("ViewHelpers::raw(");
     let (then_s, else_s) = if is_str_lit(then_branch) && owned(else_branch, &else_s) {
         (format!("{then_s}.to_string()"), else_s)
     } else if is_str_lit(else_branch) && owned(then_branch, &then_s) {
+        (then_s, format!("{else_s}.to_string()"))
+    } else if is_folded(&then_s) && is_owned(&else_s) {
+        (format!("{then_s}.to_string()"), else_s)
+    } else if is_folded(&else_s) && is_owned(&then_s) {
         (then_s, format!("{else_s}.to_string()"))
     } else {
         (then_s, else_s)
@@ -631,6 +642,37 @@ fn answers_option_value(branch: &Expr) -> bool {
     value && branch.ty.as_ref().is_some_and(super::util::is_option_ty)
 }
 
+// Not `emit_if`, whose nil branch is a statement's unless the method returns it.
+pub(super) fn emit_nil_guard(name: &crate::ident::Symbol, body: &Expr) -> Option<String> {
+    let ExprNode::If { cond, then_branch, else_branch } = &*body.node else { return None };
+    let ExprNode::Send { recv: Some(recv), method, args, .. } = &*cond.node else { return None };
+    let asks = method.as_str() == "nil?" && args.is_empty() && matches!(&*recv.node, ExprNode::Var { name: read, .. } if read == name);
+    if !asks || !matches!(&*then_branch.node, ExprNode::Lit { value: Literal::Nil }) || !body.ty.as_ref().is_some_and(super::util::is_option_ty) {
+        return None;
+    }
+    let cond_s = emit_cond(cond);
+    let value_s = with_declared_vars_scope(|| emit_expr(else_branch));
+    let value_s = wrap_as_block_if_multi(else_branch, value_s);
+    if else_branch.ty.as_ref().is_some_and(super::util::is_option_ty) {
+        return Some(format!("if {cond_s} {{ None }} else {{ {value_s} }}"));
+    }
+    Some(format!("if {cond_s} {{ None }} else {{ Some({}) }}", owned_literal(else_branch, value_s)))
+}
+
+// Not left to the return coercion, which does not reach a literal under a `Some`.
+fn owned_literal(branch: &Expr, text: String) -> String {
+    match &*branch.node {
+        ExprNode::Lit { value: Literal::Str { .. } } if !text.ends_with(".to_string()") => format!("{text}.to_string()"),
+        ExprNode::Seq { exprs }
+            if text.starts_with('{') && text.trim_end_matches([' ', '\n', '}']).ends_with('"')
+                && exprs.last().is_some_and(|last| matches!(&*last.node, ExprNode::Lit { value: Literal::Str { .. } })) =>
+        {
+            format!("{text}.to_string()")
+        }
+        _ => text,
+    }
+}
+
 fn try_emit_param_guard_unwrap(guard: &Expr) -> Option<(String, String)> {
     use crate::ty::Ty;
     let ExprNode::If { cond, then_branch, else_branch } = &*guard.node else {
@@ -738,7 +780,7 @@ fn coerce_to_value_default(default_expr: &Expr, raw: String) -> String {
         }
     );
     if primitive {
-        format!("serde_json::Value::from({raw})")
+        super::util::boxed(&raw)
     } else {
         raw
     }

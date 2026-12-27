@@ -69,6 +69,7 @@ pub mod open_classes;
 pub(crate) mod forwarding;
 mod private_calls;
 mod filter_targets;
+mod unresolved_mixins;
 pub mod graphql;
 mod harvest_return;
 mod fixpoint_bound;
@@ -556,7 +557,7 @@ impl Analyzer {
                 // relation and these resolve there — typing `Model.not`
                 // directly is harmless (not real code) and beats `untyped`.
                 for builder in [
-                    "or", "and", "rewhere", "reorder", "reselect", "regroup",
+                    "or", "and", "rewhere", "in_order_of", "reorder", "reselect", "regroup",
                     "except", "only", "unscope", "reverse_order", "left_joins",
                     "readonly", "lock", "from", "extending", "strict_loading",
                     "create_with", "annotate", "optimizer_hints",
@@ -1010,6 +1011,7 @@ impl Analyzer {
                 ("toggle!", Ty::Bool),
                 // Untyped, not a column type: the column is named only at run time.
                 ("read_attribute", Ty::Untyped),
+                ("attribute_present?", Ty::Bool),
                 ("write_attribute", Ty::Untyped),
                 ("attribute_in_database", Ty::Untyped),
                 ("attribute_change", Ty::Untyped),
@@ -1876,6 +1878,7 @@ impl Analyzer {
             for (i, included) in class.includes.iter().enumerate() {
                 let known = self.classes.contains_key(included)
                     || body::RUBY_TOP_LEVEL.contains(&included.0.as_str())
+                    || (class.is_module && in_every_record(included.0.as_str()))
                     // The generated route-helper module ingest records `include Rails.application.routes.url_helpers` as
                     || included.0.as_str() == "RouteHelpers"
                     // A source module that only nests modeled classes (an
@@ -1919,6 +1922,7 @@ impl Analyzer {
                     // it can't lower reports on its own line.
                     let known = crate::ingest::util::is_view_helper_marker_include(&segs)
                         || segs == ["ActiveModel", "Attributes"]
+                        || in_every_record(&segs.join("::"))
                         || self.classes.contains_key(&id)
                         || body::RUBY_TOP_LEVEL.contains(&name.as_str());
                     (!known).then_some(name)
@@ -3317,9 +3321,17 @@ impl Analyzer {
                 ModelBodyItem::Unknown { expr, .. } => Some(expr),
                 _ => None,
             });
+            let constants = model.body.iter().filter_map(|item| match item {
+                ModelBodyItem::Unknown { expr, .. } => match &*expr.node {
+                    ExprNode::Assign { target: LValue::Const { path }, .. } => path.last(),
+                    _ => None,
+                },
+                _ => None,
+            });
+            let owner = class_state::Owner { name: model.name.0.as_str(), constants: constants.collect() };
             let statements_ran = crate::class_body::of_model(model);
             let ran = crate::class_body::ClassBody { file: Some(model.span.file), statements: &statements_ran };
-            let class_side = class_state::class_bindings(model.name.0.as_str(), ran, methods.iter().copied(), class_body, statements, superclasses.contains(model.name.0.as_str()), app.pins_unresolved_params);
+            let class_side = class_state::class_bindings(&owner, ran, methods.iter().copied(), class_body, statements, superclasses.contains(model.name.0.as_str()), app.pins_unresolved_params);
 
             if !flow_ivars.is_empty() || !class_side.is_empty() {
                 // Re-seed ctx with discovered ivars alongside @attributes.
@@ -5119,8 +5131,9 @@ impl Analyzer {
             // methods write them, and the class object's.
             let mut flow_ivars = class_state::instance_writes(&lc.methods, app.pins_unresolved_params);
             let statements = lc.constants.iter().map(|(_, value)| value).chain(&lc.class_ivar_initializers).chain(&lc.unknown_calls);
+            let owner = class_state::Owner { name: lc_name.0.as_str(), constants: lc.constants.iter().map(|(name, _)| name).collect() };
             let ran = crate::class_body::ClassBody { file: None, statements: &lc.ran };
-            let class_side_flow = class_state::class_bindings(lc_name.0.as_str(), ran, &lc.methods, &lc.class_ivar_initializers, statements, superclasses.contains(lc_name.0.as_str()), app.pins_unresolved_params);
+            let class_side_flow = class_state::class_bindings(&owner, ran, &lc.methods, &lc.class_ivar_initializers, statements, superclasses.contains(lc_name.0.as_str()), app.pins_unresolved_params);
             if mailer_names.contains(&lc_name) {
                 let mut pending: Vec<ClassId> = lc.includes.clone();
                 let mut seen: crate::det::HashSet<ClassId> = crate::det::HashSet::default();
@@ -10960,6 +10973,7 @@ fn association_builder_members(
             Symbol::from(format!("reload_{n}")),
             Ty::Union { variants: vec![record, Ty::Nil].into() },
         ),
+        (Symbol::from(format!("reset_{n}")), if matches!(assoc, Association::BelongsTo { .. }) { Ty::Bool } else { Ty::Nil }),
     ]
 }
 
@@ -12072,22 +12086,10 @@ mod source_method_index_tests {
             mutates_self: false,
         };
         let class = |name: &str, parent: Option<&str>, includes: &[&str], methods: Vec<MethodDef>| LibraryClass {
-            name: id(name),
-            is_module: false,
             parent: parent.map(id),
-            parent_span: Default::default(),
             includes: includes.iter().map(|i| id(i)).collect(),
-            include_spans: Vec::new(),
-            include_statements: Vec::new(),
-            ran: Vec::new(),
             methods,
-            nullable_columns: Vec::new(),
-            unopened_name_segments: Vec::new(),
-            origin: None,
-            constants: Vec::new(),
-            conditional_definitions: Vec::new(),
-            unknown_calls: Vec::new(),
-            class_ivar_initializers: Vec::new(),
+            ..LibraryClass::new(id(name))
         };
         use MethodReceiver::{Class, Instance};
         app.library_classes.extend([
@@ -15047,22 +15049,10 @@ mod concern_method_snapshot_tests {
 
     pub(super) fn module(name: &str, includes: &[&str], methods: Vec<MethodDef>) -> LibraryClass {
         LibraryClass {
-            name: ClassId(Symbol::from(name)),
             is_module: true,
-            parent: None,
-            parent_span: Span::synthetic(),
             includes: includes.iter().map(|n| ClassId(Symbol::from(*n))).collect(),
-            include_spans: Vec::new(),
-            include_statements: Vec::new(),
-            ran: Vec::new(),
             methods,
-            nullable_columns: Vec::new(),
-            unopened_name_segments: Vec::new(),
-            origin: None,
-            constants: Vec::new(),
-            conditional_definitions: Vec::new(),
-            unknown_calls: Vec::new(),
-            class_ivar_initializers: Vec::new(),
+            ..LibraryClass::new(ClassId(Symbol::from(name)))
         }
     }
 
@@ -15730,4 +15720,9 @@ fn sent_calls(app: &App) -> crate::det::HashSet<(Option<Symbol>, Symbol)> {
         walk(stmt, &mut out);
     }
     out
+}
+
+/// A module Rails itself includes in `ActiveRecord::Base`, so a model that includes it again gains nothing.
+fn in_every_record(module: &str) -> bool {
+    module == "ActiveRecord::TokenFor"
 }
