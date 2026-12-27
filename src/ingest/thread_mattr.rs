@@ -50,7 +50,7 @@ pub fn lower_thread_mattr(app: &mut crate::App) {
 // Not taken when any option is passed: `default:` and `instance_accessor:` change what a read answers.
 fn take_decls(lc: &mut LibraryClass) -> Vec<Decl> {
     let mut out = Vec::new();
-    lc.unknown_calls.retain(|call| {
+    lc.retain_calls(|call| {
         let ExprNode::Send { recv: None, method, args, .. } = &*call.node else { return true };
         let kw = method.as_str();
         if !DECLS.contains(&kw) {

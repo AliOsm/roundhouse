@@ -36,7 +36,7 @@ pub(super) fn splice(
     let mut classes_with_carried_visibility: crate::det::HashSet<ClassId> = app
         .library_classes
         .iter()
-        .filter(|c| !c.is_module && c.unknown_calls.iter().any(|u| u.decisions & crate::expr::INHERITED_VISIBILITY != 0))
+        .filter(|c| !c.is_module && c.calls().any(|u| u.decisions & crate::expr::INHERITED_VISIBILITY != 0))
         .map(|c| c.name.clone())
         .collect();
     define_hooks_on_plain_modules(app);
@@ -51,8 +51,8 @@ pub(super) fn splice(
         // they cannot be marked as body statements or replayed on helper modules whose instance
         // methods are promoted to module functions.
         if lc.is_module {
-            let LibraryClass { methods, unknown_calls, .. } = &mut app.library_classes[i];
-            unknown_calls.retain(|c| !is_local_only_marker(c, methods));
+            let LibraryClass { methods, ran, .. } = &mut app.library_classes[i];
+            ran.retain_calls(|c| !is_local_only_marker(c, methods));
             continue;
         }
         // An `include` in the block mixes into the includer, and the module
@@ -261,8 +261,8 @@ pub(super) fn splice(
             hook_defs.retain(|(hook, _)| hook.name != def.name);
             for opening in app.library_classes[..=i].iter_mut().filter(|c| *stands && !c.is_module && c.name == class) {
                 opening.methods.retain(|m| !(m.receiver == MethodReceiver::Instance && m.name == def.name));
-                super::delegate::declarations::drop_forwarder(&mut opening.unknown_calls, &def.name);
-                opening.unknown_calls.retain_mut(|call| {
+                opening.retain_calls_mut(|call| super::delegate::declarations::drop_forwarder(call, &def.name));
+                opening.retain_calls_mut(|call| {
                     // A marker above the `include` named the def that is gone; the copy has its own visibility.
                     let stale = *carried || call.span.file != ran_at.file || call.span.start < ran_at.start;
                     if stale && is_direct_named_marker_ir(call) && let ExprNode::Send { method, args, .. } = &mut *call.node && !method.as_str().ends_with("_class_method") {
@@ -307,14 +307,14 @@ pub(super) fn splice(
         }
         let lc = &mut app.library_classes[i];
         // Always drain transient local-only visibility markers from
-        // `unknown_calls` so they never leak to emission; evaluate them in
+        // `LibraryClass::calls` so they never leak to emission; evaluate them in
         // source order with concern hook markers whenever this opening has any
         // hook visibility markers OR an earlier opening of the same class
         // carried visibility overrides (so `class Tool; public :token; end`
         // overrides an earlier opening's concern-hidden method).
         let mut local_markers: Vec<Expr> = Vec::new();
         let methods_snapshot = &lc.methods;
-        lc.unknown_calls.retain(|c| {
+        lc.ran.retain_calls(|c| {
             if is_local_only_marker(c, methods_snapshot) {
                 local_markers.push(c.clone());
                 false
@@ -327,7 +327,7 @@ pub(super) fn splice(
         }
         if !marker_order.is_empty() || classes_with_carried_visibility.contains(&class) {
             let mut local_inherited_markers: Vec<Expr> = Vec::new();
-            lc.unknown_calls.retain(|c| {
+            lc.retain_calls(|c| {
                 if c.decisions & crate::expr::INHERITED_VISIBILITY == 0 && is_direct_named_marker_ir(c) {
                     local_inherited_markers.push(c.clone());
                     false
@@ -462,7 +462,7 @@ pub(super) fn splice(
             for (m_idx, vis) in method_vis_updates {
                 lc.methods[m_idx].visibility = vis;
             }
-            lc.unknown_calls.extend(carried_calls);
+            carried_calls.into_iter().for_each(|call| lc.add_call(call));
         }
         let class = app.library_classes[i].name.clone();
         for name in hook_names {
@@ -881,7 +881,7 @@ fn redefined_by_hooks(
         }
         let written = |c: &LibraryClass| {
             c.methods.iter().any(|m| m.receiver == MethodReceiver::Instance && m.name == def.name)
-                || c.unknown_calls.iter().any(|call| super::delegate::declarations::declares_forwarder(call, def.name.as_str()) || defines_method(call, &def.name))
+                || c.calls().any(|call| super::delegate::declarations::declares_forwarder(call, def.name.as_str()) || defines_method(call, &def.name))
         };
         let openings = || app.library_classes.iter().enumerate().filter(|(_, c)| !c.is_module && c.name == class.name);
         let Some(ran_at) = ran_at.filter(|span| !span.is_synthetic() && openings().any(|(_, c)| written(c))) else { continue };
@@ -907,7 +907,7 @@ fn redefined_by_hooks(
             continue;
         }
         // Such an alias is resolved later, from the `delegate` or `define_method` the hook's def leaves without the name.
-        let forwarded = class.unknown_calls.iter().find(|call| {
+        let forwarded = class.calls().find(|call| {
             matches!(&*call.node, ExprNode::Send { recv: None, method, args, .. }
                 if method.as_str() == "alias_method"
                     && matches!(args.get(1).map(|a| &*a.node), Some(ExprNode::Lit { value: Literal::Sym { value } }) if *value == def.name))
@@ -965,7 +965,7 @@ fn declares_hook_reader(app: &App, module: &ClassId, name: &Symbol) -> bool {
 pub(super) fn in_included_hook(lc: &LibraryClass, m: &MethodDef) -> bool {
     let at = m.name_span;
     !at.is_synthetic()
-        && lc.unknown_calls.iter().any(|call| {
+        && lc.calls().any(|call| {
             matches!(&*call.node, ExprNode::Send { recv, method, block: Some(_), .. }
                 if method.as_str() == "included" && recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef)))
                 && call.span.file == at.file
@@ -979,7 +979,7 @@ pub(super) fn in_included_hook(lc: &LibraryClass, m: &MethodDef) -> bool {
 /// reader below replaces the def again.
 fn reader_above(app: &App, module: &ClassId, def: &MethodDef) -> bool {
     let at = def.name_span;
-    let Some(block) = app.library_classes.iter().filter(|o| o.is_module && o.name == *module).flat_map(|o| &o.unknown_calls).find_map(|call| {
+    let Some(block) = app.library_classes.iter().filter(|o| o.is_module && o.name == *module).flat_map(|o| o.calls()).find_map(|call| {
         let hook = matches!(&*call.node, ExprNode::Send { recv, method, block: Some(_), .. }
             if method.as_str() == "included" && recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef)));
         (hook && call.span.file == at.file && call.span.start <= at.start && at.end <= call.span.end).then_some(call.span)
@@ -1177,7 +1177,7 @@ fn target_exists_before_event(
     }
     let mut extended_mods: Vec<ClassId> = Vec::new();
     let collect_extends = |c: &LibraryClass, before: Option<Span>, out: &mut Vec<ClassId>| {
-        for call in &c.unknown_calls {
+        for call in c.calls() {
             let ExprNode::Send { recv: None, method, args, block: None, .. } = &*call.node else {
                 continue;
             };

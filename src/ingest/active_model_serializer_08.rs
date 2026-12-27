@@ -2319,7 +2319,7 @@ fn install(class: &mut LibraryClass, src: &str, span: Span, root: bool, inherits
     if root {
         class.parent = None;
     }
-    class.unknown_calls.retain(super::delegate::is_delegate_declaration);
+    class.retain_calls(super::delegate::is_delegate_declaration);
     class.origin = Some(LibraryClassOrigin::ActiveModelSerializer08);
     for nested in &mut parsed {
         nested.origin = Some(LibraryClassOrigin::ActiveModelSerializer08);

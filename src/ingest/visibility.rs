@@ -1,5 +1,5 @@
 //! Resolve local visibility while declaration order and lexical scopes still
-//! exist. Never replay these calls from LibraryClass::unknown_calls.
+//! exist. Never replay these calls from LibraryClass::ran.
 
 use crate::det::{HashMap, HashSet};
 
