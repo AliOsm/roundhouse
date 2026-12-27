@@ -877,6 +877,23 @@ module ActiveRecord
       self[key]
     end
 
+    # Not `read_attribute`: a Symbol names no attribute here, and the block answers for a column the row's `select` left out.
+    def _read_attribute(name)
+      return nil unless name.is_a?(String)
+      key = name.to_sym
+      if has_attribute?(key)
+        # Not through `read_attribute`, which an app may define over this.
+        value = self[key]
+        return value unless value.is_a?(String) && self.class.schema_columns.include?(key)
+        # The slot holds a temporal column's stored text.
+        cast = ActiveRecord::Relation.new(self.class, false)._attribute_value(value, key)
+        return self.class.schema_time_columns.include?(key) ? ActiveSupport.present_db(cast) : cast
+      end
+      unloaded = @__unloaded_columns
+      return nil if unloaded.nil? || !unloaded.include?(key)
+      block_given? ? yield(name) : nil
+    end
+
     # Not `present?`: a String of spaces and `false` are present here.
     def attribute_present?(name)
       value = read_attribute(name)
@@ -2790,64 +2807,41 @@ module ActiveRecord
     end
 
     # Not in base.rb: a block here would put one on every strict target's runtime.
+    # A block that answers false ends the chain, as Rails' own `after_*` of these four ask `value != false`.
+    # Only a `before_*` halts by `throw :abort`: one from the block or an `after_*` is its caller's to catch.
     def _run_save_callbacks
-      done = false
-      value = catch(:abort) do
-        before_save
-        result = block_given? ? yield : true
-        after_save
-        done = true
-        result
-      end
-      done ? value : false
+      return false if _halted_by_abort { before_save }
+      result = block_given? ? yield : true
+      after_save unless result == false
+      result
     end
 
     def _run_create_callbacks
-      done = false
-      value = catch(:abort) do
-        before_create
-        result = block_given? ? yield : true
-        after_create
-        done = true
-        result
-      end
-      done ? value : false
+      return false if _halted_by_abort { before_create }
+      result = block_given? ? yield : true
+      after_create unless result == false
+      result
     end
 
     def _run_update_callbacks
-      done = false
-      value = catch(:abort) do
-        before_update
-        result = block_given? ? yield : true
-        after_update
-        done = true
-        result
-      end
-      done ? value : false
+      return false if _halted_by_abort { before_update }
+      result = block_given? ? yield : true
+      after_update unless result == false
+      result
     end
 
     def _run_destroy_callbacks
-      done = false
-      value = catch(:abort) do
-        before_destroy
-        result = block_given? ? yield : true
-        after_destroy
-        done = true
-        result
-      end
-      done ? value : false
+      return false if _halted_by_abort { before_destroy }
+      result = block_given? ? yield : true
+      after_destroy unless result == false
+      result
     end
 
     def _run_validation_callbacks
-      done = false
-      value = catch(:abort) do
-        before_validation
-        result = block_given? ? yield : true
-        after_validation
-        done = true
-        result
-      end
-      done ? value : false
+      return false if _halted_by_abort { before_validation }
+      result = block_given? ? yield : true
+      after_validation
+      result
     end
 
     # Rails' `update_attribute`: one writer, then save WITHOUT

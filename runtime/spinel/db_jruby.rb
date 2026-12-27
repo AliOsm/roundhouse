@@ -536,7 +536,8 @@ module Db
 
   def self.release_txn_pin_if_idle(conn)
     return nil unless Fiber[:db_txn_pin] == true && Fiber[:db_owner] == Thread.current
-    return nil if conn.in_txn
+    # Not whichever is pinned: a statement finalized late may be another connection's
+    return nil if !Fiber[:db_handle].equal?(conn) || conn.in_txn
     Fiber[:db_handle] = nil
     Fiber[:db_owner] = nil
     Fiber[:db_txn_pin] = false
@@ -736,6 +737,9 @@ module Db
     st.sql = sql
     st.capture = { rows: [], names: nil, eof: false, gen: qc_generation } if !qcache.nil? && !parameterized
     st
+  rescue Java::JavaSql::SQLException
+    release_txn_pin_if_idle(Fiber[:db_handle])
+    raise
   end
 
   # A Relation read with its hash-condition values marked for binding;
@@ -786,6 +790,9 @@ module Db
     st.sql = sql
     st.capture = { rows: [], names: nil, eof: false, gen: qc_generation } if !qcache.nil? && !parameterized
     st
+  rescue Java::JavaSql::SQLException
+    release_txn_pin_if_idle(Fiber[:db_handle])
+    raise
   end
 
   # Run the query exactly once, lazily. `sqlite_adapter.rb`'s `select_rows`
@@ -1350,6 +1357,8 @@ module Db
     rescue StandardError
       # Failed closes remain owned until lease cleanup quarantines them.
     end
+    # Not left to finalize, which returns early once the statement is released
+    release_txn_pin_if_idle(stmt.conn)
     Db.raise_statement_error(error.message, error.message.include?("SQLITE_BUSY")) if error.is_a?(Java::JavaSql::SQLException)
     raise error
   end

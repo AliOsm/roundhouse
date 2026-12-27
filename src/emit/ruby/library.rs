@@ -796,7 +796,7 @@ fn order_unranked_openings<'a>(roots: &mut [(&'a LibraryClass, Vec<&'a LibraryCl
                 };
                 let empty_guard = BTreeSet::new();
                 for value in lc.constants.iter().map(|(_, v)| v)
-                    .chain(&lc.class_ivar_initializers)
+                    .chain(lc.ran.variables())
                     .chain(&lc.unknown_calls)
                 {
                     walk_opening_load_time_paths(value, MethodReceiver::Class, &empty_guard, None, &mut ctx);
@@ -848,7 +848,7 @@ fn order_unranked_openings<'a>(roots: &mut [(&'a LibraryClass, Vec<&'a LibraryCl
                         const_writes: &mut dyn_const_writes,
                     };
                     for value in kid.constants.iter().map(|(_, v)| v)
-                        .chain(&kid.class_ivar_initializers)
+                        .chain(kid.ran.variables())
                         .chain(&kid.unknown_calls)
                     {
                         walk_opening_load_time_paths(value, MethodReceiver::Class, &empty_guard, None, &mut kctx);
@@ -1100,7 +1100,7 @@ fn hoist_nested_superclasses<'a>(roots: &mut [(&'a LibraryClass, Vec<&'a Library
                     };
                     let base = roots[later_slot].1[base_idx];
                     if base.is_module
-                        || !base.class_ivar_initializers.is_empty()
+                        || base.ran.has_variables()
                         || !base.unknown_calls.is_empty()
                         || !base.conditional_definitions.is_empty()
                         || base.methods.iter().any(|m| {
@@ -3226,7 +3226,7 @@ struct NestedBlock {
 fn nested_dependencies(kid: &LibraryClass, kids: &[&LibraryClass]) -> BTreeSet<String> {
     let mut paths = BTreeSet::new();
     for value in kid.constants.iter().map(|(_, value)| value)
-        .chain(&kid.class_ivar_initializers).chain(&kid.unknown_calls)
+        .chain(kid.ran.variables()).chain(&kid.unknown_calls)
     {
         walk_load_time_paths(value, kid, &mut BTreeSet::new(), &mut paths);
     }
@@ -5457,7 +5457,7 @@ pub(crate) fn apply_belongs_to_memoization(lcs: &mut [LibraryClass], app: &App) 
             // lowering ran (an app with `includes`); without it the reader
             // re-queried after a writer, a has_one's inverse or a preload
             // had installed the target. A model's own reader is its own.
-            if !model.methods().any(|m| m.name == name && m.receiver == MethodReceiver::Instance) {
+            if stored_reader(lc, &name) != name || !model.methods().any(|m| m.name == name && m.receiver == MethodReceiver::Instance) {
                 ensure_cache_guard(lc, &name);
             }
             memoize_reader(lc, &name, true);
@@ -5482,7 +5482,7 @@ pub(crate) fn apply_belongs_to_memoization(lcs: &mut [LibraryClass], app: &App) 
             })
             .collect();
         for name in has_one_names {
-            if !model.methods().any(|m| m.name == name && m.receiver == MethodReceiver::Instance) {
+            if stored_reader(lc, &name) != name || !model.methods().any(|m| m.name == name && m.receiver == MethodReceiver::Instance) {
                 ensure_cache_guard(lc, &name);
                 memoize_reader(lc, &name, false);
             }
@@ -5515,14 +5515,22 @@ fn reset_on_reload(lc: &mut LibraryClass, name: &Symbol) {
     m.body = Expr::new(span, ExprNode::Seq { exprs: vec![reset, old] });
 }
 
+/// The method that reads association `name` from the database: the generated reader, under the name it is kept by where
+/// the model writes one of its own (`ingest::column_accessors`).
+fn stored_reader(lc: &LibraryClass, name: &Symbol) -> Symbol {
+    let kept = Symbol::from(format!("_read_{}_raw", name.as_str()));
+    if lc.methods.iter().any(|m| m.name == kept && m.receiver == MethodReceiver::Instance) { kept } else { name.clone() }
+}
+
 /// `body` -> `Seq[return @cache if @loaded, body]`, unless it opens
 /// with that guard already.
 fn ensure_cache_guard(lc: &mut LibraryClass, name: &Symbol) {
+    let reader = stored_reader(lc, name);
     let loaded = Symbol::from(format!("{}_loaded", name.as_str()));
     let Some(m) = lc
         .methods
         .iter_mut()
-        .find(|m| &m.name == name && m.receiver == MethodReceiver::Instance)
+        .find(|m| m.name == reader && m.receiver == MethodReceiver::Instance)
     else {
         return;
     };
@@ -5544,12 +5552,13 @@ fn ensure_cache_guard(lc: &mut LibraryClass, name: &Symbol) {
 /// (a `Db.prepare` for most, a preloaded read for others) and this pass
 /// does not need to know which.
 fn memoize_reader(lc: &mut LibraryClass, name: &Symbol, cache_nil: bool) {
+    let reader = stored_reader(lc, name);
     let cache = Symbol::from(format!("{}_cache", name.as_str()));
     let loaded = Symbol::from(format!("{}_loaded", name.as_str()));
     let Some(m) = lc
         .methods
         .iter_mut()
-        .find(|m| &m.name == name && m.receiver == MethodReceiver::Instance)
+        .find(|m| m.name == reader && m.receiver == MethodReceiver::Instance)
     else {
         return;
     };
@@ -6280,6 +6289,7 @@ pub(crate) fn apply_has_one_builders(lcs: &mut Vec<LibraryClass>, app: &App) {
                 None => String::new(),
             };
             let unstage = unstage_nested(model, n);
+            let read = kept_reader(model, &name);
             let mut src = String::new();
             // Not the model class itself: as Rails' GeneratedAssociationMethods, a module the model includes first, so
             // the model's own def and its concerns override a builder and reach it through `super`.
@@ -6287,7 +6297,7 @@ pub(crate) fn apply_has_one_builders(lcs: &mut Vec<LibraryClass>, app: &App) {
             let _ = write!(
                 src,
                 "  def __replace_{n}(record)\n\
-                 \x20   old = @{n}_loaded ? @{n}_cache : self.{n}\n\
+                 \x20   old = @{n}_loaded ? @{n}_cache : self.{read}\n\
                  \x20   if !old.nil? && old.persisted? && !old.destroyed? && (record.new_record? || old.id != record.id)\n\
                  {remove_old}\
                  \x20   end\n\
@@ -6341,7 +6351,7 @@ pub(crate) fn apply_has_one_builders(lcs: &mut Vec<LibraryClass>, app: &App) {
                  {unstage}\
                  \x20   @{n}_loaded = false\n\
                  \x20   @{n}_cache = nil\n\
-                 \x20   {n}\n\
+                 \x20   {read}\n\
                  \x20 end\n\n\
                  \x20 def reset_{n}\n\
                  {unstage}\
@@ -6387,6 +6397,15 @@ pub(crate) fn apply_has_one_builders(lcs: &mut Vec<LibraryClass>, app: &App) {
     lcs.extend(generated);
 }
 
+/// The reader a builder of association `name` calls: the generated one, whether or not the model writes its own.
+fn kept_reader(model: &crate::dialect::Model, name: &Symbol) -> String {
+    let own = crate::ingest::column_accessors::overridable_readers(model).contains(name)
+        && model.methods().any(|m| {
+            m.name == *name && m.receiver == MethodReceiver::Instance && m.params.is_empty() && !m.name_span.is_synthetic()
+        });
+    if own { format!("_read_{}_raw", name.as_str()) } else { name.as_str().to_string() }
+}
+
 /// What `<name>_attributes=` staged for the owner's save, dropped with the target a reset or reload leaves behind.
 fn unstage_nested(model: &crate::dialect::Model, n: &str) -> String {
     if !model.methods().any(|m| m.name.as_str() == format!("__nested_{n}_save")) {
@@ -6413,6 +6432,7 @@ fn belongs_to_builders(model: &crate::dialect::Model, app: &App) -> Vec<(String,
         }
         let target = target.0.as_str().trim_start_matches("::");
         let unstage = unstage_nested(model, n);
+        let read = kept_reader(model, name);
         let built = format!(
             "    merged = attrs.nil? ? {{}} : attrs.to_h.dup\n\
              \x20   merged.merge!(kwargs) unless kwargs.empty?\n\
@@ -6443,7 +6463,7 @@ fn belongs_to_builders(model: &crate::dialect::Model, app: &App) -> Vec<(String,
              {unstage}\
              \x20   @{n}_loaded = false\n\
              \x20   @{n}_cache = nil\n\
-             \x20   {n}\n\
+             \x20   {read}\n\
              \x20 end\n\n\
              \x20 def reset_{n}\n\
              {unstage}\
@@ -15795,7 +15815,7 @@ fn emit_library_class_decl_inner(
         let dir = anchor.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
         openings.into_iter().all(|module| {
             if !module.unknown_calls.iter().all(is_load_inert_module_call)
-                || !module.class_ivar_initializers.is_empty()
+                || module.ran.has_variables()
                 || !module.conditional_definitions.is_empty()
                 || !module.constants.iter().all(|(_, value)| is_literal_value(value))
             {
@@ -15998,11 +16018,11 @@ fn emit_library_class_decl_inner(
     let blocks: &[crate::app::IncludedBlock] = app.included_blocks.get(&lc.name).map_or(&[], Vec::as_slice);
     let in_block = |span: &crate::span::Span| app.in_included_block(&lc.name, *span);
     // The one order of the body, whichever file or list has the item (`crate::class_body`).
-    let ran = crate::class_body::ClassBody { file: model_file, statements: &lc.ran };
+    let ran = crate::class_body::RunOrder { file: model_file, body: &lc.ran };
     let mut body: Vec<_> = eager.iter().map(|&i| {
         (ran.place_of(&lc.constants[i].1), BodyItem::Constant(i, &lc.constants[i].1))
     }).collect();
-    body.extend(lc.class_ivar_initializers.iter().filter(|init| {
+    body.extend(lc.ran.variables().filter(|init| {
         // Source-ordered bodies interleave only real `@ivar` and `@@cvar` writes; keep
         // synthetic mattr/cattr `@@` seeds on the partitioned path below.
         !ordered_body || source_ordered_initializer(init)
@@ -16018,7 +16038,7 @@ fn emit_library_class_decl_inner(
     }).map(|call| (ran.place_of(call), BodyItem::Call(call))));
     // Concern-spliced and other foreign-file methods keep foreign
     // `name_span` offsets; interleave only same-file declarations.
-    let body_file = model_file.or_else(|| lc.class_ivar_initializers.iter().find_map(|init| {
+    let body_file = model_file.or_else(|| lc.ran.variables().find_map(|init| {
         (!init.span.is_synthetic()
             && !in_block(&init.span)
             && matches!(
@@ -16111,7 +16131,7 @@ fn emit_library_class_decl_inner(
     }
     // Not every method body at load: only what an initializer reaches, or a body-only edge closes a cycle (devise.rb, url_helpers.rb).
     if initializers_call_self {
-        for init in &lc.class_ivar_initializers {
+        for init in lc.ran.variables() {
             let mut paths = BTreeSet::new();
             walk_load_time_paths(init, lc, &mut BTreeSet::new(), &mut paths);
             body_requires.extend(paths.iter().filter_map(|p| resolve(p, true)));
@@ -16119,7 +16139,7 @@ fn emit_library_class_decl_inner(
     }
     // Not only the interleaved ones, which the split plan places: an ordered body writes the rest after its methods, where they read their constants as the body loads (devise's `@@helpers << Devise::Controllers::Helpers`).
     if ordered_body {
-        for init in lc.class_ivar_initializers.iter().filter(|init| {
+        for init in lc.ran.variables().filter(|init| {
             init.span.is_synthetic() || !matches!(&*init.node, ExprNode::Assign { target: LValue::Ivar { .. }, .. } | ExprNode::OpAssign { target: LValue::Ivar { .. }, .. })
         }) {
             let mut paths = BTreeSet::new();
@@ -17296,10 +17316,10 @@ fn emit_library_class_decl_inner(
     // across the hierarchy by Ruby class-variable rules. Source-ordered
     // `@ivar` writes already interleaved above; remaining seeds still run.
     let remaining_inits = |init: &Expr| !ordered_body || !source_ordered_initializer(init);
-    if lc.class_ivar_initializers.iter().any(remaining_inits) && !lc.methods.is_empty() {
+    if lc.ran.variables().any(remaining_inits) && !lc.methods.is_empty() {
         writeln!(s).unwrap();
     }
-    for init in lc.class_ivar_initializers.iter().filter(|init| remaining_inits(init)) {
+    for init in lc.ran.variables().filter(|init| remaining_inits(init)) {
         nested.borrow_mut().write_expr(&mut s, depth, lc, init);
         for line in super::emit_expr(&top_level(init)).lines() {
             writeln!(s, "{body_pad}{line}").unwrap();
@@ -17786,7 +17806,7 @@ fn constant_readers(
         for (_, v) in &other.constants {
             walk_const_paths(v, &mut paths);
         }
-        for call in other.unknown_calls.iter().chain(&other.class_ivar_initializers) {
+        for call in other.unknown_calls.iter().chain(other.ran.variables()) {
             walk_const_paths(call, &mut paths);
         }
         for path in paths.into_iter().map(unrooted_read) {
@@ -17869,7 +17889,7 @@ impl ConstantReaderIndex {
             for (_, v) in &other.constants {
                 walk_const_paths(v, &mut paths);
             }
-            for call in other.unknown_calls.iter().chain(&other.class_ivar_initializers) {
+            for call in other.unknown_calls.iter().chain(other.ran.variables()) {
                 walk_const_paths(call, &mut paths);
             }
             for path in paths {
@@ -18206,7 +18226,7 @@ fn partition_deferred_constants(lc: &LibraryClass) -> (Vec<usize>, Vec<usize>, b
             eager.push(i);
         }
     }
-    let initializers_call_self = lc.class_ivar_initializers.iter()
+    let initializers_call_self = lc.ran.variables()
         .any(|init| calls_self(init, &own, &deferred_names, lc.name.0.as_str()));
     (eager, deferred, initializers_call_self)
 }
@@ -21178,8 +21198,9 @@ pub(crate) fn apply_preload_lowering(lcs: &mut [LibraryClass], app: &App) {
         // already carry: `return @user_cache if @user_loaded`.
         for assoc in model.associations() {
             let Association::BelongsTo { name, .. } = assoc else { continue };
+            let reader = stored_reader(lc, name);
             let Some(m) = lc.methods.iter_mut().find(|m| {
-                m.name == *name && m.receiver == MethodReceiver::Instance
+                m.name == reader && m.receiver == MethodReceiver::Instance
             }) else {
                 continue;
             };

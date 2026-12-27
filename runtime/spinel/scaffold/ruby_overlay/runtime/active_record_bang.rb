@@ -921,6 +921,10 @@ module ActiveRecord
       @id_previously_changed == true
     end
 
+    def saved_change_to_id?
+      @id_previously_changed == true
+    end
+
     def previously_new_record?
       @id_previously_changed == true
     end

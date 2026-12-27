@@ -622,7 +622,7 @@ pub fn census(stage: &str, app: &crate::App) {
         }
         class_body_bytes += live_delta(|| {
             (
-                class.class_ivar_initializers.clone(),
+                class.ran.clone(),
                 class.constants.clone(),
             )
         });

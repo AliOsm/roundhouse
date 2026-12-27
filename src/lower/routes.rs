@@ -381,9 +381,10 @@ pub fn standard_resource_actions() -> &'static [(&'static str, HttpMethod, &'sta
 /// `as_name` (a resources index and create), the first wins — they
 /// describe the same path template.
 ///
-/// By shape alone, as a strict target's controller fills the segments:
-/// every `id` / `<x>_id` takes the id, whatever `to_param` its model
-/// defines. The Ruby family reads [`ruby_family_helper_id_segments`].
+/// By shape alone: every `id` / `<x>_id` takes the id, whatever
+/// `to_param` its model defines. The Ruby family reads
+/// [`ruby_family_helper_id_segments`], a strict target
+/// `route_slugs::strict_id_segments`.
 pub fn helper_id_segments(app: &App) -> crate::det::HashMap<String, Vec<bool>> {
     segments(app, &crate::det::HashSet::default())
 }
@@ -478,15 +479,6 @@ pub(crate) fn id_models(controller: &str, as_name: &str) -> Vec<String> {
         .into_iter()
         .chain(tails.map(naming::singularize_camelize))
         .collect()
-}
-
-/// The two of [`id_models`] a strict target's route helper reads for its `:id`: its controller's model, flattened
-/// (`StoriesController` -> `Story`), and its helper's last word. A strict target's controller sends the id while its
-/// views send a slug model's `to_param`, so no one type fits every model the route may name.
-pub(crate) fn strict_id_models(controller: &str, as_name: &str) -> Vec<String> {
-    let base = naming::underscore(controller.strip_suffix("Controller").unwrap_or(controller));
-    let word = as_name.rsplit('_').next().unwrap_or(as_name);
-    vec![naming::singularize_camelize(&base.replace('/', "_")), naming::singularize_camelize(word)]
 }
 
 /// The app's `direct` helpers, as the `RouteHelpers` methods a call names

@@ -207,10 +207,21 @@ def work_verdict(directory):
         return "undetermined", f"compile work on real-blog: not counted on {missing}", ""
     ratio = candidate["units"] / baseline["units"]
     line = f"Compile work on real-blog: {giga(baseline['units'])} to {giga(candidate['units'])} units ({(ratio - 1) * 100:+.1f}%)."
+    # Not held by it: nothing ships without its signatures. Said, since a test that compiles without them takes this much longer.
+    bare = [((work.get("bare") or {}).get(revision) or {}).get("units") for revision in REVISIONS]
+    if all(bare):
+        line += f" Without its signatures: {giga(bare[1])} to {giga(bare[0])} units ({(bare[0] / bare[1] - 1) * 100:+.1f}%)."
     if ratio <= WORK_GROWTH_LIMIT:
         return None, "", line
+    # Not the named steps alone: they count under half of the work, and a growth of 2.58G once showed as three steps of 0.02G
+    # while the steps' own sum fell. What no step counts is one more row, and a step only one revision names is one too.
+    steps = {*baseline["steps"], *candidate["steps"]}
+    uncounted = lambda work: work["units"] - sum(work["steps"].values())
     grown = sorted(
-        ((candidate["steps"].get(step, 0) - units, step) for step, units in baseline["steps"].items()),
+        [
+            *((candidate["steps"].get(step, 0) - baseline["steps"].get(step, 0), step) for step in steps),
+            (uncounted(candidate) - uncounted(baseline), "what no step counts"),
+        ],
         reverse=True,
     )[:3]
     most = ", ".join(f"{step} +{giga(delta)}" for delta, step in grown if delta > 0)
@@ -538,6 +549,8 @@ def main():
     wor = sub.add_parser("work")
     wor.add_argument("--candidate-log", required=True)
     wor.add_argument("--baseline-log", required=True)
+    wor.add_argument("--candidate-bare-log")
+    wor.add_argument("--baseline-bare-log")
     wor.add_argument("--out", required=True)
     cam = sub.add_parser("campfire")
     cam.add_argument("--dir", required=True)
@@ -577,6 +590,8 @@ def main():
         return 0
     if args.command == "work":
         counted = {"candidate": read_work(args.candidate_log), "baseline": read_work(args.baseline_log)}
+        if args.candidate_bare_log and args.baseline_bare_log:
+            counted["bare"] = {"candidate": read_work(args.candidate_bare_log), "baseline": read_work(args.baseline_bare_log)}
         Path(args.out).write_text(json.dumps(counted))
         for revision in REVISIONS:
             print(f"{revision}: {counted[revision]['units']} units")
