@@ -10,6 +10,8 @@ const CONTROLLER: &str = r##"class JarsController < ApplicationController
     when "options" then cookies[:k] = { value: "v", path: "/x", httponly: true, same_site: :strict, expires: Time.utc(2030, 1, 2, 3, 4, 5) }
     when "domain" then cookies[:k] = { value: "v", domain: "example.com" }
     when "all" then cookies[:k] = { value: "v", domain: :all }
+    when "proc" then cookies[:k] = { value: "v", domain: ->(request) { request.host.delete_prefix("www.") } }
+    when "month" then cookies[:k] = { value: "v", expires: 1.month }
     when "list" then cookies[:k] = { value: "v", domain: ["other.test", ".example.com"] }
     when "no_same_site" then cookies[:k] = { value: "v", same_site: nil }
     when "max_age" then cookies[:k] = { value: "v", max_age: 60 }
@@ -36,6 +38,8 @@ pub const WANT: &str = r##"WANT = [
   ["options", "", "k=v; expires=wed, 02 jan 2030 03:04:05 gmt; httponly; path=/x; samesite=strict"],
   ["domain", "", "k=v; domain=example.com; path=/; samesite=lax"],
   ["all", "", "k=v; domain=example.com; path=/; samesite=lax"],
+  ["proc", "", "k=v; domain=example.com; path=/; samesite=lax"],
+  ["month", "", "k=v; expires=#{(Date.today >> 1).strftime("%d %b %Y").downcase}; path=/; samesite=lax"],
   ["list", "", "k=v; domain=.example.com; path=/; samesite=lax"],
   ["no_same_site", "", "k=v; path=/"],
   ["max_age", "", "k=v; max-age=60; path=/; samesite=lax"],
@@ -48,10 +52,14 @@ pub const WANT: &str = r##"WANT = [
   ["again", "k=w", "k=w; path=/; samesite=lax"],
   ["delete", "k=w", "k=; domain=example.com; expires=thu, 01 jan 1970 00:00:00 gmt; max-age=0; path=/x; samesite=lax"]
 ]
-def seen(kind, line)
-  return "" if line.nil?
-  parts = line.split("; ")
-  rest = parts.drop(1).map { |item| item.downcase }.sort
+def seen(kind, lines)
+  return "" if lines.empty?
+  raise lines.inspect if lines.length > 1
+  parts = lines[0].split("; ")
+  # A path keeps its case: `/X` is not `/x`.
+  rest = parts.drop(1).map { |item| item.downcase.start_with?("path=") ? "path=" + item[5, item.length - 5].to_s : item.downcase }.sort
+  # Rack's date, down to its day: the clock moves between the write and here.
+  rest = rest.map { |item| item.start_with?("expires=") ? "expires=" + item[13, 11].to_s : item } if kind == "month"
   rest = rest.reject { |item| item.start_with?("expires=") } if kind == "permanent"
   kind == "signed" ? rest.join("; ") : ([parts[0].to_s] + rest).join("; ")
 end

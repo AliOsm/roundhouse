@@ -14,7 +14,7 @@ WANT.each do |kind, cookie, want|
   controller.params = { "kind" => kind }
   controller.cookies = ActionController::CookieJar.new(ActionController::CookieJar.parse_header(cookie))
   controller.process_action(:write)
-  got = seen(kind, controller.cookies.cookie_lines(false, "www.example.com").first)
+  got = seen(kind, controller.cookies.cookie_lines(false, "www.example.com"))
   raise "#{kind} with #{cookie.inspect}: #{got.inspect}, want #{want.inspect}" unless got == want
 end
 puts "cookies passed"

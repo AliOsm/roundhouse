@@ -55,7 +55,7 @@ module ActionController
     def record_permanent: (String | Symbol key) -> String
     def flag_expires: (String | Symbol key) -> String
     def self.permanent_expires: () -> String
-    def delete: (String | Symbol key, ?Hash[Symbol, untyped] options) -> String
+    def delete: (String | Symbol key, ?Hash[Symbol, untyped] options) -> String?
     def record_expires: (String | Symbol key, ::Time at) -> String
     def deleted?: (String | Symbol key) -> bool
     def pending: () -> Hash[String, String]
@@ -75,7 +75,7 @@ module ActionController
     def []=: (String | Symbol key, untyped value) -> untyped
     def permanent: () -> ActionController::SignedCookieJar
     def rotated_json: (String raw, String purpose) -> String
-    def delete: (String | Symbol key, ?Hash[Symbol, untyped] options) -> String
+    def delete: (String | Symbol key, ?Hash[Symbol, untyped] options) -> String?
   end
 
   # `cookies.encrypted`: reads answer what the cookie's JSON holds (a
@@ -90,7 +90,7 @@ module ActionController
     def []=: (String | Symbol key, untyped value) -> untyped
     def permanent: () -> ActionController::EncryptedCookieJar
     def rotated_json: (String raw, String purpose) -> String
-    def delete: (String | Symbol key, ?Hash[Symbol, untyped] options) -> String
+    def delete: (String | Symbol key, ?Hash[Symbol, untyped] options) -> String?
     def self.value_of: (untyped value) -> untyped
     def self.parse: (String json) -> untyped
     def self.permanent_time: () -> ::Time
@@ -108,7 +108,7 @@ module ActionController
     def []=: (String | Symbol key, Hash[Symbol, untyped] | String | Integer | Symbol | bool value) -> String
     def signed: () -> ActionController::SignedCookieJar
     def encrypted: () -> ActionController::EncryptedCookieJar
-    def delete: (String | Symbol key, ?Hash[Symbol, untyped] options) -> String
+    def delete: (String | Symbol key, ?Hash[Symbol, untyped] options) -> String?
   end
 
   class Base

@@ -614,12 +614,14 @@ module Main
   end
 
   # Whether a cookie this response writes is Secure by the request's scheme:
-  # HTTPS, or a proxy's first X-Forwarded-Proto. A request with no proxy
+  # HTTPS, a proxy's first X-Forwarded-Proto, or Rack's own scheme. A request with no proxy
   # header is not split and lowered to learn it is not https.
   def self.cookie_https?(env)
     return true if env["HTTPS"].to_s == "on"
-    proto = env["HTTP_X_FORWARDED_PROTO"]
-    !proto.nil? && proto.to_s.split(",").first.to_s.strip.downcase == "https"
+    proto = env["HTTP_X_FORWARDED_PROTO"].to_s
+    return proto.split(",").first.to_s.strip.downcase == "https" unless proto.empty?
+    # A server that takes TLS itself (Puma's `ssl://`) names no proxy.
+    env["rack.url_scheme"].to_s == "https"
   end
 
   # `Controller.action(name).call(env)`: the action of that controller over the request the env holds, as a Rack
@@ -757,6 +759,9 @@ if __FILE__ == $PROGRAM_NAME
     # The HTTP Token/Basic helpers' credentials (runtime/http_authentication.rb).
     "HTTP_AUTHORIZATION" => ENV["HTTP_AUTHORIZATION"],
     "HTTP_HOST"         => ENV["HTTP_HOST"],
+    # What a cookie's Secure flag, and whether a `secure:` one is written, are read from.
+    "HTTPS"                  => ENV["HTTPS"],
+    "HTTP_X_FORWARDED_PROTO" => ENV["HTTP_X_FORWARDED_PROTO"],
   }
   Main.run(env, $stdin, $stdout)
 end

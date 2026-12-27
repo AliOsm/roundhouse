@@ -47,7 +47,10 @@ module ActionController
       age = cookie_option(options, :max_age)
       @flag_max_age[k] = age.to_i.to_s unless age.nil?
       expires = cookie_option(options, :expires)
-      record_expires(k, expires.is_a?(ActiveSupport::Duration) || expires.is_a?(Integer) ? Time.now + expires.to_i : expires) unless expires.nil?
+      # Not `to_i` seconds for a Duration: a month from January 31 ends on February 28.
+      expires = expires.from_now if expires.is_a?(ActiveSupport::Duration)
+      expires = Time.now + expires if expires.is_a?(Integer)
+      record_expires(k, expires) unless expires.nil?
       k
     end
 
@@ -71,6 +74,7 @@ module ActionController
         found = domain.find { |name| host == name.to_s.delete_prefix(".") || host.end_with?("." + name.to_s.delete_prefix(".")) }
         return found.to_s
       end
+      return domain.call(request).to_s if domain.is_a?(Proc)
       return domain.to_s unless domain.to_s == "all"
       parts = host.split(".", -1)
       return "" if host.match?(/\A[\d.]+\z/) || parts.include?("") || parts.length == 1
