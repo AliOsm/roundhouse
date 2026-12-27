@@ -315,13 +315,10 @@ pub fn inherited_super_app() -> emit_and_run::Overlay {
         .write("test/models/article_test.rb", INHERITED)
 }
 
-/// [`app`] without the alias of a module's method, which the Ruby targets report, and without a concern that defers
-/// one the model has, whose order the emitted `include` does not keep (#2278).
+/// [`app`] without the alias of a module's method, which the Ruby targets report.
 pub fn ruby_app() -> emit_and_run::Overlay {
     app().edit("app/models/article.rb", "  alias_method :module_kind, :kind_word\n", "  def module_kind\n    \"module\"\n  end\n")
         .edit("app/models/comment.rb", "  alias_method :first_word, :sort_word\n", "  def first_word\n    \"first\"\n  end\n")
-        .edit("app/models/comment.rb", "  include OrderB\n", "")
-        .write("test/models/article_test.rb", &TEST.replace("\"a|first", "\"b|first"))
 }
 
 /// The issue's own model with `labelled` as its module.
