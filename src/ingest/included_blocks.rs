@@ -154,12 +154,12 @@ fn statements(body: &Expr) -> Vec<&Expr> {
 /// The includes of an opening as Ruby runs their hooks: statement order,
 /// and within `include A, B` the last argument first.
 fn hook_order(lc: &LibraryClass) -> Vec<usize> {
-    let mut order: Vec<usize> = (0..lc.includes.len()).collect();
-    if lc.include_spans.len() == lc.includes.len() {
+    let mut order: Vec<usize> = (0..lc.include_count()).collect();
+    if lc.include_spans().count() == lc.include_count() {
         // Only neighbours of one span are one statement; a carried include has another file's offsets.
         let mut start = 0;
         while start < order.len() {
-            let end = (start..order.len()).find(|&k| lc.include_spans[k] != lc.include_spans[start]).unwrap_or(order.len());
+            let end = (start..order.len()).find(|&k| lc.include_span_at(k) != lc.include_span_at(start)).unwrap_or(order.len());
             order[start..end].sort_by_key(|k| Reverse(*k));
             start = end;
         }
@@ -176,7 +176,7 @@ fn run(app: &App, module: &ClassId, seen: &mut HashSet<ClassId>, out: &mut Vec<P
     }
     for opening in app.library_classes.iter().filter(|c| c.is_module && c.name == *module) {
         for k in hook_order(opening) {
-            run(app, &opening.includes[k], seen, out);
+            run(app, opening.include_at(k), seen, out);
         }
     }
     for call in included_calls(app, module) {
@@ -299,14 +299,14 @@ pub(super) fn carry(app: &mut App, sources: &[SourceFile], resolver: &crate::ana
     for i in order {
         let lc = &app.library_classes[i];
         // Not into a Concern: one it includes runs its block on that one's includers.
-        if lc.includes.is_empty() || (lc.is_module && is_concern(app, &lc.name)) {
+        if !lc.has_includes() || (lc.is_module && is_concern(app, &lc.name)) {
             continue;
         }
         let class = lc.name.clone();
         // Not a module a superclass or an earlier opening includes: the include adds nothing, and runs no hook.
         let mut seen = super::library_concern_items::inherited_modules(app, lc.parent.as_ref());
         for opening in app.library_classes[..i].iter().filter(|c| c.is_module == lc.is_module && c.name == class) {
-            seen.extend(opening.includes.iter().cloned());
+            seen.extend(opening.includes().cloned());
         }
         seen.extend(carried.ran.iter().filter(|(c, _)| *c == class).map(|(_, m)| m.clone()));
         let file = lc.source_span().map(|s| s.file);
@@ -314,11 +314,11 @@ pub(super) fn carry(app: &mut App, sources: &[SourceFile], resolver: &crate::ana
         let mut parts: Vec<(Part, Span)> = Vec::new();
         for k in hook_order(lc) {
             // An include another file writes runs after the one before it.
-            if let Some(span) = lc.include_spans.get(k).filter(|s| !s.is_synthetic() && Some(s.file) == file) {
+            if let Some(span) = lc.include_spans().nth(k).filter(|s| !s.is_synthetic() && Some(s.file) == file) {
                 at = Some(*span);
             }
             let mut ran = Vec::new();
-            run(app, &lc.includes[k], &mut seen, &mut ran);
+            run(app, lc.include_at(k), &mut seen, &mut ran);
             parts.extend(ran.into_iter().map(|part| (part, at.unwrap_or_else(Span::synthetic))));
         }
         if parts.is_empty() {
@@ -486,11 +486,11 @@ fn class_methods(lc: &LibraryClass) -> impl Iterator<Item = Symbol> {
 
 /// The modules `lc` includes, and theirs, nearest first.
 fn included_modules(app: &App, lc: &LibraryClass) -> Vec<ClassId> {
-    let mut out: Vec<ClassId> = lc.includes.iter().rev().cloned().collect();
+    let mut out: Vec<ClassId> = lc.includes().rev().cloned().collect();
     let mut k = 0;
     while k < out.len() {
         let more: Vec<ClassId> =
-            app.library_classes.iter().filter(|c| c.is_module && c.name == out[k]).flat_map(|c| c.includes.iter().rev().cloned()).collect();
+            app.library_classes.iter().filter(|c| c.is_module && c.name == out[k]).flat_map(|c| c.includes().rev().cloned()).collect();
         out.extend(more.into_iter().filter(|m| !out.contains(m)).collect::<Vec<_>>());
         k += 1;
     }
@@ -1035,7 +1035,7 @@ pub(super) fn finish(app: &mut App, carried: &Carried) {
                 continue;
             }
             if is_concern(app, &module) {
-                modules.extend(app.library_classes.iter().filter(|c| c.is_module && c.name == module).flat_map(|c| c.includes.iter().cloned()));
+                modules.extend(app.library_classes.iter().filter(|c| c.is_module && c.name == module).flat_map(|c| c.includes().cloned()));
             }
             models.insert(module, model.name.clone());
         }

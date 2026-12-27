@@ -367,7 +367,7 @@ fn keep_initializer_defined(
             let mixins = app.module_mixins.iter().filter(|m| m.target.as_str().trim_start_matches("::") == current);
             pending.extend(mixins.map(|m| m.module.as_str().trim_start_matches("::").to_string()));
             for opening in app.library_classes.iter().chain(&candidates).filter(|c| c.name.0.as_str() == current) {
-                for ancestor in opening.parent.iter().chain(&opening.includes) {
+                for ancestor in opening.parent.iter().chain(opening.includes()) {
                     // A bare ancestor is looked up from the opening's namespaces outward.
                     let written = ancestor.0.as_str().trim_start_matches("::");
                     let mut scopes: Vec<&str> = current.match_indices("::").map(|(at, _)| &current[..at]).collect();
@@ -528,7 +528,7 @@ fn initializer_declared_roots(sources: &[crate::span::SourceFile], root: &str) -
 /// its constants' values, its class ivars' initializers and the
 /// body-level calls it keeps as written (`extend TagSource`).
 fn opening_constant_reads(lc: &LibraryClass, sources: &[crate::span::SourceFile]) -> Vec<String> {
-    let mut out: Vec<String> = lc.parent.iter().chain(&lc.includes).map(|named| named.0.as_str().trim_start_matches("::").to_string()).collect();
+    let mut out: Vec<String> = lc.parent.iter().chain(lc.includes()).map(|named| named.0.as_str().trim_start_matches("::").to_string()).collect();
     let spans = lc
         .methods
         .iter()
@@ -591,7 +591,7 @@ fn literal_rack_apps(app: &App, dir: &Path, boot_sources: impl FnOnce() -> Vec<V
         if counts.get(&class.name) != Some(&1)
             || class.origin.is_some()
             || class.parent.is_some()
-            || !class.includes.is_empty()
+            || class.has_includes()
             || class.has_calls()
             || !class.conditional_definitions.is_empty()
         {
@@ -3454,10 +3454,10 @@ end
                     // every test case is spliced, not emitted, so the
                     // `include` would name nothing.
                     for ic in &mut tm.inner_classes {
-                        let keep: Vec<bool> = ic.includes.iter().map(|i| !shared_test_helpers.modules.iter().any(|lc| &lc.name == i)).collect();
+                        let keep: Vec<bool> = ic.includes().map(|i| !shared_test_helpers.modules.iter().any(|lc| &lc.name == i)).collect();
                         let mut k = keep.iter();
                         ic.includes.retain(|_| *k.next().unwrap_or(&true));
-                        if ic.include_spans.len() == keep.len() {
+                        if ic.include_spans().count() == keep.len() {
                             let mut k = keep.iter();
                             ic.include_spans.retain(|_| *k.next().unwrap_or(&true));
                         }
@@ -4181,7 +4181,7 @@ end
     app.library_classes.retain(|lc| {
         let bodiless = !lc.is_module
             && lc.parent.is_none()
-            && lc.includes.is_empty()
+            && !lc.has_includes()
             && lc.methods.is_empty()
             && !lc.ran.has_variables()
             && lc.constants.is_empty()
@@ -5351,7 +5351,7 @@ fn define_confirmation_accessors(app: &mut App) {
                 for lc in app.library_classes.iter().filter(|c| c.name == id) {
                     out.extend(lc.methods.iter().filter(|m| m.receiver == crate::dialect::MethodReceiver::Instance).map(|m| m.name.clone()));
                     // Not as written: a module includes a sibling by its short name, which names it from its own namespace outward.
-                    pending.extend(lc.includes.iter().map(|written| lexical_module(app, &lc.name, written)));
+                    pending.extend(lc.includes().map(|written| lexical_module(app, &lc.name, written)));
                 }
             }
             out
@@ -5519,7 +5519,7 @@ fn record_mixin_sends(app: &mut App) {
                 sends.extend(ms.iter().cloned());
             }
             for module in modules.get(&id).into_iter().flatten() {
-                pending.extend(module.includes.iter().cloned());
+                pending.extend(module.includes().cloned());
             }
         }
         for column in model.attributes.fields.keys() {
@@ -5683,7 +5683,7 @@ fn decline_owned_validate_calls(
             .filter(|m| m.receiver == MethodReceiver::Class && m.name == name)
             .filter(|m| !class_side.values().any(|(methods, _)| methods.iter().any(|cm| cm.name_span == m.name_span)))
             .map(|m| (m.name_span, None)).collect();
-        events.extend(class.includes.iter().zip(&class.include_spans).filter(|(id, _)| concern_owns(id)).map(|(_, span)| (*span, None)));
+        events.extend(class.includes().zip(class.include_spans()).filter(|(id, _)| concern_owns(id)).map(|(_, span)| (*span, None)));
         events.extend(class.calls().map(|expr| (expr.span, Some(expr))));
         events.sort_by_key(|(span, _)| (span.file.0, span.start));
         for (span, expr) in events {
@@ -5877,7 +5877,7 @@ fn splice_concerns_into_models_named(
         let deferred = dependencies.get(&lc.name);
         let all_entry = module_all_body_includes.entry(lc.name.clone()).or_default();
         let plain_entry = module_plain_body_includes.entry(lc.name.clone()).or_default();
-        for inc in &lc.includes {
+        for inc in lc.includes() {
             let resolved = resolve_module_id(lc.name.0.as_str(), inc.0.as_str());
             if resolved == lc.name {
                 continue;
@@ -5969,7 +5969,7 @@ fn splice_concerns_into_models_named(
                     next = next.or_else(|| pm.parent.clone());
                 }
                 for plc in app.library_classes.iter().filter(|c| !c.is_module && c.name == parent_id) {
-                    for inc in &plc.includes {
+                    for inc in plc.includes() {
                         out.insert(resolve_module_id(plc.name.0.as_str(), inc.0.as_str()));
                     }
                     next = next.or_else(|| plc.parent.clone());
@@ -6711,13 +6711,13 @@ fn concern_dependencies(
     };
     let mut out: crate::det::HashMap<crate::ident::ClassId, Vec<crate::ident::ClassId>> = Default::default();
     for lc in app.library_classes.iter().filter(|lc| lc.is_module && concerns.contains(lc.name.0.as_str())) {
-        let has_spans = lc.include_spans.len() == lc.includes.len();
+        let has_spans = lc.include_spans().count() == lc.include_count();
         for idx in super::included_hook_includes::include_exec_order(lc) {
-            let inc_span = if has_spans { lc.include_spans[idx] } else { crate::span::Span::synthetic() };
+            let inc_span = if has_spans { lc.include_span_at(idx) } else { crate::span::Span::synthetic() };
             if !include_after_concern_ext(&lc.name, inc_span) {
                 continue;
             }
-            let include = &lc.includes[idx];
+            let include = lc.include_at(idx);
             let written = include.0.as_str();
             let found = match written.strip_prefix("::") {
                 Some(top) => concerns.contains(top).then(|| top.to_string()),
@@ -7120,7 +7120,7 @@ fn splice_concern_class_methods_into_includers(
     let class_side = concern_class_method_catalog(&app.library_classes, carriers);
     let mut module_includes: HashMap<ClassId, Vec<ClassId>> = HashMap::default();
     for lc in &app.library_classes {
-        module_includes.entry(lc.name.clone()).or_default().extend(lc.includes.clone());
+        module_includes.entry(lc.name.clone()).or_default().extend(lc.cloned_includes());
     }
     if class_side.is_empty() {
         return;
@@ -7393,8 +7393,8 @@ fn splice_concern_class_methods_into_includers(
                 return Vec::new();
             }
             let stmts = include_statements(lc);
-            if stmts.is_empty() && !lc.includes.is_empty() {
-                lc.includes.iter().map(|id| vec![id.clone()]).collect()
+            if stmts.is_empty() && lc.has_includes() {
+                lc.includes().map(|id| vec![id.clone()]).collect()
             } else {
                 stmts
             }
@@ -7412,7 +7412,7 @@ fn splice_concern_class_methods_into_includers(
                 entry.push(id);
             }
         }
-        let mut extra: Vec<ClassId> = lc.includes.iter().filter(|id| !entry.contains(id)).cloned().collect();
+        let mut extra: Vec<ClassId> = lc.includes().filter(|id| !entry.contains(id)).cloned().collect();
         while !extra.is_empty() {
             let id = extra.remove(0);
             if entry.contains(&id) {
@@ -7515,8 +7515,8 @@ fn splice_concern_class_methods_into_includers(
             let mut order = include_graph.ancestors(groups, &inherited);
             // Append any synthetic `lc.includes` entries absent from `LibraryClass::calls`.
             let mut extra: Vec<ClassId> = lc
-                .includes
-                .iter()
+                .includes()
+                
                 .filter(|id| !order.contains(id) && !inherited.contains(id))
                 .cloned()
                 .collect();
@@ -7989,7 +7989,7 @@ fn splice_concern_to_param_into_includers(app: &mut App) {
     let resolver = app.const_resolver.for_sources(&app.sources);
     let settler = super::settled_conditionals::Settler::of(app, &resolver);
     for lc in openings_gem_first(&app.library_classes, &app.sources) {
-        module_includes.entry(lc.name.clone()).or_default().extend(lc.includes.iter().cloned());
+        module_includes.entry(lc.name.clone()).or_default().extend(lc.includes().cloned());
         module_consts.entry(lc.name.clone()).or_default().extend(lc.constants.iter().map(|(n, _)| n.clone()));
         if !lc.is_module {
             continue;
@@ -8052,22 +8052,22 @@ pub(crate) fn include_statements(lc: &LibraryClass) -> Vec<Vec<crate::ident::Cla
 /// [`include_statements`], each with its span: a synthetic one where the
 /// opening has no span per include.
 fn spanned_include_statements(lc: &LibraryClass) -> Vec<(crate::span::Span, Vec<crate::ident::ClassId>)> {
-    if lc.include_spans.len() != lc.includes.len() {
-        return lc.includes.iter().map(|m| (crate::span::Span::synthetic(), vec![m.clone()])).collect();
+    if lc.include_spans().count() != lc.include_count() {
+        return lc.includes().map(|m| (crate::span::Span::synthetic(), vec![m.clone()])).collect();
     }
     // A record of the statements, where spans alone don't tell them apart (a `class_eval` loop's, #2278); out of step,
     // it's not read. In step with the spans but not with it, a mutation kept the one and not the other.
-    let ids = (lc.include_statements.len() == lc.includes.len()).then_some(&lc.include_statements);
+    let ids = (lc.include_statements.len() == lc.include_count()).then_some(&lc.include_statements);
     debug_assert!(
         lc.include_statements.is_empty() || ids.is_some(),
         "{}: include_statements ({}) out of step with includes ({}) and include_spans",
         lc.name.0,
         lc.include_statements.len(),
-        lc.includes.len()
+        lc.include_count()
     );
     let mut out: Vec<(crate::span::Span, Vec<crate::ident::ClassId>)> = Vec::new();
     let mut last_id = None;
-    for (i, (module, span)) in lc.includes.iter().zip(&lc.include_spans).enumerate() {
+    for (i, (module, span)) in lc.includes().zip(lc.include_spans()).enumerate() {
         let id = ids.map(|ids| ids[i]);
         match out.last_mut() {
             Some((last, group)) if last == span && !span.is_synthetic() && id == last_id => group.push(module.clone()),
@@ -9873,7 +9873,7 @@ fn refuse_modelled_hooks_off_controllers(
     }
     let unguarded = modelled_hook(&app.unguarded_included_hooks);
     let edges = filter_dependency_edges(app, &surfaces.module_includes);
-    let classes = app.library_classes.iter().map(|lc| (&lc.name, lc.is_module, lc.includes.clone()));
+    let classes = app.library_classes.iter().map(|lc| (&lc.name, lc.is_module, lc.cloned_includes()));
     let models = app.models.iter().map(|m| (&m.name, false, crate::analyze::model_includes(m)));
     for (name, is_module, includes) in classes.chain(models) {
         if surfaces.controllers.contains_key(name) {
@@ -10134,7 +10134,7 @@ pub(super) struct ControllerConcernSurfaces {
 pub(super) fn controller_concern_surfaces(app: &App) -> ControllerConcernSurfaces {
     let mut module_includes: HashMap<_, Vec<_>> = HashMap::default();
     for lc in &app.library_classes {
-        module_includes.entry(lc.name.clone()).or_default().extend(lc.includes.clone());
+        module_includes.entry(lc.name.clone()).or_default().extend(lc.cloned_includes());
     }
     // A class can have several declarations, including an empty reopening
     // used only as a namespace. Its includes and superclass belong to the
@@ -22247,7 +22247,7 @@ fn test_case_wide_includes<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> IngestResult
                 &helper_rb.display().to_string(),
             ))? {
                 for lc in classes {
-                    wanted.extend(lc.includes.iter().map(|c| c.0.clone()));
+                    wanted.extend(lc.includes().map(|c| c.0.clone()));
                 }
             }
         }
@@ -22604,7 +22604,7 @@ fn collect_test_module_consts(
             }
             needed.insert(Symbol::from(p));
         }
-        for inc in &ic.includes {
+        for inc in ic.includes() {
             let inc_name = inc.0.as_str().trim_start_matches("::");
             if let Some(first) = inc_name.split("::").next().filter(|s| !s.is_empty()) {
                 needed.insert(Symbol::from(first));
@@ -23195,7 +23195,7 @@ fn carry_included_test_helpers(
                         }
                         referenced_consts.insert(Symbol::from(p));
                     }
-                    for inc in &lc.includes {
+                    for inc in lc.includes() {
                         let inc_name = inc.0.as_str().trim_start_matches("::");
                         if let Some(first) = inc_name.split("::").next().filter(|s| !s.is_empty()) {
                             referenced_consts.insert(Symbol::from(first));
@@ -23285,7 +23285,7 @@ fn carry_included_test_helpers(
             .collect();
         for lc in pending {
             let own = lc.name.0.as_str().trim_start_matches("::");
-            let wait = lc.parent.iter().chain(&lc.includes).any(|p| {
+            let wait = lc.parent.iter().chain(lc.includes()).any(|p| {
                 let pname = p.0.as_str().trim_start_matches("::");
                 pname != own && pending_names.contains(pname)
             });

@@ -1256,7 +1256,7 @@ fn report_typescript_enumerable(app: &App, target: BuildTarget) {
     if !matches!(target, BuildTarget::Typescript | BuildTarget::TypescriptWorker) {
         return;
     }
-    for lc in app.library_classes.iter().filter(|lc| lc.origin.is_none() && lc.includes.iter().any(|m| m.0.as_str() == "Enumerable")) {
+    for lc in app.library_classes.iter().filter(|lc| lc.origin.is_none() && lc.includes().any(|m| m.0.as_str() == "Enumerable")) {
         emit::diagnostics::report_unsupported(
             lc.methods.first().map(|m| m.name_span).unwrap_or(lc.parent_span),
             target.as_str(),
@@ -2656,7 +2656,7 @@ fn report_spinel_file_constant_uses(app: &App) {
         .filter(|lc| !lc.is_file_constants())
         .map(|lc| {
             let mut spans = vec![lc.parent_span];
-            spans.extend(lc.include_spans.iter().copied());
+            spans.extend(lc.include_spans().copied());
             spans.extend(lc.methods.iter().map(|m| m.name_span));
             spans.extend(lc.constants.iter().map(|(_, value)| value.span));
             (lc.name.0.as_str(), lc.parent.as_ref(), lc.parent_span, spans)
@@ -2684,10 +2684,10 @@ fn report_spinel_file_constant_uses(app: &App) {
     // Modules mixed in through a file constant.
     for lc in app.library_classes.iter().filter(|lc| !lc.is_file_constants()) {
         let owner = lc.name.0.as_str();
-        for (i, included) in lc.includes.iter().enumerate() {
+        for (i, included) in lc.includes().enumerate() {
             if let Some(constant) = named(included.0.as_str()) {
                 report(
-                    lc.include_spans.get(i).copied().unwrap_or_else(|| declared_at(owner, &[])),
+                    lc.include_spans().nth(i).copied().unwrap_or_else(|| declared_at(owner, &[])),
                     "a file constant as a mixin",
                     mixed_in_file_constant(owner, "include", &constant),
                 );
@@ -3050,7 +3050,7 @@ fn report_controller_content_type_writers(app: &App, target: BuildTarget) {
         } else if let Some(c) = app.library_classes.iter().find(|c| &c.name == id) {
             if c.methods.iter().any(|m| m.name.as_str() == "content_type="
                 && m.receiver == crate::dialect::MethodReceiver::Instance) { return Some(false); }
-            (c.parent.as_ref(), c.includes.clone())
+            (c.parent.as_ref(), c.cloned_includes())
         } else {
             (None, Vec::new())
         };
@@ -4199,12 +4199,12 @@ fn report_url_helpers_includes(app: &App, target: BuildTarget) {
         return;
     }
     for class in &app.library_classes {
-        for (i, included) in class.includes.iter().enumerate() {
+        for (i, included) in class.includes().enumerate() {
             if included.0.as_str() != "RouteHelpers" {
                 continue;
             }
             crate::emit::diagnostics::report_unsupported(
-                class.include_spans.get(i).copied().unwrap_or_default(), target.as_str(), "include of the route url_helpers",
+                class.include_spans().nth(i).copied().unwrap_or_default(), target.as_str(), "include of the route url_helpers",
                 format!("`{}` includes Rails.application.routes.url_helpers, whose helpers only the ruby emit gives a class", class.name.0),
             );
         }
@@ -4808,7 +4808,7 @@ fn without_auto_source_gems(app: &App, target: BuildTarget) -> Option<App> {
     let file_of_class = |c: &crate::dialect::LibraryClass| {
         // The class's own header first: a macro the gem defines (parslet's `rule`) leaves its expanded methods' spans in the gem.
         std::iter::once(c.parent_span.file)
-            .chain(c.include_spans.iter().map(|span| span.file))
+            .chain(c.include_spans().map(|span| span.file))
             .chain(c.constants.iter().map(|(_, value)| value.span.file))
             .chain(c.methods.iter().map(|m| m.body.span.file))
             .find(|file| file.0 != 0)
@@ -8089,7 +8089,7 @@ fn apply_file_programs(files: &mut Vec<(String, String)>, app: &App) {
     let gem_alone = |lc: &crate::dialect::LibraryClass| {
         lc.methods.iter().all(|m| in_program(m.body.span))
             && lc.constants.iter().all(|(_, value)| in_program(value.span))
-            && lc.include_spans.iter().all(|span| in_program(*span))
+            && lc.include_spans().all(|span| in_program(*span))
     };
     for lc in &app.library_classes {
         let name = lc.name.0.as_str();
@@ -9408,7 +9408,7 @@ fn apply_cable_actions(files: &mut [(String, String)], app: &App) {
             for module in initializer_mixins(class, MixinKind::Include).into_iter().rev() {
                 order.push((module, false));
             }
-            for include in lc.includes.iter().rev() {
+            for include in lc.includes().rev() {
                 if let Some(module) = class_named(include.0.as_str()) {
                     order.push((module, false));
                 }
@@ -13654,11 +13654,11 @@ fn report_unsupported_bundled_constants(app: &App, target: BuildTarget) {
 /// through here: `Comparable` and `Enumerable` the strict emitters model,
 /// so their includes are not the module's absence.
 fn report_unmodeled_includes(app: &App, target: &str, class: &crate::dialect::LibraryClass) {
-    for (i, included) in class.includes.iter().enumerate() {
+    for (i, included) in class.includes().enumerate() {
         if !UNMODELED_MIXINS.contains(&included.0.as_str()) {
             continue;
         }
-        let span = class.include_spans.get(i).copied().unwrap_or_default();
+        let span = class.include_spans().nth(i).copied().unwrap_or_default();
         report_unavailable_class_value(app, target, included.0.as_str(), span);
     }
 }

@@ -74,10 +74,10 @@ fn include(app: &mut App, target: &ClassId, module: ClassId) -> bool {
     let Some(t) = app.library_classes.iter_mut().find(|c| c.origin.is_none() && c.name == *target) else {
         return false;
     };
-    if *target != module && !t.includes.contains(&module) {
+    if *target != module && !t.has_include(&module) {
         // A statement of its own: a span no other include shares.
         crate::dialect::include_statements::appended(&mut t.include_statements, &t.include_spans, t.includes.len(), crate::span::Span::synthetic());
-        if t.include_spans.len() == t.includes.len() {
+        if t.include_spans().count() == t.include_count() {
             t.include_spans.push(crate::span::Span::synthetic());
         }
         t.includes.push(module);

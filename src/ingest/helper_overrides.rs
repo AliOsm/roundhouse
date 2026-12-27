@@ -198,10 +198,10 @@ pub(super) fn mixed_in(classes: &[LibraryClass], lc: &LibraryClass) -> Vec<(Clas
     // `include A, B` puts A ahead of B, where a later `include` goes ahead of the ones above it.
     let mut written: Vec<&ClassId> = Vec::new();
     let mut at = 0;
-    while at < lc.includes.len() {
-        let span = lc.include_spans.get(at);
-        let same = 1 + (at + 1..lc.includes.len()).take_while(|&i| span.is_some() && lc.include_spans.get(i) == span).count();
-        written.extend(lc.includes[at..at + same].iter().rev());
+    while at < lc.include_count() {
+        let span = lc.include_spans().nth(at);
+        let same = 1 + (at + 1..lc.include_count()).take_while(|&i| span.is_some() && lc.include_spans().nth(i) == span).count();
+        written.extend((at..at + same).rev().map(|i| lc.include_at(i)));
         at += same;
     }
     let included = written.into_iter().filter_map(|id| Some((resolve(id)?, false)));
@@ -521,7 +521,7 @@ fn callers(app: &App, helpers: &HelperModules, templates: &Templates) -> HashMap
         for method in &lc.methods {
             bodies(method).for_each(|e| helper_calls(e, &mut |name, on| match on {
                 On::Bare if helper => within.push((method.name.clone(), name.clone())),
-                On::Bare if lc.includes.iter().any(|i| helpers.closure.contains(i)) => drop(add(name, Some(&BTreeSet::from([OUTSIDE])))),
+                On::Bare if lc.includes().any(|i| helpers.closure.contains(i)) => drop(add(name, Some(&BTreeSet::from([OUTSIDE])))),
                 On::Bare => {}
                 On::View if helper => within.push((method.name.clone(), name.clone())),
                 On::View => drop(add(name, None)),

@@ -53,7 +53,7 @@ pub(super) fn splice_included_extends(app: &mut App) {
         .collect();
     let outside = app_class_includes(app);
     let mut included = outside.clone();
-    included.extend(app.library_classes.iter().flat_map(|c| c.includes.iter().cloned()));
+    included.extend(app.library_classes.iter().flat_map(|c| c.includes().cloned()));
     let hook_extended: HashSet<ClassId> = hooks
         .iter()
         .flat_map(|(_, ex)| ex.iter().filter_map(|e| match e {
@@ -80,7 +80,7 @@ pub(super) fn splice_included_extends(app: &mut App) {
         }
         let mut extends: Vec<Extend> = Vec::new();
         let mut hook_ids = Vec::new();
-        for inc in &lc.includes {
+        for inc in lc.includes() {
             if let Some((_, ex)) = hooks.iter().find(|(id, _)| id == inc) {
                 extends.extend(ex.iter().cloned());
                 hook_ids.push(inc.clone());
@@ -115,7 +115,7 @@ pub(super) fn splice_included_extends(app: &mut App) {
     // A hook every includer took in is not run again: its `instance_eval` names the extends the includers now hold.
     for (id, _) in &hooks {
         // Not library classes alone: a model or controller that includes the hook module still runs its hook.
-        let pending = outside.contains(id) || app.library_classes.iter().any(|c| c.includes.contains(id));
+        let pending = outside.contains(id) || app.library_classes.iter().any(|c| c.has_include(id));
         if pending || !expanded_hooks.contains(id) {
             continue;
         }
@@ -150,7 +150,7 @@ fn drop_unreferenced(app: &mut App, extended: &HashSet<ClassId>) {
     let last: HashSet<&str> = wanted.iter().map(|n| n.rsplit("::").next().unwrap_or(n)).collect();
     let mut named: HashSet<ClassId> = HashSet::default();
     for lc in &app.library_classes {
-        named.extend(lc.includes.iter().filter(|i| wanted.contains(i.0.as_str())).cloned());
+        named.extend(lc.includes().filter(|i| wanted.contains(i.0.as_str())).cloned());
     }
     fn visit(e: &Expr, wanted: &HashSet<String>, last: &HashSet<&str>, named: &mut HashSet<ClassId>) {
         if named.len() == wanted.len() {
@@ -229,7 +229,7 @@ fn has_instance_methods(id: &ClassId, classes: &[LibraryClass]) -> bool {
 
 fn spliceable(e: &Extend, classes: &[LibraryClass]) -> bool {
     let Extend::Module(id) = e else { return true };
-    find(id, classes).is_some_and(|c| c.is_module && c.includes.is_empty())
+    find(id, classes).is_some_and(|c| c.is_module && !c.has_includes())
 }
 
 /// A method that defines others while it runs (raabro's `make_includable`) is the gem's own machinery, not a module method of the extender.

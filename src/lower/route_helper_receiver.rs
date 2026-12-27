@@ -213,7 +213,7 @@ pub fn qualify_lcs(lcs: &mut [crate::dialect::LibraryClass], app: &App) {
         .iter()
         .map(|lc| {
             let mut set = helper_shadows.clone();
-            for id in std::iter::once(&lc.name).chain(lc.includes.iter()).chain(lc.parent.iter()) {
+            for id in std::iter::once(&lc.name).chain(lc.includes()).chain(lc.parent.iter()) {
                 set.extend(owned.get(id).into_iter().flatten().cloned());
             }
             set

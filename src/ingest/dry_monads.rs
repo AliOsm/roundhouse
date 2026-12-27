@@ -121,7 +121,7 @@ pub(super) fn lower_dry_monads(app: &mut App, sources: &[crate::span::SourceFile
         }
         if result {
             let mixin = ClassId(Symbol::from(RESULT_MIXIN));
-            if !lc.includes.contains(&mixin) {
+            if !lc.has_include(&mixin) {
                 lc.includes.push(mixin);
             }
             any = true;
@@ -155,7 +155,7 @@ pub(super) fn lower_dry_monads(app: &mut App, sources: &[crate::span::SourceFile
             let parent = lc.parent.as_ref().and_then(|p| {
                 super::dry_types::resolve(name, p.0.as_str().trim_start_matches("::"), &names)
             });
-            let included = lc.includes.iter().any(|i| in_scope.contains(i.0.as_str()));
+            let included = lc.includes().any(|i| in_scope.contains(i.0.as_str()));
             if parent.is_some_and(|p| in_scope.contains(&p)) || included {
                 in_scope.insert(name.to_string());
             }

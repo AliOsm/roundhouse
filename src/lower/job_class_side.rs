@@ -1110,7 +1110,7 @@ fn sidekiq_workers(app: &App) -> BTreeSet<String> {
         let mut cur = Some(lc);
         for _ in 0..32 {
             let Some(c) = cur else { break };
-            if c.includes.iter().any(|inc| SIDEKIQ_MODULES.contains(&inc.0.as_str())) {
+            if c.includes().any(|inc| SIDEKIQ_MODULES.contains(&inc.0.as_str())) {
                 out.insert(lc.name.0.as_str().to_string());
                 break;
             }
@@ -1200,7 +1200,7 @@ fn workers_with_any_perform(app: &App, workers: &BTreeSet<String>) -> BTreeSet<S
             return true;
         };
         defines_instance_perform(c)
-            || c.includes.iter().any(|inc| include_provides_perform(inc, by_name, seen))
+            || c.includes().any(|inc| include_provides_perform(inc, by_name, seen))
     }
 
     let mut out = BTreeSet::new();
@@ -1210,7 +1210,7 @@ fn workers_with_any_perform(app: &App, workers: &BTreeSet<String>) -> BTreeSet<S
         for _ in 0..32 {
             let Some(c) = cur else { break };
             let found = defines_instance_perform(c)
-                || c.includes.iter().any(|inc| include_provides_perform(inc, &by_name, &mut seen));
+                || c.includes().any(|inc| include_provides_perform(inc, &by_name, &mut seen));
             if found {
                 out.insert(name.clone());
                 break;

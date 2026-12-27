@@ -1271,7 +1271,7 @@ fn support_ancestors(modules: &[LibraryClass], name: &ClassId) -> Vec<LibraryCla
         visiting.push(name.clone());
         let mut chain = Vec::new();
         let mut cut = false;
-        for inc in &lc.includes {
+        for inc in lc.includes() {
             let (ancestors, inner_cut) = walk(modules, inc, visiting, done);
             cut |= inner_cut;
             chain = include_ancestors(chain, &[], ancestors);
@@ -1299,7 +1299,7 @@ fn merged_support_module(modules: &[LibraryClass], name: &ClassId) -> Option<Lib
             merged.constants.retain(|(c, _)| c != constant);
             merged.constants.push((constant.clone(), value.clone()));
         }
-        merged.includes.extend(later.includes.iter().filter(|i| !merged.includes.contains(i)).cloned().collect::<Vec<_>>());
+        merged.includes.extend(later.includes().filter(|i| !merged.has_include(i)).cloned().collect::<Vec<_>>());
     }
     Some(merged)
 }

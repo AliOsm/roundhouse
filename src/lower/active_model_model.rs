@@ -87,7 +87,7 @@ pub fn apply_active_model_model_synthesis(app: &mut App) -> Vec<Diagnostic> {
         .map(|lc| lc.name.clone())
         .collect();
     for lc in &mut app.library_classes {
-        if !lc.includes.iter().any(|i| i.0.as_str() == MODULE) {
+        if !lc.includes().any(|i| i.0.as_str() == MODULE) {
             continue;
         }
         let errors_read = lc.methods.iter().filter(|m| m.receiver == MethodReceiver::Instance).find_map(|m| reads_errors(&m.body));
@@ -149,12 +149,12 @@ fn includes_errors(app: &App, lc: &LibraryClass, defines_errors: &crate::det::Ha
     let mut seen: crate::det::HashSet<ClassId> = Default::default();
     let mut queue: Vec<ClassId> = Vec::new();
     // Each opening of a class, and of its superclasses, adds its own includes.
-    queue.extend(lc.includes.iter().cloned());
+    queue.extend(lc.includes().cloned());
     let mut parent = lc.parent.as_ref();
     for _ in 0..32 {
         let Some(id) = parent else { break };
         let openings = app.library_classes.iter().filter(|c| &c.name == id);
-        queue.extend(openings.clone().flat_map(|c| c.includes.iter().cloned()));
+        queue.extend(openings.clone().flat_map(|c| c.includes().cloned()));
         parent = openings.into_iter().find_map(|c| c.parent.as_ref());
     }
     while let Some(id) = queue.pop() {
@@ -164,7 +164,7 @@ fn includes_errors(app: &App, lc: &LibraryClass, defines_errors: &crate::det::Ha
         if defines_errors.contains(&id) {
             return true;
         }
-        queue.extend(app.library_classes.iter().filter(|c| c.name == id).flat_map(|c| c.includes.iter().cloned()));
+        queue.extend(app.library_classes.iter().filter(|c| c.name == id).flat_map(|c| c.includes().cloned()));
     }
     false
 }

@@ -1623,7 +1623,7 @@ fn extend_defined_names<'a>(
                 .parent
                 .as_ref()
                 .is_some_and(|p| out.contains(p.0.as_str()));
-            let include_defines = lc.includes.iter().any(|inc| out.contains(inc.0.as_str()));
+            let include_defines = lc.includes().any(|inc| out.contains(inc.0.as_str()));
             if defines_instance_extend(lc)
                 || parent_defines
                 || include_defines

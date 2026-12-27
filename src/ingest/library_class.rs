@@ -128,7 +128,7 @@ fn module_may_define(classes: &[LibraryClass], owner: &str, written: &str, name:
     // Every reopen: each declaration of the module is an entry of its own.
     let decls: Vec<&LibraryClass> = classes.iter().filter(|lc| lc.name.0.as_str() == resolved).collect();
     decls.iter().any(|lc| lc.methods.iter().any(|m| m.name == *name && m.receiver == MethodReceiver::Instance))
-        || decls.iter().flat_map(|lc| lc.includes.iter()).any(|inc| module_may_define(classes, &resolved, inc.0.as_str(), name, seen))
+        || decls.iter().flat_map(|lc| lc.includes()).any(|inc| module_may_define(classes, &resolved, inc.0.as_str(), name, seen))
 }
 // A computed module (`include Foo.for(:x)`) is kept as a name no module has, so the hoist beside it is refused.
 fn collect_block_includes(node: &Node<'_>, out: &mut Vec<String>) {
@@ -1198,8 +1198,8 @@ fn mark_data_factory_constants(openings: &mut [LibraryClass], classes: &[Library
                 .map(|statement| statement.span.start)
                 .chain(class.conditional_definitions.iter().map(|definitions| definitions.span.start))
                 .collect();
-            if class.includes.len() == class.include_spans.len() {
-                for (inc, span) in class.includes.iter().zip(&class.include_spans) {
+            if class.include_count() == class.include_spans().count() {
+                for (inc, span) in class.includes().zip(class.include_spans()) {
                     let raw = inc.0.as_str();
                     let rooted = raw.starts_with("::");
                     let name = raw.trim_start_matches("::");
@@ -1211,7 +1211,7 @@ fn mark_data_factory_constants(openings: &mut [LibraryClass], classes: &[Library
                     }
                 }
             } else {
-                spans.extend(class.include_spans.iter().map(|span| span.start));
+                spans.extend(class.include_spans().map(|span| span.start));
             }
             spans
         })
@@ -1352,7 +1352,7 @@ fn data_constant_value(value: &Expr, class: &LibraryClass, class_scope: bool, kn
                 }
                 _ => false,
             };
-            own && class.includes.is_empty() && !class.methods.iter().any(|method|
+            own && !class.has_includes() && !class.methods.iter().any(|method|
                 method.receiver == MethodReceiver::Class && matches!(method.name.as_str(), "new" | "[]" | "allocate")
                     || method.receiver == MethodReceiver::Instance && method.name.as_str() == "initialize")
                 && args.iter().all(|arg| match &*arg.node {
@@ -10673,7 +10673,7 @@ pub(super) fn expand_props_bases(app: &mut crate::App) {
             .parent
             .as_ref()
             .is_some_and(|p| includes_t_props(p, &includes))
-            || lc.includes.iter().any(|m| {
+            || lc.includes().any(|m| {
                 m.0.as_str() == "T::Props" || includes_t_props(m, &includes)
             });
         if !reached {
@@ -10687,8 +10687,8 @@ pub(super) fn expand_props_bases(app: &mut crate::App) {
             continue;
         }
         let comparable = lc
-            .includes
-            .iter()
+            .includes()
+            
             .any(|i| i.0.as_str() == "T::Struct::ActsAsComparable");
         lc.retain_calls(|call| !is_struct_declaration(call));
         let mut synthesized = synth_sorbet_struct_methods(&lc.name, &members, comparable, false);

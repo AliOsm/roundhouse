@@ -115,9 +115,9 @@ pub(super) fn resolve(app: &mut App, sources: &[SourceFile], resolver: &ConstRes
         if data {
             continue;
         }
-        for at in 0..class.includes.len() {
-            let written = class.includes[at].0.as_str().to_string();
-            if let Some(span) = names.argument_span(class.include_spans[at], &written) {
+        for at in 0..class.include_count() {
+            let written = class.include_at(at).0.as_str().to_string();
+            if let Some(span) = names.argument_span(class.include_span_at(at), &written) {
                 match names.resolved(span, &written) {
                     Some(resolved) => class.includes[at] = resolved,
                     None => missed.push((ci, at, written)),
@@ -173,8 +173,8 @@ pub(super) fn resolve(app: &mut App, sources: &[SourceFile], resolver: &ConstRes
     for (ci, at, written) in &missed {
         let class = &app.library_classes[*ci];
         // Only the calls before this one: Ruby evaluates a call's arguments before the include changes the ancestry.
-        let this_call = class.include_spans[*at];
-        let first = class.include_spans.iter().position(|s| *s == this_call).unwrap_or(*at);
+        let this_call = class.include_span_at(*at);
+        let first = class.include_spans().position(|s| *s == this_call).unwrap_or(*at);
         let earlier = include_calls(&class.includes[..first], &class.include_spans[..first], &|at| unresolved.contains(&(*ci, at)));
         let lookup = Lookup { parents: &parents, mixins: &mixins, declared: &declared };
         let Some(hit) = ancestor_constant(class.name.0.as_str(), written, &earlier, &lookup) else { continue };

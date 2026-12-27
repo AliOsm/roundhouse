@@ -57,7 +57,7 @@ pub(super) fn splice(
         }
         // An `include` in the block mixes into the includer, and the module
         // it names runs its own block there in turn, as on a model.
-        let mut includes: Vec<ClassId> = lc.includes.clone();
+        let mut includes: Vec<ClassId> = lc.cloned_includes();
         let mut k = 0;
         while k < includes.len() {
             let module = includes[k].clone();
@@ -110,7 +110,7 @@ pub(super) fn splice(
         let mut earlier: crate::det::HashSet<ClassId> = app.library_classes[..i]
             .iter()
             .filter(|c| !c.is_module && c.name == class)
-            .flat_map(|c| c.includes.iter().cloned())
+            .flat_map(|c| c.includes().cloned())
             .collect();
         expand_module_deps(app, hook_include_hops, &mut earlier);
         let prepended = settle_prepends(app, i, &inherited, &earlier, hook_include_hops, concerns, concern_deps);
@@ -130,11 +130,11 @@ pub(super) fn splice(
         let mut direct_exec: Vec<(ClassId, Option<Span>)> = Vec::new();
         let mut hooks = HookRuns::default();
         {
-            let has_spans = direct.include_spans.len() == direct.includes.len();
+            let has_spans = direct.include_spans().count() == direct.include_count();
             let stmt_first = super::included_hook_includes::include_stmt_first_indices(direct);
             let mut seen_direct: crate::det::HashSet<ClassId> = crate::det::HashSet::default();
             // For a module mentioned more than once, its first execution point wins.
-            let mut ordered_indices: Vec<usize> = (0..direct.includes.len()).collect();
+            let mut ordered_indices: Vec<usize> = (0..direct.include_count()).collect();
             ordered_indices.sort_by_key(|&idx| {
                 if let Some(&(trigger_span, trigger_idx, seq)) = hook_include_origins.get(&(i, idx)) {
                     if !trigger_span.is_synthetic() {
@@ -142,22 +142,22 @@ pub(super) fn splice(
                     } else {
                         (1u8, trigger_idx as u32, 0usize, std::cmp::Reverse(0usize), 1 + seq)
                     }
-                } else if has_spans && !direct.include_spans[idx].is_synthetic() {
-                    (0u8, direct.include_spans[idx].start, stmt_first[idx], std::cmp::Reverse(idx), 0usize)
+                } else if has_spans && !direct.include_span_at(idx).is_synthetic() {
+                    (0u8, direct.include_span_at(idx).start, stmt_first[idx], std::cmp::Reverse(idx), 0usize)
                 } else {
                     (2u8, u32::MAX, idx, std::cmp::Reverse(0usize), 0usize)
                 }
             });
             let mut direct_at: Vec<usize> = Vec::new();
             for idx in ordered_indices {
-                let module = &direct.includes[idx];
+                let module = direct.include_at(idx);
                 if !seen_direct.insert(module.clone()) {
                     continue;
                 }
                 let span = if let Some(&(trigger_span, _, _)) = hook_include_origins.get(&(i, idx)) {
                     (!trigger_span.is_synthetic()).then_some(trigger_span)
-                } else if has_spans && !direct.include_spans[idx].is_synthetic() {
-                    Some(direct.include_spans[idx])
+                } else if has_spans && !direct.include_span_at(idx).is_synthetic() {
+                    Some(direct.include_span_at(idx))
                 } else {
                     None
                 };
@@ -493,7 +493,7 @@ fn add_hook_includes(lc: &mut LibraryClass, added: Vec<(ClassId, Span, usize)>) 
         return;
     }
     let firsts = super::included_hook_includes::include_stmt_first_indices(lc);
-    let spanned = lc.include_spans.len() == lc.includes.len();
+    let spanned = lc.include_spans().count() == lc.include_count();
     if lc.include_statements.is_empty() && spanned {
         // Spans alone read a hook's `include A, B`, run one by one here, as one statement
         lc.include_statements = crate::dialect::include_statements::of_spans(&lc.include_spans);
@@ -504,11 +504,11 @@ fn add_hook_includes(lc: &mut LibraryClass, added: Vec<(ClassId, Span, usize)>) 
     owners.dedup();
     for own in owners.into_iter().rev() {
         let here = added.iter().filter(|(_, _, o)| *o == own);
-        let at = lc.include_spans.get(own).filter(|own| !own.is_synthetic()).map_or(u32::MAX, |own| own.end);
+        let at = lc.include_spans().nth(own).filter(|own| !own.is_synthetic()).map_or(u32::MAX, |own| own.end);
         if firsts[own] < own && spanned {
             // Of `include A, Hooked`, Ruby takes `Hooked` first: its hook's modules go in ahead of `A`
             for (id, _, _) in here {
-                if lc.include_statements.len() == lc.includes.len() {
+                if lc.include_statements.len() == lc.include_count() {
                     lc.include_statements.insert(own, lc.include_statements[own]);
                 }
                 lc.include_spans.insert(own, lc.include_spans[own]);
@@ -516,7 +516,7 @@ fn add_hook_includes(lc: &mut LibraryClass, added: Vec<(ClassId, Span, usize)>) 
             }
             continue;
         }
-        let mut next = firsts.iter().rposition(|first| *first == firsts[own]).map_or(lc.includes.len(), |last| last + 1);
+        let mut next = firsts.iter().rposition(|first| *first == firsts[own]).map_or(lc.include_count(), |last| last + 1);
         for (id, span, _) in here {
             crate::dialect::include_statements::added(&mut lc.include_statements, lc.includes.len(), next);
             if spanned {
@@ -658,7 +658,7 @@ fn settle_prepends(
         let span = call.span;
         let ExprNode::Send { args, .. } = &mut *call.node else { continue };
         let mut has: crate::det::HashSet<ClassId> = inherited.union(earlier).cloned().collect();
-        let above = class.includes.iter().zip(&class.include_spans).filter(|(_, s)| s.file == span.file && s.start < span.start);
+        let above = class.includes().zip(class.include_spans()).filter(|(_, s)| s.file == span.file && s.start < span.start);
         let mut included: crate::det::HashSet<ClassId> = above.map(|(m, _)| m.clone()).collect();
         expand_module_deps(app, hook_include_hops, &mut included);
         has.extend(included);
@@ -790,7 +790,7 @@ fn define_hooks_on_plain_modules(app: &mut App) {
     let mut made: Vec<(usize, MethodDef, Option<Span>)> = Vec::new();
     for (at, module) in app.library_classes.iter().enumerate() {
         // The first opening with includes stands for them all
-        if !module.is_module || module.includes.is_empty() || app.library_classes[..at].iter().any(|c| c.is_module && c.name == module.name && !c.includes.is_empty()) {
+        if !module.is_module || !module.has_includes() || app.library_classes[..at].iter().any(|c| c.is_module && c.name == module.name && c.has_includes()) {
             continue;
         }
         let (statements, hooks) = order.hooks_run_on(&module.name);
@@ -811,7 +811,7 @@ fn define_hooks_on_plain_modules(app: &mut App) {
                 .flat_map(|c| &c.methods)
                 .filter(|m| m.receiver == MethodReceiver::Instance && m.name == def.name)
                 .last();
-            let included = module.include_spans.iter().find(|span| !span.is_synthetic());
+            let included = module.include_spans().find(|span| !span.is_synthetic());
             let replaced = match (own, included) {
                 (Some(own), Some(include)) if own.name_span.file == include.file && own.name_span.start < include.start => Some(own.name_span),
                 (Some(own), _) => {
@@ -1057,7 +1057,7 @@ fn add_plain_module_ancestors(
 ) {
     let mut queue: Vec<ClassId> = Vec::new();
     for opening in app.library_classes.iter().filter(|o| o.is_module && o.name == *module) {
-        for included in &opening.includes {
+        for included in opening.includes() {
             let resolved = resolve_module_ref(app, module, included.0.as_str());
             if resolved == *module || skip_deferred.is_some_and(|d| d.contains(&resolved)) {
                 continue;
@@ -1069,7 +1069,7 @@ fn add_plain_module_ancestors(
     }
     while let Some(cur) = queue.pop() {
         for opening in app.library_classes.iter().filter(|o| o.is_module && o.name == cur) {
-            for included in &opening.includes {
+            for included in opening.includes() {
                 let resolved = resolve_module_ref(app, &cur, included.0.as_str());
                 if out.insert(resolved.clone()) {
                     queue.push(resolved);
@@ -1112,7 +1112,7 @@ fn expand_module_deps(
     let mut queue: Vec<ClassId> = out.iter().cloned().collect();
     while let Some(module) = queue.pop() {
         for opening in app.library_classes.iter().filter(|o| o.is_module && o.name == module) {
-            for included in &opening.includes {
+            for included in opening.includes() {
                 let resolved = resolve_module_ref(app, &module, included.0.as_str());
                 if out.insert(resolved.clone()) {
                     queue.push(resolved);
@@ -1269,7 +1269,7 @@ fn target_exists_before_event(
             if o.methods.iter().any(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == target_name) {
                 return true;
             }
-            for inc in &o.includes {
+            for inc in o.includes() {
                 extended_mods.push(resolve_module_ref(app, &mod_id, inc.0.as_str()));
             }
         }
@@ -1297,7 +1297,7 @@ fn inherited_modules_with_hops(
             break;
         }
         for lc in app.library_classes.iter().filter(|c| !c.is_module && c.name == class) {
-            out.extend(lc.includes.iter().cloned());
+            out.extend(lc.includes().cloned());
             next = next.or_else(|| lc.parent.clone());
         }
         for model in app.models.iter().filter(|m| m.name == class) {

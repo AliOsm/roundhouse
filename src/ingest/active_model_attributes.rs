@@ -101,7 +101,7 @@ impl AttrType {
 
 pub fn lower_active_model_attributes(app: &mut crate::App) {
     for lc in &mut app.library_classes {
-        if !lc.includes.iter().any(|i| i.0.as_str() == MODULE) {
+        if !lc.includes().any(|i| i.0.as_str() == MODULE) {
             continue;
         }
         let Some(attrs) = declared_attributes(lc) else { continue };
@@ -153,7 +153,7 @@ fn declared_attributes(lc: &LibraryClass) -> Option<Vec<Attr>> {
     // Any other include may define `initialize`. Flattening would put
     // this `initialize` in front of it. A `super` call is not honest on
     // every target that emits the class, so the include stays.
-    if lc.includes.iter().any(|i| i.0.as_str() != MODULE) {
+    if lc.includes().any(|i| i.0.as_str() != MODULE) {
         return None;
     }
     let mut attrs: Vec<Attr> = Vec::new();

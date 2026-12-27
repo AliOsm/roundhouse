@@ -1477,6 +1477,57 @@ impl LibraryClass {
         self.ran.insert_calls(index, calls);
     }
 
+    /// The modules this opening includes, in the order `includes` holds them.
+    pub fn includes(&self) -> std::slice::Iter<'_, ClassId> {
+        self.includes.iter()
+    }
+
+    pub fn include_at(&self, index: usize) -> &ClassId {
+        &self.includes[index]
+    }
+
+    pub fn include_span_at(&self, index: usize) -> Span {
+        self.include_spans[index]
+    }
+
+    /// The same as a list of its own.
+    pub fn cloned_includes(&self) -> Vec<ClassId> {
+        self.includes.clone()
+    }
+
+    pub fn include_count(&self) -> usize {
+        self.includes.len()
+    }
+
+    pub fn has_includes(&self) -> bool {
+        !self.includes.is_empty()
+    }
+
+    pub fn has_include(&self, module: &ClassId) -> bool {
+        self.includes.contains(module)
+    }
+
+    /// Where each `include` call is, in step with [`LibraryClass::includes`].
+    pub fn include_spans(&self) -> std::slice::Iter<'_, Span> {
+        self.include_spans.iter()
+    }
+
+    /// One more `include`, after those there are: of the last statement when
+    /// it shares that one's span, else a statement of its own.
+    pub fn push_include(&mut self, module: ClassId, span: Span) {
+        include_statements::appended(&mut self.include_statements, &self.include_spans, self.includes.len(), span);
+        self.includes.push(module);
+        self.include_spans.push(span);
+    }
+
+    /// An `include` a pass adds ahead of the others, a statement of its own
+    /// with no source.
+    pub fn prepend_include(&mut self, module: ClassId) {
+        include_statements::added(&mut self.include_statements, self.includes.len(), 0);
+        self.includes.insert(0, module);
+        self.include_spans.insert(0, Span::synthetic());
+    }
+
     /// The first of this opening's spans that points at a source, which
     /// says the file it was read from. A method's name comes before its
     /// body: an `attr_reader`'s reader has a synthesized body but the name

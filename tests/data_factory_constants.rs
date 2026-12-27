@@ -1015,7 +1015,7 @@ fn a_custom_factory_block_s_include_is_kept() {
     let source = b"class Owner; State = Data.define(:name) do; include Comparable; def label; name; end; end; end";
     let classes = roundhouse::ingest::ingest_library_classes(source, "probe.rb").expect("ingests");
     let state = classes.iter().find(|c| c.name.0.as_str() == "Owner::State").expect("lifted");
-    assert_eq!(state.includes.iter().map(|i| i.0.as_str()).collect::<Vec<_>>(), ["Comparable"]);
+    assert_eq!(state.includes().map(|i| i.0.as_str()).collect::<Vec<_>>(), ["Comparable"]);
     assert!(state.methods.iter().any(|m| m.name.as_str() == "label"));
 }
 

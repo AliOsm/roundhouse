@@ -1611,7 +1611,7 @@ impl App {
         let mut out: BTreeMap<ClassId, Vec<ClassId>> = BTreeMap::new();
         for lc in &self.library_classes {
             let includes = out.entry(lc.name.clone()).or_default();
-            for id in &lc.includes {
+            for id in lc.includes() {
                 if !includes.contains(id) {
                     includes.push(id.clone());
                 }
@@ -1722,7 +1722,7 @@ impl App {
             }
         }
         for lc in self.library_classes.iter().filter(|lc| !lc.is_module) {
-            included.extend(lc.includes.iter().cloned());
+            included.extend(lc.includes().cloned());
             let mut extends = Vec::new();
             mixed(&mut lc.calls(), "extend", &mut extends);
             for m in extends {
@@ -1747,7 +1747,7 @@ impl App {
         let mut seen: HashSet<crate::ident::ClassId> = live.iter().cloned().collect();
         while let Some(id) = live.pop() {
             for lc in self.library_classes.iter().filter(|lc| lc.is_module && lc.name == id) {
-                for nested in &lc.includes {
+                for nested in lc.includes() {
                     included.insert(nested.clone());
                     if seen.insert(nested.clone()) {
                         live.push(nested.clone());
@@ -2339,7 +2339,7 @@ impl<'a> IncludeGraph<'a> {
             crate::det::HashMap::default();
         let mut concerns: crate::det::HashSet<&'a crate::ident::ClassId> = crate::det::HashSet::default();
         for lc in library_classes.iter().filter(|lc| lc.is_module) {
-            if !lc.includes.is_empty() {
+            if lc.has_includes() {
                 includes.entry(&lc.name).or_default().extend(crate::ingest::app::include_statements(lc));
             }
             if extends_active_support_concern(lc) {

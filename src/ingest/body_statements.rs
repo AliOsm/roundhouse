@@ -136,7 +136,7 @@ pub(super) fn mark(app: &mut App) {
         .filter(|lc| lc.origin.is_none() && !lc.is_module)
         .filter(|lc| {
             let name = lc.name.0.as_str();
-            lc.includes.iter().any(|i| {
+            lc.includes().any(|i| {
                 resolve(&class_side, i.0.as_str().trim_start_matches("::"), Some(name))
                     .is_some_and(|m| class_side.get(&m).is_some_and(|methods| methods.contains("included")))
             })

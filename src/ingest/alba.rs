@@ -50,7 +50,7 @@ pub(super) fn lower_alba_resources(
 fn selected_resources(classes: &[LibraryClass]) -> HashSet<ClassId> {
     let mut candidates: HashSet<_> = classes
         .iter()
-        .filter(|c| c.includes.iter().any(|i| i.0.as_str() == RESOURCE))
+        .filter(|c| c.includes().any(|i| i.0.as_str() == RESOURCE))
         .map(|c| c.name.clone())
         .collect();
     loop {
