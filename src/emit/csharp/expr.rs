@@ -1225,9 +1225,20 @@ fn emit_string_interp(parts: &[InterpPart]) -> String {
             expr_open: "{",
             expr_close: "}",
         },
-        emit_expr,
+        emit_interpolated,
         escape_interp_text,
     )
+}
+
+/// Not the bare value: C# formats a bool as `True`, where Ruby writes `true`.
+fn emit_interpolated(e: &Expr) -> String {
+    match e.ty.as_ref() {
+        Some(crate::ty::Ty::Bool) => format!("(({}) ? \"true\" : \"false\")", emit_expr(e)),
+        Some(ty) if ty.peel_nilable() == &crate::ty::Ty::Bool => {
+            format!("(({}) is bool __truth ? (__truth ? \"true\" : \"false\") : \"\")", emit_expr(e))
+        }
+        _ => emit_expr(e),
+    }
 }
 
 fn emit_bool_op(op: BoolOpKind, left: &Expr, right: &Expr, e: &Expr) -> String {

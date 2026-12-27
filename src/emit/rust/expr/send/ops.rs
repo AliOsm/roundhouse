@@ -431,6 +431,11 @@ pub(in crate::emit::rust::expr) fn renders_option(e: &Expr) -> bool {
         ExprNode::Var { name, .. } => {
             e.ty.as_ref().is_some_and(is_option_ty) && super::super::var_decl_ty(name.as_str()).is_some_and(|t| is_option_ty(&t))
         }
+        ExprNode::Send { recv: Some(r), method, args, block: None, .. }
+            if args.is_empty() && matches!(method.as_str(), "first" | "last") && matches!(r.ty.as_ref().map(peel_nil), Some(crate::ty::Ty::Array { .. })) =>
+        {
+            e.ty.as_ref().is_some_and(is_option_ty)
+        }
         ExprNode::Send { recv: Some(r), method, block: None, .. } => {
             let class = match &*r.node {
                 ExprNode::Const { path } => path.last().map(|s| s.as_str().to_string()),
@@ -480,7 +485,8 @@ pub(super) fn try_array_push(
     method: &str,
     args: &[Expr],
 ) -> Option<String> {
-    if method != "<<" || args.len() != 1 {
+    // `push` too: `Vec::push` of a literal is a `&str`, and of a splat no call at all
+    if !matches!(method, "<<" | "push" | "append") || args.len() != 1 || matches!(&*args[0].node, ExprNode::Splat { .. }) {
         return None;
     }
     let r = recv?;

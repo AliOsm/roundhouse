@@ -26,6 +26,13 @@ pub(super) fn emit_assign(target: &LValue, value: &Expr) -> String {
     {
         // Not Rust's `&&`, whose sides are bools: `css = active && "on"` is a bool or a String
         super::send::into_value(value, &emit_expr)
+    } else if let (LValue::Var { name, .. }, ExprNode::Array { elements, .. }, Some(ty @ crate::ty::Ty::Array { elem })) = (target, &*value.node, value.ty.as_ref())
+        && is_mut_var(name.as_str())
+        && matches!(**elem, crate::ty::Ty::Str | crate::ty::Ty::Sym)
+        && !elements.is_empty()
+    {
+        // Not `vec!["a"]`, a `Vec<&str>`: `names << title` pushes a String
+        super::send::coerce_arg_for_param_ty(value, ty)
     } else {
         emit_expr(value)
     };
