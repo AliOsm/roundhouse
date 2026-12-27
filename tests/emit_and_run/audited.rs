@@ -53,10 +53,14 @@ fn what_is_not_modelled_is_reported() {
 
 #[test]
 fn a_method_not_carried_is_an_error() {
+    let mut clean = Vec::new();
     for call in ["Shop.new.revisions", "Shop.new.revision(1)", "ShopAudit.new.undo", "ShopAudit.audited_classes", "ShopAudit.collection_cache_key", "Shop.non_audited_columns = []"] {
         let errors = app().write("app/models/caller.rb", &format!("class Caller\n  def self.run = {call}\nend\n")).emit(BuildTarget::Ruby).1;
-        assert!(!errors.is_empty(), "{call} is clean");
+        if errors.is_empty() {
+            clean.push(call);
+        }
     }
+    assert!(clean.is_empty(), "{clean:?}");
 }
 
 /// The controller's `current_user`, private as Rails has it, the address and the request's id, as the gem's Sweeper stores them.

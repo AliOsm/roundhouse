@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 
 use super::{IngestError, IngestResult, is_ident, survey};
 use crate::App;
+use crate::diagnostic::Diagnostic;
 use crate::dialect::{Action, ControllerBodyItem, Model, ModelBodyItem, RenderTarget};
 use crate::expr::{Expr, ExprNode, Literal};
 use crate::ident::Symbol;
@@ -566,5 +567,30 @@ impl<'pr> ruby_prism::Visit<'pr> for Writes<'pr> {
             }
         }
         ruby_prism::visit_call_node(self, node);
+    }
+}
+
+/// What the gem defines on a class and this does not: a method a model's class lacks is no error of the analysis.
+const CLASS_METHODS: &[&str] = &["audited_classes", "audited_class_names", "collection_cache_key", "reconstruct_attributes", "assign_revision_attributes"];
+
+pub(crate) fn refusals(app: &App) -> Vec<Diagnostic> {
+    let mut out = Vec::new();
+    if !app.gem_lock.as_ref().is_some_and(|lock| lock.has(GEM)) {
+        return out;
+    }
+    let named = |has: &dyn Fn(&Model) -> bool| app.models.iter().filter(|m| has(m)).map(|m| m.name.0.to_string()).collect::<crate::det::HashSet<_>>();
+    let audits = named(&|m| m.table.0.as_str() == "audits");
+    let audited = named(&|m| m.methods().any(|m| m.name.as_str() == "non_audited_columns"));
+    crate::lower::for_each_owned_hook_body_ref(app, &mut |_, body| find(body, &audits, &audited, &mut out));
+    out
+}
+
+fn find(e: &Expr, audits: &crate::det::HashSet<String>, audited: &crate::det::HashSet<String>, out: &mut Vec<Diagnostic>) {
+    e.node.for_each_child(&mut |child| find(child, audits, audited, out));
+    let ExprNode::Send { recv: Some(recv), method, .. } = &*e.node else { return };
+    let Some(crate::ty::Ty::Class { id, .. }) = &recv.ty else { return };
+    let (class, method) = (id.0.as_str(), method.as_str());
+    if (audits.contains(class) && CLASS_METHODS.contains(&method)) || (audited.contains(class) && matches!(method, "non_audited_columns=" | "audited_options" | "audit_associated_with")) {
+        out.push(Diagnostic::unsupported(e.span, None, GEM, format!("`{class}.{method}` is not modelled")));
     }
 }
