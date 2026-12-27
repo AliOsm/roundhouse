@@ -1303,7 +1303,7 @@ fn build_negotiated_dispatch(
                     block_style: Default::default(),
                 },
             );
-            lambda.decisions |= crate::expr::GENERATED_FORMAT_NEXT_WRAPPER;
+            crate::expr::ExprCold::update(&mut lambda.cold, |c| c.format_next_wrapper = true);
             Expr::new(
                 arm_span,
                 ExprNode::Send {
@@ -2827,6 +2827,9 @@ fn is_performed_halt(cond: &Expr, then_branch: &Expr) -> bool {
 /// protected region of a `begin ... ensure ... end` block.
 fn returns_inside_ensure(body: &Expr) -> bool {
     match &*body.node {
+        ExprNode::Lambda { body: inner, .. } if body.cold().format_next_wrapper => {
+            returns_inside_ensure(inner)
+        }
         ExprNode::Lambda { .. } => false,
         ExprNode::If { cond, then_branch, else_branch } if is_performed_halt(cond, then_branch) => {
             returns_inside_ensure(else_branch)
@@ -2848,9 +2851,7 @@ fn returns_inside_ensure(body: &Expr) -> bool {
 fn returns_early(body: &Expr) -> bool {
     match &*body.node {
         ExprNode::Return { value } => !contains_terminal(value),
-        ExprNode::Lambda { body: inner, .. }
-            if body.decisions & crate::expr::GENERATED_FORMAT_NEXT_WRAPPER != 0 =>
-        {
+        ExprNode::Lambda { body: inner, .. } if body.cold().format_next_wrapper => {
             returns_early(inner)
         }
         ExprNode::Lambda { .. } => false,
@@ -2876,9 +2877,7 @@ fn render_before_returns(body: &Expr, guarded: &Expr) -> Expr {
             return;
         }
         match &*e.node {
-            ExprNode::Lambda { .. }
-                if e.decisions & crate::expr::GENERATED_FORMAT_NEXT_WRAPPER != 0 =>
-            {
+            ExprNode::Lambda { .. } if e.cold().format_next_wrapper => {
                 e.node.for_each_child_mut(&mut |c| walk(c, guarded));
             }
             ExprNode::Lambda { .. } => {}

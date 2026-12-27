@@ -7036,14 +7036,56 @@ fn ruby_family_runtime_files(
 
     // Carry FactoryBot definition files (`test/factories/*.rb`, `spec/factories/*.rb`)
     // for the Ruby target so test suites that `include FactoryBot::Syntax::Methods`
-    // can load their factories against the CRuby runtime.
-    for (src_rel, dst_prefix) in [
-        ("test/factories", "test/factories/"),
-        ("spec/factories", "spec/factories/"),
-    ] {
-        let factories_dir = fixture.join(src_rel);
-        if factories_dir.is_dir() {
-            walk_dir_into(&factories_dir, dst_prefix, &mut files)?;
+    // can load their factories against the CRuby runtime. Reject symlinks and secret
+    // names, and require canonical containment inside the application root.
+    if let Ok(canon_fixture) = fs::canonicalize(fixture) {
+        fn walk_safe_ruby_dir(
+            dir: &Path,
+            prefix: &str,
+            canon_root: &Path,
+            out: &mut Vec<(String, String)>,
+        ) -> Result<(), String> {
+            let Ok(entries) = fs::read_dir(dir) else { return Ok(()) };
+            let mut entries: Vec<_> = entries.filter_map(Result::ok).collect();
+            entries.sort_by_key(|e| e.file_name());
+            for entry in entries {
+                let path = entry.path();
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.starts_with('.') || is_secret_data_name(&name) {
+                    continue;
+                }
+                let Ok(meta) = fs::symlink_metadata(&path) else { continue };
+                if meta.file_type().is_symlink() {
+                    continue;
+                }
+                if meta.is_dir() {
+                    let Ok(canon_sub) = fs::canonicalize(&path) else { continue };
+                    if !canon_sub.starts_with(canon_root) {
+                        continue;
+                    }
+                    walk_safe_ruby_dir(&path, &format!("{prefix}{name}/"), canon_root, out)?;
+                } else if meta.is_file() && name.ends_with(".rb") {
+                    if let Ok(text) = fs::read_to_string(&path) {
+                        out.push((format!("{prefix}{name}"), text));
+                    }
+                }
+            }
+            Ok(())
+        }
+        for (src_rel, dst_prefix) in [
+            ("test/factories", "test/factories/"),
+            ("spec/factories", "spec/factories/"),
+        ] {
+            let factories_dir = fixture.join(src_rel);
+            let Ok(meta) = fs::symlink_metadata(&factories_dir) else { continue };
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                continue;
+            }
+            let Ok(canon_dir) = fs::canonicalize(&factories_dir) else { continue };
+            if !canon_dir.starts_with(&canon_fixture) {
+                continue;
+            }
+            walk_safe_ruby_dir(&factories_dir, dst_prefix, &canon_fixture, &mut files)?;
         }
     }
 
@@ -7672,10 +7714,34 @@ fn apply_file_programs(files: &mut Vec<(String, String)>, app: &App) {
                 }
                 crate::app::ProgramItem::Opened(chains) => {
                     for chain in chains {
-                        opened.insert(chain.iter().map(|(segment, _)| segment.as_str()).collect::<Vec<_>>().join("::"));
+                        let full = chain.iter().map(|(segment, _)| segment.as_str()).collect::<Vec<_>>().join("::");
+                        opened.insert(full.clone());
                         let open: Vec<String> =
                             chain.iter().map(|(segment, is_class)| format!("{} {segment}", if *is_class { "class" } else { "module" })).collect();
-                        writeln!(out, "{}; {}", open.join("; "), vec!["end"; chain.len()].join("; ")).unwrap();
+                        let rooted = full.starts_with("::");
+                        let parts: Vec<&str> = full.split("::").filter(|s| !s.is_empty()).collect();
+                        let mut guard = format!("defined?({full})");
+                        if parts.len() > 1 {
+                            let mut prefix = String::new();
+                            for i in 0..parts.len() - 1 {
+                                if i == 0 {
+                                    if rooted {
+                                        prefix.push_str("::");
+                                    }
+                                    prefix.push_str(parts[i]);
+                                } else {
+                                    prefix.push_str("::");
+                                    prefix.push_str(parts[i]);
+                                }
+                                if i + 1 == parts.len() - 1 {
+                                    write!(guard, " || (defined?({prefix}) && ({prefix}.frozen? || defined?({full})))").unwrap();
+                                } else {
+                                    let next = format!("{prefix}::{}", parts[i + 1]);
+                                    write!(guard, " || (defined?({prefix}) && !defined?({next}) && {prefix}.frozen?)").unwrap();
+                                }
+                            }
+                        }
+                        writeln!(out, "unless {guard}; {}; {}; end", open.join("; "), vec!["end"; chain.len()].join("; ")).unwrap();
                     }
                 }
                 // Lazily, as Ruby does: the constant's first read loads
@@ -18687,11 +18753,7 @@ fn carry_source_gem_data(app: &App, fixture: &Path, out: &mut Vec<(String, Strin
     let Some(lock) = app.gem_lock.as_ref() else { return Ok(()) };
     let vfs = crate::vfs::FsVfs;
     let roots = crate::i18n::gems::gem_roots(&vfs, fixture);
-    let secret = |name: &str| {
-        let lower = name.to_ascii_lowercase();
-        ["secret", "credential", "password", "token"].iter().any(|w| lower.contains(w))
-            || [".key", ".pem", ".p12", ".env"].iter().any(|ext| lower.ends_with(ext))
-    };
+    let secret = |name: &str| is_secret_data_name(name);
     fn walk_gem_data_dir(
         dir: &Path,
         prefix: &str,

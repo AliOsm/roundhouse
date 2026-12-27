@@ -17323,27 +17323,50 @@ fn emit_library_class_decl_inner(
     // Finite class-side initialization is lowered IR, not replay of a
     // framework DSL. Partition remaining variable seeds around deferred
     // constants by load-time dependency:
-    // - `early_vars` (seeds whose RHS does not reference any deferred constant,
-    //   e.g. `mattr_accessor :limit, default: 3`) run BEFORE `deferred` so a
-    //   deferred constant such as `LIMIT = limit` sees the initialized slot.
+    // - `early_vars` (seeds whose RHS does not reference any deferred constant
+    //   owned by this class, e.g. `mattr_accessor :limit, default: 3`) run
+    //   BEFORE `deferred` so a deferred constant such as `LIMIT = limit` sees
+    //   the initialized slot.
     // - `deferred` constants (e.g. `DEFAULT_WINDOW = 1.hour`) run next.
-    // - `late_vars` (seeds whose RHS references a deferred constant, e.g.
-    //   `class_attribute :window, default: DEFAULT_WINDOW`) run AFTER `deferred`
-    //   so the constant is already defined.
+    // - `late_vars` (seeds whose RHS references a deferred constant owned by
+    //   this class, e.g. `class_attribute :window, default: DEFAULT_WINDOW`)
+    //   run AFTER `deferred` so the constant is already defined.
     let remaining_inits = |init: &Expr| !ordered_body || !source_ordered_initializer(init);
     let deferred_const_names: crate::det::HashSet<&str> =
         deferred.iter().map(|&idx| lc.constants[idx].0.as_str()).collect();
-    fn expr_refs_const(expr: &Expr, names: &crate::det::HashSet<&str>) -> bool {
+    let owner_segments: Vec<&str> = lc.name.0.as_str().split("::").collect();
+    fn expr_refs_own_const(
+        expr: &Expr,
+        owner_segments: &[&str],
+        names: &crate::det::HashSet<&str>,
+    ) -> bool {
         if let ExprNode::Const { path } = &*expr.node {
-            if path.first().is_some_and(|s| names.contains(s.as_str()))
-                || path.last().is_some_and(|s| names.contains(s.as_str()))
-            {
-                return true;
+            let rooted = path.first().is_some_and(|s| s.as_str().is_empty() || s.as_str().starts_with("::"));
+            let clean: Vec<&str> = path
+                .iter()
+                .map(|s| s.as_str().trim_start_matches("::"))
+                .filter(|s| !s.is_empty())
+                .collect();
+            if let Some((&last, prefix)) = clean.split_last() {
+                if names.contains(last) {
+                    let is_own = if prefix.is_empty() {
+                        !rooted
+                    } else if prefix == owner_segments {
+                        true
+                    } else if !rooted && owner_segments.ends_with(prefix) {
+                        true
+                    } else {
+                        false
+                    };
+                    if is_own {
+                        return true;
+                    }
+                }
             }
         }
         let mut found = false;
         expr.node.for_each_child(&mut |child| {
-            if !found && expr_refs_const(child, names) {
+            if !found && expr_refs_own_const(child, owner_segments, names) {
                 found = true;
             }
         });
@@ -17353,7 +17376,10 @@ fn emit_library_class_decl_inner(
         .ran
         .variables()
         .filter(|init| remaining_inits(init))
-        .partition(|init| !deferred_const_names.is_empty() && expr_refs_const(init, &deferred_const_names));
+        .partition(|init| {
+            !deferred_const_names.is_empty()
+                && expr_refs_own_const(init, &owner_segments, &deferred_const_names)
+        });
     let mut emitted_after_methods = false;
     if !early_vars.is_empty() {
         if !lc.methods.is_empty() {
@@ -17401,7 +17427,7 @@ fn emit_library_class_decl_inner(
     nested.borrow_mut().write_names(&mut s, depth, &remaining);
 
     for call in &deferred_freezes {
-        for line in super::emit_expr(call).lines() {
+        for line in in_singleton_scope(call, super::emit_expr(call)).lines() {
             if line.is_empty() {
                 writeln!(s).unwrap();
             } else {
@@ -19366,6 +19392,9 @@ fn require_path_for_body_const(
     // for a different reason than the one rooting fixed.
     // Ingest marks the root either way: as a `::X` head or as an empty
     // leading segment (`::Logger::Formatter` → ["", "Logger", "Formatter"]).
+    let is_rooted = path
+        .first()
+        .is_some_and(|head| head.is_empty() || head.starts_with("::"));
     let path = match path.split_first() {
         Some((head, rest)) if head.is_empty() => rest,
         _ => path,
@@ -19433,7 +19462,7 @@ fn require_path_for_body_const(
     // constants nested under a sibling class/module (`SharedColumn::KEY`
     // inside `Admin::Reports::Handlers::Summary` resolves to
     // `Admin::Reports::SharedColumn`).
-    if !self_name.is_empty() {
+    if !is_rooted && !self_name.is_empty() {
         let mut scope: Option<&str> = Some(self_name);
         while let Some(prefix) = scope {
             for len in (1..=path.len()).rev() {
