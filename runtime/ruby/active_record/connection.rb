@@ -3615,6 +3615,11 @@ module ActiveRecord
       nil
     end
 
+    # What `saved_change_to_id?(from: nil)` asks (`lower::dirty_predicate_kwargs`): nil after the save that gave the id.
+    def id_previously_was
+      id_previously_changed? ? nil : id
+    end
+
     def has_attribute?(name)
       return true if self.class.schema_attribute_api_names.include?(name)
       return false unless self.class.schema_columns.include?(name)

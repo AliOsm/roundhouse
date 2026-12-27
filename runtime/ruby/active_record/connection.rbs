@@ -331,6 +331,7 @@ module ActiveRecord
     def _note_hydrated: () -> void
     def initialize_dup: (Base other) -> nil
     def _note_reloaded: () -> nil
+    def id_previously_was: () -> untyped
     def _note_unloaded: (Hash[String, untyped] row) -> nil
     def has_attribute?: (Symbol name) -> bool
     def _missing_attribute: (Symbol name) -> nil
