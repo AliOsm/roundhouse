@@ -15957,6 +15957,10 @@ fn forwarded_from_uncalled(app: &App, marked: BTreeSet<(ParamKey, Option<usize>)
         None
     };
     let mut out = marked;
+    let resolver = std::cell::LazyCell::new(|| resolver(app, &defs));
+    let resolve = |class: ClassId, method: &Symbol, side: MethodReceiver| (*resolver)(class, method, side);
+    let date_times = DateTimes::of(&defs, &resolve);
+    out.extend(date_times.methods.iter().map(|key| (key.clone(), None)));
     loop {
         let before = out.len();
         for (owner, m) in &defs {
@@ -15983,7 +15987,7 @@ fn forwarded_from_uncalled(app: &App, marked: BTreeSet<(ParamKey, Option<usize>)
                                 ExprNode::Var { name, .. } => m.params.iter().position(|p| p.name == *name && !p.keyword),
                                 _ => None,
                             };
-                            let open = match param {
+                            let open = date_times.named && date_times.holds(a, owner, m, &mut Vec::new(), &resolve) || match param {
                                 Some(j) => {
                                     (uncalled && a.ty.as_ref().is_none_or(|t| matches!(t, Ty::Var { .. })))
                                         || out.contains(&(own_key.clone(), Some(j)))
@@ -16032,20 +16036,6 @@ fn forwarded_from_uncalled(app: &App, marked: BTreeSet<(ParamKey, Option<usize>)
     if out.iter().all(|(_, slot)| slot.is_some()) {
         return out;
     }
-    let parents: HashMap<&ClassId, &ClassId> = app.library_classes.iter().filter_map(|lc| Some((&lc.name, lc.parent.as_ref()?))).collect();
-    let own: crate::det::HashSet<ParamKey> = defs.iter().map(|(owner, m)| ((*owner).clone(), m.name.clone(), m.receiver)).collect();
-    // The method a call on `class` runs: its own, or the nearest ancestor's.
-    let resolve = |class: ClassId, method: &Symbol, side: MethodReceiver| {
-        let mut key = (class, method.clone(), side);
-        // Bounded: a reopened class can name itself as its parent.
-        for _ in 0..32 {
-            if own.contains(&key) {
-                break;
-            }
-            key.0 = (*parents.get(&key.0)?).clone();
-        }
-        Some(key)
-    };
     loop {
         let before = out.len();
         for (owner, m) in &defs {
@@ -16059,6 +16049,124 @@ fn forwarded_from_uncalled(app: &App, marked: BTreeSet<(ParamKey, Option<usize>)
         }
     }
     out
+}
+
+fn resolver<'a>(app: &'a App, defs: &[(&'a ClassId, &'a crate::dialect::MethodDef)]) -> impl Fn(ClassId, &Symbol, crate::dialect::MethodReceiver) -> Option<ParamKey> + use<'a> {
+    let parents: HashMap<&ClassId, &ClassId> = app.library_classes.iter().filter_map(|lc| Some((&lc.name, lc.parent.as_ref()?))).collect();
+    let own: crate::det::HashSet<ParamKey> = defs.iter().map(|(owner, m)| ((*owner).clone(), m.name.clone(), m.receiver)).collect();
+    move |class, method, side| {
+        let mut key = (class, method.clone(), side);
+        // Bounded: a reopened class can name itself as its parent.
+        for _ in 0..32 {
+            if own.contains(&key) {
+                break;
+            }
+            key.0 = (*parents.get(&key.0)?).clone();
+        }
+        Some(key)
+    }
+}
+
+fn called_method(recv: Option<&Expr>, method: &Symbol, owner: &ClassId, m: &crate::dialect::MethodDef) -> Option<ParamKey> {
+    use crate::dialect::MethodReceiver;
+    match recv.map(|r| (&*r.node, r.ty.as_ref())) {
+        None | Some((ExprNode::SelfRef, _)) => Some((owner.clone(), method.clone(), m.receiver)),
+        Some((ExprNode::Const { path }, _)) => {
+            let id = path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("::");
+            Some((ClassId(Symbol::from(id)), method.clone(), MethodReceiver::Class))
+        }
+        Some((_, Some(ty))) => match ty.peel_nilable() {
+            Ty::Class { id, .. } => Some((id.clone(), method.clone(), MethodReceiver::Instance)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Not declared as their `Ty::Time`: analysis folds a `DateTime` into it, and Ruby's is a `Date`, no `Time`.
+#[derive(Default)]
+struct DateTimes {
+    named: bool,
+    methods: BTreeSet<ParamKey>,
+    ivars: BTreeSet<(ClassId, Symbol)>,
+}
+
+impl DateTimes {
+    fn of(defs: &[(&ClassId, &crate::dialect::MethodDef)], resolve: &dyn Fn(ClassId, &Symbol, crate::dialect::MethodReceiver) -> Option<ParamKey>) -> DateTimes {
+        let mut found = DateTimes::default();
+        for (_, m) in defs {
+            visit_exprs(&m.body, &mut |e| found.named |= Self::built(e));
+        }
+        if !found.named {
+            return found;
+        }
+        loop {
+            let before = (found.methods.len(), found.ivars.len());
+            for (owner, m) in defs {
+                let mut written = Vec::new();
+                visit_exprs(&m.body, &mut |e| {
+                    if let ExprNode::Assign { target: LValue::Ivar { name }, value } | ExprNode::OpAssign { target: LValue::Ivar { name }, value, .. } = &*e.node
+                        && found.holds(value, owner, m, &mut Vec::new(), resolve)
+                    {
+                        written.push(((*owner).clone(), name.clone()));
+                    }
+                });
+                found.ivars.extend(written);
+                if return_leaves(&m.body).into_iter().any(|leaf| found.holds(leaf, owner, m, &mut Vec::new(), resolve)) {
+                    found.methods.insert(((*owner).clone(), m.name.clone(), m.receiver));
+                }
+            }
+            if (found.methods.len(), found.ivars.len()) == before {
+                return found;
+            }
+        }
+    }
+
+    fn built(e: &Expr) -> bool {
+        let ExprNode::Send { recv: Some(recv), method, .. } = &*e.node else { return false };
+        if method.as_str() == "to_datetime" {
+            return true;
+        }
+        matches!(&*recv.node, ExprNode::Const { path } if path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).eq(["DateTime"]))
+            && matches!(e.ty.as_ref().map(Ty::peel_nilable), Some(Ty::Time))
+    }
+
+    fn holds(
+        &self,
+        e: &Expr,
+        owner: &ClassId,
+        m: &crate::dialect::MethodDef,
+        read: &mut Vec<Symbol>,
+        resolve: &dyn Fn(ClassId, &Symbol, crate::dialect::MethodReceiver) -> Option<ParamKey>,
+    ) -> bool {
+        if Self::built(e) {
+            return true;
+        }
+        match &*e.node {
+            ExprNode::Ivar { name } => self.ivars.contains(&(owner.clone(), name.clone())),
+            ExprNode::Assign { value, .. } | ExprNode::OpAssign { value, .. } => self.holds(value, owner, m, read, resolve),
+            ExprNode::BoolOp { left, right, .. } => [left, right].into_iter().any(|side| self.holds(side, owner, m, read, resolve)),
+            ExprNode::If { .. } | ExprNode::Case { .. } | ExprNode::Seq { .. } | ExprNode::BeginRescue { .. } => {
+                value_leaves(e, false).into_iter().any(|leaf| !std::ptr::eq(leaf, e) && self.holds(leaf, owner, m, read, resolve))
+            }
+            ExprNode::Var { name, .. } if !read.contains(name) => {
+                read.push(name.clone());
+                let mut written = Vec::new();
+                local_writes(&m.body, name, &mut written);
+                written.into_iter().any(|v| self.holds(v, owner, m, read, resolve))
+            }
+            ExprNode::Send { recv, method, .. } => {
+                called_method(recv.as_ref(), method, owner, m)
+                    .and_then(|(class, method, side)| resolve(class, &method, side))
+                    .is_some_and(|key| self.methods.contains(&key))
+                    // Not every method that answers `Ty::Time`: these make a Time of it (activesupport's `DateTime#utc` too).
+                    || matches!(e.ty, Some(Ty::Time))
+                        && !matches!(method.as_str(), "to_time" | "utc" | "getutc" | "gmtime" | "localtime" | "getlocal" | "in_time_zone")
+                        && recv.as_ref().is_some_and(|r| self.holds(r, owner, m, read, resolve))
+            }
+            _ => false,
+        }
+    }
 }
 
 /// Not the registry's nil: the join left out a value with no type (`@limit = ActiveSupport.cast_integer(value)`).
