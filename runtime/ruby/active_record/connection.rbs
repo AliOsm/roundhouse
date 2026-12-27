@@ -260,6 +260,8 @@ module ActiveRecord
     def self.find_in_batches: (?batch_size: Integer, ?order: Symbol) { (Array[Base]) -> void } -> Relation
     def self.first_or_initialize: () -> Base
     def self.first!: () -> Base
+    def self.last!: () -> Base
+    def self.take!: () -> Base
     def self.second!: () -> Base
     def self.third!: () -> Base
     def self.fourth!: () -> Base

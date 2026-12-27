@@ -2481,6 +2481,14 @@ module ActiveRecord
       all.first!
     end
 
+    def self.last!
+      all.last!
+    end
+
+    def self.take!
+      all.take!
+    end
+
     def self.second!
       all.second!
     end
