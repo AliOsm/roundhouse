@@ -8,6 +8,9 @@ pub const PERMITS: &str = "test/controllers/merged_permits_controller_test.rb";
 
 const READ_ROUTES: &str = r####"  root "articles#index"
   get "/merged_reads/read", to: "merged_reads#read"
+  get "/merged_reads/empty", to: "merged_reads#empty"
+  get "/merged_reads/empty_var", to: "merged_reads#empty_var"
+  get "/merged_reads/chained", to: "merged_reads#chained"
   get "/merged_reads/var", to: "merged_reads#var"
   get "/merged_reads/bang", to: "merged_reads#bang"
   get "/merged_reads/new_key", to: "merged_reads#new_key"
@@ -15,6 +18,20 @@ const READ_ROUTES: &str = r####"  root "articles#index"
 "####;
 
 const READ_CONTROLLER: &str = r####"class MergedReadsController < ApplicationController
+  def empty
+    render plain: [params.merge(z: "1")[:z], params.merge(z: "1").slice(:z).values].join(",")
+  end
+
+  def empty_var
+    ours = { z: "1" }
+    render plain: params.merge(ours)[:z]
+  end
+
+  def chained
+    ours = { z: "1", admin: "0" }
+    render plain: params.merge(x: "a").merge(ours).values_at(:x, :z, :admin, :page).join(",")
+  end
+
   def read
     render plain: params.merge(admin: "0")[:admin].to_s
   end
@@ -43,6 +60,21 @@ end
 const READ_CASES: &str = r####"require "test_helper"
 
 class MergedReadsControllerTest < ActionDispatch::IntegrationTest
+  test "empty" do
+    get "/merged_reads/empty"
+    assert_equal "1,1", response.body
+  end
+
+  test "empty_var" do
+    get "/merged_reads/empty_var"
+    assert_equal "1", response.body
+  end
+
+  test "chained" do
+    get "/merged_reads/chained?admin=1&page=2&title=theirs"
+    assert_equal "a,1,0,2", response.body
+  end
+
   test "read" do
     get "/merged_reads/read?admin=1&page=2&title=theirs"
     assert_equal "0", response.body

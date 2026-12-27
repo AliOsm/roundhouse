@@ -186,7 +186,7 @@ impl HandedBody<'_> {
             ExprNode::Send { recv: Some(r), method, args, .. } => {
                 let of_params = matches!(&*r.node, ExprNode::Const { path } if path.len() == 1 && path[0].as_str() == "Params");
                 match method.as_str() {
-                    "require_key" | "require_present" | "indifferent_merge" => of_params && args.first().is_some_and(|a| self.is_raw(a)),
+                    "require_key" | "require_present" => of_params && args.first().is_some_and(|a| self.is_raw(a)),
                     "indifferent" => args.first().is_some_and(|a| self.is_raw(a)),
                     "[]" | "fetch" | "dig" | "require" | "permit!" | "to_unsafe_h" | "to_unsafe_hash" | "to_h" | "except" | "slice"
                     | "merge" | "dup" => self.is_raw(r),
@@ -1531,31 +1531,41 @@ fn stringify_merge_before_permit(expr: &mut Expr) {
     }
 }
 
-/// `params.merge(h)` and `merge!`: the runtime writes each key as the one the request's Hash holds. Not `Hash#merge`, whose
-/// Symbol key stood beside the request's own, and a read or a `permit` then found what the client had sent.
+/// `params.merge(h)` and `merge!` take String keys. As a Symbol the merged key stood beside the request's own, and a read
+/// or a `permit` then found what the client had sent.
 fn merge_over_the_request(expr: &mut Expr) {
     let span = expr.span;
     let ExprNode::Send { recv: Some(r), method, args, block: None, .. } = &mut *expr.node else { return };
-    let in_place = matches!(method.as_str(), "merge!" | "update");
-    if !(in_place || method.as_str() == "merge") {
+    let in_place = matches!(method.as_str(), "merge!" | "update") && is_request_params(r);
+    if !(in_place || method.as_str() == "merge") || expr.decisions & crate::expr::REVERSE_MERGE != 0 || !is_request_part(r) {
         return;
     }
-    if args.len() != 1 || expr.decisions & crate::expr::REVERSE_MERGE != 0 || !is_request_params(r) || !is_request_part(r) {
-        return;
+    for arg in args.iter_mut() {
+        match &mut *arg.node {
+            ExprNode::Hash { entries, .. } if entries.iter().all(|(key, _)| sym_name(key).is_some() || str_name(key).is_some()) => {
+                stringify_hash_keys(arg);
+            }
+            // Not known here: a variable, or a literal with a splat in it.
+            node => {
+                if let ExprNode::Hash { kwargs, .. } = node {
+                    *kwargs = false;
+                }
+                let mut named = send(span, Some(arg.clone()), "stringify_keys", vec![]);
+                named.ty = arg.ty.as_ref().and_then(|ty| match ty {
+                    Ty::Hash { value, .. } => Some(Ty::Hash { key: std::sync::Arc::new(Ty::Str), value: value.clone() }),
+                    _ => None,
+                });
+                *arg = named;
+            }
+        }
     }
-    let mut merged = args.remove(0);
-    if let ExprNode::Hash { kwargs, .. } = &mut *merged.node {
-        *kwargs = false;
-    }
-    let params = Expr::new(span, ExprNode::Const { path: vec![Symbol::from("Params")] });
-    let mut call = send(span, Some(params), "indifferent_merge", vec![r.clone(), merged]);
-    call.ty = expr.ty.clone();
     if in_place {
+        *method = Symbol::from("merge");
         // The controller's Hash is replaced, not written to: Spinel lost a store into it from another method.
-        call = Expr::new(span, ExprNode::Assign { target: crate::expr::LValue::Ivar { name: Symbol::from("params") }, value: call });
-        call.ty = expr.ty.clone();
+        let mut kept = Expr::new(span, ExprNode::Assign { target: crate::expr::LValue::Ivar { name: Symbol::from("params") }, value: expr.clone() });
+        kept.ty = expr.ty.clone();
+        *expr = kept;
     }
-    *expr = call;
 }
 
 /// `params.slice(:a)` and its kind name the String keys a request's Hash holds: a Symbol found none of them, so `slice`
@@ -1577,8 +1587,6 @@ fn stringify_request_key_args(expr: &mut Expr) {
                 }
             }
         }
-        // Not `params.merge(…)` itself, which `merge_over_the_request` hands to the runtime.
-        "merge" if !is_request_params(r) => args.iter_mut().for_each(stringify_hash_keys),
         _ => {}
     }
 }
@@ -1593,12 +1601,6 @@ fn is_request_part(e: &Expr) -> bool {
     // Not the name alone: a model or a library class may have a `params` of its own.
     if is_request_params(e) {
         return is_request_params_read(e) || is_non_nil_parameters(e.ty.as_ref());
-    }
-    if let ExprNode::Send { recv: Some(r), method, args, .. } = &*e.node
-        && matches!(&*r.node, ExprNode::Const { path } if path.len() == 1 && path[0].as_str() == "Params")
-        && method.as_str() == "indifferent_merge"
-    {
-        return args.first().is_some_and(is_request_params);
     }
     matches!(&*e.node, ExprNode::Send { recv: Some(r), method, block: None, .. }
         if matches!(method.as_str(), "[]" | "require" | "fetch" | "dig" | "slice" | "except" | "without" | "merge" | "compact" | "compact_blank" | "deep_dup")
