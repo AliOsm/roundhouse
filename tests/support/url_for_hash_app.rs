@@ -48,9 +48,9 @@ class SearchesControllerTest < ActionDispatch::IntegrationTest
   test "a page's links" do
     get "/search/posts", params: { q: "a b", extra: "x" }
     assert_response :success
-    assert_select "a.next[href=?]", "/search/posts?page=2&q=a+b"
-    assert_select "a.previous[href=?]", "/search/posts?page=1&q=a+b"
-    assert_select "a.plain[href=?]", "/plain?a=1"
+    assert_includes response.body, "<a class=\"next\" href=\"/search/posts?page=2&amp;q=a+b\">"
+    assert_includes response.body, "<a class=\"previous\" href=\"/search/posts?page=1&amp;q=a+b\">"
+    assert_includes response.body, "<a class=\"plain\" href=\"/plain?a=1\">"
   end
 
   test "a redirect" do
