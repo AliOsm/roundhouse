@@ -69,9 +69,13 @@ fn any_body(controller: &Controller, holds: &dyn Fn(&Expr) -> bool) -> bool {
 /// A `status:` among the options is the response's, as `redirect_to` reads it.
 fn rewrite(body: &Expr, url_for: bool) -> Expr {
     map_expr(body, &|e| {
-        // A value's own `url_for` too: `map_expr` does not go into what replaces a call.
-        let options: Vec<(Expr, Expr)> = url_options(e)?.iter().map(|(key, value)| (key.clone(), rewrite(value, url_for))).collect();
+        let entries = url_options(e)?;
         let ExprNode::Send { method, args, .. } = &*e.node else { return None };
+        if method.as_str() == URL_FOR && !url_for {
+            return None;
+        }
+        // A value's own `url_for` too: `map_expr` does not go into what replaces a call.
+        let options: Vec<(Expr, Expr)> = entries.iter().map(|(key, value)| (key.clone(), rewrite(value, url_for))).collect();
         let call = |recv, method: Symbol, args: Vec<Expr>| {
             let parenthesized = !args.is_empty();
             Expr::new(e.span, ExprNode::Send { recv, method, args, block: None, parenthesized })
@@ -79,9 +83,6 @@ fn rewrite(body: &Expr, url_for: bool) -> Expr {
         // On `self`: an action's local can have the name.
         let own = |name: &str, args| call(Some(Expr::new(e.span, ExprNode::SelfRef)), Symbol::from(name), args);
         if method.as_str() == URL_FOR {
-            if !url_for {
-                return None;
-            }
             let (path_only, route): (Vec<_>, Vec<_>) = options.iter().cloned().partition(|(key, _)| sym_or_str_arg(key).as_deref() == Some("only_path"));
             let options = Expr::new(args[0].span, ExprNode::Hash { entries: route, kwargs: false });
             let recall = Expr::new(e.span, ExprNode::Ivar { name: Symbol::from("path_parameters") });
