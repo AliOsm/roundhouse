@@ -2,7 +2,8 @@
 
 use super::emit_and_run::real_blog;
 
-const SCRIPT: &str = r####"require "./runtime/active_record_migration_cruby"
+const SCRIPT: &str = r####"require "stringio"
+require "./runtime/active_record_migration_cruby"
 CONN = ActiveRecord::Base.connection
 ActiveRecord::Migration.verbose = false
 
@@ -32,6 +33,7 @@ def migration(&body) = Class.new(ActiveRecord::Migration[8.1]) { define_method(:
   "default" => migration { change_column_default :pets, :age, from: nil, to: 4 },
   "null" => migration { change_column_null :pets, :age, false, 7 },
   "index name" => migration { rename_index :pets, "index_pets_on_name", "by_name" },
+  "columns" => migration { remove_columns :owners, :name, type: :string },
   "join table" => migration { create_join_table :owners, :pets },
   "table" => migration { change_table(:pets) { |t| t.string :fur; t.rename :age, :years; t.index :fur } },
   "reverted" => migration { revert { add_column :toys, :size, :string } },
@@ -50,6 +52,7 @@ end
 [
   migration { change_column_default :pets, :age, 4 },
   migration { drop_table :toys },
+  migration { remove_columns :pets, :age },
   migration { remove_foreign_key :toys, column: :owner_id },
 ].each do |klass|
   RESET.call
@@ -83,6 +86,25 @@ row = CONN.select_all("SELECT * FROM pets").to_a[0]
 raise row.inspect unless row.keys == %w[id name age note fur] && row["note"] == "is NOT NULL, DEFAULT 1"
 default = CONN.select_rows("SELECT \"notnull\", dflt_value FROM pragma_table_info('pets') WHERE name = 'note'")
 raise default.inspect unless default == [[0, "'is NOT NULL, DEFAULT 1'"]]
+
+RESET.call
+CONN.add_index(:pets, [:name, :age], unique: true, name: "both", order: { name: :desc })
+CONN.add_index(:pets, :age, order: :desc)
+begin
+  CONN.rename_index(:pets, "both", "index_pets_on_age")
+  raise "two indexes of one name"
+rescue ActiveRecord::StatementInvalid
+  raise "the index is gone" unless CONN.indexes(:pets).any? { |index| index.name == "both" && index.unique }
+end
+dumped = StringIO.new.tap { |io| ActiveRecord::SchemaDumper.dump(ActiveRecord::Base.connection_pool, io) }.string
+[
+  %q(t.index ["name", "age"], name: "both", unique: true, order: { name: :desc }),
+  %q(t.index ["age"], name: "index_pets_on_age", order: :desc),
+].each { |line| raise "missing #{line}:\n#{dumped}" unless dumped.include?(line) }
+%w[toys pets owners].each { |table| CONN.drop_table(table) }
+ActiveRecord::Tasks::DatabaseTasks.load_ruby_schema(dumped)
+loaded = CONN.indexes(:pets).to_h { |index| [index.name, index.orders] }
+raise loaded.inspect unless loaded["both"] == { "name" => :desc } && loaded["index_pets_on_age"] == :desc
 puts "REVERSED_OK"
 "####;
 

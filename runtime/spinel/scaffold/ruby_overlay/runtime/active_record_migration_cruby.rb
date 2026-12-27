@@ -170,7 +170,11 @@ module ActiveRecord
         else
           infos.filter_map { |info| info[2]&.to_s }
         end
-        IndexDefinition.new(table_str, idx_name, unique, cols, where_clause, {}, nil)
+        orders = select_rows("PRAGMA index_xinfo(#{quote(idx_name)})").each_with_object({}) do |info, found|
+          found[info[2].to_s] = :desc if info[3].to_i == 1 && info[5].to_i == 1 && !info[2].nil?
+        end
+        orders = :desc if !orders.empty? && orders.length == cols.length
+        IndexDefinition.new(table_str, idx_name, unique, cols, where_clause, orders, nil)
       end
     end
 
@@ -750,6 +754,11 @@ module ActiveRecord
       execute_ddl_in_slot(sql)
     end
 
+    def add_columns(table, *columns, type:, **options)
+      columns.each { |column| add_column(table, column, type, **options) }
+      nil
+    end
+
     def remove_columns(table, *columns, **options)
       columns.each { |column| remove_column(table, column, options[:type]) }
       nil
@@ -768,8 +777,12 @@ module ActiveRecord
       sql = select_value("SELECT sql FROM sqlite_master WHERE type = 'index' AND tbl_name = #{quote(table.to_s)} AND name = #{quote(old_name.to_s)}")
       raise ArgumentError, "Index '#{old_name}' on table '#{table}' does not exist" if sql.nil?
       renamed = sql.to_s.sub(/("(?:[^"]|"")*"|`[^`]*`|\[[^\]]*\]|\S+)(\s+ON\s)/i) { "#{Connection.quote_identifier(new_name)}#{$2}" }
-      execute_ddl_in_slot("DROP INDEX #{Connection.quote_identifier(old_name)}")
-      execute_ddl_in_slot(renamed)
+      with_ddl_slot do
+        run_atomic_ddl do
+          ActiveRecord.adapter.execute_ddl("DROP INDEX #{Connection.quote_identifier(old_name)}")
+          ActiveRecord.adapter.execute_ddl(renamed)
+        end
+      end
       nil
     end
 
@@ -1601,6 +1614,11 @@ module ActiveRecord
         when :remove_column
           irreversible.("remove_column is only reversible if given a type.") if args.length < 3
           [:add_column, args, swapped.(:if_exists, :if_not_exists), nil]
+        when :add_columns
+          [:remove_columns, args, kwargs, nil]
+        when :remove_columns
+          irreversible.("remove_columns is only reversible if given a type.") unless kwargs.key?(:type)
+          [:add_columns, args, kwargs, nil]
         when :rename_column
           [:rename_column, [args[0], args[2], args[1]], {}, nil]
         when :rename_index
@@ -1677,6 +1695,7 @@ module ActiveRecord
 
     RECORDABLE_COMMANDS = %i[
       add_column remove_column rename_column change_column change_column_default change_column_null
+      add_columns remove_columns
       add_index remove_index rename_index
       create_table drop_table rename_table change_table create_join_table drop_join_table
       add_reference remove_reference add_belongs_to remove_belongs_to
@@ -2569,6 +2588,11 @@ module ActiveRecord
           end
         end
 
+        def _cruby_parse_order(raw)
+          return _cruby_unquote(raw).to_sym unless raw.start_with?("{")
+          _cruby_parse_kwargs(_cruby_split_args(raw[1..-2])).transform_values { |direction| _cruby_unquote(direction).to_sym }
+        end
+
         def _cruby_parse_kwargs(parts)
           opts = {}
           parts.each do |part|
@@ -2849,6 +2873,7 @@ module ActiveRecord
               idx_opts[:name] = _cruby_unquote(idx_raw_opts[:name]) if idx_raw_opts[:name]
               idx_opts[:unique] = (idx_raw_opts[:unique] == "true") if idx_raw_opts.key?(:unique)
               idx_opts[:where] = _cruby_unquote(idx_raw_opts[:where]) if idx_raw_opts[:where]
+              idx_opts[:order] = _cruby_parse_order(idx_raw_opts[:order]) if idx_raw_opts[:order]
               pending_indexes << [:add_index, table_name, idx_cols, idx_opts]
             elsif kind == "check_constraint"
               chk_args = _cruby_split_args(tail)
@@ -2898,6 +2923,7 @@ module ActiveRecord
           idx_opts[:name] = _cruby_unquote(raw_opts[:name]) if raw_opts[:name]
           idx_opts[:unique] = (raw_opts[:unique] == "true") if raw_opts.key?(:unique)
           idx_opts[:where] = _cruby_unquote(raw_opts[:where]) if raw_opts[:where]
+          idx_opts[:order] = _cruby_parse_order(raw_opts[:order]) if raw_opts[:order]
           [:add_index, table_name, idx_cols, idx_opts]
         end
 
@@ -3039,6 +3065,11 @@ module ActiveRecord
         cols_str = idx.columns.inspect
         parts = ["name: #{idx.name.inspect}"]
         parts << "unique: true" if idx.unique
+        if idx.orders.is_a?(Symbol)
+          parts << "order: #{idx.orders.inspect}"
+        elsif !idx.orders.nil? && !idx.orders.empty?
+          parts << "order: { #{idx.orders.map { |column, direction| "#{column}: #{direction.inspect}" }.join(", ")} }"
+        end
         parts << "where: #{idx.where.inspect}" if idx.where && !idx.where.empty?
         "    t.index #{cols_str}, #{parts.join(", ")}"
       end.sort
@@ -3200,7 +3231,8 @@ module ActiveRecord
         indexes foreign_keys check_constraints
         drop_table rename_table change_table
         add_column remove_column rename_column change_column change_column_null change_column_default
-        add_index remove_index index_exists?
+        add_index remove_index rename_index index_exists?
+        add_columns remove_columns add_timestamps remove_timestamps create_join_table drop_join_table
         add_foreign_key remove_foreign_key
         add_reference remove_reference add_belongs_to remove_belongs_to
         add_check_constraint remove_check_constraint
@@ -3820,7 +3852,8 @@ module ActiveRecord
       indexes foreign_keys check_constraints
       drop_table rename_table change_table
       add_column remove_column rename_column change_column change_column_null change_column_default
-      add_index remove_index index_exists?
+      add_index remove_index rename_index index_exists?
+      add_columns remove_columns add_timestamps remove_timestamps create_join_table drop_join_table
       add_foreign_key remove_foreign_key
       add_reference remove_reference add_belongs_to remove_belongs_to
       add_check_constraint remove_check_constraint
