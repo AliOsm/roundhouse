@@ -19330,11 +19330,8 @@ fn walk_data_files_into(root: &Path, out: &mut Vec<(String, String)>) -> Result<
             return true;
         }
         // Non-Ruby data, template, documentation, and helper script files under
-        // `config/`, `script/`, `docs/`, `images/`, and `.claude/hooks/` read
-        // via `Rails.root.join(...)`.
-        if rel.starts_with(".claude/hooks/") {
-            return true;
-        }
+        // `config/`, `script/`, `docs/` and `images/` read via
+        // `Rails.root.join(...)`.
         (rel.starts_with("config/")
             || rel.starts_with("script/")
             || rel.starts_with("docs/")
@@ -19354,14 +19351,6 @@ fn walk_data_files_into(root: &Path, out: &mut Vec<(String, String)>) -> Result<
         {
             return false;
         }
-        if !is_dir
-            && rel.starts_with("config/api_examples/")
-            && lower.ends_with(".json")
-            && lower.contains("token")
-            && !is_secret_data_name(&lower.replace("token", ""))
-        {
-            return false;
-        }
         true
     }
     let canonical_root = fs::canonicalize(root).ok();
@@ -19375,8 +19364,7 @@ fn walk_data_files_into(root: &Path, out: &mut Vec<(String, String)>) -> Result<
             let rel = format!("{prefix}{name}");
             let Ok(ty) = entry.file_type() else { continue };
             let entry_is_dir = ty.is_dir() || (ty.is_symlink() && fs::metadata(entry.path()).is_ok_and(|m| m.is_dir()));
-            let allow_dot_dir = entry_is_dir && (rel == ".claude" || rel == ".claude/hooks");
-            if (name.starts_with('.') && !allow_dot_dir) || is_secret_data_entry(&rel, &name, entry_is_dir) {
+            if name.starts_with('.') || is_secret_data_entry(&rel, &name, entry_is_dir) {
                 continue;
             }
             // A symlinked data file is carried by its contents when it
