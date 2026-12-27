@@ -109,6 +109,7 @@ pub mod dead_default;
 pub mod errors_add;
 pub mod errors_full_messages;
 pub mod errors_safe_nav;
+mod safe_nav_bind;
 mod safe_nav_false;
 pub mod human_attribute_name;
 pub mod i18n_translate;
@@ -238,6 +239,7 @@ pub mod send_dispatch;
 pub mod record_slice;
 pub mod relation_counted_terminal;
 pub(crate) mod secure_password;
+pub mod active_storage_targets;
 pub mod attached;
 pub mod attachment_model;
 pub mod attached_url;
@@ -840,7 +842,8 @@ const POST_ANALYZE_PASS_ORDER: &[(&str, &[&str])] = &[
     // rather than an undefined `EMAIL_REGEXP` identifier.
     ("stdlib_regexp_consts", &[]),
     // Not earlier: the passes above match `a&.b` as `a && a.b`.
-    ("safe_nav_false", &["stdlib_regexp_consts"]),
+    ("safe_nav_bind", &["stdlib_regexp_consts"]),
+    ("safe_nav_false", &["safe_nav_bind"]),
     // Last: the passes above read a condition as the app wrote it.
     ("condition_assign", &["safe_nav_false"]),
 ];
@@ -1318,6 +1321,8 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     ran!("respond_to");
     lower_stdlib_regexp_consts(app);
     ran!("stdlib_regexp_consts");
+    diags.extend(safe_nav_bind::apply(app, target));
+    ran!("safe_nav_bind");
     safe_nav_false::apply(app, target);
     ran!("safe_nav_false");
     condition_assign::apply(app, target);
@@ -2245,22 +2250,9 @@ pub fn module_funcs_to_library_class(
         })
         .collect();
     LibraryClass {
-        name: ClassId(crate::ident::Symbol::from(name)),
         is_module: true,
-        parent: None,
-        parent_span: Default::default(),
-        includes: Vec::new(),
-        include_spans: Vec::new(),
-        include_statements: Vec::new(),
-        ran: Vec::new(),
         methods,
-        nullable_columns: Vec::new(),
-        unopened_name_segments: Vec::new(),
-        origin: None,
-        constants: Vec::new(),
-        conditional_definitions: Vec::new(),
-        unknown_calls: Vec::new(),
-        class_ivar_initializers: Vec::new(),
+        ..LibraryClass::new(ClassId(crate::ident::Symbol::from(name)))
     }
 }
 

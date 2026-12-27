@@ -1692,9 +1692,9 @@ data `[id, password_salt.last(10)]`, purpose `"User\npassword_reset\n900"`.
 
 Only `reset_token: true`, the default, is reproduced. `reset_token: false`
 defines nothing, as in Rails; a custom `expires_in:` hash is left without
-methods rather than given the default lifetime. General
-`generates_token_for :purpose do … end` is still analyzer-typed with no
-runtime. `<attr>_reset_token_expires_in` answers the Integer `900` where
+methods rather than given the default lifetime. An app's own
+`generates_token_for :purpose do … end` is `lower::generates_token_for`,
+over the same runtime. `<attr>_reset_token_expires_in` answers the Integer `900` where
 Rails answers the Duration `15.minutes`; every reader in the generator
 takes seconds.
 
@@ -2166,18 +2166,16 @@ evaluate, at run time) gets no wrapper, and each call to its
   time zone are run: `every N seconds` and `every N minutes` with N
   dividing 60 (`every second`, `every minute`), `every hour` and
   `every hour at minute M`. Under several processes it fires in one:
-  the Spinel parent, whose job loop thread its prefork children do not
-  inherit; under CRuby the process that loaded config.ru when it
+  the first of Spinel's prefork workers, each of which drains the jobs
+  it enqueued itself; under CRuby the process that loaded config.ru when it
   serves alone, and in a clustered Puma or under Falcon the one worker
   that takes a lock file at boot (config/puma.rb, falcon.rb; config.ru
   leaves them to it under `ROUNDHOUSE_RECURRING=0`), so its jobs drain
   and broadcast as any worker's do; the others retry every five
   seconds (`ActiveJob.claim_recurring_tasks`), so when it exits a
-  surviving or replacement worker takes over.
-  The Spinel parent's job loop runs while it waits on its children only
-  when the process has more than one OS worker (the default on a
-  multi-core host): under `SPINEL_WORKERS=1 --workers N` the tasks do
-  not fire until the children exit. `lower::recurring_tasks` ledgers, as warnings,
+  surviving or replacement worker takes over. Spinel's parent starts no
+  replacement: when its first worker exits, the tasks stop.
+  `lower::recurring_tasks` ledgers, as warnings,
   every task not run: another schedule, a `command:` without
   `SolidQueue::RecurringJob`, `args:` holding a Hash or a list, a file
   with ERB, all of them under `:sidekiq` (no Solid Queue scheduler) or

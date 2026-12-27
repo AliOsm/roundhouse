@@ -32,6 +32,12 @@ mod ts_controller_ivars;
 #[path = "support/app_helpers_app.rs"]
 #[allow(dead_code)]
 mod app_helpers_app;
+#[path = "support/active_storage_tables_app.rs"]
+#[allow(dead_code)]
+mod active_storage_tables_app;
+#[path = "support/safe_navigation_app.rs"]
+#[allow(dead_code)]
+mod safe_navigation_app;
 #[path = "support/record_time_iso8601_app.rs"]
 #[allow(dead_code)]
 mod record_time_iso8601_app;
@@ -809,4 +815,40 @@ fn real_blog_record_time_iso8601_renders() {
         .expect("run crystal spec");
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(output.status.success() && stdout.contains("1 examples, 0 failures, 0 errors"), "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+}
+
+/// #938: `&.` on a receiver that is no plain read, and a write through one, answer as Rails 8.1.4 does (`safe_navigation_app`).
+#[test]
+#[ignore]
+fn real_blog_safe_navigation_runs() {
+    for app in [safe_navigation_app::app(), safe_navigation_app::writes_app()] {
+        let (emitted, errors) = app.emit(roundhouse::project::BuildTarget::Crystal);
+        assert!(errors.is_empty(), "{errors:?}");
+        shards_install(&emitted);
+        let output = Command::new("crystal")
+            .args(["spec", "--no-color", "spec/article_spec.cr"])
+            .current_dir(&*emitted)
+            .env("CRYSTAL_CACHE_DIR", emitted.join(".crystal-cache"))
+            .output()
+            .expect("run crystal spec");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success() && stdout.contains("2 examples, 0 failures, 0 errors, 0 pending"), "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+    }
+}
+
+/// #1707: the Active Storage tables alone bring no model a target cannot build (`active_storage_tables_app`).
+#[test]
+#[ignore]
+fn real_blog_active_storage_tables_run() {
+    let (emitted, errors) = active_storage_tables_app::app().emit(roundhouse::project::BuildTarget::Crystal);
+    assert!(errors.is_empty(), "{errors:?}");
+    shards_install(&emitted);
+    let output = Command::new("crystal")
+        .args(["spec", "--no-color", "spec/article_spec.cr"])
+        .current_dir(&*emitted)
+        .env("CRYSTAL_CACHE_DIR", emitted.join(".crystal-cache"))
+        .output()
+        .expect("run crystal spec");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success() && stdout.contains("2 examples, 0 failures, 0 errors, 0 pending"), "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
 }

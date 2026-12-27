@@ -1434,6 +1434,10 @@ fn emit_send(recv: Option<&Expr>, method: &str, args: &[Expr]) -> String {
         }
     }
 
+    if let Some(r) = recv.filter(|r| matches!(method, "first" | "last") && args.is_empty() && recv_is_array(r)) {
+        return format!("List.{method}({})", emit_expr(r));
+    }
+
     // `recv.length` / `recv.size` — lists use `Kernel.length/1`, strings
     // use `String.length/1`. Driven by the analyzer's `Ty` on the
     // receiver; defaults to `String.length` when the type is unknown.
@@ -2960,22 +2964,7 @@ mod tests {
 
         fn lib(name: &str) -> LibraryClass {
             LibraryClass {
-                name: ClassId(Symbol::from(name)),
-                is_module: false,
-                parent: None,
-                parent_span: Default::default(),
-                includes: vec![],
-                include_spans: Vec::new(),
-                include_statements: Vec::new(),
-                ran: Vec::new(),
-                methods: vec![],
-                nullable_columns: Vec::new(),
-                unopened_name_segments: Vec::new(),
-                origin: None,
-                constants: Vec::new(),
-                conditional_definitions: Vec::new(),
-                unknown_calls: Vec::new(),
-                class_ivar_initializers: Vec::new(),
+                ..LibraryClass::new(ClassId(Symbol::from(name)))
             }
         }
         fn const_ref(path: &[&str]) -> Expr {
@@ -3091,22 +3080,8 @@ mod tests {
             parenthesized: true,
         }));
         let class = LibraryClass {
-            name: ClassId(sym("ActionController::Base")),
-            is_module: false,
-            parent: None,
-            parent_span: Default::default(),
-            includes: vec![],
-            include_spans: Vec::new(),
-            include_statements: Vec::new(),
-            ran: Vec::new(),
             methods: vec![render, resolve],
-            nullable_columns: Vec::new(),
-            unopened_name_segments: Vec::new(),
-            origin: None,
-            constants: Vec::new(),
-            conditional_definitions: Vec::new(),
-            unknown_calls: Vec::new(),
-            class_ivar_initializers: Vec::new(),
+            ..LibraryClass::new(ClassId(sym("ActionController::Base")))
         };
         let class = crate::lower::functionalize::functionalize(vec![class]).pop().unwrap();
         let ex = crate::emit::elixir::emit_library_class(&class).expect("emit");
@@ -3334,22 +3309,9 @@ mod tests {
             mutates_self: false,
         };
         let vh = LibraryClass {
-            name: ClassId(Symbol::from("ActionView::ViewHelpers")),
             is_module: true,
-            parent: None,
-            parent_span: Default::default(),
-            includes: vec![],
-            include_spans: Vec::new(),
-            include_statements: Vec::new(),
-            ran: Vec::new(),
             methods: vec![truncate],
-            nullable_columns: Vec::new(),
-            unopened_name_segments: Vec::new(),
-            origin: None,
-            constants: Vec::new(),
-            conditional_definitions: Vec::new(),
-            unknown_calls: Vec::new(),
-            class_ivar_initializers: Vec::new(),
+            ..LibraryClass::new(ClassId(Symbol::from("ActionView::ViewHelpers")))
         };
         clear_modules();
         register_modules(std::iter::once(&vh));
