@@ -193,7 +193,6 @@ mod extension_gem_package_app;
 mod sql_views_app;
 #[path = "spinel_toolchain/sql_views.rs"]
 mod sql_views;
-||||||| f43b690f0c6
 #[path = "support/run_callbacks_app.rs"]
 mod run_callbacks_app;
 #[path = "spinel_toolchain/run_callbacks.rs"]
