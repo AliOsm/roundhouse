@@ -205,6 +205,10 @@ mod nil_range;
 mod lockbox_app;
 #[path = "spinel_toolchain/lockbox.rs"]
 mod lockbox;
+#[path = "support/csv_parse_app.rs"]
+mod csv_parse_app;
+#[path = "spinel_toolchain/csv_parse.rs"]
+mod csv_parse;
 #[path = "support/date_ago_app.rs"]
 mod date_ago_app;
 #[path = "support/shop_labels_app.rs"]

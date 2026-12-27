@@ -239,6 +239,10 @@ pub struct Analyzer {
     /// Registered Data factories that use the generated initializer, so
     /// `.new` call-site types do not manufacture a source `initialize`.
     data_factories_without_custom_initialize: HashSet<ClassId>,
+    /// Precomputed strict descendants of each ancestor class in `self.classes`,
+    /// preserving `self.classes`' iteration order so every `BodyTyper` avoids
+    /// rescanning the full class table.
+    strict_descendants_index: Option<HashMap<ClassId, std::sync::Arc<[ClassId]>>>,
     /// The controller/mailer→view channel as the last production
     /// typing pass harvested it. See [`ViewSeeds`].
     view_seeds: Option<ViewSeeds>,
@@ -1746,6 +1750,7 @@ impl Analyzer {
                 })
             }),
             data_factories_without_custom_initialize,
+            strict_descendants_index: None,
             view_seeds: None,
             callers_by_target: HashMap::default(),
             controller_action_meta_cache: HashMap::default(),
@@ -1776,6 +1781,27 @@ impl Analyzer {
         moved
     }
 
+    fn refresh_strict_descendants_index(&mut self) {
+        let mut by_ancestor: HashMap<ClassId, Vec<ClassId>> = HashMap::default();
+        for id in self.classes.keys() {
+            let mut seen = crate::det::HashSet::default();
+            let mut current = self.classes.get(id).and_then(|c| c.parent.as_ref());
+            while let Some(p) = current {
+                if !seen.insert(p) {
+                    break;
+                }
+                by_ancestor.entry(p.clone()).or_default().push(id.clone());
+                current = self.classes.get(p).and_then(|c| c.parent.as_ref());
+            }
+        }
+        self.strict_descendants_index = Some(
+            by_ancestor
+                .into_iter()
+                .map(|(k, v)| (k, std::sync::Arc::from(v)))
+                .collect(),
+        );
+    }
+
     fn body_typer(&self) -> BodyTyper<'_> {
         let typer = BodyTyper::new(&self.classes)
             .with_module_self_types(&self.module_self_types)
@@ -1786,6 +1812,11 @@ impl Analyzer {
             .with_open_classes(&self.open_classes)
             .with_typed_constants(&self.typed_constants)
             .with_data_factories(&self.data_factories);
+        let typer = if let Some(index) = self.strict_descendants_index.as_ref() {
+            typer.with_strict_descendants(index)
+        } else {
+            typer
+        };
         let typer = typer.with_class_factories(&self.class_factories).with_constant_predicates(&self.constant_predicates).with_predicate_bodies(&self.predicate_bodies).with_relation_params(&self.relation_params).with_session_key_types(&self.session_key_types).with_ractor_lowered(self.ractor_lowered).with_native_object_extend(self.native_object_extend).with_app_defines_as_json(self.app_defines_as_json);
         if self.source_indexed { typer.with_const_resolver(self.const_resolver.clone()) } else { typer }
     }
@@ -2938,6 +2969,11 @@ impl Analyzer {
                 .with_i18n(&self.i18n, &self.helper_modules)
                 .with_typed_constants(&resolved)
                 .with_data_factories(&self.data_factories);
+            let typer = if let Some(index) = self.strict_descendants_index.as_ref() {
+                typer.with_strict_descendants(index)
+            } else {
+                typer
+            };
             let typer = typer.with_class_factories(&self.class_factories).with_ractor_lowered(self.ractor_lowered).with_native_object_extend(self.native_object_extend).with_app_defines_as_json(self.app_defines_as_json);
             let typer = if self.source_indexed { typer.with_const_resolver(self.const_resolver.clone()) } else { typer };
             for (self_ty, name, id, value, production) in entries.iter_mut() {
@@ -3024,6 +3060,7 @@ impl Analyzer {
         // a Ruby source reference. Built in either mode: a views pass
         // stamps templates against the same constant scope the
         // production bodies were typed with.
+        self.refresh_strict_descendants_index();
         let (fallback, resolved_values) = crate::timings::phase("typing: constants", || {
             self.build_constant_registry(app)
         });
@@ -15243,7 +15280,7 @@ impl Analyzer {
     /// is measured on a copy. Destructured without `..`, so a new field has
     /// to be listed here; `Copy` fields own no heap.
     pub fn census_drop(self) -> HashMap<ClassId, ClassInfo> {
-        let Analyzer { classes, module_self_types, upload_array_fields, materialized_associations, inferred_params, open_param_slots, pinned_param_slots, defaulted_param_slots, seeding_unseen_params: _, deferring_pending_slots: _, unseen_or_assign_classes, test_call_arities, declared_signatures, adapter, concern_folded, host_folded, inquirers, i18n, helper_modules, helper_index, open_classes, refined_action_bindings, const_resolver, source_indexed, typed_constants, data_factories, class_factories, constant_predicates, data_factories_without_custom_initialize, view_seeds, callers_by_target, controller_action_meta_cache, fixpoint_rounds, fixpoint_checks, settle, written_ivars, class_ivar_writes, site_cache, retyped_since_unify, settled_constants, surveys, retyped_since_survey, unify_memo, session_key_types, ractor_lowered: _, native_object_extend: _, app_defines_as_json: _, predicate_bodies, relation_params, class_object_params, sole_includers } = self;
+        let Analyzer { classes, module_self_types, upload_array_fields, materialized_associations, inferred_params, open_param_slots, pinned_param_slots, defaulted_param_slots, seeding_unseen_params: _, deferring_pending_slots: _, unseen_or_assign_classes, test_call_arities, declared_signatures, adapter, concern_folded, host_folded, inquirers, i18n, helper_modules, helper_index, open_classes, refined_action_bindings, const_resolver, source_indexed, typed_constants, data_factories, class_factories, constant_predicates, data_factories_without_custom_initialize, strict_descendants_index, view_seeds, callers_by_target, controller_action_meta_cache, fixpoint_rounds, fixpoint_checks, settle, written_ivars, class_ivar_writes, site_cache, retyped_since_unify, settled_constants, surveys, retyped_since_survey, unify_memo, session_key_types, ractor_lowered: _, native_object_extend: _, app_defines_as_json: _, predicate_bodies, relation_params, class_object_params, sole_includers } = self;
         let mut freed: Vec<(&str, i64)> = vec![
             ("classes (kept)", crate::memory_census::live_delta(|| classes.clone())),
             ("module_self_types", crate::memory_census::freed_by(|| drop(module_self_types))),
@@ -15272,6 +15309,7 @@ impl Analyzer {
             ("class_factories", crate::memory_census::freed_by(|| drop(class_factories))),
             ("constant_predicates", crate::memory_census::freed_by(|| drop(constant_predicates))),
             ("data_factories_without_custom_initialize", crate::memory_census::freed_by(|| drop(data_factories_without_custom_initialize))),
+            ("strict_descendants_index", crate::memory_census::freed_by(|| drop(strict_descendants_index))),
             ("view_seeds", crate::memory_census::freed_by(|| drop(view_seeds))),
             ("callers_by_target", crate::memory_census::freed_by(|| drop(callers_by_target))),
             ("controller_action_meta_cache", crate::memory_census::freed_by(|| drop(controller_action_meta_cache))),

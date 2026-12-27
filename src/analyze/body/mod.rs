@@ -708,6 +708,8 @@ pub struct BodyTyper<'a> {
     dynamically_loaded_constants: std::cell::RefCell<crate::det::HashSet<String>>,
     /// [`Self::strict_descendants`] per class asked about: `classes` does not change while this typer lives.
     strict_descendants: std::cell::RefCell<HashMap<ClassId, std::sync::Arc<[ClassId]>>>,
+    /// Precomputed descendants map shared across all `BodyTyper` instances in a typing pass.
+    strict_descendants_index: Option<&'a HashMap<ClassId, std::sync::Arc<[ClassId]>>>,
 }
 
 impl<'a> BodyTyper<'a> {
@@ -998,7 +1000,31 @@ impl<'a> BodyTyper<'a> {
             block_selector_param: std::cell::RefCell::new(None),
             dynamically_loaded_constants: std::cell::RefCell::new(crate::det::HashSet::default()),
             strict_descendants: std::cell::RefCell::new(HashMap::default()),
+            strict_descendants_index: None,
         }
+    }
+
+    pub(super) fn with_strict_descendants(
+        mut self,
+        index: &'a HashMap<ClassId, std::sync::Arc<[ClassId]>>,
+    ) -> Self {
+        self.strict_descendants_index = Some(index);
+        self
+    }
+
+    fn is_form_builder(&self, id: &ClassId) -> bool {
+        let mut current = Some(id);
+        let mut seen = crate::det::HashSet::default();
+        while let Some(c) = current {
+            if c.0.as_str().trim_start_matches("::") == "ActionView::Helpers::FormBuilder" {
+                return true;
+            }
+            if !seen.insert(c) {
+                break;
+            }
+            current = self.classes.get(c).and_then(|info| info.parent.as_ref());
+        }
+        false
     }
 
     pub(super) fn with_dynamically_loaded_constants(
@@ -1011,6 +1037,9 @@ impl<'a> BodyTyper<'a> {
 
     /// The classes whose parent chain reaches `of`, in `classes`' iteration order.
     pub(super) fn strict_descendants(&self, of: &ClassId) -> std::sync::Arc<[ClassId]> {
+        if let Some(index) = self.strict_descendants_index {
+            return index.get(of).cloned().unwrap_or_else(|| std::sync::Arc::from([]));
+        }
         if let Some(found) = self.strict_descendants.borrow().get(of) {
             return found.clone();
         }
@@ -4550,7 +4579,7 @@ impl<'a> BodyTyper<'a> {
                     }
                     return Ty::Str;
                 }
-                if matches!(recv_ty.as_ref(), Some(Ty::Class { args: model, .. }) if !model.is_empty())
+                if matches!(recv_ty.as_ref(), Some(Ty::Class { id, args: model }) if !model.is_empty() && self.is_form_builder(id))
                     && (crate::lower::view::wraps_field_errors(method.as_str()) || method.as_str() == "collection_check_boxes")
                     && crate::expr::ExprCold::diagnostic(&expr.cold).is_none()
                 {
