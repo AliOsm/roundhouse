@@ -3176,6 +3176,9 @@ module ActiveRecord
         if _dirty_baseline.nil?
           _note_touched
         else
+          # Not cleared out of the list a rollback puts back, which an `update_columns` does: Rails owes a touch again.
+          owed = @__unloaded_writes
+          @__unloaded_writes = owed.dup unless owed.nil?
           written.each { |name| clear_attribute_change(name) }
           @__forced_changes = nil
           # Not `previously_new_record?`, which a touch leaves as it was.
@@ -3882,8 +3885,7 @@ module ActiveRecord
       _clear_lazy_dirty
       @__touched_updated_at = nil if name == "updated_at"
       wrote = @__unloaded_writes
-      # Not deleted in place: a rollback puts back the list it kept, which is this one.
-      @__unloaded_writes = wrote - [name] unless wrote.nil?
+      wrote.delete(name) unless wrote.nil?
       forced = @__forced_changes
       forced.delete(name) unless forced.nil?
       nil
