@@ -347,6 +347,10 @@ mod mocha_app_answers;
 mod after_initialize_boot_contract;
 #[path = "emit_and_run/after_initialize.rs"]
 mod after_initialize;
+#[path = "support/csv_parse_app.rs"]
+mod csv_parse_app;
+#[path = "emit_and_run/csv_parse.rs"]
+mod csv_parse;
 #[path = "support/closure_tree_app.rs"]
 mod closure_tree_app;
 #[path = "emit_and_run/closure_tree.rs"]
@@ -22823,6 +22827,10 @@ fn an_html_safe_method_is_trusted_by_its_owner_on_spinel() {
     html_safe_method_owner::app().run_spinel(&html_safe_method_owner::render_script()).assert_passes();
 }
 
+#[path = "support/controller_url_for_app.rs"]
+mod controller_url_for_app;
+#[path = "emit_and_run/controller_url_for.rs"]
+mod controller_url_for;
 #[path = "support/redirect_back_host_app.rs"]
 mod redirect_back_host_app;
 #[path = "emit_and_run/redirect_back_host.rs"]
@@ -24995,6 +25003,10 @@ mod url_options_hash_local_app;
 mod url_options_hash_local;
 #[path = "support/as_json_keyword_call_app.rs"]
 mod as_json_keyword_call_app;
+#[path = "support/send_data_type_app.rs"]
+mod send_data_type_app;
+#[path = "emit_and_run/send_data_type.rs"]
+mod send_data_type;
 #[path = "support/response_status_app.rs"]
 mod response_status_app;
 #[path = "emit_and_run/response_status.rs"]

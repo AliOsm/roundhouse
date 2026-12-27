@@ -205,6 +205,10 @@ mod nil_range;
 mod lockbox_app;
 #[path = "spinel_toolchain/lockbox.rs"]
 mod lockbox;
+#[path = "support/csv_parse_app.rs"]
+mod csv_parse_app;
+#[path = "spinel_toolchain/csv_parse.rs"]
+mod csv_parse;
 #[path = "support/date_ago_app.rs"]
 mod date_ago_app;
 #[path = "support/shop_labels_app.rs"]
@@ -541,6 +545,10 @@ mod built_send_subclass_app;
 mod built_send_subclass;
 #[path = "spinel_toolchain/index_with.rs"]
 mod index_with;
+#[path = "support/controller_url_for_app.rs"]
+mod controller_url_for_app;
+#[path = "spinel_toolchain/controller_url_for.rs"]
+mod controller_url_for;
 #[path = "support/redirect_back_host_app.rs"]
 mod redirect_back_host_app;
 #[path = "spinel_toolchain/redirect_back_host.rs"]
@@ -1658,6 +1666,10 @@ mod url_options_hash_local_app;
 mod url_options_hash_local;
 #[path = "support/as_json_keyword_call_app.rs"]
 mod as_json_keyword_call_app;
+#[path = "support/send_data_type_app.rs"]
+mod send_data_type_app;
+#[path = "spinel_toolchain/send_data_type.rs"]
+mod send_data_type;
 #[path = "support/response_status_app.rs"]
 mod response_status_app;
 #[path = "spinel_toolchain/response_status.rs"]

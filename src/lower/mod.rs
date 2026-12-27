@@ -1195,7 +1195,7 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     }));
     ran!("kwsplat");
     crate::timings::phase("post-analyze: fused late rewrites", || {
-        fused::apply_fused_late_rewrites(app);
+        fused::apply_fused_late_rewrites(app, target);
     });
     ran!("rails_cache");
     ran!("capture_inline");

@@ -1042,6 +1042,9 @@ impl<'a> BodyTyper<'a> {
         }
         let yielded = match HashEnumerator::walked_by(recv, method) {
             Some(walk) => Some(walk.block_params()),
+            None if class_object_receiver && is_csv(recv_ty) && matches!(method.as_str(), "parse" | "foreach") => {
+                Some(vec![csv_row(args).unwrap_or(Ty::Untyped)])
+            }
             None => self.block_params_for(recv_ty, method, class_object_receiver),
         };
         let Some(mut param_tys) = yielded else {
@@ -1211,6 +1214,13 @@ impl<'a> BodyTyper<'a> {
         let recv_ty = recv_ty?;
         if !class_object_receiver && let Some(view) = self.enumerable_view(Some(recv_ty), method) {
             return self.block_params_for(Some(&view), method, false);
+        }
+        if !class_object_receiver && let Ty::Class { id, .. } = recv_ty {
+            match (id.0.as_str(), method.as_str()) {
+                ("CSV::Table", "each") => return Some(vec![csv_class("CSV::Row")]),
+                ("CSV::Row", "each" | "each_pair") => return Some(vec![Ty::Untyped, Ty::Untyped]),
+                _ => {}
+            }
         }
         // A Promise's `then` yields its value, not the Promise (Kernel's).
         if method.as_str() == "then" && let Some(value) = crate::analyze::promise::value_of(recv_ty) {
@@ -2129,6 +2139,15 @@ impl<'a> BodyTyper<'a> {
             return None;
         }
         let classes = self.classes();
+        // The csv library's own two: a Table is its rows, and a Row its pairs of header and field, not Strings: a converter answers any.
+        if let Some(elem) = match id.0.as_str() {
+            "CSV::Table" => Some(csv_class("CSV::Row")),
+            "CSV::Row" => Some(Ty::Tuple { elems: vec![Ty::Untyped, Ty::Untyped].into() }),
+            _ => None,
+        } && !classes.get(id).is_some_and(|c| c.instance_methods.contains_key(method))
+        {
+            return Some(Ty::Array { elem: elem.into() });
+        }
         let owns = |c: &ClassInfo| c.instance_methods.contains_key(method) || c.class_methods.contains_key(method);
         let mut current = Some(id.clone());
         let mut elem = None;
@@ -2286,7 +2305,18 @@ impl<'a> BodyTyper<'a> {
         {
             return ty;
         }
+        let csv_rows = matches!(recv_ty, Some(Ty::Class { id, .. }) if matches!(id.0.as_str(), "CSV::Table" | "CSV::Row"));
+        if csv_rows
+            && block_ret.is_some()
+            && matches!(method.as_str(), "each" | "each_pair" | "each_with_index" | "each_slice" | "each_cons" | "reverse_each")
+        {
+            return recv_ty.cloned().unwrap_or(Ty::Untyped);
+        }
         if let Some(view) = self.enumerable_view(recv_ty, method) {
+            // Not by the Array rule below, which reads a list of any class as a relation, whose `find` answers a record or raises.
+            if csv_rows && method.as_str() == "find" && let Ty::Array { elem } = &view {
+                return union_of((**elem).clone(), Ty::Nil);
+            }
             return self.dispatch(Some(&view), method, block_ret, args);
         }
         // `self[:generated_at]` / `read_attribute(:generated_at)` read
@@ -3544,6 +3574,18 @@ impl<'a> BodyTyper<'a> {
                 // and answers nil. `block_ret.is_some()` is presence
                 // (forwarded procs carry `Untyped`); not only a typed
                 // lambda body.
+                // Not an instance's `read`: its options were given to `new`.
+                if id.0.as_str() == "CSV" && !instance_receiver && matches!(method.as_str(), "parse" | "read" | "readlines" | "foreach") {
+                    if block_ret.is_some() && matches!(method.as_str(), "parse" | "foreach") {
+                        return Ty::Nil;
+                    }
+                    return match csv_row(call_args) {
+                        _ if method.as_str() == "foreach" => Ty::Untyped,
+                        Some(Ty::Class { .. }) => csv_class("CSV::Table"),
+                        Some(row) => Ty::Array { elem: row.into() },
+                        None => Ty::Untyped,
+                    };
+                }
                 if id.0.as_str() == "PTY" && method.as_str() == "spawn" {
                     if block_ret.is_some() {
                         return Ty::Nil;
@@ -5923,6 +5965,50 @@ fn gradual_array(ty: &Ty) -> bool {
         Ty::Fn(fn_ty) => gradual_array(&fn_ty.ret),
         _ => false,
     }
+}
+
+fn is_csv(ty: Option<&Ty>) -> bool {
+    matches!(ty, Some(Ty::Class { id, .. }) if id.0.as_str() == "CSV")
+}
+
+fn csv_class(name: &str) -> Ty {
+    Ty::Class { id: ClassId(Symbol::from(name)), args: vec![].into() }
+}
+
+fn csv_field() -> Ty {
+    Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() }
+}
+
+/// What `CSV.parse(text, headers: true)` reads each line as: a Row under headers, and the list of its fields without. `None`
+/// where the call does not say which, its options being handed on or `headers:` a value of its own.
+fn csv_row(args: &[crate::expr::Expr]) -> Option<Ty> {
+    use crate::expr::{ExprNode, Literal};
+    let mut headers = false;
+    let mut converted = false;
+    for arg in args.iter().skip(1) {
+        let ExprNode::Hash { entries, .. } = &*arg.node else {
+            // `foreach`'s mode.
+            if matches!(&*arg.node, ExprNode::Lit { .. }) {
+                continue;
+            }
+            return None;
+        };
+        for (key, value) in entries {
+            let ExprNode::Lit { value: Literal::Sym { value: key } } = &*key.node else { return None };
+            match (key.as_str(), &*value.node) {
+                ("headers", ExprNode::Lit { value: Literal::Nil | Literal::Bool { value: false } }) => headers = false,
+                ("headers", ExprNode::Lit { .. } | ExprNode::Array { .. }) => headers = true,
+                ("headers", _) => return None,
+                ("converters" | "strip" | "nil_value" | "empty_value", _) => converted = true,
+                _ => {}
+            }
+        }
+    }
+    Some(match (headers, converted) {
+        (true, _) => csv_class("CSV::Row"),
+        (false, true) => Ty::Array { elem: Ty::Untyped.into() },
+        (false, false) => Ty::Array { elem: csv_field().into() },
+    })
 }
 
 /// `Enumerable` itself, or a module that includes it, at any depth.
