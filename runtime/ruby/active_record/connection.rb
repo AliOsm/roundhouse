@@ -3137,13 +3137,19 @@ module ActiveRecord
     # guards its index rewrite because boosts touch the message). The
     # bodies are base.rb's, restated for the transaction.
     def touch
+      _write_touch(true)
+    end
+
+    # `noted`: not for the touch a `belongs_to …, touch: true` put off, after which Rails still answers the last save's
+    # changes.
+    def _write_touch(noted)
       _raise_readonly_record_error if readonly?
       before = attributes["updated_at"]
       self.class.transaction do
         fill_timestamps(false)
         _adapter_touch
         _note_touched
-        _note_touch_saved(before)
+        _note_touch_saved(before) if noted
         # Enlisted ahead of after_touch, as destroy is ahead of after_destroy.
         owned = Db._txn_depth > 0
         _save_committed(false) if owned
@@ -3231,7 +3237,7 @@ module ActiveRecord
     # Waiting also keeps the UPDATE out of the middle of the save, which
     # holds SQLite's one write lock. Outside a transaction it is `touch`.
     def touch_later
-      return touch if Db._txn_depth == 0
+      return _write_touch(false) if Db._txn_depth == 0
       records = Db._txn_records
       already = records.any? { |entry| entry.kind == 3 && entry.record.equal?(self) }
       records << ActiveRecord::EnlistedRecord.new(self, 3) unless already
@@ -3260,7 +3266,7 @@ module ActiveRecord
         record = entry.record
         next if touched.any? { |other| other.equal?(record) }
         touched << record
-        record.touch
+        record._write_touch(false)
       end
       nil
     end
