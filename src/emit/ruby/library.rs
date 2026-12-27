@@ -19618,6 +19618,22 @@ fn declares_constant_path(path: &str, app: &App, classes: ClassScope<'_>) -> boo
     names.into_iter().any(matches_path)
 }
 
+fn is_framework_runtime_root(name: &str) -> bool {
+    matches!(
+        name,
+        "ActiveRecord::Base"
+            | "ActionController::Base"
+            | "ActionController::API"
+            | "ActionMailer::Base"
+            | "ActiveJob::Base"
+            | "ActionCable::Channel::Base"
+            | "ActionCable::Connection::Base"
+            | "Logger::Formatter"
+            | "ActiveModel::Model"
+            | "ActiveModel::API"
+    )
+}
+
 /// An app constant `name` as a class header's superclass or a body's
 /// mixin must spell it, given the lexical `scopes` (innermost last) Ruby
 /// searches first: `::Api::Base` inside `module Admin; module Api`, where
@@ -19625,22 +19641,31 @@ fn declares_constant_path(path: &str, app: &App, classes: ClassScope<'_>) -> boo
 /// resolved, without its `::`, and the emitted file nests every segment
 /// of the class it declares, so a source class written compact (`class
 /// Billing::Receipt < Record`, which is `::Record`) is emitted inside
-/// `module Billing` where a bare `Record` would be `Billing::Record`. A
-/// name the app does not declare (a runtime or gem class) stays as
-/// written.
+/// `module Billing` where a bare `Record` would be `Billing::Record`.
+/// Known framework runtime bases (`ActiveRecord::Base`, etc.) are also
+/// rooted when an enclosing scope defines a namesake segment (e.g.
+/// `Adapters::ActiveRecord::Model < ::ActiveRecord::Base`) unless that
+/// scope declares the full path itself. Any other undeclared name stays
+/// as written.
 fn lexically_qualified(name: &str, scopes: &[&str], app: &App, classes: ClassScope<'_>) -> String {
     if name.starts_with("::") || scopes.is_empty() {
         return name.to_string();
     }
     let first = name.split("::").next().unwrap_or(name);
-    let shadowed = (1..=scopes.len())
+    let shadow_scope = (1..=scopes.len())
         .rev()
         .map(|i| scopes[..i].join("::"))
-        .any(|scope| declares_constant_path(&format!("{scope}::{first}"), app, classes));
-    if !shadowed || !declares_constant_path(name, app, classes) {
+        .find(|scope| declares_constant_path(&format!("{scope}::{first}"), app, classes));
+    let Some(shadow_scope) = shadow_scope else {
         return name.to_string();
+    };
+    if declares_constant_path(name, app, classes)
+        || (is_framework_runtime_root(name)
+            && !declares_constant_path(&format!("{shadow_scope}::{name}"), app, classes))
+    {
+        return format!("::{name}");
     }
-    format!("::{name}")
+    name.to_string()
 }
 
 fn is_app_class(name: &str, app: &App, classes: ClassScope<'_>) -> bool {
@@ -23490,7 +23515,7 @@ def self.preload_associations(records, specs, query = nil)
   specs.each do |spec|
     if spec.is_a?(Hash)
       spec.each do |name, nested|
-        if nested.is_a?(ActiveRecord::EagerFilter)
+        if nested.is_a?(::ActiveRecord::EagerFilter)
           _eager_dispatch(records, name, nested, query) unless query.nil?
         else
           _preload_dispatch(records, name, nested)
@@ -23538,7 +23563,7 @@ def self.preload_associations(records, specs, query = nil)
 {flush_groups}  rest.each do |spec|
     if spec.is_a?(Hash)
       spec.each do |name, nested|
-        if nested.is_a?(ActiveRecord::EagerFilter)
+        if nested.is_a?(::ActiveRecord::EagerFilter)
           _eager_dispatch(records, name, nested, query) unless query.nil?
         else
           _preload_dispatch(records, name, nested)
