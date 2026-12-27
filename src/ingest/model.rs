@@ -7428,7 +7428,7 @@ fn spelled_lambda_parts<'a>(
 
 /// `where(…).order(…)`: sends down to one with no receiver, the shape an
 /// association reader grafts onto its query.
-fn is_implicit_call_chain(e: &crate::expr::Expr) -> bool {
+pub(super) fn is_implicit_call_chain(e: &crate::expr::Expr) -> bool {
     match &*e.node {
         crate::expr::ExprNode::Send { recv: None, .. } => true,
         crate::expr::ExprNode::Send { recv: Some(inner), .. } => is_implicit_call_chain(inner),

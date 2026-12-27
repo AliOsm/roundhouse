@@ -36,6 +36,8 @@ fn a_dependent_that_a_hook_precedes_is_reported() {
     let photos = |options: &str| format!("class TicketItem < Item\n  has_many :photos{options}\nend\n");
     for (what, ticket) in [
         ("a reopened class", format!("class TicketItem < Item\n{hook}end\n\nclass TicketItem < Item\n  has_many :photos, dependent: :destroy\nend\n")),
+        ("a reopening with no superclass", format!("class TicketItem < Item\nend\n\nclass TicketItem\n{hook}end\n\nclass TicketItem < Item\n  has_many :photos, dependent: :destroy\nend\n")),
+        ("a scope that is no query", photos(", -> { where(name: \"p\") if true }")),
         ("a block's include", photos(" do\n    include Keeping\n  end")),
         ("an owner's scope", photos(", ->(item) { where(name: item.name) }, dependent: :delete_all")),
         ("a scope", photos(", -> { where(name: \"p\") }, dependent: :destroy")),
@@ -44,6 +46,10 @@ fn a_dependent_that_a_hook_precedes_is_reported() {
         if !errors(ticket, plain).contains("has_many") {
             silent.push(what);
         }
+    }
+    let app = app().write("app/models/item_run.rb", "class ItemRun\nend\n").write("app/models/ticket_item/keeping.rb", &format!("class TicketItem\n{hook}end\n"));
+    if !app.write("app/models/ticket_item.rb", &ticket("", "")).emit(roundhouse::project::BuildTarget::Ruby).1.join("\n").contains("has_many") {
+        silent.push("another file's reopening");
     }
     assert!(silent.is_empty(), "{silent:?}");
 }

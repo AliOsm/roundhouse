@@ -62,9 +62,6 @@ pub(super) fn harvest(source: &[u8], file: &str) -> Vec<Harvested> {
     let root = result.node();
     let mut out = Vec::new();
     for (scope, class) in find_all_classes_with_scope(&root) {
-        if class.superclass().is_none() {
-            continue;
-        }
         let Some(path) = class_name_path(&class) else { continue };
         let mut full = scope.clone();
         full.extend(path);
@@ -74,6 +71,14 @@ pub(super) fn harvest(source: &[u8], file: &str) -> Vec<Harvested> {
         let consts = super::model::ClassConsts::collect(&stmts, file);
         let class_start = class.location().start_offset();
         let Some(guard) = guard(&full.join("::"), class_start, file, &id, &consts) else { continue };
+        if class.superclass().is_none() {
+            // Its declarations stay where they are, but a hook of a subclass's reopening runs with the others.
+            let hooks = Hooks::of(&stmts, file);
+            if !hooks.destroy.is_empty() || !hooks.mixins.is_empty() {
+                out.push(Harvested { class: id, items: vec![], presence: vec![], scopes: vec![], guard, hooks, calls: vec![], guards: vec![] });
+            }
+            continue;
+        }
         let mut items = Vec::new();
         let mut presence = Vec::new();
         let mut scopes = Vec::new();
@@ -108,9 +113,10 @@ pub(super) fn harvest(source: &[u8], file: &str) -> Vec<Harvested> {
                 continue;
             }
             if let [ModelBodyItem::Association { assoc: Association::HasMany { scope, .. } | Association::HasOne { scope, .. }, .. }] = got.as_slice() {
-                // Not by what was read of them: a block's `include` and a scope that takes the owner leave nothing.
+                // Not by what was read of them: a block's `include` and a scope that takes the owner leave nothing, and a reader
+                // cannot attach one that is no chain of calls.
                 let lambda = call.arguments().is_some_and(|args| args.arguments().iter().skip(1).any(|arg| arg.as_keyword_hash_node().is_none()));
-                if call.block().is_some() || (lambda && scope.is_none()) || scope.as_ref().is_some_and(|scope| names_any(scope, &own)) {
+                if call.block().is_some() || (lambda && !scope.as_ref().is_some_and(super::model::is_implicit_call_chain)) || scope.as_ref().is_some_and(|scope| names_any(scope, &own)) {
                     continue;
                 }
             }
