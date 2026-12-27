@@ -584,7 +584,7 @@ impl<'a> Merge<'a> {
 
     /// The block's steps, in the order it takes them: each sees the class
     /// as those before it left it.
-    fn steps(&self, copied: Vec<MethodDef>) -> Vec<Step<'a>> {
+    fn steps(&mut self, copied: Vec<MethodDef>) -> Vec<Step<'a>> {
         let Block { part, body, written, .. } = self.block;
         // The walk applies `private_class_method` to the methods it knows, and not to a `class_attribute`'s; and an
         // `alias_method` to the first method of the name, where a later one may have replaced it.
@@ -596,10 +596,11 @@ impl<'a> Merge<'a> {
         let mut calls: Vec<&Expr> = body.unknown_calls.iter().filter(|c| part.contains(c.span)).chain(written.iter().copied()).collect();
         calls.sort_by_key(|c| c.span.start);
         calls.dedup_by_key(|c| c.span);
+        let hidden = self.accessors_a_def_hides();
         let mut steps: Vec<(u32, Step<'a>)> = self
             .accessors()
             .filter(|m| !walked(m))
-            .chain(self.accessors_a_def_hides())
+            .chain(hidden)
             .chain(copied)
             .map(|m| (m.name_span.start, Step::Defines(m)))
             .chain(calls.into_iter().map(|c| (c.span.start, Step::Runs(c))))
@@ -682,9 +683,10 @@ impl<'a> Merge<'a> {
 
     /// The walk keeps a block's `def` over an `attr_*` of the name wherever
     /// each stands; the later one is the class's.
-    fn accessors_a_def_hides(&self) -> Vec<MethodDef> {
-        let class = &self.class().name;
+    fn accessors_a_def_hides(&mut self) -> Vec<MethodDef> {
         let mut out = Vec::new();
+        let mut taken = Vec::new();
+        let class = &self.class().name;
         for stmt in self.block.written {
             let ExprNode::Send { recv: None, method, args, block: None, .. } = &*stmt.node else { continue };
             let (reader, writer) = match method.as_str() {
@@ -693,13 +695,22 @@ impl<'a> Merge<'a> {
                 "attr_writer" => (false, true),
                 _ => continue,
             };
+            // A def below that calls `super` is not copied onto the class: the reader it replaces must not stand ahead of it
+            let gives_way = |name: &Symbol| {
+                let over = |m: &&MethodDef| m.receiver == MethodReceiver::Instance && self.is_def(m) && m.name_span.start > stmt.span.start && super::app::calls_super(&m.body);
+                self.block.body.methods.iter().filter(over).any(|m| m.name == *name)
+            };
             for name in args.iter().filter_map(symbol) {
-                let reader = reader.then(|| super::library_class::synth_attr_reader(class, name, MethodReceiver::Instance));
+                if reader && gives_way(name) {
+                    taken.push(stmt.span);
+                }
+                let reader = (reader && !gives_way(name)).then(|| super::library_class::synth_attr_reader(class, name, MethodReceiver::Instance));
                 let writer = writer.then(|| super::library_class::synth_attr_writer(class, name, MethodReceiver::Instance));
                 let hidden = |a: &MethodDef| self.block.body.methods.iter().any(|m| m.name == a.name && m.receiver == a.receiver && self.is_def(m));
                 out.extend(reader.into_iter().chain(writer).filter(hidden).map(|accessor| MethodDef { name_span: stmt.span, ..accessor }));
             }
         }
+        self.taken.extend(taken);
         out
     }
 
