@@ -71,3 +71,24 @@ fn a_symbol_held_in_a_variable_finds_the_message_rails_does() {
     run.assert_passes();
     assert!(run.stdout.contains("HELD_SYMBOL_OK"), "{}", run.stdout);
 }
+
+#[test]
+fn a_held_message_is_written_in_the_locales_format() {
+    let run = real_blog()
+        .edit(
+            "db/schema.rb",
+            "  create_table \"articles\"",
+            "  create_table \"bins\", force: :cascade do |t|\n    t.string \"label\"\n  end\n\n  create_table \"articles\"",
+        )
+        .write("app/models/bin.rb", MODEL)
+        .write("config/locales/format.en.yml", "en:\n  errors:\n    format: \"%{attribute}: %{message}\"\n")
+        .run_ruby(
+            r##"
+said = [:blank, "text"].map { |why| Bin.new(label: "n").tap { |bin| bin.why = why; bin.valid? }.errors.full_messages }
+raise said.inspect unless said == [["Label: can't be blank"], ["Label: text"]]
+puts "FORMAT_OK"
+"##,
+        );
+    run.assert_passes();
+    assert!(run.stdout.contains("FORMAT_OK"), "{}", run.stdout);
+}

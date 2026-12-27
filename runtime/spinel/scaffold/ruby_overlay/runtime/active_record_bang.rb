@@ -640,12 +640,20 @@ module ActiveRecord
           msg
         else
           human = @record.class.respond_to?(:human_attribute_name) ? @record.class.human_attribute_name(attr) : ActiveSupport.humanize(attr.tr(".", "_"))
-          "#{human} #{msg}"
+          format = _errors_format
+          format.nil? ? "#{human} #{msg}" : format.gsub("%{attribute}") { human }.gsub("%{message}") { msg.to_s }
         end
         self << full
         detail = ActiveRecord::ErrorDetail.new(attr, kind, msg, full, symbolic, optionless)
         @record.error_details << detail
         detail
+      end
+
+      # `errors.format` of the app's locale, where it has one: ja writes no space between the two.
+      def _errors_format
+        return nil unless defined?(::I18n) && ::I18n.respond_to?(:runtime_lookup) && ::I18n.respond_to?(:locale)
+        locale = ::I18n.respond_to?(:locale_name) ? ::I18n.locale_name(::I18n.locale) : ::I18n.locale.to_s
+        ::I18n.runtime_lookup(locale, "errors.format", nil)
       end
 
       def _detail_type(detail)
@@ -3566,6 +3574,7 @@ module ActiveRecord
     end
 
     def execute(sql, *binds)
+      Db.complete_before_write(sql.to_s) if defined?(::Db) && ::Db.respond_to?(:complete_before_write) && !sql.to_s.match?(/\A\s*SELECT\b/i)
       Db.empty_query_cache if defined?(::Db) && ::Db.respond_to?(:empty_query_cache)
       dbh = defined?(::Db) && ::Db.respond_to?(:current_dbh) ? ::Db.current_dbh : nil
       raise "No active raw database connection" if dbh.nil?

@@ -20165,7 +20165,9 @@ pub(crate) fn apply_typed_writer_cast_lowering(lcs: &mut [LibraryClass], app: &A
                     rewrite_held_init_setters(&mut m.body, &held, &casts);
                 }
             }
+            // Not an app's method of such a name: `self.score = text.to_i` there casts by hand.
             if !checked.is_empty()
+                && m.name_span.is_synthetic()
                 && (m.name.as_str() == "assign_attribute"
                     || m.name.as_str().starts_with("from_params")
                     || m.name.as_str().starts_with("update_from_")
@@ -20426,7 +20428,8 @@ fn apply_model_filter_attributes(lcs: &mut [LibraryClass], app: &App) {
             }
             let mut collect = |el: &Expr| match &*el.node {
                 ExprNode::Lit { value: Literal::Sym { value } } => {
-                    filters.push(format!(":{}", value.as_str()));
+                    let plain = value.as_str().chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+                    filters.push(if plain { format!(":{}", value.as_str()) } else { format!(":{:?}", value.as_str()) });
                     true
                 }
                 ExprNode::Lit { value: Literal::Str { value } } => {

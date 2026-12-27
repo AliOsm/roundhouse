@@ -19432,7 +19432,19 @@ fn collect_filter_parameter_bindings(
                     bindings.remove(k);
                     events.push((offset, k.clone(), None));
                 }
+                let outer_consts = consts_of(bindings);
                 walk_stmts(&body, source_str, bindings, events);
+                // A constant of the class or module is not the one of that name outside it.
+                for (k, _) in consts_of(bindings) {
+                    let outside = outer_consts.iter().find(|(name, _)| *name == k).map(|(_, value)| value.clone());
+                    if bindings.get(&k) != outside.as_ref() {
+                        match &outside {
+                            Some(value) => bindings.insert(k.clone(), value.clone()),
+                            None => bindings.remove(&k),
+                        };
+                        events.push((end_offset, k, outside));
+                    }
+                }
                 let mut inner_locals: Vec<String> = bindings
                     .keys()
                     .filter(|k| k.starts_with("local:"))
@@ -19461,7 +19473,19 @@ fn collect_filter_parameter_bindings(
                     bindings.remove(k);
                     events.push((offset, k.clone(), None));
                 }
+                let outer_consts = consts_of(bindings);
                 walk_stmts(&body, source_str, bindings, events);
+                // A constant of the class or module is not the one of that name outside it.
+                for (k, _) in consts_of(bindings) {
+                    let outside = outer_consts.iter().find(|(name, _)| *name == k).map(|(_, value)| value.clone());
+                    if bindings.get(&k) != outside.as_ref() {
+                        match &outside {
+                            Some(value) => bindings.insert(k.clone(), value.clone()),
+                            None => bindings.remove(&k),
+                        };
+                        events.push((end_offset, k, outside));
+                    }
+                }
                 let mut inner_locals: Vec<String> = bindings
                     .keys()
                     .filter(|k| k.starts_with("local:"))
@@ -19476,8 +19500,24 @@ fn collect_filter_parameter_bindings(
                     bindings.insert(k.clone(), v.clone());
                     events.push((end_offset, k, Some(v)));
                 }
+            } else if stmt.as_if_node().is_some()
+                || stmt.as_unless_node().is_some()
+                || stmt.as_case_node().is_some()
+                || stmt.as_case_match_node().is_some()
+                || stmt.as_while_node().is_some()
+                || stmt.as_until_node().is_some()
+                || stmt.as_for_node().is_some()
+                || stmt.as_begin_node().is_some()
+            {
+                // A branch or a loop may write any of them, and which one ran is not known here.
+                invalidate_all(offset, bindings, events);
             }
         }
+    }
+    fn consts_of(bindings: &HashMap<String, (Vec<String>, bool)>) -> Vec<(String, (Vec<String>, bool))> {
+        let mut consts: Vec<_> = bindings.iter().filter(|(k, _)| k.starts_with("const:")).map(|(k, v)| (k.clone(), v.clone())).collect();
+        consts.sort_by(|a, b| a.0.cmp(&b.0));
+        consts
     }
     walk_stmts(&program.statements(), source_str, &mut bindings, &mut events);
     events
@@ -23384,6 +23424,29 @@ mod filter_parameters_tests {
             extract_filter_parameters(src),
             vec![FilterParametersLine::Computed { replace: false }, FilterParametersLine::Computed { replace: false }]
         );
+    }
+
+    fn read_after(before: &str, list: &str) -> Vec<FilterParametersLine> {
+        extract_filter_parameters(format!("{before}\nRails.application.config.filter_parameters += {list}\n").as_bytes())
+    }
+
+    fn literal(name: &str) -> Vec<FilterParametersLine> {
+        vec![FilterParametersLine::Literal { replace: false, filters: vec![format!("{name:?}")] }]
+    }
+
+    #[test]
+    fn a_list_a_branch_may_have_changed_is_not_read() {
+        let computed = vec![FilterParametersLine::Computed { replace: false }];
+        assert_eq!(read_after("keys = [:name]", "keys"), literal("name"));
+        assert_eq!(read_after("keys = [:name]\nif ENV[\"MORE\"]\n  keys = [:password]\nend", "keys"), computed);
+        assert_eq!(read_after("keys = [:name]\nbegin\n  keys = [:password]\nend", "keys"), computed);
+        assert_eq!(read_after("KEYS = [:name]\ncase ENV[\"MORE\"]\nwhen \"1\" then KEYS = [:password]\nend", "KEYS"), computed);
+    }
+
+    #[test]
+    fn a_modules_constant_is_not_the_one_outside_it() {
+        assert_eq!(read_after("KEYS = [:password]\nmodule Other\n  KEYS = [:name]\nend", "KEYS"), literal("password"));
+        assert_eq!(read_after("module Other\n  KEYS = [:name]\nend", "KEYS"), vec![FilterParametersLine::Computed { replace: false }]);
     }
 }
 
