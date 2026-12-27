@@ -152,7 +152,7 @@ fn models_building_their_table(lcs: &[LibraryClass], library: &[LibraryClass]) -
                     _ => false,
                 }
         };
-        if !lc.methods.iter().any(overrides) && !lc.unknown_calls.iter().any(names_attributes) {
+        if !lc.methods.iter().any(overrides) && !lc.calls().any(names_attributes) {
             continue;
         }
         if lc.is_module {
@@ -345,7 +345,7 @@ fn models_eligible_for_lazy_json_snapshot(lcs: &[LibraryClass], library: &[Libra
             }
     };
     for lc in all() {
-        if !lc.methods.iter().any(blocks_snapshot) && !lc.unknown_calls.iter().any(names_attributes) {
+        if !lc.methods.iter().any(blocks_snapshot) && !lc.calls().any(names_attributes) {
             continue;
         }
         if lc.is_module {
@@ -788,7 +788,7 @@ fn const_path_to_class_id(e: &Expr) -> Option<ClassId> {
 }
 
 fn collect_prepend_targets(lc: &LibraryClass, out: &mut Vec<Option<ClassId>>) {
-    for call in &lc.unknown_calls {
+    for call in lc.calls() {
         if let ExprNode::Send { recv: None, method, args, .. } = &*call.node
             && method.as_str() == "prepend"
         {
@@ -885,7 +885,7 @@ fn models_eligible_for_direct_hydration(
     let mut eligible = HashSet::default();
     let has_any_init = |c: &LibraryClass| {
         c.methods.iter().any(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == "initialize")
-            || c.unknown_calls.iter().any(|u| unknown_call_mentions(u, "initialize"))
+            || c.calls().any(|u| unknown_call_mentions(u, "initialize"))
     };
     for lc in lcs {
         if lc.is_module || keeps_defaults.contains(&lc.name) {
@@ -896,7 +896,7 @@ fn models_eligible_for_direct_hydration(
         });
         let has_custom_init = lc.methods.iter().any(|m| {
             m.receiver == MethodReceiver::Instance && m.name.as_str() == "initialize" && !m.name_span.is_synthetic()
-        }) || lc.unknown_calls.iter().any(|u| unknown_call_mentions(u, "initialize"));
+        }) || lc.calls().any(|u| unknown_call_mentions(u, "initialize"));
         if !has_synth_init || has_custom_init {
             continue;
         }
@@ -932,7 +932,7 @@ pub(super) fn models_with_custom_instantiate(lcs: &[LibraryClass], library: &[Li
     let has_custom = |c: &LibraryClass| {
         c.methods.iter().any(|m| {
             m.receiver == MethodReceiver::Class && m.name.as_str() == "instantiate" && !m.name_span.is_synthetic()
-        }) || c.unknown_calls.iter().any(|u| unknown_call_mentions(u, "instantiate"))
+        }) || c.calls().any(|u| unknown_call_mentions(u, "instantiate"))
     };
     for lc in lcs {
         let has_synth = lc.methods.iter().any(|m| {
@@ -1001,7 +1001,7 @@ fn models_eligible_for_lazy_dirty(lcs: &[LibraryClass], library: &[LibraryClass]
                 m.name.as_str().starts_with("__default_")
                     && !matches!(&*m.body.node, ExprNode::Lit { .. })
             }
-        }) || c.unknown_calls.iter().any(|u| {
+        }) || c.calls().any(|u| {
             unknown_call_mentions(u, "attributes")
                 || unknown_call_mentions(u, "_attributes_snapshot")
                 || unknown_call_mentions(u, "_typed_store_stored")
@@ -1538,7 +1538,7 @@ fn models_eligible_for_cow_lazy_dirty(
         }
         let mut blocked = false;
         for rel in related {
-            if rel.unknown_calls.iter().any(|u| {
+            if rel.calls().any(|u| {
                 expr_writes_any_ivar(u, &baseline_ivars)
                     || expr_calls_dynamic_ivar_write(u, &baseline_ivars)
                     || unknown_call_mentions(u, "instance_variable_set")

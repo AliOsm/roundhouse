@@ -1211,7 +1211,7 @@ fn report_replayed_class_bodies(app: &App, target: BuildTarget) {
         }
     }
     for lc in &app.library_classes {
-        for expr in lc.unknown_calls.iter().filter(|e| e.decisions & crate::expr::REPLAYED_CLASS_BODY != 0) {
+        for expr in lc.calls().filter(|e| e.decisions & crate::expr::REPLAYED_CLASS_BODY != 0) {
             // A call by its method's name; any other statement
             // (`self.mode ||= :live`) as it is written.
             let written = match &*expr.node {
@@ -1269,7 +1269,7 @@ fn report_body_statements(app: &App, target: BuildTarget) {
                 || (!ruby_library_emit && (class_side_write(call) || crate::ingest::singleton_mixins::mixed_in(call).is_some())))
     };
     for lc in &app.library_classes {
-        for call in lc.unknown_calls.iter().filter(refused) {
+        for call in lc.calls().filter(refused) {
             let written = crate::emit::ruby::emit_expr(call);
             emit::diagnostics::report_unsupported(
                 call.span,
@@ -1959,7 +1959,7 @@ fn app_uses_date(app: &App) -> bool {
     fn class_has_date(lc: &crate::dialect::LibraryClass) -> bool {
         lc.methods.iter().any(method_has_date)
             || lc.constants.iter().any(|(_, e)| expr_has_date(e))
-            || lc.unknown_calls.iter().any(expr_has_date)
+            || lc.calls().any(expr_has_date)
     }
     let mut has_date = app.schema.tables.values().any(|table|
         table.columns.iter().any(|c| c.col_type == crate::schema::ColumnType::Date))
@@ -2273,7 +2273,7 @@ fn app_uses_active_record_encryption(app: &App) -> bool {
     fn class_mentions(lc: &crate::dialect::LibraryClass) -> bool {
         lc.methods.iter().any(method_mentions)
             || lc.constants.iter().any(|(_, e)| mentions_ar_encryption(e))
-            || lc.unknown_calls.iter().any(mentions_ar_encryption)
+            || lc.calls().any(mentions_ar_encryption)
     }
     if app.boot_program.iter().any(mentions_ar_encryption) {
         return true;
@@ -2612,9 +2612,9 @@ fn report_spinel_file_constant_uses(app: &App) {
                 );
             }
         }
-        mixins(owner, &lc.unknown_calls.iter().collect::<Vec<_>>());
+        mixins(owner, &lc.calls().collect::<Vec<_>>());
         // A class-body call the tree replays (`register Object::Legacy`) runs as the class loads too.
-        for expr in lc.constants.iter().map(|(_, value)| value).chain(&lc.unknown_calls) {
+        for expr in lc.constants.iter().map(|(_, value)| value).chain(lc.calls()) {
             object_reads(expr, owner);
         }
     }
@@ -4792,11 +4792,11 @@ fn target_files_inner(
     // `ruby2_keywords(:m) if respond_to?(:ruby2_keywords, true)` skips it, and its keywords are passed as written.
     let without_ruby2_keywords;
     let app = if target == BuildTarget::Spinel
-        && app.library_classes.iter().any(|lc| lc.unknown_calls.iter().any(is_ruby2_keywords_call))
+        && app.library_classes.iter().any(|lc| lc.calls().any(is_ruby2_keywords_call))
     {
         let mut trimmed = app.clone();
         for lc in &mut trimmed.library_classes {
-            lc.unknown_calls.retain(|call| !is_ruby2_keywords_call(call));
+            lc.retain_calls(|call| !is_ruby2_keywords_call(call));
         }
         without_ruby2_keywords = trimmed;
         &without_ruby2_keywords
@@ -13426,7 +13426,7 @@ fn report_unsupported_bundled_constants(app: &App, target: BuildTarget) {
             for (_, value) in &class.constants {
                 visit(value);
             }
-            for call in &class.unknown_calls {
+            for call in class.calls() {
                 visit(call);
             }
         }

@@ -1271,6 +1271,26 @@ module Db
     raise error if error
   end
 
+  DDL_STARTS = %w[CREATE ALTER DROP create alter drop].freeze
+
+  # Not left to SQLite, which prepares a `SELECT *` again by itself: the gem's statement keeps the column names it read first.
+  def self.forget_statements(conn)
+    cache = conn.instance_variable_get(:@rh_stmt_cache)
+    return if cache.nil? || cache.empty?
+    open = open_statements(conn)
+    sizes = conn.instance_variable_get(:@rh_stmt_sizes)
+    recent = conn.instance_variable_get(:@rh_stmt_recent)
+    bytes = conn.instance_variable_get(:@rh_stmt_bytes).to_i
+    cache.delete_if do |_sql, stmt|
+      next false if open.key?(stmt)
+      recent&.delete(stmt)
+      bytes -= sizes&.delete(stmt).to_i
+      stmt.close unless stmt.closed?
+      true
+    end
+    conn.instance_variable_set(:@rh_stmt_bytes, bytes < 0 ? 0 : bytes)
+  end
+
   def self.exec(sql)
     if !@secondary_pools.empty? && (sec = _active_secondary_pool(sql))
       return sec.exec(sql)
@@ -1285,6 +1305,7 @@ module Db
         exec_conn = conn
         rowid = conn.last_insert_row_id
         changed = conn.changes
+        forget_statements(conn) if sql.start_with?(*DDL_STARTS)
       end
     ensure
       spent = t0 ? Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0 : 0.0
@@ -2309,7 +2330,11 @@ module Db
       conn.instance_variable_set(:@rh_stmt_sizes, sizes)
     end
     open = conn.instance_variable_get(:@rh_open) || open_statements(conn)
-    if !stmt_cacheable_sql?(sql)
+    stmt = cache[sql]
+    # Asked only of a statement not held, and never held: run again, it would change the schema unseen.
+    ddl = stmt.nil? && sql.start_with?(*DDL_STARTS)
+    forget_statements(conn) if ddl
+    if ddl || !stmt_cacheable_sql?(sql)
       begin
         stmt = conn.prepare(sql)
       rescue StandardError
@@ -2320,7 +2345,6 @@ module Db
       end
       cached = false
     else
-      stmt   = cache[sql]
       cached = true
       if !stmt.nil? && open.key?(stmt)
         # A nested reader of this shape needs its own cursor and bindings.

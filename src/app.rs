@@ -1720,7 +1720,7 @@ impl App {
         for lc in self.library_classes.iter().filter(|lc| !lc.is_module) {
             included.extend(lc.includes.iter().cloned());
             let mut extends = Vec::new();
-            mixed(&mut lc.unknown_calls.iter(), "extend", &mut extends);
+            mixed(&mut lc.calls(), "extend", &mut extends);
             for m in extends {
                 extenders.entry(m).or_default().insert(lc.name.clone());
             }
@@ -1750,7 +1750,7 @@ impl App {
                     }
                 }
                 let mut extends = Vec::new();
-                mixed(&mut lc.unknown_calls.iter(), "extend", &mut extends);
+                mixed(&mut lc.calls(), "extend", &mut extends);
                 for m in extends {
                     extenders.entry(m.clone()).or_default().insert(lc.name.clone());
                     if seen.insert(m.clone()) {
@@ -2431,7 +2431,7 @@ pub(crate) fn include_ancestors(
 /// Whether a module runs `extend ActiveSupport::Concern` (or
 /// `self.extend`), which the ingest keeps as one of its unmodelled calls.
 pub(crate) fn extends_active_support_concern(lc: &crate::dialect::LibraryClass) -> bool {
-    lc.unknown_calls.iter().any(|call| {
+    lc.calls().any(|call| {
         let crate::expr::ExprNode::Send { recv, method, args, block: None, .. } = &*call.node else { return false };
         if !recv.as_ref().is_none_or(|r| matches!(&*r.node, crate::expr::ExprNode::SelfRef)) {
             return false;

@@ -538,7 +538,7 @@ fn opening_constant_reads(lc: &LibraryClass, sources: &[crate::span::SourceFile]
         .chain(lc.ran.variables().map(|value| value.span))
         // A body-level call the opening keeps as written, such as
         // `extend TagSource`, reads its arguments when the class loads.
-        .chain(lc.unknown_calls.iter().map(|call| call.span));
+        .chain(lc.calls().map(|call| call.span));
     for span in spans {
         if span.is_synthetic() {
             continue;
@@ -591,7 +591,7 @@ fn literal_rack_apps(app: &App, dir: &Path, boot_sources: impl FnOnce() -> Vec<V
             || class.origin.is_some()
             || class.parent.is_some()
             || !class.includes.is_empty()
-            || !class.unknown_calls.is_empty()
+            || class.has_calls()
             || !class.conditional_definitions.is_empty()
         {
             return None;
@@ -4143,7 +4143,7 @@ end
             && lc.methods.is_empty()
             && !lc.ran.has_variables()
             && lc.constants.is_empty()
-            && lc.unknown_calls.is_empty()
+            && !lc.has_calls()
             && lc.origin.is_none();
         !(bodiless && model_names.contains(lc.name.0.as_str()))
     });
@@ -4294,7 +4294,30 @@ end
     // `render json: x, serializer: S` sites call the expansion.
     // Before the serializers, so a copy's `each_serializer:` is a constant the array rewrite reads.
     super::class_arg_specialize::specialize(&mut app);
-    super::active_model_serializer::lower_active_model_serializers(&mut app, &sources)?;
+    let serializer_config = {
+        let mut files = Vec::new();
+        for path in ["config/application.rb", "config/environment.rb"].map(|f| dir.join(f)) {
+            if vfs.exists(&path) {
+                files.push(path);
+            }
+        }
+        for sub in ["config/environments", "config/initializers"].map(|d| dir.join(d)) {
+            if vfs.is_dir(&sub) {
+                files.extend(read_rb_files(vfs, &sub)?);
+            }
+        }
+        let texts: Vec<(String, String)> = files
+            .into_iter()
+            .filter_map(|f| Some((f.strip_prefix(dir).unwrap_or(&f).display().to_string(), vfs.read_to_string(&f).ok()?)))
+            .collect();
+        // The app's own code may set it too: read after the configuration, which runs first.
+        let code = sources.iter().filter_map(|s| {
+            let path = Path::new(&s.path).strip_prefix(dir).ok()?.to_str()?;
+            (path.ends_with(".rb") && (path.starts_with("app/") || path.starts_with("lib/"))).then_some((path, s.text.as_str()))
+        });
+        super::active_model_serializer_config::Config::read(texts.iter().map(|(p, t)| (p.as_str(), t.as_str())).chain(code))
+    };
+    super::active_model_serializer::lower_active_model_serializers(&mut app, &sources, &serializer_config)?;
     super::active_model_serializer_08::lower(&mut app, &sources)?;
     // After it, not before: `Current`'s own `delegate` reads an
     // ATTRIBUTE's ivar, which that pass has the declarations for. What
@@ -5597,7 +5620,7 @@ fn decline_owned_validate_calls(
             .filter(|m| !class_side.values().any(|(methods, _)| methods.iter().any(|cm| cm.name_span == m.name_span)))
             .map(|m| (m.name_span, None)).collect();
         events.extend(class.includes.iter().zip(&class.include_spans).filter(|(id, _)| concern_owns(id)).map(|(_, span)| (*span, None)));
-        events.extend(class.unknown_calls.iter().map(|expr| (expr.span, Some(expr))));
+        events.extend(class.calls().map(|expr| (expr.span, Some(expr))));
         events.sort_by_key(|(span, _)| (span.file.0, span.start));
         for (span, expr) in events {
             let Some(expr) = expr else { owned = true; continue };
@@ -6905,13 +6928,14 @@ fn class_methods_includes(app: &mut App, carriers: &mut Vec<ConcernClassMethodSp
             acc
         });
     for lc in app.library_classes.iter_mut().filter(|c| c.is_module) {
-        let mut kept = Vec::new();
-        for call in std::mem::take(&mut lc.unknown_calls) {
-            let ExprNode::Send { args, .. } = &*call.node else { kept.push(call); continue };
+        let mut dropped = Vec::new();
+        for (index, call) in lc.ran.calls().enumerate() {
+            let ExprNode::Send { args, .. } = &*call.node else { continue };
             if call.decisions & crate::expr::CLASS_METHODS_INCLUDE == 0 {
-                kept.push(call);
                 continue;
             }
+            // Its methods are copied below, or it is reported: the call goes.
+            dropped.push(index);
             // Lexically, innermost first: `M` in `module A::B` is `A::B::M`, then `A::M`, then `M`.
             let resolved: Option<Vec<String>> = args
                 .iter()
@@ -6963,7 +6987,7 @@ fn class_methods_includes(app: &mut App, carriers: &mut Vec<ConcernClassMethodSp
                 }
             }
         }
-        lc.unknown_calls = kept;
+        lc.remove_calls(&dropped);
     }
 }
 
@@ -7378,7 +7402,7 @@ fn splice_concern_class_methods_into_includers(
             }
             let inherited = inherited_for_class(lc.parent.as_ref(), &lc_parent_map, &lc_own_modules);
             let mut order = crate::app::include_ancestors(groups, &inherited, &app.library_classes);
-            // Append any synthetic `lc.includes` entries absent from `unknown_calls`.
+            // Append any synthetic `lc.includes` entries absent from `LibraryClass::calls`.
             let mut extra: Vec<ClassId> = lc
                 .includes
                 .iter()
@@ -7999,7 +8023,7 @@ fn is_prepend(item: &crate::dialect::ControllerBodyItem) -> bool {
 /// Where an opening runs `extend ActiveSupport::Concern`, which the
 /// ingest keeps as one of its unmodelled calls.
 fn extends_active_support_concern(lc: &LibraryClass) -> Option<crate::span::Span> {
-    lc.unknown_calls.iter().map(|call| call.span).zip(&lc.unknown_calls).find_map(|(span, call)| {
+    lc.calls().map(|call| call.span).zip(lc.calls()).find_map(|(span, call)| {
         let crate::expr::ExprNode::Send { recv, method, args, block: None, .. } = &*call.node else { return None };
         // `self.extend` is the same call.
         if !recv.as_ref().is_none_or(|r| matches!(&*r.node, crate::expr::ExprNode::SelfRef)) {
@@ -9493,12 +9517,10 @@ fn splice_concerns_into_controllers(app: &mut App, resolver: &crate::analyze::Co
             if let ControllerBodyItem::Unknown { expr, .. } = &mut item
                 && replaced_forwarders.iter().any(|(at, _)| *at == index)
             {
-                let mut call = vec![expr.clone()];
-                for (_, name) in replaced_forwarders.iter().filter(|(at, _)| *at == index) {
-                    super::delegate::declarations::drop_forwarder(&mut call, name);
+                let mut names = replaced_forwarders.iter().filter(|(at, _)| *at == index);
+                if !names.all(|(_, name)| super::delegate::declarations::drop_forwarder(expr, name)) {
+                    continue;
                 }
-                let Some(kept) = call.pop() else { continue };
-                *expr = kept;
             }
             if let Some(names) = replaced_readers.get(&index) {
                 let names: Vec<Symbol> = names.iter().map(|(name, _)| name.clone()).collect();
@@ -20538,7 +20560,7 @@ fn apply_application_job_queue_adapter(app: &mut App) {
     let mut set: Option<Option<String>> = None;
     for lc in &app.library_classes {
         let name = lc.name.0.as_str();
-        for call in &lc.unknown_calls {
+        for call in lc.calls() {
             let Some(value) = job_queue_adapter(call) else { continue };
             if name == "ApplicationJob" {
                 set = Some(value);
@@ -20549,7 +20571,7 @@ fn apply_application_job_queue_adapter(app: &mut App) {
             } else if let Some(heir) = app.library_classes.iter().find(|other| {
                 other.parent.as_ref().is_some_and(|p| p.0.as_str().trim_start_matches("::") == name)
                     && !app.library_classes.iter().any(|same| {
-                        same.name == other.name && same.unknown_calls.iter().any(|c| job_queue_adapter(c).is_some())
+                        same.name == other.name && same.calls().any(|c| job_queue_adapter(c).is_some())
                     })
             }) {
                 // The class-side lowering honors a literal inline/test

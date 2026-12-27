@@ -3138,10 +3138,13 @@ module ActiveRecord
     # bodies are base.rb's, restated for the transaction.
     def touch
       _raise_readonly_record_error if readonly?
+      pending = changes_to_save["updated_at"]
+      before = pending.nil? ? attributes["updated_at"] : pending[0]
       self.class.transaction do
         fill_timestamps(false)
         _adapter_touch
         _note_touched
+        _note_touch_saved(before) unless @__touch_unnoted
         # Enlisted ahead of after_touch, as destroy is ahead of after_destroy.
         owned = Db._txn_depth > 0
         _save_committed(false) if owned
@@ -3161,6 +3164,8 @@ module ActiveRecord
       self.class.transaction do
         _enlist_direct_write
         fill_timestamps(false)
+        pending = changes_to_save
+        previous = _dirty_baseline
         _adapter_update
         if _dirty_baseline.nil?
           _note_touched
@@ -3170,11 +3175,46 @@ module ActiveRecord
           @__touched_updated_at = nil
           @__unloaded_writes = nil
           @__forced_changes = nil
+          # Not `previously_new_record?`, which a touch leaves as it was.
+          unless @__touch_unnoted
+            @saved_changes = pending
+            @__before_last_save = previous
+          end
         end
         after_touch
         _save_committed(false)
       end
       true
+    end
+
+    # The touch is the last save now: `saved_changes` is its timestamp alone, not what the save before it wrote.
+    def _note_touch_saved(before)
+      return nil unless self.class.schema_columns.include?(:updated_at)
+
+      current = attributes
+      changes = {}
+      now = current["updated_at"]
+      # Written again with the same value, as under a frozen clock: no change.
+      changes["updated_at"] = [before, now] if before != now
+      @saved_changes = changes
+      @__before_last_save = _dirty_baseline
+      nil
+    end
+
+    # The touch a `belongs_to …, touch:` makes: Rails still answers the last save's changes after it. By way of `touch`
+    # itself, which a model may override.
+    def _touch_unnoted
+      @__touch_unnoted = true
+      touch
+    ensure
+      @__touch_unnoted = false
+    end
+
+    def touch_written_for_child
+      @__touch_unnoted = true
+      touch_written
+    ensure
+      @__touch_unnoted = false
     end
 
     # The timestamp a touch wrote is saved, not pending: Rails clears
@@ -3220,7 +3260,7 @@ module ActiveRecord
     # Waiting also keeps the UPDATE out of the middle of the save, which
     # holds SQLite's one write lock. Outside a transaction it is `touch`.
     def touch_later
-      return touch if Db._txn_depth == 0
+      return _touch_unnoted if Db._txn_depth == 0
       records = Db._txn_records
       already = records.any? { |entry| entry.kind == 3 && entry.record.equal?(self) }
       records << ActiveRecord::EnlistedRecord.new(self, 3) unless already
@@ -3249,7 +3289,7 @@ module ActiveRecord
         record = entry.record
         next if touched.any? { |other| other.equal?(record) }
         touched << record
-        record.touch
+        record._touch_unnoted
       end
       nil
     end
@@ -3516,6 +3556,8 @@ module ActiveRecord
 
     def _forget_before_last_save
       @__before_last_save = nil
+      # Rails answers no changes for a save or a touch that was rolled back.
+      @saved_changes = nil
       nil
     end
 
