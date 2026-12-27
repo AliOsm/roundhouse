@@ -274,6 +274,15 @@ fn extract_prefilter(rr: &ResolvedRegex) -> Option<RegexPrefilter> {
             continue;
         }
         if b == b'(' {
+            // Decline prefilter extraction if the pattern uses inline option
+            // modifiers (`(?i)`, `(?-i)`, `(?m:...)`, etc.) which can alter
+            // case sensitivity or whitespace handling outside the group.
+            if i + 2 < n
+                && bytes[i + 1] == b'?'
+                && matches!(bytes[i + 2], b'i' | b'm' | b'x' | b'a' | b'd' | b'u' | b'-')
+            {
+                return None;
+            }
             if !cur.is_empty() {
                 runs.push(std::mem::take(&mut cur));
             }
@@ -317,6 +326,11 @@ fn extract_prefilter(rr: &ResolvedRegex) -> Option<RegexPrefilter> {
             let esc = bytes[i + 1];
             if matches!(esc, b'.' | b'/' | b':' | b'-' | b'_' | b'@' | b'#' | b'!' | b'?' | b'+' | b'*' | b'(' | b')' | b'[' | b']') {
                 (esc as char, i + 2)
+            } else if matches!(esc, b'x' | b'u' | b'c' | b'C' | b'M' | b'p' | b'P' | b'k' | b'g' | b'0'..=b'9') {
+                // Multi-byte escape with operands (e.g. `\x61`, `\u{61}`, `\p{Word}`,
+                // `\k<name>`, octal): decline extraction rather than reading its
+                // operand bytes as literal text.
+                return None;
             } else {
                 if !cur.is_empty() {
                     runs.push(std::mem::take(&mut cur));
@@ -583,7 +597,7 @@ fn rewrite_peepholes(
     }
 
     // 3. Constant-regexp prefiltered scan (including zero-Enumerator `to_enum(:scan, RE).map { Regexp.last_match[0] }`).
-    if try_prefilter_const_regex_scan(e, regex_consts, inside_prefiltered_block) {
+    if !uses_last_match && try_prefilter_const_regex_scan(e, regex_consts, inside_prefiltered_block) {
         return;
     }
 
@@ -1254,6 +1268,7 @@ fn try_lower_db_time_iso8601(
         if let ExprNode::Send { recv: Some(rr), method: rm, args: rargs, block: None, .. } = &*right.node
             && rm.as_str() == "iso8601"
             && rargs.len() <= 1
+            && rargs.first().is_none_or(|a| matches!(&*a.node, ExprNode::Lit { .. }))
             && matches!(&*rr.node, ExprNode::Var { name, .. } if name == sn_var)
             && let Some((model_recv, col, utc)) = match_dt_col_chain(assigned, model_dt_cols, own_dt_cols)
         {
@@ -1288,6 +1303,7 @@ fn try_lower_db_time_iso8601(
             && let ExprNode::Send { recv: Some(i_recv), method: i_m, args: i_args, block: None, .. } = &*r2.node
             && i_m.as_str() == "iso8601"
             && i_args.len() <= 1
+            && i_args.first().is_none_or(|a| matches!(&*a.node, ExprNode::Lit { .. }))
             && matches!(&*i_recv.node, ExprNode::Var { name, .. } if name == s2_var)
             && let Some((model_recv, col, false)) = match_dt_col_chain(assigned, model_dt_cols, own_dt_cols)
         {
@@ -1326,6 +1342,7 @@ fn try_lower_db_time_iso8601(
         && let ExprNode::Send { recv: Some(i_recv), method: i_m, args: i_args, block: None, .. } = &*right.node
         && i_m.as_str() == "iso8601"
         && i_args.len() <= 1
+        && i_args.first().is_none_or(|a| matches!(&*a.node, ExprNode::Lit { .. }))
         && matches!(&*i_recv.node, ExprNode::Var { name, .. } if name == s2_var)
         && let Some((model_recv, col, false)) = match_dt_col_chain(v1, model_dt_cols, own_dt_cols)
     {
@@ -1350,17 +1367,19 @@ fn try_lower_db_time_iso8601(
     }
 }
 
-/// Collect field reader names of any `Data.define(:a, :b, ...)` constants
-/// declared directly on `lc` so pure-method analysis recognizes read-only
-/// accesses on locally constructed Data structs generically.
-fn collect_local_data_fields(lc: &LibraryClass) -> HashSet<String> {
+/// Collect field reader names and constant names of any `Data.define(:a, :b, ...)`
+/// constants declared directly on `lc` so pure-method analysis recognizes read-only
+/// accesses and `.new` construction on locally defined Data structs generically.
+fn collect_local_data_info(lc: &LibraryClass) -> (HashSet<String>, HashSet<String>) {
     let mut fields = HashSet::default();
-    for (_, val) in &lc.constants {
+    let mut consts = HashSet::default();
+    for (cname, val) in &lc.constants {
         let mut cur = unwrap_freeze(val);
         if let ExprNode::Send { recv: Some(r), method, args, .. } = &*cur.node
             && method.as_str() == "define"
             && matches!(&*r.node, ExprNode::Const { path } if path.last().is_some_and(|s| s.as_str() == "Data"))
         {
+            consts.insert(cname.as_str().to_string());
             for arg in args {
                 if let ExprNode::Lit { value: Literal::Sym { value } } = &*arg.node {
                     fields.insert(value.as_str().to_string());
@@ -1369,7 +1388,7 @@ fn collect_local_data_fields(lc: &LibraryClass) -> HashSet<String> {
         }
         let _ = &mut cur;
     }
-    fields
+    (fields, consts)
 }
 
 /// Auto-memoize provably pure class methods on non-AR utility classes that
@@ -1378,7 +1397,7 @@ fn collect_local_data_fields(lc: &LibraryClass) -> HashSet<String> {
 /// the end of every request in `Main.dispatch_core`).
 fn memoize_pure_scan_class_methods(lc: &mut LibraryClass) {
     let class_name = lc.name.0.as_str().to_string();
-    let data_fields = collect_local_data_fields(lc);
+    let (data_fields, data_consts) = collect_local_data_info(lc);
     let mut pure_names: HashSet<String> = HashSet::default();
     let mut changed = true;
     while changed {
@@ -1387,7 +1406,7 @@ fn memoize_pure_scan_class_methods(lc: &mut LibraryClass) {
             if m.receiver != MethodReceiver::Class || pure_names.contains(m.name.as_str()) {
                 continue;
             }
-            if is_memoizable_pure_class_method(m, &class_name, &pure_names, &data_fields) {
+            if is_memoizable_pure_class_method(m, &class_name, &pure_names, &data_fields, &data_consts) {
                 pure_names.insert(m.name.as_str().to_string());
                 changed = true;
             }
@@ -1526,6 +1545,7 @@ fn is_memoizable_pure_class_method(
     class_name: &str,
     pure_names: &HashSet<String>,
     data_fields: &HashSet<String>,
+    data_consts: &HashSet<String>,
 ) -> bool {
     if m.block_param.is_some() || m.has_anonymous_block || m.unsupported_formals.is_some() {
         return false;
@@ -1537,7 +1557,7 @@ fn is_memoizable_pure_class_method(
     if !ok_params {
         return false;
     }
-    expr_is_pure(&m.body, class_name, pure_names, data_fields)
+    expr_is_pure(&m.body, class_name, pure_names, data_fields, data_consts)
 }
 
 fn expr_is_pure(
@@ -1545,6 +1565,7 @@ fn expr_is_pure(
     class_name: &str,
     pure_names: &HashSet<String>,
     data_fields: &HashSet<String>,
+    data_consts: &HashSet<String>,
 ) -> bool {
     match &*e.node {
         ExprNode::Ivar { .. }
@@ -1568,13 +1589,26 @@ fn expr_is_pure(
         }
         ExprNode::Send { recv, method, .. } => {
             let m = method.as_str();
-            let allowed = PURE_METHODS.contains(&m)
+            let pure_ctor = m == "new"
+                && matches!(
+                    recv,
+                    Some(r) if matches!(
+                        &*r.node,
+                        ExprNode::Const { path } if path.last().is_some_and(|s| {
+                            let name = s.as_str();
+                            data_consts.contains(name)
+                                || matches!(name, "Set" | "String" | "Array" | "Hash" | "Regexp")
+                        })
+                    )
+                );
+            let allowed = (m != "new" && PURE_METHODS.contains(&m))
+                || pure_ctor
                 || data_fields.contains(m)
                 || (recv.is_none() && pure_names.contains(m))
                 || matches!(
                     recv,
                     Some(r) if matches!(&*r.node, ExprNode::Const { path } if path.first().is_some_and(|s| s.as_str() == class_name))
-                        && (pure_names.contains(m) || m == "new")
+                        && pure_names.contains(m)
                 );
             if !allowed {
                 return false;
@@ -1584,7 +1618,7 @@ fn expr_is_pure(
     }
     let mut ok = true;
     e.node.for_each_child(&mut |c| {
-        if ok && !expr_is_pure(c, class_name, pure_names, data_fields) {
+        if ok && !expr_is_pure(c, class_name, pure_names, data_fields, data_consts) {
             ok = false;
         }
     });

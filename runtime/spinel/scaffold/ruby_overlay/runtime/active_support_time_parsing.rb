@@ -337,7 +337,7 @@ module ActiveSupport
   def self._rh_split_normalized_uniq(text, sep = ",")
     s = text.is_a?(String) ? text : text.to_s
     return [] if s.empty?
-    return s.split(sep).map { |t| t.strip.downcase }.reject { |t| ActiveSupport.blank?(t) }.uniq unless sep.bytesize == 1 && s.ascii_only?
+    return s.split(sep).map { |t| t.strip.downcase }.reject { |t| ActiveSupport.blank?(t) }.uniq unless sep.bytesize == 1 && sep != " " && s.ascii_only?
     sep_byte = sep.getbyte(0)
     intern = Thread.current.thread_variable_get(:rh_split_tokens)
     if intern.nil?
@@ -374,7 +374,7 @@ module ActiveSupport
           end
         end
         if !hit.nil? && !out.include?(hit)
-          out << hit
+          out << hit.dup
         end
       end
       break if nxt.nil?
@@ -414,6 +414,41 @@ module ActiveSupport
   # Returns `RH_PURE_MEMO_MISS` on miss, unmaterialized sentinel (`true`),
   # missing tag sub-table, or args outside the cheap memo budget — doing
   # zero Array allocations and zero SipHash work on the miss/skip paths.
+  # Deep-copy supported mutable values for pure-memo isolation so callers
+  # mutating returned Strings/Arrays/Hashes cannot corrupt cached entries.
+  # Returns `RH_PURE_MEMO_MISS` if `val` contains an uncopyable mutable object.
+  def self._rh_pure_memo_clone(val)
+    return val if val.nil? || val.equal?(true) || val.equal?(false) ||
+                  val.instance_of?(::Integer) || val.instance_of?(::Float) || val.instance_of?(::Symbol)
+    if val.instance_of?(::String)
+      return val.frozen? ? val : val.dup
+    end
+    if val.instance_of?(::Array)
+      out = ::Array.new(val.length)
+      i = 0
+      n = val.length
+      while i < n
+        c = _rh_pure_memo_clone(val[i])
+        return RH_PURE_MEMO_MISS if c.equal?(RH_PURE_MEMO_MISS)
+        out[i] = c
+        i += 1
+      end
+      return val.frozen? ? out.freeze : out
+    end
+    if val.instance_of?(::Hash)
+      out = {}
+      val.each do |k, v|
+        ck = _rh_pure_memo_clone(k)
+        cv = _rh_pure_memo_clone(v)
+        return RH_PURE_MEMO_MISS if ck.equal?(RH_PURE_MEMO_MISS) || cv.equal?(RH_PURE_MEMO_MISS)
+        out[ck] = cv
+      end
+      return val.frozen? ? out.freeze : out
+    end
+    return val if defined?(::Data) && val.is_a?(::Data) && val.frozen?
+    RH_PURE_MEMO_MISS
+  end
+
   def self._rh_pure_memo_get(memo, tag, args)
     return RH_PURE_MEMO_MISS if memo.equal?(true)
     sub = memo[tag]
@@ -423,18 +458,11 @@ module ActiveSupport
         return RH_PURE_MEMO_MISS
       end
       hit = sub.fetch(args, RH_PURE_MEMO_MISS)
-      return hit.is_a?(::Array) ? hit.dup : hit
+      return RH_PURE_MEMO_MISS if hit.equal?(RH_PURE_MEMO_MISS)
+      return _rh_pure_memo_clone(hit)
     end
     n = args.length
     return RH_PURE_MEMO_MISS if n == 0 || n > RH_PURE_MEMO_MAX_ARGS
-    if n == 1
-      a0 = args[0]
-      unless a0.nil? || (a0.instance_of?(::String) && a0.bytesize <= RH_PURE_MEMO_MAX_TOTAL_BYTES)
-        return RH_PURE_MEMO_MISS
-      end
-      hit = sub.fetch(a0, RH_PURE_MEMO_MISS)
-      return hit.is_a?(::Array) ? hit.dup : hit
-    end
     total = 0
     i = 0
     while i < n
@@ -448,7 +476,8 @@ module ActiveSupport
       i += 1
     end
     hit = sub.fetch(args, RH_PURE_MEMO_MISS)
-    hit.is_a?(::Array) ? hit.dup : hit
+    return RH_PURE_MEMO_MISS if hit.equal?(RH_PURE_MEMO_MISS)
+    _rh_pure_memo_clone(hit)
   end
 
   # Store a pure class-method result in `Fiber[:__rh_pure_memo]`, lazily
@@ -457,28 +486,29 @@ module ActiveSupport
   # reject in nanoseconds, avoiding SipHash + String dup overhead on 0%-hit
   # scans like full-board API exports).
   def self._rh_pure_memo_put(memo, tag, args, val)
-    if !args.instance_of?(::Array) || args.length == 1
-      a0 = args.instance_of?(::Array) ? args[0] : args
-      if a0.instance_of?(::String)
-        sz = a0.bytesize
+    if !args.instance_of?(::Array)
+      if args.instance_of?(::String)
+        sz = args.bytesize
         return val if sz > RH_PURE_MEMO_MAX_TOTAL_BYTES
         return val if val.is_a?(::Array) && val.empty? && sz > RH_PURE_MEMO_EMPTY_MAX_BYTES
-      elsif !a0.nil?
+      elsif !args.nil?
         return val
       end
+      stored = _rh_pure_memo_clone(val)
+      return val if stored.equal?(RH_PURE_MEMO_MISS)
       if memo.equal?(true)
         cur = ::Fiber[:__rh_pure_memo]
         memo = cur.is_a?(::Hash) ? cur : (::Fiber[:__rh_pure_memo] = {})
       end
       sub = (memo[tag] ||= {})
       return val if sub.size >= RH_PURE_MEMO_CAP
-      key = (a0.instance_of?(::String) && !a0.frozen?) ? a0.dup.freeze : a0
-      sub[key] = val.is_a?(::Array) ? val.dup.freeze : val
+      key = (args.instance_of?(::String) && !args.frozen?) ? args.dup.freeze : args
+      sub[key] = stored
       return val
     end
     n = args.length
     return val if n == 0 || n > RH_PURE_MEMO_MAX_ARGS
-    return val if val.is_a?(::Array) && val.empty?
+    return val if n > 1 && val.is_a?(::Array) && val.empty?
     total = 0
     i = 0
     while i < n
@@ -486,11 +516,14 @@ module ActiveSupport
       if a.instance_of?(::String)
         total += a.bytesize
         return val if total > RH_PURE_MEMO_MAX_TOTAL_BYTES
+        return val if n == 1 && val.is_a?(::Array) && val.empty? && total > RH_PURE_MEMO_EMPTY_MAX_BYTES
       elsif !a.nil?
         return val
       end
       i += 1
     end
+    stored = _rh_pure_memo_clone(val)
+    return val if stored.equal?(RH_PURE_MEMO_MISS)
     if memo.equal?(true)
       cur = ::Fiber[:__rh_pure_memo]
       memo = cur.is_a?(::Hash) ? cur : (::Fiber[:__rh_pure_memo] = {})
@@ -504,7 +537,7 @@ module ActiveSupport
       key[i] = (a.instance_of?(::String) && !a.frozen?) ? a.dup.freeze : a
       i += 1
     end
-    sub[key.freeze] = val.is_a?(::Array) ? val.dup.freeze : val
+    sub[key.freeze] = stored
     val
   end
 
@@ -570,7 +603,35 @@ module ActiveSupport
           elsif src.start_with?("\\A(/")
             src.byteslice(4, src.bytesize - 4)
           end
+          # Reject any top-level `|` alternation outside `(?:...)` groups so
+          # `/\A\/foo|bar/` is never bucketed under `f`.
+          has_top_alt = false
           if rest && !rest.empty?
+            depth = 0
+            in_cls = false
+            k = 0
+            rn = rest.bytesize
+            while k < rn
+              ch = rest.getbyte(k)
+              if ch == 92
+                k += 2
+                next
+              elsif in_cls
+                in_cls = false if ch == 93
+              elsif ch == 91
+                in_cls = true
+              elsif ch == 40
+                depth += 1
+              elsif ch == 41
+                depth -= 1 if depth > 0
+              elsif ch == 124 && depth == 0
+                has_top_alt = true
+                break
+              end
+              k += 1
+            end
+          end
+          if rest && !rest.empty? && !has_top_alt
             b = rest.getbyte(0)
             if b < 128 && !"\\.^$[](){}?*+|".include?(b.chr) &&
                !(rest.bytesize >= 2 && (rest.getbyte(1) == 63 || rest.getbyte(1) == 42 || (rest.getbyte(1) == 123 && rest.getbyte(2) == 48)))
@@ -607,14 +668,20 @@ module ActiveSupport
       end
       i += 1
     end
+    has_backref = patterns.any? { |p| /\\[1-9]/.match?(p.source) }
     if all_slash_anchored
       j = 0
       while j < 256
         bucket = by_b1[j]
-        by_b1[j] = (bucket.length == 1 ? bucket[0] : ::Regexp.union(*bucket)) if bucket
+        if bucket
+          return nil if bucket.length > 1 && bucket.any? { |p| /\\[1-9]/.match?(p.source) }
+          by_b1[j] = (bucket.length == 1 ? bucket[0] : ::Regexp.union(*bucket))
+        end
         j += 1
       end
       [:slash_b1, by_b1]
+    elsif has_backref
+      nil
     else
       [:union, ::Regexp.union(*patterns)]
     end
