@@ -3167,8 +3167,9 @@ module ActiveRecord
         if _dirty_baseline.nil?
           _note_touched
         else
-          # `saved_changes` too, as Rails' touch answers them from `after_touch` on.
-          __track_saved_changes(false)
+          # `saved_changes` too, as Rails' touch answers them from `after_touch` on. Not `previously_new_record?`, which
+          # a touch leaves as it was.
+          __track_saved_changes(@id_previously_changed)
         end
         after_touch
         _save_committed(false)
@@ -3184,7 +3185,6 @@ module ActiveRecord
       changes = {}
       changes["updated_at"] = [before, current["updated_at"]]
       @saved_changes = changes
-      @id_previously_changed = false
       nil
     end
 

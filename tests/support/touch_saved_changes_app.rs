@@ -34,7 +34,7 @@ pub const SCRIPT: &str = r#"got = Shop.touched
 want = [
   [["updated_at", "visited_at"], ["updated_at", "visited_at"], true, []],
   [["updated_at"], ["updated_at"], false, []],
-  [true, false, ["updated_at", "visited_at"], false, false, false],
+  [true, false, ["updated_at", "visited_at"], false, false, true],
   ["updated_at"]
 ]
 raise got.inspect unless got == want
