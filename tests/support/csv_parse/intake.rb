@@ -33,6 +33,14 @@ class Intake
     table.flat_map { |row| row.map { |header, field| header.is_a?(Symbol) ? field + 1 : 0 } }.inspect
   end
 
+  # What answers the receiver, and what answers nil or an Enumerator.
+  def self.chained
+    table = CSV.parse(TEXT, headers: true)
+    seen = table.each_with_index { |row, index| row }.headers.length + table.reverse_each { |row| row }.size
+    none = table.find { |row| row["Name"] == "nobody" }
+    [seen, none.nil?, table.each.next["Id"], CSV.new(TEXT, headers: true).read.headers].inspect
+  end
+
   def self.from_file(path)
     seen = []
     CSV.foreach(path, headers: true) { |row| seen << row["Name"].to_s }

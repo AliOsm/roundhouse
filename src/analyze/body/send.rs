@@ -2304,7 +2304,18 @@ impl<'a> BodyTyper<'a> {
         {
             return ty;
         }
+        let csv_rows = matches!(recv_ty, Some(Ty::Class { id, .. }) if matches!(id.0.as_str(), "CSV::Table" | "CSV::Row"));
+        if csv_rows
+            && block_ret.is_some()
+            && matches!(method.as_str(), "each" | "each_pair" | "each_with_index" | "each_slice" | "each_cons" | "reverse_each")
+        {
+            return recv_ty.cloned().unwrap_or(Ty::Untyped);
+        }
         if let Some(view) = self.enumerable_view(recv_ty, method) {
+            // Not by the Array rule below, which reads a list of any class as a relation, whose `find` answers a record or raises.
+            if csv_rows && method.as_str() == "find" && let Ty::Array { elem } = &view {
+                return union_of((**elem).clone(), Ty::Nil);
+            }
             return self.dispatch(Some(&view), method, block_ret, args);
         }
         // `self[:generated_at]` / `read_attribute(:generated_at)` read
@@ -3562,8 +3573,9 @@ impl<'a> BodyTyper<'a> {
                 // and answers nil. `block_ret.is_some()` is presence
                 // (forwarded procs carry `Untyped`); not only a typed
                 // lambda body.
-                if id.0.as_str() == "CSV" && matches!(method.as_str(), "parse" | "read" | "readlines" | "foreach") {
-                    if block_ret.is_some() {
+                // Not an instance's `read`: its options were given to `new`.
+                if id.0.as_str() == "CSV" && !instance_receiver && matches!(method.as_str(), "parse" | "read" | "readlines" | "foreach") {
+                    if block_ret.is_some() && matches!(method.as_str(), "parse" | "foreach") {
                         return Ty::Nil;
                     }
                     return match csv_row(call_args) {
