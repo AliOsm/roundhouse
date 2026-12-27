@@ -2020,6 +2020,10 @@ mod request_format;
 mod flash_types_app;
 #[path = "spinel_toolchain/flash_types.rs"]
 mod flash_types;
+#[path = "support/url_for_hash_app.rs"]
+mod url_for_hash_app;
+#[path = "spinel_toolchain/url_for_hash.rs"]
+mod url_for_hash;
 #[path = "support/super_that_renders_app.rs"]
 mod super_that_renders_app;
 #[path = "spinel_toolchain/super_that_renders.rs"]
