@@ -150,11 +150,13 @@ pub fn apply_assoc_attr_key_lowering(app: &mut App, bind_temps: bool) -> Vec<Dia
             conflicted.insert(c.name.clone());
         }
     }
+    // Not into `conflicted`: a model's own receiverless `update!(creator: user)` is still its belongs_to's.
+    let mut written_elsewhere: crate::det::HashSet<Symbol> = crate::det::HashSet::default();
     for m in &app.models {
         let own_bt = per_model.get(&m.name);
         let mut mark_virtual = |sym: &Symbol| {
             if own_bt.is_none_or(|bt| !bt.contains_key(sym)) {
-                conflicted.insert(sym.clone());
+                written_elsewhere.insert(sym.clone());
             }
         };
         for item in &m.body {
@@ -183,10 +185,10 @@ pub fn apply_assoc_attr_key_lowering(app: &mut App, bind_temps: bool) -> Vec<Dia
             }
         }
     }
-    for n in &conflicted {
+    for n in conflicted.iter().chain(&written_elsewhere) {
         table.remove(n);
     }
-    if table.is_empty() {
+    if table.is_empty() && !per_model.values().flat_map(|names| names.keys()).any(|n| !conflicted.contains(n)) {
         return Vec::new();
     }
     let mut diags = Vec::new();

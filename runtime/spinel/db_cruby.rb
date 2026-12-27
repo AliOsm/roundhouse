@@ -51,6 +51,7 @@ module Db
   @slots = nil
   @default_shard = :default
   @route_pools = {}
+  @replica_pools = {}.compare_by_identity
   @routed = false
   # WHAT PROCESS THIS POOL BELONGS TO, and what it would take to build
   # another one. Both exist for `fork`: see `adopt_after_fork`.
@@ -391,6 +392,7 @@ module Db
       end
       register_secondary_pool(pool, [])
       @route_pools[[shard_sym, role_sym]] = pool
+      @replica_pools[pool] = true if replica
     end
     @routed = true
     nil
@@ -404,6 +406,7 @@ module Db
       pool.disconnect!
     end
     @route_pools.clear
+    @replica_pools.clear
     @routed = false
     nil
   end
@@ -454,7 +457,9 @@ module Db
 
   def self.active_db_pool
     held = Fiber[:rh_active_db_pool]
-    held && held[0].equal?(Thread.current) ? held[1] : nil
+    return held[1] if held && held[0].equal?(Thread.current)
+    # The models' own default, which need not be the primary: `connects_to shards: { left: …, right: … }`.
+    @routed ? @route_pools[[default_shard, :writing]] : nil
   end
 
   def self.active_db_pool=(pool)
@@ -462,7 +467,9 @@ module Db
   end
 
   def self.check_writable!(sql)
-    if scope_prevent(false) && write_sql?(sql) && txn_word(sql).nil?
+    return nil unless @routed
+    # Nor on a replica, whose own configuration refuses it where the scope does not.
+    if (scope_prevent(false) || @replica_pools.key?(active_db_pool)) && write_sql?(sql) && txn_word(sql).nil?
       raise ActiveRecord::ReadOnlyError, "Write query attempted while in readonly mode: #{sql}"
     end
     nil
@@ -501,6 +508,24 @@ module Db
     false
   end
 
+  # Asked for at the first query, as in Rails: a block that runs none may name a shard no pool has.
+  class UndefinedPool < BasicObject
+    def initialize(message)
+      @message = message
+    end
+
+    def nil? = false
+    def equal?(other) = __id__ == other.__id__
+    def closed? = false
+    def owner_class = nil
+    def is_a?(klass) = klass == ::ActiveRecord::ConnectionAdapters::SecondaryDbPool
+    def respond_to?(_name, _private = false) = true
+
+    def method_missing(*)
+      ::Kernel.raise ::ActiveRecord::ConnectionNotDefined, @message
+    end
+  end
+
   def self.connected_to(global, role, shard, prevent)
     raise ArgumentError, "must provide a `shard` and/or `role`." if role.nil? && shard.nil?
     role_sym = role.nil? ? nil : role.to_sym
@@ -515,11 +540,10 @@ module Db
       eff_role = scope_role(false)
       target_pool = @route_pools[[eff_shard, eff_role]]
       if target_pool.nil?
-        Fiber[:db_scopes] = outer
         parts = []
         parts << "'#{eff_shard}' shard" if eff_shard != :default
         parts << "'#{eff_role}' role" if eff_role != :writing
-        raise ActiveRecord::ConnectionNotDefined, "No database connection defined#{parts.empty? ? "" : " for #{parts.join(" and ")}"}."
+        target_pool = UndefinedPool.new("No database connection defined#{parts.empty? ? "" : " for #{parts.join(" and ")}"}.")
       end
       self.active_db_pool = target_pool
     end

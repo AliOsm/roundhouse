@@ -121,7 +121,12 @@ with_resolved_shard = lambda do |env, &blk|
   if Rails.application.respond_to?(:shard_resolver) && (resolver = Rails.application.shard_resolver) &&
      defined?(ActionDispatch::Request) && defined?(ActiveRecord::Base) &&
      ActiveRecord::Base.respond_to?(:connected_to)
-    shard = resolver.call(ActionDispatch::Request.new(env.to_h, {}))
+    query = begin
+      Rack::Utils.parse_nested_query(env["QUERY_STRING"].to_s)
+    rescue ArgumentError, TypeError, RangeError
+      {}
+    end
+    shard = resolver.call(ActionDispatch::Request.new(env.to_h, query))
     return ActiveRecord::Base.connected_to(shard: shard, &blk) if shard
   end
   blk.call

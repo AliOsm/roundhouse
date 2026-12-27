@@ -21185,6 +21185,36 @@ pub(super) fn extract_config_time_zone(source: &[u8]) -> Option<String> {
     None
 }
 
+#[derive(Default)]
+struct ConditionalShardResolver {
+    depth: usize,
+    at: Option<(usize, usize)>,
+}
+
+impl<'pr> ruby_prism::Visit<'pr> for ConditionalShardResolver {
+    fn visit_if_node(&mut self, node: &ruby_prism::IfNode<'pr>) {
+        self.depth += 1;
+        ruby_prism::visit_if_node(self, node);
+        self.depth -= 1;
+    }
+    fn visit_unless_node(&mut self, node: &ruby_prism::UnlessNode<'pr>) {
+        self.depth += 1;
+        ruby_prism::visit_unless_node(self, node);
+        self.depth -= 1;
+    }
+    fn visit_case_node(&mut self, node: &ruby_prism::CaseNode<'pr>) {
+        self.depth += 1;
+        ruby_prism::visit_case_node(self, node);
+        self.depth -= 1;
+    }
+    fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
+        if self.depth > 0 && node.name().as_slice() == b"shard_resolver=" {
+            self.at = Some((node.location().start_offset(), node.location().end_offset()));
+        }
+        ruby_prism::visit_call_node(self, node);
+    }
+}
+
 /// Extract the RHS Ruby expression of `config.active_record.shard_resolver = <expr>`
 /// from `config/application.rb`, when present, preserving preceding straight-line
 /// local bindings in the enclosing scope or recording a `DatabaseRefusal` when a
@@ -21198,6 +21228,19 @@ fn extract_config_shard_resolver(
         return (None, None);
     };
     let parsed = super::prism::parse_silent(&bytes);
+    let mut conditional = ConditionalShardResolver::default();
+    ruby_prism::Visit::visit(&mut conditional, &parsed.node());
+    if let Some((start, end)) = conditional.at {
+        return (
+            None,
+            Some(crate::database::DatabaseRefusal {
+                span: crate::span::Span { file: super::sources::register(&app_rb.display().to_string(), &String::from_utf8_lossy(&bytes)), start: start as u32, end: end as u32 },
+                construct: "shard_resolver".to_string(),
+                detail: "config.active_record.shard_resolver is set under a condition, which the emitted application would not ask".to_string(),
+                warning: false,
+            }),
+        );
+    }
 
     struct FreeLocals {
         reads: Vec<String>,

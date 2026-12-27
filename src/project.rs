@@ -9531,7 +9531,7 @@ fn apply_shard_resolver_and_config_ru(files: &mut [(String, String)], app: &App)
         if let Some((_, config_ru)) = files.iter_mut().find(|(p, _)| p == "config.ru") {
             let prod_needle = "\nrun app\n";
             if config_ru.contains(prod_needle) {
-                let prod_map = url_map_src.replace("Rails.application", "app");
+                let prod_map = url_map_src.replace("::Rails.application", "app").replace("Rails.application", "app");
                 *config_ru = config_ru.replacen(
                     prod_needle,
                     &format!("\nrun ({prod_map})\n"),

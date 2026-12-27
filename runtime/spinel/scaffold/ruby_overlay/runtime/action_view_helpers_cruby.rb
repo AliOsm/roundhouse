@@ -1596,6 +1596,7 @@ module ActionView
 
       def tag!(name, *args, **attrs, &block)
         text = nil
+        name = "#{name}:#{args.shift}" if ::Symbol === args.first
         args.each { |arg| ::Hash === arg ? attrs = arg.merge(attrs) : text = "#{text}#{arg}" unless arg.nil? }
         pad = "  " * @level
         if block
@@ -1612,6 +1613,16 @@ module ActionView
         else
           @buffer << "#{pad}<#{name}#{_attributes(attrs)}>#{::ActionView::ViewHelpers.builder_text(text)}</#{name}>\n"
         end
+      end
+
+      def <<(markup)
+        @buffer << markup.to_s
+        self
+      end
+
+      def text!(text)
+        @buffer << ::ActionView::ViewHelpers.builder_text(text.to_s)
+        self
       end
 
       def method_missing(name, *args, **attrs, &block)

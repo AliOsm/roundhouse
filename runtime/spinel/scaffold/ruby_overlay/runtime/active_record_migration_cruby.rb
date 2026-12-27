@@ -2771,7 +2771,8 @@ module ActiveRecord
           elsif !opts.key?(:primary_key)
             cols << "id integer PRIMARY KEY"
           end
-          if opts.key?(:primary_key)
+          # Not where `id:` has made that column the key already.
+          if opts.key?(:primary_key) && cols.empty?
             pk_cols = _cruby_parse_string_array(opts[:primary_key])
           end
 
@@ -3309,6 +3310,7 @@ module ActiveRecord
       end
 
       def exec_returning(sql)
+        Db.check_writable!(sql) if defined?(Db) && Db.respond_to?(:check_writable!)
         t0 = Db.sql_instrumenting? ? Process.clock_gettime(Process::CLOCK_MONOTONIC) : nil
         dbh = thread_handle
         rows = nil

@@ -3824,10 +3824,16 @@ module ActiveRecord
     # under an alias, or with a condition added, its columns are not the association's record.
     def joins_as_association?(refl, target)
       return false if target.table_name == @model.table_name
-      own = (EAGER_JOINS[[@model, refl.name]] ||= @model.all.joins(refl.name).instance_variable_get(:@joins).map { |j| bare_join(j) })
+      own = _rh_association_joins(refl)
       written = @joins.map { |j| bare_join(j) }
       written.count { |j| j.match?(/\b#{Regexp.escape(target.table_name)}\b/i) } == 1 && own.length == 1 && written.include?(own[0])
     end
+
+    # The target's default scope stands in it, as a condition beside the key.
+    def _rh_association_joins(refl)
+      EAGER_JOINS[[@model, refl.name]] ||= @model.all.joins(refl.name).instance_variable_get(:@joins).map { |j| bare_join(j) }
+    end
+    private :_rh_association_joins
 
     def bare_join(join)
       join.to_s.delete("\"").strip.sub(/\A(?:INNER |LEFT OUTER |LEFT )?JOIN/i, "JOIN")
@@ -3843,7 +3849,7 @@ module ActiveRecord
       return nil if tgt_tbl.empty? || src_tbl.empty? || fk.empty? || pk.empty?
 
       # Not under a scope or another condition: the joined row is then not always the association's record.
-      return nil if refl.respond_to?(:scope) && refl.scope
+      return nil if (refl.respond_to?(:scope) && refl.scope) || _rh_association_joins(refl).any? { |join| join.match?(/\bAND\b/i) }
       matched_aliases = []
       join_re = /(?:INNER|LEFT(?:\s+OUTER)?)\s+JOIN\s+"?#{Regexp.escape(tgt_tbl)}"?(?:\s+(?:AS\s+)?"?([A-Za-z_][A-Za-z0-9_]*)"?)?\s+ON\s+(.+?)(?=\s+(?:INNER|LEFT|RIGHT|FULL|CROSS)?\s*JOIN\b|\z)/im
       @joins.each do |clause|

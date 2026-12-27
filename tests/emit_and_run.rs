@@ -25062,6 +25062,12 @@ mod cruby_parity_edges;
 mod own_cast_kept;
 #[path = "emit_and_run/errors_add_held_symbol.rs"]
 mod errors_add_held_symbol;
+#[path = "support/database_routes.rs"]
+mod database_routes_contract;
+#[path = "emit_and_run/database_routes_cruby.rs"]
+mod database_routes_cruby;
+#[path = "emit_and_run/join_paths.rs"]
+mod join_paths;
 #[path = "emit_and_run/expect_index_keys.rs"]
 mod expect_index_keys;
 #[path = "support/send_data_type_app.rs"]

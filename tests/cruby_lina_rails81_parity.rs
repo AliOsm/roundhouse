@@ -134,8 +134,9 @@ end
         .write("app/views/feeds/index.html.erb", "<p>HTML Feed</p>")
         .write(
             "app/views/feeds/index.atom.builder",
-            r#"atom_feed do |feed|
+            r#"atom_feed("xmlns:dc" => "urn:dc") do |feed|
   feed.title "Blog Feed"
+  feed.dc :creator, "Ada"
   @articles.each do |article|
     feed.entry(article) do |entry|
       entry.title article.title
@@ -156,6 +157,7 @@ class LinaAtomFeedTest < ActionDispatch::IntegrationTest
     assert_response :success
     assert_includes response.body, "<title>Blog Feed</title>"
     assert_includes response.body, "<title>Atom Entry</title>"
+    assert_includes response.body, "  <dc:creator>Ada</dc:creator>\n"
     # Each feed names itself: Rails 8.1.4.1's answers for this request
     assert_includes response.body, "  <id>tag:www.example.com,2005:/feed</id>\n"
     assert_includes response.body, "  <link rel=\"alternate\" type=\"text/html\" href=\"http://www.example.com\"/>\n"
