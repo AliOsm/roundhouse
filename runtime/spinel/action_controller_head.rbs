@@ -3,6 +3,9 @@ module ActionController
     class UnsafeRedirectError < StandardError
     end
 
+    class PathRelativeRedirectError < UnsafeRedirectError
+    end
+
     class OpenRedirectError < UnsafeRedirectError
     end
   end

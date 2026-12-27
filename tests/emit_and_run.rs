@@ -934,6 +934,10 @@ mod route_redirect_location_app;
 mod route_redirect_location;
 #[path = "emit_and_run/routing_redirect_host.rs"]
 mod routing_redirect_host;
+#[path = "support/redirect_locations_app.rs"]
+mod redirect_locations_app;
+#[path = "emit_and_run/redirect_locations.rs"]
+mod redirect_locations;
 #[path = "emit_and_run/time_find_zone.rs"]
 mod time_find_zone;
 #[path = "emit_and_run/time_zone_missing_zonefile.rs"]
@@ -17810,11 +17814,22 @@ fn request_steered_header_values_stay_one_line() {
         .run_ruby(r#"
 require_relative "app/controllers/docs_controller"
 controller = DocsController.new
-controller.params = { "back" => "/next\r\nSet-Cookie: pwned=1" }
+controller.params = { "back" => "/next\r\nSet-Cookie:pwned=1" }
 controller.process_action(:bounce)
 location = controller.location.to_s
 raise "CR/LF reached the Location: #{location.inspect}" if location.include?("\r") || location.include?("\n")
-raise "the rest of the location is kept, as Rails keeps it: #{location.inspect}" unless location == "/nextSet-Cookie: pwned=1"
+raise "the rest of the location is kept, as Rails keeps it: #{location.inspect}" unless location == "/nextSet-Cookie:pwned=1"
+
+# With the space left in it, `URI` does not take the location, and Rails refuses the redirect.
+spaced = DocsController.new
+spaced.params = { "back" => "/next\r\nSet-Cookie: pwned=1" }
+refused = begin
+  spaced.process_action(:bounce)
+  false
+rescue ActionController::Redirecting::OpenRedirectError
+  true
+end
+raise "a location with a space was sent" unless refused
 
 asked = ActiveStorage::DiskKey.decode(ActiveStorage::DiskKey.encode("k", "attachment\r\nSet-Cookie: pwned=1"))
 raise "an unknown disposition was signed as asked: #{asked.inspect}" unless asked == ["k", "inline"]

@@ -11891,6 +11891,7 @@ pub const RUBY_FAMILY_RUNTIME_CONSTANTS: &[&str] = &[
     "ActionController::BadRequest",
     "ActionController::Redirecting::UnsafeRedirectError",
     "ActionController::Redirecting::OpenRedirectError",
+    "ActionController::Redirecting::PathRelativeRedirectError",
     "ActionController::InvalidAuthenticityToken",
     "ActionController::InvalidCrossOriginRequest",
     "ActionController::RoutingError",
