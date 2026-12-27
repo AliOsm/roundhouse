@@ -43,7 +43,7 @@ end
 ";
     let run = real_blog()
         .remove("db/schema.rb")
-        .write("db/migrate/20240101000003_add_slug.rb", migration)
+        .write("db/migrate/20991231000000_add_slug.rb", migration)
         .edit("app/models/article.rb", "validates :title, presence: true", "validates :title, presence: true\n\n  def name_slug = self.slug = title.downcase")
         .write(
             "test/models/slug_test.rb",
