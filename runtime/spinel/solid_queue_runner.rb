@@ -21,7 +21,8 @@ module ActiveJob
   end
 
   def self.pending_count
-    SolidQueue::ReadyExecution.count
+    # Not the ready rows alone: only `drain` moves a scheduled one that has come due.
+    SolidQueue::ReadyExecution.count + SolidQueue::ScheduledExecution.due.count
   end
 
   class Base

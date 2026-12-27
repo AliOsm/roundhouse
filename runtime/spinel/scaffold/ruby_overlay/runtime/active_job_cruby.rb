@@ -22,6 +22,8 @@
 module ActiveJob
   # Seconds the drain waits after a pass that raised before it tries again.
   DRAIN_RETRY_PAUSE = 1.0
+  # Solid Queue's own default for its dispatcher.
+  SOLID_QUEUE_POLL = 1.0
   @drain_pid = nil
   @drain_mutex = Mutex.new
   @wake = nil
@@ -30,6 +32,8 @@ module ActiveJob
 
   def self.drain_in_background!
     register_drain
+    # Not as boot.rb loads the runner: the app's models come after it.
+    SolidQueue::Job.singleton_class.prepend(SolidQueueWake) if defined?(SolidQueueRunner)
     @serving = true
     nil
   end
@@ -50,6 +54,8 @@ module ActiveJob
   # task's job is enqueued only in the process that started it, so it
   # runs once per firing as under Solid Queue's one scheduler.
   def self.start_recurring_tasks
+    # Not left to the first enqueue: solid_queue's rows outlive the process that wrote them.
+    wake_drainer if defined?(SolidQueueRunner)
     @recurring_pid = Process.pid
     Rails.application.start_recurring_tasks
   end
@@ -108,6 +114,24 @@ module ActiveJob
     nil
   end
 
+  def self.wake_drainer
+    return nil unless @serving
+    start_drainer if @drain_pid != Process.pid
+    @wake << true
+    nil
+  end
+
+  # Prepended onto solid_queue's own `Job`, which writes a row where `enqueue_on` would wake the drain.
+  module SolidQueueWake
+    def enqueue(...)
+      super.tap { ActiveJob.wake_drainer }
+    end
+
+    def enqueue_all(...)
+      super.tap { ActiveJob.wake_drainer }
+    end
+  end
+
   # The drain is a thread unless the server says otherwise. Under Falcon
   # (falcon.rb) each worker starts it at boot with a `runner` that makes
   # it a task on the worker's own event loop: a drain THREAD there held
@@ -128,14 +152,18 @@ module ActiveJob
   end
 
   def self.drain_loop(wake)
+    records = defined?(SolidQueueRunner)
     loop do
       # Until something is enqueued, or the soonest scheduled job is due.
       due_in = next_due_in
+      # Not until this process enqueues: a row of solid_queue's comes due, or is written by another process, without a wakeup.
+      due_in = SOLID_QUEUE_POLL if records && (due_in < 0.0 || due_in > SOLID_QUEUE_POLL)
       due_in < 0.0 ? wake.pop : wake.pop(timeout: due_in)
       wake.clear
       begin
         Db.with_connection { promote_due } if next_due_in == 0.0
-        Db.with_connection { drain } while pending_count > 0
+        # Not while any is pending: a paused queue's rows stay ready, and none of them runs.
+        nil while (records || pending_count > 0) && Db.with_connection { pending_count > 0 && drain > 0 }
       rescue StandardError => e
         warn "[job] drain failed: " + e.message
         # Not again at once: a job left due (its release could not get a
