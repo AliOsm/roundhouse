@@ -653,7 +653,7 @@ fn settle_prepends(
     let class = &app.library_classes[at];
     let mut prepended: Vec<ClassId> = Vec::new();
     let mut settled: Vec<Expr> = Vec::new();
-    for call in class.unknown_calls.iter().filter(|call| is_prepend(call)) {
+    for call in class.calls().filter(|call| is_prepend(call)) {
         let mut call = call.clone();
         let span = call.span;
         let ExprNode::Send { args, .. } = &mut *call.node else { continue };
@@ -694,7 +694,7 @@ fn settle_prepends(
         settled.push(call);
     }
     let mut settled = settled.into_iter();
-    app.library_classes[at].unknown_calls.retain_mut(|call| {
+    app.library_classes[at].ran.retain_calls_mut(|call| {
         if !is_prepend(call) {
             return true;
         }

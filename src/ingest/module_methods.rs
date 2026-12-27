@@ -114,7 +114,7 @@ fn passed_over_in_classes(app: &App, modules: &Modules, order: &ModuleOrder) -> 
             let names = chain.iter().filter_map(|m| modules.get(m)).flat_map(|m| m.method_names());
             names.filter(|name| of.iter().any(|c| defines(c, name))).min().cloned()
         };
-        for call in &class.unknown_calls {
+        for call in class.calls() {
             let ExprNode::Send { recv: None, method, args, block: None, .. } = &*call.node else { continue };
             if method.as_str() != "prepend" {
                 continue;
