@@ -2112,6 +2112,7 @@ module ActiveRecord
 
     def merge!(other)
       unload_records
+      drop_conditions_replaced_by!(other)
       # Each clause comes with the columns it is about, so `unscope(where: :discarded_at)`
       # still finds it here. SQL has none: a range is compiled to it, and could be about any.
       columns = other.where_columns
@@ -2132,6 +2133,36 @@ module ActiveRecord
       mark_null! if other.null_relation?
       @none = true if other.explicit_none?
       self
+    end
+
+    # Rails' `WhereClause#merge`: a condition of the other relation takes the place of this one's on the same column.
+    # A clause in SQL, or one an `or` made, names no column and stays; so does one on another table's column of that name.
+    def drop_conditions_replaced_by!(other)
+      return if @wheres.empty? || other.table_sql != @table
+      replaced = []
+      other.where_columns.each_with_index do |names, i|
+        names.each { |name| replaced << name if on_own_column?(other.where_clauses[i], name) }
+      end
+      return if replaced.empty?
+      own_lists
+      i = @wheres.length - 1
+      while i >= 0
+        names = @where_cols[i]
+        # An empty list's clause is `1=0`, which names no column itself.
+        if names.length == 1 && replaced.include?(names[0]) && (@where_null[i] || on_own_column?(@wheres[i], names[0]))
+          @wheres.delete_at(i)
+          @where_cols.delete_at(i)
+          @where_null.delete_at(i)
+        end
+        i -= 1
+      end
+      # An empty list's condition answered no row by itself; the one in its place may.
+      @null = false if @null && !@none && @where_null.none?
+      nil
+    end
+
+    def on_own_column?(clause, name)
+      clause.include?("#{quoted_table}.#{ActiveRecord.adapter.quote_column_name(name)}")
     end
 
     def merge_row_selection!(other)
@@ -2927,6 +2958,8 @@ module ActiveRecord
       unless loaded.nil?
         return loaded.any? { |x| x._primary_key_value == key }
       end
+      # A window over the rows: the key alone does not say whether the record is in it.
+      return load_records.any? { |x| x._primary_key_value == key } unless @limit.nil? && @offset.nil? && @havings.empty?
       exists?(key)
     end
 
@@ -4071,6 +4104,8 @@ module ActiveRecord
       id = conditions[0]
       # Rails' `return false if !conditions` — only nil/false are falsy.
       return false if id.nil? || id == false
+      # `exists?(["title = ?", title])`: a statement and its values, not a list of keys.
+      return where(id[0], *id.drop(1)).exists? if id.is_a?(Array) && id[0].is_a?(String)
       own_lists
       # Popped for the same reason `find` and `find_by` pop: a terminal
       # that answered a question must not narrow the relation it was

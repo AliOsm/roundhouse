@@ -1048,7 +1048,7 @@ module ActiveRecord
       return false if id.nil?
       # Conditions, not a key (Rails' `exists?(name: "x")`): the Relation
       # answers them, through the default scope when the model has one.
-      return all.exists?(id) if id.is_a?(Hash)
+      return all.exists?(id) if id.is_a?(Hash) || id.is_a?(Array)
       if _read_through_relation?
         key = _cast_primary_key(id)
         return false if key.nil?
