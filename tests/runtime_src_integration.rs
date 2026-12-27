@@ -1661,7 +1661,8 @@ fn every_runtime_method_body_concretely_typed() {
     // a Time or a Duration.
     // MEASURED 1571 with a key of several columns (+61, active_record/composite_key.rb; +2, relation.rb): its parts are of each
     // column's class, and a key may be given as a record, a relation or a list of keys.
-    const CEILING: usize = 1571;
+    // MEASURED 1580 with a bulk write's date and time texts and its integer range (+9, active_record/connection.rb): its value is the caller's.
+    const CEILING: usize = 1580;
     assert!(
         total_gradual <= CEILING,
         "{total_gradual} Ty::Untyped sites exceeds ceiling of {CEILING}"

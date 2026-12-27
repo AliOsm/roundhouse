@@ -902,7 +902,8 @@ fn untyped_subexpressions_baseline() {
     // `names` is unseeded here; connection.rbs types it for the RBS-paired gate.
     // Measured 1966 with the relation's key methods (`key_condition`, `where_keys`, `key_list_condition`, +8, relation.rb): a key
     // is the caller's, of the key column's class.
-    const CEILING: usize = 1966;
+    // Measured 1970 with `_in_integer_range` and the texts of a date (active_record/connection.rb), +4: the blog writes neither in bulk.
+    const CEILING: usize = 1970;
     assert!(
         existing_untyped <= CEILING && like_untyped <= LIKE_CEILING,
         "{} untyped sub-expressions on spinel-blog runtime — exceeds ledger: \
