@@ -155,6 +155,12 @@ module ActionDispatch
       end
     end
 
+    # The verb the client sent: what a `_method` parameter put in its place is `request_method`.
+    def method(*args)
+      return super unless args.empty?
+      @env["rack.methodoverride.original_method"] || request_method
+    end
+
     def get? = request_method == "GET"
     def post? = request_method == "POST"
     # Do not route `put?` through `request_method` — that helper upcases,
