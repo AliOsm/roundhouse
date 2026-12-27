@@ -65,7 +65,7 @@ pub(crate) fn coerce_arg_for_param_ty(arg: &Expr, param_ty: &crate::ty::Ty) -> S
     }
     // Not left bare: the coercions below shape a list's elements for the parameter, and leave out the Option around it
     if matches!(&*arg.node, ExprNode::Array { .. } | ExprNode::Hash { .. }) && is_option_ty(param_ty) {
-        let held = coerce_arg_for_param_ty(arg, peel_nil(param_ty));
+        let held = value_container_literal(arg, peel_nil(param_ty), &emit_expr).unwrap_or_else(|| coerce_arg_for_param_ty(arg, peel_nil(param_ty)));
         return if held.starts_with("Some(") { held } else { format!("Some({held})") };
     }
     // Value → primitive narrowing at Send arg position: when arg is
