@@ -161,6 +161,7 @@ pub mod defined_const_fold;
 mod csp_targets;
 mod diverging_args;
 pub mod controller_class_render;
+mod framework_named_actions;
 pub mod dirty_predicate_kwargs;
 pub mod job_test_only;
 pub mod test_cookie_jar;
