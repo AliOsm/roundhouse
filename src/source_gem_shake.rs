@@ -659,14 +659,20 @@ impl<'a> Gems<'a> {
     }
 
     fn collect_mutated_consts(&self) -> HashSet<String> {
-        // A local or an ivar a body assigns the constant to is the same object: a mutation through it counts too
-        // (`list = NAMES; list << :secret`).
+        #[derive(Copy, Clone, Eq, PartialEq, Hash)]
+        enum SharedAlias<'e> {
+            Ivar(&'e str),
+            PrefixedVar(&'e str),
+        }
+
+        // A local, ivar, or class variable (`@@foo`, represented as `Var` with `@@` retained) a body assigns
+        // the constant to is the same object: a mutation through it counts too (`list = NAMES; list << :secret`).
         fn scan<'e>(
             e: &'e Expr,
             local_var_aliases: &mut HashMap<&'e str, Vec<&'e str>>,
-            local_ivar_aliases: &mut HashMap<&'e str, Vec<&'e str>>,
+            local_shared_aliases: &mut HashMap<SharedAlias<'e>, Vec<&'e str>>,
             mutated_vars: &mut Vec<&'e str>,
-            mutated_ivars: &mut Vec<&'e str>,
+            mutated_shared: &mut Vec<SharedAlias<'e>>,
             mutated_consts: &mut HashSet<String>,
         ) {
             if let ExprNode::Assign { target, value } = &*e.node
@@ -674,8 +680,13 @@ impl<'a> Gems<'a> {
                 && let Some(leaf) = path.last()
             {
                 match target {
+                    LValue::Var { name, .. } if name.as_str().starts_with('@') => {
+                        local_shared_aliases.entry(SharedAlias::PrefixedVar(name.as_str())).or_default().push(leaf.as_str());
+                    }
                     LValue::Var { name, .. } => local_var_aliases.entry(name.as_str()).or_default().push(leaf.as_str()),
-                    LValue::Ivar { name } => local_ivar_aliases.entry(name.as_str().trim_start_matches('@')).or_default().push(leaf.as_str()),
+                    LValue::Ivar { name } => {
+                        local_shared_aliases.entry(SharedAlias::Ivar(name.as_str().trim_start_matches('@'))).or_default().push(leaf.as_str());
+                    }
                     _ => {}
                 }
             }
@@ -688,26 +699,30 @@ impl<'a> Gems<'a> {
                             mutated_consts.insert(leaf.as_str().to_string());
                         }
                     }
+                    ExprNode::Var { name, .. } if name.as_str().starts_with('@') => {
+                        mutated_shared.push(SharedAlias::PrefixedVar(name.as_str()));
+                    }
                     ExprNode::Var { name, .. } => mutated_vars.push(name.as_str()),
-                    ExprNode::Ivar { name } => mutated_ivars.push(name.as_str().trim_start_matches('@')),
+                    ExprNode::Ivar { name } => mutated_shared.push(SharedAlias::Ivar(name.as_str().trim_start_matches('@'))),
                     _ => {}
                 }
             }
-            e.node.for_each_child(&mut |child| scan(child, local_var_aliases, local_ivar_aliases, mutated_vars, mutated_ivars, mutated_consts));
+            e.node.for_each_child(&mut |child| scan(child, local_var_aliases, local_shared_aliases, mutated_vars, mutated_shared, mutated_consts));
         }
 
         let mut mutated_consts: HashSet<String> = HashSet::default();
-        // (an ivar alias any gem class sets in a method body or class-body init: a superclass's, a subclass's or
-        // another reopening's method may mutate it, and counting one too many only keeps the constant's value unknown)
-        let mut global_ivar_aliases: HashMap<&'a str, Vec<&'a str>> = HashMap::default();
-        let mut all_mutated_ivars: HashSet<&'a str> = HashSet::default();
+        // (an ivar or class-variable alias any gem class sets in a method body or class-body init: a superclass's,
+        // a subclass's or another reopening's method may mutate it, and counting one too many only keeps the
+        // constant's value unknown)
+        let mut global_shared_aliases: HashMap<SharedAlias<'a>, Vec<&'a str>> = HashMap::default();
+        let mut all_mutated_shared: HashSet<SharedAlias<'a>> = HashSet::default();
 
-        let mut scan_top = |e: &'a Expr, record_global_ivars: bool| {
+        let mut scan_top = |e: &'a Expr, record_global_shared: bool| {
             let mut local_var_aliases: HashMap<&'a str, Vec<&'a str>> = HashMap::default();
-            let mut local_ivar_aliases: HashMap<&'a str, Vec<&'a str>> = HashMap::default();
+            let mut local_shared_aliases: HashMap<SharedAlias<'a>, Vec<&'a str>> = HashMap::default();
             let mut mutated_vars: Vec<&'a str> = Vec::new();
-            let mut mutated_ivars: Vec<&'a str> = Vec::new();
-            scan(e, &mut local_var_aliases, &mut local_ivar_aliases, &mut mutated_vars, &mut mutated_ivars, &mut mutated_consts);
+            let mut mutated_shared: Vec<SharedAlias<'a>> = Vec::new();
+            scan(e, &mut local_var_aliases, &mut local_shared_aliases, &mut mutated_vars, &mut mutated_shared, &mut mutated_consts);
             for v in mutated_vars {
                 if let Some(leaves) = local_var_aliases.get(v) {
                     for leaf in leaves {
@@ -715,17 +730,17 @@ impl<'a> Gems<'a> {
                     }
                 }
             }
-            for iv in mutated_ivars {
-                all_mutated_ivars.insert(iv);
-                if let Some(leaves) = local_ivar_aliases.get(iv) {
+            for alias in mutated_shared {
+                all_mutated_shared.insert(alias);
+                if let Some(leaves) = local_shared_aliases.get(&alias) {
                     for leaf in leaves {
                         mutated_consts.insert((*leaf).to_string());
                     }
                 }
             }
-            if record_global_ivars {
-                for (iv, leaves) in local_ivar_aliases {
-                    global_ivar_aliases.entry(iv).or_default().extend(leaves);
+            if record_global_shared {
+                for (alias, leaves) in local_shared_aliases {
+                    global_shared_aliases.entry(alias).or_default().extend(leaves);
                 }
             }
         };
@@ -744,8 +759,8 @@ impl<'a> Gems<'a> {
                 scan_top(v, false);
             }
         }
-        for iv in all_mutated_ivars {
-            if let Some(leaves) = global_ivar_aliases.get(iv) {
+        for alias in all_mutated_shared {
+            if let Some(leaves) = global_shared_aliases.get(&alias) {
                 for leaf in leaves {
                     mutated_consts.insert((*leaf).to_string());
                 }
@@ -2691,19 +2706,20 @@ mod tests {
                 ("mutgem-1.0/lib/mutgem.rb", "require \"mutgem/registry\"\n"),
                 (
                     "mutgem-1.0/lib/mutgem/registry.rb",
-                    "module Mutgem\n  class Registry\n    DIRECT = [:a]\n    LOCAL_ALIAS = [:b]\n    IVAR_ALIAS = [:c]\n    SCOPED_UNKNOWN = [:d]\n    LEAK_CHECK = [:e]\n    IMMUTABLE = [:f]\n\n    @shared = IVAR_ALIAS\n\n    def mutate_direct\n      DIRECT << :x\n    end\n\n    def mutate_local\n      copy = LOCAL_ALIAS\n      copy.push(:x)\n    end\n\n    def mutate_ivar\n      @shared << :x\n    end\n\n    def run_all(target)\n      IMMUTABLE.each { |m| target.send(m) }\n    end\n  end\n\n  class Other\n    def touch_unrelated\n      @only_in_unknown << :x\n    end\n  end\n\n  class Target\n    def f\n      \"ok\"\n    end\n\n    def unused\n      \"no\"\n    end\n  end\nend\n",
+                    "module Mutgem\n  class Registry\n    DIRECT = [:a]\n    LOCAL_ALIAS = [:b]\n    IVAR_ALIAS = [:c]\n    CVAR_ALIAS = [:g]\n    SCOPED_UNKNOWN = [:d]\n    LEAK_CHECK = [:e]\n    IMMUTABLE = [:f]\n\n    @shared = IVAR_ALIAS\n\n    def mutate_direct\n      DIRECT << :x\n    end\n\n    def mutate_local\n      copy = LOCAL_ALIAS\n      copy.push(:x)\n    end\n\n    def mutate_ivar\n      @shared << :x\n    end\n\n    def alias_cvar\n      @@cvar_shared = CVAR_ALIAS\n    end\n\n    def mutate_cvar\n      @@cvar_shared << :x\n    end\n\n    def run_all(target)\n      IMMUTABLE.each { |m| target.send(m) }\n    end\n  end\n\n  class Other\n    def touch_unrelated\n      @only_in_unknown << :x\n    end\n  end\n\n  class Target\n    def f\n      \"ok\"\n    end\n\n    def unused\n      \"no\"\n    end\n  end\nend\n",
                 ),
             ],
             &[(
                 "app/models/article.rb",
                 "class Article < ApplicationRecord\n",
-                "class Article < ApplicationRecord\n  def run\n    r = Mutgem::Registry.new\n    r.mutate_direct\n    r.mutate_local\n    r.mutate_ivar\n    Mutgem::Other.new.touch_unrelated\n    r.run_all(Mutgem::Target.new)\n  end\n\n",
+                "class Article < ApplicationRecord\n  def run\n    r = Mutgem::Registry.new\n    r.mutate_direct\n    r.mutate_local\n    r.mutate_ivar\n    r.alias_cvar\n    r.mutate_cvar\n    Mutgem::Other.new.touch_unrelated\n    r.run_all(Mutgem::Target.new)\n  end\n\n",
             )],
         );
         let gems = Gems::of(&app).expect("mutgem mounted");
         assert!(gems.const_mutated("DIRECT"), "direct constant mutation must be detected");
         assert!(gems.const_mutated("LOCAL_ALIAS"), "local alias mutation must be detected");
         assert!(gems.const_mutated("IVAR_ALIAS"), "ivar alias mutation across body/method must be detected");
+        assert!(gems.const_mutated("CVAR_ALIAS"), "class-variable alias mutation across methods must be detected");
         assert!(!gems.const_mutated("IMMUTABLE"), "unmutated constant must remain unmutated");
         assert!(!gems.const_mutated("SCOPED_UNKNOWN"), "unrelated constant must remain unmutated");
         let reached = gems.reach(&app);
