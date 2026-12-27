@@ -774,7 +774,7 @@ impl Visibility {
                     continue;
                 }
                 let Some(call) = statement.as_call_node() else { continue };
-                if call.receiver().is_some() || constant_id_str(&call.name()) != "included" {
+                if !super::util::on_self(&call) || constant_id_str(&call.name()) != "included" {
                     continue;
                 }
                 let block_body = call
@@ -1641,11 +1641,11 @@ impl Visibility {
                 }
                 continue;
             };
-            if call.receiver().is_some() {
-                continue;
-            }
             let name = call.name();
             let name = constant_id_str(&name);
+            if call.receiver().is_some() && !(name == "included" && super::util::on_self(&call)) {
+                continue;
+            }
             if !class_side && name == "module_function" && call.arguments().is_none() {
                 module_function = true;
                 continue;

@@ -2832,6 +2832,8 @@ impl<'a> Eval<'a> {
         let e = &without_value_lambdas(e);
         // Not by recursion: a large program's call chains run deeper than a stack bound, and each method is read once.
         let mut work: Vec<(Expr, String, bool, Option<String>, bool)> = vec![(e.clone(), owner.to_string(), side, (owner != "*").then(|| owner.to_string()), true)];
+        // Not left to `visited`: a name thousands of methods define asked it of each of them at each of its calls (#2220).
+        let mut followed: HashSet<(String, Option<&'static str>)> = HashSet::default();
         while let Some((body, owner, side, class, top)) = work.pop() {
             if !self.direct_writes(&body, &owner, side, &mut out) {
                 return None;
@@ -2921,8 +2923,12 @@ impl<'a> Eval<'a> {
                         .collect(),
                     // Every method of the program by that name: which one the call reaches is not known here.
                     None => {
+                        let value = recv.as_ref().and_then(|r| self.core_value_class(r));
+                        if !followed.insert((name.clone(), value)) {
+                            continue;
+                        }
                         // Not the class names alone: a module the core class or `Object` includes answers on the value too.
-                        let core: Option<HashSet<String>> = recv.as_ref().and_then(|r| self.core_value_class(r)).map(|k| {
+                        let core: Option<HashSet<String>> = value.map(|k| {
                             [k, "Object", "Kernel", "BasicObject", "Comparable", "Numeric"].into_iter().flat_map(|c| self.ancestry(c)).collect()
                         });
                         self.methods_named(&name)
