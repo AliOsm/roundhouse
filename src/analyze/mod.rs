@@ -3367,7 +3367,7 @@ impl Analyzer {
             });
             let owner = class_state::Owner { name: model.name.0.as_str(), constants: constants.collect() };
             let statements_ran = crate::class_body::of_model(model);
-            let ran = crate::class_body::ClassBody { file: Some(model.span.file), statements: &statements_ran };
+            let ran = crate::class_body::RunOrder { file: Some(model.span.file), body: &statements_ran };
             let class_side = class_state::class_bindings(&owner, ran, methods.iter().copied(), class_body, statements, superclasses.contains(model.name.0.as_str()), app.pins_unresolved_params);
 
             if !flow_ivars.is_empty() || !class_side.is_empty() {
@@ -5136,7 +5136,7 @@ impl Analyzer {
                     self_ty: Some(Ty::Class { id: lc.name.clone(), args: vec![].into() }),
                     ..class_ctx.clone()
                 };
-                for initializer in &mut lc.class_ivar_initializers {
+                for initializer in lc.ran.variables_mut() {
                     self.body_typer().analyze_expr(initializer, &body_ctx);
                 }
                 for (_, value) in &mut lc.constants {
@@ -5167,10 +5167,10 @@ impl Analyzer {
             // Each side's variables (`class_state`): an instance's, as its
             // methods write them, and the class object's.
             let mut flow_ivars = class_state::instance_writes(&lc.methods, app.pins_unresolved_params);
-            let statements = lc.constants.iter().map(|(_, value)| value).chain(&lc.class_ivar_initializers).chain(&lc.unknown_calls);
+            let statements = lc.constants.iter().map(|(_, value)| value).chain(lc.ran.variables()).chain(&lc.unknown_calls);
             let owner = class_state::Owner { name: lc_name.0.as_str(), constants: lc.constants.iter().map(|(name, _)| name).collect() };
-            let ran = crate::class_body::ClassBody { file: None, statements: &lc.ran };
-            let class_side_flow = class_state::class_bindings(&owner, ran, &lc.methods, &lc.class_ivar_initializers, statements, superclasses.contains(lc_name.0.as_str()), app.pins_unresolved_params);
+            let ran = crate::class_body::RunOrder { file: None, body: &lc.ran };
+            let class_side_flow = class_state::class_bindings(&owner, ran, &lc.methods, lc.ran.variables(), statements, superclasses.contains(lc_name.0.as_str()), app.pins_unresolved_params);
             if mailer_names.contains(&lc_name) {
                 let mut pending: Vec<ClassId> = lc.includes.clone();
                 let mut seen: crate::det::HashSet<ClassId> = crate::det::HashSet::default();
@@ -5928,7 +5928,7 @@ impl Analyzer {
         }
         for lc in app.library_classes.iter().filter(|lc| !app.models.iter().any(|m| m.name == lc.name)) {
             let mut vars: HashMap<Symbol, Ty> = HashMap::default();
-            for init in &lc.class_ivar_initializers {
+            for init in lc.ran.variables() {
                 writes(init, &mut vars);
             }
             // Not `SelfInstance`: an initializer's `new` builds the declaring class, read the same from a subclass.
@@ -9608,7 +9608,7 @@ fn class_ivar_writes(app: &App) -> Option<ClassIvarWrites> {
             let side = if m.receiver == crate::dialect::MethodReceiver::Class { &mut entry.class } else { &mut entry.instance };
             walk(&m.body, side, &mut dynamic);
         }
-        for e in lc.unknown_calls.iter().chain(&lc.class_ivar_initializers).chain(lc.constants.iter().map(|(_, v)| v)) {
+        for e in lc.unknown_calls.iter().chain(lc.ran.variables()).chain(lc.constants.iter().map(|(_, v)| v)) {
             walk(e, &mut entry.class, &mut dynamic);
         }
         entry.any |= dynamic;

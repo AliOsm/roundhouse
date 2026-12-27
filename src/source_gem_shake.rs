@@ -481,7 +481,7 @@ impl<'a> Gems<'a> {
             e.node.for_each_child(&mut |c| consts_in(c, out));
         }
         for c in &app.library_classes {
-            for e in c.methods.iter().map(|m| &m.body).chain(c.unknown_calls.iter()).chain(c.constants.iter().map(|(_, v)| v)).chain(c.class_ivar_initializers.iter()) {
+            for e in c.methods.iter().map(|m| &m.body).chain(c.unknown_calls.iter()).chain(c.constants.iter().map(|(_, v)| v)).chain(c.ran.variables()) {
                 consts_in(e, &mut written_consts);
             }
         }
@@ -585,7 +585,7 @@ impl<'a> Gems<'a> {
                 out.extend(found.into_iter().map(|v| (owner, m.receiver == MethodReceiver::Class, v)));
             }
             let mut found = Vec::new();
-            for init in &entry.class_ivar_initializers {
+            for init in entry.ran.variables() {
                 walk(init, name, &mut found);
             }
             out.extend(found.into_iter().map(|v| (owner, true, v)));
@@ -634,7 +634,7 @@ impl<'a> Gems<'a> {
             for m in &c.methods {
                 aliases(&m.body, leaf, &mut ivars);
             }
-            for e in &c.class_ivar_initializers {
+            for e in c.ran.variables() {
                 aliases(e, leaf, &mut ivars);
             }
         }
@@ -647,7 +647,7 @@ impl<'a> Gems<'a> {
             };
             c.methods.iter().any(|m| scoped(&m.body))
                 || c.unknown_calls.iter().any(|e| scoped(e))
-                || c.class_ivar_initializers.iter().any(|e| scoped(e))
+                || c.ran.variables().any(|e| scoped(e))
                 || c.constants.iter().any(|(_, v)| scoped(v))
         })
     }
@@ -874,7 +874,7 @@ impl<'a> Gems<'a> {
             let spans = c.methods.iter().map(|m| m.body.span)
                 .chain(c.constants.iter().map(|(_, v)| v.span))
                 .chain(c.unknown_calls.iter().map(|e| e.span))
-                .chain(c.class_ivar_initializers.iter().map(|e| e.span));
+                .chain(c.ran.variables().map(|e| e.span));
             for span in spans.filter(|s| !s.is_synthetic()) {
                 walked.entry(span.file).or_default().push((span.start, span.end));
             }
@@ -987,7 +987,7 @@ impl<'a> Gems<'a> {
                 scan(call, &mut s);
             }
             // `@configuration = Configuration.new` in the body runs as the class loads, as a constant's value does.
-            for init in &entry.class_ivar_initializers {
+            for init in entry.ran.variables() {
                 scan(init, &mut s);
             }
         }
@@ -2096,7 +2096,7 @@ mod tests {
                             }
                             scan(call, &mut s);
                         }
-                        for init in &entry.class_ivar_initializers {
+                        for init in entry.ran.variables() {
                             scan(init, &mut s);
                         }
                         calls.extend(s.calls);

@@ -24119,6 +24119,8 @@ mod model_thread_mattr_accessor;
 mod module_body_registry_block;
 #[path = "emit_and_run/module_body_statements.rs"]
 mod module_body_statements;
+#[path = "emit_and_run/singleton_delegator_target.rs"]
+mod singleton_delegator_target;
 #[path = "emit_and_run/on_load_hook_body.rs"]
 mod on_load_hook_body;
 #[path = "emit_and_run/refinement_scope.rs"]
