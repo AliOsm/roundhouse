@@ -998,7 +998,8 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
     path_gems.extend(source_gems.iter().map(|gem| gem.mount.clone()));
     let source_vfs = PathGemVfs::new(&mount_vfs, dir, &path_gems);
     let mut factory_vfs = super::module_factory::expand(&source_vfs, dir);
-    factory_vfs.files.extend(super::audited::model_files(&source_vfs, dir, lock.as_ref()));
+    let audits = super::audited::model_files(&factory_vfs, dir, lock.as_ref());
+    factory_vfs.files.extend(audits);
     let (alias_vfs, file_alias_uses) = super::file_alias::resolve(&factory_vfs, dir, &app_roots(&factory_vfs, dir, &path_gems));
     let vfs = &alias_vfs;
     let engine_config_libs: Vec<PathBuf> = std::iter::once(dir.join("lib")).chain(path_gems.iter().map(|gem| gem.join("lib"))).collect();
@@ -4428,6 +4429,8 @@ end
         let routed = routed_actions_with_descendants(&app);
         super::controller_aliases::make_actions(&mut app, &routed);
     }
+    // After the splice: the `current_user` it asks may be a concern's.
+    super::audited::answer_user(&mut app, vfs, dir)?;
     // After the splice: each controller's copy of a concern's body names that controller's model.
     super::controller_name_constants::fold(&mut app);
     // After the splice: a concern's filter list, named by its constant, reads as the list.

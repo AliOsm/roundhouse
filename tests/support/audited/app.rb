@@ -13,7 +13,7 @@ class ShopAudit < Audited::Audit
 end
 # file app/models/shop.rb
 class Shop < ApplicationRecord
-  audited redacted: :secret
+  audited redacted: [:secret, :hidden_at]
   has_associated_audits
   has_many :items, dependent: :destroy
   enum :status, { draft: 0, live: 1 }
@@ -59,6 +59,9 @@ class Recorder
     touched = ShopAudit.last.audited_changes
     lines << "touch #{touched.keys} #{touched["visited_at"].first.inspect} #{touched["visited_at"].last.nil?}"
     @seen = ShopAudit.maximum(:id)
+    shop.touch(:hidden_at)
+    lines << "touch of a redacted column #{ShopAudit.last.audited_changes.inspect}"
+    @seen = ShopAudit.maximum(:id)
     shop.touch
     lines << "touch of no audited column"
     shop.update_columns(visited_at: Time.utc(2024, 1, 1))
@@ -76,7 +79,7 @@ class Recorder
     label.destroy!
     lines << "only and on"
     trail(lines)
-    shop.update_columns(visited_at: nil)
+    shop.update_columns(visited_at: nil, hidden_at: nil)
     shop.reload.destroy!
     lines << "destroy"
     trail(lines)

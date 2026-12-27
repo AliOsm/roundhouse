@@ -123,7 +123,6 @@ pub(crate) fn expand<V: crate::vfs::Vfs + ?Sized>(app: &mut App, vfs: &V, dir: &
         }
         model.body.splice(first..first, added);
     }
-    answer_user(app, &settings.user_method);
     sweep(app);
     let class: Vec<Symbol> = settings.class.split("::").map(Symbol::from).collect();
     crate::lower::for_each_emit_body(app, &mut |body| name_class(body, &class));
@@ -155,10 +154,21 @@ fn sweep(app: &mut App) {
 
 /// `__audited_user` on each controller that has the app's `current_user`, for `Audited.current_user` to ask when an audit is
 /// written, as the gem's Sweeper does. Not asked before each action: `current_user` may read a row, or sign someone out.
-fn answer_user(app: &mut App, user_method: &str) {
+pub(super) fn answer_user<V: crate::vfs::Vfs + ?Sized>(app: &mut App, vfs: &V, dir: &Path) -> IngestResult<()> {
+    if !app.gem_lock.as_ref().is_some_and(|lock| lock.has(GEM)) || !app.schema.tables.contains_key(&Symbol::from("audits")) {
+        return Ok(());
+    }
+    let settings = survey::surveying(|| settings(vfs, dir)).unwrap_or_default();
+    let user_method = settings.user_method.as_str();
+    // Devise defines `current_user` on every controller, for a model `User` that declares it.
+    let devise = app.models.iter().any(|m| {
+        let declares = |item: &ModelBodyItem| matches!(item, ModelBodyItem::Unknown { expr, .. } if matches!(&*expr.node, ExprNode::Send { recv: None, method, .. } if method.as_str() == "devise"));
+        m.body.iter().any(declares) && user_method == format!("current_{}", crate::naming::snake_case(m.name.0.as_str().rsplit("::").next().unwrap_or("")))
+    });
     for controller in &mut app.controllers {
+        let root = controller.parent.as_ref().is_some_and(|p| matches!(p.0.as_str().trim_start_matches("::"), "ActionController::Base" | "ActionController::API"));
         let defines = |name: &str| controller.body.iter().any(|item| matches!(item, ControllerBodyItem::Action { action, .. } if action.name.as_str() == name));
-        if !defines(user_method) || defines(USER) {
+        if !(defines(user_method) || (devise && root)) || defines(USER) {
             continue;
         }
         let Some(method) = crate::runtime_src::parse_methods(&format!("def {USER}\n  {user_method}\nend\n")).ok().and_then(|mut m| m.pop()) else { continue };
@@ -184,6 +194,7 @@ fn answer_user(app: &mut App, user_method: &str) {
         let at = controller.body.iter().position(|item| matches!(item, ControllerBodyItem::PrivateMarker { .. })).unwrap_or(controller.body.len());
         controller.body.insert(at, item);
     }
+    Ok(())
 }
 
 /// `Audited.audit_class`, which the initializer has named, and the gem's class, which is then that one.
@@ -331,7 +342,7 @@ fn methods_of(model: &Model, auditing: &Auditing, class: &str, app: &App) -> Res
         format!("%w[{}].include?(name)", auditing.only.join(" "))
     };
     let column = |name: &str| app.schema.tables.get(&model.table.0).is_some_and(|t| t.columns.iter().any(|c| c.name.as_str() == name));
-    let (mut one, mut pair) = (String::new(), String::new());
+    let (mut one, mut pair, mut redact) = (String::new(), String::new(), String::new());
     // The stored value, not its label, as the gem writes it.
     for (name, labels) in &model.enums {
         let stored = labels
@@ -359,7 +370,7 @@ fn methods_of(model: &Model, auditing: &Auditing, class: &str, app: &App) -> Res
     let redaction = &auditing.redaction;
     for name in auditing.redacted.iter().filter(|name| column(name)) {
         one.push_str(&format!("      value = {redaction} if name == \"{name}\"\n"));
-        pair.push_str(&format!("      pair = [{redaction}, {redaction}] if name == \"{name}\"\n"));
+        redact.push_str(&format!("      pair = [{redaction}, {redaction}] if name == \"{name}\"\n"));
     }
     let callback = |event: &str| match event {
         "create" => "  after_create :audit_create\n",
@@ -428,11 +439,13 @@ fn methods_of(model: &Model, auditing: &Auditing, class: &str, app: &App) -> Res
 
   private
 
-  def __audited_changes(changes)
+  # `last`: what the last audit already has is left out, before a value is redacted, as the gem does for a touch.
+  def __audited_changes(changes, last)
     kept = {{}}
     changes.each do |name, pair|
       next unless {kept}
-{pair}      kept[name] = pair
+{pair}      next if !last.nil? && [pair.to_json, pair[1].to_json].include?(last[name].to_json)
+{redact}      kept[name] = pair
     end
     kept
   end
@@ -442,15 +455,12 @@ fn methods_of(model: &Model, auditing: &Auditing, class: &str, app: &App) -> Res
   end
 
   def audit_update
-    changed = __audited_changes(changes_to_save)
+    changed = __audited_changes(changes_to_save, nil)
     write_audit("update", changed) unless changed.empty? && {comment_alone}
   end
 
-  # Not what the last audit already has: a touch follows the save whose changes these are.
   def audit_touch
-    changed = __audited_changes(previous_changes)
-    last = audits.last&.audited_changes
-    changed = changed.reject {{ |name, pair| last[name].to_json == pair.to_json || last[name].to_json == pair[1].to_json }} if last
+    changed = __audited_changes(previous_changes, audits.last&.audited_changes)
     write_audit("update", changed) unless changed.empty?
   end
 
@@ -522,7 +532,7 @@ fn settings<V: crate::vfs::Vfs + ?Sized>(vfs: &V, dir: &Path) -> IngestResult<Se
         }
         let file = path.display().to_string();
         let parsed = ruby_prism::parse(&bytes);
-        let mut found = Writes { holders: vec!["Audited".to_string()], writes: Vec::new() };
+        let mut found = Writes { holders: vec!["Audited".to_string()], writes: Vec::new(), entered: false };
         ruby_prism::Visit::visit(&mut found, &parsed.node());
         for (name, value) in found.writes {
             let given = super::expr::ingest_expr(&value, &file).ok();
@@ -553,10 +563,13 @@ struct Writes<'pr> {
     /// `Audited`, and what its block calls it.
     holders: Vec<String>,
     writes: Vec<(String, ruby_prism::Node<'pr>)>,
+    /// The block about to be read is `Audited.config`'s.
+    entered: bool,
 }
 
 impl<'pr> ruby_prism::Visit<'pr> for Writes<'pr> {
     fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
+        let held = self.holders.len();
         let name = super::util::constant_id_str(&node.name()).to_string();
         let receiver = node.receiver().map(|r| String::from_utf8_lossy(r.location().as_slice()).trim_start_matches("::").to_string());
         if receiver.is_some_and(|r| self.holders.contains(&r)) {
@@ -570,9 +583,30 @@ impl<'pr> ruby_prism::Visit<'pr> for Writes<'pr> {
                 && let Some(param) = params.requireds().iter().next().and_then(|p| p.as_required_parameter_node())
             {
                 self.holders.push(super::util::constant_id_str(&param.name()).to_string());
+                self.entered = true;
             }
         }
         ruby_prism::visit_call_node(self, node);
+        // The block's name for it is the block's alone.
+        self.holders.truncate(held);
+    }
+
+    /// Another block's parameter of the same name is not it.
+    fn visit_block_node(&mut self, node: &ruby_prism::BlockNode<'pr>) {
+        let own = self.holders.len() > 1 && self.entered;
+        let kept = self.holders.clone();
+        if !own {
+            let names: Vec<String> = node
+                .parameters()
+                .and_then(|p| p.as_block_parameters_node())
+                .and_then(|p| p.parameters())
+                .map(|p| p.requireds().iter().filter_map(|p| Some(super::util::constant_id_str(&p.as_required_parameter_node()?.name()).to_string())).collect())
+                .unwrap_or_default();
+            self.holders.retain(|holder| !names.contains(holder));
+        }
+        self.entered = false;
+        ruby_prism::visit_block_node(self, node);
+        self.holders = kept;
     }
 }
 

@@ -63,15 +63,20 @@ fn a_method_not_carried_is_an_error() {
     assert!(clean.is_empty(), "{clean:?}");
 }
 
-/// The controller's `current_user`, private as Rails has it, the address and the request's id, as the gem's Sweeper stores them.
+/// The controller's `current_user`, a concern's private method, the address and the request's id, as the gem's Sweeper stores them.
 #[test]
 fn an_audit_names_the_request_s_user() {
     let run = app()
         .write("config/routes.rb", "Rails.application.routes.draw do\n  post \"/shops\", to: \"shops#create\"\n  post \"/plain\", to: \"plain#create\"\nend\n")
         .write(
             "app/controllers/application_controller.rb",
-            "class ApplicationController < ActionController::Base\n  skip_forgery_protection\n\n  private\n\n  def current_user\n    RunCount.add\n    @current_user ||= User.find_by(name: params[:user])\n  end\nend\n",
+            "class ApplicationController < ActionController::Base\n  skip_forgery_protection\n\n  include Signed\nend\n",
         )
+        .write(
+            "app/controllers/concerns/signed.rb",
+            "module Signed\n  extend ActiveSupport::Concern\n\n  private\n\n  def current_user\n    RunCount.add\n    @current_user ||= User.find_by(name: params[:user])\n  end\nend\n",
+        )
+        .write("config/initializers/other.rb", "Rails.application.config.after_initialize do |config|\n  config.log_level = :debug if config.respond_to?(:log_level=)\nend\n")
         .write("app/models/run_count.rb", "class RunCount\n  @runs = 0\n  def self.runs = @runs\n  def self.add = @runs += 1\nend\n")
         .write("app/controllers/shops_controller.rb", "class ShopsController < ApplicationController\n  def create\n    Shop.create!(name: \"web\") if params[:save]\n    head :created\n  end\nend\n")
         .write("app/controllers/plain_controller.rb", "class PlainController < ActionController::Base\n  skip_forgery_protection\n\n  def create\n    Shop.create!(name: \"plain\")\n    head :created\n  end\nend\n")

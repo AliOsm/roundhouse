@@ -469,8 +469,9 @@ pub const GEM_CATALOG: &[GemClass] = &[
             ("audited_user", GemTy::Untyped),
             ("audited_user=", GemTy::Untyped),
             ("current_user", GemTy::Untyped),
-            ("request_uuid", GemTy::Str),
-            ("remote_address", GemTy::Str),
+            // Nil outside a request.
+            ("request_uuid", GemTy::Untyped),
+            ("remote_address", GemTy::Untyped),
             ("auditing?", GemTy::Bool),
             ("time", GemTy::Untyped),
             ("switch", GemTy::Bool),
