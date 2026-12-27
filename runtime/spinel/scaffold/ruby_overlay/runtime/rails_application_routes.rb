@@ -310,20 +310,43 @@ module Rails
 
       RoutePathSpec = Struct.new(:spec) do
         def names
-          spec.to_s.scan(/[:*](\w+)/).flatten
+          _scan_segments[0]
         end
 
         def required_names
-          stripped = spec.to_s.dup
+          all, optional = _scan_segments
+          all - optional
+        end
+
+        private
+
+        def _scan_segments
+          s = spec.to_s
+          all = []
           optional = []
-          while stripped.include?("(")
-            changed = stripped.gsub!(/\([^()]*\)/) do |group|
-              group.scan(/[:*](\w+)/) { |m| optional << m[0] }
-              ""
+          depth = 0
+          i = 0
+          len = s.length
+          while i < len
+            ch = s[i]
+            if ch == "\\"
+              i += 2
+            elsif ch == "("
+              depth += 1
+              i += 1
+            elsif ch == ")"
+              depth -= 1 if depth > 0
+              i += 1
+            elsif (ch == ":" || ch == "*") && (m = s.match(/\G\w+/, i + 1))
+              name = m[0]
+              all << name
+              optional << name if depth > 0
+              i = m.end(0)
+            else
+              i += 1
             end
-            break unless changed
           end
-          stripped.scan(/[:*](\w+)/).flatten - optional
+          [all, optional]
         end
       end
       RouteDescriptor = Struct.new(:verb, :path, :defaults, :name, :internal)

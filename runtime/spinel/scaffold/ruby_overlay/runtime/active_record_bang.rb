@@ -2261,7 +2261,15 @@ module ActiveRecord
       def target=(value)
         @owner.instance_variable_set(@cache_ivar, value)
         @owner.instance_variable_set(@loaded_ivar, true)
-        @owner.instance_variable_set(@held_ivar, nil) if @held_ivar && @owner.instance_variable_defined?(@held_ivar)
+        if @held_ivar && @owner.instance_variable_defined?(@held_ivar)
+          held = @owner.instance_variable_get(@held_ivar)
+          if held.is_a?(Array) && value.is_a?(Array)
+            kept = held.select { |h| value.any? { |v| v.equal?(h) } }
+            @owner.instance_variable_set(@held_ivar, kept.empty? ? nil : kept)
+          else
+            @owner.instance_variable_set(@held_ivar, nil)
+          end
+        end
       end
 
       def reader
