@@ -28,6 +28,9 @@ mod emit_and_run;
 #[path = "support/app_helpers_app.rs"]
 #[allow(dead_code)]
 mod app_helpers_app;
+#[path = "support/active_storage_tables_app.rs"]
+#[allow(dead_code)]
+mod active_storage_tables_app;
 #[path = "support/safe_navigation_app.rs"]
 #[allow(dead_code)]
 mod safe_navigation_app;
@@ -1163,6 +1166,17 @@ fn real_blog_safe_navigation_runs() {
     assert!(output.status.success() && stdout.contains("2 passed"), "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
 }
 
+/// #1707: the Active Storage tables alone bring no model a target cannot build (`active_storage_tables_app`).
+#[test]
+#[ignore]
+fn real_blog_active_storage_tables_run() {
+    let (emitted, errors) = active_storage_tables_app::app().emit(roundhouse::project::BuildTarget::Rust);
+    assert!(errors.is_empty(), "{errors:?}");
+    let output = Command::new("cargo").args(["test", "active_storage"]).current_dir(&*emitted).output().expect("run cargo test");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success() && stdout.contains("2 passed"), "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+}
+
 /// #530: a session read kept in a local is asked for nil, converted and called as the String or nil it is.
 #[test]
 #[ignore]
@@ -1219,7 +1233,10 @@ end
     let rbs = format!("module Probe\n  def self.seen: {signature}\n  def self.shout: {signature}\n  def self.shown: {signature}\n  def self.converted: {signature}\n  def self.loud: {signature}\n  def self.again: {signature}\nend\n");
     let methods = roundhouse::runtime_src::parse_methods_with_rbs(source, &rbs).expect("parse");
     let module = roundhouse::emit::rust::emit_runtime_module(&methods).expect("emit");
-    let (emitted, errors) = emit_and_run::real_blog().emit(roundhouse::project::BuildTarget::Rust);
+    // Its build is the test of an attribute written as a literal nil, too (#1719).
+    let (emitted, errors) = emit_and_run::real_blog()
+        .edit("app/controllers/articles_controller.rb", "    @article = Article.new\n", "    @article = Article.new(title: nil, body: \"x\")\n")
+        .emit(roundhouse::project::BuildTarget::Rust);
     assert!(errors.is_empty(), "{errors:?}");
     let test = r##"
 #[test]
