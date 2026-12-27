@@ -1055,3 +1055,55 @@ module ActionDispatch
     end
   end
 end
+
+if defined?(Rails::FrameworkConfig)
+  module Rails
+    class FrameworkConfig
+      def method_missing(name, *args, &block)
+        str = name.to_s
+        @__rh_engine_configs ||= {}
+        if str.end_with?("=") && args.length == 1 && !block
+          @__rh_engine_configs[str.chop] = args[0]
+        elsif args.empty? && !block && !str.end_with?("?", "!")
+          @__rh_engine_configs[str] ||= ActiveSupport::OrderedOptions.new
+        else
+          super
+        end
+      end
+
+      def respond_to_missing?(name, include_private = false)
+        str = name.to_s
+        !str.end_with?("?", "!") || super
+      end
+    end
+  end
+end
+
+module Rails
+  class Autoloader
+    def ignore(*); nil; end
+    def collapse(*); nil; end
+    def eager_load; nil; end
+    def on_load(*, &); nil; end
+  end unless const_defined?(:Autoloader, false)
+
+  class Autoloaders
+    def zeitwerk_enabled?
+      false
+    end
+
+    def main
+      @main ||= Rails::Autoloader.new
+    end
+
+    def once
+      @once ||= Rails::Autoloader.new
+    end
+  end unless const_defined?(:Autoloaders, false)
+
+  unless respond_to?(:autoloaders)
+    def self.autoloaders
+      @__rh_autoloaders ||= Rails::Autoloaders.new
+    end
+  end
+end

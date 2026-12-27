@@ -1648,3 +1648,53 @@ module ActiveSupport
 end
 
 TestBase.include(ActiveSupport::Testing::ErrorReporterAssertions) if defined?(TestBase)
+
+module Minitest
+  class AbstractReporter
+    def start; end
+    def prerecord(*); end
+    def record(*); end
+    def report; end
+    def passed?; true; end
+  end unless const_defined?(:AbstractReporter, false)
+end
+
+if defined?(TestBase) && !TestBase.method_defined?(:name)
+  class TestBase
+    attr_writer :name
+
+    def name
+      @name || @__rh_current_test_name || self.class.name
+    end
+  end
+end
+
+# Load FactoryBot definitions when the emitted tree carries `test/factories` or `spec/factories`
+# and the `factory_bot` gem is available. Guard ActiveSupport requires while loading `factory_bot`
+# so it binds to Roundhouse's CRuby runtime instead of pulling real `activesupport` on top of it.
+_rh_factory_paths = [
+  File.expand_path("factories", __dir__),
+  File.expand_path("../spec/factories", __dir__),
+].select { |dir| File.directory?(dir) }
+unless _rh_factory_paths.empty?
+  begin
+    _rh_orig_req = Kernel.instance_method(:require)
+    Kernel.define_method(:require) do |path|
+      str = path.to_s
+      return false if str == "active_support" || str.start_with?("active_support/")
+      _rh_orig_req.bind_call(self, path)
+    end
+    Kernel.send(:private, :require)
+    begin
+      require "factory_bot"
+    ensure
+      Kernel.define_method(:require, _rh_orig_req)
+      Kernel.send(:private, :require)
+    end
+    FactoryBot.definition_file_paths = _rh_factory_paths
+    FactoryBot.find_definitions
+    TestBase.include(FactoryBot::Syntax::Methods) if defined?(TestBase) && !TestBase.ancestors.include?(FactoryBot::Syntax::Methods)
+  rescue LoadError
+    nil
+  end
+end

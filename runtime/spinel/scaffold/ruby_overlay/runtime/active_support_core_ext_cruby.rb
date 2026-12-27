@@ -304,3 +304,159 @@ end
 class Pathname
   def blank? = to_s.empty?
 end
+
+class Module
+  unless method_defined?(:thread_mattr_reader)
+    def thread_mattr_reader(*syms, instance_reader: true, instance_accessor: true, default: nil)
+      expose_instance = instance_reader && instance_accessor
+      owner = self
+      syms.each do |sym|
+        key = :"__rh_thread_mattr_#{owner.object_id}_#{sym}"
+        define_singleton_method(sym) do
+          Thread.current.key?(key) ? Thread.current[key] : default
+        end
+        define_method(sym) { owner.public_send(sym) } if expose_instance
+      end
+    end
+  end
+
+  unless method_defined?(:thread_mattr_writer)
+    def thread_mattr_writer(*syms, instance_writer: true, instance_accessor: true)
+      expose_instance = instance_writer && instance_accessor
+      owner = self
+      syms.each do |sym|
+        key = :"__rh_thread_mattr_#{owner.object_id}_#{sym}"
+        define_singleton_method(:"#{sym}=") { |v| Thread.current[key] = v }
+        define_method(:"#{sym}=") { |v| owner.public_send(:"#{sym}=", v) } if expose_instance
+      end
+    end
+  end
+
+  unless method_defined?(:thread_mattr_accessor)
+    def thread_mattr_accessor(*syms, instance_reader: true, instance_writer: true, instance_accessor: true, default: nil)
+      thread_mattr_reader(*syms, instance_reader: instance_reader, instance_accessor: instance_accessor, default: default)
+      thread_mattr_writer(*syms, instance_writer: instance_writer, instance_accessor: instance_accessor)
+    end
+  end
+
+  alias_method :thread_cattr_reader, :thread_mattr_reader unless method_defined?(:thread_cattr_reader)
+  alias_method :thread_cattr_writer, :thread_mattr_writer unless method_defined?(:thread_cattr_writer)
+  alias_method :thread_cattr_accessor, :thread_mattr_accessor unless method_defined?(:thread_cattr_accessor)
+
+  unless method_defined?(:mattr_reader)
+    def mattr_reader(*syms, instance_reader: true, instance_accessor: true, default: nil)
+      expose_instance = instance_reader && instance_accessor
+      owner = self
+      syms.each do |sym|
+        cvar = :"@@#{sym}"
+        class_variable_set(cvar, default) unless class_variable_defined?(cvar)
+        define_singleton_method(sym) { class_variable_get(cvar) }
+        define_method(sym) { owner.public_send(sym) } if expose_instance
+      end
+    end
+  end
+
+  unless method_defined?(:mattr_writer)
+    def mattr_writer(*syms, instance_writer: true, instance_accessor: true)
+      expose_instance = instance_writer && instance_accessor
+      owner = self
+      syms.each do |sym|
+        cvar = :"@@#{sym}"
+        define_singleton_method(:"#{sym}=") { |v| class_variable_set(cvar, v) }
+        define_method(:"#{sym}=") { |v| owner.public_send(:"#{sym}=", v) } if expose_instance
+      end
+    end
+  end
+
+  unless method_defined?(:mattr_accessor)
+    def mattr_accessor(*syms, instance_reader: true, instance_writer: true, instance_accessor: true, default: nil)
+      mattr_reader(*syms, instance_reader: instance_reader, instance_accessor: instance_accessor, default: default)
+      mattr_writer(*syms, instance_writer: instance_writer, instance_accessor: instance_accessor)
+    end
+  end
+
+  alias_method :cattr_reader, :mattr_reader unless method_defined?(:cattr_reader)
+  alias_method :cattr_writer, :mattr_writer unless method_defined?(:cattr_writer)
+  alias_method :cattr_accessor, :mattr_accessor unless method_defined?(:cattr_accessor)
+
+  unless method_defined?(:class_attribute)
+    def class_attribute(*attrs, instance_reader: true, instance_writer: true, instance_accessor: true, instance_predicate: true, default: nil)
+      attrs.each do |attr|
+        ivar = :"@#{attr}"
+        define_singleton_method(attr) { default }
+        define_singleton_method(:"#{attr}=") { |val| define_singleton_method(attr) { val } }
+        define_singleton_method(:"#{attr}?") { !public_send(attr).nil? && public_send(attr) != false }
+        if instance_reader && instance_accessor
+          define_method(attr) { instance_variable_defined?(ivar) ? instance_variable_get(ivar) : self.class.public_send(attr) }
+          define_method(:"#{attr}?") { !public_send(attr).nil? && public_send(attr) != false } if instance_predicate
+        end
+        if instance_writer && instance_accessor
+          define_method(:"#{attr}=") { |val| instance_variable_set(ivar, val) }
+        end
+      end
+    end
+  end
+end
+
+module ActiveSupport
+  unless respond_to?(:on_load)
+    @__rh_load_hooks = Hash.new { |h, k| h[k] = [] }
+    @__rh_loaded_hooks = {}
+
+    def self.on_load(name, options = {}, &block)
+      return unless block
+
+      key = name.to_sym
+      loaded = (@__rh_loaded_hooks ||= {})[key]
+      if loaded
+        loaded.each { |base| _rh_run_load_hook(block, base, options) }
+      else
+        ((@__rh_load_hooks ||= Hash.new { |h, k| h[k] = [] })[key]) << [block, options]
+      end
+    end
+
+    def self.run_load_hooks(name, base = Object)
+      key = name.to_sym
+      ((@__rh_loaded_hooks ||= {})[key] ||= []) << base
+      hooks = (@__rh_load_hooks ||= {})[key]
+      hooks&.each { |block, options| _rh_run_load_hook(block, base, options) }
+    end
+
+    def self._rh_run_load_hook(block, base, options)
+      if options[:yield]
+        block.call(base)
+      else
+        base.instance_eval(&block)
+      end
+    end
+  end
+
+  module CoreExt
+    module ERBUtil
+      include ::ERB::Util if defined?(::ERB::Util)
+
+      def self.included(base)
+        base.include(::ERB::Util) if defined?(::ERB::Util)
+      end
+    end unless const_defined?(:ERBUtil, false)
+  end
+end
+
+if defined?(ActiveSupport::Duration)
+  class Numeric
+    def seconds; ActiveSupport::Duration.seconds(self); end unless method_defined?(:seconds)
+    alias_method :second, :seconds unless method_defined?(:second)
+    def minutes; ActiveSupport::Duration.minutes(self); end unless method_defined?(:minutes)
+    alias_method :minute, :minutes unless method_defined?(:minute)
+    def hours; ActiveSupport::Duration.hours(self); end unless method_defined?(:hours)
+    alias_method :hour, :hours unless method_defined?(:hour)
+    def days; ActiveSupport::Duration.days(self); end unless method_defined?(:days)
+    alias_method :day, :days unless method_defined?(:day)
+    def weeks; ActiveSupport::Duration.weeks(self); end unless method_defined?(:weeks)
+    alias_method :week, :weeks unless method_defined?(:week)
+    def months; ActiveSupport::Duration.months(self); end unless method_defined?(:months)
+    alias_method :month, :months unless method_defined?(:month)
+    def years; ActiveSupport::Duration.years(self); end unless method_defined?(:years)
+    alias_method :year, :years unless method_defined?(:year)
+  end
+end

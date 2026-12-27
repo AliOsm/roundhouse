@@ -913,3 +913,11 @@ if defined?(ActionText::Attachment)
     end
   end
 end
+
+if defined?(ActiveStorage::Blob) && !ActiveStorage::Blob.respond_to?(:combine_signed_id_purposes)
+  class ActiveStorage::Blob
+    def self.combine_signed_id_purposes(purpose)
+      ["active_storage/blob", purpose.to_s].reject(&:empty?).join("/")
+    end
+  end
+end
