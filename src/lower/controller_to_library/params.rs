@@ -2735,7 +2735,7 @@ fn build_params_class(spec: &ParamsSpec) -> LibraryClass {
             methods.push(synth_as_json(spec));
         }
         // Not only where a controller merges them: a method they are handed to may (`attributes.merge(position: 3)`).
-        if (spec.wants_merge || spec.preserve_nil_index) && !spec.fields.iter().any(|f| f.as_str() == "merge") {
+        if (spec.wants_merge || spec.ruby_values) && !spec.fields.iter().any(|f| f.as_str() == "merge") {
             methods.push(super::params_values::merge_method(spec));
         }
         if spec.wants_to_attrs {

@@ -16,18 +16,24 @@ fn attributes_after(helper: &str) -> Option<usize> {
 
 pub(crate) fn apply(app: &mut App) {
     let own: std::collections::BTreeSet<Symbol> = app.helper_method_index.keys().cloned().collect();
-    super::for_each_emit_body(app, &mut |body| rewrite(body, &own));
+    let on_view = super::html_safe::calls_on_view(app, &|name| attributes_after(name).is_some());
+    super::for_each_emit_body(app, &mut |body| rewrite(body, &own, &on_view));
 }
 
-fn rewrite(e: &mut Expr, own: &std::collections::BTreeSet<Symbol>) {
-    e.node.for_each_child_mut(&mut |c| rewrite(c, own));
+fn rewrite(e: &mut Expr, own: &std::collections::BTreeSet<Symbol>, on_view: &crate::det::HashSet<crate::span::Span>) {
+    e.node.for_each_child_mut(&mut |c| rewrite(c, own, on_view));
+    let view = on_view.contains(&e.span);
     if e.decisions & crate::expr::APP_HELPER_CALL != 0 {
         return;
     }
-    let ExprNode::Send { recv: None, method, args, block, .. } = &mut *e.node else { return };
+    let ExprNode::Send { recv, method, args, block, .. } = &mut *e.node else { return };
+    // Not any receiver: `h.link_to` is Action View's where `h` is a view.
+    if recv.is_some() && !view {
+        return;
+    }
     let Some(ahead) = attributes_after(method.as_str()) else { return };
     let ahead = if block.is_some() { ahead - 1 } else { ahead };
-    if own.contains(method) {
+    if recv.is_none() && own.contains(method) {
         return;
     }
     if method.as_str() == "content_tag"
@@ -137,7 +143,7 @@ mod tests {
             opts.ty = Some(Ty::Hash { key: Ty::Str.into(), value: Ty::Str.into() });
             let args = vec![lit(Literal::Sym { value: Symbol::from("p") }), lit(Literal::Str { value: "x".into() }), opts];
             let mut e = Expr::new(Default::default(), ExprNode::Send { recv: None, method: Symbol::from("content_tag"), args, block: None, parenthesized: true });
-            rewrite(&mut e, &Default::default());
+            rewrite(&mut e, &Default::default(), &Default::default());
             let ExprNode::Send { args, .. } = *e.node else { unreachable!() };
             matches!(&*args[2].node, ExprNode::Send { method, .. } if method.as_str() == "to_h")
         };
