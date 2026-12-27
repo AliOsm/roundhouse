@@ -499,6 +499,18 @@ mod superclass_respond_to;
 mod route_files_as_drawn_app;
 #[path = "emit_and_run/route_files_as_drawn.rs"]
 mod route_files_as_drawn;
+#[path = "support/argument_packets_spinel.rs"]
+mod argument_packets_spinel;
+#[path = "emit_and_run/unsaved_record.rs"]
+mod unsaved_record;
+#[path = "support/untyped_argument_app.rs"]
+mod untyped_argument_app;
+#[path = "emit_and_run/untyped_argument.rs"]
+mod untyped_argument;
+#[path = "support/untyped_query_option_app.rs"]
+mod untyped_query_option_app;
+#[path = "emit_and_run/untyped_query_option.rs"]
+mod untyped_query_option;
 #[path = "support/forwarded_untyped_param_app.rs"]
 mod forwarded_untyped_param_app;
 #[path = "emit_and_run/forwarded_untyped_param.rs"]
@@ -926,6 +938,10 @@ mod route_redirect_location_app;
 mod route_redirect_location;
 #[path = "emit_and_run/routing_redirect_host.rs"]
 mod routing_redirect_host;
+#[path = "support/redirect_locations_app.rs"]
+mod redirect_locations_app;
+#[path = "emit_and_run/redirect_locations.rs"]
+mod redirect_locations;
 #[path = "emit_and_run/time_find_zone.rs"]
 mod time_find_zone;
 #[path = "emit_and_run/time_zone_missing_zonefile.rs"]
@@ -17799,11 +17815,22 @@ fn request_steered_header_values_stay_one_line() {
         .run_ruby(r#"
 require_relative "app/controllers/docs_controller"
 controller = DocsController.new
-controller.params = { "back" => "/next\r\nSet-Cookie: pwned=1" }
+controller.params = { "back" => "/next\r\nSet-Cookie:pwned=1" }
 controller.process_action(:bounce)
 location = controller.location.to_s
 raise "CR/LF reached the Location: #{location.inspect}" if location.include?("\r") || location.include?("\n")
-raise "the rest of the location is kept, as Rails keeps it: #{location.inspect}" unless location == "/nextSet-Cookie: pwned=1"
+raise "the rest of the location is kept, as Rails keeps it: #{location.inspect}" unless location == "/nextSet-Cookie:pwned=1"
+
+# With the space left in it, `URI` does not take the location, and Rails refuses the redirect.
+spaced = DocsController.new
+spaced.params = { "back" => "/next\r\nSet-Cookie: pwned=1" }
+refused = begin
+  spaced.process_action(:bounce)
+  false
+rescue ActionController::Redirecting::OpenRedirectError
+  true
+end
+raise "a location with a space was sent" unless refused
 
 asked = ActiveStorage::DiskKey.decode(ActiveStorage::DiskKey.encode("k", "attachment\r\nSet-Cookie: pwned=1"))
 raise "an unknown disposition was signed as asked: #{asked.inspect}" unless asked == ["k", "inline"]
@@ -25377,6 +25404,10 @@ mod insert_all_partial_index;
 mod concurrent_mutable_struct_app;
 #[path = "emit_and_run/concurrent_mutable_struct.rs"]
 mod concurrent_mutable_struct;
+#[path = "support/framework_named_actions_app.rs"]
+mod framework_named_actions_app;
+#[path = "emit_and_run/framework_named_actions.rs"]
+mod framework_named_actions;
 #[path = "support/gem_binding_app.rs"]
 mod gem_binding_app;
 #[path = "emit_and_run/gem_binding.rs"]
@@ -25404,3 +25435,6 @@ mod token_for_include;
 mod engine_initializer_position;
 #[path = "emit_and_run/read_local_names.rs"]
 mod read_local_names;
+
+#[path = "emit_and_run/argument_packets.rs"]
+mod argument_packets;

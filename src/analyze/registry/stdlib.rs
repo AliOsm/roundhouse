@@ -1413,6 +1413,7 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         ("ActionController::BadRequest", None),
         ("ActionController::Redirecting::UnsafeRedirectError", None),
         ("ActionController::Redirecting::OpenRedirectError", None),
+        ("ActionController::Redirecting::PathRelativeRedirectError", None),
         ("ActionController::InvalidAuthenticityToken", None),
         ("ActionController::InvalidCrossOriginRequest", None),
         ("ActionController::RoutingError", Some(("failures", Ty::Array { elem: std::sync::Arc::new(Ty::Str) }))),
