@@ -89,6 +89,8 @@ fn is_rebound_var(name: &str) -> bool {
 }
 
 pub(super) fn mark_rebound_var(name: &str) {
+    // Not an Option any more: `raise … if err.nil?` leaves the exception itself in `err`
+    RESCUED_VARS.with(|v| if let Some(opt) = v.borrow_mut().get_mut(name) { *opt = false });
     let ctx = current_emit_ctx().expect("mark_rebound_var called outside with_emit_ctx");
     ctx.rebound_vars.borrow_mut().insert(name.to_string());
 }
@@ -329,7 +331,9 @@ where
         &mut *ctx.back_propagated_hash_locals.borrow_mut(),
         crate::det::HashSet::default(),
     );
+    let prev_rescued = RESCUED_VARS.with(|v| std::mem::take(&mut *v.borrow_mut()));
     let r = f();
+    RESCUED_VARS.with(|v| *v.borrow_mut() = prev_rescued);
     *ctx.mut_vars.borrow_mut() = prev_mut;
     *ctx.declared_vars.borrow_mut() = prev_declared;
     *ctx.back_propagated_hash_locals.borrow_mut() = prev_back_prop;
@@ -1450,6 +1454,16 @@ fn emit_expr_inner(e: &Expr) -> String {
         {
             emit_ensure_only(body, en)
         }
+        ExprNode::BeginRescue { body, rescues, else_branch: None, ensure: None, .. } if rescues.is_empty() => {
+            let tail = in_return_tail();
+            let body_s = with_declared_vars_scope(|| match () {
+                _ if tail => emit_expr_tail(body),
+                // Not under the method's own `-> ()`, which would end the block's value in a `;`.
+                _ if !contains_jump(body) => with_current_return_ty(None, || emit_expr(body)),
+                _ => emit_expr(body),
+            });
+            format!("{{\n{}\n}}", indent(&body_s, 1))
+        }
         // Not with an ensure or an else: the ensure runs after the rescue's own body, which the closure has already left
         ExprNode::BeginRescue { body, rescues, else_branch: None, ensure: None, .. }
             if !rescues.is_empty()
@@ -1582,6 +1596,26 @@ fn rescued_cause(name: &str, opt: bool) -> String {
 fn rescued_expr(e: &Expr) -> Option<String> {
     match &*e.node {
         ExprNode::Assign { target: LValue::Var { name, .. }, value } => {
+            let name_s = util::escape_rust_keyword(name.as_str());
+            // Not a plain assignment: the `err = nil` before the `begin` declared an Option
+            if let Some((rv, opt)) = rescued_var(value) {
+                if !is_declared_var(name.as_str()) || rv == name.as_str() {
+                    return None;
+                }
+                RESCUED_VARS.with(|v| v.borrow_mut().insert(name.as_str().to_string(), true));
+                return Some(if opt { format!("{name_s} = {rv}.clone()") } else { format!("{name_s} = Some({rv}.clone())") });
+            }
+            if let ExprNode::BeginRescue { body, rescues, else_branch: None, ensure: None, .. } = &*value.node {
+                let ExprNode::Seq { exprs } = &*body.node else { return None };
+                if !rescues.is_empty() || is_declared_var(name.as_str()) || !rescues_into(exprs, exprs.last()?) {
+                    return None;
+                }
+                let block = emit_expr(value);
+                let kept = rescued_var(exprs.last()?).is_none_or(|(_, opt)| opt);
+                RESCUED_VARS.with(|v| v.borrow_mut().insert(name.as_str().to_string(), kept));
+                declare_var(name.as_str().to_string());
+                return Some(format!("let {name_s} = {block}"));
+            }
             let ExprNode::Send { recv: Some(r), method, args, .. } = &*value.node else { return None };
             let (rv, opt) = rescued_var(r)?;
             if method.as_str() != "cause" || !args.is_empty() {
@@ -1626,8 +1660,29 @@ fn rescued_expr(e: &Expr) -> Option<String> {
     }
 }
 
+fn rescues_into(exprs: &[Expr], read: &Expr) -> bool {
+    let ExprNode::Var { name, .. } = &*read.node else { return false };
+    exprs.iter().any(|e| match &*e.node {
+        ExprNode::BeginRescue { rescues, .. } => rescues.iter().any(|r| keeps_exception_in(r).as_ref() == Some(name)),
+        _ => false,
+    })
+}
+
+fn keeps_exception_in(clause: &crate::expr::RescueClause) -> Option<crate::ident::Symbol> {
+    let last = match &*clause.body.node {
+        ExprNode::Seq { exprs } => exprs.last()?,
+        _ => &clause.body,
+    };
+    let ExprNode::Assign { target: LValue::Var { name, .. }, value } = &*last.node else { return None };
+    let ExprNode::Var { name: read, .. } = &*value.node else { return None };
+    (Some(read) == clause.binding.as_ref()).then(|| name.clone())
+}
+
 fn emit_begin_rescue(body: &Expr, rescues: &[crate::expr::RescueClause]) -> String {
     let tail = in_return_tail();
+    // Not the body's value: a rescue that ends in an assignment has none in Rust to match it
+    let kept: Vec<crate::ident::Symbol> = rescues.iter().filter_map(keeps_exception_in).filter(|n| is_declared_var(n.as_str())).collect();
+    let valued = tail || kept.is_empty();
     let emit_arm = |x: &Expr| with_declared_vars_scope(|| if tail { emit_expr_tail(x) } else { emit_expr(x) });
     let body_s = emit_arm(body);
     let mut arms = Vec::new();
@@ -1654,11 +1709,14 @@ fn emit_begin_rescue(body: &Expr, rescues: &[crate::expr::RescueClause]) -> Stri
         };
         let rbody = emit_arm(&r.body);
         RESCUED_VARS.with(|v| *v.borrow_mut() = saved);
-        arms.push(format!("if {cond} {{\n{bind}{rbody}\n}}"));
+        let end = if valued { "" } else { ";" };
+        arms.push(format!("if {cond} {{\n{bind}{rbody}{end}\n}}"));
     }
+    RESCUED_VARS.with(|v| v.borrow_mut().extend(kept.iter().map(|n| (n.as_str().to_string(), true))));
+    let ok = if valued { "Ok(__v) => __v" } else { "Ok(_) => ()" };
     // Not a Drop guard or a Result: a Ruby raise is a panic here, and catch_unwind is what stops one
     format!(
-        "match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {{ {body_s} }})) {{\nOk(__v) => __v,\nErr(__p) => {{\nlet __e = crate::errors_ext::Rescued::from_panic(&*__p);\n{} else {{ std::panic::resume_unwind(__p) }}\n}}\n}}",
+        "match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {{ {body_s} }})) {{\n{ok},\nErr(__p) => {{\nlet __e = crate::errors_ext::Rescued::from_panic(&*__p);\n{} else {{ std::panic::resume_unwind(__p) }}\n}}\n}}",
         arms.join(" else ")
     )
 }

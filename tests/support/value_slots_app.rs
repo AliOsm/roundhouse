@@ -114,6 +114,32 @@ const METHODS: &str = r##"
     numbers = [Article.counted(true) == 3, Article.counted(false) == 3, 3 != Article.counted(false), Article.counted(false).nil?]
     "#{strings.map { |x| x.to_s }.join(",")}|#{numbers.map { |x| x.to_s }.join(",")}|#{Article.found(true)}|#{Article.found(false)}|"
   end
+
+  def self.strict(n)
+    raise ArgumentError, "bad #{n}" if n < 0
+    n + 1
+  end
+
+  def self.kept_report
+    err = nil
+    begin
+      Article.strict(-1)
+    rescue ArgumentError => e
+      err = e
+    end
+    none = nil
+    begin
+      Article.strict(1)
+    rescue ArgumentError => e
+      none = e
+    end
+    total = 0
+    text = begin
+      total = total + 1
+      "w#{total}"
+    end
+    "#{err.message}|#{err.nil?}|#{none.nil?}|#{text}#{total}"
+  end
 "##;
 
 const SIGNATURES: &str = "class Article < ApplicationRecord
@@ -134,6 +160,8 @@ const SIGNATURES: &str = "class Article < ApplicationRecord
   def self.found: (bool flag) -> String?
   def self.counted: (bool flag) -> Integer?
   def self.option_report: () -> String
+  def self.strict: (Integer n) -> Integer
+  def self.kept_report: () -> String
 end
 ";
 
@@ -159,6 +187,12 @@ class ArticleTest < ActiveSupport::TestCase
 
   test "value slots options" do
     assert_equal "true,false,false,true,true|true,false,true,true|found||", Article.option_report
+  end
+
+  test "value slots kept exceptions" do
+    assert_equal "bad -1|false|true|w11", Article.kept_report
+    err = assert_raises(ArgumentError) { Article.strict(-2) }
+    assert_equal "bad -2", err.message
   end
 end
 "##;
