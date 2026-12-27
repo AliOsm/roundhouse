@@ -69,6 +69,19 @@ fn a_model_merges_into_the_permitted_params_it_is_handed() {
         .assert_passes();
 }
 
+/// What the controller merged stays when the model merges again: Rails' answers are 3 and "mine".
+#[test]
+fn a_second_merge_keeps_what_the_first_wrote() {
+    let model = "\n  def self.search(attributes)\n    more = attributes.merge(extra: 1)\n    [more[\"position\"], attributes.merge(position: \"mine\")[\"position\"], more[\"title\"]].inspect\n  end\n";
+    searching(model, "  def show\n    render plain: Article.search(params.require(:article).permit(:title).merge(position: 3))\n  end\n", "")
+        .write(
+            "test/controllers/searches_controller_test.rb",
+            "require \"test_helper\"\n\nclass SearchesControllerTest < ActionDispatch::IntegrationTest\n  test \"merge\" do\n    get \"/search?article[title]=theirs\"\n    assert_equal '[3, \"mine\", \"theirs\"]', response.body\n  end\nend\n",
+        )
+        .run_test("test/controllers/searches_controller_test.rb")
+        .assert_passes();
+}
+
 /// `Article.search` (and what `model` adds beside it) over the params of `GET /search`, called as `action` writes it.
 fn searching(model: &str, action: &str, expected: &str) -> emit_and_run::Overlay {
     emit_and_run::real_blog()

@@ -2647,7 +2647,12 @@ module ActiveSupport
     # Not a day without its year, which a time takes from now.
     return nil unless text.match?(/\d{4}/)
     begin
-      ActiveSupport.zone_parse(text).strftime("%Y-%m-%d")
+      # Not with its time, which would move the day into the app's zone.
+      date = text.sub(/[ T]+\d\d?:\d\d.*/, "")
+      date = text unless date.match?(/\d{4}/)
+      day = ActiveSupport.zone_parse(date).strftime("%Y-%m-%d")
+      # Not a day the text does not name: "Jan 2026" is read as its first, and "Feb 30 2026" as March 2.
+      date.scan(/\d+/).any? { |n| n.to_i == day[-2, 2].to_i } ? day : nil
     rescue ArgumentError => e
       # Not nil for a form this tree cannot read: Rails may read a date there.
       raise if e.message.start_with?("unsupported time format")

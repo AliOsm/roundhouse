@@ -4192,7 +4192,24 @@ end
     let bodiless = |m: &crate::dialect::Model| m.body.is_empty() && m.primary_key.is_none() && m.class_attr_defaults.is_empty();
     let written: HashSet<(crate::ident::ClassId, Option<crate::ident::ClassId>)> =
         app.models.iter().filter(|m| !bodiless(m)).map(|m| (m.name.clone(), m.parent.clone())).collect();
+    // Not lost with the opening: `self.table_name =` leaves the body as it is read, and the last one run is the model's.
+    let named_table = |m: &crate::dialect::Model| {
+        super::sources::path_of(m.parent_span.file)
+            .and_then(|path| super::sources::with_text(&path, |text| text.contains("self.table_name")))
+            .unwrap_or(false)
+    };
+    let tables: Vec<_> = app
+        .models
+        .iter()
+        .filter(|m| bodiless(m) && written.contains(&(m.name.clone(), m.parent.clone())) && named_table(m))
+        .map(|m| (m.name.clone(), m.table.clone(), m.attributes.clone()))
+        .collect();
     app.models.retain(|m| !(bodiless(m) && written.contains(&(m.name.clone(), m.parent.clone()))));
+    for (name, table, attributes) in tables {
+        for m in app.models.iter_mut().filter(|m| m.name == name) {
+            (m.table, m.attributes) = (table.clone(), attributes.clone());
+        }
+    }
     // The same reopen for a controller: `cache_controller/fetching.rb`
     // opens `class CacheController` only to hold `CacheController::
     // Fetching`. Nested classes are not body items, so that opening has no

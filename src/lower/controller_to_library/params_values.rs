@@ -61,7 +61,18 @@ pub(super) fn fetch_method(spec: &ParamsSpec) -> MethodDef {
 /// [`MERGE_METHOD`] for the record form of the params class.
 pub(super) fn merge_method(spec: &ParamsSpec) -> MethodDef {
     let owner = spec.class_id.0.as_str();
-    let source = format!("class {owner}{MERGE_METHOD}end\n");
+    // Not in `to_h`, which holds Strings: what a controller's own merge wrote.
+    let written: String = spec
+        .fields
+        .iter()
+        .filter(|field| super::params::merged_only_ty(spec, field).is_some())
+        .map(|field| {
+            let (slot, given) = (super::params::slot_name(field), super::params::provided_field(field));
+            format!("    values[{:?}] = @{} if @{}\n", field.as_str(), slot.as_str(), given.as_str())
+        })
+        .collect();
+    let body = MERGE_METHOD.replacen("    other.to_h", &format!("{written}    other.to_h"), 1);
+    let source = format!("class {owner}{body}end\n");
     let signatures = format!("class {owner}\n  def merge: (untyped) -> Hash[String, untyped]\nend\n");
     let mut method = crate::runtime_src::parse_library_with_rbs(source.as_bytes(), &signatures, "<params_merge>")
         .expect("params merge template")

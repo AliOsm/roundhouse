@@ -281,7 +281,7 @@ fn schema_answers(condition: &Node<'_>, schema: &Schema) -> Option<bool> {
         ("table_exists?", [_]) => Some(table.is_some()),
         // Not with a type or options: Rails compares those too.
         ("column_exists?", [_, column]) => {
-            let column = table_name_value(column)?;
+            let column = name_value(column)?;
             Some(table.is_some_and(|t| t.columns.iter().any(|c| c.name.as_str() == column)))
         }
         _ => None,

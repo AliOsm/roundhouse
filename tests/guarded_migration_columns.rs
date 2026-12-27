@@ -22,6 +22,8 @@ fn a_column_only_a_guarded_migration_adds_is_a_column() {
     else
       add_column :gadgets, :other, :string
     end
+    return if column_exists?(:gadgets, :'legacy.name')
+    add_column :gadgets, :kept, :string
     return if column_exists?(:gadgets, :name)
     add_column :gadgets, :after, :string
   end
@@ -30,7 +32,7 @@ end
     let mut schema = roundhouse::schema::Schema::default();
     ingest_migration(migration.as_bytes(), "db/migrate/20240101000001_more.rb", &mut schema).expect("fold");
     let columns: Vec<&str> = schema.tables.values().find(|t| t.name.as_str() == "gadgets").expect("table").columns.iter().map(|c| c.name.as_str()).collect();
-    assert_eq!(columns, ["id", "name", "pinned_ids", "late", "other"]);
+    assert_eq!(columns, ["id", "name", "pinned_ids", "late", "other", "kept"]);
 }
 
 #[test]

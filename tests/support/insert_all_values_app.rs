@@ -55,7 +55,7 @@ pub const SERVICE: &str = r##"class BulkValues
 
   def self.texts
     lines = []
-    days = ["2026-1-2", "2026-01-02T23:00:00-09:00", "2026-02-30", "junk"]
+    days = ["2026-1-2", "2026-01-02T23:00:00-09:00", "2026-02-30", "junk", "Feb 30 2026", "2026/02/30", "Jan 2026", "January 5, 2026", "20260230", "20260228", "2026/1/5", "Mon, 05 Jan 2026 23:30:00 -0900", "2026", "Jan 5"]
     lines << line("day text", Entry.insert_all!(days.map { |day| { day: day } }, returning: [:day]))
     times = ["2026-1-2 3:04", "2026-01-02T10:00:00+09:00", "2026-01-02", ""]
     stored = Entry.insert_all!(times.map { |at| { at: at } }, returning: [:at]).rows
@@ -102,7 +102,7 @@ float: ["ratio"] [[1.5], [nil], [1.0]]
 string: ["label"] [["t"], ["f"], ["word"]]
 day: ["day"] [["2026-01-02"], [nil]]
 enum: ["status"] [[1], [0]]
-day text: ["day"] [["2026-01-02"], ["2026-01-02"], [nil], [nil]]
+day text: ["day"] [["2026-01-02"], ["2026-01-02"], [nil], [nil], [nil], [nil], [nil], ["2026-01-05"], [nil], ["2026-02-28"], ["2026-01-05"], ["2026-01-05"], [nil], [nil]]
 time text: ["2026-01-02 03:04:00", "2026-01-02 01:00:00", "2026-01-02 00:00:00", nil]
 update_all: 2026-03-04 2026-03-04 05:06
 default scope: ["tenant_id"] [[7]]

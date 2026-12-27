@@ -144,7 +144,7 @@ fn split_stores(model: &mut Model) {
         let ("store", [_, options]) = (method.as_str(), args.as_mut_slice()) else { continue };
         let ExprNode::Hash { entries, .. } = &mut *options.node else { continue };
         let named = |k: &Expr, name: &str| matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == name);
-        let Some(keys) = entries.iter().find(|(k, _)| named(k, "accessors")).map(|(_, keys)| keys.clone()) else { continue };
+        let Some(keys) = entries.iter().rev().find(|(k, _)| named(k, "accessors")).map(|(_, keys)| keys.clone()) else { continue };
         let affixes: Vec<_> = entries.iter().filter(|(k, _)| named(k, "prefix") || named(k, "suffix")).cloned().collect();
         entries.retain(|(k, _)| !["accessors", "prefix", "suffix"].iter().any(|name| named(k, name)));
         let mut call = expr.clone();

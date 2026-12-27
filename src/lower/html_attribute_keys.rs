@@ -17,11 +17,57 @@ fn attributes_after(helper: &str) -> Option<usize> {
 pub(crate) fn apply(app: &mut App) {
     let own: std::collections::BTreeSet<Symbol> = app.helper_method_index.keys().cloned().collect();
     let on_view = super::html_safe::calls_on_view(app, &|name| attributes_after(name).is_some());
-    super::for_each_emit_body(app, &mut |body| rewrite(body, &own, &on_view));
+    let own_calls = calls_of_the_class(app);
+    super::for_each_emit_body(app, &mut |body| rewrite(body, &own, &on_view, &own_calls));
 }
 
-fn rewrite(e: &mut Expr, own: &std::collections::BTreeSet<Symbol>, on_view: &crate::det::HashSet<crate::span::Span>) {
-    e.node.for_each_child_mut(&mut |c| rewrite(c, own, on_view));
+/// The bare calls that reach a method the class itself has, by its own body, a superclass or a mixin: not Action View's.
+fn calls_of_the_class(app: &App) -> crate::det::HashSet<crate::span::Span> {
+    let mut out = crate::det::HashSet::default();
+    let defines: Vec<(&crate::ident::ClassId, &Symbol)> = app
+        .library_classes
+        .iter()
+        .flat_map(|lc| lc.methods.iter().map(move |m| (&lc.name, &m.name)))
+        .chain(app.models.iter().flat_map(|model| model.methods().map(move |m| (&model.name, &m.name))))
+        .filter(|(_, name)| attributes_after(name.as_str()).is_some())
+        .collect();
+    if defines.is_empty() {
+        return out;
+    }
+    let supers = |id: &crate::ident::ClassId| -> Vec<crate::ident::ClassId> {
+        let classes = app.library_classes.iter().filter(|lc| lc.name == *id);
+        let models = app.models.iter().filter(|m| m.name == *id);
+        classes.flat_map(|lc| lc.parent.iter().chain(&lc.includes).cloned()).chain(models.filter_map(|m| m.parent.clone())).collect()
+    };
+    fn walk(e: &Expr, wanted: &dyn Fn(&Symbol) -> bool, out: &mut crate::det::HashSet<crate::span::Span>) {
+        if let ExprNode::Send { recv: None, method, .. } = &*e.node
+            && wanted(method)
+        {
+            out.insert(e.span);
+        }
+        e.node.for_each_child(&mut |c| walk(c, wanted, out));
+    }
+    super::for_each_owned_hook_body_ref(app, &mut |owner, body| {
+        let Some(owner) = owner else { return };
+        let mut chain = vec![owner.clone()];
+        let mut at = 0;
+        while at < chain.len() {
+            let more: Vec<_> = supers(&chain[at]).into_iter().filter(|id| !chain.contains(id)).collect();
+            chain.extend(more);
+            at += 1;
+        }
+        walk(body, &|name| defines.iter().any(|(id, defined)| *defined == name && chain.contains(id)), &mut out);
+    });
+    out
+}
+
+fn rewrite(
+    e: &mut Expr,
+    own: &std::collections::BTreeSet<Symbol>,
+    on_view: &crate::det::HashSet<crate::span::Span>,
+    own_calls: &crate::det::HashSet<crate::span::Span>,
+) {
+    e.node.for_each_child_mut(&mut |c| rewrite(c, own, on_view, own_calls));
     let view = on_view.contains(&e.span);
     if e.decisions & crate::expr::APP_HELPER_CALL != 0 {
         return;
@@ -33,7 +79,7 @@ fn rewrite(e: &mut Expr, own: &std::collections::BTreeSet<Symbol>, on_view: &cra
     }
     let Some(ahead) = attributes_after(method.as_str()) else { return };
     let ahead = if block.is_some() { ahead - 1 } else { ahead };
-    if recv.is_none() && own.contains(method) {
+    if recv.is_none() && (own.contains(method) || own_calls.contains(&e.span)) {
         return;
     }
     if method.as_str() == "content_tag"
@@ -143,7 +189,7 @@ mod tests {
             opts.ty = Some(Ty::Hash { key: Ty::Str.into(), value: Ty::Str.into() });
             let args = vec![lit(Literal::Sym { value: Symbol::from("p") }), lit(Literal::Str { value: "x".into() }), opts];
             let mut e = Expr::new(Default::default(), ExprNode::Send { recv: None, method: Symbol::from("content_tag"), args, block: None, parenthesized: true });
-            rewrite(&mut e, &Default::default(), &Default::default());
+            rewrite(&mut e, &Default::default(), &Default::default(), &Default::default());
             let ExprNode::Send { args, .. } = *e.node else { unreachable!() };
             matches!(&*args[2].node, ExprNode::Send { method, .. } if method.as_str() == "to_h")
         };

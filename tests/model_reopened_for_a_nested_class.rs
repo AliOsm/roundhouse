@@ -50,3 +50,27 @@ end
         run.assert_passes();
     }
 }
+
+#[test]
+fn an_opening_that_only_names_the_table_names_the_models() {
+    let run = real_blog()
+        .edit("db/schema.rb", "  create_table \"articles\"", "  create_table \"archived_articles\", force: :cascade do |t|\n    t.string \"title\"\n    t.text \"body\"\n    t.string \"shelf\"\n    t.datetime \"created_at\", null: false\n    t.datetime \"updated_at\", null: false\n  end\n\n  create_table \"articles\"")
+        .edit("db/schema.rb", "  add_foreign_key \"comments\", \"articles\"\n", "")
+        .write("lib/article/table.rb", "class Article < ApplicationRecord\n  self.table_name = \"archived_articles\"\nend\n")
+        .write(
+            "test/models/table_test.rb",
+            "require \"test_helper\"
+class TableTest < ActiveSupport::TestCase
+  test \"the later table name is the one read\" do
+    assert_equal \"archived_articles\", Article.table_name
+    article = Article.new(title: \"Hello\", body: \"long enough body\", shelf: \"top\")
+    article.save!
+    assert_equal \"top\", Article.find(article.id).shelf
+    assert_not Article.new(body: \"long enough body\").valid?
+  end
+end
+",
+        )
+        .run_test("test/models/table_test.rb");
+    run.assert_passes();
+}

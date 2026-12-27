@@ -495,7 +495,7 @@ pub(crate) fn written_scalar_ty(spec: &ParamsSpec, field: &Symbol) -> Option<Ty>
 
 /// A merged-only key's type on the Ruby family: what the merges write, or
 /// nil before one runs.
-fn merged_only_ty(spec: &ParamsSpec, field: &Symbol) -> Option<Ty> {
+pub(super) fn merged_only_ty(spec: &ParamsSpec, field: &Symbol) -> Option<Ty> {
     // A key the permit chain names as an array or hash (`tags: []`,
     // `extras: {}`) and the struct carries is read from the request,
     // though a merge also writes it: not merged-only. Its type is the

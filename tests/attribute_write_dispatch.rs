@@ -201,3 +201,12 @@ fn code_the_compiler_generates_is_not_checked() {
     let files = [("app/models/maker.rb", "class Maker < ApplicationRecord\n  has_many :parts, class_name: \"Widget\", foreign_key: :factory_id\nend\n"), ("app/models/widget.rb", "class Widget < ApplicationRecord\nend\n")];
     assert_eq!(missing(&files), Vec::<String>::new());
 }
+
+#[test]
+fn a_writer_an_object_is_given_from_outside_its_class_is_no_miss() {
+    let totals = "module Totals\n  attr_accessor :total\nend\n";
+    let extended = "class Counter\n  attr_reader :total\nend\nclass Adder\n  def run\n    c = Counter.new\n    c.extend(Totals)\n    c.total = 1\n    c.totl = 1\n  end\nend\n";
+    assert_eq!(missing(&[("app/services/totals.rb", totals), ("app/services/counter.rb", extended)]), ["9:totl="]);
+    let object = "class Object\n  attr_accessor :total\nend\nclass Counter < Object\n  attr_reader :total\n  def self.make\n    new.total = 1\n  end\nend\n";
+    assert_eq!(missing_in(object), Vec::<String>::new());
+}

@@ -79,11 +79,14 @@ pub(super) fn diagnose(app: &App, classes: &HashMap<ClassId, ClassInfo>) -> Vec<
         }
     }
     let sources = Sources { app, bodies: RefCell::default() };
+    let extends = app.sources.iter().any(|f| f.text.contains(".extend(") || f.text.contains(".extend "));
     let mut out = Vec::new();
     for (span, method, recv_ty) in writes {
         let write = Write { span, method, recv_ty: &recv_ty };
         let Some(ids) = lacking(&write, classes) else { continue };
-        if !ids.iter().all(|id| settled(id, &write.method, classes, &subclasses, &sources)) || sources.mentions(&write.method) {
+        if !ids.iter().all(|id| settled(id, &write.method, classes, &subclasses, &sources)) || sources.mentions(&write.method)
+            || given_elsewhere(&write.method, extends, classes)
+        {
             continue;
         }
         let kind = DiagnosticKind::SendDispatchFailed { method: write.method.clone(), recv_ty: recv_ty.clone() };
@@ -158,6 +161,15 @@ fn chain<'a>(id: &'a ClassId, classes: &'a HashMap<ClassId, ClassInfo>) -> Optio
         out.push(parent);
     }
     Some(out)
+}
+
+// Not in the receiver's chain, and still its writer: one the app gives every object, or a module's that an object is extended with.
+fn given_elsewhere(method: &Symbol, extends: bool, classes: &HashMap<ClassId, ClassInfo>) -> bool {
+    classes.iter().any(|(id, info)| {
+        let every_object = matches!(id.0.as_str().trim_start_matches("::"), "Object" | "Kernel" | "BasicObject" | "ActiveRecord::Base");
+        (every_object || extends && info.is_module)
+            && (info.instance_methods.contains_key(method) || info.source_instance_methods.contains(method))
+    })
 }
 
 fn is_root(name: &str) -> bool {

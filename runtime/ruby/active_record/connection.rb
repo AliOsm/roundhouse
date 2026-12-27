@@ -2861,7 +2861,8 @@ module ActiveRecord
     # Not through Date: a Spinel tree carries it only for an app that reads one.
     def self._cast_date_text(text)
       return text if text.match?(/\A\d{4}-\d\d-\d\d\z/) && _civil_date?(text)
-      parts = text.match(/\A\s*(\d{4,})-(\d\d?)-(\d\d?)(?!\d)/)
+      parts = text.match(/\A\s*(\d{4,})[-\/.](\d\d?)[-\/.](\d\d?)(?!\d)/)
+      parts = text.match(/\A\s*(\d{4})(\d\d)(\d\d)(?!\d)/) if parts.nil?
       unless parts.nil?
         day = "#{parts[1]}-#{parts[2].to_s.rjust(2, "0")}-#{parts[3].to_s.rjust(2, "0")}"
         return _civil_date?(day) ? day : nil
