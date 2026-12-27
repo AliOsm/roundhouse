@@ -6,7 +6,7 @@
 //! and layouts among them, sees one ordinary template.
 //!
 //! What is not modeled is an error, and the variant's view is left out: one with no plain template beside it (Rails raises
-//! for a request without the variant), templates in different view paths, and `locals:` headers that differ.
+//! for a request without the variant), templates in different view paths, ones for locales beside them, and `locals:` headers that differ.
 
 use crate::app::App;
 use crate::det::HashMap;
@@ -73,6 +73,9 @@ fn together(views: &[View], plain: usize, variants: &[usize]) -> Result<View, St
     };
     if variants.iter().any(|&i| dir(i) != dir(plain)) {
         return Err("they are in different view paths, where Rails takes the first path with any match".into());
+    }
+    if super::locale_templates::picks_by_locale(base) {
+        return Err("it also has templates for locales, one of which Rails takes before a variant's".into());
     }
     let span = base.body.span;
     let text = |value: &str| Expr::new(span, ExprNode::Lit { value: Literal::Str { value: value.to_string() } });

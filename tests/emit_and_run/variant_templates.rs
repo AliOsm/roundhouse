@@ -44,3 +44,13 @@ fn variants_in_different_view_paths_are_reported() {
         .check_errors();
     assert!(errors.iter().any(|e| e.contains("different view paths")), "{errors:?}");
 }
+
+/// Rails sorts a locale's template before a variant's.
+#[test]
+fn variants_beside_locale_templates_are_reported() {
+    let errors = variant_templates_app::app()
+        .write("config/locales/de.yml", "de:\n  hello: hallo\n")
+        .write("app/views/portals/show.de.html.erb", "<p>de</p>")
+        .check_errors();
+    assert!(errors.iter().any(|e| e.contains("templates for locales")), "{errors:?}");
+}

@@ -1020,7 +1020,7 @@ fn transaction_assignments(e: &Expr, seen: &mut Vec<Symbol>, shared: &mut Vec<Sy
 }
 
 /// The names a block binds itself: positional, `*rest`, optional / keyword / `**kwrest`, `&blk`, and `; locals`.
-fn lambda_bindings(e: &Expr) -> Vec<Symbol> {
+pub(crate) fn lambda_bindings(e: &Expr) -> Vec<Symbol> {
     let ExprNode::Lambda { params, rest_param, extra_params, block_param, block_locals, .. } = &*e.node else {
         return Vec::new();
     };
@@ -1205,6 +1205,9 @@ fn classify_negotiated_stmt(e: &Expr, quiet: bool) -> NegotiatedStmt {
 /// `format.html { |html| html.phone { … } }`: Rails yields the arm's block a collector of variants.
 fn registers_variants(arm: &Expr) -> bool {
     fn sends_to(e: &Expr, name: &Symbol) -> bool {
+        if lambda_bindings(e).contains(name) {
+            return false;
+        }
         if let ExprNode::Send { recv: Some(recv), .. } = &*e.node
             && matches!(&*recv.node, ExprNode::Var { name: n, .. } if n == name)
         {

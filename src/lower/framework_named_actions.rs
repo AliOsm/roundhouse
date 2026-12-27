@@ -248,8 +248,17 @@ pub(super) fn name_request_variant(app: &mut App) {
                 && matches!(&*request.node, ExprNode::Send { recv: None, method, args, .. } if method.as_str() == "request" && args.is_empty()))
     }
     fn assigned(e: &Expr, held: &mut Vec<Symbol>, other: &mut Vec<Symbol>) {
-        if let ExprNode::Assign { target: LValue::Var { name, .. }, value } = &*e.node {
-            if reads(value) { held.push(name.clone()) } else { other.push(name.clone()) }
+        match &*e.node {
+            ExprNode::Assign { target: LValue::Var { name, .. }, value } => {
+                if reads(value) { held.push(name.clone()) } else { other.push(name.clone()) }
+            }
+            ExprNode::OpAssign { target: LValue::Var { name, .. }, .. } => other.push(name.clone()),
+            ExprNode::MultiAssign { targets, .. } => other.extend(targets.iter().filter_map(|t| match t {
+                LValue::Var { name, .. } => Some(name.clone()),
+                _ => None,
+            })),
+            ExprNode::Lambda { .. } => other.extend(super::controller::body::lambda_bindings(e)),
+            _ => {}
         }
         e.node.for_each_child(&mut |c| assigned(c, held, other));
     }
@@ -269,7 +278,11 @@ pub(super) fn name_request_variant(app: &mut App) {
                 recv: Some(of.clone()), method: Symbol::from("to_sym"), args: Vec::new(), block: None, parenthesized: false,
             }),
         };
-        let asked = if method.as_str() == "any?" && !args.iter().any(|a| matches!(&*a.node, ExprNode::Splat { .. })) {
+        // Several are asked in turn, and `||` would not evaluate the ones after the first it has.
+        let literal = |a: &Expr| matches!(&*a.node, ExprNode::Lit { .. });
+        let asked = if method.as_str() == "any?"
+            && (args.iter().all(literal) || matches!(args.as_slice(), [one] if !matches!(&*one.node, ExprNode::Splat { .. })))
+        {
             args.iter().map(|a| has(symbol(a))).reduce(|left, right| Expr::new(span, ExprNode::BoolOp {
                 op: crate::expr::BoolOpKind::Or, surface: crate::expr::BoolOpSurface::Symbol, left, right,
             }))
