@@ -308,7 +308,19 @@ module Rails
         NamedRouteCollection.new
       end
 
-      RoutePathSpec = Struct.new(:spec)
+      RoutePathSpec = Struct.new(:spec) do
+        def names
+          spec.to_s.scan(/[:*]([a-zA-Z_]\w*)/).flatten
+        end
+
+        def required_names
+          stripped = spec.to_s.dup
+          while stripped.include?("(")
+            break unless stripped.gsub!(/\([^()]*\)/, "")
+          end
+          stripped.scan(/[:*]([a-zA-Z_]\w*)/).flatten
+        end
+      end
       RouteDescriptor = Struct.new(:verb, :path, :defaults, :name, :internal)
 
       # Rails' `Rails.application.routes.routes` enumerable of route objects

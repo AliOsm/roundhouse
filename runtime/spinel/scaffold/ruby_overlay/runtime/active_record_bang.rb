@@ -47,6 +47,39 @@ module ActiveRecord
       EMPTY_SCHEMA_HASH
     end
 
+    # Rails' `ActiveRecord::ModelSchema::ClassMethods#abstract_class` /
+    # `abstract_class?`. Not inherited by subclasses: only the class that
+    # declares `primary_abstract_class` (lowered to `def self.abstract?; true; end`)
+    # or assigns `self.abstract_class = true` answers `true`.
+    def self.abstract_class
+      return @abstract_class if instance_variable_defined?(:@abstract_class)
+      return abstract? if singleton_class.instance_methods(false).include?(:abstract?)
+      nil
+    end
+
+    def self.abstract_class=(val)
+      @abstract_class = val
+    end
+
+    def self.abstract_class?
+      if instance_variable_defined?(:@abstract_class)
+        @abstract_class == true
+      else
+        singleton_class.instance_methods(false).include?(:abstract?) && abstract? == true
+      end
+    end
+
+    # Rails' `ActiveRecord::Encryption::EncryptableRecord.encrypted_attributes`
+    # defaults to `nil` on models without `encrypts` declarations.
+    def self.encrypted_attributes
+      return @encrypted_attributes if instance_variable_defined?(:@encrypted_attributes)
+      nil
+    end
+
+    def self.encrypted_attributes=(attrs)
+      @encrypted_attributes = attrs
+    end
+
     def self._rh_assoc_proxy_slots(name)
       epoch = ActiveRecord::Base._rh_assoc_slots_epoch
       if @_rh_assoc_slots_epoch != epoch
@@ -2211,7 +2244,15 @@ module ActiveRecord
       end
 
       def target
-        loaded? ? @owner.instance_variable_get(@cache_ivar) : nil
+        val = @owner.instance_variable_get(@cache_ivar)
+        return val if loaded?
+        return val if val.is_a?(Array)
+        if @owner.class.respond_to?(:reflect_on_association) &&
+           (refl = @owner.class.reflect_on_association(@reader_name.to_sym)) &&
+           (refl.macro == :has_many || refl.macro == :has_and_belongs_to_many)
+          return @owner.instance_variable_set(@cache_ivar, [])
+        end
+        nil
       end
 
       def target=(value)
