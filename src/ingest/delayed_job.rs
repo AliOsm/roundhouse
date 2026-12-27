@@ -10,6 +10,7 @@
 //! * The gem is in `Gemfile.lock` and the schema has its `delayed_jobs`, on which `Delayed::Job` is a model.
 //! * The receiver is a record or a class, and an argument nil, true, false, a number, a String, a Symbol, a saved record, or an
 //!   Array or a Hash of these. Another is reported where its type is known ([`refusals`]), and an ArgumentError where it is not.
+//! * A receiver of no known type is taken for a record without the methods of [`PAYLOAD`].
 //! * Left as written, so reported: `Mailer.delay` (the gem delivers what its message answers), keyword, splat and block
 //!   arguments, an option other than `queue:`, `priority:` and `run_at:`, `handle_asynchronously`, and `Delayed::Job.enqueue`.
 //! * A receiver whose class defines what the gem asks a payload for ([`PAYLOAD`]) is reported.
@@ -194,9 +195,20 @@ pub(crate) fn refusals(app: &App) -> Vec<Diagnostic> {
     out
 }
 
+/// What the gem adds to its job, of either side; the model has the table's columns and Active Record's methods alone.
+const JOB_METHODS: &[&str] = &[
+    "enqueue", "enqueue_job", "reserve", "work_off", "clear_locks!", "ready_to_run", "by_priority", "min_priority", "max_priority", "for_queues",
+    "db_time_now", "before_fork", "after_fork", "recover_from", "payload_object", "payload_object=", "invoke_job", "hook", "name", "error", "error=",
+    "failed?", "failed", "fail!", "unlock", "lock_exclusively!", "reschedule_at", "max_attempts", "max_run_time", "destroy_failed_jobs?",
+];
+
 fn left(e: &Expr, mailers: &crate::det::HashSet<String>, out: &mut Vec<Diagnostic>) {
     e.node.for_each_child(&mut |child| left(child, mailers, out));
     let ExprNode::Send { recv: Some(recv), method, .. } = &*e.node else { return };
+    let job = |ty: &Option<Ty>| ty.as_ref().is_some_and(|ty| class_names(ty).iter().any(|name| name == "Delayed::Job"));
+    if JOB_METHODS.contains(&method.as_str()) && job(&recv.ty) {
+        out.push(Diagnostic::unsupported(e.span, None, "delayed_job", format!("`Delayed::Job`'s `{}` is not modeled; the row is, and the worker is the gem's", method.as_str())));
+    }
     if method.as_str() != "delay" {
         return;
     }

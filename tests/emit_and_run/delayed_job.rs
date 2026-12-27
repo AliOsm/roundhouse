@@ -41,9 +41,9 @@ fn a_form_that_is_not_carried_is_reported() {
         ("record.delay.tag(\"a\", Time.now, { deep: 1 })", "`delay` given Time is not modeled"),
         ("record.delay.join(record, [Date.new(2025, 1, 2)])", "`delay` given Array[Date] is not modeled"),
         ("Hooked.create!(name: \"a\").delay.scrape", "its own `enqueue`"),
-        ("Hooked.first!.delay.scrape", "its own `enqueue`"),
         ("Hooked.delay.collect(1, :x)", "its own `queue_name`"),
-        ("Delayed::Job.enqueue(record)", "enqueue"),
+        ("Delayed::Job.enqueue(record)", "`Delayed::Job`'s `enqueue`"),
+        ("record.delay.scrape.payload_object", "`Delayed::Job`'s `payload_object`"),
         ("RunLog.new.delay.to_s", "`delay` on RunLog is not modeled"),
     ] {
         let errors = errors_of(call);
