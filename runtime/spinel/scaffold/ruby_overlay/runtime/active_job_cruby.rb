@@ -1123,7 +1123,7 @@ module ActionMailer
         klass = Object.const_get(mailer.to_s)
         target = params ? klass.with(params) : klass
         message = if kwargs && !kwargs.empty?
-          target.public_send(mail_method, *args, **kwargs.transform_keys(&:to_sym))
+          target.public_send(mail_method, *args, **kwargs)
         else
           target.public_send(mail_method, *args)
         end

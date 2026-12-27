@@ -931,10 +931,10 @@ if defined?(ActionText::Attachment)
   end
 end
 
-if defined?(ActiveStorage::Blob) && !ActiveStorage::Blob.respond_to?(:combine_signed_id_purposes)
+if defined?(ActiveStorage::Blob) && !ActiveStorage::Blob.singleton_class.method_defined?(:combine_signed_id_purposes, false)
   class ActiveStorage::Blob
     def self.combine_signed_id_purposes(purpose)
-      ["active_storage/blob", purpose.to_s].reject(&:empty?).join("/")
+      purpose.to_s
     end
   end
 end
