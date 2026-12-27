@@ -1653,7 +1653,9 @@ fn every_runtime_method_body_concretely_typed() {
     // MEASURED 1488 with `in_order_of` (+1, relation.rb): the values are the column's, of any class.
     // MEASURED 1490 with `find_by_sql` (+2, connection.rb): the values its statement is given are of any class.
     // Measured 1497 with `_read_attribute` beside them.
-    const CEILING: usize = 1497;
+    // MEASURED 1502 with `id_previously_was` (connection.rb) and `set_values` (relation.rb), +5: a key and the values of a
+    // condition's Set are of any class.
+    const CEILING: usize = 1502;
     assert!(
         total_gradual <= CEILING,
         "{total_gradual} Ty::Untyped sites exceeds ceiling of {CEILING}"
