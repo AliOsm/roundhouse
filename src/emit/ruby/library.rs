@@ -15611,18 +15611,23 @@ fn emit_library_class_decl_inner(
                     && recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef))
         )
     };
+    let eligible_in_place = |call: &&Expr| -> bool {
+        (call.decisions & (crate::expr::REPLAYED_CLASS_BODY | crate::expr::CONSTANT_STATEMENT) != 0
+            || (call.decisions & crate::expr::BODY_STATEMENT != 0 && super::expr::carries_body_statements())
+            || inherited_class_method_call(app, classes, lc, call))
+            && !call.span.is_synthetic()
+            && call.decisions & crate::expr::INHERITED_VISIBILITY == 0
+            && !is_local_only_visibility_marker(lc, call)
+    };
+    let in_place_freezes: Vec<&Expr> = lc
+        .unknown_calls
+        .iter()
+        .filter(|call| eligible_in_place(call) && is_self_freeze(call))
+        .collect();
     let replayed_in_place: Vec<&Expr> = lc
         .unknown_calls
         .iter()
-        .filter(|call| {
-            (call.decisions & (crate::expr::REPLAYED_CLASS_BODY | crate::expr::CONSTANT_STATEMENT) != 0
-                || (call.decisions & crate::expr::BODY_STATEMENT != 0 && super::expr::carries_body_statements())
-                || inherited_class_method_call(app, classes, lc, call))
-                && !call.span.is_synthetic()
-                && call.decisions & crate::expr::INHERITED_VISIBILITY == 0
-                && !is_local_only_visibility_marker(lc, call)
-                && !is_self_freeze(call)
-        })
+        .filter(|call| eligible_in_place(call) && !is_self_freeze(call))
         .collect();
     // Kept out of `replayed_in_place`: that list is what turns on
     // source-ordered bodies, and a constant write must not move includes
@@ -15633,7 +15638,9 @@ fn emit_library_class_decl_inner(
         .filter(|call| !call.span.is_synthetic() && constant_defining_class_call(app, classes, lc, call))
         .collect();
     let ordered_body = (lc.origin.is_none() || lc.data_define().is_some())
-        && (lc.has_source_ivar_initializers() || !replayed_in_place.is_empty()
+        && (lc.has_source_ivar_initializers()
+            || !replayed_in_place.is_empty()
+            || !in_place_freezes.is_empty()
             || (lc.data_define().is_some() && !lc.constants.is_empty()))
         && !app.controllers.iter().any(|controller| controller.name == lc.name);
     let (mut eager, mut deferred, initializers_call_self) = partition_deferred_constants(lc);
@@ -16096,7 +16103,12 @@ fn emit_library_class_decl_inner(
     // carry, reported as a residue): it never runs in this file, so what it names
     // is no load-time need of it. Requiring it anyway closes a cycle against the
     // includer's genuine need on this file (`include M` in the class body).
-    let dropped = dropped_class_body_calls(lc, app, classes, &constant_calls, ordered_body, &replayed_in_place);
+    let dropped_in_place: Vec<&Expr> = replayed_in_place
+        .iter()
+        .chain(in_place_freezes.iter())
+        .copied()
+        .collect();
+    let dropped = dropped_class_body_calls(lc, app, classes, &constant_calls, ordered_body, &dropped_in_place);
     for call in lc.unknown_calls.iter().filter(|call| !dropped.iter().any(|d| std::ptr::eq(*d, *call))) {
         body_requires.extend(resolve_all(call, true));
     }
@@ -17201,6 +17213,7 @@ fn emit_library_class_decl_inner(
     let in_body = |call: &&Expr| {
         constant_calls.iter().any(|kept| std::ptr::eq(*kept, *call))
             || (ordered_body && replayed_in_place.iter().any(|kept| std::ptr::eq(*kept, *call)))
+            || in_place_freezes.iter().any(|kept| std::ptr::eq(*kept, *call))
             || in_body_replayed.iter().any(|kept| std::ptr::eq(*kept, *call))
     };
     let replayed: Vec<&Expr> = if replays_foreign_class_body(lc, app, classes) {
@@ -17223,8 +17236,14 @@ fn emit_library_class_decl_inner(
     // deferred constants, class_ivar_initializers and nested blocks have run:
     // freezing a class/module before its own `mattr_*` defaults or nested
     // modules run raises `FrozenError: can't modify frozen Module`.
-    let (deferred_freezes, eager_replayed): (Vec<&Expr>, Vec<&Expr>) =
+    let (replayed_freezes, eager_replayed): (Vec<&Expr>, Vec<&Expr>) =
         replayed.into_iter().partition(|call| is_self_freeze(call));
+    let mut deferred_freezes: Vec<&Expr> = in_place_freezes;
+    for call in replayed_freezes {
+        if !deferred_freezes.iter().any(|kept| std::ptr::eq(*kept, call)) {
+            deferred_freezes.push(call);
+        }
+    }
     for call in &eager_replayed {
         nested.borrow_mut().write_expr(&mut s, depth, lc, call);
         for line in super::emit_expr(call).lines() {
@@ -17301,29 +17320,71 @@ fn emit_library_class_decl_inner(
         emit_cruby_helper_module_hooks(&mut s, lc, app, &body_pad);
     }
 
-    if !deferred.is_empty() {
+    // Finite class-side initialization is lowered IR, not replay of a
+    // framework DSL. Partition remaining variable seeds around deferred
+    // constants by load-time dependency:
+    // - `early_vars` (seeds whose RHS does not reference any deferred constant,
+    //   e.g. `mattr_accessor :limit, default: 3`) run BEFORE `deferred` so a
+    //   deferred constant such as `LIMIT = limit` sees the initialized slot.
+    // - `deferred` constants (e.g. `DEFAULT_WINDOW = 1.hour`) run next.
+    // - `late_vars` (seeds whose RHS references a deferred constant, e.g.
+    //   `class_attribute :window, default: DEFAULT_WINDOW`) run AFTER `deferred`
+    //   so the constant is already defined.
+    let remaining_inits = |init: &Expr| !ordered_body || !source_ordered_initializer(init);
+    let deferred_const_names: crate::det::HashSet<&str> =
+        deferred.iter().map(|&idx| lc.constants[idx].0.as_str()).collect();
+    fn expr_refs_const(expr: &Expr, names: &crate::det::HashSet<&str>) -> bool {
+        if let ExprNode::Const { path } = &*expr.node {
+            if path.first().is_some_and(|s| names.contains(s.as_str()))
+                || path.last().is_some_and(|s| names.contains(s.as_str()))
+            {
+                return true;
+            }
+        }
+        let mut found = false;
+        expr.node.for_each_child(&mut |child| {
+            if !found && expr_refs_const(child, names) {
+                found = true;
+            }
+        });
+        found
+    }
+    let (late_vars, early_vars): (Vec<&Expr>, Vec<&Expr>) = lc
+        .ran
+        .variables()
+        .filter(|init| remaining_inits(init))
+        .partition(|init| !deferred_const_names.is_empty() && expr_refs_const(init, &deferred_const_names));
+    let mut emitted_after_methods = false;
+    if !early_vars.is_empty() {
         if !lc.methods.is_empty() {
             writeln!(s).unwrap();
         }
-        render_constants(&mut s, &deferred);
+        for init in &early_vars {
+            nested.borrow_mut().write_expr(&mut s, depth, lc, init);
+            for line in super::emit_expr(&top_level(init)).lines() {
+                writeln!(s, "{body_pad}{line}").unwrap();
+            }
+        }
+        emitted_after_methods = true;
     }
 
-    // Finite class-side initialization is lowered IR, not replay of a
-    // framework DSL. Runs after class methods and deferred constants (a
-    // `class_attribute :x, default: MY_CONST` initializer may reference a
-    // non-literal constant such as `1.hour`, and a Concern macro may write
-    // its `class_attribute`). Per-class `@ivar` seeds leave unset
-    // subclasses absent; `mattr_*` / `cattr_*` seeds are `@@` and share
-    // across the hierarchy by Ruby class-variable rules. Source-ordered
-    // `@ivar` writes already interleaved above; remaining seeds still run.
-    let remaining_inits = |init: &Expr| !ordered_body || !source_ordered_initializer(init);
-    if lc.ran.variables().any(remaining_inits) && (!lc.methods.is_empty() || !deferred.is_empty()) {
-        writeln!(s).unwrap();
+    if !deferred.is_empty() {
+        if !lc.methods.is_empty() || emitted_after_methods {
+            writeln!(s).unwrap();
+        }
+        render_constants(&mut s, &deferred);
+        emitted_after_methods = true;
     }
-    for init in lc.ran.variables().filter(|init| remaining_inits(init)) {
-        nested.borrow_mut().write_expr(&mut s, depth, lc, init);
-        for line in super::emit_expr(&top_level(init)).lines() {
-            writeln!(s, "{body_pad}{line}").unwrap();
+
+    if !late_vars.is_empty() {
+        if !lc.methods.is_empty() || emitted_after_methods {
+            writeln!(s).unwrap();
+        }
+        for init in &late_vars {
+            nested.borrow_mut().write_expr(&mut s, depth, lc, init);
+            for line in super::emit_expr(&top_level(init)).lines() {
+                writeln!(s, "{body_pad}{line}").unwrap();
+            }
         }
     }
 

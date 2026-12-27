@@ -354,14 +354,16 @@ fn ground_index_with(expr: &mut Expr) -> bool {
             let fresh = || super::each_with_index::unused_local("__index_with_key", |name| super::uses_name(body, name));
             let param = params.first().cloned().unwrap_or_else(fresh);
             let mut body = body.clone();
-            // When the source block used Ruby's implicit `_1` / `it` parameter,
-            // adding an explicit ordinary parameter (`|__index_with_key|`) is a
-            // syntax error in Ruby 3.4+/4.0 unless free `_1` / `it` reads are
-            // rewritten to that parameter.
+            // When the source block used Ruby's implicit `_1` parameter, adding
+            // an explicit ordinary parameter (`|__index_with_key|`) is a syntax
+            // error in Ruby 3.4+/4.0 unless free `_1` reads are rewritten to
+            // that parameter. Genuine Ruby 3.4 implicit `it` blocks already
+            // carry `params == ["it"]` from ingest, so leaving `it` untouched
+            // here preserves ordinary captured locals named `it`.
             if params.is_empty() {
                 fn replace_implicit_param(e: &mut Expr, param: &Symbol) {
                     match &mut *e.node {
-                        ExprNode::Var { name, .. } if matches!(name.as_str(), "_1" | "it") => {
+                        ExprNode::Var { name, .. } if name.as_str() == "_1" => {
                             *name = param.clone();
                         }
                         ExprNode::Lambda { .. } => {}

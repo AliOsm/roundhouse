@@ -30,6 +30,12 @@ pub const WRITTEN_EMPTY_PARENS: u64 = 1 << 46;
 /// An `include M` written in a Concern's `class_methods do … end`: Ruby's ClassMethods includes M, so M's methods are
 /// the includer's class methods (`ingest::app::class_methods_includes` copies them onto the Concern's class side).
 pub const CLASS_METHODS_INCLUDE: u64 = 1 << 47;
+/// A `1.times { ... }` block synthesized by `lower::controller::body` around a
+/// `respond_to` format arm containing `next`: `returns_early` and
+/// `render_before_returns` descend through it so early returns still trigger
+/// the action's implicit default render.
+pub const GENERATED_FORMAT_NEXT_WRAPPER: u64 = 1 << 32;
+
 /// The value is a proven class/module object, rather than a nominal instance.
 pub const CLASS_OBJECT_VALUE: u64 = 1 << 5;
 /// The receiver of `base.extend(M)` in a module's `extended(base)` hook: the class Ruby hands the hook, so the

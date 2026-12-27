@@ -1291,24 +1291,26 @@ fn build_negotiated_dispatch(
     }
     let wrap_if_next = |b: Expr, arm_span: Span| -> Expr {
         if has_top_level_next(&b) {
+            let mut lambda = Expr::new(
+                arm_span,
+                ExprNode::Lambda {
+                    params: Vec::new(),
+                    rest_param: None,
+                    extra_params: Vec::new(),
+                    block_param: None,
+                    block_locals: Vec::new(),
+                    body: b,
+                    block_style: Default::default(),
+                },
+            );
+            lambda.decisions |= crate::expr::GENERATED_FORMAT_NEXT_WRAPPER;
             Expr::new(
                 arm_span,
                 ExprNode::Send {
                     recv: Some(Expr::new(arm_span, ExprNode::Lit { value: Literal::Int { value: 1 } })),
                     method: Symbol::from("times"),
                     args: Vec::new(),
-                    block: Some(Expr::new(
-                        arm_span,
-                        ExprNode::Lambda {
-                            params: Vec::new(),
-                            rest_param: None,
-                            extra_params: Vec::new(),
-                            block_param: None,
-                            block_locals: Vec::new(),
-                            body: b,
-                            block_style: Default::default(),
-                        },
-                    )),
+                    block: Some(lambda),
                     parenthesized: false,
                 },
             )
@@ -2846,6 +2848,11 @@ fn returns_inside_ensure(body: &Expr) -> bool {
 fn returns_early(body: &Expr) -> bool {
     match &*body.node {
         ExprNode::Return { value } => !contains_terminal(value),
+        ExprNode::Lambda { body: inner, .. }
+            if body.decisions & crate::expr::GENERATED_FORMAT_NEXT_WRAPPER != 0 =>
+        {
+            returns_early(inner)
+        }
         ExprNode::Lambda { .. } => false,
         ExprNode::If { cond, then_branch, else_branch } if is_performed_halt(cond, then_branch) => {
             returns_early(else_branch)
@@ -2869,6 +2876,11 @@ fn render_before_returns(body: &Expr, guarded: &Expr) -> Expr {
             return;
         }
         match &*e.node {
+            ExprNode::Lambda { .. }
+                if e.decisions & crate::expr::GENERATED_FORMAT_NEXT_WRAPPER != 0 =>
+            {
+                e.node.for_each_child_mut(&mut |c| walk(c, guarded));
+            }
             ExprNode::Lambda { .. } => {}
             ExprNode::Return { value } if !contains_terminal(value) => {
                 let mut stmts = Vec::new();

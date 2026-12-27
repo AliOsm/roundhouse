@@ -6582,9 +6582,8 @@ end
 /// reopen at runtime/spinel/net_http.rb exists for spinel, whose
 /// bundled client lacks the block form of `#request` and where the stub
 /// table has to sit above the transport; over here WebMock sits there.
-const NET_HTTP_STDLIB: &str = "# Ruby's own net/http (and optional net/smtp) — see `project::NET_HTTP_STDLIB`.\n\
-                               require \"net/http\"\n\
-                               begin\n  require \"net/smtp\"\nrescue LoadError\nend\n";
+const NET_HTTP_STDLIB: &str = "# Ruby's own net/http — see `project::NET_HTTP_STDLIB`.\n\
+                               require \"net/http\"\n";
 
 /// Which VM a ruby-family tree is for. The two trees are the SAME
 /// tree — same app/, same config/, same framework runtime, same Puma +
@@ -18693,30 +18692,64 @@ fn carry_source_gem_data(app: &App, fixture: &Path, out: &mut Vec<(String, Strin
         ["secret", "credential", "password", "token"].iter().any(|w| lower.contains(w))
             || [".key", ".pem", ".p12", ".env"].iter().any(|ext| lower.ends_with(ext))
     };
+    fn walk_gem_data_dir(
+        dir: &Path,
+        prefix: &str,
+        canon_root: &Path,
+        secret: &dyn Fn(&str) -> bool,
+        out: &mut Vec<(String, String)>,
+    ) -> Result<(), String> {
+        let Ok(entries) = fs::read_dir(dir) else { return Ok(()) };
+        let mut entries: Vec<_> = entries.filter_map(Result::ok).collect();
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            // Skip hidden entries, secret file/directory names, build artifacts, and any symlink
+            // before descending or reading bytes from disk.
+            if name.starts_with('.')
+                || secret(&name)
+                || matches!(name.as_str(), "node_modules" | "tmp" | "log" | "coverage")
+            {
+                continue;
+            }
+            let Ok(meta) = fs::symlink_metadata(&path) else { continue };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                let Ok(canon_sub) = fs::canonicalize(&path) else { continue };
+                if !canon_sub.starts_with(canon_root) {
+                    continue;
+                }
+                walk_gem_data_dir(&path, &format!("{prefix}{name}/"), canon_root, secret, out)?;
+            } else if meta.is_file() {
+                if name.ends_with(".rb") || name.ends_with(".rbs") {
+                    continue;
+                }
+                if let Ok(text) = fs::read_to_string(&path) {
+                    out.push((format!("{prefix}{name}"), text));
+                }
+            }
+        }
+        Ok(())
+    }
     for name in &lock.source {
         let Some(version) = lock.version_of(name) else { continue };
         let Some(installed) = crate::i18n::gems::installed_gem_locked(&vfs, &roots, lock, name, version) else { continue };
+        let Ok(canon_installed) = fs::canonicalize(&installed) else { continue };
         for subdir in ["lib", "config"] {
             let dir = installed.join(subdir);
-            if !dir.is_dir() {
+            let Ok(meta) = fs::symlink_metadata(&dir) else { continue };
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                continue;
+            }
+            let Ok(canon_dir) = fs::canonicalize(&dir) else { continue };
+            if !canon_dir.starts_with(&canon_installed) {
                 continue;
             }
             let prefix = format!("{}/{name}-{version}/{subdir}/", crate::ingest::source_gems_mount());
-            let mut found = Vec::new();
-            walk_dir_into_skipping(&dir, &prefix, &["node_modules", "tmp", "log", "coverage"], &mut found)?;
-            found.retain(|(rel, _)| {
-                let file = rel.rsplit('/').next().unwrap_or(rel);
-                // Not a file reached through a symlink: its target may lie outside the gem.
-                let linked = {
-                    let mut at = dir.clone();
-                    rel.strip_prefix(&prefix).unwrap_or(rel).split('/').any(|part| {
-                        at.push(part);
-                        fs::symlink_metadata(&at).is_ok_and(|m| m.file_type().is_symlink())
-                    })
-                };
-                !linked && !rel.ends_with(".rb") && !rel.ends_with(".rbs") && !secret(file)
-            });
-            out.extend(found);
+            walk_gem_data_dir(&dir, &prefix, &canon_installed, &secret, out)?;
         }
     }
     Ok(())
