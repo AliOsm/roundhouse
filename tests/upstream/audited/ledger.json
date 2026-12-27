@@ -389,6 +389,10 @@
     "Audited::Auditor call audit multiple times should update audit options": {
       "kind": "out_of_scope",
       "reason": "declares `audited` again as it runs"
+    },
+    "Audited::Auditor on update with readonly attributes should not save readonly columns": {
+      "kind": "unsupported",
+      "reason": "`attr_readonly` is not modelled; a declaration is an error"
     }
   }
 }

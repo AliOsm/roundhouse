@@ -59,7 +59,7 @@ fn auditeds_specs_match_their_ledger() {
     let Some(output) = upstream_suite(&["audited"]) else { return };
     let text = format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
     assert!(output.status.success(), "{text}");
-    assert!(text.contains("spec/audited/auditor_spec.rb: 66/142 pass"), "{text}");
+    assert!(text.contains("spec/audited/auditor_spec.rb: 65/142 pass"), "{text}");
 }
 
 #[test]
