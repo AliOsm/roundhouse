@@ -482,6 +482,11 @@ module ActiveRecord
     def reverse_order!: () -> Relation
     def take_n: (Integer n) -> Array[untyped]
     def sum_integer: (String | Symbol expr) -> Integer
+    def sum_value: (String | Symbol expr, String integers) -> untyped
+    def written_projection?: (untyped col) -> bool
+    def written_columns?: (String text) -> bool
+    def written_column?: (String item) -> bool
+    def column_reference?: (String text) -> bool
     def sum_decimal: (String | Symbol expr) -> untyped
     private def sum_sql: (String | Symbol expr, ?String function) -> String
     def minimum: (String | Symbol expr) -> untyped
@@ -642,8 +647,6 @@ module ActiveRecord
     def sql_limit: (Integer | Float | String n) -> Integer
     def order_direction: (String | Symbol dir) -> String
     def sql_ident: (String | Symbol name) -> String
-    def order_hash_column: (String | Symbol col) -> String
-    def order_fn_term?: (String c) -> bool
     def order_string: (String s) -> String
   end
 end

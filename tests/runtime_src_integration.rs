@@ -1662,7 +1662,9 @@ fn every_runtime_method_body_concretely_typed() {
     // MEASURED 1509 with `CookieJar#fetch` (+1, cookies.rb): the default a caller gives is of any class.
     // MEASURED 1572 with a key of several columns (+61, active_record/composite_key.rb; +2, relation.rb): its parts are of each
     // column's class, and a key may be given as a record, a relation or a list of keys.
-    const CEILING: usize = 1572;
+    // MEASURED 1575 with `sum_value` and `written_projection?` (relation.rb), +3: the total of a column picked as the program runs is an
+    // Integer, a Float or a BigDecimal, and `pluck` is given a Symbol, a String or a node.
+    const CEILING: usize = 1575;
     assert!(
         total_gradual <= CEILING,
         "{total_gradual} Ty::Untyped sites exceeds ceiling of {CEILING}"
