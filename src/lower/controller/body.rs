@@ -1396,7 +1396,8 @@ fn lower_negotiated_arm(arm: &NegotiatedArm, breadth: FormatBreadth, ctx: Action
 }
 
 /// The type a `respond_to` arm gives the response before its block runs, for a format whose block answers by itself
-/// (`format.csv { send_data … }`). These are names `Mime::Type` registers, less the ones with an arm of their own.
+/// (`format.csv { send_data … }`). These are names `Mime::Type` registers, less the ones
+/// with an arm of their own. Not an extension that stands for one: `format.jpg` and `format.txt` raise on Rails.
 pub(crate) fn arm_media_type(fmt: &str) -> Option<&'static str> {
     Some(match fmt {
         "atom" => "application/atom+xml",
@@ -1404,14 +1405,14 @@ pub(crate) fn arm_media_type(fmt: &str) -> Option<&'static str> {
         "csv" => "text/csv",
         "gif" => "image/gif",
         "ics" => "text/calendar",
-        "jpeg" | "jpg" => "image/jpeg",
+        "jpeg" => "image/jpeg",
         "md" => "text/markdown",
         "pdf" => "application/pdf",
         "png" => "image/png",
         "svg" => "image/svg+xml",
-        "text" | "txt" => "text/plain",
+        "text" => "text/plain",
         "xml" => "application/xml",
-        "yaml" | "yml" => "application/x-yaml",
+        "yaml" => "application/x-yaml",
         "zip" => "application/zip",
         _ => return None,
     })
