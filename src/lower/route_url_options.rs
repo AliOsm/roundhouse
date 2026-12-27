@@ -432,7 +432,7 @@ fn splat_options(arg: &Expr, index: usize, names: &[String], is_url: bool) -> Op
         let excluded: Vec<Expr> = names
             .iter()
             .map(String::as_str)
-            .chain(["anchor", "params", "format"])
+            .chain(["anchor"])
             .chain(HOST_ONLY_OPTIONS.iter().copied())
             .map(|k| sym_key(k, span))
             .collect();

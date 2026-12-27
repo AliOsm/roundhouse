@@ -24207,6 +24207,8 @@ mod singleton_include_only_module;
 mod superseded_macro_association;
 #[path = "emit_and_run/symbol_key_reads.rs"]
 mod symbol_key_reads;
+#[path = "support/unsaved_id_present_app.rs"]
+mod unsaved_id_present_app;
 #[path = "emit_and_run/unsaved_id_present.rs"]
 mod unsaved_id_present;
 
@@ -24264,6 +24266,8 @@ mod route_default_url_options_app;
 mod route_default_url_options_test_body;
 #[path = "emit_and_run/route_fewer_positionals_url_options.rs"]
 mod route_fewer_positionals_url_options;
+#[path = "support/route_helper_options_hash_app.rs"]
+mod route_helper_options_hash_app;
 #[path = "emit_and_run/route_helper_options_hash.rs"]
 mod route_helper_options_hash;
 #[path = "emit_and_run/route_keyword_params_in_tests.rs"]
@@ -24419,6 +24423,8 @@ mod render_json_as_json_options;
 mod request_media_type_case;
 #[path = "emit_and_run/request_variant.rs"]
 mod request_variant;
+#[path = "support/response_body_writer_app.rs"]
+mod response_body_writer_app;
 #[path = "emit_and_run/response_body_writer.rs"]
 mod response_body_writer;
 #[path = "emit_and_run/test_local_controller.rs"]
