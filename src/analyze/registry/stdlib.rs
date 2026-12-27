@@ -533,6 +533,7 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
     register_stdlib_class(classes, "ERB::Util", &[
         ("html_escape", Ty::Str), ("h", Ty::Str),
         ("url_encode", Ty::Str), ("u", Ty::Str), ("json_escape", Ty::Str),
+        ("html_escape_once", Ty::Str), ("xml_name_escape", Ty::Str),
     ], &[]);
     // ActiveSupport's `Digest::UUID.uuid_v4` is `SecureRandom.uuid`
     // (`lower::random_formatter` writes it so). `uuid_v5` / `uuid_v3`

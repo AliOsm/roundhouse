@@ -189,6 +189,10 @@ mod format_variant_to_param;
 mod helper_returned_tags;
 #[path = "support/extension_gem_package_app.rs"]
 mod extension_gem_package_app;
+#[path = "support/sql_views_app.rs"]
+mod sql_views_app;
+#[path = "spinel_toolchain/sql_views.rs"]
+mod sql_views;
 #[path = "support/run_callbacks_app.rs"]
 mod run_callbacks_app;
 #[path = "spinel_toolchain/run_callbacks.rs"]
@@ -385,6 +389,10 @@ mod sti_belongs_to;
 mod message_translations_app;
 #[path = "spinel_toolchain/message_translations.rs"]
 mod message_translations;
+#[path = "support/relation_merge_app.rs"]
+mod relation_merge_app;
+#[path = "spinel_toolchain/relation_merge.rs"]
+mod relation_merge;
 #[path = "support/in_order_of_app.rs"]
 mod in_order_of_app;
 #[path = "spinel_toolchain/in_order_of.rs"]

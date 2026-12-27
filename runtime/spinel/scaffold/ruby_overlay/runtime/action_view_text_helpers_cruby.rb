@@ -94,7 +94,7 @@ module ActionView
       end
 
       def escape_once(html)
-        SafeString.new(html.to_s.gsub(/["><']|&(?!([a-zA-Z]+|(#\d+)|(#[xX][\dA-Fa-f]+));)/) { |c| CGI.escapeHTML(c) })
+        SafeString.new(html_escape_once(html))
       end
 
       def cdata_section(content)
