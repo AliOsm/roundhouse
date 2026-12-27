@@ -227,6 +227,7 @@ pub mod relation_residue;
 pub mod oj;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod ruby_family_gems;
+pub(crate) mod ruby_family_url_helpers;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod gem_refusal;
 pub(crate) mod native_binding;
