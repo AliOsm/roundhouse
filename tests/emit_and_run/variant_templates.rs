@@ -33,3 +33,14 @@ fn a_variant_without_the_plain_template_is_reported() {
         variant_templates_app::app().write("app/views/portals/only.html+plain.erb", "<p>only</p>").check_errors();
     assert!(errors.iter().any(|e| e.contains("`portals/only` has templates for request variants")), "{errors:?}");
 }
+
+/// Rails takes the first view path with any match, whichever variant it is.
+#[test]
+fn variants_in_different_view_paths_are_reported() {
+    let errors = variant_templates_app::app()
+        .edit("app/controllers/portals_controller.rb", "  before_action :pick\n", "  before_action :pick\n  prepend_view_path \"app/other\"\n")
+        .write("app/other/portals/named.html+plain.erb", "<p>other</p>")
+        .write("app/views/portals/named.html.erb", "<p>named</p>")
+        .check_errors();
+    assert!(errors.iter().any(|e| e.contains("different view paths")), "{errors:?}");
+}
