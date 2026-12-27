@@ -20399,102 +20399,63 @@ fn preserve_raw_numericality_assigns(e: &mut Expr, checked: &BTreeSet<Symbol>) {
 fn apply_model_filter_attributes(lcs: &mut [LibraryClass], app: &App) {
     use crate::dialect::ModelBodyItem;
     for model in &app.models {
-        let mut filters: Vec<String> = Vec::new();
-        let mut declared = false;
-        let mut has_replace = false;
-        for item in &model.body {
-            let ModelBodyItem::Unknown { expr, .. } = item else { continue };
-            let rhs = match &*expr.node {
-                ExprNode::OpAssign {
-                    target: LValue::Attr { recv, name },
-                    op: crate::expr::OpAssignOp::Add,
-                    value,
-                } if matches!(&*recv.node, ExprNode::SelfRef)
-                    && name.as_str() == "filter_attributes" =>
-                {
-                    Some((false, value))
-                }
-                ExprNode::Assign {
-                    target: LValue::Attr { recv, name },
-                    value,
-                } if matches!(&*recv.node, ExprNode::SelfRef)
-                    && name.as_str() == "filter_attributes" =>
-                {
-                    Some((true, value))
-                }
-                ExprNode::Send { recv: Some(recv), method, args, .. }
-                    if matches!(&*recv.node, ExprNode::SelfRef)
-                        && method.as_str() == "filter_attributes="
-                        && args.len() == 1 =>
-                {
-                    Some((true, &args[0]))
-                }
+        // Not rebuilt from the names it lists: a Regexp or a constant among them would be dropped.
+        let written: Vec<Expr> = model
+            .body
+            .iter()
+            .filter_map(|item| match item {
+                ModelBodyItem::Unknown { expr, .. } => filter_attributes_write(expr),
                 _ => None,
-            };
-            let Some((replace, val)) = rhs else { continue };
-            if replace {
-                filters.clear();
-                has_replace = true;
-            }
-            let mut collect = |el: &Expr| match &*el.node {
-                ExprNode::Lit { value: Literal::Sym { value } } => {
-                    let plain = value.as_str().chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
-                    filters.push(if plain { format!(":{}", value.as_str()) } else { format!(":{:?}", value.as_str()) });
-                    true
-                }
-                ExprNode::Lit { value: Literal::Str { value } } => {
-                    filters.push(format!("{value:?}"));
-                    true
-                }
-                _ => false,
-            };
-            let mut ok = false;
-            match &*val.node {
-                ExprNode::Array { elements, .. } => {
-                    for el in elements {
-                        ok |= collect(el);
-                    }
-                }
-                _ => {
-                    ok |= collect(val);
-                }
-            }
-            if ok {
-                declared = true;
-            }
-        }
-        if !declared || filters.is_empty() {
+            })
+            .collect();
+        if written.is_empty() {
             continue;
         }
         let Some(lc) = lcs.iter_mut().find(|lc| lc.name == model.name) else {
             continue;
         };
-        let list_src = filters.join(", ");
+        lc.unknown_calls.extend(written);
         let table_str = model.table.0.as_str();
-        let assign_src = if has_replace {
-            format!("def __rh_fa\n  self.filter_attributes = [{list_src}]\nend\n")
-        } else {
-            format!("def __rh_fa\n  self.filter_attributes += [{list_src}]\nend\n")
-        };
-        if let Ok(mut ms) = crate::runtime_src::parse_methods(&assign_src)
-            && let Some(m) = ms.pop()
-        {
-            lc.unknown_calls.push(m.body);
-        }
-        let reg_src = if has_replace {
-            format!(
-                "def __rh_reg\n  Db.register_filtered_table_columns({table_str:?}, [{list_src}]) if defined?(Db) && Db.respond_to?(:register_filtered_table_columns)\nend\n"
-            )
-        } else {
-            format!(
-                "def __rh_reg\n  Db.register_filtered_table_columns({table_str:?}, self.filter_attributes) if defined?(Db) && Db.respond_to?(:register_filtered_table_columns)\nend\n"
-            )
-        };
+        let reg_src = format!(
+            "def __rh_reg\n  Db.register_filtered_table_columns({table_str:?}, self.filter_attributes) if defined?(Db) && Db.respond_to?(:register_filtered_table_columns)\nend\n"
+        );
         if let Ok(mut ms) = crate::runtime_src::parse_methods(&reg_src)
             && let Some(m) = ms.pop()
         {
             lc.unknown_calls.push(m.body);
         }
+    }
+}
+
+fn filter_attributes_write(expr: &Expr) -> Option<Expr> {
+    match &*expr.node {
+        ExprNode::OpAssign { target: LValue::Attr { recv, name }, op: crate::expr::OpAssignOp::Add, .. }
+            if matches!(&*recv.node, ExprNode::SelfRef) && name.as_str() == "filter_attributes" =>
+        {
+            Some(expr.clone())
+        }
+        ExprNode::Send { recv: Some(recv), method, args, .. }
+            if matches!(&*recv.node, ExprNode::SelfRef) && method.as_str() == "filter_attributes=" && args.len() == 1 =>
+        {
+            Some(expr.clone())
+        }
+        ExprNode::Assign { target: LValue::Attr { recv, name }, value }
+            if matches!(&*recv.node, ExprNode::SelfRef) && name.as_str() == "filter_attributes" =>
+        {
+            let mut call = Expr::new(
+                expr.span,
+                ExprNode::Send {
+                    recv: Some(recv.clone()),
+                    method: Symbol::from("filter_attributes="),
+                    args: vec![value.clone()],
+                    block: None,
+                    parenthesized: false,
+                },
+            );
+            call.ty = expr.ty.clone();
+            Some(call)
+        }
+        _ => None,
     }
 }
 
