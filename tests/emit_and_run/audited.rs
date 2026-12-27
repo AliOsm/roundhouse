@@ -24,6 +24,26 @@ fn refused(model: &str, initializer: &str) -> String {
     roundhouse::ingest::ingest_app_from_tree(tree).err().map(|e| e.to_string()).unwrap_or_default()
 }
 
+/// Each spelling of the table and of the app's own class is read as the one in `support/audited`.
+#[test]
+fn the_table_and_the_class_are_found_however_they_are_written() {
+    let mut lost = Vec::new();
+    for (table, class) in [
+        ("create_table \"audits\", force: :cascade do |t|", "class ShopAudit < Audited::Audit\n"),
+        ("create_table :audits do |t|", "class ShopAudit < ::Audited::Audit; "),
+        ("create_table(\"audits\") do |t|", "class ShopAudit <\n  Audited::Audit\n"),
+    ] {
+        let tree = files().into_iter().map(|(path, text)| {
+            let text = text.replace("create_table('audits', force: :cascade) do |t|", table).replace("class ShopAudit < Audited::Audit # the app's own\n", class);
+            (std::path::PathBuf::from(path), text.into_bytes())
+        });
+        if let Err(e) = roundhouse::ingest::ingest_app_from_tree(tree.collect()) {
+            lost.push(format!("{table} {class}: {e}"));
+        }
+    }
+    assert!(lost.is_empty(), "{}", lost.join("\n"));
+}
+
 #[test]
 fn what_is_not_modelled_is_reported() {
     let model = |body: &str| format!("class User < ApplicationRecord\n  {body}\nend\n");

@@ -14,7 +14,7 @@ ActiveRecord::Schema.verbose = false
 Time.zone = "UTC"
 Audited.config { |config| config.audit_class = "ShopAudit" }
 %w[schema app].each { |file| load File.join(__dir__, "#{file}.rb") }
-text = (Recorder.changes + Recorder.redacted + Recorder.readers).join("\n") + "\n"
+text = (Recorder.changes + Recorder.redacted + Recorder.keyed + Recorder.readers).join("\n") + "\n"
 file = File.join(__dir__, "gem.txt")
 if ARGV[0] == "--check"
   abort "audited answers\n#{text}and gem.txt has\n#{File.read(file)}" unless File.read(file) == text

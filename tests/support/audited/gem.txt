@@ -25,6 +25,8 @@ destroy
 [[3, ["secret"]], [4, ["secret"]]]
 [1, 2, 3, 4]
 {"secret" => ["[REDACTED]", "[REDACTED]"]}
+{"name" => "p"}
+{"name" => ["p", "q"]}
 1
 "create"
 ["Item"]

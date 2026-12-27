@@ -25,7 +25,7 @@ pub fn app() -> Overlay {
 
 pub fn script() -> String {
     format!(
-        "WANT = {:?}.split(\"\\n\")\ngot = Recorder.changes + Recorder.redacted + Recorder.readers\napart = WANT.zip(got).reject {{ |want, line| want == line }}\nraise apart.map {{ |want, line| \"want #{{want}}\\n got #{{line}}\" }}.join(\"\\n\") unless apart.empty? && got.size == WANT.size\nputs \"audited passed\"\n",
+        "WANT = {:?}.split(\"\\n\")\ngot = Recorder.changes + Recorder.redacted + Recorder.keyed + Recorder.readers\napart = WANT.zip(got).reject {{ |want, line| want == line }}\nraise apart.map {{ |want, line| \"want #{{want}}\\n got #{{line}}\" }}.join(\"\\n\") unless apart.empty? && got.size == WANT.size\nputs \"audited passed\"\n",
         include_str!("audited/gem.txt")
     )
 }

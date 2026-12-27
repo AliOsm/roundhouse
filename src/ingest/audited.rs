@@ -15,6 +15,7 @@
 
 use std::path::{Path, PathBuf};
 
+use super::prism_api::PrismLocation;
 use super::{IngestError, IngestResult, is_ident, survey};
 use crate::App;
 use crate::diagnostic::Diagnostic;
@@ -36,7 +37,7 @@ pub(super) fn model_files<V: crate::vfs::Vfs + ?Sized>(vfs: &V, dir: &Path, lock
     let row = dir.join("app/models/audited/row.rb");
     let audit = dir.join("app/models/audited/audit.rb");
     let schema = vfs.read_to_string(&dir.join("db/schema.rb")).unwrap_or_default();
-    if !lock.is_some_and(|lock| lock.has(GEM)) || !schema.contains("create_table \"audits\"") || vfs.exists(&row) || vfs.exists(&audit) {
+    if !lock.is_some_and(|lock| lock.has(GEM)) || !Declared::of(&schema).audits || vfs.exists(&row) || vfs.exists(&audit) {
         return Vec::new();
     }
     let class = survey::surveying(|| settings(vfs, dir)).unwrap_or_default().class;
@@ -45,13 +46,51 @@ pub(super) fn model_files<V: crate::vfs::Vfs + ?Sized>(vfs: &V, dir: &Path, lock
     } else {
         let path = dir.join(format!("app/models/{}.rb", crate::naming::underscore(&class)));
         vfs.read_to_string(&path).ok().and_then(|text| {
-            let superclass = ["< Audited::Audit", "< ::Audited::Audit"].into_iter().find(|s| text.contains(&format!("{s}\n")))?;
+            let superclass = Declared::of(&text).superclass?;
+            let mut text = text;
             // On the line it was, so what follows keeps its line numbers.
-            Some((path, text.replacen(superclass, "< ActiveRecord::Base; include Audited::Row", 1)))
+            text.replace_range(superclass, "ActiveRecord::Base; include Audited::Row");
+            Some((path, text))
         })
     };
     let Some((path, text)) = own else { return Vec::new() };
     vec![(row, ROW.as_bytes().to_vec()), (path, text.into_bytes())]
+}
+
+/// What a file declares of the gem's: its table, and where a class names its model as the superclass.
+#[derive(Default)]
+struct Declared {
+    audits: bool,
+    superclass: Option<std::ops::Range<usize>>,
+}
+
+impl Declared {
+    fn of(text: &str) -> Self {
+        let mut declared = Declared::default();
+        ruby_prism::Visit::visit(&mut declared, &ruby_prism::parse(text.as_bytes()).node());
+        declared
+    }
+}
+
+impl<'pr> ruby_prism::Visit<'pr> for Declared {
+    fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
+        if super::util::constant_id_str(&node.name()) == "create_table"
+            && let Some(name) = node.arguments().and_then(|args| args.arguments().iter().next())
+        {
+            self.audits |= super::util::string_value(&name).or_else(|| super::util::symbol_value(&name)).as_deref() == Some("audits");
+        }
+        ruby_prism::visit_call_node(self, node);
+    }
+
+    fn visit_class_node(&mut self, node: &ruby_prism::ClassNode<'pr>) {
+        if let Some(superclass) = node.superclass()
+            && super::util::constant_path_of(&superclass).is_some_and(|path| path == ["Audited", "Audit"])
+            && self.superclass.is_none()
+        {
+            self.superclass = Some(superclass.location().start_offset()..superclass.location().end_offset());
+        }
+        ruby_prism::visit_class_node(self, node);
+    }
 }
 
 pub(super) struct Settings {
@@ -244,7 +283,7 @@ fn literal(value: &Expr) -> Option<String> {
     })
 }
 
-fn auditing(args: &[Expr], settings: &Settings) -> Result<Auditing, String> {
+fn auditing(args: &[Expr], settings: &Settings, key: &str) -> Result<Auditing, String> {
     let mut out = Auditing {
         only: Vec::new(),
         except: Vec::new(),
@@ -287,7 +326,7 @@ fn auditing(args: &[Expr], settings: &Settings) -> Result<Auditing, String> {
         out.on = EVENTS.map(str::to_string).to_vec();
     }
     // `only:` alone counts where both are given.
-    out.ignored = ["id", "type"].map(str::to_string).into_iter().chain(settings.ignored.iter().cloned()).collect();
+    out.ignored = [key, "type"].map(str::to_string).into_iter().chain(settings.ignored.iter().cloned()).collect();
     out.except = out.ignored.iter().cloned().chain(out.except).collect();
     Ok(out)
 }
@@ -317,7 +356,7 @@ fn source_of(model: &Model, calls: &[(usize, String, Vec<Expr>)], settings: &Set
         if model.body.iter().any(encrypts) {
             return Err("it encrypts a column, which the gem hides".into());
         }
-        body.push_str(&methods_of(model, &auditing(args, settings)?, class, app)?);
+        body.push_str(&methods_of(model, &auditing(args, settings, model.primary_key.as_ref().map_or("id", |key| key.as_str()))?, class, app)?);
     }
     let name = model.name.0.as_str();
     Ok(format!("class {name} < {base}\n  self.table_name = \"{}\"\n{body}end\n", model.table.0.as_str()))

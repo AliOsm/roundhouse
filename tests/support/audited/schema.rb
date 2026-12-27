@@ -1,5 +1,5 @@
 ActiveRecord::Schema.define(version: 1) do
-  create_table "audits", force: :cascade do |t|
+  create_table('audits', force: :cascade) do |t|
     t.string "action"
     t.integer "associated_id"
     t.string "associated_type"
@@ -29,6 +29,9 @@ ActiveRecord::Schema.define(version: 1) do
     t.datetime "hidden_at"
     t.datetime "created_at"
     t.datetime "updated_at"
+  end
+  create_table "parts", primary_key: "key", force: :cascade do |t|
+    t.string "name"
   end
   create_table "items", force: :cascade do |t|
     t.integer "shop_id"

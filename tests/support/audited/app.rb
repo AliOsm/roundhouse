@@ -6,7 +6,7 @@ end
 class User < ApplicationRecord
 end
 # file app/models/shop_audit.rb
-class ShopAudit < Audited::Audit
+class ShopAudit < Audited::Audit # the app's own
   def shown_by = "#{self.class.name} of #{auditable_type}"
 
   scope :of_items, ->(shop_ids) { where(associated_type: "Shop", associated_id: shop_ids, auditable_type: "Item") }
@@ -27,6 +27,11 @@ end
 class Label < ApplicationRecord
   self.table_name = "items"
   audited only: :label, on: [:update, :destroy]
+end
+# file app/models/part.rb
+class Part < ApplicationRecord
+  self.primary_key = "key"
+  audited
 end
 # file app/models/recorder.rb
 class Recorder
@@ -83,6 +88,12 @@ class Recorder
     shop.reload.destroy!
     lines << "destroy"
     trail(lines)
+  end
+
+  def self.keyed
+    part = Part.create!(name: "p")
+    part.update!(name: "q")
+    part.audits.map { |a| a.audited_changes.inspect }
   end
 
   # A redacted value beside the last audit's: the touched column is in it, or the change a child's touch finds.
