@@ -25437,6 +25437,10 @@ mod flash_types_app;
 #[path = "emit_and_run/flash_types.rs"]
 mod flash_types;
 
+#[path = "support/permitted_lists_app.rs"]
+mod permitted_lists_app;
+#[path = "emit_and_run/permitted_lists.rs"]
+mod permitted_lists;
 #[path = "support/permit_constants_app.rs"]
 mod permit_constants_app;
 #[path = "emit_and_run/permit_constants.rs"]
