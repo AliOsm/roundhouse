@@ -401,6 +401,10 @@ mod sti_belongs_to;
 mod message_translations_app;
 #[path = "spinel_toolchain/message_translations.rs"]
 mod message_translations;
+#[path = "support/relation_loaded_app.rs"]
+mod relation_loaded_app;
+#[path = "spinel_toolchain/relation_loaded.rs"]
+mod relation_loaded;
 #[path = "support/relation_merge_app.rs"]
 mod relation_merge_app;
 #[path = "spinel_toolchain/relation_merge.rs"]
@@ -1948,10 +1952,18 @@ mod cookie_options_app;
 #[path = "spinel_toolchain/cookie_options.rs"]
 mod cookie_options;
 
+#[path = "support/unsafe_redirect_error_app.rs"]
+mod unsafe_redirect_error_app;
+#[path = "spinel_toolchain/unsafe_redirect_error.rs"]
+mod unsafe_redirect_error;
 #[path = "support/flash_types_app.rs"]
 mod flash_types_app;
 #[path = "spinel_toolchain/flash_types.rs"]
 mod flash_types;
+#[path = "support/controller_response_forms_app.rs"]
+mod controller_response_forms_app;
+#[path = "spinel_toolchain/controller_response_forms.rs"]
+mod controller_response_forms;
 #[path = "support/token_for_include_app.rs"]
 mod token_for_include_app;
 #[path = "spinel_toolchain/token_for_include.rs"]
