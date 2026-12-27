@@ -7,7 +7,9 @@ use super::cookie_options_app::{WANT, app};
 fn a_cookie_goes_out_as_rails_sends_it() {
     let script = format!("{WANT}{}", r##"
 WANT.each do |kind, cookie, want|
-  ActionController::Current.request = ActionDispatch::Request.new({ "HTTP_HOST" => "www.example.com" }, {})
+  request = ActionDispatch::Request.new
+  request.host = "www.example.com"
+  ActionController::Current.request = request
   controller = JarsController.new
   controller.params = { "kind" => kind }
   controller.cookies = ActionController::CookieJar.new(ActionController::CookieJar.parse_header(cookie))
