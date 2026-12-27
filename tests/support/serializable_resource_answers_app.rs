@@ -1,6 +1,6 @@
 //! What `SerializableResource.new(x, serializer: S, …)` answers to `as_json`,
 //! `serializable_hash` and `to_json`, read where it is built or through a
-//! local, and with a `root:`. The assertions hold
+//! local, with a `root:` and under a configured adapter. The assertions hold
 //! under active_model_serializers 0.10.16 on Rails 8.1.4 as written, and are
 //! run on the emitted Ruby and Spinel programs.
 
@@ -106,4 +106,33 @@ check("instance_options", AnswerCard.given(b), { id: b.id, given: "scope,root" }
 check("a branch's local", AnswerCard.held_in_a_branch(b, "ann"), "{\"article\":{\"id\":" + id + ",\"viewer\":\"ann\"}}")
 check("a local", AnswerCard.held(b), [{ id: b.id, title: "World" }, { id: b.id, title: "Changed" }, "{\"id\":" + id + ",\"title\":\"Changed\"}"])
 puts "resource answers OK"
+"##;
+
+pub const CONFIGURED_CARD: &str = r#"class ConfiguredCard
+  def self.hash(article)
+    ActiveModelSerializers::SerializableResource.new(article, serializer: PlainSerializer).as_json
+  end
+
+  def self.text(article)
+    ActiveModelSerializers::SerializableResource.new(article, serializer: PlainSerializer, root: "card").to_json
+  end
+
+  def self.attributes(article)
+    ActiveModelSerializers::SerializableResource.new(article, serializer: PlainSerializer, adapter: :attributes).as_json
+  end
+end
+"#;
+
+pub fn configured(setting: &str) -> emit_and_run::Overlay {
+    emit_and_run::real_blog()
+        .write(SERIALIZERS[0].0, SERIALIZERS[0].1)
+        .write("app/models/configured_card.rb", CONFIGURED_CARD)
+        .write("config/initializers/active_model_serializers.rb", setting)
+}
+
+pub const CONFIGURED_ASSERTIONS: &str = r##"a = Article.create!(title: "Hello", body: "A long enough body")
+check("the configured adapter", ConfiguredCard.hash(a), { article: { id: a.id, title: "Hello" } })
+check("the configured adapter's text", ConfiguredCard.text(a), "{\"card\":{\"id\":" + a.id.to_s + ",\"title\":\"Hello\"}}")
+check("adapter: over the configured one", ConfiguredCard.attributes(a), { id: a.id, title: "Hello" })
+puts "configured adapter OK"
 "##;

@@ -631,3 +631,37 @@ fn a_call_to_the_gems_success_reader_is_refused() {
         assert!(gaps.iter().any(|g| matches!(g, IngestError::Unsupported { message, .. } if message.contains("`success?` is the gem's"))), "{call}: {gaps:?}");
     }
 }
+
+#[test]
+fn a_configuration_outside_the_subset_is_refused() {
+    const RENDER: &str = "class ArticlesController < ApplicationController\n  def show\n    render json: Article.find(params[:id]), serializer: ArticleSerializer\n  end\nend\n";
+    const EACH: &str = "class ArticlesController < ApplicationController\n  def index\n    render json: Article.all, each_serializer: ArticleSerializer\n  end\nend\n";
+    let serializer = "class ArticleSerializer < ActiveModel::Serializer\n  attributes :id, :title\nend\n";
+    let gem = "ActiveModelSerializers.config";
+    for (path, setting, controller, refusal) in [
+        ("config/initializers/ams.rb", format!("{gem}.adapter = :json"), RENDER, None),
+        ("config/initializers/ams.rb", format!("{gem}.adapter = \"attributes\""), EACH, None),
+        ("config/initializers/ams.rb", format!("{gem}.adapter = ActiveModelSerializers::Adapter::Json"), RENDER, None),
+        ("config/initializers/ams.rb", format!("{gem}.adapter = :json\n{gem}.adapter = :attributes"), EACH, None),
+        ("config/initializers/ams.rb", format!("{gem}.key_transform = :unaltered"), EACH, None),
+        ("config/initializers/ams.rb", format!("{gem}.adapter = :json"), EACH, Some("reads the root from the collection")),
+        ("config/initializers/ams.rb", format!("{gem}.adapter = :json_api"), RENDER, Some("the adapter set at config/initializers/ams.rb:1")),
+        ("config/initializers/ams.rb", "ActiveModel::Serializer.config.tap do |c|\n  c.adapter = :json_api\nend".into(), RENDER, Some("ams.rb:2")),
+        ("config/initializers/ams.rb", format!("{gem}.adapter = ENV[\"A\"].to_sym"), RENDER, Some("the adapter set at")),
+        ("config/initializers/ams.rb", format!("{gem}.adapter = :json if ENV[\"A\"]"), RENDER, Some("the adapter set at")),
+        ("config/environments/test.rb", format!("{gem}.adapter = :json"), RENDER, Some("config/environments/test.rb:1")),
+        ("config/initializers/ams.rb", format!("{gem}.key_transform = :camel_lower"), RENDER, Some("under the `key_transform` set at")),
+    ] {
+        let mut files = tree(serializer, controller);
+        files.insert(PathBuf::from(path), setting.clone().into_bytes());
+        survey::activate();
+        let result = ingest_app_from_tree(files);
+        let gaps = survey::drain();
+        result.expect("survey ingest recovers");
+        let messages: Vec<String> = gaps.iter().map(|g| g.to_string()).filter(|m| m.contains("ActiveModel::Serializer subset")).collect();
+        match refusal {
+            None => assert!(messages.is_empty(), "{setting}: {messages:#?}"),
+            Some(needle) => assert!(messages.iter().any(|m| m.contains(needle)), "{setting}: {messages:#?}"),
+        }
+    }
+}

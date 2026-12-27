@@ -4284,7 +4284,30 @@ end
     // `render json: x, serializer: S` sites call the expansion.
     // Before the serializers, so a copy's `each_serializer:` is a constant the array rewrite reads.
     super::class_arg_specialize::specialize(&mut app);
-    super::active_model_serializer::lower_active_model_serializers(&mut app, &sources)?;
+    let serializer_config = {
+        let mut files = Vec::new();
+        for path in ["config/application.rb", "config/environment.rb"].map(|f| dir.join(f)) {
+            if vfs.exists(&path) {
+                files.push(path);
+            }
+        }
+        for sub in ["config/environments", "config/initializers"].map(|d| dir.join(d)) {
+            if vfs.is_dir(&sub) {
+                files.extend(read_rb_files(vfs, &sub)?);
+            }
+        }
+        let texts: Vec<(String, String)> = files
+            .into_iter()
+            .filter_map(|f| Some((f.strip_prefix(dir).unwrap_or(&f).display().to_string(), vfs.read_to_string(&f).ok()?)))
+            .collect();
+        // The app's own code may set it too: read after the configuration, which runs first.
+        let code = sources.iter().filter_map(|s| {
+            let path = Path::new(&s.path).strip_prefix(dir).ok()?.to_str()?;
+            (path.ends_with(".rb") && (path.starts_with("app/") || path.starts_with("lib/"))).then_some((path, s.text.as_str()))
+        });
+        super::active_model_serializer_config::Config::read(texts.iter().map(|(p, t)| (p.as_str(), t.as_str())).chain(code))
+    };
+    super::active_model_serializer::lower_active_model_serializers(&mut app, &sources, &serializer_config)?;
     super::active_model_serializer_08::lower(&mut app, &sources)?;
     // After it, not before: `Current`'s own `delegate` reads an
     // ATTRIBUTE's ivar, which that pass has the declarations for. What

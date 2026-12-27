@@ -31,6 +31,8 @@
 //! `SerializableResource.new(x, serializer: S, scope: u)` outside a render,
 //! read with `as_json`, `serializable_hash` or `to_json` where it is built or
 //! through one local, is rewritten the same way ([`rewrite_resources`]).
+//! What names no adapter goes through the configured one
+//! ([`super::active_model_serializer_config`]).
 //!
 //! The gem itself is never needed at run time: the class loses its
 //! `ActiveModel::Serializer` parent, and the class-body calls ingest
@@ -51,6 +53,7 @@ use crate::span::{FileId, SourceFile, Span};
 
 use crate::lower::as_json_poro::{AMS_JSON, ROOTED_HASH, ROOTED_JSON};
 
+use super::active_model_serializer_config::{Adapter, Config, Configured};
 use super::util::{constant_id_str, flatten_statements, symbol_value};
 use super::{IngestError, IngestResult};
 
@@ -92,25 +95,8 @@ struct ResourceReads {
 #[derive(Clone, Default)]
 struct ResourceOptions {
     scope_name: Option<String>,
-    adapter: Adapter,
+    adapter: Option<Adapter>,
     root: bool,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Default)]
-enum Adapter {
-    #[default]
-    Attributes,
-    Json,
-}
-
-impl Adapter {
-    fn named(name: &str) -> Option<Self> {
-        match name {
-            "attributes" => Some(Self::Attributes),
-            "json" => Some(Self::Json),
-            _ => None,
-        }
-    }
 }
 
 enum Given<'a> {
@@ -124,8 +110,8 @@ impl ResourceOptions {
         match (key, value) {
             ("scope_name", Given::Name(name)) => self.scope_name = Some(name.to_string()),
             ("adapter", Given::Name(name)) => {
-                let Some(adapter) = Adapter::named(name) else { return false };
-                self.adapter = adapter;
+                self.adapter = Adapter::named(name);
+                return self.adapter.is_some();
             }
             ("root", Given::Name(_)) => self.root = true,
             ("root", Given::Off) => {}
@@ -141,6 +127,12 @@ struct Site {
     json: bool,
     at: String,
     place: (FileId, u32),
+}
+
+#[derive(Clone)]
+struct Rendered {
+    at: String,
+    collection: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -177,10 +169,10 @@ struct Collected {
 
 impl Collected {
     // Not per site: the lowered reader would answer at a site that gives no `scope_name:`, where the gem raises NameError.
-    fn resource_reads(&self, sites: &[Site], rendered: bool) -> Result<ResourceReads, String> {
-        let mut out = ResourceReads::default();
+    fn resource_reads(&self, sites: &[Site], rendered: bool, configured: Adapter) -> Result<ResourceReads, String> {
+        let mut out = ResourceReads { rooted: rendered && configured == Adapter::Json, ..Default::default() };
         for Site { options, hash, json, at, .. } in sites {
-            if options.adapter == Adapter::Json {
+            if options.adapter.unwrap_or(configured) == Adapter::Json {
                 out.rooted |= *hash || *json;
                 out.rooted_json |= *json;
                 out.root |= options.root;
@@ -227,7 +219,7 @@ impl ScopeReads {
     }
 }
 
-pub(super) fn lower_active_model_serializers(app: &mut crate::App, sources: &[SourceFile]) -> IngestResult<()> {
+pub(super) fn lower_active_model_serializers(app: &mut crate::App, sources: &[SourceFile], config: &Config) -> IngestResult<()> {
     if super::active_model_serializer_08::applies(app) {
         return Ok(());
     }
@@ -264,7 +256,7 @@ pub(super) fn lower_active_model_serializers(app: &mut crate::App, sources: &[So
     // The `SerializableResource.new(x, serializer: S)` sites the visit let
     // through, per serializer.
     let mut resource_sites: HashMap<ClassId, Vec<Site>> = HashMap::default();
-    let mut rendered: HashSet<ClassId> = HashSet::default();
+    let mut rendered: HashMap<ClassId, Rendered> = HashMap::default();
     let known: HashSet<String> = app.library_classes.iter().map(|c| c.name.0.as_str().to_string()).collect();
     for source in sources {
         // Not a template's text, which isn't Ruby: its compiled body is read below.
@@ -281,7 +273,7 @@ pub(super) fn lower_active_model_serializers(app: &mut crate::App, sources: &[So
             nesting: Vec::new(),
             found: HashMap::default(),
             resources: Vec::new(),
-            rendered: &mut rendered,
+            rendered: Vec::new(),
             held: Vec::new(),
         };
         ruby_prism::Visit::visit(&mut uses, &parsed.node());
@@ -298,6 +290,13 @@ pub(super) fn lower_active_model_serializers(app: &mut crate::App, sources: &[So
         for (id, offset, found) in uses.resources {
             let FoundResource { options, hash, json } = found;
             resource_sites.entry(id).or_default().push(Site { options, hash, json, at: place(offset), place: (file, offset as u32) });
+        }
+        for (id, offset, collection) in uses.rendered {
+            let at = place(offset);
+            let seen = rendered.entry(id).or_insert_with(|| Rendered { at: at.clone(), collection: None });
+            if collection {
+                seen.collection.get_or_insert(at);
+            }
         }
     }
     for view in &mut app.views {
@@ -320,6 +319,11 @@ pub(super) fn lower_active_model_serializers(app: &mut crate::App, sources: &[So
             used.entry(id.clone()).or_insert_with(|| site.at.clone());
         }
     }
+    let adapter = config.adapter();
+    let configured = match &adapter {
+        Configured::Read(adapter) => *adapter,
+        Configured::Unread(_) => Adapter::default(),
+    };
     for source in sources {
         if !source.text.contains(SERIALIZER) {
             continue;
@@ -347,7 +351,12 @@ pub(super) fn lower_active_model_serializers(app: &mut crate::App, sources: &[So
             match collect_fields(&class, source) {
                 Ok(collected) => {
                     let sites = resource_sites.get(&id).map(Vec::as_slice).unwrap_or(&[]);
-                    match collected.resource_reads(sites, rendered.contains(&id)) {
+                    let render = rendered.get(&id);
+                    if let Some(reason) = config_refusal(config, &adapter, sites, render) {
+                        refused.insert(id, refuse(source, offset, &reason));
+                        continue;
+                    }
+                    match collected.resource_reads(sites, render.is_some(), configured) {
                         Err(at) => {
                             let reason = format!("used at {at} other than through `render json:`, which needs the gem's class");
                             refused.insert(id, refuse(source, offset, &reason));
@@ -417,24 +426,42 @@ pub(super) fn lower_active_model_serializers(app: &mut crate::App, sources: &[So
     let scoped: HashMap<String, ScopeReads> =
         decls.iter().filter(|(_, d)| d.reads.any()).map(|(id, d)| (id.0.as_str().to_string(), d.reads)).collect();
     let devise = devise_user(app, sources);
-    rewrite_scoped_renders(app, &scoped, devise);
+    rewrite_scoped_renders(app, &scoped, devise, configured);
     let lowered: HashSet<String> =
         decls.iter().filter(|(_, d)| !d.reads.any()).map(|(id, _)| id.0.as_str().to_string()).collect();
     for controller in &mut app.controllers {
         for action in controller.actions_mut() {
-            rewrite_renders(&mut action.body, &lowered);
+            rewrite_renders(&mut action.body, &lowered, configured);
         }
     }
     // A resource passes the scope it is given and no other, so a
     // serializer that reads `scope` reads nil at one with none, as
     // `S.new(x)` does.
     let lowered: HashMap<String, ScopeReads> = decls.iter().map(|(id, d)| (id.0.as_str().to_string(), d.reads)).collect();
-    for_each_resource_body(app, &mut |body| rewrite_resources(body, &lowered, &held));
+    for_each_resource_body(app, &mut |body| rewrite_resources(body, &lowered, &held, configured));
     Ok(())
 }
 
 fn is_template(path: &str) -> bool {
     path.contains("views/") && !path.ends_with(".rb")
+}
+
+fn config_refusal(config: &Config, adapter: &Configured, sites: &[Site], render: Option<&Rendered>) -> Option<String> {
+    let first = render.map(|r| r.at.as_str()).or_else(|| sites.first().map(|s| s.at.as_str()))?;
+    if let Some(at) = config.transforms_keys() {
+        return Some(format!("used at {first} under the `key_transform` set at {at}, which is outside the subset"));
+    }
+    match adapter {
+        Configured::Unread(at) => {
+            let used = render.map(|r| &r.at).or_else(|| sites.iter().find(|s| s.options.adapter.is_none()).map(|s| &s.at))?;
+            Some(format!("used at {used} through the adapter set at {at}: only a literal `:attributes` or `:json` is in the subset"))
+        }
+        Configured::Read(Adapter::Json) => {
+            let at = render?.collection.as_ref()?;
+            Some(format!("rendered at {at} with `each_serializer:` under the json adapter, which reads the root from the collection"))
+        }
+        Configured::Read(Adapter::Attributes) => None,
+    }
 }
 
 fn view_uses(
@@ -753,17 +780,17 @@ fn synthesize(class: &mut LibraryClass, decl: &Decl) -> IngestResult<()> {
 /// `render json: x, serializer: S` → `render json: S.new(x).serializable_hash`;
 /// `each_serializer:` → `x.map { |item| S.new(item).serializable_hash }`.
 /// A render with another serializer option is left as it is.
-fn rewrite_renders(expr: &mut Expr, lowered: &HashSet<String>) {
-    rewrite_renders_with(expr, &|class| lowered.contains(class).then_some(None));
+fn rewrite_renders(expr: &mut Expr, lowered: &HashSet<String>, adapter: Adapter) {
+    rewrite_renders_with(expr, adapter, &|class| lowered.contains(class).then_some(None));
 }
 
 /// The render rewrite, `scope_of` answering for each serializer whether
 /// the render is taken (`None`: left as it was) and the `scope:` it passes
 /// (`Some(None)`: none, so the serializer's scope is nil).
-fn rewrite_renders_with(expr: &mut Expr, scope_of: &dyn Fn(&str) -> Option<Option<Expr>>) {
+fn rewrite_renders_with(expr: &mut Expr, adapter: Adapter, scope_of: &dyn Fn(&str) -> Option<Option<Expr>>) {
     let mut taken = HashSet::default();
     names_in(expr, &mut taken);
-    rewrite_renders_in(expr, scope_of, &taken);
+    rewrite_renders_in(expr, adapter, scope_of, &taken);
 }
 
 /// Every name `expr` reads, writes or binds: a binding the rewrite adds
@@ -797,8 +824,8 @@ fn fresh(base: &str, taken: &HashSet<String>) -> String {
     (2..).map(|n| format!("{base}_{n}")).find(|name| !taken.contains(name)).unwrap_or_default()
 }
 
-fn rewrite_renders_in(expr: &mut Expr, scope_of: &dyn Fn(&str) -> Option<Option<Expr>>, taken: &HashSet<String>) {
-    expr.node.for_each_child_mut(&mut |c| rewrite_renders_in(c, scope_of, taken));
+fn rewrite_renders_in(expr: &mut Expr, adapter: Adapter, scope_of: &dyn Fn(&str) -> Option<Option<Expr>>, taken: &HashSet<String>) {
+    expr.node.for_each_child_mut(&mut |c| rewrite_renders_in(c, adapter, scope_of, taken));
     let ExprNode::Send { recv: None, method, args, .. } = &mut *expr.node else { return };
     if method.as_str() != "render" || args.len() != 1 {
         return;
@@ -879,7 +906,7 @@ fn rewrite_renders_in(expr: &mut Expr, scope_of: &dyn Fn(&str) -> Option<Option<
             let key = Expr::new(span, ExprNode::Lit { value: Literal::Sym { value: Symbol::from("scope") } });
             args.push(Expr::new(span, ExprNode::Hash { entries: vec![(key, scope.clone())], kwargs: false }));
         }
-        send(Some(send(Some(class_expr()), "new", args, None)), "serializable_hash", vec![], None)
+        send(Some(send(Some(class_expr()), "new", args, None)), Answer::Hash.method(adapter), vec![], None)
     };
     let rendered = if collection {
         let item = Symbol::from(fresh("ams_item", taken).as_str());
@@ -1003,22 +1030,22 @@ fn each_resource(expr: &mut Expr, held: &HashSet<(FileId, u32)>, f: &mut dyn FnM
 /// values as read), and under the json adapter that Hash under its root;
 /// `to_json` is either as text. A resource in a local becomes the
 /// serializer there: the gem reads the attributes again at each call too.
-fn rewrite_resources(expr: &mut Expr, lowered: &HashMap<String, ScopeReads>, held: &HashSet<(FileId, u32)>) {
+fn rewrite_resources(expr: &mut Expr, lowered: &HashMap<String, ScopeReads>, held: &HashSet<(FileId, u32)>, configured: Adapter) {
     if let ExprNode::Seq { exprs } = &mut *expr.node {
         for i in 0..exprs.len() {
             let ExprNode::Assign { target: crate::expr::LValue::Var { name, .. }, value } = &mut *exprs[i].node else { continue };
             if !held.contains(&(value.span.file, value.span.start)) {
                 continue;
             }
-            let Some((instance, adapter)) = serializer_new(value, lowered) else { continue };
+            let Some((instance, adapter)) = serializer_new(value, lowered, configured) else { continue };
             *value = instance;
             let name = name.clone();
             exprs[i + 1..].iter_mut().for_each(|e| read_local(e, &name, adapter));
         }
     }
-    expr.node.for_each_child_mut(&mut |c| rewrite_resources(c, lowered, held));
+    expr.node.for_each_child_mut(&mut |c| rewrite_resources(c, lowered, held, configured));
     let Some((resource, answer)) = answer_read(expr) else { return };
-    let Some((instance, adapter)) = serializer_new(resource, lowered) else { return };
+    let Some((instance, adapter)) = serializer_new(resource, lowered, configured) else { return };
     *expr = Expr::new(
         expr.span,
         ExprNode::Send { recv: Some(instance), method: Symbol::from(answer.method(adapter)), args: vec![], block: None, parenthesized: true },
@@ -1036,10 +1063,10 @@ fn read_local(expr: &mut Expr, name: &Symbol, adapter: Adapter) {
     }
 }
 
-fn serializer_new(resource: &Expr, lowered: &HashMap<String, ScopeReads>) -> Option<(Expr, Adapter)> {
+fn serializer_new(resource: &Expr, lowered: &HashMap<String, ScopeReads>, configured: Adapter) -> Option<(Expr, Adapter)> {
     let ResourceRead { class, serializer, value, entries, options } = resource_new(resource)?;
     let reads = lowered.get(&class)?;
-    let adapter = options.adapter;
+    let adapter = options.adapter.unwrap_or(configured);
     // S as written, a leading `::` kept: inside `module Api`,
     // `::ArticleSerializer` is the top-level class, not `Api::ArticleSerializer`.
     let ExprNode::Const { path } = &*serializer.node else { return None };
@@ -1192,7 +1219,7 @@ struct OtherUses<'a> {
     /// Each `SerializableResource.new(x, serializer: S)` let through, with
     /// its offset: a use unless the rewrite reaches it.
     resources: Vec<(ClassId, usize, FoundResource)>,
-    rendered: &'a mut HashSet<ClassId>,
+    rendered: Vec<(ClassId, usize, bool)>,
     held: Vec<(usize, Vec<Answer>)>,
 }
 
@@ -1327,7 +1354,8 @@ impl<'pr> ruby_prism::Visit<'pr> for OtherUses<'_> {
                                 {
                                     let path = super::util::constant_path_of(&assoc.value()).unwrap_or_default();
                                     let ids = self.named(&path, is_rooted(&assoc.value()));
-                                    self.rendered.extend(ids);
+                                    let collection = key.as_deref() == Some("each_serializer");
+                                    self.rendered.extend(ids.into_iter().map(|id| (id, offset, collection)));
                                     continue;
                                 }
                                 self.visit(&assoc.value());
@@ -1626,7 +1654,7 @@ fn controller_scope(chain: &[&crate::dialect::Controller]) -> ControllerScope {
 /// a concern declares, or whose `current_user` would be Devise's under a
 /// mapping other than a plain `devise_for :users`, is left as written,
 /// and reported.
-fn rewrite_scoped_renders(app: &mut crate::App, scoped: &HashMap<String, ScopeReads>, devise: DeviseUser) {
+fn rewrite_scoped_renders(app: &mut crate::App, scoped: &HashMap<String, ScopeReads>, devise: DeviseUser, adapter: Adapter) {
     if scoped.is_empty() {
         return;
     }
@@ -1720,7 +1748,7 @@ fn rewrite_scoped_renders(app: &mut crate::App, scoped: &HashMap<String, ScopeRe
                     ExprNode::Send { recv: None, method: Symbol::from(name), args: vec![], block: None, parenthesized: false },
                 )
             };
-            rewrite_renders_with(&mut action.body, &|class| {
+            rewrite_renders_with(&mut action.body, adapter, &|class| {
                 let reads = scoped.get(class)?;
                 // An unknown input leaves the render as written.
                 let (scope, has_current_user, own_scope) = plan?;

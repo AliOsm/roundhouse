@@ -1,15 +1,53 @@
-//! `SerializableResource`'s `to_json`, `serializable_hash`, `root:` and
-//! a resource kept in a local, against what active_model_serializers 0.10.16
-//! answers.
+//! `SerializableResource`'s `to_json`, `serializable_hash`, `root:`, a
+//! resource kept in a local or read in a view, and
+//! `ActiveModelSerializers.config.adapter`, against what
+//! active_model_serializers 0.10.16 answers.
 
 use super::emit_and_run;
 use super::serializable_resource_answers_app as answers;
+
+const RENDERS: &str = r#"class CardsController < ApplicationController
+  def show
+    render json: Article.first, serializer: PlainSerializer
+  end
+end
+"#;
 
 #[test]
 fn a_serializable_resource_answers_as_the_gem_does() {
     let run = answers::overlay().run_ruby(&format!("{}{}", answers::CHECK, answers::ASSERTIONS));
     run.assert_passes();
     assert!(run.stdout.contains("resource answers OK"), "stdout:\n{}\nstderr:\n{}", run.stdout, run.stderr);
+}
+
+#[test]
+fn a_configured_json_adapter_roots_a_resource() {
+    let run = answers::configured("ActiveModelSerializers.config.adapter = :json\n")
+        .run_ruby(&format!("{}{}", answers::CHECK, answers::CONFIGURED_ASSERTIONS));
+    run.assert_passes();
+    assert!(run.stdout.contains("configured adapter OK"), "stdout:\n{}\nstderr:\n{}", run.stdout, run.stderr);
+}
+
+#[test]
+fn a_configured_json_adapter_roots_a_render() {
+    answers::configured("ActiveModel::Serializer.config.adapter = :json\n")
+        .write("app/controllers/cards_controller.rb", RENDERS)
+        .edit("config/routes.rb", "  resources :articles do", "  get \"card\" => \"cards#show\"\n  resources :articles do")
+        .write(
+            "test/controllers/cards_controller_test.rb",
+            r#"require "test_helper"
+
+class CardsControllerTest < ActionDispatch::IntegrationTest
+  test "the root" do
+    get "/card"
+    article = Article.first
+    assert_equal({ "article" => { "id" => article.id, "title" => article.title } }, JSON.parse(response.body))
+  end
+end
+"#,
+        )
+        .run_test("test/controllers/cards_controller_test.rb")
+        .assert_passes();
 }
 
 /// A view's text is a template, not Ruby the source walk reads: the use there emitted a call on the gem's class.

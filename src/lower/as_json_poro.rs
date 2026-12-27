@@ -97,7 +97,7 @@ pub fn rooted_resources(app: &App, target: crate::build_target::BuildTarget) -> 
                 m.name_span,
                 Some(crate::ident::Symbol::from(target.as_str())),
                 "SerializableResource under `adapter: :json`",
-                "its root is named by the object's class at run time; the ruby and spinel targets write it",
+                "its root, as a render's under `config.adapter = :json`, is named at run time; the ruby and spinel targets write it",
             )
         })
         .collect()
