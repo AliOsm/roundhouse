@@ -239,6 +239,65 @@ fn rewrite(e: &mut Expr, names: &[Symbol], own: Option<&Symbol>) {
     }
 }
 
+/// `request.variant` is an `ActiveSupport::ArrayInquirer`: `phone?` asks whether the list has it, and `any?(:tablet)` whether
+/// it has one of those. Read from the request, or from a local that holds nothing else.
+pub(super) fn name_request_variant(app: &mut App) {
+    fn reads(e: &Expr) -> bool {
+        matches!(&*e.node, ExprNode::Send { recv: Some(request), method, args, .. }
+            if method.as_str() == "variant" && args.is_empty()
+                && matches!(&*request.node, ExprNode::Send { recv: None, method, args, .. } if method.as_str() == "request" && args.is_empty()))
+    }
+    fn assigned(e: &Expr, held: &mut Vec<Symbol>, other: &mut Vec<Symbol>) {
+        if let ExprNode::Assign { target: LValue::Var { name, .. }, value } = &*e.node {
+            if reads(value) { held.push(name.clone()) } else { other.push(name.clone()) }
+        }
+        e.node.for_each_child(&mut |c| assigned(c, held, other));
+    }
+    fn walk(e: &mut Expr, held: &[Symbol]) {
+        e.node.for_each_child_mut(&mut |c| walk(c, held));
+        let span = e.span;
+        let ExprNode::Send { recv: Some(recv), method, args, block: None, .. } = &mut *e.node else { return };
+        if !reads(recv) && !matches!(&*recv.node, ExprNode::Var { name, .. } if held.contains(name)) {
+            return;
+        }
+        let has = |of: Expr| Expr::new(span, ExprNode::Send {
+            recv: Some(recv.clone()), method: Symbol::from("include?"), args: vec![of], block: None, parenthesized: true,
+        });
+        let symbol = |of: &Expr| match &*of.node {
+            ExprNode::Lit { value: Literal::Sym { .. } } => of.clone(),
+            _ => Expr::new(span, ExprNode::Send {
+                recv: Some(of.clone()), method: Symbol::from("to_sym"), args: Vec::new(), block: None, parenthesized: false,
+            }),
+        };
+        let asked = if method.as_str() == "any?" && !args.iter().any(|a| matches!(&*a.node, ExprNode::Splat { .. })) {
+            args.iter().map(|a| has(symbol(a))).reduce(|left, right| Expr::new(span, ExprNode::BoolOp {
+                op: crate::expr::BoolOpKind::Or, surface: crate::expr::BoolOpSurface::Symbol, left, right,
+            }))
+        } else {
+            method
+                .as_str()
+                .strip_suffix('?')
+                .filter(|name| args.is_empty() && !matches!(*name, "any" | "empty" | "present" | "blank" | "nil" | "none" | "one" | "all" | "frozen"))
+                .map(|name| has(Expr::new(span, ExprNode::Lit { value: Literal::Sym { value: Symbol::from(name) } })))
+        };
+        if let Some(asked) = asked {
+            *e = asked;
+        }
+    }
+    let rewrite = |body: &mut Expr| {
+        let (mut held, mut other) = (Vec::new(), Vec::new());
+        assigned(body, &mut held, &mut other);
+        held.retain(|n| !other.contains(n));
+        walk(body, &held);
+    };
+    for body in app.controllers.iter_mut().flat_map(bodies_mut) {
+        rewrite(body);
+    }
+    for view in &mut app.views {
+        rewrite(&mut view.body);
+    }
+}
+
 /// `request.method` is `Object#method` where the runtime's request is not the Rack one, and `client_method` the verb it means.
 pub(super) fn name_request_method(app: &mut App) {
     fn walk(e: &mut Expr) {
