@@ -137,12 +137,11 @@ impl ClassBody {
         }
     }
 
-    /// `run`, which the call at `call` made, in place of the call. With no
-    /// such statement, only the writes and calls, which no other list holds.
-    pub fn replace(&mut self, call: Span, run: Vec<BodyStatement>) {
-        let Some(i) = self.0.iter().position(|s| s.span() == call) else {
-            return self.insert(run.into_iter().filter(|s| !s.is_position()));
-        };
+    /// `run`, which the call at `index` of [`ClassBody::calls`] made, in place
+    /// of the call. By index, as several calls may be written at one place.
+    pub fn replace_call(&mut self, index: usize, run: Vec<BodyStatement>) {
+        let found = self.0.iter().enumerate().filter(|(_, s)| s.call().is_some()).nth(index);
+        let Some((i, call)) = found.map(|(i, s)| (i, s.span())) else { return };
         // A call a Concern's block made runs where the block does.
         let there = self.0[i].at;
         let moved = |s: BodyStatement| if there == call.start { s } else { BodyStatement { at: there, ..s } };

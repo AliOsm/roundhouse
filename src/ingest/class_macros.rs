@@ -570,8 +570,8 @@ pub(crate) fn expand_class_macros(app: &mut App, sources: &[SourceFile], mention
         let mut consumed: HashSet<usize> = HashSet::default();
         let mut expanded: HashMap<Symbol, usize> = HashMap::default();
         let mut failed: HashSet<Symbol> = HashSet::default();
-        // By the call: its index, and what it ran on the class, in order.
-        let mut ran_at: Vec<(usize, Span, Vec<BodyStatement>)> = Vec::new();
+        // By the call's index: what it ran on the class, in order.
+        let mut ran_at: HashMap<usize, Vec<BodyStatement>> = HashMap::default();
         for (index, expr) in lc.calls().enumerate() {
             let mut made: Vec<LibraryClass> = Vec::new();
             let ExprNode::Send { recv, method, args, block, .. } = &*expr.node else { continue };
@@ -740,7 +740,7 @@ pub(crate) fn expand_class_macros(app: &mut App, sources: &[SourceFile], mention
                 let mut ran: Vec<(usize, BodyStatement)> = statements.chain(methods).collect();
                 ran.sort_by_key(|(index, _)| *index);
                 let ran = ran.into_iter().map(|(_, statement)| statement).collect();
-                ran_at.push((index, expr.span, ran));
+                ran_at.insert(index, ran);
                 slot_constants.extend(slots);
                 Ok(())
             });
@@ -794,11 +794,14 @@ pub(crate) fn expand_class_macros(app: &mut App, sources: &[SourceFile], mention
         lc.methods.retain(|m| !(m.receiver == MethodReceiver::Class && spent.contains(&m.name)) && !added.iter().any(|a| a.name == m.name && a.receiver == m.receiver));
         lc.methods.extend(added);
         lc.constants.extend(slot_constants);
-        // A call taken in without running anything goes; the others are replaced by what they ran.
-        let replaced: HashSet<usize> = ran_at.iter().map(|(index, ..)| *index).collect();
-        lc.remove_calls(&consumed.difference(&replaced).copied().collect::<Vec<_>>());
-        for (_, call, ran) in ran_at {
-            lc.ran.replace(call, ran);
+        // A call taken in is replaced by what it ran, or goes. From the last, so that the indices still to do hold.
+        let mut taken: Vec<usize> = consumed.iter().copied().collect();
+        taken.sort_unstable();
+        for index in taken.into_iter().rev() {
+            match ran_at.remove(&index) {
+                Some(ran) => lc.ran.replace_call(index, ran),
+                None => lc.remove_calls(&[index]),
+            }
         }
     }
     app.library_classes.extend(made_added);

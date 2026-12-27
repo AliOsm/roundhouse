@@ -43,3 +43,33 @@ fn an_alias_copies_the_concerns_delegator_in_force_at_its_line() {
     .run_ruby("got = [Holder.new.name, Holder.new.title]\nraise got.inspect unless got == [\"alpha\", \"beta\"]\nputs \"ALL OK\"\n")
     .assert_passes();
 }
+
+// Every call a `class_eval` loop's strings make is placed at the loop.
+#[test]
+fn a_macro_in_a_loop_leaves_the_calls_written_with_it() {
+    real_blog()
+        .write(
+            "app/services/base.rb",
+            "class Base\n  def self.seen = @seen ||= []\n  def self.note = seen << 'note'\n  def self.make(n)\n    define_method(n) { n }\n  end\nend\n",
+        )
+        .write("app/services/shop.rb", "class Shop < Base\n  %w[a b].each { |n| class_eval \"note; make :#{n}\" }\nend\n")
+        .run_ruby("got = [Shop.seen, Shop.new.a, Shop.new.b]\nraise got.inspect unless got == [[\"note\", \"note\"], :a, :b]\nputs \"ALL OK\"\n")
+        .assert_passes();
+}
+
+#[test]
+fn a_repeated_extend_keeps_the_first_ones_place() {
+    real_blog()
+        .write(
+            "app/services/marks.rb",
+            "module A\n  def tag = 'a'\nend\nmodule B\n  def tag = 'b'\nend\nmodule Hook\n  def self.included(base)\n    base.instance_eval do\n      extend self\n    end\n  end\nend\nmodule Both\n  def self.included(base)\n    base.instance_eval do\n      extend A\n      extend B\n    end\n  end\nend\n",
+        )
+        .write("app/services/user.rb", "module User_\n  include Both\nend\n")
+        .write(
+            "app/models/concerns/carry.rb",
+            "module Carry\n  extend ActiveSupport::Concern\n\n  included do\n    extend A\n  end\nend\n",
+        )
+        .write("app/services/parser.rb", "module Parser\n  include Hook\n  extend B\n  include Carry\n  extend B\nend\n")
+        .run_ruby("raise Parser.tag.inspect unless Parser.tag == \"a\"\nputs \"ALL OK\"\n")
+        .assert_passes();
+}

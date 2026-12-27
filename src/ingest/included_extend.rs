@@ -90,6 +90,12 @@ pub(super) fn splice_included_extends(app: &mut App) {
         let body_extends: Vec<ClassId> =
             lc.calls().filter_map(|e| extend_const(e, &names)).filter(|id| hook_extended.contains(id)).collect();
         extends.extend(body_extends.iter().cloned().map(Extend::Module));
+        // Ruby ignores an `extend` of a module already extended, which keeps its first place.
+        let mut seen: HashSet<ClassId> = HashSet::default();
+        extends.retain(|e| match e {
+            Extend::Module(id) => seen.insert(id.clone()),
+            Extend::Itself => true,
+        });
         // Not `extend self` in a module something includes: moving its instance methods would take them from the includer.
         let itself_blocked = extends.iter().any(|e| matches!(e, Extend::Itself)) && included.contains(&lc.name);
         if extends.is_empty() || itself_blocked || !extends.iter().all(|e| matches!(e, Extend::Itself) || spliceable(e, &snapshot)) {
