@@ -49,11 +49,24 @@ fn a_symbol_names_the_requests_key_on_params_a_model_is_handed() {
 fn a_symbol_names_the_requests_key_on_params_a_model_is_handed_on_spinel() {
     let script = format!(
         "options = {{ \"scope\" => \"published\", \"admin\" => \"1\", \"filter\" => {{ \"state\" => \"open\" }} }}\n\
-         got = Article.search(options)\nraise got unless got == {EXPECTED:?}\nraise \"draft\" unless Article.draft({{ title: \"T\" }}) == \"T\"\nputs \"keys passed\"\n"
+         got = Article.search(options)\nraise got unless got == {EXPECTED:?}\nraise \"draft\" unless Article.draft(SearchesArticleParams.from_raw({{ \"article\" => {{ \"title\" => \"T\" }} }})) == \"T\"\nputs \"keys passed\"\n"
     );
     let run = search().run_spinel(&script);
     run.assert_passes();
     assert!(run.stdout.contains("keys passed"), "{}", run.stdout);
+}
+
+/// The permitted params themselves: `merge` answered NoMethodError where only the model merged them.
+#[test]
+fn a_model_merges_into_the_permitted_params_it_is_handed() {
+    let model = "\n  def self.search(attributes)\n    [attributes.merge(position: 3)[:title], attributes.merge(title: \"mine\")[:title], attributes[:title]].inspect\n  end\n";
+    searching(model, "  def show\n    render plain: Article.search(params.require(:article).permit(:title))\n  end\n", "")
+        .write(
+            "test/controllers/searches_controller_test.rb",
+            "require \"test_helper\"\n\nclass SearchesControllerTest < ActionDispatch::IntegrationTest\n  test \"merge\" do\n    get \"/search?article[title]=theirs\"\n    assert_equal '[\"theirs\", \"mine\", \"theirs\"]', response.body\n  end\nend\n",
+        )
+        .run_test("test/controllers/searches_controller_test.rb")
+        .assert_passes();
 }
 
 /// `Article.search` (and what `model` adds beside it) over the params of `GET /search`, called as `action` writes it.
