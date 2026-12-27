@@ -33,6 +33,10 @@ class KeyedRecord < ApplicationRecord
   self.abstract_class = true
   self.primary_key = "key"
 end
+# file app/models/bolt.rb
+class Bolt < ApplicationRecord
+  audited
+end
 # file app/models/part.rb
 class Part < KeyedRecord
   audited
@@ -97,7 +101,7 @@ class Recorder
   def self.keyed
     part = Part.create!(name: "p")
     part.update!(name: "q")
-    part.audits.map { |a| a.audited_changes.inspect }
+    part.audits.map { |a| a.audited_changes.inspect } << Bolt.create!(name: "b").audits.last.audited_changes.inspect
   end
 
   # A redacted value beside the last audit's: the touched column is in it, or the change a child's touch finds.

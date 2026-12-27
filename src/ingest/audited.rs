@@ -321,6 +321,12 @@ fn auditing(args: &[Expr], settings: &Settings, key: &str) -> Result<Auditing, S
     Ok(out)
 }
 
+/// The model's own `self.primary_key =`, another opening's or an ancestor's, or else the key its table is created with.
+fn key_of(model: &Model, app: &App) -> Symbol {
+    let created = || app.schema.tables.get(&model.table.0)?.columns.iter().find(|c| c.primary_key).map(|c| c.name.clone());
+    model.primary_key.clone().or_else(|| super::app::declared_primary_key(app, model)).or_else(created).unwrap_or_else(|| Symbol::from("id"))
+}
+
 /// The model code the macros stand for.
 fn source_of(model: &Model, calls: &[(usize, String, Vec<Expr>)], settings: &Settings, json: bool, app: &App) -> Result<String, String> {
     let class = &settings.class;
@@ -346,7 +352,7 @@ fn source_of(model: &Model, calls: &[(usize, String, Vec<Expr>)], settings: &Set
         if model.body.iter().any(encrypts) {
             return Err("it encrypts a column, which the gem hides".into());
         }
-        body.push_str(&methods_of(model, &auditing(args, settings, super::app::declared_primary_key(app, model).as_ref().map_or("id", |key| key.as_str()))?, class, app)?);
+        body.push_str(&methods_of(model, &auditing(args, settings, key_of(model, app).as_str())?, class, app)?);
     }
     let name = model.name.0.as_str();
     Ok(format!("class {name} < {base}\n  self.table_name = \"{}\"\n{body}end\n", model.table.0.as_str()))
