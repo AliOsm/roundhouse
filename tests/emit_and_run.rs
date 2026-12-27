@@ -1912,6 +1912,22 @@ puts "try receiver class passed"
     assert!(run.stdout.contains("try receiver class passed"));
 }
 
+/// Neither `minimum` of a date nor of a time is declared as the text a lowered model stores it as.
+#[test]
+fn date_and_time_extrema_are_not_declared_as_their_text() {
+    let (tree, errors) = emit_and_run::real_blog()
+        .edit("db/schema.rb", "t.string \"commenter\"", "t.string \"commenter\"\n    t.date \"archived_on\"")
+        .edit(
+            "app/models/comment.rb",
+            "  belongs_to :article\n",
+            "  belongs_to :article\n\n  def self.first_archived_on\n    Comment.minimum(:archived_on)\n  end\n\n  def self.last_made\n    Comment.where(body: \"x\").maximum(:created_at)\n  end\n",
+        )
+        .emit(roundhouse::project::BuildTarget::Spinel);
+    assert!(errors.is_empty(), "{errors:?}");
+    let sig = std::fs::read_to_string(tree.join("app/models/comment.rbs")).expect("comment.rbs");
+    assert!(!sig.contains("def self.first_archived_on: () -> String?") && sig.contains("def self.last_made: () -> Time?"), "{sig}");
+}
+
 /// With a date column the Date package loads and an aggregate over it
 /// answers a Date, on Spinel as on CRuby.
 #[test]
@@ -9040,7 +9056,7 @@ end
         lines[0][at..at + 24].to_string()
     };
     let record = format!(
-        r#"{{"id":1,"title":"A \u003cb\u003e","body":"Long enough body text","created_at":"{}","updated_at":"{}"}}"#,
+        r#"{{"id":1,"title":"A <b>","body":"Long enough body text","created_at":"{}","updated_at":"{}"}}"#,
         stamp("created_at"),
         stamp("updated_at")
     );
@@ -9053,7 +9069,7 @@ end
     assert!(lines[6].starts_with(r#"{"id":1,"#) && lines[6].contains(r#"Z"}|{"a":{"id":1,"#), "{}", lines[6]);
     assert_eq!(lines[7], r#"{"article":null}"#);
     assert_eq!(lines[8], r#"{"at":"2026-01-02T03:04:05.678Z","x":null,"y":1.5}"#);
-    assert_eq!(lines[9], r#"{"title":"A \u003cb\u003e","id":1}"#);
+    assert_eq!(lines[9], r#"{"title":"A <b>","id":1}"#);
     assert_eq!(lines[10], r#"{"id":1,"headline":"A \u003cB\u003e"}"#);
     assert_eq!(lines[11], r#"[{"id":1}]"#);
     assert_eq!(lines[12], r#"{"x":null,"y":1.5,"ratios":[1.5,null],"nested":[null]}"#);

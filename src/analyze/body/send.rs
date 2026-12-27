@@ -496,7 +496,20 @@ impl<'a> BodyTyper<'a> {
             }
             _ => return None,
         };
-        let value_ty = self.classes().get(model)?.attributes.fields.get(&column)?.clone();
+        let class = self.classes().get(model)?;
+        let mut value_ty = class.attributes.fields.get(&column)?.clone();
+        // Not the text a lowered model stores a date or time as: the relation casts it, as the reader does.
+        if *value_ty.peel_nilable() == Ty::Str {
+            let read = match class.instance_methods.get(&column) {
+                Some(Ty::Fn(f)) => Some(&*f.ret),
+                other => other,
+            };
+            if let Some(read) = read.map(Ty::peel_nilable)
+                && matches!(read, Ty::Time | Ty::Date)
+            {
+                value_ty = read.clone();
+            }
+        }
         if method.as_str() == "average" {
             if matches!(recv_ty, Some(Ty::Class { .. })) && super::ClassInfo::source_class_method(self.classes(), model, method) {
                 return None;
