@@ -231,6 +231,7 @@ impl Pass {
                 *method = Symbol::from(READ_OR_NIL);
             }
             ("pow", Some(Ty::Int | Ty::Float), [_], None) => *method = Symbol::from("**"),
+            ("entries", Some(Ty::Array { .. } | Ty::Hash { .. }), [], None) => *method = Symbol::from("to_a"),
             ("*", Some(Ty::Array { .. }), [sep], None) if matches!(sep.ty, Some(Ty::Str)) => *method = Symbol::from("join"),
             ("sum", Some(Ty::Array { .. }), [], Some(b)) if !self.typescript && !self.crystal => {
                 let ExprNode::Lambda { body, .. } = &*b.node else { return };

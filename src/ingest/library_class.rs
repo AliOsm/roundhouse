@@ -4767,6 +4767,7 @@ fn walk_decl_body_hosted<'pr>(
         // Not dropped with the body's other locals: a constant built from them (fugit's `NHOURS = sixties[0, 13]…`) replays their writes ahead of its value.
         if !const_locals.is_empty()
             && statement.as_constant_write_node().is_none()
+            && !statement.as_multi_write_node().is_some_and(|write| super::multi_constants::names_constant(&write))
             && statement.as_def_node().is_none()
             && reads_local(&statement, &const_locals)
         {
@@ -4780,6 +4781,17 @@ fn walk_decl_body_hosted<'pr>(
             exprs.push(ingest_expr(&cw.value(), file)?);
             let span = exprs.last().map(|e| e.span).unwrap_or_else(crate::span::Span::synthetic);
             out.constants.push((Symbol::from(constant_id_str(&cw.name())), Expr::new(span, ExprNode::Seq { exprs })));
+            continue;
+        }
+        if reads_local(&statement, &const_locals)
+            && let Some(writes) = class_side.local_multi_write(&statement)
+        {
+            for (name, value) in writes {
+                let mut exprs = if reads_local(&value, &const_locals) { local_history.clone() } else { Vec::new() };
+                exprs.push(ingest_expr(&value, file)?);
+                let span = exprs.last().map(|e| e.span).unwrap_or_else(crate::span::Span::synthetic);
+                out.constants.push((name, Expr::new(span, ExprNode::Seq { exprs })));
+            }
             continue;
         }
         if let Some(writes) = computed_constant_multi_write(&statement, file)? {
@@ -10695,9 +10707,10 @@ fn constant_body_locals(statements: &[ruby_prism::Node<'_>]) -> Vec<String> {
     }
     let mut read = Vec::new();
     for s in statements {
-        if let Some(cw) = s.as_constant_write_node() {
+        let several = s.as_multi_write_node().filter(super::multi_constants::names_constant).map(|write| write.value());
+        if let Some(value) = s.as_constant_write_node().map(|cw| cw.value()).or(several) {
             for name in &written {
-                if !read.contains(name) && reads_local(&cw.value(), std::slice::from_ref(name)) {
+                if !read.contains(name) && reads_local(&value, std::slice::from_ref(name)) {
                     read.push(name.clone());
                 }
             }
