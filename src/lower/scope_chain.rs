@@ -6400,6 +6400,23 @@ fn lower_relation_args(
                                 *k.node = ExprNode::Lit { value: Literal::Sym { value: fk.clone() } };
                                 continue;
                             }
+                            // Not the key alone: a list's or a called value's rows of the other types would match too. Not the
+                            // switch either for a value that may be a list. A build from the conditions reads the record itself.
+                            let one_record = matches!(v.ty.as_ref().map(|t| t.clone().strip_nil()), Some(crate::ty::Ty::Class { .. }));
+                            if !(simple && one_record && !targets.is_empty())
+                                && matches!(canonical, "where" | "not" | "find_by" | "find_by!" | "exists?" | "rewhere")
+                            {
+                                let value = std::mem::replace(v, syn(span, ExprNode::Lit { value: Literal::Nil }));
+                                *v = syn(span, ExprNode::Send {
+                                    recv: Some(syn(span, ExprNode::Const { path: vec![Symbol::from("ActiveRecord"), Symbol::from("PolymorphicCondition")] })),
+                                    method: Symbol::from("new"),
+                                    args: vec![syn(span, ExprNode::Lit { value: Literal::Str { value: type_col.as_str().to_string() } }), value],
+                                    block: None,
+                                    parenthesized: true,
+                                });
+                                *k.node = ExprNode::Lit { value: Literal::Sym { value: fk.clone() } };
+                                continue;
+                            }
                             if simple && !targets.is_empty() {
                                 let type_value = crate::lower::model_to_library::polymorphic_type_switch(
                                     v.clone(),

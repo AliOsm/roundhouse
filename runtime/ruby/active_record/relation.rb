@@ -172,6 +172,22 @@ module ActiveRecord
     end
   end
 
+  # The value of `where(subject: value)` on a polymorphic belongs_to whose records only the run knows.
+  class PolymorphicCondition
+    def initialize(type_column, value)
+      @type_column = type_column
+      @value = value
+    end
+
+    def type_column
+      @type_column
+    end
+
+    def value
+      @value
+    end
+  end
+
   class Relation
     # `scoped` false is `Model.unscoped`: no default scope. Otherwise the
     # model's `default_scope { where(…) }` is added here, when the
@@ -795,6 +811,12 @@ module ActiveRecord
         whole = coded_column?(name) && @model._coded_forces_equality(name, val)
         next if val.is_a?(Relation) || val.is_a?(Range)
         next if name.include?(".")
+        if val.is_a?(PolymorphicCondition)
+          record = val.value
+          next unless record.is_a?(Base)
+          @scope_attributes = @scope_attributes.merge({ name.to_sym => record._primary_key_value, val.type_column.to_sym => record._polymorphic_type })
+          next
+        end
         if val.is_a?(Array) && !whole
           merge_seedable_scope({ name => val[0] }) if val.length == 1 && !val[0].is_a?(Array)
           next
@@ -5579,6 +5601,8 @@ module ActiveRecord
         end
         key = record_key(val)
         key.nil? ? "#{qcol} IS NULL" : "#{qcol} = #{bind_literal(key)}"
+      elsif val.is_a?(PolymorphicCondition)
+        polymorphic_predicate(col, qcol, val)
       elsif enum_column?(own)
         # An enum label held in a variable (the literal ones were cast
         # when the app was lowered): its stored value, and a label no
@@ -5778,6 +5802,29 @@ module ActiveRecord
     # scalar elements escape as-is. An empty list is Rails' none
     # predicate (`1=0`): never `IN ()`. Pure — NullRelation is set by
     # `mark_null!` from `none` / lasting positive `where` only.
+    # The rows of each of the records' types, as Rails' `PolymorphicArrayValue` groups them.
+    def polymorphic_predicate(col, qcol, condition)
+      value = condition.value
+      return "#{qcol} IS NULL" if value.nil?
+      type = "#{qcol[0, qcol.length - ActiveRecord.adapter.quote_column_name(own_column_name(col)).length]}#{ActiveRecord.adapter.quote_column_name(condition.type_column)}"
+      if value.is_a?(Relation)
+        return "(#{type} = #{bind_literal(value.model._polymorphic_type)} AND #{qcol} IN (#{value.to_subquery_sql}))"
+      end
+      records = value.is_a?(Base) ? [value] : value.to_a
+      ids = {}
+      records.each do |record|
+        name = record.is_a?(Base) ? record._polymorphic_type : ""
+        ids[name] = [] unless ids.key?(name)
+        ids[name] << (record.is_a?(Base) ? record_key(record) : record)
+      end
+      return "1=0" if ids.empty?
+      parts = []
+      ids.each do |name, keys|
+        parts << "(#{name == "" ? "#{type} IS NULL" : "#{type} = #{bind_literal(name)}"} AND #{list_predicate(col, qcol, keys)})"
+      end
+      "(#{parts.join(" OR ")})"
+    end
+
     def list_predicate(col, qcol, val)
       uuid = uuid_query_column?(col)
       own = own_column_name(col)

@@ -24070,6 +24070,12 @@ mod has_many_through_before_add;
 mod has_many_writer_under_overridden_reader;
 #[path = "emit_and_run/has_one_create_bang_holds_record.rs"]
 mod has_one_create_bang_holds_record;
+#[path = "support/polymorphic_condition_values_app.rs"]
+mod polymorphic_condition_values_app;
+#[path = "emit_and_run/polymorphic_condition_values.rs"]
+mod polymorphic_condition_values;
+#[path = "support/where_polymorphic_record_app.rs"]
+mod where_polymorphic_record_app;
 #[path = "emit_and_run/where_polymorphic_record.rs"]
 mod where_polymorphic_record;
 
