@@ -223,6 +223,15 @@ fn extract_prefilter(rr: &ResolvedRegex) -> Option<RegexPrefilter> {
             continue;
         }
         if in_class {
+            if b == b'[' && i + 1 < n && matches!(bytes[i + 1], b':' | b'=' | b'.') {
+                let delim = bytes[i + 1];
+                i += 2;
+                while i + 1 < n && !(bytes[i] == delim && bytes[i + 1] == b']') {
+                    i += 1;
+                }
+                i = (i + 2).min(n);
+                continue;
+            }
             if b == b']' {
                 in_class = false;
             }
@@ -230,7 +239,16 @@ fn extract_prefilter(rr: &ResolvedRegex) -> Option<RegexPrefilter> {
             continue;
         }
         match b {
-            b'[' => in_class = true,
+            b'[' => {
+                in_class = true;
+                // Leading `]` (or `^]`) inside a character class is literal, not the closing bracket.
+                if i + 1 < n && bytes[i + 1] == b'^' {
+                    i += 1;
+                }
+                if i + 1 < n && bytes[i + 1] == b']' {
+                    i += 1;
+                }
+            }
             b'(' => depth += 1,
             b')' => depth = depth.saturating_sub(1),
             b'|' if depth == 0 => return None,
@@ -260,9 +278,22 @@ fn extract_prefilter(rr: &ResolvedRegex) -> Option<RegexPrefilter> {
                 runs.push(std::mem::take(&mut cur));
             }
             i += 1;
+            if i < n && bytes[i] == b'^' {
+                i += 1;
+            }
+            if i < n && bytes[i] == b']' {
+                i += 1;
+            }
             while i < n {
                 if bytes[i] == b'\\' {
                     i += 2;
+                } else if bytes[i] == b'[' && i + 1 < n && matches!(bytes[i + 1], b':' | b'=' | b'.') {
+                    let delim = bytes[i + 1];
+                    i += 2;
+                    while i + 1 < n && !(bytes[i] == delim && bytes[i + 1] == b']') {
+                        i += 1;
+                    }
+                    i = (i + 2).min(n);
                 } else if bytes[i] == b']' {
                     i += 1;
                     break;
@@ -1259,10 +1290,13 @@ fn try_lower_db_time_iso8601(
         return;
     }
 
-    // Pattern 2: safe-nav `(__sn = <rec>.<dt_col>[.utc]) && __sn.iso8601([digits])`
-    // and double safe-nav `(__s1 = <rec>.<dt_col>) && (__s2 = __s1.utc) && __s2.iso8601([digits])`
+    // Pattern 2: safe-nav `(__safe_nav* = <rec>.<dt_col>[.utc]) && __safe_nav*.iso8601([digits])`
+    // and double safe-nav `(__safe_nav1 = <rec>.<dt_col>) && (__safe_nav2 = __safe_nav1.utc) && __safe_nav2.iso8601([digits])`.
+    // Restrict to compiler-generated `__safe_nav*` temporaries so source-written
+    // local assignments (`(ts = rec.created_at) && ts.iso8601`) keep binding `ts`.
     if let ExprNode::BoolOp { op: BoolOpKind::And, left, right, .. } = &*e.node
         && let ExprNode::Assign { target: LValue::Var { name: sn_var, .. }, value: assigned } = &*left.node
+        && sn_var.as_str().starts_with("__safe_nav")
     {
         // Single safe-nav: `(__sn = <rec>.<dt_col>[.utc]) && __sn.iso8601([d])`
         if let ExprNode::Send { recv: Some(rr), method: rm, args: rargs, block: None, .. } = &*right.node
@@ -1293,9 +1327,10 @@ fn try_lower_db_time_iso8601(
             return;
         }
         // Double safe-nav (right-associated):
-        // `(__s1 = <rec>.<dt_col>) && ((__s2 = __s1.utc) && __s2.iso8601([d]))`
+        // `(__safe_nav1 = <rec>.<dt_col>) && ((__safe_nav2 = __safe_nav1.utc) && __safe_nav2.iso8601([d]))`
         if let ExprNode::BoolOp { op: BoolOpKind::And, left: l2, right: r2, .. } = &*right.node
             && let ExprNode::Assign { target: LValue::Var { name: s2_var, .. }, value: v2 } = &*l2.node
+            && s2_var.as_str().starts_with("__safe_nav")
             && let ExprNode::Send { recv: Some(u_recv), method: u_m, args: u_args, block: None, .. } = &*v2.node
             && u_m.as_str() == "utc"
             && u_args.is_empty()

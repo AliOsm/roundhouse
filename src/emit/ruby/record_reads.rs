@@ -2671,7 +2671,7 @@ fn install_cruby_peer_batch_preloading(lc: &mut LibraryClass, app: &crate::App) 
                             )
                         {
                             let stamp_src = format!(
-                                "def _s\n  @{name}_nil_wgen = ::Db.write_generation if defined?(::Db) && ::Db.respond_to?(:write_generation)\nend\n"
+                                "def _s\n  @{name}_nil_wgen = ::Db.write_generation if defined?(::Db) && ::Db.respond_to?(:write_generation) && (!::Db.respond_to?(:_current_scopes) || ::Db._current_scopes.nil?)\nend\n"
                             );
                             *then_branch = crate::runtime_src::parse_methods(&stamp_src)
                                 .expect("record_reads: has_one nil wgen stamp parses")
@@ -2684,7 +2684,7 @@ fn install_cruby_peer_batch_preloading(lc: &mut LibraryClass, app: &crate::App) 
                     let mut insert_at = 1usize;
                     if upgraded_nil_cache {
                         let guard_src = format!(
-                            "def _g\n  return nil if !@{name}_nil_wgen.nil? && defined?(::Db) && ::Db.respond_to?(:write_generation) && @{name}_nil_wgen == ::Db.write_generation\nend\n"
+                            "def _g\n  return nil if !@{name}_nil_wgen.nil? && defined?(::Db) && ::Db.respond_to?(:write_generation) && (!::Db.respond_to?(:_current_scopes) || ::Db._current_scopes.nil?) && @{name}_nil_wgen == ::Db.write_generation\nend\n"
                         );
                         let guard = crate::runtime_src::parse_methods(&guard_src)
                             .expect("record_reads: has_one nil wgen guard parses")
@@ -2702,7 +2702,7 @@ fn install_cruby_peer_batch_preloading(lc: &mut LibraryClass, app: &crate::App) 
                     }
                     if has_peer_batch {
                         let nil_branch = if upgraded_nil_cache {
-                            format!("@{name}_nil_wgen = ::Db.write_generation if defined?(::Db) && ::Db.respond_to?(:write_generation)\n        return nil")
+                            format!("@{name}_nil_wgen = ::Db.write_generation if defined?(::Db) && ::Db.respond_to?(:write_generation) && (!::Db.respond_to?(:_current_scopes) || ::Db._current_scopes.nil?)\n        return nil")
                         } else {
                             format!("_preload_{name}(nil)\n        return @{name}_cache")
                         };
