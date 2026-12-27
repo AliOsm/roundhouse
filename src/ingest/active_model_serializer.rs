@@ -185,7 +185,7 @@ impl Collected {
             }
             let Some(name) = name.filter(|n| !self.methods.contains(*n)) else { continue };
             // The attribute would read the scope, not the object's.
-            if self.fields.iter().any(|f| f.name == name) {
+            if self.fields.iter().any(|f| f.name == name) || name.starts_with("amsresource_") {
                 return Err(at.clone());
             }
             if name != "current_user" && self.bare.contains(name) && !GENERATED.contains(&name) && !GEM_INSTANCE_METHODS.contains(&name) {
