@@ -120,6 +120,10 @@ const TEMPLATE: &str = r##"[feed]<%= auto_discovery_link_tag :atom, "/f?a&b", ti
 [cycle]<%= cycle "a", "b" %><%= cycle "a", "b" %>
 [icon]<%= favicon_link_tag "/f.ico" %>
 [video]<%= video_tag "/a.mp4", size: "1x2" %>
+[once]<%= escape_once("&lt;<" + @article.title) %><%= ERB::Util.html_escape_once("&amp;&") %>
+[json]<%= raw json_escape(["</script>&"].to_json) %><%= json_escape("<") %>
+[cdata]<%= cdata_section("a]]>b") %>
+[anchor]<%= article_path(1, anchor: "a b/c?d") %>
 "##;
 
 const TEMPLATE_WANT: &str = r##"[feed]<link rel="alternate" type="application/atom+xml" title="T" href="/f?a&amp;b" />
@@ -129,6 +133,10 @@ const TEMPLATE_WANT: &str = r##"[feed]<link rel="alternate" type="application/at
 [cycle]ab
 [icon]<link rel="icon" type="image/x-icon" href="/f.ico" />
 [video]<video width="1" height="2" src="/a.mp4"></video>
+[once]&lt;&lt;&lt;i&gt;abc&amp;&amp;
+[json]["\u003c/script\u003e\u0026"]\u003c
+[cdata]<![CDATA[a]]]]><![CDATA[>b]]>
+[anchor]/articles/1#a%20b/c?d
 "##;
 
 #[test]
@@ -160,7 +168,7 @@ fn spinel_reports_the_ones_it_has_no_runtime_for() {
     for name in ["cycle", "excerpt", "highlight", "to_sentence", "audio_tag"] {
         assert!(errors.iter().any(|e| e.contains(&format!("`{name}` has "))), "{name}: {errors:#?}");
     }
-    for name in ["truncate", "word_wrap", "escape_javascript"] {
+    for name in ["truncate", "word_wrap", "escape_javascript", "escape_once", "cdata_section"] {
         assert!(!errors.iter().any(|e| e.contains(&format!("`{name}` has "))), "{name}: {errors:#?}");
     }
 }

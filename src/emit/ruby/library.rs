@@ -9194,7 +9194,7 @@ pub(crate) fn is_view_helper_markup(method: &str) -> bool {
         "auto_link" | "sanitize" | "sanitize_with" | "sanitize_allowing" | "sanitize_action_text_content" | "simple_format"
             | "highlight" | "strip_tags" | "csrf_meta_tags" | "csp_meta_tag" | "javascript_importmap_tags"
             | "turbo_stream_from" | "tag" | "tag_html" | "content_tag_pre" | "time_select_html" | "image_tag_around"
-            | "button_to_html" | "render_yield" | "get_yield" | "get_slot" | "html_escape"
+            | "button_to_html" | "render_yield" | "get_yield" | "get_slot" | "html_escape" | "escape_once" | "cdata_section"
     )
 }
 
@@ -9215,8 +9215,9 @@ fn text_helper(name: &str) -> Option<(&'static str, Runtime)> {
         "current_cycle" => ("current_cycle", Overlay),
         "reset_cycle" => ("reset_cycle", Overlay),
         "to_sentence" => ("to_sentence", Overlay),
-        "escape_once" => ("escape_once", Overlay),
-        "cdata_section" => ("cdata_section", Overlay),
+        "escape_once" | "html_escape_once" => ("escape_once", Shared),
+        "cdata_section" => ("cdata_section", Shared),
+        "json_escape" => ("json_escape", Shared),
         "strip_links" => ("strip_links", Overlay),
         "link_to_unless" => ("link_to_unless", Overlay),
         "favicon_link_tag" => ("favicon_link_tag", Overlay),

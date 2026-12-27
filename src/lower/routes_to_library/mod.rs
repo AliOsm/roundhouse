@@ -3270,12 +3270,6 @@ fn append_cruby_extra_query(
 /// Last, after the query string: that is the order `path_for` builds a
 /// path in (`add_params`, then `add_anchor`), and an anchor ahead of a
 /// `?` would put the query INSIDE the fragment.
-///
-/// DIVERGENCE: Rails escapes a fragment with
-/// `Journey::Router::Utils.escape_fragment`, which leaves `/`, `?` and
-/// `:` alone; we reuse the `url_encode` the query keys use, which
-/// percent-encodes them. Every anchor the corpus writes is a slug, a
-/// tag or a `dom_id`, so no call site can tell the difference today.
 fn append_anchor(path: Expr, name: &str) -> Expr {
     let escaped = Expr::new(
         Span::synthetic(),
@@ -3286,7 +3280,7 @@ fn append_anchor(path: Expr, name: &str) -> Expr {
                     path: vec![Symbol::from("ActionView"), Symbol::from("ViewHelpers")],
                 },
             )),
-            method: Symbol::from("url_encode"),
+            method: Symbol::from("escape_fragment"),
             args: vec![send_method(var_ref(name), "to_s", Vec::new())],
             block: None,
             parenthesized: true,

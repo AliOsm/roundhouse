@@ -1041,6 +1041,7 @@ fn is_safe_view_helper_method(method: &str) -> bool {
             | "h"
             | "erb_url_encode"
             | "escape_segment"
+            | "escape_fragment"
             | "url_encode"
             | "builder_text"
             | "builder_attr"
