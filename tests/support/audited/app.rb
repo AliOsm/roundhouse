@@ -85,6 +85,24 @@ class Recorder
     trail(lines)
   end
 
+  # A redacted value beside the last audit's: the touched column is in it, or the change a child's touch finds.
+  def self.redacted
+    shop = Shop.create!(name: "f")
+    shop.touch(:hidden_at)
+    lines = [shop.audits.pluck(:action, :version).inspect, shop.audits.last.audited_changes.inspect]
+    shop.update!(secret: "one")
+    shop.items.create!(label: "x")
+    lines << shop.audits.reload.map { |a| [a.version, a.audited_changes.keys.sort] }.last(2).inspect
+    begin
+      Shop.transaction do
+        shop.update!(name: "undone")
+        raise ActiveRecord::Rollback
+      end
+    end
+    shop.items.create!(label: "y")
+    lines << shop.audits.reload.map(&:version).inspect << shop.audits.last.audited_changes.inspect
+  end
+
   def self.readers
     shop = Shop.create!(name: "r")
     item = shop.items.create!(label: "a")

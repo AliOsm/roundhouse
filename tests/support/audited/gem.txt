@@ -20,6 +20,11 @@ only and on
 destroy
 ["Shop", "destroy", 8, [["hidden_at", "[REDACTED]"], ["name", "two"], ["open", true], ["opened_on", nil], ["rate", "2.0"], ["secret", "[REDACTED]"], ["status", 1], ["visited_at", nil]], nil, nil, nil, nil]
 ["Item", "destroy", 3, [["label", "a"], ["price", 2]], nil, "Shop", nil, nil]
+[["create", 1], ["update", 2]]
+{"hidden_at" => ["[REDACTED]", "[REDACTED]"]}
+[[3, ["secret"]], [4, ["secret"]]]
+[1, 2, 3, 4]
+{"secret" => ["[REDACTED]", "[REDACTED]"]}
 1
 "create"
 ["Item"]
