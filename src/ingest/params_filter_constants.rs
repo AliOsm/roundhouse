@@ -39,9 +39,10 @@ pub(super) fn fold(app: &mut App) {
         for item in &controller.body {
             if let ControllerBodyItem::Unknown { expr, .. } = item
                 && let ExprNode::Assign { target: LValue::Const { path }, value } = &*expr.node
-                && let [name] = path.as_slice()
             {
-                let key = format!("{}::{}", controller.name.0.as_str(), name.as_str());
+                let written = path.iter().map(Symbol::as_str).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("::");
+                // `PostsController::FIELDS = …` in the body is a second definition of the same name.
+                let key = if path.len() == 1 { format!("{}::{written}", controller.name.0.as_str()) } else { written };
                 *definitions.entry(key.clone()).or_default() += 1;
                 if let Some(list) = literal_list(value) {
                     lists.insert(key, list);

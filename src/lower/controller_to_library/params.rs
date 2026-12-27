@@ -4813,6 +4813,57 @@ fn synth_value_projections(spec: &ParamsSpec) -> Vec<MethodDef> {
     methods
 }
 
+/// `post = params.require(:post).permit(:title); post[:title]`: the local holds the typed params object, which answers
+/// `[]` itself, and `Params.indifferent_read` takes a Hash, which Spinel holds a caller to.
+pub(super) fn read_permitted_locals(mut expr: Expr) -> Expr {
+    use crate::det::HashMap;
+    fn is_factory(e: &Expr) -> bool {
+        matches!(&*e.node, ExprNode::Send { recv: Some(recv), method, block: None, .. }
+            if method.as_str() == "from_raw" && matches!(&*recv.node, ExprNode::Const { .. }))
+    }
+    // Whether each local holds nothing but a params object.
+    fn held(e: &Expr, out: &mut HashMap<Symbol, bool>) {
+        let mut other = |target: &LValue| {
+            if let LValue::Var { name, .. } = target {
+                out.insert(name.clone(), false);
+            }
+        };
+        match &*e.node {
+            ExprNode::Assign { target: LValue::Var { name, .. }, value } => {
+                let only = is_factory(value);
+                out.entry(name.clone()).and_modify(|held| *held &= only).or_insert(only);
+            }
+            ExprNode::OpAssign { target, .. } => other(target),
+            ExprNode::MultiAssign { targets, .. } => targets.iter().for_each(other),
+            ExprNode::Lambda { params, .. } => {
+                for name in params {
+                    out.insert(name.clone(), false);
+                }
+            }
+            _ => {}
+        }
+        e.node.for_each_child(&mut |c| held(c, out));
+    }
+    fn walk(e: &mut Expr, locals: &HashMap<Symbol, bool>) {
+        e.node.for_each_child_mut(&mut |c| walk(c, locals));
+        let ExprNode::Send { recv: Some(recv), method, args, .. } = &mut *e.node else { return };
+        if method.as_str() == "indifferent_read"
+            && matches!(&*recv.node, ExprNode::Const { path } if path.len() == 1 && path[0].as_str() == "Params")
+            && args.len() == 2
+            && matches!(&*args[0].node, ExprNode::Var { name, .. } if locals.get(name) == Some(&true))
+        {
+            *recv = args.remove(0);
+            *method = Symbol::from("[]");
+        }
+    }
+    let mut locals = HashMap::default();
+    held(&expr, &mut locals);
+    if locals.values().any(|held| *held) {
+        walk(&mut expr, &locals);
+    }
+    expr
+}
+
 /// `@params.require(:r)` under a `permit` whose keys only the run knows, and `@params.fetch(:k)` with no default. The
 /// request's params are a plain Hash: its `require` is Kernel's, and its `fetch` raises a KeyError, a 500 where Rails'
 /// ParameterMissing is a 400.

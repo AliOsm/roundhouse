@@ -34,11 +34,11 @@ end
   end
 
   def shared
-    render json: params.require(:article).permit(SHARED)
+    render json: params.require(:article).permit(SHARED).to_h
   end
 
   def splatted
-    render json: params.require(:article).permit(*ALLOWED, :extra)
+    render json: params.require(:article).permit(*ALLOWED, :extra).to_h
   end
 
   def fetched
