@@ -67,7 +67,9 @@ fn expr(node: ExprNode) -> Expr {
 }
 
 fn constant(name: &str) -> Expr {
-    expr(ExprNode::Const { path: name.split("::").map(Symbol::from).collect() })
+    let mut constant = expr(ExprNode::Const { path: name.split("::").map(Symbol::from).collect() });
+    constant.decisions |= crate::expr::GENERATED_CONST_REF;
+    constant
 }
 
 /// Read again without a second evaluation being seen.
@@ -91,7 +93,6 @@ fn rewrite(e: &mut Expr, own: Option<MethodReceiver>, mailers: &crate::det::Hash
     let ty = e.ty.take();
     *e = call;
     e.ty = ty;
-    // Its own names are of this file's constants, not of the class the call is written in.
     fn place(e: &mut Expr, span: crate::span::Span) {
         if e.span.is_synthetic() {
             e.span = span;
