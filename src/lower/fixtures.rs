@@ -240,6 +240,7 @@ fn resolve_field_inner(
             target,
             foreign_key,
             polymorphic,
+            foreign_type,
             ..
         } = assoc
         {
@@ -281,7 +282,7 @@ fn resolve_field_inner(
                         },
                     },
                     LoweredFixtureField {
-                        column: Symbol::from(format!("{}_type", name.as_str())),
+                        column: foreign_type.clone().unwrap_or_else(|| Symbol::from(format!("{}_type", name.as_str()))),
                         value: LoweredFixtureValue::Literal {
                             ty: Ty::Str,
                             raw: class,
