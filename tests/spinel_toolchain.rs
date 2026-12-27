@@ -185,6 +185,10 @@ mod helper_returned_tags_app;
 mod format_variant_to_param_app;
 #[path = "spinel_toolchain/format_variant_to_param.rs"]
 mod format_variant_to_param;
+#[path = "support/foreign_type_app.rs"]
+mod foreign_type_app;
+#[path = "spinel_toolchain/foreign_type.rs"]
+mod foreign_type;
 #[path = "support/bang_finders_app.rs"]
 mod bang_finders_app;
 #[path = "spinel_toolchain/bang_finders.rs"]
