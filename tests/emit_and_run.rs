@@ -24296,6 +24296,10 @@ mod sql_views_app;
 mod sql_views;
 #[path = "support/touch_saved_changes_app.rs"]
 mod touch_saved_changes_app;
+#[path = "emit_and_run/increment_touch.rs"]
+mod increment_touch;
+#[path = "support/increment_touch_app.rs"]
+mod increment_touch_app;
 #[path = "emit_and_run/touch_saved_changes.rs"]
 mod touch_saved_changes;
 #[path = "support/run_callbacks_app.rs"]
@@ -25079,6 +25083,16 @@ mod migration_reversal;
 mod own_cast_kept;
 #[path = "emit_and_run/errors_add_held_symbol.rs"]
 mod errors_add_held_symbol;
+#[path = "support/database_routes.rs"]
+mod database_routes_contract;
+#[path = "emit_and_run/database_routes_cruby.rs"]
+mod database_routes_cruby;
+#[path = "emit_and_run/cruby_guards.rs"]
+mod cruby_guards;
+#[path = "emit_and_run/json_only_parent.rs"]
+mod json_only_parent;
+#[path = "emit_and_run/join_paths.rs"]
+mod join_paths;
 #[path = "emit_and_run/replaced_accessors.rs"]
 mod replaced_accessors;
 #[path = "emit_and_run/expect_index_keys.rs"]
