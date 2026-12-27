@@ -288,7 +288,7 @@ pub fn class_eval_openings(source: &[u8], file: &str) -> IngestResult<Vec<ClassE
         let owner = ClassId(Symbol::from(path.join("::")));
         let DeclBody {
             includes,
-            include_spans, include_statements, ran,
+            include_spans, include_statements, mut ran,
             methods,
             constants,
             unknown_calls,
@@ -299,6 +299,7 @@ pub fn class_eval_openings(source: &[u8], file: &str) -> IngestResult<Vec<ClassE
             Ok(body) => body,
             Err(_) => continue,
         };
+        ran.take_calls(unknown_calls);
         let (bare_constants, rooted_constants) = constant_reads(&statements.as_node());
         let opening = LibraryClass {
             includes,
@@ -306,7 +307,6 @@ pub fn class_eval_openings(source: &[u8], file: &str) -> IngestResult<Vec<ClassE
             methods,
             constants,
             conditional_definitions,
-            unknown_calls,
             ..LibraryClass::new(owner)
         };
         out.push(ClassEvalOpening { start: node.location().start_offset() as u32, phase, opening, bare_constants, rooted_constants });
@@ -967,11 +967,10 @@ fn ingest_library_classes_impl(
                 // The emitter interleaves these declarations by their source spans.
                 for mut reopening in out.extract_if(.., |other| other.name == class.name) {
                     class.methods.extend(reopening.methods);
-                    for call in &mut reopening.unknown_calls {
+                    for call in reopening.ran.calls_mut() {
                         call.decisions |= crate::expr::REPLAYED_CLASS_BODY;
                     }
                     class.constants.extend(reopening.constants);
-                    class.unknown_calls.extend(reopening.unknown_calls);
                     class.ran.insert(reopening.ran.into_statements());
                 }
                 crate::class_body::record(&mut class);
@@ -996,7 +995,7 @@ fn ingest_library_classes_impl(
                     admitted_data_values.insert(format!("{}::{name}", class.name.0), value.span.end);
                 }
                 // A replayed visibility declaration needs the definitions present at its source position.
-                let replayed = class.unknown_calls.iter().any(|call| call.decisions & crate::expr::REPLAYED_CLASS_BODY != 0);
+                let replayed = class.calls().any(|call| call.decisions & crate::expr::REPLAYED_CLASS_BODY != 0);
                 let mut seen = HashSet::default();
                 class.methods.reverse();
                 class.methods.retain(|method| replayed || seen.insert((method.name.clone(), method.receiver)));
@@ -1156,7 +1155,7 @@ fn mark_data_factory_constants(openings: &mut [LibraryClass], classes: &[Library
         .flat_map(|class| {
             let mut spans: Vec<u32> = class.constants.iter().map(|(_, value)| value)
                 .chain(class.ran.variables())
-                .chain(&class.unknown_calls)
+                .chain(class.calls())
                 .filter(|statement| runs(statement))
                 .map(|statement| statement.span.start)
                 .chain(class.conditional_definitions.iter().map(|definitions| definitions.span.start))
@@ -1268,7 +1267,6 @@ fn data_block_classes(
             methods,
             constants,
             conditional_definitions,
-            unknown_calls,
             ..LibraryClass::new(name)
         });
     }
@@ -1389,6 +1387,7 @@ fn data_class(statement: &ruby_prism::Node<'_>, scope: Option<&ClassId>, file: &
             call.decisions |= crate::expr::REPLAYED_CLASS_BODY;
         }
     }
+    ran.take_calls(unknown_calls);
     Ok(Some(LibraryClass {
         includes,
         include_spans, include_statements, ran,
@@ -1401,7 +1400,6 @@ fn data_class(statement: &ruby_prism::Node<'_>, scope: Option<&ClassId>, file: &
         }),
         constants,
         conditional_definitions,
-        unknown_calls,
         ..LibraryClass::new(owner)
     }))
 }
@@ -1993,6 +1991,7 @@ pub(super) fn library_class_and_struct_base(
         .map(|(members, keyword_init)| struct_base_class(&owner, members, *keyword_init))
         .or(data_base);
     take_class_ivar_initializers(&mut unknown_calls).into_iter().for_each(|write| ran.take(write));
+    ran.take_calls(unknown_calls);
     Ok((
         LibraryClass {
             parent,
@@ -2008,7 +2007,6 @@ pub(super) fn library_class_and_struct_base(
             methods,
             constants,
             conditional_definitions,
-            unknown_calls,
             ..LibraryClass::new(owner)
         },
         base,
@@ -3469,8 +3467,8 @@ fn struct_constant_class(owner: &ClassId, spec: StructConstant<'_>, file: &str) 
         class.includes.extend(body.includes);
         class.include_spans.extend(body.include_spans);
         class.constants.extend(body.constants);
-        class.unknown_calls.extend(body.unknown_calls);
         class.ran = body.ran;
+        class.ran.take_calls(body.unknown_calls);
     }
     Ok(base.into_iter().chain([class]).collect())
 }
@@ -3531,6 +3529,7 @@ pub(super) fn library_class_from_module_node_with_scope(
     take_class_ivar_initializers(&mut unknown_calls).into_iter().for_each(|write| ran.take(write));
     let mut methods = methods;
     drop_followed_autoload_registrations(module, &mut methods);
+    ran.take_calls(unknown_calls);
     Ok(LibraryClass {
         is_module: true,
         includes,
@@ -3538,7 +3537,6 @@ pub(super) fn library_class_from_module_node_with_scope(
         methods,
         constants,
         conditional_definitions,
-        unknown_calls,
         ..LibraryClass::new(owner)
     })
 }
@@ -3651,8 +3649,8 @@ fn take_class_ivar_initializers(calls: &mut Vec<Expr>) -> Vec<Expr> {
 /// Walk a class or module body, collecting `include` directives and
 /// method definitions (with `attr_*` lowered to synthesized methods).
 /// Receiverless calls the walk doesn't recognize (`rule(:x) { … }`,
-/// `alias_method`, …) are captured into `unknown_calls` rather than
-/// dropped — see `LibraryClass::unknown_calls`. Nested class/module
+/// `alias_method`, …) are captured into `LibraryClass::calls` rather than
+/// dropped — see `LibraryClass::ran`. Nested class/module
 /// declarations are still dropped; those surface separately via the
 /// plural ingest entry points.
 ///
@@ -4252,7 +4250,7 @@ fn receiver_rooted_at_self(receiver: &ruby_prism::Node<'_>) -> bool {
 }
 
 /// Receiverless class-body calls that are NOT safe to capture into
-/// `unknown_calls`, because their meaning depends on where they sit
+/// `LibraryClass::calls`, because their meaning depends on where they sit
 /// relative to the method definitions around them — and a
 /// `LibraryClass` has no source-ordered body, so a captured call
 /// replays ahead of every method. `private` replayed at the top of the
@@ -5599,6 +5597,10 @@ fn walk_decl_body_hosted<'pr>(
                                 *body = Expr::new(body.span, ExprNode::Lit { value: Literal::Nil });
                             }
                         }
+                        // `self.included do` is the same call, and its readers match the bare one
+                        if let ExprNode::Send { recv, .. } = &mut *e.node {
+                            *recv = None;
+                        }
                         out.unknown_calls.push(e);
                     }
                     continue;
@@ -5927,7 +5929,7 @@ fn walk_decl_body_hosted<'pr>(
                     _ => {
                         // A call this walk doesn't model. Capture it so
                         // the targets that CAN replay a class-body DSL
-                        // do (`LibraryClass::unknown_calls`); the
+                        // do (`LibraryClass::ran`); the
                         // position-sensitive markers stay dropped
                         // because a capture would replay them in the
                         // wrong place.
@@ -6099,7 +6101,7 @@ fn walk_decl_body_hosted<'pr>(
                 let (parsed, _) = super::prism::scope(|| super::ingest_library_classes(wrapped.as_bytes(), file));
                 let mut classes = parsed?;
                 let Some(class) = classes.pop() else { continue };
-                (wrapped, (class.includes, class.include_spans, class.include_statements, class.unknown_calls, class.methods, class.constants))
+                (wrapped, (class.includes, class.include_spans, class.include_statements, class.ran.calls().cloned().collect(), class.methods, class.constants))
             }
         };
         // The string's `included` blocks, at their offsets in it, and a span inside the loop's own for them and the
@@ -6379,7 +6381,7 @@ fn included_block<'pr>(body: &ruby_prism::Node<'pr>) -> Option<ruby_prism::Block
         None => body.as_statements_node()?.body().iter().collect::<Vec<_>>(),
     };
     statements.iter().find_map(|stmt| {
-        let call = stmt.as_call_node().filter(|c| c.receiver().is_none() && constant_id_str(&c.name()) == "included")?;
+        let call = stmt.as_call_node().filter(|c| super::util::on_self(c) && constant_id_str(&c.name()) == "included")?;
         call.block()?.as_block_node()
     })
 }
@@ -6430,7 +6432,7 @@ fn string_top_level_starts(wrapped: &str) -> Vec<u32> {
 /// statement (`mattr_reader`, `delegate`, a block, a splat) is `None`, so a copy gives way to it, as on main.
 ///
 /// A splat of a constant the string assigns (`attr_reader *READERS`) names what the walk read it as: the walk keeps
-/// one it could not read among `unknown_calls` (#2426).
+/// one it could not read among `LibraryClass::calls` (#2426).
 fn string_top_level_definers(wrapped: &str, constants: &[(Symbol, Expr)], unknown_calls: &[Expr]) -> Vec<(Option<String>, u32)> {
     super::prism::scope(|| {
         let parsed = super::prism::parse_silent(wrapped.as_bytes());
@@ -6509,7 +6511,7 @@ fn string_writes_included_hook(source: &str) -> bool {
         let Some(program) = root.as_program_node() else { return false };
         program.statements().body().iter().any(|stmt| {
             stmt.as_call_node().is_some_and(|call| {
-                call.receiver().is_none() && constant_id_str(&call.name()) == "included" && call.block().is_some_and(|b| b.as_block_node().is_some())
+                super::util::on_self(&call) && constant_id_str(&call.name()) == "included" && call.block().is_some_and(|b| b.as_block_node().is_some())
             })
         })
     })
@@ -6518,7 +6520,7 @@ fn string_writes_included_hook(source: &str) -> bool {
 
 /// Whether a module body extends ActiveSupport::Concern and runs a `class_eval` loop `unroll_class_eval_loops`
 /// evaluates: the loop's string runs in the concern, and an `included do` it writes is the concern's hook (#2278),
-/// so the module is kept although it writes no `def` of its own.
+/// so the module is kept although it writes no `def` of its own. A plain module is where the string includes a module.
 pub(super) fn concern_body_evaluates_class_eval_loop(statements: &[ruby_prism::Node<'_>]) -> bool {
     let extends_concern = statements.iter().any(|stmt| {
         stmt.as_call_node().is_some_and(|call| {
@@ -6530,7 +6532,13 @@ pub(super) fn concern_body_evaluates_class_eval_loop(statements: &[ruby_prism::N
         })
     });
     let lists = class_attribute_lists(statements);
-    extends_concern && statements.iter().any(|stmt| class_eval_loop_sources(stmt, &lists).is_some())
+    let includes = |source: &String| {
+        let parsed = super::prism::parse_silent(source.as_bytes());
+        parsed.node().as_program_node().is_some_and(|p| {
+            p.statements().body().iter().any(|s| s.as_call_node().is_some_and(|c| super::util::on_self(&c) && constant_id_str(&c.name()) == "include"))
+        })
+    };
+    statements.iter().any(|stmt| class_eval_loop_sources(stmt, &lists).is_some_and(|sources| extends_concern || super::prism::scope(|| sources.iter().any(includes)).0))
 }
 
 /// Rails 8's `FormBuilder.field_helpers`, also the list without a lockfile; Rails 7 spells two of them
@@ -6781,7 +6789,7 @@ enum LibraryMattrClaim {
     /// Representable `default:` / block — expand and seed that value.
     Default(Expr),
     /// Options we do not model (splats, `instance_*`, uningestible
-    /// defaults). Leave the call in `unknown_calls` rather than nil-seed
+    /// defaults). Leave the call in `LibraryClass::calls` rather than nil-seed
     /// over a dropped value.
     Unmodeled,
 }
@@ -8178,6 +8186,15 @@ pub(super) fn superclass_enclosing(nesting: &[String], class: &ruby_prism::Class
     }
 }
 
+/// Whether a module of the file writes a `prepended do`, which a class that prepends it runs (#2278).
+fn writes_prepended_block(root: &ruby_prism::Node<'_>) -> bool {
+    super::util::find_all_module_declarations_with_scope(root).iter().filter_map(|(_, module)| module.body()).any(|body| {
+        flatten_statements(body).iter().any(|stmt| {
+            stmt.as_call_node().is_some_and(|call| super::util::on_self(&call) && constant_id_str(&call.name()) == "prepended" && call.block().is_some())
+        })
+    })
+}
+
 /// What a file's primary class is, wherever the file lives: a model on the
 /// model path, or a library class. `None` is a file with no class to ask
 /// (a bare constant), which only `app/models` itself says is a model's.
@@ -8197,7 +8214,7 @@ pub fn classify_class_file(source: &[u8], bases: &ModelBases) -> Option<ClassKin
         // already descends modules, so a model nested in a namespace
         // module — `module Admin; class User < ApplicationRecord` — is
         // still found above and classified Model.)
-        if !find_all_modules_with_scope(&root).is_empty() || has_marker_concern(&root) {
+        if !find_all_modules_with_scope(&root).is_empty() || has_marker_concern(&root) || writes_prepended_block(&root) {
             return Some(ClassKind::LibraryClass);
         }
         // `Breadcrumb = Data.define(:name, :path)`: the file declares a
@@ -8520,7 +8537,7 @@ pub fn ingest_concern_class_method_spans(
                         _ => {}
                     }
                 }
-                if call.receiver().is_none()
+                if super::util::on_self(&call)
                     && constant_id_str(&call.name()) == "class_methods"
                 {
                     if let Some(block) = call.block().and_then(|b| b.as_block_node()) {
@@ -8529,7 +8546,7 @@ pub fn ingest_concern_class_method_spans(
                 }
                 // `included do class << self … end; def self.x … end end`:
                 // the includer's singleton, hoisted by the decl walk.
-                if call.receiver().is_none()
+                if super::util::on_self(&call)
                     && call.arguments().is_none()
                     && constant_id_str(&call.name()) == "included"
                     && let Some(body) = call.block().and_then(|b| b.as_block_node()).and_then(|b| b.body())
@@ -8756,7 +8773,7 @@ pub fn ingest_concern_filters(source: &[u8], file: &str) -> ConcernFilterScan {
                 continue;
             }
             let Some(call) = stmt.as_call_node() else { continue };
-            if call.receiver().is_some() || constant_id_str(&call.name()) != "included" {
+            if !super::util::on_self(&call) || constant_id_str(&call.name()) != "included" {
                 continue;
             }
             let Some(block) = call.block().and_then(|b| b.as_block_node()) else { continue };
@@ -9753,7 +9770,7 @@ pub(in crate::ingest) fn ingest_concern_included_redefs(source: &[u8], file: &st
         let Some(body) = module.body() else { continue };
         for stmt in flatten_statements(body) {
             let Some(call) = stmt.as_call_node() else { continue };
-            if call.receiver().is_some() || constant_id_str(&call.name()) != "included" {
+            if !super::util::on_self(&call) || constant_id_str(&call.name()) != "included" {
                 continue;
             }
             let Some(block_body) = call.block().and_then(|b| b.as_block_node()).and_then(|b| b.body()) else {
@@ -9846,7 +9863,7 @@ pub(in crate::ingest) fn ingest_concern_model_items_with_constants(
     let mut hook_aliases_out: Vec<(ClassId, Vec<Expr>)> = Vec::new();
     let mut hook_definers_out: Vec<(ClassId, Vec<(Option<Symbol>, Span)>)> = Vec::new();
     let mut dropped_out: Vec<(ClassId, Vec<Span>)> = Vec::new();
-    for (scope, module) in find_all_modules_with_scope(&root) {
+    for (scope, module) in super::util::find_all_module_declarations_with_scope(&root) {
         let Some(name_path) = module_name_path(&module) else { continue };
         let mut full_path: Vec<String> = scope.clone();
         full_path.extend(name_path);
@@ -9890,6 +9907,7 @@ pub(in crate::ingest) fn ingest_concern_model_items_with_constants(
         // includer, in declaration order.
         let mut class_attr_defaults: IndexMap<Symbol, Expr> = IndexMap::new();
         let mut prepended_items: Vec<ModelBodyItem> = Vec::new();
+        let mut writes_prepended = false;
         let mut hook_aliases: Vec<Expr> = Vec::new();
         let mut hook_definers: Vec<(Option<Symbol>, Span)> = Vec::new();
         // The `included do` statements no includer model is given.
@@ -9920,7 +9938,7 @@ pub(in crate::ingest) fn ingest_concern_model_items_with_constants(
                     }
                 });
             }
-            if call.receiver().is_some() {
+            if !super::util::on_self(&call) {
                 continue;
             }
             // `prepended do` is the same `class_eval` on a class that
@@ -9931,6 +9949,7 @@ pub(in crate::ingest) fn ingest_concern_model_items_with_constants(
                 "prepended" if is_concern => true,
                 _ => continue,
             };
+            writes_prepended |= prepended;
             let items: &mut Vec<ModelBodyItem> = if prepended { &mut prepended_items } else { &mut items };
             let Some(block) = call.block().and_then(|b| b.as_block_node()) else { continue };
             let Some(block_body) = block.body() else { continue };
@@ -10300,7 +10319,8 @@ pub(in crate::ingest) fn ingest_concern_model_items_with_constants(
         if !class_attr_defaults.is_empty() {
             class_attr_out.push((id.clone(), class_attr_defaults));
         }
-        if !prepended_items.is_empty() {
+        // Kept with no items too: a class that is no model reports the block
+        if writes_prepended {
             prepended_out.push((id.clone(), prepended_items));
         }
         if !hook_aliases.is_empty() {
@@ -10425,7 +10445,7 @@ fn includes_t_props(id: &ClassId, includes: &HashMap<ClassId, Vec<ClassId>>) -> 
     false
 }
 
-/// One `const` / `prop` call, read back out of `unknown_calls`.
+/// One `const` / `prop` call, read back out of `LibraryClass::calls`.
 ///
 /// The prism-side reader (`sorbet_struct_members`) runs while the AST
 /// is still in hand. A base known only through a sidecar is not
@@ -10517,8 +10537,7 @@ pub(super) fn expand_props_bases(app: &mut crate::App) {
             continue;
         }
         let members: Vec<SorbetStructMember> = lc
-            .unknown_calls
-            .iter()
+            .calls()
             .filter_map(struct_member_from_expr)
             .collect();
         if members.is_empty() {
@@ -10528,7 +10547,7 @@ pub(super) fn expand_props_bases(app: &mut crate::App) {
             .includes
             .iter()
             .any(|i| i.0.as_str() == "T::Struct::ActsAsComparable");
-        lc.unknown_calls.retain(|call| !is_struct_declaration(call));
+        lc.retain_calls(|call| !is_struct_declaration(call));
         let mut synthesized = synth_sorbet_struct_methods(&lc.name, &members, comparable, false);
         synthesized.append(&mut lc.methods);
         lc.methods = synthesized;

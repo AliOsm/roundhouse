@@ -717,8 +717,11 @@ pub(crate) fn lower_controllers_with_arel_views_assocs_routes_and_relation_slots
             parent_span: controller.parent_span,
             methods,
             constants: collect_class_constants(controller),
-            unknown_calls: collect_delegate_calls(controller),
-            ran: class_variables(controller),
+            ran: {
+                let mut ran = class_variables(controller);
+                ran.take_calls(collect_delegate_calls(controller));
+                ran
+            },
             ..LibraryClass::new(controller.name.clone())
         };
         let forwarders = crate::ingest::delegate::expand_delegates_in_class(&mut lc);
@@ -796,8 +799,11 @@ pub fn lower_controller_to_library_class(controller: &Controller) -> LibraryClas
         parent_span: controller.parent_span,
         methods,
         constants: collect_class_constants(controller),
-        unknown_calls: collect_delegate_calls(controller),
-        ran: class_variables(controller),
+        ran: {
+            let mut ran = class_variables(controller);
+            ran.take_calls(collect_delegate_calls(controller));
+            ran
+        },
         ..LibraryClass::new(controller.name.clone())
     };
     let forwarders = crate::ingest::delegate::expand_delegates_in_class(&mut lc);
@@ -860,7 +866,7 @@ fn collect_class_constants(controller: &Controller) -> Vec<(Symbol, Expr)> {
 /// `delegate :a, :b, to: :assoc` calls from a controller body, as
 /// `Unknown` items — the raw shape `ingest::delegate::
 /// expand_delegates_in_class` expects (the same shape it reads off a
-/// model or concern's `LibraryClass::unknown_calls`). A controller
+/// model or concern's `LibraryClass::ran`). A controller
 /// isn't a `LibraryClass` until this exact lowering builds one, so
 /// `delegate` in a controller's own body never reached that file at
 /// all before: it round-tripped as `Unknown`, unconsumed, and the
@@ -3821,6 +3827,35 @@ fn method_can_halt(controller: &Controller, ancestors: &[&Controller], name: &Sy
     found
 }
 
+/// Whether the action `super` reaches renders the template of the action's name and nothing else, where this controller
+/// has one of its own: Rails looks it up from the controller that runs, and the parent's body names the parent's.
+fn super_renders_this_template(action: &Action, controller: &Controller, all: &[Controller], view_ivars: &ViewIvarMap) -> bool {
+    let name = action.name.as_str();
+    if !views_module_name(controller).is_some_and(|m| view_ivars.contains_key(&(m, name.to_string()))) {
+        return false;
+    }
+    fn walk(e: &Expr, name: &str, own: &mut bool, other: &mut bool) {
+        if let ExprNode::Send { recv: None, method, args, .. } = &*e.node {
+            match method.as_str() {
+                "render" => match args.first().map(|a| &*a.node) {
+                    None => *own = true,
+                    Some(ExprNode::Lit { value: Literal::Sym { value } }) if value.as_str() == name => *own = true,
+                    Some(ExprNode::Lit { value: Literal::Str { value } }) if value == name => *own = true,
+                    _ => *other = true,
+                },
+                "redirect_to" | "redirect_back" | "redirect_back_or_to" | "head" | "send_data" | "send_file" | "respond_to" | "respond_with" => *other = true,
+                _ => {}
+            }
+        }
+        e.node.for_each_child(&mut |c| walk(c, name, own, other));
+    }
+    let chain = ancestor_chain(controller, all);
+    let Some(reached) = chain.iter().rev().find_map(|c| c.actions().find(|a| a.name == action.name)) else { return false };
+    let (mut own, mut other) = (false, false);
+    walk(&reached.body, name, &mut own, &mut other);
+    own && !other
+}
+
 fn calls_super(body: &Expr) -> bool {
     let mut found = matches!(&*body.node, ExprNode::Super { .. });
     body.node.for_each_child(&mut |c| found = found || calls_super(c));
@@ -4480,7 +4515,9 @@ fn action_to_method(
         shadows,
         route_id_segments,
         deferred_renders.contains(&a.name),
-        can_respond_via_helper,
+        // The parent's action may have rendered (`def create; super; end` over an engine's controller).
+        can_respond_via_helper
+            || (calls_super(&a.body) && !super_renders_this_template(a, controller, all_controllers_for_params, view_ivars)),
         may_be_fresh,
         inherited_spec,
         formats_template.as_ref(),
@@ -5010,6 +5047,11 @@ fn lower_action_body(
     // call; downstream call sites see a typed value, not a Hash.
     let with_typed_params =
         self::params::rewrite_to_from_raw(&with_params, params_specs, format_breadth.raises_param_missing);
+    let with_typed_params = if format_breadth.raises_param_missing {
+        self::params::read_permitted_locals(self::params::refuse_missing_keys(with_typed_params))
+    } else {
+        with_typed_params
+    };
     let with_typed_params = self::params::rewrite_params_writes(
         &with_typed_params, params_privs, params_specs, &controller.name,
     );

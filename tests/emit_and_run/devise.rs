@@ -362,6 +362,33 @@ fn devise_generate_helpers_is_emptied_once_its_helpers_are_written() {
     assert!(!errors.iter().any(|e| e.contains("url helpers")), "{errors:#?}");
 }
 
+/// Neither the gem nor `new_session_path(resource_or_scope)` is in a strict target's tree, so each `devise_for` says so (#2023).
+#[test]
+fn devise_for_is_refused_once_a_call_on_a_target_without_devise() {
+    let refused = |routes: &str, targets: &[BuildTarget]| {
+        let errors = app(":database_authenticatable", routes).lowering_errors(targets);
+        errors.into_iter().map(|e| e.into_iter().filter(|e| e.contains("devise_for not supported")).collect::<Vec<_>>()).collect::<Vec<_>>()
+    };
+    for (target, errors) in STRICT.iter().zip(refused("  devise_for :users\n", &STRICT)) {
+        assert!(matches!(errors.as_slice(), [one] if one.contains("new_session_path(resource_or_scope)")), "{target:?}: {errors:?}");
+    }
+    let twice = "  scope \"/:locale\" do\n    devise_for :users\n  end\n  devise_for :members, class_name: \"User\"\n";
+    let counts: Vec<usize> = refused(twice, &[BuildTarget::Go, BuildTarget::Ruby, BuildTarget::Jruby, BuildTarget::Spinel]).iter().map(Vec::len).collect();
+    assert_eq!(counts, [2, 0, 0, 0]);
+}
+
+const STRICT: [BuildTarget; 9] = [
+    BuildTarget::Rust,
+    BuildTarget::Go,
+    BuildTarget::Typescript,
+    BuildTarget::Python,
+    BuildTarget::Crystal,
+    BuildTarget::Kotlin,
+    BuildTarget::CSharp,
+    BuildTarget::Swift,
+    BuildTarget::Elixir,
+];
+
 /// `devise_for … router_name:`: the helper sends to another router, which `RouteHelpers` does not hold. Refused, its generator left standing.
 #[test]
 fn devise_url_helpers_of_a_named_router_are_refused() {
@@ -529,6 +556,56 @@ fn two_devise_mappings_sign_in_over_rack_on_the_ruby_family() {
     .run_ruby(RACK_TWO_MAPPINGS);
     run.assert_passes();
     assert!(run.stdout.contains("two devise mappings over rack passed"), "{}", run.stdout);
+}
+
+/// audited's Sweeper asks the controller for `current_user`, which Devise defines and no file of the app does.
+#[test]
+fn an_audit_names_devises_current_user() {
+    let steps = r##"
+req("GET", "/account/new")
+req("GET", "/account/write")
+page, (status, headers, _) = sign_in("user", "a@example.com", "secret123")
+raise "sign in #{status} #{headers.inspect}" unless status == 302
+req("GET", "/account/write")
+got = Article.order(:id).last(2).map { |a| a.audits.map { |audit| [audit.action, audit.user_type, audit.user_id] } }
+want = [[["create", nil, nil]], [["create", "User", User.first.id]]]
+raise "audits #{got.inspect}" unless got == want
+puts "devise audits passed"
+"##;
+    let script = RACK_TWO_MAPPINGS.split("\nreq(").next().unwrap().to_string() + steps;
+    let audits = r#"  create_table "audits", force: :cascade do |t|
+    t.string "action"
+    t.integer "associated_id"
+    t.string "associated_type"
+    t.integer "auditable_id"
+    t.string "auditable_type"
+    t.json "audited_changes"
+    t.string "comment"
+    t.datetime "created_at"
+    t.string "remote_address"
+    t.string "request_uuid"
+    t.integer "user_id"
+    t.string "user_type"
+    t.string "username"
+    t.integer "version", default: 0
+  end
+"#;
+    let run = app_with(
+        ":database_authenticatable",
+        "  devise_for :users\n  get \"/account/new\", to: \"accounts#create\"\n  get \"/account/write\", to: \"accounts#write\"\n",
+        &[],
+        "    audited (5.8.0)\n",
+        &["audited"],
+    )
+    .edit("db/schema.rb", "  create_table \"articles\"", &format!("{audits}  create_table \"articles\""))
+    .edit("app/models/article.rb", "class Article < ApplicationRecord\n", "class Article < ApplicationRecord\n  audited\n")
+    .write(
+        "app/controllers/accounts_controller.rb",
+        &ACCOUNTS.replace("  end\nend\n", "  end\n\n  def write\n    Article.create!(title: \"t\", body: \"a body long enough\")\n    head :ok\n  end\nend\n"),
+    )
+    .run_ruby(&script);
+    run.assert_passes();
+    assert!(run.stdout.contains("devise audits passed"), "{}", run.stdout);
 }
 
 const ACCOUNTS: &str = "class AccountsController < ApplicationController\n  def create\n    User.create!(email: \"a@example.com\", password: \"secret123\")\n    head :ok\n  end\nend\n";

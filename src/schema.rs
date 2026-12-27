@@ -32,6 +32,15 @@ pub struct Schema {
     /// creates ahead of the tables. Column typing never reads them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extensions: Vec<Extension>,
+    /// Database-specific SQL default expressions (e.g. `gen_random_uuid()`,
+    /// `statement_timestamp()`) left out of portable `Column::default_expression`
+    /// so SQLite DDL stays portable, keyed by `table -> column -> sql`, and
+    /// emitted on PostgreSQL DDL (`Dialect::Postgres`).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub postgres_default_expressions: std::collections::BTreeMap<Symbol, std::collections::BTreeMap<Symbol, String>>,
+    /// Where an unqualified `enable_extension` may have gone, while migrations are folded; empty for `public`.
+    #[serde(skip)]
+    pub unqualified_extension_schemas: Vec<String>,
 }
 
 /// One `enable_extension`: the extension, and the schema it goes into
@@ -81,6 +90,9 @@ pub struct Table {
 pub struct ViewDefinition {
     pub sql: String,
     pub materialized: bool,
+    /// scenic's `materialized: { no_data: true }`: no rows until it is refreshed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_data: bool,
 }
 
 /// The module and argument list of a `create_virtual_table`. Rendered

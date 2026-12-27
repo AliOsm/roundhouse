@@ -791,7 +791,7 @@ fn body_has_included_block(body: Option<Node<'_>>) -> bool {
     for stmt in flatten_statements(body) {
         if let Some(call) = stmt.as_call_node() {
             // `self.included do` is the same block (#2278).
-            if call.receiver().is_none_or(|r| r.as_self_node().is_some())
+            if on_self(&call)
                 && constant_id_str(&call.name()) == "included"
                 && call.block().is_some_and(|b| b.as_block_node().is_some())
             {
@@ -800,6 +800,11 @@ fn body_has_included_block(body: Option<Node<'_>>) -> bool {
         }
     }
     false
+}
+
+/// Whether the call is the body's own: `included do`, or `self.included do` (#2278).
+pub(super) fn on_self(call: &ruby_prism::CallNode<'_>) -> bool {
+    call.receiver().is_none_or(|r| r.as_self_node().is_some())
 }
 
 /// Whether the body has anything that lowers to a method on the

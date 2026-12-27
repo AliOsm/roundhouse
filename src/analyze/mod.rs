@@ -140,6 +140,7 @@ pub struct Analyzer {
     /// The open slots pinned `untyped` once the restamp loop settled,
     /// under `App::pins_unresolved_params`; grows only, so it ends.
     pinned_param_slots: BTreeSet<(ParamKey, usize)>,
+    sidecar_slots: SidecarSlots,
     /// The slots with a default some call site leaves to it (`usize::MAX`:
     /// a call of a method whose shape is not known). A slot no call site leaves takes only what
     /// they pass, not its default too: Warden's `add(label, strategy =
@@ -1706,6 +1707,7 @@ impl Analyzer {
             inferred_params: HashMap::default(),
             open_param_slots: BTreeSet::new(),
             pinned_param_slots: BTreeSet::new(),
+            sidecar_slots: SidecarSlots::default(),
             defaulted_param_slots: Default::default(),
             seeding_unseen_params: false,
             deferring_pending_slots: false,
@@ -1920,7 +1922,7 @@ impl Analyzer {
                 if known { continue; }
                 if let Some(info) = self.classes.get_mut(&class.name) { info.unresolved_include = true; }
                 let detail = format!("{} includes unresolved {}", class.name.0, included.0);
-                if class.unknown_calls.iter().any(|call| matches!(&call.diagnostic(),
+                if class.ran.calls().any(|call| matches!(&call.diagnostic(),
                     Some(crate::diagnostic::DiagnosticKind::Unsupported { construct, detail: old, .. })
                     if construct.as_str() == "include" && old == &detail)) { continue; }
                 // The call's own span, carried alongside `includes` since
@@ -1932,7 +1934,7 @@ impl Analyzer {
                 refusal.set_diagnostic(Some(crate::diagnostic::DiagnosticKind::Unsupported {
                     target: None, construct: Symbol::from("include"), detail,
                 }));
-                class.unknown_calls.push(refusal);
+                class.ran.add_call(refusal);
             }
         }
         for model in &mut app.models {
@@ -2411,6 +2413,7 @@ impl Analyzer {
         self.type_direct_helper_bodies(app);
         self.type_rails_application_body(app);
 
+        self.publish_sidecar_untyped(app);
         self.stamp_inferred_method_signatures(app);
         self.report_fixpoint_checks(app);
     }
@@ -2607,6 +2610,80 @@ impl Analyzer {
         out
     }
 
+    fn method_above(&self, key: &ParamKey, defined: &BTreeSet<ParamKey>) -> Option<ParamKey> {
+        fn from(classes: &HashMap<ClassId, ClassInfo>, at: &ClassId, wanted: &dyn Fn(&ClassId) -> bool, depth: usize) -> Option<ClassId> {
+            let info = classes.get(at).filter(|_| depth < 32)?;
+            // A module's own includes stand between it and the superclass
+            info.includes.iter().rev().chain(&info.parent).find_map(|above| {
+                if wanted(above) { Some(above.clone()) } else { from(classes, above, wanted, depth + 1) }
+            })
+        }
+        let named = |class: &ClassId| (class.clone(), key.1.clone(), key.2);
+        from(&self.classes, &key.0, &|class| *class != key.0 && defined.contains(&named(class)), 0).map(|class| named(&class))
+    }
+
+    // Not after the signatures are stamped: until then, one a method has is its author's.
+    fn publish_sidecar_untyped(&mut self, app: &mut App) {
+        if !app.pins_unresolved_params {
+            return;
+        }
+        let sent = sent_calls(app);
+        let methods = || {
+            app.library_classes
+                .iter()
+                .flat_map(|lc| lc.methods.iter().map(move |m| (&lc.name, m)))
+                .chain(app.models.iter().flat_map(|model| model.methods().map(move |m| (&model.name, m))))
+        };
+        let mut uncalled: crate::det::HashSet<ParamKey> = crate::det::HashSet::default();
+        for (owner, m) in methods().filter(|(owner, m)| !m.params.is_empty() && !is_called(&sent, owner, m)) {
+            let key = (owner.clone(), m.name.clone(), m.receiver);
+            // Not one its author or its default types: what it passes on is known, though nothing calls it
+            let typed = |p: &crate::dialect::Param| p.default.as_ref().and_then(|d| d.ty.as_ref()).is_some_and(|ty| *ty != Ty::Nil && !ty.has_unknown_arm());
+            let declared = m.signature.is_some() || app.rbs_signatures.get(owner).is_some_and(|methods| methods.contains_key(&m.name));
+            let open = m.params.iter().enumerate().filter(|(_, p)| !declared && !typed(p));
+            self.sidecar_slots.slots.extend(open.map(|(i, _)| (key.clone(), i)));
+            uncalled.insert(key);
+        }
+        let tables = self.unify_memo.tables(|| (Self::param_shapes(app), Self::defined_methods(app)));
+        for (owner, m) in methods() {
+            let own = (owner.clone(), m.name.clone(), m.receiver);
+            let mut supers: Vec<(usize, LooseArgs)> = Vec::new();
+            visit_exprs(&m.body, &mut |e| {
+                if let ExprNode::Super { args, .. } = &*e.node {
+                    supers.push(super_args(args.as_deref(), &own, &m.params));
+                }
+            });
+            if supers.iter().any(|(_, loose)| !loose.is_empty())
+                && let Some(above) = self.method_above(&own, &tables.1)
+            {
+                let shape = tables.0.get(&above).map(|shape| shape.slots.as_slice());
+                supers.iter().for_each(|(positional, loose)| self.sidecar_slots.note(&above, shape, *positional, loose));
+            }
+        }
+        self.sidecar_slots.settle();
+        let SidecarSlots { slots, elements, .. } = std::mem::take(&mut self.sidecar_slots);
+        let marked: BTreeSet<_> = slots.iter().chain(&elements).map(|(key, i)| (key.clone(), Some(*i))).collect();
+        let marked = forwarded_from_uncalled(app, marked, self.returns_beyond_registry(app));
+        let declared: crate::det::HashSet<ParamKey> = methods()
+            .filter(|(_, m)| m.signature.is_some())
+            .map(|(owner, m)| (owner.clone(), m.name.clone(), m.receiver))
+            .collect();
+        let by_author = |key: &ParamKey| declared.contains(key) || app.rbs_signatures.get(&key.0).is_some_and(|methods| methods.contains_key(&key.1));
+        app.sidecar_untyped = marked
+            .into_iter()
+            // Not an uncalled method's own, which nothing passes a value: its default still types it.
+            .filter(|(key, slot)| !by_author(key) && !(slot.is_some() && uncalled.contains(key)))
+            .filter_map(|(key, slot)| {
+                let within = slot.is_some_and(|i| !slots.contains(&(key.clone(), i)) && elements.contains(&(key.clone(), i)));
+                let name = match slot {
+                    Some(i) => Some(tables.0.get(&key)?.slots.get(i)?.0.clone()),
+                    None => None,
+                };
+                Some(((key.0, key.1, key.2, name), if within { crate::app::Untyped::Elements } else { crate::app::Untyped::Whole }))
+            })
+            .collect();
+    }
+
     /// Post-fixpoint: write what inference discovered into the
     /// `MethodDef.signature` of library methods and source test helpers, so the
     /// emitted RBS carries it (`errors_for: (Comment | Story | …) ->
@@ -2658,7 +2735,7 @@ impl Analyzer {
                 }
             }
         }
-        let gradual = if app.pins_unresolved_params { forwarded_from_uncalled(app, self.returns_beyond_registry(app)) } else { BTreeSet::new() };
+        let gradual = if app.pins_unresolved_params { forwarded_from_uncalled(app, BTreeSet::new(), self.returns_beyond_registry(app)) } else { BTreeSet::new() };
         for (owner, methods) in app.library_classes.iter_mut().map(|lc| (&lc.name, &mut lc.methods))
             .chain(app.test_modules.iter_mut().map(|module| (&module.name, &mut module.helpers))) {
             let registered = self.classes.get(owner);
@@ -2878,7 +2955,7 @@ impl Analyzer {
                 ControllerBodyItem::Unknown { expr, .. } => Some((&c.name, expr)),
                 _ => None,
             })))
-            .chain(app.library_classes.iter().flat_map(|lc| lc.unknown_calls.iter().map(move |call| (&lc.name, call))));
+            .chain(app.library_classes.iter().flat_map(|lc| lc.calls().map(move |call| (&lc.name, call))));
         for (owner, call) in class_body_calls {
             let mut writes = Vec::new();
             block_const_writes(call, &mut writes);
@@ -5167,7 +5244,7 @@ impl Analyzer {
             // Each side's variables (`class_state`): an instance's, as its
             // methods write them, and the class object's.
             let mut flow_ivars = class_state::instance_writes(&lc.methods, app.pins_unresolved_params);
-            let statements = lc.constants.iter().map(|(_, value)| value).chain(lc.ran.variables()).chain(&lc.unknown_calls);
+            let statements = lc.constants.iter().map(|(_, value)| value).chain(lc.ran.variables()).chain(lc.calls());
             let owner = class_state::Owner { name: lc_name.0.as_str(), constants: lc.constants.iter().map(|(name, _)| name).collect() };
             let ran = crate::class_body::RunOrder { file: None, body: &lc.ran };
             let class_side_flow = class_state::class_bindings(&owner, ran, &lc.methods, lc.ran.variables(), statements, superclasses.contains(lc_name.0.as_str()), app.pins_unresolved_params);
@@ -5953,7 +6030,7 @@ impl Analyzer {
     fn module_self_types(classes: &HashMap<ClassId, ClassInfo>, app: &App, resolver: &ConstResolver) -> HashMap<ClassId, (ClassId, Ty)> {
         let mut includes: HashMap<_, _> = classes.iter().map(|(id, c)| (id, c.includes.clone())).collect();
         // Library prepends are retained calls; membership shares the instance lookup side.
-        let bodies = app.library_classes.iter().map(|c| (&c.name, c.unknown_calls.iter().collect::<Vec<_>>()))
+        let bodies = app.library_classes.iter().map(|c| (&c.name, c.calls().collect::<Vec<_>>()))
             .chain(app.models.iter().map(|m| (&m.name, m.body.iter().filter_map(|item| match item { ModelBodyItem::Unknown { expr, .. } => Some(expr), _ => None }).collect())));
         for (owner, calls) in bodies {
             for call in calls {
@@ -6886,7 +6963,7 @@ impl Analyzer {
             }
         }
         for lc in &app.library_classes {
-            let ext = extends_of(&mut lc.unknown_calls.iter());
+            let ext = extends_of(&mut lc.calls());
             if !ext.is_empty() {
                 wanted.push((lc.name.clone(), ext));
             }
@@ -7398,6 +7475,7 @@ impl Analyzer {
         // into `Str | Untyped`, which is `untyped` with extra steps.
         // The refined round strictly dominates the one before it, so
         // the earlier observation has nothing to contribute.
+        self.sidecar_slots.wanted = app.pins_unresolved_params;
         // The round before's rows: a guess may widen a concern's slot, which only the fold below types from its includers.
         let prev_rows = std::mem::take(&mut self.inferred_params);
         let helpers = &app.helper_method_index;
@@ -7562,7 +7640,7 @@ impl Analyzer {
         for site in cache.iter().chain(&unowned).flat_map(|o| &o.sites) {
             if site.0 == unknown { unknown_sites.push(site) } else { direct.push(site) }
         }
-        let guessed = guessed_receiver_sites(&unknown_sites, app);
+        let guesses = GuessedSites::of(&unknown_sites, app);
         let mut open = OpenSlots::default();
         let mut observations = self.param_observations(&direct, params_by_method, defined, &mut open);
         // Not a row of its own: the site may be another class's method of the name, so it only widens a parameter some typed site reaches.
@@ -7572,7 +7650,7 @@ impl Analyzer {
             rest.filter(|r| i >= *r).unwrap_or(i)
         };
         let mut guessed_open = OpenSlots::default();
-        let guessed = self.call_observations(&guessed, params_by_method, defined, &mut guessed_open);
+        let guessed = self.call_observations(&guesses.calls(), params_by_method, defined, &mut guessed_open);
         let extra: Vec<(ParamKey, Vec<Ty>)> = {
             let typed: BTreeSet<(&ParamKey, usize)> = observations
                 .iter()
@@ -7583,6 +7661,9 @@ impl Analyzer {
             let reached = |(key, i): &(ParamKey, usize)| typed.contains(&(key, slot(key, *i)));
             open.slots.extend(guessed_open.slots.into_iter().filter(|at| reached(at)));
             open.forwards.extend(guessed_open.forwards.into_iter().filter(|(_, to)| reached(to)));
+            open.forwards.extend(guesses.forwards);
+            open.sidecar.slots.extend(guessed_open.sidecar.slots.into_iter().filter(|at| reached(at)));
+            open.sidecar.elements.extend(guessed_open.sidecar.elements.into_iter().filter(|at| reached(at)));
             // A guessed observation that repeats one already kept is
             // dropped: the fold joins them, and a join is idempotent. Most
             // are the same few calls with every slot masked, once per class.
@@ -7619,6 +7700,7 @@ impl Analyzer {
         }
         open.follow_forwards();
         self.open_param_slots = std::mem::take(&mut open.slots);
+        self.sidecar_slots = SidecarSlots { wanted: self.sidecar_slots.wanted, ..std::mem::take(&mut open.sidecar) };
         let mut rows = std::mem::take(&mut self.inferred_params);
         self.unify_memo.fold(scope, &mut rows, observations);
         self.inferred_params = rows;
@@ -7636,6 +7718,7 @@ impl Analyzer {
             }
             self.fold_concern_param_sites(app);
         }
+        self.open_param_slots.retain(|(key, _)| !is_junction(key));
     }
 
     /// Replay production+view param observations, then overlay typed
@@ -7691,7 +7774,9 @@ impl Analyzer {
     ) {
         let unknown = unknown_receiver();
         let sites: Vec<&SendSite> = sites.iter().filter(|site| site.0 != unknown).collect();
-        let observations = self.param_observations(&sites, params_by_method, defined, &mut OpenSlots::default());
+        let mut open = OpenSlots::default();
+        let observations = self.param_observations(&sites, params_by_method, defined, &mut open);
+        self.sidecar_slots.extend(open.sidecar);
         fold_param_observations(&mut self.inferred_params, observations);
     }
 
@@ -7736,6 +7821,7 @@ impl Analyzer {
             observations.extend(obs);
             open.slots.extend(part_open.slots);
             open.forwards.extend(part_open.forwards);
+            open.sidecar.extend(part_open.sidecar);
         }
         observations
     }
@@ -7818,6 +7904,10 @@ impl Analyzer {
                     if plain && let Some((_, from)) = kw_tys.forwarded.iter().find(|(at, _)| *at == i) {
                         open.forwards.insert((from.clone(), (key.clone(), i)));
                     }
+                }
+                if self.sidecar_slots.wanted && !kw_tys.loose.is_empty() {
+                    let sidecar_shape = if direct.as_ref().is_some_and(hash_bound) { None } else { direct.or_else(|| self.included_param_shape(&key, params_by_method).map(|(shape, _)| shape)) };
+                    open.sidecar.note(&key, sidecar_shape.map(|shape| shape.slots.as_slice()), positional, &kw_tys.loose);
                 }
                 let arg_tys = Self::place_keyword_args(shape, arg_tys.clone(), kw_tys.clone());
                 {
@@ -8212,6 +8302,7 @@ impl Analyzer {
         let mut adds: Vec<(ParamKey, Vec<Ty>)> = Vec::new();
         let mut open_adds: Vec<(ParamKey, usize)> = Vec::new();
         let mut defaulted_adds: Vec<(ParamKey, usize)> = Vec::new();
+        let mut folds: Vec<(ParamKey, ParamKey)> = Vec::new();
         let defaulted = self.defaulted_param_slots.lock().unwrap_or_else(|e| e.into_inner()).clone();
         for (id, includes) in targets {
             let mut queue = includes;
@@ -8246,6 +8337,9 @@ impl Analyzer {
                         let from = (id.clone(), name.clone(), side);
                         if let Some(tys) = self.inferred_params.get(&from) {
                             adds.push(((m.clone(), name.clone(), side), tys.clone()));
+                            if self.sidecar_slots.wanted {
+                                folds.push((from.clone(), (m.clone(), name.clone(), side)));
+                            }
                             for i in 0..tys.len() {
                                 if self.open_param_slots.contains(&(from.clone(), i)) {
                                     open_adds.push(((m.clone(), name.clone(), side), i));
@@ -8263,6 +8357,7 @@ impl Analyzer {
         }
         fold_param_observations(&mut self.inferred_params, adds);
         self.open_param_slots.extend(open_adds);
+        self.sidecar_slots.folds.extend(folds);
         self.defaulted_param_slots.lock().unwrap_or_else(|e| e.into_inner()).extend(defaulted_adds);
     }
 
@@ -8773,7 +8868,13 @@ impl Analyzer {
                             .collect(),
                         _ => Vec::new(),
                     };
-                    let kw_tys = SiteKeywords { group, keys, splat, anonymous_forward, forwarded };
+                    let loose = if self.sidecar_slots.wanted {
+                        let own = self_class.zip(caller).filter(|_| recv_classes[0] != unknown_receiver()).map(|(owner, caller)| (owner.clone(), caller.clone(), side));
+                        loose_args(args, own.as_ref(), fwd)
+                    } else {
+                        LooseArgs::default()
+                    };
+                    let kw_tys = SiteKeywords { group, keys, splat, anonymous_forward, forwarded, loose };
                     // `Klass.new(a, b)` hands its arguments to
                     // `initialize` — that is all `Class#new` does with
                     // them — so the site is evidence for the
@@ -8811,7 +8912,7 @@ impl Analyzer {
                     let from = caller.filter(|_| on_self && !via_helper_index).cloned();
                     for class_id in recv_classes {
                         if let Some(sent) = sent.as_ref().filter(|_| !sent_to_elements && !self.defines_source_method(&class_id, method, site_recv)) {
-                            out.push((class_id.clone(), sent.clone(), arg_tys[1..].to_vec(), kw_tys.clone(), site_recv, from.clone()));
+                            out.push((class_id.clone(), sent.clone(), arg_tys[1..].to_vec(), SiteKeywords { loose: kw_tys.loose.sent(), ..kw_tys.clone() }, site_recv, from.clone()));
                         }
                         if record_initialize
                             && !self.data_factories_without_custom_initialize.contains(&class_id)
@@ -9412,7 +9513,7 @@ fn constant_predicates(app: &App) -> HashMap<(ClassId, Symbol), bool> {
         for (_, val) in &c.constants {
             record_dynamic_defs(val, &mut defs);
         }
-        for call in &c.unknown_calls {
+        for call in c.calls() {
             record_dynamic_defs(call, &mut defs);
         }
     }
@@ -9430,7 +9531,7 @@ fn constant_predicates(app: &App) -> HashMap<(ClassId, Symbol), bool> {
             for (_, val) in &c.constants {
                 record_dynamic_defs(val, &mut defs);
             }
-            for call in &c.unknown_calls {
+            for call in c.calls() {
                 record_dynamic_defs(call, &mut defs);
             }
         }
@@ -9691,7 +9792,7 @@ fn class_ivar_writes(app: &App) -> Option<ClassIvarWrites> {
             let side = if m.receiver == crate::dialect::MethodReceiver::Class { &mut entry.class } else { &mut entry.instance };
             walk(&m.body, side, &mut dynamic);
         }
-        for e in lc.unknown_calls.iter().chain(lc.ran.variables()).chain(lc.constants.iter().map(|(_, v)| v)) {
+        for e in lc.calls().chain(lc.ran.variables()).chain(lc.constants.iter().map(|(_, v)| v)) {
             walk(e, &mut entry.class, &mut dynamic);
         }
         entry.any |= dynamic;
@@ -10665,35 +10766,79 @@ fn unknown_receiver() -> ClassId {
 /// are joined, and a join is idempotent, so a repeat adds nothing; the
 /// first of each is kept, in site order, so the rows come out in the
 /// same order too.
-fn guessed_receiver_sites<'a>(unknown: &[&'a SendSite], app: &'a App) -> Vec<(&'a ClassId, &'a SendSite)> {
-    if unknown.is_empty() || !app.pins_unresolved_params {
-        return Vec::new();
-    }
-    let mut defining: HashMap<&Symbol, Vec<&ClassId>> = HashMap::default();
-    for lc in &app.library_classes {
-        // Not a private method: a call with a receiver never reaches one (MissionControl's private `offset(executions_or_jobs)` took the Integer of `executions_or_jobs.offset(offset_value)`).
-        for m in lc.methods.iter().filter(|m| m.receiver == MethodReceiver::Instance && m.visibility != crate::dialect::MethodVisibility::Private) {
-            defining.entry(&m.name).or_default().push(&lc.name);
+struct GuessedSites<'a> {
+    distinct: Vec<(Vec<&'a ClassId>, std::borrow::Cow<'a, SendSite>)>,
+    /// Not an edge from each caller's parameter to each class's: calls handing on a parameter of their own differ in
+    /// nothing else, and the two lists multiply. Both meet at a junction.
+    forwards: Vec<((ParamKey, usize), (ParamKey, usize))>,
+}
+
+const JUNCTION: &str = "<call>";
+
+fn is_junction(key: &ParamKey) -> bool {
+    key.0.0.as_str() == JUNCTION
+}
+
+impl<'a> GuessedSites<'a> {
+    fn of(unknown: &[&'a SendSite], app: &'a App) -> Self {
+        let mut out = Self { distinct: Vec::new(), forwards: Vec::new() };
+        if unknown.is_empty() || !app.pins_unresolved_params {
+            return out;
         }
-    }
-    let mut seen: HashMap<(&Symbol, SiteRecv, u64), Vec<&SendSite>> = HashMap::default();
-    let mut kept: Vec<(&Vec<&ClassId>, &SendSite)> = Vec::new();
-    for &site in unknown {
-        let Some(classes) = defining.get(&site.1) else { continue };
-        let bucket = seen.entry((&site.1, site.4, site_shape_hash(site))).or_default();
-        if bucket.iter().any(|kept| kept.2 == site.2 && kept.3 == site.3) {
-            continue;
+        let mut defining: HashMap<&Symbol, Vec<&ClassId>> = HashMap::default();
+        for lc in &app.library_classes {
+            // Not a private method: a call with a receiver never reaches one (MissionControl's private `offset(executions_or_jobs)` took the Integer of `executions_or_jobs.offset(offset_value)`).
+            for m in lc.methods.iter().filter(|m| m.receiver == MethodReceiver::Instance && m.visibility != crate::dialect::MethodVisibility::Private) {
+                defining.entry(&m.name).or_default().push(&lc.name);
+            }
         }
-        bucket.push(site);
-        kept.push((classes, site));
+        let mut seen: HashMap<(&Symbol, SiteRecv, u64), Vec<usize>> = HashMap::default();
+        let mut kept: Vec<(&Vec<&ClassId>, Vec<&SendSite>)> = Vec::new();
+        for &site in unknown {
+            let Some(classes) = defining.get(&site.1) else { continue };
+            let bucket = seen.entry((&site.1, site.4, site_shape_hash(site))).or_default();
+            if let Some(&i) = bucket.iter().find(|&&i| kept[i].1[0].2 == site.2 && kept[i].1[0].3.passes_as(&site.3)) {
+                if !site.3.forwarded.is_empty() {
+                    kept[i].1.push(site);
+                }
+                continue;
+            }
+            bucket.push(kept.len());
+            kept.push((classes, vec![site]));
+        }
+        let mut junctions = 0;
+        for (classes, sites) in kept {
+            let mut site = std::borrow::Cow::Borrowed(sites[0]);
+            if sites.iter().any(|s| s.3.forwarded != sites[0].3.forwarded) {
+                let mut met: Vec<(usize, (ParamKey, usize))> = Vec::new();
+                for (at, from) in sites.iter().flat_map(|s| &s.3.forwarded) {
+                    let junction = match met.iter().find(|(i, _)| i == at) {
+                        Some((_, junction)) => junction.clone(),
+                        None => {
+                            junctions += 1;
+                            let key = (ClassId(Symbol::from(JUNCTION)), site.1.clone(), MethodReceiver::Instance);
+                            met.push((*at, (key.clone(), junctions)));
+                            (key, junctions)
+                        }
+                    };
+                    out.forwards.push((from.clone(), junction));
+                }
+                site.to_mut().3.forwarded = met;
+            }
+            out.distinct.push((classes.clone(), site));
+        }
+        out
     }
-    // The site itself, read as a call of each class: a copy of its
-    // arguments per class was most of a round's time on a large app.
-    let mut guessed = Vec::with_capacity(kept.iter().map(|(classes, _)| classes.len()).sum());
-    for (classes, site) in kept {
-        guessed.extend(classes.iter().map(|&class| (class, site)));
+
+    /// The site itself, read as a call of each class: a copy of its
+    /// arguments per class was most of a round's time on a large app.
+    fn calls(&self) -> Vec<(&ClassId, &SendSite)> {
+        let mut calls = Vec::with_capacity(self.distinct.iter().map(|(classes, _)| classes.len()).sum());
+        for (classes, site) in &self.distinct {
+            calls.extend(classes.iter().map(|&class| (class, &**site)));
+        }
+        calls
     }
-    guessed
 }
 
 /// A hash of a site's argument and keyword types for bucketing repeats;
@@ -11192,7 +11337,7 @@ pub(crate) fn source_finder_classes(app: &App, resolver: &ConstResolver) -> Hash
             .filter(|m| m.receiver == MethodReceiver::Instance)
             .map(|m| m.name.clone()).collect();
         info.includes = class.includes.clone();
-        info.unresolved_include = class.unknown_calls.iter().any(|expr| matches!(expr.diagnostic(),
+        info.unresolved_include = class.calls().any(|expr| matches!(expr.diagnostic(),
             Some(crate::diagnostic::DiagnosticKind::Unsupported { construct, .. }) if construct.as_str() == "include"));
         declarations.entry(class.name.clone()).or_default().push(info);
     }
@@ -11646,7 +11791,7 @@ pub(crate) fn record_class_side_ownership(classes: &mut HashMap<ClassId, ClassIn
         info.unknown_class_side_hook |= crate::ingest::unconsumed_class_side_hook_excluding(&includes, app, &by_name, &resolved).is_some();
     }
 
-    // Library classes: group `includes` by statement span and merge with `unknown_calls` + `loaded` `extend`s.
+    // Library classes: group `includes` by statement span and merge with `LibraryClass::calls` + `loaded` `extend`s.
     for class in &app.library_classes {
         let spans_complete = class.include_spans.len() == class.includes.len();
         let has_stmt_ids = class.include_statements.len() == class.includes.len() && !class.include_statements.is_empty();
@@ -11671,7 +11816,7 @@ pub(crate) fn record_class_side_ownership(classes: &mut HashMap<ClassId, ClassIn
             include_events.push(MixinEvent::Include(span, mods));
             i = j;
         }
-        let mut all_extends = extend_events(class.unknown_calls.iter(), resolver);
+        let mut all_extends = extend_events(class.calls(), resolver);
         if let Some(more) = loaded.get(&class.name) {
             for ev in more {
                 match ev {
@@ -12358,12 +12503,235 @@ struct SiteKeywords {
     anonymous_forward: bool,
     /// Not open slots themselves: a caller's own untyped parameter opens the slot it is handed to only once it is open.
     forwarded: Vec<(usize, (ParamKey, usize))>,
+    loose: LooseArgs,
+}
+
+impl SiteKeywords {
+    /// Not `==`: which of the caller's parameters an argument is says nothing of what the callee takes.
+    fn passes_as(&self, other: &Self) -> bool {
+        let of = |k: &Self| (k.group, k.anonymous_forward);
+        of(self) == of(other)
+            && self.keys == other.keys
+            && self.splat == other.splat
+            && self.loose.untyped == other.loose.untyped
+            && self.loose.elements == other.loose.elements
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum ArgAt {
+    Position(usize),
+    Key(Symbol),
+    From(usize),
+    AnyKey,
+}
+
+// Not read off the site's types: a template's untyped argument is masked out of those for the join.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct LooseArgs {
+    untyped: Vec<ArgAt>,
+    elements: Vec<ArgAt>,
+    passed: Vec<(ArgAt, (ParamKey, usize))>,
+}
+
+impl LooseArgs {
+    fn is_empty(&self) -> bool {
+        self.untyped.is_empty() && self.elements.is_empty() && self.passed.is_empty()
+    }
+
+    fn sent(&self) -> Self {
+        fn shift(at: &ArgAt) -> Option<ArgAt> {
+            Some(match at {
+                ArgAt::Position(i) => ArgAt::Position(i.checked_sub(1)?),
+                ArgAt::From(i) => ArgAt::From(i.checked_sub(1)?),
+                keyword => keyword.clone(),
+            })
+        }
+        Self {
+            untyped: self.untyped.iter().filter_map(shift).collect(),
+            elements: self.elements.iter().filter_map(shift).collect(),
+            passed: self.passed.iter().filter_map(|(at, from)| Some((shift(at)?, from.clone()))).collect(),
+        }
+    }
+}
+
+fn loose_args(args: &[Expr], own: Option<&ParamKey>, params: &[Symbol]) -> LooseArgs {
+    // Not an empty literal's: `[]` holds no element of an unknown type.
+    fn untyped(e: &Expr) -> bool {
+        match &*e.node {
+            ExprNode::Array { elements, .. } => elements.iter().any(untyped),
+            ExprNode::Hash { entries, .. } => entries.iter().any(|(k, v)| untyped(k) || untyped(v)),
+            ExprNode::Splat { value } => untyped_values(value),
+            _ => e.ty.as_ref().is_none_or(leaves_unknown),
+        }
+    }
+    fn untyped_values(e: &Expr) -> bool {
+        match (&*e.node, e.ty.as_ref()) {
+            (ExprNode::Array { .. } | ExprNode::Hash { .. }, _) => untyped(e),
+            (_, Some(Ty::Array { elem: values } | Ty::Hash { value: values, .. })) => leaves_unknown(values),
+            (_, Some(Ty::Tuple { elems })) => elems.iter().any(leaves_unknown),
+            _ => true,
+        }
+    }
+    let mut out = LooseArgs::default();
+    let note = |out: &mut LooseArgs, at: ArgAt, value: &Expr| {
+        let param = match &*value.node {
+            ExprNode::Var { name, .. } => own.and_then(|own| Some((own.clone(), params.iter().position(|p| p == name)?))),
+            _ => None,
+        };
+        let loose = match at {
+            ArgAt::From(_) | ArgAt::AnyKey => untyped_values(value),
+            // Not a caller's parameter still pending: what reaches the caller says.
+            _ => untyped(value) && !(param.is_some() && matches!(value.ty, None | Some(Ty::Var { .. }))),
+        };
+        if loose && matches!((&at, &*value.node), (ArgAt::Position(_) | ArgAt::Key(_), ExprNode::Array { .. } | ExprNode::Hash { .. })) {
+            out.elements.push(at);
+        } else if loose {
+            out.untyped.push(at);
+        } else if let Some(param) = param {
+            out.passed.push((at, param));
+        }
+    };
+    for (i, arg) in args.iter().enumerate() {
+        match &*arg.node {
+            ExprNode::Splat { value } => {
+                note(&mut out, ArgAt::From(i), value);
+                // The positions past it depend on its length.
+                args[i + 1..].iter().filter(|a| !matches!(&*a.node, ExprNode::Hash { kwargs: true, .. } | ExprNode::KeywordSplat { .. })).for_each(|a| note(&mut out, ArgAt::From(i), a));
+                if let Some(ExprNode::Hash { entries, kwargs: true }) = args.last().map(|a| &*a.node) {
+                    entries.iter().for_each(|(k, v)| note(&mut out, key_at(k), v));
+                }
+                break;
+            }
+            ExprNode::Hash { entries, kwargs: true } => entries.iter().for_each(|(k, v)| note(&mut out, key_at(k), v)),
+            ExprNode::KeywordSplat { value } => match keyword_splat(value) {
+                Some((pairs, rest)) => {
+                    if leaves_unknown(&rest) {
+                        out.untyped.push(ArgAt::AnyKey);
+                    }
+                    out.untyped.extend(pairs.into_iter().filter(|(_, t)| leaves_unknown(t)).map(|(k, _)| ArgAt::Key(k)));
+                    break;
+                }
+                None => note(&mut out, ArgAt::AnyKey, value),
+            },
+            ExprNode::ForwardKeywords | ExprNode::ForwardKeywordsWithPairs { .. } => out.untyped.push(ArgAt::AnyKey),
+            ExprNode::ForwardArgs => out.untyped.extend([ArgAt::From(i), ArgAt::AnyKey]),
+            _ => note(&mut out, ArgAt::Position(i), arg),
+        }
+    }
+    out
+}
+
+fn super_args(args: Option<&[Expr]>, own: &ParamKey, params: &[crate::dialect::Param]) -> (usize, LooseArgs) {
+    if let Some(args) = args {
+        let names: Vec<Symbol> = params.iter().map(|p| p.name.clone()).collect();
+        let keywords = |a: &&Expr| matches!(&*a.node, ExprNode::Hash { kwargs: true, .. } | ExprNode::KeywordSplat { .. });
+        return (args.iter().filter(|a| !keywords(a)).count(), loose_args(args, Some(own), &names));
+    }
+    let mut out = LooseArgs::default();
+    let mut positional = 0;
+    for (i, p) in params.iter().enumerate() {
+        let at = match p.ty_kind() {
+            ParamKind::Required | ParamKind::Optional => ArgAt::Position(positional),
+            ParamKind::Rest => ArgAt::From(positional),
+            ParamKind::Keyword { .. } => ArgAt::Key(p.name.clone()),
+            ParamKind::KeywordRest => ArgAt::AnyKey,
+            ParamKind::Block => continue,
+        };
+        positional += usize::from(matches!(at, ArgAt::Position(_)));
+        out.passed.push((at, (own.clone(), i)));
+    }
+    (positional, out)
+}
+
+fn key_at(key: &Expr) -> ArgAt {
+    match &*key.node {
+        ExprNode::Lit { value: Literal::Sym { value } } => ArgAt::Key(value.clone()),
+        _ => ArgAt::AnyKey,
+    }
+}
+
+// Not `OpenSlots`' own: those are pinned, which retypes the body and what it emits.
+#[derive(Default)]
+struct SidecarSlots {
+    wanted: bool,
+    slots: BTreeSet<(ParamKey, usize)>,
+    elements: BTreeSet<(ParamKey, usize)>,
+    passes: BTreeSet<((ParamKey, usize), (ParamKey, usize))>,
+    folds: BTreeSet<(ParamKey, ParamKey)>,
+}
+
+impl SidecarSlots {
+    fn extend(&mut self, other: Self) {
+        self.slots.extend(other.slots);
+        self.elements.extend(other.elements);
+        self.passes.extend(other.passes);
+    }
+
+    fn note(&mut self, key: &ParamKey, slots: Option<&[(Symbol, ParamKind)]>, positional: usize, loose: &LooseArgs) {
+        for at in &loose.untyped {
+            self.slots.extend(bound_slots(slots, positional, at).into_iter().map(|i| (key.clone(), i)));
+        }
+        for at in &loose.elements {
+            self.elements.extend(bound_slots(slots, positional, at).into_iter().map(|i| (key.clone(), i)));
+        }
+        for (at, from) in &loose.passed {
+            self.passes.extend(bound_slots(slots, positional, at).into_iter().map(|i| (from.clone(), (key.clone(), i))));
+        }
+    }
+
+    fn settle(&mut self) {
+        let Self { slots, elements, passes, folds, .. } = self;
+        for marked in [slots, elements] {
+            loop {
+                let folded = folds.iter().flat_map(|(from, to)| marked.range((from.clone(), 0)..=(from.clone(), usize::MAX)).map(|(_, i)| (to.clone(), *i)));
+                let passed = passes.iter().filter(|(from, _)| marked.contains(from)).map(|(_, to)| to.clone());
+                let reached: Vec<(ParamKey, usize)> = folded.chain(passed).filter(|at| !marked.contains(at)).collect();
+                if reached.is_empty() {
+                    break;
+                }
+                marked.extend(reached);
+            }
+        }
+    }
+}
+
+fn bound_slots(slots: Option<&[(Symbol, ParamKind)]>, positional: usize, at: &ArgAt) -> Vec<usize> {
+    let Some(slots) = slots else {
+        return match at {
+            ArgAt::Position(i) => vec![*i],
+            _ => Vec::new(),
+        };
+    };
+    let of = |want: &dyn Fn(&ParamKind) -> bool| -> Vec<usize> { slots.iter().enumerate().filter(|(_, (_, kind))| want(kind)).map(|(i, _)| i).collect() };
+    let rest = slots.iter().position(|(_, kind)| matches!(kind, ParamKind::Rest));
+    let listed = of(&|kind| matches!(kind, ParamKind::Required | ParamKind::Optional));
+    let after = listed.iter().filter(|i| rest.is_some_and(|rest| **i > rest)).count();
+    let bound = |i: usize| {
+        let ahead = listed.len() - after;
+        if i < ahead {
+            return Some(listed[i]);
+        }
+        let from_end = positional.saturating_sub(i);
+        if (1..=after).contains(&from_end) { Some(listed[listed.len() - from_end]) } else { rest }
+    };
+    match at {
+        ArgAt::Position(i) => bound(*i).into_iter().collect(),
+        ArgAt::From(i) => listed.iter().copied().skip(*i).chain(rest).collect(),
+        ArgAt::Key(key) => {
+            // By name alone too: ingest flattens some keywords into positionals with a default.
+            let named = slots.iter().position(|(name, kind)| name == key && !matches!(kind, ParamKind::Rest | ParamKind::KeywordRest | ParamKind::Block));
+            named.or_else(|| slots.iter().position(|(_, kind)| matches!(kind, ParamKind::KeywordRest))).into_iter().collect()
+        }
+        ArgAt::AnyKey => of(&|kind| matches!(kind, ParamKind::Keyword { .. } | ParamKind::KeywordRest)),
+    }
 }
 
 #[derive(Default)]
 struct OpenSlots {
     slots: BTreeSet<(ParamKey, usize)>,
     forwards: BTreeSet<((ParamKey, usize), (ParamKey, usize))>,
+    sidecar: SidecarSlots,
 }
 
 impl OpenSlots {
@@ -15196,7 +15564,27 @@ mod guessed_receiver_site_tests {
     use super::*;
 
     fn unknown_site(name: &str, args: Vec<Ty>, recv: SiteRecv) -> SendSite {
-        (unknown_receiver(), Symbol::from(name), args, SiteKeywords { group: false, keys: Vec::new(), splat: None, anonymous_forward: false, forwarded: Vec::new() }, recv, None)
+        (unknown_receiver(), Symbol::from(name), args, SiteKeywords { group: false, keys: Vec::new(), splat: None, anonymous_forward: false, forwarded: Vec::new(), loose: LooseArgs::default() }, recv, None)
+    }
+
+    #[test]
+    fn calls_that_hand_on_other_parameters_are_one_call_reached_from_each() {
+        let mut app = App::default();
+        app.pins_unresolved_params = true;
+        app.library_classes = vec![module("A", &[], vec![method("go")]), module("B", &[], vec![method("go")])];
+        let from = |class: &str| ((ClassId(Symbol::from(class)), Symbol::from("run"), MethodReceiver::Instance), 0);
+        let sites = ["A", "B", "C"].map(|caller| {
+            let mut site = unknown_site("go", vec![Ty::Untyped], SiteRecv::Instance);
+            site.3.forwarded = vec![(0, from(caller))];
+            site
+        });
+        let refs: Vec<&SendSite> = sites.iter().collect();
+        let guesses = GuessedSites::of(&refs, &app);
+        let calls = guesses.calls();
+        assert_eq!(calls.len(), 2, "one call of each class, not one for each caller");
+        let [(0, junction)] = calls[0].1.3.forwarded.as_slice() else { panic!("{:?}", calls[0].1.3.forwarded) };
+        assert!(is_junction(&junction.0));
+        assert_eq!(guesses.forwards, ["A", "B", "C"].map(|caller| (from(caller), junction.clone())));
     }
 
     #[test]
@@ -15214,7 +15602,7 @@ mod guessed_receiver_site_tests {
         ];
         let refs: Vec<&SendSite> = sites.iter().collect();
         let got: Vec<(String, Vec<Ty>, SiteRecv)> =
-            guessed_receiver_sites(&refs, &app).into_iter().map(|(class, site)| (class.0.as_str().to_string(), site.2.clone(), site.4)).collect();
+            GuessedSites::of(&refs, &app).calls().into_iter().map(|(class, site)| (class.0.as_str().to_string(), site.2.clone(), site.4)).collect();
         let row = |class: &str, ty: Ty, recv: SiteRecv| (class.to_string(), vec![ty], recv);
         assert_eq!(
             got,
@@ -15280,7 +15668,7 @@ impl Analyzer {
     /// is measured on a copy. Destructured without `..`, so a new field has
     /// to be listed here; `Copy` fields own no heap.
     pub fn census_drop(self) -> HashMap<ClassId, ClassInfo> {
-        let Analyzer { classes, module_self_types, upload_array_fields, materialized_associations, inferred_params, open_param_slots, pinned_param_slots, defaulted_param_slots, seeding_unseen_params: _, deferring_pending_slots: _, unseen_or_assign_classes, test_call_arities, declared_signatures, adapter, concern_folded, host_folded, inquirers, i18n, helper_modules, helper_index, open_classes, refined_action_bindings, const_resolver, source_indexed, typed_constants, data_factories, class_factories, constant_predicates, data_factories_without_custom_initialize, strict_descendants_index, view_seeds, callers_by_target, controller_action_meta_cache, fixpoint_rounds, fixpoint_checks, settle, written_ivars, class_ivar_writes, site_cache, retyped_since_unify, settled_constants, surveys, retyped_since_survey, unify_memo, session_key_types, ractor_lowered: _, native_object_extend: _, app_defines_as_json: _, predicate_bodies, relation_params, class_object_params, sole_includers } = self;
+        let Analyzer { classes, module_self_types, upload_array_fields, materialized_associations, inferred_params, open_param_slots, pinned_param_slots, sidecar_slots, defaulted_param_slots, seeding_unseen_params: _, deferring_pending_slots: _, unseen_or_assign_classes, test_call_arities, declared_signatures, adapter, concern_folded, host_folded, inquirers, i18n, helper_modules, helper_index, open_classes, refined_action_bindings, const_resolver, source_indexed, typed_constants, data_factories, class_factories, constant_predicates, data_factories_without_custom_initialize, strict_descendants_index, view_seeds, callers_by_target, controller_action_meta_cache, fixpoint_rounds, fixpoint_checks, settle, written_ivars, class_ivar_writes, site_cache, retyped_since_unify, settled_constants, surveys, retyped_since_survey, unify_memo, session_key_types, ractor_lowered: _, native_object_extend: _, app_defines_as_json: _, predicate_bodies, relation_params, class_object_params, sole_includers } = self;
         let mut freed: Vec<(&str, i64)> = vec![
             ("classes (kept)", crate::memory_census::live_delta(|| classes.clone())),
             ("module_self_types", crate::memory_census::freed_by(|| drop(module_self_types))),
@@ -15289,6 +15677,7 @@ impl Analyzer {
             ("inferred_params", crate::memory_census::freed_by(|| drop(inferred_params))),
             ("open_param_slots", crate::memory_census::freed_by(|| drop(open_param_slots))),
             ("pinned_param_slots", crate::memory_census::freed_by(|| drop(pinned_param_slots))),
+            ("sidecar_slots", crate::memory_census::freed_by(|| drop(sidecar_slots))),
             ("defaulted_param_slots", crate::memory_census::freed_by(|| drop(defaulted_param_slots))),
             ("unseen_or_assign_classes", crate::memory_census::freed_by(|| drop(unseen_or_assign_classes))),
             ("test_call_arities", crate::memory_census::freed_by(|| drop(test_call_arities))),
@@ -15438,10 +15827,10 @@ mod site_cache_tests {
     #[test]
     fn called_targets_skips_self_unknown_and_repeats() {
         let site = |class: &str, method: &str| -> SendSite {
-            (ClassId(Symbol::from(class)), Symbol::from(method), Vec::new(), SiteKeywords { group: false, keys: Vec::new(), splat: None, anonymous_forward: false, forwarded: Vec::new() }, SiteRecv::Instance, None)
+            (ClassId(Symbol::from(class)), Symbol::from(method), Vec::new(), SiteKeywords { group: false, keys: Vec::new(), splat: None, anonymous_forward: false, forwarded: Vec::new(), loose: LooseArgs::default() }, SiteRecv::Instance, None)
         };
         let caller = ClassId(Symbol::from("A"));
-        let sites = vec![site("A", "own"), site("B", "go"), site("B", "go"), site("C", "go"), (unknown_receiver(), Symbol::from("x"), Vec::new(), SiteKeywords { group: false, keys: Vec::new(), splat: None, anonymous_forward: false, forwarded: Vec::new() }, SiteRecv::Instance, None)];
+        let sites = vec![site("A", "own"), site("B", "go"), site("B", "go"), site("C", "go"), (unknown_receiver(), Symbol::from("x"), Vec::new(), SiteKeywords { group: false, keys: Vec::new(), splat: None, anonymous_forward: false, forwarded: Vec::new(), loose: LooseArgs::default() }, SiteRecv::Instance, None)];
         let targets = called_targets(&caller, &sites);
         assert_eq!(targets, [(ClassId(Symbol::from("B")), Symbol::from("go")), (ClassId(Symbol::from("C")), Symbol::from("go"))]);
     }
@@ -15528,21 +15917,9 @@ mod library_reads_tests {
 /// reader of an ivar such a parameter is assigned to. The join dropped that pending argument beside the typed callers,
 /// so the analysis keeps their type; only the sidecar, which Spinel trusts, stops claiming it. `returns` are the methods
 /// already known to answer more than the analysis kept; the ones that answer their calls join them.
-fn forwarded_from_uncalled(app: &App, returns: BTreeSet<(ParamKey, Option<usize>)>) -> BTreeSet<(ParamKey, Option<usize>)> {
-    use crate::dialect::{AccessorKind, MethodDef, MethodReceiver};
+fn forwarded_from_uncalled(app: &App, marked: BTreeSet<(ParamKey, Option<usize>)>, returns: BTreeSet<(ParamKey, Option<usize>)>) -> BTreeSet<(ParamKey, Option<usize>)> {
+    use crate::dialect::{MethodDef, MethodReceiver};
     let sent = sent_calls(app);
-    let called = |owner: &ClassId, m: &MethodDef| {
-        // Not judged by its own name: `initialize` runs from `new`, and a writer from dynamic assignment (`send("#{k}=")`).
-        if m.name.as_str() == "initialize" || m.name.as_str().ends_with('=') || m.kind != AccessorKind::Method {
-            return true;
-        }
-        let short = Symbol::from(owner.0.as_str().rsplit("::").next().unwrap_or(owner.0.as_str()));
-        sent.contains(&(None, m.name.clone()))
-            || match m.receiver {
-                MethodReceiver::Class => sent.contains(&(Some(short), m.name.clone())),
-                MethodReceiver::Instance => sent.contains(&(Some(Symbol::from("")), m.name.clone())),
-            }
-    };
     let mut defs: Vec<(&ClassId, &MethodDef)> = Vec::new();
     for lc in &app.library_classes {
         defs.extend(lc.methods.iter().map(|m| (&lc.name, m)));
@@ -15565,12 +15942,12 @@ fn forwarded_from_uncalled(app: &App, returns: BTreeSet<(ParamKey, Option<usize>
         }
         None
     };
-    let mut out: BTreeSet<(ParamKey, Option<usize>)> = BTreeSet::new();
+    let mut out = marked;
     loop {
         let before = out.len();
         for (owner, m) in &defs {
             let own_key: ParamKey = ((*owner).clone(), m.name.clone(), m.receiver);
-            let uncalled = !called(owner, m);
+            let uncalled = !is_called(&sent, owner, m);
             let mut found: Vec<(ParamKey, Option<usize>)> = Vec::new();
             let mut check = |e: &Expr| {
                 if let ExprNode::Send { recv, method, args, .. } = &*e.node {
@@ -15618,7 +15995,8 @@ fn forwarded_from_uncalled(app: &App, returns: BTreeSet<(ParamKey, Option<usize>
     let mut ivars: BTreeSet<(ClassId, Symbol)> = BTreeSet::new();
     for ((owner, name, side), slot) in out.clone() {
         let (Some(i), Some(m)) = (slot, find(&(owner.clone(), name, side))) else { continue };
-        let param = m.params[i].name.clone();
+        // Not indexed: two `def`s of one key can differ, and the slot be the other's.
+        let Some(param) = m.params.get(i).map(|p| p.name.clone()) else { continue };
         visit_exprs(&m.body, &mut |e| {
             if let ExprNode::Assign { target: crate::expr::LValue::Ivar { name }, value } = &*e.node
                 && matches!(&*value.node, ExprNode::Var { name: v, .. } if *v == param)
@@ -15718,6 +16096,19 @@ fn local_writes<'a>(body: &'a Expr, name: &Symbol, out: &mut Vec<&'a Expr>) {
 fn visit_exprs(e: &Expr, f: &mut dyn FnMut(&Expr)) {
     f(e);
     e.node.for_each_child(&mut |c| visit_exprs(c, f));
+}
+
+fn is_called(sent: &crate::det::HashSet<(Option<Symbol>, Symbol)>, owner: &ClassId, m: &crate::dialect::MethodDef) -> bool {
+    // Not judged by its own name: `initialize` runs from `new`, and a writer from dynamic assignment (`send("#{k}=")`).
+    if m.name.as_str() == "initialize" || m.name.as_str().ends_with('=') || m.kind != crate::dialect::AccessorKind::Method {
+        return true;
+    }
+    let short = Symbol::from(owner.0.as_str().rsplit("::").next().unwrap_or(owner.0.as_str()));
+    sent.contains(&(None, m.name.clone()))
+        || match m.receiver {
+            MethodReceiver::Class => sent.contains(&(Some(short), m.name.clone())),
+            MethodReceiver::Instance => sent.contains(&(Some(Symbol::from("")), m.name.clone())),
+        }
 }
 
 /// Every call in the app, keyed by its receiver: `None` for none, the last segment of a

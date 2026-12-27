@@ -1119,6 +1119,11 @@ module ActionDispatch
   end
 end
 
+begin
+  require "net/smtp"
+rescue LoadError
+end
+
 if defined?(Rails::FrameworkConfig)
   module Rails
     class FrameworkConfig
