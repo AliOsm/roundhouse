@@ -64,3 +64,16 @@ fn the_ruby_target_includes_a_concerns_own_concerns_as_rails_does() {
         .run_ruby("shown = [PlainOrder.new.both, PlainOrder.ancestors.take(4).map(&:name)].inspect\nraise shown unless shown == '[\"a\", [\"PlainOrder\", \"OrderAb\", \"OrderA\", \"OrderB\"]]'\n")
         .assert_passes();
 }
+
+/// The order is written out with each module the class names left in, and not where an argument is computed (#2278).
+#[test]
+fn a_reordered_include_keeps_what_the_class_wrote() {
+    let (emitted, errors) = module_methods_app::ruby_app()
+        .write("lib/tracker.rb", "module Tracker\n  def tracked\n    1\n  end\nend\n")
+        .write("app/models/plain_order.rb", "class PlainOrder\n  include Tracker\n  include OrderB\n  include OrderAb\n  include Tracker\nend\n")
+        .emit(BuildTarget::Ruby);
+    assert!(errors.is_empty(), "{errors:?}");
+    let class = std::fs::read_to_string(emitted.join("app/models/plain_order.rb")).expect("the emitted class");
+    let includes: Vec<&str> = class.lines().filter_map(|l| l.trim().strip_prefix("include ")).collect();
+    assert_eq!(includes, ["Tracker", "OrderB", "OrderA", "OrderAb", "Tracker"], "{class}");
+}

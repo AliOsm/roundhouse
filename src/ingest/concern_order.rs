@@ -52,9 +52,12 @@ pub(crate) fn write_out(app: &mut App) {
         let mut spans = Vec::new();
         for (group, span) in statements.iter().zip(statement_spans(class)) {
             for module in group.iter().rev() {
-                let before = includes.len();
                 order.with_dependencies(module, &mut includes);
-                spans.resize(spans.len() + includes.len() - before, span);
+                // A module written twice runs its `included` hook twice
+                if includes.last() != Some(module) {
+                    includes.push(module.clone());
+                }
+                spans.resize(includes.len(), span);
             }
         }
         class.include_statements = (0..includes.len() as u32).collect();
@@ -97,6 +100,10 @@ fn spelled_out(item: ModelBodyItem, owner: &ClassId, modules: &Modules, order: &
         },
         _ => return vec![item],
     };
+    // Not split where an argument is computed: Ruby runs them left to right before it includes any
+    if args.iter().any(|arg| !matches!(&*arg.node, ExprNode::Const { .. })) {
+        return vec![item];
+    }
     let including = |arg: Expr| {
         let mut one = item.clone();
         if let ModelBodyItem::Unknown { expr, .. } = &mut one

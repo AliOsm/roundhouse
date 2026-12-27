@@ -138,7 +138,19 @@ const METHODS: &str = r##"
       total = total + 1
       "w#{total}"
     end
-    "#{err.message}|#{err.nil?}|#{none.nil?}|#{text}#{total}"
+    begin
+      step = 2
+      step + 1
+    end
+    "#{err.message}|#{err.nil?}|#{none.nil?}|#{text}#{total}|#{step}|#{listed}"
+  end
+
+  def self.counts(values = [1, 2])
+    values.nil? ? "none" : values.map { |v| v.to_s }.join("+")
+  end
+
+  def self.listed
+    counts + counts(nil) + counts([3])
   end
 "##;
 
@@ -162,6 +174,8 @@ const SIGNATURES: &str = "class Article < ApplicationRecord
   def self.option_report: () -> String
   def self.strict: (Integer n) -> Integer
   def self.kept_report: () -> String
+  def self.counts: (?Array[Integer]? values) -> String
+  def self.listed: () -> String
 end
 ";
 
@@ -190,7 +204,7 @@ class ArticleTest < ActiveSupport::TestCase
   end
 
   test "value slots kept exceptions" do
-    assert_equal "bad -1|false|true|w11", Article.kept_report
+    assert_equal "bad -1|false|true|w11|2|1+2none3", Article.kept_report
     err = assert_raises(ArgumentError) { Article.strict(-2) }
     assert_equal "bad -2", err.message
   end

@@ -45,6 +45,7 @@ pub const NATIVE: &[Row] = &[
     row("append_words", "a = [\"p\"]\n    a << \"q\"\n    a.push(\"r\")\n    a << \"s\" if a.include?(\"p\")\n    \"#{a.join(\",\")}/#{a.first}/#{a.length}\"", "String", r#""p,q,r,s/p/4""#),
     row("first_and_last", "a = [\"p\"]\n    a << \"q\"\n    b = [3, 4]\n    \"#{a.first}#{a.last}#{b.first}#{b.last}#{a.first == \"p\"}#{b.last == 3}\"", "String", r#""pq34truefalse""#),
     row("text_of_booleans", "a = [1]\n    full = a.any?\n    \"#{full}#{a.empty?}#{!full}#{a.size == 1 && full}\"", "String", r#""truefalsefalsetrue""#),
+    refused(row("text_of_maybe_booleans", "a = [true]\n    b = [1]\n    \"#{a.first} #{a.first} #{case b.size\n    when 1 then true\n    else false\n    end}\"", "String", r#""true true true""#), &[Typescript]),
     row("append_words_value", "a = [\"p\"]\n    b = (a << \"q\")\n    \"#{a.join}#{b.join}\"", "String", r#""pqpq""#),
     row("gsub_text", "\"hello\".gsub(\"l\", \"L\")", "String", r#""heLLo""#),
     row("gsub_regexp", "\"hello\".gsub(/l+/, \"L\")", "String", r#""heLo""#),
