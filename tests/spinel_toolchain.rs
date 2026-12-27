@@ -389,6 +389,10 @@ mod attribute_present;
 mod has_one_replace_app;
 #[path = "spinel_toolchain/has_one_replace.rs"]
 mod has_one_replace;
+#[path = "support/association_reader_override_app.rs"]
+mod association_reader_override_app;
+#[path = "spinel_toolchain/association_reader_override.rs"]
+mod association_reader_override;
 #[path = "support/find_by_sql_app.rs"]
 mod find_by_sql_app;
 #[path = "spinel_toolchain/find_by_sql.rs"]
