@@ -959,6 +959,10 @@ mod concern_define_loop;
 mod serializable_resource_scope_app;
 #[path = "spinel_toolchain/serializable_resource_scope.rs"]
 mod serializable_resource_scope;
+#[path = "support/serializable_resource_answers_app.rs"]
+mod serializable_resource_answers_app;
+#[path = "spinel_toolchain/serializable_resource_answers.rs"]
+mod serializable_resource_answers;
 #[path = "support/active_model_serializer.rs"]
 mod active_model_serializer_app;
 #[path = "spinel_toolchain/active_model_serializer.rs"]
@@ -1976,6 +1980,10 @@ mod unsafe_redirect_error;
 mod flash_types_app;
 #[path = "spinel_toolchain/flash_types.rs"]
 mod flash_types;
+#[path = "support/permit_constants_app.rs"]
+mod permit_constants_app;
+#[path = "spinel_toolchain/permit_constants.rs"]
+mod permit_constants;
 #[path = "support/controller_response_forms_app.rs"]
 mod controller_response_forms_app;
 #[path = "spinel_toolchain/controller_response_forms.rs"]

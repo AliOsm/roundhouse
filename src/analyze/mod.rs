@@ -1922,7 +1922,7 @@ impl Analyzer {
                 if known { continue; }
                 if let Some(info) = self.classes.get_mut(&class.name) { info.unresolved_include = true; }
                 let detail = format!("{} includes unresolved {}", class.name.0, included.0);
-                if class.unknown_calls.iter().any(|call| matches!(&call.diagnostic(),
+                if class.ran.calls().any(|call| matches!(&call.diagnostic(),
                     Some(crate::diagnostic::DiagnosticKind::Unsupported { construct, detail: old, .. })
                     if construct.as_str() == "include" && old == &detail)) { continue; }
                 // The call's own span, carried alongside `includes` since
@@ -1934,7 +1934,7 @@ impl Analyzer {
                 refusal.set_diagnostic(Some(crate::diagnostic::DiagnosticKind::Unsupported {
                     target: None, construct: Symbol::from("include"), detail,
                 }));
-                class.unknown_calls.push(refusal);
+                class.ran.add_call(refusal);
             }
         }
         for model in &mut app.models {
@@ -2955,7 +2955,7 @@ impl Analyzer {
                 ControllerBodyItem::Unknown { expr, .. } => Some((&c.name, expr)),
                 _ => None,
             })))
-            .chain(app.library_classes.iter().flat_map(|lc| lc.unknown_calls.iter().map(move |call| (&lc.name, call))));
+            .chain(app.library_classes.iter().flat_map(|lc| lc.calls().map(move |call| (&lc.name, call))));
         for (owner, call) in class_body_calls {
             let mut writes = Vec::new();
             block_const_writes(call, &mut writes);
@@ -5244,7 +5244,7 @@ impl Analyzer {
             // Each side's variables (`class_state`): an instance's, as its
             // methods write them, and the class object's.
             let mut flow_ivars = class_state::instance_writes(&lc.methods, app.pins_unresolved_params);
-            let statements = lc.constants.iter().map(|(_, value)| value).chain(lc.ran.variables()).chain(&lc.unknown_calls);
+            let statements = lc.constants.iter().map(|(_, value)| value).chain(lc.ran.variables()).chain(lc.calls());
             let owner = class_state::Owner { name: lc_name.0.as_str(), constants: lc.constants.iter().map(|(name, _)| name).collect() };
             let ran = crate::class_body::RunOrder { file: None, body: &lc.ran };
             let class_side_flow = class_state::class_bindings(&owner, ran, &lc.methods, lc.ran.variables(), statements, superclasses.contains(lc_name.0.as_str()), app.pins_unresolved_params);
@@ -6030,7 +6030,7 @@ impl Analyzer {
     fn module_self_types(classes: &HashMap<ClassId, ClassInfo>, app: &App, resolver: &ConstResolver) -> HashMap<ClassId, (ClassId, Ty)> {
         let mut includes: HashMap<_, _> = classes.iter().map(|(id, c)| (id, c.includes.clone())).collect();
         // Library prepends are retained calls; membership shares the instance lookup side.
-        let bodies = app.library_classes.iter().map(|c| (&c.name, c.unknown_calls.iter().collect::<Vec<_>>()))
+        let bodies = app.library_classes.iter().map(|c| (&c.name, c.calls().collect::<Vec<_>>()))
             .chain(app.models.iter().map(|m| (&m.name, m.body.iter().filter_map(|item| match item { ModelBodyItem::Unknown { expr, .. } => Some(expr), _ => None }).collect())));
         for (owner, calls) in bodies {
             for call in calls {
@@ -6963,7 +6963,7 @@ impl Analyzer {
             }
         }
         for lc in &app.library_classes {
-            let ext = extends_of(&mut lc.unknown_calls.iter());
+            let ext = extends_of(&mut lc.calls());
             if !ext.is_empty() {
                 wanted.push((lc.name.clone(), ext));
             }
@@ -9511,7 +9511,7 @@ fn constant_predicates(app: &App) -> HashMap<(ClassId, Symbol), bool> {
         for (_, val) in &c.constants {
             record_dynamic_defs(val, &mut defs);
         }
-        for call in &c.unknown_calls {
+        for call in c.calls() {
             record_dynamic_defs(call, &mut defs);
         }
     }
@@ -9529,7 +9529,7 @@ fn constant_predicates(app: &App) -> HashMap<(ClassId, Symbol), bool> {
             for (_, val) in &c.constants {
                 record_dynamic_defs(val, &mut defs);
             }
-            for call in &c.unknown_calls {
+            for call in c.calls() {
                 record_dynamic_defs(call, &mut defs);
             }
         }
@@ -9790,7 +9790,7 @@ fn class_ivar_writes(app: &App) -> Option<ClassIvarWrites> {
             let side = if m.receiver == crate::dialect::MethodReceiver::Class { &mut entry.class } else { &mut entry.instance };
             walk(&m.body, side, &mut dynamic);
         }
-        for e in lc.unknown_calls.iter().chain(lc.ran.variables()).chain(lc.constants.iter().map(|(_, v)| v)) {
+        for e in lc.calls().chain(lc.ran.variables()).chain(lc.constants.iter().map(|(_, v)| v)) {
             walk(e, &mut entry.class, &mut dynamic);
         }
         entry.any |= dynamic;
@@ -11291,7 +11291,7 @@ pub(crate) fn source_finder_classes(app: &App, resolver: &ConstResolver) -> Hash
             .filter(|m| m.receiver == MethodReceiver::Instance)
             .map(|m| m.name.clone()).collect();
         info.includes = class.includes.clone();
-        info.unresolved_include = class.unknown_calls.iter().any(|expr| matches!(expr.diagnostic(),
+        info.unresolved_include = class.calls().any(|expr| matches!(expr.diagnostic(),
             Some(crate::diagnostic::DiagnosticKind::Unsupported { construct, .. }) if construct.as_str() == "include"));
         declarations.entry(class.name.clone()).or_default().push(info);
     }
@@ -11745,7 +11745,7 @@ pub(crate) fn record_class_side_ownership(classes: &mut HashMap<ClassId, ClassIn
         info.unknown_class_side_hook |= crate::ingest::unconsumed_class_side_hook_excluding(&includes, app, &by_name, &resolved).is_some();
     }
 
-    // Library classes: group `includes` by statement span and merge with `unknown_calls` + `loaded` `extend`s.
+    // Library classes: group `includes` by statement span and merge with `LibraryClass::calls` + `loaded` `extend`s.
     for class in &app.library_classes {
         let spans_complete = class.include_spans.len() == class.includes.len();
         let has_stmt_ids = class.include_statements.len() == class.includes.len() && !class.include_statements.is_empty();
@@ -11770,7 +11770,7 @@ pub(crate) fn record_class_side_ownership(classes: &mut HashMap<ClassId, ClassIn
             include_events.push(MixinEvent::Include(span, mods));
             i = j;
         }
-        let mut all_extends = extend_events(class.unknown_calls.iter(), resolver);
+        let mut all_extends = extend_events(class.calls(), resolver);
         if let Some(more) = loaded.get(&class.name) {
             for ev in more {
                 match ev {

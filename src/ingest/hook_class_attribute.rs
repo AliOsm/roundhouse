@@ -123,7 +123,7 @@ pub(super) fn qualify_constants(e: &mut Expr, module: &str, own: &[Symbol]) {
 fn expand_class_bodies(app: &mut App) {
     for lc in app.library_classes.iter_mut().filter(|lc| lc.origin.is_none() && !lc.is_module) {
         let mut decls = Vec::new();
-        lc.unknown_calls.retain(|call| match declaration(call, None) {
+        lc.retain_calls(|call| match declaration(call, None) {
             Some(decl @ Decl { kind: Kind::ClassAttribute { .. }, .. }) => {
                 decls.push(decl);
                 false
@@ -136,7 +136,7 @@ fn expand_class_bodies(app: &mut App) {
             class_body_seeds(decl).into_iter().for_each(|write| lc.ran.take(write));
         }
         let blocks = app.included_blocks.get(&lc.name);
-        lc.unknown_calls.retain(|call| {
+        lc.retain_calls(|call| {
             let ExprNode::Send { recv: None, method, args, block: None, .. } = &*call.node else { return true };
             if method.as_str() != "private_class_method" || !blocks.into_iter().flatten().any(|b| b.part.contains(call.span)) {
                 return true;
