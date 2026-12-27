@@ -345,6 +345,7 @@ fn methods_of(model: &Model, auditing: &Auditing, class: &str, app: &App) -> Res
     let callbacks: String = EVENTS.iter().filter(|event| auditing.on.iter().any(|on| on == *event)).map(|event| callback(event)).collect();
     let associated = auditing.associated.as_ref().map(|name| format!("associated: {name}, ")).unwrap_or_default();
     let comment_alone = if auditing.comment_alone { "audit_comment.blank?" } else { "true" };
+    let blocks = BLOCKS.replace("TABLE", table);
     Ok(format!(
         r#"  has_many :audits, -> {{ order(version: :asc) }}, as: :auditable, class_name: "::{class}", inverse_of: :auditable
   attr_accessor :audit_version, :audit_comment
@@ -368,32 +369,22 @@ fn methods_of(model: &Model, auditing: &Auditing, class: &str, app: &App) -> Res
   def self.audited_columns = column_names - non_audited_columns
 
   def self.without_auditing
-    Audited.switched("{table}", false) {{ yield }}
+    before = Audited.table_audited?("{table}")
+    Audited.switch("{table}", false)
+    yield
+  ensure
+    Audited.switch("{table}", before)
   end
 
   def self.with_auditing
-    Audited.switched("{table}", true) {{ yield }}
+    before = Audited.table_audited?("{table}")
+    Audited.switch("{table}", true)
+    yield
+  ensure
+    Audited.switch("{table}", before)
   end
 
-  def self.audit_as(user)
-    ::{class}.as_user(user) {{ yield }}
-  end
-
-  def save_without_auditing
-    self.class.without_auditing {{ save }}
-  end
-
-  def save_with_auditing
-    self.class.with_auditing {{ save }}
-  end
-
-  def without_auditing
-    self.class.without_auditing {{ yield }}
-  end
-
-  def with_auditing
-    self.class.with_auditing {{ yield }}
-  end
+{blocks}
 
   def audited_attributes
     kept = {{}}
@@ -448,6 +439,49 @@ fn methods_of(model: &Model, auditing: &Auditing, class: &str, app: &App) -> Res
 "#
     ))
 }
+
+/// Each switches and restores for itself. Not through one method that yields: Spinel gives a block passed on by a block one
+/// type for all its calls (SPINEL_ISSUE), so this can be folded once that is fixed.
+const BLOCKS: &str = r#"  def self.audit_as(user)
+    before = Audited.audited_user
+    Audited.audited_user = user
+    yield
+  ensure
+    Audited.audited_user = before
+  end
+
+  def save_without_auditing
+    before = Audited.table_audited?("TABLE")
+    Audited.switch("TABLE", false)
+    save
+  ensure
+    Audited.switch("TABLE", before)
+  end
+
+  def save_with_auditing
+    before = Audited.table_audited?("TABLE")
+    Audited.switch("TABLE", true)
+    save
+  ensure
+    Audited.switch("TABLE", before)
+  end
+
+  def without_auditing
+    before = Audited.table_audited?("TABLE")
+    Audited.switch("TABLE", false)
+    yield
+  ensure
+    Audited.switch("TABLE", before)
+  end
+
+  def with_auditing
+    before = Audited.table_audited?("TABLE")
+    Audited.switch("TABLE", true)
+    yield
+  ensure
+    Audited.switch("TABLE", before)
+  end
+"#;
 
 /// `Audited.config { |config| config.audit_class = "ShopAudit" }`, and the same set on `Audited` itself.
 fn settings<V: crate::vfs::Vfs + ?Sized>(vfs: &V, dir: &Path) -> IngestResult<Settings> {

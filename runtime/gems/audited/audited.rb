@@ -28,14 +28,6 @@ module Audited
     switches[table] = value
   end
 
-  def self.switched(table, value)
-    before = table_audited?(table)
-    switches[table] = value
-    yield
-  ensure
-    switches[table] = before
-  end
-
   # Around each action, as the gem's Sweeper. Not `ActionController::Current`, which keeps the last request's controller:
   # what the thread does next would be written as that user's.
   def self.during(controller)
