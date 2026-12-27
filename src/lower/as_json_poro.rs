@@ -710,6 +710,7 @@ fn settle_ams_writers(app: &mut App, registry: &HashMap<ClassId, ClassInfo>) -> 
                             Some(crate::schema::ColumnType::DateTime | crate::schema::ColumnType::Time) => {
                                 Some(("time", method.as_str().to_string()))
                             }
+                            Some(crate::schema::ColumnType::Clock) => Some(("clock", method.as_str().to_string())),
                             Some(crate::schema::ColumnType::Date) => Some(("date", method.as_str().to_string())),
                             _ => None,
                         }
@@ -783,7 +784,7 @@ fn settle_ams_writers(app: &mut App, registry: &HashMap<ClassId, ClassInfo>) -> 
                         } else {
                             let support = Expr::new(span, ExprNode::Const { path: vec![Symbol::from("ActiveSupport")] });
                             with_ty(
-                                Expr::new(span, ExprNode::Send { recv: Some(support), method: Symbol::from("json_time"), args: vec![raw], block: None, parenthesized: true }),
+                                Expr::new(span, ExprNode::Send { recv: Some(support), method: Symbol::from(if kind == "clock" { "json_clock" } else { "json_time" }), args: vec![raw], block: None, parenthesized: true }),
                                 Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() },
                             )
                         };
@@ -1357,6 +1358,9 @@ fn pair_encoding(pair: &JsonPair, table: Option<&crate::schema::Table>, info: &C
                 }
                 if matches!(c.col_type, crate::schema::ColumnType::DateTime | crate::schema::ColumnType::Time) {
                     return Ok(PairEncoding::ZonedTime);
+                }
+                if c.col_type == crate::schema::ColumnType::Clock {
+                    return Ok(PairEncoding::ClockColumn);
                 }
             }
             let ty = match info.instance_methods.get(name) {

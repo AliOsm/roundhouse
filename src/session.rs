@@ -133,6 +133,7 @@ pub fn analyze_and_lower_for(app: &mut App, target: crate::build_target::BuildTa
     }
     // Not in analyze_and_lower_in_session: strict-target emitters and their tests come through `analyze_and_lower` too.
     let ruby_family = replays;
+    crate::lower::clock_columns::mark(app, ruby_family);
     for column in app.schema.tables.values_mut().flat_map(|table| &mut table.columns) {
         column.nil_until_saved = ruby_family && column.primary_key;
         column.enum_input_kept = false;

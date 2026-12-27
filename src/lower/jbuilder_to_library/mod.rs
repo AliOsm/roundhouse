@@ -1280,7 +1280,11 @@ fn push_pair_value(value: &Expr, src: &Expr, ctx: &Ctx, out: &mut Vec<Expr>) {
         out.extend(record_value_or_refusal(value, record.as_ref(), src.span, ctx));
     } else {
         let encoded = temporal_column_read(value, ctx)
-            .and_then(|(obj, col)| temporal_column_json(&obj, &col, ctx.arg_columns.get(&col)?))
+            .and_then(|(obj, col)| match ctx.arg_columns.get(&col)? {
+                // Not from the column alone: `.utc` of a time of day may be on another day than 2000-01-01.
+                crate::schema::ColumnType::Clock => Some(clock_json(value.clone())),
+                ty => temporal_column_json(&obj, &col, ty),
+            })
             .unwrap_or_else(|| {
                 json_builder_encode(rewrite_h_escape(&rewrite_route_helpers(value, ctx)))
             });
@@ -5852,8 +5856,14 @@ fn temporal_column_json(obj: &Expr, col: &Symbol, ty: &crate::schema::ColumnType
             let text = send(Some(active_support()), "format_db_date", vec![date], None, true);
             Some(json_builder_encode(text))
         }
+        ColumnType::Clock => Some(clock_json(raw)),
         _ => None,
     }
+}
+
+fn clock_json(value: Expr) -> Expr {
+    let active_support = Expr::new(Span::synthetic(), ExprNode::Const { path: vec![Symbol::from("ActiveSupport")] });
+    json_builder_encode(send(Some(active_support), "json_clock", vec![value], None, true))
 }
 
 /// True when `obj` reads as the named local — either a bare `Var`
@@ -5888,6 +5898,7 @@ fn temporal_column_read(value: &Expr, ctx: &Ctx) -> Option<(Expr, Symbol)> {
         Some(crate::schema::ColumnType::DateTime)
             | Some(crate::schema::ColumnType::Date)
             | Some(crate::schema::ColumnType::Time)
+            | Some(crate::schema::ColumnType::Clock)
     );
     temporal.then(|| (obj.clone(), col.clone()))
 }

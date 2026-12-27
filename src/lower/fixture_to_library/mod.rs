@@ -763,13 +763,13 @@ fn load_file_blob(id: i64, blob: &crate::dialect::FixtureFileBlob) -> Expr {
 /// YAML-string values come through as raw strings; cast to the
 /// column's typed literal. Number-shaped raws to Int/Float; "true"/
 /// "false" to Bool; everything else to Str.
-/// A model's date and datetime columns, each with whether it is a date.
+/// A model's date, datetime and time columns, each with whether it is a date.
 pub(crate) fn temporal_columns(app: &App, class: &ClassId) -> HashMap<Symbol, bool> {
     app.models.iter()
         .find(|m| &m.name == class)
         .and_then(|m| app.schema.tables.get(&m.table.0))
         .map(|t| t.columns.iter()
-            .filter(|c| matches!(c.col_type, crate::schema::ColumnType::Date | crate::schema::ColumnType::DateTime))
+            .filter(|c| matches!(c.col_type, crate::schema::ColumnType::Date | crate::schema::ColumnType::DateTime | crate::schema::ColumnType::Time | crate::schema::ColumnType::Clock))
             .map(|c| (c.name.clone(), c.col_type == crate::schema::ColumnType::Date)).collect())
         .unwrap_or_default()
 }
@@ -840,6 +840,9 @@ pub(crate) fn is_stored_temporal(temporal: &HashMap<Symbol, bool>, column: &Symb
 /// writer would refuse a String on a strict target.
 fn formats_stored_temporal(temporal: &HashMap<Symbol, bool>, column: &Symbol, expr: &Expr) -> bool {
     let Some(&date_column) = temporal.get(column) else { return false };
+    if crate::lower::clock_columns::is_fixture_text(expr) {
+        return true;
+    }
     let ExprNode::Send { recv: Some(_), method, args, block: None, .. } = &*expr.node else { return false };
     let [format] = args.as_slice() else { return false };
     let ExprNode::Lit { value: crate::expr::Literal::Str { value } } = &*format.node else { return false };

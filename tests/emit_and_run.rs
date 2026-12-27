@@ -1054,6 +1054,10 @@ mod string_in_time_zone;
 mod zoned_datetime_input_app;
 #[path = "emit_and_run/zoned_datetime_input.rs"]
 mod zoned_datetime_input;
+#[path = "support/clock_columns_app.rs"]
+mod clock_columns_app;
+#[path = "emit_and_run/clock_columns.rs"]
+mod clock_columns;
 #[path = "support/bigint_string_app.rs"]
 mod bigint_string_app;
 #[path = "emit_and_run/bigint_string.rs"]

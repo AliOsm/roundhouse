@@ -260,6 +260,9 @@ impl Column {
     /// a text `db/schema.rb` does not write.
     pub fn temporal_default(&self) -> Option<String> {
         let raw = self.stored_default()?.trim();
+        if matches!(self.col_type, ColumnType::Time | ColumnType::Clock) {
+            return crate::lower::clock_columns::stored_text(raw);
+        }
         let digits = |text: &str, shape: &str| {
             text.len() == shape.len() && text.bytes().zip(shape.bytes()).all(|(c, s)| if s == b'0' { c.is_ascii_digit() } else { c == s })
         };
@@ -269,7 +272,7 @@ impl Column {
         }
         match self.col_type {
             ColumnType::Date => (day.len() == raw.len()).then(|| day.to_string()),
-            ColumnType::DateTime | ColumnType::Time => {
+            ColumnType::DateTime => {
                 let (seconds, fraction) = clock.split_once('.').unwrap_or((clock, "0"));
                 let in_day = digits(seconds, "00:00:00") && &seconds[..2] < "24" && &seconds[3..5] < "60" && &seconds[6..] < "60";
                 (in_day && (1..=6).contains(&fraction.len()) && fraction.bytes().all(|c| c.is_ascii_digit()))
@@ -319,6 +322,8 @@ pub enum ColumnType {
     Date,
     DateTime,
     Time,
+    /// Not `Time`, which the targets with no cast for a time of day keep: a `t.time` column on the ruby family.
+    Clock,
     Binary,
     /// `t.json` — retained separately from PostgreSQL `jsonb` for faithful
     /// schema round-trips; shared model storage remains serialized text.

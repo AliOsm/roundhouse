@@ -420,7 +420,7 @@ fn apply_pluck(
         }
         _ => return None,
     };
-    if !table.columns.iter().any(|c| c.name == column) {
+    if !table.columns.iter().any(|c| c.name == column && c.col_type != ColumnType::Clock) {
         return None;
     }
     sel.columns = ColumnSpec::Pluck(super::ir::ColRef {
@@ -486,7 +486,7 @@ fn apply_group_count(op: ArelOp, group_args: &[Expr], schema: &Schema) -> Option
     let [arg] = group_args else { return None };
     let column = column_name_arg(arg)?;
     let table = schema.tables.get(&sel.table.0)?;
-    if !table.columns.iter().any(|c| c.name == column) {
+    if !table.columns.iter().any(|c| c.name == column && c.col_type != ColumnType::Clock) {
         return None;
     }
     sel.columns = ColumnSpec::GroupCount(super::ir::ColRef {
@@ -498,7 +498,7 @@ fn apply_group_count(op: ArelOp, group_args: &[Expr], schema: &Schema) -> Option
 
 /// A column named at a call site: `:id` or `"id"`. Rails accepts both
 /// spellings for `pluck`, and both name the same column.
-fn column_name_arg(arg: &Expr) -> Option<Symbol> {
+pub(super) fn column_name_arg(arg: &Expr) -> Option<Symbol> {
     match arg.node.as_ref() {
         ExprNode::Lit { value: Literal::Sym { value } } => Some(value.clone()),
         ExprNode::Lit { value: Literal::Str { value } } => Some(Symbol::from(value.as_str())),
@@ -666,6 +666,7 @@ fn build_exists_kwargs(args: &[Expr], table: &Table, table_ref: &TableRef, coded
 ///   - any key isn't a Sym or doesn't match a schema column
 ///   - any key is a column of `coded` (a `serialize … coder:` one): Rails compares what the coder dumps the value to
 ///     (`"str"` is `"--- str\n"` under YAML), which the SQL baked here from the literal would not
+///   - any key is a `ColumnType::Clock` column, whose value the runtime Relation casts
 fn predicates_from_kwargs(
     args: &[Expr],
     table: &Table,
@@ -692,6 +693,9 @@ fn predicates_from_kwargs(
             .columns
             .iter()
             .find(|c| c.name.as_str() == col_name.as_str())?;
+        if col.col_type == ColumnType::Clock {
+            return None;
+        }
         let pred = Predicate::Eq(
             super::ir::ColRef { table: table_ref.clone(), column: col_name },
             value_from_expr(v, &col.col_type)?,

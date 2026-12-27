@@ -89,6 +89,7 @@ fn push_decode_plucked(
         Vec::new()
     };
     let array_cols: Vec<&Column> = table.columns.iter().filter(|c| c.array_stored).collect();
+    let clock_cols: Vec<&Column> = table.columns.iter().filter(|c| c.col_type == crate::schema::ColumnType::Clock).collect();
     let json_cols: Vec<&Column> = if runtime_relation == super::RuntimeRelation::Present {
         table
             .columns
@@ -99,7 +100,7 @@ fn push_decode_plucked(
         Vec::new()
     };
     let declared: Vec<&Column> = table.columns.iter().filter(|c| c.in_database.is_some()).collect();
-    if array_cols.is_empty() && json_cols.is_empty() && declared.is_empty() && labels.is_empty() {
+    if array_cols.is_empty() && clock_cols.is_empty() && json_cols.is_empty() && declared.is_empty() && labels.is_empty() {
         return;
     }
     let column = Symbol::from("column");
@@ -144,6 +145,26 @@ fn push_decode_plucked(
         );
         body = with_ty(
             Expr::new(Span::synthetic(), ExprNode::If { cond: col_eq(col), then_branch: load, else_branch: body }),
+            Ty::Untyped,
+        );
+    }
+    for col in clock_cols.into_iter().filter(|c| c.in_database.is_none()).rev() {
+        let (ty, parser, _) = temporal_seam(col);
+        let read = with_ty(
+            Expr::new(
+                Span::synthetic(),
+                ExprNode::Send {
+                    recv: Some(class_const(&ClassId(Symbol::from("ActiveSupport")))),
+                    method: Symbol::from(parser),
+                    args: vec![with_ty(var_ref(value.clone()), Ty::Untyped)],
+                    block: None,
+                    parenthesized: true,
+                },
+            ),
+            Ty::Union { variants: vec![ty, Ty::Nil].into() },
+        );
+        body = with_ty(
+            Expr::new(Span::synthetic(), ExprNode::If { cond: col_eq(col), then_branch: read, else_branch: body }),
             Ty::Untyped,
         );
     }
@@ -303,7 +324,7 @@ fn rails_type_name(col: &crate::schema::ColumnType) -> &'static str {
         C::Boolean => "boolean",
         C::Date => "date",
         C::DateTime => "datetime",
-        C::Time => "time",
+        C::Time | C::Clock => "time",
         C::Binary => "binary",
         C::Json => "json",
         C::Jsonb => "jsonb",
@@ -1208,6 +1229,9 @@ pub(super) fn push_schema_methods(
     push_schema_symbol_list(methods, owner, "schema_time_columns", table, |c| {
         matches!(c.col_type, crate::schema::ColumnType::DateTime | crate::schema::ColumnType::Time)
     });
+    if table.columns.iter().any(|c| c.col_type == crate::schema::ColumnType::Clock) {
+        push_schema_symbol_list(methods, owner, "schema_clock_columns", table, |c| c.col_type == crate::schema::ColumnType::Clock);
+    }
     push_schema_symbol_list(methods, owner, "schema_date_columns", table, |c| {
         matches!(c.col_type, crate::schema::ColumnType::Date)
     });
@@ -1897,7 +1921,7 @@ fn multiparameter_temporal_value(col: &crate::schema::Column, field: &Symbol, va
     let kind = match col.col_type {
         ColumnType::Date => "date",
         ColumnType::DateTime => "datetime",
-        ColumnType::Time => "time",
+        ColumnType::Time | ColumnType::Clock => "time",
         _ => return value,
     };
     let ExprNode::Send { recv: Some(p), .. } = &*value.node else { return value };
@@ -2161,10 +2185,29 @@ fn synth_raw_reader(owner: &ClassId, col: &Column) -> MethodDef {
     let name = col_storage_name(col);
     // Temporal text, or the nilable slot of a column held unset.
     let ty = if col.unset_until_assigned { super::ty_of_column_slot(col) } else { Ty::Str };
-    let body = with_ty(
+    let slot = with_ty(
         Expr::new(Span::synthetic(), ExprNode::Ivar { name: name.clone() }),
         ty.clone(),
     );
+    // Not the slot as hydrated: a PostgreSQL `time` is `03:04:00`, where a form field and the JSON read a day too.
+    let clock = col.col_type == crate::schema::ColumnType::Clock;
+    let body = if clock {
+        with_ty(
+            Expr::new(
+                Span::synthetic(),
+                ExprNode::Send {
+                    recv: Some(class_const(&ClassId(Symbol::from("ActiveSupport")))),
+                    method: Symbol::from("clock_text"),
+                    args: vec![slot],
+                    block: None,
+                    parenthesized: true,
+                },
+            ),
+            ty.clone(),
+        )
+    } else {
+        slot
+    };
     MethodDef {
         visibility: crate::dialect::MethodVisibility::Public,
         unsupported_formals: None,
@@ -2177,7 +2220,7 @@ fn synth_raw_reader(owner: &ClassId, col: &Column) -> MethodDef {
         signature: Some(fn_sig(vec![], ty)),
         effects: EffectSet::default(),
         enclosing_class: Some(owner.0.clone()),
-        kind: AccessorKind::AttributeReader,
+        kind: if clock { AccessorKind::Method } else { AccessorKind::AttributeReader },
         is_async: false,
         mutates_self: false,
         block_param: None,
@@ -6981,7 +7024,7 @@ fn schema_default_literal(col: &Column) -> Option<Expr> {
         ColumnType::Json | ColumnType::Jsonb => serde_json::from_str::<serde_json::Value>(raw)
             .ok()
             .map(|_| lit_str(raw.clone())),
-        ColumnType::Date | ColumnType::DateTime | ColumnType::Time => col.temporal_default().map(lit_str),
+        ColumnType::Date | ColumnType::DateTime | ColumnType::Time | ColumnType::Clock => col.temporal_default().map(lit_str),
         // Binary and reference defaults are SQL expressions as often as they are literals.
         _ => None,
     }
@@ -7108,6 +7151,7 @@ fn multiparameter_guard(
                         | crate::schema::ColumnType::Date
                         | crate::schema::ColumnType::DateTime
                         | crate::schema::ColumnType::Time
+                        | crate::schema::ColumnType::Clock
                 )
         })
     };
@@ -7167,7 +7211,7 @@ fn multiparameter_guard(
         let kind = match col.col_type {
             crate::schema::ColumnType::Date => "date",
             crate::schema::ColumnType::DateTime => "datetime",
-            crate::schema::ColumnType::Time => "time",
+            crate::schema::ColumnType::Time | crate::schema::ColumnType::Clock => "time",
             _ => continue,
         };
         let params = || Expr::new(Span::synthetic(), ExprNode::Const { path: vec![Symbol::from("Params")] });
