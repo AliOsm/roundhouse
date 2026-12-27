@@ -29,7 +29,8 @@ end
   end
 
   def listed
-    render json: params.require(:article).permit(WITH_LIST)
+    article = params.require(:article).permit(WITH_LIST)
+    render plain: "#{article[:title]}: #{article[:tags].join("+")}"
   end
 
   def shared
@@ -64,7 +65,7 @@ class PostsControllerTest < ActionDispatch::IntegrationTest
     assert_response :success
     assert_equal "A title: A body long enough", response.body
     post "/posts/listed", params: SENT
-    assert_equal({ "title" => "A title", "tags" => ["p", "q"] }, JSON.parse(response.body))
+    assert_equal "A title: p+q", response.body
     post "/posts/shared", params: SENT
     assert_equal({ "title" => "A title" }, JSON.parse(response.body))
     post "/posts/splatted", params: SENT
