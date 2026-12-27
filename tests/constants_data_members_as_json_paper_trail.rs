@@ -285,6 +285,7 @@ fn paper_trail_create_saved_changes_before_destroy_and_attachable_global_id_loca
 
   create_table "comments", force: :cascade do |t|
     t.integer "article_id", null: false
+    t.string "commenter"
     t.text "body"
     t.timestamps
   end

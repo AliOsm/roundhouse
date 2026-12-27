@@ -3094,6 +3094,28 @@ module ActiveRecord
       end
     end
 
+    class SecondaryRawConnection < ActiveRecord::RawConnection
+      def initialize(pool)
+        super()
+        @__rh_pool = pool
+      end
+
+      def execute(sql, *binds)
+        Db.empty_query_cache if Db.respond_to?(:empty_query_cache)
+        handle = @__rh_pool.thread_handle
+        binds.empty? ? handle.execute(sql) : handle.execute(sql, *binds)
+      end
+
+      def busy_handler_timeout=(milliseconds)
+        @__rh_pool.thread_handle.busy_handler_timeout = milliseconds.to_i
+      end
+      alias_method :busy_timeout=, :busy_handler_timeout=
+
+      %i[transaction exec_params].each do |meth|
+        define_method(meth) { |*args, &block| @__rh_pool.with_active_db { super(*args, &block) } }
+      end
+    end
+
     class SecondaryConnection < ActiveRecord::Connection
       def initialize(pool)
         super(-1, false)
@@ -3102,6 +3124,10 @@ module ActiveRecord
 
       def pool
         @__rh_pool
+      end
+
+      def raw_connection
+        SecondaryRawConnection.new(@__rh_pool)
       end
 
       def create_table(table, **opts, &block)

@@ -540,6 +540,15 @@ Dir.mktmpdir do |dir|
       t.timestamps
     end
 
+    # The raw connection of a secondary database is that database's
+    raw = AuditRecord.connection.raw_connection
+    raw.execute("INSERT INTO articles (title, created_at, updated_at) VALUES (?, '2026-01-01', '2026-01-01')", ["raw only"])
+    raise "raw read: #{raw.execute("SELECT title FROM articles").inspect}" unless raw.execute("SELECT title FROM articles") == [["raw only"]]
+    raise "a raw write reached the primary" if Article.where(title: "raw only").exists?
+    raw.transaction { raw.execute("DELETE FROM articles") }
+    raise "a raw delete reached the primary" if Article.count == 0
+    raise "the raw delete is lost" unless AuditArticle.count == 0
+
     # Primary Article & ActiveRecord::Base.connection still hit primary DB
     primary_before = Article.count
     primary_sql_count = ActiveRecord::Base.connection.select_value("SELECT COUNT(*) FROM articles").to_i

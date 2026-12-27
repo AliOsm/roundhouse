@@ -20401,6 +20401,7 @@ fn apply_model_filter_attributes(lcs: &mut [LibraryClass], app: &App) {
         let mut filters: Vec<String> = Vec::new();
         let mut declared = false;
         let mut has_replace = false;
+        let mut unread = false;
         for item in &model.body {
             let ModelBodyItem::Unknown { expr, .. } = item else { continue };
             let rhs = match &*expr.node {
@@ -20445,7 +20446,10 @@ fn apply_model_filter_attributes(lcs: &mut [LibraryClass], app: &App) {
                     filters.push(format!("{value:?}"));
                     true
                 }
-                _ => false,
+                _ => {
+                    unread = true;
+                    false
+                }
             };
             let mut ok = false;
             match &*val.node {
@@ -20470,17 +20474,20 @@ fn apply_model_filter_attributes(lcs: &mut [LibraryClass], app: &App) {
         };
         let list_src = filters.join(", ");
         let table_str = model.table.0.as_str();
+        // Not the names alone where the app's own line is emitted too: written after it, they would drop its Regexps.
+        let as_written = unread && lc.unknown_calls.iter().any(writes_filter_attributes);
         let assign_src = if has_replace {
             format!("def __rh_fa\n  self.filter_attributes = [{list_src}]\nend\n")
         } else {
             format!("def __rh_fa\n  self.filter_attributes += [{list_src}]\nend\n")
         };
-        if let Ok(mut ms) = crate::runtime_src::parse_methods(&assign_src)
+        if !as_written
+            && let Ok(mut ms) = crate::runtime_src::parse_methods(&assign_src)
             && let Some(m) = ms.pop()
         {
             lc.unknown_calls.push(m.body);
         }
-        let reg_src = if has_replace {
+        let reg_src = if has_replace && !as_written {
             format!(
                 "def __rh_reg\n  Db.register_filtered_table_columns({table_str:?}, [{list_src}]) if defined?(Db) && Db.respond_to?(:register_filtered_table_columns)\nend\n"
             )
@@ -20494,6 +20501,18 @@ fn apply_model_filter_attributes(lcs: &mut [LibraryClass], app: &App) {
         {
             lc.unknown_calls.push(m.body);
         }
+    }
+}
+
+fn writes_filter_attributes(call: &Expr) -> bool {
+    match &*call.node {
+        ExprNode::Send { recv: Some(r), method, .. } => {
+            matches!(&*r.node, ExprNode::SelfRef) && method.as_str() == "filter_attributes="
+        }
+        ExprNode::OpAssign { target: LValue::Attr { recv, name }, .. } | ExprNode::Assign { target: LValue::Attr { recv, name }, .. } => {
+            matches!(&*recv.node, ExprNode::SelfRef) && name.as_str() == "filter_attributes"
+        }
+        _ => false,
     }
 }
 
