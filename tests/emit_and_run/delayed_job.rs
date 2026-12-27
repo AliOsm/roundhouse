@@ -2,18 +2,18 @@
 
 use roundhouse::project::BuildTarget;
 
-use super::delayed_job_app::{app, oracle, script, worker_runs};
+use super::delayed_job_app::{app, oracle, script};
 
 #[test]
 fn a_delayed_call_is_a_row_the_gem_s_worker_runs() {
     let run = app().run_ruby(&script());
     run.assert_passes();
-    worker_runs(&run.stdout);
+    assert!(run.stdout.contains("delayed_job passed"), "{}", run.stdout);
 }
 
-/// The expected lines are what the installed gem answers now.
+/// The installed gem answers the expected lines, and its worker runs the expected rows.
 #[test]
-fn the_gem_answers_the_expected_lines() {
+fn the_gem_answers_the_lines_and_runs_the_rows() {
     oracle(&["--check"]);
 }
 

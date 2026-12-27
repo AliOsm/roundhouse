@@ -1,5 +1,5 @@
 //! `record.delay.message`, `Klass.delay.message` and `Delayed::Worker`'s settings, against what delayed_job 4.2.0 does with
-//! the same app (`delayed_job/oracle.rb`), whose worker then runs the rows the emitted program wrote.
+//! the same app (`delayed_job/oracle.rb`), whose worker runs the rows the emitted program writes.
 
 #[path = "prerequisite.rs"]
 mod prerequisite;
@@ -21,22 +21,13 @@ pub fn app() -> Overlay {
     overlay
 }
 
-const ROWS: &str = "handlers ";
-
+/// The lines of the gem's own run, then the rows its worker is given.
 pub fn script() -> String {
     format!(
-        "require \"json\"\nWANT = {:?}.split(\"\\n\")\ngot = Enqueuer.calls + Enqueuer.at_once\napart = WANT.zip(got).reject {{ |want, line| want == line }}\nraise apart.map {{ |want, line| \"want #{{want}}\\n got #{{line}}\" }}.join(\"\\n\") unless apart.empty? && got.size == WANT.size\nputs \"{ROWS}\" + JSON.generate(Enqueuer.handlers)\n",
-        include_str!("delayed_job/gem.txt")
+        "require \"json\"\nWANT = {:?}.split(\"\\n\")\nROWS = JSON.parse({:?})\ngot = Enqueuer.calls + Enqueuer.at_once\napart = WANT.zip(got).reject {{ |want, line| want == line }}\nraise apart.map {{ |want, line| \"want #{{want}}\\n got #{{line}}\" }}.join(\"\\n\") unless apart.empty? && got.size == WANT.size\nrows = Enqueuer.handlers\napart = ROWS.zip(rows).reject {{ |want, row| want == row }}\nraise apart.map {{ |want, row| \"want #{{want}}\\n got #{{row}}\" }}.join(\"\\n\") unless apart.empty? && rows.size == ROWS.size\nputs \"delayed_job passed\"\n",
+        include_str!("delayed_job/gem.txt"),
+        include_str!("delayed_job/rows.json")
     )
-}
-
-/// The gem's own worker, given the rows a run of [`script`] printed.
-pub fn worker_runs(stdout: &str) {
-    let rows = stdout.lines().find_map(|line| line.strip_prefix(ROWS)).expect("the rows are printed");
-    let file = std::env::temp_dir().join(format!("roundhouse-delayed-job-{}.json", std::process::id()));
-    std::fs::write(&file, rows).unwrap();
-    oracle(&["--work", file.to_str().unwrap()]);
-    let _ = std::fs::remove_file(file);
 }
 
 pub fn oracle(args: &[&str]) {
