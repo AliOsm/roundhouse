@@ -561,7 +561,7 @@ fn install_decode_plucked_metadata(lc: &mut LibraryClass) {
     }
     let mut src = String::from("def self._rh_decode_plucked_cols\n  @_rh_decode_plucked_cols ||= {\n");
     for col in cols {
-        let q = super::expr::ruby_quoted(&col);
+        let q = super::expr::ruby_str_literal(&col);
         src.push_str(&format!("    {q} => true,\n    :{q} => true,\n"));
     }
     src.push_str("  }.freeze\nend\n");
@@ -1966,7 +1966,7 @@ fn install_direct_hydration(lc: &mut LibraryClass, plan: DirectHydrationPlan) {
     if let Some(specs) = plan.specs {
         cls_src.push_str("def self._rh_hydrate_specs\n  @_rh_hydrate_specs ||= {\n");
         for (col_name, kind_sym, target_sym) in specs {
-            let quoted = super::expr::ruby_quoted(col_name.as_str());
+            let quoted = super::expr::ruby_str_literal(col_name.as_str());
             cls_src.push_str(&format!("    {quoted} => [{kind_sym}, {target_sym}].freeze,\n"));
         }
         cls_src.push_str("  }.freeze\nend\n");
@@ -1991,7 +1991,7 @@ fn install_direct_hydration(lc: &mut LibraryClass, plan: DirectHydrationPlan) {
                 cls_src.push_str(", ");
             }
             cls_src.push(':');
-            cls_src.push_str(&super::expr::ruby_quoted(w.as_str()));
+            cls_src.push_str(&super::expr::ruby_str_literal(w.as_str()));
         }
         cls_src.push_str("].freeze\nend\n");
     }
@@ -2106,7 +2106,7 @@ fn install_cruby_preload_tree(lc: &mut LibraryClass) {
 
     let mut meta_src = String::from("def self._rh_preload_targets\n  @_rh_preload_targets ||= {\n");
     for (sym, target_opt) in targets {
-        let key = super::expr::ruby_quoted(sym.as_str());
+        let key = super::expr::ruby_str_literal(sym.as_str());
         let val = target_opt.as_deref().unwrap_or("nil");
         meta_src.push_str(&format!("    :{key} => {val},\n"));
     }
@@ -2114,7 +2114,7 @@ fn install_cruby_preload_tree(lc: &mut LibraryClass) {
     if !bt_groups.is_empty() {
         meta_src.push_str("def self._rh_preload_bt_groups\n  @_rh_preload_bt_groups ||= {\n");
         for (sym, idx) in bt_groups {
-            let key = super::expr::ruby_quoted(sym.as_str());
+            let key = super::expr::ruby_str_literal(sym.as_str());
             meta_src.push_str(&format!("    :{key} => {idx},\n"));
         }
         meta_src.push_str("  }.freeze\nend\n");

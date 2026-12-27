@@ -20555,7 +20555,7 @@ fn apply_string_keyed_attrs_lowering(lcs: &mut [LibraryClass], app: &App) {
 /// human_attribute_name` folds a literal attribute; the runtime's ActiveRecord::Base answer humanizes, which is
 /// Rails' too where the locale names no attribute, so only a model whose locale names one gets its own.
 fn apply_dynamic_human_attribute_name(lcs: &mut [LibraryClass], app: &App) {
-    let quoted = super::expr::ruby_quoted;
+    let quoted = super::expr::ruby_str_literal;
     let index = crate::analyze::SourceMethodIndex::new(app);
     for model in &app.models {
         let locales = model.i18n.attribute_names_by_locale(&app.i18n);
