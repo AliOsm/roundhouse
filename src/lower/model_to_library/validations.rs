@@ -1493,10 +1493,10 @@ fn inline_uniqueness_check(
         let columns: Vec<Symbol> = match model.associations().find(|a| {
             matches!(a, Association::BelongsTo { name: n, .. } if n == name)
         }) {
-            Some(Association::BelongsTo { foreign_key, polymorphic, .. }) => {
+            Some(Association::BelongsTo { foreign_key, polymorphic, foreign_type, .. }) => {
                 let mut cols = vec![foreign_key.clone()];
                 if *polymorphic {
-                    cols.push(Symbol::from(format!("{}_type", name.as_str()).as_str()));
+                    cols.push(foreign_type.clone().unwrap_or_else(|| Symbol::from(format!("{}_type", name.as_str()).as_str())));
                 }
                 cols
             }
