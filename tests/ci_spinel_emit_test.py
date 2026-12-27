@@ -60,7 +60,7 @@ class SpinelEmit(unittest.TestCase):
 
             self.assertEqual(report("0 1 m::a\n0 1 m::b\n")[0], "passes")
             self.assertEqual(report("0 1 m::a\n")[0], "unknown")
-            (results / "m__b.log").write_text("x\n=== stderr ===\nundefined method 'x' for nil\n")
+            (results / "m__b.log").write_text("x\n=== stderr ===\nwarning: --rbs: a seed is ignored\nundefined method 'x' for nil\n")
             status, text = report("0 1 m::a\n101 1 m::b\n")
             self.assertEqual(status, "fails")
             self.assertIn("- `m::b`: `undefined method 'x' for nil`", text)

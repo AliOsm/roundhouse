@@ -62,7 +62,7 @@ def said(log):
     for mark in ("=== stderr ===", "analysis or emit reports errors"):
         at = next((i for i, line in enumerate(lines) if line.startswith(mark)), None)
         if at is not None:
-            return next((line for line in lines[at + 1 :] if line), "")[:300]
+            return next((line for line in lines[at + 1 :] if line and not line.startswith(("warning:", "spinel: runtime/"))), "")[:300]
     return next((lines[i + 1] for i, line in enumerate(lines[:-1]) if " panicked at " in line), "")[:300]
 
 
