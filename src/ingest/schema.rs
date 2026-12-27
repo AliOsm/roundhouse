@@ -61,9 +61,14 @@ pub fn ingest_schema_with_generated_expression_dialect(
     walk_calls(&root, &mut |call| {
         match constant_id_str(&call.name()) {
             "create_table" => {
-                if let Some((name, table)) =
-                    table_from_create_table(call, file, &mut gaps, dialect, &mut schema.postgres_default_expressions)
+                if let Some((name, table, table_pg_defaults)) =
+                    table_from_create_table(call, file, &mut gaps, dialect)
                 {
+                    if table_pg_defaults.is_empty() {
+                        schema.postgres_default_expressions.remove(&name);
+                    } else {
+                        schema.postgres_default_expressions.insert(name.clone(), table_pg_defaults);
+                    }
                     schema.tables.insert(name, table);
                 }
             }
@@ -256,11 +261,16 @@ fn apply_migration_verb(
         "execute" => apply_execute(&args, file),
         "create_table" => {
             let mut gaps: Vec<IngestError> = Vec::new();
-            let built = table_from_create_table(call, file, &mut gaps, dialect, &mut schema.postgres_default_expressions);
+            let built = table_from_create_table(call, file, &mut gaps, dialect);
             if let Some(gap) = gaps.into_iter().next() {
                 return Err(gap);
             }
-            if let Some((name, table)) = built {
+            if let Some((name, table, table_pg_defaults)) = built {
+                if table_pg_defaults.is_empty() {
+                    schema.postgres_default_expressions.remove(&name);
+                } else {
+                    schema.postgres_default_expressions.insert(name.clone(), table_pg_defaults);
+                }
                 schema.tables.insert(name, table);
             }
             Ok(())
@@ -536,7 +546,9 @@ fn apply_table_verb(
     match verb {
         "drop_table" => {
             if let Some(name) = arg_name(0) {
-                schema.tables.shift_remove(&Symbol::from(name));
+                let key = Symbol::from(name);
+                schema.tables.shift_remove(&key);
+                schema.postgres_default_expressions.remove(&key);
             }
         }
         "rename_table" => {
@@ -552,6 +564,11 @@ fn apply_table_verb(
                         }
                     }
                     schema.tables.insert(Symbol::from(new.clone()), table);
+                    if let Some(pg) = schema.postgres_default_expressions.remove(&Symbol::from(old.as_str())) {
+                        schema.postgres_default_expressions.insert(Symbol::from(new.as_str()), pg);
+                    } else {
+                        schema.postgres_default_expressions.remove(&Symbol::from(new.as_str()));
+                    }
                     // Foreign keys follow the table: SQLite and PostgreSQL both retarget them.
                     for fk in schema.tables.values_mut().flat_map(|t| t.foreign_keys.iter_mut()).filter(|fk| fk.to_table.0.as_str() == old) {
                         fk.to_table = TableRef(Symbol::from(new.as_str()));
@@ -564,12 +581,25 @@ fn apply_table_verb(
                 // An unconfigured app refuses a change its conditions no longer
                 // read alike under; the table stays as it was, as when the
                 // column itself is refused.
-                let before = (dialect == GeneratedExpressionDialect::Portable).then(|| schema.tables.get(&Symbol::from(t.as_str())).cloned()).flatten();
+                let t_sym = Symbol::from(t.as_str());
+                let before = (dialect == GeneratedExpressionDialect::Portable).then(|| schema.tables.get(&t_sym).cloned()).flatten();
+                let before_pg = (dialect == GeneratedExpressionDialect::Portable)
+                    .then(|| schema.postgres_default_expressions.get(&t_sym).cloned());
                 fold_column(verb, &t, c, &ty, &args[3..], file, schema, dialect)?;
-                if let Some(table) = schema.tables.get_mut(&Symbol::from(t.as_str())) {
+                if let Some(table) = schema.tables.get_mut(&t_sym) {
                     if let Err(refusal) = read_conditions_again(table, dialect, file, node_span(&args[1])) {
                         if let Some(before) = before {
                             *table = before;
+                        }
+                        if let Some(before_pg) = before_pg {
+                            match before_pg {
+                                Some(pg) => {
+                                    schema.postgres_default_expressions.insert(t_sym, pg);
+                                }
+                                None => {
+                                    schema.postgres_default_expressions.remove(&t_sym);
+                                }
+                            }
                         }
                         return Err(refusal);
                     }
@@ -647,6 +677,19 @@ fn apply_table_verb(
                         }
                     }
                 }
+                if old != new {
+                    let t_sym = Symbol::from(t.as_str());
+                    if let Some(cols) = schema.postgres_default_expressions.get_mut(&t_sym) {
+                        if let Some(sql) = cols.remove(&Symbol::from(old.as_str())) {
+                            cols.insert(Symbol::from(new.as_str()), sql);
+                        } else {
+                            cols.remove(&Symbol::from(new.as_str()));
+                        }
+                        if cols.is_empty() {
+                            schema.postgres_default_expressions.remove(&t_sym);
+                        }
+                    }
+                }
             }
         }
         "change_column_null" => {
@@ -669,9 +712,16 @@ fn apply_table_verb(
             if let (Some(t), Some(c)) = (arg_name(0), arg_name(1)) {
                 let to_kwarg = kwarg_value(args.iter().skip(2), "to");
                 let value = to_kwarg.as_ref().or_else(|| args.get(2));
+                let mut left_out_pg: Option<String> = None;
                 let expression = value.filter(|n| sql_default_candidate(n))
                     .map(sql_default_expression).transpose()
-                    .or_else(|gap| match value { Some(n) if leave_out_default(&gap, dialect, file, node_span(n), &t, &c) => Ok(None), _ => Err(gap) })
+                    .or_else(|gap| match value {
+                        Some(n) if leave_out_default(&gap, dialect, file, node_span(n), &t, &c) => {
+                            left_out_pg = gap.sql.clone();
+                            Ok(None)
+                        }
+                        _ => Err(gap),
+                    })
                     .map_err(|gap| IngestError::Unsupported { file: file.into(), message: gap.to_string() }).and_then(|expression| {
                         if let Some(sql) = expression.as_deref() {
                             if let Some(col) = schema.tables.get(&Symbol::from(t.as_str())).and_then(|table| table.columns.iter().find(|col| col.name.as_str() == c)) {
@@ -702,12 +752,21 @@ fn apply_table_verb(
                         validate_generated_migration_candidate(&candidate, verb, file, dialect)?;
                     }
                 }
+                let mut updated = false;
                 if let Some(table) = schema.tables.get_mut(&Symbol::from(t.as_str())) {
                     for col in &mut table.columns {
                         if col.name.as_str() == c {
                             col.default = default_for(col);
                             col.default_expression = expression.clone();
+                            updated = true;
                         }
+                    }
+                }
+                if updated {
+                    if let Some(pg_sql) = left_out_pg {
+                        set_pg_default(schema, &t, &c, pg_sql);
+                    } else {
+                        remove_pg_default(schema, &t, &c);
                     }
                 }
             }
@@ -717,12 +776,14 @@ fn apply_table_verb(
                 // Rails' `add_timestamps` makes both columns `null: false`
                 // unless the options say otherwise.
                 let opts = parse_column_opts(args.iter().skip(1));
-                if let Some(table) = schema.tables.get_mut(&Symbol::from(t)) {
+                if let Some(table) = schema.tables.get_mut(&Symbol::from(t.as_str())) {
                     for col in timestamp_columns_with(opts.nullable.unwrap_or(false)) {
                         table.columns.retain(|x| x.name != col.name);
                         table.columns.push(col);
                     }
                 }
+                remove_pg_default(schema, &t, "created_at");
+                remove_pg_default(schema, &t, "updated_at");
             }
         }
         "remove_timestamps" => {
@@ -739,10 +800,15 @@ fn apply_table_verb(
                 // index and, below, its foreign key
                 let options = &args[2.min(args.len())..];
                 let mut id = reference_column(&name);
-                let opts = parse_column_opts(options.iter());
+                let mut opts = parse_column_opts(options.iter());
+                let physical_name = format!("{name}_id");
+                let pg_default = leave_out_column_default(&mut opts, dialect, file, &t, &physical_name);
                 // A default the fold cannot read would leave the column with none where Rails sets one.
                 if let Some(value) = kwarg_value(options.iter(), "default").filter(|v| v.as_nil_node().is_none()) {
-                    if opts.default.is_none() && !matches!(opts.default_expression, Some((_, Ok(_)))) {
+                    if opts.default.is_none()
+                        && !matches!(opts.default_expression, Some((_, Ok(_))))
+                        && pg_default.is_none()
+                    {
                         return Err(IngestError::Unsupported {
                             file: file.into(),
                             message: format!("`{verb} :{t}, :{name}, default:` is `{}`, a value the migration fold does not read", String::from_utf8_lossy(value.location().as_slice())),
@@ -753,6 +819,7 @@ fn apply_table_verb(
                 id.default = opts.default;
                 id.default_expression = opts.default_expression.and_then(|(_, sql)| sql.ok());
                 let (cols, idxs) = reference_definition(&t, id, options, file)?;
+                let mut added_id_col: Option<Symbol> = None;
                 if let Some(table) = schema.tables.get_mut(&Symbol::from(t.as_str())) {
                     // A column under the logical name goes only when it is a reference an
                     // earlier fold stored that way; an ordinary `author` stays, as in Rails.
@@ -762,6 +829,7 @@ fn apply_table_verb(
                         .into_iter()
                         .filter(|c| !(if_not_exists && table.columns.iter().any(|x| x.name == c.name)))
                         .collect();
+                    added_id_col = cols.iter().find(|c| c.name.as_str() == physical_name).map(|c| c.name.clone());
                     table.columns.retain(|x| {
                         !(x.name.as_str() == name && !name.ends_with("_id") && matches!(x.col_type, ColumnType::Reference { .. }))
                             && !cols.iter().any(|c| c.name == x.name)
@@ -772,6 +840,13 @@ fn apply_table_verb(
                     table.indexes.retain(|i| !idxs.iter().any(|n| n.name == i.name));
                     table.indexes.extend(idxs);
                     apply_reference_foreign_key(&args[1..], table, file)?;
+                }
+                if let Some(id_col) = added_id_col {
+                    if let Some(pg_sql) = pg_default {
+                        set_pg_default(schema, &t, id_col.as_str(), pg_sql);
+                    } else {
+                        remove_pg_default(schema, &t, id_col.as_str());
+                    }
                 }
             }
         }
@@ -829,6 +904,10 @@ fn apply_table_verb(
                     // Indexes over the removed column go too, as `remove_named_column` drops them.
                     let columns = &table.columns;
                     table.indexes.retain(|idx| idx.columns.iter().all(|name| columns.iter().any(|col| col.name == *name)));
+                }
+                remove_pg_default(schema, &t, &physical);
+                if polymorphic {
+                    remove_pg_default(schema, &t, &type_column);
                 }
             }
         }
@@ -1127,6 +1206,8 @@ fn fold_column(
     }
     let generated_option = has_generated_column_options(option_args);
     let generated = ty == "virtual" || generated_option;
+    let mut staged_pg_default: Option<String> = None;
+    let mut default_given = generated;
     let mut col = if generated {
         if verb == "change_column" {
             return Err(IngestError::Unsupported {
@@ -1137,13 +1218,8 @@ fn fold_column(
         generated_column_from_options(c, t, file, if ty == "virtual" { None } else { Some(ty) }, option_args)?
     } else {
         let mut opts = parse_column_opts(option_args.iter());
-        if let Some(pg_sql) = leave_out_column_default(&mut opts, dialect, file, t, &c) {
-            schema
-                .postgres_default_expressions
-                .entry(Symbol::from(t))
-                .or_default()
-                .insert(Symbol::from(c.as_str()), pg_sql);
-        }
+        default_given = opts.default_given;
+        staged_pg_default = leave_out_column_default(&mut opts, dialect, file, t, &c);
         let mut col = column_with_type(ty, c, &opts, t, file)?;
         // Every Rails adapter's `change_column` keeps the column's
         // nullability and default unless the call gives them (MySQL
@@ -1214,12 +1290,14 @@ fn fold_column(
             validate_generated_migration_candidate(&candidate, verb, file, dialect)?;
         }
     }
+    let mut committed_col: Option<Symbol> = None;
     if let Some(table) = schema.tables.get_mut(&Symbol::from(t)) {
         for other in table.columns.iter_mut().filter(|c| promoted_others.contains(&c.name)) {
             if let Some(generated) = other.generated.as_mut() {
                 generated.native = true;
             }
         }
+        committed_col = Some(col.name.clone());
         match table.columns.iter().position(|x| x.name == col.name) {
             // `change_column` redefines the column where it stands.
             Some(at) if verb == "change_column" => table.columns[at] = col,
@@ -1228,6 +1306,13 @@ fn fold_column(
                 table.columns.retain(|x| x.name != col.name);
                 table.columns.push(col);
             }
+        }
+    }
+    if let Some(col_name) = committed_col {
+        if let Some(pg_sql) = staged_pg_default {
+            set_pg_default(schema, t, col_name.as_str(), pg_sql);
+        } else if verb == "add_column" || default_given {
+            remove_pg_default(schema, t, col_name.as_str());
         }
     }
     Ok(())
@@ -1275,7 +1360,29 @@ fn remove_named_column(
         // So does a foreign key on that column alone, as Rails' SQLite adapter drops it.
         table.foreign_keys.retain(|fk| !matches!(fk.from_columns.as_slice(), [key] if key.as_str() == removed || key.as_str() == c));
     }
+    remove_pg_default(schema, t, removed);
+    if c != removed {
+        remove_pg_default(schema, t, c);
+    }
     Ok(())
+}
+
+fn set_pg_default(schema: &mut Schema, table: &str, col: &str, sql: String) {
+    schema
+        .postgres_default_expressions
+        .entry(Symbol::from(table))
+        .or_default()
+        .insert(Symbol::from(col), sql);
+}
+
+fn remove_pg_default(schema: &mut Schema, table: &str, col: &str) {
+    let key = Symbol::from(table);
+    if let Some(cols) = schema.postgres_default_expressions.get_mut(&key) {
+        cols.remove(&Symbol::from(col));
+        if cols.is_empty() {
+            schema.postgres_default_expressions.remove(&key);
+        }
+    }
 }
 
 /// Removing one column of a composite foreign key has no single Rails
@@ -2314,8 +2421,7 @@ fn table_from_create_table(
     file: &str,
     gaps: &mut Vec<IngestError>,
     dialect: GeneratedExpressionDialect,
-    postgres_default_expressions: &mut std::collections::BTreeMap<Symbol, std::collections::BTreeMap<Symbol, String>>,
-) -> Option<(Symbol, Table)> {
+) -> Option<(Symbol, Table, std::collections::BTreeMap<Symbol, String>)> {
     let args = call.arguments()?;
     let first = args.arguments().iter().next();
     let table_name = first.as_ref().and_then(table_name_value)?;
@@ -2394,6 +2500,7 @@ fn table_from_create_table(
         && !hides_options(&table_options)
         && kwarg_value(table_options.iter(), "primary_key").is_none();
     let mut columns = Vec::new();
+    let mut table_pg_defaults: std::collections::BTreeMap<Symbol, String> = std::collections::BTreeMap::new();
     let mut indexes: Vec<Index> = Vec::new();
     let mut check_constraints = Vec::new();
     let mut sql_locations = Vec::new();
@@ -2524,8 +2631,8 @@ fn table_from_create_table(
                                 continue;
                             }
                             let names: Vec<String> = rargs.iter().filter_map(name_value).collect();
-                            match column_from_call(&call, &table_name, file, dialect, postgres_default_expressions) {
-                                Ok(Some(col)) => {
+                            match column_from_call(&call, &table_name, file, dialect) {
+                                Ok(Some((col, pg_default))) => {
                                     for name in &names {
                                         // Each name its own target, not the first name's.
                                         let col_type = match &col.col_type {
@@ -2535,6 +2642,13 @@ fn table_from_create_table(
                                         let col = Column { name: Symbol::from(name.as_str()), col_type, ..col.clone() };
                                         match reference_definition(&table_name, col, &rargs[1.min(rargs.len())..], file) {
                                             Ok((cols, idxs)) => {
+                                                if let Some(id_col) = cols.first() {
+                                                    if let Some(pg_sql) = &pg_default {
+                                                        table_pg_defaults.insert(id_col.name.clone(), pg_sql.clone());
+                                                    } else {
+                                                        table_pg_defaults.remove(&id_col.name);
+                                                    }
+                                                }
                                                 columns.extend(cols);
                                                 indexes.extend(idxs);
                                             }
@@ -2546,8 +2660,15 @@ fn table_from_create_table(
                                 Err(gap) => gaps.push(gap),
                             }
                         } else {
-                            match column_from_call(&call, &table_name, file, dialect, postgres_default_expressions) {
-                                Ok(Some(col)) => columns.push(col),
+                            match column_from_call(&call, &table_name, file, dialect) {
+                                Ok(Some((col, pg_default))) => {
+                                    if let Some(pg_sql) = pg_default {
+                                        table_pg_defaults.insert(col.name.clone(), pg_sql);
+                                    } else {
+                                        table_pg_defaults.remove(&col.name);
+                                    }
+                                    columns.push(col);
+                                }
                                 Ok(None) => {}
                                 Err(gap) => gaps.push(gap),
                             }
@@ -2663,7 +2784,8 @@ fn table_from_create_table(
             }
         }
     }
-    Some((Symbol::from(table_name), table))
+    table_pg_defaults.retain(|col, _| table.columns.iter().any(|c| c.name == *col));
+    Some((Symbol::from(table_name), table, table_pg_defaults))
 }
 
 /// `create_virtual_table "name", "module", ["arg", …]` → (key, Table).
@@ -3573,8 +3695,7 @@ fn column_from_call(
     table: &str,
     file: &str,
     dialect: GeneratedExpressionDialect,
-    postgres_default_expressions: &mut std::collections::BTreeMap<Symbol, std::collections::BTreeMap<Symbol, String>>,
-) -> Result<Option<Column>, IngestError> {
+) -> Result<Option<(Column, Option<String>)>, IngestError> {
     // Expected: t.string "title", null: false  (schema.rb)
     //       or: t.string :title               (migration)
     // Receiver is a LocalVariableReadNode named "t".
@@ -3606,7 +3727,7 @@ fn column_from_call(
                 ),
             });
         }
-        return generated_column_from_options(col_name, table, file, None, &args[1..]).map(Some);
+        return generated_column_from_options(col_name, table, file, None, &args[1..]).map(|c| Some((c, None)));
     }
     // Table-level declarations are not columns. CHECKs are collected
     // separately by table_from_create_table.
@@ -3650,22 +3771,14 @@ fn column_from_call(
             });
         };
         let mut opts = parse_column_opts(args.iter().skip(2));
-        if let Some(pg_sql) = leave_out_column_default(&mut opts, dialect, file, table, &col_name) {
-            postgres_default_expressions
-                .entry(Symbol::from(table))
-                .or_default()
-                .insert(Symbol::from(col_name.as_str()), pg_sql);
-        }
-        return column_with_type(&type_name, col_name, &opts, table, file).map(Some);
+        let pg_default = leave_out_column_default(&mut opts, dialect, file, table, &col_name);
+        let col = column_with_type(&type_name, col_name, &opts, table, file)?;
+        return Ok(Some((col, pg_default)));
     }
     let mut opts = parse_column_opts(args.iter().skip(1));
-    if let Some(pg_sql) = leave_out_column_default(&mut opts, dialect, file, table, &col_name) {
-        postgres_default_expressions
-            .entry(Symbol::from(table))
-            .or_default()
-            .insert(Symbol::from(col_name.as_str()), pg_sql);
-    }
-    column_with_type(&col_type_name, col_name, &opts, table, file).map(Some)
+    let pg_default = leave_out_column_default(&mut opts, dialect, file, table, &col_name);
+    let col = column_with_type(&col_type_name, col_name, &opts, table, file)?;
+    Ok(Some((col, pg_default)))
 }
 
 fn index_from_call(

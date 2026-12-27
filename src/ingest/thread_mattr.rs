@@ -12,6 +12,7 @@ const DECLS: &[&str] = &[
     "thread_cattr_writer",
 ];
 
+#[derive(Clone)]
 struct Decl {
     name: Symbol,
     reader: bool,
@@ -29,7 +30,9 @@ pub fn lower_thread_mattr(app: &mut crate::App) {
         }
         let owner = lc.name.0.as_str().to_string();
         let state = format!("{}ThreadState", owner.replace("::", ""));
-        let (state_src, owner_src) = synthesized_source(&owner, &state, &decls);
+        let is_class = !lc.is_module;
+        let state_src = synthesized_state_source(&state, &decls);
+        let owner_src = synthesized_owner_source(&owner, &state, &decls, true, is_class);
         match crate::ingest::ingest_library_classes(state_src.as_bytes(), "<thread_mattr>") {
             Ok(classes) => states.extend(classes),
             Err(err) => {
@@ -47,22 +50,21 @@ pub fn lower_thread_mattr(app: &mut crate::App) {
         }
     }
     for model in app.models.iter_mut() {
-        let mut decls = Vec::new();
-        model.body.retain(|item| {
-            let crate::dialect::ModelBodyItem::Unknown { expr, .. } = item else { return true };
+        let mut all_decls: Vec<Decl> = Vec::new();
+        let mut positions: Vec<(usize, Vec<Decl>)> = Vec::new();
+        for (idx, item) in model.body.iter().enumerate() {
+            let crate::dialect::ModelBodyItem::Unknown { expr, .. } = item else { continue };
             if let Some(found) = parse_decl_call(expr) {
-                decls.extend(found);
-                false
-            } else {
-                true
+                all_decls.extend(found.iter().cloned());
+                positions.push((idx, found));
             }
-        });
-        if decls.is_empty() {
+        }
+        if all_decls.is_empty() {
             continue;
         }
         let owner = model.name.0.as_str().to_string();
         let state = format!("{}ThreadState", owner.replace("::", ""));
-        let (state_src, owner_src) = synthesized_source(&owner, &state, &decls);
+        let state_src = synthesized_state_source(&state, &all_decls);
         match crate::ingest::ingest_library_classes(state_src.as_bytes(), "<thread_mattr>") {
             Ok(classes) => states.extend(classes),
             Err(err) => {
@@ -70,20 +72,39 @@ pub fn lower_thread_mattr(app: &mut crate::App) {
                 continue;
             }
         }
-        match crate::ingest::ingest_library_classes(owner_src.as_bytes(), "<thread_mattr>") {
-            Ok(classes) => {
-                for c in classes {
-                    for method in c.methods {
-                        model.body.push(crate::dialect::ModelBodyItem::Method {
+        let mut replacements: crate::det::HashMap<usize, Vec<crate::dialect::ModelBodyItem>> =
+            crate::det::HashMap::default();
+        let mut include_state_helper = true;
+        for (idx, decls) in positions {
+            let owner_src =
+                synthesized_owner_source(&owner, &state, &decls, include_state_helper, true);
+            include_state_helper = false;
+            match crate::ingest::ingest_library_classes(owner_src.as_bytes(), "<thread_mattr>") {
+                Ok(classes) => {
+                    let items: Vec<_> = classes
+                        .into_iter()
+                        .flat_map(|c| c.methods)
+                        .map(|method| crate::dialect::ModelBodyItem::Method {
                             method,
                             leading_comments: Vec::new(),
                             leading_blank_line: false,
-                        });
-                    }
+                        })
+                        .collect();
+                    replacements.insert(idx, items);
                 }
+                Err(err) => super::survey::record(&err),
             }
-            Err(err) => super::survey::record(&err),
         }
+        let old_body = std::mem::take(&mut model.body);
+        let mut new_body = Vec::with_capacity(old_body.len() + all_decls.len() * 4);
+        for (idx, item) in old_body.into_iter().enumerate() {
+            if let Some(generated) = replacements.remove(&idx) {
+                new_body.extend(generated);
+            } else {
+                new_body.push(item);
+            }
+        }
+        model.body = new_body;
     }
     app.library_classes.extend(states);
 }
@@ -95,6 +116,7 @@ fn parse_decl_call(call: &crate::expr::Expr) -> Option<Vec<Decl>> {
         return None;
     }
     let mut names = Vec::new();
+    let mut instance_accessor = true;
     let mut instance_reader = true;
     let mut instance_writer = true;
     for (idx, a) in args.iter().enumerate() {
@@ -105,10 +127,7 @@ fn parse_decl_call(call: &crate::expr::Expr) -> Option<Vec<Decl>> {
                     let ExprNode::Lit { value: Literal::Sym { value: key } } = &*k.node else { return None };
                     let ExprNode::Lit { value: Literal::Bool { value: flag } } = &*v.node else { return None };
                     match key.as_str() {
-                        "instance_accessor" => {
-                            instance_reader = *flag;
-                            instance_writer = *flag;
-                        }
+                        "instance_accessor" => instance_accessor = *flag,
                         "instance_reader" => instance_reader = *flag,
                         "instance_writer" => instance_writer = *flag,
                         // `default:` and any other option stay unexpanded for now.
@@ -131,8 +150,8 @@ fn parse_decl_call(call: &crate::expr::Expr) -> Option<Vec<Decl>> {
                 name,
                 reader,
                 writer,
-                instance_reader: reader && instance_reader,
-                instance_writer: writer && instance_writer,
+                instance_reader: reader && instance_accessor && instance_reader,
+                instance_writer: writer && instance_accessor && instance_writer,
             })
             .collect(),
     )
@@ -151,20 +170,43 @@ fn take_decls(unknown_calls: &mut Vec<crate::expr::Expr>) -> Vec<Decl> {
     out
 }
 
-fn synthesized_source(owner: &str, state: &str, decls: &[Decl]) -> (String, String) {
+fn synthesized_state_source(state: &str, decls: &[Decl]) -> String {
     let mut state_src = format!("class {state}\n");
+    let mut seen = crate::det::HashSet::default();
     for d in decls {
         let n = d.name.as_str();
+        if !seen.insert(n) {
+            continue;
+        }
         state_src.push_str(&format!("  def {n}\n    @{n}\n  end\n\n  def {n}=(value)\n    @{n} = value\n  end\n\n"));
     }
     state_src.push_str("end\n");
+    state_src
+}
 
+fn synthesized_owner_source(
+    owner: &str,
+    state: &str,
+    decls: &[Decl],
+    include_state_helper: bool,
+    is_class: bool,
+) -> String {
     let key = format!("__thread_mattr_{}", owner.replace("::", "_"));
     let mut owner_src = format!("module {owner}\n");
-    // Not `nil?`-guarded: `Thread#[]` answers untyped, and only an `is_a?` test narrows the slot to the state class.
-    owner_src.push_str(&format!(
-        "  def self.__thread_state\n    s = Thread.current[:{key}]\n    return s if s.is_a?({state})\n    s = {state}.new\n    Thread.current[:{key}] = s\n    s\n  end\n\n"
-    ));
+    if include_state_helper {
+        // Not `nil?`-guarded: `Thread#[]` answers untyped, and only an `is_a?` test narrows the slot to the state class.
+        // Classes key per receiver (`self.name`) so subclasses do not overwrite a parent's slot.
+        if is_class {
+            owner_src.push_str(&format!(
+                "  def self.__thread_state\n    slot = \"{key}_#{{name}}\"\n    s = Thread.current[slot]\n    return s if s.is_a?({state})\n    s = {state}.new\n    Thread.current[slot] = s\n    s\n  end\n\n"
+            ));
+        } else {
+            owner_src.push_str(&format!(
+                "  def self.__thread_state\n    s = Thread.current[:{key}]\n    return s if s.is_a?({state})\n    s = {state}.new\n    Thread.current[:{key}] = s\n    s\n  end\n\n"
+            ));
+        }
+    }
+    let inst_recv = if is_class { "self.class" } else { owner };
     for d in decls {
         let n = d.name.as_str();
         if d.reader {
@@ -174,12 +216,12 @@ fn synthesized_source(owner: &str, state: &str, decls: &[Decl]) -> (String, Stri
             owner_src.push_str(&format!("  def self.{n}=(value)\n    __thread_state.{n} = value\n  end\n\n"));
         }
         if d.instance_reader {
-            owner_src.push_str(&format!("  def {n}\n    {owner}.{n}\n  end\n\n"));
+            owner_src.push_str(&format!("  def {n}\n    {inst_recv}.{n}\n  end\n\n"));
         }
         if d.instance_writer {
-            owner_src.push_str(&format!("  def {n}=(value)\n    {owner}.{n} = value\n  end\n\n"));
+            owner_src.push_str(&format!("  def {n}=(value)\n    {inst_recv}.{n} = value\n  end\n\n"));
         }
     }
     owner_src.push_str("end\n");
-    (state_src, owner_src)
+    owner_src
 }

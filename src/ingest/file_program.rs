@@ -115,10 +115,14 @@ pub(super) fn is_zeitwerk(stmt: &ruby_prism::Node<'_>, loaders: &mut Vec<String>
         })
     }
     if let Some(write) = stmt.as_local_variable_write_node() {
+        let name = constant_id_str(&write.name());
         if is_loader(&write.value(), loaders) {
-            loaders.push(constant_id_str(&write.name()).to_string());
+            if !loaders.iter().any(|l| l == name) {
+                loaders.push(name.to_string());
+            }
             return true;
         }
+        loaders.retain(|l| l != name);
         return false;
     }
     let Some(call) = stmt.as_call_node() else { return false };

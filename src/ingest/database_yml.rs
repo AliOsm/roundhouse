@@ -247,11 +247,15 @@ pub(crate) fn database_configurations(text: &str, file: FileId) -> Configuration
     out
 }
 
+fn is_erb_output_buffer_name(name: &[u8]) -> bool {
+    matches!(name, b"_erbout" | b"_buf")
+}
+
 /// Simple non-branching expression allowed inside a setup-only `<% ... %>`
 /// ERB tag in `config/database.yml` (`require(...)` arguments and local
 /// helper variable initializers such as `prefix = ENV["X"].presence || "d"`).
-/// Excludes control flow, blocks, and arbitrary definitions so the tag
-/// cannot change which YAML configurations exist.
+/// Excludes control flow, blocks, ERB output-buffer access, and arbitrary
+/// definitions so the tag cannot change which YAML configurations exist.
 fn is_simple_erb_setup_expr(node: &ruby_prism::Node<'_>) -> bool {
     if node.as_string_node().is_some()
         || node.as_symbol_node().is_some()
@@ -263,7 +267,9 @@ fn is_simple_erb_setup_expr(node: &ruby_prism::Node<'_>) -> bool {
         || node.as_source_file_node().is_some()
         || node.as_source_line_node().is_some()
         || node.as_constant_read_node().is_some()
-        || node.as_local_variable_read_node().is_some()
+        || node
+            .as_local_variable_read_node()
+            .is_some_and(|local| !is_erb_output_buffer_name(local.name().as_slice()))
     {
         return true;
     }
@@ -297,6 +303,9 @@ fn is_simple_erb_setup_expr(node: &ruby_prism::Node<'_>) -> bool {
     }
     if let Some(call) = node.as_call_node() {
         if call.block().is_some() {
+            return false;
+        }
+        if call.receiver().is_none() && is_erb_output_buffer_name(call.name().as_slice()) {
             return false;
         }
         if !call.receiver().is_none_or(|r| is_simple_erb_setup_expr(&r)) {
@@ -340,7 +349,8 @@ fn is_non_structural_erb(code: &str) -> bool {
                 });
         }
         if let Some(assign) = stmt.as_local_variable_write_node() {
-            return is_simple_erb_setup_expr(&assign.value());
+            return !is_erb_output_buffer_name(assign.name().as_slice())
+                && is_simple_erb_setup_expr(&assign.value());
         }
         false
     })
