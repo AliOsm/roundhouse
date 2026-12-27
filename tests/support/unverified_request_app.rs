@@ -3,7 +3,7 @@
 
 use super::emit_and_run;
 
-pub const TEST: &str = "test/controllers/guards_test.rb";
+pub const TEST: &str = "test/controllers/guards_controller_test.rb";
 
 fn controller(name: &str, declared: &str, own: &str) -> String {
     format!(
@@ -33,7 +33,7 @@ pub fn app() -> emit_and_run::Overlay {
             TEST,
             r##"require "test_helper"
 
-class GuardsTest < ActionDispatch::IntegrationTest
+class GuardsControllerTest < ActionDispatch::IntegrationTest
   setup { ActionController::Base.allow_forgery_protection = true }
   teardown { ActionController::Base.allow_forgery_protection = false }
 
