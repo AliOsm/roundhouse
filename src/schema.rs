@@ -38,6 +38,9 @@ pub struct Schema {
     /// emitted on PostgreSQL DDL (`Dialect::Postgres`).
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub postgres_default_expressions: std::collections::BTreeMap<Symbol, std::collections::BTreeMap<Symbol, String>>,
+    /// Where an unqualified `enable_extension` may have gone, while migrations are folded; empty for `public`.
+    #[serde(skip)]
+    pub unqualified_extension_schemas: Vec<String>,
 }
 
 /// One `enable_extension`: the extension, and the schema it goes into

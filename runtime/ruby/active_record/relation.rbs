@@ -319,6 +319,7 @@ module ActiveRecord
     def none: () -> Relation
     def none!: () -> Relation
     def reload: () -> Relation
+    def loaded?: () -> bool
     def reset: () -> Relation
     def load: () -> Relation
     def load_async: () -> Relation
@@ -421,6 +422,7 @@ module ActiveRecord
     def take: () -> Base?
     def take!: () -> Base
     def first!: () -> Base
+    def last!: () -> Base
     def last: () -> Base?
     def second: () -> Base?
     def third: () -> Base?

@@ -2909,7 +2909,7 @@ fn splice_data_block(
         );
         return;
     };
-    let sidecar = super::rbs::emit_library_class_rbs(block, &rb_path);
+    let sidecar = super::rbs::emit_library_class_rbs(&super::rbs::with_untyped_slots(block, app), &rb_path);
     let sidecar_lines: Vec<&str> = sidecar.content.lines().collect();
     let sidecar_body = unwrapped(&sidecar_lines, depth);
     assert!(
@@ -8148,15 +8148,22 @@ fn helper_read_ivars_walk(app: &App) -> HelperIvars {
         lc.methods.iter().for_each(|m| collect_ivar_targets(&m.body, &mut shared));
     }
     // `instance_variable_set("@#{name}", …)` can mean one that is asked for by its literal name, which it keeps then.
-    let written = written
+    // An ivar written by helpers that no controller or view ever assigns (`!shared.contains`)
+    // is helper-private memoization/state (e.g. `@resource_hours ||= {}; @resource_hours[k] ||= ...`),
+    // so keep both its writes AND reads on `ActionController::Current.view_state` rather than
+    // assuming every controller defines a reader method for it.
+    let written: BTreeMap<Symbol, Symbol> = written
         .union(&asked)
         .cloned()
-        .filter(|name| !out.contains(name))
+        .filter(|name| !out.contains(name) || !shared.contains(name))
         .map(|name| {
             let kept = if shared.contains(&name) || computed && asked.contains(&name) { name.clone() } else { Symbol::from(format!("_helper_{name}")) };
             (name, kept)
         })
         .collect();
+    for name in written.keys() {
+        out.remove(name);
+    }
     HelperIvars { read: out, written, computed, controller_methods }
 }
 
@@ -8426,9 +8433,19 @@ fn rewrite_helper_ivars(e: &mut Expr, ivars: &HelperIvars) {
         _ => {}
     }
     let name = match &*e.node {
-        ExprNode::Ivar { name } if ivars.read.contains(name) => name.clone(),
+        ExprNode::Ivar { name } if ivars.has(name) => name.clone(),
         _ => return,
     };
+    if ivars.written.contains_key(&name) {
+        *e.node = ExprNode::Send {
+            recv: Some(holder(&name)),
+            method: Symbol::from("instance_variable_get"),
+            args: vec![ivar_sym(&name)],
+            block: None,
+            parenthesized: true,
+        };
+        return;
+    }
     let use_ivar_get = ivar_reader_shadows_object_method(name.as_str()) || ivars.controller_methods.contains(&name);
     let controller = current("controller");
     // A reader named like an Object/Kernel method or an app controller method
@@ -10331,6 +10348,7 @@ fn rewrite_helper_calls(
                 if !matches!(
                     &*text.node,
                     ExprNode::Lit { value: crate::expr::Literal::Str { .. } }
+                        | ExprNode::Splat { .. }
                 ) {
                     let inner = std::mem::replace(
                         &mut *text.node,
@@ -11922,6 +11940,7 @@ fn route_param_lowering(lcs: &mut [LibraryClass], app: &App, tests: bool) {
             rewrite_route_params(&mut m.body, &mut sig);
         }
     }
+    super::route_args::note_classes(lcs);
 }
 
 /// Locals a body binds to ONE resolvable record, by name — the map
@@ -15054,8 +15073,8 @@ pub(super) fn emit_module_file_pair(
 /// Emit only the `.rbs` sidecar for a `LibraryClass`. Used when the
 /// `.rb` emit has bespoke post-processing the pair helpers can't
 /// model (e.g. test files with autorun shim + preamble).
-pub(super) fn emit_rbs_sidecar(lc: &LibraryClass, rb_path: &std::path::Path) -> EmittedFile {
-    super::rbs::emit_library_class_rbs(lc, rb_path)
+pub(super) fn emit_rbs_sidecar(lc: &LibraryClass, app: &App, rb_path: &std::path::Path) -> EmittedFile {
+    super::rbs::emit_library_class_rbs(&super::rbs::with_untyped_slots(lc, app), rb_path)
 }
 
 /// Emit only the `.rbs` sidecar derived from a `LibraryFunction` group.
@@ -18260,8 +18279,43 @@ pub(crate) fn replayed_class_body_calls<'a>(lc: &'a LibraryClass, app: &App, cla
             matches!(
                 &*call.node,
                 ExprNode::Send { recv: None, method, .. }
-                    if matches!(method.as_str(), "discard_on" | "retry_on" | "limits_concurrency")
+                    if matches!(
+                        method.as_str(),
+                        "discard_on"
+                            | "retry_on"
+                            | "limits_concurrency"
+                            // The generated methods name the queue themselves, but a job with a callback is enqueued without them.
+                            | "queue_as"
+                            | "before_enqueue"
+                            | "after_enqueue"
+                            | "around_enqueue"
+                            | "before_perform"
+                            | "after_perform"
+                            | "around_perform"
+                    )
             )
+        }));
+    }
+    if super::expr::carries_body_statements() && is_active_record_subclass(lc, classes) {
+        picked.extend(lc.unknown_calls.iter().filter(|call| {
+            matches!(
+                &*call.node,
+                ExprNode::Send { recv: Some(r), method, .. }
+                    if matches!(&*r.node, ExprNode::SelfRef)
+                        && matches!(method.as_str(), "table_name=" | "filter_attributes=")
+            ) || matches!(
+                &*call.node,
+                ExprNode::OpAssign { target: LValue::Attr { recv, name }, .. }
+                    if matches!(&*recv.node, ExprNode::SelfRef)
+                        && name.as_str() == "filter_attributes"
+            ) || matches!(
+                &*call.node,
+                ExprNode::Send { recv: None, method, .. }
+                    if matches!(
+                        method.as_str(),
+                        "belongs_to" | "has_many" | "has_one" | "enum" | "validates" | "scope"
+                    )
+            ) || is_filtered_table_columns_registration(call)
         }));
     }
     lc.unknown_calls.iter().filter(|call| picked.iter().any(|p| std::ptr::eq(*p, *call))).collect()
@@ -18528,6 +18582,28 @@ fn method_carried_on_hierarchy(
             }
             extended_mods.extend(opening.includes.iter().cloned());
         }
+    }
+    false
+}
+
+fn is_active_record_subclass(lc: &LibraryClass, classes: &[LibraryClass]) -> bool {
+    if lc.is_module {
+        return false;
+    }
+    let mut visited = BTreeSet::new();
+    let mut parent = lc.parent.as_ref().map(|p| p.0.as_str());
+    while let Some(name) = parent {
+        if matches!(name, "ActiveRecord::Base" | "ApplicationRecord") {
+            return true;
+        }
+        if !visited.insert(name) {
+            return false;
+        }
+        parent = classes
+            .iter()
+            .find(|c| c.name.0.as_str() == name)
+            .and_then(|c| c.parent.as_ref())
+            .map(|p| p.0.as_str());
     }
     false
 }
@@ -20004,6 +20080,7 @@ pub(crate) fn apply_typed_writer_cast_lowering(lcs: &mut [LibraryClass], app: &A
     apply_string_keyed_attrs_lowering(lcs, app);
     apply_datetime_text_cast_lowering(lcs, app);
     apply_dynamic_human_attribute_name(lcs, app);
+    apply_model_filter_attributes(lcs, app);
     for model in &app.models {
         let table = app.schema.tables.get(&model.table.0);
         let mut casts: HashMap<Symbol, &'static str> = table
@@ -20094,6 +20171,19 @@ pub(crate) fn apply_typed_writer_cast_lowering(lcs: &mut [LibraryClass], app: &A
         for m in &mut lc.methods {
             if m.receiver == MethodReceiver::Instance {
                 cast_stored_defaults(&mut m.body, &casts);
+                if m.name.as_str() == "initialize" && !held.is_empty() {
+                    rewrite_held_init_setters(&mut m.body, &held, &casts);
+                }
+            }
+            // Not an app's method of such a name: `self.score = text.to_i` there casts by hand.
+            if !checked.is_empty()
+                && m.name_span.is_synthetic()
+                && (m.name.as_str() == "assign_attribute"
+                    || m.name.as_str().starts_with("from_params")
+                    || m.name.as_str().starts_with("update_from_")
+                    || m.name.as_str().starts_with("assign_from_"))
+            {
+                preserve_raw_numericality_assigns(&mut m.body, &checked);
             }
             if m.receiver != MethodReceiver::Instance || (m.kind != crate::dialect::AccessorKind::AttributeWriter && !held_writer(m)) {
                 if !checked.is_empty() {
@@ -20237,6 +20327,149 @@ fn widen_cast_writer_signature(m: &mut crate::dialect::MethodDef) {
     }
     f.params = params.into();
     f.ret = std::sync::Arc::new(crate::analyze::union_of((*f.ret).clone(), Ty::Nil));
+}
+
+/// For `unset_until_assigned` columns (e.g. `score` backed by `@score_raw`)
+/// whose public writer casts raw inputs (`ActiveSupport.cast_integer`), route
+/// `self.<col>_raw = expr` inside `initialize` through `self.<col> = expr` so
+/// `Model.new(score: "5")` casts `"5"` -> `5` just like Rails.
+fn rewrite_held_init_setters(
+    e: &mut Expr,
+    held: &[Symbol],
+    casts: &HashMap<Symbol, &'static str>,
+) {
+    e.node.for_each_child_mut(&mut |c| rewrite_held_init_setters(c, held, casts));
+    if let ExprNode::Send { recv: Some(r), method, args, .. } = &mut *e.node
+        && matches!(&*r.node, ExprNode::SelfRef)
+        && args.len() == 1
+        && let Some(stem) = method.as_str().strip_suffix("_raw=")
+    {
+        let col = Symbol::from(stem);
+        if held.contains(&col) && casts.contains_key(&col) {
+            *method = Symbol::from(format!("{stem}="));
+        }
+    }
+}
+
+/// Preserve raw form/attribute inputs for columns validated with `numericality:`
+/// by stripping premature `.to_i`/`.to_f` and `ActiveSupport.cast_integer`/
+/// `cast_bigint`/`cast_float`/`cast_decimal` casts on calls to `<col>=` (the
+/// writer itself records `@<col>_before_type_cast` and then casts).
+fn preserve_raw_numericality_assigns(e: &mut Expr, checked: &BTreeSet<Symbol>) {
+    e.node.for_each_child_mut(&mut |c| preserve_raw_numericality_assigns(c, checked));
+    let (col_name, rhs) = match &mut *e.node {
+        ExprNode::Send { recv: Some(_), method, args, .. }
+            if args.len() == 1 && method.as_str().ends_with('=') =>
+        {
+            (method.as_str().trim_end_matches('=').to_string(), &mut args[0])
+        }
+        ExprNode::Assign { target: LValue::Attr { name, .. }, value } => {
+            (name.as_str().to_string(), value)
+        }
+        _ => return,
+    };
+    if !checked.contains(&Symbol::from(col_name.as_str())) {
+        return;
+    }
+    let unwrapped = match &*rhs.node {
+        ExprNode::Send { recv: Some(inner), method, args, block: None, .. }
+            if args.is_empty() && matches!(method.as_str(), "to_i" | "to_f") =>
+        {
+            Some(inner.clone())
+        }
+        ExprNode::Send { recv: Some(r), method, args, block: None, .. }
+            if args.len() == 1
+                && matches!(
+                    method.as_str(),
+                    "cast_integer" | "cast_bigint" | "cast_float" | "cast_decimal"
+                )
+                && matches!(&*r.node, ExprNode::Const { path } if path.len() == 1 && path[0].as_str() == "ActiveSupport") =>
+        {
+            Some(args[0].clone())
+        }
+        _ => None,
+    };
+    if let Some(inner) = unwrapped {
+        *rhs = inner;
+    }
+}
+
+/// Synthesize `self.filter_attributes` + Db query-log masking registration for
+/// models declaring `self.filter_attributes += [...]` or `self.filter_attributes = [...]`.
+fn apply_model_filter_attributes(lcs: &mut [LibraryClass], app: &App) {
+    use crate::dialect::ModelBodyItem;
+    for model in &app.models {
+        // Not rebuilt from the names it lists: a Regexp or a constant among them would be dropped.
+        let written: Vec<Expr> = model
+            .body
+            .iter()
+            .filter_map(|item| match item {
+                ModelBodyItem::Unknown { expr, .. } => filter_attributes_write(expr),
+                _ => None,
+            })
+            .collect();
+        if written.is_empty() {
+            continue;
+        }
+        let Some(lc) = lcs.iter_mut().find(|lc| lc.name == model.name) else {
+            continue;
+        };
+        lc.unknown_calls.extend(written);
+        let table_str = model.table.0.as_str();
+        let reg_src = format!(
+            "def __rh_reg\n  Db.register_filtered_table_columns({table_str:?}, self.filter_attributes) if defined?(Db) && Db.respond_to?(:register_filtered_table_columns)\nend\n"
+        );
+        if let Ok(mut ms) = crate::runtime_src::parse_methods(&reg_src)
+            && let Some(m) = ms.pop()
+        {
+            lc.unknown_calls.push(m.body);
+        }
+    }
+}
+
+fn filter_attributes_write(expr: &Expr) -> Option<Expr> {
+    match &*expr.node {
+        ExprNode::OpAssign { target: LValue::Attr { recv, name }, op: crate::expr::OpAssignOp::Add, .. }
+            if matches!(&*recv.node, ExprNode::SelfRef) && name.as_str() == "filter_attributes" =>
+        {
+            Some(expr.clone())
+        }
+        ExprNode::Send { recv: Some(recv), method, args, .. }
+            if matches!(&*recv.node, ExprNode::SelfRef) && method.as_str() == "filter_attributes=" && args.len() == 1 =>
+        {
+            Some(expr.clone())
+        }
+        ExprNode::Assign { target: LValue::Attr { recv, name }, value }
+            if matches!(&*recv.node, ExprNode::SelfRef) && name.as_str() == "filter_attributes" =>
+        {
+            let mut call = Expr::new(
+                expr.span,
+                ExprNode::Send {
+                    recv: Some(recv.clone()),
+                    method: Symbol::from("filter_attributes="),
+                    args: vec![value.clone()],
+                    block: None,
+                    parenthesized: false,
+                },
+            );
+            call.ty = expr.ty.clone();
+            Some(call)
+        }
+        _ => None,
+    }
+}
+
+fn is_filtered_table_columns_registration(call: &Expr) -> bool {
+    let target = match &*call.node {
+        ExprNode::If { then_branch, .. } => then_branch,
+        _ => call,
+    };
+    matches!(
+        &*target.node,
+        ExprNode::Send { recv: Some(r), method, .. }
+            if method.as_str() == "register_filtered_table_columns"
+                && matches!(&*r.node, ExprNode::Const { path } if path.last().is_some_and(|s| s.as_str() == "Db"))
+    )
 }
 
 /// `<enum>_before_type_cast` answers what was assigned until the record

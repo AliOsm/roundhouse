@@ -36,6 +36,7 @@ pub(crate) use library::zoneless_in_time_zone;
 pub(crate) use library::is_time_zone_call;
 pub(crate) use library::{models_class_body_call, replayed_class_body_calls};
 mod rbs;
+pub(crate) mod route_args;
 mod record_reads;
 /// Host-only, like the `project` tree passes that run it and whose RBS
 /// declaration spans it shares; excluded from the wasm build.
@@ -1488,6 +1489,7 @@ pub(crate) fn emit_lowered_views_and_jbuilder(app: &App, cruby: bool) -> Vec<Emi
     combined.extend(jbuilder_lcs);
     library::apply_helper_lowering(&mut combined, app);
     let jbuilder_lcs = combined.split_off(html_len);
+    route_args::note_classes(&jbuilder_lcs);
     let mut html_lcs = combined;
     finish_lowered_view_lcs(&mut html_lcs, app);
     // Constant rooting over BOTH formats (#2494). A jbuilder view nests
@@ -1656,6 +1658,7 @@ fn emit_spinel_with_param_binds_inner(app: &App, param_binds: bool, cruby: bool)
         crate::lower::lower_ruby_family_route_helpers(app)
     };
     crate::lower::routes_to_library::guard_required_segments(&mut route_helper_funcs, app, cruby);
+    route_args::note_helpers(&route_helper_funcs);
     // The segment interpolations stay bare. `to_param` used to be
     // applied here, to every segment of every helper — which reads as
     // Rails-faithful but isn't, because our segments are declared
@@ -1759,7 +1762,11 @@ fn emit_spinel_with_param_binds_inner(app: &App, param_binds: bool, cruby: bool)
     // + `Object.const_get` scan, which violates the spinel subset).
     // Same `fixture_lcs` is reused below for the per-fixture file emit
     // and for `fixture_extras` synthesized siblings.
-    let mut fixture_lcs = crate::lower::lower_fixtures_to_library_classes_keeping_keys(app);
+    let mut fixture_lcs = if cruby {
+        crate::lower::lower_fixtures_to_library_classes_identified(app)
+    } else {
+        crate::lower::lower_fixtures_to_library_classes_keeping_keys(app)
+    };
     // Same vestige as the view pipeline above, for the same reason:
     // fixture classes are synthesized here, after the shared post-
     // analyze hooks have already run over the App, so an ERB tag's
@@ -2188,7 +2195,7 @@ fn emit_spinel_with_param_binds_inner(app: &App, param_binds: bool, cruby: bool)
                     // the stand-in's `[]` itself and mis-compiles the
                     // heterogeneous `Integer | String` return as one C
                     // type (matz/spinel#1255).
-                    files.push(library::emit_rbs_sidecar(inner, &inner_rb_path));
+                    files.push(library::emit_rbs_sidecar(inner, app, &inner_rb_path));
                 }
                 // `Bid.prepend(BidHooks)` from the test class body, after
                 // the modules it names: the model keeps them for the run,
@@ -2384,7 +2391,7 @@ fn emit_spinel_with_param_binds_inner(app: &App, param_binds: bool, cruby: bool)
             if !class_helpers.is_empty() {
                 lc_for_emit.methods.extend(class_helpers);
             }
-            files.push(library::emit_rbs_sidecar(&lc_for_emit, &rbs_path));
+            files.push(library::emit_rbs_sidecar(&lc_for_emit, app, &rbs_path));
         }
     }
 

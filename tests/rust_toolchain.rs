@@ -34,6 +34,8 @@ mod active_storage_tables_app;
 #[path = "support/core_calls_app.rs"]
 #[allow(dead_code)]
 mod core_calls_app;
+#[path = "support/value_slots_app.rs"]
+mod value_slots_app;
 #[path = "support/safe_navigation_app.rs"]
 #[allow(dead_code)]
 mod safe_navigation_app;
@@ -1205,7 +1207,7 @@ fn real_blog_own_to_param_runs() {
     assert!(errors.is_empty(), "{errors:?}");
     let test = emitted.join("src/tests/probes_controller_test.rs");
     let mut source = std::fs::read_to_string(&test).expect("controller test");
-    source.push_str("\nfn assert_includes(body: String, want: &str) {\n    assert!(body.contains(want), \"missing {want} in {body}\");\n}\n");
+    source.push_str("\nfn assert_includes(body: String, want: impl AsRef<str>) {\n    let want = want.as_ref();\n    assert!(body.contains(want), \"missing {want} in {body}\");\n}\n");
     std::fs::write(&test, source).expect("write probe");
     let output = Command::new("cargo").args(["test", "to_param"]).current_dir(&*emitted).output().expect("run cargo test");
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -1222,6 +1224,34 @@ fn real_blog_core_calls_run() {
     let output = Command::new("cargo").args(["test", "tests::article::"]).current_dir(&*emitted).output().expect("run cargo test");
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(output.status.success() && stdout.contains(&format!("{} passed", rows.len())), "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+}
+
+/// #1719: what Ruby lets share one place and Rust gives one type answers as Rails 8.1.4 does (`value_slots_app`).
+#[test]
+#[ignore]
+fn real_blog_value_slots_run() {
+    let (emitted, errors) = value_slots_app::app().emit(roundhouse::project::BuildTarget::Rust);
+    assert!(errors.is_empty(), "{errors:?}");
+    let output = Command::new("cargo").args(["test", "value_slots"]).current_dir(&*emitted).output().expect("run cargo test");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success() && stdout.contains("7 passed"), "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+}
+
+/// #1719: Rust has no default arguments, so a call writes the default in; one that is computed is not written as 0 or "".
+#[test]
+fn a_computed_default_is_reported_at_the_call_that_needs_it() {
+    let errors = |call: &str| {
+        let method = format!("  def self.sized(n = Time.now.year)\n    n + 1\n  end\n\n  def grown\n    Article.sized{call}\n  end\n");
+        emit_and_run::real_blog()
+            .edit("app/models/article.rb", "  validates :title, presence: true\n", &format!("  validates :title, presence: true\n\n{method}"))
+            .write("sig/article.rbs", "class Article < ApplicationRecord\n  def self.sized: (?Integer n) -> Integer\n  def grown: () -> Integer\nend\n")
+            .emit(roundhouse::project::BuildTarget::Rust)
+            .1
+    };
+    let omitted = errors("");
+    assert!(omitted.iter().any(|e| e.contains("default argument not supported (rust)")), "{omitted:?}");
+    let given = errors("(4)");
+    assert!(given.is_empty(), "{given:?}");
 }
 
 /// #530: a session read kept in a local is asked for nil, converted and called as the String or nil it is.

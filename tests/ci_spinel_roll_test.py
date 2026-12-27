@@ -178,6 +178,21 @@ class Verdict(unittest.TestCase):
                 ["compile work on real-blog grew 16.5% (most in what no step counts +2.83G, an_new_step +0.04G, an_desugar_register +0.02G)"],
             )
 
+    def test_compile_work_that_grew_a_little_moves_the_pin_and_is_kept_to_say(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.shard(directory, "toolchain", 0, [], [], [], [])
+            steps = {"an_x": 1_000_000_000}
+            write_work(directory, candidate=16_750_000_000, baseline=15_890_000_000, candidate_steps={"an_x": 1_060_000_000}, baseline_steps=steps)
+            result, _ = self.verdict(directory, work=False)
+            self.assertTrue(result["advance"])
+            self.assertEqual(result["grew"], {"percent": 5.4, "most": "what no step counts +0.80G, an_x +0.06G"})
+            self.assertEqual(roll.grew_report({**result, "advance": False}, "https://example.com/run", commits=lambda good, bad: None), "")
+            # Under three percent nothing is kept, and a count that was not taken is the verdict's to report.
+            write_work(directory, candidate=16_300_000_000, baseline=15_890_000_000, candidate_steps=steps, baseline_steps=steps)
+            self.assertIsNone(self.verdict(directory, work=False)[0]["grew"])
+            write_work(directory, candidate=None, baseline=15_890_000_000)
+            self.assertIsNone(roll.work_grew(directory))
+
     def test_compile_work_that_was_not_counted_leaves_the_roll_undecided(self):
         with tempfile.TemporaryDirectory() as directory:
             self.shard(directory, "toolchain", 0, [], [], [], [])
@@ -493,7 +508,7 @@ class FrameworkSecondRun(unittest.TestCase):
 class Advance(unittest.TestCase):
     PINNED, CANDIDATE = "a" * 40, "b" * 40
 
-    def roll(self, directory, issues=(), pinned=None, notes=(), changed=None, body="", items=None, **env):
+    def roll(self, directory, issues=(), pinned=None, notes=(), changed=None, body="", items=None, grew=None, grown=(), **env):
         directory = Path(directory)
         quiet = {**os.environ, "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "commit.gpgsign", "GIT_CONFIG_VALUE_0": "false"}
 
@@ -514,19 +529,25 @@ class Advance(unittest.TestCase):
             executable(
                 directory / "bin/gh",
                 f'#!/bin/sh\nif [ "$1 $2" = "$GH_FAILS" ]; then exit 1; fi\n'
-                f'if [ "$1 $2" = "issue list" ]; then case "$*" in *"pin shares"*) cat "{directory}/notes" ;; *) cat "{directory}/issues" ;; esac\n'
+                f'if [ "$1 $2" = "issue list" ]; then case "$*" in *"pin shares"*) cat "{directory}/notes" ;; *"real-blog grew"*) cat "{directory}/grew" ;;\n'
+                f'  *) cat "{directory}/issues" ;; esac\n'
                 f'elif [ "$1 $2" = "issue view" ]; then cat "{directory}/body"\n'
                 f'elif [ "$1" = api ]; then cat "{directory}/commits"\n'
                 f'else echo "$@" >> "{directory}/gh.log"; fi\n',
             )
         (directory / "issues").write_text("".join(f"{number}\n" for number in issues))
         (directory / "notes").write_text("".join(f"{number}\n" for number in notes))
+        (directory / "grew").write_text("".join(f"{number}\n" for number in grown))
         (directory / "body").write_text(body)
         (directory / "commits").write_text("1fa6e47297 Split a splatted call on a boxed value\n2db9960964 Spread a splat pushed onto a built Array\n")
-        if changed is not None or items is not None:
+        if changed is not None or items is not None or grew is not None:
             (work / "spinel-roll-verdict").mkdir(exist_ok=True)
             (work / "spinel-roll-verdict/verdict.json").write_text(
-                json.dumps({"candidate": self.CANDIDATE, "baseline": self.PINNED, "work": "", "changed": changed or [], "items": items or []})
+                json.dumps({
+                    "advance": env.get("ADVANCE") == "true", "candidate": self.CANDIDATE, "baseline": self.PINNED,
+                    "work": "Compile work on real-blog: 15.89G to 16.75G units (+5.4%)." if grew else "",
+                    "changed": changed or [], "items": items or [], "grew": grew,
+                })
             )
         (directory / "gh.log").write_text("")
         done = subprocess.run(
@@ -642,6 +663,33 @@ class Advance(unittest.TestCase):
             done, calls, _, _ = self.roll(directory, issues=[3133], items=items, ADVANCE="true")
             self.assertEqual(done.returncode, 0, done.stderr)
             self.assertNotIn("Where each failure starts", (Path(directory) / "work/spinel-roll-verdict/report.md").read_text())
+
+    def test_a_roll_that_moves_the_pin_onto_more_compile_work_says_so_in_an_issue_of_its_own(self):
+        grew = {"percent": 5.4, "most": "what no step counts +0.80G, an_x +0.06G"}
+        with tempfile.TemporaryDirectory() as directory:
+            done, calls, pin, log = self.roll(directory, issues=[3310], grew=grew, ADVANCE="true")
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertEqual(pin, self.CANDIDATE)
+            self.assertEqual([call.split()[:2] for call in calls], [["issue", "close"], ["issue", "create"]])
+            self.assertIn("--title Compile work on real-blog grew with a Spinel roll", calls[1])
+            body = (Path(directory) / "work/spinel-roll-verdict/grew.md").read_text()
+            self.assertIn("compiling real-blog takes 5.4% more work on it", body)
+            self.assertIn("Compile work on real-blog: 15.89G to 16.75G units (+5.4%).", body)
+            self.assertIn("Most in what no step counts +0.80G, an_x +0.06G.", body)
+            self.assertIn("<details><summary>2 commits</summary>", body)
+            self.assertIn("https://example.com/run", body)
+            self.assertIn("Compile work on real-blog: 15.89G to 16.75G units (+5.4%).", log)
+        with tempfile.TemporaryDirectory() as directory:
+            # The next roll that grew is one more comment: the range before it is still to be looked into.
+            done, calls, _, _ = self.roll(directory, grown=[3400], grew=grew, ADVANCE="true")
+            self.assertEqual([call.split()[:3] for call in calls], [["issue", "comment", "3400"]])
+        with tempfile.TemporaryDirectory() as directory:
+            # A roll that holds says it in its own issue, and one that did not grow says nothing.
+            done, calls, _, _ = self.roll(directory, grew=grew)
+            self.assertEqual([call.split()[:2] for call in calls], [["issue", "create"]])
+            self.assertIn("--title Spinel roll is blocked", calls[0])
+            done, calls, _, _ = self.roll(directory, grew=None, changed=[], ADVANCE="true")
+            self.assertEqual(calls, [])
 
     def test_an_issue_that_cannot_be_read_is_not_written_over(self):
         items = [{"key": "toolchain:x", "heading": "regressions", "line": ""}]

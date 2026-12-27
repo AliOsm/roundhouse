@@ -3014,6 +3014,7 @@ module RequestDispatch
     headers.each { |k, v| asked_env[env_key(k.to_s)] = v.to_s }
     raw_env.each { |k, v| asked_env[k.to_s] = v }
     asked_env["HTTPS"] = "on" if https?
+    asked_env["rack.methodoverride.original_method"] = wire_method if wire_method != method
     asked = ActionDispatch::Request.for(asked_env, {})
     last_segment = match_path.split("/").last.to_s
     asked.format = ActionDispatch::MimeNegotiation.format_name(
@@ -3211,6 +3212,10 @@ module RequestDispatch
     # Symbol materialized from a runtime String is not a shape the
     # strict targets share.
     path_format = path_params.fetch("format", "")
+    if path_format.empty?
+      qfmt = from_query.fetch("format", "")
+      path_format = qfmt if qfmt.is_a?(String) && !qfmt.empty?
+    end
     controller.request_format = :json if path_format == "json"
     controller.request_format = :turbo_stream if path_format == "turbo_stream"
     controller.request_format = :rss if path_format == "rss"
@@ -3266,6 +3271,7 @@ module RequestDispatch
     env["REQUEST_METHOD"] = method
     env["PATH_INFO"]      = request_path
     env["QUERY_STRING"]   = request_query
+    env["rack.methodoverride.original_method"] = wire_method if wire_method != method
     controller.request = ActionDispatch::Request.for(env, merged)
     controller.request.path_parameters = path_params
     req_ext = if !path_format.empty?
@@ -3296,6 +3302,7 @@ module RequestDispatch
       controller.request_format = :rss if negotiated_format == "rss"
       controller.request_format = :xml if negotiated_format == "xml"
       controller.request_format = :js if negotiated_format == "js"
+      controller.request_format = :all if negotiated_format == "*/*"
     end
     controller.request.session = controller.session
     # What the gem middleware set in the Rack env (`env["warden"]`), the controller's request env too.
@@ -3333,8 +3340,16 @@ module RequestDispatch
       controller.request.request_parameters = from_caller
     end
     # The query string's params alone (`request.query_parameters`), by the
-    # parser the merge above already used.
-    CgiIo.parse_form_into(request_query, controller.request.query_parameters) unless request_query.empty?
+    # parser the merge above already used. Defer malformed query strings so
+    # controller-level middleware / `process_action` hooks observe the
+    # `ActionController::BadRequest` inside `dispatch_controller_action`.
+    unless request_query.empty?
+      begin
+        CgiIo.parse_form_into(request_query, controller.request.query_parameters)
+      rescue ActionController::BadRequest
+        nil
+      end
+    end
     # Raw query for path-option redirects that keep it — same slot every
     # target's dispatcher seeds (`query_string` on the controller).
     controller.query_string = request_query

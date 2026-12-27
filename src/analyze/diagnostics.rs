@@ -1932,6 +1932,7 @@ fn diagnose_head(app: &App) -> Vec<Diagnostic> {
         }
     }
     out.extend(crate::lower::activerecord_import::refusals(app));
+    out.extend(crate::ingest::delayed_job::refusals(app));
     out.extend(app.gem_middleware_refusals.iter().cloned());
     out.extend(app.included_hoist_conflicts.iter().cloned());
     out.extend(app.superclass_refusals.iter().cloned());

@@ -22,14 +22,20 @@ use crate::ident::{ClassId, Symbol, VarId};
 
 /// One module of the app, its openings read together.
 #[derive(Default)]
-struct Module {
+pub(super) struct Module {
     methods: Vec<MethodDef>,
     /// The methods only running the program says are defined.
     unsettled: Vec<Symbol>,
     constants: Vec<(Symbol, Expr)>,
 }
 
-type Modules = HashMap<ClassId, Module>;
+impl Module {
+    pub(super) fn method_names(&self) -> impl Iterator<Item = &Symbol> {
+        self.methods.iter().map(|m| &m.name)
+    }
+}
+
+pub(super) type Modules = HashMap<ClassId, Module>;
 
 pub(crate) fn copy_into_models(app: &mut App, target: &str) -> Vec<Diagnostic> {
     let (modules, order) = modules_of(app);
@@ -49,6 +55,12 @@ pub(crate) fn copy_into_models(app: &mut App, target: &str) -> Vec<Diagnostic> {
             refuse(span, "module type test", format!("whether an object includes `{}` is not kept on this target, which has its methods on the model", id.0));
         });
     });
+    for class in app.library_classes.iter().filter(|c| c.is_module && taken.contains(&c.name)) {
+        for (at, id) in class.includes.iter().enumerate().filter(|(_, id)| !modules.contains_key(id)) {
+            let span = class.include_spans.get(at).copied().unwrap_or_default();
+            refuse(span, "module include", format!("`{}` includes `{}`, which is not a module of the app: a model that includes `{0}` takes none of its methods", class.name.0, id.0));
+        }
+    }
     for model in &mut app.models {
         inline_spliced_to_param(model, &modules, &mut refuse);
     }
@@ -125,7 +137,7 @@ pub(crate) fn drop_included(app: &mut App) {
     }
 }
 
-fn modules_of(app: &App) -> (Modules, ModuleOrder) {
+pub(super) fn modules_of(app: &App) -> (Modules, ModuleOrder) {
     let mut out: Modules = HashMap::default();
     let mut order = ModuleOrder::default();
     if !app.library_classes.iter().any(|c| c.is_module) {
@@ -154,7 +166,7 @@ fn modules_of(app: &App) -> (Modules, ModuleOrder) {
 }
 
 /// The app's module a constant written in `owner` names, as Ruby looks it up: from the innermost namespace out.
-fn named(owner: &ClassId, arg: &Expr, known: impl Fn(&ClassId) -> bool) -> Option<ClassId> {
+pub(super) fn named(owner: &ClassId, arg: &Expr, known: impl Fn(&ClassId) -> bool) -> Option<ClassId> {
     let ExprNode::Const { path } = &*arg.node else { return None };
     let written = path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("::");
     let id = |name: String| Some(ClassId(Symbol::from(name))).filter(|id| known(id));
@@ -214,7 +226,7 @@ fn module_tests(e: &Expr, taken: &HashSet<ClassId>, found: &mut dyn FnMut(crate:
 }
 
 /// The modules `model`'s superclasses already have, which an `include` in the model does not add again.
-fn modules_above(app: &App, model: &Model, modules: &Modules, order: &ModuleOrder) -> HashSet<ClassId> {
+pub(super) fn modules_above(app: &App, model: &Model, modules: &Modules, order: &ModuleOrder) -> HashSet<ClassId> {
     let mut out = HashSet::default();
     let mut walked = vec![model.name.clone()];
     let mut parent = model.parent.clone();
@@ -228,7 +240,7 @@ fn modules_above(app: &App, model: &Model, modules: &Modules, order: &ModuleOrde
 
 /// The app's modules `body`'s includes put behind `owner`. Not one the app has no source of (`Enumerable`), whose
 /// methods no copy can be made from.
-fn lookup_chain(owner: &ClassId, body: &[ModelBodyItem], modules: &Modules, order: &ModuleOrder, above: &HashSet<ClassId>) -> Vec<ClassId> {
+pub(super) fn lookup_chain(owner: &ClassId, body: &[ModelBodyItem], modules: &Modules, order: &ModuleOrder, above: &HashSet<ClassId>) -> Vec<ClassId> {
     let statements: Vec<Vec<ClassId>> = included(owner, body, modules).collect();
     let mut chain = order.chain(&statements, above);
     chain.retain(|id| modules.contains_key(id));
@@ -258,7 +270,7 @@ impl Copy<'_> {
 
     /// The position of the first module at or after `from` that defines `name`.
     fn next(&self, name: &Symbol, from: usize) -> Option<usize> {
-        (from..self.chain.len()).find(|&at| self.modules[&self.chain[at]].methods.iter().any(|m| m.name == *name))
+        (from..self.chain.len()).find(|&at| self.modules.get(&self.chain[at]).is_some_and(|m| m.methods.iter().any(|m| m.name == *name)))
     }
 
     fn own(&self, name: &Symbol) -> Option<usize> {
@@ -289,7 +301,7 @@ impl Copy<'_> {
     fn methods(&mut self) {
         let mut names: BTreeMap<Symbol, usize> = BTreeMap::new();
         for (at, id) in self.chain.iter().enumerate() {
-            for method in &self.modules[id].methods {
+            for method in self.modules.get(id).into_iter().flat_map(|m| &m.methods) {
                 names.entry(method.name.clone()).or_insert(at);
             }
         }
