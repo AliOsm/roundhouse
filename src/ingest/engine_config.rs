@@ -2053,6 +2053,7 @@ fn proven_registry_classes(
 
     let owner_segs: Vec<&str> = owner.split("::").collect();
     let ctx = RegistryScanCtx {
+        owner,
         owner_segs: &owner_segs,
         reader_name,
         ivars: &ivars,
@@ -2067,77 +2068,80 @@ fn proven_registry_classes(
         saw_dynamic_reflection: false,
     };
 
-    let mut scan_expr = |expr: &Expr, in_owner: bool, in_boot: bool, value_used: bool| {
+    let mut scan_expr = |expr: &Expr, scope: &str, in_owner: bool, in_boot: bool, value_used: bool| {
         if !state.sound {
             return;
         }
-        scan_registry_usage(expr, &ctx, in_owner, in_boot, value_used, false, &mut state);
+        scan_registry_usage(expr, &ctx, scope, in_owner, in_boot, value_used, false, &mut state);
     };
 
     for c in &app.library_classes {
-        let in_owner = c.name.0.as_str() == owner || extended_modules.contains(c.name.0.as_str());
+        let scope = c.name.0.as_str();
+        let in_owner = scope == owner || extended_modules.contains(scope);
         for m in &c.methods {
             for p in &m.params {
                 if let Some(def) = &p.default {
-                    scan_expr(def, in_owner, false, true);
+                    scan_expr(def, scope, in_owner, false, true);
                 }
             }
             let ptr = &m.body as *const Expr;
             if reader_bodies.contains(&ptr) || registrar_bodies.contains(&ptr) {
                 continue;
             }
-            scan_expr(&m.body, in_owner, false, true);
+            scan_expr(&m.body, scope, in_owner, false, true);
         }
         for e in &c.unknown_calls {
-            scan_expr(e, in_owner, false, false);
+            scan_expr(e, scope, in_owner, false, false);
         }
         for e in c.ran.variables() {
-            scan_expr(e, in_owner, false, true);
+            scan_expr(e, scope, in_owner, false, true);
         }
         for (_, e) in &c.constants {
-            scan_expr(e, in_owner, false, true);
+            scan_expr(e, scope, in_owner, false, true);
         }
     }
     for model in &app.models {
+        let scope = model.name.0.as_str();
         for item in &model.body {
             match item {
                 crate::dialect::ModelBodyItem::Method { method, .. } => {
                     for p in &method.params {
                         if let Some(def) = &p.default {
-                            scan_expr(def, false, false, true);
+                            scan_expr(def, scope, false, false, true);
                         }
                     }
-                    scan_expr(&method.body, false, false, true);
+                    scan_expr(&method.body, scope, false, false, true);
                 }
-                crate::dialect::ModelBodyItem::Unknown { expr, .. } => scan_expr(expr, false, false, false),
+                crate::dialect::ModelBodyItem::Unknown { expr, .. } => scan_expr(expr, scope, false, false, false),
                 _ => {}
             }
         }
     }
     for ctrl in &app.controllers {
+        let scope = ctrl.name.0.as_str();
         for item in &ctrl.body {
             match item {
                 crate::dialect::ControllerBodyItem::Action { action, .. } => {
                     for (_, def) in &action.opt_params {
-                        scan_expr(def, false, false, true);
+                        scan_expr(def, scope, false, false, true);
                     }
                     for (_, def) in &action.kw_params {
                         if let Some(def) = def {
-                            scan_expr(def, false, false, true);
+                            scan_expr(def, scope, false, false, true);
                         }
                     }
-                    scan_expr(&action.body, false, false, true);
+                    scan_expr(&action.body, scope, false, false, true);
                 }
                 crate::dialect::ControllerBodyItem::ClassMethod { method, .. } => {
                     for p in &method.params {
                         if let Some(def) = &p.default {
-                            scan_expr(def, false, false, true);
+                            scan_expr(def, scope, false, false, true);
                         }
                     }
-                    scan_expr(&method.body, false, false, true);
+                    scan_expr(&method.body, scope, false, false, true);
                 }
-                crate::dialect::ControllerBodyItem::ClassIvarInit { expr, .. } => scan_expr(expr, false, false, true),
-                crate::dialect::ControllerBodyItem::Unknown { expr, .. } => scan_expr(expr, false, false, false),
+                crate::dialect::ControllerBodyItem::ClassIvarInit { expr, .. } => scan_expr(expr, scope, false, false, true),
+                crate::dialect::ControllerBodyItem::Unknown { expr, .. } => scan_expr(expr, scope, false, false, false),
                 _ => {}
             }
         }
@@ -2145,18 +2149,18 @@ fn proven_registry_classes(
     for fp in &app.file_programs {
         for item in &fp.items {
             if let crate::app::ProgramItem::Statement(e) = item {
-                scan_expr(e, false, true, false);
+                scan_expr(e, "", false, true, false);
             }
         }
     }
     for e in &app.boot_program {
-        scan_expr(e, false, true, false);
+        scan_expr(e, "", false, true, false);
     }
     for e in extra_boot {
-        scan_expr(e, false, true, false);
+        scan_expr(e, "", false, true, false);
     }
     if let Some(seeds) = &app.seeds {
-        scan_expr(seeds, false, true, false);
+        scan_expr(seeds, "", false, true, false);
     }
 
     if state.saw_dynamic_reflection && state.owner_escaped {
@@ -2365,13 +2369,17 @@ fn is_param_forwarding_registrar(
         && saw_push
 }
 
-fn const_class_name<'a>(expr: &Expr, known_classes: &crate::det::HashSet<&'a str>) -> Option<String> {
+fn const_class_name<'a>(
+    expr: &Expr,
+    scope: &str,
+    known_classes: &crate::det::HashSet<&'a str>,
+) -> Option<String> {
     let ExprNode::Const { path } = &*expr.node else { return None };
-    let full = path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("::");
-    if known_classes.contains(full.as_str()) { Some(full) } else { None }
+    resolve_const_in_scope(scope, path, known_classes)
 }
 
 struct RegistryScanCtx<'a> {
+    owner: &'a str,
     owner_segs: &'a [&'a str],
     reader_name: &'a str,
     ivars: &'a crate::det::HashSet<String>,
@@ -2397,12 +2405,29 @@ fn const_path_matches_owner(path: &[crate::ident::Symbol], owner_segs: &[&str]) 
 }
 
 fn is_reflective_method(name: &str) -> bool {
-    matches!(name, "send" | "__send__" | "public_send" | "instance_variable_get" | "instance_variable_set")
+    matches!(
+        name,
+        "send"
+            | "__send__"
+            | "public_send"
+            | "instance_variable_get"
+            | "instance_variable_set"
+            | "method"
+            | "public_method"
+    )
+}
+
+fn is_eval_method(name: &str) -> bool {
+    matches!(
+        name,
+        "class_eval" | "module_eval" | "instance_eval" | "class_exec" | "module_exec" | "instance_exec"
+    )
 }
 
 fn scan_registry_usage(
     expr: &Expr,
     ctx: &RegistryScanCtx<'_>,
+    scope: &str,
     in_owner: bool,
     in_boot: bool,
     value_used: bool,
@@ -2425,47 +2450,61 @@ fn scan_registry_usage(
         ExprNode::Seq { exprs } => {
             if let Some((last, init)) = exprs.split_last() {
                 for stmt in init {
-                    scan_registry_usage(stmt, ctx, in_owner, in_boot, false, false, state);
+                    scan_registry_usage(stmt, ctx, scope, in_owner, in_boot, false, false, state);
                 }
-                scan_registry_usage(last, ctx, in_owner, in_boot, value_used, false, state);
+                scan_registry_usage(last, ctx, scope, in_owner, in_boot, value_used, false, state);
             }
             return;
         }
         ExprNode::If { cond, then_branch, else_branch } => {
-            scan_registry_usage(cond, ctx, in_owner, in_boot, true, false, state);
-            scan_registry_usage(then_branch, ctx, in_owner, in_boot, value_used, false, state);
-            scan_registry_usage(else_branch, ctx, in_owner, in_boot, value_used, false, state);
+            scan_registry_usage(cond, ctx, scope, in_owner, in_boot, true, false, state);
+            scan_registry_usage(then_branch, ctx, scope, in_owner, in_boot, value_used, false, state);
+            scan_registry_usage(else_branch, ctx, scope, in_owner, in_boot, value_used, false, state);
             return;
         }
         ExprNode::While { cond, body, .. } => {
-            scan_registry_usage(cond, ctx, in_owner, in_boot, true, false, state);
-            scan_registry_usage(body, ctx, in_owner, in_boot, false, false, state);
+            scan_registry_usage(cond, ctx, scope, in_owner, in_boot, true, false, state);
+            scan_registry_usage(body, ctx, scope, in_owner, in_boot, false, false, state);
             return;
         }
         ExprNode::BeginRescue { body, rescues, else_branch, ensure, .. } => {
             let body_used = if else_branch.is_some() { false } else { value_used };
-            scan_registry_usage(body, ctx, in_owner, in_boot, body_used, false, state);
+            scan_registry_usage(body, ctx, scope, in_owner, in_boot, body_used, false, state);
             for r in rescues {
                 for cls in &r.classes {
-                    scan_registry_usage(cls, ctx, in_owner, in_boot, true, false, state);
+                    scan_registry_usage(cls, ctx, scope, in_owner, in_boot, true, false, state);
                 }
-                scan_registry_usage(&r.body, ctx, in_owner, in_boot, value_used, false, state);
+                scan_registry_usage(&r.body, ctx, scope, in_owner, in_boot, value_used, false, state);
             }
             if let Some(el) = else_branch {
-                scan_registry_usage(el, ctx, in_owner, in_boot, value_used, false, state);
+                scan_registry_usage(el, ctx, scope, in_owner, in_boot, value_used, false, state);
             }
             if let Some(en) = ensure {
-                scan_registry_usage(en, ctx, in_owner, in_boot, false, false, state);
+                scan_registry_usage(en, ctx, scope, in_owner, in_boot, false, false, state);
             }
             return;
         }
         ExprNode::RescueModifier { expr: inner, fallback } => {
-            scan_registry_usage(inner, ctx, in_owner, in_boot, value_used, false, state);
-            scan_registry_usage(fallback, ctx, in_owner, in_boot, value_used, false, state);
+            scan_registry_usage(inner, ctx, scope, in_owner, in_boot, value_used, false, state);
+            scan_registry_usage(fallback, ctx, scope, in_owner, in_boot, value_used, false, state);
             return;
         }
         ExprNode::Const { path } if !as_send_recv && const_path_matches_owner(path, ctx.owner_segs) => {
             state.owner_escaped = true;
+            return;
+        }
+        ExprNode::MethodRef { recv, name } => {
+            if name.as_str() == ctx.reader_name
+                || ctx.delegating_registrars.contains(name.as_str())
+                || is_reflective_method(name.as_str())
+                || is_eval_method(name.as_str())
+            {
+                state.sound = false;
+                return;
+            }
+            if let Some(r) = recv {
+                scan_registry_usage(r, ctx, scope, in_owner, in_boot, true, true, state);
+            }
             return;
         }
         // Allowed: `registered_routes.each(&:...)` when its return value cannot escape
@@ -2475,6 +2514,10 @@ fn scan_registry_usage(
         {
             if value_used && !std::ptr::eq(expr, ctx.current_each) {
                 state.sound = false;
+                return;
+            }
+            if let ExprNode::Send { recv: Some(reader_recv), .. } = &*r.node {
+                scan_registry_usage(reader_recv, ctx, scope, in_owner, in_boot, true, true, state);
             }
             return;
         }
@@ -2487,8 +2530,14 @@ fn scan_registry_usage(
                 state.sound = false;
                 return;
             }
+            if let ExprNode::Send { recv: Some(reader_recv), .. } = &*r.node {
+                scan_registry_usage(reader_recv, ctx, scope, in_owner, in_boot, true, true, state);
+                if !state.sound {
+                    return;
+                }
+            }
             for arg in args {
-                if let Some(cls) = const_class_name(arg, ctx.known_classes) {
+                if let Some(cls) = const_class_name(arg, scope, ctx.known_classes) {
                     state.proven.insert(cls);
                 } else {
                     state.sound = false;
@@ -2507,13 +2556,13 @@ fn scan_registry_usage(
                 return;
             }
             if let Some(r) = recv {
-                scan_registry_usage(r, ctx, in_owner, in_boot, true, true, state);
+                scan_registry_usage(r, ctx, scope, in_owner, in_boot, true, true, state);
                 if !state.sound {
                     return;
                 }
             }
             for arg in args {
-                if let Some(cls) = const_class_name(arg, ctx.known_classes) {
+                if let Some(cls) = const_class_name(arg, scope, ctx.known_classes) {
                     state.proven.insert(cls);
                 } else {
                     state.sound = false;
@@ -2522,7 +2571,7 @@ fn scan_registry_usage(
             }
             return;
         }
-        // Any other call to the reader, registrar, or reflective dispatch.
+        // Any other call to the reader, registrar, reflective dispatch, or *_eval/*_exec.
         ExprNode::Send { recv, method, args, block, .. } => {
             if method.as_str() == ctx.reader_name || ctx.delegating_registrars.contains(method.as_str()) {
                 state.sound = false;
@@ -2539,6 +2588,14 @@ fn scan_registry_usage(
                     state.owner_escaped = true;
                 }
             }
+            let targets_owner = match recv {
+                None => in_owner,
+                Some(r) => match &*r.node {
+                    ExprNode::SelfRef => in_owner,
+                    ExprNode::Const { path } => const_path_matches_owner(path, ctx.owner_segs),
+                    _ => false,
+                },
+            };
             if is_reflective_method(method.as_str()) {
                 let first_lit = args.first().and_then(|arg| match &*arg.node {
                     ExprNode::Lit { value: Literal::Sym { value } } => Some(value.as_str()),
@@ -2552,19 +2609,12 @@ fn scan_registry_usage(
                         || ctx.ivars.contains(s)
                         || ctx.delegating_registrars.contains(s)
                         || is_reflective_method(s)
+                        || is_eval_method(s)
                     {
                         state.sound = false;
                         return;
                     }
                 } else {
-                    let targets_owner = match recv {
-                        None => in_owner,
-                        Some(r) => match &*r.node {
-                            ExprNode::SelfRef => in_owner,
-                            ExprNode::Const { path } => const_path_matches_owner(path, ctx.owner_segs),
-                            _ => false,
-                        },
-                    };
                     if in_boot || targets_owner {
                         state.sound = false;
                         return;
@@ -2572,14 +2622,36 @@ fn scan_registry_usage(
                     state.saw_dynamic_reflection = true;
                 }
             }
+            let eval_call = is_eval_method(method.as_str());
+            if eval_call && !args.is_empty() && matches!(method.as_str(), "class_eval" | "module_eval" | "instance_eval") {
+                if in_boot || targets_owner {
+                    state.sound = false;
+                    return;
+                }
+                state.saw_dynamic_reflection = true;
+            }
             if let Some(r) = recv {
-                scan_registry_usage(r, ctx, in_owner, in_boot, true, true, state);
+                scan_registry_usage(r, ctx, scope, in_owner, in_boot, true, true, state);
             }
             for arg in args {
-                scan_registry_usage(arg, ctx, in_owner, in_boot, true, false, state);
+                scan_registry_usage(arg, ctx, scope, in_owner, in_boot, true, false, state);
             }
             if let Some(b) = block {
-                scan_registry_usage(b, ctx, in_owner, in_boot, true, false, state);
+                if eval_call {
+                    let non_owner_const = recv.as_ref().is_some_and(|r| {
+                        matches!(&*r.node, ExprNode::Const { path } if !const_path_matches_owner(path, ctx.owner_segs))
+                    });
+                    if targets_owner || (in_boot && !non_owner_const) {
+                        scan_registry_usage(b, ctx, ctx.owner, true, in_boot, true, false, state);
+                    } else {
+                        if !non_owner_const && mentions_registry_or_reflection(b, ctx.reader_name, ctx.ivars) {
+                            state.saw_dynamic_reflection = true;
+                        }
+                        scan_registry_usage(b, ctx, scope, in_owner, in_boot, true, false, state);
+                    }
+                } else {
+                    scan_registry_usage(b, ctx, scope, in_owner, in_boot, true, false, state);
+                }
             }
             return;
         }
@@ -2597,7 +2669,7 @@ fn scan_registry_usage(
         _ => {}
     }
     expr.node.for_each_child(&mut |child| {
-        scan_registry_usage(child, ctx, in_owner, in_boot, true, false, state);
+        scan_registry_usage(child, ctx, scope, in_owner, in_boot, true, false, state);
     });
 }
 
@@ -2845,5 +2917,43 @@ end
     fn registry_proof_rejects_non_literal_reflective_target() {
         let (app, call) = base_registry_app("", "name = :register_routes\nDemo::Routes.public_send(name, Demo::Bad)\n");
         assert!(!extends_the_route_dsl(&app, &call, &[]));
+    }
+
+    #[test]
+    fn registry_proof_rejects_bound_method_reader_receiver_side_effects_lexical_shadow_and_class_eval() {
+        let (app_method, call1) = base_registry_app("", "Demo::Routes.method(:register_routes).call(Demo::Bad)\n");
+        assert!(!extends_the_route_dsl(&app_method, &call1, &[]));
+
+        let (app_recv, call2) = base_registry_app(
+            "",
+            "(Demo::Routes.register_routes(Demo::Bad); Demo::Routes).registered_routes << Demo::Good\n",
+        );
+        assert!(!extends_the_route_dsl(&app_recv, &call2, &[]));
+
+        let (app_shadow, call3) = base_registry_app(
+            r#"
+module Bad
+  def self.install!
+    ActionDispatch::Routing::Mapper.include(Demo::Helper)
+  end
+end
+module Demo
+  class Caller
+    def self.reg
+      Demo::Routes.register_routes(Bad)
+      nil
+    end
+  end
+end
+"#,
+            "",
+        );
+        assert!(!extends_the_route_dsl(&app_shadow, &call3, &[]));
+
+        let (app_eval, call4) = base_registry_app(
+            "class HelperEval\n  def self.run\n    Demo::Routes.class_eval { @registered_routes = [Demo::Bad] }\n  end\nend\n",
+            "",
+        );
+        assert!(!extends_the_route_dsl(&app_eval, &call4, &[]));
     }
 }
