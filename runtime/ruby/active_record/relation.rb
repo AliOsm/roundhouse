@@ -2148,8 +2148,9 @@ module ActiveRecord
       i = @wheres.length - 1
       while i >= 0
         names = @where_cols[i]
-        # An empty list's clause is `1=0`, which names no column itself.
-        if names.length == 1 && replaced.include?(names[0]) && (@where_null[i] || on_own_column?(@wheres[i], names[0]))
+        # An empty list's clause is `1=0`, which does not say whose column it is: with a join it may be the other table's, and stays.
+        own = @where_null[i] ? @joins.empty? : on_own_column?(@wheres[i], names[0])
+        if own && names.length == 1 && replaced.include?(names[0])
           @wheres.delete_at(i)
           @where_cols.delete_at(i)
           @where_null.delete_at(i)
@@ -2157,7 +2158,11 @@ module ActiveRecord
         i -= 1
       end
       # An empty list's condition answered no row by itself; the one in its place may.
-      @null = false if @null && !@none && @where_null.none?
+      if @null && !@none && @where_null.none?
+        @null = false
+        # Not the empty rows kept while no row could answer.
+        unload_records
+      end
       nil
     end
 

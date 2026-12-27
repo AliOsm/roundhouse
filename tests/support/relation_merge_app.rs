@@ -53,6 +53,9 @@ const PROBE: &str = r##"class Probe
     out << ["negated", titles(Post.where.not(title: "a").merge(Post.where(title: "a"))), titles(Post.where(title: "a").merge(Post.where.not(title: "a")))].inspect
     out << ["SQL stays", titles(Post.where("title = 'a'").merge(Post.where(title: "b"))), titles(Post.where(title: "a").merge(Post.where("title = 'b'")))].inspect
     out << ["nil and none", titles(Post.where(author_id: nil).merge(Post.where(author_id: ann.id))), Post.where(id: []).merge(Post.where(id: a.id)).count, Post.none.merge(Post.where(id: a.id)).count, Post.where(id: a.id).merge(Post.where(id: [])).count, Post.where(id: a.id).merge(Post.none).count].inspect
+    out << ["an empty list", titles(Post.where(id: []).merge(Post.where(id: a.id)).to_a), Post.where(id: []).merge(Post.where(title: "a")).to_a, Post.none.merge(Post.where(id: a.id)).to_a].inspect
+    out << ["another's empty list", Post.joins(:author).where(authors: { id: [] }).merge(Post.where(id: a.id)).count, Post.joins(:author).where(authors: { id: [] }).merge(Post.where(id: a.id)).to_a].inspect
+    out << ["a Set beside other text", Post.where("title <> 'é' AND title IN (?)", Set.new(%w[a b])).count].inspect
     out << ["another table", titles(Post.joins(:author).where(title: "a").merge(Author.where(name: "ann"))), titles(Post.joins(:author).where(id: b.id).merge(Author.where(id: bob.id))), titles(Post.joins(:author).where(authors: { id: ann.id }).merge(Post.where(id: a.id)))].inspect
     out << ["association", titles(ann.posts.merge(Post.where(title: "c"))), titles(ann.posts.merge(Post.by_title)), titles(ann.posts.where(title: "a").merge(Post.titled("c")))].inspect
     out << ["enum", titles(Post.draft.merge(Post.live)), titles(Post.live.merge(Post.where(status: "draft")))].inspect
@@ -75,6 +78,9 @@ pub const ANSWERS: &str = r##"["the later wins", ["b"], ["c"]]
 ["negated", ["a"], ["b", "c"]]
 ["SQL stays", [], []]
 ["nil and none", ["a", "c"], 1, 0, 0, 0]
+["an empty list", ["a"], [], []]
+["another's empty list", 0, []]
+["a Set beside other text", 2]
 ["another table", ["a"], ["b"], ["a"]]
 ["association", ["c"], ["a", "c"], ["c"]]
 ["enum", ["b"], ["a", "c"]]

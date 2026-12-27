@@ -155,7 +155,7 @@ module ActiveRecord
         idx = 1
         while idx < statement.length
           v = statement[idx]
-          if v.is_a?(Array) || v.is_a?(ActiveRecord::Base) || v.is_a?(ActiveRecord::Relation)
+          if v.is_a?(Array) || v.is_a?(Set) || v.is_a?(ActiveRecord::Base) || v.is_a?(ActiveRecord::Relation)
             has_special = true
             break
           end
