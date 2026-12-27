@@ -966,6 +966,48 @@ module ActionView
       alias_method :_rh_shared_link_to, :link_to
     end
 
+    def self._resolve_polymorphic_route(parts)
+      return nil unless defined?(RouteHelpers) && parts.is_a?(Array) && !parts.empty?
+      names = []
+      args = []
+      last_idx = parts.length - 1
+      parts.each_with_index do |part, idx|
+        if part.is_a?(Symbol) || part.is_a?(String)
+          s = part.to_s.sub(/\A\/+/, "")
+          return nil if s.empty?
+          names << s
+        elsif part.is_a?(Class) && part.respond_to?(:model_name)
+          rk = part.model_name.route_key.to_s
+          return nil if rk.empty?
+          names << rk
+        elsif part.respond_to?(:model_name)
+          persisted = part.respond_to?(:persisted?) ? !!part.persisted? : true
+          if idx == last_idx && !persisted
+            rk = part.model_name.route_key.to_s
+            return nil if rk.empty?
+            names << rk
+          else
+            sk = part.model_name.singular_route_key.to_s
+            return nil if sk.empty?
+            names << sk
+            param = part.respond_to?(:to_param) ? part.to_param : (part.respond_to?(:id) ? part.id : nil)
+            return nil if param.nil? || param.to_s.empty?
+            args << param
+          end
+        else
+          return nil
+        end
+      end
+      helper = :"#{names.join('_')}_path"
+      return nil unless RouteHelpers.respond_to?(helper)
+      begin
+        res = RouteHelpers.public_send(helper, *args).to_s
+        res.empty? ? nil : res
+      rescue ArgumentError
+        nil
+      end
+    end
+
     def self.url_for(target)
       return "" if target.nil?
       return target if target.is_a?(String)
@@ -979,6 +1021,8 @@ module ActionView
         parts = target.compact
         if parts.length == 1
           return url_for(parts[0])
+        elsif (resolved = _resolve_polymorphic_route(parts))
+          return resolved
         end
       end
       target.to_s
@@ -1270,9 +1314,8 @@ module ActionView
       end
       raises = if options.key?(:raise)
         !!options[:raise]
-      elsif defined?(::I18n) && ::I18n.respond_to?(:missing_raises)
-        env = defined?(::Rails) && ::Rails.respond_to?(:env) ? ::Rails.env.to_s : ""
-        ::I18n.missing_raises(false, env)
+      elsif defined?(::I18n) && ::I18n.respond_to?(:app_missing_raises?)
+        !!::I18n.app_missing_raises?
       else
         false
       end
@@ -1293,6 +1336,13 @@ module ActionView
       return "" if model.nil?
       parts = model.is_a?(Array) ? model.compact : [model]
       return "" if parts.empty?
+      fmt = format.to_s
+      if defined?(RouteHelpers)
+        resolved = _resolve_polymorphic_route(parts)
+        if resolved && !resolved.empty?
+          return fmt.empty? ? resolved : "#{resolved}.#{escape_segment(fmt)}"
+        end
+      end
       segs = []
       parts.each do |part|
         if part.is_a?(Symbol) || part.is_a?(String)
@@ -1311,7 +1361,6 @@ module ActionView
       end
       return "" if segs.empty?
       path = "/#{segs.join('/')}"
-      fmt = format.to_s
       path = "#{path}.#{escape_segment(fmt)}" unless fmt.empty?
       path
     end
@@ -1319,7 +1368,7 @@ module ActionView
     # Runtime `<form ...>` opener + method override + CSRF hidden input for
     # dynamic `form_with(**opts) do ... end` calls whose options Hash is only
     # known at runtime.
-    def self.form_with_open_tag(opts)
+    def self.form_with_open_tag(opts, default_multipart = false)
       opts = opts.is_a?(Hash) ? opts : {}
       model = opts.key?(:model) ? opts[:model] : opts["model"]
       leaf = _form_model_leaf(model)
@@ -1366,7 +1415,14 @@ module ActionView
           html_opts[k.to_sym] = v
         end
       end
-      if opts[:multipart] || opts["multipart"] || (nested_html.is_a?(Hash) && (nested_html[:multipart] || nested_html["multipart"]))
+      explicit_mp = if nested_html.is_a?(Hash) && (nested_html.key?(:multipart) || nested_html.key?("multipart"))
+        nested_html.key?(:multipart) ? nested_html[:multipart] : nested_html["multipart"]
+      elsif opts.key?(:multipart) || opts.key?("multipart")
+        opts.key?(:multipart) ? opts[:multipart] : opts["multipart"]
+      else
+        default_multipart
+      end
+      if explicit_mp
         html_opts[:enctype] ||= "multipart/form-data"
       end
       html_opts[:action] = action
@@ -1518,6 +1574,213 @@ module ActionController
     def self.helpers
       return ActionView::ViewHelpers if equal?(ActionController::Base)
       ActionController::Base.rh_app_helpers_proxy
+    end
+  end
+end
+
+module ActionView
+  module ViewHelpers
+    class AtomAuthorBuilder
+      def initialize(buf, indent)
+        @buf = buf
+        @indent = indent
+      end
+
+      def name(text)
+        @buf << "#{@indent}<name>#{ActionView::ViewHelpers.builder_text(text.to_s)}</name>\n"
+      end
+
+      def email(text)
+        @buf << "#{@indent}<email>#{ActionView::ViewHelpers.builder_text(text.to_s)}</email>\n"
+      end
+
+      def uri(text)
+        @buf << "#{@indent}<uri>#{ActionView::ViewHelpers.builder_text(text.to_s)}</uri>\n"
+      end
+
+      def method_missing(tag_name, text = nil, **attrs)
+        attr_str = AtomFeedBuilder.format_attrs(attrs)
+        if text.nil?
+          @buf << "#{@indent}<#{tag_name}#{attr_str}/>\n"
+        else
+          @buf << "#{@indent}<#{tag_name}#{attr_str}>#{ActionView::ViewHelpers.builder_text(text.to_s)}</#{tag_name}>\n"
+        end
+      end
+
+      def respond_to_missing?(_name, _include_private = false)
+        true
+      end
+    end
+
+    class AtomEntryBuilder
+      def initialize(buf)
+        @buf = buf
+      end
+
+      def title(text, **attrs)
+        @buf << "    <title#{AtomFeedBuilder.format_attrs(attrs)}>#{ActionView::ViewHelpers.builder_text(text.to_s)}</title>\n"
+      end
+
+      def content(text, **attrs)
+        @buf << "    <content#{AtomFeedBuilder.format_attrs(attrs)}>#{ActionView::ViewHelpers.builder_text(text.to_s)}</content>\n"
+      end
+
+      def summary(text, **attrs)
+        @buf << "    <summary#{AtomFeedBuilder.format_attrs(attrs)}>#{ActionView::ViewHelpers.builder_text(text.to_s)}</summary>\n"
+      end
+
+      def author
+        @buf << "    <author>\n"
+        yield AtomAuthorBuilder.new(@buf, "      ") if block_given?
+        @buf << "    </author>\n"
+      end
+
+      def link(**attrs)
+        @buf << "    <link#{AtomFeedBuilder.format_attrs(attrs)}/>\n"
+      end
+
+      def category(**attrs)
+        @buf << "    <category#{AtomFeedBuilder.format_attrs(attrs)}/>\n"
+      end
+
+      def method_missing(tag_name, text = nil, **attrs, &block)
+        attr_str = AtomFeedBuilder.format_attrs(attrs)
+        if block
+          @buf << "    <#{tag_name}#{attr_str}>\n"
+          yield AtomAuthorBuilder.new(@buf, "      ")
+          @buf << "    </#{tag_name}>\n"
+        elsif text.nil?
+          @buf << "    <#{tag_name}#{attr_str}/>\n"
+        else
+          @buf << "    <#{tag_name}#{attr_str}>#{ActionView::ViewHelpers.builder_text(text.to_s)}</#{tag_name}>\n"
+        end
+      end
+
+      def respond_to_missing?(_name, _include_private = false)
+        true
+      end
+    end
+
+    class AtomFeedBuilder
+      def self.format_attrs(attrs)
+        return "" if attrs.nil? || attrs.empty?
+        out = +""
+        attrs.each do |k, v|
+          next if v.nil?
+          out << " #{k}=\"#{ActionView::ViewHelpers.builder_attr(v.to_s)}\""
+        end
+        out
+      end
+
+      def self.format_time(value)
+        return value.xmlschema if value.respond_to?(:xmlschema)
+        return value.iso8601 if value.respond_to?(:iso8601)
+        value.to_s
+      end
+
+      UNSET_URL = Object.new.freeze
+
+      def initialize(buf, host: "roundhouse", schema_date: "2026")
+        @buf = buf
+        @host = host
+        @schema_date = schema_date
+      end
+
+      def title(text, **attrs)
+        @buf << "  <title#{self.class.format_attrs(attrs)}>#{ActionView::ViewHelpers.builder_text(text.to_s)}</title>\n"
+      end
+
+      def subtitle(text, **attrs)
+        @buf << "  <subtitle#{self.class.format_attrs(attrs)}>#{ActionView::ViewHelpers.builder_text(text.to_s)}</subtitle>\n"
+      end
+
+      def updated(time = nil)
+        t = time.nil? ? Time.now.utc : time
+        @buf << "  <updated>#{ActionView::ViewHelpers.builder_text(self.class.format_time(t))}</updated>\n"
+      end
+
+      def author
+        @buf << "  <author>\n"
+        yield AtomAuthorBuilder.new(@buf, "    ") if block_given?
+        @buf << "  </author>\n"
+      end
+
+      def link(**attrs)
+        @buf << "  <link#{self.class.format_attrs(attrs)}/>\n"
+      end
+
+      def entry(record, id: nil, url: UNSET_URL, published: nil, updated: nil, **attrs)
+        entry_id = id || (record.respond_to?(:id) ? "tag:#{@host},#{@schema_date}:#{record.class}/#{record.id}" : "tag:#{@host},#{@schema_date}:entry")
+        pub_time = published.nil? && record.respond_to?(:created_at) ? record.created_at : published
+        upd_time = updated.nil? && record.respond_to?(:updated_at) ? record.updated_at : updated
+        resolved_url = if url.equal?(UNSET_URL)
+          u = ActionView::ViewHelpers.url_for(record).to_s
+          u.empty? ? nil : u
+        elsif url == false
+          nil
+        else
+          url
+        end
+        @buf << "  <entry#{self.class.format_attrs(attrs)}>\n"
+        @buf << "    <id>#{ActionView::ViewHelpers.builder_text(entry_id.to_s)}</id>\n"
+        @buf << "    <published>#{ActionView::ViewHelpers.builder_text(self.class.format_time(pub_time))}</published>\n" unless pub_time.nil?
+        @buf << "    <updated>#{ActionView::ViewHelpers.builder_text(self.class.format_time(upd_time))}</updated>\n" unless upd_time.nil?
+        @buf << "    <link rel=\"alternate\" type=\"text/html\" href=\"#{ActionView::ViewHelpers.builder_attr(resolved_url.to_s)}\"/>\n" unless resolved_url.nil?
+        yield AtomEntryBuilder.new(@buf) if block_given?
+        @buf << "  </entry>\n"
+      end
+
+      def method_missing(tag_name, text = nil, **attrs, &block)
+        attr_str = self.class.format_attrs(attrs)
+        if block
+          @buf << "  <#{tag_name}#{attr_str}>\n"
+          yield AtomAuthorBuilder.new(@buf, "    ")
+          @buf << "  </#{tag_name}>\n"
+        elsif text.nil?
+          @buf << "  <#{tag_name}#{attr_str}/>\n"
+        else
+          @buf << "  <#{tag_name}#{attr_str}>#{ActionView::ViewHelpers.builder_text(text.to_s)}</#{tag_name}>\n"
+        end
+      end
+
+      def respond_to_missing?(_name, _include_private = false)
+        true
+      end
+    end
+
+    def self.atom_feed(options = {}, **kwargs)
+      opts = options.is_a?(Hash) ? options.merge(kwargs) : kwargs
+      language = opts.key?(:language) ? opts[:language] : "en-US"
+      buf = +"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+      lang_attr = language ? " xml:lang=\"#{builder_attr(language.to_s)}\"" : ""
+      buf << "<feed#{lang_attr} xmlns=\"http://www.w3.org/2005/Atom\">\n"
+      req_host = nil
+      req_path = nil
+      if defined?(ActionController::Base) && ActionController::Base.respond_to?(:current_request) && (req = ActionController::Base.current_request)
+        req_host = req.respond_to?(:host) ? req.host.to_s : nil
+        req_path = req.respond_to?(:path) ? req.path.to_s : nil
+      end
+      raw_schema_date = opts[:schema_date]
+      schema_date = if raw_schema_date.nil?
+        "2005"
+      elsif raw_schema_date.respond_to?(:strftime)
+        raw_schema_date.strftime("%Y-%m-%d")
+      else
+        raw_schema_date.to_s
+      end
+      tag_host = (!req_host.nil? && !req_host.empty?) ? req_host : "roundhouse"
+      tag_path = (!req_path.nil? && !req_path.empty?) ? req_path : "/feed"
+      feed_id = opts[:id] || "tag:#{tag_host},#{schema_date}:#{tag_path}"
+      buf << "  <id>#{builder_text(feed_id.to_s)}</id>\n"
+      if opts[:root_url]
+        buf << "  <link rel=\"alternate\" type=\"text/html\" href=\"#{builder_attr(opts[:root_url].to_s)}\"/>\n"
+      end
+      if opts[:url]
+        buf << "  <link rel=\"self\" type=\"application/atom+xml\" href=\"#{builder_attr(opts[:url].to_s)}\"/>\n"
+      end
+      yield AtomFeedBuilder.new(buf, host: tag_host, schema_date: schema_date) if block_given?
+      buf << "</feed>\n"
+      buf.html_safe
     end
   end
 end

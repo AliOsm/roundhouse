@@ -1405,7 +1405,7 @@ module ActiveRecord
     def connection
       if @connection
         @connection
-      elsif (active = Fiber[:rh_active_db_pool]) && active.respond_to?(:connection)
+      elsif (active = Thread.current[:rh_active_db_pool]) && active.respond_to?(:connection)
         active.connection
       else
         ActiveRecord::Base.connection
@@ -2564,7 +2564,7 @@ module ActiveRecord
             "0"
           elsif (raw.start_with?("\"") && raw.end_with?("\"")) || (raw.start_with?("'") && raw.end_with?("'"))
             "'#{_cruby_unquote(raw).gsub("'", "''")}'"
-          elsif raw.match?(/\A-?\d+(?:\.\d+)?\z/)
+          elsif raw.match?(/\A[+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?\z/)
             raw
           elsif (raw.start_with?("{") && raw.end_with?("}")) || (raw.start_with?("[") && raw.end_with?("]"))
             parsed = _cruby_parse_structured_literal(raw)
@@ -2766,10 +2766,11 @@ module ActiveRecord
             else
               raise "unsupported schema statement: #{header}"
             end
-          elsif opts.key?(:primary_key)
-            pk_cols = _cruby_parse_string_array(opts[:primary_key])
-          else
+          elsif !opts.key?(:primary_key)
             cols << "id integer PRIMARY KEY"
+          end
+          if opts.key?(:primary_key)
+            pk_cols = _cruby_parse_string_array(opts[:primary_key])
           end
 
           index += 1
@@ -3100,6 +3101,10 @@ module ActiveRecord
         @__rh_pool
       end
 
+      def raw_connection
+        ActiveRecord::RawConnection.new(@__rh_pool)
+      end
+
       def create_table(table, **opts, &block)
         Db.register_secondary_table(table.to_s, @__rh_pool) if defined?(Db) && Db.respond_to?(:register_secondary_table)
         @__rh_pool.with_active_db { super(table, **opts, &block) }
@@ -3172,11 +3177,11 @@ module ActiveRecord
       end
 
       def with_active_db
-        prev = Fiber[:rh_active_db_pool]
-        Fiber[:rh_active_db_pool] = self
+        prev = Thread.current[:rh_active_db_pool]
+        Thread.current[:rh_active_db_pool] = self
         yield
       ensure
-        Fiber[:rh_active_db_pool] = prev
+        Thread.current[:rh_active_db_pool] = prev
       end
 
       def thread_handle
@@ -3235,18 +3240,28 @@ module ActiveRecord
       def transaction_open?
         dbh = @mutex.synchronize { @handles_by_thread[Thread.current] }
         return false unless dbh && !dbh.closed?
-        return false unless txn_depth > 0 || @write_mutex.synchronize { @write_owner.equal?(Fiber.current) }
         dbh.transaction_active?
       end
 
       def with_write_permit
         fiber = Fiber.current
         already = false
+        timeout_ms = @timeout.nil? ? 5000 : @timeout.to_i
+        deadline = timeout_ms > 0 ? (Process.clock_gettime(Process::CLOCK_MONOTONIC) + timeout_ms / 1000.0) : nil
         @write_mutex.synchronize do
           if @write_owner.equal?(fiber)
             already = true
           else
-            @write_cv.wait(@write_mutex) until @write_owner.nil? || !@write_owner.alive?
+            until @write_owner.nil? || !@write_owner.alive?
+              if deadline.nil?
+                Db.raise_statement_error("database is locked", true)
+              end
+              rem = deadline - Process.clock_gettime(Process::CLOCK_MONOTONIC)
+              if rem <= 0
+                Db.raise_statement_error("database is locked", true)
+              end
+              @write_cv.wait(@write_mutex, rem)
+            end
             @write_owner = fiber
           end
         end
@@ -3265,6 +3280,7 @@ module ActiveRecord
       end
 
       def exec(sql)
+        Db.check_writable!(sql) if defined?(Db) && Db.respond_to?(:check_writable!)
         t0 = Db.sql_instrumenting? ? Process.clock_gettime(Process::CLOCK_MONOTONIC) : nil
         dbh = thread_handle
         rowid = nil
@@ -3322,6 +3338,7 @@ module ActiveRecord
       end
 
       def prepare(sql)
+        Db.check_writable!(sql) if defined?(Db) && Db.respond_to?(:check_writable!)
         t0 = Db.sql_instrumenting? ? Process.clock_gettime(Process::CLOCK_MONOTONIC, :nanosecond) : nil
         dbh = thread_handle
         open = (dbh.instance_variable_get(:@rh_open) || Db.open_statements(dbh))
@@ -3344,7 +3361,17 @@ module ActiveRecord
       def transaction(requires_new: nil, joinable: true)
         with_active_db do
           depth = txn_depth
-          if depth == 0
+          wants_new = requires_new ? true : false
+          if depth == 0 && transaction_open? && !wants_new
+            # A transaction opened below ActiveRecord (e.g. raw_connection.transaction
+            # or a manual BEGIN) already owns the handle; run unwrapped unless
+            # `requires_new: true` asked for a savepoint.
+            begin
+              yield
+            rescue ActiveRecord::Rollback
+              nil
+            end
+          elsif depth == 0 && !transaction_open?
             commit_callbacks = false
             result = nil
             begin
@@ -3387,11 +3414,7 @@ module ActiveRecord
                   raise
                 ensure
                   unless rolled_back
-                    begin
-                      exec("COMMIT")
-                      self.txn_depth = 0
-                      commit_callbacks = true
-                    rescue Exception
+                    if Db.thread_aborting?
                       begin
                         exec("ROLLBACK")
                       rescue StandardError
@@ -3400,7 +3423,22 @@ module ActiveRecord
                       self.txn_depth = 0
                       ActiveRecord::Base._drop_after_commits_from(0)
                       ActiveRecord::Base._rollback_enlisted(0)
-                      raise
+                    else
+                      begin
+                        exec("COMMIT")
+                        self.txn_depth = 0
+                        commit_callbacks = true
+                      rescue Exception
+                        begin
+                          exec("ROLLBACK")
+                        rescue StandardError
+                          nil
+                        end
+                        self.txn_depth = 0
+                        ActiveRecord::Base._drop_after_commits_from(0)
+                        ActiveRecord::Base._rollback_enlisted(0)
+                        raise
+                      end
                     end
                   end
                 end
@@ -3414,7 +3452,6 @@ module ActiveRecord
             result
           else
             parent_joinable = ActiveRecord::Base._txn_parent_joinable?(depth)
-            wants_new = requires_new ? true : false
             open_savepoint = wants_new || !parent_joinable
             sp = open_savepoint ? "rh_sec_sp_#{depth}_#{SecureRandom.hex(3)}" : nil
             run_callbacks = open_savepoint && !parent_joinable
@@ -3466,11 +3503,40 @@ module ActiveRecord
               raise
             ensure
               unless rolled_back
-                exec("RELEASE SAVEPOINT #{sp}") if sp
-                self.txn_depth = depth
-                if run_callbacks
-                  ActiveRecord::Base._commit_enlisted_from(mark)
-                  ActiveRecord::Base._run_after_commits_from(after_mark)
+                if Db.thread_aborting?
+                  self.txn_depth = depth
+                  if sp
+                    begin
+                      exec("ROLLBACK TO SAVEPOINT #{sp}")
+                      exec("RELEASE SAVEPOINT #{sp}")
+                    rescue StandardError
+                      nil
+                    end
+                    ActiveRecord::Base._drop_after_commits_from(after_mark)
+                    ActiveRecord::Base._rollback_enlisted(mark)
+                  end
+                else
+                  begin
+                    exec("RELEASE SAVEPOINT #{sp}") if sp
+                  rescue Exception
+                    self.txn_depth = depth
+                    if sp
+                      begin
+                        exec("ROLLBACK TO SAVEPOINT #{sp}")
+                        exec("RELEASE SAVEPOINT #{sp}")
+                      rescue StandardError
+                        nil
+                      end
+                      ActiveRecord::Base._drop_after_commits_from(after_mark)
+                      ActiveRecord::Base._rollback_enlisted(mark)
+                    end
+                    raise
+                  end
+                  self.txn_depth = depth
+                  if run_callbacks
+                    ActiveRecord::Base._commit_enlisted_from(mark)
+                    ActiveRecord::Base._run_after_commits_from(after_mark)
+                  end
                 end
               end
             end
@@ -3513,14 +3579,22 @@ module ActiveRecord
       nil
     end
 
-    def connection_pool
+    def _rh_active_secondary_pool
       pool = _rh_secondary_pool_for_class
+      return pool if pool
+      explicit = Thread.current[:rh_active_db_pool]
+      return explicit if explicit.is_a?(ActiveRecord::ConnectionAdapters::SecondaryDbPool) && explicit.owner_class.nil? && !explicit.closed?
+      nil
+    end
+
+    def connection_pool
+      pool = _rh_active_secondary_pool
       return pool if pool
       super
     end
 
     def connection
-      pool = _rh_secondary_pool_for_class
+      pool = _rh_active_secondary_pool
       return pool.connection if pool
       super
     end
@@ -3529,13 +3603,67 @@ module ActiveRecord
       connection
     end
 
+    def _rh_primary_raw_requires_new
+      depths = (Fiber[:rh_raw_txn_depths] ||= {})
+      raw_depth = depths[:ar_primary].to_i
+      savepoint = "rh_raw_ar_sp_#{raw_depth}"
+      Db.exec("SAVEPOINT #{savepoint}")
+      depths[:ar_primary] = raw_depth + 1
+      settled = false
+      begin
+        result = yield
+        Db.exec("RELEASE SAVEPOINT #{savepoint}")
+        settled = true
+        result
+      rescue ActiveRecord::Rollback
+        ActiveRecord::RawConnection._rollback_savepoint(savepoint)
+        settled = true
+        nil
+      rescue Exception
+        ActiveRecord::RawConnection._rollback_savepoint(savepoint)
+        settled = true
+        raise
+      ensure
+        if raw_depth == 0
+          depths.delete(:ar_primary)
+        else
+          depths[:ar_primary] = raw_depth
+        end
+        unless settled
+          if Db.thread_aborting?
+            ActiveRecord::RawConnection._rollback_savepoint(savepoint)
+          else
+            Db.exec("RELEASE SAVEPOINT #{savepoint}")
+          end
+        end
+      end
+    end
+
+    def _rh_primary_raw_requires_new?(requires_new)
+      requires_new &&
+        defined?(Db) &&
+        Db.respond_to?(:_txn_depth) &&
+        Db._txn_depth == 0 &&
+        Db.transaction_open? &&
+        !(self == ActiveRecord::Base && Db.respond_to?(:connection_slot) && Db.connection_slot(true) != Db.connection_slot(false))
+    end
+
     def transaction(isolation: nil, requires_new: nil, joinable: true, &block)
-      pool = _rh_secondary_pool_for_class
+      pool = _rh_active_secondary_pool
       if pool
         return pool.transaction(requires_new: requires_new, joinable: joinable, &block)
       end
       if defined?(Db) && Db.respond_to?(:has_secondary_pools?) && Db.has_secondary_pools?
-        return Db.with_primary_db { super }
+        return Db.with_primary_db do
+          if _rh_primary_raw_requires_new?(requires_new)
+            _rh_primary_raw_requires_new(&block)
+          else
+            super(isolation: isolation, requires_new: requires_new, joinable: joinable, &block)
+          end
+        end
+      end
+      if _rh_primary_raw_requires_new?(requires_new)
+        return _rh_primary_raw_requires_new(&block)
       end
       super
     end
@@ -3546,7 +3674,12 @@ module ActiveRecord
       if pool
         pool.with_active_db { yield }
       else
-        Db.with_primary_db { yield }
+        explicit = Thread.current[:rh_active_db_pool]
+        if explicit.is_a?(ActiveRecord::ConnectionAdapters::SecondaryDbPool) && explicit.owner_class.nil? && !explicit.closed?
+          yield
+        else
+          Db.with_primary_db { yield }
+        end
       end
     end
 
@@ -3560,13 +3693,7 @@ module ActiveRecord
     ].each do |meth|
       next unless ActiveRecord::Base.singleton_class.method_defined?(meth)
       define_method(meth) do |*args, &block|
-        return super(*args, &block) unless defined?(Db) && Db.respond_to?(:has_secondary_pools?) && Db.has_secondary_pools?
-        pool = _rh_secondary_pool_for_class
-        if pool
-          pool.with_active_db { super(*args, &block) }
-        else
-          Db.with_primary_db { super(*args, &block) }
-        end
+        _rh_with_model_db { super(*args, &block) }
       end
       ruby2_keywords(meth)
     end
@@ -3582,9 +3709,7 @@ module ActiveRecord
         mod = Module.new
         class_adapters.each do |m|
           mod.define_method(m) do |*args, &block|
-            return super(*args, &block) unless defined?(Db) && Db.respond_to?(:has_secondary_pools?) && Db.has_secondary_pools?
-            pool = _rh_secondary_pool_for_class
-            pool ? pool.with_active_db { super(*args, &block) } : Db.with_primary_db { super(*args, &block) }
+            _rh_with_model_db { super(*args, &block) }
           end
           mod.send(:ruby2_keywords, m)
         end
@@ -3597,9 +3722,7 @@ module ActiveRecord
         imod = Module.new
         inst_adapters.each do |m|
           imod.define_method(m) do |*args, &block|
-            return super(*args, &block) unless defined?(Db) && Db.respond_to?(:has_secondary_pools?) && Db.has_secondary_pools?
-            pool = self.class._rh_secondary_pool_for_class
-            pool ? pool.with_active_db { super(*args, &block) } : Db.with_primary_db { super(*args, &block) }
+            self.class._rh_with_model_db { super(*args, &block) }
           end
           imod.send(:ruby2_keywords, m)
         end
@@ -3686,7 +3809,12 @@ module ActiveRecord
         if pool
           pool.with_active_db { super(*args, &block) }
         else
-          Db.with_primary_db { super(*args, &block) }
+          explicit = Thread.current[:rh_active_db_pool]
+          if explicit.is_a?(ActiveRecord::ConnectionAdapters::SecondaryDbPool) && explicit.owner_class.nil? && !explicit.closed?
+            super(*args, &block)
+          else
+            Db.with_primary_db { super(*args, &block) }
+          end
         end
       end
       ruby2_keywords(meth)
@@ -3709,7 +3837,12 @@ module ActiveRecord
         if pool
           pool.with_active_db { super(*args, &block) }
         else
-          Db.with_primary_db { super(*args, &block) }
+          explicit = Thread.current[:rh_active_db_pool]
+          if explicit.is_a?(ActiveRecord::ConnectionAdapters::SecondaryDbPool) && explicit.owner_class.nil? && !explicit.closed?
+            super(*args, &block)
+          else
+            Db.with_primary_db { super(*args, &block) }
+          end
         end
       end
       ruby2_keywords(meth)

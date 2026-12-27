@@ -48,6 +48,10 @@ require "timeout"
 
 module Db
   @pool    = nil
+  @slots = nil
+  @default_shard = :default
+  @route_pools = {}
+  @routed = false
   # WHAT PROCESS THIS POOL BELONGS TO, and what it would take to build
   # another one. Both exist for `fork`: see `adopt_after_fork`.
   @owner_pid = nil
@@ -210,12 +214,12 @@ module Db
 
   def self.with_primary_db
     return yield if @secondary_pools.empty?
-    prev = Fiber[:rh_active_db_pool]
-    Fiber[:rh_active_db_pool] = :primary
+    prev = Thread.current[:rh_active_db_pool]
+    Thread.current[:rh_active_db_pool] = :primary
     begin
       yield
     ensure
-      Fiber[:rh_active_db_pool] = prev
+      Thread.current[:rh_active_db_pool] = prev
     end
   end
 
@@ -279,7 +283,7 @@ module Db
 
   def self._active_secondary_pool(sql = nil)
     return nil if @secondary_pools.empty?
-    explicit = Fiber[:rh_active_db_pool]
+    explicit = Thread.current[:rh_active_db_pool]
     return nil if explicit == :primary
     return explicit if explicit && (!explicit.respond_to?(:closed?) || !explicit.closed?)
     if sql.is_a?(String) && !@secondary_table_map.empty?
@@ -344,6 +348,177 @@ module Db
     @checkpoint_warn_at = nil
     @pool      = open_pool
     @owner_pid = Process.pid
+    reset_and_clear_routed_pools!
+    n = @pool_size
+    # >>> generated: database-routes
+  end
+
+  # Register a routed shard/role SQLite pool (emitted from `connects_to` by
+  # `project.rs::apply_database_routes`). Empty `path` maps to `:primary`.
+  def self.route(shard, role, path, replica, schema, _n)
+    shard_sym = shard.to_sym
+    role_sym = role.to_sym
+    if path.nil? || path.empty?
+      @route_pools[[shard_sym, role_sym]] = :primary
+    else
+      in_memory = @path == ":memory:" || @path.to_s.start_with?("file::memory:")
+      is_test = defined?(Rails) && Rails.respond_to?(:env_name) && Rails.env_name.to_s == "test"
+      effective_path = if in_memory
+        ":memory:"
+      elsif is_test
+        require "tmpdir"
+        tmp = File.join(Dir.tmpdir, "roundhouse_test_shard_#{shard_sym}_#{Process.pid}_#{object_id}.sqlite3")
+        at_exit do
+          [tmp, "#{tmp}-wal", "#{tmp}-shm"].each { |f| File.delete(f) if File.exist?(f) }
+        end
+        tmp
+      else
+        path.to_s
+      end
+      if !in_memory && schema && !replica
+        dir = File.dirname(effective_path)
+        FileUtils.mkdir_p(dir) unless dir.empty? || Dir.exist?(dir)
+      end
+      pool = ActiveRecord::ConnectionAdapters::SecondaryDbPool.new(effective_path)
+      if schema && !replica && defined?(::Schema) && ::Schema.respond_to?(:statements)
+        ::Schema.statements.each do |sql|
+          begin
+            pool.exec(ActiveRecord::Relation.inline_sql(sql))
+          rescue ActiveRecord::StatementInvalid => e
+            raise unless e.message.include?("already exists")
+          end
+        end
+      end
+      register_secondary_pool(pool, [])
+      @route_pools[[shard_sym, role_sym]] = pool
+    end
+    @routed = true
+    nil
+  end
+
+  def self.reset_and_clear_routed_pools!
+    return if @route_pools.nil? || @route_pools.empty?
+    @route_pools.values.uniq.each do |pool|
+      next if pool == :primary || !pool.respond_to?(:disconnect!)
+      unregister_secondary_pool(pool)
+      pool.disconnect!
+    end
+    @route_pools.clear
+    @routed = false
+    nil
+  end
+
+  def self.reset_routed_pools!
+    return if @route_pools.nil? || @route_pools.empty?
+    @route_pools.values.uniq.each do |pool|
+      next if pool == :primary || !pool.respond_to?(:thread_handle) || pool.closed?
+      dbh = pool.thread_handle
+      dbh.execute("PRAGMA foreign_keys = OFF")
+      begin
+        tables = dbh.execute("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'").map { |r| r[0].to_s }
+        tables.each do |tbl|
+          next if tbl == "schema_migrations" || tbl == "ar_internal_metadata"
+          dbh.execute("DELETE FROM \"#{tbl.gsub('"', '""')}\"")
+        end
+        has_seq = !dbh.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sqlite_sequence'").empty?
+        dbh.execute("DELETE FROM sqlite_sequence") if has_seq
+      ensure
+        dbh.execute("PRAGMA foreign_keys = ON")
+      end
+    end
+    nil
+  end
+
+  def self.default_shard
+    @default_shard || :default
+  end
+
+  def self.routed?
+    @routed == true
+  end
+
+  def self.active_shard_tag
+    return nil unless @routed == true
+    s = scope_shard(false)
+    s.nil? ? nil : s.to_s
+  end
+
+  def self.scopes
+    stack = Thread.current[:db_scopes]
+    if stack.nil?
+      stack = []
+      Thread.current[:db_scopes] = stack
+    end
+    stack
+  end
+
+  def self.check_writable!(sql)
+    if scope_prevent(false) && write_sql?(sql) && txn_word(sql).nil?
+      raise ActiveRecord::ReadOnlyError, "Write query attempted while in readonly mode: #{sql}"
+    end
+    nil
+  end
+
+  def self.scope_role(base)
+    stack = scopes
+    i = stack.length - 1
+    while i >= 0
+      frame = stack[i]
+      return frame[1] if !frame[1].nil? && (frame[0] || !base)
+      i -= 1
+    end
+    :writing
+  end
+
+  def self.scope_shard(base)
+    stack = scopes
+    i = stack.length - 1
+    while i >= 0
+      frame = stack[i]
+      return frame[2] if !frame[2].nil? && (frame[0] || !base)
+      i -= 1
+    end
+    base ? :default : default_shard
+  end
+
+  def self.scope_prevent(base)
+    stack = scopes
+    i = stack.length - 1
+    while i >= 0
+      frame = stack[i]
+      return frame[3] if frame[0] || !base
+      i -= 1
+    end
+    false
+  end
+
+  def self.connected_to(global, role, shard, prevent)
+    raise ArgumentError, "must provide a `shard` and/or `role`." if role.nil? && shard.nil?
+    role_sym = role.nil? ? nil : role.to_sym
+    shard_sym = shard.nil? ? nil : shard.to_sym
+    frame = [global, role_sym, shard_sym, prevent || role_sym == :reading]
+    stack = scopes
+    stack.push(frame)
+    prev_pool = Thread.current[:rh_active_db_pool]
+    if @routed
+      eff_shard = scope_shard(false)
+      eff_role = scope_role(false)
+      target_pool = @route_pools[[eff_shard, eff_role]]
+      if target_pool.nil?
+        stack.pop
+        parts = []
+        parts << "'#{eff_shard}' shard" if eff_shard != :default
+        parts << "'#{eff_role}' role" if eff_role != :writing
+        raise ActiveRecord::ConnectionNotDefined, "No database connection defined#{parts.empty? ? "" : " for #{parts.join(" and ")}"}."
+      end
+      Thread.current[:rh_active_db_pool] = target_pool
+    end
+    begin
+      yield
+    ensure
+      Thread.current[:rh_active_db_pool] = prev_pool
+      stack.pop
+    end
   end
 
   # The pool construction, in one place because two callers need it: the
@@ -492,7 +667,7 @@ module Db
   # `Fiber[:k]` for the same reason `current_dbh` above uses it.
   def self._explicit_secondary_txn_pool
     return nil if @secondary_pools.empty?
-    pool = Fiber[:rh_active_db_pool]
+    pool = Thread.current[:rh_active_db_pool]
     return nil if pool.nil? || pool == :primary
     pool.respond_to?(:_txn_records) ? pool : nil
   end
@@ -711,6 +886,9 @@ module Db
   end
 
   def self.transaction_open?
+    if !@secondary_pools.empty? && (sec = _active_secondary_pool)
+      return sec.transaction_open?
+    end
     conn = current_dbh
     return false unless conn && !conn.closed?
     conn.transaction_active? && conn.instance_variable_get(:@rh_snapshot) != :open
@@ -1220,6 +1398,7 @@ module Db
 
   # exec's write path; the block runs the statement on the connection.
   def self.write(sql)
+    check_writable!(sql)
     Fiber[:rh_exec_rowid] = nil
     Fiber[:rh_exec_changes] = nil
     note_data_write(sql)
@@ -2040,6 +2219,7 @@ module Db
   end
 
   def self.prepare(sql)
+    check_writable!(sql)
     return prepare_marked(sql) if sql.include?("\x01")
     prepare_plain(sql)
   rescue SQLite3::Exception => e
@@ -3367,3 +3547,36 @@ module SqliteAdapterQuoteOnce
   end
 end
 SqliteAdapter.singleton_class.prepend(SqliteAdapterQuoteOnce) if defined?(SqliteAdapter)
+
+module ActiveRecord
+  class Base
+    def self.connected_to(role: nil, shard: nil, prevent_writes: false, &block)
+      Db.connected_to(self == ActiveRecord::Base, role, shard, prevent_writes, &block)
+    end
+
+    def self.while_preventing_writes(enabled = true, &block)
+      base = self == ActiveRecord::Base
+      Db.connected_to(base, Db.scope_role(base), nil, enabled, &block)
+    end
+
+    def self.connected_to?(role:, shard: :default)
+      current_role == role.to_sym && current_shard == shard.to_sym
+    end
+
+    def self.current_role
+      Db.scope_role(self == ActiveRecord::Base)
+    end
+
+    def self.current_shard
+      Db.scope_shard(self == ActiveRecord::Base)
+    end
+
+    def self.current_preventing_writes
+      Db.scope_prevent(self == ActiveRecord::Base)
+    end
+
+    def self.default_shard
+      self == ActiveRecord::Base ? :default : Db.default_shard
+    end
+  end
+end

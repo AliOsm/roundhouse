@@ -2634,7 +2634,8 @@ module ActiveRecord
 
       def _load
         return @_loaded_proxy if @_loaded_proxy
-        if @_model._read_through_relation?
+        has_captured_scope = !@_relation_source.is_a?(Array) || !@_relation_source[1].nil?
+        if @_model._read_through_relation? || has_captured_scope
           rows = _relation.to_a
           proxy = ActiveRecord::Relation._association_proxy(
             @_model,
@@ -2675,6 +2676,11 @@ module ActiveRecord
           return self
         end
         @_relation_source.reset if !@_relation_source.is_a?(Array) && @_relation_source.respond_to?(:reset)
+        if @_cached_relation
+          @_cached_relation.reset if @_cached_relation.respond_to?(:reset)
+          @_cached_relation = nil
+          @_cached_relation_owner_id = nil
+        end
         if @_assoc_owner
           loaded_ivar = :"@#{@_assoc_name}_loaded"
           @_assoc_owner.instance_variable_set(loaded_ivar, false) if @_assoc_owner.instance_variable_defined?(loaded_ivar)
@@ -3817,6 +3823,7 @@ module ActiveRecord
     # Whether the association's own join stands among the joins, alone on its table. Not any join that names the table:
     # under an alias, or with a condition added, its columns are not the association's record.
     def joins_as_association?(refl, target)
+      return false if target.table_name == @model.table_name
       own = (EAGER_JOINS[[@model, refl.name]] ||= @model.all.joins(refl.name).instance_variable_get(:@joins).map { |j| bare_join(j) })
       written = @joins.map { |j| bare_join(j) }
       written.count { |j| j.match?(/\b#{Regexp.escape(target.table_name)}\b/i) } == 1 && own.length == 1 && written.include?(own[0])
@@ -3828,11 +3835,36 @@ module ActiveRecord
     private :bare_join
     private :joins_as_association?
 
+    def _rh_resolve_belongs_to_join_alias(refl, target)
+      tgt_tbl = target.table_name.to_s
+      src_tbl = @model.table_name.to_s
+      fk = (refl.respond_to?(:foreign_key) && refl.foreign_key ? refl.foreign_key : "#{refl.name}_id").to_s
+      pk = (refl.respond_to?(:association_primary_key) && refl.association_primary_key ? refl.association_primary_key : target.primary_key).to_s
+      return nil if tgt_tbl.empty? || src_tbl.empty? || fk.empty? || pk.empty?
+
+      # Not under a scope or another condition: the joined row is then not always the association's record.
+      return nil if refl.respond_to?(:scope) && refl.scope
+      matched_aliases = []
+      join_re = /(?:INNER|LEFT(?:\s+OUTER)?)\s+JOIN\s+"?#{Regexp.escape(tgt_tbl)}"?(?:\s+(?:AS\s+)?"?([A-Za-z_][A-Za-z0-9_]*)"?)?\s+ON\s+(.+?)(?=\s+(?:INNER|LEFT|RIGHT|FULL|CROSS)?\s*JOIN\b|\z)/im
+      @joins.each do |clause|
+        clause.to_s.scan(join_re) do |alias_cap, on_expr|
+          al = alias_cap && !alias_cap.empty? ? alias_cap : tgt_tbl
+          # Ignore SQL keywords accidentally captured as alias (e.g. ON)
+          al = tgt_tbl if al.casecmp?("ON")
+          lhs_a = /\A\s*\(?\s*"?#{Regexp.escape(al)}"?\s*\.\s*"?#{Regexp.escape(pk)}"?\s*=\s*"?#{Regexp.escape(src_tbl)}"?\s*\.\s*"?#{Regexp.escape(fk)}"?\s*\)?\s*\z/i
+          rhs_a = /\A\s*\(?\s*"?#{Regexp.escape(src_tbl)}"?\s*\.\s*"?#{Regexp.escape(fk)}"?\s*=\s*"?#{Regexp.escape(al)}"?\s*\.\s*"?#{Regexp.escape(pk)}"?\s*\)?\s*\z/i
+          if on_expr.match?(lhs_a) || on_expr.match?(rhs_a)
+            matched_aliases << al unless matched_aliases.include?(al)
+          end
+        end
+      end
+      matched_aliases.length == 1 ? matched_aliases[0] : nil
+    end
+
     def load_records
       return super if @null || @skip_preloading || @includes.empty? || !@from.nil? || !@group.nil? || @distinct
       return super unless @model.respond_to?(:reflect_on_association)
-      joined_sql = @joins.join(" ")
-      return super if joined_sql.empty?
+      return super if @joins.empty?
       eager_specs = []
       remaining_includes = []
       @includes.each do |spec|
@@ -3843,8 +3875,8 @@ module ActiveRecord
           preload_m = :"_preload_#{sym}"
           if target && target.respond_to?(:table_name) && target.respond_to?(:schema_columns) &&
              !target.schema_columns.empty? && @model.method_defined?(preload_m) &&
-             target.table_name != @model.table_name && joins_as_association?(refl, target)
-            eager_specs << [sym, target, preload_m]
+             (join_alias = joins_as_association?(refl, target) ? target.table_name : _rh_resolve_belongs_to_join_alias(refl, target))
+            eager_specs << [sym, target, preload_m, join_alias]
             next
           end
         end
@@ -3854,8 +3886,8 @@ module ActiveRecord
 
       base_select = @select_sql.nil? ? @model._columns_sql : @select_sql
       extra_cols = []
-      spec_maps = eager_specs.map do |sym, target, preload_m|
-        q_tbl = ActiveRecord.adapter.quote_column_name(target.table_name)
+      spec_maps = eager_specs.map do |sym, target, preload_m, join_alias|
+        q_tbl = ActiveRecord.adapter.quote_column_name(join_alias)
         prefix = "__rh_el_#{sym}__"
         col_names = target.schema_columns.map(&:to_s)
         col_names.each do |c|
