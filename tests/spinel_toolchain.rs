@@ -2004,6 +2004,10 @@ mod cookie_options;
 mod unsafe_redirect_error_app;
 #[path = "spinel_toolchain/unsafe_redirect_error.rs"]
 mod unsafe_redirect_error;
+#[path = "support/request_format_app.rs"]
+mod request_format_app;
+#[path = "spinel_toolchain/request_format.rs"]
+mod request_format;
 #[path = "support/flash_types_app.rs"]
 mod flash_types_app;
 #[path = "spinel_toolchain/flash_types.rs"]
