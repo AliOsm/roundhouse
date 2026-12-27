@@ -204,12 +204,13 @@ impl Settings<'_> {
     }
 
     fn block(&mut self, node: &ruby_prism::CallNode<'_>, block: &ruby_prism::BlockNode<'_>) {
-        let mut shadowed: Vec<(Vec<u8>, Option<bool>)> = Vec::new();
+        let outer = self.locals.clone();
+        // The block's own names, its parameters among them: each is another local than the one around it.
+        let own: Vec<Vec<u8>> = block.locals().iter().map(|l| l.as_slice().to_vec()).collect();
         let holds = (constant_id_str(&node.name()) == "tap").then(|| node.receiver().and_then(|r| self.config_of(&r))).flatten();
         let params = block.parameters().and_then(|p| p.as_block_parameters_node()).and_then(|p| p.parameters());
         for (i, param) in params.iter().flat_map(|p| p.requireds().iter()).enumerate() {
             if let Some(param) = param.as_required_parameter_node() {
-                shadowed.push((param.name().as_slice().to_vec(), self.locals.remove(param.name().as_slice())));
                 if let Some(sure) = holds.filter(|_| i == 0) {
                     self.locals.insert(param.name().as_slice().to_vec(), sure);
                 }
@@ -220,10 +221,14 @@ impl Settings<'_> {
         } else {
             self.branch(|v| ruby_prism::visit_block_node(v, block));
         }
-        // Not every local put back: the block may write one of the code around it.
-        for (name, held) in shadowed {
-            match held {
-                Some(sure) => self.locals.insert(name, sure),
+        // Not all it wrote kept: a hook's block runs once this file is done.
+        if !matches!(constant_id_str(&node.name()), "tap" | "configure") {
+            self.locals = outer;
+            return;
+        }
+        for name in own {
+            match outer.get(&name) {
+                Some(sure) => self.locals.insert(name, *sure),
                 None => self.locals.remove(&name),
             };
         }

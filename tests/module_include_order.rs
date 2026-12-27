@@ -162,6 +162,33 @@ fn a_strict_models_copy_is_the_method_ruby_finds() {
     }
 }
 
+/// A module the superclass has already is not put ahead of the superclass's own method.
+#[test]
+fn a_strict_class_may_repeat_its_superclasss_include() {
+    let parent = "class KBase\n  include OrdA\n\n  def label\n    \"base\"\n  end\nend\n";
+    let (_, errors) = with_modules()
+        .write("app/models/k_base.rb", parent)
+        .write("app/models/k.rb", "class K < KBase\n  include OrdA\nend\n")
+        .emit(BuildTarget::Typescript);
+    assert!(!errors.iter().any(|e| e.contains("stands ahead")), "{errors:#?}");
+}
+
+/// `private` in a `self.included do` block covers the defs under it, as in `included do`.
+#[test]
+fn a_self_included_blocks_private_def_is_private() {
+    for block in ["included do", "self.included do"] {
+        with_modules()
+            .write(
+                "app/models/concerns/hidden.rb",
+                &format!("module Hidden\n  extend ActiveSupport::Concern\n\n  {block}\n    def open_label\n      secret\n    end\n\n    private\n\n    def secret\n      \"s\"\n    end\n  end\nend\n"),
+            )
+            .write("app/models/k.rb", "class K\n  include Hidden\nend\n")
+            .write("app/models/k_row.rb", "class KRow < ApplicationRecord\n  self.table_name = \"articles\"\n  include Hidden\nend\n")
+            .run_ruby("[K, KRow].each do |k|\n  raise k.name unless k.new.open_label == \"s\"\n  raise \"#{k}#secret is public\" if k.new.respond_to?(:secret)\nend\n")
+            .assert_passes();
+    }
+}
+
 /// What the emitted module would answer instead of Ruby's method, each with the words of its error.
 #[test]
 fn a_def_that_cannot_stand_where_ruby_has_it_is_refused() {

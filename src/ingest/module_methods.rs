@@ -102,8 +102,15 @@ fn passed_over_in_classes(app: &App, modules: &Modules, order: &ModuleOrder) -> 
             next = app.library_classes.iter().filter(|c| c.name == parent).find_map(|c| c.parent.clone());
             above.push(parent);
         }
-        let ahead = |id: &ClassId, of: &[ClassId]| {
-            let chain = order.chain(&[vec![id.clone()]], &HashSet::default());
+        // What the superclasses include already an `include` here adds nothing of, while a `prepend` does.
+        let mut inherited: HashSet<ClassId> = HashSet::default();
+        for parent in above.iter().rev() {
+            let statements: Vec<Vec<ClassId>> =
+                app.library_classes.iter().filter(|c| !c.is_module && c.name == *parent).flat_map(super::app::include_statements).collect();
+            inherited.extend(order.chain(&statements, &inherited));
+        }
+        let ahead = |id: &ClassId, of: &[ClassId], inherited: &HashSet<ClassId>| {
+            let chain = order.chain(&[vec![id.clone()]], inherited);
             let names = chain.iter().filter_map(|m| modules.get(m)).flat_map(|m| m.method_names());
             names.filter(|name| of.iter().any(|c| defines(c, name))).min().cloned()
         };
@@ -114,7 +121,7 @@ fn passed_over_in_classes(app: &App, modules: &Modules, order: &ModuleOrder) -> 
             }
             let own: Vec<ClassId> = std::iter::once(class.name.clone()).chain(above.iter().cloned()).collect();
             for id in args.iter().filter_map(|a| named(&class.name, a, |id| modules.contains_key(id))) {
-                if let Some(name) = ahead(&id, &own) {
+                if let Some(name) = ahead(&id, &own, &HashSet::default()) {
                     out.push((call.span, "prepend", format!("`{}`'s `{name}` stands ahead of `{}`'s, which this target has no form for", id.0, class.name.0)));
                 }
             }
@@ -123,7 +130,7 @@ fn passed_over_in_classes(app: &App, modules: &Modules, order: &ModuleOrder) -> 
             continue;
         }
         for (at, id) in class.includes.iter().enumerate() {
-            if let Some(name) = ahead(id, &above).filter(|name| !defines(&class.name, name)) {
+            if let Some(name) = ahead(id, &above, &inherited).filter(|name| !defines(&class.name, name)) {
                 let span = class.include_spans.get(at).copied().unwrap_or_else(crate::span::Span::synthetic);
                 out.push((span, "include", format!("`{}`'s `{name}` stands ahead of the one `{}` inherits, which this target has no form for", id.0, class.name.0)));
             }

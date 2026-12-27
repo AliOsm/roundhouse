@@ -77,6 +77,23 @@ fn a_development_gem_that_extends_a_compiled_gem_stays_out() {
     assert!(compiled("gem \"greetings_loud\", groups: [:test, :production]\n"));
 }
 
+/// Its group says nothing where a gem the deployed app requires loads it.
+#[test]
+fn a_test_gem_a_production_gem_depends_on_comes_with_what_it_extends() {
+    let source = "source \"https://rubygems.org\"\n";
+    let app = |wrapper: &str| {
+        let gemfile = format!("{source}gem \"greetings_loud\", group: :test\n{wrapper}\n");
+        let (_emitted, app, _errors) = loud_overlay()
+            .edit("Gemfile.lock", "    greetings_loud (1.0)\n", "    wrapper (1.0)\n      greetings_loud\n    greetings_loud (1.0)\n")
+            .edit("Gemfile.lock", "DEPENDENCIES\n", "DEPENDENCIES\n  wrapper\n")
+            .edit("Gemfile", source, &gemfile)
+            .emit_with_app(BuildTarget::Spinel);
+        app.auto_source_gems.contains(&"greetings_loud".to_string())
+    };
+    assert!(app("gem \"wrapper\""));
+    assert!(!app("gem \"wrapper\", group: :test"));
+}
+
 /// A gem that hands another gem's loader a feature of its own (devise_invitable's `Devise.add_module :invitable,
 /// model: "devise_invitable/models"`, which Devise autoloads under `Devise::Models`) has that file compiled:
 /// the constant the loader registers is defined there and nowhere else.

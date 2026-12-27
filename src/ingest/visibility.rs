@@ -1641,11 +1641,11 @@ impl Visibility {
                 }
                 continue;
             };
-            if call.receiver().is_some() {
-                continue;
-            }
             let name = call.name();
             let name = constant_id_str(&name);
+            if call.receiver().is_some() && !(name == "included" && super::util::on_self(&call)) {
+                continue;
+            }
             if !class_side && name == "module_function" && call.arguments().is_none() {
                 module_function = true;
                 continue;

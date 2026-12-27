@@ -55,8 +55,14 @@ struct Sent<'a> {
 impl Sent<'_> {
     fn body(&mut self, body: Option<Node<'_>>) {
         let Some(statements) = body.as_ref().and_then(|b| b.as_statements_node()) else { return };
-        // Not where the class answers `send` itself.
-        if statements.body().iter().any(|s| s.as_def_node().is_some_and(|d| constant_id_str(&d.name()) == "send")) {
+        // Not where the class answers one of them itself.
+        let sends = |def: &ruby_prism::DefNode<'_>| matches!(constant_id_str(&def.name()), "send" | "__send__" | "public_send");
+        let own = |s: Node<'_>| {
+            s.as_def_node().is_some_and(|d| d.receiver().is_some() && sends(&d))
+                || s.as_singleton_class_node().and_then(|c| c.body()).and_then(|b| b.as_statements_node())
+                    .is_some_and(|b| b.body().iter().any(|s| s.as_def_node().is_some_and(|d| sends(&d))))
+        };
+        if statements.body().iter().any(own) {
             return;
         }
         for statement in statements.body().iter() {
@@ -119,6 +125,9 @@ mod tests {
     fn another_send_is_left() {
         for call in ["send(:include, find(:a))", "send(\"include\", A)", "Post.send(:include, A)", "send(:include)", "send(:alias_method, :a, :b)", "send(:include, # why\n A)"] {
             assert_eq!(read(&format!("class Post\n  # :include\n  {call}\nend\n")), None, "{call}");
+        }
+        for own in ["def self.send(*) = nil", "class << self\n    def __send__(*) = nil\n  end"] {
+            assert_eq!(read(&format!("class Post\n  {own}\n  send(:include, A)\nend\n")), None, "{own}");
         }
         assert_eq!(read("class Post\n  def self.go = send(:include, A)\nend\n"), None);
     }
