@@ -7538,6 +7538,18 @@ fn rewrite_send_to_one(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Optio
                     }
                     return Some(m);
                 }
+                // Not the runtime's `find_by`: it knows no association, and `subject: record` is two columns.
+                if matches!(method.as_str(), "find_by" | "find_by!")
+                    && let [arg] = args.as_slice()
+                    && let ExprNode::Hash { entries, .. } = &*arg.node
+                    && entries.iter().any(|(k, _)| matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } }
+                        if ctx.assocs.polymorphic_belongs_to(&m, value).is_some()))
+                {
+                    if let Some(lowered) = lower_finder(span, &relation_new(span, &m), true, &m, &method, &args, block.as_ref(), parenthesized, ctx) {
+                        *expr = lowered;
+                        return None;
+                    }
+                }
                 if let Some(keyed) = keyed_find_or(span, &relation_new(span, &m), &m, &method, &args, block.as_ref(), ctx) {
                     *expr = keyed;
                     return None;

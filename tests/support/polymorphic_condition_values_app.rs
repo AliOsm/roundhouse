@@ -21,6 +21,8 @@ two d,t
 not d2,v
 not_rel t,v
 find_by d2
+finders d t nil
+kinds au au nil 1
 exists true false
 count 2
 built Vehicle true
@@ -62,6 +64,12 @@ end
   belongs_to :subject, polymorphic: true, optional: true
   belongs_to :yard, optional: true
   scope :about, ->(thing) { where(subject: thing) }
+end
+"##,
+        )
+        .write(
+            "app/models/audit.rb",
+            r##"class Audit < Inspection
 end
 "##,
         )
@@ -116,6 +124,9 @@ class Probe
     puts "not #{names(Inspection.where.not(subject: [t, d]))}"
     puts "not_rel #{names(Inspection.where.not(subject: Depot.all))}"
     puts "find_by #{Inspection.find_by(subject: Holder.new(d2).thing)&.result}"
+    puts "finders #{Inspection.find_by(subject: d)&.result} #{Inspection.find_by!(subject: t).result} #{Inspection.find_by(subject: d, result: "t").inspect}"
+    puts "kinds #{Audit.create!(result: "au", subject: d).result} #{Audit.find_by(subject: d)&.result} #{Audit.find_by(subject: t).inspect} #{Audit.where(subject: [d, t]).count}"
+    Audit.delete_all
     puts "exists #{Inspection.exists?(subject: [d2])} #{Inspection.exists?(subject: [])}"
     puts "count #{Inspection.where(subject: [d, d2]).count}"
     built = Inspection.where(subject: Holder.new(t).thing).new
@@ -141,6 +152,7 @@ end
     t.string "name"
   end
   create_table "inspections", force: :cascade do |t|
+    t.string "type"
     t.string "result"
     t.string "subject_type"
     t.integer "subject_id"
