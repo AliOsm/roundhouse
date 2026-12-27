@@ -11857,6 +11857,7 @@ fn route_param_lowering(lcs: &mut [LibraryClass], app: &App, tests: bool) {
         direct_helpers: &direct_helpers,
         helper_param_tys,
         helper_keyword_tys,
+        integer_args: &route_helpers.integer_args,
         integer_columns: &integer_columns,
         own_to_param_segments: None,
         controller_names: app
@@ -12359,6 +12360,23 @@ struct RouteHelpers {
     /// The `RouteHelpers` helpers' parameter types.
     types: RouteHelperTypes,
     own_to_param_segments: crate::det::HashMap<String, Vec<bool>>,
+    integer_args: crate::det::HashMap<crate::span::Span, Ty>,
+}
+
+/// Not left to the emitted calls: a test body's arguments reach them without a type.
+fn analyzed_integer_args(app: &App) -> crate::det::HashMap<crate::span::Span, Ty> {
+    fn walk(e: &Expr, out: &mut crate::det::HashMap<crate::span::Span, Ty>) {
+        if let ExprNode::Send { method, args, .. } = &*e.node
+            && (method.as_str().ends_with("_path") || method.as_str().ends_with("_url"))
+        {
+            let integer = |a: &&Expr| a.span.file != crate::span::FileId(0) && a.ty.as_ref().is_some_and(|ty| *ty.peel_nilable() == Ty::Int);
+            out.extend(args.iter().filter(integer).filter_map(|a| Some((a.span, a.ty.clone()?))));
+        }
+        e.node.for_each_child(&mut |c| walk(c, out));
+    }
+    let mut out = crate::det::HashMap::default();
+    crate::lower::routes_to_library::for_each_route_call_site(app, &mut |body| walk(body, &mut out));
+    out
 }
 
 fn build_route_helpers(app: &App) -> RouteHelpers {
@@ -12393,6 +12411,7 @@ fn build_route_helpers(app: &App) -> RouteHelpers {
         names,
         types: (out, keywords),
         own_to_param_segments: crate::lower::routes::own_to_param_segments(app),
+        integer_args: analyzed_integer_args(app),
     }
 }
 
@@ -12412,6 +12431,7 @@ pub(crate) struct RecordSignals<'a> {
     helper_param_tys: &'a crate::det::HashMap<String, Vec<crate::ty::Ty>>,
     /// `<helper>_path` -> declared type per query keyword.
     helper_keyword_tys: &'a HelperKeywordTys,
+    integer_args: &'a crate::det::HashMap<crate::span::Span, Ty>,
     /// `(model, column)` for each integer column (`integer_columns`).
     integer_columns: &'a crate::det::HashSet<(String, String)>,
     /// In a controller or a test, the id segments the controller lowering
@@ -12891,6 +12911,11 @@ fn rewrite_route_params(expr: &mut Expr, sig: &mut RecordSignals<'_>) {
                     *arg = lit;
                     continue;
                 }
+            }
+            if arg.ty.as_ref().is_none_or(Ty::has_unknown_arm)
+                && let Some(ty) = sig.integer_args.get(&arg.span)
+            {
+                arg.ty = Some(ty.clone());
             }
             // Any other Integer too (roundhouse#1468): a segment one call
             // fills with a String is declared `String`, and a foreign key
