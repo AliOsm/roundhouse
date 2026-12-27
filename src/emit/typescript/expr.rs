@@ -108,7 +108,7 @@ pub(crate) fn extend_async_methods(extra: HashSet<Symbol>) {
 /// decide whether the lambda needs an `async` prefix and by HOF
 /// emit to decide whether to rewrite a `.map`/`.each`/etc. call to
 /// a `for...of` IIFE.
-fn body_has_async_send(expr: &Expr) -> bool {
+pub(super) fn body_has_async_send(expr: &Expr) -> bool {
     crate::analyze::async_color::expr_contains_async_send(expr, is_async_method_name)
 }
 

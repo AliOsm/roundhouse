@@ -75,6 +75,22 @@ pub(super) fn emit(e: &Expr) -> Option<String> {
             emit_expr(other)
         ),
         CoreCall::ModPow => format!("pow({recv}, {}, {})", emit_expr(&args[0]), emit_expr(&args[1])),
+        CoreCall::Compact => format!("[__x for __x in {recv} if __x is not None]"),
+        CoreCall::Sum { .. } => format!("sum({recv})"),
+        CoreCall::Extreme { max, present, .. } => {
+            let name = if *max { "max" } else { "min" };
+            if *present { format!("{name}({recv})") } else { format!("{name}({recv}, default=None)") }
+        }
+        CoreCall::Take { count: n, .. } => format!("{recv}[:{}]", count(n)),
+        CoreCall::TakeLast { count: n, .. } => {
+            format!("(lambda __a, __n: __a[max(len(__a) - __n, 0):])({recv}, {})", count(n))
+        }
+        CoreCall::Drop { count: n, .. } => format!("{recv}[{}:]", count(n)),
+        CoreCall::HashMap { block, .. } => {
+            let params: Vec<String> = block.params.iter().map(|p| py_ident(p.as_str())).collect();
+            format!("[{} for {} in {recv}.items()]", emit_expr(block.body), params.join(", "))
+        }
+        CoreCall::Abs { .. } => format!("abs({})", emit_expr(r)),
         _ => return None,
     })
 }

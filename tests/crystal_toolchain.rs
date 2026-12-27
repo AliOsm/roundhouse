@@ -898,7 +898,7 @@ fn real_blog_own_to_param_runs() {
     assert!(output.status.success() && stdout.contains(" 0 failures, 0 errors, 0 pending"), "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
 }
 
-/// #604: a core Array, Hash, String or Integer call answers as Ruby's does (`core_calls_app`).
+/// #604, #602: a core Array, Hash, String or Integer call answers as Ruby's does (`core_calls_app`).
 #[test]
 #[ignore]
 fn real_blog_core_calls_run() {

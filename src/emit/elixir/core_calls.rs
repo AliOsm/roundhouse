@@ -2,11 +2,23 @@
 
 use super::expr::{emit_expr, emit_literal};
 use crate::build_target::BuildTarget;
-use crate::emit::shared::core_calls::{CoreCall, Pattern, Replace, Replacement, rendered};
+use crate::emit::shared::core_calls::{CoreCall, Pattern, Replace, Replacement, literal_count, rendered};
 use crate::expr::{Expr, ExprNode, Literal};
+use crate::ty::Ty;
 
 fn quoted(text: &str) -> String {
     emit_literal(&Literal::Str { value: text.to_string() })
+}
+
+/// Checked, because `Enum.take` and `Enum.drop` read a negative count from the other end.
+fn count(n: &Expr) -> String {
+    match literal_count(n) {
+        Some(n) => n.to_string(),
+        None => format!(
+            "(fn rh_n -> if rh_n < 0, do: raise(ArgumentError, \"negative array size (or size too big)\"), else: rh_n end).({})",
+            emit_expr(n)
+        ),
+    }
 }
 
 fn replace(recv: &str, call: &Replace) -> String {
@@ -56,6 +68,22 @@ pub(super) fn emit(e: &Expr) -> Option<String> {
             format!("(fn rh_x, rh_y -> cond do rh_x < rh_y -> -1; rh_x > rh_y -> 1; true -> 0 end end).({recv}, {})", emit_expr(other))
         }
         CoreCall::Power { exponent, .. } => format!("Integer.pow({recv}, {})", emit_expr(exponent)),
+        CoreCall::Compact => format!("Enum.reject({recv}, &is_nil/1)"),
+        CoreCall::Sum { elem: Ty::Float } => format!(
+            "(fn {{rh_f, rh_c}} -> rh_f + rh_c end).(Enum.reduce({recv}, {{0.0, 0.0}}, fn rh_x, {{rh_f, rh_c}} -> rh_t = rh_f + rh_x; \
+             {{rh_t, rh_c + if(Kernel.abs(rh_f) >= Kernel.abs(rh_x), do: (rh_f - rh_t) + rh_x, else: (rh_x - rh_t) + rh_f)}} end))"
+        ),
+        CoreCall::Sum { .. } => format!("Enum.sum({recv})"),
+        CoreCall::Extreme { max, .. } => format!("Enum.{}({recv}, fn -> nil end)", if *max { "max" } else { "min" }),
+        CoreCall::Take { count: n, .. } => format!("Enum.take({recv}, {})", count(n)),
+        CoreCall::TakeLast { count: n, .. } => format!("Enum.take({recv}, -{})", count(n)),
+        CoreCall::Drop { count: n, .. } => format!("Enum.drop({recv}, {})", count(n)),
+        CoreCall::Difference { other, .. } => format!("(fn rh_a, rh_b -> Enum.reject(rh_a, &(&1 in rh_b)) end).({recv}, {})", emit_expr(other)),
+        CoreCall::Intersect { other, .. } => {
+            format!("(fn rh_a, rh_b -> Enum.uniq(Enum.filter(rh_a, &(&1 in rh_b))) end).({recv}, {})", emit_expr(other))
+        }
+        CoreCall::Union { other, .. } => format!("Enum.uniq({recv} ++ {})", emit_expr(other)),
+        CoreCall::Abs { .. } => format!("Kernel.abs({recv})"),
         _ => return None,
     })
 }

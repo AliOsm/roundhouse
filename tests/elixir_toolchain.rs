@@ -394,7 +394,7 @@ fn real_blog_active_storage_tables_run() {
     assert!(text.contains("2 tests, 0 failures") || text.contains("2 passed"), "{text}");
 }
 
-/// #604: a core Array, Hash, String or Integer call answers as Ruby's does (`core_calls_app`).
+/// #604, #602: a core Array, Hash, String or Integer call answers as Ruby's does (`core_calls_app`).
 #[test]
 #[ignore]
 fn real_blog_core_calls_run() {

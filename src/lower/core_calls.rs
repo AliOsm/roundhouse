@@ -1,4 +1,4 @@
-//! The core calls that are other core calls, and `<<` where its value is read, for the strict targets (#604).
+//! The core calls that are other core calls, and `<<` where its value is read, for the strict targets (#604, #602).
 //!
 //! Not in each emitter: an append is a statement on most targets, and only here is it known whether its value is read.
 
@@ -19,7 +19,7 @@ pub(super) fn apply(app: &mut App, target: BuildTarget) {
     {
         return;
     }
-    let pass = Pass { target, typescript };
+    let pass = Pass { target, typescript, crystal: target == BuildTarget::Crystal };
     pass.tails(app);
     super::for_each_emit_body(app, &mut |body| pass.visit(body, true));
 }
@@ -27,6 +27,7 @@ pub(super) fn apply(app: &mut App, target: BuildTarget) {
 struct Pass {
     target: BuildTarget,
     typescript: bool,
+    crystal: bool,
 }
 
 impl Pass {
@@ -193,8 +194,9 @@ impl Pass {
         items.into_iter().map(append).collect()
     }
 
-    /// `n.pow(m)` is `n ** m`, and `xs * ","` is `xs.join(",")`.
+    /// `n.pow(m)` is `n ** m`, `xs * ","` is `xs.join(",")`, and `xs.sum { … }` is `xs.map { … }.sum`.
     fn rename(&self, e: &mut Expr) {
+        let whole = e.ty.clone();
         let ExprNode::Send { recv: Some(recv), method, args, block, .. } = &mut *e.node else { return };
         match (method.as_str(), recv.ty.as_ref(), args.as_slice(), block.as_ref()) {
             ("nil?", _, [], None) => self.read_or_nil(recv),
@@ -205,6 +207,16 @@ impl Pass {
             }
             ("pow", Some(Ty::Int | Ty::Float), [_], None) => *method = Symbol::from("**"),
             ("*", Some(Ty::Array { .. }), [sep], None) if matches!(sep.ty, Some(Ty::Str)) => *method = Symbol::from("join"),
+            ("sum", Some(Ty::Array { .. }), [], Some(b)) if !self.typescript && !self.crystal => {
+                let ExprNode::Lambda { body, .. } = &*b.node else { return };
+                let Some(value) = crate::emit::shared::core_calls::block_value(body).ty.clone() else { return };
+                let mapped = Ty::Array { elem: std::sync::Arc::new(value) };
+                let span = recv.span;
+                let source = std::mem::replace(recv, Expr::new(span, ExprNode::Seq { exprs: vec![] }));
+                let map = ExprNode::Send { recv: Some(source), method: Symbol::from("map"), args: vec![], block: block.take(), parenthesized: false };
+                *recv = Expr { ty: Some(mapped), ..Expr::new(span, map) };
+                e.ty = whole;
+            }
             _ => {}
         }
     }

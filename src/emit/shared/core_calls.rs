@@ -1,5 +1,5 @@
 //! What Ruby's core Array, Hash, String and Integer calls mean, for the targets whose own method of that name means
-//! something else or does not exist (#604).
+//! something else or does not exist (#604, #602).
 //!
 //! [`classify`] names the call from its receiver's type. [`support`] says what a target does with it: writes it as the
 //! emitter always has (`Native`), through its own `core_calls` table (`Rendered`), or not at all (`Refused`), which
@@ -59,6 +59,19 @@ pub enum CoreCall<'a> {
     Compare { ty: &'a Ty, other: &'a Expr },
     Power { float: bool, exponent: &'a Expr },
     ModPow,
+    Compact,
+    Sum { elem: &'a Ty },
+    Extreme { max: bool, elem: &'a Ty, present: bool },
+    Take { elem: &'a Ty, count: &'a Expr },
+    TakeLast { elem: &'a Ty, count: &'a Expr },
+    Drop { elem: &'a Ty, count: &'a Expr },
+    Filter { elem: &'a Ty, keep: bool, block: Block<'a> },
+    HashMap { hash: &'a Expr, key: &'a Ty, value: &'a Ty, block: Block<'a> },
+    Concat { elem: &'a Ty, other: &'a Expr },
+    Difference { elem: &'a Ty, other: &'a Expr },
+    Intersect { elem: &'a Ty, other: &'a Expr },
+    Union { elem: &'a Ty, other: &'a Expr },
+    Abs { ty: &'a Ty },
     /// A block no target's table takes: several statements, a `next`, or parameters it would have to take apart.
     OddBlock { method: &'static str },
 }
@@ -240,6 +253,10 @@ pub fn without_nil(ty: &Ty) -> &Ty {
     }
 }
 
+pub fn is_empty_literal(e: &Expr) -> bool {
+    matches!(&*e.node, ExprNode::Array { elements, .. } if elements.is_empty())
+}
+
 fn array_elem(e: &Expr) -> Option<&Ty> {
     match e.ty.as_ref() {
         Some(Ty::Array { elem }) => Some(elem),
@@ -296,28 +313,53 @@ pub fn classify(e: &Expr) -> Option<CoreCall<'_>> {
                 let (arity, odd) = match method {
                     "sort" => (2, "Array#sort with a block"),
                     "sort_by" => (1, "Array#sort_by"),
+                    "select" | "filter" | "find_all" => (1, "Array#select"),
+                    "reject" => (1, "Array#reject"),
                     _ => return None,
                 };
                 let Some(block) = plain_block(block, arity) else { return Some(CoreCall::OddBlock { method: odd }) };
                 return Some(match method {
                     "sort" => CoreCall::SortWith { elem, block },
-                    _ => CoreCall::SortBy { elem, block },
+                    "sort_by" => CoreCall::SortBy { elem, block },
+                    _ => CoreCall::Filter { elem, keep: method != "reject", block },
                 });
             }
             if bare {
                 return match method {
                     "sort" => Some(CoreCall::Sort { elem }),
                     "join" => Some(CoreCall::Join { list: recv, elem, sep: None }),
+                    "compact" => Some(CoreCall::Compact),
+                    "sum" => Some(CoreCall::Sum { elem }),
+                    "max" | "min" => {
+                        Some(CoreCall::Extreme { max: method == "max", elem, present: !matches!(e.ty, Some(Ty::Union { .. }) | None) })
+                    }
                     _ => None,
                 };
             }
             let arg = one?;
+            let other_array = array_elem(arg).is_some();
+            // An empty literal has no element type of its own.
+            let elem = if is_empty_literal(recv) { array_elem(arg).unwrap_or(elem) } else { elem };
             match method {
                 "join" if matches!(arg.ty, Some(Ty::Str)) => Some(CoreCall::Join { list: recv, elem, sep: Some(arg) }),
                 "*" if int(arg) => Some(CoreCall::Repeat { elem: Some(elem), times: arg }),
+                "first" | "take" if int(arg) => Some(CoreCall::Take { elem, count: arg }),
+                "last" if int(arg) => Some(CoreCall::TakeLast { elem, count: arg }),
+                "drop" if int(arg) => Some(CoreCall::Drop { elem, count: arg }),
+                "+" if other_array => Some(CoreCall::Concat { elem, other: arg }),
+                "-" if other_array => Some(CoreCall::Difference { elem, other: arg }),
+                "&" if other_array => Some(CoreCall::Intersect { elem, other: arg }),
+                "|" if other_array => Some(CoreCall::Union { elem, other: arg }),
                 _ => None,
             }
         }
+        Ty::Hash { key, value } => match method {
+            "map" | "collect" if args.is_empty() => {
+                let Some(block) = plain_block(block?, 2) else { return Some(CoreCall::OddBlock { method: "Hash#map" }) };
+                Some(CoreCall::HashMap { hash: recv, key, value, block })
+            }
+            _ => None,
+        },
         ty @ (Ty::Str | Ty::Sym) => match method {
             "*" if one.is_some_and(int) => Some(CoreCall::Repeat { elem: None, times: one? }),
             "gsub" | "sub" if block.is_none() => classify_replace(method, args),
@@ -326,6 +368,7 @@ pub fn classify(e: &Expr) -> Option<CoreCall<'_>> {
             _ => None,
         },
         ty @ (Ty::Int | Ty::Float) => match method {
+            "abs" if bare => Some(CoreCall::Abs { ty }),
             "pow" if args.len() == 2 => Some(CoreCall::ModPow),
             "**" if one?.ty.as_ref().is_some_and(|t| matches!(t, Ty::Int | Ty::Float)) => {
                 Some(CoreCall::Power { float: matches!(ty, Ty::Float) || matches!(one?.ty, Some(Ty::Float)), exponent: one? })
@@ -357,6 +400,21 @@ impl CoreCall<'_> {
             CoreCall::Compare { .. } => "<=>",
             CoreCall::Power { .. } => "Integer#**",
             CoreCall::ModPow => "Integer#pow with a modulus",
+            CoreCall::Compact => "Array#compact",
+            CoreCall::Sum { .. } => "Array#sum",
+            CoreCall::Extreme { max: true, .. } => "Array#max",
+            CoreCall::Extreme { .. } => "Array#min",
+            CoreCall::Take { .. } => "Array#first(n)",
+            CoreCall::TakeLast { .. } => "Array#last(n)",
+            CoreCall::Drop { .. } => "Array#drop",
+            CoreCall::Filter { keep: true, .. } => "Array#select",
+            CoreCall::Filter { .. } => "Array#reject",
+            CoreCall::HashMap { .. } => "Hash#map",
+            CoreCall::Concat { .. } => "Array#+",
+            CoreCall::Difference { .. } => "Array#-",
+            CoreCall::Intersect { .. } => "Array#&",
+            CoreCall::Union { .. } => "Array#|",
+            CoreCall::Abs { .. } => "Integer#abs",
             CoreCall::OddBlock { method } => method,
         }
     }
@@ -366,7 +424,9 @@ const NO_ANSWER: &str = "this target has no translation for it, and its own meth
 const NOT_ORDERED: &str = "the elements' order is known here only for Integer, Float, String and Symbol";
 const ODD_BLOCK: &str = "a block of several statements, a jump, or other parameters has no translation here";
 const BLOCK_VALUE: &str = "the block's value is not known to be of the one type this target's own method takes";
+const UNORDERED_HASH: &str = "this target's Hash does not keep its insertion order, so the entries would come in another";
 const ELEMENT_TEXT: &str = "this target does not write such an element as Ruby's to_s does";
+const ELEMENT_TYPES: &str = "the two Arrays are not known to hold one plain type of element";
 const ROOT: &str = "the receiver is not a local or an instance variable, and this target would append to a copy of it";
 
 /// What `target` does with `call`.
@@ -382,6 +442,7 @@ pub fn support(target: BuildTarget, call: &CoreCall) -> Support {
     let rendered_if = |ok: bool, why: &'static str| if ok { Rendered } else { Refused(why) };
     let native_if = |ok: bool, why: &'static str| if ok { Native } else { Refused(why) };
     let ordered = |ty: &Ty| matches!(ty, Ty::Int | Ty::Float | Ty::Str | Ty::Sym);
+    let same = |elem: &Ty, other: &Expr| is_empty_literal(other) || array_elem(other) == Some(elem);
     match call {
         CoreCall::Append { root, elem, .. } => {
             let named = matches!(&*root.node, ExprNode::Var { .. } | ExprNode::Ivar { .. });
@@ -469,10 +530,83 @@ pub fn support(target: BuildTarget, call: &CoreCall) -> Support {
             T::Python => Rendered,
             _ => Refused(NO_ANSWER),
         },
+        CoreCall::Compact => match target {
+            T::Crystal => Native,
+            _ if ts => Native,
+            T::Python | T::Elixir | T::Kotlin => Rendered,
+            _ => Refused(NO_ANSWER),
+        },
+        CoreCall::Sum { elem } => match (target, *elem) {
+            (T::Swift, _) => Refused(NO_ANSWER),
+            (T::Crystal, Ty::Int) => Native,
+            (_, Ty::Int) if ts => Native,
+            (_, Ty::Untyped | Ty::Var { .. }) if ts => Native,
+            (_, Ty::Int | Ty::Float) => Rendered,
+            _ => Refused("the elements are not known to be all Integers or all Floats"),
+        },
+        CoreCall::Extreme { elem, present, .. } => match target {
+            T::Swift => Refused(NO_ANSWER),
+            // Its own table refuses the elements it has no order for.
+            _ if ts => Native,
+            T::Crystal => if *present { Native } else { Rendered },
+            _ => rendered_if(ordered(elem), NOT_ORDERED),
+        },
+        CoreCall::Take { count, .. } | CoreCall::TakeLast { count, .. } | CoreCall::Drop { count, .. } => match target {
+            T::Crystal if matches!(call, CoreCall::TakeLast { .. }) => Native,
+            T::Swift => Refused(NO_ANSWER),
+            _ if ts && literal_count(count).is_some() => Native,
+            _ => Rendered,
+        },
+        CoreCall::Filter { block, .. } => {
+            let value = block_value(block.body).ty.as_ref();
+            match target {
+                T::Swift => Refused(NO_ANSWER),
+                T::Python => {
+                    // Python takes 0, "" and [] for false.
+                    let falsy = value.is_some_and(|t| matches!(without_nil(t), Ty::Int | Ty::Float | Ty::Str | Ty::Array { .. } | Ty::Hash { .. }));
+                    native_if(!falsy, BLOCK_VALUE)
+                }
+                T::Rust | T::Kotlin | T::CSharp => rendered_if(matches!(value, Some(Ty::Bool)), BLOCK_VALUE),
+                T::Crystal => Rendered,
+                _ => Native,
+            }
+        }
+        CoreCall::HashMap { hash, key, value, .. } => match target {
+            T::Crystal => Native,
+            // A literal is a `Map<String, Any?>` there.
+            T::Kotlin if matches!(&*hash.node, ExprNode::Hash { .. }) => rendered_if(is_text(key), ELEMENT_TYPES),
+            T::Kotlin => Native,
+            T::Python => Rendered,
+            // JavaScript puts an Integer-like key first.
+            _ if ts => rendered_if(is_text(key), UNORDERED_HASH),
+            T::CSharp => rendered_if(is_text(key) && is_scalar(value), ELEMENT_TYPES),
+            _ => Refused(UNORDERED_HASH),
+        },
+        CoreCall::Concat { elem, other } => {
+            if typed { rendered_if(same(elem, other), ELEMENT_TYPES) } else { Native }
+        }
+        CoreCall::Difference { elem, other } | CoreCall::Intersect { elem, other } | CoreCall::Union { elem, other } => {
+            match target {
+                T::Swift => Refused(NO_ANSWER),
+                // JavaScript compares two Arrays by identity.
+                _ if ts => native_if(!matches!(elem, Ty::Array { .. } | Ty::Hash { .. }), ELEMENT_TYPES),
+                T::Python | T::Crystal => Native,
+                T::Elixir => Rendered,
+                _ => rendered_if(is_scalar(elem) && same(elem, other), ELEMENT_TYPES),
+            }
+        }
+        CoreCall::Abs { ty } => match target {
+            T::Swift => Refused(NO_ANSWER),
+            T::Python | T::Go | T::Elixir | T::Crystal => Rendered,
+            T::Rust if matches!(ty, Ty::Float) => Rendered,
+            _ => Native,
+        },
         CoreCall::OddBlock { method } => {
             let native = match *method {
                 "Array#sort with a block" => ts || target == T::Crystal,
                 "Array#sort_by" => ts || matches!(target, T::Crystal | T::Elixir),
+                "Array#select" | "Array#reject" => ts || matches!(target, T::Crystal | T::Elixir | T::Go | T::Python),
+                "Hash#map" => matches!(target, T::Crystal | T::Kotlin),
                 // Go refuses any block it does not know itself.
                 "String#gsub with a block" => ts || matches!(target, T::Crystal | T::Go),
                 _ => false,

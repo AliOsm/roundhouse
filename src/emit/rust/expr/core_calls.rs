@@ -145,6 +145,46 @@ pub(super) fn emit(e: &Expr) -> Option<String> {
             "i64::checked_pow({recv}, u32::try_from({}).expect(\"negative exponent\")).expect(\"Integer overflow\")",
             emit_expr(exponent)
         ),
+        CoreCall::Sum { elem: Ty::Float } => format!(
+            "{{ let (mut __f, mut __c) = (0.0_f64, 0.0_f64); for &__x in {recv}.iter() {{ let __t = __f + __x; \
+             __c += if f64::abs(__f) >= f64::abs(__x) {{ (__f - __t) + __x }} else {{ (__x - __t) + __f }}; __f = __t; }} \
+             if __f.is_finite() {{ __f + __c }} else {{ __f }} }}"
+        ),
+        CoreCall::Sum { .. } => format!("{recv}.iter().sum::<i64>()"),
+        CoreCall::Extreme { max, elem, present } => {
+            let name = if *max { "max" } else { "min" };
+            let found = if matches!(elem, Ty::Float) { format!("{}.reduce(f64::{name})", items(&recv, elem)) } else { format!("{}.{name}()", items(&recv, elem)) };
+            if *present { format!("{found}.unwrap()") } else { found }
+        }
+        CoreCall::Take { elem, count: n } => format!("{}.take({}).collect::<Vec<{}>>()", items(&recv, elem), count(n), owned_ty(elem)),
+        CoreCall::Drop { elem, count: n } => format!("{}.skip({}).collect::<Vec<{}>>()", items(&recv, elem), count(n), owned_ty(elem)),
+        CoreCall::TakeLast { elem, count: n } => {
+            format!("{{ let __v = {}; let __n = {}; __v[__v.len().saturating_sub(__n)..].to_vec() }}", list(&recv, elem), count(n))
+        }
+        CoreCall::Filter { elem, keep, block } => {
+            let body = emit_expr(block.body);
+            let body = if *keep { body } else { format!("!({body})") };
+            format!("{}.filter({}).collect::<Vec<{}>>()", items(&recv, elem), closure(block, body), owned_ty(elem))
+        }
+        CoreCall::Concat { elem, other } => {
+            format!("{}.chain({}).collect::<Vec<{}>>()", items(&recv, elem), items(&format!("({})", emit_expr(other)), elem), owned_ty(elem))
+        }
+        CoreCall::Difference { elem, other } => format!(
+            "{{ let __other = {}; {}.filter(|__x| !__other.contains(__x)).collect::<Vec<{}>>() }}",
+            list(&format!("({})", emit_expr(other)), elem),
+            items(&recv, elem),
+            owned_ty(elem)
+        ),
+        CoreCall::Intersect { elem, other } | CoreCall::Union { elem, other } => {
+            let other = list(&format!("({})", emit_expr(other)), elem);
+            let from = list(&recv, elem);
+            let (all, keep) = if matches!(call, CoreCall::Intersect { .. }) { ("__a", "__b.contains(&__x) && ") } else { ("__a.into_iter().chain(__b)", "") };
+            format!(
+                "{{ let __a = {from}; let __b = {other}; let mut __v: Vec<{}> = Vec::new(); for __x in {all} {{ if {keep}!__v.contains(&__x) {{ __v.push(__x); }} }} __v }}",
+                owned_ty(elem)
+            )
+        }
+        CoreCall::Abs { .. } => format!("f64::abs({recv})"),
         _ => return None,
     };
     // A statement that starts with a block ends at its brace: `{ … }[0]` and `{ … } + 1` are two.

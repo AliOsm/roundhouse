@@ -848,7 +848,7 @@ const POST_ANALYZE_PASS_ORDER: &[(&str, &[&str])] = &[
     ("safe_nav_false", &["safe_nav_bind"]),
     // Not earlier: the passes above read a condition as the app wrote it.
     ("condition_assign", &["safe_nav_false"]),
-    // Not earlier: the passes above match `<<` and `pow` by their Ruby names.
+    // Not earlier: the passes above match `<<`, `pow` and `sum` by their Ruby names.
     ("core_calls", &["condition_assign"]),
 ];
 

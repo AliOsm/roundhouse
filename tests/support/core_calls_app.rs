@@ -1,4 +1,4 @@
-//! Core Array, Hash, String and Integer calls a strict target's own method of the name answers otherwise (#604).
+//! Core Array, Hash, String and Integer calls a strict target's own method of the name answers otherwise (#604, #602).
 //!
 //! Each row is a class method of real-blog's Article. The answers are CRuby's: `tests/core_calls_strict.rs` runs the same rows on it.
 
@@ -75,8 +75,46 @@ pub const NATIVE: &[Row] = &[
     row("array_from_end", "xs = [10, 9]\n    i = -1\n    xs[i]", "Integer?", "9"),
 ];
 
+/// #602: the target has no method of the name.
+pub const MISSING: &[Row] = &[
+    row("join_empty", "numbers = [1].select { |n| n > 4 }\n    \"<#{numbers.join(\"-\")}>\"", "String", r#""<>""#),
+    row("sum_numbers", "[3, 1, 2].sum", "Integer", "6"),
+    row("sum_empty", "numbers = [1].select { |n| n > 4 }\n    numbers.sum", "Integer", "0"),
+    row("sum_floats", "([0.1, 0.2, 0.3].sum == 0.6).to_s", "String", r#""true""#),
+    row("sum_block", "[\"a\", \"bbb\"].sum { |s| s.length }", "Integer", "4"),
+    row("sum_in_infix", "2 * [1, 2].sum - [3].sum", "Integer", "3"),
+    row("greatest", "[3, 1, 2].max", "Integer", "3"),
+    row("least", "[3, 1, 2].min", "Integer", "1"),
+    row("greatest_of_none", "numbers = [1].select { |n| n > 4 }\n    numbers.max.nil? ? \"nil\" : \"some\"", "String", r#""nil""#),
+    row("greatest_of_some", "numbers = [3, 1, 2]\n    top = numbers.max\n    top.nil? ? \"nil\" : top.to_s", "String", r#""3""#),
+    refused(row("greatest_word", "[\"b\", \"ab\"].max + [\"b\", \"ab\"].min", "String", r#""bab""#), &[Typescript]),
+    row("first_ones", "[1, 2, 3].first(2).join(\",\") + \"/\" + [1, 2, 3].first(9).join(\",\")", "String", r#""1,2/1,2,3""#),
+    row("last_ones", "[1, 2, 3].last(2).join(\",\") + \"/\" + [1, 2, 3].last(0).join(\",\")", "String", r#""2,3/""#),
+    row("first_by_value", "n = 2\n    [1, 2, 3].first(n).join(\",\") + \"/\" + [1, 2, 3].last(n).join(\",\") + \"/\" + [1, 2, 3].drop(n).join(\",\")", "String", r#""1,2/2,3/3""#),
+    row("take_and_drop", "[1, 2, 3].take(2).join(\",\") + \"/\" + [1, 2, 3].drop(2).join(\",\")", "String", r#""1,2/3""#),
+    row("select_some", "[5, 1, 7].select { |n| n > 4 }.join(\",\")", "String", r#""5,7""#),
+    row("reject_some", "[5, 1, 7].reject { |n| n > 4 }.join(\",\")", "String", r#""1""#),
+    row("select_nested", "xs = [1, 2, 3]\n    xs.select { |x| xs.select { |y| y > x }.size > 0 }.size", "Integer", "2"),
+    row("sum_nested", "[[1, 2], [3]].map { |xs| xs.sum }.join(\",\")", "String", r#""3,3""#),
+    refused(row("hash_pairs", "{ \"b\" => 1, \"a\" => 2 }.map { |k, v| \"#{k}=#{v}\" }.join(\",\")", "String", r#""b=1,a=2""#), &[Rust, Go, Elixir]),
+    refused(row("hash_values", "h = { \"b\" => 1, \"a\" => 2 }\n    h.map { |k, v| v * 2 }.sum", "Integer", "6"), &[Rust, Go, Elixir]),
+    row("abs_literal", "7.abs + -7.abs", "Integer", "14"),
+    row("abs_infix", "a = 3\n    b = 5\n    10 - (a - b).abs", "Integer", "8"),
+    row("abs_float", "f = -2.5\n    (f.abs == 2.5).to_s", "String", r#""true""#),
+    row("intersection", "([3, 1, 1, 2] & [1, 3]).join(\",\") + \"/\" + ([1, 2] & [2, 3]).size.to_s", "String", r#""3,1/1""#),
+    row("union", "([2, 1, 2] | [3, 1]).join(\",\") + \"/\" + ([\"a\", \"b\"] | [\"b\", \"c\"]).join(\",\")", "String", r#""2,1,3/a,b,c""#),
+    row("difference", "([1, 2, 2, 3] - [2]).join(\",\") + \"/\" + ([1, 2, 3] - [2]).size.to_s", "String", r#""1,3/2""#),
+    row("concat", "a = [1]\n    b = a + [2, 3]\n    \"#{a.size}#{b.size}#{([] + a).size}\"", "String", r#""131""#),
+    row("repeat", "([1, 2] * 2).join(\",\") + ([[1], [2]] * 2).size.to_s", "String", r#""1,2,1,24""#),
+    row("operators", "([1] + [2, 3] - [1]).first(1).sum", "Integer", "2"),
+    refused(row("compact_sum", "[nil, 1, 2].compact.sum", "Integer", "3"), &[Rust, Go, CSharp]),
+];
+
 /// Not on Elixir and Go, whose emit has no `rescue` that is a value: `f(-1)` raises there too.
 pub const RAISES: &[Row] = &[
+    row("first_negative", "n = -1\n    begin\n      [1, 2].first(n).size.to_s\n    rescue => e\n      \"raised\"\n    end", "String", r#""raised""#),
+    row("last_negative", "n = -1\n    begin\n      [1, 2].last(n).size.to_s\n    rescue => e\n      \"raised\"\n    end", "String", r#""raised""#),
+    row("drop_negative", "n = -1\n    begin\n      [1, 2].drop(n).size.to_s\n    rescue => e\n      \"raised\"\n    end", "String", r#""raised""#),
     row("times_negative", "n = -1\n    begin\n      \"ab\" * n\n    rescue => e\n      \"raised\"\n    end", "String", r#""raised""#),
 ];
 
@@ -116,5 +154,5 @@ pub fn app(rows: &[&Row]) -> emit_and_run::Overlay {
 /// The rows `target` translates.
 pub fn rows(target: BuildTarget) -> Vec<&'static Row> {
     let raises = if matches!(target, Elixir | Go) { &[] } else { RAISES };
-    NATIVE.iter().chain(raises).filter(|r| !r.refused.contains(&target)).collect()
+    NATIVE.iter().chain(MISSING).chain(raises).filter(|r| !r.refused.contains(&target)).collect()
 }

@@ -60,6 +60,13 @@ pub(super) fn emit(e: &Expr) -> Option<String> {
             let params: Vec<String> = block.params.iter().map(|p| escape_ident(p.as_str())).collect();
             format!("{recv}.sort {{ |{}| ({}).sign.to_i32 }}", params.join(", "), emit_expr(block.body))
         }
+        // Crystal's Array has no `filter`.
+        CoreCall::Filter { keep, .. } => {
+            let ExprNode::Send { block: Some(block), .. } = &*e.node else { return None };
+            super::expr::emit_do_block(&format!("{recv}.{}", if *keep { "select" } else { "reject" }), block)
+        }
+        CoreCall::Take { count, .. } => format!("{recv}.first({})", emit_expr(count)),
+        CoreCall::Drop { count, .. } => format!("{recv}.skip({})", emit_expr(count)),
         CoreCall::Replace(call) => {
             let (pattern, with) = match &call.pattern {
                 Pattern::Str(needle) => (needle, call.text()?),
@@ -72,6 +79,12 @@ pub(super) fn emit(e: &Expr) -> Option<String> {
         }
         CoreCall::Compare { ty: Ty::Float, other } => format!("({recv} <=> {}).try(&.to_i64)", receiver(other)),
         CoreCall::Compare { other, .. } => format!("({recv} <=> {}).to_i64", receiver(other)),
+        CoreCall::Sum { .. } => format!(
+            "{recv}.reduce({{0.0, 0.0}}) {{ |(__f, __c), __x| __t = __f + __x; {{__t, __c + (__f.abs >= __x.abs ? (__f - __t) + __x : (__x - __t) + __f)}} }}\
+             .try {{ |(__f, __c)| __f.finite? ? __f + __c : __f }}"
+        ),
+        CoreCall::Extreme { max, .. } => format!("{recv}.{}?", if *max { "max" } else { "min" }),
+        CoreCall::Abs { .. } => format!("{recv}.abs"),
         _ => return None,
     })
 }

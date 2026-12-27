@@ -1,9 +1,10 @@
 //! How Kotlin writes the calls of `emit::shared::core_calls`.
 
 use super::expr::{emit_expr, emit_lambda, emit_literal};
+use super::naming::camel;
 use super::ty::kotlin_ty;
 use crate::build_target::BuildTarget;
-use crate::emit::shared::core_calls::{CoreCall, Pattern, Replace, Replacement, block_value, is_compound, is_text, literal_count, rendered};
+use crate::emit::shared::core_calls::{CoreCall, Pattern, Replace, Replacement, block_value, is_compound, is_empty_literal, is_text, literal_count, rendered};
 use crate::expr::{Expr, ExprNode, Literal};
 use crate::ty::Ty;
 
@@ -50,7 +51,12 @@ fn replace(recv: &str, call: &Replace) -> String {
 pub(super) fn emit(e: &Expr) -> Option<String> {
     let call = rendered(BuildTarget::Kotlin, e)?;
     let ExprNode::Send { recv: Some(r), .. } = &*e.node else { return None };
-    let recv = receiver(r);
+    let elem = |list: &Expr| elem_ty(if is_empty_literal(list) { r } else { list });
+    let other = |o: &Expr| if is_empty_literal(o) { format!("mutableListOf<{}>()", elem(o)) } else { receiver(o) };
+    let recv = match &call {
+        CoreCall::Concat { other: o, .. } | CoreCall::Union { other: o, .. } if is_empty_literal(r) => format!("mutableListOf<{}>()", elem_ty(o)),
+        _ => receiver(r),
+    };
     Some(match &call {
         CoreCall::Append { elem: None, items, .. } => {
             let appends: String = items.iter().map(|i| format!("{recv} += {}; ", emit_expr(i))).collect();
@@ -87,13 +93,41 @@ pub(super) fn emit(e: &Expr) -> Option<String> {
         CoreCall::Repeat { times, .. } => format!("{recv}.let {{ __a -> List({}) {{ __a }}.flatten() }}.toMutableList()", count(times)),
         CoreCall::Replace(call) => replace(&recv, call),
         CoreCall::Compare { ty, other: o } if is_text(ty) => {
-            format!("Integer.signum(java.util.Arrays.compareUnsigned({recv}.toByteArray(), {}.toByteArray())).toLong()", receiver(o))
+            format!("Integer.signum(java.util.Arrays.compareUnsigned({recv}.toByteArray(), {}.toByteArray())).toLong()", other(o))
         }
         CoreCall::Compare { other: o, .. } => format!("{recv}.compareTo({}).toLong()", emit_expr(o)),
         CoreCall::Power { float: true, exponent } => format!("Math.pow({recv}.toDouble(), ({}).toDouble())", emit_expr(exponent)),
         CoreCall::Power { exponent, .. } => {
             format!("java.math.BigInteger.valueOf({recv}).pow(({}).toInt()).longValueExact()", emit_expr(exponent))
         }
+        CoreCall::Compact => format!("{recv}.filterNotNull().toMutableList()"),
+        CoreCall::Sum { elem: Ty::Float } => format!(
+            "run {{ var __f = 0.0; var __c = 0.0; for (__x in {recv}) {{ val __t = __f + __x; \
+             __c += if (kotlin.math.abs(__f) >= kotlin.math.abs(__x)) (__f - __t) + __x else (__x - __t) + __f; __f = __t }}; \
+             if (__f.isFinite()) __f + __c else __f }}"
+        ),
+        CoreCall::Sum { .. } => format!("{recv}.sum()"),
+        CoreCall::Extreme { max, elem, present } => {
+            let name = if *max { "max" } else { "min" };
+            let found = if is_text(elem) { format!("{recv}.{name}WithOrNull {{ __x, __y -> {BYTE_ORDER} }}") } else { format!("{recv}.{name}OrNull()") };
+            if *present { format!("{found}!!") } else { found }
+        }
+        CoreCall::Take { count: n, .. } => format!("{recv}.take({}).toMutableList()", count(n)),
+        CoreCall::TakeLast { count: n, .. } => format!("{recv}.takeLast({}).toMutableList()", count(n)),
+        CoreCall::Drop { count: n, .. } => format!("{recv}.drop({}).toMutableList()", count(n)),
+        CoreCall::Filter { keep, block, .. } => {
+            let name = if *keep { "filter" } else { "filterNot" };
+            format!("{recv}.{name} {}.toMutableList()", emit_lambda(block.params, block.body, false))
+        }
+        // Cast: the literal is a `Map<String, Any?>`, whatever its values are.
+        CoreCall::HashMap { value, block, .. } => {
+            let (k, v) = (camel(block.params[0].as_str()), camel(block.params[1].as_str()));
+            format!("{recv}.map {{ ({k}, __v) -> val {v} = __v as {}; {} }}.toMutableList()", kotlin_ty(value), emit_expr(block.body))
+        }
+        CoreCall::Concat { other: o, .. } => format!("({recv} + {}).toMutableList()", other(o)),
+        CoreCall::Difference { other: o, .. } => format!("({recv} - {}.toSet()).toMutableList()", other(o)),
+        CoreCall::Intersect { other: o, .. } => format!("{recv}.intersect({}.toSet()).toMutableList()", other(o)),
+        CoreCall::Union { other: o, .. } => format!("{recv}.union({}).toMutableList()", other(o)),
         _ => return None,
     })
 }

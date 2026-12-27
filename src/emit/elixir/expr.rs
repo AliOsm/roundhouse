@@ -2956,7 +2956,11 @@ mod tests {
         assert_eq!(emit_expr(&binop(var_t("a", Ty::Str), "+", var_t("b", Ty::Str))), "a <> b");
         assert_eq!(emit_expr(&binop(var_t("a", arr()), "+", var_t("b", arr()))), "a ++ b");
         assert_eq!(emit_expr(&binop(var_t("a", Ty::Int), "+", var_t("b", Ty::Int))), "a + b");
-        assert_eq!(emit_expr(&binop(var_t("a", arr()), "-", var_t("b", arr()))), "a -- b");
+        // Not `a -- b`: it drops one element for each of `b`, where Ruby drops every equal one.
+        assert_eq!(
+            emit_expr(&binop(var_t("a", arr()), "-", var_t("b", arr()))),
+            "(fn rh_a, rh_b -> Enum.reject(rh_a, &(&1 in rh_b)) end).(a, b)"
+        );
         assert_eq!(emit_expr(&binop(var_t("a", Ty::Int), "<", var_t("b", Ty::Int))), "a < b");
     }
 

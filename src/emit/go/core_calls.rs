@@ -4,12 +4,22 @@ use super::expr::{EmitCtx, emit_expr, emit_expr_as_value, emit_literal};
 use super::library::sanitize;
 use super::ty::{go_ty_stub, go_zero_value};
 use crate::build_target::BuildTarget;
-use crate::emit::shared::core_calls::{Block, CoreCall, Pattern, Replace, Replacement, block_value, rendered};
+use crate::emit::shared::core_calls::{Block, CoreCall, Pattern, Replace, Replacement, block_value, is_empty_literal, literal_count, rendered};
 use crate::expr::{Expr, ExprNode, Literal};
 use crate::ty::Ty;
 
 fn quoted(text: &str) -> String {
     emit_literal(&Literal::Str { value: text.to_string() })
+}
+
+fn count(ctx: &EmitCtx, n: &Expr) -> String {
+    match literal_count(n) {
+        Some(n) => n.to_string(),
+        None => format!(
+            "func(__n int64) int64 {{ if __n < 0 {{ panic(\"negative array size (or size too big)\") }}; return __n }}({})",
+            emit_expr(ctx, n)
+        ),
+    }
 }
 
 fn function(ctx: &EmitCtx, block: &Block, param: &str, result: &str, value: impl Fn(String) -> String) -> String {
@@ -55,7 +65,11 @@ pub(super) fn emit(ctx: &EmitCtx, e: &Expr) -> Option<String> {
     let call = rendered(BuildTarget::Go, e)?;
     let ExprNode::Send { recv: Some(r), .. } = &*e.node else { return None };
     let ty = |elem: &Ty| go_ty_stub(Some(elem));
-    let recv = emit_expr(ctx, r);
+    let operand = |e: &Expr, elem: &Ty| if is_empty_literal(e) { format!("[]{}{{}}", ty(elem)) } else { emit_expr(ctx, e) };
+    let recv = match &call {
+        CoreCall::Concat { elem, .. } | CoreCall::Union { elem, .. } => operand(r, elem),
+        _ => emit_expr(ctx, r),
+    };
     let copy = |elem: &Ty| format!("append([]{}{{}}, {recv}...)", ty(elem));
     Some(match &call {
         CoreCall::Append { elem: None, items, .. } => {
@@ -105,6 +119,49 @@ pub(super) fn emit(ctx: &EmitCtx, e: &Expr) -> Option<String> {
              if __b != 0 && __n/__b != __r {{ panic(\"Integer overflow\") }}; __r = __n }}; return __r }}({recv}, {})",
             emit_expr(ctx, exponent)
         ),
+        CoreCall::Sum { elem: Ty::Float } => format!(
+            "func(__a []float64) float64 {{ __f, __c := 0.0, 0.0; for _, __x := range __a {{ __t := __f + __x; \
+             if math.Abs(__f) >= math.Abs(__x) {{ __c += (__f - __t) + __x }} else {{ __c += (__x - __t) + __f }}; __f = __t }}; \
+             if math.IsInf(__f, 0) || math.IsNaN(__f) {{ return __f }}; return __f + __c }}({recv})"
+        ),
+        CoreCall::Sum { .. } => format!("func(__a []int64) int64 {{ var __s int64; for _, __x := range __a {{ __s += __x }}; return __s }}({recv})"),
+        CoreCall::Extreme { max, elem, .. } => {
+            let result = go_ty_stub(e.ty.as_ref());
+            let name = if *max { "Max" } else { "Min" };
+            format!(
+                "func(__a []{}) {result} {{ if len(__a) == 0 {{ return {} }}; return slices.{name}(__a) }}({recv})",
+                ty(elem),
+                go_zero_value(&result)
+            )
+        }
+        CoreCall::Take { elem, count: n } => {
+            format!("func(__a []{t}, __n int64) []{t} {{ return append([]{t}{{}}, __a[:min(__n, int64(len(__a)))]...) }}({recv}, {})", count(ctx, n), t = ty(elem))
+        }
+        CoreCall::Drop { elem, count: n } => {
+            format!("func(__a []{t}, __n int64) []{t} {{ return append([]{t}{{}}, __a[min(__n, int64(len(__a))):]...) }}({recv}, {})", count(ctx, n), t = ty(elem))
+        }
+        CoreCall::TakeLast { elem, count: n } => format!(
+            "func(__a []{t}, __n int64) []{t} {{ return append([]{t}{{}}, __a[max(int64(len(__a))-__n, 0):]...) }}({recv}, {})",
+            count(ctx, n),
+            t = ty(elem)
+        ),
+        CoreCall::Concat { elem, other } => format!("append({}, {}...)", copy(elem), operand(other, elem)),
+        CoreCall::Difference { elem, other } => format!(
+            "func(__a, __b []{t}) []{t} {{ __v := []{t}{{}}; for _, __x := range __a {{ if !slices.Contains(__b, __x) {{ __v = append(__v, __x) }} }}; return __v }}({recv}, {})",
+            operand(other, elem),
+            t = ty(elem)
+        ),
+        CoreCall::Intersect { elem, other } | CoreCall::Union { elem, other } => {
+            let both = matches!(call, CoreCall::Intersect { .. });
+            let (from, keep) = if both { ("__a".to_string(), "slices.Contains(__b, __x) && ") } else { (format!("append(append([]{}{{}}, __a...), __b...)", ty(elem)), "") };
+            format!(
+                "func(__a, __b []{t}) []{t} {{ __v := []{t}{{}}; for _, __x := range {from} {{ if {keep}!slices.Contains(__v, __x) {{ __v = append(__v, __x) }} }}; return __v }}({recv}, {})",
+                operand(other, elem),
+                t = ty(elem)
+            )
+        }
+        CoreCall::Abs { ty: Ty::Float } => format!("math.Abs({recv})"),
+        CoreCall::Abs { .. } => format!("func(__n int64) int64 {{ if __n < 0 {{ return -__n }}; return __n }}({recv})"),
         _ => return None,
     })
 }
