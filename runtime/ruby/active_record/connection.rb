@@ -2084,11 +2084,11 @@ module ActiveRecord
     # Rails' `increment!`: the row's own value moves by the difference, so another writer's count is kept, with no
     # validation, save callback or timestamp. With `touch:` the row's timestamps move too and `after_touch` runs, while the
     # record keeps the timestamps it holds. Not a `touch: { time: … }`.
+    # A readonly record is not refused, as Rails refuses it in the other writes.
     def increment!(attribute, by = 1, touch: nil)
       raise NotImplementedError, "increment!'s touch: with a time is not supported here" if touch.is_a?(Hash)
       raise ActiveRecordError, "cannot update a new record" if new_record?
       raise ActiveRecordError, "cannot update a destroyed record" if destroyed?
-      _raise_readonly_record_error if readonly?
       name = self.class._resolve_attribute_alias(attribute.to_s)
       increment(name, by)
       moved = self[name.to_sym] - (attribute_in_database(name) || 0)

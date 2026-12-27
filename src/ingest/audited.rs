@@ -321,7 +321,7 @@ fn auditing(args: &[Expr], settings: &Settings, key: &str) -> Result<Auditing, S
     Ok(out)
 }
 
-/// The model's own `self.primary_key =`, another opening's or an ancestor's, or else the key its table is created with.
+/// The key the model declares, or else the one its table is created with.
 fn key_of(model: &Model, app: &App) -> Symbol {
     let created = || app.schema.tables.get(&model.table.0)?.columns.iter().find(|c| c.primary_key).map(|c| c.name.clone());
     model.primary_key.clone().or_else(|| super::app::declared_primary_key(app, model)).or_else(created).unwrap_or_else(|| Symbol::from("id"))
