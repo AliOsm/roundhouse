@@ -802,6 +802,7 @@ fn lower_controllers_for_spinel_slice(
             routed_by_controller: Some(&routed),
             format_breadth,
             route_id_segments: Some(&route_ids),
+            route_slugs: None,
             inferred_params: Some(&app.inferred_method_params),
             models: &app.models,
             wrap_parameters_by_default: app.wrap_parameters_by_default,
@@ -958,7 +959,7 @@ fn analyze_and_freeze_safe_view_literals(lc: &LibraryClass, app: &App) -> (Libra
         }
         visit_view_literals(&mut m.body, app, false, &mut has_escaping, &mut frozen_cache);
     }
-    for init in &mut lc.class_ivar_initializers {
+    for init in lc.ran.variables_mut() {
         visit_view_literals(init, app, false, &mut has_escaping, &mut frozen_cache);
     }
     for call in &mut lc.unknown_calls {

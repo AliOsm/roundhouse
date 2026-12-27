@@ -205,6 +205,9 @@ pub(super) fn emit_expr(ctx: &EmitCtx, e: &Expr) -> String {
     if let Some(s) = try_string_builder(ctx, e) {
         return s;
     }
+    if let Some(s) = super::core_calls::emit(ctx, e) {
+        return s;
+    }
     match &*e.node {
         ExprNode::Lit { value } => emit_literal(value),
         ExprNode::Const { path } => {

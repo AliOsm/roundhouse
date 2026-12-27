@@ -545,6 +545,10 @@ mod built_send_subclass_app;
 mod built_send_subclass;
 #[path = "spinel_toolchain/index_with.rs"]
 mod index_with;
+#[path = "support/format_arms_app.rs"]
+mod format_arms_app;
+#[path = "spinel_toolchain/format_arms.rs"]
+mod format_arms;
 #[path = "support/controller_url_for_app.rs"]
 mod controller_url_for_app;
 #[path = "spinel_toolchain/controller_url_for.rs"]

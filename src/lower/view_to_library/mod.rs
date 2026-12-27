@@ -180,6 +180,9 @@ pub fn type_view_library_classes(
             crate::lower::typing::type_method_body(method, &classes, &empty_ivars);
         }
     }
+    if let Some(slugs) = crate::lower::route_slugs::RouteSlugs::of(app) {
+        slugs.project_classes(lcs, |method| crate::lower::typing::type_method_body(method, &classes, &empty_ivars));
+    }
 }
 
 /// Migration entry point: lower views to `LibraryFunction`s, the

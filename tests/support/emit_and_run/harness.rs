@@ -484,7 +484,7 @@ fn assert_statements_recorded(app: &roundhouse::App) {
         .library_classes
         .iter()
         .filter(|class| !class.ran.is_empty())
-        .flat_map(|class| roundhouse::class_body::unrecorded(class).map(move |(kind, statement)| (class, kind, statement.span)))
+        .flat_map(|class| roundhouse::class_body::unrecorded(class).map(move |(kind, statement)| (class, kind, statement.span())))
         .map(|(class, kind, span)| {
             let source = (span.file.0 as usize).checked_sub(1).and_then(|at| app.sources.get(at));
             let (path, text) = source.map_or(("?", ""), |f| (f.path.as_str(), f.text.get(span.start as usize..span.end as usize).unwrap_or("")));
