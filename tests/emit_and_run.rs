@@ -25388,6 +25388,10 @@ mod insert_all_partial_index;
 mod concurrent_mutable_struct_app;
 #[path = "emit_and_run/concurrent_mutable_struct.rs"]
 mod concurrent_mutable_struct;
+#[path = "support/framework_named_actions_app.rs"]
+mod framework_named_actions_app;
+#[path = "emit_and_run/framework_named_actions.rs"]
+mod framework_named_actions;
 #[path = "support/gem_binding_app.rs"]
 mod gem_binding_app;
 #[path = "emit_and_run/gem_binding.rs"]
