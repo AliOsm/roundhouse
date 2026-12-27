@@ -34,8 +34,9 @@ pub(crate) fn expand(app: &mut App) {
         let Some(job) = super::acts_as_votable::synthesize(&source, "<delayed_job>", "Delayed::Job", app) else { return };
         app.models.push(job);
     }
-    let own_delay = classes_with_delay(app);
-    let mailers = mailers(app);
+    let names = class_list(app);
+    let own_delay = classes_with_delay(app, &names);
+    let mailers = mailers(app, &names);
     let models: crate::det::HashSet<ClassId> = app.models.iter().map(|m| m.name.clone()).collect();
     crate::lower::for_each_sided_hook_body(app, &mut |owner, side, body| {
         let own = side.filter(|_| owner.is_some_and(|o| models.contains(o)));
@@ -43,18 +44,57 @@ pub(crate) fn expand(app: &mut App) {
         let theirs = |target: &Expr| match &*target.node {
             _ if own_delay.is_empty() => false,
             ExprNode::SelfRef => owner.is_none_or(|o| own_delay.contains(o.0.as_str())),
-            ExprNode::Const { path } => {
-                let name = path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("::");
-                own_delay.iter().any(|class| *class == name || class.strip_suffix(name.as_str()).is_some_and(|scope| scope.ends_with("::")))
-            }
+            ExprNode::Const { path } => own_delay.contains(&resolve(path, owner, &names)),
             _ => true,
         };
-        rewrite(body, own, &mailers, &theirs);
+        let mailer = |path: &[Symbol]| mailers.contains(&resolve(path, owner, &names));
+        rewrite(body, own, &mailer, &theirs);
     });
 }
 
+fn class_list(app: &App) -> crate::det::HashSet<String> {
+    app.library_classes.iter().map(|c| c.name.0.to_string()).chain(app.models.iter().map(|m| m.name.0.to_string())).collect()
+}
+
+/// The class a constant written in `owner` names, looked for from there outwards.
+fn resolve(path: &[Symbol], owner: Option<&ClassId>, names: &crate::det::HashSet<String>) -> String {
+    let written = path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("::");
+    if path.first().is_some_and(|s| s.as_str().is_empty()) {
+        return written;
+    }
+    let mut scope = owner.map(|o| o.0.as_str());
+    while let Some(outer) = scope {
+        let name = format!("{outer}::{written}");
+        if names.contains(&name) {
+            return name;
+        }
+        scope = outer.rsplit_once("::").map(|(outer, _)| outer);
+    }
+    written
+}
+
+fn segments(name: &str) -> Vec<Symbol> {
+    name.split("::").map(Symbol::from).collect()
+}
+
+/// The modules a model's body includes, which keep their methods.
+fn model_mixins(model: &crate::dialect::Model, names: &crate::det::HashSet<String>) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in &model.body {
+        let crate::dialect::ModelBodyItem::Unknown { expr, .. } = item else { continue };
+        let ExprNode::Send { recv: None, method, args, .. } = &*expr.node else { continue };
+        if matches!(method.as_str(), "include" | "prepend") {
+            out.extend(args.iter().filter_map(|arg| match &*arg.node {
+                ExprNode::Const { path } => Some(resolve(path, Some(&model.name), names)),
+                _ => None,
+            }));
+        }
+    }
+    out
+}
+
 /// The classes and modules that write a `delay`, and those below or including one.
-fn classes_with_delay(app: &App) -> crate::det::HashSet<String> {
+fn classes_with_delay(app: &App, names: &crate::det::HashSet<String>) -> crate::det::HashSet<String> {
     let mut found: crate::det::HashSet<String> = app
         .library_classes
         .iter()
@@ -63,13 +103,13 @@ fn classes_with_delay(app: &App) -> crate::det::HashSet<String> {
         .chain(app.models.iter().filter(|m| m.methods().any(|m| m.name.as_str() == "delay")).map(|m| m.name.0.to_string()))
         .collect();
     loop {
-        let has = |id: &ClassId| found.contains(id.0.as_str().trim_start_matches("::"));
+        let has = |id: &ClassId, of: &ClassId| found.contains(&resolve(&segments(id.0.as_str()), Some(of), names));
         let more: Vec<String> = app
             .library_classes
             .iter()
-            .filter(|c| c.parent.iter().chain(c.includes.iter()).any(has))
+            .filter(|c| c.parent.iter().chain(c.includes.iter()).any(|id| has(id, &c.name)))
             .map(|c| c.name.0.to_string())
-            .chain(app.models.iter().filter(|m| m.parent.iter().any(has)).map(|m| m.name.0.to_string()))
+            .chain(app.models.iter().filter(|m| m.parent.iter().any(|id| has(id, &m.name)) || model_mixins(m, names).iter().any(|id| found.contains(id))).map(|m| m.name.0.to_string()))
             .filter(|name| !found.contains(name))
             .collect();
         if more.is_empty() {
@@ -79,27 +119,24 @@ fn classes_with_delay(app: &App) -> crate::det::HashSet<String> {
     }
 }
 
-fn mailers(app: &App) -> crate::det::HashSet<String> {
-    let parents: crate::det::HashMap<&str, &str> =
-        app.library_classes.iter().filter_map(|c| Some((c.name.0.as_str(), c.parent.as_ref()?.0.as_str()))).collect();
+fn mailers(app: &App, names: &crate::det::HashSet<String>) -> crate::det::HashSet<String> {
+    let parents: crate::det::HashMap<&str, String> = app
+        .library_classes
+        .iter()
+        .filter_map(|c| Some((c.name.0.as_str(), resolve(&segments(c.parent.as_ref()?.0.as_str()), Some(&c.name), names))))
+        .collect();
     app.library_classes
         .iter()
         .map(|c| c.name.0.as_str())
         .filter(|name| {
             let mut at = Some(*name);
             (0..32).any(|_| {
-                let parent = at.and_then(|name| parents.get(name).copied());
-                at = parent;
-                parent.is_some_and(|p| p.trim_start_matches("::") == "ActionMailer::Base")
+                at = at.and_then(|name| parents.get(name)).map(String::as_str);
+                at == Some("ActionMailer::Base")
             })
         })
         .map(str::to_string)
         .collect()
-}
-
-/// As written, so any mailer whose name ends in it.
-fn names_mailer(name: &str, mailers: &crate::det::HashSet<String>) -> bool {
-    mailers.iter().any(|mailer| mailer == name || mailer.strip_suffix(name).is_some_and(|scope| scope.ends_with("::")))
 }
 
 fn expr(node: ExprNode) -> Expr {
@@ -138,9 +175,9 @@ fn is_option(key: &Expr) -> bool {
 }
 
 /// `own`: the side `self` is on, in a model's method.
-fn rewrite(e: &mut Expr, own: Option<MethodReceiver>, mailers: &crate::det::HashSet<String>, theirs: &impl Fn(&Expr) -> bool) {
-    e.node.for_each_child_mut(&mut |child| rewrite(child, own, mailers, theirs));
-    let Some(call) = delayed(e, own, mailers, theirs) else { return };
+fn rewrite(e: &mut Expr, own: Option<MethodReceiver>, mailer: &impl Fn(&[Symbol]) -> bool, theirs: &impl Fn(&Expr) -> bool) {
+    e.node.for_each_child_mut(&mut |child| rewrite(child, own, mailer, theirs));
+    let Some(call) = delayed(e, own, mailer, theirs) else { return };
     let span = e.span;
     let ty = e.ty.take();
     *e = call;
@@ -154,7 +191,7 @@ fn rewrite(e: &mut Expr, own: Option<MethodReceiver>, mailers: &crate::det::Hash
     place(e, span);
 }
 
-fn delayed(e: &Expr, own: Option<MethodReceiver>, mailers: &crate::det::HashSet<String>, theirs: &impl Fn(&Expr) -> bool) -> Option<Expr> {
+fn delayed(e: &Expr, own: Option<MethodReceiver>, mailer: &impl Fn(&[Symbol]) -> bool, theirs: &impl Fn(&Expr) -> bool) -> Option<Expr> {
     let ExprNode::Send { recv: Some(proxy), method: message, args, block: None, .. } = &*e.node else { return None };
     let ExprNode::Send { recv: target, method, args: options, block: None, .. } = &*proxy.node else { return None };
     if method.as_str() != "delay" {
@@ -169,7 +206,7 @@ fn delayed(e: &Expr, own: Option<MethodReceiver>, mailers: &crate::det::HashSet<
         ExprNode::Const { path } => Some(path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("::")),
         _ => None,
     };
-    if class.as_ref().is_some_and(|name| names_mailer(name, mailers)) {
+    if matches!(&*target.node, ExprNode::Const { path } if mailer(path)) {
         return None;
     }
     let options = match options.as_slice() {
@@ -187,8 +224,13 @@ fn delayed(e: &Expr, own: Option<MethodReceiver>, mailers: &crate::det::HashSet<
     // Where nothing after a variable is read can change it, it is read where it is used.
     let settled = options.iter().map(|(_, value)| value).chain(args.iter()).all(changes_nothing);
     let mut once = |value: &Expr, what: String| {
-        let variable = matches!(&*value.node, ExprNode::Var { .. } | ExprNode::Ivar { .. });
-        if repeats(value) && (settled || !variable) {
+        // Not an instance variable in any case: `delay_jobs`' Proc runs before the call reads it.
+        let reread = match &*value.node {
+            ExprNode::Var { .. } => settled,
+            ExprNode::Ivar { .. } => false,
+            _ => true,
+        };
+        if repeats(value) && reread {
             return value.clone();
         }
         let name = Symbol::from(format!("__delayed_{what}_{}", e.span.start));
@@ -243,10 +285,12 @@ pub(crate) fn refusals(app: &App) -> Vec<Diagnostic> {
     }
     let models: crate::det::HashSet<&str> = app.models.iter().map(|m| m.name.0.as_str()).collect();
     crate::lower::for_each_owned_hook_body_ref(app, &mut |owner, body| find(body, owner, app, &models, &mut out));
-    if classes_with_delay(app).is_empty() {
-        let mailers = mailers(app);
-        crate::lower::for_each_owned_hook_body_ref(app, &mut |_, body| left(body, &mailers, &mut out));
-    }
+    let names = class_list(app);
+    let mailers = mailers(app, &names);
+    let own_delay = !classes_with_delay(app, &names).is_empty();
+    crate::lower::for_each_owned_hook_body_ref(app, &mut |owner, body| {
+        left(body, &|path| mailers.contains(&resolve(path, owner, &names)), own_delay, &mut out)
+    });
     out
 }
 
@@ -257,8 +301,8 @@ const JOB_METHODS: &[&str] = &[
     "failed?", "failed", "fail!", "unlock", "lock_exclusively!", "reschedule_at", "max_attempts", "max_run_time", "destroy_failed_jobs?",
 ];
 
-fn left(e: &Expr, mailers: &crate::det::HashSet<String>, out: &mut Vec<Diagnostic>) {
-    e.node.for_each_child(&mut |child| left(child, mailers, out));
+fn left(e: &Expr, mailer: &impl Fn(&[Symbol]) -> bool, own_delay: bool, out: &mut Vec<Diagnostic>) {
+    e.node.for_each_child(&mut |child| left(child, mailer, own_delay, out));
     let ExprNode::Send { recv: Some(recv), method, .. } = &*e.node else { return };
     let job = |ty: &Option<Ty>| ty.as_ref().is_some_and(|ty| class_names(ty).iter().any(|name| name == "Delayed::Job"));
     if JOB_METHODS.contains(&method.as_str()) && job(&recv.ty) {
@@ -267,13 +311,13 @@ fn left(e: &Expr, mailers: &crate::det::HashSet<String>, out: &mut Vec<Diagnosti
     if method.as_str() != "delay" {
         return;
     }
-    let mailer = matches!(&*recv.node, ExprNode::Const { path }
-        if names_mailer(&path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("::"), mailers));
+    let mailer = matches!(&*recv.node, ExprNode::Const { path } if mailer(path));
     // Not a receiver of a known class: that `delay` is reported as a method it lacks.
     if mailer {
         out.push(Diagnostic::unsupported(e.span, None, "delayed_job", "a mailer's `delay`, whose message the gem's worker delivers, is not modeled"));
     } else if matches!(&recv.ty, None | Some(Ty::Untyped | Ty::Var { .. })) {
-        out.push(Diagnostic::unsupported(e.span, None, "delayed_job", "this form of `delay` is not modeled"));
+        let why = if own_delay { "`delay` on a value of unknown type is not modeled where a class of the app has its own `delay`" } else { "this form of `delay` is not modeled" };
+        out.push(Diagnostic::unsupported(e.span, None, "delayed_job", why));
     }
 }
 
@@ -283,6 +327,8 @@ const PAYLOAD: &[&str] = &["queue_name", "enqueue", "before", "success", "after"
 
 /// The first of [`PAYLOAD`] the class or a parent model writes on that side, or has as a column.
 fn payload_method(app: &App, class: &str, side: MethodReceiver) -> Option<&'static str> {
+    let names = class_list(app);
+    let near = |id: &ClassId, of: &ClassId| resolve(&segments(id.0.as_str()), Some(of), &names);
     let mut left = vec![(class.trim_start_matches("::").to_string(), side)];
     let mut seen = crate::det::HashSet::default();
     while let Some((name, side)) = left.pop() {
@@ -295,15 +341,18 @@ fn payload_method(app: &App, class: &str, side: MethodReceiver) -> Option<&'stat
             if let Some(found) = PAYLOAD.iter().find(|what| written(what) || (column && **what == "queue_name")) {
                 return Some(found);
             }
-            left.extend(model.parent.iter().map(|p| (p.0.to_string(), side)));
+            left.extend(model.parent.iter().map(|p| (near(p, &model.name), side)));
+            if side == MethodReceiver::Instance {
+                left.extend(model_mixins(model, &names).into_iter().map(|m| (m, side)));
+            }
         }
         for held in app.library_classes.iter().filter(|c| c.name.0.as_str() == name) {
             if let Some(found) = PAYLOAD.iter().find(|what| held.methods.iter().any(|m| m.receiver == side && m.name.as_str() == **what)) {
                 return Some(found);
             }
-            left.extend(held.parent.iter().map(|p| (p.0.to_string(), side)));
+            left.extend(held.parent.iter().map(|p| (near(p, &held.name), side)));
             if side == MethodReceiver::Instance {
-                left.extend(held.includes.iter().map(|m| (m.0.to_string(), side)));
+                left.extend(held.includes.iter().map(|m| (near(m, &held.name), side)));
             }
         }
     }

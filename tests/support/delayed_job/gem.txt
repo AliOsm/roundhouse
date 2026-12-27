@@ -3,6 +3,6 @@
 [true, 3]
 ArgumentError: job cannot be created for non-persisted rec
 [7200, 0, "default", false]
-["tag one \"now\" 1 2", "collect 9 \"x\"", "collect 8 \"proc\""]
+["tag one \"now\" 1 2", "collect 9 \"x\"", "collect 8 \"proc\"", "collect 1 \"kept\""]
 0
 nil

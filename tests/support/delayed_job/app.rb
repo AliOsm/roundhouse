@@ -85,6 +85,9 @@ class Enqueuer
     Document.delay.collect(9, "x")
     Delayed::Worker.delay_jobs = ->(delayed) { delayed.priority > 100 }
     Document.delay(priority: 1).collect(8, "proc")
+    @count = 1
+    Delayed::Worker.delay_jobs = ->(_delayed) { (@count = 9) == 0 }
+    Document.delay.collect(@count, "kept")
     Delayed::Worker.delay_jobs = true
     [RunLog.lines.inspect, (Delayed::Job.count - before).to_s, job.id.inspect]
   end

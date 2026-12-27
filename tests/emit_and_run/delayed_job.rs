@@ -24,6 +24,10 @@ fn errors_of(call: &str) -> Vec<String> {
         .write("app/views/document_mailer/ready.text.erb", "ready\n")
         .write("app/models/hooked.rb", "class Hooked < ApplicationRecord\n  self.table_name = \"documents\"\n  def scrape = nil\n  def self.collect(count, mode) = nil\n  def enqueue(job) = job.queue = \"other\"\n  def self.queue_name = \"mine\"\nend\n")
         .write("app/models/report.rb", "class Report\n  def self.queue_name = \"mine\"\n  def self.run = nil\nend\n")
+        .write("app/models/concerns/queued.rb", "module Queued\n  def queue_name = \"mine\"\nend\n")
+        .write("app/models/mixed.rb", "class Mixed < ApplicationRecord\n  self.table_name = \"documents\"\n  include Queued\n  def scrape = nil\nend\n")
+        .write("app/mailers/admin/letter.rb", "module Admin\n  class Letter < ActionMailer::Base\n    def ready = mail(to: \"a@example.com\", subject: \"a\") { |format| format.text { render plain: \"a\" } }\n  end\nend\n")
+        .write("app/models/letter.rb", "class Letter\n  def self.ready = nil\nend\n")
         .write("app/models/caller.rb", &format!("class Caller\n  def self.call(record) = {call}\n  def self.run = call(Document.create!(name: \"a\"))\nend\n"))
         .emit(BuildTarget::Ruby)
         .1
@@ -31,11 +35,15 @@ fn errors_of(call: &str) -> Vec<String> {
 
 #[test]
 fn a_form_that_is_not_carried_is_reported() {
-    assert!(errors_of("record.delay.scrape").is_empty(), "{:#?}", errors_of("record.delay.scrape"));
+    // `::Letter` and `Letter` are the plain class, whatever `Admin` has.
+    for call in ["record.delay.scrape", "::Letter.delay.ready", "Letter.delay.ready"] {
+        assert!(errors_of(call).is_empty(), "{call}: {:#?}", errors_of(call));
+    }
     let mut silent = Vec::new();
     for (call, why) in [
         ("record.delay.missing_message", "missing_message"),
         ("DocumentMailer.delay.ready(\"a\")", "a mailer's `delay`"),
+        ("Admin::Letter.delay.ready", "a mailer's `delay`"),
         ("JSON.parse(\"{}\")[\"x\"].delay.tag(\"a\", 1, deep: 2)", "this form of `delay` is not modeled"),
         ("record.delay(attempts: 3).scrape", "delay"),
         ("record.delay.tag(\"a\", 1, deep: 2)", "delay"),
@@ -47,6 +55,7 @@ fn a_form_that_is_not_carried_is_reported() {
         ("Delayed::Job.enqueue(record)", "`Delayed::Job`'s `enqueue`"),
         ("record.delay.scrape.payload_object", "`Delayed::Job`'s `payload_object`"),
         ("Report.delay.run", "its own `queue_name`"),
+        ("Mixed.create!(name: \"a\").delay.scrape", "its own `queue_name`"),
         ("RunLog.new.delay.to_s", "`delay` on RunLog is not modeled"),
     ] {
         let errors = errors_of(call);
@@ -66,8 +75,10 @@ fn an_app_s_own_delay_is_left_alone() {
         .write("db/schema.rb", include_str!("../support/delayed_job/schema.rb"))
         .write("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\n  self.abstract_class = true\nend\n")
         .write("app/models/document.rb", "class Document < ApplicationRecord\n  def scrape = nil\n  def later = delay.scrape\n  def self.collect = nil\nend\n")
+        .write("app/models/concerns/slow.rb", "module Slow\n  def delay = self\nend\n")
+        .write("app/models/note.rb", "class Note < ApplicationRecord\n  self.table_name = \"documents\"\n  include Slow\n  def scrape = \"now\"\n  def later = delay.scrape\nend\n")
         .write("app/models/kettle.rb", "class Kettle\n  def delay(minutes = 1) = self\n  def boil = \"boiled\"\n  def self.both = [new.delay.boil, new.delay(2).boil, Document.delay.collect.persisted?]\nend\n")
-        .run_ruby("got = Kettle.both + [Document.create!(name: \"a\").later.persisted?, Delayed::Job.count]\nraise got.inspect unless got == [\"boiled\", \"boiled\", true, true, 2]\n");
+        .run_ruby("got = Kettle.both + [Document.create!(name: \"a\").later.persisted?, Note.create!(name: \"b\").later, Delayed::Job.count]\nraise got.inspect unless got == [\"boiled\", \"boiled\", true, true, \"now\", 2]\n");
     run.assert_passes();
 }
 
