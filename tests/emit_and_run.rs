@@ -267,6 +267,10 @@ mod sti_belongs_to;
 mod message_translations_app;
 #[path = "emit_and_run/message_translations.rs"]
 mod message_translations;
+#[path = "support/relation_loaded_app.rs"]
+mod relation_loaded_app;
+#[path = "emit_and_run/relation_loaded.rs"]
+mod relation_loaded;
 #[path = "support/relation_merge_app.rs"]
 mod relation_merge_app;
 #[path = "emit_and_run/relation_merge.rs"]
@@ -491,6 +495,18 @@ mod superclass_respond_to;
 mod route_files_as_drawn_app;
 #[path = "emit_and_run/route_files_as_drawn.rs"]
 mod route_files_as_drawn;
+#[path = "support/argument_packets_spinel.rs"]
+mod argument_packets_spinel;
+#[path = "emit_and_run/unsaved_record.rs"]
+mod unsaved_record;
+#[path = "support/untyped_argument_app.rs"]
+mod untyped_argument_app;
+#[path = "emit_and_run/untyped_argument.rs"]
+mod untyped_argument;
+#[path = "support/untyped_query_option_app.rs"]
+mod untyped_query_option_app;
+#[path = "emit_and_run/untyped_query_option.rs"]
+mod untyped_query_option;
 #[path = "support/forwarded_untyped_param_app.rs"]
 mod forwarded_untyped_param_app;
 #[path = "emit_and_run/forwarded_untyped_param.rs"]
@@ -18005,7 +18021,7 @@ controller.params = { "back" => "http://evil.example/" }
 begin
   controller.process_action(:bounce)
   raise "open redirect ran: #{controller.location.inspect}"
-rescue ArgumentError
+rescue ActionController::Redirecting::UnsafeRedirectError
 end
 
 controller = WidgetsController.new
@@ -18032,7 +18048,7 @@ controller.request_method = "GET"
 begin
   controller.process_action(:bounce)
   raise "spoofed request.url honored: #{controller.location.inspect}"
-rescue ArgumentError
+rescue ActionController::Redirecting::UnsafeRedirectError
 end
 
 controller = WidgetsController.new
@@ -18042,7 +18058,7 @@ controller.params = { "back" => "/\\evil.example" }
 begin
   controller.process_action(:bounce)
   raise "backslash host honored: #{controller.location.inspect}"
-rescue ArgumentError
+rescue ActionController::Redirecting::UnsafeRedirectError
 end
 
 controller = WidgetsController.new
@@ -18052,7 +18068,7 @@ controller.params = { "back" => "///evil.example" }
 begin
   controller.process_action(:bounce)
   raise "triple-slash honored: #{controller.location.inspect}"
-rescue ArgumentError
+rescue ActionController::Redirecting::UnsafeRedirectError
 end
 
 controller = WidgetsController.new
@@ -18062,7 +18078,7 @@ controller.params = { "back" => "/\t/evil.example" }
 begin
   controller.process_action(:bounce)
   raise "tab host honored: #{controller.location.inspect}"
-rescue ArgumentError
+rescue ActionController::Redirecting::UnsafeRedirectError
 end
 puts "open redirect passed"
 "#)
@@ -25374,16 +25390,28 @@ mod insert_all_partial_index;
 mod concurrent_mutable_struct_app;
 #[path = "emit_and_run/concurrent_mutable_struct.rs"]
 mod concurrent_mutable_struct;
+#[path = "support/framework_named_actions_app.rs"]
+mod framework_named_actions_app;
+#[path = "emit_and_run/framework_named_actions.rs"]
+mod framework_named_actions;
 #[path = "support/gem_binding_app.rs"]
 mod gem_binding_app;
 #[path = "emit_and_run/gem_binding.rs"]
 mod gem_binding;
 
+#[path = "support/unsafe_redirect_error_app.rs"]
+mod unsafe_redirect_error_app;
+#[path = "emit_and_run/unsafe_redirect_error.rs"]
+mod unsafe_redirect_error;
 #[path = "support/flash_types_app.rs"]
 mod flash_types_app;
 #[path = "emit_and_run/flash_types.rs"]
 mod flash_types;
 
+#[path = "support/controller_response_forms_app.rs"]
+mod controller_response_forms_app;
+#[path = "emit_and_run/controller_response_forms.rs"]
+mod controller_response_forms;
 #[path = "support/token_for_include_app.rs"]
 mod token_for_include_app;
 #[path = "emit_and_run/token_for_include.rs"]
@@ -25393,3 +25421,6 @@ mod token_for_include;
 mod engine_initializer_position;
 #[path = "emit_and_run/read_local_names.rs"]
 mod read_local_names;
+
+#[path = "emit_and_run/argument_packets.rs"]
+mod argument_packets;
