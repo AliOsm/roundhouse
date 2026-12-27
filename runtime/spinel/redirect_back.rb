@@ -69,7 +69,9 @@ module ActionController
     def uri_scheme_prefix?(text)
       colon = text.index(":")
       return false if colon.nil?
-      uri_scheme?(text[0, colon].to_s)
+      scheme = text[0, colon].to_s
+      # Not left to `uri_scheme?`: its reads by index go quadratic on a long text that is not ASCII.
+      scheme.ascii_only? && uri_scheme?(scheme)
     end
 
     # Rails' `url_from(location)`: the location where it stays on this host, else nil.
