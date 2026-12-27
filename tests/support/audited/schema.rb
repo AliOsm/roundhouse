@@ -25,6 +25,7 @@ ActiveRecord::Schema.define(version: 1) do
     t.boolean "open", default: true
     t.date "opened_on"
     t.string "secret"
+    t.datetime "visited_at"
     t.datetime "created_at"
     t.datetime "updated_at"
   end

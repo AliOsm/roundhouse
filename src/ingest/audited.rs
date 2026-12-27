@@ -59,6 +59,8 @@ impl Default for Settings {
 struct Auditing {
     only: Vec<String>,
     except: Vec<String>,
+    /// What no model audits: its key, and the settings' `ignored_attributes`.
+    ignored: Vec<String>,
     on: Vec<String>,
     associated: Option<String>,
     redacted: Vec<String>,
@@ -102,9 +104,33 @@ pub(crate) fn expand<V: crate::vfs::Vfs + ?Sized>(app: &mut App, vfs: &V, dir: &
         model.body.splice(first..first, added);
     }
     answer_user(app, &settings.user_method);
+    sweep(app);
     let class: Vec<Symbol> = settings.class.split("::").map(Symbol::from).collect();
     crate::lower::for_each_emit_body(app, &mut |body| name_class(body, &class));
     Ok(())
+}
+
+/// The gem's Sweeper, which it puts around every action of `ActionController::Base` and `API`: here around those of each
+/// controller of the app that derives from one, outside its own filters.
+fn sweep(app: &mut App) {
+    for controller in &mut app.controllers {
+        let Some(parent) = controller.parent.as_ref().map(|p| p.0.to_string()) else { continue };
+        if !matches!(parent.trim_start_matches("::"), "ActionController::Base" | "ActionController::API") {
+            continue;
+        }
+        let source = format!(
+            "class {} < {parent}\n  around_action :__audited_request\n\n  def __audited_request\n    Audited.during(self) {{ yield }}\n  end\nend\n",
+            controller.name.0.as_str()
+        );
+        let (parsed, diags) = super::prism::scope(|| super::ingest_controller(source.as_bytes(), "<audited>"));
+        match parsed {
+            Ok(Some(made)) if diags.is_empty() => {
+                controller.body.splice(0..0, made.body);
+            }
+            Err(err) => survey::record(&err),
+            _ => survey::record_synthesis_failure("<audited>", "the audited sweeper", &diags),
+        }
+    }
 }
 
 /// `__audited_user` on each controller that has the app's `current_user`, for `Audited.current_user` to ask when an audit is
@@ -191,6 +217,7 @@ fn auditing(args: &[Expr], settings: &Settings) -> Result<Auditing, String> {
     let mut out = Auditing {
         only: Vec::new(),
         except: Vec::new(),
+        ignored: Vec::new(),
         on: Vec::new(),
         associated: None,
         redacted: Vec::new(),
@@ -229,10 +256,8 @@ fn auditing(args: &[Expr], settings: &Settings) -> Result<Auditing, String> {
         out.on = EVENTS.map(str::to_string).to_vec();
     }
     // `only:` alone counts where both are given.
-    if out.only.is_empty() {
-        out.except.extend(["id", "type"].map(str::to_string));
-        out.except.extend(settings.ignored.iter().cloned());
-    }
+    out.ignored = ["id", "type"].map(str::to_string).into_iter().chain(settings.ignored.iter().cloned()).collect();
+    out.except = out.ignored.iter().cloned().chain(out.except).collect();
     Ok(out)
 }
 
@@ -275,6 +300,11 @@ fn methods_of(model: &Model, auditing: &Auditing, class: &str, app: &App) -> Res
         return Err(format!("`associated_with: :{associated}` names no association or method of it"));
     }
     let table = model.table.0.as_str();
+    let left_out = if auditing.only.is_empty() {
+        format!("%w[{}]", auditing.except.join(" "))
+    } else {
+        format!("(column_names | %w[{}]) - %w[{}]", auditing.ignored.join(" "), auditing.only.join(" "))
+    };
     let kept = if auditing.only.is_empty() {
         format!("!%w[{}].include?(name)", auditing.except.join(" "))
     } else {
@@ -320,6 +350,22 @@ fn methods_of(model: &Model, auditing: &Auditing, class: &str, app: &App) -> Res
   attr_accessor :audit_version, :audit_comment
 {callbacks}
   def self.auditing_enabled = Audited.auditing?("{table}")
+
+  def self.auditing_enabled=(value)
+    Audited.switch("{table}", value)
+  end
+
+  def self.disable_auditing
+    self.auditing_enabled = false
+  end
+
+  def self.enable_auditing
+    self.auditing_enabled = true
+  end
+
+  def self.non_audited_columns = {left_out}
+
+  def self.audited_columns = column_names - non_audited_columns
 
   def self.without_auditing
     Audited.switched("{table}", false) {{ yield }}

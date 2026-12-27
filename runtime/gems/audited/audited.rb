@@ -24,6 +24,10 @@ module Audited
 
   def self.table_audited?(table) = switches.fetch(table, true)
 
+  def self.switch(table, value)
+    switches[table] = value
+  end
+
   def self.switched(table, value)
     before = table_audited?(table)
     switches[table] = value
@@ -32,23 +36,33 @@ module Audited
     switches[table] = before
   end
 
-  # As the gem's Sweeper: asked of the controller only when an audit is written.
+  # Around each action, as the gem's Sweeper. Not `ActionController::Current`, which keeps the last request's controller:
+  # what the thread does next would be written as that user's.
+  def self.during(controller)
+    before = Thread.current[:audited_controller]
+    Thread.current[:audited_controller] = controller
+    yield
+  ensure
+    Thread.current[:audited_controller] = before
+  end
+
+  # Asked of the controller only when an audit is written.
   def self.current_user
     user = audited_user
     return user unless user.nil?
 
-    controller = ActionController::Current.controller
+    controller = Thread.current[:audited_controller]
     controller.nil? ? nil : controller.__audited_user
   end
 
   def self.request_uuid
-    request = ActionController::Current.request
-    request.nil? ? nil : request.uuid
+    controller = Thread.current[:audited_controller]
+    controller.nil? ? nil : controller.request.uuid
   end
 
   def self.remote_address
-    request = ActionController::Current.request
-    request.nil? ? nil : request.remote_ip
+    controller = Thread.current[:audited_controller]
+    controller.nil? ? nil : controller.request.remote_ip
   end
 end
 

@@ -53,6 +53,13 @@ class Recorder
     shop.save!
     lines << "a comment alone #{shop.audit_comment.inspect}"
     trail(lines)
+    shop.touch(:visited_at)
+    touched = ShopAudit.last.audited_changes
+    lines << "touch #{touched.keys} #{touched["visited_at"].first.inspect} #{touched["visited_at"].last.nil?}"
+    @seen = ShopAudit.maximum(:id)
+    shop.touch
+    lines << "touch of no audited column"
+    trail(lines)
     item = shop.items.create!(label: "a", price: 1)
     item.update!(price: 2)
     lines << "an item"
@@ -63,6 +70,7 @@ class Recorder
     label.destroy!
     lines << "only and on"
     trail(lines)
+    shop.update_columns(visited_at: nil)
     shop.reload.destroy!
     lines << "destroy"
     trail(lines)
@@ -83,6 +91,10 @@ class Recorder
     shop.save_without_auditing
     shop.without_auditing { shop.update!(name: "unseen too") }
     lines << (ShopAudit.count - before).to_s
+    Item.disable_auditing
+    shop.items.create!(label: "off")
+    Item.enable_auditing
+    lines << [Item.auditing_enabled, Item.non_audited_columns.sort, Label.audited_columns, Label.non_audited_columns.sort].inspect
     shop.audits.create(action: "update", comment: "touch by other model")
     last = shop.audits.last
     lines << [last.comment, last.version, last.audited_changes, last.request_uuid.to_s.length].inspect

@@ -72,10 +72,10 @@ fn an_audit_names_the_request_s_user() {
         .write("app/controllers/shops_controller.rb", "class ShopsController < ApplicationController\n  def create\n    Shop.create!(name: \"web\") if params[:save]\n    head :created\n  end\nend\n")
         .write("app/controllers/plain_controller.rb", "class PlainController < ActionController::Base\n  skip_forgery_protection\n\n  def create\n    Shop.create!(name: \"plain\")\n    head :created\n  end\nend\n")
         .write(
-            "test/integration/audits_test.rb",
+            "test/controllers/shops_controller_test.rb",
             r#"require "test_helper"
 
-class AuditsTest < ActionDispatch::IntegrationTest
+class ShopsControllerTest < ActionDispatch::IntegrationTest
   test "who, where from and which request" do
     user = User.create!(name: "ann")
     post "/shops", params: { user: "ann" }
@@ -98,6 +98,6 @@ class AuditsTest < ActionDispatch::IntegrationTest
 end
 "#,
         )
-        .run_test("test/integration/audits_test.rb");
+        .run_test("test/controllers/shops_controller_test.rb");
     run.assert_passes();
 }
