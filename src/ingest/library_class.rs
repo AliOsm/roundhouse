@@ -299,6 +299,7 @@ pub fn class_eval_openings(source: &[u8], file: &str) -> IngestResult<Vec<ClassE
             Ok(body) => body,
             Err(_) => continue,
         };
+        ran.take_calls(unknown_calls);
         let (bare_constants, rooted_constants) = constant_reads(&statements.as_node());
         let opening = LibraryClass {
             includes,
@@ -306,7 +307,6 @@ pub fn class_eval_openings(source: &[u8], file: &str) -> IngestResult<Vec<ClassE
             methods,
             constants,
             conditional_definitions,
-            unknown_calls,
             ..LibraryClass::new(owner)
         };
         out.push(ClassEvalOpening { start: node.location().start_offset() as u32, phase, opening, bare_constants, rooted_constants });
@@ -967,11 +967,10 @@ fn ingest_library_classes_impl(
                 // The emitter interleaves these declarations by their source spans.
                 for mut reopening in out.extract_if(.., |other| other.name == class.name) {
                     class.methods.extend(reopening.methods);
-                    for call in &mut reopening.unknown_calls {
+                    for call in reopening.ran.calls_mut() {
                         call.decisions |= crate::expr::REPLAYED_CLASS_BODY;
                     }
                     class.constants.extend(reopening.constants);
-                    class.unknown_calls.extend(reopening.unknown_calls);
                     class.ran.insert(reopening.ran.into_statements());
                 }
                 crate::class_body::record(&mut class);
@@ -1388,7 +1387,7 @@ fn data_class(statement: &ruby_prism::Node<'_>, scope: Option<&ClassId>, file: &
             call.decisions |= crate::expr::REPLAYED_CLASS_BODY;
         }
     }
-    
+    ran.take_calls(unknown_calls);
     Ok(Some(LibraryClass {
         includes,
         include_spans, include_statements, ran,
@@ -1401,7 +1400,6 @@ fn data_class(statement: &ruby_prism::Node<'_>, scope: Option<&ClassId>, file: &
         }),
         constants,
         conditional_definitions,
-        unknown_calls,
         ..LibraryClass::new(owner)
     }))
 }
@@ -1993,6 +1991,7 @@ pub(super) fn library_class_and_struct_base(
         .map(|(members, keyword_init)| struct_base_class(&owner, members, *keyword_init))
         .or(data_base);
     take_class_ivar_initializers(&mut unknown_calls).into_iter().for_each(|write| ran.take(write));
+    ran.take_calls(unknown_calls);
     Ok((
         LibraryClass {
             parent,
@@ -2008,7 +2007,6 @@ pub(super) fn library_class_and_struct_base(
             methods,
             constants,
             conditional_definitions,
-            unknown_calls,
             ..LibraryClass::new(owner)
         },
         base,
@@ -3469,8 +3467,8 @@ fn struct_constant_class(owner: &ClassId, spec: StructConstant<'_>, file: &str) 
         class.includes.extend(body.includes);
         class.include_spans.extend(body.include_spans);
         class.constants.extend(body.constants);
-        class.unknown_calls.extend(body.unknown_calls);
         class.ran = body.ran;
+        class.ran.take_calls(body.unknown_calls);
     }
     Ok(base.into_iter().chain([class]).collect())
 }
@@ -3531,7 +3529,7 @@ pub(super) fn library_class_from_module_node_with_scope(
     take_class_ivar_initializers(&mut unknown_calls).into_iter().for_each(|write| ran.take(write));
     let mut methods = methods;
     drop_followed_autoload_registrations(module, &mut methods);
-    
+    ran.take_calls(unknown_calls);
     Ok(LibraryClass {
         is_module: true,
         includes,
@@ -3539,7 +3537,6 @@ pub(super) fn library_class_from_module_node_with_scope(
         methods,
         constants,
         conditional_definitions,
-        unknown_calls,
         ..LibraryClass::new(owner)
     })
 }
@@ -6100,7 +6097,7 @@ fn walk_decl_body_hosted<'pr>(
                 let (parsed, _) = super::prism::scope(|| super::ingest_library_classes(wrapped.as_bytes(), file));
                 let mut classes = parsed?;
                 let Some(class) = classes.pop() else { continue };
-                (wrapped, (class.includes, class.include_spans, class.include_statements, class.unknown_calls, class.methods, class.constants))
+                (wrapped, (class.includes, class.include_spans, class.include_statements, class.ran.calls().cloned().collect(), class.methods, class.constants))
             }
         };
         // The string's `included` blocks, at their offsets in it, and a span inside the loop's own for them and the

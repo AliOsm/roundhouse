@@ -717,8 +717,11 @@ pub(crate) fn lower_controllers_with_arel_views_assocs_routes_and_relation_slots
             parent_span: controller.parent_span,
             methods,
             constants: collect_class_constants(controller),
-            unknown_calls: collect_delegate_calls(controller),
-            ran: class_variables(controller),
+            ran: {
+                let mut ran = class_variables(controller);
+                ran.take_calls(collect_delegate_calls(controller));
+                ran
+            },
             ..LibraryClass::new(controller.name.clone())
         };
         let forwarders = crate::ingest::delegate::expand_delegates_in_class(&mut lc);
@@ -796,8 +799,11 @@ pub fn lower_controller_to_library_class(controller: &Controller) -> LibraryClas
         parent_span: controller.parent_span,
         methods,
         constants: collect_class_constants(controller),
-        unknown_calls: collect_delegate_calls(controller),
-        ran: class_variables(controller),
+        ran: {
+            let mut ran = class_variables(controller);
+            ran.take_calls(collect_delegate_calls(controller));
+            ran
+        },
         ..LibraryClass::new(controller.name.clone())
     };
     let forwarders = crate::ingest::delegate::expand_delegates_in_class(&mut lc);

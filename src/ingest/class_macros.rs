@@ -572,7 +572,6 @@ pub(crate) fn expand_class_macros(app: &mut App, sources: &[SourceFile], mention
         let mut failed: HashSet<Symbol> = HashSet::default();
         // By the call: its index, and what it ran on the class, in order.
         let mut ran_at: Vec<(usize, Span, Vec<BodyStatement>)> = Vec::new();
-        let mut replayed_at: HashMap<usize, Vec<Expr>> = HashMap::default();
         for (index, expr) in lc.calls().enumerate() {
             let mut made: Vec<LibraryClass> = Vec::new();
             let ExprNode::Send { recv, method, args, block, .. } = &*expr.node else { continue };
@@ -730,9 +729,10 @@ pub(crate) fn expand_class_macros(app: &mut App, sources: &[SourceFile], mention
                 // Statements and methods in the order the run came to them, after the call's own arguments.
                 let at = expr.span.end;
                 let ran_as = |e: &Expr| e.cold().macro_step.map_or(0, |step| step.index as usize);
-                let listed = slots.iter().map(|(_, value)| value).chain(&replays).map(|e| {
-                    (ran_as(e), BodyItem::Listed { span: e.span, step: e.cold().macro_step })
+                let listed = slots.iter().map(|(_, value)| {
+                    (ran_as(value), BodyItem::Listed { span: value.span, step: value.cold().macro_step })
                 });
+                let listed = listed.chain(replays.into_iter().map(|call| (ran_as(&call), BodyItem::Call(call))));
                 let writes = ivar_writes.into_iter().map(|e| (ran_as(&e), BodyItem::Variable(e)));
                 let statements = listed.chain(writes).map(|(i, item)| (i, BodyStatement { item, at }));
                 let methods = run.methods.iter().filter(|m| !m.name_span.is_synthetic())
@@ -741,9 +741,6 @@ pub(crate) fn expand_class_macros(app: &mut App, sources: &[SourceFile], mention
                 ran.sort_by_key(|(index, _)| *index);
                 let ran = ran.into_iter().map(|(_, statement)| statement).collect();
                 ran_at.push((index, expr.span, ran));
-                if !replays.is_empty() {
-                    replayed_at.insert(index, replays);
-                }
                 slot_constants.extend(slots);
                 Ok(())
             });
@@ -797,19 +794,12 @@ pub(crate) fn expand_class_macros(app: &mut App, sources: &[SourceFile], mention
         lc.methods.retain(|m| !(m.receiver == MethodReceiver::Class && spent.contains(&m.name)) && !added.iter().any(|a| a.name == m.name && a.receiver == m.receiver));
         lc.methods.extend(added);
         lc.constants.extend(slot_constants);
+        // A call taken in without running anything goes; the others are replaced by what they ran.
+        let replaced: HashSet<usize> = ran_at.iter().map(|(index, ..)| *index).collect();
+        lc.remove_calls(&consumed.difference(&replaced).copied().collect::<Vec<_>>());
         for (_, call, ran) in ran_at {
             lc.ran.replace(call, ran);
         }
-        let calls = std::mem::take(&mut lc.unknown_calls);
-        lc.unknown_calls = calls
-            .into_iter()
-            .enumerate()
-            .flat_map(|(i, e)| match replayed_at.remove(&i) {
-                Some(replays) => replays,
-                None if consumed.contains(&i) => Vec::new(),
-                None => vec![e],
-            })
-            .collect();
     }
     app.library_classes.extend(made_added);
     // On the class itself: the first declaration of it, where its own methods are.
@@ -4239,10 +4229,10 @@ fn made_class(owner: &ClassId, name: &Symbol, base: &[Symbol], body: bool, call:
     class.include_spans = decl.include_spans;
     class.include_statements = decl.include_statements;
     class.ran = decl.ran;
+    class.ran.take_calls(decl.unknown_calls);
     class.methods = decl.methods;
     class.constants = decl.constants;
     class.conditional_definitions = decl.conditional_definitions;
-    class.unknown_calls = decl.unknown_calls;
     Ok(class)
 }
 

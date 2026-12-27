@@ -757,7 +757,6 @@ impl<'a> Merge<'a> {
             }
         } else if callable.takes(self.app, call) {
             self.taken.push(call.span);
-            self.ran.push(BodyItem::Listed { span: call.span, step: None });
             // Not by `==`, which leaves the span out: a block may write one statement twice.
             // Also skip when `library_concern_items` already carried this named visibility
             // directive onto `self.class()` as an `INHERITED_VISIBILITY` marker (whose span
@@ -807,11 +806,14 @@ impl<'a> Merge<'a> {
                             })
                     }
             );
-            if !already_carried_visibility
-                && !self.class().calls().any(|c| c.span == call.span && c == call)
-            {
-                self.class_mut().add_call(call.clone());
-            }
+            let same = |c: &Expr| c.span == call.span && c == call;
+            let taken = self.class().calls().any(same)
+                || self.ran.iter().any(|item| matches!(item, BodyItem::Call(c) if same(c)));
+            self.ran.push(if already_carried_visibility || taken {
+                BodyItem::Listed { span: call.span, step: None }
+            } else {
+                BodyItem::Call(call.clone())
+            });
         }
     }
 }

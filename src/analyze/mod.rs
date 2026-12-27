@@ -1920,7 +1920,7 @@ impl Analyzer {
                 if known { continue; }
                 if let Some(info) = self.classes.get_mut(&class.name) { info.unresolved_include = true; }
                 let detail = format!("{} includes unresolved {}", class.name.0, included.0);
-                if class.unknown_calls.iter().any(|call| matches!(&call.diagnostic(),
+                if class.ran.calls().any(|call| matches!(&call.diagnostic(),
                     Some(crate::diagnostic::DiagnosticKind::Unsupported { construct, detail: old, .. })
                     if construct.as_str() == "include" && old == &detail)) { continue; }
                 // The call's own span, carried alongside `includes` since
@@ -1932,7 +1932,7 @@ impl Analyzer {
                 refusal.set_diagnostic(Some(crate::diagnostic::DiagnosticKind::Unsupported {
                     target: None, construct: Symbol::from("include"), detail,
                 }));
-                class.unknown_calls.push(refusal);
+                class.ran.add_call(refusal);
             }
         }
         for model in &mut app.models {
@@ -9412,7 +9412,7 @@ fn constant_predicates(app: &App) -> HashMap<(ClassId, Symbol), bool> {
         for (_, val) in &c.constants {
             record_dynamic_defs(val, &mut defs);
         }
-        for call in &c.unknown_calls {
+        for call in c.calls() {
             record_dynamic_defs(call, &mut defs);
         }
     }
@@ -9430,7 +9430,7 @@ fn constant_predicates(app: &App) -> HashMap<(ClassId, Symbol), bool> {
             for (_, val) in &c.constants {
                 record_dynamic_defs(val, &mut defs);
             }
-            for call in &c.unknown_calls {
+            for call in c.calls() {
                 record_dynamic_defs(call, &mut defs);
             }
         }

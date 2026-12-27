@@ -124,7 +124,7 @@ fn opening(name: String, includes: Vec<ClassId>, include_spans: Vec<Span>, const
         includes,
         include_spans,
         constants,
-        unknown_calls,
+        ran: crate::class_body::ClassBody::of_calls(unknown_calls),
         ..LibraryClass::new(ClassId(Symbol::from(name)))
     }
 }

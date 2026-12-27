@@ -203,9 +203,7 @@ fn spell_static_splats(app: &mut crate::App) {
     }
     for (ci, ui, run) in evaluations.into_iter().rev() {
         let lc = &mut app.library_classes[ci];
-        let Some(next) = lc.calls().nth(ui).map(|call| call.span) else { continue };
         lc.insert_calls(ui, [run]);
-        crate::class_body::record_before(lc, next);
     }
 }
 

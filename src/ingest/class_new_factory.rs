@@ -57,7 +57,7 @@ pub(super) fn constant_classes(
         // A block the class-body walk refuses stays a constant, as before.
         let Ok(DeclBody {
             includes,
-            include_spans, include_statements, ran,
+            include_spans, include_statements, mut ran,
             methods,
             constants,
             unknown_calls,
@@ -67,6 +67,7 @@ pub(super) fn constant_classes(
         else {
             continue;
         };
+        ran.take_calls(unknown_calls);
         out.push((
             name,
             LibraryClass {
@@ -77,7 +78,6 @@ pub(super) fn constant_classes(
                 methods,
                 constants,
                 conditional_definitions,
-                unknown_calls,
                 ..LibraryClass::new(id)
             },
         ));

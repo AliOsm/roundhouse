@@ -22716,6 +22716,8 @@ mod included_block_attribute_writes;
 mod included_block_app;
 #[path = "emit_and_run/included_block_statements.rs"]
 mod included_block_statements;
+#[path = "emit_and_run/concern_call_order.rs"]
+mod concern_call_order;
 #[path = "emit_and_run/controller_surface.rs"]
 mod controller_surface;
 #[path = "emit_and_run/rack_attack.rs"]

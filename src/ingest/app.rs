@@ -6875,7 +6875,7 @@ fn class_methods_includes(app: &mut App, carriers: &mut Vec<ConcernClassMethodSp
         });
     for lc in app.library_classes.iter_mut().filter(|c| c.is_module) {
         let mut dropped = Vec::new();
-        for (index, call) in lc.unknown_calls.iter().enumerate() {
+        for (index, call) in lc.ran.calls().enumerate() {
             let ExprNode::Send { args, .. } = &*call.node else { continue };
             if call.decisions & crate::expr::CLASS_METHODS_INCLUDE == 0 {
                 continue;

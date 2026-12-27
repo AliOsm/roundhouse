@@ -38,7 +38,7 @@ pub(super) fn mark(app: &mut App) {
     for lc in app.library_classes.iter_mut().filter(|lc| lc.origin.is_none()) {
         let owner = lc.name.0.as_str().to_string();
         let mut extended: Vec<String> = Vec::new();
-        for expr in &mut lc.unknown_calls {
+        for expr in lc.ran.calls_mut() {
             let ExprNode::Send { recv, method, args, block: None, .. } = &*expr.node else { continue };
             if !recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef)) || expr.span.is_synthetic() {
                 continue;

@@ -1716,7 +1716,7 @@ fn view_component_slots<V: crate::vfs::Vfs + ?Sized>(app: &mut App, vfs: &V, pat
                 lc.methods.push(method);
             }
         }
-        for mut call in generated.unknown_calls {
+        for mut call in generated.ran.calls().cloned().collect::<Vec<_>>() {
             synthetic_constants(&mut call);
             if let Some(first) = first {
                 call.span = crate::span::Span { file: first.file, start: first.start.saturating_sub(1), end: first.start.saturating_sub(1) };

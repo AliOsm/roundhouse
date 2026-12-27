@@ -48,8 +48,8 @@ pub(super) fn splice(
         // they cannot be marked as body statements or replayed on helper modules whose instance
         // methods are promoted to module functions.
         if lc.is_module {
-            let LibraryClass { methods, unknown_calls, .. } = &mut app.library_classes[i];
-            unknown_calls.retain(|c| !is_local_only_marker(c, methods));
+            let LibraryClass { methods, ran, .. } = &mut app.library_classes[i];
+            ran.retain_calls(|c| !is_local_only_marker(c, methods));
             continue;
         }
         // An `include` in the block mixes into the includer, and the module
@@ -361,7 +361,7 @@ pub(super) fn splice(
         // overrides an earlier opening's concern-hidden method).
         let mut local_markers: Vec<Expr> = Vec::new();
         let methods_snapshot = &lc.methods;
-        lc.unknown_calls.retain(|c| {
+        lc.ran.retain_calls(|c| {
             if is_local_only_marker(c, methods_snapshot) {
                 local_markers.push(c.clone());
                 false

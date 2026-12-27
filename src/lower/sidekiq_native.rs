@@ -1997,7 +1997,7 @@ pub const RETRIES_EXHAUSTED: &str = "__sidekiq_retries_exhausted";
 pub fn take_retry_blocks(lc: &mut LibraryClass) -> Vec<Expr> {
     let mut refused = Vec::new();
     let mut methods = Vec::new();
-    lc.unknown_calls.retain(|call| {
+    lc.ran.retain_calls(|call| {
         let ExprNode::Send { recv: None, method, args, block, .. } = &*call.node else { return true };
         let (name, fill): (&str, &[&str]) = match method.as_str() {
             "sidekiq_retry_in" => (RETRY_IN, &["count", "exception", "msg"]),

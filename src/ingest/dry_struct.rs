@@ -323,7 +323,7 @@ fn expand_nested(
             }
             created.push(LibraryClass {
                 parent: Some(crate::ident::ClassId(Symbol::from("Dry::Struct"))),
-                unknown_calls,
+                ran: crate::class_body::ClassBody::of_calls(unknown_calls),
                 ..LibraryClass::new(crate::ident::ClassId(Symbol::from(full.as_str())))
             });
             let span = call.span;

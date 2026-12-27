@@ -20470,7 +20470,7 @@ fn apply_model_filter_attributes(lcs: &mut [LibraryClass], app: &App) {
         if let Ok(mut ms) = crate::runtime_src::parse_methods(&assign_src)
             && let Some(m) = ms.pop()
         {
-            lc.unknown_calls.push(m.body);
+            lc.insert_calls(usize::MAX, [m.body]);
         }
         let reg_src = if has_replace {
             format!(
@@ -20484,7 +20484,7 @@ fn apply_model_filter_attributes(lcs: &mut [LibraryClass], app: &App) {
         if let Ok(mut ms) = crate::runtime_src::parse_methods(&reg_src)
             && let Some(m) = ms.pop()
         {
-            lc.unknown_calls.push(m.body);
+            lc.insert_calls(usize::MAX, [m.body]);
         }
     }
 }
