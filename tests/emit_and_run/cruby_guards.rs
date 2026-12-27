@@ -46,6 +46,7 @@ mounted = ActionDispatch::Request.new({ "SCRIPT_NAME" => "/tenant", "PATH_INFO" 
 raise mounted.path unless mounted.path == "/tenant"
 
 gone = Article.create!(title: "soon gone", body: "a body long enough to pass")
+GreetJob.queue_adapter = :test
 GreetJob.perform_later(gone)
 gone.destroy
 ActiveJob.perform_held([])
