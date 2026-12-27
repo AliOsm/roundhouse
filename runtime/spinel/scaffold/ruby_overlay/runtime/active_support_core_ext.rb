@@ -1370,6 +1370,14 @@ unless ERB::Util.respond_to?(:json_escape)
     def self.json_escape(s)
       ActiveSupport.json_escape(s.to_s)
     end
+
+    def self.html_escape_once(s)
+      SafeString.new(ActionView::ViewHelpers.html_escape_once(s))
+    end
+
+    def self.xml_name_escape(name)
+      ActionView::ViewHelpers.xml_name_escape(name.to_s)
+    end
   end
 end
 
