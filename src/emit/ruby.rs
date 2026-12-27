@@ -962,7 +962,7 @@ fn analyze_and_freeze_safe_view_literals(lc: &LibraryClass, app: &App) -> (Libra
     for init in lc.ran.variables_mut() {
         visit_view_literals(init, app, false, &mut has_escaping, &mut frozen_cache);
     }
-    for call in &mut lc.unknown_calls {
+    for call in lc.calls_mut() {
         visit_view_literals(call, app, false, &mut has_escaping, &mut frozen_cache);
     }
     for cd in &mut lc.conditional_definitions {

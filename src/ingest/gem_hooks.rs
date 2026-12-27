@@ -133,7 +133,7 @@ fn devise_calls(app: &App) -> Vec<(&str, &[Expr])> {
         }
     }
     for class in &app.library_classes {
-        for call in &class.unknown_calls {
+        for call in class.calls() {
             if let Some(args) = is_devise(call) {
                 out.push((class.name.0.as_str(), args));
             }
@@ -524,7 +524,7 @@ pub(super) fn devise_strategy_class(app: &App, class: &str, ivars: &HashMap<Stri
     };
     let wanted = camelize(&name);
     let named = |c: &crate::dialect::LibraryClass| {
-        c.unknown_calls.iter().any(|call| matches!(&*call.node, ExprNode::Send { recv: None, method, args, .. }
+        c.calls().any(|call| matches!(&*call.node, ExprNode::Send { recv: None, method, args, .. }
             if method.as_str() == "option" && matches!(args.as_slice(), [k, v]
                 if matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "name")
                 && (matches!(&*v.node, ExprNode::Lit { value: Literal::Str { value } } if *value == name)
@@ -1424,12 +1424,13 @@ fn take_inline_erb_template(app: &mut App, class: &crate::ident::ClassId) -> Opt
         }
     }
     for lc in app.library_classes.iter_mut().filter(|c| &c.name == class) {
-        let at = lc.unknown_calls.iter().position(|call| {
+        let at = lc.calls().position(|call| {
             matches!(&*call.node, ExprNode::Send { recv: None, method, args, .. }
                 if method.as_str() == "erb_template" && matches!(args.as_slice(), [arg] if text(arg).is_some()))
         });
         if let Some(at) = at {
-            let call = lc.unknown_calls.remove(at);
+            let call = lc.calls().nth(at).cloned()?;
+            lc.remove_calls(&[at]);
             let ExprNode::Send { args, .. } = &*call.node else { unreachable!() };
             return text(&args[0]);
         }
@@ -1720,7 +1721,7 @@ fn view_component_slots<V: crate::vfs::Vfs + ?Sized>(app: &mut App, vfs: &V, pat
             if let Some(first) = first {
                 call.span = crate::span::Span { file: first.file, start: first.start.saturating_sub(1), end: first.start.saturating_sub(1) };
             }
-            lc.unknown_calls.push(call);
+            lc.add_call(call);
         }
     }
     for (_, _, mut call, lambda, _) in calls {
@@ -1728,7 +1729,7 @@ fn view_component_slots<V: crate::vfs::Vfs + ?Sized>(app: &mut App, vfs: &V, pat
         let written = |e: &Expr| matches!(&*e.node, ExprNode::Send { method, .. } if matches!(method.as_str(), "renders_one" | "renders_many"));
         // Not the first copy alone: the class body and the macro expansion each keep the call, and an unmarked one is reported dropped.
         let mut kept = false;
-        for written_call in lc.unknown_calls.iter_mut().filter(|u| written(u) && u.span == call.span) {
+        for written_call in lc.calls_mut().filter(|u| written(u) && u.span == call.span) {
             if lambda.is_some() {
                 *written_call = call.clone();
             }
@@ -1736,7 +1737,7 @@ fn view_component_slots<V: crate::vfs::Vfs + ?Sized>(app: &mut App, vfs: &V, pat
             kept = true;
         }
         if !kept {
-            lc.unknown_calls.push(call);
+            lc.add_call(call);
         }
     }
 }
@@ -2314,7 +2315,7 @@ fn slots_hold_components_alone(app: &App) -> bool {
     app.library_classes.iter().filter(|c| !c.is_module && renders_as_component(app, &c.name)).all(|class| {
         let written = |name: &str| class.methods.iter().any(|m| m.name.as_str() == name);
         // Not a slot whose methods `view_component_slots` did not write: what it holds is not read here.
-        let read = class.unknown_calls.iter().all(|call| match &*call.node {
+        let read = class.calls().all(|call| match &*call.node {
             ExprNode::Send { method, args, .. } if matches!(method.as_str(), "renders_one" | "renders_many") => match args.as_slice() {
                 [name] => matches!(&*name.node, ExprNode::Lit { value: Literal::Sym { .. } }),
                 [name, _] => match &*name.node {

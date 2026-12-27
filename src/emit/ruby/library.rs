@@ -433,14 +433,14 @@ pub(super) fn emit_library_class_decls(app: &App) -> Vec<EmittedFile> {
     // `INHERITED_VISIBILITY` markers serially before `par_render::map` so
     // worker threads never call `build_methods` (which draws read IDs).
     let lowered_models: Vec<LibraryClass> = if app.models.is_empty()
-        || !lcs.iter().any(|lc| lc.unknown_calls.iter().any(|c| c.decisions & crate::expr::INHERITED_VISIBILITY != 0))
+        || !lcs.iter().any(|lc| lc.calls().any(|c| c.decisions & crate::expr::INHERITED_VISIBILITY != 0))
     {
         Vec::new()
     } else {
         let mut needed: crate::det::HashSet<ClassId> = crate::det::HashSet::default();
         let mut queue: Vec<ClassId> = lcs
             .iter()
-            .filter(|lc| lc.unknown_calls.iter().any(|c| c.decisions & crate::expr::INHERITED_VISIBILITY != 0))
+            .filter(|lc| lc.calls().any(|c| c.decisions & crate::expr::INHERITED_VISIBILITY != 0))
             .flat_map(|lc| lc.parent.iter().cloned().chain(lc.includes.iter().cloned()))
             .collect();
         while let Some(cur) = queue.pop() {
@@ -797,7 +797,7 @@ fn order_unranked_openings<'a>(roots: &mut [(&'a LibraryClass, Vec<&'a LibraryCl
                 let empty_guard = BTreeSet::new();
                 for value in lc.constants.iter().map(|(_, v)| v)
                     .chain(lc.ran.variables())
-                    .chain(&lc.unknown_calls)
+                    .chain(lc.calls())
                 {
                     walk_opening_load_time_paths(value, MethodReceiver::Class, &empty_guard, None, &mut ctx);
                 }
@@ -849,7 +849,7 @@ fn order_unranked_openings<'a>(roots: &mut [(&'a LibraryClass, Vec<&'a LibraryCl
                     };
                     for value in kid.constants.iter().map(|(_, v)| v)
                         .chain(kid.ran.variables())
-                        .chain(&kid.unknown_calls)
+                        .chain(kid.calls())
                     {
                         walk_opening_load_time_paths(value, MethodReceiver::Class, &empty_guard, None, &mut kctx);
                     }
@@ -1101,7 +1101,7 @@ fn hoist_nested_superclasses<'a>(roots: &mut [(&'a LibraryClass, Vec<&'a Library
                     let base = roots[later_slot].1[base_idx];
                     if base.is_module
                         || base.ran.has_variables()
-                        || !base.unknown_calls.is_empty()
+                        || base.has_calls()
                         || !base.conditional_definitions.is_empty()
                         || base.methods.iter().any(|m| {
                             matches!(m.name.as_str(), "method_added" | "singleton_method_added" | "inherited")
@@ -3226,7 +3226,7 @@ struct NestedBlock {
 fn nested_dependencies(kid: &LibraryClass, kids: &[&LibraryClass]) -> BTreeSet<String> {
     let mut paths = BTreeSet::new();
     for value in kid.constants.iter().map(|(_, value)| value)
-        .chain(kid.ran.variables()).chain(&kid.unknown_calls)
+        .chain(kid.ran.variables()).chain(kid.calls())
     {
         walk_load_time_paths(value, kid, &mut BTreeSet::new(), &mut paths);
     }
@@ -15583,8 +15583,7 @@ fn emit_library_class_decl_inner(
     // A `Data.define` block is source too: its `@ivar` writes and
     // constants run in the order that the block gives them.
     let replayed_in_place: Vec<&Expr> = lc
-        .unknown_calls
-        .iter()
+        .calls()
         .filter(|call| {
             (call.decisions & (crate::expr::REPLAYED_CLASS_BODY | crate::expr::CONSTANT_STATEMENT) != 0
                 || (call.decisions & crate::expr::BODY_STATEMENT != 0 && super::expr::carries_body_statements())
@@ -15598,8 +15597,7 @@ fn emit_library_class_decl_inner(
     // source-ordered bodies, and a constant write must not move includes
     // or a gem DSL. The call is span-sorted into the constant list below.
     let constant_calls: Vec<&Expr> = lc
-        .unknown_calls
-        .iter()
+        .calls()
         .filter(|call| !call.span.is_synthetic() && constant_defining_class_call(app, classes, lc, call))
         .collect();
     let ordered_body = (lc.origin.is_none() || lc.data_define().is_some())
@@ -15770,7 +15768,7 @@ fn emit_library_class_decl_inner(
         let path = PathBuf::from(format!("{anchor}.rb"));
         let dir = anchor.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
         openings.into_iter().all(|module| {
-            if !module.unknown_calls.iter().all(is_load_inert_module_call)
+            if !module.calls().all(is_load_inert_module_call)
                 || module.ran.has_variables()
                 || !module.conditional_definitions.is_empty()
                 || !module.constants.iter().all(|(_, value)| is_literal_value(value))
@@ -15966,8 +15964,7 @@ fn emit_library_class_decl_inner(
         .find(|m| m.name == lc.name && !m.span.is_synthetic())
         .map(|m| m.span.file);
     let carried_visibility: Vec<Expr> = lc
-        .unknown_calls
-        .iter()
+        .calls()
         .filter(|call| call.decisions & crate::expr::INHERITED_VISIBILITY != 0)
         .filter_map(|call| filter_carried_visibility_call(call, lc, app, classes, lowered_models))
         .collect();
@@ -16067,7 +16064,7 @@ fn emit_library_class_decl_inner(
     // is no load-time need of it. Requiring it anyway closes a cycle against the
     // includer's genuine need on this file (`include M` in the class body).
     let dropped = dropped_class_body_calls(lc, app, classes, &constant_calls, ordered_body, &replayed_in_place);
-    for call in lc.unknown_calls.iter().filter(|call| !dropped.iter().any(|d| std::ptr::eq(*d, *call))) {
+    for call in lc.calls().filter(|call| !dropped.iter().any(|d| std::ptr::eq(*d, *call))) {
         body_requires.extend(resolve_all(call, true));
     }
     for call in &replayed_in_place {
@@ -16311,8 +16308,7 @@ fn emit_library_class_decl_inner(
         && let Some(vfile) = visibility_body_file
     {
         let replayed_for_extend: Vec<&Expr> = if replays_foreign_class_body(lc, app, classes) {
-            lc.unknown_calls
-                .iter()
+            lc.calls()
                 .filter(|call| {
                     !is_preserved_external_include(call)
                         && call.decisions & crate::expr::INHERITED_VISIBILITY == 0
@@ -16787,7 +16783,7 @@ fn emit_library_class_decl_inner(
                 rendered
             };
             if let Some(factory) = lifted_data_factory(lc, cname.as_str(), classes, factories) {
-                for call in &factory.unknown_calls {
+                for call in factory.calls() {
                     crate::emit::diagnostics::push(crate::diagnostic::Diagnostic::unsupported(
                         call.span, None, "Data.define", "delegate in a Data.define block could not be lowered"));
                 }
@@ -17174,8 +17170,7 @@ fn emit_library_class_decl_inner(
             || in_body_replayed.iter().any(|kept| std::ptr::eq(*kept, *call))
     };
     let replayed: Vec<&Expr> = if replays_foreign_class_body(lc, app, classes) {
-        lc.unknown_calls
-            .iter()
+        lc.calls()
             .filter(|call| {
                 !is_preserved_external_include(call)
                     && !in_body(call)
@@ -17762,7 +17757,7 @@ fn constant_readers(
         for (_, v) in &other.constants {
             walk_const_paths(v, &mut paths);
         }
-        for call in other.unknown_calls.iter().chain(other.ran.variables()) {
+        for call in other.calls().chain(other.ran.variables()) {
             walk_const_paths(call, &mut paths);
         }
         for path in paths.into_iter().map(unrooted_read) {
@@ -17845,7 +17840,7 @@ impl ConstantReaderIndex {
             for (_, v) in &other.constants {
                 walk_const_paths(v, &mut paths);
             }
-            for call in other.unknown_calls.iter().chain(other.ran.variables()) {
+            for call in other.calls().chain(other.ran.variables()) {
                 walk_const_paths(call, &mut paths);
             }
             for path in paths {
@@ -18223,7 +18218,7 @@ fn runtime_reopen_anchor(name: &str) -> Option<&'static str> {
     None
 }
 
-/// Whether this class's captured `unknown_calls` should be replayed
+/// Whether this class's captured `LibraryClass::calls` should be replayed
 /// into the emitted class body.
 ///
 /// The test is "does the class extend a base we model at all?".
@@ -18269,12 +18264,12 @@ fn replays_foreign_class_body(lc: &LibraryClass, app: &App, classes: &[LibraryCl
 pub(crate) fn replayed_class_body_calls<'a>(lc: &'a LibraryClass, app: &App, classes: &'a [LibraryClass]) -> Vec<&'a Expr> {
     let mut picked = app_extension_calls(lc, app, classes);
     picked.extend(gem_include_macro_calls(lc));
-    picked.extend(lc.unknown_calls.iter().filter(|call| inherited_class_method_call(app, classes, lc, call)));
+    picked.extend(lc.calls().filter(|call| inherited_class_method_call(app, classes, lc, call)));
     if super::expr::carries_body_statements()
         && app.queue_adapter.as_deref() != Some("sidekiq")
         && is_active_job_subclass(lc, classes)
     {
-        picked.extend(lc.unknown_calls.iter().filter(|call| {
+        picked.extend(lc.calls().filter(|call| {
             matches!(
                 &*call.node,
                 ExprNode::Send { recv: None, method, .. }
@@ -18296,7 +18291,7 @@ pub(crate) fn replayed_class_body_calls<'a>(lc: &'a LibraryClass, app: &App, cla
         }));
     }
     if super::expr::carries_body_statements() && is_active_record_subclass(lc, classes) {
-        picked.extend(lc.unknown_calls.iter().filter(|call| {
+        picked.extend(lc.calls().filter(|call| {
             matches!(
                 &*call.node,
                 ExprNode::Send { recv: Some(r), method, .. }
@@ -18317,7 +18312,7 @@ pub(crate) fn replayed_class_body_calls<'a>(lc: &'a LibraryClass, app: &App, cla
             ) || is_filtered_table_columns_registration(call)
         }));
     }
-    lc.unknown_calls.iter().filter(|call| picked.iter().any(|p| std::ptr::eq(*p, *call))).collect()
+    lc.calls().filter(|call| picked.iter().any(|p| std::ptr::eq(*p, *call))).collect()
 }
 
 /// Narrow an `INHERITED_VISIBILITY` directive (`private :a, :b`) to only the
@@ -18370,8 +18365,7 @@ fn extended_modules_for_class(
     }
     let emitted_calls: Vec<&Expr> = if replays_foreign_class_body(target, app, classes) {
         target
-            .unknown_calls
-            .iter()
+            .calls()
             .filter(|call| {
                 !is_preserved_external_include(call)
                     && call.decisions & crate::expr::INHERITED_VISIBILITY == 0
@@ -18741,7 +18735,7 @@ fn app_extension_calls<'a>(lc: &'a LibraryClass, app: &App, classes: &'a [Librar
     };
     let mut extended: Vec<&LibraryClass> = Vec::new();
     let mut out = Vec::new();
-    for call in &lc.unknown_calls {
+    for call in lc.calls() {
         let ExprNode::Send { recv: None, method, args, .. } = &*call.node else { continue };
         // `prepend M` replays the same way `extend M` does — the
         // module is app-only and not otherwise modelled — but, unlike
@@ -18786,8 +18780,7 @@ fn gem_include_macro_calls(lc: &LibraryClass) -> Vec<&Expr> {
         .filter(|(module, _)| lc.includes.iter().any(|id| id.0.as_str() == *module))
         .flat_map(|(_, macros)| macros.iter().copied())
         .collect();
-    lc.unknown_calls
-        .iter()
+    lc.calls()
         .filter(|call| matches!(&*call.node, ExprNode::Send { recv: None, method, .. } if macros.contains(&method.as_str())))
         .collect()
 }
@@ -18881,8 +18874,7 @@ fn dropped_class_body_calls<'a>(
             || (ordered_body && replayed_in_place.iter().any(|kept| std::ptr::eq(*kept, call)))
     };
     let replayed = replayed_class_body_calls(lc, app, classes);
-    lc.unknown_calls
-        .iter()
+    lc.calls()
         .filter(|call| {
             !in_body(*call) && !replayed.iter().any(|p| std::ptr::eq(*p, *call)) && !models_class_body_call(app, lc, call)
         })
@@ -18935,14 +18927,14 @@ fn external_include_is_enabled(detail: &str) -> bool {
 }
 
 /// Is `inc` one of `lc`'s includes the analyzer could not resolve? Scans
-/// `unknown_calls` for the matching refusal `Analyzer::analyze` pushes
+/// `LibraryClass::calls` for the matching refusal `Analyzer::analyze` pushes
 /// (`"{class} includes unresolved {module}"`, `analyze/mod.rs`). Only
 /// consulted inside futamura's box (`FUTAMURA_BOX`) to decide whether
 /// this one `include` line needs guarding; every other include stays
 /// plain.
 fn include_is_unresolved(lc: &LibraryClass, inc: &ClassId) -> bool {
     let detail = format!("{} includes unresolved {}", lc.name.0, inc.0);
-    lc.unknown_calls.iter().any(|call| {
+    lc.calls().any(|call| {
         matches!(&call.diagnostic(),
             Some(crate::diagnostic::DiagnosticKind::Unsupported { construct, detail: d, .. })
             if construct.as_str() == "include" && *d == detail)

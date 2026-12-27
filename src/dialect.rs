@@ -1457,6 +1457,49 @@ impl LibraryClass {
         }
     }
 
+    /// The class body's calls that no other list takes, in run order.
+    pub fn calls(&self) -> impl DoubleEndedIterator<Item = &Expr> + Clone {
+        self.unknown_calls.iter()
+    }
+
+    pub fn calls_mut(&mut self) -> impl DoubleEndedIterator<Item = &mut Expr> {
+        self.unknown_calls.iter_mut()
+    }
+
+    pub fn has_calls(&self) -> bool {
+        self.calls().next().is_some()
+    }
+
+    /// Drops the calls `keep` refuses.
+    pub fn retain_calls(&mut self, keep: impl FnMut(&Expr) -> bool) {
+        self.unknown_calls.retain(keep);
+    }
+
+    /// The same, for what also changes a call it keeps.
+    pub fn retain_calls_mut(&mut self, keep: impl FnMut(&mut Expr) -> bool) {
+        self.unknown_calls.retain_mut(keep);
+    }
+
+    /// Drops the calls at `indices` of [`LibraryClass::calls`].
+    pub fn remove_calls(&mut self, indices: &[usize]) {
+        let mut index = 0;
+        self.unknown_calls.retain(|_| {
+            index += 1;
+            !indices.contains(&(index - 1))
+        });
+    }
+
+    /// A call a pass makes, after those there are.
+    pub fn add_call(&mut self, call: Expr) {
+        self.unknown_calls.push(call);
+    }
+
+    /// `calls`, ahead of the call at `index` of [`LibraryClass::calls`].
+    pub fn insert_calls(&mut self, index: usize, calls: impl IntoIterator<Item = Expr>) {
+        let index = index.min(self.unknown_calls.len());
+        self.unknown_calls.splice(index..index, calls);
+    }
+
     /// The first of this opening's spans that points at a source, which
     /// says the file it was read from. A method's name comes before its
     /// body: an `attr_reader`'s reader has a synthesized body but the name

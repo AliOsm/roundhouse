@@ -860,7 +860,7 @@ fn collect_class_constants(controller: &Controller) -> Vec<(Symbol, Expr)> {
 /// `delegate :a, :b, to: :assoc` calls from a controller body, as
 /// `Unknown` items — the raw shape `ingest::delegate::
 /// expand_delegates_in_class` expects (the same shape it reads off a
-/// model or concern's `LibraryClass::unknown_calls`). A controller
+/// model or concern's `LibraryClass::ran`). A controller
 /// isn't a `LibraryClass` until this exact lowering builds one, so
 /// `delegate` in a controller's own body never reached that file at
 /// all before: it round-tripped as `Unknown`, unconsumed, and the

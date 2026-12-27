@@ -524,7 +524,7 @@ const POST_ANALYZE_PASS_ORDER: &[(&str, &[&str])] = &[
     // simple post-order send rewrite.
     ("defined_ivar_memo", &[]),
     // Folds an STI subclass's callback declarations into hook methods
-    // on that subclass. Reads `unknown_calls` on a library class and
+    // on that subclass. Reads `LibraryClass::calls` on a library class and
     // writes methods on the same class; no other pass produces or
     // consumes either, so no ordering constraints. Sits beside
     // `sti_scope` because both exist for the same reason — an STI
@@ -1400,7 +1400,7 @@ fn lower_stdlib_regexp_consts(app: &mut crate::App) {
 /// load time, and left ungrounded it reaches the emit as a literal
 /// `Integer#seconds` send that dies the moment the file is required
 /// (campfire's `Membership::Connectable`). A library class's
-/// `unknown_calls` join them — the model side already visits its
+/// `LibraryClass::calls` join them — the model side already visits its
 /// `Unknown` class-body exprs on exactly that argument, and the two
 /// fields hold the same kind of replayed class-body code.
 ///
@@ -1841,7 +1841,7 @@ pub(crate) fn for_each_sided_hook_body_ref(
         for (_name, value) in &lc.constants {
             f(value);
         }
-        for call in &lc.unknown_calls {
+        for call in lc.calls() {
             f(call);
         }
         for initializer in lc.ran.variables() {
@@ -1858,7 +1858,7 @@ pub(crate) fn for_each_sided_hook_body_ref(
         for (_name, value) in &lc.constants {
             f(value);
         }
-        for call in &lc.unknown_calls {
+        for call in lc.calls() {
             f(call);
         }
         for initializer in lc.ran.variables() {

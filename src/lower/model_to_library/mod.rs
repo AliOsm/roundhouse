@@ -1509,6 +1509,7 @@ fn model_class(model: &Model, mut methods: Vec<MethodDef>, table: Option<&Table>
         // A model's own includes stay `ModelBodyItem::Unknown` with a
         // real span (`analyze/mod.rs`'s model loop uses it directly,
         // not this projection), so `include_spans` stays empty here.
+        unknown_calls,
         ran: crate::class_body::of_model(model),
         methods,
         // Not the reader's name: a nullable datetime is held in its `<col>_raw` text, and the reader answers a Time
@@ -1522,7 +1523,6 @@ fn model_class(model: &Model, mut methods: Vec<MethodDef>, table: Option<&Table>
             }
             constants
         },
-        unknown_calls,
         ..LibraryClass::new(model.name.clone())
     }
 }

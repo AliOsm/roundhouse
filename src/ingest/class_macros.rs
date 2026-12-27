@@ -446,7 +446,7 @@ pub(crate) fn expand_class_macros(app: &mut App, sources: &[SourceFile], mention
     let mut foreign_defined: HashSet<(String, Symbol)> = HashSet::default();
     for lc_index in 0..app.library_classes.len() {
         let lc = &app.library_classes[lc_index];
-        if lc.is_module || lc.origin.is_some() || lc.unknown_calls.is_empty() {
+        if lc.is_module || lc.origin.is_some() || !lc.has_calls() {
             continue;
         }
         let mut lineage = vec![lc.name.clone()];
@@ -515,7 +515,7 @@ pub(crate) fn expand_class_macros(app: &mut App, sources: &[SourceFile], mention
             let mut openings = app.library_classes.iter().filter(|m| m.is_module && m.name.0.as_str() == full).peekable();
             openings.peek().is_some() && openings.all(|m| {
                 !m.methods.iter().any(|d| d.receiver == MethodReceiver::Class && d.name.as_str() == "included")
-                    && !m.unknown_calls.iter().any(|call| matches!(&*call.node, ExprNode::Send { method, .. } if matches!(method.as_str(), "class_methods" | "included" | "extend")))
+                    && !m.calls().any(|call| matches!(&*call.node, ExprNode::Send { method, .. } if matches!(method.as_str(), "class_methods" | "included" | "extend")))
                     && !app.library_classes.iter().any(|o| o.name.0.as_str() == format!("{full}::ClassMethods"))
             })
         };
@@ -570,10 +570,10 @@ pub(crate) fn expand_class_macros(app: &mut App, sources: &[SourceFile], mention
         let mut consumed: HashSet<usize> = HashSet::default();
         let mut expanded: HashMap<Symbol, usize> = HashMap::default();
         let mut failed: HashSet<Symbol> = HashSet::default();
+        // By the call: its index, and what it ran on the class, in order.
+        let mut ran_at: Vec<(usize, Span, Vec<BodyStatement>)> = Vec::new();
         let mut replayed_at: HashMap<usize, Vec<Expr>> = HashMap::default();
-        // By the call: what it ran on the class, in order.
-        let mut ran_at: Vec<(Span, Vec<BodyStatement>)> = Vec::new();
-        for (index, expr) in lc.unknown_calls.iter().enumerate() {
+        for (index, expr) in lc.calls().enumerate() {
             let mut made: Vec<LibraryClass> = Vec::new();
             let ExprNode::Send { recv, method, args, block, .. } = &*expr.node else { continue };
             if !macros.contains(method) || recv.as_ref().is_some_and(|r| !matches!(&*r.node, ExprNode::SelfRef)) {
@@ -740,11 +740,11 @@ pub(crate) fn expand_class_macros(app: &mut App, sources: &[SourceFile], mention
                 let mut ran: Vec<(usize, BodyStatement)> = statements.chain(methods).collect();
                 ran.sort_by_key(|(index, _)| *index);
                 let ran = ran.into_iter().map(|(_, statement)| statement).collect();
-                ran_at.push((expr.span, ran));
-                slot_constants.extend(slots);
+                ran_at.push((index, expr.span, ran));
                 if !replays.is_empty() {
                     replayed_at.insert(index, replays);
                 }
+                slot_constants.extend(slots);
                 Ok(())
             });
             consumed.insert(index);
@@ -797,7 +797,7 @@ pub(crate) fn expand_class_macros(app: &mut App, sources: &[SourceFile], mention
         lc.methods.retain(|m| !(m.receiver == MethodReceiver::Class && spent.contains(&m.name)) && !added.iter().any(|a| a.name == m.name && a.receiver == m.receiver));
         lc.methods.extend(added);
         lc.constants.extend(slot_constants);
-        for (call, ran) in ran_at {
+        for (_, call, ran) in ran_at {
             lc.ran.replace(call, ran);
         }
         let calls = std::mem::take(&mut lc.unknown_calls);
@@ -937,7 +937,7 @@ pub(crate) fn expand_class_macros(app: &mut App, sources: &[SourceFile], mention
             let on_owners: HashMap<&Symbol, HashSet<String>> = std::iter::once((name, owners.clone())).collect();
             crate::lower::for_each_emit_body_ref(app, &mut |e| class_side_mentions(e, &on_owners, false, &mut left));
             for lc in app.library_classes.iter().filter(|lc| owners.contains(lc.name.0.as_str())) {
-                lc.unknown_calls.iter().for_each(|e| class_side_mentions(e, &on_owners, true, &mut left));
+                lc.calls().for_each(|e| class_side_mentions(e, &on_owners, true, &mut left));
             }
             let on_itself: HashMap<&Symbol, HashSet<String>> = std::iter::once((name, std::iter::once(module.clone()).collect())).collect();
             for lc in app.library_classes.iter().filter(|lc| lc.name.0.as_str() == module) {
@@ -1013,7 +1013,7 @@ pub(crate) fn drop_expanded_hook_macros(app: &mut App, expanded: &HashSet<Symbol
         }
     }
     for class in &app.library_classes {
-        for call in &class.unknown_calls {
+        for call in class.calls() {
             note(call);
         }
         for m in &class.methods {
@@ -1113,7 +1113,7 @@ fn extenders<'a>(app: &'a App, module: &LibraryClass) -> Vec<&'a str> {
     app.library_classes
         .iter()
         .filter(|owner| {
-            owner.unknown_calls.iter().any(|call| match &*call.node {
+            owner.calls().any(|call| match &*call.node {
                 ExprNode::Send { recv: None, method, args, .. } if method.as_str() == "extend" => args.iter().any(|a| match &*a.node {
                     ExprNode::Const { path } => {
                         let written = path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("::");
@@ -1452,7 +1452,7 @@ const FRAMEWORK_CLASS_SIDE: &[(&str, bool, &[&str])] = &[
 /// modules this program defines (active_hash's `Associations`, `Enum`); none known for any other hook.
 fn hook_extensions(app: &App, module_methods: &HashMap<String, Vec<MethodDef>>, full: &str) -> Option<Vec<Symbol>> {
     let openings: Vec<&LibraryClass> = app.library_classes.iter().filter(|m| m.is_module && m.name.0.as_str() == full).collect();
-    if openings.iter().flat_map(|m| m.unknown_calls.iter()).any(|call| matches!(&*call.node, ExprNode::Send { method, .. } if matches!(method.as_str(), "class_methods" | "included" | "extend"))) {
+    if openings.iter().flat_map(|m| m.calls()).any(|call| matches!(&*call.node, ExprNode::Send { method, .. } if matches!(method.as_str(), "class_methods" | "included" | "extend"))) {
         return None;
     }
     let mut hooks = openings.iter().flat_map(|m| m.methods.iter()).filter(|d| d.receiver == MethodReceiver::Class && d.name.as_str() == "included");
@@ -1503,8 +1503,7 @@ fn unresolved_extends(lc: &LibraryClass, module_methods: &HashMap<String, Vec<Me
 // Resolved as Ruby's lexical lookup from the class: nested under it, then each enclosing namespace, then the top level.
 fn extend_candidates(lc: &LibraryClass) -> Vec<(Vec<String>, usize)> {
     let owner = lc.name.0.as_str();
-    lc.unknown_calls
-        .iter()
+    lc.calls()
         .rev()
         .filter_map(|e| match &*e.node {
             ExprNode::Send { recv: None, method, args, .. } if method.as_str() == "extend" => Some(args),
