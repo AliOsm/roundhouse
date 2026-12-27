@@ -1384,10 +1384,6 @@ fn lower_negotiated_arm(arm: &NegotiatedArm, breadth: FormatBreadth, ctx: Action
             report_unrunnable_arm(other, arm.span, "its block answers nothing, and the action's template in this format is not modeled");
             ArmOutcome::Refused
         }
-        // A format the app registers with `Mime::Type.register`. Not an extension that stands for one, which Rails refuses.
-        other if !bare && breadth.json_any && !matches!(other, "jpg" | "txt" | "yml") => {
-            ArmOutcome::Body(mark_render_format(&recurse_outer(&arm.body), other))
-        }
         other => {
             let reason = if other == "rss" {
                 "this tree does not carry the rss dispatch"
