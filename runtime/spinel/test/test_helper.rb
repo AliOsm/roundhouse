@@ -3266,6 +3266,7 @@ module RequestDispatch
     env["REQUEST_METHOD"] = method
     env["PATH_INFO"]      = request_path
     env["QUERY_STRING"]   = request_query
+    env["rack.methodoverride.original_method"] = wire_method if wire_method != method
     controller.request = ActionDispatch::Request.for(env, merged)
     controller.request.path_parameters = path_params
     req_ext = if !path_format.empty?
