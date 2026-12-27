@@ -3787,6 +3787,11 @@ fn report_ruby_only_sends(app: &App, target: BuildTarget) {
                 _ if expr.decisions & crate::expr::WIDE_INTEGER_LITERAL != 0 => Some("Integer literal wider than 64 bits"),
                 (Some(_), name) if crate::analyze::ACTIVE_JOB_RUBY_FIELDS.contains(&name)
                     && recv_ty.is_some_and(|t| names_job(t, jobs)) => Some("ActiveJob::Base job fields"),
+                // runtime/spinel/action_dispatch_request_reads.rb's.
+                "ip" | "scheme" | "standard_port?" | "port_string" | "delete?" | "options?" | "xml_http_request?" | "GET" | "POST"
+                | "has_header?" | "local?" | "cookies" | "origin" | "accept" | "accept_language" | "accept_encoding"
+                | "if_none_match" | "x_csrf_token" | "x_forwarded_for"
+                    if recv_ty.is_some_and(|t| matches!(t, Ty::Class { id, .. } if id.0.as_str() == "ActionDispatch::Request")) => Some("ActionDispatch::Request reader"),
                 _ => None,
             };
             if let Some(construct) = construct {

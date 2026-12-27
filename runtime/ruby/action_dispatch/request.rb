@@ -460,7 +460,9 @@ module ActionDispatch
     end
 
     def host
-      raw_host_with_port.sub(/:[0-9]+\z/, "")
+      authority = raw_host_with_port
+      # Not `sub` on every host: most have no port, and a page asks once per absolute URL.
+      authority.include?(":") ? authority.sub(/:[0-9]+\z/, "") : authority
     end
 
     def host=(value)

@@ -227,7 +227,9 @@ module ActionDispatch
     # wins only from a loopback or private peer, and only when it is a
     # host authority. `config.hosts` is not applied yet.
     def host
-      raw_host_with_port.sub(/:[0-9]+\z/, "")
+      authority = raw_host_with_port
+      # Not `sub` on every host: most have no port, and a page asks once per absolute URL.
+      authority.include?(":") ? authority.sub(/:[0-9]+\z/, "") : authority
     end
 
     # The twins of runtime/ruby/action_dispatch/request.rb's: Rails'
