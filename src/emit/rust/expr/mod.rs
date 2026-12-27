@@ -15,7 +15,7 @@ pub(crate) mod util;
 use assign::emit_assign;
 use control::{emit_bool_op, emit_case, emit_if, emit_return, emit_seq, emit_while};
 use literal::{attach_block, emit_array, emit_closure, emit_hash, emit_string_interp};
-pub(super) use control::owned_literal;
+pub(super) use control::{owned_literal, with_case_tail_option};
 pub(super) use literal::emit_literal;
 use send::{cast_via_value_for_union, coerce_arg_for_field_ty, emit_send};
 pub(super) use send::{coerce_arg_for_param_ty, rust_emits_session_or_flash_get, value_container_literal};

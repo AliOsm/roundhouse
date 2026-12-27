@@ -226,6 +226,9 @@ pub struct EmitCtx {
     /// transiently by `emit_send_recv` (only at Var-shaped recvs) so
     /// the Var arm can suppress its multi-read clone.
     pub suppress_var_clone: Cell<bool>,
+
+    /// Set for a method that answers `Option<T>` from a `case`: `Some(match …)` could not hold the nil arms.
+    pub case_tail_option: Cell<bool>,
 }
 
 impl EmitCtx {

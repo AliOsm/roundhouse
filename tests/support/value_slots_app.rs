@@ -65,6 +65,38 @@ const METHODS: &str = r##"
     "#{Article.names(parts)}|#{Article.names([1.5, :b, nil])}|#{gaps.map { |g| g.nil?.to_s }.join(",")}|#{Article.names_or_none(names)}|#{Article.names_or_none([1, "b"])}|#{Article.names_or_none}|#{names.join}"
   end
 
+  def field(name)
+    case name
+    when :id then id
+    when :title then title
+    end
+  end
+
+  def kind(value)
+    case value
+    when 1 then "one"
+    when "a" then "letter"
+    when true then "yes"
+    else "other"
+    end
+  end
+
+  def word(n)
+    case n
+    when 1
+      text = "one"
+      text + "!"
+    when 2 then nil
+    when 3 then (n > 5 ? "big" : "small")
+    when 4 then Article.found(false)
+    end
+  end
+
+  def case_report
+    kinds = [kind(1), kind(1.0), kind("a"), kind(true), kind(false), kind(nil), kind("1")]
+    "#{field(:title)}|#{field(:gone).nil?}|#{kinds.join(",")}|#{word(1)}|#{word(2).nil?}|#{word(3)}|#{word(4).nil?}|#{word(9).nil?}"
+  end
+
   def self.found(flag)
     return nil unless flag
     "found"
@@ -95,6 +127,10 @@ const SIGNATURES: &str = "class Article < ApplicationRecord
   def bump: () -> bool
   def boxed_report: () -> String
   def self.list_report: () -> String
+  def field: (untyped name) -> untyped
+  def kind: (untyped value) -> String
+  def word: (Integer n) -> String?
+  def case_report: () -> String
   def self.found: (bool flag) -> String?
   def self.counted: (bool flag) -> Integer?
   def self.option_report: () -> String
@@ -115,6 +151,10 @@ class ArticleTest < ActiveSupport::TestCase
 
   test "value slots lists" do
     assert_equal "42,a,,false|1.5,b,|false,true|p,q|1,b|none|pq", Article.list_report
+  end
+
+  test "value slots cases" do
+    assert_equal "Getting Started with Rails|true|one,one,letter,yes,other,other,other|one!|true|small|true|true", articles(:one).case_report
   end
 
   test "value slots options" do
