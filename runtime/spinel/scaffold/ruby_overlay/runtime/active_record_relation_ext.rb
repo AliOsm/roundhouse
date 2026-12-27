@@ -1578,6 +1578,26 @@ module ActiveRecord
       end
       # An owner unsaved at the read keeps `none`, also when it is saved before the Relation is built.
       owner_id = nil if owner_id == 0 && owner.respond_to?(:new_record?) && owner.new_record?
+      # Associations without compiler-generated hold methods (`__hold_<name>`)
+      # can still hold records pushed through `association(name).target` or
+      # `_seat_inverse_has_many` in `@__held_<name>`. Merge them here so the
+      # collection reader reflects held records just like a held association.
+      if !owner.nil? && !assoc_name.nil?
+        held_iv = :"@__held_#{assoc_name}"
+        if owner.instance_variable_defined?(held_iv) && !owner.respond_to?(:"__hold_#{assoc_name}")
+          held = owner.instance_variable_get(held_iv)
+          if held.is_a?(Array) && !held.empty?
+            loaded_iv = :"@#{assoc_name}_loaded"
+            unless owner.instance_variable_defined?(loaded_iv) && owner.instance_variable_get(loaded_iv)
+              if rows.nil? || (rows.is_a?(Array) && rows.empty? && (!owner.respond_to?(:persisted?) || !owner.persisted?))
+                rows = held
+              elsif rows.is_a?(Array) && owner.respond_to?(:_merge_target)
+                rows = owner._merge_target(rows, held)
+              end
+            end
+          end
+        end
+      end
       # The scope is the read's, default or current, not that of the first use: a scoped model's Relation starts here.
       base = new(model) if model._read_through_relation?
       source = [model, base, fk_col, owner_id, type_col, type_val, unscope_fk, rows]

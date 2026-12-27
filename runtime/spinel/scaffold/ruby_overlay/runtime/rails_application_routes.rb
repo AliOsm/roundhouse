@@ -315,10 +315,15 @@ module Rails
 
         def required_names
           stripped = spec.to_s.dup
+          optional = []
           while stripped.include?("(")
-            break unless stripped.gsub!(/\([^()]*\)/, "")
+            changed = stripped.gsub!(/\([^()]*\)/) do |group|
+              group.scan(/[:*](\w+)/) { |m| optional << m[0] }
+              ""
+            end
+            break unless changed
           end
-          stripped.scan(/[:*](\w+)/).flatten
+          stripped.scan(/[:*](\w+)/).flatten - optional
         end
       end
       RouteDescriptor = Struct.new(:verb, :path, :defaults, :name, :internal)

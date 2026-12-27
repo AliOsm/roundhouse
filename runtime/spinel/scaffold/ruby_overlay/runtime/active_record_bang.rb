@@ -94,11 +94,11 @@ module ActiveRecord
       # Not respond_to?: an app's `respond_to_missing?` that takes every predicate made each association rich text.
       slots = if sname.start_with?("rich_text_") && method_defined?(:"#{sname}_loaded?")
         attr = sname.delete_prefix("rich_text_")
-        [:"@__rich_text_#{attr}_loaded", :"@__rich_text_#{attr}", -sname, nil].freeze
+        [:"@__rich_text_#{attr}_loaded", :"@__rich_text_#{attr}", -sname].freeze
       elsif method_defined?(:"rich_text_#{sname}_loaded?")
-        [:"@__rich_text_#{sname}_loaded", :"@__rich_text_#{sname}", -"rich_text_#{sname}", nil].freeze
+        [:"@__rich_text_#{sname}_loaded", :"@__rich_text_#{sname}", -"rich_text_#{sname}"].freeze
       else
-        [:"@#{sname}_loaded", :"@#{sname}_cache", -sname, :"@__held_#{sname}"].freeze
+        [:"@#{sname}_loaded", :"@#{sname}_cache", -sname].freeze
       end
       key = name.is_a?(Symbol) ? name : -sname
       cache[key] = slots
@@ -2238,7 +2238,7 @@ module ActiveRecord
         @loaded_ivar = slots[0]
         @cache_ivar = slots[1]
         @reader_name = slots[2]
-        @held_ivar = slots[3]
+        @held_ivar = @loaded_ivar.to_s.start_with?("@__rich_text_") ? nil : :"@__held_#{@reader_name}"
       end
 
       def loaded?
