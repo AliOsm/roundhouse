@@ -5369,9 +5369,10 @@ fn synth_index_read(owner: &ClassId, table: &Table, model: &Model, runtime_relat
     // a column always reads current storage, never the selected-row snapshot.
     // Strict targets keep their Symbol dispatch and the same storage reads.
     // Patterns match the PUBLIC column name; bodies read the storage
-    // ivar (`@col_raw` for timestamps). Date instead uses its native
-    // reader, matching literal-key analysis and Rails' []/read_attribute.
-    // `attributes` and the raw Date reader still expose stored text.
+    // ivar (`@col_raw` for a strict target's timestamps). A date, and the
+    // Ruby family's timestamps, use the native reader, matching
+    // literal-key analysis and Rails' []/read_attribute.
+    // `attributes` and the raw readers still expose stored text.
     // JSON columns are another exception: a
     // `has_json` declaration builds its typed Hash from the flat readers; a
     // schema-less column decodes through `RoundhouseJsonColumn.load`.
@@ -5396,7 +5397,10 @@ fn synth_index_read(owner: &ClassId, table: &Table, model: &Model, runtime_relat
             // `&self`.
             body: crate::lower::has_json::column_hash_read(model, &c.name)
                 .or_else(|| enum_label_read(model, c))
-                .or_else(|| ColumnSlot::classify(c, model).index_read())
+                .or_else(|| {
+                    let slot = ColumnSlot::classify(c, model);
+                    if ruby_family { slot.ruby_index_read() } else { slot.index_read() }
+                })
                 .unwrap_or_else(|| {
                 let read = Expr::new(
                     Span::synthetic(),

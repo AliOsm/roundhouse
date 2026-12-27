@@ -912,8 +912,8 @@ module ActiveRecord
     # name through `public_send`; this runtime reads it through the `[]`
     # column indexer, as `read_attribute` does, so a name that is not a
     # column raises instead of answering a nil Rails would never give.
-    # The indexer hands back a temporal column's stored text, so that
-    # one is parsed into the Time its reader answers.
+    # A strict target's indexer hands back a temporal column's stored
+    # text, so that one is parsed into the Time its reader answers.
     def slice(*names)
       columns = self.class.schema_columns
       time_columns = self.class.schema_time_columns
@@ -923,11 +923,9 @@ module ActiveRecord
         unless columns.include?(name)
           raise NotImplementedError, "slice reads columns only; #{name} is not a column of #{self.class.name}"
         end
-        h[name.to_s] = if time_columns.include?(name)
-          ActiveSupport.present_db(ActiveSupport.parse_db_time(self[name]))
-        else
-          self[name]
-        end
+        value = self[name]
+        value = ActiveSupport.present_db(ActiveSupport.parse_db_time(value)) if value.is_a?(String) && time_columns.include?(name)
+        h[name.to_s] = value
       end
       h
     end
@@ -3540,8 +3538,33 @@ module ActiveRecord
       nil
     end
 
+    # Rails' `changes` and `saved_changes` hold what the readers answer; the diff itself compares the stored text.
     def saved_changes
-      @saved_changes || {}
+      pairs = @saved_changes
+      return {} if pairs.nil?
+      return @__saved_changes_cast if pairs.equal?(@__saved_changes_of) && !@__saved_changes_cast.nil?
+      # Kept: `saved_change_to_x?` asks once for each callback of the save.
+      @__saved_changes_of = pairs
+      @__saved_changes_cast = _cast_dirty_pairs(pairs)
+    end
+
+    def changes
+      _cast_dirty_pairs(changes_to_save)
+    end
+
+    def _cast_dirty_pairs(pairs)
+      out = {}
+      pairs.each do |name, pair|
+        out[name] = pair[0].is_a?(String) || pair[1].is_a?(String) ? [_cast_dirty_temporal(name, pair[0]), _cast_dirty_temporal(name, pair[1])] : pair
+      end
+      out
+    end
+
+    # A temporal column's stored text as its reader answers it. Dates too on CRuby (active_record_bang.rb): Spinel ships
+    # `parse_db_date` only with an app that has such a column.
+    def _cast_dirty_temporal(name, value)
+      return value unless value.is_a?(String) && self.class.schema_time_columns.include?(name.to_sym)
+      ActiveSupport.present_db(ActiveSupport.parse_db_time(value))
     end
 
     # The Dirty baseline for a record that came from the DB. Without
@@ -3579,7 +3602,7 @@ module ActiveRecord
       pair = saved_changes[name]
       before = _before_last_save
       value = pair.nil? ? (before.nil? ? nil : before[name]) : pair[0]
-      value.is_a?(Array) || value.is_a?(String) ? value.dup : value
+      value.is_a?(Array) || value.is_a?(String) ? _cast_dirty_temporal(name, value.dup) : value
     end
 
     # The baseline the last save replaced; nil with no save yet, and
@@ -3871,7 +3894,7 @@ module ActiveRecord
     # text, as `attribute_previously_was` already does.
     def attribute_was(name)
       pair = changes_to_save[name]
-      pair.nil? ? attributes[name] : pair[0]
+      _cast_dirty_temporal(name, pair.nil? ? attributes[name] : pair[0])
     end
 
     # Rails' `attribute_change`: the pending `[old, new]` pair, or nil. A copy of an Array or String baseline, as
@@ -3881,7 +3904,7 @@ module ActiveRecord
       pair = changes_to_save[name.to_s]
       return nil if pair.nil?
       old = pair[0]
-      [old.is_a?(Array) || old.is_a?(String) ? old.dup : old, pair[1]]
+      [_cast_dirty_temporal(name, old.is_a?(Array) || old.is_a?(String) ? old.dup : old), _cast_dirty_temporal(name, pair[1])]
     end
 
     # Rails' `attribute_before_last_save`: the value as the last save found it, whether or not that save changed it
@@ -3899,7 +3922,7 @@ module ActiveRecord
       originals = {}
       changes_to_save.each do |name, pair|
         original = pair[0]
-        originals[name] = original.is_a?(Array) ? original.dup : original
+        originals[name] = original.is_a?(Array) ? original.dup : _cast_dirty_temporal(name, original)
       end
       originals
     end

@@ -204,6 +204,15 @@ impl<'a> ColumnSlot<'a> {
         }
     }
 
+    /// [`Self::index_read`] for the Ruby family, where `record[:created_at]` is the Time its reader answers. Not on the
+    /// strict targets: their `[]` and its callers hold the stored text.
+    pub fn ruby_index_read(&self) -> Option<Expr> {
+        match self.codec {
+            Some(Codec::Temporal { logical }) => Some(self.temporal_reader(logical)),
+            _ => self.index_read(),
+        }
+    }
+
     /// `attributes` decodes JSON and decrypts encrypted columns. Date and
     /// timestamp entries stay stored text. An interval entry is the duration
     /// Rails casts into the hash.

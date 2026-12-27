@@ -1894,7 +1894,7 @@ module ActiveRecord
     def attribute_was(name)
       key = name.to_s
       pair = changes_to_save[key]
-      pair.nil? ? attributes[key] : pair[0]
+      _cast_dirty_temporal(key, pair.nil? ? attributes[key] : pair[0])
     end
 
     # Schema column defaults read via `PRAGMA table_info` directly on the raw
