@@ -64,6 +64,11 @@ class OutboundControllerTest < ActionDispatch::IntegrationTest
     ["http://evil.com@www.example.com/", "http://evil.com@www.example.com/", "http://evil.com@www.example.com/", true],
     ["/a\r\nX-Evil: 1", nil, "#{HERE}/aX-Evil: 1", false],
     ["/a\u0001b", nil, nil, false],
+    ["/cards?ids[]=1", "#{HERE}/cards?ids[]=1", "#{HERE}/cards?ids[]=1", true],
+    ["/a?q=<b> c", "#{HERE}/a?q=<b> c", "#{HERE}/a?q=<b> c", true],
+    ["/a[1]", nil, "#{HERE}/a[1]", false],
+    ["/a##b", nil, "#{HERE}/a##b", false],
+    ["http://a@@www.example.com/", nil, "http://a@@www.example.com/", false],
     ["/a b", nil, "#{HERE}/a b", false],
     ["/a%zz", nil, "#{HERE}/a%zz", false]
   ].freeze

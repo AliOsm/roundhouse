@@ -8,7 +8,8 @@ module ActionController
     def request_origin_for_redirect: () -> String
     def uri_scheme_prefix?: (String text) -> bool
     def url_from: (String? location) -> String?
-    def url_host_allowed?: (String ref, String host) -> bool
+    def url_host_allowed?: (String url, String host) -> bool
+    def uri_part?: (String text, String more) -> bool
     def uri_scheme?: (String text) -> bool
     def host_without_port: (String authority) -> String
   end

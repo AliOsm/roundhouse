@@ -78,47 +78,44 @@ module ActionController
     end
 
     # Not a prefix match on `base_url`: Rails' `_url_host_allowed?` compares the HOST alone, scheme and port aside,
-    # and allows a path with no host (`/x`); a URL `URI()` cannot parse (a character outside RFC 3986, a bad
-    # escape, a port not in digits) is refused.
-    def url_host_allowed?(ref, host)
-      return false unless uri_text?(ref)
-      if ref.start_with?("//")
-        rest = ref[2, ref.length - 2].to_s
-      elsif ref.start_with?("/")
-        return true
-      else
-        scheme_end = ref.index("://")
-        return false if scheme_end.nil? || !uri_scheme?(ref[0, scheme_end].to_s)
-        rest = ref[scheme_end + 3, ref.length - scheme_end - 3].to_s
+    # and allows a path with no host (`/x`); a URL `URI()` cannot parse is refused, part by part as RFC 3986 has them:
+    # after the `?` it takes any ASCII, so `/cards?ids[]=1` is a path of this host.
+    def url_host_allowed?(url, host)
+      return false if url.bytes.any? { |b| b > 127 }
+      hash = url.index("#")
+      return false unless hash.nil? || uri_part?(url[hash + 1, url.length - hash - 1].to_s, ":@/?")
+      rest = hash.nil? ? url : url[0, hash].to_s
+      question = rest.index("?")
+      rest = rest[0, question].to_s unless question.nil?
+      unless rest.start_with?("/")
+        colon = rest.index("://")
+        return false if colon.nil? || !uri_scheme?(rest[0, colon].to_s)
+        rest = rest[colon + 1, rest.length - colon - 1].to_s
       end
-      stop = rest.length
-      ["/", "?", "#"].each do |mark|
-        at = rest.index(mark)
-        stop = at if !at.nil? && at < stop
+      return uri_part?(rest, ":@/") unless rest.start_with?("//")
+      slash = rest.index("/", 2)
+      authority = slash.nil? ? rest[2, rest.length - 2].to_s : rest[2, slash - 2].to_s
+      return false unless slash.nil? || uri_part?(rest[slash, rest.length - slash].to_s, ":@/")
+      at_sign = authority.index("@")
+      unless at_sign.nil?
+        return false unless uri_part?(authority[0, at_sign].to_s, ":")
+        authority = authority[at_sign + 1, authority.length - at_sign - 1].to_s
       end
-      authority = rest[0, stop].to_s
-      at_sign = authority.rindex("@")
-      authority = authority[at_sign + 1, authority.length - at_sign - 1].to_s unless at_sign.nil?
-      referer_host = host_without_port(authority)
-      return false if referer_host.empty?
-      port = authority[referer_host.length, authority.length - referer_host.length].to_s
+      name = host_without_port(authority)
+      port = authority[name.length, authority.length - name.length].to_s
       return false unless port.empty? || (port.start_with?(":") && port.each_char.drop(1).all? { |c| c >= "0" && c <= "9" })
-      referer_host == host_without_port(host.to_s)
+      !name.empty? && name == host_without_port(host.to_s)
     end
 
-    # Not a reject list: `URI()` refuses every character RFC 3986 leaves out (`<`, `|`, a tab, any non-ASCII), and a
-    # `%` not followed by two hex digits; brackets pass only where an IPv6 host can stand, before any path.
-    def uri_text?(text)
-      allowed = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~:/?#@!$&'()*+,;="
+    # The characters RFC 3986 takes in every part, those `more` adds, and `%` before two hex digits.
+    def uri_part?(text, more)
+      allowed = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~!$&'()*+,;=" + more
       hex = "0123456789ABCDEFabcdef"
-      path_from = text.start_with?("/") ? 0 : (text.index("/", (text.index("://") || -3) + 3) || text.length)
       i = 0
       while i < text.length
         c = text[i, 1].to_s
         if c == "%"
           return false unless i + 2 < text.length && hex.include?(text[i + 1, 1].to_s) && hex.include?(text[i + 2, 1].to_s)
-        elsif c == "[" || c == "]"
-          return false if i >= path_from
         elsif !allowed.include?(c)
           return false
         end
