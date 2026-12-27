@@ -478,6 +478,7 @@ where
 /// #24). Must be called inside `with_emit_ctx`.
 pub(super) fn with_class_method_param_tys<F, R>(
     map: crate::det::HashMap<String, Vec<crate::ty::Ty>>,
+    defaults: crate::det::HashMap<String, Vec<Option<Expr>>>,
     f: F,
 ) -> R
 where
@@ -485,9 +486,15 @@ where
 {
     let ctx = current_emit_ctx().expect("with_class_method_param_tys called outside with_emit_ctx");
     let prev = std::mem::replace(&mut *ctx.class_method_param_tys.borrow_mut(), map);
+    let prev_defaults = std::mem::replace(&mut *ctx.class_method_defaults.borrow_mut(), defaults);
     let r = f();
     *ctx.class_method_param_tys.borrow_mut() = prev;
+    *ctx.class_method_defaults.borrow_mut() = prev_defaults;
     r
+}
+
+pub(super) fn class_method_param_default(method: &str, idx: usize) -> Option<Expr> {
+    current_emit_ctx().and_then(|ctx| ctx.class_method_defaults.borrow().get(method)?.get(idx)?.clone())
 }
 
 /// Look up the current class's method param types by method name.
@@ -537,17 +544,12 @@ pub(crate) fn current_emit_ctx() -> Option<std::rc::Rc<super::EmitCtx>> {
     EMIT_CTX.with(|c| c.borrow().clone())
 }
 
-/// Per-position kwarg-default lookup for a Const-recv callee. Returns
-/// the pre-rendered Rust literal for the param at `idx` when the
-/// source-level default was a shape `render_param_default_literal`
-/// recognized at collection time. None means either no default
-/// existed, the index is out of range, or the registry doesn't have
-/// this (class, method).
+/// Per-position default lookup for a callee in another class.
 pub(super) fn global_class_method_param_default(
     class: &str,
     method: &str,
     idx: usize,
-) -> Option<String> {
+) -> Option<Expr> {
     EMIT_CTX.with(|c| {
         c.borrow()
             .as_ref()

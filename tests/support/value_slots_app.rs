@@ -6,6 +6,22 @@
 use super::emit_and_run;
 
 const METHODS: &str = r##"
+  LIMIT = 5
+
+  def self.with_defaults(name, size = 3, label = "x", mark = :m, any = "any", none = nil, limit = LIMIT)
+    "#{name}/#{size}/#{label}/#{mark}/#{any}/#{none.nil?}/#{limit}"
+  end
+
+  def line(text, sep = "-", times = 2)
+    "#{text}#{sep}#{times}"
+  end
+
+  def omitted_report
+    size = "outer"
+    text = Article.with_defaults("n") + Article.with_defaults("n", 4) + Article.with_defaults("n", 4, "y", :q, 7, "z")
+    text + line("a") + line("b", "+") + self.line(size)
+  end
+
   def self.shown(value)
     value.nil? ? "nil" : value.to_s
   end
@@ -69,6 +85,9 @@ const METHODS: &str = r##"
 "##;
 
 const SIGNATURES: &str = "class Article < ApplicationRecord
+  def self.with_defaults: (String name, ?Integer size, ?String label, ?Symbol mark, ?untyped any, ?String? none, ?Integer limit) -> String
+  def line: (String text, ?String sep, ?Integer times) -> String
+  def omitted_report: () -> String
   def self.shown: (untyped value) -> String
   def self.shown_at: (Hash[Symbol, untyped] opts, Symbol key) -> String
   def self.names: (Array[untyped] list) -> String
@@ -85,6 +104,10 @@ end
 const TEST: &str = r##"require "test_helper"
 
 class ArticleTest < ActiveSupport::TestCase
+  test "value slots omitted arguments" do
+    assert_equal "n/3/x/m/any/true/5n/4/x/m/any/true/5n/4/y/q/7/false/5a-2b+2outer-2", articles(:one).omitted_report
+  end
+
   test "value slots boxed parts" do
     article = articles(:one)
     assert_equal "2,false,nil,nil|nil,false,yes,nil|hot,false,nil,kept|hit,miss,4|One!!!", article.boxed_report

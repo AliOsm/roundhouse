@@ -345,7 +345,7 @@ pub(super) fn emit_send(
         // supplies every positional.
         if let Some(param_tys) = current_class_method_param_tys(&effective_method) {
             for i in coerced.len()..param_tys.len() {
-                match param_tys.get(i).and_then(synth_default_for_ty) {
+                match omitted_arg(super::class_method_param_default(&effective_method, i), &param_tys[i]) {
                     Some(d) => coerced.push(d),
                     None => break,
                 }
@@ -407,7 +407,7 @@ pub(super) fn emit_send(
         // (Full-val compare(rust) E0061).
         if let Some(param_tys) = current_class_method_param_tys(&effective_method) {
             for i in out.len()..param_tys.len() {
-                match param_tys.get(i).and_then(synth_default_for_ty) {
+                match omitted_arg(super::class_method_param_default(&effective_method, i), &param_tys[i]) {
                     Some(d) => out.push(d),
                     None => break,
                 }
@@ -453,14 +453,9 @@ pub(super) fn emit_send(
                     // `...`-suffixed output instead of mid-word
                     // truncation.
                     (None, Some(pt)) => {
-                        if let Some(d) =
-                            super::global_class_method_param_default(class, method, i)
-                        {
-                            out.push(d);
-                        } else if let Some(d) = synth_default_for_ty(pt) {
-                            out.push(d);
-                        } else {
-                            break;
+                        match omitted_arg(super::global_class_method_param_default(class, method, i), pt) {
+                            Some(d) => out.push(d),
+                            None => break,
                         }
                     }
                     _ => break,
@@ -617,6 +612,29 @@ fn fold_const_escape(arg: &Expr) -> Option<String> {
             Some(format!("if {} {{ {t} }} else {{ {f} }}", emit_expr(cond)))
         }
         _ => None,
+    }
+}
+
+fn omitted_arg(default: Option<Expr>, param_ty: &crate::ty::Ty) -> Option<String> {
+    let Some(default) = default else { return synth_default_for_ty(param_ty) };
+    if !is_constant_default(&default) {
+        // Not the type's own empty value: `size = compute` is not 0.
+        return Some(crate::emit::diagnostics::report_unsupported(
+            default.span,
+            "rust",
+            "default argument",
+            "a call leaves this parameter to a default that is computed, which Rust has no place to compute",
+        ));
+    }
+    Some(coerce_arg_for_param_ty(&default, param_ty))
+}
+
+fn is_constant_default(default: &Expr) -> bool {
+    match &*default.node {
+        ExprNode::Lit { .. } => true,
+        ExprNode::Array { elements, .. } => elements.iter().all(is_constant_default),
+        ExprNode::Hash { entries, .. } => entries.iter().all(|(k, v)| is_constant_default(k) && is_constant_default(v)),
+        _ => false,
     }
 }
 

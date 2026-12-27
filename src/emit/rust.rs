@@ -2472,7 +2472,7 @@ type GlobalMethodsMap = crate::det::HashMap<
 >;
 type GlobalDefaultsMap = crate::det::HashMap<
     String,
-    crate::det::HashMap<String, Vec<Option<String>>>,
+    crate::det::HashMap<String, Vec<Option<crate::expr::Expr>>>,
 >;
 
 fn collect_global_class_methods(
@@ -2533,22 +2533,14 @@ fn collect_global_class_methods(
                     })
                     .collect(),
             };
-            // Defaults — pre-rendered Rust literal per position, in
+            // Defaults — the source default per position, in
             // the same order as `m.params` (dialect side). Builds in
             // parallel with the `params: Vec<ty::Param>` above so the
             // Const-recv dispatch can consult by index. Skips Block /
             // KeywordRest positions to stay aligned with the filter
             // applied to the signature Fn::params above (1:1 by
             // position).
-            let defaults: Vec<Option<String>> = m
-                .params
-                .iter()
-                .map(|p| {
-                    p.default
-                        .as_ref()
-                        .and_then(crate::emit::rust::expr::util::render_param_default_literal)
-                })
-                .collect();
+            let defaults = library::source_defaults(m, lc);
             // Alias `initialize` → `new` so `Article::new(args)`
             // dispatches against the constructor's param list (Ruby
             // syntactic difference; Rust always names the constructor

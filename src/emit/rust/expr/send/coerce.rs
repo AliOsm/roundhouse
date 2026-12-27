@@ -60,6 +60,9 @@ pub(crate) fn coerce_arg_for_param_ty(arg: &Expr, param_ty: &crate::ty::Ty) -> S
     {
         return "serde_json::Value::Null".to_string();
     }
+    if matches!(&*arg.node, ExprNode::Lit { value: Literal::Nil }) && is_option_ty(param_ty) {
+        return "None".to_string();
+    }
     // Value → primitive narrowing at Send arg position: when arg is
     // `Cast(inner, primitive_ty)` from the `lower::ty_coerce_insertion`
     // Family 2, and inner's body-typer Ty contains Untyped, use the
@@ -133,6 +136,13 @@ pub(crate) fn coerce_arg_for_param_ty(arg: &Expr, param_ty: &crate::ty::Ty) -> S
                 return map;
             }
         }
+    }
+    // Not left to the shared pass, which wraps no number or bool literal
+    if is_option_ty(param_ty)
+        && matches!(&*arg.node, ExprNode::Lit { value: Literal::Int { .. } | Literal::Float { .. } | Literal::Bool { .. } })
+        && arg.ty.as_ref() == Some(peel_nil(param_ty))
+    {
+        return format!("Some({})", emit_expr(arg));
     }
     if value_slot(param_ty) && !boxes_as_it_is(literal) {
         // Not the binding's own Value read again as an Array it was narrowed to.
