@@ -15903,16 +15903,7 @@ fn emit_library_class_decl_inner(
             // code through receivers the walk cannot type, and Ruby has loaded that whole gem by then (et-orbi's
             // `require 'tzinfo'`), so its every class is loaded first. Not the class's own gem: its files load in
             // the order its own requires give (Devise's strategies register with Warden as they load).
-            let own = source_gem_dir(app, lc);
-            let gems: BTreeSet<String> = reached.iter()
-                .filter_map(|path| classes.iter().find(|c| c.name.0.as_str() == path.join("::")))
-                .chain(callee_receivers(e, classes))
-                .filter_map(|c| source_gem_dir(app, c))
-                .filter(|g| own.as_ref() != Some(g))
-                .collect();
-            for c in classes.iter().filter(|c| source_gem_dir(app, c).is_some_and(|g| gems.contains(&g))) {
-                reached.insert(c.name.0.as_str().split("::").map(str::to_string).collect());
-            }
+            reach_called_gems(app, lc, e, classes, &mut reached);
             paths.extend(reached);
         }
         paths.iter().filter_map(|p| resolve(p, load_time)).collect()
@@ -15922,17 +15913,7 @@ fn emit_library_class_decl_inner(
         walk_load_time_paths(fc_val, factory, &mut BTreeSet::new(), &mut load_paths);
         let mut reached: BTreeSet<Vec<String>> = BTreeSet::new();
         walk_load_time_callee_paths(fc_val, Some((factory, MethodReceiver::Class)), classes, &mut BTreeSet::new(), &mut reached, 6);
-        let own = source_gem_dir(app, lc);
-        let gems: BTreeSet<String> = reached
-            .iter()
-            .filter_map(|path| classes.iter().find(|c| c.name.0.as_str() == path.join("::")))
-            .chain(load_time_callee_receivers(fc_val, classes))
-            .filter_map(|c| source_gem_dir(app, c))
-            .filter(|g| own.as_ref() != Some(g))
-            .collect();
-        for c in classes.iter().filter(|c| source_gem_dir(app, c).is_some_and(|g| gems.contains(&g))) {
-            reached.insert(c.name.0.as_str().split("::").map(str::to_string).collect());
-        }
+        reach_called_gems(app, lc, fc_val, classes, &mut reached);
         load_paths.extend(reached);
         let load_reqs: BTreeSet<String> = load_paths.iter().filter_map(|p| resolve(p, true)).collect();
         let mut all_paths: BTreeSet<Vec<String>> = BTreeSet::new();
@@ -19709,6 +19690,36 @@ fn walk_load_time_callee_paths(
     e.node.for_each_child(&mut |child| walk_load_time_callee_paths(child, current, classes, visited, out, depth));
 }
 
+/// Adds every class of the other source gems a load-time expression of `lc` calls into.
+fn reach_called_gems(app: &App, lc: &LibraryClass, e: &Expr, classes: &[LibraryClass], reached: &mut BTreeSet<Vec<String>>) {
+    let own = source_gem_dir(app, lc);
+    let gems: BTreeSet<String> = reached
+        .iter()
+        .filter_map(|path| classes.iter().find(|c| c.name.0.as_str() == path.join("::")))
+        .chain(load_time_callee_receivers(e, classes))
+        .filter_map(|c| source_gem_dir(app, c))
+        .filter(|g| own.as_ref() != Some(g))
+        .collect();
+    if gems.is_empty() {
+        return;
+    }
+    // Not a class under one of `lc`'s own gem (or `lc` itself): its file requires that one, which may still be loading.
+    let under_own = |c: &LibraryClass| {
+        let mut parent = c.parent.as_ref();
+        for _ in 0..32 {
+            let Some(p) = parent.and_then(|p| classes.iter().find(|k| k.name == *p)) else { return false };
+            if p.name == lc.name || own.is_some() && source_gem_dir(app, p) == own {
+                return true;
+            }
+            parent = p.parent.as_ref();
+        }
+        false
+    };
+    for c in classes.iter().filter(|c| source_gem_dir(app, c).is_some_and(|g| gems.contains(&g)) && !under_own(c)) {
+        reached.insert(c.name.0.as_str().split("::").map(str::to_string).collect());
+    }
+}
+
 /// The source gem a class was compiled from (`tzinfo-2.0.6`), by its file's path under `source_gems/`.
 fn source_gem_dir(app: &App, c: &LibraryClass) -> Option<String> {
     let file = std::iter::once(c.parent_span.file)
@@ -19939,6 +19950,19 @@ fn walk_load_time_const_paths(e: &Expr, out: &mut BTreeSet<Vec<String>>) {
                             )
                         })
                         .count();
+                    // Not one positional for sure: a proc of several parameters unpacks an only argument that is an Array.
+                    let several = matches!(&*closure.node, ExprNode::Lambda { params, extra_params, .. }
+                        if params.len() + extra_params.iter().filter(|p| !p.keyword && !p.rest && !p.forwarding && !p.from_keyword).count() >= 2);
+                    let given = match args.as_slice() {
+                        [only] if given == 1 && several && invoked_lambda(e).is_some_and(|(_, is_proc)| is_proc) => match &*only.node {
+                            ExprNode::Array { elements, .. } => {
+                                elements.iter().take_while(|el| !matches!(&*el.node, ExprNode::Splat { .. })).count()
+                            }
+                            ExprNode::Lit { .. } | ExprNode::StringInterp { .. } => 1,
+                            _ => 0,
+                        },
+                        _ => given,
+                    };
                     run(closure, given, out);
                 }
             }
