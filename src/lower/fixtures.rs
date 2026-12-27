@@ -251,13 +251,11 @@ fn resolve_field_inner(
                 let Some((label, class)) = split_polymorphic_reference(value) else {
                     continue;
                 };
-                let target_fixture = Symbol::from(
-                    crate::naming::pluralize_snake(class.as_str()).as_str(),
-                );
+                let target_fixture = fixture_name_for_target(class.as_str(), app);
                 let known = app
                     .fixtures
                     .iter()
-                    .find(|f| f.name.as_str() == target_fixture.as_str())
+                    .find(|f| f.name == target_fixture)
                     .map(|f| f.records.keys().any(|l| l.as_str() == label))
                     .unwrap_or(false);
                 if !known && !starts_nil {
@@ -281,14 +279,12 @@ fn resolve_field_inner(
                 ]);
             }
             if name == key {
-                let target_fixture = Symbol::from(
-                    crate::naming::pluralize_snake(target.0.as_str()).as_str(),
-                );
+                let target_fixture = fixture_name_for_target(target.0.as_str(), app);
                 let target_label = Symbol::from(value);
                 let referenced = app
                     .fixtures
                     .iter()
-                    .find(|f| f.name.as_str() == target_fixture.as_str());
+                    .find(|f| f.name == target_fixture);
                 if starts_nil
                     || referenced
                         .map(|f| f.records.keys().any(|l| l.as_str() == value))
@@ -306,6 +302,47 @@ fn resolve_field_inner(
         }
     }
     None
+}
+
+/// Resolve the fixture set name for a `belongs_to` target model class.
+///
+/// Prefers the conventional pluralized snake-case fixture name when present,
+/// then a fixture whose explicit `model_class` (from `_fixture: model_class:`
+/// or `set_fixture_class`) or resolved `class_id()` matches `target_class`,
+/// then a fixture whose name matches the target model's declared `table_name`
+/// (e.g. `Admin::Profile` backed by `profiles` and `test/fixtures/profiles.yml`).
+fn fixture_name_for_target(target_class: &str, app: &App) -> Symbol {
+    let normalized = target_class.trim_start_matches("::");
+    let fallback = crate::naming::pluralize_snake(normalized);
+    if app.fixtures.iter().any(|f| f.name.as_str() == fallback) {
+        return Symbol::from(fallback.as_str());
+    }
+    if let Some(f) = app.fixtures.iter().find(|f| {
+        f.model_class
+            .as_ref()
+            .is_some_and(|mc| mc.as_str().trim_start_matches("::") == normalized)
+    }) {
+        return f.name.clone();
+    }
+    if let Some(f) = app
+        .fixtures
+        .iter()
+        .find(|f| f.class_id().0.as_str().trim_start_matches("::") == normalized)
+    {
+        return f.name.clone();
+    }
+    if let Some(target_model) = app
+        .models
+        .iter()
+        .find(|m| m.name.0.as_str().trim_start_matches("::") == normalized)
+        && let Some(f) = app
+            .fixtures
+            .iter()
+            .find(|f| f.name.as_str() == target_model.table.0.as_str())
+    {
+        return f.name.clone();
+    }
+    Symbol::from(fallback.as_str())
 }
 
 /// `first (Message)` -> `("first", "Message")`. Rails' own spelling for
@@ -464,5 +501,105 @@ fn enum_stored_value(
         crate::expr::Literal::Int { value } => Some((Ty::Int, value.to_string())),
         crate::expr::Literal::Str { value } => Some((Ty::Str, value.clone())),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn belongs_to_fixture_resolves_namespaced_model_class_and_custom_table_fixture() {
+        let tree: std::collections::HashMap<std::path::PathBuf, Vec<u8>> = [
+            (
+                "db/schema.rb",
+                "ActiveRecord::Schema.define do\n  create_table \"profiles\" do |t|\n    t.string \"name\", null: false\n  end\n  create_table \"rules\" do |t|\n    t.integer \"profile_id\", null: false\n    t.string \"field\", null: false\n  end\n  create_table \"notes\" do |t|\n    t.integer \"subject_id\", null: false\n    t.string \"subject_type\", null: false\n  end\nend\n",
+            ),
+            (
+                "app/models/application_record.rb",
+                "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n",
+            ),
+            (
+                "app/models/admin/profile.rb",
+                "module Admin\n  class Profile < ApplicationRecord\n    self.table_name = \"profiles\"\n  end\nend\n",
+            ),
+            (
+                "app/models/admin/rule.rb",
+                "module Admin\n  class Rule < ApplicationRecord\n    self.table_name = \"rules\"\n    belongs_to :profile, class_name: \"Admin::Profile\"\n  end\nend\n",
+            ),
+            (
+                "app/models/note.rb",
+                "class Note < ApplicationRecord\n  belongs_to :subject, polymorphic: true\nend\n",
+            ),
+            (
+                "test/fixtures/profiles.yml",
+                "_fixture:\n  model_class: Admin::Profile\nadmin:\n  name: Admin\n",
+            ),
+            (
+                "test/fixtures/rules.yml",
+                "_fixture:\n  model_class: Admin::Rule\nadmin_title:\n  profile: admin\n  field: title\n",
+            ),
+            (
+                "test/fixtures/notes.yml",
+                "first:\n  subject: admin (Admin::Profile)\n",
+            ),
+            ("config/routes.rb", "Rails.application.routes.draw do\nend\n"),
+        ]
+        .into_iter()
+        .map(|(p, c)| (std::path::PathBuf::from(p), c.as_bytes().to_vec()))
+        .collect();
+
+        let app = crate::ingest::ingest_app_from_tree(tree).expect("ingest");
+        let lowered = lower_fixtures(&app);
+
+        let rules = lowered
+            .fixtures
+            .iter()
+            .find(|f| f.name.as_str() == "rules")
+            .expect("rules fixture");
+        let fk = rules.records[0]
+            .fields
+            .iter()
+            .find(|f| f.column.as_str() == "profile_id")
+            .expect("profile_id field");
+        assert_eq!(
+            fk.value,
+            LoweredFixtureValue::FkLookup {
+                target_fixture: Symbol::from("profiles"),
+                target_label: Symbol::from("admin"),
+            }
+        );
+
+        let notes = lowered
+            .fixtures
+            .iter()
+            .find(|f| f.name.as_str() == "notes")
+            .expect("notes fixture");
+        let poly_fk = notes.records[0]
+            .fields
+            .iter()
+            .find(|f| f.column.as_str() == "subject_id")
+            .expect("subject_id field");
+        assert_eq!(
+            poly_fk.value,
+            LoweredFixtureValue::FkLookup {
+                target_fixture: Symbol::from("profiles"),
+                target_label: Symbol::from("admin"),
+            }
+        );
+
+        // Also verify table-name fallback when the target fixture has no explicit `_fixture: model_class:`.
+        let mut app_without_model_class = app;
+        if let Some(pf) = app_without_model_class
+            .fixtures
+            .iter_mut()
+            .find(|f| f.name.as_str() == "profiles")
+        {
+            pf.model_class = None;
+        }
+        assert_eq!(
+            fixture_name_for_target("Admin::Profile", &app_without_model_class),
+            Symbol::from("profiles")
+        );
     }
 }
