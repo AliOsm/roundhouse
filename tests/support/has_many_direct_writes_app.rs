@@ -126,6 +126,14 @@ end
     books.where(pages: 9).create!(title: title)
   end
 
+  def find_or_make(title)
+    books.find_or_create_by!(title: title)
+  end
+
+  def find_or_make_long(title)
+    long_books.find_or_create_by!(title: title) { |book| book.title = "#{book.title}, long" }
+  end
+
   def make(title)
     books.create(title: title)
   end
@@ -517,6 +525,17 @@ Probe.shelf("a")
 shelf = Shelf.includes(:books).first
 got = [shelf.make_long("n").pages, shelf.titles, shelf.how_many]
 raise "created on a part of a list read before: #{got.inspect}" unless got == [9, %w[a n], 2]
+got = [shelf.find_or_make("a").title, shelf.find_or_make("m").title, shelf.titles, Book.count]
+raise "found or created: #{got.inspect}" unless got == ["a", "m", %w[a n m], 3]
+made = shelf.find_or_make_long("o")
+got = [shelf.find_or_make_long("n").title, made.title, made.pages, Book.count]
+raise "found or created on a scoped list: #{got.inspect}" unless got == ["n", "o, long", 9, 4]
+begin
+  Shelf.new(code: "z").find_or_make("k")
+  raise "found or created for a new shelf"
+rescue ActiveRecord::RecordNotSaved => e
+  raise e.message unless e.message == "You cannot call create unless the parent is saved"
+end
 Probe.clean
 # A new shelf with a code has the labels of that code.
 Label.create!(shelf_code: "s", title: "a")

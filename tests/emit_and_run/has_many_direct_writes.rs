@@ -131,7 +131,7 @@ puts "proxy passed"
 "##;
 
 /// A record's own `save` saves its new owner first; an `as:` list, a scoped one and one with a `primary_key:` hold it as any
-/// other does; one created on a part of a list read before is on that list.
+/// other does; one created on a part of a list read before is on that list; `find_or_create_by!` in a value's place.
 #[test]
 fn a_record_begun_on_a_list_knows_its_owner() {
     passes(app().run_ruby(&format!("{BEGUN}{PROXY_BEGUN}")));
