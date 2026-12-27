@@ -139,7 +139,8 @@ fn a_scheme_without_slashes_is_refused_like_any_other_host() {
     refused = error.message
   end
   raise "not refused: " + path if refused.nil?
-  raise "wrong refusal for " + path + ": " + refused unless refused.include?("Unsafe redirect")
+  why = path == "/bare-relative" ? "Path relative URL" : "Unsafe redirect"
+  raise "wrong refusal for " + path + ": " + refused unless refused.include?(why)
 end
 
 # The one hostless location Rails allows still goes through, absolute

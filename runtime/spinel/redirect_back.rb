@@ -21,7 +21,7 @@ module ActionController
       unless req.nil?
         # Not the bare reader: the CRuby overlay's referer is nil when no Referer header came, whatever the RBS says.
         ref = req.referer.to_s
-        target = ref if !ref.empty? && (allow_other_host || referer_host_allowed?(ref, req.host))
+        target = ref if !ref.empty? && (allow_other_host || url_host_allowed?(ref, req.host))
       end
       redirect_to(target, notice: notice, alert: alert, status: status, flash: flash, allow_other_host: allow_other_host)
     end
@@ -33,10 +33,54 @@ module ActionController
       redirect_back_or_to(fallback_location, notice: notice, alert: alert, status: status, flash: flash, allow_other_host: allow_other_host)
     end
 
+    # Rails' `_compute_redirect_to_location` for a String, then its two checks.
+    def redirect_location(target, allow_other_host)
+      raise ArgumentError, "Cannot redirect to nil!" if target.nil?
+      text = target.to_s
+      unless text.start_with?("//") || uri_scheme_prefix?(text)
+        # Not joined to the host as Rails does before 8.1's defaults: `evil.com` would name the host `blog.testevil.com`.
+        raise ArgumentError, "Path relative URL redirect detected: #{text.inspect}" unless text.empty? || text.start_with?("/") || text.start_with?("?")
+        text = request_origin_for_redirect + text
+      end
+      # Not `sanitize_location`, which reads a backslash as a slash: `/\evil.com` became `//evil.com`, another site.
+      text = text.delete("\0\r\n")
+      raise ArgumentError, "The redirect URL #{text.inspect} contains one or more illegal HTTP header field character." if text.match?(/[\x01-\x08\x0b\x0c\x0e-\x1f]/)
+      allow_other_host ? text : same_host_location(text)
+    end
+
+    # A method of its own: the routes' `redirect(…)` controller overrides it, as Rails' routing redirects go to any host.
+    def same_host_location(text)
+      return text if url_host_allowed?(text, request_host_for_redirect)
+      raise ArgumentError, "Unsafe redirect to #{text.inspect}, pass allow_other_host: true to redirect anyway."
+    end
+
+    # Not `url_from_path`, whose `default_url_options` Rails leaves out of a String's redirect.
+    def request_origin_for_redirect
+      req_host = request_host_for_redirect
+      return "" if req_host.empty?
+      protocol = request_protocol_for_url
+      port = ActionController.url_port_of(req_host)
+      port = "" if port == (protocol == "https://" ? "443" : "80")
+      ActionController.build_host_url(protocol, ActionController.url_host_without_port(req_host), port, "")
+    end
+
+    def uri_scheme_prefix?(text)
+      colon = text.index(":")
+      return false if colon.nil?
+      uri_scheme?(text[0, colon].to_s)
+    end
+
+    # Rails' `url_from(location)`: the location where it stays on this host, else nil.
+    def url_from(location)
+      text = location.to_s
+      return nil if text.strip.empty?
+      url_host_allowed?(text, request_host_for_redirect) ? text : nil
+    end
+
     # Not a prefix match on `base_url`: Rails' `_url_host_allowed?` compares the HOST alone, scheme and port aside,
-    # and allows a path with no host (`/x`); a referer `URI()` cannot parse (a character outside RFC 3986, a bad
+    # and allows a path with no host (`/x`); a URL `URI()` cannot parse (a character outside RFC 3986, a bad
     # escape, a port not in digits) is refused.
-    def referer_host_allowed?(ref, host)
+    def url_host_allowed?(ref, host)
       return false unless uri_text?(ref)
       if ref.start_with?("//")
         rest = ref[2, ref.length - 2].to_s

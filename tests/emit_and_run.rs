@@ -918,6 +918,10 @@ mod route_redirect_location_app;
 mod route_redirect_location;
 #[path = "emit_and_run/routing_redirect_host.rs"]
 mod routing_redirect_host;
+#[path = "support/redirect_locations_app.rs"]
+mod redirect_locations_app;
+#[path = "emit_and_run/redirect_locations.rs"]
+mod redirect_locations;
 #[path = "emit_and_run/time_find_zone.rs"]
 mod time_find_zone;
 #[path = "emit_and_run/time_zone_missing_zonefile.rs"]

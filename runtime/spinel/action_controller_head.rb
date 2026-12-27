@@ -33,10 +33,7 @@ module ActionController
     # notice/alert as `flash.update` does. The strict targets' shared
     # redirect_to keeps notice/alert only, as their Flash does.
     def redirect_to(path, notice: nil, alert: nil, status: :found, flash: nil, allow_other_host: false)
-      loc = ActionController.sanitize_location(path)
-      loc = absolute_redirect_location(loc)
-      loc = same_host_location(loc) unless allow_other_host
-      @_location = loc
+      @_location = redirect_location(path, allow_other_host)
       @_status   = resolve_status(status)
       @_performed = true
       @flash[:notice] = notice unless notice.nil?
