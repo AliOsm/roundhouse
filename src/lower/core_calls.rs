@@ -117,6 +117,9 @@ impl Pass {
     fn visit(&self, e: &mut Expr, read: bool) {
         match &mut *e.node {
             ExprNode::Seq { exprs } => {
+                if self.target == BuildTarget::Rust {
+                    open_plain_begins(exprs);
+                }
                 let last = exprs.len().saturating_sub(1);
                 for (i, child) in exprs.iter_mut().enumerate() {
                     self.visit(child, read && i == last);
@@ -241,6 +244,20 @@ impl Pass {
             }
             _ => {}
         }
+    }
+}
+
+/// `begin; x = 1; end; x`: the statements stand for themselves, since a Rust block would end `x` where Ruby does not.
+fn open_plain_begins(exprs: &mut Vec<Expr>) {
+    let plain = |e: &Expr| matches!(&*e.node, ExprNode::BeginRescue { rescues, else_branch: None, ensure: None, .. } if rescues.is_empty());
+    while let Some(at) = exprs.iter().rev().skip(1).rev().position(plain) {
+        let begin = exprs.remove(at);
+        let ExprNode::BeginRescue { body, .. } = *begin.node else { unreachable!("`plain` found a begin") };
+        let inner = match *body.node {
+            ExprNode::Seq { exprs } => exprs,
+            node => vec![Expr { node: Box::new(node), ..body }],
+        };
+        exprs.splice(at..at, inner);
     }
 }
 
