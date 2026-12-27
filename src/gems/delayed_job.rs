@@ -9,4 +9,5 @@ pub(super) const PACKAGE: super::GemPackage = super::GemPackage {
         "max_attempts", "max_run_time", "default_priority", "default_queue_name", "delay_jobs", "destroy_failed_jobs", "sleep_delay",
         "read_ahead", "queue_attributes",
     ],
+    unrequired: true,
 };

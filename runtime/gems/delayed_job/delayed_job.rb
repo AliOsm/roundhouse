@@ -161,7 +161,7 @@ module Delayed
 
     # YAML's double-quoted text.
     def self.text(value)
-      escaped = value.gsub(/["\\\x00-\x1f\x7f\u0085\u2028\u2029]/) do |char|
+      escaped = value.gsub(/["\\\u0000-\u001f\u007f-\u009f\u2028\u2029\ufeff\ufffe\uffff]/) do |char|
         case char
         when "\"" then "\\\""
         when "\\" then "\\\\"

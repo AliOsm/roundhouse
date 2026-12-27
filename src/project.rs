@@ -13387,7 +13387,7 @@ fn spinel_files_with_source_markers(
 
 // Not `lock.has` alone: `require: false` keeps Bundler.require from loading the gem, so its Railtie never inserts the middleware.
 fn package_loads(lock: &crate::gems::Lockfile, package: &crate::gems::GemPackage) -> bool {
-    lock.has(package.gem) && lock.gemfile_requires.get(package.gem).is_none_or(|features| !features.is_empty())
+    lock.has(package.gem) && (package.unrequired || lock.gemfile_requires.get(package.gem).is_none_or(|features| !features.is_empty()))
 }
 
 // Not left out silently: a setting the package's Config has no writer for is dropped from boot.rb, so the initializer is not applied as written.

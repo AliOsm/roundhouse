@@ -54,6 +54,8 @@ pub(crate) struct GemPackage {
     pub entry: &'static str,
     pub config_receiver: Option<&'static str>,
     pub config_setters: &'static [&'static str],
+    /// Shipped under `require: false` too: what the compiler writes for the gem names it wherever the app requires it.
+    pub unrequired: bool,
 }
 
 pub(crate) const GEM_PACKAGES: &[GemPackage] = &[

@@ -23,6 +23,15 @@ class Document < ApplicationRecord
   def self.later_all = delay.collect(3, :all)
   def self.later_self = self.delay.collect(4, :self)
 end
+# file app/models/admin/document.rb
+module Admin
+  class Document < ApplicationRecord
+    self.table_name = "documents"
+
+    def self.collect(count, mode) = RunLog.add("admin #{count.inspect} #{mode.inspect}")
+    def self.nested = Document.delay.collect(5, :in)
+  end
+end
 # file app/models/enqueuer.rb
 class Enqueuer
   def self.told
@@ -54,6 +63,9 @@ class Enqueuer
     one.later
     Document.later_all
     Document.later_self
+    Admin::Document.nested
+    queue = "low"
+    one.delay(queue: queue).join(two, [queue = "own", "\u0080\u009f"])
     job = Document.delay(priority: 3).collect(0, nil)
     [
       RunLog.lines.inspect,

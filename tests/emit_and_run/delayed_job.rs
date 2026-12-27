@@ -22,6 +22,7 @@ fn errors_of(call: &str) -> Vec<String> {
         .write("app/mailers/document_mailer.rb", "class DocumentMailer < ActionMailer::Base\n  def ready(name) = mail(to: \"a@example.com\", subject: name)\nend\n")
         .write("app/views/document_mailer/ready.text.erb", "ready\n")
         .write("app/models/hooked.rb", "class Hooked < ApplicationRecord\n  self.table_name = \"documents\"\n  def scrape = nil\n  def self.collect(count, mode) = nil\n  def enqueue(job) = job.queue = \"other\"\n  def self.queue_name = \"mine\"\nend\n")
+        .write("app/models/report.rb", "class Report\n  def self.queue_name = \"mine\"\n  def self.run = nil\nend\n")
         .write("app/models/caller.rb", &format!("class Caller\n  def self.call(record) = {call}\n  def self.run = call(Document.create!(name: \"a\"))\nend\n"))
         .emit(BuildTarget::Ruby)
         .1
@@ -44,6 +45,7 @@ fn a_form_that_is_not_carried_is_reported() {
         ("Hooked.delay.collect(1, :x)", "its own `queue_name`"),
         ("Delayed::Job.enqueue(record)", "`Delayed::Job`'s `enqueue`"),
         ("record.delay.scrape.payload_object", "`Delayed::Job`'s `payload_object`"),
+        ("Report.delay.run", "its own `queue_name`"),
         ("RunLog.new.delay.to_s", "`delay` on RunLog is not modeled"),
     ] {
         let errors = errors_of(call);
@@ -60,6 +62,7 @@ fn an_app_s_own_delay_is_left_alone() {
     let run = app()
         .write("app/models/kettle.rb", "class Kettle\n  def delay(minutes = 1) = self\n  def boil = \"boiled\"\nend\n")
         .run_ruby("raise Kettle.new.delay.boil unless Kettle.new.delay.boil == \"boiled\"\nputs \"own delay\"\n");
+    run.assert_passes();
     assert!(run.stdout.contains("own delay"), "{}{}", run.stdout, run.stderr);
 }
 
@@ -71,4 +74,19 @@ fn handle_asynchronously_is_reported() {
         .emit(BuildTarget::Ruby)
         .1;
     assert!(errors.iter().any(|e| e.contains("handle_asynchronously")), "{errors:#?}");
+}
+
+#[test]
+fn a_computed_delay_jobs_is_reported() {
+    let errors = app().write("config/initializers/zz.rb", "Delayed::Worker.delay_jobs = ->(job) { false }\n").emit(BuildTarget::Ruby).1;
+    assert!(errors.iter().any(|e| e.contains("`delay_jobs` set to a value")), "{errors:#?}");
+}
+
+/// The app requires the gem itself, as `require: false` asks.
+#[test]
+fn a_gem_not_required_by_bundler_is_shipped() {
+    let run = app()
+        .write("Gemfile", "source \"https://rubygems.org\"\ngem \"delayed_job\", require: false\ngem \"delayed_job_active_record\", require: false\n")
+        .run_ruby("job = Document.create!(name: \"a\").delay.scrape\nraise job.inspect unless job.persisted?\n");
+    run.assert_passes();
 }

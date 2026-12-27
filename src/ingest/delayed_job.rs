@@ -67,6 +67,11 @@ fn mailers(app: &App) -> crate::det::HashSet<String> {
         .collect()
 }
 
+/// As written, so any mailer whose name ends in it.
+fn names_mailer(name: &str, mailers: &crate::det::HashSet<String>) -> bool {
+    mailers.iter().any(|mailer| mailer == name || mailer.strip_suffix(name).is_some_and(|scope| scope.ends_with("::")))
+}
+
 fn expr(node: ExprNode) -> Expr {
     Expr::new(crate::span::Span::synthetic(), node)
 }
@@ -83,6 +88,18 @@ fn repeats(e: &Expr) -> bool {
         ExprNode::SelfRef | ExprNode::Var { .. } | ExprNode::Ivar { .. } | ExprNode::Const { .. } => true,
         ExprNode::Lit { value } => !matches!(value, Literal::Str { .. }),
         _ => false,
+    }
+}
+
+fn changes_nothing(e: &Expr) -> bool {
+    match &*e.node {
+        ExprNode::Array { .. } | ExprNode::Hash { .. } => {
+            let mut all = true;
+            e.node.for_each_child(&mut |child| all &= changes_nothing(child));
+            all
+        }
+        ExprNode::Lit { .. } => true,
+        _ => repeats(e),
     }
 }
 
@@ -122,7 +139,7 @@ fn delayed(e: &Expr, own: Option<MethodReceiver>, mailers: &crate::det::HashSet<
         ExprNode::Const { path } => Some(path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("::")),
         _ => None,
     };
-    if class.as_ref().is_some_and(|name| mailers.contains(name)) {
+    if class.as_ref().is_some_and(|name| names_mailer(name, mailers)) {
         return None;
     }
     let options = match options.as_slice() {
@@ -137,8 +154,11 @@ fn delayed(e: &Expr, own: Option<MethodReceiver>, mailers: &crate::det::HashSet<
         return None;
     }
     let mut stmts = Vec::new();
+    // Where nothing after a variable is read can change it, it is read where it is used.
+    let settled = options.iter().map(|(_, value)| value).chain(args.iter()).all(changes_nothing);
     let mut once = |value: &Expr, what: String| {
-        if repeats(value) {
+        let variable = matches!(&*value.node, ExprNode::Var { .. } | ExprNode::Ivar { .. });
+        if repeats(value) && (settled || !variable) {
             return value.clone();
         }
         let name = Symbol::from(format!("__delayed_{what}_{}", e.span.start));
@@ -161,7 +181,8 @@ fn delayed(e: &Expr, own: Option<MethodReceiver>, mailers: &crate::det::HashSet<
         None if on_self && own == Some(MethodReceiver::Class) => {
             send(constant("Delayed::Handler"), "of_class", vec![send(expr(ExprNode::SelfRef), "name", Vec::new(), None), name, list], None)
         }
-        Some(class) => send(constant("Delayed::Handler"), "of_class", vec![expr(ExprNode::Lit { value: Literal::Str { value: class.clone() } }), name, list], None),
+        // Not the name as written: inside `module Admin`, `Document` may be `Admin::Document`.
+        Some(_) => send(constant("Delayed::Handler"), "of_class", vec![send(target.clone(), "name", Vec::new(), None), name, list], None),
         None => send(constant("Delayed::Handler"), "of_record", vec![target.clone(), name, list], None),
     };
     let block = expr(ExprNode::Lambda {
@@ -186,6 +207,9 @@ pub(crate) fn refusals(app: &App) -> Vec<Diagnostic> {
     let mut out = Vec::new();
     if !app.models.iter().any(|m| m.name.0.as_str() == "Delayed::Job") {
         return out;
+    }
+    for setting in app.gem_package_settings.iter().filter(|s| s.gem == "delayed_job" && s.computed) {
+        out.push(Diagnostic::unsupported(setting.span, None, "delayed_job", format!("`{}` set to a value that is not written out is not modeled", setting.setter)));
     }
     let models: crate::det::HashSet<&str> = app.models.iter().map(|m| m.name.0.as_str()).collect();
     crate::lower::for_each_owned_hook_body_ref(app, &mut |owner, body| find(body, owner, app, &models, &mut out));
@@ -214,7 +238,7 @@ fn left(e: &Expr, mailers: &crate::det::HashSet<String>, out: &mut Vec<Diagnosti
         return;
     }
     let mailer = matches!(&*recv.node, ExprNode::Const { path }
-        if mailers.contains(&path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("::")));
+        if names_mailer(&path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("::"), mailers));
     // Not a receiver of a known class: that `delay` is reported as a method it lacks.
     if mailer {
         out.push(Diagnostic::unsupported(e.span, None, "delayed_job", "a mailer's `delay`, whose message the gem's worker delivers, is not modeled"));
@@ -229,16 +253,29 @@ const PAYLOAD: &[&str] = &["queue_name", "enqueue", "before", "success", "after"
 
 /// The first of [`PAYLOAD`] the class or a parent model writes on that side, or has as a column.
 fn payload_method(app: &App, class: &str, side: MethodReceiver) -> Option<&'static str> {
-    let mut at = Some(class.to_string());
-    for _ in 0..32 {
-        let name = at?;
-        let model = app.models.iter().find(|m| m.name.0.as_str() == name)?;
-        let written = |what: &str| model.methods().any(|m| m.receiver == side && m.name.as_str() == what);
-        let column = side == MethodReceiver::Instance && model.attributes.fields.keys().any(|c| c.as_str() == "queue_name");
-        if let Some(found) = PAYLOAD.iter().find(|what| written(what) || (column && **what == "queue_name")) {
-            return Some(found);
+    let mut left = vec![(class.trim_start_matches("::").to_string(), side)];
+    let mut seen = crate::det::HashSet::default();
+    while let Some((name, side)) = left.pop() {
+        if !seen.insert(name.clone()) {
+            continue;
         }
-        at = model.parent.as_ref().map(|p| p.0.to_string());
+        if let Some(model) = app.models.iter().find(|m| m.name.0.as_str() == name) {
+            let written = |what: &str| model.methods().any(|m| m.receiver == side && m.name.as_str() == what);
+            let column = side == MethodReceiver::Instance && model.attributes.fields.keys().any(|c| c.as_str() == "queue_name");
+            if let Some(found) = PAYLOAD.iter().find(|what| written(what) || (column && **what == "queue_name")) {
+                return Some(found);
+            }
+            left.extend(model.parent.iter().map(|p| (p.0.to_string(), side)));
+        }
+        for held in app.library_classes.iter().filter(|c| c.name.0.as_str() == name) {
+            if let Some(found) = PAYLOAD.iter().find(|what| held.methods.iter().any(|m| m.receiver == side && m.name.as_str() == **what)) {
+                return Some(found);
+            }
+            left.extend(held.parent.iter().map(|p| (p.0.to_string(), side)));
+            if side == MethodReceiver::Instance {
+                left.extend(held.includes.iter().map(|m| (m.0.to_string(), side)));
+            }
+        }
     }
     None
 }
@@ -262,7 +299,7 @@ fn find(e: &Expr, owner: Option<&ClassId>, app: &App, models: &crate::det::HashS
     }
     let class_side = method.as_str() == "of_class";
     let classes: Vec<String> = match (&*target.node, &target.ty) {
-        (ExprNode::Lit { value: Literal::Str { value } }, _) if class_side => vec![value.to_string()],
+        (ExprNode::Send { recv: Some(class), .. }, _) if class_side && !matches!(&*class.node, ExprNode::SelfRef) => class.ty.as_ref().map(class_names).unwrap_or_default(),
         _ if class_side => owner.map(|o| o.0.to_string()).into_iter().collect(),
         // `self`, whose type may not name the class.
         (ExprNode::SelfRef, _) => owner.map(|o| o.0.to_string()).into_iter().collect(),
