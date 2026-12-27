@@ -214,12 +214,12 @@ module Db
 
   def self.with_primary_db
     return yield if @secondary_pools.empty?
-    prev = Thread.current[:rh_active_db_pool]
-    Thread.current[:rh_active_db_pool] = :primary
+    prev = active_db_pool
+    self.active_db_pool = :primary
     begin
       yield
     ensure
-      Thread.current[:rh_active_db_pool] = prev
+      self.active_db_pool = prev
     end
   end
 
@@ -283,7 +283,7 @@ module Db
 
   def self._active_secondary_pool(sql = nil)
     return nil if @secondary_pools.empty?
-    explicit = Thread.current[:rh_active_db_pool]
+    explicit = active_db_pool
     return nil if explicit == :primary
     return explicit if explicit && (!explicit.respond_to?(:closed?) || !explicit.closed?)
     if sql.is_a?(String) && !@secondary_table_map.empty?
@@ -443,13 +443,22 @@ module Db
     s.nil? ? nil : s.to_s
   end
 
+  NO_SCOPES = [].freeze
+
+  # Not `Thread.current[…]`, which an Enumerator's fiber does not see, nor `Fiber[…]` alone, which a new thread inherits:
+  # Rails' connected_to reaches the first and not the second.
   def self.scopes
-    stack = Thread.current[:db_scopes]
-    if stack.nil?
-      stack = []
-      Thread.current[:db_scopes] = stack
-    end
-    stack
+    held = Fiber[:db_scopes]
+    held && held[0].equal?(Thread.current) ? held[1] : NO_SCOPES
+  end
+
+  def self.active_db_pool
+    held = Fiber[:rh_active_db_pool]
+    held && held[0].equal?(Thread.current) ? held[1] : nil
+  end
+
+  def self.active_db_pool=(pool)
+    Fiber[:rh_active_db_pool] = pool.nil? ? nil : [Thread.current, pool].freeze
   end
 
   def self.check_writable!(sql)
@@ -497,27 +506,28 @@ module Db
     role_sym = role.nil? ? nil : role.to_sym
     shard_sym = shard.nil? ? nil : shard.to_sym
     frame = [global, role_sym, shard_sym, prevent || role_sym == :reading]
-    stack = scopes
-    stack.push(frame)
-    prev_pool = Thread.current[:rh_active_db_pool]
+    outer = Fiber[:db_scopes]
+    # A new Array each time: a child fiber holds the one it started with.
+    Fiber[:db_scopes] = [Thread.current, (scopes + [frame]).freeze].freeze
+    prev_pool = active_db_pool
     if @routed
       eff_shard = scope_shard(false)
       eff_role = scope_role(false)
       target_pool = @route_pools[[eff_shard, eff_role]]
       if target_pool.nil?
-        stack.pop
+        Fiber[:db_scopes] = outer
         parts = []
         parts << "'#{eff_shard}' shard" if eff_shard != :default
         parts << "'#{eff_role}' role" if eff_role != :writing
         raise ActiveRecord::ConnectionNotDefined, "No database connection defined#{parts.empty? ? "" : " for #{parts.join(" and ")}"}."
       end
-      Thread.current[:rh_active_db_pool] = target_pool
+      self.active_db_pool = target_pool
     end
     begin
       yield
     ensure
-      Thread.current[:rh_active_db_pool] = prev_pool
-      stack.pop
+      self.active_db_pool = prev_pool
+      Fiber[:db_scopes] = outer
     end
   end
 
@@ -667,7 +677,7 @@ module Db
   # `Fiber[:k]` for the same reason `current_dbh` above uses it.
   def self._explicit_secondary_txn_pool
     return nil if @secondary_pools.empty?
-    pool = Thread.current[:rh_active_db_pool]
+    pool = active_db_pool
     return nil if pool.nil? || pool == :primary
     pool.respond_to?(:_txn_records) ? pool : nil
   end

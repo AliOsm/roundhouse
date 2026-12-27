@@ -1405,7 +1405,7 @@ module ActiveRecord
     def connection
       if @connection
         @connection
-      elsif (active = Thread.current[:rh_active_db_pool]) && active.respond_to?(:connection)
+      elsif (active = Db.active_db_pool) && active.respond_to?(:connection)
         active.connection
       else
         ActiveRecord::Base.connection
@@ -3177,11 +3177,11 @@ module ActiveRecord
       end
 
       def with_active_db
-        prev = Thread.current[:rh_active_db_pool]
-        Thread.current[:rh_active_db_pool] = self
+        prev = Db.active_db_pool
+        Db.active_db_pool = self
         yield
       ensure
-        Thread.current[:rh_active_db_pool] = prev
+        Db.active_db_pool = prev
       end
 
       def thread_handle
@@ -3582,7 +3582,7 @@ module ActiveRecord
     def _rh_active_secondary_pool
       pool = _rh_secondary_pool_for_class
       return pool if pool
-      explicit = Thread.current[:rh_active_db_pool]
+      explicit = Db.active_db_pool
       return explicit if explicit.is_a?(ActiveRecord::ConnectionAdapters::SecondaryDbPool) && explicit.owner_class.nil? && !explicit.closed?
       nil
     end
@@ -3674,7 +3674,7 @@ module ActiveRecord
       if pool
         pool.with_active_db { yield }
       else
-        explicit = Thread.current[:rh_active_db_pool]
+        explicit = Db.active_db_pool
         if explicit.is_a?(ActiveRecord::ConnectionAdapters::SecondaryDbPool) && explicit.owner_class.nil? && !explicit.closed?
           yield
         else
@@ -3809,7 +3809,7 @@ module ActiveRecord
         if pool
           pool.with_active_db { super(*args, &block) }
         else
-          explicit = Thread.current[:rh_active_db_pool]
+          explicit = Db.active_db_pool
           if explicit.is_a?(ActiveRecord::ConnectionAdapters::SecondaryDbPool) && explicit.owner_class.nil? && !explicit.closed?
             super(*args, &block)
           else
@@ -3837,7 +3837,7 @@ module ActiveRecord
         if pool
           pool.with_active_db { super(*args, &block) }
         else
-          explicit = Thread.current[:rh_active_db_pool]
+          explicit = Db.active_db_pool
           if explicit.is_a?(ActiveRecord::ConnectionAdapters::SecondaryDbPool) && explicit.owner_class.nil? && !explicit.closed?
             super(*args, &block)
           else

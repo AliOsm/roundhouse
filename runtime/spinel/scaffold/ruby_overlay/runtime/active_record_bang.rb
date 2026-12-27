@@ -3568,7 +3568,7 @@ module ActiveRecord
     end
 
     def raw_connection
-      bound_pool = defined?(@__rh_pool) && @__rh_pool ? @__rh_pool : Thread.current[:rh_active_db_pool]
+      bound_pool = defined?(@__rh_pool) && @__rh_pool ? @__rh_pool : Db.active_db_pool
       if bound_pool.nil? && defined?(::Db) && ::Db.respond_to?(:connection_slot) && ::Db.connection_slot(false) >= 0
         raise NotImplementedError, "raw_connection is not carried in an app that routes by role and shard"
       end

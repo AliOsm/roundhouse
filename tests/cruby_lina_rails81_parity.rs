@@ -452,6 +452,16 @@ class LinaShardsTest < ActionDispatch::IntegrationTest
     f.resume
     assert_equal :secondary, f_role
 
+    # An Enumerator read inside connected_to stays on its shard, and a new thread starts on the default one, as in Rails
+    ApplicationRecord.connected_to(shard: :secondary, role: :writing) do
+      here = Article.count
+      Article.create!(title: "Only on the shard", body: "Long enough body text for validation")
+      read = Enumerator.new { |y| y << [ApplicationRecord.current_shard, Article.count] }
+      assert_equal [:secondary, here + 1], read.next
+      assert_equal :default, Thread.new { ApplicationRecord.current_shard }.value
+    end
+    assert_equal :default, ApplicationRecord.current_shard
+
     # UploadedFile#read(length, outbuf) clears outbuf and returns nil at EOF
     uf = ActionDispatch::Http::UploadedFile.new("hello", "hello.txt", "text/plain")
     buf = +"seed"
