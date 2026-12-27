@@ -72,6 +72,7 @@ end
 
 const PERMIT_ROUTES: &str = r####"  root "articles#index"
   get "/merged_permits/p_var", to: "merged_permits#p_var"
+  get "/merged_permits/handed", to: "merged_permits#handed"
   get "/merged_permits/p_bang", to: "merged_permits#p_bang"
   get "/merged_permits/p_later", to: "merged_permits#p_later"
   get "/merged_permits/p_splat", to: "merged_permits#p_splat"
@@ -82,6 +83,10 @@ const PERMIT_ROUTES: &str = r####"  root "articles#index"
 "####;
 
 const PERMIT_CONTROLLER: &str = r####"class MergedPermitsController < ApplicationController
+  def handed
+    render plain: ParamsReader.new(params.merge(admin: "0")).read
+  end
+
   def p_var
     ours = { admin: "0" }
     render plain: params.merge(ours).permit(:admin)[:admin].to_s
@@ -126,9 +131,25 @@ const PERMIT_CONTROLLER: &str = r####"class MergedPermitsController < Applicatio
 end
 "####;
 
+const READER: &str = r####"class ParamsReader
+  def initialize(options)
+    @options = options
+  end
+
+  def read
+    [@options[:admin], @options[:page], @options.slice(:page, :admin).values].join(",")
+  end
+end
+"####;
+
 const PERMIT_CASES: &str = r####"require "test_helper"
 
 class MergedPermitsControllerTest < ActionDispatch::IntegrationTest
+  test "handed" do
+    get "/merged_permits/handed?admin=1&page=2&title=theirs"
+    assert_equal "0,2,2,0", response.body
+  end
+
   test "p_var" do
     get "/merged_permits/p_var?admin=1&page=2&title=theirs"
     assert_equal "0", response.body
@@ -183,5 +204,6 @@ pub fn permits() -> emit_and_run::Overlay {
     emit_and_run::real_blog()
         .edit("config/routes.rb", "  root \"articles#index\"\n", PERMIT_ROUTES)
         .write("app/controllers/merged_permits_controller.rb", PERMIT_CONTROLLER)
+        .write("app/models/params_reader.rb", READER)
         .write(PERMITS, PERMIT_CASES)
 }

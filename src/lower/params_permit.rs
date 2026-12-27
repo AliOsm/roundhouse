@@ -186,7 +186,7 @@ impl HandedBody<'_> {
             ExprNode::Send { recv: Some(r), method, args, .. } => {
                 let of_params = matches!(&*r.node, ExprNode::Const { path } if path.len() == 1 && path[0].as_str() == "Params");
                 match method.as_str() {
-                    "require_key" | "require_present" => of_params && args.first().is_some_and(|a| self.is_raw(a)),
+                    "require_key" | "require_present" | "indifferent_merge" => of_params && args.first().is_some_and(|a| self.is_raw(a)),
                     "indifferent" => args.first().is_some_and(|a| self.is_raw(a)),
                     "[]" | "fetch" | "dig" | "require" | "permit!" | "to_unsafe_h" | "to_unsafe_hash" | "to_h" | "except" | "slice"
                     | "merge" | "dup" => self.is_raw(r),
