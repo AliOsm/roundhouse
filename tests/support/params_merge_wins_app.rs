@@ -8,6 +8,7 @@ pub const PERMITS: &str = "test/controllers/merged_permits_controller_test.rb";
 
 const READ_ROUTES: &str = r####"  root "articles#index"
   get "/merged_reads/read", to: "merged_reads#read"
+  get "/merged_reads/bang_values", to: "merged_reads#bang_values"
   get "/merged_reads/empty", to: "merged_reads#empty"
   get "/merged_reads/empty_var", to: "merged_reads#empty_var"
   get "/merged_reads/chained", to: "merged_reads#chained"
@@ -18,6 +19,10 @@ const READ_ROUTES: &str = r####"  root "articles#index"
 "####;
 
 const READ_CONTROLLER: &str = r####"class MergedReadsController < ApplicationController
+  def bang_values
+    render plain: [params.merge!(z: "1").values_at(:z, :admin), params.merge!(z: "2").slice(:z).values].flatten.join(",")
+  end
+
   def empty
     render plain: [params.merge(z: "1")[:z], params.merge(z: "1").slice(:z).values].join(",")
   end
@@ -60,6 +65,11 @@ end
 const READ_CASES: &str = r####"require "test_helper"
 
 class MergedReadsControllerTest < ActionDispatch::IntegrationTest
+  test "bang_values" do
+    get "/merged_reads/bang_values?admin=1"
+    assert_equal "1,1,2", response.body
+  end
+
   test "empty" do
     get "/merged_reads/empty"
     assert_equal "1,1", response.body
@@ -104,6 +114,8 @@ end
 
 const PERMIT_ROUTES: &str = r####"  root "articles#index"
   get "/merged_permits/p_var", to: "merged_permits#p_var"
+  get "/merged_permits/splat", to: "merged_permits#splat"
+  get "/merged_permits/twice", to: "merged_permits#twice"
   get "/merged_permits/handed", to: "merged_permits#handed"
   get "/merged_permits/p_bang", to: "merged_permits#p_bang"
   get "/merged_permits/p_later", to: "merged_permits#p_later"
@@ -115,6 +127,15 @@ const PERMIT_ROUTES: &str = r####"  root "articles#index"
 "####;
 
 const PERMIT_CONTROLLER: &str = r####"class MergedPermitsController < ApplicationController
+  def splat
+    ours = [{ admin: "0" }]
+    render plain: params.merge(*ours).permit(:admin, :z).to_h.values.join(",")
+  end
+
+  def twice
+    render plain: params.merge({ z: "a", "z" => "b", y: "c" }).permit(:z, :y).to_h.values.join(",")
+  end
+
   def handed
     render plain: ParamsReader.new(params.merge(admin: "0")).read
   end
@@ -177,6 +198,16 @@ end
 const PERMIT_CASES: &str = r####"require "test_helper"
 
 class MergedPermitsControllerTest < ActionDispatch::IntegrationTest
+  test "splat" do
+    get "/merged_permits/splat?admin=1"
+    assert_equal "0", response.body
+  end
+
+  test "twice" do
+    get "/merged_permits/twice"
+    assert_equal "b,c", response.body
+  end
+
   test "handed" do
     get "/merged_permits/handed?admin=1&page=2&title=theirs"
     assert_equal "0,2,2,0", response.body

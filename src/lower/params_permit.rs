@@ -1542,10 +1542,17 @@ fn merge_over_the_request(expr: &mut Expr) {
     }
     for arg in args.iter_mut() {
         match &mut *arg.node {
-            ExprNode::Hash { entries, .. } if entries.iter().all(|(key, _)| sym_name(key).is_some() || str_name(key).is_some()) => {
+            ExprNode::Hash { entries, .. } if plain_distinct_keys(entries) => {
                 stringify_hash_keys(arg);
             }
-            // Not known here: a variable, or a literal with a splat in it.
+            ExprNode::Splat { value } => {
+                let mut each = send(span, Some(value.clone()), "map", vec![]);
+                if let ExprNode::Send { block, .. } = &mut *each.node {
+                    *block = Some(Expr::new(span, ExprNode::Lit { value: Literal::Sym { value: Symbol::from("stringify_keys") } }));
+                }
+                *value = each;
+            }
+            // Not known here: a variable, a literal with a splat in it, or `z:` beside `"z" =>`.
             node => {
                 if let ExprNode::Hash { kwargs, .. } = node {
                     *kwargs = false;
@@ -1566,6 +1573,11 @@ fn merge_over_the_request(expr: &mut Expr) {
         kept.ty = expr.ty.clone();
         *expr = kept;
     }
+}
+
+fn plain_distinct_keys(entries: &[(Expr, Expr)]) -> bool {
+    let mut seen = crate::det::HashSet::default();
+    entries.iter().all(|(key, _)| sym_name(key).or_else(|| str_name(key)).is_some_and(|name| seen.insert(name.to_string())))
 }
 
 /// `params.slice(:a)` and its kind name the String keys a request's Hash holds: a Symbol found none of them, so `slice`
@@ -1601,6 +1613,9 @@ fn is_request_part(e: &Expr) -> bool {
     // Not the name alone: a model or a library class may have a `params` of its own.
     if is_request_params(e) {
         return is_request_params_read(e) || is_non_nil_parameters(e.ty.as_ref());
+    }
+    if let ExprNode::Assign { target: crate::expr::LValue::Ivar { name }, value } = &*e.node {
+        return name.as_str() == "params" && is_request_part(value);
     }
     matches!(&*e.node, ExprNode::Send { recv: Some(r), method, block: None, .. }
         if matches!(method.as_str(), "[]" | "require" | "fetch" | "dig" | "slice" | "except" | "without" | "merge" | "compact" | "compact_blank" | "deep_dup")
