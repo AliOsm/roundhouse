@@ -199,7 +199,8 @@ pub(super) fn mixed_in(classes: &[LibraryClass], lc: &LibraryClass) -> Vec<(Clas
     let mut written: Vec<&ClassId> = Vec::new();
     let mut at = 0;
     while at < lc.include_count() {
-        let span = lc.include_spans().nth(at);
+        // Includes a pass added have no source, and are no one statement.
+        let span = lc.include_spans().nth(at).filter(|span| !span.is_synthetic());
         let same = 1 + (at + 1..lc.include_count()).take_while(|&i| span.is_some() && lc.include_spans().nth(i) == span).count();
         written.extend((at..at + same).rev().map(|i| lc.include_at(i)));
         at += same;

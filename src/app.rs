@@ -2004,7 +2004,7 @@ mod includers_of_modules_tests {
     fn opening(name: &str, is_module: bool, includes: &[&str]) -> LibraryClass {
         LibraryClass {
             is_module,
-            includes: includes.iter().map(|n| ClassId(Symbol::from(*n))).collect(),
+            include_list: crate::dialect::Include::zip(includes.iter().map(|n| ClassId(Symbol::from(*n))).collect(), Vec::new(), Vec::new()),
             ..LibraryClass::new(ClassId(Symbol::from(name)))
         }
     }

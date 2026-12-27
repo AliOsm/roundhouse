@@ -52,16 +52,11 @@ use crate::ident::{ClassId, Symbol};
 pub(super) fn include_stmt_first_indices(lc: &crate::dialect::LibraryClass) -> Vec<usize> {
     let n = lc.include_count();
     let owned_ids;
-    let ids: Option<&[u32]> = if lc.include_statements.len() == n {
-        Some(&lc.include_statements)
-    } else if lc.include_spans().count() == n {
-        owned_ids = crate::dialect::include_statements::of_spans(&lc.include_spans);
-        Some(&owned_ids)
-    } else {
-        None
-    };
-    let Some(ids) = ids else {
-        return (0..n).collect();
+    let ids: &[u32] = {
+        owned_ids = lc.include_statement_ids().filter(|ids| !ids.is_empty()).unwrap_or_else(|| {
+            crate::dialect::include_statements::of_spans(&lc.include_spans().copied().collect::<Vec<_>>())
+        });
+        &owned_ids
     };
     let mut first_for_id: HashMap<u32, usize> = HashMap::default();
     let mut out = Vec::with_capacity(n);
@@ -231,9 +226,7 @@ pub(super) fn carry(
         // include is not written in this file, so a synthetic one keeps it
         // out of the source-ordered body.
         let new_inc_idx = lc.include_count();
-        crate::dialect::include_statements::appended(&mut lc.include_statements, &lc.include_spans, new_inc_idx, crate::span::Span::synthetic());
-        lc.includes.push(module);
-        lc.include_spans.push(crate::span::Span::synthetic());
+        lc.push_include(module, crate::span::Span::synthetic());
         origins.insert((index, new_inc_idx), (trigger_span, trigger_idx, seq));
     }
     (origins, hops)

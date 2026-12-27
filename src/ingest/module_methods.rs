@@ -186,9 +186,7 @@ pub(crate) fn drop_included(app: &mut App) {
     }
     for class in app.library_classes.iter_mut().filter(|c| c.is_module && dropped.contains(&c.name) && !kept.contains(&c.name)) {
         class.methods.retain(|m| m.receiver != MethodReceiver::Instance);
-        class.includes.clear();
-        class.include_spans.clear();
-        class.include_statements.clear();
+        class.clear_includes();
     }
 }
 

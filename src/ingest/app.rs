@@ -3454,17 +3454,7 @@ end
                     // every test case is spliced, not emitted, so the
                     // `include` would name nothing.
                     for ic in &mut tm.inner_classes {
-                        let keep: Vec<bool> = ic.includes().map(|i| !shared_test_helpers.modules.iter().any(|lc| &lc.name == i)).collect();
-                        let mut k = keep.iter();
-                        ic.includes.retain(|_| *k.next().unwrap_or(&true));
-                        if ic.include_spans().count() == keep.len() {
-                            let mut k = keep.iter();
-                            ic.include_spans.retain(|_| *k.next().unwrap_or(&true));
-                        }
-                        if ic.include_statements.len() == keep.len() {
-                            let mut k = keep.iter();
-                            ic.include_statements.retain(|_| *k.next().unwrap_or(&true));
-                        }
+                        ic.retain_includes(|i| !shared_test_helpers.modules.iter().any(|lc| &lc.name == i));
                     }
                     let idx = app.test_modules.len();
                     base_index_by_name.entry(tm.name.0.as_str().to_string()).or_insert(idx);
@@ -8052,23 +8042,12 @@ pub(crate) fn include_statements(lc: &LibraryClass) -> Vec<Vec<crate::ident::Cla
 /// [`include_statements`], each with its span: a synthetic one where the
 /// opening has no span per include.
 fn spanned_include_statements(lc: &LibraryClass) -> Vec<(crate::span::Span, Vec<crate::ident::ClassId>)> {
-    if lc.include_spans().count() != lc.include_count() {
-        return lc.includes().map(|m| (crate::span::Span::synthetic(), vec![m.clone()])).collect();
-    }
-    // A record of the statements, where spans alone don't tell them apart (a `class_eval` loop's, #2278); out of step,
-    // it's not read. In step with the spans but not with it, a mutation kept the one and not the other.
-    let ids = (lc.include_statements.len() == lc.include_count()).then_some(&lc.include_statements);
-    debug_assert!(
-        lc.include_statements.is_empty() || ids.is_some(),
-        "{}: include_statements ({}) out of step with includes ({}) and include_spans",
-        lc.name.0,
-        lc.include_statements.len(),
-        lc.include_count()
-    );
+    // A record of the statements, where spans alone don't tell them apart (a `class_eval` loop's, #2278).
+    let ids = lc.include_statement_ids();
     let mut out: Vec<(crate::span::Span, Vec<crate::ident::ClassId>)> = Vec::new();
     let mut last_id = None;
     for (i, (module, span)) in lc.includes().zip(lc.include_spans()).enumerate() {
-        let id = ids.map(|ids| ids[i]);
+        let id = ids.as_ref().map(|ids| ids[i]);
         match out.last_mut() {
             Some((last, group)) if last == span && !span.is_synthetic() && id == last_id => group.push(module.clone()),
             _ => out.push((*span, vec![module.clone()])),

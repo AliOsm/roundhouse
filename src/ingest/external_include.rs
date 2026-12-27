@@ -76,11 +76,7 @@ fn include(app: &mut App, target: &ClassId, module: ClassId) -> bool {
     };
     if *target != module && !t.has_include(&module) {
         // A statement of its own: a span no other include shares.
-        crate::dialect::include_statements::appended(&mut t.include_statements, &t.include_spans, t.includes.len(), crate::span::Span::synthetic());
-        if t.include_spans().count() == t.include_count() {
-            t.include_spans.push(crate::span::Span::synthetic());
-        }
-        t.includes.push(module);
+        t.push_include(module, crate::span::Span::synthetic());
     }
     true
 }

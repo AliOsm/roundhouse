@@ -94,9 +94,8 @@ fn write_statements(class: &mut LibraryClass, ahead: impl Fn(&ClassId, &mut Vec<
             spans.resize(includes.len(), span);
         }
     }
-    class.include_statements = (0..includes.len() as u32).collect();
-    class.includes = includes;
-    class.include_spans = spans;
+    let statements = (0..includes.len() as u32).collect();
+    class.set_includes(crate::dialect::Include::zip(includes, spans, statements));
 }
 
 /// The span of each of `include_statements`' groups.

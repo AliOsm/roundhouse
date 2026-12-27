@@ -281,7 +281,7 @@ pub fn apply_job_class_side_for(app: &mut App, drains: bool) -> Vec<Diagnostic> 
             // walks the same chain), so this only drops the base's own
             // dead include and options.
             if !has_perform.contains(lc.name.0.as_str()) {
-                lc.includes.retain(|inc| !SIDEKIQ_MODULES.contains(&inc.0.as_str()));
+                lc.retain_includes(|inc| !SIDEKIQ_MODULES.contains(&inc.0.as_str()));
                 // A base's retry blocks are its subclasses' too, as Sidekiq inherits them.
                 if sidekiq {
                     for call in super::sidekiq_native::take_retry_blocks(lc) {
@@ -305,7 +305,7 @@ pub fn apply_job_class_side_for(app: &mut App, drains: bool) -> Vec<Diagnostic> 
                     "the inline perform_async wrapper forwards positional arguments only"));
                 continue;
             }
-            lc.includes.retain(|inc| !SIDEKIQ_MODULES.contains(&inc.0.as_str()));
+            lc.retain_includes(|inc| !SIDEKIQ_MODULES.contains(&inc.0.as_str()));
             if sidekiq {
                 for call in super::sidekiq_native::take_retry_blocks(lc) {
                     diags.push(retry_block_error(lc.name.0.as_str(), call.span));

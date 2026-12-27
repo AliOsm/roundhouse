@@ -1299,7 +1299,7 @@ fn merged_support_module(modules: &[LibraryClass], name: &ClassId) -> Option<Lib
             merged.constants.retain(|(c, _)| c != constant);
             merged.constants.push((constant.clone(), value.clone()));
         }
-        merged.includes.extend(later.includes().filter(|i| !merged.has_include(i)).cloned().collect::<Vec<_>>());
+        merged.include_missing(later);
     }
     Some(merged)
 }

@@ -2393,8 +2393,7 @@ fn emit_spinel_with_param_binds_inner(app: &App, param_binds: bool, cruby: bool)
                 if !class_helpers.is_empty() {
                     let mut helper_lc = lc_for_emit.clone();
                     helper_lc.methods = class_helpers.clone();
-                    helper_lc.includes.clear();
-                    helper_lc.include_statements.clear();
+                    helper_lc.clear_includes();
                     helper_lc.constants.clear();
                     let helper_emitted = library::emit_library_class_decl_with_synthesized(
                         &helper_lc,

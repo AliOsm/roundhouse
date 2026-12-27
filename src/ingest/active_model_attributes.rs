@@ -140,7 +140,7 @@ pub fn lower_active_model_attributes(app: &mut crate::App) {
         }
         lc.methods.extend(methods);
         lc.retain_calls(|call| attribute_call(call).is_none());
-        lc.includes.retain(|i| i.0.as_str() != MODULE);
+        lc.retain_includes(|i| i.0.as_str() != MODULE);
     }
 }
 

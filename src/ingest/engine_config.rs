@@ -1580,8 +1580,7 @@ fn carry_boot_mixin(app: &mut App, statement: &Expr) -> bool {
             let count = mixins.len();
             app.library_classes.push(crate::dialect::LibraryClass {
                 parent_span: statement.span,
-                includes: mixins,
-                include_spans: vec![statement.span; count],
+                include_list: crate::dialect::Include::zip(mixins, vec![statement.span; count], Vec::new()),
                 ..crate::dialect::LibraryClass::new(name)
             });
         }

@@ -122,7 +122,7 @@ pub(super) fn lower_dry_monads(app: &mut App, sources: &[crate::span::SourceFile
         if result {
             let mixin = ClassId(Symbol::from(RESULT_MIXIN));
             if !lc.has_include(&mixin) {
-                lc.includes.push(mixin);
+                lc.push_include(mixin, crate::span::Span::synthetic());
             }
             any = true;
         }

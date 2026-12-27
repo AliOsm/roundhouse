@@ -288,7 +288,8 @@ pub fn class_eval_openings(source: &[u8], file: &str) -> IngestResult<Vec<ClassE
         let owner = ClassId(Symbol::from(path.join("::")));
         let DeclBody {
             includes,
-            include_spans, include_statements, mut ran,
+            include_spans, include_statements,
+             mut ran,
             methods,
             constants,
             unknown_calls,
@@ -302,8 +303,8 @@ pub fn class_eval_openings(source: &[u8], file: &str) -> IngestResult<Vec<ClassE
         ran.take_calls(unknown_calls);
         let (bare_constants, rooted_constants) = constant_reads(&statements.as_node());
         let opening = LibraryClass {
-            includes,
-            include_spans, include_statements, ran,
+            include_list: crate::dialect::Include::zip(includes, include_spans, include_statements),
+             ran,
             methods,
             constants,
             conditional_definitions,
@@ -1300,8 +1301,8 @@ fn data_block_classes(
             walk_decl_body_with_visibility(block.body(), &name, file, DeclBodyMode::Instance, &visibility)?;
         debug_assert!(includes.is_empty() && constants.is_empty() && unknown_calls.is_empty());
         out.push(LibraryClass {
-            includes,
-            include_spans, include_statements, ran,
+            include_list: crate::dialect::Include::zip(includes, include_spans, include_statements),
+             ran,
             methods,
             constants,
             conditional_definitions,
@@ -1427,8 +1428,8 @@ fn data_class(statement: &ruby_prism::Node<'_>, scope: Option<&ClassId>, file: &
     }
     ran.take_calls(unknown_calls);
     Ok(Some(LibraryClass {
-        includes,
-        include_spans, include_statements, ran,
+        include_list: crate::dialect::Include::zip(includes, include_spans, include_statements),
+         ran,
         methods,
         origin: Some(crate::dialect::LibraryClassOrigin::DataDefine {
             members,
@@ -2040,8 +2041,8 @@ pub(super) fn library_class_and_struct_base(
             } else {
                 source_parent_span
             },
-            includes,
-            include_spans, include_statements, ran,
+            include_list: crate::dialect::Include::zip(includes, include_spans, include_statements),
+             ran,
             methods,
             constants,
             conditional_definitions,
@@ -3494,16 +3495,7 @@ fn struct_constant_class(owner: &ClassId, spec: StructConstant<'_>, file: &str) 
     if spec.body.is_some() {
         let body = walk_decl_body(spec.body, &id, file, DeclBodyMode::Instance)?;
         class.methods.extend(body.methods);
-        crate::dialect::include_statements::extended(
-            &mut class.include_statements,
-            &class.include_spans,
-            class.includes.len(),
-            body.include_statements,
-            &body.include_spans,
-            body.includes.len(),
-        );
-        class.includes.extend(body.includes);
-        class.include_spans.extend(body.include_spans);
+        class.append_includes(crate::dialect::Include::zip(body.includes, body.include_spans, body.include_statements));
         class.constants.extend(body.constants);
         class.ran = body.ran;
         class.ran.take_calls(body.unknown_calls);
@@ -3557,7 +3549,8 @@ pub(super) fn library_class_from_module_node_with_scope(
     let visibility = Visibility::resolve_library(module.body().as_ref(), file, Some(&owner), None)?;
     let DeclBody {
         includes,
-        include_spans, include_statements, mut ran,
+        include_spans, include_statements,
+         mut ran,
         methods,
         constants,
         mut unknown_calls,
@@ -3570,8 +3563,8 @@ pub(super) fn library_class_from_module_node_with_scope(
     ran.take_calls(unknown_calls);
     Ok(LibraryClass {
         is_module: true,
-        includes,
-        include_spans, include_statements, ran,
+        include_list: crate::dialect::Include::zip(includes, include_spans, include_statements),
+         ran,
         methods,
         constants,
         conditional_definitions,
@@ -6152,7 +6145,7 @@ fn walk_decl_body_hosted<'pr>(
                 let (parsed, _) = super::prism::scope(|| super::ingest_library_classes(wrapped.as_bytes(), file));
                 let mut classes = parsed?;
                 let Some(class) = classes.pop() else { continue };
-                (wrapped, (class.includes, class.include_spans, class.include_statements, class.ran.calls().cloned().collect(), class.methods, class.constants))
+                (wrapped, (class.cloned_includes(), class.include_spans().copied().collect(), class.include_statement_ids().unwrap_or_default(), class.ran.calls().cloned().collect(), class.methods, class.constants))
             }
         };
         // The string's `included` blocks, at their offsets in it, and a span inside the loop's own for them and the

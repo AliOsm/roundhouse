@@ -159,7 +159,9 @@ fn hook_order(lc: &LibraryClass) -> Vec<usize> {
         // Only neighbours of one span are one statement; a carried include has another file's offsets.
         let mut start = 0;
         while start < order.len() {
-            let end = (start..order.len()).find(|&k| lc.include_span_at(k) != lc.include_span_at(start)).unwrap_or(order.len());
+            let first = lc.include_span_at(start);
+            // Includes a pass added have no source, and are no one statement.
+            let end = (start + 1..order.len()).find(|&k| first.is_synthetic() || lc.include_span_at(k) != first).unwrap_or(order.len());
             order[start..end].sort_by_key(|k| Reverse(*k));
             start = end;
         }

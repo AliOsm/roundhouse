@@ -139,7 +139,7 @@ pub fn apply_active_model_model_synthesis(app: &mut App) -> Vec<Diagnostic> {
         if !defines(lc, "persisted?") {
             lc.methods.push(constant_predicate(&owner, "persisted?", false));
         }
-        lc.includes.retain(|i| i.0.as_str() != MODULE);
+        lc.retain_includes(|i| i.0.as_str() != MODULE);
     }
     diags
 }

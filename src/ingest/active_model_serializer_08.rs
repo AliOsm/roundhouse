@@ -566,22 +566,7 @@ pub(super) fn lower(app: &mut crate::App, sources: &[SourceFile]) -> IngestResul
     // reader. The gem's module is not emitted, so the include would be an `uninitialized constant` at class load;
     // an app's own call of either is a method the class does not have, reported as one.
     for lc in app.library_classes.iter_mut() {
-        let spanned = lc.include_spans().count() == lc.include_count();
-        let mut at = 0;
-        let spans = std::mem::take(&mut lc.include_spans);
-        let keep: Vec<bool> = lc.includes().map(|i| i.0.as_str().trim_start_matches("::") != "ActiveModel::SerializerSupport").collect();
-        crate::dialect::include_statements::retained(&mut lc.include_statements, &keep);
-        lc.includes.retain(|i| {
-            let keep = i.0.as_str().trim_start_matches("::") != "ActiveModel::SerializerSupport";
-            if spanned && keep {
-                lc.include_spans.push(spans[at]);
-            }
-            at += 1;
-            keep
-        });
-        if !spanned {
-            lc.include_spans = spans;
-        }
+        lc.retain_includes(|i| i.0.as_str().trim_start_matches("::") != "ActiveModel::SerializerSupport");
     }
     Ok(())
 }

@@ -557,7 +557,7 @@ fn synthesize_methods(class: &mut LibraryClass, fields: &[Field], span: Span) ->
     class.origin = Some(LibraryClassOrigin::AlbaResource {
         declaration_span: span,
     });
-    class.includes.retain(|i| i.0.as_str() != RESOURCE);
+    class.retain_includes(|i| i.0.as_str() != RESOURCE);
     class.retain_calls(|_| false);
     Ok(())
 }

@@ -470,7 +470,7 @@ pub(super) fn emit_library_class_decls(app: &App) -> Vec<EmittedFile> {
                 });
                 LibraryClass {
                     parent: m.parent.clone(),
-                    includes: crate::analyze::model_includes(m),
+                    include_list: crate::dialect::Include::zip(crate::analyze::model_includes(m), Vec::new(), Vec::new()),
                     methods,
                     ..LibraryClass::new(m.name.clone())
                 }
@@ -6500,13 +6500,7 @@ pub(crate) fn apply_has_one_builders(lcs: &mut Vec<LibraryClass>, app: &App) {
         }
         if let Some(mut module) = module {
             module.origin = Some(crate::dialect::LibraryClassOrigin::GeneratedAssociationMethods);
-            lc.includes.insert(0, module.name.clone());
-            if !lc.include_spans.is_empty() {
-                lc.include_spans.insert(0, Span::synthetic());
-            }
-            if lc.include_statements.len() + 1 == lc.include_count() {
-                lc.include_statements.insert(0, u32::MAX);
-            }
+            lc.prepend_include(module.name.clone());
             generated.push(module);
         }
     }
@@ -17011,10 +17005,11 @@ fn emit_library_class_decl_inner(
                 // or constant defined above it, and a `const_set` initializer may call a singleton method
                 // or rely on an include written above it.
                 let mut groups: Vec<(u32, Vec<&str>)> = Vec::new();
+                let ids = factory.include_statement_ids();
                 for (i, include) in factory.includes().enumerate() {
                     let start = factory.include_spans().nth(i).map_or(0, |span| span.start);
                     // Not by the span alone: `concern_order` splits one statement, its span kept
-                    let same = i > 0 && factory.include_statements.get(i) == factory.include_statements.get(i - 1);
+                    let same = i > 0 && ids.as_ref().map(|ids| ids[i]) == ids.as_ref().map(|ids| ids[i - 1]);
                     match groups.last_mut() {
                         Some((at, names)) if same && *at == start && factory.include_spans().count() == factory.include_count() => names.push(include.0.as_str()),
                         _ => groups.push((start, vec![include.0.as_str()])),

@@ -4321,9 +4321,7 @@ fn made_class(owner: &ClassId, name: &Symbol, base: &[Symbol], body: bool, call:
     let mut find = Find { start: call.start as usize, end: call.end as usize, id: &id, path: &source.path, found: None };
     ruby_prism::Visit::visit(&mut find, &parsed.node());
     let decl = find.found.ok_or("its block is not found in its source")??;
-    class.includes = decl.includes;
-    class.include_spans = decl.include_spans;
-    class.include_statements = decl.include_statements;
+    class.set_includes(crate::dialect::Include::zip(decl.includes, decl.include_spans, decl.include_statements));
     class.ran = decl.ran;
     class.ran.take_calls(decl.unknown_calls);
     class.methods = decl.methods;

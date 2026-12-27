@@ -107,7 +107,7 @@ pub(super) fn splice_included_extends(app: &mut App) {
             Extend::Itself => None,
         }));
         splice(lc, &extends, &snapshot);
-        lc.includes.retain(|i| !hook_ids.contains(i) || has_instance_methods(i, &snapshot));
+        lc.retain_includes(|i| !hook_ids.contains(i) || has_instance_methods(i, &snapshot));
         lc.retain_calls(|e| !extend_const(e, &names).is_some_and(|id| body_extends.contains(&id)));
         spliced.push(idx);
         expanded_hooks.extend(hook_ids);

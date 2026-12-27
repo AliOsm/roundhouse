@@ -1920,7 +1920,8 @@ impl Analyzer {
         // An unresolvable include is a load-time error, not an open method
         // surface. Keep it in the class-body ledger even when no method is called.
         for class in &mut app.library_classes {
-            for (i, included) in class.includes.iter().enumerate() {
+            let listed = class.cloned_includes();
+            for (i, included) in listed.iter().enumerate() {
                 let known = self.classes.contains_key(included)
                     || body::RUBY_TOP_LEVEL.contains(&included.0.as_str())
                     || (class.is_module && in_every_record(included.0.as_str()))
@@ -11841,7 +11842,7 @@ pub(crate) fn record_class_side_ownership(classes: &mut HashMap<ClassId, ClassIn
     // Library classes: group `includes` by statement span and merge with `LibraryClass::calls` + `loaded` `extend`s.
     for class in &app.library_classes {
         let spans_complete = class.include_spans().count() == class.include_count();
-        let has_stmt_ids = class.include_statements.len() == class.include_count() && !class.include_statements.is_empty();
+        let stmt_ids = class.include_statement_ids().filter(|ids| !ids.is_empty());
         let mut include_events: Vec<MixinEvent> = Vec::new();
         let mut i = 0;
         while i < class.include_count() {
@@ -11849,8 +11850,8 @@ pub(crate) fn record_class_side_ownership(classes: &mut HashMap<ClassId, ClassIn
             let mut mods = vec![class.include_at(i).clone()];
             let mut j = i + 1;
             while j < class.include_count() {
-                let same_stmt = if has_stmt_ids {
-                    class.include_statements[j] == class.include_statements[i]
+                let same_stmt = if let Some(ids) = &stmt_ids {
+                    ids[j] == ids[i]
                 } else if spans_complete && !span.is_synthetic() {
                     class.include_span_at(j) == span
                 } else {
@@ -12318,7 +12319,7 @@ mod source_method_index_tests {
         };
         let class = |name: &str, parent: Option<&str>, includes: &[&str], methods: Vec<MethodDef>| LibraryClass {
             parent: parent.map(id),
-            includes: includes.iter().map(|i| id(i)).collect(),
+            include_list: crate::dialect::Include::zip(includes.iter().map(|i| id(i)).collect(), Vec::new(), Vec::new()),
             methods,
             ..LibraryClass::new(id(name))
         };
@@ -15504,7 +15505,7 @@ mod concern_method_snapshot_tests {
     pub(super) fn module(name: &str, includes: &[&str], methods: Vec<MethodDef>) -> LibraryClass {
         LibraryClass {
             is_module: true,
-            includes: includes.iter().map(|n| ClassId(Symbol::from(*n))).collect(),
+            include_list: crate::dialect::Include::zip(includes.iter().map(|n| ClassId(Symbol::from(*n))).collect(), Vec::new(), Vec::new()),
             methods,
             ..LibraryClass::new(ClassId(Symbol::from(name)))
         }

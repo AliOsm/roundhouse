@@ -493,11 +493,8 @@ fn add_hook_includes(lc: &mut LibraryClass, added: Vec<(ClassId, Span, usize)>) 
         return;
     }
     let firsts = super::included_hook_includes::include_stmt_first_indices(lc);
-    let spanned = lc.include_spans().count() == lc.include_count();
-    if lc.include_statements.is_empty() && spanned {
-        // Spans alone read a hook's `include A, B`, run one by one here, as one statement
-        lc.include_statements = crate::dialect::include_statements::of_spans(&lc.include_spans);
-    }
+    // Spans alone read a hook's `include A, B`, run one by one here, as one statement
+    lc.record_include_statements();
     // From the last one on, so the places ahead stay as they are.
     let mut owners: Vec<usize> = added.iter().map(|(_, _, own)| *own).collect();
     owners.sort_unstable();
@@ -505,24 +502,16 @@ fn add_hook_includes(lc: &mut LibraryClass, added: Vec<(ClassId, Span, usize)>) 
     for own in owners.into_iter().rev() {
         let here = added.iter().filter(|(_, _, o)| *o == own);
         let at = lc.include_spans().nth(own).filter(|own| !own.is_synthetic()).map_or(u32::MAX, |own| own.end);
-        if firsts[own] < own && spanned {
+        if firsts[own] < own {
             // Of `include A, Hooked`, Ruby takes `Hooked` first: its hook's modules go in ahead of `A`
             for (id, _, _) in here {
-                if lc.include_statements.len() == lc.include_count() {
-                    lc.include_statements.insert(own, lc.include_statements[own]);
-                }
-                lc.include_spans.insert(own, lc.include_spans[own]);
-                lc.includes.insert(own, id.clone());
+                lc.insert_include_beside(own, id.clone());
             }
             continue;
         }
         let mut next = firsts.iter().rposition(|first| *first == firsts[own]).map_or(lc.include_count(), |last| last + 1);
         for (id, span, _) in here {
-            crate::dialect::include_statements::added(&mut lc.include_statements, lc.includes.len(), next);
-            if spanned {
-                lc.include_spans.insert(next, *span);
-            }
-            lc.includes.insert(next, id.clone());
+            lc.insert_include(next, id.clone(), *span);
             next += 1;
         }
         crate::class_body::record_at(lc, at);
