@@ -373,6 +373,16 @@ puts "single case passed"
 
 /// A plain module whose body only includes others is still an ancestor:
 /// `[Single, PlainOnlyAb, PlainOnlyB, PlainOnlyA]` (#2278).
+/// `send(:include, …)` was passed over with nothing said.
+#[test]
+fn a_controller_includes_what_it_sends_include() {
+    let label = |text: &str| format!("  def label\n    \"{text}\"\n  end\n");
+    let (first, second) = (format!("module SentFirst\n{}end\n", label("first")), format!("module SentSecond\n{}end\n", label("second")));
+    let files = [("sent_first", first.as_str()), ("sent_second", second.as_str())];
+    single_case(&files, "  include SentFirst\n  send(:include, SentSecond)\n", "label", "second");
+    single_case(&files, "  send :include, SentFirst, SentSecond\n", "label", "first");
+}
+
 #[test]
 fn a_plain_module_of_includes_only_passes_its_ancestors_on() {
     single_case(

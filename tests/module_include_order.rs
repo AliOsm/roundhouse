@@ -56,6 +56,9 @@ const CASES: &[(&str, &str, &str)] = &[
     ("ArgsInModule", "  include WrapArgs\n", "a"),
     // [K, BothCon, ConA, ConB]
     ("ArgsInConcern", "  include BothCon\n", "con a"),
+    ("Sent", "  include OrdA\n  send(:include, OrdB)\n", "b"),
+    ("SentArgs", "  send :include, OrdA, OrdB\n", "a"),
+    ("SentHook", "  self.send(:include, HookH)\n", "h"),
     // [K, OrdA, OrdB, IncludesAb]
     ("ArgsInHook", "  include IncludesAb\n", "a"),
     // [K, OrdC, OrdB, IncludesB]: the hook runs ahead of the arguments left of its module
