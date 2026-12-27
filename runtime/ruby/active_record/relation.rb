@@ -3688,7 +3688,8 @@ module ActiveRecord
       column = extreme_cast_column(expr.to_s)
       return sum_integer(expr) if !column.nil? && integers.include?(",#{column},")
       return sum_decimal(expr) if !column.nil? && @model.schema_decimal_columns.include?(column)
-      raise NotImplementedError, "sum(#{expr.inspect}) on a grouped relation" unless @groups.empty?
+      # The CRuby overlay's answers a grouped relation with a Hash.
+      return sum(expr) unless @groups.empty?
       return 0 if @null
       rows = ActiveRecord.adapter.select_rows(sum_sql(expr))
       rows.length == 0 || rows[0]["n"].nil? ? 0 : rows[0]["n"]
@@ -4500,8 +4501,8 @@ module ActiveRecord
       written_columns?(text)
     end
 
-    # Rails' `column_name_matcher`, but for `column_reference?`'s functions: names, qualified or quoted, and functions of one, each with an alias or not, between
-    # commas. Not that regexp: it calls its own groups, which not every target's engine has.
+    # Rails' `column_name_matcher`, but for `column_reference?`'s functions: names, qualified or quoted, and functions of one,
+    # each with an alias or not, between commas. Not that regexp: it calls its own groups, which not every target's engine has.
     def written_columns?(text)
       # `strip` drops a NUL at an end, and SQLite reads the statement up to one.
       return false if text.include?("\0")
