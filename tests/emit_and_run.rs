@@ -25224,6 +25224,10 @@ mod attribute_api_super_app;
 mod attribute_api_super;
 #[path = "support/enum_input_type_app.rs"]
 mod enum_input_type_app;
+#[path = "support/delayed_job_app.rs"]
+mod delayed_job_app;
+#[path = "emit_and_run/delayed_job.rs"]
+mod delayed_job;
 #[path = "support/lockbox_app.rs"]
 mod lockbox_app;
 #[path = "emit_and_run/lockbox.rs"]

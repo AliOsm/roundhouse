@@ -7170,6 +7170,8 @@ fn ruby_family_runtime_files(
     // paper_trail hooks deeply into ActiveRecord internals; ship Roundhouse's
     // pure-Ruby `runtime/gems/paper_trail` package on Ruby/JRuby trees.
     apply_ruby_gem_package(&mut files, app, "paper_trail")?;
+    // Not the gem, whose backend is a class of the real Active Record.
+    apply_ruby_gem_package(&mut files, app, "delayed_job")?;
     // rails_pulse is a Rails Engine gem (its entry file requires ActiveSupport::Concern
     // and Railties, which the standalone Ruby/JRuby tree does not load). Ship
     // Roundhouse's pure-Ruby `runtime/gems/rails_pulse` package instead.
@@ -13400,7 +13402,7 @@ fn spinel_files_with_source_markers(
 
 // Not `lock.has` alone: `require: false` keeps Bundler.require from loading the gem, so its Railtie never inserts the middleware.
 fn package_loads(lock: &crate::gems::Lockfile, package: &crate::gems::GemPackage) -> bool {
-    lock.has(package.gem) && lock.gemfile_requires.get(package.gem).is_none_or(|features| !features.is_empty())
+    lock.has(package.gem) && (package.unrequired || lock.gemfile_requires.get(package.gem).is_none_or(|features| !features.is_empty()))
 }
 
 // Not left out silently: a setting the package's Config has no writer for is dropped from boot.rb, so the initializer is not applied as written.
