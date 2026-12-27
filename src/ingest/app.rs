@@ -1497,54 +1497,54 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
                                 seen_names.extend(nested.iter().map(|c| c.name.clone()));
                                 app.library_classes.extend(nested);
                             }
-                            if promoted_sibling
-                                && let Ok((mut beside, constants)) =
+                            if promoted_sibling {
+                                // Record all concern filters in the promoted file once (including nested
+                                // concerns such as `Entry::Guard`) just as the LibraryClass route did.
+                                record_concern_filters(&mut app, ingest_concern_filters(&source, &path_str), |_| true);
+                                if let Ok((mut beside, constants)) =
                                     super::library_class::ingest_app_file_beside(&source, &path_str, outer.0.as_str())
-                            {
-                                if let Some(model) = app.models.last_mut() {
-                                    model.body.splice(
-                                        0..0,
-                                        constants.into_iter().map(|(name, value)| file_constant_item(name, value)),
-                                    );
-                                }
-                                // Exclude only declarations already supplied by the nested/value walks so
-                                // repeated openings of the same helper class in `beside` stay intact.
-                                beside.retain(|c| !seen_names.contains(&c.name));
-                                if !beside.is_empty() {
-                                    append_marker_concerns(&mut beside, &source, &path_str);
-                                    let beside_names: crate::det::HashSet<crate::ident::ClassId> =
-                                        beside.iter().map(|c| c.name.clone()).collect();
-                                    let scan =
-                                        ingest_concern_model_items_with_constants(
-                                            &source, &path_str, &enum_constants,
+                                {
+                                    if let Some(model) = app.models.last_mut() {
+                                        model.body.splice(
+                                            0..0,
+                                            constants.into_iter().map(|(name, value)| file_constant_item(name, value)),
                                         );
-                                    if !had_nested {
-                                        for (id, name) in ingest_concern_included_redefs(&source, &path_str) {
-                                            app.concern_included_redefs.entry(id).or_default().push(name);
-                                        }
                                     }
-                                    concern_enums.extend(
-                                        append_concern_items(&mut app, scan, |id| beside_names.contains(id))
-                                            .into_iter()
-                                            .filter(|(id, _)| beside_names.contains(id)),
-                                    );
-                                    record_concern_filters(
-                                        &mut app,
-                                        ingest_concern_filters(&source, &path_str),
-                                        |id| beside_names.contains(id),
-                                    );
-                                    let conditional: crate::det::HashSet<crate::ident::ClassId> = beside
-                                        .iter()
-                                        .flat_map(|c| c.conditional_definitions.iter().flat_map(|d| d.declared_names()))
-                                        .cloned()
-                                        .collect();
-                                    let unconditional: Vec<crate::ident::ClassId> = beside
-                                        .iter()
-                                        .map(|c| c.name.clone())
-                                        .filter(|name| !conditional.contains(name))
-                                        .collect();
-                                    app.library_class_files.push((path_str.clone(), unconditional));
-                                    app.library_classes.extend(beside);
+                                    // Exclude only declarations already supplied by the nested/value walks so
+                                    // repeated openings of the same helper class in `beside` stay intact.
+                                    beside.retain(|c| !seen_names.contains(&c.name));
+                                    if !beside.is_empty() {
+                                        append_marker_concerns(&mut beside, &source, &path_str);
+                                        let beside_names: crate::det::HashSet<crate::ident::ClassId> =
+                                            beside.iter().map(|c| c.name.clone()).collect();
+                                        let scan =
+                                            ingest_concern_model_items_with_constants(
+                                                &source, &path_str, &enum_constants,
+                                            );
+                                        if !had_nested {
+                                            for (id, name) in ingest_concern_included_redefs(&source, &path_str) {
+                                                app.concern_included_redefs.entry(id).or_default().push(name);
+                                            }
+                                        }
+                                        concern_enums.extend(
+                                            append_concern_items(&mut app, scan, |id| beside_names.contains(id))
+                                                .into_iter()
+                                                .filter(|(id, _)| beside_names.contains(id)),
+                                        );
+                                        let conditional: crate::det::HashSet<crate::ident::ClassId> = beside
+                                            .iter()
+                                            .flat_map(|c| c.conditional_definitions.iter().flat_map(|d| d.declared_names()))
+                                            .cloned()
+                                            .collect();
+                                        let unconditional: Vec<crate::ident::ClassId> = beside
+                                            .iter()
+                                            .map(|c| c.name.clone())
+                                            .filter(|name| !conditional.contains(name))
+                                            .collect();
+                                        app.library_class_files.push((path_str.clone(), unconditional));
+                                        app.library_classes.extend(beside);
+                                        sti_validations.extend(super::sti_validations::harvest(&source, &path_str));
+                                    }
                                 }
                             }
                         }

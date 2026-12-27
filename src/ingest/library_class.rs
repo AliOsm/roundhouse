@@ -585,12 +585,27 @@ fn ingest_file_beside(
     if written.is_empty() {
         return Ok((beside, Vec::new()));
     }
-    let full_classes = if for_app {
-        ingest_app_library_classes(source, file)
-    } else {
-        ingest_library_classes(source, file)
+    // Run auxiliary full-file and nested scans inside an isolated
+    // `inherited_alias::capturing` scope when the caller is capturing, so
+    // aliases inside the model class (which the model path handles) do not
+    // leak into the caller's capture list and strip sibling helpers at
+    // settlement time. The `beside` scan above already captured aliases for
+    // the sibling classes themselves.
+    let run_isolated = |f: &dyn Fn() -> IngestResult<Vec<LibraryClass>>| -> IngestResult<Vec<LibraryClass>> {
+        if super::inherited_alias::is_capturing() {
+            super::inherited_alias::capturing(f).0
+        } else {
+            f()
+        }
     };
-    let (Ok(nested), Ok(mut classes)) = (ingest_nested_library_classes(source, file, model), full_classes) else {
+    let mut classes = run_isolated(&|| {
+        if for_app {
+            ingest_app_library_classes(source, file)
+        } else {
+            ingest_library_classes(source, file)
+        }
+    })?;
+    let Ok(nested) = run_isolated(&|| ingest_nested_library_classes(source, file, model)) else {
         return Ok((beside, Vec::new()));
     };
     let hoisted = classes
@@ -11155,16 +11170,51 @@ class Helper
 end
 
 class Entry < ::ActiveRecord::Base
+  alias live? published?
 end
 "#;
-        let (classes, hoisted) =
-            ingest_gem_file_beside(src, "lib/sample/entry.rb", "Entry").expect("gem beside");
+        let (res, captured_aliases) = crate::ingest::inherited_alias::capturing(|| {
+            ingest_gem_file_beside(src, "lib/sample/entry.rb", "Entry")
+        });
+        let (classes, hoisted) = res.expect("gem beside");
+        assert!(
+            captured_aliases.is_empty(),
+            "model aliases must not leak from auxiliary full-file scan: {captured_aliases:?}"
+        );
         assert!(hoisted.is_empty(), "{hoisted:?}");
         let helper = classes.iter().find(|c| c.name.0.as_str() == "Helper").expect("Helper class");
         assert!(
             helper.constants.iter().any(|(name, _)| name.as_str() == "LIMIT"),
             "expected LIMIT on Helper, got {:?}",
             helper.constants.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn promoted_sibling_model_records_nested_concern_filters() {
+        let tree: std::collections::HashMap<std::path::PathBuf, Vec<u8>> = [
+            (
+                "db/schema.rb",
+                "ActiveRecord::Schema.define do\n  create_table \"entries\" do |t|\n    t.string \"name\"\n  end\nend\n",
+            ),
+            (
+                "app/models/application_record.rb",
+                "class ApplicationRecord < ActiveRecord::Base\n  self.abstract_class = true\nend\n",
+            ),
+            (
+                "app/models/entry.rb",
+                "class Helper\n  def ping\n    1\n  end\nend\n\nclass Entry < ApplicationRecord\n  module Guard\n    extend ActiveSupport::Concern\n    included do\n      before_action :check_entry\n    end\n  end\nend\n",
+            ),
+            ("config/routes.rb", "Rails.application.routes.draw do\nend\n"),
+        ]
+        .into_iter()
+        .map(|(p, c)| (std::path::PathBuf::from(p), c.as_bytes().to_vec()))
+        .collect();
+        let app = crate::ingest::ingest_app_from_tree(tree).expect("ingest");
+        assert!(
+            app.concern_filters.contains_key(&ClassId(Symbol::from("Entry::Guard"))),
+            "expected nested concern Entry::Guard filters to be recorded, got {:?}",
+            app.concern_filters.keys().collect::<Vec<_>>()
         );
     }
 }
