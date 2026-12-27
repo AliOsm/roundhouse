@@ -3219,6 +3219,7 @@ module RequestDispatch
     controller.request_format = :json if path_format == "json"
     controller.request_format = :turbo_stream if path_format == "turbo_stream"
     controller.request_format = :rss if path_format == "rss"
+    controller.request_format = ActionDispatch::MimeNegotiation.format_symbol(path_format, controller.request_format)
     if path_format.empty?
       controller.request_format = :json if req_format == :json
       controller.request_format = :rss if req_format == :rss
