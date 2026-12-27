@@ -267,6 +267,10 @@ mod sti_belongs_to;
 mod message_translations_app;
 #[path = "emit_and_run/message_translations.rs"]
 mod message_translations;
+#[path = "support/relation_loaded_app.rs"]
+mod relation_loaded_app;
+#[path = "emit_and_run/relation_loaded.rs"]
+mod relation_loaded;
 #[path = "support/relation_merge_app.rs"]
 mod relation_merge_app;
 #[path = "emit_and_run/relation_merge.rs"]
@@ -491,6 +495,18 @@ mod superclass_respond_to;
 mod route_files_as_drawn_app;
 #[path = "emit_and_run/route_files_as_drawn.rs"]
 mod route_files_as_drawn;
+#[path = "support/argument_packets_spinel.rs"]
+mod argument_packets_spinel;
+#[path = "emit_and_run/unsaved_record.rs"]
+mod unsaved_record;
+#[path = "support/untyped_argument_app.rs"]
+mod untyped_argument_app;
+#[path = "emit_and_run/untyped_argument.rs"]
+mod untyped_argument;
+#[path = "support/untyped_query_option_app.rs"]
+mod untyped_query_option_app;
+#[path = "emit_and_run/untyped_query_option.rs"]
+mod untyped_query_option;
 #[path = "support/forwarded_untyped_param_app.rs"]
 mod forwarded_untyped_param_app;
 #[path = "emit_and_run/forwarded_untyped_param.rs"]
@@ -918,6 +934,10 @@ mod route_redirect_location_app;
 mod route_redirect_location;
 #[path = "emit_and_run/routing_redirect_host.rs"]
 mod routing_redirect_host;
+#[path = "support/redirect_locations_app.rs"]
+mod redirect_locations_app;
+#[path = "emit_and_run/redirect_locations.rs"]
+mod redirect_locations;
 #[path = "emit_and_run/time_find_zone.rs"]
 mod time_find_zone;
 #[path = "emit_and_run/time_zone_missing_zonefile.rs"]
@@ -6503,7 +6523,7 @@ fn dry_monads_refusals_are_ledgered() {
     assert!(ledger.iter().any(|e| e.contains("Dry::Monads not lowered: `include Dry::Monads") && e.contains("Result(StandardError)`")), "{ledger:#?}");
     assert!(ledger.iter().any(|e| e.contains("`each_item` takes a block")), "{ledger:#?}");
     let class = |name: &str| app.library_classes.iter().find(|lc| lc.name.0.as_str() == name).expect(name);
-    assert!(class("MaybeService").unknown_calls.iter().any(|c| roundhouse::emit::ruby::emit_expr(c).contains("Dry::Monads[:maybe]")));
+    assert!(class("MaybeService").calls().any(|c| roundhouse::emit::ruby::emit_expr(c).contains("Dry::Monads[:maybe]")));
     let body = |name: &str| {
         roundhouse::emit::ruby::emit_expr(&class("BlockService").methods.iter().find(|m| m.name.as_str() == name).expect(name).body)
     };
@@ -6793,7 +6813,7 @@ fn dry_struct_hierarchy_is_lowered_whole_or_not_at_all() {
     let class = |name: &str| app.library_classes.iter().find(|lc| lc.name.0.as_str() == name).expect(name);
     assert_eq!(class("Shop::Base").parent.as_ref().map(|p| p.0.as_str()), Some("Dry::Struct"));
     assert!(class("Shop::Good").methods.iter().all(|m| m.name.as_str() != "id"), "sibling lowered");
-    assert!(class("Shop::Good").unknown_calls.iter().any(|c| roundhouse::emit::ruby::emit_expr(c).starts_with("attribute")));
+    assert!(class("Shop::Good").calls().any(|c| roundhouse::emit::ruby::emit_expr(c).starts_with("attribute")));
     // Empty `class Dry::Struct` + `Error` so nest emit stays Class-safe
     // while some hierarchies remain unlowered; the shell has no methods.
     let dry_struct = class("Dry::Struct");
@@ -17794,11 +17814,22 @@ fn request_steered_header_values_stay_one_line() {
         .run_ruby(r#"
 require_relative "app/controllers/docs_controller"
 controller = DocsController.new
-controller.params = { "back" => "/next\r\nSet-Cookie: pwned=1" }
+controller.params = { "back" => "/next\r\nSet-Cookie:pwned=1" }
 controller.process_action(:bounce)
 location = controller.location.to_s
 raise "CR/LF reached the Location: #{location.inspect}" if location.include?("\r") || location.include?("\n")
-raise "the rest of the location is kept, as Rails keeps it: #{location.inspect}" unless location == "/nextSet-Cookie: pwned=1"
+raise "the rest of the location is kept, as Rails keeps it: #{location.inspect}" unless location == "/nextSet-Cookie:pwned=1"
+
+# With the space left in it, `URI` does not take the location, and Rails refuses the redirect.
+spaced = DocsController.new
+spaced.params = { "back" => "/next\r\nSet-Cookie: pwned=1" }
+refused = begin
+  spaced.process_action(:bounce)
+  false
+rescue ActionController::Redirecting::OpenRedirectError
+  true
+end
+raise "a location with a space was sent" unless refused
 
 asked = ActiveStorage::DiskKey.decode(ActiveStorage::DiskKey.encode("k", "attachment\r\nSet-Cookie: pwned=1"))
 raise "an unknown disposition was signed as asked: #{asked.inspect}" unless asked == ["k", "inline"]
@@ -18005,7 +18036,7 @@ controller.params = { "back" => "http://evil.example/" }
 begin
   controller.process_action(:bounce)
   raise "open redirect ran: #{controller.location.inspect}"
-rescue ArgumentError
+rescue ActionController::Redirecting::UnsafeRedirectError
 end
 
 controller = WidgetsController.new
@@ -18032,7 +18063,7 @@ controller.request_method = "GET"
 begin
   controller.process_action(:bounce)
   raise "spoofed request.url honored: #{controller.location.inspect}"
-rescue ArgumentError
+rescue ActionController::Redirecting::UnsafeRedirectError
 end
 
 controller = WidgetsController.new
@@ -18042,7 +18073,7 @@ controller.params = { "back" => "/\\evil.example" }
 begin
   controller.process_action(:bounce)
   raise "backslash host honored: #{controller.location.inspect}"
-rescue ArgumentError
+rescue ActionController::Redirecting::UnsafeRedirectError
 end
 
 controller = WidgetsController.new
@@ -18052,7 +18083,7 @@ controller.params = { "back" => "///evil.example" }
 begin
   controller.process_action(:bounce)
   raise "triple-slash honored: #{controller.location.inspect}"
-rescue ArgumentError
+rescue ActionController::Redirecting::UnsafeRedirectError
 end
 
 controller = WidgetsController.new
@@ -18062,7 +18093,7 @@ controller.params = { "back" => "/\t/evil.example" }
 begin
   controller.process_action(:bounce)
   raise "tab host honored: #{controller.location.inspect}"
-rescue ArgumentError
+rescue ActionController::Redirecting::UnsafeRedirectError
 end
 puts "open redirect passed"
 "#)
@@ -22716,6 +22747,8 @@ mod included_block_attribute_writes;
 mod included_block_app;
 #[path = "emit_and_run/included_block_statements.rs"]
 mod included_block_statements;
+#[path = "emit_and_run/concern_call_order.rs"]
+mod concern_call_order;
 #[path = "emit_and_run/controller_surface.rs"]
 mod controller_surface;
 #[path = "emit_and_run/rack_attack.rs"]
@@ -23908,6 +23941,10 @@ mod compiled_rooted_constants;
 mod serializable_resource_scope_app;
 #[path = "emit_and_run/serializable_resource_as_json.rs"]
 mod serializable_resource_as_json;
+#[path = "support/serializable_resource_answers_app.rs"]
+mod serializable_resource_answers_app;
+#[path = "emit_and_run/serializable_resource_answers.rs"]
+mod serializable_resource_answers;
 #[path = "emit_and_run/belongs_to_target.rs"]
 mod belongs_to_target;
 #[path = "support/shop_labels_app.rs"]
@@ -25372,16 +25409,28 @@ mod insert_all_partial_index;
 mod concurrent_mutable_struct_app;
 #[path = "emit_and_run/concurrent_mutable_struct.rs"]
 mod concurrent_mutable_struct;
+#[path = "support/framework_named_actions_app.rs"]
+mod framework_named_actions_app;
+#[path = "emit_and_run/framework_named_actions.rs"]
+mod framework_named_actions;
 #[path = "support/gem_binding_app.rs"]
 mod gem_binding_app;
 #[path = "emit_and_run/gem_binding.rs"]
 mod gem_binding;
 
+#[path = "support/unsafe_redirect_error_app.rs"]
+mod unsafe_redirect_error_app;
+#[path = "emit_and_run/unsafe_redirect_error.rs"]
+mod unsafe_redirect_error;
 #[path = "support/flash_types_app.rs"]
 mod flash_types_app;
 #[path = "emit_and_run/flash_types.rs"]
 mod flash_types;
 
+#[path = "support/controller_response_forms_app.rs"]
+mod controller_response_forms_app;
+#[path = "emit_and_run/controller_response_forms.rs"]
+mod controller_response_forms;
 #[path = "support/token_for_include_app.rs"]
 mod token_for_include_app;
 #[path = "emit_and_run/token_for_include.rs"]
@@ -25391,3 +25440,6 @@ mod token_for_include;
 mod engine_initializer_position;
 #[path = "emit_and_run/read_local_names.rs"]
 mod read_local_names;
+
+#[path = "emit_and_run/argument_packets.rs"]
+mod argument_packets;
