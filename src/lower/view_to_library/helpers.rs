@@ -1699,7 +1699,7 @@ fn emit_url_arg(url: &Expr, ctx: &ViewCtx, string_ok: bool) -> Option<Expr> {
             let mut path_args: Vec<Expr> = Vec::new();
             for el in elements {
                 let kind = classify_nested_url_element(el, &is_local)?;
-                let (singular, id_expr) = nested_element_parts(&kind);
+                let (singular, id_expr) = nested_element_parts(&kind, el, ctx);
                 singulars.push(singular);
                 path_args.push(id_expr);
             }
@@ -1802,8 +1802,21 @@ fn emit_url_options_hash(url: &Expr, ctx: &ViewCtx) -> Option<Expr> {
 /// `Association { owner: "comment", assoc: "article" }` →
 /// `("article", comment.article_id)` — the FK column on the owner is
 /// the load-bearing source so we don't have to dereference the
-/// belongs_to read just to get the id.
-fn nested_element_parts(kind: &NestedUrlElement<'_>) -> (String, Expr) {
+/// belongs_to read just to get the id. A model that writes its own
+/// `to_param` fills its segment with that, which only the record answers.
+fn nested_element_parts(kind: &NestedUrlElement<'_>, el: &Expr, ctx: &ViewCtx) -> (String, Expr) {
+    let (NestedUrlElement::DirectLocal { name } | NestedUrlElement::Association { assoc: name, .. }) = kind;
+    let slug = match super::walker::record_segment_method(el, ctx) {
+        Some(method) => method == "to_param",
+        None => ctx.slug_models.contains(*name),
+    };
+    if slug {
+        let record = match kind {
+            NestedUrlElement::DirectLocal { name } => var_ref(Symbol::from(*name)),
+            NestedUrlElement::Association { .. } => rewrite_helpers_in_expr(el, ctx),
+        };
+        return ((*name).to_string(), send(Some(record), "to_param", Vec::new(), None, false));
+    }
     match kind {
         NestedUrlElement::DirectLocal { name } => {
             let id_expr = send(

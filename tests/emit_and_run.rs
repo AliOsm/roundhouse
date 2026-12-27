@@ -18962,8 +18962,8 @@ fn array_set_operators_are_not_native_infix_on_typed_targets() {
         (
             BuildTarget::Rust,
             "src/models/article.rs",
-            "if __rhs.contains(x) && !__out.contains(x)",
-            "for x in __lhs.iter().chain(__rhs.iter())",
+            "if __b.contains(&__x) && !__v.contains(&__x)",
+            "for __x in __a.into_iter().chain(__b)",
         ),
     ] {
         let (tree, errors) = array_set_operators_app().emit(target);
@@ -24119,6 +24119,8 @@ mod model_thread_mattr_accessor;
 mod module_body_registry_block;
 #[path = "emit_and_run/module_body_statements.rs"]
 mod module_body_statements;
+#[path = "emit_and_run/singleton_delegator_target.rs"]
+mod singleton_delegator_target;
 #[path = "emit_and_run/on_load_hook_body.rs"]
 mod on_load_hook_body;
 #[path = "emit_and_run/refinement_scope.rs"]
