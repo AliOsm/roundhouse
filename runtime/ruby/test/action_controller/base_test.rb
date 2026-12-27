@@ -103,21 +103,20 @@ class ActionControllerBaseTest < Minitest::Test
   end
 
   def test_header_values_that_would_end_the_line_are_dropped
-    headers = @controller.headers
-    headers["X-Lf"] = "a\nX-Injected: 1"
-    headers["X-Cr"] = "a\rb"
-    headers["X-Crlf"] = "a\r\nX-Injected: 1"
-    headers["X-Last"] = "é\n"
-    headers["X-Nul"] = "a\0b"
-    headers["X-Del"] = "a\x7fb"
-    headers.merge!({ "X-Merged" => "a\r\nX-Injected: 1" })
-    assert_equal 0, headers.size
-    headers["X-Tab"] = "a\tb"
-    headers["X-Text"] = "é ~日本"
-    headers["X-Empty"] = ""
-    assert_equal 3, headers.size
-    assert_equal "a\tb", headers["X-Tab"]
-    assert_equal "é ~日本", headers["X-Text"]
+    @controller.headers["X-Lf"] = "a\nX-Injected: 1"
+    @controller.headers["X-Cr"] = "a\rb"
+    @controller.headers["X-Crlf"] = "a\r\nX-Injected: 1"
+    @controller.headers["X-Last"] = "é\n"
+    @controller.headers["X-Nul"] = "a\0b"
+    @controller.headers["X-Del"] = "a\x7fb"
+    @controller.headers.merge!({ "X-Merged" => "a\r\nX-Injected: 1" })
+    assert_equal 0, @controller.headers.size
+    @controller.headers["X-Tab"] = "a\tb"
+    @controller.headers["X-Text"] = "é ~日本"
+    @controller.headers["X-Empty"] = ""
+    assert_equal 3, @controller.headers.size
+    assert_equal "a\tb", @controller.headers["X-Tab"]
+    assert_equal "é ~日本", @controller.headers["X-Text"]
   end
 
   # Rack/Rails semantics a block-form `around_action` relies on when its
