@@ -18005,7 +18005,7 @@ controller.params = { "back" => "http://evil.example/" }
 begin
   controller.process_action(:bounce)
   raise "open redirect ran: #{controller.location.inspect}"
-rescue ArgumentError
+rescue ActionController::Redirecting::UnsafeRedirectError
 end
 
 controller = WidgetsController.new
@@ -18032,7 +18032,7 @@ controller.request_method = "GET"
 begin
   controller.process_action(:bounce)
   raise "spoofed request.url honored: #{controller.location.inspect}"
-rescue ArgumentError
+rescue ActionController::Redirecting::UnsafeRedirectError
 end
 
 controller = WidgetsController.new
@@ -18042,7 +18042,7 @@ controller.params = { "back" => "/\\evil.example" }
 begin
   controller.process_action(:bounce)
   raise "backslash host honored: #{controller.location.inspect}"
-rescue ArgumentError
+rescue ActionController::Redirecting::UnsafeRedirectError
 end
 
 controller = WidgetsController.new
@@ -18052,7 +18052,7 @@ controller.params = { "back" => "///evil.example" }
 begin
   controller.process_action(:bounce)
   raise "triple-slash honored: #{controller.location.inspect}"
-rescue ArgumentError
+rescue ActionController::Redirecting::UnsafeRedirectError
 end
 
 controller = WidgetsController.new
@@ -18062,7 +18062,7 @@ controller.params = { "back" => "/\t/evil.example" }
 begin
   controller.process_action(:bounce)
   raise "tab host honored: #{controller.location.inspect}"
-rescue ArgumentError
+rescue ActionController::Redirecting::UnsafeRedirectError
 end
 puts "open redirect passed"
 "#)

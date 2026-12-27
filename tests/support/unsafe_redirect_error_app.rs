@@ -42,10 +42,10 @@ class LeavesControllerTest < ActionDispatch::IntegrationTest
   test "a refused redirect is Rails' own error" do
     get "/leave/other"
     assert_response :unprocessable_content
-    assert_equal "refused: Unsafe redirect to \"https://evil.t", response.body
+    assert_equal "refused: Unsafe redirect to \"https://evil.te", response.body
     get "/leave/control"
     assert_response :unprocessable_content
-    assert_equal "refused: The redirect URL https://evil.test/", response.body[0, 43]
+    assert_equal "refused: The redirect URL https://evil.test/", response.body
     get "/leave/raise"
     assert_equal "not a redirect", response.body
   end
