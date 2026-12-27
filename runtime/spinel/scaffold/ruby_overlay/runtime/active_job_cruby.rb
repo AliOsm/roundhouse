@@ -410,7 +410,7 @@ module ActiveJob
 
     def queue_as(name = nil, &block)
       @rh_declared_queue = name.to_s unless name.nil?
-      super
+      nil
     end
 
     def rh_declared_queue
