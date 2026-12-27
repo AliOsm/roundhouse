@@ -435,7 +435,6 @@ pub(crate) fn expand_class_macros(app: &mut App, sources: &[SourceFile], mention
         }
         model.body = body;
     }
-    note_spent_model_macros(app, model_expanded);
     // A plain class's body call to its own (or an ancestor's) `def self.` macro
     // runs as the class loads, as a model's does (#1281). Replayed instead, a
     // `define_method` with a computed name is one the Spinel target refuses.
@@ -947,6 +946,8 @@ pub(crate) fn expand_class_macros(app: &mut App, sources: &[SourceFile], mention
             lc.methods.retain(|m| !(m.receiver == MethodReceiver::Instance && &m.name == name));
         }
     }
+    // Not before the plain classes': one of theirs may write a method that calls the macro.
+    note_spent_model_macros(app, model_expanded);
 }
 
 /// A model's macro is spent once every call of it expanded, with the class methods it alone calls to define things

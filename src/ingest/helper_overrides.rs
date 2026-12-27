@@ -332,9 +332,21 @@ fn class_side_has(app: &App, module: &ClassId, name: &Symbol) -> bool {
     app.library_classes.iter().filter(|lc| lc.name == *module).any(|lc| {
         let extended = lc.calls().filter(|e| is_mixin(e, "extend")).flat_map(included_names);
         lc.methods.iter().any(|m| m.name == *name && m.receiver == MethodReceiver::Class)
-            || extended.filter_map(|id| resolve(&app.library_classes, &lc.name, &id)).any(|id| {
-                app.library_classes.iter().any(|m| m.name == id && defines(app, m, name))
-            })
+            || {
+                let mut pending: Vec<ClassId> = extended.filter_map(|id| resolve(&app.library_classes, &lc.name, &id)).collect();
+                let mut seen = BTreeSet::new();
+                let mut found = false;
+                while let Some(id) = pending.pop().filter(|_| !found) {
+                    if !seen.insert(id.0.as_str().to_string()) {
+                        continue;
+                    }
+                    for m in app.library_classes.iter().filter(|m| m.name == id) {
+                        found |= defines(app, m, name);
+                        pending.extend(mixed_in(&app.library_classes, m).into_iter().map(|(module, _)| module));
+                    }
+                }
+                found
+            }
     })
 }
 
@@ -479,20 +491,20 @@ fn callers(app: &App, helpers: &HelperModules, templates: &Templates) -> HashMap
     for lc in &app.library_classes {
         let helper = helpers.closure.contains(&lc.name);
         for method in &lc.methods {
-            helper_calls(&method.body, &mut |name, on| match on {
+            bodies(method).for_each(|e| helper_calls(e, &mut |name, on| match on {
                 On::Bare if helper => within.push((method.name.clone(), name.clone())),
                 On::Bare if lc.includes.iter().any(|i| helpers.closure.contains(i)) => drop(add(name, Some(&BTreeSet::from([OUTSIDE])))),
                 On::Bare => {}
                 On::View if helper => within.push((method.name.clone(), name.clone())),
                 On::View => drop(add(name, None)),
                 On::Class(class) => drop(add(name, Some(&of_class(&class)))),
-            });
+            }));
         }
     }
     for model in &app.models {
         for item in &model.body {
             if let crate::dialect::ModelBodyItem::Method { method, .. } = item {
-                helper_calls(&method.body, &mut |name, on| if let On::Class(class) = on { add(name, Some(&of_class(&class))); });
+                bodies(method).for_each(|e| helper_calls(e, &mut |name, on| if let On::Class(class) = on { add(name, Some(&of_class(&class))); }));
             }
         }
     }
@@ -539,6 +551,10 @@ impl On {
 /// Each call a helper method may answer: a bare one, one on `helpers` / `view_context`, one on a class's `.helpers`, and
 /// the name `send` and `method` are given.
 fn helper_calls(e: &Expr, f: &mut dyn FnMut(&Symbol, On)) {
+    // `items.map(&method(:selected))`
+    if let ExprNode::MethodRef { recv: None, name } = &*e.node {
+        f(name, On::Bare);
+    }
     if let ExprNode::Send { recv, method, args, .. } = &*e.node {
         let on = match recv.as_ref().map(|r| &*r.node) {
             None | Some(ExprNode::SelfRef) => Some(On::Bare),

@@ -518,6 +518,10 @@ impl Analyzer {
             for text in ["quoted_table_name", "inheritance_column", "sti_name"] {
                 cls.class_methods.insert(Symbol::from(text), Ty::Str);
             }
+            if composite.is_some() {
+                // What `ingest::collection_writes` names the rows of an owner's `delete` with.
+                cls.class_methods.insert(Symbol::from("_key_condition_sql"), Ty::Str);
+            }
             for flag in ["abstract_class?", "table_exists?"] {
                 cls.class_methods.insert(Symbol::from(flag), Ty::Bool);
             }

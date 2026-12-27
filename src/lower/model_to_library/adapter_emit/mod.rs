@@ -403,9 +403,10 @@ fn synth_adapter_insert(owner: &ClassId, table: &Table, schema: &Schema, writes_
     // that leaves unused. PostgreSQL has neither a sequence nor a rowid to
     // read it from, so the insert reads nothing and answers 0 for the same
     // unused slot; one that returns generated or default columns returns
-    // 0 in the key's place (below).
+    // 0 in the key's place (below). Nor from one with a key of several
+    // columns, which its reader refuses: the save has them all.
     let keyless_on_postgres = key.is_none()
-        && table.primary_key_columns.is_empty()
+        && table.primary_key_columns.len() != 1
         && crate::emit::shared::schema_sql::Dialect::current() == crate::emit::shared::schema_sql::Dialect::Postgres;
     let insert = Insert {
         table: TableRef(table.name.clone()),
@@ -1059,6 +1060,7 @@ fn synth_adapter_reload(model: &Model, table: &Table, param: bool) -> MethodDef 
     };
     let mut segments = Vec::new();
     let mut bind_ids = Vec::new();
+    let null_safe = crate::emit::shared::schema_sql::Dialect::current().null_safe_eq();
     for (i, (key, ty)) in keys.iter().enumerate() {
         let (bind_method, escape_method) = match ty {
             ValueType::Str => ("bind_text", "escape_string"),
@@ -1067,10 +1069,11 @@ fn synth_adapter_reload(model: &Model, table: &Table, param: bool) -> MethodDef 
             _ => ("bind_int", "escape_int"),
         };
         let column = crate::naming::sql_ident(key.as_str());
+        let equals = if keys.len() > 1 && matches!(ty, ValueType::StrOpt | ValueType::IntOpt) { null_safe } else { "=" };
         segments.push(arel_lit_str(if i == 0 {
-            format!("SELECT {} FROM {} WHERE {column} = ", cols_csv, crate::naming::sql_ident(table.name.as_str()))
+            format!("SELECT {} FROM {} WHERE {column} {equals} ", cols_csv, crate::naming::sql_ident(table.name.as_str()))
         } else {
-            format!(" AND {column} = ")
+            format!(" AND {column} {equals} ")
         }));
         let id_ivar = Expr::new(Span::synthetic(), ExprNode::Ivar { name: key.clone() });
         if param {

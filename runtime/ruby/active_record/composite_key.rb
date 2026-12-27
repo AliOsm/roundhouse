@@ -14,7 +14,8 @@ module ActiveRecord
     end
 
     def self._key_condition_sql(id)
-      return all.key_condition(id) if composite_primary_key?
+      # Not the marked text: this one goes to the database as it is (`_lock_row`).
+      return Relation.inline_sql(all.key_condition(id)) if composite_primary_key?
       "#{ActiveRecord.adapter.quote_column_name(primary_key.to_s)} = #{ActiveRecord.adapter.escape_value(_cast_primary_key(id))}"
     end
   end
@@ -153,7 +154,12 @@ module ActiveRecord
         raise RecordNotFound.new("Couldn't find #{key_model.name} with '#{wanted}'=#{given.inspect}", key_model.name, wanted, given)
       end
       found = find_ids(keys.map { |key| key.first(width) })
-      many ? found : found[0]
+      return found if many
+      # Not nil: a `limit(0)` leaves `find_ids` nothing to look for.
+      if found.empty?
+        raise RecordNotFound.new("Couldn't find all #{Inflector.pluralize_word(key_model.name, 2)} with '#{wanted}': (#{listed_keys(keys)}) (found 0 results, but was looking for 1).", key_model.name, wanted, id)
+      end
+      found[0]
     end
   end
 end

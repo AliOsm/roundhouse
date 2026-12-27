@@ -212,11 +212,14 @@ impl Settings<'_> {
             self.locals.remove(name);
         });
         let params = block.parameters().and_then(|p| p.as_block_parameters_node()).and_then(|p| p.parameters());
-        for (i, param) in params.iter().flat_map(|p| p.requireds().iter()).enumerate() {
-            if let Some(param) = param.as_required_parameter_node() {
-                if let Some(sure) = holds.filter(|_| i == 0) {
-                    self.locals.insert(param.name().as_slice().to_vec(), sure);
-                }
+        // The one value a `tap` hands its block goes to the first required parameter, else one after a rest or an optional, else an optional.
+        if let (Some(sure), Some(params)) = (holds, params.as_ref()) {
+            let first = params.requireds().iter().next().or_else(|| params.posts().iter().next()).or_else(|| params.optionals().iter().next());
+            let name = first.and_then(|p| {
+                p.as_required_parameter_node().map(|r| r.name()).or_else(|| p.as_optional_parameter_node().map(|o| o.name()))
+            });
+            if let Some(name) = name {
+                self.locals.insert(name.as_slice().to_vec(), sure);
             }
         }
         if runs_its_block(node) {

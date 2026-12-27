@@ -182,8 +182,18 @@ impl<'a> BodyTyper<'a> {
 
     /// `find([1, 2])` of a model keyed on several columns: the list is one key, not two.
     fn one_composite_key(&self, model: &ClassId, args: &[Expr]) -> bool {
+        fn is_key(ty: &Ty) -> bool {
+            match ty {
+                Ty::Array { .. } | Ty::Tuple { .. } => true,
+                Ty::Union { variants } => !variants.is_empty() && variants.iter().all(is_key),
+                _ => false,
+            }
+        }
+        if matches!(args.first().map(|a| &*a.node), Some(ExprNode::Array { elements, .. }) if elements.is_empty()) {
+            return false;
+        }
         self.classes().get(model).is_some_and(|cls| matches!(cls.class_methods.get(&Symbol::from("primary_key")), Some(Ty::Array { .. })))
-            && !matches!(args.first().and_then(|a| a.ty.as_ref()), Some(Ty::Array { elem }) if matches!(&**elem, Ty::Array { .. } | Ty::Tuple { .. }))
+            && !matches!(args.first().and_then(|a| a.ty.as_ref()), Some(Ty::Array { elem }) if is_key(elem))
     }
 
     /// `pluck(:col)` / `pick(:col)` on a relation over a known model.

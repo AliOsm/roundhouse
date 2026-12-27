@@ -111,6 +111,14 @@ fn an_expanded_macro_leaves_the_spinel_tree() {
         .edit("app/models/article.rb", "class Article < ApplicationRecord", "class Article < ApplicationRecord\n  def self.add_setting(name) = SiteConfig.setting(name)\n")
         .emit(BuildTarget::Spinel);
     assert!(errors.iter().any(|e| e.contains("with a name computed when it runs")), "{errors:#?}");
+    // So does one a plain class's own macro writes from text.
+    let (_, errors) = app()
+        .write(
+            "app/models/setting_door.rb",
+            "class SettingDoor\n  def self.opens(word)\n    class_eval(\"def self.#{word}(name); SiteConfig.setting(name); end\")\n  end\n\n  opens :add_setting\nend\n",
+        )
+        .emit(BuildTarget::Spinel);
+    assert!(errors.iter().any(|e| e.contains("with a name computed when it runs")), "{errors:#?}");
 }
 
 /// A guard the call's arguments do not decide leaves the call as it was,

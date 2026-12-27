@@ -2375,7 +2375,8 @@ fn build_methods_with_finder_inputs(
             methods.push(adapter_emit::synth_find_primary_key_input(&model.name, table));
             methods.push(adapter_emit::synth_exists_primary_key_input(&model.name, table));
         }
-        if runtime_relation == RuntimeRelation::Present {
+        // The registry's too, which says what `id` answers.
+        if runtime_relation == RuntimeRelation::Present || finder_inputs == FinderInputs::Request {
             methods.extend(crate::lower::composite_key::methods(model, table));
         }
         push_adapter_methods(&mut methods, models, model, table, schema, param_binds, runtime_relation == RuntimeRelation::Present);

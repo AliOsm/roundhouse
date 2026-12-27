@@ -75,6 +75,34 @@ raise Membership.ids.inspect unless Membership.ids == [[2, 2]]
         .assert_passes();
 }
 
+/// An owner's `delete` keeps to its own rows, counts a row given twice once, and is one statement.
+#[test]
+fn an_owners_delete_leaves_another_owners_row() {
+    app()
+        .write("app/models/team.rb", "class Team < ApplicationRecord\n  has_many :memberships, dependent: :delete_all\n\n  def drop(*rows)\n    memberships.delete(*rows)\n  end\nend\n")
+        .run_ruby(
+            r#"u = User.create!(name: "u")
+a = Team.create!(name: "a")
+b = Team.create!(name: "b")
+Membership.create!(user: u, team: a)
+theirs = Membership.create!(user: u, team: b)
+own = Membership.find([1, 1])
+a.drop(theirs)
+raise Membership.ids.inspect unless Membership.ids == [[1, 1], [1, 2]]
+a.drop(own, own)
+raise Membership.ids.inspect unless Membership.ids == [[1, 2]]
+raise "marks in a statement of its own" if Membership._key_condition_sql([1, 2]).include?("\x01")
+begin
+  Membership.all.limit(0).find([1, 2])
+  raise "found nothing and said nothing"
+rescue ActiveRecord::RecordNotFound
+end
+raise "an empty list" unless Membership.all.find([]) == []
+"#,
+        )
+        .assert_passes();
+}
+
 /// An app with no such model ships none of the runtime, and its models are as they were.
 #[test]
 fn an_app_without_one_carries_none_of_it() {

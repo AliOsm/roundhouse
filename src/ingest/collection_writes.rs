@@ -119,15 +119,13 @@ fn direct(model: &Model, assoc: &Association, target: &Model) -> Option<String> 
     };
     let deletes = matches!(dependent, Dependent::Destroy | Dependent::Delete | Dependent::DeleteAll);
     let composite = crate::lower::composite_key::declared(target).is_some();
-    let bulk_columns = nulled.replacen("update_all", "update_columns", 1);
     let bulk = if deletes { "delete_all".to_string() } else { nulled };
     let remove = if matches!(dependent, Dependent::Destroy) {
         format!("      {owner}.transaction do\n        rows.each {{ |row| row.destroy! }}\n      end\n")
     } else {
-        // A key of several columns is no `id` to list: each row is written by its own.
+        // A key of several columns is no `id` to list.
         if composite {
-            let write = if deletes { "delete".to_string() } else { bulk_columns };
-            format!("      rows.each {{ |row| row.{write} }}\n      removed = rows.length\n  {count}")
+            format!("      removed = {n}.where({t}._key_condition_sql(rows.map {{ |row| row.id }})).{bulk}\n  {count}")
         } else {
             format!("      removed = {n}.where(id: rows.map {{ |row| row.id }}).{bulk}\n  {count}")
         }
