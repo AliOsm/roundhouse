@@ -44,6 +44,7 @@ fn modules() -> Vec<(&'static str, String)> {
         ("WrapArgs", "  include OrdA, OrdB\n".to_string()),
         ("WrapHook", "  include Bundle\n  include ConA\n".to_string()),
         ("SuperPlain", "  def label\n    \"plain:\" + super\n  end\n".to_string()),
+        ("Prepended", concern("  prepended do\n    def label\n      \"prepended\"\n    end\n  end\n")),
     ]
 }
 
@@ -78,6 +79,8 @@ const CASES: &[(&str, &str, &str)] = &[
 
 /// The same with a superclass: (its name, the superclass's body, its own, Ruby's `label`)
 const CHILDREN: &[(&str, &str, &str, &str)] = &[
+    // `prepend_features` skips a concern the superclass has: [K, ConB, Parent, ConA]
+    ("PrependAgain", "  include ConA\n", "  prepend ConA\n  include ConB\n", "con b"),
     ("SuperOverReader", "  def label\n    \"base\"\n  end\n", "  include ReaderSuper\n", "super:base"),
 ];
 
@@ -160,6 +163,8 @@ fn a_strict_models_copy_is_the_method_ruby_finds() {
 #[test]
 fn a_def_that_cannot_stand_where_ruby_has_it_is_refused() {
     let refused = [
+        ("a prepend does not run", "  prepend HookH\n  include ConA\n"),
+        ("only a model's is carried", "  prepend Prepended\n"),
         ("which `K`'s own replaced", "  include OrdA\n  include HookH\n\n  def label\n    \"own:\" + super\n  end\n"),
         ("reaches the copy `HookSuper` holds", "  include HookSuper\n  include SuperPlain\n"),
     ];

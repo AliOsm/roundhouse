@@ -5919,7 +5919,7 @@ fn splice_concerns_into_models_named(
             // class's own methods; its `prepended do` block is the same
             // `class_eval` on this model, so the items come from that
             // block rather than the module's `included do`.
-            let (named, prepended, claimed): (Vec<crate::ident::ClassId>, bool, bool) = match &model.body[i] {
+            let (mut named, prepended, claimed): (Vec<crate::ident::ClassId>, bool, bool) = match &model.body[i] {
                 ModelBodyItem::Unknown { expr, .. } => match &*expr.node {
                     ExprNode::Send { recv: None, method, args, block: None, .. }
                         if matches!(method.as_str(), "include" | "prepend") =>
@@ -5992,6 +5992,28 @@ fn splice_concerns_into_models_named(
                 // back from the model's body, and the lowering must not
                 // report it as DSL it did not lower.
                 expr.decisions |= crate::expr::CONCERN_PREPEND;
+            }
+            if prepended {
+                // `prepend_features` skips a concern the model has already
+                if let ModelBodyItem::Unknown { expr, .. } = &mut model.body[i]
+                    && let ExprNode::Send { args, .. } = &mut *expr.node
+                    && args.len() == named.len()
+                {
+                    let mut ids = named.iter();
+                    args.retain(|_| ids.next().is_none_or(|id| !spliced.contains(id)));
+                    if args.is_empty() {
+                        model.body.remove(i);
+                        continue;
+                    }
+                }
+                named.retain(|id| !spliced.contains(id));
+                if let ModelBodyItem::Unknown { expr, .. } = &model.body[i] {
+                    for id in &named {
+                        if let Some(def) = super::library_concern_items::def_only_a_hook_makes(&app.library_classes, id) {
+                            super::library_concern_items::refuse_prepended_hook(expr.span, id, def);
+                        }
+                    }
+                }
             }
             let model_name = model.name.clone();
             let seed_at = match &model.body[i] {
@@ -8544,6 +8566,14 @@ fn splice_concerns_into_controllers(app: &mut App, resolver: &crate::analyze::Co
         .map(|(m, statements)| (m.clone(), statements.iter().flat_map(|group| group.iter().rev().cloned()).collect()))
         .collect();
     let filter_edges = filter_dependency_edges(app, &hook_edges);
+    for controller in &app.controllers {
+        for (at, group) in crate::analyze::controller_include_statements(controller).iter().filter(|(at, _)| is_prepend(&controller.body[*at])) {
+            let Some(expr) = item_expr(&controller.body[*at]) else { continue };
+            for module in group.iter().filter(|m| app.concern_prepended_items.contains_key(*m)) {
+                super::library_concern_items::refuse_prepended_block(expr.span, module);
+            }
+        }
+    }
     let ancestry = Ancestry {
         statements: &module_statements,
         concerns: &concerns,
@@ -8682,8 +8712,16 @@ fn splice_concerns_into_controllers(app: &mut App, resolver: &crate::analyze::Co
         // registers it.
         // A `prepend` runs the concern's `prepended do`, not its `included
         // do`, so its filters are not registered (#2278).
-        let included_statements: Vec<&(usize, Vec<crate::ident::ClassId>)> =
-            statements.iter().filter(|(at, _)| !is_prepend(&controller.body[*at])).collect();
+        // Nor do an `include` of a concern a `prepend` above put there: `append_features` skips it.
+        let prepended_above = |at: usize, module: &crate::ident::ClassId| {
+            concerns.contains(module) && statements.iter().any(|(p, group)| *p < at && is_prepend(&controller.body[*p]) && group.contains(module))
+        };
+        let run_here: Vec<(usize, Vec<crate::ident::ClassId>)> = statements
+            .iter()
+            .filter(|(at, _)| !is_prepend(&controller.body[*at]))
+            .map(|(at, group)| (*at, group.iter().filter(|m| !prepended_above(*at, m)).cloned().collect()))
+            .collect();
+        let included_statements: Vec<&(usize, Vec<crate::ident::ClassId>)> = run_here.iter().collect();
         let included_groups: Vec<Vec<crate::ident::ClassId>> = included_statements.iter().map(|(_, group)| group.clone()).collect();
         let filter_order: Vec<(usize, crate::ident::ClassId)> = included_statements
             .iter()
@@ -8696,9 +8734,9 @@ fn splice_concerns_into_controllers(app: &mut App, resolver: &crate::analyze::Co
         let (inherited_order, from_library) = inherited_of(&controller.name);
         let inherited: crate::det::HashSet<crate::ident::ClassId> = inherited_order.iter().cloned().collect();
         let hooked_above = hooked_above(&controller.name);
-        let (prepended, included): (Vec<_>, Vec<_>) = statements.iter().partition(|(at, _)| is_prepend(&controller.body[*at]));
-        let groups = |of: Vec<&(usize, Vec<crate::ident::ClassId>)>| of.into_iter().map(|(_, group)| group.clone()).collect::<Vec<_>>();
-        let (prepended, included) = (groups(prepended), groups(included));
+        let prepended: Vec<Vec<crate::ident::ClassId>> =
+            statements.iter().filter(|(at, _)| is_prepend(&controller.body[*at])).map(|(_, group)| group.clone()).collect();
+        let included = included_groups;
         // `prepend` puts a plain module ahead of the class even when the
         // superclass's chain has it already; `include` adds nothing then,
         // and neither does a concern's `prepend` (#2278).

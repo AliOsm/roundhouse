@@ -8182,6 +8182,15 @@ pub(super) fn superclass_enclosing(nesting: &[String], class: &ruby_prism::Class
     }
 }
 
+/// Whether a module of the file writes a `prepended do`, which a class that prepends it runs (#2278).
+fn writes_prepended_block(root: &ruby_prism::Node<'_>) -> bool {
+    super::util::find_all_module_declarations_with_scope(root).iter().filter_map(|(_, module)| module.body()).any(|body| {
+        flatten_statements(body).iter().any(|stmt| {
+            stmt.as_call_node().is_some_and(|call| super::util::on_self(&call) && constant_id_str(&call.name()) == "prepended" && call.block().is_some())
+        })
+    })
+}
+
 /// What a file's primary class is, wherever the file lives: a model on the
 /// model path, or a library class. `None` is a file with no class to ask
 /// (a bare constant), which only `app/models` itself says is a model's.
@@ -8201,7 +8210,7 @@ pub fn classify_class_file(source: &[u8], bases: &ModelBases) -> Option<ClassKin
         // already descends modules, so a model nested in a namespace
         // module — `module Admin; class User < ApplicationRecord` — is
         // still found above and classified Model.)
-        if !find_all_modules_with_scope(&root).is_empty() || has_marker_concern(&root) {
+        if !find_all_modules_with_scope(&root).is_empty() || has_marker_concern(&root) || writes_prepended_block(&root) {
             return Some(ClassKind::LibraryClass);
         }
         // `Breadcrumb = Data.define(:name, :path)`: the file declares a
@@ -9850,7 +9859,7 @@ pub(in crate::ingest) fn ingest_concern_model_items_with_constants(
     let mut hook_aliases_out: Vec<(ClassId, Vec<Expr>)> = Vec::new();
     let mut hook_definers_out: Vec<(ClassId, Vec<(Option<Symbol>, Span)>)> = Vec::new();
     let mut dropped_out: Vec<(ClassId, Vec<Span>)> = Vec::new();
-    for (scope, module) in find_all_modules_with_scope(&root) {
+    for (scope, module) in super::util::find_all_module_declarations_with_scope(&root) {
         let Some(name_path) = module_name_path(&module) else { continue };
         let mut full_path: Vec<String> = scope.clone();
         full_path.extend(name_path);
@@ -9894,6 +9903,7 @@ pub(in crate::ingest) fn ingest_concern_model_items_with_constants(
         // includer, in declaration order.
         let mut class_attr_defaults: IndexMap<Symbol, Expr> = IndexMap::new();
         let mut prepended_items: Vec<ModelBodyItem> = Vec::new();
+        let mut writes_prepended = false;
         let mut hook_aliases: Vec<Expr> = Vec::new();
         let mut hook_definers: Vec<(Option<Symbol>, Span)> = Vec::new();
         // The `included do` statements no includer model is given.
@@ -9935,6 +9945,7 @@ pub(in crate::ingest) fn ingest_concern_model_items_with_constants(
                 "prepended" if is_concern => true,
                 _ => continue,
             };
+            writes_prepended |= prepended;
             let items: &mut Vec<ModelBodyItem> = if prepended { &mut prepended_items } else { &mut items };
             let Some(block) = call.block().and_then(|b| b.as_block_node()) else { continue };
             let Some(block_body) = block.body() else { continue };
@@ -10304,7 +10315,8 @@ pub(in crate::ingest) fn ingest_concern_model_items_with_constants(
         if !class_attr_defaults.is_empty() {
             class_attr_out.push((id.clone(), class_attr_defaults));
         }
-        if !prepended_items.is_empty() {
+        // Kept with no items too: a class that is no model reports the block
+        if writes_prepended {
             prepended_out.push((id.clone(), prepended_items));
         }
         if !hook_aliases.is_empty() {

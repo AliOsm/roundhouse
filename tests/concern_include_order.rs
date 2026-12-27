@@ -1892,3 +1892,20 @@ fn the_controllers_super_passes_the_hook_def_it_replaced() {
     let lines = "  include PlainDef\n  include HookDef\n\n  def label\n    \"own:\" + super\n  end\n  private :label\n";
     single_case(&[HOOK_DEF, PLAIN_DEF], lines, "label", "own:plain");
 }
+
+/// `append_features` skips a concern a `prepend` above put there, so its hook registers no filter; an `include`
+/// above the `prepend` does (#2278).
+#[test]
+fn an_include_of_a_prepended_concern_registers_no_filter() {
+    let filter = ("hook_filter", "module HookFilter\n  extend ActiveSupport::Concern\n\n  included do\n    before_action :from_hook\n  end\n\n  def from_hook\n    @ran = \"ran\"\n  end\nend\n");
+    single_case(&[filter], "  prepend HookFilter\n  include HookFilter\n", "(@ran || \"none\")", "none");
+    single_case(&[filter], "  include HookFilter\n  prepend HookFilter\n", "(@ran || \"none\")", "ran");
+}
+
+/// Only a model's `prepended do` is carried (#2278).
+#[test]
+fn a_controllers_prepended_block_is_refused() {
+    let block = ("prepend_block", "module PrependBlock\n  extend ActiveSupport::Concern\n\n  prepended do\n    def label\n      \"prepended\"\n    end\n  end\nend\n");
+    let (_, errors) = single_app(&[block], "  prepend PrependBlock\n", "label").emit(BuildTarget::Ruby);
+    assert!(errors.iter().any(|e| e.contains("only a model's is carried")), "{errors:#?}");
+}

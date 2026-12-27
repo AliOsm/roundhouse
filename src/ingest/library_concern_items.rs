@@ -113,6 +113,7 @@ pub(super) fn splice(
             .flat_map(|c| c.includes.iter().cloned())
             .collect();
         expand_module_deps(app, hook_include_hops, &mut earlier);
+        let prepended = settle_prepends(app, i, &inherited, &earlier, hook_include_hops, concerns, concern_deps);
         let direct = &app.library_classes[i];
         // Collect inherited visibility markers ONLY from modules whose hooks
         // actually execute on this opening, in actual Ruby hook execution order:
@@ -164,6 +165,8 @@ pub(super) fn splice(
                 direct_at.push(idx);
             }
             let mut ancestry: crate::det::HashSet<ClassId> = inherited.union(&earlier).cloned().collect();
+            // A concern the class prepends is there already for a later `include`
+            ancestry.extend(prepended);
             let mut ran_hooks: crate::det::HashSet<ClassId> = crate::det::HashSet::default();
             #[allow(clippy::too_many_arguments)]
             fn walk_hook_markers(
@@ -609,6 +612,98 @@ pub(super) fn settle_model_supers(model: &mut crate::dialect::Model, hooks: &[su
             refuse_repeated_super(&def, module, &model.name);
         }
     }
+}
+
+/// The def a concern's `included` block makes that the module, as emitted, answers itself: `prepend` runs no such
+/// block, so Ruby finds none there.
+pub(super) fn def_only_a_hook_makes<'a>(classes: &'a [LibraryClass], module: &ClassId) -> Option<&'a MethodDef> {
+    hook_defs_of(classes, module).into_iter().find(|def| definers(classes, std::slice::from_ref(module), &def.name).first().is_some_and(|d| d.name_span == def.name_span))
+}
+
+pub(super) fn refuse_prepended_hook(at: Span, module: &ClassId, def: &MethodDef) {
+    super::prism::push(crate::diagnostic::Diagnostic::unsupported(
+        at,
+        None,
+        "prepend",
+        format!("`{}` defines `{}` in its included block, which a prepend does not run, and the module holds it here", module.0.as_str(), def.name.as_str()),
+    ));
+}
+
+pub(super) fn refuse_prepended_block(at: Span, module: &ClassId) {
+    super::prism::push(crate::diagnostic::Diagnostic::unsupported(
+        at,
+        None,
+        "prepend",
+        format!("`{}`'s `prepended do` runs on the class, and only a model's is carried", module.0.as_str()),
+    ));
+}
+
+/// The concerns opening `at` prepends, with what they defer. One the class has already, `prepend_features` skips:
+/// its argument goes (#2278).
+fn settle_prepends(
+    app: &mut App,
+    at: usize,
+    inherited: &crate::det::HashSet<ClassId>,
+    earlier: &crate::det::HashSet<ClassId>,
+    hook_include_hops: &crate::det::HashMap<ClassId, Vec<ClassId>>,
+    concerns: &crate::det::HashSet<ClassId>,
+    concern_deps: &crate::det::HashMap<ClassId, Vec<ClassId>>,
+) -> Vec<ClassId> {
+    let is_prepend = |call: &Expr| matches!(&*call.node, ExprNode::Send { recv: None, method, block: None, .. } if method.as_str() == "prepend");
+    let class = &app.library_classes[at];
+    let mut prepended: Vec<ClassId> = Vec::new();
+    let mut settled: Vec<Expr> = Vec::new();
+    for call in class.unknown_calls.iter().filter(|call| is_prepend(call)) {
+        let mut call = call.clone();
+        let span = call.span;
+        let ExprNode::Send { args, .. } = &mut *call.node else { continue };
+        let mut has: crate::det::HashSet<ClassId> = inherited.union(earlier).cloned().collect();
+        let above = class.includes.iter().zip(&class.include_spans).filter(|(_, s)| s.file == span.file && s.start < span.start);
+        let mut included: crate::det::HashSet<ClassId> = above.map(|(m, _)| m.clone()).collect();
+        expand_module_deps(app, hook_include_hops, &mut included);
+        has.extend(included);
+        let mut kept = Vec::new();
+        for arg in std::mem::take(args).into_iter().rev() {
+            let ExprNode::Const { path } = &*arg.node else {
+                kept.insert(0, arg);
+                continue;
+            };
+            let module = resolve_include_const_arg(app, &class.name, &arg, path);
+            if concerns.contains(&module) || app.concern_prepended_items.contains_key(&module) {
+                if has.contains(&module) || prepended.contains(&module) {
+                    continue;
+                }
+                let mut queue = vec![module.clone()];
+                while let Some(next) = queue.pop() {
+                    if has.contains(&next) || prepended.contains(&next) {
+                        continue;
+                    }
+                    if let Some(def) = def_only_a_hook_makes(&app.library_classes, &next) {
+                        refuse_prepended_hook(span, &next, def);
+                    }
+                    if app.concern_prepended_items.contains_key(&next) {
+                        refuse_prepended_block(span, &next);
+                    }
+                    queue.extend(concern_deps.get(&next).into_iter().flatten().cloned());
+                    prepended.push(next);
+                }
+            }
+            kept.insert(0, arg);
+        }
+        *args = kept;
+        settled.push(call);
+    }
+    let mut settled = settled.into_iter();
+    app.library_classes[at].unknown_calls.retain_mut(|call| {
+        if !is_prepend(call) {
+            return true;
+        }
+        if let Some(new) = settled.next() {
+            *call = new;
+        }
+        !matches!(&*call.node, ExprNode::Send { args, .. } if args.is_empty())
+    });
+    prepended
 }
 
 struct HookDefinitions {
