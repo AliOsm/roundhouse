@@ -6522,7 +6522,7 @@ fn string_writes_included_hook(source: &str) -> bool {
 
 /// Whether a module body extends ActiveSupport::Concern and runs a `class_eval` loop `unroll_class_eval_loops`
 /// evaluates: the loop's string runs in the concern, and an `included do` it writes is the concern's hook (#2278),
-/// so the module is kept although it writes no `def` of its own.
+/// so the module is kept although it writes no `def` of its own. A plain module is where the string includes a module.
 pub(super) fn concern_body_evaluates_class_eval_loop(statements: &[ruby_prism::Node<'_>]) -> bool {
     let extends_concern = statements.iter().any(|stmt| {
         stmt.as_call_node().is_some_and(|call| {
@@ -6534,7 +6534,13 @@ pub(super) fn concern_body_evaluates_class_eval_loop(statements: &[ruby_prism::N
         })
     });
     let lists = class_attribute_lists(statements);
-    extends_concern && statements.iter().any(|stmt| class_eval_loop_sources(stmt, &lists).is_some())
+    let includes = |source: &String| {
+        let parsed = super::prism::parse_silent(source.as_bytes());
+        parsed.node().as_program_node().is_some_and(|p| {
+            p.statements().body().iter().any(|s| s.as_call_node().is_some_and(|c| super::util::on_self(&c) && constant_id_str(&c.name()) == "include"))
+        })
+    };
+    statements.iter().any(|stmt| class_eval_loop_sources(stmt, &lists).is_some_and(|sources| extends_concern || super::prism::scope(|| sources.iter().any(includes)).0))
 }
 
 /// Rails 8's `FormBuilder.field_helpers`, also the list without a lockfile; Rails 7 spells two of them

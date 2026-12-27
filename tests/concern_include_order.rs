@@ -1886,6 +1886,19 @@ fn an_included_hooks_setter_alias_gives_way_to_another_hooks_define_method() {
     assert!(!controller.contains("def value="), "{controller}");
 }
 
+/// A plain module whose body is only a `class_eval` loop of includes is kept, and its elements include in order (#2278).
+#[test]
+fn a_plain_module_of_only_a_loops_includes_passes_them_on() {
+    let label = |file: &'static str, module: &str, text: &str| (file, format!("module {module}\n  def label\n    \"{text}\"\n  end\nend\n"));
+    let (x, y) = (label("only_x", "OnlyX", "x"), label("only_y", "OnlyY", "y"));
+    for (host, want) in [
+        ("module OnlyLoop\n  %w[OnlyX OnlyY].each { |m| class_eval \"include #{m}\" }\nend\n", "y"),
+        ("module OnlyLoop\n  %w[x].each { |m| class_eval \"include OnlyY; include OnlyX\" }\nend\n", "x"),
+    ] {
+        single_case(&[(x.0, &x.1), (y.0, &y.1), ("only_loop", host)], "  include OnlyLoop\n", "label", want);
+    }
+}
+
 /// The controller's own `label` replaced the hook's, so its `super` goes past it: `[Single, HookDef, PlainDef]` (#2278).
 #[test]
 fn the_controllers_super_passes_the_hook_def_it_replaced() {
