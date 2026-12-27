@@ -239,12 +239,12 @@ fn find(e: &Expr, owner: Option<&ClassId>, app: &App, models: &crate::det::HashS
     }
     let [target, _, list] = args.as_slice() else { return };
     let record = |ty: &Ty| matches!(ty, Ty::Class { id, .. } if models.contains(id.0.as_str()));
-    let mut refuse = |what: &str, ty: &Ty| {
+    let refuse = |out: &mut Vec<Diagnostic>, what: &str, ty: &Ty| {
         out.push(Diagnostic::unsupported(e.span, None, "delayed_job", format!("`delay` {what} {} is not modeled", crate::ide::render_ty(ty))));
     };
     if method.as_str() == "of_record" {
         if let Some(ty) = target.ty.as_ref().filter(|ty| !holds(ty, &record)) {
-            refuse("on", ty);
+            refuse(out, "on", ty);
         }
     }
     let class = match (&*target.node, &target.ty) {
@@ -259,7 +259,7 @@ fn find(e: &Expr, owner: Option<&ClassId>, app: &App, models: &crate::det::HashS
     let ExprNode::Array { elements, .. } = &*list.node else { return };
     let value = |ty: &Ty| record(ty) || matches!(ty, Ty::Int | Ty::Float | Ty::Bool | Ty::Str | Ty::Sym | Ty::Nil);
     for ty in elements.iter().filter_map(|arg| arg.ty.as_ref()).filter(|ty| !holds(ty, &value)) {
-        refuse("given", ty);
+        refuse(out, "given", ty);
     }
 }
 
