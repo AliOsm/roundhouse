@@ -1694,13 +1694,12 @@ module ActiveRecord
       return names unless touch
 
       ["updated_at", "updated_on"].each { |name| names.push(name) if schema_columns.include?(name.to_sym) }
-      return names if touch == true
-
-      (touch.is_a?(Array) ? touch : [touch]).each do |name|
-        column = _resolve_attribute_alias(name.to_s)
-        names.push(column) unless names.include?(column)
+      if touch.is_a?(Array)
+        touch.each { |name| names.push(_resolve_attribute_alias(name.to_s)) }
+      elsif touch != true
+        names.push(_resolve_attribute_alias(touch.to_s))
       end
-      names
+      names.uniq
     end
 
     def self._update_counters(id, counters, touched)

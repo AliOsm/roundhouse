@@ -193,7 +193,7 @@ module ActiveRecord
     def self.delete_all: () -> Integer
     def self.update_counters: (Integer | String id, Hash[Symbol, untyped] counters) -> Integer
     def self._update_counters: (Integer | String id, Hash[Symbol, untyped] counters, Array[String] touched) -> Integer
-    def self._touched_columns: (untyped touch) -> Array[String]
+    def self._touched_columns: (bool | Symbol | String | Array[Symbol | String] | nil touch) -> Array[String]
     def self.increment_counter: (Symbol | String counter_name, Integer | String id, ?by: Integer, ?touch: untyped) -> Integer
     def self.decrement_counter: (Symbol | String counter_name, Integer | String id, ?by: Integer, ?touch: untyped) -> Integer
     def self.upsert: (Hash[Symbol | String, untyped] attrs, ?unique_by: (String | Symbol | Array[Symbol | String]), ?on_duplicate: String?, ?update_only: (String | Symbol | Array[Symbol | String])?, ?returning: untyped, ?record_timestamps: bool?) -> ActiveRecord::Result
@@ -232,8 +232,8 @@ module ActiveRecord
     def marked_for_destruction?: () -> bool
     def increment: (String | Symbol attribute, ?untyped by) -> Base
     def decrement: (String | Symbol attribute, ?untyped by) -> Base
-    def increment!: (String | Symbol attribute, ?untyped by, ?touch: untyped) -> Base
-    def decrement!: (String | Symbol attribute, ?untyped by, ?touch: untyped) -> Base
+    def increment!: (String | Symbol attribute, ?untyped by, ?touch: (bool | Symbol | String | Array[Symbol | String] | nil)) -> Base
+    def decrement!: (String | Symbol attribute, ?untyped by, ?touch: (bool | Symbol | String | Array[Symbol | String] | nil)) -> Base
     def toggle: (String | Symbol attribute) -> Base
     def toggle!: (String | Symbol attribute) -> bool
     def delete: () -> Base
