@@ -1234,7 +1234,7 @@ fn real_blog_value_slots_run() {
     assert!(errors.is_empty(), "{errors:?}");
     let output = Command::new("cargo").args(["test", "value_slots"]).current_dir(&*emitted).output().expect("run cargo test");
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(output.status.success() && stdout.contains("6 passed"), "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+    assert!(output.status.success() && stdout.contains("7 passed"), "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
 }
 
 /// #1719: Rust has no default arguments, so a call writes the default in; one that is computed is not written as 0 or "".

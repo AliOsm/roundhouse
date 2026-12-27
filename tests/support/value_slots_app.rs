@@ -197,9 +197,20 @@ class ArticleTest < ActiveSupport::TestCase
 end
 "##;
 
+const UNSAVED_TEST: &str = r##"  test "value slots unsaved ids" do
+    get new_article_url
+    assert_select "#new_article"
+    assert_select "#edit_article"
+  end
+
+  test "should get new" do
+"##;
+
 pub fn app() -> emit_and_run::Overlay {
     emit_and_run::real_blog()
         .edit("app/models/article.rb", "  validates :title, presence: true\n", &format!("  validates :title, presence: true\n{METHODS}"))
+        .edit("app/views/articles/new.html.erb", "<h1", "<p id=\"<%= dom_id(@article) %>\"></p><p id=\"<%= dom_id(@article, :edit) %>\"></p>\n<h1")
+        .edit("test/controllers/articles_controller_test.rb", "  test \"should get new\" do\n", UNSAVED_TEST)
         .write("sig/article.rbs", SIGNATURES)
         .write("test/models/article_test.rb", TEST)
 }

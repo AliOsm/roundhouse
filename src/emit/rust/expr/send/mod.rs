@@ -669,12 +669,12 @@ fn try_view_helpers_dom_id(
         class_name.rsplit("::").next().unwrap_or(class_name.as_str()),
     );
     let record_s = emit_expr(record);
-    // 1-arg `dom_id(record)` → `"<prefix>_<id>"` with no suffix.
+    // Not the id of an unsaved record, which is 0: Rails answers `new_article`, or the suffix in place of `new`
+    let named = |unsaved: &str, saved: &str| {
+        format!("match {record_s}.clone().id() {{ 0 => \"{unsaved}_{prefix}\".to_string(), __id => format!(\"{saved}{prefix}_{{}}\", __id) }}")
+    };
     if args.len() == 1 {
-        return Some(format!(
-            "format!(\"{}_{{}}\", {}.clone().id())",
-            prefix, record_s,
-        ));
+        return Some(named("new", ""));
     }
     // 2-arg `dom_id(record, suffix)`. Suffix at IR level is either a
     // literal Sym/Str (the lowerer threads `:comments_count` through
@@ -699,10 +699,7 @@ fn try_view_helpers_dom_id(
         _ => None,
     };
     let suffix_lit = suffix_lit?;
-    Some(format!(
-        "format!(\"{}_{}_{{}}\", {}.clone().id())",
-        suffix_lit, prefix, record_s,
-    ))
+    Some(named(suffix_lit, &format!("{suffix_lit}_")))
 }
 
 /// Rewrite a positional-Hash call shape into a positional-only shape
