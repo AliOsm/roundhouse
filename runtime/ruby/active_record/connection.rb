@@ -3160,16 +3160,19 @@ module ActiveRecord
       self.class.transaction do
         _enlist_direct_write
         fill_timestamps(false)
-        written = names.dup
+        lock = self.class._lock_column
+        written = names.map { |name| self.class._resolve_attribute_alias(name) }
         written.push("updated_at") if self.class.schema_columns.include?(:updated_at) && !written.include?("updated_at")
-        changed = changes_to_save.select { |name, _pair| written.include?(name) }
+        written.push(lock) unless lock == ""
         previous = _dirty_baseline
         @__write_only = written
         begin
-          _adapter_update
+          # Not `_adapter_update` of a locked model, which takes named columns for an `update_columns` and leaves the version.
+          lock == "" ? _adapter_update : _move_lock("touch") { _adapter_update_row }
         ensure
           @__write_only = nil
         end
+        changed = changes_to_save.select { |name, _pair| written.include?(name) }
         if _dirty_baseline.nil?
           _note_touched
         else
@@ -3879,7 +3882,8 @@ module ActiveRecord
       _clear_lazy_dirty
       @__touched_updated_at = nil if name == "updated_at"
       wrote = @__unloaded_writes
-      wrote.delete(name) unless wrote.nil?
+      # Not deleted in place: a rollback puts back the list it kept, which is this one.
+      @__unloaded_writes = wrote - [name] unless wrote.nil?
       forced = @__forced_changes
       forced.delete(name) unless forced.nil?
       nil
