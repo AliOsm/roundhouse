@@ -317,7 +317,8 @@ module ActiveJob
     # Rails answers the time in the offset it was written with; this one
     # answers the same instant in UTC.
     def self.parse_time(text)
-      Time.iso8601(text).utc
+      # Not `utc`, which Spinel sends to a Time subclass of the program that defines it (tzinfo's TimeWithOffset).
+      Time.iso8601(text).getutc
     rescue ArgumentError
       raise ActiveJob::DeserializationError, deserialize_message("bad time " + text)
     end
