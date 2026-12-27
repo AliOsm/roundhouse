@@ -150,7 +150,7 @@ fn simple_through_keeps_writer_and_single_hop_join() {
     // synthesizes, with the fk resolved from the join model's belongs_to.
     assert!(src.contains("def stories="), "simple through keeps its writer:\n{src}");
     assert!(src.contains("def _sync_stories"), "{src}");
-    assert!(src.contains("story_id = __target.id"), "{src}");
+    assert!(src.contains("row.tag = self\n") && src.contains("row.story = record\n"), "{src}");
     // Reader stays the single-hop join, byte-identical to the
     // pre-resolver shape.
     assert!(

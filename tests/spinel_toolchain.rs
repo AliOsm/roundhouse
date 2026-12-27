@@ -1005,6 +1005,14 @@ mod has_many_find_or_create_bang;
 mod destroyed_record_save_app;
 #[path = "spinel_toolchain/destroyed_record_save.rs"]
 mod destroyed_record_save;
+#[path = "support/has_many_through_writes_app.rs"]
+mod has_many_through_writes_app;
+#[path = "spinel_toolchain/has_many_through_writes.rs"]
+mod has_many_through_writes;
+#[path = "support/has_many_direct_writes_app.rs"]
+mod has_many_direct_writes_app;
+#[path = "spinel_toolchain/has_many_direct_writes.rs"]
+mod has_many_direct_writes;
 #[path = "support/rich_text_markup_app.rs"]
 mod rich_text_markup_app;
 #[path = "spinel_toolchain/rich_text_markup.rs"]

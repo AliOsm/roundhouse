@@ -923,7 +923,9 @@ fn untyped_subexpressions_baseline() {
     // Together: 1994.
     // Together: 2072.
     // Together: 2074.
-    const CEILING: usize = 2074;
+    // Measured 2147 with the writes of a list (active_record/relation.rb, connection.rb): only the methods a list generates call
+    // them, so what they are given is unseeded here; the rbs files type it for the RBS-paired gate.
+    const CEILING: usize = 2147;
     assert!(
         existing_untyped <= CEILING && like_untyped <= LIKE_CEILING,
         "{} untyped sub-expressions on spinel-blog runtime — exceeds ledger: \

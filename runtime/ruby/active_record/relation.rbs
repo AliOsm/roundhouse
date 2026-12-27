@@ -348,10 +348,24 @@ module ActiveRecord
     def list_owner: () -> Base?
     def list_name: () -> Symbol?
     def save_in_list: (Base record, bool bang) -> bool
-    def add_in_list: (Base record) -> Base
     def hold_in_list: (Base record) -> void
     def _inversed_from: (Base owner, Symbol name) -> Relation
     def _merged_with_held: (Base owner, Array[Base]? held) -> (Relation | Array[Base])
+    @whole_list: Relation?
+    @list_held: Array[Base]?
+    def _with_held: (Array[Base]? held) -> Relation
+    def rows_with: (Array[Base] rows, Array[Base] added) -> Array[Base]
+    def waiting_records: () -> Array[Base]
+    def rows_in_hand: () -> Array[Base]?
+    def start_in_list: (Base record) -> Base
+    def drop_started: () -> void
+    def joined_list?: () -> bool
+    def push_to_list: (Array[Base] records) -> Relation
+    def take_off_list: (Array[Base] records, Symbol how) -> Integer
+    def delete_from_list: (Array[Base] records) -> Array[Base]
+    def destroy_from_list: (Array[Base] records) -> Array[Base]
+    def clear: () -> Relation
+    def leave_rows: (Symbol key, Array[untyped] ids, bool destroy) ?{ (Base) -> void } -> Integer
     def klass: () -> Class
     def model: () -> Class
     def primary_key: () -> String
@@ -538,6 +552,7 @@ module ActiveRecord
     def delete_by: (Hash[Symbol, untyped] | String conditions) -> Integer
     def delete: ((Integer | String | Array[Integer | String])? id_or_array) -> Integer
     def update_all: (Hash[Symbol, untyped] | String | Array[untyped] updates) -> Integer
+    def bulk_attributes: () -> Hash[Symbol, untyped]
     def insert_all: (Array[Hash[Symbol | String, untyped]] rows, ?unique_by: (String | Symbol | Array[Symbol | String])?, ?returning: untyped, ?record_timestamps: bool?) -> ActiveRecord::Result
     def insert_all!: (Array[Hash[Symbol | String, untyped]] rows, ?returning: untyped, ?record_timestamps: bool?) -> ActiveRecord::Result
     def insert: (Hash[Symbol | String, untyped] attrs, ?unique_by: (String | Symbol | Array[Symbol | String])?, ?returning: untyped, ?record_timestamps: bool?) -> ActiveRecord::Result
@@ -595,6 +610,7 @@ module ActiveRecord
     def find_or_initialize_by: (Hash[Symbol, untyped] conditions, ?Hash[Symbol, Symbol] lookup_keys) ?{ (Base) -> void } -> Base
     def lookup_conditions: (Hash[Symbol, untyped] conditions, Hash[Symbol, Symbol] lookup_keys) -> Hash[Symbol, untyped]
     def build: (Hash[Symbol, untyped] conditions) -> Base
+    def unheld: (Hash[Symbol, untyped] conditions) -> Base
 
     def to_sql: () -> String
     def bound_sql: () -> String

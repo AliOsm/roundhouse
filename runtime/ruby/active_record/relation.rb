@@ -255,6 +255,9 @@ module ActiveRecord
       # The owner's own rows of it, when they were loaded, and what the list gives each of its records.
       @list_target = nil
       @list_seeds = @scope_attributes
+      # This relation itself, while it is an owner's whole list (`joined_list?`), and what its owner holds of it unsaved.
+      @whole_list = nil
+      @list_held = nil
       names = @model._sti_type_names
       where!(type: names) unless names.empty?
       @inherited_scope = false
@@ -1399,7 +1402,8 @@ module ActiveRecord
       @cache_versions = nil
       loaded = @records
       return self if loaded.nil?
-      if eager_rows_loaded?
+      # The database answers no record that the list holds unsaved.
+      if eager_rows_loaded? || loaded.any? { |record| record.new_record? }
         unload_records
         return self
       end
@@ -2526,14 +2530,23 @@ module ActiveRecord
 
     # `reload` — drop the loaded records and read them again, as Rails does here and not at the next read.
     def reload
+      drop_started
       unload_records
       load
     end
 
     # Rails' `reset` — drop the loaded records without re-querying immediately.
     def reset
+      drop_started
       unload_records
       self
+    end
+
+    # An owner's list, read again, has only its rows: Rails' target is reset, the records started on it with the rest.
+    def drop_started
+      owner = @inverse_owner
+      name = @inverse_name
+      owner._drop_started(name) if !owner.nil? && !name.nil? && @whole_list.equal?(self)
     end
 
     # Rails' `load` — force the query now and memoize the records.
@@ -2576,6 +2589,44 @@ module ActiveRecord
       @records = records if loaded
       @list_target = records if loaded
       self
+    end
+
+    # The records `held` on the owner and not saved yet come after the list's rows, as Rails merges them into what it loads: once
+    # it loads them, for a finder reads none. The list of an owner not saved is what the owner holds.
+    def _with_held(held)
+      return self if held.nil? || held.empty?
+      owner = @inverse_owner
+      rows = @records
+      if rows.nil? && !owner.nil? && owner.new_record?
+        @records = held.dup
+        return self
+      end
+      waiting = held.select { |record| record.new_record? }
+      if rows.nil?
+        @list_held = waiting
+      elsif !waiting.empty?
+        @records = rows_with(rows, waiting.reject { |record| rows.any? { |row| row.equal?(record) } })
+      end
+      self
+    end
+
+    # The rows in hand and then those added to the list, in an array of its own.
+    def rows_with(rows, added)
+      rows + added
+    end
+
+    # What an owner's list, and not a part of it, holds unsaved while its rows are not loaded.
+    def waiting_records
+      waiting = @list_held
+      return [] if waiting.nil? || !@whole_list.equal?(self)
+      waiting
+    end
+
+    # The rows in hand. An owner's list with a record not saved yet reads its rows for them, as Rails' `find_from_target?` says.
+    def rows_in_hand
+      rows = @records
+      rows = loaded_records if rows.nil? && !waiting_records.empty?
+      rows
     end
 
     # Not `preloaded`: a batch's rows are no list of an owner's, to which a record made through the batch would go.
@@ -2621,20 +2672,37 @@ module ActiveRecord
       name = list_name
       saved = bang
       if !owner.nil? && !name.nil?
+        # Before the save, as Rails sets the inverse: what the save counts for the owner is counted on the one in hand.
+        owner._set_inverse_from_queries(name, [record])
         saved = owner._save_in_list(name, record, bang)
       elsif bang
         record.save!
       else
         saved = record.save
       end
-      hold_in_list(record) if saved
+      if saved
+        hold_in_list(record)
+      else
+        start_in_list(record)
+      end
       saved
     end
 
-    def add_in_list(record)
+    # A record started through an owner's list is the owner's to save, as Rails' `AssociationRelation#_new` builds it on the
+    # association.
+    def start_in_list(record)
       owner = list_owner
       name = list_name
-      owner._add_in_list(name, record) unless owner.nil? || name.nil?
+      return record if owner.nil? || name.nil?
+      held = owner._start_in_list(name, record, false)
+      rows = @records
+      if held && @whole_list.equal?(self)
+        if rows.nil?
+          @list_held = waiting_records + [record]
+        else
+          @records = rows_with(rows, [record])
+        end
+      end
       record
     end
 
@@ -2654,6 +2722,7 @@ module ActiveRecord
       @inverse_owner = owner
       @inverse_name = name
       @list_seeds = @scope_attributes
+      @whole_list = self
       self
     end
 
@@ -2661,6 +2730,87 @@ module ActiveRecord
     def _merged_with_held(owner, held)
       return self if held.nil? || held.empty?
       owner._merge_target(to_a, held)
+    end
+
+    # Whether this is an owner's list that runs `through:` a join, and the whole of it. Narrowed, it is a clone, and Rails
+    # then deletes the records themselves.
+    def joined_list?
+      owner = @inverse_owner
+      name = @inverse_name
+      return false if owner.nil? || name.nil? || !@whole_list.equal?(self)
+      owner._joins_list?(name)
+    end
+
+    # `owner.tags << tag` on such a list: a saved owner saves each record that is new or changed with the row that joins it,
+    # all of them or none, and a new owner holds them for its own save.
+    def push_to_list(records)
+      owner = list_owner
+      name = list_name
+      return self if owner.nil? || name.nil?
+      rows = @records
+      rows = [] if rows.nil? && owner.new_record?
+      ActiveRecord::Base.transaction do
+        records.each do |record|
+          if !owner.new_record?
+            owner._save_in_list(name, record, true)
+          elsif !owner._start_in_list(name, record, true)
+            raise NotImplementedError, "a record pushed onto #{name} of an unsaved owner is not held for its save"
+          end
+        end
+      end
+      @records = rows_with(rows, records) unless rows.nil?
+      self
+    end
+
+    # Rails' `delete_records` for a has_many `through:`: the rows that join `records` to the owner go, and the records stay.
+    # How many went. `how` is the call: `:delete`, which the list's `dependent:` decides, `:destroy`, which runs the rows' own
+    # callbacks, `:delete_all` or `:destroy_all`.
+    def take_off_list(records, how)
+      owner = @inverse_owner
+      name = @inverse_name
+      return 0 if owner.nil? || name.nil?
+      ids = []
+      records.each { |record| ids << record._primary_key_value unless record.new_record? }
+      left = 0
+      ActiveRecord::Base.transaction { left = owner._leave_list(name, records, ids, how) }
+      rows = @records
+      @records = owner._without(rows, records) unless rows.nil?
+      @list_held = owner._without(waiting_records, records)
+      left
+    end
+
+    # `owner.tags.delete(tag)` and `owner.tags.destroy(tag)`: the records taken off the list.
+    def delete_from_list(records)
+      take_off_list(records, :delete)
+      records
+    end
+
+    def destroy_from_list(records)
+      take_off_list(records, :destroy)
+      records
+    end
+
+    # Rails' `CollectionProxy#clear`, which no other relation has.
+    def clear
+      unless joined_list?
+        raise NotImplementedError, "#{@inverse_name}.clear: this list's join is not one that can be written here" if @whole_list.equal?(self)
+        raise NoMethodError, "undefined method 'clear' for an instance of ActiveRecord::Relation"
+      end
+      delete_all
+      self
+    end
+
+    # The rows of a join, one owner's, that hold `ids` under `key`. Each one to destroy goes to the block first.
+    def leave_rows(key, ids, destroy)
+      return 0 if ids.length == 0
+      rows = where(key => ids)
+      return rows.delete_all unless destroy
+      left = rows.to_a
+      left.each do |row|
+        yield row if block_given?
+        row.destroy
+      end
+      left.length
     end
 
     # The model class this relation queries — Rails' Relation#klass
@@ -2911,11 +3061,7 @@ module ActiveRecord
     # contract — so a caller sorting or appending to the result can't
     # corrupt the cache; the record objects themselves stay shared.
     def to_a
-      cached = @records
-      return cached.dup unless cached.nil?
-      records = load_records
-      @records = records
-      records.dup
+      loaded_records.dup
     end
 
     # The rows, hydrated. With no explicit `select`, the projection is
@@ -3150,6 +3296,8 @@ module ActiveRecord
       records = @records
       if records.nil?
         records = load_records
+        waiting = waiting_records
+        records = records + waiting unless waiting.empty?
         @records = records
       end
       records
@@ -3251,7 +3399,8 @@ module ActiveRecord
 
     # Without a block this relation stands for Rails' BatchEnumerator, whose bulk writes (`in_batches.delete_all`) answer alike.
     def in_batches(of: 1000, order: :asc)
-      return self unless block_given?
+      # Not an owner's whole list, whose `delete_all` takes the records off it: the batches delete the records.
+      return spawn unless block_given?
       ensure_batch_order!(order)
       return self if of == 0
       loaded = !@records.nil?
@@ -3405,7 +3554,7 @@ module ActiveRecord
 
     def first
       # (a loaded relation answers its own first record, as Rails' `find_nth_with_limit` does: a query would drop its edits)
-      loaded = @records
+      loaded = rows_in_hand
       return row_at(loaded, 0) unless loaded.nil?
       prior = @limit
       # `limit(0)` and `limit(-1)` have no first row: Rails asks for the smaller of the two limits, and for none below one.
@@ -3432,14 +3581,14 @@ module ActiveRecord
     # row `first` orders to, so one query shape serves both. Rails'
     # `take` puts its own limit in place of the relation's.
     def take
-      loaded = @records
+      loaded = rows_in_hand
       return row_at(loaded, 0) unless loaded.nil?
       one_row
     end
 
     # `take(n)`, which the lowering writes under this name: the rows as an Array.
     def take_n(n)
-      loaded = @records
+      loaded = rows_in_hand
       return loaded.first(n) unless loaded.nil?
       limit(n).to_a
     end
@@ -3534,7 +3683,7 @@ module ActiveRecord
     # when it has none, as `ordered_relation` imposes). A loaded
     # relation answers from its rows.
     def find_nth(index)
-      loaded = @records
+      loaded = rows_in_hand
       return row_at(loaded, index) unless loaded.nil?
       limit = 1
       cap = @limit
@@ -3554,7 +3703,7 @@ module ActiveRecord
     # relation answers from its rows; otherwise the order reversed,
     # OFFSET index - 1, and its first row.
     def find_nth_from_last(index)
-      loaded = @records
+      loaded = rows_in_hand
       return row_from_end(loaded, index) unless loaded.nil?
       return row_from_end(ordered_spawn.to_a, index) unless @limit.nil? && @offset.nil?
       reversed = []
@@ -3686,7 +3835,7 @@ module ActiveRecord
     # a limit below one asks for nothing: `LIMIT -1` would be every row.
     def first_n(n)
       n = sql_limit(n)
-      loaded = @records
+      loaded = rows_in_hand
       unless loaded.nil?
         return loaded_head(loaded, n)
       end
@@ -3728,7 +3877,7 @@ module ActiveRecord
 
     def last_n(n)
       n = sql_limit(n)
-      loaded = @records
+      loaded = rows_in_hand
       unless loaded.nil?
         return loaded_tail(loaded, n)
       end
@@ -4281,7 +4430,7 @@ module ActiveRecord
     def empty?
       return true if @null
       r = @records
-      r.nil? ? !exists? : r.length == 0
+      r.nil? ? waiting_records.empty? && !exists? : r.length == 0
     end
 
     # With a block, whether the block answers truthy for a loaded record,
@@ -4294,7 +4443,7 @@ module ActiveRecord
         return found
       end
       r = @records
-      r.nil? ? exists? : r.length > 0
+      r.nil? ? !waiting_records.empty? || exists? : r.length > 0
     end
 
     # Rails loads for blank?; empty? keeps the existence probe.
@@ -4370,7 +4519,8 @@ module ActiveRecord
       return false if @limit == 0
       if conditions.empty?
         r = @records
-        return r.length > 0 unless r.nil?
+        # Not one its owner has yet to save.
+        return r.any? { |record| !record.new_record? } unless r.nil?
         return probe_existence(1) > 0
       end
       id = conditions[0]
@@ -4430,7 +4580,7 @@ module ActiveRecord
     def size
       r = @records
       return r.length unless r.nil?
-      count
+      count + waiting_records.length
     end
 
     # `delete_all` — bulk DELETE scoped by the accumulated WHEREs and
@@ -4440,6 +4590,7 @@ module ActiveRecord
     def delete_all
       # Not `@null`: Rails answers 0 early only for `none`, so `distinct.where(id: []).delete_all` still raises.
       return 0 if @none
+      return take_off_list(to_a, :delete_all) if joined_list?
       unsupported = []
       unsupported << "distinct" if @distinct
       unsupported << "with" if @ctes.length > 0
@@ -4459,7 +4610,11 @@ module ActiveRecord
     # Rails' return value too.
     def destroy_all
       records = to_a
-      records.each { |r| r.destroy }
+      if joined_list?
+        take_off_list(records, :destroy_all)
+      else
+        records.each { |r| r.destroy }
+      end
       records
     end
 
@@ -4533,19 +4688,32 @@ module ActiveRecord
       table = ActiveRecord.adapter.quote_column_name(@model.table_name)
       sql = "UPDATE #{table} SET #{set_sql}#{scoped_write_where(false)}"
       ActiveRecord.adapter.execute_ddl(sql)
-      ActiveRecord.adapter.changes
+      changed = ActiveRecord.adapter.changes
+      # An owner's list is read again, as Rails' `update_all` resets it: the records in hand have what was there before.
+      reset if @whole_list.equal?(self)
+      changed
+    end
+
+    # What a bulk write gives every row. Rails refuses one on an owner's list that runs `through:` a join, or on a part of it.
+    def bulk_attributes
+      owner = @inverse_owner
+      name = @inverse_name
+      if !owner.nil? && !name.nil? && owner._joins_list?(name)
+        raise ArgumentError, "Bulk insert or upsert is currently not supported for has_many through association"
+      end
+      scope_attributes
     end
 
     # Rails' bulk writes on a relation: what the relation sets on a new
     # record (`where(tenant_id: 8)`) goes into every row.
     def insert_all(rows, unique_by: nil, returning: nil, record_timestamps: nil)
-      result = @model._insert_rows(rows, scope_attributes, true, unique_by, returning, record_timestamps)
+      result = @model._insert_rows(rows, bulk_attributes, true, unique_by, returning, record_timestamps)
       reset
       result
     end
 
     def insert_all!(rows, returning: nil, record_timestamps: nil)
-      result = @model._insert_rows(rows, scope_attributes, false, nil, returning, record_timestamps)
+      result = @model._insert_rows(rows, bulk_attributes, false, nil, returning, record_timestamps)
       reset
       result
     end
@@ -4559,7 +4727,7 @@ module ActiveRecord
     end
 
     def upsert_all(rows, unique_by: nil, on_duplicate: nil, update_only: nil, returning: nil, record_timestamps: nil)
-      result = @model._upsert_rows(rows, scope_attributes, unique_by, on_duplicate, update_only, returning, record_timestamps)
+      result = @model._upsert_rows(rows, bulk_attributes, unique_by, on_duplicate, update_only, returning, record_timestamps)
       reset
       result
     end
@@ -4899,7 +5067,7 @@ module ActiveRecord
 
     def key_values
       return [] if @null
-      cached = @records
+      cached = rows_in_hand
       unless cached.nil?
         # `preloaded` may seed integer primary keys, not only records.
         return cached.map { |row| row.is_a?(Base) ? row._primary_key_value : row }
@@ -5182,7 +5350,7 @@ module ActiveRecord
     # was, since this branch only runs when the relation is unloaded —
     # rather than to whatever the probe's own LIMIT happened to cache.
     def sole
-      loaded = @records
+      loaded = rows_in_hand
       unless loaded.nil?
         rows = loaded_sole_rows(loaded)
         raise RecordNotFound.new("Couldn't find #{@model.name}", @model.name, @model.primary_key) if rows.length == 0
@@ -5227,7 +5395,7 @@ module ActiveRecord
     # named `name`; lobsters saves it with the story that names it).
     def first_or_initialize
       record = first
-      record.nil? ? @model.new(scope_attributes) : record
+      record.nil? ? start_in_list(@model.new(scope_attributes)) : record
     end
 
     # Rails' `find_or_create_by` — the first row matching `conditions`,
@@ -5292,7 +5460,7 @@ module ActiveRecord
       return record if !record.nil?
       built = @model.new(scope_attributes.merge(conditions))
       yield built if block_given?
-      add_in_list(built)
+      start_in_list(built)
     end
 
     # `lookup_keys`: the column of each association key (`owner: :owner_id`). The record is built of the conditions as
@@ -5305,6 +5473,11 @@ module ActiveRecord
     end
 
     def build(conditions)
+      start_in_list(unheld(conditions))
+    end
+
+    # A record as `build` makes it, which no list holds yet: for a caller that has the owner save it (`save_in_list`).
+    def unheld(conditions)
       @model.new(scope_attributes.merge(conditions))
     end
 

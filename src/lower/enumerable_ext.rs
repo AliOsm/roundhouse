@@ -146,7 +146,7 @@ pub(crate) fn rewrite_node_with_sentence(
     // while its bare form counts all elements. Keep the block attached
     // when grounding it to the shared runtime helper.
     if method.as_str() == "wrap" {
-        return ground_array_wrap(expr);
+        return ground_array_wrap(expr, skip_string_access);
     }
     // Rails' Array#excluding and its #without alias share this helper.
     // Keep Relation calls on ActiveRecord::Relation's typed methods, and
@@ -622,9 +622,30 @@ fn ground_untyped_pluck(expr: &mut Expr) -> bool {
     true
 }
 
+/// Whether `value` may be a has_many's list: anything but a literal that may hold an Array of a class's objects.
+fn may_be_list(value: &Expr) -> bool {
+    fn object(ty: &Ty) -> bool {
+        match ty {
+            Ty::Union { variants } => variants.iter().any(object),
+            ty => is_open(ty) || matches!(ty, Ty::Class { .. }),
+        }
+    }
+    fn list(ty: &Ty) -> bool {
+        match ty {
+            Ty::Array { elem } => object(elem),
+            Ty::Union { variants } => variants.iter().any(list),
+            ty => is_open(ty),
+        }
+    }
+    !matches!(&*value.node, ExprNode::Array { .. }) && value.ty.as_ref().is_some_and(list)
+}
+
 /// `Array.wrap(value)` → `ActiveSupport.wrap(value)`. A receiverless
 /// `wrap`, or a wrap on something other than the Array class, stays.
-fn ground_array_wrap(expr: &mut Expr) -> bool {
+///
+/// `lists`: on CRuby/JRuby a has_many reader answers the list itself, an Array whose `delete` and `<<` write rows. Rails'
+/// `Array.wrap` copies it, and `to_a` does: of any other Array it answers that Array.
+fn ground_array_wrap(expr: &mut Expr, lists: bool) -> bool {
     let span = expr.span;
     let ExprNode::Send { recv, method, args, block, parenthesized: _ } = &mut *expr.node else {
         return false;
@@ -650,7 +671,8 @@ fn ground_array_wrap(expr: &mut Expr) -> bool {
     // `to_ary` is dropped, which would wrap the object instead of its
     // records.
     let arg = args[0].clone();
-    let Some(folded) = fold_array_wrap(span, &arg) else { return false };
+    let copies = lists && may_be_list(&arg);
+    let Some(folded) = fold_array_wrap(span, &arg, copies) else { return false };
     expr.ty = folded.ty.clone();
     *expr.node = *folded.node;
     true
@@ -665,7 +687,21 @@ fn empty_array(span: crate::span::Span) -> Expr {
     empty
 }
 
-fn fold_array_wrap(span: crate::span::Span, arg: &Expr) -> Option<Expr> {
+/// `array`, or `array.to_a` when it may be a list to copy.
+fn taken(array: Expr, copies: bool) -> Expr {
+    if !copies {
+        return array;
+    }
+    let (span, ty) = (array.span, array.ty.clone());
+    let mut copy = Expr::new(
+        span,
+        ExprNode::Send { recv: Some(array), method: Symbol::from("to_a"), args: vec![], block: None, parenthesized: false },
+    );
+    copy.ty = ty;
+    copy
+}
+
+fn fold_array_wrap(span: crate::span::Span, arg: &Expr, copies: bool) -> Option<Expr> {
     let empty = empty_array(span);
     let one = |value: Expr| {
         let mut wrapped = Expr::new(
@@ -677,13 +713,13 @@ fn fold_array_wrap(span: crate::span::Span, arg: &Expr) -> Option<Expr> {
     };
     match arg.ty.as_ref() {
         Some(Ty::Nil) => Some(empty),
-        Some(Ty::Array { .. }) => Some(arg.clone()),
-        Some(Ty::Union { variants }) => fold_union_wrap(span, arg, variants),
+        Some(Ty::Array { .. }) => Some(taken(arg.clone(), copies)),
+        Some(Ty::Union { variants }) => fold_union_wrap(span, arg, variants, copies),
         None => None,
         // An open type may hold nil, an Array or anything else at run
         // time (a json column, an untyped helper's value): the same
         // three-way branch Rails takes, made explicit.
-        Some(t) if is_open(t) => fold_union_wrap(span, arg, &[Ty::Nil, t.clone()]),
+        Some(t) if is_open(t) => fold_union_wrap(span, arg, &[Ty::Nil, t.clone()], copies),
         Some(_) => Some(one(arg.clone())),
     }
 }
@@ -697,7 +733,7 @@ fn is_open(ty: &Ty) -> bool {
 /// `Array | Nil` is `[]` or the array. `String | Nil` is `[]` or
 /// `[value]`. A union that also holds an open or nested type is not
 /// one of those answers, so the call stays.
-fn fold_union_wrap(span: crate::span::Span, arg: &Expr, variants: &[Ty]) -> Option<Expr> {
+fn fold_union_wrap(span: crate::span::Span, arg: &Expr, variants: &[Ty], copies: bool) -> Option<Expr> {
     let has_nil = variants.iter().any(|v| matches!(v, Ty::Nil));
     let arrays: Vec<&Ty> = variants.iter().filter(|v| matches!(v, Ty::Array { .. })).collect();
     let others: Vec<&Ty> = variants
@@ -717,7 +753,7 @@ fn fold_union_wrap(span: crate::span::Span, arg: &Expr, variants: &[Ty]) -> Opti
     let read = bound.read.clone();
     let when_nil = empty_array(span);
     let when_present = if arrays.len() == 1 {
-        read.clone()
+        taken(read.clone(), copies)
     } else if others.iter().any(|t| is_open(t)) {
         // `x.is_a?(Array) ? x : [x]`: Rails' `to_ary` for a real
         // Array, one element for anything else.
@@ -742,7 +778,7 @@ fn fold_union_wrap(span: crate::span::Span, arg: &Expr, variants: &[Ty]) -> Opti
         wrapped.ty = Some(Ty::Array { elem: std::sync::Arc::new(Ty::Untyped) });
         let mut branch = Expr::new(
             span,
-            ExprNode::If { cond: test, then_branch: read.clone(), else_branch: wrapped },
+            ExprNode::If { cond: test, then_branch: taken(read.clone(), copies), else_branch: wrapped },
         );
         branch.ty = Some(Ty::Array { elem: std::sync::Arc::new(Ty::Untyped) });
         branch

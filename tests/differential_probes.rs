@@ -210,7 +210,6 @@ fn view_probes_answer_as_actionview_on_ruby() {
 /// Why a `has_many` answers otherwise than ActiveRecord 8.1.4 in some state of
 /// its list (`differential_probes::associations`): each cause, on the
 /// operations it reaches.
-const BUILT_ON_A_LOADED_LIST: &str = "a loaded list answers from the rows it loaded: a record built on it since is not among them";
 const UNSAVED_COUNTED: &str =
     "takes in the unsaved records in hand, where ActiveRecord queries a list it has not loaded";
 const FROM_LOADED_ROWS: &str = "answered from the rows a loaded list has in hand, where ActiveRecord queries again";
@@ -218,21 +217,6 @@ const SUMMED_IN_HAND: &str =
     "where the app defines a method of the list's name, `sum(:id)` on the model's own read sums the records in hand, the unsaved among them";
 
 const KNOWN_RUBY_ASSOCIATION: &[Known] = &[
-    known("assoc:size#namesake", BUILT_ON_A_LOADED_LIST),
-    known("assoc:length#*", BUILT_ON_A_LOADED_LIST),
-    known("assoc:many?#namesake", BUILT_ON_A_LOADED_LIST),
-    known("assoc:last#*", BUILT_ON_A_LOADED_LIST),
-    known("assoc:first(2)#*", BUILT_ON_A_LOADED_LIST),
-    known("assoc:last(1)#*", BUILT_ON_A_LOADED_LIST),
-    known("assoc:last(2)#*", BUILT_ON_A_LOADED_LIST),
-    known("assoc:take(2)#*", BUILT_ON_A_LOADED_LIST),
-    known("assoc:to_a#*", BUILT_ON_A_LOADED_LIST),
-    known("assoc:map#*", BUILT_ON_A_LOADED_LIST),
-    known("assoc:map(&)#*", BUILT_ON_A_LOADED_LIST),
-    known("assoc:pluck#*", BUILT_ON_A_LOADED_LIST),
-    known("assoc:ids#*", BUILT_ON_A_LOADED_LIST),
-    known("assoc:sum{}#*", BUILT_ON_A_LOADED_LIST),
-    known("assoc:sum(10){}#*", BUILT_ON_A_LOADED_LIST),
     known("assoc:many?#*", UNSAVED_COUNTED),
     known("assoc:pluck#*", UNSAVED_COUNTED),
     known("assoc:sum(:id)#namesake", SUMMED_IN_HAND),

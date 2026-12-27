@@ -29,6 +29,7 @@ mod frozen_literals;
 mod inverse_seating;
 mod library;
 pub(crate) use library::{is_view_helper_element, is_view_helper_markup};
+mod list_writes;
 mod par_render;
 pub(crate) use library::install_lookup_indexes;
 pub(crate) use library::app_presents_time_zoned;
@@ -575,6 +576,8 @@ pub(crate) fn apply_model_lowering(mut lcs: &mut Vec<LibraryClass>, app: &App) {
     // inverse. AFTER the memoization above, whose cache the seat fills,
     // and the preload pass, whose setters it extends.
     inverse_seating::apply(&mut lcs, app);
+    // A has_many `through:` a join is written by the join's rows. After the preload pass, whose caches it keeps.
+    list_writes::apply(&mut lcs, app);
     // A partial `select`'s left-out column raises from its generated
     // reader. After every pass that rewrites a reader body by its shape.
     crate::lower::missing_attribute::apply(&mut lcs, app);

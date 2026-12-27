@@ -751,7 +751,7 @@ module ActiveRecord
 
     def create_or_find_by(conditions, &block)
       refuse_unsaved_owner
-      created = build(conditions)
+      created = unheld(conditions)
       begin
         model.transaction(requires_new: true) do
           yield created if block_given?
@@ -766,7 +766,7 @@ module ActiveRecord
 
     def create_or_find_by!(conditions, &block)
       refuse_unsaved_owner
-      created = build(conditions)
+      created = unheld(conditions)
       begin
         model.transaction(requires_new: true) do
           yield created if block_given?
@@ -3210,15 +3210,90 @@ module ActiveRecord
     # Save `record`, created through this record's has_many `name`, and
     # answer whether it was. A model with a has_many `through:` a join
     # answers it (generated): that list saves the join's row too.
-    # A record built through this owner's has_many `name` and not saved: a model whose association runs callbacks on an add
-    # overrides it.
-    def _add_in_list(_name, _record)
-      nil
-    end
-
     def _save_in_list(name, record, bang)
       record.save! if bang
       bang || record.save
+    end
+
+    # Hold `record`, started through this record's has_many `name` or `given` to it, for its own save, and answer whether it
+    # is held. A model that holds one answers it (generated).
+    def _start_in_list(name, record, given)
+      false
+    end
+
+    # Let go of what was started on this record's has_many `name`, which is read again. A model that holds any answers it
+    # (generated).
+    def _drop_started(name)
+      nil
+    end
+
+    # Whether this record's has_many `name` runs `through:` a join. A model with one answers it (generated), as it does the
+    # next.
+    def _joins_list?(name)
+      false
+    end
+
+    # Delete the rows that join `records`, whose saved ones have `ids`, to this record's list `name`; how many went. `how` is
+    # the call: `:delete`, which the list's `dependent:` decides, `:destroy`, `:delete_all` or `:destroy_all`.
+    def _leave_list(name, records, ids, how)
+      0
+    end
+
+    # Rails' `replace` on a list that runs `through:` a join: the records of `current` that `wanted` leaves out go, those it
+    # adds come after, and the rows of the others stay as they are. The list as it is then. All the rows of a record go at
+    # once, so one that was there more often than it is wanted is added again.
+    def _replace_list(name, current, wanted)
+      gone = _left_out(current, wanted)
+      rest = _without(current, gone)
+      added = _left_out(wanted, rest)
+      ids = []
+      gone.each { |record| ids << record._primary_key_value unless record.new_record? }
+      ActiveRecord::Base.transaction do
+        _leave_list(name, gone, ids, :delete) if gone.length > 0
+        added.each { |record| _save_in_list(name, record, true) }
+      end
+      given = {}
+      wanted.each { |record| given[record._primary_key_value] ||= record unless record.new_record? }
+      kept = rest.map { |record| record.new_record? ? record : given[record._primary_key_value] }
+      kept + added
+    end
+
+    # The records of `list` without one for each of `others`. By their keys, as the next: a list may have thousands.
+    def _left_out(list, others)
+      spare = {}
+      started = []
+      others.each do |record|
+        if record.new_record?
+          started << record
+        else
+          spare[record._primary_key_value] = (spare[record._primary_key_value] || 0) + 1
+        end
+      end
+      left = []
+      list.each do |record|
+        if record.new_record?
+          left << record unless started.include?(record)
+        elsif (spare[record._primary_key_value] || 0) > 0
+          spare[record._primary_key_value] -= 1
+        else
+          left << record
+        end
+      end
+      left
+    end
+
+    # The records of `list` without any of `others`.
+    def _without(list, others)
+      off = {}
+      started = []
+      others.each do |record|
+        if record.new_record?
+          started << record
+        else
+          off[record._primary_key_value] = true
+        end
+      end
+      list.reject { |record| record.new_record? ? started.include?(record) : off.key?(record._primary_key_value) }
     end
 
     # `destroy` in a transaction too, for the same reason: a dependent

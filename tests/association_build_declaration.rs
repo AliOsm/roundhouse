@@ -65,11 +65,12 @@ fn a_nested_build_and_find_through_an_ordering_scope_use_the_declared_class() {
 
 /// A scope that changes the row set: Rails builds with its `where`
 /// values (`commenter: "amy"`), which `<Target>.new(fk => parent.id)`
-/// would drop without a word. The rewrite declines it, so the call
-/// keeps its source shape instead of building a different record.
+/// would drop without a word. The rewrite declines it, and the list the
+/// record is started on (`ingest::has_many_hold`) gives it those values.
 #[test]
 fn a_nested_build_through_a_row_changing_scope_is_not_expanded() {
-    let (emitted, _errors) = emit_and_run::real_blog()
+    let (find, replace) = CREATED_UNDER_THE_ARTICLE;
+    emit_and_run::real_blog()
         .edit(
             "app/models/article.rb",
             "  has_many :comments, dependent: :destroy",
@@ -80,11 +81,14 @@ fn a_nested_build_through_a_row_changing_scope_is_not_expanded() {
             "@article.comments.build(comment_params)",
             "@article.remarks.build(comment_params)",
         )
-        .emit(roundhouse::project::BuildTarget::Ruby);
-    let controller = std::fs::read_to_string(emitted.join("app/controllers/comments_controller.rb"))
-        .expect("emitted controller");
-    assert!(controller.contains("@article.remarks.build("), "{controller}");
-    assert!(!controller.contains("Comment.from_params"), "{controller}");
+        .edit("app/controllers/comments_controller.rb", "[ :commenter, :body ]", "[ :body ]")
+        .edit(
+            "test/controllers/comments_controller_test.rb",
+            find,
+            &replace.replacen("\n    assert_equal", "\n    assert_equal \"amy\", Comment.last.commenter\n    assert_equal", 1),
+        )
+        .run_test("test/controllers/comments_controller_test.rb")
+        .assert_passes();
 }
 
 /// A parent ivar not named after its class (`@post` holding an
@@ -280,7 +284,7 @@ fn a_nested_build_and_find_through_a_redeclared_row_changing_association_are_not
         .emit(roundhouse::project::BuildTarget::Ruby);
     let controller = std::fs::read_to_string(emitted.join("app/controllers/comments_controller.rb"))
         .expect("emitted controller");
-    assert!(controller.contains("@article.comments.build("), "{controller}");
+    assert!(controller.contains("__start_comments(Comment.new({ commenter: \"amy\" }.merge("), "{controller}");
     assert!(controller.contains("@article.comments.find("), "{controller}");
     assert!(!controller.contains("Comment.from_params"), "{controller}");
 }
