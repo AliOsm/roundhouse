@@ -4188,6 +4188,11 @@ end
             && lc.origin.is_none();
         !(bodiless && model_names.contains(lc.name.0.as_str()))
     });
+    // Not kept beside the model it reopens either (`class Post < ApplicationRecord; class Summary`): registered last, it would replace that model.
+    let bodiless = |m: &crate::dialect::Model| m.body.is_empty() && m.primary_key.is_none() && m.class_attr_defaults.is_empty();
+    let written: HashSet<(crate::ident::ClassId, Option<crate::ident::ClassId>)> =
+        app.models.iter().filter(|m| !bodiless(m)).map(|m| (m.name.clone(), m.parent.clone())).collect();
+    app.models.retain(|m| !(bodiless(m) && written.contains(&(m.name.clone(), m.parent.clone()))));
     // The same reopen for a controller: `cache_controller/fetching.rb`
     // opens `class CacheController` only to hold `CacheController::
     // Fetching`. Nested classes are not body items, so that opening has no
