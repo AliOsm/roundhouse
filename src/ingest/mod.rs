@@ -99,6 +99,7 @@ mod action_controller_caching_config;
 mod json_response_config;
 mod active_job_config;
 mod caches_page;
+mod variant_templates;
 mod rescue_from_lists;
 mod autoload_setup;
 mod boot_program;
@@ -259,7 +260,10 @@ pub mod time_tag;
 mod visibility;
 
 pub use app::{ingest_app, ingest_app_from_tree, ingest_app_with_vfs};
-pub use concern_accessors::{defer as defer_accessor_surface, DeferredAccessorSurface};
+pub use concern_accessors::{
+    defer as defer_accessor_surface, defer_with as defer_accessor_surface_with,
+    AccessorSurfaceCheck, DeferredAccessorSurface, ObservedAccessorSurfaces,
+};
 pub use puma_boot::preserve_config as preserve_puma_config;
 pub use pagy::locked_before_43 as pagy_locked_before_43;
 pub use pagy::locked_major as pagy_locked_major;

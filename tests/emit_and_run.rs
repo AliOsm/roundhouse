@@ -23878,6 +23878,8 @@ mod find_or_create_variable_block;
 mod lowered_sends;
 #[path = "emit_and_run/own_try.rs"]
 mod own_try;
+#[path = "emit_and_run/keywords_moved_from_a_call.rs"]
+mod keywords_moved_from_a_call;
 #[path = "emit_and_run/attr_reader_splat_constant.rs"]
 mod attr_reader_splat_constant;
 #[path = "emit_and_run/load_time_callee_requires.rs"]
@@ -24423,6 +24425,8 @@ mod integration_options_request;
 mod render_json_as_json_options;
 #[path = "emit_and_run/request_media_type_case.rs"]
 mod request_media_type_case;
+#[path = "support/request_variant_app.rs"]
+mod request_variant_app;
 #[path = "emit_and_run/request_variant.rs"]
 mod request_variant;
 #[path = "emit_and_run/response_body_writer.rs"]
@@ -25518,6 +25522,10 @@ mod permitted_lists;
 mod permit_constants_app;
 #[path = "emit_and_run/permit_constants.rs"]
 mod permit_constants;
+#[path = "support/variant_templates_app.rs"]
+mod variant_templates_app;
+#[path = "emit_and_run/variant_templates.rs"]
+mod variant_templates;
 #[path = "support/controller_response_forms_app.rs"]
 mod controller_response_forms_app;
 #[path = "emit_and_run/controller_response_forms.rs"]
