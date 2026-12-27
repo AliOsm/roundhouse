@@ -19,11 +19,15 @@
 //! model or another subclass has by the same name, and one that writes when
 //! its record is saved (`touch:`, `counter_cache:`, `default:`), stays reported.
 //!
+//! A `has_many` or `has_one` goes there with its key named after the subclass, as Rails names it, and its `dependent:` becomes
+//! a `before_destroy` of the subclass's records alone ([`limit_dependents`]). One through another, with an extension block,
+//! that restricts, or that deletes or nullifies under a scope of its own stays reported.
+//!
 //! So does a `scope`: called on the subclass, a model's scope is limited to the subclass's rows (`lower::sti_scope`).
 //! Neither for a table with no `type`, where a row does not say which class it is.
 //! One that names a constant or a class method of the subclass's own stays reported, as the model has neither.
 
-use crate::dialect::{Association, ModelBodyItem};
+use crate::dialect::{Association, Dependent, ModelBodyItem};
 use crate::expr::{BoolOpKind, Expr, ExprNode};
 use crate::ident::{ClassId, Symbol};
 use crate::App;
@@ -31,7 +35,7 @@ use crate::ingest::prism_api::PrismLocation;
 
 use super::util::{class_name_path, constant_id_str, find_all_classes_with_scope, flatten_statements};
 
-const DECLARATIONS: &[&str] = &["validate", "validates", "validates_with", "belongs_to", "scope"];
+const DECLARATIONS: &[&str] = &["validate", "validates", "validates_with", "belongs_to", "has_many", "has_one", "scope"];
 
 /// One class's declarations: ingested, guarded, and the source offsets
 /// of the calls they came from.
@@ -43,6 +47,7 @@ pub(super) struct Harvested {
     /// Each `scope`, and its call's source offsets.
     scopes: Vec<(ModelBodyItem, (u32, u32))>,
     guard: Expr,
+    file: String,
     calls: Vec<(u32, u32)>,
     /// The (file, start) of each `validates_with` among them.
     guards: Vec<(u32, u32)>,
@@ -101,7 +106,12 @@ pub(super) fn harvest(source: &[u8], file: &str) -> Vec<Harvested> {
                 }
                 continue;
             }
-            if let [ModelBodyItem::Association { assoc, .. }] = got.as_slice() {
+            if let [ModelBodyItem::Association { assoc: Association::HasMany { scope: Some(scope), .. } | Association::HasOne { scope: Some(scope), .. }, .. }] = got.as_slice()
+                && names_any(scope, &own)
+            {
+                continue;
+            }
+            if let [ModelBodyItem::Association { assoc: assoc @ Association::BelongsTo { .. }, .. }] = got.as_slice() {
                 // `message: :required`, as Rails' builder writes it.
                 let text = format!("{}validates :{}, presence: {{ message: :required }}", " ".repeat(start), assoc.name().as_str());
                 let Some(ModelBodyItem::Validation { validation, .. }) =
@@ -119,7 +129,7 @@ pub(super) fn harvest(source: &[u8], file: &str) -> Vec<Harvested> {
             let items = items.into_iter().map(|item| guarded(item, &guard)).collect();
             let file_id = super::sources::file_id(file).0;
             let guards = guards.into_iter().filter(|g| calls.iter().any(|(s, _)| s == g)).map(|g| (file_id, g)).collect();
-            out.push(Harvested { class: id, items, presence, scopes, guard, calls, guards });
+            out.push(Harvested { class: id, items, presence, scopes, guard, file: file.to_string(), calls, guards });
         }
     }
     out
@@ -161,12 +171,78 @@ fn is_declaration(item: &ModelBodyItem) -> bool {
         ModelBodyItem::Association {
             assoc: Association::BelongsTo { polymorphic: false, touch: None, counter_cache: None, default: None, .. }, ..
         } => true,
+        ModelBodyItem::Association {
+            assoc: Association::HasMany { through: None, dependent, scope, extension, .. }, ..
+        } => extension.is_empty() && limitable(dependent, scope.is_some()),
+        ModelBodyItem::Association { assoc: Association::HasOne { through: None, dependent, scope, .. }, .. } => limitable(dependent, scope.is_some()),
         ModelBodyItem::Scope { .. } => true,
         ModelBodyItem::Unknown { expr, .. } => {
             matches!(&*expr.node, ExprNode::Send { recv: None, method, .. } if method.as_str() == "validates_with")
         }
         _ => false,
     }
+}
+
+/// The app's file has no such name at that place.
+fn generated(e: &mut Expr) {
+    if matches!(&*e.node, ExprNode::Const { .. }) {
+        e.decisions |= crate::expr::GENERATED_CONST_REF;
+    }
+    e.node.for_each_child_mut(&mut generated);
+}
+
+fn limitable(dependent: &Dependent, scoped: bool) -> bool {
+    match dependent {
+        Dependent::None | Dependent::Destroy => true,
+        Dependent::Delete | Dependent::DeleteAll | Dependent::Nullify => !scoped,
+        Dependent::DestroyAsync | Dependent::RestrictWithException | Dependent::RestrictWithError => false,
+    }
+}
+
+/// Takes each `dependent:` off its association, which the model's every record now has, and writes it as a `before_destroy`
+/// under the subclass's guard: a sibling's record of the same number keeps rows that are not its own.
+fn limit_dependents(h: &mut Harvested, model: &str) {
+    let mut items = Vec::new();
+    for mut item in std::mem::take(&mut h.items) {
+        let mut callback = None;
+        let start = item.span().start as usize;
+        if let ModelBodyItem::Association { assoc, .. } = &mut item {
+            let owner_key = assoc.owner_key();
+            let many = matches!(assoc, Association::HasMany { .. });
+            if let Association::HasMany { name, target, foreign_key, foreign_key_explicit, as_interface, dependent, .. }
+            | Association::HasOne { name, target, foreign_key, foreign_key_explicit, as_interface, dependent, .. } = assoc
+            {
+                // Or a later pass names a defaulted key after the model.
+                *foreign_key_explicit = true;
+                let of_type = as_interface.as_ref().map(|i| format!(", {i}_type: \"{model}\"")).unwrap_or_default();
+                let rows = format!("{}.where({foreign_key}: {owner_key}{of_type})", target.0);
+                let cleared = as_interface.as_ref().map(|i| format!(", {i}_type: nil")).unwrap_or_default();
+                let body = match std::mem::take(dependent) {
+                    Dependent::Destroy if many => Some(format!("{name}.to_a.each do |record|\n    record.destroy\n    throw(:abort) unless record.destroyed?\n  end")),
+                    Dependent::Destroy => Some(format!("record = {name}\n  return if record.nil?\n\n  record.destroy\n  throw(:abort) unless record.destroyed?")),
+                    Dependent::Delete | Dependent::DeleteAll => Some(format!("{rows}.delete_all")),
+                    Dependent::Nullify => Some(format!("{rows}.update_all({foreign_key}: nil{cleared})")),
+                    _ => None,
+                };
+                callback = body.map(|body| (format!("__dependent_{name}"), body));
+            }
+        }
+        items.push(item);
+        let Some((name, body)) = callback else { continue };
+        let at = " ".repeat(start);
+        for text in [format!("{at}def {name}\n  {body}\nend"), format!("{at}before_destroy :{name}")] {
+            for mut made in ingest_text(&text, &h.file, &h.class, &super::model::ClassConsts::default()).unwrap_or_default() {
+                if let ModelBodyItem::Callback { callback, .. } = &mut made {
+                    callback.condition = Some(h.guard.clone());
+                }
+                if let ModelBodyItem::Method { method, .. } = &mut made {
+                    generated(&mut method.body);
+                }
+                items.push(made);
+            }
+        }
+    }
+    h.items = items;
 }
 
 /// `item`, run only when `guard` holds (and its own `if:` too).
@@ -226,6 +302,7 @@ pub(super) fn apply(
     decline_shared_names(app, &mut placed);
     for (_, i, mut h) in placed {
         require_parents(&mut h, required_by_default);
+        limit_dependents(&mut h, app.models[i].name.0.as_str());
         // Replacing a callback in one STI subclass must leave its parent's
         // callback intact for the parent and sibling records.
         let methods: Vec<_> = h.items.iter().filter_map(|item| match item {
@@ -297,6 +374,10 @@ fn decline_shared_names(app: &App, placed: &mut [(usize, usize, Harvested)]) {
                 && !scopes.iter().any(|(at, other, taken)| at == i && *other != class && *taken == name)
         });
         let table = app.schema.tables.get(&model.table.0);
+        let keyless = |target: &ClassId, key: &Symbol| {
+            let table = app.models.iter().find(|m| m.name == *target).and_then(|m| app.schema.tables.get(&m.table.0));
+            table.is_none_or(|t| t.columns.iter().all(|c| c.name != *key))
+        };
         let taken = |assoc: &Association| {
             // Rails looks for the target inside the class that declares it first.
             let inside = |class: &ClassId, target: &ClassId| {
@@ -305,7 +386,8 @@ fn decline_shared_names(app: &App, placed: &mut [(usize, usize, Harvested)]) {
             };
             !typed
                 || module(&h.class) != module(&model.name)
-                || matches!(assoc, Association::BelongsTo { target, .. } if inside(&class, target) || inside(&model.name, target))
+                || matches!(assoc, Association::BelongsTo { target, .. } | Association::HasMany { target, .. } | Association::HasOne { target, .. } if inside(&class, target) || inside(&model.name, target))
+                || matches!(assoc, Association::HasMany { target, foreign_key, .. } | Association::HasOne { target, foreign_key, .. } if keyless(target, foreign_key))
                 || matches!(assoc, Association::BelongsTo { foreign_key, .. } if table.is_some_and(|t| t.columns.iter().all(|c| c.name != *foreign_key)))
                 || model.associations().any(|own| own.name() == assoc.name())
                 || model.methods().any(|m| m.name == *assoc.name())
