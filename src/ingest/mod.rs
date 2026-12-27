@@ -245,6 +245,7 @@ pub mod util;
 pub mod view;
 pub mod vite;
 pub mod current_page;
+pub(crate) mod helper_overrides;
 pub mod ivar_yield_helpers;
 mod computed_partials;
 mod yield_partials;

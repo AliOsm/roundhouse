@@ -167,6 +167,8 @@ mod current_page;
 mod strict_json_render_escape;
 #[path = "emit_and_run/stylesheet_helper.rs"]
 mod stylesheet_helper;
+#[path = "emit_and_run/helper_overrides.rs"]
+mod helper_overrides;
 #[path = "emit_and_run/stylesheet_source.rs"]
 mod stylesheet_source;
 #[path = "emit_and_run/time_tag.rs"]

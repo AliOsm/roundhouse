@@ -292,7 +292,7 @@ impl Exposing {
     }
 }
 
-fn included_names(expr: &Expr) -> Vec<ClassId> {
+pub(crate) fn included_names(expr: &Expr) -> Vec<ClassId> {
     match &*expr.node {
         ExprNode::Send { method, args, .. } if matches!(method.as_str(), "include" | "prepend" | "extend") => args
             .iter()

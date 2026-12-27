@@ -1968,23 +1968,9 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
                             // helper's own defs win their names.
                             // lib/extras are ingested before helpers,
                             // so targets are already registered.
-                            for inc in &lc.includes {
-                                let Some(target) = app
-                                    .library_classes
-                                    .iter()
-                                    .find(|c| c.name == *inc)
-                                else {
-                                    continue;
-                                };
-                                for m in &target.methods {
-                                    app.helper_method_index
-                                        .insert(m.name.clone(), target.name.clone());
-                                }
-                            }
-                            for m in &lc.methods {
-                                app.helper_method_index
-                                    .insert(m.name.clone(), lc.name.clone());
-                            }
+                            // A module the target includes comes ahead of
+                            // it, and one the helper prepends after its own.
+                            super::helper_overrides::index_methods(&mut app, lc);
                         }
                         app.library_classes.extend(classes);
                     }
