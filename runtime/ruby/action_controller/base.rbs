@@ -147,6 +147,8 @@ module ActionController
     def accepts_any_format=: (bool) -> bool
     def accept_header: () -> String
     def accept_header=: (String value) -> String
+    def pinned_format: () -> String
+    def pinned_format=: (String) -> String
     def explicit_format: () -> String
     def explicit_format=: (String) -> String
     def explicit_format_registered: () -> bool

@@ -762,6 +762,8 @@ module ActionController
     # set both; `negotiate_format` is the only reader.
     attr_accessor :accept_header
     attr_accessor :explicit_format
+    # The format `request.format =` named, "" when nothing did.
+    attr_accessor :pinned_format
     # Whether `Mime[explicit_format]` names a registered type: the
     # dispatcher asks, as `Mime` is not on every target this class goes to.
     attr_accessor :explicit_format_registered
@@ -861,9 +863,10 @@ module ActionController
     # (Rails renders other formats' status pages too — xml, text — which
     # no app here reaches).
     def unacceptable_requested_json?
-      return @pinned_format == "json" unless @pinned_format.empty?
       requested = @explicit_format
-      if requested.empty?
+      if !@pinned_format.empty?
+        requested = @pinned_format
+      elsif requested.empty?
         names = accepted_format_names
         requested = names[0].to_s if names.length > 0
       end
