@@ -1983,6 +1983,10 @@ mod framework_named_actions;
 mod gem_binding_app;
 #[path = "spinel_toolchain/gem_binding.rs"]
 mod gem_binding;
+#[path = "support/cookie_options_app.rs"]
+mod cookie_options_app;
+#[path = "spinel_toolchain/cookie_options.rs"]
+mod cookie_options;
 
 #[path = "support/unsafe_redirect_error_app.rs"]
 mod unsafe_redirect_error_app;

@@ -1657,9 +1657,11 @@ fn every_runtime_method_body_concretely_typed() {
     // condition's Set are of any class.
     // MEASURED 1506 with `_note_touch_saved` (+4, connection.rb): `updated_at` before and after the touch, read out of `attributes` or
     // of the pending pair.
-    // MEASURED 1568 with a key of several columns (+60, active_record/composite_key.rb; +2, relation.rb): its parts are of each
+    // MEASURED 1508 with the signed jar's check that a write changes nothing (cookies.rb), +2: `expires:` in a write's options Hash holds
+    // a Time or a Duration.
+    // MEASURED 1570 with a key of several columns (+60, active_record/composite_key.rb; +2, relation.rb): its parts are of each
     // column's class, and a key may be given as a record, a relation or a list of keys.
-    const CEILING: usize = 1568;
+    const CEILING: usize = 1570;
     assert!(
         total_gradual <= CEILING,
         "{total_gradual} Ty::Untyped sites exceeds ceiling of {CEILING}"
