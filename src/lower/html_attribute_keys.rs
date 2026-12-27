@@ -27,13 +27,22 @@ fn rewrite(e: &mut Expr, own: &std::collections::BTreeSet<Symbol>) {
     let ExprNode::Send { recv: None, method, args, block, .. } = &mut *e.node else { return };
     let Some(ahead) = attributes_after(method.as_str()) else { return };
     let ahead = if block.is_some() { ahead - 1 } else { ahead };
-    if own.contains(method) || args.len() <= ahead {
+    if own.contains(method) {
+        return;
+    }
+    if method.as_str() == "content_tag"
+        && let Some(name) = args.first_mut()
+    {
+        as_symbol(name);
+    }
+    if args.len() <= ahead {
         return;
     }
     let opts = args.last_mut().unwrap();
     // Not a literal whose names are written out: the template lowering writes those into the markup.
     let written = |entries: &[(Expr, Expr)]| entries.iter().all(|(k, _)| matches!(&*k.node, ExprNode::Lit { .. } | ExprNode::KeywordSplat { .. }));
     if matches!(&*opts.node, ExprNode::Hash { entries, kwargs } if *kwargs || written(entries)) {
+        symbol_names(opts);
         return;
     }
     let Some(Ty::Hash { key, value }) = opts.ty.clone() else { return };
@@ -44,6 +53,42 @@ fn rewrite(e: &mut Expr, own: &std::collections::BTreeSet<Symbol>) {
     };
     if string_keyed {
         *opts = symbol_keyed(opts.clone(), (*key).clone(), (*value).clone());
+    }
+}
+
+/// A name written as a String, a tag's or an attribute's, is one Rails reads the same as a Symbol.
+fn as_symbol(name: &mut Expr) {
+    if let ExprNode::Lit { value } = &mut *name.node {
+        if let Literal::Str { value: text } = value {
+            *value = Literal::Sym { value: Symbol::from(text.as_str()) };
+            name.ty = Some(Ty::Sym);
+        }
+    } else if name.ty == Some(Ty::Str) {
+        let mut sym = Expr::new(
+            name.span,
+            ExprNode::Send { recv: Some(name.clone()), method: Symbol::from("to_sym"), args: Vec::new(), block: None, parenthesized: false },
+        );
+        sym.ty = Some(Ty::Sym);
+        *name = sym;
+    }
+}
+
+fn symbol_names(opts: &mut Expr) {
+    let ExprNode::Hash { entries, .. } = &mut *opts.node else { return };
+    let text = |k: &Expr| match &*k.node {
+        ExprNode::Lit { value: Literal::Str { value } } => Some(value.to_string()),
+        ExprNode::Lit { value: Literal::Sym { value } } => Some(value.as_str().to_string()),
+        _ => None,
+    };
+    let names: Vec<_> = entries.iter().map(|(k, _)| text(k)).collect();
+    // Not one written both ways: Rails writes each.
+    if names.iter().enumerate().any(|(i, name)| name.is_some() && names[..i].contains(name)) {
+        return;
+    }
+    let before = entries.iter().any(|(k, _)| matches!(&*k.node, ExprNode::Lit { value: Literal::Str { .. } }));
+    entries.iter_mut().filter(|(k, _)| text(k).is_some()).for_each(|(k, _)| as_symbol(k));
+    if before && let Some(Ty::Hash { value, .. }) = opts.ty.clone() {
+        opts.ty = Some(Ty::Hash { key: Ty::Sym.into(), value });
     }
 }
 
@@ -99,6 +144,9 @@ mod tests {
         let written = lit(Literal::Str { value: "title".into() });
         let computed = Expr::new(Default::default(), ExprNode::Var { id: VarId(0), name: Symbol::from("name") });
         assert!(!call(vec![(written.clone(), written.clone())]));
+        let mut name = lit(Literal::Str { value: "em".into() });
+        as_symbol(&mut name);
+        assert!(matches!(&*name.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "em"));
         assert!(call(vec![(computed, written)]));
     }
 }
