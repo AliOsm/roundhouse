@@ -14761,62 +14761,42 @@ fn rewrite_render_options_assign(expr: &mut Expr) {
         return;
     };
     let ivar = ivar.clone();
-    let ExprNode::Hash { entries, .. } = &*value.node else {
-        return;
-    };
-    // Collapse ONLY a render-options hash: symbol keys drawn exactly from
-    // {partial, locals}, with a String-literal `partial:`. Gating on the
-    // full shape (not merely "contains a partial: key") avoids rewriting an
-    // unrelated config hash like `@x = {partial: "y", scope: z}` app-wide —
-    // `render @above` is the only consumer of this collapse.
-    let mut partial_name: Option<String> = None;
+    // Only a hash of nothing but render options: an unrelated `@x = {partial: "y", scope: z}` stays as written.
+    let Some(name) = crate::lower::view_to_library::render_options_name(value) else { return };
+    let ExprNode::Hash { entries, .. } = &*value.node else { return };
     let mut computed: Vec<(Symbol, Expr)> = Vec::new();
-    for (k, v) in entries.iter() {
-        let ExprNode::Lit { value: Literal::Sym { value: key } } = &*k.node else {
-            return; // non-symbol key → not a render-options hash
-        };
-        match key.as_str() {
-            "partial" => match &*v.node {
-                ExprNode::Lit { value: Literal::Str { value: s } } => {
-                    partial_name = Some(s.clone())
-                }
-                _ => return, // dynamic partial name — leave the hash intact
-            },
-            "locals" => {
-                if let ExprNode::Hash { entries: locals, .. } = &*v.node {
-                    for (lk, lv) in locals {
-                        if let ExprNode::Lit { value: Literal::Sym { value: local } } = &*lk.node
-                            && !matches!(&*lv.node, ExprNode::Ivar { .. } | ExprNode::Lit { .. })
-                        {
-                            computed.push((local.clone(), lv.clone()));
-                        }
-                    }
-                }
+    for (k, v) in entries {
+        if !matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "locals") {
+            continue;
+        }
+        let ExprNode::Hash { entries: locals, .. } = &*v.node else { continue };
+        for (lk, lv) in locals {
+            if let ExprNode::Lit { value: Literal::Sym { value: local } } = &*lk.node
+                && !matches!(&*lv.node, ExprNode::Ivar { .. } | ExprNode::Lit { .. })
+            {
+                computed.push((local.clone(), lv.clone()));
             }
-            _ => return, // any foreign key → not a render-options hash
         }
     }
-    if let Some(name) = partial_name {
-        let span = value.span;
-        *value = Expr::new(span, ExprNode::Lit { value: Literal::Str { value: name } });
-        if computed.is_empty() {
-            return;
-        }
-        // The view's dispatch arm reads each computed local back from this ivar (`dynamic_local_ivar`).
-        let mut stmts: Vec<Expr> = computed
-            .into_iter()
-            .map(|(local, value)| {
-                Expr::new(span, ExprNode::Assign {
-                    target: crate::expr::LValue::Ivar {
-                        name: crate::lower::view_to_library::dynamic_local_ivar(&ivar, &local),
-                    },
-                    value,
-                })
+    let span = value.span;
+    *value = Expr::new(span, ExprNode::Lit { value: Literal::Str { value: name } });
+    if computed.is_empty() {
+        return;
+    }
+    // The view's dispatch arm reads each computed local back from this ivar (`dynamic_local_ivar`).
+    let mut stmts: Vec<Expr> = computed
+        .into_iter()
+        .map(|(local, value)| {
+            Expr::new(span, ExprNode::Assign {
+                target: crate::expr::LValue::Ivar {
+                    name: crate::lower::view_to_library::dynamic_local_ivar(&ivar, &local),
+                },
+                value,
             })
-            .collect();
-        stmts.push(expr.clone());
-        *expr = Expr::new(expr.span, ExprNode::Seq { exprs: stmts });
-    }
+        })
+        .collect();
+    stmts.push(expr.clone());
+    *expr = Expr::new(expr.span, ExprNode::Seq { exprs: stmts });
 }
 
 /// True when a reader body is exactly `@<name>` — the untouched
