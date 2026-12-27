@@ -6523,7 +6523,7 @@ fn dry_monads_refusals_are_ledgered() {
     assert!(ledger.iter().any(|e| e.contains("Dry::Monads not lowered: `include Dry::Monads") && e.contains("Result(StandardError)`")), "{ledger:#?}");
     assert!(ledger.iter().any(|e| e.contains("`each_item` takes a block")), "{ledger:#?}");
     let class = |name: &str| app.library_classes.iter().find(|lc| lc.name.0.as_str() == name).expect(name);
-    assert!(class("MaybeService").unknown_calls.iter().any(|c| roundhouse::emit::ruby::emit_expr(c).contains("Dry::Monads[:maybe]")));
+    assert!(class("MaybeService").calls().any(|c| roundhouse::emit::ruby::emit_expr(c).contains("Dry::Monads[:maybe]")));
     let body = |name: &str| {
         roundhouse::emit::ruby::emit_expr(&class("BlockService").methods.iter().find(|m| m.name.as_str() == name).expect(name).body)
     };
@@ -6813,7 +6813,7 @@ fn dry_struct_hierarchy_is_lowered_whole_or_not_at_all() {
     let class = |name: &str| app.library_classes.iter().find(|lc| lc.name.0.as_str() == name).expect(name);
     assert_eq!(class("Shop::Base").parent.as_ref().map(|p| p.0.as_str()), Some("Dry::Struct"));
     assert!(class("Shop::Good").methods.iter().all(|m| m.name.as_str() != "id"), "sibling lowered");
-    assert!(class("Shop::Good").unknown_calls.iter().any(|c| roundhouse::emit::ruby::emit_expr(c).starts_with("attribute")));
+    assert!(class("Shop::Good").calls().any(|c| roundhouse::emit::ruby::emit_expr(c).starts_with("attribute")));
     // Empty `class Dry::Struct` + `Error` so nest emit stays Class-safe
     // while some hierarchies remain unlowered; the shell has no methods.
     let dry_struct = class("Dry::Struct");
@@ -22747,6 +22747,8 @@ mod included_block_attribute_writes;
 mod included_block_app;
 #[path = "emit_and_run/included_block_statements.rs"]
 mod included_block_statements;
+#[path = "emit_and_run/concern_call_order.rs"]
+mod concern_call_order;
 #[path = "emit_and_run/controller_surface.rs"]
 mod controller_surface;
 #[path = "emit_and_run/rack_attack.rs"]
@@ -23939,6 +23941,10 @@ mod compiled_rooted_constants;
 mod serializable_resource_scope_app;
 #[path = "emit_and_run/serializable_resource_as_json.rs"]
 mod serializable_resource_as_json;
+#[path = "support/serializable_resource_answers_app.rs"]
+mod serializable_resource_answers_app;
+#[path = "emit_and_run/serializable_resource_answers.rs"]
+mod serializable_resource_answers;
 #[path = "emit_and_run/belongs_to_target.rs"]
 mod belongs_to_target;
 #[path = "support/shop_labels_app.rs"]
