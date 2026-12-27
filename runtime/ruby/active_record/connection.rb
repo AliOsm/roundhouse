@@ -942,6 +942,16 @@ module ActiveRecord
       saved_changes?
     end
 
+    # What a polymorphic `*_type` column holds: the class's own name here, its base class's once
+    # runtime/spinel/active_record_attribute_keys.rb is loaded.
+    def self._polymorphic_type
+      name.to_s
+    end
+
+    def _polymorphic_type
+      self.class.name.to_s
+    end
+
     # Rails' `attribute_in_database`: the stored value, before any change
     # pending on this record. The changes are String-keyed; Rails takes a
     # Symbol as well.

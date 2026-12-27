@@ -5808,21 +5808,26 @@ module ActiveRecord
       return "#{qcol} IS NULL" if value.nil?
       type = "#{qcol[0, qcol.length - ActiveRecord.adapter.quote_column_name(own_column_name(col)).length]}#{ActiveRecord.adapter.quote_column_name(condition.type_column)}"
       if value.is_a?(Relation)
-        return "(#{type} = #{bind_literal(value.model._polymorphic_type)} AND #{qcol} IN (#{value.to_subquery_sql}))"
+        return "(#{type} = #{bind_literal(value.polymorphic_type)} AND #{qcol} IN (#{value.to_subquery_sql}))"
       end
       records = value.is_a?(Base) ? [value] : value.to_a
-      ids = {}
-      records.each do |record|
-        name = record.is_a?(Base) ? record._polymorphic_type : ""
-        ids[name] = [] unless ids.key?(name)
-        ids[name] << (record.is_a?(Base) ? record_key(record) : record)
-      end
-      return "1=0" if ids.empty?
+      names = records.map { |record| polymorphic_type_of(record) }
+      return "1=0" if names.empty?
       parts = []
-      ids.each do |name, keys|
+      names.uniq.each do |name|
+        keys = records.select { |record| polymorphic_type_of(record) == name }
         parts << "(#{name == "" ? "#{type} IS NULL" : "#{type} = #{bind_literal(name)}"} AND #{list_predicate(col, qcol, keys)})"
       end
       "(#{parts.join(" OR ")})"
+    end
+
+    def polymorphic_type
+      @model._polymorphic_type
+    end
+
+    # "" for nil or a bare key, whose type is NULL.
+    def polymorphic_type_of(record)
+      record.is_a?(Base) ? record._polymorphic_type : ""
     end
 
     def list_predicate(col, qcol, val)

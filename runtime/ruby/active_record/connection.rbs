@@ -147,6 +147,8 @@ module ActiveRecord
     def attribute_present?: (Symbol | String name) -> bool
     def write_attribute: (Symbol name, untyped value) -> untyped
     def slice: (*(Symbol | String | Array[Symbol | String]) names) -> Hash[String, untyped]
+    def self._polymorphic_type: () -> String
+    def _polymorphic_type: () -> String
     def saved_changes?: () -> bool
     def _wrote_on_update?: () -> bool
     def _attributes_snapshot: () -> Hash[String, untyped]

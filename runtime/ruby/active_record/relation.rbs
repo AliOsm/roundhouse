@@ -635,6 +635,8 @@ module ActiveRecord
     def own_column_name: (String col) -> String
     def enum_column?: (String col) -> bool
     def polymorphic_predicate: (String col, String qcol, PolymorphicCondition condition) -> String
+    def polymorphic_type: () -> String
+    def polymorphic_type_of: (untyped record) -> String
     def list_predicate: (String col, String qcol, Array[untyped] val) -> String
     def enum_list_predicate: (String col, String qcol, Array[Integer | Float | bool | Symbol | String | Base | Range[untyped] | nil] val) -> String
     def named_bind_start?: (String ch) -> bool
