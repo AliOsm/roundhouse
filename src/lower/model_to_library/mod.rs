@@ -1435,38 +1435,8 @@ fn model_class(model: &Model, mut methods: Vec<MethodDef>, table: Option<&Table>
             constants
         },
         unknown_calls,
-        class_ivar_initializers: collect_class_attr_initializers(model),
         ..LibraryClass::new(model.name.clone())
     }
-}
-
-/// `mattr_*` / `cattr_*` seeds → `@@attr = <expr>` on the model class
-/// object (Rails class-variable storage, shared with subclasses).
-/// Nil / absent-default seeds are conditional so subclass redeclarations
-/// do not wipe an inherited value (same guard as `mattr_nil_seed`).
-fn collect_class_attr_initializers(model: &Model) -> Vec<Expr> {
-    use crate::ingest::library_class::{mattr_nil_seed, mattr_seed};
-
-    let mut out: Vec<Expr> = model
-        .class_attr_defaults
-        .iter()
-        .map(|(name, value)| {
-            if matches!(&*value.node, ExprNode::Lit { value: Literal::Nil }) {
-                mattr_nil_seed(name)
-            } else {
-                mattr_seed(name, value.clone())
-            }
-        })
-        .collect();
-    // The class body's own writes to its class instance variables (`@registry ||= []`, `@registry << …`), in order.
-    for item in &model.body {
-        if let crate::dialect::ModelBodyItem::Unknown { expr, .. } = item
-            && writes_class_ivar(expr)
-        {
-            out.push(expr.clone());
-        }
-    }
-    out
 }
 
 /// `private :comments` on a method the lowering synthesizes or inherits from

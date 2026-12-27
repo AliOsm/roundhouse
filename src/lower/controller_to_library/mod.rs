@@ -718,7 +718,7 @@ pub(crate) fn lower_controllers_with_arel_views_assocs_routes_and_relation_slots
             methods,
             constants: collect_class_constants(controller),
             unknown_calls: collect_delegate_calls(controller),
-            class_ivar_initializers: collect_class_ivar_initializers(controller),
+            ran: class_variables(controller),
             ..LibraryClass::new(controller.name.clone())
         };
         let forwarders = crate::ingest::delegate::expand_delegates_in_class(&mut lc);
@@ -797,7 +797,7 @@ pub fn lower_controller_to_library_class(controller: &Controller) -> LibraryClas
         methods,
         constants: collect_class_constants(controller),
         unknown_calls: collect_delegate_calls(controller),
-        class_ivar_initializers: collect_class_ivar_initializers(controller),
+        ran: class_variables(controller),
         ..LibraryClass::new(controller.name.clone())
     };
     let forwarders = crate::ingest::delegate::expand_delegates_in_class(&mut lc);
@@ -805,11 +805,14 @@ pub fn lower_controller_to_library_class(controller: &Controller) -> LibraryClas
     lc
 }
 
-fn collect_class_ivar_initializers(controller: &Controller) -> Vec<Expr> {
-    controller.body.iter().filter_map(|item| match item {
-        ControllerBodyItem::ClassIvarInit { expr, .. } => Some(expr.clone()),
-        _ => None,
-    }).collect()
+fn class_variables(controller: &Controller) -> crate::class_body::ClassBody {
+    let mut ran = crate::class_body::ClassBody::default();
+    for item in &controller.body {
+        if let ControllerBodyItem::ClassIvarInit { expr, .. } = item {
+            ran.take(expr.clone());
+        }
+    }
+    ran
 }
 
 /// Collect class-level constant definitions (`NAME = <expr>`) from a

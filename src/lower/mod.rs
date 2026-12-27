@@ -1651,7 +1651,7 @@ pub(crate) fn for_each_sided_hook_body(
         }
     }
     for lc in &mut app.library_classes {
-        let crate::dialect::LibraryClass { name, methods, constants, unknown_calls, class_ivar_initializers, .. } = lc;
+        let crate::dialect::LibraryClass { name, methods, constants, unknown_calls, ran, .. } = lc;
         let f = &mut |e: &mut crate::expr::Expr| f(Some(&*name), None, e);
         for method in methods.iter_mut() {
             visit_param_defaults(&mut method.params, f);
@@ -1663,7 +1663,7 @@ pub(crate) fn for_each_sided_hook_body(
         for call in unknown_calls.iter_mut() {
             f(call);
         }
-        for initializer in class_ivar_initializers.iter_mut() {
+        for initializer in ran.variables_mut() {
             f(initializer);
         }
     }
@@ -1675,7 +1675,7 @@ pub(crate) fn for_each_sided_hook_body(
     // compiled to `undefined method 'presence' for an instance of
     // String`: a body that ships has to be walked.
     if let Some(lc) = &mut app.rails_application {
-        let crate::dialect::LibraryClass { name, methods, constants, unknown_calls, class_ivar_initializers, .. } = lc;
+        let crate::dialect::LibraryClass { name, methods, constants, unknown_calls, ran, .. } = lc;
         let f = &mut |e: &mut crate::expr::Expr| f(Some(&*name), None, e);
         for method in methods.iter_mut() {
             visit_param_defaults(&mut method.params, f);
@@ -1687,7 +1687,7 @@ pub(crate) fn for_each_sided_hook_body(
         for call in unknown_calls.iter_mut() {
             f(call);
         }
-        for initializer in class_ivar_initializers.iter_mut() {
+        for initializer in ran.variables_mut() {
             f(initializer);
         }
     }
@@ -1842,7 +1842,7 @@ pub(crate) fn for_each_sided_hook_body_ref(
         for call in &lc.unknown_calls {
             f(call);
         }
-        for initializer in &lc.class_ivar_initializers {
+        for initializer in lc.ran.variables() {
             f(initializer);
         }
     }
@@ -1859,7 +1859,7 @@ pub(crate) fn for_each_sided_hook_body_ref(
         for call in &lc.unknown_calls {
             f(call);
         }
-        for initializer in &lc.class_ivar_initializers {
+        for initializer in lc.ran.variables() {
             f(initializer);
         }
     }
@@ -1907,6 +1907,11 @@ macro_rules! forwarding_roots {
     }
 }
 
+macro_rules! class_variables {
+    ($class:ident) => { $class.ran.variables() };
+    ($class:ident, mut) => { $class.ran.variables_mut() };
+}
+
 // Every emit-bound body of one test module: its setup, tests, constants,
 // helpers (and their defaults), and its own classes' methods (and
 // defaults), constants, class-body calls and class-level ivars.
@@ -1926,7 +1931,7 @@ macro_rules! test_module_roots {
             }
             for (_, value) in & $($mutable)? class.constants { $f(value); }
             for call in & $($mutable)? class.unknown_calls { $f(call); }
-            for initializer in & $($mutable)? class.class_ivar_initializers { $f(initializer); }
+            for initializer in class_variables!(class $(, $mutable)?) { $f(initializer); }
         }
     }
 }

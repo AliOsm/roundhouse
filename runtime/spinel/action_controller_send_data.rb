@@ -14,10 +14,11 @@ module ActionController
   end
 
   class Base
-    def send_data(data, type: nil, disposition: "attachment", filename: nil, status: nil, content_type: nil)
+    def send_data(data, type: :"", disposition: "attachment", filename: nil, status: nil, content_type: nil)
       sent = sent_media_type(type, filename)
       sent = sent_media_type(content_type, nil) unless content_type.nil?
       @_body = data
+      @_headers.delete("Content-Type")
       @_content_type = sent
       @_status = resolve_status(status) unless status.nil?
       @_performed = true
@@ -29,17 +30,19 @@ module ActionController
       nil
     end
 
-    def send_file(path, type: nil, disposition: "attachment", filename: nil, status: nil, content_type: nil)
+    def send_file(path, type: :"", disposition: "attachment", filename: nil, status: nil, content_type: nil)
       p = path.to_s
       raise ActionController::MissingFile, "Cannot read file " + p unless File.file?(p) && File.readable?(p)
       name = filename.nil? ? File.basename(p) : filename.to_s
       send_data(File.binread(p), type: type, disposition: disposition, filename: name, status: status.nil? ? 200 : status, content_type: content_type)
     end
 
-    # The type of `type:`, or without one of the name's extension.
+    # The type of `type:`, or without one of the name's extension. Not nil for a call that gives none: Rails refuses
+    # a written `type: nil`, so that call is `:""` here.
     def sent_media_type(type, filename)
       return type if type.is_a?(String)
-      if type.nil?
+      raise ArgumentError, ":type option required" if type.nil?
+      if type == :""
         return "application/octet-stream" if filename.nil?
         guessed = Mime::Type.lookup_by_extension(File.extname(filename.to_s).downcase.delete("."))
         return guessed.nil? ? "application/octet-stream" : guessed.to_s

@@ -876,6 +876,7 @@ fn rewrite(expr: &mut Expr, lists: &HelperLists) {
         drop_merge_block(expr);
     }
     rewrite_element_block(expr, lists);
+    stringify_merge_before_permit(expr);
     expr.node.for_each_child_mut(&mut |c| rewrite(c, lists));
     stringify_safe_nav_param_reads(expr);
     // A top-level `params.permit(:a, :b)` CONSUMED IN PLACE, as a call's
@@ -1505,7 +1506,30 @@ fn stringify_hash_keys(e: &mut Expr) {
     }
 }
 
-/// The first `n` arguments' Symbol literals as the Strings they name.
+/// `params.merge(admin: "0").permit(:admin)`: a `permit` looks its names up as Strings, so the merged key is written as one.
+/// As a Symbol it stood beside the request's own "admin", which the `permit` then let through.
+fn stringify_merge_before_permit(expr: &mut Expr) {
+    fn stringify_deep(e: &mut Expr) {
+        stringify_hash_keys(e);
+        match &mut *e.node {
+            ExprNode::Hash { entries, .. } => entries.iter_mut().for_each(|(_, value)| stringify_deep(value)),
+            ExprNode::Array { elements, .. } => elements.iter_mut().for_each(stringify_deep),
+            _ => {}
+        }
+    }
+    let ExprNode::Send { recv: Some(r), method, block: None, .. } = &mut *expr.node else { return };
+    if method.as_str() != "permit" || !is_request_part(r) {
+        return;
+    }
+    let mut link = r;
+    while let ExprNode::Send { recv: Some(r), method, args, .. } = &mut *link.node {
+        if method.as_str() == "merge" {
+            args.iter_mut().for_each(stringify_deep);
+        }
+        link = r;
+    }
+}
+
 /// `params.slice(:a)` and its kind name the String keys a request's Hash holds: a Symbol found none of them, so `slice`
 /// answered nothing and `except(:secret)` left it in.
 fn stringify_request_key_args(expr: &mut Expr) {
@@ -1572,6 +1596,7 @@ fn is_request_part(e: &Expr) -> bool {
             && is_request_part(r))
 }
 
+/// The first `n` arguments' Symbol literals as the Strings they name.
 fn stringify_sym_args(args: &mut [Expr], n: usize) {
     for key in args.iter_mut().take(n) {
         if let Some(name) = sym_name(key) {

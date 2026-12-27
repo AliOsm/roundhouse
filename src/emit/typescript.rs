@@ -2998,7 +2998,7 @@ fn class_body_static_ivars<'a>(
         }
     }
     let mut out: Vec<(String, Ty, Option<&'a Expr>)> = Vec::new();
-    for init in &class.class_ivar_initializers {
+    for init in class.ran.variables() {
         let ExprNode::Assign { target: LValue::Ivar { name }, value } = &*init.node else {
             continue;
         };
