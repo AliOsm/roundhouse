@@ -21,6 +21,9 @@ mod emit_and_run;
 #[path = "support/active_storage_tables_app.rs"]
 #[allow(dead_code)]
 mod active_storage_tables_app;
+#[path = "support/core_calls_app.rs"]
+#[allow(dead_code)]
+mod core_calls_app;
 #[path = "support/safe_navigation_app.rs"]
 #[allow(dead_code)]
 mod safe_navigation_app;
@@ -391,4 +394,20 @@ fn real_blog_own_to_param_runs() {
         .expect("run dotnet test");
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(output.status.success() && parse_passed_count(&stdout) == Some(5), "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+}
+
+/// #604: a core Array, Hash, String or Integer call answers as Ruby's does (`core_calls_app`).
+#[test]
+#[ignore]
+fn real_blog_core_calls_run() {
+    let rows = core_calls_app::rows(roundhouse::project::BuildTarget::CSharp);
+    let (emitted, errors) = core_calls_app::app(&rows).emit(roundhouse::project::BuildTarget::CSharp);
+    assert!(errors.is_empty(), "{errors:?}");
+    let output = Command::new("dotnet")
+        .args(["test", "tests", "--nologo", "--filter", "ArticleTest"])
+        .current_dir(&*emitted)
+        .output()
+        .expect("run dotnet test");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success() && parse_passed_count(&stdout) == Some(rows.len()), "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
 }

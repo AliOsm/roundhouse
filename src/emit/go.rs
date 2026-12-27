@@ -16,6 +16,7 @@ use crate::App;
 
 mod controller_test;
 mod entry;
+mod core_calls;
 mod expr;
 mod fixture;
 mod imports;
@@ -1199,6 +1200,7 @@ fn scan_stdlib_imports(content: &str) -> Vec<&'static str> {
         (&["fmt."], "fmt"),
         (&["html.EscapeString("], "html"),
         (&["json."], "encoding/json"),
+        (&["math.Abs(", "math.Pow("], "math"),
         (&["regexp."], "regexp"),
         (&["slices."], "slices"),
         (&["sort."], "sort"),

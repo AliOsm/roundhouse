@@ -25,6 +25,9 @@ mod i18n_locales_app;
 #[path = "support/active_storage_tables_app.rs"]
 #[allow(dead_code)]
 mod active_storage_tables_app;
+#[path = "support/core_calls_app.rs"]
+#[allow(dead_code)]
+mod core_calls_app;
 #[path = "support/safe_navigation_app.rs"]
 #[allow(dead_code)]
 mod safe_navigation_app;
@@ -389,4 +392,24 @@ fn real_blog_active_storage_tables_run() {
     let text = format!("{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
     assert!(output.status.success(), "{text}");
     assert!(text.contains("2 tests, 0 failures") || text.contains("2 passed"), "{text}");
+}
+
+/// #604: a core Array, Hash, String or Integer call answers as Ruby's does (`core_calls_app`).
+#[test]
+#[ignore]
+fn real_blog_core_calls_run() {
+    let rows = core_calls_app::rows(roundhouse::project::BuildTarget::Elixir);
+    let _mix = mix_guard();
+    let (emitted, errors) = core_calls_app::app(&rows).emit(roundhouse::project::BuildTarget::Elixir);
+    assert!(errors.is_empty(), "{errors:?}");
+    mix_deps_get(&emitted);
+    let output = Command::new("mix")
+        .args(["test", "test/article_test.exs"])
+        .env("MIX_ENV", "test")
+        .current_dir(&*emitted)
+        .output()
+        .expect("run mix test");
+    let text = format!("{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+    assert!(output.status.success(), "{text}");
+    assert!(text.contains(&format!("{} tests, 0 failures", rows.len())) || text.contains(&format!("{} passed", rows.len())), "{text}");
 }

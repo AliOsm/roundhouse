@@ -111,6 +111,7 @@ fn server_source_for_active_profile() -> &'static str {
 }
 
 mod char_set;
+mod core_calls;
 mod expr;
 pub(crate) use expr::{array_method_handled, numeric_method_handled, string_method_handled};
 pub mod js_ast;

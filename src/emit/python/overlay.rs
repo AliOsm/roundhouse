@@ -330,6 +330,9 @@ fn body_imports(body: &str) -> String {
     if body.contains("re.sub") || body.contains("re.compile") {
         out.push_str("import re\n");
     }
+    if body.contains("functools.cmp_to_key") {
+        out.push_str("import functools\n");
+    }
     out.push_str(super::shared::ruby_to_s_import(body));
     out
 }

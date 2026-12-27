@@ -92,7 +92,7 @@ fn has_local_mutation(body: &Expr) -> bool {
             // (HWIA `set` / `delete`). Treat all as mutation.
             ExprNode::Send { recv: Some(recv), method, .. }
                 if matches!(&*recv.node, ExprNode::SelfRef | ExprNode::Ivar { .. })
-                    && (method.as_str() == "[]=" || method.as_str().ends_with('='))
+                    && (method.as_str() == "[]=" || method.as_str() == crate::emit::shared::core_calls::APPEND_VALUE || method.as_str().ends_with('='))
                     && !is_comparison_method(method.as_str()) =>
             {
                 true

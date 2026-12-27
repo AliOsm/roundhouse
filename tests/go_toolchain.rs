@@ -26,6 +26,9 @@ mod app_helpers_app;
 #[path = "support/active_storage_tables_app.rs"]
 #[allow(dead_code)]
 mod active_storage_tables_app;
+#[path = "support/core_calls_app.rs"]
+#[allow(dead_code)]
+mod core_calls_app;
 #[path = "support/safe_navigation_app.rs"]
 #[allow(dead_code)]
 mod safe_navigation_app;
@@ -1600,4 +1603,22 @@ fn real_blog_own_to_param_runs() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     let passed = stdout.matches("--- PASS: ").count();
     assert!(output.status.success() && passed == 5, "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+}
+
+/// #604: a core Array, Hash, String or Integer call answers as Ruby's does (`core_calls_app`).
+#[test]
+#[ignore]
+fn real_blog_core_calls_run() {
+    let rows = core_calls_app::rows(roundhouse::project::BuildTarget::Go);
+    let (emitted, errors) = core_calls_app::app(&rows).emit(roundhouse::project::BuildTarget::Go);
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_go_passes("core calls", &emitted);
+    let output = Command::new("go")
+        .args(["test", "-count=1", "-v", "-run", "TestCoreCalls", "./app/v2/"])
+        .current_dir(&*emitted)
+        .output()
+        .expect("run go test");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let passed = stdout.matches("--- PASS: ").count();
+    assert!(output.status.success() && passed == rows.len(), "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
 }

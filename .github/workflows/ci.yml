@@ -2785,6 +2785,17 @@ jobs:
             --inventory "$RUNNER_TEMP/unit-tests/inventory.json" \
             --report "$RUNNER_TEMP/compare-select/rust_toolchain-real_blog_own_to_param_runs.json" \
             --select rust_toolchain::real_blog_own_to_param_runs
+      - name: cargo test --test rust_toolchain real_blog_core_calls_run
+        if: ${{ !cancelled() && matrix.target == 'rust' }}
+        env:
+          # One target for every emitted project these steps build, so the dependency graph compiles once.
+          CARGO_BUILD_TARGET_DIR: ${{ runner.temp }}/emitted-rust-target
+        run: |
+          python3 scripts/ci-unit-tests.py select \
+            --archive "$RUNNER_TEMP/unit-tests/unit-tests.tar.zst" \
+            --inventory "$RUNNER_TEMP/unit-tests/inventory.json" \
+            --report "$RUNNER_TEMP/compare-select/rust_toolchain-real_blog_core_calls_run.json" \
+            --select rust_toolchain::real_blog_core_calls_run
       - name: cargo test --test rust_toolchain real_blog_session_locals_run
         if: ${{ !cancelled() && matrix.target == 'rust' }}
         env:
@@ -3054,6 +3065,14 @@ jobs:
             --inventory "$RUNNER_TEMP/unit-tests/inventory.json" \
             --report "$RUNNER_TEMP/compare-select/kotlin_toolchain-real_blog_own_to_param_runs.json" \
             --select kotlin_toolchain::real_blog_own_to_param_runs
+      - name: cargo test --test kotlin_toolchain real_blog_core_calls_run
+        if: ${{ !cancelled() && matrix.target == 'kotlin' }}
+        run: |
+          python3 scripts/ci-unit-tests.py select \
+            --archive "$RUNNER_TEMP/unit-tests/unit-tests.tar.zst" \
+            --inventory "$RUNNER_TEMP/unit-tests/inventory.json" \
+            --report "$RUNNER_TEMP/compare-select/kotlin_toolchain-real_blog_core_calls_run.json" \
+            --select kotlin_toolchain::real_blog_core_calls_run
       - name: cargo test --test kotlin_toolchain controller_ivars_named_like_base_state_compile
         if: ${{ !cancelled() && matrix.target == 'kotlin' }}
         run: |
@@ -3327,6 +3346,14 @@ jobs:
             --inventory "$RUNNER_TEMP/unit-tests/inventory.json" \
             --report "$RUNNER_TEMP/compare-select/go_toolchain-real_blog_own_to_param_runs.json" \
             --select go_toolchain::real_blog_own_to_param_runs
+      - name: cargo test --test go_toolchain real_blog_core_calls_run
+        if: ${{ !cancelled() && matrix.target == 'go' }}
+        run: |
+          python3 scripts/ci-unit-tests.py select \
+            --archive "$RUNNER_TEMP/unit-tests/unit-tests.tar.zst" \
+            --inventory "$RUNNER_TEMP/unit-tests/inventory.json" \
+            --report "$RUNNER_TEMP/compare-select/go_toolchain-real_blog_core_calls_run.json" \
+            --select go_toolchain::real_blog_core_calls_run
       - name: cargo test --test go_toolchain real_blog_flash_each_yields
         if: ${{ !cancelled() && matrix.target == 'go' }}
         run: |

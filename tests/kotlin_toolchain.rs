@@ -24,6 +24,9 @@ mod emit_and_run;
 #[path = "support/active_storage_tables_app.rs"]
 #[allow(dead_code)]
 mod active_storage_tables_app;
+#[path = "support/core_calls_app.rs"]
+#[allow(dead_code)]
+mod core_calls_app;
 #[path = "support/safe_navigation_app.rs"]
 #[allow(dead_code)]
 mod safe_navigation_app;
@@ -513,4 +516,21 @@ fn real_blog_own_to_param_runs() {
         .map(|report| parse_testsuite_count(&report))
         .sum();
     assert_eq!(ran, 5);
+}
+
+/// #604: a core Array, Hash, String or Integer call answers as Ruby's does (`core_calls_app`).
+#[test]
+#[ignore]
+fn real_blog_core_calls_run() {
+    let rows = core_calls_app::rows(roundhouse::project::BuildTarget::Kotlin);
+    let (emitted, errors) = core_calls_app::app(&rows).emit(roundhouse::project::BuildTarget::Kotlin);
+    assert!(errors.is_empty(), "{errors:?}");
+    let output = Command::new("gradle")
+        .args(["--no-daemon", "--console=plain", "test", "--tests", "*ArticleTest"])
+        .current_dir(&*emitted)
+        .output()
+        .expect("run gradle test");
+    assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+    let report = std::fs::read_to_string(emitted.join("build/test-results/test/TEST-roundhouse.ArticleTest.xml")).expect("test report");
+    assert_eq!(parse_testsuite_count(&report), rows.len(), "{report}");
 }

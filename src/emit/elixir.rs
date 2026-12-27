@@ -23,6 +23,7 @@ use super::EmittedFile;
 use crate::App;
 
 mod entry;
+mod core_calls;
 mod expr;
 mod library;
 mod mix;

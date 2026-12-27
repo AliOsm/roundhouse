@@ -24,6 +24,9 @@ mod app_helpers_app;
 #[path = "support/active_storage_tables_app.rs"]
 #[allow(dead_code)]
 mod active_storage_tables_app;
+#[path = "support/core_calls_app.rs"]
+#[allow(dead_code)]
+mod core_calls_app;
 #[path = "support/safe_navigation_app.rs"]
 #[allow(dead_code)]
 mod safe_navigation_app;
@@ -1071,4 +1074,20 @@ fn real_blog_own_to_param_runs() {
         .expect("run python3");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success() && stderr.contains("Ran 5 tests"), "{}\n{stderr}", String::from_utf8_lossy(&output.stdout));
+}
+
+/// #604: a core Array, Hash, String or Integer call answers as Ruby's does (`core_calls_app`).
+#[test]
+#[ignore]
+fn real_blog_core_calls_run() {
+    let rows = core_calls_app::rows(roundhouse::project::BuildTarget::Python);
+    let (emitted, errors) = core_calls_app::app(&rows).emit(roundhouse::project::BuildTarget::Python);
+    assert!(errors.is_empty(), "{errors:?}");
+    let output = Command::new("python3")
+        .args(["-m", "unittest", "tests.test_article"])
+        .current_dir(&*emitted)
+        .output()
+        .expect("run python3");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success() && stderr.contains(&format!("Ran {} tests", rows.len())), "{}\n{stderr}", String::from_utf8_lossy(&output.stdout));
 }

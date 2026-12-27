@@ -25,6 +25,7 @@ use super::EmittedFile;
 use crate::App;
 use crate::dialect::MethodDef;
 
+mod core_calls;
 mod expr;
 mod library;
 mod method;

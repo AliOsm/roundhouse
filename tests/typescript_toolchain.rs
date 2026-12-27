@@ -43,6 +43,9 @@ mod class_side_ivars_app;
 #[path = "support/active_storage_tables_app.rs"]
 #[allow(dead_code)]
 mod active_storage_tables_app;
+#[path = "support/core_calls_app.rs"]
+#[allow(dead_code)]
+mod core_calls_app;
 #[path = "support/safe_navigation_app.rs"]
 #[allow(dead_code)]
 mod safe_navigation_app;
@@ -1317,6 +1320,17 @@ fn real_blog_own_to_param_runs() {
     assert!(errors.is_empty(), "{errors:?}");
     assert_tsc_passes("real-blog with its own to_param", &emitted);
     assert_node_test_passes("real-blog with its own to_param", &emitted);
+}
+
+/// #604: a core Array, Hash, String or Integer call answers as Ruby's does (`core_calls_app`).
+#[test]
+#[ignore]
+fn real_blog_core_calls_run() {
+    let rows = core_calls_app::rows(roundhouse::project::BuildTarget::Typescript);
+    let (emitted, errors) = core_calls_app::app(&rows).emit(roundhouse::project::BuildTarget::Typescript);
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_tsc_passes("real-blog with core calls", &emitted);
+    assert_node_test_passes("real-blog with core calls", &emitted);
 }
 
 /// #1266: a class-side ivar and a class method of one name stay two members, as CRuby keeps them (`class_side_ivars_app`).

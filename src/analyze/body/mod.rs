@@ -6211,7 +6211,7 @@ fn read_in_repeated(e: &Expr, name: &Symbol) -> bool {
         let here = match &*e.node {
             ExprNode::Assign { target: LValue::Index { recv, .. }, .. } | ExprNode::OpAssign { target: LValue::Index { recv, .. }, .. } => is_name(recv, name),
             ExprNode::Send { recv: Some(r), method, .. } => {
-                is_name(r, name) && matches!(method.as_str(), "<<" | "push" | "append" | "unshift" | "prepend" | "concat" | "[]=" | "store" | "merge!" | "update" | "insert")
+                is_name(r, name) && matches!(method.as_str(), "<<" | crate::emit::shared::core_calls::APPEND_VALUE | "push" | "append" | "unshift" | "prepend" | "concat" | "[]=" | "store" | "merge!" | "update" | "insert")
             }
             _ => false,
         };
@@ -6223,7 +6223,7 @@ fn read_in_repeated(e: &Expr, name: &Symbol) -> bool {
     fn reads(e: &Expr, name: &Symbol) -> bool {
         if let ExprNode::Send { recv: Some(r), method, args, block, .. } = &*e.node
             && is_name(r, name)
-            && matches!(method.as_str(), "<<" | "push" | "append" | "unshift" | "prepend" | "concat" | "[]=" | "store" | "merge!" | "update" | "insert")
+            && matches!(method.as_str(), "<<" | crate::emit::shared::core_calls::APPEND_VALUE | "push" | "append" | "unshift" | "prepend" | "concat" | "[]=" | "store" | "merge!" | "update" | "insert")
         {
             return args.iter().any(|a| reads(a, name)) || block.as_ref().is_some_and(|b| reads(b, name));
         }
@@ -6570,7 +6570,7 @@ fn splats(class: &str) -> bool {
 /// local of the same name at worst adds imprecision, never a wrong write.
 fn collect_array_pushes(expr: &Expr, out: &mut Vec<(bool, Symbol, Ty)>) {
     if let ExprNode::Send { recv: Some(recv), method, args, .. } = &*expr.node {
-        if matches!(method.as_str(), "<<" | "push" | "append" | "unshift" | "prepend") {
+        if matches!(method.as_str(), "<<" | crate::emit::shared::core_calls::APPEND_VALUE | "push" | "append" | "unshift" | "prepend") {
             let slot = match &*recv.node {
                 ExprNode::Ivar { name } => Some((true, name.clone())),
                 ExprNode::Var { name, .. } => Some((false, name.clone())),

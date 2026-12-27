@@ -18,6 +18,7 @@
 use super::EmittedFile;
 use crate::App;
 
+mod core_calls;
 mod expr;
 mod library;
 mod naming;

@@ -3340,7 +3340,7 @@ fn emit_send(
 
     // Zero-arg receiver sends: builtin coercions, then property vs method.
     if let (Some(r), true) = (recv, args.is_empty() && block.is_none()) {
-        let rs = emit_expr(r);
+        let rs = if method == "!" { emit_expr(r) } else { crate::emit::shared::core_calls::infix_receiver(r, emit_expr(r)) };
         // A transpiled class that declares the name itself wins over the
         // builtin coercion below. `flash.length` / `flash.empty?` are
         // real methods on the transpiled `ActionDispatch::Flash` — the

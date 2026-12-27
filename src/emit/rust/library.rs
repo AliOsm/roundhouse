@@ -742,7 +742,7 @@ fn walk_collect_ivars(
         // be misread as a Hash assignment and widen the ivar type
         // away from the concrete struct.
         ExprNode::Send { recv: Some(recv), method, args, .. }
-            if method.as_str() == "<<" && args.len() == 1 =>
+            if matches!(method.as_str(), "<<" | crate::emit::shared::core_calls::APPEND_VALUE) && !args.is_empty() =>
         {
             if let ExprNode::Ivar { name } = &*recv.node {
                 let elem = args[0].ty.clone().unwrap_or(Ty::Untyped);
