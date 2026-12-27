@@ -25428,6 +25428,10 @@ mod response_values;
 mod insert_all_partial_index_app;
 #[path = "emit_and_run/insert_all_partial_index.rs"]
 mod insert_all_partial_index;
+#[path = "support/unverified_request_app.rs"]
+mod unverified_request_app;
+#[path = "emit_and_run/unverified_request.rs"]
+mod unverified_request;
 #[path = "support/concurrent_mutable_struct_app.rs"]
 mod concurrent_mutable_struct_app;
 #[path = "emit_and_run/concurrent_mutable_struct.rs"]
@@ -25450,6 +25454,10 @@ mod flash_types_app;
 #[path = "emit_and_run/flash_types.rs"]
 mod flash_types;
 
+#[path = "support/super_that_renders_app.rs"]
+mod super_that_renders_app;
+#[path = "emit_and_run/super_that_renders.rs"]
+mod super_that_renders;
 #[path = "support/permitted_lists_app.rs"]
 mod permitted_lists_app;
 #[path = "emit_and_run/permitted_lists.rs"]
