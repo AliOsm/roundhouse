@@ -171,7 +171,8 @@ impl Index {
                 class.open |= !only_singleton_definitions(&stmt);
                 return;
             }
-            if call.receiver().is_some() {
+            // `self.alias_method :title, :body` is the bare call.
+            if call.receiver().is_some_and(|r| r.as_self_node().is_none()) {
                 return;
             }
             let method = String::from_utf8_lossy(call.name().as_slice()).to_string();
@@ -837,6 +838,8 @@ mod tests {
         assert!(errors(&parent, &["Note", "Memo"]).is_empty());
         let below = format!("{src}\nclass Memo < Note\nend\n\nclass Card < Memo\n  def title\n    1\n  end\nend\n");
         assert!(errors(&below, &["Note", "Memo", "Card"]).is_empty());
+        let aliased = format!("{src}\nclass Memo < Note\n  def body\n    1\n  end\n  self.alias_method :title, :body\nend\n");
+        assert!(errors(&aliased, &["Note", "Memo"]).is_empty());
         let none = format!("{src}\nclass Memo < Note\n  def body\n    1\n  end\nend\n");
         assert_eq!(errors(&none, &["Note", "Memo"]), ["`Note#title` is called, but the emitted Ruby defines no such method"]);
     }
