@@ -2909,7 +2909,7 @@ fn splice_data_block(
         );
         return;
     };
-    let sidecar = super::rbs::emit_library_class_rbs(block, &rb_path);
+    let sidecar = super::rbs::emit_library_class_rbs(&super::rbs::with_untyped_slots(block, app), &rb_path);
     let sidecar_lines: Vec<&str> = sidecar.content.lines().collect();
     let sidecar_body = unwrapped(&sidecar_lines, depth);
     assert!(
@@ -11991,6 +11991,7 @@ fn route_param_lowering(lcs: &mut [LibraryClass], app: &App, tests: bool) {
             rewrite_route_params(&mut m.body, &mut sig);
         }
     }
+    super::route_args::note_classes(lcs);
 }
 
 /// Locals a body binds to ONE resolvable record, by name — the map
@@ -15123,8 +15124,8 @@ pub(super) fn emit_module_file_pair(
 /// Emit only the `.rbs` sidecar for a `LibraryClass`. Used when the
 /// `.rb` emit has bespoke post-processing the pair helpers can't
 /// model (e.g. test files with autorun shim + preamble).
-pub(super) fn emit_rbs_sidecar(lc: &LibraryClass, rb_path: &std::path::Path) -> EmittedFile {
-    super::rbs::emit_library_class_rbs(lc, rb_path)
+pub(super) fn emit_rbs_sidecar(lc: &LibraryClass, app: &App, rb_path: &std::path::Path) -> EmittedFile {
+    super::rbs::emit_library_class_rbs(&super::rbs::with_untyped_slots(lc, app), rb_path)
 }
 
 /// Emit only the `.rbs` sidecar derived from a `LibraryFunction` group.
