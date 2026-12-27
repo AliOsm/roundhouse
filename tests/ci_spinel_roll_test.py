@@ -162,7 +162,20 @@ class Verdict(unittest.TestCase):
             self.assertFalse(result["advance"])
             self.assertEqual(
                 result["regressions"],
-                ["compile work on real-blog grew 50.0% (most in an_fixpoint +7.00G, an_cls_facts +0.10G)"],
+                ["compile work on real-blog grew 50.0% (most in an_fixpoint +7.00G, what no step counts +0.90G, an_cls_facts +0.10G)"],
+            )
+            # The steps count part of the work: where their sum falls and the whole grows, the growth is beside them.
+            write_work(
+                directory,
+                candidate=18_288_670_032,
+                baseline=15_705_063_891,
+                candidate_steps={"an_desugar_register": 122_074_273, "an_post_fixpoint": 5_521_422_415, "an_new_step": 40_000_000},
+                baseline_steps={"an_desugar_register": 100_000_000, "an_post_fixpoint": 5_828_726_041},
+            )
+            result, _ = self.verdict(directory, work=False)
+            self.assertEqual(
+                result["regressions"],
+                ["compile work on real-blog grew 16.5% (most in what no step counts +2.83G, an_new_step +0.04G, an_desugar_register +0.02G)"],
             )
 
     def test_compile_work_that_was_not_counted_leaves_the_roll_undecided(self):
@@ -1111,7 +1124,8 @@ class WorkCount(unittest.TestCase):
                 '[ "$last" = build/spinel-work ] || exit 0\n'
                 'mkdir -p "$dir/build"\n'
                 'case "$dir" in *candidate) units=110; status=%d ;; *) units=100; status=0 ;; esac\n'
-                'printf \'#!/bin/sh\\necho "spinel-work-step: an_x 3"\\necho "spinel-work: %%s"\\nexit %%s\\n\' "$units" "$status" > "$dir/build/spinel-work"\n'
+                # With the signatures it counts what it is given; without them, nine times that.
+                'printf \'#!/bin/sh\\n[ "$1 $2" = "--rbs ." ] && n=%%s || n=%%s\\necho "spinel-work-step: an_x 3"\\necho "spinel-work: $n"\\nexit %%s\\n\' "$units" "$((units * 9))" "$status" > "$dir/build/spinel-work"\n'
                 'chmod +x "$dir/build/spinel-work"\n' % candidate_status,
             )
             executable(bins / "setarch", '#!/bin/sh\nshift 2\nexec "$@"\n')
@@ -1131,9 +1145,29 @@ class WorkCount(unittest.TestCase):
         self.assertEqual((work["candidate"]["units"], work["baseline"]["units"]), (110, 100))
         self.assertEqual(work["candidate"]["steps"], {"an_x": 3})
 
+    def test_the_count_that_holds_the_pin_is_the_shipped_builds_and_the_bare_one_is_kept_beside_it(self):
+        work = self.run_count(0)
+        # `--rbs .`, as the emitted Makefile compiles; the compile without the signatures is counted too.
+        self.assertEqual((work["candidate"]["units"], work["baseline"]["units"]), (110, 100))
+        self.assertEqual((work["bare"]["candidate"]["units"], work["bare"]["baseline"]["units"]), (990, 900))
+        with tempfile.TemporaryDirectory() as directory:
+            directory = Path(directory)
+            (directory / "work.json").write_text(json.dumps({
+                "candidate": {"units": 16_940_000_000, "steps": {}}, "baseline": {"units": 17_540_000_000, "steps": {}},
+                "bare": {"candidate": {"units": 15_720_000_000, "steps": {}}, "baseline": {"units": 14_170_000_000, "steps": {}}},
+            }))
+            # Lighter as it ships and a tenth heavier bare: the pin is not held, and both are said.
+            self.assertEqual(
+                roll.work_verdict(directory),
+                (None, "", "Compile work on real-blog: 17.54G to 16.94G units (-3.4%). Without its signatures: 14.17G to 15.72G units (+10.9%)."),
+            )
+            (directory / "work.json").write_text(json.dumps({"candidate": {"units": 110, "steps": {}}, "baseline": {"units": 100, "steps": {}}, "bare": {"candidate": {"units": None, "steps": {}}, "baseline": {"units": 900, "steps": {}}}}))
+            self.assertNotIn("Without its signatures", roll.work_verdict(directory)[2])
+
     def test_a_count_printed_by_a_compile_that_failed_is_not_taken(self):
         work = self.run_count(1)
         self.assertEqual((work["candidate"]["units"], work["baseline"]["units"]), (None, 100))
+        self.assertEqual((work["bare"]["candidate"]["units"], work["bare"]["baseline"]["units"]), (None, 900))
 
 
 if __name__ == "__main__":

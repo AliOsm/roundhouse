@@ -189,6 +189,10 @@ mod format_variant_to_param;
 mod helper_returned_tags;
 #[path = "support/extension_gem_package_app.rs"]
 mod extension_gem_package_app;
+#[path = "support/run_callbacks_app.rs"]
+mod run_callbacks_app;
+#[path = "spinel_toolchain/run_callbacks.rs"]
+mod run_callbacks;
 #[path = "support/raise_undefined_app.rs"]
 mod raise_undefined_app;
 #[path = "spinel_toolchain/raise_undefined.rs"]
@@ -389,6 +393,10 @@ mod attribute_present;
 mod has_one_replace_app;
 #[path = "spinel_toolchain/has_one_replace.rs"]
 mod has_one_replace;
+#[path = "support/association_reader_override_app.rs"]
+mod association_reader_override_app;
+#[path = "spinel_toolchain/association_reader_override.rs"]
+mod association_reader_override;
 #[path = "support/find_by_sql_app.rs"]
 mod find_by_sql_app;
 #[path = "spinel_toolchain/find_by_sql.rs"]
@@ -537,6 +545,10 @@ mod index_with;
 mod format_arms_app;
 #[path = "spinel_toolchain/format_arms.rs"]
 mod format_arms;
+#[path = "support/controller_url_for_app.rs"]
+mod controller_url_for_app;
+#[path = "spinel_toolchain/controller_url_for.rs"]
+mod controller_url_for;
 #[path = "support/redirect_back_host_app.rs"]
 mod redirect_back_host_app;
 #[path = "spinel_toolchain/redirect_back_host.rs"]

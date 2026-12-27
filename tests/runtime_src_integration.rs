@@ -1646,11 +1646,14 @@ fn every_runtime_method_body_concretely_typed() {
     // MEASURED 1477 with the bulk writes on a relation and `_cast_written` (+26, connection.rb and relation.rb): a column's
     // value and what `returning:` names are of any class, as `insert_all`'s beside them are.
     // MEASURED 1479 with `_no_raw_params?` (connection.rb), +2: it asks a request's value whether it is a Hash.
+    // MEASURED 1486 with `_read_attribute` (connection.rb) and `_attribute_value` (relation.rb), +7: an attribute named at run
+    // time is of any class, before and after its cast, and so is the block's answer for one not loaded.
     // MEASURED 1487 with `attribute_present?` (+8, connection.rb): the column is named at run time, so its value is of any class,
     // as `read_attribute`'s above it is.
     // MEASURED 1488 with `in_order_of` (+1, relation.rb): the values are the column's, of any class.
     // MEASURED 1490 with `find_by_sql` (+2, connection.rb): the values its statement is given are of any class.
-    const CEILING: usize = 1490;
+    // Measured 1497 with `_read_attribute` beside them.
+    const CEILING: usize = 1497;
     assert!(
         total_gradual <= CEILING,
         "{total_gradual} Ty::Untyped sites exceeds ceiling of {CEILING}"
