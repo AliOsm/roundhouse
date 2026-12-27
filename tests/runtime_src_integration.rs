@@ -1659,7 +1659,8 @@ fn every_runtime_method_body_concretely_typed() {
     // of the pending pair.
     // MEASURED 1508 with the signed jar's check that a write changes nothing (cookies.rb), +2: `expires:` in a write's options Hash holds
     // a Time or a Duration.
-    const CEILING: usize = 1508;
+    // MEASURED 1509 with `CookieJar#fetch` (+1, cookies.rb): the default a caller gives is of any class.
+    const CEILING: usize = 1509;
     assert!(
         total_gradual <= CEILING,
         "{total_gradual} Ty::Untyped sites exceeds ceiling of {CEILING}"
