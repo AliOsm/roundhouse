@@ -1485,7 +1485,7 @@ fn memoize_pure_scan_class_methods(lc: &mut LibraryClass) {
             continue;
         };
 
-        let tag_sym = super::expr::ruby_quoted(&format!("{class_name}.{}", m.name.as_str()));
+        let tag_sym = super::expr::ruby_str_literal(&format!("{class_name}.{}", m.name.as_str()));
         let prelude_src = format!(
             "def self.__rh_p\n\
                __rh_pm = ::Fiber[:__rh_pure_memo]\n\
