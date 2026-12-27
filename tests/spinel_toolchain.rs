@@ -787,6 +787,10 @@ mod stdlib_rexml_include;
 mod untyped_argument_app;
 #[path = "spinel_toolchain/untyped_argument.rs"]
 mod untyped_argument;
+#[path = "support/untyped_query_option_app.rs"]
+mod untyped_query_option_app;
+#[path = "spinel_toolchain/untyped_query_option.rs"]
+mod untyped_query_option;
 #[path = "support/forwarded_untyped_param_app.rs"]
 mod forwarded_untyped_param_app;
 #[path = "spinel_toolchain/forwarded_untyped_param.rs"]

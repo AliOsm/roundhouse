@@ -36,6 +36,7 @@ pub(crate) use library::zoneless_in_time_zone;
 pub(crate) use library::is_time_zone_call;
 pub(crate) use library::{models_class_body_call, replayed_class_body_calls};
 mod rbs;
+pub(crate) mod route_args;
 mod record_reads;
 /// Host-only, like the `project` tree passes that run it and whose RBS
 /// declaration spans it shares; excluded from the wasm build.
@@ -1487,6 +1488,7 @@ pub(crate) fn emit_lowered_views_and_jbuilder(app: &App, cruby: bool) -> Vec<Emi
     combined.extend(jbuilder_lcs);
     library::apply_helper_lowering(&mut combined, app);
     let jbuilder_lcs = combined.split_off(html_len);
+    route_args::note_classes(&jbuilder_lcs);
     let mut html_lcs = combined;
     finish_lowered_view_lcs(&mut html_lcs, app);
     // Constant rooting over BOTH formats (#2494). A jbuilder view nests
@@ -1655,6 +1657,7 @@ fn emit_spinel_with_param_binds_inner(app: &App, param_binds: bool, cruby: bool)
         crate::lower::lower_ruby_family_route_helpers(app)
     };
     crate::lower::routes_to_library::guard_required_segments(&mut route_helper_funcs, app, cruby);
+    route_args::note_helpers(&route_helper_funcs);
     // The segment interpolations stay bare. `to_param` used to be
     // applied here, to every segment of every helper — which reads as
     // Rails-faithful but isn't, because our segments are declared

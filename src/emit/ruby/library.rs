@@ -11915,6 +11915,7 @@ fn route_param_lowering(lcs: &mut [LibraryClass], app: &App, tests: bool) {
             rewrite_route_params(&mut m.body, &mut sig);
         }
     }
+    super::route_args::note_classes(lcs);
 }
 
 /// Locals a body binds to ONE resolvable record, by name — the map

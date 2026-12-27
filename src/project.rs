@@ -14557,9 +14557,16 @@ fn spinel_files(app: &App, fixture: &Path, param_binds: bool, cruby: bool) -> Re
         }
     }
 
-    let app_files = emit::ruby::emit_spinel_with_param_binds(app, param_binds, cruby);
+    let ((app_files, library_files), route_helpers_rbs) = emit::ruby::route_args::covering_calls(app, || {
+        (emit::ruby::emit_spinel_with_param_binds(app, param_binds, cruby), emit::ruby::emit_library(app))
+    });
     let test_stems = app_test_stems(&app_files);
     files.extend(sort_files(app_files));
+    for (path, content) in sort_files(route_helpers_rbs.into_iter().collect()) {
+        if let Some((_, declared)) = files.iter_mut().rev().find(|(p, _)| *p == path) {
+            *declared = content;
+        }
+    }
 
     // Emit the ingested support classes (extras/, lib/, app/helpers/,
     // app/mailers/, and non-AR classes under app/models/ — Markdowner,
@@ -14589,7 +14596,7 @@ fn spinel_files(app: &App, fixture: &Path, param_binds: bool, cruby: bool) -> Re
             [rb, rbs]
         })
         .collect();
-    for (path, content) in sort_files(emit::ruby::emit_library(app)) {
+    for (path, content) in sort_files(library_files) {
         if model_paths.contains(&path)
             && let Some((_, existing)) = files.iter_mut().rev().find(|(p, _)| p == &path)
         {

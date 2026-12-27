@@ -491,6 +491,10 @@ mod route_files_as_drawn;
 mod untyped_argument_app;
 #[path = "emit_and_run/untyped_argument.rs"]
 mod untyped_argument;
+#[path = "support/untyped_query_option_app.rs"]
+mod untyped_query_option_app;
+#[path = "emit_and_run/untyped_query_option.rs"]
+mod untyped_query_option;
 #[path = "support/forwarded_untyped_param_app.rs"]
 mod forwarded_untyped_param_app;
 #[path = "emit_and_run/forwarded_untyped_param.rs"]
