@@ -2992,6 +2992,17 @@ impl<'a> BodyTyper<'a> {
                 {
                     return crate::analyze::instantiate_return_kind(kind, id);
                 }
+                // Not the class's own `def self.slice` for a record's `slice`: the lowered bodies' registry has none on the instance.
+                if instance_receiver
+                    && self.is_model_class(Some(&Ty::Class { id: id.clone(), args: vec![].into() }))
+                    && self.class_side_defines(id, method)
+                    && !self.defines_instance_method(id, method)
+                    && crate::catalog::lookup(method.as_str(), crate::catalog::ReceiverContext::Class).is_none()
+                    && let Some(entry) = crate::catalog::lookup(method.as_str(), crate::catalog::ReceiverContext::Instance)
+                    && let Some(kind) = entry.return_kind
+                {
+                    return crate::analyze::instantiate_return_kind(kind, id);
+                }
                 // Class-side defs stay a fallback: a value typed as an instance may still be a class object (`@klass = Post`).
                 let instance_side = instance_receiver && self.defines_instance_method(id, method);
                 // A Kernel-named singleton in an ancestor precedes the instance
