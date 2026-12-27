@@ -325,7 +325,49 @@ module Rails
         NamedRouteCollection.new
       end
 
-      RoutePathSpec = Struct.new(:spec)
+      RoutePathSpec = Struct.new(:spec) do
+        def names
+          _scan_segments[0]
+        end
+
+        def required_names
+          all, optional = _scan_segments
+          all - optional
+        end
+
+        private
+
+        def _scan_segments
+          s = spec.to_s
+          all = []
+          optional = []
+          depth = 0
+          i = 0
+          len = s.length
+          while i < len
+            ch = s[i]
+            if ch == "("
+              depth += 1
+              i += 1
+            elsif ch == ")"
+              depth -= 1 if depth > 0
+              i += 1
+            elsif ch == "/" || ch == "." || ch == "|"
+              i += 1
+            elsif (ch == ":" || ch == "*") && (m = s.match(/\G\w+/, i + 1))
+              name = m[0]
+              all << name
+              optional << name if depth > 0
+              i = m.end(0)
+            elsif (m = s.match(/\G(?:[\w%\-~!$&'*+,;=@]|\\[:()])+/, i))
+              i = m.end(0)
+            else
+              i += 1
+            end
+          end
+          [all, optional]
+        end
+      end
       RouteDescriptor = Struct.new(:verb, :path, :defaults, :name, :internal)
 
       # Rails' `Rails.application.routes.routes` enumerable of route objects
