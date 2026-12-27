@@ -125,10 +125,15 @@ bad_utf8 = (+"a\xFFb").force_encoding("UTF-8")
 check("Inflector.transliterate invalid utf8", ActiveSupport::Inflector.transliterate(bad_utf8), "a?b")
 check("I18n.transliterate", I18n.transliterate("ação é ótimo", replacement: "?"), "acao e otimo")
 
-# 9. RoundhouseJsonColumn.load on empty string
+# 9. RoundhouseJsonColumn.load on empty string and SQLite NUMERIC-affinity scalars
 check("json column nil", RoundhouseJsonColumn.load(nil), nil)
 check("json column empty string", RoundhouseJsonColumn.load(""), nil)
 check("json column object", RoundhouseJsonColumn.load('{"a":1}'), { "a" => 1 })
+check("json column integer scalar", RoundhouseJsonColumn.load(9), 9)
+check("json column float scalar", RoundhouseJsonColumn.load(3.5), 3.5)
+check("json column true scalar", RoundhouseJsonColumn.load(true), true)
+check("json column false scalar", RoundhouseJsonColumn.load(false), false)
+check("json store integer scalar", RoundhouseJsonColumn.load_store(9), {})
 
 puts "runtime_parity_ok"
 "##;
