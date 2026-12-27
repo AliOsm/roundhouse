@@ -67,20 +67,20 @@ module ActionView
           anchor = v.nil? ? "" : v.to_s
         elsif k == :script_name || k == "script_name" || k == :original_script_name || k == "original_script_name"
           # Reserved routing option; never serialized as a query parameter.
-        elsif ["host", "protocol", "port", "subdomain", "domain", "tld_length", "only_path"].include?(k.to_s)
-          # Not a query parameter either.
-        elsif k.to_s == "trailing_slash"
+        elsif [:host, :protocol, :port, :subdomain, :domain, :tld_length, :only_path].include?(k)
+          # Not under a String either: Rails' options are Symbols, and a request's own `"host"` is a parameter.
+        elsif k == :trailing_slash
           slash = v ? true : false
-        elsif k.to_s == "params"
+        elsif k == :params
           more = v
         elsif !v.nil?
-          rest[k.to_s] = v
+          rest[k] = v
         end
       end
       if more.is_a?(Hash)
         more.each do |k, v|
-          rest.delete(k.to_s)
-          rest[k.to_s] = v unless v.nil?
+          rest.delete(k)
+          rest[k] = v unless v.nil?
         end
       elsif !more.nil?
         rest["params"] = more

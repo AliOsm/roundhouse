@@ -18,6 +18,10 @@ pub fn app() -> emit_and_run::Overlay {
   def self.link(article, options)
     Rails.application.routes.url_helpers.article_path(article, options)
   end
+
+  def self.searched(article, query)
+    Rails.application.routes.url_helpers.article_path(article, params: query)
+  end
 end
 "##,
         )
@@ -34,6 +38,13 @@ class ArticleLinksTest < ActiveSupport::TestCase
     assert_equal "/articles/#{article.id}?q=1", ArticleLinks.link(article, { host: "h.example", protocol: "https", only_path: true, q: 1 })
     assert_equal "/articles/#{article.id}/?q=1", ArticleLinks.link(article, { trailing_slash: true, q: 1 })
     assert_equal "/articles/#{article.id}.json?q=1", ArticleLinks.link(article, { format: :json, q: 1 })
+    assert_equal "/articles/#{article.id}?host=h", ArticleLinks.link(article, { "host" => "h" })
+  end
+
+  test "a written params: is query data whatever its keys are named" do
+    article = articles(:one)
+    assert_equal "/articles/#{article.id}?host=x&page=2", ArticleLinks.searched(article, { host: "x", page: 2 })
+    assert_equal "/articles/#{article.id}?params%5Ba%5D=1", ArticleLinks.searched(article, { params: { a: 1 } })
   end
 end
 "##,

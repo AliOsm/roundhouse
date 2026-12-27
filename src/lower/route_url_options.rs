@@ -453,6 +453,7 @@ fn splat_options(arg: &Expr, index: usize, names: &[String], is_url: bool) -> Op
             rest = send(&lit, "merge", vec![rest]);
         }
         rest.ty = arg.ty.clone();
+        crate::expr::ExprCold::update(&mut rest.cold, |c| c.url_options = true);
         kwargs.push((sym_key("params", span), rest));
     }
     if !kwargs.is_empty() {
