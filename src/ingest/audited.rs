@@ -318,7 +318,7 @@ fn methods_of(model: &Model, auditing: &Auditing, class: &str, app: &App) -> Res
     {
         return Err(format!("`associated_with: :{associated}` names no association or method of it"));
     }
-    let table = model.table.0.as_str();
+    let (name, table) = (model.name.0.as_str(), model.table.0.as_str());
     let left_out = if auditing.only.is_empty() {
         format!("%w[{}]", auditing.except.join(" "))
     } else {
@@ -415,7 +415,8 @@ fn methods_of(model: &Model, auditing: &Auditing, class: &str, app: &App) -> Res
   end
 
   def own_and_associated_audits
-    ::{class}.unscoped.where(auditable: self).or(::{class}.unscoped.where(associated: self)).order(created_at: :desc)
+    own = ::{class}.unscoped.where(auditable_id: id, auditable_type: "{name}")
+    own.or(::{class}.unscoped.where(associated_id: id, associated_type: "{name}")).order(created_at: :desc)
   end
 
   private
