@@ -139,6 +139,8 @@ module Db
   def self.check_foreign_keys!: () -> nil
   def self.read_snapshot_begin: () -> bool
   def self.read_snapshot_end: () -> bool
+  def self.close_before_fork: () -> nil
+  def self.reopen_after_fork: () -> nil
   def self.checkpoint_in_background!: () -> nil
   def self.query_cache_begin: () -> nil
   def self.query_cache_end: () -> nil
@@ -162,4 +164,7 @@ module Db
   def self.space_byte?: (Integer b) -> bool
   def self.sql_trace?: () -> bool
   def self.escape_bool: (bool b) -> String
+  def self.escape_decimal_opt: (untyped d) -> String
+  def self.column_decimal_opt: (Integer stmt, Integer i, ?Integer? scale) -> untyped
+  def self.numeric_value: (String v) -> Float
 end

@@ -35,6 +35,11 @@ module ActiveSupport
     end
   end
 
+  # A Time asked of a date column, which nil asks nothing of.
+  def self.date_of_time(time)
+    time.nil? ? nil : date_current(time)
+  end
+
   # ActiveSupport::TimeZone#strptime (`Time.zone.strptime`): the format's fields read in the app's zone.
   def self.zone_strptime(str, format)
     parts = Date._strptime(str, format)
@@ -66,7 +71,13 @@ module ActiveSupport
       date = value.is_a?(DateTime) ? Date.new(value.year, value.month, value.day) : value
       return date.strftime("%Y-%m-%d")
     end
-    return Date.iso8601(value).iso8601 if value.is_a?(String)
+    if value.is_a?(String)
+      # Not `Date.iso8601`, which raises for what a form may hold: Rails reads `Jan 2 2026`, and nil from `2026-02-30`.
+      read = parse_db_date(value)
+      return read.nil? ? nil : read.iso8601
+    end
+    # `params[:day]` of `day[x]=1`.
+    return nil if value.is_a?(Hash)
     raise TypeError, "expected Date, Time, String, or nil"
   end
 

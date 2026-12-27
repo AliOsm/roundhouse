@@ -174,6 +174,7 @@ fn lift_edge_shape(from: ClassId, assoc: &Association) -> AssociationEdge {
             name,
             target,
             join_table,
+            ..
         } => AssociationEdge {
             from,
             to: target.clone(),
@@ -332,6 +333,7 @@ mod tests {
             foreign_key: sym(fk),
             foreign_key_explicit: false,
             optional: false,
+            optional_unwritten: false,
             polymorphic: false,
             polymorphic_targets: vec![],
             default: None,

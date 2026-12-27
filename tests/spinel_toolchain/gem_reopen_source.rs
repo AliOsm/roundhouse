@@ -58,3 +58,24 @@ fn a_gem_class_class_evaled_in_to_prepare_before_a_later_reopening_runs_natively
     run.assert_passes();
     assert!(run.stdout.contains("reopen passed"), "{}", run.stdout);
 }
+
+/// The app's file at the path of a class its gem requires only in a method (#2264).
+#[test]
+#[ignore = "requires the Spinel toolchain, run in its CI lane"]
+fn a_reopen_of_a_gem_class_required_in_a_method_runs_natively() {
+    let run = contract::gem_box_models_app(contract::REQUIRED_IN_A_METHOD).run_spinel("raise BoxLabel.read unless BoxLabel.read == \"app box\"\nputs \"lazy gem file passed\"\n");
+    run.assert_passes();
+    assert!(run.stdout.contains("lazy gem file passed"), "{}", run.stdout);
+}
+
+#[test]
+#[ignore = "requires the Spinel toolchain, run in its CI lane"]
+fn a_helper_a_mixed_in_helper_calls_runs_natively() {
+    contract::mixed_in_helper_app().run_spinel(contract::TRANSITIVE_ASSERTIONS).assert_passes();
+}
+
+#[test]
+#[ignore = "requires the Spinel toolchain, run in its CI lane"]
+fn an_initializers_top_level_constant_beside_a_reopen_runs_natively() {
+    contract::top_level_constants_app().run_spinel(contract::TOP_LEVEL_CONSTANTS_ASSERTIONS).assert_passes();
+}

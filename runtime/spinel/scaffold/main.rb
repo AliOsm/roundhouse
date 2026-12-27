@@ -373,6 +373,18 @@ module Main
     0
   end
 
+  # What a serving process runs beside its requests. Jobs wait in the process that enqueued them, so each worker drains
+  # its own; the file's checkpoints and Solid Queue's recurring tasks (config/recurring.yml) are the first one's.
+  def self.start_background(first)
+    # A background thread runs the WAL checkpoints instead of some request's COMMIT.
+    Db.checkpoint_in_background! if first
+    Thread.new do
+      Main.job_loop
+    end
+    Rails.application.start_recurring_tasks if first
+    nil
+  end
+
   # Rails' Rack::Runtime and ActionDispatch::RequestId around the whole
   # request (runtime/action_dispatch/request_id.rb): every response the
   # app answers carries X-Request-Id and X-Runtime, its error pages
@@ -725,6 +737,15 @@ module Main
     controller.accepted_format_names = ActionDispatch::MimeNegotiation.accepted_formats(controller.accept_header)
     controller.explicit_format = explicit_format
     controller.explicit_format_registered = explicit_format.empty? || !Mime[explicit_format].nil?
+    # Not `request_format` itself, which the not-found page below reads as the format the URL pins.
+    if explicit_format.empty? && matched.req_format.nil? && request_format == :html
+      first_accepted = controller.accepted_format_names.first.to_s
+      controller.request_format = :json if first_accepted == "json"
+      controller.request_format = :turbo_stream if first_accepted == "turbo_stream"
+      controller.request_format = :rss if first_accepted == "rss"
+      controller.request_format = :xml if first_accepted == "xml"
+      controller.request_format = :js if first_accepted == "js"
+    end
     # Rails' `Vary: Accept` on a render whose format came from the Accept
     # header (runtime/action_dispatch/mime_negotiation.rb). A `format`
     # param - the path extension, `?format=`, a route's own format -
@@ -987,6 +1008,27 @@ class MainApp
   end
 end
 
+module Tep
+  def self.before_fork
+    Db.close_before_fork
+    nil
+  end
+
+  def self.on_worker_start(index)
+    Db.reopen_after_fork
+    # Not in every worker: a job an initializer queued is in each one's copy of the parent's queue, and would run in all.
+    if index != 0
+      ActiveJob::PENDING.clear
+      ActiveJob::PENDING_QUEUES.clear
+      ActiveJob::SCHEDULED.clear
+      ActiveJob::SCHEDULED_AT.clear
+      ActiveJob::SCHEDULED_QUEUES.clear
+    end
+    Main.start_background(index == 0)
+    nil
+  end
+end
+
 # The start of the spinel-compiled binary, as a method. The compile
 # root (`bin/blog.rb`) calls it with ARGV. Requiring this file starts no
 # server: it runs the boot chain only (boot.rb), so a test can load it,
@@ -1106,10 +1148,6 @@ module Main
     unix_listener.open
     begin
     Main.configure_default_adapter!
-    # Serving, so WAL checkpoints move off the request path: a background
-    # thread runs them instead of some request's COMMIT
-    # (Db.checkpoint_in_background!).
-    Db.checkpoint_in_background!
     # Wire model after-commit Turbo Stream broadcasts to the live WebSocket
     # fan-out. Without this, broadcasts only land in the in-memory log.
     Broadcasts.set_transport(Cable::Transport.new)
@@ -1122,13 +1160,7 @@ module Main
     ActiveJob.register_drain
     # Under queue_adapter :sidekiq jobs go to Redis instead; say where.
     SidekiqPush.announce if JobRegistry.sidekiq?
-    Thread.new do
-      Main.job_loop
-    end
-    # Solid Queue's recurring tasks (config/recurring.yml), due on the
-    # queue `Main.job_loop` drains. Under `--workers N` they fire in this
-    # process alone: the loop's thread does not survive into the children.
-    Rails.application.start_recurring_tasks
+    Main.start_background(true) unless workers > 1
     # The server announces itself by the app's own name (its GlobalID app
     # name, which ingest writes into config/application.rb), not by the
     # binary's file name.

@@ -998,7 +998,7 @@ fn model_alias_method_copy(call: &ruby_prism::CallNode<'_>, body: &[ModelBodyIte
     }
     let args: Vec<_> = call.arguments()?.arguments().iter().collect();
     let [to, from] = args.as_slice() else { return None };
-    let (to, from) = (symbol_value(to)?, symbol_value(from)?);
+    let (to, from) = (symbol_or_string_value(to)?, symbol_or_string_value(from)?);
     let source = body.iter().rev().find_map(|item| match item {
         ModelBodyItem::Method { method, .. }
             if method.name.as_str() == from && method.receiver == crate::dialect::MethodReceiver::Instance =>
@@ -1228,6 +1228,7 @@ pub(super) fn ingest_model_body_items(
                             unless_cond: None,
                             message: None,
                             message_key: None,
+                            message_translation: None,
                         })
                         .collect()
                 } else {
@@ -1846,11 +1847,11 @@ pub(super) fn ingest_model_body_item(
                             },
                             (Some("if"), Some(v)) => if_method = Some(v),
                             (Some("unless"), Some(v)) => unless_method = Some(v),
-                            (Some("if"), None) => match callback_condition(&assoc.value(), file) {
+                            (Some("if"), None) => match condition_option("if", &assoc.value(), file) {
                                 Some(c) => if_cond = Some(c),
                                 None => options_ok = false,
                             },
-                            (Some("unless"), None) => match callback_condition(&assoc.value(), file) {
+                            (Some("unless"), None) => match condition_option("unless", &assoc.value(), file) {
                                 Some(c) => unless_cond = Some(c),
                                 None => options_ok = false,
                             },
@@ -1888,6 +1889,7 @@ pub(super) fn ingest_model_body_item(
                         unless_cond,
                         message: None,
                         message_key: None,
+                        message_translation: None,
                     },
                     leading_comments,
                     leading_blank_line: false,
@@ -2543,6 +2545,7 @@ pub(super) fn expand_enum_decl(
                         unless_cond,
                         message: None,
                         message_key: None,
+                        message_translation: None,
                     },
                     leading_comments: Vec::new(),
                     leading_blank_line: false,
@@ -4578,7 +4581,7 @@ impl ClassConsts {
                 }
                 let mut left = self.list(&call.receiver()?)?;
                 for rhs in &args {
-                    left.extend(self.list(rhs)?);
+                    join_list(&mut left, self.list(rhs)?)?;
                 }
                 return Some(left);
             }
@@ -4590,7 +4593,7 @@ impl ClassConsts {
         let mut out = Vec::new();
         for el in node.as_array_node()?.elements().iter() {
             if let Some(splat) = el.as_splat_node() {
-                out.extend(self.list(&splat.expression()?)?);
+                join_list(&mut out, self.list(&splat.expression()?)?)?;
             } else {
                 out.push(self.atom(&el)?);
             }
@@ -4794,7 +4797,11 @@ impl ClassConsts {
                 groups.push(group);
             }
         }
-        Some(groups.into_iter().flatten().collect())
+        let mut flat = Vec::new();
+        for group in groups {
+            join_list(&mut flat, group)?;
+        }
+        Some(flat)
     }
 
     fn hash_values_of(&self, node: &Node<'_>) -> Option<Vec<Literal>> {
@@ -4864,7 +4871,7 @@ impl ClassConsts {
                 }
                 let mut left = self.load_list(&call.receiver()?)?;
                 for rhs in &args {
-                    left.extend(self.load_list(rhs)?);
+                    join_list(&mut left, self.load_list(rhs)?)?;
                 }
                 return Some(left);
             }
@@ -4876,7 +4883,7 @@ impl ClassConsts {
         let mut out = Vec::new();
         for el in node.as_array_node()?.elements().iter() {
             if let Some(splat) = el.as_splat_node() {
-                out.extend(self.load_list(&splat.expression()?)?);
+                join_list(&mut out, self.load_list(&splat.expression()?)?)?;
             } else {
                 out.push(self.atom(&el)?);
             }
@@ -4950,6 +4957,11 @@ impl ClassConsts {
     /// or class, its own body defines nothing by that name, and no app
     /// class or module defines it either (which covers every app
     /// superclass and included module, however deep).
+    /// The app defines a `name` that code in this body, a concern's `included do` included, could mean by it.
+    pub(super) fn app_defines(&self, name: &str) -> bool {
+        self.defined_names.contains(name) || self.app_nested_names.contains(name)
+    }
+
     pub(super) fn resolves_at_top_level(&self, first: &str) -> bool {
         self.top_level && !self.defined_names.contains(first) && !self.app_nested_names.contains(first)
     }
@@ -5631,6 +5643,18 @@ impl ClassConsts {
         }
         Some(out)
     }
+}
+
+// Not unbounded: a chain of `A2 = [*A1, *A1]` doubles at every step (#3163).
+const MAX_JOINED_LIST_LEN: usize = 4096;
+
+fn join_list<T>(list: &mut Vec<T>, more: Vec<T>) -> Option<()> {
+    // Not refused by the sum alone: `[nil, *LIST]` and `LIST + ["x"]` grow by what the source writes, whatever `LIST` holds.
+    if list.len().min(more.len()) > 1 && list.len() + more.len() > MAX_JOINED_LIST_LEN {
+        return None;
+    }
+    list.extend(more);
+    Some(())
 }
 
 /// `list` through the block of `map`: `&:to_s`, `&:to_sym` and `&:itself`, or `{ |x| x.to_s }`.
@@ -6466,8 +6490,8 @@ fn parse_callback(
                     // in exactly Rails' circumstances. Dropping the
                     // declaration instead would run it in no circumstance
                     // at all, which is the wrong answer too.
-                    "if" => if_cond = Some(callback_condition(&assoc.value(), file)?),
-                    "unless" => unless_cond = Some(callback_condition(&assoc.value(), file)?),
+                    "if" => if_cond = Some(condition_option("if", &assoc.value(), file)?),
+                    "unless" => unless_cond = Some(condition_option("unless", &assoc.value(), file)?),
                     "prepend" => {
                         let flag = super::util::bool_value(&assoc.value())?;
                         // `prepend: true` runs ahead of earlier callbacks (and
@@ -6540,8 +6564,18 @@ fn parse_callback(
 /// guards the callback body. A zero-arity lambda/proc contributes its
 /// body (Rails `instance_exec`s it with `self` the record, which is what
 /// a spliced body sees). A Symbol is the predicate method, called on the
-/// record. Anything else (a lambda with parameters, an array of
-/// conditions) is unmodeled and declines.
+/// record. Anything else (a lambda with two parameters) is unmodeled and declines.
+/// `option` is `if` or `unless`, which an array of conditions asks for: Rails
+/// runs the callback when every `if` holds and no `unless` does.
+fn condition_option(option: &str, value: &ruby_prism::Node<'_>, file: &str) -> Option<Expr> {
+    let Some(array) = value.as_array_node() else { return callback_condition(value, file) };
+    let mut conditions = Vec::new();
+    for element in array.elements().iter() {
+        conditions.push(callback_condition(&element, file)?);
+    }
+    conditions.into_iter().reduce(if option == "unless" { or_condition } else { and_condition })
+}
+
 fn callback_condition(value: &ruby_prism::Node<'_>, file: &str) -> Option<Expr> {
     // `if: (:a?)`: the parentheses only group.
     if let Some(inner) = single_parenthesized(value) {
@@ -6557,13 +6591,19 @@ fn callback_condition(value: &ruby_prism::Node<'_>, file: &str) -> Option<Expr> 
         return ingest_expr(&body, file).ok();
     }
     if let Some(call) = value.as_call_node() {
-        if call.receiver().is_none() {
-            let name = constant_id_str(&call.name());
-            if name == "proc" || name == "lambda" {
-                let block = call.block()?.as_block_node()?;
-                let body = simple_condition_body(block.parameters(), block.body())?;
-                return ingest_expr(&body, file).ok();
+        let name = constant_id_str(&call.name());
+        let makes_proc = match call.receiver() {
+            None => name == "proc" || name == "lambda",
+            Some(recv) => name == "new" && recv.as_constant_read_node().is_some_and(|c| constant_id_str(&c.name()) == "Proc"),
+        };
+        if makes_proc && call.arguments().is_none() {
+            let block = call.block()?.as_block_node()?;
+            if let Some(record) = record_parameter(block.parameters()) {
+                let body = simple_condition_body_with(None, block.body(), Some(&record))?;
+                return record_as_self(ingest_expr(&body, file).ok()?, &record);
             }
+            let body = simple_condition_body(block.parameters(), block.body())?;
+            return ingest_expr(&body, file).ok();
         }
     }
     // `if: :a? || :b?` / `if: :a? && :b?`: Ruby evaluates the operator
@@ -6664,6 +6704,10 @@ fn record_as_self(mut expr: Expr, record: &str) -> Option<Expr> {
         if matches!(&*e.node, ExprNode::Var { name, .. } if name.as_str() == record) {
             *e.node = ExprNode::SelfRef;
             return;
+        }
+        // Not among a node's children, as it is not run.
+        if let ExprNode::Defined { operand } = &mut *e.node {
+            return swap(operand, record);
         }
         e.node.for_each_child_mut(&mut |c| swap(c, record));
     }
@@ -6826,10 +6870,18 @@ fn negate_condition(cond: Expr) -> Expr {
 }
 
 fn and_condition(left: Expr, right: Expr) -> Expr {
+    join_conditions(crate::expr::BoolOpKind::And, left, right)
+}
+
+fn or_condition(left: Expr, right: Expr) -> Expr {
+    join_conditions(crate::expr::BoolOpKind::Or, left, right)
+}
+
+fn join_conditions(op: crate::expr::BoolOpKind, left: Expr, right: Expr) -> Expr {
     Expr::new(
         Span::synthetic(),
         ExprNode::BoolOp {
-            op: crate::expr::BoolOpKind::And,
+            op,
             surface: crate::expr::BoolOpSurface::Symbol,
             left,
             right,
@@ -6956,6 +7008,7 @@ fn unrolled_validations(expr: &Expr) -> Option<Vec<crate::dialect::Validation>> 
                 unless_cond: unless_cond.clone(),
                 message: message.clone(),
                 message_key: None,
+                message_translation: None,
             })
             .collect(),
     )
@@ -7070,6 +7123,7 @@ fn unrolled_association(expr: &Expr, owner: &ClassId) -> Option<crate::dialect::
                 .unwrap_or_else(|| Symbol::from(format!("{name_str}_id"))),
             foreign_key_explicit,
             optional: optional.unwrap_or(false),
+            optional_unwritten: optional.is_none(),
             polymorphic: polymorphic.unwrap_or(false),
             polymorphic_targets: Vec::new(),
             default: None,
@@ -7390,7 +7444,9 @@ fn parse_association(
     let mut source_type: Option<String> = None;
     let mut dependent: Option<Dependent> = None;
     let mut optional: Option<bool> = None;
+    let mut required: Option<bool> = None;
     let mut join_table: Option<String> = None;
+    let mut association_foreign_key: Option<String> = None;
     let mut scope: Option<crate::expr::Expr> = None;
     let mut polymorphic: Option<bool> = None;
     let mut as_interface: Option<String> = None;
@@ -7517,6 +7573,7 @@ fn parse_association(
                     };
                 }
                 "join_table" => join_table = string_value(&value),
+                "association_foreign_key" => association_foreign_key = string_value(&value).or_else(|| symbol_value(&value)),
                 "polymorphic" => polymorphic = bool_value(&value),
                 "as" => as_interface = symbol_value(&value),
                 "autosave" => autosave = bool_value(&value),
@@ -7539,6 +7596,9 @@ fn parse_association(
                         })
                         .and_then(|l| l.body())
                         .and_then(|b| ingest_expr(&b, file).ok());
+                }
+                "required" if method == "belongs_to" && class_consts.truthiness(&value).is_some() => {
+                    required = class_consts.truthiness(&value);
                 }
                 // Options that change what Rails does and that nothing here
                 // models: reported rather than dropped silently.
@@ -7688,7 +7748,9 @@ fn parse_association(
                 .map(|s| Symbol::from(s.as_str()))
                 .unwrap_or_else(|| Symbol::from(format!("{name_str}_id"))),
             foreign_key_explicit,
-            optional: optional.unwrap_or(false),
+            // `required:` replaces an `optional:` beside it, whichever is written first.
+            optional: required.map(|r| !r).or(optional).unwrap_or(false),
+            optional_unwritten: required.or(optional).is_none(),
             polymorphic: polymorphic.unwrap_or(false),
             // Filled by `resolve_polymorphic_targets` once every
             // model's inverse `as:` declarations are ingested.
@@ -7708,6 +7770,9 @@ fn parse_association(
             join_table: join_table
                 .map(|s| Symbol::from(s.as_str()))
                 .unwrap_or_else(|| Symbol::from(default_habtm_table(owner, name_str.as_str()))),
+            scope,
+            foreign_key: foreign_key.as_deref().map(Symbol::from),
+            association_foreign_key: association_foreign_key.as_deref().map(Symbol::from),
         }),
         _ => None,
     }

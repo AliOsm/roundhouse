@@ -339,6 +339,7 @@ module ActiveRecord
     def save_in_list: (Base record, bool bang) -> bool
     def hold_in_list: (Base record) -> void
     def _inversed_from: (Base owner, Symbol name) -> Relation
+    def _merged_with_held: (Base owner, Array[Base]? held) -> (Relation | Array[Base])
     def klass: () -> Class
     def model: () -> Class
     def primary_key: () -> String
@@ -450,8 +451,16 @@ module ActiveRecord
     def qualified_order: (String term) -> String
     def quoted_table: () -> String
     def sum: (String | Symbol expr) -> Float
+    def average: (String | Symbol expr) -> Float?
+    def reverse_order: () -> Relation
+    def rewhere: (Hash[Symbol, untyped] conditions) -> Relation
+    def find_by_sql: (String | Array[untyped] sql) ?{ (Base) -> void } -> Array[Base]
+    def in_order_of: (Symbol | String column, Array[untyped] values, ?filter: bool) -> Relation
+    def reverse_order!: () -> Relation
+    def take_n: (Integer n) -> Array[untyped]
     def sum_integer: (String | Symbol expr) -> Integer
-    private def sum_sql: (String | Symbol expr) -> String
+    def sum_decimal: (String | Symbol expr) -> untyped
+    private def sum_sql: (String | Symbol expr, ?String function) -> String
     def minimum: (String | Symbol expr) -> untyped
     def maximum: (String | Symbol expr) -> untyped
     private def extreme: (String | Symbol expr, String function) -> untyped
@@ -462,7 +471,7 @@ module ActiveRecord
     private def cast_schema_date: (untyped value) -> untyped
     def group_count: () -> Hash[untyped, Integer]
     private def grouped_key: (Hash[String, untyped] row) -> untyped
-    def group_sum: (String | Symbol expr) -> Hash[untyped, Float]
+    def group_sum: (String | Symbol expr) -> Hash[untyped, untyped]
     def group_sum_integer: (String | Symbol expr) -> Hash[untyped, Integer]
     def group_count_of: (String | Symbol column) -> Hash[untyped, Integer]
     private def grouped_aggregate_sql: (String function, String | Symbol expr) -> String
@@ -489,6 +498,12 @@ module ActiveRecord
     def delete_by: (Hash[Symbol, untyped] | String conditions) -> Integer
     def delete: ((Integer | String | Array[Integer | String])? id_or_array) -> Integer
     def update_all: (Hash[Symbol, untyped] | String | Array[untyped] updates) -> Integer
+    def insert_all: (Array[Hash[Symbol | String, untyped]] rows, ?unique_by: (String | Symbol | Array[Symbol | String])?, ?returning: untyped, ?record_timestamps: bool?) -> ActiveRecord::Result
+    def insert_all!: (Array[Hash[Symbol | String, untyped]] rows, ?returning: untyped, ?record_timestamps: bool?) -> ActiveRecord::Result
+    def insert: (Hash[Symbol | String, untyped] attrs, ?unique_by: (String | Symbol | Array[Symbol | String])?, ?returning: untyped, ?record_timestamps: bool?) -> ActiveRecord::Result
+    def insert!: (Hash[Symbol | String, untyped] attrs, ?returning: untyped, ?record_timestamps: bool?) -> ActiveRecord::Result
+    def upsert_all: (Array[Hash[Symbol | String, untyped]] rows, ?unique_by: (String | Symbol | Array[Symbol | String])?, ?on_duplicate: String?, ?update_only: (String | Symbol | Array[Symbol | String])?, ?returning: untyped, ?record_timestamps: bool?) -> ActiveRecord::Result
+    def upsert: (Hash[Symbol | String, untyped] attrs, ?unique_by: (String | Symbol | Array[Symbol | String])?, ?on_duplicate: String?, ?update_only: (String | Symbol | Array[Symbol | String])?, ?returning: untyped, ?record_timestamps: bool?) -> ActiveRecord::Result
     def touch_all: (?Symbol? name) -> Integer
     # The WHERE a bulk write takes — a plain clause, or an
     # `IN (SELECT …)` subquery when the scope carries a join.

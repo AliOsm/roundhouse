@@ -1193,6 +1193,8 @@ fn unanswered_grouped_calculations(app: &App) -> Vec<Diagnostic> {
             "average" => "average",
             "minimum" => "minimum",
             "maximum" => "maximum",
+            // `count` alone: of a column, or of the rows. Not a relation's own `count { … }`.
+            "count" | "group_count" | "count_of" | "group_count_of" => "count",
             _ => return None,
         };
         let model = match recv.ty.as_ref()?.peel_nilable() {
@@ -1213,11 +1215,11 @@ fn unanswered_grouped_calculations(app: &App) -> Vec<Diagnostic> {
         if name == "average" {
             return Some((name, "no runtime computes a grouped average".to_string()));
         }
-        let Some(arg) = args.first() else {
+        if name != "count" && args.is_empty() {
             return Some((name, "it names no column".to_string()));
-        };
-        if name != "sum"
-            && let Some(column) = literal(arg)
+        }
+        if !matches!(name, "sum" | "count")
+            && let Some(column) = args.first().and_then(|arg| literal(arg))
             && !qualified(column.as_str())
             && !model.attributes.fields.is_empty()
             && !model.attributes.fields.contains_key(&column)
@@ -1225,6 +1227,10 @@ fn unanswered_grouped_calculations(app: &App) -> Vec<Diagnostic> {
             && !model.methods().any(|m| m.name == column)
         {
             return Some((name, format!("`{column}` is not a column of `{}`", model.name.0)));
+        }
+        // The Ruby family's runtime answers by label.
+        if app.native_library_keywords {
+            return None;
         }
         let label = group_args.iter().filter_map(|e| literal(e)).find(|column| model.enums.contains_key(column))?;
         Some((name, format!("Rails keys the Hash by the labels of the enum `{label}`, and the runtime by its stored values")))
@@ -1726,6 +1732,7 @@ fn diagnose_head(app: &App) -> Vec<Diagnostic> {
     out.extend(crate::lower::model_to_library::encrypts_diagnostics(app));
     out.extend(crate::lower::model_to_library::unrolled_loop_diagnostics(app));
     out.extend(crate::lower::secure_token::diagnose(app));
+    out.extend(crate::ingest::flash_types::diagnose(app));
     out.extend(route_guard_untyped_sends(app));
     // A support file the class ingest left out, at what failed it.
     out.extend(app.ingest_drops.iter().map(|drop| Diagnostic::ingest_unsupported(drop.span, drop.message.clone())));
@@ -2047,6 +2054,7 @@ pub fn diagnose_with_coverage(app: &App) -> (Vec<Diagnostic>, PreloadCoverage) {
     out.extend(forwarding);
     out.extend(private_calls);
     out.extend(filter_targets);
+    out.extend(super::unresolved_mixins::diagnose(app));
     out.extend(preload_diags);
     unshipped_gem_helpers(app, &mut out);
     let refused_gem_sites: crate::det::HashSet<_> = out.iter().filter_map(|diagnostic| {
@@ -2098,6 +2106,7 @@ pub fn diagnose_with_coverage(app: &App) -> (Vec<Diagnostic>, PreloadCoverage) {
             }
         }
     }
+    super::attribution::explain_excluded_constants(&mut out, app);
     (out, coverage)
 }
 
@@ -2475,6 +2484,13 @@ fn regexp_call_refusal(expr: &Expr, out: &mut Vec<Diagnostic>) {
     }
 }
 
+/// Whether `expr` alone reports an error.
+pub(crate) fn has_errors(expr: &Expr) -> bool {
+    let mut out = Vec::new();
+    diagnose_expr(expr, &mut out);
+    out.iter().any(|d| d.severity == crate::diagnostic::Severity::Error)
+}
+
 fn diagnose_expr(expr: &Expr, out: &mut Vec<Diagnostic>) {
     diagnose_expr_in(expr, out, true)
 }
@@ -2640,12 +2656,13 @@ fn diagnose_expr_in(expr: &Expr, out: &mut Vec<Diagnostic>, value_used: bool) {
             "constant",
             expr.span,
             "ruby_name_error",
-            "a constant no gem of the app, Ruby or the app defines, read where the code rescues or tests for its absence: Ruby raises NameError there, and so does this".to_string(),
+            "a constant that no gem of the app, Ruby or the app defines where this read looks for it: Ruby raises NameError there, and so does this".to_string(),
         ));
     }
     match &*expr.node {
         ExprNode::Ivar { name } => {
-            if is_unknown_ty(expr.ty.as_ref()) {
+            // Not a generated reader's: an `attr_reader` left as written is not reported either.
+            if is_unknown_ty(expr.ty.as_ref()) && !expr.span.is_synthetic() {
                 let kind = DiagnosticKind::IvarUnresolved { name: name.clone() };
                 out.push(Diagnostic {
                     span: expr.span,

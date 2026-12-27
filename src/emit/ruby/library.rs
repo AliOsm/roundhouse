@@ -469,22 +469,10 @@ pub(super) fn emit_library_class_decls(app: &App) -> Vec<EmittedFile> {
                     crate::lower::model_to_library::build_methods(m, &app.models, &app.schema, &Default::default())
                 });
                 LibraryClass {
-                    name: m.name.clone(),
-                    is_module: false,
                     parent: m.parent.clone(),
-                    parent_span: Default::default(),
                     includes: crate::analyze::model_includes(m),
-                    include_spans: Vec::new(),
-                    include_statements: Vec::new(),
-                    ran: Vec::new(),
                     methods,
-                    nullable_columns: Default::default(),
-                    origin: None,
-                    constants: Vec::new(),
-                    conditional_definitions: Vec::new(),
-                    unknown_calls: Vec::new(),
-                    class_ivar_initializers: Vec::new(),
-                    unopened_name_segments: Default::default(),
+                    ..LibraryClass::new(m.name.clone())
                 }
             })
             .collect();
@@ -4144,7 +4132,8 @@ pub(crate) fn emit_relation_scope_delegates(app: &App) -> Option<EmittedFile> {
     // rest, whatever built the relation: campfire's
     // `Current.user.reachable_messages.search(q).last_page_of_matches(n)`
     // is a through-association, with no foreign key to seed from.
-    let assocs = crate::lower::scope_chain::build_assoc_registry_for_app(app);
+    let mut assocs = crate::lower::scope_chain::build_assoc_registry_for_app(app);
+    assocs.runtime_ranges = true;
     let (assoc_class_methods, _) =
         crate::lower::scope_chain::survey_assoc_class_methods(app, &assocs, &scopes);
     let mut class_methods: std::collections::BTreeMap<
@@ -4695,7 +4684,8 @@ pub(crate) fn apply_scope_lowering(lcs: &mut [LibraryClass], app: &App) {
     drop(_span);
     let _span = crate::timings::begin("scope lowering: registries");
     let scopes = crate::lower::scope_chain::build_scope_registry(&app.models);
-    let assocs = crate::lower::scope_chain::build_assoc_registry_for_app(app);
+    let mut assocs = crate::lower::scope_chain::build_assoc_registry_for_app(app);
+    assocs.runtime_ranges = true;
     let query_arguments = crate::lower::scope_chain::query_arguments::QueryArguments::build(app);
     // Class methods reached THROUGH an association (`user.sessions
     // .start!`) — demand-gated on the call sites this app actually
@@ -4917,7 +4907,8 @@ pub(crate) fn apply_scope_lowering(lcs: &mut [LibraryClass], app: &App) {
                     && !m.params.iter().any(|p| p.as_str() == "__rel")
                 {
                     if !insert_rel_param(m, &rel_param, &lc.name) { continue; }
-                    crate::lower::scope_chain::rewrite_scope_body(
+                    // Not `rewrite_scope_body`: ingest qualified this method's bare `where` with the model, which there is a fresh relation (#670).
+                    crate::lower::scope_chain::rewrite_assoc_scope_body(
                         &mut m.body,
                         &lc.name,
                         &rel_param,
@@ -4925,7 +4916,6 @@ pub(crate) fn apply_scope_lowering(lcs: &mut [LibraryClass], app: &App) {
                         &models,
                         &assocs,
                         &unique_keys,
-                        None,
                     );
                 }
             }
@@ -6156,13 +6146,14 @@ pub(crate) fn apply_has_one_builders(lcs: &mut Vec<LibraryClass>, app: &App) {
     let mut generated: Vec<LibraryClass> = Vec::new();
     for lc in lcs.iter_mut() {
         let Some(model) = app.models.iter().find(|m| m.name == lc.name) else { continue };
-        let mut assocs: Vec<(Symbol, ClassId, Symbol, Symbol, Option<Symbol>, Option<Symbol>, Span)> = Vec::new();
+        let mut assocs: Vec<(Symbol, ClassId, Symbol, Symbol, Option<Symbol>, Option<Symbol>, crate::dialect::Dependent, Span)> = Vec::new();
         for (span, assoc) in model.spanned_associations() {
             let Association::HasOne {
                 name,
                 target,
                 foreign_key,
                 as_interface,
+                dependent,
                 through: None,
                 ..
             } = assoc
@@ -6188,20 +6179,47 @@ pub(crate) fn apply_has_one_builders(lcs: &mut Vec<LibraryClass>, app: &App) {
                 owner_key,
                 as_interface.clone(),
                 inverse,
+                dependent.clone(),
                 span,
             ));
         }
-        if assocs.is_empty() {
+        let belongs = belongs_to_builders(model, app);
+        if assocs.is_empty() && belongs.is_empty() {
             continue;
         }
         let owner = model.name.0.as_str();
         let mut module: Option<LibraryClass> = None;
-        for (name, target, fk, owner_key, as_interface, inverse, span) in assocs {
+        let mut sources: Vec<(String, Span)> = Vec::new();
+        for (name, target, fk, owner_key, as_interface, inverse, dependent, span) in assocs {
             let n = name.as_str();
             let fk = fk.as_str();
             let owner_key = owner_key.as_str();
             let target_const = target.0.as_str().trim_start_matches("::");
-            let poly_line = match as_interface {
+            let nulled = |value: &str, ty: &str| {
+                let kind = as_interface.as_ref().map(|i| format!("; old.{}_type = {ty}", i.as_str())).unwrap_or_default();
+                format!("old.{fk} = {value}{kind}")
+            };
+            // Rails' `remove_target!`, whose `else` takes `:destroy_async` and the `restrict_with_*` kinds too.
+            let remove_old = match dependent {
+                crate::dialect::Dependent::Destroy => "      old.destroy\n".to_string(),
+                crate::dialect::Dependent::Delete => "      old.delete\n".to_string(),
+                _ => format!(
+                    "      {}\n\
+                     \x20     if persisted? && !old.save\n\
+                     \x20       {}\n\
+                     \x20       raise ActiveRecord::RecordNotSaved, \"Failed to remove the existing associated {n}. The record failed to save after its foreign key was set to nil.\"\n\
+                     \x20     end\n",
+                    nulled("nil", "nil"),
+                    nulled(&format!("self.{owner_key}"), &format!("{owner:?}")),
+                ),
+            };
+            // Saved with the owner by `ingest::has_one_write`'s hook, where the model has one.
+            let held_line = if model.methods().any(|m| m.name.as_str() == format!("__written_{n}_save")) {
+                format!("    @__written_{n} = true\n")
+            } else {
+                String::new()
+            };
+            let poly_line = match &as_interface {
                 Some(intf) => format!("    merged[:{}_type] = {:?}\n", intf.as_str(), owner),
                 None => String::new(),
             };
@@ -6216,10 +6234,23 @@ pub(crate) fn apply_has_one_builders(lcs: &mut Vec<LibraryClass>, app: &App) {
                 ),
                 None => String::new(),
             };
+            let unstage = unstage_nested(model, n);
             let mut src = String::new();
             // Not the model class itself: as Rails' GeneratedAssociationMethods, a module the model includes first, so
             // the model's own def and its concerns override a builder and reach it through `super`.
             let _ = writeln!(src, "module {owner}::GeneratedAssociationMethods");
+            let _ = write!(
+                src,
+                "  def __replace_{n}(record)\n\
+                 \x20   old = @{n}_loaded ? @{n}_cache : self.{n}\n\
+                 \x20   if !old.nil? && old.persisted? && !old.destroyed? && (record.new_record? || old.id != record.id)\n\
+                 {remove_old}\
+                 \x20   end\n\
+                 \x20   @{n}_cache = record\n\
+                 \x20   @{n}_loaded = true\n\
+                 \x20   nil\n\
+                 \x20 end\n\n"
+            );
             let _ = write!(
                 src,
                 "  def build_{n}(attrs = ActiveRecord::Base::EMPTY_ATTRS, **kwargs)\n\
@@ -6230,11 +6261,12 @@ pub(crate) fn apply_has_one_builders(lcs: &mut Vec<LibraryClass>, app: &App) {
                  \x20   record = ::{target_const}.new(merged)\n\
                  {inverse_line}\
                  \x20   yield(record) if block_given?\n\
-                 \x20   @{n}_cache = record\n\
-                 \x20   @{n}_loaded = true\n\
+                 \x20   __replace_{n}(record)\n\
+                 {held_line}\
                  \x20   record\n\
                  \x20 end\n\n\
                  \x20 def create_{n}(attrs = ActiveRecord::Base::EMPTY_ATTRS, **kwargs)\n\
+                 \x20   raise ActiveRecord::RecordNotSaved, \"You cannot call create unless the parent is saved\" unless persisted?\n\
                  \x20   merged = attrs.nil? ? {{}} : attrs.to_h.dup\n\
                  \x20   merged.merge!(kwargs) unless kwargs.empty?\n\
                  \x20   merged[:{fk}] = self.{owner_key}\n\
@@ -6243,11 +6275,11 @@ pub(crate) fn apply_has_one_builders(lcs: &mut Vec<LibraryClass>, app: &App) {
                  {inverse_line}\
                  \x20   yield(record) if block_given?\n\
                  \x20   record.save\n\
-                 \x20   @{n}_cache = record\n\
-                 \x20   @{n}_loaded = true\n\
+                 \x20   __replace_{n}(record)\n\
                  \x20   record\n\
                  \x20 end\n\n\
                  \x20 def create_{n}!(attrs = ActiveRecord::Base::EMPTY_ATTRS, **kwargs)\n\
+                 \x20   raise ActiveRecord::RecordNotSaved, \"You cannot call create unless the parent is saved\" unless persisted?\n\
                  \x20   merged = attrs.nil? ? {{}} : attrs.to_h.dup\n\
                  \x20   merged.merge!(kwargs) unless kwargs.empty?\n\
                  \x20   merged[:{fk}] = self.{owner_key}\n\
@@ -6255,18 +6287,29 @@ pub(crate) fn apply_has_one_builders(lcs: &mut Vec<LibraryClass>, app: &App) {
                  \x20   record = ::{target_const}.new(merged)\n\
                  {inverse_line}\
                  \x20   yield(record) if block_given?\n\
-                 \x20   raise ActiveRecord::RecordInvalid, record unless record.save\n\
-                 \x20   @{n}_cache = record\n\
-                 \x20   @{n}_loaded = true\n\
+                 \x20   saved = record.save\n\
+                 \x20   __replace_{n}(record)\n\
+                 \x20   raise ActiveRecord::RecordInvalid, record unless saved\n\
                  \x20   record\n\
                  \x20 end\n\n\
                  \x20 def reload_{n}\n\
+                 {unstage}\
                  \x20   @{n}_loaded = false\n\
                  \x20   @{n}_cache = nil\n\
                  \x20   {n}\n\
+                 \x20 end\n\n\
+                 \x20 def reset_{n}\n\
+                 {unstage}\
+                 \x20   @{n}_loaded = false\n\
+                 \x20   @{n}_cache = nil\n\
+                 \x20   nil\n\
                  \x20 end\n\
                  end\n"
             );
+            sources.push((src, span));
+        }
+        sources.extend(belongs);
+        for (src, span) in sources {
             let (parsed, diags) = crate::ingest::prism::scope(|| {
                 crate::ingest::ingest_library_classes(src.as_bytes(), "<has_one_builders>")
             });
@@ -6299,21 +6342,113 @@ pub(crate) fn apply_has_one_builders(lcs: &mut Vec<LibraryClass>, app: &App) {
     lcs.extend(generated);
 }
 
+/// What `<name>_attributes=` staged for the owner's save, dropped with the target a reset or reload leaves behind.
+fn unstage_nested(model: &crate::dialect::Model, n: &str) -> String {
+    if !model.methods().any(|m| m.name.as_str() == format!("__nested_{n}_save")) {
+        return String::new();
+    }
+    ["", "_built", "_destroy", "_replaced"].iter().map(|slot| format!("    @__nested_{n}{slot} = nil\n")).collect()
+}
+
+/// A belongs_to's `build_<name>`, `create_<name>`, `create_<name>!`, `reload_<name>` and `reset_<name>`, as modules of
+/// source. The writer holds an unsaved record and the owner's save saves it (`apply_belongs_to_autosave`).
+fn belongs_to_builders(model: &crate::dialect::Model, app: &App) -> Vec<(String, Span)> {
+    use crate::dialect::Association;
+    let owner = model.name.0.as_str();
+    let mut out: Vec<(Symbol, String, Span)> = Vec::new();
+    for (span, assoc) in model.spanned_associations() {
+        // Not one with a scope: Rails gives what it builds the scope's attributes too.
+        let Association::BelongsTo { name, target, polymorphic: false, scope: None, .. } = assoc else { continue };
+        let n = name.as_str();
+        // Not through an app's own writer: Rails' builders go to the association itself.
+        if !names_a_builder(&app.sources, n)
+            || crate::lower::model_to_library::associations::model_defines_instance_method(model, &Symbol::from(format!("{n}=")))
+        {
+            continue;
+        }
+        let target = target.0.as_str().trim_start_matches("::");
+        let unstage = unstage_nested(model, n);
+        let built = format!(
+            "    merged = attrs.nil? ? {{}} : attrs.to_h.dup\n\
+             \x20   merged.merge!(kwargs) unless kwargs.empty?\n\
+             \x20   record = ::{target}.new(merged)\n\
+             \x20   yield(record) if block_given?\n"
+        );
+        let src = format!(
+            "module {owner}::GeneratedAssociationMethods\n\
+             \x20 def build_{n}(attrs = ActiveRecord::Base::EMPTY_ATTRS, **kwargs)\n\
+             {built}\
+             \x20   self.{n} = record\n\
+             \x20   record\n\
+             \x20 end\n\n\
+             \x20 def create_{n}(attrs = ActiveRecord::Base::EMPTY_ATTRS, **kwargs)\n\
+             {built}\
+             \x20   record.save\n\
+             \x20   self.{n} = record\n\
+             \x20   record\n\
+             \x20 end\n\n\
+             \x20 def create_{n}!(attrs = ActiveRecord::Base::EMPTY_ATTRS, **kwargs)\n\
+             {built}\
+             \x20   saved = record.save\n\
+             \x20   self.{n} = record\n\
+             \x20   raise ActiveRecord::RecordInvalid, record unless saved\n\
+             \x20   record\n\
+             \x20 end\n\n\
+             \x20 def reload_{n}\n\
+             {unstage}\
+             \x20   @{n}_loaded = false\n\
+             \x20   @{n}_cache = nil\n\
+             \x20   {n}\n\
+             \x20 end\n\n\
+             \x20 def reset_{n}\n\
+             {unstage}\
+             \x20   @{n}_loaded = false\n\
+             \x20   @{n}_cache = nil\n\
+             \x20   false\n\
+             \x20 end\n\
+             end\n"
+        );
+        out.retain(|(earlier, ..)| *earlier != *name);
+        out.push((name.clone(), src, span));
+    }
+    out.into_iter().map(|(_, src, span)| (src, span)).collect()
+}
+
+/// Whether the app's source names one of `<name>`'s builders. The text, not the calls: a callback names it by a Symbol,
+/// and `send("build_#{kind}")` names any.
+fn names_a_builder(sources: &[crate::span::SourceFile], name: &str) -> bool {
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    ["build_", "create_", "reload_", "reset_"].iter().any(|prefix| {
+        let built = format!("{prefix}{name}");
+        // `"build_#{kind}"`, `"build_" + kind`, `"build_%s"`.
+        let made = ["#{", "\"", "'", "%s"].map(|rest| format!("{prefix}{rest}"));
+        sources.iter().any(|source| {
+            // Not the end of a longer word (chatwoot's `"snapshot_build_#{result}"`).
+            made.iter().any(|name| source.text.match_indices(name).any(|(at, _)| !source.text[..at].ends_with(word)))
+                || source.text.match_indices(&built).any(|(at, _)| {
+                    !source.text[at + built.len()..].starts_with(word) && !source.text[..at].ends_with(word)
+                })
+        })
+    })
+}
+
 pub(crate) fn apply_belongs_to_autosave(lcs: &mut [LibraryClass], app: &App) {
     use crate::dialect::Association;
 
     for lc in lcs.iter_mut() {
         let Some(model) = app.models.iter().find(|m| m.name == lc.name) else { continue };
-        let names: Vec<(Symbol, Symbol)> = model
-            .associations()
-            .filter_map(|a| match a {
+        let names: Vec<(Symbol, Symbol, bool)> = model
+            .spanned_associations()
+            .filter_map(|(span, a)| match a {
                 Association::BelongsTo { name, foreign_key, .. } => {
-                    Some((name.clone(), foreign_key.clone()))
+                    // `autosave: false`: the target is held, and never saved for the owner.
+                    let saves = !crate::ingest::nested_attributes::declares_no_autosave(&app.sources, span);
+                    Some((name.clone(), foreign_key.clone(), saves))
                 }
                 _ => None,
             })
             .collect();
-        for (name, fk) in names {
+        for (name, fk, saves) in names {
             let writer = Symbol::from(format!("{}=", name.as_str()));
             let Some(w) = lc
                 .methods
@@ -6347,6 +6482,14 @@ pub(crate) fn apply_belongs_to_autosave(lcs: &mut [LibraryClass], app: &App) {
                 continue;
             }
             let span = else_branch.span;
+            // `@shop_code = value.code`: the key the writer takes, which `primary_key:` names.
+            let key = match &*else_branch.node {
+                ExprNode::Assign { value, .. } => match &*value.node {
+                    ExprNode::Send { recv: Some(_), method, args, .. } if args.is_empty() => method.clone(),
+                    _ => Symbol::from("id"),
+                },
+                _ => Symbol::from("id"),
+            };
             let stash = stash_target(&name, span);
             if whole || keyed_switch {
                 let assign = else_branch.clone();
@@ -6360,8 +6503,10 @@ pub(crate) fn apply_belongs_to_autosave(lcs: &mut [LibraryClass], app: &App) {
             let skips_marked = [format!("__autosave_{}_save", name.as_str()), format!("__nested_{}_save", name.as_str())]
                 .iter()
                 .any(|hook| lc.methods.iter().any(|m| m.name.as_str() == hook));
-            lc.methods.push(autosave_method(&lc.name, &name, &fk, keyed_switch || sequence, skips_marked));
-            fold_autosave_call_into_hook(&mut lc.methods, &lc.name, &name);
+            if saves {
+                lc.methods.push(autosave_method(&lc.name, &name, &fk, &key, keyed_switch || sequence, skips_marked));
+                fold_autosave_call_into_hook(&mut lc.methods, &lc.name, &name);
+            }
             guard_default_on_reader(&mut lc.methods, &name, &fk);
             route_init_through_writer(lc, &name, &fk);
         }
@@ -6541,6 +6686,7 @@ fn autosave_method(
     owner: &ClassId,
     name: &Symbol,
     fk: &Symbol,
+    key: &Symbol,
     rekey_through_writer: bool,
     skips_marked: bool,
 ) -> crate::dialect::MethodDef {
@@ -6577,12 +6723,19 @@ fn autosave_method(
             parenthesized: false,
         }),
     });
+    // Not the empty key alone: an unsaved target may have its key already (`Shop.new(id: 5)`, a `primary_key: :code`).
+    let unsaved = syn(ExprNode::BoolOp {
+        op: crate::expr::BoolOpKind::Or,
+        surface: crate::expr::BoolOpSurface::default(),
+        left: fk_zero,
+        right: send(cache(), "new_record?"),
+    });
     let cond = and(
         and(
             syn(ExprNode::Ivar { name: Symbol::from(format!("{}_loaded", name.as_str())) }),
-            fk_zero,
+            send(send(cache(), "nil?"), "!"),
         ),
-        send(send(cache(), "nil?"), "!"),
+        unsaved,
     );
     let cond = if skips_marked { and(cond, send(send(cache(), "marked_for_destruction?"), "!")) } else { cond };
     let body = syn(ExprNode::If {
@@ -6600,7 +6753,7 @@ fn autosave_method(
                 } else {
                     syn(ExprNode::Assign {
                         target: LValue::Ivar { name: fk.clone() },
-                        value: send(cache(), "id"),
+                        value: send(cache(), key.as_str()),
                     })
                 },
             ],
@@ -6815,7 +6968,11 @@ impl<'a> HopRegistries<'a> {
         HopRegistries {
             scopes: crate::lower::scope_chain::build_scope_registry(&app.models),
             models: crate::lower::scope_chain::model_set(&app.models),
-            assocs: crate::lower::scope_chain::build_assoc_registry_for_app(app),
+            assocs: {
+                let mut assocs = crate::lower::scope_chain::build_assoc_registry_for_app(app);
+                assocs.runtime_ranges = true;
+                assocs
+            },
             unique_keys: crate::lower::scope_chain::build_unique_keys(app),
             own_readers: crate::lower::scope_chain::OwnReaders::new(app),
         }
@@ -12247,6 +12404,7 @@ fn is_chain_preserving_method(method: &str) -> bool {
             | "order"
             | "reorder"
             | "rewhere"
+            | "in_order_of"
             | "unscope"
             | "unscoped"
             | "limit"
@@ -13767,6 +13925,69 @@ fn parse_memo_ivar(col: &Symbol) -> Symbol {
     Symbol::from(format!("__t_{}", col.as_str()))
 }
 
+/// Not nil on a loaded row where a subclass's or module's `initialize` runs before the columns are written: it may read one.
+pub(crate) fn apply_loaded_row_seeds(lcs: &mut [LibraryClass], app: &App) {
+    use crate::dialect::MethodReceiver;
+    let defines = |name: &ClassId| {
+        app.library_classes.iter().any(|lc| {
+            &lc.name == name && lc.methods.iter().any(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == "initialize" && !m.name_span.is_synthetic())
+        })
+    };
+    let runs_app_code = |class: &ClassId| {
+        defines(class)
+            || app.library_classes.iter().any(|lc| &lc.name == class && lc.includes.iter().any(defines))
+            || app.module_mixins.iter().any(|mixin| mixin.target.as_str() == class.0.as_str() && defines(&ClassId(mixin.module.clone())))
+    };
+    let mut bases = crate::lower::sti_bases(app);
+    bases.extend(crate::lower::plain_subclass_bases(app));
+    for model in &app.models {
+        let Some(table) = app.schema.tables.get(&model.table.0) else { continue };
+        let runs = runs_app_code(&model.name)
+            || crate::analyze::model_prepends(model).iter().any(defines)
+            || bases.iter().any(|(sub, base)| base == &model.name && runs_app_code(sub));
+        if !runs {
+            continue;
+        }
+        let seeds: Vec<String> = table
+            .columns
+            .iter()
+            .filter(|c| c.nil_until_saved && !c.primary_key && !c.array && c.in_database.is_none() && !model.enums.contains_key(&c.name))
+            .filter_map(|c| {
+                use crate::schema::ColumnType;
+                let empty = match c.col_type {
+                    ColumnType::String { .. } | ColumnType::Text => "\"\"",
+                    ColumnType::Integer | ColumnType::BigInt => "0",
+                    ColumnType::Float | ColumnType::Decimal { .. } => "0.0",
+                    ColumnType::Boolean => "false",
+                    _ => return None,
+                };
+                Some(format!("    @{} = {empty}\n", c.name.as_str()))
+            })
+            .collect();
+        let Some(lc) = lcs.iter_mut().find(|lc| lc.name == model.name).filter(|_| !seeds.is_empty()) else { continue };
+        // A fiber-local, not an argument to `new`: the app's `initialize` may take none.
+        let source = format!(
+            "def enter\n  Thread.current[:__rh_loading_row] = true\nend\ndef seed\n  if Thread.current[:__rh_loading_row]\n    Thread.current[:__rh_loading_row] = nil\n{}  end\nend\ndef leave\n  Thread.current[:__rh_loading_row] = nil\nend\n",
+            seeds.concat()
+        );
+        let parsed = crate::runtime_src::parse_methods(&source).expect("the loaded row's seeds parse");
+        let [enter, seed, leave] = &parsed[..] else { unreachable!("three methods") };
+        for method in lc.methods.iter_mut().filter(|m| m.name_span.is_synthetic()) {
+            let ExprNode::Seq { exprs } = &mut *method.body.node else { continue };
+            match (method.receiver, method.name.as_str()) {
+                (MethodReceiver::Instance, "initialize") => exprs.push(seed.body.clone()),
+                (MethodReceiver::Class, "from_stmt" | "from_row") => {
+                    exprs.insert(0, enter.body.clone());
+                    // Where an aliased `initialize` left it set.
+                    let last = exprs.len() - 1;
+                    exprs.insert(last, leave.body.clone());
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
 /// Is this body exactly `ActiveSupport.parse_db_time(<anything>)` —
 /// the synthesized temporal-reader shape?
 fn is_parse_db_time_body(body: &Expr) -> bool {
@@ -13784,7 +14005,7 @@ fn is_parse_db_time_body(body: &Expr) -> bool {
 /// non-nilable fields — but on the Ruby tree that turns NULL into 0/""
 /// and breaks Rails semantics: `group_by(&:invited_by_user_id)[nil]`
 /// finds no root users (the /u tree renders empty), `banned_at?` is
-/// true for everyone. For NULLABLE columns, and the primary key a
+/// true for everyone. For columns a record may hold nil, and the primary key a
 /// `select` may leave out, rewrite the slot assign to
 /// `row["col"].nil? ? nil : <original coercion>`.
 ///
@@ -13826,9 +14047,12 @@ pub(crate) fn apply_hydration_nil_lowering(lcs: &mut [LibraryClass], app: &App) 
         if nullable_fks.is_empty() {
             continue;
         }
+        // Not a NOT NULL key's guard, which its reader already writes for nil too.
+        let widened: BTreeSet<Symbol> =
+            nullable_fks.iter().filter(|n| table.columns.iter().any(|c| c.name == **n && !c.refuses_null())).cloned().collect();
         if let Some(lc) = lcs.iter_mut().find(|lc| lc.name == model.name) {
             for m in &mut lc.methods {
-                widen_fk_zero_guards(&mut m.body, &nullable_fks);
+                widen_fk_zero_guards(&mut m.body, &widened);
                 // Polymorphic readers dispatch on the type discriminator,
                 // so they have no zero-sentinel guard to widen. Guard their
                 // nullable FK here too, before any key-typed adapter call.
@@ -14857,22 +15081,9 @@ fn synthesize_module_lc(
         })
         .collect();
     LibraryClass {
-        name: module_id,
         is_module: true,
-        parent: None,
-        parent_span: Default::default(),
-        includes: Vec::new(),
-        include_spans: Vec::new(),
-        include_statements: Vec::new(),
-        ran: Vec::new(),
         methods,
-        nullable_columns: Vec::new(),
-        unopened_name_segments: Vec::new(),
-        origin: None,
-        constants: Vec::new(),
-        conditional_definitions: Vec::new(),
-        unknown_calls: Vec::new(),
-        class_ivar_initializers: Vec::new(),
+        ..LibraryClass::new(module_id)
     }
 }
 
@@ -18408,8 +18619,8 @@ fn app_extension_calls<'a>(lc: &'a LibraryClass, app: &App, classes: &'a [Librar
         // source span `written_names` could resolve).
         // A rooted `::M` names the top-level M only: drop the empty
         // leading segment for the lookup and skip the nested guess.
-        let rooted = path.first().is_some_and(|s| s.as_str().is_empty());
-        let written = path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("::");
+        let rooted = path.len() > 1 && path.first().is_some_and(|s| matches!(s.as_str(), "" | "Object"));
+        let written = path.iter().skip(usize::from(rooted)).map(|s| s.as_str()).collect::<Vec<_>>().join("::");
         let nested = if rooted { written.clone() } else { format!("{}::{written}", lc.name.0.as_str()) };
         match NameIndex::current(app).filter(|index| index.covers(classes)) {
             Some(index) => index.library_classes.get(&written).into_iter().flatten()
@@ -19004,6 +19215,9 @@ fn require_path_for_body_const(
             && class.constants.iter().any(|(name, _)| name.as_str() == path[1]))
     {
         return Some("app/models/object".to_string());
+    }
+    if first == "Object" && path.len() > 1 {
+        return require_path_for_body_const(&path[1..], app, classes, self_name);
     }
     // A nested class of THIS class is still a different file:
     // `Sound::Image` lives at app/models/sound/image.rb even though the
@@ -20062,20 +20276,36 @@ fn apply_string_keyed_attrs_lowering(lcs: &mut [LibraryClass], app: &App) {
 /// human_attribute_name` folds a literal attribute; the runtime's ActiveRecord::Base answer humanizes, which is
 /// Rails' too where the locale names no attribute, so only a model whose locale names one gets its own.
 fn apply_dynamic_human_attribute_name(lcs: &mut [LibraryClass], app: &App) {
+    let quoted = super::expr::ruby_quoted;
+    let index = crate::analyze::SourceMethodIndex::new(app);
     for model in &app.models {
-        let names = model.i18n.translated_attribute_names();
-        if names.is_empty() {
+        let locales = model.i18n.attribute_names_by_locale(&app.i18n);
+        if locales.iter().all(|(_, _, names)| names.is_empty()) {
             continue;
         }
         let Some(lc) = lcs.iter_mut().find(|lc| lc.name == model.name) else { continue };
-        if lc.methods.iter().any(|m| m.receiver == MethodReceiver::Class && m.name.as_str() == "human_attribute_name") {
+        if lc.methods.iter().any(|m| m.receiver == MethodReceiver::Class && m.name.as_str() == "human_attribute_name")
+            || index.class_method(&model.name, "human_attribute_name")
+        {
             continue;
         }
-        let arms: String = names.iter().map(|(attr, name)| format!("    when {} then {}\n", super::expr::ruby_quoted(attr), super::expr::ruby_quoted(name))).collect();
-        let default_loc = super::expr::ruby_quoted(&app.i18n.locale);
-        let src = format!(
-            "def self.human_attribute_name(attr, options = {{}})\n  if defined?(::I18n) && ::I18n.respond_to?(:runtime_lookup) && ::I18n.respond_to?(:locale) && ::I18n.locale.to_s != {default_loc}\n    return super\n  end\n  case attr.to_s\n{arms}  else ActiveSupport.humanize(attr.to_s.tr(\".\", \"_\"))\n  end\nend\n"
-        );
+        let mut src = String::from("def self.human_attribute_name(attr, options = {})\n  loc = ::I18n.locale_name(options[:locale])\n  key = attr.to_s\n");
+        for (at, (locale, env, names)) in locales.iter().enumerate() {
+            let env = env.as_ref().map_or_else(String::new, |env| format!(" && Rails.env.to_s == {}", quoted(env)));
+            src.push_str(&format!("  {} loc == {}{env}\n", if at == 0 { "if" } else { "elsif" }, quoted(locale)));
+            if !names.is_empty() {
+                src.push_str("    case key\n");
+                for (attr, name) in names {
+                    src.push_str(&format!("    when {} then return {}\n", quoted(attr), quoted(name)));
+                }
+                src.push_str("    end\n");
+            }
+        }
+        // Not `super` in a form object, which has no Active Record above it.
+        src.push_str(match model.i18n.scope.as_str() {
+            "activemodel" => "  end\n  fallback = options[:default]\n  return fallback.to_s if fallback\n  ActiveSupport.humanize(key.tr(\".\", \"_\"))\nend\n",
+            _ => "  end\n  super\nend\n",
+        });
         let Ok(mut methods) = crate::runtime_src::parse_methods(&src) else { continue };
         for m in &mut methods {
             m.receiver = MethodReceiver::Class;

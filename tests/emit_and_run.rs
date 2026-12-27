@@ -153,6 +153,14 @@ mod singleton_url_options;
 mod layout_controller_name_app;
 #[path = "emit_and_run/layout_controller_name.rs"]
 mod layout_controller_name;
+#[path = "emit_and_run/app_helpers.rs"]
+mod app_helpers;
+#[path = "support/app_helpers_app.rs"]
+mod app_helpers_app;
+#[path = "support/record_time_iso8601_app.rs"]
+mod record_time_iso8601_app;
+#[path = "emit_and_run/view_request.rs"]
+mod view_request;
 #[path = "emit_and_run/current_page.rs"]
 mod current_page;
 #[path = "emit_and_run/strict_json_render_escape.rs"]
@@ -239,6 +247,54 @@ mod framework_surface_rest;
 mod rails_cache_entries_app;
 #[path = "emit_and_run/rails_cache_entries.rs"]
 mod rails_cache_entries;
+#[path = "support/habtm_app.rs"]
+mod habtm_app;
+#[path = "emit_and_run/habtm.rs"]
+mod habtm;
+#[path = "support/condition_forms_app.rs"]
+mod condition_forms_app;
+#[path = "emit_and_run/condition_forms.rs"]
+mod condition_forms;
+#[path = "support/collection_writes_app.rs"]
+mod collection_writes_app;
+#[path = "emit_and_run/collection_writes.rs"]
+mod collection_writes;
+#[path = "support/sti_belongs_to_app.rs"]
+mod sti_belongs_to_app;
+#[path = "emit_and_run/sti_belongs_to.rs"]
+mod sti_belongs_to;
+#[path = "support/message_translations_app.rs"]
+mod message_translations_app;
+#[path = "emit_and_run/message_translations.rs"]
+mod message_translations;
+#[path = "support/in_order_of_app.rs"]
+mod in_order_of_app;
+#[path = "emit_and_run/in_order_of.rs"]
+mod in_order_of;
+#[path = "support/attribute_present_app.rs"]
+mod attribute_present_app;
+#[path = "emit_and_run/attribute_present.rs"]
+mod attribute_present;
+#[path = "support/has_one_replace_app.rs"]
+mod has_one_replace_app;
+#[path = "emit_and_run/has_one_replace.rs"]
+mod has_one_replace;
+#[path = "support/find_by_sql_app.rs"]
+mod find_by_sql_app;
+#[path = "emit_and_run/find_by_sql.rs"]
+mod find_by_sql;
+#[path = "support/belongs_to_default_app.rs"]
+mod belongs_to_default_app;
+#[path = "emit_and_run/belongs_to_default.rs"]
+mod belongs_to_default;
+#[path = "support/account_errors_app.rs"]
+mod account_errors_app;
+#[path = "emit_and_run/account_errors.rs"]
+mod account_errors;
+#[path = "support/autosave_order_app.rs"]
+mod autosave_order_app;
+#[path = "emit_and_run/autosave_order.rs"]
+mod autosave_order;
 #[path = "support/time_zone_readers_app.rs"]
 mod time_zone_readers_app;
 #[path = "emit_and_run/time_zone_readers.rs"]
@@ -247,6 +303,18 @@ mod time_zone_readers;
 mod slot_text_app;
 #[path = "emit_and_run/slot_text.rs"]
 mod slot_text;
+#[path = "support/enum_values_app.rs"]
+mod enum_values_app;
+#[path = "emit_and_run/enum_values.rs"]
+mod enum_values;
+#[path = "support/relation_queries_app.rs"]
+mod relation_queries_app;
+#[path = "emit_and_run/relation_queries.rs"]
+mod relation_queries;
+#[path = "support/active_model_validation_app.rs"]
+mod active_model_validation_app;
+#[path = "emit_and_run/active_model_validation.rs"]
+mod active_model_validation;
 #[path = "support/time_current_zone_app.rs"]
 mod time_current_zone_app;
 #[path = "emit_and_run/time_current_zone.rs"]
@@ -279,6 +347,10 @@ mod after_initialize;
 mod csv_parse_app;
 #[path = "emit_and_run/csv_parse.rs"]
 mod csv_parse;
+#[path = "support/closure_tree_app.rs"]
+mod closure_tree_app;
+#[path = "emit_and_run/closure_tree.rs"]
+mod closure_tree;
 #[path = "emit_and_run/discard.rs"]
 mod discard;
 #[path = "emit_and_run/callback_abort.rs"]
@@ -305,6 +377,10 @@ mod record_reads_per_row;
 mod sanitize_sql_cruby;
 #[path = "emit_and_run/errors_created_on_first_read.rs"]
 mod errors_created_on_first_read;
+#[path = "support/enum_dirty.rs"]
+mod enum_dirty_contract;
+#[path = "emit_and_run/enum_dirty.rs"]
+mod enum_dirty;
 #[path = "support/dirty_will_change.rs"]
 mod dirty_will_change_contract;
 #[path = "emit_and_run/dirty_will_change.rs"]
@@ -371,6 +447,18 @@ mod human_attribute_name_dynamic;
 mod params_symbol_key_nul;
 #[path = "emit_and_run/boot_with_options.rs"]
 mod boot_with_options;
+#[path = "support/params_sent_nil_app.rs"]
+mod params_sent_nil_app;
+#[path = "emit_and_run/params_sent_nil.rs"]
+mod params_sent_nil;
+#[path = "support/inherited_respond_with_app.rs"]
+mod inherited_respond_with_app;
+#[path = "emit_and_run/inherited_respond_with.rs"]
+mod inherited_respond_with;
+#[path = "support/rack_builder_app.rs"]
+mod rack_builder_app;
+#[path = "emit_and_run/rack_builder.rs"]
+mod rack_builder;
 #[path = "support/params_inherited_json_app.rs"]
 mod params_inherited_json_app;
 #[path = "emit_and_run/params_inherited_json.rs"]
@@ -391,6 +479,14 @@ mod class_param_or_assign;
 mod forwarded_block_reach;
 #[path = "emit_and_run/superclass_respond_to.rs"]
 mod superclass_respond_to;
+#[path = "support/route_files_as_drawn_app.rs"]
+mod route_files_as_drawn_app;
+#[path = "emit_and_run/route_files_as_drawn.rs"]
+mod route_files_as_drawn;
+#[path = "support/forwarded_untyped_param_app.rs"]
+mod forwarded_untyped_param_app;
+#[path = "emit_and_run/forwarded_untyped_param.rs"]
+mod forwarded_untyped_param;
 #[path = "emit_and_run/unresolved_param_rbs.rs"]
 mod unresolved_param_rbs;
 #[path = "emit_and_run/declared_sig_rbs.rs"]
@@ -850,6 +946,8 @@ mod action_mailer_smtp_app;
 mod after_commit_on_list;
 #[path = "support/after_commit_on_list_app.rs"]
 mod after_commit_on_list_app;
+#[path = "emit_and_run/decimal_column_values.rs"]
+mod decimal_column_values;
 #[path = "emit_and_run/decimal_scale.rs"]
 mod decimal_scale;
 #[path = "support/decimal_scale_app.rs"]
@@ -2906,13 +3004,13 @@ fn a_field_with_errors_renders_inside_field_with_errors_on_spinel() {
     field_with_errors_app().run_spinel(FIELD_WITH_ERRORS).assert_passes();
 }
 
-/// An app that replaces `field_error_proc` keeps its form fields as errors.
+/// An app whose own `field_error_proc` is not compiled keeps its form fields as errors.
 #[test]
 fn a_custom_field_error_proc_stays_an_error() {
     let (_emitted, errors) = emit_and_run::real_blog()
         .write(
             "config/initializers/field_error_proc.rb",
-            "Rails.application.config.action_view.field_error_proc = proc { |html_tag, _instance| html_tag }\n",
+            "Rails.application.config.action_view.field_error_proc = proc { |html_tag, instance| instance.object ? html_tag : html_tag }\n",
         )
         .emit(roundhouse::project::BuildTarget::Ruby);
     assert!(errors.iter().any(|e| e.contains("field_error_proc")), "{errors:?}");
@@ -10758,7 +10856,7 @@ fn specialized_date_json_normalizes_unset_nonnullable_storage() {
         .edit("db/schema.rb", "t.date \"due_on\"", "t.date \"due_on\", null: false")
         .run_ruby(r#"
 entry = CalendarEntry.new
-raise entry.due_on_raw.inspect unless entry.due_on_raw == ""
+raise entry.due_on_raw.inspect unless entry.due_on_raw.nil?
 raise entry.due_on.inspect unless entry.due_on.nil?
 raise entry[:due_on].inspect unless entry[:due_on].nil?
 raise "unset Date alias changed" unless entry.shifted_attribute(1).nil?
@@ -12482,22 +12580,23 @@ fn human_attribute_name_runs() {
         .assert_passes();
 }
 
-/// #140 bound `form_with builder: X`'s block param to `X`, which took a
-/// custom builder's own helpers from errors to clean. But the emitted
-/// tree cannot load `X` (no runtime `ActionView::Helpers::FormBuilder`
-/// to subclass), and the view calls `form.marker_field` on a `form`
-/// that no longer exists, because lowering expands the stock builder
-/// inline. Passing needs a builder the emitted view can call; until
-/// then, the honest state is an error in `check`.
+/// An HTML parser drops the newline after `<textarea>`, so Rails writes one of its own.
 #[test]
-#[ignore = "check is clean but the emitted tree fails to load: no runtime FormBuilder, and the inlined form has no builder object (#148)"]
+fn a_tag_builders_textarea_keeps_a_leading_newline() {
+    emit_and_run::real_blog()
+        .run_ruby("got = ActionView::TagBuilder.new.textarea(\"\\nfirst\")\nraise got.inspect unless got == \"<textarea>\\n\\nfirst</textarea>\"\n")
+        .assert_passes();
+}
+
+/// A form's own builder runs its helpers at request time, by `content_tag` and by Rails' `tag` builder (#148).
+#[test]
 fn a_custom_form_builder_runs() {
     emit_and_run::real_blog()
         .write(
             "app/helpers/custom_form_builder.rb",
             "class CustomFormBuilder < ActionView::Helpers::FormBuilder\n  \
                def marker_field(name)\n    \
-                 @template.content_tag(:span, name.to_s, class: \"builder-marker\")\n  \
+                 @template.content_tag(:span, name.to_s, class: \"builder-marker\") + @template.tag.b(name.to_s)\n  \
                end\n\
              end\n",
         )
@@ -17540,6 +17639,20 @@ mod to_json_escapes;
 mod string_to_d;
 #[path = "emit_and_run/helper_text_methods.rs"]
 mod helper_text_methods;
+#[path = "support/render_to_string_html_app.rs"]
+mod render_to_string_html_app;
+#[path = "support/own_field_error_proc_app.rs"]
+mod own_field_error_proc_app;
+#[path = "support/lone_plural_form_app.rs"]
+mod lone_plural_form_app;
+#[path = "support/app_plurals_app.rs"]
+mod app_plurals_app;
+#[path = "emit_and_run/render_to_string_html.rs"]
+mod render_to_string_html;
+#[path = "emit_and_run/own_field_error_proc.rs"]
+mod own_field_error_proc;
+#[path = "emit_and_run/lone_plural_form.rs"]
+mod lone_plural_form;
 #[path = "emit_and_run/pluralize_words.rs"]
 mod pluralize_words;
 #[path = "emit_and_run/javascript_include_tag_extname.rs"]
@@ -22668,6 +22781,14 @@ mod python_nested_modifier_if;
 
 #[path = "emit_and_run/namespaced_class_consts.rs"]
 mod namespaced_class_consts;
+#[path = "support/active_storage_tables_app.rs"]
+mod active_storage_tables_app;
+#[path = "emit_and_run/active_storage_targets.rs"]
+mod active_storage_targets;
+#[path = "support/roda_form_fields_app.rs"]
+mod roda_form_fields_app;
+#[path = "emit_and_run/roda_form_fields.rs"]
+mod roda_form_fields;
 
 #[path = "emit_and_run/boolop_precedence.rs"]
 mod boolop_precedence;
@@ -23641,6 +23762,8 @@ mod class_eval_definer_call;
 mod defined_syntax_operand;
 #[path = "emit_and_run/class_owner_constant_alias.rs"]
 mod class_owner_constant_alias;
+#[path = "emit_and_run/file_alias_uses.rs"]
+mod file_alias_uses;
 #[path = "emit_and_run/migration_repeated_options.rs"]
 mod migration_repeated_options;
 #[path = "emit_and_run/custom_form_builder.rs"]
@@ -23765,6 +23888,8 @@ mod library_concern_included_include;
 mod param_default_constant_rooting;
 #[path = "emit_and_run/compiled_rooted_constants.rs"]
 mod compiled_rooted_constants;
+#[path = "support/serializable_resource_scope_app.rs"]
+mod serializable_resource_scope_app;
 #[path = "emit_and_run/serializable_resource_as_json.rs"]
 mod serializable_resource_as_json;
 #[path = "emit_and_run/belongs_to_target.rs"]
@@ -23779,6 +23904,14 @@ mod has_one_writer;
 mod seed_helpers;
 #[path = "emit_and_run/has_one_attribute.rs"]
 mod has_one_attribute;
+#[path = "support/belongs_to_builders_app.rs"]
+mod belongs_to_builders_app;
+#[path = "emit_and_run/belongs_to_builders.rs"]
+mod belongs_to_builders;
+#[path = "support/guarded_calls_app.rs"]
+mod guarded_calls_app;
+#[path = "emit_and_run/guarded_calls.rs"]
+mod guarded_calls;
 #[path = "emit_and_run/has_one_validate.rs"]
 mod has_one_validate;
 #[path = "emit_and_run/has_many_target.rs"]
@@ -23787,6 +23920,8 @@ mod has_many_target;
 mod has_many_writer;
 #[path = "emit_and_run/association_scopes.rs"]
 mod association_scopes;
+#[path = "emit_and_run/constant_list_growth.rs"]
+mod constant_list_growth;
 #[path = "emit_and_run/association_relation_calls.rs"]
 mod association_relation_calls;
 #[path = "emit_and_run/has_many_cardinality.rs"]
@@ -24091,6 +24226,14 @@ mod eager_load_string_join_order;
 mod enumerate_columns_select;
 #[path = "emit_and_run/integer_bind_key_object.rs"]
 mod integer_bind_key_object;
+#[path = "support/raise_undefined_app.rs"]
+mod raise_undefined_app;
+#[path = "emit_and_run/raise_undefined.rs"]
+mod raise_undefined;
+#[path = "support/nil_range_app.rs"]
+mod nil_range_app;
+#[path = "emit_and_run/nil_range.rs"]
+mod nil_range;
 #[path = "emit_and_run/pluck_enum_labels.rs"]
 mod pluck_enum_labels;
 #[path = "emit_and_run/pluck_sql_string.rs"]
@@ -24826,6 +24969,16 @@ mod delegate_block;
 mod as_json_only_list_app;
 #[path = "emit_and_run/as_json_only_list.rs"]
 mod as_json_only_list;
+#[path = "support/params_symbol_keys_app.rs"]
+mod params_symbol_keys_app;
+#[path = "emit_and_run/params_symbol_keys.rs"]
+mod params_symbol_keys;
+#[path = "support/forbid_raw_params_app.rs"]
+mod forbid_raw_params_app;
+#[path = "emit_and_run/forbid_raw_params.rs"]
+mod forbid_raw_params;
+#[path = "emit_and_run/own_initialize.rs"]
+mod own_initialize;
 #[path = "support/rescue_from_env_guard_app.rs"]
 mod rescue_from_env_guard_app;
 #[path = "emit_and_run/rescue_from_env_guard.rs"]
@@ -24836,6 +24989,26 @@ mod url_options_hash_local_app;
 mod url_options_hash_local;
 #[path = "support/as_json_keyword_call_app.rs"]
 mod as_json_keyword_call_app;
+#[path = "support/response_status_app.rs"]
+mod response_status_app;
+#[path = "emit_and_run/response_status.rs"]
+mod response_status;
+#[path = "support/view_begin_rescue_app.rs"]
+mod view_begin_rescue_app;
+#[path = "emit_and_run/view_begin_rescue.rs"]
+mod view_begin_rescue;
+#[path = "support/date_input_app.rs"]
+mod date_input_app;
+#[path = "emit_and_run/date_input.rs"]
+mod date_input;
+#[path = "support/render_json_options_app.rs"]
+mod render_json_options_app;
+#[path = "emit_and_run/render_json_options.rs"]
+mod render_json_options;
+#[path = "support/json_nullable_strings_app.rs"]
+mod json_nullable_strings_app;
+#[path = "emit_and_run/json_nullable_strings.rs"]
+mod json_nullable_strings;
 #[path = "support/json_render_writer_escape_app.rs"]
 mod json_render_writer_escape_app;
 #[path = "emit_and_run/as_json_keyword_call.rs"]
@@ -25045,3 +25218,124 @@ mod model_name_collision;
 mod frozen_directive_app;
 #[path = "emit_and_run/frozen_directive.rs"]
 mod frozen_directive;
+#[path = "support/unassigned_not_null_app.rs"]
+mod unassigned_not_null_app;
+#[path = "emit_and_run/unassigned_not_null.rs"]
+mod unassigned_not_null;
+#[path = "support/callback_or_assign_app.rs"]
+mod callback_or_assign_app;
+#[path = "emit_and_run/callback_or_assign.rs"]
+mod callback_or_assign;
+#[path = "support/attribute_column_type_app.rs"]
+mod attribute_column_type_app;
+#[path = "emit_and_run/attribute_column_type.rs"]
+mod attribute_column_type;
+#[path = "support/temporal_column_default_app.rs"]
+mod temporal_column_default_app;
+#[path = "emit_and_run/temporal_column_default.rs"]
+mod temporal_column_default;
+#[path = "support/haml_attributes_app.rs"]
+mod haml_attributes_app;
+#[path = "emit_and_run/haml_attributes.rs"]
+mod haml_attributes;
+#[path = "emit_and_run/exclude_config.rs"]
+mod exclude_config;
+#[path = "support/autoload_setup_app.rs"]
+mod autoload_setup_app;
+#[path = "emit_and_run/autoload_setup.rs"]
+mod autoload_setup;
+#[path = "support/insert_all_values_app.rs"]
+mod insert_all_values_app;
+#[path = "emit_and_run/insert_all_values.rs"]
+mod insert_all_values;
+#[path = "emit_and_run/superclass_conflicts.rs"]
+mod superclass_conflicts;
+#[path = "support/association_scope_times_app.rs"]
+mod association_scope_times_app;
+#[path = "emit_and_run/association_scope_times.rs"]
+mod association_scope_times;
+#[path = "support/safe_navigation_on_false_app.rs"]
+mod safe_navigation_on_false_app;
+#[path = "support/relation_past_array_app.rs"]
+mod relation_past_array_app;
+#[path = "emit_and_run/relation_past_array.rs"]
+mod relation_past_array;
+#[path = "support/attachments_partial_app.rs"]
+mod attachments_partial_app;
+#[path = "emit_and_run/attachments_partial.rs"]
+mod attachments_partial;
+#[path = "support/none_and_where_scope_app.rs"]
+mod none_and_where_scope_app;
+#[path = "emit_and_run/none_and_where_scope.rs"]
+mod none_and_where_scope;
+#[path = "support/human_attribute_name_locale_app.rs"]
+mod human_attribute_name_locale_app;
+#[path = "emit_and_run/human_attribute_name_locale.rs"]
+mod human_attribute_name_locale;
+#[path = "support/direct_route_order_app.rs"]
+mod direct_route_order_app;
+#[path = "emit_and_run/direct_route_order.rs"]
+mod direct_route_order;
+#[path = "support/hook_def_over_own_app.rs"]
+mod hook_def_over_own_app;
+#[path = "emit_and_run/hook_def_over_own.rs"]
+mod hook_def_over_own;
+#[path = "support/hook_alias_over_accessor_app.rs"]
+mod hook_alias_over_accessor_app;
+#[path = "emit_and_run/hook_alias_over_reader.rs"]
+mod hook_alias_over_reader;
+#[path = "emit_and_run/hook_alias_over_writer.rs"]
+mod hook_alias_over_writer;
+#[path = "support/undecided_owner_query_app.rs"]
+mod undecided_owner_query_app;
+#[path = "emit_and_run/undecided_owner_query.rs"]
+mod undecided_owner_query;
+#[path = "support/untyped_return_app.rs"]
+mod untyped_return_app;
+#[path = "emit_and_run/untyped_return.rs"]
+mod untyped_return;
+#[path = "support/action_rendered_partial_app.rs"]
+mod action_rendered_partial_app;
+#[path = "emit_and_run/action_rendered_partial.rs"]
+mod action_rendered_partial;
+#[path = "support/attachment_find_by_id_app.rs"]
+mod attachment_find_by_id_app;
+#[path = "emit_and_run/attachment_find_by_id.rs"]
+mod attachment_find_by_id;
+#[path = "support/listed_sends_app.rs"]
+mod listed_sends_app;
+#[path = "emit_and_run/listed_sends.rs"]
+mod listed_sends;
+#[path = "emit_and_run/unresolved_mixins.rs"]
+mod unresolved_mixins;
+#[path = "support/response_values_app.rs"]
+mod response_values_app;
+#[path = "emit_and_run/response_values.rs"]
+mod response_values;
+#[path = "support/insert_all_partial_index_app.rs"]
+mod insert_all_partial_index_app;
+#[path = "emit_and_run/insert_all_partial_index.rs"]
+mod insert_all_partial_index;
+#[path = "support/concurrent_mutable_struct_app.rs"]
+mod concurrent_mutable_struct_app;
+#[path = "emit_and_run/concurrent_mutable_struct.rs"]
+mod concurrent_mutable_struct;
+#[path = "support/gem_binding_app.rs"]
+mod gem_binding_app;
+#[path = "emit_and_run/gem_binding.rs"]
+mod gem_binding;
+
+#[path = "support/flash_types_app.rs"]
+mod flash_types_app;
+#[path = "emit_and_run/flash_types.rs"]
+mod flash_types;
+
+#[path = "support/token_for_include_app.rs"]
+mod token_for_include_app;
+#[path = "emit_and_run/token_for_include.rs"]
+mod token_for_include;
+
+#[path = "emit_and_run/engine_initializer_position.rs"]
+mod engine_initializer_position;
+#[path = "emit_and_run/read_local_names.rs"]
+mod read_local_names;

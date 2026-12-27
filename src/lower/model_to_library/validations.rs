@@ -46,13 +46,10 @@ pub(super) fn push_validate_method(
         super::markers::attribute_api_defaults(&model.body).into_iter().map(|(name, _)| name).collect();
     let encrypted_attrs: crate::det::HashSet<Symbol> = crate::lower::encrypts::encrypted_columns(model);
 
-    let has_persisted = model.parent.is_some()
-        || includes_active_model_model(model)
-        || model
-            .methods()
-            .any(|d| d.receiver == MethodReceiver::Instance && d.name.as_str() == "persisted?");
+    let has_persisted = !super::markers::is_active_model_only(model);
 
     // Unprepended validations and belongs_to checks keep declaration order.
+    let mut passwords_checked: Vec<Symbol> = Vec::new();
     for item in model.validation_order() {
         let span = item.span();
         match item {
@@ -357,11 +354,18 @@ pub(super) fn push_validate_method(
                     stmts.push(check);
                 }
             }
+            // Among the others where it stands, as Rails lists its errors.
+            crate::dialect::ModelBodyItem::Unknown { expr, .. } => {
+                if let Some(attr) = validated_password(expr)
+                    && !passwords_checked.contains(&attr)
+                {
+                    stmts.extend(secure_password_checks(model, &attr));
+                    passwords_checked.push(attr);
+                }
+            }
             _ => {}
         }
     }
-
-    stmts.extend(secure_password_checks(model));
 
     // An ActiveModel class with no rule still has `errors`: `errors.add`
     // in its own methods needs the same surface a validating one gets.
@@ -404,6 +408,12 @@ pub(super) fn push_validate_method(
     // either name itself.
     if model.parent.is_none() {
         push_active_model_validation_surface(methods, model, errors_readers);
+        // `ActiveModel::Validations` extends the class with `ActiveModel::Naming`. The ruby family's only, as a table's model has it.
+        if runtime_relation == super::RuntimeRelation::Present
+            && !model.methods().any(|m| m.receiver == MethodReceiver::Class && m.name.as_str() == "model_name")
+        {
+            methods.push(super::schema::model_name_method(model));
+        }
     }
 }
 
@@ -418,71 +428,57 @@ pub(super) fn push_validate_method(
 ///     if @password_confirmation given and != @password (allow_blank)
 ///
 /// The plaintext ivars are the ones `lower::secure_password` writes.
-fn secure_password_checks(model: &Model) -> Vec<Expr> {
-    if !secure_password_validates(model) {
-        return Vec::new();
-    }
+fn secure_password_checks(model: &Model, attr: &Symbol) -> Vec<Expr> {
     let mut out = Vec::new();
-    for attr in crate::lower::secure_password::secure_password_attrs(&model.body) {
-        let human = model.human_attribute_name(attr.as_str());
-        let msgs = Messages(Some(model), None, None);
-        let plain = ivar(&attr);
-        let digest = ivar(&crate::lower::secure_password::digest_column(model, &attr));
-        let confirmation = ivar(&Symbol::from(format!("{}_confirmation", attr.as_str())));
-        let blank = |e: Expr| bool_op(BoolOpKind::Or, send(e.clone(), "nil?", vec![]), send(e, "empty?", vec![]));
-        let not = |e: Expr| Expr::new(
-            Span::synthetic(),
-            ExprNode::Send { recv: Some(e), method: Symbol::from("!"), args: vec![], block: None, parenthesized: false },
-        );
-        let present = |e: Expr| not(blank(e));
-        out.push(if_with_nil_else(blank(digest), errors_push(attr.as_str(), msgs.error(attr.as_str(), "blank", &Default::default()))));
-        out.push(if_with_nil_else(
-            bool_op(
-                BoolOpKind::And,
-                present(plain.clone()),
-                send(send(plain.clone(), "bytesize", vec![]), ">", vec![Expr::new(
-                    Span::synthetic(),
-                    ExprNode::Lit { value: Literal::Int { value: 72 } },
-                )]),
-            ),
-            errors_push(attr.as_str(), msgs.error(attr.as_str(), "password_too_long", &Default::default())),
-        ));
-        out.push(if_with_nil_else(
-            bool_op(
-                BoolOpKind::And,
-                bool_op(BoolOpKind::And, present(plain.clone()), not(send(confirmation.clone(), "nil?", vec![]))),
-                send(confirmation, "!=", vec![plain]),
-            ),
-            errors_push(&format!("{}_confirmation", attr.as_str()), msgs.error(
-                &format!("{}_confirmation", attr.as_str()),
-                "confirmation",
-                &ErrorOpts { attribute: Some(human.clone()), ..Default::default() },
-            )),
-        ));
-    }
+    let human = model.human_attribute_name(attr.as_str());
+    let msgs = Messages(Some(model), None, None);
+    let plain = ivar(attr);
+    let digest = ivar(&crate::lower::secure_password::digest_column(model, attr));
+    let confirmation = ivar(&Symbol::from(format!("{}_confirmation", attr.as_str())));
+    let blank = |e: Expr| bool_op(BoolOpKind::Or, send(e.clone(), "nil?", vec![]), send(e, "empty?", vec![]));
+    let not = |e: Expr| Expr::new(
+        Span::synthetic(),
+        ExprNode::Send { recv: Some(e), method: Symbol::from("!"), args: vec![], block: None, parenthesized: false },
+    );
+    let present = |e: Expr| not(blank(e));
+    out.push(if_with_nil_else(blank(digest), errors_push(attr.as_str(), msgs.error(attr.as_str(), "blank", &Default::default()))));
+    out.push(if_with_nil_else(
+        bool_op(
+            BoolOpKind::And,
+            present(plain.clone()),
+            send(send(plain.clone(), "bytesize", vec![]), ">", vec![Expr::new(
+                Span::synthetic(),
+                ExprNode::Lit { value: Literal::Int { value: 72 } },
+            )]),
+        ),
+        errors_push(attr.as_str(), msgs.error(attr.as_str(), "password_too_long", &Default::default())),
+    ));
+    out.push(if_with_nil_else(
+        bool_op(
+            BoolOpKind::And,
+            bool_op(BoolOpKind::And, present(plain.clone()), not(send(confirmation.clone(), "nil?", vec![]))),
+            send(confirmation, "!=", vec![plain]),
+        ),
+        errors_push(&format!("{}_confirmation", attr.as_str()), msgs.error(
+            &format!("{}_confirmation", attr.as_str()),
+            "confirmation",
+            &ErrorOpts { attribute: Some(human.clone()), ..Default::default() },
+        )),
+    ));
     out
 }
 
-/// `has_secure_password` without `validations: false`.
-fn secure_password_validates(model: &Model) -> bool {
-    use crate::dialect::ModelBodyItem;
-    let mut declared = false;
-    for item in &model.body {
-        let ModelBodyItem::Unknown { expr, .. } = item else { continue };
-        let ExprNode::Send { recv: None, method, args, .. } = &*expr.node else { continue };
-        if method.as_str() != "has_secure_password" {
-            continue;
-        }
-        declared = true;
-        let off = args.iter().any(|a| matches!(&*a.node, ExprNode::Hash { entries, .. }
-            if entries.iter().any(|(k, v)|
-                matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "validations")
-                    && matches!(&*v.node, ExprNode::Lit { value: Literal::Bool { value: false } }))));
-        if off {
-            return false;
-        }
+/// The attribute a `has_secure_password` validates; none with `validations: false`, which is each declaration's own.
+fn validated_password(expr: &Expr) -> Option<Symbol> {
+    let ExprNode::Send { recv: None, method, args, .. } = &*expr.node else { return None };
+    if method.as_str() != "has_secure_password" {
+        return None;
     }
-    declared
+    let off = args.iter().any(|a| matches!(&*a.node, ExprNode::Hash { entries, .. }
+        if entries.iter().any(|(k, v)|
+            matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "validations")
+                && matches!(&*v.node, ExprNode::Lit { value: Literal::Bool { value: false } }))));
+    (!off).then(|| crate::lower::secure_password::declared_attr(args))
 }
 
 /// `ActiveModel::Model`'s attribute-hash constructor —
@@ -682,15 +678,35 @@ pub(super) fn includes_active_model_model(model: &Model) -> bool {
     includes_active_model(model, crate::dialect::ACTIVE_MODEL_CONSTRUCTOR)
 }
 
-/// `before_validation :sanitize_fields` in the model body. Only the
-/// method-name form — a block callback (`before_validation do … end`)
-/// is synthesized under the same method name, so it is included too;
-/// anything `push_callback_methods` declines to synthesize would leave
-/// this call dangling, which is why the two read the same declaration.
-fn declares_before_validation(model: &Model) -> bool {
-    model.body.iter().any(|item| {
-        matches!(item, crate::dialect::ModelBodyItem::Callback { callback, .. }
-            if callback.hook == crate::dialect::CallbackHook::BeforeValidation)
+/// `before_validation` with Rails' `throw :abort`: the validations and `after_validation` are skipped, and `valid?` is false.
+fn halting_before_validation() -> Option<Expr> {
+    let src = "def halting\n  __before_validation_done = false\n  catch(:abort) do\n    before_validation\n    __before_validation_done = true\n  end\n  return false unless __before_validation_done\nend\n";
+    crate::runtime_src::parse_methods(src).ok()?.pop().map(|m| m.body)
+}
+
+/// Whether anything in the model body throws.
+fn throws(model: &Model) -> bool {
+    fn walk(e: &Expr) -> bool {
+        let mut found = matches!(&*e.node, ExprNode::Send { method, .. } if method.as_str() == "throw");
+        e.node.for_each_child(&mut |c| found = found || walk(c));
+        found
+    }
+    model.body.iter().any(|item| match item {
+        crate::dialect::ModelBodyItem::Method { method, .. } => walk(&method.body),
+        crate::dialect::ModelBodyItem::Unknown { expr, .. } => walk(expr),
+        _ => false,
+    })
+}
+
+/// Whether the model body declares `hook`, a method's name or a block: `push_callback_methods` writes either as a method
+/// named after the hook.
+fn declares_validation_hook(model: &Model, hook: crate::dialect::CallbackHook, name: &str) -> bool {
+    model.body.iter().any(|item| match item {
+        crate::dialect::ModelBodyItem::Callback { callback, .. } => callback.hook == hook,
+        crate::dialect::ModelBodyItem::Unknown { expr, .. } => {
+            super::markers::block_callback_shape(expr).is_some_and(|shape| shape.hook_name == name)
+        }
+        _ => false,
     })
 }
 
@@ -807,18 +823,12 @@ fn push_active_model_validation_surface(methods: &mut Vec<MethodDef>, model: &Mo
         // vs 890 in mod.rs), so the method does not exist yet — and
         // reordering the two to suit this read would be the tail
         // wagging the dog.
-        if declares_before_validation(model) {
-            try_stmts.push(Expr::new(
+        let run_hook = |name: &str| {
+            Expr::new(
                 span,
-                ExprNode::Send {
-                    recv: None,
-                    method: Symbol::from("before_validation"),
-                    args: Vec::new(),
-                    block: None,
-                    parenthesized: false,
-                },
-            ));
-        }
+                ExprNode::Send { recv: None, method: Symbol::from(name), args: Vec::new(), block: None, parenthesized: false },
+            )
+        };
         let reset = |name: &str| {
             Expr::new(
                 span,
@@ -831,9 +841,17 @@ fn push_active_model_validation_surface(methods: &mut Vec<MethodDef>, model: &Mo
                 },
             )
         };
+        // Ahead of the hook, as in Rails: an error it adds stands beside the validations'.
+        try_stmts.push(reset("errors"));
+        try_stmts.push(reset("error_details"));
+        if declares_validation_hook(model, crate::dialect::CallbackHook::BeforeValidation, "before_validation") {
+            // The halt only where the class throws one: no strict target has `catch`.
+            match throws(model).then(halting_before_validation).flatten() {
+                Some(halting) => try_stmts.push(halting),
+                None => try_stmts.push(run_hook("before_validation")),
+            }
+        }
         try_stmts.extend(vec![
-            reset("errors"),
-            reset("error_details"),
             Expr::new(
                 span,
                 ExprNode::Send {
@@ -855,6 +873,17 @@ fn push_active_model_validation_surface(methods: &mut Vec<MethodDef>, model: &Mo
                 },
             ),
         ]);
+        if declares_validation_hook(model, crate::dialect::CallbackHook::AfterValidation, "after_validation") {
+            // Rails answers what the validations found, not what the callback adds to `errors`.
+            let found = try_stmts.pop().expect("the answer");
+            let name = Symbol::from("__validations_passed");
+            try_stmts.push(Expr::new(
+                span,
+                ExprNode::Assign { target: crate::expr::LValue::Var { id: crate::ident::VarId(0), name: name.clone() }, value: found },
+            ));
+            try_stmts.push(run_hook("after_validation"));
+            try_stmts.push(Expr::new(span, ExprNode::Var { id: crate::ident::VarId(0), name }));
+        }
         let restore_prev = Expr::new(
             span,
             ExprNode::Assign {
@@ -992,6 +1021,25 @@ fn push_active_model_validation_surface(methods: &mut Vec<MethodDef>, model: &Mo
             block_param: None,
         });
     }
+    if !defines_instance("errors_json") {
+        methods.push(MethodDef {
+            visibility: crate::dialect::MethodVisibility::Public,
+            unsupported_formals: None,
+            has_anonymous_block: false,
+            name_span: crate::span::Span::synthetic(),
+            name: Symbol::from("errors_json"),
+            receiver: MethodReceiver::Instance,
+            params: Vec::new(),
+            body: errors_json_body(span, errors_readers),
+            signature: Some(fn_sig(vec![], errors_json_ty())),
+            effects: EffectSet::default(),
+            enclosing_class: Some(model.name.0.clone()),
+            kind: AccessorKind::Method,
+            is_async: false,
+            mutates_self: false,
+            block_param: None,
+        });
+    }
     for (name, message) in [("error_messages_for", "message"), ("error_full_messages_for", "full_message")] {
         if defines(name) {
             continue;
@@ -1035,6 +1083,74 @@ fn errors_reader(span: Span, errors_readers: ErrorsReaders, name: &str, ty: Ty) 
     );
     read.ty = Some(ty);
     read
+}
+
+pub(super) fn errors_json_ty() -> Ty {
+    Ty::Hash { key: std::sync::Arc::new(Ty::Str), value: std::sync::Arc::new(Ty::Array { elem: std::sync::Arc::new(Ty::Str) }) }
+}
+
+/// `out = {}; error_details.each { |e| out[e.attribute] = error_messages_for(e.attribute) }; out`, which
+/// `ActiveRecord::Base#errors_json` is in the shared runtime.
+fn errors_json_body(span: Span, errors_readers: ErrorsReaders) -> Expr {
+    let typed = |node: ExprNode, ty: Ty| {
+        let mut e = Expr::new(span, node);
+        e.ty = Some(ty);
+        e
+    };
+    let call = |recv: Option<Expr>, method: &str, args: Vec<Expr>, ty: Ty| {
+        typed(ExprNode::Send { recv, method: Symbol::from(method), args, block: None, parenthesized: true }, ty)
+    };
+    let str_array = Ty::Array { elem: std::sync::Arc::new(Ty::Str) };
+    let out = || typed(ExprNode::Var { id: crate::ident::VarId(0), name: Symbol::from("out") }, errors_json_ty());
+    let attribute = || {
+        let error = typed(
+            ExprNode::Var { id: crate::ident::VarId(0), name: Symbol::from("e") },
+            Ty::Class { id: ClassId(Symbol::from("ActiveRecord::ErrorDetail")), args: vec![].into() },
+        );
+        typed(ExprNode::Send { recv: Some(error), method: Symbol::from("attribute"), args: vec![], block: None, parenthesized: false }, Ty::Str)
+    };
+    let messages = call(Some(Expr::new(span, ExprNode::SelfRef)), "error_messages_for", vec![attribute()], str_array.clone());
+    // The Send an app's own `out[key] = value` is read as, which every target writes.
+    let store = typed(
+        ExprNode::Send { recv: Some(out()), method: Symbol::from("[]="), args: vec![attribute(), messages], block: None, parenthesized: false },
+        str_array,
+    );
+    let block = Expr::new(
+        span,
+        ExprNode::Lambda {
+            extra_params: Vec::new(),
+            rest_param: None,
+            params: vec![Symbol::from("e")],
+            block_param: None,
+            block_locals: Vec::new(),
+            body: store,
+            block_style: crate::expr::BlockStyle::Brace,
+        },
+    );
+    let details_read = match errors_readers {
+        ErrorsReaders::FieldRead => ExprNode::Ivar { name: Symbol::from("error_details") },
+        ErrorsReaders::CreatedOnFirstRead => {
+            ExprNode::Send { recv: None, method: Symbol::from("error_details"), args: vec![], block: None, parenthesized: false }
+        }
+    };
+    let each = typed(
+        ExprNode::Send {
+            recv: Some(typed(details_read, crate::lower::errors_add::error_details_ty())),
+            method: Symbol::from("each"),
+            args: vec![],
+            block: Some(block),
+            parenthesized: false,
+        },
+        crate::lower::errors_add::error_details_ty(),
+    );
+    let init = Expr::new(
+        span,
+        ExprNode::Assign {
+            target: crate::expr::LValue::Var { id: crate::ident::VarId(0), name: Symbol::from("out") },
+            value: typed(ExprNode::Hash { entries: vec![], kwargs: false }, errors_json_ty()),
+        },
+    );
+    typed(ExprNode::Seq { exprs: vec![init, each, out()] }, errors_json_ty())
 }
 
 /// `out = []; error_details.each { |e| out << e.<message> if e.attribute == attribute }; out`,
@@ -3276,13 +3392,14 @@ fn format_float(n: f64) -> String {
     }
 }
 
-/// Rewrite synthesized `on:` context guards for a plain `ActiveModel::Validations`
-/// class that has no `persisted?`: drop the `self.validation_context.nil?` /
+/// Rewrite synthesized `on:` context guards for a class outside Active
+/// Record, whose `valid?` has no context when none is given: drop the `self.validation_context.nil?` /
 /// `self.persisted?` fallback so `valid?` with no context never calls `persisted?`,
 /// while explicit `valid?(:create)` / `valid?(:update)` still match Rails.
 fn strip_persisted_context_fallback(expr: &Expr) -> Expr {
+    // Not an app's own `if: -> { validation_context.nil? || … }`, which has its source's span.
     fn is_ctx_read(e: &Expr) -> bool {
-        matches!(
+        e.span.is_synthetic() && matches!(
             &*e.node,
             ExprNode::Send { recv: Some(r), method, args, block: None, .. }
                 if method.as_str() == "validation_context" && args.is_empty() && matches!(&*r.node, ExprNode::SelfRef)

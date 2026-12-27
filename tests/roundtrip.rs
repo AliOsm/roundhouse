@@ -33,6 +33,8 @@ fn tiny_blog_round_trips() {
                     default_expression: None,
                     legacy_default_persistence: false,
                     nil_until_saved: false,
+                    enum_input_kept: false,
+                    in_database: None,
                     primary_key: true,
                     generated: None,
                     generated_text_compatible: None,
@@ -50,6 +52,8 @@ fn tiny_blog_round_trips() {
                     default_expression: None,
                     legacy_default_persistence: false,
                     nil_until_saved: false,
+                    enum_input_kept: false,
+                    in_database: None,
                     primary_key: false,
                     generated: None,
                     generated_text_compatible: None,
@@ -148,7 +152,7 @@ fn tiny_blog_round_trips() {
     };
 
     let routes = RouteTable {
-        entries: vec![roundhouse::RouteSpec::Explicit { defaults: indexmap::IndexMap::new(),
+        entries: vec![roundhouse::RouteSpec::Explicit { span: roundhouse::span::Span::synthetic(), defaults: indexmap::IndexMap::new(),
             method: HttpMethod::Get,
             path: "/posts".into(),
             controller: ClassId(Symbol::from("PostsController")),
@@ -165,6 +169,7 @@ fn tiny_blog_round_trips() {
     };
 
     let app = App {
+        file_alias_uses: Default::default(),
         schema_version: App::SCHEMA_VERSION,
         schema,
         migrations: Vec::new(),
@@ -195,6 +200,7 @@ fn tiny_blog_round_trips() {
         initializer_defs: Vec::new(),
         gem_package_settings: Vec::new(),
         auto_source_gems: Vec::new(),
+        auto_source_extenders: Vec::new(),
         extension_gems: Vec::new(),
         gem_load_statements: Vec::new(),
         gem_loaded_files: Default::default(),
@@ -267,6 +273,7 @@ fn tiny_blog_round_trips() {
         helper_diagnostics: None,
         unknown_association_targets: Vec::new(),
         helper_modules: Default::default(),
+        helper_views: Default::default(),
         job_plans: Vec::new(),
         native_plans: Vec::new(),
         queue_adapter: None,
@@ -334,6 +341,7 @@ fn tiny_blog_round_trips() {
         root: String::new(),
         app_roots: vec!["app".to_string()],
         isolated_namespaces: Vec::new(),
+        excluded_constants: Vec::new(),
         spinel_int_overflow: None,
     };
 

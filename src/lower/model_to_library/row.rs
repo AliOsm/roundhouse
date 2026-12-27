@@ -94,25 +94,13 @@ fn build_row_class(model_name: &ClassId, table: &Table) -> LibraryClass {
 
     let fields: Vec<Symbol> = table.columns.iter().map(|c| c.name.clone()).collect();
     LibraryClass {
-        name: row_class_id,
-        is_module: false,
-        parent: None,
-        parent_span: Default::default(),
-        includes: Vec::new(),
-        include_spans: Vec::new(),
-        include_statements: Vec::new(),
-        ran: Vec::new(),
         methods,
         nullable_columns: super::nullable_column_names(Some(table)),
-        unopened_name_segments: Vec::new(),
         origin: Some(LibraryClassOrigin::ResourceRow {
             resource: resource_sym(model_name),
             fields,
         }),
-        constants: Vec::new(),
-        conditional_definitions: Vec::new(),
-        unknown_calls: Vec::new(),
-        class_ivar_initializers: Vec::new(),
+        ..LibraryClass::new(row_class_id)
     }
 }
 
@@ -299,7 +287,6 @@ fn synth_row_from_raw(owner: &ClassId, table: &Table) -> MethodDef {
     ));
 
     for col in &table.columns {
-        let col_ty = super::ty_of_column_stored(col);
         // String-keyed lookup (`row["id"]`) instead of symbol-keyed
         // (`row[:id]`). Adapter rows arrive as `Hash[Str, _]` — Crystal
         // and TS can't dynamically create Symbols at runtime, so the
@@ -340,13 +327,17 @@ fn synth_row_from_raw(owner: &ClassId, table: &Table) -> MethodDef {
         // type. Ruby/Spinel emit unwraps Cast as the inner value (no
         // cast operator needed); TS emit either no-ops or emits
         // `(value as T)` depending on width.
-        let value = Expr::new(
-            Span::synthetic(),
-            ExprNode::Cast {
-                value: raw_value,
-                target_ty: col_ty,
-            },
-        );
+        let value = if col.in_database.is_some() {
+            super::schema::slot_cast(col, raw_value)
+        } else {
+            Expr::new(
+                Span::synthetic(),
+                ExprNode::Cast {
+                    value: raw_value,
+                    target_ty: super::ty_of_column_stored(col),
+                },
+            )
+        };
         stmts.push(Expr::new(
             Span::synthetic(),
             ExprNode::Send {

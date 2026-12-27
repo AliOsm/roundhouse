@@ -822,7 +822,7 @@ module ActiveRecord
             gv = utf8 if utf8.valid_encoding?
           end
           gc = group_casts[0]
-          key = gc.nil? ? gv : cast_schema_value(gv, gc)
+          key = gc.nil? ? gv : cast_schema_value(@model.decode_plucked(gc, gv), gc)
         else
           key = Array.new(gcount)
           j = 0
@@ -834,7 +834,7 @@ module ActiveRecord
               gv = utf8 if utf8.valid_encoding?
             end
             gc = group_casts[j]
-            key[j] = gc.nil? ? gv : cast_schema_value(gv, gc)
+            key[j] = gc.nil? ? gv : cast_schema_value(@model.decode_plucked(gc, gv), gc)
             j += 1
           end
         end
@@ -846,8 +846,8 @@ module ActiveRecord
         out[key] = case val_mode
         when :int then vv.to_i
         when :float then vv.to_f
-        when :sum_auto then vv.nil? ? 0 : (vv.is_a?(Integer) ? vv : vv.to_f)
-        when :extreme then cast_val_col.nil? ? vv : cast_schema_value(vv, cast_val_col)
+        when :sum_auto then vv.nil? ? 0 : (vv.is_a?(Integer) || vv.is_a?(BigDecimal) ? vv : vv.to_f)
+        when :extreme then cast_val_col.nil? ? vv : cast_schema_value(@model.decode_plucked(cast_val_col, vv), cast_val_col)
         else vv
         end
         r += 1
@@ -954,10 +954,54 @@ module ActiveRecord
     alias_method :rh_shared_sum, :sum
     alias_method :rh_shared_sum_integer, :sum_integer
 
+    # The scale of the decimal column an aggregate names, `false` when it names none.
+    def _decimal_aggregate_scale(expr)
+      column = extreme_cast_column(expr.to_s)
+      return false if column.nil? || !@model.schema_decimal_columns.include?(column)
+      @model.schema_decimal_scales[column]
+    end
+    private :_decimal_aggregate_scale
+
+    alias_method :rh_shared_cast_schema_value, :cast_schema_value
+
+    def cast_schema_value(value, column)
+      unless value.nil? || column.nil? || !@model.schema_decimal_columns.include?(column)
+        return ActiveSupport.cast_decimal_column(value, @model.schema_decimal_scales[column])
+      end
+      rh_shared_cast_schema_value(value, column)
+    end
+    private :cast_schema_value
+
     def sum(*args, &block)
       return to_a.sum(*args, &block) if block
       return to_a.sum if args.empty?
       expr = args[0]
+      scale = _decimal_aggregate_scale(expr)
+      return _float_sum(expr) if scale == false
+      return _float_sum(expr).transform_values { |value| ActiveSupport.cast_decimal_column(value, scale) } if @groups.length > 0
+      ActiveSupport.cast_decimal_column(@null ? 0 : _raw_sum(expr) || 0, scale)
+    end
+
+    def sum_decimal(expr)
+      sum(expr)
+    end
+
+    # Not `_float_sum`: SQLite adds whole decimals as an Integer, whose last digits a Float drops.
+    def _raw_sum(expr)
+      unless defined?(SqliteAdapter) && ActiveRecord.adapter == SqliteAdapter && defined?(Db) && Db.respond_to?(:prepare)
+        row = ActiveRecord.adapter.select_rows(sum_sql(expr))[0]
+        return row && row["n"]
+      end
+      stmt = Db.prepare(sum_sql(expr))
+      begin
+        Db.step?(stmt) ? Db.column_decimal_opt(stmt, 0) : nil
+      ensure
+        Db.finalize(stmt)
+      end
+    end
+    private :_raw_sum
+
+    def _float_sum(expr)
       if @groups.length > 0
         return {} if @null
         return grouped_sum(expr, false)
@@ -972,6 +1016,16 @@ module ActiveRecord
         end
       end
       rh_shared_sum(expr)
+    end
+    private :_float_sum
+
+    alias_method :rh_shared_average, :average
+
+    # A decimal column's average is a BigDecimal, as the column's values are.
+    def average(expr)
+      value = rh_shared_average(expr)
+      return value if value.nil? || !defined?(BigDecimal) || !@model.schema_decimal_columns.include?(extreme_cast_column(expr.to_s))
+      BigDecimal(value, Float::DIG + 1)
     end
 
     def sum_integer(expr)
@@ -1001,7 +1055,7 @@ module ActiveRecord
       grouped = {}
       ActiveRecord.adapter.select_rows(sql).each do |row|
         raw = row[alias_name]
-        grouped[grouped_key(row)] = integer_only || raw.nil? ? raw.to_i : raw.is_a?(Integer) ? raw : raw.to_f
+        grouped[grouped_key(row)] = integer_only || raw.nil? ? raw.to_i : raw.is_a?(Integer) || raw.is_a?(BigDecimal) ? raw : raw.to_f
       end
       grouped
     end
@@ -1063,6 +1117,7 @@ module ActiveRecord
 
     def group_sum(expr)
       return {} if @null
+      return sum(expr) unless _decimal_aggregate_scale(expr) == false
       unless defined?(SqliteAdapter) && ActiveRecord.adapter == SqliteAdapter && defined?(Db) && Db.respond_to?(:_fetch_rows_with_meta)
         return rh_shared_group_sum(expr)
       end
@@ -1406,42 +1461,6 @@ module ActiveRecord
         return escape == false ? ActiveSupport::JSON.encode_without_escape(payload) : ActiveSupport::JSON.encode(payload)
       end
       to_a.map { |rec| rec.as_json }.to_json(*args)
-    end
-
-    def _merge_scope_into_rows(rows)
-      sa = scope_attributes
-      return rows if sa.nil? || sa.empty?
-      rows.map do |row|
-        next row unless row.is_a?(Hash)
-        merged = {}
-        sa.each { |k, v| merged[k.to_s] = v }
-        row.each { |k, v| merged[k.to_s] = v }
-        merged
-      end
-    end
-
-    def upsert_all(rows, unique_by: nil, on_duplicate: nil, update_only: nil, returning: nil, record_timestamps: nil)
-      @model.upsert_all(_merge_scope_into_rows(rows), unique_by: unique_by, on_duplicate: on_duplicate, update_only: update_only, returning: returning, record_timestamps: record_timestamps)
-    end
-
-    def upsert(attrs, unique_by: nil, on_duplicate: nil, update_only: nil, returning: nil, record_timestamps: nil)
-      upsert_all([attrs], unique_by: unique_by, on_duplicate: on_duplicate, update_only: update_only, returning: returning, record_timestamps: record_timestamps)
-    end
-
-    def insert_all(rows, unique_by: nil, returning: nil, record_timestamps: nil)
-      @model.insert_all(_merge_scope_into_rows(rows), unique_by: unique_by, returning: returning, record_timestamps: record_timestamps)
-    end
-
-    def insert_all!(rows, returning: nil, record_timestamps: nil)
-      @model.insert_all!(_merge_scope_into_rows(rows), returning: returning, record_timestamps: record_timestamps)
-    end
-
-    def insert(attrs, unique_by: nil, returning: nil, record_timestamps: nil)
-      insert_all([attrs], unique_by: unique_by, returning: returning, record_timestamps: record_timestamps)
-    end
-
-    def insert!(attrs, returning: nil, record_timestamps: nil)
-      insert_all!([attrs], returning: returning, record_timestamps: record_timestamps)
     end
 
     # Wrap a direct `has_many` reader's materialized rows in an Array-backed,
@@ -1835,7 +1854,8 @@ module ActiveRecord
           val
         end
       when :decimal
-        defined?(BigDecimal) && !val.is_a?(BigDecimal) ? BigDecimal(val.to_s) : val
+        scales = target_model.respond_to?(:schema_decimal_scales) ? target_model.schema_decimal_scales : nil
+        ActiveSupport.cast_decimal_column(val, scales && scales[attr_sym])
       else
         val
       end
@@ -3538,5 +3558,12 @@ module ActiveRecord
     def self.create_with(value)
       all.create_with(value)
     end
+  end
+end
+
+# A PostgreSQL numeric read by no column of a model (`select("price * 2 AS dbl")`) is a BigDecimal in Rails too.
+if defined?(Db) && Db.respond_to?(:numeric_value)
+  def Db.numeric_value(v)
+    ActiveSupport.cast_decimal_column(v, nil)
   end
 end

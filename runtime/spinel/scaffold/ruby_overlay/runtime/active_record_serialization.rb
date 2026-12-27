@@ -33,7 +33,8 @@ module ActiveRecord
         unserialized = self.class._unserialized_columns
         names -= unserialized.map(&:to_s) unless unserialized.empty?
       end
-      unless except_opt.nil?
+      # Not both: Rails does not look at `except:` beside an `only:`.
+      if only_opt.nil? && !except_opt.nil?
         excluded = Array(except_opt).map(&:to_s)
         names = names.reject { |n| excluded.include?(n) }
       end
@@ -97,6 +98,8 @@ module ActiveRecord
         value.iso8601
       elsif value.is_a?(Time)
         ActiveSupport::JSON.time_json(value)
+      elsif value.is_a?(BigDecimal)
+        ActiveSupport::JSON.jsonable(value)
       else
         value
       end

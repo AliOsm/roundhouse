@@ -1030,6 +1030,41 @@ module ActiveRecord
       spawn.unscope!(where: where)
     end
 
+    # Rails' `rewhere`: these conditions in place of the ones on the same columns.
+    def rewhere(conditions)
+      columns = conditions.keys.map { |name| name.to_s }
+      # A nested or qualified name is recorded by its column; a Range's condition, by none.
+      # Not a relation of the model's own scope, whose conditions would go with them.
+      Relation.new(@model, false).where(conditions).where_columns.each { |names| columns.concat(names) }
+      unscope(where: columns).where(conditions)
+    end
+
+    # Rails' `in_order_of`: the rows whose column holds one of `values`, in the order `values` gives them. With
+    # `filter: false` the others too, last.
+    def in_order_of(column, values, filter: true)
+      return none if values.empty?
+      name = column.to_s
+      sql = +"CASE"
+      position = 0
+      values.each do |value|
+        position += 1
+        sql << " WHEN #{column_predicate(name, value)} THEN #{position}"
+      end
+      sql << " ELSE #{position + 1}" unless filter
+      sql << " END ASC"
+      ordered = order_sql(sql)
+      # Another table's column brings the `includes` of it into the query, as a condition on one does.
+      ordered.reference_names!([name.split(".")[0].to_s]) if name.include?(".")
+      filter ? ordered.where({ name.to_sym => values }) : ordered
+    end
+
+    # Rails hands it to the model: the relation's own conditions are not in the statement.
+    def find_by_sql(sql)
+      records = @model.find_by_sql(sql)
+      records.each { |record| yield record } if block_given?
+      records
+    end
+
     # Rails' `unscope(:where)`: every WHERE condition goes, whatever
     # built it (a hash, raw SQL, a merge), and the create attributes
     # those conditions seeded. A `none` stays.
@@ -1449,16 +1484,19 @@ module ActiveRecord
     # no direction is ASC (SQLite and Rails). `order_term` joins a Hash
     # into one comma-separated string (`"a ASC, b DESC"`), and a raw
     # `"created_at DESC, id DESC"` is stored as one `@orders` entry, so
-    # each comma-separated fragment is reversed on its own.
+    # each comma-separated fragment is reversed on its own. Not at a comma
+    # inside a quoted value: `in_order_of` writes the values it is given.
     def reverse_order_term(term)
       t = term.strip
       out = ""
       start = 0
       i = 0
       n = t.length
+      quoted = false
       while i <= n
         comma = false
-        comma = true if i < n && t[i] == ","
+        quoted = !quoted if i < n && t[i] == "'"
+        comma = true if i < n && !quoted && t[i] == ","
         if i == n || comma
           part = t[start, i - start].to_s.strip
           if part.length > 0
@@ -2406,6 +2444,12 @@ module ActiveRecord
       self
     end
 
+    # The rows with what `owner` holds of the association, or the relation itself while it holds nothing.
+    def _merged_with_held(owner, held)
+      return self if held.nil? || held.empty?
+      owner._merge_target(to_a, held)
+    end
+
     # The model class this relation queries — Rails' Relation#klass
     # (lobsters' Search switches on it to pick per-model joins).
     def klass
@@ -2713,8 +2757,9 @@ module ActiveRecord
       @joins.each { |clause| rows.append_join_clauses!(clause) }
       # Ties in the order a preload gives them.
       rows.order_sql!(key)
-      # Not under their aliases: an ORDER BY name is the parents' column, or a `select`'s alias.
-      columns = @model._columns_sql.gsub(/ AS [^,]+/, "")
+      # Under names no app gives, as Rails' `t1_r0`: an ORDER BY name is the parents' column, or a `select`'s alias, and
+      # PostgreSQL looks for it among the output columns first, where one without an alias goes by its own name.
+      columns = @model._columns_sql.gsub(/("\."(?:[^"]|"")*" AS "?)/, "\\1__rh_")
       select = query.select_sql_value
       columns = "#{columns}, #{select}" unless select.nil?
       seen = {}
@@ -3178,6 +3223,13 @@ module ActiveRecord
       one_row
     end
 
+    # `take(n)`, which the lowering writes under this name: the rows as an Array.
+    def take_n(n)
+      loaded = @records
+      return loaded.first(n) unless loaded.nil?
+      limit(n).to_a
+    end
+
     # `take!` — `take`, raising `RecordNotFound` when there is no row, as
     # Rails' FinderMethods#take! does (`take || raise_record_not_found_exception!`).
     def take!
@@ -3355,6 +3407,24 @@ module ActiveRecord
     # Last n in relation order (Rails does not reverse the page).
     # Unloaded and unwindowed: reverse ORDER BY, LIMIT n, reverse rows.
     # Loaded or already LIMIT/OFFSET: in-memory tail of that window.
+    # Rails' `reverse_order`: each term the other way, and the key last first where there is none.
+    def reverse_order
+      rel = spawn
+      rel.reverse_order!
+      rel
+    end
+
+    def reverse_order!
+      own_lists
+      own_orders
+      reversed = []
+      reversed << "#{@table}.#{@model.primary_key} DESC" if @orders.empty?
+      @orders.each { |term| reversed << reverse_order_term(term) }
+      @orders = reversed
+      unload_records
+      self
+    end
+
     def last_n(n)
       n = sql_limit(n)
       loaded = @records
@@ -3565,12 +3635,32 @@ module ActiveRecord
       rows.length == 0 ? 0 : rows[0]["n"].to_i
     end
 
-    def sum_sql(expr)
+    # `average(:col)`: nil with no rows to average. A Float, as `sum` is; CRuby makes it Rails' BigDecimal.
+    def average(expr)
+      raise NotImplementedError, "average(#{expr.inspect}) on a grouped relation" unless @groups.empty?
+      return nil if @null
+      # A limit or an offset can leave no row.
+      rows = ActiveRecord.adapter.select_rows(sum_sql(expr, "AVG"))
+      rows.empty? ? nil : rows[0]["n"]&.to_f
+    end
+
+    # `sum(:col)` on a decimal column, which Rails answers as a BigDecimal.
+    def sum_decimal(expr)
+      raise NotImplementedError, "sum(#{expr.inspect}) on a grouped relation" unless @groups.empty?
+      column = extreme_cast_column(expr.to_s)
+      raise ArgumentError, "unknown aggregate column: #{expr}" if column.nil?
+      return @model._decimal_value(column, 0) if @null
+      rows = ActiveRecord.adapter.select_rows(sum_sql(expr))
+      total = rows.length == 0 ? nil : rows[0]["n"]
+      @model._decimal_value(column, total.nil? ? 0 : total)
+    end
+
+    def sum_sql(expr, function = "SUM")
       name = expr.to_s
       term = expr.is_a?(Symbol) ? aggregate_column(name) : name
       # A distinct relation sums distinct values, as Rails writes `SUM(DISTINCT …)`; not twice when the String says it.
       dist = @distinct && !(expr.is_a?(String) && name.match?(/\bdistinct[\s(]/i)) ? "DISTINCT " : ""
-      sql = "#{cte_prefix}SELECT SUM(#{dist}#{term}) AS n FROM #{from_source}"
+      sql = "#{cte_prefix}SELECT #{function}(#{dist}#{term}) AS n FROM #{from_source}"
       joins = rendered_joins
       sql = "#{sql} #{joins.join(" ")}" if joins.length > 0
       sql = "#{sql} WHERE #{@wheres.join(" AND ")}" if @wheres.length > 0
@@ -3615,7 +3705,7 @@ module ActiveRecord
       return nil if rows.length == 0
       value = rows[0]["value"]
       cast_col = extreme_cast_column(raw)
-      cast_col.nil? ? value : cast_schema_value(value, cast_col)
+      cast_col.nil? ? value : cast_schema_value(@model.decode_plucked(cast_col, value), cast_col)
     end
     private :extreme
 
@@ -3644,10 +3734,10 @@ module ActiveRecord
           value = row[name]
           group = @groups[index]
           group_column = schema_group_column(group)
-          key_values << (group_column.nil? ? value : cast_schema_value(value, group_column))
+          key_values << (group_column.nil? ? value : cast_schema_value(@model.decode_plucked(group_column, value), group_column))
         end
         key = names.length == 1 ? key_values[0] : key_values
-        grouped[key] = cast_col.nil? ? row["value"] : cast_schema_value(row["value"], cast_col)
+        grouped[key] = cast_col.nil? ? row["value"] : cast_schema_value(@model.decode_plucked(cast_col, row["value"]), cast_col)
       end
       grouped
     end
@@ -3700,7 +3790,7 @@ module ActiveRecord
         return ActiveSupport.cast_boolean(value) if @model.schema_boolean_columns.include?(column)
         return ActiveSupport.parse_db_time(value) if @model.schema_time_columns.include?(column)
         return cast_schema_date(value) if @model.schema_date_columns.include?(column)
-        return value.to_f if @model.schema_decimal_columns.include?(column)
+        return @model._decimal_value(column, value) if @model.schema_decimal_columns.include?(column)
       end
       value
     end
@@ -3808,7 +3898,7 @@ module ActiveRecord
       @groups.each_with_index do |group, index|
         value = row["__rh_group_#{index}"]
         group_column = schema_group_column(group)
-        key_values << (group_column.nil? ? value : cast_schema_value(value, group_column))
+        key_values << (group_column.nil? ? value : cast_schema_value(@model.decode_plucked(group_column, value), group_column))
       end
       key_values.length == 1 ? key_values[0] : key_values
     end
@@ -3819,8 +3909,11 @@ module ActiveRecord
     def group_sum(expr)
       h = {}
       return h if @null
+      column = extreme_cast_column(expr.to_s)
+      decimal = !column.nil? && @model.schema_decimal_columns.include?(column)
       ActiveRecord.adapter.select_rows(grouped_aggregate_sql("SUM", expr)).each do |row|
-        h[grouped_key(row)] = row[grouped_alias("SUM", expr)].to_f
+        total = row[grouped_alias("SUM", expr)]
+        h[grouped_key(row)] = decimal ? @model._decimal_value(column.to_s.to_sym, total.nil? ? 0 : total) : total.to_f
       end
       h
     end
@@ -4137,6 +4230,38 @@ module ActiveRecord
       ActiveRecord.adapter.changes
     end
 
+    # Rails' bulk writes on a relation: what the relation sets on a new
+    # record (`where(tenant_id: 8)`) goes into every row.
+    def insert_all(rows, unique_by: nil, returning: nil, record_timestamps: nil)
+      result = @model._insert_rows(rows, scope_attributes, true, unique_by, returning, record_timestamps)
+      reset
+      result
+    end
+
+    def insert_all!(rows, returning: nil, record_timestamps: nil)
+      result = @model._insert_rows(rows, scope_attributes, false, nil, returning, record_timestamps)
+      reset
+      result
+    end
+
+    def insert(attrs, unique_by: nil, returning: nil, record_timestamps: nil)
+      insert_all([attrs], unique_by: unique_by, returning: returning, record_timestamps: record_timestamps)
+    end
+
+    def insert!(attrs, returning: nil, record_timestamps: nil)
+      insert_all!([attrs], returning: returning, record_timestamps: record_timestamps)
+    end
+
+    def upsert_all(rows, unique_by: nil, on_duplicate: nil, update_only: nil, returning: nil, record_timestamps: nil)
+      result = @model._upsert_rows(rows, scope_attributes, unique_by, on_duplicate, update_only, returning, record_timestamps)
+      reset
+      result
+    end
+
+    def upsert(attrs, unique_by: nil, on_duplicate: nil, update_only: nil, returning: nil, record_timestamps: nil)
+      upsert_all([attrs], unique_by: unique_by, on_duplicate: on_duplicate, update_only: update_only, returning: returning, record_timestamps: record_timestamps)
+    end
+
     # `touch_all(:col)` — Rails' bulk touch: `updated_at` (when the table
     # has one) and the named column set to the current time, by one
     # UPDATE scoped like `update_all`, no callbacks. lobsters marks its
@@ -4285,14 +4410,15 @@ module ActiveRecord
         col0 = columns[0]
         cast0 = schema_group_column(col0.to_s)
         first_key = unambiguous ? plain_keys[0].to_s : "v0"
-        return rows.map { |row| cast_schema_value(@model.decode_plucked(col0, row[first_key]), cast0) }
+        return rows.map { |row| cast_schema_value(@model.decode_plucked(cast0.nil? ? col0 : cast0, row[first_key]), cast0) }
       end
       casts = columns.map { |col| schema_group_column(col.to_s) }
       rows.map do |row|
         values = []
         columns.each_with_index do |col, index|
           row_key = unambiguous ? plain_keys[index].to_s : "v#{index}"
-          values << cast_schema_value(@model.decode_plucked(col, row[row_key]), casts[index])
+          cast = casts[index]
+          values << cast_schema_value(@model.decode_plucked(cast.nil? ? col : cast, row[row_key]), cast)
         end
         values
       end
