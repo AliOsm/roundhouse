@@ -3885,7 +3885,8 @@ fn report_ruby_only_sends(app: &App, target: BuildTarget) {
                 (Some(_), name) if crate::analyze::ACTIVE_JOB_RUBY_FIELDS.contains(&name)
                     && recv_ty.is_some_and(|t| names_job(t, jobs)) => Some("ActiveJob::Base job fields"),
                 // runtime/spinel/action_dispatch_request_reads.rb's.
-                (Some(_), "requested_variant") => Some("request variant template"),
+                (Some(r), "requested_variant")
+                    if matches!(&*r.node, ExprNode::Const { path } if path.last().is_some_and(|c| c.as_str() == "ViewHelpers")) => Some("request variant template"),
                 (Some(_), "ip" | "scheme" | "standard_port?" | "port_string" | "delete?" | "options?" | "xml_http_request?" | "GET" | "POST"
                 | "has_header?" | "local?" | "cookies" | "origin" | "accept" | "accept_language" | "accept_encoding"
                 | "if_none_match" | "x_csrf_token" | "x_forwarded_for" | "variant" | "variant=")
