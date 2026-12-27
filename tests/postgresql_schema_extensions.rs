@@ -274,13 +274,63 @@ fn boot_creates_the_extension_the_models_sql_calls() {
     }
 }
 
+fn database_yml_with(search_path: &str) -> String {
+    POSTGRESQL_DATABASE_YML.replace("  encoding: unicode\n", &format!("  encoding: unicode\n  schema_search_path: '{search_path}'\n"))
+}
+
+/// The server's pool takes the environment's `schema_search_path`, and an app that names none connects as before (#2165).
+#[test]
+fn the_server_connects_with_database_yml_s_search_path() {
+    let schema = schema_rb("  enable_extension \"pgcrypto\"");
+    let yml = POSTGRESQL_DATABASE_YML.replace("  database: app_development\n", "  database: app_development\n  schema_search_path: '\"$user\",app#{1}'\n");
+    for target in [BuildTarget::Ruby, BuildTarget::Spinel] {
+        let (emitted, errors) = app(Some(&yml), &schema).emit(target);
+        assert!(errors.is_empty(), "{errors:#?}");
+        let main = read(&emitted, "main.rb");
+        assert!(main.contains("    Db.configure(path, schema_search_path: Main.schema_search_path)\n"), "{main}");
+        assert!(main.contains(r##"    return "\"$user\",app\#{1}" if env == "development""##), "{main}");
+        assert!(!main.contains("if env == \"test\""), "{main}");
+
+        let (emitted, errors) = app(Some(POSTGRESQL_DATABASE_YML), &schema).emit(target);
+        assert!(errors.is_empty(), "{errors:#?}");
+        let main = read(&emitted, "main.rb");
+        assert!(main.contains("    Db.configure(path)\n") && !main.contains("schema_search_path"), "{main}");
+    }
+}
+
 /// A clustered Puma's worker opens the server's database again, not SQLite's file.
 #[test]
 fn a_puma_worker_connects_as_the_server_does() {
     let schema = schema_rb("");
     let worker = |yml: &str| read(&app(Some(yml), &schema).emit(BuildTarget::Ruby).0, "config/puma.rb");
+    let puma = worker(&database_yml_with("app,public"));
+    assert!(puma.contains(r#"Db.configure(ENV.fetch("DATABASE_URL", ""), schema_search_path: Main.schema_search_path) if defined?(Db)"#), "{puma}");
     let puma = worker(POSTGRESQL_DATABASE_YML);
     assert!(puma.contains(r#"Db.configure(ENV.fetch("DATABASE_URL", "")) if defined?(Db)"#), "{puma}");
+}
+
+/// An extension in a schema of its own is found unqualified through `config/database.yml` alone, as on Rails.
+#[test]
+fn boot_reaches_an_extension_through_database_yml_s_search_path() {
+    let Some(db) = pg_test_url::pg_test_db("postgresql_search_path") else { return };
+    let own = OwnDatabase::create(&db.url, &db.schema);
+    for side in ["rails", "emitted"] {
+        let schema = format!("{}_{side}", db.schema);
+        let schema_rb = schema_rb(&format!("  create_schema \"{schema}_ext\"\n  enable_extension \"{schema}_ext.pgcrypto\""));
+        let search_path = format!("{schema},{schema}_ext");
+        exec(&own.url, &format!("CREATE SCHEMA {schema}"));
+        let cleanup = DropOnExit { url: &own.url, sql: format!("DROP SCHEMA IF EXISTS {schema} CASCADE; DROP SCHEMA IF EXISTS {schema}_ext CASCADE") };
+        let answers = if side == "rails" {
+            rails_answers(&own.url, &search_path, &schema_rb, &schema)
+        } else {
+            let run = app(Some(&database_yml_with(&search_path)), &schema_rb).run_ruby_env(PROBE, &[("DATABASE_URL", own.url.as_str()), ("RH_TEST_SCHEMA", schema.as_str())]);
+            run.assert_passes();
+            Some(run.stdout.clone())
+        };
+        drop(cleanup);
+        let Some(answers) = answers else { continue };
+        assert_eq!(answers, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\n[\"<schema>_ext\"]\n", "{side}");
+    }
 }
 
 /// Folds one migration's `change` body, as the db/migrate walk does with
