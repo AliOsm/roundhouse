@@ -267,7 +267,18 @@ pub fn render_schema_statements_for(schema: &Schema, dialect: Dialect) -> Result
     validate_schema_for_dialect(schema, dialect)?;
     let mut out: Vec<String> = database_object_statements(schema, dialect);
     for (_name, table) in schema.tables.iter().filter(|(_, table)| table.view.is_none()) {
-        out.push(create_table_sql(table, dialect, true, &|to| schema.tables.contains_key(to))?);
+        let pg_defaults = if dialect == Dialect::Postgres {
+            schema.postgres_default_expressions.get(&table.name)
+        } else {
+            None
+        };
+        out.push(create_table_sql_with_pg_defaults(
+            table,
+            dialect,
+            true,
+            &|to| schema.tables.contains_key(to),
+            pg_defaults,
+        )?);
     }
     // After every table: a view's query reads them, and an earlier view.
     // What a view may read: not one a table stands in for, whose rows are none and would be counted as if they were its.
@@ -339,6 +350,16 @@ pub fn create_table_sql(
     if_not_exists: bool,
     references_known: &dyn Fn(&crate::ident::Symbol) -> bool,
 ) -> Result<String, String> {
+    create_table_sql_with_pg_defaults(table, dialect, if_not_exists, references_known, None)
+}
+
+fn create_table_sql_with_pg_defaults(
+    table: &Table,
+    dialect: Dialect,
+    if_not_exists: bool,
+    references_known: &dyn Fn(&crate::ident::Symbol) -> bool,
+    pg_defaults: Option<&std::collections::BTreeMap<crate::ident::Symbol, String>>,
+) -> Result<String, String> {
     let table = &*table.as_in_database();
     let ine = if if_not_exists { "IF NOT EXISTS " } else { "" };
     // A virtual table is built by its MODULE, not from a column
@@ -370,7 +391,18 @@ pub fn create_table_sql(
             lines.push(dialect.key_column(col));
             continue;
         }
-        lines.push(format!("  {}", column_definition_sql(col, dialect)));
+        let mut col_sql = column_definition_sql(col, dialect);
+        if dialect == Dialect::Postgres
+            && col.default_expression.is_none()
+            && col.stored_default().is_none()
+            && col.generated.is_none()
+            && let Some(pg_sql) = pg_defaults.and_then(|m| m.get(&col.name))
+        {
+            col_sql.push_str(" DEFAULT (");
+            col_sql.push_str(pg_sql);
+            col_sql.push(')');
+        }
+        lines.push(format!("  {col_sql}"));
     }
     if !table.primary_key_columns.is_empty() {
         let keys = table.primary_key_columns.iter().map(|c| dialect.ident(c.as_str())).collect::<Vec<_>>().join(", ");

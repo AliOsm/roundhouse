@@ -221,6 +221,10 @@ mod nil_range;
 mod delayed_job_app;
 #[path = "spinel_toolchain/delayed_job.rs"]
 mod delayed_job;
+#[path = "support/audited_app.rs"]
+mod audited_app;
+#[path = "spinel_toolchain/audited.rs"]
+mod audited;
 #[path = "support/lockbox_app.rs"]
 mod lockbox_app;
 #[path = "spinel_toolchain/lockbox.rs"]
@@ -1992,6 +1996,10 @@ mod unsafe_redirect_error;
 mod flash_types_app;
 #[path = "spinel_toolchain/flash_types.rs"]
 mod flash_types;
+#[path = "support/super_that_renders_app.rs"]
+mod super_that_renders_app;
+#[path = "spinel_toolchain/super_that_renders.rs"]
+mod super_that_renders;
 #[path = "support/permitted_lists_app.rs"]
 mod permitted_lists_app;
 #[path = "spinel_toolchain/permitted_lists.rs"]

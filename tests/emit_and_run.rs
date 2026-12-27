@@ -25089,6 +25089,8 @@ mod cruby_guards;
 mod json_only_parent;
 #[path = "emit_and_run/join_paths.rs"]
 mod join_paths;
+#[path = "emit_and_run/replaced_accessors.rs"]
+mod replaced_accessors;
 #[path = "emit_and_run/expect_index_keys.rs"]
 mod expect_index_keys;
 #[path = "support/send_data_type_app.rs"]
@@ -25298,6 +25300,10 @@ mod enum_input_type_app;
 mod delayed_job_app;
 #[path = "emit_and_run/delayed_job.rs"]
 mod delayed_job;
+#[path = "support/audited_app.rs"]
+mod audited_app;
+#[path = "emit_and_run/audited.rs"]
+mod audited;
 #[path = "support/lockbox_app.rs"]
 mod lockbox_app;
 #[path = "emit_and_run/lockbox.rs"]
@@ -25448,6 +25454,10 @@ mod flash_types_app;
 #[path = "emit_and_run/flash_types.rs"]
 mod flash_types;
 
+#[path = "support/super_that_renders_app.rs"]
+mod super_that_renders_app;
+#[path = "emit_and_run/super_that_renders.rs"]
+mod super_that_renders;
 #[path = "support/permitted_lists_app.rs"]
 mod permitted_lists_app;
 #[path = "emit_and_run/permitted_lists.rs"]
