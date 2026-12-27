@@ -833,6 +833,10 @@ module ActiveJob
       halted ? false : res
     end
 
+    def run_callbacks(kind, &core)
+      %i[enqueue perform].include?(kind) ? _rh_run_job_callbacks(kind, &core) : super
+    end
+
     def enqueue(options = {})
       set(options) if options.is_a?(Hash) && !options.empty?
       @job_id ||= (defined?(SecureRandom) ? SecureRandom.uuid : "rh-#{object_id}-#{Time.now.to_i}")
@@ -867,7 +871,10 @@ module ActiveJob
           # Not trusted after a callback: a change inside a nested Hash leaves `@arguments` equal to its shallow copy.
           @arguments_json = nil
         end
-        if !self.class._rh_hold_for_test_adapter? && self.class.queue_adapter_name == "solid_queue" && defined?(SolidQueue::Job)
+        inline = self.class.queue_adapter_name == "inline"
+        # Not only under an adapter named solid_queue: where its records are compiled in, `drain` reads them alone (solid_queue_runner.rb).
+        if !self.class._rh_hold_for_test_adapter? && !inline && defined?(SolidQueueRunner)
+          ActiveJob.check_payload(self) if ActiveJob.respond_to?(:check_payload)
           ActiveJob.record_performed(self.class.name.to_s)
           SolidQueue::Job.enqueue(self, scheduled_at: @scheduled_at || ActiveSupport.now)
           @successfully_enqueued = true
@@ -916,11 +923,13 @@ module ActiveJob
           else
             ActiveJob.hold(job_name, work)
           end
-        elsif ActiveJob.drain_registered
-          if at > 0.0
-            ActiveJob.enqueue_at_on(at, @queue_name.to_s, work)
+        elsif ActiveJob.drain_registered && !inline
+          queue = @queue_name.to_s
+          push = -> { at > 0.0 ? ActiveJob.enqueue_at_on(at, queue, work) : ActiveJob.enqueue_on(queue, work) }
+          if JobRegistry.respond_to?(:enqueues_after_commit?) && JobRegistry.enqueues_after_commit?(job_name)
+            ActiveRecord::Base._after_commit(push)
           else
-            ActiveJob.enqueue_on(@queue_name.to_s, work)
+            push.call
           end
         else
           work.call
@@ -1008,6 +1017,11 @@ module ActiveJob
     end
 
     def self.queue_adapter_name
+      # The literal in the job's class body, which is read as the app is compiled and not run.
+      if @_rh_queue_adapter.nil? && JobRegistry.respond_to?(:adapter_of)
+        own = JobRegistry.adapter_of(name.to_s)
+        return own unless own == ""
+      end
       adapter = queue_adapter
       if adapter.respond_to?(:queue_adapter_name)
         adapter.queue_adapter_name.to_s

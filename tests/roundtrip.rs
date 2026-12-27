@@ -281,6 +281,7 @@ fn tiny_blog_round_trips() {
         helper_modules: Default::default(),
         helper_views: Default::default(),
         job_plans: Vec::new(),
+        enqueues_job_instances: false,
         native_plans: Vec::new(),
         queue_adapter: None,
         sidekiq_redis: Default::default(),

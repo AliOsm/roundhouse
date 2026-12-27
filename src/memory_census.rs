@@ -291,6 +291,7 @@ pub fn census(stage: &str, app: &crate::App) {
         global_id_locate_models,
         global_id_locate_signed_models,
         job_plans,
+        enqueues_job_instances: _,
         queue_adapter,
         sidekiq_redis,
         sidekiq_worker,

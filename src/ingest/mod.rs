@@ -119,6 +119,7 @@ mod controller_delegates;
 mod active_model_super;
 mod prepended_module;
 mod queue_adapter_reader;
+pub(crate) use model_callbacks::is_enqueue_callback;
 mod included_blocks;
 mod library_concern_items;
 mod hook_redefinition;

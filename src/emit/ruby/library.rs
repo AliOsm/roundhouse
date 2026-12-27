@@ -17393,8 +17393,11 @@ fn emit_library_class_decl_inner(
             })
             .collect()
     } else {
+        let runs_callbacks = crate::lower::job_instances::runs_enqueue_callbacks(app, lc);
         for call in &dropped {
-            report_dropped_class_body_call(lc, call);
+            if !(runs_callbacks && crate::ingest::is_enqueue_callback(call)) {
+                report_dropped_class_body_call(lc, call);
+            }
         }
         replayed_class_body_calls_in(lc, app, classes).into_iter().filter(|call| !in_body(call)).collect()
     };
