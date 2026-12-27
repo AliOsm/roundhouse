@@ -59,10 +59,9 @@ const PROBE: &str = r##"class Probe
     again = User.order(:id).reload
     User.create!(name: "x")
     out << ["read at once", again.size, again.loaded?].inspect
-    held = u.items
-    held.load
+    names = u.items.map(&:name)
     Item.create!(user_id: u.id, name: "j")
-    out << ["an association", held.reload.size, held.loaded?].inspect
+    out << ["an association", names, u.items.reload.size, u.items.reload.map(&:name)].inspect
     out
   end
 end
@@ -78,7 +77,7 @@ pub const ANSWERS: &str = r##"["one", true, [true, nil, true], [true, nil, true]
 ["loaded?", 0, 1, true, 0]
 ["reload", 2, 3, true]
 ["read at once", 3, true]
-["an association", 2, true]
+["an association", ["i"], 2, ["i", "j"]]
 "##;
 
 pub fn app() -> emit_and_run::Overlay {
