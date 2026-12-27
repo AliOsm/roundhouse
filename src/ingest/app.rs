@@ -4771,34 +4771,32 @@ end
 /// is a concern's method) keeps the dynamic path, which is still what
 /// Rails runs, and the clone the lowering gives it goes unused. An entry
 /// a helper module owns is left as it is.
+/// The `self.primary_key =` a model's key is: its own, or else its base class's (`reset_primary_key`). Not an abstract parent's,
+/// nor that of a class between the two, which Rails gives no subclass.
+pub(super) fn declared_primary_key(app: &App, model: &crate::dialect::Model) -> Option<crate::ident::Symbol> {
+    // A reopen (`app/models/event/mentioned.rb`) is the same class: any of its definitions may carry the declaration, or the
+    // superclass.
+    let openings = |name: &ClassId| app.models.iter().filter(move |o| o.name == *name).collect::<Vec<_>>();
+    let written = |name: &ClassId| openings(name).iter().find_map(|o| o.primary_key.clone());
+    let mut base = model.name.clone();
+    for _ in 0..app.models.len() {
+        let Some(parent) = openings(&base).iter().find_map(|o| o.parent.clone()) else { break };
+        let parents = openings(&parent);
+        if parents.is_empty() || parents.iter().any(|p| crate::lower::model_to_library::markers::is_abstract_class(p)) {
+            break;
+        }
+        base = parent;
+    }
+    written(&model.name).or_else(|| written(&base))
+}
+
 /// A table whose primary key spans several columns
 /// (`Table.primary_key_columns`) keys its records on the column its
 /// models declare (`self.primary_key = "cityhash"`), which is then the
-/// table's key column. A model that declares none — itself or through a
-/// model ancestor — is refused, as the composite key was before: Rails
+/// table's key column. A model that declares none — itself or through its
+/// base class — is refused, as the composite key was before: Rails
 /// keys such a model on every column of it, and this compiler does not
 /// yet.
-/// The `self.primary_key =` of the model, or of the nearest ancestor that has one.
-pub(super) fn declared_primary_key(app: &App, model: &crate::dialect::Model) -> Option<crate::ident::Symbol> {
-    let mut current = Some(model);
-    let mut seen = 0;
-    while let Some(m) = current {
-        // A reopen (`app/models/event/mentioned.rb`) is the same class:
-        // any of its definitions may carry the declaration.
-        if let Some(key) = app.models.iter().filter(|o| o.name == m.name).find_map(|o| o.primary_key.clone()) {
-            return Some(key);
-        }
-        seen += 1;
-        if seen > app.models.len() {
-            return None;
-        }
-        // Of any opening too: a reopen often names no superclass.
-        let parent = app.models.iter().filter(|o| o.name == m.name).find_map(|o| o.parent.as_ref());
-        current = parent.and_then(|p| app.models.iter().find(|o| &o.name == p));
-    }
-    None
-}
-
 fn key_composite_tables(app: &mut App) -> IngestResult<()> {
     let mut keyed: Vec<(crate::ident::Symbol, crate::ident::Symbol)> = Vec::new();
     for model in &app.models {
