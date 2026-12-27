@@ -660,209 +660,139 @@ impl<'a> Gems<'a> {
 
     fn collect_mutated_consts(&self) -> HashSet<String> {
         #[derive(Copy, Clone, Eq, PartialEq, Hash)]
-        enum SharedAlias<'e> {
+        enum AliasNode<'e> {
+            Local(usize, &'e str),
             Ivar(&'e str),
             PrefixedVar(&'e str),
+            ScopedIvar(usize, &'e str),
+            ScopedPrefixedVar(usize, &'e str),
         }
 
-        // A local, ivar, or class variable (`@@foo`, represented as `Var` with `@@` retained) a body assigns
-        // the constant to is the same object: a mutation through it counts too (`list = NAMES; list << :secret`).
-        fn scan<'e>(
-            e: &'e Expr,
-            local_var_aliases: &mut HashMap<&'e str, Vec<&'e str>>,
-            local_var_copies: &mut Vec<(&'e str, &'e str)>,
-            local_to_shared_copies: &mut Vec<(SharedAlias<'e>, &'e str)>,
-            local_shared_aliases: &mut HashMap<SharedAlias<'e>, Vec<&'e str>>,
-            mutated_vars: &mut Vec<&'e str>,
-            mutated_shared: &mut Vec<SharedAlias<'e>>,
-            mutated_consts: &mut HashSet<String>,
-        ) {
-            if let ExprNode::Assign { target, value }
-            | ExprNode::OpAssign {
-                target,
-                op: crate::expr::OpAssignOp::OrOr | crate::expr::OpAssignOp::AndAnd,
-                value,
-            } = &*e.node
-            {
-                match &*value.node {
-                    ExprNode::Const { path } => {
-                        if let Some(leaf) = path.last() {
-                            match target {
-                                LValue::Var { name, .. } if name.as_str().starts_with('@') => {
-                                    local_shared_aliases.entry(SharedAlias::PrefixedVar(name.as_str())).or_default().push(leaf.as_str());
-                                }
-                                LValue::Var { name, .. } => local_var_aliases.entry(name.as_str()).or_default().push(leaf.as_str()),
-                                LValue::Ivar { name } => {
-                                    local_shared_aliases.entry(SharedAlias::Ivar(name.as_str().trim_start_matches('@'))).or_default().push(leaf.as_str());
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                    ExprNode::Var { name: src, .. } if !src.as_str().starts_with('@') => match target {
-                        LValue::Var { name: dst, .. } if dst.as_str().starts_with('@') => {
-                            local_to_shared_copies.push((SharedAlias::PrefixedVar(dst.as_str()), src.as_str()));
-                        }
-                        LValue::Var { name: dst, .. } => {
-                            local_var_copies.push((dst.as_str(), src.as_str()));
-                        }
-                        LValue::Ivar { name: dst } => {
-                            local_to_shared_copies.push((SharedAlias::Ivar(dst.as_str().trim_start_matches('@')), src.as_str()));
-                        }
-                        _ => {}
-                    },
-                    _ => {}
+        struct Graph<'e> {
+            const_aliases: HashMap<AliasNode<'e>, HashSet<&'e str>>,
+            reverse_edges: HashMap<AliasNode<'e>, Vec<AliasNode<'e>>>,
+            mutated_nodes: Vec<AliasNode<'e>>,
+            mutated_consts: HashSet<String>,
+        }
+
+        impl<'e> Graph<'e> {
+            fn ivar_node(&mut self, scope: usize, name: &'e str, record_global_shared: bool) -> AliasNode<'e> {
+                let trimmed = name.trim_start_matches('@');
+                if record_global_shared {
+                    AliasNode::Ivar(trimmed)
+                } else {
+                    let scoped = AliasNode::ScopedIvar(scope, trimmed);
+                    self.reverse_edges.entry(scoped).or_default().push(AliasNode::Ivar(trimmed));
+                    scoped
                 }
             }
-            if let ExprNode::Send { recv: Some(r), method, .. } = &*e.node
-                && Gems::is_mutating_method(method.as_str())
-            {
-                match &*r.node {
-                    ExprNode::Const { path } => {
-                        if let Some(leaf) = path.last() {
-                            mutated_consts.insert(leaf.as_str().to_string());
-                        }
+
+            fn prefixed_var_node(&mut self, scope: usize, name: &'e str, record_global_shared: bool) -> AliasNode<'e> {
+                if record_global_shared {
+                    AliasNode::PrefixedVar(name)
+                } else {
+                    let scoped = AliasNode::ScopedPrefixedVar(scope, name);
+                    self.reverse_edges.entry(scoped).or_default().push(AliasNode::PrefixedVar(name));
+                    scoped
+                }
+            }
+
+            fn lvalue_node(&mut self, target: &'e LValue, scope: usize, record_global_shared: bool) -> Option<AliasNode<'e>> {
+                match target {
+                    LValue::Var { name, .. } if name.as_str().starts_with('@') => {
+                        Some(self.prefixed_var_node(scope, name.as_str(), record_global_shared))
                     }
+                    LValue::Var { name, .. } => Some(AliasNode::Local(scope, name.as_str())),
+                    LValue::Ivar { name } => Some(self.ivar_node(scope, name.as_str(), record_global_shared)),
+                    _ => None,
+                }
+            }
+
+            fn expr_node(&mut self, expr: &'e Expr, scope: usize, record_global_shared: bool) -> Option<AliasNode<'e>> {
+                match &*expr.node {
                     ExprNode::Var { name, .. } if name.as_str().starts_with('@') => {
-                        mutated_shared.push(SharedAlias::PrefixedVar(name.as_str()));
+                        Some(self.prefixed_var_node(scope, name.as_str(), record_global_shared))
                     }
-                    ExprNode::Var { name, .. } => mutated_vars.push(name.as_str()),
-                    ExprNode::Ivar { name } => mutated_shared.push(SharedAlias::Ivar(name.as_str().trim_start_matches('@'))),
-                    _ => {}
+                    ExprNode::Var { name, .. } => Some(AliasNode::Local(scope, name.as_str())),
+                    ExprNode::Ivar { name } => Some(self.ivar_node(scope, name.as_str(), record_global_shared)),
+                    _ => None,
                 }
             }
-            e.node.for_each_child(&mut |child| {
-                scan(
-                    child,
-                    local_var_aliases,
-                    local_var_copies,
-                    local_to_shared_copies,
-                    local_shared_aliases,
-                    mutated_vars,
-                    mutated_shared,
-                    mutated_consts,
-                );
-            });
-        }
 
-        fn visit_reached_leaves<'e>(
-            starts: impl IntoIterator<Item = &'e str>,
-            reverse_copies: &HashMap<&'e str, Vec<&'e str>>,
-            local_var_aliases: &HashMap<&'e str, Vec<&'e str>>,
-            mut on_leaf: impl FnMut(&'e str),
-        ) {
-            let mut visited: HashSet<&'e str> = HashSet::default();
-            let mut stack: Vec<&'e str> = Vec::new();
-            for s in starts {
-                if visited.insert(s) {
-                    stack.push(s);
+            fn record_binding(&mut self, dst: AliasNode<'e>, value: &'e Expr, scope: usize, record_global_shared: bool) {
+                if let ExprNode::Const { path } = &*value.node {
+                    if let Some(leaf) = path.last() {
+                        self.const_aliases.entry(dst).or_default().insert(leaf.as_str());
+                    }
+                } else if let Some(src) = self.expr_node(value, scope, record_global_shared)
+                    && src != dst
+                {
+                    self.reverse_edges.entry(dst).or_default().push(src);
                 }
             }
-            while let Some(var) = stack.pop() {
-                if let Some(leaves) = local_var_aliases.get(var) {
-                    for &leaf in leaves {
-                        on_leaf(leaf);
+
+            fn record_params(&mut self, params: &'e [crate::dialect::Param], scope: usize, record_global_shared: bool) {
+                for p in params {
+                    if let Some(default) = p.default.as_ref() {
+                        if !p.name.as_str().is_empty() && !p.name.as_str().starts_with('@') {
+                            self.record_binding(AliasNode::Local(scope, p.name.as_str()), default, scope, record_global_shared);
+                        }
+                        self.scan(default, scope, record_global_shared);
                     }
                 }
-                if let Some(srcs) = reverse_copies.get(var) {
-                    for &src in srcs {
-                        if visited.insert(src) {
-                            stack.push(src);
+            }
+
+            // A local, ivar, or class variable (`@@foo`, represented as `Var` with `@@` retained) a body assigns
+            // the constant to is the same object: a mutation through it counts too (`list = NAMES; list << :secret`).
+            fn scan(&mut self, e: &'e Expr, scope: usize, record_global_shared: bool) {
+                if let ExprNode::Assign { target, value }
+                | ExprNode::OpAssign {
+                    target,
+                    op: crate::expr::OpAssignOp::OrOr | crate::expr::OpAssignOp::AndAnd,
+                    value,
+                } = &*e.node
+                {
+                    if let Some(dst) = self.lvalue_node(target, scope, record_global_shared) {
+                        self.record_binding(dst, value, scope, record_global_shared);
+                    }
+                }
+                if let ExprNode::Lambda { extra_params, .. } = &*e.node {
+                    for p in extra_params {
+                        if let Some(default) = p.default.as_ref()
+                            && !p.name.as_str().is_empty()
+                            && !p.name.as_str().starts_with('@')
+                        {
+                            self.record_binding(AliasNode::Local(scope, p.name.as_str()), default, scope, record_global_shared);
                         }
                     }
                 }
+                if let ExprNode::Send { recv: Some(r), method, .. } = &*e.node
+                    && Gems::is_mutating_method(method.as_str())
+                {
+                    if let ExprNode::Const { path } = &*r.node {
+                        if let Some(leaf) = path.last() {
+                            self.mutated_consts.insert(leaf.as_str().to_string());
+                        }
+                    } else if let Some(node) = self.expr_node(r, scope, record_global_shared) {
+                        self.mutated_nodes.push(node);
+                    }
+                }
+                e.node.for_each_child(&mut |child| self.scan(child, scope, record_global_shared));
             }
         }
 
-        let mut mutated_consts: HashSet<String> = HashSet::default();
-        // (an ivar or class-variable alias any gem class sets in a method body or class-body init: a superclass's,
-        // a subclass's or another reopening's method may mutate it, and counting one too many only keeps the
-        // constant's value unknown)
-        let mut global_shared_aliases: HashMap<SharedAlias<'a>, Vec<&'a str>> = HashMap::default();
-        let mut all_mutated_shared: HashSet<SharedAlias<'a>> = HashSet::default();
-
+        let mut graph = Graph {
+            const_aliases: HashMap::default(),
+            reverse_edges: HashMap::default(),
+            mutated_nodes: Vec::new(),
+            mutated_consts: HashSet::default(),
+        };
+        let mut next_scope = 0usize;
         let mut scan_scope = |params: &'a [crate::dialect::Param], e: &'a Expr, record_global_shared: bool| {
-            let mut local_var_aliases: HashMap<&'a str, Vec<&'a str>> = HashMap::default();
-            let mut local_var_copies: Vec<(&'a str, &'a str)> = Vec::new();
-            let mut local_to_shared_copies: Vec<(SharedAlias<'a>, &'a str)> = Vec::new();
-            let mut local_shared_aliases: HashMap<SharedAlias<'a>, Vec<&'a str>> = HashMap::default();
-            let mut mutated_vars: Vec<&'a str> = Vec::new();
-            let mut mutated_shared: Vec<SharedAlias<'a>> = Vec::new();
-            for p in params {
-                if let Some(default) = p.default.as_ref() {
-                    if !p.name.as_str().is_empty() && !p.name.as_str().starts_with('@') {
-                        match &*default.node {
-                            ExprNode::Const { path } => {
-                                if let Some(leaf) = path.last() {
-                                    local_var_aliases.entry(p.name.as_str()).or_default().push(leaf.as_str());
-                                }
-                            }
-                            ExprNode::Var { name: src, .. } if !src.as_str().starts_with('@') => {
-                                local_var_copies.push((p.name.as_str(), src.as_str()));
-                            }
-                            _ => {}
-                        }
-                    }
-                    scan(
-                        default,
-                        &mut local_var_aliases,
-                        &mut local_var_copies,
-                        &mut local_to_shared_copies,
-                        &mut local_shared_aliases,
-                        &mut mutated_vars,
-                        &mut mutated_shared,
-                        &mut mutated_consts,
-                    );
-                }
-            }
-            scan(
-                e,
-                &mut local_var_aliases,
-                &mut local_var_copies,
-                &mut local_to_shared_copies,
-                &mut local_shared_aliases,
-                &mut mutated_vars,
-                &mut mutated_shared,
-                &mut mutated_consts,
-            );
-            if !local_var_aliases.is_empty() && (!mutated_vars.is_empty() || !local_to_shared_copies.is_empty()) {
-                let mut reverse_copies: HashMap<&'a str, Vec<&'a str>> = HashMap::default();
-                for (dst, src) in local_var_copies {
-                    reverse_copies.entry(dst).or_default().push(src);
-                }
-                if !mutated_vars.is_empty() {
-                    visit_reached_leaves(mutated_vars, &reverse_copies, &local_var_aliases, |leaf| {
-                        mutated_consts.insert(leaf.to_string());
-                    });
-                }
-                if !local_to_shared_copies.is_empty() {
-                    let mut by_alias: HashMap<SharedAlias<'a>, Vec<&'a str>> = HashMap::default();
-                    for (alias, src) in local_to_shared_copies {
-                        by_alias.entry(alias).or_default().push(src);
-                    }
-                    for (alias, starts) in by_alias {
-                        let entry = local_shared_aliases.entry(alias).or_default();
-                        visit_reached_leaves(starts, &reverse_copies, &local_var_aliases, |leaf| {
-                            if !entry.contains(&leaf) {
-                                entry.push(leaf);
-                            }
-                        });
-                    }
-                }
-            }
-            for alias in mutated_shared {
-                all_mutated_shared.insert(alias);
-                if let Some(leaves) = local_shared_aliases.get(&alias) {
-                    for leaf in leaves {
-                        mutated_consts.insert((*leaf).to_string());
-                    }
-                }
-            }
-            if record_global_shared {
-                for (alias, leaves) in local_shared_aliases {
-                    global_shared_aliases.entry(alias).or_default().extend(leaves);
-                }
-            }
+            let scope = next_scope;
+            next_scope += 1;
+            graph.record_params(params, scope, record_global_shared);
+            graph.scan(e, scope, record_global_shared);
         };
 
         for c in self.entries.values().flatten() {
@@ -879,14 +809,30 @@ impl<'a> Gems<'a> {
                 scan_scope(&[], v, false);
             }
         }
-        for alias in all_mutated_shared {
-            if let Some(leaves) = global_shared_aliases.get(&alias) {
-                for leaf in leaves {
-                    mutated_consts.insert((*leaf).to_string());
+        if !graph.mutated_nodes.is_empty() && !graph.const_aliases.is_empty() {
+            let mut visited: HashSet<AliasNode<'a>> = HashSet::default();
+            let mut stack: Vec<AliasNode<'a>> = Vec::new();
+            for node in graph.mutated_nodes {
+                if visited.insert(node) {
+                    stack.push(node);
+                }
+            }
+            while let Some(node) = stack.pop() {
+                if let Some(leaves) = graph.const_aliases.get(&node) {
+                    for &leaf in leaves {
+                        graph.mutated_consts.insert(leaf.to_string());
+                    }
+                }
+                if let Some(srcs) = graph.reverse_edges.get(&node) {
+                    for &src in srcs {
+                        if visited.insert(src) {
+                            stack.push(src);
+                        }
+                    }
                 }
             }
         }
-        mutated_consts
+        graph.mutated_consts
     }
 
     fn known(&self, name: &str) -> bool {
@@ -2826,13 +2772,13 @@ mod tests {
                 ("mutgem-1.0/lib/mutgem.rb", "require \"mutgem/registry\"\n"),
                 (
                     "mutgem-1.0/lib/mutgem/registry.rb",
-                    "module Mutgem\n  class Registry\n    DIRECT = [:a]\n    LOCAL_ALIAS = [:b]\n    CHAIN_LOCAL_ALIAS = [:h]\n    PARAM_DEFAULT_MUT = [:i]\n    PARAM_DEFAULT_ALIAS = [:j]\n    OR_ASSIGN_IVAR = [:k]\n    LOCAL_TO_IVAR = [:l]\n    LOCAL_TO_CVAR = [:m]\n    IVAR_ALIAS = [:c]\n    CVAR_ALIAS = [:g]\n    SCOPED_UNKNOWN = [:d]\n    LEAK_CHECK = [:e]\n    IMMUTABLE = [:f]\n\n    @shared = IVAR_ALIAS\n\n    def mutate_direct\n      DIRECT << :x\n    end\n\n    def mutate_local\n      copy = LOCAL_ALIAS\n      copy.push(:x)\n    end\n\n    def mutate_chained_local\n      copy = CHAIN_LOCAL_ALIAS\n      other = copy\n      other.push(:x)\n    end\n\n    def mutate_param_default(x = (PARAM_DEFAULT_MUT << :x))\n      x\n    end\n\n    def mutate_param_alias(x = PARAM_DEFAULT_ALIAS)\n      x << :x\n    end\n\n    def mutate_or_assign_ivar\n      @or_shared ||= OR_ASSIGN_IVAR\n      @or_shared.push(:x)\n    end\n\n    def mutate_local_to_ivar\n      x = LOCAL_TO_IVAR\n      @copied_ivar = x\n      @copied_ivar.push(:x)\n    end\n\n    def mutate_local_to_cvar\n      y = LOCAL_TO_CVAR\n      @@copied_cvar = y\n      @@copied_cvar.push(:x)\n    end\n\n    def mutate_ivar\n      @shared << :x\n    end\n\n    def alias_cvar\n      @@cvar_shared = CVAR_ALIAS\n    end\n\n    def mutate_cvar\n      @@cvar_shared << :x\n    end\n\n    def run_all(target)\n      IMMUTABLE.each { |m| target.send(m) }\n    end\n  end\n\n  class Other\n    def touch_unrelated\n      @only_in_unknown << :x\n    end\n  end\n\n  class Target\n    def f\n      \"ok\"\n    end\n\n    def unused\n      \"no\"\n    end\n  end\nend\n",
+                    "module Mutgem\n  class Registry\n    DIRECT = [:a]\n    LOCAL_ALIAS = [:b]\n    CHAIN_LOCAL_ALIAS = [:h]\n    PARAM_DEFAULT_MUT = [:i]\n    PARAM_DEFAULT_ALIAS = [:j]\n    OR_ASSIGN_IVAR = [:k]\n    LOCAL_TO_IVAR = [:l]\n    LOCAL_TO_CVAR = [:m]\n    IVAR_TO_LOCAL = [:n]\n    CVAR_TO_LOCAL = [:o]\n    LAMBDA_DEFAULT_ALIAS = [:p]\n    IVAR_ALIAS = [:c]\n    CVAR_ALIAS = [:g]\n    SCOPED_UNKNOWN = [:d]\n    LEAK_CHECK = [:e]\n    IMMUTABLE = [:f]\n\n    @shared = IVAR_ALIAS\n\n    def mutate_direct\n      DIRECT << :x\n    end\n\n    def mutate_local\n      copy = LOCAL_ALIAS\n      copy.push(:x)\n    end\n\n    def mutate_chained_local\n      copy = CHAIN_LOCAL_ALIAS\n      other = copy\n      other.push(:x)\n    end\n\n    def mutate_param_default(x = (PARAM_DEFAULT_MUT << :x))\n      x\n    end\n\n    def mutate_param_alias(x = PARAM_DEFAULT_ALIAS)\n      x << :x\n    end\n\n    def mutate_or_assign_ivar\n      @or_shared ||= OR_ASSIGN_IVAR\n      @or_shared.push(:x)\n    end\n\n    def mutate_local_to_ivar\n      x = LOCAL_TO_IVAR\n      @copied_ivar = x\n      @copied_ivar.push(:x)\n    end\n\n    def mutate_local_to_cvar\n      y = LOCAL_TO_CVAR\n      @@copied_cvar = y\n      @@copied_cvar.push(:x)\n    end\n\n    def setup_ivar_to_local\n      @src_ivar = IVAR_TO_LOCAL\n    end\n\n    def mutate_ivar_to_local\n      x = @src_ivar\n      x.push(:x)\n    end\n\n    def setup_cvar_to_local\n      @@src_cvar = CVAR_TO_LOCAL\n    end\n\n    def mutate_cvar_to_local\n      x = @@src_cvar\n      x.push(:x)\n    end\n\n    def mutate_lambda_default\n      fn = ->(x = LAMBDA_DEFAULT_ALIAS) { x.push(:x) }\n      fn.call\n    end\n\n    def mutate_ivar\n      @shared << :x\n    end\n\n    def alias_cvar\n      @@cvar_shared = CVAR_ALIAS\n    end\n\n    def mutate_cvar\n      @@cvar_shared << :x\n    end\n\n    def run_all(target)\n      IMMUTABLE.each { |m| target.send(m) }\n    end\n  end\n\n  class Other\n    def touch_unrelated\n      @only_in_unknown << :x\n    end\n  end\n\n  class Target\n    def f\n      \"ok\"\n    end\n\n    def unused\n      \"no\"\n    end\n  end\nend\n",
                 ),
             ],
             &[(
                 "app/models/article.rb",
                 "class Article < ApplicationRecord\n",
-                "class Article < ApplicationRecord\n  def run\n    r = Mutgem::Registry.new\n    r.mutate_direct\n    r.mutate_local\n    r.mutate_chained_local\n    r.mutate_param_default\n    r.mutate_param_alias\n    r.mutate_or_assign_ivar\n    r.mutate_local_to_ivar\n    r.mutate_local_to_cvar\n    r.mutate_ivar\n    r.alias_cvar\n    r.mutate_cvar\n    Mutgem::Other.new.touch_unrelated\n    r.run_all(Mutgem::Target.new)\n  end\n\n",
+                "class Article < ApplicationRecord\n  def run\n    r = Mutgem::Registry.new\n    r.mutate_direct\n    r.mutate_local\n    r.mutate_chained_local\n    r.mutate_param_default\n    r.mutate_param_alias\n    r.mutate_or_assign_ivar\n    r.mutate_local_to_ivar\n    r.mutate_local_to_cvar\n    r.setup_ivar_to_local\n    r.mutate_ivar_to_local\n    r.setup_cvar_to_local\n    r.mutate_cvar_to_local\n    r.mutate_lambda_default\n    r.mutate_ivar\n    r.alias_cvar\n    r.mutate_cvar\n    Mutgem::Other.new.touch_unrelated\n    r.run_all(Mutgem::Target.new)\n  end\n\n",
             )],
         );
         let gems = Gems::of(&app).expect("mutgem mounted");
@@ -2844,6 +2790,9 @@ mod tests {
         assert!(gems.const_mutated("OR_ASSIGN_IVAR"), "short-circuit ||= ivar alias mutation must be detected");
         assert!(gems.const_mutated("LOCAL_TO_IVAR"), "local-to-ivar copy alias mutation must be detected");
         assert!(gems.const_mutated("LOCAL_TO_CVAR"), "local-to-cvar copy alias mutation must be detected");
+        assert!(gems.const_mutated("IVAR_TO_LOCAL"), "ivar-to-local copy alias mutation across methods must be detected");
+        assert!(gems.const_mutated("CVAR_TO_LOCAL"), "cvar-to-local copy alias mutation across methods must be detected");
+        assert!(gems.const_mutated("LAMBDA_DEFAULT_ALIAS"), "lambda optional-parameter default alias mutation must be detected");
         assert!(gems.const_mutated("IVAR_ALIAS"), "ivar alias mutation across body/method must be detected");
         assert!(gems.const_mutated("CVAR_ALIAS"), "class-variable alias mutation across methods must be detected");
         assert!(!gems.const_mutated("IMMUTABLE"), "unmutated constant must remain unmutated");
