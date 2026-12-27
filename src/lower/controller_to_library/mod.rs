@@ -3827,6 +3827,35 @@ fn method_can_halt(controller: &Controller, ancestors: &[&Controller], name: &Sy
     found
 }
 
+/// Whether the action `super` reaches renders the template of the action's name and nothing else, where this controller
+/// has one of its own: Rails looks it up from the controller that runs, and the parent's body names the parent's.
+fn super_renders_this_template(action: &Action, controller: &Controller, all: &[Controller], view_ivars: &ViewIvarMap) -> bool {
+    let name = action.name.as_str();
+    if !views_module_name(controller).is_some_and(|m| view_ivars.contains_key(&(m, name.to_string()))) {
+        return false;
+    }
+    fn walk(e: &Expr, name: &str, own: &mut bool, other: &mut bool) {
+        if let ExprNode::Send { recv: None, method, args, .. } = &*e.node {
+            match method.as_str() {
+                "render" => match args.first().map(|a| &*a.node) {
+                    None => *own = true,
+                    Some(ExprNode::Lit { value: Literal::Sym { value } }) if value.as_str() == name => *own = true,
+                    Some(ExprNode::Lit { value: Literal::Str { value } }) if value == name => *own = true,
+                    _ => *other = true,
+                },
+                "redirect_to" | "redirect_back" | "redirect_back_or_to" | "head" | "send_data" | "send_file" | "respond_to" | "respond_with" => *other = true,
+                _ => {}
+            }
+        }
+        e.node.for_each_child(&mut |c| walk(c, name, own, other));
+    }
+    let chain = ancestor_chain(controller, all);
+    let Some(reached) = chain.iter().rev().find_map(|c| c.actions().find(|a| a.name == action.name)) else { return false };
+    let (mut own, mut other) = (false, false);
+    walk(&reached.body, name, &mut own, &mut other);
+    own && !other
+}
+
 fn calls_super(body: &Expr) -> bool {
     let mut found = matches!(&*body.node, ExprNode::Super { .. });
     body.node.for_each_child(&mut |c| found = found || calls_super(c));
@@ -4486,7 +4515,9 @@ fn action_to_method(
         shadows,
         route_id_segments,
         deferred_renders.contains(&a.name),
-        can_respond_via_helper,
+        // The parent's action may have rendered (`def create; super; end` over an engine's controller).
+        can_respond_via_helper
+            || (calls_super(&a.body) && !super_renders_this_template(a, controller, all_controllers_for_params, view_ivars)),
         may_be_fresh,
         inherited_spec,
         formats_template.as_ref(),

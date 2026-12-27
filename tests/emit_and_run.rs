@@ -25079,6 +25079,8 @@ mod migration_reversal;
 mod own_cast_kept;
 #[path = "emit_and_run/errors_add_held_symbol.rs"]
 mod errors_add_held_symbol;
+#[path = "emit_and_run/replaced_accessors.rs"]
+mod replaced_accessors;
 #[path = "emit_and_run/expect_index_keys.rs"]
 mod expect_index_keys;
 #[path = "support/send_data_type_app.rs"]
@@ -25442,6 +25444,10 @@ mod flash_types_app;
 #[path = "emit_and_run/flash_types.rs"]
 mod flash_types;
 
+#[path = "support/super_that_renders_app.rs"]
+mod super_that_renders_app;
+#[path = "emit_and_run/super_that_renders.rs"]
+mod super_that_renders;
 #[path = "support/permitted_lists_app.rs"]
 mod permitted_lists_app;
 #[path = "emit_and_run/permitted_lists.rs"]
