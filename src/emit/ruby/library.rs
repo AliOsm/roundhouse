@@ -11985,6 +11985,7 @@ fn route_param_lowering(lcs: &mut [LibraryClass], app: &App, tests: bool) {
         direct_helpers: &direct_helpers,
         helper_param_tys,
         helper_keyword_tys,
+        integer_args: &route_helpers.integer_args,
         integer_columns: &integer_columns,
         own_to_param_segments: None,
         controller_names: app
@@ -12487,6 +12488,23 @@ struct RouteHelpers {
     /// The `RouteHelpers` helpers' parameter types.
     types: RouteHelperTypes,
     own_to_param_segments: crate::det::HashMap<String, Vec<bool>>,
+    integer_args: crate::det::HashMap<crate::span::Span, Ty>,
+}
+
+/// Not left to the emitted calls: a test body's arguments reach them without a type.
+fn analyzed_integer_args(app: &App) -> crate::det::HashMap<crate::span::Span, Ty> {
+    fn walk(e: &Expr, out: &mut crate::det::HashMap<crate::span::Span, Ty>) {
+        if let ExprNode::Send { method, args, .. } = &*e.node
+            && (method.as_str().ends_with("_path") || method.as_str().ends_with("_url"))
+        {
+            let integer = |a: &&Expr| a.span.file != crate::span::FileId(0) && a.ty.as_ref().is_some_and(|ty| *ty.peel_nilable() == Ty::Int);
+            out.extend(args.iter().filter(integer).filter_map(|a| Some((a.span, a.ty.clone()?))));
+        }
+        e.node.for_each_child(&mut |c| walk(c, out));
+    }
+    let mut out = crate::det::HashMap::default();
+    crate::lower::routes_to_library::for_each_route_call_site(app, &mut |body| walk(body, &mut out));
+    out
 }
 
 fn build_route_helpers(app: &App) -> RouteHelpers {
@@ -12521,6 +12539,7 @@ fn build_route_helpers(app: &App) -> RouteHelpers {
         names,
         types: (out, keywords),
         own_to_param_segments: crate::lower::routes::own_to_param_segments(app),
+        integer_args: analyzed_integer_args(app),
     }
 }
 
@@ -12540,6 +12559,7 @@ pub(crate) struct RecordSignals<'a> {
     helper_param_tys: &'a crate::det::HashMap<String, Vec<crate::ty::Ty>>,
     /// `<helper>_path` -> declared type per query keyword.
     helper_keyword_tys: &'a HelperKeywordTys,
+    integer_args: &'a crate::det::HashMap<crate::span::Span, Ty>,
     /// `(model, column)` for each integer column (`integer_columns`).
     integer_columns: &'a crate::det::HashSet<(String, String)>,
     /// In a controller or a test, the id segments the controller lowering
@@ -13019,6 +13039,11 @@ fn rewrite_route_params(expr: &mut Expr, sig: &mut RecordSignals<'_>) {
                     *arg = lit;
                     continue;
                 }
+            }
+            if arg.ty.as_ref().is_none_or(Ty::has_unknown_arm)
+                && let Some(ty) = sig.integer_args.get(&arg.span)
+            {
+                arg.ty = Some(ty.clone());
             }
             // Any other Integer too (roundhouse#1468): a segment one call
             // fills with a String is declared `String`, and a foreign key
@@ -14927,62 +14952,42 @@ fn rewrite_render_options_assign(expr: &mut Expr) {
         return;
     };
     let ivar = ivar.clone();
-    let ExprNode::Hash { entries, .. } = &*value.node else {
-        return;
-    };
-    // Collapse ONLY a render-options hash: symbol keys drawn exactly from
-    // {partial, locals}, with a String-literal `partial:`. Gating on the
-    // full shape (not merely "contains a partial: key") avoids rewriting an
-    // unrelated config hash like `@x = {partial: "y", scope: z}` app-wide —
-    // `render @above` is the only consumer of this collapse.
-    let mut partial_name: Option<String> = None;
+    // Only a hash of nothing but render options: an unrelated `@x = {partial: "y", scope: z}` stays as written.
+    let Some(name) = crate::lower::view_to_library::render_options_name(value) else { return };
+    let ExprNode::Hash { entries, .. } = &*value.node else { return };
     let mut computed: Vec<(Symbol, Expr)> = Vec::new();
-    for (k, v) in entries.iter() {
-        let ExprNode::Lit { value: Literal::Sym { value: key } } = &*k.node else {
-            return; // non-symbol key → not a render-options hash
-        };
-        match key.as_str() {
-            "partial" => match &*v.node {
-                ExprNode::Lit { value: Literal::Str { value: s } } => {
-                    partial_name = Some(s.clone())
-                }
-                _ => return, // dynamic partial name — leave the hash intact
-            },
-            "locals" => {
-                if let ExprNode::Hash { entries: locals, .. } = &*v.node {
-                    for (lk, lv) in locals {
-                        if let ExprNode::Lit { value: Literal::Sym { value: local } } = &*lk.node
-                            && !matches!(&*lv.node, ExprNode::Ivar { .. } | ExprNode::Lit { .. })
-                        {
-                            computed.push((local.clone(), lv.clone()));
-                        }
-                    }
-                }
+    for (k, v) in entries {
+        if !matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "locals") {
+            continue;
+        }
+        let ExprNode::Hash { entries: locals, .. } = &*v.node else { continue };
+        for (lk, lv) in locals {
+            if let ExprNode::Lit { value: Literal::Sym { value: local } } = &*lk.node
+                && !matches!(&*lv.node, ExprNode::Ivar { .. } | ExprNode::Lit { .. })
+            {
+                computed.push((local.clone(), lv.clone()));
             }
-            _ => return, // any foreign key → not a render-options hash
         }
     }
-    if let Some(name) = partial_name {
-        let span = value.span;
-        *value = Expr::new(span, ExprNode::Lit { value: Literal::Str { value: name } });
-        if computed.is_empty() {
-            return;
-        }
-        // The view's dispatch arm reads each computed local back from this ivar (`dynamic_local_ivar`).
-        let mut stmts: Vec<Expr> = computed
-            .into_iter()
-            .map(|(local, value)| {
-                Expr::new(span, ExprNode::Assign {
-                    target: crate::expr::LValue::Ivar {
-                        name: crate::lower::view_to_library::dynamic_local_ivar(&ivar, &local),
-                    },
-                    value,
-                })
+    let span = value.span;
+    *value = Expr::new(span, ExprNode::Lit { value: Literal::Str { value: name } });
+    if computed.is_empty() {
+        return;
+    }
+    // The view's dispatch arm reads each computed local back from this ivar (`dynamic_local_ivar`).
+    let mut stmts: Vec<Expr> = computed
+        .into_iter()
+        .map(|(local, value)| {
+            Expr::new(span, ExprNode::Assign {
+                target: crate::expr::LValue::Ivar {
+                    name: crate::lower::view_to_library::dynamic_local_ivar(&ivar, &local),
+                },
+                value,
             })
-            .collect();
-        stmts.push(expr.clone());
-        *expr = Expr::new(expr.span, ExprNode::Seq { exprs: stmts });
-    }
+        })
+        .collect();
+    stmts.push(expr.clone());
+    *expr = Expr::new(expr.span, ExprNode::Seq { exprs: stmts });
 }
 
 /// True when a reader body is exactly `@<name>` — the untouched
@@ -16129,18 +16134,7 @@ fn emit_library_class_decl_inner(
             // code through receivers the walk cannot type, and Ruby has loaded that whole gem by then (et-orbi's
             // `require 'tzinfo'`), so its every class is loaded first. Not the class's own gem: its files load in
             // the order its own requires give (Devise's strategies register with Warden as they load).
-            let own = source_gem_dir(app, lc);
-            let gems: BTreeSet<String> = reached.iter()
-                .filter_map(|path| library_classes_named(&path.join("::"), app, classes).into_iter().next())
-                .chain(callee_receivers(e, app, classes))
-                .filter_map(|c| source_gem_dir(app, c))
-                .filter(|g| own.as_ref() != Some(g))
-                .collect();
-            if !gems.is_empty() {
-                for c in classes.iter().filter(|c| source_gem_dir(app, c).is_some_and(|g| gems.contains(&g))) {
-                    reached.insert(c.name.0.as_str().split("::").map(str::to_string).collect());
-                }
-            }
+            reach_called_gems(app, lc, e, classes, &mut reached);
             paths.extend(reached);
         }
         paths.iter().filter_map(|p| resolve(p, load_time)).collect()
@@ -16150,19 +16144,7 @@ fn emit_library_class_decl_inner(
         walk_load_time_paths(fc_val, factory, &mut BTreeSet::new(), &mut load_paths);
         let mut reached: BTreeSet<Vec<String>> = BTreeSet::new();
         walk_load_time_callee_paths(fc_val, Some((factory, MethodReceiver::Class)), app, classes, &mut BTreeSet::new(), &mut reached, 6);
-        let own = source_gem_dir(app, lc);
-        let gems: BTreeSet<String> = reached
-            .iter()
-            .filter_map(|path| library_classes_named(&path.join("::"), app, classes).into_iter().next())
-            .chain(load_time_callee_receivers(fc_val, app, classes))
-            .filter_map(|c| source_gem_dir(app, c))
-            .filter(|g| own.as_ref() != Some(g))
-            .collect();
-        if !gems.is_empty() {
-            for c in classes.iter().filter(|c| source_gem_dir(app, c).is_some_and(|g| gems.contains(&g))) {
-                reached.insert(c.name.0.as_str().split("::").map(str::to_string).collect());
-            }
-        }
+        reach_called_gems(app, lc, fc_val, classes, &mut reached);
         load_paths.extend(reached);
         let load_reqs: BTreeSet<String> = load_paths.iter().filter_map(|p| resolve(p, true)).collect();
         let mut all_paths: BTreeSet<Vec<String>> = BTreeSet::new();
@@ -20277,6 +20259,36 @@ fn walk_load_time_callee_paths(
     e.node.for_each_child(&mut |child| walk_load_time_callee_paths(child, current, app, classes, visited, out, depth));
 }
 
+/// Adds every class of the other source gems a load-time expression of `lc` calls into.
+fn reach_called_gems(app: &App, lc: &LibraryClass, e: &Expr, classes: ClassScope<'_>, reached: &mut BTreeSet<Vec<String>>) {
+    let own = source_gem_dir(app, lc);
+    let gems: BTreeSet<String> = reached
+        .iter()
+        .filter_map(|path| library_classes_named(&path.join("::"), app, classes).into_iter().next())
+        .chain(load_time_callee_receivers(e, app, classes))
+        .filter_map(|c| source_gem_dir(app, c))
+        .filter(|g| own.as_ref() != Some(g))
+        .collect();
+    if gems.is_empty() {
+        return;
+    }
+    // Not a class under one of `lc`'s own gem (or `lc` itself): its file requires that one, which may still be loading.
+    let under_own = |c: &LibraryClass| {
+        let mut parent = c.parent.as_ref();
+        for _ in 0..32 {
+            let Some(p) = parent.and_then(|p| library_classes_named(p.0.as_str(), app, classes).into_iter().next()) else { return false };
+            if p.name == lc.name || own.is_some() && source_gem_dir(app, p) == own {
+                return true;
+            }
+            parent = p.parent.as_ref();
+        }
+        false
+    };
+    for c in classes.iter().filter(|c| source_gem_dir(app, c).is_some_and(|g| gems.contains(&g)) && !under_own(c)) {
+        reached.insert(c.name.0.as_str().split("::").map(str::to_string).collect());
+    }
+}
+
 /// The source gem a class was compiled from (`tzinfo-2.0.6`), by its file's path under `source_gems/`.
 fn source_gem_dir(app: &App, c: &LibraryClass) -> Option<String> {
     let file = std::iter::once(c.parent_span.file)
@@ -20512,6 +20524,19 @@ fn walk_load_time_const_paths(e: &Expr, out: &mut BTreeSet<Vec<String>>) {
                             )
                         })
                         .count();
+                    // Not one positional for sure: a proc of several parameters unpacks an only argument that is an Array.
+                    let several = matches!(&*closure.node, ExprNode::Lambda { params, extra_params, .. }
+                        if params.len() + extra_params.iter().filter(|p| !p.keyword && !p.rest && !p.forwarding && !p.from_keyword).count() >= 2);
+                    let given = match args.as_slice() {
+                        [only] if given == 1 && several && invoked_lambda(e).is_some_and(|(_, is_proc)| is_proc) => match &*only.node {
+                            ExprNode::Array { elements, .. } => {
+                                elements.iter().take_while(|el| !matches!(&*el.node, ExprNode::Splat { .. })).count()
+                            }
+                            ExprNode::Lit { .. } | ExprNode::StringInterp { .. } => 1,
+                            _ => 0,
+                        },
+                        _ => given,
+                    };
                     run(closure, given, out);
                 }
             }

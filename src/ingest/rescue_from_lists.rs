@@ -4,7 +4,9 @@
 //!   dispatcher asks the exception `is_a?` one class at a time, and strict targets have no list of classes to walk.
 //! - `rescue_from Error, with: ->(e) { … }` is the block form.
 //!
-//! What is left unread (a list a method builds, a class named by a String) is reported with the other controller macros:
+//! - `rescue_from "Billing::Declined"` is the class of that name, where the app declares it.
+//!
+//! What is left unread (a list a method builds, a String that names no class here) is reported with the other controller macros:
 //! dropped in silence, its errors went to a broader handler.
 
 use crate::app::App;
@@ -88,6 +90,12 @@ fn rewrite(app: &App, scope: Scope, e: &mut Expr) {
                 Some(classes) => read.extend(classes),
                 None => read.push(arg),
             },
+            ExprNode::Lit { value: Literal::Str { value } } => {
+                let named = declared_as(app, scope, value).map(|name| {
+                    Expr::new(arg.span, ExprNode::Const { path: name.split("::").map(Symbol::from).collect() })
+                });
+                read.push(named.unwrap_or(arg));
+            }
             _ => read.push(arg),
         }
     }
@@ -194,18 +202,26 @@ fn enclosing(name: &str) -> Vec<String> {
 fn written_from(app: &App, owner: &str, class: &Expr) -> Option<Expr> {
     let ExprNode::Const { path } = &*class.node else { return None };
     let written = path.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("::");
-    let declared = |name: &str| {
-        app.library_classes.iter().any(|lc| lc.name.0.as_str() == name)
-            || app.models.iter().any(|m| m.name.0.as_str() == name)
-            || app.controllers.iter().any(|c| {
-                c.name.0.as_str() == name
-                    || c.sibling_classes.iter().any(|s| s.name.as_str() == name)
-            })
-    };
-    let full = enclosing(owner).into_iter().map(|scope| format!("{scope}::{written}")).find(|name| declared(name));
+    let full = enclosing(owner).into_iter().map(|scope| format!("{scope}::{written}")).find(|name| declares(app, name));
     let mut out = class.clone();
     if let Some(full) = full {
         *out.node = ExprNode::Const { path: full.split("::").map(Symbol::from).collect() };
     }
     Some(out)
+}
+
+fn declares(app: &App, name: &str) -> bool {
+    app.library_classes.iter().any(|lc| lc.name.0.as_str() == name)
+        || app.models.iter().any(|m| m.name.0.as_str() == name)
+        || app.controllers.iter().any(|c| c.name.0.as_str() == name || c.sibling_classes.iter().any(|s| s.name.as_str() == name))
+}
+
+/// The class a String names, looked up as Rails does: from the class that declares the handler, then from the top.
+fn declared_as(app: &App, scope: Scope, name: &str) -> Option<String> {
+    let owner = match scope {
+        Scope::Controller(c) => c.name.0.as_str(),
+        Scope::Class(id) => id.0.as_str(),
+    };
+    let name = name.trim_start_matches("::");
+    std::iter::once(format!("{owner}::{name}")).chain(std::iter::once(name.to_string())).find(|full| declares(app, full))
 }

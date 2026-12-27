@@ -1690,6 +1690,10 @@ mod paperclip_store_app;
 mod paperclip_store;
 #[path = "spinel_toolchain/count_column.rs"]
 mod count_column;
+#[path = "support/composite_key_app.rs"]
+mod composite_key_app;
+#[path = "spinel_toolchain/composite_key.rs"]
+mod composite_key;
 #[path = "support/optimistic_locking_app.rs"]
 mod optimistic_locking_app;
 #[path = "spinel_toolchain/optimistic_locking.rs"]
@@ -1963,6 +1967,10 @@ mod attachment_find_by_id;
 mod listed_sends_app;
 #[path = "spinel_toolchain/listed_sends.rs"]
 mod listed_sends;
+#[path = "support/picked_columns_app.rs"]
+mod picked_columns_app;
+#[path = "spinel_toolchain/picked_columns.rs"]
+mod picked_columns;
 #[path = "support/redirect_locations_app.rs"]
 mod redirect_locations_app;
 #[path = "spinel_toolchain/redirect_locations.rs"]
@@ -2012,6 +2020,10 @@ mod request_format;
 mod flash_types_app;
 #[path = "spinel_toolchain/flash_types.rs"]
 mod flash_types;
+#[path = "support/url_for_hash_app.rs"]
+mod url_for_hash_app;
+#[path = "spinel_toolchain/url_for_hash.rs"]
+mod url_for_hash;
 #[path = "support/super_that_renders_app.rs"]
 mod super_that_renders_app;
 #[path = "spinel_toolchain/super_that_renders.rs"]
