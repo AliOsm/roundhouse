@@ -1526,7 +1526,7 @@ fn defines_instance_extend(lc: &LibraryClass) -> bool {
 /// `prepend Mod` is not an `include` entry. The prepended `extend` is
 /// still the method the instance calls.
 fn prepends_defined_extend(lc: &LibraryClass, defined: &HashSet<String>) -> bool {
-    lc.unknown_calls.iter().any(|call| {
+    lc.calls().any(|call| {
         let ExprNode::Send {
             recv: None,
             method,

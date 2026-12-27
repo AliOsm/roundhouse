@@ -8,6 +8,9 @@ module ActionController
     class UnsafeRedirectError < StandardError
     end
 
+    class PathRelativeRedirectError < UnsafeRedirectError
+    end
+
     class OpenRedirectError < UnsafeRedirectError
     end
   end
@@ -43,13 +46,7 @@ module ActionController
     # notice/alert as `flash.update` does. The strict targets' shared
     # redirect_to keeps notice/alert only, as their Flash does.
     def redirect_to(path, notice: nil, alert: nil, status: :found, flash: nil, allow_other_host: false)
-      if path.to_s.delete("\0\r\n").match?(ILLEGAL_LOCATION)
-        raise ActionController::Redirecting::UnsafeRedirectError, "The redirect URL #{path} contains one or more illegal HTTP header field character. Set of legal characters defined in https://datatracker.ietf.org/doc/html/rfc7230#section-3.2.6"
-      end
-      loc = ActionController.sanitize_location(path)
-      loc = absolute_redirect_location(loc)
-      loc = same_host_location(loc) unless allow_other_host
-      @_location = loc
+      @_location = redirect_location(path, allow_other_host)
       @_status   = resolve_status(status)
       @_performed = true
       @flash[:notice] = notice unless notice.nil?

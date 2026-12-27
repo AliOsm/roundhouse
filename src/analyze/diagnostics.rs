@@ -1817,7 +1817,7 @@ fn diagnose_head(app: &App) -> Vec<Diagnostic> {
             }
         }
         for (_, value) in &class.constants { collect_constants(value, &mut out); }
-        for call in &class.unknown_calls { collect_constants(call, &mut out); }
+        for call in class.calls() { collect_constants(call, &mut out); }
     }
     // The analyzer resolves model include identities against the registry.
     // Collect that edge's refusal; declaration-marker arguments are metadata

@@ -1747,8 +1747,7 @@ fn source_for_library_class<'a>(
         })
         .or_else(|| {
             class
-                .unknown_calls
-                .iter()
+                .calls()
                 .find_map(|call| from_file(call.span.file))
         })
         .or_else(|| {

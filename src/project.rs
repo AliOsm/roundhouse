@@ -1211,7 +1211,7 @@ fn report_replayed_class_bodies(app: &App, target: BuildTarget) {
         }
     }
     for lc in &app.library_classes {
-        for expr in lc.unknown_calls.iter().filter(|e| e.decisions & crate::expr::REPLAYED_CLASS_BODY != 0) {
+        for expr in lc.calls().filter(|e| e.decisions & crate::expr::REPLAYED_CLASS_BODY != 0) {
             // A call by its method's name; any other statement
             // (`self.mode ||= :live`) as it is written.
             let written = match &*expr.node {
@@ -1269,7 +1269,7 @@ fn report_body_statements(app: &App, target: BuildTarget) {
                 || (!ruby_library_emit && (class_side_write(call) || crate::ingest::singleton_mixins::mixed_in(call).is_some())))
     };
     for lc in &app.library_classes {
-        for call in lc.unknown_calls.iter().filter(refused) {
+        for call in lc.calls().filter(refused) {
             let written = crate::emit::ruby::emit_expr(call);
             emit::diagnostics::report_unsupported(
                 call.span,
@@ -1959,7 +1959,7 @@ fn app_uses_date(app: &App) -> bool {
     fn class_has_date(lc: &crate::dialect::LibraryClass) -> bool {
         lc.methods.iter().any(method_has_date)
             || lc.constants.iter().any(|(_, e)| expr_has_date(e))
-            || lc.unknown_calls.iter().any(expr_has_date)
+            || lc.calls().any(expr_has_date)
     }
     let mut has_date = app.schema.tables.values().any(|table|
         table.columns.iter().any(|c| c.col_type == crate::schema::ColumnType::Date))
@@ -2273,7 +2273,7 @@ fn app_uses_active_record_encryption(app: &App) -> bool {
     fn class_mentions(lc: &crate::dialect::LibraryClass) -> bool {
         lc.methods.iter().any(method_mentions)
             || lc.constants.iter().any(|(_, e)| mentions_ar_encryption(e))
-            || lc.unknown_calls.iter().any(mentions_ar_encryption)
+            || lc.calls().any(mentions_ar_encryption)
     }
     if app.boot_program.iter().any(mentions_ar_encryption) {
         return true;
@@ -2612,9 +2612,9 @@ fn report_spinel_file_constant_uses(app: &App) {
                 );
             }
         }
-        mixins(owner, &lc.unknown_calls.iter().collect::<Vec<_>>());
+        mixins(owner, &lc.calls().collect::<Vec<_>>());
         // A class-body call the tree replays (`register Object::Legacy`) runs as the class loads too.
-        for expr in lc.constants.iter().map(|(_, value)| value).chain(&lc.unknown_calls) {
+        for expr in lc.constants.iter().map(|(_, value)| value).chain(lc.calls()) {
             object_reads(expr, owner);
         }
     }
@@ -4788,11 +4788,11 @@ fn target_files_inner(
     // `ruby2_keywords(:m) if respond_to?(:ruby2_keywords, true)` skips it, and its keywords are passed as written.
     let without_ruby2_keywords;
     let app = if target == BuildTarget::Spinel
-        && app.library_classes.iter().any(|lc| lc.unknown_calls.iter().any(is_ruby2_keywords_call))
+        && app.library_classes.iter().any(|lc| lc.calls().any(is_ruby2_keywords_call))
     {
         let mut trimmed = app.clone();
         for lc in &mut trimmed.library_classes {
-            lc.unknown_calls.retain(|call| !is_ruby2_keywords_call(call));
+            lc.retain_calls(|call| !is_ruby2_keywords_call(call));
         }
         without_ruby2_keywords = trimmed;
         &without_ruby2_keywords
@@ -5086,7 +5086,9 @@ fn target_files_inner(
             let emit = match policy {
                 crate::analyze::forwarding::KeywordPolicy::Native => target != BuildTarget::Spinel,
                 crate::analyze::forwarding::KeywordPolicy::Refuse
-                | crate::analyze::forwarding::KeywordPolicy::RefuseOrdinarySuper => {
+                | crate::analyze::forwarding::KeywordPolicy::RefuseOrdinarySuper
+                | crate::analyze::forwarding::KeywordPolicy::RubyBinds
+                | crate::analyze::forwarding::KeywordPolicy::RubyBindsSuper => {
                     target == BuildTarget::Roda
                 }
                 crate::analyze::forwarding::KeywordPolicy::Legacy
@@ -5094,7 +5096,7 @@ fn target_files_inner(
                 | crate::analyze::forwarding::KeywordPolicy::NativeLibrary => false,
             };
             if emit {
-                let (construct, detail) = if policy == crate::analyze::forwarding::KeywordPolicy::RefuseOrdinarySuper {
+                let (construct, detail) = if policy.is_super() {
                     ("keyword splat in ordinary super",
                      "super destination's native or lowered argument ABI cannot be verified")
                 } else {
@@ -5104,6 +5106,12 @@ fn target_files_inner(
                 crate::emit::diagnostics::report_unsupported(span, target.as_str(),
                     construct, detail);
             }
+        }
+    }
+    if matches!(target, BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Spinel) {
+        for span in crate::analyze::forwarding::displaced_packets(app) {
+            crate::emit::diagnostics::report_unsupported(span, target.as_str(), "full argument forwarding",
+                "this call is rewritten argument by argument, and `...` does not name its arguments");
         }
     }
     // Controller actions too: their `*rest`, `**` and `...` reach the
@@ -8147,6 +8155,18 @@ fn report_program_error(span: crate::span::Span, construct: &str, message: &str)
     emit::diagnostics::push(diagnostic);
 }
 
+fn schema_search_path_method(paths: &[(&str, &str)]) -> String {
+    let mut out = String::from(
+        "  # config/database.yml's schema_search_path for RAILS_ENV, which every\n  # connection of the pool takes (apply_postgresql_tree).\n  def self.schema_search_path\n    env = ENV[\"RAILS_ENV\"].to_s\n    env = \"development\" if env.empty?\n",
+    );
+    for (env, path) in paths {
+        let literal = crate::emit::ruby::expr::ruby_str_literal;
+        out.push_str(&format!("    return {} if env == {}\n", literal(path), literal(env)));
+    }
+    out.push_str("    \"\"\n  end\n\n");
+    out
+}
+
 /// The tree of an app whose primary database is PostgreSQL
 /// (`Dialect::for_app`); the SQL in it was lowered for PostgreSQL by the
 /// same emit. Its Db is runtime/spinel/db_pg.rb, and its database the
@@ -8226,12 +8246,21 @@ fn apply_postgresql_tree(files: &mut Vec<(String, String)>, app: &App, target: R
     // would make one named after it. Rails' PostgreSQL adapter makes none, so the server opens the pool directly.
     const CONNECT_SQLITE: &str = "    # SqliteAdapter.configure delegates to Db.configure (single shared\n    # connection); both the legacy AR-adapter dispatch path and the\n    # Level-3 lowerer-emitted `_adapter_*` path read through one handle.\n    SqliteAdapter.configure(path)\n";
     const CONNECT_POSTGRESQL: &str = "    # Db.configure, not SqliteAdapter.configure: a server database has no\n    # file, so no directory to create (apply_postgresql_tree).\n    Db.configure(path)\n";
+    // Rails merges `DATABASE_URL` over the environment's configuration, so its `schema_search_path` stays.
+    let search_paths: Vec<(&str, &str)> = app
+        .databases
+        .iter()
+        .filter(|d| d.primary && d.adapter.is_postgresql())
+        .filter_map(|d| Some((d.env.as_str(), d.schema_search_path.as_deref().filter(|path| !path.trim().is_empty())?)))
+        .collect();
+    let configure = |url: &str| if search_paths.is_empty() { format!("Db.configure({url})") } else { format!("Db.configure({url}, schema_search_path: Main.schema_search_path)") };
+    let connect_postgresql = CONNECT_POSTGRESQL.replace("Db.configure(path)", &configure("path"));
     // Both servers ask `Main.default_db_path`; the Spinel --help names the file.
     let server: &[(&str, &str)] = match target {
-        RequireTarget::RubyFamily => &[("    path = Main.default_db_path\n", SERVER_POSTGRESQL), (CONNECT_SQLITE, CONNECT_POSTGRESQL)],
+        RequireTarget::RubyFamily => &[("    path = Main.default_db_path\n", SERVER_POSTGRESQL), (CONNECT_SQLITE, &connect_postgresql)],
         RequireTarget::Spinel => &[
             ("    path = Main.default_db_path\n", SERVER_POSTGRESQL),
-            (CONNECT_SQLITE, CONNECT_POSTGRESQL),
+            (CONNECT_SQLITE, &connect_postgresql),
             (
                 "        puts \"  SQLite file: BLOG_DB env, else config/database.yml for RAILS_ENV, else storage/development.sqlite3\"\n",
                 "        puts \"  PostgreSQL: DATABASE_URL env, else libpq's PG* variables\"\n",
@@ -8244,6 +8273,18 @@ fn apply_postgresql_tree(files: &mut Vec<(String, String)>, app: &App, target: R
             return Err(format!("PostgreSQL tree: main.rb's database path no longer matches `{}`", sqlite.trim()));
         }
         main.1 = main.1.replace(sqlite, postgresql);
+    }
+    if !search_paths.is_empty() {
+        const CONNECT_METHOD: &str = "  # Open the database without touching its schema";
+        if !main.1.contains(CONNECT_METHOD) {
+            return Err("PostgreSQL tree: main.rb's connect_default_adapter! no longer matches".to_string());
+        }
+        main.1 = main.1.replacen(CONNECT_METHOD, &format!("{}{CONNECT_METHOD}", schema_search_path_method(&search_paths)), 1);
+    }
+    // Not `Main.default_db_path`, which names SQLite's file.
+    const WORKER_SQLITE: &str = "Db.configure(Main.default_db_path) if defined?(Db)";
+    if let Some((_, puma)) = files.iter_mut().find(|(p, _)| p == "config/puma.rb") {
+        *puma = puma.replace(WORKER_SQLITE, &format!("{} if defined?(Db)", configure("ENV.fetch(\"DATABASE_URL\", \"\")")));
     }
 
     const TEST_SQLITE: &str = "Db.configure(_test_db_path)\n";
@@ -11851,6 +11892,7 @@ pub const RUBY_FAMILY_RUNTIME_CONSTANTS: &[&str] = &[
     "ActionController::BadRequest",
     "ActionController::Redirecting::UnsafeRedirectError",
     "ActionController::Redirecting::OpenRedirectError",
+    "ActionController::Redirecting::PathRelativeRedirectError",
     "ActionController::InvalidAuthenticityToken",
     "ActionController::InvalidCrossOriginRequest",
     "ActionController::RoutingError",
@@ -13352,7 +13394,7 @@ fn report_unsupported_bundled_constants(app: &App, target: BuildTarget) {
             for (_, value) in &class.constants {
                 visit(value);
             }
-            for call in &class.unknown_calls {
+            for call in class.calls() {
                 visit(call);
             }
         }
@@ -14627,9 +14669,16 @@ fn spinel_files(app: &App, fixture: &Path, param_binds: bool, cruby: bool) -> Re
         }
     }
 
-    let app_files = emit::ruby::emit_spinel_with_param_binds(app, param_binds, cruby);
+    let ((app_files, library_files), route_helpers_rbs) = emit::ruby::route_args::covering_calls(app, || {
+        (emit::ruby::emit_spinel_with_param_binds(app, param_binds, cruby), emit::ruby::emit_library(app))
+    });
     let test_stems = app_test_stems(&app_files);
     files.extend(sort_files(app_files));
+    for (path, content) in sort_files(route_helpers_rbs.into_iter().collect()) {
+        if let Some((_, declared)) = files.iter_mut().rev().find(|(p, _)| *p == path) {
+            *declared = content;
+        }
+    }
 
     // Emit the ingested support classes (extras/, lib/, app/helpers/,
     // app/mailers/, and non-AR classes under app/models/ — Markdowner,
@@ -14659,7 +14708,7 @@ fn spinel_files(app: &App, fixture: &Path, param_binds: bool, cruby: bool) -> Re
             [rb, rbs]
         })
         .collect();
-    for (path, content) in sort_files(emit::ruby::emit_library(app)) {
+    for (path, content) in sort_files(library_files) {
         if model_paths.contains(&path)
             && let Some((_, existing)) = files.iter_mut().rev().find(|(p, _)| p == &path)
         {
