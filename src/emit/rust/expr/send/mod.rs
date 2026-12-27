@@ -626,12 +626,7 @@ fn omitted_arg(default: Option<Expr>, param_ty: &crate::ty::Ty) -> Option<String
             "a call leaves this parameter to a default that is computed, which Rust has no place to compute",
         ));
     }
-    let value = coerce_arg_for_param_ty(&default, param_ty);
-    // Not left bare: a list or Hash of typed elements is coerced to its elements alone
-    let bare = matches!(&*default.node, ExprNode::Array { .. } | ExprNode::Hash { .. })
-        && super::util::is_option_ty(param_ty)
-        && !value.starts_with("Some(");
-    Some(if bare { format!("Some({value})") } else { value })
+    Some(coerce_arg_for_param_ty(&default, param_ty))
 }
 
 fn is_constant_default(default: &Expr) -> bool {
