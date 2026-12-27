@@ -1943,6 +1943,10 @@ mod concurrent_mutable_struct;
 mod gem_binding_app;
 #[path = "spinel_toolchain/gem_binding.rs"]
 mod gem_binding;
+#[path = "support/cookie_options_app.rs"]
+mod cookie_options_app;
+#[path = "spinel_toolchain/cookie_options.rs"]
+mod cookie_options;
 
 #[path = "support/flash_types_app.rs"]
 mod flash_types_app;

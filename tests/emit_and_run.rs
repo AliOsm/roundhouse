@@ -90,6 +90,10 @@ mod pundit_app;
 mod render_notifications;
 #[path = "emit_and_run/session_cookie_key.rs"]
 mod session_cookie_key;
+#[path = "support/cookie_options_app.rs"]
+mod cookie_options_app;
+#[path = "emit_and_run/cookie_options.rs"]
+mod cookie_options;
 #[path = "emit_and_run/turbo_refresh_streams.rs"]
 mod turbo_refresh_streams;
 #[path = "emit_and_run/test_helper_reopens.rs"]
@@ -4815,7 +4819,7 @@ spy = Class.new(Hash) {
   define_method(:fetch) { |key, *rest, &blk| asked[key] += 1 if key == "HTTP_X_FORWARDED_PROTO"; super(key, *rest, &blk) }
 }
 env_of = ->(pairs) { spy.new.merge!({ "REQUEST_METHOD" => "GET" }).merge!(pairs) }
-answer = ->(cookies, secure = {}, samesite = {}) { [200, "body", "text/html; charset=utf-8", nil, cookies, { "X-Test" => "1" }, secure, samesite, {}, {}] }
+answer = ->(cookies) { [200, "body", "text/html; charset=utf-8", nil, cookies, { "X-Test" => "1" }, []] }
 
 # No cookie to set: the answer is the same response, and the scheme is not read.
 status, headers, body = Main.rack_response(env_of.({ "HTTP_X_FORWARDED_PROTO" => "https" }), answer.({}))
@@ -4824,7 +4828,7 @@ check.(!headers.key?("set-cookie"), "no cookie is set: #{headers.inspect}")
 check.(asked.empty?, "a response that sets no cookie asked the env for #{asked.keys.inspect}")
 
 # A cookie to set: Secure exactly when the request is https, as before.
-line = ->(pairs, *flags) { Main.rack_response(env_of.(pairs), answer.({ "k" => "v" }, *flags))[1]["set-cookie"] }
+line = ->(pairs) { Main.rack_response(env_of.(pairs), answer.({ "k" => "v" }))[1]["set-cookie"] }
 plain = ["k=v; Path=/; HttpOnly; SameSite=Lax"]
 secure = ["k=v; Path=/; HttpOnly; SameSite=Lax; Secure"]
 { {} => plain, { "HTTPS" => "on" } => secure, { "HTTPS" => "off" } => plain, { "HTTPS" => "ON" } => plain,
@@ -4836,9 +4840,6 @@ secure = ["k=v; Path=/; HttpOnly; SameSite=Lax; Secure"]
   check.(line.(pairs) == want, "#{pairs.inspect} sets #{line.(pairs).inspect}, want #{want.inspect}")
   check.(asked["HTTPS"] > 0, "#{pairs.inspect}: a response that sets a cookie reads the scheme")
 end
-# The flags that do not depend on the scheme still hold without it.
-check.(line.({}, { "k" => true }) == secure, "a cookie the app flagged secure: #{line.({}, { "k" => true }).inspect}")
-check.(line.({}, {}, { "k" => "None" }) == ["k=v; Path=/; HttpOnly; SameSite=None; Secure"], "SameSite=None is Secure: #{line.({}, {}, { "k" => "None" }).inspect}")
 cleared = Main.rack_response(env_of.({ "HTTPS" => "on" }), answer.({ "gone" => nil }))[1]["set-cookie"]
 check.(cleared == ["gone=; Path=/; Max-Age=0"], "a cleared cookie: #{cleared.inspect}")
 puts "cookie scheme contract passed"

@@ -40,12 +40,9 @@ module Main
 
   # Dispatch one request to a response descriptor — the single source
   # of routing / controller / flash / redirect logic. Returns the
-  # 10-tuple `[status, body, content_type, location, set_cookies,
-  # extra_headers, secure_cookies, samesite_cookies, httponly_cookies,
-  # expires_cookies]`
-  # (the first six are the exact argument shape `CgiIo.write_response`
-  # consumes; the rest are the explicit cookie-flag maps `run_rack`
-  # needs). Two thin wrappers sit on top:
+  # 7-tuple `[status, body, content_type, location, set_cookies,
+  # extra_headers, cookie_lines]`: `set_cookies` is the session cookie's
+  # name and value, `cookie_lines` the Set-Cookie lines of the action's own. Two thin wrappers sit on top:
   # `run` (CGI byte stream — tests + one-shot script mode) and
   # `run_rack` (a Rack tuple — the Puma serving path), so neither the
   # CGI string nor the Rack hash is the canonical form and the dispatch
@@ -425,22 +422,8 @@ module Main
     out_cookies = {}
     env["roundhouse.flash.out"] = controller.flash.to_persisted unless host_flash.nil?
     # Cookies the action wrote (`cookies[:k] = v` / `cookies.permanent`)
-    # ride out alongside the session cookie. Flag maps stay off the
-    # value so `run_rack` can emit Secure / the requested SameSite.
-    jar = controller.cookies
-    secure_cookies = {}
-    samesite_cookies = {}
-    httponly_cookies = {}
-    expires_cookies = {}
-    jar.pending.each do |k, v|
-      out_cookies[k] = jar.deleted?(k) ? nil : v
-      secure_cookies[k] = true if jar.flag_secure?(k)
-      httponly_cookies[k] = jar.flag_httponly?(k)
-      ss = jar.flag_samesite(k).to_s
-      samesite_cookies[k] = ss if ss.length > 0
-      exp = jar.flag_expires(k)
-      expires_cookies[k] = exp if exp.length > 0
-    end
+    # ride out beside the session cookie, each as its Set-Cookie line.
+    cookie_lines = controller.cookies.pending.empty? ? [] : controller.cookies.cookie_lines(Main.cookie_https?(env), controller.request.host.to_s)
     # Session persistence: re-encode whatever the action (or a lazy
     # CSRF token generation during render) left in the session, and
     # Set-Cookie only on change. An emptied session (reset_session
@@ -482,7 +465,7 @@ module Main
     if is_redirect
       [controller.status,
        %(<a href="#{ActionView::ViewHelpers.html_escape(controller.location.to_s)}">Redirecting</a>),
-       controller.content_type, controller.location, out_cookies, extra_headers, secure_cookies, samesite_cookies, httponly_cookies, expires_cookies]
+       controller.content_type, controller.location, out_cookies, extra_headers, cookie_lines]
     else
       # The controller body IS the full page: the Ruby emit path's
       # `apply_layout_lowering` wraps each html action render in
@@ -505,13 +488,13 @@ module Main
          request_format == :turbo_stream ||
          controller.content_type != "text/html; charset=utf-8"
         [controller.status, res_body,
-         controller.content_type, controller.location, out_cookies, extra_headers, secure_cookies, samesite_cookies, httponly_cookies, expires_cookies]
+         controller.content_type, controller.location, out_cookies, extra_headers, cookie_lines]
       elsif request_format == :rss
         [controller.status, res_body,
-         "application/rss+xml; charset=utf-8", controller.location, out_cookies, extra_headers, secure_cookies, samesite_cookies, httponly_cookies, expires_cookies]
+         "application/rss+xml; charset=utf-8", controller.location, out_cookies, extra_headers, cookie_lines]
       else
         [controller.status, res_body,
-         "text/html; charset=utf-8", controller.location, out_cookies, extra_headers, secure_cookies, samesite_cookies, httponly_cookies, expires_cookies]
+         "text/html; charset=utf-8", controller.location, out_cookies, extra_headers, cookie_lines]
       end
     end
   end
@@ -524,10 +507,10 @@ module Main
   def self.run(env, stdin, stdout)
     prev_executor_depth = Thread.current[:__rh_executor_depth] || 0
     Thread.current[:__rh_executor_depth] = prev_executor_depth + 1
-    status, body, content_type, location, set_cookies, extra_headers = dispatch_core(env, stdin)
+    status, body, content_type, location, set_cookies, extra_headers, cookie_lines = dispatch_core(env, stdin)
     CgiIo.write_response(stdout, status, body,
       content_type: content_type, location: location, set_cookies: set_cookies,
-      extra_headers: extra_headers)
+      extra_headers: extra_headers, cookie_lines: cookie_lines)
     nil
   ensure
     Thread.current[:__rh_executor_depth] = prev_executor_depth
@@ -648,32 +631,20 @@ module Main
   end
 
   def self.rack_response(env, answer)
-    status, body, content_type, location, set_cookies, extra_headers, secure_cookies, samesite_cookies, httponly_cookies, expires_cookies = answer
+    status, body, content_type, location, set_cookies, extra_headers, cookie_lines = answer
     headers = {}
     headers["content-type"] = content_type unless content_type.empty?
     headers["location"] = location unless location.nil?
     # A nil value is a header the app unset (`X-Rev` outside a deploy
     # with GIT_REVISION) — Rack 3 refuses a nil, so it is not written.
     extra_headers.each { |k, v| headers[ActionController.rack_header_name(k)] = v unless v.nil? }
-    cookies = []
-    # Read only for a response that sets a cookie: here the scheme decides a cookie's Secure flag and nothing else.
-    https = !set_cookies.empty? && Main.cookie_https?(env)
+    cookies = cookie_lines
+    # The session cookie, HttpOnly as Rails' store writes it.
     set_cookies.each do |name, val|
       cookies << if val.nil?
         "#{name}=; Path=/; Max-Age=0"
       else
-        ss = (samesite_cookies && samesite_cookies[name]).to_s
-        ss = "Lax" if ss.empty?
-        # One String per cookie, each attribute appended to it: a new line per
-        # attribute cost five or six (two cookies on each signed-in Campfire page).
-        line = "#{name}=#{CgiIo.url_encode(val.to_s)}; Path=/"
-        # Default HttpOnly. The session cookie is not in the map.
-        # An explicit httponly: false records false and is omitted.
-        line << "; HttpOnly" unless httponly_cookies && httponly_cookies.key?(name) && !httponly_cookies[name]
-        line << "; SameSite=" << ss
-        line << "; Expires=#{expires_cookies[name]}" if expires_cookies && expires_cookies.key?(name)
-        line << "; Secure" if https || (secure_cookies && secure_cookies[name]) || ss == "None"
-        line
+        "#{name}=#{CgiIo.url_encode(val.to_s)}; Path=/; HttpOnly; SameSite=Lax#{"; Secure" if Main.cookie_https?(env)}"
       end
     end
     headers["set-cookie"] = cookies unless cookies.empty?

@@ -1655,7 +1655,9 @@ fn every_runtime_method_body_concretely_typed() {
     // Measured 1497 with `_read_attribute` beside them.
     // MEASURED 1502 with `id_previously_was` (connection.rb) and `set_values` (relation.rb), +5: a key and the values of a
     // condition's Set are of any class.
-    const CEILING: usize = 1502;
+    // MEASURED 1504 with the signed jar's check that a write changes nothing (cookies.rb), +2: `expires:` in a write's options Hash holds
+    // a Time or a Duration.
+    const CEILING: usize = 1504;
     assert!(
         total_gradual <= CEILING,
         "{total_gradual} Ty::Untyped sites exceeds ceiling of {CEILING}"
