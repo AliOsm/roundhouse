@@ -62,6 +62,23 @@ const CASES: &[(&str, &str, &str)] = &[
     ("HookRight", "  include OrdC, IncludesB\n", "c"),
     ("HookThen", "  include IncludesB\n  include OrdC\n", "c"),
     ("HookThenAgain", "  include IncludesB\n  include OrdC\n  include OrdB\n", "c"),
+    // The hook defines `label` on the class itself
+    ("HookAhead", "  include HookH\n  include ConA\n", "h"),
+    ("HookOfSelf", "  include SelfHook\n  include ConA\n", "self"),
+    ("HookDeferred", "  include Bundle\n  include ConA\n", "h"),
+    ("HookArgs", "  include HookH, HookI\n", "h"),
+    // [K, WrapHook, ConA, Bundle, HookH]: the hook ran on WrapHook
+    ("HookOnModule", "  include WrapHook\n", "h"),
+    ("HookOfHook", "  include HookRe\n  include IncludesReTwo\n", "re two"),
+    ("HookOfHookFirst", "  include IncludesReTwo\n  include HookRe\n", "re"),
+    ("DefOverReader", "  include HookReader\n  include HookH\n", "h"),
+    ("SuperPast", "  include HookSuper\n  include ConA\n", "super:con a"),
+    ("SuperOnce", "  include ConA\n  include HookSuper\n", "super:con a"),
+];
+
+/// The same with a superclass: (its name, the superclass's body, its own, Ruby's `label`)
+const CHILDREN: &[(&str, &str, &str, &str)] = &[
+    ("SuperOverReader", "  def label\n    \"base\"\n  end\n", "  include ReaderSuper\n", "super:base"),
 ];
 
 /// `self.included do` is `included do`: its def is the model's own, ahead of a later concern's.
@@ -100,7 +117,12 @@ fn a_plain_class_answers_with_the_method_ruby_finds() {
     for (name, body, _) in CASES {
         app = app.write(&format!("app/models/{}.rb", snake(name)), &format!("class {name}\n{body}end\n"));
     }
-    let rows = CASES.iter().map(|(name, _, want)| (name, want));
+    for (name, parent, body, _) in CHILDREN {
+        app = app
+            .write(&format!("app/models/{}_parent.rb", snake(name)), &format!("class {name}Parent\n{parent}end\n"))
+            .write(&format!("app/models/{}.rb", snake(name)), &format!("class {name} < {name}Parent\n{body}end\n"));
+    }
+    let rows = CASES.iter().map(|(name, _, want)| (name, want)).chain(CHILDREN.iter().map(|(name, _, _, want)| (name, want)));
     app.run_ruby(&asserts(rows.map(|(name, want)| (name.to_string(), want.to_string())))).assert_passes();
 }
 
@@ -126,10 +148,39 @@ fn a_strict_models_copy_is_the_method_ruby_finds() {
     let (emitted, errors) = models().write("sig/app/models/order.rbs", &signatures).emit(BuildTarget::Python);
     assert!(errors.is_empty(), "{errors:#?}");
     let source = std::fs::read_to_string(emitted.join("app/v2/models.py")).expect("the emitted models");
-    for (name, _, want) in CASES.iter() {
+    for (name, _, want) in CASES.iter().filter(|(_, _, want)| !want.contains(':')) {
         let class = source.split(&format!("class {name}Row(")).nth(1).unwrap_or_else(|| panic!("no {name}Row"));
         let class = class.split("\nclass ").next().unwrap_or_default();
         let answer = class.split("def label(self)").nth(1).and_then(|m| m.split('"').nth(1));
         assert_eq!(answer, Some(*want), "{name}: {class}");
+    }
+}
+
+/// What the emitted module would answer instead of Ruby's method, each with the words of its error.
+#[test]
+fn a_def_that_cannot_stand_where_ruby_has_it_is_refused() {
+    let refused = [
+        ("which `K`'s own replaced", "  include OrdA\n  include HookH\n\n  def label\n    \"own:\" + super\n  end\n"),
+        ("reaches the copy `HookSuper` holds", "  include HookSuper\n  include SuperPlain\n"),
+    ];
+    for (words, body) in refused {
+        let (_, errors) = with_modules().write("app/models/k.rb", &format!("class K\n{body}end\n")).emit(BuildTarget::Ruby);
+        assert!(errors.iter().any(|e| e.contains(words)), "{words}: {errors:#?}");
+    }
+}
+
+/// A concern's hook runs on the plain module that includes it: the last of its def and the module's own stands.
+#[test]
+fn a_modules_own_def_stands_by_its_place_beside_the_include() {
+    let wrap = |body: &str| format!("module OwnWrap\n{body}end\n");
+    for (body, want) in [
+        ("  include HookH\n\n  def label\n    \"own\"\n  end\n", "own"),
+        ("  def label\n    \"own\"\n  end\n\n  include HookH\n", "h"),
+    ] {
+        with_modules()
+            .write("app/models/concerns/own_wrap.rb", &wrap(body))
+            .write("app/models/k.rb", "class K\n  include OwnWrap\nend\n")
+            .run_ruby(&asserts(std::iter::once(("K".to_string(), want.to_string()))))
+            .assert_passes();
     }
 }

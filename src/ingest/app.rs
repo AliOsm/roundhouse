@@ -6536,10 +6536,14 @@ fn splice_concerns_into_models_named(
         }
     }
     hook_defs.retain(|(_, defs)| !defs.is_empty());
+    let mut order = None;
     for (model_idx, model) in app.models.iter_mut().enumerate() {
         let defs: Vec<_> = hook_defs.extract_if(.., |(at, _)| *at == model_idx).flat_map(|(_, defs)| defs).collect();
         if !defs.is_empty() {
             super::hook_redefinition::settle_model(model, &defs, &app.library_classes, &app.schema);
+            super::library_concern_items::settle_model_supers(model, &defs, &app.library_classes, &mut order, |model, name| {
+                super::hook_redefinition::generates_accessor(model, &app.schema, name)
+            });
         }
     }
     for (model, block) in model_blocks {
@@ -8237,6 +8241,22 @@ impl ModuleOrder {
         }
     }
 
+    /// The include statements that run on `module` itself, not on its includers, and the modules whose hooks run there.
+    pub(crate) fn hooks_run_on(&self, module: &crate::ident::ClassId) -> (Vec<Vec<crate::ident::ClassId>>, Vec<crate::ident::ClassId>) {
+        let own = !self.concerns.contains(module);
+        let statements: Vec<Vec<crate::ident::ClassId>> = self
+            .statements
+            .get(module)
+            .into_iter()
+            .flatten()
+            .enumerate()
+            .filter(|(at, _)| own || self.before_concern.contains(&(module.clone(), *at)))
+            .map(|(_, statement)| statement.clone())
+            .collect();
+        let hooks = self.ancestry().hook_order(&statements, &Default::default());
+        (statements, hooks)
+    }
+
     /// Whether a concern leaves one it names to its includer.
     pub(crate) fn defers(&self) -> bool {
         self.concerns.iter().any(|module| !self.ancestry().expanded(module).dependencies.is_empty())
@@ -9210,6 +9230,7 @@ fn splice_concerns_into_controllers(app: &mut App, resolver: &crate::analyze::Co
             defined.retain(|name| !own_defs.contains(name) || hook_copies.contains(name));
         }
         let mut own_below: crate::det::HashSet<Symbol> = crate::det::HashSet::default();
+        let mut hook_made: crate::det::HashSet<Symbol> = crate::det::HashSet::default();
         for pass in passes {
             let Some((module, pick, after_controller)) = pass else {
                 let from = first_prepend.unwrap_or(0);
@@ -9301,6 +9322,11 @@ fn splice_concerns_into_controllers(app: &mut App, resolver: &crate::analyze::Co
             };
             for method in picked {
                 let renamed;
+                // Not a `super`'s: the controller's own def, or a later hook's, replaced this one on the controller itself
+                let replaced = matches!(pick, Pick::Hooked) && (own_defs.contains(&method.name) || !hook_made.insert(method.name.clone()));
+                if replaced {
+                    continue;
+                }
                 let method: &crate::dialect::MethodDef = if defined.insert(method.name.clone()) {
                     method
                 } else {

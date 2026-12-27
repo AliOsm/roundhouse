@@ -729,9 +729,9 @@ fn a_reader_below_the_hook_def_stands_over_it() {
 
 /// A hook def below its reader that calls `super`, with no reopening: the
 /// module keeps the hoisted copy of the same def, which a copy on the class
-/// would reach through `super` and run twice. It isn't copied, and the
-/// reader stands, as before. Ruby's `"hook:base"` waits on #2278. With a
-/// reopening, `super` reaches the module's ordinary def, as in Ruby.
+/// would reach through `super` and run twice. It isn't copied, and the reader
+/// it replaces isn't on the class either (#2278). With a reopening, `super`
+/// reaches the module's ordinary def, as in Ruby.
 #[test]
 fn a_hook_def_calling_super_is_copied_only_over_a_reopening() {
     let hook = "module HookSuper\n  extend ActiveSupport::Concern\n\n  included do\n    attr_reader :label\n    def label\n      \"hook:#{super}\"\n    end\n  end\nend\n";
@@ -739,7 +739,8 @@ fn a_hook_def_calling_super_is_copied_only_over_a_reopening() {
         ("super_base", "class SuperBase < ApplicationController\n  def label\n    \"base\"\n  end\nend\n"),
         ("super_hook_parent", "class SuperHookParent < SuperBase\n  include HookSuper\nend\n"),
     ];
-    assert_eq!(lib_label_bodies(&[("hook_super", hook)], &libs, "super_hook_parent"), ["@label"]);
+    assert!(lib_label_bodies(&[("hook_super", hook)], &libs, "super_hook_parent").is_empty());
+    lib_case(&[("hook_super", hook)], &libs, "SuperHookParent", "\"hook:base\"");
     let reopened = format!("{hook}\nmodule HookSuper\n  def label\n    \"ordinary\"\n  end\nend\n");
     lib_case(&[("hook_super", reopened.as_str())], &libs, "SuperHookParent", "\"hook:ordinary\"");
 }
@@ -1883,4 +1884,11 @@ fn an_included_hooks_setter_alias_gives_way_to_another_hooks_define_method() {
     let writer = ("hook_define_writer_other", "module HookDefineWriterOther\n  extend ActiveSupport::Concern\n\n  included do\n    define_method(:value=) { |value| @value = value }\n  end\nend\n");
     let controller = emitted_controller(&[HOOK_ALIAS_SETTER, writer], "  include HookAliasSetter\n  include HookDefineWriterOther\n", BuildTarget::Ruby);
     assert!(!controller.contains("def value="), "{controller}");
+}
+
+/// The controller's own `label` replaced the hook's, so its `super` goes past it: `[Single, HookDef, PlainDef]` (#2278).
+#[test]
+fn the_controllers_super_passes_the_hook_def_it_replaced() {
+    let lines = "  include PlainDef\n  include HookDef\n\n  def label\n    \"own:\" + super\n  end\n  private :label\n";
+    single_case(&[HOOK_DEF, PLAIN_DEF], lines, "label", "own:plain");
 }
