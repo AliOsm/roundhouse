@@ -85,14 +85,14 @@ pub(super) fn apply(class: &mut LibraryClass, moved: &HashMap<String, HashMap<Sy
         m.params.iter_mut().filter_map(|p| p.default.as_mut()).for_each(|d| rename(d, names));
     }
     let written = |name: &Symbol, class: &LibraryClass| {
-        class.class_ivar_initializers.iter().any(|e| matches!(&*e.node, ExprNode::Assign { target: LValue::Ivar { name: n }, .. } if n == name))
+        class.ran.variables().any(|e| matches!(&*e.node, ExprNode::Assign { target: LValue::Ivar { name: n }, .. } if n == name))
     };
     for (name, start) in starts {
         if !written(&name, class) {
-            class.class_ivar_initializers.push(start);
+            class.ran.take(start);
         }
     }
-    class.class_ivar_initializers.iter_mut().for_each(|e| rename(e, names));
+    class.ran.variables_mut().for_each(|e| rename(e, names));
 }
 
 fn memo_start(body: &Expr) -> Option<(Symbol, Expr)> {

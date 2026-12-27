@@ -8,6 +8,7 @@ use crate::expr::{Expr, ExprNode, InterpPart, LValue};
 
 mod assign;
 mod control;
+mod core_calls;
 pub(crate) mod literal;
 mod send;
 pub(crate) mod util;
@@ -816,6 +817,9 @@ fn emit_expr_inner(e: &Expr) -> String {
         return s;
     }
     if let Some(s) = crate::emit::shared::string_bytes::emit(e, crate::emit::shared::string_bytes::Target::Rust, emit_expr) {
+        return s;
+    }
+    if let Some(s) = core_calls::emit(e) {
         return s;
     }
     match &*e.node {

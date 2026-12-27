@@ -94,11 +94,13 @@ pub fn apply_fused_independent_rewrites(app: &mut App, target: crate::build_targ
 /// Independent rewrites that must observe ingested (or already
 /// `kwsplat`-expanded) argument lists, and `capture_inline` which
 /// must see `tag_builder`'s synthesized `capture` blocks.
-pub fn apply_fused_late_rewrites(app: &mut App) {
+pub fn apply_fused_late_rewrites(app: &mut App, target: crate::build_target::BuildTarget) {
     let skip_cache = super::rails_cache::app_binds_cache_store(app);
     let escapes = app.native_object_extend;
+    // The ruby family's runtime reads the file itself, and names it: a call site's `File.binread` has lost the name.
+    let reads_files = target.has_runtime_relation();
     super::for_each_hook_body(app, &mut |body| {
-        walk_postorder(body, &mut |e| rewrite_late_hook_node(e, skip_cache, escapes));
+        walk_postorder(body, &mut |e| rewrite_late_hook_node(e, skip_cache, escapes, reads_files));
     });
     for view in &mut app.views {
         walk_postorder(&mut view.body, &mut super::attachables_grep::rewrite_node);
@@ -674,7 +676,7 @@ fn rewrite_test_node(e: &mut Expr, skip_string_access: bool, sentence_defaults: 
     super::time_calendar::rewrite_find_zone(e);
 }
 
-fn rewrite_late_hook_node(e: &mut Expr, skip_cache: bool, escapes: bool) {
+fn rewrite_late_hook_node(e: &mut Expr, skip_cache: bool, escapes: bool, reads_files: bool) {
     if !skip_cache {
         super::rails_cache::rewrite_node(e);
     }
@@ -684,7 +686,9 @@ fn rewrite_late_hook_node(e: &mut Expr, skip_cache: bool, escapes: bool) {
     super::system_exception::rewrite_node(e);
     super::perform_all_later::rewrite_node(e);
     super::attachables_grep::rewrite_node(e);
-    super::send_file::rewrite_node(e);
+    if !reads_files {
+        super::send_file::rewrite_node(e);
+    }
 }
 
 /// One step of the fixture-local Date flow (`apply_fused_context_rewrites`):

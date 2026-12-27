@@ -2793,6 +2793,27 @@ fn report_paperclip(app: &App, target: BuildTarget) {
     }
 }
 
+/// `def stat = super || build_stat` over an association, which only the ruby family runs.
+fn report_reader_overrides(app: &App, target: BuildTarget) {
+    if target.has_runtime_relation() {
+        return;
+    }
+    // Only these run it: `super || other` is a choice between two records, which a strict emit writes as a Bool's `||`.
+    for model in &app.models {
+        let readers = crate::ingest::column_accessors::overridable_readers(model);
+        for method in model.methods().filter(|m| {
+            m.receiver == crate::dialect::MethodReceiver::Instance && m.params.is_empty() && !m.name_span.is_synthetic() && readers.contains(&m.name)
+        }) {
+            emit::diagnostics::report_unsupported(
+                method.name_span,
+                target.as_str(),
+                "accessor override",
+                format!("`{}#{}` overrides the reader its association defines", model.name.0.as_str(), method.name.as_str()),
+            );
+        }
+    }
+}
+
 /// `dependent: :restrict_with_error` halts `before_destroy` via Ruby's `throw(:abort)`,
 /// which strict target runtimes do not support.
 fn report_restrict_with_error(app: &App, target: BuildTarget) {
@@ -3783,14 +3804,14 @@ fn report_ruby_only_sends(app: &App, target: BuildTarget) {
 /// `<=>` where the target's emit has no translation for it is refused here,
 /// in one place, call and definition, until the target renders it:
 /// - Elixir, Go, Kotlin, Python, Rust, Swift and C# write the Ruby operator
-///   as it is (`a.<=>(b)`, `fun <=>`, `fn <=>`), which does not build;
+///   as it is (`a.<=>(b)`, `fun <=>`, `fn <=>`), which does not build, but for
+///   two Integers, two Strings and the like (`emit::shared::core_calls`);
 /// - TypeScript renders a numeric receiver (Integer, Float, either with nil)
 ///   and refuses `String#<=>` by its own table (`report_typescript_array_sends`);
 ///   any other receiver is written as `a.<=>(b)` and does not load;
 /// - Crystal keeps its own `<=>`, which answers an Int32: right as the value
-///   of a `sort`/`min`/`max` block, which wants exactly that, and refused
-///   elsewhere, where the emit declares Integer as Int64 and drops the
-///   parentheses of a nested operator (`(a <=> b) * -1` would order wrong).
+///   of a `sort`/`min`/`max` block, which wants exactly that. Elsewhere
+///   `core_calls` writes the ones it knows, and the rest are refused.
 /// The Ruby targets run it as written. Like `report_ruby_only_sends`, the walk
 /// also reads classes these targets do not emit: library classes, the Rails
 /// application class, and a test file's classes on Go, Elixir and Python,
@@ -3838,6 +3859,8 @@ fn report_untranslated_spaceship(app: &App, target: BuildTarget) {
             if is_spaceship(expr) {
                 let renders = match target {
                     BuildTarget::Typescript | BuildTarget::TypescriptWorker => typescript_handles(r.ty.as_ref()),
+                    // Not reported here too: `report_core_calls` names what one of its types cannot be written with.
+                    _ if crate::emit::shared::core_calls::classify(expr).is_some() => true,
                     BuildTarget::Crystal => comparator == Some(expr.span),
                     _ => false,
                 };
@@ -3861,6 +3884,18 @@ fn report_untranslated_spaceship(app: &App, target: BuildTarget) {
         expr.node.for_each_child(&mut |child| visit(child, target, inner.or(comparator)));
     }
     crate::lower::for_each_emit_body_ref(app, &mut |expr| visit(expr, target, None));
+}
+
+/// A core Array, Hash, String or Integer call `target` has no translation for (`emit::shared::core_calls::support`).
+/// Its own method of the name answers something else, or it has none, and the emit would write it all the same.
+fn report_core_calls(app: &App, target: BuildTarget) {
+    fn visit(expr: &crate::expr::Expr, target: BuildTarget) {
+        if let Some((construct, detail)) = crate::emit::shared::core_calls::refused(target, expr) {
+            emit::diagnostics::report_unsupported(expr.span, target.as_str(), construct, detail);
+        }
+        expr.node.for_each_child(&mut |child| visit(child, target));
+    }
+    crate::lower::for_each_emit_body_ref(app, &mut |expr| visit(expr, target));
 }
 
 /// `Digest::BLAKE3` is the digest gem's from 3.3.0 (Ruby 4.0 bundles
@@ -5023,7 +5058,9 @@ fn target_files_inner(
     report_native_ruby_syntax(app, target);
     report_self_bindings(app, target);
     report_ruby_only_sends(app, target);
+    report_reader_overrides(app, target);
     report_untranslated_spaceship(app, target);
+    report_core_calls(app, target);
     report_digest_blake3(app, target);
     report_test_unknown_constants(app, target);
     report_boot_program(app, target);
@@ -5135,7 +5172,7 @@ fn target_files_inner(
         let model_class_ivars = app.models.iter().any(|m| {
             m.body.iter().any(|item| matches!(item, crate::dialect::ModelBodyItem::Unknown { expr, .. } if crate::lower::model_to_library::writes_class_ivar(expr)))
         });
-        if model_class_ivars || app.library_classes.iter().any(|lc| !lc.class_ivar_initializers.is_empty()) {
+        if model_class_ivars || app.library_classes.iter().any(|lc| lc.ran.has_variables()) {
             return Err(format!("class-instance-variable initialization is not supported ({})", target.as_str()));
         }
     }
@@ -19470,7 +19507,7 @@ fn carry_source_file_path_targets(
         for (_, val) in &lc.constants {
             collect(val, &mut needed);
         }
-        for init in &lc.class_ivar_initializers {
+        for init in lc.ran.variables() {
             collect(init, &mut needed);
         }
     }

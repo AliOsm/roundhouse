@@ -111,6 +111,7 @@ fn server_source_for_active_profile() -> &'static str {
 }
 
 mod char_set;
+mod core_calls;
 mod expr;
 pub(crate) use expr::{array_method_handled, numeric_method_handled, string_method_handled};
 pub mod js_ast;
@@ -330,6 +331,7 @@ pub fn emit(app: &App) -> Vec<EmittedFile> {
         Some(&app.schema),
         &app.views,
         &assocs,
+        crate::lower::route_slugs::RouteSlugs::of(app).as_ref(),
     );
 
     let mut fixture_lcs = crate::lower::lower_fixtures_to_library_classes(app);
@@ -361,7 +363,7 @@ pub fn emit(app: &App) -> Vec<EmittedFile> {
             &app.fixtures,
             &app.models,
             test_extras,
-            &crate::lower::routes::helper_id_segments(app),
+            &crate::lower::route_slugs::strict_id_segments(app),
             &crate::lower::routes::direct_helper_names(app),
         )
     };
@@ -2996,7 +2998,7 @@ fn class_body_static_ivars<'a>(
         }
     }
     let mut out: Vec<(String, Ty, Option<&'a Expr>)> = Vec::new();
-    for init in &class.class_ivar_initializers {
+    for init in class.ran.variables() {
         let ExprNode::Assign { target: LValue::Ivar { name }, value } = &*init.node else {
             continue;
         };
