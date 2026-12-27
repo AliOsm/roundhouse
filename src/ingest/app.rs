@@ -1001,7 +1001,7 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
     let mut factory_vfs = super::module_factory::expand(&sent_vfs, dir);
     let dumped = named_schema.primary.is_some() || ["db/schema.rb", "db/structure.sql"].iter().any(|file| factory_vfs.exists(&dir.join(file)));
     let audits = super::audited::model_files(&factory_vfs, dir, lock.as_ref(), || {
-        dumped.then(|| primary_schema_has(&factory_vfs, dir, named_schema.primary.as_ref(), "audits"))
+        if dumped { primary_schema_has(&factory_vfs, dir, named_schema.primary.as_ref(), "audits") } else { migrated_schema_has(&factory_vfs, dir, "audits") }
     });
     factory_vfs.files.extend(audits);
     let (alias_vfs, file_alias_uses) = super::file_alias::resolve(&factory_vfs, dir, &app_roots(&factory_vfs, dir, &path_gems));
@@ -1130,40 +1130,7 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
         app.assume_ssl_envs = envs;
     }
 
-    // `db/migrate*/*.rb`, in filename order across every migrate directory.
-    // A long-lived app sometimes splits old migrations into `db/migrate-YYYY`
-    // siblings of `db/migrate` (Procore's `db/migrate-2010` … `db/migrate-2023`).
-    // Sorted by filename alone (not full path) since Rails' timestamp prefix is
-    // what makes the order chronological; the directory a file happens to live
-    // in does not.
-    let mut migrate_dirs: Vec<PathBuf> = Vec::new();
-    let default_migrate_dir = dir.join("db/migrate");
-    if vfs.is_dir(&default_migrate_dir) {
-        migrate_dirs.push(default_migrate_dir);
-    }
-    let db_dir = dir.join("db");
-    if vfs.is_dir(&db_dir) {
-        for entry in vfs.read_dir(&db_dir)? {
-            let is_sibling_migrate_dir = vfs.is_dir(&entry)
-                && entry
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.starts_with("migrate-"));
-            if is_sibling_migrate_dir {
-                migrate_dirs.push(entry);
-            }
-        }
-    }
-    let mut migration_files: Vec<PathBuf> = Vec::new();
-    for migrate_dir in &migrate_dirs {
-        migration_files.extend(read_rb_files(vfs, migrate_dir)?);
-    }
-    // Not by name alone: Rails orders by the numeric version, and `10_add_slug.rb` sorts before `2_create_posts.rb`.
-    let version = |p: &PathBuf| -> u128 {
-        let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-        name.chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse().unwrap_or(0)
-    };
-    migration_files.sort_by(|a, b| version(a).cmp(&version(b)).then_with(|| a.file_name().cmp(&b.file_name())));
+    let (migrate_dirs, migration_files) = migrations_of(vfs, dir)?;
     // Each migration as `rails db:migrate` runs it, whatever the schema
     // source below: an emitted app's `db:migrate` applies the ones a
     // database has not seen. Folded into a scratch schema of their own, so
@@ -4733,31 +4700,33 @@ end
 /// model ancestor — is refused, as the composite key was before: Rails
 /// keys such a model on every column of it, and this compiler does not
 /// yet.
-fn key_composite_tables(app: &mut App) -> IngestResult<()> {
-    let declared = |model: &crate::dialect::Model| -> Option<crate::ident::Symbol> {
-        let mut current = Some(model);
-        let mut seen = 0;
-        while let Some(m) = current {
-            // A reopen (`app/models/event/mentioned.rb`) is the same class:
-            // any of its definitions may carry the declaration.
-            if let Some(key) = app.models.iter().filter(|o| o.name == m.name).find_map(|o| o.primary_key.clone()) {
-                return Some(key);
-            }
-            seen += 1;
-            if seen > app.models.len() {
-                return None;
-            }
-            current = m.parent.as_ref().and_then(|p| app.models.iter().find(|o| &o.name == p));
+/// The `self.primary_key =` of the model, or of the nearest ancestor that has one.
+pub(super) fn declared_primary_key(app: &App, model: &crate::dialect::Model) -> Option<crate::ident::Symbol> {
+    let mut current = Some(model);
+    let mut seen = 0;
+    while let Some(m) = current {
+        // A reopen (`app/models/event/mentioned.rb`) is the same class:
+        // any of its definitions may carry the declaration.
+        if let Some(key) = app.models.iter().filter(|o| o.name == m.name).find_map(|o| o.primary_key.clone()) {
+            return Some(key);
         }
-        None
-    };
+        seen += 1;
+        if seen > app.models.len() {
+            return None;
+        }
+        current = m.parent.as_ref().and_then(|p| app.models.iter().find(|o| &o.name == p));
+    }
+    None
+}
+
+fn key_composite_tables(app: &mut App) -> IngestResult<()> {
     let mut keyed: Vec<(crate::ident::Symbol, crate::ident::Symbol)> = Vec::new();
     for model in &app.models {
         let Some(table) = app.schema.tables.get(&model.table.0) else { continue };
         if table.primary_key_columns.is_empty() {
             continue;
         }
-        match declared(model) {
+        match declared_primary_key(app, model) {
             Some(key) if table.columns.iter().any(|c| c.name == key) => keyed.push((table.name.clone(), key)),
             _ => {
                 let columns = table.primary_key_columns.iter().map(|c| c.as_str()).collect::<Vec<_>>().join(", ");
@@ -20528,6 +20497,59 @@ fn search_path_schemas<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> Vec<String> {
         }
     }
     out
+}
+
+/// `db/migrate*/*.rb`, in filename order across every migrate directory.
+/// A long-lived app sometimes splits old migrations into `db/migrate-YYYY`
+/// siblings of `db/migrate` (Procore's `db/migrate-2010` … `db/migrate-2023`).
+/// Sorted by filename alone (not full path) since Rails' timestamp prefix is
+/// what makes the order chronological; the directory a file happens to live
+/// in does not.
+fn migrations_of<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> IngestResult<(Vec<PathBuf>, Vec<PathBuf>)> {
+    let mut migrate_dirs: Vec<PathBuf> = Vec::new();
+    let default_migrate_dir = dir.join("db/migrate");
+    if vfs.is_dir(&default_migrate_dir) {
+        migrate_dirs.push(default_migrate_dir);
+    }
+    let db_dir = dir.join("db");
+    if vfs.is_dir(&db_dir) {
+        for entry in vfs.read_dir(&db_dir)? {
+            let is_sibling_migrate_dir = vfs.is_dir(&entry)
+                && entry
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("migrate-"));
+            if is_sibling_migrate_dir {
+                migrate_dirs.push(entry);
+            }
+        }
+    }
+    let mut migration_files: Vec<PathBuf> = Vec::new();
+    for migrate_dir in &migrate_dirs {
+        migration_files.extend(read_rb_files(vfs, migrate_dir)?);
+    }
+    // Not by name alone: Rails orders by the numeric version, and `10_add_slug.rb` sorts before `2_create_posts.rb`.
+    let version = |p: &PathBuf| -> u128 {
+        let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        name.chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse().unwrap_or(0)
+    };
+    migration_files.sort_by(|a, b| version(a).cmp(&version(b)).then_with(|| a.file_name().cmp(&b.file_name())));
+    Ok((migrate_dirs, migration_files))
+}
+
+/// Whether an app with no schema dump has `table` once its migrations have run, a later one that drops it included.
+fn migrated_schema_has<V: Vfs + ?Sized>(vfs: &V, dir: &Path, table: &str) -> bool {
+    let marks = (super::survey::mark(), super::prism::mark());
+    let dialect = schema_expression_dialect(vfs, dir);
+    let mut schema = crate::schema::Schema::default();
+    for file in migrations_of(vfs, dir).map(|(_, files)| files).unwrap_or_default() {
+        let Ok(source) = vfs.read(&file) else { continue };
+        // One the fold refuses is reported by the pass that keeps the schema.
+        let _ = ingest_migration_with_generated_expression_dialect(&source, &file.display().to_string(), &mut schema, dialect);
+    }
+    super::survey::rewind(marks.0);
+    super::prism::rewind(marks.1);
+    schema.tables.contains_key(&Symbol::from(table))
 }
 
 /// Use the ordinary schema readers for selection too. The normal primary schema
