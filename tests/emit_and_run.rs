@@ -17810,7 +17810,7 @@ spaced.params = { "back" => "/next\r\nSet-Cookie: pwned=1" }
 refused = begin
   spaced.process_action(:bounce)
   false
-rescue ArgumentError
+rescue ActionController::Redirecting::OpenRedirectError
   true
 end
 raise "a location with a space was sent" unless refused
@@ -18020,7 +18020,7 @@ controller.params = { "back" => "http://evil.example/" }
 begin
   controller.process_action(:bounce)
   raise "open redirect ran: #{controller.location.inspect}"
-rescue ArgumentError
+rescue ActionController::Redirecting::UnsafeRedirectError
 end
 
 controller = WidgetsController.new
@@ -18047,7 +18047,7 @@ controller.request_method = "GET"
 begin
   controller.process_action(:bounce)
   raise "spoofed request.url honored: #{controller.location.inspect}"
-rescue ArgumentError
+rescue ActionController::Redirecting::UnsafeRedirectError
 end
 
 controller = WidgetsController.new
@@ -18057,7 +18057,7 @@ controller.params = { "back" => "/\\evil.example" }
 begin
   controller.process_action(:bounce)
   raise "backslash host honored: #{controller.location.inspect}"
-rescue ArgumentError
+rescue ActionController::Redirecting::UnsafeRedirectError
 end
 
 controller = WidgetsController.new
@@ -18067,7 +18067,7 @@ controller.params = { "back" => "///evil.example" }
 begin
   controller.process_action(:bounce)
   raise "triple-slash honored: #{controller.location.inspect}"
-rescue ArgumentError
+rescue ActionController::Redirecting::UnsafeRedirectError
 end
 
 controller = WidgetsController.new
@@ -18077,7 +18077,7 @@ controller.params = { "back" => "/\t/evil.example" }
 begin
   controller.process_action(:bounce)
   raise "tab host honored: #{controller.location.inspect}"
-rescue ArgumentError
+rescue ActionController::Redirecting::UnsafeRedirectError
 end
 puts "open redirect passed"
 "#)
@@ -25392,11 +25392,19 @@ mod gem_binding_app;
 #[path = "emit_and_run/gem_binding.rs"]
 mod gem_binding;
 
+#[path = "support/unsafe_redirect_error_app.rs"]
+mod unsafe_redirect_error_app;
+#[path = "emit_and_run/unsafe_redirect_error.rs"]
+mod unsafe_redirect_error;
 #[path = "support/flash_types_app.rs"]
 mod flash_types_app;
 #[path = "emit_and_run/flash_types.rs"]
 mod flash_types;
 
+#[path = "support/controller_response_forms_app.rs"]
+mod controller_response_forms_app;
+#[path = "emit_and_run/controller_response_forms.rs"]
+mod controller_response_forms;
 #[path = "support/token_for_include_app.rs"]
 mod token_for_include_app;
 #[path = "emit_and_run/token_for_include.rs"]

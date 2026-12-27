@@ -39,19 +39,21 @@ module ActionController
       text = target.to_s
       unless text.start_with?("//") || uri_scheme_prefix?(text)
         # Not joined to the host as Rails does before 8.1's defaults: `evil.com` would name the host `blog.testevil.com`.
-        raise ArgumentError, "Path relative URL redirect detected: #{text.inspect}" unless text.empty? || text.start_with?("/") || text.start_with?("?")
+        raise ActionController::Redirecting::PathRelativeRedirectError, "Path relative URL redirect detected: #{text.inspect}" unless text.empty? || text.start_with?("/") || text.start_with?("?")
         text = request_origin_for_redirect + text
       end
       # Not `sanitize_location`, which reads a backslash as a slash: `/\evil.com` became `//evil.com`, another site.
       text = text.delete("\0\r\n")
-      raise ArgumentError, "The redirect URL #{text.inspect} contains one or more illegal HTTP header field character." if text.match?(/[\x01-\x08\x0b\x0c\x0e-\x1f]/)
+      if text.match?(ILLEGAL_LOCATION)
+        raise ActionController::Redirecting::UnsafeRedirectError, "The redirect URL #{text} contains one or more illegal HTTP header field character. Set of legal characters defined in https://datatracker.ietf.org/doc/html/rfc7230#section-3.2.6"
+      end
       allow_other_host ? text : same_host_location(text)
     end
 
     # A method of its own: the routes' `redirect(…)` controller overrides it, as Rails' routing redirects go to any host.
     def same_host_location(text)
-      return text if url_host_allowed?(text, request_host_for_redirect)
-      raise ArgumentError, "Unsafe redirect to #{text.inspect}, pass allow_other_host: true to redirect anyway."
+      refuse_redirect("Unsafe redirect to #{text.inspect}, pass allow_other_host: true to redirect anyway.") unless url_host_allowed?(text, request_host_for_redirect)
+      text
     end
 
     # Not `url_from_path`, whose `default_url_options` Rails leaves out of a String's redirect.
