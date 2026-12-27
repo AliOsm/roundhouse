@@ -279,6 +279,10 @@ mod attribute_present;
 mod has_one_replace_app;
 #[path = "emit_and_run/has_one_replace.rs"]
 mod has_one_replace;
+#[path = "support/association_reader_override_app.rs"]
+mod association_reader_override_app;
+#[path = "emit_and_run/association_reader_override.rs"]
+mod association_reader_override;
 #[path = "support/find_by_sql_app.rs"]
 mod find_by_sql_app;
 #[path = "emit_and_run/find_by_sql.rs"]
@@ -24222,6 +24226,12 @@ mod eager_load_string_join_order;
 mod enumerate_columns_select;
 #[path = "emit_and_run/integer_bind_key_object.rs"]
 mod integer_bind_key_object;
+#[path = "support/run_callbacks_app.rs"]
+mod run_callbacks_app;
+#[path = "emit_and_run/run_callbacks.rs"]
+mod run_callbacks;
+#[path = "emit_and_run/own_run_callbacks.rs"]
+mod own_run_callbacks;
 #[path = "support/raise_undefined_app.rs"]
 mod raise_undefined_app;
 #[path = "emit_and_run/raise_undefined.rs"]
@@ -24985,6 +24995,10 @@ mod url_options_hash_local_app;
 mod url_options_hash_local;
 #[path = "support/as_json_keyword_call_app.rs"]
 mod as_json_keyword_call_app;
+#[path = "support/response_status_app.rs"]
+mod response_status_app;
+#[path = "emit_and_run/response_status.rs"]
+mod response_status;
 #[path = "support/view_begin_rescue_app.rs"]
 mod view_begin_rescue_app;
 #[path = "emit_and_run/view_begin_rescue.rs"]

@@ -10883,6 +10883,8 @@ fn association_builder_members(
     let record = Ty::Class { id: target.clone(), args: vec![].into() };
     let n = name.as_str();
     vec![
+        // What `super` in the model's own reader calls (`column_accessors::rewrite_super`).
+        (Symbol::from(format!("_read_{n}_raw")), Ty::Union { variants: vec![record.clone(), Ty::Nil].into() }),
         (Symbol::from(format!("build_{n}")), record.clone()),
         (Symbol::from(format!("create_{n}")), record.clone()),
         (Symbol::from(format!("create_{n}!")), record.clone()),

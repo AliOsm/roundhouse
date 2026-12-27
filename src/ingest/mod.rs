@@ -195,7 +195,7 @@ pub(crate) use gem_hooks::{held_types, method_missing_readers};
 mod gem_routes;
 mod exclude;
 mod gem_shadowed_files;
-mod column_accessors;
+pub(crate) mod column_accessors;
 pub(crate) mod model_macros;
 mod referenced_carriers;
 mod extend_splice;

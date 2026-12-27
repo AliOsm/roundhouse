@@ -4422,7 +4422,9 @@ jobs:
     runs-on: ubuntu-latest
     # libvips-dev apt can take most of the budget; Playwright and the
     # README smoke still need room after it.
-    timeout-minutes: 35
+    # Not 35: that was set while the pinned Spinel refused campfire in its first minute. Since the pin builds it the
+    # build alone is 26 minutes (campfire-spinel-build), and the job was cancelled inside it, which fails the run.
+    timeout-minutes: 60
 
     continue-on-error: true
     env:

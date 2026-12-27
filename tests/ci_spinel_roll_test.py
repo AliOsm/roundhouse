@@ -162,7 +162,20 @@ class Verdict(unittest.TestCase):
             self.assertFalse(result["advance"])
             self.assertEqual(
                 result["regressions"],
-                ["compile work on real-blog grew 50.0% (most in an_fixpoint +7.00G, an_cls_facts +0.10G)"],
+                ["compile work on real-blog grew 50.0% (most in an_fixpoint +7.00G, what no step counts +0.90G, an_cls_facts +0.10G)"],
+            )
+            # The steps count part of the work: where their sum falls and the whole grows, the growth is beside them.
+            write_work(
+                directory,
+                candidate=18_288_670_032,
+                baseline=15_705_063_891,
+                candidate_steps={"an_desugar_register": 122_074_273, "an_post_fixpoint": 5_521_422_415, "an_new_step": 40_000_000},
+                baseline_steps={"an_desugar_register": 100_000_000, "an_post_fixpoint": 5_828_726_041},
+            )
+            result, _ = self.verdict(directory, work=False)
+            self.assertEqual(
+                result["regressions"],
+                ["compile work on real-blog grew 16.5% (most in what no step counts +2.83G, an_new_step +0.04G, an_desugar_register +0.02G)"],
             )
 
     def test_compile_work_that_was_not_counted_leaves_the_roll_undecided(self):

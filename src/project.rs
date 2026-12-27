@@ -2793,6 +2793,27 @@ fn report_paperclip(app: &App, target: BuildTarget) {
     }
 }
 
+/// `def stat = super || build_stat` over an association, which only the ruby family runs.
+fn report_reader_overrides(app: &App, target: BuildTarget) {
+    if target.has_runtime_relation() {
+        return;
+    }
+    // Only these run it: `super || other` is a choice between two records, which a strict emit writes as a Bool's `||`.
+    for model in &app.models {
+        let readers = crate::ingest::column_accessors::overridable_readers(model);
+        for method in model.methods().filter(|m| {
+            m.receiver == crate::dialect::MethodReceiver::Instance && m.params.is_empty() && !m.name_span.is_synthetic() && readers.contains(&m.name)
+        }) {
+            emit::diagnostics::report_unsupported(
+                method.name_span,
+                target.as_str(),
+                "accessor override",
+                format!("`{}#{}` overrides the reader its association defines", model.name.0.as_str(), method.name.as_str()),
+            );
+        }
+    }
+}
+
 /// `dependent: :restrict_with_error` halts `before_destroy` via Ruby's `throw(:abort)`,
 /// which strict target runtimes do not support.
 fn report_restrict_with_error(app: &App, target: BuildTarget) {
@@ -5037,6 +5058,7 @@ fn target_files_inner(
     report_native_ruby_syntax(app, target);
     report_self_bindings(app, target);
     report_ruby_only_sends(app, target);
+    report_reader_overrides(app, target);
     report_untranslated_spaceship(app, target);
     report_core_calls(app, target);
     report_digest_blake3(app, target);
