@@ -455,24 +455,29 @@ const PRODUCTION_GROUPS: &[&str] = &["default", "production"];
 /// The groups `Bundler.require(:default, :web)` or `Bundler.require(*Rails.groups(:web))` names itself.
 pub fn bundler_require_groups(source: &str) -> Vec<String> {
     struct Groups(Vec<String>);
-    fn literals(call: &ruby_prism::CallNode<'_>, out: &mut Vec<String>) {
-        for arg in call.arguments().iter().flat_map(|a| a.arguments().iter().collect::<Vec<_>>()) {
+    fn literals(args: Vec<ruby_prism::Node<'_>>, out: &mut Vec<String>) {
+        for arg in args {
             if let Some(sym) = arg.as_symbol_node() {
                 out.push(String::from_utf8_lossy(sym.unescaped()).into_owned());
             } else if let Some(text) = arg.as_string_node() {
                 out.push(String::from_utf8_lossy(text.unescaped()).into_owned());
-            } else if let Some(inner) = arg.as_splat_node().and_then(|s| s.expression()).as_ref().and_then(|e| e.as_call_node())
-                && inner.name().as_slice() == b"groups"
-            {
-                literals(&inner, out);
+            } else if let Some(splat) = arg.as_splat_node().and_then(|s| s.expression()) {
+                if let Some(inner) = splat.as_call_node().filter(|inner| inner.name().as_slice() == b"groups") {
+                    literals(arguments(&inner), out);
+                } else if let Some(array) = splat.as_array_node() {
+                    literals(array.elements().iter().collect(), out);
+                }
             }
         }
+    }
+    fn arguments<'pr>(call: &ruby_prism::CallNode<'pr>) -> Vec<ruby_prism::Node<'pr>> {
+        call.arguments().map(|a| a.arguments().iter().collect()).unwrap_or_default()
     }
     impl<'pr> ruby_prism::Visit<'pr> for Groups {
         fn visit_call_node(&mut self, call: &ruby_prism::CallNode<'pr>) {
             let on_bundler = call.receiver().is_some_and(|r| r.location().as_slice().ends_with(b"Bundler"));
             if on_bundler && call.name().as_slice() == b"require" {
-                literals(call, &mut self.0);
+                literals(arguments(call), &mut self.0);
             }
             ruby_prism::visit_call_node(self, call);
         }
@@ -727,6 +732,32 @@ impl Lockfile {
     pub fn loads_in_production(&self, name: &str) -> bool {
         let named = self.required_groups.iter().map(String::as_str);
         self.loads(name, &PRODUCTION_GROUPS.iter().copied().chain(named).collect::<Vec<_>>())
+    }
+
+    /// Does the Gemfile leave `name` to groups a deployed app does not require (`group :development`)? Not for a
+    /// dependency of a gem it does require, which loads it whatever the app's Gemfile groups it under.
+    pub fn is_outside_production(&self, name: &str) -> bool {
+        let outside = |gem: &str| {
+            self.gemfile_groups.get(gem).is_some_and(|own| {
+                !own.iter().any(|g| PRODUCTION_GROUPS.contains(&g.as_str()) || self.required_groups.contains(g))
+            })
+        };
+        if !outside(name) {
+            return false;
+        }
+        let mut seen: crate::det::HashSet<&str> = Default::default();
+        let mut queue: Vec<&str> = self.dependencies.iter().map(String::as_str).filter(|gem| !outside(gem)).collect();
+        while let Some(gem) = queue.pop() {
+            for dep in self.spec_deps.get(gem).into_iter().flatten() {
+                if dep == name {
+                    return false;
+                }
+                if seen.insert(dep) {
+                    queue.push(dep);
+                }
+            }
+        }
+        true
     }
 
     /// Does `name` live in this repository (a `PATH` source)?
@@ -2402,6 +2433,7 @@ mod tests {
         assert_eq!(lock.required_groups, ["test"]);
         assert!(lock.loads_in_production("kw"));
         assert_eq!(bundler_require_groups("Bundler.require(:default, \"web\", Rails.env)\n"), ["default", "web"]);
+        assert_eq!(bundler_require_groups("Bundler.require(*[:default, :web])\n"), ["default", "web"]);
     }
 
     #[test]
