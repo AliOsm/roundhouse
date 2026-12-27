@@ -1944,6 +1944,10 @@ mod gem_binding;
 mod flash_types_app;
 #[path = "spinel_toolchain/flash_types.rs"]
 mod flash_types;
+#[path = "support/controller_response_forms_app.rs"]
+mod controller_response_forms_app;
+#[path = "spinel_toolchain/controller_response_forms.rs"]
+mod controller_response_forms;
 #[path = "support/token_for_include_app.rs"]
 mod token_for_include_app;
 #[path = "spinel_toolchain/token_for_include.rs"]

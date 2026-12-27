@@ -4421,6 +4421,7 @@ end
     app.sources = macro_sources;
     // After the splice: a guard constant may live on an ancestor or arrive with a concern.
     super::caches_page::expand(&mut app);
+    super::rescue_from_lists::expand(&mut app);
     // After the splice and the macros: a concern's action, or one a macro synthesizes, gates its permit too.
     super::conditional_permit::apply(&mut app);
     // The same idea one base over: `const` / `prop` under a class
@@ -10571,7 +10572,8 @@ fn report_unrecognized_controller_macros(app: &App, inherited_formats: &crate::d
             let ExprNode::Send { recv: None, method, args, block, .. } = &*expr.node else {
                 continue;
             };
-            if CONSUMED_CONTROLLER_MACROS.contains(&method.as_str()) || super::flash_types::expands(app, controller, expr) {
+            let unread_rescue = method.as_str() == "rescue_from" && !super::rescue_from_lists::reads(expr);
+            if !unread_rescue && CONSUMED_CONTROLLER_MACROS.contains(&method.as_str()) || super::flash_types::expands(app, controller, expr) {
                 continue;
             }
             // A class-body call carrying a BLOCK that no lowering
