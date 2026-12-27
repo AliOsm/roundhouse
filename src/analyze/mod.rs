@@ -2612,8 +2612,10 @@ impl Analyzer {
                     MethodReceiver::Instance => &registered.instance_methods,
                     MethodReceiver::Class => &registered.class_methods,
                 };
-                if table.get(&method.name).is_some_and(|t| !matches!(t, Ty::Fn(_)) && !t.has_unknown_arm())
+                let registered = table.get(&method.name);
+                if registered.is_some_and(|t| !matches!(t, Ty::Fn(_)) && !t.has_unknown_arm())
                     && self.method_return_ty(owner, method).is_some_and(|t| t.has_unknown_arm())
+                    || registered == Some(&Ty::Nil) && answers_written_ivar(method, methods)
                 {
                     out.insert(((owner.clone(), method.name.clone(), method.receiver), None));
                 }
@@ -16057,6 +16059,33 @@ fn forwarded_from_uncalled(app: &App, marked: BTreeSet<(ParamKey, Option<usize>)
         }
     }
     out
+}
+
+/// Not the registry's nil: the join left out a value with no type (`@limit = ActiveSupport.cast_integer(value)`).
+fn answers_written_ivar(method: &crate::dialect::MethodDef, methods: &[crate::dialect::MethodDef]) -> bool {
+    let read: Vec<&Symbol> = return_leaves(&method.body)
+        .into_iter()
+        .filter_map(|leaf| match &*leaf.node {
+            ExprNode::Ivar { name } => Some(name),
+            _ => None,
+        })
+        .collect();
+    let mut written = false;
+    for m in methods.iter().filter(|m| !read.is_empty() && m.receiver == method.receiver) {
+        visit_exprs(&m.body, &mut |e| match &*e.node {
+            ExprNode::Assign { target: LValue::Ivar { name }, value } | ExprNode::OpAssign { target: LValue::Ivar { name }, value, .. } => {
+                written |= read.contains(&name) && value.ty != Some(Ty::Nil);
+            }
+            ExprNode::MultiAssign { targets, value } => {
+                // Not a target past the last value: `@a, @b = 7` leaves `@b` nil.
+                written |= targets.iter().enumerate().any(|(i, t)| {
+                    matches!(t, LValue::Ivar { name } if read.contains(&name)) && crate::analyze::body::multiassign_target_ty(value, i) != Some(Ty::Nil)
+                });
+            }
+            _ => {}
+        });
+    }
+    written
 }
 
 /// Whether `value`, in `m`'s body, can be what a method `open` answers for returns.
