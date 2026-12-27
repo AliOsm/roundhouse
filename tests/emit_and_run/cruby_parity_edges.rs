@@ -40,7 +40,7 @@ end
 "####;
 
 const NOTE: &str = r####"class Note < ApplicationRecord
-  self.filter_attributes = [:word, /secret/]
+  self.filter_attributes += [:word, /secret/]
   belongs_to :article, optional: true
 end
 "####;
@@ -63,7 +63,7 @@ nested.serialize
 nested.enqueue
 raise NestedJob::SEEN.inspect unless NestedJob::SEEN == ["old new"]
 
-raise Note.filter_attributes.inspect unless Note.filter_attributes == [:word, /secret/]
+raise Note.filter_attributes.inspect unless Note.filter_attributes.last(2) == [:word, /secret/]
 
 LoggedJob.perform_now
 order = [:ahead, :first, :in, :late, :perform, :after_late, :out, :after_first]
