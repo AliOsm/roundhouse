@@ -1552,11 +1552,14 @@ module ActiveRecord
     # (`where`, scopes, `group`, `count`, `sum`, `pick`, `pluck`, `exists?`,
     # `build`, `create`, `<<`) go straight to an owner-bound `Relation` without
     # ever hydrating every child row.
+    HELD_ASSOC_SLOTS = {}
+
     def self._association_lazy(model, fk_col, owner_id, owner, assoc_name, cache_ivar, type_col = nil, type_val = nil, unscope_fk = false, owner_key_ivar = nil, &loader)
       if !owner.respond_to?(:persisted?) || !owner.persisted?
         return loader.call
       end
-      held_ivar = :"@__held_#{assoc_name}"
+      slots = HELD_ASSOC_SLOTS[assoc_name] || (HELD_ASSOC_SLOTS[assoc_name.is_a?(String) ? -assoc_name : assoc_name] = [:"@__held_#{assoc_name}", :"__hold_#{assoc_name}", :"@#{assoc_name}_loaded"].freeze)
+      held_ivar = slots[0]
       held = owner.instance_variable_defined?(held_ivar) ? owner.instance_variable_get(held_ivar) : nil
       if held && held.any?(&:new_record?)
         return loader.call
@@ -1583,11 +1586,12 @@ module ActiveRecord
       # `_seat_inverse_has_many` in `@__held_<name>`. Merge them here so the
       # collection reader reflects held records just like a held association.
       if !owner.nil? && !assoc_name.nil?
-        held_iv = :"@__held_#{assoc_name}"
-        if owner.instance_variable_defined?(held_iv) && !owner.respond_to?(:"__hold_#{assoc_name}")
+        slots = HELD_ASSOC_SLOTS[assoc_name] || (HELD_ASSOC_SLOTS[assoc_name.is_a?(String) ? -assoc_name : assoc_name] = [:"@__held_#{assoc_name}", :"__hold_#{assoc_name}", :"@#{assoc_name}_loaded"].freeze)
+        held_iv = slots[0]
+        if owner.instance_variable_defined?(held_iv) && !owner.respond_to?(slots[1])
           held = owner.instance_variable_get(held_iv)
           if held.is_a?(Array) && !held.empty?
-            loaded_iv = :"@#{assoc_name}_loaded"
+            loaded_iv = slots[2]
             unless owner.instance_variable_defined?(loaded_iv) && owner.instance_variable_get(loaded_iv)
               if rows.nil? || (rows.is_a?(Array) && rows.empty? && (!owner.respond_to?(:persisted?) || !owner.persisted?))
                 rows = held
