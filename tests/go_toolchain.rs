@@ -29,6 +29,9 @@ mod active_storage_tables_app;
 #[path = "support/safe_navigation_app.rs"]
 #[allow(dead_code)]
 mod safe_navigation_app;
+#[path = "support/own_to_param_app.rs"]
+#[allow(dead_code)]
+mod own_to_param_app;
 #[path = "support/module_methods_app.rs"]
 #[allow(dead_code)]
 mod module_methods_app;
@@ -1579,4 +1582,22 @@ fn real_blog_module_methods_run() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     let passed = stdout.matches("--- PASS: ").count();
     assert!(output.status.success() && passed == 3, "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+}
+
+/// #1907: every URL of a model that writes its own `to_param` is Rails 8.1.4's (`own_to_param_app`).
+#[test]
+#[ignore]
+fn real_blog_own_to_param_runs() {
+    let (emitted, errors) = own_to_param_app::app().emit(roundhouse::project::BuildTarget::Go);
+    assert!(errors.is_empty(), "{errors:?}");
+    std::fs::write(emitted.join("app/v2/assert_includes_test.go"), go_view_predicate::GO_ASSERT_INCLUDES).expect("write probe");
+    assert_go_passes("own to_param", &emitted);
+    let output = Command::new("go")
+        .args(["test", "-count=1", "-v", "-run", "ToParam", "./app/v2/"])
+        .current_dir(&*emitted)
+        .output()
+        .expect("run go test");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let passed = stdout.matches("--- PASS: ").count();
+    assert!(output.status.success() && passed == 5, "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
 }

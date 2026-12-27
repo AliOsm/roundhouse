@@ -193,6 +193,7 @@ pub mod unscope_check;
 pub mod route_format_suffix;
 pub mod route_url_options;
 pub mod route_helper_receiver;
+pub mod route_slugs;
 pub mod config_reader;
 pub(crate) mod deep_merge;
 pub mod symbolize_keys;

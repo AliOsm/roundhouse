@@ -438,17 +438,28 @@ fn emit_ctrl_test_send(
 
 fn emit_url_expr(expr: &Expr, app: &App, ctx: ExTestCtx) -> String {
     use crate::lower::UrlArg;
+    use crate::lower::route_slugs::TestSegment;
     let Some(helper) = crate::lower::classify_url_expr(expr) else {
         return emit_ctrl_test_expr(expr, app, ctx);
     };
     let helper_name = format!("{}_path", helper.helper_base);
+    let segment = crate::lower::route_slugs::test_segments(app, &helper.helper_base);
     let args_s: Vec<String> = helper
         .args
         .iter()
-        .map(|a| match a {
-            UrlArg::IvarOrVarId(name) => format!("{name}.id"),
-            UrlArg::ModelLast(class) => format!("{}.last().id", class.as_str()),
-            UrlArg::Raw(e) => emit_ctrl_test_expr(e, app, ctx),
+        .enumerate()
+        .map(|(i, a)| {
+            let (record, module) = match a {
+                UrlArg::IvarOrVarId(name) => (name.to_string(), format!("{name}.__struct__")),
+                UrlArg::ModelLast(class) => (format!("{}.last()", class.as_str()), class.to_string()),
+                UrlArg::Raw(e) if segment(i) == TestSegment::Id => return emit_ctrl_test_expr(e, app, ctx),
+                UrlArg::Raw(e) => return format!("to_string({})", emit_ctrl_test_expr(e, app, ctx)),
+            };
+            match segment(i) {
+                TestSegment::Id => format!("{record}.id"),
+                TestSegment::ToParam => format!("{module}.to_param({record})"),
+                TestSegment::Text => format!("to_string({record}.id)"),
+            }
         })
         .collect();
     if args_s.is_empty() {

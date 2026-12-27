@@ -27,6 +27,9 @@ mod active_storage_tables_app;
 #[path = "support/safe_navigation_app.rs"]
 #[allow(dead_code)]
 mod safe_navigation_app;
+#[path = "support/own_to_param_app.rs"]
+#[allow(dead_code)]
+mod own_to_param_app;
 #[path = "support/module_methods_app.rs"]
 #[allow(dead_code)]
 mod module_methods_app;
@@ -1050,4 +1053,22 @@ fn real_blog_module_methods_run() {
         .expect("run python3");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success() && stderr.contains("Ran 3 tests"), "{}\n{stderr}", String::from_utf8_lossy(&output.stdout));
+}
+
+/// #1907: every URL of a model that writes its own `to_param` is Rails 8.1.4's (`own_to_param_app`).
+#[test]
+#[ignore]
+fn real_blog_own_to_param_runs() {
+    let (emitted, errors) = own_to_param_app::app().emit(roundhouse::project::BuildTarget::Python);
+    assert!(errors.is_empty(), "{errors:?}");
+    let test = emitted.join("tests/test_probes_controller.py");
+    let source = std::fs::read_to_string(&test).expect("test_probes_controller.py");
+    std::fs::write(&test, source.replace(".include_p(", ".__contains__(")).expect("write probe");
+    let output = Command::new("python3")
+        .args(["-m", "unittest", "tests.test_probes_controller", "tests.test_articles_controller", "tests.test_comments_controller"])
+        .current_dir(&*emitted)
+        .output()
+        .expect("run python3");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success() && stderr.contains("Ran 5 tests"), "{}\n{stderr}", String::from_utf8_lossy(&output.stdout));
 }

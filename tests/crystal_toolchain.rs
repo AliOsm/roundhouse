@@ -38,6 +38,9 @@ mod active_storage_tables_app;
 #[path = "support/safe_navigation_app.rs"]
 #[allow(dead_code)]
 mod safe_navigation_app;
+#[path = "support/own_to_param_app.rs"]
+#[allow(dead_code)]
+mod own_to_param_app;
 #[path = "support/module_methods_app.rs"]
 #[allow(dead_code)]
 mod module_methods_app;
@@ -873,4 +876,21 @@ fn real_blog_module_methods_run() {
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(output.status.success() && stdout.contains(" 0 failures, 0 errors, 0 pending"), "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
     }
+}
+
+/// #1907: every URL of a model that writes its own `to_param` is Rails 8.1.4's (`own_to_param_app`).
+#[test]
+#[ignore]
+fn real_blog_own_to_param_runs() {
+    let (emitted, errors) = own_to_param_app::app().emit(roundhouse::project::BuildTarget::Crystal);
+    assert!(errors.is_empty(), "{errors:?}");
+    shards_install(&emitted);
+    let output = Command::new("crystal")
+        .args(["spec", "--no-color"])
+        .current_dir(&*emitted)
+        .env("CRYSTAL_CACHE_DIR", emitted.join(".crystal-cache"))
+        .output()
+        .expect("run crystal spec");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success() && stdout.contains(" 0 failures, 0 errors, 0 pending"), "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
 }

@@ -46,6 +46,9 @@ mod active_storage_tables_app;
 #[path = "support/safe_navigation_app.rs"]
 #[allow(dead_code)]
 mod safe_navigation_app;
+#[path = "support/own_to_param_app.rs"]
+#[allow(dead_code)]
+mod own_to_param_app;
 #[path = "support/module_methods_app.rs"]
 #[allow(dead_code)]
 mod module_methods_app;
@@ -1304,6 +1307,16 @@ fn real_blog_module_methods_run() {
     assert!(errors.is_empty(), "{errors:?}");
     assert_tsc_passes("real-blog with a model's modules", &emitted);
     assert_node_test_passes("real-blog with a model's modules", &emitted);
+}
+
+/// #1907: every URL of a model that writes its own `to_param` is Rails 8.1.4's (`own_to_param_app`).
+#[test]
+#[ignore]
+fn real_blog_own_to_param_runs() {
+    let (emitted, errors) = own_to_param_app::app().emit(roundhouse::project::BuildTarget::Typescript);
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_tsc_passes("real-blog with its own to_param", &emitted);
+    assert_node_test_passes("real-blog with its own to_param", &emitted);
 }
 
 /// #1266: a class-side ivar and a class method of one name stay two members, as CRuby keeps them (`class_side_ivars_app`).

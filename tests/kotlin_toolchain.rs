@@ -27,6 +27,9 @@ mod active_storage_tables_app;
 #[path = "support/safe_navigation_app.rs"]
 #[allow(dead_code)]
 mod safe_navigation_app;
+#[path = "support/own_to_param_app.rs"]
+#[allow(dead_code)]
+mod own_to_param_app;
 #[path = "support/module_methods_app.rs"]
 #[allow(dead_code)]
 mod module_methods_app;
@@ -490,4 +493,24 @@ fn real_blog_module_methods_run() {
         .map(|report| parse_testsuite_count(&report))
         .sum();
     assert_eq!(ran, 3);
+}
+
+/// #1907: every URL of a model that writes its own `to_param` is Rails 8.1.4's (`own_to_param_app`).
+#[test]
+#[ignore]
+fn real_blog_own_to_param_runs() {
+    let (emitted, errors) = own_to_param_app::app().emit(roundhouse::project::BuildTarget::Kotlin);
+    assert!(errors.is_empty(), "{errors:?}");
+    let output = Command::new("gradle")
+        .args(["--no-daemon", "--console=plain", "test", "--tests", "*ControllerTest"])
+        .current_dir(&*emitted)
+        .output()
+        .expect("run gradle test");
+    assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+    let ran: usize = ["ProbesControllerTest", "ArticlesControllerTest", "CommentsControllerTest"]
+        .iter()
+        .map(|class| std::fs::read_to_string(emitted.join(format!("build/test-results/test/TEST-roundhouse.{class}.xml"))).expect("test report"))
+        .map(|report| parse_testsuite_count(&report))
+        .sum();
+    assert_eq!(ran, 5);
 }
