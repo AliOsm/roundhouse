@@ -56,16 +56,17 @@ fn analyze_and_lower_in_session(app: &mut App, target: crate::build_target::Buil
     let mut analyzer = crate::analyze::Analyzer::new(app);
     analyzer.analyze(app);
     // Before the shake: a render that becomes `render_in` is what reaches the object's rendering code (a gem's).
-    if crate::lower::renderable::apply(app) {
-        analyzer = crate::analyze::Analyzer::new(app);
-        analyzer.analyze(app);
-    }
+    let renderable_changed = crate::lower::renderable::apply(app);
     // Typed again without the gem code the program does not reach: its calls are no evidence for what the reached code is
     // passed, as Warden's `update(label, &block)`, which nothing calls, would type `add`'s strategy `untyped`.
+    // When the shake trims the app, it runs a fresh full analysis immediately, so skip the redundant intermediate pass.
     if crate::source_gem_shake::shakes_source_gems(app, target)
         && let Some(trimmed) = crate::source_gem_shake::shake(app)
     {
         *app = trimmed;
+        analyzer = crate::analyze::Analyzer::new(app);
+        analyzer.analyze(app);
+    } else if renderable_changed {
         analyzer = crate::analyze::Analyzer::new(app);
         analyzer.analyze(app);
     }
