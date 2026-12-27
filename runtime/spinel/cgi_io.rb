@@ -146,13 +146,15 @@ module CgiIo
 
   # Write a CGI response to the given writable IO. `set_cookies` is
   # `{ name => value | nil }`; nil clears the cookie via Max-Age=0.
-  def self.write_response(io, status, body, location: nil, content_type: "text/html; charset=utf-8", set_cookies: {}, extra_headers: {})
+  def self.write_response(io, status, body, location: nil, content_type: "text/html; charset=utf-8", set_cookies: {}, extra_headers: {}, cookie_lines: [])
     code   = status.is_a?(Integer) ? status : status.to_i
     reason = REASON_PHRASES.fetch(code, "OK")
     io.write("Status: #{code} #{reason}\r\n")
     write_header(io, "Content-Type", content_type.to_s) unless content_type.nil? || content_type.to_s.empty?
     write_header(io, "Location", location.to_s) unless location.nil?
     extra_headers.each { |k, v| write_header(io, k.to_s, v.to_s) unless v.nil? }
+    # Not after the session cookie: the client keeps the last of a repeated name.
+    cookie_lines.each { |line| write_header(io, "Set-Cookie", line) }
     set_cookies.each do |name, val|
       if val.nil?
         write_header(io, "Set-Cookie", "#{name}=; Path=/; Max-Age=0")
@@ -191,9 +193,11 @@ module CgiIo
       pair = pair.strip
       eq = pair.index("=")
       next if eq.nil?
-      name = url_decode(pair[0, eq].strip)
+      # Not decoded: `%5F_Host-x` would read as `__Host-x`, a name the browser guards.
+      name = pair[0, eq].strip
       val  = url_decode(pair[(eq + 1)..].to_s.strip)
-      out[name.to_sym] = val unless name.empty?
+      # Not the last of a repeated name: a browser sends the narrower path's cookie first, and Rack keeps that one.
+      out[name.to_sym] = val unless name.empty? || out.key?(name.to_sym)
     end
     out
   end

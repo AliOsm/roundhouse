@@ -113,7 +113,20 @@ module ActiveRecord
     end
 
     def column_names(table)
+      if postgresql_adapter?
+        return select_rows(
+          "SELECT a.attname FROM pg_catalog.pg_attribute a " \
+          "JOIN pg_catalog.pg_class c ON a.attrelid = c.oid " \
+          "JOIN pg_catalog.pg_namespace n ON c.relnamespace = n.oid " \
+          "WHERE #{pg_table_filter(table)} AND a.attnum > 0 AND NOT a.attisdropped " \
+          "ORDER BY a.attnum"
+        ).map { |row| row[0].to_s }
+      end
       select_rows("PRAGMA table_info(#{quote(table.to_s)})").map { |row| row[1].to_s }
+    end
+
+    def column_exists?(table, column)
+      column_names(table).include?(column.to_s)
     end
 
     def self.parse_column_default(raw)
@@ -127,8 +140,40 @@ module ActiveRecord
       text
     end
 
+    def self.parse_pg_column_default(raw)
+      return nil if raw.nil?
+      text = raw.to_s.strip
+      return nil if text.empty? || text.start_with?("nextval(") || text.match?(/\ANULL(?:::.*)?\z/i)
+      if (m = text.match(/\A'((?:[^']|'')*)'(?:::[\w\s\[\]\."]+)?\z/))
+        return m[1].gsub("''", "'")
+      end
+      if (m = text.match(/\A\(?(-?\d+(?:\.\d+)?)\)?(?:::[\w\s\[\]\."]+)?\z/))
+        return m[1]
+      end
+      return "true" if text.casecmp?("true")
+      return "false" if text.casecmp?("false")
+      nil
+    end
+
     def columns(table)
       table_str = table.to_s
+      if postgresql_adapter?
+        return select_rows(
+          "SELECT a.attname, pg_catalog.format_type(a.atttypid, a.atttypmod), a.attnotnull, pg_catalog.pg_get_expr(ad.adbin, ad.adrelid) " \
+          "FROM pg_catalog.pg_attribute a " \
+          "JOIN pg_catalog.pg_class c ON a.attrelid = c.oid " \
+          "JOIN pg_catalog.pg_namespace n ON c.relnamespace = n.oid " \
+          "LEFT JOIN pg_catalog.pg_attrdef ad ON a.attrelid = ad.adrelid AND a.attnum = ad.adnum " \
+          "WHERE #{pg_table_filter(table_str)} AND a.attnum > 0 AND NOT a.attisdropped " \
+          "ORDER BY a.attnum"
+        ).map do |row|
+          col_name = row[0].to_s
+          sql_type = row[1].to_s
+          col = ActiveRecord::Column.new(col_name, sql_type, !pg_truthy?(row[2]))
+          col.instance_variable_set(:@default, Connection.parse_pg_column_default(row[3]))
+          col
+        end
+      end
       schema_types = schema_column_types_for_table(table_str)
       select_rows("PRAGMA table_info(#{quote(table_str)})").map do |row|
         col_name = row[1].to_s
@@ -151,6 +196,54 @@ module ActiveRecord
 
     def indexes(table)
       table_str = table.to_s
+      if postgresql_adapter?
+        rows = select_rows(
+          "SELECT i.relname, ix.indisunique, am.amname, " \
+          "pg_catalog.pg_get_expr(ix.indpred, ix.indrelid), " \
+          "pg_catalog.pg_get_indexdef(ix.indexrelid), " \
+          "pg_catalog.array_to_json(ARRAY(" \
+          "SELECT COALESCE(a.attname, '') " \
+          "FROM unnest(ix.indkey::int2[]) WITH ORDINALITY AS k(attnum, ord) " \
+          "LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid = t.oid AND a.attnum = k.attnum " \
+          "WHERE k.ord <= ix.indnkeyatts " \
+          "ORDER BY k.ord))::text, " \
+          "pg_catalog.array_to_json(ARRAY(" \
+          "SELECT o.opt " \
+          "FROM unnest(ix.indoption::int2[]) WITH ORDINALITY AS o(opt, ord) " \
+          "WHERE o.ord <= ix.indnkeyatts " \
+          "ORDER BY o.ord))::text " \
+          "FROM pg_catalog.pg_index ix " \
+          "JOIN pg_catalog.pg_class t ON t.oid = ix.indrelid " \
+          "JOIN pg_catalog.pg_class i ON i.oid = ix.indexrelid " \
+          "JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace " \
+          "JOIN pg_catalog.pg_am am ON am.oid = i.relam " \
+          "WHERE #{pg_table_filter(table_str, 't', 'n')} AND NOT ix.indisprimary AND ix.indisvalid " \
+          "ORDER BY i.relname"
+        )
+        return rows.map do |row|
+          idx_name = row[0].to_s
+          unique = pg_truthy?(row[1])
+          using = row[2] ? row[2].to_sym : nil
+          where_clause = row[3].nil? ? nil : row[3].to_s
+          ddl = row[4].to_s
+          col_names = row[5] ? JSON.parse(row[5].to_s) : []
+          opt_ints = row[6] ? JSON.parse(row[6].to_s).map(&:to_i) : []
+          has_expr = col_names.any?(&:empty?)
+          cols = if has_expr
+            extract_index_expression_from_ddl(ddl) || col_names.reject(&:empty?)
+          else
+            col_names
+          end
+          orders = {}
+          unless has_expr
+            col_names.each_with_index do |cname, idx|
+              orders[cname] = :desc if (opt_ints[idx].to_i & 1) != 0
+            end
+            orders = :desc if !orders.empty? && orders.length == cols.length
+          end
+          IndexDefinition.new(table_str, idx_name, unique, cols, where_clause, orders, using)
+        end
+      end
       ddl_by_name = {}
       select_rows("SELECT name, sql FROM sqlite_master WHERE type = 'index' AND tbl_name = #{quote(table_str)} AND sql IS NOT NULL").each do |row|
         ddl_by_name[row[0].to_s] = row[1].to_s
@@ -170,7 +263,11 @@ module ActiveRecord
         else
           infos.filter_map { |info| info[2]&.to_s }
         end
-        IndexDefinition.new(table_str, idx_name, unique, cols, where_clause, {}, nil)
+        orders = select_rows("PRAGMA index_xinfo(#{quote(idx_name)})").each_with_object({}) do |info, found|
+          found[info[2].to_s] = :desc if info[3].to_i == 1 && info[5].to_i == 1 && !info[2].nil?
+        end
+        orders = :desc if !orders.empty? && orders.length == cols.length
+        IndexDefinition.new(table_str, idx_name, unique, cols, where_clause, orders, nil)
       end
     end
 
@@ -261,19 +358,11 @@ module ActiveRecord
             ident = unescape_ddl_identifier(m[1], m[2], m[3], m[4]).to_s.downcase(:ascii)
             next item unless ident == col_down
             rest = m[5]
-            constraints_tail = strip_leading_sqlite_column_type(rest)
-            unless default.equal?(NO_DEFAULT)
-              constraints_tail = strip_top_level_default_clause(constraints_tail)
-              unless default.nil?
-                constraints_tail = [constraints_tail, "DEFAULT #{quote_default_for_ddl(default, type)}"].reject(&:empty?).join(" ")
-              end
-            end
-            unless null == :__unspecified
-              constraints_tail = strip_top_level_not_null(constraints_tail)
-              if null == false
-                constraints_tail = [constraints_tail, "NOT NULL"].reject(&:empty?).join(" ")
-              end
-            end
+            # Not kept where the call says nothing of them: Rails' SQLite adapter defines the column anew.
+            constraints_tail = strip_top_level_not_null(strip_top_level_default_clause(strip_leading_sqlite_column_type(rest)))
+            constraints_tail = "#{constraints_tail} DEFAULT #{quote_default_for_ddl(default, type)}" unless default.equal?(NO_DEFAULT) || default.nil?
+            constraints_tail = "#{constraints_tail} NOT NULL" if null == false
+            constraints_tail = constraints_tail.strip
             [Connection.quote_identifier(col_str), new_type, constraints_tail].reject(&:empty?).join(" ")
           end
         end
@@ -570,7 +659,7 @@ module ActiveRecord
             next item unless m
             ident = unescape_ddl_identifier(m[1], m[2], m[3], m[4]).to_s.downcase(:ascii)
             next item unless ident == col_down
-            cleaned = item.gsub(/\s+\bNOT\s+NULL\b/i, "")
+            cleaned = "#{item[0, item.length - m[5].length]}#{strip_top_level_not_null(m[5])}"
             null == false ? "#{cleaned} NOT NULL" : cleaned
           end
         end
@@ -591,12 +680,7 @@ module ActiveRecord
             next item unless m
             ident = unescape_ddl_identifier(m[1], m[2], m[3], m[4]).to_s.downcase(:ascii)
             next item unless ident == col_down
-            has_not_null = item.match?(/\bNOT\s+NULL\b/i)
-            cleaned = item.gsub(/\s+\bDEFAULT\s+(?:'(?:''|[^'])*'|"(?:""|[^"])*"|\([^)]*\)|[^\s,]+)/i, "").gsub(/\s+\bNOT\s+NULL\b/i, "")
-            out = +cleaned
-            out << " DEFAULT #{quote_default_for_ddl(new_default, col_type)}" unless new_default.nil?
-            out << " NOT NULL" if has_not_null
-            out
+            "#{item[0, item.length - m[5].length]}#{strip_top_level_default_clause(m[5])} DEFAULT #{new_default.nil? ? "NULL" : quote_default_for_ddl(new_default, col_type)}"
           end
         end
       end
@@ -736,7 +820,7 @@ module ActiveRecord
       nil
     end
 
-    def add_index(table, columns, name: nil, unique: false, where: nil, if_not_exists: false, **_options)
+    def add_index(table, columns, name: nil, unique: false, where: nil, order: {}, if_not_exists: false, **_options)
       cols_raw = columns.is_a?(Array) ? columns : [columns]
       cols = cols_raw.map(&:to_s)
       idx_name = (name || Connection.default_index_name(table, cols)).to_s
@@ -746,7 +830,8 @@ module ActiveRecord
       sql << "IF NOT EXISTS " if if_not_exists
       sql << "#{Connection.quote_identifier(idx_name)} ON #{Connection.quote_identifier(table)} ("
       sql << cols_raw.map { |c|
-        if c.is_a?(Symbol)
+        direction = order.is_a?(Hash) ? order[c.to_sym] || order[c.to_s] : order
+        written = if c.is_a?(Symbol)
           Connection.quote_identifier(c.to_s)
         elsif columns.is_a?(Array)
           s = c.to_s
@@ -755,13 +840,63 @@ module ActiveRecord
           s = c.to_s
           s.match?(/\A[a-zA-Z_][a-zA-Z0-9_]*\z/) ? Connection.quote_identifier(s) : s
         end
+        direction.to_s.empty? ? written : "#{written} #{direction.to_s.upcase}"
       }.join(", ")
       sql << ")"
       sql << " WHERE #{where}" if where
       execute_ddl_in_slot(sql)
     end
 
-    def remove_index(table, column = nil, name: nil, if_exists: false, **_options)
+    def add_columns(table, *columns, type:, **options)
+      columns.each { |column| add_column(table, column, type, **options) }
+      nil
+    end
+
+    def remove_columns(table, *columns, **options)
+      columns.each { |column| remove_column(table, column, options[:type]) }
+      nil
+    end
+
+    def add_timestamps(table, null: false, precision: 6, **options)
+      add_column(table, :created_at, :datetime, null: null, precision: precision, **options)
+      add_column(table, :updated_at, :datetime, null: null, precision: precision, **options)
+    end
+
+    def remove_timestamps(table, **_options)
+      remove_columns(table, :updated_at, :created_at)
+    end
+
+    def rename_index(table, old_name, new_name)
+      sql = select_value("SELECT sql FROM sqlite_master WHERE type = 'index' AND tbl_name = #{quote(table.to_s)} AND name = #{quote(old_name.to_s)}")
+      raise ArgumentError, "Index '#{old_name}' on table '#{table}' does not exist" if sql.nil?
+      renamed = sql.to_s.sub(/("(?:[^"]|"")*"|`[^`]*`|\[[^\]]*\]|\S+)(\s+ON\s)/i) { "#{Connection.quote_identifier(new_name)}#{$2}" }
+      with_ddl_slot do
+        run_atomic_ddl do
+          ActiveRecord.adapter.execute_ddl("DROP INDEX #{Connection.quote_identifier(old_name)}")
+          ActiveRecord.adapter.execute_ddl(renamed)
+        end
+      end
+      nil
+    end
+
+    def create_join_table(table_1, table_2, column_options: {}, table_name: nil, **options)
+      create_table(table_name || join_table_name_for(table_1, table_2), **options, id: false) do |t|
+        [table_1, table_2].each { |table| t.references(ActiveSupport::Inflector.singularize(table.to_s), null: false, index: false, **column_options) }
+        yield t if block_given?
+      end
+    end
+
+    def drop_join_table(table_1, table_2, table_name: nil, **options)
+      drop_table(table_name || join_table_name_for(table_1, table_2), **options.slice(:if_exists))
+    end
+
+    def join_table_name_for(table_1, table_2)
+      [table_1.to_s, table_2.to_s].sort.join("\0").gsub(/^(.*[._])(.+)\0\1(.+)/, '\1\2_\3').tr("\0", "_")
+    end
+    private :join_table_name_for
+
+    def remove_index(table, column = nil, name: nil, if_exists: false, **options)
+      column ||= options[:column]
       idx_name = if name
         name.to_s
       elsif column
@@ -955,7 +1090,7 @@ module ActiveRecord
     end
 
     def extract_index_expression_from_ddl(ddl)
-      m = ddl.match(/\bON\s+(?:"(?:[^"]|"")*"|`(?:[^`]|``)*`|\[[^\]]*\]|[^\s(]+)\s*\(/i)
+      m = ddl.match(/\bON\s+(?:(?:"(?:[^"]|"")*"|`(?:[^`]|``)*`|\[[^\]]*\]|[^\s(.]+)\.)?(?:"(?:[^"]|"")*"|`(?:[^`]|``)*`|\[[^\]]*\]|[^\s(]+)(?:\s+USING\s+\w+)?\s*\(/i)
       return nil unless m
       open_idx = m.end(0) - 1
       close_idx = matching_paren_index(ddl, open_idx)
@@ -1413,7 +1548,7 @@ module ActiveRecord
     end
 
     def reverting?
-      !!@reverting
+      @__command_recorder ? @__command_recorder.reverting? : false
     end
 
     def revert(*migration_classes, &block)
@@ -1422,36 +1557,50 @@ module ActiveRecord
         inst.connection = connection if @connection && inst.respond_to?(:connection=)
         inst.migrate(:down)
       end
-      if block_given?
-        recorder = CommandRecorder.new(self, reverting: true)
-        prev = @__command_recorder
-        @__command_recorder = recorder
-        begin
-          yield
-        ensure
-          @__command_recorder = prev
-        end
-        recorder.inverse_commands.each do |cmd, args, kwargs, blk|
-          if cmd == :reversible
-            reversible(&blk)
-          elsif kwargs.empty?
-            connection.public_send(cmd, *args, &blk)
-          else
-            connection.public_send(cmd, *args, **kwargs, &blk)
-          end
-        end
-      end
+      record_or_replay { |recorder| recorder.revert(&block) } if block_given?
       nil
     end
 
-    def reversible(&block)
-      if @__command_recorder
-        @__command_recorder.record(:reversible, [], {}, block)
-        return nil
-      end
-      dir = ReversibleDirection.new(@reverting ? :down : :up)
-      yield dir
+    def reversible
+      direction = ReversibleDirection.new(reverting? ? :down : :up)
+      execute_block { yield direction }
     end
+
+    def up_only(&block)
+      execute_block(&block) unless reverting?
+    end
+
+    # Not at once while a recorder stands: the block runs in its turn among the commands reversed around it.
+    def execute_block(&block)
+      if @__command_recorder
+        @__command_recorder.record(:execute_block, [], {}, block)
+        nil
+      else
+        yield
+      end
+    end
+    private :execute_block
+
+    def record_or_replay
+      return yield(@__command_recorder) if @__command_recorder
+      recorder = CommandRecorder.new(self)
+      @__command_recorder = recorder
+      begin
+        yield recorder
+      ensure
+        @__command_recorder = nil
+      end
+      recorder.commands.each do |cmd, args, kwargs, blk|
+        if cmd == :execute_block
+          blk.call
+        elsif kwargs.empty?
+          connection.public_send(cmd, *args, &blk)
+        else
+          connection.public_send(cmd, *args, **kwargs, &blk)
+        end
+      end
+    end
+    private :record_or_replay
 
     class ReversibleDirection
       def initialize(direction)
@@ -1482,16 +1631,23 @@ module ActiveRecord
       end
 
       def record(method, args, kwargs, block)
-        @commands << [method, args, kwargs, block]
+        @commands << (@reverting ? inverse_of(method, args, kwargs, block) : [method, args, kwargs, block])
       end
 
-      def reversible(&block)
-        @commands << [:reversible, [], {}, block]
-        nil
-      end
-
-      def revert(*migration_classes, &block)
+      def revert
+        @reverting = !@reverting
+        before = @commands
+        @commands = []
         yield if block_given?
+        nil
+      ensure
+        @commands = before.concat(@commands.reverse)
+        @reverting = !@reverting
+      end
+
+      # Each change on its own, or none of them could be reversed.
+      def change_table(table, **_options)
+        yield ActiveRecord::Connection::Table.new(self, table)
         nil
       end
 
@@ -1528,43 +1684,71 @@ module ActiveRecord
           super
       end
 
-      def inverse_commands
-        @commands.reverse.map do |method, args, kwargs, block|
-          case method
-          when :add_column
-            [:remove_column, [args[0], args[1]], {}, nil]
-          when :remove_column
-            raise IrreversibleMigration, "remove_column is only reversible if given a type." if args.length < 3
-            [:add_column, args, kwargs, nil]
-          when :add_index
-            opts = kwargs.key?(:name) ? { name: kwargs[:name] } : {}
-            [:remove_index, [args[0], args[1]], opts, nil]
-          when :remove_index
-            cols = args[1] || kwargs[:column]
-            raise IrreversibleMigration, "remove_index is only reversible if given a column." if cols.nil?
-            opts = kwargs.reject { |k, _| k == :column }
-            [:add_index, [args[0], cols], opts, nil]
-          when :create_table
-            [:drop_table, [args[0]], {}, nil]
-          when :rename_column
-            [:rename_column, [args[0], args[2], args[1]], {}, nil]
-          when :add_check_constraint
-            opts = kwargs.key?(:name) ? { name: kwargs[:name] } : {}
-            [:remove_check_constraint, [args[0], args[1]], opts, nil]
-          when :remove_check_constraint
-            raise IrreversibleMigration, "remove_check_constraint is only reversible if given an expression." if args.length < 2
-            [:add_check_constraint, args, kwargs, nil]
-          when :add_reference, :add_belongs_to
-            [:remove_reference, [args[0], args[1]], kwargs, nil]
-          when :remove_reference, :remove_belongs_to
-            [:add_reference, [args[0], args[1]], kwargs, nil]
-          when :rename_table
-            [:rename_table, [args[1], args[0]], {}, nil]
-          when :reversible
-            [:reversible, args, kwargs, block]
-          else
-            raise IrreversibleMigration, "Cannot reverse migration command: #{method}"
-          end
+      def inverse_of(method, args, kwargs, block)
+        irreversible = ->(why) { raise IrreversibleMigration, why }
+        swapped = ->(from, to) { kwargs.key?(from) ? kwargs.except(from).merge(to => kwargs[from]) : kwargs }
+        case method
+        when :execute_block
+          [method, args, kwargs, block]
+        when :create_table
+          [:drop_table, args, kwargs.except(:if_not_exists), block]
+        when :drop_table
+          irreversible.("To avoid mistakes, drop_table is only reversible if given a single table name.") if args.length > 1
+          irreversible.("To avoid mistakes, drop_table is only reversible if given options or a block (can be empty).") if block.nil? && kwargs.except(:if_exists).empty?
+          [:create_table, args, kwargs.except(:if_exists), block]
+        when :create_join_table
+          [:drop_join_table, args, kwargs, block]
+        when :drop_join_table
+          [:create_join_table, args, kwargs, block]
+        when :rename_table
+          [:rename_table, [args[1], args[0]], kwargs, nil]
+        when :add_column
+          [:remove_column, args, swapped.(:if_not_exists, :if_exists), nil]
+        when :remove_column
+          irreversible.("remove_column is only reversible if given a type.") if args.length < 3
+          [:add_column, args, swapped.(:if_exists, :if_not_exists), nil]
+        when :add_columns
+          [:remove_columns, args, kwargs, nil]
+        when :remove_columns
+          irreversible.("remove_columns is only reversible if given a type.") unless kwargs.key?(:type)
+          [:add_columns, args, kwargs, nil]
+        when :rename_column
+          [:rename_column, [args[0], args[2], args[1]], {}, nil]
+        when :rename_index
+          [:rename_index, [args[0], args[2], args[1]], {}, nil]
+        when :add_timestamps
+          [:remove_timestamps, args, kwargs, nil]
+        when :remove_timestamps
+          [:add_timestamps, args, kwargs, nil]
+        when :add_index
+          [:remove_index, args, swapped.(:if_not_exists, :if_exists), nil]
+        when :remove_index
+          columns = args[1] || kwargs[:column]
+          irreversible.("remove_index is only reversible if given a :column option.") if columns.nil?
+          [:add_index, [args[0], columns], swapped.(:if_exists, :if_not_exists).except(:column), nil]
+        when :add_reference, :add_belongs_to
+          [:remove_reference, args, kwargs, nil]
+        when :remove_reference, :remove_belongs_to
+          [:add_reference, args, kwargs, nil]
+        when :add_foreign_key
+          [:remove_foreign_key, args, kwargs.except(:validate), nil]
+        when :remove_foreign_key
+          to_table = args[1] || kwargs[:to_table]
+          irreversible.("remove_foreign_key is only reversible if given a second table") if to_table.nil?
+          [:add_foreign_key, [args[0], to_table], kwargs.except(:to_table), nil]
+        when :add_check_constraint
+          [:remove_check_constraint, args, kwargs.except(:validate), nil]
+        when :remove_check_constraint
+          irreversible.("remove_check_constraint is only reversible if given an expression.") if args.length < 2
+          [:add_check_constraint, args, kwargs, nil]
+        when :change_column_default
+          changes = args[2].is_a?(Hash) ? args[2] : kwargs
+          irreversible.("change_column_default is only reversible if given a :from and :to option.") unless changes.key?(:from) && changes.key?(:to)
+          [:change_column_default, args[0, 2], { from: changes[:to], to: changes[:from] }, nil]
+        when :change_column_null
+          [:change_column_null, [args[0], args[1], !args[2], *args.drop(3)], kwargs, nil]
+        else
+          irreversible.("Cannot reverse migration command: #{method}")
         end
       end
     end
@@ -1573,38 +1757,18 @@ module ActiveRecord
       dir = direction.to_sym
       case dir
       when :up
-        @reverting = false
         respond_to?(:up) ? up : change
       when :down
-        @reverting = true
         if respond_to?(:down)
           down
         elsif respond_to?(:change)
-          recorder = CommandRecorder.new(self, reverting: true)
-          prev = @__command_recorder
-          @__command_recorder = recorder
-          begin
-            change
-          ensure
-            @__command_recorder = prev
-          end
-          recorder.inverse_commands.each do |cmd, args, kwargs, blk|
-            if cmd == :reversible
-              reversible(&blk)
-            elsif kwargs.empty?
-              connection.public_send(cmd, *args, &blk)
-            else
-              connection.public_send(cmd, *args, **kwargs, &blk)
-            end
-          end
+          revert { change }
         else
           raise IrreversibleMigration, "down is not defined for #{self.class}"
         end
       else
         raise ArgumentError, "Unknown migration direction: #{direction.inspect}"
       end
-    ensure
-      @reverting = false
     end
 
     def say(message, subitem = false)
@@ -1624,6 +1788,7 @@ module ActiveRecord
 
     RECORDABLE_COMMANDS = %i[
       add_column remove_column rename_column change_column change_column_default change_column_null
+      add_columns remove_columns
       add_index remove_index rename_index
       create_table drop_table rename_table change_table create_join_table drop_join_table
       add_reference remove_reference add_belongs_to remove_belongs_to
@@ -1640,6 +1805,7 @@ module ActiveRecord
 
     def method_missing(name, *args, **kwargs, &block)
       sym = name.to_sym
+      return @__command_recorder.change_table(*args, **kwargs, &block) if @__command_recorder && sym == :change_table && block
       if @__command_recorder && (RECORDABLE_COMMANDS.include?(sym) || (@__command_recorder.reverting? && REVERT_ONLY_WRITE_COMMANDS.include?(sym)))
         @__command_recorder.record(sym, args, kwargs, block)
         return nil
@@ -2515,6 +2681,11 @@ module ActiveRecord
           end
         end
 
+        def _cruby_parse_order(raw)
+          return _cruby_unquote(raw).to_sym unless raw.start_with?("{")
+          _cruby_parse_kwargs(_cruby_split_args(raw[1..-2])).transform_values { |direction| _cruby_unquote(direction).to_sym }
+        end
+
         def _cruby_parse_kwargs(parts)
           opts = {}
           parts.each do |part|
@@ -2795,6 +2966,7 @@ module ActiveRecord
               idx_opts[:name] = _cruby_unquote(idx_raw_opts[:name]) if idx_raw_opts[:name]
               idx_opts[:unique] = (idx_raw_opts[:unique] == "true") if idx_raw_opts.key?(:unique)
               idx_opts[:where] = _cruby_unquote(idx_raw_opts[:where]) if idx_raw_opts[:where]
+              idx_opts[:order] = _cruby_parse_order(idx_raw_opts[:order]) if idx_raw_opts[:order]
               pending_indexes << [:add_index, table_name, idx_cols, idx_opts]
             elsif kind == "check_constraint"
               chk_args = _cruby_split_args(tail)
@@ -2844,6 +3016,7 @@ module ActiveRecord
           idx_opts[:name] = _cruby_unquote(raw_opts[:name]) if raw_opts[:name]
           idx_opts[:unique] = (raw_opts[:unique] == "true") if raw_opts.key?(:unique)
           idx_opts[:where] = _cruby_unquote(raw_opts[:where]) if raw_opts[:where]
+          idx_opts[:order] = _cruby_parse_order(raw_opts[:order]) if raw_opts[:order]
           [:add_index, table_name, idx_cols, idx_opts]
         end
 
@@ -2985,6 +3158,11 @@ module ActiveRecord
         cols_str = idx.columns.inspect
         parts = ["name: #{idx.name.inspect}"]
         parts << "unique: true" if idx.unique
+        if idx.orders.is_a?(Symbol)
+          parts << "order: #{idx.orders.inspect}"
+        elsif !idx.orders.nil? && !idx.orders.empty?
+          parts << "order: { #{idx.orders.map { |column, direction| "#{column}: #{direction.inspect}" }.join(", ")} }"
+        end
         parts << "where: #{idx.where.inspect}" if idx.where && !idx.where.empty?
         "    t.index #{cols_str}, #{parts.join(", ")}"
       end.sort
@@ -3146,7 +3324,8 @@ module ActiveRecord
         indexes foreign_keys check_constraints
         drop_table rename_table change_table
         add_column remove_column rename_column change_column change_column_null change_column_default
-        add_index remove_index index_exists?
+        add_index remove_index rename_index index_exists?
+        add_columns remove_columns add_timestamps remove_timestamps create_join_table drop_join_table
         add_foreign_key remove_foreign_key
         add_reference remove_reference add_belongs_to remove_belongs_to
         add_check_constraint remove_check_constraint
@@ -3766,7 +3945,8 @@ module ActiveRecord
       indexes foreign_keys check_constraints
       drop_table rename_table change_table
       add_column remove_column rename_column change_column change_column_null change_column_default
-      add_index remove_index index_exists?
+      add_index remove_index rename_index index_exists?
+      add_columns remove_columns add_timestamps remove_timestamps create_join_table drop_join_table
       add_foreign_key remove_foreign_key
       add_reference remove_reference add_belongs_to remove_belongs_to
       add_check_constraint remove_check_constraint

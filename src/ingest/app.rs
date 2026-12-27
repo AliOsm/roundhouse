@@ -997,7 +997,10 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
     let mut path_gems = path_gem_dirs(&mount_vfs, dir);
     path_gems.extend(source_gems.iter().map(|gem| gem.mount.clone()));
     let source_vfs = PathGemVfs::new(&mount_vfs, dir, &path_gems);
-    let factory_vfs = super::module_factory::expand(&source_vfs, dir);
+    let sent_vfs = super::sent_mixins::expand(&source_vfs, dir);
+    let mut factory_vfs = super::module_factory::expand(&sent_vfs, dir);
+    let audits = super::audited::model_files(&factory_vfs, dir, lock.as_ref());
+    factory_vfs.files.extend(audits);
     let (alias_vfs, file_alias_uses) = super::file_alias::resolve(&factory_vfs, dir, &app_roots(&factory_vfs, dir, &path_gems));
     let vfs = &alias_vfs;
     let engine_config_libs: Vec<PathBuf> = std::iter::once(dir.join("lib")).chain(path_gems.iter().map(|gem| gem.join("lib"))).collect();
@@ -4358,6 +4361,7 @@ end
     super::discard::expand_discard_models(&mut app)?;
     super::closure_tree::expand(&mut app)?;
     super::lockbox::expand(&mut app)?;
+    super::audited::expand(&mut app, vfs, dir)?;
     super::delayed_job::expand(&mut app);
     // After the splice (a concern's `included do` can write it), before a concern's own `to_param` is copied in.
     super::to_param_macro::expand_to_param_macros(&mut app);
@@ -4453,6 +4457,8 @@ end
         let routed = routed_actions_with_descendants(&app);
         super::controller_aliases::make_actions(&mut app, &routed);
     }
+    // After the splice: the `current_user` it asks may be a concern's.
+    super::audited::answer_user(&mut app, vfs, dir)?;
     // After the splice: each controller's copy of a concern's body names that controller's model.
     super::controller_name_constants::fold(&mut app);
     // After the splice: a concern's filter list, named by its constant, reads as the list.
@@ -5919,7 +5925,7 @@ fn splice_concerns_into_models_named(
             // class's own methods; its `prepended do` block is the same
             // `class_eval` on this model, so the items come from that
             // block rather than the module's `included do`.
-            let (named, prepended, claimed): (Vec<crate::ident::ClassId>, bool, bool) = match &model.body[i] {
+            let (mut named, prepended, claimed): (Vec<crate::ident::ClassId>, bool, bool) = match &model.body[i] {
                 ModelBodyItem::Unknown { expr, .. } => match &*expr.node {
                     ExprNode::Send { recv: None, method, args, block: None, .. }
                         if matches!(method.as_str(), "include" | "prepend") =>
@@ -5992,6 +5998,28 @@ fn splice_concerns_into_models_named(
                 // back from the model's body, and the lowering must not
                 // report it as DSL it did not lower.
                 expr.decisions |= crate::expr::CONCERN_PREPEND;
+            }
+            if prepended {
+                // `prepend_features` skips a concern the model has already
+                if let ModelBodyItem::Unknown { expr, .. } = &mut model.body[i]
+                    && let ExprNode::Send { args, .. } = &mut *expr.node
+                    && args.len() == named.len()
+                {
+                    let mut ids = named.iter();
+                    args.retain(|_| ids.next().is_none_or(|id| !spliced.contains(id)));
+                    if args.is_empty() {
+                        model.body.remove(i);
+                        continue;
+                    }
+                }
+                named.retain(|id| !spliced.contains(id));
+                if let ModelBodyItem::Unknown { expr, .. } = &model.body[i] {
+                    for id in &named {
+                        if let Some(def) = super::library_concern_items::def_only_a_hook_makes(&app.library_classes, id) {
+                            super::library_concern_items::refuse_prepended_hook(expr.span, id, def);
+                        }
+                    }
+                }
             }
             let model_name = model.name.clone();
             let seed_at = match &model.body[i] {
@@ -6453,7 +6481,8 @@ fn splice_concerns_into_models_named(
                         }
                     }
                 }
-                for id in named.iter().rev() {
+                for (at, id) in named.iter().enumerate().rev() {
+                    let before = items.len();
                     expand_included_concern(
                         id,
                         seed_at,
@@ -6475,6 +6504,18 @@ fn splice_concerns_into_models_named(
                         &mut model.class_attr_defaults,
                         &mut items,
                     );
+                    if at > 0
+                        && let ModelBodyItem::Unknown { expr, .. } = &mut model.body[i]
+                        && let ExprNode::Send { args, .. } = &mut *expr.node
+                        && args.iter().all(|arg| matches!(&*arg.node, ExprNode::Const { .. }))
+                    {
+                        // Not left below the statement: Ruby includes them before the arguments left of this one
+                        for item in items.extract_if(before.., |item| is_const_include(item)) {
+                            let ModelBodyItem::Unknown { expr, .. } = item else { continue };
+                            let ExprNode::Send { args: hooked, .. } = *expr.node else { continue };
+                            args.splice(at..at, hooked);
+                        }
+                    }
                 }
             }
             let written = |at: &crate::span::Span| {
@@ -6523,10 +6564,14 @@ fn splice_concerns_into_models_named(
         }
     }
     hook_defs.retain(|(_, defs)| !defs.is_empty());
+    let mut order = None;
     for (model_idx, model) in app.models.iter_mut().enumerate() {
         let defs: Vec<_> = hook_defs.extract_if(.., |(at, _)| *at == model_idx).flat_map(|(_, defs)| defs).collect();
         if !defs.is_empty() {
             super::hook_redefinition::settle_model(model, &defs, &app.library_classes, &app.schema);
+            super::library_concern_items::settle_model_supers(model, &defs, &app.library_classes, &mut order, |model, name| {
+                super::hook_redefinition::generates_accessor(model, &app.schema, name)
+            });
         }
     }
     for (model, block) in model_blocks {
@@ -6535,6 +6580,13 @@ fn splice_concerns_into_models_named(
             blocks.push(block);
         }
     }
+}
+
+/// `include A, B` of constants only.
+fn is_const_include(item: &crate::dialect::ModelBodyItem) -> bool {
+    matches!(item, crate::dialect::ModelBodyItem::Unknown { expr, .. }
+        if matches!(&*expr.node, crate::expr::ExprNode::Send { recv: None, method, args, block: None, .. }
+            if method.as_str() == "include" && args.iter().all(|arg| matches!(&*arg.node, crate::expr::ExprNode::Const { .. }))))
 }
 
 /// The modules declared `extend ActiveSupport::Concern`: what Rails'
@@ -8197,6 +8249,8 @@ pub(crate) struct ModuleOrder {
     statements: HashMap<crate::ident::ClassId, Vec<Vec<crate::ident::ClassId>>>,
     concerns: crate::det::HashSet<crate::ident::ClassId>,
     before_concern: crate::det::HashSet<(crate::ident::ClassId, usize)>,
+    /// Each module of an `include A, B` is a statement of its own, the first written first.
+    one_by_one: bool,
 }
 
 impl ModuleOrder {
@@ -8216,6 +8270,22 @@ impl ModuleOrder {
         }
     }
 
+    /// The include statements that run on `module` itself, not on its includers, and the modules whose hooks run there.
+    pub(crate) fn hooks_run_on(&self, module: &crate::ident::ClassId) -> (Vec<Vec<crate::ident::ClassId>>, Vec<crate::ident::ClassId>) {
+        let own = !self.concerns.contains(module);
+        let statements: Vec<Vec<crate::ident::ClassId>> = self
+            .statements
+            .get(module)
+            .into_iter()
+            .flatten()
+            .enumerate()
+            .filter(|(at, _)| own || self.before_concern.contains(&(module.clone(), *at)))
+            .map(|(_, statement)| statement.clone())
+            .collect();
+        let hooks = self.ancestry().hook_order(&statements, &Default::default());
+        (statements, hooks)
+    }
+
     /// Whether a concern leaves one it names to its includer.
     pub(crate) fn defers(&self) -> bool {
         self.concerns.iter().any(|module| !self.ancestry().expanded(module).dependencies.is_empty())
@@ -8224,6 +8294,12 @@ impl ModuleOrder {
     /// The same statements where no concern defers one: Ruby's own `include`.
     pub(crate) fn undeferred(&self) -> Self {
         Self { statements: self.statements.clone(), ..Self::default() }
+    }
+
+    /// The order of the Ruby this emits: no concern defers, and each module has an `include` line of its own.
+    pub(crate) fn emitted(&self) -> Self {
+        let statements = self.statements.iter().map(|(module, groups)| (module.clone(), one_by_one(groups))).collect();
+        Self { statements, one_by_one: true, ..Self::default() }
     }
 
     /// Adds `module` to `out` behind the concerns it leaves to its includer, theirs first.
@@ -8258,8 +8334,15 @@ impl ModuleOrder {
         statements: &[Vec<crate::ident::ClassId>],
         inherited: &crate::det::HashSet<crate::ident::ClassId>,
     ) -> Vec<crate::ident::ClassId> {
+        if self.one_by_one {
+            return self.ancestry().of_statements(&one_by_one(statements), inherited);
+        }
         self.ancestry().of_statements(statements, inherited)
     }
+}
+
+fn one_by_one(statements: &[Vec<crate::ident::ClassId>]) -> Vec<Vec<crate::ident::ClassId>> {
+    statements.iter().flatten().map(|module| vec![module.clone()]).collect()
 }
 
 /// `alias_method :to, :from` of two literal names: `(to, from)`.
@@ -8490,6 +8573,14 @@ fn splice_concerns_into_controllers(app: &mut App, resolver: &crate::analyze::Co
         .map(|(m, statements)| (m.clone(), statements.iter().flat_map(|group| group.iter().rev().cloned()).collect()))
         .collect();
     let filter_edges = filter_dependency_edges(app, &hook_edges);
+    for controller in &app.controllers {
+        for (at, group) in crate::analyze::controller_include_statements(controller).iter().filter(|(at, _)| is_prepend(&controller.body[*at])) {
+            let Some(expr) = item_expr(&controller.body[*at]) else { continue };
+            for module in group.iter().filter(|m| app.concern_prepended_items.contains_key(*m)) {
+                super::library_concern_items::refuse_prepended_block(expr.span, module);
+            }
+        }
+    }
     let ancestry = Ancestry {
         statements: &module_statements,
         concerns: &concerns,
@@ -8628,8 +8719,16 @@ fn splice_concerns_into_controllers(app: &mut App, resolver: &crate::analyze::Co
         // registers it.
         // A `prepend` runs the concern's `prepended do`, not its `included
         // do`, so its filters are not registered (#2278).
-        let included_statements: Vec<&(usize, Vec<crate::ident::ClassId>)> =
-            statements.iter().filter(|(at, _)| !is_prepend(&controller.body[*at])).collect();
+        // Nor do an `include` of a concern a `prepend` above put there: `append_features` skips it.
+        let prepended_above = |at: usize, module: &crate::ident::ClassId| {
+            concerns.contains(module) && statements.iter().any(|(p, group)| *p < at && is_prepend(&controller.body[*p]) && group.contains(module))
+        };
+        let run_here: Vec<(usize, Vec<crate::ident::ClassId>)> = statements
+            .iter()
+            .filter(|(at, _)| !is_prepend(&controller.body[*at]))
+            .map(|(at, group)| (*at, group.iter().filter(|m| !prepended_above(*at, m)).cloned().collect()))
+            .collect();
+        let included_statements: Vec<&(usize, Vec<crate::ident::ClassId>)> = run_here.iter().collect();
         let included_groups: Vec<Vec<crate::ident::ClassId>> = included_statements.iter().map(|(_, group)| group.clone()).collect();
         let filter_order: Vec<(usize, crate::ident::ClassId)> = included_statements
             .iter()
@@ -8642,9 +8741,9 @@ fn splice_concerns_into_controllers(app: &mut App, resolver: &crate::analyze::Co
         let (inherited_order, from_library) = inherited_of(&controller.name);
         let inherited: crate::det::HashSet<crate::ident::ClassId> = inherited_order.iter().cloned().collect();
         let hooked_above = hooked_above(&controller.name);
-        let (prepended, included): (Vec<_>, Vec<_>) = statements.iter().partition(|(at, _)| is_prepend(&controller.body[*at]));
-        let groups = |of: Vec<&(usize, Vec<crate::ident::ClassId>)>| of.into_iter().map(|(_, group)| group.clone()).collect::<Vec<_>>();
-        let (prepended, included) = (groups(prepended), groups(included));
+        let prepended: Vec<Vec<crate::ident::ClassId>> =
+            statements.iter().filter(|(at, _)| is_prepend(&controller.body[*at])).map(|(_, group)| group.clone()).collect();
+        let included = included_groups;
         // `prepend` puts a plain module ahead of the class even when the
         // superclass's chain has it already; `include` adds nothing then,
         // and neither does a concern's `prepend` (#2278).
@@ -9176,6 +9275,7 @@ fn splice_concerns_into_controllers(app: &mut App, resolver: &crate::analyze::Co
             defined.retain(|name| !own_defs.contains(name) || hook_copies.contains(name));
         }
         let mut own_below: crate::det::HashSet<Symbol> = crate::det::HashSet::default();
+        let mut hook_made: crate::det::HashSet<Symbol> = crate::det::HashSet::default();
         for pass in passes {
             let Some((module, pick, after_controller)) = pass else {
                 let from = first_prepend.unwrap_or(0);
@@ -9267,6 +9367,11 @@ fn splice_concerns_into_controllers(app: &mut App, resolver: &crate::analyze::Co
             };
             for method in picked {
                 let renamed;
+                // Not a `super`'s: the controller's own def, or a later hook's, replaced this one on the controller itself
+                let replaced = matches!(pick, Pick::Hooked) && (own_defs.contains(&method.name) || !hook_made.insert(method.name.clone()));
+                if replaced {
+                    continue;
+                }
                 let method: &crate::dialect::MethodDef = if defined.insert(method.name.clone()) {
                     method
                 } else {
