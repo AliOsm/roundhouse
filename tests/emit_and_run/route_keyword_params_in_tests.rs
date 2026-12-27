@@ -64,7 +64,6 @@ end
 }
 
 #[test]
-#[ignore = "fork spec: routes"]
 fn a_test_bodys_keyword_path_params_fill_the_segments() {
     app().run_test(FILE).assert_passes();
 }

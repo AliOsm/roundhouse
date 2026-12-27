@@ -53,7 +53,6 @@ end
 const SCRIPT: &str = "Probe.run\nputs \"probe passed\"\n";
 
 #[test]
-#[ignore = "fork spec: ruby semantics"]
 fn attr_reader_over_a_splatted_list_declares_each_name() {
     let run = app().run_ruby(SCRIPT);
     run.assert_passes();

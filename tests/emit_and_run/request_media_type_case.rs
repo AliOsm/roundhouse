@@ -72,7 +72,6 @@ end
 }
 
 #[test]
-#[ignore = "fork spec: controller tests"]
 fn a_request_media_type_compares_downcased() {
     let run = app().run_ruby(SCRIPT);
     run.assert_passes();

@@ -55,7 +55,6 @@ end
 const SCRIPT: &str = "Probe.run\nputs \"probe passed\"\n";
 
 #[test]
-#[ignore = "fork spec: record queries"]
 fn a_pluck_of_joined_columns_casts_through_the_joined_model() {
     let run = app().run_ruby(SCRIPT);
     run.assert_passes();

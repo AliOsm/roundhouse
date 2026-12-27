@@ -52,7 +52,6 @@ end
 const SCRIPT: &str = "Probe.run\nputs \"probe passed\"\n";
 
 #[test]
-#[ignore = "fork spec: relation queries"]
 fn a_where_on_an_included_association_reads_its_quoted_alias() {
     let run = app().run_ruby(SCRIPT);
     run.assert_passes();

@@ -53,7 +53,6 @@ end
 const SCRIPT: &str = "Probe.run\nputs \"probe passed\"\n";
 
 #[test]
-#[ignore = "fork spec: validations"]
 fn custom_validation_context_runs_where_asked() {
     let run = app().run_ruby(SCRIPT);
     run.assert_passes();

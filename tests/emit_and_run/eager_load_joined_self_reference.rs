@@ -54,7 +54,6 @@ end
 const SCRIPT: &str = "Probe.run\nputs \"probe passed\"\n";
 
 #[test]
-#[ignore = "fork spec: relation queries"]
 fn an_eager_load_over_a_joined_self_reference_reads_its_alias() {
     let run = app().run_ruby(SCRIPT);
     run.assert_passes();

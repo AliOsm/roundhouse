@@ -59,7 +59,6 @@ end
 const SCRIPT: &str = "Probe.run\nputs \"probe passed\"\n";
 
 #[test]
-#[ignore = "fork spec: record queries"]
 fn a_hop_off_the_query_table_and_one_off_a_self_join_stay_apart() {
     let run = app().run_ruby(SCRIPT);
     run.assert_passes();
