@@ -272,11 +272,11 @@ pub fn render_schema_statements_for(schema: &Schema, dialect: Dialect) -> Result
     // After every table: a view's query reads them, and an earlier view.
     for (_name, table) in &schema.tables {
         let Some(view) = &table.view else { continue };
-        out.push(create_view_sql(table, view, dialect).map_or_else(|| create_table_sql(table, dialect, true, &|_| false), Ok)?);
+        out.push(create_view_sql(table, view, dialect, &schema.tables).map_or_else(|| create_table_sql(table, dialect, true, &|_| false), Ok)?);
     }
     for (_name, table) in &schema.tables {
         // SQLite indexes no view.
-        if dialect == Dialect::Sqlite && table.view.as_ref().is_some_and(|view| crate::ingest::view_columns::sqlite_definition(&view.sql).is_some()) {
+        if dialect == Dialect::Sqlite && table.view.as_ref().is_some_and(|view| crate::ingest::view_columns::sqlite_definition(&view.sql, &schema.tables).is_some()) {
             continue;
         }
         for idx in &table.indexes {
@@ -288,7 +288,7 @@ pub fn render_schema_statements_for(schema: &Schema, dialect: Dialect) -> Result
 
 /// A view's CREATE statement, or None where `dialect` does not read its query as the database that wrote it does. That is
 /// reported, and a table of its columns stands in, so the rest of the schema loads.
-fn create_view_sql(table: &Table, view: &crate::schema::ViewDefinition, dialect: Dialect) -> Option<String> {
+fn create_view_sql(table: &Table, view: &crate::schema::ViewDefinition, dialect: Dialect, tables: &indexmap::IndexMap<crate::ident::Symbol, Table>) -> Option<String> {
     let name = dialect.ident(table.name.as_str());
     match dialect {
         Dialect::Postgres if view.materialized => Some(format!("CREATE MATERIALIZED VIEW IF NOT EXISTS {name} AS {}", view.sql)),
@@ -302,7 +302,7 @@ fn create_view_sql(table: &Table, view: &crate::schema::ViewDefinition, dialect:
             Some(format!("DO {tag} {body} {tag}"))
         }
         Dialect::Sqlite => {
-            let sql = crate::ingest::view_columns::sqlite_definition(&view.sql).map(|sql| format!("CREATE VIEW IF NOT EXISTS {name} AS {sql}"));
+            let sql = crate::ingest::view_columns::sqlite_definition(&view.sql, tables).map(|sql| format!("CREATE VIEW IF NOT EXISTS {name} AS {sql}"));
             if sql.is_none() {
                 crate::emit::diagnostics::report_unsupported(
                     crate::span::Span::synthetic(),
@@ -2426,7 +2426,7 @@ end
     fn a_postgres_view_holds_any_query_text() {
         let view = |sql: &str| crate::schema::ViewDefinition { sql: sql.to_string(), materialized: false };
         let table = |sql: &str| Table { name: Symbol::from("it's"), columns: Vec::new(), indexes: Vec::new(), foreign_keys: Vec::new(), check_constraints: Vec::new(), virtual_module: None, view: Some(view(sql)), known_keyless: true, primary_key_columns: Vec::new() };
-        let made = |sql: &str| create_view_sql(&table(sql), &view(sql), Dialect::Postgres).unwrap();
+        let made = |sql: &str| create_view_sql(&table(sql), &view(sql), Dialect::Postgres, &Default::default()).unwrap();
         assert_eq!(
             made("SELECT 'a\\b' AS x, $rh0$web$rh0$ AS y"),
             r#"DO $rh1$ BEGIN IF to_regclass('"it''s"') IS NULL THEN EXECUTE E'CREATE VIEW "it''s" AS SELECT ''a\\b'' AS x, $rh0$web$rh0$ AS y'; END IF; END $rh1$"#
