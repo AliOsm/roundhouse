@@ -19523,6 +19523,8 @@ fn collect_filter_parameter_bindings(
                     let name = super::util::constant_id_str(&cw.name());
                     record(offset, format!("const:{name}"), val, bindings, events);
                 }
+            } else if stmt.as_multi_write_node().is_some() {
+                invalidate_all(offset, bindings, events);
             } else if let Some(cwo) = stmt.as_constant_operator_write_node() {
                 let name = super::util::constant_id_str(&cwo.name());
                 let key = format!("const:{name}");
@@ -23634,6 +23636,8 @@ mod filter_parameters_tests {
         assert_eq!(read_after("keys = [:name]\nif ENV[\"MORE\"]\n  keys = [:password]\nend", "keys"), computed);
         assert_eq!(read_after("keys = [:name]\nbegin\n  keys = [:password]\nend", "keys"), computed);
         assert_eq!(read_after("KEYS = [:name]\ncase ENV[\"MORE\"]\nwhen \"1\" then KEYS = [:password]\nend", "KEYS"), computed);
+        assert_eq!(read_after("keys = [:name]\nkeys, other = [:password], 0", "keys"), computed);
+        assert_eq!(read_after("KEYS = [:name]\nother, (KEYS, rest) = 0, [[:password], 1]", "KEYS"), computed);
     }
 
     #[test]
