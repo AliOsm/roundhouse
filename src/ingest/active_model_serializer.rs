@@ -51,7 +51,7 @@ use crate::expr::{Expr, ExprNode, Literal};
 use crate::ident::{ClassId, Symbol};
 use crate::span::{FileId, SourceFile, Span};
 
-use crate::lower::as_json_poro::{AMS_JSON, ROOTED_HASH, ROOTED_JSON};
+use crate::lower::as_json_poro::{AMS_JSON, RESOURCE_ROOT, ROOTED_HASH, ROOTED_JSON};
 
 use super::active_model_serializer_config::{Adapter, Config, Configured};
 use super::util::{constant_id_str, flatten_statements, symbol_value};
@@ -557,7 +557,7 @@ fn collect_fields(class: &ruby_prism::ClassNode<'_>, source: &SourceFile) -> Ing
                 return Err(refuse(source, offset, "a class method on a serializer is outside the subset"));
             }
             let name = constant_id_str(&def.name());
-            if GENERATED.contains(&name) || name.starts_with("ams_") {
+            if GENERATED.contains(&name) || name.starts_with("ams_") || name.starts_with("amsresource_") {
                 return Err(refuse(source, offset, &format!("`def {name}` would be replaced by the generated method")));
             }
             // An override of the gem's own API (`def attributes(*) =
@@ -724,8 +724,8 @@ fn synthesize(class: &mut LibraryClass, decl: &Decl) -> IngestResult<()> {
         let model = "object.class.model_name.to_s.underscore";
         if decl.resource.root {
             // The gem reads the model name only when `root:` gives none.
-            src.push_str(&format!("\n  def ams_root\n    given = @instance_options[:root]\n    given ? given.to_s : {model}\n  end\n"));
-            src.push_str(&format!("\n  def {ROOTED_HASH}\n    {{ ams_root.to_sym => serializable_hash }}\n  end\n"));
+            src.push_str(&format!("\n  def {RESOURCE_ROOT}\n    given = @instance_options[:root]\n    given ? given.to_s : {model}\n  end\n"));
+            src.push_str(&format!("\n  def {ROOTED_HASH}\n    {{ {RESOURCE_ROOT}.to_sym => serializable_hash }}\n  end\n"));
         } else {
             src.push_str(&format!("\n  def {ROOTED_HASH}\n    {{ {model}.to_sym => serializable_hash }}\n  end\n"));
         }
@@ -742,8 +742,12 @@ fn synthesize(class: &mut LibraryClass, decl: &Decl) -> IngestResult<()> {
         // The reader runs only when the condition holds, as the gem
         // evaluates the attribute only then.
         let local = crate::lower::as_json_poro::ams_writer_local(&f.name);
-        src.push_str(&format!("    {local} = ams_{}{}\n", f.name, guard(f)));
-        src.push_str(&format!("    parts << {open} + JsonBuilder.encode_value({local}){}\n", guard(f)));
+        let write = format!("{local} = ams_{}\n    parts << {open} + JsonBuilder.encode_value({local})\n", f.name);
+        // Not a condition on each of the two: it runs once in the gem, and its second answer may differ.
+        match &f.condition {
+            None => src.push_str(&format!("    {write}")),
+            Some((holds, m)) => src.push_str(&format!("    {} {m}\n    {write}    end\n", if *holds { "if" } else { "unless" })),
+        }
     }
     src.push_str("    \"{\" + parts.join(\",\") + \"}\"\n  end\nend\n");
 

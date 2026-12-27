@@ -1,6 +1,7 @@
 //! Not read as a default: active_model_serializers sends each use naming no `adapter:` through `config.adapter`.
 
 use super::util::{constant_id_str, constant_path_of, symbol_value};
+use crate::det::HashMap;
 use crate::ingest::prism_api::PrismLocation;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -46,7 +47,7 @@ impl Config {
                 continue;
             }
             let parsed = super::prism::parse_silent(text.as_bytes());
-            let mut visit = Settings { config: &mut config, path, text, branches: usize::from(path.contains("config/environments/")) };
+            let mut visit = Settings { config: &mut config, path, text, branches: usize::from(path.contains("config/environments/")), locals: HashMap::default() };
             ruby_prism::Visit::visit(&mut visit, &parsed.node());
         }
         config
@@ -92,6 +93,8 @@ struct Settings<'a> {
     path: &'a str,
     text: &'a str,
     branches: usize,
+    /// The locals holding the config object, and whether each surely does: any other local's `adapter=` is not the gem's.
+    locals: HashMap<Vec<u8>, bool>,
 }
 
 impl Settings<'_> {
@@ -135,9 +138,6 @@ fn adapter_value(node: &ruby_prism::Node<'_>) -> Option<Adapter> {
 }
 
 fn is_config(node: &ruby_prism::Node<'_>) -> bool {
-    if node.as_local_variable_read_node().is_some() {
-        return true;
-    }
     let Some(call) = node.as_call_node() else { return false };
     let on_gem = call.receiver().and_then(|r| constant_path_of(&r)).is_some_and(|path| {
         let path: Vec<&str> = path.iter().map(String::as_str).collect();
@@ -146,28 +146,164 @@ fn is_config(node: &ruby_prism::Node<'_>) -> bool {
     on_gem && constant_id_str(&call.name()) == "config"
 }
 
+/// Whether a call runs its block once: Rails' own hooks and `tap`. Any other block may run never, or later.
+fn runs_its_block(node: &ruby_prism::CallNode<'_>) -> bool {
+    matches!(constant_id_str(&node.name()), "tap" | "to_prepare" | "after_initialize" | "before_initialize" | "configure" | "on_load" | "initializer")
+}
+
+impl Settings<'_> {
+    /// Does `node` read the config object? `Some(false)`: it may.
+    fn config_of(&self, node: &ruby_prism::Node<'_>) -> Option<bool> {
+        match node.as_local_variable_read_node() {
+            Some(local) => self.locals.get(local.name().as_slice()).copied(),
+            None => is_config(node).then_some(true),
+        }
+    }
+
+    fn write_local(&mut self, name: &[u8], holds: Option<bool>) {
+        if self.branches == 0 {
+            match holds {
+                Some(sure) => self.locals.insert(name.to_vec(), sure),
+                None => self.locals.remove(name),
+            };
+        } else if holds.is_some() || self.locals.contains_key(name) {
+            let kept = holds == Some(true) && self.locals.get(name) == Some(&true);
+            self.locals.insert(name.to_vec(), kept);
+        }
+    }
+
+    fn set_on(&mut self, receiver: Option<ruby_prism::Node<'_>>, key: &str, value: Option<&ruby_prism::Node<'_>>, offset: usize) {
+        if let Some(sure) = receiver.and_then(|r| self.config_of(&r)) {
+            self.set(key, value.filter(|_| sure), offset);
+        }
+    }
+
+    fn index_key(arguments: Option<ruby_prism::ArgumentsNode<'_>>) -> Option<String> {
+        symbol_value(&arguments?.arguments().iter().next()?)
+    }
+
+    fn block(&mut self, node: &ruby_prism::CallNode<'_>, block: &ruby_prism::BlockNode<'_>) {
+        let outer = self.locals.clone();
+        let holds = (constant_id_str(&node.name()) == "tap").then(|| node.receiver().and_then(|r| self.config_of(&r))).flatten();
+        let params = block.parameters().and_then(|p| p.as_block_parameters_node()).and_then(|p| p.parameters());
+        for (i, param) in params.iter().flat_map(|p| p.requireds().iter()).enumerate() {
+            if let Some(param) = param.as_required_parameter_node() {
+                self.locals.remove(param.name().as_slice());
+                if let Some(sure) = holds.filter(|_| i == 0) {
+                    self.locals.insert(param.name().as_slice().to_vec(), sure);
+                }
+            }
+        }
+        if runs_its_block(node) {
+            ruby_prism::visit_block_node(self, block);
+        } else {
+            self.branch(|v| ruby_prism::visit_block_node(v, block));
+        }
+        self.locals = outer;
+    }
+}
+
 impl<'pr> ruby_prism::Visit<'pr> for Settings<'_> {
     fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
-        if node.receiver().is_some_and(|r| is_config(&r)) {
+        if let Some(sure) = node.receiver().and_then(|r| self.config_of(&r)) {
             let args: Vec<_> = node.arguments().map(|a| a.arguments().iter().collect()).unwrap_or_default();
             let offset = node.location().start_offset();
             match (constant_id_str(&node.name()), args.as_slice()) {
-                ("adapter=", [value]) => self.set("adapter", Some(value), offset),
-                ("key_transform=", [value]) => self.set("key_transform", Some(value), offset),
+                ("adapter=", [value]) => self.set("adapter", Some(value).filter(|_| sure), offset),
+                ("key_transform=", [value]) => self.set("key_transform", Some(value).filter(|_| sure), offset),
                 ("[]=", [key, value]) => {
                     if let Some(key) = symbol_value(key) {
-                        self.set(&key, Some(value), offset);
+                        self.set(&key, Some(value).filter(|_| sure), offset);
                     }
                 }
                 _ => {}
             }
         }
-        ruby_prism::visit_call_node(self, node);
+        if let Some(receiver) = node.receiver() {
+            self.visit(&receiver);
+        }
+        if let Some(arguments) = node.arguments() {
+            self.visit_arguments_node(&arguments);
+        }
+        match node.block() {
+            Some(given) => match given.as_block_node() {
+                Some(block) => self.block(node, &block),
+                None => self.visit(&given),
+            },
+            None => {}
+        }
     }
     fn visit_call_or_write_node(&mut self, node: &ruby_prism::CallOrWriteNode<'pr>) {
-        if node.receiver().is_some_and(|r| is_config(&r)) {
-            self.set(constant_id_str(&node.read_name()), None, node.location().start_offset());
+        self.set_on(node.receiver(), constant_id_str(&node.read_name()), None, node.location().start_offset());
+        ruby_prism::visit_call_or_write_node(self, node);
+    }
+    fn visit_call_and_write_node(&mut self, node: &ruby_prism::CallAndWriteNode<'pr>) {
+        self.set_on(node.receiver(), constant_id_str(&node.read_name()), None, node.location().start_offset());
+        ruby_prism::visit_call_and_write_node(self, node);
+    }
+    fn visit_call_operator_write_node(&mut self, node: &ruby_prism::CallOperatorWriteNode<'pr>) {
+        self.set_on(node.receiver(), constant_id_str(&node.read_name()), None, node.location().start_offset());
+        ruby_prism::visit_call_operator_write_node(self, node);
+    }
+    fn visit_call_target_node(&mut self, node: &ruby_prism::CallTargetNode<'pr>) {
+        let name = constant_id_str(&node.name()).trim_end_matches('=').to_string();
+        self.set_on(Some(node.receiver()), &name, None, node.location().start_offset());
+        ruby_prism::visit_call_target_node(self, node);
+    }
+    fn visit_index_or_write_node(&mut self, node: &ruby_prism::IndexOrWriteNode<'pr>) {
+        if let Some(key) = Self::index_key(node.arguments()) {
+            self.set_on(node.receiver(), &key, None, node.location().start_offset());
         }
+        ruby_prism::visit_index_or_write_node(self, node);
+    }
+    fn visit_index_and_write_node(&mut self, node: &ruby_prism::IndexAndWriteNode<'pr>) {
+        if let Some(key) = Self::index_key(node.arguments()) {
+            self.set_on(node.receiver(), &key, None, node.location().start_offset());
+        }
+        ruby_prism::visit_index_and_write_node(self, node);
+    }
+    fn visit_index_operator_write_node(&mut self, node: &ruby_prism::IndexOperatorWriteNode<'pr>) {
+        if let Some(key) = Self::index_key(node.arguments()) {
+            self.set_on(node.receiver(), &key, None, node.location().start_offset());
+        }
+        ruby_prism::visit_index_operator_write_node(self, node);
+    }
+    fn visit_index_target_node(&mut self, node: &ruby_prism::IndexTargetNode<'pr>) {
+        if let Some(key) = Self::index_key(node.arguments()) {
+            self.set_on(Some(node.receiver()), &key, None, node.location().start_offset());
+        }
+        ruby_prism::visit_index_target_node(self, node);
+    }
+    fn visit_local_variable_write_node(&mut self, node: &ruby_prism::LocalVariableWriteNode<'pr>) {
+        ruby_prism::visit_local_variable_write_node(self, node);
+        let holds = self.config_of(&node.value());
+        self.write_local(node.name().as_slice(), holds);
+    }
+    fn visit_local_variable_or_write_node(&mut self, node: &ruby_prism::LocalVariableOrWriteNode<'pr>) {
+        ruby_prism::visit_local_variable_or_write_node(self, node);
+        let holds = self.config_of(&node.value());
+        self.branch(|v| v.write_local(node.name().as_slice(), holds));
+    }
+    fn visit_local_variable_target_node(&mut self, node: &ruby_prism::LocalVariableTargetNode<'pr>) {
+        self.write_local(node.name().as_slice(), None);
+    }
+    fn visit_while_node(&mut self, node: &ruby_prism::WhileNode<'pr>) {
+        self.branch(|v| ruby_prism::visit_while_node(v, node));
+    }
+    fn visit_until_node(&mut self, node: &ruby_prism::UntilNode<'pr>) {
+        self.branch(|v| ruby_prism::visit_until_node(v, node));
+    }
+    fn visit_for_node(&mut self, node: &ruby_prism::ForNode<'pr>) {
+        self.branch(|v| ruby_prism::visit_for_node(v, node));
+    }
+    fn visit_lambda_node(&mut self, node: &ruby_prism::LambdaNode<'pr>) {
+        self.branch(|v| ruby_prism::visit_lambda_node(v, node));
+    }
+    fn visit_case_match_node(&mut self, node: &ruby_prism::CaseMatchNode<'pr>) {
+        self.branch(|v| ruby_prism::visit_case_match_node(v, node));
+    }
+    fn visit_rescue_modifier_node(&mut self, node: &ruby_prism::RescueModifierNode<'pr>) {
+        self.branch(|v| ruby_prism::visit_rescue_modifier_node(v, node));
     }
     fn visit_if_node(&mut self, node: &ruby_prism::IfNode<'pr>) {
         self.branch(|v| ruby_prism::visit_if_node(v, node));

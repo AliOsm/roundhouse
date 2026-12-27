@@ -107,6 +107,7 @@ pub fn rooted_resources(app: &App, target: crate::build_target::BuildTarget) -> 
 pub fn encoded_resources(app: &App, target: crate::build_target::BuildTarget) -> Vec<crate::diagnostic::Diagnostic> {
     app.library_classes
         .iter()
+        .filter(|c| matches!(c.origin, Some(crate::dialect::LibraryClassOrigin::ActiveModelSerializer { .. })))
         .filter(|c| !c.methods.iter().any(|m| m.name.as_str() == WRITER_METHOD))
         .filter_map(|c| c.methods.iter().find(|m| m.name.as_str() == AMS_JSON))
         .map(|m| {
@@ -120,9 +121,11 @@ pub fn encoded_resources(app: &App, target: crate::build_target::BuildTarget) ->
         .collect()
 }
 
-pub(crate) const ROOTED_HASH: &str = "ams_rooted_hash";
-pub(crate) const AMS_JSON: &str = "ams_json";
-pub(crate) const ROOTED_JSON: &str = "ams_rooted_json";
+// Not `ams_…`, an attribute's reader: `attribute :json` or `:root` would share the name.
+pub(crate) const RESOURCE_ROOT: &str = "amsresource_root";
+pub(crate) const ROOTED_HASH: &str = "amsresource_rooted_hash";
+pub(crate) const AMS_JSON: &str = "amsresource_json";
+pub(crate) const ROOTED_JSON: &str = "amsresource_rooted_json";
 
 pub fn apply_as_json_synthesis(app: &mut App, registry: &HashMap<ClassId, ClassInfo>) {
     let wanted = json_rendered_classes(app);
