@@ -803,6 +803,12 @@ fn apply_table_verb(
                 let mut opts = parse_column_opts(options.iter());
                 let physical_name = format!("{name}_id");
                 let pg_default = leave_out_column_default(&mut opts, dialect, file, &t, &physical_name);
+                if opts.array && pg_default.is_some() {
+                    return Err(IngestError::Unsupported {
+                        file: file.into(),
+                        message: format!("`{verb} :{t}, :{name}, array: true` with a database default is not modeled: the column would be a scalar"),
+                    });
+                }
                 // A default the fold cannot read would leave the column with none where Rails sets one.
                 if let Some(value) = kwarg_value(options.iter(), "default").filter(|v| v.as_nil_node().is_none()) {
                     if opts.default.is_none()

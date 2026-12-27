@@ -25076,6 +25076,8 @@ mod cruby_parity_edges;
 mod own_cast_kept;
 #[path = "emit_and_run/errors_add_held_symbol.rs"]
 mod errors_add_held_symbol;
+#[path = "emit_and_run/replaced_accessors.rs"]
+mod replaced_accessors;
 #[path = "emit_and_run/expect_index_keys.rs"]
 mod expect_index_keys;
 #[path = "support/send_data_type_app.rs"]

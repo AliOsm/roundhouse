@@ -105,7 +105,13 @@ pub fn lower_thread_mattr(app: &mut crate::App) {
         match crate::ingest::ingest_library_classes(owner_src.as_bytes(), "<thread_mattr>") {
             Ok(classes) => {
                 for c in classes {
-                    lc.methods.extend(c.methods);
+                    // An accessor the class writes out itself stands, as one written after the macro does in Ruby.
+                    let own = |m: &crate::dialect::MethodDef| {
+                        m.receiver == crate::dialect::MethodReceiver::Instance
+                            && lc.methods.iter().any(|x| x.receiver == m.receiver && x.name == m.name)
+                    };
+                    let added: Vec<_> = c.methods.into_iter().filter(|m| !own(m)).collect();
+                    lc.methods.extend(added);
                 }
             }
             Err(err) => super::survey::record(&err),
@@ -192,7 +198,8 @@ fn resolve_parent(
     known_owners: &crate::det::HashSet<String>,
 ) -> Option<String> {
     let trimmed = raw_parent.trim_start_matches("::");
-    if !raw_parent.starts_with("::") {
+    // The name is resolved before this pass, so one that is known as it stands is that class.
+    if !raw_parent.starts_with("::") && !known_owners.contains(trimmed) {
         let mut prefix: Vec<&str> = owner.split("::").collect();
         prefix.pop();
         loop {

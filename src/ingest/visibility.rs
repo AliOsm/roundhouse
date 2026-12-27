@@ -1617,7 +1617,10 @@ impl Visibility {
                 ) {
                     if let Some(positions) = self.known.get(&(class_side, from.clone())) {
                         let vis = self.values[&(*positions.last().unwrap(), from)];
-                        self.define(offset, to, class_side, vis, file)?;
+                        // Not where the name stands already: the alias replaces that method, and `define` would call the two ambiguous.
+                        if !self.known.contains_key(&(class_side, to.clone())) {
+                            self.define(offset, to, class_side, vis, file)?;
+                        }
                     }
                 }
                 continue;

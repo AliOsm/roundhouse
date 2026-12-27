@@ -272,7 +272,9 @@ pub(super) fn collect(
                     .find(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == old_name)
                     .cloned()
                 {
-                    if alias_name_sensitive(&existing.body) {
+                    if alias_name_sensitive(&existing.body)
+                        || existing.params.iter().filter_map(|p| p.default.as_ref()).any(alias_name_sensitive)
+                    {
                         return Err(IngestError::Unsupported {
                             file: file.into(),
                             message: format!(
