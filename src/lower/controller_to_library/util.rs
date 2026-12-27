@@ -212,12 +212,12 @@ pub(crate) fn method_name_for_action(action: &str) -> &str {
     match action {
         "new" => "new_action",
         // The runtime's controller answers these of the response, for the dispatcher and for itself (`lower::framework_named_actions`).
-        "status" => "status_action",
-        "location" => "location_action",
-        "headers" => "headers_action",
-        "body" => "body_action",
-        "notice" => "notice_action",
-        "alert" => "alert_action",
+        "status" => "roundhouse_status_action",
+        "location" => "roundhouse_location_action",
+        "headers" => "roundhouse_headers_action",
+        "body" => "roundhouse_body_action",
+        "notice" => "roundhouse_notice_action",
+        "alert" => "roundhouse_alert_action",
         _ => action,
     }
 }

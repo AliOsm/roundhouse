@@ -56,14 +56,46 @@ end
   def notice_given
     @given = "given"
   end
+
+  def alert
+    "helped"
+  end
+  helper_method :alert
 end
 "##,
     ),
     (
         "app/controllers/sub_things_controller.rb",
         r##"class SubThingsController < ThingsController
+  before_action :mark, if: :location, only: :guarded
+
+  def guarded
+    render plain: [@marked, method(:body).call, send(:body), labelled].join(",")
+  end
+
+  def location
+    true
+  end
+
   def show
     render plain: body + "!"
+  end
+
+  def helped
+  end
+
+  private
+
+  def body
+    "sub " + super
+  end
+
+  def labelled(text = body)
+    text
+  end
+
+  def mark
+    @marked = "marked"
   end
 end
 "##,
@@ -104,6 +136,7 @@ end
 end
 "##,
     ),
+    ("app/views/sub_things/helped.html.erb", "<p><%= alert %></p>\n"),
     ("app/views/things/headers.html.erb", "<p><%= @location %></p>\n"),
     ("app/views/logins/shown.html.erb", "<p><%= @session %></p>\n"),
     (
@@ -129,7 +162,11 @@ class ThingsControllerTest < ActionDispatch::IntegrationTest
     assert_response :success
     assert_equal "from the app", response.body
     get "/sub_things/show"
-    assert_equal "from the app!", response.body
+    assert_equal "sub from the app!", response.body
+    get "/sub_things/guarded"
+    assert_equal "marked,sub from the app,sub from the app,sub from the app", response.body
+    get "/sub_things/helped"
+    assert_includes response.body, "<p>helped</p>"
   end
 
   test "an ivar named as the request's state" do
@@ -163,7 +200,7 @@ pub fn app() -> emit_and_run::Overlay {
     let app = emit_and_run::real_blog().edit(
         "config/routes.rb",
         "  root \"articles#index\"\n",
-        "  root \"articles#index\"\n  get \"/things/status\", to: \"things#status\"\n  get \"/things/notice\", to: \"things#notice\"\n  get \"/things/location\", to: \"things#location\"\n  get \"/things/headers\", to: \"things#headers\"\n  get \"/things/other\", to: \"things#other\"\n  get \"/sub_things/show\", to: \"sub_things#show\"\n  get \"/logins/start\", to: \"logins#start\"\n  get \"/logins/after\", to: \"logins#after\"\n  get \"/logins/shown\", to: \"logins#shown\"\n  get \"/logins/tracked\", to: \"logins#tracked\"\n  get \"/logins/raised\", to: \"logins#raised\"\n  get \"/logins/verb\", to: \"logins#verb\"\n  patch \"/logins/verb\", to: \"logins#verb\"\n",
+        "  root \"articles#index\"\n  get \"/things/status\", to: \"things#status\"\n  get \"/things/notice\", to: \"things#notice\"\n  get \"/things/location\", to: \"things#location\"\n  get \"/things/headers\", to: \"things#headers\"\n  get \"/things/other\", to: \"things#other\"\n  get \"/sub_things/show\", to: \"sub_things#show\"\n  get \"/sub_things/guarded\", to: \"sub_things#guarded\"\n  get \"/sub_things/helped\", to: \"sub_things#helped\"\n  get \"/logins/start\", to: \"logins#start\"\n  get \"/logins/after\", to: \"logins#after\"\n  get \"/logins/shown\", to: \"logins#shown\"\n  get \"/logins/tracked\", to: \"logins#tracked\"\n  get \"/logins/raised\", to: \"logins#raised\"\n  get \"/logins/verb\", to: \"logins#verb\"\n  patch \"/logins/verb\", to: \"logins#verb\"\n",
     );
     FILES.iter().fold(app, |app, (path, content)| app.write(path, content))
 }

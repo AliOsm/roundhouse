@@ -11,7 +11,7 @@
 
 use crate::app::App;
 use crate::dialect::{Controller, ControllerBodyItem};
-use crate::expr::{Expr, ExprNode, LValue};
+use crate::expr::{Expr, ExprNode, LValue, Literal};
 use crate::ident::{ClassId, Symbol};
 
 use super::controller_to_library::util::method_name_for_action;
@@ -23,7 +23,10 @@ fn renamed(name: &str) -> bool {
 /// What runs as the controller: an action, a filter's condition, and the block of a class-body call (`rescue_from`, `before_action`).
 fn item_bodies(item: &ControllerBodyItem) -> Vec<&Expr> {
     match item {
-        ControllerBodyItem::Action { action, .. } => vec![&action.body],
+        ControllerBodyItem::Action { action, .. } => {
+            let defaults = action.opt_params.iter().map(|(_, value)| value).chain(action.kw_params.iter().filter_map(|(_, value)| value.as_ref()));
+            std::iter::once(&action.body).chain(defaults).collect()
+        }
         ControllerBodyItem::Filter { filter, .. } => filter.if_cond_expr.iter().chain(&filter.unless_cond_expr).collect(),
         ControllerBodyItem::Unknown { expr, .. } => vec![expr],
         _ => Vec::new(),
@@ -32,7 +35,10 @@ fn item_bodies(item: &ControllerBodyItem) -> Vec<&Expr> {
 
 fn item_bodies_mut(item: &mut ControllerBodyItem) -> Vec<&mut Expr> {
     match item {
-        ControllerBodyItem::Action { action, .. } => vec![&mut action.body],
+        ControllerBodyItem::Action { action, .. } => {
+            let defaults = action.opt_params.iter_mut().map(|(_, value)| value).chain(action.kw_params.iter_mut().filter_map(|(_, value)| value.as_mut()));
+            std::iter::once(&mut action.body).chain(defaults).collect()
+        }
         ControllerBodyItem::Filter { filter, .. } => filter.if_cond_expr.iter_mut().chain(&mut filter.unless_cond_expr).collect(),
         ControllerBodyItem::Unknown { expr, .. } => vec![expr],
         _ => Vec::new(),
@@ -68,7 +74,7 @@ pub(super) fn rename_ivars(app: &mut App) {
         return;
     }
     let map: crate::det::HashMap<Symbol, Symbol> =
-        named.iter().map(|name| (Symbol::from(*name), Symbol::from(format!("app_{name}")))).collect();
+        named.iter().map(|name| (Symbol::from(*name), Symbol::from(format!("roundhouse_app_{name}")))).collect();
     for body in app.controllers.iter_mut().flat_map(bodies_mut) {
         rename(body, &map);
     }
@@ -125,19 +131,74 @@ fn defined(controllers: &[Controller], controller: &Controller) -> Vec<Symbol> {
 
 pub(super) fn rename_calls(app: &mut App) {
     let names: Vec<Vec<Symbol>> = app.controllers.iter().map(|c| defined(&app.controllers, c)).collect();
-    for (controller, names) in app.controllers.iter_mut().zip(names) {
+    // `super` reaches the runtime's method only from the topmost definition: the others go by the one new name.
+    let above: Vec<Vec<Symbol>> = app
+        .controllers
+        .iter()
+        .map(|c| {
+            let parent = c.parent.as_ref().and_then(|p| app.controllers.iter().find(|c| &c.name == p));
+            parent.map(|p| defined(&app.controllers, p)).unwrap_or_default()
+        })
+        .collect();
+    let helpers: Vec<Symbol> = app.helper_method_index.keys().filter(|name| renamed(name.as_str())).cloned().collect();
+    for ((controller, names), above) in app.controllers.iter_mut().zip(names).zip(above) {
         if names.is_empty() {
             continue;
         }
         for item in &mut controller.body {
             let own = match item {
-                ControllerBodyItem::Action { action, .. } => renamed(action.name.as_str()).then(|| action.name.clone()),
+                ControllerBodyItem::Action { action, .. } => {
+                    (renamed(action.name.as_str()) && !above.contains(&action.name)).then(|| action.name.clone())
+                }
+                ControllerBodyItem::Filter { filter, .. } => {
+                    for guard in [&mut filter.if_cond, &mut filter.unless_cond].into_iter().flatten() {
+                        if names.contains(guard) {
+                            *guard = Symbol::from(method_name_for_action(guard.as_str()));
+                        }
+                    }
+                    None
+                }
                 _ => None,
             };
             for body in item_bodies_mut(item) {
                 rewrite(body, &names, own.as_ref());
             }
+            // Not only its method: a template finds a helper by the action's name.
+            match item {
+                ControllerBodyItem::Action { action, .. } if helpers.contains(&action.name) => {
+                    action.name = Symbol::from(method_name_for_action(action.name.as_str()));
+                }
+                ControllerBodyItem::Unknown { expr, .. } => rename_declared(expr, &helpers),
+                _ => {}
+            }
         }
+    }
+    if helpers.is_empty() {
+        return;
+    }
+    for name in &helpers {
+        if let Some(owner) = app.helper_method_index.remove(name) {
+            app.helper_method_index.insert(Symbol::from(method_name_for_action(name.as_str())), owner);
+        }
+    }
+    for view in &mut app.views {
+        rewrite(&mut view.body, &helpers, None);
+    }
+}
+
+/// `helper_method :alert`.
+fn rename_declared(e: &mut Expr, helpers: &[Symbol]) {
+    let ExprNode::Send { recv: None, method, args, .. } = &mut *e.node else { return };
+    if method.as_str() == "helper_method" {
+        args.iter_mut().for_each(|arg| rename_symbol(arg, helpers));
+    }
+}
+
+fn rename_symbol(e: &mut Expr, names: &[Symbol]) {
+    if let ExprNode::Lit { value: Literal::Sym { value } } = &mut *e.node
+        && names.contains(value)
+    {
+        *value = Symbol::from(method_name_for_action(value.as_str()));
     }
 }
 
@@ -149,6 +210,19 @@ fn rewrite(e: &mut Expr, names: &[Symbol], own: Option<&Symbol>) {
             if recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef)) && names.contains(method) =>
         {
             *method = Symbol::from(method_name_for_action(method.as_str()));
+            None
+        }
+        ExprNode::Send { recv, method, args, .. }
+            if recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef))
+                && matches!(method.as_str(), "send" | "public_send" | "__send__" | "method" | "respond_to?") =>
+        {
+            if let Some(name) = args.first_mut() {
+                rename_symbol(name, names);
+            }
+            None
+        }
+        ExprNode::MethodRef { recv, name } if recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef)) && names.contains(name) => {
+            *name = Symbol::from(method_name_for_action(name.as_str()));
             None
         }
         ExprNode::Super { args, block } if own.is_some() && args.as_ref().is_none_or(|a| a.is_empty()) && block.is_none() => own.cloned(),
