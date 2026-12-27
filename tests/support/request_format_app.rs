@@ -10,7 +10,7 @@ pub fn app() -> emit_and_run::Overlay {
         .edit(
             "config/routes.rb",
             "  root \"articles#index\"\n",
-            "  root \"articles#index\"\n  get \"/feeds/forced(.:format)\", to: \"feeds#forced\"\n  get \"/feeds/list(.:format)\", to: \"feeds#list\"\n  get \"/feeds/asks(.:format)\", to: \"feeds#asks\"\n  get \"/feeds/missing(.:format)\", to: \"feeds#missing\"\n  get \"/feeds/typed(.:format)\", to: \"feeds#typed\"\n  get \"/feeds/headed(.:format)\", to: \"feeds#headed\"\n",
+            "  root \"articles#index\"\n  get \"/feeds/forced(.:format)\", to: \"feeds#forced\"\n  get \"/feeds/list(.:format)\", to: \"feeds#list\"\n  get \"/feeds/asks(.:format)\", to: \"feeds#asks\"\n  get \"/feeds/missing(.:format)\", to: \"feeds#missing\"\n  get \"/feeds/typed(.:format)\", to: \"feeds#typed\"\n  get \"/feeds/headed(.:format)\", to: \"feeds#headed\"\n  get \"/feeds/aliased\", to: \"feeds#aliased\"\n",
         )
         .write(
             "app/controllers/feeds_controller.rb",
@@ -52,8 +52,16 @@ pub fn app() -> emit_and_run::Overlay {
 
   def headed
     respond_to do |format|
-      format.html { head :ok }
+      format.html { head :ok, { "X-Kind" => "html" } }
       format.json { head :no_content }
+    end
+  end
+
+  def aliased
+    set = (request.format = :jpg)
+    respond_to do |format|
+      format.html { head :ok }
+      format.jpeg { render plain: set.inspect }
     end
   end
 
@@ -113,6 +121,9 @@ class FeedsControllerTest < ActionDispatch::IntegrationTest
     get "/feeds/headed", headers: { "Accept" => "text/javascript, text/html, */*", "X-Requested-With" => "XMLHttpRequest" }
     assert_response :success
     assert_equal "text/html", response.media_type
+    assert_equal "html", response.headers["X-Kind"]
+    get "/feeds/aliased"
+    assert_equal ":jpg", response.body
     get "/feeds/typed.jpg"
     assert_response :success
     assert_equal "image/jpeg", response.media_type

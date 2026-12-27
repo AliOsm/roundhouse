@@ -2244,14 +2244,15 @@ fn add_content_type_kwarg(args: &[Expr], mime: &str, span: Span) -> Vec<Expr> {
     );
     let mut out = args.to_vec();
     if let Some(last) = out.last_mut() {
-        if let ExprNode::Hash { entries, kwargs: true } = &*last.node {
+        // A braced Hash too: `head(status, options = nil)` takes no third argument.
+        if let ExprNode::Hash { entries, kwargs } = &*last.node {
             let mut new_entries = entries.clone();
             new_entries.push(pair);
             *last = Expr::new(
                 last.span,
                 ExprNode::Hash {
                     entries: new_entries,
-                    kwargs: true,
+                    kwargs: *kwargs,
                 },
             );
             return out;

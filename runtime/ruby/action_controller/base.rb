@@ -798,7 +798,7 @@ module ActionController
       @request_format = value
       @pinned_format = value.to_s
       @vary_on_accept = false
-      nil
+      value
     end
 
     # The site of the arm a `respond_to` runs when its arms registered from

@@ -3231,18 +3231,24 @@ module RequestDispatch
     # negotiate over the header's formats, the path's extension first.
     accept = ""
     requested_with = ""
+    sent_type = ""
+    headers.each do |k, v|
+      name = env_key(k.to_s)
+      accept = v.to_s if name == "HTTP_ACCEPT"
+      requested_with = v.to_s if name == "HTTP_X_REQUESTED_WITH"
+      sent_type = v.to_s if name == "CONTENT_TYPE"
+    end
+    # After the headers, as the request's own env takes them.
     raw_env.each do |k, v|
       accept = v.to_s if k.to_s == "HTTP_ACCEPT"
       requested_with = v.to_s if k.to_s == "HTTP_X_REQUESTED_WITH"
+      sent_type = v.to_s if k.to_s == "CONTENT_TYPE"
     end
-    headers.each do |k, v|
-      accept = v.to_s if env_key(k.to_s) == "HTTP_ACCEPT"
-      requested_with = v.to_s if env_key(k.to_s) == "HTTP_X_REQUESTED_WITH"
-    end
+    sent_type = "application/json" if as == :json
     controller.request_format = :turbo_stream if path_format.empty? && controller.request_format == :html && accept.include?("text/vnd.turbo-stream.html")
     controller.accepts_any_format = !accept.include?(",") && accept.split(";", 2)[0].to_s.strip == "*/*"
     controller.accept_header = accept
-    controller.accepted_format_names = ActionDispatch::MimeNegotiation.requested_formats(accept, requested_with, "")
+    controller.accepted_format_names = ActionDispatch::MimeNegotiation.requested_formats(accept, requested_with, sent_type)
     controller.explicit_format = ActionDispatch::MimeNegotiation.registered_name(path_format)
     controller.explicit_format_registered = path_format.empty? || !Mime[path_format].nil?
     # The request object, built the way the dispatcher builds it (see
