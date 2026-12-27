@@ -106,6 +106,8 @@ fn a_constant_written_together_with_one_that_looks_at_it_stays_an_error() {
         "  def self.pick = defined?(A) ? 1 : 2\n  A, B = 1, pick\n",
         "  A, B = 1, self.constants.size\n",
         "  A, B = 1, inherited_pick\n",
+        "  base = [1, 2]\n  A, B = base.shift, base.shift\n",
+        "  read = -> { defined?(A) ? 1 : 2 }\n  A, B = 0, read.call\n",
         "  first, last = %w[a z]\n  A, B = \"#{first}!\", \"#{last}!\"\n",
         "  if ENV[\"WIDE\"]\n    low = 5\n  else\n    low = 3\n  end\n  A, B = [1].map { |n| n + low }, 9\n",
         "  def self.known = defined?(A) ? 1 : 2\n  A, B = 1, Probe.known\n",

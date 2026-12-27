@@ -342,6 +342,12 @@ pub struct ViewLowerCtx<'a> {
 }
 
 impl<'a> ViewLowerCtx<'a> {
+    /// For the Ruby family, whose controllers assign the partial's name in the Hash's place.
+    pub(crate) fn collapse_render_options(mut self) -> Self {
+        self.render_options_ivars = render_options_ivars(&self.app.controllers);
+        self
+    }
+
     pub fn new(app: &'a App) -> Self {
         // The GENERATED helpers, surveyed once for both the name set and
         // the arity map — read off the lowered functions rather than
@@ -379,7 +385,7 @@ impl<'a> ViewLowerCtx<'a> {
             closures: std::rc::Rc::new(view_ivar_closures(&app.views, &app.controllers)),
             view_formats: std::rc::Rc::new(view_formats(&app.views)),
             dyn_pools: std::rc::Rc::new(dynamic_partial_pools(&app.controllers)),
-            render_options_ivars: render_options_ivars(&app.controllers),
+            render_options_ivars: Default::default(),
             partial_stems: std::rc::Rc::new(PartialStems::of(&app.views)),
             multipart_partials: std::rc::Rc::new(multipart_partials(&app.views)),
             partial_extras: std::rc::Rc::new(partial_extras_map(app)),

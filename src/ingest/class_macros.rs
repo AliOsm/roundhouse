@@ -984,6 +984,8 @@ fn note_spent_model_macros(app: &mut App, expanded: HashSet<Symbol>) {
             {
                 out.push(name.clone())
             }
+            // Not reached by the walk: `defined?(SiteConfig.setting)` asks whether the macro is there.
+            ExprNode::Defined { operand } => names(operand, of, out),
             ExprNode::Lit { value: Literal::Str { value } } => out.extend(of.iter().filter(|name| name.as_str() == value.as_str()).cloned()),
             _ => {}
         });

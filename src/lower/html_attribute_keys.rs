@@ -21,6 +21,9 @@ pub(crate) fn apply(app: &mut App) {
 
 fn rewrite(e: &mut Expr, own: &std::collections::BTreeSet<Symbol>) {
     e.node.for_each_child_mut(&mut |c| rewrite(c, own));
+    if e.decisions & crate::expr::APP_HELPER_CALL != 0 {
+        return;
+    }
     let ExprNode::Send { recv: None, method, args, block, .. } = &mut *e.node else { return };
     let Some(ahead) = attributes_after(method.as_str()) else { return };
     let ahead = if block.is_some() { ahead - 1 } else { ahead };

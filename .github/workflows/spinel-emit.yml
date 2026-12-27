@@ -100,6 +100,8 @@ jobs:
           mkdir -p shim out
           printf '#!/bin/sh\nexec "%s" -O0 --cc=clang "$@"\n' "$PWD/spinel-src/bin/spinel" > shim/spinel
           chmod +x shim/spinel
+          # Beside the compiler, where the tests look for it.
+          ln -s "$PWD/spinel-src/bin/spinel_rbs_extract" shim/spinel_rbs_extract
           export SPINEL="$PWD/shim/spinel" PATH="$PWD/shim:$PWD/spinel-src/bin:$PWD/spinel-src:$PATH" CARGO_MANIFEST_DIR="$PWD"
           one() {
             local start code=0
@@ -111,6 +113,9 @@ jobs:
           # A unit that does not build is left to its tests, which then compile alone.
           RH_SPINEL_BUNDLE_COLLECT="$PWD/mine/cases" RH_SPINEL_BUNDLE_OUT="$PWD/bundles" RH_SPINEL_BUNDLE_GROUPS="$PWD/plan/bundle-groups.json" \
             timeout 4200 ./emit_and_run --ignored --exact spinel_bundle_build --nocapture > out/bundle.log 2>&1 || true
+          # Not left to the builder: one stopped by the limit has not written it, and its tests would wait for its builds.
+          mkdir -p bundles
+          touch bundles/finished
           RH_SPINEL_BUNDLE="$PWD/bundles" xargs -P 2 -I{} bash -c 'one {}' < mine/shared.txt
           xargs -P 2 -I{} bash -c 'one {}' < mine/alone.txt
       - uses: actions/upload-artifact@v7

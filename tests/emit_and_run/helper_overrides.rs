@@ -75,16 +75,16 @@ end
 /// `own_theme` is reached only from the overriding controller, through a default argument and through `method(:own_theme)`.
 #[test]
 fn a_default_argument_and_a_method_reference_are_calls() {
-    for through in ["def via(value = own_page)\n    value.to_s\n  end", "def via\n    [\"x\"].map(&method(:own_page_of)).join\n  end"] {
+    for (through, page) in [
+        ("def via(value = own_page)\n    value.to_s\n  end", "own_page"),
+        ("def via\n    [\"x\"].map(&method(:own_page)).join\n  end", "own_page(word)"),
+    ] {
         let app = scoped()
-            .write(
-                "app/helpers/page_helper.rb",
-                &format!("module PageHelper\n  {through}\n\n  def own_page\n    current_page?(\"/own/show\")\n  end\n\n  def own_page_of(word)\n    current_page?(\"/own/show\")\n  end\nend\n"),
-            )
+            .write("app/helpers/page_helper.rb", &format!("module PageHelper\n  {through}\n\n  def {page}\n    current_page?(\"/own/show\")\n  end\nend\n"))
             .write("app/views/own/special.html.erb", "x")
             .write("app/views/own/show.html.erb", "<%= via %>");
         let errors = app.check_errors();
-        assert!(!errors.iter().any(|e| e.contains("page_helper.rb")), "{through}: {errors:?}");
+        assert!(!errors.iter().any(|e| e.contains("current_page?")), "{through}: {errors:?}");
     }
 }
 
@@ -168,9 +168,10 @@ fn an_extended_modules_method_answers_only_the_class_side() {
     let extended = linked(
         "module LookHelper\n  extend StyleOverride\n\n  def self.build\n    stylesheet_link_tag(\"theme\")\n  end\n\n  def look\n    LookHelper.build\n  end\nend\n",
         // Through a module the extended one includes: `extend` gives its ancestors too.
-        "module StyleOverride\n  include StyleBase\nend\n",
+        "module StyleOverride\n  include StyleBase, StyleLost\nend\n",
     )
-    .write("app/helpers/concerns/style_base.rb", &format!("module StyleBase\n{OWN_LINK}end\n"));
+    .write("app/helpers/concerns/style_base.rb", &format!("module StyleBase\n{OWN_LINK}end\n"))
+    .write("app/helpers/concerns/style_lost.rb", "module StyleLost\n  def lost\n    1\n  end\nend\n");
     extended
         .edit("app/views/articles/index.html.erb", "<%= theme %>", "<%= look %>")
         .write(

@@ -45,7 +45,7 @@ pub(super) fn loads_active_support<V: Vfs + ?Sized>(vfs: &V, roots: &[PathBuf], 
             continue;
         };
         let lib = installed.join("lib");
-        let named = lock.gemfile_requires.get(&gem).filter(|features| !features.is_empty()).cloned();
+        let named = lock.gemfile_requires.get(&gem);
         let mut files: Vec<PathBuf> = match named {
             Some(features) => features.iter().map(|f| ruby_file(&lib, f)).collect(),
             None => [gem.clone(), gem.replace('-', "/")].iter().map(|f| ruby_file(&lib, f)).filter(|f| vfs.exists(f)).take(1).collect(),

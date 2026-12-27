@@ -192,7 +192,7 @@ impl<'a> BodyTyper<'a> {
         if matches!(args.first().map(|a| &*a.node), Some(ExprNode::Array { elements, .. }) if elements.is_empty()) {
             return false;
         }
-        self.classes().get(model).is_some_and(|cls| matches!(cls.class_methods.get(&Symbol::from("primary_key")), Some(Ty::Array { .. })))
+        self.classes().get(model).is_some_and(|cls| matches!(cls.class_methods.get(&Symbol::from("primary_key")).map(unwrap_fn_ret), Some(Ty::Array { .. })))
             && !matches!(args.first().and_then(|a| a.ty.as_ref()), Some(Ty::Array { elem }) if is_key(elem))
     }
 

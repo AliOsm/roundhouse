@@ -4784,6 +4784,7 @@ fn walk_decl_body_hosted<'pr>(
             continue;
         }
         if reads_local(&statement, &const_locals)
+            && replays_apart(&statement, &local_history, &const_locals)
             && let Some(writes) = class_side.local_multi_write(&statement)
         {
             for (name, value) in writes {
@@ -10694,6 +10695,35 @@ fn inline_load_time_definers<'pr>(statements: Vec<ruby_prism::Node<'pr>>) -> Vec
         }
     }
     out
+}
+
+/// Whether each value of `A, B = x, y` may run after the body's locals are written again for it: none is a closure, whose
+/// body may look at a target, and none is changed on the way (`base.shift, base.shift`).
+fn replays_apart(statement: &ruby_prism::Node<'_>, history: &[Expr], locals: &[String]) -> bool {
+    struct Changed<'a>(&'a [String], bool);
+    impl<'pr> ruby_prism::Visit<'pr> for Changed<'_> {
+        fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
+            let on_local = node.receiver().and_then(|r| r.as_local_variable_read_node()).is_some_and(|l| self.0.iter().any(|n| n == constant_id_str(&l.name())));
+            let name = constant_id_str(&node.name());
+            let changes = matches!(
+                name,
+                "shift" | "pop" | "push" | "append" | "prepend" | "unshift" | "<<" | "insert" | "concat" | "clear" | "replace" | "delete" | "delete_at"
+                    | "delete_if" | "keep_if" | "store" | "[]=" | "update" | "fill" | "next" | "succ!" | "read" | "gets" | "call"
+            ) || name.ends_with('!');
+            self.1 |= on_local && changes;
+            ruby_prism::visit_call_node(self, node);
+        }
+    }
+    let closure = |e: &Expr| match &*e.node {
+        ExprNode::Assign { value, .. } => {
+            matches!(&*value.node, ExprNode::Lambda { .. })
+                || matches!(&*value.node, ExprNode::Send { method, block: Some(_), .. } if matches!(method.as_str(), "lambda" | "proc" | "new"))
+        }
+        _ => false,
+    };
+    let mut changed = Changed(locals, false);
+    ruby_prism::Visit::visit(&mut changed, statement);
+    !changed.1 && !history.iter().any(closure)
 }
 
 /// The locals of a class body that one of its constants reads.

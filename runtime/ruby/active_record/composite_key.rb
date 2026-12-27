@@ -97,7 +97,8 @@ module ActiveRecord
     def excluding_row(record)
       return self if record.new_record?
       held = key_model._key_columns.map { |name| record.attribute_in_database(name) }
-      unloaded_spawn.push_where("NOT #{composite_condition([held])}")
+      # Not a bare NOT: over another row's NULL part it is NULL, and that row would be left out too.
+      unloaded_spawn.push_where("NOT COALESCE(#{composite_condition([held])}, FALSE)")
     end
 
     # Not `exists?(key)`, which reads a list as a statement and its values.

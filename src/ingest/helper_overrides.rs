@@ -195,7 +195,16 @@ pub(super) fn index_methods(app: &mut App, helper: &LibraryClass) {
 /// The app's modules `lc` includes (`false`) and prepends (`true`), in the order written.
 pub(super) fn mixed_in(classes: &[LibraryClass], lc: &LibraryClass) -> Vec<(ClassId, bool)> {
     let resolve = |id: &ClassId| resolve(classes, &lc.name, id);
-    let included = lc.includes.iter().filter_map(|id| Some((resolve(id)?, false)));
+    // `include A, B` puts A ahead of B, where a later `include` goes ahead of the ones above it.
+    let mut written: Vec<&ClassId> = Vec::new();
+    let mut at = 0;
+    while at < lc.includes.len() {
+        let span = lc.include_spans.get(at);
+        let same = 1 + (at + 1..lc.includes.len()).take_while(|&i| span.is_some() && lc.include_spans.get(i) == span).count();
+        written.extend(lc.includes[at..at + same].iter().rev());
+        at += same;
+    }
+    let included = written.into_iter().filter_map(|id| Some((resolve(id)?, false)));
     let prepended = lc.calls().filter(|e| is_mixin(e, "prepend")).flat_map(included_names);
     included.chain(prepended.filter_map(|id| Some((resolve(&id)?, true)))).collect()
 }
@@ -281,7 +290,7 @@ impl<'a> Overrides<'a> {
             })
         };
         // Not every app helper: a mailer's templates have only the modules it names.
-        let outside = if module != Owner::ActionView && mailers_name_helpers(app) { module } else { Owner::ActionView };
+        let outside = if module == Owner::ActionView { module } else { in_mailers(app, module) };
         Some(Overrides {
             app,
             name,
@@ -442,9 +451,28 @@ fn gives_helper(app: &App, item: &ControllerBodyItem, name: &Symbol, helpers: &H
     block.as_ref().is_some_and(|b| holds(b, name))
 }
 
-fn mailers_name_helpers(app: &App) -> bool {
-    let mailers = crate::lower::mailer_class_side::mailer_names(app);
-    app.library_classes.iter().filter(|lc| mailers.contains(lc.name.0.as_str())).any(|lc| lc.calls().any(|e| is_mixin(e, "helper")))
+fn in_mailers(app: &App, module: Owner) -> Owner {
+    let names = crate::lower::mailer_class_side::mailer_names(app);
+    let mailers: Vec<&LibraryClass> = app.library_classes.iter().filter(|lc| names.contains(lc.name.0.as_str())).collect();
+    let parent = |lc: &LibraryClass| mailers.iter().find(|m| lc.parent.as_ref() == Some(&m.name)).copied();
+    // Not a base class: its mailers' templates are the ones rendered.
+    let mut have = mailers.iter().filter(|lc| !mailers.iter().any(|m| m.parent.as_ref() == Some(&lc.name))).map(|lc| {
+        let mut at = Some(*lc);
+        for _ in 0..32 {
+            let Some(lc) = at else { return false };
+            if lc.calls().any(|e| is_mixin(e, "helper")) {
+                return true;
+            }
+            at = parent(lc);
+        }
+        false
+    });
+    match have.next() {
+        None => Owner::ActionView,
+        Some(first) if have.any(|h| h != first) => Owner::Unread(SOME_REQUESTS),
+        Some(true) => module,
+        Some(false) => Owner::ActionView,
+    }
 }
 
 /// For each helper method, the controllers whose views may run it; `None` where that isn't known.
