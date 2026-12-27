@@ -14304,6 +14304,12 @@ fn spinel_files(app: &App, fixture: &Path, param_binds: bool, cruby: bool) -> Re
         files.push(("sig/runtime/action_controller_head.rbs".to_string(), rbs));
     }
 
+    {
+        let rbs = crate::runtime_files::read_to_string("runtime/spinel/action_dispatch_request_reads.rbs")
+            .map_err(|e| format!("read runtime/spinel/action_dispatch_request_reads.rbs: {e}"))?;
+        files.push(("sig/runtime/action_dispatch_request_reads.rbs".to_string(), rbs));
+    }
+
     // Any flash key (Rails' FlashHash): a Ruby-family and Spinel reopen of the shared Flash.
     {
         let rbs = crate::runtime_files::read_to_string("runtime/spinel/flash_any_key.rbs")
