@@ -1657,7 +1657,9 @@ fn every_runtime_method_body_concretely_typed() {
     // condition's Set are of any class.
     // MEASURED 1506 with `_note_touch_saved` (+4, connection.rb): `updated_at` before and after the touch, read out of `attributes` or
     // of the pending pair.
-    const CEILING: usize = 1506;
+    // MEASURED 1508 with the signed jar's check that a write changes nothing (cookies.rb), +2: `expires:` in a write's options Hash holds
+    // a Time or a Duration.
+    const CEILING: usize = 1508;
     assert!(
         total_gradual <= CEILING,
         "{total_gradual} Ty::Untyped sites exceeds ceiling of {CEILING}"

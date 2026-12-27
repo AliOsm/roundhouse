@@ -14278,6 +14278,9 @@ fn spinel_files(app: &App, fixture: &Path, param_binds: bool, cruby: bool) -> Re
         let rbs = crate::runtime_files::read_to_string("runtime/spinel/redirect_back.rbs")
             .map_err(|e| format!("read runtime/spinel/redirect_back.rbs: {e}"))?;
         files.push(("sig/runtime/redirect_back.rbs".to_string(), rbs));
+        let rbs = crate::runtime_files::read_to_string("runtime/spinel/cookie_attributes.rbs")
+            .map_err(|e| format!("read runtime/spinel/cookie_attributes.rbs: {e}"))?;
+        files.push(("sig/runtime/cookie_attributes.rbs".to_string(), rbs));
     }
 
     // `Rails::HTML5::SafeListSanitizer` sidecar — runtime/
