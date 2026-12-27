@@ -381,23 +381,21 @@ pub(super) fn expand_model_callbacks(app: &mut crate::App) {
             let Some(events) = lc.parent.as_ref().and_then(|p| declared.get(p)).cloned() else { return true };
             let mut events = events;
             let mut consumed: Vec<usize> = Vec::new();
-            for (at, call) in lc.unknown_calls.iter().enumerate() {
+            for (at, call) in lc.calls().enumerate() {
                 if read(call, &mut events) {
                     consumed.push(at);
                 }
             }
             let name = lc.name.clone();
             if !consumed.is_empty() {
-                let span = lc.unknown_calls.get(consumed[0]).map(|c| c.span).unwrap_or_default();
+                let span = lc.calls().nth(consumed[0]).map(|c| c.span).unwrap_or_default();
                 let built = buildable(&events, lc.parent.as_ref().and_then(|p| declared.get(p)), &name, span);
                 let src = source(&built);
                 let (parsed, diags) = super::prism::scope(|| super::model::ingest_model(src.as_bytes(), "<callbacks>", &app.schema, &Default::default()));
                 match parsed {
                     Ok(Some(m)) if diags.is_empty() => {
                         let lc = &mut app.library_classes[i];
-                        for at in consumed.into_iter().rev() {
-                            lc.unknown_calls.remove(at);
-                        }
+                        lc.remove_calls(&consumed);
                         lc.methods.extend(m.methods().cloned().map(|mut m| {
                             m.enclosing_class = Some(name.0.clone());
                             m

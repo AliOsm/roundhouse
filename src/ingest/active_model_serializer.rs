@@ -773,7 +773,7 @@ fn synthesize(class: &mut LibraryClass, decl: &Decl) -> IngestResult<()> {
     }
     class.methods.append(&mut methods);
     class.parent = None;
-    class.unknown_calls.clear();
+    class.retain_calls(|_| false);
     class.origin = Some(LibraryClassOrigin::ActiveModelSerializer {
         declaration_span: span,
         fields: decl.fields.iter().map(|f| Symbol::from(f.name.as_str())).collect(),
