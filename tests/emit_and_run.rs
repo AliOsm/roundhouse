@@ -25422,6 +25422,10 @@ mod gem_binding;
 mod unsafe_redirect_error_app;
 #[path = "emit_and_run/unsafe_redirect_error.rs"]
 mod unsafe_redirect_error;
+#[path = "support/request_format_app.rs"]
+mod request_format_app;
+#[path = "emit_and_run/request_format.rs"]
+mod request_format;
 #[path = "support/flash_types_app.rs"]
 mod flash_types_app;
 #[path = "emit_and_run/flash_types.rs"]

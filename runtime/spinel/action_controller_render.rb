@@ -34,6 +34,17 @@ module ActionController
       nil
     end
 
+    # Not the shared one: this family's request answers `format` itself.
+    def pin_request_format(value)
+      @request_format = value
+      @explicit_format = value.to_s
+      @explicit_format_registered = true
+      @vary_on_accept = false
+      asked = request
+      asked.format = value.to_s unless asked.nil?
+      nil
+    end
+
     # The type of a render whose call names none: `type`, unless the action has set one.
     def rendered_content_type(type)
       @_content_type_explicit && !@_content_type.to_s.empty? ? @_content_type.to_s : type

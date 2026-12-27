@@ -792,6 +792,15 @@ module ActionController
       negotiate_in(order, false)
     end
 
+    # `request.format = :json`: the one format from here on, whatever the URL or the Accept header asked for.
+    def pin_request_format(value)
+      @request_format = value
+      @explicit_format = value.to_s
+      @explicit_format_registered = true
+      @vary_on_accept = false
+      nil
+    end
+
     # The site of the arm a `respond_to` runs when its arms registered from
     # inside other code (a transaction, a rescue, a loop): `sites` in the
     # order they registered, `formats[site]` each one's format. A format's

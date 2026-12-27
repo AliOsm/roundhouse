@@ -3229,12 +3229,19 @@ module RequestDispatch
     # URL pinned a format, and `respond_to` / an implicit render
     # negotiate over the header's formats, the path's extension first.
     accept = ""
-    raw_env.each { |k, v| accept = v.to_s if k.to_s == "HTTP_ACCEPT" }
-    headers.each { |k, v| accept = v.to_s if env_key(k.to_s) == "HTTP_ACCEPT" }
+    requested_with = ""
+    raw_env.each do |k, v|
+      accept = v.to_s if k.to_s == "HTTP_ACCEPT"
+      requested_with = v.to_s if k.to_s == "HTTP_X_REQUESTED_WITH"
+    end
+    headers.each do |k, v|
+      accept = v.to_s if env_key(k.to_s) == "HTTP_ACCEPT"
+      requested_with = v.to_s if env_key(k.to_s) == "HTTP_X_REQUESTED_WITH"
+    end
     controller.request_format = :turbo_stream if path_format.empty? && controller.request_format == :html && accept.include?("text/vnd.turbo-stream.html")
     controller.accepts_any_format = !accept.include?(",") && accept.split(";", 2)[0].to_s.strip == "*/*"
     controller.accept_header = accept
-    controller.accepted_format_names = ActionDispatch::MimeNegotiation.accepted_formats(accept)
+    controller.accepted_format_names = ActionDispatch::MimeNegotiation.requested_formats(accept, requested_with, "")
     controller.explicit_format = path_format
     controller.explicit_format_registered = path_format.empty? || !Mime[path_format].nil?
     # The request object, built the way the dispatcher builds it (see
@@ -3297,11 +3304,7 @@ module RequestDispatch
     if path_format.empty? && req_format.nil? && as.nil? && negotiated_format != "html" &&
        controller.respond_to?(:request_format) && controller.respond_to?(:request_format=) &&
        controller.request_format == :html
-      controller.request_format = :json if negotiated_format == "json"
-      controller.request_format = :turbo_stream if negotiated_format == "turbo_stream"
-      controller.request_format = :rss if negotiated_format == "rss"
-      controller.request_format = :xml if negotiated_format == "xml"
-      controller.request_format = :js if negotiated_format == "js"
+      controller.request_format = ActionDispatch::MimeNegotiation.format_symbol(negotiated_format, :html)
       controller.request_format = :all if negotiated_format == "*/*"
     end
     controller.request.session = controller.session

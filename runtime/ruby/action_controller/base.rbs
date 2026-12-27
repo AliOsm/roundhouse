@@ -140,6 +140,7 @@ module ActionController
     def request_path=: (String) -> String
     def request_format: () -> Symbol
     def request_format=: (Symbol) -> Symbol
+    def pin_request_format: (Symbol value) -> nil
     def query_string: () -> String
     def query_string=: (String) -> String
     def accepts_any_format: () -> bool
