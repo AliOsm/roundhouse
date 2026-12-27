@@ -452,6 +452,16 @@ fn rewrite_run_callbacks(app: &mut crate::App, runners: &HashMap<ClassId, HashSe
             }
         }
     }
+    let named = |m: &crate::dialect::MethodDef| m.name.as_str() == "run_callbacks";
+    let mut own_runner: HashSet<ClassId> = app.library_classes.iter().filter(|c| c.methods.iter().any(named)).map(|c| c.name.clone()).collect();
+    own_runner.extend(app.models.iter().filter(|m| m.methods().any(named)).map(|m| m.name.clone()));
+    let mixing: Vec<ClassId> = app
+        .models
+        .iter()
+        .filter(|m| crate::analyze::model_mixins(m).iter().any(|id| own_runner.contains(id)))
+        .map(|m| m.name.clone())
+        .collect();
+    own_runner.extend(mixing);
     // An app's own `def run_callbacks` may be what another receiver answers.
     let own = app
         .library_classes
@@ -460,6 +470,15 @@ fn rewrite_run_callbacks(app: &mut crate::App, runners: &HashMap<ClassId, HashSe
         .chain(app.models.iter().flat_map(|m| m.methods()))
         .any(|m| m.name.as_str() == "run_callbacks");
     crate::lower::for_each_owned_hook_body(app, &mut |owner, e| {
+        // Its own `run_callbacks`, or an ancestor's, is what `self` answers.
+        let mut cur = owner.cloned();
+        for _ in 0..32 {
+            let Some(c) = cur else { break };
+            if own_runner.contains(&c) {
+                return;
+            }
+            cur = parents.get(&c).cloned();
+        }
         let has_runner = |event: &Symbol| {
             let mut cur = owner.cloned();
             for _ in 0..32 {
