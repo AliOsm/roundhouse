@@ -109,6 +109,7 @@ pub mod dead_default;
 pub mod errors_add;
 pub mod errors_full_messages;
 pub mod errors_safe_nav;
+mod core_calls;
 mod safe_nav_bind;
 mod safe_nav_false;
 pub mod human_attribute_name;
@@ -193,6 +194,7 @@ pub mod unscope_check;
 pub mod route_format_suffix;
 pub mod route_url_options;
 pub mod route_helper_receiver;
+pub mod route_slugs;
 pub mod config_reader;
 pub(crate) mod deep_merge;
 pub mod symbolize_keys;
@@ -844,8 +846,10 @@ const POST_ANALYZE_PASS_ORDER: &[(&str, &[&str])] = &[
     // Not earlier: the passes above match `a&.b` as `a && a.b`.
     ("safe_nav_bind", &["stdlib_regexp_consts"]),
     ("safe_nav_false", &["safe_nav_bind"]),
-    // Last: the passes above read a condition as the app wrote it.
+    // Not earlier: the passes above read a condition as the app wrote it.
     ("condition_assign", &["safe_nav_false"]),
+    // Not earlier: the passes above match `<<`, `pow` and `sum` by their Ruby names.
+    ("core_calls", &["condition_assign"]),
 ];
 
 /// True iff `POST_ANALYZE_PASS_ORDER` is a valid topological order —
@@ -1327,6 +1331,8 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     ran!("safe_nav_false");
     condition_assign::apply(app, target);
     ran!("condition_assign");
+    core_calls::apply(app, target);
+    ran!("core_calls");
     #[cfg(debug_assertions)]
     debug_assert_eq!(
         executed,

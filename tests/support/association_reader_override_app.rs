@@ -74,8 +74,10 @@ const PROBE: &str = r##"class Probe
     held.author = nil
     out << [held.author.name, held.valid?, held.author_id].inspect
     out << [held.saved_change_to_id?, Post.find(held.id).saved_change_to_id?].inspect
+    out << [held.saved_change_to_id?(from: nil), held.id_previously_changed?(from: nil), held.saved_change_to_id?(from: 5), held.id_previously_was].inspect
     held.save!
     out << held.saved_change_to_id?.inspect
+    out << [held.saved_change_to_id?(from: nil), held.id_previously_was == held.id].inspect
     out
   end
 end
@@ -93,7 +95,9 @@ pub const ANSWERS: &str = r##"[true, 0, true, true]
 1
 ["anon", true, nil]
 [true, false]
+[true, true, false, nil]
 false
+[false, true]
 "##;
 
 pub fn app() -> emit_and_run::Overlay {

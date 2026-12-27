@@ -213,7 +213,7 @@ pub fn lower_controllers_with_arel_and_views(
     schema: Option<&crate::schema::Schema>,
     views: &[crate::dialect::View],
 ) -> Vec<LibraryClass> {
-    lower_controllers_with_arel_views_and_assocs(controllers, extras, schema, views, &[])
+    lower_controllers_with_arel_views_and_assocs(controllers, extras, schema, views, &[], None)
 }
 
 /// As `lower_controllers_with_arel_and_views`, plus the app's
@@ -227,11 +227,13 @@ pub fn lower_controllers_with_arel_views_and_assocs(
     schema: Option<&crate::schema::Schema>,
     views: &[crate::dialect::View],
     assocs: &[crate::lower::model_associations::AssociationEdge],
+    route_slugs: Option<&crate::lower::route_slugs::RouteSlugs>,
 ) -> Vec<LibraryClass> {
+    let route_id_segments = route_slugs.map(|slugs| &slugs.segments);
     lower_controllers_with_arel_views_assocs_and_routes(
         controllers,
         extras,
-        LowerControllerOptions { schema, views, assocs, ..Default::default() },
+        LowerControllerOptions { schema, views, assocs, route_id_segments, route_slugs, ..Default::default() },
     )
 }
 
@@ -291,6 +293,8 @@ pub struct LowerControllerOptions<'a> {
     /// means the record→`.id` projection stays purely shape-directed,
     /// which is what it was before the table existed.
     pub route_id_segments: Option<&'a crate::det::HashMap<String, Vec<bool>>>,
+    /// A strict target's `to_param` segments; the Ruby family's emit fills its own.
+    pub route_slugs: Option<&'a crate::lower::route_slugs::RouteSlugs>,
     /// The analyzer's converged call-site param table
     /// (`App::inferred_method_params`) — types private-helper params
     /// in the built signatures. `None` (the default) pins them
@@ -360,6 +364,7 @@ pub(crate) fn lower_controllers_with_arel_views_assocs_routes_and_relation_slots
         routed_by_controller,
         format_breadth,
         route_id_segments,
+        route_slugs,
         inferred_params,
         models,
         wrap_parameters_by_default,
@@ -679,6 +684,9 @@ pub(crate) fn lower_controllers_with_arel_views_assocs_routes_and_relation_slots
                 }
             }
             if rewritten {
+                crate::lower::typing::type_method_body(method, &classes, &method_ivars);
+            }
+            if route_slugs.is_some_and(|slugs| slugs.project(&mut method.body)) {
                 crate::lower::typing::type_method_body(method, &classes, &method_ivars);
             }
             // `helper[:field].humanize` was an untyped read when the

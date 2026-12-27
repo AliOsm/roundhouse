@@ -1103,7 +1103,7 @@ spinel: real-blog/app/models/article.rb:3: a typed Hash is passed to `create!`
 class WorkCount(unittest.TestCase):
     """ci-spinel-roll-work.sh with a git, make and setarch that only lay out files, and a counting compiler that prints a count."""
 
-    def run_count(self, candidate_status):
+    def run_count(self, candidate_status, reader=True):
         with tempfile.TemporaryDirectory() as directory:
             tmp = Path(directory).resolve()
             bins = tmp / "bin"
@@ -1121,12 +1121,15 @@ class WorkCount(unittest.TestCase):
                 bins / "make",
                 "#!/bin/sh\n"
                 'dir=$2; for last; do :; done\n'
-                '[ "$last" = build/spinel-work ] || exit 0\n'
+                'case " $* " in *" build/spinel-work "*) ;; *) exit 0 ;; esac\n'
                 'mkdir -p "$dir/build"\n'
+                # The signatures' reader is built where the script asks for it by name, and only then.
+                'case " $* " in *" build/spinel_rbs_extract "*) [ "%s" = True ] && : > "$dir/build/spinel_rbs_extract" ;; esac\n'
                 'case "$dir" in *candidate) units=110; status=%d ;; *) units=100; status=0 ;; esac\n'
                 # With the signatures it counts what it is given; without them, nine times that.
-                'printf \'#!/bin/sh\\n[ "$1 $2" = "--rbs ." ] && n=%%s || n=%%s\\necho "spinel-work-step: an_x 3"\\necho "spinel-work: $n"\\nexit %%s\\n\' "$units" "$((units * 9))" "$status" > "$dir/build/spinel-work"\n'
-                'chmod +x "$dir/build/spinel-work"\n' % candidate_status,
+                # Without the reader beside it, Spinel warns and counts the bare compile, as the real one does.
+                'printf \'#!/bin/sh\\nn=%%s\\nif [ "$1 $2" = "--rbs ." ]; then if [ -e "$(dirname "$0")/spinel_rbs_extract" ]; then n=%%s; else echo "spinel: warning: --rbs . requested but spinel_rbs_extract was not found beside the compiler; .rbs type seeds are unavailable"; fi; fi\\necho "spinel-work-step: an_x 3"\\necho "spinel-work: $n"\\nexit %%s\\n\' "$((units * 9))" "$units" "$status" > "$dir/build/spinel-work"\n'
+                'chmod +x "$dir/build/spinel-work"\n' % (reader, candidate_status),
             )
             executable(bins / "setarch", '#!/bin/sh\nshift 2\nexec "$@"\n')
             out = tmp / "out"
@@ -1163,6 +1166,14 @@ class WorkCount(unittest.TestCase):
             )
             (directory / "work.json").write_text(json.dumps({"candidate": {"units": 110, "steps": {}}, "baseline": {"units": 100, "steps": {}}, "bare": {"candidate": {"units": None, "steps": {}}, "baseline": {"units": 900, "steps": {}}}}))
             self.assertNotIn("Without its signatures", roll.work_verdict(directory)[2])
+
+    def test_a_compile_that_went_on_without_the_signatures_is_not_the_shipped_builds_count(self):
+        work = self.run_count(0, reader=False)
+        # Spinel warned and compiled bare: that is not the count the pin is held by, and it is not taken for it.
+        self.assertEqual((work["candidate"]["units"], work["baseline"]["units"]), (None, None))
+        with tempfile.TemporaryDirectory() as directory:
+            (Path(directory) / "work.json").write_text(json.dumps(work))
+            self.assertEqual(roll.work_verdict(directory)[0], "undetermined")
 
     def test_a_count_printed_by_a_compile_that_failed_is_not_taken(self):
         work = self.run_count(1)

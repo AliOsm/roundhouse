@@ -267,6 +267,10 @@ mod sti_belongs_to;
 mod message_translations_app;
 #[path = "emit_and_run/message_translations.rs"]
 mod message_translations;
+#[path = "support/relation_merge_app.rs"]
+mod relation_merge_app;
+#[path = "emit_and_run/relation_merge.rs"]
+mod relation_merge;
 #[path = "support/in_order_of_app.rs"]
 mod in_order_of_app;
 #[path = "emit_and_run/in_order_of.rs"]
@@ -18962,8 +18966,8 @@ fn array_set_operators_are_not_native_infix_on_typed_targets() {
         (
             BuildTarget::Rust,
             "src/models/article.rs",
-            "if __rhs.contains(x) && !__out.contains(x)",
-            "for x in __lhs.iter().chain(__rhs.iter())",
+            "if __b.contains(&__x) && !__v.contains(&__x)",
+            "for __x in __a.into_iter().chain(__b)",
         ),
     ] {
         let (tree, errors) = array_set_operators_app().emit(target);
@@ -24240,6 +24244,10 @@ mod eager_load_string_join_order;
 mod enumerate_columns_select;
 #[path = "emit_and_run/integer_bind_key_object.rs"]
 mod integer_bind_key_object;
+#[path = "support/sql_views_app.rs"]
+mod sql_views_app;
+#[path = "emit_and_run/sql_views.rs"]
+mod sql_views;
 #[path = "support/run_callbacks_app.rs"]
 mod run_callbacks_app;
 #[path = "emit_and_run/run_callbacks.rs"]

@@ -34,6 +34,28 @@ begin
   raise "a prepared COMMIT kept the connection of a BEGIN" if free.call != idle || Db.transaction_open?
   Db.finalize(Db.prepare("BEGIN"))
   raise "a BEGIN that never ran kept its connection" if free.call != idle || Db.transaction_open?
+  # BEGIN may fail to prepare or to run, and nothing is left to finalize then.
+  begin
+    Db.finalize(Db.prepare("BEGIN NONSENSE"))
+    raise "BEGIN NONSENSE prepared"
+  rescue ActiveRecord::StatementInvalid
+    raise "a BEGIN that failed to prepare kept its connection" if free.call != idle
+  end
+  begin
+    Db.finalize(Db.prepare_uncached("BEGIN NONSENSE"))
+    raise "BEGIN NONSENSE prepared uncached"
+  rescue ActiveRecord::StatementInvalid, Java::JavaSql::SQLException
+    raise "an uncached BEGIN that failed to prepare kept its connection" if free.call != idle
+  end
+  stmt = Db.prepare("BEGIN")
+  stmt.pstmt.close
+  begin
+    Db.step?(stmt)
+    raise "a closed BEGIN ran"
+  rescue ActiveRecord::StatementInvalid
+    Db.finalize(stmt)
+    raise "a BEGIN that failed to run kept its connection" if free.call != idle || Db.transaction_open?
+  end
   Db.exec("DROP TABLE prepared_txn_rows")
   puts "jruby: prepared transactions hold and release their connection"
 

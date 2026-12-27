@@ -685,6 +685,7 @@ pub fn emit(app: &App) -> Vec<EmittedFile> {
             Some(&app.schema),
             &app.views,
             &assocs,
+            crate::lower::route_slugs::RouteSlugs::of(app).as_ref(),
         );
         let registry = crate::emit::rust::decide::str_color::build_registry(&lcs, &[]);
         crate::emit::rust::decide::str_color::color_classes(&mut lcs, &registry);
@@ -1406,7 +1407,7 @@ pub fn emit(app: &App) -> Vec<EmittedFile> {
             &app.fixtures,
             &app.models,
             test_extras,
-            &crate::lower::routes::helper_id_segments(app),
+            &crate::lower::route_slugs::strict_id_segments(app),
             &crate::lower::routes::direct_helper_names(app),
         );
 
