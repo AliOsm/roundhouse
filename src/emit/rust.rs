@@ -1405,6 +1405,24 @@ pub fn emit(app: &App) -> Vec<EmittedFile> {
     if !model_test_modules.is_empty() {
         let mut test_extras: Vec<(crate::ident::ClassId, crate::analyze::ClassInfo)> =
             model_registry.clone().into_iter().collect();
+        // Not over an app class of the same name, whose entry has its columns too.
+        for (class_id, methods) in &app.rbs_signatures {
+            if model_registry.contains_key(class_id) {
+                continue;
+            }
+            let mut info = crate::analyze::ClassInfo::default();
+            for (name, ty) in methods {
+                info.instance_methods.insert(name.clone(), ty.clone());
+            }
+            // Not the full name alone: under `include ActionView` the test writes a bare `ViewHelpers`
+            if let Some((outer, bare)) = class_id.0.as_str().rsplit_once("::") {
+                let included = model_test_modules.iter().any(|tm| tm.includes.iter().any(|m| m.0.as_str() == outer));
+                if included && !app.models.iter().any(|m| m.name.0.as_str() == bare) {
+                    test_extras.push((crate::ident::ClassId(crate::ident::Symbol::from(bare)), info.clone()));
+                }
+            }
+            test_extras.push((class_id.clone(), info));
+        }
         test_extras.extend(crate::lower::library_extras::extras_from_lcs(&fixture_lcs));
         test_extras.extend(crate::lower::library_extras::extras_from_funcs(&route_helper_funcs));
 
@@ -1419,6 +1437,10 @@ pub fn emit(app: &App) -> Vec<EmittedFile> {
 
         let mut test_entries: Vec<(String, String)> = Vec::new();
         for lowered in &test_lowered {
+            // Not the app's registry alone: `Article.new` of a class the test file declares needs its constructor's defaults
+            let outer_ctx = crate::emit::rust::expr::current_emit_ctx().expect("inside with_emit_ctx");
+            let inner_ctx = collect_global_class_methods(&lowered.inner_classes, None, None, &[], &[], &[], &[]);
+            crate::emit::rust::expr::with_emit_ctx(outer_ctx.with_classes_of(inner_ctx), || {
             let mut lc = lowered.test_class.clone();
             let class_name = lc.name.0.as_str().to_string();
             let stem_raw = class_name.strip_suffix("Test").unwrap_or(&class_name);
@@ -1529,6 +1551,7 @@ pub fn emit(app: &App) -> Vec<EmittedFile> {
                 content,
             });
             test_entries.push((stem, class_name));
+            });
         }
 
         if !test_entries.is_empty() {

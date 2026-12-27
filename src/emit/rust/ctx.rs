@@ -232,6 +232,21 @@ pub struct EmitCtx {
 }
 
 impl EmitCtx {
+    pub fn with_classes_of(&self, more: EmitCtx) -> EmitCtx {
+        let mut out = more;
+        for (class, methods) in &self.global_class_methods {
+            out.global_class_methods.entry(class.clone()).or_insert_with(|| methods.clone());
+        }
+        for (class, defaults) in &self.global_class_method_defaults {
+            out.global_class_method_defaults.entry(class.clone()).or_insert_with(|| defaults.clone());
+        }
+        for (class, methods) in &self.global_instance_methods {
+            out.global_instance_methods.entry(class.clone()).or_insert_with(|| methods.clone());
+        }
+        out.global_mutating_methods.extend(self.global_mutating_methods.iter().cloned());
+        out
+    }
+
     /// Cross-class lookup: `(ClassName, method) → Vec<Ty>`. Returns
     /// the positional-param Ty list for a callee in a different LC
     /// than the currently-emitting class. Mirrors the historical

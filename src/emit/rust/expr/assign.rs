@@ -400,7 +400,8 @@ fn maybe_to_string_coercion(ivar_name: &str, value: &Expr, rhs: &str) -> String 
     // ty, which the param-table fallback covers only when the
     // body-typer hasn't run.
     let effective_value_ty = match &*value.node {
-        ExprNode::Var { name, .. } => value.ty.clone().or_else(|| param_ty(name.as_str())),
+        // Not the read's own "unknown": an `attr_writer`'s `value` is typed only by the signature
+        ExprNode::Var { name, .. } => value.ty.clone().filter(|t| !t.is_open() && !matches!(t, crate::ty::Ty::Untyped)).or_else(|| param_ty(name.as_str())).or_else(|| value.ty.clone()),
         _ => value.ty.clone(),
     };
     let rhs_is_option = matches!(
