@@ -63,6 +63,40 @@ module ActiveRecord
       EMPTY_SCHEMA_HASH
     end
 
+    # Rails' `ActiveRecord::ModelSchema::ClassMethods#abstract_class` /
+    # `abstract_class?`. Not inherited by subclasses: only the class that
+    # declares `primary_abstract_class` (lowered to `def self.abstract?; true; end`)
+    # or assigns `self.abstract_class = true` answers `true`.
+    def self.abstract_class
+      return @abstract_class if instance_variable_defined?(:@abstract_class)
+      return abstract? if singleton_class.instance_methods(false).include?(:abstract?)
+      nil
+    end
+
+    def self.abstract_class=(val)
+      @abstract_class = val
+    end
+
+    def self.abstract_class?
+      if instance_variable_defined?(:@abstract_class)
+        @abstract_class == true
+      else
+        singleton_class.instance_methods(false).include?(:abstract?) && abstract? == true
+      end
+    end
+
+    # Rails' `ActiveRecord::Encryption::EncryptableRecord.encrypted_attributes`
+    # defaults to `nil` on models without `encrypts` declarations.
+    def self.encrypted_attributes
+      return @encrypted_attributes if instance_variable_defined?(:@encrypted_attributes)
+      return superclass.encrypted_attributes if superclass.respond_to?(:encrypted_attributes)
+      nil
+    end
+
+    def self.encrypted_attributes=(attrs)
+      @encrypted_attributes = attrs
+    end
+
     def self._rh_assoc_proxy_slots(name)
       epoch = ActiveRecord::Base._rh_assoc_slots_epoch
       if @_rh_assoc_slots_epoch != epoch
@@ -2226,6 +2260,7 @@ module ActiveRecord
         @loaded_ivar = slots[0]
         @cache_ivar = slots[1]
         @reader_name = slots[2]
+        @held_ivar = @loaded_ivar.to_s.start_with?("@__rich_text_") ? nil : :"@__held_#{@reader_name}"
       end
 
       def loaded?
@@ -2233,12 +2268,34 @@ module ActiveRecord
       end
 
       def target
-        loaded? ? @owner.instance_variable_get(@cache_ivar) : nil
+        return @owner.instance_variable_get(@cache_ivar) if loaded?
+        if @held_ivar &&
+           @owner.class.respond_to?(:reflect_on_association) &&
+           (refl = @owner.class.reflect_on_association(@reader_name.to_sym)) &&
+           (refl.macro == :has_many || refl.macro == :has_and_belongs_to_many)
+          held = @owner.instance_variable_get(@held_ivar)
+          return held if held.is_a?(Array)
+          return @owner.instance_variable_set(@held_ivar, [])
+        end
+        nil
       end
 
       def target=(value)
         @owner.instance_variable_set(@cache_ivar, value)
         @owner.instance_variable_set(@loaded_ivar, true)
+        if @held_ivar && @owner.instance_variable_defined?(@held_ivar)
+          held = @owner.instance_variable_get(@held_ivar)
+          if held.is_a?(Array) && value.is_a?(Array)
+            unless value.equal?(held)
+              keep_ids = {}
+              value.each { |v| keep_ids[v.object_id] = true }
+              kept = held.select { |h| keep_ids[h.object_id] }
+              @owner.instance_variable_set(@held_ivar, kept.empty? ? nil : kept)
+            end
+          else
+            @owner.instance_variable_set(@held_ivar, nil)
+          end
+        end
       end
 
       def reader
@@ -2249,6 +2306,7 @@ module ActiveRecord
       def reset
         @owner.instance_variable_set(@loaded_ivar, false)
         @owner.instance_variable_set(@cache_ivar, nil)
+        @owner.instance_variable_set(@held_ivar, nil) if @held_ivar && @owner.instance_variable_defined?(@held_ivar)
         nil
       end
     end
@@ -4497,6 +4555,16 @@ module ActiveRecord
 
     def self._database_now_sql
       ActiveRecord.adapter.escape_value(ActiveSupport.db_now)
+    end
+  end
+end
+
+if defined?(ActiveRecord::Base) && !ActiveRecord::Base.respond_to?(:combine_signed_id_purposes)
+  class ActiveRecord::Base
+    def self.combine_signed_id_purposes(purpose)
+      base_name = respond_to?(:base_class) ? base_class.name.to_s : name.to_s
+      underscored = base_name.respond_to?(:underscore) ? base_name.underscore : base_name.downcase
+      [underscored, purpose.to_s].reject { |s| s.match?(/\A[[:space:]]*\z/) }.join("/")
     end
   end
 end

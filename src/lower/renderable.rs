@@ -56,10 +56,11 @@ pub fn apply(app: &mut App) -> bool {
         {
             let object = args.remove(0);
             let view = Expr::new(Span::synthetic(), ExprNode::Const { path: vec![Symbol::from("ActionView"), Symbol::from("Base")] });
-            let view = Expr::new(
+            let mut view = Expr::new(
                 Span::synthetic(),
                 ExprNode::Send { recv: Some(view), method: Symbol::from("new"), args: Vec::new(), block: None, parenthesized: true },
             );
+            view.ty = Some(Ty::Class { id: ClassId(Symbol::from("ActionView::Base")), args: vec![].into() });
             let block = block.take();
             // Not marked safe here: Rails' view escapes a `render_in` answer that is not html_safe, as any other
             // String (a component's own template answers safe markup).

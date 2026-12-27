@@ -2626,7 +2626,7 @@ impl Analyzer {
         out
     }
 
-    fn method_above(&self, key: &ParamKey, defined: &BTreeSet<ParamKey>) -> Option<ParamKey> {
+    fn method_above(&self, key: &ParamKey, defined: &HashSet<ParamKey>) -> Option<ParamKey> {
         fn from(classes: &HashMap<ClassId, ClassInfo>, at: &ClassId, wanted: &dyn Fn(&ClassId) -> bool, depth: usize) -> Option<ClassId> {
             let info = classes.get(at).filter(|_| depth < 32)?;
             // A module's own includes stand between it and the superclass
@@ -7079,7 +7079,7 @@ impl Analyzer {
             .collect();
         for (id, includes) in targets {
             // Not breadth-first over the closure: Ruby looks a method up in the last-included module first, and in a module before the modules it includes.
-            fn ancestors(m: &ClassId, surfaces: &HashMap<ClassId, Surface>, seen: &mut BTreeSet<ClassId>, out: &mut Vec<ClassId>) {
+            fn ancestors(m: &ClassId, surfaces: &HashMap<ClassId, Surface>, seen: &mut HashSet<ClassId>, out: &mut Vec<ClassId>) {
                 if !seen.insert(m.clone()) {
                     return;
                 }
@@ -7091,7 +7091,7 @@ impl Analyzer {
                 }
             }
             let mut queue = Vec::new();
-            let mut seen: BTreeSet<ClassId> = BTreeSet::new();
+            let mut seen: HashSet<ClassId> = HashSet::default();
             for m in includes.iter().rev() {
                 ancestors(m, &module_surfaces, &mut seen, &mut queue);
             }
@@ -7786,7 +7786,7 @@ impl Analyzer {
         &mut self,
         sites: Vec<SendSite>,
         params_by_method: &ParamShapes,
-        defined: &BTreeSet<ParamKey>,
+        defined: &HashSet<ParamKey>,
     ) {
         let unknown = unknown_receiver();
         let sites: Vec<&SendSite> = sites.iter().filter(|site| site.0 != unknown).collect();
@@ -7806,7 +7806,7 @@ impl Analyzer {
         &self,
         sites: &[&SendSite],
         params_by_method: &ParamShapes,
-        defined: &BTreeSet<ParamKey>,
+        defined: &HashSet<ParamKey>,
         open: &mut OpenSlots,
     ) -> Vec<(ParamKey, Vec<Ty>)> {
         let calls: Vec<(&ClassId, &SendSite)> = sites.iter().map(|&site| (&site.0, site)).collect();
@@ -7819,58 +7819,94 @@ impl Analyzer {
         &self,
         sites: &[(&ClassId, &SendSite)],
         params_by_method: &ParamShapes,
-        defined: &BTreeSet<ParamKey>,
+        defined: &HashSet<ParamKey>,
         open: &mut OpenSlots,
     ) -> Vec<(ParamKey, Vec<Ty>)> {
         const CHUNK: usize = 4096;
+        let children: std::sync::OnceLock<HashMap<&ClassId, Vec<&ClassId>>> = std::sync::OnceLock::new();
+        let lookups: std::sync::OnceLock<ModuleHosts<'_>> = std::sync::OnceLock::new();
         if sites.len() <= CHUNK || crate::par::workers_for(sites.len() / CHUNK + 1) == 1 {
-            return self.param_observations_of(sites, params_by_method, defined, open);
+            let mut defaulted_local: HashSet<(ParamKey, usize)> = HashSet::default();
+            let obs = self.param_observations_of(
+                sites,
+                params_by_method,
+                defined,
+                open,
+                &children,
+                &lookups,
+                &mut defaulted_local,
+            );
+            if !defaulted_local.is_empty() {
+                self.defaulted_param_slots
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .extend(defaulted_local);
+            }
+            return obs;
         }
         let chunks: Vec<&[(&ClassId, &SendSite)]> = sites.chunks(CHUNK).collect();
         let parts = crate::par::map(&chunks, |chunk| {
             let mut part_open = OpenSlots::default();
-            let obs = self.param_observations_of(chunk, params_by_method, defined, &mut part_open);
-            (obs, part_open)
+            let mut part_defaulted: HashSet<(ParamKey, usize)> = HashSet::default();
+            let obs = self.param_observations_of(
+                chunk,
+                params_by_method,
+                defined,
+                &mut part_open,
+                &children,
+                &lookups,
+                &mut part_defaulted,
+            );
+            (obs, part_open, part_defaulted)
         });
-        let mut observations = Vec::with_capacity(parts.iter().map(|(obs, _)| obs.len()).sum());
-        for (obs, part_open) in parts {
+        let mut observations = Vec::with_capacity(parts.iter().map(|(obs, _, _)| obs.len()).sum());
+        let mut defaulted_guard = None;
+        for (obs, part_open, part_defaulted) in parts {
             observations.extend(obs);
             open.slots.extend(part_open.slots);
             open.forwards.extend(part_open.forwards);
             open.sidecar.extend(part_open.sidecar);
+            if !part_defaulted.is_empty() {
+                defaulted_guard
+                    .get_or_insert_with(|| {
+                        self.defaulted_param_slots.lock().unwrap_or_else(|e| e.into_inner())
+                    })
+                    .extend(part_defaulted);
+            }
         }
         observations
     }
 
     /// A site's argument types are copied only once it is known to reach
     /// a `def` of the app.
-    fn param_observations_of(
-        &self,
+    #[allow(clippy::too_many_arguments)]
+    fn param_observations_of<'a>(
+        &'a self,
         sites: &[(&ClassId, &SendSite)],
         params_by_method: &ParamShapes,
-        defined: &BTreeSet<ParamKey>,
+        defined: &'a HashSet<ParamKey>,
         open: &mut OpenSlots,
+        children: &std::sync::OnceLock<HashMap<&'a ClassId, Vec<&'a ClassId>>>,
+        lookups: &std::sync::OnceLock<ModuleHosts<'a>>,
+        defaulted: &mut HashSet<(ParamKey, usize)>,
     ) -> Vec<(ParamKey, Vec<Ty>)> {
         let mut placed: HashMap<(&ClassId, &Symbol, SiteRecv, Option<&Symbol>), Vec<ParamKey>> = HashMap::default();
-        let mut children: Option<HashMap<&ClassId, Vec<&ClassId>>> = None;
-        let mut lookups: Option<ModuleHosts<'_>> = None;
         let mut observations = Vec::new();
         for &(class_id, (_, method, arg_tys, kw_tys, recv, from)) in sites {
             let keys = placed
                 .entry((class_id, method, *recv, from.as_ref()))
                 .or_insert_with(|| {
                     let Some(key) = self.param_key(defined, class_id.clone(), method.clone(), *recv) else { return Vec::new() };
-                    let children = children.get_or_insert_with(|| self.subclasses_by_parent());
+                    let children = children.get_or_init(|| self.subclasses_by_parent());
                     let below = self.overrides_below(children, defined, class_id, &key, from.as_ref());
                     let beside = if *recv == SiteRecv::Instance && !defined.contains(&key) && self.classes.get(class_id).is_some_and(|c| c.is_module) {
-                        lookups.get_or_insert_with(|| self.module_hosts(defined)).answers(defined, class_id, method)
+                        lookups.get_or_init(|| self.module_hosts(defined)).answers(defined, class_id, method)
                     } else {
                         Vec::new()
                     };
                     std::iter::once(key).chain(below).chain(beside).collect()
-                })
-                .clone();
-            for key in keys {
+                });
+            for key in keys.iter() {
                 // Not the placed row: keyword placement pads the slots a call leaves to their defaults with the same `Var`.
                 let positional = arg_tys.len().saturating_sub(usize::from(kw_tys.group));
                 // Not by name onto a parameter that is no keyword: `label(name: 1)` hands `def label(name)` the whole Hash.
@@ -7879,20 +7915,20 @@ impl Analyzer {
                         // Not where a `**opts` takes the keys no keyword names.
                         && !shape.slots.iter().any(|(_, kind)| matches!(kind, ParamKind::KeywordRest))
                         && !kw_tys.keys.is_empty()
-                        && params_by_method.keyword_named.get(&key).and_then(|named| named.as_ref())
+                        && params_by_method.keyword_named.get(key).and_then(|named| named.as_ref())
                             .is_some_and(|named| {
                                 !kw_tys.keys.iter().any(|(k, _)| named.contains(k))
                                     // Nor onto a keyword, where Ruby raises: `to_csv(option: x)` over `def to_csv(company:)`.
                                     && shape.slots.get(positional).is_some_and(|(name, _)| !named.contains(name))
                             })
                 };
-                let direct = params_by_method.get(&key);
+                let direct = params_by_method.get(key);
                 let shape = if direct.as_ref().is_some_and(hash_bound) { None } else { direct.or_else(|| {
                     // Not an includer whose own `def`s disagree: Ruby runs those, never the module's.
-                    if params_by_method.poisoned.contains(&key) {
+                    if params_by_method.poisoned.contains(key) {
                         return None;
                     }
-                    let (shape, keyword_named) = self.included_param_shape(&key, params_by_method)?;
+                    let (shape, keyword_named) = self.included_param_shape(key, params_by_method)?;
                     // Not past a `*rest`: a row puts every positional after it in the rest slot,
                     // so a keyword placed on its own index would read as one more rest element.
                     if shape.slots.iter().any(|(_, kind)| matches!(kind, ParamKind::Rest)) {
@@ -7922,40 +7958,37 @@ impl Analyzer {
                     }
                 }
                 if self.sidecar_slots.wanted && !kw_tys.loose.is_empty() {
-                    let sidecar_shape = if direct.as_ref().is_some_and(hash_bound) { None } else { direct.or_else(|| self.included_param_shape(&key, params_by_method).map(|(shape, _)| shape)) };
-                    open.sidecar.note(&key, sidecar_shape.map(|shape| shape.slots.as_slice()), positional, &kw_tys.loose);
+                    let sidecar_shape = if direct.as_ref().is_some_and(hash_bound) { None } else { direct.or_else(|| self.included_param_shape(key, params_by_method).map(|(shape, _)| shape)) };
+                    open.sidecar.note(key, sidecar_shape.map(|shape| shape.slots.as_slice()), positional, &kw_tys.loose);
                 }
                 let arg_tys = Self::place_keyword_args(shape, arg_tys.clone(), kw_tys.clone());
-                {
-                    let mut defaulted = self.defaulted_param_slots.lock().unwrap_or_else(|e| e.into_inner());
-                    match shape {
-                        Some(shape) => {
-                            // Not a positional argument nobody typed: the join leaves it out (`open_param_slots`), the default unused.
-                            // A module's shape (`included_param_shape`): its flattened keyword a key filled is not left to its default.
-                            let from_module = params_by_method.get(&key).is_none();
-                            for (i, (name, kind)) in shape.slots.iter().enumerate() {
-                                let left = match kind {
-                                    ParamKind::Optional => {
-                                        i >= positional && !(from_module && kw_tys.keys.iter().any(|(k, _)| k == name))
-                                    }
-                                    // Not only an untyped slot: a `**h` whose keys are unknown may leave the keyword out, as `only: nil` defaults.
-                                    ParamKind::Keyword { required: false } => {
-                                        arg_tys.get(i).is_none_or(|t| t.is_unknown())
-                                            || (kw_tys.splat.is_some() && !kw_tys.keys.iter().any(|(k, _)| k == name))
-                                    }
-                                    _ => false,
-                                };
-                                if left {
-                                    defaulted.insert((key.clone(), i));
+                match shape {
+                    Some(shape) => {
+                        // Not a positional argument nobody typed: the join leaves it out (`open_param_slots`), the default unused.
+                        // A module's shape (`included_param_shape`): its flattened keyword a key filled is not left to its default.
+                        let from_module = params_by_method.get(key).is_none();
+                        for (i, (name, kind)) in shape.slots.iter().enumerate() {
+                            let left = match kind {
+                                ParamKind::Optional => {
+                                    i >= positional && !(from_module && kw_tys.keys.iter().any(|(k, _)| k == name))
                                 }
+                                // Not only an untyped slot: a `**h` whose keys are unknown may leave the keyword out, as `only: nil` defaults.
+                                ParamKind::Keyword { required: false } => {
+                                    arg_tys.get(i).is_none_or(|t| t.is_unknown())
+                                        || (kw_tys.splat.is_some() && !kw_tys.keys.iter().any(|(k, _)| k == name))
+                                }
+                                _ => false,
+                            };
+                            if left {
+                                defaulted.insert((key.clone(), i));
                             }
                         }
-                        None => {
-                            defaulted.insert((key.clone(), usize::MAX));
-                        }
+                    }
+                    None => {
+                        defaulted.insert((key.clone(), usize::MAX));
                     }
                 }
-                observations.push((key, arg_tys));
+                observations.push((key.clone(), arg_tys));
             }
         }
         observations
@@ -7971,7 +8004,7 @@ impl Analyzer {
         children
     }
 
-    fn module_hosts<'a>(&'a self, defined: &'a BTreeSet<ParamKey>) -> ModuleHosts<'a> {
+    fn module_hosts<'a>(&'a self, defined: &'a HashSet<ParamKey>) -> ModuleHosts<'a> {
         // Ruby's `include`: each module goes in right after the class, with its own ancestors behind it, and one that is
         // there already keeps its place, the rest going in behind it.
         fn modules<'a>(
@@ -8036,7 +8069,7 @@ impl Analyzer {
     fn overrides_below(
         &self,
         children: &HashMap<&ClassId, Vec<&ClassId>>,
-        defined: &BTreeSet<ParamKey>,
+        defined: &HashSet<ParamKey>,
         receiver: &ClassId,
         key: &ParamKey,
         from: Option<&Symbol>,
@@ -8097,7 +8130,7 @@ impl Analyzer {
             }
             cur = c.parent.clone();
         }
-        let mut seen: BTreeSet<ClassId> = BTreeSet::new();
+        let mut seen: HashSet<ClassId> = HashSet::default();
         let mut found: Option<(&'a ParamShape, &'a BTreeSet<Symbol>)> = None;
         let mut qi = 0;
         while qi < queue.len() {
@@ -8128,7 +8161,7 @@ impl Analyzer {
     }
 
     /// The parameter row a call of `method` on `class_id` records under.
-    fn param_key(&self, defined: &BTreeSet<ParamKey>, class_id: ClassId, method: Symbol, recv: SiteRecv) -> Option<ParamKey> {
+    fn param_key(&self, defined: &HashSet<ParamKey>, class_id: ClassId, method: Symbol, recv: SiteRecv) -> Option<ParamKey> {
         // `Job.perform_later(x)` runs `Job#perform(x)`: ActiveJob serializes the arguments and hands them back as they were.
         let method = match method.as_str() {
             "perform_later" | "perform_now"
@@ -8153,8 +8186,8 @@ impl Analyzer {
     }
 
     /// Every `(class, method)` the app defines, by name.
-    fn defined_methods(app: &App) -> BTreeSet<ParamKey> {
-        let mut defined: BTreeSet<ParamKey> = BTreeSet::new();
+    fn defined_methods(app: &App) -> HashSet<ParamKey> {
+        let mut defined: HashSet<ParamKey> = HashSet::default();
         for lc in &app.library_classes {
             for m in &lc.methods {
                 defined.insert((lc.name.clone(), m.name.clone(), m.receiver));
@@ -8179,7 +8212,7 @@ impl Analyzer {
     }
 
     // Not the receiver's side alone: `UserMailer.welcome(user)` runs an instance `def`, and `self.class.get` beside only `def get` is a gem's (HTTParty's).
-    fn param_side(defined: &BTreeSet<ParamKey>, owner: &ClassId, method: &Symbol, recv: SiteRecv) -> Option<MethodReceiver> {
+    fn param_side(defined: &HashSet<ParamKey>, owner: &ClassId, method: &Symbol, recv: SiteRecv) -> Option<MethodReceiver> {
         let has = |side| defined.contains(&(owner.clone(), method.clone(), side));
         match (has(MethodReceiver::Instance), has(MethodReceiver::Class)) {
             (true, true) if recv == SiteRecv::Instance => Some(MethodReceiver::Instance),
@@ -8203,7 +8236,7 @@ impl Analyzer {
     /// no definer.
     fn inherited_param_owner(
         &self,
-        defined: &BTreeSet<ParamKey>,
+        defined: &HashSet<ParamKey>,
         class: ClassId,
         method: &Symbol,
         side: Option<MethodReceiver>,
@@ -8221,7 +8254,7 @@ impl Analyzer {
             }
             let Some(info) = self.classes.get(&cur) else { break };
             let mut modules: Vec<&ClassId> = info.includes.iter().collect();
-            let mut seen: BTreeSet<&ClassId> = BTreeSet::new();
+            let mut seen: HashSet<&ClassId> = HashSet::default();
             while let Some(module) = modules.pop() {
                 if !seen.insert(module) {
                     continue;
@@ -12155,7 +12188,7 @@ impl<'a> SourceMethodIndex<'a> {
     fn reachable_names(&self, owner: &ClassId, side: crate::dialect::MethodReceiver) -> HashSet<Symbol> {
         let walk_includes = side == crate::dialect::MethodReceiver::Instance;
         let mut names = HashSet::default();
-        let mut seen: BTreeSet<ClassId> = BTreeSet::new();
+        let mut seen: HashSet<ClassId> = HashSet::default();
         let mut pending = vec![owner.clone()];
         while let Some(class) = pending.pop() {
             if !seen.insert(class.clone()) {
@@ -12450,7 +12483,7 @@ impl ModuleHosts<'_> {
     /// The `def`s a module's call on its own `self` reaches when it defines none itself: in each class that includes
     /// it, the nearest one (aasm's persistence module calls a method its ORM module defines). A class that overrides the
     /// calling method counts too: its `super` runs the module's, and a type too wide is safe where one too narrow is not.
-    fn answers(&self, defined: &BTreeSet<ParamKey>, module: &ClassId, method: &Symbol) -> Vec<ParamKey> {
+    fn answers(&self, defined: &HashSet<ParamKey>, module: &ClassId, method: &Symbol) -> Vec<ParamKey> {
         if !self.names.contains(method) {
             return Vec::new();
         }

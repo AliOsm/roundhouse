@@ -83,7 +83,7 @@ check("relation reloads after reset", rel.to_a.length, 1)
 
 # 6. ActiveRecord::Base#association proxy
 check("association initially unloaded", a.association(:comments).loaded?, false)
-check("association target nil when unloaded", a.association(:comments).target, nil)
+check("collection association target [] when unloaded", a.association(:comments).target, [])
 a.association(:comments).target = []
 check("association loaded after target=", a.association(:comments).loaded?, true)
 check("association target returns value", a.association(:comments).target, [])
@@ -92,6 +92,7 @@ check("association unloaded after reset", a.association(:comments).loaded?, fals
 check("association reader returns collection", a.association(:comments).reader.is_a?(Array), true)
 rt_proxy = a.association(:rich_text_notes)
 check("rich_text association initially unloaded", rt_proxy.loaded?, false)
+check("singular rich_text association target nil when unloaded", rt_proxy.target, nil)
 rt_proxy.reader
 check("rich_text association loaded after reader", rt_proxy.loaded?, true)
 rt_proxy.reset

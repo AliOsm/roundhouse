@@ -1216,3 +1216,20 @@ if defined?(Rails::Executor)
     end
   end
 end
+
+module ActionMailer
+  if defined?(ActiveJob::Base) && !const_defined?(:MailDeliveryJob, false)
+    class MailDeliveryJob < ActiveJob::Base
+      def perform(mailer, mail_method, delivery_method, args: [], kwargs: nil, params: nil)
+        klass = Object.const_get(mailer.to_s)
+        target = params ? klass.with(params) : klass
+        message = if kwargs && !kwargs.empty?
+          target.public_send(mail_method, *args, **kwargs)
+        else
+          target.public_send(mail_method, *args)
+        end
+        message.public_send(delivery_method)
+      end
+    end
+  end
+end

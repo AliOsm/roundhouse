@@ -106,7 +106,7 @@ fn lower_fixtures(app: &App, keeps_keys: bool, identify_labels: bool) -> Vec<Lib
 /// members in incoming order at the end — no ordering can satisfy it,
 /// and dropping them from the list would be worse than emitting them
 /// in the order that exists today.
-fn load_order(lowered: &LoweredFixtureSet) -> Vec<&LoweredFixture> {
+pub(crate) fn load_order(lowered: &LoweredFixtureSet) -> Vec<&LoweredFixture> {
     let mut deps: HashMap<&str, HashSet<&str>> = HashMap::default();
     for f in &lowered.fixtures {
         let entry = deps.entry(f.name.as_str()).or_default();
