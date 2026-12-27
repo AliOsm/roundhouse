@@ -205,6 +205,7 @@ pub fn analyze_and_lower_for(app: &mut App, target: crate::build_target::BuildTa
         crate::lower::array_columns::store_arrays(app);
     }
     if ruby_family {
+        crate::ingest::concern_order::write_out(app);
         crate::ingest::habtm::expand(app);
     }
     if target.lowers_nested_attributes() {

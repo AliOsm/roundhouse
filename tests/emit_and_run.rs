@@ -24095,6 +24095,10 @@ mod bang_finders_app;
 mod bang_finders;
 #[path = "emit_and_run/aasm_source.rs"]
 mod aasm_source;
+#[path = "support/foreign_type_app.rs"]
+mod foreign_type_app;
+#[path = "emit_and_run/foreign_type.rs"]
+mod foreign_type;
 #[path = "emit_and_run/aasm_generated_methods.rs"]
 mod aasm_generated_methods;
 #[path = "emit_and_run/runtime_registered_callbacks.rs"]
