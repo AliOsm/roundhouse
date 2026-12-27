@@ -213,6 +213,11 @@ pub fn app() -> emit_and_run::Overlay {
         .write("test/models/article_test.rb", TEST)
 }
 
+/// [`app`] whose test reads no value of a method that writes its record.
+pub fn elixir_app() -> emit_and_run::Overlay {
+    app().write("test/models/article_test.rb", &TEST.replace("assert_equal \"x-A B\", article.rename(\"A B\")", "article.rename(\"A B\")"))
+}
+
 const INHERITED: &str = r##"require "test_helper"
 
 class ArticleTest < ActiveSupport::TestCase

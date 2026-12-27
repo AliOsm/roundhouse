@@ -121,3 +121,15 @@ pub fn app() -> emit_and_run::Overlay {
         .write("test/controllers/articles_controller_test.rb", ARTICLES_TEST)
         .write("test/controllers/comments_controller_test.rb", COMMENTS_TEST)
 }
+
+/// [`app`] whose models render nothing in a callback, for Swift, whose callbacks cannot raise.
+pub fn without_broadcasts() -> emit_and_run::Overlay {
+    app()
+        .edit("app/models/article.rb", "  broadcasts_to ->(_article) { \"articles\" }, inserts_by: :prepend\n", "")
+        .edit("app/models/comment.rb", "  broadcasts_to ->(comment) { \"article_#{comment.article_id}_comments\" }, target: \"comments\"\n", "")
+        .edit(
+            "app/models/comment.rb",
+            "  after_create_commit { article.broadcast_replace_to(\"articles\") rescue nil }\n  after_destroy_commit { article.broadcast_replace_to(\"articles\") rescue nil }\n",
+            "",
+        )
+}

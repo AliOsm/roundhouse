@@ -427,6 +427,13 @@ fn emit_ctrl_test_send(
         None => {
             let args_s: Vec<String> =
                 args.iter().map(|a| emit_ctrl_test_expr(a, app, ctx)).collect();
+            if method == "assert_includes" && let [held, want, ..] = args_s.as_slice() {
+                return if args[0].ty == Some(crate::ty::Ty::Str) || held == "resp.body" {
+                    format!("assert String.contains?({held}, {want})")
+                } else {
+                    format!("assert {want} in {held}")
+                };
+            }
             if args_s.is_empty() {
                 method.to_string()
             } else {
@@ -702,8 +709,30 @@ fn emit_model_test_stmt(e: &Expr, ctx: ExTestCtx) -> String {
         ExprNode::Assign { target: LValue::Var { name, .. }, value } => {
             format!("{} = {}", name, emit_model_test_expr(value, ctx))
         }
+        ExprNode::Send { recv: Some(r), method, args, .. }
+            if let ExprNode::Var { name, .. } = &*r.node
+                && let Some((module, true)) = own_model_method(r, method.as_str(), ctx) =>
+        {
+            format!("{name} = {}", model_function_call(&module, method.as_str(), r, args, ctx))
+        }
         _ => emit_model_test_expr(e, ctx),
     }
+}
+
+/// The module of a record whose model defines `method`, and whether that writes the record.
+fn own_model_method(recv: &Expr, method: &str, ctx: ExTestCtx) -> Option<(String, bool)> {
+    if matches!(&*recv.node, ExprNode::Const { .. }) {
+        return None;
+    }
+    let module = receiver_module(recv, ctx)?;
+    let model = ctx.app.models.iter().find(|m| m.name.0.as_str().rsplit("::").next() == Some(module.as_str()))?;
+    let methods: Vec<_> = model.methods().filter(|d| matches!(d.receiver, crate::dialect::MethodReceiver::Instance)).cloned().collect();
+    methods.iter().any(|d| d.name.as_str() == method).then(|| (module, crate::analyze::mutates_self::self_mutating(&methods).contains(method)))
+}
+
+fn model_function_call(module: &str, method: &str, recv: &Expr, args: &[Expr], ctx: ExTestCtx) -> String {
+    let args: Vec<String> = std::iter::once(recv).chain(args).map(|a| emit_model_test_expr(a, ctx)).collect();
+    format!("{module}.{method}({})", args.join(", "))
 }
 
 fn emit_model_test_expr(e: &Expr, ctx: ExTestCtx) -> String {
@@ -755,17 +784,21 @@ fn emit_model_test_expr(e: &Expr, ctx: ExTestCtx) -> String {
 /// the bare aliased name (`Article`), resolving to `Article`.
 fn dual_save_call(e: &Expr, ctx: ExTestCtx) -> Option<(String, String)> {
     let ExprNode::Send { recv: Some(r), method, args, .. } = &*e.node else { return None };
+    // `valid?` too: a struct has no such key, and the function answers the record with its errors beside the flag
+    if method.as_str() == "valid?" && args.is_empty() && let ExprNode::Var { name, .. } = &*r.node {
+        return Some((format!("{}.valid?", receiver_module(r, ctx)?), name.to_string()));
+    }
     if method.as_str() != "save" {
         return None;
     }
     match &*r.node {
         ExprNode::Var { name, .. } if args.is_empty() => {
-            Some((receiver_module(r, ctx).unwrap_or_else(|| camelize(name.as_str())), name.to_string()))
+            Some((format!("{}.save", receiver_module(r, ctx).unwrap_or_else(|| camelize(name.as_str()))), name.to_string()))
         }
         ExprNode::Const { path } if args.len() == 1 => {
             let class = path.last()?.to_string();
             if ctx.known_models.iter().any(|s| s.as_str() == class) {
-                Some((class, emit_model_test_expr(&args[0], ctx)))
+                Some((format!("{class}.save"), emit_model_test_expr(&args[0], ctx)))
             } else {
                 None
             }
@@ -861,16 +894,16 @@ fn emit_model_test_send(
     if recv.is_none() {
         match (method, args.len()) {
             ("assert_not" | "refute", 1) => {
-                if let Some((module, rec)) = dual_save_call(&args[0], ctx) {
+                if let Some((function, rec)) = dual_save_call(&args[0], ctx) {
                     let flag = if rec == "ok" { "saved" } else { "ok" };
-                    return format!("{{{}, {flag}}} = {module}.save({rec})\nrefute {flag}", saved_as(&args[0], &rec));
+                    return format!("{{{}, {flag}}} = {function}({rec})\nrefute {flag}", saved_as(&args[0], &rec));
                 }
                 return format!("refute {}", args_s[0]);
             }
             ("assert", 1) => {
-                if let Some((module, rec)) = dual_save_call(&args[0], ctx) {
+                if let Some((function, rec)) = dual_save_call(&args[0], ctx) {
                     let flag = if rec == "ok" { "saved" } else { "ok" };
-                    return format!("{{{}, {flag}}} = {module}.save({rec})\nassert {flag}", saved_as(&args[0], &rec));
+                    return format!("{{{}, {flag}}} = {function}({rec})\nassert {flag}", saved_as(&args[0], &rec));
                 }
                 return format!("assert {}", args_s[0]);
             }
@@ -911,6 +944,16 @@ fn emit_model_test_send(
         return format!("{name} = {module}.set_{col}({name}, {})", args_s[0]);
     }
 
+    if let Some(r) = recv
+        && let Some((module, writes)) = own_model_method(r, method, ctx)
+    {
+        // Not its answer: the function hands back the record it wrote, and the value is lost
+        if writes {
+            return crate::emit::diagnostics::report_unsupported(r.span, "elixir", "Send", format!("the value of `{method}`, which writes its record, in a model test"));
+        }
+        return model_function_call(&module, method, r, args, ctx);
+    }
+
     // A reader the struct has no key for → its module's function: a
     // column held unset until assigned (`<col>_raw`), or a method the
     // model defines (`Slot.next_position(slot)`).
@@ -923,12 +966,9 @@ fn emit_model_test_send(
         let held = crate::lower::validations::held_unset_columns(&ctx.app.models, &ctx.app.schema)
             .iter()
             .any(|(class, col)| *class == model.name && col.as_str() == method);
-        let defined = model.methods().any(|d| {
-            matches!(d.receiver, crate::dialect::MethodReceiver::Instance) && d.name.as_str() == method
-        });
         // `save!` and the like: the runtime's, on every model module.
         let runtime = matches!(method, "save!" | "save");
-        if held || defined || runtime {
+        if held || runtime {
             return format!("{module}.{method}({})", emit_model_test_expr(r, ctx));
         }
     }

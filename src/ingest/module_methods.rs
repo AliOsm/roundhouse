@@ -50,6 +50,9 @@ pub(crate) fn copy_into_models(app: &mut App, target: &str) -> Vec<Diagnostic> {
             refuse(span, "module type test", format!("whether an object includes `{}` is not kept on this target, which has its methods on the model", id.0));
         });
     });
+    for model in &mut app.models {
+        inline_spliced_to_param(model, &modules, &mut refuse);
+    }
     let mut signatures: Vec<(ClassId, Symbol, ClassId, Symbol)> = Vec::new();
     let above: Vec<HashSet<ClassId>> = app.models.iter().map(|m| modules_above(app, m, &modules)).collect();
     for (model, above) in app.models.iter_mut().zip(above) {
@@ -491,6 +494,41 @@ fn calls_super(e: &Expr) -> bool {
 
 fn yields(e: &Expr) -> bool {
     any(e, &|n| matches!(n, ExprNode::Yield { .. }))
+}
+
+/// A concern's `to_param` is on the model since ingest (`splice_concern_to_param_into_includers`), its constants
+/// qualified from the root (`::Sluggable::MARK`), so [`Copy::constants`] never sees it.
+fn inline_spliced_to_param(model: &mut Model, modules: &Modules, refuse: &mut dyn FnMut(crate::span::Span, &str, String)) {
+    let owner = model.name.0.clone();
+    for item in &mut model.body {
+        let ModelBodyItem::Method { method, .. } = item else { continue };
+        if method.name.as_str() == "to_param" {
+            inline_rooted(&mut method.body, modules, &mut |span, path| {
+                refuse(span, "module constant", format!("`{owner}#to_param` reads `{path}`, which holds no literal a copy of the method can carry"));
+            });
+        }
+    }
+}
+
+fn inline_rooted(e: &mut Expr, modules: &Modules, refuse: &mut dyn FnMut(crate::span::Span, String)) {
+    if let ExprNode::Const { path } = &*e.node
+        && let [root, module @ .., name] = path.as_slice()
+        && root.as_str().is_empty()
+        && !module.is_empty()
+    {
+        let joined = module.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("::");
+        let Some(module) = modules.get(&ClassId(Symbol::from(joined.as_str()))).filter(|m| m.constants.iter().any(|(n, _)| n == name)) else { return };
+        let mut bare = Expr::new(e.span, ExprNode::Const { path: vec![name.clone()] });
+        let mut refused = Vec::new();
+        inline_constants(&mut bare, &module.constants, &mut refused);
+        if refused.is_empty() {
+            *e = bare;
+        } else {
+            refuse(e.span, format!("{joined}::{name}"));
+        }
+        return;
+    }
+    e.node.for_each_child_mut(&mut |c| inline_rooted(c, modules, refuse));
 }
 
 fn inline_constants(e: &mut Expr, constants: &[(Symbol, Expr)], refused: &mut Vec<(crate::span::Span, Symbol)>) {

@@ -24,9 +24,17 @@ const TARGETS: &[BuildTarget] = &[
 #[test]
 fn every_strict_target_takes_the_methods_of_a_models_modules() {
     for &target in TARGETS {
-        let (_, errors) = module_methods_app::app().emit(target);
+        let app = if target == BuildTarget::Elixir { module_methods_app::elixir_app() } else { module_methods_app::app() };
+        let (_, errors) = app.emit(target);
         assert!(errors.is_empty(), "{target:?}: {errors:?}");
     }
+}
+
+/// Elixir's function hands back the record it wrote, so a test that reads its value is reported.
+#[test]
+fn elixir_reports_the_value_of_a_method_that_writes_its_record() {
+    let (_, errors) = module_methods_app::app().emit(BuildTarget::Elixir);
+    assert!(errors.len() == 1 && errors[0].contains("the value of `rename`, which writes its record"), "{errors:?}");
 }
 
 #[test]

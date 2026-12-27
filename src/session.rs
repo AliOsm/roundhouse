@@ -191,9 +191,9 @@ pub fn analyze_and_lower_for(app: &mut App, target: crate::build_target::BuildTa
     }
     if !ruby_family {
         crate::ingest::inherited_accessors::copy_down(app);
-        crate::ingest::inherited_accessors::copy_to_param_down(app);
         crate::lower::for_each_emit_body(app, &mut leave_rows_whole);
     }
+    crate::ingest::inherited_accessors::copy_to_param_down(app);
     // CRuby keeps `Ractor.make_shareable` and `&Ractor.shareable_proc` as written; no other target has `Ractor` (JRuby never shipped it, Spinel's is unchecked).
     if target != crate::build_target::BuildTarget::Ruby {
         crate::lower::ractor_shareable::lower(app);
