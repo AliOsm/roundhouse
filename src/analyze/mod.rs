@@ -398,7 +398,11 @@ impl Analyzer {
             let mut cls = ClassInfo::default();
             cls.table = Some(model.table.clone());
             cls.active_record_model = is_ar_model;
-            cls.default_scoped = crate::lower::default_scope::default_scope(model).is_some();
+            let composite = app.schema.tables.get(&model.table.0)
+                .and_then(|table| crate::lower::composite_key::columns(model, table))
+                .map(|columns| crate::lower::composite_key::key_ty(&columns));
+            // Not only for a default scope: SQL written here at compile time knows one key column.
+            cls.default_scoped = crate::lower::default_scope::default_scope(model).is_some() || composite.is_some();
             cls.coded_columns = crate::lower::serialize::coded_serialize_decls(model).into_iter().map(|d| d.column).collect();
             cls.attributes = model.attributes.clone();
             cls.primary_key = model.primary_key.clone().or_else(|| app.schema.tables.get(&model.table.0)
@@ -419,6 +423,7 @@ impl Analyzer {
                 .primary_key
                 .as_ref()
                 .and_then(|name| model.attributes.fields.get(name).cloned())
+                .or_else(|| composite.clone())
                 .unwrap_or(Ty::Int);
 
             // AR class-method signatures sourced from the shared
@@ -476,7 +481,10 @@ impl Analyzer {
             cls.class_methods.insert(Symbol::from("connection_pool"), Ty::Untyped);
             cls.class_methods.insert(Symbol::from("establish_connection"), Ty::Untyped);
             cls.class_methods.insert(Symbol::from("table_name"), Ty::Str);
-            cls.class_methods.insert(Symbol::from("primary_key"), Ty::Str);
+            cls.class_methods.insert(
+                Symbol::from("primary_key"),
+                if composite.is_some() { Ty::Array { elem: std::sync::Arc::new(Ty::Str) } } else { Ty::Str },
+            );
             // Runtime `Base.generate_unique_secure_token(length)`; the
             // `length:` keyword is lowered by `lower::secure_token`.
             if token_generators.contains(&model.name) {

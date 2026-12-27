@@ -180,6 +180,12 @@ impl<'a> BodyTyper<'a> {
         })
     }
 
+    /// `find([1, 2])` of a model keyed on several columns: the list is one key, not two.
+    fn one_composite_key(&self, model: &ClassId, args: &[Expr]) -> bool {
+        self.classes().get(model).is_some_and(|cls| matches!(cls.class_methods.get(&Symbol::from("primary_key")), Some(Ty::Array { .. })))
+            && !matches!(args.first().and_then(|a| a.ty.as_ref()), Some(Ty::Array { elem }) if matches!(&**elem, Ty::Array { .. } | Ty::Tuple { .. }))
+    }
+
     /// `pluck(:col)` / `pick(:col)` on a relation over a known model.
     ///
     /// The class-side registration in `analyze/mod.rs` types these
@@ -3686,7 +3692,9 @@ impl<'a> BodyTyper<'a> {
             Some(Ty::Array { .. }) if method.as_str() == "*" && matches!(args, [sep] if sep.ty == Some(Ty::Str)) => Ty::Str,
             Some(Ty::Array { elem }) => {
                 let elem: &Ty = elem;
-                if is_model_relation_elem(elem) && (array_find(method, args, block_ret) || creates_rows(method, args)) {
+                if is_model_relation_elem(elem)
+                    && (array_find(method, args, block_ret) && !matches!(elem, Ty::Class { id, .. } if self.one_composite_key(id, args)) || creates_rows(method, args))
+                {
                     return Ty::Array { elem: std::sync::Arc::new(elem.clone()) };
                 }
                 // A relation delegates scope/builder calls to its element
@@ -3915,7 +3923,10 @@ impl<'a> BodyTyper<'a> {
                 if let Some(t) = self.column_projection(of, method, args) {
                     return t;
                 }
-                if counted_first_last(method, args) || array_find(method, args, block_ret) || creates_rows(method, args) {
+                if counted_first_last(method, args)
+                    || array_find(method, args, block_ret) && !self.one_composite_key(of, args)
+                    || creates_rows(method, args)
+                {
                     return Ty::Array {
                         elem: std::sync::Arc::new(Ty::Class { id: of.clone(), args: vec![].into() }),
                     };

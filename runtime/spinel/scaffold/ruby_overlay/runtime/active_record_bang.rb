@@ -261,13 +261,13 @@ module ActiveRecord
       my_id = id
       other_id = other.id
       return false unless my_id == other_id
-      (!my_id.nil? && my_id != 0 && my_id != "") || (_equality_key? && other._equality_key?)
+      _key_given?(my_id) || (_equality_key? && other._equality_key?)
     end
     alias eql? ==
 
     def hash
       my_id = id
-      if (!my_id.nil? && my_id != 0 && my_id != "") || persisted? || destroyed?
+      if _key_given?(my_id) || persisted? || destroyed?
         self.class.hash ^ my_id.hash
       else
         super
@@ -285,7 +285,13 @@ module ActiveRecord
     end
 
     def _equality_key?
-      persisted? || destroyed? || !(id.nil? || id == 0 || id == "")
+      persisted? || destroyed? || _key_given?(id)
+    end
+
+    # A key of several columns is a list, and one with a nil part names no record.
+    def _key_given?(key)
+      return false if key.nil? || key == 0 || key == ""
+      !key.is_a?(Array) || !key.include?(nil)
     end
   
     # Rails' `errors[attribute]` asked with a name the lowering does not see (`object.errors[attribute_name]` in a

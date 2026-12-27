@@ -4749,6 +4749,10 @@ fn key_composite_tables(app: &mut App) -> IngestResult<()> {
         if table.primary_key_columns.is_empty() {
             continue;
         }
+        // The model's own list is its key, whatever the table's is.
+        if crate::lower::composite_key::columns(model, table).is_some() {
+            continue;
+        }
         match declared(model) {
             Some(key) if table.columns.iter().any(|c| c.name == key) => keyed.push((table.name.clone(), key)),
             _ => {

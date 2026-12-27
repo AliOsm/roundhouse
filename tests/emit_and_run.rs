@@ -657,6 +657,10 @@ mod activerecord_import_app;
 mod activerecord_import;
 #[path = "emit_and_run/relation_parts.rs"]
 mod relation_parts;
+#[path = "support/composite_key_app.rs"]
+mod composite_key_app;
+#[path = "emit_and_run/composite_key.rs"]
+mod composite_key;
 #[path = "support/optimistic_locking_app.rs"]
 mod optimistic_locking_app;
 #[path = "emit_and_run/optimistic_locking.rs"]
