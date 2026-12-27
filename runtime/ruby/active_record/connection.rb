@@ -1065,7 +1065,7 @@ module ActiveRecord
       return false if id.nil?
       # Conditions, not a key (Rails' `exists?(name: "x")`): the Relation
       # answers them, through the default scope when the model has one.
-      return all.exists?(id) if id.is_a?(Hash)
+      return all.exists?(id) if id.is_a?(Hash) || id.is_a?(Array)
       if _read_through_relation?
         key = _cast_primary_key(id)
         return false if key.nil?
@@ -3607,6 +3607,11 @@ module ActiveRecord
       self.class.schema_columns.each { |c| missing << c unless row.key?(c.to_s) || c.to_s == primary_key }
       @__unloaded_columns = missing unless missing.empty?
       nil
+    end
+
+    # What `saved_change_to_id?(from: nil)` asks (`lower::dirty_predicate_kwargs`): nil after the save that gave the id.
+    def id_previously_was
+      id_previously_changed? ? nil : id
     end
 
     def has_attribute?(name)

@@ -131,6 +131,7 @@ module ActiveRecord
     end
 
     def self._escape_sql_bind(value)
+      value = value.to_a if value.is_a?(Set)
       if value.is_a?(Array)
         value.empty? ? "NULL" : value.map { |v| _escape_sql_bind(v) }.join(", ")
       elsif value.is_a?(ActiveRecord::Relation)
@@ -154,7 +155,7 @@ module ActiveRecord
         idx = 1
         while idx < statement.length
           v = statement[idx]
-          if v.is_a?(Array) || v.is_a?(ActiveRecord::Base) || v.is_a?(ActiveRecord::Relation)
+          if v.is_a?(Array) || v.is_a?(Set) || v.is_a?(ActiveRecord::Base) || v.is_a?(ActiveRecord::Relation)
             has_special = true
             break
           end

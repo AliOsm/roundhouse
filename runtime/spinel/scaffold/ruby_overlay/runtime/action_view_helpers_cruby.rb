@@ -29,7 +29,8 @@ module ActionView
 
     # One scan with the pattern the gsub that follows uses.
     def self.needs_url_escape?(s)
-      s.match?(URL_ESCAPE_PATTERN)
+      # Rails escapes the bytes of an invalid String too, where `match?` raises.
+      !s.valid_encoding? || s.match?(URL_RESERVED_CHAR)
     end
 
     # Skip redundant `include?("\"")` after `CGI.escapeHTML` for ordinary
