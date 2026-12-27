@@ -1238,7 +1238,7 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     ran!("transaction_ground");
     diags.extend(generated_write_guard::apply(app));
     ran!("generated_write_guard");
-    column_ops::apply_column_ops_lowering(app);
+    column_ops::apply_column_ops_lowering(app, target);
     ran!("column_ops");
     signed_id::apply_signed_id_lowering(app);
     ran!("signed_id");

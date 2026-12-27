@@ -5921,10 +5921,156 @@ fn bound_clause(col: &str, op: &str, bound: &Expr, binds: &mut Vec<Expr>, runtim
 /// `join_fragment` turns into a raise naming the association. Half a
 /// join would silently answer the wrong rows — the same standard the
 /// single-hop form has always held.
-fn join_spec_sql(model: &ClassId, spec: &Expr, kind: &str, ctx: &Ctx) -> Option<String> {
+/// What one `joins` has joined so far.
+#[derive(Default)]
+struct JoinsSeen {
+    tables: crate::det::HashSet<String>,
+    /// The alias of each association joined from a table: Rails joins `joins(:a, a: :b)`'s `a` once.
+    paths: crate::det::HashMap<(String, Symbol), Option<String>>,
+}
+
+fn unique_join_alias(
+    assoc_name: &str,
+    from_table: &str,
+    seen_tables: &crate::det::HashSet<String>,
+) -> String {
+    let base = format!("{}_{}", crate::naming::pluralize(assoc_name), from_table);
+    if !seen_tables.contains(&base) {
+        return base;
+    }
+    let mut n = 2usize;
+    loop {
+        let candidate = format!("{base}_{n}");
+        if !seen_tables.contains(&candidate) {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+fn single_join_sql(
+    model: &ClassId,
+    assoc: &Symbol,
+    kind: &str,
+    parent_alias: Option<&str>,
+    seen: &mut JoinsSeen,
+    ctx: &Ctx,
+) -> Option<(String, Option<String>)> {
+    let tail = ctx.assocs.join_tail(model, assoc)?;
+    let target_table = ctx.assocs.assoc_table(model, assoc).map(|s| s.as_str().to_string());
+    let from_table = ctx.assocs.table_for(model);
+    let from_ref = parent_alias.unwrap_or(&from_table);
+    let path = (from_ref.to_string(), assoc.clone());
+    if let Some(alias) = seen.paths.get(&path) {
+        return Some((String::new(), alias.clone()));
+    }
+    let seen_tables = &mut seen.tables;
+
+    if let Some(ref tt) = target_table
+        && !tail.contains(" JOIN ")
+        && let Some((lhs_table, cond)) = tail.split_once(" ON ")
+        && lhs_table == tt
+        && let Some((lhs_col, rhs_col)) = cond.split_once(" = ")
+    {
+        let dup = seen_tables.contains(tt);
+        if dup || from_ref != from_table {
+            let active_alias = if dup {
+                unique_join_alias(assoc.as_str(), &from_table, seen_tables)
+            } else {
+                tt.clone()
+            };
+            seen_tables.insert(active_alias.clone());
+            let new_lhs_col = if dup {
+                lhs_col
+                    .strip_prefix(&format!("{tt}."))
+                    .map(|col| format!("{active_alias}.{col}"))
+                    .unwrap_or_else(|| lhs_col.to_string())
+            } else {
+                lhs_col.to_string()
+            };
+            // The scope's conditions after the key name the target's table too.
+            let (rhs_col, scope) = rhs_col.split_once(" AND ").map_or((rhs_col, String::new()), |(key, scope)| {
+                let scope = if dup { requalify(scope, tt, &active_alias) } else { scope.to_string() };
+                (key, format!(" AND {scope}"))
+            });
+            let new_rhs_col = if from_ref != from_table {
+                rhs_col
+                    .strip_prefix(&format!("{from_table}."))
+                    .map(|col| format!("{from_ref}.{col}"))
+                    .unwrap_or_else(|| rhs_col.to_string())
+            } else {
+                rhs_col.to_string()
+            };
+            let table_clause = if dup { format!("{tt} {active_alias}") } else { tt.clone() };
+            let sql = format!("{kind} {table_clause} ON {new_lhs_col} = {new_rhs_col}{scope}");
+            seen.paths.insert(path, Some(active_alias.clone()));
+            return Some((sql, Some(active_alias)));
+        }
+    }
+    if from_ref != from_table && tail.contains(" JOIN ") {
+        if let Some((head_before_on, after_on)) = tail.split_once(" ON ")
+            && let Some((lhs_col, after_eq)) = after_on.split_once(" = ")
+            && let Some(rest_after_owner) = after_eq.strip_prefix(&format!("{from_table}."))
+        {
+            if let Some(tt) = target_table {
+                seen_tables.insert(tt);
+            }
+            seen.paths.insert(path, None);
+            let rewritten = format!("{head_before_on} ON {lhs_col} = {from_ref}.{rest_after_owner}");
+            return Some((format!("{kind} {rewritten}"), None));
+        }
+    }
+    if let Some(tt) = target_table {
+        seen_tables.insert(tt);
+    }
+    seen.paths.insert(path, None);
+    Some((format!("{kind} {tail}"), None))
+}
+
+/// `sql` with `table.` read as `alias.`, outside its quoted text.
+fn requalify(sql: &str, table: &str, alias: &str) -> String {
+    let (plain, quoted) = (format!("{table}."), format!("\"{table}\"."));
+    sql.split('\'')
+        .enumerate()
+        .map(|(i, part)| {
+            if i % 2 == 1 {
+                return part.to_string();
+            }
+            let part = part.replace(&quoted, &format!("{alias}."));
+            let mut out = String::new();
+            let mut rest = part.as_str();
+            while let Some(at) = rest.find(&plain) {
+                let whole = !rest[..at].ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_' || c == '"');
+                out.push_str(&rest[..at]);
+                out.push_str(if whole { alias } else { table });
+                out.push('.');
+                rest = &rest[at + plain.len()..];
+            }
+            out + rest
+        })
+        .collect::<Vec<_>>()
+        .join("'")
+}
+
+fn push_join(out: &mut String, sql: &str) {
+    if !out.is_empty() && !sql.is_empty() {
+        out.push(' ');
+    }
+    out.push_str(sql);
+}
+
+fn join_spec_sql_with_seen(
+    model: &ClassId,
+    spec: &Expr,
+    kind: &str,
+    parent_alias: Option<&str>,
+    seen: &mut JoinsSeen,
+    ctx: &Ctx,
+) -> Option<String> {
     match &*spec.node {
         ExprNode::Lit { value: Literal::Sym { value } } => {
-            Some(format!("{kind} {}", ctx.assocs.join_tail(model, value)?))
+            let (sql, _) = single_join_sql(model, value, kind, parent_alias, seen, ctx)?;
+            Some(sql)
         }
         ExprNode::Hash { entries, .. } if !entries.is_empty() => {
             let mut out = String::new();
@@ -5932,24 +6078,17 @@ fn join_spec_sql(model: &ClassId, spec: &Expr, kind: &str, ctx: &Ctx) -> Option<
                 let ExprNode::Lit { value: Literal::Sym { value: name } } = &*k.node else {
                     return None;
                 };
-                let head = ctx.assocs.join_tail(model, name)?;
+                let (head_sql, next_alias) = single_join_sql(model, name, kind, parent_alias, seen, ctx)?;
                 let next = ctx.assocs.assoc_target(model, name)?.clone();
-                if !out.is_empty() {
-                    out.push(' ');
-                }
-                out.push_str(&format!("{kind} {head}"));
-                out.push(' ');
-                out.push_str(&join_spec_sql(&next, v, kind, ctx)?);
+                push_join(&mut out, &head_sql);
+                push_join(&mut out, &join_spec_sql_with_seen(&next, v, kind, next_alias.as_deref(), seen, ctx)?);
             }
             Some(out)
         }
         ExprNode::Array { elements, .. } if !elements.is_empty() => {
             let mut out = String::new();
             for el in elements {
-                if !out.is_empty() {
-                    out.push(' ');
-                }
-                out.push_str(&join_spec_sql(model, el, kind, ctx)?);
+                push_join(&mut out, &join_spec_sql_with_seen(model, el, kind, parent_alias, seen, ctx)?);
             }
             Some(out)
         }
@@ -6179,8 +6318,10 @@ fn lower_relation_args(
     match canonical {
         "joins" | "left_outer_joins" | "left_joins" => {
             let kind = if canonical == "joins" { "INNER JOIN" } else { "LEFT OUTER JOIN" };
+            let mut seen = JoinsSeen::default();
+            seen.tables.insert(ctx.assocs.table_for(model));
             for a in args {
-                if let Some(sql) = join_spec_sql(model, a, kind, ctx) {
+                if let Some(sql) = join_spec_sql_with_seen(model, a, kind, None, &mut seen, ctx) {
                     *a.node = join_sql_node(a.span, sql);
                     a.ty = Some(crate::ty::Ty::Str);
                 }
@@ -6466,20 +6607,21 @@ fn hoist_nested_association_tables(model: &ClassId, entries: &mut Vec<(Expr, Exp
 /// that name. Both spellings come from the registry, so the match is on
 /// the exact string this pass generated — a hand-written join string
 /// (or a chain with no join at all) is left alone.
-fn alias_join_in_chain(expr: &mut Expr, plain: &str, aliased: &str) -> bool {
+fn alias_join_in_chain(expr: &mut Expr, plain: &str, aliased: &str, own_table: &dyn Fn(&str) -> Option<String>) -> bool {
     let ExprNode::Send { recv, method, args, .. } = &mut *expr.node else { return false };
     if matches!(method.as_str(), "joins" | "joins!" | "left_outer_joins" | "left_joins") {
         let kind = if method.as_str().starts_with("joins") { "INNER JOIN" } else { "LEFT OUTER JOIN" };
         for a in args.iter_mut() {
             let ExprNode::Lit { value: Literal::Str { value } } = &mut *a.node else { continue };
-            if *value == format!("{kind} {plain}") {
+            // Over the model's own table the join was written under an alias already.
+            if *value == format!("{kind} {plain}") || own_table(kind).as_ref() == Some(value) {
                 *value = format!("{kind} {aliased}");
                 return true;
             }
         }
     }
     match recv {
-        Some(r) => alias_join_in_chain(r, plain, aliased),
+        Some(r) => alias_join_in_chain(r, plain, aliased, own_table),
         None => false,
     }
 }
@@ -6494,7 +6636,12 @@ fn apply_join_aliases(recv: &mut Expr, model: &ClassId, aliases: &[Symbol], ctx:
         else {
             continue;
         };
-        if !alias_join_in_chain(recv, plain, aliased) {
+        let own_table = |kind: &str| {
+            let mut seen = JoinsSeen::default();
+            seen.tables.insert(ctx.assocs.table_for(model));
+            single_join_sql(model, assoc, kind, None, &mut seen, ctx).map(|(sql, _)| sql)
+        };
+        if !alias_join_in_chain(recv, plain, aliased, &own_table) {
             unapplied.push(assoc.clone());
         }
     }

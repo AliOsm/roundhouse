@@ -2274,8 +2274,8 @@ pub(crate) fn params_source_class(
             }
         }
     }
-    if let ExprNode::Send { recv: None, method, args, block: None, .. } = &*expr.node {
-        if args.is_empty() {
+    if let ExprNode::Send { recv, method, args, block: None, .. } = &*expr.node {
+        if recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef)) && args.is_empty() {
             return helpers.get(method).cloned();
         }
     }
