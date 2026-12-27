@@ -33,5 +33,17 @@ fn a_dependent_that_a_hook_precedes_is_reported() {
             silent.push(what);
         }
     }
+    let photos = |options: &str| format!("class TicketItem < Item\n  has_many :photos{options}\nend\n");
+    for (what, ticket) in [
+        ("a reopened class", format!("class TicketItem < Item\n{hook}end\n\nclass TicketItem < Item\n  has_many :photos, dependent: :destroy\nend\n")),
+        ("a block's include", photos(" do\n    include Keeping\n  end")),
+        ("an owner's scope", photos(", ->(item) { where(name: item.name) }, dependent: :delete_all")),
+        ("a scope", photos(", -> { where(name: \"p\") }, dependent: :destroy")),
+        ("an inverse's key", photos(", inverse_of: :parent")),
+    ] {
+        if !errors(ticket, plain).contains("has_many") {
+            silent.push(what);
+        }
+    }
     assert!(silent.is_empty(), "{silent:?}");
 }

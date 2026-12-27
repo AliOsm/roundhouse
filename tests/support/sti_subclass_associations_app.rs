@@ -16,7 +16,7 @@ pub fn app() -> Overlay {
         .write("app/models/vip_item.rb", "class VipItem < TicketItem\nend\n")
         .write("app/models/plain_item.rb", "class PlainItem < Item\nend\n")
         .write("app/models/loose_item.rb", "class LooseItem < Item\n  has_many :notes, class_name: \"Photo\", foreign_key: :item_id, dependent: :nullify\nend\n")
-        .write("app/models/coded_item.rb", "class CodedItem < Item\n  has_many :shots, class_name: \"Photo\", foreign_key: :item_id, primary_key: :code, dependent: :delete_all\n  has_many :files, -> { where(name: \"mine\") }, class_name: \"Upload\", as: :owner, dependent: :delete_all\nend\n")
+        .write("app/models/coded_item.rb", "class CodedItem < Item\n  has_many :shots, class_name: \"Photo\", foreign_key: :item_id, primary_key: :code, dependent: :delete_all\n  has_many :files, -> { where(name: \"mine\") }, class_name: \"Upload\", as: :owner\nend\n")
         .write("app/models/held_item.rb", "class HeldItem < Item\n  has_many :seats, foreign_key: :ticket_item_id, dependent: :restrict_with_error\n  has_one :record, class_name: \"Photo\", foreign_key: :item_id, dependent: :destroy\nend\n")
         .write("app/models/item_run.rb", RUN)
 }
@@ -77,7 +77,7 @@ const RUN: &str = r#"class ItemRun
     coded.files.create!(name: "mine")
     Upload.create!(name: "other", owner_type: "Item", owner_id: coded.id)
     coded.destroy
-    lines = [Photo.where(name: "coded").count, Upload.where(name: ["mine", "other"]).pluck(:name)]
+    lines = [Photo.where(name: "coded").count, coded.files.map(&:name)]
     held = HeldItem.create!(name: "r")
     seat = Seat.create!(ticket_item_id: held.id)
     lines << [held.destroy, held.errors.full_messages]
@@ -92,7 +92,7 @@ end
 "#;
 
 pub const SCRIPT: &str = r#"got = ItemRun.lines
-want = [true, "Item", ["p"], 1, [3, 2, 2], [["same id"], ["same id"], 1], [nil], [true, true, 1], 0, ["other"], [false, ["Cannot delete record because dependent seats exist"]], ["second"], 0]
+want = [true, "Item", ["p"], 1, [3, 2, 2], [["same id"], ["same id"], 1], [nil], [true, true, 1], 0, ["mine"], [false, ["Cannot delete record because dependent seats exist"]], ["second"], 0]
 raise got.inspect unless got == want
 puts "subclass associations passed"
 "#;

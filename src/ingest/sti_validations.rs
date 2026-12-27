@@ -20,8 +20,9 @@
 //! its record is saved (`touch:`, `counter_cache:`, `default:`), stays reported.
 //!
 //! A `has_many` or `has_one` goes there with its key named after the subclass, as Rails names it, and its `dependent:` acts for
-//! the subclass's records alone (`Model::dependent_guards`). One through another or with an extension block stays reported, as
-//! do a `has_one` that deletes or nullifies and a `dependent:` that a hook of the subclass's precedes ([`hooked_before`]).
+//! the subclass's records alone (`Model::dependent_guards`). One through another or with a block stays reported, as do a
+//! defaulted key under `inverse_of:`, a `has_one` that deletes or nullifies, and a `dependent:` with a scope or that a hook of
+//! the subclass's precedes ([`hooked_before`]).
 //!
 //! So does a `scope`: called on the subclass, a model's scope is limited to the subclass's rows (`lower::sti_scope`).
 //! Neither for a table with no `type`, where a row does not say which class it is.
@@ -106,10 +107,12 @@ pub(super) fn harvest(source: &[u8], file: &str) -> Vec<Harvested> {
                 }
                 continue;
             }
-            if let [ModelBodyItem::Association { assoc: Association::HasMany { scope: Some(scope), .. } | Association::HasOne { scope: Some(scope), .. }, .. }] = got.as_slice()
-                && names_any(scope, &own)
-            {
-                continue;
+            if let [ModelBodyItem::Association { assoc: Association::HasMany { scope, .. } | Association::HasOne { scope, .. }, .. }] = got.as_slice() {
+                // Not by what was read of them: a block's `include` and a scope that takes the owner leave nothing.
+                let lambda = call.arguments().is_some_and(|args| args.arguments().iter().skip(1).any(|arg| arg.as_keyword_hash_node().is_none()));
+                if call.block().is_some() || (lambda && scope.is_none()) || scope.as_ref().is_some_and(|scope| names_any(scope, &own)) {
+                    continue;
+                }
             }
             if let [ModelBodyItem::Association { assoc: assoc @ Association::BelongsTo { .. }, .. }] = got.as_slice() {
                 // `message: :required`, as Rails' builder writes it.
@@ -124,7 +127,7 @@ pub(super) fn harvest(source: &[u8], file: &str) -> Vec<Harvested> {
             items.extend(got);
             calls.push((start as u32, end as u32));
         }
-        let hooks = Hooks::of(&stmts);
+        let hooks = Hooks::of(&stmts, file);
         if !items.is_empty() || !scopes.is_empty() || !hooks.destroy.is_empty() || !hooks.mixins.is_empty() {
             crate::dialect::replace_validation_callbacks(&mut items);
             let items = items.into_iter().map(|item| guarded(item, &guard)).collect();
@@ -173,11 +176,19 @@ fn is_declaration(item: &ModelBodyItem) -> bool {
             assoc: Association::BelongsTo { polymorphic: false, touch: None, counter_cache: None, default: None, .. }, ..
         } => true,
         ModelBodyItem::Association {
-            assoc: Association::HasMany { through: None, dependent, extension, .. }, ..
-        } => extension.is_empty() && !matches!(dependent, Dependent::DestroyAsync),
+            assoc: Association::HasMany { through: None, dependent, scope, inverse_of, foreign_key_explicit, .. }, ..
+        } => {
+            // Not with a scope: one the lowering cannot attach would delete the rows it leaves out.
+            keyed(inverse_of, *foreign_key_explicit) && (matches!(dependent, Dependent::None) || (scope.is_none() && !matches!(dependent, Dependent::DestroyAsync)))
+        }
         // Not one that deletes or nullifies: Rails does that to the one record, and the model's own takes every row of the key.
-        ModelBodyItem::Association { assoc: Association::HasOne { through: None, dependent, .. }, .. } => {
-            matches!(dependent, Dependent::None | Dependent::Destroy | Dependent::RestrictWithError | Dependent::RestrictWithException)
+        ModelBodyItem::Association { assoc: Association::HasOne { through: None, dependent, scope, inverse_of, foreign_key_explicit, .. }, .. } => {
+            keyed(inverse_of, *foreign_key_explicit)
+                && match dependent {
+                    Dependent::None => true,
+                    Dependent::Destroy | Dependent::RestrictWithError | Dependent::RestrictWithException => scope.is_none(),
+                    _ => false,
+                }
         }
         ModelBodyItem::Scope { .. } => true,
         ModelBodyItem::Unknown { expr, .. } => {
@@ -203,7 +214,7 @@ fn limit_dependents(h: &mut Harvested, model: &mut crate::dialect::Model) {
 
 /// Whether a hook of the subclass, or of a class between it and the model, runs before the `dependent:` at `start` in Rails:
 /// it would run after it here, on rows that are gone.
-fn hooked_before(app: &App, hooks: &crate::det::HashMap<String, Hooks>, class: &ClassId, model: &ClassId, start: u32) -> bool {
+fn hooked_before(app: &App, hooks: &[(String, Hooks)], class: &ClassId, model: &ClassId, (file, start): (u32, u32)) -> bool {
     let carries = |module: &String| {
         app.concern_model_items.iter().chain(&app.concern_prepended_items).any(|(id, items)| {
             let named = id.0.as_str() == module || id.0.as_str().ends_with(&format!("::{module}")) || module.ends_with(&format!("::{}", id.0.as_str()));
@@ -220,8 +231,9 @@ fn hooked_before(app: &App, hooks: &crate::det::HashMap<String, Hooks>, class: &
     };
     let mut at = class.0.as_str().to_string();
     for _ in 0..32 {
-        if let Some(hooks) = hooks.get(&at) {
-            let first = at != class.0.as_str();
+        // Each opening's: which of two files loads first is not known.
+        for hooks in hooks.iter().filter(|(name, _)| *name == at).map(|(_, hooks)| hooks) {
+            let first = at != class.0.as_str() || hooks.file != file;
             if hooks.destroy.iter().any(|hook| first || *hook < start) || hooks.mixins.iter().any(|(hook, module)| (first || *hook < start) && carries(module)) {
                 return true;
             }
@@ -238,13 +250,14 @@ fn hooked_before(app: &App, hooks: &crate::det::HashMap<String, Hooks>, class: &
 /// Where a class body declares what may run before a `dependent:`, a `prepend: true` counted from its start.
 #[derive(Clone, Default)]
 struct Hooks {
+    file: u32,
     destroy: Vec<u32>,
     mixins: Vec<(u32, String)>,
 }
 
 impl Hooks {
-    fn of(stmts: &[ruby_prism::Node<'_>]) -> Self {
-        let mut hooks = Hooks::default();
+    fn of(stmts: &[ruby_prism::Node<'_>], file: &str) -> Self {
+        let mut hooks = Hooks { file: super::sources::file_id(file).0, ..Hooks::default() };
         for call in stmts.iter().filter_map(|stmt| stmt.as_call_node()).filter(|call| call.receiver().is_none()) {
             let start = call.location().start_offset() as u32;
             let args: Vec<_> = call.arguments().map(|args| args.arguments().iter().collect()).unwrap_or_default();
@@ -261,6 +274,11 @@ impl Hooks {
         }
         hooks
     }
+}
+
+/// Whether the key is known here: a defaulted one under `inverse_of:` is the inverse's, which another file may name.
+fn keyed(inverse_of: &Option<Symbol>, explicit: bool) -> bool {
+    explicit || inverse_of.is_none()
 }
 
 /// `item`, run only when `guard` holds (and its own `if:` too).
@@ -373,7 +391,7 @@ fn decline_shared_names(app: &App, placed: &mut [(usize, usize, Harvested)]) {
         .flat_map(|(_, i, h)| h.scopes.iter().filter_map(|(item, _)| Some((*i, h.class.clone(), scope_name(item)?))).collect::<Vec<_>>())
         .collect();
     let sti = crate::lower::sti_scope::sti_bases_during_ingest(app);
-    let hooks: crate::det::HashMap<String, Hooks> = placed.iter().map(|(_, _, h)| (h.class.0.to_string(), h.hooks.clone())).collect();
+    let hooks: Vec<(String, Hooks)> = placed.iter().map(|(_, _, h)| (h.class.0.to_string(), h.hooks.clone())).collect();
     for (_, i, h) in placed.iter_mut() {
         let model = &app.models[*i];
         let class = h.class.clone();
@@ -412,14 +430,15 @@ fn decline_shared_names(app: &App, placed: &mut [(usize, usize, Harvested)]) {
                 || model.methods().any(|m| m.name == *assoc.name())
                 || all.iter().any(|(at, class, other)| at == i && *class != h.class && other.name() == assoc.name())
         };
-        let late = |assoc: &Association, start: u32| {
+        let file = h.hooks.file;
+        let late = |assoc: &Association, at: (u32, u32)| {
             matches!(assoc, Association::HasMany { dependent, .. } | Association::HasOne { dependent, .. } if !matches!(dependent, Dependent::None))
-                && hooked_before(app, &hooks, &class, &model.name, start)
+                && hooked_before(app, &hooks, &class, &model.name, at)
         };
         let declined: Vec<_> = h
             .items
             .iter()
-            .filter(|item| matches!(item, ModelBodyItem::Association { assoc, .. } if taken(assoc) || late(assoc, item.span().start)))
+            .filter(|item| matches!(item, ModelBodyItem::Association { assoc, .. } if taken(assoc) || late(assoc, (file, item.span().start))))
             .map(ModelBodyItem::span)
             .collect();
         h.items.retain(|item| !declined.contains(&item.span()));
