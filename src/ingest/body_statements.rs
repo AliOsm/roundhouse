@@ -184,15 +184,16 @@ fn binds_its_locals(expr: &Expr, bound: &mut Vec<String>) -> bool {
         ExprNode::Lambda { params, rest_param, extra_params, block_param, body, .. } => {
             let depth = bound.len();
             bound.extend(params.iter().map(|p| p.as_str().to_string()));
-            // A default sees only what is declared before it: in `->(k = seed, seed = 1)`
+            // A default sees itself and what is declared before it: in `->(k = seed, seed = 1)`
             // the first `seed` is the body's local. Keywords come after the rest.
             let mut ok = true;
             for p in extra_params {
                 if p.keyword {
                     bound.extend(rest_param.iter().map(|r| r.as_str().to_string()));
                 }
-                ok = ok && p.default.as_ref().is_none_or(|d| binds_its_locals(d, bound));
+                // Its own name too: `->(k = -> { k })` reads the parameter.
                 bound.push(p.name.as_str().to_string());
+                ok = ok && p.default.as_ref().is_none_or(|d| binds_its_locals(d, bound));
             }
             bound.extend(rest_param.iter().chain(block_param).map(|p| p.as_str().to_string()));
             ok = ok && binds_its_locals(body, bound);
