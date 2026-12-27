@@ -209,8 +209,15 @@ def work_verdict(directory):
     line = f"Compile work on real-blog: {giga(baseline['units'])} to {giga(candidate['units'])} units ({(ratio - 1) * 100:+.1f}%)."
     if ratio <= WORK_GROWTH_LIMIT:
         return None, "", line
+    # Not the named steps alone: they count under half of the work, and a growth of 2.58G once showed as three steps of 0.02G
+    # while the steps' own sum fell. What no step counts is one more row, and a step only one revision names is one too.
+    steps = {*baseline["steps"], *candidate["steps"]}
+    uncounted = lambda work: work["units"] - sum(work["steps"].values())
     grown = sorted(
-        ((candidate["steps"].get(step, 0) - units, step) for step, units in baseline["steps"].items()),
+        [
+            *((candidate["steps"].get(step, 0) - baseline["steps"].get(step, 0), step) for step in steps),
+            (uncounted(candidate) - uncounted(baseline), "what no step counts"),
+        ],
         reverse=True,
     )[:3]
     most = ", ".join(f"{step} +{giga(delta)}" for delta, step in grown if delta > 0)

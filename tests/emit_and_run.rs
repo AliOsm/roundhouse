@@ -279,6 +279,10 @@ mod attribute_present;
 mod has_one_replace_app;
 #[path = "emit_and_run/has_one_replace.rs"]
 mod has_one_replace;
+#[path = "support/association_reader_override_app.rs"]
+mod association_reader_override_app;
+#[path = "emit_and_run/association_reader_override.rs"]
+mod association_reader_override;
 #[path = "support/find_by_sql_app.rs"]
 mod find_by_sql_app;
 #[path = "emit_and_run/find_by_sql.rs"]
@@ -24226,6 +24230,13 @@ mod integer_bind_key_object;
 mod sql_views_app;
 #[path = "emit_and_run/sql_views.rs"]
 mod sql_views;
+||||||| f43b690f0c6
+#[path = "support/run_callbacks_app.rs"]
+mod run_callbacks_app;
+#[path = "emit_and_run/run_callbacks.rs"]
+mod run_callbacks;
+#[path = "emit_and_run/own_run_callbacks.rs"]
+mod own_run_callbacks;
 #[path = "support/raise_undefined_app.rs"]
 mod raise_undefined_app;
 #[path = "emit_and_run/raise_undefined.rs"]
