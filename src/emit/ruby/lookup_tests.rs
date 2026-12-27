@@ -492,6 +492,15 @@ fn shadowed_framework_superclass_is_rooted_unless_scope_declares_it() {
         lexically_qualified("ActiveRecord::Base", &["Adapters", "ActiveRecord"], &custom, custom_scope),
         "ActiveRecord::Base"
     );
+    let mut aliased = models(1, false);
+    aliased.library_classes = classes(
+        "module Custom\n  class Parent\n  end\nend\nmodule Adapters\n  module ActiveRecord\n    Base = Custom::Parent\n  end\n  class Child < ActiveRecord::Base\n  end\nend\n",
+    );
+    let aliased_scope = ClassScope::from_slice(&aliased.library_classes);
+    assert_eq!(
+        lexically_qualified("ActiveRecord::Base", &["Adapters"], &aliased, aliased_scope),
+        "ActiveRecord::Base"
+    );
 }
 
 #[test]

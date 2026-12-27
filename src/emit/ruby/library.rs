@@ -19647,6 +19647,15 @@ fn is_framework_runtime_root(name: &str) -> bool {
 /// `Adapters::ActiveRecord::Model < ::ActiveRecord::Base`) unless that
 /// scope declares the full path itself. Any other undeclared name stays
 /// as written.
+fn assigns_constant_path(path: &str, app: &App, classes: ClassScope<'_>) -> bool {
+    let Some((owner, leaf)) = path.rsplit_once("::") else {
+        return false;
+    };
+    library_classes_named(owner, app, classes)
+        .into_iter()
+        .any(|lc| lc.constants.iter().any(|(c, _)| c.as_str() == leaf))
+}
+
 fn lexically_qualified(name: &str, scopes: &[&str], app: &App, classes: ClassScope<'_>) -> String {
     if name.starts_with("::") || scopes.is_empty() {
         return name.to_string();
@@ -19659,9 +19668,11 @@ fn lexically_qualified(name: &str, scopes: &[&str], app: &App, classes: ClassSco
     let Some(shadow_scope) = shadow_scope else {
         return name.to_string();
     };
+    let shadowed_full = format!("{shadow_scope}::{name}");
     if declares_constant_path(name, app, classes)
         || (is_framework_runtime_root(name)
-            && !declares_constant_path(&format!("{shadow_scope}::{name}"), app, classes))
+            && !declares_constant_path(&shadowed_full, app, classes)
+            && !assigns_constant_path(&shadowed_full, app, classes))
     {
         return format!("::{name}");
     }

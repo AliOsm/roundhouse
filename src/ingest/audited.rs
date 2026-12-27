@@ -55,9 +55,9 @@ pub(super) fn model_files<V: crate::vfs::Vfs + ?Sized>(vfs: &V, dir: &Path, lock
     };
     let Some((path, text)) = own else { return Vec::new() };
     let mut out = vec![(row, ROW.as_bytes().to_vec()), (path, text.into_bytes())];
-    let auditor = dir.join("app/models/audited/auditor.rb");
-    if !vfs.exists(&auditor) {
-        out.push((auditor, AUDITOR.as_bytes().to_vec()));
+    let auditor_instance_methods = dir.join("app/models/audited/auditor/audited_instance_methods.rb");
+    if !vfs.exists(&auditor_instance_methods) {
+        out.push((auditor_instance_methods, AUDITOR.as_bytes().to_vec()));
     }
     out
 }
