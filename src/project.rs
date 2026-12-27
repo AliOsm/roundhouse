@@ -8249,6 +8249,11 @@ fn apply_postgresql_tree(files: &mut Vec<(String, String)>, app: &App, target: R
         }
         main.1 = main.1.replace(sqlite, postgresql);
     }
+    // Not `Main.default_db_path`, which names SQLite's file.
+    const WORKER_SQLITE: &str = "Db.configure(Main.default_db_path) if defined?(Db)";
+    if let Some((_, puma)) = files.iter_mut().find(|(p, _)| p == "config/puma.rb") {
+        *puma = puma.replace(WORKER_SQLITE, "Db.configure(ENV.fetch(\"DATABASE_URL\", \"\")) if defined?(Db)");
+    }
 
     const TEST_SQLITE: &str = "Db.configure(_test_db_path)\n";
     const TEST_POSTGRESQL: &str = "# PostgreSQL (apply_postgresql_tree): the server DATABASE_URL names,\n\

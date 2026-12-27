@@ -274,6 +274,15 @@ fn boot_creates_the_extension_the_models_sql_calls() {
     }
 }
 
+/// A clustered Puma's worker opens the server's database again, not SQLite's file.
+#[test]
+fn a_puma_worker_connects_as_the_server_does() {
+    let schema = schema_rb("");
+    let worker = |yml: &str| read(&app(Some(yml), &schema).emit(BuildTarget::Ruby).0, "config/puma.rb");
+    let puma = worker(POSTGRESQL_DATABASE_YML);
+    assert!(puma.contains(r#"Db.configure(ENV.fetch("DATABASE_URL", "")) if defined?(Db)"#), "{puma}");
+}
+
 /// Folds one migration's `change` body, as the db/migrate walk does with
 /// no db/schema.rb, and returns the PostgreSQL boot DDL's schema and
 /// extension statements, in order.
