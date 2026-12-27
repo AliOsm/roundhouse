@@ -160,9 +160,10 @@ pub(super) fn fold_class_names<V: Vfs + ?Sized>(vfs: &V, dir: &Path, app: &mut A
         return;
     }
     let initializers = initializer_statements(vfs, dir, &[]);
+    let index = std::rc::Rc::new(EvalIndex::new(app));
     let mut answers: Vec<(Span, String)> = Vec::new();
     for (span, expr) in &pending {
-        let name = match Eval::new(app).answer_value(expr, &initializers) {
+        let name = match Eval::with_index(app, index.clone()).answer_value(expr, &initializers) {
             Ok(Val::Str(s)) | Ok(Val::Class(s)) => s.trim_start_matches("::").to_string(),
             _ => continue,
         };
@@ -385,15 +386,21 @@ const MODEL_VALIDATION_MACROS: &[&str] = &[
     "validates_associated",
 ];
 
+struct MethodIndex<'a> {
+    by_name: HashMap<&'a str, Vec<(usize, usize)>>,
+    method_missing_classes: HashSet<&'a str>,
+    model_method_names: HashSet<&'a str>,
+}
+
 /// Shared immutable lookup index and lazy analysis caches for `Eval`, built
 /// once per `App` and shared across `Eval` instances (`expand_model_mixin_macros`
 /// and multi-item loops) so large monoliths avoid repeated O(N) scans over
 /// `app.library_classes` and repeated AST traversals in `may_write_with`.
+/// Method-level maps are built lazily on first write-analysis use so read-only
+/// evaluations without write analysis do not pay O(methods).
 struct EvalIndex<'a> {
     by_class: HashMap<&'a str, Vec<usize>>,
-    by_name: HashMap<&'a str, Vec<(usize, usize)>>,
-    method_missing_classes: HashSet<&'a str>,
-    model_method_names: HashSet<&'a str>,
+    methods: std::cell::OnceCell<MethodIndex<'a>>,
     all_writes: std::cell::OnceCell<Option<HashSet<Tag>>>,
     ancestry: std::cell::RefCell<HashMap<String, Vec<String>>>,
     method_scans: std::cell::RefCell<HashMap<(usize, usize), std::rc::Rc<MethodScan>>>,
@@ -425,34 +432,40 @@ struct MethodScan {
 impl<'a> EvalIndex<'a> {
     fn new(app: &'a App) -> Self {
         let mut by_class: HashMap<&'a str, Vec<usize>> = HashMap::default();
-        let mut by_name: HashMap<&'a str, Vec<(usize, usize)>> = HashMap::default();
-        let mut method_missing_classes: HashSet<&'a str> = HashSet::default();
         for (ci, c) in app.library_classes.iter().enumerate() {
-            let cname = c.name.0.as_str();
-            by_class.entry(cname).or_default().push(ci);
-            for (mi, m) in c.methods.iter().enumerate() {
-                let mname = m.name.as_str();
-                by_name.entry(mname).or_default().push((ci, mi));
-                if mname == "method_missing" {
-                    method_missing_classes.insert(cname);
-                }
-            }
-        }
-        let mut model_method_names: HashSet<&'a str> = HashSet::default();
-        for model in &app.models {
-            for m in model.methods() {
-                model_method_names.insert(m.name.as_str());
-            }
+            by_class.entry(c.name.0.as_str()).or_default().push(ci);
         }
         EvalIndex {
             by_class,
-            by_name,
-            method_missing_classes,
-            model_method_names,
+            methods: std::cell::OnceCell::new(),
             all_writes: std::cell::OnceCell::new(),
             ancestry: std::cell::RefCell::new(HashMap::default()),
             method_scans: std::cell::RefCell::new(HashMap::default()),
         }
+    }
+
+    fn method_index(&self, classes: &'a [LibraryClass], models: &'a [crate::dialect::Model]) -> &MethodIndex<'a> {
+        self.methods.get_or_init(|| {
+            let mut by_name: HashMap<&'a str, Vec<(usize, usize)>> = HashMap::default();
+            let mut method_missing_classes: HashSet<&'a str> = HashSet::default();
+            for (ci, c) in classes.iter().enumerate() {
+                let cname = c.name.0.as_str();
+                for (mi, m) in c.methods.iter().enumerate() {
+                    let mname = m.name.as_str();
+                    by_name.entry(mname).or_default().push((ci, mi));
+                    if mname == "method_missing" {
+                        method_missing_classes.insert(cname);
+                    }
+                }
+            }
+            let mut model_method_names: HashSet<&'a str> = HashSet::default();
+            for model in models {
+                for m in model.methods() {
+                    model_method_names.insert(m.name.as_str());
+                }
+            }
+            MethodIndex { by_name, method_missing_classes, model_method_names }
+        })
     }
 }
 
@@ -2762,7 +2775,8 @@ impl<'a> Eval<'a> {
 
     // A class with `method_missing` may answer any name with any of its methods.
     fn answers_missing(&self, class: &str) -> bool {
-        self.ancestry(class).iter().any(|a| self.index.method_missing_classes.contains(a.as_str()))
+        let methods = self.index.method_index(self.classes, self.models);
+        self.ancestry(class).iter().any(|a| methods.method_missing_classes.contains(a.as_str()))
     }
 
     fn owner_tag(&self, c: &LibraryClass, m: &MethodDef) -> (String, bool) {
@@ -2773,6 +2787,7 @@ impl<'a> Eval<'a> {
     fn methods_named(&self, name: &str) -> impl Iterator<Item = (&'a LibraryClass, &'a MethodDef)> + '_ {
         let classes: &'a [LibraryClass] = self.classes;
         self.index
+            .method_index(self.classes, self.models)
             .by_name
             .get(name)
             .map_or(&[][..], Vec::as_slice)
@@ -2781,12 +2796,16 @@ impl<'a> Eval<'a> {
     }
 
     fn method_indices_named(&self, name: &str) -> &[(usize, usize)] {
-        self.index.by_name.get(name).map_or(&[][..], Vec::as_slice)
+        self.index
+            .method_index(self.classes, self.models)
+            .by_name
+            .get(name)
+            .map_or(&[][..], Vec::as_slice)
     }
 
     fn defines_program_method(&self, name: &str) -> bool {
         !self.method_indices_named(name).is_empty()
-            || self.index.model_method_names.contains(name)
+            || self.index.method_index(self.classes, self.models).model_method_names.contains(name)
             || self.evaled.values().flatten().any(|m| m.name.as_str() == name)
     }
 
@@ -3813,66 +3832,76 @@ pub(super) fn expand_load_time_definers(app: &mut App, sources: &[crate::span::S
     let mut carried: Vec<(ClassId, Span)> = Vec::new();
     let mut definers: HashSet<(String, String)> = HashSet::default();
     let mut kept: HashSet<(String, String)> = HashSet::default();
-    for (i, lc) in app.library_classes.iter().enumerate() {
-        let owner = lc.name.0.to_string();
-        for (j, call) in lc.unknown_calls.iter().enumerate() {
-            let ExprNode::Send { recv: Some(recv), method, args, block: None, .. } = &*call.node else { continue };
-            let ExprNode::Const { path } = &*recv.node else { continue };
-            if !args.iter().any(|a| matches!(&*a.node, ExprNode::SelfRef)) {
-                continue;
-            }
-            let written = path.iter().map(|p| p.as_str()).filter(|p| !p.is_empty()).collect::<Vec<_>>().join("::");
-            let mut scope = Some(owner.as_str());
-            let mut target = None;
-            while let Some(s) = scope {
-                let candidate = format!("{s}::{written}");
-                if app.library_classes.iter().any(|c| c.name.0.as_str() == candidate) {
-                    target = Some(candidate);
-                    break;
+    {
+        let index = std::rc::Rc::new(EvalIndex::new(app));
+        for (i, lc) in app.library_classes.iter().enumerate() {
+            let owner = lc.name.0.to_string();
+            for (j, call) in lc.unknown_calls.iter().enumerate() {
+                let ExprNode::Send { recv: Some(recv), method, args, block: None, .. } = &*call.node else { continue };
+                let ExprNode::Const { path } = &*recv.node else { continue };
+                if !args.iter().any(|a| matches!(&*a.node, ExprNode::SelfRef)) {
+                    continue;
                 }
-                scope = s.rsplit_once("::").map(|(outer, _)| outer);
-            }
-            let target = target.unwrap_or(written);
-            let Some(def) = app.library_classes.iter().filter(|c| c.name.0.as_str() == target).flat_map(|c| c.methods.iter()).find(|m| m.receiver == MethodReceiver::Class && m.name == *method) else {
-                continue;
-            };
-            let mut evals = false;
-            visit(&def.body, &mut |e| {
-                if let ExprNode::Send { method, .. } = &*e.node
-                    && matches!(method.as_str(), "class_eval" | "module_eval")
-                {
-                    evals = true;
-                }
-            });
-            if !evals {
-                continue;
-            }
-            let key = (target.clone(), method.to_string());
-            definers.insert(key.clone());
-            let mut eval = Eval::new(app);
-            let mut frame = Frame { this: Val::Class(owner.clone()), locals: HashMap::default(), block: None, scope: Some(owner.clone()) };
-            let ran = eval.value(call, &mut frame).is_ok()
-                && !eval.passed_over
-                && eval.unsure.is_empty()
-                && eval.cvars.is_empty()
-                && eval.written.keys().all(|(h, _)| matches!(h, Holder::Class(c) if *c == owner))
-                && eval.evaled.keys().all(|c| *c == owner)
-                && eval.singleton_attrs.iter().all(|(c, _, _)| *c == owner);
-            let in_class_methods = within_class_methods(sources, call.span, &owner);
-            let expansion = ran.then(|| expand_into(&owner, &eval, in_class_methods)).flatten();
-            match expansion {
-                Some((mut methods, ivars)) => {
-                    // Not the `class_eval` string's own positions, which every accessor's copy shares: one place per method, at the call.
-                    for (k, m) in methods.iter_mut().enumerate() {
-                        m.name_span = Span { file: call.span.file, start: call.span.start + k as u32, end: call.span.end };
+                let written = path.iter().map(|p| p.as_str()).filter(|p| !p.is_empty()).collect::<Vec<_>>().join("::");
+                let mut scope = Some(owner.as_str());
+                let mut target = None;
+                while let Some(s) = scope {
+                    let candidate = format!("{s}::{written}");
+                    if index.by_class.contains_key(candidate.as_str()) {
+                        target = Some(candidate);
+                        break;
                     }
-                    if in_class_methods {
-                        carried.extend(methods.iter().map(|m| (lc.name.clone(), m.name_span)));
-                    }
-                    found.push(Expansion { class: i, call: j, methods, ivars })
+                    scope = s.rsplit_once("::").map(|(outer, _)| outer);
                 }
-                None => {
-                    kept.insert(key);
+                let target = target.unwrap_or(written);
+                let Some(def) = index
+                    .by_class
+                    .get(target.as_str())
+                    .into_iter()
+                    .flatten()
+                    .flat_map(|&ci| app.library_classes[ci].methods.iter())
+                    .find(|m| m.receiver == MethodReceiver::Class && m.name == *method)
+                else {
+                    continue;
+                };
+                let mut evals = false;
+                visit(&def.body, &mut |e| {
+                    if let ExprNode::Send { method, .. } = &*e.node
+                        && matches!(method.as_str(), "class_eval" | "module_eval")
+                    {
+                        evals = true;
+                    }
+                });
+                if !evals {
+                    continue;
+                }
+                let key = (target.clone(), method.to_string());
+                definers.insert(key.clone());
+                let mut eval = Eval::with_index(app, index.clone());
+                let mut frame = Frame { this: Val::Class(owner.clone()), locals: HashMap::default(), block: None, scope: Some(owner.clone()) };
+                let ran = eval.value(call, &mut frame).is_ok()
+                    && !eval.passed_over
+                    && eval.unsure.is_empty()
+                    && eval.cvars.is_empty()
+                    && eval.written.keys().all(|(h, _)| matches!(h, Holder::Class(c) if *c == owner))
+                    && eval.evaled.keys().all(|c| *c == owner)
+                    && eval.singleton_attrs.iter().all(|(c, _, _)| *c == owner);
+                let in_class_methods = within_class_methods(sources, call.span, &owner);
+                let expansion = ran.then(|| expand_into(&owner, &eval, in_class_methods)).flatten();
+                match expansion {
+                    Some((mut methods, ivars)) => {
+                        // Not the `class_eval` string's own positions, which every accessor's copy shares: one place per method, at the call.
+                        for (k, m) in methods.iter_mut().enumerate() {
+                            m.name_span = Span { file: call.span.file, start: call.span.start + k as u32, end: call.span.end };
+                        }
+                        if in_class_methods {
+                            carried.extend(methods.iter().map(|m| (lc.name.clone(), m.name_span)));
+                        }
+                        found.push(Expansion { class: i, call: j, methods, ivars })
+                    }
+                    None => {
+                        kept.insert(key);
+                    }
                 }
             }
         }

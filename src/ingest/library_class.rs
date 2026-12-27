@@ -8215,9 +8215,14 @@ pub(super) fn is_model_class(
 }
 
 /// The file's model class when the file declares one, even if a non-model helper
-/// class (e.g. a custom `ActiveModel::Type::Value` subtype) precedes the model in
-/// the same file. Falls back to sibling discovery only when the file contains
-/// exactly one model class, leaving the helper class to `ingest_library_classes_beside`.
+/// class (e.g. a custom `ActiveModel::Type::Value` subtype) precedes a single
+/// concrete model in the same file (`app/models` or source-gem files). Falls
+/// back to sibling discovery only when:
+/// - the file contains exactly one distinct non-abstract model identity (repeated
+///   openings of the same model count as one);
+/// - the model is not nested inside a non-wrapper helper class; and
+/// - no earlier non-model opening in the file shares the same class name (which
+///   `model_reopen::merged` would not fold back in).
 pub(super) fn primary_model_class_with_nesting<'pr>(
     root: &ruby_prism::Node<'pr>,
     bases: &ModelBases,
@@ -8236,18 +8241,44 @@ pub(super) fn primary_model_class_with_nesting<'pr>(
             (loc.start_offset(), loc.end_offset())
         })
         .collect();
-    let mut models = all.into_iter().filter(|(scope, nesting, class)| {
+    let qualified_name = |scope: &[String], class: &ruby_prism::ClassNode<'_>| -> Option<String> {
+        let mut full = scope.to_vec();
+        full.extend(class_name_path(class)?);
+        Some(full.join("::"))
+    };
+    let all_names: Vec<(usize, Option<String>)> = all
+        .iter()
+        .map(|(scope, _, class)| (class.location().start_offset(), qualified_name(scope, class)))
+        .collect();
+    let mut selected: Option<(String, usize, Vec<String>, Vec<String>, ruby_prism::ClassNode<'pr>)> = None;
+    for (scope, nesting, class) in all {
         let loc = class.location();
         let nested_in_real_class = non_wrapper_spans
             .iter()
             .any(|&(start, end)| start < loc.start_offset() && loc.end_offset() <= end);
-        !nested_in_real_class && is_model_class(scope, nesting, class, bases)
-    });
-    let first = models.next()?;
-    if models.next().is_some() {
+        if nested_in_real_class || !is_model_class(&scope, &nesting, &class, bases) {
+            continue;
+        }
+        let Some(full_name) = qualified_name(&scope, &class) else { continue };
+        if bases.is_abstract(&full_name, &class) {
+            continue;
+        }
+        match &selected {
+            None => selected = Some((full_name, loc.start_offset(), scope, nesting, class)),
+            Some((existing, _, _, _, _)) if *existing == full_name => {}
+            Some(_) => return None,
+        }
+    }
+    let (full_name, first_offset, scope, nesting, class) = selected?;
+    // Do not promote when an earlier non-model opening in the same file has the same name:
+    // `model_reopen::merged` only merges subsequent openings and beside-class ingestion skips `full_name`.
+    let has_earlier_same_name = all_names
+        .iter()
+        .any(|(offset, name)| *offset < first_offset && name.as_deref() == Some(full_name.as_str()));
+    if has_earlier_same_name {
         return None;
     }
-    Some(first)
+    Some((scope, nesting, class))
 }
 
 /// What a file's primary class is, wherever the file lives: a model on the
@@ -8258,6 +8289,17 @@ pub(super) fn primary_model_class_with_nesting<'pr>(
 /// `lib/`: Rails asks what a class descends from and includes, not which
 /// directory holds it.
 pub fn classify_class_file(source: &[u8], bases: &ModelBases) -> Option<ClassKind> {
+    classify_class_file_inner(source, bases, false)
+}
+
+/// Like [`classify_class_file`], also promoting a single concrete sibling model
+/// declared after a helper class in the same file (for `app/models` and source
+/// gem files, leaving app `lib/` support files to primary-class classification).
+pub(super) fn classify_class_file_with_siblings(source: &[u8], bases: &ModelBases) -> Option<ClassKind> {
+    classify_class_file_inner(source, bases, true)
+}
+
+fn classify_class_file_inner(source: &[u8], bases: &ModelBases, allow_sibling_model: bool) -> Option<ClassKind> {
     let result = parse(source);
     let root = result.node();
     let Some((scope, nesting, class)) = super::util::primary_class_with_nesting(&root) else {
@@ -8293,7 +8335,7 @@ pub fn classify_class_file(source: &[u8], bases: &ModelBases) -> Option<ClassKin
         return writes_constants.then_some(ClassKind::LibraryClass);
     };
     if is_model_class(&scope, &nesting, &class, bases)
-        || primary_model_class_with_nesting(&root, bases).is_some()
+        || (allow_sibling_model && primary_model_class_with_nesting(&root, bases).is_some())
     {
         Some(ClassKind::Model)
     } else {
@@ -10923,7 +10965,8 @@ module Tracking
 end
 "#;
         let bases = ModelBases::new();
-        assert_eq!(classify_class_file(src, &bases), Some(ClassKind::Model));
+        assert_eq!(classify_class_file(src, &bases), Some(ClassKind::LibraryClass));
+        assert_eq!(classify_class_file_with_siblings(src, &bases), Some(ClassKind::Model));
         let parsed = parse(src);
         let (scope, _, class) = primary_model_class_with_nesting(&parsed.node(), &bases).expect("finds sibling model");
         assert_eq!(scope, vec!["Tracking".to_string()]);
@@ -10932,6 +10975,52 @@ end
             .expect("beside helper classes");
         let names: Vec<&str> = beside.iter().map(|c| c.name.0.as_str()).collect();
         assert_eq!(names, vec!["Tracking::CustomType"]);
+    }
+
+    #[test]
+    fn promotes_model_opened_twice_after_helper_class() {
+        let src = br#"
+module Tracking
+  class CustomType < ActiveModel::Type::Value
+  end
+
+  class Entry < ::ActiveRecord::Base
+  end
+
+  class Entry < ::ActiveRecord::Base
+    def label; "entry"; end
+  end
+end
+"#;
+        let bases = ModelBases::new();
+        assert_eq!(classify_class_file_with_siblings(src, &bases), Some(ClassKind::Model));
+    }
+
+    #[test]
+    fn keeps_library_classification_for_earlier_same_name_opening_or_abstract_sibling() {
+        let reopened = br#"
+class Form
+  def greeting
+    "hi"
+  end
+end
+class Form
+  include ActiveModel::Model
+end
+"#;
+        let bases = ModelBases::new();
+        assert_eq!(classify_class_file_with_siblings(reopened, &bases), Some(ClassKind::LibraryClass));
+        let parsed = parse(reopened);
+        assert!(primary_model_class_with_nesting(&parsed.node(), &bases).is_none());
+
+        let abstract_sib = br#"
+class Helper
+end
+class MidRecord < ApplicationRecord
+  self.abstract_class = true
+end
+"#;
+        assert_eq!(classify_class_file_with_siblings(abstract_sib, &bases), Some(ClassKind::LibraryClass));
     }
 
     #[test]
@@ -10949,7 +11038,7 @@ module Tracking
 end
 "#;
         let bases = ModelBases::new();
-        assert_eq!(classify_class_file(src, &bases), Some(ClassKind::LibraryClass));
+        assert_eq!(classify_class_file_with_siblings(src, &bases), Some(ClassKind::LibraryClass));
     }
 
     #[test]
@@ -10965,7 +11054,7 @@ class Wrapper
 end
 "#;
         let bases = ModelBases::new();
-        assert_eq!(classify_class_file(src, &bases), Some(ClassKind::LibraryClass));
+        assert_eq!(classify_class_file_with_siblings(src, &bases), Some(ClassKind::LibraryClass));
         let parsed = parse(src);
         assert!(primary_model_class_with_nesting(&parsed.node(), &bases).is_none());
     }
