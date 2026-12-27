@@ -30,7 +30,7 @@ class MergesControllerTest < ActionDispatch::IntegrationTest
   end
 end
 "#;
-    crate::emit_and_run::real_blog()
+    super::emit_and_run::real_blog()
         .edit("config/routes.rb", "  root \"articles#index\"\n", "  root \"articles#index\"\n  get \"/merges\", to: \"merges#show\"\n")
         .write("app/controllers/merges_controller.rb", controller)
         .write("test/controllers/merges_controller_test.rb", test)
