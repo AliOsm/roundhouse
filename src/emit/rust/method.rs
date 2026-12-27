@@ -99,7 +99,7 @@ pub(super) fn emit_module_method(m: &MethodDef) -> Result<String, String> {
     // Class methods that return Option<T> need their last expression
     // wrapped in `Some(...)` when the body-typer typed it as T.
     let body = if needs_function_tail_some_wrap(&m.body, return_ty.as_ref()) {
-        wrap_last_expression_with_some(&body)
+        wrap_last_expression_with_some(&body, &m.body)
     } else {
         body
     };
@@ -439,7 +439,11 @@ fn clone_last_self_expression(body: &str) -> String {
 /// `Option<&Base>` (the receiver is `&self`/`&mut self`); use
 /// `Some(self.clone())` to match the function's owned `Option<Base>`
 /// return type. Struct emit derives Clone so this resolves cleanly.
-fn wrap_last_expression_with_some(body: &str) -> String {
+fn wrap_last_expression_with_some(body: &str, ir: &crate::expr::Expr) -> String {
+    let one_expression = !matches!(&*ir.node, crate::expr::ExprNode::Seq { exprs } if exprs.len() > 1);
+    if one_expression && body.trim().contains('\n') {
+        return format!("Some({})", body.trim_end());
+    }
     let mut lines: Vec<String> = body.lines().map(|s| s.to_string()).collect();
     let last_idx = lines
         .iter()
@@ -457,7 +461,7 @@ fn wrap_last_expression_with_some(body: &str) -> String {
         let wrapped = if content == "self" {
             "Some(self.clone())".to_string()
         } else {
-            format!("Some({content})")
+            format!("Some({})", super::expr::owned_literal(tail_expression(ir), content.to_string()))
         };
         lines[idx] = format!("{leading}{wrapped}");
     }
@@ -588,7 +592,7 @@ pub(super) fn emit_instance_method(
     // match's closing brace.
     let is_setter = is_writer_name(m.name.as_str());
     let body = if !is_init && !is_setter && needs_function_tail_some_wrap(&m.body, return_ty.as_ref()) {
-        wrap_last_expression_with_some(&body)
+        wrap_last_expression_with_some(&body, &m.body)
     } else if !is_init && needs_function_tail_self_clone(&m.body, return_ty.as_ref()) {
         // `def reload; ...; self; end` returning Base — `self` is
         // `&self` / `&mut self`, but the return type is the owned

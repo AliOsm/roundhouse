@@ -424,6 +424,7 @@ pub(super) fn is_held_as_option(expr: &Expr) -> bool {
     match &*expr.node {
         ExprNode::Let { name, .. } => name.as_str().starts_with(crate::expr::SAFE_NAV_TEMP),
         ExprNode::Var { name, .. } => super::local_var_ty(name.as_str()).as_ref().is_some_and(super::util::is_option_ty),
+        ExprNode::Send { .. } => super::send::renders_option(expr),
         _ => false,
     }
 }
@@ -440,7 +441,8 @@ pub(super) fn is_held_as_option(expr: &Expr) -> bool {
 fn expr_recv_is_value(expr: &Expr) -> bool {
     use crate::expr::ExprNode;
     let recv_opt: Option<&Expr> = match &*expr.node {
-        ExprNode::Send { recv: Some(r), .. } => Some(r),
+        // Not a question: it answers a bool, whatever it is asked of
+        ExprNode::Send { recv: Some(r), method, .. } if !method.as_str().ends_with(['?', '!', '=']) => Some(r),
         _ => None,
     };
     let Some(recv) = recv_opt else { return false };

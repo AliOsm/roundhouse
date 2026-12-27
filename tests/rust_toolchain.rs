@@ -34,6 +34,8 @@ mod active_storage_tables_app;
 #[path = "support/core_calls_app.rs"]
 #[allow(dead_code)]
 mod core_calls_app;
+#[path = "support/value_slots_app.rs"]
+mod value_slots_app;
 #[path = "support/safe_navigation_app.rs"]
 #[allow(dead_code)]
 mod safe_navigation_app;
@@ -1222,6 +1224,17 @@ fn real_blog_core_calls_run() {
     let output = Command::new("cargo").args(["test", "tests::article::"]).current_dir(&*emitted).output().expect("run cargo test");
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(output.status.success() && stdout.contains(&format!("{} passed", rows.len())), "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+}
+
+/// #1719: what Ruby lets share one place and Rust gives one type answers as Rails 8.1.4 does (`value_slots_app`).
+#[test]
+#[ignore]
+fn real_blog_value_slots_run() {
+    let (emitted, errors) = value_slots_app::app().emit(roundhouse::project::BuildTarget::Rust);
+    assert!(errors.is_empty(), "{errors:?}");
+    let output = Command::new("cargo").args(["test", "value_slots"]).current_dir(&*emitted).output().expect("run cargo test");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success() && stdout.contains("1 passed"), "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
 }
 
 /// #530: a session read kept in a local is asked for nil, converted and called as the String or nil it is.

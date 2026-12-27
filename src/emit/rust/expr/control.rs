@@ -377,7 +377,7 @@ pub(super) fn emit_return(value: &Expr) -> String {
         } else if needs_self_clone {
             "return self.clone()".to_string()
         } else if needs_some_wrap {
-            format!("return Some({})", super::with_return_tail(true, || emit_expr_tail(value)))
+            format!("return Some({})", owned_literal(value, super::with_return_tail(true, || emit_expr_tail(value))))
         } else {
             format!("return {}", super::with_return_tail(true, || emit_expr_tail(value)))
         }
@@ -660,14 +660,21 @@ pub(super) fn emit_nil_guard(name: &crate::ident::Symbol, body: &Expr) -> Option
 }
 
 // Not left to the return coercion, which does not reach a literal under a `Some`.
-fn owned_literal(branch: &Expr, text: String) -> String {
+pub(in crate::emit::rust) fn owned_literal(branch: &Expr, text: String) -> String {
     match &*branch.node {
-        ExprNode::Lit { value: Literal::Str { .. } } if !text.ends_with(".to_string()") => format!("{text}.to_string()"),
+        ExprNode::Lit { value: Literal::Str { .. } | Literal::Sym { .. } } if !text.ends_with(".to_string()") => format!("{text}.to_string()"),
         ExprNode::Seq { exprs }
             if text.starts_with('{') && text.trim_end_matches([' ', '\n', '}']).ends_with('"')
                 && exprs.last().is_some_and(|last| matches!(&*last.node, ExprNode::Lit { value: Literal::Str { .. } })) =>
         {
             format!("{text}.to_string()")
+        }
+        // Not per arm: both are still `&str` here
+        ExprNode::If { then_branch, else_branch, .. }
+            if [then_branch, else_branch].iter().all(|b| matches!(&*b.node, ExprNode::Lit { value: Literal::Str { .. } | Literal::Sym { .. } }))
+                && !text.contains(".to_string() }") =>
+        {
+            format!("({text}).to_string()")
         }
         _ => text,
     }

@@ -19,6 +19,7 @@ use coerce::coerce_arg_for_class_method;
 use dispatch::external_class_method_param_tys;
 use index::try_recv_typed_method;
 pub(in crate::emit::rust) use index::rust_emits_session_or_flash_get;
+pub(super) use ops::renders_option;
 use ops::{
     try_array_push, try_binary_operator, try_constructor_field_assign,
     try_stdlib_class_method, try_string_append, try_unary_not,
