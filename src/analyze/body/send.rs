@@ -1218,7 +1218,7 @@ impl<'a> BodyTyper<'a> {
         if !class_object_receiver && let Ty::Class { id, .. } = recv_ty {
             match (id.0.as_str(), method.as_str()) {
                 ("CSV::Table", "each") => return Some(vec![csv_class("CSV::Row")]),
-                ("CSV::Row", "each" | "each_pair") => return Some(vec![csv_field(), csv_field()]),
+                ("CSV::Row", "each" | "each_pair") => return Some(vec![Ty::Untyped, Ty::Untyped]),
                 _ => {}
             }
         }
@@ -2138,10 +2138,10 @@ impl<'a> BodyTyper<'a> {
             return None;
         }
         let classes = self.classes();
-        // The csv library's own two: a Table is its rows, and a Row its pairs of header and field.
+        // The csv library's own two: a Table is its rows, and a Row its pairs of header and field, not Strings: a converter answers any.
         if let Some(elem) = match id.0.as_str() {
             "CSV::Table" => Some(csv_class("CSV::Row")),
-            "CSV::Row" => Some(Ty::Tuple { elems: vec![csv_field(), csv_field()].into() }),
+            "CSV::Row" => Some(Ty::Tuple { elems: vec![Ty::Untyped, Ty::Untyped].into() }),
             _ => None,
         } && !classes.get(id).is_some_and(|c| c.instance_methods.contains_key(method))
         {
@@ -5953,7 +5953,6 @@ fn gradual_array(ty: &Ty) -> bool {
     }
 }
 
-/// `Enumerable` itself, or a module that includes it, at any depth.
 fn is_csv(ty: Option<&Ty>) -> bool {
     matches!(ty, Some(Ty::Class { id, .. }) if id.0.as_str() == "CSV")
 }
@@ -5998,6 +5997,7 @@ fn csv_row(args: &[crate::expr::Expr]) -> Option<Ty> {
     })
 }
 
+/// `Enumerable` itself, or a module that includes it, at any depth.
 fn module_has_enumerable(classes: &crate::det::HashMap<ClassId, ClassInfo>, module: &ClassId, depth: usize) -> bool {
     module.0.as_str() == "Enumerable"
         || (depth < 16

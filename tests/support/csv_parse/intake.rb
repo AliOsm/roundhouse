@@ -28,6 +28,11 @@ class Intake
     [row.map { |header, field| "#{header}=#{field}" }.join(";"), row.first.inspect].join(" ")
   end
 
+  def self.converted
+    table = CSV.parse("n,m\n1,2.5\n", headers: true, converters: :numeric, header_converters: :symbol)
+    table.flat_map { |row| row.map { |header, field| header.is_a?(Symbol) ? field + 1 : 0 } }.inspect
+  end
+
   def self.from_file(path)
     seen = []
     CSV.foreach(path, headers: true) { |row| seen << row["Name"].to_s }

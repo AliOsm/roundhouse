@@ -1,5 +1,5 @@
 require "tmpdir"
-LINES = [Intake.hashes.inspect] + Intake.checked + [Intake.plain, Intake.tabbed, Intake.pairs, Intake.stripped(";")]
+LINES = [Intake.hashes.inspect] + Intake.checked + [Intake.plain, Intake.tabbed, Intake.pairs, Intake.converted, Intake.stripped(";")]
 Dir.mktmpdir do |dir|
   path = File.join(dir, "in.csv")
   File.write(path, Intake::TEXT)
