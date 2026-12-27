@@ -306,16 +306,26 @@ class Pathname
 end
 
 class Module
+  RH_THREAD_MATTR_NIL = Object.new.freeze unless const_defined?(:RH_THREAD_MATTR_NIL, false)
+
   unless method_defined?(:thread_mattr_reader)
     def thread_mattr_reader(*syms, instance_reader: true, instance_accessor: true, default: nil)
       expose_instance = instance_reader && instance_accessor
+      frozen_default = default.frozen? ? default : default.freeze
       owner = self
       is_cls = owner.is_a?(Class)
       syms.each do |sym|
         define_singleton_method(sym) do
           holder = is_cls ? self : owner
           key = :"__rh_thread_mattr_#{holder.object_id}_#{sym}"
-          Thread.current.key?(key) ? Thread.current[key] : default
+          val = Thread.current.thread_variable_get(key)
+          if val.nil?
+            frozen_default
+          elsif val.equal?(Module::RH_THREAD_MATTR_NIL)
+            nil
+          else
+            val
+          end
         end
         if expose_instance
           if is_cls
@@ -337,7 +347,8 @@ class Module
         define_singleton_method(:"#{sym}=") do |v|
           holder = is_cls ? self : owner
           key = :"__rh_thread_mattr_#{holder.object_id}_#{sym}"
-          Thread.current[key] = v
+          Thread.current.thread_variable_set(key, v.nil? ? Module::RH_THREAD_MATTR_NIL : v)
+          v
         end
         if expose_instance
           if is_cls
@@ -362,12 +373,18 @@ class Module
   alias_method :thread_cattr_accessor, :thread_mattr_accessor unless method_defined?(:thread_cattr_accessor)
 
   unless method_defined?(:mattr_reader)
-    def mattr_reader(*syms, instance_reader: true, instance_accessor: true, default: nil)
+    def mattr_reader(*syms, instance_reader: true, instance_accessor: true, default: nil, &default_block)
       expose_instance = instance_reader && instance_accessor
       owner = self
       syms.each do |sym|
         cvar = :"@@#{sym}"
-        class_variable_set(cvar, default) unless class_variable_defined?(cvar)
+        if default_block
+          class_variable_set(cvar, default_block.call)
+        elsif !default.nil?
+          class_variable_set(cvar, default)
+        elsif !class_variable_defined?(cvar)
+          class_variable_set(cvar, nil)
+        end
         define_singleton_method(sym) { class_variable_get(cvar) }
         define_method(sym) { owner.public_send(sym) } if expose_instance
       end
@@ -375,11 +392,16 @@ class Module
   end
 
   unless method_defined?(:mattr_writer)
-    def mattr_writer(*syms, instance_writer: true, instance_accessor: true)
+    def mattr_writer(*syms, instance_writer: true, instance_accessor: true, default: nil, &default_block)
       expose_instance = instance_writer && instance_accessor
       owner = self
       syms.each do |sym|
         cvar = :"@@#{sym}"
+        if default_block
+          class_variable_set(cvar, default_block.call)
+        elsif !default.nil?
+          class_variable_set(cvar, default)
+        end
         define_singleton_method(:"#{sym}=") { |v| class_variable_set(cvar, v) }
         define_method(:"#{sym}=") { |v| owner.public_send(:"#{sym}=", v) } if expose_instance
       end
@@ -387,8 +409,8 @@ class Module
   end
 
   unless method_defined?(:mattr_accessor)
-    def mattr_accessor(*syms, instance_reader: true, instance_writer: true, instance_accessor: true, default: nil)
-      mattr_reader(*syms, instance_reader: instance_reader, instance_accessor: instance_accessor, default: default)
+    def mattr_accessor(*syms, instance_reader: true, instance_writer: true, instance_accessor: true, default: nil, &default_block)
+      mattr_reader(*syms, instance_reader: instance_reader, instance_accessor: instance_accessor, default: default, &default_block)
       mattr_writer(*syms, instance_writer: instance_writer, instance_accessor: instance_accessor)
     end
   end
@@ -399,17 +421,27 @@ class Module
 
   unless method_defined?(:class_attribute)
     def class_attribute(*attrs, instance_reader: true, instance_writer: true, instance_accessor: true, instance_predicate: true, default: nil)
+      expose_reader = instance_reader && instance_accessor
+      expose_writer = instance_writer && instance_accessor
       attrs.each do |attr|
-        ivar = :"@#{attr}"
         define_singleton_method(attr) { default }
-        define_singleton_method(:"#{attr}=") { |val| define_singleton_method(attr) { val } }
-        define_singleton_method(:"#{attr}?") { !public_send(attr).nil? && public_send(attr) != false }
-        if instance_reader && instance_accessor
-          define_method(attr) { instance_variable_defined?(ivar) ? instance_variable_get(ivar) : self.class.public_send(attr) }
+        define_singleton_method(:"#{attr}=") do |val|
+          define_singleton_method(attr) { val }
+          define_method(attr) { val } if expose_reader
+          val
+        end
+        if instance_predicate
+          define_singleton_method(:"#{attr}?") { !public_send(attr).nil? && public_send(attr) != false }
+        end
+        if expose_reader
+          define_method(attr) { default }
           define_method(:"#{attr}?") { !public_send(attr).nil? && public_send(attr) != false } if instance_predicate
         end
-        if instance_writer && instance_accessor
-          define_method(:"#{attr}=") { |val| instance_variable_set(ivar, val) }
+        if expose_writer
+          define_method(:"#{attr}=") do |val|
+            singleton_class.define_method(attr) { val }
+            val
+          end
         end
       end
     end
@@ -433,8 +465,7 @@ module ActiveSupport
 
     def self.run_load_hooks(name, base = Object)
       key = name.to_sym
-      bases = ((@__rh_loaded_hooks ||= {})[key] ||= [])
-      bases << base unless bases.any? { |b| b.equal?(base) }
+      ((@__rh_loaded_hooks ||= {})[key] ||= []) << base
       hooks = (@__rh_load_hooks ||= {})[key]
       hooks&.each { |block, options| _rh_run_load_hook(block, base, options) }
     end
@@ -442,11 +473,13 @@ module ActiveSupport
     def self._rh_run_load_hook(block, base, options)
       if options[:run_once]
         ran = (@__rh_load_hooks_ran ||= {})
-        return if ran[[block.object_id, base.object_id]]
-        ran[[block.object_id, base.object_id]] = true
+        return if ran[block.object_id]
+        ran[block.object_id] = true
       end
       if options[:yield]
         block.call(base)
+      elsif base.is_a?(Module)
+        base.class_eval(&block)
       else
         base.instance_eval(&block)
       end
@@ -480,5 +513,106 @@ if defined?(ActiveSupport::Duration)
     alias_method :month, :months unless method_defined?(:month)
     def years; ActiveSupport::Duration.years(self); end unless method_defined?(:years)
     alias_method :year, :years unless method_defined?(:year)
+  end
+end
+
+# Rails' `Kernel#suppress` (active_support/core_ext/kernel/reporting.rb).
+module Kernel
+  unless method_defined?(:suppress)
+    def suppress(*exception_classes)
+      yield
+    rescue *exception_classes
+      nil
+    end
+  end
+end
+
+# Rails' `ActiveModel::Type::Decimal#cast` returns `BigDecimal` on CRuby so
+# decimal columns preserve exact base-10 precision and answer `to_s("F")`.
+if defined?(BigDecimal)
+  module ActiveSupport
+    class << self
+      def cast_decimal(value)
+        return nil if value.nil?
+        return value if value.is_a?(BigDecimal)
+        return BigDecimal(value) if value.is_a?(Integer)
+        return BigDecimal(value.to_s) if value.is_a?(Float)
+        return BigDecimal(1) if value.equal?(true)
+        return BigDecimal(0) if value.equal?(false)
+        if value.is_a?(String)
+          return nil if value.strip.empty?
+          begin
+            return BigDecimal(value)
+          rescue ArgumentError
+            f = ActiveSupport.float_from_string(value)
+            return f.nil? ? nil : BigDecimal(f.to_s)
+          end
+        end
+        return nil if ActiveSupport.numeric_blank?(value)
+        return BigDecimal(value.to_f.to_s) if value.is_a?(ActiveSupport::Duration)
+        return BigDecimal(value.to_s) if value.is_a?(Numeric)
+        f = ActiveSupport.float_from_string(value.to_s)
+        f.nil? ? nil : BigDecimal(f.to_s)
+      end
+    end
+  end
+end
+
+# Rails' `Time.find_zone!` / `Time.find_zone` (active_support/core_ext/time/zones.rb).
+class Time
+  def self.find_zone!(time_zone)
+    return time_zone if defined?(ActiveSupport::TimeZone) && time_zone.is_a?(ActiveSupport::TimeZone)
+    return nil if time_zone.nil? || time_zone == ""
+    data = ActiveSupport.find_zone!(time_zone.to_s)
+    defined?(ActiveSupport::TimeZone) ? ActiveSupport::TimeZone.new(data.name, data) : data
+  end
+
+  def self.find_zone(time_zone)
+    find_zone!(time_zone)
+  rescue ArgumentError
+    nil
+  end
+end
+
+# Lightweight `I18n.backend` surface (`eager_load!`, `translations`) backed by
+# Roundhouse's compiled `I18n.runtime_leaves` table so inspection helpers/tests
+# (e.g. `I18n.backend.translations.fetch(:"pt-BR")`) work identically to Rails.
+if defined?(::I18n) && !::I18n.respond_to?(:backend)
+  module I18n
+    class RoundhouseBackend
+      def eager_load!
+        translations
+        nil
+      end
+
+      def translations
+        return @translations if @translations
+        tree = {}
+        leaves = ::I18n.respond_to?(:runtime_leaves) ? ::I18n.runtime_leaves : {}
+        leaves.each do |compound, value|
+          parts = compound.to_s.split(".")
+          next if parts.empty?
+          cursor = tree
+          i = 0
+          last = parts.length - 1
+          while i < last
+            key = parts[i].to_sym
+            nxt = cursor[key]
+            unless nxt.is_a?(Hash)
+              nxt = {}
+              cursor[key] = nxt
+            end
+            cursor = nxt
+            i += 1
+          end
+          cursor[parts[last].to_sym] = value
+        end
+        @translations = tree
+      end
+    end
+
+    def self.backend
+      @__rh_backend ||= RoundhouseBackend.new
+    end
   end
 end
