@@ -25427,6 +25427,10 @@ mod flash_types_app;
 #[path = "emit_and_run/flash_types.rs"]
 mod flash_types;
 
+#[path = "support/permit_constants_app.rs"]
+mod permit_constants_app;
+#[path = "emit_and_run/permit_constants.rs"]
+mod permit_constants;
 #[path = "support/controller_response_forms_app.rs"]
 mod controller_response_forms_app;
 #[path = "emit_and_run/controller_response_forms.rs"]

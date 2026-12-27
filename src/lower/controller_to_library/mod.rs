@@ -5016,6 +5016,11 @@ fn lower_action_body(
     // call; downstream call sites see a typed value, not a Hash.
     let with_typed_params =
         self::params::rewrite_to_from_raw(&with_params, params_specs, format_breadth.raises_param_missing);
+    let with_typed_params = if format_breadth.raises_param_missing {
+        self::params::read_permitted_locals(self::params::refuse_missing_keys(with_typed_params))
+    } else {
+        with_typed_params
+    };
     let with_typed_params = self::params::rewrite_params_writes(
         &with_typed_params, params_privs, params_specs, &controller.name,
     );

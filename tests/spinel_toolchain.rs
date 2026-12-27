@@ -1980,6 +1980,10 @@ mod unsafe_redirect_error;
 mod flash_types_app;
 #[path = "spinel_toolchain/flash_types.rs"]
 mod flash_types;
+#[path = "support/permit_constants_app.rs"]
+mod permit_constants_app;
+#[path = "spinel_toolchain/permit_constants.rs"]
+mod permit_constants;
 #[path = "support/controller_response_forms_app.rs"]
 mod controller_response_forms_app;
 #[path = "spinel_toolchain/controller_response_forms.rs"]
