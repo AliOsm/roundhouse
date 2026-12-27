@@ -12,6 +12,9 @@ use crate::ident::{ClassId, Symbol};
 use super::SourceContractIndex;
 use super::constructor::{ConstructorMutationContext, changes_lookup, leaves_constructors, literal_method_name};
 
+/// What every class answers with `Module`'s own method, which reads.
+const CLASS_READS: &[&str] = &["name", "to_s", "superclass", "ancestors", "instance_methods"];
+
 /// Of the methods `hook` calls on its receiver, the ones the owner's family answers with definitions that all leave
 /// constructor lookup alone. Empty where that cannot be told.
 pub(super) fn harmless_methods(
@@ -45,7 +48,8 @@ pub(super) fn harmless_methods(
             let mut code = method.params.iter().filter_map(|param| param.default.as_ref()).chain([&method.body]);
             !runs || (method.visibility == MethodVisibility::Public && !code.any(hands_over_self) && !changes_lookup(method, context))
         });
-        harmless && answered
+        // Ruby's own answers where the family defines none: another class's `name` is not what `child.name` runs.
+        harmless && (answered || CLASS_READS.contains(&name.as_str()))
     });
     called
 }

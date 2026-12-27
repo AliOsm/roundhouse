@@ -687,3 +687,23 @@ end
         "{emitted}"
     );
 }
+
+/// `child.name` in an `inherited` hook is `Module#name`, whatever `name` another class of the app writes; one the family
+/// itself answers with is judged by its body.
+#[test]
+fn an_inherited_hook_that_reads_the_class_s_name_leaves_its_constructor_known() {
+    let refused = |hook: &str, family: &str, page: &str| {
+        let source = format!(
+            "class Part\n  def self.inherited(child)\n    {hook}\n    super\n  end\n\n  class << self\n    attr_accessor :label\n  end\n{family}end\n\nclass Card < Part\n  def initialize(title:, size: 1)\n    @title = title\n    @size = size\n  end\nend\n\nclass Page\n  def initialize(kind)\n    @kind = kind\n  end\n\n  def {page} = public_send(\"a#{{@kind}}\")\nend\n\nclass CardUse\n  def self.make = Card.new(size: 2, title: \"a\")\nend\n"
+        );
+        let tree = [(PathBuf::from("app/services/card_use.rb"), source.into_bytes())].into_iter().collect();
+        let mut app = roundhouse::ingest::ingest_app_from_tree(tree).expect("ingest app");
+        format!("{:?}", roundhouse::session::analyze_and_lower(&mut app)).contains("unmodeled constructor lookup")
+    };
+    let replaces = "  def self.name\n    define_singleton_method(:new) { |**options| options }\n    \"Part\"\n  end\n";
+    let named = "child.label = child.name";
+    assert!(!refused(named, "", "name"), "another class's name");
+    assert!(!refused("child.label = child.name&.underscore", "", "name"), "and what is asked of it");
+    assert!(refused(named, replaces, "name"), "the family's own, which replaces new");
+    assert!(refused("child.label = child.setup", "", "setup"), "a name no class answers by itself");
+}
