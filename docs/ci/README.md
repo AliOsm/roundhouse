@@ -233,7 +233,9 @@ both hold:
   in the units of Spinel's counting compiler (`build/spinel-work`), which do
   not depend on the runner. It is counted as the emitted Makefile compiles,
   with `--rbs .`; the count without the signatures is reported beside it
-  and holds nothing;
+  and holds nothing. A roll that moves the pin onto 3% more work or over
+  says so in the issue "Compile work on real-blog grew with a Spinel roll",
+  with the Spinel commits of that roll, one comment a roll;
 - nothing is left undecided: a shard that did not report, a ninth failure in
   one shard, a test the limit stopped on the pinned revision that did not
   pass on the candidate either, compile work that was not counted, a Campfire build without an answer, or a failed `spinel-build` or `spinel-compare` (those

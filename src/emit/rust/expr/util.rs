@@ -209,6 +209,17 @@ pub(crate) fn try_emit_case_pattern(p: &crate::expr::Pattern) -> Option<String> 
     }
 }
 
+pub(crate) fn is_plain_data(ty: &crate::ty::Ty) -> bool {
+    use crate::ty::Ty;
+    match ty {
+        Ty::Int | Ty::Float | Ty::Bool | Ty::Str | Ty::Sym => true,
+        Ty::Array { elem } => is_plain_data(elem),
+        Ty::Hash { value, .. } => is_plain_data(value),
+        Ty::Union { variants } => variants.iter().all(|v| matches!(v, Ty::Nil) || is_plain_data(v)),
+        _ => false,
+    }
+}
+
 /// Indent every non-empty line in `s` by `level` × 4 spaces.
 pub(crate) fn indent(s: &str, level: usize) -> String {
     let pad = "    ".repeat(level);

@@ -1307,6 +1307,9 @@ pub struct GemPackageSetting {
     pub setter: String,
     pub statement: String,
     pub span: crate::span::Span,
+    /// The value is not a literal, so the statement is not replayed.
+    #[serde(default)]
+    pub computed: bool,
 }
 
 /// `X.before_action :m, only: [:a, …]` from a `config/initializers/`
