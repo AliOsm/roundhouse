@@ -1719,3 +1719,17 @@ module I18n
     ActionView::ViewHelpers.localize(object, format: format, locale: locale)
   end unless respond_to?(:l)
 end
+
+module ActionView
+  class Resolver
+  end unless const_defined?(:Resolver, false)
+
+  class RenderParser
+    def initialize(_name = nil, _code = nil)
+    end
+
+    def render_calls
+      []
+    end
+  end unless const_defined?(:RenderParser, false)
+end

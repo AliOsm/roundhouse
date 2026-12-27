@@ -1182,3 +1182,36 @@ begin
   require "net/smtp"
 rescue LoadError
 end
+
+if defined?(Rails::FrameworkConfig)
+  module Rails
+    class FrameworkConfig
+      IMPLICIT_CONVERSIONS = %w[
+        to_ary to_a to_hash to_h to_str to_s to_int to_i to_proc to_io
+        to_regexp marshal_dump marshal_load _dump _load
+      ].freeze
+
+      def self._rh_custom_settings
+        @_rh_custom_settings ||= {}
+      end
+
+      def method_missing(name, *args, &block)
+        str = name.to_s
+        return super if IMPLICIT_CONVERSIONS.include?(str)
+        settings = self.class._rh_custom_settings
+        if str.length > 1 && str.end_with?("=") && args.length == 1 && !block
+          settings[str.chop] = args[0]
+        elsif args.empty? && !block && !str.end_with?("?", "!") && settings.key?(str)
+          settings[str]
+        else
+          super
+        end
+      end
+
+      def respond_to_missing?(name, include_private = false)
+        str = name.to_s
+        (!str.end_with?("=", "?", "!") && !IMPLICIT_CONVERSIONS.include?(str) && self.class._rh_custom_settings.key?(str)) || super
+      end
+    end
+  end
+end

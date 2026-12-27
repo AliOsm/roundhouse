@@ -4559,6 +4559,16 @@ module ActiveRecord
   end
 end
 
+if defined?(ActiveRecord::Base) && !ActiveRecord::Base.respond_to?(:combine_signed_id_purposes)
+  class ActiveRecord::Base
+    def self.combine_signed_id_purposes(purpose)
+      base_name = respond_to?(:base_class) ? base_class.name.to_s : name.to_s
+      underscored = base_name.respond_to?(:underscore) ? base_name.underscore : base_name.downcase
+      [underscored, purpose.to_s].reject { |s| s.match?(/\A[[:space:]]*\z/) }.join("/")
+    end
+  end
+end
+
 # Rails' `ActionDispatch::ExceptionWrapper.status_code_for_exception`: maps
 # standard Rails exception class names (walking superclasses) to HTTP status
 # codes, defaulting to 500.
