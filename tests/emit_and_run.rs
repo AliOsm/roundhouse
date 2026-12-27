@@ -25370,6 +25370,10 @@ mod flash_types_app;
 #[path = "emit_and_run/flash_types.rs"]
 mod flash_types;
 
+#[path = "support/permit_constants_app.rs"]
+mod permit_constants_app;
+#[path = "emit_and_run/permit_constants.rs"]
+mod permit_constants;
 #[path = "support/token_for_include_app.rs"]
 mod token_for_include_app;
 #[path = "emit_and_run/token_for_include.rs"]

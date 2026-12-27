@@ -1944,6 +1944,10 @@ mod gem_binding;
 mod flash_types_app;
 #[path = "spinel_toolchain/flash_types.rs"]
 mod flash_types;
+#[path = "support/permit_constants_app.rs"]
+mod permit_constants_app;
+#[path = "spinel_toolchain/permit_constants.rs"]
+mod permit_constants;
 #[path = "support/token_for_include_app.rs"]
 mod token_for_include_app;
 #[path = "spinel_toolchain/token_for_include.rs"]

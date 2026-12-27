@@ -4803,6 +4803,50 @@ fn synth_value_projections(spec: &ParamsSpec) -> Vec<MethodDef> {
     methods
 }
 
+/// `@params.require(:r)` under a `permit` whose keys only the run knows, and `@params.fetch(:k)` with no default. The
+/// request's params are a plain Hash: its `require` is Kernel's, and its `fetch` raises a KeyError, a 500 where Rails'
+/// ParameterMissing is a 400.
+pub(super) fn refuse_missing_keys(mut expr: Expr) -> Expr {
+    fn on_params(e: &Expr, name: &str) -> Option<Symbol> {
+        match &*e.node {
+            ExprNode::Send { recv: Some(recv), method, args, block: None, .. }
+                if method.as_str() == name && args.len() == 1 && matches!(&*recv.node, ExprNode::Ivar { name } if name.as_str() == "params") =>
+            {
+                super::rewrites::sym_or_str_arg(&args[0]).map(|key| Symbol::from(key.as_str()))
+            }
+            _ => None,
+        }
+    }
+    fn keyed(e: &mut Expr, method: &str, key: &Symbol) {
+        let span = e.span;
+        *e.node = ExprNode::Send {
+            recv: Some(Expr::new(span, ExprNode::Const { path: vec![Symbol::from("Params")] })),
+            method: Symbol::from(method),
+            args: vec![
+                Expr::new(span, ExprNode::Ivar { name: Symbol::from("params") }),
+                Expr::new(span, ExprNode::Lit { value: Literal::Str { value: key.as_str().to_string() } }),
+            ],
+            block: None,
+            parenthesized: true,
+        };
+        e.ty = None;
+    }
+    fn walk(e: &mut Expr) {
+        if let ExprNode::Send { recv: Some(recv), method, .. } = &mut *e.node
+            && method.as_str() == "permit"
+            && let Some(key) = on_params(recv, "require")
+        {
+            keyed(recv, "require_key", &key);
+        }
+        if let Some(key) = on_params(e, "fetch") {
+            keyed(e, "fetch_key", &key);
+        }
+        e.node.for_each_child_mut(&mut |c| walk(c));
+    }
+    walk(&mut expr);
+    expr
+}
+
 /// Rewrite controller-action expressions: replace each `params.expect(...)` /
 /// `params.require(:r).permit(...)` with `<Resource>Params.from_raw(@params)`.
 /// `specs` carries the (resource, class_id) mapping; expressions whose
