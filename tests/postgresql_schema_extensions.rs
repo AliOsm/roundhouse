@@ -333,6 +333,34 @@ fn boot_reaches_an_extension_through_database_yml_s_search_path() {
     }
 }
 
+/// The fold of an app with no db/schema.rb: its boot DDL's extensions, or the refusal.
+fn folded_app(search_path: Option<&str>, body: &str) -> Result<Vec<String>, String> {
+    let yml = search_path.map_or(POSTGRESQL_DATABASE_YML.to_string(), database_yml_with);
+    let tree = [
+        ("config/database.yml", yml),
+        ("db/migrate/20260101000000_extensions.rb", format!("class Extensions < ActiveRecord::Migration[8.1]\n  def change\n{body}\n  end\nend\n")),
+    ];
+    let tree = tree.into_iter().map(|(path, text)| (std::path::PathBuf::from(path), text.into_bytes())).collect();
+    let app = roundhouse::ingest::ingest_app_from_tree(tree).map_err(|error| error.to_string())?;
+    Ok(app.schema.extensions.iter().map(|e| e.name.to_string()).collect())
+}
+
+/// An extension enabled without a schema is in the first schema of `schema_search_path` that exists: dropping one it
+/// may be in is refused, and one it can't be in is not (#2260).
+#[test]
+fn dropping_a_schema_the_search_path_puts_the_extension_in_is_refused() {
+    let drop = |name: &str| format!("    enable_extension \"pgcrypto\"\n    drop_schema \"{name}\"");
+    for (path, name) in [("app_ext,public", "app_ext"), ("app_ext,public", "public"), ("\"$user\", App_Ext", "app_ext"), ("\"App_Ext\"", "App_Ext")] {
+        let error = folded_app(Some(path), &drop(name)).expect_err(name);
+        assert!(error.contains("schema_search_path") && error.contains("pgcrypto"), "{path}, {name}: {error}");
+    }
+    let kept = Ok(vec!["pgcrypto".to_string()]);
+    assert_eq!(folded_app(Some("public,app_ext"), &drop("app_ext")), kept);
+    assert_eq!(folded_app(Some("app_ext,public"), &drop("reports")), kept);
+    assert_eq!(folded_app(None, &drop("app_ext")), kept);
+    assert!(folded_app(None, &drop("public")).is_err());
+}
+
 /// Folds one migration's `change` body, as the db/migrate walk does with
 /// no db/schema.rb, and returns the PostgreSQL boot DDL's schema and
 /// extension statements, in order.

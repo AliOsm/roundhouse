@@ -1241,7 +1241,10 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
         // structure.sql stay canonical when either exists: they're the
         // already-folded form.
         if !migrate_dirs.is_empty() {
-            let mut schema = crate::schema::Schema::default();
+            let mut schema = crate::schema::Schema {
+                unqualified_extension_schemas: search_path_schemas(vfs, dir),
+                ..Default::default()
+            };
             for (entry, source) in &migration_sources {
                 unwrap_or_record(ingest_migration_with_generated_expression_dialect(
                     source,
@@ -1250,6 +1253,7 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
                     expression_dialect,
                 ))?;
             }
+            schema.unqualified_extension_schemas.clear();
             app.schema = schema;
             // the fold is every migration's end state
             for m in &mut app.migrations {
@@ -19879,6 +19883,31 @@ fn schema_expression_dialect<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> crate::sch
     } else {
         Portable
     }
+}
+
+/// Every environment's, not one's: the fold does not know which one the migrations ran in.
+fn search_path_schemas<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> Vec<String> {
+    let Ok(text) = vfs.read_to_string(&dir.join("config/database.yml")) else { return Vec::new() };
+    let read = super::database_yml::database_configurations(&text, crate::span::FileId(0));
+    let paths: Vec<Option<&str>> = read
+        .databases
+        .iter()
+        .filter(|d| d.primary && d.adapter.is_postgresql())
+        .map(|d| d.schema_search_path.as_deref().filter(|p| !p.trim().is_empty()))
+        .collect();
+    let mut out: Vec<String> = Vec::new();
+    if paths.iter().all(Option::is_none) {
+        return out;
+    }
+    for path in paths {
+        let path = path.unwrap_or("public");
+        for schema in super::schema::unqualified_extension_schemas(path) {
+            if !out.contains(&schema) {
+                out.push(schema);
+            }
+        }
+    }
+    out
 }
 
 /// Use the ordinary schema readers for selection too. The normal primary schema
