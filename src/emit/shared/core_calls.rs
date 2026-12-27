@@ -383,6 +383,21 @@ pub fn classify(e: &Expr) -> Option<CoreCall<'_>> {
     }
 }
 
+fn assigns(e: &Expr) -> bool {
+    let mut found = matches!(&*e.node, ExprNode::Assign { .. } | ExprNode::OpAssign { .. });
+    e.node.for_each_child(&mut |c| found |= assigns(c));
+    found
+}
+
+fn mentions(e: &Expr, root: &Expr) -> bool {
+    let mut found = match (&*e.node, &*root.node) {
+        (ExprNode::Var { name, .. }, ExprNode::Var { name: root, .. }) | (ExprNode::Ivar { name }, ExprNode::Ivar { name: root }) => name == root,
+        _ => false,
+    };
+    e.node.for_each_child(&mut |c| found |= mentions(c, root));
+    found
+}
+
 impl CoreCall<'_> {
     pub fn construct(&self) -> &'static str {
         match self {
@@ -421,6 +436,7 @@ impl CoreCall<'_> {
 }
 
 const NO_ANSWER: &str = "this target has no translation for it, and its own method of that name answers something else or does not exist";
+const APPEND_ITEM: &str = "an item assigns a local, or reads the String the items before it are being added to";
 const NOT_ORDERED: &str = "the elements' order is known here only for Integer, Float, String and Symbol";
 const ODD_BLOCK: &str = "a block of several statements, a jump, or other parameters has no translation here";
 const BLOCK_VALUE: &str = "the block's value is not known to be of the one type this target's own method takes";
@@ -444,8 +460,13 @@ pub fn support(target: BuildTarget, call: &CoreCall) -> Support {
     let ordered = |ty: &Ty| matches!(ty, Ty::Int | Ty::Float | Ty::Str | Ty::Sym);
     let same = |elem: &Ty, other: &Expr| is_empty_literal(other) || array_elem(other) == Some(elem);
     match call {
-        CoreCall::Append { root, elem, .. } => {
+        CoreCall::Append { root, elem, items } => {
             let named = matches!(&*root.node, ExprNode::Var { .. } | ExprNode::Ivar { .. });
+            // One expression per chain, which no target can assign a local inside of or read the half-built String in.
+            let rereads = elem.is_none() && items.iter().skip(1).any(|item| mentions(item, root));
+            if items.iter().any(assigns) || rereads {
+                return Refused(APPEND_ITEM);
+            }
             match (target, elem) {
                 (T::Swift, _) => Refused(NO_ANSWER),
                 (_, None) => rendered_if(named && matches!(&*root.node, ExprNode::Var { .. }), ROOT),

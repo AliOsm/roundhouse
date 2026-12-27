@@ -484,10 +484,12 @@ fn real_blog_active_storage_tables_run() {
 fn real_blog_module_methods_run() {
     let (emitted, errors) = module_methods_app::app().emit(roundhouse::project::BuildTarget::Kotlin);
     assert!(errors.is_empty(), "{errors:?}");
-    let output = Command::new("gradle")
-        .args(["--no-daemon", "--console=plain", "test", "--tests", "*ArticleTest"])
-        .current_dir(&*emitted)
-        .output()
+    let mut gradle = Command::new("gradle");
+    gradle.args(["--no-daemon", "--console=plain", "test", "--tests", "*ArticleTest"]).current_dir(&*emitted);
+    if let Ok(home) = std::env::var("KOTLIN_JAVA_HOME") {
+        gradle.env("JAVA_HOME", home);
+    }
+    let output = gradle.output()
         .expect("run gradle test");
     assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
     let ran: usize = ["ArticleTest"]
@@ -504,10 +506,12 @@ fn real_blog_module_methods_run() {
 fn real_blog_own_to_param_runs() {
     let (emitted, errors) = own_to_param_app::app().emit(roundhouse::project::BuildTarget::Kotlin);
     assert!(errors.is_empty(), "{errors:?}");
-    let output = Command::new("gradle")
-        .args(["--no-daemon", "--console=plain", "test", "--tests", "*ControllerTest"])
-        .current_dir(&*emitted)
-        .output()
+    let mut gradle = Command::new("gradle");
+    gradle.args(["--no-daemon", "--console=plain", "test", "--tests", "*ControllerTest"]).current_dir(&*emitted);
+    if let Ok(home) = std::env::var("KOTLIN_JAVA_HOME") {
+        gradle.env("JAVA_HOME", home);
+    }
+    let output = gradle.output()
         .expect("run gradle test");
     assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
     let ran: usize = ["ProbesControllerTest", "ArticlesControllerTest", "CommentsControllerTest"]
@@ -525,10 +529,12 @@ fn real_blog_core_calls_run() {
     let rows = core_calls_app::rows(roundhouse::project::BuildTarget::Kotlin);
     let (emitted, errors) = core_calls_app::app(&rows).emit(roundhouse::project::BuildTarget::Kotlin);
     assert!(errors.is_empty(), "{errors:?}");
-    let output = Command::new("gradle")
-        .args(["--no-daemon", "--console=plain", "test", "--tests", "*ArticleTest"])
-        .current_dir(&*emitted)
-        .output()
+    let mut gradle = Command::new("gradle");
+    gradle.args(["--no-daemon", "--console=plain", "test", "--tests", "*ArticleTest"]).current_dir(&*emitted);
+    if let Ok(home) = std::env::var("KOTLIN_JAVA_HOME") {
+        gradle.env("JAVA_HOME", home);
+    }
+    let output = gradle.output()
         .expect("run gradle test");
     assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
     let report = std::fs::read_to_string(emitted.join("build/test-results/test/TEST-roundhouse.ArticleTest.xml")).expect("test report");

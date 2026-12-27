@@ -21,7 +21,10 @@ pub(super) fn apply(app: &mut App, target: BuildTarget) {
     }
     let pass = Pass { target, typescript, crystal: target == BuildTarget::Crystal };
     pass.tails(app);
-    super::for_each_emit_body(app, &mut |body| pass.visit(body, true));
+    super::for_each_emit_body(app, &mut |body| {
+        pass.visit(body, true);
+        pass.unread_append(body);
+    });
 }
 
 struct Pass {
@@ -69,6 +72,25 @@ impl Pass {
             }
             ExprNode::Return { value } => self.tail(value),
             _ => self.read_or_nil(e),
+        }
+    }
+
+    /// `def note; trail << :one; end`, whose answer a callback drops: written as the statement it was where the target
+    /// can only answer an append to a local or an instance variable.
+    fn unread_append(&self, e: &mut Expr) {
+        match &mut *e.node {
+            ExprNode::Seq { exprs } => exprs.last_mut().into_iter().for_each(|last| self.unread_append(last)),
+            ExprNode::If { then_branch, else_branch, .. } => {
+                self.unread_append(then_branch);
+                self.unread_append(else_branch);
+            }
+            ExprNode::Send { recv: Some(root), method, args, .. } if method.as_str() == APPEND_VALUE && args.len() == 1 => {
+                let named = matches!(&*root.node, ExprNode::Var { .. } | ExprNode::Ivar { .. });
+                if !named && matches!(self.target, BuildTarget::Rust | BuildTarget::Go | BuildTarget::Elixir | BuildTarget::Swift) {
+                    *method = Symbol::from("<<");
+                }
+            }
+            _ => {}
         }
     }
 

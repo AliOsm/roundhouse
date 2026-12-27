@@ -8052,6 +8052,48 @@ impl Ancestry<'_> {
     }
 }
 
+/// The modules' own include statements, for a pass that asks [`Ancestry`] without the splice's tables.
+#[derive(Default)]
+pub(crate) struct ModuleOrder {
+    statements: HashMap<crate::ident::ClassId, Vec<Vec<crate::ident::ClassId>>>,
+    concerns: crate::det::HashSet<crate::ident::ClassId>,
+    before_concern: crate::det::HashSet<(crate::ident::ClassId, usize)>,
+}
+
+impl ModuleOrder {
+    /// Reads the next opening of a module, in load order.
+    pub(crate) fn open(&mut self, module: &LibraryClass) {
+        let extended = extends_active_support_concern(module);
+        let statements = self.statements.entry(module.name.clone()).or_default();
+        for (span, group) in spanned_include_statements(module) {
+            let ahead = extended.is_none_or(|at| span.file == at.file && span.start < at.start);
+            if !self.concerns.contains(&module.name) && !span.is_synthetic() && ahead {
+                self.before_concern.insert((module.name.clone(), statements.len()));
+            }
+            statements.push(group);
+        }
+        if extended.is_some() {
+            self.concerns.insert(module.name.clone());
+        }
+    }
+
+    /// See [`Ancestry::of_statements`].
+    pub(crate) fn chain(
+        &self,
+        statements: &[Vec<crate::ident::ClassId>],
+        inherited: &crate::det::HashSet<crate::ident::ClassId>,
+    ) -> Vec<crate::ident::ClassId> {
+        let ancestry = Ancestry {
+            statements: &self.statements,
+            concerns: &self.concerns,
+            before_concern: &self.before_concern,
+            expanded: Default::default(),
+            walking: Default::default(),
+        };
+        ancestry.of_statements(statements, inherited)
+    }
+}
+
 /// `alias_method :to, :from` of two literal names: `(to, from)`.
 fn alias_symbols(call: &crate::expr::Expr) -> Option<(Symbol, Symbol)> {
     let crate::expr::ExprNode::Send { method, args, .. } = &*call.node else { return None };

@@ -12,7 +12,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::app::{include_statements, openings_gem_first};
+use super::app::{ModuleOrder, openings_gem_first};
 use crate::App;
 use crate::det::{HashMap, HashSet};
 use crate::diagnostic::Diagnostic;
@@ -26,25 +26,24 @@ struct Module {
     methods: Vec<MethodDef>,
     /// The methods only running the program says are defined.
     unsettled: Vec<Symbol>,
-    includes: Vec<Vec<ClassId>>,
     constants: Vec<(Symbol, Expr)>,
 }
 
 type Modules = HashMap<ClassId, Module>;
 
 pub(crate) fn copy_into_models(app: &mut App, target: &str) -> Vec<Diagnostic> {
-    let modules = modules_of(app);
+    let (modules, order) = modules_of(app);
     if modules.is_empty() {
         return Vec::new();
     }
     let mut diagnostics = Vec::new();
     let mut refuse = |span, construct: &str, detail| diagnostics.push(Diagnostic::unsupported(span, Some(Symbol::from(target)), construct, detail));
     for model in &app.models {
-        for (span, id) in prepended(model, &modules).filter(|(_, id)| ancestors(id, &modules, 0).iter().any(|m| defines_methods(m, &modules))) {
+        for (span, id) in prepended(model, &modules).filter(|(_, id)| order.chain(&[vec![id.clone()]], &HashSet::default()).iter().any(|m| defines_methods(m, &modules))) {
             refuse(span, "prepend", format!("`{}`'s methods stand ahead of `{}`'s own, which this target has no form for", id.0, model.name.0));
         }
     }
-    let taken: HashSet<ClassId> = app.models.iter().flat_map(|m| lookup_chain(m, &modules, &HashSet::default())).collect();
+    let taken: HashSet<ClassId> = app.models.iter().flat_map(|m| lookup_chain(&m.name, &m.body, &modules, &order, &HashSet::default())).collect();
     crate::lower::for_each_emit_body_ref(app, &mut |body| {
         module_tests(body, &taken, &mut |span, id| {
             refuse(span, "module type test", format!("whether an object includes `{}` is not kept on this target, which has its methods on the model", id.0));
@@ -54,15 +53,15 @@ pub(crate) fn copy_into_models(app: &mut App, target: &str) -> Vec<Diagnostic> {
         inline_spliced_to_param(model, &modules, &mut refuse);
     }
     let mut signatures: Vec<(ClassId, Symbol, ClassId, Symbol)> = Vec::new();
-    let above: Vec<HashSet<ClassId>> = app.models.iter().map(|m| modules_above(app, m, &modules)).collect();
+    let above: Vec<HashSet<ClassId>> = app.models.iter().map(|m| modules_above(app, m, &modules, &order)).collect();
     for (model, above) in app.models.iter_mut().zip(above) {
-        let chain = lookup_chain(model, &modules, &above);
+        let chain = lookup_chain(&model.name, &model.body, &modules, &order, &above);
         if chain.is_empty() {
             continue;
         }
         let columns = app.schema.tables.get(&model.table.0).into_iter().flat_map(|t| &t.columns).map(|c| c.name.to_string());
         let generated = columns.chain(model.associations().map(|a| a.name().to_string())).collect();
-        let mut copy = Copy { model, chain: &chain, modules: &modules, generated, target, diagnostics: &mut diagnostics, signatures: &mut signatures };
+        let mut copy = Copy { model, chain: &chain, modules: &modules, order: &order, above: &above, hidden: BTreeMap::new(), generated, target, diagnostics: &mut diagnostics, signatures: &mut signatures };
         copy.aliases();
         copy.methods();
     }
@@ -126,16 +125,17 @@ pub(crate) fn drop_included(app: &mut App) {
     }
 }
 
-fn modules_of(app: &App) -> Modules {
+fn modules_of(app: &App) -> (Modules, ModuleOrder) {
     let mut out: Modules = HashMap::default();
+    let mut order = ModuleOrder::default();
     if !app.library_classes.iter().any(|c| c.is_module) {
-        return out;
+        return (out, order);
     }
     let resolver = app.const_resolver.for_sources(&app.sources);
     let settler = super::settled_conditionals::Settler::of(app, &resolver);
     for class in openings_gem_first(&app.library_classes, &app.sources).into_iter().filter(|c| c.is_module) {
         let module = out.entry(class.name.clone()).or_default();
-        module.includes.extend(include_statements(class));
+        order.open(class);
         module.constants.extend(class.constants.iter().cloned());
         for method in class.methods.iter().filter(|m| m.receiver == MethodReceiver::Instance) {
             let defined = settler.defines(class, method);
@@ -150,7 +150,7 @@ fn modules_of(app: &App) -> Modules {
             module.methods.push(method.clone());
         }
     }
-    out
+    (out, order)
 }
 
 /// The app's module a constant written in `owner` names, as Ruby looks it up: from the innermost namespace out.
@@ -171,11 +171,11 @@ fn named(owner: &ClassId, arg: &Expr, known: impl Fn(&ClassId) -> bool) -> Optio
     id(written)
 }
 
-fn included<'a>(model: &'a Model, modules: &'a Modules) -> impl Iterator<Item = Vec<ClassId>> + 'a {
-    model.body.iter().filter_map(|item| {
+fn included<'a>(owner: &'a ClassId, body: &'a [ModelBodyItem], modules: &'a Modules) -> impl Iterator<Item = Vec<ClassId>> + 'a {
+    body.iter().filter_map(|item| {
         let ModelBodyItem::Unknown { expr, .. } = item else { return None };
         let ExprNode::Send { recv: None, method, args, block: None, .. } = &*expr.node else { return None };
-        (method.as_str() == "include").then(|| args.iter().filter_map(|a| named(&model.name, a, |id| modules.contains_key(id))).collect())
+        (method.as_str() == "include").then(|| args.iter().filter_map(|a| named(owner, a, |id| modules.contains_key(id))).collect())
     })
 }
 
@@ -213,58 +213,25 @@ fn module_tests(e: &Expr, taken: &HashSet<ClassId>, found: &mut dyn FnMut(crate:
     e.node.for_each_child(&mut |c| module_tests(c, taken, found));
 }
 
-/// Puts what one `include` statement adds into `chain`, as `Module#include` does: its last argument first, a module
-/// already there left where it stands.
-fn include_into(chain: &mut Vec<ClassId>, statement: &[ClassId], modules: &Modules, above: &HashSet<ClassId>, depth: usize) {
-    for id in statement.iter().rev() {
-        let mut at = 0;
-        for module in ancestors(id, modules, depth) {
-            if above.contains(&module) {
-                continue;
-            }
-            match chain.iter().position(|m| *m == module) {
-                Some(found) => at = at.max(found + 1),
-                None => {
-                    chain.insert(at, module);
-                    at += 1;
-                }
-            }
-        }
-    }
-}
-
-/// `module.ancestors`.
-fn ancestors(id: &ClassId, modules: &Modules, depth: usize) -> Vec<ClassId> {
-    let mut behind = Vec::new();
-    // Not without end: a module reaches itself again through a name two files spell the same.
-    if let Some(module) = modules.get(id).filter(|_| depth < 16) {
-        for statement in &module.includes {
-            include_into(&mut behind, statement, modules, &HashSet::default(), depth + 1);
-        }
-    }
-    behind.retain(|m| m != id);
-    behind.insert(0, id.clone());
-    behind
-}
-
 /// The modules `model`'s superclasses already have, which an `include` in the model does not add again.
-fn modules_above(app: &App, model: &Model, modules: &Modules) -> HashSet<ClassId> {
+fn modules_above(app: &App, model: &Model, modules: &Modules, order: &ModuleOrder) -> HashSet<ClassId> {
     let mut out = HashSet::default();
     let mut walked = vec![model.name.clone()];
     let mut parent = model.parent.clone();
     while let Some(above) = parent.take().filter(|p| !walked.contains(p)).and_then(|p| app.models.iter().find(|m| m.name == p)) {
-        out.extend(included(above, modules).flatten().flat_map(|id| ancestors(&id, modules, 0)));
+        out.extend(lookup_chain(&above.name, &above.body, modules, order, &HashSet::default()));
         walked.push(above.name.clone());
         parent = above.parent.clone();
     }
     out
 }
 
-fn lookup_chain(model: &Model, modules: &Modules, above: &HashSet<ClassId>) -> Vec<ClassId> {
-    let mut chain = Vec::new();
-    for statement in included(model, modules) {
-        include_into(&mut chain, &statement, modules, above, 0);
-    }
+/// The app's modules `body`'s includes put behind `owner`. Not one the app has no source of (`Enumerable`), whose
+/// methods no copy can be made from.
+fn lookup_chain(owner: &ClassId, body: &[ModelBodyItem], modules: &Modules, order: &ModuleOrder, above: &HashSet<ClassId>) -> Vec<ClassId> {
+    let statements: Vec<Vec<ClassId>> = included(owner, body, modules).collect();
+    let mut chain = order.chain(&statements, above);
+    chain.retain(|id| modules.contains_key(id));
     chain
 }
 
@@ -272,6 +239,10 @@ struct Copy<'a> {
     model: &'a mut Model,
     chain: &'a [ClassId],
     modules: &'a Modules,
+    order: &'a ModuleOrder,
+    above: &'a HashSet<ClassId>,
+    /// The name each definition a `super` reaches is copied under.
+    hidden: BTreeMap<(ClassId, Symbol), Symbol>,
     /// The model's columns and associations, whose accessors stand behind its modules.
     generated: BTreeSet<String>,
     target: &'a str,
@@ -306,7 +277,10 @@ impl Copy<'_> {
                 matches!(item, ModelBodyItem::Method { method, .. } if method.name == old && method.receiver == MethodReceiver::Instance)
                     || matches!(item, ModelBodyItem::Alias { new, .. } if *new == old)
             });
-            let Some(found) = self.next(&old, 0).filter(|_| !own) else { continue };
+            // Not the whole chain: a module included after the alias does not change what it took.
+            let ahead = lookup_chain(&self.model.name, &self.model.body[..at], self.modules, self.order, self.above);
+            let named = ahead.iter().find(|id| self.modules[*id].methods.iter().any(|m| m.name == old)).filter(|_| !own);
+            let Some(found) = named.and_then(|id| self.chain.iter().position(|c| c == id)) else { continue };
             let method = self.copied(found, &old, &new);
             self.model.body[at] = ModelBodyItem::Method { method, leading_comments: Vec::new(), leading_blank_line: true };
         }
@@ -405,8 +379,12 @@ impl Copy<'_> {
         };
         let module = self.chain[next].clone();
         let callee = self.modules[&module].methods.iter().find(|m| m.name == *name).expect("`next` found it").clone();
-        let hidden = hidden_name(name, &module).filter(|_| forwards(method, &callee));
-        let Some(hidden) = hidden else {
+        let written = self.hidden.get(&(module.clone(), name.clone())).cloned();
+        let fresh = written.is_none();
+        let hidden = written.or_else(|| hidden_name(name, &module, |taken| {
+            self.own(taken).is_some() || self.hidden.values().any(|h| h == taken) || self.next(taken, 0).is_some()
+        }));
+        let Some(hidden) = hidden.filter(|_| forwards(method, &callee)) else {
             self.refuse(
                 method.name_span,
                 "super in a module method",
@@ -416,7 +394,8 @@ impl Copy<'_> {
         };
         let params: Vec<Symbol> = method.params.iter().map(|p| p.name.clone()).collect();
         super_as_send(&mut method.body, &hidden, &params);
-        if self.own(&hidden).is_none() {
+        if fresh {
+            self.hidden.insert((module, name.clone()), hidden.clone());
             let copy = self.copied(next, name, &hidden);
             self.push(copy);
         }
@@ -424,12 +403,14 @@ impl Copy<'_> {
 }
 
 /// `label` of `Admin::Labelled` as `label_in_admin_labelled`; none for an operator.
-fn hidden_name(name: &Symbol, module: &ClassId) -> Option<Symbol> {
+fn hidden_name(name: &Symbol, module: &ClassId, taken: impl Fn(&Symbol) -> bool) -> Option<Symbol> {
     let written = name.as_str();
     let stem = written.trim_end_matches(['?', '!', '=']);
     let word = !stem.is_empty() && stem.chars().all(|c| c.is_alphanumeric() || c == '_');
     let module = crate::naming::underscore(module.0.as_str()).replace(['/', ':'], "_");
-    word.then(|| Symbol::from(format!("{stem}_in_{module}{}", &written[stem.len()..])))
+    let numbered = |n: usize| if n == 0 { String::new() } else { format!("_{n}") };
+    let spelled = |n: usize| Symbol::from(format!("{stem}_in_{module}{}{}", numbered(n), &written[stem.len()..]));
+    word.then(|| (0..).map(spelled).find(|s| !taken(s))).flatten()
 }
 
 /// Whether every `super` in `method` is a plain call of `callee`: no block on either side, and arguments that fit.

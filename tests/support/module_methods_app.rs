@@ -108,10 +108,69 @@ end
 "##;
 
 const TAGGED: &str = r##"module Tagged
+  include Enumerable
+
   def tag_text
     "#{commenter.to_s}!#{body.to_s.empty? ? "e" : "b"}"
   end
 end
+"##;
+
+/// Two concerns of a third go to its includer, ahead of where it has one of them already: `both` is `OrderA`'s.
+const ORDERED: &str = r##"module OrderA
+  extend ActiveSupport::Concern
+
+  def both
+    "a"
+  end
+end
+
+module OrderB
+  extend ActiveSupport::Concern
+
+  def both
+    "b"
+  end
+end
+
+module OrderAb
+  extend ActiveSupport::Concern
+
+  include OrderA
+  include OrderB
+end
+"##;
+
+const SORTED: &str = r##"module FirstSort
+  def sort_word
+    "first"
+  end
+end
+
+module SecondSort
+  def sort_word
+    "second+" + super
+  end
+end
+"##;
+
+/// The alias takes `FirstSort`'s, the only one there yet, and `SecondSort`'s `super` is not the model's own method of
+/// the name a copy would first be given.
+const COMMENT: &str = r##"  include Tagged
+  include OrderB
+  include OrderAb
+  include FirstSort
+  alias_method :first_word, :sort_word
+  include SecondSort
+
+  def sort_word_in_first_sort
+    "own"
+  end
+
+  def order_report
+    "#{both}|#{first_word}|#{sort_word}|#{sort_word_in_first_sort}"
+  end
+
 "##;
 
 /// `badge` comes from the module included last, `kind_word` from the model, `module_kind` from where its alias stands,
@@ -167,6 +226,18 @@ end
 module Tagged
   def tag_text: () -> String
 end
+module OrderA
+  def both: () -> String
+end
+module OrderB
+  def both: () -> String
+end
+module FirstSort
+  def sort_word: () -> String
+end
+module SecondSort
+  def sort_word: () -> String
+end
 class Article < ApplicationRecord
   def kind_word: () -> String
   def framed: (String text) -> String
@@ -197,6 +268,7 @@ class ArticleTest < ActiveSupport::TestCase
   test "another model takes its own module" do
     comment = comments(:one)
     assert_equal "Alice!b", comment.tag_text
+    assert_equal "a|first|second+first|own", comment.order_report
   end
 end
 "##;
@@ -207,8 +279,10 @@ pub fn app() -> emit_and_run::Overlay {
         .write("app/models/concerns/counted.rb", COUNTED)
         .write("app/models/concerns/ranked.rb", RANKED)
         .write("app/models/concerns/tagged.rb", TAGGED)
+        .write("lib/ordered.rb", ORDERED)
+        .write("lib/sorted.rb", SORTED)
         .edit("app/models/article.rb", "class Article < ApplicationRecord\n", &format!("class Article < ApplicationRecord\n{ARTICLE}"))
-        .edit("app/models/comment.rb", "class Comment < ApplicationRecord\n", "class Comment < ApplicationRecord\n  include Tagged\n\n")
+        .edit("app/models/comment.rb", "class Comment < ApplicationRecord\n", &format!("class Comment < ApplicationRecord\n{COMMENT}"))
         .write("sig/app/models/modules.rbs", SIGNATURES)
         .write("test/models/article_test.rb", TEST)
 }
@@ -241,9 +315,13 @@ pub fn inherited_super_app() -> emit_and_run::Overlay {
         .write("test/models/article_test.rb", INHERITED)
 }
 
-/// [`app`] without the alias of a module's method, which the Ruby targets report.
+/// [`app`] without the alias of a module's method, which the Ruby targets report, and without a concern that defers
+/// one the model has, whose order the emitted `include` does not keep (#2278).
 pub fn ruby_app() -> emit_and_run::Overlay {
     app().edit("app/models/article.rb", "  alias_method :module_kind, :kind_word\n", "  def module_kind\n    \"module\"\n  end\n")
+        .edit("app/models/comment.rb", "  alias_method :first_word, :sort_word\n", "  def first_word\n    \"first\"\n  end\n")
+        .edit("app/models/comment.rb", "  include OrderB\n", "")
+        .write("test/models/article_test.rb", &TEST.replace("\"a|first", "\"b|first"))
 }
 
 /// The issue's own model with `labelled` as its module.

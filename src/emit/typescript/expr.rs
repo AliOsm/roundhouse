@@ -3531,6 +3531,9 @@ fn js_send_inner(
                 }
                 // A copy: JS sorts in place.
                 "sort" if args.len() == 1 && is_block(&args[0]) => {
+                    if body_has_async_send(&args[0]) {
+                        return Js::synth(JsExpr::Raw(crate::emit::diagnostics::report_unsupported(span, "typescript", "Array#sort", "a block that awaits")));
+                    }
                     let copy = Js::new(span, JsExpr::Array(vec![Js::synth(JsExpr::Spread(js_expr(r)))]));
                     return Js::method_call(span, copy, "sort", vec![js_expr(&args[0])]);
                 }

@@ -36,7 +36,10 @@ fn replace(recv: &str, call: &Replace) -> String {
             format!("({recv}).{name}({}, {with})", emit_expr(needle))
         }
         Pattern::Regex(pattern) => {
-            let template = call.template(|t| t.replace('\\', "\\\\").replace('$', "\\$"), |n, _| format!("${n}"), |n| format!("${{{n}}}"));
+            let template = call.template(|t| t.replace('\\', "\\\\").replace('$', "\\$"), |n, digit_next| {
+                // Not `$1` before a digit: Java reads as many as name a group. A backslash makes the digit text.
+                format!("${n}{}", if digit_next { "\\" } else { "" })
+            }, |n| format!("${{{n}}}"));
             let with = match (template, &call.with) {
                 (Some(t), _) => quoted(&t),
                 (None, Replacement::Value(v)) => format!("Regex.escapeReplacement({})", emit_expr(v)),

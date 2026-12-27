@@ -170,9 +170,9 @@ pub(super) fn emit(e: &Expr) -> Option<String> {
             format!("{}.chain({}).collect::<Vec<{}>>()", items(&recv, elem), items(&format!("({})", emit_expr(other)), elem), owned_ty(elem))
         }
         CoreCall::Difference { elem, other } => format!(
-            "{{ let __other = {}; {}.filter(|__x| !__other.contains(__x)).collect::<Vec<{}>>() }}",
+            "{{ let __a = {}; let __b = {}; __a.into_iter().filter(|__x| !__b.contains(__x)).collect::<Vec<{}>>() }}",
+            list(&recv, elem),
             list(&format!("({})", emit_expr(other)), elem),
-            items(&recv, elem),
             owned_ty(elem)
         ),
         CoreCall::Intersect { elem, other } | CoreCall::Union { elem, other } => {

@@ -1,6 +1,6 @@
 //! How Go writes the calls of `emit::shared::core_calls`.
 
-use super::expr::{EmitCtx, emit_expr, emit_expr_as_value, emit_literal};
+use super::expr::{EmitCtx, emit_expr_as_value, emit_literal};
 use super::library::sanitize;
 use super::ty::{go_ty_stub, go_zero_value};
 use crate::build_target::BuildTarget;
@@ -17,7 +17,7 @@ fn count(ctx: &EmitCtx, n: &Expr) -> String {
         Some(n) => n.to_string(),
         None => format!(
             "func(__n int64) int64 {{ if __n < 0 {{ panic(\"negative array size (or size too big)\") }}; return __n }}({})",
-            emit_expr(ctx, n)
+            emit_expr_as_value(ctx, n)
         ),
     }
 }
@@ -34,18 +34,18 @@ fn replace(ctx: &EmitCtx, recv: &str, call: &Replace) -> String {
         Pattern::Str(needle) => {
             let with = match (&call.with, call.text()) {
                 (_, Some(text)) => quoted(&text),
-                (Replacement::Value(v), _) => emit_expr(ctx, v),
+                (Replacement::Value(v), _) => emit_expr_as_value(ctx, v),
                 _ => unreachable!("support refuses a needle's match that is not known"),
             };
-            let needle = emit_expr(ctx, needle);
+            let needle = emit_expr_as_value(ctx, needle);
             if call.all { format!("strings.ReplaceAll({recv}, {needle}, {with})") } else { format!("strings.Replace({recv}, {needle}, {with}, 1)") }
         }
         Pattern::Regex(pattern) => {
-            let pattern = emit_expr(ctx, pattern);
+            let pattern = emit_expr_as_value(ctx, pattern);
             let template = call.template(|t| t.replace('$', "$$"), |n, _| format!("${{{n}}}"), |n| format!("${{{n}}}"));
             let with = match (&template, &call.with) {
                 (Some(t), _) => quoted(t),
-                (None, Replacement::Value(v)) => emit_expr(ctx, v),
+                (None, Replacement::Value(v)) => emit_expr_as_value(ctx, v),
                 (None, _) => unreachable!("a pattern's template is written from its pieces"),
             };
             if call.all {
@@ -65,25 +65,25 @@ pub(super) fn emit(ctx: &EmitCtx, e: &Expr) -> Option<String> {
     let call = rendered(BuildTarget::Go, e)?;
     let ExprNode::Send { recv: Some(r), .. } = &*e.node else { return None };
     let ty = |elem: &Ty| go_ty_stub(Some(elem));
-    let operand = |e: &Expr, elem: &Ty| if is_empty_literal(e) { format!("[]{}{{}}", ty(elem)) } else { emit_expr(ctx, e) };
+    let operand = |e: &Expr, elem: &Ty| if is_empty_literal(e) { format!("[]{}{{}}", ty(elem)) } else { emit_expr_as_value(ctx, e) };
     let recv = match &call {
         CoreCall::Concat { elem, .. } | CoreCall::Union { elem, .. } => operand(r, elem),
-        _ => emit_expr(ctx, r),
+        _ => emit_expr_as_value(ctx, r),
     };
     let copy = |elem: &Ty| format!("append([]{}{{}}, {recv}...)", ty(elem));
     Some(match &call {
         CoreCall::Append { elem: None, items, .. } => {
-            let appends: String = items.iter().map(|i| format!("{recv} = {recv} + {}; ", emit_expr(ctx, i))).collect();
+            let appends: String = items.iter().map(|i| format!("{recv} = {recv} + {}; ", emit_expr_as_value(ctx, i))).collect();
             format!("func() string {{ {appends}return {recv} }}()")
         }
         CoreCall::Append { items, elem: Some(elem), .. } => {
-            let appends: String = items.iter().map(|i| format!("{recv} = append({recv}, {}); ", emit_expr(ctx, i))).collect();
+            let appends: String = items.iter().map(|i| format!("{recv} = append({recv}, {}); ", emit_expr_as_value(ctx, i))).collect();
             format!("func() []{} {{ {appends}return {recv} }}()", ty(elem))
         }
         CoreCall::ReadOrNil { elem, index, hash } => {
             let result = go_ty_stub(e.ty.as_ref());
             let zero = go_zero_value(&result);
-            let index = emit_expr(ctx, index);
+            let index = emit_expr_as_value(ctx, index);
             if *hash {
                 format!("func() {result} {{ if __v, __ok := {recv}[{index}]; __ok {{ return __v }}; return {zero} }}()")
             } else {
@@ -108,16 +108,16 @@ pub(super) fn emit(ctx: &EmitCtx, e: &Expr) -> Option<String> {
                 t = ty(elem)
             )
         }
-        CoreCall::Repeat { elem: None, times } => format!("strings.Repeat({recv}, int({}))", emit_expr(ctx, times)),
-        CoreCall::Repeat { elem: Some(elem), times } => format!("slices.Repeat([]{}({recv}), int({}))", ty(elem), emit_expr(ctx, times)),
+        CoreCall::Repeat { elem: None, times } => format!("strings.Repeat({recv}, int({}))", emit_expr_as_value(ctx, times)),
+        CoreCall::Repeat { elem: Some(elem), times } => format!("slices.Repeat([]{}({recv}), int({}))", ty(elem), emit_expr_as_value(ctx, times)),
         CoreCall::Replace(call) => replace(ctx, &recv, call),
-        CoreCall::Compare { other, .. } => format!("int64(cmp.Compare({recv}, {}))", emit_expr(ctx, other)),
-        CoreCall::Power { float: true, exponent } => format!("math.Pow(float64({recv}), float64({}))", emit_expr(ctx, exponent)),
+        CoreCall::Compare { other, .. } => format!("int64(cmp.Compare({recv}, {}))", emit_expr_as_value(ctx, other)),
+        CoreCall::Power { float: true, exponent } => format!("math.Pow(float64({recv}), float64({}))", emit_expr_as_value(ctx, exponent)),
         // Checked: Go wraps an overflow, where Ruby's Integer grows.
         CoreCall::Power { exponent, .. } => format!(
             "func(__b, __e int64) int64 {{ if __e < 0 {{ panic(\"negative exponent\") }}; __r := int64(1); for ; __e > 0; __e-- {{ __n := __r * __b; \
              if __b != 0 && __n/__b != __r {{ panic(\"Integer overflow\") }}; __r = __n }}; return __r }}({recv}, {})",
-            emit_expr(ctx, exponent)
+            emit_expr_as_value(ctx, exponent)
         ),
         CoreCall::Sum { elem: Ty::Float } => format!(
             "func(__a []float64) float64 {{ __f, __c := 0.0, 0.0; for _, __x := range __a {{ __t := __f + __x; \

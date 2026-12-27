@@ -713,7 +713,8 @@ fn emit_model_test_stmt(e: &Expr, ctx: ExTestCtx) -> String {
             if let ExprNode::Var { name, .. } = &*r.node
                 && let Some((module, true)) = own_model_method(r, method.as_str(), ctx) =>
         {
-            format!("{name} = {}", model_function_call(&module, method.as_str(), r, args, ctx))
+            // Not matched on what the method answers: one with a value of its own hands back a pair
+            format!("{name} = case {} do {{record, _}} -> record; record -> record end", model_function_call(&module, method.as_str(), r, args, ctx))
         }
         _ => emit_model_test_expr(e, ctx),
     }
@@ -721,7 +722,8 @@ fn emit_model_test_stmt(e: &Expr, ctx: ExTestCtx) -> String {
 
 /// The module of a record whose model defines `method`, and whether that writes the record.
 fn own_model_method(recv: &Expr, method: &str, ctx: ExTestCtx) -> Option<(String, bool)> {
-    if matches!(&*recv.node, ExprNode::Const { .. }) {
+    // A writer has its own form below, `Article.set_title(article, "x")`
+    if matches!(&*recv.node, ExprNode::Const { .. }) || method.ends_with('=') {
         return None;
     }
     let module = receiver_module(recv, ctx)?;
@@ -732,7 +734,7 @@ fn own_model_method(recv: &Expr, method: &str, ctx: ExTestCtx) -> Option<(String
 
 fn model_function_call(module: &str, method: &str, recv: &Expr, args: &[Expr], ctx: ExTestCtx) -> String {
     let args: Vec<String> = std::iter::once(recv).chain(args).map(|a| emit_model_test_expr(a, ctx)).collect();
-    format!("{module}.{method}({})", args.join(", "))
+    format!("{module}.{}({})", super::library::elixir_fn_name(method), args.join(", "))
 }
 
 fn emit_model_test_expr(e: &Expr, ctx: ExTestCtx) -> String {

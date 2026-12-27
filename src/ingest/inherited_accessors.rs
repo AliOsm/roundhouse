@@ -75,6 +75,7 @@ pub(crate) fn copy_to_param_down(app: &mut App) {
         .iter()
         .enumerate()
         .filter(|(_, model)| !model_defines_instance_method(model, &name))
+        .filter(|(_, model)| !model.body.iter().any(|item| matches!(item, ModelBodyItem::Alias { new, .. } if *new == name)))
         .filter_map(|(at, model)| Some((at, inherited_method(app, model, &name).filter(|m| !calls_super(&m.body))?.clone())))
         .collect();
     for (at, mut method) in found {
