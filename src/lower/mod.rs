@@ -1008,6 +1008,8 @@ pub(crate) fn apply_post_analyze_lowerings_for(
         forbid_raw_params::apply_forbid_raw_params(app);
     }
     ran!("forbid_raw_params");
+    // Not after `params_permit`, which writes `params.merge!(h)` as an `@params` of its own.
+    framework_named_actions::rename_ivars(app);
     params_permit::apply_params_permit_lowering(app);
     ran!("params_permit");
     controller_to_library::params::lower_value_reads(
