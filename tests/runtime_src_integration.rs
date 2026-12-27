@@ -1655,9 +1655,11 @@ fn every_runtime_method_body_concretely_typed() {
     // Measured 1497 with `_read_attribute` beside them.
     // MEASURED 1502 with `id_previously_was` (connection.rb) and `set_values` (relation.rb), +5: a key and the values of a
     // condition's Set are of any class.
-    // MEASURED 1564 with a key of several columns (+60, active_record/composite_key.rb; +2, relation.rb): its parts are of each
+    // MEASURED 1506 with `_note_touch_saved` (+4, connection.rb): `updated_at` before and after the touch, read out of `attributes` or
+    // of the pending pair.
+    // MEASURED 1568 with a key of several columns (+60, active_record/composite_key.rb; +2, relation.rb): its parts are of each
     // column's class, and a key may be given as a record, a relation or a list of keys.
-    const CEILING: usize = 1564;
+    const CEILING: usize = 1568;
     assert!(
         total_gradual <= CEILING,
         "{total_gradual} Ty::Untyped sites exceeds ceiling of {CEILING}"

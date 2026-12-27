@@ -372,8 +372,11 @@ module ActiveRecord
     def _halted_by_abort: () { () -> untyped } -> bool
     def _restrict_dependent_destroy_error: (String _assoc_name, String kind, String human_record) -> nil
     def touch: () -> bool
+    def _touch_unnoted: () -> bool
+    def touch_written_for_child: () -> bool
     def touch_written: () -> bool
     def _note_touched: () -> nil
+    def _note_touch_saved: (untyped before) -> nil
     @__touch_owner: Base?
     @__marked_for_destruction: bool?
     def _adopt_touch_owner: (Base owner) -> nil
