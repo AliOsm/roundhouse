@@ -4418,7 +4418,6 @@ end
     super::computed_partials::dispatch(&mut app);
     super::ivar_yield_helpers::splice(&mut app);
     super::gem_hooks::fold_faker_parse(&mut app);
-    super::current_page::lower_current_page(&mut app);
     super::time_tag::lower_time_tags(&mut app);
     // The real drain, now that every pass re-ingesting synthesized
     // Ruby has run. A synthesized `"<label>"` re-ingest never takes a
@@ -4640,6 +4639,7 @@ end
     super::container_specialize::specialize(&mut app);
     super::unreachable_views::mark(&mut app);
     super::helper_method_scope::report(&app);
+    super::helper_overrides::settle(&mut app);
     mime_extension_lookups(&mut app);
     super::option_merger::expand(&mut app);
     for d in crate::controller_layout::diagnostics(&app.controllers, &app.views) {
