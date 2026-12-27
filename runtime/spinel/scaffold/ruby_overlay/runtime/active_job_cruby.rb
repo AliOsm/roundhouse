@@ -408,6 +408,21 @@ module ActiveJob
       end
     end
 
+    def queue_as(name = nil, &block)
+      @rh_declared_queue = name.to_s unless name.nil?
+      super
+    end
+
+    def rh_declared_queue
+      klass = self
+      while klass.respond_to?(:rh_declared_queue)
+        own = klass.instance_variable_get(:@rh_declared_queue)
+        return own unless own.nil?
+        klass = klass.superclass
+      end
+      "default"
+    end
+
     def rh_all_callbacks(cb_kind)
       chain = []
       klass = self
@@ -578,7 +593,8 @@ module ActiveJob
           end
           nil
         }
-        if serialized_retry.is_a?(Hash)
+        # Not for a retry a queue takes: only the held ones are cleared, and a long-running worker would keep the rest.
+        if serialized_retry.is_a?(Hash) && _rh_hold_for_test_adapter?
           ActiveJob::HELD_SERIALIZED[retry_proc.object_id] = serialized_retry.merge(
             "executions" => next_exec,
             "exception_executions" => next_counts.dup,
@@ -647,7 +663,7 @@ module ActiveJob
 
     def serialize
       @job_id ||= (defined?(SecureRandom) ? SecureRandom.uuid : "rh-#{object_id}-#{Time.now.to_i}")
-      @queue_name ||= "default"
+      @queue_name ||= self.class.rh_declared_queue
       if @arguments_json.nil? || @arguments_json.to_s.empty?
         raw = @arguments || []
         serialized_args = if defined?(ActiveJob::Arguments) && ActiveJob::Arguments.respond_to?(:serialize)
@@ -760,7 +776,7 @@ module ActiveJob
     def enqueue(options = {})
       set(options) if options.is_a?(Hash) && !options.empty?
       @job_id ||= (defined?(SecureRandom) ? SecureRandom.uuid : "rh-#{object_id}-#{Time.now.to_i}")
-      @queue_name ||= "default"
+      @queue_name ||= self.class.rh_declared_queue
       raw_args = @_rh_raw_args
       raw_kwargs = @_rh_raw_kwargs || {}
       initial_args = @arguments.is_a?(Array) ? @arguments.dup : @arguments

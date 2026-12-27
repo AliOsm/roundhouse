@@ -18276,6 +18276,8 @@ pub(crate) fn replayed_class_body_calls<'a>(lc: &'a LibraryClass, app: &App, cla
                         "discard_on"
                             | "retry_on"
                             | "limits_concurrency"
+                            // The generated methods name the queue themselves, but a job with a callback is enqueued without them.
+                            | "queue_as"
                             | "before_enqueue"
                             | "after_enqueue"
                             | "around_enqueue"

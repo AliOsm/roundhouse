@@ -2760,7 +2760,7 @@ module ActiveRecord
           if opts.key?(:id)
             id_val = _cruby_unquote(opts[:id])
             if id_val == "false"
-              # no default id column
+              pk_cols = _cruby_parse_string_array(opts[:primary_key]) if opts.key?(:primary_key)
             elsif %w[integer bigint primary_key].include?(id_val)
               cols << "id integer PRIMARY KEY"
             else

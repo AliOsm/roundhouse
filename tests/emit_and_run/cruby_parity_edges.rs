@@ -5,6 +5,7 @@ use super::emit_and_run::real_blog;
 
 const JOB: &str = r####"class LoggedJob < ApplicationJob
   LOG = []
+  queue_as :mailers
 
   before_perform { LOG << :first }
   after_perform { LOG << :after_first }
@@ -47,6 +48,7 @@ all = [["a", "one"], ["b", "two"]]
 LoggedJob.perform_now
 order = [:first, :in, :late, :perform, :after_late, :out, :after_first]
 raise LoggedJob::LOG.inspect unless LoggedJob::LOG == order
+raise "the queue" unless LoggedJob.new.serialize["queue_name"] == "mailers"
 
 { "a[]=1&a=2" => 200, "a[x]=2&a=1" => 200, "a&a[b]=1" => 200, "a=1&a[x]=2" => 400, "a=%zz" => 400 }.each do |query, want|
   status, = Main.run_rack(

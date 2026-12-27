@@ -153,6 +153,8 @@ module ActiveStorage
 
   def self.identify_content_type(data, filename, declared = nil)
     sniffed = sniff_magic_content_type(data, filename)
+    # Not over a kind of zip the caller names, an epub: its bytes say no more than zip.
+    return declared.to_s if sniffed == "application/zip" && declared.to_s.end_with?("+zip")
     return sniffed unless sniffed.nil?
     ext_type = content_type_for_filename(filename)
     return ext_type unless ext_type == "application/octet-stream"

@@ -4368,6 +4368,8 @@ fn synth_initialize(
                     && !col.primary_key
                     && col.in_database.is_none()
                     && !matches!(col.col_type, crate::schema::ColumnType::Boolean)
+                    // A String column's writer stores what it is given: `Tag.new(name: 999)` holds "999" on Rails.
+                    && !matches!(col_ty, Ty::Str)
                 {
                     given
                 } else {
