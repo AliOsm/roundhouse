@@ -152,3 +152,28 @@ end
     )
     .assert_passes();
 }
+
+/// `store :col, accessors: […], coder: JSON` over a text column, the form of Rails' own guide, and the app's code on its Hash.
+/// The expected answers are Rails 8.1.4's.
+#[test]
+fn a_store_over_a_text_column_declares_its_accessors() {
+    super::emit_and_run::real_blog()
+        .edit("db/schema.rb", "t.string \"title\"", "t.string \"title\"\n    t.text \"prefs\"\n    t.text \"extra\"")
+        .edit(
+            "app/models/article.rb",
+            "  validates :title, presence: true\n",
+            "  validates :title, presence: true\n  store :prefs, accessors: [:tags, :n], coder: JSON, suffix: :pref\n  serialize :extra, coder: JSON\n\n  def add_tag(name)\n    prefs[:tags] << name\n    self.n_pref += 1\n    self.extra = (extra || []) + [name]\n    [tags_pref, n_pref, extra]\n  end\n",
+        )
+        .run_ruby(
+            r##"a = Article.create!(title: "t", body: "long enough body", prefs: { tags: ["a"], n: 1 })
+a = Article.find(a.id)
+got = [a.add_tag("b"), a.changed.sort]
+raise "changed: #{got.inspect}" unless got == [[["a", "b"], 2, ["b"]], ["extra", "prefs"]]
+a.save!
+b = Article.find(a.id)
+got = [b.tags_pref, b.n_pref, b.prefs[:n], b.extra, Article.new.n_pref]
+raise "saved: #{got.inspect}" unless got == [["a", "b"], 2, 2, ["b"], nil]
+"##,
+        )
+        .assert_passes();
+}
