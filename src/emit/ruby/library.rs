@@ -17348,11 +17348,36 @@ fn emit_library_class_decl_inner(
     let deferred_const_names: crate::det::HashSet<&str> =
         deferred.iter().map(|&idx| lc.constants[idx].0.as_str()).collect();
     let owner_segments: Vec<&str> = lc.name.0.as_str().split("::").collect();
+    fn is_const_named(expr: &Expr, want: &str) -> bool {
+        let ExprNode::Const { path } = &*expr.node else { return false };
+        let mut parts = path
+            .iter()
+            .map(|p| p.as_str().trim_start_matches("::"))
+            .filter(|p| !p.is_empty());
+        parts.next() == Some(want) && parts.next().is_none()
+    }
     fn expr_refs_own_const(
         expr: &Expr,
         owner_segments: &[&str],
         names: &crate::det::HashSet<&str>,
     ) -> bool {
+        if let Some((lambda, is_proc)) = invoked_lambda(expr) {
+            if let ExprNode::Lambda { body, .. } = &*lambda.node {
+                if invoked_lambda_active_defaults(expr, lambda, is_proc)
+                    .into_iter()
+                    .any(|default| expr_refs_own_const(default, owner_segments, names))
+                    || expr_refs_own_const(body, owner_segments, names)
+                {
+                    return true;
+                }
+            } else if expr_refs_own_const(lambda, owner_segments, names) {
+                return true;
+            }
+        }
+        // A stored closure is not evaluated while the class body loads.
+        if matches!(&*expr.node, ExprNode::Lambda { .. }) {
+            return false;
+        }
         if let ExprNode::Const { path } = &*expr.node {
             let rooted = path.first().is_some_and(|s| s.as_str().is_empty() || s.as_str().starts_with("::"));
             let clean: Vec<&str> = path
@@ -17376,6 +17401,32 @@ fn emit_library_class_decl_inner(
                     }
                 }
             }
+        }
+        if let ExprNode::Send { recv, method, args, block, .. } = &*expr.node {
+            if recv.iter().chain(args).any(|child| expr_refs_own_const(child, owner_segments, names)) {
+                return true;
+            }
+            let stores_block = (matches!(method.as_str(), "proc" | "lambda")
+                && (recv.is_none() || recv.as_ref().is_some_and(|r| is_const_named(r, "Kernel"))))
+                || (method.as_str() == "new"
+                    && recv.as_ref().is_some_and(|r| is_const_named(r, "Proc") || is_const_named(r, "Hash")))
+                || (method.as_str() == "shareable_proc"
+                    && recv.as_ref().is_some_and(|r| is_const_named(r, "Ractor")));
+            if !stores_block {
+                if let Some(block) = block {
+                    return match &*block.node {
+                        ExprNode::Lambda { extra_params, body, .. } => {
+                            extra_params.iter().any(|p| {
+                                p.default
+                                    .as_ref()
+                                    .is_some_and(|d| expr_refs_own_const(d, owner_segments, names))
+                            }) || expr_refs_own_const(body, owner_segments, names)
+                        }
+                        _ => expr_refs_own_const(block, owner_segments, names),
+                    };
+                }
+            }
+            return false;
         }
         let mut found = false;
         expr.node.for_each_child(&mut |child| {
@@ -23569,4 +23620,61 @@ fn source_ordered_initializer(init: &Expr) -> bool {
             ExprNode::Assign { target: LValue::Var { name, .. }, .. } => name.as_str().starts_with("@@"),
             _ => false,
         }
+}
+
+#[cfg(test)]
+mod var_seed_order_tests {
+    use super::*;
+
+    fn emit_single_class(src: &str) -> String {
+        let app = crate::ingest::ingest_app_from_tree(
+            [(std::path::PathBuf::from("app/lib/probe.rb"), src.as_bytes().to_vec())]
+                .into_iter()
+                .collect(),
+        )
+        .unwrap();
+        let emitted = emit_library_class_decls(&app);
+        emitted
+            .into_iter()
+            .find(|ef| ef.path.ends_with("probe.rb"))
+            .map(|ef| ef.content)
+            .expect("emitted probe.rb")
+    }
+
+    #[test]
+    fn stored_closure_mattr_default_seeds_before_constant_reading_it() {
+        let src = "\
+class Probe
+  mattr_accessor :handler, default: -> { LIMIT }
+  mattr_accessor :proc_handler, default: proc { LIMIT }
+  mattr_accessor :hash_cache, default: Hash.new { |h, k| h[k] = LIMIT }
+  LIMIT = handler.nil? ? 0 : 3
+end
+";
+        let out = emit_single_class(src);
+        let handler_pos = out.find("@@handler =").expect(&out);
+        let proc_pos = out.find("@@proc_handler =").expect(&out);
+        let hash_pos = out.find("@@hash_cache =").expect(&out);
+        let limit_pos = out.find("LIMIT =").expect(&out);
+        assert!(handler_pos < limit_pos, "expected @@handler before LIMIT:\n{out}");
+        assert!(proc_pos < limit_pos, "expected @@proc_handler before LIMIT:\n{out}");
+        assert!(hash_pos < limit_pos, "expected @@hash_cache before LIMIT:\n{out}");
+    }
+
+    #[test]
+    fn invoked_closure_and_eager_block_mattr_default_seed_after_constant() {
+        let src = "\
+class Probe
+  LIMIT = 3.times.count
+  mattr_accessor :invoked, default: -> { LIMIT }.call
+  mattr_accessor :mapped, default: [1].map { |n| n + LIMIT }
+end
+";
+        let out = emit_single_class(src);
+        let limit_pos = out.find("LIMIT =").expect(&out);
+        let invoked_pos = out.find("@@invoked =").expect(&out);
+        let mapped_pos = out.find("@@mapped =").expect(&out);
+        assert!(limit_pos < invoked_pos, "expected LIMIT before @@invoked:\n{out}");
+        assert!(limit_pos < mapped_pos, "expected LIMIT before @@mapped:\n{out}");
+    }
 }

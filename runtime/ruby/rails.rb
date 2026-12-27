@@ -275,7 +275,7 @@ module Rails
     end
 
     def zeitwerk_enabled?
-      false
+      true
     end
 
     def main

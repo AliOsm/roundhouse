@@ -7044,58 +7044,8 @@ fn ruby_family_runtime_files(
 
     // Carry FactoryBot definition files (`test/factories/*.rb`, `spec/factories/*.rb`)
     // for the Ruby target so test suites that `include FactoryBot::Syntax::Methods`
-    // can load their factories against the CRuby runtime. Reject symlinks and secret
-    // names, and require canonical containment inside the application root.
-    if let Ok(canon_fixture) = fs::canonicalize(fixture) {
-        fn walk_safe_ruby_dir(
-            dir: &Path,
-            prefix: &str,
-            canon_root: &Path,
-            out: &mut Vec<(String, String)>,
-        ) -> Result<(), String> {
-            let Ok(entries) = fs::read_dir(dir) else { return Ok(()) };
-            let mut entries: Vec<_> = entries.filter_map(Result::ok).collect();
-            entries.sort_by_key(|e| e.file_name());
-            for entry in entries {
-                let path = entry.path();
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if name.starts_with('.') || is_secret_data_name(&name) {
-                    continue;
-                }
-                let Ok(meta) = fs::symlink_metadata(&path) else { continue };
-                if meta.file_type().is_symlink() {
-                    continue;
-                }
-                if meta.is_dir() {
-                    let Ok(canon_sub) = fs::canonicalize(&path) else { continue };
-                    if !canon_sub.starts_with(canon_root) {
-                        continue;
-                    }
-                    walk_safe_ruby_dir(&path, &format!("{prefix}{name}/"), canon_root, out)?;
-                } else if meta.is_file() && name.ends_with(".rb") {
-                    if let Ok(text) = fs::read_to_string(&path) {
-                        out.push((format!("{prefix}{name}"), text));
-                    }
-                }
-            }
-            Ok(())
-        }
-        for (src_rel, dst_prefix) in [
-            ("test/factories", "test/factories/"),
-            ("spec/factories", "spec/factories/"),
-        ] {
-            let factories_dir = fixture.join(src_rel);
-            let Ok(meta) = fs::symlink_metadata(&factories_dir) else { continue };
-            if meta.file_type().is_symlink() || !meta.is_dir() {
-                continue;
-            }
-            let Ok(canon_dir) = fs::canonicalize(&factories_dir) else { continue };
-            if !canon_dir.starts_with(&canon_fixture) {
-                continue;
-            }
-            walk_safe_ruby_dir(&factories_dir, dst_prefix, &canon_fixture, &mut files)?;
-        }
-    }
+    // can load their factories against the CRuby runtime.
+    carry_factory_files(fixture, &mut files)?;
 
     // Gem façades are SPINEL-ONLY: spinel AOT can't link the native
     // gems, so it ships loudly-raising stubs. On the ruby family the
@@ -20391,8 +20341,83 @@ fn walk_ruby(
     Ok(())
 }
 
+/// Copy `.rb` FactoryBot definition files from `test/factories/` and
+/// `spec/factories/` for the Ruby target. Rejects hidden entries and symlinks,
+/// and enforces canonical containment inside `fixture`. Secret data-filename
+/// filtering is intentionally not applied because these are Ruby code files
+/// (e.g. `test/factories/api_tokens.rb`), not raw data/credential assets.
+fn carry_factory_files(fixture: &Path, out: &mut Vec<(String, String)>) -> Result<(), String> {
+    fn walk_safe_ruby_dir(
+        dir: &Path,
+        prefix: &str,
+        canon_root: &Path,
+        out: &mut Vec<(String, String)>,
+    ) -> Result<(), String> {
+        let Ok(entries) = fs::read_dir(dir) else { return Ok(()) };
+        let mut entries: Vec<_> = entries.filter_map(Result::ok).collect();
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') {
+                continue;
+            }
+            let Ok(meta) = fs::symlink_metadata(&path) else { continue };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                let Ok(canon_sub) = fs::canonicalize(&path) else { continue };
+                if !canon_sub.starts_with(canon_root) {
+                    continue;
+                }
+                walk_safe_ruby_dir(&path, &format!("{prefix}{name}/"), canon_root, out)?;
+            } else if meta.is_file() && name.ends_with(".rb") {
+                if let Ok(text) = fs::read_to_string(&path) {
+                    out.push((format!("{prefix}{name}"), text));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    let Ok(canon_fixture) = fs::canonicalize(fixture) else { return Ok(()) };
+    for (src_rel, dst_prefix) in [
+        ("test/factories", "test/factories/"),
+        ("spec/factories", "spec/factories/"),
+    ] {
+        let factories_dir = fixture.join(src_rel);
+        let Ok(meta) = fs::symlink_metadata(&factories_dir) else { continue };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            continue;
+        }
+        let Ok(canon_dir) = fs::canonicalize(&factories_dir) else { continue };
+        if !canon_dir.starts_with(&canon_fixture) {
+            continue;
+        }
+        walk_safe_ruby_dir(&factories_dir, dst_prefix, &canon_fixture, out)?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn carry_factory_files_keeps_token_named_ruby_code_and_skips_hidden_or_non_ruby() {
+        let dir = std::env::temp_dir().join(format!("roundhouse-factories-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let factories = dir.join("test/factories");
+        std::fs::create_dir_all(&factories).unwrap();
+        std::fs::write(factories.join("users.rb"), "FactoryBot.define {}\n").unwrap();
+        std::fs::write(factories.join("api_tokens.rb"), "FactoryBot.define {}\n").unwrap();
+        std::fs::write(factories.join(".hidden.rb"), "FactoryBot.define {}\n").unwrap();
+        std::fs::write(factories.join("notes.txt"), "not code\n").unwrap();
+        let mut out = Vec::new();
+        super::carry_factory_files(&dir, &mut out).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths: Vec<&str> = out.iter().map(|(p, _)| p.as_str()).collect();
+        assert_eq!(paths, vec!["test/factories/api_tokens.rb", "test/factories/users.rb"]);
+    }
     #[test]
     fn an_app_s_own_net_smtp_declaration_keeps_its_version() {
         let mailer = ("app/mailers/notice_mailer.rb".to_string(), "class NoticeMailer < ApplicationMailer\nend\n".to_string());
