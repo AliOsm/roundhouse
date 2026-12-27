@@ -292,6 +292,27 @@ pub const AR_CATALOG: &[CatalogedMethod] = &[
     // `sole` / `find_sole_by` (Rails 7.0) raise unless exactly one row
     // matches, so they answer the record itself, like `find_by!`.
     CatalogedMethod {
+        name: "first!",
+        receiver: ReceiverContext::Class,
+        effect: EffectClass::DbRead,
+        chain: ChainKind::Terminal,
+        return_kind: Some(ReturnKind::SelfType),
+    },
+    CatalogedMethod {
+        name: "last!",
+        receiver: ReceiverContext::Class,
+        effect: EffectClass::DbRead,
+        chain: ChainKind::Terminal,
+        return_kind: Some(ReturnKind::SelfType),
+    },
+    CatalogedMethod {
+        name: "take!",
+        receiver: ReceiverContext::Class,
+        effect: EffectClass::DbRead,
+        chain: ChainKind::Terminal,
+        return_kind: Some(ReturnKind::SelfType),
+    },
+    CatalogedMethod {
         name: "sole",
         receiver: ReceiverContext::Class,
         effect: EffectClass::DbRead,

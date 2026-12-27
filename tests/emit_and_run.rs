@@ -24089,6 +24089,10 @@ mod errors_message;
 mod errors_computed_field;
 #[path = "support/aasm_gem.rs"]
 mod aasm_gem;
+#[path = "support/bang_finders_app.rs"]
+mod bang_finders_app;
+#[path = "emit_and_run/bang_finders.rs"]
+mod bang_finders;
 #[path = "emit_and_run/aasm_source.rs"]
 mod aasm_source;
 #[path = "emit_and_run/aasm_generated_methods.rs"]
