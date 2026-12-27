@@ -1,0 +1,28 @@
+create
+["Shop", "create", 1, [["name", "one"], ["open", true], ["opened_on", "2025-01-02"], ["rate", "1.5"], ["secret", "[REDACTED]"], ["status", 0]], nil, nil, nil, nil]
+update
+["Shop", "update", 2, [["name", ["one", "two"]], ["secret", ["[REDACTED]", "[REDACTED]"]], ["status", [0, 1]]], nil, nil, nil, nil]
+only ignored columns
+a comment alone nil
+["Shop", "update", 3, [], "why", nil, nil, nil]
+an item
+["Item", "create", 1, [["label", "a"], ["price", 1]], nil, "Shop", nil, nil]
+["Item", "update", 2, [["price", [1, 2]]], nil, "Shop", nil, nil]
+only and on
+["Label", "update", 1, [["label", ["x", "y"]]], nil, nil, nil, nil]
+["Label", "destroy", 2, [["label", "y"]], nil, nil, nil, nil]
+destroy
+["Shop", "destroy", 4, [["name", "two"], ["open", true], ["opened_on", "2025-01-02"], ["rate", "1.5"], ["secret", "[REDACTED]"], ["status", 1]], nil, nil, nil, nil]
+["Item", "destroy", 3, [["label", "a"], ["price", 2]], nil, "Shop", nil, nil]
+1
+"create"
+["Item"]
+["Item", "Shop"]
+1
+true
+true
+7
+[nil, "u", "a name", nil]
+0
+["touch by other model", 5, nil, 36]
+[[], "r", "r"]
