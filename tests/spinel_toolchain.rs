@@ -203,6 +203,10 @@ mod sql_views_app;
 mod sql_views;
 #[path = "support/touch_saved_changes_app.rs"]
 mod touch_saved_changes_app;
+#[path = "spinel_toolchain/increment_touch.rs"]
+mod increment_touch;
+#[path = "support/increment_touch_app.rs"]
+mod increment_touch_app;
 #[path = "spinel_toolchain/touch_saved_changes.rs"]
 mod touch_saved_changes;
 #[path = "support/run_callbacks_app.rs"]
