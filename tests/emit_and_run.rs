@@ -24293,6 +24293,10 @@ mod integer_bind_key_object;
 mod sql_views_app;
 #[path = "emit_and_run/sql_views.rs"]
 mod sql_views;
+#[path = "support/touch_saved_changes_app.rs"]
+mod touch_saved_changes_app;
+#[path = "emit_and_run/touch_saved_changes.rs"]
+mod touch_saved_changes;
 #[path = "support/run_callbacks_app.rs"]
 mod run_callbacks_app;
 #[path = "emit_and_run/run_callbacks.rs"]
@@ -25062,8 +25066,14 @@ mod url_options_hash_local_app;
 mod url_options_hash_local;
 #[path = "support/as_json_keyword_call_app.rs"]
 mod as_json_keyword_call_app;
+#[path = "support/params_merge_wins_app.rs"]
+mod params_merge_wins_app;
+#[path = "emit_and_run/params_merge_wins.rs"]
+mod params_merge_wins;
 #[path = "emit_and_run/cruby_parity_edges.rs"]
 mod cruby_parity_edges;
+#[path = "emit_and_run/migration_reversal.rs"]
+mod migration_reversal;
 #[path = "emit_and_run/own_cast_kept.rs"]
 mod own_cast_kept;
 #[path = "emit_and_run/errors_add_held_symbol.rs"]
@@ -25431,6 +25441,10 @@ mod flash_types_app;
 #[path = "emit_and_run/flash_types.rs"]
 mod flash_types;
 
+#[path = "support/permitted_lists_app.rs"]
+mod permitted_lists_app;
+#[path = "emit_and_run/permitted_lists.rs"]
+mod permitted_lists;
 #[path = "support/permit_constants_app.rs"]
 mod permit_constants_app;
 #[path = "emit_and_run/permit_constants.rs"]
