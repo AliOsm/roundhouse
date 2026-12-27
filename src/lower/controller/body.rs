@@ -184,23 +184,23 @@ thread_local! {
     static ACTION_LOCALS: std::cell::RefCell<Vec<Symbol>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// `request.format = :json` in an action. Rails re-pins the request's
-/// format list there, which every later `respond_to` and implicit render
-/// honors; the runtime's request has no such setter (negotiation reads
-/// the Accept header and the URL's pinned format), so the call would be a
-/// NoMethodError at runtime. An error at compile time instead.
+/// `request.format = <a value the source does not name>` in an action. A
+/// Symbol written there is `pin_request_format`
+/// (`rewrites::rewrite_request_format`); another value may be a String, a
+/// `Mime::Type` or nil, which that does not read. An error at compile time.
 fn report_request_format_assignments(expr: &Expr) {
     fn is_request(e: &Expr) -> bool {
         matches!(&*e.node, ExprNode::Send { recv: None, method, args, .. }
             if method.as_str() == "request" && args.is_empty())
     }
     fn walk(e: &Expr) {
+        let named = |value: &Expr| matches!(&*value.node, ExprNode::Lit { value: Literal::Sym { .. } });
         let hit = match &*e.node {
-            ExprNode::Assign { target: LValue::Attr { recv, name }, .. } => {
-                name.as_str() == "format" && is_request(recv)
+            ExprNode::Assign { target: LValue::Attr { recv, name }, value } => {
+                name.as_str() == "format" && is_request(recv) && !named(value)
             }
-            ExprNode::Send { recv: Some(recv), method, .. } => {
-                method.as_str() == "format=" && is_request(recv)
+            ExprNode::Send { recv: Some(recv), method, args, .. } => {
+                method.as_str() == "format=" && is_request(recv) && !args.first().is_some_and(named)
             }
             _ => false,
         };
@@ -209,9 +209,8 @@ fn report_request_format_assignments(expr: &Expr) {
                 "request.format=",
                 e.span,
                 "not modeled",
-                "`request.format = …` cannot be lowered: the request's format is its Accept \
-                 header and the URL's pinned format, with no setter, so the call would be a \
-                 NoMethodError at runtime"
+                "`request.format = …` cannot be lowered: only a Symbol written there names the \
+                 format that a later `respond_to` is to choose"
                     .to_string(),
             );
         }

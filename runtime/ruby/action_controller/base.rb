@@ -792,11 +792,11 @@ module ActionController
       negotiate_in(order, false)
     end
 
-    # `request.format = :json`: the one format from here on, whatever the URL or the Accept header asked for.
+    # `request.format = :json`: the one format a later `respond_to` chooses by. Not `@explicit_format`, which the
+    # implicit render reads: Rails takes its template's formats from the request before the action runs.
     def pin_request_format(value)
       @request_format = value
-      @explicit_format = value.to_s
-      @explicit_format_registered = true
+      @pinned_format = value.to_s
       @vary_on_accept = false
       nil
     end
@@ -831,7 +831,9 @@ module ActionController
 
     def negotiate_in(order, template)
       pinned = @explicit_format
-      if pinned.empty? && @accept_header.empty? && @request_format != :html
+      if !@pinned_format.empty?
+        pinned = @pinned_format unless template
+      elsif pinned.empty? && @accept_header.empty? && @request_format != :html
         pinned = @request_format.to_s
       end
       if !pinned.empty?
@@ -859,7 +861,7 @@ module ActionController
     # (Rails renders other formats' status pages too — xml, text — which
     # no app here reaches).
     def unacceptable_requested_json?
-      requested = @explicit_format
+      requested = @pinned_format.empty? ? @explicit_format : @pinned_format
       if requested.empty?
         names = accepted_format_names
         requested = names[0].to_s if names.length > 0
@@ -938,6 +940,7 @@ module ActionController
       @request_method = +""
       @request_path = +""
       @request_format = :html
+      @pinned_format = +""
       @query_string = +""
       @accepts_any_format = false
       @accept_header = +""
@@ -1045,6 +1048,7 @@ module ActionController
       @body = +""
       @location = nil
       @request_format = :html
+      @pinned_format = +""
       @query_string = +""
       @accepts_any_format = false
       @vary_on_accept = false

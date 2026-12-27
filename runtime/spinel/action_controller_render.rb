@@ -37,8 +37,7 @@ module ActionController
     # Not the shared one: this family's request answers `format` itself.
     def pin_request_format(value)
       @request_format = value
-      @explicit_format = value.to_s
-      @explicit_format_registered = true
+      @pinned_format = value.to_s
       @vary_on_accept = false
       asked = request
       asked.format = value.to_s unless asked.nil?
