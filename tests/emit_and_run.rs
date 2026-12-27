@@ -24489,6 +24489,8 @@ mod validation_message_number_helper;
 mod validation_reads_singleton_reader;
 
 // Fork specs: nested attributes.
+#[path = "support/has_one_autosave_validates_app.rs"]
+mod has_one_autosave_validates_app;
 #[path = "emit_and_run/has_one_autosave_validates.rs"]
 mod has_one_autosave_validates;
 #[path = "emit_and_run/nested_built_child_errors.rs"]

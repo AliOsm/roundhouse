@@ -727,7 +727,7 @@ fn declares_autosave(sources: &[crate::span::SourceFile], span: crate::span::Spa
 
 /// The declaration at `span`'s `key:` option: `Some(true)` for a `true`
 /// literal, `Some(false)` for any other value, `None` when it isn't given.
-fn declared_option(sources: &[crate::span::SourceFile], span: crate::span::Span, key: &str) -> Option<bool> {
+pub(crate) fn declared_option(sources: &[crate::span::SourceFile], span: crate::span::Span, key: &str) -> Option<bool> {
     option_value(sources, span, key, |value| value.as_true_node().is_some())
 }
 

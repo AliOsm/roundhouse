@@ -166,7 +166,14 @@ pub(crate) fn expand(app: &mut App) {
             // `validate: true`: Rails' `validate_single_association` checks
             // the loaded target when it is new or changed, and the owner
             // takes `<name> is invalid`.
-            if let Association::HasOne { name, target, foreign_key, as_interface, validate: true, through: None, autosave, .. } = assoc {
+            // `autosave: true` validates it as well unless `validate: false` is beside it (`reflection.validate?`).
+            if let Association::HasOne { name, target, foreign_key, as_interface, validate, through: None, autosave, .. } = assoc
+                && (*validate
+                    || *autosave
+                        && super::nested_attributes::declared_option(&sources, item.span(), "validate").is_none()
+                        // Not beside `accepts_nested_attributes_for`, whose own validation checks what it is given.
+                        && !model.methods().any(|m| m.name.as_str() == format!("__nested_{}_valid", name.as_str())))
+            {
                 let n = name.as_str();
                 // An autosaved target's own messages, and none for one marked for destruction.
                 let (loaded, record, skip_marked, report) = if *autosave {
