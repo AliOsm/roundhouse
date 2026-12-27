@@ -4930,6 +4930,7 @@ mod tests {
             known_keyless: false,
             primary_key_columns: Vec::new(),
             virtual_module: None,
+            view: None,
         };
         let mut methods = vec![method(MethodReceiver::Instance), method(MethodReceiver::Class)];
         read_held_columns_through_readers(&mut methods, Some(&table));

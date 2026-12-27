@@ -1,4 +1,4 @@
-//! `find_by_sql`, which no model answered. The expected values are Rails 8.1.4's.
+//! `find_by_sql`, which no model answered, and a Set as a condition's value, which matched no row. The expected values are Rails 8.1.4's.
 
 use super::emit_and_run;
 
@@ -52,6 +52,10 @@ const PROBE: &str = r##"module Probe
     seen = []
     Status.find_by_sql("SELECT * FROM statuses ORDER BY id") { |status| seen << status.id }
     same "a block", seen, [first.id, second.id, third.id]
+    texts = Set.new(["two", "three", "changed"])
+    same "a Set", [Status.where(text: texts).order(:id).map(&:id), Status.where.not(text: texts).map(&:id)], [[second.id, third.id], [first.id]]
+    same "an empty Set", [Status.where(id: Set.new).count, Status.where(id: Set.new).to_a], [0, []]
+    same "a Set in SQL", [Status.where("text IN (?)", texts).count, Status.where("text IN (:t)", t: texts).count, Status.find_by_sql(["SELECT * FROM statuses WHERE text IN (?)", texts]).size], [2, 2, 2]
     same "no rows", Status.find_by_sql("SELECT * FROM statuses WHERE id = 0"), []
     "statements passed"
   end
