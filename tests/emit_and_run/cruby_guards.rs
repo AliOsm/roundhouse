@@ -1,4 +1,5 @@
-//! The sanitizer's lists an app sets, writes refused on an app's only database, and a raw read of an upload.
+//! The sanitizer's lists an app sets, writes refused on an app's only database, a raw read of an upload, and the job a
+//! handler is given when its record is gone.
 
 use super::emit_and_run::real_blog;
 
@@ -43,12 +44,29 @@ end
 
 mounted = ActionDispatch::Request.new({ "SCRIPT_NAME" => "/tenant", "PATH_INFO" => "" })
 raise mounted.path unless mounted.path == "/tenant"
+
+gone = Article.create!(title: "soon gone", body: "a body long enough to pass")
+GreetJob.perform_later(gone)
+gone.destroy
+ActiveJob.perform_held([])
+raise GreetJob::SEEN.inspect unless GreetJob::SEEN == [["ActiveJob::DeserializationError", false, "slow", 1]]
 puts "GUARDS_OK"
+"####;
+
+const JOB: &str = r####"class GreetJob < ApplicationJob
+  SEEN = []
+  queue_as :slow
+  discard_on(StandardError) { |job, e| SEEN << [e.class.name, job.job_id.nil?, job.queue_name, job.executions] }
+
+  def perform(article)
+    SEEN << article.title
+  end
+end
 "####;
 
 #[test]
 fn the_cruby_runtime_keeps_these_guards() {
-    let run = real_blog().run_ruby(SCRIPT);
+    let run = real_blog().write("app/jobs/greet_job.rb", JOB).run_ruby(SCRIPT);
     run.assert_passes();
     assert!(run.stdout.contains("GUARDS_OK"), "{}", run.stdout);
 }

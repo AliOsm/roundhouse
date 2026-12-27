@@ -242,6 +242,12 @@ module ActiveJob
       @executions = 1 if @executions.nil? || @executions == 0
       @exception_executions = {} if @exception_executions.nil?
       deser_payload_pending = false
+      if exec_data.is_a?(Hash)
+        # Not left to `deserialize` below: a record that is gone raises before it, and its handler asks the job who it is.
+        @job_id = exec_data["job_id"] if exec_data["job_id"]
+        @queue_name = exec_data["queue_name"] if exec_data["queue_name"]
+        @priority = exec_data["priority"] if exec_data.key?("priority")
+      end
       begin
         if deser_from_payload && exec_data.is_a?(Hash) && exec_data["arguments"].is_a?(Array)
           deser_payload_pending = true
