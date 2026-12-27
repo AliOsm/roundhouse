@@ -1690,6 +1690,10 @@ mod paperclip_store_app;
 mod paperclip_store;
 #[path = "spinel_toolchain/count_column.rs"]
 mod count_column;
+#[path = "support/composite_key_app.rs"]
+mod composite_key_app;
+#[path = "spinel_toolchain/composite_key.rs"]
+mod composite_key;
 #[path = "support/optimistic_locking_app.rs"]
 mod optimistic_locking_app;
 #[path = "spinel_toolchain/optimistic_locking.rs"]

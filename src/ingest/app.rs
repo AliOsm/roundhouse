@@ -1092,6 +1092,7 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
             lock.source.extend(auto_sourced.iter().cloned());
             // A Rails engine the app depends on (a gem that depends on railties, rails-settings-cached): requiring it
             // loads Rails, which no emitted tree carries, so it reads as a `rails_dependent` fact would say.
+            let gem_roots = crate::i18n::gems::gem_roots(vfs, dir);
             for gem in &lock.dependencies {
                 let sourced = lock.version_of(gem).is_some_and(|v| {
                     let dir = format!("{gem}-{v}");
@@ -1102,11 +1103,15 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
                     && !lock.source.contains(gem)
                     && !lock.is_in_repo(gem)
                     && !app.extensions.is_rails_dependent(gem)
-                    && lock.reaches(gem, "railties")
+                    && let Some(why) = if lock.reaches(gem, "railties") {
+                        Some("it depends on railties")
+                    } else {
+                        super::loads_active_support::loads_active_support(vfs, &gem_roots, &lock, gem).then_some("it requires Active Support")
+                    }
                 {
                     app.extensions.rails_dependent.push(crate::extensions::RailsDependentGem {
                         gem: gem.clone(),
-                        why: "it depends on railties".to_string(),
+                        why: why.to_string(),
                         inferred: true,
                     });
                 }
@@ -2017,23 +2022,9 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
                             // helper's own defs win their names.
                             // lib/extras are ingested before helpers,
                             // so targets are already registered.
-                            for inc in &lc.includes {
-                                let Some(target) = app
-                                    .library_classes
-                                    .iter()
-                                    .find(|c| c.name == *inc)
-                                else {
-                                    continue;
-                                };
-                                for m in &target.methods {
-                                    app.helper_method_index
-                                        .insert(m.name.clone(), target.name.clone());
-                                }
-                            }
-                            for m in &lc.methods {
-                                app.helper_method_index
-                                    .insert(m.name.clone(), lc.name.clone());
-                            }
+                            // A module the target includes comes ahead of
+                            // it, and one the helper prepends after its own.
+                            super::helper_overrides::index_methods(&mut app, lc);
                         }
                         app.library_classes.extend(classes);
                     }
@@ -4492,7 +4483,6 @@ end
     super::computed_partials::dispatch(&mut app);
     super::ivar_yield_helpers::splice(&mut app);
     super::gem_hooks::fold_faker_parse(&mut app);
-    super::current_page::lower_current_page(&mut app);
     super::time_tag::lower_time_tags(&mut app);
     // The real drain, now that every pass re-ingesting synthesized
     // Ruby has run. A synthesized `"<label>"` re-ingest never takes a
@@ -4716,6 +4706,7 @@ end
     super::container_specialize::specialize(&mut app);
     super::unreachable_views::mark(&mut app);
     super::helper_method_scope::report(&app);
+    super::helper_overrides::settle(&mut app);
     mime_extension_lookups(&mut app);
     super::option_merger::expand(&mut app);
     for d in crate::controller_layout::diagnostics(&app.controllers, &app.views) {
@@ -4813,6 +4804,10 @@ fn key_composite_tables(app: &mut App) -> IngestResult<()> {
     for model in &app.models {
         let Some(table) = app.schema.tables.get(&model.table.0) else { continue };
         if table.primary_key_columns.is_empty() {
+            continue;
+        }
+        // The model's own list is its key, whatever the table's is.
+        if crate::lower::composite_key::columns(model, table).is_some() {
             continue;
         }
         match declared_primary_key(app, model) {
