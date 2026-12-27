@@ -213,6 +213,7 @@ pub mod singleton_class;
 pub(crate) mod singleton_mixins;
 mod singleton_object;
 mod superclass_conflicts;
+mod scenic;
 pub mod schema;
 pub mod sequel_migration;
 pub mod sequel_model;
