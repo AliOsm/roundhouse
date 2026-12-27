@@ -1947,6 +1947,10 @@ mod attachment_find_by_id;
 mod listed_sends_app;
 #[path = "spinel_toolchain/listed_sends.rs"]
 mod listed_sends;
+#[path = "support/redirect_locations_app.rs"]
+mod redirect_locations_app;
+#[path = "spinel_toolchain/redirect_locations.rs"]
+mod redirect_locations;
 #[path = "support/response_values_app.rs"]
 mod response_values_app;
 #[path = "spinel_toolchain/response_values.rs"]
@@ -1959,6 +1963,10 @@ mod insert_all_partial_index;
 mod concurrent_mutable_struct_app;
 #[path = "spinel_toolchain/concurrent_mutable_struct.rs"]
 mod concurrent_mutable_struct;
+#[path = "support/framework_named_actions_app.rs"]
+mod framework_named_actions_app;
+#[path = "spinel_toolchain/framework_named_actions.rs"]
+mod framework_named_actions;
 #[path = "support/gem_binding_app.rs"]
 mod gem_binding_app;
 #[path = "spinel_toolchain/gem_binding.rs"]
