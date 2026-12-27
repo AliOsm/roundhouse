@@ -7273,6 +7273,7 @@ fn splice_concern_class_methods_into_includers(
     // Precompute each class's superclass-inherited module sets so repeated
     // `include C` on a subclass skips modules already held by its parent chain
     // (preserving Ruby's `super` dispatch into the superclass).
+    let include_graph = crate::app::IncludeGraph::new(&app.library_classes);
     let model_parent_map: HashMap<ClassId, ClassId> = app
         .models
         .iter()
@@ -7285,8 +7286,8 @@ fn splice_concern_class_methods_into_includers(
             let empty: HashSet<ClassId> = HashSet::default();
             let prepends = crate::analyze::model_prepends(m);
             let prepend_groups: Vec<Vec<ClassId>> = prepends.iter().rev().map(|p| vec![p.clone()]).collect();
-            let mut mods = crate::app::include_ancestors(prepend_groups, &empty, &app.library_classes);
-            for id in crate::app::include_ancestors(crate::app::model_include_groups(m), &empty, &app.library_classes) {
+            let mut mods = include_graph.ancestors(prepend_groups, &empty);
+            for id in include_graph.ancestors(crate::app::model_include_groups(m), &empty) {
                 if !mods.contains(&id) {
                     mods.push(id);
                 }
@@ -7322,7 +7323,7 @@ fn splice_concern_class_methods_into_includers(
         }
         let empty: HashSet<ClassId> = HashSet::default();
         let entry = lc_own_modules.entry(lc.name.clone()).or_default();
-        for id in crate::app::include_ancestors(groups.clone(), &empty, &app.library_classes) {
+        for id in include_graph.ancestors(groups.clone(), &empty) {
             if !entry.contains(&id) {
                 entry.push(id);
             }
@@ -7392,8 +7393,8 @@ fn splice_concern_class_methods_into_includers(
         // `model_prepends` already returns nearest-first ancestor order; reverse
         // so `include_ancestors` (which places later groups first) preserves it.
         let prepend_groups: Vec<Vec<ClassId>> = prepends.iter().rev().map(|p| vec![p.clone()]).collect();
-        let mut order = crate::app::include_ancestors(prepend_groups, &empty_inherited, &app.library_classes);
-        for id in crate::app::include_ancestors(crate::app::model_include_groups(model), &inherited, &app.library_classes) {
+        let mut order = include_graph.ancestors(prepend_groups, &empty_inherited);
+        for id in include_graph.ancestors(crate::app::model_include_groups(model), &inherited) {
             if !order.contains(&id) {
                 order.push(id);
             }
@@ -7427,7 +7428,7 @@ fn splice_concern_class_methods_into_includers(
                 return Vec::new();
             }
             let inherited = inherited_for_class(lc.parent.as_ref(), &lc_parent_map, &lc_own_modules);
-            let mut order = crate::app::include_ancestors(groups, &inherited, &app.library_classes);
+            let mut order = include_graph.ancestors(groups, &inherited);
             // Append any synthetic `lc.includes` entries absent from `LibraryClass::calls`.
             let mut extra: Vec<ClassId> = lc
                 .includes
