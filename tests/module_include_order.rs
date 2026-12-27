@@ -189,3 +189,16 @@ fn a_modules_own_def_stands_by_its_place_beside_the_include() {
             .assert_passes();
     }
 }
+
+/// A strict target makes no copy for a plain class: what a module's method would stand ahead of is reported.
+#[test]
+fn a_strict_class_reports_the_module_method_it_passes_over() {
+    let base = "class KBase\n  def label\n    \"base\"\n  end\nend\n";
+    for (words, class) in [
+        ("`OrdA`'s `label` stands ahead of `K`'s", format!("class K\n  prepend OrdA\n\n{}end\n", label("own"))),
+        ("stands ahead of the one `K` inherits", "class K < KBase\n  include OrdA\nend\n".to_string()),
+    ] {
+        let (_, errors) = with_modules().write("app/models/k_base.rb", base).write("app/models/k.rb", &class).emit(BuildTarget::Typescript);
+        assert!(errors.iter().any(|e| e.contains(words)), "{words}: {errors:#?}");
+    }
+}
