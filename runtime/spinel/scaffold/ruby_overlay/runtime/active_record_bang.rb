@@ -131,6 +131,7 @@ module ActiveRecord
     end
 
     def self._escape_sql_bind(value)
+      value = value.to_a if value.is_a?(Set)
       if value.is_a?(Array)
         value.empty? ? "NULL" : value.map { |v| _escape_sql_bind(v) }.join(", ")
       elsif value.is_a?(ActiveRecord::Relation)

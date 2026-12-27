@@ -468,7 +468,7 @@ module ActiveRecord
         own = own_column_name(key.to_s)
         if coded_column?(own) && @model._coded_forces_equality(own, val)
           next
-        elsif val.is_a?(Array)
+        elsif val.is_a?(Array) || val.is_a?(Set)
           return true if val.empty?
         elsif val.is_a?(Hash)
           return true if hash_has_empty_in?(val)
@@ -5274,6 +5274,8 @@ module ActiveRecord
 
     # `qcol` compared with a value, cast as `@model`'s `col`.
     def value_predicate(col, qcol, val)
+      # A Set is an IN list, as an Array is; bound whole it matched no row.
+      val = val.to_a if val.is_a?(Set)
       # A coded column's value, or each of an Array's (an `IN` list), is what the coder dumps, as Rails' serialized type
       # casts it for the database.
       own = own_column_name(col)
@@ -5697,6 +5699,7 @@ module ActiveRecord
       while index < parts.length - 1
         if index < args.length
           value = args[index]
+          value = value.to_a if value.is_a?(Set)
           # Rails' `quote_bound_value`: an Array is its quoted elements joined, an empty one NULL, as the named binds do.
           result = result + (value.is_a?(Array) ? bound_list(value) : bound_text(value))
         else
@@ -5731,6 +5734,7 @@ module ActiveRecord
         key = part[0, stop].to_s.to_sym
         if stop > 0 && binds.key?(key)
           value = binds[key]
+          value = value.to_a if value.is_a?(Set)
           # An empty list is NULL, as Rails' `quote_bound_value` writes it (and the positional `bound_list`).
           out = out + (value.is_a?(Array) ? (value.empty? ? "NULL" : escape_list(value)) : bound_text(value))
           out = out + part[stop, part.length - stop].to_s
