@@ -150,7 +150,7 @@ fn new_of(exprs: &[&Expr], ivar: &str) -> Option<String> {
 }
 
 fn class_ivar_target(lc: &LibraryClass, ivar: &str) -> Option<String> {
-    let exprs: Vec<&Expr> = lc.class_ivar_initializers.iter().collect();
+    let exprs: Vec<&Expr> = lc.ran.variables().collect();
     new_of(&exprs, ivar)
 }
 

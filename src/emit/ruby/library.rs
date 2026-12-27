@@ -796,7 +796,7 @@ fn order_unranked_openings<'a>(roots: &mut [(&'a LibraryClass, Vec<&'a LibraryCl
                 };
                 let empty_guard = BTreeSet::new();
                 for value in lc.constants.iter().map(|(_, v)| v)
-                    .chain(&lc.class_ivar_initializers)
+                    .chain(lc.ran.variables())
                     .chain(&lc.unknown_calls)
                 {
                     walk_opening_load_time_paths(value, MethodReceiver::Class, &empty_guard, None, &mut ctx);
@@ -848,7 +848,7 @@ fn order_unranked_openings<'a>(roots: &mut [(&'a LibraryClass, Vec<&'a LibraryCl
                         const_writes: &mut dyn_const_writes,
                     };
                     for value in kid.constants.iter().map(|(_, v)| v)
-                        .chain(&kid.class_ivar_initializers)
+                        .chain(kid.ran.variables())
                         .chain(&kid.unknown_calls)
                     {
                         walk_opening_load_time_paths(value, MethodReceiver::Class, &empty_guard, None, &mut kctx);
@@ -1100,7 +1100,7 @@ fn hoist_nested_superclasses<'a>(roots: &mut [(&'a LibraryClass, Vec<&'a Library
                     };
                     let base = roots[later_slot].1[base_idx];
                     if base.is_module
-                        || !base.class_ivar_initializers.is_empty()
+                        || base.ran.has_variables()
                         || !base.unknown_calls.is_empty()
                         || !base.conditional_definitions.is_empty()
                         || base.methods.iter().any(|m| {
@@ -3226,7 +3226,7 @@ struct NestedBlock {
 fn nested_dependencies(kid: &LibraryClass, kids: &[&LibraryClass]) -> BTreeSet<String> {
     let mut paths = BTreeSet::new();
     for value in kid.constants.iter().map(|(_, value)| value)
-        .chain(&kid.class_ivar_initializers).chain(&kid.unknown_calls)
+        .chain(kid.ran.variables()).chain(&kid.unknown_calls)
     {
         walk_load_time_paths(value, kid, &mut BTreeSet::new(), &mut paths);
     }
@@ -15726,7 +15726,7 @@ fn emit_library_class_decl_inner(
         let dir = anchor.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
         openings.into_iter().all(|module| {
             if !module.unknown_calls.iter().all(is_load_inert_module_call)
-                || !module.class_ivar_initializers.is_empty()
+                || module.ran.has_variables()
                 || !module.conditional_definitions.is_empty()
                 || !module.constants.iter().all(|(_, value)| is_literal_value(value))
             {
@@ -15929,11 +15929,11 @@ fn emit_library_class_decl_inner(
     let blocks: &[crate::app::IncludedBlock] = app.included_blocks.get(&lc.name).map_or(&[], Vec::as_slice);
     let in_block = |span: &crate::span::Span| app.in_included_block(&lc.name, *span);
     // The one order of the body, whichever file or list has the item (`crate::class_body`).
-    let ran = crate::class_body::ClassBody { file: model_file, statements: &lc.ran };
+    let ran = crate::class_body::RunOrder { file: model_file, body: &lc.ran };
     let mut body: Vec<_> = eager.iter().map(|&i| {
         (ran.place_of(&lc.constants[i].1), BodyItem::Constant(i, &lc.constants[i].1))
     }).collect();
-    body.extend(lc.class_ivar_initializers.iter().filter(|init| {
+    body.extend(lc.ran.variables().filter(|init| {
         // Source-ordered bodies interleave only real `@ivar` and `@@cvar` writes; keep
         // synthetic mattr/cattr `@@` seeds on the partitioned path below.
         !ordered_body || source_ordered_initializer(init)
@@ -15949,7 +15949,7 @@ fn emit_library_class_decl_inner(
     }).map(|call| (ran.place_of(call), BodyItem::Call(call))));
     // Concern-spliced and other foreign-file methods keep foreign
     // `name_span` offsets; interleave only same-file declarations.
-    let body_file = model_file.or_else(|| lc.class_ivar_initializers.iter().find_map(|init| {
+    let body_file = model_file.or_else(|| lc.ran.variables().find_map(|init| {
         (!init.span.is_synthetic()
             && !in_block(&init.span)
             && matches!(
@@ -16042,7 +16042,7 @@ fn emit_library_class_decl_inner(
     }
     // Not every method body at load: only what an initializer reaches, or a body-only edge closes a cycle (devise.rb, url_helpers.rb).
     if initializers_call_self {
-        for init in &lc.class_ivar_initializers {
+        for init in lc.ran.variables() {
             let mut paths = BTreeSet::new();
             walk_load_time_paths(init, lc, &mut BTreeSet::new(), &mut paths);
             body_requires.extend(paths.iter().filter_map(|p| resolve(p, true)));
@@ -16050,7 +16050,7 @@ fn emit_library_class_decl_inner(
     }
     // Not only the interleaved ones, which the split plan places: an ordered body writes the rest after its methods, where they read their constants as the body loads (devise's `@@helpers << Devise::Controllers::Helpers`).
     if ordered_body {
-        for init in lc.class_ivar_initializers.iter().filter(|init| {
+        for init in lc.ran.variables().filter(|init| {
             init.span.is_synthetic() || !matches!(&*init.node, ExprNode::Assign { target: LValue::Ivar { .. }, .. } | ExprNode::OpAssign { target: LValue::Ivar { .. }, .. })
         }) {
             let mut paths = BTreeSet::new();
@@ -17227,10 +17227,10 @@ fn emit_library_class_decl_inner(
     // across the hierarchy by Ruby class-variable rules. Source-ordered
     // `@ivar` writes already interleaved above; remaining seeds still run.
     let remaining_inits = |init: &Expr| !ordered_body || !source_ordered_initializer(init);
-    if lc.class_ivar_initializers.iter().any(remaining_inits) && !lc.methods.is_empty() {
+    if lc.ran.variables().any(remaining_inits) && !lc.methods.is_empty() {
         writeln!(s).unwrap();
     }
-    for init in lc.class_ivar_initializers.iter().filter(|init| remaining_inits(init)) {
+    for init in lc.ran.variables().filter(|init| remaining_inits(init)) {
         nested.borrow_mut().write_expr(&mut s, depth, lc, init);
         for line in super::emit_expr(&top_level(init)).lines() {
             writeln!(s, "{body_pad}{line}").unwrap();
@@ -17717,7 +17717,7 @@ fn constant_readers(
         for (_, v) in &other.constants {
             walk_const_paths(v, &mut paths);
         }
-        for call in other.unknown_calls.iter().chain(&other.class_ivar_initializers) {
+        for call in other.unknown_calls.iter().chain(other.ran.variables()) {
             walk_const_paths(call, &mut paths);
         }
         for path in paths.into_iter().map(unrooted_read) {
@@ -17800,7 +17800,7 @@ impl ConstantReaderIndex {
             for (_, v) in &other.constants {
                 walk_const_paths(v, &mut paths);
             }
-            for call in other.unknown_calls.iter().chain(&other.class_ivar_initializers) {
+            for call in other.unknown_calls.iter().chain(other.ran.variables()) {
                 walk_const_paths(call, &mut paths);
             }
             for path in paths {
@@ -18137,7 +18137,7 @@ fn partition_deferred_constants(lc: &LibraryClass) -> (Vec<usize>, Vec<usize>, b
             eager.push(i);
         }
     }
-    let initializers_call_self = lc.class_ivar_initializers.iter()
+    let initializers_call_self = lc.ran.variables()
         .any(|init| calls_self(init, &own, &deferred_names, lc.name.0.as_str()));
     (eager, deferred, initializers_call_self)
 }

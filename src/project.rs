@@ -5135,7 +5135,7 @@ fn target_files_inner(
         let model_class_ivars = app.models.iter().any(|m| {
             m.body.iter().any(|item| matches!(item, crate::dialect::ModelBodyItem::Unknown { expr, .. } if crate::lower::model_to_library::writes_class_ivar(expr)))
         });
-        if model_class_ivars || app.library_classes.iter().any(|lc| !lc.class_ivar_initializers.is_empty()) {
+        if model_class_ivars || app.library_classes.iter().any(|lc| lc.ran.has_variables()) {
             return Err(format!("class-instance-variable initialization is not supported ({})", target.as_str()));
         }
     }
@@ -19384,7 +19384,7 @@ fn carry_source_file_path_targets(
         for (_, val) in &lc.constants {
             collect(val, &mut needed);
         }
-        for init in &lc.class_ivar_initializers {
+        for init in lc.ran.variables() {
             collect(init, &mut needed);
         }
     }

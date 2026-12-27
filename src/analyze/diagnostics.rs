@@ -1955,7 +1955,7 @@ fn diagnose_head(app: &App) -> Vec<Diagnostic> {
         }
     }
     for class in &app.library_classes {
-        for initializer in &class.class_ivar_initializers {
+        for initializer in class.ran.variables() {
             diagnose_expr(initializer, &mut out);
         }
     }
