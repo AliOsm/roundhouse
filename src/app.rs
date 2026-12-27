@@ -791,6 +791,10 @@ pub struct App {
     /// `ingest::database_yml`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub database_pragmas: Vec<(String, Vec<String>)>,
+    /// `config/storage.yml`'s Disk `root:` per environment (see
+    /// `ingest::storage_yml`), which the disk service stores files under.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub storage_roots: Vec<(String, String)>,
     /// `config/database.yml`'s per-environment `pragmas:` for the primary
     /// database with typed YAML scalar values, exposed in
     /// `ActiveRecord::Base.connection_db_config.configuration_hash[:pragmas]`.
@@ -1891,6 +1895,7 @@ impl App {
             app_requires: Vec::new(),
             sql_functions: Vec::new(),
             database_pragmas: Vec::new(),
+            storage_roots: Vec::new(),
             database_pragma_options: Vec::new(),
             database_timeouts: Vec::new(),
             database_pool_sizes: Vec::new(),

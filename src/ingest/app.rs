@@ -2916,6 +2916,7 @@ end
     // `config/database.yml`'s `pragmas:`, run on each connection after
     // the Db shim's own (see `database_yml`).
     app.database_pragmas = super::database_yml::database_pragmas(vfs, dir);
+    app.storage_roots = super::storage_yml::storage_roots(vfs, dir);
     app.database_pragma_options = super::database_yml::database_pragma_options(vfs, dir);
     app.database_timeouts = super::database_yml::database_timeouts(vfs, dir);
     // Its pool size, the connections a test's threads can hold at once.

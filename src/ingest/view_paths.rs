@@ -402,7 +402,7 @@ fn paths_of(arg: &Expr) -> Result<Vec<PathBuf>, String> {
 /// A view path the build can name: a string literal relative to the app
 /// (Rails expands it against `Rails.root`, its working directory),
 /// `Rails.root.join("a", "b")`, or `"#{Rails.root}/a/b"`, optionally `.to_s`.
-fn path_of(e: &Expr) -> Result<PathBuf, String> {
+pub(super) fn path_of(e: &Expr) -> Result<PathBuf, String> {
     let unreadable = || {
         Err("a view path that is not a string literal or `Rails.root.join(...)` of literals (a resolver, a computed path)".to_string())
     };

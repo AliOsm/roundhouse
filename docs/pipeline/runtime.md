@@ -1296,7 +1296,9 @@ the `metadata` column's width/height); `ActiveStorage::Service` is the
 bytes seam, whose methods RAISE in the shared runtime (it does no file
 I/O) and are reopened by the ruby family in
 `runtime/spinel/active_storage_disk.rb` with Rails' own
-`storage/files/<xx>/<yy>/<key>` disk layout (`tmp/storage` under
+`<root>/<xx>/<yy>/<key>` disk layout. The root is the Disk `root:` that
+`config/storage.yml` gives the environment; a root Roundhouse cannot read
+at build time falls back to `storage/files` (`tmp/storage` under
 RAILS_ENV=test). `Blob.create_and_upload!` writes the row and hands the
 bytes to the service; `Attached#attach` / `attach_blob` write the
 attachment row. A `has_one_attached` model gets an `<attr>=` writer
