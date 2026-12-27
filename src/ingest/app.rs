@@ -21323,6 +21323,7 @@ pub(super) fn extract_config_time_zone(source: &[u8]) -> Option<String> {
 #[derive(Default)]
 struct ConditionalShardResolver {
     depth: usize,
+    set: usize,
     at: Option<(usize, usize)>,
 }
 
@@ -21343,8 +21344,11 @@ impl<'pr> ruby_prism::Visit<'pr> for ConditionalShardResolver {
         self.depth -= 1;
     }
     fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
-        if self.depth > 0 && node.name().as_slice() == b"shard_resolver=" {
-            self.at = Some((node.location().start_offset(), node.location().end_offset()));
+        if node.name().as_slice() == b"shard_resolver=" {
+            self.set += 1;
+            if self.depth > 0 || self.set > 1 {
+                self.at = Some((node.location().start_offset(), node.location().end_offset()));
+            }
         }
         ruby_prism::visit_call_node(self, node);
     }
@@ -21371,7 +21375,7 @@ fn extract_config_shard_resolver(
             Some(crate::database::DatabaseRefusal {
                 span: crate::span::Span { file: super::sources::register(&app_rb.display().to_string(), &String::from_utf8_lossy(&bytes)), start: start as u32, end: end as u32 },
                 construct: "shard_resolver".to_string(),
-                detail: "config.active_record.shard_resolver is set under a condition, which the emitted application would not ask".to_string(),
+                detail: "config.active_record.shard_resolver is set under a condition or more than once, and the emitted application would take the first as it stands".to_string(),
                 warning: false,
             }),
         );

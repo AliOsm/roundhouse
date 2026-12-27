@@ -3853,6 +3853,8 @@ module ActiveRecord
       matched_aliases = []
       join_re = /(?:INNER|LEFT(?:\s+OUTER)?)\s+JOIN\s+"?#{Regexp.escape(tgt_tbl)}"?(?:\s+(?:AS\s+)?"?([A-Za-z_][A-Za-z0-9_]*)"?)?\s+ON\s+(.+?)(?=\s+(?:INNER|LEFT|RIGHT|FULL|CROSS)?\s*JOIN\b|\z)/im
       @joins.each do |clause|
+        # A subquery's own joins are not the outer SELECT's to read.
+        return nil if clause.to_s.match?(/\(\s*SELECT\b/i)
         clause.to_s.scan(join_re) do |alias_cap, on_expr|
           al = alias_cap && !alias_cap.empty? ? alias_cap : tgt_tbl
           # Ignore SQL keywords accidentally captured as alias (e.g. ON)

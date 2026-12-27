@@ -172,7 +172,9 @@ pub fn apply_assoc_attr_key_lowering(app: &mut App, bind_temps: bool) -> Vec<Dia
                     if let ExprNode::Send { recv: None, method, args, .. } = &*expr.node
                         && matches!(method.as_str(), "attr_accessor" | "attr_writer" | "attribute")
                     {
-                        for arg in args {
+                        // `attribute :starts_on, :date`: the second is a type.
+                        let names = if method.as_str() == "attribute" { 1 } else { args.len() };
+                        for arg in args.iter().take(names) {
                             match &*arg.node {
                                 ExprNode::Lit { value: Literal::Sym { value } } => mark_virtual(value),
                                 ExprNode::Lit { value: Literal::Str { value } } => mark_virtual(&Symbol::from(value.as_str())),

@@ -6561,20 +6561,21 @@ fn hoist_nested_association_tables(model: &ClassId, entries: &mut Vec<(Expr, Exp
 /// that name. Both spellings come from the registry, so the match is on
 /// the exact string this pass generated — a hand-written join string
 /// (or a chain with no join at all) is left alone.
-fn alias_join_in_chain(expr: &mut Expr, plain: &str, aliased: &str) -> bool {
+fn alias_join_in_chain(expr: &mut Expr, plain: &str, aliased: &str, own_table: &dyn Fn(&str) -> Option<String>) -> bool {
     let ExprNode::Send { recv, method, args, .. } = &mut *expr.node else { return false };
     if matches!(method.as_str(), "joins" | "joins!" | "left_outer_joins" | "left_joins") {
         let kind = if method.as_str().starts_with("joins") { "INNER JOIN" } else { "LEFT OUTER JOIN" };
         for a in args.iter_mut() {
             let ExprNode::Lit { value: Literal::Str { value } } = &mut *a.node else { continue };
-            if *value == format!("{kind} {plain}") {
+            // Over the model's own table the join was written under an alias already.
+            if *value == format!("{kind} {plain}") || own_table(kind).as_ref() == Some(value) {
                 *value = format!("{kind} {aliased}");
                 return true;
             }
         }
     }
     match recv {
-        Some(r) => alias_join_in_chain(r, plain, aliased),
+        Some(r) => alias_join_in_chain(r, plain, aliased, own_table),
         None => false,
     }
 }
@@ -6589,7 +6590,12 @@ fn apply_join_aliases(recv: &mut Expr, model: &ClassId, aliases: &[Symbol], ctx:
         else {
             continue;
         };
-        if !alias_join_in_chain(recv, plain, aliased) {
+        let own_table = |kind: &str| {
+            let mut seen = JoinsSeen::default();
+            seen.tables.insert(ctx.assocs.table_for(model));
+            single_join_sql(model, assoc, kind, None, &mut seen, ctx).map(|(sql, _)| sql)
+        };
+        if !alias_join_in_chain(recv, plain, aliased, &own_table) {
             unapplied.push(assoc.clone());
         }
     }

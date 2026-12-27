@@ -3268,11 +3268,11 @@ module ActiveRecord
       end
 
       def with_active_db
-        prev = Db.active_db_pool
+        prev = Fiber[:rh_active_db_pool]
         Db.active_db_pool = self
         yield
       ensure
-        Db.active_db_pool = prev
+        Fiber[:rh_active_db_pool] = prev
       end
 
       def thread_handle

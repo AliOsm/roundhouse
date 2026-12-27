@@ -1645,8 +1645,13 @@ module ActionView
         @xml = xml
       end
 
+      def tag!(name, *args, **attrs, &block)
+        @xml.tag!(name, *args, **attrs, &block)
+      end
+
       def method_missing(name, *args, **attrs, &block)
-        if block && XHTML_TAG_NAMES.include?(name.to_s) && attrs[:type].to_s == "xhtml"
+        type = attrs[:type] || (::Hash === args.last ? args.last[:type] : nil)
+        if block && XHTML_TAG_NAMES.include?(name.to_s) && type.to_s == "xhtml"
           @xml.tag!(name, *args, **attrs) { @xml.div(xmlns: "http://www.w3.org/1999/xhtml") { |xhtml| block.call(xhtml) } }
         else
           @xml.tag!(name, *args, **attrs, &block)

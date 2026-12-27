@@ -65,6 +65,21 @@ const ASKS: &str = r####"class Asks
     ]
   end
 
+  def self.on_the_other_side
+    [
+      Node.joins(:parent).where(parent: { name: "root" }).pluck(:name),
+      Node.joins(:parent).where(name: "kid").pluck(:name),
+      Node.joins(:kids).where(kids: { name: "grand" }).pluck(:name),
+      Node.left_joins(:parent).where(parent: { id: nil }).pluck(:name)
+    ]
+  end
+
+  def self.reassigned
+    state = "ready".inquiry
+    state = Letter.new
+    state.ready?
+  end
+
   def self.out_of_scope
     Post.includes(:author).joins("INNER JOIN authors ON authors.id = posts.author_id").order(:id).map { |post| post.author&.name }
   end
@@ -95,6 +110,8 @@ Node.create!(id: 3, name: "grand", parent_id: 2)
 
 raise Asks.joined.inspect unless Asks.joined == [2, 2, 2, 3]
 raise Asks.own_table.inspect unless Asks.own_table == [["kid"], ["root", "kid"], ["kid", "grand"], ["grand"]]
+raise Asks.on_the_other_side.inspect unless Asks.on_the_other_side == [["kid"], ["kid"], ["kid"], ["root"]]
+raise Asks.reassigned.inspect unless Asks.reassigned == true
 raise Asks.out_of_scope.inspect unless Asks.out_of_scope == ["on", nil]
 raise Asks.inquired.inspect unless Asks.inquired == [true, false]
 raise Asks.virtual.inspect unless Asks.virtual == "me"

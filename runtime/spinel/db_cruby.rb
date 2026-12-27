@@ -215,12 +215,12 @@ module Db
 
   def self.with_primary_db
     return yield if @secondary_pools.empty?
-    prev = active_db_pool
+    prev = Fiber[:rh_active_db_pool]
     self.active_db_pool = :primary
     begin
       yield
     ensure
-      self.active_db_pool = prev
+      Fiber[:rh_active_db_pool] = prev
     end
   end
 
@@ -533,7 +533,8 @@ module Db
     outer = Fiber[:db_scopes]
     # A new Array each time: a child fiber holds the one it started with.
     Fiber[:db_scopes] = [Thread.current, (scopes + [frame]).freeze].freeze
-    prev_pool = active_db_pool
+    # The slot itself, not what it resolves to: put back as a choice, the default would outlive its routes.
+    outer_pool = Fiber[:rh_active_db_pool]
     if @routed
       eff_shard = scope_shard(false)
       eff_role = scope_role(false)
@@ -542,14 +543,20 @@ module Db
         parts = []
         parts << "'#{eff_shard}' shard" if eff_shard != :default
         parts << "'#{eff_role}' role" if eff_role != :writing
-        target_pool = UndefinedPool.new("No database connection defined#{parts.empty? ? "" : " for #{parts.join(" and ")}"}.")
+        message = ("No database connection defined#{parts.empty? ? "" : " for #{parts.join(" and ")}"}.")
+        # At once where no other pool is open: a query then goes to the primary without asking which is selected.
+        if @secondary_pools.empty?
+          Fiber[:db_scopes] = outer
+          raise ActiveRecord::ConnectionNotDefined, message
+        end
+        target_pool = UndefinedPool.new(message)
       end
       self.active_db_pool = target_pool
     end
     begin
       yield
     ensure
-      self.active_db_pool = prev_pool
+      Fiber[:rh_active_db_pool] = outer_pool
       Fiber[:db_scopes] = outer
     end
   end
