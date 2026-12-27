@@ -976,7 +976,7 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
     let named_schema = super::database_yml::named_schema(vfs, dir);
     let solid_queue_models = (effective_queue_adapter(vfs, dir).as_deref() == Some("solid_queue")
         && names_solid_queue(vfs, dir, &source_gems)
-        && (vfs.exists(&dir.join("db/queue_schema.rb")) || primary_schema_has_queue(vfs, dir, named_schema.primary.as_ref())))
+        && (vfs.exists(&dir.join("db/queue_schema.rb")) || primary_schema_has(vfs, dir, named_schema.primary.as_ref(), "solid_queue_jobs")))
         .then(|| super::source_gems::framework_models(vfs, dir, lock.as_ref(), "solid_queue"))
         .flatten();
     let solid_queue_root = solid_queue_models.as_ref().and_then(|gem| gem.mount.strip_prefix(dir).ok().map(|m| m.join("app")));
@@ -999,7 +999,10 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
     let source_vfs = PathGemVfs::new(&mount_vfs, dir, &path_gems);
     let sent_vfs = super::sent_mixins::expand(&source_vfs, dir);
     let mut factory_vfs = super::module_factory::expand(&sent_vfs, dir);
-    let audits = super::audited::model_files(&factory_vfs, dir, lock.as_ref());
+    let dumped = named_schema.primary.is_some() || ["db/schema.rb", "db/structure.sql"].iter().any(|file| factory_vfs.exists(&dir.join(file)));
+    let audits = super::audited::model_files(&factory_vfs, dir, lock.as_ref(), || {
+        dumped.then(|| primary_schema_has(&factory_vfs, dir, named_schema.primary.as_ref(), "audits"))
+    });
     factory_vfs.files.extend(audits);
     let (alias_vfs, file_alias_uses) = super::file_alias::resolve(&factory_vfs, dir, &app_roots(&factory_vfs, dir, &path_gems));
     let vfs = &alias_vfs;
@@ -20529,7 +20532,7 @@ fn search_path_schemas<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> Vec<String> {
 
 /// Use the ordinary schema readers for selection too. The normal primary schema
 /// pass remains the owner of its facts and diagnostics, including survey gaps.
-fn primary_schema_has_queue<V: Vfs + ?Sized>(vfs: &V, dir: &Path, named: Option<&Result<(PathBuf, bool), ()>>) -> bool {
+fn primary_schema_has<V: Vfs + ?Sized>(vfs: &V, dir: &Path, named: Option<&Result<(PathBuf, bool), ()>>, table: &str) -> bool {
     // A named file is read in the format it was resolved in (`.rb` alone has no extension).
     let (path, sql) = match named {
         Some(Ok((path, sql))) => (path.clone(), *sql),
@@ -20549,10 +20552,10 @@ fn primary_schema_has_queue<V: Vfs + ?Sized>(vfs: &V, dir: &Path, named: Option<
     } else {
         ingest_schema_with_generated_expression_dialect(&source, &file, schema_expression_dialect(vfs, dir))
     };
-    let has_queue = schema.is_ok_and(|schema| schema.tables.contains_key(&Symbol::from("solid_queue_jobs")));
+    let has = schema.is_ok_and(|schema| schema.tables.contains_key(&Symbol::from(table)));
     super::survey::rewind(marks.0);
     super::prism::rewind(marks.1);
-    has_queue
+    has
 }
 
 /// Whether the app's own code, or a source gem's, writes `SolidQueue::`.

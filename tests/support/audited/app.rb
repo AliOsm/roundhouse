@@ -28,9 +28,13 @@ class Label < ApplicationRecord
   self.table_name = "items"
   audited only: :label, on: [:update, :destroy]
 end
-# file app/models/part.rb
-class Part < ApplicationRecord
+# file app/models/keyed_record.rb
+class KeyedRecord < ApplicationRecord
+  self.abstract_class = true
   self.primary_key = "key"
+end
+# file app/models/part.rb
+class Part < KeyedRecord
   audited
 end
 # file app/models/recorder.rb

@@ -6,7 +6,7 @@
 //!
 //! # Boundary
 //!
-//! * The gem is in `Gemfile.lock`, and `db/schema.rb` has its `audits`, whose `audited_changes` is json or jsonb: a text
+//! * The gem is in `Gemfile.lock`, and the schema (`schema.rb`, `structure.sql` or the migrations) has its `audits`, whose `audited_changes` is json or jsonb: a text
 //!   column holds YAML, which is not written.
 //! * Options: `only:`, `except:`, `on:`, `associated_with:`, `redacted:`, `redaction_value:` and `update_with_comment_only:`,
 //!   with literal values. Another is refused, as are `after_audit` and `around_audit`, a model that `encrypts`, and a setting
@@ -33,11 +33,15 @@ const EVENTS: [&str; 4] = ["create", "update", "touch", "destroy"];
 /// The gem's model, for an app that has its table and no file of that name: its body as a concern, and the class that has it.
 /// That is the app's own where `audit_class` names one (`class ShopAudit < Audited::Audit`), whose superclass is then the
 /// concern. Not a subclass of the gem's: the rows are its, and a subclass of a model has no scopes here.
-pub(super) fn model_files<V: crate::vfs::Vfs + ?Sized>(vfs: &V, dir: &Path, lock: Option<&crate::gems::Lockfile>) -> Vec<(PathBuf, Vec<u8>)> {
+/// `dumped`: whether the app's schema has the table, None where it has no schema but its migrations.
+pub(super) fn model_files<V: crate::vfs::Vfs + ?Sized>(vfs: &V, dir: &Path, lock: Option<&crate::gems::Lockfile>, dumped: impl FnOnce() -> Option<bool>) -> Vec<(PathBuf, Vec<u8>)> {
     let row = dir.join("app/models/audited/row.rb");
     let audit = dir.join("app/models/audited/audit.rb");
-    let schema = vfs.read_to_string(&dir.join("db/schema.rb")).unwrap_or_default();
-    if !lock.is_some_and(|lock| lock.has(GEM)) || !Declared::of(&schema).audits || vfs.exists(&row) || vfs.exists(&audit) {
+    let migrated = || {
+        let files = super::app::read_rb_files(vfs, &dir.join("db/migrate")).unwrap_or_default();
+        files.iter().filter_map(|file| vfs.read_to_string(file).ok()).any(|text| Declared::of(&text).audits)
+    };
+    if !lock.is_some_and(|lock| lock.has(GEM)) || vfs.exists(&row) || vfs.exists(&audit) || !dumped().unwrap_or_else(migrated) {
         return Vec::new();
     }
     let class = survey::surveying(|| settings(vfs, dir)).unwrap_or_default().class;
@@ -85,6 +89,7 @@ impl<'pr> ruby_prism::Visit<'pr> for Declared {
     fn visit_class_node(&mut self, node: &ruby_prism::ClassNode<'pr>) {
         if let Some(superclass) = node.superclass()
             && super::util::constant_path_of(&superclass).is_some_and(|path| path == ["Audited", "Audit"])
+            && !superclass.as_constant_path_node().is_some_and(|path| super::util::constant_path_has_value_parent(&path))
             && self.superclass.is_none()
         {
             self.superclass = Some(superclass.location().start_offset()..superclass.location().end_offset());
@@ -331,6 +336,19 @@ fn auditing(args: &[Expr], settings: &Settings, key: &str) -> Result<Auditing, S
     Ok(out)
 }
 
+/// The key the model declares, or an ancestor it inherits it from.
+fn key_of<'a>(model: &'a Model, app: &'a App) -> &'a str {
+    let mut at = Some(model);
+    for _ in 0..32 {
+        let Some(model) = at else { break };
+        if let Some(key) = &model.primary_key {
+            return key.as_str();
+        }
+        at = model.parent.as_ref().and_then(|parent| app.models.iter().find(|m| m.name == *parent));
+    }
+    "id"
+}
+
 /// The model code the macros stand for.
 fn source_of(model: &Model, calls: &[(usize, String, Vec<Expr>)], settings: &Settings, json: bool, app: &App) -> Result<String, String> {
     let class = &settings.class;
@@ -356,7 +374,7 @@ fn source_of(model: &Model, calls: &[(usize, String, Vec<Expr>)], settings: &Set
         if model.body.iter().any(encrypts) {
             return Err("it encrypts a column, which the gem hides".into());
         }
-        body.push_str(&methods_of(model, &auditing(args, settings, model.primary_key.as_ref().map_or("id", |key| key.as_str()))?, class, app)?);
+        body.push_str(&methods_of(model, &auditing(args, settings, key_of(model, app))?, class, app)?);
     }
     let name = model.name.0.as_str();
     Ok(format!("class {name} < {base}\n  self.table_name = \"{}\"\n{body}end\n", model.table.0.as_str()))
