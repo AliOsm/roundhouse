@@ -2141,7 +2141,7 @@ impl<'a> Eval<'a> {
             self.cvars.contains_key(&(c.clone(), name.to_string()))
                 || self.classes.iter().filter(|d| d.name.0.as_str() == c).any(|d| {
                     d.ran.variables().any(|i| matches!(&*i.node, ExprNode::Assign { target: LValue::Var { name: n, .. }, .. } if n.as_str() == name))
-                        || d.unknown_calls.iter().any(|c| self_write(c, name.trim_start_matches("@@")).is_some())
+                        || d.calls().any(|c| self_write(c, name.trim_start_matches("@@")).is_some())
                 })
         })
     }
@@ -2178,7 +2178,7 @@ impl<'a> Eval<'a> {
                 self.classes
                     .iter()
                     .filter(|d| writes_cvar && d.name.0.as_str() == home)
-                    .flat_map(|d| d.unknown_calls.iter())
+                    .flat_map(|d| d.calls())
                     .filter_map(|c| self_write(c, attr))
                     .last()
                     .ok_or_else(|| format!("`{name}` is not set"))?
@@ -3555,7 +3555,7 @@ pub(super) fn expand_load_time_definers(app: &mut App, sources: &[crate::span::S
     let mut kept: HashSet<(String, String)> = HashSet::default();
     for (i, lc) in app.library_classes.iter().enumerate() {
         let owner = lc.name.0.to_string();
-        for (j, call) in lc.unknown_calls.iter().enumerate() {
+        for (j, call) in lc.calls().enumerate() {
             let ExprNode::Send { recv: Some(recv), method, args, block: None, .. } = &*call.node else { continue };
             let ExprNode::Const { path } = &*recv.node else { continue };
             if !args.iter().any(|a| matches!(&*a.node, ExprNode::SelfRef)) {
@@ -3620,7 +3620,7 @@ pub(super) fn expand_load_time_definers(app: &mut App, sources: &[crate::span::S
     found.sort_by(|a, b| (b.class, b.call).cmp(&(a.class, a.call)));
     for e in found {
         let lc = &mut app.library_classes[e.class];
-        lc.unknown_calls.remove(e.call);
+        lc.remove_calls(&[e.call]);
         lc.methods.extend(e.methods);
         e.ivars.into_iter().for_each(|write| lc.ran.take(write));
     }
@@ -3646,7 +3646,7 @@ pub(super) fn expand_load_time_definers(app: &mut App, sources: &[crate::span::S
         let called = app.library_classes.iter().any(|lc| {
             let own = lc.name.0.as_str() == owner.as_str();
             lc.methods.iter().filter(|m| !(own && m.receiver == MethodReceiver::Class && m.name.as_str() == name.as_str())).any(|m| calls_it(&m.body, own))
-                || lc.unknown_calls.iter().any(|c| calls_it(c, own))
+                || lc.calls().any(|c| calls_it(c, own))
         }) || app.models.iter().any(|m| m.methods().any(|d| calls_it(&d.body, false)));
         if called {
             continue;

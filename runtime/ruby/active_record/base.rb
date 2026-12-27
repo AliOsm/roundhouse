@@ -1504,6 +1504,12 @@ module ActiveRecord
       true
     end
 
+    # The same for a `belongs_to …, touch: :column`, which leaves the parent's `saved_changes` to its last save
+    # (connection.rb).
+    def touch_written_for_child
+      touch_written
+    end
+
     # `destroy!` — Rails raises `RecordNotDestroyed` when a
     # `before_destroy` callback throws `:abort`. The strict targets have
     # no abort channel (`throw` is reported as Ruby-only there), so the

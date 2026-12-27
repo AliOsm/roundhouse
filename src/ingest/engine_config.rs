@@ -2090,7 +2090,7 @@ fn proven_registry_classes(
             }
             scan_expr(&m.body, scope, in_owner, false, true);
         }
-        for e in &c.unknown_calls {
+        for e in c.calls() {
             scan_expr(e, scope, in_owner, false, false);
         }
         for e in c.ran.variables() {
@@ -2208,7 +2208,7 @@ fn collect_extended_modules(
     let mut extended: crate::det::HashSet<String> = crate::det::HashSet::default();
     let mut queue: Vec<String> = Vec::new();
     for c in app.library_classes.iter().filter(|c| c.name.0.as_str() == owner) {
-        for call in &c.unknown_calls {
+        for call in c.calls() {
             let ExprNode::Send { recv: None, method, args, block: None, .. } = &*call.node else {
                 continue;
             };
