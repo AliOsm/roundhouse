@@ -126,11 +126,9 @@ fn delayed(e: &Expr, own: Option<MethodReceiver>, mailers: &crate::det::HashSet<
         return None;
     }
     let options = match options.as_slice() {
-        [] => expr(ExprNode::Hash { entries: Vec::new(), kwargs: false }),
+        [] => Vec::new(),
         [given] => match &*given.node {
-            ExprNode::Hash { entries, .. } if entries.iter().all(|(key, _)| is_option(key)) => {
-                expr(ExprNode::Hash { entries: entries.clone(), kwargs: false })
-            }
+            ExprNode::Hash { entries, .. } if entries.iter().all(|(key, _)| is_option(key)) => entries.clone(),
             _ => return None,
         },
         _ => return None,
@@ -149,6 +147,9 @@ fn delayed(e: &Expr, own: Option<MethodReceiver>, mailers: &crate::det::HashSet<
         expr(ExprNode::Var { id: crate::ident::VarId(0), name })
     };
     let target = once(&target, "target".to_string());
+    // Before the arguments: `delay(…)` is the call made first.
+    let options = options.iter().enumerate().map(|(n, (key, value))| (key.clone(), once(value, format!("option{n}")))).collect();
+    let options = expr(ExprNode::Hash { entries: options, kwargs: false });
     let args: Vec<Expr> = args.iter().enumerate().map(|(n, arg)| once(arg, format!("arg{n}"))).collect();
     let send = |recv: Expr, method: &str, args: Vec<Expr>, block: Option<Expr>| {
         expr(ExprNode::Send { recv: Some(recv), method: Symbol::from(method), args, block, parenthesized: true })

@@ -36,6 +36,11 @@ class Enqueuer
     record
   end
 
+  def self.noted(what, value)
+    RunLog.add(what)
+    value
+  end
+
   # What each call adds to the table, as the worker's queries see it.
   def self.calls
     one = Document.create!(name: "one")
@@ -45,6 +50,7 @@ class Enqueuer
     one.delay.join(two, [1, [:two, "three"], {}])
     Document.delay.collect(-2, :"odd mode")
     evaluated(one).delay.scrape
+    evaluated(one).delay(priority: noted("option", 1)).join(noted("argument", two), [])
     one.later
     Document.later_all
     Document.later_self

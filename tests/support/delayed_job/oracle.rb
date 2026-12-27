@@ -38,7 +38,7 @@ when "--check"
   abort "delayed_job answers\n#{text}and gem.txt has\n#{File.read(file)}" unless File.read(file) == text
   want = worked(Enqueuer.handlers)
   got = worked(JSON.parse(File.read(File.join(__dir__, "rows.json"))))
-  abort "the worker ran\n#{got.join("\n")}\nof the emitted rows, and of its own\n#{want.join("\n")}" unless got == want && got.size == 9
+  abort "the worker ran\n#{got.join("\n")}\nof the emitted rows, and of its own\n#{want.join("\n")}" unless got == want && got.size == 10
 else
   File.write(file, text)
   puts worked(Enqueuer.handlers)

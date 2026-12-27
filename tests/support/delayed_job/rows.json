@@ -4,6 +4,7 @@
   "--- !ruby/object:Delayed::PerformableMethod\nobject: !ruby/ActiveRecord:Document\n  attributes:\n    id: 1\nmethod_name: :join\nargs:\n- !ruby/ActiveRecord:Document\n  attributes:\n    id: 2\n-\n  - 1\n  -\n    - :two\n    - \"three\"\n  - {}\n",
   "--- !ruby/object:Delayed::PerformableMethod\nobject: !ruby/class 'Document'\nmethod_name: :collect\nargs:\n- -2\n- :\"odd mode\"\n",
   "--- !ruby/object:Delayed::PerformableMethod\nobject: !ruby/ActiveRecord:Document\n  attributes:\n    id: 1\nmethod_name: :scrape\nargs: []\n",
+  "--- !ruby/object:Delayed::PerformableMethod\nobject: !ruby/ActiveRecord:Document\n  attributes:\n    id: 1\nmethod_name: :join\nargs:\n- !ruby/ActiveRecord:Document\n  attributes:\n    id: 2\n- []\n",
   "--- !ruby/object:Delayed::PerformableMethod\nobject: !ruby/ActiveRecord:Document\n  attributes:\n    id: 1\nmethod_name: :scrape\nargs: []\n",
   "--- !ruby/object:Delayed::PerformableMethod\nobject: !ruby/class 'Document'\nmethod_name: :collect\nargs:\n- 3\n- :all\n",
   "--- !ruby/object:Delayed::PerformableMethod\nobject: !ruby/class 'Document'\nmethod_name: :collect\nargs:\n- 4\n- :self\n",
