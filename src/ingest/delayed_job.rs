@@ -247,19 +247,31 @@ fn find(e: &Expr, owner: Option<&ClassId>, app: &App, models: &crate::det::HashS
             refuse(out, "on", ty);
         }
     }
-    let class = match (&*target.node, &target.ty) {
-        (ExprNode::Lit { value: Literal::Str { value } }, _) => Some((value.to_string(), MethodReceiver::Class)),
-        (ExprNode::Send { .. }, _) if method.as_str() == "of_class" => owner.map(|o| (o.0.to_string(), MethodReceiver::Class)),
-        (_, Some(Ty::Class { id, .. })) => Some((id.0.to_string(), MethodReceiver::Instance)),
-        _ => None,
+    let class_side = method.as_str() == "of_class";
+    let classes: Vec<String> = match (&*target.node, &target.ty) {
+        (ExprNode::Lit { value: Literal::Str { value } }, _) if class_side => vec![value.to_string()],
+        _ if class_side => owner.map(|o| o.0.to_string()).into_iter().collect(),
+        // `self`, whose type may not name the class.
+        (ExprNode::SelfRef, _) => owner.map(|o| o.0.to_string()).into_iter().collect(),
+        (_, Some(ty)) => class_names(ty),
+        _ => Vec::new(),
     };
-    if let Some(own) = class.as_ref().and_then(|(name, side)| payload_method(app, name, *side)) {
+    let side = if class_side { MethodReceiver::Class } else { MethodReceiver::Instance };
+    if let Some(own) = classes.iter().find_map(|name| payload_method(app, name, side)) {
         out.push(Diagnostic::unsupported(e.span, None, "delayed_job", format!("`delay` on an object with its own `{own}`, which the gem calls, is not modeled")));
     }
     let ExprNode::Array { elements, .. } = &*list.node else { return };
     let value = |ty: &Ty| record(ty) || matches!(ty, Ty::Int | Ty::Float | Ty::Bool | Ty::Str | Ty::Sym | Ty::Nil);
     for ty in elements.iter().filter_map(|arg| arg.ty.as_ref()).filter(|ty| !holds(ty, &value)) {
         refuse(out, "given", ty);
+    }
+}
+
+fn class_names(ty: &Ty) -> Vec<String> {
+    match ty {
+        Ty::Class { id, .. } => vec![id.0.to_string()],
+        Ty::Union { variants } => variants.iter().flat_map(class_names).collect(),
+        _ => Vec::new(),
     }
 }
 

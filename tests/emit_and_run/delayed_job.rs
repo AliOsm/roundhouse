@@ -30,6 +30,7 @@ fn errors_of(call: &str) -> Vec<String> {
 #[test]
 fn a_form_that_is_not_carried_is_reported() {
     assert!(errors_of("record.delay.scrape").is_empty(), "{:#?}", errors_of("record.delay.scrape"));
+    let mut silent = Vec::new();
     for (call, why) in [
         ("record.delay.missing_message", "missing_message"),
         ("DocumentMailer.delay.ready(\"a\")", "a mailer's `delay`"),
@@ -39,14 +40,18 @@ fn a_form_that_is_not_carried_is_reported() {
         ("record.delay.join(*[record, []])", "delay"),
         ("record.delay.tag(\"a\", Time.now, { deep: 1 })", "`delay` given Time is not modeled"),
         ("record.delay.join(record, [Date.new(2025, 1, 2)])", "`delay` given Array[Date] is not modeled"),
+        ("Hooked.create!(name: \"a\").delay.scrape", "its own `enqueue`"),
         ("Hooked.first!.delay.scrape", "its own `enqueue`"),
         ("Hooked.delay.collect(1, :x)", "its own `queue_name`"),
         ("Delayed::Job.enqueue(record)", "enqueue"),
         ("RunLog.new.delay.to_s", "`delay` on RunLog is not modeled"),
     ] {
         let errors = errors_of(call);
-        assert!(errors.iter().any(|e| e.contains(why)), "{call}: {errors:#?}");
+        if !errors.iter().any(|e| e.contains(why)) {
+            silent.push(format!("{call}: {errors:#?}"));
+        }
     }
+    assert!(silent.is_empty(), "{}", silent.join("\n"));
 }
 
 /// An app's own `delay` is a method like another.
