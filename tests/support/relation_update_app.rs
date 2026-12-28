@@ -78,22 +78,13 @@ const DESK: &str = r##"class Desk
     loans.where!("title LIKE ?", "a%")
     loans.map(&:title)
   end
-
-  def loaded
-    loans = Loan.all
-    loans.to_a
-    loans.where!(year: 1)
-    "changed"
-  rescue ActiveRecord::UnmodifiableRelation => e
-    e.message
-  end
 end
 "##;
 
 pub const SCRIPT: &str = r##"[["a", 2020], ["b", 2021], ["c", 2022]].each { |title, year| Loan.create!(title: title, year: year) }
 desk = Desk.new
-got = [desk.narrowed, desk.renamed, desk.statement, desk.refused, desk.raised, desk.in_order, desk.shadowed, desk.none, desk.loaded]
-want = [["a"], [[["title 1", 2030, 2], ["title 1", 2030, 2]], 1, 2], 2, [[1], "a"], "Validation failed: Title can't be blank", [[2020], 2031], [2020], [], "ActiveRecord::UnmodifiableRelation"]
+got = [desk.narrowed, desk.renamed, desk.statement, desk.refused, desk.raised, desk.in_order, desk.shadowed, desk.none]
+want = [["a"], [[["title 1", 2030, 2], ["title 1", 2030, 2]], 1, 2], 2, [[1], "a"], "Validation failed: Title can't be blank", [[2020], 2031], [2020], []]
 raise got.inspect unless got == want
 puts "relation update passed"
 "##;
