@@ -93,3 +93,21 @@ fn hyphenated_html_option_key_binds_valid_local_identifier() {
         "HTML attribute name itself must remain hyphenated:\n{body}"
     );
 }
+
+#[test]
+fn repeated_identical_option_key_reuses_binding_while_distinct_sanitized_keys_disambiguate() {
+    let body = lower_view(
+        r#"<%= form_with model: user do |f| %>
+  <%= f.select :mailing_list_mode, [ [ "No e-mails", 0 ], [ "Both", 1 ] ], { selected: user.first_mode, selected: user.last_mode }, { "aria-label": user.label_a, aria_label: user.label_b } %>
+<% end %>
+"#,
+    );
+    assert!(
+        !body.contains("rh_selected_mailing_list_mode_2"),
+        "repeated identical keys must reuse the same local so last assignment wins:\n{body}"
+    );
+    assert!(
+        body.contains("rh_aria_label_mailing_list_mode_2"),
+        "distinct keys colliding after sanitization must disambiguate:\n{body}"
+    );
+}
