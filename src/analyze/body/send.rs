@@ -6472,6 +6472,15 @@ fn param_value_method(method: &Symbol, block_ret: Option<&Ty>) -> Option<Ty> {
         "to_s" | "join" => Ty::Str,
         "to_sym" => Ty::Sym,
         "tap" | "dup" | "freeze" | "compact_blank" => pv(),
+        // A list's own, raising for another shape as Ruby does.
+        "map!" | "collect!" | "select!" | "reject!" | "keep_if" | "delete_if" if block_ret.is_some() => maybe_pv(),
+        "&" | "|" => Ty::Untyped,
+        // Not an Array: a JSON body's number answers these too.
+        "-" => Ty::Untyped,
+        "between?" => Ty::Bool,
+        // An uploaded file's.
+        "original_filename" | "content_type" => Ty::Str,
+        "tempfile" => Ty::Untyped,
         "!" => Ty::Bool,
         "inspect" | "to_json" => Ty::Str,
         _ => return None,
