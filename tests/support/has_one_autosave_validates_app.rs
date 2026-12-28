@@ -16,6 +16,11 @@ end
         .write("app/models/quote.rb", r##"class Quote < ApplicationRecord
   has_one :delivery, autosave: true
   has_one :loose_delivery, class_name: "Delivery", autosave: true, validate: false
+  with_options validate: false do |quote|
+    quote.has_one :grouped_delivery, class_name: "Delivery", autosave: true
+  end
+  has_one :nested_delivery, class_name: "Delivery", autosave: true
+  accepts_nested_attributes_for :nested_delivery
 end
 "##)
         .write("app/models/delivery.rb", r##"class Delivery < ApplicationRecord
@@ -40,6 +45,14 @@ end
     loose = Quote.new
     loose.build_loose_delivery(title: "")
     check("validate: false does not check it", loose.valid?)
+    grouped = Quote.new
+    grouped.build_grouped_delivery(title: "")
+    check("nor one with_options gives", grouped.valid?)
+    nested = Quote.new
+    nested.build_nested_delivery(title: "")
+    check("one built beside nested attributes is checked", !nested.valid? && nested.errors.full_messages == ["Nested delivery title can't be blank"])
+    given = Quote.new(nested_delivery_attributes: { title: "" })
+    check("one they were given, once", !given.valid? && given.errors.full_messages == ["Nested delivery title can't be blank"])
   end
 end
 "##)

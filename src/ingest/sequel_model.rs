@@ -279,6 +279,7 @@ fn parse_sequel_association(
             scope: None,
             autosave: false,
             validate: false,
+            unvalidated: false,
             primary_key: None,
             inverse_of: None,
         },
