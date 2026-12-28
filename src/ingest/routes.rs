@@ -313,6 +313,7 @@ fn ingest_route_file_in_frame(
         mount_scope_depth: Cell::new(0),
         scope_controller: RefCell::new(None),
         scope_constraints: RefCell::new(Some(Vec::new())),
+        path_names: RefCell::new(IndexMap::new()),
         mounted_engines: RefCell::new(HashSet::default()),
         mounted_rack_apps: RefCell::new(HashSet::default()),
         strict: false,
@@ -493,6 +494,8 @@ struct Ctx<'a> {
     /// its own dispatches to it (Rails' scope default).
     scope_controller: RefCell<Option<String>>,
     scope_constraints: RefCell<ScopeConstraints>,
+    /// The segments an enclosing scope, or `resources_path_names`, gives an action by its name.
+    path_names: RefCell<IndexMap<Symbol, String>>,
     /// One route set cannot mount the same engine class more than once
     /// in this supported slice: Rails route helper proxies are mount-specific.
     mounted_engines: RefCell<HashSet<String>>,
@@ -1018,6 +1021,7 @@ fn walk_engine_body(body: Node<'_>, file: &str) -> IngestResult<EngineWalk> {
         mount_scope_depth: Cell::new(1),
         scope_controller: RefCell::new(None),
         scope_constraints: RefCell::new(Some(Vec::new())),
+        path_names: RefCell::new(IndexMap::new()),
         mounted_engines: RefCell::new(HashSet::default()),
         mounted_rack_apps: RefCell::new(HashSet::default()),
         strict: true,
@@ -1804,6 +1808,7 @@ fn ingest_route_stmts<'pr>(
             "constraints"
                 | "member"
                 | "collection"
+                | "new"
                 | "devise_scope"
         ) {
             if let Some(block_node) = call.block() {
@@ -1845,6 +1850,7 @@ fn ingest_route_stmts<'pr>(
                         let scope = match method.as_str() {
                             "member" => Some(ResourceScope::Member),
                             "collection" => Some(ResourceScope::Collection),
+                            "new" => Some(ResourceScope::New),
                             _ => None, // constraints / devise_scope: no path change
                         };
                         if let Some(scope) = scope {
@@ -1887,6 +1893,21 @@ fn ingest_route_stmts<'pr>(
             continue;
         }
 
+        if method == "resources_path_names" {
+            let names = scope_path_names(&call.arguments().map(|a| a.arguments().iter().filter_map(|arg| arg.as_keyword_hash_node()).flat_map(|h| h.elements().iter().collect::<Vec<_>>()).collect::<Vec<_>>()).unwrap_or_default(), file)?;
+            cx.path_names.borrow_mut().extend(names);
+            continue;
+        }
+        if method == "defaults" {
+            let (given, values) = block_defaults(&call, file)?;
+            let mut inner = block_entries(&call, file, parent, cx)?;
+            if !given || !merge_block_defaults(&mut inner, &values) {
+                route_refusal(&call.as_node(), file, cx, "route defaults", "`defaults` over anything but literal values and verb routes is not modeled");
+            }
+            entries.extend(inner);
+            continue;
+        }
+
         if !route_options_kept(&call, &method) {
             route_refusal(&call.as_node(), file, cx, "route defaults", "this route option or defaults form is not modeled");
         } else if method == "root"
@@ -1918,6 +1939,63 @@ fn ingest_route_stmts<'pr>(
         }
     }
     Ok(entries)
+}
+
+/// The `path_names:` entries of a scope, or of `resources_path_names`.
+fn scope_path_names(elements: &[Node<'_>], file: &str) -> IngestResult<Vec<(Symbol, String)>> {
+    elements
+        .iter()
+        .map(|el| {
+            el.as_assoc_node()
+                .and_then(|a| Some((symbol_or_string_value(&a.key())?, symbol_or_string_value(&a.value())?)))
+                .map(|(action, named)| (Symbol::from(action), named.trim_matches('/').to_string()))
+                .ok_or_else(|| IngestError::Unsupported { file: file.into(), message: "a `path_names` entry is not a literal name".into() })
+        })
+        .collect()
+}
+
+type BlockDefaults = IndexMap<Symbol, (crate::expr::Literal, Span)>;
+
+/// `defaults id: "home" do … end`: its values, and whether each is a literal.
+fn block_defaults(call: &ruby_prism::CallNode<'_>, file: &str) -> IngestResult<(bool, BlockDefaults)> {
+    let mut values = IndexMap::new();
+    let mut literal = true;
+    for arg in call.arguments().iter().flat_map(|a| a.arguments().iter().collect::<Vec<_>>()) {
+        let elements: Vec<_> = match (arg.as_keyword_hash_node(), arg.as_hash_node()) {
+            (Some(h), _) => h.elements().iter().collect(),
+            (_, Some(h)) => h.elements().iter().collect(),
+            _ => return Ok((false, values)),
+        };
+        for el in elements {
+            match el.as_assoc_node().and_then(|a| Some((symbol_value(&a.key())?, route_default_literal(&a.value())?))) {
+                Some((key, value)) if key != "format" => {
+                    values.insert(Symbol::from(key), (value, super::util::node_span(&el, file)));
+                }
+                _ => literal = false,
+            }
+        }
+    }
+    Ok((literal, values))
+}
+
+/// False when an entry is one these values cannot be given to.
+fn merge_block_defaults(entries: &mut [RouteSpec], values: &BlockDefaults) -> bool {
+    let mut all = true;
+    for entry in entries {
+        all &= match entry {
+            RouteSpec::Explicit { defaults, .. } => {
+                for (key, value) in values {
+                    defaults.entry(key.clone()).or_insert_with(|| value.clone());
+                }
+                true
+            }
+            RouteSpec::Scope { entries, .. } | RouteSpec::Exclusive { entries } | RouteSpec::Shallow { entries, .. } | RouteSpec::Guarded { entries, .. } => {
+                merge_block_defaults(entries, values)
+            }
+            _ => false,
+        };
+    }
+    all
 }
 
 fn empty_route_splat(node: &Node<'_>) -> bool {
@@ -3783,7 +3861,8 @@ fn via_name(node: &Node<'_>) -> Result<String, String> {
 
 fn http_method_from(name: &str) -> Option<HttpMethod> {
     Some(match name {
-        "get" => HttpMethod::Get,
+        // `connect "chat/live"` is a GET but for the extended CONNECT of HTTP/2, which no server here answers.
+        "get" | "connect" => HttpMethod::Get,
         "post" => HttpMethod::Post,
         "put" => HttpMethod::Put,
         "patch" => HttpMethod::Patch,
@@ -3994,6 +4073,7 @@ fn ingest_scope_route(
     let mut mask_all = false;
     let mut format_disabled: Option<&str> = None;
     let mut constrained_format: Option<String> = None;
+    let mut named_segments: Vec<(Symbol, String)> = Vec::new();
     let mut shallow: Option<bool> = None;
     let guard = request_guard(call, file)?;
     if let Some(args) = call.arguments() {
@@ -4024,6 +4104,10 @@ fn ingest_scope_route(
                     // true of the triple but not of the signature.
                     // campfire calls `user_profile_url` with no argument.
                     "defaults" => parse_scope_defaults(&value, file, &mut defaults),
+                    "path_names" => match value.as_hash_node() {
+                        Some(h) => named_segments = scope_path_names(&h.elements().iter().collect::<Vec<_>>(), file)?,
+                        None => return Err(IngestError::Unsupported { file: file.into(), message: "scope `path_names:` is not a literal Hash".into() }),
+                    },
                     "constraints" => match value.as_hash_node() {
                         Some(h) => {
                             let is_format = |e: &ruby_prism::Node<'_>| e.as_assoc_node().and_then(|a| symbol_value(&a.key())).is_some_and(|k| k == "format");
@@ -4054,7 +4138,7 @@ fn ingest_scope_route(
                         format_disabled = Some("false");
                     }
                     // `format:` stays on `note_required_format`; router/lowering internal keys and other scope options are not segment requirements.
-                    "format" | "format_suffix" | crate::dialect::FORMAT_REQUIREMENT | crate::dialect::FORMAT_DISABLED | crate::lower::routes::FORMAT_REQUIRED_KEY | "only" | "except" | "path_names" | "action" | "to" | "via" | "blocks" | "options" => {}
+                    "format" | "format_suffix" | crate::dialect::FORMAT_REQUIREMENT | crate::dialect::FORMAT_DISABLED | crate::lower::routes::FORMAT_REQUIRED_KEY | "only" | "except" | "action" | "to" | "via" | "blocks" | "options" => {}
                     _ if !key.starts_with('*') && !REQUEST_CONSTRAINT_KEYS.contains(&key.as_str()) => {
                         let sym = Symbol::from(key.as_str());
                         frame.entry(sym.clone()).and_modify(|v| *v = None).or_insert_with(|| (value.as_regular_expression_node().is_some() || eval::regex(&value).is_some()).then(|| read_scope_constraint(el, &sym, file)).flatten());
@@ -4077,10 +4161,14 @@ fn ingest_scope_route(
         }
         defaults.insert(Symbol::from(crate::lower::routes::SCOPE_FORMAT_CONSTRAINT_KEY), (src, Span::synthetic()));
     }
-    let mut entries = cx.push_scope_constraints(false, (!mask_all).then_some(frame), || match controller {
+    let outer_names = cx.path_names.borrow().clone();
+    cx.path_names.borrow_mut().extend(named_segments);
+    let entries = cx.push_scope_constraints(false, (!mask_all).then_some(frame), || match controller {
         Some(controller) => cx.with_scope_controller(Some(controller), || block_entries(call, file, None, cx)),
         None => block_entries(call, file, None, cx),
-    })?;
+    });
+    cx.path_names.replace(outer_names);
+    let mut entries = entries?;
     merge_scope_actions(&mut entries, &scope_actions(call, file)?);
     if let Some(disabled) = format_disabled {
         let mut outer = IndexMap::new();
@@ -5157,6 +5245,7 @@ fn ingest_explicit_route(
                         on_scope = match symbol_value(value).as_deref() {
                             Some("member") => Some(ResourceScope::Member),
                             Some("collection") => Some(ResourceScope::Collection),
+                            Some("new") => Some(ResourceScope::New),
                             _ => None,
                         };
                     }
@@ -5723,7 +5812,7 @@ fn ingest_resources_route(
     let mut constraints: IndexMap<Symbol, String> = IndexMap::new();
     let mut format_disabled: Option<&str> = None;
     let mut required_formats: Option<String> = None;
-    let mut path_names: IndexMap<Symbol, String> = IndexMap::new();
+    let mut path_names: IndexMap<Symbol, String> = cx.path_names.borrow().clone();
     let mut shallow: Option<bool> = None;
     let mut keys: HashSet<Symbol> = HashSet::default();
     for arg in all_args.iter() {
@@ -5868,7 +5957,7 @@ fn ingest_resources_route(
                         required_formats = regex_source(&value).filter(|src| src.split('|').all(|f| !f.is_empty() && f.bytes().all(|b| b.is_ascii_alphanumeric())));
                     }
                 }
-                // `path_names: { new: "sign_up" }` renames the `new` and `edit` segments. Rails also names a block's own action by it (`get :cancel`), which is read only where the name is the action's own.
+                // `path_names: { new: "sign_up" }` renames the segment of an action, the block's own (`get :cancel`) among them.
                 "path_names" => {
                     let Some(h) = value.as_hash_node() else {
                         return Err(IngestError::Unsupported { file: file.into(), message: format!("resources :{name_str} `path_names:` is not a literal Hash") });
@@ -5878,11 +5967,7 @@ fn ingest_resources_route(
                         let Some((action, named)) = pair else {
                             return Err(IngestError::Unsupported { file: file.into(), message: format!("resources :{name_str} `path_names:` entry is not a literal name") });
                         };
-                        if matches!(action.as_str(), "new" | "edit") {
-                            path_names.insert(Symbol::from(action.as_str()), named.trim_matches('/').to_string());
-                        } else if named != action {
-                            return Err(IngestError::Unsupported { file: file.into(), message: format!("resources :{name_str} `path_names: {{ {action}: {named:?} }}` renames a block action") });
-                        }
+                        path_names.insert(Symbol::from(action.as_str()), named.trim_matches('/').to_string());
                     }
                 }
                 "shallow" => {

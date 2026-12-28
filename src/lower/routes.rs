@@ -640,6 +640,8 @@ struct Nesting {
     /// `/:<singular>_<param>` — `resources :tasks, param: :task_id`
     /// gives its children `:task_task_id`, per Rails.
     param: String,
+    /// `path_names:`: the URL segment of an action, by its name.
+    path_names: indexmap::IndexMap<Symbol, String>,
 }
 
 /// True when `expr` is a `Rails.env.*` guard predicate (e.g. `Rails.env.local?`,
@@ -698,7 +700,7 @@ impl Ctx {
         let innermost = self.parents.last().filter(|parent| self.shallow && parent.has_id)?;
         let applies = match scope {
             ResourceScope::Member => true,
-            ResourceScope::Collection => false,
+            ResourceScope::Collection | ResourceScope::New => false,
             ResourceScope::Nested => self.shallow_depth > 0,
         };
         applies.then(|| Ctx {
@@ -794,6 +796,10 @@ impl Ctx {
     /// `scope path:` or `module:` is no part of a name.
     fn route_name(&self, part: Option<&str>, scope: Option<ResourceScope>) -> String {
         let parts = match (scope, self.parents.split_last()) {
+            (Some(ResourceScope::New), Some((innermost, outer))) => {
+                let outer: String = outer.iter().map(|n| format!("{}_", n.singular)).collect();
+                [part.map(str::to_string), Some(format!("new_{}{outer}{}", self.name_prefix, innermost.singular))]
+            }
             (Some(ResourceScope::Member | ResourceScope::Collection), Some((innermost, outer))) => {
                 let resource = if scope == Some(ResourceScope::Member) {
                     innermost.singular.clone()
@@ -1315,6 +1321,7 @@ fn collect_flat_routes(spec: &RouteSpec, out: &mut Vec<FlatRoute>, ctx: &Ctx) {
                         segment: segment.to_string(),
                         has_id: !*singular,
                         param: id_param.to_string(),
+                        path_names: path_names.clone(),
                     });
                     p
                 },
@@ -1710,6 +1717,8 @@ fn nest_path(
     // at `/rooms/:room_id/@:message_id`. Concatenating raw glued it onto
     // the id (`/rooms/:room_id@:message_id`) and the route never matched.
     let owned_path;
+    // `path_names: { activate: "ativar" }` names an action written bare, as Rails' `action_path` does.
+    let path = innermost.path_names.get(&Symbol::from(path)).map_or(path, String::as_str);
     let path: &str = if path.is_empty() || path.starts_with('/') {
         path
     } else {
@@ -1739,6 +1748,10 @@ fn nest_path(
         // `collection do get "search" end` → `/photos/search` (no id);
         // `get "/(:name)"` → `/photos(/:name)`, never a bare `/:name`.
         ResourceScope::Collection => (format!("{prefix}{parent_plural}{path}"), params),
+        ResourceScope::New => {
+            let new = innermost.path_names.get(&Symbol::from("new")).map_or("new", String::as_str);
+            (format!("{prefix}{parent_plural}/{new}{path}"), params)
+        }
         // Bare verb declared directly in the block, or a nested resource's
         // own actions: Rails nests under the parent's `/:<singular>_id`
         // — unless the parent is SINGULAR, which has no id to nest under.
@@ -1918,6 +1931,7 @@ mod tests {
             segment: plural.to_string(),
             has_id: true,
             param: "id".to_string(),
+            path_names: Default::default(),
         }]
     }
 

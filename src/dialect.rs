@@ -2591,6 +2591,9 @@ pub enum ResourceScope {
     /// Declared inside `collection do … end` — acts on the whole
     /// collection, no id segment (`/photos/search`).
     Collection,
+    /// Declared inside `new do … end` or `on: :new` — acts on a record
+    /// not saved yet, under the resource's `/new` (`/replies/new/preview`).
+    New,
 }
 
 impl ResourceScope {
