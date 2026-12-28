@@ -20,6 +20,18 @@ module Rows
   def self.once
     yield
   end
+
+  def self.wrapped
+    once { yield }
+  end
+
+  def self.choose(flag)
+    if flag
+      yield
+    else
+      yield
+    end
+  end
 end
 "#;
     let rbs = r#"
@@ -27,6 +39,8 @@ module Rows
   def self.transformed: (Array[Integer] values) { (Integer) -> Integer } -> Array[Integer]
   def self.twice: (Integer value) { (Integer) -> Integer } -> Integer
   def self.once: () { () -> String } -> String
+  def self.wrapped: () { () -> String } -> String
+  def self.choose: (bool flag) { () -> String } -> String
 end
 "#;
     let classes = parse_library_with_rbs(source, rbs, "rows.rb").unwrap();
@@ -44,6 +58,12 @@ fn main() {
     assert_eq!(twice(10, |value| value + 1), 12);
     let text = String::from("moved");
     assert_eq!(once(move || text), "moved");
+    let text = String::from("wrapped");
+    assert_eq!(wrapped(move || text), "wrapped");
+    for flag in [true, false] {
+        let text = String::from("chosen");
+        assert_eq!(choose(flag, move || text), "chosen");
+    }
 }
 "#,
     );

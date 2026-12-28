@@ -226,21 +226,37 @@ fn render_block_param_placeholder(name: &str) -> String {
 /// single-use blocks so callers can still move a captured value out.
 fn may_repeat_yield(body: &crate::expr::Expr) -> bool {
     use crate::expr::{Expr, ExprNode};
-    fn walk(e: &Expr, nested: bool, seen: &mut bool) -> bool {
-        if matches!(&*e.node, ExprNode::Yield { .. }) {
-            if nested || *seen {
-                return true;
+    // Upper bound along one path. A block attached to a helper such
+    // as once { yield } is not by itself evidence of iteration.
+    fn uses(e: &Expr) -> usize {
+        match &*e.node {
+            ExprNode::If { cond, then_branch, else_branch } => {
+                return uses(cond) + uses(then_branch).max(uses(else_branch));
             }
-            *seen = true;
+            ExprNode::Case { scrutinee, arms } => {
+                let mut guards = uses(scrutinee);
+                let mut most = guards;
+                for arm in arms {
+                    guards += arm.guard.as_ref().map_or(0, uses);
+                    most = most.max(guards + uses(&arm.body));
+                }
+                return most;
+            }
+            ExprNode::Send { recv: Some(recv), method, args, block: Some(block), .. }
+                if matches!(recv.ty.as_ref(), Some(Ty::Array { .. } | Ty::Hash { .. }))
+                    && (crate::emit::shared::row_block::yields_one_row(method.as_str())
+                        || matches!(method.as_str(), "each_with_index" | "reduce" | "inject")) =>
+            {
+                let outside = uses(recv) + args.iter().map(uses).sum::<usize>();
+                return outside + if uses(block) > 0 { 2 } else { 0 };
+            }
+            _ => {}
         }
-        let nested = nested || matches!(&*e.node, ExprNode::Lambda { .. } | ExprNode::While { .. });
-        let mut repeated = false;
-        e.node.for_each_child(&mut |child| {
-            repeated = repeated || walk(child, nested, seen);
-        });
-        repeated
+        let mut count = usize::from(matches!(&*e.node, ExprNode::Yield { .. }));
+        e.node.for_each_child(&mut |child| count += uses(child));
+        if count > 0 && matches!(&*e.node, ExprNode::While { .. }) { 2 } else { count }
     }
-    walk(body, false, &mut false)
+    uses(body) > 1
 }
 
 /// Render the `<name>: impl FnOnce(...) -> R` parameter that backs
