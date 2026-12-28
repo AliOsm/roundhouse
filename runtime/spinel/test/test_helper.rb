@@ -907,12 +907,30 @@ module ActiveJob
         ActiveJob.perform_held(only)
         return nil
       end
-      ActiveJob.run_enqueued
+      was_enqueue_only = ActiveJob.enqueue_only
+      ActiveJob.run_enqueued if was_enqueue_only
       begin
         block.call
       ensure
-        ActiveJob.enqueue_without_running
+        ActiveJob.enqueue_without_running if was_enqueue_only
       end
+    end
+
+    def assert_performed_jobs(count, only: [], except: [], &block)
+      before = @__jobs_from || 0
+      if block
+        before = ActiveJob.performed.length
+        perform_enqueued_jobs(only: only, &block)
+      end
+      slice = ActiveJob.performed[before..] || []
+      actual = slice.select { |name| (only.empty? || only.include?(name)) && !except.include?(name) }.length
+      return if actual == count
+      raise("assert_performed_jobs failed: expected #{count} " \
+            "job(s)#{only.empty? ? "" : " of #{only.join(", ")}"}, got #{actual}")
+    end
+
+    def assert_no_performed_jobs(only: [], except: [], &block)
+      assert_performed_jobs(0, only: only, except: except, &block)
     end
 
     # `assert_enqueued_with(job: RemoveBannedContentJob, args: [ user ])`.
@@ -2918,6 +2936,7 @@ module RequestDispatch
     @__flash = nil
     @__cookies = nil
     @__response = nil
+    @__answered_error = false
     @__host = nil
     @__https = false
     sync_url_origin
@@ -2958,6 +2977,7 @@ module RequestDispatch
   end
 
   def dispatch_request(method, path, params, headers = {}, as = nil, raw_env = {})
+    @__answered_error = false
     path = integration_request_path(path)
     # turbo-rails' `as: :turbo_stream` encoder: the params travel as
     # they are, and the request accepts a stream first, then HTML,
@@ -3045,17 +3065,21 @@ module RequestDispatch
       )
       if matched.nil?
         if Rails.application.config_test_show_exceptions == "rescuable"
+          @__answered_error = true
+          json = ActionDispatch::MimeNegotiation.json_format?("", last_segment.include?(".") ? last_segment.split(".").last.to_s : "",
+            asked_env.fetch("HTTP_ACCEPT", "").to_s, asked_env.fetch("HTTP_X_REQUESTED_WITH", "").to_s,
+            (as == :json || json_body?(headers)) ? "application/json" : "") || as == :json
           @__response = ActionResponse.new(
             status: 404,
-            body: "<h1>404 Not Found</h1>",
+            body: ActionDispatch::PublicExceptions.body(404, "Not Found", json),
             location: nil,
             flash: ActionDispatch::Flash.new,
             cookies: ActionController::CookieJar.new({}),
-            content_type: "text/html; charset=utf-8",
+            content_type: ActionDispatch::PublicExceptions.content_type(json),
             headers: {},
           )
           @response = @__response
-          next [404, { "Content-Type" => "text/html; charset=utf-8" }, [@__response.body]]
+          next [404, { "Content-Type" => ActionDispatch::PublicExceptions.content_type(json) }, [@__response.body]]
         end
         raise "No route matches #{method} #{path}"
       end
@@ -3228,7 +3252,7 @@ module RequestDispatch
     controller.request_format = :json if path_format == "json"
     controller.request_format = :turbo_stream if path_format == "turbo_stream"
     controller.request_format = :rss if path_format == "rss"
-    controller.request_format = :atom if path_format == "atom"
+    controller.request_format = ActionDispatch::MimeNegotiation.format_symbol(path_format, controller.request_format)
     if path_format.empty?
       controller.request_format = :json if req_format == :json
       controller.request_format = :rss if req_format == :rss
@@ -3240,13 +3264,26 @@ module RequestDispatch
     # URL pinned a format, and `respond_to` / an implicit render
     # negotiate over the header's formats, the path's extension first.
     accept = ""
-    raw_env.each { |k, v| accept = v.to_s if k.to_s == "HTTP_ACCEPT" }
-    headers.each { |k, v| accept = v.to_s if env_key(k.to_s) == "HTTP_ACCEPT" }
+    requested_with = ""
+    sent_type = ""
+    headers.each do |k, v|
+      name = env_key(k.to_s)
+      accept = v.to_s if name == "HTTP_ACCEPT"
+      requested_with = v.to_s if name == "HTTP_X_REQUESTED_WITH"
+      sent_type = v.to_s if name == "CONTENT_TYPE"
+    end
+    # After the headers, as the request's own env takes them.
+    raw_env.each do |k, v|
+      accept = v.to_s if k.to_s == "HTTP_ACCEPT"
+      requested_with = v.to_s if k.to_s == "HTTP_X_REQUESTED_WITH"
+      sent_type = v.to_s if k.to_s == "CONTENT_TYPE"
+    end
+    sent_type = "application/json" if as == :json
     controller.request_format = :turbo_stream if path_format.empty? && controller.request_format == :html && accept.include?("text/vnd.turbo-stream.html")
     controller.accepts_any_format = !accept.include?(",") && accept.split(";", 2)[0].to_s.strip == "*/*"
     controller.accept_header = accept
-    controller.accepted_format_names = ActionDispatch::MimeNegotiation.accepted_formats(accept)
-    controller.explicit_format = path_format
+    controller.accepted_format_names = ActionDispatch::MimeNegotiation.requested_formats(accept, requested_with, sent_type)
+    controller.explicit_format = ActionDispatch::MimeNegotiation.registered_name(path_format)
     controller.explicit_format_registered = path_format.empty? || !Mime[path_format].nil?
     # The request object, built the way the dispatcher builds it (see
     # `main.rb`'s `controller.request = ActionDispatch::Request.new(...)`).
@@ -3308,11 +3345,7 @@ module RequestDispatch
     if path_format.empty? && req_format.nil? && as.nil? && negotiated_format != "html" &&
        controller.respond_to?(:request_format) && controller.respond_to?(:request_format=) &&
        controller.request_format == :html
-      controller.request_format = :json if negotiated_format == "json"
-      controller.request_format = :turbo_stream if negotiated_format == "turbo_stream"
-      controller.request_format = :rss if negotiated_format == "rss"
-      controller.request_format = :xml if negotiated_format == "xml"
-      controller.request_format = :js if negotiated_format == "js"
+      controller.request_format = ActionDispatch::MimeNegotiation.format_symbol(negotiated_format, :html)
       controller.request_format = :all if negotiated_format == "*/*"
     end
     controller.request.session = controller.session
@@ -3404,6 +3437,7 @@ module RequestDispatch
     # (campfire's setting). `:all`'s 500 page is not modeled.
     rescues = Rails.application.config_test_show_exceptions != "none"
     handled_error = false
+    @__answered_error = false
     begin
       raise ActionController::BadRequest.new("Invalid JSON body") if bad_json && !defer_bad_json?
       if Db.in_lease?
@@ -3432,15 +3466,11 @@ module RequestDispatch
     rescue ActiveRecord::RecordNotFound, ActionController::RoutingError, AbstractController::ActionNotFound => e
       raise e unless rescues
       handled_error = true
-      if controller.request_format == :json
-        controller.render(%({"status":404,"error":"Not Found"}), status: 404, content_type: "application/json; charset=UTF-8")
-      else
-        controller.render("<h1>404 Not Found</h1>", status: 404, content_type: "text/html; charset=utf-8")
-      end
+      render_error(controller, 404, "Not Found")
     rescue ActionController::ParameterMissing, ActionController::BadRequest => e
       raise e if !rescues || e.is_a?(ActionController::ExpectedParameterMissing)
       handled_error = true
-      controller.render("<h1>400 Bad Request</h1>", status: 400, content_type: "text/html; charset=utf-8")
+      render_error(controller, 400, "Bad Request")
     rescue ActionController::UnknownFormat => e
       raise e unless rescues
       handled_error = true
@@ -3448,11 +3478,11 @@ module RequestDispatch
     rescue ActiveRecord::StaleObjectError => e
       raise e unless rescues
       handled_error = true
-      controller.render("<h1>409 Conflict</h1>", status: 409, content_type: "text/html; charset=utf-8")
+      render_error(controller, 409, "Conflict")
     rescue ActiveRecord::RecordInvalid, ActiveRecord::RecordNotSaved, ActionController::InvalidAuthenticityToken, ActionController::InvalidCrossOriginRequest => e
       raise e unless rescues
       handled_error = true
-      controller.render("<h1>422 Unprocessable Content</h1>", status: 422, content_type: "text/html; charset=utf-8")
+      render_error(controller, 422, "Unprocessable Content")
     end
     @__flash = controller.flash
     # Fold this response's Set-Cookie writes back into the browser.
@@ -3497,6 +3527,13 @@ module RequestDispatch
     @request = @__request
     @response = @__response
     @__response
+  end
+
+  def render_error(controller, status, reason)
+    @__answered_error = true
+    json = controller.request_format == :json
+    controller.render(ActionDispatch::PublicExceptions.body(status, reason, json), status: status, content_type: ActionDispatch::PublicExceptions.content_type(json))
+    nil
   end
 
   def dispatch_controller_action(controller, action)

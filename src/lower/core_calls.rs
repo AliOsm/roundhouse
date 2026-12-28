@@ -47,7 +47,7 @@ impl Pass {
         }
         for class in &mut app.library_classes {
             let declared = signatures.get(&class.name);
-            for method in &mut class.methods {
+            for method in class.methods_mut() {
                 self.method_tail(method, declared.and_then(|table| table.get(&method.name)));
             }
         }
@@ -231,6 +231,9 @@ impl Pass {
                 *method = Symbol::from(READ_OR_NIL);
             }
             ("pow", Some(Ty::Int | Ty::Float), [_], None) => *method = Symbol::from("**"),
+            ("entries", Some(Ty::Hash { .. }), [], None) => *method = Symbol::from("to_a"),
+            // Not `to_a`, which answers the Array itself.
+            ("entries", Some(Ty::Array { .. }), [], None) => *method = Symbol::from("dup"),
             ("*", Some(Ty::Array { .. }), [sep], None) if matches!(sep.ty, Some(Ty::Str)) => *method = Symbol::from("join"),
             ("sum", Some(Ty::Array { .. }), [], Some(b)) if !self.typescript && !self.crystal => {
                 let ExprNode::Lambda { body, .. } = &*b.node else { return };

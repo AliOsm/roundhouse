@@ -608,7 +608,7 @@ fn walk_stmt(stmt: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
             block: Some(block),
             ..
         } if is_template_iteration(method.as_str(), args) => {
-            let ExprNode::Lambda { params, rest_param, extra_params, block_locals, body, block_style, .. } = &*block.node else {
+            let ExprNode::Lambda { params, rest_param, extra_params, block_param, block_locals, body, block_style } = &*block.node else {
                 return vec![todo_io_append("each block shape", stmt.span)];
             };
             // Not walked when it writes no markup: the walk has no arm for `next`, and a statement block keeps its own.
@@ -630,7 +630,13 @@ fn walk_stmt(stmt: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
             };
             let mut inner_ctx = ViewCtx {
                 in_kept_block: true,
-                ..ctx.with_locals(params.iter().chain(extra_params.iter().map(|p| &p.name)).map(|p| p.as_str().to_string()))
+                ..ctx.with_locals(
+                    params
+                        .iter()
+                        .chain(extra_params.iter().map(|p| &p.name))
+                        .chain(block_param.iter())
+                        .map(|p| p.as_str().to_string()),
+                )
             };
             inner_ctx
                 .non_model_locals
@@ -645,7 +651,7 @@ fn walk_stmt(stmt: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
                 Span::synthetic(),
                 ExprNode::Lambda { rest_param: rest_param.clone(), extra_params: extra_params.clone(),
                     params: params.clone(),
-                    block_param: None,
+                    block_param: block_param.clone(),
                     block_locals: block_locals.clone(),
                     body: inner_body,
                     block_style: *block_style,
@@ -655,7 +661,7 @@ fn walk_stmt(stmt: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
             vec![Expr::new(
                 Span::synthetic(),
                 ExprNode::Send {
-                    recv: Some(recv.clone()),
+                    recv: Some(rewrite_helpers_in_expr(recv, ctx)),
                     method: method.clone(),
                     args: args.iter().map(|a| rewrite_helpers_in_expr(a, ctx)).collect(),
                     block: Some(block_lambda),
@@ -1587,7 +1593,9 @@ fn emit_io_append(arg: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
     // View-helper classifier: `link_to`, `dom_id`, `pluralize`,
     // `truncate`, `turbo_stream_from`, `content_for(:slot)`, …. The
     // classifier matches bare Sends (no recv, no block) only.
-    if let ExprNode::Send { recv: None, method, args: sa, block: None, parenthesized } = &*inner.node {
+    if let ExprNode::Send { recv: None, method, args: sa, block: None, parenthesized } = &*inner.node
+        && !is_app_helper_call(inner)
+    {
         if let Some(kind) = classify_template_helper(method.as_str(), sa, *parenthesized, ctx) {
             if let Some(call) = emit_view_helper_call(&kind, ctx) {
                 if let ViewHelperKind::LinkToIf { url, negate, .. } = &kind
@@ -2525,6 +2533,11 @@ fn coerce_to_s(expr: Expr) -> Expr {
     )
 }
 
+/// The app's own method answers this call of a helper's name (`ingest::helper_overrides`).
+pub(super) fn is_app_helper_call(e: &Expr) -> bool {
+    matches!(&*e.node, ExprNode::Send { recv: None, .. }) && e.decisions & crate::expr::APP_HELPER_CALL != 0
+}
+
 /// `classify_view_helper` for a bare Send in a template, except that a
 /// zero-arg Send without parens naming one of the view's locals is a
 /// read of it: a partial handed `csrf_meta_tags:` reads the caller's
@@ -2752,7 +2765,9 @@ pub(super) fn rewrite_helpers_in_expr(e: &Expr, ctx: &ViewCtx) -> Expr {
                     }
                 }
             }
-            if let Some(kind) = classify_template_helper(method.as_str(), args, *parenthesized, ctx) {
+            if !is_app_helper_call(e)
+                && let Some(kind) = classify_template_helper(method.as_str(), args, *parenthesized, ctx)
+            {
                 // Rails' `pluralize` returns a String that isn't html-safe,
                 // so inside a larger expression (`pluralize(n, w) + "!"`,
                 // `"#{pluralize(n, w)}"`, a `link_to` label) it is plain
@@ -2785,6 +2800,35 @@ pub(super) fn rewrite_helpers_in_expr(e: &Expr, ctx: &ViewCtx) -> Expr {
                     }
                     return call;
                 }
+            }
+            // Receiverless `link_to` / `button_to` / `content_tag` in expression
+            // position that declined inline expansion (e.g. dynamic URL or options
+            // inside `safe_join(items.map { |x| link_to(x.label, x.url, ...) })`):
+            // wrap the runtime fallback in `ViewHelpers.raw(...)` just like the
+            // inline arm above so `safe_join` / enclosing `<%= ... %>` does not
+            // double-escape the returned HTML tag.
+            if !is_app_helper_call(e)
+                && !args.is_empty()
+                && !ctx.is_local(method.as_str())
+                && !ctx.app_helper_names.contains(method.as_str())
+                && matches!(method.as_str(), "link_to" | "button_to" | "content_tag")
+            {
+                let rewritten_args = args.iter().map(|a| rewrite_helpers_in_expr(a, ctx)).collect();
+                let mut call = Expr::new(
+                    e.span,
+                    ExprNode::Send {
+                        recv: None,
+                        method: method.clone(),
+                        args: rewritten_args,
+                        block: None,
+                        parenthesized: *parenthesized,
+                    },
+                );
+                call.ty = e.ty.clone();
+                call.decisions |= e.decisions & crate::expr::ERASED_KEYWORD_SPLAT;
+                let mut safe = view_helpers_call("raw", vec![call]);
+                safe.inherit_span(e.span);
+                return safe;
             }
             // ERB can interpolate a route `_url` directly, not only as
             // the URL argument to link_to/button_to. Ground it at the
@@ -2992,6 +3036,8 @@ pub(super) fn rewrite_helpers_in_expr(e: &Expr, ctx: &ViewCtx) -> Expr {
     // A `**opts` argument the keyword lowering made positional stays a
     // splat on the Ruby emit (`expr::ERASED_KEYWORD_SPLAT`).
     out.decisions |= e.decisions & crate::expr::ERASED_KEYWORD_SPLAT;
+    // Not dropped: an argument walk rewrites the call once more, and would take it for Action View's.
+    out.decisions |= e.decisions & crate::expr::APP_HELPER_CALL;
     // Not a fresh, untyped node: a rebuilt `[]` the i18n lowering typed `Array[String]` would read as `Array[untyped]`
     out.ty = e.ty.clone();
     out.set_hint(*e.hint());
@@ -3057,7 +3103,8 @@ pub(super) fn record_segment_method(a: &Expr, ctx: &ViewCtx) -> Option<&'static 
 fn is_template_iteration(method: &str, args: &[Expr]) -> bool {
     match method {
         "each" | "each_with_index" | "reverse_each" | "each_pair" | "each_key" | "each_value" | "times" => args.is_empty(),
-        "each_slice" | "each_cons" | "each_with_object" | "upto" | "downto" | "step" => args.len() == 1,
+        "each_slice" | "each_cons" | "each_with_object" | "with_object" | "upto" | "downto" | "step" => args.len() == 1,
+        "with_index" => args.len() <= 1,
         _ => false,
     }
 }

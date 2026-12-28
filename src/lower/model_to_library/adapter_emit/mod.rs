@@ -65,16 +65,22 @@ pub(super) fn push_adapter_methods(
     writes_supplied_keys: bool,
 ) {
     let owner = &model.name;
+    let composite = crate::lower::composite_key::columns(model, table);
+    let row = composite.as_ref().map_or_else(|| eq_id_ivar(table), |columns| eq_key_in_database(table, columns));
     methods.push(synth_adapter_find_by_id(owner, table, schema, param_binds));
     methods.push(synth_adapter_all(owner, table, schema));
     methods.push(synth_adapter_last(owner, table, schema));
-    methods.push(synth_adapter_insert(owner, table, schema, writes_supplied_keys));
+    let mut insert = synth_adapter_insert(owner, table, schema, writes_supplied_keys);
+    if let Some(columns) = &composite {
+        answer_own_key(&mut insert, columns);
+    }
+    methods.push(insert);
     // A strict target's runtime counts no changed rows: `project` reports the model there.
     let locked = locking::lock_column(models, model, table).filter(|_| writes_supplied_keys);
     let mut writes = vec![
-        synth_adapter_update(owner, table, schema, writes_supplied_keys, locked),
-        synth_adapter_touch(owner, table, schema, locked),
-        synth_adapter_delete(owner, table, schema, locked),
+        synth_adapter_update(owner, table, schema, writes_supplied_keys, &row, locked),
+        synth_adapter_touch(owner, table, schema, &row, locked),
+        synth_adapter_delete(owner, table, schema, &row, locked),
     ];
     if let Some(column) = locked {
         locking::guard_writes(owner, &mut writes, column);
@@ -385,8 +391,8 @@ fn synth_adapter_insert(owner: &ClassId, table: &Table, schema: &Schema, writes_
         .map(|c| Assignment {
             column: c.name.clone(),
             value: match schema.persisted_computed_default(&table.name, c) {
-                Some(sql) => Value::SqlDefault { expr: storage_value(c), ty: value_type_for_column_in(schema, table, c), sql: sql.into() },
-                None => Value::Runtime { expr: storage_value(c), ty: value_type_for_column_in(schema, table, c) },
+                Some(sql) => Value::SqlDefault { expr: written_value(owner, c), ty: value_type_for_column_in(schema, table, c), sql: sql.into() },
+                None => Value::Runtime { expr: written_value(owner, c), ty: value_type_for_column_in(schema, table, c) },
             },
         })
         .collect();
@@ -397,9 +403,10 @@ fn synth_adapter_insert(owner: &ClassId, table: &Table, schema: &Schema, writes_
     // that leaves unused. PostgreSQL has neither a sequence nor a rowid to
     // read it from, so the insert reads nothing and answers 0 for the same
     // unused slot; one that returns generated or default columns returns
-    // 0 in the key's place (below).
+    // 0 in the key's place (below). Nor from one with a key of several
+    // columns, which its reader refuses: the save has them all.
     let keyless_on_postgres = key.is_none()
-        && table.primary_key_columns.is_empty()
+        && table.primary_key_columns.len() != 1
         && crate::emit::shared::schema_sql::Dialect::current() == crate::emit::shared::schema_sql::Dialect::Postgres;
     let insert = Insert {
         table: TableRef(table.name.clone()),
@@ -733,7 +740,7 @@ fn hydrate_generated_after_insert(
 /// another process changed since the record loaded keeps that write
 /// unless this record changed it too. The strict targets' runtime
 /// tracks no changes, so they keep the full-row write.
-fn synth_adapter_update(owner: &ClassId, table: &Table, schema: &Schema, partial: bool, locked: Option<&crate::schema::Column>) -> MethodDef {
+fn synth_adapter_update(owner: &ClassId, table: &Table, schema: &Schema, partial: bool, row: &Predicate, locked: Option<&crate::schema::Column>) -> MethodDef {
     // Same storage-ivar convention as `synth_adapter_insert`.
     let assignments: Vec<Assignment> = table
         .columns
@@ -741,7 +748,7 @@ fn synth_adapter_update(owner: &ClassId, table: &Table, schema: &Schema, partial
         .filter(|c| !c.primary_key && c.generated.is_none())
         .map(|c| Assignment {
             column: c.name.clone(),
-            value: Value::Runtime { expr: storage_value(c), ty: value_type_for_column_in(schema, table, c) },
+            value: Value::Runtime { expr: written_value(owner, c), ty: value_type_for_column_in(schema, table, c) },
         })
         .collect();
     let has_assignments = !assignments.is_empty();
@@ -749,7 +756,7 @@ fn synth_adapter_update(owner: &ClassId, table: &Table, schema: &Schema, partial
     let op = ArelOp::Update(Update {
         table: TableRef(table.name.clone()),
         assignments,
-        conditions: Some(locking::of_version(eq_id_ivar(table), table, locked)),
+        conditions: Some(locking::of_version(row.clone(), table, locked)),
     });
 
     MethodDef {
@@ -801,14 +808,14 @@ fn synth_adapter_update(owner: &ClassId, table: &Table, schema: &Schema, partial
 /// which a message's `belongs_to :room, touch: true` reaches — is
 /// overwritten with the stale in-memory value. A table without
 /// `updated_at` has nothing to write.
-fn synth_adapter_touch(owner: &ClassId, table: &Table, schema: &Schema, locked: Option<&crate::schema::Column>) -> MethodDef {
+fn synth_adapter_touch(owner: &ClassId, table: &Table, schema: &Schema, row: &Predicate, locked: Option<&crate::schema::Column>) -> MethodDef {
     let assignments: Vec<Assignment> = table
         .columns
         .iter()
         .filter(|c| (c.name.as_str() == "updated_at" || locked.is_some_and(|l| l.name == c.name)) && c.generated.is_none())
         .map(|c| Assignment {
             column: c.name.clone(),
-            value: Value::Runtime { expr: storage_value(c), ty: value_type_for_column_in(schema, table, c) },
+            value: Value::Runtime { expr: written_value(owner, c), ty: value_type_for_column_in(schema, table, c) },
         })
         .collect();
     // Not a touch of the version alone, which Rails makes on no table without a timestamp.
@@ -816,7 +823,7 @@ fn synth_adapter_touch(owner: &ClassId, table: &Table, schema: &Schema, locked: 
     let op = ArelOp::Update(Update {
         table: TableRef(table.name.clone()),
         assignments,
-        conditions: Some(locking::of_version(eq_id_ivar(table), table, locked)),
+        conditions: Some(locking::of_version(row.clone(), table, locked)),
     });
     MethodDef {
         visibility: crate::dialect::MethodVisibility::Public,
@@ -843,10 +850,10 @@ fn synth_adapter_touch(owner: &ClassId, table: &Table, schema: &Schema, locked: 
 
 /// `def _adapter_delete` — instance method; reads @id.
 /// See `synth_adapter_insert` for the receiver-rationale.
-fn synth_adapter_delete(owner: &ClassId, table: &Table, schema: &Schema, locked: Option<&crate::schema::Column>) -> MethodDef {
+fn synth_adapter_delete(owner: &ClassId, table: &Table, schema: &Schema, row: &Predicate, locked: Option<&crate::schema::Column>) -> MethodDef {
     let op = ArelOp::Delete(Delete {
         table: TableRef(table.name.clone()),
-        conditions: Some(locking::of_version(eq_id_ivar(table), table, locked)),
+        conditions: Some(locking::of_version(row.clone(), table, locked)),
     });
 
     MethodDef {
@@ -1048,55 +1055,39 @@ fn synth_adapter_reload(model: &Model, table: &Table, param: bool) -> MethodDef 
     // inline-escape, byte-identical to before.
     // The key column and its ivar, bound with the key's type — the same
     // column the visitor-emitted find/exists paths compare.
-    let key = key_column_name(table);
-    let (bind_method, escape_method) = match key_value_type(table) {
-        ValueType::Str => ("bind_text", "escape_string"),
-        _ => ("bind_int", "escape_int"),
+    let keys: Vec<(Symbol, ValueType)> = match crate::lower::composite_key::columns(model, table) {
+        Some(columns) => columns.iter().map(|c| (c.name.clone(), value_type_for_column(c))).collect(),
+        None => vec![(key_column_name(table), key_value_type(table))],
     };
-    let id_ivar = Expr::new(Span::synthetic(), ExprNode::Ivar { name: key.clone() });
-    let (sql_concat, bind_id) = if param {
-        // SQL: "SELECT <cols> FROM <table> WHERE <key> = ?" + " LIMIT 1"
-        let sql = arel_concat(vec![
-            arel_lit_str(format!(
-                "SELECT {} FROM {} WHERE {} = ",
-                cols_csv,
-                crate::naming::sql_ident(table.name.as_str()),
-                crate::naming::sql_ident(key.as_str())
-            )),
-            arel_lit_str("?".to_string()),
-            arel_lit_str(" LIMIT 1".to_string()),
-        ]);
-        // Db.bind_int(stmt, 1, @id) — or bind_text for a string key
-        let bind = arel_db_call(
-            &db,
-            bind_method,
-            vec![var_ref(&stmt), arel_lit_int(1), id_ivar],
-        );
-        (sql, Some(bind))
-    } else {
-        // SQL: "SELECT <cols> FROM <table> WHERE <key> = " + Db.escape_int(@id) + " LIMIT 1"
-        let sql_prefix = arel_lit_str(format!(
-            "SELECT {} FROM {} WHERE {} = ",
-            cols_csv,
-            crate::naming::sql_ident(table.name.as_str()),
-            crate::naming::sql_ident(key.as_str())
-        ));
-        let escape_id = Expr::new(
-            Span::synthetic(),
-            ExprNode::Send {
-                recv: Some(Expr::new(
-                    Span::synthetic(),
-                    ExprNode::Const { path: vec![Symbol::from("Db")] },
-                )),
-                method: Symbol::from(escape_method),
-                args: vec![id_ivar],
-                block: None,
-                parenthesized: true,
-            },
-        );
-        let sql_suffix = arel_lit_str(" LIMIT 1".to_string());
-        (arel_concat(vec![sql_prefix, escape_id, sql_suffix]), None)
-    };
+    let mut segments = Vec::new();
+    let mut bind_ids = Vec::new();
+    let null_safe = crate::emit::shared::schema_sql::Dialect::current().null_safe_eq();
+    for (i, (key, ty)) in keys.iter().enumerate() {
+        let (bind_method, escape_method) = match ty {
+            ValueType::Str => ("bind_text", "escape_string"),
+            ValueType::StrOpt => ("bind_text_opt", "escape_string_opt"),
+            ValueType::IntOpt => ("bind_int_opt", "escape_int_opt"),
+            _ => ("bind_int", "escape_int"),
+        };
+        let column = crate::naming::sql_ident(key.as_str());
+        let equals = if keys.len() > 1 && matches!(ty, ValueType::StrOpt | ValueType::IntOpt) { null_safe } else { "=" };
+        segments.push(arel_lit_str(if i == 0 {
+            format!("SELECT {} FROM {} WHERE {column} {equals} ", cols_csv, crate::naming::sql_ident(table.name.as_str()))
+        } else {
+            format!(" AND {column} {equals} ")
+        }));
+        let id_ivar = Expr::new(Span::synthetic(), ExprNode::Ivar { name: key.clone() });
+        if param {
+            // SQL: "SELECT <cols> FROM <table> WHERE <key> = ?" + " LIMIT 1", then Db.bind_int(stmt, 1, @id)
+            segments.push(arel_lit_str("?".to_string()));
+            bind_ids.push(arel_db_call(&db, bind_method, vec![var_ref(&stmt), arel_lit_int(i as i64 + 1), id_ivar]));
+        } else {
+            // SQL: "SELECT <cols> FROM <table> WHERE <key> = " + Db.escape_int(@id) + " LIMIT 1"
+            segments.push(arel_db_call(&db, escape_method, vec![id_ivar]));
+        }
+    }
+    segments.push(arel_lit_str(" LIMIT 1".to_string()));
+    let sql_concat = arel_concat(segments);
 
     // stmt = Db.prepare(sql)
     let stmt_assign = arel_assign(
@@ -1165,9 +1156,7 @@ fn synth_adapter_reload(model: &Model, table: &Table, param: bool) -> MethodDef 
     // clear assoc loaded ; stmt = prepare ; [bind] ; if step? {…} ; finalize ; self
     let mut body_exprs = clear_assoc;
     body_exprs.push(stmt_assign);
-    if let Some(bind) = bind_id {
-        body_exprs.push(bind);
-    }
+    body_exprs.extend(bind_ids);
     body_exprs.push(if_expr);
     body_exprs.push(finalize);
     body_exprs.push(self_ref);
@@ -1407,7 +1396,7 @@ fn supplied_key_insert(owner: &ClassId, table: &Table, schema: &Schema, key: &cr
         .filter(|c| c.generated.is_none())
         .map(|c| Assignment {
             column: c.name.clone(),
-            value: Value::Runtime { expr: storage_value(c), ty: value_type_for_column_in(schema, table, c) },
+            value: Value::Runtime { expr: written_value(owner, c), ty: value_type_for_column_in(schema, table, c) },
         })
         .collect();
     let insert = Insert { table: TableRef(table.name.clone()), assignments, returns_rowid: false };
@@ -1484,6 +1473,55 @@ fn eq_id_ivar(table: &Table) -> Predicate {
         ColRef { table: TableRef(table.name.clone()), column: key_column_name(table) },
         Value::Runtime { expr: ivar_ref(&key_column_name(table)), ty: key_value_type(table) },
     )
+}
+
+/// The row a record with a composite key was read from: its key columns as the database has them, since the record may
+/// have been given others to write.
+fn eq_key_in_database(table: &Table, columns: &[&crate::schema::Column]) -> Predicate {
+    let part = |column: &&crate::schema::Column| {
+        let name = Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Str { value: column.name.as_str().to_string() } });
+        let expr = Expr::new(
+            Span::synthetic(),
+            ExprNode::Send { recv: None, method: Symbol::from("attribute_in_database"), args: vec![name], block: None, parenthesized: true },
+        );
+        let at = ColRef { table: TableRef(table.name.clone()), column: column.name.clone() };
+        let value = Value::Runtime { expr, ty: value_type_for_column(column) };
+        if column.refuses_null() { Predicate::Eq(at, value) } else { Predicate::NullSafeEq(at, value) }
+    };
+    let mut parts = columns.iter().map(part);
+    let first = parts.next().expect("a composite key has columns");
+    parts.fold(first, |all, next| Predicate::And(Box::new(all), Box::new(next)))
+}
+
+/// The insert of a record with a composite key answers that key, where the save assigns what an insert answers to `id`.
+fn answer_own_key(insert: &mut MethodDef, columns: &[&crate::schema::Column]) {
+    let id = Expr::new(Span::synthetic(), ExprNode::Send { recv: None, method: Symbol::from("id"), args: vec![], block: None, parenthesized: false });
+    let written = std::mem::replace(&mut insert.body, super::nil_lit());
+    insert.body = super::seq(vec![written, id]);
+    insert.signature = Some(fn_sig(vec![], crate::lower::composite_key::key_ty(columns)));
+}
+
+/// [`storage_value`], checked where the column's `limit:` is narrower than the database's own integer.
+fn written_value(owner: &ClassId, col: &crate::schema::Column) -> Expr {
+    let value = storage_value(col);
+    let postgres = crate::emit::shared::schema_sql::Dialect::current() == crate::emit::shared::schema_sql::Dialect::Postgres;
+    let Some(bytes) = col.declared_bytes(postgres).filter(|_| !col.primary_key && !col.array) else { return value };
+    // Not at the writer: Rails takes any number there, and raises as the row is written.
+    let checked = Expr::new(
+        Span::synthetic(),
+        ExprNode::Send {
+            recv: Some(Expr::new(Span::synthetic(), ExprNode::Const { path: owner.0.as_str().split("::").map(Symbol::from).collect() })),
+            method: Symbol::from("_within_bytes"),
+            args: vec![value.clone(), arel_lit_int(bytes)],
+            block: None,
+            parenthesized: true,
+        },
+    );
+    let unset = Expr::new(
+        Span::synthetic(),
+        ExprNode::Send { recv: Some(value.clone()), method: Symbol::from("nil?"), args: Vec::new(), block: None, parenthesized: false },
+    );
+    Expr::new(Span::synthetic(), ExprNode::If { cond: unset, then_branch: value, else_branch: checked })
 }
 
 /// The value a write binds for the column: its storage ivar, or for a

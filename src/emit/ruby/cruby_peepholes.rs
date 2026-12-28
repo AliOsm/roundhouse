@@ -56,7 +56,7 @@ pub(super) fn apply(
         let own_dt_cols = model_dt_cols.get(&lc.name);
         let is_ar_model = is_models || model_names.contains(lc.name.0.as_str());
 
-        for method in &mut lc.methods {
+        for method in lc.methods_mut() {
             let uses_last_match = expr_reads_last_match(&method.body);
             rewrite_peepholes(
                 &mut method.body,
@@ -479,7 +479,7 @@ fn escape_regex_literal(s: &str) -> String {
 /// whose behavior on String inputs is identically `x.strip.downcase`.
 fn collect_strip_downcase_class_methods(lc: &LibraryClass) -> HashSet<String> {
     let mut out = HashSet::default();
-    for m in &lc.methods {
+    for m in lc.methods() {
         if m.receiver != MethodReceiver::Class || m.params.len() != 1 || m.block_param.is_some() {
             continue;
         }
@@ -1442,7 +1442,7 @@ fn memoize_pure_scan_class_methods(lc: &mut LibraryClass) {
     let mut changed = true;
     while changed {
         changed = false;
-        for m in &lc.methods {
+        for m in lc.methods() {
             if m.receiver != MethodReceiver::Class || pure_names.contains(m.name.as_str()) {
                 continue;
             }
@@ -1456,7 +1456,7 @@ fn memoize_pure_scan_class_methods(lc: &mut LibraryClass) {
         return;
     }
 
-    for m in &mut lc.methods {
+    for m in lc.methods_mut() {
         if m.receiver != MethodReceiver::Class || !pure_names.contains(m.name.as_str()) {
             continue;
         }

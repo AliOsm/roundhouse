@@ -30,7 +30,11 @@ ActiveRecord::Schema.define(version: 1) do
     t.datetime "created_at"
     t.datetime "updated_at"
   end
-  create_table "parts", primary_key: "key", force: :cascade do |t|
+  create_table "bolts", primary_key: "code", force: :cascade do |t|
+    t.string "name"
+  end
+  create_table "parts", force: :cascade do |t|
+    t.integer "key"
     t.string "name"
   end
   create_table "items", force: :cascade do |t|

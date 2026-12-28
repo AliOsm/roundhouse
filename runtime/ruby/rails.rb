@@ -811,9 +811,11 @@ module Rails
 
     def message_verifier(verifier_name)
       salt = verifier_name.to_s
-      return MESSAGE_VERIFIERS[salt] if MESSAGE_VERIFIERS.key?(salt)
-      verifier = ActiveSupport::MessageVerifier.new(ActionController::MessageVerifier.derive_key(secret_key_base, salt))
-      MESSAGE_VERIFIERS[salt] = verifier
+      secret = secret_key_base
+      cache_key = salt + "\0" + secret
+      return MESSAGE_VERIFIERS[cache_key] if MESSAGE_VERIFIERS.key?(cache_key)
+      verifier = ActiveSupport::MessageVerifier.new(ActionController::MessageVerifier.derive_key(secret, salt))
+      MESSAGE_VERIFIERS[cache_key] = verifier
       verifier
     end
 
@@ -830,7 +832,7 @@ module Rails
     # where Rails' `url_for` never reads it.
     def request_url_host
       req = ActionController::Current.request
-      req.nil? ? "localhost" : req.host
+      req.nil? ? "localhost" : req.raw_host_with_port
     end
 
     # Scheme for the same helpers, `://` included: the request's, as

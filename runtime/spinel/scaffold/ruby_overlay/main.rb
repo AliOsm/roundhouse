@@ -66,19 +66,15 @@ module Main
     @route_table ||= ([RouteTable.root] + RouteTable.table + ActiveStorage::Routes.table).freeze
   end
 
-  # A 404 the app did not rescue (no route, ActionNotFound,
-  # RecordNotFound), answered as Rails' production exceptions app
-  # (ActionDispatch::PublicExceptions) does: `{"status":404,"error":
-  # "Not Found"}` when the request's format is JSON
-  # (ActionDispatch::MimeNegotiation.json_format?), the HTML page
-  # otherwise. The spinel twin is `Main.render_not_found`.
-  def self.not_found_response(format_param, path, request, env)
-    extension = path.end_with?(".json") ? "json" : ""
-    if ActionDispatch::MimeNegotiation.json_format?(format_param, extension,
-         request.fetch(:accept, "").to_s, env["HTTP_X_REQUESTED_WITH"].to_s, env["CONTENT_TYPE"].to_s)
-      return [404, %({"status":404,"error":"Not Found"}), "application/json; charset=UTF-8", nil, {}, {}, {}, {}, {}]
-    end
-    [404, "<h1>404 Not Found</h1>", "text/html; charset=utf-8", nil, {}, {}, {}, {}, {}]
+  # An error the app did not rescue (no route, RecordNotFound, a missing
+  # param), answered as Rails' production exceptions app does: a JSON
+  # document when the request's format is JSON
+  # (ActionDispatch::MimeNegotiation.json_format?), the app's page
+  # otherwise. The spinel twin is `Main.render_error`.
+  def self.error_response(status, reason, format_param, path, request, env)
+    json = ActionDispatch::MimeNegotiation.json_format?(format_param, path.to_s.end_with?(".json") ? "json" : "",
+      request.fetch(:accept, "").to_s, env["HTTP_X_REQUESTED_WITH"].to_s, env["CONTENT_TYPE"].to_s)
+    [status, ActionDispatch::PublicExceptions.body(status, reason, json), ActionDispatch::PublicExceptions.content_type(json), nil, {}, {}, {}, {}, {}]
   end
 
   # `endpoint` is a controller and the action an endpoint runs (`Controller.action(name)`, `Main.run_endpoint`), in
@@ -145,7 +141,10 @@ module Main
       end
       unless rack_bypass_bad_request
         env["roundhouse.declined"] = true unless env["roundhouse.actions"].nil?
-        return [400, "<h1>400 Bad Request</h1>", "text/html; charset=utf-8", nil, {}, {}, {}, {}, {}]
+        # The path's extension is the routed format: a query that does not parse leaves no params to hold it.
+        extension = File.extname(request[:path].to_s).delete_prefix(".")
+        pinned = Mime[extension].nil? ? request[:params].to_h["format"].to_s : extension
+        return error_response(400, "Bad Request", pinned, request[:path], request, env)
       end
     end
 
@@ -210,11 +209,11 @@ module Main
     end
     if matched.nil?
       if rack_bypass_bad_request
-        return [400, "<h1>400 Bad Request</h1>", "text/html; charset=utf-8", nil, {}, {}, {}, {}, {}]
+        return error_response(400, "Bad Request", request[:params].to_h["format"].to_s, request_path, request, env)
       end
       # No route: the format is the `?format=` param, a trusted Accept,
-      # or the path's extension (Main.not_found_response).
-      return not_found_response(request[:params]["format"].to_s, request_path, request, env)
+      # or the path's extension (Main.error_response).
+      return error_response(404, "Not Found", request[:params]["format"].to_s, request_path, request, env)
     end
     if matched.controller == :__rh_rack_endpoint && RouteTable.respond_to?(:rack_endpoint)
       allowed_rack = env["roundhouse.actions"]
@@ -251,7 +250,7 @@ module Main
       return [rk_status.to_i, rk_text, rk_ct, rk_loc, {}, rk_extra, {}, {}, {}, {}]
     end
     if rack_bypass_bad_request
-      return [400, "<h1>400 Bad Request</h1>", "text/html; charset=utf-8", nil, {}, {}, {}, {}, {}]
+      return error_response(400, "Bad Request", request[:params].to_h["format"].to_s, request_path, request, env)
     end
     # A `(.:format)` EXTENSION the router stripped off the path
     # (`/rooms/3/refresh.turbo_stream`). The `.json` sniff above runs
@@ -370,7 +369,7 @@ module Main
 
     controller.request_method = request[:method]
     controller.request_path   = request[:path]
-    controller.request_format = request_format
+    controller.request_format = ActionDispatch::MimeNegotiation.format_symbol(explicit_format, request_format)
     # Raw query for path-option redirects that keep it (`query_string` on
     # the controller — every target's dispatcher sets the same slot).
     qs = (env["QUERY_STRING"] || request.fetch(:query_string, "")).to_s
@@ -381,8 +380,8 @@ module Main
     accept = request.fetch(:accept, "").to_s
     controller.accepts_any_format = !accept.include?(",") && accept.split(";", 2)[0].to_s.strip == "*/*"
     controller.accept_header = accept
-    controller.accepted_format_names = ActionDispatch::MimeNegotiation.accepted_formats(accept)
-    controller.explicit_format = explicit_format
+    controller.accepted_format_names = ActionDispatch::MimeNegotiation.requested_formats(accept, env["HTTP_X_REQUESTED_WITH"].to_s, env["CONTENT_TYPE"].to_s)
+    controller.explicit_format = ActionDispatch::MimeNegotiation.registered_name(explicit_format)
     controller.explicit_format_registered = explicit_format.empty? || !Mime[explicit_format].nil?
     # Rails' `Vary: Accept` on a render whose format came from the Accept
     # header (runtime/action_dispatch/mime_negotiation.rb), as the spinel
@@ -403,11 +402,7 @@ module Main
        controller.respond_to?(:request_format) && controller.respond_to?(:request_format=) &&
        controller.request_format == :html
       first_accepted = controller.accepted_format_names.first
-      controller.request_format = :json if first_accepted == "json"
-      controller.request_format = :turbo_stream if first_accepted == "turbo_stream"
-      controller.request_format = :rss if first_accepted == "rss"
-      controller.request_format = :xml if first_accepted == "xml"
-      controller.request_format = :js if first_accepted == "js"
+      controller.request_format = ActionDispatch::MimeNegotiation.format_symbol(first_accepted.to_s, :html)
     end
     # Not read back from the controller: Devise's FailureApp delegates `flash` to the request.
     controller.request.flash = flash
@@ -430,6 +425,9 @@ module Main
     # A hosted action consumes inbound flash even when a rescue below
     # returns early. Normal completion replaces this with the next flash.
     env["roundhouse.flash.out"] = {} if host_flash && !host_flash.empty?
+    # The routed format (extension, route default) is the `format`
+    # param; an html one may still name `?format=`.
+    error_format = request_format == :html ? merged["format"].to_s : request_format.to_s
     begin
       # Not the class name built per request: only a start_processing / process_action listener reads it.
       processing = ActiveSupport::Notifications.process_listening? ? ActiveSupport::Notifications.start_processing(controller.class.name, matched.action.to_s) : 0.0
@@ -447,10 +445,7 @@ module Main
         ActiveSupport::Notifications.process_action(controller.class.name, matched.action.to_s, processing, controller, action_exception) unless processing == 0.0
       end
     rescue ActiveRecord::RecordNotFound, ActionController::RoutingError, AbstractController::ActionNotFound
-      # The routed format (extension, route default) is the `format`
-      # param; an html one may still name `?format=`.
-      format_param = request_format == :html ? merged["format"].to_s : request_format.to_s
-      return not_found_response(format_param, request_path, request, env)
+      return error_response(404, "Not Found", error_format, request_path, request, env)
     rescue ActionController::ParameterMissing, ActionController::BadRequest,
            ActionDispatch::Http::Parameters::ParseError => error
       # Rails 8 `params.expect!` raises `ExpectedParameterMissing < ParameterMissing`,
@@ -463,17 +458,17 @@ module Main
       # turn a subclass into the framework's exact exception class.
       raise if Kernel.instance_method(:is_a?).bind_call(error, FrameworkParseError) &&
                !Kernel.instance_method(:instance_of?).bind_call(error, FrameworkParseError)
-      return [400, "<h1>400 Bad Request</h1>", "text/html; charset=utf-8", nil, {}, {}, {}, {}, {}]
+      return error_response(400, "Bad Request", error_format, request_path, request, env)
     rescue ActionController::UnknownFormat
       # A `respond_to` none of whose arms answers the request's format:
       # Rails' rescue_responses answer :not_acceptable, and
       # PublicExceptions renders the status page in the requested format.
       return [406, controller.unacceptable_body, controller.unacceptable_content_type, nil, {}, {}, {}, {}, {}]
     rescue ActiveRecord::StaleObjectError
-      return [409, "<h1>409 Conflict</h1>", "text/html; charset=utf-8", nil, {}, {}, {}, {}, {}]
+      return error_response(409, "Conflict", error_format, request_path, request, env)
     rescue ActiveRecord::RecordInvalid, ActiveRecord::RecordNotSaved, ActionController::InvalidAuthenticityToken, ActionController::InvalidCrossOriginRequest
       # Not a 500: Rails' rescue_responses answer these with 422.
-      return [422, "<h1>422 Unprocessable Content</h1>", "text/html; charset=utf-8", nil, {}, {}, {}, {}, {}]
+      return error_response(422, "Unprocessable Content", error_format, request_path, request, env)
     rescue ActionController::UnknownFormat
       # Rails' rescue_responses answer it with 406; the default app ships no public/406.html, so the body is empty.
       return [406, "", "text/html; charset=utf-8", nil, {}, {}, {}, {}, {}]

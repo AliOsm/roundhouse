@@ -523,7 +523,7 @@ pub(crate) fn lower_controllers_with_arel_views_assocs_routes_and_relation_slots
     crate::timings::phase("lower: controllers jbuilder sigs", || {
         for lc in crate::lower::jbuilder_signature_classes(views, &app_stub) {
         let info = classes.entry(lc.name.clone()).or_default();
-        for m in &lc.methods {
+        for m in lc.methods() {
             if let Some(sig) = &m.signature {
                 if matches!(m.receiver, MethodReceiver::Class) {
                     info.class_methods.insert(m.name.clone(), sig.clone());
@@ -540,7 +540,7 @@ pub(crate) fn lower_controllers_with_arel_views_assocs_routes_and_relation_slots
         if last != raw {
             let alias_id = ClassId(Symbol::from(last));
             let entry = classes.entry(alias_id).or_default();
-            for m in &lc.methods {
+            for m in lc.methods() {
                 if let Some(sig) = &m.signature {
                     if matches!(m.receiver, MethodReceiver::Class) {
                         entry.class_methods.insert(m.name.clone(), sig.clone());
@@ -715,17 +715,16 @@ pub(crate) fn lower_controllers_with_arel_views_assocs_routes_and_relation_slots
         let mut lc = LibraryClass {
             parent: controller.parent.clone(),
             parent_span: controller.parent_span,
-            methods,
-            constants: collect_class_constants(controller),
             ran: {
                 let mut ran = class_variables(controller);
+                ran.add_constants(collect_class_constants(controller));
                 ran.take_calls(collect_delegate_calls(controller));
                 ran
             },
             ..LibraryClass::new(controller.name.clone())
-        };
+        }.with_methods(methods);
         let forwarders = crate::ingest::delegate::expand_delegates_in_class(&mut lc);
-        lc.methods.extend(forwarders);
+        lc.add_methods(forwarders);
         out.push(lc);
     }
     // Type-check synthesized Params class method bodies with a per-class
@@ -753,7 +752,7 @@ pub(crate) fn lower_controllers_with_arel_views_assocs_routes_and_relation_slots
             );
             params_ivars.insert(self::params::multiparameter_unsupported_field(), Ty::Bool);
         }
-        for method in &mut params_lc.methods {
+        for method in params_lc.methods_mut() {
             crate::lower::typing::type_method_body(method, &classes, &params_ivars);
         }
     }
@@ -797,17 +796,16 @@ pub fn lower_controller_to_library_class(controller: &Controller) -> LibraryClas
     let mut lc = LibraryClass {
         parent: controller.parent.clone(),
         parent_span: controller.parent_span,
-        methods,
-        constants: collect_class_constants(controller),
         ran: {
             let mut ran = class_variables(controller);
+            ran.add_constants(collect_class_constants(controller));
             ran.take_calls(collect_delegate_calls(controller));
             ran
         },
         ..LibraryClass::new(controller.name.clone())
-    };
+    }.with_methods(methods);
     let forwarders = crate::ingest::delegate::expand_delegates_in_class(&mut lc);
-    lc.methods.extend(forwarders);
+    lc.add_methods(forwarders);
     lc
 }
 
@@ -1623,9 +1621,7 @@ fn build_methods(
     // Nor in a controller that dispatches inherited actions: inlining only
     // reaches own `publics`, so an inherited action (such as `HealthController
     // < Rails::HealthController` inheriting `#show`) would miss own filters.
-    let has_descendants = all_controllers
-        .iter()
-        .any(|c| ancestor_chain(c, all_controllers).iter().any(|p| p.name == controller.name));
+    let has_descendants = has_subclasses(controller, all_controllers);
     // Nor behind a user `process_action` hook: it can hand `super` another action, while Rails still selects the
     // filters by the routed one, so a filter spliced into the routed action's body would not run.
     // Only a hook that may hand super another action keeps its own filters out of the bodies; one that passes the
@@ -1811,9 +1807,7 @@ fn build_methods(
     let pa_ancestors = ancestor_chain(controller, all_controllers);
     let ancestor_has_pa = pa_ancestors.iter().any(|c| has_user_pa(c));
     let self_has_pa = has_user_pa(controller);
-    let has_descendants = all_controllers
-        .iter()
-        .any(|c| ancestor_chain(c, all_controllers).iter().any(|p| p.name == controller.name));
+    let has_descendants = has_subclasses(controller, all_controllers);
     let wrapped_pa = self_has_pa || ancestor_has_pa;
     let chained_pa = wrapped_pa && (ancestor_has_pa || has_descendants);
 
@@ -2178,20 +2172,17 @@ fn build_methods(
     // Specialize `controller_name` / `controller_path` as string
     // literals so Base does not need `self.class.to_s` reflection or
     // an ActiveSupport char-walk that several AOT string emits cannot
-    // host yet. Upsert (retain + push) so a source-defined method of
-    // the same name cannot leave a duplicate MethodDef.
-    upsert_controller_string_method(
-        &mut methods,
-        controller,
-        "controller_name",
-        &crate::analyze::controller_name_of(&controller.name),
-    );
-    upsert_controller_string_method(
-        &mut methods,
-        controller,
-        "controller_path",
-        &crate::analyze::controller_view_prefix(&controller.name),
-    );
+    // host yet.
+    // Not over the app's own (`def controller_name = params[:controller].camelize`), nor below one it inherits.
+    for (name, value) in [
+        ("controller_name", crate::analyze::controller_name_of(&controller.name)),
+        ("controller_path", crate::analyze::controller_view_prefix(&controller.name)),
+    ] {
+        let own = |c: &Controller| c.actions().any(|a| a.name.as_str() == name);
+        if !own(controller) && !ancestor_chain(controller, all_controllers).into_iter().any(own) {
+            methods.push(synthesize_controller_string_method(controller, name, &value));
+        }
+    }
 
     methods
 }
@@ -2251,18 +2242,6 @@ fn controller_json_escape(controller: &Controller, all: &[Controller]) -> Result
         return Err(controller_provenance_span(controller).unwrap_or_default());
     }
     Ok(predicate.or(getter).or(assigned))
-}
-
-/// Replace any prior def of `name`, then push the AOT string-literal
-/// override — duplicate MethodDefs break several emitters.
-fn upsert_controller_string_method(
-    methods: &mut Vec<MethodDef>,
-    controller: &Controller,
-    name: &str,
-    value: &str,
-) {
-    methods.retain(|m| m.name.as_str() != name);
-    methods.push(synthesize_controller_string_method(controller, name, value));
 }
 
 /// A real span in this controller's source file — same provenance rule
@@ -3301,6 +3280,13 @@ fn formats_only_render_template(
     Some(first.name.clone())
 }
 
+/// The routed action's name under a controller's own `action_name` (`lower::params_permit`).
+fn reads_ivar(body: &Expr, name: &Symbol) -> bool {
+    let mut found = matches!(&*body.node, ExprNode::Ivar { name: n } if n == name);
+    body.node.for_each_child(&mut |c| found = found || reads_ivar(c, name));
+    found
+}
+
 /// Does this body call `name` with no receiver (or on `self`)?
 fn body_calls_method(body: &Expr, name: &Symbol) -> bool {
     let hit = matches!(
@@ -3488,11 +3474,8 @@ fn actions_reached_by_super(
 ) -> crate::det::HashSet<Symbol> {
     let mut out = crate::det::HashSet::default();
     let defines = |name: &Symbol| controller.actions().any(|a| &a.name == name);
-    for sub in all {
+    for sub in descendants(controller, all) {
         if sub.name == controller.name {
-            continue;
-        }
-        if !ancestor_chain(sub, all).iter().any(|c| c.name == controller.name) {
             continue;
         }
         for a in sub.actions() {
@@ -3526,9 +3509,9 @@ fn body_calls_super(body: &Expr) -> bool {
 /// transitively — where a template the controller's own views lack may
 /// still live (`rewrite_render_to_views`' subclass hook).
 fn inheritor_view_modules(controller: &Controller, all: &[Controller]) -> Vec<String> {
-    all.iter()
+    descendants(controller, all)
+        .into_iter()
         .filter(|c| c.name != controller.name)
-        .filter(|c| ancestor_chain(c, all).iter().any(|p| p.name == controller.name))
         .filter_map(views_module_name)
         .collect()
 }
@@ -3548,9 +3531,47 @@ fn ancestor_view_modules(controller: &Controller, all: &[Controller]) -> Vec<Str
 
 /// Every method name a controller below this one defines (its own or a concern's): an inherited action
 /// calling one of these by name runs that subclass's definition on the subclass's routes.
-pub(super) fn descendant_method_names(controller: &Controller, all: &[Controller]) -> crate::det::HashSet<Symbol> {
+pub(super) fn has_subclasses(controller: &Controller, all: &[Controller]) -> bool {
+    all.iter().any(|c| c.name == controller.name)
+        && all.iter().any(|c| c.parent.as_ref() == Some(&controller.name))
+}
+
+pub(super) fn descendants<'a>(controller: &Controller, all: &'a [Controller]) -> Vec<&'a Controller> {
+    if !has_subclasses(controller, all) {
+        return Vec::new();
+    }
+    let mut first_by_name: crate::det::HashMap<&ClassId, *const Controller> = crate::det::HashMap::default();
+    let mut by_parent: crate::det::HashMap<&ClassId, Vec<&'a Controller>> = crate::det::HashMap::default();
+    for c in all {
+        first_by_name.entry(&c.name).or_insert(c as *const Controller);
+        if let Some(pid) = c.parent.as_ref() {
+            by_parent.entry(pid).or_default().push(c);
+        }
+    }
+    let mut seen_names: crate::det::HashSet<&ClassId> = crate::det::HashSet::default();
+    let mut found: crate::det::HashSet<*const Controller> = crate::det::HashSet::default();
+    let mut queue: Vec<&ClassId> = vec![&controller.name];
+    seen_names.insert(&controller.name);
+    while let Some(cur) = queue.pop() {
+        if let Some(children) = by_parent.get(cur) {
+            for &child in children {
+                found.insert(child as *const Controller);
+                if first_by_name.get(&child.name) == Some(&(child as *const Controller))
+                    && seen_names.insert(&child.name)
+                {
+                    queue.push(&child.name);
+                }
+            }
+        }
+    }
     all.iter()
-        .filter(|c| ancestor_chain(c, all).iter().any(|p| p.name == controller.name))
+        .filter(|c| found.contains(&(*c as *const Controller)))
+        .collect()
+}
+
+pub(super) fn descendant_method_names(controller: &Controller, all: &[Controller]) -> crate::det::HashSet<Symbol> {
+    descendants(controller, all)
+        .into_iter()
         .flat_map(|c| c.actions().map(|a| a.name.clone()))
         .collect()
 }
@@ -3593,7 +3614,8 @@ fn reads_action_name(
     partials: &PartialMap,
 ) -> bool {
     let action_name = Symbol::from("action_name");
-    let reads = |e: &Expr| body_calls_method(e, &action_name);
+    let overridden = all.iter().any(|c| c.actions().any(|a| a.name == action_name));
+    let reads = |e: &Expr| body_calls_method(e, &action_name) || (overridden && reads_ivar(e, &action_name));
     let mut chain = ancestor_chain(controller, all);
     chain.push(controller);
     // A method that renders a partial passes the request's `action_name` on to it, outside an action too (a helper, an inherited one).
@@ -5077,7 +5099,7 @@ fn lower_action_body(
     let with_typed_params =
         self::params::rewrite_to_from_raw(&with_params, params_specs, format_breadth.raises_param_missing);
     let with_typed_params = if format_breadth.raises_param_missing {
-        self::params::read_permitted_locals(self::params::refuse_missing_keys(with_typed_params))
+        self::params::read_permitted_locals(self::params::refuse_missing_keys(with_typed_params), params_privs, params_specs)
     } else {
         with_typed_params
     };
@@ -5224,4 +5246,52 @@ fn flatten_seqs(expr: &Expr) -> Expr {
         }
     }
     flatten(expr)
+}
+
+#[cfg(test)]
+mod descendant_index_tests {
+    use super::*;
+
+    #[test]
+    fn descendants_and_method_names_match_ancestor_chain_across_hierarchy_and_cycles() {
+        let tree: std::collections::HashMap<std::path::PathBuf, Vec<u8>> = [
+            ("db/schema.rb", "ActiveRecord::Schema.define do\nend\n"),
+            ("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\n  self.abstract_class = true\nend\n"),
+            ("app/controllers/application_controller.rb", "class ApplicationController < ActionController::Base\n  def base; end\nend\n"),
+            ("app/controllers/admin_controller.rb", "class AdminController < ApplicationController\n  def admin_only; end\nend\n"),
+            ("app/controllers/users_controller.rb", "class UsersController < AdminController\n  def index; end\n  def show; end\nend\n"),
+            ("app/controllers/leaf_controller.rb", "class LeafController < ApplicationController\n  def ping; end\nend\n"),
+            ("app/controllers/cycle_a_controller.rb", "class CycleAController < ActionController::Base\n  def a; end\nend\n"),
+            ("app/controllers/cycle_b_controller.rb", "class CycleBController < ActionController::Base\n  def b; end\nend\n"),
+            ("config/routes.rb", "Rails.application.routes.draw do\nend\n"),
+        ]
+        .into_iter()
+        .map(|(p, c)| (std::path::PathBuf::from(p), c.as_bytes().to_vec()))
+        .collect();
+        let mut app = crate::ingest::ingest_app_from_tree(tree).expect("ingest");
+        for c in &mut app.controllers {
+            if c.name.0.as_str() == "CycleAController" {
+                c.parent = Some(ClassId(Symbol::from("CycleBController")));
+            } else if c.name.0.as_str() == "CycleBController" {
+                c.parent = Some(ClassId(Symbol::from("CycleAController")));
+            }
+        }
+        let all = &app.controllers;
+        for c in all {
+            let expected: Vec<&ClassId> = all
+                .iter()
+                .filter(|sub| ancestor_chain(sub, all).iter().any(|p| p.name == c.name))
+                .map(|sub| &sub.name)
+                .collect();
+            let got: Vec<&ClassId> = descendants(c, all).into_iter().map(|sub| &sub.name).collect();
+            assert_eq!(got, expected, "descendants mismatch for {:?}", c.name);
+            assert_eq!(has_subclasses(c, all), !expected.is_empty(), "has_subclasses mismatch for {:?}", c.name);
+            let expected_methods: crate::det::HashSet<Symbol> = all
+                .iter()
+                .filter(|sub| ancestor_chain(sub, all).iter().any(|p| p.name == c.name))
+                .flat_map(|sub| sub.actions().map(|a| a.name.clone()))
+                .collect();
+            assert_eq!(descendant_method_names(c, all), expected_methods);
+        }
+    }
 }
