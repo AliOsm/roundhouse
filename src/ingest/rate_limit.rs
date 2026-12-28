@@ -1183,7 +1183,7 @@ impl<'a> HandlerEnv<'a> {
             bindings,
             parents,
             methods: app.library_classes.iter()
-                .map(|c| (c.name.clone(), c.methods.iter().map(|m| m.name.as_str().to_string()).collect()))
+                .map(|c| (c.name.clone(), c.methods().map(|m| m.name.as_str().to_string()).collect()))
                 .chain(app.controllers.iter().map(|c| (c.name.clone(), c.actions().map(|a| a.name.as_str().to_string()).collect())))
                 .collect(),
             unsafe_qualified_consts: tracker.qualified,
