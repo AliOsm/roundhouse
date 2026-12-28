@@ -1319,7 +1319,7 @@ module Db
       begin
         record_query(sql, spent)
       rescue Exception => notify_err
-        if exec_conn && sql == "BEGIN"
+        if exec_conn && opens_write_txn?(sql)
           begin
             write("ROLLBACK") { |c, s| run_exec(c, s) }
           rescue StandardError
@@ -1468,7 +1468,8 @@ module Db
     # invalidates the whole query cache on write; so do we.
     complete_before_write(sql)
     empty_query_cache
-    conn = sql == "BEGIN" && !in_lease? ? reserve_txn_connection : current_dbh
+    opens = opens_write_txn?(sql)
+    conn = opens && !in_lease? ? reserve_txn_connection : current_dbh
     # A write can't run inside the request's read snapshot: if another
     # connection committed since the snapshot began, SQLite refuses the
     # upgrade at once with SQLITE_BUSY (no busy handler is consulted).
@@ -1489,13 +1490,13 @@ module Db
         # timed out — see `acquire_permit`): SQLite's lock is already
         # held, so there is nothing to queue for.
         yield(conn, sql)
-      elsif sql == "BEGIN"
+      elsif opens
         # IMMEDIATE, as Rails 8's SQLite adapter begins: the write lock is
         # taken at BEGIN, not at the first write, so a transaction never
         # fails part way through upgrading a stale read.
         got = acquire_permit
         begin
-          yield(conn, "BEGIN IMMEDIATE")
+          yield(conn, sql == "BEGIN" ? "BEGIN IMMEDIATE" : sql)
         rescue Exception
           release_permit if got
           raise
@@ -1513,6 +1514,13 @@ module Db
       empty_query_cache
       release_txn_pin_if_idle(conn)
     end
+  end
+
+  # Not `BEGIN` alone: `raw_connection.transaction(:immediate)` writes its mode out, and let go of the permit with SQLite's
+  # lock in hand. `flock` gives up the GVL, so a thread that waits in SQLite's own C handler then kept it from committing.
+  def self.opens_write_txn?(sql)
+    # Bytes, and the first alone: a write may hold invalid UTF-8, and be long.
+    sql == "BEGIN" || sql.byteslice(0, 64).b.match?(/\A\s*BEGIN\s+(?:IMMEDIATE|EXCLUSIVE)\b/i)
   end
 
   def self.run_exec(conn, sql)

@@ -183,3 +183,31 @@ raise text if !text.include?(%("title" = 5)) || text.include?("[FILTERED]")
         )
         .assert_passes();
 }
+
+/// `raw_connection.transaction(:immediate)` queues with this process's writers from its BEGIN to its end, as a
+/// `transaction` does. It let go of the queue with SQLite's write lock in hand, and a connection the app opened itself
+/// could then keep it from ever committing.
+#[test]
+fn a_raw_immediate_transaction_holds_the_writers_queue_until_it_ends() {
+    real_blog()
+        .run_ruby(
+            r##"
+connection = ActiveRecord::Base.connection
+raw = connection.raw_connection
+held = []
+[:immediate, :exclusive].each do |mode|
+  raw.transaction(mode) { held << Db.permit_owned?; connection.execute("UPDATE articles SET title = title"); held << Db.permit_owned? }
+  held << Db.permit_owned?
+end
+raise held.inspect unless held == [true, true, false, true, true, false]
+
+begin
+  raw.transaction(:immediate) { raise ArgumentError, "stop" }
+rescue ArgumentError => e
+  raise "still held" if Db.permit_owned? || e.message != "stop"
+end
+raw.transaction(:deferred) { raise "a read needs no queue" if Db.permit_owned? }
+"##,
+        )
+        .assert_passes();
+}
