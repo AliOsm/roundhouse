@@ -347,10 +347,12 @@ fn gate_from_call(call: &Expr, constants: &[(Symbol, Expr)]) -> Option<Gate> {
     }
     Some(Gate {
         floors_src: floors_src?,
-        // actionpack's default renders public/406-unsupported-browser.html
-        // with that status; the page is the app's to ship and the
-        // status is the contract.
-        fallback_src: fallback_src.unwrap_or_else(|| "head(:not_acceptable)".to_string()),
+        // ActionPack's default renders public/406-unsupported-browser.html
+        // with status 406 and instruments `render_template.action_view`.
+        // `ActionController::Base#render_unsupported_browser` answers an empty
+        // 406 on strict targets and renders the static file + notification on
+        // CRuby.
+        fallback_src: fallback_src.unwrap_or_else(|| "render_unsupported_browser".to_string()),
         only,
         except,
     })
