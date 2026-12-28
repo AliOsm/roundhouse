@@ -133,7 +133,7 @@ pub fn type_view_library_classes(
     insert_route_helper_stubs(&mut classes, app);
     for lc in lcs.iter() {
         let info = classes.entry(lc.name.clone()).or_default();
-        for m in &lc.methods {
+        for m in lc.methods() {
             if let Some(sig) = &m.signature {
                 if matches!(m.receiver, MethodReceiver::Class) {
                     info.class_methods.insert(m.name.clone(), sig.clone());
@@ -151,7 +151,7 @@ pub fn type_view_library_classes(
         if last != raw {
             let alias_id = ClassId(Symbol::from(last));
             let entry = classes.entry(alias_id).or_default();
-            for m in &lc.methods {
+            for m in lc.methods() {
                 if let Some(sig) = &m.signature {
                     if matches!(m.receiver, MethodReceiver::Class) {
                         entry.class_methods.insert(m.name.clone(), sig.clone());
@@ -176,7 +176,7 @@ pub fn type_view_library_classes(
     let empty_ivars: crate::det::HashMap<Symbol, crate::ty::Ty> =
         crate::det::HashMap::default();
     for lc in lcs.iter_mut() {
-        for method in &mut lc.methods {
+        for method in lc.methods_mut() {
             crate::lower::typing::type_method_body(method, &classes, &empty_ivars);
         }
     }
@@ -223,7 +223,7 @@ pub fn flatten_lcs_to_functions(
             .split("::")
             .map(Symbol::from)
             .collect();
-        for m in &lc.methods {
+        for m in lc.methods() {
             out.push(crate::dialect::LibraryFunction {
                 module_path: module_path.clone(),
                 name: m.name.clone(),
@@ -547,7 +547,7 @@ fn plain_text(view: &View, marks: &HtmlSafeMarks, mut lc: LibraryClass) -> Libra
             s
         };
     }
-    for m in &mut lc.methods {
+    for m in lc.methods_mut() {
         unescape(&mut m.body, marks);
     }
     lc
@@ -1726,9 +1726,8 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
 fn view_module(name: ClassId, method: MethodDef) -> LibraryClass {
     LibraryClass {
         is_module: true,
-        methods: vec![method],
         ..LibraryClass::new(name)
-    }
+    }.with_methods(vec![method])
 }
 
 /// Stamp `Ty::Str` on reads of view-local variables whose every assignment in
@@ -4137,7 +4136,7 @@ pub(crate) fn render_locals_keys(
         }
     }
     for lc in library_classes {
-        for m in &lc.methods {
+        for m in lc.methods() {
             scan(&m.body, None, &[], &existing, &partial_reads, &stems, &mut acc);
         }
     }
@@ -4268,7 +4267,7 @@ pub(crate) fn ivar_record_partials(
         }
     }
     for lc in library_classes {
-        for m in &lc.methods {
+        for m in lc.methods() {
             scan(&m.body, None, &mut bound);
         }
     }
@@ -8654,7 +8653,7 @@ impl HtmlSafeMarks {
                 c.parent = lc.parent.as_ref().map(|p| p.0.as_str().to_string());
             }
             c.includes.extend(lc.includes().map(|i| i.0.as_str().to_string()));
-            c.defines.extend(lc.methods.iter().map(|d| (d.name.as_str().to_string(), singleton(d))));
+            c.defines.extend(lc.methods().map(|d| (d.name.as_str().to_string(), singleton(d))));
             for e in lc.calls() {
                 macro_shadows(e, c);
             }
@@ -8946,7 +8945,7 @@ fn app_has_custom_any(app: &App) -> bool {
         has_any && !has_empty
     };
     app.library_classes.iter().any(|lc| {
-        let refs: Vec<&MethodDef> = lc.methods.iter().collect();
+        let refs: Vec<&MethodDef> = lc.methods().collect();
         custom_any(&refs)
     }) || app.models.iter().any(|m| {
         let refs: Vec<&MethodDef> = m
@@ -8965,7 +8964,7 @@ fn app_has_custom_any(app: &App) -> bool {
 /// can answer the call, unless it is known to be a String (`predicates::ground_blank_calls`).
 fn app_has_own_blank(app: &App) -> bool {
     let own = |m: &MethodDef| matches!(m.name.as_str(), "blank?" | "present?" | "presence");
-    app.library_classes.iter().any(|lc| lc.methods.iter().any(own))
+    app.library_classes.iter().any(|lc| lc.methods().any(own))
         || app.models.iter().any(|m| {
             m.body.iter().any(|item| matches!(item, crate::dialect::ModelBodyItem::Method { method, .. } if own(method)))
         })
@@ -9195,7 +9194,7 @@ fn store_reader_names(
             continue;
         }
         let set = out.entry(lc.name.0.as_str().to_owned()).or_default();
-        for method in &lc.methods {
+        for method in lc.methods() {
             if method.receiver == crate::dialect::MethodReceiver::Instance
                 && method.unsupported_formals.is_none()
                 && method.params.iter().all(|p| (p.default.is_some() || p.rest) && !p.forwarding)
@@ -9972,8 +9971,7 @@ pub(crate) fn view_context_helpers(app: &crate::App) -> crate::det::HashSet<Stri
         }
         for c in app.library_classes.iter().filter(|c| c.name == *module) {
             out.extend(
-                c.methods
-                    .iter()
+                c.methods()
                     .filter(|m| m.receiver == crate::dialect::MethodReceiver::Instance && m.visibility == crate::dialect::MethodVisibility::Public)
                     .map(|m| m.name.as_str().to_string()),
             );

@@ -21,11 +21,11 @@ pub(super) fn splice(app: &mut App) {
         for (at, item) in model.body.iter().enumerate() {
             let ModelBodyItem::Unknown { expr, .. } = item else { continue };
             let Some(module) = prepended(expr).and_then(|path| resolve(app, model.name.0.as_str(), path)) else { continue };
-            if !is_plain(module) || module.methods.iter().any(|m| taken.contains(&m.name)) {
+            if !is_plain(module) || module.methods().any(|m| taken.contains(&m.name)) {
                 continue;
             }
-            taken.extend(module.methods.iter().map(|m| m.name.clone()));
-            let methods = module.methods.iter().map(|m| {
+            taken.extend(module.methods().map(|m| m.name.clone()));
+            let methods = module.methods().map(|m| {
                 let mut method = m.clone();
                 method.enclosing_class = Some(model.name.0.clone());
                 ModelBodyItem::Method { method, leading_comments: Vec::new(), leading_blank_line: false }
@@ -77,8 +77,8 @@ fn is_plain(module: &LibraryClass) -> bool {
         && !module.has_calls()
         && !module.ran.has_variables()
         && module.conditional_definitions.is_empty()
-        && !module.methods.is_empty()
-        && module.methods.iter().all(|m| m.receiver == MethodReceiver::Instance)
+        && module.has_methods()
+        && module.methods().all(|m| m.receiver == MethodReceiver::Instance)
 }
 
 /// What the class defines itself: its methods, and those of `attribute` and the `attr_*` macros.

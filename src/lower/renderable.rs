@@ -20,7 +20,7 @@ pub fn renders_itself(app: &App, class: &ClassId) -> bool {
             continue;
         }
         for lc in app.library_classes.iter().filter(|c| c.name.0.as_str() == name) {
-            if lc.methods.iter().any(|m| m.receiver == crate::dialect::MethodReceiver::Instance && m.name.as_str() == "render_in") {
+            if lc.methods().any(|m| m.receiver == crate::dialect::MethodReceiver::Instance && m.name.as_str() == "render_in") {
                 return true;
             }
             pending.extend(lc.parent.iter().map(|p| p.0.as_str().to_string()));

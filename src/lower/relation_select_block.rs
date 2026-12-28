@@ -67,7 +67,7 @@ impl BlockSelect {
         };
         match target {
             BuildTarget::Ruby | BuildTarget::Jruby => Self::Written,
-            BuildTarget::Spinel if app.library_classes.iter().any(|lc| lc.methods.iter().any(own)) => Self::Asked,
+            BuildTarget::Spinel if app.library_classes.iter().any(|lc| lc.methods().any(own)) => Self::Asked,
             _ => Self::Renamed,
         }
     }

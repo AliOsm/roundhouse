@@ -93,7 +93,7 @@ fn passed_over_in_classes(app: &App, modules: &Modules, order: &ModuleOrder) -> 
     let mut out = Vec::new();
     let defines = |class: &ClassId, name: &Symbol| {
         let of = app.library_classes.iter().filter(|c| !c.is_module && c.name == *class);
-        of.flat_map(|c| &c.methods).any(|m| m.receiver == MethodReceiver::Instance && m.name == *name)
+        of.flat_map(|c| c.methods()).any(|m| m.receiver == MethodReceiver::Instance && m.name == *name)
     };
     for class in app.library_classes.iter().filter(|c| !c.is_module) {
         let mut above = Vec::new();
@@ -185,7 +185,7 @@ pub(crate) fn drop_included(app: &mut App) {
         }
     }
     for class in app.library_classes.iter_mut().filter(|c| c.is_module && dropped.contains(&c.name) && !kept.contains(&c.name)) {
-        class.methods.retain(|m| m.receiver != MethodReceiver::Instance);
+        class.retain_methods(|m| m.receiver != MethodReceiver::Instance);
         class.clear_includes();
     }
 }
@@ -202,7 +202,7 @@ pub(super) fn modules_of(app: &App) -> (Modules, ModuleOrder) {
         let module = out.entry(class.name.clone()).or_default();
         order.open(class);
         module.constants.extend(class.constants().cloned());
-        for method in class.methods.iter().filter(|m| m.receiver == MethodReceiver::Instance) {
+        for method in class.methods().filter(|m| m.receiver == MethodReceiver::Instance) {
             let defined = settler.defines(class, method);
             if defined == Some(false) {
                 continue;

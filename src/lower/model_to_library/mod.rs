@@ -384,7 +384,7 @@ impl Drop for ModuleWritersGuard {
 pub(crate) fn share_module_writers(app: &crate::App) -> ModuleWritersGuard {
     let mut writers: HashMap<String, Vec<Symbol>> = HashMap::default();
     for lc in app.library_classes.iter().filter(|c| c.is_module) {
-        for m in lc.methods.iter().filter(|m| m.receiver == crate::dialect::MethodReceiver::Instance && m.visibility == crate::dialect::MethodVisibility::Public) {
+        for m in lc.methods().filter(|m| m.receiver == crate::dialect::MethodReceiver::Instance && m.visibility == crate::dialect::MethodVisibility::Public) {
             let Some(base) = m.name.as_str().strip_suffix('=') else { continue };
             let mut chars = base.chars();
             if chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_') && chars.all(|c| c.is_ascii_alphanumeric() || c == '_') {
@@ -1055,7 +1055,7 @@ pub(crate) fn lower_models_inner_with_ruby_values(
             .iter()
             .find(|m| m.name.0.as_str() == model_name)
             .and_then(|m| model_schemas.get(&m.name).unwrap_or(schema).tables.get(&m.table.0));
-        for method in &mut row_lc.methods {
+        for method in row_lc.methods_mut() {
             // Row classes hold scalar schema fields only — no
             // associations, so no cache ivars to seed.
             type_method_body(method, &classes, table, None);
@@ -1426,7 +1426,7 @@ pub fn class_info_from_library_class(lc: &LibraryClass) -> crate::analyze::Class
             _ => {}
         }
     }
-    for m in &lc.methods {
+    for m in lc.methods() {
         if matches!(m.receiver, MethodReceiver::Instance) {
             collect_ivars(&m.body, &mut ivar_names);
         }
@@ -1434,7 +1434,7 @@ pub fn class_info_from_library_class(lc: &LibraryClass) -> crate::analyze::Class
 
     let mut info = crate::analyze::ClassInfo::default();
     info.parent = lc.parent.clone();
-    for m in &lc.methods {
+    for m in lc.methods() {
         if let Some(sig) = &m.signature {
             // If a Method-kind instance method's name matches an ivar
             // in the class body, treat as AttributeReader for the
@@ -1518,13 +1518,12 @@ fn model_class(model: &Model, mut methods: Vec<MethodDef>, table: Option<&Table>
             ran.take_includes(crate::analyze::model_includes(model).into_iter().map(crate::dialect::Include::generated));
             ran
         },
-        methods,
         // Not the reader's name: a nullable datetime is held in its `<col>_raw` text, and the reader answers a Time
         nullable_columns: table.map_or_else(Vec::new, |t| {
             t.columns.iter().filter(|c| c.holds_nil()).map(schema::col_storage_name).collect()
         }),
         ..LibraryClass::new(model.name.clone())
-    }
+    }.with_methods(methods)
 }
 
 /// `private :comments` on a method the lowering synthesizes or inherits from

@@ -312,9 +312,8 @@ fn build_fixture_class(
 
     LibraryClass {
         is_module: true,
-        methods,
         ..LibraryClass::new(owner_id)
-    }
+    }.with_methods(methods)
 }
 
 /// On PostgreSQL, the statement that moves a keyed table's id sequence

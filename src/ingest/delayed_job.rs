@@ -98,7 +98,7 @@ fn classes_with_delay(app: &App, names: &crate::det::HashSet<String>) -> crate::
     let mut found: crate::det::HashSet<String> = app
         .library_classes
         .iter()
-        .filter(|c| c.methods.iter().any(|m| m.name.as_str() == "delay"))
+        .filter(|c| c.methods().any(|m| m.name.as_str() == "delay"))
         .map(|c| c.name.0.to_string())
         .chain(app.models.iter().filter(|m| m.methods().any(|m| m.name.as_str() == "delay")).map(|m| m.name.0.to_string()))
         .collect();
@@ -347,7 +347,7 @@ fn payload_method(app: &App, class: &str, side: MethodReceiver) -> Option<&'stat
             }
         }
         for held in app.library_classes.iter().filter(|c| c.name.0.as_str() == name) {
-            if let Some(found) = PAYLOAD.iter().find(|what| held.methods.iter().any(|m| m.receiver == side && m.name.as_str() == **what)) {
+            if let Some(found) = PAYLOAD.iter().find(|what| held.methods().any(|m| m.receiver == side && m.name.as_str() == **what)) {
                 return Some(found);
             }
             left.extend(held.parent.iter().map(|p| (near(p, &held.name), side)));

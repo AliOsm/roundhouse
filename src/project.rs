@@ -1218,8 +1218,7 @@ fn report_unemitted_library_classes(app: &App, target: BuildTarget) {
             continue;
         }
         let span = lc
-            .methods
-            .first()
+            .methods().next()
             .map(|m| m.name_span)
             .unwrap_or_else(crate::span::Span::synthetic);
         emit::diagnostics::report_unsupported(
@@ -1258,7 +1257,7 @@ fn report_typescript_enumerable(app: &App, target: BuildTarget) {
     }
     for lc in app.library_classes.iter().filter(|lc| lc.origin.is_none() && lc.includes().any(|m| m.0.as_str() == "Enumerable")) {
         emit::diagnostics::report_unsupported(
-            lc.methods.first().map(|m| m.name_span).unwrap_or(lc.parent_span),
+            lc.methods().next().map(|m| m.name_span).unwrap_or(lc.parent_span),
             target.as_str(),
             "Enumerable mixin",
             format!("`{}` includes Enumerable, which the {} runtime does not port", lc.name.0.as_str(), target.as_str()),
@@ -1378,8 +1377,7 @@ fn report_mailers(app: &App, target: BuildTarget) {
     // Not every mailer: real-blog's bare `ApplicationMailer` has no action to deliver.
     for lc in app.library_classes.iter().filter(|lc| mailers.contains(lc.name.0.as_str())) {
         let Some(span) = lc
-            .methods
-            .iter()
+            .methods()
             .filter(|m| m.receiver == crate::dialect::MethodReceiver::Instance && m.name.as_str() != "initialize")
             .map(|m| m.name_span)
             .find(|s| !s.is_synthetic())
@@ -1592,7 +1590,7 @@ fn report_counted_words(app: &App, target: BuildTarget) {
     if runs_ruby_family_runtime(target) {
         return;
     }
-    let helpers = || app.library_classes.iter().filter(|lc| app.helper_modules.contains(&lc.name)).flat_map(|lc| &lc.methods);
+    let helpers = || app.library_classes.iter().filter(|lc| app.helper_modules.contains(&lc.name)).flat_map(|lc| lc.methods());
     if helpers().any(|m| m.name.as_str() == "pluralize") {
         return;
     }
@@ -1936,7 +1934,7 @@ fn report_unrun_after_initialize(app: &App, target: BuildTarget) {
         return;
     }
     for class in app.library_classes.iter().filter(|c| c.name.0.as_str() == crate::app::AFTER_INITIALIZE_RUNNER) {
-        for method in class.methods.iter().filter(|m| !m.name_span.is_synthetic()) {
+        for method in class.methods().filter(|m| !m.name_span.is_synthetic()) {
             emit::diagnostics::report_unsupported(
                 method.name_span,
                 target.as_str(),
@@ -2038,7 +2036,7 @@ fn app_uses_date(app: &App) -> bool {
             || m.params.iter().filter_map(|p| p.default.as_ref()).any(expr_has_date)
     }
     fn class_has_date(lc: &crate::dialect::LibraryClass) -> bool {
-        lc.methods.iter().any(method_has_date)
+        lc.methods().any(method_has_date)
             || lc.constants().any(|(_, e)| expr_has_date(e))
             || lc.calls().any(expr_has_date)
     }
@@ -2352,7 +2350,7 @@ fn app_uses_active_record_encryption(app: &App) -> bool {
             || m.params.iter().filter_map(|p| p.default.as_ref()).any(mentions_ar_encryption)
     }
     fn class_mentions(lc: &crate::dialect::LibraryClass) -> bool {
-        lc.methods.iter().any(method_mentions)
+        lc.methods().any(method_mentions)
             || lc.constants().any(|(_, e)| mentions_ar_encryption(e))
             || lc.calls().any(mentions_ar_encryption)
     }
@@ -2680,7 +2678,7 @@ fn report_spinel_file_constant_uses(app: &App) {
         .map(|lc| {
             let mut spans = vec![lc.parent_span];
             spans.extend(lc.include_spans().copied());
-            spans.extend(lc.methods.iter().map(|m| m.name_span));
+            spans.extend(lc.methods().map(|m| m.name_span));
             spans.extend(lc.constants().map(|(_, value)| value.span));
             (lc.name.0.as_str(), lc.parent.as_ref(), lc.parent_span, spans)
         })
@@ -3071,7 +3069,7 @@ fn report_controller_content_type_writers(app: &App, target: BuildTarget) {
             if c.actions().any(|a| a.name.as_str() == "content_type=") { return Some(false); }
             (c.parent.as_ref(), crate::analyze::controller_includes(c))
         } else if let Some(c) = app.library_classes.iter().find(|c| &c.name == id) {
-            if c.methods.iter().any(|m| m.name.as_str() == "content_type="
+            if c.methods().any(|m| m.name.as_str() == "content_type="
                 && m.receiver == crate::dialect::MethodReceiver::Instance) { return Some(false); }
             (c.parent.as_ref(), c.cloned_includes())
         } else {
@@ -3458,7 +3456,7 @@ fn report_dry_struct_stdlib(app: &App, target: BuildTarget) {
                     | crate::dialect::LibraryClassOrigin::DryValidation
             )
         ) {
-            for method in &lc.methods {
+            for method in lc.methods() {
                 visit(&method.body, target);
             }
             // Shared defaults are class constants, evaluated at load.
@@ -3552,7 +3550,7 @@ fn report_native_ruby_syntax(app: &App, target: BuildTarget) {
     // `report_ruby_only_sends` keeps them: the call's body carries no mark of the method it dispatched to.
     let defines = |name: &str| {
         app.models.iter().any(|model| model.methods().any(|method| method.name.as_str() == name))
-            || app.library_classes.iter().any(|class| class.methods.iter().any(|method| method.name.as_str() == name))
+            || app.library_classes.iter().any(|class| class.methods().any(|method| method.name.as_str() == name))
             || app.controllers.iter().any(|controller| controller.actions().any(|action| action.name.as_str() == name))
     };
     let app_loaders: Vec<&str> = ["require", "load"].into_iter().filter(|name| defines(name)).collect();
@@ -3616,7 +3614,7 @@ fn report_builtin_aliases(app: &App, target: BuildTarget) {
         e.node.for_each_child(&mut |c| find(c, out));
     }
     for class in &app.library_classes {
-        for method in &class.methods {
+        for method in class.methods() {
             let mut found = Vec::new();
             find(&method.body, &mut found);
             for (span, builtin) in found {
@@ -3738,7 +3736,7 @@ fn report_ruby_only_sends(app: &App, target: BuildTarget) {
     // of the same name anywhere keeps its calls out of the refusal.
     let defines = |name: &str| {
         app.models.iter().any(|model| model.methods().any(|method| method.name.as_str() == name))
-            || app.library_classes.iter().any(|class| class.methods.iter().any(|method| method.name.as_str() == name))
+            || app.library_classes.iter().any(|class| class.methods().any(|method| method.name.as_str() == name))
             || app.controllers.iter().any(|controller| controller.actions().any(|action| action.name.as_str() == name))
     };
     let kernel: Vec<&str> = ["Rational", "Integer", "Float", "throw", "catch", "update_attribute", "attribute_in_database", "attribute_present?", "increment!", "decrement!", "mark_for_destruction", "marked_for_destruction?", "create_or_find_by", "create_or_find_by!", "find_by_sql", "cache_page", "expire_page", "page_cache_directory", "view_context"]
@@ -4111,7 +4109,7 @@ fn report_test_unknown_constants(app: &App, target: BuildTarget) {
         if let Some(setup) = &module.setup {
             walk(setup);
         }
-        let methods = module.helpers.iter().chain(module.inner_classes.iter().flat_map(|c| c.methods.iter()));
+        let methods = module.helpers.iter().chain(module.inner_classes.iter().flat_map(|c| c.methods()));
         for method in methods {
             walk(&method.body);
             for default in method.params.iter().filter_map(|p| p.default.as_ref()) {
@@ -5326,7 +5324,7 @@ fn target_files_inner(
                 continue;
             }
             let mut methods = crate::det::HashSet::default();
-            for m in declarations.iter().flat_map(|lc| &lc.methods) {
+            for m in declarations.iter().flat_map(|lc| lc.methods()) {
                 if !methods.insert((m.receiver == crate::dialect::MethodReceiver::Class, &m.name)) {
                     return Err(format!(
                         "class-instance-variable initialization with method redefinition is not supported (spinel): {}.{}",
@@ -8107,7 +8105,7 @@ fn apply_file_programs(files: &mut Vec<(String, String)>, app: &App) {
         source.is_none_or(|source| programs.contains_key(&normalize_source(&source.path)))
     };
     let gem_alone = |lc: &crate::dialect::LibraryClass| {
-        lc.methods.iter().all(|m| in_program(m.body.span))
+        lc.methods().all(|m| in_program(m.body.span))
             && lc.constants().all(|(_, value)| in_program(value.span))
             && lc.include_spans().all(|span| in_program(*span))
     };
@@ -8187,7 +8185,7 @@ fn conditional_names_answered_elsewhere(app: &App, lc: &crate::dialect::LibraryC
             let Some(id) = current else { break };
             let mut parent = None;
             for class in app.library_classes.iter().filter(|c| c.name == id) {
-                let elsewhere = class.methods.iter().any(|m| {
+                let elsewhere = class.methods().any(|m| {
                     &m.name == name
                         && m.receiver == *receiver
                         && (class.name != lc.name || !class.conditional_definitions.iter().any(|c| c.contains(m)))
@@ -9444,7 +9442,7 @@ fn apply_cable_actions(files: &mut [(String, String)], app: &App) {
         let mut effective: Vec<(&str, &crate::dialect::MethodDef, bool)> = Vec::new();
         let mut own_public: Vec<&str> = Vec::new();
         for (lc, own) in order {
-            for method in &lc.methods {
+            for method in lc.methods() {
                 let name = method.name.as_str();
                 if method.receiver != MethodReceiver::Instance {
                     continue;
@@ -10549,7 +10547,7 @@ enum RequireTarget {
 
 fn puma_boot_hooks(app: &App) -> bool {
     app.library_classes.iter().any(|class| class.name.0.as_str() == crate::ingest::puma_boot::CLASS && {
-        class.methods.iter().any(|method| method.name.as_str() == crate::ingest::puma_boot::BOOTED)
+        class.methods().any(|method| method.name.as_str() == crate::ingest::puma_boot::BOOTED)
     })
 }
 
@@ -11103,7 +11101,7 @@ fn append_cruby_current_attributes_set(files: &mut Vec<(String, String)>, app: &
         let name = class_id.0.as_str();
         let has_custom_set = app.library_classes.iter().any(|lc| {
             lc.name == *class_id
-                && lc.methods.iter().any(|m| {
+                && lc.methods().any(|m| {
                     m.receiver == crate::dialect::MethodReceiver::Class
                         && m.name.as_str() == "set"
                         && !m.name_span.is_synthetic()
@@ -12544,7 +12542,7 @@ fn calls_synthesized_method(recv: &crate::expr::Expr, method: &str, app: &App) -
             m.body.iter().any(|item| matches!(item, crate::dialect::ModelBodyItem::Method { method: def, .. }
                 if def.name.as_str() == method && def.name_span.is_synthetic()))
         }) || app.library_classes.iter().filter(|c| c.name == *id).any(|c| {
-            c.methods.iter().any(|def| def.name.as_str() == method && def.name_span.is_synthetic())
+            c.methods().any(|def| def.name.as_str() == method && def.name_span.is_synthetic())
         })
     })
 }
@@ -12598,7 +12596,7 @@ fn report_unavailable_class_value(
 /// lowers-added exception Consts surveyed from a throwaway controller
 /// lower (emit still lowers controllers after this gate today).
 fn unrolled_define(app: &App, name: crate::span::Span) -> bool {
-    app.models.iter().flat_map(|m| m.methods()).chain(app.library_classes.iter().flat_map(|lc| lc.methods.iter())).any(|m| m.name_span == name)
+    app.models.iter().flat_map(|m| m.methods()).chain(app.library_classes.iter().flat_map(|lc| lc.methods())).any(|m| m.name_span == name)
 }
 
 /// A call of `not_nil!` with no arguments, no block and no diagnostic
@@ -12674,7 +12672,7 @@ fn report_config_for(app: &App, target: BuildTarget) {
         }
         expr.node.for_each_child(&mut |child| visit(child, in_application, target));
     }
-    for method in app.rails_application.iter().flat_map(|class| class.methods.iter()) {
+    for method in app.rails_application.iter().flat_map(|class| class.methods()) {
         visit(&method.body, true, target.as_str());
     }
     crate::lower::for_each_emit_body_ref(app, &mut |expr| visit(expr, false, target.as_str()));
@@ -12708,7 +12706,7 @@ const UNION_ANSWERED_MODULE_QUERIES: &[&str] =
 fn report_unsupported_bundled_constants(app: &App, target: BuildTarget) {
     report_enum_before_type_cast(app, target);
     if puma_boot_hooks(app) && !matches!(target, BuildTarget::Blog | BuildTarget::Futamura | BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Spinel) {
-        let method = app.library_classes.iter().find(|c| c.name.0.as_str() == crate::ingest::puma_boot::CLASS).unwrap().methods.iter()
+        let method = app.library_classes.iter().find(|c| c.name.0.as_str() == crate::ingest::puma_boot::CLASS).unwrap().methods()
             .find(|method| method.name.as_str() == crate::ingest::puma_boot::BOOTED).unwrap();
         emit::diagnostics::report_unsupported(
             method.name_span,
@@ -12869,7 +12867,7 @@ fn report_unsupported_bundled_constants(app: &App, target: BuildTarget) {
                 let cipher = std::cell::Cell::new(false);
                 ty.map_class_ids(&|id| { cipher.set(cipher.get() || (id.0.as_str() == "OpenSSL::Cipher"
                     && !["new", method.as_str()].iter().any(|m| crate::analyze::source_class_method(app, id, m))
-                    && !app.library_classes.iter().any(|c| c.name == *id && c.methods.iter().any(|m|
+                    && !app.library_classes.iter().any(|c| c.name == *id && c.methods().any(|m|
                         m.name.as_str() == "initialize" && m.receiver == crate::dialect::MethodReceiver::Instance)))); id.clone() });
                 cipher.get()
             })
@@ -12902,7 +12900,7 @@ fn report_unsupported_bundled_constants(app: &App, target: BuildTarget) {
                                     .any(|m| crate::analyze::source_class_method(app, id, m))
                                 && !app.library_classes.iter().any(|c| {
                                     c.name == *id
-                                        && c.methods.iter().any(|m| {
+                                        && c.methods().any(|m| {
                                             m.name.as_str() == "initialize"
                                                 && m.receiver == crate::dialect::MethodReceiver::Instance
                                         })
@@ -13496,7 +13494,7 @@ fn report_unsupported_bundled_constants(app: &App, target: BuildTarget) {
         )
     });
     for class in &lowered_controllers {
-        for method in &class.methods {
+        for method in class.methods() {
             visit(&method.body);
             for param in &method.params {
                 if let Some(default) = &param.default {
@@ -13600,7 +13598,7 @@ fn report_unsupported_bundled_constants(app: &App, target: BuildTarget) {
             visit(value);
         }
         for class in &module.inner_classes {
-            for method in &class.methods {
+            for method in class.methods() {
                 visit(&method.body);
                 for param in &method.params {
                     if let Some(default) = &param.default {
@@ -16939,8 +16937,7 @@ fn propshaft_stylesheet_asset_name(app: &App, stem: &str) -> Option<String> {
         .is_some_and(|lock| lock.has("propshaft"))
         && app.rails_application.as_ref().is_some_and(|class| {
             class
-                .methods
-                .iter()
+                .methods()
                 .any(|method| method.name.as_str() == "propshaft_asset_path")
         });
     if !propshaft {
@@ -20255,7 +20252,7 @@ fn carry_rails_root_joined_files(
             for (_, val) in inner.constants() {
                 collect(val, &mut candidates);
             }
-            for method in &inner.methods {
+            for method in inner.methods() {
                 collect(&method.body, &mut candidates);
             }
         }
@@ -20896,9 +20893,8 @@ mod tests {
     fn puma_boot_hooks_refuse_a_missing_native_startup_anchor() {
         let mut app = App::new();
         app.library_classes.push(crate::dialect::LibraryClass {
-            methods: crate::runtime_src::parse_methods("def __roundhouse_puma_after_booted\n  nil\nend").unwrap(),
             ..crate::dialect::LibraryClass::new(crate::ident::ClassId(crate::ident::Symbol::from(crate::ingest::puma_boot::CLASS)))
-        });
+        }.with_methods(crate::runtime_src::parse_methods("def __roundhouse_puma_after_booted\n  nil\nend").unwrap()));
         let mut files = vec![("main.rb".into(), "Main.configure_default_adapter!\n".into())];
         let error = apply_puma_boot_hooks(&mut files, &app, RequireTarget::Spinel).unwrap_err();
         assert!(error.contains("main.rb lost its configure_default_adapter! anchor"), "{error}");
@@ -21156,7 +21152,7 @@ mod tests {
         let mut empty_reopen = app.library_classes.iter()
             .find(|class| class.name.0.as_str() == "RawValues")
             .unwrap().clone();
-        empty_reopen.methods.clear();
+        empty_reopen.set_methods(Vec::new());
         app.library_classes.insert(0, empty_reopen);
         let receiver = |node, ty| {
             let mut expr = Expr::new(Span::synthetic(), node);
@@ -21227,7 +21223,7 @@ mod tests {
         ].into_iter().map(|(path, text)| (PathBuf::from(path), text.as_bytes().to_vec())).collect();
         let mut base = crate::ingest::ingest_app_from_tree(tree).unwrap();
         let method = base.library_classes.iter().find(|class| class.name.0.as_str() == "Probe")
-            .unwrap().methods[0].clone();
+            .unwrap().method_at(0).clone();
         base.library_classes.clear();
 
         for root in 0..8 {

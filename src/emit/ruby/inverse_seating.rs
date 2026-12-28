@@ -196,7 +196,7 @@ fn seat_method(inverse: &Symbol) -> Symbol {
 }
 
 fn instance_method<'a>(lc: &'a mut LibraryClass, name: &Symbol) -> Option<&'a mut MethodDef> {
-    lc.methods.iter_mut().find(|m| &m.name == name && m.receiver == MethodReceiver::Instance)
+    lc.methods_mut().find(|m| &m.name == name && m.receiver == MethodReceiver::Instance)
 }
 
 /// The owner's `_set_inverse_from_queries`, which `Relation#load_records`
@@ -254,11 +254,11 @@ fn push_parsed(lc: &mut LibraryClass, src: &str) {
     let methods = crate::runtime_src::parse_methods(src)
         .unwrap_or_else(|e| panic!("inverse_seating: generated source failed to parse: {e}\n{src}"));
     for mut m in methods {
-        if lc.methods.iter().any(|existing| existing.name == m.name && existing.receiver == m.receiver) {
+        if lc.methods().any(|existing| existing.name == m.name && existing.receiver == m.receiver) {
             continue;
         }
         m.enclosing_class = Some(lc.name.0.clone());
-        lc.methods.push(m);
+        lc.add_method(m);
     }
 }
 

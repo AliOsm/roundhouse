@@ -73,7 +73,7 @@ pub fn apply_keyed_calls_on_parameters(app: &mut App) {
     }
     for class in &mut app.library_classes {
         let kept = handed.kept_by(&families[&class.name]);
-        for method in &mut class.methods {
+        for method in class.methods_mut() {
             if handed.methods.contains(&method.name) || reads_any_ivar(&method.body, &kept) {
                 keyed_calls_on_parameters(&mut method.body, &kept);
             }
@@ -140,7 +140,7 @@ impl HandedParams {
             }
         }
         let methods: Vec<(&ClassId, &crate::dialect::MethodDef)> = (app.models.iter().flat_map(|m| m.methods().map(|d| (&m.name, d))))
-            .chain(app.library_classes.iter().flat_map(|c| c.methods.iter().map(|d| (&c.name, d))))
+            .chain(app.library_classes.iter().flat_map(|c| c.methods().map(|d| (&c.name, d))))
             .collect();
         // A method handed the params hands them on (`search(options)` to `filtered(options)`), and one that keeps them
         // in an ivar hands them to the methods that read it.

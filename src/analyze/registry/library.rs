@@ -93,7 +93,7 @@ pub(in crate::analyze) fn register(
         if matches!(lc.name.0.as_str(), "OpenSSL" | "OpenSSL::KDF" | "OpenSSL::PKey" | "OpenSSL::PKey::PKey"
             | "OpenSSL::PKey::EC" | "OpenSSL::PKey::EC::Group" | "OpenSSL::Digest::SHA384" | "OpenSSL::Digest::SHA512" | "OpenSSL::Cipher")
         {
-            for method in lc.methods.iter().filter(|m| m.signature.is_none()
+            for method in lc.methods().filter(|m| m.signature.is_none()
                 && !app.rbs_signatures.get(&lc.name).is_some_and(|s| s.contains_key(&m.name)))
             {
                 let returns = if method.receiver == crate::dialect::MethodReceiver::Class {
@@ -332,7 +332,7 @@ pub(in crate::analyze) fn register(
             }
             let cls = classes.entry(lc.name.clone()).or_default();
             cls.parent = lc.parent.clone();
-            for method in &lc.methods {
+            for method in lc.methods() {
                 // Only source-defined instance actions become
                 // class-callable. Real `def self.x` (Class receiver),
                 // synthesized accessors, and `initialize` are not
@@ -451,8 +451,7 @@ pub(in crate::analyze) fn register(
             }
             let self_ty = Ty::Class { id: lc.name.clone(), args: vec![].into() };
             let perform_ret = lc
-                .methods
-                .iter()
+                .methods()
                 .find(|m| {
                     m.receiver == crate::dialect::MethodReceiver::Instance
                         && m.name.as_str() == "perform"
