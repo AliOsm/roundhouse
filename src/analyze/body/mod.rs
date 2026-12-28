@@ -2449,6 +2449,9 @@ impl<'a> BodyTyper<'a> {
     }
 
     fn owns_operator(&self, ty: Option<&Ty>, method: &Symbol, class_object: bool) -> bool {
+        if let Some(inner) = super::singleton_of(ty) {
+            return self.owns_operator(Some(inner), method, true);
+        }
         match ty {
             Some(Ty::Union { variants }) => !variants.is_empty()
                 && variants.iter().all(|ty| self.owns_operator(Some(ty), method, class_object)),
@@ -4875,12 +4878,20 @@ impl<'a> BodyTyper<'a> {
                     }
                 }
                 if matches!(dispatched, Ty::Var { .. } | Ty::Untyped) && self.inquirers.is_some()
-                    && !self.owns_operator(recv_ty.as_ref(), method, class_object_receiver) {
+                    && !self.owns_operator(recv_ty.as_ref(), method, class_object_receiver)
+                    && !(matches!(dispatched, Ty::Untyped)
+                        && !class_object_receiver
+                        && self.owns_operator(recv_ty.as_ref(), method, true))
+                {
+                    let universal_object_method = matches!(method.as_str(), "send" | "public_send" | "__send__")
+                        || (method.as_str() != "dig" && send::universal_method(method).is_some())
+                        || send::object_protocol_method(recv_ty.as_ref(), method, block_ret.as_ref(), class_object_receiver).is_some();
                     let gap = match super::singleton_of(recv_ty.as_ref()).or(recv_ty.as_ref()) {
                         Some(Ty::Class { id, .. }) if matches!(id.0.as_str(), "ActiveModel::Errors" | "ActiveModel::Error") || crate::gems::is_runtime_class(id.0.as_str()) => Some(id.0.as_str()),
                         Some(Ty::Class { id, .. })
                             if matches!(id.0.as_str(), "Rails" | "ActiveRecord::Base")
-                                && !ctx.claimed_macro_template =>
+                                && !ctx.claimed_macro_template
+                                && !(id.0.as_str() == "ActiveRecord::Base" && universal_object_method) =>
                         {
                             Some(id.0.as_str())
                         }
