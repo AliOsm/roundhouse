@@ -101,7 +101,7 @@ const AGAIN: &str = "ActiveJob.register_drain\nSelfKick.go\nActiveJob.drain\nrai
 
 fn again() -> emit_and_run::Overlay {
     app("class SelfKick\n  def self.go = CountingJob.perform_later(1, note: \"k\")\nend\n")
-        .write("app/jobs/counting_job.rb", "class CountingJob < ApplicationJob\n  def perform(n, note: \"d\")\n    SelfTrail.add(\"#{n}#{note}\")\n    return if n > 2\n    arguments[0] = n + 1\n    enqueue\n  end\nend\n")
+        .write("app/jobs/counting_job.rb", "class CountingJob < ApplicationJob\n  def perform(n, note: \"d\")\n    SelfTrail.add(\"#{n}#{note}\")\n    return if n > 2\n    arguments[0] = n + 1\n    raise serialize[\"arguments\"].inspect if serialize[\"arguments\"].first != n + 1\n    enqueue\n  end\nend\n")
 }
 
 #[test]

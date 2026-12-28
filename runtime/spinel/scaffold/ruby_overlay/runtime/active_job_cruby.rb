@@ -324,6 +324,8 @@ module ActiveJob
           ensure
             Fiber[:rh_deserializing_claimed_job] = prev_flag
           end
+          # Not the payload's JSON kept: `serialize` in `perform` writes the arguments as they are by then.
+          @arguments_json = nil
           if @arguments != before_deser_args
             cur = @arguments.is_a?(Array) ? @arguments : []
             last = cur.last

@@ -63,6 +63,9 @@ fn a_strict_target_reports_reading_a_time_column_in_another_zone() {
     assert_eq!(strict_errors(zone, "title"), Vec::<String>::new());
     let text = "self.starts_at = \"2000-01-01 03:04:00.000000\"";
     assert_eq!((strict_errors("", text).len(), strict_errors(zone, text).len()), (0, 1));
+    for body in ["update_column(:starts_at, \"2000-01-01 03:04:00.000000\")", "Article.where(starts_at: \"2000-01-01 03:04:00.000000\").count"] {
+        assert_eq!(strict_errors(zone, body), Vec::<String>::new(), "{body}");
+    }
 }
 
 #[test]

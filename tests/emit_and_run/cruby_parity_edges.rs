@@ -172,7 +172,8 @@ text = logged { Article.where.not(title: "s3cret").delete_all }
 raise text if text.include?("s3cret")
 [77001.., 77001..77002, 77001...77002, [77001, 77002]].each do |ids|
   text = logged { Comment.where(article_id: ids).delete_all }
-  raise "#{ids}: #{text}" if text.include?("7700") || !text.include?("[FILTERED]")
+  # Not the whole line: its time may hold the digits (07:18:04.770042).
+  raise "#{ids}: #{text}" if text[text.index("DELETE")..].include?("7700") || !text.include?("[FILTERED]")
 end
 
 # A String that only reads like a condition is another column's value, and shown.
