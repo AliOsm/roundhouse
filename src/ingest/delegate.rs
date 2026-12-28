@@ -871,7 +871,7 @@ fn synthesized_source(
         } else {
             MethodReceiver::Instance
         };
-        let written = nil_errors
+        let written = d.all || nil_errors
             && methods.iter().any(|method| {
                 method.receiver == expected_receiver
                     && method.kind == crate::dialect::AccessorKind::Method

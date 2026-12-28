@@ -945,6 +945,10 @@ mod sti_has_many_app;
 mod select_alias_forms;
 #[path = "support/select_alias_forms_app.rs"]
 mod select_alias_forms_app;
+#[path = "spinel_toolchain/class_side_delegate.rs"]
+mod class_side_delegate;
+#[path = "support/class_side_delegate_app.rs"]
+mod class_side_delegate_app;
 #[path = "spinel_toolchain/sti_subclass_associations.rs"]
 mod sti_subclass_associations;
 #[path = "support/sti_subclass_associations_app.rs"]
