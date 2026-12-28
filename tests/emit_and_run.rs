@@ -7,6 +7,10 @@
 
 #[path = "support/data_record_siblings.rs"]
 mod data_record_siblings_contract;
+#[path = "support/public_error_pages_app.rs"]
+mod public_error_pages_app;
+#[path = "emit_and_run/public_error_pages.rs"]
+mod public_error_pages;
 #[path = "emit_and_run/data_record_siblings.rs"]
 mod data_record_siblings;
 
@@ -503,6 +507,10 @@ mod params_splat_lists_app;
 mod param_value_ops;
 #[path = "support/param_value_ops_app.rs"]
 mod param_value_ops_app;
+#[path = "emit_and_run/params_write_values.rs"]
+mod params_write_values;
+#[path = "support/params_write_values_app.rs"]
+mod params_write_values_app;
 #[path = "emit_and_run/association_string_options.rs"]
 mod association_string_options;
 #[path = "support/association_string_options_app.rs"]
@@ -1096,6 +1104,10 @@ mod class_side_delegate_app;
 mod array_answering_scope;
 #[path = "support/array_answering_scope_app.rs"]
 mod array_answering_scope_app;
+#[path = "emit_and_run/relation_update.rs"]
+mod relation_update;
+#[path = "support/relation_update_app.rs"]
+mod relation_update_app;
 #[path = "emit_and_run/sti_subclass_associations.rs"]
 mod sti_subclass_associations;
 #[path = "support/sti_subclass_associations_app.rs"]
@@ -24150,6 +24162,10 @@ mod has_many_create_then_update;
 mod has_many_list_answers;
 #[path = "emit_and_run/has_many_list_writes.rs"]
 mod has_many_list_writes;
+#[path = "support/has_many_before_after_add_app.rs"]
+mod has_many_before_after_add_app;
+#[path = "emit_and_run/has_many_before_after_add.rs"]
+mod has_many_before_after_add;
 #[path = "emit_and_run/has_many_load_merges_held_records.rs"]
 mod has_many_load_merges_held_records;
 #[path = "emit_and_run/has_many_through_before_add.rs"]
@@ -24724,6 +24740,10 @@ mod yjit_boot;
 mod own_serializable_hash_app;
 #[path = "emit_and_run/own_serializable_hash.rs"]
 mod own_serializable_hash;
+#[path = "support/record_index_by_string_app.rs"]
+mod record_index_by_string_app;
+#[path = "emit_and_run/record_index_by_string.rs"]
+mod record_index_by_string;
 #[path = "emit_and_run/record_as_json_in_literal.rs"]
 mod record_as_json_in_literal;
 #[path = "emit_and_run/empty_base_list_override.rs"]

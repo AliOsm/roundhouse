@@ -2623,6 +2623,13 @@ module ActiveRecord
       saved
     end
 
+    def add_in_list(record)
+      owner = list_owner
+      name = list_name
+      owner._add_in_list(name, record) unless owner.nil? || name.nil?
+      record
+    end
+
     # Not left to the next read: rows already loaded are not read again.
     def hold_in_list(record)
       target = @list_target
@@ -5300,7 +5307,7 @@ module ActiveRecord
       return record if !record.nil?
       built = @model.new(scope_attributes.merge(conditions))
       yield built if block_given?
-      built
+      add_in_list(built)
     end
 
     # `lookup_keys`: the column of each association key (`owner: :owner_id`). The record is built of the conditions as

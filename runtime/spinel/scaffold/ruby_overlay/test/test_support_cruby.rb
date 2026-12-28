@@ -470,6 +470,7 @@ module RequestDispatch
           run_dispatch.call
         end
       ensure
+        @__answered_error = true if controller.instance_variable_get(:@_forgery_refused)
         Thread.current[:__rh_executor_depth] = prev_executor_depth
         ActiveSupport.reset_current_attributes! if prev_executor_depth == 0
       end
@@ -1767,6 +1768,7 @@ if defined?(RequestDispatch)
     end
 
     def dispatch_request(method, path, *rest, **kwargs)
+      @__answered_error = false
       if rest[0].is_a?(Hash) && rest[0].keys.any? { |k| k.is_a?(String) && k.include?("[") }
         rest = rest.dup
         rest[0] = _rh_expand_bracket_params(rest[0])
@@ -1844,14 +1846,8 @@ if defined?(RequestDispatch)
         end
         raise
       end
-      if _rh_show_all_exceptions? && _rh_exceptions_app && @__response
-        b = @__response.body.to_s
-        if (@__response.status == 404 && (b == "<h1>404 Not Found</h1>" || b == %({"status":404,"error":"Not Found"}))) ||
-           (@__response.status == 400 && b == "<h1>400 Bad Request</h1>") ||
-           (@__response.status == 409 && b == "<h1>409 Conflict</h1>") ||
-           (@__response.status == 422 && b == "<h1>422 Unprocessable Content</h1>")
-          return _rh_dispatch_exceptions_app(@__response.status, nil, method, headers_arg, raw_env_arg)
-        end
+      if _rh_show_all_exceptions? && _rh_exceptions_app && @__answered_error
+        return _rh_dispatch_exceptions_app(@__response.status, nil, method, headers_arg, raw_env_arg)
       end
       res
     end

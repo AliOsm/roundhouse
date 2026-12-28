@@ -293,6 +293,13 @@ impl<'a> BodyTyper<'a> {
             || class.includes.iter().chain(&class.parent).any(|above| self.defines_reader(above, name, depth + 1))
     }
 
+    pub(super) fn defines_update(&self, id: &ClassId, depth: usize) -> bool {
+        let Some(class) = self.classes().get(id) else { return false };
+        depth > 32
+            || ["update", "update!"].iter().any(|name| class.source_instance_methods.contains(&Symbol::from(*name)))
+            || class.includes.iter().chain(&class.parent).any(|above| self.defines_update(above, depth + 1))
+    }
+
     pub(super) fn reader_projection(&self, recv: &Ty, columns: &[Symbol]) -> Option<Ty> {
         let id = match recv {
             Ty::Array { elem } => match elem.as_ref() {
@@ -3996,6 +4003,12 @@ impl<'a> BodyTyper<'a> {
             //      element (`each`/`map`/`size`/…) — same types the
             //      Array representation gives.
             Some(Ty::Relation { of }) => {
+                if matches!(method.as_str(), "where!" | "order!") {
+                    return Ty::Relation { of: of.clone() };
+                }
+                if block_ret.is_none() && crate::lower::relation_update::attributes(method, args).is_some() {
+                    return Ty::Array { elem: std::sync::Arc::new(Ty::Class { id: of.clone(), args: vec![].into() }) };
+                }
                 if (matches!(method.as_str(), "find_by" | "find_by!") || method.as_str().starts_with("find_by_"))
                     && ClassInfo::class_method_ownership_unknown(self.classes(), of, method)
                 { return Ty::Untyped; }

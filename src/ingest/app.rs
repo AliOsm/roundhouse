@@ -4611,6 +4611,7 @@ end
     // After every association splice, the late one above included: the
     // splice rehomes a defaulted key first.
     resolve_inverse_foreign_keys(&mut app);
+    super::has_many_hold::report_callbacks_no_target_runs(&mut app);
     // After every splice, since a concern's `included do` declares default
     // scopes too, and before anything reads a model's scopes.
     crate::lower::default_scope::name_relation_scopes(&mut app);

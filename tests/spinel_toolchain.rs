@@ -121,6 +121,10 @@ mod params_splat_lists_app;
 mod param_value_ops;
 #[path = "support/param_value_ops_app.rs"]
 mod param_value_ops_app;
+#[path = "spinel_toolchain/params_write_values.rs"]
+mod params_write_values;
+#[path = "support/params_write_values_app.rs"]
+mod params_write_values_app;
 #[path = "spinel_toolchain/association_string_options.rs"]
 mod association_string_options;
 #[path = "support/association_string_options_app.rs"]
@@ -723,6 +727,10 @@ mod route_files_as_drawn_app;
 mod route_files_as_drawn;
 #[path = "support/route_files.rs"]
 mod route_files_contract;
+#[path = "support/public_error_pages_app.rs"]
+mod public_error_pages_app;
+#[path = "spinel_toolchain/public_error_pages.rs"]
+mod public_error_pages;
 #[path = "spinel_toolchain/route_files.rs"]
 mod route_files;
 #[path = "support/route_request_defaults.rs"]
@@ -875,6 +883,10 @@ mod argument_packets;
 mod untyped_argument_app;
 #[path = "spinel_toolchain/untyped_argument.rs"]
 mod untyped_argument;
+#[path = "support/record_index_by_string_app.rs"]
+mod record_index_by_string_app;
+#[path = "spinel_toolchain/record_index_by_string.rs"]
+mod record_index_by_string;
 #[path = "support/untyped_query_option_app.rs"]
 mod untyped_query_option_app;
 #[path = "spinel_toolchain/untyped_query_option.rs"]
@@ -961,6 +973,10 @@ mod class_side_delegate_app;
 mod array_answering_scope;
 #[path = "support/array_answering_scope_app.rs"]
 mod array_answering_scope_app;
+#[path = "spinel_toolchain/relation_update.rs"]
+mod relation_update;
+#[path = "support/relation_update_app.rs"]
+mod relation_update_app;
 #[path = "spinel_toolchain/sti_subclass_associations.rs"]
 mod sti_subclass_associations;
 #[path = "support/sti_subclass_associations_app.rs"]
@@ -1744,6 +1760,10 @@ mod activerecord_import;
 mod count_column_app;
 #[path = "support/attribute_api_names_app.rs"]
 mod attribute_api_names_app;
+#[path = "support/has_many_before_after_add_app.rs"]
+mod has_many_before_after_add_app;
+#[path = "spinel_toolchain/has_many_before_after_add.rs"]
+mod has_many_before_after_add;
 #[path = "support/has_many_new_attrs_app.rs"]
 mod has_many_new_attrs_app;
 #[path = "spinel_toolchain/has_many_push_answer.rs"]

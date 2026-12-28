@@ -1791,6 +1791,8 @@ pub struct AssocRegistry {
     /// `__push_<name>`, the ruby family): `build` hands its record there
     /// and `<<` goes there.
     has_many_held: HashSet<(ClassId, Symbol)>,
+    /// Of those, the ones whose `create` runs an association callback before the save (`__create_<name>`).
+    has_many_called_back: HashSet<(ClassId, Symbol)>,
     /// (model, has_many name, prefix): `<prefix><name>` is a method of the model a call that takes from, or adds to, the
     /// association goes to (`ingest::collection_writes`).
     has_many_writes: HashSet<(ClassId, Symbol, &'static str)>,
@@ -2229,6 +2231,19 @@ impl AssocRegistry {
             _ => AssocBuildTarget::Declined,
         }
     }
+    /// Whether a record the owner's `assoc` creates goes through the callbacks `ingest::has_many_hold` wrote.
+    pub fn calls_back(&self, owner: &Expr, assoc: &Symbol) -> bool {
+        let declared = |model: &ClassId| {
+            self.declaring_class(model, assoc).is_some_and(|class| self.has_many_called_back.contains(&(class.clone(), assoc.clone())))
+        };
+        match self.owner_models(owner, assoc) {
+            Some(models) => {
+                let models: Vec<_> = models.into_iter().collect();
+                !models.is_empty() && models.iter().all(|m| declared(m))
+            }
+            None => self.declaring_class_by_name(owner, assoc).is_some_and(|class| self.has_many_called_back.contains(&(class.clone(), assoc.clone()))),
+        }
+    }
     /// Every has_many whose name the app defines once more, in any class, module or test: as a method (a `def`, an
     /// `alias`, a call that defines one, the text of an eval), or as the same association in a model below one that has it.
     /// The record may be that class's, have that module mixed in from anywhere, or be given the method alone, and then
@@ -2377,6 +2392,7 @@ impl AssocRegistry {
             assoc_extension,
             has_many_inverse,
             has_many_held,
+            has_many_called_back,
             has_many_writes,
             through_built,
             has_many_through,
@@ -2403,6 +2419,7 @@ impl AssocRegistry {
         has_many_build_unseedable.remove(&key);
         has_many_owner_key.remove(&key);
         has_many_held.remove(&key);
+        has_many_called_back.remove(&key);
         has_many_writes.retain(|(m, n, _)| m != model || n != name);
         through_built.remove(&key);
         has_many_through.remove(&key);
@@ -3045,6 +3062,9 @@ pub fn build_assoc_registry(models: &[Model]) -> AssocRegistry {
                     }
                     if m.methods().any(|d| d.name.as_str() == format!("__hold_{name}")) {
                         reg.has_many_held.insert((m.name.clone(), name.clone()));
+                    }
+                    if m.methods().any(|d| d.name.as_str() == format!("__create_bang_{name}")) {
+                        reg.has_many_called_back.insert((m.name.clone(), name.clone()));
                     }
                     if owner_key.as_str() != "id" {
                         reg.has_many_owner_key
@@ -4518,7 +4538,12 @@ fn pushed_records(arg: &Expr) -> Option<Expr> {
             let mut elements = Vec::new();
             flat(arg, &mut elements);
             let elem = elements.first().and_then(|e| e.ty.clone());
+            // `push(first, more)`: an element that is a list itself, or may be, gives its records.
+            let nested = elements.iter().any(|e| !matches!(e.ty.as_ref().map(Ty::peel_nilable), Some(Ty::Class { .. })));
             let mut list = Expr::new(arg.span, ExprNode::Array { elements, style: style.clone() });
+            if nested {
+                return Some(syn(arg.span, ExprNode::Send { recv: Some(list), method: Symbol::from("flatten"), args: vec![], block: None, parenthesized: false }));
+            }
             if let Some(elem) = elem {
                 list.ty = Some(Ty::Array { elem: elem.into() });
             }
@@ -6951,7 +6976,79 @@ fn memoize_finder_owner(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Opti
     Some(result)
 }
 
+/// `owner.items.where(…).create!(…)`: the owner and the method of its own that runs the association's callbacks around the
+/// add, as Rails' `AssociationRelation` hands the record to the association. Not one whose owner would be read twice.
+fn scoped_add(expr: &Expr, ctx: &Ctx) -> Option<(Expr, &'static str, Symbol)> {
+    if ctx.assocs.has_many_called_back.is_empty() {
+        return None;
+    }
+    let ExprNode::Send { recv: Some(scoped), method, args, .. } = &*expr.node else { return None };
+    let prefix = match method.as_str() {
+        "build" | "new" => "__hold_",
+        "create" => "__create_",
+        "create!" => "__create_bang_",
+        _ => return None,
+    };
+    if args.len() > 1 || matches!(args.first().map(|a| &*a.node), Some(ExprNode::Array { .. })) {
+        return None;
+    }
+    let mut read = scoped;
+    let mut hops: Vec<&Symbol> = Vec::new();
+    loop {
+        let ExprNode::Send { recv, method: name, args, block, .. } = &*read.node else { return None };
+        let owner = recv.clone().unwrap_or_else(|| syn(read.span, ExprNode::SelfRef));
+        if !hops.is_empty() && args.is_empty() && block.is_none() && owner_repeats_safely(&owner) {
+            let runs = match (&*owner.node, &ctx.instance_self) {
+                (ExprNode::SelfRef, Some(model)) => ctx
+                    .assocs
+                    .declaring_class(model, name)
+                    .is_some_and(|class| ctx.assocs.has_many_called_back.contains(&(class.clone(), name.clone()))),
+                _ => ctx.assocs.calls_back(&owner, name),
+            };
+            // Still the association narrowed: `tracks.first.notes` is a track's own.
+            let narrows = |hop: &Symbol| is_relation_chain_method(hop.as_str()) || ctx.models.iter().any(|model| ctx.scope_of(model, hop));
+            if runs && hops.iter().all(|hop| narrows(hop)) {
+                return Some((owner, prefix, name.clone()));
+            }
+        }
+        read = recv.as_ref()?;
+        hops.push(name);
+    }
+}
+
 pub(crate) fn rewrite(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<ClassId> {
+    let Some((owner, prefix, name)) = scoped_add(expr, ctx) else { return rewrite_as_written(expr, ctx, locals) };
+    let after_block = expr.decisions & crate::expr::ADDED_AFTER_BLOCK != 0;
+    let model = rewrite_as_written(expr, ctx, locals);
+    let span = expr.span;
+    if let ExprNode::Send { recv: Some(built_on), method, args, .. } = &mut *expr.node
+        && matches!(method.as_str(), "build" | "new" | "create" | "create!")
+    {
+        // The model's constructor, given the relation's attributes, or the relation itself: Spinel's has no `new`, and its
+        // `build` takes the attributes always.
+        if matches!(&*built_on.node, ExprNode::Const { .. }) {
+            *method = Symbol::from("new");
+        } else {
+            *method = Symbol::from("build");
+            if args.is_empty() {
+                args.push(syn(span, ExprNode::Hash { entries: vec![], kwargs: false }));
+            }
+        }
+        let ty = expr.ty.clone();
+        let record = std::mem::replace(expr, syn(span, ExprNode::Lit { value: Literal::Nil }));
+        let recv = (!matches!(&*owner.node, ExprNode::SelfRef)).then_some(owner);
+        let to_owner = |prefix: &str, record: Expr| {
+            syn(span, ExprNode::Send { recv: recv.clone(), method: Symbol::from(format!("{prefix}{name}")), args: vec![record], block: None, parenthesized: true })
+        };
+        // The scope gave the record its key alone; Rails hands it the owner too, ahead of `before_add`.
+        let owned = to_owner("__own_", record);
+        *expr = if after_block { owned } else { to_owner(prefix, owned) };
+        expr.ty = ty;
+    }
+    model
+}
+
+fn rewrite_as_written(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<ClassId> {
     if let Some(model) = memoize_finder_owner(expr, ctx, locals) { return model; }
     match &*expr.node {
         // Statement sequence: thread `locals` left-to-right; the Seq's value
@@ -7752,10 +7849,10 @@ fn rewrite_send_to_one(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Optio
                     };
                     let args = match args.as_slice() {
                         [] => vec![],
-                        [one] => vec![written_records(one)],
+                        [one] if !matches!(&*one.node, ExprNode::Splat { .. }) => vec![written_records(one)],
                         _ => {
                             let mut list = syn(span, ExprNode::Array { elements: args.clone(), style: Default::default() });
-                            list.ty = args[0].ty.clone().map(|ty| crate::ty::Ty::Array { elem: ty.into() });
+                            list.ty = args[0].ty.clone().filter(|_| args.len() > 1).map(|ty| crate::ty::Ty::Array { elem: ty.into() });
                             vec![written_records(&list)]
                         }
                     };
@@ -7763,15 +7860,32 @@ fn rewrite_send_to_one(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Optio
                     return None;
                 }
                 // Not with the seeds below: they refuse a scoped association, and `<<` takes nothing of its scope.
-                if aargs.is_empty() && method.as_str() == "<<" && args.len() == 1 && block.is_none() {
+                if aargs.is_empty() && block.is_none() && method.as_str() == "replace" && args.len() == 1 {
                     let owner = match &*ir.node {
                         ExprNode::SelfRef => ctx.instance_self.clone(),
                         _ => assoc_read_target(ir, aname, ctx.assocs).and_then(|(owner, _, _)| owner),
                     };
                     if owner.is_some_and(|m| ctx.assocs.has_many_held.contains(&(m, aname.clone()))) {
-                        let (callee, arg) = match pushed_records(&args[0]) {
+                        *expr = put(span, Some(ir.clone()), Symbol::from(format!("{aname}=")), args.clone(), None, false);
+                        return None;
+                    }
+                }
+                if aargs.is_empty()
+                    && block.is_none()
+                    && ((method.as_str() == "<<" && args.len() == 1) || (matches!(method.as_str(), "push" | "append" | "concat") && !args.is_empty()))
+                {
+                    let owner = match &*ir.node {
+                        ExprNode::SelfRef => ctx.instance_self.clone(),
+                        _ => assoc_read_target(ir, aname, ctx.assocs).and_then(|(owner, _, _)| owner),
+                    };
+                    if owner.is_some_and(|m| ctx.assocs.has_many_held.contains(&(m, aname.clone()))) {
+                        let pushed = match args.as_slice() {
+                            [one] if !matches!(&*one.node, ExprNode::Splat { .. }) => one.clone(),
+                            _ => syn(span, ExprNode::Array { elements: args.clone(), style: Default::default() }),
+                        };
+                        let (callee, arg) = match pushed_records(&pushed) {
                             Some(records) => (format!("__push_all_{aname}"), records),
-                            None => (format!("__push_{aname}"), args[0].clone()),
+                            None => (format!("__push_{aname}"), pushed),
                         };
                         *expr = put(span, Some(ir.clone()), Symbol::from(callee), vec![arg], None, true);
                         return None;
@@ -7942,8 +8056,15 @@ fn rewrite_send_to_one(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Optio
                             _ => None,
                         };
                         if let Some(ctor_name) = ctor {
+                            // Constructed here and saved there: Rails runs `before_add` ahead of the save.
+                            let called_back = (held
+                                && ctor_name != "new"
+                                && owner_model.as_ref().is_some_and(|m| ctx.assocs.has_many_called_back.contains(&(m.clone(), aname.clone()))))
+                            .then_some(if ctor_name == "create" { "__create_" } else { "__create_bang_" });
                             let holds = held
+                                && expr.decisions & crate::expr::ADDED_AFTER_BLOCK == 0
                                 && (ctor_name == "new"
+                                    || called_back.is_some()
                                     || (matches!(ctor_name, "create" | "create!") && owner_repeats_safely(ir)));
                             // Not saved through the owner's belongs_to on a new owner: Rails refuses `create` there
                             // (`RecordNotSaved`) rather than saving the owner first.
@@ -8111,7 +8232,7 @@ fn rewrite_send_to_one(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Optio
                                 *expr = put(
                                     span,
                                     Some(const_expr(span, &target)),
-                                    Symbol::from(ctor_name),
+                                    Symbol::from(if called_back.is_some() { "new" } else { ctor_name }),
                                     merged,
                                     block,
                                     true,
@@ -8138,7 +8259,10 @@ fn rewrite_send_to_one(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Optio
                                     *expr = put(
                                         span,
                                         Some(if guard_unsaved { owner_again.clone() } else { owner_first.clone() }),
-                                        Symbol::from(format!("__hold_{aname}")),
+                                        Symbol::from(match called_back {
+                                            Some(prefix) => format!("{prefix}{aname}"),
+                                            None => format!("__hold_{aname}"),
+                                        }),
                                         vec![built],
                                         None,
                                         true,

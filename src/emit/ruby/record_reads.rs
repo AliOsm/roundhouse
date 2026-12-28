@@ -10,6 +10,7 @@
 
 use crate::det::{HashMap, HashSet};
 use crate::dialect::{AccessorKind, LibraryClass, MethodDef, MethodReceiver};
+use crate::emit::shared::schema_sql::Dialect;
 use crate::expr::{Expr, ExprNode, LValue, Literal};
 use crate::ident::{ClassId, Symbol};
 use crate::span::Span;
@@ -1859,14 +1860,8 @@ fn build_direct_hydration_plan(
     })
 }
 
-fn install_direct_hydration(lc: &mut LibraryClass, plan: DirectHydrationPlan) {
-    let Some(orig_from_stmt) = lc.methods_mut().find(|m| {
-        m.receiver == MethodReceiver::Class && m.name.as_str() == "from_stmt" && m.name_span.is_synthetic()
-    }) else {
-        return;
-    };
-    orig_from_stmt.name = Symbol::from("_from_stmt_fallback");
-
+/// The instance methods that fill a record from the cells of one row.
+fn row_readers(lc: &LibraryClass, plan: &DirectHydrationPlan) -> Vec<MethodDef> {
     // 1. Instance method: `_hydrate_from_row_cols(row)`
     let mut cols_src = String::from("def _hydrate_from_row_cols(row)\n  @persisted = true\n  @destroyed = false\n");
     for col in &plan.columns {
@@ -1944,15 +1939,34 @@ fn install_direct_hydration(lc: &mut LibraryClass, plan: DirectHydrationPlan) {
         m.name_span = Span::synthetic();
         m.enclosing_class = Some(lc.name.0.clone());
     }
-    lc.add_methods(inst_methods);
+    inst_methods
+}
 
-    // 3. Class methods: `from_stmt(stmt)`, owner/runtime-guard metadata, bulk `_hydrate_all(sql)`, + optional `_rh_hydrate_specs` / flags
+fn install_direct_hydration(lc: &mut LibraryClass, plan: DirectHydrationPlan) {
+    // Not on PostgreSQL, whose `Db` (runtime/spinel/db_pg.rb) hands out no row and defines no `_row_*` to decode one:
+    // `from_stmt` and `_hydrate_all` stay as lowered there. The class still says what it holds, which
+    // `Relation#load_records` and the Dirty readers ask on either database.
+    let reads_rows = Dialect::current() != Dialect::Postgres;
     let class_name = lc.name.clone();
     let owner_path = class_name.0.as_str();
-    let mut cls_src = format!(
-        "def self.from_stmt(stmt)\n  row = ::Db._current_row(stmt)\n  return _from_stmt_fallback(stmt) if row.nil? || _rh_direct_hydration_blocked?\n  allocate._hydrate_from_row(row)\nend\ndef self._rh_direct_hydration_owner\n  {owner_path}\nend\n",
-    );
-    if let Some(orig_hydrate_all) = lc.methods_mut().find(|m| {
+    let mut cls_src = String::new();
+    if reads_rows {
+        let Some(orig_from_stmt) = lc.methods_mut().find(|m| {
+            m.receiver == MethodReceiver::Class && m.name.as_str() == "from_stmt" && m.name_span.is_synthetic()
+        }) else {
+            return;
+        };
+        orig_from_stmt.name = Symbol::from("_from_stmt_fallback");
+        let readers = row_readers(lc, &plan);
+        lc.add_methods(readers);
+        cls_src.push_str(
+            "def self.from_stmt(stmt)\n  row = ::Db._current_row(stmt)\n  return _from_stmt_fallback(stmt) if row.nil? || _rh_direct_hydration_blocked?\n  allocate._hydrate_from_row(row)\nend\n",
+        );
+    }
+
+    // 3. The other class methods: owner/runtime-guard metadata, bulk `_hydrate_all(sql)`, + optional `_rh_hydrate_specs` / flags
+    cls_src.push_str(&format!("def self._rh_direct_hydration_owner\n  {owner_path}\nend\n"));
+    if reads_rows && let Some(orig_hydrate_all) = lc.methods_mut().find(|m| {
         m.receiver == MethodReceiver::Class
             && m.name.as_str() == "_hydrate_all"
             && m.name_span.is_synthetic()

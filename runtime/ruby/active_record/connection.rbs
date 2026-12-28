@@ -140,6 +140,7 @@ module ActiveRecord
     def _eager_row?: () -> bool
     def _eager_row!: () -> Base
     def _raise_readonly_record_error: () -> nil
+    def _add_in_list: (Symbol _name, Base _record) -> nil
     def _save_in_list: (Symbol name, Base record, bool bang) -> bool
     def assign_attributes: (Hash[String | Symbol, untyped] attributes) -> nil
     def attributes=: (Hash[String | Symbol, untyped] attributes) -> nil

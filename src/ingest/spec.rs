@@ -31,6 +31,7 @@
 //! - `before` and `after`, bare or `(:each)` / `(:example)`;
 //! - `it` / `specify` / `example` with a block; `xit` and block-less
 //!   examples are pending in RSpec, so they are not tests here either;
+//! - `each` over a literal Array or Hash of plain literals around examples;
 //! - helper `def`s in a group body;
 //! - `expect(x).to` / `not_to` / `to_not` and `is_expected.to` with `eq`,
 //!   `eql`, `equal`, `be(x)`, `be_nil`, `be_truthy`, `be_falsey`, `be_a` /
@@ -48,7 +49,7 @@
 //!   matchers, `and_return` / `and_raise` / `and_yield`, `receive_messages`,
 //!   `*_any_instance_of`, `double` / `instance_double` as `stub`).
 
-use crate::det::HashMap;
+use crate::det::{HashMap, HashSet};
 
 use ruby_prism::Node;
 
@@ -57,11 +58,13 @@ use crate::ingest::prism_api::PrismLocation;
 use crate::dialect::{AccessorKind, LibraryClass, MethodDef, MethodReceiver, MethodVisibility, Test, TestModule};
 use crate::effect::EffectSet;
 use crate::expr::{Expr, ExprNode, LValue, Literal};
+use crate::lower::test_module_to_library::sanitize_test_name;
 use crate::span::Span;
 use crate::{ClassId, Symbol};
 
 use super::expr::ingest_expr;
 use super::library_class::ingest_library_method;
+use super::test::{literal_each, loop_bindings, test_name, LoopParam};
 use super::util::{constant_id_str, constant_path_of, flatten_statements, node_span};
 use super::{IngestError, IngestResult};
 
@@ -299,8 +302,7 @@ impl Reader<'_> {
             };
             let name = constant_id_str(&item.name());
             if item.receiver().is_some() {
-                self.refuse(stmt, &format!("`{}` in an example group", self.text(stmt)))?;
-                refused = true;
+                refused |= !self.example_loop(&item, &mut examples)?;
                 continue;
             }
             let ok = match name {
@@ -312,7 +314,7 @@ impl Reader<'_> {
                 "subject" => self.read_subject(&item, &mut frame)?,
                 "before" => self.read_hook(&item, &mut frame, "before")?,
                 "after" => self.read_hook(&item, &mut frame, "after")?,
-                "it" | "specify" | "example" => match self.example(&item)? {
+                "it" | "specify" | "example" => match self.example(&item, &[])? {
                     Some((desc, body)) => {
                         examples.push((desc, item.as_node(), body));
                         true
@@ -484,20 +486,62 @@ impl Reader<'_> {
         Ok(true)
     }
 
-    /// An example's description and body. `None` when the example was
-    /// refused (survey mode).
+    /// The examples of `[1, 2].each do |n| it "doubles #{n}" ... end`, one
+    /// per element, as RSpec declares them when the group's body runs the
+    /// loop. The loops `ingest::test` unrolls in a test class, holding only
+    /// examples: a `let` or hook there would be the group's, last element
+    /// winning. `false` when the call was refused (survey mode).
+    fn example_loop<'pr>(
+        &self,
+        call: &ruby_prism::CallNode<'pr>,
+        examples: &mut Vec<(String, Node<'pr>, ExampleBody<'pr>)>,
+    ) -> IngestResult<bool> {
+        let node = call.as_node();
+        let Some(block) = call.block().and_then(|b| b.as_block_node()) else {
+            self.refuse(&node, &format!("`{}` in an example group", self.text(&node)))?;
+            return Ok(false);
+        };
+        let rows = match literal_each(call, &block) {
+            Ok(rows) => rows,
+            Err(why) => {
+                self.refuse(&node, &format!("`{}` in an example group ({why})", self.text(&node)))?;
+                return Ok(false);
+            }
+        };
+        let stmts = block.body().map(flatten_statements).unwrap_or_default();
+        for row in &rows {
+            for stmt in &stmts {
+                let Some(item) = stmt.as_call_node().filter(|c| {
+                    c.receiver().is_none() && matches!(constant_id_str(&c.name()), "it" | "specify" | "example")
+                }) else {
+                    self.refuse(stmt, &format!("`{}` in a loop in an example group", self.text(stmt)))?;
+                    return Ok(false);
+                };
+                let Some((desc, body)) = self.example(&item, row)? else { return Ok(false) };
+                examples.push((desc, item.as_node(), body));
+            }
+        }
+        Ok(true)
+    }
+
+    /// An example's description and body, with the parameters of the loop
+    /// that declares it, if any. `None` when the example was refused
+    /// (survey mode).
     fn example<'pr>(
         &self,
         call: &ruby_prism::CallNode<'pr>,
+        row: &[LoopParam<'_>],
     ) -> IngestResult<Option<(String, ExampleBody<'pr>)>> {
         let node = call.as_node();
         let args: Vec<Node<'_>> = call.arguments().map(|a| a.arguments().iter().collect()).unwrap_or_default();
         let desc = match args.as_slice() {
-            [] => format!("example at line {}", self.line(&node)),
-            [s] if s.as_string_node().is_some() => {
-                String::from_utf8_lossy(s.as_string_node().unwrap().unescaped()).into_owned()
-            }
-            _ => {
+            [] => Some(format!("example at line {}", self.line(&node))),
+            [s] => test_name(s, row),
+            _ => None,
+        };
+        let desc = match desc {
+            Some(desc) => desc,
+            None => {
                 self.refuse(&node, "example arguments other than one description string")?;
                 return Ok(None);
             }
@@ -513,10 +557,13 @@ impl Reader<'_> {
             self.refuse(&node, "block parameters on an example")?;
             return Ok(None);
         }
-        Ok(Some((desc, match block.body() {
-            Some(body) => ExampleBody::Body(body),
-            None => ExampleBody::Empty,
-        })))
+        let Some(body) = block.body() else { return Ok(Some((desc, ExampleBody::Empty))) };
+        let bindings = if row.is_empty() { Some(Vec::new()) } else { loop_bindings(&body, row, self.file)? };
+        let Some(bindings) = bindings else {
+            self.refuse(&node, "an example that does more than read the parameters of the loop around it")?;
+            return Ok(None);
+        };
+        Ok(Some((desc, ExampleBody::Body(body, bindings))))
     }
 
     /// The ingested body of `name { ... }`, or `None` with the construct
@@ -701,12 +748,20 @@ impl Reader<'_> {
         }
 
         let mut tests = Vec::new();
-        let mut seen: HashMap<String, usize> = HashMap::default();
+        let mut seen: HashSet<String> = HashSet::default();
         for (desc, node, body) in examples {
             let body = match body {
                 ExampleBody::Pending => continue,
                 ExampleBody::Empty => nil(node_span(&node, self.file)),
-                ExampleBody::Body(body) => ingest_expr(&body, self.file)?,
+                ExampleBody::Body(body, mut bindings) => {
+                    let body = ingest_expr(&body, self.file)?;
+                    if bindings.is_empty() {
+                        body
+                    } else {
+                        bindings.push(body);
+                        Expr::new(Span::synthetic(), ExprNode::Seq { exprs: bindings })
+                    }
+                }
             };
             let body = match rewrite(&body) {
                 Ok(b) => b,
@@ -715,9 +770,14 @@ impl Reader<'_> {
                     continue;
                 }
             };
-            let count = seen.entry(desc.clone()).or_insert(0);
-            *count += 1;
-            let name = if *count == 1 { desc } else { format!("{desc} {count}") };
+            // Numbered until the emitted method name is free: `"adds +"` and `"adds -"` are both `test_adds`
+            // there, and the second `def` would replace the first.
+            let mut name = desc.clone();
+            let mut count = 1;
+            while !seen.insert(sanitize_test_name(&name)) {
+                count += 1;
+                name = format!("{desc} {count}");
+            }
             tests.push(Test { name, body });
         }
         if tests.is_empty() {
@@ -1363,7 +1423,8 @@ enum ExampleBody<'pr> {
     Pending,
     /// `it "x" do end`: passes in RSpec, as an empty test does.
     Empty,
-    Body(Node<'pr>),
+    /// The body, and the loop parameters bound ahead of it.
+    Body(Node<'pr>, Vec<Expr>),
 }
 
 /// The one symbol argument of `let(:name)`, `before(:each)`, ...
@@ -2590,6 +2651,61 @@ end
         let tms = ingest(src);
         let names: Vec<&str> = tms[0].tests.iter().map(|t| t.name.as_str()).collect();
         assert_eq!(names, ["works", "works 2"]);
+    }
+
+    // Names the emit would give one method (`test_adds`) are numbered
+    // apart too, past a description that already ends in the number.
+    #[test]
+    fn descriptions_emitted_alike_get_distinct_test_names() {
+        let src = "describe Article do\n  it \"adds +\" do\n  end\n  it \"adds 2\" do\n  end\n  it \"adds -\" do\n  end\nend\n";
+        let tms = ingest(src);
+        let names: Vec<&str> = tms[0].tests.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, ["adds +", "adds 2", "adds - 3"]);
+    }
+
+    fn loop_example_names(shape: &str) -> IngestResult<Vec<String>> {
+        let src = format!("describe Article do\n  {shape}\nend\n");
+        let tms = ingest_spec_files(src.as_bytes(), "/app/spec/models/article_spec.rb")?;
+        Ok(tms.iter().flat_map(|tm| tm.tests.iter().map(|t| t.name.clone())).collect())
+    }
+
+    // An example per element, as RSpec declares them when the group's
+    // body runs the loop.
+    #[test]
+    fn a_loop_over_a_literal_declares_an_example_per_element() {
+        for (shape, expected) in [
+            ("[1, 2].each do |n|\n    it \"doubles #{n}\" do\n      expect(n).to eq(n)\n    end\n  end", vec!["doubles 1", "doubles 2"]),
+            ("{ \"a\" => 1, b: nil }.each do |k, v|\n    specify \"#{k} is #{v}\" do\n      expect(k).to eq(v)\n    end\n  end", vec!["a is 1", "b is "]),
+            ("[[:one, 1], [:two, 2]].each do |name, n|\n    example \"#{name} #{n}\" do\n    end\n  end", vec!["one 1", "two 2"]),
+            ("%w[a b].each { |x| it(x) { expect(x).to eq(x) } }", vec!["a", "b"]),
+            ("%i[a b].each { |x| it(\"has #{x}\") { expect(x).to eq(x) } }", vec!["has a", "has b"]),
+            // RSpec runs both; so does a loop whose description names no element.
+            ("[1, 2].each { |n| it(\"works\") { expect(n).to eq(n) } }", vec!["works", "works 2"]),
+            ("[1, 2].each { |n| it { expect(n).to eq(n) } }", vec!["example at line 2", "example at line 2 2"]),
+            // Pending in RSpec: no test.
+            ("[1, 2].each { |n| it \"later #{n}\" }", vec![]),
+        ] {
+            assert_eq!(loop_example_names(shape).expect(shape), expected, "{shape}");
+        }
+    }
+
+    #[test]
+    fn a_loop_it_cannot_unroll_is_refused() {
+        for (shape, why) in [
+            ("NAMES.each { |x| it(x) { } }", "does not iterate a literal"),
+            ("[x, y].each { |n| it(\"n\") { } }", "not a plain literal"),
+            ("[1, 2].each_with_index { |n, i| it(\"#{n}\") { } }", "not `each` over a literal"),
+            ("[1, 2].each { it(\"#{_1}\") { } }", "not plain names"),
+            ("{ a: 1, a: 2 }.each { |k, v| it(\"#{v}\") { } }", "repeats a key"),
+            ("[1, 2].each { |n| it(\"#{n + 1}\") { } }", "one description string"),
+            ("[1, 2].each { |n| it(\"#{n}\") { n += 1 } }", "more than read the parameters"),
+            ("[1, 2].each { |n| let(:x) { n } }", "`let(:x) { n }` in a loop"),
+            ("[1, 2].each { |n| context(\"with #{n}\") { it(\"x\") { } } }", "in a loop in an example group"),
+            ("[1, 2].each { |n| [3].each { |m| it(\"#{m}\") { } } }", "in a loop in an example group"),
+        ] {
+            let err = loop_example_names(shape).expect_err(shape).to_string();
+            assert!(err.contains(why), "{shape}: {err}");
+        }
     }
 
     #[test]

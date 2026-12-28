@@ -160,6 +160,11 @@ pub const BUILTIN_ALIAS: u64 = 1 << 26;
 /// `@article.x` the build replaced, which read the owner unconditionally.
 pub const BUILD_OWNER: u64 = 1 << 24;
 
+/// The `new` of an inlined `owner.items.create! { |item| … }` (`lower::create_block`) whose association has callbacks: the
+/// record is not added where it is built, but by the save after the block. Shares its bit with [`FORMAT_VARIANT_CALL`],
+/// which only a route helper's call carries: every bit is taken.
+pub const ADDED_AFTER_BLOCK: u64 = FORMAT_VARIANT_CALL;
+
 /// A constant path whose parent is a value (`self.class::KINDS`), ingested
 /// as the analysis' `const_get(:KINDS)`. The ruby family writes it back as
 /// the path: `const_get` also finds a top-level constant, which `::` does
