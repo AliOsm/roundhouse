@@ -112,7 +112,6 @@ module ActiveRecord
   end
 
   class UnmodifiableRelation < ActiveRecordError
-    def initialize: (?String message) -> void
   end
 
   class RecordNotSaved < ActiveRecordError

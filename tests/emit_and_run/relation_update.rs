@@ -17,6 +17,6 @@ fn an_update_the_rows_would_not_run_stays_reported() {
             .write("app/models/loan.rb", loan)
             .write("app/models/desk.rb", &format!("class Desk\n  def run = Loan.where(year: 1).{call}\nend\n"))
             .emit(roundhouse::project::BuildTarget::Ruby);
-        assert!(errors.iter().any(|e| e.contains("`update`")), "{call}: {errors:?}");
+        assert!(errors.iter().any(|e| e.contains("update on a relation not supported")), "{call}: {errors:?}");
     }
 }

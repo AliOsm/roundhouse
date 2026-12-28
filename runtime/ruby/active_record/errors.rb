@@ -194,9 +194,6 @@ module ActiveRecord
   end
 
   class UnmodifiableRelation < ActiveRecordError
-    def initialize(message = "ActiveRecord::UnmodifiableRelation")
-      super(message)
-    end
   end
 
   # Raised by app code (`raise ActiveRecord::RecordNotSaved.new(msg, record)`) to answer 422 as Rails does, and by the Ruby targets' `save!` when a callback throws `:abort`.

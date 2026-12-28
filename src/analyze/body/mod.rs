@@ -4237,6 +4237,31 @@ impl<'a> BodyTyper<'a> {
                 {
                     return ty.clone();
                 }
+                // Not the plain "unknown method", which another arm may answer: the rows' updates are lowered to attribute writes, past the model's own.
+                if self.inquirers.is_some()
+                    && block.is_none()
+                    && let Some(Ty::Relation { of }) = recv_ty.as_ref()
+                    && matches!(method.as_str(), "update" | "update!")
+                {
+                    const OWN: &str = "update on a relation";
+                    if matches!(crate::expr::ExprCold::diagnostic(&expr.cold), Some(crate::diagnostic::DiagnosticKind::Unsupported { construct, .. }) if construct.as_str() == OWN) {
+                        crate::expr::ExprCold::set_diagnostic(&mut expr.cold, None);
+                    }
+                    let why = if self.defines_update(of, 0) {
+                        Some("which defines its own")
+                    } else if crate::lower::relation_update::attributes(method, args).is_none() {
+                        Some("given something else than attributes written out under Symbol keys")
+                    } else {
+                        None
+                    };
+                    if let Some(why) = why {
+                        crate::expr::ExprCold::set_diagnostic(&mut expr.cold, Some(crate::diagnostic::DiagnosticKind::Unsupported {
+                            target: None,
+                            construct: Symbol::from(OWN),
+                            detail: format!("`{}` on a relation of `{}`, {why}", method.as_str(), of.0.as_str()),
+                        }));
+                    }
+                }
                 if let (Some(receiver), Some(materialized)) = (recv.as_ref(), self.materialized_associations)
                     && let Some(columns) = super::assoc_pluck::reader_columns(receiver, method, args, block.as_ref(), materialized)
                 {
