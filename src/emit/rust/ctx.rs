@@ -181,6 +181,8 @@ pub struct EmitCtx {
     /// must emit `return None` rather than just `return` (E0069 in
     /// non-unit-returning functions).
     pub current_return_ty: RefCell<Option<Ty>>,
+    /// The current method returns a generic hash value directly on a miss.
+    pub default_lookup_result: Cell<bool>,
 
     /// True while rendering the body of a `pub fn new(...) -> Self`
     /// (Ruby `def initialize`). Rust constructors have no `self`

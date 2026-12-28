@@ -768,7 +768,7 @@ fn register_params_for(receiver: &str, methods: &[MethodDef]) {
             receiver,
             &key,
             m.params.iter().filter(|p| m.name.as_str() != "initialize"
-                || matches!(p.ty_kind(), crate::ty::ParamKind::Keyword { .. }))
+                || p.keyword || p.from_keyword)
                 .map(|p| camel(p.name.as_str())).collect(),
         );
         let params = match &m.signature {

@@ -11,11 +11,13 @@ impl crate::dialect::MethodDef {
     /// order. Align once before body typing and positional target emission.
     pub(crate) fn attach_library_signature(&mut self, mut sig: Ty) {
         use super::ParamKind;
-        if sig.contains_class_param()
+        // Singleton factories return instance and have no free class
+        // parameter in their own signature. Their keywords still need alignment.
+        if (sig.contains_class_param() || self.receiver == MethodReceiver::Class)
             && let Ty::Fn(function) = &mut sig
         {
             for (i, param) in self.params.iter().enumerate() {
-                if matches!(param.ty_kind(), ParamKind::Keyword { .. })
+                if (param.keyword || param.from_keyword)
                     && function
                         .params
                         .get(i)

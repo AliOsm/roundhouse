@@ -1264,6 +1264,11 @@ fn escape_str(s: &str) -> String {
 }
 
 fn emit_hash(entries: &[(Expr, Expr)], e: &Expr) -> String {
+    if let Some(ty @ crate::ty::Ty::Hash { .. }) = &e.ty
+        && ty.contains_class_param()
+    {
+        return emit_generic_literal(e, ty);
+    }
     if entries.is_empty() {
         // Untyped/var empty `{}` would be MutableMap<Any?, Any?> and
         // fail Kotlin invariance against String-keyed helper params.
@@ -1893,7 +1898,8 @@ fn emit_send(
                         format!("<{}>", args.iter().map(storage_ty).collect::<Vec<_>>().join(", "))
                     } else { String::new() }
                 }
-                (Some(n), _) => format!("<{}>", vec!["Any?"; n].join(", ")),
+                (Some(n), _) if args.is_empty() && !matches!(result_ty, Some(Ty::SelfInstance)) =>
+                    format!("<{}>", vec!["Any?"; n].join(", ")),
                 _ => String::new(),
             };
             let params = emit_call_args(recv, "initialize", args, Some(result_ty.unwrap_or(&Ty::Untyped)));

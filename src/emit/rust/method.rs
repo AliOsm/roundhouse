@@ -541,6 +541,8 @@ pub(super) fn emit_instance_method(
     // logic in `emit_assign`. The body-typer doesn't always propagate
     // Option-ness from RBS to Var reads inside the body, so this is
     // the authoritative source for "is this param Option-typed".
+    let ctx = super::expr::current_emit_ctx().expect("instance method emit context");
+    let previous_lookup = ctx.default_lookup_result.replace(false);
     let param_types = collect_param_types(m);
     let (body, mut_params) = super::expr::with_iter_mut_params(|| super::expr::with_param_types(param_types, || super::expr::with_current_return_ty(return_ty.clone().filter(|_| !is_writer_name(m.name.as_str())), || super::expr::with_method_scope(&m.body, || {
         if is_init {
@@ -576,7 +578,13 @@ pub(super) fn emit_instance_method(
     } else {
         render_return(m)
     };
-    writeln!(out, "pub fn {fn_name}{params}{ret_clause} {{").unwrap();
+    // Only the method synthesizing a missing result needs Default.
+    // In particular, constructing Store<K, V> does not require V: Default.
+    let bound = match (ctx.default_lookup_result.replace(previous_lookup), &return_ty) {
+        (true, Some(ty @ Ty::TypeParam { .. })) => format!(" where {}: Default", rust_ty(ty)),
+        _ => String::new(),
+    };
+    writeln!(out, "pub fn {fn_name}{params}{ret_clause}{bound} {{").unwrap();
     // Function-tail Some(...) wrap: if the method returns Option<T>
     // and the body's tail expression is T-typed (non-Option), wrap
     // the last line in `Some(...)`. The Ruby idiom returns the last

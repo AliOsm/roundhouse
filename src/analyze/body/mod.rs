@@ -10074,9 +10074,18 @@ impl BodyTyper<'_> {
     }
 
     fn generic_instance_type(&self, id: &crate::ident::ClassId, args: &[Expr]) -> Option<Ty> {
-        self.classes().get(id)?
-            .instance_methods.get(&Symbol::from("initialize"))?
-            .constructed_type(id, args)
+        let methods = &self.classes().get(id)?.instance_methods;
+        let init = methods.get(&Symbol::from("initialize"))?;
+        if let Some(ty) = init.constructed_type(id, args) {
+            return Some(ty);
+        }
+        // An initializer with no parameters has no occurrence of T.
+        // Recover the class binder from a sibling, just as library emit does.
+        if !args.is_empty() || !matches!(init, Ty::Fn(sig) if sig.params.is_empty()) {
+            return None;
+        }
+        let binder = methods.values().find_map(|sig| sig.class_binder(id))?;
+        Some(Ty::Class { id: id.clone(), args: vec![Ty::Untyped; binder.names.len()].into() })
     }
 
     fn has_declared_constructor(&self, ty: Option<&Ty>) -> bool {

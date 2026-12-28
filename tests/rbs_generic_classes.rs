@@ -209,6 +209,7 @@ end
         parse_library_with_rbs(
             br#"
 class ForwardBox
+  def self.make(item); new(item); end
   def initialize(x); @x=x; end
   def value; @x; end
 end
@@ -223,6 +224,7 @@ end
 "#,
             r#"
 class ForwardBox[T]
+  def self.make: (Integer item) -> instance
   def initialize: (T? x) -> void
   def value: () -> T?
 end
@@ -240,10 +242,10 @@ end
         .unwrap(),
     );
     let rs = rust::emit_library_classes(&classes).unwrap();
-    let kt = classes
-        .iter()
-        .map(|class| kotlin::emit_library_class_result(class).unwrap())
-        .collect();
+    let (kt, diagnostics) = roundhouse::emit::diagnostics::scope(|| {
+        classes.iter().map(|class| kotlin::emit_library_class_result(class).unwrap()).collect()
+    });
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
     (rs, kt)
 }
 
@@ -327,12 +329,10 @@ fn app_calls(target: roundhouse::project::BuildTarget) -> String {
 ";
         }
         if name == "Twin" {
-            if !rust {
-                // A singleton initialize must not control the nested map argument to Twin.new.
-                ruby += " def self.initialize(label); label; end\n def nested; {'outer' => {'inner' => @item}}; end\n";
-                rbs += " def self.initialize: (String label) -> String\n def nested: () -> Hash[String, Hash[String,T]]\n";
-            }
             ruby += "
+ def self.initialize(label); 7; end
+ def nested; {'outer' => {'inner' => @item}}; end
+ def self.make(label: \"ok\", item:); new(item); end
  def self.item; 7; end
  def answer; 42; end
  def replicate; self.class.new(@item); end
@@ -345,6 +345,9 @@ fn app_calls(target: roundhouse::project::BuildTarget) -> String {
  def self.empty?; true; end
 ";
             rbs += "
+ def self.initialize: (String label) -> Integer
+ def nested: () -> Hash[String, Hash[String,T]]
+ def self.make: (item: Integer, ?label: String) -> instance
  def self.item: () -> Integer
  def answer: () -> Integer
  def replicate: () -> Twin[T]
@@ -360,12 +363,10 @@ fn app_calls(target: roundhouse::project::BuildTarget) -> String {
         ruby += "end\n";
         rbs += "end\n";
     }
-    if !rust {
-        ruby += "class Lookup\n def initialize; end\n def echo(k); k; end\n def self.run; Lookup.new.echo(42); end\nend\n";
-        rbs += "class Lookup[T]\n def initialize: () -> void\n def echo: (T k) -> T\n def self.run: () -> untyped\nend\n";
-    }
-    ruby += "class Bag\n def initialize(seed); @seed=seed; @items=[nil]; end\n def items; @items; end\nend\n";
-    rbs += "class Bag[T]\n @items: Array[T?]\n def initialize: (T seed) -> void\n def items: () -> Array[T?]\nend\n";
+    ruby += "class Lookup\n def initialize; end\n def echo(k); k; end\n def self.run; Lookup.new.echo(42); end\nend\n";
+    rbs += "class Lookup[T]\n def initialize: () -> void\n def echo: (T k) -> T\n def self.run: () -> untyped\nend\n";
+    ruby += "class Bag\n def initialize(seed); @seed=seed; @items=[nil]; @map={'x'=>nil}; end\n def items; @items; end\n def map; @map; end\nend\n";
+    rbs += "class Bag[T]\n @items: Array[T?]\n @map: Hash[String,T?]\n def initialize: (T seed) -> void\n def items: () -> Array[T?]\n def map: () -> Hash[String,T?]\nend\n";
     ruby += "class Coupled\n def initialize(items, right); @items = items; @right = right; end\n def items; @items; end\nend\n";
     rbs += "class Coupled[T]\n def initialize: (Array[T?] items, T right) -> void\n def items: () -> Array[T?]\nend\n";
     ruby += "class PairedMap\n def initialize(items:, right:); @items = items; @right = right; end\n def items; @items; end\nend\n";
@@ -377,6 +378,7 @@ fn app_calls(target: roundhouse::project::BuildTarget) -> String {
         dir.join("app/models/article.rb"),
         r#"
 class Article < ActiveRecord::Base
+  def self.probe_factory; Twin.make(item: 42).item; end
   def self.probe_nullable; IndexBox.new({"a" => 1, "b" => nil}).echo(nil); end
   def self.probe_nullable_merge; IndexBox.new({"a" => 1, "b" => nil}).merge({"c" => 2}); end
   def self.probe_string_echo; IndexBox.new({"a" => "x"}).echo("ok"); end
@@ -427,7 +429,11 @@ end
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
     let mut code = String::new();
     for (path, body) in files {
-        if path.ends_with("/article.rs") || path.ends_with("/Article.kt") {
+        // The standalone rustc harness has no serde_json dependency.
+        // Check the emitted untyped boundary before assembling that harness.
+        if path.ends_with("/lookup.rs") {
+            assert!(body.contains("Lookup::<serde_json::Value>::new().echo(serde_json::Value::from(42_i64))"), "{body}");
+        } else if path.ends_with("/article.rs") || path.ends_with("/Article.kt") {
             let (start, end) = if rust {
                 ("pub fn probe_", "\n    }")
             } else {
@@ -465,6 +471,13 @@ end
         }
     }
     code
+}
+
+#[test]
+fn kotlin_app_emits_typed_constructors_without_a_jvm() {
+    let code = app_calls(roundhouse::project::BuildTarget::Kotlin);
+    assert!(code.contains("Lookup<Any?>().echo(42L)"), "{code}");
+    assert!(code.contains("fun probeFactory(): Long"), "{code}");
 }
 
 #[test]
@@ -597,7 +610,11 @@ end
 #[derive(Clone)]
 struct Article { id: i64 }
 fn main() {
+    assert_eq!(ForwardBox::make(42).value(), Some(42));
+    assert_eq!(probe_factory(), 42);
     assert_eq!(Bag::new(42_i64).items(), vec![None]);
+    assert_eq!(Bag::new(42_i64).map()["x"], None);
+    assert_eq!(Twin::new(42_i64).nested()["outer"]["inner"], 42);
     let index = Keys::new(vec![1_i64]);
     assert_eq!(index.lookup(std::collections::HashMap::from([(vec![1], "one".into())])).as_deref(), Some("one"));
     // Only the key inherits the nested class's Eq + Hash bounds.
@@ -647,6 +664,10 @@ fn main() {
     assert_eq!(store.guard(1, true), "one");
     assert_eq!(store.choose(2, 1, false), "one");
     assert_eq!(store.optional(2), None);
+    let nullable = Store::new(std::collections::HashMap::from([(1_i64, None::<String>)]));
+    assert_eq!(nullable.explicit(1), None);
+    assert_eq!(nullable.explicit(2), None);
+    assert_eq!(nullable.read(2), None);
     let labels = Labels::new(std::collections::HashMap::from([("one".to_owned(), 1_i64)]));
     assert_eq!(labels.read("one"), 1);
     assert_eq!(labels.maybe("two"), None);
@@ -748,9 +769,12 @@ end
         r#"
 class Article(val id: Long)
 fun main() {
+    check(ForwardBox.make(42L).value() == 42L)
+    check(probeFactory() == 42L)
     check(Bag(42L).items() == listOf(null))
+    check(Bag(42L).map() == mapOf("x" to null))
     check(Lookup.run() == 42L)
-    check(Twin.initialize("label") == "label")
+    check(Twin.initialize("label") == 7L)
     check(Twin(42L).nested()["outer"]?.get("inner") == 42L)
     val empty: MutableList<Long?> = probeEmptyItems()
     val entries: MutableMap<String, Long?> = probeEmptyEntries()

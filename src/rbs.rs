@@ -115,7 +115,7 @@ impl Sidecar {
                     if let Some(sig) = sigs.get(&method.name)
                         && (!defaults || method.signature.is_none())
                     {
-                        method.signature = Some(sig.clone());
+                        method.attach_library_signature(sig.clone());
                     }
                 }
                 // A singleton cannot occupy an instance slot in the shared

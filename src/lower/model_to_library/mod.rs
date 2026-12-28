@@ -378,7 +378,13 @@ pub(crate) fn lower_with_generic_classes(
     for source in app.library_classes.iter().filter(|c| emits_generic_class(app, c)) {
         let mut class = source.clone();
         for m in &mut class.methods {
-            if let Some(sig) = generic_signature(app, &source.name, m) {
+            // The initializer can be the only method with no occurrence
+            // of T. Retain its signature for constructor lookup as well.
+            if m.receiver == MethodReceiver::Instance
+                && let Some(sig) = app.rbs_signatures.get(&source.name).and_then(|s| s.get(&m.name))
+                && (sig.class_binder(&source.name).is_some()
+                    || (m.name.as_str() == "initialize" && m.params.is_empty()))
+            {
                 m.attach_library_signature(sig.clone());
             }
         }

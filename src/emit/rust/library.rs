@@ -738,7 +738,7 @@ fn collect_class_method_param_tys(
         // ("new")` resolves at `Self::new(...)` / `Article::new(...)`
         // call sites (closes E0061 arity checks like the lowerer-
         // synthesized `from_row` calling `Article.new` zero-arg).
-        if m.name.as_str() == "initialize" {
+        if m.receiver == MethodReceiver::Instance && m.name.as_str() == "initialize" {
             out.insert("new".to_string(), tys.clone());
         }
         out.insert(key.into_owned(), tys);
@@ -768,7 +768,7 @@ fn collect_class_method_defaults(class: &LibraryClass) -> crate::det::HashMap<St
     let mut out = crate::det::HashMap::default();
     for (m, key) in LibraryClass::parameter_keys(&class.methods) {
         let defaults = source_defaults(m, class);
-        if m.name.as_str() == "initialize" {
+        if m.receiver == MethodReceiver::Instance && m.name.as_str() == "initialize" {
             out.insert("new".to_string(), defaults.clone());
         }
         out.insert(key.into_owned(), defaults);

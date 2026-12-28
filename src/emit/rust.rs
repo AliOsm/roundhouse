@@ -2583,7 +2583,7 @@ fn collect_global_class_methods(
             // syntactic difference; Rust always names the constructor
             // `new`). Mirrors the same alias in `collect_class_method
             // _param_tys` (library.rs) used for self-class lookups.
-            if m.name.as_str() == "initialize" {
+            if m.receiver == crate::dialect::MethodReceiver::Instance && m.name.as_str() == "initialize" {
                 entry.insert("new".to_string(), params.clone());
                 defaults_entry.insert("new".to_string(), defaults.clone());
             }
