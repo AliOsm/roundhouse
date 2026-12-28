@@ -216,7 +216,7 @@ end
 }
 
 #[test]
-fn collection_does_not_admit_unregistered_sibling_modules() {
+fn collection_admits_a_concern_written_beside_the_model() {
     let app = ingest_app_from_tree(tree(&[(
         "app/models/workspace.rb",
         r#"class Workspace < ApplicationRecord
@@ -225,7 +225,7 @@ fn collection_does_not_admit_unregistered_sibling_modules() {
     included { has_many :memberships }
   end
 end
-module Unregistered
+module Owned
   extend ActiveSupport::Concern
   included { belongs_to :workspace }
 end
@@ -236,10 +236,9 @@ end
         app.concern_model_items
             .contains_key(&roundhouse::ClassId("Workspace::Associations".into()))
     );
-    assert!(
-        !app.concern_model_items
-            .contains_key(&roundhouse::ClassId("Unregistered".into()))
-    );
+    let owned = roundhouse::ClassId("Owned".into());
+    assert!(app.concern_model_items.contains_key(&owned));
+    assert!(app.library_classes.iter().any(|class| class.name == owned));
 }
 
 #[test]

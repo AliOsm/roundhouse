@@ -1,4 +1,4 @@
-//! Classes and modules written after the model in a file of `app/models`. Ruby loads them with the model's file, and
+//! Classes and modules written beside the model in a file of `app/models`. Ruby loads them with the model's file, and
 //! the emitted program did not have them: `check` reported a read of one in a method, and nothing for one read in a
 //! callback's or an option's block, nor for a subclass. The answers are ActiveRecord 8.1.4.1's.
 
@@ -74,6 +74,53 @@ got = [
   Billing::Total.new(4).to_i
 ]
 want = [["T"], "T", "<T>", false, "x", 1, 6, 8]
+raise got.inspect unless got == want
+"##,
+        )
+        .assert_passes();
+}
+
+/// A module the model includes, a Concern among them, comes first in the file: the emitted model named a constant that
+/// was not there, and the program stopped as it loaded.
+#[test]
+fn a_module_written_before_its_model_is_included() {
+    emit_and_run::real_blog()
+        .write(
+            "app/models/article.rb",
+            r#"module ArticleTag
+  def tag = "<#{title}>"
+end
+
+module Priced
+  extend ActiveSupport::Concern
+
+  included do
+    validates :title, length: { maximum: 5 }
+    scope :short, -> { where("length(title) < 3") }
+  end
+
+  def price = title.length * 2
+end
+
+class Article < ApplicationRecord
+  include ArticleTag
+  include Priced
+
+  has_many :comments, dependent: :destroy
+end
+"#,
+        )
+        .run_ruby(
+            r##"
+Article.create!(title: "ab", body: "a body")
+Article.create!(title: "abcd", body: "a body")
+got = [
+  Article.new(title: "ab").tag,
+  Article.new(title: "abc").price,
+  Article.new(title: "abcdef").valid?,
+  Article.where(body: "a body").short.map(&:title)
+]
+want = ["<ab>", 6, false, ["ab"]]
 raise got.inspect unless got == want
 "##,
         )
