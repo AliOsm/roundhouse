@@ -657,17 +657,8 @@ pub(super) fn try_recv_typed_method(
             let repl_s = emit_expr(&args[1]);
             return Some(format!("{recv_s}.replace({needle_s}, {repl_s})"));
         }
-        // Collection lengths count entries; strings use the character-aware
-        // dispatch below. Ruby Integers lower to i64.
-        if method == "length"
-            && args.is_empty()
-            && matches!(
-                r.ty.as_ref(),
-                Some(crate::ty::Ty::Array { .. }) | Some(crate::ty::Ty::Hash { .. })
-            )
-        {
-            return Some(format!("{}.len() as i64", super::super::emit_send_recv(r)));
-        }
+        // Route length through dispatch as well. A narrowed receiver may
+        // still be stored as serde_json::Value, which has no len().
         // Recv-Ty-aware method bridge — mirrors the structure of
         // `typescript/expr.rs`'s match-on-recv-ty around lines
         // 1972–2245. Each Ruby method on Array/Str/Sym/Hash gets a
