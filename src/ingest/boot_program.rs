@@ -75,6 +75,108 @@ pub(super) fn build<V: Vfs + ?Sized>(
     // registration order within each phase.
     let mut deferred_reloader_to_prepare: Vec<Expr> = Vec::new();
     let mut deferred_config_to_prepare: Vec<Expr> = Vec::new();
+    // Lift `config.active_record.encryption.*` assignments from Rails environment
+    // files (`config/environments/{development,test,production}.rb`) BEFORE
+    // initializers so Rails' load order (environment -> initializers -> to_prepare)
+    // is preserved. Guard each file by `Rails.env == "<env>"` and skip statements
+    // that read a local variable bound outside the statement itself.
+    for env_name in ["development", "test", "production"] {
+        let rel = format!("config/environments/{env_name}.rb");
+        let full = dir.join(&rel);
+        let Ok(bytes) = vfs.read(&full) else { continue };
+        let parsed = ruby_prism::parse(&bytes);
+        let Some(prog) = parsed.node().as_program_node() else { continue };
+        let mut env_exprs: Vec<Expr> = Vec::new();
+        for stmt in prog.statements().body().iter() {
+            let Some(call) = stmt.as_call_node() else { continue };
+            if call.name().as_slice() != b"configure" || call.arguments().is_some() {
+                continue;
+            }
+            let Some(app_call) = call.receiver().and_then(|r| r.as_call_node()) else { continue };
+            if app_call.name().as_slice() != b"application" || app_call.arguments().is_some() {
+                continue;
+            }
+            let is_rails = app_call.receiver().is_some_and(|r| {
+                r.as_constant_read_node()
+                    .is_some_and(|c| c.name().as_slice() == b"Rails")
+                    || r.as_constant_path_node()
+                        .is_some_and(|c| c.parent().is_none() && c.name().is_some_and(|n| n.as_slice() == b"Rails"))
+            });
+            if !is_rails {
+                continue;
+            }
+            let Some(block) = call.block().and_then(|b| b.as_block_node()) else { continue };
+            if block.parameters().is_some() {
+                continue;
+            }
+            let Some(body) = block.body().and_then(|b| b.as_statements_node()) else { continue };
+            for inner in body.body().iter() {
+                let (read, _) = super::prism::scope(|| {
+                    super::survey::without_recording(|| super::expr::ingest_expr(&inner, &rel))
+                });
+                let Ok(expr) = read else { continue };
+                let mut touched = false;
+                let rewritten = rewrite_ar_encryption_config_inner(&expr, &mut touched);
+                if touched
+                    && !leaves_or_needs_application_self(&rewritten, true)
+                    && !reads_unbound_local(&rewritten)
+                {
+                    taken.insert((rel.clone(), inner.location().start_offset() as u32));
+                    env_exprs.push(rewritten);
+                }
+            }
+        }
+        if !env_exprs.is_empty() {
+            let span = env_exprs[0].span;
+            let mut rails_const = Expr::new(span, ExprNode::Const { path: vec![Symbol::from("Rails")] });
+            rails_const.decisions |= crate::expr::GENERATED_CONST_REF;
+            let rails_env = Expr::new(
+                span,
+                ExprNode::Send {
+                    recv: Some(rails_const),
+                    method: Symbol::from("env"),
+                    args: Vec::new(),
+                    block: None,
+                    parenthesized: false,
+                },
+            );
+            let cond = Expr::new(
+                span,
+                ExprNode::Send {
+                    recv: Some(rails_env),
+                    method: Symbol::from("=="),
+                    args: vec![Expr::new(
+                        span,
+                        ExprNode::Lit {
+                            value: crate::expr::Literal::Str {
+                                value: env_name.to_string(),
+                            },
+                        },
+                    )],
+                    block: None,
+                    parenthesized: false,
+                },
+            );
+            let then_branch = if env_exprs.len() == 1 {
+                env_exprs.pop().unwrap()
+            } else {
+                Expr::new(span, ExprNode::Seq { exprs: env_exprs })
+            };
+            app.boot_program.push(Expr::new(
+                span,
+                ExprNode::If {
+                    cond,
+                    then_branch,
+                    else_branch: Expr::new(
+                        span,
+                        ExprNode::Lit {
+                            value: crate::expr::Literal::Nil,
+                        },
+                    ),
+                },
+            ));
+        }
+    }
     // Rails runs each engine's `load_config_initializers` before the
     // application's, so an engine's statements come first.
     let (host, engines): (Vec<_>, Vec<_>) = initializer_ledger::ledger(vfs, dir, path_gems, &no_engines)
@@ -208,104 +310,6 @@ pub(super) fn build<V: Vfs + ?Sized>(
                 app.boot_program.push(rewrite_ar_encryption_config(&expr));
             }
             taken.insert((path.clone(), start));
-        }
-    }
-    // Lift `config.active_record.encryption.*` assignments from Rails environment
-    // files (`config/environments/{development,test,production}.rb`), guarded by
-    // `Rails.env == "<env>"` so test/dev encryption keys take effect without
-    // leaking across environments.
-    for env_name in ["development", "test", "production"] {
-        let rel = format!("config/environments/{env_name}.rb");
-        let full = dir.join(&rel);
-        let Ok(bytes) = vfs.read(&full) else { continue };
-        let parsed = ruby_prism::parse(&bytes);
-        let Some(prog) = parsed.node().as_program_node() else { continue };
-        let mut env_exprs: Vec<Expr> = Vec::new();
-        for stmt in prog.statements().body().iter() {
-            let Some(call) = stmt.as_call_node() else { continue };
-            if call.name().as_slice() != b"configure" || call.arguments().is_some() {
-                continue;
-            }
-            let Some(app_call) = call.receiver().and_then(|r| r.as_call_node()) else { continue };
-            if app_call.name().as_slice() != b"application" || app_call.arguments().is_some() {
-                continue;
-            }
-            let is_rails = app_call.receiver().is_some_and(|r| {
-                r.as_constant_read_node()
-                    .is_some_and(|c| c.name().as_slice() == b"Rails")
-                    || r.as_constant_path_node()
-                        .is_some_and(|c| c.parent().is_none() && c.name().is_some_and(|n| n.as_slice() == b"Rails"))
-            });
-            if !is_rails {
-                continue;
-            }
-            let Some(block) = call.block().and_then(|b| b.as_block_node()) else { continue };
-            if block.parameters().is_some() {
-                continue;
-            }
-            let Some(body) = block.body().and_then(|b| b.as_statements_node()) else { continue };
-            for inner in body.body().iter() {
-                let (read, _) = super::prism::scope(|| {
-                    super::survey::without_recording(|| super::expr::ingest_expr(&inner, &rel))
-                });
-                let Ok(expr) = read else { continue };
-                let mut touched = false;
-                let rewritten = rewrite_ar_encryption_config_inner(&expr, &mut touched);
-                if touched && !leaves_or_needs_application_self(&rewritten, true) {
-                    taken.insert((rel.clone(), inner.location().start_offset() as u32));
-                    env_exprs.push(rewritten);
-                }
-            }
-        }
-        if !env_exprs.is_empty() {
-            let span = env_exprs[0].span;
-            let mut rails_const = Expr::new(span, ExprNode::Const { path: vec![Symbol::from("Rails")] });
-            rails_const.decisions |= crate::expr::GENERATED_CONST_REF;
-            let rails_env = Expr::new(
-                span,
-                ExprNode::Send {
-                    recv: Some(rails_const),
-                    method: Symbol::from("env"),
-                    args: Vec::new(),
-                    block: None,
-                    parenthesized: false,
-                },
-            );
-            let cond = Expr::new(
-                span,
-                ExprNode::Send {
-                    recv: Some(rails_env),
-                    method: Symbol::from("=="),
-                    args: vec![Expr::new(
-                        span,
-                        ExprNode::Lit {
-                            value: crate::expr::Literal::Str {
-                                value: env_name.to_string(),
-                            },
-                        },
-                    )],
-                    block: None,
-                    parenthesized: false,
-                },
-            );
-            let then_branch = if env_exprs.len() == 1 {
-                env_exprs.pop().unwrap()
-            } else {
-                Expr::new(span, ExprNode::Seq { exprs: env_exprs })
-            };
-            app.boot_program.push(Expr::new(
-                span,
-                ExprNode::If {
-                    cond,
-                    then_branch,
-                    else_branch: Expr::new(
-                        span,
-                        ExprNode::Lit {
-                            value: crate::expr::Literal::Nil,
-                        },
-                    ),
-                },
-            ));
         }
     }
     app.boot_program.extend(deferred_reloader_to_prepare);
@@ -661,6 +665,67 @@ fn references_active_record_model(
     let mut finder = Finder { model_names, found: false };
     ruby_prism::Visit::visit(&mut finder, node);
     finder.found
+}
+
+/// True when `expr` reads a local variable not bound inside `expr` itself
+/// (e.g., `key = ENV.fetch(...); config.active_record.encryption.primary_key = key`
+/// where `key` lives in an earlier statement of the configure block).
+fn reads_unbound_local(expr: &Expr) -> bool {
+    fn walk(e: &Expr, bound: &mut crate::det::HashSet<Symbol>) -> bool {
+        match &*e.node {
+            ExprNode::Var { name, .. } => !bound.contains(name),
+            ExprNode::Assign { target: crate::expr::LValue::Var { name, .. }, value } => {
+                let unbound = walk(value, bound);
+                bound.insert(name.clone());
+                unbound
+            }
+            ExprNode::Lambda { params, rest_param, extra_params, block_param, body, .. } => {
+                let mut inner = bound.clone();
+                for p in params {
+                    inner.insert(p.clone());
+                }
+                if let Some(r) = rest_param {
+                    inner.insert(r.clone());
+                }
+                for p in extra_params {
+                    inner.insert(p.name.clone());
+                }
+                if let Some(b) = block_param {
+                    inner.insert(b.clone());
+                }
+                walk(body, &mut inner)
+            }
+            ExprNode::BeginRescue { body, rescues, else_branch, ensure, .. } => {
+                if walk(body, bound) {
+                    return true;
+                }
+                for h in rescues {
+                    let mut inner = bound.clone();
+                    if let Some(v) = &h.binding {
+                        inner.insert(v.clone());
+                    }
+                    if walk(&h.body, &mut inner) {
+                        return true;
+                    }
+                }
+                if else_branch.as_ref().is_some_and(|e| walk(e, bound)) {
+                    return true;
+                }
+                ensure.as_ref().is_some_and(|e| walk(e, bound))
+            }
+            _ => {
+                let mut found = false;
+                e.node.for_each_child(&mut |c| {
+                    if !found && walk(c, bound) {
+                        found = true;
+                    }
+                });
+                found
+            }
+        }
+    }
+    let mut bound = crate::det::HashSet::default();
+    walk(expr, &mut bound)
 }
 
 fn leaves_or_needs_application_self(expr: &Expr, outside_blocks: bool) -> bool {

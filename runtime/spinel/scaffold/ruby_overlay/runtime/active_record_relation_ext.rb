@@ -3456,24 +3456,36 @@ module ActiveRecord
 
   class Base
     unless respond_to?(:while_preventing_writes)
-      def self.while_preventing_writes(enabled = true)
-        prev = Thread.current[:rh_preventing_writes]
-        Thread.current[:rh_preventing_writes] = enabled ? true : false
+      def self.__rh_pg_scopes
+        held = Fiber[:rh_pg_db_scopes]
+        held && held[0].equal?(Thread.current) ? held[1] : []
+      end
+
+      def self.__rh_pg_with_scope(role_sym, shard_sym, prevent_bool)
+        outer = Fiber[:rh_pg_db_scopes]
+        stack = __rh_pg_scopes
+        frame = [role_sym, shard_sym, prevent_bool].freeze
+        Fiber[:rh_pg_db_scopes] = [Thread.current, (stack + [frame]).freeze].freeze
         yield
       ensure
-        Thread.current[:rh_preventing_writes] = prev
+        Fiber[:rh_pg_db_scopes] = outer
+      end
+
+      def self.while_preventing_writes(enabled = true, &block)
+        __rh_pg_with_scope(current_role, nil, enabled ? true : false, &block)
       end
 
       def self.current_preventing_writes
-        Thread.current[:rh_preventing_writes] == true
+        stack = __rh_pg_scopes
+        stack.empty? ? false : (stack[-1][2] == true)
       end
 
       def self.connected_to(role: nil, shard: nil, prevent_writes: false, &block)
-        if prevent_writes || role.to_s == "reading"
-          while_preventing_writes(true, &block)
-        else
-          yield
-        end
+        raise ArgumentError, "must provide a `shard` and/or `role`." if role.nil? && shard.nil?
+        role_sym = role.nil? ? nil : role.to_sym
+        shard_sym = shard.nil? ? nil : shard.to_sym
+        prevent_bool = (prevent_writes ? true : false) || role_sym == :reading
+        __rh_pg_with_scope(role_sym, shard_sym, prevent_bool, &block)
       end
 
       def self.connected_to?(role:, shard: :default)
@@ -3481,10 +3493,22 @@ module ActiveRecord
       end
 
       def self.current_role
-        current_preventing_writes ? :reading : :writing
+        stack = __rh_pg_scopes
+        i = stack.length - 1
+        while i >= 0
+          return stack[i][0] unless stack[i][0].nil?
+          i -= 1
+        end
+        :writing
       end
 
       def self.current_shard
+        stack = __rh_pg_scopes
+        i = stack.length - 1
+        while i >= 0
+          return stack[i][1] unless stack[i][1].nil?
+          i -= 1
+        end
         :default
       end
 
@@ -3492,6 +3516,54 @@ module ActiveRecord
         :default
       end
     end
+  end
+
+  if defined?(::PgConn) && !defined?(::RoundhousePgPreventWritesGuard)
+    module ::RoundhousePgPreventWritesGuard
+      LEADING_TRIVIA = /\A(?:\s|--[^\n]*(?:\n|\z)|\/\*.*?\*\/)+/m
+      TXN_VERB = /\A(?:BEGIN|START\s+TRANSACTION|COMMIT|END|ROLLBACK|ABORT|SAVEPOINT|RELEASE|SET\s+(?:LOCAL\s+|SESSION\s+)?(?:TRANSACTION|CONSTRAINTS))\b/i
+      WRITE_VERB = /\A(?:INSERT|UPDATE|DELETE|MERGE|REPLACE|TRUNCATE|CREATE|DROP|ALTER|GRANT|REVOKE|VACUUM|REINDEX|CLUSTER|REFRESH|COMMENT|LOCK|CALL|DO|COPY\b.*\bFROM)\b/im
+      NOT_SQL_WORDS = /'(?:''|[^'])*'|"(?:""|[^"])*"|--[^\n]*|\/\*.*?\*\//m
+
+      def self.write_sql?(sql)
+        return false if sql.is_a?(String) && sql.start_with?("SELECT ")
+        raw = sql.to_s
+        raw = raw.b unless raw.valid_encoding?
+        s = raw.sub(LEADING_TRIVIA, "")
+        return false if s.empty? || s.match?(TXN_VERB)
+        return true if s.match?(WRITE_VERB)
+        return false unless s.match?(/\AWITH\b/i)
+        depth = 0
+        s.gsub(NOT_SQL_WORDS, " ").scan(/[()]|[[:alnum:]_$]+/) do |tok|
+          if tok == "("
+            depth += 1
+          elsif tok == ")"
+            depth -= 1
+          elsif depth == 0
+            verb = tok.upcase
+            return %w[INSERT UPDATE DELETE MERGE REPLACE].include?(verb) if %w[SELECT VALUES INSERT UPDATE DELETE MERGE REPLACE].include?(verb)
+          end
+        end
+        false
+      end
+
+      def self.check!(sql)
+        if ActiveRecord::Base.current_preventing_writes && write_sql?(sql)
+          raise ActiveRecord::ReadOnlyError, "Write query attempted while in readonly mode: #{sql}"
+        end
+      end
+
+      def simple(sql)
+        ::RoundhousePgPreventWritesGuard.check!(sql)
+        super
+      end
+
+      def run(st)
+        ::RoundhousePgPreventWritesGuard.check!(st.sql) if st.respond_to?(:sql)
+        super
+      end
+    end
+    ::PgConn.prepend(::RoundhousePgPreventWritesGuard)
   end
 
   class Connection

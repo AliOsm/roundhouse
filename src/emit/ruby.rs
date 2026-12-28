@@ -1976,20 +1976,13 @@ fn emit_spinel_with_param_binds_inner(app: &App, param_binds: bool, cruby: bool)
             .tables
             .iter()
             .filter(|(_, t)| t.view.is_none() && t.virtual_module.is_none())
-            .map(|(name, _)| {
-                format!(
-                    "\\\"{}\\\"",
-                    name.as_str().replace('\\', "\\\\").replace('"', "\\\"\\\"")
-                )
-            })
+            .map(|(name, _)| format!("\"{}\"", name.as_str().replace('"', "\"\"")))
             .collect();
         if tables.is_empty() {
             Vec::new()
         } else {
-            vec![format!(
-                "Db.exec(\"TRUNCATE TABLE {} RESTART IDENTITY CASCADE\")",
-                tables.join(", ")
-            )]
+            let sql = format!("TRUNCATE TABLE {} RESTART IDENTITY CASCADE", tables.join(", "));
+            vec![format!("Db.exec({})", expr::ruby_str_literal(&sql))]
         }
     } else {
         let mut lines: Vec<String> = app
@@ -2945,7 +2938,7 @@ fn render_autorun_shim(lc: &LibraryClass, reset_lines: &[String], cruby: bool, g
             writeln!(s, "  end").unwrap();
             if transactional {
                 writeln!(s, "ensure").unwrap();
-                writeln!(s, "  if !__ran_txn || !__t.class.use_transactional_tests || (defined?(Db) && Db.respond_to?(:has_secondary_pools?) && Db.has_secondary_pools?)").unwrap();
+                writeln!(s, "  if !__ran_txn || !__t.class.use_transactional_tests || (__t.respond_to?(:run) && defined?(TestBase) && __t.method(:run).owner != TestBase) || (defined?(Db) && Db.respond_to?(:has_secondary_pools?) && Db.has_secondary_pools?)").unwrap();
                 writeln!(s, "    __fixtures_dirty = true").unwrap();
                 writeln!(s, "  end").unwrap();
             }

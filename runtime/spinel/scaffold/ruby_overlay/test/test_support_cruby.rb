@@ -1911,13 +1911,32 @@ if defined?(RequestDispatch)
   end
 end
 
-# Delegate `controller_path` from the fresh `ActionController::Base` installed by
-# `ActionView::TestCase#setup` back to the test instance when the test defines
-# `controller_path` (e.g. `define_singleton_method(:controller_path) { path }` in
-# helper unit tests).
+# Delegate `controller_path` and test-case helper methods from the fresh
+# `ActionController::Base` installed by `ActionView::TestCase#setup` back to
+# the test instance, preserving the initialized `request` and `controller_path`
+# fallback. Also define `ActionView::TestCase::TestController` for tests that
+# reference it directly.
 if defined?(ActionView::TestCase)
   module ActionView
     class TestCase
+      class TestController < ActionController::Base
+        attr_accessor :__rh_test_case
+
+        def method_missing(name, *args, **kwargs, &block)
+          tc = @__rh_test_case
+          if tc && tc.respond_to?(name, true)
+            tc.send(name, *args, **kwargs, &block)
+          else
+            super
+          end
+        end
+
+        def respond_to_missing?(name, include_private = false)
+          tc = @__rh_test_case
+          (tc && tc.respond_to?(name, true)) || super
+        end
+      end unless const_defined?(:TestController, false)
+
       alias_method :__rh_shared_view_setup, :setup unless method_defined?(:__rh_shared_view_setup)
 
       def setup
@@ -1929,6 +1948,16 @@ if defined?(ActionView::TestCase)
           ctrl.define_singleton_method(:__rh_view_test_case_delegated) { true }
           ctrl.define_singleton_method(:controller_path) do
             test_case.respond_to?(:controller_path) ? test_case.controller_path : super()
+          end
+          ctrl.define_singleton_method(:method_missing) do |name, *args, **kwargs, &block|
+            if test_case.respond_to?(name, true)
+              test_case.send(name, *args, **kwargs, &block)
+            else
+              super(name, *args, **kwargs, &block)
+            end
+          end
+          ctrl.define_singleton_method(:respond_to_missing?) do |name, include_private = false|
+            test_case.respond_to?(name, true) || super(name, include_private)
           end
         end
       end
@@ -2489,42 +2518,6 @@ if defined?(ActiveRecord::SchemaMigration) && defined?(Rails) && Rails.respond_t
   end
 end
 
-# CRuby `ActionView::TestCase` helper delegation: Rails routes unqualified helper
-# calls on `controller` (e.g. `attr_reader :wizard` defined on the test class)
-# back to the test case instance when the controller itself does not define them.
-if defined?(ActionView::TestCase) && defined?(ActionController::Base)
-  module ActionView
-    class TestCase
-      class TestController < ActionController::Base
-        attr_accessor :__rh_test_case
-
-        def method_missing(name, *args, **kwargs, &block)
-          tc = @__rh_test_case
-          if tc && tc.respond_to?(name, true)
-            tc.send(name, *args, **kwargs, &block)
-          else
-            super
-          end
-        end
-
-        def respond_to_missing?(name, include_private = false)
-          tc = @__rh_test_case
-          (tc && tc.respond_to?(name, true)) || super
-        end
-      end
-
-      alias_method :__rh_orig_av_setup, :setup unless method_defined?(:__rh_orig_av_setup)
-
-      def setup
-        __rh_orig_av_setup
-        ctrl = TestController.new
-        ctrl.__rh_test_case = self
-        ActionController::Current.controller = ctrl
-      end
-    end
-  end
-end
-
 if defined?(FixtureLoader)
   module FixtureLoader
     def self.clear_caches!
@@ -2583,39 +2576,54 @@ if defined?(TestBase)
               if fixtures_dirty && defined?(SchemaSetup)
                 SchemaSetup.reset!
                 fixtures_dirty = false
+              elsif defined?(FixtureLoader) && FixtureLoader.respond_to?(:clear_caches!)
+                FixtureLoader.clear_caches!
               end
               inst = klass.new
               inst.name = m.to_s if inst.respond_to?(:name=)
               use_txn = klass.respond_to?(:use_transactional_tests) && klass.use_transactional_tests
+              custom_run = inst.respond_to?(:run) && defined?(TestBase) && inst.method(:run).owner != TestBase
               run_one = -> do
-                begin
-                  inst.setup
-                  inst.public_send(m)
-                rescue TestSkipped => e
-                  skipped += 1
-                  puts "SKIP #{klass}##{m}: #{e.message}"
-                rescue Exception => e
-                  failed += 1
-                  puts "FAIL #{klass}##{m}: #{e.message}"
-                  frame = (e.backtrace && e.backtrace[0]) ? e.backtrace[0].delete_prefix(Dir.pwd + "/") : "?"
-                  puts "  at #{e.class} #{frame}"
-                ensure
+                ran = -> do
                   begin
-                    inst.teardown
-                  rescue Exception => te
+                    inst.setup
+                    inst.public_send(m)
+                  rescue TestSkipped => e
+                    skipped += 1
+                    puts "SKIP #{klass}##{m}: #{e.message}"
+                  rescue Exception => e
                     failed += 1
-                    puts "FAIL #{klass}##{m} (teardown): #{te.message}"
+                    puts "FAIL #{klass}##{m}: #{e.message}"
+                    frame = (e.backtrace && e.backtrace[0]) ? e.backtrace[0].delete_prefix(Dir.pwd + "/") : "?"
+                    puts "  at #{e.class} #{frame}"
+                  ensure
+                    begin
+                      inst.teardown
+                    rescue Exception => te
+                      failed += 1
+                      puts "FAIL #{klass}##{m} (teardown): #{te.message}"
+                    end
                   end
                 end
-              end
-              if use_txn && defined?(ActiveRecord::Base)
-                ActiveRecord::Base.transaction(joinable: false) do
-                  run_one.call
-                  raise ActiveRecord::Rollback
+                if use_txn && defined?(ActiveRecord::Base)
+                  ActiveRecord::Base.transaction(joinable: false) do
+                    ran.call
+                    raise ActiveRecord::Rollback
+                  end
+                else
+                  ran.call
                 end
-              else
-                run_one.call
-                fixtures_dirty = true
+              end
+              begin
+                if inst.respond_to?(:__rh_run_with)
+                  inst.__rh_run_with(&run_one)
+                else
+                  run_one.call
+                end
+              ensure
+                if !use_txn || custom_run || (defined?(Db) && Db.respond_to?(:has_secondary_pools?) && Db.has_secondary_pools?)
+                  fixtures_dirty = true
+                end
               end
             end
             if failed > 0

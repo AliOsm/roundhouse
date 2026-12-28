@@ -104,9 +104,35 @@ end
 const GREETING_HELPER_RB: &str = r#"
 module GreetingHelper
   def greeting_with_controller_flag
-    "flag=#{controller.wizard_step}"
+    "flag=#{controller.wizard_step}|path=#{controller.controller_path}|req=#{!controller.request.nil?}"
   end
 end
+"#;
+
+const SUPPORT_MRO_B_RB: &str = r#"
+module MroHelperB
+  def mro_winner
+    "from-B"
+  end
+end
+"#;
+
+const SUPPORT_MRO_C_RB: &str = r#"
+module MroHelperC
+  def mro_winner
+    "from-C"
+  end
+end
+"#;
+
+const SUPPORT_INTEGRATION_ONLY_RB: &str = r#"
+module IntegrationOnlyHelper
+  def scoped_helper_origin
+    "from-integration"
+  end
+end
+
+ActionDispatch::IntegrationTest.include(IntegrationOnlyHelper)
 "#;
 
 const SUPPORT_SHARED_RB: &str = r#"
@@ -114,12 +140,18 @@ module SharedFixtureHelper
   def shared_magic_value
     "from-shared-helper"
   end
+
+  def scoped_helper_origin
+    "from-common"
+  end
 end
 "#;
 
 const SUPPORT_CASE_RB: &str = r#"
 module CaseSupportHelper
   include SharedFixtureHelper
+  include MroHelperB
+  include MroHelperC
 
   def composed_helper_value
     "composed:#{shared_magic_value}"
@@ -161,6 +193,8 @@ class CrubyWave2SqliteTest < ActiveSupport::TestCase
     assert_equal "from-shared-helper", shared_magic_value
     assert_equal "composed:from-shared-helper", composed_helper_value
     assert_equal "wrapped:composed:from-shared-helper", wrapped_helper_value
+    assert_equal "from-C", mro_winner
+    assert_equal "from-common", scoped_helper_origin
   end
 end
 "#;
@@ -184,8 +218,12 @@ class GreetingHelperTest < ActionView::TestCase
     "step-2"
   end
 
-  test "TestController delegates missing methods to test case" do
-    assert_equal "flag=step-2", greeting_with_controller_flag
+  def controller_path
+    "custom/greetings"
+  end
+
+  test "TestController preserves request and controller_path while delegating test methods" do
+    assert_equal "flag=step-2|path=custom/greetings|req=true", greeting_with_controller_flag
   end
 end
 "#;
@@ -225,6 +263,9 @@ fn cruby_wave2_concern_attr_env_encryption_support_cable_and_helper() {
             .write("app/channels/application_cable/connection.rb", CABLE_CONNECTION_RB)
             .write("app/helpers/greeting_helper.rb", GREETING_HELPER_RB)
             .write("config/routes.rb", "Rails.application.routes.draw do\nend\n")
+            .write("test/support/a_integration_only_helper.rb", SUPPORT_INTEGRATION_ONLY_RB)
+            .write("test/support/mro_helper_b.rb", SUPPORT_MRO_B_RB)
+            .write("test/support/mro_helper_c.rb", SUPPORT_MRO_C_RB)
             .write("test/support/shared_fixture_helper.rb", SUPPORT_SHARED_RB)
             .write("test/support/case_support_helper.rb", SUPPORT_CASE_RB)
             .write("test/support/extra_wrapper_helper.rb", SUPPORT_EXTRA_RB)
@@ -306,7 +347,8 @@ fn cruby_postgresql_batched_truncate_and_transactional_fixture_reuse() {
         String::from_utf8_lossy(&out.stderr)
     );
 
-    // Also verify PG runtime fallbacks for while_preventing_writes / connected_to / current_role / current_shard.
+    // Also verify PG runtime fallbacks for while_preventing_writes / connected_to / current_role / current_shard,
+    // Enumerator fiber inheritance, nested scope overrides, and actual ReadOnlyError enforcement on PG writes.
     let probe = Command::new("ruby")
         .args([
             "-Itest",
@@ -316,10 +358,40 @@ fn cruby_postgresql_batched_truncate_and_transactional_fixture_reuse() {
               raise "expected false" if ActiveRecord::Base.current_preventing_writes
               ActiveRecord::Base.while_preventing_writes do
                 raise "expected true" unless ActiveRecord::Base.current_preventing_writes
+                raise "while_preventing_writes must keep role :writing" unless ActiveRecord::Base.current_role == :writing
+                raise "expected connected_to?(:writing)" unless ActiveRecord::Base.connected_to?(role: :writing)
+                # Fiber/Enumerator inheritance
+                fib_val = Enumerator.new { |y| y << ActiveRecord::Base.current_preventing_writes }.next
+                raise "expected fiber inheritance true" unless fib_val == true
+                # Reads still work
+                Widget.count
+                # Raw SQL write is blocked
+                blocked_raw = false
+                begin
+                  Db.exec("UPDATE widgets SET name = 'blocked'")
+                rescue ActiveRecord::ReadOnlyError
+                  blocked_raw = true
+                end
+                raise "expected raw write blocked" unless blocked_raw
+                # Prepared AR write is blocked
+                blocked_ar = false
+                begin
+                  Widget.create!(name: "blocked")
+                rescue ActiveRecord::ReadOnlyError
+                  blocked_ar = true
+                end
+                raise "expected AR write blocked" unless blocked_ar
               end
               raise "expected restored false" if ActiveRecord::Base.current_preventing_writes
               ActiveRecord::Base.connected_to(role: :reading) do
                 raise "expected :reading" unless ActiveRecord::Base.current_role == :reading
+                raise "expected preventing in :reading" unless ActiveRecord::Base.current_preventing_writes
+                ActiveRecord::Base.connected_to(role: :writing) do
+                  raise "expected :writing inside nested scope" unless ActiveRecord::Base.current_role == :writing
+                  raise "expected writing allowed inside nested :writing" if ActiveRecord::Base.current_preventing_writes
+                end
+                raise "expected restored :reading" unless ActiveRecord::Base.current_role == :reading
+                raise "expected restored preventing in :reading" unless ActiveRecord::Base.current_preventing_writes
               end
               raise "expected :writing" unless ActiveRecord::Base.current_role == :writing
               raise "expected :default" unless ActiveRecord::Base.current_shard == :default
