@@ -294,15 +294,16 @@ fn the_spinel_sidecars_key_contract_is_as_wide_as_the_apps_keys() {
     assert!(narrow.contains("def id: () -> Integer\n"), "{narrow}");
     assert!(narrow.contains("def _adapter_insert: () -> Integer\n"), "{narrow}");
     // Byte-for-byte the source, except the declarations the ruby-family
-    // reopen (connection.rbs) re-declares: the Spinel tree keeps one
+    // reopens (connection.rbs, active_record_serialization.rbs) re-declare: the Spinel tree keeps one
     // declaration per method (`project::resolve_runtime_sig_conflicts`).
     let source = std::fs::read_to_string("runtime/ruby/active_record/base.rbs").expect("source sidecar");
     let mut source = [("runtime/active_record/base.rbs".to_string(), source)];
     roundhouse::spinel_signatures::loosen(&mut source);
     let source = &source[0].1;
     let reopened: std::collections::HashSet<String> =
-        std::fs::read_to_string("runtime/ruby/active_record/connection.rbs")
-            .expect("connection.rbs")
+        ["runtime/ruby/active_record/connection.rbs", "runtime/spinel/active_record_serialization.rbs"]
+            .map(|sidecar| std::fs::read_to_string(sidecar).expect("a reopening sidecar"))
+            .join("\n")
             .lines()
             .filter_map(|l| l.trim_start().strip_prefix("def "))
             .filter_map(|rest| rest.split(':').next())
@@ -317,7 +318,7 @@ fn the_spinel_sidecars_key_contract_is_as_wide_as_the_apps_keys() {
         let name = line.trim_start().strip_prefix("def ").and_then(|r| r.split(':').next()).map(str::trim);
         assert!(
             name.is_some_and(|n| reopened.contains(n)),
-            "the integer-key sidecar dropped a line connection.rbs does not re-declare: {line:?}"
+            "the integer-key sidecar dropped a line connection.rbs and active_record_serialization.rbs do not re-declare: {line:?}"
         );
     }
     assert!(kept.peek().is_none(), "the integer-key sidecar added a line: {:?}", kept.peek());
