@@ -56,3 +56,31 @@ fn a_queued_job_reads_its_own_payload() {
 fn a_queued_job_reads_its_own_payload_on_spinel() {
     app(KICK).run_spinel_with_db(SCRIPT).assert_passes();
 }
+
+/// A job whose record is gone leaves nothing of itself for the next, and one handed on by keyword or given a record reads its own.
+const GONE: &str = r##"
+ActiveJob.register_drain
+SelfKick.records
+Article.where(title: "gone").delete_all
+ActiveJob.drain
+got = SelfTrail.lines
+raise got.inspect unless got == ["default 36", "low kept kept 36"]
+"##;
+
+fn gone() -> emit_and_run::Overlay {
+    app("class SelfKick\n  def self.records\n    gone = Article.create!(title: \"gone\", body: \"long enough body\")\n    kept = Article.create!(title: \"kept\", body: \"long enough body\")\n    RecordJob.perform_later(gone)\n    HandedJob.perform_later(1)\n    RecordJob.perform_later(kept)\n  end\nend\n")
+        .write("app/jobs/record_job.rb", "class RecordJob < ApplicationJob\n  queue_as :low\n  discard_on ActiveJob::DeserializationError\n\n  def perform(article)\n    SelfTrail.add([queue_name, article.title, arguments.first.title, job_id.to_s.length].join(\" \"))\n  end\nend\n")
+        .write("app/jobs/handed_job.rb", "class HandedJob < ApplicationJob\n  def perform(n)\n    SelfAudit.record(job: self)\n  end\nend\n")
+        .write("app/models/self_audit.rb", "class SelfAudit\n  def self.record(job:)\n    SelfTrail.add([job.queue_name, job.job_id.to_s.length].join(\" \"))\n  end\nend\n")
+}
+
+#[test]
+fn a_job_that_could_not_be_read_leaves_nothing_for_the_next() {
+    gone().run_ruby(GONE).assert_passes();
+}
+
+#[test]
+#[ignore = "requires the Spinel toolchain"]
+fn a_job_that_could_not_be_read_leaves_nothing_for_the_next_on_spinel() {
+    gone().run_spinel_with_db(GONE).assert_passes();
+}

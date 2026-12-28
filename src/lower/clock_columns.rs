@@ -168,6 +168,10 @@ impl<'a> Walk<'a> {
                     && [2000, 1, 1].iter().enumerate().all(|(at, want)| {
                         args.get(at).is_some_and(|a| matches!(&*a.node, ExprNode::Lit { value: Literal::Int { value } } if value == want))
                     })
+                    // Not 24 hours or a sixtieth second, which Ruby takes on to another day or minute.
+                    && args.iter().skip(3).zip([23, 59, 59, 999_999]).all(|(a, most)| {
+                        matches!(&*a.node, ExprNode::Lit { value: Literal::Int { value } } if (0..=most).contains(value))
+                    })
             }
             ExprNode::Send { recv: Some(r), method, args, .. } if args.is_empty() => self.of_receiver(Some(r), None).contains(&method),
             _ => false,
@@ -229,7 +233,10 @@ impl<'a> Walk<'a> {
                             self.report(e.span, format!("`{name}` is a `t.time` column, which Rails shows in the app's `config.time_zone` and this target in UTC"));
                         }
                     }
-                    self.pairs(args, &times);
+                    // A sort's Hash holds directions.
+                    if !matches!(method.as_str(), "order" | "reorder" | "in_order_of" | "group" | "select" | "reselect") {
+                        self.pairs(args, &times);
+                    }
                 }
             }
             _ => {}

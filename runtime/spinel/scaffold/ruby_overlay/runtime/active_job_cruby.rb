@@ -865,7 +865,7 @@ module ActiveJob
     end
 
     # Not the shared one: `ErrorHandling#perform` restores the job, its retry counters and its own `deserialize` from this.
-    def take_payload(job_data)
+    def take_payload(job_data, _own)
       Fiber[:rh_executing_job_data] ||= job_data
       nil
     end

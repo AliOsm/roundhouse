@@ -243,6 +243,13 @@ impl Column {
         }
     }
 
+    /// The bytes a save checks this column's number against. Not `integer_bytes`: a reference has them too, and a column that
+    /// declares none is left to the database.
+    pub fn declared_bytes(&self, postgres: bool) -> Option<i64> {
+        let limit = i64::from(self.integer_limit?);
+        Some(if !postgres { limit } else if limit <= 2 { 2 } else if limit <= 4 { 4 } else { 8 })
+    }
+
     /// Whether the record's slot for a column that is not the key holds nil.
     pub fn holds_nil(&self) -> bool {
         (self.nullable || self.nil_until_saved) && !self.primary_key

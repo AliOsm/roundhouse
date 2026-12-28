@@ -81,7 +81,7 @@ module ActiveJob
     attr_accessor successfully_enqueued: bool?
     attr_accessor enqueue_error: ActiveJob::EnqueueError?
     def arguments: () -> Array[untyped]
-    def take_payload: (Hash[String, untyped]? job_data) -> nil
+    def take_payload: (Hash[String, untyped]? job_data, Array[untyped] own) -> nil
     def successfully_enqueued?: () -> bool
     def set: (?Hash[Symbol, untyped] options) -> self
     def concurrency_key: () -> nil
