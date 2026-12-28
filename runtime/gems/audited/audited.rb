@@ -3,6 +3,12 @@
 # What audited 5.8 keeps for the running request: who acts, and which tables are not audited just now. The rows are written
 # by the models (`src/ingest/audited.rs`).
 module Audited
+  module Auditor
+    module AuditedInstanceMethods
+      REDACTED = "[REDACTED]" unless const_defined?(:REDACTED)
+    end
+  end
+
   @auditing_enabled = true
 
   def self.auditing_enabled = @auditing_enabled

@@ -281,6 +281,7 @@ mod tests {
             })
             .collect();
         Model {
+            dependent_guards: Default::default(),
             name: cid(name),
             parent: None,
             parent_span: Default::default(),

@@ -78,12 +78,12 @@ fn visit(e: &Expr, f: &mut dyn FnMut(&Expr)) {
 /// Every deferred call in the route table: the routes its method draws, or nothing and a report.
 pub(super) fn expand<V: Vfs + ?Sized>(vfs: &V, dir: &Path, gem_dirs: &[std::path::PathBuf], app: &mut App) {
     let mut entries = std::mem::take(&mut app.routes.entries);
-    let mut failed = false;
+    let mut failed = FailedInstalls::default();
     let mut devise = Vec::new();
     if contains_deferred(&entries) {
         let initializers = super::configured_superclass::initializers_of(vfs, dir, gem_dirs);
         let mut gaps = Vec::new();
-        failed = replace(&mut entries, app, &initializers, &Some((None, None, None)), &mut gaps, &mut devise);
+        replace(&mut entries, app, &initializers, &Some((None, None, None)), &mut gaps, &mut devise, &mut failed);
         app.gem_route_gaps.extend(gaps);
     }
     app.routes.entries = entries;
@@ -104,8 +104,8 @@ pub(super) fn expand<V: Vfs + ?Sized>(vfs: &V, dir: &Path, gem_dirs: &[std::path
     super::configured_superclass::expand_boot_base_mixins(app);
     super::gem_hooks::devise_mapping_types(app);
     super::gem_hooks::devise_sanitized_params(app);
-    if !failed {
-        consume_installs(app);
+    if !failed.unknown {
+        consume_installs(app, &failed.modules);
     }
 }
 
@@ -283,8 +283,13 @@ fn place_guards(entries: &mut [RouteSpec], span: crate::span::Span) {
 
 /// `ActionDispatch::Routing::Mapper.include Helper`: its one effect, the mapper's new methods, is the
 /// routes this pass drew, so the emitted program does not run it (it has no mapper to extend).
-fn consume_installs(app: &mut App) {
-    let modules: HashSet<String> = extensions(app).iter().map(|(lc, _)| lc.name.0.as_str().to_string()).collect();
+/// Modules whose deferred routing calls failed stay untouched so their installs remain reported.
+fn consume_installs(app: &mut App, failed_modules: &HashSet<String>) {
+    let modules: HashSet<String> = extensions(app)
+        .iter()
+        .map(|(lc, _)| lc.name.0.as_str().to_string())
+        .filter(|m| !failed_modules.contains(m))
+        .collect();
     if modules.is_empty() {
         return;
     }
@@ -346,8 +351,14 @@ fn contains_deferred(entries: &[RouteSpec]) -> bool {
 /// Where a call stands, as Rails' `@scope` accumulates it: path, module and name; `None` inside a resource.
 type Enclosing = Option<(Option<String>, Option<String>, Option<String>)>;
 
-fn replace(entries: &mut Vec<RouteSpec>, app: &App, initializers: &[Expr], enclosing: &Enclosing, gaps: &mut Vec<crate::diagnostic::Diagnostic>, devise: &mut DeviseDraws) -> bool {
-    let mut failed = false;
+/// Extension modules whose deferred routing calls failed during expansion.
+#[derive(Default)]
+struct FailedInstalls {
+    modules: HashSet<String>,
+    unknown: bool,
+}
+
+fn replace(entries: &mut Vec<RouteSpec>, app: &App, initializers: &[Expr], enclosing: &Enclosing, gaps: &mut Vec<crate::diagnostic::Diagnostic>, devise: &mut DeviseDraws, failed: &mut FailedInstalls) {
     for entry in entries.iter_mut() {
         match entry {
             RouteSpec::Scope { entries, path, module, as_prefix, .. } => {
@@ -361,11 +372,11 @@ fn replace(entries: &mut Vec<RouteSpec>, app: &App, initializers: &[Expr], enclo
                     };
                     (join(p, path, "/", true), join(m, module, "/", false), join(a, &as_prefix.as_ref().map(|s| s.as_str().to_string()), "_", false))
                 });
-                failed |= replace(entries, app, initializers, &inner, gaps, devise)
+                replace(entries, app, initializers, &inner, gaps, devise, failed);
             }
-            RouteSpec::Exclusive { entries } => failed |= replace(entries, app, initializers, &Some((None, None, None)), gaps, devise),
-            RouteSpec::Guarded { entries, .. } | RouteSpec::Shallow { entries, .. } => failed |= replace(entries, app, initializers, enclosing, gaps, devise),
-            RouteSpec::Resources { nested, .. } => failed |= replace(nested, app, initializers, &None, gaps, devise),
+            RouteSpec::Exclusive { entries } => replace(entries, app, initializers, &Some((None, None, None)), gaps, devise, failed),
+            RouteSpec::Guarded { entries, .. } | RouteSpec::Shallow { entries, .. } => replace(entries, app, initializers, enclosing, gaps, devise, failed),
+            RouteSpec::Resources { nested, .. } => replace(nested, app, initializers, &None, gaps, devise, failed),
             RouteSpec::Deferred { call, span, constraints } => {
                 let drawn = draw(app, call, initializers, enclosing.clone());
                 *entry = match drawn {
@@ -395,7 +406,21 @@ fn replace(entries: &mut Vec<RouteSpec>, app: &App, initializers: &[Expr], enclo
                         }
                     }
                     Err(why) => {
-                        failed = true;
+                        let owner = match &*call.node {
+                            ExprNode::Send { method, .. } => extensions(app)
+                                .into_iter()
+                                .find(|(_, m)| &m.name == method)
+                                .map(|(lc, _)| lc.name.0.as_str().to_string()),
+                            _ => None,
+                        };
+                        match owner {
+                            Some(module) => {
+                                failed.modules.insert(module);
+                            }
+                            None => {
+                                failed.unknown = true;
+                            }
+                        }
                         let method = match &*call.node {
                             ExprNode::Send { method, .. } => method.as_str().to_string(),
                             _ => "call".into(),
@@ -423,7 +448,6 @@ fn replace(entries: &mut Vec<RouteSpec>, app: &App, initializers: &[Expr], enclo
             _ => {}
         }
     }
-    failed
 }
 
 #[allow(clippy::type_complexity)]

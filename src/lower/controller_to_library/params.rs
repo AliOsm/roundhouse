@@ -495,7 +495,7 @@ pub(crate) fn written_scalar_ty(spec: &ParamsSpec, field: &Symbol) -> Option<Ty>
 
 /// A merged-only key's type on the Ruby family: what the merges write, or
 /// nil before one runs.
-fn merged_only_ty(spec: &ParamsSpec, field: &Symbol) -> Option<Ty> {
+pub(super) fn merged_only_ty(spec: &ParamsSpec, field: &Symbol) -> Option<Ty> {
     // A key the permit chain names as an array or hash (`tags: []`,
     // `extras: {}`) and the struct carries is read from the request,
     // though a merge also writes it: not merged-only. Its type is the
@@ -2737,7 +2737,8 @@ fn build_params_class(spec: &ParamsSpec) -> LibraryClass {
         if spec.wants_as_json {
             methods.push(synth_as_json(spec));
         }
-        if (spec.wants_merge || spec.preserve_nil_index) && !spec.fields.iter().any(|f| f.as_str() == "merge") {
+        // Not only where a controller merges them: a method they are handed to may (`attributes.merge(position: 3)`).
+        if (spec.wants_merge || spec.ruby_values) && !spec.fields.iter().any(|f| f.as_str() == "merge") {
             methods.push(super::params_values::merge_method(spec));
         }
         if spec.wants_to_attrs {
