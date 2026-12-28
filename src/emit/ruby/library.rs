@@ -15802,10 +15802,20 @@ fn emit_library_class_decl_inner(
                     && recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef))
         )
     };
+    let has_in_place_gem_macro = lc
+        .calls()
+        .any(|call| !call.span.is_synthetic() && gem_include_in_place_macro_call(lc, call));
+    let in_place_app_extensions: Vec<&Expr> = if has_in_place_gem_macro {
+        app_extension_calls(lc, app, classes)
+    } else {
+        Vec::new()
+    };
     let eligible_in_place = |call: &&Expr| -> bool {
         (call.decisions & (crate::expr::REPLAYED_CLASS_BODY | crate::expr::CONSTANT_STATEMENT) != 0
             || (call.decisions & crate::expr::BODY_STATEMENT != 0 && super::expr::carries_body_statements())
-            || inherited_class_method_call(app, classes, lc, call))
+            || inherited_class_method_call(app, classes, lc, call)
+            || gem_include_in_place_macro_call(lc, call)
+            || in_place_app_extensions.iter().any(|ext| std::ptr::eq(*ext, *call)))
             && !call.span.is_synthetic()
             && call.decisions & crate::expr::INHERITED_VISIBILITY == 0
             && !is_local_only_visibility_marker(lc, call)
@@ -19269,14 +19279,29 @@ fn app_extension_calls<'a>(lc: &'a LibraryClass, app: &App, classes: ClassScope<
 /// includer (`include ElasticAPM::SpanHelpers`, then `span_method :call`).
 /// The gem is loaded on this tree, so the call is what Ruby runs. A target
 /// that refuses the gem drops the include first, so nothing replays there.
-const GEM_INCLUDE_MACROS: &[(&str, &[&str])] =
-    &[("ElasticAPM::SpanHelpers", &["span_method", "span_class_method"])];
+const GEM_INCLUDE_MACROS: &[(&str, &[&str], bool)] = &[
+    // `span_method` wraps methods defined in the class body, so it runs after `def`s.
+    ("ElasticAPM::SpanHelpers", &["span_method", "span_class_method"], false),
+    // `aasm` defines state/event methods that later constants may inspect, so it replays in source order.
+    ("AASM", &["aasm"], true),
+];
+
+fn gem_include_in_place_macro_call(lc: &LibraryClass, call: &Expr) -> bool {
+    let ExprNode::Send { recv: None, method, .. } = &*call.node else {
+        return false;
+    };
+    GEM_INCLUDE_MACROS.iter().any(|(module, macros, in_place)| {
+        *in_place
+            && macros.contains(&method.as_str())
+            && lc.includes().any(|id| id.0.as_str() == *module)
+    })
+}
 
 fn gem_include_macro_calls(lc: &LibraryClass) -> Vec<&Expr> {
     let macros: Vec<&str> = GEM_INCLUDE_MACROS
         .iter()
-        .filter(|(module, _)| lc.includes().any(|id| id.0.as_str() == *module))
-        .flat_map(|(_, macros)| macros.iter().copied())
+        .filter(|(module, _, _)| lc.includes().any(|id| id.0.as_str() == *module))
+        .flat_map(|(_, macros, _)| macros.iter().copied())
         .collect();
     lc.calls()
         .filter(|call| matches!(&*call.node, ExprNode::Send { recv: None, method, .. } if macros.contains(&method.as_str())))
