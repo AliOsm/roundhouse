@@ -1896,6 +1896,26 @@ module ActiveRecord
 
     def attribute_was(name)
       key = name.to_s
+      if @__rh_has_singleton_override.nil? && self.class._rh_default_changes_to_save?
+        previous = _dirty_baseline
+        if previous.nil?
+          defaults = self.class._new_record_defaults_snapshot
+          if defaults.key?(key)
+            val = defaults[key]
+            if val == ""
+              cur = self[key]
+              val = (!cur.nil? && cur != "") || (!@__forced_changes.nil? && @__forced_changes.include?(key)) ? nil : cur
+            end
+            val = @__touched_updated_at if key == "updated_at" && !@__touched_updated_at.nil?
+            return _cast_dirty_temporal(key, val)
+          end
+        elsif previous.key?(key)
+          prev = previous[key]
+          prev = prev.decode if defined?(RoundhouseJsonColumn::RawBaseline) && prev.is_a?(RoundhouseJsonColumn::RawBaseline)
+          prev = @__touched_updated_at if key == "updated_at" && !@__touched_updated_at.nil?
+          return _cast_dirty_temporal(key, prev)
+        end
+      end
       pair = changes_to_save[key]
       _cast_dirty_temporal(key, pair.nil? ? attributes[key] : pair[0])
     end
