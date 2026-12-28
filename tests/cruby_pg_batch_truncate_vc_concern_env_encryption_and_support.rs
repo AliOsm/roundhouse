@@ -1,0 +1,339 @@
+//! End-to-end CRuby tests for Wave 2 fixes:
+//! - PostgreSQL single-statement batched `TRUNCATE TABLE ... RESTART IDENTITY CASCADE`,
+//!   transactional fixture reuse (`__fixtures_dirty` + `FixtureLoader.clear_caches!`),
+//!   single-transaction schema loading (`BEGIN`/`COMMIT`), bulk `schema_migrations` inserts,
+//!   and `ActiveRecord::Base.while_preventing_writes` / `connected_to` on PostgreSQL
+//! - `attr_accessor` / `attr_reader` / `attr_writer` inside `ActiveSupport::Concern`
+//!   `class_methods do ... end` spliced onto includers
+//! - `config.active_record.encryption.*` lifted from `config/environments/*.rb` gated by `Rails.env`
+//! - Top-level `ActiveSupport::TestCase.include(Mod)` in `test/support/*.rb` and
+//!   `shared_only_on_ref` preservation when another support helper includes a shared module
+//! - `ActionCable::Connection::Base#env` and `ActionView::TestCase::TestController` delegation
+
+#[path = "support/emit_and_run.rs"]
+mod emit_and_run;
+#[path = "support/pg_test_url.rs"]
+mod pg_test_url;
+
+use roundhouse::project::BuildTarget;
+use std::process::Command;
+
+const SQLITE_SCHEMA: &str = r#"
+ActiveRecord::Schema[8.1].define(version: 2026_01_01_000001) do
+  create_table "widgets", force: :cascade do |t|
+    t.string "name", null: false
+    t.string "secret"
+    t.datetime "created_at", null: false
+    t.datetime "updated_at", null: false
+  end
+end
+"#;
+
+const PG_STRUCTURE: &str = r#"CREATE TABLE widgets (
+    id bigserial NOT NULL,
+    name character varying NOT NULL,
+    created_at timestamp without time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
+    updated_at timestamp without time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
+    CONSTRAINT widgets_pkey PRIMARY KEY (id)
+);
+
+CREATE TABLE notes (
+    id bigserial NOT NULL,
+    body character varying NOT NULL,
+    created_at timestamp without time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
+    updated_at timestamp without time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
+    CONSTRAINT notes_pkey PRIMARY KEY (id)
+);
+"#;
+
+const PG_DATABASE_YML: &str = r#"default: &default
+  adapter: postgresql
+  encoding: unicode
+
+development:
+  <<: *default
+  database: wave2_dev
+
+test:
+  <<: *default
+  database: wave2_test
+"#;
+
+const TEST_ENV_RB: &str = r#"
+Rails.application.configure do
+  config.active_record.encryption.primary_key = "p" * 32
+  config.active_record.encryption.deterministic_key = "d" * 32
+  config.active_record.encryption.key_derivation_salt = "s" * 32
+end
+"#;
+
+const WIDGET_RB: &str = r#"
+class Widget < ApplicationRecord
+  encrypts :secret
+end
+"#;
+
+const CACHE_FLAG_CONCERN_RB: &str = r#"
+module CacheFlagConcern
+  extend ActiveSupport::Concern
+
+  class_methods do
+    attr_accessor :cache_enabled
+  end
+end
+"#;
+
+const FLAGGED_BOX_RB: &str = r#"
+class FlaggedBox
+  include CacheFlagConcern
+end
+"#;
+
+const CABLE_CONNECTION_RB: &str = r#"
+module ApplicationCable
+  class Connection < ActionCable::Connection::Base
+    identified_by :env_actor
+
+    def connect
+      self.env_actor = env["HTTP_X_ENV_ACTOR"]
+    end
+  end
+end
+"#;
+
+const GREETING_HELPER_RB: &str = r#"
+module GreetingHelper
+  def greeting_with_controller_flag
+    "flag=#{controller.wizard_step}"
+  end
+end
+"#;
+
+const SUPPORT_SHARED_RB: &str = r#"
+module SharedFixtureHelper
+  def shared_magic_value
+    "from-shared-helper"
+  end
+end
+"#;
+
+const SUPPORT_CASE_RB: &str = r#"
+module CaseSupportHelper
+  include SharedFixtureHelper
+
+  def composed_helper_value
+    "composed:#{shared_magic_value}"
+  end
+end
+
+ActiveSupport::TestCase.include(CaseSupportHelper)
+"#;
+
+const SUPPORT_EXTRA_RB: &str = r#"
+module ExtraWrapperHelper
+  include CaseSupportHelper
+
+  def wrapped_helper_value
+    "wrapped:#{composed_helper_value}"
+  end
+end
+"#;
+
+const SQLITE_TEST_RB: &str = r#"
+require "test_helper"
+
+class CrubyWave2SqliteTest < ActiveSupport::TestCase
+  include ExtraWrapperHelper
+
+  test "env encryption keys lifted from config/environments/test.rb" do
+    w = Widget.create!(name: "alpha", secret: "top-secret")
+    assert_equal "top-secret", Widget.find(w.id).secret
+    raw = ActiveRecord::Base.connection.select_value("SELECT secret FROM widgets WHERE id = #{w.id}")
+    refute_equal "top-secret", raw
+  end
+
+  test "concern class_methods attr_accessor is spliced onto includer" do
+    FlaggedBox.cache_enabled = true
+    assert_equal true, FlaggedBox.cache_enabled
+  end
+
+  test "test support direct include and transitive shared module" do
+    assert_equal "from-shared-helper", shared_magic_value
+    assert_equal "composed:from-shared-helper", composed_helper_value
+    assert_equal "wrapped:composed:from-shared-helper", wrapped_helper_value
+  end
+end
+"#;
+
+const CABLE_TEST_RB: &str = r#"
+require "test_helper"
+
+class ApplicationCableEnvAccessorTest < ActionCable::Connection::TestCase
+  test "connection#env delegates to request.env" do
+    connect "/cable", headers: { "X-Env-Actor" => "actor-99" }
+    assert_equal "actor-99", connection.env_actor
+  end
+end
+"#;
+
+const HELPER_TEST_RB: &str = r#"
+require "test_helper"
+
+class GreetingHelperTest < ActionView::TestCase
+  def wizard_step
+    "step-2"
+  end
+
+  test "TestController delegates missing methods to test case" do
+    assert_equal "flag=step-2", greeting_with_controller_flag
+  end
+end
+"#;
+
+const PG_TEST_RB: &str = r#"
+require "test_helper"
+
+class CrubyWave2PgTest < ActiveSupport::TestCase
+  test "first transactional test creates row" do
+    assert_equal 1, Widget.count
+    Widget.create!(name: "ephemeral-one")
+    assert_equal 2, Widget.count
+  end
+
+  test "second transactional test sees rolled back state without re-truncating" do
+    assert_equal 1, Widget.count
+    assert_equal "seed-widget", Widget.first.name
+    Widget.create!(name: "ephemeral-two")
+    assert_equal 2, Widget.count
+  end
+end
+"#;
+
+#[test]
+fn cruby_wave2_concern_attr_env_encryption_support_cable_and_helper() {
+    let app = || {
+        emit_and_run::empty_app()
+            .write("db/schema.rb", SQLITE_SCHEMA)
+            .write("config/environments/test.rb", TEST_ENV_RB)
+            .write(
+                "app/models/application_record.rb",
+                "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n",
+            )
+            .write("app/models/widget.rb", WIDGET_RB)
+            .write("app/models/concerns/cache_flag_concern.rb", CACHE_FLAG_CONCERN_RB)
+            .write("app/models/flagged_box.rb", FLAGGED_BOX_RB)
+            .write("app/channels/application_cable/connection.rb", CABLE_CONNECTION_RB)
+            .write("app/helpers/greeting_helper.rb", GREETING_HELPER_RB)
+            .write("config/routes.rb", "Rails.application.routes.draw do\nend\n")
+            .write("test/support/shared_fixture_helper.rb", SUPPORT_SHARED_RB)
+            .write("test/support/case_support_helper.rb", SUPPORT_CASE_RB)
+            .write("test/support/extra_wrapper_helper.rb", SUPPORT_EXTRA_RB)
+            .write(
+                "test/test_helper.rb",
+                "require_relative \"../config/environment\"\nrequire \"rails/test_help\"\nDir[Rails.root.join(\"test/support/**/*.rb\")].sort.each { |f| require f }\n",
+            )
+            .write("test/models/cruby_wave2_sqlite_test.rb", SQLITE_TEST_RB)
+            .write("test/channels/application_cable_env_accessor_test.rb", CABLE_TEST_RB)
+            .write("test/helpers/greeting_helper_test.rb", HELPER_TEST_RB)
+    };
+
+    let errors = app().check_errors();
+    assert!(errors.is_empty(), "unexpected check errors: {errors:#?}");
+
+    app()
+        .run_tests(&[
+            "test/models/cruby_wave2_sqlite_test.rb",
+            "test/channels/application_cable_env_accessor_test.rb",
+            "test/helpers/greeting_helper_test.rb",
+        ])
+        .assert_passes();
+}
+
+#[test]
+fn cruby_postgresql_batched_truncate_and_transactional_fixture_reuse() {
+    let app = emit_and_run::empty_app()
+        .write("config/database.yml", PG_DATABASE_YML)
+        .write("db/structure.sql", PG_STRUCTURE)
+        .write(
+            "app/models/application_record.rb",
+            "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n",
+        )
+        .write("app/models/widget.rb", "class Widget < ApplicationRecord\nend\n")
+        .write("app/models/note.rb", "class Note < ApplicationRecord\nend\n")
+        .write("config/routes.rb", "Rails.application.routes.draw do\nend\n")
+        .write("test/fixtures/widgets.yml", "one:\n  name: seed-widget\n")
+        .write(
+            "test/test_helper.rb",
+            "require_relative \"../config/environment\"\nrequire \"rails/test_help\"\n",
+        )
+        .write("test/models/cruby_wave2_pg_test.rb", PG_TEST_RB);
+
+    let (emitted, errors) = app.emit(BuildTarget::Ruby);
+    assert!(errors.is_empty(), "unexpected emit errors: {errors:#?}");
+
+    let helper = std::fs::read_to_string(emitted.join("test/test_helper.rb")).expect("test_helper");
+    assert!(helper.contains("Db.exec(\"BEGIN\")"), "expected transactional schema load:\n{helper}");
+    assert!(helper.contains("Db.exec(\"COMMIT\")"), "expected transactional schema load:\n{helper}");
+
+    let test_file =
+        std::fs::read_to_string(emitted.join("test/models/cruby_wave2_pg_test.rb")).expect("test");
+    assert!(
+        test_file.contains("TRUNCATE TABLE") && test_file.contains("RESTART IDENTITY CASCADE"),
+        "expected single batched PG TRUNCATE:\n{test_file}"
+    );
+    assert!(
+        !test_file.contains("_adapter_truncate"),
+        "expected batched TRUNCATE instead of per-model _adapter_truncate:\n{test_file}"
+    );
+    assert!(
+        test_file.contains("__fixtures_dirty") && test_file.contains("FixtureLoader.clear_caches!"),
+        "expected transactional fixture reuse in autorun shim:\n{test_file}"
+    );
+
+    let Some(pg) = pg_test_url::pg_test_db("cruby_pg_wave2") else {
+        return;
+    };
+    let out = Command::new("ruby")
+        .arg("test/models/cruby_wave2_pg_test.rb")
+        .current_dir(&emitted)
+        .env("DATABASE_URL", &pg.url)
+        .output()
+        .expect("run emitted pg test");
+    assert!(
+        out.status.success(),
+        "pg test failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Also verify PG runtime fallbacks for while_preventing_writes / connected_to / current_role / current_shard.
+    let probe = Command::new("ruby")
+        .args([
+            "-Itest",
+            "-e",
+            r#"
+              require "test_helper"
+              raise "expected false" if ActiveRecord::Base.current_preventing_writes
+              ActiveRecord::Base.while_preventing_writes do
+                raise "expected true" unless ActiveRecord::Base.current_preventing_writes
+              end
+              raise "expected restored false" if ActiveRecord::Base.current_preventing_writes
+              ActiveRecord::Base.connected_to(role: :reading) do
+                raise "expected :reading" unless ActiveRecord::Base.current_role == :reading
+              end
+              raise "expected :writing" unless ActiveRecord::Base.current_role == :writing
+              raise "expected :default" unless ActiveRecord::Base.current_shard == :default
+              puts "PG_PREVENT_WRITES_OK"
+            "#,
+        ])
+        .current_dir(&emitted)
+        .env("DATABASE_URL", &pg.url)
+        .output()
+        .expect("run pg prevent_writes probe");
+    assert!(
+        probe.status.success() && String::from_utf8_lossy(&probe.stdout).contains("PG_PREVENT_WRITES_OK"),
+        "pg prevent_writes probe failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&probe.stdout),
+        String::from_utf8_lossy(&probe.stderr)
+    );
+}

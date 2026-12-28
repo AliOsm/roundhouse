@@ -210,6 +210,104 @@ pub(super) fn build<V: Vfs + ?Sized>(
             taken.insert((path.clone(), start));
         }
     }
+    // Lift `config.active_record.encryption.*` assignments from Rails environment
+    // files (`config/environments/{development,test,production}.rb`), guarded by
+    // `Rails.env == "<env>"` so test/dev encryption keys take effect without
+    // leaking across environments.
+    for env_name in ["development", "test", "production"] {
+        let rel = format!("config/environments/{env_name}.rb");
+        let full = dir.join(&rel);
+        let Ok(bytes) = vfs.read(&full) else { continue };
+        let parsed = ruby_prism::parse(&bytes);
+        let Some(prog) = parsed.node().as_program_node() else { continue };
+        let mut env_exprs: Vec<Expr> = Vec::new();
+        for stmt in prog.statements().body().iter() {
+            let Some(call) = stmt.as_call_node() else { continue };
+            if call.name().as_slice() != b"configure" || call.arguments().is_some() {
+                continue;
+            }
+            let Some(app_call) = call.receiver().and_then(|r| r.as_call_node()) else { continue };
+            if app_call.name().as_slice() != b"application" || app_call.arguments().is_some() {
+                continue;
+            }
+            let is_rails = app_call.receiver().is_some_and(|r| {
+                r.as_constant_read_node()
+                    .is_some_and(|c| c.name().as_slice() == b"Rails")
+                    || r.as_constant_path_node()
+                        .is_some_and(|c| c.parent().is_none() && c.name().is_some_and(|n| n.as_slice() == b"Rails"))
+            });
+            if !is_rails {
+                continue;
+            }
+            let Some(block) = call.block().and_then(|b| b.as_block_node()) else { continue };
+            if block.parameters().is_some() {
+                continue;
+            }
+            let Some(body) = block.body().and_then(|b| b.as_statements_node()) else { continue };
+            for inner in body.body().iter() {
+                let (read, _) = super::prism::scope(|| {
+                    super::survey::without_recording(|| super::expr::ingest_expr(&inner, &rel))
+                });
+                let Ok(expr) = read else { continue };
+                let mut touched = false;
+                let rewritten = rewrite_ar_encryption_config_inner(&expr, &mut touched);
+                if touched && !leaves_or_needs_application_self(&rewritten, true) {
+                    taken.insert((rel.clone(), inner.location().start_offset() as u32));
+                    env_exprs.push(rewritten);
+                }
+            }
+        }
+        if !env_exprs.is_empty() {
+            let span = env_exprs[0].span;
+            let mut rails_const = Expr::new(span, ExprNode::Const { path: vec![Symbol::from("Rails")] });
+            rails_const.decisions |= crate::expr::GENERATED_CONST_REF;
+            let rails_env = Expr::new(
+                span,
+                ExprNode::Send {
+                    recv: Some(rails_const),
+                    method: Symbol::from("env"),
+                    args: Vec::new(),
+                    block: None,
+                    parenthesized: false,
+                },
+            );
+            let cond = Expr::new(
+                span,
+                ExprNode::Send {
+                    recv: Some(rails_env),
+                    method: Symbol::from("=="),
+                    args: vec![Expr::new(
+                        span,
+                        ExprNode::Lit {
+                            value: crate::expr::Literal::Str {
+                                value: env_name.to_string(),
+                            },
+                        },
+                    )],
+                    block: None,
+                    parenthesized: false,
+                },
+            );
+            let then_branch = if env_exprs.len() == 1 {
+                env_exprs.pop().unwrap()
+            } else {
+                Expr::new(span, ExprNode::Seq { exprs: env_exprs })
+            };
+            app.boot_program.push(Expr::new(
+                span,
+                ExprNode::If {
+                    cond,
+                    then_branch,
+                    else_branch: Expr::new(
+                        span,
+                        ExprNode::Lit {
+                            value: crate::expr::Literal::Nil,
+                        },
+                    ),
+                },
+            ));
+        }
+    }
     app.boot_program.extend(deferred_reloader_to_prepare);
     app.boot_program.extend(deferred_config_to_prepare);
     if !module.methods.is_empty() {

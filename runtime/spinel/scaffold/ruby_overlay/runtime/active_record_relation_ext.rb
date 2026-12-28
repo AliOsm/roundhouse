@@ -3454,6 +3454,46 @@ module ActiveRecord
     end
   end
 
+  class Base
+    unless respond_to?(:while_preventing_writes)
+      def self.while_preventing_writes(enabled = true)
+        prev = Thread.current[:rh_preventing_writes]
+        Thread.current[:rh_preventing_writes] = enabled ? true : false
+        yield
+      ensure
+        Thread.current[:rh_preventing_writes] = prev
+      end
+
+      def self.current_preventing_writes
+        Thread.current[:rh_preventing_writes] == true
+      end
+
+      def self.connected_to(role: nil, shard: nil, prevent_writes: false, &block)
+        if prevent_writes || role.to_s == "reading"
+          while_preventing_writes(true, &block)
+        else
+          yield
+        end
+      end
+
+      def self.connected_to?(role:, shard: :default)
+        current_role == role.to_sym && current_shard == shard.to_sym
+      end
+
+      def self.current_role
+        current_preventing_writes ? :reading : :writing
+      end
+
+      def self.current_shard
+        :default
+      end
+
+      def self.default_shard
+        :default
+      end
+    end
+  end
+
   class Connection
     ForeignKeyDefinition = Struct.new(:from_table, :to_table, :column, :primary_key, :on_delete, :on_update) unless const_defined?(:ForeignKeyDefinition)
 

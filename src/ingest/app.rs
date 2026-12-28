@@ -22764,13 +22764,12 @@ fn ingest_test_helper_modules<V: Vfs + ?Sized>(
         return Ok(SharedTestHelpers { modules: Vec::new(), nested: Vec::new() });
     }
 
-    let wanted = test_case_wide_includes(vfs, dir)?;
+    let mut wanted = test_case_wide_includes(vfs, dir)?;
     if wanted.is_empty() {
         return Ok(SharedTestHelpers { modules: Vec::new(), nested: Vec::new() });
     }
 
-    let mut out: Vec<LibraryClass> = Vec::new();
-    let mut nested: Vec<(String, LibraryClass)> = Vec::new();
+    let mut all_classes: Vec<LibraryClass> = Vec::new();
     for entry in helper_files {
         let Some(source) = read_or_ledger(vfs, &entry)? else { continue };
         let Some(classes) =
@@ -22778,37 +22777,64 @@ fn ingest_test_helper_modules<V: Vfs + ?Sized>(
         else {
             continue;
         };
-        for mut lc in classes {
-            let name = lc.name.0.as_str().trim_start_matches("::").to_string();
-            if wanted.iter().any(|w| w.as_str().trim_start_matches("::") == name) {
-                for m in &mut lc.methods {
-                    if m.params.iter().any(|p| p.from_kwrest || p.rest) {
-                        restore_source_keywords(&mut m.params);
-                    }
-                }
-                out.push(lc);
+        all_classes.extend(classes);
+    }
+
+    // Transitively include helper modules mixed into a shared helper
+    // (`module A; include B; end; ActiveSupport::TestCase.include(A)`),
+    // appending `B` after `A` so `A`'s methods keep precedence and `super` chains.
+    loop {
+        let mut added = false;
+        for lc in &all_classes {
+            let name = lc.name.0.as_str().trim_start_matches("::");
+            if !wanted.iter().any(|w| w.as_str().trim_start_matches("::") == name) {
                 continue;
             }
-            if let Some(owner) = wanted.iter().find(|w| {
-                let owner = w.as_str().trim_start_matches("::");
-                name.starts_with(owner) && name[owner.len()..].starts_with("::")
-            }) {
-                let owner_str = owner.as_str().trim_start_matches("::");
-                let prefix = format!("{owner_str}::");
-                let short = name.strip_prefix(&prefix).unwrap_or(&name).to_string();
-                let mut inner = lc;
-                inner.name = crate::ident::ClassId(Symbol::from(short.as_str()));
-                if let Some(parent) = &inner.parent {
-                    let p = parent.0.as_str().trim_start_matches("::");
-                    if let Some(rest) = p.strip_prefix(&prefix) {
-                        inner.parent = Some(crate::ident::ClassId(Symbol::from(rest)));
-                    }
+            for inc in &lc.includes {
+                let inc_name = inc.0.as_str().trim_start_matches("::");
+                if !wanted.iter().any(|w| w.as_str().trim_start_matches("::") == inc_name) {
+                    wanted.push(Symbol::from(inc_name));
+                    added = true;
                 }
-                for m in &mut inner.methods {
+            }
+        }
+        if !added {
+            break;
+        }
+    }
+
+    let mut out: Vec<LibraryClass> = Vec::new();
+    let mut nested: Vec<(String, LibraryClass)> = Vec::new();
+    for mut lc in all_classes {
+        let name = lc.name.0.as_str().trim_start_matches("::").to_string();
+        if wanted.iter().any(|w| w.as_str().trim_start_matches("::") == name) {
+            for m in &mut lc.methods {
+                if m.params.iter().any(|p| p.from_kwrest || p.rest) {
                     restore_source_keywords(&mut m.params);
                 }
-                nested.push((owner_str.to_string(), inner));
             }
+            out.push(lc);
+            continue;
+        }
+        if let Some(owner) = wanted.iter().find(|w| {
+            let owner = w.as_str().trim_start_matches("::");
+            name.starts_with(owner) && name[owner.len()..].starts_with("::")
+        }) {
+            let owner_str = owner.as_str().trim_start_matches("::");
+            let prefix = format!("{owner_str}::");
+            let short = name.strip_prefix(&prefix).unwrap_or(&name).to_string();
+            let mut inner = lc;
+            inner.name = crate::ident::ClassId(Symbol::from(short.as_str()));
+            if let Some(parent) = &inner.parent {
+                let p = parent.0.as_str().trim_start_matches("::");
+                if let Some(rest) = p.strip_prefix(&prefix) {
+                    inner.parent = Some(crate::ident::ClassId(Symbol::from(rest)));
+                }
+            }
+            for m in &mut inner.methods {
+                restore_source_keywords(&mut m.params);
+            }
+            nested.push((owner_str.to_string(), inner));
         }
     }
     // Include order, so a name defined twice resolves the way Ruby's
@@ -22816,7 +22842,7 @@ fn ingest_test_helper_modules<V: Vfs + ?Sized>(
     out.sort_by_key(|lc| {
         wanted
             .iter()
-            .position(|w| w == &lc.name.0)
+            .position(|w| w.as_str().trim_start_matches("::") == lc.name.0.as_str().trim_start_matches("::"))
             .unwrap_or(usize::MAX)
     });
     Ok(SharedTestHelpers { modules: out, nested })
@@ -22828,6 +22854,11 @@ struct IncludedTestHelper {
     prepends: Vec<(crate::ident::ClassId, crate::ident::ClassId, crate::span::Span)>,
     file_requires: Vec<String>,
     gem_requires: Vec<String>,
+    /// True when the helper module is already spliced into every test case
+    /// (`shared_test_helpers`): only carry the module definition itself when
+    /// another carried helper or test explicitly references its constant (e.g.
+    /// `module Setup; include SharedHelper; end`).
+    shared_only_on_ref: bool,
 }
 
 /// Each `test/test_helpers/` or `test/support/` file that is not spliced into
@@ -22895,9 +22926,7 @@ fn ingest_included_test_helper_files<V: Vfs + ?Sized>(
         else {
             continue;
         };
-        if shared.iter().any(|lc| lc.name == top.name) {
-            continue;
-        }
+        let shared_only_on_ref = shared.iter().any(|lc| lc.name == top.name);
         let top = top.name.clone();
         let mut classes = classes;
         for lc in &mut classes {
@@ -22917,6 +22946,7 @@ fn ingest_included_test_helper_files<V: Vfs + ?Sized>(
             prepends,
             file_requires,
             gem_requires,
+            shared_only_on_ref,
         });
     }
     // Top-level helper modules defined directly in `test/test_helper.rb`
@@ -22948,6 +22978,7 @@ fn ingest_included_test_helper_files<V: Vfs + ?Sized>(
                         prepends: Vec::new(),
                         file_requires: Vec::new(),
                         gem_requires: Vec::new(),
+                        shared_only_on_ref: false,
                     });
                 }
             }
@@ -23179,8 +23210,9 @@ fn carry_included_test_helpers(
                 prepends,
                 file_requires,
                 gem_requires,
+                shared_only_on_ref,
             } = helper;
-            let is_included = tm.includes.contains(module);
+            let is_included = !shared_only_on_ref && tm.includes.contains(module);
             let is_referenced = referenced_consts.contains(&module.0);
             if !is_included && !is_referenced {
                 continue;
@@ -23322,7 +23354,24 @@ fn on_load_test_includes(source: &[u8], file: &str) -> Vec<Symbol> {
     let mut out = Vec::new();
     for stmt in stmts {
         let Some(call) = stmt.as_call_node() else { continue };
-        if super::util::constant_id_str(&call.name()) != "on_load" {
+        let call_name = super::util::constant_id_str(&call.name());
+        // Direct reopen-free include at the foot of a `test/support/*.rb` file:
+        //   ActiveSupport::TestCase.include(MyHelpers)
+        //   ActionDispatch::IntegrationTest.include(MyIntegrationHelpers)
+        if call_name == "include" && call.block().is_none() {
+            if let Some(recv) = call.receiver().map(|r| text(r.location())) {
+                let recv = recv.trim_start_matches("::");
+                if RAILS_TEST_BASES.iter().any(|(base, _)| *base == recv) {
+                    for arg in call.arguments().into_iter().flat_map(|a| a.arguments().iter()) {
+                        if arg.as_constant_read_node().is_some() || arg.as_constant_path_node().is_some() {
+                            out.push(Symbol::from(text(arg.location()).trim_start_matches("::")));
+                        }
+                    }
+                    continue;
+                }
+            }
+        }
+        if call_name != "on_load" {
             continue;
         }
         if call.receiver().map(|r| text(r.location())).as_deref() != Some("ActiveSupport") {

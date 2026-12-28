@@ -8477,6 +8477,13 @@ at_exit { Db.exec(\"DROP SCHEMA IF EXISTS \" + TEST_SCHEMA + \" CASCADE\") }\n";
         return Err("PostgreSQL tree: test_helper.rb's database setup no longer matches".to_string());
     }
     helper.1 = helper.1.replace(TEST_SQLITE, test_postgresql);
+    const SCHEMA_LOOP: &str = "Schema.statements.each { |sql| Db.exec(sql) }\n";
+    if matches!(target, RequireTarget::RubyFamily) && helper.1.contains(SCHEMA_LOOP) {
+        // Wrap DDL creation in one transaction on PostgreSQL so hundreds of
+        // CREATE TABLE/INDEX statements commit once instead of fsyncing per statement.
+        const PG_SCHEMA_BATCH: &str = "Db.exec(\"BEGIN\")\nbegin\n  Schema.statements.each { |sql| Db.exec(sql) }\n  Db.exec(\"COMMIT\")\nrescue Exception\n  Db.exec(\"ROLLBACK\") rescue nil\n  raise\nend\n";
+        helper.1 = helper.1.replacen(SCHEMA_LOOP, PG_SCHEMA_BATCH, 1);
+    }
     Ok(())
 }
 

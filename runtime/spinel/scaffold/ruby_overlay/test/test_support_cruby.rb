@@ -2479,10 +2479,159 @@ if defined?(ActiveRecord::SchemaMigration) && defined?(Rails) && Rails.respond_t
       unless versions.empty?
         sm = ActiveRecord::SchemaMigration.new
         sm.create_table
-        versions.each { |ver| sm.create_version(ver) }
+        conn = ActiveRecord::Base.connection
+        values_sql = versions.map { |ver| "(#{conn.quote(ver.to_s)})" }.join(", ")
+        conn.execute("INSERT INTO \"schema_migrations\" (\"version\") VALUES #{values_sql} ON CONFLICT DO NOTHING")
       end
     end
   rescue StandardError
     nil
+  end
+end
+
+# CRuby `ActionView::TestCase` helper delegation: Rails routes unqualified helper
+# calls on `controller` (e.g. `attr_reader :wizard` defined on the test class)
+# back to the test case instance when the controller itself does not define them.
+if defined?(ActionView::TestCase) && defined?(ActionController::Base)
+  module ActionView
+    class TestCase
+      class TestController < ActionController::Base
+        attr_accessor :__rh_test_case
+
+        def method_missing(name, *args, **kwargs, &block)
+          tc = @__rh_test_case
+          if tc && tc.respond_to?(name, true)
+            tc.send(name, *args, **kwargs, &block)
+          else
+            super
+          end
+        end
+
+        def respond_to_missing?(name, include_private = false)
+          tc = @__rh_test_case
+          (tc && tc.respond_to?(name, true)) || super
+        end
+      end
+
+      alias_method :__rh_orig_av_setup, :setup unless method_defined?(:__rh_orig_av_setup)
+
+      def setup
+        __rh_orig_av_setup
+        ctrl = TestController.new
+        ctrl.__rh_test_case = self
+        ActionController::Current.controller = ctrl
+      end
+    end
+  end
+end
+
+if defined?(FixtureLoader)
+  module FixtureLoader
+    def self.clear_caches!
+      Object.constants.each do |c|
+        next unless c.to_s.end_with?("Fixtures")
+        mod = Object.const_get(c)
+        next unless mod.is_a?(Module)
+        mod.instance_variables.each do |iv|
+          mod.instance_variable_set(iv, nil) if iv.to_s.start_with?("@__fx_")
+        end
+      end
+      nil
+    end
+  end
+end
+
+# CRuby `ActiveSupport::TestCase` + `test "name" do ... end` macro & autorun for
+# test files that are copied through without a compiled autorun shim (e.g. lint tests).
+if defined?(TestBase)
+  class TestBase
+    def self.test(name, &block)
+      test_name = :"test_#{name.to_s.gsub(/\s+/, "_")}"
+      if block_given?
+        define_method(test_name, &block)
+      else
+        define_method(test_name) { skip("No implementation provided for #{name}") }
+      end
+    end unless respond_to?(:test)
+  end
+
+  unless defined?(ActiveSupport::TestCase)
+    module ActiveSupport
+      class TestCase < ::TestBase
+        @__rh_subclasses = []
+
+        def self.inherited(subclass)
+          super
+          ActiveSupport::TestCase.instance_variable_get(:@__rh_subclasses) << subclass
+        end
+
+        def self.__rh_run_unshimmed_subclasses!
+          classes = @__rh_subclasses.uniq.reject { |c| c.instance_variable_get(:@__rh_shimmed) }
+          return if classes.empty?
+          fixtures_dir = File.expand_path("fixtures", __dir__)
+          if File.directory?(fixtures_dir)
+            Dir.glob(File.join(fixtures_dir, "*.rb")).sort.each { |f| require(f) }
+          end
+          fixtures_dirty = true
+          total_failed = 0
+          classes.each do |klass|
+            methods = klass.instance_methods(true).select { |m| m.to_s.start_with?("test_") }.sort
+            next if methods.empty?
+            failed = 0
+            skipped = 0
+            methods.each do |m|
+              if fixtures_dirty && defined?(SchemaSetup)
+                SchemaSetup.reset!
+                fixtures_dirty = false
+              end
+              inst = klass.new
+              inst.name = m.to_s if inst.respond_to?(:name=)
+              use_txn = klass.respond_to?(:use_transactional_tests) && klass.use_transactional_tests
+              run_one = -> do
+                begin
+                  inst.setup
+                  inst.public_send(m)
+                rescue TestSkipped => e
+                  skipped += 1
+                  puts "SKIP #{klass}##{m}: #{e.message}"
+                rescue Exception => e
+                  failed += 1
+                  puts "FAIL #{klass}##{m}: #{e.message}"
+                  frame = (e.backtrace && e.backtrace[0]) ? e.backtrace[0].delete_prefix(Dir.pwd + "/") : "?"
+                  puts "  at #{e.class} #{frame}"
+                ensure
+                  begin
+                    inst.teardown
+                  rescue Exception => te
+                    failed += 1
+                    puts "FAIL #{klass}##{m} (teardown): #{te.message}"
+                  end
+                end
+              end
+              if use_txn && defined?(ActiveRecord::Base)
+                ActiveRecord::Base.transaction(joinable: false) do
+                  run_one.call
+                  raise ActiveRecord::Rollback
+                end
+              else
+                run_one.call
+                fixtures_dirty = true
+              end
+            end
+            if failed > 0
+              total_failed += failed
+              puts "#{klass}: #{failed} of #{methods.size} tests failed"
+            else
+              puts "#{klass}: #{methods.size - skipped} tests passed"
+            end
+          end
+          exit(1) if total_failed > 0
+        end
+      end
+    end
+
+    at_exit do
+      ActiveSupport::TestCase.__rh_run_unshimmed_subclasses! if $!.nil?
+    end
   end
 end
