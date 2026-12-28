@@ -81,6 +81,8 @@ mod route_forms_app;
 mod route_forms;
 #[path = "emit_and_run/record_url_defaults.rs"]
 mod record_url_defaults;
+#[path = "emit_and_run/route_scope_options.rs"]
+mod route_scope_options;
 #[path = "emit_and_run/rate_limits.rs"]
 mod rate_limits;
 #[path = "emit_and_run/config_for.rs"]

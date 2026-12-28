@@ -1181,7 +1181,9 @@ fn collect_flat_routes(spec: &RouteSpec, out: &mut Vec<FlatRoute>, ctx: &Ctx) {
             // Directly in a plural resource's block a root is the collection's own (`/products`, `products_root`); in a
             // `member` or `collection` block, or a singular resource, a route of that level.
             let level = if ctx.within.is_nested() { ctx.route_scope(ResourceScope::Nested).filter(|s| *s != ResourceScope::Nested) } else { Some(ctx.within) };
-            let (nested, nested_params) = nest_path("", &ctx.parents, level.unwrap_or(ResourceScope::Collection));
+            let shallowed = level.and_then(|level| ctx.shallowed(level));
+            let ctx = shallowed.as_ref().unwrap_or(ctx);
+            let (nested, nested_params) = nest_path(&ctx.inner_path, &ctx.parents, level.unwrap_or(ResourceScope::Collection));
             let path = normalized_path(&prefix_path(&ctx.ns_path, &nested));
             let prefix = match ctx.parents.split_last() {
                 Some((own, outer)) => format!("{}{}{}_", ctx.name_prefix, outer.iter().map(|p| format!("{}_", p.singular)).collect::<String>(), own.plural),
@@ -1213,7 +1215,9 @@ fn collect_flat_routes(spec: &RouteSpec, out: &mut Vec<FlatRoute>, ctx: &Ctx) {
                     .filter(|(name, _)| path_ordered_params(&vpath, &nested_params).iter().any(|p| p == name.as_str()))
                     .map(|(name, rx)| (name.as_str().to_string(), rx.clone()))
                     .collect();
-                let (digits, others): (Vec<_>, Vec<_>) = asked.into_iter().partition(|(_, rx)| digit_class_regex(rx));
+                // A glob's requirement runs on the whole span, which the router's digit check does not read.
+                let globs = |name: &str| vpath.split('/').any(|s| s.strip_prefix('*') == Some(name));
+                let (digits, others): (Vec<_>, Vec<_>) = asked.into_iter().partition(|(name, rx)| digit_class_regex(rx) && !globs(name));
                 let (seg_patterns, refused) = with_format_requirement(constraints, &ctx.param_defaults, compile_seg_patterns(&others, &vpath));
                 let mut path_params = path_ordered_params(&vpath, &nested_params);
                 if i == 0 && optional {

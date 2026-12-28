@@ -457,6 +457,9 @@ fn is_app_route_block(call: &ruby_prism::CallNode<'_>, methods: &[&str]) -> bool
     !is_engine
 }
 
+/// What a frame holds for a name a scope writes as a default (`scope id: "12"`): no pattern Ruby's `Regexp#source` answers.
+const DEFAULTED: &str = "\0default";
+
 /// Inherited `scope`/`constraints` frames (`None` = all keys masked; the flag tells `constraints` from what a scope writes bare).
 type ScopeConstraints = Option<Vec<(bool, IndexMap<Symbol, Option<String>>)>>;
 /// What the DSL walk carries besides the syntax in front of it.
@@ -541,14 +544,26 @@ impl Ctx<'_> {
         next.push((is_block, frame));
         self.with_scope_constraints(Some(next), walk)
     }
-    fn apply_scope_constraints(&self, mut out: IndexMap<Symbol, String>, skip: &HashSet<Symbol>) -> IndexMap<Symbol, String> {
+    /// `skip` are the names the route gives a requirement of its own, `own_defaults` the ones it gives a default.
+    fn apply_scope_constraints(&self, mut out: IndexMap<Symbol, String>, skip: &HashSet<Symbol>, own_defaults: &HashSet<Symbol>) -> IndexMap<Symbol, String> {
         let Some(frames) = &*self.scope_constraints.borrow() else { return out; };
         // Rails' `Mapping`: what a scope writes bare (`id: /re/`) goes ahead of any `constraints`, and within each the innermost.
         let mut seen = skip.clone();
         let mut taken: HashMap<&Symbol, &String> = HashMap::default();
+        let mut defaulted: HashSet<Symbol> = own_defaults.clone();
         for of_constraints in [false, true] {
             for (_, frame) in frames.iter().rev().filter(|(is_constraints, _)| *is_constraints == of_constraints) {
                 for (k, v) in frame {
+                    // Rails' `Mapping` puts a glob's own `/.+?/` over a scope's `constraints:`.
+                    if of_constraints && PATH_PARAMS.with(|p| p.borrow().iter().any(|name| name.strip_prefix('*') == Some(k.as_str()))) {
+                        continue;
+                    }
+                    if v.as_deref() == Some(DEFAULTED) {
+                        defaulted.insert(k.clone());
+                    }
+                    if !of_constraints && defaulted.contains(k) {
+                        continue;
+                    }
                     if seen.insert(k.clone()) && let Some(rx) = v {
                         taken.insert(k, rx);
                     }
@@ -2479,6 +2494,7 @@ fn constrain_nested_param(name: &Symbol, param: Option<&Symbol>, constraints: &I
 
 /// A `scope`'s `only:` and `except:`, for each resource in it that writes neither.
 fn scope_actions(call: &ruby_prism::CallNode<'_>, file: &str) -> IngestResult<(Vec<Symbol>, Vec<Symbol>)> {
+    let all = || ALL_RESOURCE_ACTIONS.iter().copied().map(Symbol::from).collect::<Vec<_>>();
     let (mut only, mut except) = (Vec::new(), Vec::new());
     let options = call.arguments().and_then(|args| args.arguments().iter().find_map(|arg| arg.as_keyword_hash_node()));
     for el in options.iter().flat_map(|o| o.elements().iter().collect::<Vec<_>>()) {
@@ -2491,7 +2507,9 @@ fn scope_actions(call: &ruby_prism::CallNode<'_>, file: &str) -> IngestResult<(V
         }
         match (key.as_str(), none) {
             ("only", false) => only = list,
-            ("only", true) => except = ALL_RESOURCE_ACTIONS.iter().copied().map(Symbol::from).collect(),
+            ("only", true) => except = all(),
+            // Not an empty list, which an enclosing scope's `only:` would fill.
+            (_, true) if only.is_empty() => only = all(),
             _ => except = list,
         }
     }
@@ -2642,12 +2660,26 @@ fn asks_request(key: &str) -> bool {
     crate::lower::route_guards::REQUEST_KEYS.contains(&key) && !PATH_PARAMS.with(|p| p.borrow().iter().any(|name| name == key))
 }
 
+/// Whether a path written in the call's block has a `:key` segment.
+fn block_binds_segment(call: &ruby_prism::CallNode<'_>, key: &str) -> bool {
+    let Some(block) = call.block() else { return false };
+    let text = String::from_utf8_lossy(block.location().as_slice()).into_owned();
+    [':', '*'].iter().any(|mark| {
+        text.match_indices(&format!("{mark}{key}")).any(|(at, found)| {
+            text[..at].ends_with(['/', '"', '\'', '(']) && !text[at + found.len()..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+        })
+    })
+}
+
 /// Runs `walk` with the `:name` and `*name` segments the call writes.
 fn within_path_of<T>(call: &ruby_prism::CallNode<'_>, walk: impl FnOnce() -> T) -> T {
     fn names(text: &str, out: &mut Vec<String>) {
-        for (at, _) in text.match_indices([':', '*']) {
+        for (at, mark) in text.match_indices([':', '*']) {
             let name: String = text[at + 1..].chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
             if !name.is_empty() {
+                if mark == "*" {
+                    out.push(format!("*{name}"));
+                }
                 out.push(name);
             }
         }
@@ -3893,10 +3925,15 @@ fn expand_match_via(
     Ok(verbs
         .into_iter()
         .map(|verb| {
-            let mut entry = spec.clone();
-            if let RouteSpec::Explicit { method, .. } = &mut entry {
-                *method = verb;
+            fn answer(entry: &mut RouteSpec, verb: &HttpMethod) {
+                match entry {
+                    RouteSpec::Explicit { method, .. } => *method = verb.clone(),
+                    RouteSpec::Guarded { entries, .. } => entries.iter_mut().for_each(|entry| answer(entry, verb)),
+                    _ => {}
+                }
             }
+            let mut entry = spec.clone();
+            answer(&mut entry, &verb);
             entry
         })
         .collect())
@@ -4219,6 +4256,12 @@ fn ingest_scope_route(
                             }
                             for el in h.elements().iter() {
                                 let Some(k) = el.as_assoc_node().and_then(|a| symbol_value(&a.key())) else { mask_all = true; continue; };
+                                if asks_request(k.as_str()) && block_binds_segment(call, k.as_str()) {
+                                    return Err(IngestError::Unsupported {
+                                        file: file.into(),
+                                        message: format!("scope `constraints: {{ {k}: }}` over a path with a `:{k}` segment of its own"),
+                                    });
+                                }
                                 if !matches!(k.as_str(), "format" | "format_suffix" | crate::dialect::FORMAT_REQUIREMENT | crate::dialect::FORMAT_DISABLED | crate::lower::routes::FORMAT_REQUIRED_KEY) && !k.starts_with('*') && !asks_request(k.as_str()) {
                                     let sym = Symbol::from(k.as_str());
                                     frame.entry(sym.clone()).and_modify(|v| *v = None).or_insert_with(|| read_scope_constraint(el, &sym, file));
@@ -4240,6 +4283,10 @@ fn ingest_scope_route(
                     }
                     // `format:` stays on `note_required_format`; router/lowering internal keys and other scope options are not segment requirements.
                     "format" | "format_suffix" | crate::dialect::FORMAT_REQUIREMENT | crate::dialect::FORMAT_DISABLED | crate::lower::routes::FORMAT_REQUIRED_KEY | "only" | "except" | "action" | "to" | "via" | "blocks" | "options" => {}
+                    // A default, which hides no requirement of a `constraints:`.
+                    _ if val.is_some() || value.as_integer_node().is_some() || value.as_nil_node().is_some() => {
+                        bare.insert(Symbol::from(key.as_str()), Some(DEFAULTED.to_string()));
+                    }
                     _ if !key.starts_with('*') && !asks_request(key.as_str()) => {
                         let sym = Symbol::from(key.as_str());
                         bare.entry(sym.clone()).and_modify(|v| *v = None).or_insert_with(|| (value.as_regular_expression_node().is_some() || eval::regex(&value).is_some()).then(|| read_scope_constraint(el, &sym, file)).flatten());
@@ -4262,16 +4309,18 @@ fn ingest_scope_route(
         }
         defaults.insert(Symbol::from(crate::lower::routes::SCOPE_FORMAT_CONSTRAINT_KEY), (src, Span::synthetic()));
     }
-    let outer_names = cx.path_names.borrow().clone();
+    // Not where the scope names none itself: `resources_path_names` in it then changes the enclosing one's, as in Rails.
+    let outer_names = (!named_segments.is_empty()).then(|| cx.path_names.borrow().clone());
     cx.path_names.borrow_mut().extend(named_segments);
-    // Not a bare value that is no Regexp: it is a default, and hides no requirement.
     let entries = cx.push_scope_constraints(true, (!mask_all).then_some(frame), || {
         cx.push_scope_constraints(false, (!mask_all).then_some(bare), || match controller {
             Some(controller) => cx.with_scope_controller(Some(controller), || block_entries(call, file, None, cx)),
             None => block_entries(call, file, None, cx),
         })
     });
-    cx.path_names.replace(outer_names);
+    if let Some(names) = outer_names {
+        cx.path_names.replace(names);
+    }
     let mut entries = entries?;
     merge_scope_actions(&mut entries, &scope_actions(call, file)?);
     if let Some(disabled) = format_disabled {
@@ -4359,6 +4408,7 @@ fn ingest_route_file_include(
     let included = (|| -> IngestResult<Option<RouteSpec>> {
         let drawn = top_level_app_draws(&root);
         if method != "draw" && !drawn.is_empty() {
+            let caller_names = cx.path_names.take();
             let entries = cx.with_mount_scope(0, || cx.with_scope_constraints(Some(Vec::new()), || -> IngestResult<Vec<RouteSpec>> {
                 let mut entries = Vec::new();
                 for draw_call in &drawn {
@@ -4371,7 +4421,9 @@ fn ingest_route_file_include(
                 }
                 entries.extend(ingest_route_stmts(program.statements().body().iter().filter(wrapped_route_set), path, None, cx)?);
                 Ok(entries)
-            }))?;
+            }));
+            cx.path_names.replace(caller_names);
+            let entries = entries?;
             cx.hoisted.borrow_mut().extend(entries);
             return Ok(None);
         }
@@ -5238,6 +5290,7 @@ fn ingest_explicit_route(
     let mut on_scope: Option<ResourceScope> = None;
     let mut constraints: IndexMap<Symbol, String> = IndexMap::new();
     let mut route_keys: HashSet<Symbol> = HashSet::default();
+    let mut route_defaults: HashSet<Symbol> = HashSet::default();
     let mut bare: IndexMap<Symbol, String> = IndexMap::new();
     let mut action_symbol = false;
     // `get :token, path: "auth-token"`: the URL segment of a symbol verb.
@@ -5432,7 +5485,7 @@ fn ingest_explicit_route(
                     }
                     // `get "login" => "static#show", :id => "login"`: Rails' `normalize_defaults` takes every option that is not a Regexp as a default.
                     other if !route_reserved_option(other) && let Some(literal) = route_default_literal(value) => {
-                        route_keys.insert(Symbol::from(other));
+                        route_defaults.insert(Symbol::from(other));
                         request_defaults.insert(Symbol::from(other), (literal, super::util::node_span(&el, file)));
                     }
                     other if value.as_regular_expression_node().is_some() && !route_reserved_option(other) && !asks_request(other) => {
@@ -5478,7 +5531,7 @@ fn ingest_explicit_route(
     for (key, rx) in bare {
         constraints.entry(key).or_insert(rx);
     }
-    if matches!(constant_id_str(&call.name()), "get" | "post" | "put" | "patch" | "delete" | "match") { constraints = cx.apply_scope_constraints(constraints, &route_keys); }
+    if matches!(constant_id_str(&call.name()), "get" | "post" | "put" | "patch" | "delete" | "match") { constraints = cx.apply_scope_constraints(constraints, &route_keys, &route_defaults); }
 
     if let Some((location, status, keep_query)) = redirect_target {
         // Served by a synthesized action rather than dropped: the app
@@ -5776,7 +5829,7 @@ fn ingest_root_route(
             }
         }
     }
-    constraints = cx.apply_scope_constraints(constraints, &HashSet::default());
+    constraints = cx.apply_scope_constraints(constraints, &HashSet::default(), &HashSet::default());
     if let Some(disabled) = format_disabled {
         constraints.insert(
             Symbol::from(crate::dialect::FORMAT_DISABLED),
@@ -6120,7 +6173,7 @@ fn ingest_resources_route(
     if asks_both.is_some_and(|name| constraints.contains_key(&name)) {
         route_refusal(&call.as_node(), file, cx, "route constraint", "its key is both the resource's `param:` and a request attribute: the collection's routes do not ask the request for it");
     }
-    constraints = cx.apply_scope_constraints(constraints, &keys);
+    constraints = cx.apply_scope_constraints(constraints, &keys, &HashSet::default());
     // `except: []` takes the resource out of a scope's `only:`: it draws every action, whatever is around it.
     if filtered && !only_none && only.is_empty() && except.is_empty() {
         only = ALL_RESOURCE_ACTIONS.iter().copied().map(Symbol::from).collect();
