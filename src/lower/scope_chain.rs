@@ -7025,11 +7025,11 @@ fn scoped_add(expr: &Expr, ctx: &Ctx) -> Option<(Expr, &'static str, Symbol)> {
         return None;
     }
     let mut read = scoped;
-    let mut hops = 0;
+    let mut hops: Vec<&Symbol> = Vec::new();
     loop {
         let ExprNode::Send { recv, method: name, args, block, .. } = &*read.node else { return None };
         let owner = recv.clone().unwrap_or_else(|| syn(read.span, ExprNode::SelfRef));
-        if hops > 0 && args.is_empty() && block.is_none() && owner_repeats_safely(&owner) {
+        if !hops.is_empty() && args.is_empty() && block.is_none() && owner_repeats_safely(&owner) {
             let runs = match (&*owner.node, &ctx.instance_self) {
                 (ExprNode::SelfRef, Some(model)) => ctx
                     .assocs
@@ -7037,12 +7037,14 @@ fn scoped_add(expr: &Expr, ctx: &Ctx) -> Option<(Expr, &'static str, Symbol)> {
                     .is_some_and(|class| ctx.assocs.has_many_called_back.contains(&(class.clone(), name.clone()))),
                 _ => ctx.assocs.calls_back(&owner, name),
             };
-            if runs {
+            // Still the association narrowed: `tracks.first.notes` is a track's own.
+            let narrows = |hop: &Symbol| is_relation_chain_method(hop.as_str()) || ctx.models.iter().any(|model| ctx.scope_of(model, hop));
+            if runs && hops.iter().all(|hop| narrows(hop)) {
                 return Some((owner, prefix, name.clone()));
             }
         }
         read = recv.as_ref()?;
-        hops += 1;
+        hops.push(name);
     }
 }
 

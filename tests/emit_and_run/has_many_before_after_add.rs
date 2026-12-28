@@ -73,3 +73,10 @@ fn a_target_with_no_callbacks_reports_them() {
     assert_eq!(of(BuildTarget::Rust), ["before_add:"]);
     assert!(of(BuildTarget::Spinel).is_empty());
 }
+
+#[test]
+fn the_adds_beside_them_are_as_rails() {
+    let run = has_many_before_after_add_app::near_app().run_ruby(has_many_before_after_add_app::SCRIPT);
+    run.assert_passes();
+    assert!(run.stdout.contains(has_many_before_after_add_app::NEAR_EXPECTED), "{}", run.stdout);
+}

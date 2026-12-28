@@ -44,8 +44,10 @@ pub fn apply_create_block_inline(app: &mut App) -> Vec<Diagnostic> {
         super::for_each_hook_body(app, &mut |body| rewrite_create_block(body, &models, &|_| None, &mut diags));
         return diags;
     }
+    let scopes: crate::det::HashSet<Symbol> = app.models.iter().flat_map(|m| m.scopes().map(|s| s.name.clone())).collect();
+    let narrows = |hop: &Symbol| crate::catalog::is_relation_builder_name(hop.as_str()) || scopes.contains(hop);
     super::for_each_owned_hook_body(app, &mut |class, body| {
-        let adder = |recv: &Expr| association_owner(recv, class, &called_back);
+        let adder = |recv: &Expr| association_owner(recv, class, &called_back, &narrows);
         rewrite_create_block(body, &models, &adder, &mut diags)
     });
     diags
@@ -55,7 +57,13 @@ pub fn apply_create_block_inline(app: &mut App) -> Vec<Diagnostic> {
 const ADDS: &str = "__create_bang_";
 
 /// The owner and the name of the association `recv` reads, or narrows, when its adds run callbacks.
-fn association_owner(recv: &Expr, class: Option<&crate::ident::ClassId>, called_back: &crate::det::HashSet<(crate::ident::ClassId, String)>) -> Option<(Expr, String)> {
+/// Not past a call that leaves the association: `tracks.first.notes` is a track's own.
+fn association_owner(
+    recv: &Expr,
+    class: Option<&crate::ident::ClassId>,
+    called_back: &crate::det::HashSet<(crate::ident::ClassId, String)>,
+    narrows: &dyn Fn(&Symbol) -> bool,
+) -> Option<(Expr, String)> {
     let mut read = recv;
     loop {
         let ExprNode::Send { recv, method, args, block, .. } = &*read.node else { return None };
@@ -67,6 +75,9 @@ fn association_owner(recv: &Expr, class: Option<&crate::ident::ClassId>, called_
         };
         if args.is_empty() && block.is_none() && model.is_some_and(|m| called_back.contains(&(m, method.as_str().to_string()))) {
             return Some((owner, method.as_str().to_string()));
+        }
+        if !narrows(method) {
+            return None;
         }
         read = recv.as_ref()?;
     }

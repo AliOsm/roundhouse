@@ -390,17 +390,22 @@ fn with_add_callbacks(
     let push = src.find(&format!("  def __push_{n}(record)\n")).expect("the held source pushes");
     let rest = src.find(&format!("  def __{n}_update(attrs)\n")).expect("the held source updates in place");
     let head = src[..push].replacen(&format!("def __hold_{n}("), &format!("def __keep_{n}("), 1);
+    // A record held already stays one: Rails finds it in the target.
+    let add = format!("    @__held_{n} << record\n");
+    assert!(head.contains(&add), "the held list's add moved");
+    let head = head.replacen(&add, &format!("    @__held_{n} << record unless @__held_{n}.any? {{ |held| held.equal?(record) }}\n"), 1);
     // The owner itself where the record has a reader of it, as Rails sets the inverse; its writer stores the key too.
     let own = set_owner.replace("      ", "    ");
+    let saved_owner = "    raise ActiveRecord::RecordNotSaved, \"You cannot call create unless the parent is saved\" if new_record?\n";
     let adopt = if set_owner.is_empty() { format!("record.{fk} = id\n{set_type}") } else { format!("{}{set_type}", set_owner.trim_start()) };
     format!(
         "{head}{procs}  def __adding_{n}(record)\n{before}    nil\n  end\n\n  def __added_{n}(record)\n{after}    nil\n  end\n\n  \
          def __own_{n}(record)\n{own}    record\n  end\n\n  \
          def __hold_{n}(record)\n    __adding_{n}(record)\n    __keep_{n}(record)\n    __added_{n}(record)\n    record\n  end\n\n  \
-         def __create_{n}(record)\n    {owner}.transaction do\n      __adding_{n}(record)\n      {adopt}      saved = record.save\n      __keep_{n}(record)\n      __added_{n}(record)\n      raise ActiveRecord::Rollback unless saved\n    end\n    record\n  end\n\n  \
-         def __create_bang_{n}(record)\n    {owner}.transaction do\n      __adding_{n}(record)\n      {adopt}      record.save!\n      __keep_{n}(record)\n      __added_{n}(record)\n    end\n    record\n  end\n\n  \
+         def __create_{n}(record)\n{saved_owner}    {owner}.transaction do\n      __adding_{n}(record)\n      {adopt}      saved = record.save\n      __keep_{n}(record)\n      __added_{n}(record)\n      raise ActiveRecord::Rollback unless saved\n    end\n    record\n  end\n\n  \
+         def __create_bang_{n}(record)\n{saved_owner}    {owner}.transaction do\n      __adding_{n}(record)\n      {adopt}      record.save!\n      __keep_{n}(record)\n      __added_{n}(record)\n    end\n    record\n  end\n\n  \
          def __push_{n}(record)\n    __push_all_{n}([record])\n  end\n\n  \
-         def __push_all_{n}(records)\n    if new_record?\n      records.each do |record|\n        __adding_{n}(record)\n{set_owner}{set_type}        __keep_{n}(record)\n        __added_{n}(record)\n      end\n      return {n}\n    end\n    pushed = true\n    {owner}.transaction do\n      records.each do |record|\n        __adding_{n}(record)\n        {adopt}        if pushed\n          pushed = record.save\n          @{n}_loaded = false\n        end\n        __keep_{n}(record) unless pushed\n        __added_{n}(record)\n      end\n      raise ActiveRecord::Rollback unless pushed\n    end\n    pushed ? {n} : nil\n  end\n\n{}",
+         def __push_all_{n}(records)\n    if new_record?\n      records.each do |record|\n        __adding_{n}(record)\n{set_owner}{set_type}        __keep_{n}(record)\n        __added_{n}(record)\n      end\n      return {n}\n    end\n    pushed = true\n    before = __held_{n}_list.dup\n    {owner}.transaction do\n      records.each do |record|\n        __adding_{n}(record)\n        {adopt}        if pushed\n          pushed = record.save\n          @{n}_loaded = false\n        end\n        __keep_{n}(record) unless pushed\n        __added_{n}(record)\n      end\n      raise ActiveRecord::Rollback unless pushed\n    end\n    return {n} if pushed\n    @__held_{n} = before + records.reject {{ |record| before.any? {{ |held| held.equal?(record) }} }}\n    nil\n  end\n\n{}",
         &src[rest..]
     )
 }

@@ -255,6 +255,143 @@ end
         )
 }
 
+/// Adds by a list, of a record held already, past the association, and to an owner not saved.
+pub const NEAR_EXPECTED: &str = r##"list create!: before "l1" false true 0; after l1 true true 1; before "l2" false true 1; after l2 true true 2
+list create: before "l3" false true 2; after l3 true true 3; before "" false true 3; after  false true 4
+list build: before "l4" false true 4; after l4 false true 5
+["l1", "l2", "l3"]
+push held: before "x" false true 1; after x false true 1
+1
+reorder: 
+["a", "b"]
+bad list: before "g1" false false 0; after g1 true true 1; before "" false false 1; after  false true 2; before "g2" false false 2; after g2 false true 3
+3
+["g1", "", "g2"]
+0
+other association: 
+other association where: 
+through a local: 
+["n1", "n2", "n3"]
+3
+unsaved scoped create!:  raised ActiveRecord::RecordNotSaved
+unsaved create!:  raised ActiveRecord::RecordNotSaved
+0
+0
+scoped order: before "ol" false true 1; after ol true true 2
+"##;
+
+pub fn near_app() -> emit_and_run::Overlay {
+    emit_and_run::empty_app()
+        .write("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\n  self.abstract_class = true\nend\n")
+        .write("app/models/playlist.rb", r##"class Playlist < ApplicationRecord
+  has_many :tracks, dependent: :destroy,
+    before_add: [:note_before, :limit, :detach], after_add: [:refuse_late, ->(owner, track) { owner.events << "after #{track.title} #{track.persisted?} #{track.playlist.equal?(owner)} #{owner.tracks.size}" }]
+
+  def events
+    @events ||= []
+  end
+
+  def drain
+    out = events.join("; ")
+    events.clear
+    out
+  end
+
+  def note_before(track)
+    events << "before #{track.title.inspect} #{track.persisted?} #{track.playlist.equal?(self)} #{tracks.size}"
+  end
+
+  def limit(track)
+    errors.add(:tracks, "too many") if tracks.size >= 3
+    raise ArgumentError, "banned" if track.title == "banned"
+  end
+
+  def detach(track)
+    track.playlist_id = nil if track.title == "detach"
+  end
+
+  def refuse_late(track)
+    raise ArgumentError, "late" if track.title == "late"
+  end
+end
+"##)
+        .write("app/models/track.rb", r##"class Track < ApplicationRecord
+  belongs_to :playlist, optional: true
+  has_many :notes
+  validates :title, presence: true
+end
+"##)
+        .write("app/models/note.rb", r##"class Note < ApplicationRecord
+  belongs_to :track, optional: true
+end
+"##)
+        .write("app/models/probe.rb", r##"class Probe
+  def self.show(label, list)
+    yield
+    puts "#{label}: #{list.drain}"
+  rescue StandardError => e
+    puts "#{label}: #{list.drain} raised #{e.class}"
+  end
+
+  def self.run
+    p = Playlist.create!(name: "a")
+    show("list create!", p) { p.tracks.create!([{ title: "l1" }, { title: "l2" }]) }
+    show("list create", p) { p.tracks.create([{ title: "l3" }, { title: "" }]) }
+    show("list build", p) { p.tracks.build([{ title: "l4" }]) }
+    puts Track.where(playlist_id: p.id).order(:id).map(&:title).inspect
+    n = Playlist.new(name: "n")
+    t = n.tracks.build(title: "x")
+    n.drain
+    show("push held", n) { n.tracks << t }
+    puts n.tracks.size
+    a = Track.new(title: "a")
+    b = Track.new(title: "b")
+    n = Playlist.new(name: "n2", tracks: [a, b])
+    n.drain
+    show("reorder", n) { n.tracks = [b, a] }
+    puts n.tracks.map(&:title).inspect
+    q = Playlist.create!(name: "q")
+    show("bad list", q) { q.tracks.push(Track.new(title: "g1"), Track.new(title: ""), Track.new(title: "g2")) }
+    puts q.tracks.size, q.tracks.map(&:title).inspect, Track.where(playlist_id: q.id).count
+    q = Playlist.create!(name: "q2")
+    q.tracks.create!(title: "first")
+    q.drain
+    show("other association", q) { q.tracks.first.notes.create!(text: "n1") }
+    show("other association where", q) { q.tracks.first.notes.where(text: "n2").create! }
+    first = q.tracks.first
+    show("through a local", q) { first.notes.where(text: "n3").create! }
+    puts Note.order(:id).map(&:text).inspect, Note.where(track_id: first.id).count
+    u = Playlist.new(name: "u")
+    show("unsaved scoped create!", u) { u.tracks.where(title: "us").create! }
+    show("unsaved create!", u) { u.tracks.create!(title: "us") }
+    puts Track.where(title: "us").count, u.tracks.size
+    show("scoped order", q) { q.tracks.order(:id).limit(3).create!(title: "ol") }
+  end
+end
+"##)
+        .write("db/schema.rb", r##"ActiveRecord::Schema.define do
+  create_table "playlists", force: :cascade do |t|
+    t.string "name"
+  end
+  create_table "tracks", force: :cascade do |t|
+    t.string "title"
+    t.integer "playlist_id"
+  end
+  create_table "mixtapes", force: :cascade do |t|
+    t.string "name"
+  end
+  create_table "songs", force: :cascade do |t|
+    t.string "title"
+    t.integer "mixtape_id"
+  end
+  create_table "notes", force: :cascade do |t|
+    t.string "text"
+    t.integer "track_id"
+  end
+end
+"##)
+}
+
 /// A controller's own spellings of the add, whose attributes are its permitted params.
 pub fn controller_app(create: &str) -> emit_and_run::Overlay {
     emit_and_run::real_blog()
