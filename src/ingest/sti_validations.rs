@@ -307,19 +307,22 @@ fn read_whole(call: &ruby_prism::CallNode<'_>, scope: Option<&Expr>) -> bool {
         })
 }
 
-/// Whether the class's keys may not be named after it as `snake_case` names them: `APIItem` is `api_item`, by the app's
-/// inflections, and a `model_name` or a `query_constraints` of its own says otherwise.
+/// Whether the class's keys may not be named after it as `snake_case` names them: `APIItem` is `api_item`, and the app's
+/// acronyms change others, and a `model_name` or a `query_constraints` of its own says otherwise.
 fn named_apart(path: &[String], stmts: &[ruby_prism::Node<'_>], own: &[String]) -> bool {
-    let name = path.last().and_then(|last| last.rsplit("::").next()).unwrap_or("").as_bytes();
-    name.windows(2).any(|pair| pair[0].is_ascii_uppercase() && !pair[1].is_ascii_lowercase())
-        || own.iter().any(|name| name == "model_name")
+    let name = path.last().and_then(|last| last.rsplit("::").next()).unwrap_or("");
+    crate::naming::snake_case(name) != crate::naming::underscore(name)
+        || own.iter().any(|name| matches!(name.as_str(), "model_name" | "has_many" | "has_one" | "before_destroy"))
         || stmts.iter().filter_map(|stmt| stmt.as_call_node()).any(|call| constant_id_str(&call.name()) == "query_constraints")
 }
 
 /// Whether a class from the model down through `class` says how it is named or keyed, which its associations' keys follow.
 fn keyed_apart(app: &App, class: &ClassId, model: &crate::dialect::Model) -> bool {
     let constrains = |expr: &Expr| matches!(&*expr.node, ExprNode::Send { method, .. } if method.as_str() == "query_constraints");
-    let names = |m: &crate::dialect::MethodDef| m.receiver == crate::dialect::MethodReceiver::Class && m.name.as_str() == "model_name";
+    // Or its own `has_many`, which may do anything with the call.
+    let names = |m: &crate::dialect::MethodDef| {
+        m.receiver == crate::dialect::MethodReceiver::Class && matches!(m.name.as_str(), "model_name" | "has_many" | "has_one" | "before_destroy")
+    };
     model.methods().any(names)
         || model.body.iter().any(|item| matches!(item, ModelBodyItem::Unknown { expr, .. } if constrains(expr)))
         || app.library_classes.iter().filter(|lc| lc.name == *class || descends(app, class, &lc.name)).any(|lc| lc.methods.iter().any(names) || lc.calls().any(constrains))
@@ -338,16 +341,13 @@ fn descends(app: &App, class: &ClassId, ancestor: &ClassId) -> bool {
     true
 }
 
-/// Whether the subclass, one between it and the model or one under it answers `name` with a method of its own, or a module's:
-/// Rails' `dependent:` does not ask it, and the model's would.
+/// Whether the subclass, one between it and the model or one under it answers `name` with a method of its own: Rails'
+/// `dependent:` does not ask it, and the model's would. Any module of the app with one counts, however it is mixed in.
 fn answered_apart(app: &App, class: &ClassId, name: &Symbol) -> bool {
     let writer = format!("{name}=");
-    let defines = |lc: &crate::dialect::LibraryClass| {
-        lc.methods.iter().any(|m| m.receiver == crate::dialect::MethodReceiver::Instance && (m.name == *name || m.name.as_str() == writer))
-    };
-    let leaf = |id: &ClassId| id.0.as_str().rsplit("::").next().unwrap_or("").to_string();
-    app.library_classes.iter().filter(|lc| lc.name == *class || descends(app, class, &lc.name) || descends(app, &lc.name, class)).any(|lc| {
-        defines(lc) || lc.includes.iter().any(|module| app.library_classes.iter().any(|m| m.is_module && leaf(&m.name) == leaf(module) && defines(m)))
+    app.library_classes.iter().any(|lc| {
+        (lc.is_module || lc.name == *class || descends(app, class, &lc.name) || descends(app, &lc.name, class))
+            && lc.methods.iter().any(|m| m.receiver == crate::dialect::MethodReceiver::Instance && (m.name == *name || m.name.as_str() == writer))
     })
 }
 

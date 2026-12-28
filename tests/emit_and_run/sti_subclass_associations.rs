@@ -75,9 +75,12 @@ fn an_association_that_is_not_read_whole_is_reported() {
         ("another model_name", "  def self.model_name = Item.model_name\n  has_many :photos, dependent: :destroy\n"),
         ("a reader of its own", "  has_many :photos, dependent: :destroy\n  def photos = Photo.all\n"),
         ("a reader from a module", "  include Showing\n  has_many :photos, dependent: :destroy\n"),
+        ("a reader from a module's module", "  include Shown\n  has_many :photos, dependent: :destroy\n"),
+        ("a has_many of its own", "  def self.has_many(name, **options) = nil\n  has_many :photos, dependent: :destroy\n"),
         ("a scope from elsewhere", "  has_many :photos, SCOPE, dependent: :destroy\n"),
     ] {
         let app = app().write("app/models/item_run.rb", "class ItemRun\nend\n").write("app/models/concerns/showing.rb", "module Showing\n  def photos = Photo.all\nend\n");
+        let app = app.write("app/models/concerns/shown.rb", "module Shown\n  include Showing\nend\n");
         if !app.write("app/models/ticket_item.rb", &class(body)).emit(roundhouse::project::BuildTarget::Ruby).1.join("\n").contains("has_many") {
             silent.push(what);
         }
@@ -92,6 +95,12 @@ fn an_association_that_is_not_read_whole_is_reported() {
         if !app.write(path, text).emit(roundhouse::project::BuildTarget::Ruby).1.join("\n").contains("has_many") {
             silent.push(what);
         }
+    }
+    // `McDonaldItem` is `mcdonald_item` once the app says so.
+    let app = app().write("app/models/item_run.rb", "class ItemRun\nend\n").write("config/initializers/inflections.rb", "ActiveSupport::Inflector.inflections(:en) do |inflect|\n  inflect.acronym \"McDonald\"\nend\n");
+    let own = "class McDonaldItem < Item\n  has_many :photos, foreign_key: :item_id, dependent: :delete_all\nend\n";
+    if !app.write("app/models/mcdonald_item.rb", own).emit(roundhouse::project::BuildTarget::Ruby).1.join("\n").contains("has_many") {
+        silent.push("the app's acronym");
     }
     assert!(silent.is_empty(), "{silent:?}");
 }
