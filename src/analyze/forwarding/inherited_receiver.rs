@@ -10,7 +10,7 @@ use crate::expr::{Expr, ExprNode, SINGLETON_BODY};
 use crate::ident::{ClassId, Symbol};
 
 use super::SourceContractIndex;
-use super::constructor::{ConstructorMutationContext, changes_lookup, leaves_constructors, literal_method_name};
+use super::constructor::{ConstructorMutationContext, changes_lookup, leaves_constructors, literal_method_name, local_writes};
 
 /// What every class answers with `Module`'s own method, which reads.
 const CLASS_READS: &[&str] = &["name", "to_s", "superclass", "ancestors", "instance_methods"];
@@ -29,6 +29,11 @@ pub(super) fn harmless_methods(
 ) -> HashSet<Symbol> {
     let (mut called, mut given_code) = (HashSet::default(), HashSet::default());
     if let Some(receiver) = hook.params.first().map(|param| &param.name) {
+        // `child = Other`: what it is called on is no longer the new class.
+        let (written, bound) = local_writes(hook, receiver);
+        if !written.is_empty() || bound {
+            return called;
+        }
         for expr in hook.params.iter().filter_map(|param| param.default.as_ref()).chain([&hook.body]) {
             called_on(expr, receiver, &mut called, &mut given_code);
         }
@@ -65,7 +70,10 @@ fn core_answers(app: &App, index: &SourceContractIndex<'_>, context: &Constructo
         method.name == *name
             && method.receiver == MethodReceiver::Instance
             && (core(class) || index.modules.contains(class))
-            && (hands_over_self(&method.body) || changes_lookup(method, context))
+            // A private one is not what `child.name` runs: `method_missing` is.
+            && (method.visibility != MethodVisibility::Public
+                || method.params.iter().filter_map(|param| param.default.as_ref()).chain([&method.body]).any(hands_over_self)
+                || changes_lookup(method, context))
     })
 }
 

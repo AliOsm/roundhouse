@@ -716,4 +716,9 @@ fn an_inherited_hook_that_reads_the_class_s_name_leaves_its_constructor_known() 
         let own = format!("{reopened}  def self.name = \"Part\"\n");
         assert!(!refused(named, &own, "name"), "the family's own stands before {core}'s");
     }
+    let hidden = "class Class\n  private\n\n  def name = \"core\"\nend\n\n---\n";
+    assert!(refused(named, hidden, "name"), "a private one, which method_missing answers for");
+    let defaulted = "class Class\n  def name(seen = CALLBACK.call(self)) = \"core\"\nend\n\n---\n";
+    assert!(refused(named, defaulted, "name"), "one that hands the class over in a default");
+    assert!(refused("child = Page\n    child.label = child.name", "", "name"), "a parameter that now holds another class");
 }
