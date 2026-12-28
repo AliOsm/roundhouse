@@ -52,4 +52,11 @@ module ActiveRecord
       list.map { |name| name.to_s.to_sym }
     end
   end
+
+  class Relation
+    def as_json(options = nil)
+      records = to_a
+      options.nil? ? records.map { |record| record.as_json } : records.map { |record| record.as_json(options) }
+    end
+  end
 end
