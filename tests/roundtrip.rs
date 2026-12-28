@@ -324,6 +324,7 @@ fn tiny_blog_round_trips() {
         graphql_types: Vec::new(),
         graphql_signatures: Vec::new(),
         concern_spliced_actions: roundhouse::det::HashMap::default(),
+        named_constants: Default::default(),
         concern_spliced_class_methods: roundhouse::det::HashMap::default(),
         concern_class_side_spans: roundhouse::det::HashSet::default(),
         concern_model_items: roundhouse::det::HashMap::default(),

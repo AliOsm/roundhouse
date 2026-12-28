@@ -937,6 +937,10 @@ pub struct App {
     /// every construction site including a dozen in tests.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub concern_spliced_actions: HashMap<ClassId, HashMap<Symbol, ClassId>>,
+    /// The class each name a controller builds from its path and action finds (`analyze::action_names`): the closed
+    /// lookup of a target with no `const_get` by name has to answer them, an inherited constant's included.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub named_constants: std::collections::BTreeMap<String, ClassId>,
     /// Templates no action, route or render reaches
     /// (`ingest::unreachable_views`): kept and emitted, but their errors
     /// are reported as warnings, since Rails never runs them.
@@ -1929,6 +1933,7 @@ impl App {
             class_method_factory_fallbacks: Vec::new(),
             class_method_factory_aot_attrs: Vec::new(),
             concern_spliced_actions: HashMap::default(),
+            named_constants: Default::default(),
             unreachable_views: BTreeSet::new(),
             pagy: PagyConfig::default(),
             yield_specialized: Vec::new(),

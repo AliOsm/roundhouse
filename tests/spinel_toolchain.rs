@@ -591,6 +591,10 @@ mod interpolated_constantize;
 mod controller_reader_overrides_app;
 #[path = "spinel_toolchain/controller_reader_overrides.rs"]
 mod controller_reader_overrides;
+#[path = "support/names_by_action_app.rs"]
+mod names_by_action_app;
+#[path = "spinel_toolchain/names_by_action.rs"]
+mod names_by_action;
 #[path = "support/built_predicate_send_app.rs"]
 mod built_predicate_send_app;
 #[path = "spinel_toolchain/built_predicate_send.rs"]
