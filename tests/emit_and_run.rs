@@ -992,6 +992,10 @@ mod action_mailer_smtp_app;
 mod mail_hooks;
 #[path = "support/mail_hooks_app.rs"]
 mod mail_hooks_app;
+#[path = "emit_and_run/cache_store_name.rs"]
+mod cache_store_name;
+#[path = "support/cache_store_name_app.rs"]
+mod cache_store_name_app;
 #[path = "emit_and_run/after_commit_on_list.rs"]
 mod after_commit_on_list;
 #[path = "support/after_commit_on_list_app.rs"]

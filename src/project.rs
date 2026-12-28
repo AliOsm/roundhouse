@@ -7428,6 +7428,7 @@ fn ruby_family_runtime_files(
     // the ruby family is the one that can run the lines.
     apply_module_mixins(&mut files, app, MixinForm::ExplicitReceiver);
     apply_boot_program(&mut files, app, RequireTarget::RubyFamily);
+    apply_cache_store_name(&mut files, true)?;
     // Overlay boot replaced the spinel boot, so the flags written into
     // that file in `spinel_files` are gone. Write them again here.
     apply_environment_flags(&mut files, app);
@@ -12368,7 +12369,7 @@ fn unavailable_class_module_construct(name: &str, target: &str) -> Option<&'stat
         | "FileUtils" | "ActiveRecord::ConnectionAdapters::SQLite3Adapter"
         // runtime/spinel/active_support_cache.rb.
         | "ActiveSupport::Cache" | "ActiveSupport::Cache::MemoryStore"
-        | "ActiveSupport::Cache::NullStore"
+        | "ActiveSupport::Cache::NullStore" | "ActiveSupport::Cache::Store"
         // rqrcode_core's / spinel-rqrcode's.
         | "RQRCodeCore::QRCodeRunTimeError" | "RQRCodeCore::QRCodeArgumentError"
         | "GC" | "OpenSSL::HMAC" | "CSV::MalformedCSVError"
@@ -15159,6 +15160,9 @@ fn spinel_files(app: &App, fixture: &Path, param_binds: bool, cruby: bool) -> Re
     apply_job_instances(app, &mut files);
     apply_app_initializers(&mut files, app, RequireTarget::Spinel)?;
     apply_mail_hooks(&mut files, app)?;
+    if !cruby {
+        apply_cache_store_name(&mut files, false)?;
+    }
     // Not the sending deliveries for an app with no mailer of its own: it sends nothing, and net/smtp and openssl
     // would cost its build about 44% more analysis (real-blog).
     if !cruby {
@@ -15172,6 +15176,30 @@ fn spinel_files(app: &App, fixture: &Path, param_binds: bool, cruby: bool) -> Re
         }
     }
     Ok((files, test_stems))
+}
+
+/// `ActiveSupport::Cache::Store`, the parent Rails' stores share, for an app that names it. Every store of the Spinel
+/// tree is a `Rails::Cache`, so there it is that class by another name. The Ruby family's `Rails.cache` is a class of its
+/// own (`runtime/rails_cache.rb`), so there it is a module both include.
+fn apply_cache_store_name(files: &mut Vec<(String, String)>, cruby: bool) -> Result<(), String> {
+    const NAME: &str = "ActiveSupport::Cache::Store";
+    if !files.iter().any(|(p, c)| p.ends_with(".rb") && !p.starts_with("runtime/") && c.contains(NAME)) {
+        return Ok(());
+    }
+    let (path, text) = if cruby {
+        ("runtime/rails_cache.rb", "\nmodule ActiveSupport\n  module Cache\n    module Store\n    end\n  end\nend\nRails::Cache.include(ActiveSupport::Cache::Store)\nRails::MemoryStore.include(ActiveSupport::Cache::Store)\n")
+    } else {
+        ("runtime/active_support_cache.rb", "\nmodule ActiveSupport\n  module Cache\n    Store = Rails::Cache\n  end\nend\n")
+    };
+    let file = files.iter_mut().find(|(p, _)| p == path).ok_or_else(|| format!("the tree has no {path}"))?;
+    file.1.push_str(text);
+    if !cruby {
+        // Not the alias: Spinel reads a signature's type by the class's own name.
+        for (_, sig) in files.iter_mut().filter(|(p, _)| p.ends_with(".rbs") && !p.starts_with("sig/runtime/")) {
+            *sig = sig.replace(NAME, "Rails::Cache");
+        }
+    }
+    Ok(())
 }
 
 /// `runtime/ruby/action_mailer_hooks.rb` rides the tree only for an app that registers a mail interceptor or observer
