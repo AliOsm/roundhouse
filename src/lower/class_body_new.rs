@@ -141,10 +141,9 @@ pub fn apply_class_body_new_lowering(app: &mut App) -> Vec<Diagnostic> {
                 rewrite(value, &owner);
             }
         }
-        let is_module = lc.is_module;
         for m in lc.methods_mut() {
             if matches!(m.receiver, MethodReceiver::Class) {
-                rewrite_method(&mut m.body, &owner, is_module);
+                rewrite(&mut m.body, &owner);
             }
         }
     }
@@ -229,7 +228,7 @@ fn monomorphize_subclassed(
 
     for (idx, mut method) in planned {
         let dest = app.library_classes[idx].name.0.as_str().to_string();
-        rewrite_method(&mut method.body, &dest, false);
+        rewrite(&mut method.body, &dest);
         app.library_classes[idx].add_method(method);
     }
 
@@ -308,22 +307,9 @@ fn subclassed_names(app: &App) -> crate::det::HashSet<String> {
 }
 
 fn rewrite(expr: &mut Expr, owner: &str) {
-    bind(expr, owner, false);
-}
-
-/// `rewrite` for a class-side method, whose `new(...)` stays bare in a class.
-fn rewrite_method(expr: &mut Expr, owner: &str, is_module: bool) {
-    bind(expr, owner, !is_module);
-}
-
-fn bind(expr: &mut Expr, owner: &str, keep_packets: bool) {
-    expr.node.for_each_child_mut(&mut |c| bind(c, owner, keep_packets));
-    let ExprNode::Send { recv: recv @ None, method, args, .. } = &mut *expr.node else { return };
+    expr.node.for_each_child_mut(&mut |c| rewrite(c, owner));
+    let ExprNode::Send { recv: recv @ None, method, .. } = &mut *expr.node else { return };
     if method.as_str() != "new" {
-        return;
-    }
-    // Not `Owner.new(...)`: Spinel refuses it for a class with no initialize (matz/spinel#20118). Drop this once the pin has the fix.
-    if keep_packets && args.iter().any(|a| matches!(&*a.node, ExprNode::ForwardArgs)) {
         return;
     }
     let span = expr.span;
