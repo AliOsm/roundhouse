@@ -31,10 +31,26 @@ fn a_time_read_by_name_is_what_its_reader_answers() {
     assert!(run.stdout.contains(&"2020-01-02 03:04:05\n".repeat(7)), "{}", run.stdout);
 }
 
+// Not `a[key]` with a String: `Author#[]` is declared for a Symbol, and the binary answers nil for another.
+const ZONED: &str = r##"class Probe
+  def self.run
+    Time.use_zone("Asia/Tokyo") { zoned }
+  end
+
+  def self.zoned
+    a = Author.create!(name: "ann", born_at: Time.utc(2020, 1, 2, 20, 4, 5))
+    a = Author.find(a.id)
+    puts a.born_at.strftime("%F %T %z")
+    puts a[:born_at].strftime("%F %T %z")
+    puts a.read_attribute(:born_at).strftime("%F %T %z")
+  end
+end
+"##;
+
 #[test]
 #[ignore = "requires the Spinel toolchain, run in its CI lane"]
-fn it_is_in_the_zone_of_the_app() {
-    let run = temporal_attribute_values_app::app().run_spinel_with_db(temporal_attribute_values_app::ZONE_SCRIPT);
+fn a_time_read_by_name_is_in_the_zone_of_the_app() {
+    let run = temporal_attribute_values_app::app().write("app/models/probe.rb", ZONED).run_spinel_with_db(temporal_attribute_values_app::SCRIPT);
     run.assert_passes();
-    assert!(run.stdout.contains(temporal_attribute_values_app::ZONE_EXPECTED), "{}", run.stdout);
+    assert!(run.stdout.contains(&"2020-01-03 05:04:05 +0900\n".repeat(3)), "{}", run.stdout);
 }
