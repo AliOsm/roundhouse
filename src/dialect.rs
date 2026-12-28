@@ -1699,8 +1699,8 @@ impl LibraryClass {
         std::iter::once(self.parent_span)
             .chain(self.include_spans().copied())
             .chain(self.constants().map(|(_, v)| v.span))
-            .chain(self.methods.iter().map(|m| m.name_span))
-            .chain(self.methods.iter().map(|m| m.body.span))
+            .chain(self.methods().map(|m| m.name_span))
+            .chain(self.methods().map(|m| m.body.span))
             .chain(self.ran.variables().map(|e| e.span))
             .chain(self.ran.calls().map(|c| c.span))
             .find(|s| !s.is_synthetic())
@@ -3090,7 +3090,7 @@ impl TestModule {
         self.inner_classes
             .iter()
             .filter(|lc| lc.is_module && self.includes.contains(&lc.name))
-            .flat_map(|lc| lc.methods.iter())
+            .flat_map(|lc| lc.methods())
             .filter(|m| m.receiver == MethodReceiver::Instance)
             .map(|m| &m.name)
     }

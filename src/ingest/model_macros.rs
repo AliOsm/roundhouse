@@ -78,7 +78,7 @@ pub(crate) fn expand_model_macros(
             }
             continue;
         };
-        for m in class.methods.iter().filter(|m| m.receiver == receiver) {
+        for m in class.methods().filter(|m| m.receiver == receiver) {
             *hook_providers.entry(m.name.clone()).or_default() += 1;
             if has_definition(&m.body) {
                 hook_macros.entry(m.name.clone()).or_insert_with(|| (id.clone(), m.clone()));
@@ -186,7 +186,7 @@ pub(crate) fn expand_model_macros(
                 .library_classes
                 .iter()
                 .filter(|c| included.contains(&c.name) && !hook_origins.contains(&c.name))
-                .flat_map(|c| &c.methods)
+                .flat_map(|c| c.methods())
                 .filter(|m| m.receiver == MethodReceiver::Class && &m.name == method)
                 .count()
                 + hook_providers.get(method).copied().unwrap_or(0);

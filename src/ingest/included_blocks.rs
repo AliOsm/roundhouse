@@ -464,7 +464,7 @@ fn attribute_methods(call: &Expr) -> impl Iterator<Item = Symbol> {
 }
 
 fn class_methods(lc: &LibraryClass) -> impl Iterator<Item = Symbol> {
-    lc.methods.iter().filter(|m| m.receiver == MethodReceiver::Class).map(|m| m.name.clone())
+    lc.methods().filter(|m| m.receiver == MethodReceiver::Class).map(|m| m.name.clone())
 }
 
 /// The modules `lc` includes, and theirs, nearest first.
@@ -501,7 +501,7 @@ fn extended_methods(app: &App, call: &Expr) -> Option<Vec<Symbol>> {
         app.library_classes
             .iter()
             .filter(|c| modules.contains(&c.name))
-            .flat_map(|c| c.methods.iter().filter(|m| m.receiver == MethodReceiver::Instance).map(|m| m.name.clone()))
+            .flat_map(|c| c.methods().filter(|m| m.receiver == MethodReceiver::Instance).map(|m| m.name.clone()))
             .collect(),
     )
 }
@@ -622,27 +622,27 @@ impl<'a> Merge<'a> {
     /// Adds `m`, or replaces the class's method of the name when Ruby would.
     fn give(&mut self, mut m: MethodDef) {
         m.enclosing_class = self.class().name.0.as_str().rsplit("::").next().map(Symbol::from);
-        let Some(k) = self.class().methods.iter().position(|o| o.name == m.name && o.receiver == m.receiver) else {
-            self.class_mut().methods.push(m);
+        let Some(k) = self.class().methods().position(|o| o.name == m.name && o.receiver == m.receiver) else {
+            self.class_mut().add_method(m);
             return;
         };
-        let own = self.class().methods[k].name_span;
+        let own = self.class().method_at(k).name_span;
         let at = self.block.at;
         // The class's own, written below the `include` or where the order isn't read. One a block gave ran before this.
         let stands = (own.is_synthetic() || own.file != at.file || own.start >= at.start) && !self.from_a_block(own);
         if !stands {
             let (name, receiver) = (m.name.clone(), m.receiver);
-            self.class_mut().methods[k] = m;
+            *self.class_mut().method_at_mut(k) = m;
             // An accessor over that definition, whose place its span doesn't say, goes with it unless it is below.
             let again = |(j, o): (usize, &MethodDef)| j > k && o.name == name && o.receiver == receiver;
             if receiver == MethodReceiver::Instance
-                && self.class().methods.iter().enumerate().any(again)
+                && self.class().methods().enumerate().any(again)
                 && !super::hook_redefinition::OwnBody::around(at).defines(&name).1
             {
                 // Not one written below: a `define_method` loop there names it only as it runs.
-                let below: Vec<Span> = self.class().methods.iter().map(|o| o.name_span).filter(|span| self.written_below(*span)).collect();
+                let below: Vec<Span> = self.class().methods().map(|o| o.name_span).filter(|span| self.written_below(*span)).collect();
                 let mut j = 0;
-                self.class_mut().methods.retain(|o| {
+                self.class_mut().retain_methods(|o| {
                     j += 1;
                     !again((j - 1, o)) || below.contains(&o.name_span)
                 });
@@ -654,7 +654,7 @@ impl<'a> Merge<'a> {
     /// off it: each is there only from its own step on.
     fn copied_defs(&mut self) -> Vec<MethodDef> {
         let (part, defs) = (self.block.part, self.block.defs);
-        self.class_mut().methods.extract_if(.., |m| part.contains(m.name_span) && defs.iter().any(|d| d.contains(m.name_span))).collect()
+        self.class_mut().extract_methods(|m| part.contains(m.name_span) && defs.iter().any(|d| d.contains(m.name_span)))
     }
 
     /// The methods the block's `attr_*`, `cattr_*` and `class << self` make.
@@ -740,11 +740,11 @@ impl<'a> Merge<'a> {
             self.taken.push(call.span);
             self.ran.push(BodyItem::Listed { span: call.span, step: None });
             let mut hooked = copy.clone();
-            let redefined = self.class().methods.iter().any(|m| m.name == to && m.receiver == MethodReceiver::Instance);
+            let redefined = self.class().methods().any(|m| m.name == to && m.receiver == MethodReceiver::Instance);
             self.give(copy);
             if redefined {
                 for (span, copy) in super::hook_redefinition::OwnBody::around(self.block.at).copies_below(&mut hooked) {
-                    if let Some(stale) = self.class_mut().methods.iter_mut().find(|m| m.name == copy.name && m.name_span == span) {
+                    if let Some(stale) = self.class_mut().methods_mut().find(|m| m.name == copy.name && m.name_span == span) {
                         *stale = copy;
                     }
                 }
@@ -793,8 +793,7 @@ impl<'a> Merge<'a> {
                                 carried_args.iter().any(|c| *c == arg)
                                     || symbol(arg).is_some_and(|s| {
                                         self.class()
-                                            .methods
-                                            .iter()
+                                            .methods()
                                             .any(|m| m.receiver == side && m.name == *s)
                                     })
                             })
@@ -845,7 +844,7 @@ impl Callable {
         answered.extend(merge.line.inherited.iter().cloned());
         answered.extend(module_methods(merge.block.module));
         // One the class writes below the `include` isn't there yet, where a Concern's of the name is.
-        let below = lc.methods.iter().filter(|m| m.receiver == MethodReceiver::Class && merge.written_below(m.name_span)).map(|m| m.name.clone());
+        let below = lc.methods().filter(|m| m.receiver == MethodReceiver::Class && merge.written_below(m.name_span)).map(|m| m.name.clone());
         let below = below.chain(lc.calls().filter(|c| merge.written_below(c.span)).flat_map(attribute_methods));
         for name in below {
             answered.remove(&name);
@@ -910,7 +909,7 @@ fn aliased(app: &App, i: usize, line: &Line, at: Span, from: &Symbol, constants:
     let there = |m: &&MethodDef| {
         m.name_span.file != at.file || m.name_span.start < at.start || app.in_included_block(&lc.name, m.name_span)
     };
-    let own = lc.methods.iter().rev().find(|m| named(m) && there(m)).map(|m| (&lc.name, m));
+    let own = lc.methods().rev().find(|m| named(m) && there(m)).map(|m| (&lc.name, m));
     let found = own.or_else(|| {
         let mut owners = included_modules(app, lc);
         for ancestor in &line.ancestors {
@@ -920,7 +919,7 @@ fn aliased(app: &App, i: usize, line: &Line, at: Span, from: &Symbol, constants:
             }
         }
         owners.into_iter().find_map(|owner| {
-            let opening = app.library_classes.iter().rev().filter(|c| c.name == owner).find_map(|c| c.methods.iter().rev().find(named).map(|m| (&c.name, m)));
+            let opening = app.library_classes.iter().rev().filter(|c| c.name == owner).find_map(|c| c.methods().rev().find(named).map(|m| (&c.name, m)));
             opening
         })
     });

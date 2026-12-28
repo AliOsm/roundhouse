@@ -51,7 +51,7 @@ pub fn lower_for_target(app: &App, target: BuildTarget) -> Option<App> {
         view.body = rewrite_outside(&view.body);
     }
     let helpers = lowered.helper_modules.clone();
-    for method in lowered.library_classes.iter_mut().filter(|lc| helpers.contains(&lc.name)).flat_map(|lc| &mut lc.methods) {
+    for method in lowered.library_classes.iter_mut().filter(|lc| helpers.contains(&lc.name)).flat_map(|lc| lc.methods_mut()) {
         if method.name.as_str() != URL_FOR {
             method.body = rewrite_outside(&method.body);
         }
@@ -61,7 +61,7 @@ pub fn lower_for_target(app: &App, target: BuildTarget) -> Option<App> {
 
 /// The views' bodies and the helpers', where `url_for` answers a path.
 fn outside_controllers(app: &App) -> impl Iterator<Item = &Expr> {
-    let helpers = app.library_classes.iter().filter(|lc| app.helper_modules.contains(&lc.name)).flat_map(|lc| &lc.methods);
+    let helpers = app.library_classes.iter().filter(|lc| app.helper_modules.contains(&lc.name)).flat_map(|lc| lc.methods());
     app.views.iter().map(|v| &v.body).chain(helpers.map(|m| &m.body))
 }
 

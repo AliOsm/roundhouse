@@ -163,7 +163,7 @@ pub(super) fn collect(
             owner.0.as_str(),
             constant_id_str(&name)
         )));
-        visibility::validate_data(block.body(), file, &[], &id)?;
+        visibility::validate_data(block.body(), file, std::iter::empty(), &id)?;
         let visibility = Visibility::resolve(Some(&body), file, None)?;
         let mut methods = Vec::new();
         let mut factory_constants = Vec::new();
@@ -250,7 +250,7 @@ pub(super) fn collect(
                     id = id.0.as_str(),
                 );
                 let classes = super::library_class::ingest_library_classes(source.as_bytes(), file)?;
-                methods.extend(classes.into_iter().flat_map(|c| c.methods).map(|mut method| {
+                methods.extend(classes.into_iter().flat_map(|c| c.into_methods()).map(|mut method| {
                     method.name_span = crate::span::Span {
                         file: decl_span.file,
                         start: decl_span.start,
@@ -295,7 +295,7 @@ pub(super) fn collect(
                         id = id.0.as_str(),
                     );
                     let classes = super::library_class::ingest_library_classes(source.as_bytes(), file)?;
-                    methods.extend(classes.into_iter().flat_map(|c| c.methods).map(|mut method| {
+                    methods.extend(classes.into_iter().flat_map(|c| c.into_methods()).map(|mut method| {
                         method.name_span = decl_span;
                         visibility.apply(statement, &mut method);
                         method
@@ -342,7 +342,6 @@ pub(super) fn collect(
         let factory = LibraryClass {
             parent: Some(ClassId(Symbol::from("Data"))),
             parent_span: node_span(&call.receiver().unwrap(), file),
-            methods,
             origin: Some(LibraryClassOrigin::DataFactory {
                 declaration_span: node_span(&call.as_node(), file),
             }),
@@ -352,7 +351,7 @@ pub(super) fn collect(
                 ran
             },
             ..LibraryClass::new(id)
-        };
+        }.with_methods(methods);
         factories.push(factory);
     }
     Ok((factories, constants))

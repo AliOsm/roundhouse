@@ -358,7 +358,7 @@ impl UserMethodReturns {
 
     pub fn with_non_ar_classes(mut self, classes: &[crate::dialect::LibraryClass]) -> Self {
         for lc in classes {
-            for m in &lc.methods {
+            for m in lc.methods() {
                 if m.receiver == crate::dialect::MethodReceiver::Instance {
                     self.non_ar_instance_methods.insert(m.name.clone());
                 }
@@ -2319,7 +2319,7 @@ impl AssocRegistry {
             _ => None,
         }));
         let in_tests = app.test_modules.iter().flat_map(|t| &t.inner_classes);
-        names.extend(app.library_classes.iter().chain(in_tests).flat_map(|c| &c.methods).map(|m| m.name.clone()));
+        names.extend(app.library_classes.iter().chain(in_tests).flat_map(|c| c.methods()).map(|m| m.name.clone()));
         let again = |(model, name): &&(ClassId, Symbol)| {
             self.model_parents.get(model).is_some_and(|parent| self.declaring_class(parent, name).is_some())
         };
@@ -2700,7 +2700,7 @@ pub(crate) fn build_assoc_registry_for_app(app: &crate::App) -> AssocRegistry {
                     .collect::<Vec<_>>();
                 // An included module's method stands between the subclass and its parent too.
                 let included = lc.includes().filter_map(|m| app.library_classes.iter().find(|c| c.is_module && &c.name == m));
-                let overrides = std::iter::once(lc).chain(included).flat_map(|c| c.methods.iter()).any(|m| {
+                let overrides = std::iter::once(lc).chain(included).flat_map(|c| c.methods()).any(|m| {
                     matches!(m.receiver, crate::dialect::MethodReceiver::Instance)
                         && lineage_assocs.iter().any(|a| m.name.as_str() == a || m.name.as_str().strip_suffix('=') == Some(a.as_str()))
                 });
@@ -2890,7 +2890,7 @@ impl AssocRegistry {
                     None => lc.name.0.as_str().ends_with("Helper"),
                 };
             if is_helper
-                || lc.methods.iter().any(|m| m.name.as_str() == "ams_serializable_hash")
+                || lc.methods().any(|m| m.name.as_str() == "ams_serializable_hash")
                 || matches!(
                     lc.origin.as_ref(),
                     Some(
@@ -2907,7 +2907,7 @@ impl AssocRegistry {
             if from_non_model_class {
                 self.non_model_classes.insert(lc.name.clone());
             }
-            for m in &lc.methods {
+            for m in lc.methods() {
                 if m.receiver == crate::dialect::MethodReceiver::Instance && !m.name_span.is_synthetic() {
                     mark(&m.name, from_non_model_class);
                 }
@@ -3698,8 +3698,7 @@ pub(crate) fn app_method(
         }
         for class in app.library_classes.iter().filter(|c| &c.name == id) {
             if class
-                .methods
-                .iter()
+                .methods()
                 .any(|m| m.name == *name && m.receiver == side)
             {
                 return true;
@@ -8820,8 +8819,8 @@ fn rewrite_relation_taking_body(
 /// other assignment to the ivar, or two different reads, and it is left
 /// out. Compared by emitted text, so an inlined `before_action` (one
 /// source, copied into each action) agrees with itself.
-pub fn class_ivar_assoc_bindings(
-    methods: &[crate::dialect::MethodDef],
+pub fn class_ivar_assoc_bindings<'a>(
+    methods: impl Iterator<Item = &'a crate::dialect::MethodDef>,
     assocs: &AssocRegistry,
 ) -> Vec<(Symbol, Expr)> {
     fn collect(e: &Expr, assocs: &AssocRegistry, out: &mut Vec<(Symbol, Option<Expr>)>) {

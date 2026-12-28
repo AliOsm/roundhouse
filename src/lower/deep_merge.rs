@@ -139,7 +139,7 @@ fn used_answers(app: &App) -> HashSet<usize> {
         model.methods().for_each(|m| method(&m.name, &m.body));
     }
     for class in app.library_classes.iter().chain(&app.rails_application) {
-        class.methods.iter().for_each(|m| method(&m.name, &m.body));
+        class.methods().for_each(|m| method(&m.name, &m.body));
     }
     for item in app.controllers.iter().flat_map(|c| &c.body) {
         match item {

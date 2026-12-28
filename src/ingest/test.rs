@@ -390,8 +390,7 @@ fn ingest_test_class(
                 .chain(class.ran.variables().map(|v| ("a class instance variable".to_string(), v)))
                 .chain(
                     class
-                        .methods
-                        .iter()
+                        .methods()
                         .filter(|m| m.receiver == MethodReceiver::Class && ["prepended", "included", "extended"].contains(&m.name.as_str()))
                         .map(|m| (format!("`self.{}`", m.name.as_str()), &m.body)),
                 );
@@ -411,7 +410,7 @@ fn ingest_test_class(
         for class in &mut inner_classes {
             class.includes_mut().for_each(rename_include);
             if !is_hoisted_module(class, &hoisted_modules, &hooks) {
-                for method in &mut class.methods {
+                for method in class.methods_mut() {
                     rewrite_const_reads(&mut method.body, &owner, &|leaf, _| renamed(leaf));
                 }
                 continue;
@@ -423,7 +422,7 @@ fn ingest_test_class(
             let in_module = |leaf: &str, through_class: bool| {
                 if !through_class && own.iter().any(|c| c == leaf) { None } else { qualified(leaf) }
             };
-            for method in &mut class.methods {
+            for method in class.methods_mut() {
                 rewrite_const_reads(&mut method.body, &owner, &in_module);
             }
             for (_, value) in class.constants_mut() {
@@ -641,9 +640,8 @@ fn test_body_prepend(stmt: &Node<'_>, file: &str, acc: &mut ClassBody, name: &Cl
     };
     let lc = LibraryClass {
         is_module: true,
-        methods: vec![hook],
         ..LibraryClass::new(module.clone())
-    };
+    }.with_methods(vec![hook]);
     acc.inner_classes.push(lc);
     acc.prepends.push((model, module, span));
     Ok(Some(true))
@@ -1441,7 +1439,7 @@ fn class_body_statement(
         }
         let hoisted = unique_module_name(hoisted_module_name(name, &lc.name.0), &acc.inner_classes);
         acc.hoisted_modules.push((lc.name.0.clone(), hoisted.clone()));
-        for method in &mut lc.methods {
+        for method in lc.methods_mut() {
             method.enclosing_class = Some(hoisted.0.clone());
         }
         lc.name = hoisted;
@@ -2547,8 +2545,7 @@ end
 
     fn paths_in(tm: &TestModule, class: &str) -> Vec<String> {
         let lc = tm.inner_classes.iter().find(|c| c.name.0.as_str() == class).expect(class);
-        lc.methods
-            .iter()
+        lc.methods()
             .map(|m| &m.body)
             .chain(lc.constants().map(|(_, v)| v))
             .flat_map(const_paths)
@@ -2618,7 +2615,7 @@ end
         // `_1` goes in a local no name of the block already is.
         let src = in_class("  Bid.after_create { __record = \"t\"; _1.title = __record }");
         let tm = &ingest_test_files(src.as_bytes(), "hook_test.rb").expect("ingest")[0];
-        let body = format!("{:?}", tm.inner_classes.iter().find(|c| c.name.0.as_str() == "HookTestBidAfterCreate").unwrap().methods[0].body);
+        let body = format!("{:?}", tm.inner_classes.iter().find(|c| c.name.0.as_str() == "HookTestBidAfterCreate").unwrap().method_at(0).body);
         assert!(body.contains("\"__record_1\""), "{body}");
     }
 

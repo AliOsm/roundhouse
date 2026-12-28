@@ -41,7 +41,7 @@ impl InstanceCallParams {
     ) -> Self {
         let mut slots: HashMap<(String, Symbol), Vec<Slot>> = HashMap::default();
         for class in &app.library_classes {
-            for method in &class.methods {
+            for method in class.methods() {
                 if method.receiver != crate::dialect::MethodReceiver::Instance {
                     continue;
                 }
@@ -85,7 +85,7 @@ impl InstanceCallParams {
             let Some(class) = app.library_classes.iter().find(|c| c.name == module) else {
                 continue;
             };
-            for method in &class.methods {
+            for method in class.methods() {
                 if method.receiver != crate::dialect::MethodReceiver::Instance {
                     continue;
                 }
@@ -258,7 +258,7 @@ pub(super) fn lexical_refinement_calls(app: &App) -> HashSet<crate::span::Span> 
             for expr in class.ran.variables() {
                 collect_new_calls(expr, &refinements, &mut spans);
             }
-            for method in &class.methods {
+            for method in class.methods() {
                 collect_new_calls(&method.body, &refinements, &mut spans);
                 for default in method
                     .params

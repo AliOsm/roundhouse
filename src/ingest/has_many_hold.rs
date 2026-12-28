@@ -129,7 +129,7 @@ fn used_names(app: &App) -> BTreeSet<String> {
         controller.class_methods().for_each(|m| each(&m.body, &mut out));
     }
     for lc in &app.library_classes {
-        lc.methods.iter().for_each(|m| each(&m.body, &mut out));
+        lc.methods().for_each(|m| each(&m.body, &mut out));
     }
     for view in &app.views {
         each(&view.body, &mut out);
@@ -183,7 +183,7 @@ fn attribute_keys(app: &App) -> BTreeSet<String> {
         controller.class_methods().for_each(|m| walk(&m.body, None, &mut out));
     }
     for lc in &app.library_classes {
-        lc.methods.iter().for_each(|m| walk(&m.body, None, &mut out));
+        lc.methods().for_each(|m| walk(&m.body, None, &mut out));
     }
     for view in &app.views {
         walk(&view.body, None, &mut out);
@@ -295,7 +295,7 @@ fn called_names(app: &App, wanted: &str) -> BTreeSet<String> {
         controller.class_methods().for_each(|m| walk(&m.body, wanted, &mut out));
     }
     for lc in &app.library_classes {
-        lc.methods.iter().for_each(|m| walk(&m.body, wanted, &mut out));
+        lc.methods().for_each(|m| walk(&m.body, wanted, &mut out));
     }
     for view in &app.views {
         walk(&view.body, wanted, &mut out);

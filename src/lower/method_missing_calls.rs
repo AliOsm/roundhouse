@@ -49,7 +49,7 @@ pub fn apply_method_missing_calls(app: &mut App, registry: &HashMap<ClassId, cra
     let own_update: crate::det::HashSet<String> = app
         .library_classes
         .iter()
-        .filter(|c| c.methods.iter().any(|m| m.name.as_str() == "update" && m.receiver == crate::dialect::MethodReceiver::Instance))
+        .filter(|c| c.methods().any(|m| m.name.as_str() == "update" && m.receiver == crate::dialect::MethodReceiver::Instance))
         .map(|c| c.name.0.as_str().to_string())
         .collect();
     // Not a subclass's own `update`, which Ruby finds before the alias.
@@ -96,7 +96,7 @@ pub fn apply_method_missing_calls(app: &mut App, registry: &HashMap<ClassId, cra
         let own: HashMap<String, bool> = app
             .library_classes
             .iter()
-            .flat_map(|c| c.methods.iter().filter(|m| m.name == missing && m.receiver == crate::dialect::MethodReceiver::Instance).map(move |m| (c.name.0.as_str().to_string(), m.visibility == crate::dialect::MethodVisibility::Private)))
+            .flat_map(|c| c.methods().filter(|m| m.name == missing && m.receiver == crate::dialect::MethodReceiver::Instance).map(move |m| (c.name.0.as_str().to_string(), m.visibility == crate::dialect::MethodVisibility::Private)))
             .collect();
         parents
             .keys()
@@ -178,7 +178,7 @@ pub fn apply_method_missing_calls(app: &mut App, registry: &HashMap<ClassId, cra
             if !seen.insert(module.name.clone()) {
                 continue;
             }
-            out.extend(module.methods.iter().filter(|d| d.receiver == crate::dialect::MethodReceiver::Instance).map(|d| d.name.as_str().to_string()));
+            out.extend(module.methods().filter(|d| d.receiver == crate::dialect::MethodReceiver::Instance).map(|d| d.name.as_str().to_string()));
             pending.extend(module.includes().map(|i| (i.0.as_str().to_string(), module.name.0.as_str().to_string())));
         }
         out
@@ -186,8 +186,7 @@ pub fn apply_method_missing_calls(app: &mut App, registry: &HashMap<ClassId, cra
     let mut below: HashMap<String, crate::det::HashSet<String>> = HashMap::default();
     for lc in app.library_classes.iter().filter(|c| !c.is_module) {
         let names: Vec<String> = lc
-            .methods
-            .iter()
+            .methods()
             .filter(|m| m.receiver == crate::dialect::MethodReceiver::Instance)
             .map(|m| m.name.as_str().to_string())
             .chain(module_methods(lc))
@@ -232,7 +231,7 @@ pub fn apply_method_missing_calls(app: &mut App, registry: &HashMap<ClassId, cra
         let includers = if lc.is_module && answers_missing(&owner) { includers_of(&owner) } else { Vec::new() };
         let own_missing = answers_missing(&owner) && (!lc.is_module || !includers.is_empty());
         let subclasses_define = below.get(owner.0.as_str()).cloned().unwrap_or_default();
-        for m in lc.methods.iter_mut().filter(|m| m.receiver == crate::dialect::MethodReceiver::Instance) {
+        for m in lc.methods_mut().filter(|m| m.receiver == crate::dialect::MethodReceiver::Instance) {
             // Not inside `method_missing` itself, where an unanswered name is the one it was asked.
             if m.name == missing || m.name.as_str() == "respond_to_missing?" {
                 continue;

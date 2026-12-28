@@ -92,7 +92,7 @@ impl<'a> Index<'a> {
         let mut by_name: HashMap<Symbol, Vec<(String, bool)>> = HashMap::default();
         for lc in lcs {
             classes.entry(lc.name.0.as_str().to_string()).or_default().push(lc);
-            for m in &lc.methods {
+            for m in lc.methods() {
                 by_name
                     .entry(m.name.clone())
                     .or_default()
@@ -219,7 +219,7 @@ impl<'a> Index<'a> {
             .get(class)
             .into_iter()
             .flatten()
-            .flat_map(|lc| lc.methods.iter())
+            .flat_map(|lc| lc.methods())
             .filter(|m| &m.name == name && is_class_side(&m.receiver) == class_side)
             .collect()
     }
@@ -475,7 +475,7 @@ pub fn plan(lowered: &App, diags: &[Diagnostic], gaps: &[(String, String)]) -> R
     // state can hold.
     let mut summaries: HashMap<MethodKey, Summary> = HashMap::default();
     for lc in &lcs {
-        for m in &lc.methods {
+        for m in lc.methods() {
             let key = (lc.name.0.as_str().to_string(), m.name.clone(), is_class_side(&m.receiver));
             if !summaries.contains_key(&key) {
                 let s = summarize(&index, &facts, &key);
@@ -697,7 +697,7 @@ fn owns_source(lowered_by_name: &HashSet<String>, lc: &LibraryClass, m: &crate::
 fn method_ranges(controllers: &HashSet<String>, lcs: &[LibraryClass]) -> HashMap<MethodKey, BTreeMap<u32, (u32, u32)>> {
     let mut out = HashMap::default();
     for lc in lcs {
-        for m in lc.methods.iter().filter(|m| owns_source(controllers, lc, m)) {
+        for m in lc.methods().filter(|m| owns_source(controllers, lc, m)) {
             let mut ranges: BTreeMap<u32, (u32, u32)> = BTreeMap::new();
             visit(&m.body, &mut |e| {
                 let s = e.span;
@@ -722,7 +722,7 @@ fn method_ranges(controllers: &HashSet<String>, lcs: &[LibraryClass]) -> HashMap
 fn expression_owners(controllers: &HashSet<String>, lcs: &[LibraryClass]) -> HashMap<(u32, u32), Vec<MethodKey>> {
     let mut out: HashMap<(u32, u32), Vec<MethodKey>> = HashMap::default();
     for lc in lcs {
-        for m in lc.methods.iter().filter(|m| owns_source(controllers, lc, m)) {
+        for m in lc.methods().filter(|m| owns_source(controllers, lc, m)) {
             let key = (lc.name.0.as_str().to_string(), m.name.clone(), is_class_side(&m.receiver));
             visit(&m.body, &mut |e| {
                 if e.span.file.0 == 0 {
@@ -1063,7 +1063,7 @@ impl Facts {
         // an object a request put there.
         let mut changed: Vec<(String, String)> = Vec::new();
         for lc in lcs {
-            for e in lc.methods.iter().map(|m| &m.body).chain(load_time(lc)) {
+            for e in lc.methods().map(|m| &m.body).chain(load_time(lc)) {
                 visit(e, &mut |n| {
                     let (recv, how) = match &*n.node {
                         ExprNode::Send { recv: Some(r), method, .. } if is_mutator(method.as_str()) => {
@@ -1767,7 +1767,7 @@ fn enqueue_send(
             // which one is not recorded on the node, so every definer.
             for lc in index.classes.get(class).into_iter().flatten() {
                 if let Some(p) = &lc.parent {
-                    for m in &lc.methods {
+                    for m in lc.methods() {
                         if let Some(k) = index.lookup(p.0.as_str(), &m.name, is_class_side(&m.receiver)) {
                             push(k);
                         }

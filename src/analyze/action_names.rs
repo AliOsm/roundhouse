@@ -596,7 +596,7 @@ pub(crate) fn const_gets_as_constantize(app: &mut App, known: &HashMap<ClassId, 
     if settled.values().any(Option::is_some) {
         let modules: HashSet<ClassId> = app.concern_spliced_actions.values().flat_map(|m| m.values().cloned()).collect();
         app.controllers.iter_mut().flat_map(|c| c.actions_mut()).for_each(|a| rewrite(&mut a.body, &settled));
-        app.library_classes.iter_mut().filter(|lc| modules.contains(&lc.name)).flat_map(|lc| &mut lc.methods).for_each(|m| rewrite(&mut m.body, &settled));
+        app.library_classes.iter_mut().filter(|lc| modules.contains(&lc.name)).flat_map(|lc| lc.methods_mut()).for_each(|m| rewrite(&mut m.body, &settled));
     }
 }
 
