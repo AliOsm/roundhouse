@@ -517,6 +517,14 @@ mod dry_monads;
 mod bind_record_id_app;
 #[path = "spinel_toolchain/bind_record_id.rs"]
 mod bind_record_id;
+#[path = "support/polymorphic_condition_values_app.rs"]
+mod polymorphic_condition_values_app;
+#[path = "spinel_toolchain/polymorphic_condition_values.rs"]
+mod polymorphic_condition_values;
+#[path = "support/where_polymorphic_record_app.rs"]
+mod where_polymorphic_record_app;
+#[path = "spinel_toolchain/where_polymorphic_record.rs"]
+mod where_polymorphic_record;
 #[path = "support/rails_root_join.rs"]
 mod rails_root_join;
 #[path = "support/cable_allowed_origins.rs"]
