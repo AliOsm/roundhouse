@@ -17760,6 +17760,46 @@ pub(super) fn extract_module_mixins(source: &[u8], file: &str) -> Vec<crate::app
     let mut out = Vec::new();
     for stmt in initializer_statements(&program) {
         let Some(call) = stmt.as_call_node() else { continue };
+        // `ActiveSupport.on_load(:active_record_sqlite3adapter) { prepend M }`
+        // (or `include M`): a mixin onto the SQLite adapter, which the runtime
+        // models as `ActiveRecord::Connection`.
+        if super::util::constant_id_str(&call.name()) == "on_load"
+            && call
+                .receiver()
+                .and_then(|r| constant_text(&r, &src))
+                .as_deref()
+                == Some("ActiveSupport")
+            && let Some(args) = call.arguments()
+            && let [hook_arg] = args.arguments().iter().collect::<Vec<_>>().as_slice()
+            && super::util::symbol_value(hook_arg).as_deref() == Some("active_record_sqlite3adapter")
+            && let Some(body) = call
+                .block()
+                .and_then(|b| b.as_block_node())
+                .and_then(|b| b.body())
+                .and_then(|b| b.as_statements_node())
+        {
+            for inner in body.body().iter() {
+                let Some(icall) = inner.as_call_node() else { continue };
+                if icall.receiver().is_some() {
+                    continue;
+                }
+                let kind = match super::util::constant_id_str(&icall.name()) {
+                    "prepend" => MixinKind::Prepend,
+                    "include" => MixinKind::Include,
+                    _ => continue,
+                };
+                let Some(iargs) = icall.arguments() else { continue };
+                let iargs: Vec<_> = iargs.arguments().iter().collect();
+                let [arg] = iargs.as_slice() else { continue };
+                let Some(module) = constant_text(arg, &src) else { continue };
+                out.push(ModuleMixin {
+                    target: Symbol::from("ActiveRecord::Connection"),
+                    module: Symbol::from(module),
+                    kind,
+                });
+            }
+            continue;
+        }
         let kind = match super::util::constant_id_str(&call.name()) {
             "prepend" => MixinKind::Prepend,
             "include" => MixinKind::Include,
