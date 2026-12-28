@@ -120,6 +120,7 @@ pub mod attachable;
 pub mod attachables_grep;
 pub mod errors_index;
 pub mod job_class_side;
+pub mod job_instances;
 pub mod transaction_after_commit;
 pub mod module_mattr_storage;
 mod class_lists;
@@ -1310,6 +1311,10 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     ran!("mailer_class_side");
     diags.extend(mailer_templates::apply_mailer_templates_for(app, target));
     ran!("mailer_templates");
+    // Not on CRuby and JRuby, which replay the declarations, nor on a strict target, which refuses a job object.
+    if target != crate::build_target::BuildTarget::Spinel {
+        job_instances::drop_callback_methods(app);
+    }
     diags.extend(job_class_side::apply_job_class_side_for(app, target.has_runtime_relation()));
     ran!("job_class_side");
     transaction_after_commit::apply_transaction_after_commit(app);

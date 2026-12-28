@@ -6,12 +6,23 @@ module ActiveJob
     nil
   end
 
+  def self.keeps_jobs
+    true
+  end
+
+  # Not the payload read back into another job: Rails' `enqueue` leaves the row's id on the job it was sent to.
+  def self.enqueue_job_object(job, at, queue, json)
+    SolidQueue::Job.enqueue(job, scheduled_at: at > 0.0 ? Time.at(at) : Time.now)
+    nil
+  end
+
   def self.drain
     SolidQueueRunner.drain
   end
 
   def self.pending_count
-    SolidQueue::ReadyExecution.count
+    # Not the ready rows alone: only `drain` moves a scheduled one that has come due.
+    SolidQueue::ReadyExecution.count + SolidQueue::ScheduledExecution.due.count
   end
 
   class Base

@@ -17397,8 +17397,13 @@ fn emit_library_class_decl_inner(
             })
             .collect()
     } else {
+        // Not by an inherited runner alone: a declaration of its own that was not read made it none.
+        let runs_callbacks = crate::lower::job_instances::runs_enqueue_callbacks(app, lc)
+            && lc.methods.iter().any(|m| m.name.as_str() == crate::lower::job_instances::CALLBACK_RUNNER);
         for call in &dropped {
-            report_dropped_class_body_call(lc, call);
+            if !(runs_callbacks && crate::ingest::is_enqueue_callback(call)) {
+                report_dropped_class_body_call(lc, call);
+            }
         }
         replayed_class_body_calls_in(lc, app, classes).into_iter().filter(|call| !in_body(call)).collect()
     };
