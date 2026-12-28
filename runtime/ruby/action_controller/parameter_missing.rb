@@ -44,10 +44,11 @@ module ActionController
       super("unable to convert unpermitted parameters to hash")
     end
 
-    def self.hash_of(value)
-      return {} if value.nil?
-      raise NoMethodError, "undefined method 'to_h' for a request's value that is not a Hash" unless value.is_a?(Hash)
-      raise UnfilteredParameters.new unless Rails.application.action_controller_permit_all_parameters
+    # Not an empty Hash, which may be the app's own (`params[:post] || {}`), nor an Array, whose `to_h` is Ruby's.
+    def self.refuse(value)
+      if value.is_a?(Hash) && !value.empty? && !Rails.application.action_controller_permit_all_parameters
+        raise UnfilteredParameters.new
+      end
       value
     end
   end

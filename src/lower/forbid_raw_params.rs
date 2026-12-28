@@ -165,20 +165,31 @@ fn raw_locals(body: &Expr, helpers: &HashSet<Symbol>) -> HashSet<Symbol> {
     }
 }
 
-fn rewrite(e: &mut Expr, models: &Models, helpers: &HashSet<Symbol>, locals: &HashSet<Symbol>) {
-    e.node.for_each_child_mut(&mut |c| rewrite(c, models, helpers, locals));
-    // `params[:post].to_h`, which would hand the model an ordinary Hash. Not `(params[:post] || {}).to_h`, whose Hash may be the app's.
-    if let ExprNode::Send { recv: Some(r), method, args, block: None, .. } = &mut *e.node
-        && matches!(method.as_str(), "to_h" | "to_hash")
-        && args.is_empty()
-        && !matches!(&*r.node, ExprNode::BoolOp { .. })
-        && is_raw(r, helpers, locals)
-    {
-        args.push(r.clone());
-        *r = Expr::new(e.span, ExprNode::Const { path: vec![Symbol::from("ActionController"), Symbol::from("UnfilteredParameters")] });
-        *method = Symbol::from("hash_of");
+/// `params[:post].to_h` (`to_hash`, `Hash(params[:post])`), which would hand the model an ordinary Hash: the params are
+/// checked, and the call stays what it was.
+fn refuse_hash_of_raw(e: &mut Expr, helpers: &HashSet<Symbol>, locals: &HashSet<Symbol>) {
+    let ExprNode::Send { recv, method, args, .. } = &mut *e.node else { return };
+    let given = match (recv, method.as_str(), args.as_mut_slice()) {
+        (Some(r), "to_h" | "to_hash", []) => r,
+        (None, "Hash", [arg]) => arg,
+        _ => return,
+    };
+    if !is_raw(given, helpers, locals) {
         return;
     }
+    let error = Expr::new(given.span, ExprNode::Const { path: vec![Symbol::from("ActionController"), Symbol::from("UnfilteredParameters")] });
+    let ty = given.ty.clone();
+    let mut checked = Expr::new(
+        given.span,
+        ExprNode::Send { recv: Some(error), method: Symbol::from("refuse"), args: vec![given.clone()], block: None, parenthesized: true },
+    );
+    checked.ty = ty;
+    *given = checked;
+}
+
+fn rewrite(e: &mut Expr, models: &Models, helpers: &HashSet<Symbol>, locals: &HashSet<Symbol>) {
+    e.node.for_each_child_mut(&mut |c| rewrite(c, models, helpers, locals));
+    refuse_hash_of_raw(e, helpers, locals);
     let empty_for_nil = match &*e.node {
         ExprNode::Send { recv: Some(r), method, args, .. } if matches!(args.as_slice(), [arg] if is_raw(arg, helpers, locals)) => {
             let name = method.as_str();

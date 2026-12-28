@@ -29,6 +29,11 @@ const ROUTES: &str = r####"  root "articles#index"
   get "/helper_hash", to: "tags#helper_hash"
   get "/permitted_hash", to: "tags#permitted_hash"
   get "/no_hash", to: "tags#no_hash"
+  get "/kernel_hash", to: "tags#kernel_hash"
+  get "/block_hash", to: "tags#block_hash"
+  get "/either_hash", to: "tags#either_hash"
+  get "/own_fallback", to: "tags#own_fallback"
+  post "/pairs", to: "tags#pairs"
   get "/marked_hash", to: "bangs#marked_hash"
 "####;
 
@@ -97,7 +102,7 @@ const CONTROLLER: &str = r####"class TagsController < ApplicationController
 
   def sliced_hash
     attrs = params.require(:tag).slice(:name, :secret)
-    show_tag(Tag.new(attrs.to_hash))
+    show_tag(Tag.new(attrs.to_h))
   end
 
   def helper_hash
@@ -106,6 +111,27 @@ const CONTROLLER: &str = r####"class TagsController < ApplicationController
 
   def permitted_hash
     show_tag(Tag.new(params.require(:tag).permit(:name).to_h))
+  end
+
+  def kernel_hash
+    show_tag(Tag.new(Hash(params[:tag])))
+  end
+
+  def block_hash
+    show_tag(Tag.new(params[:tag].to_h { |key, value| [key, value] }))
+  end
+
+  def either_hash
+    show_tag(Tag.new((params[:tag] || {}).to_h))
+  end
+
+  def own_fallback
+    attrs = params[:nothing] || {}
+    render plain: [attrs.to_h, (params[:nothing] || {}).to_h].inspect
+  end
+
+  def pairs
+    render plain: params[:list].to_h.map { |key, value| "#{key}=#{value}" }.join(",")
   end
 
   def no_hash
@@ -226,6 +252,31 @@ class TagsControllerTest < ActionDispatch::IntegrationTest
   test "helper_hash" do
     assert_raises(ActionController::UnfilteredParameters) { get "/helper_hash?tag[name]=a&tag[secret]=EVIL&q=secret+%3D+%27kept%27" }
     assert_equal 1, Tag.count
+  end
+
+  test "kernel_hash" do
+    assert_raises(ActionController::UnfilteredParameters) { get "/kernel_hash?tag[name]=a&tag[secret]=EVIL&q=secret+%3D+%27kept%27" }
+    assert_equal 1, Tag.count
+  end
+
+  test "block_hash" do
+    assert_raises(ActionController::UnfilteredParameters) { get "/block_hash?tag[name]=a&tag[secret]=EVIL&q=secret+%3D+%27kept%27" }
+    assert_equal 1, Tag.count
+  end
+
+  test "either_hash" do
+    assert_raises(ActionController::UnfilteredParameters) { get "/either_hash?tag[name]=a&tag[secret]=EVIL&q=secret+%3D+%27kept%27" }
+    assert_equal 1, Tag.count
+  end
+
+  test "own_fallback" do
+    get "/own_fallback?tag[name]=a&tag[secret]=EVIL&q=secret+%3D+%27kept%27"
+    assert_equal "[{}, {}]", response.body
+  end
+
+  test "pairs" do
+    post "/pairs", params: { list: [["name", "a"], ["secret", "b"]] }, as: :json
+    assert_equal "name=a,secret=b", response.body
   end
 
   test "permitted_hash" do

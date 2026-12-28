@@ -13,7 +13,7 @@ module ActionController
 
   class UnfilteredParameters < ArgumentError
     def initialize: () -> void
-    def self.hash_of: (Roundhouse::ParamValue value) -> Hash[String, Roundhouse::ParamValue]
+    def self.refuse: (Roundhouse::ParamValue value) -> Roundhouse::ParamValue
   end
 
   class BadRequest < StandardError
