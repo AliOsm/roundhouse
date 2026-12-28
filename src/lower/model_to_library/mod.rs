@@ -409,6 +409,17 @@ pub(crate) fn lower_with_generic_classes(
                     info.instance_methods.insert(col.name.clone(), crate::lower::typing::fn_sig(vec![], ty));
                 }
             }
+            // Factories can use app-declared readers before model bodies are typed.
+            // A singleton signature with the same name cannot type an instance call.
+            if let (Some(sigs), Some(instance)) = (
+                app.rbs_signatures.get(&model.name), app.rbs_instance_methods.get(&model.name),
+            ) {
+                for m in model.methods().filter(|m| m.receiver == MethodReceiver::Instance) {
+                    if matches!(instance.get(&m.name), Some(None)) && let Some(sig) = sigs.get(&m.name) {
+                        info.instance_methods.insert(m.name.clone(), sig.clone());
+                    }
+                }
+            }
             preliminary.insert(model.name.clone(), info);
         }
         for class in &libraries {
@@ -5123,6 +5134,7 @@ class Box
   def initialize(x); @x = x; end
   def value; @x; end
   def self.of(book); new(book.title); end
+  def self.custom(book); new(book.custom); end
   def self.explicit(book); Box.new(book.title); end
   def self.other(book); Other::Box.new(book.title); end
 end
@@ -5132,18 +5144,20 @@ class Box[T]
   def initialize: (T x) -> void
   def value: () -> T
   def self.of: (Book book) -> instance
+  def self.custom: (Book book) -> instance
   def self.explicit: (Book book) -> instance
   def self.other: (Book book) -> instance
 end
 "#;
         let files = [
             ("db/schema.rb", "ActiveRecord::Schema.define do\n create_table :books do |t|\n t.string :title, null: false\n end\nend"),
-            ("app/models/book.rb", "class Book < ApplicationRecord\nend"),
+            ("app/models/book.rb", "class Book < ApplicationRecord\n def custom; 12; end\n def fetch; Box.custom(self).value; end\nend"),
+            ("sig/book.rbs", "class Book\n def custom: () -> Integer\nend"),
         ];
         let mut app = crate::ingest::ingest_app_from_tree(files.into_iter()
             .map(|(path, text)| (PathBuf::from(path), text.as_bytes().to_vec()))
             .collect::<crate::vfs::FileTree>()).unwrap();
-        app.rbs_signatures = crate::rbs::parse_app_signatures(rbs).unwrap();
+        app.rbs_signatures.extend(crate::rbs::parse_app_signatures(rbs).unwrap());
         app.library_classes = crate::runtime_src::parse_library_with_rbs(ruby, rbs, "box.rb").unwrap();
         let specs = crate::lower::controller_to_library::params::collect_specs(&[]);
         let (classes, _) = lower_with_generic_classes(&app, vec![], &specs);
@@ -5154,6 +5168,10 @@ end
             crate::rbs::print_ty(&sig.ret)
         };
         assert_eq!(result("of"), "Box[String]");
+        assert_eq!(result("custom"), "Box[Integer]");
+        let book = classes.iter().find(|c| c.name.0.as_str() == "Book").unwrap();
+        let fetch = book.methods.iter().find(|m| m.name.as_str() == "fetch").unwrap();
+        assert_eq!(fetch.body.ty, Some(Ty::Int));
         assert_eq!(result("explicit"), "Box[String]");
         assert!(matches!(&class.methods.iter().find(|m| m.name.as_str() == "other").unwrap().signature,
             Some(Ty::Fn(sig)) if matches!(sig.ret.as_ref(), Ty::SelfInstance)));

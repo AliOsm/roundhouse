@@ -56,7 +56,9 @@ pub(in crate::emit::rust::expr) fn generic_value(arg: &Expr, storage: &crate::ty
     if matches!(arg.ty, Some(Ty::Str | Ty::Sym)) && storage.is_stringish() {
         return format!("({}).to_string()", emit_expr(arg));
     }
-    if matches!(&*arg.node, ExprNode::Ivar { .. }) {
+    if matches!(&*arg.node, ExprNode::Ivar { .. })
+        && (!value_slot(storage) || arg.ty.as_ref().is_some_and(value_slot))
+    {
         return format!("({}).clone()", emit_expr(arg));
     }
     match (&*arg.node, storage) {

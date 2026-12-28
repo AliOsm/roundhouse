@@ -100,6 +100,8 @@ thread_local! {
     /// the safe default.
     static METHOD_PARAMS: RefCell<HashMap<String, HashSet<String>>> =
         RefCell::new(HashMap::default());
+    // A raw constructor result may give no evidence for any type parameter.
+    static CLASS_ARITY: RefCell<HashMap<String, usize>> = RefCell::new(HashMap::default());
     /// Receiver and method name to RBS parameters. A hash literal passed in one of
     /// those slots is pinned to that `Hash[K, V]` instead of the
     /// blanket `<String, Any?>` — Kotlin maps are invariant, so
@@ -226,6 +228,11 @@ pub(super) fn hoisted_decls() -> Vec<String> {
 pub(super) fn reset_method_params() {
     METHOD_PARAMS.with(|m| m.borrow_mut().clear());
     METHOD_PARAM_TYS.with(|m| m.borrow_mut().clear());
+    CLASS_ARITY.with(|m| m.borrow_mut().clear());
+}
+
+pub(super) fn register_class_arity(name: &str, arity: usize) {
+    CLASS_ARITY.with(|m| m.borrow_mut().insert(name.to_string(), arity));
 }
 
 /// Register `Receiver.method` → its camelCased parameter names.
@@ -268,14 +275,14 @@ fn method_params_lookup(receiver: &str, method: &str, class_side: bool) -> Optio
 /// call: a `Const` receiver keys directly; a `self`/implicit receiver walks
 /// the current class up its ancestor chain (so a controller's `this.render`
 /// finds `ActionControllerBase.render`). `None` if unregistered.
-fn method_params_for(recv: Option<&Expr>, method: &str) -> Option<HashSet<String>> {
+fn method_params_for(recv: Option<&Expr>, method: &str, class_side: bool) -> Option<HashSet<String>> {
     match recv.map(|r| &*r.node) {
         Some(ExprNode::Const { path }) => {
             let name = type_name(&path.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("::"));
-            method_params_lookup(&name, method, true)
+            method_params_lookup(&name, method, class_side)
         }
         None | Some(ExprNode::SelfRef) => {
-            method_params_up_chain(CURRENT_CLASS.with(|c| c.borrow().clone()), method, class_side_call(recv))
+            method_params_up_chain(CURRENT_CLASS.with(|c| c.borrow().clone()), method, class_side)
         }
         // Typed value receiver — `@controller.render("err", status:
         // :unprocessable_entity)` in a test body. The annotation names
@@ -309,12 +316,6 @@ fn method_params_up_chain(start: String, method: &str, class_side: bool) -> Opti
         cur = CLASS_HIERARCHY.with(|h| h.borrow().get(&c).and_then(|(parent, _)| parent.clone()));
     }
     None
-}
-
-/// True when the resolved callee has every `key` (camelCased) among its
-/// parameters — i.e. a kwargs hash can splat to named args.
-fn kwargs_match_params(recv: Option<&Expr>, method: &str, keys: &[String]) -> bool {
-    method_params_for(recv, method).map(|p| keys.iter().all(|k| p.contains(k))).unwrap_or(false)
 }
 
 /// Register a class's zero-arg instance-method names (camelCased) for the
@@ -1352,9 +1353,14 @@ fn emit_hash_inferred(entries: &[(Expr, Expr)]) -> String {
 /// condition or an intermediate read of the same map.
 pub(super) fn emit_return_value(e: &Expr) -> String {
     use crate::ty::Ty;
+    if matches!(&*e.node, ExprNode::Hash { .. } | ExprNode::Array { .. })
+        && let Some(ty) = RETURN_TY.with(|r| r.borrow().as_ref().filter(|t| t.contains_class_param()).cloned())
+    {
+        return emit_generic_literal(e, &ty);
+    }
     match &*e.node {
-        // getValue preserves a present null and rejects a missing key.
-        // A nilable return instead uses the usual nullable index lookup.
+        // V can itself be nullable. Hash#[] returns nil for a missing key,
+        // whereas getValue throws even for Store<K, String?>.
         ExprNode::Send { recv: Some(map), method, args, .. }
             if method.as_str() == "[]" && args.len() == 1
                 && let Some(Ty::Hash { key, value }) = map.ty.as_ref().map(Ty::peel_nilable)
@@ -1362,7 +1368,11 @@ pub(super) fn emit_return_value(e: &Expr) -> String {
                 && RETURN_TY.with(|r| r.borrow().as_ref() == Some(value.as_ref()))
                 && !kotlin_ty(value).ends_with('?') =>
         {
-            format!("{}.getValue({})", emit_expr(map), emit_expr(&args[0]))
+            if matches!(value.as_ref(), Ty::TypeParam { .. }) {
+                format!("{}[{}] as {}", emit_expr(map), emit_expr(&args[0]), kotlin_ty(value))
+            } else {
+                format!("{}.getValue({})", emit_expr(map), emit_expr(&args[0]))
+            }
         }
         ExprNode::Seq { exprs } if !exprs.is_empty() => {
             let (last, prefix) = exprs.split_last().unwrap();
@@ -1866,18 +1876,28 @@ fn emit_send(
         let recv = recv.filter(|r| !matches!(&*r.node,
             ExprNode::Send { recv: Some(inner), method, args, .. }
                 if method.as_str() == "class" && args.is_empty() && matches!(&*inner.node, ExprNode::SelfRef)));
-        let is_method = method_params_for(recv, "new").is_some();
-        if let Some(r) = recv {
-            if is_method {
-                return format!("{}.`new`({})", emit_expr(r), emit_call_args(recv, "new", args, None));
-            }
-            if !matches!(&*r.node, ExprNode::SelfRef) {
-                return format!("{}({})", emit_expr(r), emit_call_args(recv, "initialize", args, result_ty));
-            }
+        if let Some(r) = recv && method_params_for(recv, "new", class_side_call(recv)).is_some() {
+            return format!("{}.`new`({})", emit_expr(r), emit_call_args(recv, "new", args, None));
         }
-        let cls = CURRENT_CLASS.with(|c| c.borrow().clone());
+        let cls = match recv {
+            Some(r) if !matches!(&*r.node, ExprNode::SelfRef) => emit_expr(r),
+            _ => CURRENT_CLASS.with(|c| c.borrow().clone()),
+        };
         if !cls.is_empty() {
-            return format!("{cls}({})", emit_call_args(recv, "initialize", args, result_ty));
+            use crate::ty::Ty;
+            // Kotlin cannot infer constructor parameters from a later call.
+            let arity = CLASS_ARITY.with(|m| m.borrow().get(&cls).copied());
+            let types = match (arity, result_ty) {
+                (Some(n), Some(Ty::Class { args, .. })) if n == args.len() => {
+                    if args.iter().any(|t| matches!(t, Ty::Untyped)) {
+                        format!("<{}>", args.iter().map(storage_ty).collect::<Vec<_>>().join(", "))
+                    } else { String::new() }
+                }
+                (Some(n), _) => format!("<{}>", vec!["Any?"; n].join(", ")),
+                _ => String::new(),
+            };
+            let params = emit_call_args(recv, "initialize", args, Some(result_ty.unwrap_or(&Ty::Untyped)));
+            return format!("{cls}{types}({params})");
         }
     }
 
@@ -2218,7 +2238,7 @@ fn emit_send(
         // `Hash#merge(other)` → a new map (`+` yields a read-only Map; the
         // runtime treats it mutably, so re-wrap). Used by the form/link
         // helpers (`{href: …}.merge(opts)`).
-        if method == "merge" && method_params_for(recv, method).is_none() {
+        if method == "merge" && method_params_for(recv, method, class_side_call(recv)).is_none() {
             return format!("({} + {}).toMutableMap()", emit_expr(r), args_s[0]);
         }
     }
@@ -2465,8 +2485,10 @@ fn emit_send(
 fn emit_call_args(recv: Option<&Expr>, method: &str, args: &[Expr], constructed: Option<&crate::ty::Ty>) -> String {
     // Constructor inference has already unified all arguments. A single
     // literal such as [nil] may not constrain the element type on its own.
-    let receiver_ty = if method == "initialize" { constructed } else { recv.and_then(|r| r.ty.as_ref()) };
-    let argument = |slot, arg: &Expr| emit_argument(recv, method, slot, arg, receiver_ty);
+    // X.new uses instance initialize, even if X.initialize also exists.
+    let class_side = constructed.is_none() && class_side_call(recv);
+    let receiver_ty = constructed.or_else(|| recv.and_then(|r| r.ty.as_ref()));
+    let argument = |slot, arg: &Expr| emit_argument(recv, method, class_side, slot, arg, receiver_ty);
     if let (head, Some(entries)) = crate::emit::shared::args::split_trailing_kwargs(args) {
         if !entries.is_empty() {
             let keys: Option<Vec<String>> = entries
@@ -2479,7 +2501,7 @@ fn emit_call_args(recv: Option<&Expr>, method: &str, args: &[Expr], constructed:
                 })
                 .collect();
             if let Some(keys) = keys {
-                if kwargs_match_params(recv, method, &keys) {
+                if method_params_for(recv, method, class_side).is_some_and(|p| keys.iter().all(|k| p.contains(k))) {
                     let mut parts: Vec<String> = head
                         .iter()
                         .enumerate()
@@ -2506,10 +2528,10 @@ enum ArgSlot<'a> {
 }
 
 fn emit_argument(
-    recv: Option<&Expr>, method: &str, slot: ArgSlot<'_>, arg: &Expr, receiver_ty: Option<&crate::ty::Ty>,
+    recv: Option<&Expr>, method: &str, class_side: bool, slot: ArgSlot<'_>, arg: &Expr, receiver_ty: Option<&crate::ty::Ty>,
 ) -> String {
     if matches!(&*arg.node, ExprNode::Hash { .. } | ExprNode::Array { .. })
-        && let Some(ty) = method_param_ty(recv, method, &slot)
+        && let Some(ty) = method_param_ty(recv, method, class_side, &slot)
     {
         if ty.contains_class_param() {
             if let Some(receiver @ crate::ty::Ty::Class { id, args }) = receiver_ty
@@ -2555,6 +2577,7 @@ fn emit_generic_literal(arg: &Expr, ty: &crate::ty::Ty) -> String {
 fn method_param_ty(
     recv: Option<&Expr>,
     method: &str,
+    class_side: bool,
     slot: &ArgSlot<'_>,
 ) -> Option<crate::ty::Ty> {
     let start = match recv.map(|r| &*r.node) {
@@ -2575,7 +2598,7 @@ fn method_param_ty(
             break;
         }
         let found = METHOD_PARAM_TYS.with(|m| {
-            parameter_entry(&m.borrow(), &c, method, class_side_call(recv))
+            parameter_entry(&m.borrow(), &c, method, class_side)
                 .and_then(|params| {
                     use crate::ty::ParamKind;
                     match slot {

@@ -327,6 +327,11 @@ fn app_calls(target: roundhouse::project::BuildTarget) -> String {
 ";
         }
         if name == "Twin" {
+            if !rust {
+                // A singleton initialize must not control the nested map argument to Twin.new.
+                ruby += " def self.initialize(label); label; end\n def nested; {'outer' => {'inner' => @item}}; end\n";
+                rbs += " def self.initialize: (String label) -> String\n def nested: () -> Hash[String, Hash[String,T]]\n";
+            }
             ruby += "
  def self.item; 7; end
  def answer; 42; end
@@ -355,6 +360,12 @@ fn app_calls(target: roundhouse::project::BuildTarget) -> String {
         ruby += "end\n";
         rbs += "end\n";
     }
+    if !rust {
+        ruby += "class Lookup\n def initialize; end\n def echo(k); k; end\n def self.run; Lookup.new.echo(42); end\nend\n";
+        rbs += "class Lookup[T]\n def initialize: () -> void\n def echo: (T k) -> T\n def self.run: () -> untyped\nend\n";
+    }
+    ruby += "class Bag\n def initialize(seed); @seed=seed; @items=[nil]; end\n def items; @items; end\nend\n";
+    rbs += "class Bag[T]\n @items: Array[T?]\n def initialize: (T seed) -> void\n def items: () -> Array[T?]\nend\n";
     ruby += "class Coupled\n def initialize(items, right); @items = items; @right = right; end\n def items; @items; end\nend\n";
     rbs += "class Coupled[T]\n def initialize: (Array[T?] items, T right) -> void\n def items: () -> Array[T?]\nend\n";
     ruby += "class PairedMap\n def initialize(items:, right:); @items = items; @right = right; end\n def items; @items; end\nend\n";
@@ -436,6 +447,8 @@ end
                 "IndexBox",
                 "Maybe",
                 "Twin",
+                "Bag",
+                "Lookup",
                 "Coupled",
                 "PairedMap",
             ]
@@ -584,6 +597,7 @@ end
 #[derive(Clone)]
 struct Article { id: i64 }
 fn main() {
+    assert_eq!(Bag::new(42_i64).items(), vec![None]);
     let index = Keys::new(vec![1_i64]);
     assert_eq!(index.lookup(std::collections::HashMap::from([(vec![1], "one".into())])).as_deref(), Some("one"));
     // Only the key inherits the nested class's Eq + Hash bounds.
@@ -734,6 +748,10 @@ end
         r#"
 class Article(val id: Long)
 fun main() {
+    check(Bag(42L).items() == listOf(null))
+    check(Lookup.run() == 42L)
+    check(Twin.initialize("label") == "label")
+    check(Twin(42L).nested()["outer"]?.get("inner") == 42L)
     val empty: MutableList<Long?> = probeEmptyItems()
     val entries: MutableMap<String, Long?> = probeEmptyEntries()
     check(empty.isEmpty() && entries.isEmpty())
@@ -776,7 +794,8 @@ fun main() {
     check(store.optional(2L) == null)
     val nullable = Store(mutableMapOf<Long, String?>(1L to null))
     check(nullable.explicit(1L) == null)
-    check(runCatching { nullable.explicit(2L) }.exceptionOrNull() is NoSuchElementException)
+    check(nullable.explicit(2L) == null)
+    check(nullable.read(2L) == null)
     val labels = Labels(mutableMapOf("one" to 1L))
     check(labels.read("one") == 1L)
     check(labels.maybe("two") == null)
@@ -1010,13 +1029,32 @@ fn rest_bindings_preserve_agreement_and_erase_conflicts() {
 #[test]
 fn rust_nil_argument_with_no_other_evidence_keeps_the_fallback_type() {
     let classes = parse_library_with_rbs(
-        b"class Maybe\n def initialize(x); @x=x; end\n def ok; true; end\nend\nclass Use\n def self.run; Maybe.new(nil).ok; end\nend",
-        "class Maybe[T]\n def initialize: (T? x) -> void\n def ok: () -> bool\nend\nclass Use\n def self.run: () -> bool\nend",
+        br#"class Maybe
+  def initialize(x); @x=x; end
+  def ok; true; end
+  def echo(x); x; end
+end
+class Use
+  def self.run; Maybe.new(nil).ok; end
+  def initialize(count); @count=count; end
+  def boxed; Maybe.new(nil).echo(@count); end
+end"#,
+        r#"class Maybe[T]
+  def initialize: (T? x) -> void
+  def ok: () -> bool
+  def echo: (T x) -> T
+end
+class Use
+  def self.run: () -> bool
+  def initialize: (Integer count) -> void
+  def boxed: () -> untyped
+end"#,
         "nil.rb",
     ).unwrap();
     let code = rust::emit_library_classes(&classes).unwrap();
+    assert!(code.contains("Maybe::<serde_json::Value>::new(None).ok()"), "{code}");
     assert!(
-        code.contains("Maybe::<serde_json::Value>::new(None).ok()"),
+        code.contains("Maybe::<serde_json::Value>::new(None).echo(serde_json::Value::from(self.count))"),
         "{code}"
     );
 }

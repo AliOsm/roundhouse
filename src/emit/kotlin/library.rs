@@ -338,6 +338,7 @@ pub fn emit_library_class(lc: &LibraryClass) -> String {
 
     let declaration = match lc.class_params() {
         Some(binder) => {
+            super::expr::register_class_arity(&class_name, binder.names.len());
             // Standalone library emit has no project-wide hierarchy prepass.
             super::expr::register_instance_methods(&class_name, instance_method_names(lc));
             let names = binder.names.iter().map(|n| n.as_str()).collect::<Vec<_>>();
@@ -954,7 +955,8 @@ pub fn register_class_hierarchy(classes: &[LibraryClass]) {
         super::expr::register_class_hierarchy(&name, parent.as_deref(), instance_member_names(lc));
         super::expr::register_instance_methods(&name, instance_method_names(lc));
         // A model can construct a generic library class emitted later in this batch.
-        if lc.class_params().is_some() {
+        if let Some(binder) = lc.class_params() {
+            super::expr::register_class_arity(&name, binder.names.len());
             register_params_for(&name, &lc.methods);
         }
         let mut properties = infer_body_ivar_types(&lc.methods);
