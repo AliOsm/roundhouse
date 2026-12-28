@@ -2067,6 +2067,7 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
     app.wrap_parameters_by_default = read_wrap_parameters_by_default(vfs, dir);
     // Not for an app with no `config/application.rb`: the runtime's defaults are `load_defaults` 8.1's.
     app.hidden_field_autocomplete = vfs.exists(&dir.join("config/application.rb")) && !read_remove_hidden_field_autocomplete(vfs, dir);
+    app.executor_around_test_case = read_executor_around_test_case(vfs, dir);
     let commit_callbacks_reversed = vfs.exists(&dir.join("config/application.rb"))
         && !read_framework_default(vfs, dir, "active_record.run_after_transaction_callbacks_in_order_defined", 7.1);
     for model in &mut app.models {
@@ -21511,7 +21512,24 @@ fn belongs_to_required_by_default<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> bool 
     !vfs.exists(&dir.join("config/application.rb")) || read_framework_default(vfs, dir, "active_record.belongs_to_required_by_default", 5.0)
 }
 
+/// `config.active_support.executor_around_test_case`: `config.load_defaults` 7.0+ turns it on,
+/// and an explicit assignment in `config/application.rb`, `config/environments/test.rb`, or an
+/// initializer overrides it.
+fn read_executor_around_test_case<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> bool {
+    read_framework_default_in(vfs, dir, "test.rb", "active_support.executor_around_test_case", 7.0)
+}
+
 fn read_framework_default<V: Vfs + ?Sized>(vfs: &V, dir: &Path, key: &str, since: f64) -> bool {
+    read_framework_default_in(vfs, dir, "production.rb", key, since)
+}
+
+fn read_framework_default_in<V: Vfs + ?Sized>(
+    vfs: &V,
+    dir: &Path,
+    env_file: &str,
+    key: &str,
+    since: f64,
+) -> bool {
     // Not a trailing comment's assignment (`config.eager_load = true# config.action_view.… = false`).
     let code = |line: &str| -> String {
         let mut quote: Option<char> = None;
@@ -21535,7 +21553,7 @@ fn read_framework_default<V: Vfs + ?Sized>(vfs: &V, dir: &Path, key: &str, since
     if let Some(source) = read_application {
         files.push(code_lines(&source));
     }
-    if let Ok(source) = vfs.read(&dir.join("config/environments/production.rb")) {
+    if let Ok(source) = vfs.read(&dir.join("config/environments").join(env_file)) {
         files.push(code_lines(&source));
     }
     let init_dir = dir.join("config/initializers");
