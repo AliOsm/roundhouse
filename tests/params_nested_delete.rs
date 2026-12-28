@@ -540,7 +540,8 @@ fn generated_value_methods_have_fully_typed_bodies() {
     specs.carry_nested(true, false);
     for class in roundhouse::lower::controller_to_library::params::synthesize_params_classes(&specs) {
         for method in class.methods {
-            if method.name.as_str() != "from_raw" { assert_typed(&method.body); }
+            // Not `merge` either: what it is given is the caller's, of any class.
+            if !matches!(method.name.as_str(), "from_raw" | "merge") { assert_typed(&method.body); }
         }
     }
 }

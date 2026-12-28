@@ -673,6 +673,9 @@ fn ingest_registered_model(
         .superclass()
         .map(|n| super::util::node_span(&n, file))
         .unwrap_or_default();
+    if table_decl.is_some() && !parent_span.is_synthetic() {
+        super::sources::note_table_name(parent_span);
+    }
     let parent = model_bases
         .resolve_class_superclass(&scope, &nesting, &class)
         .map(|resolved| ClassId(Symbol::from(model_bases.emit_superclass(&resolved))));

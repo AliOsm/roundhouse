@@ -470,6 +470,39 @@ fn is_view_context(e: &Expr, own: &OwnMethods, depth: usize) -> bool {
     }
 }
 
+/// The calls `wanted` names whose receiver is positively the view context (`h.link_to`).
+pub(crate) fn calls_on_view(app: &App, wanted: &dyn Fn(&str) -> bool) -> crate::det::HashSet<crate::span::Span> {
+    fn walk(e: &Expr, wanted: &dyn Fn(&str) -> bool, on_view: &dyn Fn(&Expr) -> bool, out: &mut crate::det::HashSet<crate::span::Span>) {
+        if let ExprNode::Send { recv: Some(r), method, .. } = &*e.node
+            && wanted(method.as_str())
+            && on_view(r)
+        {
+            out.insert(e.span);
+        }
+        e.node.for_each_child(&mut |c| walk(c, wanted, on_view, out));
+    }
+    let mut any = false;
+    super::for_each_emit_body_ref(app, &mut |body| {
+        any = any || {
+            let mut found = Default::default();
+            walk(body, wanted, &|_| true, &mut found);
+            !found.is_empty()
+        }
+    });
+    let mut out = Default::default();
+    // Not the readers of every class for an app with no such call.
+    if !any {
+        return out;
+    }
+    let (instance, class) = readers(app);
+    let models = app.models.iter().flat_map(|model| model.methods());
+    for m in models.chain(app.library_classes.iter().flat_map(|lc| &lc.methods)) {
+        let own = if m.receiver == crate::dialect::MethodReceiver::Class { &class } else { &instance };
+        walk(&m.body, wanted, &|r| is_view_context(r, own, 0), &mut out);
+    }
+    out
+}
+
 /// Does a `sig/` declare this instance method `-> ActionView::Base`, the view context? Only an instance declaration
 /// counts: the signature table keys a class's methods by name alone, so `def self.h` would otherwise vouch for `def h`
 /// (`App::rbs_instance_methods` says which side it was).

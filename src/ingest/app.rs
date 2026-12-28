@@ -4189,6 +4189,24 @@ end
             && lc.origin.is_none();
         !(bodiless && model_names.contains(lc.name.0.as_str()))
     });
+    // Not kept beside the model it reopens either (`class Post < ApplicationRecord; class Summary`): registered last, it would replace that model.
+    let bodiless = |m: &crate::dialect::Model| m.body.is_empty() && m.primary_key.is_none() && m.class_attr_defaults.is_empty();
+    let written: HashSet<(crate::ident::ClassId, Option<crate::ident::ClassId>)> =
+        app.models.iter().filter(|m| !bodiless(m)).map(|m| (m.name.clone(), m.parent.clone())).collect();
+    // Not lost with the opening: `self.table_name =` leaves the body as it is read, and the last one run is the model's.
+    let mut tables: Vec<(crate::ident::ClassId, crate::ident::TableRef, crate::ty::Row)> = Vec::new();
+    for m in app.models.iter().filter(|m| bodiless(m) && written.contains(&(m.name.clone(), m.parent.clone()))) {
+        let last = app.models.iter().rfind(|o| o.name == m.name && super::sources::names_its_table(o.parent_span));
+        if let Some(last) = last.filter(|_| !tables.iter().any(|(name, ..)| *name == m.name)) {
+            tables.push((m.name.clone(), last.table.clone(), last.attributes.clone()));
+        }
+    }
+    app.models.retain(|m| !(bodiless(m) && written.contains(&(m.name.clone(), m.parent.clone()))));
+    for (name, table, attributes) in tables {
+        for m in app.models.iter_mut().filter(|m| m.name == name) {
+            (m.table, m.attributes) = (table.clone(), attributes.clone());
+        }
+    }
     // The same reopen for a controller: `cache_controller/fetching.rb`
     // opens `class CacheController` only to hold `CacheController::
     // Fetching`. Nested classes are not body items, so that opening has no
@@ -4446,6 +4464,7 @@ end
     super::class_macros::drop_expanded_hook_macros(&mut app, &hook_macros_called, &mentions);
     super::extend_splice::splice_load_hook_extended_calls(&mut app);
     super::model_callbacks::expand_model_callbacks(&mut app);
+    super::model_callbacks::expand_job_callbacks(&mut app);
     // After the macros: an expanded `has_ancestry` is what writes the `extend`.
     super::extend_splice::splice_sole_extended_modules(&mut app);
     super::included_extend::splice_included_extends(&mut app);
@@ -4720,6 +4739,7 @@ end
     // Here, once later passes stop giving modules methods: a concern's `to_param` before analysis types it on the model.
     splice_concern_to_param_into_includers(&mut app);
     super::job_class_lookup::rewrite(&mut app);
+    super::recurring_task_api::expand(&mut app, vfs, dir);
     super::uncalled_definers::mark(&mut app);
     // A feature an installed locked gem ships as `lib/<feature>.rb`, whatever the gem's name or namespace.
     let locked_gem_libs: Vec<PathBuf> = {
@@ -20694,14 +20714,16 @@ fn primary_schema_has<V: Vfs + ?Sized>(vfs: &V, dir: &Path, named: Option<&Resul
     has
 }
 
-/// Whether the app's own code, or a source gem's, writes `SolidQueue::`.
+/// Whether the app's own code, or a source gem's, writes `SolidQueue::`, or a call that solid_queue sends to its records.
 fn names_solid_queue<V: Vfs + ?Sized>(vfs: &V, dir: &Path, source_gems: &[super::source_gems::SourceGem]) -> bool {
     let mut dirs: Vec<PathBuf> = ["app", "lib", "config"].iter().map(|d| dir.join(d)).collect();
     dirs.extend(source_gems.iter().flat_map(|gem| gem.source_dirs()));
     dirs.iter().any(|root| {
         vfs.is_dir(root)
             && read_rb_files(vfs, root).unwrap_or_default().iter().any(|file| {
-                vfs.read(file).is_ok_and(|text| text.windows(12).any(|w| w == b"SolidQueue::"))
+                vfs.read(file).is_ok_and(|text| {
+                    text.windows(12).any(|w| w == b"SolidQueue::") || super::recurring_task_api::named_in(&text)
+                })
             })
     })
 }
