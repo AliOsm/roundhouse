@@ -57,7 +57,6 @@ pub(super) fn constant_classes(
         // A block the class-body walk refuses stays a constant, as before.
         let Ok(DeclBody {
             includes,
-            include_spans, include_statements,
              mut ran,
             methods,
             constants,
@@ -68,13 +67,12 @@ pub(super) fn constant_classes(
         else {
             continue;
         };
-        ran.take_calls(unknown_calls);
+        ran.take_walked(includes, unknown_calls);
         out.push((
             name,
             LibraryClass {
                 parent: Some(ClassId(Symbol::from(parent))),
                 parent_span: node_span(&parent_node, file),
-                include_list: crate::dialect::Include::zip(includes, include_spans, include_statements),
                  ran,
                 methods,
                 constants,

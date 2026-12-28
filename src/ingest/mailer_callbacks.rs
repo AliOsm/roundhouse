@@ -394,23 +394,8 @@ fn carry_included_callbacks(app: &mut App, mailers: &BTreeSet<String>) {
         if !mailers.contains(lc.name.0.as_str()) {
             continue;
         }
-        let sites: Vec<(String, Option<crate::span::Span>)> = lc
-            .includes()
-            
-            .enumerate()
-            .map(|(i, module)| (module.0.as_str().to_string(), lc.include_source(i)))
-            .collect();
-        // Not as listed within one statement: `include A, B` includes B first, so B's `included do` runs first.
-        let mut sites = sites;
-        let mut start = 0;
-        while start < sites.len() {
-            let mut end = start + 1;
-            while end < sites.len() && sites[start].1.is_some() && sites[end].1 == sites[start].1 {
-                end += 1;
-            }
-            sites[start..end].reverse();
-            start = end;
-        }
+        let sites: Vec<(String, Option<crate::span::Span>)> =
+            lc.include_entries().map(|include| (include.module.0.as_str().to_string(), include.source())).collect();
         let mut ahead = 0;
         for (module, site) in sites {
             let Some(calls) = carried.get(&module) else { continue };
