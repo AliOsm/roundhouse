@@ -1775,8 +1775,7 @@ fn source_for_library_class<'a>(
     from_file(class.parent_span.file)
         .or_else(|| {
             class
-                .methods
-                .iter()
+                .methods()
                 .find_map(|method| from_file(method.name_span.file))
         })
         .or_else(|| {

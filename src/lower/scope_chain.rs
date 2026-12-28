@@ -358,7 +358,7 @@ impl UserMethodReturns {
 
     pub fn with_non_ar_classes(mut self, classes: &[crate::dialect::LibraryClass]) -> Self {
         for lc in classes {
-            for m in &lc.methods {
+            for m in lc.methods() {
                 if m.receiver == crate::dialect::MethodReceiver::Instance {
                     self.non_ar_instance_methods.insert(m.name.clone());
                 }
@@ -2319,7 +2319,7 @@ impl AssocRegistry {
             _ => None,
         }));
         let in_tests = app.test_modules.iter().flat_map(|t| &t.inner_classes);
-        names.extend(app.library_classes.iter().chain(in_tests).flat_map(|c| &c.methods).map(|m| m.name.clone()));
+        names.extend(app.library_classes.iter().chain(in_tests).flat_map(|c| c.methods()).map(|m| m.name.clone()));
         let again = |(model, name): &&(ClassId, Symbol)| {
             self.model_parents.get(model).is_some_and(|parent| self.declaring_class(parent, name).is_some())
         };
@@ -2700,7 +2700,7 @@ pub(crate) fn build_assoc_registry_for_app(app: &crate::App) -> AssocRegistry {
                     .collect::<Vec<_>>();
                 // An included module's method stands between the subclass and its parent too.
                 let included = lc.includes().filter_map(|m| app.library_classes.iter().find(|c| c.is_module && &c.name == m));
-                let overrides = std::iter::once(lc).chain(included).flat_map(|c| c.methods.iter()).any(|m| {
+                let overrides = std::iter::once(lc).chain(included).flat_map(|c| c.methods()).any(|m| {
                     matches!(m.receiver, crate::dialect::MethodReceiver::Instance)
                         && lineage_assocs.iter().any(|a| m.name.as_str() == a || m.name.as_str().strip_suffix('=') == Some(a.as_str()))
                 });
@@ -2890,7 +2890,7 @@ impl AssocRegistry {
                     None => lc.name.0.as_str().ends_with("Helper"),
                 };
             if is_helper
-                || lc.methods.iter().any(|m| m.name.as_str() == "ams_serializable_hash")
+                || lc.methods().any(|m| m.name.as_str() == "ams_serializable_hash")
                 || matches!(
                     lc.origin.as_ref(),
                     Some(
@@ -2907,7 +2907,7 @@ impl AssocRegistry {
             if from_non_model_class {
                 self.non_model_classes.insert(lc.name.clone());
             }
-            for m in &lc.methods {
+            for m in lc.methods() {
                 if m.receiver == crate::dialect::MethodReceiver::Instance && !m.name_span.is_synthetic() {
                     mark(&m.name, from_non_model_class);
                 }
@@ -3698,8 +3698,7 @@ pub(crate) fn app_method(
         }
         for class in app.library_classes.iter().filter(|c| &c.name == id) {
             if class
-                .methods
-                .iter()
+                .methods()
                 .any(|m| m.name == *name && m.receiver == side)
             {
                 return true;
@@ -6421,7 +6420,6 @@ fn lower_relation_args(
             for a in args.iter_mut() {
                 let span = a.span;
                 let ExprNode::Hash { entries, .. } = &mut *a.node else { continue };
-                hoist_nested_association_tables(model, entries, ctx);
                 let mut type_conditions: Vec<(Expr, Expr)> = Vec::new();
                 // (value, type column) of each polymorphic condition whose
                 // value may be nil at run time; see the guard after the loop.
@@ -6527,8 +6525,9 @@ fn lower_relation_args(
                     // rides through unchanged and the join gains the
                     // alias (`aliases` — applied to the receiver chain
                     // by the caller). Shapes with no aliased tail
-                    // (`:through`) fall back to the table name.
-                    if matches!(&*v.node, ExprNode::Hash { .. }) {
+                    // (`:through`) fall back to the table name. A value that
+                    // is a Hash by its type reads the same.
+                    if matches!(&*v.node, ExprNode::Hash { .. }) || matches!(v.ty, Some(crate::ty::Ty::Hash { .. })) {
                         if ctx.assocs.aliased_join_tail(model, key).is_some() {
                             aliases.push(key.clone());
                         } else if let Some(table) = ctx.assocs.assoc_table(model, key) {
@@ -6652,42 +6651,6 @@ fn lower_relation_args(
         _ => {}
     }
     aliases
-}
-
-/// `where(story: { users: { username: x } })` after `joins(story: :user)`:
-/// Rails resolves the inner keys against the association's tables, so the
-/// condition is `users.username = x`. Left nested, the runtime read
-/// `story.users` as a column.
-fn hoist_nested_association_tables(model: &ClassId, entries: &mut Vec<(Expr, Expr)>, ctx: &Ctx) {
-    let mut flat: Vec<(Expr, Expr)> = Vec::with_capacity(entries.len());
-    for (k, v) in entries.drain(..) {
-        let target = match (&*k.node, &*v.node) {
-            (ExprNode::Lit { value: Literal::Sym { value: key } }, ExprNode::Hash { entries: inner, .. })
-                if !inner.is_empty()
-                    && inner.iter().all(|(ik, iv)| {
-                        matches!(&*ik.node, ExprNode::Lit { value: Literal::Sym { .. } })
-                            && matches!(&*iv.node, ExprNode::Hash { .. })
-                    }) =>
-            {
-                ctx.assocs.assoc_target(model, key).cloned()
-            }
-            _ => None,
-        };
-        let Some(target) = target else {
-            flat.push((k, v));
-            continue;
-        };
-        let ExprNode::Hash { entries: inner, .. } = *v.node else { unreachable!() };
-        for (mut ik, iv) in inner {
-            if let ExprNode::Lit { value: Literal::Sym { value } } = &mut *ik.node
-                && let Some(table) = ctx.assocs.assoc_table(&target, value)
-            {
-                *value = table.clone();
-            }
-            flat.push((ik, iv));
-        }
-    }
-    *entries = flat;
 }
 
 /// Re-emit an already-lowered `joins(:assoc)` in the receiver chain with
@@ -8820,8 +8783,8 @@ fn rewrite_relation_taking_body(
 /// other assignment to the ivar, or two different reads, and it is left
 /// out. Compared by emitted text, so an inlined `before_action` (one
 /// source, copied into each action) agrees with itself.
-pub fn class_ivar_assoc_bindings(
-    methods: &[crate::dialect::MethodDef],
+pub fn class_ivar_assoc_bindings<'a>(
+    methods: impl Iterator<Item = &'a crate::dialect::MethodDef>,
     assocs: &AssocRegistry,
 ) -> Vec<(Symbol, Expr)> {
     fn collect(e: &Expr, assocs: &AssocRegistry, out: &mut Vec<(Symbol, Option<Expr>)>) {

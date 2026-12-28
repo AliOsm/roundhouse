@@ -1614,7 +1614,7 @@ fn a_factory_block_of_class_body_statements_gives_the_class_its_methods() {
     let (app, analyzer) = analyzed(ingest_files(&files), true);
     assert!(errors(&app).is_empty(), "{:?}", errors(&app));
     let class = &app.library_classes.iter().find(|class| class.name.0.as_str() == "ExampleError").unwrap();
-    let visibility = |name: &str| class.methods.iter().find(|method| method.name.as_str() == name).map(|method| method.visibility);
+    let visibility = |name: &str| class.methods().find(|method| method.name.as_str() == name).map(|method| method.visibility);
     assert_eq!(visibility("details"), Some(roundhouse::dialect::MethodVisibility::Public));
     assert_eq!(visibility("hidden"), Some(roundhouse::dialect::MethodVisibility::Private));
     assert_eq!(class_method_return(&analyzer, "Probe", "value"), Ty::Int);

@@ -338,7 +338,7 @@ pub(crate) fn collect_relation_arg_callee_slots(app: &crate::App) -> RelationArg
         }
     }
     for lc in &app.library_classes {
-        for m in &lc.methods {
+        for m in lc.methods() {
             push_method_def(&lc.name, &mut all_methods, &mut defined_methods, m);
         }
     }

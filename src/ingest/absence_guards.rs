@@ -39,7 +39,7 @@ pub(super) fn source_gem_code(app: &App) -> SourceGemCode {
     let mut code = SourceGemCode { classes: Default::default(), gem_methods: Default::default(), app_methods: Default::default(), gems: Default::default() };
     for lc in &app.library_classes {
         let class = lc.name.0.as_str();
-        for m in &lc.methods {
+        for m in lc.methods() {
             if let Some(path) = super::sources::path_of(m.name_span.file).filter(|p| is_source_gem_path(p)) {
                 if let Some(gem) = source_gem_name(&path) {
                     code.gems.insert(gem);
@@ -514,7 +514,7 @@ pub(super) fn mark(app: &mut App, source_gem: &SourceGemCode, shipped: &dyn Fn(&
         let gone = |written: &[&Symbol]| gone_in(&owner, written);
         // A gem's own read of a constant nothing locked defines is Ruby's NameError where it runs (rack-attack's `Redis::VERSION`).
         let everywhere: Vec<Vec<Symbol>> = if source_gem_classes.contains(&owner) { vec![Vec::new()] } else { Vec::new() };
-        for m in lc.methods.iter_mut() {
+        for m in lc.methods_mut() {
             // Only in a source gem's own methods: its `require` runs when the method does. An app's own, in a
             // class it reopens or not, is the app's to bundle.
             let from_gem = source_gem.wrote(&owner, m);
@@ -893,7 +893,7 @@ fn unreached_gated_classes(app: &mut App, source_gem_classes: &crate::det::HashS
         .iter()
         .filter(|lc| source_gem_classes.contains(lc.name.0.as_str()))
         .filter(|lc| {
-            lc.methods.iter().any(|m| {
+            lc.methods().any(|m| {
                 m.receiver == crate::dialect::MethodReceiver::Class && absent_gate(&m.body).is_some_and(|t| {
                     let refs: Vec<&Symbol> = t.iter().collect();
                     !t.first().is_some_and(|root| super::app::FRAMEWORK_ROOTS.contains(&root.as_str())) && absent(&refs)
@@ -920,7 +920,7 @@ fn unreached_gated_classes(app: &mut App, source_gem_classes: &crate::det::HashS
         if gated.contains(&lc.name.0.as_str().to_string()) {
             continue;
         }
-        for m in &lc.methods {
+        for m in lc.methods() {
             reads(&m.body, &mut named);
         }
         for e in lc.calls().chain(lc.ran.variables()).chain(lc.constants().map(|(_, v)| v)) {
@@ -933,7 +933,7 @@ fn unreached_gated_classes(app: &mut App, source_gem_classes: &crate::det::HashS
         if !gated.contains(&name) || named.contains(&leaf(&name)) {
             continue;
         }
-        for m in lc.methods.iter_mut().filter(|m| m.receiver == crate::dialect::MethodReceiver::Instance) {
+        for m in lc.methods_mut().filter(|m| m.receiver == crate::dialect::MethodReceiver::Instance) {
             unreached(&mut m.body);
         }
     }
@@ -966,12 +966,12 @@ fn unconstructible_classes(app: &mut App, source_gem_classes: &crate::det::HashS
             continue;
         }
         let instance = |m: &crate::dialect::MethodDef| m.receiver == crate::dialect::MethodReceiver::Instance;
-        let mut inits = lc.methods.iter().filter(|m| instance(m) && m.name.as_str() == "initialize");
-        let (Some(init), None) = (inits.next(), inits.next()) else { continue };
+        let inits: Vec<_> = lc.methods().filter(|m| instance(m) && m.name.as_str() == "initialize").collect();
+        let [init] = inits[..] else { continue };
         if exits(&init.body) || !raises(&init.body) {
             continue;
         }
-        for m in lc.methods.iter_mut().filter(|m| instance(m)) {
+        for m in lc.methods_mut().filter(|m| instance(m)) {
             if m.name.as_str() != "initialize" {
                 unreached(&mut m.body);
                 continue;
@@ -1088,7 +1088,7 @@ pub(super) fn raise_undefined_capitalized_calls(app: &mut App) {
     let defined: crate::det::HashSet<String> = app
         .library_classes
         .iter()
-        .flat_map(|c| c.methods.iter().map(|m| m.name.as_str().to_string()))
+        .flat_map(|c| c.methods().map(|m| m.name.as_str().to_string()))
         .chain(app.models.iter().flat_map(|m| m.methods().map(|d| d.name.as_str().to_string())))
         .collect();
     fn visit(e: &mut Expr, owner: &str, class_side: Option<&str>, defined: &crate::det::HashSet<String>) {
@@ -1111,14 +1111,14 @@ pub(super) fn raise_undefined_capitalized_calls(app: &mut App) {
     }
     for lc in app.library_classes.iter_mut() {
         let owner = lc.name.0.as_str().to_string();
-        let gem = lc.methods.iter().any(|m| {
+        let gem = lc.methods().any(|m| {
             super::sources::path_of(m.name_span.file).is_some_and(|p| p.contains("/.roundhouse/source_gems/") || p.starts_with(".roundhouse/source_gems/"))
         });
         if !gem {
             continue;
         }
         let kind = if lc.is_module { "module" } else { "class" };
-        for m in lc.methods.iter_mut() {
+        for m in lc.methods_mut() {
             let class_side = (m.receiver == crate::dialect::MethodReceiver::Class).then_some(kind);
             visit(&mut m.body, &owner, class_side, &defined);
         }
@@ -1148,14 +1148,14 @@ mod tests {
         let gem_file = super::super::sources::register(".roundhouse/source_gems/shelf-1.0.0/lib/shelf.rb", BOX);
         let app_file = super::super::sources::register("lib/shelf/box.rb", BOX);
         let class = app.library_classes.iter_mut().find(|c| c.name.0.as_str() == "Shelf::Box").expect("Shelf::Box");
-        for m in &mut class.methods {
+        for m in class.methods_mut() {
             m.name_span.file = if m.name.as_str() == "pretty!" { gem_file } else { app_file };
         }
         app.gem_lock = Some(crate::gems::Lockfile::default());
         let code = source_gem_code(&app);
         mark(&mut app, &code, &|_| false, &[]);
         let class = app.library_classes.iter().find(|c| c.name.0.as_str() == "Shelf::Box").expect("Shelf::Box");
-        let body = |name: &str| format!("{:?}", class.methods.iter().find(|m| m.name.as_str() == name).expect(name).body);
+        let body = |name: &str| format!("{:?}", class.methods().find(|m| m.name.as_str() == name).expect(name).body);
         assert!(body("pretty!").contains("cannot load such file -- fancy_printer"), "{}", body("pretty!"));
         assert!(body("local_tag").contains("local_formatter") && !body("local_tag").contains("cannot load such file"), "{}", body("local_tag"));
     }
@@ -1173,14 +1173,14 @@ mod tests {
         let mut app = crate::ingest::ingest_app_from_tree(tree).expect("ingest");
         let gem_file = super::super::sources::register(".roundhouse/source_gems/shelf-1.0.0/lib/shelf/crate.rb", CRATE);
         let class = app.library_classes.iter_mut().find(|c| c.name.0.as_str() == "Shelf::Crate").expect("Shelf::Crate");
-        for m in &mut class.methods {
+        for m in class.methods_mut() {
             m.name_span.file = gem_file;
         }
         app.gem_lock = Some(crate::gems::Lockfile { specs: vec![("dry-core".to_string(), "1.2.0".to_string())], ..Default::default() });
         let code = source_gem_code(&app);
         mark(&mut app, &code, &|_| false, &[]);
         let class = app.library_classes.iter().find(|c| c.name.0.as_str() == "Shelf::Crate").expect("Shelf::Crate");
-        let body = format!("{:?}", class.methods.iter().find(|m| m.name.as_str() == "inflector").expect("inflector").body);
+        let body = format!("{:?}", class.methods().find(|m| m.name.as_str() == "inflector").expect("inflector").body);
         assert!(body.contains("cannot load such file -- dry/inflector"), "{body}");
     }
 }

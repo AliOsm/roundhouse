@@ -52,7 +52,7 @@ pub(super) fn fetch_method(spec: &ParamsSpec) -> MethodDef {
     let signatures = format!("class {owner}\n  def fetch: (String | Symbol, *untyped) -> untyped\nend\n");
     let mut method = crate::runtime_src::parse_library_with_rbs(source.as_bytes(), &signatures, "<params_fetch>")
         .expect("params fetch template")
-        .into_iter().flat_map(|class| class.methods)
+        .into_iter().flat_map(|class| class.into_methods())
         .next().expect("params fetch method");
     method.enclosing_class = Some(spec.class_id.0.clone());
     method
@@ -76,7 +76,7 @@ pub(super) fn merge_method(spec: &ParamsSpec) -> MethodDef {
     let signatures = format!("class {owner}\n  def merge: (untyped) -> Hash[String, untyped]\nend\n");
     let mut method = crate::runtime_src::parse_library_with_rbs(source.as_bytes(), &signatures, "<params_merge>")
         .expect("params merge template")
-        .into_iter().flat_map(|class| class.methods)
+        .into_iter().flat_map(|class| class.into_methods())
         .next().expect("params merge method");
     method.enclosing_class = Some(spec.class_id.0.clone());
     method
@@ -90,7 +90,7 @@ pub(super) fn require_method(spec: &ParamsSpec) -> MethodDef {
     let signatures = format!("class {owner}\n  def require: (Symbol) -> untyped\nend\n");
     let mut method = crate::runtime_src::parse_library_with_rbs(source.as_bytes(), &signatures, "<params_require>")
         .expect("params require template")
-        .into_iter().flat_map(|class| class.methods)
+        .into_iter().flat_map(|class| class.into_methods())
         .next().expect("params require method");
     method.enclosing_class = Some(spec.class_id.0.clone());
     method
@@ -322,7 +322,7 @@ end
     signatures.push_str("end\n");
     crate::runtime_src::parse_library_with_rbs(source.as_bytes(), &signatures, "<params_values>")
         .expect("typed permitted values template")
-        .into_iter().flat_map(|class| class.methods)
+        .into_iter().flat_map(|class| class.into_methods())
         .map(|mut method| {
             method.enclosing_class = Some(spec.class_id.0.clone());
             if matches!(method.name.as_str(), "delete" | "[]=" | "__rh_reverse_merge") {

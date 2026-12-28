@@ -52,7 +52,7 @@ fn assigned_ivars(lc: &LibraryClass) -> [std::collections::BTreeSet<String>; 2] 
         e.node.for_each_child(&mut |c| walk(c, out));
     }
     let mut out = [std::collections::BTreeSet::new(), std::collections::BTreeSet::new()];
-    for m in &lc.methods {
+    for m in lc.methods() {
         let side = &mut out[(m.receiver == MethodReceiver::Class) as usize];
         walk(&m.body, side);
         for p in &m.params {
@@ -121,7 +121,7 @@ pub(super) fn as_declared<'a>(lc: &'a LibraryClass, app: &crate::App) -> std::bo
         held.iter().find(|(m, p, _)| *m == method && *p == param).map(|(_, _, ty)| ty.clone())
     };
     let mut out = lc.into_owned();
-    for method in out.methods.iter_mut().filter(|m| m.receiver == MethodReceiver::Instance) {
+    for method in out.methods_mut().filter(|m| m.receiver == MethodReceiver::Instance) {
         // A method nothing was inferred of (`initialize(subject, record, args)`) has no signature to fill in.
         let mut f = match &method.signature {
             Some(Ty::Fn(f)) => (**f).clone(),
@@ -171,7 +171,7 @@ pub(super) fn with_untyped_slots<'a>(lc: &'a LibraryClass, app: &crate::App) -> 
         }
     }
     let mut out = Cow::Borrowed(lc);
-    for (at, m) in lc.methods.iter().enumerate() {
+    for (at, m) in lc.methods().enumerate() {
         let Some(Ty::Fn(f)) = &m.signature else { continue };
         let mut slots = marked(m.receiver, m);
         // A helper module's `def` is emitted as `def self.`.
@@ -190,7 +190,7 @@ pub(super) fn with_untyped_slots<'a>(lc: &'a LibraryClass, app: &crate::App) -> 
             }
         }
         f.params = params.into();
-        out.to_mut().methods[at].signature = Some(Ty::Fn(f.into()));
+        out.to_mut().method_at_mut(at).signature = Some(Ty::Fn(f.into()));
     }
     out
 }
@@ -207,7 +207,7 @@ fn with_module_self_params_untyped<'a>(
             && matches!(&m.signature, Some(Ty::Fn(f)) if f.params.iter().any(|p| is_class_object(&p.ty)))
     };
     // Not a walk of the app for every class: few declare such a parameter.
-    if !lc.methods.iter().any(takes_class) {
+    if !lc.methods().any(takes_class) {
         return std::borrow::Cow::Borrowed(lc);
     }
     // The position `self` takes, or none where a splat ahead of it moves it.
@@ -224,7 +224,7 @@ fn with_module_self_params_untyped<'a>(
     }
     let mut passed = Vec::new();
     for module in app.library_classes.iter().filter(|m| m.is_module) {
-        for method in module.methods.iter().filter(|m| m.receiver == MethodReceiver::Instance) {
+        for method in module.methods().filter(|m| m.receiver == MethodReceiver::Instance) {
             walk(&method.body, &lc.name, &mut passed);
         }
     }
@@ -232,7 +232,7 @@ fn with_module_self_params_untyped<'a>(
         return std::borrow::Cow::Borrowed(lc);
     }
     let mut out = lc.clone();
-    for method in out.methods.iter_mut().filter(|m| m.receiver == MethodReceiver::Class) {
+    for method in out.methods_mut().filter(|m| m.receiver == MethodReceiver::Class) {
         let Some(Ty::Fn(f)) = &method.signature else { continue };
         let mut f = (**f).clone();
         let mut params = f.params.to_vec();
@@ -261,11 +261,11 @@ fn with_views_untyped<'a>(lc: &'a LibraryClass) -> Cow<'a, LibraryClass> {
     let of_view = |m: &MethodDef| {
         matches!(&m.signature, Some(Ty::Fn(f)) if holds_view(&f.ret) || f.params.iter().any(|p| holds_view(&p.ty)))
     };
-    if !lc.methods.iter().any(of_view) {
+    if !lc.methods().any(of_view) {
         return Cow::Borrowed(lc);
     }
     let mut out = lc.clone();
-    for method in out.methods.iter_mut().filter(|m| of_view(m)) {
+    for method in out.methods_mut().filter(|m| of_view(m)) {
         let Some(Ty::Fn(f)) = &method.signature else { continue };
         let mut f = (**f).clone();
         let mut params = f.params.to_vec();
@@ -374,13 +374,13 @@ fn render_class(
     let body_pad = "  ".repeat(depth);
 
     if let Some((members, _)) = lc.data_define() {
-        if !lc.methods.iter().any(|m| m.receiver == MethodReceiver::Class && m.name.as_str() == "new") {
+        if !lc.methods().any(|m| m.receiver == MethodReceiver::Class && m.name.as_str() == "new") {
             writeln!(s, "{body_pad}def self.new: (*untyped, **untyped) -> instance").unwrap();
         }
         // A `def` in the `Data.define` block replaces the reader, and RBS
         // rejects a second declaration of one method.
         let defined = |member: &crate::ident::Symbol| {
-            lc.methods.iter().any(|m| m.receiver == MethodReceiver::Instance && m.name == *member)
+            lc.methods().any(|m| m.receiver == MethodReceiver::Instance && m.name == *member)
         };
         for member in members.iter().filter(|member| !defined(member)) {
             writeln!(s, "{body_pad}def `{}`: () -> untyped", member.as_str()).unwrap();
@@ -390,7 +390,7 @@ fn render_class(
     for inc in lc.includes() {
         writeln!(s, "{body_pad}include {}", type_name(inc.0.as_str(), &segments)).unwrap();
     }
-    if lc.has_includes() && !lc.methods.is_empty() {
+    if lc.has_includes() && lc.has_methods() {
         writeln!(s).unwrap();
     }
 
@@ -401,8 +401,8 @@ fn render_class(
 
     let previous = ASSIGNED_IVARS.with(|a| a.replace(Some(assigned_ivars(lc))));
     let previous_widened = WIDENED_RETURNS.with(|w| w.replace(Some(widened_returns(lc))));
-    for (index, m) in lc.methods.iter().enumerate() {
-        if lc.data_define().is_some() && lc.methods[index + 1..].iter().any(|later| later.name == m.name && later.receiver == m.receiver) { continue; }
+    for (index, m) in lc.methods().enumerate() {
+        if lc.data_define().is_some() && lc.methods().skip(index + 1).any(|later| later.name == m.name && later.receiver == m.receiver) { continue; }
         let line = render_method(m, &segments);
         let visibility = if lc.data_define().is_some() && m.visibility != MethodVisibility::Public { "private " } else { "" };
         writeln!(s, "{body_pad}{visibility}{line}").unwrap();
@@ -437,7 +437,7 @@ fn render_data_factory(s: &mut String, owner: &LibraryClass, name: &str, value: 
     writeln!(s, "{pad}  def self.new: (*untyped, **untyped) -> instance").unwrap();
     for member in members {
         if factory.is_some_and(|class| {
-            class.methods.iter().any(|method| {
+            class.methods().any(|method| {
                 method.receiver == MethodReceiver::Instance && method.name.as_str() == member
             })
         }) {
@@ -447,7 +447,7 @@ fn render_data_factory(s: &mut String, owner: &LibraryClass, name: &str, value: 
     }
     if let Some(factory) = factory {
         let enclosing: Vec<_> = factory.name.0.as_str().split("::").collect();
-        for method in &factory.methods {
+        for method in factory.methods() {
             // RBS has no protected visibility; private is the conservative
             // representation for both non-public Ruby instance visibilities.
             let visibility = match method.visibility {
@@ -615,14 +615,13 @@ fn answers_an_untyped_parameter(m: &MethodDef) -> bool {
 fn widened_returns(lc: &LibraryClass) -> std::collections::BTreeSet<(bool, String)> {
     let side = |m: &MethodDef| m.receiver == MethodReceiver::Class;
     let mut out: std::collections::BTreeSet<(bool, String)> = lc
-        .methods
-        .iter()
+        .methods()
         .filter(|m| answers_an_untyped_parameter(m))
         .map(|m| (side(m), m.name.as_str().to_string()))
         .collect();
     loop {
         let mut grew = false;
-        for m in &lc.methods {
+        for m in lc.methods() {
             let key = (side(m), m.name.as_str().to_string());
             if out.contains(&key) {
                 continue;

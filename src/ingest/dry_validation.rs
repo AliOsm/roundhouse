@@ -297,7 +297,7 @@ pub(super) fn lower_dry_validation(
             let methods: HashSet<String> = chain_of(&name)
                 .iter()
                 .filter_map(|n| app.library_classes.iter().find(|lc| lc.name.0.as_str() == n))
-                .flat_map(|lc| lc.methods.iter().map(|m| m.name.as_str().to_string()))
+                .flat_map(|lc| lc.methods().map(|m| m.name.as_str().to_string()))
                 .collect();
             match read_contract(lc, &cx, &schemas_all, &methods) {
                 Ok(contract) => {
@@ -362,7 +362,7 @@ pub(super) fn lower_dry_validation(
         let methods: HashSet<String> = chain
             .iter()
             .filter_map(|n| app.library_classes.iter().find(|lc| lc.name.0.as_str() == n))
-            .flat_map(|lc| lc.methods.iter().map(|m| m.name.as_str().to_string()))
+            .flat_map(|lc| lc.methods().map(|m| m.name.as_str().to_string()))
             .collect();
         generated.push((name.clone(), contract_source(name, &schema, &rules, &methods, &messages, &mut used)));
     }
@@ -403,8 +403,8 @@ pub(super) fn lower_dry_validation(
         lc.retain_calls(|call| !is_schema_definition(call) && !is_rule(call));
         if let Some(methods) = built.remove(&name) {
             let mut methods = methods;
-            methods.append(&mut lc.methods);
-            lc.methods = methods;
+            methods.append(&mut lc.take_methods());
+            lc.set_methods(methods);
             lc.origin = Some(LibraryClassOrigin::DryValidation);
         }
         if let Some(Some(parent)) = parent_of.get(&name) {
@@ -1966,7 +1966,7 @@ fn parse_methods(owner: &str, source: &str) -> Option<Vec<crate::dialect::Method
             message: "Dry::Validation lowering did not parse".into(),
         });
     }
-    Some(classes?.into_iter().flat_map(|c| c.methods).collect())
+    Some(classes?.into_iter().flat_map(|c| c.into_methods()).collect())
 }
 
 fn parse_expr(source: &str) -> Option<Expr> {
