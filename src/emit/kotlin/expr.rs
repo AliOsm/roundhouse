@@ -177,13 +177,10 @@ fn nil_test_prop(e: &Expr) -> Option<String> {
     None
 }
 
-/// Collect the props an `if` condition proves non-null in each branch:
-/// `then_nn` (the cond holds) and `else_nn` (it doesn't). Handles
-/// `!prop.nil?` (→ then), `prop.nil?` (→ else), and `&&` of such.
-fn guarded_nonnull(cond: &Expr, then_nn: &mut Vec<String>, else_nn: &mut Vec<String>) {
+fn negated_operand(cond: &Expr) -> Option<&Expr> {
     // Logical-not has two IR shapes: `Send{recv:None, "!", [x]}` and the
     // postfix `Send{recv:Some(x), "!", []}`. Extract the negated operand.
-    let negated = match &*cond.node {
+    match &*cond.node {
         ExprNode::Send { recv: None, method, args, .. }
             if method.as_str() == "!" && args.len() == 1 =>
         {
@@ -195,7 +192,14 @@ fn guarded_nonnull(cond: &Expr, then_nn: &mut Vec<String>, else_nn: &mut Vec<Str
             Some(r)
         }
         _ => None,
-    };
+    }
+}
+
+/// Collect the props an `if` condition proves non-null in each branch:
+/// `then_nn` (the cond holds) and `else_nn` (it doesn't). Handles
+/// `!prop.nil?` (→ then), `prop.nil?` (→ else), and `&&` of such.
+fn guarded_nonnull(cond: &Expr, then_nn: &mut Vec<String>, else_nn: &mut Vec<String>) {
+    let negated = negated_operand(cond);
     if let Some(inner) = negated {
         if let Some(n) = nil_test_prop(inner) {
             then_nn.push(n);
@@ -914,13 +918,31 @@ fn indent(s: &str) -> String {
 /// A Ruby argument typed as Any? cannot be used directly as a Kotlin
 /// Boolean. Only nil and false fail the test, even for zero or empty text.
 fn emit_condition(cond: &Expr) -> String {
-    let value = emit_expr(cond);
-    if matches!(cond.ty, None | Some(crate::ty::Ty::Untyped | crate::ty::Ty::Var { .. }))
-        && matches!(&*cond.node, ExprNode::Var { name, .. } if is_param(name.as_str()))
-    {
-        return format!("{value} != null && {value} != false");
+    // Keep the normal expression renderer for entirely typed conditions.
+    fn dynamic(e: &Expr) -> Option<String> {
+        if let Some(inner) = negated_operand(e) {
+            return dynamic(inner).map(|test| format!("!({test})"));
+        }
+        if let ExprNode::BoolOp { op, left, right, .. } = &*e.node {
+            let (l, r) = (dynamic(left), dynamic(right));
+            if l.is_none() && r.is_none() {
+                return None;
+            }
+            let operator = match op { BoolOpKind::And => "&&", BoolOpKind::Or => "||" };
+            let l = l.unwrap_or_else(|| emit_expr(left));
+            let r = r.unwrap_or_else(|| emit_expr(right));
+            return Some(format!("(({l}) {operator} ({r}))"));
+        }
+        if matches!(e.ty, None | Some(crate::ty::Ty::Untyped | crate::ty::Ty::Var { .. }))
+            && matches!(&*e.node, ExprNode::Var { name, .. } if is_param(name.as_str()))
+        {
+            // Calling equals(false) on a Ruby object could run arbitrary user code.
+            let value = emit_expr(e);
+            return Some(format!("({value} != null && ({value} as? Boolean) != false)"));
+        }
+        None
     }
-    value
+    dynamic(cond).unwrap_or_else(|| emit_expr(cond))
 }
 
 fn is_empty_branch(e: &Expr) -> bool {
@@ -936,9 +958,11 @@ fn emit_node(n: &ExprNode, e: &Expr) -> String {
         // field reads through `.get()`.
         ExprNode::Ivar { name } => {
             let n = camel(name.as_str());
+            let shadowed = is_param(name.as_str()) || DECLARED.with_borrow(|names| names.contains(&n));
             let read = if is_object_tl_field(&n) {
-                format!("{n}.get()")
-            } else if is_param(name.as_str()) || DECLARED.with_borrow(|names| names.contains(&n)) {
+                let owner = if shadowed { "this." } else { "" };
+                format!("{owner}{n}.get()")
+            } else if shadowed {
                 // Both parameters and local declarations shadow the bare property.
                 format!("this.{}", nonnull_read(n))
             } else {

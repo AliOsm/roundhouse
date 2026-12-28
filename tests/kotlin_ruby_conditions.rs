@@ -20,6 +20,20 @@ class Marker
       value
     end
   end
+  def compound(flag, other)
+    if !flag || (flag && other)
+      1
+    else
+      0
+    end
+  end
+end
+module Store
+  def self.read
+    @slots = 7
+    slots = 9
+    @slots
+  end
 end
 "#,
         r#"
@@ -27,19 +41,37 @@ class Marker
   @value: Integer
   def initialize: (Integer value) -> void
   def select: (untyped flag) -> Integer
+  def compound: (untyped flag, untyped other) -> Integer
+end
+module Store
+  def self.read: () -> Integer
 end
 "#,
         "marker.rb",
     )
     .unwrap();
-    kotlin::emit_library_class_result(&classes[0]).unwrap()
+    classes
+        .iter()
+        .map(|c| kotlin::emit_library_class_result(c).unwrap())
+        .collect()
 }
 
 #[test]
 fn dynamic_argument_uses_ruby_truth_and_local_does_not_hide_field() {
     let code = generated();
-    assert!(code.contains("flag != null && flag != false"), "{code}");
-    assert!(code.contains("this.value"), "{code}");
+    let select = code
+        .split_once("fun select(")
+        .unwrap()
+        .1
+        .split("fun compound(")
+        .next()
+        .unwrap();
+    assert!(
+        select.contains("flag != null && (flag as? Boolean) != false"),
+        "{code}"
+    );
+    assert!(select.contains("this.value"), "{code}");
+    assert!(code.contains("this.slots.get()"), "{code}");
 }
 
 #[test]
@@ -56,6 +88,14 @@ fun main() {
     check(marker.select(true) == 7L)
     check(marker.select(0L) == 7L)
     check(marker.select("") == 7L)
+    val tricky = object {
+        override fun equals(other: Any?) = error("truthiness must not call equals")
+    }
+    check(marker.select(tricky) == 7L)
+    check(marker.compound(false, null) == 1L)
+    check(marker.compound(0L, false) == 0L)
+    check(marker.compound("", tricky) == 1L)
+    check(Store.read() == 7L)
 }
 "#,
     );
