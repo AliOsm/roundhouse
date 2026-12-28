@@ -3105,7 +3105,27 @@ pub fn build_assoc_registry(models: &[Model]) -> AssocRegistry {
                         );
                     }
                     let owner_key = a.owner_key();
-                    if let Some(bt) = automatic_inverse(models, m, a) {
+                    let explicit_ctor_inverse = if as_interface.is_none() && owner_key.as_str() == "id" {
+                        explicit_inverse(models, m, a).filter(|inv| {
+                            models.iter().find(|tm| &tm.name == target).is_some_and(|tm| {
+                                tm.associations().any(|ta| {
+                                    matches!(
+                                        ta,
+                                        Association::BelongsTo {
+                                            name: bt,
+                                            foreign_key: bt_fk,
+                                            polymorphic: false,
+                                            primary_key: None,
+                                            ..
+                                        } if bt == inv && bt_fk == foreign_key
+                                    )
+                                })
+                            })
+                        })
+                    } else {
+                        None
+                    };
+                    if let Some(bt) = explicit_ctor_inverse.or_else(|| automatic_inverse(models, m, a)) {
                         reg.has_many_inverse.insert((m.name.clone(), name.clone()), bt);
                     }
                     if m.methods().any(|d| d.name.as_str() == format!("__hold_{name}")) {
