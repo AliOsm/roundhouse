@@ -35,6 +35,33 @@ const AUDITOR_PATH: [&str; 3] = ["Audited", "Auditor", "AuditedInstanceMethods"]
 const REDACTED_PATH: [&str; 4] = ["Audited", "Auditor", "AuditedInstanceMethods", "REDACTED"];
 const EVENTS: [&str; 4] = ["create", "update", "touch", "destroy"];
 
+fn splice_before_data_section(bytes: &mut Vec<u8>, insert_at: usize, snippet: &str) {
+    let mut chunk = Vec::with_capacity(snippet.len() + 1);
+    if insert_at > 0 && bytes[insert_at - 1] != b'\n' {
+        chunk.push(b'\n');
+    }
+    chunk.extend_from_slice(snippet.as_bytes());
+    bytes.splice(insert_at..insert_at, chunk);
+}
+
+fn lossy_constant_id(id: &ruby_prism::ConstantId<'_>) -> String {
+    String::from_utf8_lossy(id.as_slice()).into_owned()
+}
+
+fn lossy_constant_path(node: &ruby_prism::Node<'_>) -> Option<Vec<String>> {
+    if let Some(c) = node.as_constant_read_node() {
+        return Some(vec![lossy_constant_id(&c.name())]);
+    }
+    if let Some(p) = node.as_constant_path_node() {
+        let mut out = p.parent().and_then(|n| lossy_constant_path(&n)).unwrap_or_default();
+        if let Some(id) = p.name() {
+            out.push(lossy_constant_id(&id));
+        }
+        return Some(out);
+    }
+    None
+}
+
 /// The gem's model, for an app that has its table and no file of that name: its body as a concern, and the class that has it.
 /// That is the app's own where `audit_class` names one (`class ShopAudit < Audited::Audit`), whose superclass is then the
 /// concern. Not a subclass of the gem's: the rows are its, and a subclass of a model has no scopes here.
@@ -49,20 +76,15 @@ pub(super) fn model_files<V: crate::vfs::Vfs + ?Sized>(vfs: &V, dir: &Path, lock
     } else if let Ok(mut bytes) = vfs.read(&auditor_instance_methods) {
         let existing = AuditorInstanceMethods::of(&bytes);
         if !existing.defines_redacted {
+            let append_at = existing.data_section_start.unwrap_or(bytes.len());
             if existing.defines_redacted_conditionally {
-                if !bytes.ends_with(b"\n") {
-                    bytes.push(b'\n');
-                }
-                bytes.extend_from_slice(AUDITOR_FALLBACK.as_bytes());
+                splice_before_data_section(&mut bytes, append_at, AUDITOR_FALLBACK);
             } else if let Some(insert_at) = existing.module_header_end {
                 // On the module header's line, so what follows keeps its line numbers.
                 let splice = format!("; {REDACTED_DECL}");
                 bytes.splice(insert_at..insert_at, splice.into_bytes());
             } else {
-                if !bytes.ends_with(b"\n") {
-                    bytes.push(b'\n');
-                }
-                bytes.extend_from_slice(AUDITOR.as_bytes());
+                splice_before_data_section(&mut bytes, append_at, AUDITOR);
             }
             out.push((auditor_instance_methods, bytes));
         }
@@ -94,25 +116,50 @@ pub(super) fn model_files<V: crate::vfs::Vfs + ?Sized>(vfs: &V, dir: &Path, lock
 
 /// Checks an app-supplied `audited/auditor/audited_instance_methods.rb` for a `REDACTED` assignment
 /// and locates the `Audited::Auditor::AuditedInstanceMethods` header when splicing the default.
-#[derive(Default)]
 struct AuditorInstanceMethods {
     scope: Vec<String>,
+    bound_in_scope: Vec<crate::det::HashSet<String>>,
     conditional_depth: usize,
     defines_redacted: bool,
     defines_redacted_conditionally: bool,
     module_header_end: Option<usize>,
+    data_section_start: Option<usize>,
+}
+
+impl Default for AuditorInstanceMethods {
+    fn default() -> Self {
+        Self {
+            scope: Vec::new(),
+            bound_in_scope: vec![crate::det::HashSet::default()],
+            conditional_depth: 0,
+            defines_redacted: false,
+            defines_redacted_conditionally: false,
+            module_header_end: None,
+            data_section_start: None,
+        }
+    }
 }
 
 impl AuditorInstanceMethods {
     fn of(bytes: &[u8]) -> Self {
-        let mut found = Self::default();
-        ruby_prism::Visit::visit(&mut found, &ruby_prism::parse(bytes).node());
+        let parsed = ruby_prism::parse(bytes);
+        let mut found = Self {
+            data_section_start: parsed.data_loc().map(|loc| loc.start_offset()),
+            ..Self::default()
+        };
+        ruby_prism::Visit::visit(&mut found, &parsed.node());
         found
     }
 
     fn at_target_module(&self) -> bool {
         self.scope.len() == AUDITOR_PATH.len()
             && self.scope.iter().zip(AUDITOR_PATH).all(|(a, b)| a == b)
+    }
+
+    fn record_binding(&mut self, name: String) {
+        if let Some(frame) = self.bound_in_scope.last_mut() {
+            frame.insert(name);
+        }
     }
 
     fn record_redacted_write(&mut self) {
@@ -127,13 +174,20 @@ impl AuditorInstanceMethods {
         if rooted {
             return segs.len() == target.len() && segs.iter().zip(target).all(|(a, b)| a == b);
         }
+        let Some(first) = segs.first() else {
+            return false;
+        };
         // Ruby looks up the leading segment of a qualified path in enclosing lexical scopes
-        // from innermost to outermost, then at top level.
+        // from innermost to outermost, stopping at the first enclosing scope that binds it,
+        // and falling back to top level only if no enclosing scope binds it.
         for prefix_len in (0..=self.scope.len()).rev() {
             if prefix_len + segs.len() == target.len()
                 && self.scope[..prefix_len].iter().chain(segs.iter()).zip(target).all(|(a, b)| a == b)
             {
                 return true;
+            }
+            if prefix_len > 0 && self.bound_in_scope.get(prefix_len).is_some_and(|frame| frame.contains(first)) {
+                return false;
             }
         }
         false
@@ -143,56 +197,71 @@ impl AuditorInstanceMethods {
         if super::util::constant_path_has_value_parent(path_node) {
             return false;
         }
-        let Some(segs) = super::util::constant_path_of(&path_node.as_node()) else {
+        let Some(segs) = lossy_constant_path(&path_node.as_node()) else {
             return false;
         };
         let rooted = super::util::constant_path_is_rooted(path_node);
         self.resolves_lexically_to(&segs, rooted, &REDACTED_PATH)
     }
 
-    fn push_scope(&mut self, node: &ruby_prism::Node<'_>) -> Option<Vec<String>> {
+    fn push_scope(&mut self, node: &ruby_prism::Node<'_>) -> Option<(Vec<String>, usize)> {
         if node.as_constant_path_node().is_some_and(|p| super::util::constant_path_has_value_parent(&p)) {
             return None;
         }
-        let segs = super::util::constant_path_of(node)?;
-        let prev = self.scope.clone();
+        let segs = lossy_constant_path(node)?;
+        let prev_scope = self.scope.clone();
+        let prev_bound_len = self.bound_in_scope.len();
         let rooted = node.as_constant_path_node().is_some_and(|p| super::util::constant_path_is_rooted(&p));
+        if !rooted && segs.len() == 1 {
+            self.record_binding(segs[0].clone());
+        }
         if rooted {
             self.scope = segs;
+            self.bound_in_scope.resize_with(self.scope.len() + 1, Default::default);
         } else if segs.len() > 1 && self.resolves_lexically_to(&segs, false, &AUDITOR_PATH) {
             self.scope = AUDITOR_PATH.iter().map(|s| (*s).to_string()).collect();
+            self.bound_in_scope.resize_with(self.scope.len() + 1, Default::default);
         } else {
-            self.scope.extend(segs);
+            self.scope.extend(segs.iter().cloned());
+            for _ in 0..segs.len() {
+                self.bound_in_scope.push(Default::default());
+            }
         }
-        Some(prev)
+        Some((prev_scope, prev_bound_len))
+    }
+
+    fn pop_scope(&mut self, saved: Option<(Vec<String>, usize)>) {
+        if let Some((prev_scope, prev_bound_len)) = saved {
+            self.scope = prev_scope;
+            self.bound_in_scope.truncate(prev_bound_len);
+        }
     }
 }
 
 impl<'pr> ruby_prism::Visit<'pr> for AuditorInstanceMethods {
     fn visit_module_node(&mut self, node: &ruby_prism::ModuleNode<'pr>) {
-        let prev = self.push_scope(&node.constant_path());
+        let saved = self.push_scope(&node.constant_path());
         if self.at_target_module() && self.conditional_depth == 0 && self.module_header_end.is_none() {
             self.module_header_end = Some(node.constant_path().location().end_offset());
         }
         ruby_prism::visit_module_node(self, node);
-        if let Some(prev) = prev {
-            self.scope = prev;
-        }
+        self.pop_scope(saved);
     }
 
     fn visit_class_node(&mut self, node: &ruby_prism::ClassNode<'pr>) {
-        let prev = self.push_scope(&node.constant_path());
+        let saved = self.push_scope(&node.constant_path());
         ruby_prism::visit_class_node(self, node);
-        if let Some(prev) = prev {
-            self.scope = prev;
-        }
+        self.pop_scope(saved);
     }
 
     fn visit_singleton_class_node(&mut self, node: &ruby_prism::SingletonClassNode<'pr>) {
-        let prev = self.scope.clone();
+        let prev_scope = self.scope.clone();
+        let prev_bound_len = self.bound_in_scope.len();
         self.scope.push("<singleton>".to_string());
+        self.bound_in_scope.push(Default::default());
         ruby_prism::visit_singleton_class_node(self, node);
-        self.scope = prev;
+        self.scope = prev_scope;
+        self.bound_in_scope.truncate(prev_bound_len);
     }
 
     fn visit_if_node(&mut self, node: &ruby_prism::IfNode<'pr>) {
@@ -219,6 +288,30 @@ impl<'pr> ruby_prism::Visit<'pr> for AuditorInstanceMethods {
         self.conditional_depth -= 1;
     }
 
+    fn visit_and_node(&mut self, node: &ruby_prism::AndNode<'pr>) {
+        self.conditional_depth += 1;
+        ruby_prism::visit_and_node(self, node);
+        self.conditional_depth -= 1;
+    }
+
+    fn visit_or_node(&mut self, node: &ruby_prism::OrNode<'pr>) {
+        self.conditional_depth += 1;
+        ruby_prism::visit_or_node(self, node);
+        self.conditional_depth -= 1;
+    }
+
+    fn visit_while_node(&mut self, node: &ruby_prism::WhileNode<'pr>) {
+        self.conditional_depth += 1;
+        ruby_prism::visit_while_node(self, node);
+        self.conditional_depth -= 1;
+    }
+
+    fn visit_until_node(&mut self, node: &ruby_prism::UntilNode<'pr>) {
+        self.conditional_depth += 1;
+        ruby_prism::visit_until_node(self, node);
+        self.conditional_depth -= 1;
+    }
+
     fn visit_def_node(&mut self, node: &ruby_prism::DefNode<'pr>) {
         self.conditional_depth += 1;
         ruby_prism::visit_def_node(self, node);
@@ -238,21 +331,27 @@ impl<'pr> ruby_prism::Visit<'pr> for AuditorInstanceMethods {
     }
 
     fn visit_constant_write_node(&mut self, node: &ruby_prism::ConstantWriteNode<'pr>) {
-        if self.at_target_module() && super::util::constant_id_str(&node.name()) == "REDACTED" {
+        let name = lossy_constant_id(&node.name());
+        self.record_binding(name.clone());
+        if self.at_target_module() && name == "REDACTED" {
             self.record_redacted_write();
         }
         ruby_prism::visit_constant_write_node(self, node);
     }
 
     fn visit_constant_or_write_node(&mut self, node: &ruby_prism::ConstantOrWriteNode<'pr>) {
-        if self.at_target_module() && super::util::constant_id_str(&node.name()) == "REDACTED" {
+        let name = lossy_constant_id(&node.name());
+        self.record_binding(name.clone());
+        if self.at_target_module() && name == "REDACTED" {
             self.record_redacted_write();
         }
         ruby_prism::visit_constant_or_write_node(self, node);
     }
 
     fn visit_constant_target_node(&mut self, node: &ruby_prism::ConstantTargetNode<'pr>) {
-        if self.at_target_module() && super::util::constant_id_str(&node.name()) == "REDACTED" {
+        let name = lossy_constant_id(&node.name());
+        self.record_binding(name.clone());
+        if self.at_target_module() && name == "REDACTED" {
             self.record_redacted_write();
         }
         ruby_prism::visit_constant_target_node(self, node);
@@ -280,7 +379,7 @@ impl<'pr> ruby_prism::Visit<'pr> for AuditorInstanceMethods {
                     if parent.as_constant_path_node().is_some_and(|cp| super::util::constant_path_has_value_parent(&cp)) {
                         None
                     } else {
-                        super::util::constant_path_of(&parent).map(|segs| {
+                        lossy_constant_path(&parent).map(|segs| {
                             let rooted = parent.as_constant_path_node().is_some_and(|cp| super::util::constant_path_is_rooted(&cp));
                             (segs, rooted)
                         })
@@ -288,7 +387,7 @@ impl<'pr> ruby_prism::Visit<'pr> for AuditorInstanceMethods {
                 }
             };
             if let Some((mut segs, rooted)) = resolved {
-                segs.push(super::util::constant_id_str(&name).to_string());
+                segs.push(lossy_constant_id(&name));
                 if self.resolves_lexically_to(&segs, rooted, &REDACTED_PATH) {
                     self.record_redacted_write();
                 }
@@ -959,10 +1058,26 @@ mod tests {
     }
 
     #[test]
-    fn non_utf8_existing_file_still_receives_redacted_without_corrupting_bytes() {
-        let src = b"# encoding: ISO-8859-1\n# caf\xe9\nmodule Audited\n  module Auditor\n    module AuditedInstanceMethods\n    end\n  end\nend\n";
+    fn non_utf8_existing_file_and_constant_names_do_not_panic() {
+        let src = b"# encoding: ISO-8859-1\n# caf\xe9\nclass CAF\xc9; end\nmodule Audited\n  module Auditor\n    module AuditedInstanceMethods\n    end\n  end\nend\n";
         let got = synthesized_auditor(src).expect("should splice default into raw bytes");
         assert!(got.windows(4).any(|w| w == b"caf\xe9"), "original non-UTF-8 bytes should stay intact");
+        assert!(got.windows(4).any(|w| w == b"CAF\xc9"), "non-UTF-8 constant name should stay intact");
         assert!(got.windows(REDACTED_DECL.len()).any(|w| w == REDACTED_DECL.as_bytes()));
+    }
+
+    #[test]
+    fn fallback_is_inserted_before_end_data_section_and_handles_short_circuit_and_rebound_scope() {
+        let with_end = b"module Audited\n  module Auditor\n    module AuditedInstanceMethods\n      ENV[\"CUSTOM\"] && (REDACTED = \"[COND]\")\n    end\n  end\nend\n__END__\ndata payload\n";
+        let got = String::from_utf8(synthesized_auditor(with_end).expect("should insert fallback before __END__")).unwrap();
+        let fallback_pos = got.find("REDACTED ||= \"[REDACTED]\"").expect("missing fallback");
+        let end_pos = got.find("__END__").expect("missing __END__");
+        assert!(fallback_pos < end_pos, "fallback must appear before __END__:\n{got}");
+
+        let rebound = b"module Wrapper\n  Audited = Other\n  Audited::Auditor::AuditedInstanceMethods::REDACTED ||= \"x\"\nend\n__END__\ntrailing\n";
+        let got_rebound = String::from_utf8(synthesized_auditor(rebound).expect("rebound Audited must not suppress top-level default")).unwrap();
+        let decl_pos = got_rebound.find("REDACTED = \"[REDACTED]\"").expect("missing default");
+        let end_pos = got_rebound.find("__END__").expect("missing __END__");
+        assert!(decl_pos < end_pos, "default must appear before __END__:\n{got_rebound}");
     }
 }
