@@ -91,6 +91,7 @@ pub(crate) mod alias_attribute;
 pub(crate) mod database_ownership;
 pub(crate) mod store_accessor;
 pub(crate) mod database_yml;
+mod storage_yml;
 pub mod sidekiq_yml;
 pub mod cable_yml;
 pub(crate) mod config_for;
@@ -99,6 +100,7 @@ mod action_controller_caching_config;
 mod json_response_config;
 mod active_job_config;
 mod caches_page;
+mod variant_templates;
 mod rescue_from_lists;
 mod autoload_setup;
 mod boot_program;
@@ -119,6 +121,8 @@ mod controller_delegates;
 mod active_model_super;
 mod prepended_module;
 mod queue_adapter_reader;
+mod recurring_task_api;
+pub(crate) use model_callbacks::is_enqueue_callback;
 mod included_blocks;
 mod library_concern_items;
 mod hook_redefinition;
@@ -259,7 +263,10 @@ pub mod time_tag;
 mod visibility;
 
 pub use app::{ingest_app, ingest_app_from_tree, ingest_app_with_vfs};
-pub use concern_accessors::{defer as defer_accessor_surface, DeferredAccessorSurface};
+pub use concern_accessors::{
+    defer as defer_accessor_surface, defer_with as defer_accessor_surface_with,
+    AccessorSurfaceCheck, DeferredAccessorSurface, ObservedAccessorSurfaces,
+};
 pub use puma_boot::preserve_config as preserve_puma_config;
 pub use pagy::locked_before_43 as pagy_locked_before_43;
 pub use pagy::locked_major as pagy_locked_major;

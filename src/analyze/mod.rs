@@ -44,6 +44,7 @@ pub(crate) use body::{ConstResolver, ConstResolverTask, definition_index, has_am
 pub use body::DefinitionIndex;
 pub use body::PreparedConstResolver;
 pub mod async_color;
+mod attr_writes;
 pub mod attribution;
 pub mod preload;
 pub mod block_refine;
@@ -335,11 +336,11 @@ impl Analyzer {
             .filter(|m| m.receiver == crate::dialect::MethodReceiver::Instance && m.name.as_str().ends_with("_ids"))
             .map(|m| m.name.clone())
             .collect();
-        let module_include_map: HashMap<&ClassId, &Vec<ClassId>> = app
+        let module_include_map: HashMap<&ClassId, Vec<ClassId>> = app
             .library_classes
             .iter()
             .filter(|lc| lc.is_module)
-            .map(|lc| (&lc.name, &lc.includes))
+            .map(|lc| (&lc.name, lc.cloned_includes()))
             .collect();
 
         // Parent links for the AR-descent walk, built once: a model's
@@ -1451,7 +1452,7 @@ impl Analyzer {
             seen: &mut crate::det::HashSet<ClassId>,
         ) -> bool {
             for class in defs {
-                for inc in &class.includes {
+                for inc in class.includes() {
                     if !seen.insert(inc.clone()) {
                         continue;
                     }
@@ -1920,7 +1921,8 @@ impl Analyzer {
         // An unresolvable include is a load-time error, not an open method
         // surface. Keep it in the class-body ledger even when no method is called.
         for class in &mut app.library_classes {
-            for (i, included) in class.includes.iter().enumerate() {
+            let listed = class.cloned_includes();
+            for (i, included) in listed.iter().enumerate() {
                 let known = self.classes.contains_key(included)
                     || body::RUBY_TOP_LEVEL.contains(&included.0.as_str())
                     || (class.is_module && in_every_record(included.0.as_str()))
@@ -1940,7 +1942,7 @@ impl Analyzer {
                 // The call's own span, carried alongside `includes` since
                 // #58 — `Span::synthetic()` when ingest didn't record one
                 // (an older cache, or a lowering-synthesized class).
-                let span = class.include_spans.get(i).copied().unwrap_or_default();
+                let span = class.include_spans().nth(i).copied().unwrap_or_default();
                 let mut refusal = crate::expr::Expr::new(span,
                     crate::expr::ExprNode::Lit { value: crate::expr::Literal::Nil });
                 refusal.set_diagnostic(Some(crate::diagnostic::DiagnosticKind::Unsupported {
@@ -2002,7 +2004,7 @@ impl Analyzer {
             .library_classes
             .iter()
             .filter(|lc| lc.is_module)
-            .map(|lc| (lc.name.clone(), lc.includes.clone()))
+            .map(|lc| (lc.name.clone(), lc.cloned_includes()))
             .collect();
         let module_methods = controller_concern_method_snapshot(app, &module_includes);
         let parent_link_by_name: HashMap<ClassId, Option<ClassId>> = app
@@ -2427,6 +2429,7 @@ impl Analyzer {
 
         self.publish_sidecar_untyped(app);
         self.stamp_inferred_method_signatures(app);
+        app.missing_attribute_writers = attr_writes::diagnose(app, &self.classes);
         self.report_fixpoint_checks(app);
     }
 
@@ -2624,7 +2627,7 @@ impl Analyzer {
         out
     }
 
-    fn method_above(&self, key: &ParamKey, defined: &BTreeSet<ParamKey>) -> Option<ParamKey> {
+    fn method_above(&self, key: &ParamKey, defined: &HashSet<ParamKey>) -> Option<ParamKey> {
         fn from(classes: &HashMap<ClassId, ClassInfo>, at: &ClassId, wanted: &dyn Fn(&ClassId) -> bool, depth: usize) -> Option<ClassId> {
             let info = classes.get(at).filter(|_| depth < 32)?;
             // A module's own includes stand between it and the superclass
@@ -5263,7 +5266,7 @@ impl Analyzer {
             let ran = crate::class_body::RunOrder { file: None, body: &lc.ran };
             let class_side_flow = class_state::class_bindings(&owner, ran, &lc.methods, lc.ran.variables(), statements, superclasses.contains(lc_name.0.as_str()), app.pins_unresolved_params);
             if mailer_names.contains(&lc_name) {
-                let mut pending: Vec<ClassId> = lc.includes.clone();
+                let mut pending: Vec<ClassId> = lc.cloned_includes();
                 let mut seen: crate::det::HashSet<ClassId> = crate::det::HashSet::default();
                 while let Some(m) = pending.pop() {
                     if !seen.insert(m.clone()) {
@@ -7077,7 +7080,7 @@ impl Analyzer {
             .collect();
         for (id, includes) in targets {
             // Not breadth-first over the closure: Ruby looks a method up in the last-included module first, and in a module before the modules it includes.
-            fn ancestors(m: &ClassId, surfaces: &HashMap<ClassId, Surface>, seen: &mut BTreeSet<ClassId>, out: &mut Vec<ClassId>) {
+            fn ancestors(m: &ClassId, surfaces: &HashMap<ClassId, Surface>, seen: &mut HashSet<ClassId>, out: &mut Vec<ClassId>) {
                 if !seen.insert(m.clone()) {
                     return;
                 }
@@ -7089,7 +7092,7 @@ impl Analyzer {
                 }
             }
             let mut queue = Vec::new();
-            let mut seen: BTreeSet<ClassId> = BTreeSet::new();
+            let mut seen: HashSet<ClassId> = HashSet::default();
             for m in includes.iter().rev() {
                 ancestors(m, &module_surfaces, &mut seen, &mut queue);
             }
@@ -7784,7 +7787,7 @@ impl Analyzer {
         &mut self,
         sites: Vec<SendSite>,
         params_by_method: &ParamShapes,
-        defined: &BTreeSet<ParamKey>,
+        defined: &HashSet<ParamKey>,
     ) {
         let unknown = unknown_receiver();
         let sites: Vec<&SendSite> = sites.iter().filter(|site| site.0 != unknown).collect();
@@ -7804,7 +7807,7 @@ impl Analyzer {
         &self,
         sites: &[&SendSite],
         params_by_method: &ParamShapes,
-        defined: &BTreeSet<ParamKey>,
+        defined: &HashSet<ParamKey>,
         open: &mut OpenSlots,
     ) -> Vec<(ParamKey, Vec<Ty>)> {
         let calls: Vec<(&ClassId, &SendSite)> = sites.iter().map(|&site| (&site.0, site)).collect();
@@ -7817,58 +7820,94 @@ impl Analyzer {
         &self,
         sites: &[(&ClassId, &SendSite)],
         params_by_method: &ParamShapes,
-        defined: &BTreeSet<ParamKey>,
+        defined: &HashSet<ParamKey>,
         open: &mut OpenSlots,
     ) -> Vec<(ParamKey, Vec<Ty>)> {
         const CHUNK: usize = 4096;
+        let children: std::sync::OnceLock<HashMap<&ClassId, Vec<&ClassId>>> = std::sync::OnceLock::new();
+        let lookups: std::sync::OnceLock<ModuleHosts<'_>> = std::sync::OnceLock::new();
         if sites.len() <= CHUNK || crate::par::workers_for(sites.len() / CHUNK + 1) == 1 {
-            return self.param_observations_of(sites, params_by_method, defined, open);
+            let mut defaulted_local: HashSet<(ParamKey, usize)> = HashSet::default();
+            let obs = self.param_observations_of(
+                sites,
+                params_by_method,
+                defined,
+                open,
+                &children,
+                &lookups,
+                &mut defaulted_local,
+            );
+            if !defaulted_local.is_empty() {
+                self.defaulted_param_slots
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .extend(defaulted_local);
+            }
+            return obs;
         }
         let chunks: Vec<&[(&ClassId, &SendSite)]> = sites.chunks(CHUNK).collect();
         let parts = crate::par::map(&chunks, |chunk| {
             let mut part_open = OpenSlots::default();
-            let obs = self.param_observations_of(chunk, params_by_method, defined, &mut part_open);
-            (obs, part_open)
+            let mut part_defaulted: HashSet<(ParamKey, usize)> = HashSet::default();
+            let obs = self.param_observations_of(
+                chunk,
+                params_by_method,
+                defined,
+                &mut part_open,
+                &children,
+                &lookups,
+                &mut part_defaulted,
+            );
+            (obs, part_open, part_defaulted)
         });
-        let mut observations = Vec::with_capacity(parts.iter().map(|(obs, _)| obs.len()).sum());
-        for (obs, part_open) in parts {
+        let mut observations = Vec::with_capacity(parts.iter().map(|(obs, _, _)| obs.len()).sum());
+        let mut defaulted_guard = None;
+        for (obs, part_open, part_defaulted) in parts {
             observations.extend(obs);
             open.slots.extend(part_open.slots);
             open.forwards.extend(part_open.forwards);
             open.sidecar.extend(part_open.sidecar);
+            if !part_defaulted.is_empty() {
+                defaulted_guard
+                    .get_or_insert_with(|| {
+                        self.defaulted_param_slots.lock().unwrap_or_else(|e| e.into_inner())
+                    })
+                    .extend(part_defaulted);
+            }
         }
         observations
     }
 
     /// A site's argument types are copied only once it is known to reach
     /// a `def` of the app.
-    fn param_observations_of(
-        &self,
+    #[allow(clippy::too_many_arguments)]
+    fn param_observations_of<'a>(
+        &'a self,
         sites: &[(&ClassId, &SendSite)],
         params_by_method: &ParamShapes,
-        defined: &BTreeSet<ParamKey>,
+        defined: &'a HashSet<ParamKey>,
         open: &mut OpenSlots,
+        children: &std::sync::OnceLock<HashMap<&'a ClassId, Vec<&'a ClassId>>>,
+        lookups: &std::sync::OnceLock<ModuleHosts<'a>>,
+        defaulted: &mut HashSet<(ParamKey, usize)>,
     ) -> Vec<(ParamKey, Vec<Ty>)> {
         let mut placed: HashMap<(&ClassId, &Symbol, SiteRecv, Option<&Symbol>), Vec<ParamKey>> = HashMap::default();
-        let mut children: Option<HashMap<&ClassId, Vec<&ClassId>>> = None;
-        let mut lookups: Option<ModuleHosts<'_>> = None;
         let mut observations = Vec::new();
         for &(class_id, (_, method, arg_tys, kw_tys, recv, from)) in sites {
             let keys = placed
                 .entry((class_id, method, *recv, from.as_ref()))
                 .or_insert_with(|| {
                     let Some(key) = self.param_key(defined, class_id.clone(), method.clone(), *recv) else { return Vec::new() };
-                    let children = children.get_or_insert_with(|| self.subclasses_by_parent());
+                    let children = children.get_or_init(|| self.subclasses_by_parent());
                     let below = self.overrides_below(children, defined, class_id, &key, from.as_ref());
                     let beside = if *recv == SiteRecv::Instance && !defined.contains(&key) && self.classes.get(class_id).is_some_and(|c| c.is_module) {
-                        lookups.get_or_insert_with(|| self.module_hosts(defined)).answers(defined, class_id, method)
+                        lookups.get_or_init(|| self.module_hosts(defined)).answers(defined, class_id, method)
                     } else {
                         Vec::new()
                     };
                     std::iter::once(key).chain(below).chain(beside).collect()
-                })
-                .clone();
-            for key in keys {
+                });
+            for key in keys.iter() {
                 // Not the placed row: keyword placement pads the slots a call leaves to their defaults with the same `Var`.
                 let positional = arg_tys.len().saturating_sub(usize::from(kw_tys.group));
                 // Not by name onto a parameter that is no keyword: `label(name: 1)` hands `def label(name)` the whole Hash.
@@ -7877,20 +7916,20 @@ impl Analyzer {
                         // Not where a `**opts` takes the keys no keyword names.
                         && !shape.slots.iter().any(|(_, kind)| matches!(kind, ParamKind::KeywordRest))
                         && !kw_tys.keys.is_empty()
-                        && params_by_method.keyword_named.get(&key).and_then(|named| named.as_ref())
+                        && params_by_method.keyword_named.get(key).and_then(|named| named.as_ref())
                             .is_some_and(|named| {
                                 !kw_tys.keys.iter().any(|(k, _)| named.contains(k))
                                     // Nor onto a keyword, where Ruby raises: `to_csv(option: x)` over `def to_csv(company:)`.
                                     && shape.slots.get(positional).is_some_and(|(name, _)| !named.contains(name))
                             })
                 };
-                let direct = params_by_method.get(&key);
+                let direct = params_by_method.get(key);
                 let shape = if direct.as_ref().is_some_and(hash_bound) { None } else { direct.or_else(|| {
                     // Not an includer whose own `def`s disagree: Ruby runs those, never the module's.
-                    if params_by_method.poisoned.contains(&key) {
+                    if params_by_method.poisoned.contains(key) {
                         return None;
                     }
-                    let (shape, keyword_named) = self.included_param_shape(&key, params_by_method)?;
+                    let (shape, keyword_named) = self.included_param_shape(key, params_by_method)?;
                     // Not past a `*rest`: a row puts every positional after it in the rest slot,
                     // so a keyword placed on its own index would read as one more rest element.
                     if shape.slots.iter().any(|(_, kind)| matches!(kind, ParamKind::Rest)) {
@@ -7920,40 +7959,37 @@ impl Analyzer {
                     }
                 }
                 if self.sidecar_slots.wanted && !kw_tys.loose.is_empty() {
-                    let sidecar_shape = if direct.as_ref().is_some_and(hash_bound) { None } else { direct.or_else(|| self.included_param_shape(&key, params_by_method).map(|(shape, _)| shape)) };
-                    open.sidecar.note(&key, sidecar_shape.map(|shape| shape.slots.as_slice()), positional, &kw_tys.loose);
+                    let sidecar_shape = if direct.as_ref().is_some_and(hash_bound) { None } else { direct.or_else(|| self.included_param_shape(key, params_by_method).map(|(shape, _)| shape)) };
+                    open.sidecar.note(key, sidecar_shape.map(|shape| shape.slots.as_slice()), positional, &kw_tys.loose);
                 }
                 let arg_tys = Self::place_keyword_args(shape, arg_tys.clone(), kw_tys.clone());
-                {
-                    let mut defaulted = self.defaulted_param_slots.lock().unwrap_or_else(|e| e.into_inner());
-                    match shape {
-                        Some(shape) => {
-                            // Not a positional argument nobody typed: the join leaves it out (`open_param_slots`), the default unused.
-                            // A module's shape (`included_param_shape`): its flattened keyword a key filled is not left to its default.
-                            let from_module = params_by_method.get(&key).is_none();
-                            for (i, (name, kind)) in shape.slots.iter().enumerate() {
-                                let left = match kind {
-                                    ParamKind::Optional => {
-                                        i >= positional && !(from_module && kw_tys.keys.iter().any(|(k, _)| k == name))
-                                    }
-                                    // Not only an untyped slot: a `**h` whose keys are unknown may leave the keyword out, as `only: nil` defaults.
-                                    ParamKind::Keyword { required: false } => {
-                                        arg_tys.get(i).is_none_or(|t| t.is_unknown())
-                                            || (kw_tys.splat.is_some() && !kw_tys.keys.iter().any(|(k, _)| k == name))
-                                    }
-                                    _ => false,
-                                };
-                                if left {
-                                    defaulted.insert((key.clone(), i));
+                match shape {
+                    Some(shape) => {
+                        // Not a positional argument nobody typed: the join leaves it out (`open_param_slots`), the default unused.
+                        // A module's shape (`included_param_shape`): its flattened keyword a key filled is not left to its default.
+                        let from_module = params_by_method.get(key).is_none();
+                        for (i, (name, kind)) in shape.slots.iter().enumerate() {
+                            let left = match kind {
+                                ParamKind::Optional => {
+                                    i >= positional && !(from_module && kw_tys.keys.iter().any(|(k, _)| k == name))
                                 }
+                                // Not only an untyped slot: a `**h` whose keys are unknown may leave the keyword out, as `only: nil` defaults.
+                                ParamKind::Keyword { required: false } => {
+                                    arg_tys.get(i).is_none_or(|t| t.is_unknown())
+                                        || (kw_tys.splat.is_some() && !kw_tys.keys.iter().any(|(k, _)| k == name))
+                                }
+                                _ => false,
+                            };
+                            if left {
+                                defaulted.insert((key.clone(), i));
                             }
                         }
-                        None => {
-                            defaulted.insert((key.clone(), usize::MAX));
-                        }
+                    }
+                    None => {
+                        defaulted.insert((key.clone(), usize::MAX));
                     }
                 }
-                observations.push((key, arg_tys));
+                observations.push((key.clone(), arg_tys));
             }
         }
         observations
@@ -7969,7 +8005,7 @@ impl Analyzer {
         children
     }
 
-    fn module_hosts<'a>(&'a self, defined: &'a BTreeSet<ParamKey>) -> ModuleHosts<'a> {
+    fn module_hosts<'a>(&'a self, defined: &'a HashSet<ParamKey>) -> ModuleHosts<'a> {
         // Ruby's `include`: each module goes in right after the class, with its own ancestors behind it, and one that is
         // there already keeps its place, the rest going in behind it.
         fn modules<'a>(
@@ -8034,7 +8070,7 @@ impl Analyzer {
     fn overrides_below(
         &self,
         children: &HashMap<&ClassId, Vec<&ClassId>>,
-        defined: &BTreeSet<ParamKey>,
+        defined: &HashSet<ParamKey>,
         receiver: &ClassId,
         key: &ParamKey,
         from: Option<&Symbol>,
@@ -8095,7 +8131,7 @@ impl Analyzer {
             }
             cur = c.parent.clone();
         }
-        let mut seen: BTreeSet<ClassId> = BTreeSet::new();
+        let mut seen: HashSet<ClassId> = HashSet::default();
         let mut found: Option<(&'a ParamShape, &'a BTreeSet<Symbol>)> = None;
         let mut qi = 0;
         while qi < queue.len() {
@@ -8126,7 +8162,7 @@ impl Analyzer {
     }
 
     /// The parameter row a call of `method` on `class_id` records under.
-    fn param_key(&self, defined: &BTreeSet<ParamKey>, class_id: ClassId, method: Symbol, recv: SiteRecv) -> Option<ParamKey> {
+    fn param_key(&self, defined: &HashSet<ParamKey>, class_id: ClassId, method: Symbol, recv: SiteRecv) -> Option<ParamKey> {
         // `Job.perform_later(x)` runs `Job#perform(x)`: ActiveJob serializes the arguments and hands them back as they were.
         let method = match method.as_str() {
             "perform_later" | "perform_now"
@@ -8151,8 +8187,8 @@ impl Analyzer {
     }
 
     /// Every `(class, method)` the app defines, by name.
-    fn defined_methods(app: &App) -> BTreeSet<ParamKey> {
-        let mut defined: BTreeSet<ParamKey> = BTreeSet::new();
+    fn defined_methods(app: &App) -> HashSet<ParamKey> {
+        let mut defined: HashSet<ParamKey> = HashSet::default();
         for lc in &app.library_classes {
             for m in &lc.methods {
                 defined.insert((lc.name.clone(), m.name.clone(), m.receiver));
@@ -8177,7 +8213,7 @@ impl Analyzer {
     }
 
     // Not the receiver's side alone: `UserMailer.welcome(user)` runs an instance `def`, and `self.class.get` beside only `def get` is a gem's (HTTParty's).
-    fn param_side(defined: &BTreeSet<ParamKey>, owner: &ClassId, method: &Symbol, recv: SiteRecv) -> Option<MethodReceiver> {
+    fn param_side(defined: &HashSet<ParamKey>, owner: &ClassId, method: &Symbol, recv: SiteRecv) -> Option<MethodReceiver> {
         let has = |side| defined.contains(&(owner.clone(), method.clone(), side));
         match (has(MethodReceiver::Instance), has(MethodReceiver::Class)) {
             (true, true) if recv == SiteRecv::Instance => Some(MethodReceiver::Instance),
@@ -8201,7 +8237,7 @@ impl Analyzer {
     /// no definer.
     fn inherited_param_owner(
         &self,
-        defined: &BTreeSet<ParamKey>,
+        defined: &HashSet<ParamKey>,
         class: ClassId,
         method: &Symbol,
         side: Option<MethodReceiver>,
@@ -8219,7 +8255,7 @@ impl Analyzer {
             }
             let Some(info) = self.classes.get(&cur) else { break };
             let mut modules: Vec<&ClassId> = info.includes.iter().collect();
-            let mut seen: BTreeSet<&ClassId> = BTreeSet::new();
+            let mut seen: HashSet<&ClassId> = HashSet::default();
             while let Some(module) = modules.pop() {
                 if !seen.insert(module) {
                     continue;
@@ -9800,7 +9836,7 @@ fn class_ivar_writes(app: &App) -> Option<ClassIvarWrites> {
         }
         let entry = classes.entry(lc.name.clone()).or_default();
         entry.parent = entry.parent.clone().or_else(|| lc.parent.clone());
-        entry.mixins.extend(lc.includes.iter().cloned());
+        entry.mixins.extend(lc.includes().cloned());
         let mut dynamic = false;
         for m in &lc.methods {
             let side = if m.receiver == crate::dialect::MethodReceiver::Class { &mut entry.class } else { &mut entry.instance };
@@ -11350,7 +11386,7 @@ pub(crate) fn source_finder_classes(app: &App, resolver: &ConstResolver) -> Hash
         info.source_instance_methods = class.methods.iter()
             .filter(|m| m.receiver == MethodReceiver::Instance)
             .map(|m| m.name.clone()).collect();
-        info.includes = class.includes.clone();
+        info.includes = class.cloned_includes();
         info.unresolved_include = class.calls().any(|expr| matches!(expr.diagnostic(),
             Some(crate::diagnostic::DiagnosticKind::Unsupported { construct, .. }) if construct.as_str() == "include"));
         declarations.entry(class.name.clone()).or_default().push(info);
@@ -11807,24 +11843,23 @@ pub(crate) fn record_class_side_ownership(classes: &mut HashMap<ClassId, ClassIn
 
     // Library classes: group `includes` by statement span and merge with `LibraryClass::calls` + `loaded` `extend`s.
     for class in &app.library_classes {
-        let spans_complete = class.include_spans.len() == class.includes.len();
-        let has_stmt_ids = class.include_statements.len() == class.includes.len() && !class.include_statements.is_empty();
+        let stmt_ids = class.include_statement_ids().filter(|ids| !ids.is_empty());
         let mut include_events: Vec<MixinEvent> = Vec::new();
         let mut i = 0;
-        while i < class.includes.len() {
-            let span = if spans_complete { class.include_spans[i] } else { crate::span::Span::synthetic() };
-            let mut mods = vec![class.includes[i].clone()];
+        while i < class.include_count() {
+            let span = class.include_span_at(i);
+            let mut mods = vec![class.include_at(i).clone()];
             let mut j = i + 1;
-            while j < class.includes.len() {
-                let same_stmt = if has_stmt_ids {
-                    class.include_statements[j] == class.include_statements[i]
-                } else if spans_complete && !span.is_synthetic() {
-                    class.include_spans[j] == span
+            while j < class.include_count() {
+                let same_stmt = if let Some(ids) = &stmt_ids {
+                    ids[j] == ids[i]
+                } else if !span.is_synthetic() {
+                    class.include_span_at(j) == span
                 } else {
                     false
                 };
                 if !same_stmt { break; }
-                mods.push(class.includes[j].clone());
+                mods.push(class.include_at(j).clone());
                 j += 1;
             }
             include_events.push(MixinEvent::Include(span, mods));
@@ -11851,8 +11886,7 @@ pub(crate) fn record_class_side_ownership(classes: &mut HashMap<ClassId, ClassIn
         } else if include_events.is_empty() {
             replay_events(&all_extends, &mut explicit, &mut hooked, &mut ordered, &mut hook_inc, &mut installed, &mut resolved);
         } else {
-            let can_order_by_span = spans_complete
-                && include_events.iter().chain(&all_extends).all(|ev| !ev.span().is_synthetic())
+            let can_order_by_span = include_events.iter().chain(&all_extends).all(|ev| !ev.span().is_synthetic())
                 && {
                     let first_file = include_events[0].span().file;
                     include_events.iter().chain(&all_extends).all(|ev| ev.span().file == first_file)
@@ -11883,7 +11917,7 @@ pub(crate) fn record_class_side_ownership(classes: &mut HashMap<ClassId, ClassIn
                 }
             }
         }
-        let mut includes = class.includes.clone();
+        let mut includes = class.cloned_includes();
         includes.extend(explicit.iter().cloned());
         includes.extend(hooked.iter().cloned());
         includes.extend(hook_inc.iter().cloned());
@@ -12153,7 +12187,7 @@ impl<'a> SourceMethodIndex<'a> {
     fn reachable_names(&self, owner: &ClassId, side: crate::dialect::MethodReceiver) -> HashSet<Symbol> {
         let walk_includes = side == crate::dialect::MethodReceiver::Instance;
         let mut names = HashSet::default();
-        let mut seen: BTreeSet<ClassId> = BTreeSet::new();
+        let mut seen: HashSet<ClassId> = HashSet::default();
         let mut pending = vec![owner.clone()];
         while let Some(class) = pending.pop() {
             if !seen.insert(class.clone()) {
@@ -12174,7 +12208,7 @@ impl<'a> SourceMethodIndex<'a> {
                 names.extend(lc.methods.iter().filter(|m| m.receiver == side).map(|m| m.name.clone()));
                 pending.extend(lc.parent.iter().map(|parent| stored_target(&class, parent, &self.classes)));
                 if walk_includes {
-                    pending.extend(lc.includes.iter().map(|include| stored_target(&class, include, &self.classes)));
+                    pending.extend(lc.includes().map(|include| stored_target(&class, include, &self.classes)));
                 }
             }
         }
@@ -12249,7 +12283,7 @@ mod source_method_index_tests {
                         lookup(app, &stored_target(owner, parent, classes), name, side, seen, classes)
                     })
                     || (walk_includes
-                        && class.includes.iter().any(|include| {
+                        && class.includes().any(|include| {
                             lookup(app, &stored_target(owner, include, classes), name, side, seen, classes)
                         }))
             })
@@ -12285,7 +12319,7 @@ mod source_method_index_tests {
         };
         let class = |name: &str, parent: Option<&str>, includes: &[&str], methods: Vec<MethodDef>| LibraryClass {
             parent: parent.map(id),
-            includes: includes.iter().map(|i| id(i)).collect(),
+            include_list: crate::dialect::Include::zip(includes.iter().map(|i| id(i)).collect(), Vec::new(), Vec::new()),
             methods,
             ..LibraryClass::new(id(name))
         };
@@ -12448,7 +12482,7 @@ impl ModuleHosts<'_> {
     /// The `def`s a module's call on its own `self` reaches when it defines none itself: in each class that includes
     /// it, the nearest one (aasm's persistence module calls a method its ORM module defines). A class that overrides the
     /// calling method counts too: its `super` runs the module's, and a type too wide is safe where one too narrow is not.
-    fn answers(&self, defined: &BTreeSet<ParamKey>, module: &ClassId, method: &Symbol) -> Vec<ParamKey> {
+    fn answers(&self, defined: &HashSet<ParamKey>, module: &ClassId, method: &Symbol) -> Vec<ParamKey> {
         if !self.names.contains(method) {
             return Vec::new();
         }
@@ -13572,7 +13606,7 @@ fn module_ivars(app: &App) -> HashMap<ClassId, (HashMap<Symbol, Ty>, Vec<ClassId
     for c in app.library_classes.iter().filter(|c| c.is_module) {
         let (found, includes) = out.entry(c.name.clone()).or_default();
         *found = module_ivar_writes(c, std::mem::take(found));
-        includes.extend(c.includes.iter().filter(|i| !includes.contains(i)).cloned().collect::<Vec<_>>());
+        includes.extend(c.includes().filter(|i| !includes.contains(i)).cloned().collect::<Vec<_>>());
     }
     out
 }
@@ -13626,7 +13660,7 @@ impl BodySurveys {
                 Some(kept) if declarations[&c.name] == 1 => *found = kept.clone(),
                 _ => *found = module_ivar_writes(c, std::mem::take(found)),
             }
-            includes.extend(c.includes.iter().filter(|i| !includes.contains(i)).cloned().collect::<Vec<_>>());
+            includes.extend(c.includes().filter(|i| !includes.contains(i)).cloned().collect::<Vec<_>>());
         }
         out
     }
@@ -15471,7 +15505,7 @@ mod concern_method_snapshot_tests {
     pub(super) fn module(name: &str, includes: &[&str], methods: Vec<MethodDef>) -> LibraryClass {
         LibraryClass {
             is_module: true,
-            includes: includes.iter().map(|n| ClassId(Symbol::from(*n))).collect(),
+            include_list: crate::dialect::Include::zip(includes.iter().map(|n| ClassId(Symbol::from(*n))).collect(), Vec::new(), Vec::new()),
             methods,
             ..LibraryClass::new(ClassId(Symbol::from(name)))
         }
@@ -15515,7 +15549,7 @@ mod concern_method_snapshot_tests {
         app.library_classes
             .iter()
             .filter(|lc| lc.is_module)
-            .map(|lc| (lc.name.clone(), lc.includes.clone()))
+            .map(|lc| (lc.name.clone(), lc.cloned_includes()))
             .collect()
     }
 

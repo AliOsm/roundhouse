@@ -176,7 +176,7 @@ impl Reach {
             for m in lc.methods.iter().filter(|m| m.receiver == crate::dialect::MethodReceiver::Instance) {
                 define(&mut r, owner, &m.name, crate::analyze::inquiry::tail_is_inquiry(&m.body));
             }
-            let mut up: Vec<String> = lc.includes.iter().rev().map(|i| resolve(owner, i)).collect();
+            let mut up: Vec<String> = lc.includes().rev().map(|i| resolve(owner, i)).collect();
             up.extend(lc.parent.iter().map(|p| resolve(owner, p)));
             r.ancestors.entry(owner.to_string()).or_default().extend(up);
         }
@@ -274,7 +274,7 @@ pub(crate) fn app_string_methods(app: &App) -> crate::det::HashSet<Symbol> {
                     .filter(|m| m.receiver == crate::dialect::MethodReceiver::Instance)
                     .map(|m| m.name.clone()),
             );
-            stack.extend(lc.includes.iter().cloned());
+            stack.extend(lc.includes().cloned());
         }
     }
     out

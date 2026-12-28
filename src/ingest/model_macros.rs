@@ -354,7 +354,7 @@ pub(super) fn include_closure(app: &App, id: ClassId, included: &mut HashSet<Cla
         return;
     }
     if let Some(class) = app.library_classes.iter().find(|c| c.name == id) {
-        for nested in &class.includes {
+        for nested in class.includes() {
             include_closure(app, nested.clone(), included);
         }
     }

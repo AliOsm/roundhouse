@@ -1877,12 +1877,27 @@ fn emit_str_hash_access(recv: &Expr, method: &str, args: &[Expr]) -> Option<Stri
 
 /// Emit the receiver/method/args portion of a Send without its block.
 /// Used by normal Ruby emission and by ERB template reconstruction.
+/// `{ params: h }`: the runtime reads its other keys as `url_for`'s own options.
+fn under_params(query: &Expr) -> Expr {
+    let mut value = query.clone();
+    crate::expr::ExprCold::update(&mut value.cold, |c| c.query_data = false);
+    value.decisions &= !crate::expr::ERASED_KEYWORD_SPLAT;
+    let key = Expr::new(query.span, ExprNode::Lit { value: Literal::Sym { value: Symbol::from("params") } });
+    Expr::new(query.span, ExprNode::Hash { entries: vec![(key, value)], kwargs: false })
+}
+
 pub(super) fn emit_send_base(
     recv: Option<&Expr>,
     method: &Symbol,
     args: &[Expr],
     parenthesized: bool,
 ) -> String {
+    if method.as_str() == "query_suffix"
+        && let [query] = args
+        && query.cold().query_data
+    {
+        return emit_send_base(recv, method, &[under_params(query)], true);
+    }
     let args_s: Vec<String> = args.iter().map(emit_keyword_forward_arg).collect();
     let m = method.as_str();
     // `...` is a send argument packet, never an index or infix operand.
@@ -2122,6 +2137,8 @@ pub(super) fn emit_send_base(
                     let opts_expr = if needs_capture {
                         let rendered: Vec<String> = qs_args.iter().map(emit_keyword_forward_arg).collect();
                         format!("RouteHelpers._capture_opts({})", rendered.join(", "))
+                    } else if qs_args[0].cold().query_data {
+                        emit_arg(&under_params(&qs_args[0]))
                     } else {
                         emit_arg(&qs_args[0])
                     };

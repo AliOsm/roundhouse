@@ -1644,6 +1644,19 @@ fn send(span: crate::span::Span, recv: Option<Expr>, method: &str, args: Vec<Exp
     )
 }
 
+/// Parameters whose Hash may be keyed by Symbols: a variable, or what `parameters_on_hash` left of a `Parameters.new`, a
+/// Hash literal or a `merge` into a plain Hash.
+fn holds_either_key(e: &Expr) -> bool {
+    let is_hash = |e: &Expr| matches!(&*e.node, ExprNode::Hash { .. });
+    match &*e.node {
+        ExprNode::Var { .. } => true,
+        ExprNode::Send { recv: Some(r), method, block: None, .. } if method.as_str() == "merge" => {
+            is_hash(r) || matches!(r.ty, Some(Ty::Hash { .. })) && !is_request_part(r)
+        }
+        _ => is_hash(e),
+    }
+}
+
 fn is_parameters_const_expr(e: &Expr) -> bool {
     matches!(&*e.node, ExprNode::Const { path }
         if path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).collect::<Vec<_>>() == ["ActionController", "Parameters"])
@@ -1665,7 +1678,8 @@ fn parameters_on_hash(expr: &mut Expr) -> bool {
     }
     if is_parameters_const && method.as_str() == "new" {
         if let [hash] = args.as_slice() {
-            let mut hash = hash.clone();
+            // `Parameters.new(a: 1)`'s keywords are the Hash `Parameters.new({ a: 1 })` is handed.
+            let mut hash = crate::lower::try_guard::keywords_as_hash(hash.clone());
             hash.ty = expr.ty.clone();
             *expr = hash;
             return true;
@@ -1780,8 +1794,8 @@ fn parameters_on_hash(expr: &mut Expr) -> bool {
         // (Devise's `update_with_password(params)`, a plain class's `initialize(params)`, or a helper
         // branch narrowed by `is_a?(ActionController::Parameters)`): either key, as Rails' Parameters
         // answer, since the request's Hash holds the String and an ordinary Hash or lowered `permit`
-        // may hold the Symbol.
-        ("[]" | "delete", [key]) if matches!(&*r.node, ExprNode::Var { .. }) && matches!(&*key.node, ExprNode::Lit { value: Literal::Sym { .. } }) => {
+        // may hold the Symbol, as the Hash of a `Parameters.new(a: 1)[:a]` does.
+        ("[]" | "delete", [key]) if holds_either_key(r) && matches!(&*key.node, ExprNode::Lit { value: Literal::Sym { .. } }) => {
             let params = Expr::new(span, ExprNode::Const { path: vec![Symbol::from("Params")] });
             let ty = expr.ty.clone();
             let via = if method.as_str() == "delete" { "indifferent_delete" } else { "indifferent_read" };
@@ -1789,20 +1803,20 @@ fn parameters_on_hash(expr: &mut Expr) -> bool {
             expr.ty = ty;
             true
         }
-        ("key?" | "has_key?", [key]) if matches!(&*r.node, ExprNode::Var { .. }) && matches!(&*key.node, ExprNode::Lit { value: Literal::Sym { .. } }) => {
+        ("key?" | "has_key?", [key]) if holds_either_key(r) && matches!(&*key.node, ExprNode::Lit { value: Literal::Sym { .. } }) => {
             let params = Expr::new(span, ExprNode::Const { path: vec![Symbol::from("Params")] });
             *expr = send(span, Some(params), "indifferent_key?", vec![r.clone(), key.clone()]);
             expr.ty = Some(Ty::Bool);
             true
         }
-        ("fetch", [key]) if matches!(&*r.node, ExprNode::Var { .. }) && matches!(&*key.node, ExprNode::Lit { value: Literal::Sym { .. } }) => {
+        ("fetch", [key]) if holds_either_key(r) && matches!(&*key.node, ExprNode::Lit { value: Literal::Sym { .. } }) => {
             let params = Expr::new(span, ExprNode::Const { path: vec![Symbol::from("Params")] });
             let ty = expr.ty.clone();
             *expr = send(span, Some(params), "indifferent_fetch", vec![r.clone(), key.clone()]);
             expr.ty = ty;
             true
         }
-        ("fetch", [key, default]) if matches!(&*r.node, ExprNode::Var { .. }) && matches!(&*key.node, ExprNode::Lit { value: Literal::Sym { .. } }) => {
+        ("fetch", [key, default]) if holds_either_key(r) && matches!(&*key.node, ExprNode::Lit { value: Literal::Sym { .. } }) => {
             let params = Expr::new(span, ExprNode::Const { path: vec![Symbol::from("Params")] });
             let ty = expr.ty.clone();
             *expr = send(span, Some(params), "indifferent_fetch_or", vec![r.clone(), key.clone(), default.clone()]);

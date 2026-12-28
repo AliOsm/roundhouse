@@ -118,7 +118,7 @@ pub fn apply_method_missing_calls(app: &mut App, registry: &HashMap<ClassId, cra
     let includes: HashMap<String, Vec<String>> = app
         .library_classes
         .iter()
-        .map(|c| (c.name.0.as_str().to_string(), c.includes.iter().map(|m| m.0.as_str().trim_start_matches("::").to_string()).collect()))
+        .map(|c| (c.name.0.as_str().to_string(), c.includes().map(|m| m.0.as_str().trim_start_matches("::").to_string()).collect()))
         .collect();
     let module_answers = |id: &ClassId, method: &str| {
         if active_record(id, method) {
@@ -171,7 +171,7 @@ pub fn apply_method_missing_calls(app: &mut App, registry: &HashMap<ClassId, cra
                 .find_map(|candidate| modules().find(|c| c.name.0.as_str() == candidate))
         };
         let mut pending: Vec<(String, String)> =
-            lc.includes.iter().map(|m| (m.0.as_str().to_string(), lc.name.0.as_str().to_string())).collect();
+            lc.includes().map(|m| (m.0.as_str().to_string(), lc.name.0.as_str().to_string())).collect();
         let mut seen = crate::det::HashSet::default();
         while let Some((m, from)) = pending.pop() {
             let Some(module) = resolve(&m, &from) else { continue };
@@ -179,7 +179,7 @@ pub fn apply_method_missing_calls(app: &mut App, registry: &HashMap<ClassId, cra
                 continue;
             }
             out.extend(module.methods.iter().filter(|d| d.receiver == crate::dialect::MethodReceiver::Instance).map(|d| d.name.as_str().to_string()));
-            pending.extend(module.includes.iter().map(|i| (i.0.as_str().to_string(), module.name.0.as_str().to_string())));
+            pending.extend(module.includes().map(|i| (i.0.as_str().to_string(), module.name.0.as_str().to_string())));
         }
         out
     };

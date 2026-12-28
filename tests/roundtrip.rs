@@ -80,6 +80,7 @@ fn tiny_blog_round_trips() {
     attrs.insert(Symbol::from("title"), Ty::Str);
 
     let post_model = Model {
+        dependent_guards: Default::default(),
         name: ClassId(Symbol::from("Post")),
         parent: None,
         parent_span: Default::default(),
@@ -212,6 +213,7 @@ fn tiny_blog_round_trips() {
         app_requires: Vec::new(),
         sql_functions: Vec::new(),
         database_pragmas: Vec::new(),
+        storage_roots: Vec::new(),
         database_pragma_options: Vec::new(),
         database_timeouts: Vec::new(),
         database_pool_sizes: Vec::new(),
@@ -277,9 +279,11 @@ fn tiny_blog_round_trips() {
         yield_originals: std::collections::BTreeSet::new(),
         helper_diagnostics: None,
         unknown_association_targets: Vec::new(),
+        missing_attribute_writers: Vec::new(),
         helper_modules: Default::default(),
         helper_views: Default::default(),
         job_plans: Vec::new(),
+        enqueues_job_instances: false,
         native_plans: Vec::new(),
         queue_adapter: None,
         sidekiq_redis: Default::default(),
