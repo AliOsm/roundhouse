@@ -567,6 +567,11 @@ pub(super) fn try_recv_typed_method(
                 }
             }
         }
+        if matches!(r.ty, Some(crate::ty::Ty::Str)) {
+            if let Some(result) = string_search_or_split(r, method, args) {
+                return Some(result);
+            }
+        }
         // `str.split(sep)` — Ruby returns an Array; Rust returns a
         // lazy `Split` iterator that doesn't support `.len()` or
         // indexing. Eagerly collect so downstream `parts.length` /
@@ -839,6 +844,75 @@ fn map_holds_json_value(recv_ty: Option<&crate::ty::Ty>) -> bool {
 /// column): its `T | nil` is the Option itself.
 fn map_holds_option(recv_ty: Option<&crate::ty::Ty>) -> bool {
     matches!(recv_ty, Some(crate::ty::Ty::Hash { value, .. }) if super::super::util::is_option_ty(value))
+}
+
+/// String patterns only. Ruby's index and rindex use character offsets
+/// for both the starting position and the result, while Rust searches
+/// byte ranges. Bind all operands once, in source order.
+fn string_search_or_split(receiver: &Expr, method: &str, args: &[Expr]) -> Option<String> {
+    use crate::ty::Ty;
+    let [pattern, rest @ ..] = args else {
+        return None;
+    };
+    if !matches!(pattern.ty, Some(Ty::Str)) {
+        return None;
+    }
+    let search = match (method, rest) {
+        ("index", []) => "__s.find(__p)".to_owned(),
+        ("rindex", []) => "__s.rfind(__p)".to_owned(),
+        ("index" | "rindex", [offset]) if matches!(offset.ty, Some(Ty::Int)) => {
+            // A backward match may extend beyond the offset as long as
+            // its first character is at or before that position.
+            let search = if method == "index" {
+                "let __byte = __s.char_indices().map(|(i, _)| i).chain([__s.len()]).nth(__n)?; \
+                 __s[__byte..].find(__p).map(|pos| pos + __byte)"
+            } else {
+                "let __end = __n.saturating_add(__p.chars().count()); \
+                 let __byte = __s.char_indices().nth(__end).map_or(__s.len(), |(i, _)| i); \
+                 __s[..__byte].rfind(__p)"
+            };
+            format!(
+                "let mut __start: i64 = {}; \
+                 if __start < 0 {{ __start += __s.chars().count() as i64; }} \
+                 usize::try_from(__start).ok().and_then(|__n| {{ {search} }})",
+                emit_expr(offset)
+            )
+        }
+        ("split", [] | [_]) => {
+            // Empty and single-space delimiters have separate Ruby rules.
+            let ExprNode::Lit {
+                value: Literal::Str { value },
+            } = &*pattern.node
+            else {
+                return None;
+            };
+            if value.is_empty() || value == " " {
+                return None;
+            }
+            let limit = match rest {
+                [] => "0".to_owned(),
+                [limit] if matches!(limit.ty, Some(Ty::Int)) => emit_expr(limit),
+                _ => return None,
+            };
+            return Some(format!(
+                "{{ let __s: &str = &({}); let __p: &str = &({}); let __limit: i64 = {limit}; \
+                 let mut __parts: Vec<String> = if __s.is_empty() {{ vec![] }} \
+                 else if __limit > 0 {{ __s.splitn(__limit as usize, __p).map(str::to_owned).collect() }} \
+                 else {{ __s.split(__p).map(str::to_owned).collect() }}; \
+                 if __limit == 0 {{ while __parts.last().is_some_and(String::is_empty) {{ __parts.pop(); }} }} \
+                 __parts }}",
+                emit_expr(receiver),
+                emit_expr(pattern)
+            ));
+        }
+        _ => return None,
+    };
+    Some(format!(
+        "{{ let __s: &str = &({}); let __p: &str = &({}); {search}\
+         .map(|__i| __s[..__i].chars().count() as i64) }}",
+        emit_expr(receiver),
+        emit_expr(pattern)
+    ))
 }
 
 #[cfg(test)]
