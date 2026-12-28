@@ -2800,6 +2800,18 @@ impl<'a> BodyTyper<'a> {
             // Signing out of typing for a receiver is not signing out
             // of Ruby's own guarantees about the answer.
             Some(Ty::Untyped) => conversion_fallback(method).unwrap_or(Ty::Untyped),
+            // Dispatch through a type parameter's nominal bound, retaining
+            // the parameter for operations that preserve the receiver type.
+            Some(param @ Ty::TypeParam { binder, index }) => {
+                if matches!(method.as_str(), "dup" | "clone") {
+                    return param.clone();
+                }
+                let Some(Some(id)) = binder.upper_bounds.get(*index) else {
+                    return conversion_fallback(method).unwrap_or_else(unknown);
+                };
+                let bound = Ty::Class { id: id.clone(), args: Vec::new().into() };
+                self.dispatch_on(Some(&bound), method, block_ret, args, instance_receiver)
+            }
             Some(Ty::Class { id, args }) => {
                 // `GlobalID::Locator.locate(…, only: Model)` /
                 // `locate_signed(…, only: Model, for:)` — the literal

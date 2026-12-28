@@ -289,23 +289,32 @@ fn declared_name(type_name: &ruby_rbs::node::TypeNameNode<'_>) -> String {
 type Binder = std::sync::Arc<crate::ty::ClassParams>;
 
 /// Class parameters have lexical scope. A nested class starts a new binder.
-/// Keep the existing gradual interpretation for declarations with constraints
-/// we cannot yet enforce, including variance and parameter defaults.
+/// A nominal upper bound gives a method lookup class. Keep the existing
+/// gradual interpretation for variance, defaults and compound bounds.
 fn class_binder(class: &ruby_rbs::node::ClassNode<'_>, owner: &str) -> Option<Binder> {
     let mut names = Vec::new();
+    let mut upper_bounds = Vec::new();
     for node in class.type_params().iter() {
         let Node::TypeParam(param) = node else { return None };
-        if param.upper_bound().is_some() || param.lower_bound().is_some()
+        if param.lower_bound().is_some()
             || param.default_type().is_some()
             || param.variance() != ruby_rbs::node::TypeParamVariance::Invariant
         {
             return None;
         }
+        upper_bounds.push(match param.upper_bound() {
+            None => None,
+            Some(Node::ClassInstanceType(bound)) if bound.args().iter().next().is_none() => {
+                Some(ClassId(Symbol::new(&qualify_class_ref(&bound.name(), Some(owner)))))
+            }
+            _ => return None,
+        });
         names.push(Symbol::new(param.name().as_str()));
     }
     (!names.is_empty()).then(|| std::sync::Arc::new(crate::ty::ClassParams {
         owner: ClassId(Symbol::new(owner)),
         names,
+        upper_bounds,
     }))
 }
 

@@ -27,6 +27,10 @@ use crate::ident::{ClassId, Symbol, TyVar};
 pub struct ClassParams {
     pub owner: ClassId,
     pub names: Vec<Symbol>,
+    /// Nominal RBS bounds, in declaration order. A bound supplies method
+    /// lookup inside a generic body without replacing its result parameter.
+    #[serde(default)]
+    pub upper_bounds: Vec<Option<ClassId>>,
 }
 
 /// The types that inhabit Roundhouse values.

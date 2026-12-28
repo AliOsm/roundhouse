@@ -415,3 +415,47 @@ end
     };
     assert_eq!(body.ty, Some(Ty::Int));
 }
+
+#[test]
+fn generic_body_dispatches_through_the_bound_without_erasing_the_parameter() {
+    let classes = parse_library_with_rbs(
+        br#"
+class Entry
+  def key
+    42
+  end
+end
+class Index
+  def key_for(item)
+    item.key
+  end
+  def copy(item)
+    item.dup
+  end
+end
+"#,
+        r#"
+class Entry
+  def key: () -> Integer
+end
+class Index[T < Entry]
+  def key_for: (T item) -> Integer
+  def copy: (T item) -> T
+end
+"#,
+        "index.rb",
+    )
+    .unwrap();
+    let index = classes
+        .iter()
+        .find(|c| c.name.0.as_str() == "Index")
+        .unwrap();
+    for (name, expected) in [("key_for", "Integer"), ("copy", "T")] {
+        let method = index
+            .methods
+            .iter()
+            .find(|m| m.name.as_str() == name)
+            .unwrap();
+        assert_eq!(print_ty(method.body.ty.as_ref().unwrap()), expected);
+    }
+}
