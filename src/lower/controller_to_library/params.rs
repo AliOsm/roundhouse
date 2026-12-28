@@ -4336,9 +4336,11 @@ pub(super) fn expr(node: ExprNode, ty: Option<Ty>) -> Expr {
     }
 }
 
-/// A list or a hash the permit names (`tags: []`, which only the Ruby family carries) is no String beside the scalars.
+/// A list or a hash the permit names (`tags: []`, which only the Ruby family carries) is no String beside the scalars, nor is
+/// what the app's code writes.
 fn to_h_value_ty(spec: &ParamsSpec) -> Ty {
-    if spec.nested_fields.is_empty() { sent_scalar_ty(spec) } else { Ty::Untyped }
+    let sent = |field: &Symbol| merged_only_ty(spec, field).is_none() && written_scalar_ty(spec, field).is_none();
+    if spec.nested_fields.is_empty() && spec.fields.iter().all(sent) { sent_scalar_ty(spec) } else { Ty::Untyped }
 }
 
 fn synth_to_h(spec: &ParamsSpec) -> MethodDef {
@@ -4397,14 +4399,8 @@ fn synth_to_h(spec: &ParamsSpec) -> MethodDef {
             ),
         },
     )];
-    // A merged-only key typed by its merge is no String: the String-valued
-    // hash leaves it out, and the model reads it through its own member. Only fields marked provided are written so
-    // `slice`, `except`, and omitted request keys do not leak blank slots.
-    for field in spec
-        .fields
-        .iter()
-        .filter(|field| merged_only_ty(spec, field).is_none())
-    {
+    // Only fields marked provided are written so `slice`, `except`, and omitted request keys do not leak blank slots.
+    for field in &spec.fields {
         let key = expr(
             ExprNode::Lit { value: Literal::Str { value: field.as_str().to_string() } },
             Some(Ty::Str),
