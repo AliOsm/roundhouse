@@ -11,7 +11,7 @@ fn the_callbacks_run_around_each_add() {
 }
 
 fn with_callbacks(handler: &str) -> emit_and_run::Overlay {
-    emit_and_run::real_blog().replace(
+    emit_and_run::real_blog().edit(
         "app/models/article.rb",
         "has_many :comments, dependent: :destroy",
         &format!("has_many :comments, dependent: :destroy, before_add: :stop, after_remove: :stop\n\n  def stop(_comment)\n    {handler}\n  end"),
