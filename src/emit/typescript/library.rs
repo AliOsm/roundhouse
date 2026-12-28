@@ -286,7 +286,9 @@ pub(super) fn emit_function_file(
     app: &App,
     out_path: PathBuf,
 ) -> Vec<EmittedFile> {
-    let imports = collect_imports_for_function(func, app, &out_path);
+    let synthetic = function_as_class(func);
+    let imports = collect_imports(&synthetic, app, &out_path);
+    report_reads_of_other_files_constants(&[&synthetic], &[], app);
     let decls = vec![match super::js_library_function(func) {
         Ok(d) => d,
         Err(e) => JsDecl::Raw(format!("// EMIT ERROR: {e}")),
@@ -468,20 +470,11 @@ fn escape_for_import(name: &str) -> String {
     }
 }
 
-/// Compute imports for a view function file. Same logic as
-/// `render_imports` but specialized to a function (no parent class,
-/// no class-level fields). Walks the body collecting Const refs and
-/// resolves them via the same buckets (juntos / models / fixtures /
-/// route helpers / the new view aggregator).
-fn collect_imports_for_function(
-    func: &crate::dialect::LibraryFunction,
-    app: &App,
-    out_path: &std::path::Path,
-) -> Vec<JsImport> {
-    // Synthesize a one-method LibraryClass so we can reuse the class
-    // import collector verbatim. The synthesized class never reaches
-    // the file output — only its method body is walked for refs.
-    let synthetic_lc = LibraryClass {
+/// A view function as a class of one method, so that what walks a class
+/// file's bodies (its imports, its reads of constants) walks a function
+/// file's too. It never reaches the file output.
+fn function_as_class(func: &crate::dialect::LibraryFunction) -> LibraryClass {
+    LibraryClass {
         is_module: true,
         methods: vec![crate::dialect::MethodDef {
             visibility: crate::dialect::MethodVisibility::Public,
@@ -513,8 +506,7 @@ fn collect_imports_for_function(
                 .collect::<Vec<_>>()
                 .join("::"),
         )))
-    };
-    collect_imports(&synthetic_lc, app, out_path)
+    }
 }
 
 /// Emit one `LibraryClass` as a TS source file at `out_path`. The
@@ -576,7 +568,9 @@ pub(super) fn emit_class_file_full(
     // don't try to import themselves.
     let imports = collect_imports_with_companions(lc, app, &out_path, synthesized, companions);
 
-    let mut decls: Vec<JsDecl> = Vec::new();
+    let classes: Vec<&LibraryClass> = companions.iter().chain([lc]).collect();
+    let mut decls = top_level_constant_decls(&classes, &imports);
+    report_reads_of_other_files_constants(&classes, constants, app);
     for (name, value) in constants {
         // Strip a trailing `.freeze` send — Ruby's `.freeze` has
         // no TS analog and the immutable literal it wraps is the
@@ -686,7 +680,9 @@ pub(super) fn emit_class_file_with_nested(
     }
     imports.retain(|imp| !matches!(imp, JsImport::Named { names, .. } if names.is_empty()));
 
-    let mut decls: Vec<JsDecl> = Vec::new();
+    let classes: Vec<&LibraryClass> = primary.into_iter().chain(nested.iter().copied()).collect();
+    let mut decls = top_level_constant_decls(&classes, &imports);
+    report_reads_of_other_files_constants(&classes, &[], app);
     if let Some(p) = primary {
         decls.push(library_class_decl(p));
     }
@@ -697,6 +693,88 @@ pub(super) fn emit_class_file_with_nested(
         &app.sources,
         &app.root,
     )
+}
+
+/// The top-level constants `classes`, one file's, host: each a `const` of
+/// the module, where a bare `LIMIT` reads it whatever a class there calls
+/// its own. Of one written twice, the last value.
+/// One named like something else the module reads by that name (an
+/// import, a class of the file, a JavaScript global) is refused.
+fn top_level_constant_decls(classes: &[&LibraryClass], imports: &[JsImport]) -> Vec<JsDecl> {
+    // The globals the emit writes itself, whatever the app named.
+    const GLOBALS: &[&str] = &[
+        "Array", "BigInt", "Boolean", "Buffer", "Date", "Error", "Function", "Intl", "JSON", "Map", "Math", "Number", "Object", "Promise", "Reflect",
+        "RegExp", "Set", "String", "Symbol", "URL", "URLSearchParams",
+    ];
+    let taken = |name: &str| {
+        GLOBALS.contains(&name)
+            || imports.iter().any(|import| matches!(import, JsImport::Named { names, .. }
+                if names.iter().any(|(imported, alias)| alias.as_deref().unwrap_or(imported.as_str()) == name)))
+            || classes.iter().any(|class| class.name.0.as_str().split("::").any(|segment| segment == name))
+    };
+    let mut decls: indexmap::IndexMap<&str, JsDecl> = indexmap::IndexMap::new();
+    for class in classes {
+        for (name, value) in class.hosted_constants() {
+            let Some(literal) = super::declarable_constant_value(value) else {
+                super::report_undeclared_constant(class, name.as_str(), value.span, "finds nothing", super::NOT_A_LITERAL);
+                continue;
+            };
+            if taken(name.as_str()) {
+                crate::emit::diagnostics::report_unsupported(
+                    value.span,
+                    "typescript",
+                    "top-level constant",
+                    format!("`{name}` is a name this file's TypeScript already reads as something else (an import, a class or a JavaScript global)"),
+                );
+                continue;
+            }
+            decls.insert(
+                name.as_str(),
+                JsDecl::Const {
+                    export: false,
+                    name: name.as_str().to_string(),
+                    ty: None,
+                    value: super::expr::js_expr(literal),
+                    span: value.span,
+                },
+            );
+        }
+    }
+    decls.into_values().collect()
+}
+
+/// A top-level constant is a `const` of the one module that writes it, so
+/// a bare read in another module finds nothing: refused here, for the
+/// file that `classes` and its own `constants` make.
+fn report_reads_of_other_files_constants(classes: &[&LibraryClass], constants: &[(Symbol, Expr)], app: &App) {
+    let mut elsewhere: BTreeSet<&str> =
+        app.library_classes.iter().flat_map(|c| c.hosted_constants()).map(|(name, _)| name.as_str()).collect();
+    for (name, _) in classes.iter().flat_map(|c| c.hosted_constants()).chain(constants) {
+        elsewhere.remove(name.as_str());
+    }
+    if elsewhere.is_empty() {
+        return;
+    }
+    fn walk(e: &Expr, elsewhere: &BTreeSet<&str>) {
+        if let ExprNode::Const { path } = &*e.node
+            && let [name] = path.as_slice()
+            && elsewhere.contains(name.as_str())
+        {
+            crate::emit::diagnostics::report_unsupported(
+                e.span,
+                "typescript",
+                "top-level constant of another file",
+                format!("`{name}` is written outside any class in another file, where TypeScript keeps it: only that file's code can read it"),
+            );
+        }
+        e.node.for_each_child(&mut |c| walk(c, elsewhere));
+    }
+    for class in classes {
+        for method in &class.methods {
+            walk(&method.body, &elsewhere);
+            method.params.iter().filter_map(|p| p.default.as_ref()).for_each(|default| walk(default, &elsewhere));
+        }
+    }
 }
 
 fn library_class_decl(lc: &LibraryClass) -> JsDecl {

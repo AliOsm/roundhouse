@@ -1476,14 +1476,6 @@ impl LibraryClass {
         })
     }
 
-    /// The top-level constants the class only hosts (`ExprCold::top_level`),
-    /// then the class's own, each in run order: of one name, the last is the
-    /// one the class's code finds.
-    pub fn constants_own_last(&self) -> impl Iterator<Item = &(Symbol, Expr)> + '_ {
-        let of = |top: bool| self.constants().filter(move |(_, value)| value.cold().top_level == top);
-        of(true).chain(of(false))
-    }
-
     pub fn constants_mut(&mut self) -> impl DoubleEndedIterator<Item = &mut (Symbol, Expr)> + '_ {
         self.ran.constants_mut()
     }
