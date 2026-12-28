@@ -59,6 +59,11 @@ pub(crate) fn coerce_arg_for_param_ty(arg: &Expr, param_ty: &crate::ty::Ty) -> S
         if matches!(arg.ty, Some(Ty::Str | Ty::Sym)) {
             return format!("({}).to_string()", emit_expr(arg));
         }
+        if let (ExprNode::Hash { entries, .. }, Some(Ty::Hash { key, value })) =
+            (&*arg.node, &arg.ty)
+        {
+            return super::super::literal::render_hash(entries, Some(((**key).clone(), (**value).clone())));
+        }
         if let ExprNode::Array { elements, .. } = &*arg.node {
             return super::super::literal::emit_owned_array(elements, arg.ty.as_ref(), param_ty);
         }

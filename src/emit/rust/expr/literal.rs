@@ -18,17 +18,6 @@ use super::{
 /// get `.to_string()` coercion to keep type unification happy when the
 /// surrounding map is String-typed.
 pub(super) fn emit_hash(entries: &[(Expr, Expr)]) -> String {
-    if entries.is_empty() {
-        return "std::collections::HashMap::new()".to_string();
-    }
-    // Tuple-type unification: HashMap::from([(k, v), ...]) infers from
-    // the first tuple; later tuples must share that type. Coerce
-    // string-literal values to String when any sibling value is a
-    // non-literal String-typed expression.
-    let has_non_literal_str_value = entries.iter().any(|(_, v)| {
-        !matches!(&*v.node, ExprNode::Lit { value: Literal::Str { .. } | Literal::Sym { .. } })
-            && matches!(v.ty.as_ref(), Some(crate::ty::Ty::Str) | Some(crate::ty::Ty::Sym))
-    });
     // Tail-position return-type coercion: when the literal is the
     // method body's tail AND the declared return is `Hash<String, V>`,
     // coerce keys to String and values to V's storage. Without this,
@@ -42,6 +31,24 @@ pub(super) fn emit_hash(entries: &[(Expr, Expr)]) -> String {
         None
     };
 
+    render_hash(entries, return_hash_kv)
+}
+
+pub(super) fn render_hash(
+    entries: &[(Expr, Expr)],
+    return_hash_kv: Option<(crate::ty::Ty, crate::ty::Ty)>,
+) -> String {
+    if entries.is_empty() {
+        return "std::collections::HashMap::new()".to_string();
+    }
+    // Tuple-type unification: HashMap::from([(k, v), ...]) infers from
+    // the first tuple; later tuples must share that type. Coerce
+    // string-literal values to String when any sibling value is a
+    // non-literal String-typed expression.
+    let has_non_literal_str_value = entries.iter().any(|(_, v)| {
+        !matches!(&*v.node, ExprNode::Lit { value: Literal::Str { .. } | Literal::Sym { .. } })
+            && matches!(v.ty.as_ref(), Some(crate::ty::Ty::Str) | Some(crate::ty::Ty::Sym))
+    });
     // Heterogeneous primitive-value detection. When entries mix a
     // string-typed value (Ty::Str / Sym) with a non-string primitive
     // (Ty::Int / Bool / Float), `HashMap::from([(k, v), ...])` infers

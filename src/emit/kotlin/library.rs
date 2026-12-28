@@ -405,7 +405,9 @@ pub fn emit_library_class(lc: &LibraryClass) -> String {
                 // An unconstrained T can itself be nullable. Neither null nor
                 // lateinit is a valid initializer for a property of that type.
                 Some(ty @ Ty::TypeParam { .. }) if assigned.contains(n) => {
-                    out.push_str(&format!("    var {n}: {}\n", kotlin_ty(ty)));
+                    // Keep the field final for definite assignment, but mangle
+                    // its JVM accessor when getX/setX is a real Ruby method.
+                    out.push_str(&format!("    {}var {n}: {}\n", accessor_hidden("", taken(n)), kotlin_ty(ty)));
                 }
                 Some(ty) => out.push_str(&format!("    {}\n", render_member(&m, n, ty))),
                 None => out.push_str(&format!("    {m}var {n}: Any? = null\n")),

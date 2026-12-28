@@ -263,6 +263,35 @@ pub struct Ctx {
     pub super_method: Option<(ClassId, Symbol, bool)>,
 }
 
+impl Ctx {
+    /// Runtime files and application libraries share receiver and argument binding.
+    pub(crate) fn library_method(
+        owner: &ClassId,
+        binder: Option<&std::sync::Arc<crate::ty::ClassParams>>,
+        m: &crate::dialect::MethodDef,
+        ivars: &HashMap<Symbol, Ty>,
+    ) -> Self {
+        let mut ctx = Self::default();
+        ctx.annotate_self_dispatch = true;
+        ctx.ivar_bindings = ivars.clone();
+        ctx.self_ty = Some(Ty::Class { id: owner.clone(), args: Default::default() });
+        if let Some(binder) = binder {
+            ctx.class_side = m.receiver == crate::dialect::MethodReceiver::Class;
+            ctx.instance_body = !ctx.class_side;
+            ctx.super_method = Some((owner.clone(), m.name.clone(), ctx.class_side));
+            if ctx.instance_body {
+                ctx.self_ty = Some(binder.instance_type());
+            }
+        }
+        if let Some(Ty::Fn(sig)) = &m.signature {
+            for (p, t) in m.params.iter().zip(&sig.params) {
+                ctx.local_bindings.insert(p.name.clone(), (*t.ty).clone());
+            }
+        }
+        ctx
+    }
+}
+
 /// User-class dispatch data: table name (if any), instance shape,
 /// class/instance method tables. Built by [`super::Analyzer`] from
 /// Rails schema + conventions; the body-typer reads it.
@@ -3654,11 +3683,15 @@ impl<'a> BodyTyper<'a> {
                     for a in args.iter_mut() {
                         self.analyze_expr(a, ctx);
                     }
-                    // Generic factories need the arguments inferred from
-                    // initialize. Keep late binding for ordinary factories.
+                    // Specialize only a declared concrete factory such as
+                    // () -> Box[Integer]. Inferred factories and RBS `instance`
+                    // stay late-bound so Child.make still returns a Child.
                     if method.as_str() == "new"
+                        && let Some((owner, name, true)) = &ctx.super_method
                         && let Some(Ty::Class { id, args: params }) = &recv_ty
-                        && params.is_empty()
+                        && id == owner && params.is_empty()
+                        && let Some(Ty::Fn(sig)) = self.classes().get(id).and_then(|c| c.class_methods.get(name))
+                        && matches!(sig.ret.as_ref(), Ty::Class { id: ret, args } if ret == id && !args.is_empty())
                         && let Some(applied) = self.generic_instance_type(id, args)
                     {
                         return applied;

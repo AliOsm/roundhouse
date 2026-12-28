@@ -185,6 +185,21 @@ pub(super) fn emit_send(
     } else {
         rewrite_method_name(&effective_method)
     };
+    // A generic factory lives outside the instance impl. Infer its
+    // constructor arguments from the call, never from that impl's Self.
+    if method == "new" && in_class_method()
+        && recv.is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef))
+        && let Some(crate::ty::Ty::Class { id, args: params }) = outer_ty
+        && !params.is_empty()
+        && current_class_method_param_tys("new").is_some_and(|tys|
+            tys.iter().any(|ty| ty.class_binder(id).is_some()))
+    {
+        let name = id.0.as_str().rsplit("::").next().unwrap();
+        let values = args.iter().enumerate()
+            .map(|(i, a)| coerce_arg_for_class_method("new", i, a))
+            .collect::<Vec<_>>();
+        return format!("{name}::new({})", values.join(", "));
+    }
     let args_s: Vec<String> = args.iter().map(emit_expr).collect();
     // Free functions / module functions (Inflector.pluralize → bare
     // pluralize() in the inflector module). Implicit-self bare calls

@@ -14,6 +14,18 @@ class Box
     @value = item
   end
 
+  def self.number
+    new(42)
+  end
+
+  def self.text
+    self.new("ok")
+  end
+
+  def get_value
+    @value
+  end
+
   def read
     value
   end
@@ -26,6 +38,10 @@ end
 class Consumer
   def self.number
     Box.new(42).value
+  end
+
+  def self.mapping
+    Box.new({"a" => "b"}).value
   end
 
   def self.labels
@@ -50,12 +66,16 @@ const SIG: &str = r#"
 class Box[T]
   @value: T
   def initialize: (T item) -> void
+  def self.number: () -> Box[Integer]
+  def self.text: () -> Box[String]
+  def get_value: () -> T
   def read: () -> T
   def value: () -> T
 end
 
 class Consumer
   def self.number: () -> Integer
+  def self.mapping: () -> Hash[String, String]
   def self.labels: () -> Array[String]
   def self.optional_numbers: () -> Array[Integer?]
   def self.text: () -> String
@@ -103,6 +123,7 @@ fn constructor_infers_independent_arguments() {
             "number" => "Integer",
             "text" => "String",
             "labels" => "Array[String]",
+            "mapping" => "Hash[String, String]",
             "optional_numbers" => "Array[Integer?]",
             "article" => "Article",
             _ => unreachable!(),
@@ -160,11 +181,23 @@ fn rust_box_runs() {
         "pair.rb",
     ).unwrap();
     rs.push_str(&rust::emit_library_classes(&classes).unwrap());
+    let cache = parse_library_with_rbs(
+        b"class Cache\n def initialize(data)\n @data = data\n end\n def lookup(key)\n @data[key]\n end\nend",
+        "class Cache[K]\n def initialize: (Hash[K, String] data) -> void\n def lookup: (K key) -> String?\nend",
+        "cache.rb",
+    ).unwrap();
+    rs.push_str(&rust::emit_library_classes(&cache).unwrap());
     rs.push_str(
         r#"
 #[derive(Clone)]
 struct Article { id: i64 }
 fn main() {
+    assert_eq!(Box::number().get_value(), 42);
+    assert_eq!(Box::text().read(), "ok");
+    assert_eq!(Consumer::mapping()["a"], "b");
+    let cache = Cache::new(std::collections::HashMap::from([(1_i64, "one".to_owned())]));
+    assert_eq!(cache.lookup(1).as_deref(), Some("one"));
+    assert_eq!(cache.lookup(2), None);
     let mut pair = Pair::new(1_i64, true);
     pair.replace(3_i64);
     assert_eq!(pair.first(), 3);
@@ -217,6 +250,9 @@ end
         r#"
 class Article(val id: Long)
 fun main() {
+    check(Box.number().getValue() == 42L)
+    check(Box.text().read() == "ok")
+    check(Consumer.mapping()["a"] == "b")
     val number: Long = Box(42L).value()
     check(number == 42L)
     val text: String = Box("hello").value()
@@ -246,26 +282,25 @@ fun main() {
         .args(["-jar", "probe.jar"]));
 }
 
+fn box_app(prefix: &str) -> std::path::PathBuf {
+    let dir = scratch::dir(prefix);
+    for (path, source) in [
+        ("lib/box.rb", std::str::from_utf8(SOURCE).unwrap()),
+        ("sig/box.rbs", SIG),
+    ] {
+        let file = dir.join(path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, source.split_once("class Consumer").unwrap().0).unwrap();
+    }
+    dir
+}
+
 #[test]
 fn application_sidecar_supplies_the_generic_library_and_model_call() {
-    let dir = scratch::dir("generic-sidecar");
-    for sub in ["lib", "sig", "app/models", "db"] {
+    let dir = box_app("generic-sidecar");
+    for sub in ["app/models", "db"] {
         std::fs::create_dir_all(dir.join(sub)).unwrap();
     }
-    std::fs::write(
-        dir.join("lib/box.rb"),
-        std::str::from_utf8(SOURCE)
-            .unwrap()
-            .split("class Consumer")
-            .next()
-            .unwrap(),
-    )
-    .unwrap();
-    std::fs::write(
-        dir.join("sig/box.rbs"),
-        SIG.split("class Consumer").next().unwrap(),
-    )
-    .unwrap();
     std::fs::write(dir.join("db/schema.rb"), "ActiveRecord::Schema.define do\n  create_table :articles do |t|\n    t.string :title\n  end\nend\n").unwrap();
     std::fs::write(dir.join("app/models/article.rb"), "class Article < ActiveRecord::Base\n  def self.boxed\n    Box.new(42)\n  end\n  def self.boxed_number\n    Box.new(42).value\n  end\nend\n").unwrap();
     let mut app = roundhouse::ingest::ingest_app(&dir).unwrap();
@@ -343,12 +378,22 @@ fn application_sidecar_supplies_the_generic_library_and_model_call() {
             .find(|(name, _)| name.ends_with(path))
             .unwrap()
             .1;
-        let call = if target == BuildTarget::Rust {
-            "self.value()"
+        let expected = if target == BuildTarget::Rust {
+            [
+                "self.value()",
+                "fn number() -> Box<i64>",
+                "fn text() -> Box<String>",
+            ]
         } else {
-            "this.value()"
+            [
+                "this.value()",
+                "fun number(): Box<Long>",
+                "fun text(): Box<String>",
+            ]
         };
-        assert!(boxed.contains(call), "{boxed}");
+        for snippet in expected {
+            assert!(boxed.contains(snippet), "{path} lacks {snippet}: {boxed}");
+        }
         for (file, snippet) in [(path, declaration), (caller, signature)] {
             let (_, code) = files.iter().find(|(name, _)| name.ends_with(file)).unwrap();
             assert!(code.contains(snippet), "{file} lacks {snippet}");
@@ -372,6 +417,9 @@ fn constructors_reserve_trailing_arguments_and_match_nullable_patterns() {
             "42, tag: 0",
         ),
         ("Hash[Symbol, T] value", "value", "{tag: 42}"),
+        ("value: T", "value:", "value: 42"),
+        ("?value: T", "value: nil", "value: 42"),
+        ("**T value", "**value", "tag: 42"),
     ] {
         let source = format!(
             "class Holder\n def initialize({params})\n @value = value\n end\nend\nclass Use\n def self.run\n Holder.new({args})\n end\nend"
@@ -391,24 +439,7 @@ fn constructors_reserve_trailing_arguments_and_match_nullable_patterns() {
 #[test]
 fn rust_library_only_project_provides_view_imports() {
     use roundhouse::project::{BuildTarget, target_files};
-    let dir = scratch::dir("library-only");
-    for sub in ["lib", "sig"] {
-        std::fs::create_dir_all(dir.join(sub)).unwrap();
-    }
-    std::fs::write(
-        dir.join("lib/box.rb"),
-        std::str::from_utf8(SOURCE)
-            .unwrap()
-            .split("class Consumer")
-            .next()
-            .unwrap(),
-    )
-    .unwrap();
-    std::fs::write(
-        dir.join("sig/box.rbs"),
-        SIG.split("class Consumer").next().unwrap(),
-    )
-    .unwrap();
+    let dir = box_app("library-only");
     let mut app = roundhouse::ingest::ingest_app(&dir).unwrap();
     roundhouse::analyze::Analyzer::new(&app).analyze(&mut app);
     let files = target_files(&app, &dir, BuildTarget::Rust).unwrap();
@@ -488,4 +519,116 @@ fn generic_mixed_arrays_use_the_same_value_boxing_as_other_arrays() {
     let rs = rust::emit_library_classes(&classes).unwrap();
     let line = rs.lines().find(|line| line.contains("two")).unwrap();
     assert!(line.matches("Value::").count() >= 2, "{line}");
+}
+
+#[test]
+fn constructors_keep_class_values_and_tuple_components() {
+    for (param, declaration, arg, expected) in [
+        ("T", "", "Widget", "Class[Widget]"),
+        ("[T, String]", "[Integer, String] pair", "pair", "Integer"),
+    ] {
+        let args = if declaration.is_empty() { "" } else { "pair" };
+        let ruby = format!(
+            "class Holder\n def initialize(item)\n end\nend\nclass Use\n def self.run({args})\n Holder.new({arg})\n end\nend"
+        );
+        let rbs = format!(
+            "class Holder[T]\n def initialize: ({param} item) -> void\nend\nclass Use\n def self.run: ({declaration}) -> Holder\nend"
+        );
+        let classes = parse_library_with_rbs(ruby.as_bytes(), &rbs, "argument.rb").unwrap();
+        assert_eq!(
+            print_ty(classes[1].methods[0].body.ty.as_ref().unwrap()),
+            format!("Holder[{expected}]")
+        );
+    }
+}
+
+#[test]
+fn inherited_factories_keep_the_receiver_and_class_storage_is_nilable() {
+    let source = br#"
+class Box
+  def initialize(item)
+    @memo = item
+  end
+  def memo
+    @memo
+  end
+  def self.set
+    @memo = "x"
+  end
+  def self.read
+    @memo
+  end
+  def self.make
+    new(42)
+  end
+end
+class Child < Box
+  def child_only
+    7
+  end
+end
+class Use
+  def self.run
+    Child.make.child_only
+  end
+end
+"#;
+    let sig = r#"
+class Box[T]
+  @memo: T
+  def initialize: (T item) -> void
+  def memo: () -> T
+  def self.set: () -> String
+  def self.read: () -> String?
+  def self.make: () -> instance
+end
+class Child < Box[Integer]
+  def child_only: () -> Integer
+end
+class Use
+  def self.run: () -> Integer
+end
+"#;
+    let classes = parse_library_with_rbs(source, sig, "factory.rb").unwrap();
+    let body = |name: &str| {
+        classes[0]
+            .methods
+            .iter()
+            .find(|m| m.name.as_str() == name)
+            .unwrap()
+            .body
+            .ty
+            .as_ref()
+            .unwrap()
+    };
+    assert_eq!(body("make"), &Ty::SelfInstance);
+    assert_eq!(print_ty(body("read")), "String?");
+    assert_eq!(classes[2].methods[0].body.ty, Some(Ty::Int));
+}
+
+#[test]
+fn receiver_sides_with_the_same_name_retain_their_own_signatures() {
+    let classes = parse_library_with_rbs(
+        b"class Box\n def value\n @value\n end\n def self.value\n 1\n end\nend",
+        "class Box[T]\n def value: () -> T\n def self.value: () -> Integer\nend",
+        "box.rb",
+    )
+    .unwrap();
+    let methods = &classes[0].methods;
+    assert!(
+        matches!(&methods[0].signature, Some(Ty::Fn(sig)) if matches!(sig.ret.as_ref(), Ty::TypeParam { .. }))
+    );
+    assert!(matches!(&methods[1].signature, Some(Ty::Fn(sig)) if *sig.ret == Ty::Int));
+}
+
+#[test]
+fn a_rigid_parameter_has_no_implicit_default() {
+    let classes = parse_library_with_rbs(
+        b"class Slot\n def initialize\n end\n def store(item)\n @item = item\n end\nend",
+        "class Slot[T]\n def initialize: () -> void\n def store: (T item) -> void\nend",
+        "slot.rb",
+    )
+    .unwrap();
+    let error = rust::emit_library_classes(&classes).unwrap_err();
+    assert!(error.contains("@item"), "{error}");
 }

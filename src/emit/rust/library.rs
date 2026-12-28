@@ -254,7 +254,12 @@ pub fn emit_library_class(class: &LibraryClass) -> Result<String, String> {
     } else {
         // Ruby field reads return owned values. The generated getter clones
         // a non-Copy field without consuming its receiver.
-        let bounds = names.iter().map(|n| format!("{n}: Clone")).collect::<Vec<_>>();
+        let bounds = names.iter().enumerate().map(|(i, n)| {
+            let hash_key = ivars.iter().any(|(_, ty)| matches!(ty, Ty::Hash { key, .. }
+                if matches!(key.as_ref(), Ty::TypeParam { index, .. } if *index == i)));
+            if hash_key { format!("{n}: Clone + Eq + std::hash::Hash") }
+            else { format!("{n}: Clone") }
+        }).collect::<Vec<_>>();
         (format!("<{}>", names.join(", ")), format!("<{}>", bounds.join(", ")))
     };
     writeln!(out, "pub struct {name}{params} {{").unwrap();
@@ -294,6 +299,9 @@ pub fn emit_library_class(class: &LibraryClass) -> Result<String, String> {
     // them via `Type::name(...)`, same dispatch path static-safe
     // instance methods use.
     writeln!(out, "impl{bounds} {name}{params} {{").unwrap();
+    // A class method has no instance to supply T. Put these methods
+    // on one concrete specialization so Box::make() needs no turbofish.
+    let mut class_body = String::new();
     let mut first = true;
     // Make this class's ivar → field-type table available to
     // `emit_assign` (via thread-local) so RHS values can be coerced
@@ -306,10 +314,13 @@ pub fn emit_library_class(class: &LibraryClass) -> Result<String, String> {
     let class_method_param_tys = collect_class_method_param_tys(&class.methods);
     let body_result = super::expr::with_class_method_param_tys(class_method_param_tys, collect_class_method_defaults(class), || super::expr::with_ivar_types(ivar_type_map, || super::expr::with_static_methods(static_method_names.clone(), || {
         for m in &class.methods {
-            if !first {
-                writeln!(out).unwrap();
-            }
-            first = false;
+            let out = if !names.is_empty() && m.receiver == MethodReceiver::Class {
+                &mut class_body
+            } else {
+                if !first { writeln!(out).unwrap(); }
+                first = false;
+                &mut out
+            };
             let body = match m.receiver {
                 MethodReceiver::Class => {
                     // `def self.X` → `pub fn X(...)` with no receiver.
@@ -333,6 +344,11 @@ pub fn emit_library_class(class: &LibraryClass) -> Result<String, String> {
         Ok::<(), String>(())
     })));
     body_result?;
+    if !class_body.is_empty() {
+        let units = vec!["()"; names.len()].join(", ");
+        writeln!(out, "}}\n\nimpl {name}<{units}> {{").unwrap();
+        out.push_str(&class_body);
+    }
     if name == "Base"
         && class
             .methods

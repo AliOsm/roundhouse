@@ -671,6 +671,9 @@ pub(super) fn emit_instance_method(
             collect_ivars_assigned_in_body(&m.body);
         for (fname, fty) in ivars {
             if !assigned.contains(fname) {
+                if matches!(fty, Ty::TypeParam { .. }) {
+                    return Err(format!("generic field @{fname} needs an assignment in initialize"));
+                }
                 writeln!(
                     out,
                     "    let {}: {} = {};",

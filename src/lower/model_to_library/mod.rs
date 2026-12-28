@@ -272,13 +272,19 @@ pub fn lower_models_with_registry_and_params(
     lower_models_inner(models, schema, extra_class_infos, params_specs, &Default::default(), Materialization::Emit, FinderInputs::Scalar)
 }
 
+/// A class binder belongs to instance methods only. Use this same lookup
+/// for target selection, Ruby signature erasure and signature attachment.
+fn generic_signature<'a>(
+    app: &'a crate::App, owner: &ClassId, method: &MethodDef,
+) -> Option<&'a Ty> {
+    if method.receiver != MethodReceiver::Instance { return None; }
+    let sig = app.rbs_signatures.get(owner)?.get(&method.name)?;
+    sig.class_binder(owner)?;
+    Some(sig)
+}
+
 pub(crate) fn emits_generic_class(app: &crate::App, class: &LibraryClass) -> bool {
-    !class.is_module && app.rbs_signatures.get(&class.name).is_some_and(|sigs| {
-        class.methods.iter().any(|method| {
-            method.receiver == MethodReceiver::Instance
-                && sigs.get(&method.name).and_then(|sig| sig.class_binder(&class.name)).is_some()
-        })
-    })
+    !class.is_module && class.methods.iter().any(|m| generic_signature(app, &class.name, m).is_some())
 }
 
 /// Include RBS-parameterized library classes in the model namespace of
@@ -290,17 +296,11 @@ pub(crate) fn lower_with_generic_classes(
     specs: &crate::lower::controller_to_library::params::ParamsSpecs,
 ) -> (Vec<LibraryClass>, HashMap<ClassId, crate::analyze::ClassInfo>) {
     let mut libraries = Vec::new();
-    for class in app.library_classes.iter().filter(|class| emits_generic_class(app, class)) {
-        let sigs = &app.rbs_signatures[&class.name];
-        let mut class = class.clone();
-        // Analysis may leave initialize without an inferred signature.
-        // Its explicit parameter types still control native construction.
-        for method in &mut class.methods {
-            if method.receiver == MethodReceiver::Instance
-                && let Some(sig) = sigs.get(&method.name)
-                && sig.class_binder(&class.name).is_some()
-            {
-                method.signature = Some(sig.clone());
+    for source in app.library_classes.iter().filter(|c| emits_generic_class(app, c)) {
+        let mut class = source.clone();
+        for m in &mut class.methods {
+            if let Some(sig) = generic_signature(app, &source.name, m) {
+                m.signature = Some(sig.clone());
             }
         }
         extras.push((class.name.clone(), class_info_from_library_class(&class)));
@@ -309,41 +309,41 @@ pub(crate) fn lower_with_generic_classes(
     let (mut classes, registry) = lower_models_with_registry_params_and_views(
         &app.models, &app.schema, &app.views, extras, specs,
     );
+    if libraries.is_empty() { return (classes, registry); }
+    // Both backends share one model namespace. Fail before duplicate
+    // short names can overwrite a file or introduce ambiguous re-exports.
+    let mut names = crate::det::HashMap::default();
+    let generic: crate::det::HashSet<_> = libraries.iter().map(|c| c.name.clone()).collect();
+    for class in classes.iter().chain(&libraries) {
+        let short = class.name.0.as_str().rsplit("::").next().unwrap();
+        if let Some(other) = names.insert(short, &class.name)
+            && generic.contains(&class.name)
+        {
+            crate::emit::diagnostics::push(crate::diagnostic::Diagnostic::unsupported(
+                crate::span::Span::synthetic(), None, "generic class name collision",
+                format!("{} and {} both emit as {short}", other.0, class.name.0),
+            ));
+        }
+    }
     // App analysis leaves implicit receivers bare. Resolve them after
     // all sibling signatures are present, as for other library methods.
     let typer = crate::analyze::BodyTyper::new(&registry);
     for class in &mut libraries {
-        let Some(binder) = class.class_params().cloned() else { continue };
-        let mut instance_ivars = HashMap::default();
-        let mut class_ivars = HashMap::default();
-        for method in &class.methods {
-            let bindings = match method.receiver {
-                MethodReceiver::Class => &mut class_ivars,
-                MethodReceiver::Instance => &mut instance_ivars,
-            };
-            crate::analyze::extract_ivar_assignments(&method.body, bindings);
+        if let Some(parent) = class.parent.as_ref().filter(|p| generic.contains(*p)) {
+            crate::emit::diagnostics::push(crate::diagnostic::Diagnostic::unsupported(
+                crate::span::Span::synthetic(), None, "generic superclass",
+                format!("{} cannot yet project the type arguments of {}", class.name.0, parent.0),
+            ));
         }
-        let instance_ty = binder.instance_type();
-        let class_ty = Ty::Class { id: class.name.clone(), args: Default::default() };
+        let Some(binder) = class.class_params().cloned() else { continue };
+        let (instance_ivars, class_ivars) = crate::analyze::library_ivars(&class.methods, true);
+        let owner = class.name.clone();
         for method in &mut class.methods {
-            let mut ctx = crate::analyze::Ctx::default();
-            ctx.class_side = method.receiver == MethodReceiver::Class;
-            ctx.instance_body = !ctx.class_side;
-            ctx.annotate_self_dispatch = true;
-            // A factory calls new on the unparameterized class. Only
-            // instances inherit the class binder and initializer writes.
-            let (receiver, ivars) = if ctx.class_side {
-                (&class_ty, &class_ivars)
-            } else {
-                (&instance_ty, &instance_ivars)
+            let ivars = match method.receiver {
+                MethodReceiver::Class => &class_ivars,
+                MethodReceiver::Instance => &instance_ivars,
             };
-            ctx.self_ty = Some(receiver.clone());
-            ctx.ivar_bindings = ivars.clone();
-            if let Some(Ty::Fn(sig)) = &method.signature {
-                for (p, t) in method.params.iter().zip(&sig.params) {
-                    ctx.local_bindings.insert(p.name.clone(), (*t.ty).clone());
-                }
-            }
+            let ctx = crate::analyze::Ctx::library_method(&owner, Some(&binder), method, ivars);
             typer.analyze_expr(&mut method.body, &ctx);
         }
     }
@@ -4960,6 +4960,20 @@ pub(crate) fn nullable_column_names(table: Option<&Table>) -> Vec<Symbol> {
 mod tests {
     use super::*;
     use std::{collections::HashMap, path::PathBuf};
+
+    #[test]
+    fn generic_libraries_report_ambiguous_names_and_unmapped_parent_arguments() {
+        let ruby = b"class Parent\n def read\n @v\n end\nend\nclass Child < Parent\n def local\n @v\n end\nend\nclass Other::Child\n def local\n @v\n end\nend";
+        let rbs = "class Parent[T]\n def read: () -> T\nend\nclass Child[U] < Parent[Array[U]]\n def local: () -> U\nend\nclass Other::Child[V]\n def local: () -> V\nend";
+        let mut app = crate::App::new();
+        app.rbs_signatures = crate::rbs::parse_app_signatures(rbs).unwrap();
+        app.library_classes = crate::runtime_src::parse_library_with_rbs(ruby, rbs, "nested.rb").unwrap();
+        let specs = crate::lower::controller_to_library::params::collect_specs(&[]);
+        let (_, diagnostics) = crate::emit::diagnostics::scope(|| lower_with_generic_classes(&app, vec![], &specs));
+        let report = format!("{diagnostics:?}");
+        assert!(report.contains("generic class name collision"), "{report}");
+        assert!(report.contains("generic superclass"), "{report}");
+    }
 
     #[test]
     fn generic_factories_and_instance_methods_have_separate_receivers() {

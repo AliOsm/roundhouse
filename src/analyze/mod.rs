@@ -11290,8 +11290,29 @@ fn class_object_union(answers: &[Option<&Ty>]) -> Option<Ty> {
     })
 }
 
+/// Generic library classes keep instance slots separate from singleton
+/// storage. A caller may read a class ivar before any writer has run.
+pub(crate) fn library_ivars(
+    methods: &[crate::dialect::MethodDef],
+    separate_class: bool,
+) -> (HashMap<Symbol, Ty>, HashMap<Symbol, Ty>) {
+    let (mut instance, mut class) = (HashMap::default(), HashMap::default());
+    for m in methods {
+        let bindings = if separate_class && m.receiver == crate::dialect::MethodReceiver::Class {
+            &mut class
+        } else {
+            &mut instance
+        };
+        extract_ivar_assignments(&m.body, bindings);
+    }
+    for ty in class.values_mut() {
+        *ty = union_of(ty.clone(), Ty::Nil);
+    }
+    (instance, class)
+}
+
 // Recorded flat, a class object argument would type its parameter as an instance of that class.
-fn class_object_arg_ty(arg: &Expr, ty: Ty) -> Ty {
+pub(crate) fn class_object_arg_ty(arg: &Expr, ty: Ty) -> Ty {
     // `x.class` is typed as x's own class (so `self.class.find` dispatches), which as a parameter declared an instance.
     if let ExprNode::Send { recv: Some(r), method, args, block: None, .. } = &*arg.node
         && method.as_str() == "class"

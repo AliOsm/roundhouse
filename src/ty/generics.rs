@@ -74,16 +74,45 @@ impl Ty {
             .params
             .iter()
             .any(|p| matches!(p.kind, ParamKind::Keyword { .. } | ParamKind::KeywordRest));
-        let args = match args.split_last() {
-            Some((last, positional))
-                if accepts_keywords
-                    && matches!(&*last.node, ExprNode::Hash { kwargs: true, .. }) =>
-            {
-                positional
-            }
-            _ => args,
+        let (args, keywords) = match args.split_last() {
+            Some((last, positional)) if accepts_keywords => match &*last.node {
+                ExprNode::Hash {
+                    kwargs: true,
+                    entries,
+                } => (positional, entries.as_slice()),
+                _ => (args, &[][..]),
+            },
+            _ => (args, &[][..]),
         };
         let mut slots = vec![None; binder.names.len()];
+        let mut bind = |pattern: &Ty, value: &crate::Expr| {
+            if let Some(ty) = &value.ty {
+                let actual = crate::analyze::class_object_arg_ty(value, ty.clone());
+                pattern.bind_argument(owner, &actual, &mut slots);
+            }
+        };
+        for (key, value) in keywords {
+            let ExprNode::Lit {
+                value: crate::expr::Literal::Sym { value: name },
+            } = &*key.node
+            else {
+                return None;
+            };
+            if let Some(p) = sig
+                .params
+                .iter()
+                .find(|p| matches!(p.kind, ParamKind::Keyword { .. }) && &p.name == name)
+            {
+                bind(&p.ty, value);
+            } else if let Some(p) = sig
+                .params
+                .iter()
+                .find(|p| matches!(p.kind, ParamKind::KeywordRest))
+                && let Ty::Hash { value: pattern, .. } = p.ty.as_ref()
+            {
+                bind(pattern, value);
+            }
+        }
         // Reserve trailing required arguments before consuming an optional
         // or a splat. Keyword parameters have no positional slot.
         let mut next = 0;
@@ -106,9 +135,7 @@ impl Ty {
                 _ => continue,
             };
             for arg in args.iter().skip(next).take(count) {
-                if let Some(actual) = &arg.ty {
-                    pattern.bind_argument(owner, actual, &mut slots);
-                }
+                bind(pattern, arg);
             }
             next += count;
         }
@@ -135,6 +162,11 @@ impl Ty {
                 let actual = actual.peel_nilable();
                 if !matches!(actual, Ty::Nil) && !matches!(pattern, Ty::Union { .. }) {
                     pattern.bind_argument(owner, actual, slots);
+                }
+            }
+            (Ty::Tuple { elems }, Ty::Tuple { elems: values }) if elems.len() == values.len() => {
+                for (pattern, arg) in elems.iter().zip(values.iter()) {
+                    pattern.bind_argument(owner, arg, slots);
                 }
             }
             (Ty::Array { elem }, Ty::Array { elem: arg }) => elem.bind_argument(owner, arg, slots),

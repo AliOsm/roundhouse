@@ -1833,7 +1833,14 @@ fn emit_send(
     // Not each argument rendered as it is: a Range has no Kotlin value here, and the slice paths below read its bounds instead
     let args_s: Vec<String> = args
         .iter()
-        .map(|a| if matches!(&*a.node, ExprNode::Range { .. }) { String::new() } else { emit_expr(a) })
+        .enumerate()
+        .map(|(i, a)| match &*a.node {
+            ExprNode::Range { .. } => String::new(),
+            ExprNode::Hash { kwargs: false, entries } if method == "new"
+                && matches!(method_positional_param_ty(recv, "initialize", i),
+                    Some(crate::ty::Ty::TypeParam { .. })) => emit_hash_precise(entries, a),
+            _ => emit_expr(a),
+        })
         .collect();
 
     // `self.class.METHOD(...)` → unqualified `METHOD(...)`. Ruby's
@@ -1918,7 +1925,9 @@ fn emit_send(
             if is_method {
                 return format!("{}.`new`({})", emit_expr(r), emit_call_args(recv, "new", args));
             }
-            return format!("{}({})", emit_expr(r), args_s.join(", "));
+            if !matches!(&*r.node, ExprNode::SelfRef) {
+                return format!("{}({})", emit_expr(r), args_s.join(", "));
+            }
         }
         let cls = CURRENT_CLASS.with(|c| c.borrow().clone());
         if !cls.is_empty() {

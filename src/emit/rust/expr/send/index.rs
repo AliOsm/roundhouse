@@ -174,6 +174,12 @@ pub(super) fn try_recv_typed_method(
                     emit_expr(r),
                 ));
             }
+            if let Some(crate::ty::Ty::Hash { key, value }) = recv_ty
+                && matches!(key.as_ref(), crate::ty::Ty::TypeParam { .. })
+            {
+                let flatten = if super::super::util::is_option_ty(value) { ".flatten()" } else { "" };
+                return Some(format!("{}.get(&{}).cloned(){flatten}", emit_expr(r), emit_expr(&args[0])));
+            }
             // Missing key or nil value, Ruby's nil either way.
             if map_holds_option(recv_ty) {
                 return Some(format!("{}.get({}).cloned().flatten()", emit_expr(r), emit_expr(&args[0])));

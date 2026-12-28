@@ -710,36 +710,10 @@ pub fn parse_library_with_rbs(
     for lc in &mut library_classes {
         let scope_constants = class_constants.get(&lc.name).unwrap_or(&constants);
         let class_name = lc.name.clone();
-        let instance_ty = lc.class_params().map(|b| b.instance_type());
-        let build_ctx = |m: &MethodDef,
-                         ivars: &crate::det::HashMap<Symbol, Ty>|
-         -> crate::analyze::Ctx {
-            let mut ctx = crate::analyze::Ctx::default();
-            if let Some(Ty::Fn(fn_ty)) = &m.signature {
-                for (param, p) in m.params.iter().zip(fn_ty.params.iter()) {
-                    ctx.local_bindings.insert(param.name.clone(), (*p.ty).clone());
-                }
-            }
-            ctx.self_ty = Some(Ty::Class {
-                id: class_name.clone(),
-                args: vec![].into(),
-            });
-            if let Some(ty) = &instance_ty {
-                ctx.class_side = m.receiver == MethodReceiver::Class;
-                ctx.instance_body = !ctx.class_side;
-                if ctx.instance_body {
-                    ctx.self_ty = Some(ty.clone());
-                }
-            }
-            ctx.ivar_bindings = ivars.clone();
+        let binder = lc.class_params().cloned();
+        let build_ctx = |m: &MethodDef, ivars: &crate::det::HashMap<Symbol, Ty>| {
+            let mut ctx = crate::analyze::Ctx::library_method(&class_name, binder.as_ref(), m, ivars);
             ctx.constants = scope_constants.clone();
-            // Opt in to typer's self-dispatch annotation: bare Sends
-            // that resolve through this class's methods get
-            // `Some(SelfRef)` written back on their recv. Per-target
-            // emit sees explicit self-receivers and renders accordingly
-            // (Ruby: implicit, drop the prefix; TS: `this.method`).
-            // Eliminates the prior `rewrite_bare_sends_to_self` pre-pass.
-            ctx.annotate_self_dispatch = true;
             ctx
         };
 
@@ -751,17 +725,7 @@ pub fn parse_library_with_rbs(
             typer.analyze_expr(&mut m.body, &ctx);
         }
 
-        let mut flow_ivars: crate::det::HashMap<Symbol, Ty> =
-            crate::det::HashMap::default();
-        let mut class_ivars = crate::det::HashMap::default();
-        for m in &lc.methods {
-            let bindings = if instance_ty.is_some() && m.receiver == MethodReceiver::Class {
-                &mut class_ivars
-            } else {
-                &mut flow_ivars
-            };
-            crate::analyze::extract_ivar_assignments(&m.body, bindings);
-        }
+        let (mut flow_ivars, class_ivars) = crate::analyze::library_ivars(&lc.methods, binder.is_some());
         // Override flow-inferred ivar types with RBS-declared
         // attr_accessor getter return types. `@params = {}` infers
         // `Hash<Var, Var>` from the body; the RBS getter says
@@ -796,7 +760,7 @@ pub fn parse_library_with_rbs(
                 .collect();
             for m in &mut lc.methods {
                 stamp_sig_return_on_empty_tail(m);
-                let bindings = if instance_ty.is_some() && m.receiver == MethodReceiver::Class {
+                let bindings = if binder.is_some() && m.receiver == MethodReceiver::Class {
                     &class_ivars
                 } else {
                     &reseeded
@@ -817,6 +781,7 @@ pub fn parse_library_with_rbs(
                 e.node.for_each_child_mut(&mut |c| stamp(c, declared));
             }
             for m in &mut lc.methods {
+                if binder.is_some() && m.receiver == MethodReceiver::Class { continue; }
                 stamp(&mut m.body, declared);
             }
         }
