@@ -1524,7 +1524,8 @@ module ActiveRecord
     end
 
     def as_json(options = nil)
-      to_a.map { |rec| rec.as_json(options) }
+      # Not nil passed on: a model's `as_json(options = {})` reads its own default then.
+      options ? to_a.map { |rec| rec.as_json(options.dup) } : to_a.map { |rec| rec.as_json }
     end
 
     def to_json(*args)
@@ -3130,7 +3131,7 @@ module ActiveRecord
       end
 
       def as_json(options = nil)
-        map { |rec| rec.as_json(options) }
+        options ? map { |rec| rec.as_json(options.dup) } : map { |rec| rec.as_json }
       end
 
       def to_json(*args)
