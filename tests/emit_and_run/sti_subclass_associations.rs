@@ -55,3 +55,43 @@ fn a_dependent_that_a_hook_precedes_is_reported() {
     }
     assert!(silent.is_empty(), "{silent:?}");
 }
+
+/// An option or a name that is not read as Rails reads it would leave a default, and a `dependent:` would act on the rows of that.
+#[test]
+fn an_association_that_is_not_read_whole_is_reported() {
+    let class = |body: &str| format!("class TicketItem < Item\n{body}end\n");
+    let photo = "class Photo < ApplicationRecord\nend\n";
+    let mut silent = Vec::new();
+    for (what, body) in [
+        ("a constant key", "  FK = :item_id\n  has_many :photos, foreign_key: FK, dependent: :delete_all\n"),
+        ("a constant owner key", "  PK = :code\n  has_many :photos, primary_key: PK, dependent: :destroy\n"),
+        ("a constant inverse", "  INV = :boss\n  has_many :photos, inverse_of: INV, dependent: :destroy\n"),
+        ("a through in a string", "  has_many :photos, through: \"links\", dependent: :delete_all\n"),
+        ("an interface in a string", "  has_many :uploads, as: \"owner\", foreign_key: :owner_id, dependent: :delete_all\n"),
+        ("a computed option", "  OPT = :class_name\n  has_many :photos, OPT => \"Upload\", dependent: :destroy\n"),
+        ("an option not known here", "  has_many :photos, anonymous_class: Upload, dependent: :destroy\n"),
+        ("a composite key", "  has_many :photos, foreign_key: [:item_id, :ticket_item_id], primary_key: [:code, :id], dependent: :delete_all\n"),
+        ("a composite owner", "  query_constraints :code, :id\n  has_many :photos, dependent: :destroy\n"),
+        ("another model_name", "  def self.model_name = Item.model_name\n  has_many :photos, dependent: :destroy\n"),
+        ("a reader of its own", "  has_many :photos, dependent: :destroy\n  def photos = Photo.all\n"),
+        ("a reader from a module", "  include Showing\n  has_many :photos, dependent: :destroy\n"),
+        ("a scope from elsewhere", "  has_many :photos, SCOPE, dependent: :destroy\n"),
+    ] {
+        let app = app().write("app/models/item_run.rb", "class ItemRun\nend\n").write("app/models/concerns/showing.rb", "module Showing\n  def photos = Photo.all\nend\n");
+        if !app.write("app/models/ticket_item.rb", &class(body)).emit(roundhouse::project::BuildTarget::Ruby).1.join("\n").contains("has_many") {
+            silent.push(what);
+        }
+    }
+    for (what, path, text) in [
+        ("an acronym", "app/models/api_item.rb", "class APIItem < Item\n  has_many :photos, foreign_key: :item_id, dependent: :delete_all\nend\n"),
+        ("a nearer subclass of a model", "app/models/ticket_item/photo.rb", "class TicketItem::Photo < Upload\nend\n"),
+        ("a nearer class that is no model", "app/models/ticket_item/photo.rb", "class TicketItem::Photo\nend\n"),
+        ("a reader of a class below", "app/models/vip_item.rb", "class VipItem < TicketItem\n  def photos = Photo.all\nend\n"),
+    ] {
+        let app = app().write("app/models/item_run.rb", "class ItemRun\nend\n").write("app/models/photo.rb", photo).write("app/models/ticket_item.rb", &class("  has_many :photos, dependent: :destroy\n"));
+        if !app.write(path, text).emit(roundhouse::project::BuildTarget::Ruby).1.join("\n").contains("has_many") {
+            silent.push(what);
+        }
+    }
+    assert!(silent.is_empty(), "{silent:?}");
+}
