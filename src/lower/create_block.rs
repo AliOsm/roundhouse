@@ -108,7 +108,11 @@ fn rewrite_create_block(
                 return;
             }
         }
-        if let Some(Ty::Class { id, .. }) = &r.ty {
+        if let Some(Ty::Class { id, args }) = &r.ty {
+            let id = match (id.0.as_str(), args.as_slice()) {
+                ("Class", [Ty::Class { id: inner, .. }]) => inner,
+                _ => id,
+            };
             if is_core_or_stdlib_const(id.0.as_str())
                 || (!models.is_empty() && non_model_classes.contains(id))
             {
@@ -253,12 +257,41 @@ fn rewrite_create_block(
     expr.ty = record_ty;
 }
 
-/// The type analysis gave a read of the local `name` in `e`.
+/// The type analysis gave a read of the local `name` in `e`,
+/// ignoring nested scopes that shadow `name`.
 fn find_var_ty(e: &Expr, name: &Symbol) -> Option<Ty> {
-    if let ExprNode::Var { name: n, .. } = &*e.node {
-        if n == name && e.ty.is_some() {
-            return e.ty.clone();
+    match &*e.node {
+        ExprNode::Var { name: n, .. } if n == name && e.ty.is_some() => return e.ty.clone(),
+        ExprNode::Let { name: bound, value, body, .. } => {
+            if let Some(ty) = find_var_ty(value, name) {
+                return Some(ty);
+            }
+            return if bound == name { None } else { find_var_ty(body, name) };
         }
+        ExprNode::Lambda {
+            params,
+            rest_param,
+            extra_params,
+            block_param,
+            block_locals,
+            body,
+            ..
+        } => {
+            for p in extra_params {
+                if let Some(default) = &p.default {
+                    if let Some(ty) = find_var_ty(default, name) {
+                        return Some(ty);
+                    }
+                }
+            }
+            let shadows = params.iter().any(|p| p == name)
+                || rest_param.as_ref() == Some(name)
+                || extra_params.iter().any(|p| &p.name == name)
+                || block_param.as_ref() == Some(name)
+                || block_locals.iter().any(|p| p == name);
+            return if shadows { None } else { find_var_ty(body, name) };
+        }
+        _ => {}
     }
     let mut found = None;
     e.node.for_each_child(&mut |c| {

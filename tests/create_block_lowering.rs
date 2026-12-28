@@ -8,7 +8,7 @@
 
 use roundhouse::analyze::{Analyzer, Diagnostic};
 use roundhouse::emit::ruby::emit_library;
-use roundhouse::ingest::ingest_library_classes;
+use roundhouse::ingest::{ingest_library_classes, ingest_model, ingest_schema};
 use roundhouse::lower::apply_create_block_inline;
 use roundhouse::App;
 
@@ -140,4 +140,81 @@ end
         "Tempfile.create must not emit file.save:\n{out}"
     );
     assert!(diags.is_empty(), "stdlib Tempfile.create must not emit residue: {diags:?}");
+}
+
+fn lower_and_emit_with_post_model(library: &str) -> (String, Vec<Diagnostic>) {
+    let schema = ingest_schema(
+        br#"
+ActiveRecord::Schema[7.1].define(version: 1) do
+  create_table "posts", force: :cascade do |t|
+    t.string "title"
+  end
+end
+"#,
+        "db/schema.rb",
+    )
+    .expect("ingest schema");
+    let mut app = App::new();
+    let post = ingest_model(
+        b"class Post < ApplicationRecord\nend\n",
+        "app/models/post.rb",
+        &schema,
+        &Default::default(),
+    )
+    .expect("ingest model")
+    .expect("model recognized");
+    app.models.push(post);
+    app.schema = schema;
+    for lc in ingest_library_classes(library.as_bytes(), "test.rb").expect("ingest library") {
+        app.library_classes.push(lc);
+    }
+    Analyzer::new(&app).analyze(&mut app);
+    let diags = apply_create_block_inline(&mut app);
+    let out = emit_library(&app)
+        .into_iter()
+        .filter(|f| f.path.extension().is_some_and(|e| e == "rb"))
+        .map(|f| f.content)
+        .collect::<Vec<_>>()
+        .join("\n");
+    (out, diags)
+}
+
+#[test]
+fn class_wrapped_model_receiver_still_inlines() {
+    let (out, diags) = lower_and_emit_with_post_model(
+        r#"
+class PostFactory
+  def build
+    model_class = Post
+    model_class.create! do |record|
+      record.title = "draft"
+    end
+  end
+end
+"#,
+    );
+    assert!(!out.contains("create!"), "Class<Post> receiver should inline:\n{out}");
+    assert!(out.contains("record = model_class.new"), "{out}");
+    assert!(out.contains("record.save"), "{out}");
+    assert!(diags.is_empty(), "unexpected residue: {diags:?}");
+}
+
+#[test]
+fn shadowed_nested_block_param_does_not_suppress_model_inlining() {
+    let (out, diags) = lower_and_emit_with_post_model(
+        r#"
+class PostFactory
+  def build
+    Post.create! do |record|
+      File.tap { |record| record.name }
+      record.title = "draft"
+    end
+  end
+end
+"#,
+    );
+    assert!(!out.contains("create!"), "shadowed inner param should not block inlining:\n{out}");
+    assert!(out.contains("record = Post.new"), "{out}");
+    assert!(out.contains("record.save"), "{out}");
+    assert!(diags.is_empty(), "unexpected residue: {diags:?}");
 }
