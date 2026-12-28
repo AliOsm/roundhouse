@@ -149,7 +149,7 @@ fn guard_body(guard: &Expr) -> Option<(Symbol, Expr)> {
                     match &*value.node {
                         ExprNode::Array { .. } => send(value.span, Some(value.clone()), "include?", vec![asked]),
                         ExprNode::Lit { value: crate::expr::Literal::Bool { value: given } } => {
-                            send(value.span, Some(empty()), if *given { "!=" } else { "==" }, vec![text(asked)])
+                            send(value.span, Some(empty()), if *given { "!=" } else { "==" }, vec![send(value.span, Some(text(asked)), "strip", vec![])])
                         }
                         ExprNode::Lit { value: crate::expr::Literal::Regex { .. } | crate::expr::Literal::Str { .. } } => {
                             send(value.span, Some(value.clone()), "===", vec![text(asked)])

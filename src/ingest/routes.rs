@@ -1896,8 +1896,15 @@ fn ingest_route_stmts<'pr>(
             continue;
         }
 
+        if method == "connect" {
+            route_refusal(&call.as_node(), file, cx, "`connect` route", "it is drawn as a GET of that path alone: Rails takes CONNECT too, and any path under it");
+        }
         if method == "resources_path_names" {
-            let names = scope_path_names(&call.arguments().map(|a| a.arguments().iter().filter_map(|arg| arg.as_keyword_hash_node()).flat_map(|h| h.elements().iter().collect::<Vec<_>>()).collect::<Vec<_>>()).unwrap_or_default(), file)?;
+            let names = scope_path_names(&call.arguments().map(|a| a.arguments().iter().flat_map(|arg| match (arg.as_keyword_hash_node(), arg.as_hash_node()) {
+                (Some(h), _) => h.elements().iter().collect::<Vec<_>>(),
+                (_, Some(h)) => h.elements().iter().collect(),
+                _ => vec![arg],
+            }).collect::<Vec<_>>()).unwrap_or_default(), file)?;
             cx.path_names.borrow_mut().extend(names);
             continue;
         }
@@ -1992,7 +1999,12 @@ fn merge_block_defaults(entries: &mut [RouteSpec], values: &BlockDefaults) -> bo
                 }
                 true
             }
-            RouteSpec::Scope { entries, .. } | RouteSpec::Exclusive { entries } | RouteSpec::Shallow { entries, .. } | RouteSpec::Guarded { entries, .. } => {
+            RouteSpec::Scope { entries, defaults, .. } => {
+                // The inner scope's own value is over this one.
+                let left: BlockDefaults = values.iter().filter(|(key, _)| !defaults.contains_key(*key)).map(|(k, v)| (k.clone(), v.clone())).collect();
+                merge_block_defaults(entries, &left)
+            }
+            RouteSpec::Exclusive { entries } | RouteSpec::Shallow { entries, .. } | RouteSpec::Guarded { entries, .. } => {
                 merge_block_defaults(entries, values)
             }
             _ => false,
@@ -2370,6 +2382,19 @@ fn retag_scope(entries: &mut Vec<RouteSpec>, scope: ResourceScope) {
                     entries: vec![resource],
                 };
             }
+            RouteSpec::Root { .. } => {
+                let root = entry.clone();
+                *entry = RouteSpec::Scope {
+                    path: None,
+                    module: None,
+                    as_prefix: None,
+                    defaults: IndexMap::new(),
+                    nest: false,
+                    suppress_helpers: false, mount: false,
+                    within: scope,
+                    entries: vec![root],
+                };
+            }
             _ => {}
         }
     }
@@ -2623,6 +2648,8 @@ fn within_path_of<T>(call: &ruby_prism::CallNode<'_>, walk: impl FnOnce() -> T) 
                     names(&text, &mut found);
                 } else if symbol_value(&pair.key()).is_some_and(|k| k == "path") && let Some(text) = rstring(&pair.value()) {
                     names(&text, &mut found);
+                } else if symbol_value(&pair.key()).is_some_and(|k| k == "param") && let Some(text) = rname(&pair.value()) {
+                    found.push(text);
                 }
             }
         }
@@ -2660,7 +2687,12 @@ fn constraint_guard(value: &Node<'_>, file: &str) -> Option<crate::expr::Expr> {
         let mut guard = guard_expr(value, file);
         // Not the keys the path answers: the guard would ask the request for those too.
         if let crate::expr::ExprNode::Hash { entries, .. } = &mut *guard.node {
+            let written = entries.len();
             entries.retain(|(key, _)| matches!(&*key.node, crate::expr::ExprNode::Lit { value: crate::expr::Literal::Sym { value } } if asks_request(value.as_str())));
+            // A guard is known by its span: one asked for less, under a scope whose path answers the rest, is another.
+            if entries.len() < written && let (Some((first, _)), Some((_, last))) = (entries.first(), entries.last()) {
+                guard.span = Span { end: last.span.end, ..first.span };
+            }
         }
         guard
     })
@@ -5886,6 +5918,9 @@ fn ingest_resources_route(
     let mut path_names: IndexMap<Symbol, String> = cx.path_names.borrow().clone();
     let mut shallow: Option<bool> = None;
     let mut keys: HashSet<Symbol> = HashSet::default();
+    let mut bare: IndexMap<Symbol, String> = IndexMap::new();
+    let mut filtered = false;
+    let mut asks_both: Option<Symbol> = None;
     for arg in all_args.iter() {
         let Some(kh) = arg.as_keyword_hash_node() else { continue };
         for el in kh.elements().iter() {
@@ -5899,6 +5934,7 @@ fn ingest_resources_route(
                 // empty `only` as "all seven actions", which is the
                 // opposite of what a restriction means (#85).
                 "only" | "except" => {
+                    filtered = true;
                     let list = symbol_list_value(&value);
                     let empty_literal =
                         value.as_array_node().is_some_and(|a| a.elements().iter().next().is_none());
@@ -5967,7 +6003,12 @@ fn ingest_resources_route(
                 // path binds `:task_id` and the controller reads
                 // `params[:task_id]`. Dropped, the path bound `:id`
                 // and the lowered action read nil (#84).
-                "param" => param = rname(&value).map(|s| Symbol::from(s.as_str())),
+                "param" => {
+                    param = rname(&value).map(|s| Symbol::from(s.as_str()));
+                    if let Some(name) = param.as_ref().filter(|p| crate::lower::route_guards::REQUEST_KEYS.contains(&p.as_str())) {
+                        asks_both = Some(name.clone());
+                    }
+                }
                 // `path: "components"` renames the URL SEGMENT and nothing
                 // else (`/components`, still `parts_path` and
                 // `PartsController`). Rails strips the slashes, so
@@ -6053,14 +6094,23 @@ fn ingest_resources_route(
                 // requirement.
                 other if value.as_regular_expression_node().is_some() => {
                     keys.insert(Symbol::from(other));
-                    constraints.extend(read_param_regex_constraints(std::iter::once(el), file, &format!("resources :{name_str}"))?);
+                    bare.extend(read_param_regex_constraints(std::iter::once(el), file, &format!("resources :{name_str}"))?);
                 }
                 _ => {}
             }
         }
     }
 
+    constraints.extend(bare);
+    // Rails asks the request for it on the routes without the member segment.
+    if asks_both.is_some_and(|name| constraints.contains_key(&name)) {
+        route_refusal(&call.as_node(), file, cx, "route constraint", "its key is both the resource's `param:` and a request attribute: the collection's routes do not ask the request for it");
+    }
     constraints = cx.apply_scope_constraints(constraints, &keys);
+    // `except: []` takes the resource out of a scope's `only:`: it draws every action, whatever is around it.
+    if filtered && !only_none && only.is_empty() && except.is_empty() {
+        only = ALL_RESOURCE_ACTIONS.iter().copied().map(Symbol::from).collect();
+    }
     // `id: /.+?/, format: /json|xml/`: the lazy id stops at one of the formats asked for, and at no other extension.
     if let Some(formats) = required_formats {
         let id = param.clone().unwrap_or_else(|| Symbol::from("id"));
