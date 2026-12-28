@@ -321,7 +321,7 @@ ActiveJob.register_drain
 NilKick.go
 ActiveJob.drain
 got = Trail.take
-raise got.inspect unless got == ["", "mark", "mark", "mark", "mark", "mark", "1 nil 3", "2 \"x\" 3", "3 nil 3", "4 nil 3", "5 \"y\" 4"]
+raise got.inspect unless got == ["", "mark", "mark", "mark", "mark", "mark", "mark", "1 nil 3", "2 \"x\" 3", "3 nil 3", "4 nil 3", "5 \"y\" 4", "6 nil 3"]
 "##;
 
 fn nil_keywords() -> emit_and_run::Overlay {
@@ -329,7 +329,7 @@ fn nil_keywords() -> emit_and_run::Overlay {
         .write("app/models/trail.rb", TRAIL)
         .write("app/jobs/marked_job.rb", "class MarkedJob < ApplicationJob\n  before_enqueue :mark\n  def mark = Trail.add(\"mark\")\n  def perform(n, note: nil, size: 3)\n    Trail.add(\"#{n} #{note.inspect} #{size}\")\n  end\nend\n")
         .write("app/jobs/again_job.rb", "class AgainJob < MarkedJob\n  before_enqueue :mark\n  def perform(n, note: nil, size: 3)\n    super\n  end\nend\n")
-        .write("app/models/nil_kick.rb", "class NilKick\n  def self.go\n    AgainJob.perform_later(1)\n    AgainJob.perform_later(2, note: \"x\")\n    AgainJob.new(3).enqueue\n    AgainJob.new(4, note: nil).enqueue\n    AgainJob.new(5, note: \"y\", size: 4).enqueue\n  end\nend\n")
+        .write("app/models/nil_kick.rb", "class NilKick\n  def self.go\n    AgainJob.perform_later(1)\n    AgainJob.perform_later(2, note: \"x\")\n    AgainJob.new(3).enqueue\n    AgainJob.new(4, note: nil).enqueue\n    AgainJob.new(5, note: \"y\", size: 4).enqueue\n    AgainJob.perform_later(6, note: nil)\n  end\nend\n")
 }
 
 #[test]
