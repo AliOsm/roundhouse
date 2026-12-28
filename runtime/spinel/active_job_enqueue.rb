@@ -95,7 +95,7 @@ module ActiveJob
 
     def arguments
       json = @arguments_json
-      unless json.nil?
+      unless json.nil? || @arguments_taken == true
         @arguments = Arguments.deserialize(JSON.parse(json))
         @arguments_json = nil
       end

@@ -88,7 +88,7 @@ raise "where: #{got.inspect}" unless got == [0, 2, 1]
 got = [tried { Article.create!(title: "over", body: "long enough body", level: :high) }, tried { Article.create!(title: "over", body: "long enough body", owner_id: 40000) }]
 raise "enum, reference: #{got.inspect}" unless got == [range.(128, 1), range.(40000, 2)]
 b = Article.create!(title: "low", body: "long enough body", level: :low, owner_id: 7)
-raise "kept" unless Article.find(b.id).low? && Article.find(b.id).owner_id == 7 && Article.where.not(size: 40000).count == 3
+raise "kept" unless Article.find(b.id).low? && Article.find(b.id).owner_id == 7 && Article.where.not(size: 40000).count == 3 && Article.where.not(owner_id: 40000).count == 3
 b.destroy!
 a = Article.find(a.id)
 a.size = nil
@@ -115,4 +115,16 @@ fn an_integers_limit_is_checked_as_its_row_is_written() {
 #[ignore = "requires the Spinel toolchain"]
 fn an_integers_limit_is_checked_as_its_row_is_written_on_spinel() {
     limited_app().run_spinel_with_db(LIMITED).assert_passes();
+}
+
+#[test]
+fn a_strict_target_is_given_no_check_it_lacks() {
+    let (tree, _app, _errors) = limited_app().emit_with_app(roundhouse::project::BuildTarget::Rust);
+    let named = |pattern: &str| {
+        let out = std::process::Command::new("grep").args(["-rlE", pattern]).arg(&*tree).output().expect("grep");
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    // Not vacuously: the model's insert is in the tree.
+    assert!(named("_adapter_insert").contains("article"));
+    assert_eq!(named("within_bytes|in_integer_range"), "");
 }

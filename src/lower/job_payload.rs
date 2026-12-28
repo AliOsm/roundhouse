@@ -255,17 +255,19 @@ fn reads_itself(app: &App, lc: &LibraryClass) -> bool {
         e.node.for_each_child(&mut |c| hit = hit || reads(c));
         hit
     }
-    let mut seen: Vec<&LibraryClass> = ancestry(app, lc);
+    // Not one opening of each: a helper `perform` calls may sit in another file's.
+    let mut names: Vec<crate::ident::ClassId> = ancestry(app, lc).into_iter().map(|c| c.name.clone()).collect();
     let mut at = 0;
-    while at < seen.len() {
-        for id in &seen[at].includes {
-            if let Some(module) = app.library_classes.iter().find(|c| c.name == *id && !seen.iter().any(|s| s.name == c.name)) {
-                seen.push(module);
-            }
+    while at < names.len() {
+        let name = names[at].clone();
+        for opening in app.library_classes.iter().filter(|c| c.name == name) {
+            let more: Vec<_> = opening.includes().filter(|id| !names.contains(id)).cloned().collect();
+            names.extend(more);
         }
         at += 1;
     }
-    seen.iter().any(|c| c.methods.iter().any(|m| READ.contains(&m.name.as_str()) || reads(&m.body)) || c.calls().any(reads))
+    let mut seen = app.library_classes.iter().filter(|c| names.contains(&c.name));
+    seen.any(|c| c.methods.iter().any(|m| READ.contains(&m.name.as_str()) || reads(&m.body)) || c.calls().any(reads))
 }
 
 /// One call site: the positional argument types, in order (`None` for an

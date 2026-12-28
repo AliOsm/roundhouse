@@ -239,6 +239,8 @@ impl Column {
             (ColumnType::Integer, _) if postgres => Some(4),
             (ColumnType::BigInt, _) if postgres => Some(8),
             (ColumnType::Integer | ColumnType::BigInt, limit) => Some(limit.map_or(8, i64::from)),
+            // Not a reference with none, whose key may be a uuid or a String.
+            (ColumnType::Reference { .. }, Some(_)) => self.declared_bytes(postgres),
             _ => None,
         }
     }

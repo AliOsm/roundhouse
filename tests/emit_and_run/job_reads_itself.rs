@@ -84,3 +84,14 @@ fn a_job_that_could_not_be_read_leaves_nothing_for_the_next() {
 fn a_job_that_could_not_be_read_leaves_nothing_for_the_next_on_spinel() {
     gone().run_spinel_with_db(GONE).assert_passes();
 }
+
+/// A read in another opening of the job's concern, and the job written out again.
+#[test]
+fn a_read_in_another_opening_counts_and_the_job_serializes_what_it_was_given() {
+    app("class SelfKick\n  def self.go = OpenedJob.perform_later(7)\nend\n")
+        .write("app/jobs/concerns/told.rb", "module Told\n  def plain = 1\nend\n")
+        .write("lib/told_more.rb", "module Told\n  def tell = SelfTrail.add([queue_name, job_id.to_s.length, serialize[\"arguments\"]].inspect)\nend\n")
+        .write("app/jobs/opened_job.rb", "class OpenedJob < ApplicationJob\n  include Told\n  queue_as :low\n  def perform(n)\n    tell\n  end\nend\n")
+        .run_ruby("ActiveJob.register_drain\nSelfKick.go\nActiveJob.drain\nraise SelfTrail.lines.inspect unless SelfTrail.lines == [\"[\\\"low\\\", 36, [7]]\"]\n")
+        .assert_passes();
+}

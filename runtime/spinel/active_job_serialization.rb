@@ -537,7 +537,8 @@ module ActiveJob
     def take_payload(job_data, own)
       return nil if job_data.nil?
       deserialize(job_data)
-      @arguments_json = nil
+      # Beside the JSON it was read from, which `serialize` writes again.
+      @arguments_taken = true
       @arguments = own
       @executions = job_data["executions"].to_i + 1
       nil

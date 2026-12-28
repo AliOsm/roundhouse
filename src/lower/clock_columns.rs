@@ -152,17 +152,17 @@ impl<'a> Walk<'a> {
         self.out.push(Diagnostic::unsupported(span, Some(Symbol::from(self.target)), "time column", detail));
     }
 
-    fn written(&mut self, span: Span, name: &Symbol, value: &Expr) {
-        if !self.on_its_day(value) {
+    fn written(&mut self, span: Span, name: &Symbol, value: &Expr, owner: Option<&ClassId>) {
+        if !self.on_its_day(value, owner) {
             self.report(span, format!("`{name}` is a `t.time` column: Rails keeps the time of day it is given on 2000-01-01, and this target would keep the value's own day"));
         }
     }
 
-    fn on_its_day(&self, value: &Expr) -> bool {
+    fn on_its_day(&self, value: &Expr, owner: Option<&ClassId>) -> bool {
         match &*value.node {
             ExprNode::Lit { value: Literal::Nil } => true,
             ExprNode::Lit { value: Literal::Str { value } } => value.len() == 26 && value.starts_with("2000-01-01 ") && stored_text(value).is_some(),
-            ExprNode::Array { elements, .. } => elements.iter().all(|e| self.on_its_day(e)),
+            ExprNode::Array { elements, .. } => elements.iter().all(|e| self.on_its_day(e, owner)),
             ExprNode::Send { recv: Some(r), method, args, .. } if matches!(method.as_str(), "utc" | "gm") => {
                 matches!(&*r.node, ExprNode::Const { path } if path.last().is_some_and(|s| s.as_str() == "Time"))
                     && [2000, 1, 1].iter().enumerate().all(|(at, want)| {
@@ -173,22 +173,22 @@ impl<'a> Walk<'a> {
                         matches!(&*a.node, ExprNode::Lit { value: Literal::Int { value } } if (0..=most).contains(value))
                     })
             }
-            ExprNode::Send { recv: Some(r), method, args, .. } if args.is_empty() => self.of_receiver(Some(r), None).contains(&method),
+            ExprNode::Send { recv: Some(r), method, args, .. } if args.is_empty() => self.of_receiver(Some(r), owner).contains(&method),
             _ => false,
         }
     }
 
-    fn pairs(&mut self, args: &[Expr], times: &[&Symbol]) {
+    fn pairs(&mut self, args: &[Expr], times: &[&Symbol], owner: Option<&ClassId>) {
         for arg in args {
             match &*arg.node {
                 ExprNode::Hash { entries, .. } => {
                     for (key, value) in entries {
                         if let Some(name) = name_of(key).filter(|n| times.contains(&n)) {
-                            self.written(key.span, &name, value);
+                            self.written(key.span, &name, value, owner);
                         }
                     }
                 }
-                ExprNode::Array { elements, .. } => self.pairs(elements, times),
+                ExprNode::Array { elements, .. } => self.pairs(elements, times, owner),
                 _ => {}
             }
         }
@@ -196,12 +196,13 @@ impl<'a> Walk<'a> {
 
     fn visit(&mut self, e: &Expr, owner: Option<&ClassId>) {
         match &*e.node {
-            ExprNode::Assign { target: LValue::Attr { recv, name }, value } if self.of_receiver(Some(recv), owner).contains(&name) => {
-                self.written(e.span, name, value);
+            ExprNode::Assign { target: LValue::Attr { recv, name }, value } | ExprNode::OpAssign { target: LValue::Attr { recv, name }, value, .. }
+                if self.of_receiver(Some(recv), owner).contains(&name) => {
+                self.written(e.span, name, value, owner);
             }
-            ExprNode::Assign { target: LValue::Index { recv, index }, value } => {
+            ExprNode::Assign { target: LValue::Index { recv, index }, value } | ExprNode::OpAssign { target: LValue::Index { recv, index }, value, .. } => {
                 if let Some(name) = name_of(index).filter(|n| self.of_receiver(Some(recv), owner).contains(&n)) {
-                    self.written(e.span, &name, value);
+                    self.written(e.span, &name, value, owner);
                 }
             }
             ExprNode::Send { recv, method, args, .. } if matches!(method.as_str(), "permit" | "permit!" | "expect") && recv.is_some() => {
@@ -219,12 +220,12 @@ impl<'a> Walk<'a> {
                 if !times.is_empty() {
                     let writer = method.as_str().strip_suffix('=').map(Symbol::from).filter(|n| times.contains(&n));
                     if let (Some(name), [value]) = (writer, args.as_slice()) {
-                        self.written(e.span, &name, value);
+                        self.written(e.span, &name, value, owner);
                     } else if let Some(name) = args.first().and_then(name_of).filter(|n| times.contains(&n))
                         && matches!(method.as_str(), "[]=" | "write_attribute" | "update_attribute" | "update_column")
                         && let Some(value) = args.get(1)
                     {
-                        self.written(e.span, &name, value);
+                        self.written(e.span, &name, value, owner);
                     } else if self.zoned && args.is_empty() && times.contains(&method) {
                         self.report(e.span, format!("`{method}` is a `t.time` column, which Rails shows in the app's `config.time_zone` and this target in UTC"));
                     }
@@ -235,7 +236,7 @@ impl<'a> Walk<'a> {
                     }
                     // A sort's Hash holds directions.
                     if !matches!(method.as_str(), "order" | "reorder" | "in_order_of" | "group" | "select" | "reselect") {
-                        self.pairs(args, &times);
+                        self.pairs(args, &times, owner);
                     }
                 }
             }
