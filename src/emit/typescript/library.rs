@@ -965,7 +965,7 @@ fn collect_imports_with_companions(
                 refs.insert(import_name);
             }
         }
-        for inc in &companion.includes {
+        for inc in companion.includes() {
             let import_name = parent_to_ref(inc.0.as_str());
             if !import_name.is_empty() {
                 refs.insert(import_name);

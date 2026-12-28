@@ -212,7 +212,7 @@ pub(crate) fn expand_class_macros(app: &mut App, sources: &[SourceFile], mention
                 }
             }
             for lc in app.library_classes.iter().filter(|lc| &lc.name == id) {
-                included.extend(lc.includes.iter().map(|i| i.0.as_str().trim_start_matches("::").to_string()));
+                included.extend(lc.includes().map(|i| i.0.as_str().trim_start_matches("::").to_string()));
             }
         }
         // Track included/prepended concern origins per source file as we walk
@@ -504,7 +504,7 @@ pub(crate) fn expand_class_macros(app: &mut App, sources: &[SourceFile], mention
         let included: Vec<String> = lineage
             .iter()
             .flat_map(|id| app.library_classes.iter().filter(move |c| &c.name == id))
-            .flat_map(|c| c.includes.iter().map(|i| i.0.as_str().trim_start_matches("::").to_string()))
+            .flat_map(|c| c.includes().map(|i| i.0.as_str().trim_start_matches("::").to_string()))
             .collect();
         // Not answered past a parent this program does not define: its methods are not known here.
         let known_root = lineage.last().is_none_or(|top| {
@@ -528,7 +528,7 @@ pub(crate) fn expand_class_macros(app: &mut App, sources: &[SourceFile], mention
             && !lineage.iter().any(|id| app.models.iter().any(|m| &m.name == id))
             && lineage.iter().flat_map(|id| app.library_classes.iter().filter(move |c| &c.name == id)).all(|c| {
                 extended_modules(c, &module_methods).len() == extend_candidates(c).len()
-                    && c.includes.iter().all(|inc| plain_program_module(inc.0.as_str().trim_start_matches("::")))
+                    && c.includes().all(|inc| plain_program_module(inc.0.as_str().trim_start_matches("::")))
             });
         // The class side known as well where an `extend` or `include` names a Rails module of `FRAMEWORK_CLASS_SIDE`
         // instead of one of the program's: what such a module adds is listed there.
@@ -542,7 +542,7 @@ pub(crate) fn expand_class_macros(app: &mut App, sources: &[SourceFile], mention
                         }
                         names.extend(framework_class_side(&candidates[top], false)?.iter().map(|n| Symbol::from(*n)));
                     }
-                    for inc in &c.includes {
+                    for inc in c.includes() {
                         let full = inc.0.as_str().trim_start_matches("::");
                         if let Some(methods) = framework_class_side(full, true) {
                             names.extend(methods.iter().map(|n| Symbol::from(*n)));
@@ -4321,9 +4321,7 @@ fn made_class(owner: &ClassId, name: &Symbol, base: &[Symbol], body: bool, call:
     let mut find = Find { start: call.start as usize, end: call.end as usize, id: &id, path: &source.path, found: None };
     ruby_prism::Visit::visit(&mut find, &parsed.node());
     let decl = find.found.ok_or("its block is not found in its source")??;
-    class.includes = decl.includes;
-    class.include_spans = decl.include_spans;
-    class.include_statements = decl.include_statements;
+    class.set_includes(crate::dialect::Include::zip(decl.includes, decl.include_spans, decl.include_statements));
     class.ran = decl.ran;
     class.ran.take_calls(decl.unknown_calls);
     class.methods = decl.methods;

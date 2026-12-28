@@ -281,7 +281,7 @@ pub fn apply_job_class_side_for(app: &mut App, drains: bool) -> Vec<Diagnostic> 
             // walks the same chain), so this only drops the base's own
             // dead include and options.
             if !has_perform.contains(lc.name.0.as_str()) {
-                lc.includes.retain(|inc| !SIDEKIQ_MODULES.contains(&inc.0.as_str()));
+                lc.retain_includes(|inc| !SIDEKIQ_MODULES.contains(&inc.0.as_str()));
                 // A base's retry blocks are its subclasses' too, as Sidekiq inherits them.
                 if sidekiq {
                     for call in super::sidekiq_native::take_retry_blocks(lc) {
@@ -305,7 +305,7 @@ pub fn apply_job_class_side_for(app: &mut App, drains: bool) -> Vec<Diagnostic> 
                     "the inline perform_async wrapper forwards positional arguments only"));
                 continue;
             }
-            lc.includes.retain(|inc| !SIDEKIQ_MODULES.contains(&inc.0.as_str()));
+            lc.retain_includes(|inc| !SIDEKIQ_MODULES.contains(&inc.0.as_str()));
             if sidekiq {
                 for call in super::sidekiq_native::take_retry_blocks(lc) {
                     diags.push(retry_block_error(lc.name.0.as_str(), call.span));
@@ -761,7 +761,11 @@ pub fn apply_job_class_side_for(app: &mut App, drains: bool) -> Vec<Diagnostic> 
         }
         lc.methods.extend(wrappers);
     }
+    app.enqueues_job_instances = super::job_instances::enqueued(app, &jobs);
     app.job_plans = super::job_payload::plan_jobs(app, &jobs, &payload_jobs);
+    if sidekiq {
+        diags.extend(super::job_instances::sidekiq_refusals(app, &jobs));
+    }
     app.native_plans = if sidekiq {
         super::sidekiq_native::plan_workers(app, &native_workers, &native_options)
     } else {
@@ -1110,7 +1114,7 @@ fn sidekiq_workers(app: &App) -> BTreeSet<String> {
         let mut cur = Some(lc);
         for _ in 0..32 {
             let Some(c) = cur else { break };
-            if c.includes.iter().any(|inc| SIDEKIQ_MODULES.contains(&inc.0.as_str())) {
+            if c.includes().any(|inc| SIDEKIQ_MODULES.contains(&inc.0.as_str())) {
                 out.insert(lc.name.0.as_str().to_string());
                 break;
             }
@@ -1200,7 +1204,7 @@ fn workers_with_any_perform(app: &App, workers: &BTreeSet<String>) -> BTreeSet<S
             return true;
         };
         defines_instance_perform(c)
-            || c.includes.iter().any(|inc| include_provides_perform(inc, by_name, seen))
+            || c.includes().any(|inc| include_provides_perform(inc, by_name, seen))
     }
 
     let mut out = BTreeSet::new();
@@ -1210,7 +1214,7 @@ fn workers_with_any_perform(app: &App, workers: &BTreeSet<String>) -> BTreeSet<S
         for _ in 0..32 {
             let Some(c) = cur else { break };
             let found = defines_instance_perform(c)
-                || c.includes.iter().any(|inc| include_provides_perform(inc, &by_name, &mut seen));
+                || c.includes().any(|inc| include_provides_perform(inc, &by_name, &mut seen));
             if found {
                 out.insert(name.clone());
                 break;

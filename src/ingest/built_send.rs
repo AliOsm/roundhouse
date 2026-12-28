@@ -84,19 +84,19 @@ fn module_includers(app: &App) -> crate::det::HashMap<ClassId, Vec<ClassId>> {
                 continue;
             }
             out.entry(id.clone()).or_default().push(model.name.clone());
-            pending.extend(app.library_classes.iter().filter(|c| c.name == id).flat_map(|c| c.includes.iter().cloned()));
+            pending.extend(app.library_classes.iter().filter(|c| c.name == id).flat_map(|c| c.includes().cloned()));
         }
     }
     // Not a module a class other than a model includes, there or through a module it includes: its `self` may be that class.
     for lc in app.library_classes.iter().filter(|c| !c.is_module) {
-        let mut pending: Vec<ClassId> = lc.includes.clone();
+        let mut pending: Vec<ClassId> = lc.cloned_includes();
         let mut seen = crate::det::HashSet::default();
         while let Some(id) = pending.pop() {
             if !seen.insert(id.clone()) {
                 continue;
             }
             out.remove(&id);
-            pending.extend(app.library_classes.iter().filter(|c| c.name == id).flat_map(|c| c.includes.iter().cloned()));
+            pending.extend(app.library_classes.iter().filter(|c| c.name == id).flat_map(|c| c.includes().cloned()));
         }
     }
     out
@@ -242,7 +242,7 @@ fn extend_with_modules(app: &App, mut pending: Vec<ClassId>, names: &mut crate::
         }
         for lc in app.library_classes.iter().filter(|c| c.name == id) {
             names.extend(lc.methods.iter().filter(|m| m.receiver == MethodReceiver::Instance).map(|m| m.name.as_str().to_string()));
-            pending.extend(lc.includes.iter().cloned());
+            pending.extend(lc.includes().cloned());
         }
     }
 }

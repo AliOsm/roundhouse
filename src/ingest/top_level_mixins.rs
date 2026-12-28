@@ -121,8 +121,7 @@ fn root_constants(expr: &mut Expr) {
 
 fn opening(name: String, includes: Vec<ClassId>, include_spans: Vec<Span>, constants: Vec<(Symbol, Expr)>, unknown_calls: Vec<Expr>) -> LibraryClass {
     LibraryClass {
-        includes,
-        include_spans,
+        include_list: crate::dialect::Include::zip(includes, include_spans, Vec::new()),
         constants,
         ran: crate::class_body::ClassBody::of_calls(unknown_calls),
         ..LibraryClass::new(ClassId(Symbol::from(name)))

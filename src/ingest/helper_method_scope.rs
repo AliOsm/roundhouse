@@ -483,7 +483,7 @@ impl Exposing {
         let last = |id: &ClassId| Symbol::from(id.0.as_str().rsplit("::").next().unwrap_or(""));
         let mut includes: HashMap<Symbol, HashSet<Symbol>> = HashMap::default();
         for lc in &app.library_classes {
-            includes.entry(last(&lc.name)).or_default().extend(lc.includes.iter().map(last));
+            includes.entry(last(&lc.name)).or_default().extend(lc.includes().map(last));
         }
         for (module, items) in &app.concern_model_items {
             for item in items {

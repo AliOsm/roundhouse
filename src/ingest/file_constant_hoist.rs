@@ -110,7 +110,7 @@ fn ordered_names<'a>(factories: &'a [LibraryClass], rest: &'a [LibraryClass]) ->
             class
                 .parent
                 .iter()
-                .chain(class.includes.iter())
+                .chain(class.includes())
                 .map(|dep| dep.0.as_str().to_string())
                 .collect()
         },

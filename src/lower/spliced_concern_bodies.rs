@@ -95,12 +95,12 @@ pub fn apply_spliced_concern_body_prune(app: &mut App) {
         still_included.extend(crate::analyze::model_includes(model));
     }
     for lc in &app.library_classes {
-        still_included.extend(lc.includes.iter().cloned());
+        still_included.extend(lc.includes().cloned());
     }
     for tm in &app.test_modules {
         still_included.extend(tm.includes.iter().cloned());
         for inner in &tm.inner_classes {
-            still_included.extend(inner.includes.iter().cloned());
+            still_included.extend(inner.includes().cloned());
         }
     }
     // An `app/helpers` module is mixed into every VIEW as well, and the
