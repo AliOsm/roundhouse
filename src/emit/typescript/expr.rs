@@ -167,7 +167,7 @@ pub(crate) fn set_static_constants<'a>(classes: impl IntoIterator<Item = &'a cra
         if entry.0.is_none() {
             entry.0 = c.parent.as_ref().map(|p| p.0.as_str().to_string());
         }
-        for (name, value) in &c.constants {
+        for (name, value) in c.own_constants() {
             if super::declarable_constant_value(value).is_some() {
                 entry.1.insert(name.as_str().to_string());
             }

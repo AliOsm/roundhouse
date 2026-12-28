@@ -173,12 +173,71 @@ text = logged { Article.where.not(title: "s3cret").delete_all }
 raise text if text.include?("s3cret")
 [77001.., 77001..77002, 77001...77002, [77001, 77002]].each do |ids|
   text = logged { Comment.where(article_id: ids).delete_all }
-  raise "#{ids}: #{text}" if text.include?("7700") || !text.include?("[FILTERED]")
+  # Not the whole line: its time may hold the digits (07:18:04.770042).
+  raise "#{ids}: #{text}" if text[text.index("DELETE")..].include?("7700") || !text.include?("[FILTERED]")
 end
 
 # A String that only reads like a condition is another column's value, and shown.
 text = logged { Article.where(body: %("title" = 5)).delete_all }
 raise text if !text.include?(%("title" = 5)) || text.include?("[FILTERED]")
+"##,
+        )
+        .assert_passes();
+}
+
+/// `raw_connection.transaction(:immediate)` queues with this process's writers from its BEGIN to its end, as a
+/// `transaction` does. It let go of the queue with SQLite's write lock in hand, and a connection the app opened itself
+/// could then keep it from ever committing.
+#[test]
+fn a_raw_immediate_transaction_holds_the_writers_queue_until_it_ends() {
+    real_blog()
+        .run_ruby(
+            r##"
+connection = ActiveRecord::Base.connection
+raw = connection.raw_connection
+held = []
+[:immediate, :exclusive].each do |mode|
+  raw.transaction(mode) { held << Db.permit_owned?; connection.execute("UPDATE articles SET title = title"); held << Db.permit_owned? }
+  held << Db.permit_owned?
+end
+raise held.inspect unless held == [true, true, false, true, true, false]
+
+begin
+  raw.transaction(:immediate) { raise ArgumentError, "stop" }
+rescue ArgumentError => e
+  raise "still held" if Db.permit_owned? || e.message != "stop"
+end
+raw.transaction(:deferred) { raise "a read needs no queue" if Db.permit_owned? }
+
+# Left early, with a COMMIT that a deferred foreign key refuses.
+1.times do
+  raw.transaction(:immediate) do
+    connection.execute("PRAGMA defer_foreign_keys = ON")
+    connection.execute("INSERT INTO comments (article_id, commenter, body, created_at, updated_at) VALUES (999, 'a', 'b', '2026-01-01', '2026-01-01')")
+    break
+  end
+end
+raise "still held after a refused COMMIT" if Db.permit_owned? || raw.transaction_active?
+
+# Ended by another way than the `transaction` that began it.
+["COMMIT", "ROLLBACK"].each do |ending|
+  Db.exec("BEGIN IMMEDIATE")
+  raise "not held" unless Db.permit_owned?
+  raw.execute("SELECT 1")
+  raise "let go too early" unless Db.permit_owned?
+  raw.execute(ending)
+  raise "still held after a raw #{ending}" if Db.permit_owned?
+end
+connection.execute("CREATE UNIQUE INDEX only_one ON articles (title)")
+connection.execute("INSERT INTO articles (title, body, created_at, updated_at) VALUES ('one', 'b', '2026-01-01', '2026-01-01')")
+Db.exec("BEGIN IMMEDIATE")
+raise "not held" unless Db.permit_owned?
+begin
+  Db.exec("INSERT OR ROLLBACK INTO articles (title, body, created_at, updated_at) VALUES ('one', 'b', '2026-01-01', '2026-01-01')")
+  raise "stored twice"
+rescue ActiveRecord::StatementInvalid
+  raise "still held after OR ROLLBACK" if Db.permit_owned?
+end
 "##,
         )
         .assert_passes();

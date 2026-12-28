@@ -267,11 +267,10 @@ pub(super) fn carry(app: &mut App, sources: &[SourceFile], resolver: &crate::ana
         return;
     }
     let mut defined: HashSet<String> = HashSet::default();
-    let mut constants: HashMap<ClassId, Vec<Symbol>> = HashMap::default();
+    let constants = super::lexical_constants::by_class(&app.library_classes);
     for class in &app.library_classes {
         defined.insert(class.name.0.as_str().to_string());
-        defined.extend(class.constants.iter().map(|(name, _)| format!("{}::{}", class.name.0.as_str(), name.as_str())));
-        constants.entry(class.name.clone()).or_default().extend(class.constants.iter().map(|(name, _)| name.clone()));
+        defined.extend(class.constants_by_full_name().map(|(name, _)| name));
     }
     defined.extend(app.models.iter().map(|model| model.name.0.as_str().to_string()));
 
@@ -317,10 +316,11 @@ pub(super) fn carry(app: &mut App, sources: &[SourceFile], resolver: &crate::ana
             // Read for each includer: a `cattr_*`'s instance accessors name the class.
             let body = read(call, &class, sources).map(|(mut body, defs)| {
                 super::written_names::resolve_mixins(&mut body.unknown_calls, sources, resolver);
-                let own = constants.get(&module).map_or(&[][..], Vec::as_slice);
                 let methods = body.methods.iter_mut().map(|m| &mut m.body);
                 for expr in methods.chain(&mut body.unknown_calls).chain(body.ran.variables_mut()) {
-                    super::hook_class_attribute::qualify_constants(expr, module.0.as_str(), own);
+                    if let Some(own) = constants.get(&module) {
+                        own.qualify(expr);
+                    }
                     super::app::qualify_carried_constants(expr, module.0.as_str(), &defined);
                 }
                 (body, defs)
@@ -525,7 +525,7 @@ struct Merge<'a> {
     app: &'a mut App,
     i: usize,
     line: &'a Line,
-    constants: &'a HashMap<ClassId, Vec<Symbol>>,
+    constants: &'a HashMap<ClassId, super::lexical_constants::LexicalConstants>,
     block: Block<'a>,
     /// The span of each statement the class took.
     taken: Vec<Span>,
@@ -904,7 +904,7 @@ fn alias_names(call: &Expr) -> Option<(Symbol, Symbol)> {
 
 /// The method `from` names on class `i` when the block runs: the class's
 /// own above the `include`, else its modules', else a superclass's.
-fn aliased(app: &App, i: usize, line: &Line, at: Span, from: &Symbol, constants: &HashMap<ClassId, Vec<Symbol>>) -> Option<MethodDef> {
+fn aliased(app: &App, i: usize, line: &Line, at: Span, from: &Symbol, constants: &HashMap<ClassId, super::lexical_constants::LexicalConstants>) -> Option<MethodDef> {
     let lc = &app.library_classes[i];
     let named = |m: &&MethodDef| m.name == *from && m.receiver == MethodReceiver::Instance;
     let there = |m: &&MethodDef| {
@@ -930,8 +930,8 @@ fn aliased(app: &App, i: usize, line: &Line, at: Span, from: &Symbol, constants:
         return None;
     }
     let mut copy = method.clone();
-    if *owner != lc.name {
-        super::hook_class_attribute::qualify_constants(&mut copy.body, owner.0.as_str(), constants.get(owner).map_or(&[][..], Vec::as_slice));
+    if *owner != lc.name && let Some(own) = constants.get(owner) {
+        own.qualify_method(&mut copy);
     }
     Some(copy)
 }

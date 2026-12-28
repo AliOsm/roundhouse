@@ -137,13 +137,14 @@ pub fn apply_class_body_new_lowering(app: &mut App) -> Vec<Diagnostic> {
         // inside the factory block before the enclosing constant is bound, so
         // qualifying bare `new` with the factory's constant name raises NameError.
         if !matches!(lc.origin, Some(crate::dialect::LibraryClassOrigin::DataFactory { .. })) {
-            for (_, value) in &mut lc.constants {
+            for (_, value) in lc.constants_mut() {
                 rewrite(value, &owner);
             }
         }
+        let is_module = lc.is_module;
         for m in &mut lc.methods {
             if matches!(m.receiver, MethodReceiver::Class) {
-                rewrite(&mut m.body, &owner);
+                rewrite_method(&mut m.body, &owner, is_module);
             }
         }
     }
@@ -228,7 +229,7 @@ fn monomorphize_subclassed(
 
     for (idx, mut method) in planned {
         let dest = app.library_classes[idx].name.0.as_str().to_string();
-        rewrite(&mut method.body, &dest);
+        rewrite_method(&mut method.body, &dest, false);
         app.library_classes[idx].methods.push(method);
     }
 
@@ -307,9 +308,22 @@ fn subclassed_names(app: &App) -> crate::det::HashSet<String> {
 }
 
 fn rewrite(expr: &mut Expr, owner: &str) {
-    expr.node.for_each_child_mut(&mut |c| rewrite(c, owner));
-    let ExprNode::Send { recv: recv @ None, method, .. } = &mut *expr.node else { return };
+    bind(expr, owner, false);
+}
+
+/// `rewrite` for a class-side method, whose `new(...)` stays bare in a class.
+fn rewrite_method(expr: &mut Expr, owner: &str, is_module: bool) {
+    bind(expr, owner, !is_module);
+}
+
+fn bind(expr: &mut Expr, owner: &str, keep_packets: bool) {
+    expr.node.for_each_child_mut(&mut |c| bind(c, owner, keep_packets));
+    let ExprNode::Send { recv: recv @ None, method, args, .. } = &mut *expr.node else { return };
     if method.as_str() != "new" {
+        return;
+    }
+    // Not `Owner.new(...)`: Spinel refuses it for a class with no initialize (matz/spinel#20118). Drop this once the pin has the fix.
+    if keep_packets && args.iter().any(|a| matches!(&*a.node, ExprNode::ForwardArgs)) {
         return;
     }
     let span = expr.span;

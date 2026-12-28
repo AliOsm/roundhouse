@@ -201,7 +201,7 @@ fn templates_fold_too() {
 fn load_time_references_to_tree_names_do_not_fold_true() {
     let app = ingest(Some(LOCK));
     let early = app.library_classes.iter().find(|c| c.name.0.as_str() == "Early").expect("Early");
-    let constant = |n: &str| emit_expr(&early.constants.iter().find(|(k, _)| k.as_str() == n).expect(n).1);
+    let constant = |n: &str| emit_expr(&early.constants().find(|(k, _)| k.as_str() == n).expect(n).1);
     // Widget may not have loaded yet when this runs.
     assert_eq!(constant("SEEN"), "defined?(Widget)");
     // Framework and absent names do not depend on app load order.

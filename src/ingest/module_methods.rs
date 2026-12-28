@@ -201,7 +201,7 @@ pub(super) fn modules_of(app: &App) -> (Modules, ModuleOrder) {
     for class in openings_gem_first(&app.library_classes, &app.sources).into_iter().filter(|c| c.is_module) {
         let module = out.entry(class.name.clone()).or_default();
         order.open(class);
-        module.constants.extend(class.constants.iter().cloned());
+        module.constants.extend(class.constants().cloned());
         for method in class.methods.iter().filter(|m| m.receiver == MethodReceiver::Instance) {
             let defined = settler.defines(class, method);
             if defined == Some(false) {

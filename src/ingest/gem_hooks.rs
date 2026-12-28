@@ -1928,7 +1928,7 @@ fn sole_component_class(app: &App, named: &str, by_string: bool) -> Option<Strin
     // Not only the leaf: a prefix that is an alias, or a namespace name two modules share, can be resolved by Ruby
     // through a namespace (or its ancestors) other than the one whose class the suffix matches.
     for (i, seg) in segments.iter().enumerate() {
-        if app.library_classes.iter().any(|c| c.constants.iter().any(|(n, _)| n.as_str() == *seg)) {
+        if app.library_classes.iter().any(|c| c.constants().any(|(n, _)| n.as_str() == *seg)) {
             return None;
         }
         if i + 1 < segments.len() {

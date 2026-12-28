@@ -100,7 +100,8 @@ pub(super) fn build<V: Vfs + ?Sized>(
             })
             .map(|f| (f.path.clone(), f.start))
             .collect();
-        let Some((path, _)) = wanted.first() else { continue };
+        // Not only a file with a statement to take: a hook's block that registers a mail interceptor is Rails' to the ledger.
+        let Some(path) = file.findings.first().map(|f| &f.path).filter(|p| !wanted.is_empty() || p.contains("config/initializers/")) else { continue };
         let full = dir.join(path);
         let Ok(bytes) = vfs.read(&full) else { continue };
         let file_name = full.display().to_string();
@@ -110,6 +111,17 @@ pub(super) fn build<V: Vfs + ?Sized>(
         let Some(program) = root.as_program_node() else { continue };
         for node in program.statements().body().iter() {
             let start = node.location().start_offset() as u32;
+            if let Some((when, starts, exprs)) = super::mail_hooks::boot_statement(&node, &file_name) {
+                match when {
+                    super::mail_hooks::When::Here => app.boot_program.extend(exprs),
+                    super::mail_hooks::When::Reloader => deferred_reloader_to_prepare.extend(exprs),
+                    super::mail_hooks::When::Prepare => deferred_config_to_prepare.extend(exprs),
+                }
+                taken.extend(starts.into_iter().map(|inner| (path.clone(), inner)));
+                if taken.contains(&(path.clone(), start)) || node.as_call_node().is_none() {
+                    continue;
+                }
+            }
             // `Devise.setup do |config| … end` of a gem compiled from source: its `setup` is `yield self`, so the
             // block's statements are writes on the module, run where the initializer runs them.
             // Not past the class-body read check below: a constant the block assigns would run after app/ reads it.
@@ -256,7 +268,11 @@ fn reads_only_mailer_settings(node: &ruby_prism::Node<'_>) -> bool {
 
 fn runtime_mailer_setting(target: &str) -> bool {
     let target = target.trim_start_matches("::");
-    ["smtp_settings=", "delivery_method=", "perform_deliveries=", "raise_delivery_errors="]
+    [
+        "smtp_settings=", "delivery_method=", "perform_deliveries=", "raise_delivery_errors=",
+        "register_interceptor", "register_interceptors", "register_observer", "register_observers",
+        "unregister_interceptor", "unregister_interceptors", "unregister_observer", "unregister_observers",
+    ]
         .iter()
         .any(|setter| target.strip_prefix("ActionMailer::Base.") == Some(*setter))
 }

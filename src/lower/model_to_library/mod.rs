@@ -1511,6 +1511,9 @@ fn model_class(model: &Model, mut methods: Vec<MethodDef>, table: Option<&Table>
         // not this projection), so those here have none.
         ran: {
             let mut ran = crate::class_body::of_model(model);
+            if let Some(table) = table {
+                ran.add_constants(schema::enum_constants(model, table));
+            }
             ran.take_calls(unknown_calls);
             ran.take_includes(crate::analyze::model_includes(model).into_iter().map(crate::dialect::Include::generated));
             ran
@@ -1520,13 +1523,6 @@ fn model_class(model: &Model, mut methods: Vec<MethodDef>, table: Option<&Table>
         nullable_columns: table.map_or_else(Vec::new, |t| {
             t.columns.iter().filter(|c| c.holds_nil()).map(schema::col_storage_name).collect()
         }),
-        constants: {
-            let mut constants = collect_model_constants(model);
-            if let Some(table) = table {
-                constants.extend(schema::enum_constants(model, table));
-            }
-            constants
-        },
         ..LibraryClass::new(model.name.clone())
     }
 }
@@ -1752,20 +1748,14 @@ pub(crate) fn writes_class_ivar(expr: &Expr) -> bool {
 /// `ModelBodyItem::Unknown` Const-assigns (the DSL classifier doesn't claim
 /// them); single-segment paths only — qualified writes are something else.
 pub(crate) fn collect_model_constants(model: &Model) -> Vec<(Symbol, Expr)> {
-    let mut out = Vec::new();
-    for item in &model.body {
-        let crate::dialect::ModelBodyItem::Unknown { expr, .. } = item else { continue };
-        if let ExprNode::Assign {
-            target: crate::expr::LValue::Const { path },
-            value,
-        } = &*expr.node
-        {
-            if let [name] = path.as_slice() {
-                out.push((name.clone(), value.clone()));
-            }
-        }
-    }
-    out
+    model
+        .body
+        .iter()
+        .filter_map(|item| match item {
+            crate::dialect::ModelBodyItem::Unknown { expr, .. } => crate::class_body::constant_of(expr),
+            _ => None,
+        })
+        .collect()
 }
 
 /// Untyped-body method synthesis — shared by the single-model and

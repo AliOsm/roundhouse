@@ -152,12 +152,7 @@ pub(super) fn module_defines(classes: &[LibraryClass], module: &ClassId, name: &
 
 /// Read `def`'s constants where `module` writes it, not on the class that takes the copy.
 pub(super) fn qualify(def: &mut MethodDef, classes: &[LibraryClass], module: &ClassId) {
-    let consts: crate::det::HashSet<Symbol> =
-        classes.iter().filter(|c| c.name == *module).flat_map(|c| c.constants.iter().map(|(name, _)| name.clone())).collect();
-    super::app::qualify_lexical_consts(&mut def.body, module, &consts);
-    for default in def.params.iter_mut().filter_map(|p| p.default.as_mut()) {
-        super::app::qualify_lexical_consts(default, module, &consts);
-    }
+    super::lexical_constants::LexicalConstants::of(classes.iter().filter(|c| c.name == *module)).qualify_method(def);
 }
 
 /// A def an `included do` block put into a model's body, and the `include` that ran the block.
