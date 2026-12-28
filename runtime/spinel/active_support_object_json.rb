@@ -1,6 +1,9 @@
 # frozen_string_literal: true
 # `ActiveSupport::JSON` for a value that answers its own `as_json`, on Spinel; CRuby's is
 # scaffold/ruby_overlay/runtime/active_support_json_cruby.rb, where every object has one.
+# Not left to the boot: `module JSON` with no require here reads as the program's own JSON (project.rs `bundled_require_gaps`).
+require "json"
+
 module ActiveSupport
   module JSON
     def self.encode(value)
