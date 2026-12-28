@@ -31,7 +31,8 @@ pub(super) fn harmless_methods(
     if let Some(receiver) = hook.params.first().map(|param| &param.name) {
         // `child = Other`: what it is called on is no longer the new class.
         let (written, bound) = local_writes(hook, receiver);
-        if !written.is_empty() || bound {
+        let plain = |param: &crate::dialect::Param| !param.rest && !param.keyword && !param.forwarding;
+        if !written.is_empty() || bound || hook.params.len() != 1 || !hook.params.iter().all(plain) || passes_another(app) {
             return called;
         }
         for expr in hook.params.iter().filter_map(|param| param.default.as_ref()).chain([&hook.body]) {
@@ -62,18 +63,56 @@ pub(super) fn harmless_methods(
     called
 }
 
-/// Whether `Module`'s own `name` is what a class answers with: nothing that may stand before it does more than read. Any
-/// module counts, as the app may mix it into `Class` where no class body says so.
+/// Whether `Module`'s own `name` is what a class answers with. Not once the app touches a class every class is an instance of,
+/// whatever it does there: an alias, a visibility or a `method_missing` changes the answer too. Nor where a module has a
+/// `name` that does more than read, as the app may mix it into `Class` where no class body says so.
 fn core_answers(app: &App, index: &SourceContractIndex<'_>, context: &ConstructorMutationContext<'_>, name: &Symbol) -> bool {
-    let core = |class: &ClassId| CLASS_ANCESTORS.contains(&class.0.as_str().trim_start_matches("::"));
-    !super::methods(app).any(|(class, method)| {
-        method.name == *name
-            && method.receiver == MethodReceiver::Instance
-            && (core(class) || index.modules.contains(class))
-            // A private one is not what `child.name` runs: `method_missing` is.
-            && (method.visibility != MethodVisibility::Public
-                || method.params.iter().filter_map(|param| param.default.as_ref()).chain([&method.body]).any(hands_over_self)
-                || changes_lookup(method, context))
+    let core = |name: &str| CLASS_ANCESTORS.contains(&name.trim_start_matches("::"));
+    let mut touched = app.module_mixins.iter().any(|mixin| core(mixin.target.as_str()))
+        || super::classes(app).any(|class| {
+            core(class.name.0.as_str()) && (!class.methods.is_empty() || !class.includes.is_empty() || class.has_calls() || !class.conditional_definitions.is_empty())
+        });
+    crate::lower::for_each_owned_hook_body_ref(app, &mut |_, body| touched = touched || acts_on_core(body));
+    !touched
+        && !super::methods(app).any(|(class, method)| {
+            method.name == *name
+                && method.receiver == MethodReceiver::Instance
+                && index.modules.contains(class)
+                // A private one is not what `child.name` runs: `method_missing` is.
+                && (method.visibility != MethodVisibility::Public
+                    || method.params.iter().filter_map(|param| param.default.as_ref()).chain([&method.body]).any(hands_over_self)
+                    || changes_lookup(method, context))
+        })
+}
+
+/// `Class.include(Names)`, `Object.class_eval { … }`, `Module.send(:alias_method, …)`: any call on such a class but one that
+/// makes or asks something of it.
+fn acts_on_core(expr: &Expr) -> bool {
+    if let ExprNode::Send { recv: Some(recv), method, .. } = &*expr.node
+        && spelling(recv).is_some_and(|name| CLASS_ANCESTORS.contains(&name.trim_start_matches("::")))
+        && !matches!(method.as_str(), "new" | "===" | "==" | "const_get" | "const_defined?" | "name" | "instance_method" | "instance_methods" | "method_defined?")
+    {
+        return true;
+    }
+    let mut found = false;
+    expr.node.for_each_child(&mut |child| found = found || acts_on_core(child));
+    found
+}
+
+/// Whether some `inherited` hands its ancestors' hook something other than the class it was given.
+fn passes_another(app: &App) -> bool {
+    fn other(expr: &Expr, given: Option<&Symbol>) -> bool {
+        if let ExprNode::Super { args: Some(args), .. } = &*expr.node
+            && !matches!(args.as_slice(), [only] if matches!(&*only.node, ExprNode::Var { name, .. } if Some(name) == given))
+        {
+            return true;
+        }
+        let mut found = false;
+        expr.node.for_each_child(&mut |child| found = found || other(child, given));
+        found
+    }
+    super::methods(app).any(|(_, method)| {
+        method.name.as_str() == "inherited" && method.receiver == MethodReceiver::Class && other(&method.body, method.params.first().map(|param| &param.name))
     })
 }
 

@@ -721,4 +721,13 @@ fn an_inherited_hook_that_reads_the_class_s_name_leaves_its_constructor_known() 
     let defaulted = "class Class\n  def name(seen = CALLBACK.call(self)) = \"core\"\nend\n\n---\n";
     assert!(refused(named, defaulted, "name"), "one that hands the class over in a default");
     assert!(refused("child = Page\n    child.label = child.name", "", "name"), "a parameter that now holds another class");
+    let replaces = "define_singleton_method(:new) { |**options| options }";
+    for (what, core) in [
+        ("an alias", format!("class Class\n  def install\n    {replaces}\n  end\n\n  send(:alias_method, :name, :install)\nend\n")),
+        ("a method_missing", format!("class Class\n  send(:private, :name)\n\n  def method_missing(m, *args)\n    {replaces}\n  end\nend\n")),
+        ("a name of Object itself", format!("class Object\n  def self.name\n    {replaces}\n  end\nend\n")),
+        ("a name that hands the class to a helper", "class Class\n  CB = ->(c) { c }\n\n  def name = helper\n\n  def helper = CB.call(self)\nend\n".to_string()),
+    ] {
+        assert!(refused(named, &format!("{core}\n---\n"), "name"), "{what}");
+    }
 }
