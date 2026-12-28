@@ -214,9 +214,8 @@ fn synthesize_module_lc(
         .collect();
     LibraryClass {
         is_module: true,
-        methods,
         ..LibraryClass::new(module_id)
-    }
+    }.with_methods(methods)
 }
 
 /// Build `(ClassId, ClassInfo)` pairs from a slice of LibraryClasses
@@ -476,7 +475,14 @@ fn escape_for_import(name: &str) -> String {
 fn function_as_class(func: &crate::dialect::LibraryFunction) -> LibraryClass {
     LibraryClass {
         is_module: true,
-        methods: vec![crate::dialect::MethodDef {
+        ..LibraryClass::new(crate::ident::ClassId(crate::ident::Symbol::from(
+            func.module_path
+                .iter()
+                .map(|s| s.as_str())
+                .collect::<Vec<_>>()
+                .join("::"),
+        )))
+    }.with_methods(vec![crate::dialect::MethodDef {
             visibility: crate::dialect::MethodVisibility::Public,
             unsupported_formals: func.unsupported_formals,
             has_anonymous_block: func.has_anonymous_block,
@@ -498,15 +504,7 @@ fn function_as_class(func: &crate::dialect::LibraryFunction) -> LibraryClass {
             is_async: false,
             mutates_self: false,
             block_param: None,
-        }],
-        ..LibraryClass::new(crate::ident::ClassId(crate::ident::Symbol::from(
-            func.module_path
-                .iter()
-                .map(|s| s.as_str())
-                .collect::<Vec<_>>()
-                .join("::"),
-        )))
-    }
+        }])
 }
 
 /// Emit one `LibraryClass` as a TS source file at `out_path`. The
@@ -778,7 +776,7 @@ fn report_reads_of_other_files_constants(classes: &[&LibraryClass], constants: &
         e.node.for_each_child(&mut |c| walk(c, elsewhere));
     }
     for class in classes {
-        for method in &class.methods {
+        for method in class.methods() {
             walk(&method.body, &elsewhere);
             method.params.iter().filter_map(|p| p.default.as_ref()).for_each(|default| walk(default, &elsewhere));
         }
@@ -985,7 +983,7 @@ fn collect_imports_with_companions(
     let name = lc.name.0.as_str();
 
     let mut refs: BTreeSet<String> = BTreeSet::new();
-    for m in &lc.methods {
+    for m in lc.methods() {
         collect_class_refs(&m.body, &mut refs);
         // A parameter's default is emitted too (`opts: any = new
         // Options()`, a keyword's in its destructuring), so the classes it
@@ -1037,7 +1035,7 @@ fn collect_imports_with_companions(
     // resolve. The companion class names themselves get stripped
     // below since they're file-local.
     for companion in companions {
-        for m in &companion.methods {
+        for m in companion.methods() {
             collect_class_refs(&m.body, &mut refs);
             collect_param_default_refs(m, &mut refs);
             if let Some(sig) = &m.signature {
@@ -1118,7 +1116,7 @@ fn collect_imports_with_companions(
     // created_at/updated_at column, and timestamp columns are temporal,
     // so such a model always carries a temporal reader too.
     let has_temporal_reader = |c: &LibraryClass| -> bool {
-        c.methods.iter().any(|m| {
+        c.methods().any(|m| {
             matches!(m.kind, crate::dialect::AccessorKind::AttributeReader)
                 && super::signature_ret_is_time(m.signature.as_ref())
         })

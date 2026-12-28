@@ -40,7 +40,7 @@ class Windows
 end
 "#;
     let classes = parse_library_with_rbs(source, rbs, "array_windows.rb").unwrap();
-    let mut rs = emit_runtime_module(&classes[0].methods).unwrap();
+    let mut rs = emit_runtime_module(&classes[0].methods().cloned().collect::<Vec<_>>()).unwrap();
     rs.push_str(
         r#"
 mod errors_ext;

@@ -23,7 +23,7 @@ use crate::vfs::{FsVfs, MapVfs, Vfs};
 use super::lexical_constants::LexicalConstants;
 use super::controller::ingest_controller;
 use super::expr::ingest_ruby_program;
-use super::fixture::ingest_fixture_file;
+use super::fixture::ingest_app_fixture_file;
 use super::jbuilder::ingest_jbuilder;
 use super::library_class::{
     ClassKind, ConcernClassMethodSpans, ConcernEnumDecl, classify_class_file,
@@ -531,8 +531,7 @@ fn initializer_declared_roots(sources: &[crate::span::SourceFile], root: &str) -
 fn opening_constant_reads(lc: &LibraryClass, sources: &[crate::span::SourceFile]) -> Vec<String> {
     let mut out: Vec<String> = lc.parent.iter().chain(lc.includes()).map(|named| named.0.as_str().trim_start_matches("::").to_string()).collect();
     let spans = lc
-        .methods
-        .iter()
+        .methods()
         .flat_map(|method| {
             std::iter::once(method.body.span).chain(method.params.iter().filter_map(|p| p.default.as_ref().map(|d| d.span)))
         })
@@ -598,7 +597,7 @@ fn literal_rack_apps(app: &App, dir: &Path, boot_sources: impl FnOnce() -> Vec<V
         {
             return None;
         }
-        let calls: Vec<_> = class.methods.iter().filter(|method| {
+        let calls: Vec<_> = class.methods().filter(|method| {
             method.name.as_str() == "call" && method.receiver == MethodReceiver::Class
         }).collect();
         let [method] = calls.as_slice() else { return None };
@@ -2121,7 +2120,7 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
                         .map(|p| p.0.as_str() == "Rails::Application")
                         .unwrap_or(false)
                 })
-                .map(|lc| lc.methods)
+                .map(|lc| lc.into_methods())
                 .unwrap_or_default(),
             Err(err) => {
                 if survey::is_active() {
@@ -2753,10 +2752,9 @@ end
         }
         if !methods.is_empty() {
             app.rails_application = Some(crate::dialect::LibraryClass {
-                methods,
                 ran: crate::class_body::ClassBody::of_constants(constants),
                 ..crate::ingest::rails_application_class()
-            });
+            }.with_methods(methods));
         }
     } else {
         // No `config/application.rb`: still lift a key from initializers /
@@ -2773,9 +2771,8 @@ end
                 }
             })?;
             app.rails_application = Some(crate::dialect::LibraryClass {
-                methods,
                 ..crate::ingest::rails_application_class()
-            });
+            }.with_methods(methods));
         }
     }
     if app.gem_lock.as_ref().and_then(|lock| lock.version_of("turbo-rails")).is_some_and(turbo_rails_broadcast_delta)
@@ -2783,8 +2780,7 @@ end
     {
         app.rails_application
             .get_or_insert_with(crate::ingest::rails_application_class)
-            .methods
-            .append(&mut synth);
+            .add_methods(std::mem::take(&mut synth));
     }
 
     // Top-level constants an initializer defines that are not mixins —
@@ -3427,8 +3423,7 @@ end
     for lc in app.library_classes.iter().chain(included_test_helpers.iter().flat_map(|h| h.classes.iter())) {
         if lc.is_module {
             module_instance_methods.entry(lc.name.clone()).or_insert_with(|| {
-                lc.methods
-                    .iter()
+                lc.methods()
                     .filter(|m| m.receiver == MethodReceiver::Instance)
                     .map(|m| m.name.clone())
                     .collect()
@@ -3669,7 +3664,7 @@ end
             // genuinely can't ingest still records a ledger line and is
             // skipped, via `unwrap_or_record`.
             if let Some(fixture) =
-                unwrap_or_record(ingest_fixture_file(&source, &entry, &fixtures_dir))?
+                unwrap_or_record(ingest_app_fixture_file(&source, &entry, &fixtures_dir, &app))?
             {
                 app.fixtures.push(fixture);
             }
@@ -3690,7 +3685,7 @@ end
             {
                 let mut expr = expr;
                 if let Some(helpers) = super::seed_helpers::hoist(&mut expr) {
-                    app.seed_helper_spans = helpers.methods.iter().map(|m| if m.name_span.is_synthetic() { m.body.span } else { m.name_span }).collect();
+                    app.seed_helper_spans = helpers.methods().map(|m| if m.name_span.is_synthetic() { m.body.span } else { m.name_span }).collect();
                     app.library_classes.push(helpers);
                 }
                 app.seeds = Some(expr);
@@ -3724,7 +3719,7 @@ end
                     if let Some(method) = importmap_json_method(&importmap.pins) {
                         if let Some(rails_app) = app.rails_application.as_mut() {
                             if let Ok(mut synth) = crate::runtime_src::parse_methods(&method) {
-                                rails_app.methods.append(&mut synth);
+                                rails_app.add_methods(std::mem::take(&mut synth));
                             }
                         }
                     }
@@ -4098,8 +4093,7 @@ end
             })?;
             app.rails_application
                 .get_or_insert_with(|| LibraryClass { ..crate::ingest::rails_application_class() })
-                .methods
-                .extend(synth);
+                .add_methods(synth);
         }
     }
     let const_resolver = crate::timings::phase("rubydex: wait", || const_resolver.finish());
@@ -4194,7 +4188,7 @@ end
         let bodiless = !lc.is_module
             && lc.parent.is_none()
             && !lc.has_includes()
-            && lc.methods.is_empty()
+            && !lc.has_methods()
             && !lc.ran.has_variables()
             && !lc.has_constants()
             && !lc.has_calls()
@@ -5382,7 +5376,7 @@ fn define_confirmation_accessors(app: &mut App) {
                     continue;
                 }
                 for lc in app.library_classes.iter().filter(|c| c.name == id) {
-                    out.extend(lc.methods.iter().filter(|m| m.receiver == crate::dialect::MethodReceiver::Instance).map(|m| m.name.clone()));
+                    out.extend(lc.methods().filter(|m| m.receiver == crate::dialect::MethodReceiver::Instance).map(|m| m.name.clone()));
                     // Not as written: a module includes a sibling by its short name, which names it from its own namespace outward.
                     pending.extend(lc.includes().map(|written| lexical_module(app, &lc.name, written)));
                 }
@@ -5478,7 +5472,7 @@ fn record_mixin_sends(app: &mut App) {
     }
     let mut library_sends = crate::det::HashSet::default();
     let inner = app.test_modules.iter().flat_map(|module| &module.inner_classes);
-    for method in app.library_classes.iter().chain(inner).flat_map(|class| &class.methods) {
+    for method in app.library_classes.iter().chain(inner).flat_map(|class| class.methods()) {
         walk_method(method, &mut library_sends);
     }
     for controller in &app.controllers {
@@ -5528,7 +5522,7 @@ fn record_mixin_sends(app: &mut App) {
         .map(|(&id, mods)| {
             let mut ms = crate::det::HashSet::default();
             for module in mods {
-                for method in module.methods.iter().filter(|m| m.receiver == MethodReceiver::Instance) {
+                for method in module.methods().filter(|m| m.receiver == MethodReceiver::Instance) {
                     walk(&method.body, &mut ms);
                 }
             }
@@ -5689,7 +5683,7 @@ fn decline_owned_validate_calls(
     let dependencies = concern_dependencies(app, carriers);
     let name = Symbol::from("validate");
     let modules: crate::det::HashMap<_, _> = app.library_classes.iter().filter(|c| c.is_module)
-        .map(|c| (c.name.clone(), c.methods.iter().any(|m| m.receiver == MethodReceiver::Instance && m.name == name))).collect();
+        .map(|c| (c.name.clone(), c.methods().any(|m| m.receiver == MethodReceiver::Instance && m.name == name))).collect();
     let inherited = |parent: Option<&crate::ClassId>| parent.is_some_and(|parent|
         crate::analyze::ClassInfo::source_class_method(&classes, parent, &name)
             || crate::analyze::ClassInfo::class_method_ownership_unknown(&classes, parent, &name));
@@ -5712,7 +5706,7 @@ fn decline_owned_validate_calls(
     let mut declined = crate::det::HashSet::default();
     for class in app.library_classes.iter().filter(|c| !c.is_module && c.origin.is_none()) {
         let mut owned = inherited(class.parent.as_ref());
-        let mut events: Vec<(crate::span::Span, Option<&crate::expr::Expr>)> = class.methods.iter()
+        let mut events: Vec<(crate::span::Span, Option<&crate::expr::Expr>)> = class.methods()
             .filter(|m| m.receiver == MethodReceiver::Class && m.name == name)
             .filter(|m| !class_side.values().any(|(methods, _)| methods.iter().any(|cm| cm.name_span == m.name_span)))
             .map(|m| (m.name_span, None)).collect();
@@ -6981,7 +6975,7 @@ pub(super) fn concern_class_method_catalog(
         let Some(spans) = carried.get(&lc.name) else { continue };
         let (methods, consts) = class_side.entry(lc.name.clone()).or_default();
         consts.add(lc);
-        for method in lc.methods.iter()
+        for method in lc.methods()
             .filter(|m| m.receiver == MethodReceiver::Class && spans.contains(&m.name_span))
         {
             if let Some(prior) = methods.iter_mut().find(|m| m.name == method.name) {
@@ -7055,11 +7049,12 @@ fn class_methods_includes(app: &mut App, carriers: &mut Vec<ConcernClassMethodSp
         .fold(HashMap::default(), |mut acc, c| {
             acc.entry(c.name.0.as_str().to_string())
                 .or_insert_with(Vec::new)
-                .extend(c.methods.iter().filter(|m| m.receiver == MethodReceiver::Instance).cloned());
+                .extend(c.methods().filter(|m| m.receiver == MethodReceiver::Instance).cloned());
             acc
         });
     for lc in app.library_classes.iter_mut().filter(|c| c.is_module) {
         let mut dropped = Vec::new();
+        let mut copies: Vec<crate::dialect::MethodDef> = Vec::new();
         for (index, call) in lc.ran.calls().enumerate() {
             let ExprNode::Send { args, .. } = &*call.node else { continue };
             if call.decisions & crate::expr::CLASS_METHODS_INCLUDE == 0 {
@@ -7108,16 +7103,17 @@ fn class_methods_includes(app: &mut App, carriers: &mut Vec<ConcernClassMethodSp
             // Ruby's last include is searched first: a later module's method of a name wins over an earlier's.
             for module in resolved.iter().rev() {
                 for method in &modules[module] {
-                    if lc.methods.iter().any(|m| m.receiver == MethodReceiver::Class && m.name == method.name) {
+                    if lc.methods().chain(&copies).any(|m| m.receiver == MethodReceiver::Class && m.name == method.name) {
                         continue;
                     }
                     let mut copy = method.clone();
                     copy.receiver = MethodReceiver::Class;
                     carriers[carrier_index].methods.push(copy.name_span);
-                    lc.methods.push(copy);
+                    copies.push(copy);
                 }
             }
         }
+        lc.add_methods(copies);
         lc.remove_calls(&dropped);
     }
 }
@@ -7153,7 +7149,7 @@ fn splice_concern_class_methods_into_includers(
     for lc in &mut app.library_classes {
         if class_side.get(&lc.name).is_some_and(|(methods, _)| !methods.is_empty()) {
             if let Some(spans) = bridges.get(&lc.name) {
-                lc.methods.retain(|m| !spans.contains(&m.name_span));
+                lc.retain_methods(|m| !spans.contains(&m.name_span));
             }
         }
     }
@@ -7555,7 +7551,7 @@ fn splice_concern_class_methods_into_includers(
             continue;
         }
         let entry = lc_taken_by_class.entry(lc.name.clone()).or_default();
-        for m in lc.methods.iter().filter(|m| m.receiver == MethodReceiver::Class) {
+        for m in lc.methods().filter(|m| m.receiver == MethodReceiver::Class) {
             entry.insert(m.name.clone());
         }
     }
@@ -7565,8 +7561,7 @@ fn splice_concern_class_methods_into_includers(
         }
         let taken = lc_taken_by_class.get(&lc.name).cloned().unwrap_or_default();
         let mut own_class_methods: Vec<&mut crate::dialect::MethodDef> = lc
-            .methods
-            .iter_mut()
+            .methods_mut()
             .filter(|m| m.receiver == MethodReceiver::Class)
             .collect();
         let (added, provenance) = copies(order, taken, &mut own_class_methods, &no_prepends);
@@ -7576,7 +7571,7 @@ fn splice_concern_class_methods_into_includers(
                 taken_entry.insert(m.name.clone());
             }
         }
-        lc.methods.extend(added);
+        lc.add_methods(added);
         if !provenance.is_empty() {
             spliced.entry(lc.name.clone()).or_default().extend(provenance);
         }
@@ -7723,7 +7718,7 @@ fn drop_abstract_stubs(
 ) {
     for lc in &mut app.library_classes {
         let Some(names) = abstracts.get(&lc.name) else { continue };
-        lc.methods.retain(|m| {
+        lc.retain_methods(|m| {
             !(matches!(m.receiver, crate::dialect::MethodReceiver::Instance)
                 && names.contains(&m.name)
                 && is_empty_body(&m.body))
@@ -8012,7 +8007,7 @@ fn splice_concern_to_param_into_includers(app: &mut App) {
         }
         // In source order, within an opening as across them: a later
         // definition replaces the one standing, unless it is known not to run.
-        for m in lc.methods.iter().filter(|m| m.name == name && m.receiver == MethodReceiver::Instance) {
+        for m in lc.methods().filter(|m| m.name == name && m.receiver == MethodReceiver::Instance) {
             match settler.defines(lc, m) {
                 Some(true) => {
                     defs.insert(lc.name.clone(), m.clone());
@@ -8588,8 +8583,7 @@ fn splice_concerns_into_controllers(app: &mut App, resolver: &crate::analyze::Co
         // hook is the includer's class-side method: not an instance one.
         let in_hook = |m: &crate::dialect::MethodDef| super::library_concern_items::in_included_hook(lc, m);
         let instance: Vec<&crate::dialect::MethodDef> = lc
-            .methods
-            .iter()
+            .methods()
             .filter(|m| matches!(m.receiver, MethodReceiver::Instance) && settler.defines(lc, m) != Some(false))
             .collect();
         // Within one opening, too, the last definition of a name is the
@@ -9701,10 +9695,11 @@ fn splice_concerns_into_controllers(app: &mut App, resolver: &crate::analyze::Co
         }
     }
     for lc in &mut app.library_classes {
-        for m in &mut lc.methods {
+        let class_name = lc.name.clone();
+        for m in lc.methods_mut() {
             if m.unsupported_formals.is_none()
                 && matches!(m.receiver, MethodReceiver::Instance)
-                && posts_spliced.contains(&(lc.name.clone(), m.name.clone()))
+                && posts_spliced.contains(&(class_name.clone(), m.name.clone()))
             {
                 m.unsupported_formals = Some(crate::dialect::UnsupportedFormal::ControllerPosts);
             }
@@ -9840,7 +9835,7 @@ fn refuse_modelled_hooks_off_controllers(
     let modelled_hook = |hooks: &crate::det::HashSet<crate::span::Span>| -> crate::det::HashSet<crate::ident::ClassId> {
         app.library_classes
             .iter()
-            .filter(|lc| lc.methods.iter().any(|m| hooks.contains(&m.name_span)))
+            .filter(|lc| lc.methods().any(|m| hooks.contains(&m.name_span)))
             .map(|lc| lc.name.clone())
             .collect()
     };
@@ -9900,7 +9895,7 @@ fn answers_callback_macro(app: &App, name: &crate::ident::ClassId) -> bool {
             return true;
         }
         let parts: Vec<_> = app.library_classes.iter().filter(|lc| lc.name == class).collect();
-        let methods: Vec<_> = parts.iter().flat_map(|lc| lc.methods.iter()).collect();
+        let methods: Vec<_> = parts.iter().flat_map(|lc| lc.methods()).collect();
         let model = app.models.iter().find(|m| m.name == class);
         let model_methods: Vec<_> = model.into_iter().flat_map(|m| m.methods()).collect();
         if macro_on(&methods) || macro_on(&model_methods) {
@@ -9978,7 +9973,7 @@ fn redirect_super(e: &mut crate::expr::Expr, target: &crate::ident::Symbol, forw
 fn drop_modelled_included_hooks(app: &mut App) {
     let hooks = std::mem::take(&mut app.modelled_included_hooks);
     for lc in &mut app.library_classes {
-        lc.methods.retain(|m| !hooks.contains(&m.name_span));
+        lc.retain_methods(|m| !hooks.contains(&m.name_span));
     }
 }
 
@@ -11029,7 +11024,7 @@ fn expand_class_body_macros(app: &mut App) -> IngestResult<()> {
     // No class-side method means no macro to expand. Checked before the
     // concern surface is built so an app with none skips that walk.
     if !app.library_classes.iter().any(|lc| {
-        lc.methods.iter().any(|m| matches!(m.receiver, MethodReceiver::Class))
+        lc.methods().any(|m| matches!(m.receiver, MethodReceiver::Class))
     }) {
         return Ok(());
     }
@@ -11068,8 +11063,7 @@ fn expand_class_body_macros(app: &mut App) -> IngestResult<()> {
     let mut macros: HashMap<crate::ident::ClassId, Vec<&MethodDef>> = HashMap::default();
     for lc in &app.library_classes {
         for method in lc
-            .methods
-            .iter()
+            .methods()
             .filter(|m| matches!(m.receiver, MethodReceiver::Class))
         {
             let methods = macros.entry(lc.name.clone()).or_default();
@@ -15072,7 +15066,7 @@ fn rename_colliding_struct_bases(app: &mut App, initializer_defined: &[crate::di
         for lc in &mut app.library_classes {
             if lc.name.0.as_str() == old && owner_of(lc).as_ref() == Some(&owner) {
                 lc.name = new_id.clone();
-                for m in &mut lc.methods {
+                for m in lc.methods_mut() {
                     if m.enclosing_class.as_ref().is_some_and(|c| c.as_str() == old) {
                         m.enclosing_class = Some(new_id.0.clone());
                     }
@@ -18411,7 +18405,7 @@ fn lift_read_framework_settings<V: Vfs + ?Sized>(vfs: &V, dir: &Path, app: &mut 
     }
     for (segments, value, helpers) in &assignments {
         let name = segments.join("_");
-        if rails_application.methods.iter().any(|m| m.name.as_str() == name) {
+        if rails_application.methods().any(|m| m.name.as_str() == name) {
             continue;
         }
         let slot = format!("{}_SLOT", name.to_uppercase());
@@ -18421,7 +18415,7 @@ fn lift_read_framework_settings<V: Vfs + ?Sized>(vfs: &V, dir: &Path, app: &mut 
             "{helpers}def {name}__build\n  {value}\nend\n\
              def {name}\n  slot = {slot}\n  if slot.empty?\n    if CONFIG_LOCK.owned?\n      slot.push({name}__build)\n    else\n      CONFIG_LOCK.synchronize do\n        slot.push({name}__build) if slot.empty?\n      end\n    end\n  end\n  slot[0]\nend\n"
         )) {
-            rails_application.methods.append(&mut synth);
+            rails_application.add_methods(std::mem::take(&mut synth));
             constants.push_str(&format!("{slot} = []\n"));
         }
     }
@@ -22251,12 +22245,12 @@ fn reopened_test_base_methods<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> IngestRes
             && lc.parent.is_none()
             && RAILS_TEST_BASES.iter().any(|(base, _)| *base == name.as_str())
         {
-            if lc.methods.iter().any(|m| m.receiver == MethodReceiver::Instance) || lc.has_constants() {
+            if lc.methods().any(|m| m.receiver == MethodReceiver::Instance) || lc.has_constants() {
                 // `helper_kwargs` cannot flatten call sites of methods with `*rest`
                 // or `**kwrest` (`ready_loop(board: nil, **choices)`,
                 // `account_group(*agents, owner: ...)`), so those methods must keep
                 // their source Ruby keyword parameters rather than positional slots.
-                for m in &mut lc.methods {
+                for m in lc.methods_mut() {
                     if m.params.iter().any(|p| p.from_kwrest || p.rest) {
                         restore_source_keywords(&mut m.params);
                     }
@@ -22279,7 +22273,7 @@ fn reopened_test_base_methods<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> IngestRes
                     inner.parent = Some(crate::ident::ClassId(Symbol::from(rest)));
                 }
             }
-            for m in &mut inner.methods {
+            for m in inner.methods_mut() {
                 restore_source_keywords(&mut m.params);
             }
             nested.push(((*base).to_string(), inner));
@@ -22301,10 +22295,10 @@ fn reopened_test_base_methods<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> IngestRes
         calls_super(&m.body) || m.params.iter().filter_map(|p| p.default.as_ref()).any(calls_super)
     };
     for (i, lc) in reopened.iter().enumerate() {
-        for (j, m) in lc.methods.iter().enumerate().filter(|(_, m)| m.receiver == MethodReceiver::Instance && reaches_super(m)) {
-            let redefined = lc.methods[j + 1..].iter().any(|later| later.receiver == MethodReceiver::Instance && later.name == m.name)
+        for (j, m) in lc.methods().enumerate().filter(|(_, m)| m.receiver == MethodReceiver::Instance && reaches_super(m)) {
+            let redefined = lc.methods().skip(j + 1).any(|later| later.receiver == MethodReceiver::Instance && later.name == m.name)
                 || reopened[i + 1..].iter().any(|later| {
-                    base(later) == base(lc) && later.methods.iter().any(|l| l.receiver == MethodReceiver::Instance && l.name == m.name)
+                    base(later) == base(lc) && later.methods().any(|l| l.receiver == MethodReceiver::Instance && l.name == m.name)
                 });
             if redefined {
                 continue;
@@ -22317,8 +22311,7 @@ fn reopened_test_base_methods<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> IngestRes
                     .rev()
                     .filter(|far| base(far) == name)
                     .find_map(|far| {
-                        far.methods
-                            .iter()
+                        far.methods()
                             .rev()
                             .find(|f| f.receiver == MethodReceiver::Instance && f.name == m.name)
                     })
@@ -22435,7 +22428,7 @@ fn carry_nested_classes_from_candidates(
             if let Some(parent) = &lc.parent {
                 needed.insert(parent.0.clone());
             }
-            for m in &lc.methods {
+            for m in lc.methods() {
                 collect_referenced_names(&m.body, &mut ignored, &mut needed);
             }
             for (_, v) in lc.constants() {
@@ -22499,7 +22492,7 @@ fn carry_nested_classes_from_candidates(
             }
         }
         for ic in &mut tm.inner_classes {
-            for m in &mut ic.methods {
+            for m in ic.methods_mut() {
                 rewrite_const_paths(&mut m.body, &rewrites);
             }
             for (_, v) in ic.constants_mut() {
@@ -22546,7 +22539,7 @@ fn collect_test_module_consts(
             }
             needed.insert(Symbol::from(inc_name));
         }
-        for m in &ic.methods {
+        for m in ic.methods() {
             collect_referenced_names(&m.body, ignored, needed);
             for p in &m.params {
                 if let Some(d) = &p.default {
@@ -22584,8 +22577,7 @@ fn test_case_helpers(
             if let Some(inner) = owner.inner_classes.iter().find(|c| &c.name == i) {
                 shadowed.extend(
                     inner
-                        .methods
-                        .iter()
+                        .methods()
                         .filter(|m| m.receiver == MethodReceiver::Instance)
                         .map(|m| m.name.clone()),
                 );
@@ -22611,8 +22603,8 @@ fn test_case_helpers(
             // copied over it.
             for lc in reopened.iter().rev().filter(|lc| lc.name.0.as_str().trim_start_matches("::") == name) {
                 let mut lc = lc.clone();
-                lc.methods.retain(|m| !shadowed.contains(&m.name));
-                for m in &mut lc.methods {
+                lc.retain_methods(|m| !shadowed.contains(&m.name));
+                for m in lc.methods_mut() {
                     if should_restore_helper_keywords(&m.params) {
                         restore_source_keywords(&mut m.params);
                     }
@@ -22634,8 +22626,8 @@ fn test_case_helpers(
         }
     }
     out.extend(shared.iter().cloned().map(|mut lc| {
-        lc.methods.retain(|m| !shadowed.contains(&m.name));
-        for m in &mut lc.methods {
+        lc.retain_methods(|m| !shadowed.contains(&m.name));
+        for m in lc.methods_mut() {
             if should_restore_helper_keywords(&m.params) {
                 restore_source_keywords(&mut m.params);
             }
@@ -22716,7 +22708,7 @@ fn ingest_test_helper_modules<V: Vfs + ?Sized>(
         for mut lc in classes {
             let name = lc.name.0.as_str().trim_start_matches("::").to_string();
             if wanted.iter().any(|w| w.as_str().trim_start_matches("::") == name) {
-                for m in &mut lc.methods {
+                for m in lc.methods_mut() {
                     if m.params.iter().any(|p| p.from_kwrest || p.rest) {
                         restore_source_keywords(&mut m.params);
                     }
@@ -22739,7 +22731,7 @@ fn ingest_test_helper_modules<V: Vfs + ?Sized>(
                         inner.parent = Some(crate::ident::ClassId(Symbol::from(rest)));
                     }
                 }
-                for m in &mut inner.methods {
+                for m in inner.methods_mut() {
                     restore_source_keywords(&mut m.params);
                 }
                 nested.push((owner_str.to_string(), inner));
@@ -22836,7 +22828,7 @@ fn ingest_included_test_helper_files<V: Vfs + ?Sized>(
         let top = top.name.clone();
         let mut classes = classes;
         for lc in &mut classes {
-            for m in &mut lc.methods {
+            for m in lc.methods_mut() {
                 restore_source_keywords(&mut m.params);
             }
         }
@@ -22873,7 +22865,7 @@ fn ingest_included_test_helper_files<V: Vfs + ?Sized>(
                     {
                         continue;
                     }
-                    for m in &mut lc.methods {
+                    for m in lc.methods_mut() {
                         restore_source_keywords(&mut m.params);
                     }
                     let top = lc.name.clone();
@@ -23137,7 +23129,7 @@ fn carry_included_test_helpers(
                         }
                         referenced_consts.insert(Symbol::from(inc_name));
                     }
-                    for m in &lc.methods {
+                    for m in lc.methods() {
                         collect_referenced_names(&m.body, &mut ignored, &mut referenced_consts);
                         for p in &m.params {
                             if let Some(d) = &p.default {
@@ -23177,7 +23169,7 @@ fn carry_included_test_helpers(
                     // SharedTests` with `def test_creates`). Carried but not
                     // listed, it would never run, and the file would pass
                     // without the test.
-                    for m in &top.methods {
+                    for m in top.methods() {
                         let Some(stem) = m.name.as_str().strip_prefix("test_") else { continue };
                         if m.receiver != MethodReceiver::Instance || !m.params.is_empty() {
                             continue;
@@ -23189,7 +23181,7 @@ fn carry_included_test_helpers(
                     }
                     let mut called = crate::det::HashSet::default();
                     let mut consts = crate::det::HashSet::default();
-                    for m in &top.methods {
+                    for m in top.methods() {
                         collect_referenced_names(&m.body, &mut called, &mut consts);
                     }
                     let asserts = called.iter().any(|name| {
@@ -23509,12 +23501,12 @@ pub(super) fn splice_test_helpers(tm: &mut TestModule, helpers: &[LibraryClass])
     let mut seen_owners: crate::det::HashMap<Symbol, Vec<String>> = crate::det::HashMap::default();
     for lc in helpers {
         let owner_key = lc.name.0.as_str().trim_start_matches("::").to_string();
-        for (i, m) in lc.methods.iter().enumerate() {
+        for (i, m) in lc.methods().enumerate() {
             if m.receiver != MethodReceiver::Instance {
                 continue;
             }
             // Not an earlier definition a later one in the same module body replaces, as Ruby's last `def` does.
-            if lc.methods[i + 1..].iter().any(|later| later.receiver == MethodReceiver::Instance && later.name == m.name) {
+            if lc.methods().skip(i + 1).any(|later| later.receiver == MethodReceiver::Instance && later.name == m.name) {
                 continue;
             }
             if tm.helpers.iter().any(|h| h.name == m.name) {
@@ -23580,7 +23572,7 @@ pub(super) fn splice_test_helpers(tm: &mut TestModule, helpers: &[LibraryClass])
         collect_method(h, &mut wanted, &mut consts);
     }
     for ic in &tm.inner_classes {
-        for m in &ic.methods {
+        for m in ic.methods() {
             collect_method(m, &mut wanted, &mut consts);
         }
     }
@@ -23846,7 +23838,7 @@ pub(super) fn splice_test_helpers(tm: &mut TestModule, helpers: &[LibraryClass])
         }
     }
     for ic in &tm.inner_classes {
-        for m in &ic.methods {
+        for m in ic.methods() {
             collect_referenced_names(&m.body, &mut ignored, &mut needed);
         }
     }
@@ -24066,7 +24058,7 @@ fn mapper_extension_block_methods<V: Vfs + ?Sized>(
             if full != name {
                 continue;
             }
-            for m in &lc.methods {
+            for m in lc.methods() {
                 if m.receiver == MethodReceiver::Instance
                     && m.block_param.is_some()
                     && !NATIVE.contains(&m.name.as_str())

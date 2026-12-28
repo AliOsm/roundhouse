@@ -355,6 +355,14 @@ mod sti_subclass;
 mod model_body_unknown_call;
 #[path = "emit_and_run/alias_attribute.rs"]
 mod alias_attribute;
+#[path = "emit_and_run/hstore_column.rs"]
+mod hstore_column;
+#[path = "emit_and_run/hstore_conditions.rs"]
+mod hstore_conditions;
+#[path = "emit_and_run/hstore_fixtures.rs"]
+mod hstore_fixtures;
+#[path = "emit_and_run/hstore_records.rs"]
+mod hstore_records;
 #[path = "emit_and_run/store_accessor.rs"]
 mod store_accessor;
 #[path = "emit_and_run/rspec_specs.rs"]
@@ -4978,7 +4986,7 @@ fn oj_unmodeled_calls_are_refused_one_by_one() {
         let ledger: Vec<String> = roundhouse::ingest::survey::drain().iter().map(|e| e.to_string()).collect();
         assert!(ledger.iter().any(|e| e.contains(expected)), "{call}: {ledger:#?}");
         let oj = app.library_classes.iter().find(|lc| lc.name.0.as_str() == "Oj").expect("load still lowered");
-        assert!(oj.methods.iter().all(|m| !matches!(m.name.as_str(), "dump" | "safe_load")), "{call}: modeled");
+        assert!(oj.methods().all(|m| !matches!(m.name.as_str(), "dump" | "safe_load")), "{call}: modeled");
     }
 }
 
@@ -6596,7 +6604,7 @@ fn dry_monads_refusals_are_ledgered() {
     let class = |name: &str| app.library_classes.iter().find(|lc| lc.name.0.as_str() == name).expect(name);
     assert!(class("MaybeService").calls().any(|c| roundhouse::emit::ruby::emit_expr(c).contains("Dry::Monads[:maybe]")));
     let body = |name: &str| {
-        roundhouse::emit::ruby::emit_expr(&class("BlockService").methods.iter().find(|m| m.name.as_str() == name).expect(name).body)
+        roundhouse::emit::ruby::emit_expr(&class("BlockService").methods().find(|m| m.name.as_str() == name).expect(name).body)
     };
     assert!(body("each_item").contains("yield"), "{}", body("each_item"));
     assert!(body("call").contains("Do.bind"), "{}", body("call"));
@@ -6632,7 +6640,7 @@ fn dry_validation_load_paths_stay_in_the_app_and_refusals_fail_strict_ingest() {
         let ledger: Vec<String> = roundhouse::ingest::survey::drain().iter().map(|e| e.to_string()).collect();
         assert!(ledger.iter().any(|e| e.contains("outside the app")), "{path}: {ledger:#?}");
         let contract = app.library_classes.iter().find(|lc| lc.name.0.as_str() == "FarContract").expect("contract");
-        assert!(contract.methods.iter().all(|m| m.name.as_str() != "call"), "{path}: lowered");
+        assert!(contract.methods().all(|m| m.name.as_str() != "call"), "{path}: lowered");
         assert!(roundhouse::ingest::ingest_app_from_tree(tree(path)).is_err(), "{path}: strict ingest passed");
     }
     roundhouse::ingest::survey::activate();
@@ -6883,22 +6891,22 @@ fn dry_struct_hierarchy_is_lowered_whole_or_not_at_all() {
     let app = roundhouse::ingest::ingest_app_from_tree(tree).expect("ingest");
     let class = |name: &str| app.library_classes.iter().find(|lc| lc.name.0.as_str() == name).expect(name);
     assert_eq!(class("Shop::Base").parent.as_ref().map(|p| p.0.as_str()), Some("Dry::Struct"));
-    assert!(class("Shop::Good").methods.iter().all(|m| m.name.as_str() != "id"), "sibling lowered");
+    assert!(class("Shop::Good").methods().all(|m| m.name.as_str() != "id"), "sibling lowered");
     assert!(class("Shop::Good").calls().any(|c| roundhouse::emit::ruby::emit_expr(c).starts_with("attribute")));
     // Empty `class Dry::Struct` + `Error` so nest emit stays Class-safe
     // while some hierarchies remain unlowered; the shell has no methods.
     let dry_struct = class("Dry::Struct");
     assert!(!dry_struct.is_module, "Dry::Struct shell must be a class");
-    assert!(dry_struct.methods.is_empty(), "Dry::Struct shell grew methods");
+    assert!(!dry_struct.has_methods(), "Dry::Struct shell grew methods");
     assert!(
         app.library_classes.iter().any(|lc| lc.name.0.as_str() == "Dry::Struct::Error"),
         "Error stand-in missing while Kept lowered"
     );
-    assert!(class("Shop::Kept").methods.iter().any(|m| m.name.as_str() == "id"), "Kept not lowered");
+    assert!(class("Shop::Kept").methods().any(|m| m.name.as_str() == "id"), "Kept not lowered");
     // The nested struct goes with its refused owner, which names it as a
     // type on the gem.
     assert_eq!(class("Shop::Bad::Inner").parent.as_ref().map(|p| p.0.as_str()), Some("Dry::Struct"));
-    assert!(class("Shop::Bad::Inner").methods.iter().all(|m| m.name.as_str() != "n"), "nested lowered");
+    assert!(class("Shop::Bad::Inner").methods().all(|m| m.name.as_str() != "n"), "nested lowered");
     // A struct a refused class names as a type stays one, in its own
     // hierarchy too.
     assert_eq!(class("Shop::Other").parent.as_ref().map(|p| p.0.as_str()), Some("Dry::Struct"));
@@ -6915,7 +6923,7 @@ fn dry_struct_hierarchy_is_lowered_whole_or_not_at_all() {
     assert_eq!(class("Shop::Bulk").parent.as_ref().map(|p| p.0.as_str()), Some("Dry::Struct"));
     // `Types::String` in a subclass may be the parent's nominal `Types`,
     // which Ruby finds before the strict top-level one: refused.
-    assert!(class("LegacyChild").methods.iter().all(|m| m.name.as_str() != "id"), "inherited Types guessed");
+    assert!(class("LegacyChild").methods().all(|m| m.name.as_str() != "id"), "inherited Types guessed");
 }
 
 /// `class << self; prepend …` wraps `attribute`; lowering would drop the
@@ -6938,7 +6946,7 @@ fn dry_struct_singleton_prepend_refuses_lowering() {
     let strict = app.library_classes.iter().find(|lc| lc.name.0.as_str() == "Shop::Strict").expect("Shop::Strict");
     assert_eq!(strict.parent.as_ref().map(|p| p.0.as_str()), Some("Dry::Struct"));
     assert!(strict.origin.is_none(), "prepend override was silently lowered");
-    assert!(strict.methods.iter().all(|m| m.name.as_str() != "id"), "reader synthesized despite prepend");
+    assert!(strict.methods().all(|m| m.name.as_str() != "id"), "reader synthesized despite prepend");
 }
 
 /// Mixed refusal emits empty `class Dry::Struct` + `Error` so a lowered

@@ -141,7 +141,7 @@ pub(super) fn lower_dry_structs(app: &mut App, sources: &[crate::span::SourceFil
                 let mut generated = Vec::new();
                 for mut c in classes {
                     generated.extend(c.take_constants());
-                    methods.extend(c.methods);
+                    methods.extend(c.take_methods());
                 }
                 built.insert(name.to_string(), (methods, generated, defaults));
             }
@@ -204,8 +204,8 @@ pub(super) fn lower_dry_structs(app: &mut App, sources: &[crate::span::SourceFil
         // keep generated non-type constants (shared defaults).
         super::dry_types::add_constants(lc, generated, defaults);
         lc.origin = Some(crate::dialect::LibraryClassOrigin::DryStruct);
-        methods.append(&mut lc.methods);
-        lc.methods = methods;
+        methods.append(&mut lc.take_methods());
+        lc.set_methods(methods);
         // The parent by the name it resolved to, not as written: `Base`
         // inside `module Shop` is `Shop::Base`, which is how every later
         // pass looks a class up.

@@ -208,7 +208,7 @@ pub(super) fn build<V: Vfs + ?Sized>(
                     continue;
                 };
                 method.receiver = MethodReceiver::Class;
-                module.methods.push(method);
+                module.add_method(method);
             } else {
                 // Not the ingest error: a statement this cannot read stays on the ledger, as before.
                 let (read, _) = super::prism::scope(|| super::survey::without_recording(|| super::expr::ingest_expr(&node, &file_name)));
@@ -224,7 +224,7 @@ pub(super) fn build<V: Vfs + ?Sized>(
     }
     app.boot_program.extend(deferred_reloader_to_prepare);
     app.boot_program.extend(deferred_config_to_prepare);
-    if !module.methods.is_empty() {
+    if module.has_methods() {
         app.library_classes.push(module);
     }
     Ok(taken)
@@ -329,7 +329,7 @@ fn yielded_self_setup(node: &ruby_prism::Node<'_>, app: &App, file: &str, wanted
     let yields_self = |e: &Expr| matches!(&*e.node, ExprNode::Yield { args } if matches!(args.as_slice(), [a] if matches!(&*a.node, ExprNode::SelfRef)));
     // `Some(true)`: the body is the yield alone; `Some(false)`: it does more (simple_form's `@@configured = true`
     // before its yield, Doorkeeper's `configure` building its Config from the block), so it is called as written.
-    let shape = app.library_classes.iter().filter(|c| c.name.0.as_str() == name).flat_map(|c| c.methods.iter()).find_map(|m| {
+    let shape = app.library_classes.iter().filter(|c| c.name.0.as_str() == name).flat_map(|c| c.methods()).find_map(|m| {
         if m.receiver != MethodReceiver::Class || m.name.as_str() != method || !m.params.is_empty() {
             return None;
         }
@@ -910,7 +910,7 @@ pub(super) fn apply_call_sites(app: &mut App) {
         .library_classes
         .iter()
         .find(|lc| lc.name.0.as_str() == MODULE)
-        .map(|lc| lc.methods.iter().map(|m| m.name.clone()).collect())
+        .map(|lc| lc.methods().map(|m| m.name.clone()).collect())
         .unwrap_or_default();
     if names.is_empty() {
         return;

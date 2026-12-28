@@ -262,9 +262,8 @@ pub fn guard_class(entries: &[RouteSpec]) -> Option<(LibraryClass, String)> {
     }
     rbs.push_str("end\n");
     let class = LibraryClass {
-        methods,
         ..LibraryClass::new(ClassId(Symbol::from(GUARD_CLASS)))
-    };
+    }.with_methods(methods);
     Some((class, rbs))
 }
 
