@@ -4151,6 +4151,8 @@ pub fn mentions_model_chain_start(expr: &Expr, models: &HashSet<ClassId>) -> boo
                 || method.as_str() == "all"
                 || is_unscoped_root(method, args, block.as_ref())
                 || CLASS_ROOT_TERMINALS.contains(&method.as_str())
+                // The condition may name a polymorphic association, which only the rewriter knows.
+                || matches!(method.as_str(), "find_by" | "find_by!") && matches!(args.as_slice(), [a] if matches!(&*a.node, ExprNode::Hash { .. }))
                 || counted_terminal(method, args, block.as_ref()).is_some())
                 && const_model(r, models).is_some()
             {
@@ -6404,7 +6406,7 @@ fn lower_relation_args(
         // are `find_by`'s — a list that names some of them renames
         // `user:` to `user_id:` on one spelling and emits the
         // nonexistent `memberships.user` column on the next.
-        "where" | "not" | "find_by" | "find_by!" | "find_sole_by" | "destroy_by" | "delete_by"
+        "where" | "not" | "rewhere" | "find_by" | "find_by!" | "find_sole_by" | "destroy_by" | "delete_by"
         | "exists?" => {
             // `where(connected_at: TTL.ago..)` — a RANGE value. Rails
             // renders `>=` / `<=` / `<` / BETWEEN. Only the
@@ -6437,6 +6439,13 @@ fn lower_relation_args(
                 // (value, type column) of each polymorphic condition whose
                 // value may be nil at run time; see the guard after the loop.
                 let mut nil_guards: Vec<(Expr, Symbol)> = Vec::new();
+                let written: Vec<Symbol> = entries
+                    .iter()
+                    .filter_map(|(k, _)| match &*k.node {
+                        ExprNode::Lit { value: Literal::Sym { value } } => Some(value.clone()),
+                        _ => None,
+                    })
+                    .collect();
                 for (k, v) in entries.iter_mut() {
                     let ExprNode::Lit { value: Literal::Sym { value: key } } = &*k.node else {
                         continue;
@@ -6468,6 +6477,27 @@ fn lower_relation_args(
                                 // Rails: `where(voter: nil)` is `voter_id IS NULL`
                                 // alone — no type condition (verified against
                                 // Rails 8.1), so only the key is renamed.
+                                *k.node = ExprNode::Lit { value: Literal::Sym { value: fk.clone() } };
+                                continue;
+                            }
+                            // Not the key alone: a list's or a called value's rows of the other types would match too. Not the
+                            // switch either for a value that may be a list. A build from the conditions reads the record itself.
+                            let one_record = matches!(v.ty.as_ref().map(|t| t.clone().strip_nil()), Some(crate::ty::Ty::Class { id, .. })
+                                if targets.contains(&id) || ctx.models.contains(&id));
+                            // Nor a call, which the switch would make once for each place it reads the value; nor beside a type
+                            // of the app's own, whose key the switch would take: Rails asks for both.
+                            let read_once = matches!(&*v.node, ExprNode::Send { .. });
+                            if !(simple && one_record && !read_once && !targets.is_empty() && !written.contains(type_col))
+                                && matches!(canonical, "where" | "not" | "find_by" | "find_by!" | "find_sole_by" | "exists?" | "rewhere" | "destroy_by" | "delete_by")
+                            {
+                                let value = std::mem::replace(v, syn(span, ExprNode::Lit { value: Literal::Nil }));
+                                *v = syn(span, ExprNode::Send {
+                                    recv: Some(syn(span, ExprNode::Const { path: vec![Symbol::from("ActiveRecord"), Symbol::from("PolymorphicCondition")] })),
+                                    method: Symbol::from("new"),
+                                    args: vec![syn(span, ExprNode::Lit { value: Literal::Str { value: type_col.as_str().to_string() } }), value],
+                                    block: None,
+                                    parenthesized: true,
+                                });
                                 *k.node = ExprNode::Lit { value: Literal::Sym { value: fk.clone() } };
                                 continue;
                             }
@@ -7656,6 +7686,18 @@ fn rewrite_send_to_one(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Optio
                         *expr = put(span, Some(seed), method, args, block, parenthesized);
                     }
                     return Some(m);
+                }
+                // Not the runtime's `find_by`: it knows no association, and `subject: record` is two columns.
+                if matches!(method.as_str(), "find_by" | "find_by!")
+                    && let [arg] = args.as_slice()
+                    && let ExprNode::Hash { entries, .. } = &*arg.node
+                    && entries.iter().any(|(k, _)| matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } }
+                        if ctx.assocs.polymorphic_belongs_to(&m, value).is_some()))
+                {
+                    if let Some(lowered) = lower_finder(span, &relation_new(span, &m), true, &m, &method, &args, block.as_ref(), parenthesized, ctx) {
+                        *expr = lowered;
+                        return None;
+                    }
                 }
                 if let Some(keyed) = keyed_find_or(span, &relation_new(span, &m), &m, &method, &args, block.as_ref(), ctx) {
                     *expr = keyed;
@@ -9394,13 +9436,15 @@ mod tests {
     #[test]
     fn polymorphic_with_targets_adds_the_type_switch() {
         let reg = polymorphic_fixture(vec![ClassId(Symbol::from("Message"))]);
-        let keys: Vec<String> = where_record(var("message"), &reg).into_iter().map(|(k, _)| k).collect();
+        let mut message = var("message");
+        message.ty = Some(crate::ty::Ty::Class { id: ClassId(Symbol::from("Message")), args: vec![].into() });
+        let keys: Vec<String> = where_record(message.clone(), &reg).into_iter().map(|(k, _)| k).collect();
         assert_eq!(keys, ["record_id", "record_type"]);
         // The type switch has an otherwise-arm no stored row can match, so a
         // value that is none of the implementors finds nothing (not `IS NULL`).
         let (scopes, models) = (ScopeRegistry::default(), HashSet::default());
         let ctx = ctx_with(&scopes, &models, &reg);
-        let mut args = vec![hash_arg(vec![(sym_lit("record"), var("message"))])];
+        let mut args = vec![hash_arg(vec![(sym_lit("record"), message)])];
         lower_relation_args(&ClassId(Symbol::from("ActionText::RichText")), &Symbol::from("where"), &mut args, &ctx);
         // A possibly-nil variable chooses the hash by `v.nil?`: the nil branch
         // is `record_id` alone (Rails), the other carries the type switch.
@@ -9415,7 +9459,7 @@ mod tests {
             &*arms[1].body.node,
             ExprNode::Lit { value: Literal::Str { value } } if value == POLYMORPHIC_NO_TYPE
         ));
-        // A non-simple value cannot be read twice: id-only, as before.
+        // A non-simple value cannot be read twice: the run compares its type and id.
         let call = Expr::new(
             span(),
             ExprNode::Send {
@@ -9428,6 +9472,15 @@ mod tests {
         );
         let keys: Vec<String> = where_record(call, &reg).into_iter().map(|(k, _)| k).collect();
         assert_eq!(keys, ["record_id"]);
+    }
+
+    #[test]
+    fn a_polymorphic_value_that_may_be_a_list_is_the_runs_to_compare() {
+        let reg = polymorphic_fixture(vec![ClassId(Symbol::from("Message"))]);
+        let entries = where_record(var("message"), &reg);
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(entries[0].0, "record_id");
+        assert!(entries[0].1.starts_with("Send"), "{entries:?}");
     }
 
     #[test]

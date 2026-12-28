@@ -237,7 +237,11 @@ both hold:
   with `--rbs .`; the count without the signatures is reported beside it
   and holds nothing. A roll that moves the pin onto 3% more work or over
   says so in the issue "Compile work on real-blog grew with a Spinel roll",
-  with the Spinel commits of that roll, one comment a roll;
+  with the Spinel commits of that roll, one comment a roll. While the pin
+  is held, the issue that says why also says when a candidate takes 3% more
+  than the lightest candidate that pin was rolled against, with the commits
+  between the two. A roll whose candidate builds Campfire adds how long the
+  build took to the same line, which the pin's log then keeps;
 - nothing is left undecided: a shard that did not report, a ninth failure in
   one shard, a test the limit stopped on the pinned revision that did not
   pass on the candidate either, compile work that was not counted, a Campfire build without an answer, or a failed `spinel-build` or `spinel-compare` (those

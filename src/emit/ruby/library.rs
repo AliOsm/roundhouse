@@ -15802,10 +15802,20 @@ fn emit_library_class_decl_inner(
                     && recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef))
         )
     };
+    let has_in_place_gem_macro = lc
+        .calls()
+        .any(|call| !call.span.is_synthetic() && gem_include_in_place_macro_call(lc, call));
+    let in_place_app_extensions: Vec<&Expr> = if has_in_place_gem_macro {
+        app_extension_calls(lc, app, classes)
+    } else {
+        Vec::new()
+    };
     let eligible_in_place = |call: &&Expr| -> bool {
         (call.decisions & (crate::expr::REPLAYED_CLASS_BODY | crate::expr::CONSTANT_STATEMENT) != 0
             || (call.decisions & crate::expr::BODY_STATEMENT != 0 && super::expr::carries_body_statements())
-            || inherited_class_method_call(app, classes, lc, call))
+            || inherited_class_method_call(app, classes, lc, call)
+            || gem_include_in_place_macro_call(lc, call)
+            || in_place_app_extensions.iter().any(|ext| std::ptr::eq(*ext, *call)))
             && !call.span.is_synthetic()
             && call.decisions & crate::expr::INHERITED_VISIBILITY == 0
             && !is_local_only_visibility_marker(lc, call)
@@ -16705,7 +16715,16 @@ fn emit_library_class_decl_inner(
         let qualified = segments[..=i].join("::");
         let parent = outer_class_parent(&qualified, app, classes);
         match (is_app_class(&qualified, app, classes), parent) {
-            (true, Some(p)) => format!("class {seg} < {}", lexically_qualified(p.0.as_str(), &segments[..i], app, classes)),
+            (true, Some(p)) => format!(
+                "class {seg} < {}",
+                qualify_parent(
+                    p.0.as_str(),
+                    outer_class_parent_rooted(&qualified, app, classes),
+                    &segments[..i],
+                    app,
+                    classes,
+                )
+            ),
             (true, None) => format!("class {seg}"),
             (false, _) => format!("module {seg}"),
         }
@@ -16753,7 +16772,13 @@ fn emit_library_class_decl_inner(
             }
             match lc.parent.as_ref() {
                 Some(p) => {
-                    let parent = lexically_qualified(p.0.as_str(), &segments[..depth - 1], app, classes);
+                    let parent = qualify_parent(
+                        p.0.as_str(),
+                        span_is_rooted(lc.parent_span, app),
+                        &segments[..depth - 1],
+                        app,
+                        classes,
+                    );
                     writeln!(s, "{pad}class {last} < {parent}").unwrap()
                 }
                 None => writeln!(s, "{pad}class {last}").unwrap(),
@@ -19254,14 +19279,29 @@ fn app_extension_calls<'a>(lc: &'a LibraryClass, app: &App, classes: ClassScope<
 /// includer (`include ElasticAPM::SpanHelpers`, then `span_method :call`).
 /// The gem is loaded on this tree, so the call is what Ruby runs. A target
 /// that refuses the gem drops the include first, so nothing replays there.
-const GEM_INCLUDE_MACROS: &[(&str, &[&str])] =
-    &[("ElasticAPM::SpanHelpers", &["span_method", "span_class_method"])];
+const GEM_INCLUDE_MACROS: &[(&str, &[&str], bool)] = &[
+    // `span_method` wraps methods defined in the class body, so it runs after `def`s.
+    ("ElasticAPM::SpanHelpers", &["span_method", "span_class_method"], false),
+    // `aasm` defines state/event methods that later constants may inspect, so it replays in source order.
+    ("AASM", &["aasm"], true),
+];
+
+fn gem_include_in_place_macro_call(lc: &LibraryClass, call: &Expr) -> bool {
+    let ExprNode::Send { recv: None, method, .. } = &*call.node else {
+        return false;
+    };
+    GEM_INCLUDE_MACROS.iter().any(|(module, macros, in_place)| {
+        *in_place
+            && macros.contains(&method.as_str())
+            && lc.includes().any(|id| id.0.as_str() == *module)
+    })
+}
 
 fn gem_include_macro_calls(lc: &LibraryClass) -> Vec<&Expr> {
     let macros: Vec<&str> = GEM_INCLUDE_MACROS
         .iter()
-        .filter(|(module, _)| lc.includes().any(|id| id.0.as_str() == *module))
-        .flat_map(|(_, macros)| macros.iter().copied())
+        .filter(|(module, _, _)| lc.includes().any(|id| id.0.as_str() == *module))
+        .flat_map(|(_, macros, _)| macros.iter().copied())
         .collect();
     lc.calls()
         .filter(|call| matches!(&*call.node, ExprNode::Send { recv: None, method, .. } if macros.contains(&method.as_str())))
@@ -19649,6 +19689,35 @@ fn is_framework_runtime_root(name: &str) -> bool {
 /// `Adapters::ActiveRecord::Model < ::ActiveRecord::Base`) unless that
 /// scope declares the full path itself. Any other undeclared name stays
 /// as written.
+fn assigns_constant_path(path: &str, app: &App, classes: ClassScope<'_>) -> bool {
+    let Some((owner, leaf)) = path.rsplit_once("::") else {
+        return false;
+    };
+    library_classes_named(owner, app, classes)
+        .into_iter()
+        .any(|lc| lc.constants.iter().any(|(c, _)| c.as_str() == leaf))
+}
+
+fn span_is_rooted(span: Span, app: &App) -> bool {
+    if span.is_synthetic() {
+        return false;
+    }
+    let Some(index) = span.file.0.checked_sub(1) else {
+        return false;
+    };
+    app.sources
+        .get(index as usize)
+        .and_then(|file| file.text.get(span.start as usize..))
+        .is_some_and(|written| written.starts_with("::"))
+}
+
+fn qualify_parent(name: &str, rooted: bool, scopes: &[&str], app: &App, classes: ClassScope<'_>) -> String {
+    if rooted && !scopes.is_empty() && !name.starts_with("::") {
+        return format!("::{name}");
+    }
+    lexically_qualified(name, scopes, app, classes)
+}
+
 fn lexically_qualified(name: &str, scopes: &[&str], app: &App, classes: ClassScope<'_>) -> String {
     if name.starts_with("::") || scopes.is_empty() {
         return name.to_string();
@@ -19661,9 +19730,11 @@ fn lexically_qualified(name: &str, scopes: &[&str], app: &App, classes: ClassSco
     let Some(shadow_scope) = shadow_scope else {
         return name.to_string();
     };
+    let shadowed_full = format!("{shadow_scope}::{name}");
     if declares_constant_path(name, app, classes)
         || (is_framework_runtime_root(name)
-            && !declares_constant_path(&format!("{shadow_scope}::{name}"), app, classes))
+            && !declares_constant_path(&shadowed_full, app, classes)
+            && !assigns_constant_path(&shadowed_full, app, classes))
     {
         return format!("::{name}");
     }
@@ -19691,6 +19762,23 @@ fn outer_class_parent(name: &str, app: &App, classes: ClassScope<'_>) -> Option<
     }
     library_classes_named(name, app, classes).into_iter()
         .find(|c| !c.is_module).and_then(|c| c.parent.clone())
+}
+
+fn outer_class_parent_rooted(name: &str, app: &App, classes: ClassScope<'_>) -> bool {
+    if is_model_named(name, app) {
+        if let Some(m) = app.models.iter().find(|m| m.name.0.as_str() == name) {
+            return span_is_rooted(m.parent_span, app);
+        }
+    }
+    if is_controller_named(name, app) {
+        if let Some(c) = app.controllers.iter().find(|c| c.name.0.as_str() == name) {
+            return span_is_rooted(c.parent_span, app);
+        }
+    }
+    library_classes_named(name, app, classes)
+        .into_iter()
+        .find(|c| !c.is_module && c.parent.is_some())
+        .is_some_and(|c| span_is_rooted(c.parent_span, app))
 }
 
 fn require_path_for_parent(parent: &ClassId, app: &App, classes: ClassScope<'_>) -> Option<String> {

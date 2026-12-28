@@ -429,6 +429,10 @@ mod relation_merge;
 mod in_order_of_app;
 #[path = "spinel_toolchain/in_order_of.rs"]
 mod in_order_of;
+#[path = "support/own_serializable_hash_app.rs"]
+mod own_serializable_hash_app;
+#[path = "spinel_toolchain/own_serializable_hash.rs"]
+mod own_serializable_hash;
 #[path = "support/attribute_present_app.rs"]
 mod attribute_present_app;
 #[path = "spinel_toolchain/attribute_present.rs"]
@@ -513,6 +517,14 @@ mod dry_monads;
 mod bind_record_id_app;
 #[path = "spinel_toolchain/bind_record_id.rs"]
 mod bind_record_id;
+#[path = "support/polymorphic_condition_values_app.rs"]
+mod polymorphic_condition_values_app;
+#[path = "spinel_toolchain/polymorphic_condition_values.rs"]
+mod polymorphic_condition_values;
+#[path = "support/where_polymorphic_record_app.rs"]
+mod where_polymorphic_record_app;
+#[path = "spinel_toolchain/where_polymorphic_record.rs"]
+mod where_polymorphic_record;
 #[path = "support/rails_root_join.rs"]
 mod rails_root_join;
 #[path = "support/cable_allowed_origins.rs"]
@@ -1578,6 +1590,10 @@ mod application_message_verifier_native;
 mod dirty_will_change_contract;
 #[path = "spinel_toolchain/dirty_will_change.rs"]
 mod dirty_will_change;
+#[path = "support/array_as_json_elements_app.rs"]
+mod array_as_json_elements_app;
+#[path = "spinel_toolchain/array_as_json_elements.rs"]
+mod array_as_json_elements;
 #[path = "support/dirty_changed_attributes.rs"]
 mod dirty_changed_attributes_contract;
 #[path = "spinel_toolchain/dirty_changed_attributes.rs"]

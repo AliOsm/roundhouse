@@ -366,7 +366,7 @@ fn assigned<'e>(expr: &'e Expr, local: &Symbol, out: &mut Vec<&'e Expr>, bound: 
 }
 
 /// Plain assignments of `local` in the method's body and parameter defaults; any other write or rebinding sets `bound`.
-fn local_writes<'m>(method: &'m MethodDef, local: &Symbol) -> (Vec<&'m Expr>, bool) {
+pub(super) fn local_writes<'m>(method: &'m MethodDef, local: &Symbol) -> (Vec<&'m Expr>, bool) {
     let (mut values, mut bound) = (Vec::new(), false);
     for expr in std::iter::once(&method.body).chain(method.params.iter().filter_map(|param| param.default.as_ref())) {
         assigned(expr, local, &mut values, &mut bound);
@@ -1377,7 +1377,7 @@ fn eval_only_registers_filters(
 }
 
 /// A method that may change lookup by what it is handed (`extend(Factory)`), or by running code (`class_eval`).
-fn lookup_primitive(name: &str) -> bool {
+pub(super) fn lookup_primitive(name: &str) -> bool {
     matches!(
         name,
         "include" | "extend" | "prepend" | "define_method" | "define_singleton_method" | "remove_method" | "undef_method"

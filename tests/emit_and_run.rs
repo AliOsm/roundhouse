@@ -24092,6 +24092,12 @@ mod has_many_through_before_add;
 mod has_many_writer_under_overridden_reader;
 #[path = "emit_and_run/has_one_create_bang_holds_record.rs"]
 mod has_one_create_bang_holds_record;
+#[path = "support/polymorphic_condition_values_app.rs"]
+mod polymorphic_condition_values_app;
+#[path = "emit_and_run/polymorphic_condition_values.rs"]
+mod polymorphic_condition_values;
+#[path = "support/where_polymorphic_record_app.rs"]
+mod where_polymorphic_record_app;
 #[path = "emit_and_run/where_polymorphic_record.rs"]
 mod where_polymorphic_record;
 
@@ -24189,6 +24195,8 @@ mod runtime_registered_callbacks;
 mod reopened_alias;
 
 // Fork specs: ruby semantics.
+#[path = "support/array_as_json_elements_app.rs"]
+mod array_as_json_elements_app;
 #[path = "emit_and_run/array_as_json_elements.rs"]
 mod array_as_json_elements;
 #[path = "emit_and_run/association_named_ivars.rs"]
@@ -24638,6 +24646,10 @@ mod params_string_filter_scalars;
 mod hidden_field_autocomplete;
 #[path = "emit_and_run/yjit_boot.rs"]
 mod yjit_boot;
+#[path = "support/own_serializable_hash_app.rs"]
+mod own_serializable_hash_app;
+#[path = "emit_and_run/own_serializable_hash.rs"]
+mod own_serializable_hash;
 #[path = "emit_and_run/record_as_json_in_literal.rs"]
 mod record_as_json_in_literal;
 #[path = "emit_and_run/empty_base_list_override.rs"]

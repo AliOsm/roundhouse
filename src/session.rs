@@ -208,6 +208,7 @@ pub fn analyze_and_lower_for(app: &mut App, target: crate::build_target::BuildTa
     if ruby_family {
         crate::ingest::concern_order::write_out(app);
         crate::ingest::habtm::expand(app);
+        crate::ingest::own_serializable_hash::expand(app);
     }
     if target.lowers_nested_attributes() {
         crate::ingest::nested_attributes::expand(app);
@@ -234,6 +235,7 @@ pub fn analyze_and_lower_for(app: &mut App, target: crate::build_target::BuildTa
         found.extend(crate::lower::serialize::refuse_coded(app, target.as_str()));
         found.extend(crate::ingest::mailer_callbacks::refuse(app, target.as_str()));
         found.extend(crate::ingest::has_one_write::refuse(app, false));
+        found.extend(crate::ingest::own_serializable_hash::refuse(app, target.as_str()));
         found.extend(crate::ingest::validate_block::refuse(app, target.as_str()));
         if !matches!(target, crate::build_target::BuildTarget::Blog | crate::build_target::BuildTarget::Futamura) {
             found.extend(crate::lower::encrypts::refuse_non_ruby(app, target.as_str()));
