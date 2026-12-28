@@ -82,6 +82,7 @@ fn tiny_blog_round_trips() {
     attrs.insert(Symbol::from("title"), Ty::Str);
 
     let post_model = Model {
+        dependent_guards: Default::default(),
         name: ClassId(Symbol::from("Post")),
         parent: None,
         parent_span: Default::default(),
