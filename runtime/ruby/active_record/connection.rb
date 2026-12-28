@@ -917,8 +917,8 @@ module ActiveRecord
     # name through `public_send`; this runtime reads it through the `[]`
     # column indexer, as `read_attribute` does, so a name that is not a
     # column raises instead of answering a nil Rails would never give.
-    # The indexer hands back a temporal column's stored text, so that
-    # one is parsed into the Time its reader answers.
+    # A strict target's indexer hands back a temporal column's stored
+    # text, so that one is parsed into the Time its reader answers.
     def slice(*names)
       columns = self.class.schema_columns
       time_columns = self.class.schema_time_columns
@@ -928,11 +928,9 @@ module ActiveRecord
         unless columns.include?(name)
           raise NotImplementedError, "slice reads columns only; #{name} is not a column of #{self.class.name}"
         end
-        h[name.to_s] = if time_columns.include?(name)
-          ActiveSupport.present_db(ActiveSupport.parse_db_time(self[name]))
-        else
-          self[name]
-        end
+        value = self[name]
+        value = ActiveSupport.present_db(ActiveSupport.parse_db_time(value)) if value.is_a?(String) && time_columns.include?(name)
+        h[name.to_s] = value
       end
       h
     end
@@ -2299,7 +2297,7 @@ module ActiveRecord
         # Not `[]` for an `attribute` name: serialization reads the public reader, an override too.
         value = declared.include?(k) ? _attribute_api_read(k) : self[k]
         # Not left a Time: a `datetime` attribute holds one, which JSON writes as `TimeWithZone#as_json` does.
-        h[k.to_s] = if time_columns.include?(k)
+        h[k.to_s] = if time_columns.include?(k) && (value.nil? || value.is_a?(String))
           ActiveSupport.json_time(value)
         elsif value.is_a?(Time)
           ActiveSupport::JSON.time_json(value)
@@ -3635,8 +3633,37 @@ module ActiveRecord
       nil
     end
 
+    # Rails' `changes` and `saved_changes` hold what the readers answer; the diff itself compares the stored text.
     def saved_changes
-      @saved_changes || {}
+      pairs = @saved_changes
+      return {} if pairs.nil?
+      return @__saved_changes_cast if pairs.equal?(@__saved_changes_of) && !@__saved_changes_cast.nil?
+      cast = _cast_dirty_pairs(pairs)
+      # Kept: `saved_change_to_x?` asks once for each callback of the save. Not on a record the app froze since.
+      unless frozen?
+        @__saved_changes_of = pairs
+        @__saved_changes_cast = cast
+      end
+      cast
+    end
+
+    def changes
+      _cast_dirty_pairs(changes_to_save)
+    end
+
+    def _cast_dirty_pairs(pairs)
+      out = {}
+      pairs.each do |name, pair|
+        out[name] = pair[0].is_a?(String) || pair[1].is_a?(String) ? [_cast_dirty_temporal(name, pair[0]), _cast_dirty_temporal(name, pair[1])] : pair
+      end
+      out
+    end
+
+    # A temporal column's stored text as its reader answers it. Dates too on CRuby (active_record_bang.rb): Spinel ships
+    # `parse_db_date` only with an app that has such a column.
+    def _cast_dirty_temporal(name, value)
+      return value unless value.is_a?(String) && self.class.schema_time_columns.include?(name.to_sym)
+      ActiveSupport.present_db(ActiveSupport.parse_db_time(value))
     end
 
     # The Dirty baseline for a record that came from the DB. Without
@@ -3674,7 +3701,7 @@ module ActiveRecord
       pair = saved_changes[name]
       before = _before_last_save
       value = pair.nil? ? (before.nil? ? nil : before[name]) : pair[0]
-      value.is_a?(Array) || value.is_a?(String) ? value.dup : value
+      value.is_a?(Array) || value.is_a?(String) ? _cast_dirty_temporal(name, value.dup) : value
     end
 
     # The baseline the last save replaced; nil with no save yet, and
@@ -3966,7 +3993,7 @@ module ActiveRecord
     # text, as `attribute_previously_was` already does.
     def attribute_was(name)
       pair = changes_to_save[name]
-      pair.nil? ? attributes[name] : pair[0]
+      _cast_dirty_temporal(name, pair.nil? ? attributes[name] : pair[0])
     end
 
     # Rails' `attribute_change`: the pending `[old, new]` pair, or nil. A copy of an Array or String baseline, as
@@ -3976,7 +4003,7 @@ module ActiveRecord
       pair = changes_to_save[name.to_s]
       return nil if pair.nil?
       old = pair[0]
-      [old.is_a?(Array) || old.is_a?(String) ? old.dup : old, pair[1]]
+      [_cast_dirty_temporal(name, old.is_a?(Array) || old.is_a?(String) ? old.dup : old), _cast_dirty_temporal(name, pair[1])]
     end
 
     # Rails' `attribute_before_last_save`: the value as the last save found it, whether or not that save changed it
@@ -3994,7 +4021,7 @@ module ActiveRecord
       originals = {}
       changes_to_save.each do |name, pair|
         original = pair[0]
-        originals[name] = original.is_a?(Array) ? original.dup : original
+        originals[name] = original.is_a?(Array) ? original.dup : _cast_dirty_temporal(name, original)
       end
       originals
     end
@@ -4158,13 +4185,8 @@ module ActiveRecord
     # `catalog/mod.rs`) for the STATIC type only: the CONCRETE per-model
     # `[]` the lowerer synthesizes (`model_to_library/schema.rs`)
     # answers the REAL column value through a `case` on the attribute
-    # name, declared `Untyped` there — but for a `datetime`/`timestamp`
-    # column (`ColumnSlot::index_read`, `index_reads_logical: false`:
-    # only `date` reads its logical value through `[]`) that REAL value
-    # is the RAW STORED TEXT, not a hydrated `Time` — the same storage
-    # `@updated_at_raw` ivar `format_db_time` writes. `Str` is therefore
-    # exactly what `self[:updated_at]` answers here, not merely an
-    # approximation of it.
+    # name, declared `Untyped` there: the Ruby family's answers the Time
+    # its reader does, a strict target's the raw stored text.
     #
     # Parse it with `ActiveSupport.parse_db_time` BEFORE calling `to_f`
     # (roundhouse #1034, CodeRabbit): a raw timestamp string's `to_f`
@@ -4187,6 +4209,7 @@ module ActiveRecord
       return nil unless has_attribute?(:updated_at)
       ts = self[:updated_at]
       return nil if ts.nil?
+      return ts.to_f.to_s unless ts.is_a?(String)
       parsed = ActiveSupport.parse_db_time(ts)
       parsed.nil? ? nil : parsed.to_f.to_s
     end

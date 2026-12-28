@@ -2943,7 +2943,7 @@ impl AssocRegistry {
                 }
                 _ => {}
             }
-            for (_const_name, value) in &lc.constants {
+            for (_const_name, value) in lc.constants() {
                 for member in factory_call_members(value) {
                     mark(&member, from_non_model_class);
                 }

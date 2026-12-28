@@ -1039,7 +1039,7 @@ impl Facts {
         // the app or calls anything receiverless holds an object built
         // at load time, whose state later requests can change.
         for lc in lcs {
-            for (name, e) in &lc.constants {
+            for (name, e) in lc.constants() {
                 facts.value_consts.insert(name.as_str().to_string());
                 let mut builds = false;
                 visit(e, &mut |n| {
@@ -1141,7 +1141,7 @@ fn escapes_self(index: &Index, class: &str, e: &Expr) -> bool {
 
 /// The expressions a class runs once, when it loads.
 fn load_time(lc: &LibraryClass) -> impl Iterator<Item = &Expr> {
-    lc.constants.iter().map(|(_, e)| e).chain(lc.ran.variables()).chain(lc.calls())
+    lc.constants().map(|(_, e)| e).chain(lc.ran.variables()).chain(lc.calls())
 }
 
 /// Record what `e` makes live, and whether it brings in a value this

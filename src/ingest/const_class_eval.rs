@@ -67,7 +67,7 @@ pub(super) fn lift(app: &mut App, sources: &[SourceFile], resolver: &ConstResolv
         .iter()
         .flat_map(|c| {
             std::iter::once(c.name.0.as_str().to_string())
-                .chain(c.constants.iter().map(move |(n, _)| format!("{}::{}", c.name.0.as_str(), n.as_str())))
+                .chain(c.constants_by_full_name().map(|(name, _)| name))
         })
         .chain(app.models.iter().map(|m| m.name.0.as_str().to_string()))
         .chain(resolver.defined_names().into_iter().map(str::to_string))

@@ -405,7 +405,10 @@ fn installed_indexes_keep_the_app_and_models_slice_immutably_borrowed() {
             name: ClassId, constants: Vec<(String, ())>,
             ran: ClassBody,
         }
-        impl LibraryClass { fn calls(&self) -> std::iter::Empty<&()> { std::iter::empty() } }
+        impl LibraryClass {
+            fn calls(&self) -> std::iter::Empty<&()> { std::iter::empty() }
+            fn constants(&self) -> std::slice::Iter<'_, (String, ())> { self.constants.iter() }
+        }
         #[derive(Default)] struct App {
             models: Vec<Model>, controllers: Vec<Controller>, library_classes: Vec<LibraryClass>,
         }

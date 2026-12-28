@@ -21,9 +21,11 @@ pub fn apply_params_permit_lowering(app: &mut App) {
             rewrite_helper_list_blocks(&mut action.body, helpers, lists);
         }
     }
+    // Not `action_name` where a controller defines its own: Rails' `params[:action]` is the route's, whatever that answers.
+    let overridden = app.controllers.iter().any(|c| c.actions().any(|a| a.name.as_str() == "action_name"));
     for controller in &mut app.controllers {
         for action in controller.actions_mut() {
-            name_the_routed_action(&mut action.body);
+            name_the_routed_action(&mut action.body, overridden);
         }
     }
     super::for_each_owned_hook_body(app, &mut |owner, body| rewrite(body, owner.and_then(|o| lists.get(o)).unwrap_or(&none)));
@@ -31,8 +33,8 @@ pub fn apply_params_permit_lowering(app: &mut App) {
 
 /// `params[:action]` → `action_name` and `params[:controller]` → `controller_path`: Rails' router puts the two among the
 /// params, and the emitted dispatch does not.
-fn name_the_routed_action(expr: &mut Expr) {
-    expr.node.for_each_child_mut(&mut name_the_routed_action);
+fn name_the_routed_action(expr: &mut Expr, overridden: bool) {
+    expr.node.for_each_child_mut(&mut |c| name_the_routed_action(c, overridden));
     let ExprNode::Send { recv: Some(r), method, args, block: None, .. } = &*expr.node else { return };
     let [key] = args.as_slice() else { return };
     if !matches!(method.as_str(), "[]" | "fetch" | "dig") || !(is_request_params(r) && is_request_part(r)) {
@@ -43,7 +45,11 @@ fn name_the_routed_action(expr: &mut Expr) {
         Some("controller") => "controller_path",
         _ => return,
     };
-    let mut read = send(expr.span, None, reader, vec![]);
+    let mut read = if overridden && reader == "action_name" {
+        Expr::new(expr.span, ExprNode::Ivar { name: Symbol::from(reader) })
+    } else {
+        send(expr.span, None, reader, vec![])
+    };
     read.ty = Some(Ty::Str);
     *expr = read;
 }

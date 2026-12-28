@@ -256,7 +256,7 @@ pub(super) fn project_with_plans(
                     project(default, plans, names, false);
                 }
             }
-            for (_, value) in &mut class.constants {
+            for (_, value) in class.constants_mut() {
                 project(value, plans, names, false);
             }
             for call in class.calls_mut() {

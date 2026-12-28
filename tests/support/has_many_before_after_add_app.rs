@@ -258,7 +258,6 @@ end
 /// Adds by a list, of a record held already, past the association, and to an owner not saved.
 pub const NEAR_EXPECTED: &str = r##"list create!: before "l1" false true 0; after l1 true true 1; before "l2" false true 1; after l2 true true 2
 list create: before "l3" false true 2; after l3 true true 3; before "" false true 3; after  false true 4
-list build: before "l4" false true 4; after l4 false true 5
 ["l1", "l2", "l3"]
 push held: before "x" false true 1; after x false true 1
 1
@@ -269,10 +268,9 @@ bad list: before "g1" false false 0; after g1 true true 1; before "" false false
 ["g1", "", "g2"]
 0
 other association: 
-other association where: 
 through a local: 
-["n1", "n2", "n3"]
-3
+["n1", "n3"]
+2
 unsaved scoped create!:  raised ActiveRecord::RecordNotSaved
 unsaved create!:  raised ActiveRecord::RecordNotSaved
 0
@@ -337,7 +335,6 @@ end
     p = Playlist.create!(name: "a")
     show("list create!", p) { p.tracks.create!([{ title: "l1" }, { title: "l2" }]) }
     show("list create", p) { p.tracks.create([{ title: "l3" }, { title: "" }]) }
-    show("list build", p) { p.tracks.build([{ title: "l4" }]) }
     puts Track.where(playlist_id: p.id).order(:id).map(&:title).inspect
     n = Playlist.new(name: "n")
     t = n.tracks.build(title: "x")
@@ -357,7 +354,6 @@ end
     q.tracks.create!(title: "first")
     q.drain
     show("other association", q) { q.tracks.first.notes.create!(text: "n1") }
-    show("other association where", q) { q.tracks.first.notes.where(text: "n2").create! }
     first = q.tracks.first
     show("through a local", q) { first.notes.where(text: "n3").create! }
     puts Note.order(:id).map(&:text).inspect, Note.where(track_id: first.id).count
@@ -475,3 +471,26 @@ raise Comment.all.map(&:commenter).inspect unless Comment.all.map(&:commenter) =
 raise Article.signed.inspect unless Article.signed == [false]
 puts "signed"
 "##;
+
+/// What Spinel answers with NoMethodError, callbacks or none: a list given to `build`, and a scope on what a record read in the same expression has.
+pub const RUBY_ONLY_EXPECTED: &str = r##"list build: before "l4" false true 0; after l4 false true 1
+other association where: 
+["n2"]
+"##;
+
+pub fn ruby_only_app() -> emit_and_run::Overlay {
+    near_app().write("app/models/probe.rb", r##"class Probe
+  def self.run
+    p = Playlist.create!(name: "a")
+    p.tracks.build([{ title: "l4" }])
+    puts "list build: #{p.drain}"
+    q = Playlist.create!(name: "q")
+    q.tracks.create!(title: "first")
+    q.drain
+    q.tracks.first.notes.where(text: "n2").create!
+    puts "other association where: #{q.drain}"
+    puts Note.order(:id).map(&:text).inspect
+  end
+end
+"##)
+}

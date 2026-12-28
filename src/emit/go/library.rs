@@ -300,7 +300,7 @@ pub fn emit_library_class_with_chains(
             "func (self *{name}) SchemaColumns() []string {{ return {name}_schema_columns() }}\n"
         ));
     }
-    for (constant, value) in &class.constants {
+    for (constant, value) in class.constants() {
         let path = [crate::ident::Symbol::from(class.name.0.as_str()), constant.clone()];
         if let Some((ident, go_ty)) = super::expr::class_constant(&path) {
             let value = super::expr::emit_expr(&EmitCtx::none(), value);

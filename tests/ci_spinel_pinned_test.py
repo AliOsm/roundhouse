@@ -156,8 +156,26 @@ class State(unittest.TestCase):
     def test_a_failure_with_no_run_before_it_names_the_run_that_saw_it(self):
         state = pinned.next_state(self.fresh(), self.ran((AASM, False)), B, PIN)
         text = pinned.report(state, "https://example.com/run", listed=lambda good, bad: self.fail("no range to list"))
-        self.assertIn(f"### First seen at `{B[:10]}`", text)
+        self.assertIn(f"### Failing at `{B[:10]}`, with no earlier run on record that passed", text)
         self.assertEqual(pinned.read_state("<!-- spinel-pinned: {not json -->"), self.fresh())
+
+    def test_a_failure_starts_after_the_last_run_that_passed_it_not_the_run_before(self):
+        key = f"toolchain:{AASM}"
+        # Newest first: its shard's limit stopped it, then it failed, and three runs back it passed.
+        earlier = [(C, self.ran((AASM, False, {"timed_out": True}))), (A, self.ran((AASM, False))), ("d" * 40, self.ran((AASM, True)))]
+        state = pinned.next_state(self.fresh(), self.ran((AASM, False)), B, PIN, before=C, earlier=earlier)
+        self.assertEqual(state["since"][key], {"good": "d" * 40, "bad": B, "line": ""})
+        # No run on record passed it: the range is not known, and the issue says so in place of naming one.
+        state = pinned.next_state(self.fresh(), self.ran((AASM, False)), B, PIN, before=C, earlier=earlier[:2])
+        self.assertEqual(state["since"][key]["good"], "")
+        report = pinned.report(state, "https://example.com/run", listed=lambda good, bad: self.fail("no range to list"))
+        self.assertIn(f"### Failing at `{B[:10]}`, with no earlier run on record that passed", report)
+        self.assertNotIn("### Since", report)
+        # A test the issue already holds keeps the range it has.
+        held = pinned.next_state(state, self.ran((AASM, False)), "e" * 40, PIN, earlier=[(B, self.ran((AASM, True)))])
+        self.assertEqual((held["since"][key]["good"], held["since"][key]["bad"]), ("", B))
+        # With no records of the runs before, the run before is the start, as it was.
+        self.assertEqual(pinned.next_state(self.fresh(), self.ran((AASM, False)), B, PIN, before=C)["since"][key]["good"], C)
 
     def test_a_test_that_passed_in_another_shard_passed(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -174,7 +192,7 @@ class State(unittest.TestCase):
 
 
 class Issue(unittest.TestCase):
-    def run_job(self, directory, records, issues=(), body="", **env):
+    def run_job(self, directory, records, issues=(), body="", earlier=((AASM, True), ("other", True)), **env):
         directory = Path(directory)
         work = directory / "work"
         if not work.exists():
@@ -186,7 +204,9 @@ class Issue(unittest.TestCase):
                 directory / "bin/gh",
                 f'#!/bin/sh\nif [ "$1 $2" = "issue list" ]; then cat "{directory}/issues"\n'
                 f'elif [ "$1 $2" = "issue view" ]; then cat "{directory}/body"\n'
-                f'elif [ "$1" = api ]; then case "$*" in *workflows/full-ci.yml*) echo "{A}" ;; */jobs*) echo "101 toolchain-0" ;;\n'
+                # The run before this one, and its records where a test asks for them.
+                f'elif [ "$1 $2" = "run download" ]; then while [ "$1" != --dir ]; do shift; done; mkdir -p "$2"; cp -R "{directory}/earlier/." "$2/"\n'
+                f'elif [ "$1" = api ]; then case "$*" in *workflows/full-ci.yml*) echo "7 {A}" ;; */jobs*) echo "101 toolchain-0" ;;\n'
                 f'  *spinel-revision*) echo "${{GH_BEFORE_PIN:-{PIN}}}" ;; *.status*) echo "${{GH_ORDER:-ahead}}" ;; *) cat "{directory}/merges" ;; esac\n'
                 f'else echo "$@" >> "{directory}/gh.log"; fi\n',
             )
@@ -198,6 +218,11 @@ class Issue(unittest.TestCase):
             subprocess.run(["rm", "-rf", str(timings)], check=True)
         if records is not None:
             shard(timings, "toolchain", 0, [(name, ok, {}) for name, ok in records])
+        if (directory / "earlier").exists():
+            subprocess.run(["rm", "-rf", str(directory / "earlier")], check=True)
+        (directory / "earlier").mkdir()
+        if earlier:
+            shard(directory / "earlier", "toolchain", 0, [(name, ok, {} if ok is not None else {"timed_out": True}) for name, ok in earlier])
         (directory / "issues").write_text("".join(f"{number}\n" for number in issues))
         (directory / "body").write_text(body)
         (directory / "gh.log").write_text("")
@@ -237,6 +262,16 @@ class Issue(unittest.TestCase):
             self.assertEqual([call.split()[:3] for call in calls], [["issue", "edit", "3200"], ["issue", "close", "3201"]])
             self.assertIn(f"### Since `{A[:10]}...{B[:10]}`", again)
             self.assertEqual(pinned.read_state(again)["head"], C)
+
+    def test_a_test_the_run_before_did_not_pass_is_not_given_that_run_as_its_start(self):
+        with tempfile.TemporaryDirectory() as directory:
+            # The run before stopped it at its shard's limit: that is no pass, and the merges since it are not where to look.
+            done, calls, report = self.run_job(directory, [(AASM, False), ("other", True)], earlier=((AASM, None), ("other", True)))
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertEqual([call.split()[:2] for call in calls], [["issue", "create"]])
+            self.assertIn(f"### Failing at `{B[:10]}`, with no earlier run on record that passed", report)
+            self.assertNotIn("### Since", report)
+            self.assertNotIn("merged pull requests", report)
 
     def test_a_run_of_an_older_commit_leaves_the_issue(self):
         with tempfile.TemporaryDirectory() as directory:

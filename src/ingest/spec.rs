@@ -1295,9 +1295,9 @@ fn merged_support_module(modules: &[LibraryClass], name: &ClassId) -> Option<Lib
             merged.methods.retain(|m| !(m.name == method.name && m.receiver == method.receiver));
             merged.methods.push(method.clone());
         }
-        for (constant, value) in &later.constants {
-            merged.constants.retain(|(c, _)| c != constant);
-            merged.constants.push((constant.clone(), value.clone()));
+        for (constant, value) in later.constants() {
+            merged.retain_constants(|(c, _)| c != constant);
+            merged.ran.push_constant(constant.clone(), value.clone());
         }
         merged.include_missing(later);
     }

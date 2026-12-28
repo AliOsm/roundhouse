@@ -105,20 +105,6 @@ fn make_private(added: &mut [MethodDef], private: &[Symbol]) {
     }
 }
 
-/// A bare read of one of the Concern's own constants, spelled from the top so it still names it in the includer.
-pub(super) fn qualify_constants(e: &mut Expr, module: &str, own: &[Symbol]) {
-    if let ExprNode::Const { path } = &mut *e.node
-        && path.len() == 1
-        && own.contains(&path[0])
-    {
-        let mut full: Vec<Symbol> = std::iter::once(Symbol::from("")).chain(module.split("::").map(Symbol::from)).collect();
-        full.push(path[0].clone());
-        *path = full;
-        return;
-    }
-    e.node.for_each_child_mut(&mut |c| qualify_constants(c, module, own));
-}
-
 /// `class_attribute :live` written in a library class's own body.
 fn expand_class_bodies(app: &mut App) {
     for lc in app.library_classes.iter_mut().filter(|lc| lc.origin.is_none() && !lc.is_module) {

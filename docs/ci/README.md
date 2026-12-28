@@ -285,8 +285,11 @@ fail (not the only one: each run also takes the packages and the runner
 image of its day), so the last job of Full validation (`spinel-pinned`,
 `scripts/ci-spinel-pinned.sh`) writes the issue "Spinel lanes fail on the
 pinned revision": each failing test, what the compiler said in the shard's
-log, the commit of the run before and of this one, and the pull requests
-merged between the two. It rewrites the one issue while anything fails,
+log, the commit of the last run that passed it and of this one, and the
+pull requests merged between the two. The last run that passed it is read
+from the records of the five runs before (not cancelled ones); a test none
+of them passed, because it failed or its shard's limit stopped it, is
+listed without a range. It rewrites the one issue while anything fails,
 keeps a test the limit stopped or whose shard left no record, and closes
 the issue when every test that ran passes. Where the pin moved inside a
 range the issue says so, since the change may then be Spinel's. A run

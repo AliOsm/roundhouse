@@ -258,6 +258,9 @@ pub struct App {
     /// The insertions it could not read, reported by analyze.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub gem_middleware_refusals: Vec<crate::diagnostic::Diagnostic>,
+    /// The classes ActionMailer's `register_interceptor` and `register_observer` name (`ingest::mail_hooks`).
+    #[serde(default, skip_serializing_if = "crate::ingest::mail_hooks::MailHooks::is_empty")]
+    pub mail_hooks: crate::ingest::mail_hooks::MailHooks,
     /// A def hoisted out of a concern's `included do` that a module the same block includes also defines.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub included_hoist_conflicts: Vec<crate::diagnostic::Diagnostic>,
@@ -937,6 +940,10 @@ pub struct App {
     /// every construction site including a dozen in tests.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub concern_spliced_actions: HashMap<ClassId, HashMap<Symbol, ClassId>>,
+    /// The class each name a controller builds from its path and action finds (`analyze::action_names`): the closed
+    /// lookup of a target with no `const_get` by name has to answer them, an inherited constant's included.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub named_constants: std::collections::BTreeMap<String, ClassId>,
     /// Templates no action, route or render reaches
     /// (`ingest::unreachable_views`): kept and emitted, but their errors
     /// are reported as warnings, since Rails never runs them.
@@ -1826,6 +1833,7 @@ impl App {
             shard_resolver_source: None,
             config_ru_url_map: None,
             gem_middleware_refusals: Vec::new(),
+            mail_hooks: Default::default(),
             included_hoist_conflicts: Vec::new(),
             superclass_refusals: Vec::new(),
             current_attribute_refusals: Vec::new(),
@@ -1929,6 +1937,7 @@ impl App {
             class_method_factory_fallbacks: Vec::new(),
             class_method_factory_aot_attrs: Vec::new(),
             concern_spliced_actions: HashMap::default(),
+            named_constants: Default::default(),
             unreachable_views: BTreeSet::new(),
             pagy: PagyConfig::default(),
             yield_specialized: Vec::new(),

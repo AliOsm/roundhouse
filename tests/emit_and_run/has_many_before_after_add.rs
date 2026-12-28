@@ -11,6 +11,13 @@ fn the_callbacks_run_around_each_add() {
 }
 
 #[test]
+fn a_list_and_a_scoped_add_are_as_rails() {
+    let run = has_many_before_after_add_app::ruby_only_app().run_ruby(has_many_before_after_add_app::SCRIPT);
+    run.assert_passes();
+    assert!(run.stdout.contains(has_many_before_after_add_app::RUBY_ONLY_EXPECTED), "{}", run.stdout);
+}
+
+#[test]
 fn a_controllers_add_runs_them_too() {
     for create in [
         "@comment = @article.comments.build(comment_params)\n    if @comment.save",

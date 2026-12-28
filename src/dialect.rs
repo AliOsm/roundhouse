@@ -1365,12 +1365,10 @@ pub struct LibraryClass {
     #[serde(default, skip_serializing_if = "Span::is_synthetic")]
     pub parent_span: Span,
     /// What this opening ran, in run order: see [`crate::class_body`].
-    /// Empty for a class with no source body of its own. A pass that
-    /// gives a class a constant or class variable written in source follows it with `class_body::record` or `record_at`.
-    /// It holds the class object's own `@x` and `@@x` writes itself
-    /// (`ran.variables()`): methods inherit, but an `@x` does not. It holds
-    /// the calls no other list takes too (`LibraryClass::calls`), and the
-    /// includes (`LibraryClass::includes`).
+    /// It holds the class's constants (`LibraryClass::constants`), the class
+    /// object's own `@x` and `@@x` writes (`ran.variables()`): methods
+    /// inherit, but an `@x` does not. It holds the calls no other list takes
+    /// too (`LibraryClass::calls`), and the includes (`LibraryClass::includes`).
     #[serde(default, skip_serializing_if = "crate::class_body::ClassBody::is_empty")]
     pub ran: crate::class_body::ClassBody,
     /// All instance + class methods in the class. `attr_reader` /
@@ -1405,13 +1403,6 @@ pub struct LibraryClass {
     /// instantiated it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<LibraryClassOrigin>,
-    /// Class-level constant definitions (`NAME = <expr>`), in source
-    /// order. Carried from a controller's / model's class body so refs
-    /// like `ApplicationController::TAG_FILTER_COOKIE` or
-    /// `Story::COMMENTABLE_DAYS` resolve. Emitted before the methods.
-    /// Most synthesized classes have none.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub constants: Vec<(Symbol, Expr)>,
     /// Class-body `if` / `unless` statements whose branches define
     /// methods. See [`ConditionalDefinitions`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1433,7 +1424,6 @@ impl LibraryClass {
             nullable_columns: Vec::new(),
             unopened_name_segments: Vec::new(),
             origin: None,
-            constants: Vec::new(),
             conditional_definitions: Vec::new(),
         }
     }
@@ -1474,6 +1464,74 @@ impl LibraryClass {
     /// `calls`, ahead of the call at `index` of [`LibraryClass::calls`].
     pub fn insert_calls(&mut self, index: usize, calls: impl IntoIterator<Item = Expr>) {
         self.ran.insert_calls(index, calls);
+    }
+
+    /// The class's constants, each a name and its value, in run order.
+    pub fn constants(&self) -> impl DoubleEndedIterator<Item = &(Symbol, Expr)> + Clone + '_ {
+        self.ran.constants()
+    }
+
+    /// The constants that are the class's own (`Outer::LIMIT`), without the top-level ones it only hosts.
+    pub fn own_constants(&self) -> impl DoubleEndedIterator<Item = &(Symbol, Expr)> + Clone + '_ {
+        self.ran.own_constants()
+    }
+
+    /// The top-level constants (`::LIMIT`) the class only hosts.
+    pub fn hosted_constants(&self) -> impl DoubleEndedIterator<Item = &(Symbol, Expr)> + Clone + '_ {
+        self.ran.hosted_constants()
+    }
+
+    /// Whether `constant`, one of [`LibraryClass::constants`], is a top-level one.
+    pub fn hosts(&self, constant: &(Symbol, Expr)) -> bool {
+        self.hosted_constants().any(|hosted| std::ptr::eq(hosted, constant))
+    }
+
+    /// Each constant's value by the full name Ruby gives it: `Outer::LIMIT` for the class's own, `LIMIT` for a
+    /// top-level one it hosts.
+    pub fn constants_by_full_name(&self) -> impl Iterator<Item = (String, &Expr)> + '_ {
+        self.constants().map(|constant| {
+            let (name, value) = constant;
+            let full = if self.hosts(constant) { name.as_str().to_string() } else { format!("{}::{name}", self.name.0) };
+            (full, value)
+        })
+    }
+
+    pub fn constants_mut(&mut self) -> impl DoubleEndedIterator<Item = &mut (Symbol, Expr)> + '_ {
+        self.ran.constants_mut()
+    }
+
+    pub fn constant_at(&self, index: usize) -> &(Symbol, Expr) {
+        self.constants().nth(index).expect("a constant at this index")
+    }
+
+    pub fn constant_count(&self) -> usize {
+        self.constants().count()
+    }
+
+    pub fn has_constants(&self) -> bool {
+        self.constants().next().is_some()
+    }
+
+    /// The same as a list of its own.
+    pub fn cloned_constants(&self) -> Vec<(Symbol, Expr)> {
+        self.constants().cloned().collect()
+    }
+
+    /// One more constant, placed by where it is written.
+    pub fn add_constant(&mut self, name: Symbol, value: Expr) {
+        self.ran.add_constant(name, value);
+    }
+
+    /// Drops the constants, and answers them.
+    pub fn take_constants(&mut self) -> Vec<(Symbol, Expr)> {
+        let constants = self.cloned_constants();
+        self.ran.retain_constants(|_| false);
+        constants
+    }
+
+    /// Keeps the constants `keep` answers for.
+    pub fn retain_constants(&mut self, keep: impl FnMut(&(Symbol, Expr)) -> bool) {
+        self.ran.retain_constants(keep);
     }
 
     /// The modules this opening includes.
@@ -1580,7 +1638,7 @@ impl LibraryClass {
     pub fn source_span(&self) -> Option<Span> {
         std::iter::once(self.parent_span)
             .chain(self.include_spans().copied())
-            .chain(self.constants.iter().map(|(_, v)| v.span))
+            .chain(self.constants().map(|(_, v)| v.span))
             .chain(self.methods.iter().map(|m| m.name_span))
             .chain(self.methods.iter().map(|m| m.body.span))
             .chain(self.ran.variables().map(|e| e.span))
@@ -1611,10 +1669,6 @@ impl LibraryClass {
             Some(LibraryClassOrigin::DataDefine { superclass_of, .. }) => superclass_of.as_ref(),
             _ => None,
         }
-    }
-
-    pub(crate) fn data_class_constant(&self, index: usize) -> bool {
-        matches!(&self.origin, Some(LibraryClassOrigin::DataDefine { class_constant_start: Some(start), .. }) if index >= *start)
     }
 
     pub(crate) fn data_constructor_visibility(&self) -> Option<Span> {
@@ -1762,8 +1816,6 @@ pub enum LibraryClassOrigin {
     DataDefine {
         members: Vec<Symbol>,
         span: Span,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        class_constant_start: Option<usize>,
         /// The full path of `X` when this is the generated base of a
         /// `class X < Data.define(:a, :b)`, as `StructSuperclass`'s `owner`.
         #[serde(default, skip_serializing_if = "Option::is_none")]

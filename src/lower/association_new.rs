@@ -177,7 +177,7 @@ pub fn apply_association_new_lowering(app: &mut App) {
                 }
             }
         }
-        for (_, value) in &mut lc.constants {
+        for (_, value) in lc.constants_mut() {
             rewrite(value, &assocs, None);
         }
         for call in lc.calls_mut() {

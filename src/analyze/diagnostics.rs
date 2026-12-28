@@ -1811,7 +1811,7 @@ fn diagnose_head(app: &App) -> Vec<Diagnostic> {
                 if let Some(default) = &param.default { collect_constants(default, &mut out); }
             }
         }
-        for (_, value) in &class.constants { collect_constants(value, &mut out); }
+        for (_, value) in class.constants() { collect_constants(value, &mut out); }
         for call in class.calls() { collect_constants(call, &mut out); }
     }
     // The analyzer resolves model include identities against the registry.
@@ -1931,8 +1931,10 @@ fn diagnose_head(app: &App) -> Vec<Diagnostic> {
     out.extend(crate::ingest::delayed_job::refusals(app));
     out.extend(crate::ingest::audited::refusals(app));
     out.extend(app.gem_middleware_refusals.iter().cloned());
+    out.extend(app.mail_hooks.refusals.iter().cloned());
     out.extend(app.included_hoist_conflicts.iter().cloned());
     out.extend(app.superclass_refusals.iter().cloned());
+    cache_store_uses(app, &mut out);
     out.extend(app.current_attribute_refusals.iter().cloned());
     out.extend(app.gem_route_gaps.iter().cloned());
     out.extend(app.sitemap_gaps.iter().cloned());
@@ -1965,6 +1967,29 @@ fn diagnose_head(app: &App) -> Vec<Diagnostic> {
     }
     unresolved_test_constants(app, &mut out);
     out
+}
+
+/// `ActiveSupport::Cache::Store` is a name to ask for (`is_a?`, `when`, a declared type): the runtime has none of what a
+/// store inherits from Rails' (`read_entry` behind `fetch`), so inheriting it or building one is an error.
+fn cache_store_uses(app: &App, out: &mut Vec<Diagnostic>) {
+    const NAME: &str = "ActiveSupport::Cache::Store";
+    for class in &app.library_classes {
+        if class.parent.as_ref().is_some_and(|p| p.0.as_str().trim_start_matches("::") == NAME) {
+            let detail = format!("`{}` inherits {NAME}, whose own methods the runtime does not have", class.name.0.as_str());
+            out.push(Diagnostic::unsupported(class.parent_span, None, "superclass", detail));
+        }
+    }
+    fn walk(e: &Expr, out: &mut Vec<Diagnostic>) {
+        if let ExprNode::Send { recv: Some(recv), method, .. } = &*e.node
+            && !matches!(method.as_str(), "===" | "==" | "name" | "to_s")
+            && matches!(&*recv.node, ExprNode::Const { path }
+                if path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).eq(["ActiveSupport", "Cache", "Store"]))
+        {
+            out.push(Diagnostic::unsupported(e.span, None, format!("{NAME}.{method}"), "the runtime has the class's name to ask for, not its own methods"));
+        }
+        e.node.for_each_child(&mut |c| walk(c, out));
+    }
+    crate::lower::for_each_emit_body_ref(app, &mut |body| walk(body, out));
 }
 
 /// A test that names a member of a Ruby core or standard-library

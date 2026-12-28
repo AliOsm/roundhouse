@@ -1656,9 +1656,9 @@ fn file_level_constants_hoist_onto_a_class_new_only_file() {
         .find(|class| class.name.0.as_str() == "BaseError")
         .expect("BaseError");
     assert!(
-        base.constants.iter().any(|(name, _)| name.as_str() == "TIMEOUT"),
+        base.constants().any(|(name, _)| name.as_str() == "TIMEOUT"),
         "TIMEOUT missing on BaseError: {:?}",
-        base.constants.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>()
+        base.constants().map(|(n, _)| n.as_str()).collect::<Vec<_>>()
     );
     assert_eq!(class_method_return(&analyzer, "LimitError", "code"), Ty::Int);
 }

@@ -40,8 +40,14 @@ pub fn apply_create_block_inline(app: &mut App) -> Vec<Diagnostic> {
         .flat_map(|m| m.methods().filter_map(|d| Some((m.name.clone(), d.name.as_str().strip_prefix(ADDS)?.to_string()))))
         .collect();
     let models: crate::det::HashSet<crate::ident::ClassId> = app.models.iter().map(|m| m.name.clone()).collect();
+    let non_model_classes: crate::det::HashSet<crate::ident::ClassId> = app
+        .library_classes
+        .iter()
+        .filter(|lc| !models.contains(&lc.name))
+        .map(|lc| lc.name.clone())
+        .collect();
     if called_back.is_empty() {
-        super::for_each_hook_body(app, &mut |body| rewrite_create_block(body, &models, &|_| None, &|_| false, &mut diags));
+        super::for_each_hook_body(app, &mut |body| rewrite_create_block(body, &models, &non_model_classes, &|_| None, &|_| false, &mut diags));
         return diags;
     }
     let scopes: crate::det::HashSet<Symbol> = app.models.iter().flat_map(|m| m.scopes().map(|s| s.name.clone())).collect();
@@ -54,7 +60,7 @@ pub fn apply_create_block_inline(app: &mut App) -> Vec<Diagnostic> {
                     && !matches!(owner.ty.as_ref().map(Ty::peel_nilable), Some(Ty::Class { id, .. }) if models.contains(id))
                     && called_back.iter().any(|(_, name)| name == method.as_str()))
         };
-        rewrite_create_block(body, &models, &adder, &unknown, &mut diags)
+        rewrite_create_block(body, &models, &non_model_classes, &adder, &unknown, &mut diags)
     });
     diags
 }
@@ -89,6 +95,28 @@ fn association_owner(
     }
 }
 
+fn is_core_or_stdlib_const(name: &str) -> bool {
+    crate::ruby_core::CORE_CONSTANTS.binary_search(&name).is_ok()
+}
+
+fn is_non_model_const(
+    path: &[Symbol],
+    models: &crate::det::HashSet<crate::ident::ClassId>,
+    non_model_classes: &crate::det::HashSet<crate::ident::ClassId>,
+) -> bool {
+    let joined = path.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("::");
+    if is_core_or_stdlib_const(&joined) {
+        return true;
+    }
+    if !models.is_empty() {
+        let cid = crate::ident::ClassId(Symbol::from(joined.as_str()));
+        if !models.contains(&cid) && non_model_classes.contains(&cid) {
+            return true;
+        }
+    }
+    false
+}
+
 fn residue(expr: &Expr, reason: &str) -> Diagnostic {
     crate::lower::residue_diagnostic(
         "create_block_inline",
@@ -105,12 +133,13 @@ fn residue(expr: &Expr, reason: &str) -> Diagnostic {
 fn rewrite_create_block(
     expr: &mut Expr,
     models: &crate::det::HashSet<crate::ident::ClassId>,
+    non_model_classes: &crate::det::HashSet<crate::ident::ClassId>,
     adder: &dyn Fn(&Expr) -> Option<(Expr, String)>,
     unknown: &dyn Fn(&Expr) -> bool,
     diags: &mut Vec<Diagnostic>,
 ) {
     expr.node
-        .for_each_child_mut(&mut |c| rewrite_create_block(c, models, adder, unknown, diags));
+        .for_each_child_mut(&mut |c| rewrite_create_block(c, models, non_model_classes, adder, unknown, diags));
     let recognized = matches!(
         &*expr.node,
         ExprNode::Send { method, block: Some(_), .. }
@@ -119,10 +148,45 @@ fn rewrite_create_block(
     if !recognized {
         return;
     }
+    // Never inline Ruby core/stdlib classes (e.g. `Tempfile.create { |f| ... }`)
+    // or non-model library classes: their `.create` is not an ActiveRecord
+    // record factory, and rewriting it to `.new` + `.save` breaks runtime calls
+    // even when analysis leaves the expression type open or as the block value.
+    if let ExprNode::Send { recv: Some(r), .. } = &*expr.node {
+        if let ExprNode::Const { path } = &*r.node {
+            if is_non_model_const(path, models, non_model_classes) {
+                return;
+            }
+        }
+        if let Some(Ty::Class { id, args }) = &r.ty {
+            let id = match (id.0.as_str(), args.as_slice()) {
+                ("Class", [Ty::Class { id: inner, .. }]) => inner,
+                _ => id,
+            };
+            if is_core_or_stdlib_const(id.0.as_str())
+                || (!models.is_empty() && non_model_classes.contains(id))
+            {
+                return;
+            }
+        }
+    }
     // Not a `create` analysis typed as another class than a model's (sitemap_generator's LinkSet#create, which
     // yields itself): it is no record factory, and its own block runs where it is.
     if matches!(&expr.ty, Some(Ty::Class { id, .. }) if !models.contains(id)) {
         return;
+    }
+    if let ExprNode::Send { block: Some(b), .. } = &*expr.node {
+        if let ExprNode::Lambda { params, extra_params, body, .. } = &*b.node {
+            if params.len() == 1 && extra_params.is_empty() {
+                if let Some(Ty::Class { id, .. }) = find_var_ty(body, &params[0]) {
+                    if is_core_or_stdlib_const(id.0.as_str())
+                        || (!models.is_empty() && !models.contains(&id))
+                    {
+                        return;
+                    }
+                }
+            }
+        }
     }
     let matches = matches!(
         &*expr.node,
@@ -267,12 +331,41 @@ fn rewrite_create_block(
     expr.ty = record_ty;
 }
 
-/// The type analysis gave a read of the local `name` in `e`.
+/// The type analysis gave a read of the local `name` in `e`,
+/// ignoring nested scopes that shadow `name`.
 fn find_var_ty(e: &Expr, name: &Symbol) -> Option<Ty> {
-    if let ExprNode::Var { name: n, .. } = &*e.node {
-        if n == name && e.ty.is_some() {
-            return e.ty.clone();
+    match &*e.node {
+        ExprNode::Var { name: n, .. } if n == name && e.ty.is_some() => return e.ty.clone(),
+        ExprNode::Let { name: bound, value, body, .. } => {
+            if let Some(ty) = find_var_ty(value, name) {
+                return Some(ty);
+            }
+            return if bound == name { None } else { find_var_ty(body, name) };
         }
+        ExprNode::Lambda {
+            params,
+            rest_param,
+            extra_params,
+            block_param,
+            block_locals,
+            body,
+            ..
+        } => {
+            for p in extra_params {
+                if let Some(default) = &p.default {
+                    if let Some(ty) = find_var_ty(default, name) {
+                        return Some(ty);
+                    }
+                }
+            }
+            let shadows = params.iter().any(|p| p == name)
+                || rest_param.as_ref() == Some(name)
+                || extra_params.iter().any(|p| &p.name == name)
+                || block_param.as_ref() == Some(name)
+                || block_locals.iter().any(|p| p == name);
+            return if shadows { None } else { find_var_ty(body, name) };
+        }
+        _ => {}
     }
     let mut found = None;
     e.node.for_each_child(&mut |c| {

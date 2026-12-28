@@ -160,7 +160,7 @@ fn held<'a>(app: &'a App, scope: Scope<'a>, path: &[Symbol]) -> Option<(String, 
     };
     let of_class = |class: &str| {
         let lc = app.library_classes.iter().find(|lc| lc.name.0.as_str() == class)?;
-        lc.constants.iter().find(|(n, _)| n == name).map(|(_, value)| (class.to_string(), value))
+        lc.own_constants().chain(lc.hosted_constants()).find(|(n, _)| n == name).map(|(_, value)| (class.to_string(), value))
     };
     if !owner.is_empty() {
         let owner = owner.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("::");

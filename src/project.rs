@@ -2039,7 +2039,7 @@ fn app_uses_date(app: &App) -> bool {
     }
     fn class_has_date(lc: &crate::dialect::LibraryClass) -> bool {
         lc.methods.iter().any(method_has_date)
-            || lc.constants.iter().any(|(_, e)| expr_has_date(e))
+            || lc.constants().any(|(_, e)| expr_has_date(e))
             || lc.calls().any(expr_has_date)
     }
     let mut has_date = app.schema.tables.values().any(|table|
@@ -2353,7 +2353,7 @@ fn app_uses_active_record_encryption(app: &App) -> bool {
     }
     fn class_mentions(lc: &crate::dialect::LibraryClass) -> bool {
         lc.methods.iter().any(method_mentions)
-            || lc.constants.iter().any(|(_, e)| mentions_ar_encryption(e))
+            || lc.constants().any(|(_, e)| mentions_ar_encryption(e))
             || lc.calls().any(mentions_ar_encryption)
     }
     if app.boot_program.iter().any(mentions_ar_encryption) {
@@ -2538,7 +2538,7 @@ fn refuse_file_constants(app: &App, target: BuildTarget) -> Result<(), String> {
     let Some(holder) = app.library_classes.iter().find(|lc| lc.is_file_constants()) else {
         return Ok(());
     };
-    let span = holder.constants.first().map(|(_, value)| value.span).unwrap_or_default();
+    let span = holder.constants().next().map(|(_, value)| value.span).unwrap_or_default();
     let message = format!(
         "{} is a file of top-level constants with no class or module, which this target has no representation for; use Ruby, JRuby or Spinel",
         holder.name.0.as_str()
@@ -2573,7 +2573,7 @@ fn report_spinel_file_constant_uses(app: &App) {
         .library_classes
         .iter()
         .filter(|lc| lc.is_file_constants())
-        .flat_map(|lc| lc.constants.iter().map(|(name, value)| (name.as_str(), value)))
+        .flat_map(|lc| lc.constants().map(|(name, value)| (name.as_str(), value)))
         .collect();
     if constants.is_empty() {
         return;
@@ -2681,7 +2681,7 @@ fn report_spinel_file_constant_uses(app: &App) {
             let mut spans = vec![lc.parent_span];
             spans.extend(lc.include_spans().copied());
             spans.extend(lc.methods.iter().map(|m| m.name_span));
-            spans.extend(lc.constants.iter().map(|(_, value)| value.span));
+            spans.extend(lc.constants().map(|(_, value)| value.span));
             (lc.name.0.as_str(), lc.parent.as_ref(), lc.parent_span, spans)
         })
         .chain(app.models.iter().map(|m| (m.name.0.as_str(), m.parent.as_ref(), m.parent_span, vec![m.parent_span, m.span])))
@@ -2718,7 +2718,7 @@ fn report_spinel_file_constant_uses(app: &App) {
         }
         mixins(owner, &lc.calls().collect::<Vec<_>>());
         // A class-body call the tree replays (`register Object::Legacy`) runs as the class loads too.
-        for expr in lc.constants.iter().map(|(_, value)| value).chain(lc.calls()) {
+        for expr in lc.constants().map(|(_, value)| value).chain(lc.calls()) {
             object_reads(expr, owner);
         }
     }
@@ -3462,7 +3462,7 @@ fn report_dry_struct_stdlib(app: &App, target: BuildTarget) {
                 visit(&method.body, target);
             }
             // Shared defaults are class constants, evaluated at load.
-            for (_, value) in &lc.constants {
+            for (_, value) in lc.constants() {
                 visit(value, target);
             }
         }
@@ -4081,8 +4081,7 @@ fn report_test_unknown_constants(app: &App, target: BuildTarget) {
             let full = c.name.0.as_str().to_string();
             let last = full.rsplit("::").next().unwrap_or_default().to_string();
             let constants: Vec<String> = c
-                .constants
-                .iter()
+                .constants()
                 .flat_map(|(name, _)| [format!("{full}::{}", name.as_str()), format!("{last}::{}", name.as_str())])
                 .collect();
             [full, last].into_iter().chain(constants)
@@ -7419,6 +7418,7 @@ fn ruby_family_runtime_files(
     // the ruby family is the one that can run the lines.
     apply_module_mixins(&mut files, app, MixinForm::ExplicitReceiver);
     apply_boot_program(&mut files, app, RequireTarget::RubyFamily);
+    apply_cache_store_name(&mut files, true)?;
     // Overlay boot replaced the spinel boot, so the flags written into
     // that file in `spinel_files` are gone. Write them again here.
     apply_environment_flags(&mut files, app);
@@ -8108,7 +8108,7 @@ fn apply_file_programs(files: &mut Vec<(String, String)>, app: &App) {
     };
     let gem_alone = |lc: &crate::dialect::LibraryClass| {
         lc.methods.iter().all(|m| in_program(m.body.span))
-            && lc.constants.iter().all(|(_, value)| in_program(value.span))
+            && lc.constants().all(|(_, value)| in_program(value.span))
             && lc.include_spans().all(|span| in_program(*span))
     };
     for lc in &app.library_classes {
@@ -12104,6 +12104,7 @@ fn report_keyword_params(app: &App, target: &str) {
 pub const RUBY_FAMILY_RUNTIME_CONSTANTS: &[&str] = &[
     "ActionController::ParameterMissing",
     "ActionController::UnpermittedParameters",
+    "ActionController::UnfilteredParameters",
     "ActionController::UnknownFormat",
     "ActionController::BadRequest",
     "ActionController::Redirecting::UnsafeRedirectError",
@@ -12359,7 +12360,7 @@ fn unavailable_class_module_construct(name: &str, target: &str) -> Option<&'stat
         | "FileUtils" | "ActiveRecord::ConnectionAdapters::SQLite3Adapter"
         // runtime/spinel/active_support_cache.rb.
         | "ActiveSupport::Cache" | "ActiveSupport::Cache::MemoryStore"
-        | "ActiveSupport::Cache::NullStore"
+        | "ActiveSupport::Cache::NullStore" | "ActiveSupport::Cache::Store"
         // rqrcode_core's / spinel-rqrcode's.
         | "RQRCodeCore::QRCodeRunTimeError" | "RQRCodeCore::QRCodeArgumentError"
         | "GC" | "OpenSSL::HMAC" | "CSV::MalformedCSVError"
@@ -13083,7 +13084,7 @@ fn report_unsupported_bundled_constants(app: &App, target: BuildTarget) {
                 let matches_owner = |cls: &str| cls == owner || (!rooted && cls.ends_with(&suffix));
                 app.library_classes
                     .iter()
-                    .any(|c| matches_owner(c.name.0.as_str()) && c.constants.iter().any(|(k, _)| k.as_str() == name))
+                    .any(|c| matches_owner(c.name.0.as_str()) && c.own_constants().any(|(k, _)| k.as_str() == name))
             };
             let segs: Vec<&str> = path.iter().map(|s| s.as_str()).skip_while(|s| matches!(*s, "" | "Object")).collect();
             match segs.as_slice() {
@@ -13607,7 +13608,7 @@ fn report_unsupported_bundled_constants(app: &App, target: BuildTarget) {
                     }
                 }
             }
-            for (_, value) in &class.constants {
+            for (_, value) in class.constants() {
                 visit(value);
             }
             for call in class.calls() {
@@ -15149,6 +15150,10 @@ fn spinel_files(app: &App, fixture: &Path, param_binds: bool, cruby: bool) -> Re
     drop_solid_queue_standin(app, &mut files);
     apply_job_instances(app, &mut files);
     apply_app_initializers(&mut files, app, RequireTarget::Spinel)?;
+    apply_mail_hooks(&mut files, app)?;
+    if !cruby {
+        apply_cache_store_name(&mut files, false)?;
+    }
     // Not the sending deliveries for an app with no mailer of its own: it sends nothing, and net/smtp and openssl
     // would cost its build about 44% more analysis (real-blog).
     if !cruby {
@@ -15162,6 +15167,65 @@ fn spinel_files(app: &App, fixture: &Path, param_binds: bool, cruby: bool) -> Re
         }
     }
     Ok((files, test_stems))
+}
+
+/// `ActiveSupport::Cache::Store`, the parent Rails' stores share, for an app that names it. Every store of the Spinel
+/// tree is a `Rails::Cache`, so there it is that class by another name. The Ruby family's `Rails.cache` is a class of its
+/// own (`runtime/rails_cache.rb`), so there it is a module both include.
+fn apply_cache_store_name(files: &mut Vec<(String, String)>, cruby: bool) -> Result<(), String> {
+    const NAME: &str = "ActiveSupport::Cache::Store";
+    if !files.iter().any(|(p, c)| p.ends_with(".rb") && !p.starts_with("runtime/") && c.contains(NAME)) {
+        return Ok(());
+    }
+    let (path, text) = if cruby {
+        ("runtime/rails_cache.rb", "\nmodule ActiveSupport\n  module Cache\n    module Store\n    end\n  end\nend\nRails::Cache.include(ActiveSupport::Cache::Store)\nRails::MemoryStore.include(ActiveSupport::Cache::Store)\n")
+    } else {
+        ("runtime/active_support_cache.rb", "\nmodule ActiveSupport\n  module Cache\n    Store = Rails::Cache\n  end\nend\n")
+    };
+    let file = files.iter_mut().find(|(p, _)| p == path).ok_or_else(|| format!("the tree has no {path}"))?;
+    file.1.push_str(text);
+    if !cruby {
+        // Not the alias: Spinel reads a signature's type by the class's own name.
+        for (_, sig) in files.iter_mut().filter(|(p, _)| p.ends_with(".rbs") && !p.starts_with("sig/runtime/")) {
+            *sig = sig.replace(NAME, "Rails::Cache");
+        }
+    }
+    Ok(())
+}
+
+/// `runtime/ruby/action_mailer_hooks.rb` rides the tree only for an app that registers a mail interceptor or observer
+/// (`ingest::mail_hooks`): it redefines how `ActionMailer::Message` delivers, and any other app keeps the plain one.
+fn apply_mail_hooks(files: &mut Vec<(String, String)>, app: &App) -> Result<(), String> {
+    if !app.mail_hooks.wanted() {
+        return Ok(());
+    }
+    // Not redefinitions of the whole methods: the one line the reopened class changes in each.
+    const DELIVERS: &str = "ActionMailer::Base.__deliver_message(self) if @perform_deliveries\n";
+    const ANCHOR: &str = "      unless @attachments.empty?\n        out = out + \"Content-Type: multipart/mixed;";
+    let mailer = files
+        .iter_mut()
+        .find(|(p, _)| p == "runtime/action_mailer.rb")
+        .ok_or("the tree has no runtime/action_mailer.rb")?;
+    if mailer.1.matches(ANCHOR).count() != 1 || mailer.1.matches(DELIVERS).count() != 1 {
+        return Err("runtime/action_mailer.rb: `__push` or `encoded` no longer has the line a mail's hooks take the place of".into());
+    }
+    mailer.1 = mailer.1.replacen(DELIVERS, "__deliver_hooked\n", 1);
+    mailer.1 = mailer.1.replacen(ANCHOR, &format!("      __set_headers.each {{ |header| added = added + header.__line }}\n{ANCHOR}"), 1);
+    mailer.1.push_str("\nrequire_relative \"action_mailer_hooks\"\n");
+    // Not left beside the reopened class's wider signatures: Spinel takes one declaration per method.
+    if let Some((_, sig)) = files.iter_mut().find(|(p, _)| p == "sig/runtime/action_mailer.rbs") {
+        for narrow in ["    def headers: () -> Hash[String, String]\n", "    def []: (String name) -> Header?\n"] {
+            if sig.matches(narrow).count() != 1 {
+                return Err(format!("runtime/action_mailer.rbs no longer declares {:?} once", narrow.trim()));
+            }
+            *sig = sig.replacen(narrow, "", 1);
+        }
+    }
+    for (extension, folder) in [("rb", "runtime"), ("rbs", "sig/runtime")] {
+        let content = crate::runtime_files::read_to_string(&format!("runtime/ruby/action_mailer_hooks.{extension}"))?;
+        files.push((format!("{folder}/action_mailer_hooks.{extension}"), content));
+    }
+    Ok(())
 }
 
 /// geared_pagination's `set_page_and_extract_portion_from` sets `@page` on
@@ -19988,7 +20052,7 @@ fn carry_source_file_path_targets(
     let mut needed = BTreeSet::new();
     crate::lower::for_each_emit_body_ref(app, &mut |e| collect(e, &mut needed));
     for lc in &app.library_classes {
-        for (_, val) in &lc.constants {
+        for (_, val) in lc.constants() {
             collect(val, &mut needed);
         }
         for init in lc.ran.variables() {
@@ -20167,7 +20231,7 @@ fn carry_rails_root_joined_files(
         collect(&view.body, &mut candidates);
     }
     for lc in &app.library_classes {
-        for (_, val) in &lc.constants {
+        for (_, val) in lc.constants() {
             collect(val, &mut candidates);
         }
     }
@@ -20188,7 +20252,7 @@ fn carry_rails_root_joined_files(
             collect(&helper.body, &mut candidates);
         }
         for inner in &tm.inner_classes {
-            for (_, val) in &inner.constants {
+            for (_, val) in inner.constants() {
                 collect(val, &mut candidates);
             }
             for method in &inner.methods {
