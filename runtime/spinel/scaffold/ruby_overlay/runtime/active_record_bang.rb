@@ -3833,6 +3833,11 @@ module ActiveRecord
                   Db.exec("COMMIT")
                 end
               rescue StandardError
+                # A COMMIT that fails (a deferred foreign key) leaves the transaction, and the writers' queue, held.
+                begin
+                  Db.exec("ROLLBACK")
+                rescue StandardError
+                end
               end
             end
           end

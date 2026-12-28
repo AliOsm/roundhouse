@@ -207,6 +207,16 @@ rescue ArgumentError => e
   raise "still held" if Db.permit_owned? || e.message != "stop"
 end
 raw.transaction(:deferred) { raise "a read needs no queue" if Db.permit_owned? }
+
+# Left early, with a COMMIT that a deferred foreign key refuses.
+1.times do
+  raw.transaction(:immediate) do
+    connection.execute("PRAGMA defer_foreign_keys = ON")
+    connection.execute("INSERT INTO comments (article_id, commenter, body, created_at, updated_at) VALUES (999, 'a', 'b', '2026-01-01', '2026-01-01')")
+    break
+  end
+end
+raise "still held after a refused COMMIT" if Db.permit_owned? || raw.transaction_active?
 "##,
         )
         .assert_passes();
