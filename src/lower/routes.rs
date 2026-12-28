@@ -1153,14 +1153,20 @@ fn collect_flat_routes(spec: &RouteSpec, out: &mut Vec<FlatRoute>, ctx: &Ctx) {
                 ctx.module_prefix,
                 naming::camelize_path(&controller_name)
             );
-            let path = normalized_path(&ctx.ns_path);
+            // In a resource's block a root is the collection's own (`/products`, `products_root`).
+            let (nested, nested_params) = nest_path("", &ctx.parents, ResourceScope::Collection);
+            let path = normalized_path(&prefix_path(&ctx.ns_path, &nested));
+            let prefix = match ctx.parents.split_last() {
+                Some((own, outer)) => format!("{}{}{}_", ctx.name_prefix, outer.iter().map(|p| format!("{}_", p.singular)).collect::<String>(), own.plural),
+                None => ctx.name_prefix.clone(),
+            };
             // Rails applies the scope `as` prefix to an explicit root
             // `as:` (`namespace :admin do root … as: :home end` →
             // `admin_home`), matching Explicit's name_prefix handling.
             let helper = as_name
                 .as_ref()
-                .map(|s| format!("{}{}", ctx.name_prefix, s.as_str()))
-                .unwrap_or_else(|| format!("{}root", ctx.name_prefix));
+                .map(|s| format!("{prefix}{}", s.as_str()))
+                .unwrap_or_else(|| format!("{prefix}root"));
             // A root inside `scope "admin/api/:version_handle"` still
             // carries the scope's dynamic segments, and one inside
             // `scope "(/locale/:locale)"` answers each of its expansions,
@@ -1172,11 +1178,11 @@ fn collect_flat_routes(spec: &RouteSpec, out: &mut Vec<FlatRoute>, ctx: &Ctx) {
             let shortest = variants.last().cloned().unwrap_or_else(|| path.clone());
             let optional = variants.len() > 1;
             for (i, vpath) in variants.into_iter().enumerate() {
-                let mut path_params = path_ordered_params(&vpath, &[]);
+                let mut path_params = path_ordered_params(&vpath, &nested_params);
                 if i == 0 && optional {
-                    path_params = required_first(path_params, &shortest, &[]);
+                    path_params = required_first(path_params, &shortest, &nested_params);
                 }
-                let required_params = if i == 0 && optional { path_ordered_params(&shortest, &[]).len() } else { path_params.len() };
+                let required_params = if i == 0 && optional { path_ordered_params(&shortest, &nested_params).len() } else { path_params.len() };
                 let named = ctx.helpers_enabled && i == 0;
                 out.push(FlatRoute {
                     method: HttpMethod::Get,
@@ -1327,8 +1333,16 @@ fn collect_flat_routes(spec: &RouteSpec, out: &mut Vec<FlatRoute>, ctx: &Ctx) {
             // already took is left unnamed, as Rails leaves it: the
             // block's `collection { get :index }` keeps `widgets_path`.
             let earlier = out.len();
+            // Rails draws `edit` ahead of `show`, which only an id that may hold a slash can tell.
+            let spans = resource_constraints
+                .get(&Symbol::from(id_param))
+                .is_some_and(|rx| crate::lower::segment_pattern::dot_span(rx).is_some());
+            let mut actions = actions.to_vec();
+            if spans {
+                actions.sort_by_key(|(action, ..)| *action == "show");
+            }
 
-            for (action, method, suffix) in actions {
+            for (action, method, suffix) in &actions {
                 let action_name: &str = action;
                 let suffix: &str = suffix;
                 if !only.is_empty()

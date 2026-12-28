@@ -2322,11 +2322,14 @@ fn merge_outer_constraints(entries: &mut [RouteSpec], outer: &IndexMap<Symbol, S
                     constraints.entry(k.clone()).or_insert_with(|| v.clone());
                 }
             }
-            RouteSpec::Resources { constraints, nested, .. } => {
+            RouteSpec::Resources { name, as_name, param, singular, constraints, nested, .. } => {
                 for (k, v) in outer {
                     constraints.entry(k.clone()).or_insert_with(|| v.clone());
                 }
                 merge_outer_constraints(nested, outer);
+                if !*singular {
+                    constrain_nested_param(as_name.as_ref().unwrap_or(name), param.as_ref(), constraints, nested);
+                }
             }
             RouteSpec::Scope { entries, .. } | RouteSpec::Exclusive { entries } | RouteSpec::Shallow { entries, .. } | RouteSpec::Guarded { entries, .. } => {
                 merge_outer_constraints(entries, outer);
@@ -2342,6 +2345,55 @@ fn merge_outer_constraints(entries: &mut [RouteSpec], outer: &IndexMap<Symbol, S
                     constraints.entry(k.clone()).or_insert_with(|| v.clone());
                 }
             }
+        }
+    }
+}
+
+/// What a resource asks of its own `:id` it asks of the `:<name>_id` its nested routes carry too (Rails' `nested_options`).
+fn constrain_nested_param(name: &Symbol, param: Option<&Symbol>, constraints: &IndexMap<Symbol, String>, nested: &mut [RouteSpec]) {
+    let param = param.map_or("id", |p| p.as_str());
+    let Some(rx) = constraints.get(&Symbol::from(param)) else { return };
+    let nested_param = Symbol::from(format!("{}_{param}", crate::naming::singularize(name.as_str())));
+    merge_outer_constraints(nested, &IndexMap::from([(nested_param, rx.clone())]));
+}
+
+/// A `scope`'s `only:` and `except:`, for each resource in it that writes neither.
+fn scope_actions(call: &ruby_prism::CallNode<'_>, file: &str) -> IngestResult<(Vec<Symbol>, Vec<Symbol>)> {
+    let (mut only, mut except) = (Vec::new(), Vec::new());
+    let options = call.arguments().and_then(|args| args.arguments().iter().find_map(|arg| arg.as_keyword_hash_node()));
+    for el in options.iter().flat_map(|o| o.elements().iter().collect::<Vec<_>>()) {
+        let Some(pair) = el.as_assoc_node() else { continue };
+        let Some(key) = symbol_value(&pair.key()).filter(|k| k == "only" || k == "except") else { continue };
+        let list = symbol_list_value(&pair.value());
+        let none = pair.value().as_array_node().is_some_and(|a| a.elements().iter().next().is_none());
+        if list.is_empty() && !none {
+            return Err(IngestError::Unsupported { file: file.into(), message: format!("scope `{key}:` is not a literal list of actions") });
+        }
+        match (key.as_str(), none) {
+            ("only", false) => only = list,
+            ("only", true) => except = ALL_RESOURCE_ACTIONS.iter().copied().map(Symbol::from).collect(),
+            _ => except = list,
+        }
+    }
+    Ok((only, except))
+}
+
+fn merge_scope_actions(entries: &mut [RouteSpec], actions: &(Vec<Symbol>, Vec<Symbol>)) {
+    if actions.0.is_empty() && actions.1.is_empty() {
+        return;
+    }
+    for entry in entries {
+        match entry {
+            RouteSpec::Resources { only, except, nested, .. } => {
+                if only.is_empty() && except.is_empty() {
+                    (*only, *except) = actions.clone();
+                }
+                merge_scope_actions(nested, actions);
+            }
+            RouteSpec::Scope { entries, .. } | RouteSpec::Exclusive { entries } | RouteSpec::Shallow { entries, .. } | RouteSpec::Guarded { entries, .. } => {
+                merge_scope_actions(entries, actions);
+            }
+            _ => {}
         }
     }
 }
@@ -3498,8 +3550,8 @@ fn ingest_unguarded_route_call(
     }
     match method {
         "root" => ingest_root_route(call, file, cx),
-        "resources" => ingest_resources_route(call, file, cx, false).map(Some),
-        "resource" => ingest_resources_route(call, file, cx, true).map(Some),
+        "resources" => ingest_each_resource(call, file, cx, false).map(Some),
+        "resource" => ingest_each_resource(call, file, cx, true).map(Some),
         "namespace" => ingest_namespace_route(call, file, cx).map(Some),
         "scope" => ingest_scope_route(call, file, cx).map(Some),
         // `nested do … end` — the explicit form of the nesting a
@@ -3863,6 +3915,7 @@ fn ingest_namespace_route(
         }
     }
     let mut entries = cx.with_scope_constraints(None, || block_entries(call, file, None, cx))?;
+    merge_scope_actions(&mut entries, &scope_actions(call, file)?);
     if let Some(disabled) = format_disabled {
         let mut outer = IndexMap::new();
         outer.insert(
@@ -3929,7 +3982,9 @@ fn ingest_scope_route(
     file: &str,
     cx: &Ctx<'_>,
 ) -> IngestResult<RouteSpec> {
-    let mut path = first_name_arg(call);
+    // `scope :v3, :admin` is `scope "v3/admin"`.
+    let names: Vec<String> = call.arguments().map(|args| args.arguments().iter().map_while(|arg| rname(&arg)).collect()).unwrap_or_default();
+    let mut path = if names.len() > 1 { Some(names.join("/")) } else { first_name_arg(call) };
     let mut module: Option<String> = None;
     let mut as_prefix: Option<String> = None;
     let mut defaults: IndexMap<Symbol, (String, Span)> = IndexMap::new();
@@ -4026,6 +4081,7 @@ fn ingest_scope_route(
         Some(controller) => cx.with_scope_controller(Some(controller), || block_entries(call, file, None, cx)),
         None => block_entries(call, file, None, cx),
     })?;
+    merge_scope_actions(&mut entries, &scope_actions(call, file)?);
     if let Some(disabled) = format_disabled {
         let mut outer = IndexMap::new();
         outer.insert(
@@ -5038,8 +5094,11 @@ fn ingest_explicit_route(
                 if let Some(key_str) = rstring(&key_node).filter(|_| key_node.as_symbol_node().is_none()) {
                     if path.is_none() {
                         path = Some(key_str);
-                        if let Some(v) = rstring(value) {
-                            to = Some(v);
+                        // Rails' `map_match`: a Symbol names the action, a String with no `#` the controller.
+                        if let Some(action) = rsymbol(value) {
+                            action_kwarg = Some(action);
+                        } else if let Some(v) = rstring(value) {
+                            if v.contains('#') { to = Some(v) } else { controller_kwarg = Some(v) }
                         } else {
                             // `get "/p" => redirect("/q")` — the
                             // hashrocket spelling of the same literal
@@ -5276,7 +5335,7 @@ fn ingest_explicit_route(
             // `controller:` names the class and `action:` the method;
             // without an `action:` Rails takes the path's last segment.
             let Some(p) = path.as_deref() else { return Ok(None) };
-            let stem = p.trim_matches('/').rsplit('/').next().unwrap_or("").to_string();
+            let stem = p.trim_matches('/').rsplit('/').next().unwrap_or("").replace('-', "_");
             let action = action_kwarg.or((!stem.is_empty()).then_some(stem));
             let Some(action) = action else { return Ok(None) };
             (controller_kwarg.unwrap_or_default(), action)
@@ -5348,7 +5407,7 @@ fn ingest_explicit_route(
                 // on a member for the resource's own `show`, and `get
                 // "/show"` for a new action beside it (`show_note`).
                 path = Some(if p.starts_with('/') { format!("/{stem}") } else { stem.clone() });
-                (parent.to_string(), stem)
+                (parent.to_string(), stem.replace('-', "_"))
             }
         }
     };
@@ -5601,11 +5660,30 @@ fn ingest_root_route(
     }
 }
 
+/// `resources :a, :b, only: :index do … end` draws each name, with the options and the block.
+fn ingest_each_resource(call: &ruby_prism::CallNode<'_>, file: &str, cx: &Ctx<'_>, singular: bool) -> IngestResult<RouteSpec> {
+    let names = call.arguments().map_or(0, |args| args.arguments().iter().take_while(|arg| arg.as_keyword_hash_node().is_none()).count());
+    if names < 2 {
+        return ingest_resources_route(call, file, cx, singular, 0);
+    }
+    Ok(RouteSpec::Scope {
+        path: None,
+        module: None,
+        as_prefix: None,
+        defaults: IndexMap::new(),
+        nest: false,
+        suppress_helpers: false, mount: false,
+        within: ResourceScope::Nested,
+        entries: (0..names).map(|nth| ingest_resources_route(call, file, cx, singular, nth)).collect::<IngestResult<_>>()?,
+    })
+}
+
 fn ingest_resources_route(
     call: &ruby_prism::CallNode<'_>,
     file: &str,
     cx: &Ctx<'_>,
     singular: bool,
+    nth: usize,
 ) -> IngestResult<RouteSpec> {
     let Some(args_node) = call.arguments() else {
         return Err(IngestError::Unsupported {
@@ -5614,8 +5692,7 @@ fn ingest_resources_route(
         });
     };
     let all_args = args_node.arguments();
-    let mut iter = all_args.iter();
-    let first = iter.next().ok_or_else(|| IngestError::Unsupported {
+    let first = all_args.iter().nth(nth).ok_or_else(|| IngestError::Unsupported {
         file: file.into(),
         message: "resources call without a name".into(),
     })?;
@@ -5645,9 +5722,11 @@ fn ingest_resources_route(
     // block body has been ingested.
     let mut constraints: IndexMap<Symbol, String> = IndexMap::new();
     let mut format_disabled: Option<&str> = None;
+    let mut required_formats: Option<String> = None;
     let mut path_names: IndexMap<Symbol, String> = IndexMap::new();
     let mut shallow: Option<bool> = None;
-    for arg in iter {
+    let mut keys: HashSet<Symbol> = HashSet::default();
+    for arg in all_args.iter() {
         let Some(kh) = arg.as_keyword_hash_node() else { continue };
         for el in kh.elements().iter() {
             let Some(assoc) = el.as_assoc_node() else { continue };
@@ -5786,6 +5865,7 @@ fn ingest_resources_route(
                         format_disabled = Some("true");
                     } else if value.as_true_node().is_some() || value.as_regular_expression_node().is_some() {
                         format_disabled = Some("false");
+                        required_formats = regex_source(&value).filter(|src| src.split('|').all(|f| !f.is_empty() && f.bytes().all(|b| b.is_ascii_alphanumeric())));
                     }
                 }
                 // `path_names: { new: "sign_up" }` renames the `new` and `edit` segments. Rails also names a block's own action by it (`get :cancel`), which is read only where the name is the action's own.
@@ -5813,11 +5893,25 @@ fn ingest_resources_route(
                     }
                 }
                 "shallow_path" | "shallow_prefix" => cx.shallow_options.borrow_mut().push(super::util::node_span(&el, file)),
+                // Rails takes an option that is no resource option for one of the scope around it, where a Regexp is a
+                // requirement.
+                other if value.as_regular_expression_node().is_some() => {
+                    keys.insert(Symbol::from(other));
+                    constraints.extend(read_param_regex_constraints(std::iter::once(el), file, &format!("resources :{name_str}"))?);
+                }
                 _ => {}
             }
         }
     }
 
+    constraints = cx.apply_scope_constraints(constraints, &keys);
+    // `id: /.+?/, format: /json|xml/`: the lazy id stops at one of the formats asked for, and at no other extension.
+    if let Some(formats) = required_formats {
+        let id = param.clone().unwrap_or_else(|| Symbol::from("id"));
+        if let Some(rx) = constraints.get_mut(&id).filter(|rx| rx.as_str() == ".+?") {
+            *rx = format!(".+?(?={}|/|$)", formats.split('|').map(|f| format!("\\.{f}")).collect::<Vec<_>>().join("|"));
+        }
+    }
     if let Some(disabled) = format_disabled {
         constraints.insert(
             Symbol::from(crate::dialect::FORMAT_DISABLED),
@@ -5866,6 +5960,9 @@ fn ingest_resources_route(
     // do member { ... } end` reads the option (above) but never reaches
     // the member route it was meant to narrow (#857).
     merge_outer_constraints(&mut nested, &constraints);
+    if !singular {
+        constrain_nested_param(as_name.as_ref().unwrap_or(&name), param.as_ref(), &constraints, &mut nested);
+    }
 
     if shallow == Some(true) {
         cx.shallow_used.set(true);
