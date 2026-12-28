@@ -62,7 +62,7 @@ pub(super) fn push_validate_method(
         .filter(|c| {
             matches!(
                 c.col_type,
-                crate::schema::ColumnType::Date | crate::schema::ColumnType::DateTime | crate::schema::ColumnType::Time
+                crate::schema::ColumnType::Date | crate::schema::ColumnType::DateTime | crate::schema::ColumnType::Time | crate::schema::ColumnType::Clock
             )
         })
         .map(|c| c.name.clone())

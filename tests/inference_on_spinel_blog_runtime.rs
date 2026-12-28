@@ -915,12 +915,15 @@ fn untyped_subexpressions_baseline() {
     // Measured 2057 with the condition's `records`, its two columns and what a build takes of them (active_record/relation.rb), +53: the blog
     // has no polymorphic association, so each is unseeded here; relation.rbs types them for the RBS-paired gate.
     // Together, and 2063 with a condition over several types kept as one predicate.
+    // Measured 2065 with a job's own payload handed to `JobRegistry.perform` (job_registry.rb), +1, and `_within_bytes` (connection.rb), +1:
+    // what a save checks is the column's own value.
     // Measured 1984 with `_cast_dirty_pairs` and `changes` (active_record/connection.rb), +9: the blog reads no pending pair, so
     // the pairs are unseeded here; connection.rbs types them for the RBS-paired gate.
     // Together: 1990.
     // Together: 1994.
     // Together: 2072.
-    const CEILING: usize = 2072;
+    // Together: 2074.
+    const CEILING: usize = 2074;
     assert!(
         existing_untyped <= CEILING && like_untyped <= LIKE_CEILING,
         "{} untyped sub-expressions on spinel-blog runtime — exceeds ledger: \

@@ -2865,7 +2865,7 @@ impl<'a> BodyTyper<'a> {
                 // renders natively (`parse_db_time` → `RhDateTime.parse`
                 // etc.) — so it's resolved here rather than via the class
                 // registry, which would leave it an unresolved `Ty::Var`.
-                if id.0.as_str() == "ActiveSupport" && method.as_str() == "parse_db_time" {
+                if id.0.as_str() == "ActiveSupport" && matches!(method.as_str(), "parse_db_time" | "parse_db_clock") {
                     return Ty::Union { variants: vec![Ty::Time, Ty::Nil].into() };
                 }
                 if id.0.as_str() == "ActiveSupport" && method.as_str() == "parse_db_date" {
@@ -2979,7 +2979,10 @@ impl<'a> BodyTyper<'a> {
                 // synthesized public `<col>=` temporal writer
                 // normalizes through it (`schema::synth_temporal_
                 // writer`).
-                if id.0.as_str() == "ActiveSupport" && method.as_str() == "format_db_time" {
+                if id.0.as_str() == "ActiveSupport" && matches!(method.as_str(), "json_clock" | "clock_text" | "clock_query_text") {
+                    return Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() };
+                }
+                if id.0.as_str() == "ActiveSupport" && matches!(method.as_str(), "format_db_time" | "format_db_clock") {
                     return if first_arg_is_plain_time {
                         Ty::Str
                     } else {

@@ -1669,12 +1669,14 @@ fn every_runtime_method_body_concretely_typed() {
     // with is a record, a list or a relation, of any class.
     // Together: 1595.
     // MEASURED 1613 with the condition's `records` and its two columns (relation.rb), +18: a list's members are records, keys or nil.
+    // MEASURED 1616 with `_within_bytes` (+3, active_record/connection.rb): what a save checks is the column's own value, an enum's included.
     // MEASURED 1596 with `_cast_dirty_pairs`, `_cast_dirty_temporal` and the readers over them (connection.rb), +21: an attribute's
     // value before and after a change is of its column's class.
     // Together: 1608.
     // 1610 with the saved changes read on a record frozen since.
     // Together: 1636.
-    const CEILING: usize = 1636;
+    // Together: 1639.
+    const CEILING: usize = 1639;
     assert!(
         total_gradual <= CEILING,
         "{total_gradual} Ty::Untyped sites exceeds ceiling of {CEILING}"
