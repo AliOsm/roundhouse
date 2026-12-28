@@ -221,6 +221,10 @@ mod raise_undefined;
 mod nil_range_app;
 #[path = "spinel_toolchain/nil_range.rs"]
 mod nil_range;
+#[path = "support/response_body_writer_app.rs"]
+mod response_body_writer_app;
+#[path = "spinel_toolchain/response_body_writer.rs"]
+mod response_body_writer;
 #[path = "support/delayed_job_app.rs"]
 mod delayed_job_app;
 #[path = "spinel_toolchain/delayed_job.rs"]
@@ -693,6 +697,10 @@ mod after_initialize_boot;
 mod json_params_contract;
 #[path = "spinel_toolchain/json_params.rs"]
 mod json_params;
+#[path = "support/unsaved_id_present_app.rs"]
+mod unsaved_id_present_app;
+#[path = "spinel_toolchain/unsaved_id_present.rs"]
+mod unsaved_id_present;
 #[path = "support/io_process_constants.rs"]
 mod io_process_constants_contract;
 #[path = "spinel_toolchain/io_process_constants.rs"]
@@ -971,6 +979,10 @@ mod template_locals_values;
 mod library_concern_included_include_contract;
 #[path = "spinel_toolchain/library_concern_included_include.rs"]
 mod library_concern_included_include;
+#[path = "support/route_helper_options_hash_app.rs"]
+mod route_helper_options_hash_app;
+#[path = "spinel_toolchain/route_helper_options_hash.rs"]
+mod route_helper_options_hash;
 #[path = "support/concern_define_loop.rs"]
 mod concern_define_loop_contract;
 #[path = "spinel_toolchain/concern_define_loop.rs"]
@@ -1797,6 +1809,10 @@ mod own_field_error_proc;
 mod lone_plural_form;
 #[path = "spinel_toolchain/app_plurals.rs"]
 mod app_plurals;
+#[path = "support/has_one_autosave_validates_app.rs"]
+mod has_one_autosave_validates_app;
+#[path = "spinel_toolchain/has_one_autosave_validates.rs"]
+mod has_one_autosave_validates;
 #[path = "spinel_toolchain/view_text_values.rs"]
 mod view_text_values;
 #[path = "support/params_named_multiparameter_app.rs"]
