@@ -9271,13 +9271,15 @@ mod tests {
     #[test]
     fn polymorphic_with_targets_adds_the_type_switch() {
         let reg = polymorphic_fixture(vec![ClassId(Symbol::from("Message"))]);
-        let keys: Vec<String> = where_record(var("message"), &reg).into_iter().map(|(k, _)| k).collect();
+        let mut message = var("message");
+        message.ty = Some(crate::ty::Ty::Class { id: ClassId(Symbol::from("Message")), args: vec![].into() });
+        let keys: Vec<String> = where_record(message.clone(), &reg).into_iter().map(|(k, _)| k).collect();
         assert_eq!(keys, ["record_id", "record_type"]);
         // The type switch has an otherwise-arm no stored row can match, so a
         // value that is none of the implementors finds nothing (not `IS NULL`).
         let (scopes, models) = (ScopeRegistry::default(), HashSet::default());
         let ctx = ctx_with(&scopes, &models, &reg);
-        let mut args = vec![hash_arg(vec![(sym_lit("record"), var("message"))])];
+        let mut args = vec![hash_arg(vec![(sym_lit("record"), message)])];
         lower_relation_args(&ClassId(Symbol::from("ActionText::RichText")), &Symbol::from("where"), &mut args, &ctx);
         // A possibly-nil variable chooses the hash by `v.nil?`: the nil branch
         // is `record_id` alone (Rails), the other carries the type switch.
@@ -9292,7 +9294,7 @@ mod tests {
             &*arms[1].body.node,
             ExprNode::Lit { value: Literal::Str { value } } if value == POLYMORPHIC_NO_TYPE
         ));
-        // A non-simple value cannot be read twice: id-only, as before.
+        // A non-simple value cannot be read twice: the run compares its type and id.
         let call = Expr::new(
             span(),
             ExprNode::Send {
@@ -9305,6 +9307,15 @@ mod tests {
         );
         let keys: Vec<String> = where_record(call, &reg).into_iter().map(|(k, _)| k).collect();
         assert_eq!(keys, ["record_id"]);
+    }
+
+    #[test]
+    fn a_polymorphic_value_that_may_be_a_list_is_the_runs_to_compare() {
+        let reg = polymorphic_fixture(vec![ClassId(Symbol::from("Message"))]);
+        let entries = where_record(var("message"), &reg);
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(entries[0].0, "record_id");
+        assert!(entries[0].1.starts_with("Send"), "{entries:?}");
     }
 
     #[test]
