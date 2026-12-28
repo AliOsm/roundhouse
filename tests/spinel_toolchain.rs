@@ -1582,6 +1582,10 @@ mod application_message_verifier_native;
 mod dirty_will_change_contract;
 #[path = "spinel_toolchain/dirty_will_change.rs"]
 mod dirty_will_change;
+#[path = "support/array_as_json_elements_app.rs"]
+mod array_as_json_elements_app;
+#[path = "spinel_toolchain/array_as_json_elements.rs"]
+mod array_as_json_elements;
 #[path = "support/dirty_changed_attributes.rs"]
 mod dirty_changed_attributes_contract;
 #[path = "spinel_toolchain/dirty_changed_attributes.rs"]

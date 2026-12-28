@@ -24185,6 +24185,8 @@ mod runtime_registered_callbacks;
 mod reopened_alias;
 
 // Fork specs: ruby semantics.
+#[path = "support/array_as_json_elements_app.rs"]
+mod array_as_json_elements_app;
 #[path = "emit_and_run/array_as_json_elements.rs"]
 mod array_as_json_elements;
 #[path = "emit_and_run/association_named_ivars.rs"]
