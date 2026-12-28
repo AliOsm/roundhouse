@@ -1504,16 +1504,15 @@ fn answer_own_key(insert: &mut MethodDef, columns: &[&crate::schema::Column]) {
 /// [`storage_value`], checked where the column's `limit:` is narrower than the database's own integer.
 fn written_value(owner: &ClassId, col: &crate::schema::Column) -> Expr {
     let value = storage_value(col);
-    if col.integer_limit.is_none() || col.primary_key || col.array {
-        return value;
-    }
+    let postgres = crate::emit::shared::schema_sql::Dialect::current() == crate::emit::shared::schema_sql::Dialect::Postgres;
+    let Some(bytes) = col.declared_bytes(postgres).filter(|_| !col.primary_key && !col.array) else { return value };
     // Not at the writer: Rails takes any number there, and raises as the row is written.
     let checked = Expr::new(
         Span::synthetic(),
         ExprNode::Send {
             recv: Some(Expr::new(Span::synthetic(), ExprNode::Const { path: owner.0.as_str().split("::").map(Symbol::from).collect() })),
-            method: Symbol::from("_in_integer_range"),
-            args: vec![Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Sym { value: col.name.clone() } }), value.clone()],
+            method: Symbol::from("_within_bytes"),
+            args: vec![value.clone(), arel_lit_int(bytes)],
             block: None,
             parenthesized: true,
         },

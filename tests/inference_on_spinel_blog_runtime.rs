@@ -907,8 +907,9 @@ fn untyped_subexpressions_baseline() {
     // Measured 1975 with `sum_value` and `written_projection?` (active_record/relation.rb), +6: no blog code calls either, so what
     // they are given is unseeded here; relation.rbs types it for the RBS-paired gate.
     // Measured 1981 with `_in_integer_range` and the texts of a date (active_record/connection.rb, active_support_ext.rb), +6: the blog writes neither in bulk.
-    // Measured 1982 with a job's own payload handed to `JobRegistry.perform` (job_registry.rb), +1.
-    const CEILING: usize = 1982;
+    // Measured 1983 with a job's own payload handed to `JobRegistry.perform` (job_registry.rb), +1, and `_within_bytes` (connection.rb), +1:
+    // what a save checks is the column's own value.
+    const CEILING: usize = 1983;
     assert!(
         existing_untyped <= CEILING && like_untyped <= LIKE_CEILING,
         "{} untyped sub-expressions on spinel-blog runtime — exceeds ledger: \

@@ -85,6 +85,11 @@ got = tried { Article.update_all(size: 40000) }
 raise "update_all: #{got.inspect}" unless got == range.(40000, 2)
 got = [Article.where(size: 40000).count, Article.where.not(size: 40000).count, Article.where(size: [32767, 40000]).count]
 raise "where: #{got.inspect}" unless got == [0, 2, 1]
+got = [tried { Article.create!(title: "over", body: "long enough body", level: :high) }, tried { Article.create!(title: "over", body: "long enough body", owner_id: 40000) }]
+raise "enum, reference: #{got.inspect}" unless got == [range.(128, 1), range.(40000, 2)]
+b = Article.create!(title: "low", body: "long enough body", level: :low, owner_id: 7)
+raise "kept" unless Article.find(b.id).low? && Article.find(b.id).owner_id == 7 && Article.where.not(size: 40000).count == 3
+b.destroy!
 a = Article.find(a.id)
 a.size = nil
 a.save!
@@ -92,11 +97,13 @@ raise "nil" unless Article.find(a.id).size.nil? && Article.count == 2
 "##;
 
 fn limited_app() -> super::emit_and_run::Overlay {
-    super::emit_and_run::real_blog().edit(
-        "db/schema.rb",
-        "t.string \"title\"",
-        "t.string \"title\"\n    t.integer \"size\", limit: 2\n    t.integer \"grade\", limit: 1",
-    )
+    super::emit_and_run::real_blog()
+        .edit(
+            "db/schema.rb",
+            "t.string \"title\"",
+            "t.string \"title\"\n    t.integer \"size\", limit: 2\n    t.integer \"grade\", limit: 1\n    t.integer \"level\", limit: 1\n    t.references \"owner\", type: :integer, limit: 2",
+        )
+        .edit("app/models/article.rb", "  validates :title, presence: true\n", "  validates :title, presence: true\n  enum :level, { low: 1, high: 128 }\n")
 }
 
 #[test]

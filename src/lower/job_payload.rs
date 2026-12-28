@@ -236,10 +236,18 @@ fn reads_itself(app: &App, lc: &LibraryClass) -> bool {
         "job_id", "arguments", "queue_name", "priority", "executions", "provider_job_id", "scheduled_at", "enqueued_at", "serialize",
         "deserialize", "retry_job",
     ];
+    fn hands_self(arg: &Expr) -> bool {
+        match &*arg.node {
+            ExprNode::SelfRef => true,
+            ExprNode::Array { elements, .. } => elements.iter().any(hands_self),
+            ExprNode::Hash { entries, .. } => entries.iter().any(|(_, v)| hands_self(v)),
+            _ => false,
+        }
+    }
     // Not by a read's receiver alone: a job handed to other code (`Audit.record(self)`) may be read there.
     fn reads(e: &Expr) -> bool {
         if let ExprNode::Send { method, args, .. } = &*e.node
-            && (READ.contains(&method.as_str()) || args.iter().any(|a| matches!(&*a.node, ExprNode::SelfRef)))
+            && (READ.contains(&method.as_str()) || args.iter().any(hands_self))
         {
             return true;
         }
@@ -1648,7 +1656,31 @@ pub fn registry_source_with_broadcasts(
                 }
             }
             let job = if plan.reads_itself {
-                s.push_str(&format!("      job = {}.new\n      job.take_payload(job_data)\n", plan.job));
+                // Not read inside the call: one that raises (a record gone since) must leave nothing of this job behind it.
+                let mut own = String::from("      own = []\n");
+                let mut keywords = String::new();
+                for (i, (arg, p)) in call_args.iter_mut().zip(&plan.params).enumerate() {
+                    let local = format!("a{i}");
+                    let value = arg.trim_start_matches('*');
+                    let value = if p.keyword { value.split_once(": ").map_or(value, |(_, v)| v) } else { value };
+                    s.push_str(&format!("      {local} = {value}\n"));
+                    if p.rest {
+                        own.push_str(&format!("      {local}.each {{ |x| own << x }}\n"));
+                        *arg = format!("*{local}");
+                    } else if p.keyword {
+                        let key = ruby_str(p.name.as_str());
+                        keywords.push_str(&format!("      named[:{}] = {local} if ActiveJob::Arguments.keyword_given?(args, {key})\n", p.name.as_str()));
+                        *arg = format!("{}: {local}", p.name.as_str());
+                    } else {
+                        own.push_str(&format!("      own << {local}\n"));
+                        *arg = local;
+                    }
+                }
+                s.push_str(&own);
+                if !keywords.is_empty() {
+                    s.push_str(&format!("      named = {{}}\n{keywords}      own << named unless named.empty?\n"));
+                }
+                s.push_str(&format!("      job = {}.new\n      job.take_payload(job_data, own)\n", plan.job));
                 "job".to_string()
             } else {
                 format!("{}.new", plan.job)

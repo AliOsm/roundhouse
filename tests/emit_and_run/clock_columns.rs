@@ -46,10 +46,11 @@ fn a_strict_target_reports_the_writes_it_would_keep_on_their_own_day() {
         "update(starts_at: \"03:04\")",
         "Article.create(title: \"t\", starts_at: Time.utc(2026, 5, 6, 7, 8))",
         "Article.where(starts_at: \"03:04\").count",
+        "self.starts_at = Time.utc(2000, 1, 1, 24, 0, 0)",
     ] {
         assert_eq!(strict_errors("", body).len(), 1, "{body}");
     }
-    for body in ["starts_at", "self.starts_at = nil", "self.starts_at = Time.utc(2000, 1, 1, 7, 8)", "self.seen_at = Time.now", "Article.where(title: \"03:04\").count"] {
+    for body in ["starts_at", "self.starts_at = nil", "self.starts_at = Time.utc(2000, 1, 1, 7, 8)", "self.seen_at = Time.now", "Article.where(title: \"03:04\").count", "Article.order(starts_at: :asc).to_a"] {
         assert_eq!(strict_errors("", body), Vec::<String>::new(), "{body}");
     }
 }

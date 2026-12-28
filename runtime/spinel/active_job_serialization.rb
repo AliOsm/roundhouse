@@ -533,11 +533,12 @@ module ActiveJob
     end
 
     # What `perform` reads of its own job: only a job whose code reads any of it is given its payload (`job_payload::reads_itself`).
-    def take_payload(job_data)
+    # Not its arguments read again here: `own` are the ones `perform` gets, a record of an STI subclass among them.
+    def take_payload(job_data, own)
       return nil if job_data.nil?
       deserialize(job_data)
       @arguments_json = nil
-      @arguments = Arguments.deserialize(job_data["arguments"])
+      @arguments = own
       @executions = job_data["executions"].to_i + 1
       nil
     end

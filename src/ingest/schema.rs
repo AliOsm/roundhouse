@@ -886,6 +886,7 @@ fn apply_table_verb(
                     }
                 }
                 id.nullable = opts.nullable.unwrap_or(true);
+                id.integer_limit = integer_reference_limit(options, opts.limit);
                 id.default = opts.default;
                 id.default_expression = opts.default_expression.and_then(|(_, sql)| sql.ok());
                 let (cols, idxs) = reference_definition(&t, id, options, file)?;
@@ -2729,6 +2730,7 @@ fn table_from_create_table(
                                 continue;
                             }
                             let names: Vec<String> = rargs.iter().filter_map(name_value).collect();
+                            let integer_limit = integer_reference_limit(&rargs, parse_column_opts(rargs.iter()).limit);
                             match column_from_call(&call, &table_name, file, dialect) {
                                 Ok(Some((col, pg_default))) => {
                                     for name in &names {
@@ -2737,7 +2739,7 @@ fn table_from_create_table(
                                             ColumnType::Reference { .. } => ColumnType::Reference { table: TableRef(Symbol::from(name.as_str())) },
                                             other => other.clone(),
                                         };
-                                        let col = Column { name: Symbol::from(name.as_str()), col_type, ..col.clone() };
+                                        let col = Column { name: Symbol::from(name.as_str()), col_type, integer_limit, ..col.clone() };
                                         match reference_definition(&table_name, col, &rargs[1.min(rargs.len())..], file) {
                                             Ok((cols, idxs)) => {
                                                 if let Some(id_col) = cols.first() {
@@ -3119,6 +3121,12 @@ fn length_safe_index_name(full: String, columns: &[&str]) -> String {
         short.pop();
     }
     format!("{short}{suffix}")
+}
+
+/// Not a reference's `limit:` whatever its type: a `:string` key's counts characters.
+fn integer_reference_limit(options: &[Node<'_>], limit: Option<u32>) -> Option<u8> {
+    let integer = kwarg_value(options.iter(), "type").and_then(|t| name_value(&t)).is_some_and(|t| t == "integer");
+    limit.filter(|limit| integer && (1..=7).contains(limit)).map(|limit| limit as u8)
 }
 
 /// A `references`/`belongs_to` column under the reference's own name (the

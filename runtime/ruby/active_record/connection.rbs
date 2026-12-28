@@ -360,6 +360,7 @@ module ActiveRecord
     def self.encode_written: (String | Symbol column, untyped value) -> untyped
     def self._written_sql: (String | Symbol column, untyped value) -> String
     def self._in_integer_range: (Symbol column, Integer value) -> Integer
+    def self._within_bytes: (untyped value, Integer limit) -> untyped
     def self._cast_date_text: (String text) -> String?
     def self._civil_date?: (String text) -> bool
     def self._written_text_sql: (Symbol column, String text) -> String
