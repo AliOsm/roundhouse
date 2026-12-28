@@ -90,7 +90,7 @@ fn collect(expr: &Expr, ctx: Option<&ClassId>, known: &Known<'_>, out: &mut Vec<
         && method.as_str() == "select"
         && !args.is_empty()
         && let Some(model) = relation_model(recv.as_ref(), ctx, known)
-        && !known.models.iter().any(|m| m.name == model && m.methods().any(|own| own.name.as_str() == "select" && own.receiver == MethodReceiver::Class))
+        && !(called_on_class(recv.as_ref()) && own_select(&model, known.models))
     {
         // A list is its elements, as Rails flattens it.
         let listed = args.iter().flat_map(|arg| match &*arg.node {
@@ -105,6 +105,23 @@ fn collect(expr: &Expr, ctx: Option<&ClassId>, known: &Known<'_>, out: &mut Vec<
         }
     }
     expr.node.for_each_child(&mut |child| collect(child, ctx, known, out));
+}
+
+// Not of `Loan.all.select`: a relation's `select` is not the class's.
+fn called_on_class(recv: Option<&Expr>) -> bool {
+    recv.is_none_or(|recv| matches!(&*recv.node, ExprNode::SelfRef | ExprNode::Const { .. }))
+}
+
+fn own_select(model: &ClassId, models: &[Model]) -> bool {
+    let mut at = Some(model);
+    for _ in 0..32 {
+        let Some(found) = at.and_then(|id| models.iter().find(|m| m.name == *id)) else { return false };
+        if found.methods().any(|own| own.name.as_str() == "select" && own.receiver == MethodReceiver::Class) {
+            return true;
+        }
+        at = found.parent.as_ref();
+    }
+    false
 }
 
 fn relation_model(recv: Option<&Expr>, ctx: Option<&ClassId>, known: &Known<'_>) -> Option<ClassId> {

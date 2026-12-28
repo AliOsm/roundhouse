@@ -15,6 +15,8 @@ fn a_select_that_is_no_projection_of_the_association_adds_no_reader() {
         ("app/models/shelf.rb", "class Shelf\n  def self.loans = Note.all\nend\n", "Shelf.loans.select(\"1 AS score\")", false),
         ("app/models/shelf.rb", "class Shelf\n  def loans = Note.all\nend\n", "Shelf.new.loans.select(\"1 AS score\")", false),
         ("app/models/loan.rb", "class Loan < ApplicationRecord\n  def self.select(items) = items\n  def self.own = select([\"1 AS score\"])\nend\n", "Loan.own", false),
+        ("app/models/loan.rb", "class Loan < ApplicationRecord\n  def self.select(items) = items\nend\n", "Loan.all.select(\"1 AS score\")", true),
+        ("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\n  self.abstract_class = true\n  def self.select(items) = items\nend\n", "Loan.select([\"1 AS score\"])", false),
     ] {
         let (_emitted, errors) = app()
             .write("app/models/desk.rb", "class Desk\nend\n")
