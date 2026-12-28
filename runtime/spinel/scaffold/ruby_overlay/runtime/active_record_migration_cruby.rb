@@ -1995,12 +1995,30 @@ module ActiveRecord
         end
       end
 
+      def __encode_pg_array(arr)
+        elems = arr.map do |v|
+          if v.nil?
+            "NULL"
+          elsif v.is_a?(Integer) || v.is_a?(Float) || v == true || v == false
+            v.to_s
+          else
+            escaped = v.to_s.gsub("\\") { "\\\\" }.gsub('"') { '\\"' }
+            "\"#{escaped}\""
+          end
+        end
+        "{#{elems.join(",")}}"
+      end
+
       def __encode_dyn_value(meta, value)
         return nil if value.nil?
+        if value.is_a?(Array) && meta[:pg] && meta[:sql_type].to_s.downcase.end_with?("[]")
+          return __encode_pg_array(value)
+        end
         return RoundhouseJsonColumn.dump(value) if value.is_a?(Hash) || value.is_a?(Array)
         case meta[:type]
         when :boolean
-          (value == false || value == 0 || value == "0" || value == "f" || value == "false") ? 0 : 1
+          truthy = !(value == false || value == 0 || value == "0" || value == "f" || value == "false")
+          meta[:pg] ? truthy : (truthy ? 1 : 0)
         when :json, :jsonb
           value.is_a?(String) ? value : RoundhouseJsonColumn.dump(value)
         when :datetime, :time
@@ -2812,7 +2830,7 @@ module ActiveRecord
             elsif v.is_a?(Integer) || v.is_a?(Float) || v == true || v == false
               v.to_s
             else
-              escaped = v.to_s.gsub("\\", "\\\\").gsub('"', '\\"')
+              escaped = v.to_s.gsub("\\") { "\\\\" }.gsub('"') { '\\"' }
               "\"#{escaped}\""
             end
           end
@@ -3329,6 +3347,7 @@ module ActiveRecord
       i = 0
       len = inner.length
       while i < len
+        return nil if inner[i] == "{" || inner[i] == "}"
         if inner[i] == '"'
           i += 1
           buf = +""
@@ -3350,6 +3369,7 @@ module ActiveRecord
         else
           comma = inner.index(",", i)
           raw_item = comma ? inner[i...comma] : inner[i..]
+          return nil if raw_item.include?("{") || raw_item.include?("}")
           i = comma ? comma + 1 : len
           items << if raw_item.casecmp("NULL") == 0
             nil

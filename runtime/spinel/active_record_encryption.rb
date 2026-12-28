@@ -71,12 +71,14 @@ module ActiveRecord
         Encryption.encrypted_payload?(text)
       end
 
-      def encrypt(clear_text, deterministic = false)
-        Encryption.encrypt_column(clear_text, deterministic, false, true, -1)
+      def encrypt(clear_text, key_provider: nil, cipher_options: nil, deterministic: false, compress: true)
+        det = deterministic == true || (cipher_options.is_a?(Hash) && cipher_options[:deterministic] == true)
+        Encryption.encrypt_column(clear_text, det, false, compress, -1)
       end
 
-      def decrypt(encrypted_text, deterministic = false)
-        Encryption.decrypt_column(encrypted_text, deterministic, false)
+      def decrypt(encrypted_text, key_provider: nil, cipher_options: nil, deterministic: false)
+        det = deterministic == true || (cipher_options.is_a?(Hash) && cipher_options[:deterministic] == true)
+        Encryption.decrypt_column(encrypted_text, det, false)
       end
     end
 

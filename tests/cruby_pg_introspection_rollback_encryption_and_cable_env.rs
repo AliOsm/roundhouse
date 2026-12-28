@@ -192,11 +192,14 @@ class CrubyWave1SqliteTest < ActiveSupport::TestCase
   test "ActiveRecord::Encryption.encryptor encrypted? and roundtrip" do
     enc = ActiveRecord::Encryption.encryptor
     ct = enc.encrypt("hello-secret")
-    det = enc.encrypt("det-secret", true)
+    ct_opts = enc.encrypt("hello-opts", cipher_options: {})
+    det = enc.encrypt("det-secret", deterministic: true)
     assert enc.encrypted?(ct)
+    assert enc.encrypted?(ct_opts)
     assert enc.encrypted?(det)
     assert_equal "hello-secret", enc.decrypt(ct)
-    assert_equal "det-secret", enc.decrypt(det, true)
+    assert_equal "hello-opts", enc.decrypt(ct_opts, cipher_options: {})
+    assert_equal "det-secret", enc.decrypt(det, deterministic: true)
     refute enc.encrypted?("plain text")
     refute enc.encrypted?('{"p":"abc","h":{}}')
     refute enc.encrypted?("\xFF".dup.force_encoding("UTF-8"))
@@ -255,6 +258,10 @@ class CrubyWave1PgTest < ActiveSupport::TestCase
     assert_equal "draft", dyn_rec.name
     assert_equal 42, dyn_rec.count
     assert_equal [], dyn_rec.tags
+    dyn_rec.created_at = Time.now.utc
+    dyn_rec.updated_at = Time.now.utc
+    dyn_rec.save!
+    assert dyn_rec.id.to_i > 0
 
     dyn_bare = Class.new(ActiveRecord::Base)
     dyn_bare.define_singleton_method(:table_name) { "items" }

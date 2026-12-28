@@ -16,8 +16,8 @@ module ActiveRecord
 
     class Encryptor
       def encrypted?: (untyped text) -> bool
-      def encrypt: (untyped clear_text, ?bool deterministic) -> String?
-      def decrypt: (String? encrypted_text, ?bool deterministic) -> String?
+      def encrypt: (untyped clear_text, ?key_provider: untyped, ?cipher_options: Hash[Symbol, untyped]?, ?deterministic: bool, ?compress: bool) -> String?
+      def decrypt: (String? encrypted_text, ?key_provider: untyped, ?cipher_options: Hash[Symbol, untyped]?, ?deterministic: bool) -> String?
     end
 
     def self.encryptor: () -> Encryptor
