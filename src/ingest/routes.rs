@@ -2522,7 +2522,7 @@ fn read_param_regex_constraints<'a>(
         let Some(a) = el.as_assoc_node() else { continue };
         let Some(param) = symbol_value(&a.key()) else { continue };
         // A literal `subdomain: "api"` is still asked of the request, not of a segment: `request_keyed` guards it.
-        if REQUEST_CONSTRAINT_KEYS.contains(&param.as_str()) {
+        if asks_request(param.as_str()) {
             continue;
         }
         // `format` names the `(.:format)` extension, not a path param: a
@@ -2590,7 +2590,49 @@ fn read_param_regex_constraints<'a>(
     Ok(out)
 }
 
-const REQUEST_CONSTRAINT_KEYS: &[&str] = crate::lower::route_guards::REQUEST_KEYS;
+std::thread_local! {
+    /// The names the path segments of the calls around this one bind.
+    static PATH_PARAMS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Whether Rails asks the request for a `constraints` key: not where the path has a segment of that name.
+fn asks_request(key: &str) -> bool {
+    crate::lower::route_guards::REQUEST_KEYS.contains(&key) && !PATH_PARAMS.with(|p| p.borrow().iter().any(|name| name == key))
+}
+
+/// Runs `walk` with the `:name` and `*name` segments the call writes.
+fn within_path_of<T>(call: &ruby_prism::CallNode<'_>, walk: impl FnOnce() -> T) -> T {
+    fn names(text: &str, out: &mut Vec<String>) {
+        for (at, _) in text.match_indices([':', '*']) {
+            let name: String = text[at + 1..].chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+            if !name.is_empty() {
+                out.push(name);
+            }
+        }
+    }
+    let mut found = Vec::new();
+    for arg in call.arguments().iter().flat_map(|args| args.arguments().iter().collect::<Vec<_>>()) {
+        if let Some(text) = rstring(&arg) {
+            names(&text, &mut found);
+        } else if let Some(options) = arg.as_keyword_hash_node() {
+            for pair in options.elements().iter().filter_map(|el| el.as_assoc_node()) {
+                if let Some(text) = rstring(&pair.key()).filter(|_| pair.key().as_symbol_node().is_none()) {
+                    names(&text, &mut found);
+                } else if symbol_value(&pair.key()).is_some_and(|k| k == "path") && let Some(text) = rstring(&pair.value()) {
+                    names(&text, &mut found);
+                }
+            }
+        }
+    }
+    let depth = PATH_PARAMS.with(|p| {
+        let depth = p.borrow().len();
+        p.borrow_mut().extend(found);
+        depth
+    });
+    let out = walk();
+    PATH_PARAMS.with(|p| p.borrow_mut().truncate(depth));
+    out
+}
 
 /// A `constraints` Hash naming a request attribute (`constraints host: …, protocol: "https://"`): Rails asks the request.
 fn request_keyed(value: &Node<'_>) -> bool {
@@ -2604,14 +2646,21 @@ fn request_keyed(value: &Node<'_>) -> bool {
     elements.iter().any(|el| {
         el.as_assoc_node()
             .and_then(|a| symbol_value(&a.key()))
-            .is_some_and(|key| REQUEST_CONSTRAINT_KEYS.contains(&key.as_str()))
+            .is_some_and(|key| asks_request(key.as_str()))
     })
 }
 
 /// The guard a `constraints:` value sets: any value but a Hash of segment requirements alone.
 fn constraint_guard(value: &Node<'_>, file: &str) -> Option<crate::expr::Expr> {
     let segments_only = (value.as_hash_node().is_some() || value.as_keyword_hash_node().is_some()) && !request_keyed(value);
-    (!segments_only).then(|| guard_expr(value, file))
+    (!segments_only).then(|| {
+        let mut guard = guard_expr(value, file);
+        // Not the keys the path answers: the guard would ask the request for those too.
+        if let crate::expr::ExprNode::Hash { entries, .. } = &mut *guard.node {
+            entries.retain(|(key, _)| matches!(&*key.node, crate::expr::ExprNode::Lit { value: crate::expr::Literal::Sym { value } } if asks_request(value.as_str())));
+        }
+        guard
+    })
 }
 
 /// The param→regex-source map from a `constraints(...)` call's own
@@ -3539,11 +3588,13 @@ fn ingest_route_call(
     parent: Option<&str>,
     cx: &Ctx<'_>,
 ) -> IngestResult<Option<RouteSpec>> {
-    let guard = if matches!(method, "resources" | "resource") || http_method_from(method).is_some() { request_guard(call, file)? } else { None };
-    let spec = ingest_unguarded_route_call(call, method, file, parent, cx)?;
-    Ok(match (spec, guard) {
-        (Some(spec), Some(guard)) => Some(RouteSpec::Guarded { guard, entries: vec![spec] }),
-        (spec, _) => spec,
+    within_path_of(call, || {
+        let guard = if matches!(method, "resources" | "resource") || http_method_from(method).is_some() { request_guard(call, file)? } else { None };
+        let spec = ingest_unguarded_route_call(call, method, file, parent, cx)?;
+        Ok(match (spec, guard) {
+            (Some(spec), Some(guard)) => Some(RouteSpec::Guarded { guard, entries: vec![spec] }),
+            (spec, _) => spec,
+        })
     })
 }
 
@@ -4118,7 +4169,7 @@ fn ingest_scope_route(
                             }
                             for el in h.elements().iter() {
                                 let Some(k) = el.as_assoc_node().and_then(|a| symbol_value(&a.key())) else { mask_all = true; continue; };
-                                if !matches!(k.as_str(), "format" | "format_suffix" | crate::dialect::FORMAT_REQUIREMENT | crate::dialect::FORMAT_DISABLED | crate::lower::routes::FORMAT_REQUIRED_KEY) && !k.starts_with('*') && !REQUEST_CONSTRAINT_KEYS.contains(&k.as_str()) {
+                                if !matches!(k.as_str(), "format" | "format_suffix" | crate::dialect::FORMAT_REQUIREMENT | crate::dialect::FORMAT_DISABLED | crate::lower::routes::FORMAT_REQUIRED_KEY) && !k.starts_with('*') && !asks_request(k.as_str()) {
                                     let sym = Symbol::from(k.as_str());
                                     frame.entry(sym.clone()).and_modify(|v| *v = None).or_insert_with(|| read_scope_constraint(el, &sym, file));
                                 }
@@ -4139,7 +4190,7 @@ fn ingest_scope_route(
                     }
                     // `format:` stays on `note_required_format`; router/lowering internal keys and other scope options are not segment requirements.
                     "format" | "format_suffix" | crate::dialect::FORMAT_REQUIREMENT | crate::dialect::FORMAT_DISABLED | crate::lower::routes::FORMAT_REQUIRED_KEY | "only" | "except" | "action" | "to" | "via" | "blocks" | "options" => {}
-                    _ if !key.starts_with('*') && !REQUEST_CONSTRAINT_KEYS.contains(&key.as_str()) => {
+                    _ if !key.starts_with('*') && !asks_request(key.as_str()) => {
                         let sym = Symbol::from(key.as_str());
                         frame.entry(sym.clone()).and_modify(|v| *v = None).or_insert_with(|| (value.as_regular_expression_node().is_some() || eval::regex(&value).is_some()).then(|| read_scope_constraint(el, &sym, file)).flatten());
                     }
