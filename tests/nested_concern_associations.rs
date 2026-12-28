@@ -229,6 +229,10 @@ module Owned
   extend ActiveSupport::Concern
   included { belongs_to :workspace }
 end
+module Prepared
+  extend ActiveSupport::Concern
+  included { before_action :prepare }
+end
 "#,
     )]))
     .unwrap();
@@ -239,6 +243,7 @@ end
     let owned = roundhouse::ClassId("Owned".into());
     assert!(app.concern_model_items.contains_key(&owned));
     assert!(app.library_classes.iter().any(|class| class.name == owned));
+    assert!(app.concern_filters.contains_key(&roundhouse::ClassId("Prepared".into())));
 }
 
 #[test]

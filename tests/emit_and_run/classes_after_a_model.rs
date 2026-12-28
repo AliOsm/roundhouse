@@ -34,6 +34,10 @@ module ArticleText
 end
 
 class ArticleError < StandardError; end
+
+class ArticleSize < Data.define(:words)
+  def long? = words > 2
+end
 "#;
 
 const NAMESPACED: &str = r#"module Billing
@@ -70,10 +74,11 @@ got = [
   Article.new(title: "S", body: "spam").valid?,
   error,
   Article::Part.new.value,
+  ArticleSize.new(words: 3).long?,
   Billing::Note.new(commenter: "abc").total,
   Billing::Total.new(4).to_i
 ]
-want = [["T"], "T", "<T>", false, "x", 1, 6, 8]
+want = [["T"], "T", "<T>", false, "x", 1, true, 6, 8]
 raise got.inspect unless got == want
 "##,
         )

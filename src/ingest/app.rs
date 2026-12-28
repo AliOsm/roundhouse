@@ -1472,9 +1472,9 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
                                 seen_names.extend(nested.iter().map(|c| c.name.clone()));
                                 app.library_classes.extend(nested);
                             }
-                            let own_beside =
-                                super::library_class::library_names_beside(&source, outer.0.as_str(), &model_bases);
-                            if promoted_sibling || !own_beside.is_empty() {
+                            let left_out =
+                                super::library_class::left_out_beside(&source, outer.0.as_str(), &model_bases);
+                            if promoted_sibling || left_out.is_some() {
                                 let read = if promoted_sibling {
                                     // Record all concern filters in the promoted file once (including nested
                                     // concerns such as `Entry::Guard`) just as the LibraryClass route did.
@@ -1495,13 +1495,18 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
                                     // Exclude only declarations already supplied by the nested/value walks so
                                     // repeated openings of the same helper class in `beside` stay intact.
                                     beside.retain(|c| !seen_names.contains(&c.name));
-                                    if !promoted_sibling {
-                                        beside.retain(|c| own_beside.contains(c.name.0.as_str()));
+                                    if let Some(left_out) = left_out.filter(|_| !promoted_sibling) {
+                                        beside.retain(|c| !left_out.contains(c.name.0.as_str()));
                                     }
                                     if !beside.is_empty() {
                                         append_marker_concerns(&mut beside, &source, &path_str);
                                         let beside_names: crate::det::HashSet<crate::ident::ClassId> =
                                             beside.iter().map(|c| c.name.clone()).collect();
+                                        if !promoted_sibling {
+                                            record_concern_filters(&mut app, ingest_concern_filters(&source, &path_str), |id| {
+                                                beside_names.contains(id)
+                                            });
+                                        }
                                         let scan =
                                             ingest_concern_model_items_with_constants(
                                                 &source, &path_str, &enum_constants,
