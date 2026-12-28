@@ -182,7 +182,7 @@ impl Dialect {
                 ("false", Dialect::Postgres) => Some("FALSE".to_string()),
                 _ => None,
             },
-            ColumnType::String { .. } | ColumnType::Text => {
+            ColumnType::String { .. } | ColumnType::Text | ColumnType::Hstore => {
                 Some(format!("'{}'", raw.replace('\'', "''")))
             }
             ColumnType::Json | ColumnType::Jsonb => {
@@ -272,13 +272,14 @@ pub fn render_schema_statements_for(schema: &Schema, dialect: Dialect) -> Result
         } else {
             None
         };
-        out.push(create_table_sql_with_pg_defaults(
+        let statement = create_table_sql_with_pg_defaults(
             table,
             dialect,
             true,
             &|to| schema.tables.contains_key(to),
             pg_defaults,
-        )?);
+        )?;
+        out.push(if dialect == Dialect::Postgres { with_hstore_qualified(statement, table, schema) } else { statement });
     }
     // After every table: a view's query reads them, and an earlier view.
     // What a view may read: not one a table stands in for, whose rows are none and would be counted as if they were its.
@@ -1718,6 +1719,7 @@ fn sqlite_type(ct: &ColumnType) -> &'static str {
         | ColumnType::Clock
         | ColumnType::Json
         | ColumnType::Jsonb
+        | ColumnType::Hstore
         | ColumnType::Uuid => "TEXT",
         ColumnType::Reference { .. } => "INTEGER",
     }
@@ -1766,9 +1768,23 @@ fn postgres_type(ct: &ColumnType) -> String {
         ColumnType::Binary => "bytea".into(),
         ColumnType::Json => "json".into(),
         ColumnType::Jsonb => "jsonb".into(),
+        ColumnType::Hstore => "hstore".into(),
         ColumnType::Uuid => "uuid".into(),
         ColumnType::Interval => "interval".into(),
     }
+}
+
+/// A PostgreSQL CREATE TABLE with the type of its `hstore` columns named in the schema its extension goes into: that
+/// schema need not be on the connection's `search_path`, so `pg_dump` names it too.
+fn with_hstore_qualified(mut statement: String, table: &Table, schema: &Schema) -> String {
+    let Some(holder) = schema.extensions.iter().find(|e| e.name.as_str() == "hstore").and_then(|e| e.schema.as_ref()) else {
+        return statement;
+    };
+    for col in table.columns.iter().filter(|c| c.col_type == ColumnType::Hstore) {
+        let name = Dialect::Postgres.ident(col.name.as_str());
+        statement = statement.replacen(&format!("\n  {name} hstore"), &format!("\n  {name} {}.hstore", holder.as_str()), 1);
+    }
+    statement
 }
 
 /// The schemas and extensions `db/schema.rb` declares, as Rails'
@@ -2453,6 +2469,7 @@ end
             (ColumnType::Binary, "bytea"),
             (ColumnType::Json, "json"),
             (ColumnType::Jsonb, "jsonb"),
+            (ColumnType::Hstore, "hstore"),
             (ColumnType::Uuid, "uuid"),
             (ColumnType::Interval, "interval"),
             // Not something Rails emits (it rejects a scale without a

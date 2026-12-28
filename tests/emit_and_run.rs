@@ -351,6 +351,14 @@ mod sti_subclass;
 mod model_body_unknown_call;
 #[path = "emit_and_run/alias_attribute.rs"]
 mod alias_attribute;
+#[path = "emit_and_run/hstore_column.rs"]
+mod hstore_column;
+#[path = "emit_and_run/hstore_conditions.rs"]
+mod hstore_conditions;
+#[path = "emit_and_run/hstore_fixtures.rs"]
+mod hstore_fixtures;
+#[path = "emit_and_run/hstore_records.rs"]
+mod hstore_records;
 #[path = "emit_and_run/store_accessor.rs"]
 mod store_accessor;
 #[path = "emit_and_run/rspec_specs.rs"]

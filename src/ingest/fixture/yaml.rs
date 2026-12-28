@@ -8,9 +8,22 @@ use yaml_rust2::parser::{Event, Parser, Tag};
 use yaml_rust2::scanner::TScalarStyle;
 
 pub(super) fn parse(source: &str) -> Result<Value, String> {
+    read(source, plain_scalar)
+}
+
+/// [`parse`], but with a plain scalar as Psych reads it: `yes` is true, and one it reads as another number, a date or a
+/// Symbol (`012`, `10:30`, `1e3`, `:a`) is tagged [`READ_BY_PSYCH`].
+pub(super) fn parse_as_psych(source: &str) -> Result<Value, String> {
+    read(source, psych_scalar)
+}
+
+pub(super) const READ_BY_PSYCH: &str = "roundhouse/read-by-psych";
+
+fn read(source: &str, plain: fn(String) -> Value) -> Result<Value, String> {
     let mut reader = Reader {
         parser: Parser::new_from_str(source),
         anchors: HashMap::default(),
+        plain,
     };
     reader.expect(Event::StreamStart)?;
     match reader.next()? {
@@ -27,6 +40,7 @@ pub(super) fn parse(source: &str) -> Result<Value, String> {
 struct Reader<'a> {
     parser: Parser<std::str::Chars<'a>>,
     anchors: HashMap<usize, Value>,
+    plain: fn(String) -> Value,
 }
 
 impl Reader<'_> {
@@ -59,7 +73,7 @@ impl Reader<'_> {
                     serde_yaml_ng::from_str(&format!("!<{}{}> {quoted}", tag.handle, tag.suffix))
                         .map_err(|e| e.to_string())?
                 } else if style == TScalarStyle::Plain {
-                    plain_scalar(text)
+                    (self.plain)(text)
                 } else {
                     Value::String(text)
                 };
@@ -115,6 +129,39 @@ fn plain_scalar(text: String) -> Value {
             .map(Value::Number)
             .unwrap_or(Value::String(text)),
     }
+}
+
+fn psych_scalar(text: String) -> Value {
+    use std::sync::LazyLock;
+    static SAME: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"\A[-+]?(0|[1-9][0-9]*)(\.[0-9]+)?\z").unwrap());
+    static OTHER: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?x)\A(?: :. | [-+]?[0-9][0-9_,]*(?:\.[0-9_,]*)?(?:[eE][-+]?[0-9]+)?\z | [-+]?\.[0-9] | [-+]?\.(?i:inf|nan)\z
+            | [-+]?0[xob][0-9a-fA-F_,]+\z | [-+]?[0-9][0-9_]*(?::[0-5]?[0-9])+(?:\.[0-9_]*)?\z
+            | [0-9]{4}-[0-9]{1,2}-[0-9]{1,2}(?:[Tt\s]|\z) )",
+        )
+        .unwrap()
+    });
+    match text.to_ascii_lowercase().as_str() {
+        "yes" | "on" | "true" => return Value::Bool(true),
+        "no" | "off" | "false" => return Value::Bool(false),
+        _ => {}
+    }
+    let whole = !text.contains('.');
+    let value = plain_scalar(text.clone());
+    let differs = match &value {
+        Value::Number(n) => !SAME.is_match(&text) || (whole && n.is_f64()),
+        Value::String(_) => OTHER.is_match(&text),
+        _ => false,
+    };
+    if !differs {
+        return value;
+    }
+    Value::Tagged(Box::new(serde_yaml_ng::value::TaggedValue {
+        tag: serde_yaml_ng::value::Tag::new(READ_BY_PSYCH),
+        value: Value::String(text),
+    }))
 }
 
 fn tagged(value: Value, tag: Option<Tag>) -> Value {

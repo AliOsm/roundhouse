@@ -22,7 +22,7 @@ use crate::vfs::{FsVfs, MapVfs, Vfs};
 
 use super::controller::ingest_controller;
 use super::expr::ingest_ruby_program;
-use super::fixture::ingest_fixture_file;
+use super::fixture::ingest_app_fixture_file;
 use super::jbuilder::ingest_jbuilder;
 use super::library_class::{
     ClassKind, ConcernClassMethodSpans, ConcernEnumDecl, classify_class_file,
@@ -3668,7 +3668,7 @@ end
             // genuinely can't ingest still records a ledger line and is
             // skipped, via `unwrap_or_record`.
             if let Some(fixture) =
-                unwrap_or_record(ingest_fixture_file(&source, &entry, &fixtures_dir))?
+                unwrap_or_record(ingest_app_fixture_file(&source, &entry, &fixtures_dir, &app))?
             {
                 app.fixtures.push(fixture);
             }

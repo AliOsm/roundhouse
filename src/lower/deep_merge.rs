@@ -107,7 +107,7 @@ fn json_columns(app: &App) -> HashMap<ClassId, HashSet<Symbol>> {
         .map(|model| {
             let columns = app.schema.tables.get(&model.table.0).into_iter().flat_map(|table| &table.columns);
             let json = columns
-                .filter(|c| !c.array && matches!(c.col_type, ColumnType::Json | ColumnType::Jsonb))
+                .filter(|c| !c.array && matches!(c.col_type, ColumnType::Json | ColumnType::Jsonb | ColumnType::Hstore))
                 .filter(|c| !super::has_json::has_json_decls(&model.body).iter().any(|decl| decl.column == c.name))
                 .map(|c| c.name.clone())
                 .collect();

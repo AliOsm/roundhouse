@@ -113,7 +113,7 @@ module ActiveRecord
     # In-place steps behind the chain methods (each chain method is
     # `spawn` plus one of these); rest args arrive as one list.
     def where_args!: (Hash[String | Symbol, untyped] | String | nil condition, Array[untyped] args) -> Relation
-    def other_table_conditions?: (String | Symbol key, untyped value) -> bool
+    def own_column?: (String | Symbol key) -> bool
 
     # Query ivars the body reads after builders write them. Declared so
     # probes / RBS-seeded typing do not freeze on `initialize`'s `nil`
@@ -607,8 +607,11 @@ module ActiveRecord
     def exists_sql: (Integer n) -> String
     def bound_exists_sql: (Integer n) -> String
     def hash_conditions: (Hash[String | Symbol, untyped] hash) -> String
-    def column_predicate: (String col, Relation | Array[untyped] | Base | String | Integer | Float | bool | nil val) -> String
-    def value_predicate: (String col, String qcol, Relation | Array[untyped] | Base | PolymorphicCondition | String | Integer | Float | bool | nil val) -> String
+    def column_predicate: (String col, Relation | Array[untyped] | Hash[String | Symbol, untyped] | Base | String | Integer | Float | bool | nil val) -> String
+    def value_predicate: (String col, String qcol, Relation | Array[untyped] | Hash[String | Symbol, untyped] | Base | PolymorphicCondition | String | Integer | Float | bool | nil val) -> String
+    def hash_predicate: (String col, String qcol, Hash[String | Symbol, untyped] val) -> String
+    def holds_hash?: (Array[Hash[String | Symbol, untyped] | Base | String | Integer | Float | bool | nil] vals) -> bool
+    def hash_list_predicate: (String col, String qcol, Array[Hash[String | Symbol, untyped] | Base | String | Integer | Float | bool | nil] vals) -> String
     def range_predicate: (String qcol, untyped range) -> String
     def bounds_predicate: (String qcol, Time | Date | String | Integer | Float | nil lower, Time | Date | String | Integer | Float | nil upper, bool exclusive) -> String
     def range_bound_sql: (untyped bound) -> String?

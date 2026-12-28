@@ -52,7 +52,7 @@ pub(super) fn push_validate_method(
             table
                 .iter()
                 .flat_map(|t| t.columns.iter())
-                .filter(|c| matches!(c.col_type, crate::schema::ColumnType::Json | crate::schema::ColumnType::Jsonb))
+                .filter(|c| matches!(c.col_type, crate::schema::ColumnType::Json | crate::schema::ColumnType::Jsonb | crate::schema::ColumnType::Hstore))
                 .map(|c| c.name.clone()),
         )
         .collect();

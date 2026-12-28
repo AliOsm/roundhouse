@@ -4599,7 +4599,8 @@ pub fn ty_of_column(t: &ColumnType) -> Ty {
         // such a column STRUCTURE is a `has_json` declaration, and that
         // is modeled as typed per-key accessors over this text
         // (`lower::has_json`), not as a Hash the whole column decodes to.
-        ColumnType::Json | ColumnType::Jsonb => Ty::Str,
+        // An hstore column is PostgreSQL's text of it the same way.
+        ColumnType::Json | ColumnType::Jsonb | ColumnType::Hstore => Ty::Str,
         ColumnType::Uuid => Ty::Str,
         // Whole seconds. The public reader is ActiveSupport::Duration;
         // this is the storage slot, an integer so order matches the count.

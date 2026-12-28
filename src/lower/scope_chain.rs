@@ -1598,6 +1598,8 @@ pub struct AssocRegistry {
     decimal_columns: HashMap<(ClassId, Symbol), Option<u8>>,
     /// Not left to the ends as written: the runtime casts each end of a time of day's range.
     clock_columns: HashSet<(ClassId, Symbol)>,
+    /// The columns a Hash is a value of (json, jsonb, hstore).
+    hash_columns: HashSet<(ClassId, Symbol)>,
     /// (model, scope) a gem's code defines as the class loads (aasm's per-state scope, `analyze::aasm_surface`): a
     /// chain hop on the model's relation, which the runtime's `scope` gives the relation too.
     runtime_scopes: HashSet<(ClassId, Symbol)>,
@@ -2348,6 +2350,7 @@ impl AssocRegistry {
             finder_classes: _,
             decimal_columns: _,
             clock_columns: _,
+            hash_columns: _,
             runtime_ranges: _,
             runtime_scopes: _,
             own_queries: _,
@@ -2669,6 +2672,11 @@ pub(crate) fn build_assoc_registry_for_app(app: &crate::App) -> AssocRegistry {
     let resolver = app.const_resolver.for_sources(&app.sources);
     let mut reg = build_assoc_registry(&app.models).with_finder_classes(&crate::analyze::source_finder_classes(app, &resolver));
     for model in &app.models {
+        for col in app.schema.tables.get(&model.table.0).into_iter().flat_map(|t| &t.columns) {
+            if matches!(col.col_type, crate::schema::ColumnType::Json | crate::schema::ColumnType::Jsonb | crate::schema::ColumnType::Hstore) {
+                reg.hash_columns.insert((model.name.clone(), col.name.clone()));
+            }
+        }
         for (name, scale) in app.schema.tables.get(&model.table.0).into_iter().flat_map(crate::lower::sum_symbol::decimal_columns) {
             reg.decimal_columns.insert((model.name.clone(), name), scale);
         }
@@ -6657,7 +6665,9 @@ fn lower_relation_args(
 /// `where(story: { users: { username: x } })` after `joins(story: :user)`:
 /// Rails resolves the inner keys against the association's tables, so the
 /// condition is `users.username = x`. Left nested, the runtime read
-/// `story.users` as a column.
+/// `story.users` as a column. A key that is a column of the association's
+/// own (`where(lamps: { options: { … } })`) names no table: its Hash is
+/// the value.
 fn hoist_nested_association_tables(model: &ClassId, entries: &mut Vec<(Expr, Expr)>, ctx: &Ctx) {
     let mut flat: Vec<(Expr, Expr)> = Vec::with_capacity(entries.len());
     for (k, v) in entries.drain(..) {
@@ -6669,7 +6679,12 @@ fn hoist_nested_association_tables(model: &ClassId, entries: &mut Vec<(Expr, Exp
                             && matches!(&*iv.node, ExprNode::Hash { .. })
                     }) =>
             {
-                ctx.assocs.assoc_target(model, key).cloned()
+                ctx.assocs.assoc_target(model, key).cloned().filter(|target| {
+                    !inner.iter().any(|(ik, _)| {
+                        matches!(&*ik.node, ExprNode::Lit { value: Literal::Sym { value } }
+                            if ctx.assocs.hash_columns.contains(&(target.clone(), value.clone())))
+                    })
+                })
             }
             _ => None,
         };

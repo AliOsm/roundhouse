@@ -94,7 +94,7 @@ fn push_decode_plucked(
         table
             .columns
             .iter()
-            .filter(|c| !c.array_stored && matches!(c.col_type, crate::schema::ColumnType::Json))
+            .filter(|c| !c.array_stored && matches!(c.col_type, crate::schema::ColumnType::Json | crate::schema::ColumnType::Hstore))
             .collect()
     } else {
         Vec::new()
@@ -137,7 +137,7 @@ fn push_decode_plucked(
             Span::synthetic(),
             ExprNode::Send {
                 recv: Some(class_const(&ClassId(Symbol::from("RoundhouseJsonColumn")))),
-                method: Symbol::from("load"),
+                method: Symbol::from(if col.col_type == crate::schema::ColumnType::Hstore { "load_hstore" } else { "load" }),
                 args: vec![with_ty(var_ref(value.clone()), str_or_nil.clone())],
                 block: None,
                 parenthesized: true,
@@ -225,30 +225,40 @@ fn push_decode_plucked(
 /// `def self.encode_written(column, value)`: an Array a bulk write
 /// (`update_all`, `insert_all`, `upsert_all`) gives a stored array column,
 /// encoded as a record's save encodes it (`ArrayColumn.dump`): JSON text
-/// on SQLite, the array literal on PostgreSQL. Every other column's value
-/// is written as given, so an Array into a json column stays JSON.
-fn push_encode_written(methods: &mut Vec<MethodDef>, owner: &ClassId, table: &Table) {
-    push_array_column_switch(methods, owner, table, "encode_written", |_| "dump", |_| Ty::Untyped);
+/// on SQLite, the array literal on PostgreSQL. A Hash into an hstore column
+/// is its text (`RoundhouseJsonColumn.dump_hstore`), where the ruby family's
+/// runtime has that codec. Every other column's value is written as given,
+/// so an Array into a json column stays JSON.
+fn push_encode_written(methods: &mut Vec<MethodDef>, owner: &ClassId, table: &Table, runtime_relation: super::RuntimeRelation) {
+    let ruby = runtime_relation == super::RuntimeRelation::Present;
+    push_column_switch(methods, owner, table, "encode_written", |col| {
+        if col.array_stored {
+            Some(("ArrayColumn", "dump", Ty::Untyped))
+        } else if ruby && !col.array && col.col_type == crate::schema::ColumnType::Hstore {
+            Some(("RoundhouseJsonColumn", "dump_hstore", Ty::Untyped))
+        } else {
+            None
+        }
+    });
 }
 
-/// `def self.<name>(column, value)`: `ArrayColumn.<call>(value)` for each
-/// stored array column, `value` for every other one.
-fn push_array_column_switch(
+/// `def self.<name>(column, value)`: `<module>.<call>(value)` for each
+/// column `call` answers one for, `value` for every other one.
+fn push_column_switch(
     methods: &mut Vec<MethodDef>,
     owner: &ClassId,
     table: &Table,
     name: &str,
-    call: impl Fn(&Column) -> &'static str,
-    arg_ty: impl Fn(&Column) -> Ty,
+    call: impl Fn(&Column) -> Option<(&'static str, &'static str, Ty)>,
 ) {
-    let stored: Vec<&Column> = table.columns.iter().filter(|c| c.array_stored).collect();
+    let stored: Vec<_> = table.columns.iter().filter_map(|c| Some((c, call(c)?))).collect();
     if stored.is_empty() {
         return;
     }
     let column = Symbol::from("column");
     let value = Symbol::from("value");
     let mut body = with_ty(var_ref(value.clone()), Ty::Untyped);
-    for col in stored.into_iter().rev() {
+    for (col, (codec, method, arg_ty)) in stored.into_iter().rev() {
         let name = Expr::new(
             Span::synthetic(),
             ExprNode::Send {
@@ -275,9 +285,9 @@ fn push_array_column_switch(
         let load = Expr::new(
             Span::synthetic(),
             ExprNode::Send {
-                recv: Some(class_const(&ClassId(Symbol::from("ArrayColumn")))),
-                method: Symbol::from(call(col)),
-                args: vec![with_ty(var_ref(value.clone()), arg_ty(col))],
+                recv: Some(class_const(&ClassId(Symbol::from(codec)))),
+                method: Symbol::from(method),
+                args: vec![with_ty(var_ref(value.clone()), arg_ty)],
                 block: None,
                 parenthesized: true,
             },
@@ -328,6 +338,7 @@ fn rails_type_name(col: &crate::schema::ColumnType) -> &'static str {
         C::Binary => "binary",
         C::Json => "json",
         C::Jsonb => "jsonb",
+        C::Hstore => "hstore",
         C::Uuid => "uuid",
         C::Interval => "interval",
     }
@@ -1220,7 +1231,7 @@ pub(super) fn push_schema_methods(
         push_schema_symbol_list(methods, owner, "schema_json_coder_columns", table, |c| json_coder.contains(&c.name));
     }
     push_decode_plucked(methods, model, table, runtime_relation);
-    push_encode_written(methods, owner, table);
+    push_encode_written(methods, owner, table, runtime_relation);
     push_schema_symbol_list(methods, owner, "schema_time_columns", table, |c| {
         matches!(c.col_type, crate::schema::ColumnType::DateTime | crate::schema::ColumnType::Time)
     });
@@ -1319,9 +1330,12 @@ pub(super) fn push_schema_methods(
     if let Some(snap) = synth_attributes_snapshot(owner, table, model, runtime_relation) {
         methods.push(snap);
     }
-    if let Some(settle) = synth_settle_held_columns(owner, table, model) {
-        methods.push(settle);
-    }
+    // `def _settle_held_columns`: each JSON column's held value written to its stored text when changed in place, ahead
+    // of the row write (the ruby-family `save_after_validation` calls it) and of `attributes`.
+    methods.extend(synth_held_columns(owner, "_settle_held_columns", settled_columns(table, model)));
+    // `def _reread_held_columns`, once the row is written.
+    let reread = table.columns.iter().filter_map(|c| ColumnSlot::classify(c, model).hstore_reread()).collect();
+    methods.extend(synth_held_columns(owner, "_reread_held_columns", reread));
     methods.push(synth_serializable_hash(owner, table, model, runtime_relation));
 
     // def [](name): dispatch by public column name, then selected alias.
@@ -4277,7 +4291,14 @@ fn synth_initialize(
             }
             // Not a call with nil where a subclass, a prepended module or an alias may define the writer: Rails makes none.
             let may_reach_app_writer = !skips_defaults && col.nil_until_saved && !col.primary_key;
-            if !column.is_json() && (app_defines_writer(model, &col.name) || may_reach_app_writer) {
+            // A `store` or `serialize` column's writer is called with nil still: it stores the text of an empty value.
+            let json_app_writer = runtime_relation == super::RuntimeRelation::Present
+                && nullable
+                && column.is_json()
+                && !column.is_store()
+                && !column.is_serialized()
+                && app_defines_writer(model, &col.name);
+            if json_app_writer || (!column.is_json() && (app_defines_writer(model, &col.name) || may_reach_app_writer)) {
                 let slot_ty = super::ty_of_column_slot(col);
                 let raw_default = if nullable { nil_lit() } else { default };
                 stmts.push(with_ty(Expr::new(Span::synthetic(), ExprNode::Assign {
@@ -4285,7 +4306,7 @@ fn synth_initialize(
                     value: with_ty(raw_default, slot_ty.clone()),
                 }), slot_ty));
                 // Not cast here for another writer: a `numericality:` check reads what its writer was given.
-                let value = if app_defines_writer(model, &col.name) || matches!(col_ty, Ty::Str) { slot_cast(col, given) } else { given };
+                let value = if !json_app_writer && (app_defines_writer(model, &col.name) || matches!(col_ty, Ty::Str)) { slot_cast(col, given) } else { given };
                 stmts.push(given_value_assign(col, &attrs, value));
                 continue;
             }
@@ -5209,10 +5230,8 @@ fn settled_columns(table: &Table, model: &Model) -> Vec<Expr> {
     stmts
 }
 
-/// `def _settle_held_columns`: each JSON column's held value written to its stored text when changed in place, ahead
-/// of the row write (the ruby-family `save_after_validation` calls it) and of `attributes`. `None` without one.
-fn synth_settle_held_columns(owner: &ClassId, table: &Table, model: &Model) -> Option<MethodDef> {
-    let mut stmts = settled_columns(table, model);
+/// `def <name>; <stmts>; nil; end` over the columns whose decoded value a record holds. `None` without one.
+fn synth_held_columns(owner: &ClassId, name: &str, mut stmts: Vec<Expr>) -> Option<MethodDef> {
     if stmts.is_empty() {
         return None;
     }
@@ -5222,7 +5241,7 @@ fn synth_settle_held_columns(owner: &ClassId, table: &Table, model: &Model) -> O
         unsupported_formals: None,
         has_anonymous_block: false,
         name_span: crate::span::Span::synthetic(),
-        name: Symbol::from("_settle_held_columns"),
+        name: Symbol::from(name),
         receiver: MethodReceiver::Instance,
         params: Vec::new(),
         body: with_ty(seq(stmts), Ty::Nil),
@@ -5282,8 +5301,8 @@ fn synth_serializable_hash(owner: &ClassId, table: &Table, model: &Model, runtim
 /// (`Associations#initialize_dup` empties the association cache and `Core#initialize_dup` resets the key before
 /// `after_initialize` runs; `Timestamp#initialize_dup` clears the timestamps after it). `initialize_dup`
 /// (connection.rb) calls them around the callback. The first drops every association the record had loaded, held or
-/// marked stale, its parent models' too, for an inherited one. Not through `super`: Spinel's per-receiver copy of the
-/// method finds no superclass method by the copy's name.
+/// marked stale, its parent models' too, for an inherited one, and gives the copy each JSON column's held value as its
+/// own. Not through `super`: Spinel's per-receiver copy of the method finds no superclass method by the copy's name.
 fn synth_clear_for_dup(owner: &ClassId, table: &Table, model: &Model, models: &[Model]) -> [MethodDef; 2] {
     let assign = |name: Symbol, value: Expr| {
         Expr::new(Span::synthetic(), ExprNode::Assign { target: LValue::Ivar { name }, value })
@@ -5298,6 +5317,8 @@ fn synth_clear_for_dup(owner: &ClassId, table: &Table, model: &Model, models: &[
         Some(declared) => c.name == *declared,
         None => c.primary_key || c.name.as_str() == "id" || composite.as_ref().is_some_and(|key| key.iter().any(|k| k.name == c.name)),
     });
+    // Rails' `@attributes.deep_dup`: an attribute's value is the copy's own.
+    key.extend(table.columns.iter().filter_map(|c| ColumnSlot::classify(c, model).json_held_dup()));
     let rest = clear(&|c: &Column| matches!(c.name.as_str(), "created_at" | "created_on" | "updated_at" | "updated_on"));
     let mut lineage: Vec<&Model> = vec![model];
     while let Some(parent) = lineage.last().and_then(|m| m.parent.as_ref()) {
@@ -6998,7 +7019,7 @@ fn schema_default_literal(col: &Column) -> Option<Expr> {
     }
     let raw = &raw.to_string();
     match &col.col_type {
-        ColumnType::String { .. } | ColumnType::Text => Some(lit_str(raw.clone())),
+        ColumnType::String { .. } | ColumnType::Text | ColumnType::Hstore => Some(lit_str(raw.clone())),
         ColumnType::Integer | ColumnType::BigInt => raw.parse::<i64>().ok().map(lit_int),
         ColumnType::Float | ColumnType::Decimal { .. } => {
             raw.parse::<f64>().ok().map(|value| {

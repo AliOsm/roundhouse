@@ -211,6 +211,7 @@ fn json_baseline_method(e: &Expr) -> Option<&'static str> {
     match (method.as_str(), args.len()) {
         ("load", 1) => Some("raw_baseline"),
         ("load_store", 1) => Some("raw_store_baseline"),
+        ("load_hstore", 1) => Some("raw_hstore_baseline"),
         ("load_coded", 2) => Some("raw_coded_baseline"),
         _ => None,
     }

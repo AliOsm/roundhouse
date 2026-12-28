@@ -359,6 +359,37 @@ fn foreign_key_timing_follows_postgres() {
     assert!(deferred.contains("ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED"), "{deferred}");
 }
 
+/// The extension of a type the DDL names is created before the tables, and its type is named with its schema, as the
+/// dump does; the dump's other extensions are left to it. SQLite's DDL has none.
+#[test]
+fn the_hstore_extension_is_created_ahead_of_the_tables_on_postgresql() {
+    use roundhouse::emit::shared::schema_sql::{Dialect, render_schema_statements, render_schema_statements_for};
+    let sql = r#"CREATE SCHEMA extensions;
+CREATE EXTENSION IF NOT EXISTS plpgsql WITH SCHEMA pg_catalog;
+CREATE EXTENSION IF NOT EXISTS "hstore" WITH SCHEMA extensions;
+COMMENT ON EXTENSION hstore IS 'data type for storing sets of (key, value) pairs';
+CREATE EXTENSION "uuid-ossp" SCHEMA extensions VERSION '1.1';
+create extension if not exists Citext;
+CREATE EXTENSION IF NOT EXISTS pgcrypto WITH SCHEMA "Crypto";
+CREATE EXTENSION IF NOT EXISTS hstore;
+CREATE TABLE public.lamps (id bigint NOT NULL, options extensions.hstore);
+"#;
+    let schema = ingest_structure_sql(sql.as_bytes(), "db/structure.sql").expect("ingests");
+    let postgres = render_schema_statements_for(&schema, Dialect::Postgres).expect("renders");
+    let table = postgres.iter().position(|s| s.starts_with("CREATE TABLE")).expect("a table");
+    assert_eq!(
+        postgres[..table],
+        [
+            r#"CREATE SCHEMA IF NOT EXISTS "extensions""#,
+            r#"CREATE EXTENSION IF NOT EXISTS "hstore" SCHEMA extensions"#,
+        ],
+        "{postgres:#?}"
+    );
+    assert!(postgres[table].contains(r#""options" extensions.hstore"#), "{}", postgres[table]);
+    let sqlite = render_schema_statements(&schema);
+    assert!(sqlite[0].starts_with("CREATE TABLE") && !sqlite.iter().any(|s| s.contains("EXTENSION")), "{sqlite:#?}");
+}
+
 #[test]
 fn unrecognized_statement_heads_are_ledgered_once_per_head() {
     let sql = "ALTER TABLE ONLY public.widgets REPLICA IDENTITY FULL;\nALTER TABLE ONLY public.companies REPLICA IDENTITY FULL;\n";

@@ -5,7 +5,8 @@
 //! expose a native Date or Time. An `interval` column stores a whole-second
 //! count as text and exposes `ActiveSupport::Duration`. Schema-less JSON
 //! (`t.json`, `t.jsonb`, or `serialize …, coder: JSON`) stores text and
-//! exposes the decoded value through `RoundhouseJsonColumn`. Reader, writer,
+//! exposes the decoded value through `RoundhouseJsonColumn`, and so does
+//! PostgreSQL's `t.hstore`, over that type's own text. Reader, writer,
 //! hydration, `[]`, and Arel's formatting ask this slot instead of matching
 //! those column types again. Dialect DDL keeps its own type names.
 //!
@@ -104,6 +105,8 @@ pub struct ColumnSlot<'a> {
     codec: Option<Codec>,
     /// A JSON column a `store` declares, read and written through Rails' indifferent coder.
     store: bool,
+    /// A PostgreSQL `hstore` column, held and written as a json one is over its own text.
+    hstore: bool,
     /// A JSON column `serialize` or `store` declares, whose change in place Rails finds by its dump, where a json
     /// column's type compares the decoded value.
     serialized: bool,
@@ -133,8 +136,9 @@ impl<'a> ColumnSlot<'a> {
         };
         let store = matches!(codec, Some(Codec::Json)) && super::serialize::json_store_columns(model).contains(&col.name);
         let serialized = matches!(codec, Some(Codec::Json)) && super::serialize::json_serialize_columns(model).contains(&col.name);
+        let hstore = matches!(codec, Some(Codec::Json)) && col.col_type == ColumnType::Hstore && coded.is_none() && !store && !serialized;
         let json_encrypted = if matches!(codec, Some(Codec::Json)) { encrypted } else { None };
-        Self { col, codec, store, serialized, coded, encrypted: json_encrypted }
+        Self { col, codec, store, hstore, serialized, coded, encrypted: json_encrypted }
     }
 
     pub fn is_temporal(&self) -> bool {
@@ -155,8 +159,23 @@ impl<'a> ColumnSlot<'a> {
         matches!(self.codec, Some(Codec::Json))
     }
 
+    /// `RoundhouseJsonColumn`'s `load`, `dump` or `hold` for the text this column stores.
+    fn json_method(&self, name: &str) -> String {
+        let kind = if self.store { "_store" } else if self.hstore { "_hstore" } else { "" };
+        format!("{name}{kind}")
+    }
+
+    fn settle_method(&self) -> String {
+        if self.serialized && !self.store { "settle_serialized".to_string() } else { self.json_method("settle") }
+    }
+
     pub fn is_store(&self) -> bool {
         self.store
+    }
+
+    /// A PostgreSQL `hstore` column of its own type (not `serialize`d or a `store`).
+    pub fn is_hstore(&self) -> bool {
+        self.hstore
     }
 
     pub fn is_serialized(&self) -> bool {
@@ -321,8 +340,7 @@ impl<'a> ColumnSlot<'a> {
             ));
         }
         let span = value.span;
-        let dump = if self.store { "dump_store" } else { "dump" };
-        Some(wrap_encrypt(span, json_column(span, dump, vec![value], slot_ty.clone())))
+        Some(wrap_encrypt(span, json_column(span, &self.json_method("dump"), vec![value], slot_ty.clone())))
     }
 
     /// `ActiveRecord::Encryption.encrypt_column`, typed as the string slot.
@@ -441,8 +459,7 @@ impl<'a> ColumnSlot<'a> {
         if let Some(coded) = &self.coded {
             return json_column(Span::synthetic(), "load_coded", vec![coder_ref(coded), self.stored_json()], Ty::Untyped);
         }
-        let load = if self.store { "load_store" } else { "load" };
-        json_column(Span::synthetic(), load, vec![self.stored_json()], Ty::Untyped)
+        json_column(Span::synthetic(), &self.json_method("load"), vec![self.stored_json()], Ty::Untyped)
     }
 
     /// The record's held value: `(@__<col>_held = RoundhouseJsonColumn.hold(@<col>, @__<col>_held)).value`, so each read
@@ -507,8 +524,7 @@ impl<'a> ColumnSlot<'a> {
                 json_column(Span::synthetic(), "hold_coded", args, held_ty())
             }
             None => {
-                let hold = if self.store { "hold_store" } else { "hold" };
-                json_column(Span::synthetic(), hold, vec![json_src, self.held()], held_ty())
+                json_column(Span::synthetic(), &self.json_method("hold"), vec![json_src, self.held()], held_ty())
             }
         };
         let assign = with_ty(
@@ -545,6 +561,28 @@ impl<'a> ColumnSlot<'a> {
         Some(reset_held)
     }
 
+    /// `@__<col>_held = RoundhouseJsonColumn.dup_held(@__<col>_held)`, for a record's `dup`: the copy starts at the
+    /// source's value, unsaved changes made in place included, and holds its own. `None` for a column not JSON.
+    pub fn json_held_dup(&self) -> Option<Expr> {
+        if !self.is_json() {
+            return None;
+        }
+        let ty = Ty::Union { variants: vec![held_ty(), Ty::Nil].into() };
+        let value = json_column(Span::synthetic(), "dup_held", vec![self.held()], ty.clone());
+        Some(with_ty(Expr::new(Span::synthetic(), ExprNode::Assign { target: LValue::Ivar { name: held_name(self.col) }, value }), ty))
+    }
+
+    /// `@__<col>_held = RoundhouseJsonColumn.reread_hstore(@<col>, @__<col>_held)`, for a saved hstore column: a value set
+    /// in place that the row holds as another (`false` as "false") is read anew. `None` for any other column.
+    pub fn hstore_reread(&self) -> Option<Expr> {
+        if !self.hstore || self.encrypted.is_some() {
+            return None;
+        }
+        let ty = Ty::Union { variants: vec![held_ty(), Ty::Nil].into() };
+        let value = json_column(Span::synthetic(), "reread_hstore", vec![self.stored(), self.held()], ty.clone());
+        Some(with_ty(Expr::new(Span::synthetic(), ExprNode::Assign { target: LValue::Ivar { name: held_name(self.col) }, value }), ty))
+    }
+
     /// `@<col> = RoundhouseJsonColumn.settle(@<col>, @__<col>_held)`: a change made in place on the held value becomes
     /// the stored text, as Rails' `changed_in_place?` makes it the attribute's change. `None` for a column not JSON.
     pub fn json_settle(&self) -> Option<Expr> {
@@ -560,14 +598,7 @@ impl<'a> ColumnSlot<'a> {
                 args.extend(coded_default_args(coded, self.col));
                 json_column(Span::synthetic(), "settle_coded", args, slot_ty.clone())
             } else {
-                let settle = if self.store {
-                    "settle_store"
-                } else if self.serialized {
-                    "settle_serialized"
-                } else {
-                    "settle"
-                };
-                json_column(Span::synthetic(), settle, vec![self.enc_plain_ivar(), self.held()], slot_ty.clone())
+                json_column(Span::synthetic(), &self.settle_method(), vec![self.enc_plain_ivar(), self.held()], slot_ty.clone())
             };
             let bind_set = with_ty(
                 Expr::new(Span::synthetic(), ExprNode::Assign { target: LValue::Var { id: crate::ident::VarId(0), name: set_name.clone() }, value: settled_expr }),
@@ -663,19 +694,65 @@ impl<'a> ColumnSlot<'a> {
                 slot_ty,
             ));
         }
-        let settle = if self.store {
-            "settle_store"
-        } else if self.serialized {
-            "settle_serialized"
-        } else {
-            "settle"
-        };
-        let settled = json_column(Span::synthetic(), settle, vec![self.stored(), self.held()], slot_ty.clone());
+        let settled = json_column(Span::synthetic(), &self.settle_method(), vec![self.stored(), self.held()], slot_ty.clone());
         Some(with_ty(
             Expr::new(Span::synthetic(), ExprNode::Assign { target: LValue::Ivar { name: self.storage_name() }, value: settled }),
             slot_ty,
         ))
     }
+}
+
+/// The text an hstore column stores for a value written as JSON: Rails' `OID::Hstore#serialize` of a Hash
+/// (`{"a":1}` is `"a"=>"1"`), and a String as it is. `None` for any other value, and for a Hash of more than scalars.
+pub(crate) fn hstore_text(json: &str) -> Option<String> {
+    let quoted = |text: &str| format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""));
+    match serde_json::from_str::<serde_json::Value>(json).ok()? {
+        serde_json::Value::String(text) => Some(text),
+        serde_json::Value::Object(pairs) => pairs
+            .iter()
+            .map(|(key, value)| {
+                let value = match value {
+                    serde_json::Value::Null => "NULL".to_string(),
+                    serde_json::Value::String(text) => quoted(text),
+                    serde_json::Value::Bool(_) | serde_json::Value::Number(_) => quoted(&value.to_string()),
+                    _ => return None,
+                };
+                Some(format!("{}=>{value}", quoted(key)))
+            })
+            .collect::<Option<Vec<_>>>()
+            .map(|pairs| pairs.join(", ")),
+        _ => None,
+    }
+}
+
+/// Whether the runtime's `load_hstore` reads the text: what PostgreSQL prints, not all it accepts (`a=>1`, `"a"=>"1","b"=>"2"`).
+pub(crate) fn hstore_reads(text: &str) -> bool {
+    /// What follows the quoted text at the start of `rest`.
+    fn quoted(rest: &str) -> Option<&str> {
+        let body = rest.strip_prefix('"')?;
+        let mut chars = body.char_indices();
+        while let Some((at, c)) = chars.next() {
+            match c {
+                '\\' => {
+                    chars.next();
+                }
+                '"' => return Some(&body[at + 1..]),
+                _ => {}
+            }
+        }
+        None
+    }
+    let mut rest = text;
+    while !rest.is_empty() {
+        let Some(value) = quoted(rest).and_then(|after| after.strip_prefix("=>")) else { return false };
+        let Some(after) = value.strip_prefix("NULL").or_else(|| quoted(value)) else { return false };
+        rest = match after.strip_prefix(", ") {
+            Some(next) => next,
+            None if after.is_empty() => after,
+            None => return false,
+        };
+    }
+    true
 }
 
 /// Set by a coded column's writer: a new record given a value no longer takes its `default:`.
@@ -802,7 +879,7 @@ pub fn temporal_seam(col: &Column) -> Option<(Ty, &'static str, &'static str)> {
 /// this boundary. `None` means the column is neither, and the caller
 /// keeps its own numeric conversion.
 pub fn serialize_arel_value(expr: &Expr, column: &ColumnType, nullable: bool) -> Option<Expr> {
-    if matches!(column, ColumnType::Json | ColumnType::Jsonb) {
+    if matches!(column, ColumnType::Json | ColumnType::Jsonb | ColumnType::Hstore) {
         return Some(expr.clone());
     }
     let Codec::Temporal { logical } = temporal_codec(column)? else {
@@ -866,7 +943,7 @@ fn is_generic_json(col: &Column, model: &Model) -> bool {
     {
         return true;
     }
-    matches!(col.col_type, ColumnType::Json | ColumnType::Jsonb)
+    matches!(col.col_type, ColumnType::Json | ColumnType::Jsonb | ColumnType::Hstore)
         && !super::has_json::has_json_decls(&model.body).iter().any(|decl| decl.column == col.name)
 }
 
@@ -1001,6 +1078,17 @@ mod tests {
         assert!(Logical::Duration.index_reads_logical());
         assert!(Logical::Duration.attributes_read_logical());
         assert_eq!(Logical::Duration.stored_ty(), Ty::Int);
+    }
+
+    #[test]
+    fn hstore_text_is_read_only_as_postgresql_prints_it() {
+        for text in ["", r#""a"=>"1""#, r#""a"=>"1", "b"=>NULL"#, r#""q\"\\"=>"x, \"y\"=>z", "ř"=>" ""#] {
+            assert!(hstore_reads(text), "{text}");
+        }
+        for text in ["a=>1", "nonsense", r#""a"=>"1","b"=>"2""#, r#""a" => "1""#, r#""a"=>"1"#, r#""a"=>null"#, r#""a""#] {
+            assert!(!hstore_reads(text), "{text}");
+        }
+        assert!(hstore_reads(&hstore_text(r#"{"a":1,"b":null,"c":"\"\\"}"#).unwrap()));
     }
 
     #[test]

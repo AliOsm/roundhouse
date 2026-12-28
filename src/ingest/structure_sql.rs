@@ -158,6 +158,11 @@ fn dispatch_statement(
         return;
     }
 
+    if starts_with_ci(stmt, "CREATE EXTENSION") {
+        record_extension(stmt, schema);
+        return;
+    }
+
     // No `schema.rb` equivalent for any of these — skipped silently,
     // same as the schema.rb walker skips `SET`/`SELECT`/etc. it never
     // sees in the first place.
@@ -167,7 +172,6 @@ fn dispatch_statement(
         "CREATE TRIGGER",
         "CREATE SEQUENCE",
         "ALTER SEQUENCE",
-        "CREATE EXTENSION",
         "CREATE SCHEMA",
         "COMMENT ON",
         "GRANT",
@@ -212,6 +216,34 @@ fn dispatch_statement(
         return;
     }
     record_unmodeled(gaps, seen_heads, file, &head);
+}
+
+/// `CREATE EXTENSION [IF NOT EXISTS] hstore [WITH] [SCHEMA s] …`, recorded as schema.rb's `enable_extension "s.hstore"`
+/// is, so the emitted PostgreSQL DDL creates it before a column of its type. Its schema is created too, as the dump's
+/// own `CREATE SCHEMA` does, but for the two every database has. Only hstore: the DDL names no other extension's type,
+/// and boot runs it at every start, where the server's role may not create what the dump lists.
+fn record_extension(stmt: &str, schema: &mut Schema) {
+    let Some(rest) = strip_prefix_ci(stmt, "CREATE EXTENSION") else { return };
+    let rest = rest.trim_start();
+    let rest = strip_prefix_ci(rest, "IF NOT EXISTS").unwrap_or(rest).trim_start();
+    let Some((name, end)) = read_ident(rest, 0) else { return };
+    let name = if rest.starts_with('"') { name } else { name.to_ascii_lowercase() };
+    if name != "hstore" || schema.extensions.iter().any(|e| e.name.as_str() == name) {
+        return;
+    }
+    let options = &rest[end..];
+    // As written: the DDL names it unquoted, so a quoted one keeps its quotes.
+    let in_schema = top_level_words(options).iter().find(|(_, word)| word == "SCHEMA").and_then(|(at, word)| {
+        let named = options[at + word.len()..].trim_start();
+        read_ident(named, 0).map(|(_, end)| &named[..end])
+    });
+    if let Some(written) = in_schema {
+        let holder = super::schema::extension_schema(written);
+        if !matches!(holder.as_str(), "public" | "pg_catalog") && !schema.schemas.iter().any(|s| s.as_str() == holder) {
+            schema.schemas.push(Symbol::from(holder));
+        }
+    }
+    schema.extensions.push(crate::schema::Extension { name: Symbol::from(name), schema: in_schema.map(Symbol::from) });
 }
 
 fn record_unmodeled(gaps: &mut Vec<IngestError>, seen_heads: &mut HashSet<String>, file: &str, head: &str) {
@@ -396,6 +428,7 @@ fn parse_column_def(
     let element_phrase = type_phrase.trim_end().strip_suffix("[]").map(str::trim_end);
     let array = element_phrase.is_some();
     let col_type = resolve_column_type(element_phrase.unwrap_or(type_phrase), enum_types)
+        .filter(|resolved| !(array && *resolved == ColumnType::Hstore))
         .ok_or_else(|| unsupported_col(file, table, &col_name, type_phrase))?;
     let default = if array { default.and_then(|literal| array_default_json(&literal, &col_type)) } else { default };
     let generated_text_compatible = has_nonportable_text_source_type(type_phrase, enum_types)
@@ -564,6 +597,7 @@ fn resolve_column_type(type_phrase: &str, enum_types: &HashSet<String>) -> Optio
         "bytea" => ColumnType::Binary,
         "json" => ColumnType::Json,
         "jsonb" => ColumnType::Jsonb,
+        "hstore" => ColumnType::Hstore,
         "uuid" => ColumnType::Uuid,
         "inet" | "cidr" | "macaddr" | "macaddr8" => ColumnType::String { limit: None },
         // Same column as schema.rb `t.interval`, including `interval(6)`.
@@ -1805,6 +1839,7 @@ CREATE INDEX widgets_payload_idx ON widgets USING public.gin (payload);"#;
         assert!(matches!(resolve_column_type("bigint", &enums), Some(ColumnType::BigInt)));
         assert!(matches!(resolve_column_type("json", &enums), Some(ColumnType::Json)));
         assert!(matches!(resolve_column_type("jsonb", &enums), Some(ColumnType::Jsonb)));
+        assert!(matches!(resolve_column_type("public.hstore", &enums), Some(ColumnType::Hstore)));
         assert!(matches!(resolve_column_type("uuid", &enums), Some(ColumnType::Uuid)));
         assert!(matches!(resolve_column_type("interval", &enums), Some(ColumnType::Interval)));
         assert!(matches!(resolve_column_type("interval(6)", &enums), Some(ColumnType::Interval)));
