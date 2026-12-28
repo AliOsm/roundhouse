@@ -232,6 +232,10 @@ fn extract_prefilter(rr: &ResolvedRegex) -> Option<RegexPrefilter> {
                 i = (i + 2).min(n);
                 continue;
             }
+            if b == b'[' {
+                // Nested character class (e.g. `[[a-z]&&[^c]]`): decline extraction.
+                return None;
+            }
             if b == b']' {
                 in_class = false;
             }
@@ -305,12 +309,11 @@ fn extract_prefilter(rr: &ResolvedRegex) -> Option<RegexPrefilter> {
             continue;
         }
         if b == b'(' {
-            // Decline prefilter extraction if the pattern uses inline option
-            // modifiers (`(?i)`, `(?-i)`, `(?m:...)`, etc.) which can alter
-            // case sensitivity or whitespace handling outside the group.
+            // Decline prefilter extraction for inline option modifiers (`(?i)`,
+            // `(?-i)`, `(?m:...)`) or any `(?...)` construct not explicitly handled.
             if i + 2 < n
                 && bytes[i + 1] == b'?'
-                && matches!(bytes[i + 2], b'i' | b'm' | b'x' | b'a' | b'd' | b'u' | b'-')
+                && !matches!(bytes[i + 2], b':' | b'<' | b'=' | b'!' | b'>')
             {
                 return None;
             }
@@ -380,11 +383,13 @@ fn extract_prefilter(rr: &ResolvedRegex) -> Option<RegexPrefilter> {
             continue;
         };
 
-        // Check if this single atom is made optional by `?`, `*`, or `{0,...}`.
+        // Check if this single atom is made optional by `?`, `*`, `{0,...}`, or `{,n}`.
         let optional = next_i < n
             && (bytes[next_i] == b'?'
                 || bytes[next_i] == b'*'
-                || (bytes[next_i] == b'{' && next_i + 1 < n && bytes[next_i + 1] == b'0'));
+                || (bytes[next_i] == b'{'
+                    && next_i + 1 < n
+                    && (bytes[next_i + 1] == b'0' || bytes[next_i + 1] == b',')));
         if optional {
             if !cur.is_empty() {
                 runs.push(std::mem::take(&mut cur));
@@ -1438,6 +1443,11 @@ fn collect_local_data_info(lc: &LibraryClass) -> (HashSet<String>, HashSet<Strin
 fn memoize_pure_scan_class_methods(lc: &mut LibraryClass) {
     let class_name = lc.name.0.as_str().to_string();
     let (data_fields, data_consts) = collect_local_data_info(lc);
+    let class_consts: HashSet<String> = lc
+        .constants
+        .iter()
+        .map(|(cname, _)| cname.as_str().to_string())
+        .collect();
     let mut pure_names: HashSet<String> = HashSet::default();
     let mut changed = true;
     while changed {
@@ -1446,7 +1456,14 @@ fn memoize_pure_scan_class_methods(lc: &mut LibraryClass) {
             if m.receiver != MethodReceiver::Class || pure_names.contains(m.name.as_str()) {
                 continue;
             }
-            if is_memoizable_pure_class_method(m, &class_name, &pure_names, &data_fields, &data_consts) {
+            if is_memoizable_pure_class_method(
+                m,
+                &class_name,
+                &pure_names,
+                &data_fields,
+                &data_consts,
+                &class_consts,
+            ) {
                 pure_names.insert(m.name.as_str().to_string());
                 changed = true;
             }
@@ -1489,8 +1506,10 @@ fn memoize_pure_scan_class_methods(lc: &mut LibraryClass) {
         let prelude_src = format!(
             "def self.__rh_p\n\
                __rh_pm = ::Fiber[:__rh_pure_memo]\n\
+               __rh_pk = nil\n\
                if __rh_pm\n\
-                 __rh_hit = ::ActiveSupport._rh_pure_memo_get(__rh_pm, :{tag_sym}, {args_array_src})\n\
+                 __rh_pk = {args_array_src}\n\
+                 __rh_hit = ::ActiveSupport._rh_pure_memo_get(__rh_pm, :{tag_sym}, __rh_pk)\n\
                  return __rh_hit unless __rh_hit.equal?(::ActiveSupport::RH_PURE_MEMO_MISS)\n\
                end\n\
              end\n"
@@ -1498,7 +1517,7 @@ fn memoize_pure_scan_class_methods(lc: &mut LibraryClass) {
         let epilogue_src = format!(
             "def self.__rh_e\n\
                __rh_res = RH_PURE_MEMO_BODY_PLACEHOLDER\n\
-               ::ActiveSupport._rh_pure_memo_put(__rh_pm, :{tag_sym}, {args_array_src}, __rh_res) if __rh_pm\n\
+               ::ActiveSupport._rh_pure_memo_put(__rh_pm, :{tag_sym}, __rh_pk, __rh_res) if __rh_pm\n\
                __rh_res\n\
              end\n"
         );
@@ -1586,6 +1605,7 @@ fn is_memoizable_pure_class_method(
     pure_names: &HashSet<String>,
     data_fields: &HashSet<String>,
     data_consts: &HashSet<String>,
+    class_consts: &HashSet<String>,
 ) -> bool {
     if m.block_param.is_some() || m.has_anonymous_block || m.unsupported_formals.is_some() {
         return false;
@@ -1597,7 +1617,7 @@ fn is_memoizable_pure_class_method(
     if !ok_params {
         return false;
     }
-    expr_is_pure(&m.body, class_name, pure_names, data_fields, data_consts)
+    expr_is_pure(&m.body, class_name, pure_names, data_fields, data_consts, class_consts)
 }
 
 fn expr_is_pure(
@@ -1606,6 +1626,7 @@ fn expr_is_pure(
     pure_names: &HashSet<String>,
     data_fields: &HashSet<String>,
     data_consts: &HashSet<String>,
+    class_consts: &HashSet<String>,
 ) -> bool {
     match &*e.node {
         ExprNode::Ivar { .. }
@@ -1622,43 +1643,55 @@ fn expr_is_pure(
             }
         }
         ExprNode::Const { path } => {
-            let head = path.first().map(|s| s.as_str()).unwrap_or("");
+            let head = path.iter().map(|s| s.as_str()).find(|s| !s.is_empty()).unwrap_or("");
             if matches!(head, "Db" | "ActiveRecord" | "Time" | "Date" | "ENV" | "File" | "IO" | "Dir" | "Random" | "SecureRandom" | "Current" | "Rails" | "Kernel" | "Object") {
                 return false;
             }
         }
         ExprNode::Send { recv, method, .. } => {
             let m = method.as_str();
-            let pure_ctor = m == "new"
-                && matches!(
-                    recv,
-                    Some(r) if matches!(
-                        &*r.node,
-                        ExprNode::Const { path } if path.last().is_some_and(|s| {
-                            let name = s.as_str();
-                            data_consts.contains(name)
-                                || matches!(name, "Set" | "String" | "Array" | "Hash" | "Regexp")
-                        })
-                    )
-                );
-            let allowed = (m != "new" && PURE_METHODS.contains(&m))
-                || pure_ctor
-                || data_fields.contains(m)
-                || (recv.is_none() && pure_names.contains(m))
-                || matches!(
-                    recv,
-                    Some(r) if matches!(&*r.node, ExprNode::Const { path } if path.first().is_some_and(|s| s.as_str() == class_name))
-                        && pure_names.contains(m)
-                );
-            if !allowed {
-                return false;
+            if let Some(r) = recv
+                && let ExprNode::Const { path } = &*r.node
+            {
+                let segs: Vec<&str> = path
+                    .iter()
+                    .map(|s| s.as_str())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                let joined = segs.join("::");
+                let is_self_class = joined == class_name;
+                let is_local_const = segs.len() == 1 && class_consts.contains(segs[0]);
+                let is_local_data = segs.len() == 1 && data_consts.contains(segs[0]);
+                let is_known_pure_const =
+                    matches!(segs.as_slice(), ["Regexp"] | ["ActiveSupport"]);
+                let is_pure_ctor_target = is_local_data
+                    || matches!(segs.as_slice(), ["Set"] | ["String"] | ["Array"] | ["Hash"] | ["Regexp"]);
+                let allowed = if m == "new" {
+                    is_pure_ctor_target
+                } else if is_self_class {
+                    pure_names.contains(m)
+                } else if is_known_pure_const || is_local_const {
+                    PURE_METHODS.contains(&m) || data_fields.contains(m)
+                } else {
+                    false
+                };
+                if !allowed {
+                    return false;
+                }
+            } else {
+                let allowed = (m != "new" && PURE_METHODS.contains(&m))
+                    || data_fields.contains(m)
+                    || (recv.is_none() && pure_names.contains(m));
+                if !allowed {
+                    return false;
+                }
             }
         }
         _ => {}
     }
     let mut ok = true;
     e.node.for_each_child(&mut |c| {
-        if ok && !expr_is_pure(c, class_name, pure_names, data_fields, data_consts) {
+        if ok && !expr_is_pure(c, class_name, pure_names, data_fields, data_consts, class_consts) {
             ok = false;
         }
     });
