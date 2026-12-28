@@ -26,6 +26,12 @@ use crate::ident::{ClassId, Symbol};
 use crate::span::Span;
 use crate::ty::Ty;
 
+/// `ActionDispatch::Routing::RouteSet::RESERVED_OPTIONS`, which name no query parameter.
+const RESERVED: [&str; 15] = [
+    "host", "protocol", "port", "subdomain", "domain", "tld_length", "trailing_slash", "anchor", "params", "only_path", "script_name",
+    "original_script_name", "relative_url_root", "user", "password",
+];
+
 /// The controller method answering the request's path parameters with
 /// `default_url_options`' segments laid over them.
 pub(crate) const OVERLAY: &str = "url_options_path_parameters";
@@ -173,21 +179,36 @@ pub fn apply_route_param_recall(app: &mut App) {
     }
     let helpers: HashMap<String, Helper> = super::lower_routes_to_library_functions(app)
         .into_iter()
-        .filter_map(|f| {
+        .map(|f| {
             let params: Vec<_> = f.params.iter().filter(|p| !p.keyword && !p.rest).collect();
-            (!params.is_empty()).then(|| {
+            {
                 let names = params.iter().map(|p| p.name.as_str().to_string()).collect();
                 let required = params.iter().map(|p| p.default.is_none()).collect();
                 let (written, scoped) = routes.remove(f.name.as_str()).unwrap_or_default();
                 (f.name.as_str().to_string(), Helper { names, required, written, scoped })
-            })
+            }
         })
         .collect();
     if helpers.is_empty() {
         return;
     }
-    let segments: HashSet<String> = helpers.values().flat_map(|h| h.names.iter().cloned()).collect();
-    let defaults = url_defaults(app, &segments);
+    let mut segments: HashSet<String> = helpers.values().flat_map(|h| h.names.iter().cloned()).collect();
+    let mut defaults = url_defaults(app, &segments);
+    // What an options hash gives beside the segments is the query of every URL it goes into.
+    let queried: HashSet<String> = defaults
+        .values()
+        .filter_map(|d| match d {
+            UrlDefaults::Read { map, .. } => Some(map.iter()),
+            _ => None,
+        })
+        .flatten()
+        .filter(|(key, entry)| matches!(entry, Entry::Plain(_)) && !segments.contains(key) && !RESERVED.contains(&key.as_str()))
+        .map(|(key, _)| key.clone())
+        .collect();
+    if !queried.is_empty() {
+        segments.extend(queried);
+        defaults = url_defaults(app, &segments);
+    }
     let overlaid = add_overlays(app, &defaults, &segments);
     let provided = |name: &ClassId| -> Vec<String> {
         match defaults.get(name) {
@@ -267,12 +288,25 @@ fn bind(helper: &Helper, args: &[Expr], ctx: &Context, span: Span) -> Option<Vec
         }
     }
     let count = helper.names.iter().filter(|n| n.as_str() != "format").count();
+    let written = |n: &str| rest.iter().any(|(k, _)| matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == n));
+    let query: Vec<(Expr, Expr)> = ctx
+        .provided
+        .iter()
+        .filter(|n| !helper.names.contains(n) && !written(n))
+        .map(|n| (Expr::new(span, ExprNode::Lit { value: Literal::Sym { value: Symbol::from(n.as_str()) } }), recalled_if_any(n, ctx.recall, span)))
+        .collect();
+    let queried = !query.is_empty();
+    rest.extend(query);
     if positional.len() >= count && named.is_empty() {
-        return None;
+        return queried.then(|| {
+            let mut args = positional.to_vec();
+            args.push(Expr::new(options.map_or(span, |o| o.span), ExprNode::Hash { entries: rest, kwargs: true }));
+            args
+        });
     }
     let fewer = positional.len() < count;
     let given = |n: &str| ctx.provided.iter().any(|p| p == n);
-    if positional.is_empty() && named.is_empty() && !helper.required.contains(&true) && !helper.written.iter().any(|n| given(n) || helper.scoped.contains(n)) {
+    if !queried && positional.is_empty() && named.is_empty() && !helper.required.contains(&true) && !helper.written.iter().any(|n| given(n) || helper.scoped.contains(n)) {
         return None;
     }
     let open: Vec<&str> = helper
@@ -313,8 +347,8 @@ fn bind(helper: &Helper, args: &[Expr], ctx: &Context, span: Span) -> Option<Vec
         .take(filled)
         .map(|s| s.unwrap_or_else(|| Expr::new(span, ExprNode::Lit { value: Literal::Nil })))
         .collect();
-    if let Some(options) = options.filter(|_| !rest.is_empty()) {
-        out.push(Expr::new(options.span, ExprNode::Hash { entries: rest, kwargs: true }));
+    if !rest.is_empty() {
+        out.push(Expr::new(options.map_or(span, |o| o.span), ExprNode::Hash { entries: rest, kwargs: true }));
     }
     Some(out)
 }

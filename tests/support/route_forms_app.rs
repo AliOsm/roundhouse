@@ -863,7 +863,7 @@ pub const OPTIONAL: &str = r##"/here 200 /notes /notes /pl/notes /pl/notes/1 /no
 /en/here 200 /en/notes /notes /pl/notes /pl/notes/1 /notes/1 /en/notes/1 /pl/notes/1 /pl/notes/1?page=2 /pl/notes/1.json /pl/notes/1/edit http://127.0.0.1/pl/notes/1 /topics /fr/topics /topics/4 /fr/topics/4 /fr/topics/4/posts/5 /fr/topics/4/posts/5 /topics/4/posts /p/osx /x/p/osx /icon/red/of/a /icon/of/a /icon/red/of/a
 /there 200 /notes /notes /pl/notes /pl/notes/1 /notes/1 /notes/1 /pl/notes/1 /pl/notes/1?page=2 /pl/notes/1.json /pl/notes/1/edit http://127.0.0.1/pl/notes/1 /topics /fr/topics /topics/4 /fr/topics/4 /fr/topics/4/posts/5 /fr/topics/4/posts/5 /topics/4/posts /p/osx /x/p/osx /icon/red/of/a /icon/of/a /icon/red/of/a
 /fr/there 200 /notes /notes /pl/notes /pl/notes/1 /notes/1 /notes/1 /pl/notes/1 /pl/notes/1?page=2 /pl/notes/1.json /pl/notes/1/edit http://127.0.0.1/pl/notes/1 /topics /fr/topics /fr/topics/4 /fr/topics/4 /fr/topics/4/posts/5 /fr/topics/4/posts/5 /fr/topics/4/posts /p/osx /x/p/osx /icon/red/of/a /icon/of/a /icon/red/of/a
-/own 200 /pl/notes /notes /en/notes /pl/notes/7 /en/notes/7 /pl/notes/7/edit
+/own 200 /pl/notes /notes /en/notes /pl/notes/7 /en/notes/7 /pl/notes/7/edit /plains?locale=pl /plains?locale=pl&q=1 /plains/2?locale=pl /plains/2 /plains?locale=fr http://127.0.0.1/plains?locale=pl
 "##;
 
 pub const OPTIONAL_SCRIPT: &str = r##"%w[/here /en/here /there /fr/there /own].each do |path|
@@ -900,7 +900,8 @@ end
 "##)
         .write("app/controllers/own_links_controller.rb", r##"class OwnLinksController < ActionController::Base
   def index
-    render plain: [notes_path, notes_path(nil), notes_path("en"), note_path(7), note_path("en", 7), edit_note_path(7)].join(" ")
+    render plain: [notes_path, notes_path(nil), notes_path("en"), note_path(7), note_path("en", 7), edit_note_path(7),
+                   plains_path, plains_path(q: 1), plain_path(2), plain_path(2, locale: nil), plains_path(locale: "fr"), plains_url].join(" ")
   end
 
   def default_url_options
@@ -925,6 +926,7 @@ end
       get "/", to: "links#index", as: :front
     end
   end
+  resources :plains, only: [:index, :show]
   get "icon(/:color)/of/:name", to: "links#index", as: :icon
 end
 "##)
