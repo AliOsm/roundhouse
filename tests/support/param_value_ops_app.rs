@@ -6,6 +6,8 @@ const CONTROLLER: &str = r##"class ReturnsController < ApplicationController
   def lists
     loan = params[:loan]
     loan[:rows].map! { |row| row["copies"] = 1 if row["copies"].to_i > 1; row }
+    kept = loan[:ids].dup.delete_if { |id| id == "1" }.size
+    years = loan[:ids].dup.map! { Time.at(0) }.first.utc.year
     ranked = []
     start = loan[:ids].size
     loan[:ids].each.with_index(1) { |id, rank| ranked << "#{rank}#{id}" }
@@ -15,7 +17,9 @@ const CONTROLLER: &str = r##"class ReturnsController < ApplicationController
       (loan[:ids] & ["2"]).join("+"),
       (loan[:ids] | ["4"]).join("+"),
       loan[:rows].map { |row| row[:copies] }.join("+"),
-      ranked.join("+")
+      ranked.join("+"),
+      kept,
+      years
     ].join(",")
   end
 
@@ -26,7 +30,7 @@ const CONTROLLER: &str = r##"class ReturnsController < ApplicationController
   def files
     names = params[:loan][:files].map(&:original_filename)
     params[:loan][:files].each { |file| names << File.basename(file.original_filename, ".*") }
-    render plain: [names.join("+"), params[:loan][:files].first.content_type].join(",")
+    render plain: names.join("+")
   end
 
   def text
@@ -52,7 +56,7 @@ got = [
   probe(:files, { "files" => [file] }),
   probe(:text, { "files" => "a.txt" })
 ]
-want = ["1+3,2,1+2+3+4,1+1,11+22+33+31+42+53", "3,true", "a.txt+a,text/plain", "raised"]
+want = ["1+3,2,1+2+3+4,1+1,11+22+33+31+42+53,2,1970", "3,true", "a.txt+a", "raised"]
 raise got.inspect unless got == want
 puts "param value ops passed"
 "##;

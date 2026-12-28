@@ -6463,6 +6463,7 @@ fn param_value_method(method: &Symbol, block_ret: Option<&Ty>) -> Option<Ty> {
         "map" | "collect" | "flat_map" | "filter_map" => {
             Ty::Array { elem: std::sync::Arc::new(block_ret.cloned().unwrap_or(Ty::Untyped)) }
         }
+        "map!" | "collect!" if block_ret.is_some() => Ty::Array { elem: std::sync::Arc::new(block_ret.cloned().unwrap_or(Ty::Untyped)) },
         "keys" => Ty::Array { elem: std::sync::Arc::new(Ty::Str) },
         "values" | "to_a" => Ty::Array { elem: std::sync::Arc::new(pv()) },
         "size" | "length" | "count" | "to_i" => Ty::Int,
@@ -6472,17 +6473,14 @@ fn param_value_method(method: &Symbol, block_ret: Option<&Ty>) -> Option<Ty> {
         "to_s" | "join" => Ty::Str,
         "to_sym" => Ty::Sym,
         "tap" | "dup" | "freeze" | "compact_blank" => pv(),
-        // A list's own, raising for another shape as Ruby does.
-        "map!" | "collect!" | "select!" | "reject!" | "keep_if" | "delete_if" if block_ret.is_some() => maybe_pv(),
-        // `each.with_index(1) { … }` answers what `each` walks.
-        "with_index" if block_ret.is_some() => pv(),
+        // Not `select!`/`reject!`: Rails' Parameters answer themselves where the Hash emitted for them answers nil.
+        "keep_if" | "delete_if" if block_ret.is_some() => pv(),
         "&" | "|" => Ty::Untyped,
         // Not an Array: a JSON body's number answers these too.
         "-" => Ty::Untyped,
         "between?" => Ty::Bool,
-        // An uploaded file's.
-        "original_filename" | "content_type" => Ty::Str,
-        "tempfile" => Ty::Untyped,
+        // Not an uploaded file's `content_type` or `tempfile`: the part parsed here has a type Rails leaves nil, and no whole Tempfile.
+        "original_filename" => Ty::Str,
         "!" => Ty::Bool,
         "inspect" | "to_json" => Ty::Str,
         _ => return None,
