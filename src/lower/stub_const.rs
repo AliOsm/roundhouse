@@ -167,10 +167,12 @@ fn insert_stack(app: &mut App, path: &[Symbol]) -> bool {
         if lc.name.0.as_str() != owner_name {
             continue;
         }
-        let written = lc.constants().enumerate().find(|(_, (n, _))| n == name).map(|(i, (_, value))| (i, value.span));
-        if let Some((i, span)) = written {
-            let value = at_span(stack_value(path), span);
-            lc.constants.insert(i + 1, (stack, value));
+        let written = lc.constants().find(|(n, _)| n == name).map(|(_, value)| (value.span, value.cold().macro_step));
+        if let Some((span, step)) = written {
+            // Written where the constant is, so it goes right behind it.
+            let mut value = at_span(stack_value(path), span);
+            crate::expr::ExprCold::update(&mut value.cold, |cold| cold.macro_step = step);
+            lc.add_constant(stack, value);
             return true;
         }
     }

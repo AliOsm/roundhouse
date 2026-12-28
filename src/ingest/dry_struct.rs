@@ -140,9 +140,9 @@ pub(super) fn lower_dry_structs(app: &mut App, sources: &[crate::span::SourceFil
             Ok(classes) if diags.is_empty() => {
                 let mut methods = Vec::new();
                 let mut generated = Vec::new();
-                for c in classes {
+                for mut c in classes {
+                    generated.extend(c.take_constants());
                     methods.extend(c.methods);
-                    generated.extend(c.constants);
                 }
                 built.insert(name.to_string(), (methods, generated, defaults));
             }
@@ -424,7 +424,6 @@ fn inline_attributes_from(app: &mut App, parent_of: &HashMap<String, Option<Stri
             if let Some(at) = at {
                 lc.remove_calls(&[at]);
             }
-            crate::class_body::record(&mut app.library_classes[ci]);
         }
     }
 }

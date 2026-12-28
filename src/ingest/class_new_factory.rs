@@ -67,7 +67,7 @@ pub(super) fn constant_classes(
         else {
             continue;
         };
-        ran.take_walked(includes, unknown_calls);
+        ran.take_walked(constants, includes, unknown_calls);
         out.push((
             name,
             LibraryClass {
@@ -75,7 +75,6 @@ pub(super) fn constant_classes(
                 parent_span: node_span(&parent_node, file),
                  ran,
                 methods,
-                constants,
                 conditional_definitions,
                 ..LibraryClass::new(id)
             },

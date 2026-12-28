@@ -366,7 +366,7 @@ pub(crate) fn file_of_class(c: &LibraryClass) -> Option<FileId> {
         .chain(c.include_spans().map(|span| span.file))
         // An `include` a pass dropped is still listed. Ahead of the methods, which a gem's hook may have copied in.
         // Not a call: a class a gem only reopens to `prepend` to (devise's `RouteSet`) is Rails' to call, which the shake does not see.
-        .chain(c.ran.own_listed_spans().map(|span| span.file))
+        .chain(c.ran.own_spans().map(|span| span.file))
         .chain(c.constants().map(|(_, value)| value.span.file))
         .chain(c.methods.iter().map(|m| m.body.span.file))
         .find(|file| file.0 != 0)

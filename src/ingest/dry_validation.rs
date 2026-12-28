@@ -1969,7 +1969,7 @@ fn parse_methods(owner: &str, source: &str) -> Option<Vec<crate::dialect::Method
 fn parse_expr(source: &str) -> Option<Expr> {
     let wrapped = format!("class DryValidationExpr\n  X = {source}\nend\n");
     let classes = parse_classes(&wrapped)?;
-    classes.into_iter().next()?.constants.into_iter().next().map(|(_, v)| v)
+    classes.first()?.constants().next().map(|(_, value)| value.clone())
 }
 
 /// `Dry::Schema::Lowered`'s methods: name, definition, the ones it calls.

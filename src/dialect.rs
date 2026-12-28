@@ -1346,12 +1346,10 @@ pub struct LibraryClass {
     #[serde(default, skip_serializing_if = "Span::is_synthetic")]
     pub parent_span: Span,
     /// What this opening ran, in run order: see [`crate::class_body`].
-    /// Empty for a class with no source body of its own. A pass that
-    /// gives a class a constant or class variable written in source follows it with `class_body::record` or `record_at`.
-    /// It holds the class object's own `@x` and `@@x` writes itself
-    /// (`ran.variables()`): methods inherit, but an `@x` does not. It holds
-    /// the calls no other list takes too (`LibraryClass::calls`), and the
-    /// includes (`LibraryClass::includes`).
+    /// It holds the class's constants (`LibraryClass::constants`), the class
+    /// object's own `@x` and `@@x` writes (`ran.variables()`): methods
+    /// inherit, but an `@x` does not. It holds the calls no other list takes
+    /// too (`LibraryClass::calls`), and the includes (`LibraryClass::includes`).
     #[serde(default, skip_serializing_if = "crate::class_body::ClassBody::is_empty")]
     pub ran: crate::class_body::ClassBody,
     /// All instance + class methods in the class. `attr_reader` /
@@ -1386,13 +1384,6 @@ pub struct LibraryClass {
     /// instantiated it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<LibraryClassOrigin>,
-    /// Class-level constant definitions (`NAME = <expr>`), in source
-    /// order. Carried from a controller's / model's class body so refs
-    /// like `ApplicationController::TAG_FILTER_COOKIE` or
-    /// `Story::COMMENTABLE_DAYS` resolve. Emitted before the methods.
-    /// Most synthesized classes have none.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub constants: Vec<(Symbol, Expr)>,
     /// Class-body `if` / `unless` statements whose branches define
     /// methods. See [`ConditionalDefinitions`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1414,7 +1405,6 @@ impl LibraryClass {
             nullable_columns: Vec::new(),
             unopened_name_segments: Vec::new(),
             origin: None,
-            constants: Vec::new(),
             conditional_definitions: Vec::new(),
         }
     }
@@ -1459,11 +1449,19 @@ impl LibraryClass {
 
     /// The class's constants, each a name and its value, in run order.
     pub fn constants(&self) -> impl DoubleEndedIterator<Item = &(Symbol, Expr)> + Clone + '_ {
-        self.constants.iter()
+        self.ran.constants()
+    }
+
+    /// The constants the file wrote outside the class (`ExprCold::file_level`),
+    /// then the class's own, each in run order: of one name, the last is the
+    /// one the class's code finds.
+    pub fn constants_own_last(&self) -> impl Iterator<Item = &(Symbol, Expr)> + '_ {
+        let of = |file: bool| self.constants().filter(move |(_, value)| value.cold().file_level == file);
+        of(true).chain(of(false))
     }
 
     pub fn constants_mut(&mut self) -> impl DoubleEndedIterator<Item = &mut (Symbol, Expr)> + '_ {
-        self.constants.iter_mut()
+        self.ran.constants_mut()
     }
 
     pub fn constant_at(&self, index: usize) -> &(Symbol, Expr) {
@@ -1483,9 +1481,21 @@ impl LibraryClass {
         self.constants().cloned().collect()
     }
 
+    /// One more constant, placed by where it is written.
+    pub fn add_constant(&mut self, name: Symbol, value: Expr) {
+        self.ran.add_constant(name, value);
+    }
+
+    /// Drops the constants, and answers them.
+    pub fn take_constants(&mut self) -> Vec<(Symbol, Expr)> {
+        let constants = self.cloned_constants();
+        self.ran.retain_constants(|_| false);
+        constants
+    }
+
     /// Keeps the constants `keep` answers for.
     pub fn retain_constants(&mut self, keep: impl FnMut(&(Symbol, Expr)) -> bool) {
-        self.constants.retain(keep);
+        self.ran.retain_constants(keep);
     }
 
     /// The modules this opening includes.

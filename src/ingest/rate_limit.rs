@@ -945,17 +945,15 @@ pub(super) fn install_boot_stores(
                     blocked.insert(name);
                 } else {
                     carried.push(value.span);
-                    object.constants.push((name, value));
+                    object.ran.push_constant(name, value);
                 }
             }
-            crate::class_body::record(object);
         } else {
             carried.extend(constants.iter().map(|(_, value)| value.span));
-            let mut object = LibraryClass { constants,
+            app.library_classes.push(LibraryClass {
+                ran: crate::class_body::ClassBody::of_constants(constants),
                 ..LibraryClass::new(crate::ident::ClassId(Symbol::from("Object")))
-            };
-            crate::class_body::record(&mut object);
-            app.library_classes.push(object);
+            });
         }
     }
     (blocked, carried)

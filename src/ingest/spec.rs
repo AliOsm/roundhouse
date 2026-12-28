@@ -1297,7 +1297,7 @@ fn merged_support_module(modules: &[LibraryClass], name: &ClassId) -> Option<Lib
         }
         for (constant, value) in later.constants() {
             merged.retain_constants(|(c, _)| c != constant);
-            merged.constants.push((constant.clone(), value.clone()));
+            merged.ran.push_constant(constant.clone(), value.clone());
         }
         merged.include_missing(later);
     }

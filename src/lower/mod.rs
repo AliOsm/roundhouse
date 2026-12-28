@@ -1684,13 +1684,13 @@ pub(crate) fn for_each_sided_hook_body(
         }
     }
     for lc in &mut app.library_classes {
-        let crate::dialect::LibraryClass { name, methods, constants, ran, .. } = lc;
+        let crate::dialect::LibraryClass { name, methods, ran, .. } = lc;
         let f = &mut |e: &mut crate::expr::Expr| f(Some(&*name), None, e);
         for method in methods.iter_mut() {
             visit_param_defaults(&mut method.params, f);
             f(&mut method.body);
         }
-        for (_name, value) in constants.iter_mut() {
+        for (_name, value) in ran.constants_mut() {
             f(value);
         }
         for statement in ran.held_mut() {
@@ -1705,13 +1705,13 @@ pub(crate) fn for_each_sided_hook_body(
     // compiled to `undefined method 'presence' for an instance of
     // String`: a body that ships has to be walked.
     if let Some(lc) = &mut app.rails_application {
-        let crate::dialect::LibraryClass { name, methods, constants, ran, .. } = lc;
+        let crate::dialect::LibraryClass { name, methods, ran, .. } = lc;
         let f = &mut |e: &mut crate::expr::Expr| f(Some(&*name), None, e);
         for method in methods.iter_mut() {
             visit_param_defaults(&mut method.params, f);
             f(&mut method.body);
         }
-        for (_name, value) in constants.iter_mut() {
+        for (_name, value) in ran.constants_mut() {
             f(value);
         }
         for statement in ran.held_mut() {
@@ -2362,8 +2362,8 @@ mod body_root_tests {
         // Config ingest filters class-body DSL. The walker still owns every
         // LibraryClass field, including roots supplied by later passes.
         let config = app.rails_application.as_mut().unwrap();
-        config.constants.push((crate::ident::Symbol::from("ITEM"),
-            Expr::new(crate::span::Span::synthetic(), ExprNode::Lit { value: Literal::Int { value: 32 } })));
+        config.add_constant(crate::ident::Symbol::from("ITEM"),
+            Expr::new(crate::span::Span::synthetic(), ExprNode::Lit { value: Literal::Int { value: 32 } }));
         config.add_call(Expr::new(crate::span::Span::synthetic(),
             ExprNode::Lit { value: Literal::Int { value: 33 } }));
         let hooks = ["11", "12", "13", "14", "15", "16", "17", "18",

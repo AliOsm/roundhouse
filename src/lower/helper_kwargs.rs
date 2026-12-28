@@ -111,7 +111,7 @@ pub fn apply_helper_kwarg_positional_lowering(app: &mut App) -> Vec<crate::diagn
                     lc.methods
                         .iter_mut()
                         .map(|m| &mut m.body)
-                        .chain(lc.constants.iter_mut().map(|(_, v)| v))
+                        .chain(lc.ran.constants_mut().map(|(_, v)| v))
                 }));
             for body in bodies {
                 rewrite_class_and_instance(body, &class_params, &instance_params, &mut diagnostics);

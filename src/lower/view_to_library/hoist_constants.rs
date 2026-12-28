@@ -449,6 +449,7 @@ pub(crate) fn hoist_pure_helper_constants(lcs: &mut [LibraryClass]) {
         for m in &mut lc.methods {
             hoist_in_expr(&mut m.body, &mut minted, &mut order, &mut used);
         }
-        lc.constants.extend(order);
+        // One may be built from those before it, and none reads a constant the class writes.
+        lc.ran.prepend_constants(order);
     }
 }

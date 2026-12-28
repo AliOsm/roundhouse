@@ -224,9 +224,9 @@ pub(super) fn lower_dry_initializers(app: &mut App, sources: &[crate::span::Sour
             Ok(classes) if diags.is_empty() => {
                 let mut methods = Vec::new();
                 let mut generated = Vec::new();
-                for c in classes {
+                for mut c in classes {
+                    generated.extend(c.take_constants());
                     methods.extend(c.methods);
-                    generated.extend(c.constants);
                 }
                 built.insert(name.clone(), (methods, generated, defaults));
             }

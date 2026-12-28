@@ -118,13 +118,11 @@ fn root_constants(expr: &mut Expr) {
 fn opening(name: String, includes: Vec<Include>, constants: Vec<(Symbol, Expr)>, unknown_calls: Vec<Expr>) -> LibraryClass {
     let mut ran = crate::class_body::ClassBody::of_calls(unknown_calls);
     ran.take_includes(includes);
-    let mut opening = LibraryClass {
-        constants,
+    ran.add_constants(constants);
+    LibraryClass {
         ran,
         ..LibraryClass::new(ClassId(Symbol::from(name)))
-    };
-    crate::class_body::record(&mut opening);
-    opening
+    }
 }
 
 fn is_opening(lc: &LibraryClass) -> bool {
@@ -240,8 +238,7 @@ pub(super) fn settle(app: &mut App) {
             .flatten();
         match factory {
             Some(factory) => {
-                factory.constants.append(&mut lc.constants);
-                crate::class_body::record(factory);
+                factory.ran.add_constants(lc.take_constants());
             }
             None => {
                 lc.origin = None;

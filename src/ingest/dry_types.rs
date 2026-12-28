@@ -815,9 +815,8 @@ pub(super) fn add_constants(lc: &mut LibraryClass, constants: Vec<(Symbol, Expr)
         if span.file == lc.parent_span.file {
             value.span = span;
         }
-        lc.constants.push((name, value));
+        lc.add_constant(name, value);
     }
-    crate::class_body::record(lc);
 }
 
 /// `value` coerced or checked as `ty` says, raising `Dry::Struct::Error`.

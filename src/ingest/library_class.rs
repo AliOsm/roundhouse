@@ -299,12 +299,11 @@ pub fn class_eval_openings(source: &[u8], file: &str) -> IngestResult<Vec<ClassE
             Ok(body) => body,
             Err(_) => continue,
         };
-        ran.take_walked(includes, unknown_calls);
+        ran.take_walked(constants, includes, unknown_calls);
         let (bare_constants, rooted_constants) = constant_reads(&statements.as_node());
         let opening = LibraryClass {
              ran,
             methods,
-            constants,
             conditional_definitions,
             ..LibraryClass::new(owner)
         };
@@ -610,7 +609,7 @@ fn ingest_file_beside(
     let hoisted = classes
         .iter_mut()
         .filter(|class| class.name.0.as_str() == model)
-        .flat_map(|class| std::mem::take(&mut class.constants))
+        .flat_map(|class| class.take_constants())
         .filter(|(_, value)| written.iter().any(|(start, end)| (*start..*end).contains(&value.span.start)))
         .collect();
     // What the model's body nests is the caller's (`nested_under`), as is the model itself.
@@ -982,7 +981,7 @@ fn ingest_library_classes_impl(
                         expr.node.for_each_child_mut(&mut root_constants);
                     }
                     root_constants(&mut value);
-                    class.constants.push((Symbol::from(name), value));
+                    class.add_constant(Symbol::from(name), value);
                     data_constants.insert(stmt.location().start_offset());
                     own_constants.insert(stmt.location().start_offset());
                 }
@@ -1007,11 +1006,8 @@ fn ingest_library_classes_impl(
                     for call in reopening.ran.calls_mut() {
                         call.decisions |= crate::expr::REPLAYED_CLASS_BODY;
                     }
-                    class.constants.extend(reopening.constants);
                     class.ran.insert(reopening.ran.into_statements());
                 }
-                crate::class_body::record(&mut class);
-                class.constants.sort_by_key(|(_, value)| value.span.start);
                 let count = class.constant_count();
                 if let Some(crate::dialect::LibraryClassOrigin::DataDefine { class_constant_start, .. }) = &mut class.origin {
                     *class_constant_start = (first_class_constant < count).then_some(first_class_constant);
@@ -1096,8 +1092,7 @@ fn ingest_library_classes_impl(
             return Ok(super::top_level_mixins::openings(&root, file, &[]));
         }
         let mut holder = file_constants_holder(file, &file_constants);
-        holder.constants = file_constants;
-        crate::class_body::record(&mut holder);
+        holder.ran.add_constants(file_constants);
         return Ok(vec![holder]);
     }
     if !file_constants.is_empty() {
@@ -1109,13 +1104,16 @@ fn ingest_library_classes_impl(
         // or call time (invariant 6).
         super::file_constant_hoist::ensure_safe(file, &file_constants, &out, &factories)?;
         if let Some(host) = out.first_mut().or_else(|| factories.first_mut()) {
-            if let Some(crate::dialect::LibraryClassOrigin::DataDefine { class_constant_start: Some(start), .. }) = &mut host.origin {
-                *start += file_constants.len();
+            for (_, value) in &mut file_constants {
+                crate::expr::ExprCold::update(&mut value.cold, |cold| cold.file_level = true);
             }
-            let mut consts = file_constants;
-            consts.extend(std::mem::take(&mut host.constants));
-            host.constants = consts;
-            crate::class_body::record(host);
+            if let Some(crate::dialect::LibraryClassOrigin::DataDefine { class_constant_start: Some(start), .. }) = &mut host.origin {
+                // It counts the constants ahead of the class's own.
+                *start += file_constants.len();
+                host.ran.prepend_constants(file_constants);
+            } else {
+                host.ran.add_constants(file_constants);
+            }
         }
     }
     if file_level {
@@ -1296,11 +1294,10 @@ fn data_block_classes(
         let DeclBody { includes, mut ran, methods, constants, unknown_calls, class_body_calls: _, class_attributes: _, noted: _, conditional_definitions } =
             walk_decl_body_with_visibility(block.body(), &name, file, DeclBodyMode::Instance, &visibility)?;
         debug_assert!(includes.is_empty() && constants.is_empty() && unknown_calls.is_empty());
-        ran.take_includes(includes);
+        ran.take_walked(constants, includes, unknown_calls);
         out.push(LibraryClass {
              ran,
             methods,
-            constants,
             conditional_definitions,
             ..LibraryClass::new(name)
         });
@@ -1422,7 +1419,7 @@ fn data_class(statement: &ruby_prism::Node<'_>, scope: Option<&ClassId>, file: &
             call.decisions |= crate::expr::REPLAYED_CLASS_BODY;
         }
     }
-    ran.take_walked(includes, unknown_calls);
+    ran.take_walked(constants, includes, unknown_calls);
     Ok(Some(LibraryClass {
          ran,
         methods,
@@ -1432,7 +1429,6 @@ fn data_class(statement: &ruby_prism::Node<'_>, scope: Option<&ClassId>, file: &
             class_constant_start: None,
             superclass_of: None,
         }),
-        constants,
         conditional_definitions,
         ..LibraryClass::new(owner)
     }))
@@ -2018,7 +2014,7 @@ pub(super) fn library_class_and_struct_base(
         .map(|(members, keyword_init)| struct_base_class(&owner, members, *keyword_init))
         .or(data_base);
     take_class_ivar_initializers(&mut unknown_calls).into_iter().for_each(|write| ran.take(write));
-    ran.take_walked(includes, unknown_calls);
+    ran.take_walked(constants, includes, unknown_calls);
     Ok((
         LibraryClass {
             parent,
@@ -2031,7 +2027,6 @@ pub(super) fn library_class_and_struct_base(
             },
              ran,
             methods,
-            constants,
             conditional_definitions,
             ..LibraryClass::new(owner)
         },
@@ -3482,9 +3477,8 @@ fn struct_constant_class(owner: &ClassId, spec: StructConstant<'_>, file: &str) 
     if spec.body.is_some() {
         let body = walk_decl_body(spec.body, &id, file, DeclBodyMode::Instance)?;
         class.methods.extend(body.methods);
-        class.constants.extend(body.constants);
         class.ran = body.ran;
-        class.ran.take_walked(body.includes, body.unknown_calls);
+        class.ran.take_walked(body.constants, body.includes, body.unknown_calls);
     }
     Ok(base.into_iter().chain([class]).collect())
 }
@@ -3545,12 +3539,11 @@ pub(super) fn library_class_from_module_node_with_scope(
     take_class_ivar_initializers(&mut unknown_calls).into_iter().for_each(|write| ran.take(write));
     let mut methods = methods;
     drop_followed_autoload_registrations(module, &mut methods);
-    ran.take_walked(includes, unknown_calls);
+    ran.take_walked(constants, includes, unknown_calls);
     Ok(LibraryClass {
         is_module: true,
          ran,
         methods,
-        constants,
         conditional_definitions,
         ..LibraryClass::new(owner)
     })
@@ -6116,8 +6109,9 @@ fn walk_decl_body_hosted<'pr>(
                 let wrapped = format!("class RoundhouseClassEval\n{source}\nend\n");
                 let (parsed, _) = super::prism::scope(|| super::ingest_library_classes(wrapped.as_bytes(), file));
                 let mut classes = parsed?;
-                let Some(class) = classes.pop() else { continue };
-                (wrapped, (class.include_entries().cloned().collect(), class.ran.calls().cloned().collect(), class.methods, class.constants))
+                let Some(mut class) = classes.pop() else { continue };
+                let constants = class.take_constants();
+                (wrapped, (class.include_entries().cloned().collect(), class.ran.calls().cloned().collect(), class.methods, constants))
             }
         };
         // The string's `included` blocks, at their offsets in it, and a span inside the loop's own for them and the
@@ -10992,15 +10986,13 @@ fn mutates_constant(e: &Expr, name: &str) -> bool {
 /// the factory constant: Ruby defines them while the block runs, before
 /// `X = Data.define(…)` assigns. `data_factory::collect` refuses a name the
 /// owner writes too; one two blocks write is refused here.
-fn hoist_block_constants(lc: &mut LibraryClass, constants: Vec<super::data_factory::BlockConstant>, file: &str) -> IngestResult<()> {
-    for (factory, name, value) in constants {
+fn hoist_block_constants(lc: &mut LibraryClass, constants: Vec<(Symbol, Expr)>, file: &str) -> IngestResult<()> {
+    for (name, value) in constants {
         if lc.constants().any(|(n, _)| *n == name) {
             return Err(IngestError::Unsupported { file: file.into(), message: format!("constant `{name}` written in two Data.define blocks is not modeled") });
         }
-        let at = lc.constants().position(|(n, _)| *n == factory).unwrap_or(lc.constant_count());
-        lc.constants.insert(at, (name, value));
+        lc.add_constant(name, value);
     }
-    crate::class_body::record(lc);
     Ok(())
 }
 

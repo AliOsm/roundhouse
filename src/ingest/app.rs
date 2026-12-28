@@ -2753,7 +2753,7 @@ end
         if !methods.is_empty() {
             app.rails_application = Some(crate::dialect::LibraryClass {
                 methods,
-                constants,
+                ran: crate::class_body::ClassBody::of_constants(constants),
                 ..crate::ingest::rails_application_class()
             });
         }
@@ -18495,8 +18495,8 @@ fn lift_read_framework_settings<V: Vfs + ?Sized>(vfs: &V, dir: &Path, app: &mut 
             constants.push_str(&format!("{slot} = []\n"));
         }
     }
-    if let Ok(mut synth) = crate::runtime_src::parse_module_constant_exprs(&constants) {
-        rails_application.constants.append(&mut synth);
+    if let Ok(synth) = crate::runtime_src::parse_module_constant_exprs(&constants) {
+        rails_application.ran.add_constants(synth);
     }
 }
 

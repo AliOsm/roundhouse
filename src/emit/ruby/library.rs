@@ -15847,6 +15847,8 @@ fn emit_library_class_decl_inner(
             || !in_place_freezes.is_empty()
             || (lc.data_define().is_some() && lc.has_constants()))
         && !app.controllers.iter().any(|controller| controller.name == lc.name);
+    // By number, as `eager` and `deferred` name them.
+    let constants: Vec<&(Symbol, Expr)> = lc.constants().collect();
     let (mut eager, mut deferred, initializers_call_self) = partition_deferred_constants(lc);
     let load_time_bodies = !deferred.is_empty();
     if ordered_body {
@@ -16195,9 +16197,8 @@ fn emit_library_class_decl_inner(
     let in_block = |span: &crate::span::Span| app.in_included_block(&lc.name, *span);
     // The one order of the body, whichever file or list has the item (`crate::class_body`).
     let ran = crate::class_body::RunOrder { file: model_file, body: &lc.ran };
-    let mut body: Vec<_> = eager.iter().map(|&i| {
-        (ran.place_of(&lc.constant_at(i).1), BodyItem::Constant(i, &lc.constant_at(i).1))
-    }).collect();
+    let mut body: Vec<_> = ran.constants().enumerate().filter(|(i, _)| eager.contains(i))
+        .map(|(i, (place, (_, value)))| (place, BodyItem::Constant(i, value))).collect();
     body.extend(lc.ran.variables().filter(|init| {
         // Source-ordered bodies interleave only real `@ivar` and `@@cvar` writes; keep
         // synthetic mattr/cattr `@@` seeds on the partitioned path below.
@@ -16301,8 +16302,8 @@ fn emit_library_class_decl_inner(
         body_requires.extend(paths.iter().filter_map(|p| resolve(p, true)));
     }
     for &i in &deferred {
-        body_requires.extend(resolve_all(&lc.constant_at(i).1, true));
-        if let Some(factory) = lifted_data_factory_in(lc, lc.constant_at(i).0.as_str(), app, classes, factories) {
+        body_requires.extend(resolve_all(&constants[i].1, true));
+        if let Some(factory) = lifted_data_factory_in(lc, constants[i].0.as_str(), app, classes, factories) {
             for (_, fc_val) in factory.constants() {
                 let (load_reqs, stored_reqs) = resolve_factory_const(fc_val, factory);
                 body_requires.extend(load_reqs);
@@ -16445,7 +16446,7 @@ fn emit_library_class_decl_inner(
             BodyItem::Constant(c, value) => {
                 *at < ran.place_at(span.start)
                     && value.span.file == span.file
-                    && readers.get(lc.constant_at(*c).0.as_str()).is_some_and(|r| r.contains(require))
+                    && readers.get(constants[*c].0.as_str()).is_some_and(|r| r.contains(require))
             }
             _ => false,
         });
@@ -16509,7 +16510,7 @@ fn emit_library_class_decl_inner(
     // the narrowed visibility while earlier statements keep the original one.
     let visibility_body_file = body_file
         .or(model_file)
-        .or_else(|| eager.first().map(|&i| lc.constant_at(i).1.span.file))
+        .or_else(|| eager.first().map(|&i| constants[i].1.span.file))
         .or_else(|| (!lc.parent_span.is_synthetic()).then_some(lc.parent_span.file))
         .or_else(|| lc.include_entries().find_map(|include| include.source()).map(|s| s.file))
         .or_else(|| lc.methods.iter().find(|m| !m.name_span.is_synthetic()).map(|m| m.name_span.file));
@@ -16612,7 +16613,7 @@ fn emit_library_class_decl_inner(
         let reqs = match item {
             BodyItem::Constant(i, expr) => {
                 let mut reqs = resolve_all(expr, true);
-                if let Some(factory) = lifted_data_factory_in(lc, lc.constant_at(*i).0.as_str(), app, classes, factories) {
+                if let Some(factory) = lifted_data_factory_in(lc, constants[*i].0.as_str(), app, classes, factories) {
                     for (_, fc_val) in factory.constants() {
                         let (load_reqs, stored_reqs) = resolve_factory_const(fc_val, factory);
                         reqs.extend(load_reqs);
@@ -16639,7 +16640,7 @@ fn emit_library_class_decl_inner(
         let earlier: BTreeSet<&String> = body[..p]
             .iter()
             .filter_map(|(_, item)| match item {
-                BodyItem::Constant(i, _) => readers.get(lc.constant_at(*i).0.as_str()),
+                BodyItem::Constant(i, _) => readers.get(constants[*i].0.as_str()),
                 _ => None,
             })
             .flatten()
@@ -17005,7 +17006,7 @@ fn emit_library_class_decl_inner(
     // had them. `emit_deferred_constants` renders that tail.
     let render_constants = |s: &mut String, which: &[usize]| {
         for &i in which {
-            let (cname, value) = lc.constant_at(i);
+            let (cname, value) = constants[i];
             let own = lc.data_class_constant(i);
             let scope = if data_block && !own { "::" } else { "" };
             nested.borrow_mut().write_expr(s, depth, lc, value);
@@ -17521,7 +17522,7 @@ fn emit_library_class_decl_inner(
     //   run AFTER `deferred` so the constant is already defined.
     let remaining_inits = |init: &Expr| !ordered_body || !source_ordered_initializer(init);
     let deferred_const_names: crate::det::HashSet<&str> =
-        deferred.iter().map(|&idx| lc.constant_at(idx).0.as_str()).collect();
+        deferred.iter().map(|&idx| constants[idx].0.as_str()).collect();
     let owner_segments: Vec<&str> = lc.name.0.as_str().split("::").collect();
     fn is_const_named(expr: &Expr, want: &str) -> bool {
         let ExprNode::Const { path } = &*expr.node else { return false };
