@@ -43,7 +43,7 @@ fn from_modules<'a>(app: &'a App, modules: Vec<ClassId>, name: &str) -> Option<&
             if let Some(found) = module.methods.iter().find(|m| instance(m, name)) {
                 return Some(found);
             }
-            pending.extend(module.includes.iter().cloned());
+            pending.extend(module.includes().cloned());
         }
         seen.push(id);
     }
@@ -65,7 +65,7 @@ fn defined<'a>(app: &'a App, class: &ClassId, name: &str) -> Option<&'a MethodDe
         } else {
             let class = app.library_classes.iter().find(|lc| !lc.is_module && lc.name == id)?;
             let own = class.methods.iter().find(|m| instance(m, name));
-            if let Some(found) = own.or_else(|| from_modules(app, class.includes.clone(), name)) {
+            if let Some(found) = own.or_else(|| from_modules(app, class.includes().cloned().collect(), name)) {
                 return Some(found);
             }
             at = class.parent.clone();
