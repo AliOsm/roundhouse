@@ -165,6 +165,8 @@ pub struct ParamsSpec {
     /// map holds it as written, so only there does the key's type take
     /// it in (`field_ty`); the record keeps the request's String.
     pub defaulted: BTreeMap<Symbol, Vec<Ty>>,
+    /// Keys only a `ps[:k] = v` adds, with what each writes: fields on the ruby family alone (`carry_nested`).
+    pub added: BTreeMap<Symbol, Vec<Ty>>,
     pub wants_assign: bool,
 }
 
@@ -279,6 +281,19 @@ impl ParamsSpecs {
     pub fn carry_nested(&mut self, on: bool, warn: bool) {
         for spec in &mut self.specs {
             spec.ruby_values = on;
+            // As a merge's key: never read from the request, and given to the model only once written.
+            for (key, tys) in if on { std::mem::take(&mut spec.added) } else { BTreeMap::new() } {
+                if !spec.fields.contains(&key) && !spec.nested_candidates.iter().any(|c| c.name == key) {
+                    spec.fields.push(key.clone());
+                    spec.merged_only.insert(key.clone());
+                }
+                let written = spec.written.entry(key).or_default();
+                for ty in tys {
+                    if !written.contains(&ty) {
+                        written.push(ty);
+                    }
+                }
+            }
             for candidate in spec.nested_candidates.clone() {
                 if on {
                     if !spec.fields.contains(&candidate.name) {
@@ -465,6 +480,9 @@ pub(crate) fn field_ty(spec: &ParamsSpec, field: &Symbol) -> Ty {
         other => vec![other],
     };
     for ty in written {
+        if *ty == Ty::Untyped {
+            return Ty::Untyped;
+        }
         if !variants.contains(ty) {
             variants.push(ty.clone());
         }
@@ -817,9 +835,9 @@ fn literal_key(key: &Expr) -> Option<Symbol> {
     }
 }
 
-// An unknown type is not widened into the field: its RBS would no longer say what the record holds.
-fn written_ty(value: &Expr) -> Option<Ty> {
-    value.ty.clone().filter(|ty| !ty.mentions_unknown())
+/// What a write stores, untyped where that is not known: only the ruby family's record takes it.
+fn written_ty(value: &Expr) -> Ty {
+    value.ty.clone().filter(|ty| !ty.mentions_unknown()).unwrap_or(Ty::Untyped)
 }
 
 fn report_params_write(span: Span, controller: &ClassId, class: &ClassId, why: &str, strict: bool) {
@@ -857,9 +875,7 @@ fn rewrite_params_writes_with(
         let why = if !spec.ruby_values {
             Some("is not lowered on this target, whose record fields keep the type the request delivers (the Ruby, JRuby and Spinel trees assign it)")
         } else if field.is_none() {
-            Some("names no permitted key, and the record has a slot only per permitted key")
-        } else if written_ty(value).is_none() {
-            Some("stores a value whose type is not known, and the record's field must carry it")
+            Some("names a key that is not written out, and the record has a slot only per key")
         } else if !matches!(&*recv.node, ExprNode::Var { .. } | ExprNode::Ivar { .. }) {
             Some("writes through a receiver that is not a local or an instance variable")
         } else {
@@ -930,8 +946,8 @@ fn scan_lookup_demand(controllers: &[Controller], specs: &mut ParamsSpecs) {
                 }
                 if let Some((recv, key, value)) = params_write(expr) {
                     let class = sources.class(recv, specs);
-                    if let (Some(class), Some(key), Some(ty)) = (class, literal_key(key), written_ty(value)) {
-                        written.push((class, key, ty));
+                    if let (Some(class), Some(key)) = (class, literal_key(key)) {
+                        written.push((class, key, written_ty(value)));
                     }
                 }
                 // A permit that names the key itself makes it a request key for the spec every call shares.
@@ -1159,7 +1175,8 @@ fn scan_lookup_demand(controllers: &[Controller], specs: &mut ParamsSpecs) {
     }
     for (class, key, ty) in written {
         if let Some(spec) = specs.specs.iter_mut().find(|spec| spec.class_id == class) {
-            let tys = spec.written.entry(key).or_default();
+            let permitted = spec.fields.contains(&key) || spec.nested_candidates.iter().any(|c| c.name == key);
+            let tys = if permitted { &mut spec.written } else { &mut spec.added }.entry(key).or_default();
             if !tys.contains(&ty) {
                 tys.push(ty);
             }
@@ -1430,6 +1447,7 @@ pub fn specs_from_lists(lists: &[(Symbol, Vec<Symbol>)]) -> ParamsSpecs {
                 nested_fields: BTreeMap::new(),
                 written: BTreeMap::new(),
                 merged_only: Default::default(),
+                added: BTreeMap::new(),
                 defaulted: BTreeMap::new(),
                 wants_assign: false,
             })
@@ -1497,6 +1515,7 @@ fn record(
                 nested_fields: BTreeMap::new(),
                 written: BTreeMap::new(),
                 merged_only: Default::default(),
+                added: BTreeMap::new(),
                 defaulted: BTreeMap::new(),
                 wants_assign: false,
             });
