@@ -74,10 +74,9 @@ pub(super) fn constant_classes(
                 parent: Some(ClassId(Symbol::from(parent))),
                 parent_span: node_span(&parent_node, file),
                  ran,
-                methods,
                 conditional_definitions,
                 ..LibraryClass::new(id)
-            },
+            }.with_methods(methods),
         ));
     }
     out
@@ -391,7 +390,7 @@ fn collect_const_index(app: &App) -> ConstIndex {
         add_binding_with_prefixes(&mut known_bindings, name);
         if name.trim_start_matches("::") == "Class"
             && (lc.has_calls()
-                || lc.methods.iter().any(|m| {
+                || lc.methods().any(|m| {
                     (m.receiver == MethodReceiver::Class && m.name.as_str() == "new")
                         || (m.receiver == MethodReceiver::Instance
                             && m.name.as_str() == "initialize")
@@ -483,7 +482,7 @@ fn collect_const_index(app: &App) -> ConstIndex {
             &mut assigned_const_paths,
             &mut mutated_simple_consts,
         );
-        for m in &lc.methods {
+        for m in lc.methods() {
             count_const_writes_in_expr(
                 &m.body,
                 &lc.name,
@@ -613,8 +612,7 @@ fn base_defines_class_method(app: &App, base: &ClassId, attr: &Symbol) -> bool {
         for lc in &app.library_classes {
             if lc.name.0.as_str().trim_start_matches("::") == name {
                 if lc
-                    .methods
-                    .iter()
+                    .methods()
                     .any(|m| m.receiver == MethodReceiver::Class && m.name == *attr)
                 {
                     return true;
@@ -652,8 +650,7 @@ pub(super) fn expand_class_method_factories(
     let has_candidate_factory = app.library_classes.iter().any(|lc| {
         !lc.is_module
             && lc
-                .methods
-                .iter()
+                .methods()
                 .any(|m| looks_like_factory_method_shape(m))
     });
     if !has_candidate_factory {
@@ -667,7 +664,7 @@ pub(super) fn expand_class_method_factories(
         if lc.is_module {
             continue;
         }
-        for m in &lc.methods {
+        for m in lc.methods() {
             if m.receiver == MethodReceiver::Class {
                 *class_method_def_counts
                     .entry((lc.name.clone(), m.name.clone()))
@@ -684,7 +681,7 @@ pub(super) fn expand_class_method_factories(
         .filter(|(_, lc)| !lc.is_module)
         .flat_map(|(lc_idx, lc)| {
             let counts = &class_method_def_counts;
-            lc.methods.iter().filter_map(move |m| {
+            lc.methods().filter_map(move |m| {
                 if counts.get(&(lc.name.clone(), m.name.clone())) != Some(&1)
                     || lc.conditional_definitions.iter().any(|cd| cd.contains(m))
                 {
@@ -771,7 +768,7 @@ pub(super) fn expand_class_method_factories(
         if base_lc.is_module || base_lc.name != spec.base {
             continue;
         }
-        let Some(factory_method_idx) = base_lc.methods.iter().position(|m| {
+        let Some(factory_method_idx) = base_lc.methods().position(|m| {
             m.receiver == MethodReceiver::Class
                 && m.name == spec.factory_method
                 && m.name_span == spec.method_name_span
@@ -785,7 +782,7 @@ pub(super) fn expand_class_method_factories(
                 .or_insert_with(|| base_defines_class_method(app, &spec.base, attr));
         }
 
-        let base_span = app.library_classes[spec.base_opening_idx].methods[factory_method_idx]
+        let base_span = app.library_classes[spec.base_opening_idx].method_at(factory_method_idx)
             .name_span;
 
         for attr in &spec.attrs {
@@ -805,7 +802,7 @@ pub(super) fn expand_class_method_factories(
         // Rewrite `Base.factory(param)` in the exact opening that defines it to
         // static AOT dispatch over the materialized subclasses, saving the original
         // factory body so Ruby/JRuby targets keep dynamic Class.new(self) freshness.
-        let fm = &mut app.library_classes[spec.base_opening_idx].methods[factory_method_idx];
+        let fm = app.library_classes[spec.base_opening_idx].method_at_mut(factory_method_idx);
         let original_body = fm.body.clone();
         let span = fm.body.span;
         let mut branch = build_not_implemented_raise(
@@ -912,9 +909,8 @@ pub(super) fn expand_class_method_factories(
             new_classes.push(LibraryClass {
                 parent: Some(spec.base.clone()),
                 parent_span: site.span,
-                methods,
                 ..LibraryClass::new(site.sub_id.clone())
-            });
+            }.with_methods(methods));
         }
     }
 
@@ -945,7 +941,7 @@ pub(super) fn expand_class_method_factories(
             .iter_mut()
             .filter(|lc| !lc.is_module && lc.name == base)
         {
-            for im in &mut base_lc.methods {
+            for im in base_lc.methods_mut() {
                 if im.receiver != MethodReceiver::Instance {
                     continue;
                 }
@@ -1103,7 +1099,7 @@ fn collect_proven_descendants(
         openings.iter().any(|m| {
             m.has_calls()
                 || !m.conditional_definitions.is_empty()
-                || m.methods.iter().any(|md| {
+                || m.methods().any(|md| {
                     md.receiver == MethodReceiver::Class
                         && matches!(md.name.as_str(), "included" | "prepended" | "extended")
                 })
@@ -1119,8 +1115,7 @@ fn collect_proven_descendants(
                 return false;
             }
             if lc
-                .methods
-                .iter()
+                .methods()
                 .any(|m| m.receiver == MethodReceiver::Class && m.name == *attr)
             {
                 return false;
@@ -1197,11 +1192,10 @@ pub(crate) fn install_aot_base_attrs(app: &mut App) {
             .find(|lc| !lc.is_module && lc.name == base)
         {
             let already = base_lc
-                .methods
-                .iter()
+                .methods()
                 .any(|m| m.receiver == MethodReceiver::Class && m.name == attr);
             if !already {
-                base_lc.methods.push(MethodDef {
+                base_lc.add_method(MethodDef {
                     name: attr,
                     receiver: MethodReceiver::Class,
                     visibility: MethodVisibility::Public,
@@ -1239,7 +1233,7 @@ pub(crate) fn restore_runtime_fallbacks(app: &mut App, target: BuildTarget) {
             .iter_mut()
             .filter(|lc| !lc.is_module && lc.name == fb.base)
         {
-            if let Some(m) = base_lc.methods.iter_mut().find(|m| {
+            if let Some(m) = base_lc.methods_mut().find(|m| {
                 m.receiver == fb.receiver
                     && m.name == fb.method
                     && (fb.name_span.is_synthetic() || m.name_span == fb.name_span)
@@ -1256,8 +1250,7 @@ pub(crate) fn restore_runtime_fallbacks(app: &mut App, target: BuildTarget) {
                 .filter(|lc| !lc.is_module && lc.name == fb.base)
             {
                 if let Some(m) = base_lc
-                    .methods
-                    .iter_mut()
+                    .methods_mut()
                     .find(|m| m.receiver == fb.receiver && m.name == fb.method)
                 {
                     m.body = fb.original_body.clone();

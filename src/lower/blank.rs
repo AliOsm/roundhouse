@@ -96,7 +96,7 @@ pub(crate) fn apply_blank_lowering_for(app: &mut App, target: BuildTarget) -> Ve
     let mut defs = AppDefinitions::collect(app, matches!(target, BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Spinel));
     // Not on CRuby, whose Array, Hash and Relation answer it, nor for an app whose own class may be the receiver.
     defs.asks_compact_blank_at_runtime = target == BuildTarget::Spinel
-        && !app.library_classes.iter().flat_map(|c| &c.methods).any(|m| m.name.as_str() == "compact_blank")
+        && !app.library_classes.iter().flat_map(|c| c.methods()).any(|m| m.name.as_str() == "compact_blank")
         && !app.models.iter().flat_map(|m| m.methods()).any(|m| m.name.as_str() == "compact_blank");
     let mut diags = Vec::new();
 
@@ -329,7 +329,7 @@ fn chain_declares(app: &App, model: &ClassId, names: &[&str]) -> bool {
             return true;
         }
         let as_class = app.library_classes.iter().find(|lc| same(&lc.name));
-        if as_class.is_some_and(|lc| lc.methods.iter().any(|method| names.contains(&method.name.as_str()))) {
+        if as_class.is_some_and(|lc| lc.methods().any(|method| names.contains(&method.name.as_str()))) {
             return true;
         }
         at = as_model.and_then(|m| m.parent.clone()).or_else(|| as_class.and_then(|lc| lc.parent.clone()));
@@ -440,7 +440,7 @@ impl AppDefinitions {
             }
         }
         for lc in &app.library_classes {
-            for method in &lc.methods {
+            for method in lc.methods() {
                 note(lc.name.0.as_str(), method.name.as_str());
             }
         }
@@ -458,7 +458,7 @@ impl AppDefinitions {
         let a_module_answers_nil = app
             .library_classes
             .iter()
-            .any(|lc| lc.is_module && lc.methods.iter().any(|method| method.name.as_str() == "nil?"));
+            .any(|lc| lc.is_module && lc.methods().any(|method| method.name.as_str() == "nil?"));
         let records = if runtime_strings && !a_module_answers_nil {
             app.models
                 .iter()

@@ -534,12 +534,12 @@ pub(super) fn lower(app: &mut crate::App, sources: &[SourceFile]) -> IngestResul
     let ran: HashSet<(String, String)> = owns.iter().filter(|(n, _)| done.contains(*n)).flat_map(|(_, o)| o.expanded.iter().cloned()).collect();
     for lc in app.library_classes.iter_mut().filter(|c| done.contains(c.name.0.as_str())) {
         let class = lc.name.0.as_str().to_string();
-        lc.methods.retain(|m| !(m.receiver == crate::dialect::MethodReceiver::Class && ran.contains(&(class.clone(), m.name.as_str().to_string()))));
+        lc.retain_methods(|m| !(m.receiver == crate::dialect::MethodReceiver::Class && ran.contains(&(class.clone(), m.name.as_str().to_string()))));
     }
     // The hook's declarations are expanded into each includer; replayed, `klass.attributes` has no gem to answer it.
     let unhook: HashSet<String> = owns.iter().filter(|(n, _)| done.contains(*n)).flat_map(|(_, o)| o.hooked.iter().cloned()).collect();
     for lc in app.library_classes.iter_mut().filter(|c| c.is_module && unhook.contains(c.name.0.as_str())) {
-        lc.methods.retain(|m| !(m.receiver == crate::dialect::MethodReceiver::Class && m.name.as_str() == "included"));
+        lc.retain_methods(|m| !(m.receiver == crate::dialect::MethodReceiver::Class && m.name.as_str() == "included"));
     }
     // The rewrite reads `each_serializer:` by its spelling, not from where it is written: a name another
     // namespace also defines (`Admin::ItemSerializer` beside `ItemSerializer`) may be that one, so it stays the gem's.
@@ -2258,22 +2258,23 @@ fn install(class: &mut LibraryClass, src: &str, span: Span, root: bool, inherits
         expr.span = if matches!(&*expr.node, ExprNode::Const { .. }) { Span::synthetic() } else { span };
         expr.node.for_each_child_mut(&mut |child| mark(child, span));
     }
-    let mut methods = parsed.remove(0).methods;
+    let mut methods = parsed.remove(0).take_methods();
     for method in &mut methods {
         mark(&mut method.body, span);
         method.name_span = span;
     }
-    class.methods.append(&mut methods);
+    class.add_methods(std::mem::take(&mut methods));
     // The classes the source nests in the serializer (`AmsArray`), the program's beside it.
     for nested in &mut parsed {
-        for method in &mut nested.methods {
+        for method in nested.methods_mut() {
             mark(&mut method.body, span);
             method.name_span = span;
         }
     }
     // An own `initialize`'s `super` is the gem's constructor, which `ams_initialize` is here: it writes the class's
     // own ivars, so each class types its record apart.
-    for method in class.methods.iter_mut().filter(|m| !inherits_initialize && m.name.as_str() == "initialize" && m.receiver == crate::dialect::MethodReceiver::Instance) {
+    let class_name = class.name.clone();
+    for method in class.methods_mut().filter(|m| !inherits_initialize && m.name.as_str() == "initialize" && m.receiver == crate::dialect::MethodReceiver::Instance) {
         let params: Vec<Symbol> = method.params.iter().map(|p| p.name.clone()).collect();
         fn bare_super(e: &Expr) -> bool {
             let mut found = matches!(&*e.node, ExprNode::Super { args: None, .. });
@@ -2284,7 +2285,7 @@ fn install(class: &mut LibraryClass, src: &str, span: Span, root: bool, inherits
         if method.params.iter().any(|p| p.keyword || p.rest || p.forwarding) && bare_super(&method.body) {
             return Err(IngestError::Unsupported {
                 file: "<active_model_serializers>".into(),
-                message: format!("ActiveModel::Serializer subset: {}'s `initialize` hands a keyword or splat on through `super`", class.name.0),
+                message: format!("ActiveModel::Serializer subset: {}'s `initialize` hands a keyword or splat on through `super`", class_name.0),
             });
         }
         fn rewrite(e: &mut Expr, params: &[Symbol]) {

@@ -70,7 +70,7 @@ pub(super) fn splice(app: &mut App, carriers: &[ConcernClassMethodSpans]) {
 
     // The module keeps its own copy, unreachable but still typed.
     for lc in app.library_classes.iter_mut().filter(|lc| catalog.contains_key(&lc.name)) {
-        for method in lc.methods.iter_mut().filter(|m| m.receiver == MethodReceiver::Class && wanted.contains(&m.name)) {
+        for method in lc.methods_mut().filter(|m| m.receiver == MethodReceiver::Class && wanted.contains(&m.name)) {
             fold_unwritten_ivars(&mut method.body, &written);
         }
     }

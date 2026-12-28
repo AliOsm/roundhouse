@@ -628,7 +628,7 @@ impl Reader<'_> {
         let session_response = spec_type.as_deref() == Some("request")
             && !lets.iter().any(|(n, _, _)| n == "response")
             && !defs.iter().any(|d| d.name.as_str() == "response")
-            && !included.iter().any(|lc| lc.methods.iter().any(|m| m.name.as_str() == "response"));
+            && !included.iter().any(|lc| lc.methods().any(|m| m.name.as_str() == "response"));
         let ctx = Ctx { described: described.as_deref(), custom_matchers: &self.config.custom_matchers, session_response };
         let rewrite = |e: &Expr| -> Result<Expr, String> { desugar(e, &ctx) };
         let mut helpers = Vec::new();
@@ -1291,9 +1291,9 @@ fn merged_support_module(modules: &[LibraryClass], name: &ClassId) -> Option<Lib
     let mut openings = modules.iter().filter(|lc| &lc.name == name);
     let mut merged = openings.next()?.clone();
     for later in openings {
-        for method in &later.methods {
-            merged.methods.retain(|m| !(m.name == method.name && m.receiver == method.receiver));
-            merged.methods.push(method.clone());
+        for method in later.methods() {
+            merged.retain_methods(|m| !(m.name == method.name && m.receiver == method.receiver));
+            merged.add_method(method.clone());
         }
         for (constant, value) in later.constants() {
             merged.retain_constants(|(c, _)| c != constant);
@@ -1329,7 +1329,7 @@ fn splice_helper_defs(module: &mut TestModule, defs: &[MethodDef], included: &[L
             }
             // Not Object's where an included module defines the name: Ruby finds the module first, and the next
             // round of `splice_test_helpers` takes its method.
-            if included.iter().any(|lc| lc.methods.iter().any(|m| m.receiver == MethodReceiver::Instance && m.name == def.name)) {
+            if included.iter().any(|lc| lc.methods().any(|m| m.receiver == MethodReceiver::Instance && m.name == def.name)) {
                 continue;
             }
             referenced_names(&def.body, &mut names);
