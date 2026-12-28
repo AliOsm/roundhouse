@@ -29,6 +29,9 @@ pub(super) fn resolve(app: &mut App) {
                     }
                 }
                 aliases.insert(name, target);
+            } else {
+                // Written again as something else: what it holds is no module this knows.
+                aliases.remove(&name);
             }
         }
     }

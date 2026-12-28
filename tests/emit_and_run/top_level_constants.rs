@@ -140,6 +140,16 @@ fn a_files_alias_does_not_stand_in_for_the_classs_own_module() {
     );
 }
 
+// Ruby raises `TypeError` for what `Alias` holds last.
+#[test]
+fn an_alias_written_again_as_a_value_names_no_module() {
+    let (_, errors) = real_blog()
+        .write("app/services/target.rb", "module Target\n  def who\n    \"top\"\n  end\nend\nAlias = Target\nAlias = 2\n")
+        .write("app/services/holder.rb", "class Holder\n  include Alias\nend\n")
+        .emit(roundhouse::project::BuildTarget::Ruby);
+    assert!(format!("{errors:?}").contains("Holder includes unresolved Alias"), "{errors:?}");
+}
+
 #[test]
 fn a_dry_types_module_keeps_a_plain_constant_read_from_the_file() {
     passes(
