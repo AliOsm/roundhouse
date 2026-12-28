@@ -9032,8 +9032,8 @@ fn kept_empty_column_names(
     out
 }
 
-/// Per-model schema columns that hold one value (not `json`/`jsonb`, which may hold a list), keyed like
-/// `bool_reader_names`.
+/// Per-model schema columns that hold one value (not `json`/`jsonb`, which may hold a list; an `hstore`'s Hash is no
+/// list of options, in Rails its pairs), keyed like `bool_reader_names`.
 fn scalar_column_names(
     app: &App,
 ) -> crate::det::HashMap<String, crate::det::HashSet<String>> {

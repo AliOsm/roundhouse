@@ -2321,6 +2321,42 @@ fn inject_array_column_require(files: &mut [(String, String)], app: &App) -> Res
     Ok(())
 }
 
+/// Whether the app has an `hstore` column, or the extension one needs.
+fn app_uses_hstore(app: &App) -> bool {
+    app.schema.extensions.iter().any(|e| e.name.as_str() == "hstore")
+        || app.schema.tables.values().any(|t| t.columns.iter().any(|c| c.col_type == crate::schema::ColumnType::Hstore))
+}
+
+/// Whether a migration the ruby family carries as written ([`ruby_family_runtime_files`]) names hstore: run there, it
+/// writes the column's default through the codec, though the schema may have dropped the column since.
+fn carried_migrations_use_hstore(fixture: &Path) -> Result<bool, String> {
+    let dir = fixture.join("db/migrate");
+    if !dir.is_dir() {
+        return Ok(false);
+    }
+    let mut migrations = Vec::new();
+    walk_dir_into(&dir, "db/migrate/", &mut migrations)?;
+    Ok(migrations.iter().any(|(_, text)| text.lines().any(|line| !line.trim_start().starts_with('#') && line.contains("hstore"))))
+}
+
+/// `boot.rb` requires `runtime/hstore_column` after the JSON-column seam it adds to, only in a tree that ships it.
+/// Both Spinel and the ruby overlay call this.
+fn inject_hstore_column_require(files: &mut [(String, String)]) -> Result<(), String> {
+    if !files.iter().any(|(p, _)| p == "runtime/hstore_column.rb") {
+        return Ok(());
+    }
+    let anchor = "require_relative \"runtime/json_column\"\n";
+    let Some((_, boot)) = files.iter_mut().find(|(p, _)| p == "boot.rb") else {
+        return Err("boot.rb missing for the hstore-column require".into());
+    };
+    if boot.contains("require_relative \"runtime/hstore_column\"") {
+        return Ok(());
+    }
+    let at = boot.find(anchor).ok_or("boot.rb missing the json_column require (hstore-column anchor)")?;
+    boot.insert_str(at + anchor.len(), "require_relative \"runtime/hstore_column\"\n");
+    Ok(())
+}
+
 fn app_uses_active_record_encryption(app: &App) -> bool {
     if app.models.iter().any(|m| !crate::lower::encrypts::encrypts_decls(m).is_empty()) {
         return true;
@@ -3210,6 +3246,72 @@ fn report_array_columns(app: &App, target: BuildTarget) {
             );
             d.severity = crate::diagnostic::Severity::Warning;
             emit::diagnostics::push(d);
+        }
+    }
+}
+
+/// An `hstore` column is a Hash only through the ruby family's runtime (`runtime/spinel/hstore_column.rb`): elsewhere
+/// the column would read as PostgreSQL's text of it, so each is an error there, as it was before the type was read.
+fn report_hstore_columns(app: &App, target: BuildTarget) {
+    // Not Blog's or futamura's: both keep the app on Rails.
+    if matches!(target, BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Spinel | BuildTarget::Blog | BuildTarget::Futamura) {
+        return;
+    }
+    for table in app.schema.tables.values() {
+        for column in table.columns.iter().filter(|c| c.col_type == crate::schema::ColumnType::Hstore) {
+            crate::emit::diagnostics::report_unsupported(
+                crate::span::Span::synthetic(),
+                target.as_str(),
+                "hstore",
+                &format!("table {}: `{}` is a PostgreSQL hstore column, whose Hash this target's runtime does not read", table.name.as_str(), column.name.as_str()),
+            );
+        }
+    }
+}
+
+/// `serialize` or `store` over an `hstore` column: Rails gives the coder the Hash and writes what it dumps as hstore, so
+/// one that dumps text (JSON's, YAML's) raises there. Here a coder is given the stored text, so each is an error.
+fn report_serialized_hstore_columns(app: &App, target: BuildTarget) {
+    // Not Blog's or futamura's: both keep the app on Rails.
+    if matches!(target, BuildTarget::Blog | BuildTarget::Futamura) {
+        return;
+    }
+    let sym = |e: &crate::expr::Expr| match &*e.node {
+        crate::expr::ExprNode::Lit { value: crate::expr::Literal::Sym { value } } => Some(value.clone()),
+        crate::expr::ExprNode::Lit { value: crate::expr::Literal::Str { value } } => Some(crate::ident::Symbol::from(value.as_str())),
+        _ => None,
+    };
+    for model in &app.models {
+        let Some(table) = app.schema.tables.get(&model.table.0) else { continue };
+        for item in &model.body {
+            let crate::dialect::ModelBodyItem::Unknown { expr, .. } = item else { continue };
+            let crate::expr::ExprNode::Send { recv: None, method, args, .. } = &*expr.node else { continue };
+            let Some((first, rest)) = args.split_first().filter(|_| matches!(method.as_str(), "serialize" | "store")) else { continue };
+            let Some(column) = sym(first) else { continue };
+            if !table.columns.iter().any(|c| c.name == column && c.col_type == crate::schema::ColumnType::Hstore) {
+                continue;
+            }
+            // (`coder: Coder`, or the coder alone, as older Rails took it)
+            let coder = rest.iter().find_map(|arg| match &*arg.node {
+                crate::expr::ExprNode::Hash { entries, .. } => entries.iter().find(|(k, _)| sym(k).is_some_and(|k| k.as_str() == "coder")).map(|(_, v)| v),
+                _ => Some(arg),
+            });
+            let coder = match coder.map(|c| &*c.node) {
+                Some(crate::expr::ExprNode::Const { path }) => format!(" through `{}`", path.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("::")),
+                Some(_) => " through a coder".to_string(),
+                None => String::new(),
+            };
+            crate::emit::diagnostics::report_unsupported(
+                expr.span,
+                target.as_str(),
+                "hstore",
+                &format!(
+                    "`{} :{}`{coder} in the body of `{}` is over a PostgreSQL hstore column, whose Hash the coder is not given here",
+                    method.as_str(),
+                    column.as_str(),
+                    model.name.0.as_str()
+                ),
+            );
         }
     }
 }
@@ -5161,6 +5263,8 @@ fn target_files_inner(
     report_mailers(app, target);
     report_sqlite_index_predicates(app);
     report_array_columns(app, target);
+    report_hstore_columns(app, target);
+    report_serialized_hstore_columns(app, target);
     report_forgery_protection(app, target);
     if !matches!(target, BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Blog | BuildTarget::Roda | BuildTarget::Futamura) {
         for diagnostic in crate::lower::model_to_library::unclaimed::hooks::diagnostics(app, Some(target)) {
@@ -7436,6 +7540,7 @@ fn ruby_family_runtime_files(
     settle_typed_store_dates(&mut files, app)?;
     settle_clock_columns(&mut files, app)?;
     inject_array_column_require(&mut files, app)?;
+    inject_hstore_column_require(&mut files)?;
     inject_active_record_encryption_require(&mut files, app)?;
     // The overlay's json_column carries the store codec over ActiveSupport's own indifferent Hash, and the serialize
     // coders over CRuby's Psych.
@@ -8494,7 +8599,16 @@ at_exit { Db.exec(\"DROP SCHEMA IF EXISTS \" + TEST_SCHEMA + \" CASCADE\") }\n";
     if !helper.1.contains(TEST_SQLITE) {
         return Err("PostgreSQL tree: test_helper.rb's database setup no longer matches".to_string());
     }
-    helper.1 = helper.1.replace(TEST_SQLITE, test_postgresql);
+    // An extension is installed once per database, usually in `public`, where the test's own schema alone would not
+    // find its type and operators.
+    let test_postgresql = if app_uses_hstore(app) {
+        test_postgresql
+            .replace("search_path=\" + _test_schema\n", "search_path=\" + _test_schema + \",public\"\n")
+            .replace("schema_search_path: TEST_SCHEMA)", "schema_search_path: TEST_SCHEMA + \",public\")")
+    } else {
+        test_postgresql.to_string()
+    };
+    helper.1 = helper.1.replace(TEST_SQLITE, &test_postgresql);
     Ok(())
 }
 
@@ -14372,6 +14486,17 @@ fn spinel_files(app: &App, fixture: &Path, param_binds: bool, cruby: bool) -> Re
     // ships it under its own name.
     files.retain(|(p, _)| p != "runtime/array_column_pg.rb");
     inject_array_column_require(&mut files, app)?;
+
+    // PostgreSQL's hstore text, read and written through the JSON-column seam, only for an app that uses hstore.
+    if app_uses_hstore(app) || (cruby && carried_migrations_use_hstore(fixture)?) {
+        let rbs = crate::runtime_files::read_to_string("runtime/spinel/hstore_column.rbs")
+            .map_err(|e| format!("read runtime/spinel/hstore_column.rbs: {e}"))?;
+        files.push(("sig/runtime/hstore_column.rbs".to_string(), rbs));
+    } else {
+        files.retain(|(p, _)| p != "runtime/hstore_column.rb");
+    }
+    files.retain(|(p, _)| p != "runtime/hstore_column.rbs");
+    inject_hstore_column_require(&mut files)?;
 
     // `encrypts :col` column encryption seam (`ActiveRecord::Encryption`), only
     // for an app that declares `encrypts` or configures encryption at boot.

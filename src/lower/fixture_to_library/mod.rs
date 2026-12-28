@@ -646,6 +646,7 @@ fn build_load_method_body(
             // Likewise, a JSON / `serialize :, coder: JSON` column in a fixture carries raw stored JSON text (whether
             // written as a YAML scalar or ERB `*.to_json[.inspect]`): writing through `<col>=` would double-encode it
             // via `RoundhouseJsonColumn.dump`, so route those straight to `_write_<col>_json_raw`.
+            // An `hstore` column's text is hstore's; ingest wrote any other value as the Ruby Hash `<col>=` takes.
             let is_json_raw = json_cols.contains(&field.column)
                 && match &field.value {
                     LoweredFixtureValue::Literal { .. } => true,
@@ -863,6 +864,19 @@ fn is_json_string_fixture_expr(expr: &Expr) -> bool {
             args.first().is_some_and(is_json_string_fixture_expr)
         }
         _ => false,
+    }
+}
+
+/// Whether an ERB fixture expression answers JSON text the program makes, not a text the fixture has.
+pub(crate) fn renders_json(expr: &Expr) -> bool {
+    match &*expr.node {
+        ExprNode::Lit { .. } => false,
+        ExprNode::Send { recv: Some(inner), method, args, block: None, .. }
+            if matches!(method.as_str(), "to_s" | "inspect") && args.is_empty() =>
+        {
+            renders_json(inner)
+        }
+        _ => is_json_string_fixture_expr(expr),
     }
 }
 
