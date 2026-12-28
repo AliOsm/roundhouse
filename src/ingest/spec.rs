@@ -22,8 +22,9 @@
 //! strict mode, a survey gap with `--continue`):
 //!
 //! - groups: `RSpec.describe` / `describe` / `context`, with a constant,
-//!   a string, or both, and `type: :model | :request | :lib` metadata (or
-//!   the type `infer_spec_type_from_file_location!` gives the folder);
+//!   a string, or both, and `type:` metadata (or the type
+//!   `infer_spec_type_from_file_location!` gives the folder), except the
+//!   types rspec-rails adds behavior to that is not read (`REFUSED_TYPES`);
 //! - the helper files (`SpecConfig`): `RSpec.configure` hooks, includes of
 //!   `spec/support` modules, inert settings, top-level helper methods;
 //! - `let`, `let!`, `subject`, `subject(:name)`, `described_class`, the
@@ -160,9 +161,14 @@ fn camel_words(text: &str) -> String {
         .collect()
 }
 
-/// The spec types read: `model` and `lib` (and no type) are plain test
-/// cases, `request` an integration test with the request helpers.
-const SUPPORTED_TYPES: [&str; 3] = ["model", "lib", "request"];
+/// The spec types refused: rspec-rails (or, for `generator`, the gem that
+/// serves its folder) gives their examples behavior this reader does not.
+/// `request` is an integration test with the request helpers. Any other
+/// type is a plain test case: `job`, whose rspec-rails group adds nothing
+/// of its own, and one only the suite names (`type: :service`), which is
+/// metadata for its helper's filters.
+const REFUSED_TYPES: [&str; 10] =
+    ["channel", "controller", "feature", "generator", "helper", "mailbox", "mailer", "routing", "system", "view"];
 
 /// The test case a module of this spec type is written against.
 fn parent_for(spec_type: Option<&str>) -> ClassId {
@@ -376,7 +382,7 @@ impl Reader<'_> {
                     let key = assoc.key().as_symbol_node().map(|s| String::from_utf8_lossy(s.unescaped()).into_owned());
                     let value = symbol_or_string(&assoc.value());
                     match (key.as_deref(), value.as_deref()) {
-                        (Some("type"), Some(t)) if SUPPORTED_TYPES.contains(&t) => spec_type = Some(t.to_string()),
+                        (Some("type"), Some(t)) if !REFUSED_TYPES.contains(&t) => spec_type = Some(t.to_string()),
                         _ => {
                             self.refuse(&node, &format!("example group metadata `{}`", self.text(&element)))?;
                             return Ok(None);
@@ -556,7 +562,7 @@ impl Reader<'_> {
             Some(t) => Some(t),
             // No helper read: the folder's type, as these specs were read before helper configuration was.
             None if self.config.infer_spec_types || !self.config.helpers_loaded => match inferred_type(self.file) {
-                Some(t) if SUPPORTED_TYPES.contains(&t) => Some(t.to_string()),
+                Some(t) if !REFUSED_TYPES.contains(&t) => Some(t.to_string()),
                 Some(t) => {
                     super::survey::continue_or_fail(IngestError::Unsupported {
                         file: self.file.into(),
@@ -609,7 +615,7 @@ impl Reader<'_> {
         // `config.include` gives an outer group (by that group's type) is the inner one's too. A group's type is the
         // nearest one its chain declares, else the folder's (`spec_type` for the innermost).
         let file_type: Option<String> = if self.config.infer_spec_types || !self.config.helpers_loaded {
-            inferred_type(self.file).filter(|t| SUPPORTED_TYPES.contains(t)).map(str::to_string)
+            inferred_type(self.file).filter(|t| !REFUSED_TYPES.contains(t)).map(str::to_string)
         } else {
             None
         };
@@ -873,6 +879,9 @@ pub struct SpecConfig {
     /// Items refused in survey mode: the examples they apply to are
     /// left out.
     refused: Vec<TypeFilter>,
+    /// `config.shared_context_metadata_behavior = :apply_to_host_groups`: a shared group's metadata
+    /// includes it nowhere. RSpec 3's default includes it in every group the metadata matches.
+    shared_metadata_applies_to_host: bool,
 }
 
 /// Settings that change nothing a transpiled example's verdict depends
@@ -1038,9 +1047,20 @@ impl SpecConfig {
                     }
                 }
                 (Some("RSpec"), "configure") => self.read_configure(&call, file, &text)?,
-                // Shared groups are only reached through
-                // `it_behaves_like` / `include_context`, refused at use.
-                (Some("RSpec") | None, "shared_examples" | "shared_examples_for" | "shared_context") => {}
+                // Shared groups are reached through `it_behaves_like` /
+                // `include_context`, refused at use, or by their metadata.
+                (Some("RSpec") | None, "shared_examples" | "shared_examples_for" | "shared_context") => {
+                    let args: Vec<Node<'_>> = call.arguments().map(|a| a.arguments().iter().collect()).unwrap_or_default();
+                    let named = args.first().is_some_and(|a| a.as_keyword_hash_node().is_none() && a.as_hash_node().is_none());
+                    let metadata: Vec<&Node<'_>> = args.iter().skip(usize::from(named)).collect();
+                    if metadata.is_empty() || self.shared_metadata_applies_to_host {
+                        continue;
+                    }
+                    let filter = if unreadable_metadata(&metadata) { Some(TypeFilter(None)) } else { metadata_filter(&metadata) };
+                    if let Some(filter) = filter {
+                        self.refuse_helper(file, &format!("{at}, a shared group its metadata includes,"), filter)?;
+                    }
+                }
                 (Some("RSpec::Matchers"), "define" | "define_negated_matcher" | "alias_matcher") => {
                     let first = call.arguments().and_then(|a| a.arguments().iter().next());
                     match first.as_ref().and_then(|f| f.as_symbol_node()) {
@@ -1099,6 +1119,9 @@ impl SpecConfig {
             };
             let name = constant_id_str(&item.name());
             let args: Vec<Node<'_>> = item.arguments().map(|a| a.arguments().iter().collect()).unwrap_or_default();
+            if name == "shared_context_metadata_behavior=" {
+                self.shared_metadata_applies_to_host = t.contains(":apply_to_host_groups");
+            }
             if INERT_SETTINGS.contains(&name) {
                 continue;
             }
@@ -1166,6 +1189,12 @@ impl SpecConfig {
                 }
                 _ => {
                     let metadata: Vec<&Node<'_>> = args.iter().filter(|a| a.as_keyword_hash_node().is_some() || a.as_hash_node().is_some()).collect();
+                    // `define_derived_metadata(file_path: ...)` may give any example its type. (Not a setting's
+                    // Hash, which is a value.)
+                    if !name.ends_with('=') && unreadable_metadata(&metadata) {
+                        self.refuse_helper(file, &format!("`{}` with metadata the reader cannot evaluate", first_line(&t)), TypeFilter(None))?;
+                        continue;
+                    }
                     // Filtered by metadata no supported example carries:
                     // it can reach none of them.
                     let Some(filter) = metadata_filter(&metadata) else { continue };
@@ -1220,9 +1249,9 @@ impl SpecConfig {
 }
 
 /// The type filter a hook or include's metadata gives: `type: :request`
-/// is `Some("request")`, nothing is every example, and any other
-/// metadata (`:site_manager`, `js: true`) names examples this reader
-/// refuses, so the item applies to none of the supported ones (`None`).
+/// is `Some("request")`, nothing is every example, and a refused type or
+/// any other metadata (`:site_manager`, `js: true`) names examples this
+/// reader refuses, so the item applies to none of the supported ones (`None`).
 fn metadata_filter(metadata: &[&Node<'_>]) -> Option<TypeFilter> {
     let mut filter = TypeFilter(None);
     for node in metadata {
@@ -1237,7 +1266,7 @@ fn metadata_filter(metadata: &[&Node<'_>]) -> Option<TypeFilter> {
             let key = assoc.key().as_symbol_node().map(|s| String::from_utf8_lossy(s.unescaped()).into_owned());
             let value = symbol_or_string(&assoc.value());
             match (key.as_deref(), value) {
-                (Some("type"), Some(t)) if SUPPORTED_TYPES.contains(&t.as_str()) => filter = TypeFilter(Some(t)),
+                (Some("type"), Some(t)) if !REFUSED_TYPES.contains(&t.as_str()) => filter = TypeFilter(Some(t)),
                 _ => return None,
             }
         }
@@ -2901,6 +2930,8 @@ end
             ("built-in metadata", b"RSpec.configure do |config|\n  config.before(file_path: /article_spec/) { setup }\nend\n"),
             ("a computed type", b"RSpec.configure do |config|\n  config.before(type: Config.spec_type) { setup }\nend\n"),
             ("a computed include filter", b"RSpec.configure do |config|\n  config.include Helpers, type: Config.spec_type\nend\n"),
+            ("a type derived from the path", b"RSpec.configure do |config|\n  config.define_derived_metadata(file_path: /services/) { |meta| meta[:type] = :service }\nend\n"),
+            ("a shared context by computed type", b"RSpec.shared_context \"setup\", type: Config.spec_type do\nend\n"),
             ("a computed module", b"RSpec.configure do |config|\n  config.include Module.new { def label = 1 }\nend\n"),
             ("a module held in a local", b"RSpec.configure do |config|\n  helpers = Helpers\n  config.include helpers, type: :model\nend\n"),
             ("a `next` in a configured hook", b"RSpec.configure do |config|\n  config.before { next if ready? }\nend\n"),
@@ -2938,6 +2969,77 @@ end
         let src = "describe ArticlesController do\n  it \"x\" do\n    expect(1).to eq(1)\n  end\nend\n";
         let err = ingest_spec_files_with(src.as_bytes(), "/app/spec/controllers/articles_controller_spec.rb", &config).unwrap_err();
         assert!(err.to_string().contains("controller"), "{err}");
+    }
+
+    // `job` and a type only the suite names are plain test cases; a type
+    // rspec-rails adds behavior to is refused, declared or inferred.
+    #[test]
+    fn types_rspec_rails_adds_nothing_to_are_plain_test_cases() {
+        let group = |metadata: &str| format!("RSpec.describe \"Thing\"{metadata} do\n  it \"x\" do\n    expect(1).to eq(1)\n  end\nend\n");
+        for (metadata, file) in [
+            (", type: :job", "/app/spec/lib/thing_spec.rb"),
+            ("", "/app/spec/jobs/thing_spec.rb"),
+            (", type: :interactor", "/app/spec/interactors/thing_spec.rb"),
+            (", type: \"service\"", "/app/spec/services/thing_spec.rb"),
+        ] {
+            let tms = ingest_spec_files(group(metadata).as_bytes(), file).unwrap_or_else(|e| panic!("{metadata} {file}: {e}"));
+            assert_eq!(tms[0].parent.as_ref().unwrap().0.as_str(), "ActiveSupport::TestCase", "{metadata} {file}");
+        }
+        for ty in super::REFUSED_TYPES {
+            let err = ingest_spec_files(group(&format!(", type: :{ty}")).as_bytes(), "/app/spec/lib/thing_spec.rb").unwrap_err().to_string();
+            assert!(err.contains(&format!("type: :{ty}")), "{err}");
+            let (_, dirs) = super::DIRECTORY_MAPPINGS.iter().find(|(t, _)| *t == ty).unwrap();
+            let err = ingest_spec_files(group("").as_bytes(), &format!("/app/spec/{}/thing_spec.rb", dirs[0])).unwrap_err().to_string();
+            assert!(err.contains(&format!("spec type `{ty}`")), "{err}");
+        }
+    }
+
+    // A helper item filtered by a type the suite names applies to that
+    // type's examples alone, and one that cannot be read leaves out those alone.
+    #[test]
+    fn helper_items_filtered_by_a_custom_type_apply_to_it_alone() {
+        let helper_src = RAILS_HELPER.replacen(
+            "  config.include JsonHelpers, type: :request\n",
+            "  config.before(type: :interactor) { interactor_setup }\n  config.after(type: :job) { job_cleanup }\n  config.include JsonHelpers, type: :interactor\n",
+            1,
+        );
+        let config = config(&helper_src, SUPPORT).expect("config");
+        let group = |ty: &str| format!("describe \"Thing\", type: :{ty} do\n  it \"x\" do\n    expect(json).to eq({{}})\n  end\nend\n");
+        let read = |ty: &str| with_config(&config, &group(ty), "/app/spec/lib/thing_spec.rb").remove(0);
+        let has_json = |tm: &TestModule| tm.helpers.iter().any(|h| h.name.as_str() == "json");
+        let cleanups = |tm: &TestModule| format!("{:?}", helper(tm, "teardown").body).contains("job_cleanup");
+        let interactor = read("interactor");
+        assert_eq!(sends(interactor.setup.as_ref().unwrap()), ["global_setup", "interactor_setup"]);
+        assert!(has_json(&interactor) && !cleanups(&interactor));
+        let job = read("job");
+        assert_eq!(sends(job.setup.as_ref().unwrap()), ["global_setup"]);
+        assert!(!has_json(&job) && cleanups(&job));
+
+        for item in [
+            "RSpec.configure do |config|\n  config.around(type: :interactor) { |example| example.run }\nend\n",
+            "RSpec.configure do |config|\n  config.before(:all, type: :interactor) { setup }\nend\n",
+            "RSpec.configure do |config|\n  config.include Missing, type: :interactor\nend\n",
+            "RSpec.configure do |config|\n  config.include_context \"setup\", type: :interactor\nend\n",
+            "RSpec.configure do |config|\n  config.define_derived_metadata(type: :interactor) { |meta| meta[:slow] = true }\nend\n",
+            "RSpec.shared_context \"setup\", type: :interactor do\n  before { setup }\nend\n",
+        ] {
+            let read = |config: &mut SpecConfig| {
+                config.read_helper(item.as_bytes(), "/app/spec/rails_helper.rb", &mut |_, _| Ok(()))?;
+                config.finish("/app/spec/rails_helper.rb")
+            };
+            assert!(read(&mut SpecConfig::default()).is_err(), "{item}");
+            let mut config = SpecConfig::default();
+            let _ = super::super::survey::surveying(|| read(&mut config));
+            assert!(with_config(&config, &group("interactor"), "/app/spec/lib/thing_spec.rb").is_empty(), "{item}");
+            assert_eq!(with_config(&config, &group("service"), "/app/spec/lib/thing_spec.rb").len(), 1, "{item}");
+        }
+    }
+
+    // `:apply_to_host_groups` (what `rspec --init` writes) keeps a shared group's metadata from including it.
+    #[test]
+    fn shared_group_metadata_that_includes_it_nowhere_is_read() {
+        let src = b"RSpec.configure do |config|\n  config.shared_context_metadata_behavior = :apply_to_host_groups\nend\nRSpec.shared_context \"setup\", type: :model do\nend\n";
+        SpecConfig::default().read_helper(src, "/app/spec/spec_helper.rb", &mut |_, _| Ok(())).expect("helper");
     }
 
     // Both spellings of the support-folder load; settings and statements
