@@ -65,12 +65,14 @@ cargo run --bin roundhouse-ast -- --round-trip -e '[:a, :b]'
 
 ## Adding a statement to a class
 
-A `LibraryClass` keeps its constants, includes and methods in separate lists;
+A `LibraryClass` keeps its constants and methods in separate lists;
 `LibraryClass::ran` says in what order Ruby runs them, and holds the class
-variable writes and the calls itself. A pass adds a write with
-`ran.take(write)` and a call with `lc.add_call(call)` (`lc.insert_calls` where
-the place among the calls is known). An ingest pass that adds a
-constant or an `include` from source must record it as well:
+variable writes, the calls and the includes itself. A pass adds a write with
+`ran.take(write)`, a call with `lc.add_call(call)` (`lc.insert_calls` where
+the place among the calls is known) and an include with `lc.push_include` or
+`lc.insert_include`; `include A, B` is two entries, `B` then `A`, as Ruby takes
+them (`Include::of_call`). An ingest pass that adds a constant from source must
+record it as well:
 
 - `class_body::record(lc)` when it is written in the class's own file;
 - `class_body::record_at(lc, at)` when an `include` brought it from another

@@ -760,7 +760,6 @@ pub(super) fn implicit_module(name: &str) -> crate::dialect::LibraryClass {
         is_module: true,
         parent: None,
         parent_span: Default::default(),
-        include_list: Vec::new(),
         methods: Vec::new(),
         nullable_columns: Vec::new(),
         unopened_name_segments: Vec::new(),
