@@ -44,12 +44,12 @@ pub fn apply_forbid_raw_params(app: &mut App) {
     };
     // Not where a `permit!` stands: it marks the object itself, which any later read of the params may answer.
     let own: HashSet<ClassId> = app.controllers.iter().filter(|c| bodies(c).iter().any(permits_in_place)).map(|c| c.name.clone()).collect();
-    if own.iter().any(|name| parents.contains(name)) || app.library_classes.iter().any(|lc| lc.methods.iter().any(|m| permits_in_place(&m.body))) {
+    if own.iter().any(|name| parents.contains(name)) || app.library_classes.iter().any(|lc| lc.methods().any(|m| permits_in_place(&m.body))) {
         return;
     }
     // Not a helper two classes define: the one that runs may be the other's.
     let mut defined: HashMap<Symbol, usize> = HashMap::default();
-    for name in app.controllers.iter().flat_map(|c| c.actions().map(|a| &a.name)).chain(app.library_classes.iter().flat_map(|lc| lc.methods.iter().map(|m| &m.name))) {
+    for name in app.controllers.iter().flat_map(|c| c.actions().map(|a| &a.name)).chain(app.library_classes.iter().flat_map(|lc| lc.methods().map(|m| &m.name))) {
         *defined.entry(name.clone()).or_default() += 1;
     }
     if defined.contains_key(&Symbol::from("params")) {

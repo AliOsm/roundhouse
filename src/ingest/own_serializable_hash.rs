@@ -40,7 +40,7 @@ fn from_modules<'a>(app: &'a App, modules: Vec<ClassId>, name: &str) -> Option<&
             continue;
         }
         if let Some(module) = app.library_classes.iter().find(|lc| lc.is_module && lc.name == id) {
-            if let Some(found) = module.methods.iter().find(|m| instance(m, name)) {
+            if let Some(found) = module.methods().find(|m| instance(m, name)) {
                 return Some(found);
             }
             pending.extend(module.includes().cloned());
@@ -64,7 +64,7 @@ fn defined<'a>(app: &'a App, class: &ClassId, name: &str) -> Option<&'a MethodDe
             at = model.parent.clone();
         } else {
             let class = app.library_classes.iter().find(|lc| !lc.is_module && lc.name == id)?;
-            let own = class.methods.iter().find(|m| instance(m, name));
+            let own = class.methods().find(|m| instance(m, name));
             if let Some(found) = own.or_else(|| from_modules(app, class.includes().cloned().collect(), name)) {
                 return Some(found);
             }
@@ -117,7 +117,7 @@ pub(crate) fn expand(app: &mut App) {
         if let Some(model) = app.models.iter_mut().find(|m| m.name == id) {
             model.body.extend(items);
         } else if let Some(class) = app.library_classes.iter_mut().find(|lc| lc.name == id) {
-            class.methods.extend(items.into_iter().filter_map(|item| match item {
+            class.add_methods(items.into_iter().filter_map(|item| match item {
                 crate::dialect::ModelBodyItem::Method { method, .. } => Some(method),
                 _ => None,
             }));

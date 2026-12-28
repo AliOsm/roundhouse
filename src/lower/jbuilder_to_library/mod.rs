@@ -138,7 +138,7 @@ pub fn lower_jbuilder_to_library_classes(
     crate::lower::view_to_library::insert_route_helper_stubs(&mut classes, app);
     for lc in &lcs {
         let info = classes.entry(lc.name.clone()).or_default();
-        for m in &lc.methods {
+        for m in lc.methods() {
             if let Some(sig) = &m.signature {
                 if matches!(m.receiver, MethodReceiver::Class) {
                     info.class_methods.insert(m.name.clone(), sig.clone());
@@ -156,7 +156,7 @@ pub fn lower_jbuilder_to_library_classes(
         if last != raw {
             let alias_id = ClassId(Symbol::from(last));
             let entry = classes.entry(alias_id).or_default();
-            for m in &lc.methods {
+            for m in lc.methods() {
                 if let Some(sig) = &m.signature {
                     if matches!(m.receiver, MethodReceiver::Class) {
                         entry.class_methods.insert(m.name.clone(), sig.clone());
@@ -177,7 +177,7 @@ pub fn lower_jbuilder_to_library_classes(
     // used by strict targets, which retain their native trim lowering.
     let blank_defs = crate::lower::blank::AppDefinitions::collect(app, false);
     for lc in &mut lcs {
-        for method in &mut lc.methods {
+        for method in lc.methods_mut() {
             crate::lower::typing::type_method_body(method, &classes, &empty_ivars);
             // A record standing where a route helper wants an id.
             // `rewrite_path_arg_local` above handles the bare local
@@ -223,9 +223,8 @@ pub fn jbuilder_signature_classes(views: &[View], app: &App) -> Vec<LibraryClass
             let (module_id, method) = jbuilder_signature_method(v, app, &partials);
             LibraryClass {
                 is_module: true,
-                methods: vec![method],
                 ..LibraryClass::new(module_id)
-            }
+            }.with_methods(vec![method])
         })
         .collect()
 }
@@ -257,7 +256,7 @@ fn ground_jbuilder_library(
     defs: &crate::lower::blank::AppDefinitions,
     mut retype: impl FnMut(&mut MethodDef),
 ) {
-    for method in &mut lc.methods {
+    for method in lc.methods_mut() {
         if crate::lower::blank::ground_jbuilder_values(&mut method.body, defs) {
             retype(method);
         }
@@ -427,9 +426,8 @@ fn build_library_class(
 
     LibraryClass {
         is_module: true,
-        methods: vec![method],
         ..LibraryClass::new(module_id)
-    }
+    }.with_methods(vec![method])
 }
 
 fn jbuilder_signature_method(

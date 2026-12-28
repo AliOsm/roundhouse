@@ -527,7 +527,7 @@ fn module_defines_instance_controller_path(
         .filter(|lc| lc.name.0.as_str() == resolved)
         .collect();
     for lc in &found {
-        if lc.methods.iter().any(|m| {
+        if lc.methods().any(|m| {
             m.name.as_str() == "controller_path"
                 && m.receiver == crate::dialect::MethodReceiver::Instance
         }) {
@@ -629,7 +629,7 @@ fn included_concern_overrides_controller_path(
         .filter(|lc| lc.name.0.as_str() == resolved)
         .collect();
     for lc in found {
-        if lc.methods.iter().any(|m| {
+        if lc.methods().any(|m| {
             m.name.as_str() == "controller_path"
                 && m.receiver == crate::dialect::MethodReceiver::Class
         }) {
@@ -653,7 +653,7 @@ fn library_class_overrides_controller_path(
     class: &LibraryClass,
     library_classes: &[LibraryClass],
 ) -> bool {
-    if class.methods.iter().any(|m| {
+    if class.methods().any(|m| {
         m.name.as_str() == "controller_path"
             && m.receiver == crate::dialect::MethodReceiver::Class
     }) {
@@ -1079,7 +1079,7 @@ impl<'a> HandlerEnv<'a> {
                     });
                 scan_unsafe_const_writes(value, class.name.0.as_str(), Some(resolver), &mut tracker);
             }
-            for method in &class.methods {
+            for method in class.methods() {
                 scan_unsafe_const_writes(&method.body, class.name.0.as_str(), Some(resolver), &mut tracker);
             }
             for expr in class.calls() {

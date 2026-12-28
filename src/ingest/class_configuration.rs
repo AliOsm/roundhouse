@@ -98,7 +98,7 @@ fn verified_concerns(
                 .iter()
                 .filter(|lc| &lc.name == owner)
                 .any(|lc| {
-                    let overrides_api = lc.methods.iter().any(overrides_framework_api);
+                    let overrides_api = lc.methods().any(overrides_framework_api);
                     overrides_api
                         || lc.calls().any(|expr| match &*expr.node {
                             ExprNode::Send {

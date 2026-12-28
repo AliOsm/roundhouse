@@ -523,7 +523,7 @@ pub(crate) fn lower_controllers_with_arel_views_assocs_routes_and_relation_slots
     crate::timings::phase("lower: controllers jbuilder sigs", || {
         for lc in crate::lower::jbuilder_signature_classes(views, &app_stub) {
         let info = classes.entry(lc.name.clone()).or_default();
-        for m in &lc.methods {
+        for m in lc.methods() {
             if let Some(sig) = &m.signature {
                 if matches!(m.receiver, MethodReceiver::Class) {
                     info.class_methods.insert(m.name.clone(), sig.clone());
@@ -540,7 +540,7 @@ pub(crate) fn lower_controllers_with_arel_views_assocs_routes_and_relation_slots
         if last != raw {
             let alias_id = ClassId(Symbol::from(last));
             let entry = classes.entry(alias_id).or_default();
-            for m in &lc.methods {
+            for m in lc.methods() {
                 if let Some(sig) = &m.signature {
                     if matches!(m.receiver, MethodReceiver::Class) {
                         entry.class_methods.insert(m.name.clone(), sig.clone());
@@ -715,7 +715,6 @@ pub(crate) fn lower_controllers_with_arel_views_assocs_routes_and_relation_slots
         let mut lc = LibraryClass {
             parent: controller.parent.clone(),
             parent_span: controller.parent_span,
-            methods,
             ran: {
                 let mut ran = class_variables(controller);
                 ran.add_constants(collect_class_constants(controller));
@@ -723,9 +722,9 @@ pub(crate) fn lower_controllers_with_arel_views_assocs_routes_and_relation_slots
                 ran
             },
             ..LibraryClass::new(controller.name.clone())
-        };
+        }.with_methods(methods);
         let forwarders = crate::ingest::delegate::expand_delegates_in_class(&mut lc);
-        lc.methods.extend(forwarders);
+        lc.add_methods(forwarders);
         out.push(lc);
     }
     // Type-check synthesized Params class method bodies with a per-class
@@ -753,7 +752,7 @@ pub(crate) fn lower_controllers_with_arel_views_assocs_routes_and_relation_slots
             );
             params_ivars.insert(self::params::multiparameter_unsupported_field(), Ty::Bool);
         }
-        for method in &mut params_lc.methods {
+        for method in params_lc.methods_mut() {
             crate::lower::typing::type_method_body(method, &classes, &params_ivars);
         }
     }
@@ -797,7 +796,6 @@ pub fn lower_controller_to_library_class(controller: &Controller) -> LibraryClas
     let mut lc = LibraryClass {
         parent: controller.parent.clone(),
         parent_span: controller.parent_span,
-        methods,
         ran: {
             let mut ran = class_variables(controller);
             ran.add_constants(collect_class_constants(controller));
@@ -805,9 +803,9 @@ pub fn lower_controller_to_library_class(controller: &Controller) -> LibraryClas
             ran
         },
         ..LibraryClass::new(controller.name.clone())
-    };
+    }.with_methods(methods);
     let forwarders = crate::ingest::delegate::expand_delegates_in_class(&mut lc);
-    lc.methods.extend(forwarders);
+    lc.add_methods(forwarders);
     lc
 }
 
