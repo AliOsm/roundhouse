@@ -71,3 +71,25 @@ fn collection_form_expands_to_static_reader_loop() {
         "include_blank is behavior, not an attribute:\n{body}"
     );
 }
+
+#[test]
+fn hyphenated_html_option_key_binds_valid_local_identifier() {
+    let body = lower_view(
+        r#"<%= form_with model: user do |f| %>
+  <%= f.select :mailing_list_mode, [ [ "No e-mails", 0 ], [ "Both", 1 ] ], {}, { disabled: user.locked?, "aria-describedby": (user.locked? ? "hint" : nil) } %>
+<% end %>
+"#,
+    );
+    assert!(
+        !body.contains("rh_aria-describedby"),
+        "hyphenated attribute key must not produce invalid local identifier:\n{body}"
+    );
+    assert!(
+        body.contains("rh_aria_describedby_mailing_list_mode"),
+        "sanitized local identifier expected:\n{body}"
+    );
+    assert!(
+        body.contains("aria-describedby"),
+        "HTML attribute name itself must remain hyphenated:\n{body}"
+    );
+}

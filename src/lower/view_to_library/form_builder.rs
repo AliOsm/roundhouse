@@ -1072,11 +1072,31 @@ fn emit_select_reading(
             && matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if matches!(value.as_str(), "required" | "disabled" | "prompt" | "selected" | "include_blank"))
     });
     let mut binds: Vec<Expr> = Vec::new();
+    let mut used_bind_names: std::collections::HashSet<String> = std::collections::HashSet::new();
     let bound_opts: Vec<(Expr, Expr)> = opts
         .iter()
         .map(|(k, v)| match &*k.node {
             ExprNode::Lit { value: Literal::Sym { value: key } } if needs_binds && bindable(k, v) => {
-                let name = Symbol::from(format!("rh_{}_{field_str}", key.as_str()));
+                // HTML attribute keys like `"aria-describedby"` or `"data-action"` contain
+                // characters (`-`, `:`) that are not valid inside a Ruby local identifier
+                // (`rh_aria-describedby_x` parses as subtraction `rh_aria - describedby_x`).
+                let safe_key: String = key
+                    .as_str()
+                    .chars()
+                    .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
+                    .collect();
+                let safe_field: String = field_str
+                    .chars()
+                    .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
+                    .collect();
+                let base = format!("rh_{safe_key}_{safe_field}");
+                let mut candidate = base.clone();
+                let mut suffix = 2usize;
+                while !used_bind_names.insert(candidate.clone()) {
+                    candidate = format!("{base}_{suffix}");
+                    suffix += 1;
+                }
+                let name = Symbol::from(candidate);
                 binds.push(Expr::new(Span::synthetic(), ExprNode::Assign {
                     target: crate::expr::LValue::Var { id: VarId(0), name: name.clone() },
                     value: v.clone(),
