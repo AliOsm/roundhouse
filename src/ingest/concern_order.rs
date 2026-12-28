@@ -21,7 +21,7 @@ pub(crate) fn write_out(app: &mut App) {
         return;
     }
     let several = names_several(app);
-    if !several && !app.library_classes.iter().any(|c| c.is_module && !c.includes.is_empty()) {
+    if !several && !app.library_classes.iter().any(|c| c.is_module && c.has_includes()) {
         return;
     }
     let (modules, mut order) = modules_of(app);
@@ -53,7 +53,7 @@ pub(crate) fn write_out(app: &mut App) {
         let owner = model.name.clone();
         model.body = std::mem::take(&mut model.body).into_iter().flat_map(|item| spelled_out(item, &owner, &modules, &order)).collect();
     }
-    for class in app.library_classes.iter_mut().filter(|c| !c.is_module && !c.includes.is_empty() && openings[&c.name] == 1) {
+    for class in app.library_classes.iter_mut().filter(|c| !c.is_module && c.has_includes() && openings[&c.name] == 1) {
         let statements = super::app::include_statements(class);
         // A `Data.define` block is written with its statements as they are
         let factory = matches!(class.origin, Some(crate::dialect::LibraryClassOrigin::DataFactory { .. }));
@@ -70,7 +70,7 @@ fn names_several(app: &App) -> bool {
         matches!(item, ModelBodyItem::Unknown { expr, .. }
             if matches!(&*expr.node, ExprNode::Send { recv: None, method, args, block: None, .. } if args.len() > 1 && method.as_str() == "include"))
     };
-    app.library_classes.iter().any(|c| c.includes.len() > 1 && super::app::include_statements(c).iter().any(|group| group.len() > 1))
+    app.library_classes.iter().any(|c| c.include_count() > 1 && super::app::include_statements(c).iter().any(|group| group.len() > 1))
         || app.models.iter().any(|m| m.body.iter().any(includes_several))
 }
 
@@ -94,9 +94,8 @@ fn write_statements(class: &mut LibraryClass, ahead: impl Fn(&ClassId, &mut Vec<
             spans.resize(includes.len(), span);
         }
     }
-    class.include_statements = (0..includes.len() as u32).collect();
-    class.includes = includes;
-    class.include_spans = spans;
+    let statements = (0..includes.len() as u32).collect();
+    class.set_includes(crate::dialect::Include::zip(includes, spans, statements));
 }
 
 /// The span of each of `include_statements`' groups.
@@ -105,7 +104,7 @@ fn statement_spans(class: &LibraryClass) -> Vec<crate::span::Span> {
     super::app::include_statements(class)
         .iter()
         .map(|group| {
-            let span = class.include_spans.get(at).copied().unwrap_or_else(crate::span::Span::synthetic);
+            let span = class.include_spans().nth(at).copied().unwrap_or_else(crate::span::Span::synthetic);
             at += group.len();
             span
         })

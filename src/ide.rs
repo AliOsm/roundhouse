@@ -2075,7 +2075,7 @@ pub fn traceroute(app: &App, query: &str) -> Option<Trace> {
             let Some(lc) = app.library_classes.iter().find(|lc| lc.name == m) else {
                 continue;
             };
-            for inc in &lc.includes {
+            for inc in lc.includes() {
                 push(inc, &mut out);
             }
         }

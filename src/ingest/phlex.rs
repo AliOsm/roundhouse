@@ -726,7 +726,7 @@ fn own_methods(by_name: &HashMap<ClassId, Vec<&crate::dialect::LibraryClass>>, c
     let mut at = 0;
     while at < owners.len() {
         for class in by_name.get(&owners[at]).into_iter().flatten() {
-            for module in &class.includes {
+            for module in class.includes() {
                 if let Some(found) = resolve_constant(module.0.as_str(), class.name.0.as_str(), declared) {
                     let found = ClassId(Symbol::from(found.as_str()));
                     if seen.insert(found.clone()) {

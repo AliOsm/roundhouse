@@ -410,7 +410,7 @@ fn ingest_test_class(
             }
         }
         for class in &mut inner_classes {
-            class.includes.iter_mut().for_each(rename_include);
+            class.includes_mut().for_each(rename_include);
             if !is_hoisted_module(class, &hoisted_modules, &hooks) {
                 for method in &mut class.methods {
                     rewrite_const_reads(&mut method.body, &owner, &|leaf, _| renamed(leaf));

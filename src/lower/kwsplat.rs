@@ -196,7 +196,7 @@ pub(crate) fn restore_kwrest_in_test_helpers(app: &mut App) {
 fn apply_to_self_sends(app: &mut App, sigs: &Signatures, diags: &mut Vec<Diagnostic>) {
     let mut includes: HashMap<ClassId, Vec<ClassId>> = HashMap::default();
     for lc in &app.library_classes {
-        includes.insert(lc.name.clone(), lc.includes.clone());
+        includes.insert(lc.name.clone(), lc.cloned_includes());
     }
     for model in &app.models {
         includes.insert(model.name.clone(), crate::analyze::model_includes(model));
@@ -404,8 +404,8 @@ fn collect_signatures(app: &App) -> Signatures {
         }
     }
     for lc in &app.library_classes {
-        if !lc.includes.is_empty() {
-            sigs.includes.entry(lc.name.clone()).or_default().extend(lc.includes.iter().cloned());
+        if lc.has_includes() {
+            sigs.includes.entry(lc.name.clone()).or_default().extend(lc.includes().cloned());
         }
     }
     for model in &app.models {

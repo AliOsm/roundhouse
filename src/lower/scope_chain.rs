@@ -2692,7 +2692,7 @@ pub(crate) fn build_assoc_registry_for_app(app: &crate::App) -> AssocRegistry {
                     .flat_map(|m| m.associations().map(|a| a.name().as_str().to_string()))
                     .collect::<Vec<_>>();
                 // An included module's method stands between the subclass and its parent too.
-                let included = lc.includes.iter().filter_map(|m| app.library_classes.iter().find(|c| c.is_module && &c.name == m));
+                let included = lc.includes().filter_map(|m| app.library_classes.iter().find(|c| c.is_module && &c.name == m));
                 let overrides = std::iter::once(lc).chain(included).flat_map(|c| c.methods.iter()).any(|m| {
                     matches!(m.receiver, crate::dialect::MethodReceiver::Instance)
                         && lineage_assocs.iter().any(|a| m.name.as_str() == a || m.name.as_str().strip_suffix('=') == Some(a.as_str()))
@@ -3698,8 +3698,8 @@ pub(crate) fn app_method(
                 return true;
             }
             if class
-                .includes
-                .iter()
+                .includes()
+                
                 .any(|inc| visit(app, inc, name, side, seen))
             {
                 return true;

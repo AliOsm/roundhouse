@@ -108,6 +108,34 @@ fn the_cruby_runtime_answers_these_edges_as_rails_does() {
     assert!(run.stdout.contains("EDGES_OK"), "{}", run.stdout);
 }
 
+/// A form whose options only the run knows is multipart when its builder writes a file field, `multipart: false` beside
+/// it or not.
+#[test]
+fn a_form_with_splatted_options_and_a_file_field_is_multipart() {
+    let view = r#"<% plain = { url: "/x" } %>
+<% off = { url: "/x", multipart: false } %>
+<%= form_with(**plain) do |f| %><%= f.file_field :a %><% end %>
+<%= form_with(**off) do |f| %><%= f.file_field :a %><% end %>
+<%= form_with(**plain) do |f| %><%= f.text_field :a %><% end %>
+<%= form_with(**off) do |f| %><%= f.text_field :a %><% end %>
+"#;
+    let test = r#"require "test_helper"
+
+class ArticlesControllerTest < ActionDispatch::IntegrationTest
+  test "only the forms with a file field are multipart" do
+    get articles_url
+    forms = response.body.scan(/<form[^>]*>/).last(4)
+    assert_equal [true, true, false, false], forms.map { |form| form.include?("multipart/form-data") }
+  end
+end
+"#;
+    real_blog()
+        .write("app/views/articles/index.html.erb", view)
+        .write("test/controllers/articles_controller_test.rb", test)
+        .run_test("test/controllers/articles_controller_test.rb")
+        .assert_passes();
+}
+
 /// A value of a column `filter_attributes` names stays out of the SQL log wherever Rails binds it: in the conditions of
 /// a DELETE and of an UPDATE too, whatever their form.
 #[test]
@@ -124,7 +152,7 @@ def logged
   LOG.truncate(0)
   LOG.rewind
   yield
-  LOG.string
+  LOG.string.dup
 end
 
 forms = {

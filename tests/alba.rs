@@ -90,8 +90,7 @@ fn consumer_and_serializer_bodies_are_inferred_not_stamped() {
         assert!(!class.has_calls());
         assert!(
             !class
-                .includes
-                .iter()
+                .includes()
                 .any(|i| i.0.as_str() == "Alba::Resource")
         );
     }

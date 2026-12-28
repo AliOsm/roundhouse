@@ -37,7 +37,7 @@ fn calls_of_the_class(app: &App) -> crate::det::HashSet<crate::span::Span> {
     let supers = |id: &crate::ident::ClassId| -> Vec<crate::ident::ClassId> {
         let classes = app.library_classes.iter().filter(|lc| lc.name == *id);
         let models = app.models.iter().filter(|m| m.name == *id);
-        classes.flat_map(|lc| lc.parent.iter().chain(&lc.includes).cloned()).chain(models.filter_map(|m| m.parent.clone())).collect()
+        classes.flat_map(|lc| lc.parent.iter().chain(lc.includes()).cloned()).chain(models.filter_map(|m| m.parent.clone())).collect()
     };
     fn walk(e: &Expr, wanted: &dyn Fn(&Symbol) -> bool, out: &mut crate::det::HashSet<crate::span::Span>) {
         if let ExprNode::Send { recv: None, method, .. } = &*e.node

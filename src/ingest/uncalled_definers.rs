@@ -58,7 +58,7 @@ fn unincluded_hooks(app: &mut App) {
     let included: crate::det::HashSet<String> = app
         .library_classes
         .iter()
-        .flat_map(|lc| lc.includes.iter().map(|i| i.0.as_str().trim_start_matches("::").to_string()))
+        .flat_map(|lc| lc.includes().map(|i| i.0.as_str().trim_start_matches("::").to_string()))
         .chain(app.models.iter().flat_map(|m| m.body.iter().flat_map(|item| match item {
             crate::dialect::ModelBodyItem::Unknown { expr, .. } => match &*expr.node {
                 // Not the first argument alone: `include Other, Tokenized` includes Tokenized too.

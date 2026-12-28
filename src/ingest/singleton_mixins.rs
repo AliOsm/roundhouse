@@ -83,7 +83,7 @@ impl Modules {
             let before = out.hooked.len();
             for lc in modules() {
                 let owner = lc.name.0.as_str();
-                if lc.includes.iter().filter_map(|i| out.resolve(i.0.as_str(), owner)).any(|m| out.hooked.contains(&m)) {
+                if lc.includes().filter_map(|i| out.resolve(i.0.as_str(), owner)).any(|m| out.hooked.contains(&m)) {
                     out.hooked.insert(owner.to_string());
                 }
             }

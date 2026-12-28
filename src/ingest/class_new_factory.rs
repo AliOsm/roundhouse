@@ -57,7 +57,8 @@ pub(super) fn constant_classes(
         // A block the class-body walk refuses stays a constant, as before.
         let Ok(DeclBody {
             includes,
-            include_spans, include_statements, mut ran,
+            include_spans, include_statements,
+             mut ran,
             methods,
             constants,
             unknown_calls,
@@ -73,8 +74,8 @@ pub(super) fn constant_classes(
             LibraryClass {
                 parent: Some(ClassId(Symbol::from(parent))),
                 parent_span: node_span(&parent_node, file),
-                includes,
-                include_spans, include_statements, ran,
+                include_list: crate::dialect::Include::zip(includes, include_spans, include_statements),
+                 ran,
                 methods,
                 constants,
                 conditional_definitions,
@@ -113,7 +114,7 @@ pub(super) fn order_with_file_classes(
             class
                 .parent
                 .iter()
-                .chain(class.includes.iter())
+                .chain(class.includes())
                 .map(|dep| dep.0.as_str().to_string())
                 .collect()
         },
@@ -402,7 +403,7 @@ fn collect_const_index(app: &App) -> ConstIndex {
             app_redefines_class_factory = true;
         }
         let entry = ancestors.entry(name.to_string()).or_default();
-        for inc in lc.includes.iter().rev() {
+        for inc in lc.includes().rev() {
             entry.push(inc.0.as_str().trim_start_matches("::").to_string());
         }
         if let Some(parent) = &lc.parent {
@@ -1127,7 +1128,7 @@ fn collect_proven_descendants(
             {
                 return false;
             }
-            for inc in &lc.includes {
+            for inc in lc.includes() {
                 let inc_name = inc.0.as_str().trim_start_matches("::");
                 if module_has_class_hooks(inc_name) {
                     return false;
