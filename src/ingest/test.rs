@@ -2229,8 +2229,60 @@ fn ingest_test_loop(stmt: &Node<'_>, file: &str) -> IngestResult<Option<Vec<Test
              only `each` over a literal Array or Hash of plain literals is unrolled"
         ),
     };
-    let Some(recv) = call.receiver().filter(|_| method == "each" && call.arguments().is_none()) else {
-        return Err(refuse("the loop is not `each` over a literal"));
+    let rows = literal_each(&call, &block).map_err(refuse)?;
+    let mut tests = Vec::new();
+    for row in &rows {
+        for s in &statements {
+            let Some(test) = s.as_call_node().filter(|c| declares_test(s) && c.arguments().is_some()) else {
+                return Err(refuse("its block holds more than `test` declarations"));
+            };
+            // Only the name: Ruby would evaluate any further argument.
+            let args: Vec<Node<'_>> = test.arguments().map(|a| a.arguments().iter().collect()).unwrap_or_default();
+            let [name_node] = args.as_slice() else {
+                return Err(refuse("a test takes other than one name argument"));
+            };
+            let name = test_name(name_node, row).ok_or_else(|| refuse("a test name is not a string the loop's parameters complete"))?;
+            // A blockless `test` is Rails' `flunk`; a forwarded block
+            // (`&body`) is not one this reads.
+            let Some(body) = test.block().and_then(|b| b.as_block_node()) else {
+                return Err(refuse("a test has no literal block"));
+            };
+            if body.parameters().is_some() {
+                return Err(refuse("a test block takes parameters"));
+            }
+            let mut exprs = Vec::new();
+            if let Some(body) = &body.body() {
+                exprs = loop_bindings(body, row, file)?
+                    .ok_or_else(|| refuse("a test body writes a loop parameter or reaches another outer local"))?;
+                exprs.push(ingest_expr(body, file)?);
+            }
+            // Rails refuses a second test of one method name at load.
+            if tests.iter().any(|t: &Test| test_method_name(&t.name) == test_method_name(&name)) {
+                return Err(refuse(&format!("two elements name the same test `{name}`")));
+            }
+            tests.push(Test { name, body: Expr::new(Span::synthetic(), ExprNode::Seq { exprs }) });
+        }
+    }
+    Ok(Some(tests))
+}
+
+/// One parameter of an unrolled loop, for one element: its name, the
+/// literal it is bound to, and what `"#{name}"` reads.
+pub(super) struct LoopParam<'pr> {
+    name: String,
+    value: Node<'pr>,
+    text: String,
+}
+
+/// The parameters of an `each` over a literal Array or Hash of plain
+/// literals, one row per element. `Err` says why the loop is not one.
+/// Shared with the RSpec reader (`ingest::spec`).
+pub(super) fn literal_each<'pr>(
+    call: &ruby_prism::CallNode<'pr>,
+    block: &ruby_prism::BlockNode<'pr>,
+) -> Result<Vec<Vec<LoopParam<'pr>>>, &'static str> {
+    let Some(recv) = call.receiver().filter(|_| constant_id_str(&call.name()) == "each" && call.arguments().is_none()) else {
+        return Err("the loop is not `each` over a literal");
     };
     let params: Vec<String> = match block.parameters().map(|p| p.as_block_parameters_node()) {
         None => Vec::new(),
@@ -2249,11 +2301,11 @@ fn ingest_test_loop(stmt: &Node<'_>, file: &str) -> IngestResult<Option<Vec<Test
                     .iter()
                     .map(|r| Some(constant_id_str(&r.as_required_parameter_node()?.name()).to_string()))
                     .collect();
-                names.ok_or_else(|| refuse("its block parameters are not plain names"))?
+                names.ok_or("its block parameters are not plain names")?
             }
-            Some(_) => return Err(refuse("its block parameters are not plain names")),
+            Some(_) => return Err("its block parameters are not plain names"),
         },
-        _ => return Err(refuse("its block parameters are not plain names")),
+        _ => return Err("its block parameters are not plain names"),
     };
     // Each element as the values its parameters read, in order.
     let rows: Option<Vec<Vec<Node<'_>>>> = if let Some(array) = recv.as_array_node() {
@@ -2285,65 +2337,50 @@ fn ingest_test_loop(stmt: &Node<'_>, file: &str) -> IngestResult<Option<Vec<Test
         let keys: Vec<(Option<usize>, Option<String>)> =
             rows.iter().flatten().map(|row| (kind(&row[0]), literal_text(&row[0]))).collect();
         if keys.iter().enumerate().any(|(i, k)| k.1.is_some() && keys[..i].contains(k)) {
-            return Err(refuse("its Hash repeats a key"));
+            return Err("its Hash repeats a key");
         }
         rows
     } else {
         None
     };
-    let rows = rows.ok_or_else(|| refuse("it does not iterate a literal its parameters destructure"))?;
+    let rows = rows.ok_or("it does not iterate a literal its parameters destructure")?;
     let texts: Vec<Vec<String>> = rows
         .iter()
         .map(|row| row.iter().map(literal_text).collect::<Option<Vec<_>>>())
         .collect::<Option<_>>()
-        .ok_or_else(|| refuse("an element is not a plain literal"))?;
-    let param_refs: Vec<&str> = params.iter().map(String::as_str).collect();
-    let mut tests = Vec::new();
-    for (row, text) in rows.iter().zip(&texts) {
-        for s in &statements {
-            let Some(test) = s.as_call_node().filter(|c| declares_test(s) && c.arguments().is_some()) else {
-                return Err(refuse("its block holds more than `test` declarations"));
-            };
-            // Only the name: Ruby would evaluate any further argument.
-            let args: Vec<Node<'_>> = test.arguments().map(|a| a.arguments().iter().collect()).unwrap_or_default();
-            let [name_node] = args.as_slice() else {
-                return Err(refuse("a test takes other than one name argument"));
-            };
-            let name = test_name(&name_node, &param_refs, row, text).ok_or_else(|| refuse("a test name is not a string the loop's parameters complete"))?;
-            // A blockless `test` is Rails' `flunk`; a forwarded block
-            // (`&body`) is not one this reads.
-            let Some(body) = test.block().and_then(|b| b.as_block_node()) else {
-                return Err(refuse("a test has no literal block"));
-            };
-            if body.parameters().is_some() {
-                return Err(refuse("a test block takes parameters"));
-            }
-            let body = body.body();
-            if body.as_ref().is_some_and(|b| !super::define_method_loop::closure_reads_only(b, &param_refs)) {
-                return Err(refuse("a test body writes a loop parameter or reaches another outer local"));
-            }
-            let mut exprs = Vec::new();
-            if let Some(body) = &body {
-                let reads = local_reads(body);
-                for (param, value) in params.iter().zip(row) {
-                    if reads.contains(param) {
-                        let name = Symbol::from(param.as_str());
-                        exprs.push(Expr::new(
-                            Span::synthetic(),
-                            ExprNode::Assign { target: LValue::Var { id: VarId(0), name }, value: ingest_expr(value, file)? },
-                        ));
-                    }
-                }
-                exprs.push(ingest_expr(body, file)?);
-            }
-            // Rails refuses a second test of one method name at load.
-            if tests.iter().any(|t: &Test| test_method_name(&t.name) == test_method_name(&name)) {
-                return Err(refuse(&format!("two elements name the same test `{name}`")));
-            }
-            tests.push(Test { name, body: Expr::new(Span::synthetic(), ExprNode::Seq { exprs }) });
-        }
+        .ok_or("an element is not a plain literal")?;
+    Ok(rows
+        .into_iter()
+        .zip(texts)
+        .map(|(row, texts)| {
+            params
+                .iter()
+                .zip(row)
+                .zip(texts)
+                .map(|((name, value), text)| LoopParam { name: name.clone(), value, text })
+                .collect()
+        })
+        .collect())
+}
+
+/// What a loop's block has to run ahead of `body` for one element: each
+/// loop parameter `body` reads, bound to the element's literal. `None`
+/// when `body` does more with the loop's scope than read its parameters.
+pub(super) fn loop_bindings(body: &Node<'_>, row: &[LoopParam<'_>], file: &str) -> IngestResult<Option<Vec<Expr>>> {
+    let names: Vec<&str> = row.iter().map(|p| p.name.as_str()).collect();
+    if !super::define_method_loop::closure_reads_only(body, &names) {
+        return Ok(None);
     }
-    Ok(Some(tests))
+    let reads = local_reads(body);
+    let mut exprs = Vec::new();
+    for param in row.iter().filter(|p| reads.contains(&p.name)) {
+        let name = Symbol::from(param.name.as_str());
+        exprs.push(Expr::new(
+            Span::synthetic(),
+            ExprNode::Assign { target: LValue::Var { id: VarId(0), name }, value: ingest_expr(&param.value, file)? },
+        ));
+    }
+    Ok(Some(exprs))
 }
 
 /// The method Rails' `test "name"` defines: `test_#{name.gsub(/\s+/, "_")}`.
@@ -2426,16 +2463,16 @@ fn literal_text(node: &Node<'_>) -> Option<String> {
 
 /// A loop test's name: a plain string, a parameter holding a String, or
 /// a string interpolating only the loop's parameters, read with this
-/// element's `texts`.
-fn test_name(node: &Node<'_>, params: &[&str], row: &[Node<'_>], texts: &[String]) -> Option<String> {
+/// element's texts.
+pub(super) fn test_name(node: &Node<'_>, row: &[LoopParam<'_>]) -> Option<String> {
     if let Some(s) = node.as_string_node() {
         return Some(String::from_utf8_lossy(s.unescaped()).into_owned());
     }
     if let Some(read) = node.as_local_variable_read_node().filter(|r| r.depth() == 0) {
-        let at = params.iter().position(|p| *p == constant_id_str(&read.name()))?;
+        let param = row.iter().find(|p| p.name == constant_id_str(&read.name()))?;
         // `test kind` names the test by the String itself; Rails'
         // `name.gsub` raises for anything else.
-        return row[at].as_string_node().map(|_| texts[at].clone());
+        return param.value.as_string_node().map(|_| param.text.clone());
     }
     let mut out = String::new();
     for part in node.as_interpolated_string_node()?.parts().iter() {
@@ -2446,8 +2483,7 @@ fn test_name(node: &Node<'_>, params: &[&str], row: &[Node<'_>], texts: &[String
         let stmts: Vec<Node<'_>> = part.as_embedded_statements_node()?.statements()?.body().iter().collect();
         let [only] = stmts.as_slice() else { return None };
         let read = only.as_local_variable_read_node().filter(|r| r.depth() == 0)?;
-        let at = params.iter().position(|p| *p == constant_id_str(&read.name()))?;
-        out.push_str(&texts[at]);
+        out.push_str(&row.iter().find(|p| p.name == constant_id_str(&read.name()))?.text);
     }
     Some(out)
 }
