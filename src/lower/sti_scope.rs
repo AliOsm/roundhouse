@@ -650,6 +650,36 @@ fn sti_setting(model: &crate::dialect::Model) -> Option<Option<&'static str>> {
     }))
 }
 
+/// The column a model's rows name their class in, where its table has one: `type`, or the one its class body or a parent
+/// model's names, and none where that is `nil` or `false`.
+pub(crate) fn inheritance_column(app: &App, model: &crate::dialect::Model) -> Option<Symbol> {
+    let named = |model: &crate::dialect::Model| {
+        model.body.iter().rev().find_map(|item| {
+            let crate::dialect::ModelBodyItem::Unknown { expr, .. } = item else { return None };
+            inheritance_setting(expr)?;
+            let ExprNode::Send { args, .. } = &*expr.node else { return None };
+            Some(match args.first().map(|a| &*a.node) {
+                Some(ExprNode::Lit { value: Literal::Str { value } }) => Some(Symbol::from(value.as_str())),
+                Some(ExprNode::Lit { value: Literal::Sym { value } }) => Some(value.clone()),
+                _ => None,
+            })
+        })
+    };
+    let mut at = Some(model);
+    let mut setting = None;
+    // Bounded: a parent chain written in a circle has no end.
+    for _ in 0..32 {
+        let Some(model) = at else { break };
+        setting = named(model);
+        if setting.is_some() {
+            break;
+        }
+        at = model.parent.as_ref().and_then(|p| app.models.iter().find(|m| m.name == *p));
+    }
+    let column = setting.unwrap_or_else(|| Some(Symbol::from(INHERITANCE_COLUMN)))?;
+    app.schema.tables.get(&model.table.0)?.columns.iter().any(|c| c.name == column).then_some(column)
+}
+
 /// `call` is a library class's `inheritance_column = nil` / `false` that
 /// [`model_subclasses`] reads, or `= "type"` restating the column it
 /// inherits, so it isn't a dropped class-body call.
