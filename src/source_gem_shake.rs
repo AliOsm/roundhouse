@@ -359,10 +359,14 @@ fn mounted(app: &App, file: FileId) -> bool {
     })
 }
 
-fn file_of_class(c: &LibraryClass) -> Option<FileId> {
+/// The file `c` is written in: a class records no span of its own, so the first real file among its parts says.
+pub(crate) fn file_of_class(c: &LibraryClass) -> Option<FileId> {
     // The class's own header first: a macro the gem defines (parslet's `rule`) leaves its expanded methods' spans in the gem.
     std::iter::once(c.parent_span.file)
         .chain(c.include_spans().map(|span| span.file))
+        // An `include` a pass dropped is still listed. Ahead of the methods, which a gem's hook may have copied in.
+        // Not a call: a class a gem only reopens to `prepend` to (devise's `RouteSet`) is Rails' to call, which the shake does not see.
+        .chain(c.ran.own_listed_spans().map(|span| span.file))
         .chain(c.constants.iter().map(|(_, value)| value.span.file))
         .chain(c.methods.iter().map(|m| m.body.span.file))
         .find(|file| file.0 != 0)

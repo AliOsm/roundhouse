@@ -148,6 +148,15 @@ impl ClassBody {
         self.0.splice(i..=i, run.into_iter().map(moved));
     }
 
+    /// The statements written in the class's own body that this only lists,
+    /// in run order: held in another list, or dropped by a pass.
+    pub fn own_listed_spans(&self) -> impl Iterator<Item = Span> {
+        self.0
+            .iter()
+            .filter(|s| matches!(s.item, BodyItem::Listed { step: None, .. } | BodyItem::Dropped { step: None, .. }) && s.at == s.span().start)
+            .map(BodyStatement::span)
+    }
+
     /// The writes to the class's variables, in run order.
     pub fn variables(&self) -> impl DoubleEndedIterator<Item = &Expr> + Clone {
         self.0.iter().filter_map(BodyStatement::write)
