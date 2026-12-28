@@ -1,0 +1,36 @@
+//! `has_many_before_after_add_app` on CRuby.
+
+use super::{emit_and_run, has_many_before_after_add_app};
+use roundhouse::project::BuildTarget;
+
+#[test]
+fn the_callbacks_run_around_each_add() {
+    let run = has_many_before_after_add_app::app().run_ruby(has_many_before_after_add_app::SCRIPT);
+    run.assert_passes();
+    assert!(run.stdout.contains(has_many_before_after_add_app::EXPECTED), "{}", run.stdout);
+}
+
+fn with_callbacks(handler: &str) -> emit_and_run::Overlay {
+    emit_and_run::real_blog().replace(
+        "app/models/article.rb",
+        "has_many :comments, dependent: :destroy",
+        &format!("has_many :comments, dependent: :destroy, before_add: :stop, after_remove: :stop\n\n  def stop(_comment)\n    {handler}\n  end"),
+    )
+}
+
+fn named(warnings: Vec<String>) -> Vec<&'static str> {
+    ["before_add:", "after_remove:"].into_iter().filter(|option| warnings.iter().any(|w| w.contains(&format!("has_many :comments, {option}")))).collect()
+}
+
+#[test]
+fn the_forms_no_target_runs_are_reported_by_check() {
+    assert_eq!(named(with_callbacks("throw :abort").ingest_warnings()), ["before_add:", "after_remove:"]);
+    assert_eq!(named(with_callbacks("nil").ingest_warnings()), ["after_remove:"]);
+}
+
+#[test]
+fn a_target_with_no_callbacks_reports_them() {
+    let of = |target| named(with_callbacks("nil").lowering_warnings(target).into_iter().map(|w| w.message).collect());
+    assert_eq!(of(BuildTarget::Rust), ["before_add:"]);
+    assert!(of(BuildTarget::Spinel).is_empty());
+}

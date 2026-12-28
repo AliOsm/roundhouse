@@ -518,6 +518,22 @@ pub enum CounterCache {
     Column(Symbol),
 }
 
+/// One `before_add:`, `after_add:`, `before_remove:` or `after_remove:` option of a has_many.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AssociationCallback {
+    pub kind: Symbol,
+    /// In their order; `None` when one of them is a form no target expands.
+    pub handlers: Option<Vec<AssociationCallbackHandler>>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum AssociationCallbackHandler {
+    Method(Symbol),
+    /// `->(owner, record) { … }`, its body as source: it closes over nothing, so a method of the owner's can hold it.
+    Proc { owner: String, record: String, body: String },
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Association {
@@ -629,6 +645,9 @@ pub enum Association {
         /// blockless common case.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         extension: Vec<MethodDef>,
+        /// `before_add:` and its three siblings, as written, for the ruby family to expand (`ingest::has_many_hold`).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        callbacks: Vec<AssociationCallback>,
         /// `primary_key: :source_id` — the OWNER column the foreign key
         /// matches (Rails' `join_primary_key`). `None` means the owner's
         /// own key, `id`. Every reader of this association must go

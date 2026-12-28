@@ -1789,6 +1789,8 @@ pub struct AssocRegistry {
     /// `__push_<name>`, the ruby family): `build` hands its record there
     /// and `<<` goes there.
     has_many_held: HashSet<(ClassId, Symbol)>,
+    /// Of those, the ones whose `create` runs an association callback before the save (`__create_<name>`).
+    has_many_called_back: HashSet<(ClassId, Symbol)>,
     /// (model, has_many name, prefix): `<prefix><name>` is a method of the model a call that takes from, or adds to, the
     /// association goes to (`ingest::collection_writes`).
     has_many_writes: HashSet<(ClassId, Symbol, &'static str)>,
@@ -2374,6 +2376,7 @@ impl AssocRegistry {
             assoc_extension,
             has_many_inverse,
             has_many_held,
+            has_many_called_back,
             has_many_writes,
             through_built,
             has_many_through,
@@ -2400,6 +2403,7 @@ impl AssocRegistry {
         has_many_build_unseedable.remove(&key);
         has_many_owner_key.remove(&key);
         has_many_held.remove(&key);
+        has_many_called_back.remove(&key);
         has_many_writes.retain(|(m, n, _)| m != model || n != name);
         through_built.remove(&key);
         has_many_through.remove(&key);
@@ -3038,6 +3042,9 @@ pub fn build_assoc_registry(models: &[Model]) -> AssocRegistry {
                     }
                     if m.methods().any(|d| d.name.as_str() == format!("__hold_{name}")) {
                         reg.has_many_held.insert((m.name.clone(), name.clone()));
+                    }
+                    if m.methods().any(|d| d.name.as_str() == format!("__create_bang_{name}")) {
+                        reg.has_many_called_back.insert((m.name.clone(), name.clone()));
                     }
                     if owner_key.as_str() != "id" {
                         reg.has_many_owner_key
@@ -7930,8 +7937,14 @@ fn rewrite_send_to_one(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Optio
                             _ => None,
                         };
                         if let Some(ctor_name) = ctor {
+                            // Constructed here and saved there: Rails runs `before_add` ahead of the save.
+                            let called_back = (held
+                                && ctor_name != "new"
+                                && owner_model.as_ref().is_some_and(|m| ctx.assocs.has_many_called_back.contains(&(m.clone(), aname.clone()))))
+                            .then_some(if ctor_name == "create" { "__create_" } else { "__create_bang_" });
                             let holds = held
                                 && (ctor_name == "new"
+                                    || called_back.is_some()
                                     || (matches!(ctor_name, "create" | "create!") && owner_repeats_safely(ir)));
                             // Not saved through the owner's belongs_to on a new owner: Rails refuses `create` there
                             // (`RecordNotSaved`) rather than saving the owner first.
@@ -8099,7 +8112,7 @@ fn rewrite_send_to_one(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Optio
                                 *expr = put(
                                     span,
                                     Some(const_expr(span, &target)),
-                                    Symbol::from(ctor_name),
+                                    Symbol::from(if called_back.is_some() { "new" } else { ctor_name }),
                                     merged,
                                     block,
                                     true,
@@ -8126,7 +8139,10 @@ fn rewrite_send_to_one(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Optio
                                     *expr = put(
                                         span,
                                         Some(if guard_unsaved { owner_again.clone() } else { owner_first.clone() }),
-                                        Symbol::from(format!("__hold_{aname}")),
+                                        Symbol::from(match called_back {
+                                            Some(prefix) => format!("{prefix}{aname}"),
+                                            None => format!("__hold_{aname}"),
+                                        }),
                                         vec![built],
                                         None,
                                         true,

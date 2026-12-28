@@ -24080,6 +24080,10 @@ mod has_many_create_then_update;
 mod has_many_list_answers;
 #[path = "emit_and_run/has_many_list_writes.rs"]
 mod has_many_list_writes;
+#[path = "support/has_many_before_after_add_app.rs"]
+mod has_many_before_after_add_app;
+#[path = "emit_and_run/has_many_before_after_add.rs"]
+mod has_many_before_after_add;
 #[path = "emit_and_run/has_many_load_merges_held_records.rs"]
 mod has_many_load_merges_held_records;
 #[path = "emit_and_run/has_many_through_before_add.rs"]
