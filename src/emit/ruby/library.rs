@@ -15787,7 +15787,7 @@ fn emit_library_class_decl_inner(
     }
 
     // A constant whose initializer runs this class's own methods at load
-    // time (see `partition_deferred_constants`) drags those method
+    // time (see `deferred_constants`) drags those method
     // bodies' constant refs into LOAD time with it — `Sound::BUILTIN`
     // calls `initialize`, which reads `Sound::Image`. Those refs would
     // otherwise be classified body-only and left to the aggregator.
@@ -15847,14 +15847,13 @@ fn emit_library_class_decl_inner(
             || !in_place_freezes.is_empty()
             || (lc.data_define().is_some() && lc.has_constants()))
         && !app.controllers.iter().any(|controller| controller.name == lc.name);
-    // By number, as `eager` and `deferred` name them.
-    let constants: Vec<&(Symbol, Expr)> = lc.constants().collect();
-    let (mut eager, mut deferred, initializers_call_self) = partition_deferred_constants(lc);
+    let (mut deferred, initializers_call_self) = deferred_constants(lc);
     let load_time_bodies = !deferred.is_empty();
     if ordered_body {
-        eager = (0..lc.constant_count()).collect();
         deferred.clear();
     }
+    // One that runs in its place in the body, not after the methods.
+    let is_eager = |constant: &(Symbol, Expr)| !deferred.iter().any(|d| std::ptr::eq(*d, constant));
 
     // Parent + body-derived `require_relative` headers. Helpers return
     // project-root-anchored paths; we relpath each one against `out_dir`
@@ -16174,7 +16173,7 @@ fn emit_library_class_decl_inner(
     // Initializers and eager constants share the source's load-time order,
     // including when a dependency requires closing and reopening the class.
     enum BodyItem<'a> {
-        Constant(usize, &'a Expr),
+        Constant(&'a (Symbol, Expr)),
         Initializer(&'a Expr),
         Call(&'a Expr),
         Include(&'a ClassId),
@@ -16197,8 +16196,8 @@ fn emit_library_class_decl_inner(
     let in_block = |span: &crate::span::Span| app.in_included_block(&lc.name, *span);
     // The one order of the body, whichever file or list has the item (`crate::class_body`).
     let ran = crate::class_body::RunOrder { file: model_file, body: &lc.ran };
-    let mut body: Vec<_> = ran.constants().enumerate().filter(|(i, _)| eager.contains(i))
-        .map(|(i, (place, (_, value)))| (place, BodyItem::Constant(i, value))).collect();
+    let mut body: Vec<_> = ran.constants().filter(|(_, constant)| is_eager(constant))
+        .map(|(place, constant)| (place, BodyItem::Constant(constant))).collect();
     body.extend(lc.ran.variables().filter(|init| {
         // Source-ordered bodies interleave only real `@ivar` and `@@cvar` writes; keep
         // synthetic mattr/cattr `@@` seeds on the partitioned path below.
@@ -16301,9 +16300,9 @@ fn emit_library_class_decl_inner(
         walk_load_time_paths(call, lc, &mut BTreeSet::new(), &mut paths);
         body_requires.extend(paths.iter().filter_map(|p| resolve(p, true)));
     }
-    for &i in &deferred {
-        body_requires.extend(resolve_all(&constants[i].1, true));
-        if let Some(factory) = lifted_data_factory_in(lc, constants[i].0.as_str(), app, classes, factories) {
+    for (name, value) in &deferred {
+        body_requires.extend(resolve_all(value, true));
+        if let Some(factory) = lifted_data_factory_in(lc, name.as_str(), app, classes, factories) {
             for (_, fc_val) in factory.constants() {
                 let (load_reqs, stored_reqs) = resolve_factory_const(fc_val, factory);
                 body_requires.extend(load_reqs);
@@ -16443,10 +16442,10 @@ fn emit_library_class_decl_inner(
             continue;
         }
         let reads_earlier = body.iter().any(|(at, item)| match item {
-            BodyItem::Constant(c, value) => {
+            BodyItem::Constant((name, value)) => {
                 *at < ran.place_at(span.start)
                     && value.span.file == span.file
-                    && readers.get(constants[*c].0.as_str()).is_some_and(|r| r.contains(require))
+                    && readers.get(name.as_str()).is_some_and(|r| r.contains(require))
             }
             _ => false,
         });
@@ -16510,7 +16509,7 @@ fn emit_library_class_decl_inner(
     // the narrowed visibility while earlier statements keep the original one.
     let visibility_body_file = body_file
         .or(model_file)
-        .or_else(|| eager.first().map(|&i| constants[i].1.span.file))
+        .or_else(|| lc.constants().find(|constant| is_eager(constant)).map(|(_, value)| value.span.file))
         .or_else(|| (!lc.parent_span.is_synthetic()).then_some(lc.parent_span.file))
         .or_else(|| lc.include_entries().find_map(|include| include.source()).map(|s| s.file))
         .or_else(|| lc.methods.iter().find(|m| !m.name_span.is_synthetic()).map(|m| m.name_span.file));
@@ -16611,9 +16610,9 @@ fn emit_library_class_decl_inner(
     let mut per_body: Vec<BTreeSet<String>> = Vec::with_capacity(body.len());
     for (_, item) in &body {
         let reqs = match item {
-            BodyItem::Constant(i, expr) => {
-                let mut reqs = resolve_all(expr, true);
-                if let Some(factory) = lifted_data_factory_in(lc, constants[*i].0.as_str(), app, classes, factories) {
+            BodyItem::Constant((name, value)) => {
+                let mut reqs = resolve_all(value, true);
+                if let Some(factory) = lifted_data_factory_in(lc, name.as_str(), app, classes, factories) {
                     for (_, fc_val) in factory.constants() {
                         let (load_reqs, stored_reqs) = resolve_factory_const(fc_val, factory);
                         reqs.extend(load_reqs);
@@ -16640,7 +16639,7 @@ fn emit_library_class_decl_inner(
         let earlier: BTreeSet<&String> = body[..p]
             .iter()
             .filter_map(|(_, item)| match item {
-                BodyItem::Constant(i, _) => readers.get(constants[*i].0.as_str()),
+                BodyItem::Constant((name, _)) => readers.get(name.as_str()),
                 _ => None,
             })
             .flatten()
@@ -17004,9 +17003,8 @@ fn emit_library_class_decl_inner(
     // reaches Object#initialize and raises. Those (and any constant
     // reading them) emit after the methods, which is where the source
     // had them. `emit_deferred_constants` renders that tail.
-    let render_constants = |s: &mut String, which: &[usize]| {
-        for &i in which {
-            let (cname, value) = constants[i];
+    let render_constants = |s: &mut String, which: &[&(Symbol, Expr)]| {
+        for (cname, value) in which.iter().copied() {
             let own = !value.cold().top_level;
             let scope = if data_block && !own { "::" } else { "" };
             nested.borrow_mut().write_expr(s, depth, lc, value);
@@ -17317,7 +17315,7 @@ fn emit_library_class_decl_inner(
     let render_body = |s: &mut String, items: &[(crate::class_body::BodyPlace, BodyItem<'_>)]| {
         for (_, item) in items {
             match item {
-                BodyItem::Constant(i, _) => render_constants(s, &[*i]),
+                BodyItem::Constant(constant) => render_constants(s, &[*constant]),
                 BodyItem::Call(expr) => {
                     nested.borrow_mut().write_expr(s, depth, lc, expr);
                     for line in super::emit_expr(&top_level(expr)).lines() {
@@ -17380,7 +17378,7 @@ fn emit_library_class_decl_inner(
         start = *at;
     }
     render_body(&mut s, &body[start..]);
-    if !eager.is_empty() && !lc.methods.is_empty() {
+    if lc.constants().any(&is_eager) && !lc.methods.is_empty() {
         writeln!(s).unwrap();
     }
 
@@ -17522,7 +17520,7 @@ fn emit_library_class_decl_inner(
     //   run AFTER `deferred` so the constant is already defined.
     let remaining_inits = |init: &Expr| !ordered_body || !source_ordered_initializer(init);
     let deferred_const_names: crate::det::HashSet<&str> =
-        deferred.iter().map(|&idx| constants[idx].0.as_str()).collect();
+        deferred.iter().map(|(name, _)| name.as_str()).collect();
     let owner_segments: Vec<&str> = lc.name.0.as_str().split("::").collect();
     fn is_const_named(expr: &Expr, want: &str) -> bool {
         let ExprNode::Const { path } = &*expr.node else { return false };
@@ -18509,15 +18507,14 @@ fn is_model_or_library_class(name: &str, app: &App, classes: ClassScope<'_>) -> 
     is_model_named(name, app) || !library_classes_named(name, app, classes).is_empty()
 }
 
-/// Split a class's constants into the ones that can be initialized
-/// before its methods exist and the ones that can't. A constant defers
+/// The class's constants that can't be initialized before its methods
+/// exist, in run order. A constant defers
 /// when its initializer dispatches to this class — a bare `new(…)` or a
 /// receiverless call naming one of its own methods, or either of those
 /// SPELLED WITH THE CLASS NAME (`Sound.new(…)`) — or when it reads a
 /// constant that already deferred. A self-dispatch inside a STORED
-/// closure doesn't count: that body runs on call, not on load. Returns
-/// index lists so both groups keep source order, and whether class-ivar
-/// initializers also reach method bodies at load time.
+/// closure doesn't count: that body runs on call, not on load. Also
+/// whether class-ivar initializers reach method bodies at load time.
 ///
 /// The class-name spelling is not hypothetical: `lower::class_body_new`
 /// gives a class body's bare `new` its receiver (a receiverless call is
@@ -18529,7 +18526,7 @@ fn is_model_or_library_class(name: &str, app: &App, classes: ClassScope<'_>) -> 
 /// suite's 52 files. The fact the rule is about is "does this
 /// initializer dispatch to this class", and both spellings are that
 /// fact.
-fn partition_deferred_constants(lc: &LibraryClass) -> (Vec<usize>, Vec<usize>, bool) {
+fn deferred_constants(lc: &LibraryClass) -> (Vec<&(Symbol, Expr)>, bool) {
     fn is_own_class(recv: &Option<Expr>, class_name: &str) -> bool {
         let Some(r) = recv else { return false };
         if matches!(&*r.node, ExprNode::SelfRef) { return true; }
@@ -18638,19 +18635,17 @@ fn partition_deferred_constants(lc: &LibraryClass) -> (Vec<usize>, Vec<usize>, b
     let own: crate::det::HashSet<&str> =
         lc.methods.iter().map(|m| m.name.as_str()).collect();
     let mut deferred_names: crate::det::HashSet<String> = crate::det::HashSet::default();
-    let (mut eager, mut deferred) = (Vec::new(), Vec::new());
-    for (i, (name, value)) in lc.constants().enumerate() {
+    let mut deferred = Vec::new();
+    for constant @ (name, value) in lc.constants() {
         if calls_self(value, &own, &deferred_names, lc.name.0.as_str()) {
             deferred_names.insert(name.as_str().to_string());
             written_constants(value, &mut deferred_names);
-            deferred.push(i);
-        } else {
-            eager.push(i);
+            deferred.push(constant);
         }
     }
     let initializers_call_self = lc.ran.variables()
         .any(|init| calls_self(init, &own, &deferred_names, lc.name.0.as_str()));
-    (eager, deferred, initializers_call_self)
+    (deferred, initializers_call_self)
 }
 
 /// Writes every relative constant read in `expr` as a read from the top
@@ -20268,7 +20263,7 @@ pub(super) fn walk_const_paths(e: &Expr, out: &mut BTreeSet<Vec<String>>) {
 /// body of a closure it stores (`-> { … }`, `proc { … }`, `lambda { … }`,
 /// `Proc.new { … }`), which runs when something calls it, unless the
 /// expression calls it right there (`(-> { … }).call`). A block a call
-/// runs now (`map`, `each`) is walked, as `partition_deferred_constants`
+/// runs now (`map`, `each`) is walked, as `deferred_constants`
 /// reads it.
 /// The constants the methods `e` calls name, as they run: `K.m(…)` on a class of `classes` walks `K.m` (`K.new` its
 /// `initialize`), and a receiverless call in a method the same class's method of the name on that side, to `depth`
