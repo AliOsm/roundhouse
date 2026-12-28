@@ -3,7 +3,7 @@
 use super::emit_and_run::{Overlay, real_blog};
 
 pub fn app() -> Overlay {
-    let routes: String = ["cleaned", "added", "skipped", "read_back"]
+    let routes: String = ["cleaned", "added", "skipped", "tapped", "read_back"]
         .map(|a| format!("  post \"/loans/{a}\", to: \"loans#{a}\"\n"))
         .concat();
     real_blog()
@@ -46,6 +46,11 @@ const CONTROLLER: &str = r##"class LoansController < ApplicationController
     show loan
   end
 
+  def tapped
+    given = params.require(:loan).permit(:title, :copies).tap { |loan| loan[:slug] = clean("t ") }
+    show Loan.create!(given)
+  end
+
   def read_back
     given = loan_params
     before = given.key?(:slug)
@@ -76,9 +81,9 @@ def probe(action, extra = {})
   c.response_body
 end
 
-got = [probe(:cleaned), probe(:added), probe(:skipped), probe(:skipped, { "rename" => "1", "empty" => "1" }), probe(:read_back)]
+got = [probe(:cleaned), probe(:added), probe(:skipped), probe(:skipped, { "rename" => "1", "empty" => "1" }), probe(:tapped), probe(:read_back)]
 want = [
-  '"a",4,nil,nil', '" a ",3,"a","7"', '" a ",3,"kept","kept"', '" a ",3,"a",nil', "false,true,s,s,title+copies+slug"
+  '"a",4,nil,nil', '" a ",3,"a","7"', '" a ",3,"kept","kept"', '" a ",3,"a",nil', '" a ",3,"t",nil', "false,true,s,s,title+copies+slug"
 ]
 raise got.inspect unless got == want
 puts "params write values passed"

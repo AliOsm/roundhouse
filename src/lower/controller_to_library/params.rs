@@ -166,7 +166,7 @@ pub struct ParamsSpec {
     /// it in (`field_ty`); the record keeps the request's String.
     pub defaulted: BTreeMap<Symbol, Vec<Ty>>,
     /// Keys only a `ps[:k] = v` adds, with what each writes: fields on the ruby family alone (`carry_nested`).
-    pub added: BTreeMap<Symbol, Vec<Ty>>,
+    pub added: Vec<(Symbol, Vec<Ty>)>,
     pub wants_assign: bool,
 }
 
@@ -282,7 +282,12 @@ impl ParamsSpecs {
         for spec in &mut self.specs {
             spec.ruby_values = on;
             // As a merge's key: never read from the request, and given to the model only once written.
-            for (key, tys) in if on { std::mem::take(&mut spec.added) } else { BTreeMap::new() } {
+            for (key, tys) in if on { std::mem::take(&mut spec.added) } else { Vec::new() } {
+                // Not where a permitted key is named like the new one's flag, or the other way round: left out, the write is reported.
+                let clashes = spec.fields.iter().any(|f| *f == provided_field(&key) || provided_field(f) == key);
+                if clashes {
+                    continue;
+                }
                 if !spec.fields.contains(&key) && !spec.nested_candidates.iter().any(|c| c.name == key) {
                     spec.fields.push(key.clone());
                     spec.merged_only.insert(key.clone());
@@ -1177,7 +1182,15 @@ fn scan_lookup_demand(controllers: &[Controller], specs: &mut ParamsSpecs) {
     for (class, key, ty) in written {
         if let Some(spec) = specs.specs.iter_mut().find(|spec| spec.class_id == class) {
             let permitted = spec.fields.contains(&key) || spec.nested_candidates.iter().any(|c| c.name == key);
-            let tys = if permitted { &mut spec.written } else { &mut spec.added }.entry(key).or_default();
+            let tys = if permitted {
+                spec.written.entry(key).or_default()
+            } else {
+                let at = spec.added.iter().position(|(k, _)| *k == key).unwrap_or_else(|| {
+                    spec.added.push((key, Vec::new()));
+                    spec.added.len() - 1
+                });
+                &mut spec.added[at].1
+            };
             if !tys.contains(&ty) {
                 tys.push(ty);
             }
@@ -1448,7 +1461,7 @@ pub fn specs_from_lists(lists: &[(Symbol, Vec<Symbol>)]) -> ParamsSpecs {
                 nested_fields: BTreeMap::new(),
                 written: BTreeMap::new(),
                 merged_only: Default::default(),
-                added: BTreeMap::new(),
+                added: Vec::new(),
                 defaulted: BTreeMap::new(),
                 wants_assign: false,
             })
@@ -1516,7 +1529,7 @@ fn record(
                 nested_fields: BTreeMap::new(),
                 written: BTreeMap::new(),
                 merged_only: Default::default(),
-                added: BTreeMap::new(),
+                added: Vec::new(),
                 defaulted: BTreeMap::new(),
                 wants_assign: false,
             });
@@ -4889,7 +4902,15 @@ pub(super) fn read_permitted_locals(mut expr: Expr, helpers: &[crate::dialect::A
         }
     }
     let mut locals = HashMap::default();
-    held(&expr, &helper_spec_map(helpers, specs), &mut locals);
+    // Until nothing more is ruled out: a local read before another write to its source may hold that too.
+    let helpers = helper_spec_map(helpers, specs);
+    loop {
+        let before = locals.clone();
+        held(&expr, &helpers, &mut locals);
+        if locals == before {
+            break;
+        }
+    }
     if locals.values().any(|held| *held) {
         walk(&mut expr, &locals);
     }
