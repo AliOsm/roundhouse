@@ -4,6 +4,7 @@ use crate::det::{HashMap, HashSet};
 use super::{Analyzer, ClassInfo, ConstScope, Ctx, extract_ivar_assignments};
 use crate::App;
 use crate::dialect::{AccessorKind, MethodReceiver};
+use crate::expr::{Expr, ExprNode, LValue, Literal};
 use crate::ident::{ClassId, Symbol};
 use crate::ty::Ty;
 
@@ -152,8 +153,21 @@ impl Analyzer {
             extract_ivar_assignments(setup, &mut ctx.ivar_bindings);
             ctx.ivar_bindings.retain(|_, ty| !ty.is_unknown());
         }
+        // A helper runs across every test in the class, so an ivar initialized
+        // in `setup` (e.g. `@reply = nil`) and reassigned in a test or helper
+        // (e.g. `@reply = ->(x) { ... }`) must not retain its narrow `setup`
+        // type while helpers are analyzed and constant-folded.
+        let mut helper_ctx = ctx.clone();
+        drop_reassigned_setup_ivars(
+            module
+                .tests
+                .iter()
+                .map(|t| &t.body)
+                .chain(module.helpers.iter().map(|h| &h.body)),
+            &mut helper_ctx.ivar_bindings,
+        );
         for method in &mut module.helpers {
-            let mut default_ctx = ctx.clone();
+            let mut default_ctx = helper_ctx.clone();
             for index in 0..method.params.len() {
                 let param = &mut method.params[index];
                 if let Some(default) = &mut param.default {
@@ -164,18 +178,96 @@ impl Analyzer {
                 // Re-seed after typing this default: a dependent default
                 // must see the fresh binding, not last round's default.
                 let name = param.name.clone();
-                let seeded = self.seed_method_params(&ctx, &module.name, method, false);
+                let seeded = self.seed_method_params(&helper_ctx, &module.name, method, false);
                 if let Some(ty) = seeded.local_bindings.get(&name) {
                     default_ctx.local_bindings.insert(name, ty.clone());
                 }
             }
-            let method_ctx = self.seed_method_params(&ctx, &module.name, method, false);
+            let method_ctx = self.seed_method_params(&helper_ctx, &module.name, method, false);
             typer.analyze_method_body(&mut method.body, &method_ctx);
         }
         for test in &mut module.tests {
-            // Setup's ivars survive, its locals do not. Keep bare source
-            // calls bare for the existing keyword-forwarding lowerer.
-            typer.analyze_expr(&mut test.body, &ctx);
+            // Setup's ivars survive, its locals do not. Drop any setup binding
+            // that this test itself reassigns to a different shape so inline
+            // guards like `@reply.respond_to?(:call)` are not folded away.
+            let mut test_ctx = ctx.clone();
+            drop_reassigned_setup_ivars(std::iter::once(&test.body), &mut test_ctx.ivar_bindings);
+            typer.analyze_expr(&mut test.body, &test_ctx);
         }
+    }
+}
+
+fn drop_reassigned_setup_ivars<'a>(
+    exprs: impl IntoIterator<Item = &'a Expr>,
+    bindings: &mut HashMap<Symbol, Ty>,
+) {
+    if bindings.is_empty() {
+        return;
+    }
+    fn scan(e: &Expr, bindings: &mut HashMap<Symbol, Ty>) {
+        match &*e.node {
+            ExprNode::Assign { target: LValue::Ivar { name }, value }
+            | ExprNode::OpAssign { target: LValue::Ivar { name }, value, .. } => {
+                let drop = match bindings.get(name) {
+                    None => false,
+                    Some(Ty::Nil) => !matches!(&*value.node, ExprNode::Lit { value: Literal::Nil }),
+                    Some(existing) => {
+                        is_callable_expr(value)
+                            || literal_shape_differs(value, existing)
+                            || value
+                                .ty
+                                .as_ref()
+                                .is_some_and(|t| !t.is_unknown() && t != existing)
+                    }
+                };
+                if drop {
+                    bindings.remove(name);
+                }
+            }
+            ExprNode::MultiAssign { targets, .. } => {
+                for t in targets {
+                    if let LValue::Ivar { name } = t {
+                        bindings.remove(name);
+                    }
+                }
+            }
+            _ => {}
+        }
+        e.node.for_each_child(&mut |child| scan(child, bindings));
+    }
+    for expr in exprs {
+        scan(expr, bindings);
+    }
+}
+
+fn is_callable_expr(e: &Expr) -> bool {
+    match &*e.node {
+        ExprNode::Lambda { .. } => true,
+        ExprNode::Send { recv: None, method, block: Some(_), .. }
+            if matches!(method.as_str(), "lambda" | "proc") =>
+        {
+            true
+        }
+        ExprNode::Send { recv: Some(r), method, block: Some(_), .. }
+            if method.as_str() == "new"
+                && matches!(&*r.node, ExprNode::Const { path } if path.last().is_some_and(|s| s.as_str() == "Proc")) =>
+        {
+            true
+        }
+        _ => false,
+    }
+}
+
+fn literal_shape_differs(value: &Expr, existing: &Ty) -> bool {
+    match &*value.node {
+        ExprNode::Lit { value: Literal::Nil } => !matches!(existing, Ty::Nil),
+        ExprNode::Lit { value: Literal::Str { .. } } => !matches!(existing, Ty::Str),
+        ExprNode::Lit { value: Literal::Int { .. } } => !matches!(existing, Ty::Int),
+        ExprNode::Lit { value: Literal::Float { .. } } => !matches!(existing, Ty::Float),
+        ExprNode::Lit { value: Literal::Bool { .. } } => !matches!(existing, Ty::Bool),
+        ExprNode::Lit { value: Literal::Sym { .. } } => !matches!(existing, Ty::Sym),
+        ExprNode::Hash { .. } => !matches!(existing, Ty::Hash { .. }),
+        ExprNode::Array { .. } => !matches!(existing, Ty::Array { .. }),
+        _ => false,
     }
 }
