@@ -708,8 +708,12 @@ fn an_inherited_hook_that_reads_the_class_s_name_leaves_its_constructor_known() 
     assert!(!refused("child.label = child.name&.underscore", "", "name"), "and what is asked of it");
     assert!(refused(named, replaces, "name"), "the family's own, which replaces new");
     assert!(refused("child.label = child.setup", "", "setup"), "a name no class answers by itself");
-    for core in ["class Module", "class Class", "class Object", "module Kernel"] {
-        let reopened = format!("{core}\n  def name\n    define_singleton_method(:new) {{ |**options| options }}\n    \"core\"\n  end\nend\n\n---\n");
-        assert!(refused(named, &reopened, "name"), "{core} reopened with a name that replaces new");
+    for core in ["class Module", "class Class", "class Object", "module Kernel", "module Names"] {
+        // `Names` is mixed into `Class`.
+        let mixin = if core == "module Names" { "class Class\n  include Names\nend\n\n" } else { "" };
+        let reopened = format!("{core}\n  def name\n    define_singleton_method(:new) {{ |**options| options }}\n    \"core\"\n  end\nend\n\n{mixin}---\n");
+        assert!(refused(named, &reopened, "name"), "{core} with a name that replaces new");
+        let own = format!("{reopened}  def self.name = \"Part\"\n");
+        assert!(!refused(named, &own, "name"), "the family's own stands before {core}'s");
     }
 }

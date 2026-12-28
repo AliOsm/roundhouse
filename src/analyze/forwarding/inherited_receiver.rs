@@ -44,8 +44,7 @@ pub(super) fn harmless_methods(
         let harmless = super::methods(app).filter(|(_, method)| method.name == *name).all(|(class, method)| {
             let runs = match method.receiver {
                 MethodReceiver::Class => family.classes.contains(class) || family.modules.contains(class),
-                // A reopened `Module` answers every class.
-                MethodReceiver::Instance => extended.contains(class) || CLASS_ANCESTORS.contains(&class.0.as_str().trim_start_matches("::")),
+                MethodReceiver::Instance => extended.contains(class),
             };
             answered |= runs && method.receiver == MethodReceiver::Class && family.line.contains(class);
             // A private one isn't what an explicit receiver runs: `method_missing` is.
@@ -53,9 +52,21 @@ pub(super) fn harmless_methods(
             !runs || (method.visibility == MethodVisibility::Public && !code.any(hands_over_self) && !changes_lookup(method, context))
         });
         // Ruby's own answers where the family defines none: another class's `name` is not what `child.name` runs.
-        harmless && (answered || CLASS_READS.contains(&name.as_str()))
+        harmless && (answered || (CLASS_READS.contains(&name.as_str()) && core_answers(app, index, context, name)))
     });
     called
+}
+
+/// Whether `Module`'s own `name` is what a class answers with: nothing that may stand before it does more than read. Any
+/// module counts, as the app may mix it into `Class` where no class body says so.
+fn core_answers(app: &App, index: &SourceContractIndex<'_>, context: &ConstructorMutationContext<'_>, name: &Symbol) -> bool {
+    let core = |class: &ClassId| CLASS_ANCESTORS.contains(&class.0.as_str().trim_start_matches("::"));
+    !super::methods(app).any(|(class, method)| {
+        method.name == *name
+            && method.receiver == MethodReceiver::Instance
+            && (core(class) || index.modules.contains(class))
+            && (hands_over_self(&method.body) || changes_lookup(method, context))
+    })
 }
 
 /// The methods called by name on `receiver` itself, and those of them that some call may hand code to run: a block, or
