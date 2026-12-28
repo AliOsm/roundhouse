@@ -3276,7 +3276,8 @@ fn emit_fields_for(
     } else {
         super::form_with::rewrite_form_index_reads(&body, &nested_param_str, &index_value)
     };
-    let mut fields = super::walk_counting(&body, &inner);
+    let marked = (nested_attributes && crate::lower::nested_hidden_id::conditional(&body, &nested_param)).then(|| crate::lower::nested_hidden_id::mark(&body, &nested_param)).flatten();
+    let mut fields = super::walk_counting(marked.as_ref().map_or(&body, |m| &m.body), &inner);
     if !nested_attributes {
         out.extend(fields);
         return Some(out);
@@ -3287,18 +3288,12 @@ fn emit_fields_for(
             && matches!(&*v.node, ExprNode::Lit { value: Literal::Bool { value: false } })
     });
     if include_id
-        && !calls_hidden_id(&body, &nested_param_str)
+        && (marked.is_some() || !calls_hidden_id(&body, &nested_param_str))
         && let Some(nested_binding) = inner.form_records.last()
     {
         let id = lit_sym(Symbol::from("id"));
-        fields.push(Expr::new(
-            Span::synthetic(),
-            ExprNode::If {
-                cond: send(Some(record_ref()), "persisted?", Vec::new(), None, false),
-                then_branch: super::seq(emit_hidden_field(Some(&id), &[], nested_binding, &inner)),
-                else_branch: Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Nil }),
-            },
-        ));
+        let field = emit_hidden_field(Some(&id), &[], nested_binding, &inner);
+        added_hidden_id(send(Some(record_ref()), "persisted?", Vec::new(), None, false), field, marked.as_ref(), &mut fields);
     }
     out.push(Expr::new(
         Span::synthetic(),
@@ -3447,20 +3442,15 @@ fn emit_nested_collection_fields(
     loop_body.push(assign(&child_index_var, value));
     let model_name_for_object = format!("{}[{}_attributes][{CHILD_INDEX_MARK}]", binding.model_name, nested.as_str());
     let builder_object = nested_builder_object(binding, nested_param, &model_name_for_object, &record_var, &body, Some(var(&child_index_var)));
-    let mut fields = walk_body(&body, &inner);
+    let marked = crate::lower::nested_hidden_id::conditional(&body, nested_param).then(|| crate::lower::nested_hidden_id::mark(&body, nested_param)).flatten();
+    let mut fields = walk_body(marked.as_ref().map_or(&body, |m| &m.body), &inner);
     if include_id
-        && !calls_hidden_id(&body, param)
+        && (marked.is_some() || !calls_hidden_id(&body, param))
         && let Some(nested_binding) = inner.form_records.last()
     {
         let id = lit_sym(Symbol::from("id"));
-        fields.push(Expr::new(
-            Span::synthetic(),
-            ExprNode::If {
-                cond: send(Some(var(record_var.as_str())), "persisted?", Vec::new(), None, false),
-                then_branch: super::seq(emit_hidden_field(Some(&id), &[], nested_binding, &inner)),
-                else_branch: Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Nil }),
-            },
-        ));
+        let field = emit_hidden_field(Some(&id), &[], nested_binding, &inner);
+        added_hidden_id(send(Some(var(record_var.as_str())), "persisted?", Vec::new(), None, false), field, marked.as_ref(), &mut fields);
     }
     if let Some(object) = builder_object {
         fields.insert(0, object);
@@ -3627,6 +3617,35 @@ fn mark_text_in(e: &mut Expr, mark: &str, value: &Expr, escaped: &Expr, inside: 
         }
         _ => {}
     }
+}
+
+/// `if <record>.persisted? && !wrote && shown`: the id Rails adds, with the locals that decide it started before the fields.
+fn added_hidden_id(persisted: Expr, id_field: Vec<Expr>, marked: Option<&crate::lower::nested_hidden_id::Marked>, fields: &mut Vec<Expr>) {
+    let and = |left: Expr, right: Expr| {
+        let mut both = Expr::new(Span::synthetic(), ExprNode::BoolOp { op: crate::expr::BoolOpKind::And, surface: Default::default(), left, right });
+        both.ty = Some(crate::ty::Ty::Bool);
+        both
+    };
+    let local = |name: &Symbol| {
+        let mut read = Expr::new(Span::synthetic(), ExprNode::Var { id: VarId(0), name: name.clone() });
+        read.ty = Some(crate::ty::Ty::Bool);
+        read
+    };
+    let mut cond = persisted;
+    if let Some(marked) = marked {
+        fields.insert(0, crate::lower::nested_hidden_id::set(&marked.wrote, false));
+        let mut unwritten = send(Some(local(&marked.wrote)), "!", Vec::new(), None, false);
+        unwritten.ty = Some(crate::ty::Ty::Bool);
+        cond = and(cond, unwritten);
+        if let Some(shown) = &marked.shown {
+            fields.insert(0, crate::lower::nested_hidden_id::set(shown, false));
+            cond = and(cond, local(shown));
+        }
+    }
+    fields.push(Expr::new(
+        Span::synthetic(),
+        ExprNode::If { cond, then_branch: super::seq(id_field), else_branch: Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Nil }) },
+    ));
 }
 
 /// Whether a `fields_for` body writes the record's id itself (`f.hidden_field :id`), which Rails then does not repeat.

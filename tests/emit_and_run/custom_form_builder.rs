@@ -546,13 +546,13 @@ puts "local passed"
     assert!(run.stdout.contains("local passed"), "{}", run.stdout);
 }
 
-/// A body that writes the record's hidden id only under a condition: Rails adds its own unless that write ran, which
-/// the lowering would decide at compile time; reported rather than drop the id when the condition is false.
+/// A hidden id written inside an expression, where nothing can say whether it ran: reported rather than drop the id when
+/// the condition is false. One written as a statement of its own is `nested_hidden_id`'s.
 #[test]
 fn a_conditional_hidden_id_in_nested_attributes_is_reported() {
     let (_, errors) = emit_and_run::real_blog()
         .edit("app/models/comment.rb", "  belongs_to :article\n", "  belongs_to :article\n  accepts_nested_attributes_for :article\n")
-        .write("app/views/comments/_comment.html.erb", "<%= form_with(model: comment, url: \"/c\") do |form| %>\n<%= form.fields_for :article do |a| %>\n<% if comment.body.present? %><%= a.hidden_field :id %><% end %>\n<% end %>\n<% end %>\n")
+        .write("app/views/comments/_comment.html.erb", "<%= form_with(model: comment, url: \"/c\") do |form| %>\n<%= form.fields_for :article do |a| %>\n<%= a.hidden_field(:id) if comment.body.present? %>\n<% end %>\n<% end %>\n")
         .emit(roundhouse::build_target::BuildTarget::Ruby);
     assert!(errors.iter().any(|e| e.contains("hidden id only under a condition")), "{errors:#?}");
 }

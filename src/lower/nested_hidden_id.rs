@@ -1,0 +1,149 @@
+//! `form.fields_for :books do |b|` whose body writes `b.hidden_field :id` where only the run knows. Rails adds the persisted
+//! record's id after a body that did not write it and answered something: a body that shows nothing gets none
+//! (`capture` answers nil). The body is given two locals that say so as it runs.
+
+use crate::expr::{Expr, ExprNode, LValue, Literal};
+use crate::ident::{Symbol, VarId};
+use crate::span::Span;
+use crate::ty::Ty;
+
+pub(crate) struct Marked {
+    pub body: Expr,
+    /// `None` where the body shows something whatever it runs.
+    pub shown: Option<Symbol>,
+    pub wrote: Symbol,
+}
+
+/// Whether `body` calls `param.hidden_field :id` under a condition or in a block.
+pub(crate) fn conditional(body: &Expr, param: &Symbol) -> bool {
+    fn walk(e: &Expr, param: &Symbol, under: bool) -> bool {
+        if under && writes_id(e, param) {
+            return true;
+        }
+        let under = under || branches(e);
+        let mut found = false;
+        e.node.for_each_child(&mut |c| found |= walk(c, param, under));
+        found
+    }
+    walk(body, param, false)
+}
+
+/// The body with its marks, or `None` where one of the calls is no statement of its own (`x if y` inside `<%= %>`).
+pub(crate) fn mark(body: &Expr, param: &Symbol) -> Option<Marked> {
+    let (wrote, shown) = (Symbol::from(format!("rh_{}_wrote_id", param.as_str())), Symbol::from(format!("rh_{}_shown", param.as_str())));
+    let top = statements(body);
+    // The last text is what the block answers, blank or not.
+    let always = top.iter().any(|s| shows(s)) || top.iter().rev().find(|s| !reads_buffer(s)).is_some_and(|s| appended(s).is_some());
+    let body = place(body, param, &wrote, if always { None } else { Some(&shown) }, true)?;
+    Some(Marked { body, shown: (!always).then_some(shown), wrote })
+}
+
+pub(crate) fn set(name: &Symbol, value: bool) -> Expr {
+    let mut lit = Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Bool { value } });
+    lit.ty = Some(Ty::Bool);
+    Expr::new(Span::synthetic(), ExprNode::Assign { target: LValue::Var { id: VarId(0), name: name.clone() }, value: lit })
+}
+
+fn writes_id(e: &Expr, param: &Symbol) -> bool {
+    matches!(&*e.node, ExprNode::Send { recv: Some(r), method, args, .. }
+        if method.as_str() == "hidden_field"
+            && matches!(&*r.node, ExprNode::Var { name, .. } if name == param)
+            && matches!(args.first().map(|a| &*a.node), Some(ExprNode::Lit { value: Literal::Sym { value } }) if value.as_str() == "id"))
+}
+
+fn branches(e: &Expr) -> bool {
+    matches!(&*e.node, ExprNode::If { .. } | ExprNode::Case { .. } | ExprNode::While { .. } | ExprNode::BoolOp { .. } | ExprNode::Lambda { .. })
+}
+
+fn statements(e: &Expr) -> Vec<&Expr> {
+    match &*e.node {
+        ExprNode::Seq { exprs } => exprs.iter().collect(),
+        _ => vec![e],
+    }
+}
+
+fn is_buffer(e: &Expr) -> bool {
+    matches!(&*e.node, ExprNode::Var { name, .. } if name.as_str() == "_buf")
+}
+
+fn reads_buffer(e: &Expr) -> bool {
+    is_buffer(e) || matches!(&*e.node, ExprNode::Lit { value: Literal::Nil })
+}
+
+/// What `_buf = _buf + x` appends.
+fn appended(e: &Expr) -> Option<&Expr> {
+    let ExprNode::Assign { target: LValue::Var { name, .. }, value } = &*e.node else { return None };
+    let ExprNode::Send { recv: Some(recv), method, args, .. } = &*value.node else { return None };
+    (name.as_str() == "_buf" && method.as_str() == "+" && is_buffer(recv)).then(|| args.first()).flatten()
+}
+
+fn shows(e: &Expr) -> bool {
+    appended(e).is_some_and(|x| !matches!(&*x.node, ExprNode::Lit { value: Literal::Str { value } } if value.trim().is_empty()))
+}
+
+/// Whether `e` calls it outside any branch of its own.
+fn writes_directly(e: &Expr, param: &Symbol) -> bool {
+    if writes_id(e, param) {
+        return true;
+    }
+    if branches(e) {
+        return false;
+    }
+    let mut found = false;
+    e.node.for_each_child(&mut |c| found |= writes_directly(c, param));
+    found
+}
+
+fn place(e: &Expr, param: &Symbol, wrote: &Symbol, shown: Option<&Symbol>, top: bool) -> Option<Expr> {
+    let list = statements(e);
+    let mut out = Vec::new();
+    if let Some(shown) = shown
+        && !top
+        && list.iter().any(|s| shows(s))
+    {
+        out.push(set(shown, true));
+    }
+    for stmt in list {
+        if writes_directly(stmt, param) {
+            appended(stmt)?;
+            out.push(set(wrote, true));
+        }
+        out.push(inside(stmt, param, wrote, shown)?);
+    }
+    Some(match out.len() {
+        1 => out.remove(0),
+        _ => Expr::new(e.span, ExprNode::Seq { exprs: out }),
+    })
+}
+
+/// `stmt` with the marks placed in its branches and blocks.
+fn inside(stmt: &Expr, param: &Symbol, wrote: &Symbol, shown: Option<&Symbol>) -> Option<Expr> {
+    fn walk(e: &mut Expr, go: &dyn Fn(&Expr) -> Option<Expr>, param: &Symbol, ok: &mut bool) {
+        let mut body = |b: &mut Expr| match go(b) {
+            Some(placed) => *b = placed,
+            None => *ok = false,
+        };
+        match &mut *e.node {
+            ExprNode::If { then_branch, else_branch, .. } => {
+                body(then_branch);
+                if !reads_buffer(else_branch) {
+                    body(else_branch);
+                }
+            }
+            ExprNode::Case { arms, .. } => arms.iter_mut().for_each(|arm| body(&mut arm.body)),
+            ExprNode::While { body: b, .. } | ExprNode::Lambda { body: b, .. } => body(b),
+            // Its right side is no statement a mark can stand before.
+            ExprNode::BoolOp { .. } => *ok &= !contains(e, param),
+            _ => e.node.for_each_child_mut(&mut |c| walk(c, go, param, ok)),
+        }
+    }
+    fn contains(e: &Expr, param: &Symbol) -> bool {
+        let mut found = writes_id(e, param);
+        e.node.for_each_child(&mut |c| found |= contains(c, param));
+        found
+    }
+    let mut out = stmt.clone();
+    let mut ok = true;
+    walk(&mut out, &|b| place(b, param, wrote, shown, false), param, &mut ok);
+    ok.then_some(out)
+}
