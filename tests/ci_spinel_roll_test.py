@@ -1064,6 +1064,23 @@ spinel: real-blog/app/models/article.rb:3: a typed Hash is passed to `create!`
         self.assertEqual(self.quoted(self.RUN_TIME, "toolchain", "real_blog_spinel_tests_pass", "candidate"), first)
         self.assertEqual(self.quoted(self.RUN_TIME, "toolchain", "real_blog_spinel_tests_pass"), first)
 
+    RAISED = """test other::passes_natively ... ok
+thread 'aasm::aasm_fires_events_and_persists_the_state_natively' (2735) panicked at tests/spinel_toolchain/aasm.rs:25:5:
+exit status: 1 (exited non-zero)
+undefined method 'permit' for nil (NoMethodError)
+test aasm::aasm_fires_events_and_persists_the_state_natively ... FAILED
+"""
+
+    def test_a_program_that_raised_is_quoted_from_its_exception(self):
+        name = "aasm::aasm_fires_events_and_persists_the_state_natively"
+        self.assertEqual(self.quoted(self.RAISED, "toolchain", name), "undefined method 'permit' for nil (NoMethodError)")
+        # A failure of one of its tests, or the compiler's own sentence, still comes first.
+        failed = self.RAISED.replace("exit status: 1 (exited non-zero)", "FAIL OrderTest#test_ships: expected shipped")
+        self.assertEqual(self.quoted(failed, "toolchain", name), "FAIL OrderTest#test_ships: expected shipped")
+        refused = self.RAISED.replace("exit status: 1 (exited non-zero)", "spinel: app/models/order.rb:3: a typed Hash is passed to `create!`")
+        self.assertEqual(self.quoted(refused, "toolchain", name), "spinel: app/models/order.rb:3: a typed Hash is passed to `create!`")
+        self.assertEqual(self.quoted(self.RAISED.replace(" (NoMethodError)", ""), "toolchain", name), "")
+
     def test_each_revision_is_quoted_from_its_own_run(self):
         self.assertEqual(
             self.quoted(self.RUN_TIME, "toolchain", "real_blog_spinel_tests_pass", "baseline"),
