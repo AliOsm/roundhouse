@@ -457,6 +457,9 @@ fn is_app_route_block(call: &ruby_prism::CallNode<'_>, methods: &[&str]) -> bool
     !is_engine
 }
 
+/// What a frame holds for a name a scope writes as a default (`scope id: "12"`): no pattern Ruby's `Regexp#source` answers.
+const DEFAULTED: &str = "\0default";
+
 /// Inherited `scope`/`constraints` frames (`None` = all keys masked; the flag tells `constraints` from what a scope writes bare).
 type ScopeConstraints = Option<Vec<(bool, IndexMap<Symbol, Option<String>>)>>;
 /// What the DSL walk carries besides the syntax in front of it.
@@ -541,16 +544,24 @@ impl Ctx<'_> {
         next.push((is_block, frame));
         self.with_scope_constraints(Some(next), walk)
     }
-    fn apply_scope_constraints(&self, mut out: IndexMap<Symbol, String>, skip: &HashSet<Symbol>) -> IndexMap<Symbol, String> {
+    /// `skip` are the names the route gives a requirement of its own, `own_defaults` the ones it gives a default.
+    fn apply_scope_constraints(&self, mut out: IndexMap<Symbol, String>, skip: &HashSet<Symbol>, own_defaults: &HashSet<Symbol>) -> IndexMap<Symbol, String> {
         let Some(frames) = &*self.scope_constraints.borrow() else { return out; };
         // Rails' `Mapping`: what a scope writes bare (`id: /re/`) goes ahead of any `constraints`, and within each the innermost.
         let mut seen = skip.clone();
         let mut taken: HashMap<&Symbol, &String> = HashMap::default();
+        let mut defaulted: HashSet<Symbol> = own_defaults.clone();
         for of_constraints in [false, true] {
             for (_, frame) in frames.iter().rev().filter(|(is_constraints, _)| *is_constraints == of_constraints) {
                 for (k, v) in frame {
                     // Rails' `Mapping` puts a glob's own `/.+?/` over a scope's `constraints:`.
                     if of_constraints && PATH_PARAMS.with(|p| p.borrow().iter().any(|name| name.strip_prefix('*') == Some(k.as_str()))) {
+                        continue;
+                    }
+                    if v.as_deref() == Some(DEFAULTED) {
+                        defaulted.insert(k.clone());
+                    }
+                    if !of_constraints && defaulted.contains(k) {
                         continue;
                     }
                     if seen.insert(k.clone()) && let Some(rx) = v {
@@ -4267,8 +4278,10 @@ fn ingest_scope_route(
                     }
                     // `format:` stays on `note_required_format`; router/lowering internal keys and other scope options are not segment requirements.
                     "format" | "format_suffix" | crate::dialect::FORMAT_REQUIREMENT | crate::dialect::FORMAT_DISABLED | crate::lower::routes::FORMAT_REQUIRED_KEY | "only" | "except" | "action" | "to" | "via" | "blocks" | "options" => {}
-                    // A default, which hides no requirement.
-                    _ if val.is_some() || value.as_integer_node().is_some() || value.as_nil_node().is_some() => {}
+                    // A default, which hides no requirement of a `constraints:`.
+                    _ if val.is_some() || value.as_integer_node().is_some() || value.as_nil_node().is_some() => {
+                        bare.insert(Symbol::from(key.as_str()), Some(DEFAULTED.to_string()));
+                    }
                     _ if !key.starts_with('*') && !asks_request(key.as_str()) => {
                         let sym = Symbol::from(key.as_str());
                         bare.entry(sym.clone()).and_modify(|v| *v = None).or_insert_with(|| (value.as_regular_expression_node().is_some() || eval::regex(&value).is_some()).then(|| read_scope_constraint(el, &sym, file)).flatten());
@@ -5272,6 +5285,7 @@ fn ingest_explicit_route(
     let mut on_scope: Option<ResourceScope> = None;
     let mut constraints: IndexMap<Symbol, String> = IndexMap::new();
     let mut route_keys: HashSet<Symbol> = HashSet::default();
+    let mut route_defaults: HashSet<Symbol> = HashSet::default();
     let mut bare: IndexMap<Symbol, String> = IndexMap::new();
     let mut action_symbol = false;
     // `get :token, path: "auth-token"`: the URL segment of a symbol verb.
@@ -5466,7 +5480,7 @@ fn ingest_explicit_route(
                     }
                     // `get "login" => "static#show", :id => "login"`: Rails' `normalize_defaults` takes every option that is not a Regexp as a default.
                     other if !route_reserved_option(other) && let Some(literal) = route_default_literal(value) => {
-                        route_keys.insert(Symbol::from(other));
+                        route_defaults.insert(Symbol::from(other));
                         request_defaults.insert(Symbol::from(other), (literal, super::util::node_span(&el, file)));
                     }
                     other if value.as_regular_expression_node().is_some() && !route_reserved_option(other) && !asks_request(other) => {
@@ -5512,7 +5526,7 @@ fn ingest_explicit_route(
     for (key, rx) in bare {
         constraints.entry(key).or_insert(rx);
     }
-    if matches!(constant_id_str(&call.name()), "get" | "post" | "put" | "patch" | "delete" | "match") { constraints = cx.apply_scope_constraints(constraints, &route_keys); }
+    if matches!(constant_id_str(&call.name()), "get" | "post" | "put" | "patch" | "delete" | "match") { constraints = cx.apply_scope_constraints(constraints, &route_keys, &route_defaults); }
 
     if let Some((location, status, keep_query)) = redirect_target {
         // Served by a synthesized action rather than dropped: the app
@@ -5810,7 +5824,7 @@ fn ingest_root_route(
             }
         }
     }
-    constraints = cx.apply_scope_constraints(constraints, &HashSet::default());
+    constraints = cx.apply_scope_constraints(constraints, &HashSet::default(), &HashSet::default());
     if let Some(disabled) = format_disabled {
         constraints.insert(
             Symbol::from(crate::dialect::FORMAT_DISABLED),
@@ -6154,7 +6168,7 @@ fn ingest_resources_route(
     if asks_both.is_some_and(|name| constraints.contains_key(&name)) {
         route_refusal(&call.as_node(), file, cx, "route constraint", "its key is both the resource's `param:` and a request attribute: the collection's routes do not ask the request for it");
     }
-    constraints = cx.apply_scope_constraints(constraints, &keys);
+    constraints = cx.apply_scope_constraints(constraints, &keys, &HashSet::default());
     // `except: []` takes the resource out of a scope's `only:`: it draws every action, whatever is around it.
     if filtered && !only_none && only.is_empty() && except.is_empty() {
         only = ALL_RESOURCE_ACTIONS.iter().copied().map(Symbol::from).collect();

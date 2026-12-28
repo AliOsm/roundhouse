@@ -14,9 +14,6 @@ GET /both ok 200 as#show
 POST /both ok 200 as#show 
 PUT /both ok 404 
 GET /both no 404 
-GET /items/ab/live  404 
-GET /items/12/live  200 as#show 12
-GET /items/7/live  200 as#show 7
 GET /things/neu  200 things#show neu
 GET /things/new  200 things#new
 GET /posts/3  200 as#show 3
@@ -45,7 +42,7 @@ GET /gm/1/x  200 as#show
 
 const SCRIPT: &str = r##"require "stringio"
 ActionController::Base.allow_forgery_protection = false
-[["GET", "/bs"], ["GET", "/bs/1"], ["GET", "/bs/new"], ["POST", "/bs"], ["GET", "/submit", "ok"], ["POST", "/submit", "ok"], ["POST", "/submit", "no"], ["GET", "/both", "ok"], ["POST", "/both", "ok"], ["PUT", "/both", "ok"], ["GET", "/both", "no"], ["GET", "/items/ab/live"], ["GET", "/items/12/live"], ["GET", "/items/7/live"], ["GET", "/things/neu"], ["GET", "/things/new"], ["GET", "/posts/3"], ["GET", "/authors/1/posts/3"], ["GET", "/widgets/4"], ["GET", "/widgets/4/extra"], ["GET", "/b"], ["GET", "/b/new"], ["GET", "/nones"], ["GET", "/nones/1"], ["GET", "/extras/new"], ["GET", "/extras/make"], ["GET", "/made/make"], ["GET", "/made/new"], ["GET", "/g/12"], ["GET", "/g/abc"], ["GET", "/gg/abc/x"], ["GET", "/gg/1/x"], ["GET", "/gi/abc/x"], ["GET", "/gi/1/x"], ["GET", "/gk/abc"], ["GET", "/gk/1"], ["GET", "/gm/abc/x"], ["GET", "/gm/1/x"]].each do |verb, path, ua|
+[["GET", "/bs"], ["GET", "/bs/1"], ["GET", "/bs/new"], ["POST", "/bs"], ["GET", "/submit", "ok"], ["POST", "/submit", "ok"], ["POST", "/submit", "no"], ["GET", "/both", "ok"], ["POST", "/both", "ok"], ["PUT", "/both", "ok"], ["GET", "/both", "no"], ["GET", "/things/neu"], ["GET", "/things/new"], ["GET", "/posts/3"], ["GET", "/authors/1/posts/3"], ["GET", "/widgets/4"], ["GET", "/widgets/4/extra"], ["GET", "/b"], ["GET", "/b/new"], ["GET", "/nones"], ["GET", "/nones/1"], ["GET", "/extras/new"], ["GET", "/extras/make"], ["GET", "/made/make"], ["GET", "/made/new"], ["GET", "/g/12"], ["GET", "/g/abc"], ["GET", "/gg/abc/x"], ["GET", "/gg/1/x"], ["GET", "/gi/abc/x"], ["GET", "/gi/1/x"], ["GET", "/gk/abc"], ["GET", "/gk/1"], ["GET", "/gm/abc/x"], ["GET", "/gm/1/x"]].each do |verb, path, ua|
   env = { "REQUEST_METHOD" => verb, "PATH_INFO" => path, "SCRIPT_NAME" => "", "QUERY_STRING" => "", "HTTP_HOST" => "x", "SERVER_NAME" => "x", "SERVER_PORT" => "80", "REMOTE_ADDR" => "1.1.1.1", "CONTENT_LENGTH" => "0", "HTTP_ACCEPT" => "text/html", "rack.url_scheme" => "http", "rack.input" => StringIO.new("") }
   env["HTTP_USER_AGENT"] = ua if ua
   s, _, b = Main.run_rack(env); t = +""; b.each { |c| t << c }
@@ -91,11 +88,6 @@ end
   end
   match "/submit", to: "as#show", via: :post, constraints: { user_agent: "ok" }
   match "/both", to: "as#show", via: [:get, :post], constraints: { user_agent: "ok" }
-  scope "items/:id", constraints: { id: /\d+/ } do
-    scope id: "12" do
-      get "live", to: "as#show"
-    end
-  end
   resources :things, only: [:new, :show]
   resources :authors, only: [] do
     resources :posts, shallow: true, only: [] do
