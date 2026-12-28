@@ -217,6 +217,26 @@ raw.transaction(:deferred) { raise "a read needs no queue" if Db.permit_owned? }
   end
 end
 raise "still held after a refused COMMIT" if Db.permit_owned? || raw.transaction_active?
+
+# Ended by another way than the `transaction` that began it.
+["COMMIT", "ROLLBACK"].each do |ending|
+  Db.exec("BEGIN IMMEDIATE")
+  raise "not held" unless Db.permit_owned?
+  raw.execute("SELECT 1")
+  raise "let go too early" unless Db.permit_owned?
+  raw.execute(ending)
+  raise "still held after a raw #{ending}" if Db.permit_owned?
+end
+connection.execute("CREATE UNIQUE INDEX only_one ON articles (title)")
+connection.execute("INSERT INTO articles (title, body, created_at, updated_at) VALUES ('one', 'b', '2026-01-01', '2026-01-01')")
+Db.exec("BEGIN IMMEDIATE")
+raise "not held" unless Db.permit_owned?
+begin
+  Db.exec("INSERT OR ROLLBACK INTO articles (title, body, created_at, updated_at) VALUES ('one', 'b', '2026-01-01', '2026-01-01')")
+  raise "stored twice"
+rescue ActiveRecord::StatementInvalid
+  raise "still held after OR ROLLBACK" if Db.permit_owned?
+end
 "##,
         )
         .assert_passes();

@@ -1479,11 +1479,12 @@ module Db
     begin
       if permit_owned?
         # Inside this fiber's own transaction: the permit is already held.
+        inside = conn.transaction_active?
         begin
           yield(conn, sql)
         ensure
-          word = txn_word(sql)
-          release_permit if word == "ROLLBACK" || ((word == "COMMIT" || word == "END") && !conn.transaction_active?)
+          # Not at a COMMIT or ROLLBACK alone: `INSERT OR ROLLBACK` ends the transaction as well.
+          release_permit if txn_word(sql) == "ROLLBACK" || (inside && !conn.transaction_active?)
         end
       elsif conn.transaction_active?
         # Inside a transaction that began WITHOUT the permit (its wait
@@ -1521,6 +1522,13 @@ module Db
   def self.opens_write_txn?(sql)
     # Bytes, and the first alone: a write may hold invalid UTF-8, and be long.
     sql == "BEGIN" || sql.byteslice(0, 64).b.match?(/\A\s*BEGIN\s+(?:IMMEDIATE|EXCLUSIVE)\b/i)
+  end
+
+  # For SQL that went past `write`: a COMMIT the app hands to `raw_connection.execute`.
+  def self.release_ended_txn(conn)
+    return if conn.closed? || conn.transaction_active?
+    release_permit if permit_owned?
+    release_txn_pin_if_idle(conn)
   end
 
   def self.run_exec(conn, sql)
