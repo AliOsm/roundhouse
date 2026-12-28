@@ -1521,7 +1521,7 @@ impl<'a> BodyTyper<'a> {
                             // (`{ (instance) -> void }`); substitute
                             // against the class the walk started from,
                             // as dispatch does.
-                            let self_ty = Ty::Class { id: id.clone(), args: Vec::new().into() };
+                            let self_ty = recv_ty;
                             return match sig {
                                 // A block that yields SEVERAL values
                                 // names them in its own `Ty::Fn`
@@ -1544,11 +1544,11 @@ impl<'a> BodyTyper<'a> {
                                         Some(
                                             params
                                                 .iter()
-                                                .map(|p| p.ty.subst_self(&self_ty))
+                                                .map(|p| p.ty.subst_self(self_ty))
                                                 .collect(),
                                         )
                                     },
-                                    _ => Some(vec![block_ty.subst_self(&self_ty)]),
+                                    _ => Some(vec![block_ty.subst_self(self_ty)]),
                                 },
                                 _ => None,
                             };

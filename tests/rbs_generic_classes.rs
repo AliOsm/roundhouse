@@ -239,7 +239,7 @@ fn application_sidecar_supplies_the_generic_library_and_model_call() {
     )
     .unwrap();
     std::fs::write(dir.join("db/schema.rb"), "ActiveRecord::Schema.define do\n  create_table :articles do |t|\n    t.string :title\n  end\nend\n").unwrap();
-    std::fs::write(dir.join("app/models/article.rb"), "class Article < ActiveRecord::Base\n  def self.boxed_number\n    Box.new(42).value\n  end\nend\n").unwrap();
+    std::fs::write(dir.join("app/models/article.rb"), "class Article < ActiveRecord::Base\n  def self.boxed\n    Box.new(42)\n  end\n  def self.boxed_number\n    Box.new(42).value\n  end\nend\n").unwrap();
     let mut app = roundhouse::ingest::ingest_app(&dir).unwrap();
     roundhouse::analyze::Analyzer::new(&app).analyze(&mut app);
     let method = app
@@ -250,6 +250,24 @@ fn application_sidecar_supplies_the_generic_library_and_model_call() {
         .unwrap();
     assert_eq!(method.body.ty, Some(Ty::Int));
     use roundhouse::project::{BuildTarget, target_files};
+    let ruby = target_files(&app, &dir, BuildTarget::Ruby).unwrap();
+    let sidecar = |file: &str| {
+        &ruby
+            .iter()
+            .find(|(name, _)| name.ends_with(file))
+            .unwrap()
+            .1
+    };
+    let declaration = sidecar("app/models/box.rbs");
+    let caller = sidecar("app/models/article.rbs");
+    assert!(
+        declaration.lines().any(|l| l.trim() == "class Box"),
+        "{declaration}"
+    );
+    assert!(
+        caller.contains("def self.boxed:") && !caller.contains("Box["),
+        "{caller}"
+    );
     // Both TypeScript backends already emitted the unparameterized
     // class. Parsing its binder must preserve the gradual field type.
     for target in [BuildTarget::Typescript, BuildTarget::TypescriptWorker] {
@@ -353,4 +371,47 @@ fn rust_library_only_project_provides_view_imports() {
     for file in ["src/models/box.rs", "src/views/mod.rs"] {
         assert!(files.iter().any(|(name, _)| name.ends_with(file)), "{file}");
     }
+}
+
+#[test]
+fn block_parameters_keep_the_constructed_receiver_arguments() {
+    use roundhouse::expr::ExprNode;
+    let classes = parse_library_with_rbs(
+        br#"
+class Holder
+  def initialize(item)
+    @item = item
+  end
+  def visit
+    yield @item
+  end
+end
+class Caller
+  def self.probe
+    Holder.new(42).visit { |item| item }
+  end
+end
+"#,
+        r#"
+class Holder[T]
+  def initialize: (T item) -> void
+  def visit: () { (T) -> void } -> void
+end
+class Caller
+  def self.probe: () -> void
+end
+"#,
+        "visit.rb",
+    )
+    .unwrap();
+    let ExprNode::Send {
+        block: Some(block), ..
+    } = &*classes[1].methods[0].body.node
+    else {
+        panic!("expected visit block")
+    };
+    let ExprNode::Lambda { body, .. } = &*block.node else {
+        panic!("expected lambda")
+    };
+    assert_eq!(body.ty, Some(Ty::Int));
 }

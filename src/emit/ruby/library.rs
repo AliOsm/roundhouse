@@ -18303,6 +18303,8 @@ struct NameIndex {
     /// How each declared signature spelled its class names
     /// (`app.rbs_spellings`), by `Owner#method`, for `rbs::type_name`.
     written: HashMap<String, crate::rbs::Spellings>,
+    /// Application classes whose generated sidecar has no type parameters.
+    erased_parameters: crate::det::HashSet<String>,
     /// `route_helpers_of` this app, built at the first ask.
     route_helpers: std::cell::OnceCell<std::rc::Rc<RouteHelpers>>,
     /// `core_changes_of` this app, read at the first ask.
@@ -18355,6 +18357,10 @@ impl NameIndex {
             children_by_parent: std::cell::OnceCell::new(),
             data_factories_by_span: std::cell::OnceCell::new(),
             written: declared_spellings(app),
+            erased_parameters: app.library_classes.iter()
+                .filter(|lc| crate::lower::model_to_library::emits_generic_class(app, lc))
+                .map(|lc| lc.name.0.as_str().to_owned())
+                .collect(),
             source_ptr: classes.as_ptr() as usize,
             source_len: classes.len(),
         };
@@ -19623,6 +19629,12 @@ fn declared_spellings(app: &App) -> HashMap<String, crate::rbs::Spellings> {
 /// spelled its class names, from the installed index.
 pub(super) fn written_names(owner: &str, method: &str) -> Option<crate::rbs::Spellings> {
     NAME_INDEX.with(|slot| slot.borrow().as_ref().and_then(|(_, index)| index.written.get(&format!("{owner}#{method}")).cloned()))
+}
+
+pub(super) fn erases_parameters(path: &str) -> bool {
+    NAME_INDEX.with(|slot| slot.borrow().as_ref().is_some_and(|(_, index)| {
+        index.erased_parameters.contains(path)
+    }))
 }
 
 /// For an RBS sidecar: whether `path` is a model, controller or library
