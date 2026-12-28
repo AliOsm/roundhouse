@@ -33,6 +33,25 @@ fn count(n: &Expr) -> String {
     }
 }
 
+/// Negative counts raise a rescuable ArgumentError. A positive count
+/// larger than usize on a narrow target saturates at the largest index.
+fn array_count(method: &str, n: &Expr) -> String {
+    if let Some(size) = literal_count(n).filter(|n| *n <= u32::MAX as i64) {
+        return format!("{size}_usize");
+    }
+    let message = match method {
+        "take" => "attempt to take negative size",
+        "drop" => "attempt to drop negative size",
+        _ => "negative array size",
+    };
+    format!(
+        "{{ let __count: i64 = {}; \
+         if __count < 0 {{ crate::errors_ext::raise_msg(crate::errors_ext::ArgumentError, {message:?}.into()); }} \
+         usize::try_from(__count).unwrap_or(usize::MAX) }}",
+        emit_expr(n)
+    )
+}
+
 /// The block over owned parameters, as Ruby hands them.
 fn closure(block: &Block, body: String) -> String {
     let names: Vec<String> = block.params.iter().map(|p| sanitize_ident(p.as_str())).collect();
@@ -73,7 +92,7 @@ fn replace(recv: &str, call: &Replace) -> String {
 
 pub(super) fn emit(e: &Expr) -> Option<String> {
     let call = rendered(BuildTarget::Rust, e)?;
-    let ExprNode::Send { recv: Some(r), .. } = &*e.node else { return None };
+    let ExprNode::Send { recv: Some(r), method, .. } = &*e.node else { return None };
     let recv = emit_send_recv(r);
     let text = match &call {
         CoreCall::Append { elem: None, items, .. } => {
@@ -156,10 +175,15 @@ pub(super) fn emit(e: &Expr) -> Option<String> {
             let found = if matches!(elem, Ty::Float) { format!("{}.reduce(f64::{name})", items(&recv, elem)) } else { format!("{}.{name}()", items(&recv, elem)) };
             if *present { format!("{found}.unwrap()") } else { found }
         }
-        CoreCall::Take { elem, count: n } => format!("{}.take({}).collect::<Vec<{}>>()", items(&recv, elem), count(n), owned_ty(elem)),
-        CoreCall::Drop { elem, count: n } => format!("{}.skip({}).collect::<Vec<{}>>()", items(&recv, elem), count(n), owned_ty(elem)),
+        CoreCall::Take { elem, count: n } => format!("{}.take({}).collect::<Vec<{}>>()", items(&recv, elem), array_count(method.as_str(), n), owned_ty(elem)),
+        CoreCall::Drop { elem, count: n } => format!("{}.skip({}).collect::<Vec<{}>>()", items(&recv, elem), array_count(method.as_str(), n), owned_ty(elem)),
         CoreCall::TakeLast { elem, count: n } => {
-            format!("{{ let __v = {}; let __n = {}; __v[__v.len().saturating_sub(__n)..].to_vec() }}", list(&recv, elem), count(n))
+            // Borrow once and own only the selected elements, including
+            // when the source holds borrowed string literals.
+            format!(
+                "{{ let __v = &({recv}); let __n = {}; let __tail = &__v[__v.len().saturating_sub(__n)..]; {} }}",
+                array_count(method.as_str(), n), list("__tail", elem)
+            )
         }
         CoreCall::Filter { elem, keep, block } => {
             let body = emit_expr(block.body);
