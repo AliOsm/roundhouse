@@ -173,7 +173,7 @@ fn api_parity_round3_fixes_run_on_spinel() {
         assert_eq!(res.headers.get("content-type").map(String::as_str), Some("application/json; charset=UTF-8"), "{path}");
     }
     let html = server.get("/nope");
-    assert!(html.status == 404 && html.body.contains("404 Not Found"), "html 404: {} {}", html.status, html.body);
+    assert_eq!((html.status, html.body.as_str()), (404, ""), "no public/404.html: {}", server.log());
 
     for verb in ["POST", "DELETE"] {
         let res = server.request(verb, "/", &[("Content-Type", "application/json")], "{}");
