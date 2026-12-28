@@ -493,7 +493,8 @@ fn a_request_spec_with_the_wrong_status_fails() {
 
 /// `type: :job`, declared or inferred from `spec/jobs`, and a type only the suite names (`type: :interactor`) are plain
 /// examples. A hook and an `include` filtered by the custom type reach its examples and not the job's.
-const TYPED_SPECS: [(&str, &str, &str); 3] = [
+/// A custom-type group nested in a request group keeps the request helpers it inherits.
+const TYPED_SPECS: [(&str, &str, &str); 4] = [
     (
         "spec/interactors/doubler_spec.rb",
         "test/models/interactors_doubler_spec_test.rb",
@@ -517,6 +518,22 @@ RSpec.describe "Doubler from a job" do
   it "runs without the interactor setup" do
     expect(Doubler.new.call(3)).to eq(6)
     expect(@interactor).to be_nil
+  end
+end
+"#,
+    ),
+    (
+        "spec/interactors/nested_spec.rb",
+        "test/models/interactors_nested_inner_spec_test.rb",
+        r#"require "rails_helper"
+
+RSpec.describe "Nested", type: :request do
+  describe "Inner", type: :interactor do
+    it "drives the app, with the interactor setup" do
+      get "/articles"
+      expect(response).to have_http_status(:ok)
+      expect(@interactor).to eq(true)
+    end
   end
 end
 "#,
