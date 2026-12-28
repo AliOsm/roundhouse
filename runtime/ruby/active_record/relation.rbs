@@ -596,6 +596,8 @@ module ActiveRecord
     def bound_sql: () -> String
     def to_subquery_sql: () -> String
     def select_sql_with: (String default_cols) -> String
+    def projected_sql: (String cols, bool unique, Array[String] orders) -> String
+    def append_ordered_window: (String sql, Array[String] orders) -> String
     def sql_comment: (String comment) -> String
     def append_window: (String sql) -> String
     def append_join_where: (String sql) -> String
