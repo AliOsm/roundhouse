@@ -29,6 +29,8 @@ pub(super) struct Delegation {
     /// (`expr::SINGLETON_BODY`), so its forwarders belong on the class
     /// (`def self.<name>`) rather than instances (`def <name>`).
     pub(super) class_side: bool,
+    /// Hands on whatever it is given, as Rails' `...` does.
+    pub(super) all: bool,
 }
 
 #[derive(Default)]
@@ -264,7 +266,13 @@ impl<'a> DelegateEligibility<'a> {
             let class_shape = (!class_side && matches!(declaration.target.as_str(), "class" | "self.class"))
                 .then(|| self.class_shapes.and_then(|shapes| shapes.get(method.as_str())))
                 .flatten();
+            // Not a shape read from the class's own calls: `Flags.on(:x)` is written anywhere in the app.
+            let all = class_side
+                && is_constant_target(declaration.target.as_str())
+                && super::operator_forwarder("", method.as_str()).is_none()
+                && !method.as_str().ends_with('=');
             let Some((block, arity)) = (match class_shape {
+                _ if all => Some((false, 0)),
                 // Not the class method's own arity for an operator or a setter: their forwarder's signature is fixed.
                 Some(shape) if super::operator_forwarder("", method.as_str()).is_some() || method.as_str().ends_with('=') => {
                     (*shape == Some(synthesized_arity(method.as_str()))).then_some((false, 0))
@@ -285,6 +293,7 @@ impl<'a> DelegateEligibility<'a> {
                 block,
                 arity,
                 class_side,
+                all,
             });
         }
         if self.supported_target_methods.is_some_and(|supported| {
@@ -397,6 +406,7 @@ pub(super) fn take_delegate_decls_from_calls<C: std::borrow::Borrow<Expr>>(
                 block,
                 arity,
                 class_side: source.class_side,
+                all: source.all,
             };
             out.retain(|d| !(d.name == aliased.name && d.class_side == aliased.class_side));
             out.push(aliased);
