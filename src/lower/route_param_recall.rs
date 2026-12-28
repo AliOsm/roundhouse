@@ -30,11 +30,14 @@ use crate::ty::Ty;
 /// `default_url_options`' segments laid over them.
 pub(crate) const OVERLAY: &str = "url_options_path_parameters";
 
-/// A generated helper's positional params (its segments, in path order)
+/// A generated helper's positional params (its segments, the required ones first)
 /// and which of them are required.
 struct Helper {
     names: Vec<String>,
     required: Vec<bool>,
+    /// The segments in path order.
+    written: Vec<String>,
+    scoped: Vec<String>,
 }
 
 /// What reads a call's recalled segment, and which segments the
@@ -44,7 +47,130 @@ struct Context {
     recall: &'static str,
 }
 
+/// `item_path("en", 1)` of `(/:locale)/items/:id`, its arguments put where the helper takes them.
+fn seat_optional_segments(app: &mut App) {
+    let mut orders: HashMap<String, Order> = HashMap::default();
+    let mut counts: HashMap<String, usize> = HashMap::default();
+    for route in super::routes::flatten_routes_for_helpers(app).into_iter().filter(|r| r.named) {
+        if !route.path.ends_with("(.:format)") {
+            for suffix in ["_path", "_url"] {
+                let count = counts.entry(format!("{}{suffix}", route.as_name)).or_default();
+                *count = route.path_params.len().max(*count);
+            }
+        }
+        let Some(written) = super::routes::rails_order(&route) else { continue };
+        for suffix in ["_path", "_url"] {
+            let order = Order { written: written.clone(), names: route.path_params.clone(), required: route.required_params };
+            orders.entry(format!("{}{suffix}", route.as_name)).or_insert(order);
+        }
+    }
+    let segments: HashSet<String> = orders.values().flat_map(|o| o.names.iter().cloned()).collect();
+    let given: HashMap<ClassId, HashSet<String>> = url_defaults(app, &segments)
+        .into_iter()
+        .map(|(class, d)| match d {
+            UrlDefaults::Read { map, .. } => (class, provided_segments(&map, &segments).into_iter().map(|(k, _)| k).collect()),
+            _ => (class, HashSet::default()),
+        })
+        .collect();
+    // A module's method, or a view's helper, runs for whichever controller includes it.
+    let any: HashSet<String> = given.values().flatten().cloned().collect();
+    let seat = |body: &mut Expr, given: &HashSet<String>| {
+        name_format(body, &counts);
+        seat(body, &orders, given);
+    };
+    super::for_each_owned_hook_body(app, &mut |class, body| seat(body, class.and_then(|c| given.get(c)).unwrap_or(&any)));
+    for view in &mut app.views {
+        seat(&mut view.body, &any);
+    }
+    super::for_each_test_body(app, &mut |body| seat(body, &HashSet::default()));
+}
+
+/// `item_path(1, :json)`: what follows the segments is the format, which the helper takes by name.
+fn name_format(expr: &mut Expr, counts: &HashMap<String, usize>) {
+    expr.node.for_each_child_mut(&mut |c| name_format(c, counts));
+    let ExprNode::Send { method, args, block: None, .. } = &mut *expr.node else { return };
+    let Some(&count) = counts.get(method.as_str()) else { return };
+    let options = args.last().is_some_and(|a| matches!(&*a.node, ExprNode::Hash { kwargs: true, .. }));
+    if args.len() != count + 1 + usize::from(options)
+        || !matches!(&*args[count].node, ExprNode::Lit { value: Literal::Sym { .. } | Literal::Str { .. } })
+    {
+        return;
+    }
+    let format = args.remove(count);
+    let span = format.span;
+    let key = Expr::new(span, ExprNode::Lit { value: Literal::Sym { value: Symbol::from("format") } });
+    match args.get_mut(count).map(|a| &mut *a.node) {
+        Some(ExprNode::Hash { entries, .. }) => entries.insert(0, (key, format)),
+        _ => args.push(Expr::new(span, ExprNode::Hash { entries: vec![(key, format)], kwargs: true })),
+    }
+}
+
+struct Order {
+    written: Vec<String>,
+    names: Vec<String>,
+    required: usize,
+}
+
+fn seat(expr: &mut Expr, orders: &HashMap<String, Order>, given: &HashSet<String>) {
+    expr.node.for_each_child_mut(&mut |c| seat(c, orders, given));
+    let span = expr.span;
+    let ExprNode::Send { method, args, block: None, .. } = &mut *expr.node else { return };
+    let Some(seated) = orders.get(method.as_str()).and_then(|order| seated(order, args, given, span)) else { return };
+    *args = seated;
+}
+
+fn seated(order: &Order, args: &[Expr], given: &HashSet<String>, span: Span) -> Option<Vec<Expr>> {
+    let (positional, options) = match args.split_last() {
+        Some((last, rest)) if matches!(&*last.node, ExprNode::Hash { kwargs: true, .. }) => (rest, Some(last)),
+        _ => (args, None),
+    };
+    if positional.iter().any(|a| matches!(&*a.node, ExprNode::Hash { .. } | ExprNode::Splat { .. } | ExprNode::KeywordSplat { .. })) {
+        return None;
+    }
+    let mut named: Vec<(&str, &Expr)> = Vec::new();
+    let mut rest: Vec<(Expr, Expr)> = Vec::new();
+    if let Some(ExprNode::Hash { entries, .. }) = options.map(|o| &*o.node) {
+        for (k, v) in entries {
+            let ExprNode::Lit { value: Literal::Sym { value } } = &*k.node else { return None };
+            match order.names.iter().find(|n| n.as_str() == value.as_str()) {
+                Some(n) => named.push((n.as_str(), v)),
+                None => rest.push((k.clone(), v.clone())),
+            }
+        }
+    }
+    let open: Vec<&String> = order.written.iter().filter(|n| !named.iter().any(|(k, _)| k == n)).collect();
+    let required = |n: &String| order.names[..order.required].contains(n);
+    // As many as the required ones: the request or `default_url_options` gave Rails the others.
+    if positional.len() <= open.iter().filter(|n| required(n)).count() {
+        return None;
+    }
+    let given = positional.len() < order.names.len() && open.iter().any(|n| given.contains(*n));
+    if given || open.iter().skip(positional.len()).any(|n| required(n)) {
+        return None;
+    }
+    let value = |n: &String| match open.iter().position(|o| *o == n) {
+        Some(at) => positional.get(at).cloned(),
+        None => named.iter().find(|(k, _)| k == n).map(|(_, v)| (*v).clone()),
+    };
+    let mut slots: Vec<Option<Expr>> = order.names.iter().map(value).collect();
+    // What follows the segments is the format, one the helper takes in its own place.
+    slots.extend(positional.iter().skip(open.len()).cloned().map(Some));
+    let filled = slots.iter().rposition(Option::is_some).map_or(0, |at| at + 1);
+    let nil = || Expr::new(span, ExprNode::Lit { value: Literal::Nil });
+    let mut out: Vec<Expr> = slots.into_iter().take(filled).map(|s| s.unwrap_or_else(nil)).collect();
+    if let Some(options) = options.filter(|_| !rest.is_empty()) {
+        out.push(Expr::new(options.span, ExprNode::Hash { entries: rest, kwargs: true }));
+    }
+    Some(out)
+}
+
 pub fn apply_route_param_recall(app: &mut App) {
+    seat_optional_segments(app);
+    let mut routes: HashMap<String, (Vec<String>, Vec<String>)> = HashMap::default();
+    for route in super::routes::flatten_routes_for_helpers(app).into_iter().filter(|r| r.named && r.required_params < r.path_params.len()) {
+        let written = super::routes::rails_order(&route).unwrap_or_else(|| route.path_params.clone());
+        routes.entry(format!("{}_path", route.as_name)).or_insert((written, route.scope_options));
+    }
     let helpers: HashMap<String, Helper> = super::lower_routes_to_library_functions(app)
         .into_iter()
         .filter_map(|f| {
@@ -52,7 +178,8 @@ pub fn apply_route_param_recall(app: &mut App) {
             (!params.is_empty()).then(|| {
                 let names = params.iter().map(|p| p.name.as_str().to_string()).collect();
                 let required = params.iter().map(|p| p.default.is_none()).collect();
-                (f.name.as_str().to_string(), Helper { names, required })
+                let (written, scoped) = routes.remove(f.name.as_str()).unwrap_or_default();
+                (f.name.as_str().to_string(), Helper { names, required, written, scoped })
             })
         })
         .collect();
@@ -143,11 +270,11 @@ fn bind(helper: &Helper, args: &[Expr], ctx: &Context, span: Span) -> Option<Vec
     if positional.len() >= count && named.is_empty() {
         return None;
     }
-    if positional.is_empty() && named.is_empty() && !helper.required.contains(&true) {
-        return None;
-    }
     let fewer = positional.len() < count;
     let given = |n: &str| ctx.provided.iter().any(|p| p == n);
+    if positional.is_empty() && named.is_empty() && !helper.required.contains(&true) && !helper.written.iter().any(|n| given(n) || helper.scoped.contains(n)) {
+        return None;
+    }
     let open: Vec<&str> = helper
         .names
         .iter()
@@ -158,6 +285,13 @@ fn bind(helper: &Helper, args: &[Expr], ctx: &Context, span: Span) -> Option<Vec
     if positional.len() > open.len() {
         return None;
     }
+    let supplied = |n: &str| {
+        open.iter().position(|o| *o == n).is_some_and(|at| at < positional.len()) || named.iter().any(|(k, _)| *k == n) || given(n)
+    };
+    // Rails' `extract_parameterized_parts`: the request's own value, up to the last segment the call or its scope names.
+    let reached = |n: &str| {
+        helper.written.iter().skip_while(|w| w.as_str() != n).any(|w| supplied(w) || helper.scoped.contains(w))
+    };
     let mut slots: Vec<Option<Expr>> = Vec::new();
     for (i, n) in helper.names.iter().enumerate() {
         let value = match open.iter().position(|o| o == n).filter(|at| *at < positional.len()) {
@@ -166,7 +300,7 @@ fn bind(helper: &Helper, args: &[Expr], ctx: &Context, span: Span) -> Option<Vec
         };
         let value = match value {
             Some(v) => Some(v),
-            None if !helper.required[i] => None,
+            None if !helper.required[i] => reached(n).then(|| recalled_if_any(n, ctx.recall, span)),
             // Not a positional call's segment the options leave out: Rails gave it a positional, and raises for the one it then lacks.
             None if !positional.is_empty() && !given(n) => return None,
             None => Some(recalled(n, ctx.recall, span)),
@@ -212,6 +346,16 @@ fn recalled(name: &str, from: &str, span: Span) -> Expr {
     );
     fetched.ty = Some(Ty::Str);
     fetched
+}
+
+/// [`recalled`] of an optional segment, which the request may lack.
+fn recalled_if_any(name: &str, from: &str, span: Span) -> Expr {
+    let mut read = recalled(name, from, span);
+    if let ExprNode::Send { method, .. } = &mut *read.node {
+        *method = Symbol::from("[]");
+    }
+    read.ty = Some(Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() });
+    read
 }
 
 fn string_hash() -> Ty {

@@ -3590,8 +3590,8 @@ fn build_optional_path_expr(
         }
     }
     let rooted = !pieces.iter().any(|p| matches!(p, Piece::Always(_)));
+    let groups = pieces.iter().filter(|p| matches!(p, Piece::When(..))).count();
     let mut result: Option<Expr> = None;
-    let mut first_when = true;
     for piece in pieces {
         let expr = match piece {
             Piece::Always(parts) => parts_to_expr(parts),
@@ -3610,10 +3610,9 @@ fn build_optional_path_expr(
                     ),
                     Ty::Bool,
                 );
-                // A path made only of optional groups is `/` with none
-                // of them present.
-                let absent = if rooted && first_when { "/" } else { "" };
-                first_when = false;
+                // A path of one optional group is `/` without it; of
+                // several it is empty, as `ActionDispatch` answers.
+                let absent = if rooted && groups == 1 { "/" } else { "" };
                 with_ty(
                     Expr::new(
                         Span::synthetic(),
