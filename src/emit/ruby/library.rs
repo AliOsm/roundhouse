@@ -13714,6 +13714,7 @@ pub(crate) fn apply_datetime_lowering(lcs: &mut [LibraryClass], app: &App) {
                     crate::schema::ColumnType::Date
                         | crate::schema::ColumnType::DateTime
                         | crate::schema::ColumnType::Time
+                        | crate::schema::ColumnType::Clock
                 )
             })
             .map(|c| c.name.clone())
@@ -13758,7 +13759,7 @@ pub(crate) fn apply_datetime_lowering(lcs: &mut [LibraryClass], app: &App) {
                             // Date uses the shared date-only formatter.
                             // Keep the pre-existing legacy timestamp
                             // iso8601 policy, not a Time storage refactor.
-                            m.body = temporal_writer_body(&col, &param.name, (ty == Ty::Date).then_some(formatter));
+                            m.body = temporal_writer_body(&col, &param.name, (ty == Ty::Date || column.col_type == crate::schema::ColumnType::Clock).then_some(formatter));
                         }
                     }
                     // The synthesized `<col>_raw=` writer's own store
@@ -13819,11 +13820,17 @@ pub(crate) fn apply_datetime_lowering(lcs: &mut [LibraryClass], app: &App) {
         // Statement positions only (a method body, a `Seq` element, an
         // `If` branch): the replacement is a two-statement `Seq`, and
         // a `Seq` spliced into an expression slot is not Ruby.
+        // Not every temporal column: a `t.time` column's reader keeps no memo to drop.
+        let memoized: BTreeSet<Symbol> = temporal
+            .iter()
+            .filter(|name| !table.columns.iter().any(|c| c.name == **name && c.col_type == crate::schema::ColumnType::Clock))
+            .cloned()
+            .collect();
         for m in &mut lc.methods {
             if m.receiver != MethodReceiver::Instance {
                 continue;
             }
-            invalidate_parse_memo_on_raw_writes(&mut m.body, &temporal);
+            invalidate_parse_memo_on_raw_writes(&mut m.body, &memoized);
         }
 
         // The public `<col>=` writer (`self.<col>_raw =
@@ -20965,15 +20972,15 @@ fn cast_to_scale(e: &mut Expr, scale: i64) {
     }
 }
 
-/// Not in the shared lowering: a strict target's writer takes no String. Nor for a `t.time` column, whose String Rails reads on 2000-01-01.
+/// Not in the shared lowering: a strict target's writer takes no String.
 fn apply_datetime_text_cast_lowering(lcs: &mut [LibraryClass], app: &App) {
     for model in &app.models {
         let Some(table) = app.schema.tables.get(&model.table.0) else { continue };
-        let columns: BTreeSet<Symbol> = table
+        let columns: BTreeMap<Symbol, &'static str> = table
             .columns
             .iter()
-            .filter(|c| matches!(c.col_type, crate::schema::ColumnType::DateTime) && !c.array)
-            .map(|c| c.name.clone())
+            .filter(|c| matches!(c.col_type, crate::schema::ColumnType::DateTime | crate::schema::ColumnType::Clock) && !c.array)
+            .map(|c| (c.name.clone(), if c.col_type == crate::schema::ColumnType::Clock { "format_db_clock" } else { "cast_db_time" }))
             .collect();
         if columns.is_empty() {
             continue;
@@ -20986,9 +20993,9 @@ fn apply_datetime_text_cast_lowering(lcs: &mut [LibraryClass], app: &App) {
     }
 }
 
-fn cast_datetime_text(e: &mut Expr, columns: &BTreeSet<Symbol>, params: bool) {
+fn cast_datetime_text(e: &mut Expr, columns: &BTreeMap<Symbol, &'static str>, params: bool) {
     e.node.for_each_child_mut(&mut |c| cast_datetime_text(c, columns, params));
-    let column = |name: &str| name.strip_suffix("_raw").map(Symbol::from).filter(|c| columns.contains(c));
+    let column = |name: &str| name.strip_suffix("_raw").map(Symbol::from).filter(|c| columns.contains_key(c));
     let (column, value) = match &mut *e.node {
         ExprNode::Assign { target: LValue::Attr { name, .. } | LValue::Ivar { name }, value } => (column(name.as_str()), value),
         ExprNode::Send { recv: Some(_), method, args, .. } if args.len() == 1 => {
@@ -21014,7 +21021,7 @@ fn cast_datetime_text(e: &mut Expr, columns: &BTreeSet<Symbol>, params: bool) {
         let text = std::mem::replace(value, sp_expr(ExprNode::Lit { value: Literal::Nil }));
         *value = sp_expr(ExprNode::Send {
             recv: Some(sp_expr(ExprNode::Const { path: vec![Symbol::from("ActiveSupport")] })),
-            method: Symbol::from("cast_db_time"),
+            method: Symbol::from(columns[&column]),
             args: vec![text],
             block: None,
             parenthesized: true,

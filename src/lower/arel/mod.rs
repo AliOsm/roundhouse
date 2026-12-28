@@ -755,6 +755,15 @@ fn is_column_calculation(method: &str, args: &[Expr]) -> bool {
     matches!(method, "maximum" | "minimum" | "average" | "count" | "count_of" | "sum" | "sum_decimal" | "group_sum" | "group_sum_integer" | "group_count_of") && args.len() == 1
 }
 
+/// Not left to the hydrated rows: the runtime Relation casts a time of day, and Spinel's Array has no `pluck`.
+fn plucks_clock_column(method: &str, args: &[Expr], schema: &Schema) -> bool {
+    let clock = |name| {
+        let columns = || schema.tables.values().flat_map(|t| &t.columns);
+        columns().any(|c| c.name == name && c.col_type == crate::schema::ColumnType::Clock)
+    };
+    method == "pluck" && args.iter().filter_map(build::column_name_arg).any(clock)
+}
+
 /// The query a batch walk reads, which is not left to hydrated rows: an Array answers none of these, nor walks by
 /// primary key as Rails does.
 /// Not without a block, but for a bulk write on `in_batches`: the runtime makes no Enumerator of the batches.
@@ -1438,7 +1447,8 @@ fn rewrite_arel_inner(
             if block.is_none()
                 && (requires_relation_receiver_or_scope(method, scopes)
                     || is_id_finder(method.as_str(), args)
-                    || is_column_calculation(method.as_str(), args))
+                    || is_column_calculation(method.as_str(), args)
+                    || plucks_clock_column(method.as_str(), args, schema))
                 || builds_from_conditions(method.as_str())
     );
     let walks_batches = ruby_read_values.is_some() && batch_walked(expr).is_some();
