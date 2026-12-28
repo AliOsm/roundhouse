@@ -47,7 +47,7 @@ fn errors_rb_ingests_and_emits_via_library_path() {
             "ActiveModel::ForbiddenAttributesError" => "StandardError",
             "ActiveModel::UnknownAttributeError" | "ActiveModel::MissingAttributeError" => "NoMethodError",
             "ActiveRecord::ActiveRecordError" => "StandardError",
-            "ActiveRecord::RecordNotFound" | "ActiveRecord::RecordInvalid" | "ActiveRecord::RecordNotSaved"
+            "ActiveRecord::RecordNotFound" | "ActiveRecord::RecordInvalid" | "ActiveRecord::RecordNotSaved" | "ActiveRecord::UnmodifiableRelation"
             | "ActiveRecord::RecordNotDestroyed"
             | "ActiveRecord::ReadOnlyRecord" | "ActiveRecord::DeleteRestrictionError"
             | "ActiveRecord::SoleRecordExceeded" | "ActiveRecord::StatementInvalid"
