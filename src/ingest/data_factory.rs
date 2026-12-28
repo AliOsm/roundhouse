@@ -348,7 +348,6 @@ pub(super) fn collect(
         let mut factory = LibraryClass {
             parent: Some(ClassId(Symbol::from("Data"))),
             parent_span: node_span(&call.receiver().unwrap(), file),
-            include_list: crate::dialect::Include::zip(includes, include_spans, Vec::new()),
             methods,
             origin: Some(LibraryClassOrigin::DataFactory {
                 declaration_span: node_span(&call.as_node(), file),
@@ -357,6 +356,7 @@ pub(super) fn collect(
             ran: {
                 let mut ran = crate::class_body::ClassBody::default();
                 ran.take_calls(unknown_calls);
+                ran.take_includes(crate::dialect::Include::zip(includes, include_spans, Vec::new()));
                 ran
             },
             ..LibraryClass::new(id)

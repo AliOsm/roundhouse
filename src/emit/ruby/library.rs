@@ -470,7 +470,7 @@ pub(super) fn emit_library_class_decls(app: &App) -> Vec<EmittedFile> {
                 });
                 LibraryClass {
                     parent: m.parent.clone(),
-                    include_list: crate::dialect::Include::zip(crate::analyze::model_includes(m), Vec::new(), Vec::new()),
+                    ran: crate::class_body::ClassBody::of_includes(crate::dialect::Include::zip(crate::analyze::model_includes(m), Vec::new(), Vec::new())),
                     methods,
                     ..LibraryClass::new(m.name.clone())
                 }

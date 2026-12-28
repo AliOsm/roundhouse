@@ -69,12 +69,12 @@ pub(super) fn constant_classes(
             continue;
         };
         ran.take_calls(unknown_calls);
+        ran.take_includes(crate::dialect::Include::zip(includes, include_spans, include_statements));
         out.push((
             name,
             LibraryClass {
                 parent: Some(ClassId(Symbol::from(parent))),
                 parent_span: node_span(&parent_node, file),
-                include_list: crate::dialect::Include::zip(includes, include_spans, include_statements),
                  ran,
                 methods,
                 constants,

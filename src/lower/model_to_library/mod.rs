@@ -1505,13 +1505,13 @@ fn model_class(model: &Model, mut methods: Vec<MethodDef>, table: Option<&Table>
     LibraryClass {
         parent: model.parent.clone(),
         // Mixins and constants must survive in every model projection.
-        include_list: crate::dialect::Include::zip(crate::analyze::model_includes(model), Vec::new(), Vec::new()),
         // A model's own includes stay `ModelBodyItem::Unknown` with a
         // real span (`analyze/mod.rs`'s model loop uses it directly,
-        // not this projection), so `include_spans` stays empty here.
+        // not this projection), so those here have none.
         ran: {
             let mut ran = crate::class_body::of_model(model);
             ran.take_calls(unknown_calls);
+            ran.take_includes(crate::dialect::Include::zip(crate::analyze::model_includes(model), Vec::new(), Vec::new()));
             ran
         },
         methods,

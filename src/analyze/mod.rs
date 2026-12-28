@@ -12319,7 +12319,7 @@ mod source_method_index_tests {
         };
         let class = |name: &str, parent: Option<&str>, includes: &[&str], methods: Vec<MethodDef>| LibraryClass {
             parent: parent.map(id),
-            include_list: crate::dialect::Include::zip(includes.iter().map(|i| id(i)).collect(), Vec::new(), Vec::new()),
+            ran: crate::class_body::ClassBody::of_includes(crate::dialect::Include::zip(includes.iter().map(|i| id(i)).collect(), Vec::new(), Vec::new())),
             methods,
             ..LibraryClass::new(id(name))
         };
@@ -15505,7 +15505,7 @@ mod concern_method_snapshot_tests {
     pub(super) fn module(name: &str, includes: &[&str], methods: Vec<MethodDef>) -> LibraryClass {
         LibraryClass {
             is_module: true,
-            include_list: crate::dialect::Include::zip(includes.iter().map(|n| ClassId(Symbol::from(*n))).collect(), Vec::new(), Vec::new()),
+            ran: crate::class_body::ClassBody::of_includes(crate::dialect::Include::zip(includes.iter().map(|n| ClassId(Symbol::from(*n))).collect(), Vec::new(), Vec::new())),
             methods,
             ..LibraryClass::new(ClassId(Symbol::from(name)))
         }

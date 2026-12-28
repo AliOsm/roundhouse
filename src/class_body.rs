@@ -8,9 +8,9 @@
 //! it runs at the `include`, and an expanded macro what it ran in place of its
 //! call. A model's is read off its body ([`of_model`]).
 //!
-//! The list holds two kinds of statement itself, and no other list does: the
-//! class's own `@x` and `@@x` writes ([`ClassBody::variables`]) and its calls
-//! ([`ClassBody::calls`]). The rest it points at by span, in the lists beside
+//! The list holds three kinds of statement itself, and no other list does: the
+//! class's own `@x` and `@@x` writes ([`ClassBody::variables`]), its calls
+//! ([`ClassBody::calls`]) and its includes ([`ClassBody::includes`]). The rest it points at by span, in the lists beside
 //! it. A pass that drops one of those has nothing to keep in step, as it is not
 //! asked for. One that adds one calls [`record`], or [`record_at`] for what an
 //! `include` brought. Left unrecorded, the item is placed by its own offset,
@@ -20,7 +20,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::dialect::{LibraryClass, Model, ModelBodyItem};
+use crate::dialect::{Include, LibraryClass, Model, ModelBodyItem};
 use crate::expr::{Expr, ExprNode, LValue, Literal, MacroStep};
 use crate::span::{FileId, Span};
 
@@ -48,6 +48,8 @@ pub enum BodyItem {
     /// the class unsupported; ingest ledgers each as `lower_residue`. Held
     /// here and nowhere else.
     Call(Expr),
+    /// One module an `include` took, held here and nowhere else.
+    Include(Include),
     /// An item another list of the class holds: a constant by its value, a
     /// method by its name. It may be written in a Concern or a macro.
     Listed {
@@ -57,8 +59,9 @@ pub enum BodyItem {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         step: Option<MacroStep>,
     },
-    /// Where a call ran that no list holds now: a pass took it. What the pass
-    /// makes of it, such as a write, is placed here.
+    /// Where a call or an `include` ran that no list holds now: a pass took it.
+    /// What the pass makes of it, such as a write, is placed here, and it still
+    /// says which file wrote the class.
     Dropped {
         span: Span,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -76,6 +79,7 @@ impl BodyStatement {
     pub fn span(&self) -> Span {
         match &self.item {
             BodyItem::Variable(write) | BodyItem::Call(write) => write.span,
+            BodyItem::Include(include) => include.span,
             BodyItem::Listed { span, .. } | BodyItem::Dropped { span, .. } => *span,
         }
     }
@@ -83,6 +87,7 @@ impl BodyStatement {
     pub fn step(&self) -> Option<MacroStep> {
         match &self.item {
             BodyItem::Variable(write) | BodyItem::Call(write) => write.cold().macro_step,
+            BodyItem::Include(_) => None,
             BodyItem::Listed { step, .. } | BodyItem::Dropped { step, .. } => *step,
         }
     }
@@ -90,18 +95,25 @@ impl BodyStatement {
     fn write(&self) -> Option<&Expr> {
         match &self.item {
             BodyItem::Variable(write) => Some(write),
-            BodyItem::Call(_) | BodyItem::Listed { .. } | BodyItem::Dropped { .. } => None,
+            BodyItem::Call(_) | BodyItem::Include(_) | BodyItem::Listed { .. } | BodyItem::Dropped { .. } => None,
         }
     }
 
     fn call(&self) -> Option<&Expr> {
         match &self.item {
             BodyItem::Call(call) => Some(call),
-            BodyItem::Variable(_) | BodyItem::Listed { .. } | BodyItem::Dropped { .. } => None,
+            BodyItem::Variable(_) | BodyItem::Include(_) | BodyItem::Listed { .. } | BodyItem::Dropped { .. } => None,
         }
     }
 
-    /// Only a position: the list holds no expression for it.
+    fn include(&self) -> Option<&Include> {
+        match &self.item {
+            BodyItem::Include(include) => Some(include),
+            _ => None,
+        }
+    }
+
+    /// Only a position: the list holds no statement for it.
     fn is_position(&self) -> bool {
         matches!(self.item, BodyItem::Listed { .. } | BodyItem::Dropped { .. })
     }
@@ -165,7 +177,7 @@ impl ClassBody {
     pub fn variables_mut(&mut self) -> impl Iterator<Item = &mut Expr> {
         self.0.iter_mut().filter_map(|s| match &mut s.item {
             BodyItem::Variable(write) => Some(write),
-            BodyItem::Call(_) | BodyItem::Listed { .. } | BodyItem::Dropped { .. } => None,
+            BodyItem::Call(_) | BodyItem::Include(_) | BodyItem::Listed { .. } | BodyItem::Dropped { .. } => None,
         })
     }
 
@@ -177,7 +189,7 @@ impl ClassBody {
     pub fn calls_mut(&mut self) -> impl DoubleEndedIterator<Item = &mut Expr> {
         self.0.iter_mut().filter_map(|s| match &mut s.item {
             BodyItem::Call(call) => Some(call),
-            BodyItem::Variable(_) | BodyItem::Listed { .. } | BodyItem::Dropped { .. } => None,
+            BodyItem::Variable(_) | BodyItem::Include(_) | BodyItem::Listed { .. } | BodyItem::Dropped { .. } => None,
         })
     }
 
@@ -185,14 +197,14 @@ impl ClassBody {
     pub fn held(&self) -> impl Iterator<Item = &Expr> {
         self.0.iter().filter_map(|s| match &s.item {
             BodyItem::Variable(expr) | BodyItem::Call(expr) => Some(expr),
-            BodyItem::Listed { .. } | BodyItem::Dropped { .. } => None,
+            BodyItem::Include(_) | BodyItem::Listed { .. } | BodyItem::Dropped { .. } => None,
         })
     }
 
     pub fn held_mut(&mut self) -> impl Iterator<Item = &mut Expr> {
         self.0.iter_mut().filter_map(|s| match &mut s.item {
             BodyItem::Variable(expr) | BodyItem::Call(expr) => Some(expr),
-            BodyItem::Listed { .. } | BodyItem::Dropped { .. } => None,
+            BodyItem::Include(_) | BodyItem::Listed { .. } | BodyItem::Dropped { .. } => None,
         })
     }
 
@@ -272,6 +284,118 @@ impl ClassBody {
     /// A list of calls alone, for a class a pass makes.
     pub fn of_calls(calls: impl IntoIterator<Item = Expr>) -> Self {
         ClassBody(calls.into_iter().map(|call| BodyStatement { at: call.span.start, item: BodyItem::Call(call) }).collect())
+    }
+
+    /// The modules the class includes, in run order. The arguments of one
+    /// `include A, B` stand as written: Ruby takes `B` first.
+    pub fn includes(&self) -> impl DoubleEndedIterator<Item = &Include> + Clone {
+        self.0.iter().filter_map(BodyStatement::include)
+    }
+
+    pub fn includes_mut(&mut self) -> impl DoubleEndedIterator<Item = &mut Include> {
+        self.0.iter_mut().filter_map(|s| match &mut s.item {
+            BodyItem::Include(include) => Some(include),
+            _ => None,
+        })
+    }
+
+    /// Where in the list the include at `index` of [`ClassBody::includes`] is.
+    fn include_position(&self, index: usize) -> Option<usize> {
+        self.0.iter().enumerate().filter(|(_, s)| s.include().is_some()).nth(index).map(|(i, _)| i)
+    }
+
+    /// Takes in the includes the walk of a body has listed, each in the place
+    /// the list has for it. One it has none for is after the includes ahead of
+    /// it, by its own offset where a source wrote it.
+    pub fn take_includes(&mut self, includes: impl IntoIterator<Item = Include>) {
+        let mut from = 0;
+        for include in includes {
+            let span = include.span;
+            let listed = |s: &BodyStatement| matches!(s.item, BodyItem::Listed { step: None, .. }) && s.span() == span;
+            let found = self.0[from..].iter().position(listed).filter(|_| !span.is_synthetic());
+            let position = match found {
+                Some(i) => {
+                    self.0[from + i].item = BodyItem::Include(include);
+                    from + i
+                }
+                None if span.is_synthetic() => {
+                    let at = from.checked_sub(1).map_or(0, |i| self.0[i].at);
+                    self.0.insert(from, BodyStatement { item: BodyItem::Include(include), at });
+                    from
+                }
+                None => self.place_include(from, include),
+            };
+            from = position + 1;
+        }
+    }
+
+    /// `include` by its own offset, but no earlier than `from`.
+    fn place_include(&mut self, from: usize, include: Include) -> usize {
+        let at = include.span.start;
+        let position = self.0.iter().rposition(|s| s.at <= at).map_or(0, |i| i + 1).max(from);
+        self.0.insert(position, BodyStatement { item: BodyItem::Include(include), at });
+        position
+    }
+
+    /// One more include, after those there are: where it is written, or after
+    /// all that ran when no source wrote it.
+    pub fn add_include(&mut self, include: Include) {
+        let last = self.0.iter().rposition(|s| s.include().is_some());
+        if !include.span.is_synthetic() {
+            self.place_include(last.map_or(0, |i| i + 1), include);
+            return;
+        }
+        let position = last.map_or(self.0.len(), |i| i + 1);
+        let at = position.checked_sub(1).map_or(0, |i| self.0[i].at);
+        self.0.insert(position, BodyStatement { item: BodyItem::Include(include), at });
+    }
+
+    /// `include` at `index` of [`ClassBody::includes`]: right behind the one
+    /// ahead of it, which ran it, or ahead of them all.
+    pub fn insert_include(&mut self, index: usize, include: Include) {
+        let (position, at) = match index.checked_sub(1).and_then(|ahead| self.include_position(ahead)) {
+            Some(i) if self.0[i].at == self.0[i].span().start => (i + 1, self.0[i].span().end),
+            Some(i) => (i + 1, self.0[i].at),
+            None => {
+                let first = self.include_position(0).unwrap_or(0);
+                (first, first.checked_sub(1).map_or(0, |i| self.0[i].at))
+            }
+        };
+        self.0.insert(position, BodyStatement { item: BodyItem::Include(include), at });
+    }
+
+    /// Puts what `by` has for each include, by its index, in its place.
+    pub fn replace_includes(&mut self, by: Vec<Vec<Include>>) {
+        let mut by = by.into_iter();
+        for BodyStatement { item, at } in std::mem::take(&mut self.0) {
+            match item {
+                BodyItem::Include(_) => {
+                    let these = by.next().into_iter().flatten();
+                    self.0.extend(these.map(|include| BodyStatement { item: BodyItem::Include(include), at }));
+                }
+                item => self.0.push(BodyStatement { item, at }),
+            }
+        }
+    }
+
+    /// Drops the includes `keep` refuses. Where each was written stays listed.
+    pub fn retain_includes(&mut self, mut keep: impl FnMut(&Include) -> bool) {
+        self.0.retain_mut(|statement| {
+            let BodyItem::Include(include) = &statement.item else { return true };
+            if keep(include) {
+                return true;
+            }
+            let span = include.span;
+            statement.item = BodyItem::Dropped { span, step: None };
+            !span.is_synthetic()
+        });
+    }
+
+    /// A list of includes alone, for a class a pass makes.
+    pub fn of_includes(includes: impl IntoIterator<Item = Include>) -> Self {
+        let mut body = ClassBody::default();
+        body.take_includes(includes);
+        body
     }
 
     pub fn has_variables(&self) -> bool {
@@ -457,7 +581,6 @@ pub fn unrecorded(lc: &LibraryClass) -> impl Iterator<Item = (&'static str, Body
     lc.constants
         .iter()
         .map(move |(_, value)| of("constant", value))
-        .chain(lc.include_spans().map(|span| ("include", BodyStatement::own(*span))))
         .filter(|(_, s)| {
             s.span().file != FileId(0) && !lc.ran.0.iter().any(|r| r.span() == s.span() && r.step() == s.step())
         })

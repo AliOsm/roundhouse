@@ -12,7 +12,7 @@ use super::app::ModuleOrder;
 use super::module_methods::{Modules, lookup_chain, modules_above, modules_of, named};
 use crate::App;
 use crate::det::HashSet;
-use crate::dialect::{LibraryClass, ModelBodyItem};
+use crate::dialect::{Include, LibraryClass, ModelBodyItem};
 use crate::expr::{Expr, ExprNode};
 use crate::ident::{ClassId, Symbol};
 
@@ -83,19 +83,22 @@ fn chain_of(statements: &[Vec<ClassId>], order: &ModuleOrder, modules: &Modules)
 /// Each module `class` includes as a statement of its own, in the order Ruby takes them, behind what `ahead` adds.
 fn write_statements(class: &mut LibraryClass, ahead: impl Fn(&ClassId, &mut Vec<ClassId>)) {
     let mut includes = Vec::new();
-    let mut spans = Vec::new();
+    // For each include there is, those that take its place: a statement's all stand where its first does.
+    let mut by: Vec<Vec<Include>> = Vec::new();
     for (group, span) in super::app::include_statements(class).iter().zip(statement_spans(class)) {
+        let from = includes.len();
         for module in group.iter().rev() {
             ahead(module, &mut includes);
             // A module written twice runs its `included` hook twice
             if includes.last() != Some(module) {
                 includes.push(module.clone());
             }
-            spans.resize(includes.len(), span);
         }
+        let first = by.len();
+        by.resize_with(first + group.len(), Vec::new);
+        by[first] = (from..includes.len()).map(|at| Include { module: includes[at].clone(), span, statement: Some(at as u32) }).collect();
     }
-    let statements = (0..includes.len() as u32).collect();
-    class.set_includes(crate::dialect::Include::zip(includes, spans, statements));
+    class.ran.replace_includes(by);
 }
 
 /// The span of each of `include_statements`' groups.

@@ -498,7 +498,6 @@ fn add_hook_includes(lc: &mut LibraryClass, added: Vec<(ClassId, Span, usize)>) 
     owners.dedup();
     for own in owners.into_iter().rev() {
         let here = added.iter().filter(|(_, _, o)| *o == own);
-        let at = lc.include_source(own).map_or(u32::MAX, |own| own.end);
         if firsts[own] < own {
             // Of `include A, Hooked`, Ruby takes `Hooked` first: its hook's modules go in ahead of `A`
             for (id, _, _) in here {
@@ -511,7 +510,6 @@ fn add_hook_includes(lc: &mut LibraryClass, added: Vec<(ClassId, Span, usize)>) 
             lc.insert_include(next, id.clone(), *span);
             next += 1;
         }
-        crate::class_body::record_at(lc, at);
     }
 }
 

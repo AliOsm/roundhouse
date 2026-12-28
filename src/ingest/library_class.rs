@@ -301,9 +301,9 @@ pub fn class_eval_openings(source: &[u8], file: &str) -> IngestResult<Vec<ClassE
             Err(_) => continue,
         };
         ran.take_calls(unknown_calls);
+        ran.take_includes(crate::dialect::Include::zip(includes, include_spans, include_statements));
         let (bare_constants, rooted_constants) = constant_reads(&statements.as_node());
         let opening = LibraryClass {
-            include_list: crate::dialect::Include::zip(includes, include_spans, include_statements),
              ran,
             methods,
             constants,
@@ -1293,11 +1293,11 @@ fn data_block_classes(
         let name = ClassId(Symbol::from(format!("{}::{}", owner.0.as_str(), constant_id_str(&cw.name()))));
         // Not a carried marker: a Data block's `private_class_method :new` names the constructor Data defines.
         let visibility = Visibility::resolve_library(block.body().as_ref(), file, None, Some(&name))?;
-        let DeclBody { includes, include_spans, include_statements, ran, methods, constants, unknown_calls, class_body_calls: _, class_attributes: _, noted: _, conditional_definitions } =
+        let DeclBody { includes, include_spans, include_statements, mut ran, methods, constants, unknown_calls, class_body_calls: _, class_attributes: _, noted: _, conditional_definitions } =
             walk_decl_body_with_visibility(block.body(), &name, file, DeclBodyMode::Instance, &visibility)?;
         debug_assert!(includes.is_empty() && constants.is_empty() && unknown_calls.is_empty());
+        ran.take_includes(crate::dialect::Include::zip(includes, include_spans, include_statements));
         out.push(LibraryClass {
-            include_list: crate::dialect::Include::zip(includes, include_spans, include_statements),
              ran,
             methods,
             constants,
@@ -1423,8 +1423,8 @@ fn data_class(statement: &ruby_prism::Node<'_>, scope: Option<&ClassId>, file: &
         }
     }
     ran.take_calls(unknown_calls);
+    ran.take_includes(crate::dialect::Include::zip(includes, include_spans, include_statements));
     Ok(Some(LibraryClass {
-        include_list: crate::dialect::Include::zip(includes, include_spans, include_statements),
          ran,
         methods,
         origin: Some(crate::dialect::LibraryClassOrigin::DataDefine {
@@ -2027,6 +2027,7 @@ pub(super) fn library_class_and_struct_base(
         .or(data_base);
     take_class_ivar_initializers(&mut unknown_calls).into_iter().for_each(|write| ran.take(write));
     ran.take_calls(unknown_calls);
+    ran.take_includes(crate::dialect::Include::zip(includes, include_spans, include_statements));
     Ok((
         LibraryClass {
             parent,
@@ -2037,7 +2038,6 @@ pub(super) fn library_class_and_struct_base(
             } else {
                 source_parent_span
             },
-            include_list: crate::dialect::Include::zip(includes, include_spans, include_statements),
              ran,
             methods,
             constants,
@@ -3491,10 +3491,10 @@ fn struct_constant_class(owner: &ClassId, spec: StructConstant<'_>, file: &str) 
     if spec.body.is_some() {
         let body = walk_decl_body(spec.body, &id, file, DeclBodyMode::Instance)?;
         class.methods.extend(body.methods);
-        class.append_includes(crate::dialect::Include::zip(body.includes, body.include_spans, body.include_statements));
         class.constants.extend(body.constants);
         class.ran = body.ran;
         class.ran.take_calls(body.unknown_calls);
+        class.ran.take_includes(crate::dialect::Include::zip(body.includes, body.include_spans, body.include_statements));
     }
     Ok(base.into_iter().chain([class]).collect())
 }
@@ -3557,9 +3557,9 @@ pub(super) fn library_class_from_module_node_with_scope(
     let mut methods = methods;
     drop_followed_autoload_registrations(module, &mut methods);
     ran.take_calls(unknown_calls);
+    ran.take_includes(crate::dialect::Include::zip(includes, include_spans, include_statements));
     Ok(LibraryClass {
         is_module: true,
-        include_list: crate::dialect::Include::zip(includes, include_spans, include_statements),
          ran,
         methods,
         constants,
