@@ -94,7 +94,7 @@ module ActionController
       elsif respond_to?(:_rh_rescues_invalid_authenticity_token?) && _rh_rescues_invalid_authenticity_token?
         raise ActionController::InvalidAuthenticityToken
       else
-        render("<h1>422 Unprocessable Content</h1>", status: :unprocessable_content)
+        render(ActionDispatch::PublicExceptions.page(422), status: :unprocessable_content)
       end
       nil
     end

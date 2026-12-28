@@ -1844,14 +1844,8 @@ if defined?(RequestDispatch)
         end
         raise
       end
-      if _rh_show_all_exceptions? && _rh_exceptions_app && @__response
-        b = @__response.body.to_s
-        if (@__response.status == 404 && (b == "<h1>404 Not Found</h1>" || b == %({"status":404,"error":"Not Found"}))) ||
-           (@__response.status == 400 && b == "<h1>400 Bad Request</h1>") ||
-           (@__response.status == 409 && b == "<h1>409 Conflict</h1>") ||
-           (@__response.status == 422 && b == "<h1>422 Unprocessable Content</h1>")
-          return _rh_dispatch_exceptions_app(@__response.status, nil, method, headers_arg, raw_env_arg)
-        end
+      if _rh_show_all_exceptions? && _rh_exceptions_app && @__answered_error
+        return _rh_dispatch_exceptions_app(@__response.status, nil, method, headers_arg, raw_env_arg)
       end
       res
     end

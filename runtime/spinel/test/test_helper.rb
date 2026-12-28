@@ -2918,6 +2918,7 @@ module RequestDispatch
     @__flash = nil
     @__cookies = nil
     @__response = nil
+    @__answered_error = false
     @__host = nil
     @__https = false
     sync_url_origin
@@ -3045,13 +3046,14 @@ module RequestDispatch
       )
       if matched.nil?
         if Rails.application.config_test_show_exceptions == "rescuable"
+          @__answered_error = true
           @__response = ActionResponse.new(
             status: 404,
-            body: "<h1>404 Not Found</h1>",
+            body: ActionDispatch::PublicExceptions.page(404),
             location: nil,
             flash: ActionDispatch::Flash.new,
             cookies: ActionController::CookieJar.new({}),
-            content_type: "text/html; charset=utf-8",
+            content_type: ActionDispatch::PublicExceptions.content_type(false),
             headers: {},
           )
           @response = @__response
@@ -3413,6 +3415,7 @@ module RequestDispatch
     # (campfire's setting). `:all`'s 500 page is not modeled.
     rescues = Rails.application.config_test_show_exceptions != "none"
     handled_error = false
+    @__answered_error = false
     begin
       raise ActionController::BadRequest.new("Invalid JSON body") if bad_json && !defer_bad_json?
       if Db.in_lease?
@@ -3441,15 +3444,11 @@ module RequestDispatch
     rescue ActiveRecord::RecordNotFound, ActionController::RoutingError, AbstractController::ActionNotFound => e
       raise e unless rescues
       handled_error = true
-      if controller.request_format == :json
-        controller.render(%({"status":404,"error":"Not Found"}), status: 404, content_type: "application/json; charset=UTF-8")
-      else
-        controller.render("<h1>404 Not Found</h1>", status: 404, content_type: "text/html; charset=utf-8")
-      end
+      render_error(controller, 404, "Not Found")
     rescue ActionController::ParameterMissing, ActionController::BadRequest => e
       raise e if !rescues || e.is_a?(ActionController::ExpectedParameterMissing)
       handled_error = true
-      controller.render("<h1>400 Bad Request</h1>", status: 400, content_type: "text/html; charset=utf-8")
+      render_error(controller, 400, "Bad Request")
     rescue ActionController::UnknownFormat => e
       raise e unless rescues
       handled_error = true
@@ -3457,11 +3456,11 @@ module RequestDispatch
     rescue ActiveRecord::StaleObjectError => e
       raise e unless rescues
       handled_error = true
-      controller.render("<h1>409 Conflict</h1>", status: 409, content_type: "text/html; charset=utf-8")
+      render_error(controller, 409, "Conflict")
     rescue ActiveRecord::RecordInvalid, ActiveRecord::RecordNotSaved, ActionController::InvalidAuthenticityToken, ActionController::InvalidCrossOriginRequest => e
       raise e unless rescues
       handled_error = true
-      controller.render("<h1>422 Unprocessable Content</h1>", status: 422, content_type: "text/html; charset=utf-8")
+      render_error(controller, 422, "Unprocessable Content")
     end
     @__flash = controller.flash
     # Fold this response's Set-Cookie writes back into the browser.
@@ -3506,6 +3505,13 @@ module RequestDispatch
     @request = @__request
     @response = @__response
     @__response
+  end
+
+  def render_error(controller, status, reason)
+    @__answered_error = true
+    json = controller.request_format == :json
+    controller.render(ActionDispatch::PublicExceptions.body(status, reason, json), status: status, content_type: ActionDispatch::PublicExceptions.content_type(json))
+    nil
   end
 
   def dispatch_controller_action(controller, action)

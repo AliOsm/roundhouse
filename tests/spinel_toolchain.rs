@@ -723,6 +723,10 @@ mod route_files_as_drawn_app;
 mod route_files_as_drawn;
 #[path = "support/route_files.rs"]
 mod route_files_contract;
+#[path = "support/public_error_pages_app.rs"]
+mod public_error_pages_app;
+#[path = "spinel_toolchain/public_error_pages.rs"]
+mod public_error_pages;
 #[path = "spinel_toolchain/route_files.rs"]
 mod route_files;
 #[path = "support/route_request_defaults.rs"]
