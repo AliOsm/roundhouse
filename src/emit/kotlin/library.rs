@@ -762,7 +762,9 @@ fn register_params_for(receiver: &str, methods: &[MethodDef]) {
         register_method_params(
             receiver,
             m.name.as_str(),
-            m.params.iter().map(|p| camel(p.name.as_str())).collect(),
+            m.params.iter().filter(|p| m.name.as_str() != "initialize"
+                || matches!(p.ty_kind(), crate::ty::ParamKind::Keyword { .. }))
+                .map(|p| camel(p.name.as_str())).collect(),
         );
         register_method_param_tys(receiver, m.name.as_str(), positional_signature_tys(m));
     }
@@ -958,6 +960,10 @@ pub fn register_class_hierarchy(classes: &[LibraryClass]) {
         let parent = lc.parent.as_ref().map(|p| type_name(p.0.as_str()));
         super::expr::register_class_hierarchy(&name, parent.as_deref(), instance_member_names(lc));
         super::expr::register_instance_methods(&name, instance_method_names(lc));
+        // A model can construct a generic library class emitted later in this batch.
+        if lc.class_params().is_some() {
+            register_params_for(&name, &lc.methods);
+        }
         let mut properties = infer_body_ivar_types(&lc.methods);
         for m in lc.methods.iter().filter(|m| m.kind == AccessorKind::AttributeReader) {
             if let Some(Ty::Fn(sig)) = m.signature.as_ref() {

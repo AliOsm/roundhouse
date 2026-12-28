@@ -171,6 +171,96 @@ fn run(cmd: &mut Command) {
     );
 }
 
+// Compile the actual app-sidecar declarations and model callers in the
+// existing smoke binaries, without pulling in the web server or database.
+fn app_calls(target: roundhouse::project::BuildTarget) -> String {
+    use roundhouse::project::{BuildTarget, target_files};
+    let rust = target == BuildTarget::Rust;
+    let dir = scratch::dir(if rust { "rust-calls" } else { "kotlin-calls" });
+    for sub in ["lib", "sig", "app/models", "db"] {
+        std::fs::create_dir_all(dir.join(sub)).unwrap();
+    }
+    let mut ruby = String::new();
+    let mut rbs = String::new();
+    for (name, param, input, output) in [
+        ("Named", "item:", "item: T", "T"),
+        ("Names", "item", "Array[T] item", "Array[T]"),
+        (
+            "IndexBox",
+            "item",
+            "Hash[String, T] item",
+            "Hash[String, T]",
+        ),
+        ("Maybe", "item", "T? item", "T?"),
+        ("Twin", "item", "T item", "T"),
+    ] {
+        ruby += &format!(
+            "class {name}\n def initialize({param}); @item = item; end\n def item; @item; end\n"
+        );
+        rbs += &format!(
+            "class {name}[T]\n def initialize: ({input}) -> void\n def item: () -> {output}\n"
+        );
+        if name == "Twin" {
+            ruby += " def self.item; 7; end\n def answer; 42; end\n";
+            rbs += " def self.item: () -> Integer\n def answer: () -> Integer\n";
+        }
+        ruby += "end\n";
+        rbs += "end\n";
+    }
+    std::fs::write(dir.join("lib/boxes.rb"), ruby).unwrap();
+    std::fs::write(dir.join("sig/boxes.rbs"), rbs).unwrap();
+    std::fs::write(dir.join("db/schema.rb"), "ActiveRecord::Schema.define do\n create_table :articles do |t|\n t.string :title\n end\nend\n").unwrap();
+    std::fs::write(
+        dir.join("app/models/article.rb"),
+        r#"
+class Article < ActiveRecord::Base
+  def self.probe_keyword; Named.new(item: 42).item; end
+  def self.probe_array; Names.new(["a", "b"]).item; end
+  def self.probe_map; IndexBox.new({"a" => "x"}).item; end
+  def self.probe_optional; Maybe.new(42).item; end
+  def self.probe_nil; Twin.new(nil).item; end
+  def self.probe_answer; Twin.new(42).answer; end
+  def self.probe_instance; Twin.new("ok").item; end
+  def self.probe_class; Twin.item; end
+end
+"#,
+    )
+    .unwrap();
+    let mut app = roundhouse::ingest::ingest_app(&dir).unwrap();
+    roundhouse::analyze::Analyzer::new(&app).analyze(&mut app);
+    let (files, diagnostics) =
+        roundhouse::emit::diagnostics::scope(|| target_files(&app, &dir, target).unwrap());
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let mut code = String::new();
+    for (path, body) in files {
+        if path.ends_with("/article.rs") || path.ends_with("/Article.kt") {
+            let (start, end) = if rust {
+                ("pub fn probe_", "\n    }")
+            } else {
+                ("fun probe", "\n        }")
+            };
+            for method in body.split(start).skip(1) {
+                code += start;
+                code += method.split_once(end).unwrap().0;
+                code += "\n}\n";
+            }
+        } else if path.contains("/models/")
+            && ["Named", "Names", "IndexBox", "Maybe", "Twin"]
+                .iter()
+                .any(|name| body.contains(&format!(" {name}<T>")))
+        {
+            let start = if rust {
+                "#[derive(Clone, Default)]"
+            } else {
+                "open class "
+            };
+            code += &body[body.find(start).unwrap()..];
+            code += "\n";
+        }
+    }
+    code
+}
+
 #[test]
 fn rust_box_runs() {
     let dir = scratch::dir("rust-box");
@@ -187,11 +277,28 @@ fn rust_box_runs() {
         "cache.rb",
     ).unwrap();
     rs.push_str(&rust::emit_library_classes(&cache).unwrap());
+    let lookup = parse_library_with_rbs(
+        b"class Lookup\n def lookup(data, key); data[key]; end\nend",
+        "class Lookup[K]\n def lookup: (Hash[K, String] data, K key) -> String?\nend",
+        "lookup.rb",
+    )
+    .unwrap();
+    rs.push_str(&rust::emit_library_classes(&lookup).unwrap());
+    rs.push_str(&app_calls(roundhouse::project::BuildTarget::Rust));
     rs.push_str(
         r#"
 #[derive(Clone)]
 struct Article { id: i64 }
 fn main() {
+    assert_eq!(Lookup::<i64>::default().lookup(std::collections::HashMap::from([(1, "one".into())]), 1).as_deref(), Some("one"));
+    assert_eq!(probe_keyword(), 42);
+    assert_eq!(probe_array(), ["a", "b"]);
+    assert_eq!(probe_map()["a"], "x");
+    assert_eq!(probe_optional(), Some(42));
+    let (): () = probe_nil();
+    assert_eq!(probe_answer(), 42);
+    assert_eq!(probe_instance(), "ok");
+    assert_eq!(probe_class(), 7);
     assert_eq!(Box::number().get_value(), 42);
     assert_eq!(Box::text().read(), "ok");
     assert_eq!(Consumer::mapping()["a"], "b");
@@ -228,6 +335,7 @@ fn main() {
 fn kotlin_box_runs() {
     let dir = scratch::dir("kotlin-box");
     let (_, mut kt) = generated();
+    kt.push_str(&app_calls(roundhouse::project::BuildTarget::Kotlin));
     let guarded = parse_library_with_rbs(
         br#"
 class Guarded
@@ -250,6 +358,14 @@ end
         r#"
 class Article(val id: Long)
 fun main() {
+    check(probeKeyword() == 42L)
+    check(probeArray() == listOf("a", "b"))
+    check(probeMap()["a"] == "x")
+    check(probeOptional() == 42L)
+    probeNil()
+    check(probeAnswer() == 42L)
+    check(probeInstance() == "ok")
+    check(probeClass() == 7L)
     check(Box.number().getValue() == 42L)
     check(Box.text().read() == "ok")
     check(Consumer.mapping()["a"] == "b")

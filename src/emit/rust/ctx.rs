@@ -43,6 +43,10 @@ use crate::ty::{Param, Ty};
 /// boundary via save-restore.
 #[derive(Debug, Default)]
 pub struct EmitCtx {
+    /// Rust shares one namespace for inherent class and instance methods.
+    pub class_aliases: HashMap<String, HashMap<String, String>>,
+    pub enclosing_class: RefCell<String>,
+
     /// Cross-LC class-method registry: `(ClassName, method) →
     /// Vec<Param>`. Populated from every LC's `MethodDef.signature`
     /// (when typed) or `MethodDef.params` (untyped fallback).
@@ -242,6 +246,9 @@ impl EmitCtx {
         }
         for (class, methods) in &self.global_instance_methods {
             out.global_instance_methods.entry(class.clone()).or_insert_with(|| methods.clone());
+        }
+        for (class, aliases) in &self.class_aliases {
+            out.class_aliases.entry(class.clone()).or_insert_with(|| aliases.clone());
         }
         out.global_mutating_methods.extend(self.global_mutating_methods.iter().cloned());
         out

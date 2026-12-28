@@ -1830,15 +1830,32 @@ fn emit_send(
         return format!("!({})", emit_expr(&args[0]));
     }
 
+    // Constructor: `X.new(...)` → `X(...)`. Implicit-self `new(...)` (a
+    // companion factory) resolves to the current class's constructor. But a
+    // view module with an actual `new` method (the `new.html.erb` render,
+    // `Views::Articles.new`) is a method call — keep it, backtick-escaping
+    // the keyword.
+    if method == "new" {
+        let is_method = method_params_for(recv, "new").is_some();
+        if let Some(r) = recv {
+            if is_method {
+                return format!("{}.`new`({})", emit_expr(r), emit_call_args(recv, "new", args));
+            }
+            if !matches!(&*r.node, ExprNode::SelfRef) {
+                return format!("{}({})", emit_expr(r), emit_call_args(recv, "initialize", args));
+            }
+        }
+        let cls = CURRENT_CLASS.with(|c| c.borrow().clone());
+        if !cls.is_empty() {
+            return format!("{cls}({})", emit_call_args(recv, "initialize", args));
+        }
+    }
+
     // Not each argument rendered as it is: a Range has no Kotlin value here, and the slice paths below read its bounds instead
     let args_s: Vec<String> = args
         .iter()
-        .enumerate()
-        .map(|(i, a)| match &*a.node {
+        .map(|a| match &*a.node {
             ExprNode::Range { .. } => String::new(),
-            ExprNode::Hash { kwargs: false, entries } if method == "new"
-                && matches!(method_positional_param_ty(recv, "initialize", i),
-                    Some(crate::ty::Ty::TypeParam { .. })) => emit_hash_precise(entries, a),
             _ => emit_expr(a),
         })
         .collect();
@@ -1911,27 +1928,6 @@ fn emit_send(
                 }
                 _ => {}
             }
-        }
-    }
-
-    // Constructor: `X.new(...)` → `X(...)`. Implicit-self `new(...)` (a
-    // companion factory) resolves to the current class's constructor. But a
-    // view module with an actual `new` method (the `new.html.erb` render,
-    // `Views::Articles.new`) is a method call — keep it, backtick-escaping
-    // the keyword.
-    if method == "new" {
-        let is_method = method_params_for(recv, "new").is_some();
-        if let Some(r) = recv {
-            if is_method {
-                return format!("{}.`new`({})", emit_expr(r), emit_call_args(recv, "new", args));
-            }
-            if !matches!(&*r.node, ExprNode::SelfRef) {
-                return format!("{}({})", emit_expr(r), args_s.join(", "));
-            }
-        }
-        let cls = CURRENT_CLASS.with(|c| c.borrow().clone());
-        if !cls.is_empty() {
-            return format!("{cls}({})", args_s.join(", "));
         }
     }
 
@@ -2477,6 +2473,9 @@ fn emit_call_args(recv: Option<&Expr>, method: &str, args: &[Expr]) -> String {
 fn emit_positional_arg(recv: Option<&Expr>, method: &str, index: usize, arg: &Expr) -> String {
     if let ExprNode::Hash { entries, kwargs: false } = &*arg.node {
         if let Some(ty) = method_positional_param_ty(recv, method, index) {
+            if ty.contains_class_param() {
+                return emit_hash_precise(entries, arg);
+            }
             if let Some(pinned) = try_emit_pinned_hash(entries, &ty) {
                 return pinned;
             }

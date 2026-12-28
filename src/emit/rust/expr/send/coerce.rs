@@ -55,7 +55,19 @@ pub(crate) fn coerce_arg_for_param_ty(arg: &Expr, param_ty: &crate::ty::Ty) -> S
     use crate::ty::Ty;
     // Generic fields store the owned Ruby string. Inferring T as &str
     // from a literal would make Box.new("x").value return a borrow.
-    if matches!(param_ty, Ty::TypeParam { .. }) {
+    if param_ty.contains_class_param() {
+        if is_option_ty(param_ty) {
+            if matches!(&*arg.node, ExprNode::Lit { value: Literal::Nil }) {
+                return "None".to_string();
+            }
+            if !arg.ty.as_ref().is_some_and(is_option_ty) {
+                return format!("Some({})", coerce_arg_for_param_ty(arg, peel_nil(param_ty)));
+            }
+        }
+        // A bare T bound to Ruby nil has the unit type, not Option<_>.
+        if matches!(param_ty, Ty::TypeParam { .. }) && matches!(&*arg.node, ExprNode::Lit { value: Literal::Nil }) {
+            return "()".to_string();
+        }
         if matches!(arg.ty, Some(Ty::Str | Ty::Sym)) {
             return format!("({}).to_string()", emit_expr(arg));
         }
@@ -65,7 +77,8 @@ pub(crate) fn coerce_arg_for_param_ty(arg: &Expr, param_ty: &crate::ty::Ty) -> S
             return super::super::literal::render_hash(entries, Some(((**key).clone(), (**value).clone())));
         }
         if let ExprNode::Array { elements, .. } = &*arg.node {
-            return super::super::literal::emit_owned_array(elements, arg.ty.as_ref(), param_ty);
+            let elem_ty = match param_ty { Ty::Array { elem } => elem.as_ref(), _ => param_ty };
+            return super::super::literal::emit_owned_array(elements, arg.ty.as_ref(), elem_ty);
         }
     }
     // Bare `nil` into an Untyped/Value param is JSON null, not

@@ -30,23 +30,37 @@ impl ClassParams {
 
 impl Ty {
     pub(crate) fn class_binder(&self, owner: &ClassId) -> Option<&Arc<ClassParams>> {
-        let find = |ty| Ty::class_binder(ty, owner);
+        let Ty::TypeParam { binder, .. } = self.find_type(
+            &|ty| matches!(ty, Ty::TypeParam { binder, .. } if &binder.owner == owner),
+        )?
+        else {
+            return None;
+        };
+        Some(binder)
+    }
+
+    pub(crate) fn contains_class_param(&self) -> bool {
+        self.find_type(&|ty| matches!(ty, Ty::TypeParam { .. }))
+            .is_some()
+    }
+
+    pub(crate) fn find_type(&self, matches: &dyn Fn(&Ty) -> bool) -> Option<&Ty> {
+        if matches(self) {
+            return Some(self);
+        }
         match self {
-            Ty::TypeParam { binder, .. } if &binder.owner == owner => Some(binder),
-            Ty::Array { elem } => elem.class_binder(owner),
-            Ty::Hash { key, value } => key
-                .class_binder(owner)
-                .or_else(|| value.class_binder(owner)),
+            Ty::Array { elem } => elem.find_type(matches),
+            Ty::Hash { key, value } => key.find_type(matches).or_else(|| value.find_type(matches)),
             Ty::Class { args, .. } | Ty::Tuple { elems: args } | Ty::Union { variants: args } => {
-                args.iter().find_map(find)
+                args.iter().find_map(|ty| ty.find_type(matches))
             }
-            Ty::Record { row } => row.fields.values().find_map(find),
+            Ty::Record { row } => row.fields.values().find_map(|ty| ty.find_type(matches)),
             Ty::Fn(sig) => sig
                 .params
                 .iter()
-                .find_map(|p| p.ty.class_binder(owner))
-                .or_else(|| sig.ret.class_binder(owner))
-                .or_else(|| sig.block.as_ref()?.class_binder(owner)),
+                .find_map(|p| p.ty.find_type(matches))
+                .or_else(|| sig.ret.find_type(matches))
+                .or_else(|| sig.block.as_ref()?.find_type(matches)),
             _ => None,
         }
     }

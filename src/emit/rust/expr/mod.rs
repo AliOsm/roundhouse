@@ -481,6 +481,7 @@ where
 /// `EmitCtx::class_method_param_tys` with save-restore (Phase 2 of
 /// #24). Must be called inside `with_emit_ctx`.
 pub(super) fn with_class_method_param_tys<F, R>(
+    name: &str,
     map: crate::det::HashMap<String, Vec<crate::ty::Ty>>,
     defaults: crate::det::HashMap<String, Vec<Option<Expr>>>,
     f: F,
@@ -489,9 +490,11 @@ where
     F: FnOnce() -> R,
 {
     let ctx = current_emit_ctx().expect("with_class_method_param_tys called outside with_emit_ctx");
+    let enclosing = ctx.enclosing_class.replace(name.to_owned());
     let prev = std::mem::replace(&mut *ctx.class_method_param_tys.borrow_mut(), map);
     let prev_defaults = std::mem::replace(&mut *ctx.class_method_defaults.borrow_mut(), defaults);
     let r = f();
+    ctx.enclosing_class.replace(enclosing);
     *ctx.class_method_param_tys.borrow_mut() = prev;
     *ctx.class_method_defaults.borrow_mut() = prev_defaults;
     r

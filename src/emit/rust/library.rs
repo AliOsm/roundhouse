@@ -173,11 +173,13 @@ pub fn emit_library_class(class: &LibraryClass) -> Result<String, String> {
     // case: pure value-transformation, no instance state. The
     // companion call-site rewrite in `expr.rs::emit_send` routes
     // `self.method(args)` for these methods to `Self::method(args)`.
+    let binder = class.class_params();
     let static_method_names: crate::det::HashSet<String> = class
         .methods
         .iter()
         .filter(|m| {
-            matches!(m.receiver, MethodReceiver::Instance)
+            // A generic instance supplies the type arguments even for a constant body.
+            binder.is_none() && matches!(m.receiver, MethodReceiver::Instance)
                 && m.name.as_str() != "initialize"
                 && !method_reads_self(&m.body)
                 // Abstract-stub bodies (just `raise NotImplementedError`)
@@ -247,7 +249,7 @@ pub fn emit_library_class(class: &LibraryClass) -> Result<String, String> {
     // derive will fail at compile time and we'll need a per-class
     // override.
     writeln!(out, "#[derive(Clone, Default)]").unwrap();
-    let names = class.class_params().map(|b| b.names.iter().map(|n| n.as_str()).collect::<Vec<_>>())
+    let names = binder.map(|b| b.names.iter().map(|n| n.as_str()).collect::<Vec<_>>())
         .unwrap_or_default();
     let (params, bounds) = if names.is_empty() {
         (String::new(), String::new())
@@ -255,8 +257,10 @@ pub fn emit_library_class(class: &LibraryClass) -> Result<String, String> {
         // Ruby field reads return owned values. The generated getter clones
         // a non-Copy field without consuming its receiver.
         let bounds = names.iter().enumerate().map(|(i, n)| {
-            let hash_key = ivars.iter().any(|(_, ty)| matches!(ty, Ty::Hash { key, .. }
-                if matches!(key.as_ref(), Ty::TypeParam { index, .. } if *index == i)));
+            let hash_key = ivars.iter().map(|(_, ty)| ty)
+                .chain(class.methods.iter().filter_map(|m| m.signature.as_ref()))
+                .any(|ty| ty.find_type(&|t| matches!(t, Ty::Hash { key, .. }
+                    if matches!(key.as_ref(), Ty::TypeParam { index, .. } if *index == i))).is_some());
             if hash_key { format!("{n}: Clone + Eq + std::hash::Hash") }
             else { format!("{n}: Clone") }
         }).collect::<Vec<_>>();
@@ -266,10 +270,10 @@ pub fn emit_library_class(class: &LibraryClass) -> Result<String, String> {
     // Ruby allows a class parameter used only in method signatures.
     // Rust requires it to appear in the struct as well (E0392).
     let mut marker = None;
-    if let Some(binder) = class.class_params() {
+    if let Some(binder) = binder {
         let missing: Vec<_> = names.iter().enumerate().filter_map(|(index, n)| {
             let param = Ty::TypeParam { binder: binder.clone(), index };
-            (!ivars.iter().any(|(_, ty)| ty == &param)).then_some(*n)
+            (!ivars.iter().any(|(_, ty)| ty.find_type(&|t| t == &param).is_some())).then_some(*n)
         }).collect();
         if !missing.is_empty() {
             let mut field = String::from("_marker");
@@ -312,7 +316,7 @@ pub fn emit_library_class(class: &LibraryClass) -> Result<String, String> {
     let ivar_type_map: crate::det::HashMap<String, Ty> =
         ivars.iter().cloned().collect();
     let class_method_param_tys = collect_class_method_param_tys(&class.methods);
-    let body_result = super::expr::with_class_method_param_tys(class_method_param_tys, collect_class_method_defaults(class), || super::expr::with_ivar_types(ivar_type_map, || super::expr::with_static_methods(static_method_names.clone(), || {
+    let body_result = super::expr::with_class_method_param_tys(&name, class_method_param_tys, collect_class_method_defaults(class), || super::expr::with_ivar_types(ivar_type_map, || super::expr::with_static_methods(static_method_names.clone(), || {
         for m in &class.methods {
             let out = if !names.is_empty() && m.receiver == MethodReceiver::Class {
                 &mut class_body
@@ -325,7 +329,14 @@ pub fn emit_library_class(class: &LibraryClass) -> Result<String, String> {
                 MethodReceiver::Class => {
                     // `def self.X` → `pub fn X(...)` with no receiver.
                     // Module-style call from within the impl block.
-                    super::method::emit_module_method(m)?
+                    let ctx = super::expr::current_emit_ctx().unwrap();
+                    if let Some(alias) = ctx.class_aliases.get(name.as_str()).and_then(|a| a.get(m.name.as_str())) {
+                        let mut renamed = m.clone();
+                        renamed.name = crate::ident::Symbol::new(alias);
+                        emit_module_method(&renamed)?
+                    } else {
+                        emit_module_method(m)?
+                    }
                 }
                 MethodReceiver::Instance => {
                     let is_static = static_method_names.contains(m.name.as_str());
@@ -471,7 +482,7 @@ fn emit_module_singleton(
     let ivar_type_map: crate::det::HashMap<String, Ty> =
         ivars.iter().cloned().collect();
     let class_method_param_tys = collect_class_method_param_tys(&class.methods);
-    let body_result = super::expr::with_class_method_param_tys(class_method_param_tys, collect_class_method_defaults(class), || super::expr::with_module_singleton(true, thread_local, || {
+    let body_result = super::expr::with_class_method_param_tys(&name, class_method_param_tys, collect_class_method_defaults(class), || super::expr::with_module_singleton(true, thread_local, || {
         super::expr::with_ivar_types(ivar_type_map, || {
             let mut first = true;
             for m in &class.methods {
