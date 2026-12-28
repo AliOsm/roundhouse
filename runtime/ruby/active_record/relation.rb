@@ -1443,10 +1443,12 @@ module ActiveRecord
     # The rest args reach the step as one list (strict targets inline,
     # not forward, rest args).
     def where!(condition = nil, *args)
+      raise UnmodifiableRelation if loaded?
       where_args!(condition, args)
     end
 
     def order!(*parts)
+      raise UnmodifiableRelation if loaded?
       order_parts!(parts)
     end
 

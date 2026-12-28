@@ -3996,6 +3996,12 @@ impl<'a> BodyTyper<'a> {
             //      element (`each`/`map`/`size`/…) — same types the
             //      Array representation gives.
             Some(Ty::Relation { of }) => {
+                if matches!(method.as_str(), "where!" | "order!") {
+                    return Ty::Relation { of: of.clone() };
+                }
+                if block_ret.is_none() && crate::lower::relation_update::attributes(method, args).is_some() {
+                    return Ty::Array { elem: std::sync::Arc::new(Ty::Class { id: of.clone(), args: vec![].into() }) };
+                }
                 if (matches!(method.as_str(), "find_by" | "find_by!") || method.as_str().starts_with("find_by_"))
                     && ClassInfo::class_method_ownership_unknown(self.classes(), of, method)
                 { return Ty::Untyped; }

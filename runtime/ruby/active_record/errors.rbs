@@ -111,6 +111,9 @@ module ActiveRecord
     def initialize: (?String message) -> void
   end
 
+  class UnmodifiableRelation < ActiveRecordError
+  end
+
   class RecordNotSaved < ActiveRecordError
     def record: () -> Base?
     def initialize: (?String message, ?Base? record) -> void
