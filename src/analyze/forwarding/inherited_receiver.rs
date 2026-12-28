@@ -15,6 +15,9 @@ use super::constructor::{ConstructorMutationContext, changes_lookup, leaves_cons
 /// What every class answers with `Module`'s own method, which reads.
 const CLASS_READS: &[&str] = &["name", "to_s", "superclass", "ancestors", "instance_methods"];
 
+/// What a class is an instance of.
+const CLASS_ANCESTORS: &[&str] = &["Class", "Module", "Object", "Kernel", "BasicObject"];
+
 /// Of the methods `hook` calls on its receiver, the ones the owner's family answers with definitions that all leave
 /// constructor lookup alone. Empty where that cannot be told.
 pub(super) fn harmless_methods(
@@ -41,7 +44,8 @@ pub(super) fn harmless_methods(
         let harmless = super::methods(app).filter(|(_, method)| method.name == *name).all(|(class, method)| {
             let runs = match method.receiver {
                 MethodReceiver::Class => family.classes.contains(class) || family.modules.contains(class),
-                MethodReceiver::Instance => extended.contains(class),
+                // A reopened `Module` answers every class.
+                MethodReceiver::Instance => extended.contains(class) || CLASS_ANCESTORS.contains(&class.0.as_str().trim_start_matches("::")),
             };
             answered |= runs && method.receiver == MethodReceiver::Class && family.line.contains(class);
             // A private one isn't what an explicit receiver runs: `method_missing` is.
