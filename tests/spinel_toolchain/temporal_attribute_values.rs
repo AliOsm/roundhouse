@@ -30,3 +30,11 @@ fn a_time_read_by_name_is_what_its_reader_answers() {
     run.assert_passes();
     assert!(run.stdout.contains(&"2020-01-02 03:04:05\n".repeat(7)), "{}", run.stdout);
 }
+
+#[test]
+#[ignore = "requires the Spinel toolchain, run in its CI lane"]
+fn it_is_in_the_zone_of_the_app() {
+    let run = temporal_attribute_values_app::app().run_spinel_with_db(temporal_attribute_values_app::ZONE_SCRIPT);
+    run.assert_passes();
+    assert!(run.stdout.contains(temporal_attribute_values_app::ZONE_EXPECTED), "{}", run.stdout);
+}

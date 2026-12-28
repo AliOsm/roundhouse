@@ -50,6 +50,27 @@ true
 {"name" => "c"}
 "##;
 
+pub const ZONE_SCRIPT: &str = "ZoneProbe.run\nputs \"probe passed\"\n";
+
+/// The same in a zone of the app's own, and once the record is frozen.
+pub const ZONE_EXPECTED: &str = r##"2020-01-03 05:04:05 +0900
+2020-01-03 05:04:05 +0900
+2020-01-03 05:04:05 +0900
+2020-01-03 05:04:05 +0900
+2020-01-03 05:04:05 +0900
+2020-01-03 05:04:05 +0900
+2021-01-02 05:00:00 +0900
+2020-01-03 05:04:05 +0900
+2021-01-02 05:00:00 +0900
+2021-01-02 05:00:00 +0900
+2021-01-02 05:00:00 +0900
+2021-01-02 05:00:00 +0900
+2020-01-03 05:04:05 +0900
+["born_at"]
+true
+["born_at"]
+"##;
+
 pub fn app() -> emit_and_run::Overlay {
     emit_and_run::empty_app()
         .write(
@@ -77,6 +98,38 @@ end
 
   def label
     "#{title}!"
+  end
+end
+"##,
+        )
+        .write(
+            "app/models/zone_probe.rb",
+            r##"class ZoneProbe
+  def self.kind(value)
+    value.is_a?(String) || value.nil? ? value.inspect : value.strftime("%F %T %z")
+  end
+
+  def self.run
+    Time.use_zone("Asia/Tokyo") { zoned }
+  end
+
+  def self.zoned
+    a = Author.create!(name: "ann", born_at: Time.utc(2020, 1, 2, 20, 4, 5))
+    a = Author.find(a.id)
+    key = "born_at"
+    puts kind(a.born_at), kind(a[:born_at]), kind(a[key]), kind(a.read_attribute(:born_at)), kind(a.slice(:born_at)["born_at"]), kind(a.born_at_was)
+    a.born_at = Time.utc(2021, 1, 1, 20)
+    puts kind(a[:born_at]), kind(a.changes["born_at"][0]), kind(a.born_at_change[1])
+    a.save!
+    puts kind(a.saved_changes["born_at"][1])
+    puts Time.use_zone("UTC") { kind(a.saved_changes["born_at"][1]) }
+    puts kind(a.saved_changes["born_at"][1]), kind(a.born_at_previously_was)
+    a.freeze
+    puts a.saved_changes.keys.inspect
+    b = Author.find(a.id)
+    b.update!(born_at: Time.utc(2022, 1, 1))
+    b.freeze
+    puts b.saved_changes?, b.saved_changes.keys.inspect
   end
 end
 "##,

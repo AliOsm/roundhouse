@@ -3580,9 +3580,13 @@ module ActiveRecord
       pairs = @saved_changes
       return {} if pairs.nil?
       return @__saved_changes_cast if pairs.equal?(@__saved_changes_of) && !@__saved_changes_cast.nil?
-      # Kept: `saved_change_to_x?` asks once for each callback of the save.
-      @__saved_changes_of = pairs
-      @__saved_changes_cast = _cast_dirty_pairs(pairs)
+      cast = _cast_dirty_pairs(pairs)
+      # Kept: `saved_change_to_x?` asks once for each callback of the save. Not on a record the app froze since.
+      unless frozen?
+        @__saved_changes_of = pairs
+        @__saved_changes_cast = cast
+      end
+      cast
     end
 
     def changes
