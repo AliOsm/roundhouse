@@ -499,6 +499,10 @@ mod params_splat_lists_app;
 mod param_value_ops;
 #[path = "support/param_value_ops_app.rs"]
 mod param_value_ops_app;
+#[path = "emit_and_run/params_write_values.rs"]
+mod params_write_values;
+#[path = "support/params_write_values_app.rs"]
+mod params_write_values_app;
 #[path = "emit_and_run/association_string_options.rs"]
 mod association_string_options;
 #[path = "support/association_string_options_app.rs"]
