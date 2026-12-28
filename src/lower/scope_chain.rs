@@ -1825,6 +1825,9 @@ pub struct AssocRegistry {
     /// keeps a runtime `singleton_methods(false).include?(:<assoc>)` check
     /// so per-instance overrides still intercept the association read.
     singleton_overridden_assocs: HashSet<Symbol>,
+    /// CRuby `(Model, class_method)` pairs stubbed or singleton-overridden in
+    /// the app or tests (e.g. `Model.stub(:pluck, ...)`).
+    stubbed_class_methods: HashSet<(ClassId, Symbol)>,
 }
 
 /// One association declaration, as the parent-ivar rewrite reads it
@@ -2416,6 +2419,7 @@ impl AssocRegistry {
             model_parents: _,
             has_many_poly,
             singleton_overridden_assocs: _,
+            stubbed_class_methods: _,
         } = self;
         let key = (model.clone(), name.clone());
         has_many_reader_counts.remove(&key);
@@ -2701,6 +2705,7 @@ pub fn belongs_to_inverse(models: &[Model], owner: &Model, assoc: &Association) 
 pub(crate) fn build_assoc_registry_for_app(app: &crate::App) -> AssocRegistry {
     let resolver = app.const_resolver.for_sources(&app.sources);
     let mut reg = build_assoc_registry(&app.models).with_finder_classes(&crate::analyze::source_finder_classes(app, &resolver));
+    reg.stubbed_class_methods = super::arel::collect_stubbed_model_class_methods_for_app(app);
     for model in &app.models {
         for (name, scale) in app.schema.tables.get(&model.table.0).into_iter().flat_map(crate::lower::sum_symbol::decimal_columns) {
             reg.decimal_columns.insert((model.name.clone(), name), scale);
@@ -7740,16 +7745,49 @@ fn rewrite_send_to_one(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Optio
                     || method.as_str() == "all"
                     || CLASS_ROOT_TERMINALS.contains(&method.as_str())
                 {
+                    let is_stubbed_class_method = ctx.owner_objects
+                        && ctx.assocs.stubbed_class_methods.contains(&(m.clone(), method.clone()));
+                    let stub_call = is_stubbed_class_method.then(|| {
+                        put(span, Some(r.clone()), method.clone(), args.clone(), block.clone(), parenthesized)
+                    });
                     // An STI subclass's scope (`lower::sti_scope`) is the
                     // base's relation holding the subclass, so a row
                     // without `type` is built as the subclass, as Rails does.
                     let queried = super::sti_scope::sti_queried_class(method.as_str(), &args);
                     let seed = relation_new(span, queried.as_ref().unwrap_or(&m));
-                    if method.as_str() == "all" {
-                        *expr = seed;
+                    let normal_call = if method.as_str() == "all" {
+                        seed
                     } else {
                         let _ = lower_relation_args(&m, &method, &mut args, ctx);
-                        *expr = put(span, Some(seed), method, args, block, parenthesized);
+                        put(span, Some(seed), method.clone(), args, block, parenthesized)
+                    };
+                    if let Some(stub_call) = stub_call {
+                        let singleton_methods = put(
+                            span,
+                            Some(r),
+                            Symbol::from("singleton_methods"),
+                            vec![syn(span, ExprNode::Lit { value: Literal::Bool { value: false } })],
+                            None,
+                            true,
+                        );
+                        let has_stub = put(
+                            span,
+                            Some(singleton_methods),
+                            Symbol::from("include?"),
+                            vec![syn(span, ExprNode::Lit { value: Literal::Sym { value: method } })],
+                            None,
+                            true,
+                        );
+                        *expr = syn(
+                            span,
+                            ExprNode::If {
+                                cond: has_stub,
+                                then_branch: stub_call,
+                                else_branch: normal_call,
+                            },
+                        );
+                    } else {
+                        *expr = normal_call;
                     }
                     return Some(m);
                 }
