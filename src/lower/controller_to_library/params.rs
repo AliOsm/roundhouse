@@ -685,7 +685,8 @@ fn multiparameter_stmts(spec: &ParamsSpec, recv: impl Fn() -> Expr, sub: impl Fn
         let elements: Vec<Expr> = spec
             .fields
             .iter()
-            .filter(|f| !spec.file_fields.contains(f))
+            // Nor a key only the app's code writes: the request's parts of it are dropped by `permit`.
+            .filter(|f| !spec.file_fields.contains(f) && merged_only_ty(spec, f).is_none())
             .map(|f| {
                 with_ty(
                     Expr::new(span, ExprNode::Lit { value: Literal::Str { value: f.as_str().to_string() } }),
@@ -4798,7 +4799,7 @@ fn synth_value_projections(spec: &ParamsSpec) -> Vec<MethodDef> {
         reads.push((slot_name(field), value, field_ty(spec, field)));
     }
     let names = with_ty(Expr::new(spec.span, ExprNode::Array {
-        elements: spec.scalar_fields().iter().map(|field| with_ty(
+        elements: spec.scalar_fields().iter().filter(|f| merged_only_ty(spec, f).is_none()).map(|field| with_ty(
             Expr::new(spec.span, ExprNode::Lit { value: Literal::Str { value: field.as_str().to_string() } }),
             Ty::Str,
         )).collect(),
@@ -4838,14 +4839,22 @@ fn synth_value_projections(spec: &ParamsSpec) -> Vec<MethodDef> {
 
 /// `post = params.require(:post).permit(:title); post[:title]`: the local holds the typed params object, which answers
 /// `[]` itself, and `Params.indifferent_read` takes a Hash, which Spinel holds a caller to.
-pub(super) fn read_permitted_locals(mut expr: Expr) -> Expr {
+pub(super) fn read_permitted_locals(mut expr: Expr, helpers: &[crate::dialect::Action], specs: &ParamsSpecs) -> Expr {
     use crate::det::HashMap;
-    fn is_factory(e: &Expr) -> bool {
-        matches!(&*e.node, ExprNode::Send { recv: Some(recv), method, block: None, .. }
-            if method.as_str() == "from_raw" && matches!(&*recv.node, ExprNode::Const { .. }))
+    type Helpers<'a> = BTreeMap<Symbol, &'a ParamsSpec>;
+    fn is_factory(e: &Expr, helpers: &Helpers<'_>, held: &HashMap<Symbol, bool>) -> bool {
+        match &*e.node {
+            ExprNode::Var { name, .. } => held.get(name) == Some(&true),
+            ExprNode::Send { recv, method, args, block: None, .. } => match recv.as_ref().map(|recv| (recv, &*recv.node)) {
+                None | Some((_, ExprNode::SelfRef)) => args.is_empty() && helpers.contains_key(method),
+                Some((_, ExprNode::Const { .. })) => method.as_str() == "from_raw",
+                Some((recv, _)) => method.as_str() == "except" && is_factory(recv, helpers, held),
+            },
+            _ => false,
+        }
     }
     // Whether each local holds nothing but a params object.
-    fn held(e: &Expr, out: &mut HashMap<Symbol, bool>) {
+    fn held(e: &Expr, helpers: &Helpers<'_>, out: &mut HashMap<Symbol, bool>) {
         let mut other = |target: &LValue| {
             if let LValue::Var { name, .. } = target {
                 out.insert(name.clone(), false);
@@ -4853,7 +4862,7 @@ pub(super) fn read_permitted_locals(mut expr: Expr) -> Expr {
         };
         match &*e.node {
             ExprNode::Assign { target: LValue::Var { name, .. }, value } => {
-                let only = is_factory(value);
+                let only = is_factory(value, helpers, out);
                 out.entry(name.clone()).and_modify(|held| *held &= only).or_insert(only);
             }
             ExprNode::OpAssign { target, .. } => other(target),
@@ -4865,22 +4874,26 @@ pub(super) fn read_permitted_locals(mut expr: Expr) -> Expr {
             }
             _ => {}
         }
-        e.node.for_each_child(&mut |c| held(c, out));
+        e.node.for_each_child(&mut |c| held(c, helpers, out));
     }
     fn walk(e: &mut Expr, locals: &HashMap<Symbol, bool>) {
         e.node.for_each_child_mut(&mut |c| walk(c, locals));
         let ExprNode::Send { recv: Some(recv), method, args, .. } = &mut *e.node else { return };
-        if method.as_str() == "indifferent_read"
-            && matches!(&*recv.node, ExprNode::Const { path } if path.len() == 1 && path[0].as_str() == "Params")
+        let own = match method.as_str() {
+            "indifferent_read" => "[]",
+            "indifferent_key?" => "key?",
+            _ => return,
+        };
+        if matches!(&*recv.node, ExprNode::Const { path } if path.len() == 1 && path[0].as_str() == "Params")
             && args.len() == 2
             && matches!(&*args[0].node, ExprNode::Var { name, .. } if locals.get(name) == Some(&true))
         {
             *recv = args.remove(0);
-            *method = Symbol::from("[]");
+            *method = Symbol::from(own);
         }
     }
     let mut locals = HashMap::default();
-    held(&expr, &mut locals);
+    held(&expr, &helper_spec_map(helpers, specs), &mut locals);
     if locals.values().any(|held| *held) {
         walk(&mut expr, &locals);
     }

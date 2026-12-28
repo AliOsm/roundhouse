@@ -71,7 +71,7 @@ end
 pub const SCRIPT: &str = r##"
 def probe(action, extra = {})
   c = LoansController.new
-  c.params = { "loan" => { "title" => " a ", "copies" => "3", "slug" => "forged" } }.merge(extra)
+  c.params = { "loan" => { "title" => " a ", "copies" => "3", "slug" => "forged", "slug(1i)" => "2020" } }.merge(extra)
   c.process_action(action)
   c.response_body
 end

@@ -3905,6 +3905,8 @@ pub(super) fn rewrite_update_to_typed_variant(
     // `<Class>.from_raw(@params)`), and a controller that writes it that
     // way defines no `<x>_params` helper at all.
     let helper_specs = super::params::helper_spec_map(privs, params_specs);
+    let classes = helper_specs.iter().map(|(name, spec)| (name.clone(), spec.class_id.clone())).collect();
+    let sources = super::params_sources::ParamsSources::new(expr, classes, params_specs);
     map_expr(expr, &|e| {
         let ExprNode::Send { recv: Some(recv), method, args, block: None, parenthesized } =
             &*e.node
@@ -3919,7 +3921,8 @@ pub(super) fn rewrite_update_to_typed_variant(
         if args.len() != 1 {
             return None;
         }
-        let spec = match_params_helper(&args[0], &helper_specs, params_specs)?;
+        let spec = match_params_helper(&args[0], &helper_specs, params_specs)
+            .or_else(|| params_specs.by_class(&sources.class(&args[0], params_specs)?))?;
         // The variant exists only on the model the resource is named
         // after. With none (a record wrapped under another key), the
         // call stays Rails' `update` / `update!`; once the body is typed,
