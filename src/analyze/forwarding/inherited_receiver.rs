@@ -70,7 +70,7 @@ fn core_answers(app: &App, index: &SourceContractIndex<'_>, context: &Constructo
     let core = |name: &str| CLASS_ANCESTORS.contains(&name.trim_start_matches("::"));
     let mut touched = app.module_mixins.iter().any(|mixin| core(mixin.target.as_str()))
         || super::classes(app).any(|class| {
-            core(class.name.0.as_str()) && (!class.methods.is_empty() || !class.includes.is_empty() || class.has_calls() || !class.conditional_definitions.is_empty())
+            core(class.name.0.as_str()) && (!class.methods.is_empty() || !class.includes().is_empty() || class.has_calls() || !class.conditional_definitions.is_empty())
         });
     crate::lower::for_each_owned_hook_body_ref(app, &mut |_, body| touched = touched || acts_on_core(body));
     !touched
