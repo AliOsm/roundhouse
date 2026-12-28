@@ -43,45 +43,13 @@ use crate::dialect::{MethodReceiver, ModelBodyItem};
 use crate::expr::{Expr, ExprNode};
 use crate::ident::{ClassId, Symbol};
 
-/// For each index in `lc.includes`, the earliest index sharing its statement ID
-/// (using `lc.include_statements` when aligned, falling back to `of_spans` when
-/// spans are aligned, or the index itself otherwise). Separate statements with
-/// equal spans (e.g. a `class_eval` loop) get distinct first-indices so they
-/// sort forward while multi-argument `include A, B` shares one first-index and
-/// reverses its arguments.
-pub(super) fn include_stmt_first_indices(lc: &crate::dialect::LibraryClass) -> Vec<usize> {
-    let n = lc.include_count();
-    let owned_ids;
-    let ids: &[u32] = {
-        owned_ids = lc.include_statement_ids().filter(|ids| !ids.is_empty()).unwrap_or_else(|| {
-            crate::dialect::include_statements::of_spans(&lc.include_spans().copied().collect::<Vec<_>>())
-        });
-        &owned_ids
-    };
-    let mut first_for_id: HashMap<u32, usize> = HashMap::default();
-    let mut out = Vec::with_capacity(n);
-    for (idx, &stmt_id) in ids.iter().enumerate() {
-        let first = *first_for_id.entry(stmt_id).or_insert(idx);
-        out.push(first);
-    }
-    out
-}
-
-/// Indices into `lc.includes` in Ruby's hook execution order: separate
-/// statements forward (by span, then statement order for equal-span loops),
-/// and arguments within one statement in reverse (`include A, B` runs B then A).
+/// Indices into `lc.includes` in Ruby's hook execution order: by span, those
+/// of one span (a `class_eval` loop's) as they stand, and what no source wrote
+/// last.
 pub(super) fn include_exec_order(lc: &crate::dialect::LibraryClass) -> Vec<usize> {
-    let mut ordered_indices: Vec<usize> = (0..lc.include_count()).collect();
-    let stmt_first = include_stmt_first_indices(lc);
-    ordered_indices.sort_by_key(|&idx| {
-        let s = lc.include_span_at(idx);
-        if s.is_synthetic() {
-            (1u8, u32::MAX, idx, std::cmp::Reverse(0usize))
-        } else {
-            (0u8, s.start, stmt_first[idx], std::cmp::Reverse(idx))
-        }
-    });
-    ordered_indices
+    let mut ordered: Vec<(usize, Option<crate::span::Span>)> = lc.include_entries().map(|include| include.source()).enumerate().collect();
+    ordered.sort_by_key(|(_, span)| (span.is_none(), span.map(|span| span.start)));
+    ordered.into_iter().map(|(index, _)| index).collect()
 }
 
 /// Returns `(lib_origins, hops)` where `lib_origins` maps synthetic includes
