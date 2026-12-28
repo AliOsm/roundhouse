@@ -2403,7 +2403,7 @@ pub(super) fn shared_mutation<'r>(bodies: &[&Node<'_>], row: &'r [LoopParam<'_>]
             self.1 |= super::expr::is_string_mutator(constant_id_str(&node.name()))
                 && node
                     .receiver()
-                    .and_then(|r| r.as_local_variable_read_node())
+                    .and_then(|r| super::expr::without_grouping(r).as_local_variable_read_node())
                     .is_some_and(|r| constant_id_str(&r.name()) == self.0);
             ruby_prism::visit_call_node(self, node);
         }

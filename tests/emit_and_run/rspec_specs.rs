@@ -741,3 +741,26 @@ fn a_wrong_element_fails_its_own_example() {
         );
     }
 }
+
+// A lambda owns its `return` however it is written: the example goes on
+// after it, to a last expectation that fails when it is false.
+#[test]
+fn a_return_a_lambda_owns_does_not_end_the_example() {
+    let spec = r#"require "rails_helper"
+
+RSpec.describe Article, type: :model do
+  it "goes on" do
+    seen = []
+    [1, 2].each(&->(n) { seen << n; return 5 })
+    [3].each(&lambda { |n| seen << n; return 5 })
+    seen << Kernel.lambda { return 5 }.call
+    expect(seen).to eq([1, 2, 3, 5])
+  end
+end
+"#;
+    let run = |spec: &str| app(SPEC).write("spec/models/article_lambda_spec.rb", spec).run_test("test/models/models_article_lambda_spec_test.rb");
+    run(spec).assert_passes();
+    let wrong = run(&spec.replace("[1, 2, 3, 5]", "[1, 2, 3, 6]"));
+    assert!(wrong.errors.is_empty(), "{:?}", wrong.errors);
+    assert!(!wrong.program_succeeded(), "the expectation did not run:\n{}\n{}", wrong.stdout, wrong.stderr);
+}

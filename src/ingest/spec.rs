@@ -57,7 +57,7 @@ use crate::ingest::prism_api::PrismLocation;
 
 use crate::dialect::{AccessorKind, LibraryClass, MethodDef, MethodReceiver, MethodVisibility, Test, TestModule};
 use crate::effect::EffectSet;
-use crate::expr::{Expr, ExprNode, LValue, Literal};
+use crate::expr::{Expr, ExprNode, IrHint, LValue, Literal};
 use crate::lower::test_module_to_library::sanitize_test_name;
 use crate::span::Span;
 use crate::{ClassId, Symbol};
@@ -2180,18 +2180,20 @@ fn jumps(expr: &Expr) -> bool {
 
 /// `nested`: inside a block given to a call in the body. That block owns
 /// its `next` and `break`, but a `return` in it still leaves the example,
-/// which RSpec reports as a LocalJumpError. A lambda (`-> { }` or
-/// `lambda { }`) owns its `return` as well.
+/// which RSpec reports as a LocalJumpError. A lambda (`-> { }`,
+/// `lambda { }`, or either given as `&->`) owns its `return` as well.
 fn jumps_in(expr: &Expr, nested: bool) -> bool {
     match &*expr.node {
         ExprNode::Return { .. } => return true,
         ExprNode::Next { .. } | ExprNode::Break { .. } | ExprNode::Redo | ExprNode::Retry if !nested => return true,
         ExprNode::Lambda { .. } => return false,
-        ExprNode::Send { recv: None, method, block: Some(_), .. } if method.as_str() == "lambda" => return false,
         // A loop owns its `next` and `break`; a `return` in it still leaves the example.
         ExprNode::While { cond, body, .. } => return jumps_in(cond, nested) || jumps_in(body, true),
         _ => {}
     }
+    // `lambda { }` or `Kernel.lambda { }`: only its block is the lambda's, not its arguments.
+    let builds_lambda = matches!(&*expr.node, ExprNode::Send { recv, method, .. } if method.as_str() == "lambda"
+        && recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::Const { path } if path.iter().all(|c| matches!(c.as_str(), "" | "Kernel")))));
     let mut found = false;
     let mut probe = expr.clone();
     let block: Option<*const Expr> = match &*probe.node {
@@ -2201,6 +2203,7 @@ fn jumps_in(expr: &Expr, nested: bool) -> bool {
     probe.node.for_each_child_mut(&mut |child| {
         found |= if block == Some(child as *const Expr) {
             match &*child.node {
+                ExprNode::Lambda { .. } if builds_lambda || matches!(child.hint(), Some(IrHint::StrictLambdaBlock)) => false,
                 ExprNode::Lambda { body, .. } => jumps_in(body, true),
                 _ => jumps_in(child, true),
             }
@@ -2681,12 +2684,37 @@ end
     // not; a lambda owns its own.
     #[test]
     fn a_return_that_leaves_the_example_is_refused() {
-        for body in ["return", "return if ready?", "[1].each { return }", "proc { return }.call"] {
+        for body in ["return", "return if ready?", "[1].each { return }", "proc { return }.call", "[1].each(&proc { return })", "lambda([1].each { return }) { }"] {
             assert!(refused(body).contains("`return` in an example"), "{body}");
         }
         for body in ["-> { return 5 }.call", "f = lambda { return 5 }\n    f.call", "next"] {
             ingest(&example(body));
         }
+    }
+
+    // A lambda given as a block, or built by `Kernel.lambda`, too.
+    #[test]
+    fn a_return_a_lambda_owns_is_read_however_it_is_written() {
+        let refusals: Vec<&str> = ["[1].each(&->(n) { return 5 })", "[1].each(&lambda { |n| return 5 })", "Kernel.lambda { return 5 }.call", "::Kernel.lambda { return 5 }.call"]
+            .into_iter()
+            .filter(|body| ingest_spec_files(example(body).as_bytes(), "/app/spec/models/article_spec.rb").is_err())
+            .collect();
+        assert!(refusals.is_empty(), "{refusals:?}");
+    }
+
+    // The argument of `lambda` runs in the hook, not in the lambda.
+    #[test]
+    fn a_return_in_a_lambda_calls_argument_leaves_the_hook() {
+        let src = "describe Article do\n  before { lambda([1].each { return }) { } }\n  it(\"x\") { }\nend\n";
+        let err = ingest_spec_files(src.as_bytes(), "/app/spec/models/article_spec.rb").unwrap_err().to_string();
+        assert!(err.contains("`return` in a `before` hook"), "{err}");
+    }
+
+    #[test]
+    fn a_grouped_receiver_is_a_shared_strings_change_too() {
+        let shape = "%w[a].each { |s| it(\"x\") { (s) << \"b\" }\n it(\"y\") { expect(s).to eq(\"a\") } }";
+        let err = loop_example_names(shape).unwrap_err().to_string();
+        assert!(err.contains("String `s` that one example changes"), "{err}");
     }
 
     // Names the emit would give one method (`test_adds`) are numbered
