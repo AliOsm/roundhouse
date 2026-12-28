@@ -6417,6 +6417,13 @@ fn lower_relation_args(
                 // (value, type column) of each polymorphic condition whose
                 // value may be nil at run time; see the guard after the loop.
                 let mut nil_guards: Vec<(Expr, Symbol)> = Vec::new();
+                let written: Vec<Symbol> = entries
+                    .iter()
+                    .filter_map(|(k, _)| match &*k.node {
+                        ExprNode::Lit { value: Literal::Sym { value } } => Some(value.clone()),
+                        _ => None,
+                    })
+                    .collect();
                 for (k, v) in entries.iter_mut() {
                     let ExprNode::Lit { value: Literal::Sym { value: key } } = &*k.node else {
                         continue;
@@ -6454,7 +6461,10 @@ fn lower_relation_args(
                             // Not the key alone: a list's or a called value's rows of the other types would match too. Not the
                             // switch either for a value that may be a list. A build from the conditions reads the record itself.
                             let one_record = matches!(v.ty.as_ref().map(|t| t.clone().strip_nil()), Some(crate::ty::Ty::Class { .. }));
-                            if !(simple && one_record && !targets.is_empty())
+                            // Nor a call, which the switch would make once for each place it reads the value; nor beside a type
+                            // of the app's own, whose key the switch would take: Rails asks for both.
+                            let read_once = matches!(&*v.node, ExprNode::Send { .. });
+                            if !(simple && one_record && !read_once && !targets.is_empty() && !written.contains(type_col))
                                 && matches!(canonical, "where" | "not" | "find_by" | "find_by!" | "exists?" | "rewhere")
                             {
                                 let value = std::mem::replace(v, syn(span, ExprNode::Lit { value: Literal::Nil }));

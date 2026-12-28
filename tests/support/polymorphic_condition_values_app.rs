@@ -29,6 +29,35 @@ built Vehicle true
 destroyed d2,n,t,v
 "##;
 
+pub const KEYS_SCRIPT: &str = "KeyProbe.run\nputs \"probe passed\"\n";
+
+/// A bare key, which names no type and matches any; what a record built from the condition takes; a type of the app's own
+/// beside the association; and how often a called value is asked.
+pub const KEYS_EXPECTED: &str = r##"int d,t
+text d,t
+local d,t
+ints d,t
+two d,d2,t
+not_ints d2
+not_int d2
+mixed d,d2
+nils n
+not_nils d,d2,t
+nil_build nil nil
+one_build true "Depot"
+many_build nil "Depot"
+called_build true "Depot"
+empty_or_plain d
+empty_count 0
+asked d 1
+typed_find nil
+typed_find_same d
+typed_where 
+typed_list t
+typed_first 
+bool 
+"##;
+
 pub fn app() -> emit_and_run::Overlay {
     emit_and_run::empty_app()
         .write(
@@ -78,6 +107,74 @@ end
             r##"class Yard < ApplicationRecord
   has_many :inspections
   has_many :depots
+end
+"##,
+        )
+        .write(
+            "app/models/key_probe.rb",
+            r##"class Counted
+  def initialize(thing)
+    @thing = thing
+    @asked = 0
+  end
+
+  attr_reader :asked
+
+  def thing
+    @asked += 1
+    @thing
+  end
+
+  def find
+    Inspection.find_by(subject: thing)&.result
+  end
+end
+
+class KeyProbe
+  def self.names(rel)
+    rel.order(:result).pluck(:result).join(",")
+  end
+
+  def self.show(label)
+    puts "#{label} #{yield}"
+  rescue StandardError => e
+    puts "#{label} raised #{e.class}"
+  end
+
+  def self.run
+    t = Truck.create!(plate: "T1")
+    d = Depot.create!(name: "D1")
+    d2 = Depot.create!(name: "D2")
+    Inspection.create!(result: "t", subject: t)
+    Inspection.create!(result: "d", subject: d)
+    Inspection.create!(result: "d2", subject: d2)
+    Inspection.create!(result: "n")
+    show("int") { names(Inspection.where(subject: 1)) }
+    show("text") { names(Inspection.where(subject: "1")) }
+    id = d.id
+    show("local") { names(Inspection.where(subject: id)) }
+    show("ints") { names(Inspection.where(subject: [1])) }
+    show("two") { names(Inspection.where(subject: [1, 2])) }
+    show("not_ints") { names(Inspection.where.not(subject: [1])) }
+    show("not_int") { names(Inspection.where.not(subject: 1)) }
+    show("mixed") { names(Inspection.where(subject: [d, 2])) }
+    show("nils") { names(Inspection.where(subject: [nil])) }
+    show("not_nils") { names(Inspection.where.not(subject: [nil])) }
+    show("nil_build") { b = Inspection.where(subject_id: 1).where(subject: Counted.new(nil).thing).build({}); "#{b.subject_id.inspect} #{b.subject_type.inspect}" }
+    show("one_build") { b = Inspection.where(subject: [d]).build({}); "#{b.subject_id == d.id} #{b.subject_type.inspect}" }
+    show("many_build") { b = Inspection.where(subject: [d, d2]).build({}); "#{b.subject_id.inspect} #{b.subject_type.inspect}" }
+    show("called_build") { b = Inspection.where(subject: Counted.new(d).thing).build({}); "#{b.subject_id == d.id} #{b.subject_type.inspect}" }
+    show("empty_or_plain") { names(Inspection.where(subject: []).or(Inspection.where(result: "d"))) }
+    show("empty_count") { Inspection.where(subject: []).count }
+    h = Counted.new(d)
+    show("asked") { "#{h.find} #{h.asked}" }
+    show("typed_find") { Inspection.find_by(subject: d, subject_type: "Vehicle").inspect }
+    show("typed_find_same") { Inspection.find_by(subject: d, subject_type: "Depot")&.result }
+    show("typed_where") { names(Inspection.where(subject: d, subject_type: "Vehicle")) }
+    show("typed_list") { names(Inspection.where(subject: [d, t], subject_type: "Vehicle")) }
+    show("typed_first") { names(Inspection.where(subject_type: "Vehicle", subject: d)) }
+    show("bool") { names(Inspection.where(subject: false)) }
+  end
 end
 "##,
         )

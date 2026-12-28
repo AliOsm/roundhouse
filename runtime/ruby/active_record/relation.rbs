@@ -34,6 +34,7 @@ module ActiveRecord
     def initialize: (String type_column, untyped value) -> void
     def type_column: () -> String
     def value: () -> untyped
+    def records: () -> Array[untyped]
   end
 
   class Relation

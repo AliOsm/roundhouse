@@ -8,3 +8,10 @@ fn a_list_a_relation_and_a_called_value_keep_their_types() {
     run.assert_passes();
     assert!(run.stdout.contains(polymorphic_condition_values_app::EXPECTED), "{}", run.stdout);
 }
+
+#[test]
+fn a_bare_key_and_a_type_of_its_own_are_compared_as_rails_does() {
+    let run = polymorphic_condition_values_app::app().run_ruby(polymorphic_condition_values_app::KEYS_SCRIPT);
+    run.assert_passes();
+    assert!(run.stdout.contains(polymorphic_condition_values_app::KEYS_EXPECTED), "{}", run.stdout);
+}
