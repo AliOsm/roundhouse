@@ -40,7 +40,7 @@ const FORMS: &[(&str, &str)] = &[
     ("skipped", r##"<% [1].each do |n| %><% next if b.object.title == "b" %>x<% if b.object.title == "a" %><%= b.hidden_field :id %><% end %><% end %>"##),
     ("inline_last", r##"<%= b.hidden_field :id if b.object.title == "a" %>"##),
     ("inline", r##"<%= b.hidden_field :id if b.object.title == "a" %><% n = 1 %>"##),
-    ("rescued", r##"<% begin %>z<% if b.object.title == "a" %><%= b.hidden_field :id %><% end %><% rescue ArgumentError %>r<% end %><% n = 1 %>"##),
+    ("shadowed", r##"<% if b.object.title == "a" %><%= b.hidden_field :id %><% end %><% [1].each do |b| %>x<% end %>"##),
     ("captured", r##"<% content_for :kept do %>x<% end %><% if b.object.title == "a" %><%= b.hidden_field :id %><% end %>"##),
 ];
 
@@ -63,9 +63,9 @@ got << ids("blank_inside") { |io| Views::Shelves.blank_inside_into(io, shelf, ni
 got << ids("skipped") { |io| Views::Shelves.skipped_into(io, shelf, nil, nil) }
 got << ids("inline_last") { |io| Views::Shelves.inline_last_into(io, shelf, nil, nil) }
 got << ids("inline") { |io| Views::Shelves.inline_into(io, shelf, nil, nil) }
-got << ids("rescued") { |io| Views::Shelves.rescued_into(io, shelf, nil, nil) }
+got << ids("shadowed") { |io| Views::Shelves.shadowed_into(io, shelf, nil, nil) }
 got << ids("captured") { |io| Views::Shelves.captured_into(io, shelf, nil, nil) }
-want = ["alone=1", "beside=1,2,3", "before_end=1,2,3", "either=1,2,3", "nested=1,2", "looped=1,2,3", "blank_last=1,2,3", "blank_inside=1", "skipped=1,3", "inline_last=1", "inline=1", "rescued=1,2,3", "captured=1"]
+want = ["alone=1", "beside=1,2,3", "before_end=1,2,3", "either=1,2,3", "nested=1,2", "looped=1,2,3", "blank_last=1,2,3", "blank_inside=1", "skipped=1,3", "inline_last=1", "inline=1", "shadowed=1,2,3", "captured=1"]
 raise got.inspect unless got == want
 puts "hidden id passed"
 "##;

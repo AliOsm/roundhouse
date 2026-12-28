@@ -35,7 +35,7 @@ pub(crate) fn conditional(body: &Expr, param: &Symbol) -> bool {
 pub(crate) fn mark(body: &Expr, param: &Symbol) -> Option<Marked> {
     // The body's place in the name: a builder inside this one may have the same name.
     let (name, at) = (param.as_str(), body.span.start);
-    let (wrote, shown) = (Symbol::from(format!("rh_{name}{at}_wrote_id")), Symbol::from(format!("rh_{name}{at}_shown")));
+    let (wrote, shown) = (Symbol::from(format!("rh_{name}_{at}_wrote_id")), Symbol::from(format!("rh_{name}_{at}_shown")));
     let top = statements(body);
     // The last text is what the block answers, blank or not.
     let always = top.iter().any(|s| shows(s) && as_statement(s, param).is_none()) || top.iter().rev().find(|s| !reads_buffer(s)).is_some_and(|s| appended(s).is_some() && as_statement(s, param).is_none());
@@ -169,18 +169,27 @@ fn place(e: &Expr, param: &Symbol, wrote: &Symbol, shown: Option<&Symbol>, top: 
 
 /// `stmt` with the marks placed in its branches and blocks.
 fn inside(stmt: &Expr, param: &Symbol, wrote: &Symbol, shown: Option<&Symbol>, ends: bool) -> Option<Expr> {
-    fn walk(e: &mut Expr, go: &dyn Fn(&Expr, bool) -> Option<Expr>, param: &Symbol, ends: bool, ok: &mut bool) {
-        // Another builder of the name: its body is marked when that `fields_for` is lowered.
-        if binds(e, param) {
+    fn walk(e: &mut Expr, go: &dyn Fn(&Expr, Option<bool>) -> Option<Expr>, param: &Symbol, ends: bool, ok: &mut bool) {
+        // Another value of the name: what is called on it is not this builder's, though what the block shows is shown here.
+        if let ExprNode::Lambda { params, body, .. } = &mut *e.node
+            && params.contains(param)
+        {
+            match go(body, None) {
+                Some(placed) => *body = placed,
+                None => *ok = false,
+            }
             return;
         }
         // No mark can stand before a call in what decides the branch.
         *ok &= !match &*e.node {
             ExprNode::If { cond, .. } | ExprNode::While { cond, .. } => contains(cond, param),
-            ExprNode::Case { scrutinee, arms } => contains(scrutinee, param) || arms.iter().filter_map(|arm| arm.guard.as_ref()).any(|g| contains(g, param)),
+            ExprNode::Case { scrutinee, arms } => {
+                let named = |arm: &crate::expr::Arm| matches!(&arm.pattern, crate::expr::Pattern::Expr { expr } if contains(expr, param));
+                contains(scrutinee, param) || arms.iter().any(|arm| named(arm) || arm.guard.as_ref().is_some_and(|g| contains(g, param)))
+            },
             _ => false,
         };
-        let mut body = |b: &mut Expr, ends: bool| match go(b, ends) {
+        let mut body = |b: &mut Expr, ends: bool| match go(b, Some(ends)) {
             Some(placed) => *b = placed,
             None => *ok = false,
         };
@@ -193,11 +202,8 @@ fn inside(stmt: &Expr, param: &Symbol, wrote: &Symbol, shown: Option<&Symbol>, e
             }
             ExprNode::Case { arms, .. } => arms.iter_mut().for_each(|arm| body(&mut arm.body, ends)),
             ExprNode::While { body: b, .. } | ExprNode::Lambda { body: b, .. } => body(b, false),
-            ExprNode::BeginRescue { body: b, rescues, else_branch, ensure, .. } => {
-                body(b, false);
-                rescues.iter_mut().for_each(|r| body(&mut r.body, false));
-                else_branch.iter_mut().chain(ensure).for_each(|b| body(b, false));
-            }
+            // What it raises may leave a mark for a statement that never finished.
+            ExprNode::BeginRescue { .. } => *ok = false,
             // Its right side is no statement a mark can stand before.
             ExprNode::BoolOp { .. } | ExprNode::RescueModifier { .. } => *ok &= !contains(e, param),
             ExprNode::Send { recv: None, method, block: Some(block), .. } if matches!(method.as_str(), "capture" | "content_for" | "provide") => *ok &= !contains(block, param),
@@ -206,6 +212,9 @@ fn inside(stmt: &Expr, param: &Symbol, wrote: &Symbol, shown: Option<&Symbol>, e
     }
     let mut out = stmt.clone();
     let mut ok = true;
-    walk(&mut out, &|b, ends| place(b, param, wrote, shown, false, ends), param, ends, &mut ok);
+    // No builder is called this, so nothing in such a block is taken for a call on it.
+    let none = Symbol::from("");
+    let go = |b: &Expr, ends: Option<bool>| place(b, if ends.is_some() { param } else { &none }, wrote, shown, false, ends.unwrap_or(false));
+    walk(&mut out, &go, param, ends, &mut ok);
     ok.then_some(out)
 }
