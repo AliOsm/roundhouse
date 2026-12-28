@@ -861,7 +861,12 @@ pub(super) fn skips(known: &HashSet<String>, caller: Option<(&str, &str)>, state
 }
 
 /// A top-level statement that only registers its block for later, so replaying the files runs none of it.
-pub(super) fn registers_for_later(statement: &Expr) -> bool {
+/// `has_program_mixin_override(recv, op)` reports whether an explicit constant receiver overrides a mixin
+/// method (e.g. `Settings::Base.include`) in the program, in which case write analysis must inspect it.
+pub(super) fn registers_for_later_with(
+    statement: &Expr,
+    has_program_mixin_override: &dyn Fn(&str, &str) -> bool,
+) -> bool {
     // Warden's `Manager.after_set_user { … }` and the other `Warden::Hooks`: each appends its block to a list Warden runs per request.
     let ExprNode::Send { recv: Some(recv), method, block, args, .. } = &*statement.node else { return false };
     let ExprNode::Const { path } = &*recv.node else { return false };
@@ -879,9 +884,12 @@ pub(super) fn registers_for_later(statement: &Expr) -> bool {
             && params.is_empty()
             && extra_params.is_empty()
         {
-            fn pure_mixin_stmt(e: &Expr) -> bool {
+            fn const_written(path: &[crate::ident::Symbol]) -> String {
+                path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("::")
+            }
+            fn pure_mixin_stmt(e: &Expr, has_override: &dyn Fn(&str, &str) -> bool) -> bool {
                 match &*e.node {
-                    ExprNode::Seq { exprs } => exprs.iter().all(pure_mixin_stmt),
+                    ExprNode::Seq { exprs } => exprs.iter().all(|s| pure_mixin_stmt(s, has_override)),
                     ExprNode::Send { recv: None, method, args, block: None, .. }
                         if matches!(method.as_str(), "extend" | "include" | "prepend") && !args.is_empty() =>
                     {
@@ -893,26 +901,36 @@ pub(super) fn registers_for_later(statement: &Expr) -> bool {
                         matches!(&*args[0].node, ExprNode::Lit { value: Literal::Str { .. } })
                     }
                     ExprNode::Send { recv: Some(r), method, args, block: None, .. }
-                        if matches!(&*r.node, ExprNode::Const { .. }) && matches!(method.as_str(), "send" | "__send__") =>
+                        if matches!(method.as_str(), "send" | "__send__") =>
                     {
-                        matches!(
-                            args.as_slice(),
+                        let ExprNode::Const { path } = &*r.node else { return false };
+                        let recv_name = const_written(path);
+                        match args.as_slice() {
                             [op, target]
-                                if matches!(&*op.node, ExprNode::Lit { value: Literal::Sym { value } } if matches!(value.as_str(), "extend" | "include" | "prepend"))
-                                    && matches!(&*target.node, ExprNode::Const { .. })
-                        )
+                                if matches!(&*target.node, ExprNode::Const { .. }) =>
+                            {
+                                let ExprNode::Lit { value: Literal::Sym { value: op_name } } = &*op.node else {
+                                    return false;
+                                };
+                                matches!(op_name.as_str(), "extend" | "include" | "prepend")
+                                    && !has_override(&recv_name, method.as_str())
+                                    && !has_override(&recv_name, op_name.as_str())
+                            }
+                            _ => false,
+                        }
                     }
                     ExprNode::Send { recv: Some(r), method, args, block: None, .. }
-                        if matches!(&*r.node, ExprNode::Const { .. })
-                            && matches!(method.as_str(), "extend" | "include" | "prepend")
-                            && !args.is_empty() =>
+                        if matches!(method.as_str(), "extend" | "include" | "prepend") && !args.is_empty() =>
                     {
-                        args.iter().all(|a| matches!(&*a.node, ExprNode::Const { .. }))
+                        let ExprNode::Const { path } = &*r.node else { return false };
+                        let recv_name = const_written(path);
+                        !has_override(&recv_name, method.as_str())
+                            && args.iter().all(|a| matches!(&*a.node, ExprNode::Const { .. }))
                     }
                     _ => false,
                 }
             }
-            if pure_mixin_stmt(body) {
+            if pure_mixin_stmt(body, has_program_mixin_override) {
                 return true;
             }
         }
@@ -924,6 +942,11 @@ pub(super) fn registers_for_later(statement: &Expr) -> bool {
             "after_set_user" | "after_authentication" | "after_fetch" | "after_failed_fetch" | "before_failure" | "before_logout" | "on_request"
                 | "prepend_after_set_user" | "prepend_after_authentication" | "prepend_after_fetch" | "prepend_before_failure" | "prepend_before_logout" | "prepend_on_request"
         )
+}
+
+#[cfg(test)]
+pub(super) fn registers_for_later(statement: &Expr) -> bool {
+    registers_for_later_with(statement, &|_, _| false)
 }
 
 /// What a statement passed over in a gem's method may write, when the gem's own contract bounds it tighter than its calls do.
@@ -1331,6 +1354,10 @@ mod tests {
         assert!(!registers_for_later(&parse_stmt(
             "ActiveSupport.on_load(:active_record) { extend compute_mod() }"
         )));
+        assert!(!registers_for_later_with(
+            &parse_stmt("ActiveSupport.on_load(:action_controller) { Settings::Base.include Settings::Extension }"),
+            &|recv, op| recv == "Settings::Base" && op == "include",
+        ));
     }
 }
 

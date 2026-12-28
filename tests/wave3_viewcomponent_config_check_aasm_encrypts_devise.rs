@@ -16,6 +16,8 @@
 mod emit_and_run;
 #[path = "support/pg_test_url.rs"]
 mod pg_test_url;
+#[path = "support/scratch.rs"]
+mod scratch;
 
 use roundhouse::project::BuildTarget;
 use std::process::Command;
@@ -241,6 +243,7 @@ module AASM
   module ClassMethods
     def aasm(&block)
       @aasm_defined = true
+      define_method(:draft?) { true }
     end
 
     def aasm_defined?
@@ -259,10 +262,13 @@ class StateMachineSpecTest < ActiveSupport::TestCase
     aasm do
       state :draft, initial: true
     end
+
+    HAS_DRAFT = method_defined?(:draft?)
   end
 
-  test "replays aasm block on inner class" do
+  test "replays aasm block in source order before dependent constants" do
     assert CycleBox.aasm_defined?
+    assert_equal true, CycleBox::HAS_DRAFT
   end
 end
 "#;
@@ -272,7 +278,6 @@ end
             "app/models/application_record.rb",
             "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n",
         )
-        .write("app/models/aasm.rb", aasm_stub)
         .write("config/routes.rb", "Rails.application.routes.draw do\nend\n")
         .write(
             "test/test_helper.rb",
@@ -285,9 +290,264 @@ end
     let emitted_test =
         std::fs::read_to_string(emitted.join("test/models/state_machine_spec_test.rb"))
             .expect("emitted state_machine_spec_test.rb");
+    let aasm_pos = emitted_test.find("aasm do").expect("aasm do replayed");
+    let const_pos = emitted_test.find("HAS_DRAFT =").expect("HAS_DRAFT emitted");
     assert!(
-        emitted_test.contains("aasm do"),
-        "expected `aasm do` block to be replayed in emitted inner class:\n{emitted_test}"
+        aasm_pos < const_pos,
+        "expected `aasm do` before `HAS_DRAFT =` in source order:\n{emitted_test}"
     );
+    // Simulate the `aasm` gem being loaded at boot (as Bundler loads it in Ruby).
+    std::fs::write(emitted.join("aasm_gem.rb"), aasm_stub).expect("write aasm_gem.rb");
+    let out = Command::new("ruby")
+        .args(["-I.", "-Itest", "-raasm_gem", "test/models/state_machine_spec_test.rb"])
+        .current_dir(&emitted)
+        .output()
+        .expect("run state_machine_spec_test.rb");
+    assert!(
+        out.status.success(),
+        "state_machine_spec_test.rb failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn wave3_class_side_delegate_preserves_class_call_arity_and_guards_options_subclasses() {
+    let class_side_rb = r#"
+class RegistryBox
+  class << self
+    delegate :fetch, to: :store
+
+    def store
+      { "key" => "value" }
+    end
+
+    def lookup
+      fetch("key")
+    end
+  end
+
+  def fetch
+    :instance_zero_arg
+  end
+end
+"#;
+    let guarded_options_rb = r#"
+module GuardedOpts
+  class SeededParent < ActiveSupport::OrderedOptions
+    def initialize
+      super
+      self[:seed] = true
+    end
+  end
+
+  class SeededChild < SeededParent
+  end
+
+  class RemappedOptions < ActiveSupport::OrderedOptions
+    def feature=(v)
+      self[:enabled] = v
+    end
+  end
+
+  class SeededHolder
+    class << self
+      def defaults
+        o = SeededChild.new
+        o.added = 1
+        o
+      end
+
+      delegate(*defaults.keys, to: :defaults)
+    end
+  end
+
+  class RemappedHolder
+    class << self
+      def defaults
+        o = RemappedOptions.new
+        o.feature = true
+        o
+      end
+
+      delegate(*defaults.keys, to: :defaults)
+    end
+  end
+end
+"#;
+    let test_rb = r#"
+require "test_helper"
+
+class ClassSideDelegateTest < ActiveSupport::TestCase
+  test "class-side delegate preserves class-side argument arity independently of instance methods" do
+    assert_equal "value", RegistryBox.lookup
+    assert_equal :instance_zero_arg, RegistryBox.new.fetch
+  end
+end
+"#;
+    let registry_app = || {
+        emit_and_run::empty_app()
+            .write("db/schema.rb", SCHEMA_WITH_UNVALIDATED_CHECK)
+            .write(
+                "app/models/application_record.rb",
+                "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n",
+            )
+            .write("app/models/registry_box.rb", class_side_rb)
+            .write("config/routes.rb", "Rails.application.routes.draw do\nend\n")
+            .write(
+                "test/test_helper.rb",
+                "require_relative \"../config/environment\"\nrequire \"rails/test_help\"\n",
+            )
+            .write("test/models/class_side_delegate_test.rb", test_rb)
+    };
+    let (emitted, errors) = registry_app().emit(BuildTarget::Ruby);
+    assert!(errors.is_empty(), "unexpected emit errors: {errors:#?}");
+    let registry_emitted =
+        std::fs::read_to_string(emitted.join("app/models/registry_box.rb")).expect("registry_box.rb");
+    assert!(
+        registry_emitted.contains("def self.fetch(__delegate_arg0)"),
+        "expected class-side forwarder with 1 arg:\n{registry_emitted}"
+    );
+    registry_app()
+        .run_tests(&["test/models/class_side_delegate_test.rb"])
+        .assert_passes();
+
+    let (guarded_emitted, _) = emit_and_run::empty_app()
+        .write("db/schema.rb", SCHEMA_WITH_UNVALIDATED_CHECK)
+        .write(
+            "app/models/application_record.rb",
+            "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n",
+        )
+        .write("app/models/guarded_opts.rb", guarded_options_rb)
+        .write("config/routes.rb", "Rails.application.routes.draw do\nend\n")
+        .emit(BuildTarget::Ruby);
+    let seeded_emitted =
+        std::fs::read_to_string(guarded_emitted.join("app/models/guarded_opts/seeded_holder.rb"))
+            .expect("seeded_holder.rb");
+    assert!(
+        !seeded_emitted.contains("def self.added"),
+        "inherited initialize adding :seed must prevent partial splat expansion:\n{seeded_emitted}"
+    );
+    let remapped_emitted =
+        std::fs::read_to_string(guarded_emitted.join("app/models/guarded_opts/remapped_holder.rb"))
+            .expect("remapped_holder.rb");
+    assert!(
+        !remapped_emitted.contains("def self.feature"),
+        "overridden setter feature= must prevent wrong-key splat expansion:\n{remapped_emitted}"
+    );
+}
+
+#[test]
+fn wave3_validate_check_constraint_migration_marks_constraint_validated() {
+    let pg_database_yml = "default: &default\n  adapter: postgresql\n  encoding: unicode\ntest:\n  <<: *default\n  database: wave3_pg_validate_test\n";
+    let mig1 = r#"
+class CreateItems < ActiveRecord::Migration[8.1]
+  def change
+    create_table :items do |t|
+      t.integer :amount, null: false
+    end
+    add_check_constraint :items, "amount > 0", name: "items_amount_positive", validate: false
+  end
+end
+"#;
+    let mig2 = r#"
+class ValidateItemsAmount < ActiveRecord::Migration[8.1]
+  def change
+    validate_check_constraint :items, name: "items_amount_positive"
+  end
+end
+"#;
+    let (emitted, errors) = emit_and_run::empty_app()
+        .write("config/database.yml", pg_database_yml)
+        .write("db/migrate/20260101000001_create_items.rb", mig1)
+        .write("db/migrate/20260101000002_validate_items_amount.rb", mig2)
+        .write(
+            "app/models/application_record.rb",
+            "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n",
+        )
+        .write("app/models/item.rb", "class Item < ApplicationRecord\nend\n")
+        .write("config/routes.rb", "Rails.application.routes.draw do\nend\n")
+        .emit(BuildTarget::Ruby);
+
+    assert!(errors.is_empty(), "unexpected emit errors: {errors:#?}");
+    let schema = std::fs::read_to_string(emitted.join("config/schema.rb")).expect("config/schema.rb");
+    assert!(
+        schema.contains("items_amount_positive"),
+        "expected check constraint in PG DDL:\n{schema}"
+    );
+    assert!(
+        !schema.contains("NOT VALID"),
+        "expected validate_check_constraint to clear NOT VALID:\n{schema}"
+    );
+
+    // Unknown constraint target must be rejected rather than silently ignored.
+    let mut folded = roundhouse::schema::Schema::default();
+    roundhouse::ingest::ingest_migration(mig1.as_bytes(), "db/migrate/20260101000001_create_items.rb", &mut folded)
+        .expect("fold create_items");
+    let bad_validate = "class BadValidate < ActiveRecord::Migration[8.1]\n  def change\n    validate_check_constraint :items, name: \"no_such_check\"\n  end\nend\n";
+    assert!(
+        roundhouse::ingest::ingest_migration(bad_validate.as_bytes(), "db/migrate/20260101000003_bad.rb", &mut folded)
+            .is_err(),
+        "expected validate_check_constraint for missing constraint to return an error"
+    );
+}
+
+#[test]
+fn wave3_encrypts_const_splat_declines_mutated_aliased_opassign_conditional_and_rooted_consts() {
+    let schema = r#"
+ActiveRecord::Schema[8.1].define(version: 2026_01_01_000001) do
+  create_table "records", force: :cascade do |t|
+    t.string "city"
+    t.string "state"
+  end
+end
+"#;
+    let check_claimed = |model_rb: &str| -> bool {
+        let dir = scratch::dir("wave3-encrypts");
+        std::fs::create_dir_all(dir.join("db")).unwrap();
+        std::fs::create_dir_all(dir.join("app/models")).unwrap();
+        std::fs::create_dir_all(dir.join("config")).unwrap();
+        std::fs::write(dir.join("db/schema.rb"), schema).unwrap();
+        std::fs::write(
+            dir.join("app/models/application_record.rb"),
+            "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("app/models/record.rb"), model_rb).unwrap();
+        std::fs::write(dir.join("config/routes.rb"), "Rails.application.routes.draw do\nend\n").unwrap();
+        let app = roundhouse::ingest::ingest_app(&dir).expect("ingest");
+        let _ = std::fs::remove_dir_all(&dir);
+        let model = app.models.iter().find(|m| m.name.0.as_str() == "Record").expect("Record");
+        !roundhouse::lower::encrypts::encrypts_decls(model).is_empty()
+    };
+
+    // Rooted top-level ::FIELDS must NOT resolve to model-local FIELDS.
+    assert!(!check_claimed(
+        "FIELDS = [:state]\nclass Record < ApplicationRecord\n  FIELDS = [:city]\n  encrypts *::FIELDS\nend\n"
+    ));
+    // Rooted model-qualified ::Record::FIELDS IS owned by Record.
+    assert!(check_claimed(
+        "class Record < ApplicationRecord\n  FIELDS = [:city].freeze\n  encrypts *::Record::FIELDS\nend\n"
+    ));
+    // Mutating alias A must invalidate B = A.
+    assert!(!check_claimed(
+        "class Record < ApplicationRecord\n  A = [:city]\n  B = A\n  A.push(:state)\n  encrypts *B\nend\n"
+    ));
+    // Independent copy B = [*A] stays valid when A is mutated.
+    assert!(check_claimed(
+        "class Record < ApplicationRecord\n  A = [:city]\n  B = [*A]\n  A.push(:state)\n  encrypts *B\nend\n"
+    ));
+    // Compound assignment OpAssign invalidates FIELDS.
+    assert!(!check_claimed(
+        "class Record < ApplicationRecord\n  FIELDS = [:city]\n  FIELDS += [:state]\n  encrypts *FIELDS\nend\n"
+    ));
+    // Non-bang mutator `append` invalidates FIELDS.
+    assert!(!check_claimed(
+        "class Record < ApplicationRecord\n  FIELDS = [:city]\n  FIELDS.append(:state)\n  encrypts *FIELDS\nend\n"
+    ));
+    // Conditional mutation invalidates FIELDS.
+    assert!(!check_claimed(
+        "class Record < ApplicationRecord\n  FIELDS = [:city]\n  FIELDS.push(:state) if ENV[\"EXTRA\"] == \"1\"\n  encrypts *FIELDS\nend\n"
+    ));
 }
 

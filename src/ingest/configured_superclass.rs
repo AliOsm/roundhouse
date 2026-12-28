@@ -592,12 +592,63 @@ impl<'a> Eval<'a> {
         self.value(expr, &mut top.clone())
     }
 
+    /// Whether a program/gem class overrides a mixin method (`include`/`extend`/`prepend`/`send`)
+    /// or defines `method_missing` on its class side, so an `ActiveSupport.on_load` hook calling
+    /// it may carry configuration writes and must stay visible to write analysis.
+    fn overrides_mixin_method(&self, recv_written: &str, op: &str) -> bool {
+        let Some(resolved) = self.resolve(recv_written, None) else {
+            return false;
+        };
+        if self.answers_missing(&resolved)
+            || self
+                .lookup_in_indexed(&resolved, op, MethodReceiver::Class, &mut HashSet::default())
+                .is_some()
+        {
+            return true;
+        }
+        for ancestor in self.ancestry(&resolved) {
+            let Some(indices) = self.index.by_class.get(ancestor.as_str()) else {
+                continue;
+            };
+            for &ci in indices {
+                for call in self.classes[ci].calls() {
+                    let ExprNode::Send { recv: None, method, args, block: None, .. } = &*call.node else {
+                        continue;
+                    };
+                    if method.as_str() != "extend" {
+                        continue;
+                    }
+                    for arg in args {
+                        let ExprNode::Const { path } = &*arg.node else { continue };
+                        let written = path
+                            .iter()
+                            .map(|s| s.as_str())
+                            .filter(|s| !s.is_empty())
+                            .collect::<Vec<_>>()
+                            .join("::");
+                        if let Some(ext_name) = self.resolve(&written, Some(ancestor.as_str()))
+                            && self
+                                .lookup_in_indexed(&ext_name, op, MethodReceiver::Instance, &mut HashSet::default())
+                                .is_some()
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
     /// The initializers' calls on `root`; one that names it any other way (under an `if`, in a
     /// `to_prepare`, through `Root::Config`) and may write an instance variable may set what the
     /// answer reads, so nothing folds.
     fn replay(&mut self, initializers: &[Expr], root: &str) -> Res<()> {
         let top = Frame { this: Val::Class("Object".into()), locals: HashMap::default(), block: None, scope: None };
-        for statement in initializers.iter().filter(|s| !super::gem_hooks::registers_for_later(s)) {
+        for statement in initializers {
+            if super::gem_hooks::registers_for_later_with(statement, &|recv, op| self.overrides_mixin_method(recv, op)) {
+                continue;
+            }
             // Not the whole path: `Admin::Settings.configure` calls on what `Admin` holds.
             if root_constant(statement).is_some_and(|r| r.split("::").next() == Some(root)) {
                 self.statement(statement, &mut top.clone())?;

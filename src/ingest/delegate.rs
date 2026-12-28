@@ -40,7 +40,8 @@
 pub(crate) mod declarations;
 
 use declarations::{
-    DelegateEligibility, Delegation, names_called_with_arguments, take_delegate_decls_from_calls,
+    DelegateEligibility, Delegation, names_called_with_arguments, names_called_with_arguments_for,
+    take_delegate_decls_from_calls,
 };
 
 use crate::dialect::{LibraryClass, MethodDef, MethodReceiver};
@@ -115,21 +116,22 @@ fn spell_static_splats(app: &mut crate::App) {
         }
         Some(written)
     }
-    fn is_empty_options_class(app: &crate::App, owner: &str, class: &Expr, args: &[Expr]) -> bool {
-        let ExprNode::Const { path } = &*class.node else { return false };
-        let Some(mut current) = resolve_const_in(app, owner, path) else { return false };
+    fn empty_options_hierarchy(app: &crate::App, owner: &str, class: &Expr, args: &[Expr]) -> Option<Vec<String>> {
+        let ExprNode::Const { path } = &*class.node else { return None };
+        let Some(mut current) = resolve_const_in(app, owner, path) else { return None };
         if matches!(current.as_str(), "Hash" | "ActiveSupport::OrderedOptions") {
-            return args.is_empty();
+            return args.is_empty().then_some(Vec::new());
         }
         if args.iter().any(writes) {
-            return false;
+            return None;
         }
         let mut depth = 0;
         let mut reaches_ordered_options = false;
         let mut seen = crate::det::HashSet::default();
-        let initial = current.clone();
+        let mut chain: Vec<String> = Vec::new();
         while depth < 8 && seen.insert(current.clone()) {
             depth += 1;
+            chain.push(current.clone());
             let parts: Vec<&LibraryClass> = app
                 .library_classes
                 .iter()
@@ -146,10 +148,31 @@ fn spell_static_splats(app: &mut crate::App) {
             current = parent_name.to_string();
         }
         if !reaches_ordered_options {
-            return false;
+            return None;
         }
-        // Only treat an OrderedOptions subclass as initially empty when its `initialize`
-        // performs no key writes (just `super(...)` and `@ivar` / local assignments).
+        // Expand any included modules across the accepted ancestor chain; bail if any
+        // included module is unknown (it could define `initialize` or override setters).
+        let mut hierarchy: Vec<String> = Vec::new();
+        let mut queue: std::collections::VecDeque<String> = chain.into_iter().collect();
+        let mut visited = crate::det::HashSet::default();
+        while let Some(name) = queue.pop_front() {
+            if !visited.insert(name.clone()) {
+                continue;
+            }
+            hierarchy.push(name.clone());
+            for c in app.library_classes.iter().filter(|c| c.name.0.as_str() == name) {
+                for inc in c.includes() {
+                    let inc_name = inc.0.as_str().trim_start_matches("::");
+                    if !app.library_classes.iter().any(|m| m.name.0.as_str() == inc_name) {
+                        return None;
+                    }
+                    queue.push_back(inc_name.to_string());
+                }
+            }
+        }
+        // Only treat an OrderedOptions subclass as initially empty when every `initialize`
+        // along its accepted ancestor chain performs no key writes (just `super(...)` and
+        // `@ivar` / local assignments).
         fn init_leaves_keys_empty(e: &Expr) -> bool {
             match &*e.node {
                 ExprNode::Seq { exprs } => exprs.iter().all(init_leaves_keys_empty),
@@ -162,24 +185,36 @@ fn spell_static_splats(app: &mut crate::App) {
                 _ => false,
             }
         }
-        app.library_classes
-            .iter()
-            .filter(|c| c.name.0.as_str() == initial)
-            .flat_map(|c| c.methods.iter())
-            .filter(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == "initialize")
-            .all(|m| init_leaves_keys_empty(&m.body))
+        let all_inits_empty = hierarchy.iter().all(|cls_name| {
+            app.library_classes
+                .iter()
+                .filter(|c| c.name.0.as_str() == cls_name)
+                .flat_map(|c| c.methods.iter())
+                .filter(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == "initialize")
+                .all(|m| init_leaves_keys_empty(&m.body))
+        });
+        all_inits_empty.then_some(hierarchy)
+    }
+    fn hierarchy_defines_method(app: &crate::App, hierarchy: &[String], method_name: &str) -> bool {
+        hierarchy.iter().any(|cls_name| {
+            app.library_classes
+                .iter()
+                .filter(|c| c.name.0.as_str() == cls_name)
+                .flat_map(|c| c.methods.iter())
+                .any(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == method_name)
+        })
     }
     fn uses_var(e: &Expr, var: &crate::ident::Symbol) -> bool {
         let mut found = matches!(&*e.node, ExprNode::Var { name, .. } if name == var);
         e.node.for_each_child(&mut |c| found = found || uses_var(c, var));
         found
     }
-    fn assigned_option_key<'a>(e: &'a Expr, var: &crate::ident::Symbol) -> Option<(crate::ident::Symbol, &'a Expr)> {
+    fn assigned_option_key<'a>(e: &'a Expr, var: &crate::ident::Symbol) -> Option<(crate::ident::Symbol, &'a Expr, bool)> {
         match &*e.node {
             ExprNode::Assign { target: crate::expr::LValue::Attr { recv, name }, value }
                 if matches!(&*recv.node, ExprNode::Var { name: v, .. } if v == var) =>
             {
-                Some((name.clone(), value))
+                Some((name.clone(), value, true))
             }
             ExprNode::Send { recv: Some(recv), method, args, block: None, .. }
                 if matches!(&*recv.node, ExprNode::Var { name: v, .. } if v == var)
@@ -187,7 +222,7 @@ fn spell_static_splats(app: &mut crate::App) {
                     && method.as_str().ends_with('=')
                     && !matches!(method.as_str(), "==" | "!=" | "<=" | ">=" | "===" | "[]=") =>
             {
-                Some((crate::ident::Symbol::from(method.as_str().trim_end_matches('=')), &args[0]))
+                Some((crate::ident::Symbol::from(method.as_str().trim_end_matches('=')), &args[0], true))
             }
             ExprNode::Assign { target: crate::expr::LValue::Index { recv, index }, value }
                 if matches!(&*recv.node, ExprNode::Var { name: v, .. } if v == var) =>
@@ -195,7 +230,7 @@ fn spell_static_splats(app: &mut crate::App) {
                 let ExprNode::Lit { value: Literal::Sym { value: key } } = &*index.node else {
                     return None;
                 };
-                Some((key.clone(), value))
+                Some((key.clone(), value, false))
             }
             ExprNode::Send { recv: Some(recv), method, args, block: None, .. }
                 if matches!(&*recv.node, ExprNode::Var { name: v, .. } if v == var)
@@ -205,7 +240,7 @@ fn spell_static_splats(app: &mut crate::App) {
                 let ExprNode::Lit { value: Literal::Sym { value: key } } = &*args[0].node else {
                     return None;
                 };
-                Some((key.clone(), &args[1]))
+                Some((key.clone(), &args[1], false))
             }
             _ => None,
         }
@@ -230,12 +265,21 @@ fn spell_static_splats(app: &mut crate::App) {
                     let ExprNode::Send { recv: Some(class), method, args, block: None, .. } = &*init.node else {
                         return None;
                     };
-                    if method.as_str() != "new" || !is_empty_options_class(app, owner, class, args) {
+                    if method.as_str() != "new" {
+                        return None;
+                    }
+                    let hierarchy = empty_options_hierarchy(app, owner, class, args)?;
+                    if hierarchy_defines_method(app, &hierarchy, "method_missing")
+                        || hierarchy_defines_method(app, &hierarchy, "[]=")
+                    {
                         return None;
                     }
                     let mut keys: Vec<crate::ident::Symbol> = Vec::with_capacity(middle.len());
                     for stmt in middle {
-                        let (key, val) = assigned_option_key(stmt, var)?;
+                        let (key, val, via_setter) = assigned_option_key(stmt, var)?;
+                        if via_setter && hierarchy_defines_method(app, &hierarchy, &format!("{}=", key.as_str())) {
+                            return None;
+                        }
                         if writes(val) || uses_var(val, var) {
                             return None;
                         }
@@ -625,6 +669,8 @@ pub(super) fn expand_delegates<C: std::borrow::Borrow<Expr>>(
     nil_errors: bool,
 ) -> Vec<MethodDef> {
     let mut called_with_args = names_called_with_arguments(methods, additional_method_bodies);
+    let class_called_with_args =
+        names_called_with_arguments_for(methods, MethodReceiver::Class, &[]);
     // Not over the class's own calls: one with arguments (`count(2)`) keeps the forwarder its arity gives.
     for name in implicit_block {
         if called_with_args.get(*name).is_some_and(|calls| calls.positional_arities.iter().any(|n| *n > 0)) {
@@ -642,6 +688,7 @@ pub(super) fn expand_delegates<C: std::borrow::Borrow<Expr>>(
         method_targets,
         sources,
     )
+    .with_class_called_with_args(&class_called_with_args)
     .with_class_shapes(class_shapes);
     let delegates = take_delegate_decls_from_calls(unknown_calls, &mut eligibility);
     if delegates.is_empty() {
@@ -780,9 +827,14 @@ fn synthesized_source(
         // `<prefix>_name=`); an operator takes its fixed operands.
         // Where a Data's own block writes the target, nothing here says what
         // it answers, so the forwarder hands on all it is given, as Rails' does.
+        let expected_receiver = if d.class_side {
+            MethodReceiver::Class
+        } else {
+            MethodReceiver::Instance
+        };
         let written = nil_errors
             && methods.iter().any(|method| {
-                method.receiver == MethodReceiver::Instance
+                method.receiver == expected_receiver
                     && method.kind == crate::dialect::AccessorKind::Method
                     && method.name.as_str() == d.target.as_str()
             });

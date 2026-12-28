@@ -558,7 +558,7 @@ fn apply_table_verb(
     // kept the dropped columns.
     let named = match verb {
         "drop_table" | "add_timestamps" | "remove_timestamps"
-        | "add_index" | "add_check_constraint" | "remove_check_constraint" => 1,
+        | "add_index" | "add_check_constraint" | "remove_check_constraint" | "validate_check_constraint" => 1,
         "rename_table" | "remove_column" | "change_column_null" | "change_column_default"
         | "add_reference" | "add_belongs_to" | "remove_reference" | "remove_belongs_to" => 2,
         "add_column" | "change_column" | "rename_column" | "rename_index" => 3,
@@ -1058,7 +1058,7 @@ fn apply_table_verb(
         // ordinary integer column from `create_table`.
         "add_foreign_key" => apply_add_foreign_key(args, schema, file)?,
         "remove_foreign_key" => apply_remove_foreign_key(args, file, schema)?,
-        "add_check_constraint" | "remove_check_constraint" => {
+        "add_check_constraint" | "remove_check_constraint" | "validate_check_constraint" => {
             if let Some(table) = arg_name(0).and_then(|n| schema.tables.get_mut(&Symbol::from(n))) {
                 if verb == "add_check_constraint" {
                     let mut check = check_constraint(&args[1..], file, table.name.as_str())?;
@@ -1072,7 +1072,7 @@ fn apply_table_verb(
                         }
                     }
                     table.check_constraints.push(check);
-                } else {
+                } else if verb == "remove_check_constraint" {
                     let name = kwarg_value(args.iter().skip(1), "name").map(|n| name_value(&n).ok_or_else(|| IngestError::Unsupported { file: file.into(), message: "CHECK name must be literal".into() })).transpose()?;
                     let expression = args.get(1).and_then(string_value);
                     if hides_options(&args[1..]) || name.is_none() && expression.is_none()
@@ -1085,6 +1085,21 @@ fn apply_table_verb(
                     // same, or a carried one's rewritten text, stays.
                     let name = name.or_else(|| expression.as_deref().map(|e| rails_check_name(table.name.as_str(), e)));
                     table.check_constraints.retain(|c| c.name != name);
+                } else {
+                    let name = kwarg_value(args.iter().skip(1), "name").map(|n| name_value(&n).ok_or_else(|| IngestError::Unsupported { file: file.into(), message: "CHECK name must be literal".into() })).transpose()?;
+                    let expression = args.get(1).and_then(string_value);
+                    if hides_options(&args[1..]) || name.is_none() && expression.is_none()
+                        || args.get(1).is_some_and(|n| n.as_keyword_hash_node().is_none() && n.as_nil_node().is_none() && string_value(n).is_none()) {
+                        return Err(IngestError::Unsupported { file: file.into(), message: "validate_check_constraint requires a literal name or expression".into() });
+                    }
+                    let target_name = name.or_else(|| expression.as_deref().map(|e| rails_check_name(table.name.as_str(), e)));
+                    let Some(existing) = table.check_constraints.iter_mut().find(|c| c.name == target_name) else {
+                        return Err(IngestError::Unsupported {
+                            file: file.into(),
+                            message: format!("validate_check_constraint could not find matching CHECK constraint on {}", table.name),
+                        });
+                    };
+                    existing.validated = true;
                 }
             }
         }
@@ -1650,6 +1665,7 @@ fn apply_table_method<'pr>(
         "remove_foreign_key" => delegate("remove_foreign_key", schema),
         "check_constraint" => delegate("add_check_constraint", schema),
         "remove_check_constraint" => delegate("remove_check_constraint", schema),
+        "validate_check_constraint" => delegate("validate_check_constraint", schema),
         "column" => {
             delegate("add_column", schema)?;
             let args = call_arguments(inner);
@@ -1673,7 +1689,7 @@ fn apply_table_method<'pr>(
         }
         // Questions about the table, and other unmodeled constraint kinds.
         "name" | "column_exists?" | "index_exists?" | "foreign_key_exists?"
-        | "check_constraint_exists?" | "validate_check_constraint" | "validate_constraint"
+        | "check_constraint_exists?" | "validate_constraint"
         | "unique_constraint" | "remove_unique_constraint" | "exclusion_constraint"
         | "remove_exclusion_constraint" => Ok(()),
         // Everything else is a column type: `t.string :title, null:
