@@ -83,6 +83,8 @@ mod controller_constant_rooting;
 mod route_forms_app;
 #[path = "emit_and_run/route_forms.rs"]
 mod route_forms;
+#[path = "emit_and_run/record_url_defaults.rs"]
+mod record_url_defaults;
 #[path = "emit_and_run/route_scope_options.rs"]
 mod route_scope_options;
 #[path = "emit_and_run/rate_limits.rs"]
