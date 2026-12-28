@@ -2,7 +2,7 @@
 
 use super::emit_and_run;
 
-const CONTROLLER: &str = r#"class ReturnsController < ApplicationController
+const CONTROLLER: &str = r##"class ReturnsController < ApplicationController
   def lists
     params[:rows].map! { |row| row["copies"] = 1 if row["copies"].to_i > 1; row }
     ranked = []
@@ -32,7 +32,7 @@ const CONTROLLER: &str = r#"class ReturnsController < ApplicationController
     render plain: "raised"
   end
 end
-"#;
+"##;
 
 pub const SCRIPT: &str = r##"
 def probe(action, params)
