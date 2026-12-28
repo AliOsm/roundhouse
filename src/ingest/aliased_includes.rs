@@ -44,10 +44,7 @@ pub(super) fn resolve(app: &mut App) {
             let mut scope = Some(owner.as_str());
             while let Some(s) = scope {
                 let candidate = format!("{s}::{written}");
-                if declared.contains(&candidate) {
-                    break;
-                }
-                if aliases.contains_key(&candidate) {
+                if declared.contains(&candidate) || aliases.contains_key(&candidate) {
                     name = candidate;
                     break;
                 }
@@ -60,7 +57,7 @@ pub(super) fn resolve(app: &mut App) {
                 name = target.clone();
                 hops += 1;
             }
-            if hops > 0 {
+            if name != written {
                 *included = ClassId(Symbol::from(name.as_str()));
             }
         }

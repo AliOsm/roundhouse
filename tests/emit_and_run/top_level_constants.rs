@@ -123,6 +123,17 @@ fn a_files_alias_names_a_top_level_module() {
 }
 
 #[test]
+fn a_classs_own_module_comes_before_a_files_alias_of_its_name() {
+    passes(
+        &[
+            ("app/services/target.rb", "module Target\n  def who\n    \"top\"\n  end\nend\nAlias = Target\n"),
+            ("app/services/holder.rb", "class Holder\n  module Alias\n    def who\n      \"own\"\n    end\n  end\n  include Comparable\n  include Alias, Alias\nend\n"),
+        ],
+        "raise Holder.new.who unless Holder.new.who == \"own\"\n",
+    );
+}
+
+#[test]
 fn a_dry_types_module_keeps_a_plain_constant_read_from_the_file() {
     passes(
         &[("app/services/types.rb", "LABEL = \"hello\"\nmodule Types\n  include Dry.Types()\n  TITLE = LABEL\nend\n")],
