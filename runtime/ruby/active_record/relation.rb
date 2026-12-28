@@ -5208,9 +5208,12 @@ module ActiveRecord
         return rows[0]
       end
       prior_limit = @limit
-      @limit = sole_probe_limit(prior_limit)
-      rows = to_a
-      @limit = prior_limit
+      begin
+        @limit = sole_probe_limit(prior_limit)
+        rows = to_a
+      ensure
+        @limit = prior_limit
+      end
       unload_records
       raise RecordNotFound.new("Couldn't find #{@model.name}", @model.name, @model.primary_key) if rows.length == 0
       raise SoleRecordExceeded, "Wanted only one #{@model.name}" if rows.length > 1

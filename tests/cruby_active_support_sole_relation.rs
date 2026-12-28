@@ -27,6 +27,7 @@ end
 const OBSERVER_MODEL: &str = r##"
 class Observer < ApplicationRecord
   has_many :checks, -> { order(id: :desc) }, dependent: :delete_all, inverse_of: :observer
+  has_many :plain_checks, class_name: "Check", foreign_key: :observer_id
 end
 "##;
 
@@ -49,6 +50,20 @@ class SoleAssociationTest < ActiveSupport::TestCase
     assert_equal "second", observer.checks.reorder(:id).last.note
 
     assert_raises(ActiveRecord::SoleRecordExceeded) { observer.checks.sole }
+  end
+
+  test "unscoped UnloadedCollectionProxy#sole raises ActiveRecord errors and stays unloaded" do
+    empty_obs = Observer.create!(name: "Empty")
+    assert_raises(ActiveRecord::RecordNotFound) { empty_obs.plain_checks.sole }
+    refute empty_obs.association(:plain_checks).loaded?
+
+    first = Check.create!(observer: empty_obs, note: "one")
+    assert_equal first.id, empty_obs.plain_checks.sole.id
+    refute empty_obs.association(:plain_checks).loaded?
+
+    Check.create!(observer: empty_obs, note: "two")
+    assert_raises(ActiveRecord::SoleRecordExceeded) { empty_obs.plain_checks.sole }
+    refute empty_obs.association(:plain_checks).loaded?
   end
 
   test "ActiveSupport.sole still works on plain arrays" do
