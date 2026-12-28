@@ -19,7 +19,7 @@ use crate::expr::{
 
 use crate::emit::shared::truth::OrLeft;
 use super::naming::{camel, type_name};
-use super::ty::kotlin_ty;
+use super::ty::{kotlin_ty, storage_ty};
 
 thread_local! {
     /// Local names already declared in the current method body (so the
@@ -40,10 +40,9 @@ thread_local! {
     /// When set, `return` emits `return@<label>` — used for `initialize`
     /// bodies wrapped in `run { }` (Kotlin `init` blocks can't `return`).
     static RETURN_LABEL: RefCell<Option<&'static str>> = const { RefCell::new(None) };
-    /// Whether the method currently being emitted returns `Unit`. A guard
-    /// `return nil` in a void method must emit a bare `return` — Kotlin's
-    /// `Unit` can't carry a `null` value (`return null` is a type error).
-    static RETURNS_UNIT: RefCell<bool> = const { RefCell::new(false) };
+    /// None denotes a Unit method. Explicit returns use the same return
+    /// contract as the implicit last expression, even inside a guard.
+    static RETURN_TY: RefCell<Option<crate::ty::Ty>> = const { RefCell::new(None) };
     /// camelCased names of the current class's accessor-backed properties
     /// (`attr_*` + body ivars). A zero-arg `self`-receiver send resolves to
     /// a Kotlin property read only when its name is in here; everything else
@@ -628,10 +627,8 @@ pub(super) fn set_return_label(label: Option<&'static str>) {
     RETURN_LABEL.with(|r| *r.borrow_mut() = label);
 }
 
-/// Record whether the method being emitted returns `Unit` (see
-/// `RETURNS_UNIT`).
-pub(super) fn set_returns_unit(b: bool) {
-    RETURNS_UNIT.with(|r| *r.borrow_mut() = b);
+pub(super) fn set_return_ty(ty: Option<&crate::ty::Ty>) {
+    RETURN_TY.with(|r| *r.borrow_mut() = ty.cloned());
 }
 
 /// Reset per-method local-decl tracking and pre-scan the body for
@@ -972,7 +969,7 @@ fn emit_node(n: &ExprNode, e: &Expr) -> String {
         ExprNode::StringInterp { parts } => emit_string_interp(parts),
         ExprNode::BoolOp { op, left, right, .. } => emit_bool_op(*op, left, right, e),
         ExprNode::Send { recv, method, args, block, .. } => {
-            let rendered = emit_send(recv.as_ref(), method.as_str(), args, block.as_ref());
+            let rendered = emit_send(recv.as_ref(), method.as_str(), args, block.as_ref(), e.ty.as_ref());
             coerce_nullable_finder(rendered, recv.as_ref(), method.as_str(), e.ty.as_ref())
         }
         // `("rtl" if false)` as an argument: Kotlin's `if` expression needs
@@ -987,7 +984,7 @@ fn emit_node(n: &ExprNode, e: &Expr) -> String {
         ExprNode::If { cond, then_branch, else_branch } => {
             emit_if(cond, then_branch, else_branch)
         }
-        ExprNode::Case { scrutinee, arms } => emit_case(scrutinee, arms),
+        ExprNode::Case { scrutinee, arms } => emit_case(scrutinee, arms, emit_expr),
         ExprNode::Seq { exprs } => exprs
             .iter()
             .map(emit_expr)
@@ -1001,7 +998,7 @@ fn emit_node(n: &ExprNode, e: &Expr) -> String {
             // Inside an `init`-block `run {}` wrapper the return is labeled
             // (`return@run`).
             let label = RETURN_LABEL.with(|r| *r.borrow());
-            let nil_in_unit = RETURNS_UNIT.with(|r| *r.borrow())
+            let nil_in_unit = RETURN_TY.with(|r| r.borrow().is_none())
                 && matches!(&*value.node, ExprNode::Lit { value: Literal::Nil });
             if nil_in_unit {
                 return match label {
@@ -1009,7 +1006,7 @@ fn emit_node(n: &ExprNode, e: &Expr) -> String {
                     None => "return".to_string(),
                 };
             }
-            let v = emit_expr(value);
+            let v = emit_return_value(value);
             match label {
                 Some(label) => format!("return@{label} {v}"),
                 None => format!("return {v}"),
@@ -1351,16 +1348,35 @@ fn emit_hash_inferred(entries: &[(Expr, Expr)]) -> String {
     format!("mutableMapOf({})", pairs.join(", "))
 }
 
-/// Public entry for `wrap_return` (library.rs): render an expression for a
-/// `return`, re-typing a non-empty hash literal so the declared return type
-/// is inferred rather than the literal's heterogeneous `<String, Any?>`.
+/// A return contract applies to each terminal expression, never to a
+/// condition or an intermediate read of the same map.
 pub(super) fn emit_return_value(e: &Expr) -> String {
-    if let ExprNode::Hash { entries, .. } = &*e.node {
-        if !entries.is_empty() {
-            return emit_hash_inferred(entries);
+    use crate::ty::Ty;
+    match &*e.node {
+        // getValue preserves a present null and rejects a missing key.
+        // A nilable return instead uses the usual nullable index lookup.
+        ExprNode::Send { recv: Some(map), method, args, .. }
+            if method.as_str() == "[]" && args.len() == 1
+                && let Some(Ty::Hash { key, value }) = map.ty.as_ref().map(Ty::peel_nilable)
+                && (key.contains_class_param() || value.contains_class_param())
+                && RETURN_TY.with(|r| r.borrow().as_ref() == Some(value.as_ref()))
+                && !kotlin_ty(value).ends_with('?') =>
+        {
+            format!("{}.getValue({})", emit_expr(map), emit_expr(&args[0]))
         }
+        ExprNode::Seq { exprs } if !exprs.is_empty() => {
+            let (last, prefix) = exprs.split_last().unwrap();
+            let mut lines: Vec<_> = prefix.iter().map(emit_expr).collect();
+            lines.push(emit_return_value(last));
+            lines.join("\n")
+        }
+        ExprNode::If { cond, then_branch, else_branch } => emit_if_return_value(cond, then_branch, else_branch),
+        ExprNode::Case { scrutinee, arms } => emit_case(scrutinee, arms, emit_return_value),
+        ExprNode::Hash { entries, .. } if entries.is_empty() => "mutableMapOf()".to_string(),
+        ExprNode::Hash { entries, .. } => emit_hash_inferred(entries),
+        ExprNode::Array { elements, .. } if elements.is_empty() => "mutableListOf()".to_string(),
+        _ => emit_expr(e),
     }
-    emit_expr(e)
 }
 
 /// A value method's tail `If`, as the `return`ed Kotlin `if` expression.
@@ -1369,33 +1385,24 @@ pub(super) fn emit_return_value(e: &Expr) -> String {
 /// arguments so the declared return type drives inference, as a bare
 /// return-position literal does (`c ? { k: true } : {}` would otherwise
 /// type one arm `<String, Any?>` against a `<String, Boolean>` return).
-pub(super) fn emit_if_return_value(cond: &Expr, then_branch: &Expr, else_branch: &Expr) -> String {
+fn emit_if_return_value(cond: &Expr, then_branch: &Expr, else_branch: &Expr) -> String {
     let c = emit_expr(cond);
     let (mut then_nn, mut else_nn) = (Vec::new(), Vec::new());
     guarded_nonnull(cond, &mut then_nn, &mut else_nn);
-    let then = with_nonnull(&then_nn, || indent(&emit_value_arm(then_branch)));
+    let then = with_nonnull(&then_nn, || indent(&emit_return_value(then_branch)));
     let els = if is_empty_branch(else_branch) {
         indent("null")
     } else {
-        with_nonnull(&else_nn, || indent(&emit_value_arm(else_branch)))
+        with_nonnull(&else_nn, || indent(&emit_return_value(else_branch)))
     };
     format!("if ({c}) {{\n{then}\n}} else {{\n{els}\n}}")
-}
-
-fn emit_value_arm(e: &Expr) -> String {
-    match &*e.node {
-        ExprNode::Hash { entries, .. } if entries.is_empty() => "mutableMapOf()".to_string(),
-        ExprNode::Array { elements, .. } if elements.is_empty() => "mutableListOf()".to_string(),
-        ExprNode::If { cond, then_branch, else_branch } => emit_if_return_value(cond, then_branch, else_branch),
-        _ => emit_return_value(e),
-    }
 }
 
 fn emit_array(elements: &[Expr], e: &Expr) -> String {
     if elements.is_empty() {
         // Use the annotated element type when present, else Any?.
         if let Some(crate::ty::Ty::Array { elem }) = e.ty.as_ref() {
-            return format!("mutableListOf<{}>()", kotlin_ty(elem));
+            return format!("mutableListOf<{}>()", storage_ty(elem));
         }
         return "mutableListOf<Any?>()".to_string();
     }
@@ -1484,12 +1491,12 @@ fn with_nonnull<F: FnOnce() -> String>(props: &[String], f: F) -> String {
     out
 }
 
-fn emit_case(scrutinee: &Expr, arms: &[Arm]) -> String {
+fn emit_case(scrutinee: &Expr, arms: &[Arm], render_arm: fn(&Expr) -> String) -> String {
     let s = emit_expr(scrutinee);
     let mut lines = Vec::new();
     let mut has_else = false;
     for arm in arms {
-        let body = emit_expr(&arm.body);
+        let body = render_arm(&arm.body);
         let body_block = if body.contains('\n') {
             format!("{{\n{}\n}}", indent(&body))
         } else {
@@ -1828,6 +1835,7 @@ fn emit_send(
     method: &str,
     args: &[Expr],
     block: Option<&Expr>,
+    result_ty: Option<&crate::ty::Ty>,
 ) -> String {
     if let Some(recv) = crate::emit::shared::fn_call::function_receiver(recv, method, block) {
         let args_s: Vec<String> = args.iter().map(emit_expr).collect();
@@ -1861,15 +1869,15 @@ fn emit_send(
         let is_method = method_params_for(recv, "new").is_some();
         if let Some(r) = recv {
             if is_method {
-                return format!("{}.`new`({})", emit_expr(r), emit_call_args(recv, "new", args));
+                return format!("{}.`new`({})", emit_expr(r), emit_call_args(recv, "new", args, None));
             }
             if !matches!(&*r.node, ExprNode::SelfRef) {
-                return format!("{}({})", emit_expr(r), emit_call_args(recv, "initialize", args));
+                return format!("{}({})", emit_expr(r), emit_call_args(recv, "initialize", args, result_ty));
             }
         }
         let cls = CURRENT_CLASS.with(|c| c.borrow().clone());
         if !cls.is_empty() {
-            return format!("{cls}({})", emit_call_args(recv, "initialize", args));
+            return format!("{cls}({})", emit_call_args(recv, "initialize", args, result_ty));
         }
     }
 
@@ -2440,7 +2448,7 @@ fn emit_send(
     // arguments (`truncate(body, length = 100)`) when the callee is known to
     // have matching named params; otherwise it stays a map literal.
     let name = camel(method);
-    let call_args = emit_call_args(recv, method, args);
+    let call_args = emit_call_args(recv, method, args, None);
     match recv {
         Some(r) => format!("{}.{name}({call_args})", crate::emit::shared::core_calls::infix_receiver(r, emit_expr(r))),
         None => format!("{name}({call_args})"),
@@ -2454,7 +2462,11 @@ fn emit_send(
 /// params; otherwise (Map-param callees like `Broadcasts.append`, or
 /// unregistered receivers) the hash stays a map literal. The `kwargs` flag
 /// is set by ingest, so it never misfires on a sym-keyed map arg.
-fn emit_call_args(recv: Option<&Expr>, method: &str, args: &[Expr]) -> String {
+fn emit_call_args(recv: Option<&Expr>, method: &str, args: &[Expr], constructed: Option<&crate::ty::Ty>) -> String {
+    // Constructor inference has already unified all arguments. A single
+    // literal such as [nil] may not constrain the element type on its own.
+    let receiver_ty = if method == "initialize" { constructed } else { recv.and_then(|r| r.ty.as_ref()) };
+    let argument = |slot, arg: &Expr| emit_argument(recv, method, slot, arg, receiver_ty);
     if let (head, Some(entries)) = crate::emit::shared::args::split_trailing_kwargs(args) {
         if !entries.is_empty() {
             let keys: Option<Vec<String>> = entries
@@ -2471,10 +2483,10 @@ fn emit_call_args(recv: Option<&Expr>, method: &str, args: &[Expr]) -> String {
                     let mut parts: Vec<String> = head
                         .iter()
                         .enumerate()
-                        .map(|(i, a)| emit_argument(recv, method, ArgSlot::Positional(i), a))
+                        .map(|(i, a)| argument(ArgSlot::Positional(i), a))
                         .collect();
                     for (k, (_, v)) in keys.iter().zip(entries.iter()) {
-                        parts.push(format!("{k} = {}", emit_argument(recv, method, ArgSlot::Keyword(k), v)));
+                        parts.push(format!("{k} = {}", argument(ArgSlot::Keyword(k), v)));
                     }
                     return parts.join(", ");
                 }
@@ -2483,7 +2495,7 @@ fn emit_call_args(recv: Option<&Expr>, method: &str, args: &[Expr]) -> String {
     }
     args.iter()
         .enumerate()
-        .map(|(i, a)| emit_argument(recv, method, ArgSlot::Positional(i), a))
+        .map(|(i, a)| argument(ArgSlot::Positional(i), a))
         .collect::<Vec<_>>()
         .join(", ")
 }
@@ -2493,17 +2505,22 @@ enum ArgSlot<'a> {
     Keyword(&'a str),
 }
 
-fn emit_argument(recv: Option<&Expr>, method: &str, slot: ArgSlot<'_>, arg: &Expr) -> String {
+fn emit_argument(
+    recv: Option<&Expr>, method: &str, slot: ArgSlot<'_>, arg: &Expr, receiver_ty: Option<&crate::ty::Ty>,
+) -> String {
     if matches!(&*arg.node, ExprNode::Hash { .. } | ExprNode::Array { .. })
         && let Some(ty) = method_param_ty(recv, method, &slot)
     {
         if ty.contains_class_param() {
-            if method == "initialize" {
-                if let Some(storage) = arg.ty.as_ref().and_then(|actual| ty.argument_storage_type(actual)) {
-                    return emit_generic_literal(arg, &storage);
-                }
-            } else if let Some(receiver @ crate::ty::Ty::Class { .. }) = recv.and_then(|r| r.ty.as_ref()) {
+            if let Some(receiver @ crate::ty::Ty::Class { id, args }) = receiver_ty
+                && !args.is_empty() && ty.class_binder(id).is_some()
+            {
                 return emit_generic_literal(arg, &ty.subst_self(receiver));
+            }
+            if method == "initialize"
+                && let Some(storage) = arg.ty.as_ref().and_then(|actual| ty.argument_storage_type(actual))
+            {
+                return emit_generic_literal(arg, &storage);
             }
         }
         if matches!(slot, ArgSlot::Positional(_))
@@ -2525,11 +2542,11 @@ fn emit_generic_literal(arg: &Expr, ty: &crate::ty::Ty) -> String {
             let pairs = entries.iter().map(|(k, v)| {
                 format!("{} to {}", emit_generic_literal(k, key), emit_generic_literal(v, value))
             }).collect::<Vec<_>>();
-            format!("mutableMapOf<{}, {}>({})", kotlin_ty(key), kotlin_ty(value), pairs.join(", "))
+            format!("mutableMapOf<{}, {}>({})", storage_ty(key), storage_ty(value), pairs.join(", "))
         }
         (ExprNode::Array { elements, .. }, Ty::Array { elem }) => {
             let items = elements.iter().map(|e| emit_generic_literal(e, elem)).collect::<Vec<_>>();
-            format!("mutableListOf<{}>({})", kotlin_ty(elem), items.join(", "))
+            format!("mutableListOf<{}>({})", storage_ty(elem), items.join(", "))
         }
         _ => emit_expr(arg),
     }

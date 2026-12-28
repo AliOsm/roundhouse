@@ -23,9 +23,9 @@ use crate::expr::{Expr, ExprNode, LValue};
 use crate::ty::{FnTy, Ty};
 
 use super::expr::{
-    begin_method, emit_expr, emit_if_return_value, hoisted_decls, register_method_param_tys, register_method_params,
+    begin_method, emit_expr, emit_return_value, hoisted_decls, register_method_param_tys, register_method_params,
     set_current_class, set_instance_prop_types, set_instance_props, set_param_names,
-    set_return_label, set_returns_unit,
+    set_return_label, set_return_ty,
 };
 use super::naming::{camel, type_name};
 use super::ty::kotlin_ty;
@@ -473,12 +473,12 @@ pub fn emit_library_class(lc: &LibraryClass) -> String {
     if let Some(m) = init {
         begin_method(&m.body, false);
         set_param_names(m.params.iter().map(|p| camel(p.name.as_str())).collect());
-        set_returns_unit(true);
+        set_return_ty(None);
         let has_return = body_has_return(&m.body);
         if has_return {
             set_return_label(Some("run"));
         }
-        let body = emit_body(&m.body, None);
+        let body = emit_body(&m.body, false);
         set_return_label(None);
         let inner = if has_return {
             format!("run {{\n{}\n}}", indent4(&body))
@@ -1047,7 +1047,7 @@ fn emit_method(m: &MethodDef, modifier: &str) -> String {
     begin_method(&m.body, m.receiver == MethodReceiver::Class);
     set_param_names(m.params.iter().map(|p| camel(p.name.as_str())).collect());
     // A `Unit` method's guard `return nil` emits a bare `return`.
-    set_returns_unit(!returns_value);
+    set_return_ty(ret_ty.as_ref().filter(|_| returns_value));
     // A value-returning method with an empty body (Ruby `def x; end` →
     // implicit `nil`) can't emit a bare `return` in Kotlin — a non-Unit
     // function must yield a value. These are the load-bearing-empty AR
@@ -1058,7 +1058,7 @@ fn emit_method(m: &MethodDef, modifier: &str) -> String {
         let ret = ret_ty.clone().unwrap_or(Ty::Untyped);
         format!("return {}", default_for(&ret))
     } else {
-        emit_body(&m.body, ret_ty.as_ref().filter(|_| returns_value))
+        emit_body(&m.body, returns_value)
     };
     // Prepend any hoisted `var` declarations (locals first assigned in a
     // nested scope but used at an outer level) computed by `begin_method`.
@@ -1109,62 +1109,25 @@ fn indent4(s: &str) -> String {
 
 /// Emit a method body, adding an explicit `return` to the final statement
 /// when the method returns a value (Ruby implicit return → Kotlin).
-fn emit_body(body: &Expr, ret: Option<&Ty>) -> String {
-    let Some(ret) = ret else { return emit_expr(body) };
+fn emit_body(body: &Expr, returns_value: bool) -> String {
+    if !returns_value {
+        return emit_expr(body);
+    }
     match &*body.node {
         ExprNode::Seq { exprs } if !exprs.is_empty() => {
             let mut lines: Vec<String> = exprs[..exprs.len() - 1].iter().map(emit_expr).collect();
-            lines.push(wrap_return(&exprs[exprs.len() - 1], ret));
+            lines.push(wrap_return(&exprs[exprs.len() - 1]));
             lines.join("\n")
         }
-        _ => wrap_return(body, ret),
+        _ => wrap_return(body),
     }
 }
 
-/// Prefix `return` unless the expression is already terminal or is a
+/// Prefix return unless the expression is already terminal or is a
 /// statement that has no value (assignment, loop).
-fn wrap_return(e: &Expr, ret: &Ty) -> String {
-    // An RBS return of V (not V?) promises the key exists. getValue
-    // also preserves a stored null when V itself is nullable.
-    if let ExprNode::Send { recv: Some(map), method, args, .. } = &*e.node
-        && method.as_str() == "[]" && args.len() == 1
-        && let Some(Ty::Hash { key, value }) = map.ty.as_ref().map(Ty::peel_nilable)
-        && (key.contains_class_param() || value.contains_class_param())
-        && value.as_ref() == ret && !kotlin_ty(ret).ends_with('?')
-    {
-        return format!("return {}.getValue({})", emit_expr(map), emit_expr(&args[0]));
-    }
-    // A nested `Seq` (e.g. the `else` block of a guard-return method) has
-    // its *last* statement as its value — recurse so `return` lands there,
-    // not on the whole block. Without this, a multi-statement tail emits
-    // `return <stmt1>\n<stmt2>…` (the `return val stmt = …` bug).
-    if let ExprNode::Seq { exprs } = &*e.node {
-        if !exprs.is_empty() {
-            return emit_body(e, Some(ret));
-        }
-    }
-    // An empty `{}` / `[]` literal in return position: emit the
-    // type-argument-free constructor so the method's declared return type
-    // drives inference (`attributes()` → `MutableMap<String, Any?>`),
-    // rather than the literal's own `<Any?, Any?>` guess.
-    match &*e.node {
-        ExprNode::Hash { entries, .. } if entries.is_empty() => {
-            return "return mutableMapOf()".to_string();
-        }
-        ExprNode::Array { elements, .. } if elements.is_empty() => {
-            return "return mutableListOf()".to_string();
-        }
-        // A non-empty hash in return position drops its explicit type args so
-        // the declared return type drives inference (a permitted-params
-        // `to_h` returns `MutableMap<String, String>`); invariance is a
-        // non-issue for a return value.
-        ExprNode::Hash { .. } => {
-            return format!("return {}", super::expr::emit_return_value(e));
-        }
-        ExprNode::If { cond, then_branch, else_branch } => {
-            return format!("return {}", emit_if_return_value(cond, then_branch, else_branch));
-        }
-        _ => {}
+fn wrap_return(e: &Expr) -> String {
+    if matches!(&*e.node, ExprNode::Seq { exprs } if !exprs.is_empty()) {
+        return emit_body(e, true);
     }
     // Not the assignment alone: Ruby's assignment answers the value, and a value method must return it
     if let ExprNode::Assign { target: target @ (crate::expr::LValue::Var { .. } | crate::expr::LValue::Ivar { .. }), value } = &*e.node {
@@ -1177,7 +1140,7 @@ fn wrap_return(e: &Expr, ret: &Ty) -> String {
         read.ty = value.ty.clone();
         return format!("{}\nreturn {}", emit_expr(e), emit_expr(&read));
     }
-    let s = emit_expr(e);
+    let s = emit_return_value(e);
     // A `raise Class, msg` send emits as a `throw` (type `Nothing`); like a
     // `Raise` node it needs no `return` prefix.
     let is_raise_send = matches!(

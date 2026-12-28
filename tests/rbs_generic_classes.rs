@@ -158,12 +158,87 @@ fn constructor_infers_independent_arguments() {
 fn generated() -> (String, String) {
     let mut classes = parse_library_with_rbs(SOURCE, SIG, "box.rb").unwrap();
     for (name, params, key) in [("Store", "K,V", "K"), ("Labels", "V", "String")] {
-        classes.extend(parse_library_with_rbs(
-            format!("class {name}\n def initialize(h); @h=h; end\n def read(k); @h[k]; end\n def maybe(k); @h[k]; end\nend").as_bytes(),
-            &format!("class {name}[{params}]\n def initialize: (Hash[{key},V] h) -> void\n def read: ({key} k) -> V\n def maybe: ({key} k) -> V?\nend"),
-            "store.rb",
-        ).unwrap());
+        classes.extend(
+            parse_library_with_rbs(
+                format!(
+                    r#"
+class {name}
+  def initialize(h); @h=h; end
+  def read(k); @h[k]; end
+  def maybe(k); @h[k]; end
+  def explicit(k); return @h[k]; end
+  def indirect(k); found = @h[k]; found; end
+  def accept(h); h; end
+  def empty; accept({{}}); end
+  def guard(k, flag); return @h[k] if flag; @h[k]; end
+  def choose(k, other, flag)
+    if flag
+      @h[k]
+    else
+      n = other
+      @h[n]
+    end
+  end
+  def optional(k); return @h[k]; end
+end
+"#
+                )
+                .as_bytes(),
+                &format!(
+                    r#"
+class {name}[{params}]
+  def initialize: (Hash[{key},V] h) -> void
+  def read: ({key} k) -> V
+  def maybe: ({key} k) -> V?
+  def explicit: ({key} k) -> V
+  def indirect: ({key} k) -> V
+  def accept: (Hash[{key},V] h) -> Hash[{key},V]
+  def empty: () -> Hash[{key},V]
+  def guard: ({key} k, bool flag) -> V
+  def choose: ({key} k, {key} other, bool flag) -> V
+  def optional: ({key} k) -> V?
+end
+"#
+                ),
+                "store.rb",
+            )
+            .unwrap(),
+        );
     }
+    classes.extend(
+        parse_library_with_rbs(
+            br#"
+class ForwardBox
+  def initialize(x); @x=x; end
+  def value; @x; end
+end
+class WrappedBox
+  def initialize(box); @box=box; end
+  def box; @box; end
+end
+class UseBox
+  def self.forward(opt); ForwardBox.new(opt).value; end
+  def self.wrapped; WrappedBox.new(ForwardBox.new(42)).box.value; end
+end
+"#,
+            r#"
+class ForwardBox[T]
+  def initialize: (T? x) -> void
+  def value: () -> T?
+end
+class WrappedBox[T]
+  def initialize: (ForwardBox[T] box) -> void
+  def box: () -> ForwardBox[T]
+end
+class UseBox
+  def self.forward: (Integer? opt) -> Integer?
+  def self.wrapped: () -> Integer?
+end
+"#,
+            "forward.rb",
+        )
+        .unwrap(),
+    );
     let rs = rust::emit_library_classes(&classes).unwrap();
     let kt = classes
         .iter()
@@ -230,6 +305,7 @@ fn app_calls(target: roundhouse::project::BuildTarget) -> String {
         if name == "IndexBox" {
             ruby += "
  def merge(extra); extra; end
+ def echo(item); item; end
  def self.merge; 7; end
  def self.other; 8; end
  def self.copy_map(extra); extra; end
@@ -240,6 +316,7 @@ fn app_calls(target: roundhouse::project::BuildTarget) -> String {
 ";
             rbs += "
  def merge: (Hash[String,T] extra) -> Hash[String,T]
+ def echo: (T item) -> T
  def self.merge: () -> Integer
  def self.other: () -> Integer
  def self.copy_map: (Hash[String,Integer] extra) -> Hash[String,Integer]
@@ -278,6 +355,10 @@ fn app_calls(target: roundhouse::project::BuildTarget) -> String {
         ruby += "end\n";
         rbs += "end\n";
     }
+    ruby += "class Coupled\n def initialize(items, right); @items = items; @right = right; end\n def items; @items; end\nend\n";
+    rbs += "class Coupled[T]\n def initialize: (Array[T?] items, T right) -> void\n def items: () -> Array[T?]\nend\n";
+    ruby += "class PairedMap\n def initialize(items:, right:); @items = items; @right = right; end\n def items; @items; end\nend\n";
+    rbs += "class PairedMap[T]\n def initialize: (right: T, items: Hash[String,T?]) -> void\n def items: () -> Hash[String,T?]\nend\n";
     std::fs::write(dir.join("lib/boxes.rb"), ruby).unwrap();
     std::fs::write(dir.join("sig/boxes.rbs"), rbs).unwrap();
     std::fs::write(dir.join("db/schema.rb"), "ActiveRecord::Schema.define do\n create_table :articles do |t|\n t.string :title\n end\nend\n").unwrap();
@@ -285,6 +366,17 @@ fn app_calls(target: roundhouse::project::BuildTarget) -> String {
         dir.join("app/models/article.rb"),
         r#"
 class Article < ActiveRecord::Base
+  def self.probe_nullable; IndexBox.new({"a" => 1, "b" => nil}).echo(nil); end
+  def self.probe_nullable_merge; IndexBox.new({"a" => 1, "b" => nil}).merge({"c" => 2}); end
+  def self.probe_string_echo; IndexBox.new({"a" => "x"}).echo("ok"); end
+  def self.probe_nil_key; Twin.new({nil => 1}).item; end
+  def self.probe_nested_nil; Twin.new({"x" => [nil]}).item; end
+  def self.probe_paired; Coupled.new([nil], 42).items; end
+  def self.probe_empty_items; Coupled.new([], 42).items; end
+  def self.probe_empty_entries; PairedMap.new(right: 42, items: {}).items; end
+  def self.probe_paired_map; PairedMap.new(items: {"x" => nil}, right: 42).items; end
+  def self.probe_nils; Twin.new([nil]).item; end
+  def self.probe_nil_map; Twin.new({"x" => nil}).item; end
   def self.probe_wrapped; Twin.wrap(17).item; end
   def self.probe_add; Twin.new(1).add(3); end
   def self.probe_self; IndexBox.from_self; end
@@ -337,7 +429,15 @@ end
             }
         } else if path.contains("/models/")
             && [
-                "Named", "Names", "Scores", "Ratings", "IndexBox", "Maybe", "Twin",
+                "Named",
+                "Names",
+                "Scores",
+                "Ratings",
+                "IndexBox",
+                "Maybe",
+                "Twin",
+                "Coupled",
+                "PairedMap",
             ]
             .iter()
             .any(|name| body.contains(&format!(" {name}<T>")))
@@ -409,6 +509,75 @@ end
     )
     .unwrap();
     rs.push_str(&rust::emit_library_classes(&factory).unwrap());
+    let helpers = parse_library_with_rbs(
+        br#"
+class NestedIndex
+  def initialize(key, payload); @inner=Keyed.new(key); @payload=payload; end
+  def read(key); @inner.read(key); end
+end
+class Keyed
+  def initialize(key); @data={key => 1}; end
+  def read(key); @data[key]; end
+end
+class Cleaner
+  def initialize(item); @seed = 1; @item = pick(@seed, self.normalize(item)); end
+  def pick(seed, item); item; end
+  def normalize(item); finish(item); end
+  def finish(item); item; end
+  def item; @item; end
+  def foo; 1; end
+  def foo_; 2; end
+  def class_foo; 3; end
+  def self.foo; 4; end
+  def self.foo_; 5; end
+end
+class Legacy
+  def initialize; end
+end
+class Outer
+  def initialize(item); @item = item; end
+end
+class Deferred
+  def initialize(seed); @seed = seed; end
+  def store(item); @item = item; end
+end
+"#,
+        r#"
+class NestedIndex[K,V]
+  def initialize: (K key, V payload) -> void
+  def read: (K key) -> Integer?
+end
+class Keyed[K]
+  def initialize: (K key) -> void
+  def read: (K key) -> Integer?
+end
+class Cleaner[T]
+  def initialize: (T item) -> void
+  def pick: (Integer seed, T item) -> T
+  def normalize: (T item) -> T
+  def finish: (T item) -> T
+  def item: () -> T
+  def foo: () -> Integer
+  def foo_: () -> Integer
+  def class_foo: () -> Integer
+  def self.foo: () -> Integer
+  def self.foo_: () -> Integer
+end
+class Legacy[out U]
+  def initialize: () -> void
+end
+class Outer[T]
+  def initialize: (Legacy[T] item) -> void
+end
+class Deferred[T]
+  def initialize: (T seed) -> void
+  def store: (Legacy[T] item) -> void
+end
+"#,
+        "helpers.rb",
+    )
+    .unwrap();
+    rs.push_str(&rust::emit_library_classes(&helpers).unwrap());
     rs.push_str(&app_calls(roundhouse::project::BuildTarget::Rust));
     rs.push_str(
         r#"
@@ -417,9 +586,32 @@ struct Article { id: i64 }
 fn main() {
     let index = Keys::new(vec![1_i64]);
     assert_eq!(index.lookup(std::collections::HashMap::from([(vec![1], "one".into())])).as_deref(), Some("one"));
+    // Only the key inherits the nested class's Eq + Hash bounds.
+    let index = NestedIndex::new(7_i64, 1.5_f64);
+    assert_eq!(index.read(7), Some(1));
+    assert_eq!(index.read(8), None);
+    let cleaner = Cleaner::new(1_i64);
+    assert_eq!(cleaner.item(), 1);
+    assert_eq!(cleaner.normalize(2), 2);
+    assert_eq!((cleaner.foo(), cleaner.foo_(), cleaner.class_foo()), (1, 2, 3));
+    assert_eq!((Cleaner::class_foo_(), Cleaner::class_foo__()), (4, 5));
+    let _outer = Outer::<i64>::new(Legacy::new());
+    let _deferred = Deferred::new(1_i64);
     assert!(Factory::make().enabled());
     assert_eq!(Factory::new("x".to_string(), false).answer(), 7);
     assert_eq!(Lookup::<i64>::default().lookup(std::collections::HashMap::from([(1, "one".into())]), 1).as_deref(), Some("one"));
+    let empty: Vec<Option<i64>> = probe_empty_items();
+    let entries: std::collections::HashMap<String, Option<i64>> = probe_empty_entries();
+    assert!(empty.is_empty() && entries.is_empty());
+    assert_eq!(probe_nullable(), None::<i64>);
+    assert_eq!(probe_nullable_merge()["c"], Some(2_i64));
+    assert_eq!(probe_string_echo(), "ok");
+    assert_eq!(probe_nil_key()[&()], 1);
+    assert_eq!(probe_nested_nil()["x"], vec![()]);
+    assert_eq!(probe_paired(), vec![None::<i64>]);
+    assert_eq!(probe_paired_map()["x"], None::<i64>);
+    assert_eq!(probe_nils(), vec![()]);
+    assert_eq!(probe_nil_map().get("x"), Some(&()));
     assert_eq!(probe_wrapped(), 17);
     assert_eq!(probe_add(), 4);
     assert_eq!(probe_self()["answer"], 42);
@@ -435,6 +627,12 @@ fn main() {
     let store = Store::new(std::collections::HashMap::from([(1_i64, "one".to_owned())]));
     assert_eq!(store.read(1), "one");
     assert_eq!(store.maybe(2), None);
+    assert_eq!(store.explicit(1), "one");
+    assert_eq!(store.indirect(1), "one");
+    assert!(store.empty().is_empty());
+    assert_eq!(store.guard(1, true), "one");
+    assert_eq!(store.choose(2, 1, false), "one");
+    assert_eq!(store.optional(2), None);
     let labels = Labels::new(std::collections::HashMap::from([("one".to_owned(), 1_i64)]));
     assert_eq!(labels.read("one"), 1);
     assert_eq!(labels.maybe("two"), None);
@@ -474,6 +672,9 @@ fn main() {
     assert_eq!(article.id, 7);
     assert_eq!(Consumer::labels(), ["left", "right"]);
     assert_eq!(Consumer::optional_numbers(), [Some(1), None]);
+    assert_eq!(UseBox::forward(None), None);
+    assert_eq!(UseBox::forward(Some(42)), Some(42));
+    assert_eq!(UseBox::wrapped(), Some(42));
     assert_eq!(Consumer::number(), 42);
     assert_eq!(Consumer::text(), "hello");
     assert_eq!(Consumer::article(article).id, 7);
@@ -511,10 +712,42 @@ end
         "guarded.rb",
     ).unwrap();
     kt.push_str(&kotlin::emit_library_class_result(&guarded[0]).unwrap());
+    let by_case = parse_library_with_rbs(
+        br#"
+class ByCase
+  def initialize(h); @h=h; end
+  def lookup(k, fallback, mode)
+    case mode
+    when 1 then @h[k]
+    else
+      n = fallback
+      @h[n]
+    end
+  end
+end
+"#,
+        "class ByCase[K,V]\n def initialize: (Hash[K,V] h) -> void\n def lookup: (K k, K fallback, Integer mode) -> V\nend",
+        "by_case.rb",
+    ).unwrap();
+    kt.push_str(&kotlin::emit_library_class_result(&by_case[0]).unwrap());
     kt.push_str(
         r#"
 class Article(val id: Long)
 fun main() {
+    val empty: MutableList<Long?> = probeEmptyItems()
+    val entries: MutableMap<String, Long?> = probeEmptyEntries()
+    check(empty.isEmpty() && entries.isEmpty())
+    check(probeNullable() == null)
+    check(probeNullableMerge()["c"] == 2L)
+    check(probeStringEcho() == "ok")
+    check(probeNilKey()[null] == 1L)
+    check(probeNestedNil()["x"] == listOf(null))
+    val paired: MutableList<Long?> = probePaired()
+    val pairedMap: MutableMap<String, Long?> = probePairedMap()
+    check(paired == listOf(null))
+    check(pairedMap == mapOf("x" to null))
+    check(probeNils() == listOf(null))
+    check(probeNilMap() == mapOf("x" to null))
     check(probeWrapped() == 17L)
     check(probeAdd() == 4L)
     check(probeSelf()["answer"] == 42L)
@@ -527,9 +760,23 @@ fun main() {
     check(probeExplicit() == 23L)
     check(probeSeed() == 17L)
     check(probeKeyword() == 42L)
+    val byCase = ByCase(mutableMapOf(1L to "one"))
+    check(byCase.lookup(1L, 2L, 1L) == "one")
+    check(byCase.lookup(2L, 1L, 0L) == "one")
     val store = Store(mutableMapOf(1L to "one"))
     check(store.read(1L) == "one")
     check(store.maybe(2L) == null)
+    check(store.explicit(1L) == "one")
+    check(store.indirect(1L) == "one")
+    check(store.empty().isEmpty())
+    check(store.guard(1L, true) == "one")
+    check(store.guard(1L, false) == "one")
+    check(store.choose(1L, 2L, true) == "one")
+    check(store.choose(2L, 1L, false) == "one")
+    check(store.optional(2L) == null)
+    val nullable = Store(mutableMapOf<Long, String?>(1L to null))
+    check(nullable.explicit(1L) == null)
+    check(runCatching { nullable.explicit(2L) }.exceptionOrNull() is NoSuchElementException)
     val labels = Labels(mutableMapOf("one" to 1L))
     check(labels.read("one") == 1L)
     check(labels.maybe("two") == null)
@@ -562,6 +809,9 @@ fun main() {
     check(same === article)
     check(Consumer.labels() == listOf("left", "right"))
     check(Consumer.optionalNumbers() == listOf(1L, null))
+    check(UseBox.forward(null) == null)
+    check(UseBox.forward(42L) == 42L)
+    check(UseBox.wrapped() == 42L)
     check(Guarded(null).required() == "")
     check(Guarded("ok").required() == "ok")
     check(Consumer.number() == 42L)
@@ -717,6 +967,10 @@ fn constructors_reserve_trailing_arguments_and_match_nullable_patterns() {
             "42, tag: 0",
         ),
         ("Hash[Symbol, T] value", "value", "{tag: 42}"),
+        ("Array[T] value, T other", "value, other", "[], 42"),
+        ("T value, Array[T] other", "value, other", "42, []"),
+        ("Hash[String, T?] value, T other", "value, other", "{}, 42"),
+        ("Array[Array[T]] value, T other", "value, other", "[[]], 42"),
         ("value: T", "value:", "value: 42"),
         ("?value: T", "value: nil", "value: 42"),
         ("**T value", "**value", "tag: 42"),
@@ -734,6 +988,67 @@ fn constructors_reserve_trailing_arguments_and_match_nullable_patterns() {
             "{signature}"
         );
     }
+}
+
+#[test]
+fn rest_bindings_preserve_agreement_and_erase_conflicts() {
+    let classes = parse_library_with_rbs(
+        b"class Same\n def initialize(*items); @items = items; end\nend\nclass Use\n def self.ok; Same.new(1,2); end\n def self.mixed; Same.new(1, \"x\"); end\nend",
+        "class Same[T]\n def initialize: (*T items) -> void\nend\nclass Use\n def self.ok: () -> Same\n def self.mixed: () -> Same\nend",
+        "rest.rb",
+    ).unwrap();
+    for method in &classes[1].methods {
+        let expected = if method.name.as_str() == "ok" {
+            "Same[Integer]"
+        } else {
+            "Same[untyped]"
+        };
+        assert_eq!(print_ty(method.body.ty.as_ref().unwrap()), expected);
+    }
+}
+
+#[test]
+fn rust_nil_argument_with_no_other_evidence_keeps_the_fallback_type() {
+    let classes = parse_library_with_rbs(
+        b"class Maybe\n def initialize(x); @x=x; end\n def ok; true; end\nend\nclass Use\n def self.run; Maybe.new(nil).ok; end\nend",
+        "class Maybe[T]\n def initialize: (T? x) -> void\n def ok: () -> bool\nend\nclass Use\n def self.run: () -> bool\nend",
+        "nil.rb",
+    ).unwrap();
+    let code = rust::emit_library_classes(&classes).unwrap();
+    assert!(
+        code.contains("Maybe::<serde_json::Value>::new(None).ok()"),
+        "{code}"
+    );
+}
+
+#[test]
+fn rust_reports_constructor_helpers_that_require_an_instance() {
+    let classes = parse_library_with_rbs(
+        b"class Box\n def initialize(x); @x = convert(x); end\n def convert(x); previous; end\n def previous; @x; end\nend",
+        "class Box[T]\n def initialize: (T x) -> void\n def convert: (T x) -> T\n def previous: () -> T\nend",
+        "stateful.rb",
+    ).unwrap();
+    let error = rust::emit_library_classes(&classes).unwrap_err();
+    assert!(
+        error.contains("previous") && error.contains("initialize"),
+        "{error}"
+    );
+}
+
+#[test]
+fn rust_empty_generic_literals_have_a_type_when_only_the_size_is_used() {
+    let classes = parse_library_with_rbs(
+        b"class Box\n def initialize(x); @x=x; end\n def value; @x; end\nend\nclass Consumer\n def self.run; Box.new([]).value.size; end\n def self.run_map; Box.new({}).value.size; end\n def self.nested; Box.new({\"x\" => []}).value.size; end\nend",
+        "class Box[T]\n def initialize: (T x) -> void\n def value: () -> T\nend\nclass Consumer\n def self.run: () -> Integer\n def self.run_map: () -> Integer\n def self.nested: () -> Integer\nend",
+        "empty.rb",
+    ).unwrap();
+    let code = rust::emit_library_classes(&classes).unwrap();
+    assert_eq!(
+        code.matches("<Vec<serde_json::Value>>::new()").count(),
+        2,
+        "{code}"
+    );
+    assert!(code.contains("<std::collections::HashMap<"), "{code}");
 }
 
 #[test]
@@ -826,6 +1141,12 @@ fn constructors_keep_class_values_and_tuple_components() {
     for (param, declaration, arg, expected) in [
         ("T", "", "Widget", "Class[Widget]"),
         ("[T, String]", "[Integer, String] pair", "pair", "Integer"),
+        (
+            "{ value: T, name: String }",
+            "{ name: String, value: Integer } pair",
+            "pair",
+            "Integer",
+        ),
     ] {
         let args = if declaration.is_empty() { "" } else { "pair" };
         let ruby = format!(
@@ -954,6 +1275,12 @@ fn rust_does_not_apply_arguments_to_an_erased_class() {
     ).unwrap();
     let code = rust::emit_library_classes(&classes).unwrap();
     assert!(code.contains("fn make() -> Wrapper {"), "{code}");
+    // An external declaration has no generic Rust implementation here.
+    let caller_only = rust::emit_library_classes(&classes[1..]).unwrap();
+    assert!(
+        caller_only.contains("fn make() -> Wrapper {"),
+        "{caller_only}"
+    );
 }
 
 #[test]

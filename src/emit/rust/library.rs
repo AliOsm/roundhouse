@@ -179,7 +179,6 @@ pub fn emit_library_class(class: &LibraryClass) -> Result<String, String> {
         .methods
         .iter()
         .filter(|m| {
-            // A generic instance supplies the type arguments even for a constant body.
             binder.is_none() && matches!(m.receiver, MethodReceiver::Instance)
                 && m.name.as_str() != "initialize"
                 && !method_reads_self(&m.body)
@@ -214,6 +213,7 @@ pub fn emit_library_class(class: &LibraryClass) -> Result<String, String> {
         })
         .map(|m| m.name.as_str().to_string())
         .collect();
+    let helpers = if binder.is_some() { constructor_helpers(class)? } else { Default::default() };
 
     // `mutates_self` flag is filled by `analyze::mutates_self::propagate`
     // alongside the str_color pass in `emit/rust.rs`'s transform
@@ -258,10 +258,8 @@ pub fn emit_library_class(class: &LibraryClass) -> Result<String, String> {
         // Ruby field reads return owned values. The generated getter clones
         // a non-Copy field without consuming its receiver.
         let bounds = names.iter().enumerate().map(|(i, n)| {
-            let hash_key = ivars.iter().map(|(_, ty)| ty)
-                .chain(class.methods.iter().filter_map(|m| m.signature.as_ref()))
-                .any(|ty| ty.find_type(&|t| matches!(t, Ty::Hash { key, .. }
-                    if key.find_type(&|t| matches!(t, Ty::TypeParam { index, .. } if *index == i)).is_some())).is_some());
+            let hash_key = super::expr::current_emit_ctx()
+                .is_some_and(|ctx| ctx.generic_hash_keys.contains(&(class.name.clone(), i)));
             if hash_key { format!("{n}: Clone + Eq + std::hash::Hash") }
             else { format!("{n}: Clone") }
         }).collect::<Vec<_>>();
@@ -274,7 +272,7 @@ pub fn emit_library_class(class: &LibraryClass) -> Result<String, String> {
     if let Some(binder) = binder {
         let missing: Vec<_> = names.iter().enumerate().filter_map(|(index, n)| {
             let param = Ty::TypeParam { binder: binder.clone(), index };
-            (!ivars.iter().any(|(_, ty)| ty.find_type(&|t| t == &param).is_some())).then_some(*n)
+            (!ivars.iter().any(|(_, ty)| super::ty::rendered_contains(ty, &|t| t == &param))).then_some(*n)
         }).collect();
         if !missing.is_empty() {
             let mut field = String::from("_marker");
@@ -342,7 +340,19 @@ pub fn emit_library_class(class: &LibraryClass) -> Result<String, String> {
                 MethodReceiver::Instance => {
                     let is_static = static_method_names.contains(m.name.as_str());
                     let mutates = mutating_methods.contains(m.name.as_str());
-                    emit_instance_method(m, mutates, is_static, marker.as_deref(), &ivars)?
+                    let render = || emit_instance_method(m, mutates, is_static, marker.as_deref(), &ivars);
+                    if !helpers.is_empty() && m.name.as_str() == "initialize" {
+                        super::expr::with_constructor_helpers(helpers.clone(), render)?
+                    } else if let Some(alias) = helpers.get(m.name.as_str()) {
+                        let mut helper = m.clone();
+                        helper.name = crate::ident::Symbol::new(alias);
+                        let private = super::expr::with_constructor_helpers(helpers.clone(), || {
+                            emit_instance_method(&helper, false, true, marker.as_deref(), &ivars)
+                        })?;
+                        format!("{}\n{}", render()?, private.replacen("pub fn ", "fn ", 1))
+                    } else {
+                        render()?
+                    }
                 }
             };
             for line in body.lines() {
@@ -534,6 +544,97 @@ fn is_raise_only_body(body: &Expr) -> bool {
         ExprNode::Seq { exprs } if exprs.len() == 1 => is_raise_send(&exprs[0]),
         _ => false,
     }
+}
+
+/// A type argument used as a hash key requires Eq + Hash, including
+/// when a sibling constructor uses it as the key in another generic.
+pub(super) fn hash_key_parameters<'a>(
+    classes: impl Iterator<Item = &'a LibraryClass>,
+) -> crate::det::HashSet<(crate::ident::ClassId, usize)> {
+    fn collect_types<'a>(e: &'a Expr, types: &mut Vec<&'a Ty>) {
+        if let Some(ty) = &e.ty
+            && ty.contains_class_param()
+        {
+            types.push(ty);
+        }
+        e.node.for_each_child(&mut |c| collect_types(c, types));
+    }
+    let inputs: Vec<_> = classes.filter_map(|class| {
+        let binder = class.class_params()?;
+        let mut types = Vec::new();
+        for method in &class.methods {
+            types.extend(method.signature.as_ref());
+            collect_types(&method.body, &mut types);
+        }
+        Some((binder, types))
+    }).collect();
+    let mut keys = crate::det::HashSet::default();
+    loop {
+        let before = keys.len();
+        for (binder, types) in &inputs {
+            for index in 0..binder.names.len() {
+                let param = Ty::TypeParam { binder: (*binder).clone(), index };
+                let uses = |ty: &Ty| ty.find_type(&|t| t == &param).is_some();
+                let needs_hash = |t: &Ty| match t {
+                    Ty::Hash { key, .. } => uses(key),
+                    Ty::Class { id, args } => args.iter().enumerate()
+                        .any(|(i, a)| keys.contains(&(id.clone(), i)) && uses(a)),
+                    _ => false,
+                };
+                if types.iter().any(|ty| ty.find_type(&needs_hash).is_some()) {
+                    keys.insert((binder.owner.clone(), index));
+                }
+            }
+        }
+        if keys.len() == before { return keys; }
+    }
+}
+
+/// A generic method needs its receiver for type inference at ordinary
+/// call sites. Before Self exists, use a private associated function for
+/// each stateless helper reachable from initialize, including sibling calls.
+fn constructor_helpers(class: &LibraryClass) -> Result<crate::det::HashMap<String, String>, String> {
+    use crate::det::{HashMap, HashSet};
+    fn collect(e: &Expr, queue: &mut Vec<String>) -> bool {
+        match &*e.node {
+            ExprNode::Send { recv, method, args, block, .. }
+                if recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef)) =>
+            {
+                queue.push(method.as_str().to_owned());
+                let mut stateful = false;
+                for child in args.iter().chain(block.iter()) {
+                    stateful |= collect(child, queue);
+                }
+                stateful
+            }
+            ExprNode::SelfRef | ExprNode::Ivar { .. } => true,
+            _ => {
+                let mut stateful = matches!(&*e.node, ExprNode::Assign { target: LValue::Ivar { .. }, .. });
+                e.node.for_each_child(&mut |c| stateful |= collect(c, queue));
+                stateful
+            }
+        }
+    }
+
+    let methods: HashMap<_, _> = class.methods.iter()
+        .filter(|m| m.receiver == MethodReceiver::Instance)
+        .map(|m| (m.name.as_str(), m)).collect();
+    let mut helpers = HashMap::default();
+    let Some(init) = methods.get("initialize") else { return Ok(helpers) };
+    let mut occupied: HashSet<_> = class.methods.iter().map(|m| m.name.as_str().to_owned()).collect();
+    let mut queue = Vec::new();
+    collect(&init.body, &mut queue);
+    while let Some(key) = queue.pop() {
+        let Some(method) = methods.get(key.as_str()) else { continue };
+        if helpers.contains_key(&key) { continue; }
+        if key == "initialize" || collect(&method.body, &mut queue) {
+            return Err(format!("{}#initialize calls {key} before its instance is available", class.name.0.as_str()));
+        }
+        let mut alias = format!("__rh_constructor_{key}");
+        while !occupied.insert(alias.clone()) { alias.push('_'); }
+        helpers.insert(key, alias);
+    }
+    Ok(helpers)
 }
 
 /// Static-method probe: returns `true` when the method body

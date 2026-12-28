@@ -46,6 +46,7 @@ pub struct EmitCtx {
     /// Generic declarations, with aliases for singleton methods sharing
     /// the Rust inherent-method namespace with an instance method.
     pub generic_classes: HashMap<String, HashMap<String, String>>,
+    pub generic_hash_keys: HashSet<(crate::ident::ClassId, usize)>,
     pub enclosing_class: RefCell<String>,
 
     /// Cross-LC class-method registry: `(ClassName, method) →
@@ -106,6 +107,7 @@ pub struct EmitCtx {
     /// they compile inside `pub fn new` (no instance yet) and read
     /// as the cleaner Rust form generally.
     pub static_methods: RefCell<HashSet<String>>,
+    pub constructor_helpers: RefCell<HashMap<String, String>>,
 
     /// Field names of the struct being constructed by the currently-
     /// emitting `pub fn new`. Empty outside constructor scope. The
@@ -251,6 +253,7 @@ impl EmitCtx {
         for (class, aliases) in &self.generic_classes {
             out.generic_classes.entry(class.clone()).or_insert_with(|| aliases.clone());
         }
+        out.generic_hash_keys.extend(self.generic_hash_keys.iter().cloned());
         out.global_mutating_methods.extend(self.global_mutating_methods.iter().cloned());
         out
     }

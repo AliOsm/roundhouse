@@ -33,7 +33,53 @@ pub(super) fn coerce_arg_for_class_method(method: &str, idx: usize, arg: &Expr) 
     let Some(param_ty) = param_ty else {
         return emit_expr(arg);
     };
+    // A sibling method shares the enclosing class's rigid parameters.
+    // An empty literal must keep those parameters instead of rebinding T.
+    if param_ty.contains_class_param() {
+        return generic_value(arg, &param_ty);
+    }
     coerce_arg_for_param_ty(arg, &param_ty)
+}
+
+/// A generic field owns its value, even when the substituted type is
+/// String. Use the complete receiver binding for nullable and nested slots.
+pub(in crate::emit::rust::expr) fn generic_value(arg: &Expr, storage: &crate::ty::Ty) -> String {
+    use crate::ty::Ty;
+    if is_option_ty(storage) {
+        if matches!(&*arg.node, ExprNode::Lit { value: Literal::Nil }) {
+            return "None".to_string();
+        }
+        if !arg.ty.as_ref().is_some_and(is_option_ty) {
+            return format!("Some({})", generic_value(arg, peel_nil(storage)));
+        }
+    }
+    if matches!(arg.ty, Some(Ty::Str | Ty::Sym)) && storage.is_stringish() {
+        return format!("({}).to_string()", emit_expr(arg));
+    }
+    if matches!(&*arg.node, ExprNode::Ivar { .. }) {
+        return format!("({}).clone()", emit_expr(arg));
+    }
+    match (&*arg.node, storage) {
+        (ExprNode::Hash { entries, .. }, Ty::Hash { key, value }) => {
+            if entries.is_empty() {
+                return format!("<{}>::new()", super::super::super::ty::rust_ty(storage));
+            }
+            let pairs = entries.iter().map(|(k, v)| {
+                format!("({}, {})", generic_value(k, key), generic_value(v, value))
+            }).collect::<Vec<_>>();
+            format!("std::collections::HashMap::from([{}])", pairs.join(", "))
+        }
+        (ExprNode::Array { elements, .. }, Ty::Array { elem }) => {
+            if elements.is_empty() {
+                return format!("<{}>::new()", super::super::super::ty::rust_ty(storage));
+            }
+            super::super::literal::emit_owned_array(elements, arg.ty.as_ref(), elem)
+        }
+        // A nil-only slot stores unit. Only a nullable slot uses None.
+        (ExprNode::Lit { value: Literal::Nil }, Ty::Nil) => "()".to_string(),
+        _ if storage.contains_class_param() => emit_expr(arg),
+        _ => coerce_arg_for_param_ty(arg, storage),
+    }
 }
 
 /// Core callee-back-propagation coercion: given an arg's `Expr` and
@@ -53,39 +99,9 @@ pub(super) fn coerce_arg_for_class_method(method: &str, idx: usize, arg: &Expr) 
 ///    String-producing source (Var/Send/Ivar) → `&(raw)`.
 pub(crate) fn coerce_arg_for_param_ty(arg: &Expr, param_ty: &crate::ty::Ty) -> String {
     use crate::ty::Ty;
-    // Generic fields store the owned Ruby string. Inferring T as &str
-    // from a literal would make Box.new("x").value return a borrow.
     if param_ty.contains_class_param() {
-        if is_option_ty(param_ty) {
-            if matches!(&*arg.node, ExprNode::Lit { value: Literal::Nil }) {
-                return "None".to_string();
-            }
-            if !arg.ty.as_ref().is_some_and(is_option_ty) {
-                return format!("Some({})", coerce_arg_for_param_ty(arg, peel_nil(param_ty)));
-            }
-        }
-        // A bare T bound to Ruby nil has the unit type, not Option<_>.
-        if matches!(param_ty, Ty::TypeParam { .. }) && matches!(&*arg.node, ExprNode::Lit { value: Literal::Nil }) {
-            return "()".to_string();
-        }
-        if matches!(arg.ty, Some(Ty::Str | Ty::Sym)) {
-            return format!("({}).to_string()", emit_expr(arg));
-        }
-        // A constructor takes ownership. Reading through &self cannot
-        // move a field of an arbitrary (potentially non-Copy) type.
-        if matches!(&*arg.node, ExprNode::Ivar { .. }) {
-            return format!("({}).clone()", emit_expr(arg));
-        }
-        if let ExprNode::Hash { entries, .. } = &*arg.node
-            && let Some(actual) = &arg.ty
-            && let Some(Ty::Hash { key, value }) = param_ty.argument_storage_type(actual)
-        {
-            return super::super::literal::render_hash(entries, Some(((*key).clone(), (*value).clone())));
-        }
-        if let ExprNode::Array { elements, .. } = &*arg.node {
-            let elem_ty = match param_ty { Ty::Array { elem } => elem.as_ref(), _ => param_ty };
-            return super::super::literal::emit_owned_array(elements, arg.ty.as_ref(), elem_ty);
-        }
+        let storage = arg.ty.as_ref().and_then(|actual| param_ty.argument_storage_type(actual));
+        return generic_value(arg, storage.as_ref().unwrap_or(param_ty));
     }
     // Bare `nil` into an Untyped/Value param is JSON null, not
     // `Option::None` (AssociationReflection.new(name, nil) — #832).

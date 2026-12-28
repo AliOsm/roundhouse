@@ -199,7 +199,7 @@ pub(super) fn emit_owned_array(elements: &[Expr], ty: Option<&crate::ty::Ty>, pa
     // An explicit T? already wraps each argument in coerce_arg_for_param_ty.
     // Only infer optionality from the literal for an unconstrained element.
     let optional = super::util::is_option_ty(param).then(|| param.clone());
-    render_array(elements, ty, optional, &|e| coerce_arg_for_param_ty(e, param))
+    render_array(elements, ty, optional, &|e| super::send::generic_value(e, param))
 }
 
 fn render_array(

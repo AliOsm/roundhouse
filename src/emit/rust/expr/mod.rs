@@ -458,6 +458,15 @@ pub(super) fn render_self_literal() -> String {
     }
 }
 
+pub(super) fn with_constructor_helpers<F, R>(helpers: crate::det::HashMap<String, String>, f: F) -> R
+where F: FnOnce() -> R {
+    let ctx = current_emit_ctx().expect("constructor helpers outside emit context");
+    let prev = ctx.constructor_helpers.replace(helpers);
+    let result = f();
+    ctx.constructor_helpers.replace(prev);
+    result
+}
+
 /// Run `f` with `methods` registered as the current class's static-
 /// method set. Used by `library.rs::emit_library_class` to scope the
 /// static-method dispatch decision to the impl block being rendered.

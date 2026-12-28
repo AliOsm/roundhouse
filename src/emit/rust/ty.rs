@@ -9,6 +9,33 @@
 
 use crate::ty::Ty;
 
+// Keep traversal in sync with the class-argument erasure in rust_ty.
+pub(super) fn retains_class_args(id: &crate::ident::ClassId) -> bool {
+    let name = id.0.as_str();
+    let short = name.rsplit("::").next().unwrap_or(name);
+    // External and erased declarations keep the original bare type.
+    // Only a class emitted with a binder can accept Rust type arguments.
+    name != "Time" && super::expr::current_emit_ctx()
+        .is_none_or(|ctx| ctx.generic_classes.contains_key(short))
+}
+
+pub(super) fn rendered_contains(ty: &Ty, matches: &dyn Fn(&Ty) -> bool) -> bool {
+    if matches(ty) { return true; }
+    match ty {
+        Ty::Class { id, args } => retains_class_args(id) && args.iter().any(|t| rendered_contains(t, matches)),
+        Ty::Array { elem } => rendered_contains(elem, matches),
+        Ty::Hash { key, value } => rendered_contains(key, matches) || rendered_contains(value, matches),
+        Ty::Tuple { elems } => elems.iter().any(|t| rendered_contains(t, matches)),
+        Ty::Union { variants } if !ty.is_stringish() && variants.len() == 2 => {
+            match (&variants[0], &variants[1]) {
+                (Ty::Nil, other) | (other, Ty::Nil) => rendered_contains(other, matches),
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
 pub fn rust_ty(ty: &Ty) -> String {
     match ty {
         Ty::Int => "i64".to_string(),
@@ -81,9 +108,7 @@ pub fn rust_ty(ty: &Ty) -> String {
             // The RBS sidecar may apply arguments to a class emitted
             // without a binder (e.g. unsupported variance). Preserve the
             // existing bare type for those declarations.
-            if args.is_empty() || super::expr::current_emit_ctx().is_some_and(|ctx|
-                ctx.global_class_methods.contains_key(short) && !ctx.generic_classes.contains_key(short))
-            {
+            if args.is_empty() || !retains_class_args(id) {
                 short.to_string()
             } else {
                 format!("{short}<{}>", args.iter().map(rust_ty).collect::<Vec<_>>().join(", "))

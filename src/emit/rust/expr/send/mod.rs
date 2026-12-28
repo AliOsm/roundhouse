@@ -13,6 +13,7 @@ mod index;
 mod ops;
 
 pub(crate) use coerce::{coerce_arg_for_param_ty, value_container_literal};
+pub(super) use coerce::generic_value;
 pub(super) use coerce::{cast_via_value_for_union, coerce_arg_for_field_ty, into_value};
 
 use coerce::coerce_arg_for_class_method;
@@ -228,7 +229,12 @@ pub(super) fn emit_send(
     });
     let class_key = class_alias.as_ref().map(|_| format!("self.{method}"));
     let effective_method = class_key.as_deref().unwrap_or(&effective_method);
-    let rewritten_method = class_alias.map(|name| super::util::sanitize_ident(&name)).unwrap_or(rewritten_method);
+    let constructor_alias = if recv.is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef))
+    {
+        super::current_emit_ctx().and_then(|ctx| ctx.constructor_helpers.borrow().get(method).cloned())
+    } else { None };
+    let rewritten_method = constructor_alias.as_ref().or(class_alias.as_ref())
+        .map(|name| super::util::sanitize_ident(name)).unwrap_or(rewritten_method);
     let args_s: Vec<String> = args.iter().map(emit_expr).collect();
     // Free functions / module functions (Inflector.pluralize → bare
     // pluralize() in the inflector module). Implicit-self bare calls
@@ -271,6 +277,9 @@ pub(super) fn emit_send(
                 }
                 return format!("crate::errors_ext::raise_class({:?}, {msg})", raised_class_name(path));
             }
+        }
+        if constructor_alias.is_some() {
+            return format!("Self::{rewritten_method}({})", args_s.join(", "));
         }
         return format!("{}({})", rewritten_method, args_s.join(", "));
     }
@@ -361,7 +370,7 @@ pub(super) fn emit_send(
     // The same routing applies unconditionally inside class methods
     // (`def self.X` bodies): Ruby's `self` *is* the class there, so
     // every `self.method(args)` is class-level dispatch.
-    if matches!(&*r.node, ExprNode::SelfRef) && (is_static_method(method) || in_class_method()) {
+    if matches!(&*r.node, ExprNode::SelfRef) && (constructor_alias.is_some() || is_static_method(method) || in_class_method()) {
         // Callee-back-propagation: when the callee's declared param[i]
         // is `Hash<K, V>` and the arg expression is a Var whose
         // `local_var_ty` is a different `Hash<K', V'>` (or
@@ -486,7 +495,20 @@ pub(super) fn emit_send(
             for (i, _) in param_tys.iter().enumerate() {
                 match (effective_args.get(i).and_then(Option::as_ref), param_tys.get(i)) {
                     // Caller-supplied arg: apply per-param coercion.
-                    (Some(a), Some(pt)) => out.push(coerce_arg_for_param_ty(a, pt)),
+                    (Some(a), Some(pt)) => {
+                        let receiver = if method == "new" && matches!(&*r.node, ExprNode::Const { .. }) {
+                            outer_ty
+                        } else {
+                            r.ty.as_ref()
+                        };
+                        if let Some(bound @ crate::ty::Ty::Class { id, args }) = receiver
+                            && !args.is_empty() && pt.class_binder(id).is_some()
+                        {
+                            out.push(generic_value(a, &pt.subst_self(bound)));
+                        } else {
+                            out.push(coerce_arg_for_param_ty(a, pt));
+                        }
+                    }
                     // Missing trailing arg: prefer the source-level
                     // default (e.g. Ruby `omission: "..."`) when the
                     // collected registry has one for this position;
@@ -548,7 +570,18 @@ pub(super) fn emit_send(
     } else {
         args_s
     };
-    let recv_s = emit_send_recv(r);
+    let mut recv_s = emit_send_recv(r);
+    // No value constrains T in Maybe.new(nil). Make the inferred fallback
+    // explicit when a chained call also supplies no expected result type.
+    if method == "new" && matches!(&*r.node, ExprNode::Const { .. })
+        && let Some(crate::ty::Ty::Class { id, args }) = outer_ty
+        && args.iter().any(|a| matches!(a, crate::ty::Ty::Untyped))
+        && id.0.as_str().rsplit("::").next() == Some(recv_s.as_str())
+        && super::current_emit_ctx().is_some_and(|c| c.generic_classes.contains_key(&recv_s))
+    {
+        let types = args.iter().map(super::super::ty::rust_ty).collect::<Vec<_>>();
+        recv_s.push_str(&format!("::<{}>", types.join(", ")));
+    }
     // Static method dispatch — `Type.method(args)` in Ruby becomes
     // `Type::method(args)` in Rust when the receiver is a Const
     // (class/module reference). The `.` form binds to a value
