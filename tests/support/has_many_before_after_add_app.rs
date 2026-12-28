@@ -392,6 +392,66 @@ end
 "##)
 }
 
+/// The adds a relation makes when it finds none, `replace`, and an owner of no known type.
+pub const FOUND_EXPECTED: &str = r##"foc miss: before "f1" false true 0; after f1 true true 1
+foc hit: 
+foc!: before "f2" false true 1; after f2 true true 2
+foi: before "f3" false true 2; after f3 false true 3
+cof: before "f4" false true 3; after f4 true true 4
+where foc: before "w1" false true 4; after w1 true true 5
+where foc!: before "w2" false true 5; after w2 true true 6
+where foi: before "w3" false true 6; after w3 false true 7
+["f1", "f2", "f4", "w1", "w2"]
+two: before "o" true false 1; after o true true 2
+["t", "o"]
+replace: before "r" true false 0; after r true true 1
+["r"]
+untyped: before "ub" false true 1; after ub true true 2
+untyped plain: before "up" false true 2; after up true true 3
+"##;
+
+pub fn found_app() -> emit_and_run::Overlay {
+    near_app().write("app/models/probe.rb", r##"class Probe
+  def self.show(label, list)
+    yield
+    puts "#{label}: #{list.drain}"
+  rescue StandardError => e
+    puts "#{label}: #{list.drain} raised #{e.class}"
+  end
+
+  def self.run
+    p = Playlist.create!(name: "a")
+    show("foc miss", p) { p.tracks.find_or_create_by(title: "f1") }
+    show("foc hit", p) { p.tracks.find_or_create_by(title: "f1") }
+    show("foc!", p) { p.tracks.find_or_create_by!(title: "f2") }
+    show("foi", p) { p.tracks.find_or_initialize_by(title: "f3") }
+    show("cof", p) { p.tracks.create_or_find_by(title: "f4") }
+    show("where foc", p) { p.tracks.where(title: "w1").first_or_create }
+    show("where foc!", p) { p.tracks.where(title: "w2").first_or_create! }
+    show("where foi", p) { p.tracks.where(title: "w3").first_or_initialize }
+    puts Track.where(playlist_id: p.id).order(:id).map(&:title).inspect
+    q = Playlist.create!(name: "q")
+    t = q.tracks.create!(title: "t")
+    q.drain
+    q = Playlist.find(q.id)
+    q.tracks.to_a
+    o = Track.create!(title: "o")
+    show("two", q) { q.tracks = [t, o] }
+    puts Track.where(playlist_id: q.id).order(:id).map(&:title).inspect
+    r = Track.create!(title: "r")
+    show("replace", q) { q.tracks.replace([r]) }
+    puts Track.where(playlist_id: q.id).order(:id).map(&:title).inspect
+    show("untyped", q) { Probe.any(q).tracks.create!(title: "u") { |track| track.title = "ub" } }
+    show("untyped plain", q) { Probe.any(q).tracks.create!(title: "up") }
+  end
+
+  def self.any(value)
+    [value, 1].first
+  end
+end
+"##)
+}
+
 /// A controller's own spellings of the add, whose attributes are its permitted params.
 pub fn controller_app(create: &str) -> emit_and_run::Overlay {
     emit_and_run::real_blog()

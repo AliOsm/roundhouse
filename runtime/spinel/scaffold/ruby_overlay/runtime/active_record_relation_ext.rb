@@ -476,7 +476,7 @@ module ActiveRecord
       merged = merged.merge(attrs) if attrs.is_a?(Hash)
       rec = @model.new(merged)
       yield(rec) if block_given?
-      rec
+      add_in_list(rec)
     end
 
     def extending(*modules, &block)
@@ -1710,6 +1710,13 @@ module ActiveRecord
         return conditions.map { |c| _create_through_assoc(c, bang, &block) }
       end
       refuse_unsaved_owner
+      # Not `build`, whose record is added before it is saved: the save runs this association's callbacks around itself.
+      if @__assoc_owner && @__assoc_name && @__assoc_owner.respond_to?(:"__own_#{@__assoc_name}")
+        rec = @__assoc_owner.public_send(:"__own_#{@__assoc_name}", @model.new(scope_attributes.merge(conditions || {})))
+        yield rec if block
+        save_in_list(rec, bang)
+        return rec
+      end
       rec = build(conditions, &block)
       saved = false
       rec.instance_variable_set(:@__rh_creating_through_assoc, [@__assoc_owner, @__assoc_name]) if @__assoc_owner && @__assoc_name

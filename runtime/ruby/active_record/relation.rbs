@@ -346,6 +346,7 @@ module ActiveRecord
     def list_owner: () -> Base?
     def list_name: () -> Symbol?
     def save_in_list: (Base record, bool bang) -> bool
+    def add_in_list: (Base record) -> Base
     def hold_in_list: (Base record) -> void
     def _inversed_from: (Base owner, Symbol name) -> Relation
     def _merged_with_held: (Base owner, Array[Base]? held) -> (Relation | Array[Base])

@@ -80,3 +80,10 @@ fn the_adds_beside_them_are_as_rails() {
     run.assert_passes();
     assert!(run.stdout.contains(has_many_before_after_add_app::NEAR_EXPECTED), "{}", run.stdout);
 }
+
+#[test]
+fn the_adds_of_a_relation_that_finds_none_run_them() {
+    let run = has_many_before_after_add_app::found_app().run_ruby(has_many_before_after_add_app::SCRIPT);
+    run.assert_passes();
+    assert!(run.stdout.contains(has_many_before_after_add_app::FOUND_EXPECTED), "{}", run.stdout);
+}

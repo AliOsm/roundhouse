@@ -41,14 +41,20 @@ pub fn apply_create_block_inline(app: &mut App) -> Vec<Diagnostic> {
         .collect();
     let models: crate::det::HashSet<crate::ident::ClassId> = app.models.iter().map(|m| m.name.clone()).collect();
     if called_back.is_empty() {
-        super::for_each_hook_body(app, &mut |body| rewrite_create_block(body, &models, &|_| None, &mut diags));
+        super::for_each_hook_body(app, &mut |body| rewrite_create_block(body, &models, &|_| None, &|_| false, &mut diags));
         return diags;
     }
     let scopes: crate::det::HashSet<Symbol> = app.models.iter().flat_map(|m| m.scopes().map(|s| s.name.clone())).collect();
     let narrows = |hop: &Symbol| crate::catalog::is_relation_builder_name(hop.as_str()) || scopes.contains(hop);
     super::for_each_owned_hook_body(app, &mut |class, body| {
         let adder = |recv: &Expr| association_owner(recv, class, &called_back, &narrows);
-        rewrite_create_block(body, &models, &adder, &mut diags)
+        let unknown = |recv: &Expr| {
+            matches!(&*recv.node, ExprNode::Send { recv: Some(owner), method, args, .. }
+                if args.is_empty()
+                    && !matches!(owner.ty.as_ref().map(Ty::peel_nilable), Some(Ty::Class { id, .. }) if models.contains(id))
+                    && called_back.iter().any(|(_, name)| name == method.as_str()))
+        };
+        rewrite_create_block(body, &models, &adder, &unknown, &mut diags)
     });
     diags
 }
@@ -100,10 +106,11 @@ fn rewrite_create_block(
     expr: &mut Expr,
     models: &crate::det::HashSet<crate::ident::ClassId>,
     adder: &dyn Fn(&Expr) -> Option<(Expr, String)>,
+    unknown: &dyn Fn(&Expr) -> bool,
     diags: &mut Vec<Diagnostic>,
 ) {
     expr.node
-        .for_each_child_mut(&mut |c| rewrite_create_block(c, models, adder, diags));
+        .for_each_child_mut(&mut |c| rewrite_create_block(c, models, adder, unknown, diags));
     let recognized = matches!(
         &*expr.node,
         ExprNode::Send { method, block: Some(_), .. }
@@ -124,6 +131,14 @@ fn rewrite_create_block(
     );
     if !matches {
         diags.push(residue(expr, "block is not a single-param lambda"));
+        return;
+    }
+    // Inlined, the record would be added where it is built: with no type for its owner, nothing can add it after the block.
+    if let ExprNode::Send { recv: Some(recv), .. } = &*expr.node
+        && adder(recv).is_none()
+        && unknown(recv)
+    {
+        diags.push(residue(expr, "the association runs callbacks and its owner has no type"));
         return;
     }
     let span = expr.span;

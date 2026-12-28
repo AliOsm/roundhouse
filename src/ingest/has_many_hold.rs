@@ -414,6 +414,10 @@ fn with_add_callbacks(
 fn kept_by_writer(writer: &str, n: &str) -> String {
     let all = format!("      @__held_{n} = nil\n      records.each {{ |record| __push_{n}(record) }}\n");
     assert!(writer.contains(&all), "the writer's new-owner branch moved");
+    // What a callback reads of the association no longer has the records just removed.
+    let adds = "      records.each do |record|\n        next if !record.new_record? && current";
+    assert!(writer.contains(adds), "the writer's adds moved");
+    let writer = writer.replacen(adds, &format!("      @{n}_loaded = false\n{adds}"), 1);
     writer.replacen(
         &all,
         &format!(
@@ -497,6 +501,8 @@ pub(crate) fn expand(app: &mut App) {
     // holds what it's handed, and the writer pushes through `__push_<name>`.
     let mut assigned = super::has_one_write::assigned_names(app);
     assigned.extend(attribute_keys(app));
+    // `owner.items.replace(records)` is the same writer (`lower::scope_chain`).
+    assigned.extend(called_names(app, "replace"));
     let mut used = used_names(app);
     used.extend(assigned.iter().cloned());
     used.extend(names_in_callbacks(app));

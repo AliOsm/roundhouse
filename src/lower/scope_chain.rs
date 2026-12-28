@@ -7892,6 +7892,16 @@ fn rewrite_send_to_one(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Optio
                     return None;
                 }
                 // Not with the seeds below: they refuse a scoped association, and `<<` takes nothing of its scope.
+                if aargs.is_empty() && block.is_none() && method.as_str() == "replace" && args.len() == 1 {
+                    let owner = match &*ir.node {
+                        ExprNode::SelfRef => ctx.instance_self.clone(),
+                        _ => assoc_read_target(ir, aname, ctx.assocs).and_then(|(owner, _, _)| owner),
+                    };
+                    if owner.is_some_and(|m| ctx.assocs.has_many_held.contains(&(m, aname.clone()))) {
+                        *expr = put(span, Some(ir.clone()), Symbol::from(format!("{aname}=")), args.clone(), None, false);
+                        return None;
+                    }
+                }
                 if aargs.is_empty()
                     && block.is_none()
                     && ((method.as_str() == "<<" && args.len() == 1) || (matches!(method.as_str(), "push" | "append" | "concat") && !args.is_empty()))

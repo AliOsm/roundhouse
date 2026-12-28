@@ -3188,6 +3188,12 @@ module ActiveRecord
     # Save `record`, created through this record's has_many `name`, and
     # answer whether it was. A model with a has_many `through:` a join
     # answers it (generated): that list saves the join's row too.
+    # A record built through this owner's has_many `name` and not saved: a model whose association runs callbacks on an add
+    # overrides it.
+    def _add_in_list(_name, _record)
+      nil
+    end
+
     def _save_in_list(name, record, bang)
       record.save! if bang
       bang || record.save
