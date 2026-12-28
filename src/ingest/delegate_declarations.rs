@@ -270,6 +270,7 @@ impl<'a> DelegateEligibility<'a> {
             let all = class_side
                 && is_constant_target(declaration.target.as_str())
                 && super::operator_forwarder("", method.as_str()).is_none()
+                && !matches!(method.as_str(), "!" | "~" | "+@" | "-@")
                 && !method.as_str().ends_with('=');
             let Some((block, arity)) = (match class_shape {
                 _ if all => Some((false, 0)),
