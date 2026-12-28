@@ -478,8 +478,23 @@ fn value_source(value: &serde_yaml_ng::Value, depth: usize, sources: &[String], 
 /// or refuses one that where it stands would be no scalar, or another.
 fn erb_source(text: &str, tag: &serde_yaml_ng::value::Tag, sources: &[String]) -> Option<String> {
     let read = |text: &str, breaks: &str, quoted: bool| format!("RoundhouseJsonColumn.fixture_scalar({text}, {breaks:?}, {quoted})");
+    // YAML folds a line separator beside a blank, which another tag may write.
+    let beside_blank = |idx: usize| {
+        let blank = |c: Option<char>| c.is_some_and(char::is_whitespace);
+        text.split_once(&erb_slot(idx)).is_some_and(|(before, after)| {
+            let tag_before = (0..sources.len()).any(|other| before.ends_with(&erb_slot(other)));
+            tag_before || after.starts_with(ERB_SLOT) || blank(before.chars().next_back()) || blank(after.chars().next())
+        })
+    };
     let quoted = |breaks: &str| {
-        let sources: Vec<String> = sources.iter().map(|source| read(&format!("({source}).to_s"), breaks, true)).collect();
+        let sources: Vec<String> = sources
+            .iter()
+            .enumerate()
+            .map(|(idx, source)| {
+                let separators = if beside_blank(idx) { "\u{2028}\u{2029}" } else { "" };
+                read(&format!("({source}).to_s"), &format!("{breaks}{separators}"), true)
+            })
+            .collect();
         interpolated_source(text, &sources)
     };
     if *tag == yaml::ERB_PLAIN {

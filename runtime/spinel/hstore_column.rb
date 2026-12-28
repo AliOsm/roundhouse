@@ -52,8 +52,9 @@ module RoundhouseJsonColumn
   def self.fixture_scalar(text, breaks, quoted)
     text = text.encoding == Encoding::BINARY ? text.dup.force_encoding(Encoding::UTF_8) : text.encode(Encoding::UTF_8)
     clear = text.valid_encoding? && "#{breaks}\n\r\u0085".each_char.none? { |char| text.include?(char) }
-    # (kept as they are between two characters, and folded beside a blank)
-    clear &&= !text.match?(/(\A|[\s\u2028\u2029])[\u2028\u2029]|[\u2028\u2029](\s|\z)/)
+    # (a line separator is folded beside a blank, and at the ends of a scalar without quotes)
+    clear &&= !text.match?(/[\s\u2028\u2029][\u2028\u2029]|[\u2028\u2029]\s/)
+    clear &&= quoted || !text.match?(/\A[\u2028\u2029]|[\u2028\u2029]\z/)
     return text if quoted && clear
     if clear
       text = text.strip
