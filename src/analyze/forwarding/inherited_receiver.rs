@@ -31,8 +31,7 @@ pub(super) fn harmless_methods(
     if let Some(receiver) = hook.params.first().map(|param| &param.name) {
         // `child = Other`: what it is called on is no longer the new class.
         let (written, bound) = local_writes(hook, receiver);
-        let plain = |param: &crate::dialect::Param| !param.rest && !param.keyword && !param.forwarding;
-        if !written.is_empty() || bound || hook.params.len() != 1 || !hook.params.iter().all(plain) || passes_another(app) {
+        if !written.is_empty() || bound {
             return called;
         }
         for expr in hook.params.iter().filter_map(|param| param.default.as_ref()).chain([&hook.body]) {
@@ -58,7 +57,7 @@ pub(super) fn harmless_methods(
             !runs || (method.visibility == MethodVisibility::Public && !code.any(hands_over_self) && !changes_lookup(method, context))
         });
         // Ruby's own answers where the family defines none: another class's `name` is not what `child.name` runs.
-        harmless && (answered || (CLASS_READS.contains(&name.as_str()) && core_answers(app, index, context, name)))
+        harmless && (answered || (CLASS_READS.contains(&name.as_str()) && given_the_class(app, hook) && core_answers(app, index, context, name)))
     });
     called
 }
@@ -70,9 +69,18 @@ fn core_answers(app: &App, index: &SourceContractIndex<'_>, context: &Constructo
     let core = |name: &str| CLASS_ANCESTORS.contains(&name.trim_start_matches("::"));
     let mut touched = app.module_mixins.iter().any(|mixin| core(mixin.target.as_str()))
         || super::classes(app).any(|class| {
-            core(class.name.0.as_str()) && (!class.methods.is_empty() || class.includes().next().is_some() || class.has_calls() || !class.conditional_definitions.is_empty())
+            class.constants.iter().any(|(_, value)| acts_on_core(value) || spelling(value).is_some_and(|name| core(&name)))
+                || core(class.name.0.as_str()) && (!class.methods.is_empty() || class.includes().next().is_some() || class.has_calls() || !class.conditional_definitions.is_empty())
         });
     crate::lower::for_each_owned_hook_body_ref(app, &mut |_, body| touched = touched || acts_on_core(body));
+    fn in_program(items: &[crate::app::ProgramItem]) -> bool {
+        items.iter().any(|item| match item {
+            crate::app::ProgramItem::Statement(expr) => acts_on_core(expr),
+            crate::app::ProgramItem::Branch { condition, then_items, else_items, .. } => acts_on_core(condition) || in_program(then_items) || in_program(else_items),
+            _ => false,
+        })
+    }
+    touched = touched || app.boot_program.iter().any(acts_on_core) || app.file_programs.iter().any(|program| in_program(&program.items));
     !touched
         && !super::methods(app).any(|(class, method)| {
             method.name == *name
@@ -85,28 +93,32 @@ fn core_answers(app: &App, index: &SourceContractIndex<'_>, context: &Constructo
         })
 }
 
-/// `Class.include(Names)`, `Object.class_eval { … }`, `Module.send(:alias_method, …)`, and one bound to be called later. Not any
-/// call: `Kernel.warn` and `Object.const_get` change nothing of the class.
+/// `Class.include(Names)`, `Object.class_eval { … }`, `Module.send(:alias_method, …)`, `&Class.method(:include)`, or another
+/// name for such a class. Not any call: `Kernel.warn` and `Object.const_get` change nothing of the class.
 fn acts_on_core(expr: &Expr) -> bool {
-    if let ExprNode::Send { recv: Some(recv), method, .. } = &*expr.node
-        && spelling(recv).is_some_and(|name| CLASS_ANCESTORS.contains(&name.trim_start_matches("::")))
-        && (lookup_primitive(method.as_str())
-            || method.as_str().starts_with("attr")
+    let core = |expr: &Expr| spelling(expr).is_some_and(|name| CLASS_ANCESTORS.contains(&name.trim_start_matches("::")));
+    let changes = |method: &str| {
+        lookup_primitive(method)
+            || method.starts_with("attr")
             || matches!(
-                method.as_str(),
+                method,
                 "private" | "public" | "protected" | "module_function" | "refine" | "using" | "singleton_class" | "private_class_method"
-                    | "public_class_method" | "method" | "public_method" | "tap" | "then" | "yield_self" | "instance_variable_set"
-            ))
-    {
-        return true;
-    }
-    let mut found = false;
+                    | "public_class_method" | "method" | "public_method" | "tap" | "then" | "yield_self" | "instance_variable_set" | "eval"
+            )
+    };
+    let here = match &*expr.node {
+        ExprNode::Send { recv: Some(recv), method, .. } => core(recv) && changes(method.as_str()),
+        ExprNode::MethodRef { recv: Some(recv), name } => core(recv) && changes(name.as_str()),
+        ExprNode::Assign { value, .. } => core(value),
+        _ => false,
+    };
+    let mut found = here;
     expr.node.for_each_child(&mut |child| found = found || acts_on_core(child));
     found
 }
 
-/// Whether some `inherited` hands its ancestors' hook something other than the class it was given.
-fn passes_another(app: &App) -> bool {
+/// Whether `hook`'s one parameter is surely the new class: no `inherited`, a module's included, hands its ancestors' anything else.
+fn given_the_class(app: &App, hook: &MethodDef) -> bool {
     fn other(expr: &Expr, given: Option<&Symbol>) -> bool {
         if let ExprNode::Super { args: Some(args), .. } = &*expr.node
             && !matches!(args.as_slice(), [only] if matches!(&*only.node, ExprNode::Var { name, .. } if Some(name) == given))
@@ -117,9 +129,18 @@ fn passes_another(app: &App) -> bool {
         expr.node.for_each_child(&mut |child| found = found || other(child, given));
         found
     }
-    super::methods(app).any(|(_, method)| {
-        method.name.as_str() == "inherited" && method.receiver == MethodReceiver::Class && other(&method.body, method.params.first().map(|param| &param.name))
-    })
+    let [param] = hook.params.as_slice() else { return false };
+    !param.rest
+        && !param.keyword
+        && !param.forwarding
+        && !super::methods(app).filter(|(_, method)| method.name.as_str() == "inherited").any(|(_, method)| {
+            let given = method.params.first().map(|param| &param.name);
+            let rewritten = given.is_some_and(|given| {
+                let (written, bound) = local_writes(method, given);
+                !written.is_empty() || bound
+            });
+            rewritten || other(&method.body, given)
+        })
 }
 
 /// The methods called by name on `receiver` itself, and those of them that some call may hand code to run: a block, or
