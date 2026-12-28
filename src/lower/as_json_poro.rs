@@ -306,17 +306,19 @@ fn classes_with_own_as_json(app: &App) -> HashSet<ClassId> {
         .keys()
         .filter(|id| {
             let mut at = Some((*id).clone());
+            let mut answers = false;
             // Bounded: a parent chain written in a circle has no end.
             for _ in 0..32 {
                 let Some(id) = at else { break };
                 match defines.get(&id) {
-                    Some((_, true)) | None => return false,
-                    Some((true, false)) => return true,
-                    _ => {}
+                    // An inherited `to_json` too, above the class whose `as_json` it is.
+                    Some((_, true)) => return false,
+                    Some((as_json, false)) => answers |= as_json,
+                    None => break,
                 }
                 at = parents.get(&id).cloned().flatten();
             }
-            false
+            answers
         })
         .cloned()
         .collect()

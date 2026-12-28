@@ -19,6 +19,24 @@ pub fn app() -> emit_and_run::Overlay {
   end
 end
 "##)
+        .write("app/models/legacy.rb", r##"class Legacy
+  def to_json(*)
+    '{"old":true}'
+  end
+end
+"##)
+        .write("app/models/modern.rb", r##"class Modern < Legacy
+  def as_json(*)
+    { "new" => true }
+  end
+end
+"##)
+        .write("app/models/wrapper.rb", r##"class Wrapper
+  def as_json(*)
+    Modern.new
+  end
+end
+"##)
         .write("app/models/box.rb", r##"class Box
   def initialize(shape)
     @shape = shape
@@ -70,6 +88,10 @@ end
     check("through a module", FlagMarker.new.to_json == '{"label":"flag"}')
     check("an array's to_json", [Shape.new(5), FlagMarker.new].to_json == '[{"sides":5},{"label":"flag"}]')
     check("a hash's to_json", { shapes: [Square.new(4)], n: 1 }.to_json == '{"shapes":[{"sides":4}],"n":1}')
+    check("a list's as_json asks each once", [Wrapper.new].as_json.first.class == Modern)
+    check("an inherited to_json stands", Modern.new.to_json == '{"old":true}')
+    check("inside a list as_json is asked", [Modern.new].to_json == '[{"new":true}]')
+    check("an object answered by as_json", Wrapper.new.to_json == '{"new":true}')
     check("what as_json answers is asked again", { box: Box.new(Shape.new(6)) }.to_json == '{"box":{"holds":{"sides":6}}}')
   end
 end

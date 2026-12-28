@@ -94,7 +94,7 @@ module ActiveSupport
       def encode_without_escape(value)
         ::JSON.generate(value, STRICT_GENERATE)
       rescue ::JSON::GeneratorError
-        return invoke_custom_to_json(value) if custom_to_json?(value)
+        return invoke_custom_to_json(value) if writes_itself?(value)
         ::JSON.generate(jsonified(value))
       end
 
@@ -127,9 +127,18 @@ module ActiveSupport
         when Time then jsonable(value)
         when NilClass, TrueClass, FalseClass, Integer, String then value
         else
-          return RawJsonFragment.new(invoke_custom_to_json(value)) if custom_to_json?(value) && !(value.respond_to?(:as_json) && value.method(:as_json).owner != Object)
-          jsonified(jsonable(value))
+          return RawJsonFragment.new(invoke_custom_to_json(value)) if writes_itself?(value)
+          answered = jsonable(value)
+          return jsonified(answered) unless answered.equal?(value)
+          # Not asked again where it answers itself: that has no end.
+          raise ArgumentError, "ActiveSupport::JSON.encode: #{value.class}#as_json answers itself" unless custom_to_json?(value)
+          RawJsonFragment.new(invoke_custom_to_json(value))
         end
+      end
+
+      # Its own `to_json`, and no `as_json` of its own, which Rails asks first.
+      def writes_itself?(value)
+        custom_to_json?(value) && !(value.respond_to?(:as_json) && value.method(:as_json).owner != Object)
       end
 
       def custom_to_json?(value)
