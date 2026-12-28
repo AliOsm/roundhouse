@@ -447,8 +447,10 @@ pub struct ExprCold {
     pub format_next_wrapper: bool,
     /// The Hash a route helper's options were split into, under the `params:` that carries it to `query_suffix`: options
     /// still, where a written `params: h` is query data whatever its keys are named.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub url_options: bool,
     /// That written `params: h`, as `RouteHelpers.query_suffix`'s argument.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub query_data: bool,
     /// The source wrote this call's last argument as `**value`, set where
     /// `lower::forwarding` erases the splat of a callee it can't resolve.
