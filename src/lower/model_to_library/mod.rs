@@ -292,6 +292,29 @@ impl LibraryClass {
     /// only exit is new(...), use the constructor's inferred arguments in
     /// the emitted declaration and the registry used by model callers.
     pub(crate) fn for_typed_emit(&self) -> std::borrow::Cow<'_, Self> {
+        let mut class = self.resolve_factories(&|_| false);
+        // Keep the lookup in return position when its only consumer is an
+        // immediately returned local. This preserves a stored nil distinct
+        // from a missing key on targets that implement a required lookup.
+        for (index, method) in self.methods.iter().enumerate() {
+            if let ExprNode::Seq { exprs } = &*method.body.node
+                && let [assignment, tail] = exprs.as_slice()
+                && let ExprNode::Assign { target: crate::expr::LValue::Var { id, .. }, value } = &*assignment.node
+                && let ExprNode::Var { id: read, .. } = &*tail.node
+                && id == read
+                && let ExprNode::Send { recv: Some(map), method: name, .. } = &*value.node
+                && name.as_str() == "[]"
+                && let Some(Ty::Hash { key, value: item }) = map.ty.as_ref().map(Ty::peel_nilable)
+                && (key.contains_class_param() || item.contains_class_param())
+                && matches!(&method.signature, Some(Ty::Fn(sig)) if sig.ret.as_ref() == item.as_ref())
+            {
+                class.to_mut().methods[index].body = value.clone();
+            }
+        }
+        class
+    }
+
+    fn resolve_factories(&self, pending: &dyn Fn(&Ty) -> bool) -> std::borrow::Cow<'_, Self> {
         use std::borrow::Cow;
         let mut class = Cow::Borrowed(self);
         for (i, method) in self.methods.iter().enumerate() {
@@ -301,6 +324,7 @@ impl LibraryClass {
                 continue;
             }
             if let Some(ty) = self.factory_result(&method.body)
+                && ty.find_type(pending).is_none()
                 && let Some(Ty::Fn(sig)) = &mut class.to_mut().methods[i].signature
             {
                 sig.ret = ty.into();
@@ -323,8 +347,15 @@ impl LibraryClass {
             _ => tail,
         };
         let ExprNode::Send { recv, method, args, block: None, .. } = &*tail.node else { return None };
+        let own_receiver = recv.as_ref().is_none_or(|r| match &*r.node {
+            ExprNode::SelfRef => true,
+            ExprNode::Const { path } => {
+                path.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("::") == self.name.0.as_str()
+            }
+            _ => false,
+        });
         if method.as_str() != "new"
-            || recv.as_ref().is_some_and(|r| !matches!(&*r.node, ExprNode::SelfRef))
+            || !own_receiver
             || self.methods.iter().any(|m| m.receiver == MethodReceiver::Class && m.name == *method)
         {
             return None;
@@ -351,11 +382,61 @@ pub(crate) fn lower_with_generic_classes(
                 m.attach_library_signature(sig.clone());
             }
         }
-        if let std::borrow::Cow::Owned(resolved) = class.for_typed_emit() {
-            class = resolved;
-        }
-        extras.push((class.name.clone(), class_info_from_library_class(&class)));
         libraries.push(class);
+    }
+    let generic: crate::det::HashSet<_> = libraries.iter().map(|c| c.name.clone()).collect();
+    // A sibling factory can supply a constructor argument. Resolve only
+    // pending factory bodies, and never freeze a raw generic result. Each
+    // successful iteration replaces at least one instance return permanently.
+    let pending = |ty: &Ty| matches!(ty, Ty::Class { id, args } if args.is_empty() && generic.contains(id));
+    let factory = |m: &MethodDef| m.receiver == MethodReceiver::Class
+        && matches!(&m.signature, Some(Ty::Fn(sig)) if matches!(sig.ret.as_ref(), Ty::SelfInstance));
+    if libraries.iter().any(|c| c.methods.iter().any(&factory)) {
+        let mut preliminary: HashMap<_, _> = extras.iter().cloned().collect();
+        // Seed ordinary schema readers without lowering every model a second
+        // time. User-defined readers take precedence over schema inference.
+        for model in &app.models {
+            let mut info = crate::analyze::ClassInfo::default();
+            info.parent = model.parent.clone();
+            info.table = Some(model.table.clone());
+            if let Some(table) = app.schema.tables.get(&model.table.0) {
+                for col in &table.columns {
+                    if model_defines_instance_method(model, &col.name) || model.enums.contains_key(&col.name) {
+                        continue;
+                    }
+                    let ty = ty_of_column_read(col);
+                    info.attributes.fields.insert(col.name.clone(), ty.clone());
+                    info.instance_methods.insert(col.name.clone(), crate::lower::typing::fn_sig(vec![], ty));
+                }
+            }
+            preliminary.insert(model.name.clone(), info);
+        }
+        for class in &libraries {
+            preliminary.insert(class.name.clone(), class_info_from_library_class(class));
+        }
+        loop {
+            let typer = crate::analyze::BodyTyper::new(&preliminary);
+            for class in &mut libraries {
+                let binder = class.class_params().cloned();
+                let empty = crate::det::HashMap::default();
+                for m in class.methods.iter_mut().filter(|m| factory(m)) {
+                    let ctx = crate::analyze::Ctx::library_method(&class.name, binder.as_ref(), m, &empty);
+                    typer.analyze_expr(&mut m.body, &ctx);
+                }
+            }
+            let mut changed = false;
+            for class in &mut libraries {
+                if let std::borrow::Cow::Owned(resolved) = class.resolve_factories(&pending) {
+                    *class = resolved;
+                    preliminary.insert(class.name.clone(), class_info_from_library_class(class));
+                    changed = true;
+                }
+            }
+            if !changed { break; }
+        }
+    }
+    for class in &libraries {
+        extras.push((class.name.clone(), class_info_from_library_class(class)));
     }
     let (mut classes, registry) = lower_models_with_registry_params_and_views(
         &app.models, &app.schema, &app.views, extras, specs,
@@ -364,7 +445,7 @@ pub(crate) fn lower_with_generic_classes(
     // Both backends share one model namespace. Fail before duplicate
     // short names can overwrite a file or introduce ambiguous re-exports.
     let mut names = crate::det::HashMap::default();
-    let generic: crate::det::HashSet<_> = libraries.iter().map(|c| c.name.clone()).collect();
+
     for class in classes.iter().chain(&libraries) {
         let short = class.name.0.as_str().rsplit("::").next().unwrap();
         if let Some(other) = names.insert(short, &class.name)
@@ -387,19 +468,42 @@ pub(crate) fn lower_with_generic_classes(
             ));
         }
         let Some(binder) = class.class_params().cloned() else { continue };
-        let (instance_ivars, class_ivars) = crate::analyze::library_ivars(&class.methods, true);
+        // Harvest assignments only after their expressions have been typed.
         let owner = class.name.clone();
+        let empty = crate::det::HashMap::default();
         for method in &mut class.methods {
-            let ivars = match method.receiver {
-                MethodReceiver::Class => &class_ivars,
-                MethodReceiver::Instance => &instance_ivars,
-            };
-            let ctx = crate::analyze::Ctx::library_method(&owner, Some(&binder), method, ivars);
+            let ctx = crate::analyze::Ctx::library_method(&owner, Some(&binder), method, &empty);
             typer.analyze_expr(&mut method.body, &ctx);
         }
+        let declared = app.rbs_generic_ivars.get(&class.name);
+        type_library_with_ivars(class, &binder, &typer, declared);
     }
     classes.extend(libraries);
     (classes, registry)
+}
+
+fn type_library_with_ivars(
+    class: &mut LibraryClass,
+    binder: &std::sync::Arc<crate::ty::ClassParams>,
+    typer: &crate::analyze::BodyTyper<'_>,
+    declared: Option<&crate::det::HashMap<crate::ident::Symbol, Ty>>,
+) {
+    let (mut instance_ivars, class_ivars) = crate::analyze::library_ivars(&class.methods, true);
+    if let Some(declared) = declared {
+        instance_ivars.extend(declared.iter().map(|(name, ty)| (name.clone(), ty.clone())));
+    }
+    let owner = class.name.clone();
+    for method in &mut class.methods {
+        let ivars = match method.receiver {
+            MethodReceiver::Class => &class_ivars,
+            MethodReceiver::Instance => &instance_ivars,
+        };
+        let ctx = crate::analyze::Ctx::library_method(&owner, Some(binder), method, ivars);
+        typer.analyze_expr(&mut method.body, &ctx);
+        if method.receiver == MethodReceiver::Instance && let Some(declared) = declared {
+            crate::runtime_src::stamp_declared_ivars(&mut method.body, declared);
+        }
+    }
 }
 
 /// As above, for an app's emit: a model's broadcasts render its partial
@@ -5011,6 +5115,108 @@ pub(crate) fn nullable_column_names(table: Option<&Table>) -> Vec<Symbol> {
 mod tests {
     use super::*;
     use std::{collections::HashMap, path::PathBuf};
+
+    #[test]
+    fn generic_factories_resolve_schema_readers_and_exact_constructor_names() {
+        let ruby = br#"
+class Box
+  def initialize(x); @x = x; end
+  def value; @x; end
+  def self.of(book); new(book.title); end
+  def self.explicit(book); Box.new(book.title); end
+  def self.other(book); Other::Box.new(book.title); end
+end
+"#;
+        let rbs = r#"
+class Box[T]
+  def initialize: (T x) -> void
+  def value: () -> T
+  def self.of: (Book book) -> instance
+  def self.explicit: (Book book) -> instance
+  def self.other: (Book book) -> instance
+end
+"#;
+        let files = [
+            ("db/schema.rb", "ActiveRecord::Schema.define do\n create_table :books do |t|\n t.string :title, null: false\n end\nend"),
+            ("app/models/book.rb", "class Book < ApplicationRecord\nend"),
+        ];
+        let mut app = crate::ingest::ingest_app_from_tree(files.into_iter()
+            .map(|(path, text)| (PathBuf::from(path), text.as_bytes().to_vec()))
+            .collect::<crate::vfs::FileTree>()).unwrap();
+        app.rbs_signatures = crate::rbs::parse_app_signatures(rbs).unwrap();
+        app.library_classes = crate::runtime_src::parse_library_with_rbs(ruby, rbs, "box.rb").unwrap();
+        let specs = crate::lower::controller_to_library::params::collect_specs(&[]);
+        let (classes, _) = lower_with_generic_classes(&app, vec![], &specs);
+        let class = classes.iter().find(|c| c.name.0.as_str() == "Box").unwrap();
+        let result = |name: &str| {
+            let m = class.methods.iter().find(|m| m.name.as_str() == name).unwrap();
+            let Some(Ty::Fn(sig)) = &m.signature else { panic!("missing signature") };
+            crate::rbs::print_ty(&sig.ret)
+        };
+        assert_eq!(result("of"), "Box[String]");
+        assert_eq!(result("explicit"), "Box[String]");
+        assert!(matches!(&class.methods.iter().find(|m| m.name.as_str() == "other").unwrap().signature,
+            Some(Ty::Fn(sig)) if matches!(sig.ret.as_ref(), Ty::SelfInstance)));
+    }
+
+    #[test]
+    fn generic_chained_factories_and_typed_ivar_assignments() {
+        let ruby = br#"
+class Wrap
+  def initialize(items:, label:)
+    @items = helper(items)
+  end
+  def helper(items)
+    items
+  end
+  def read(key)
+    @items[key]
+  end
+  def self.wrap
+    new(items: {"x" => Box.make}, label: "ok")
+  end
+  def self.plain(article)
+    new(items: {"x" => article}, label: "ok")
+  end
+end
+class Box
+  def initialize(x)
+    @x = x
+  end
+  def self.make
+    new(42)
+  end
+end
+"#;
+        let rbs = r#"
+class Wrap[T]
+  def initialize: (label: String, items: Hash[String, T]) -> void
+  def helper: (Hash[String, T] items) -> Hash[String, T]
+  def read: (String key) -> T
+  def self.wrap: () -> instance
+  def self.plain: (Article article) -> instance
+end
+class Box[T]
+  def initialize: (T x) -> void
+  def self.make: () -> instance
+end
+"#;
+        let mut app = crate::App::new();
+        app.rbs_signatures = crate::rbs::parse_app_signatures(rbs).unwrap();
+        app.library_classes = crate::runtime_src::parse_library_with_rbs(ruby, rbs, "chain.rb").unwrap();
+        let specs = crate::lower::controller_to_library::params::collect_specs(&[]);
+        let (classes, _) = lower_with_generic_classes(&app, vec![], &specs);
+        let wrap = classes.iter().find(|c| c.name.0.as_str() == "Wrap").unwrap();
+        let factory = wrap.methods.iter().find(|m| m.name.as_str() == "wrap").unwrap();
+        let Some(Ty::Fn(sig)) = &factory.signature else { panic!("missing factory signature") };
+        assert_eq!(crate::rbs::print_ty(&sig.ret), "Wrap[Box[Integer]]");
+        let plain = wrap.methods.iter().find(|m| m.name.as_str() == "plain").unwrap();
+        let Some(Ty::Fn(sig)) = &plain.signature else { panic!("missing plain signature") };
+        assert_eq!(crate::rbs::print_ty(&sig.ret), "Wrap[Article]");
+        let read = wrap.methods.iter().find(|m| m.name.as_str() == "read").unwrap();
+        // Hash#[] may miss. The declared return contract is enforced at emission.
+        assert_eq!(crate::rbs::print_ty(read.body.ty.as_ref().unwrap()), "T?");
+    }
 
     #[test]
     fn generic_libraries_report_ambiguous_names_and_unmapped_parent_arguments() {

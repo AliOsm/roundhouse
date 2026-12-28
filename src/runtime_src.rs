@@ -545,7 +545,9 @@ pub fn parse_library_with_rbs(
     // `propagate_expected_to_empty_container` — without this, Go/Kotlin/
     // C#/Swift emit `[]interface{}` / `MutableList<Any?>` and fail when
     // `[]` returns `String?`.
-    let mut rbs_ivars_by_class = crate::rbs::parse_app_ivars(rbs_src)?;
+    let crate::rbs::IvarTables {
+        instance: mut rbs_ivars_by_class, singleton: mut rbs_class_ivars,
+    } = crate::rbs::parse_ivar_tables(rbs_src, crate::rbs::IvarMode::ByReceiver)?;
 
     // The class-grouped sig parser doesn't carry the `%a{abstract}`
     // annotation; the flat parser does. Use the flat result purely as
@@ -712,9 +714,20 @@ pub fn parse_library_with_rbs(
         let class_name = lc.name.clone();
         let binder = lc.class_params().cloned();
         // An ivar alone cannot bind a class argument at a call site.
-        // Leave those fields flow-typed, without leaking a free T.
-        if binder.is_none() && let Some(fields) = rbs_ivars_by_class.get_mut(&class_name) {
-            fields.retain(|_, ty| !ty.contains_class_param());
+        // Erase free parameters while retaining the surrounding storage shape.
+        if binder.is_none() {
+            let raw = Ty::Class { id: class_name.clone(), args: Default::default() };
+            for fields in [rbs_ivars_by_class.get_mut(&class_name), rbs_class_ivars.get_mut(&class_name)].into_iter().flatten() {
+                for ty in fields.values_mut() {
+                    if ty.contains_class_param() {
+                        *ty = match ty {
+                            Ty::Union { variants } if variants.iter().any(|t| matches!(t, Ty::TypeParam { .. }))
+                                && variants.iter().all(|t| matches!(t, Ty::TypeParam { .. } | Ty::Nil)) => Ty::Untyped,
+                            _ => ty.subst_self(&raw),
+                        };
+                    }
+                }
+            }
         }
         let build_ctx = |m: &MethodDef, ivars: &crate::det::HashMap<Symbol, Ty>| {
             let mut ctx = crate::analyze::Ctx::library_method(&class_name, binder.as_ref(), m, ivars);
@@ -730,7 +743,15 @@ pub fn parse_library_with_rbs(
             typer.analyze_expr(&mut m.body, &ctx);
         }
 
-        let (mut flow_ivars, class_ivars) = crate::analyze::library_ivars(&lc.methods, binder.is_some());
+        let separate_class = binder.is_some()
+            || rbs_class_ivars.contains_key(&class_name)
+            || rbs_ivars_by_class.contains_key(&class_name);
+        let (mut flow_ivars, mut class_ivars) = crate::analyze::library_ivars(&lc.methods, separate_class);
+        if let Some(declared) = rbs_class_ivars.get(&class_name) {
+            for (name, ty) in declared {
+                class_ivars.insert(name.clone(), crate::analyze::union_of(ty.clone(), Ty::Nil));
+            }
+        }
         // Override flow-inferred ivar types with RBS-declared
         // attr_accessor getter return types. `@params = {}` infers
         // `Hash<Var, Var>` from the body; the RBS getter says
@@ -765,7 +786,7 @@ pub fn parse_library_with_rbs(
                 .collect();
             for m in &mut lc.methods {
                 stamp_sig_return_on_empty_tail(m);
-                let bindings = if binder.is_some() && m.receiver == MethodReceiver::Class {
+                let bindings = if separate_class && m.receiver == MethodReceiver::Class {
                     &class_ivars
                 } else {
                     &reseeded
@@ -775,24 +796,33 @@ pub fn parse_library_with_rbs(
             }
         }
         // Not the assigned local's own type: `@table = table` built from `{}` keeps an open key, and each emitter declares the ivar from what is assigned
-        if let Some(declared) = rbs_ivars_by_class.get(&lc.name) {
-            fn stamp(e: &mut Expr, declared: &crate::det::HashMap<Symbol, Ty>) {
-                if let ExprNode::Assign { target: crate::expr::LValue::Ivar { name }, value } = &mut *e.node
-                    && let Some(ty) = declared.get(name)
-                    && value.ty.as_ref().is_none_or(|t| t.mentions_unknown())
-                {
-                    value.ty = Some(ty.clone());
-                }
-                e.node.for_each_child_mut(&mut |c| stamp(c, declared));
-            }
+        {
             for m in &mut lc.methods {
-                if binder.is_some() && m.receiver == MethodReceiver::Class { continue; }
-                stamp(&mut m.body, declared);
+                let declarations = if separate_class && m.receiver == MethodReceiver::Class {
+                    rbs_class_ivars.get(&class_name)
+                } else {
+                    rbs_ivars_by_class.get(&class_name)
+                };
+                if let Some(declared) = declarations {
+                    stamp_declared_ivars(&mut m.body, declared);
+                }
             }
         }
     }
 
     Ok(library_classes)
+}
+
+/// Retain the declared storage shape when an assignment cannot infer it,
+/// including empty collection literals.
+pub(crate) fn stamp_declared_ivars(body: &mut Expr, declared: &crate::det::HashMap<Symbol, Ty>) {
+    if let ExprNode::Assign { target: crate::expr::LValue::Ivar { name }, value } = &mut *body.node
+        && let Some(ty) = declared.get(name)
+        && value.ty.as_ref().is_none_or(|t| t.mentions_unknown())
+    {
+        value.ty = Some(ty.clone());
+    }
+    body.node.for_each_child_mut(&mut |c| stamp_declared_ivars(c, declared));
 }
 
 /// Pre-seed the per-file body-typer's class registry with phantom

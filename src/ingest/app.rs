@@ -3965,17 +3965,18 @@ end
                     }
                 });
                 if let Some(sidecar) = unwrap_or_record(parsed)? {
-                    if !sidecar.generic_singletons.is_empty() {
-                        for class in &mut app.library_classes {
-                            let Some(sigs) = sidecar.generic_singletons.get(&class.name) else { continue };
-                            for method in class.methods.iter_mut().filter(|m| m.receiver == MethodReceiver::Class) {
-                                if let Some(sig) = sigs.get(&method.name) {
-                                    method.signature = Some(sig.clone());
-                                }
+                    if source.contains('@') {
+                        let ivars = crate::rbs::parse_generic_ivars(&source).map_err(|message| IngestError::Parse {
+                            file: path_str.clone(),
+                            message,
+                        });
+                        if let Some(ivars) = unwrap_or_record(ivars)? {
+                            for (class, fields) in ivars {
+                                app.rbs_generic_ivars.entry(class).or_default().extend(fields);
                             }
                         }
                     }
-                    let sigs = sidecar.methods;
+                    let sigs = sidecar.for_libraries(&mut app.library_classes, false);
                     let instance = crate::rbs::parse_unambiguous_instance_method_names(&source).unwrap_or_default();
                     for (class_id, methods) in sigs {
                         // This file's word on each method wins, so it also says which side it was declared on.
@@ -5079,8 +5080,17 @@ fn read_source_gem_sigs<V: Vfs + ?Sized>(vfs: &V, dir: &Path, app: &mut App) {
         files.sort();
         for file in files {
             let Ok(source) = vfs.read_to_string(&file) else { continue };
-            let (parsed, spellings) = crate::rbs::collect_spellings(|| crate::rbs::parse_app_signatures(&source));
-            let Ok(signatures) = parsed else { continue };
+            let (parsed, spellings) = crate::rbs::collect_spellings(|| crate::rbs::parse_sidecar(&source, None));
+            let Ok(sidecar) = parsed else { continue };
+            if source.contains('@') && let Ok(ivars) = crate::rbs::parse_generic_ivars(&source) {
+                for (class, fields) in ivars {
+                    let declared = app.rbs_generic_ivars.entry(class).or_default();
+                    for (field, ty) in fields {
+                        declared.entry(field).or_insert(ty);
+                    }
+                }
+            }
+            let signatures = sidecar.for_libraries(&mut app.library_classes, true);
             let instance = crate::rbs::parse_unambiguous_instance_method_names(&source).unwrap_or_default();
             for (class_id, methods) in signatures {
                 let declared = app.rbs_signatures.entry(class_id.clone()).or_default();

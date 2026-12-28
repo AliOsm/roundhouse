@@ -259,6 +259,10 @@ impl Ty {
 
     fn bind_argument(&self, owner: &ClassId, actual: &Ty, slots: &mut [Option<Ty>]) {
         match (self, actual) {
+            // An empty collection contributes fresh, unconstrained slots.
+            // They neither supply a binding nor conflict with a sibling
+            // argument that does. Explicit untyped still counts as evidence.
+            (_, Ty::Var { .. }) => {}
             (Ty::TypeParam { binder, index }, _) if &binder.owner == owner => {
                 let slot = &mut slots[*index];
                 *slot = Some(match slot.take() {
@@ -271,6 +275,13 @@ impl Ty {
                 let actual = actual.peel_nilable();
                 if !matches!(actual, Ty::Nil) && !matches!(pattern, Ty::Union { .. }) {
                     pattern.bind_argument(owner, actual, slots);
+                }
+            }
+            (Ty::Record { row }, Ty::Record { row: values }) => {
+                for (name, pattern) in row.fields.iter() {
+                    if let Some(value) = values.fields.get(name) {
+                        pattern.bind_argument(owner, value, slots);
+                    }
                 }
             }
             (Ty::Tuple { elems }, Ty::Tuple { elems: values }) if elems.len() == values.len() => {
