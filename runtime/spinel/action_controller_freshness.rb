@@ -61,27 +61,30 @@ module ActionController
       validator = weak_etag if validator.nil?
       validator = etag if validator.nil?
       validator = object if validator.nil?
-      unless validator.nil?
-        tag = "\"" + turbo_frame_etag_source(freshness_digest(validator, template)) + "\""
+      modified = last_modified.nil? ? freshness_modified_at(object) : last_modified
+      unless validator.nil? && !template
+        options = { last_modified: modified, public: public, template: template }
+        tag = "\"" + turbo_frame_etag_source(freshness_digest(validator, options)) + "\""
         response.headers["ETag"] = strong ? tag : "W/" + tag
       end
-      modified = last_modified.nil? ? freshness_modified_at(object) : last_modified
       response.headers["Last-Modified"] = modified.getutc.strftime("%a, %d %b %Y %H:%M:%S GMT") unless modified.nil?
       store.public = true if public
       cache_control.each { |key, value| store[key] = value } unless cache_control.nil?
       nil
     end
 
-    def freshness_digest(validator, template)
+    def freshness_digest(validator, options)
+      template = options[:template]
       key = +""
       key << ActiveSupport::Cache.retrieve_cache_key(validator)
+      key << "/" << template.to_s if template
       key << "/" << VIEWS_DIGEST unless template == false || VIEWS_DIGEST.empty?
-      _etaggers.each { |value| key << "/" << ActiveSupport::Cache.retrieve_cache_key(value) unless value.nil? }
+      _etaggers(options).each { |value| key << "/" << ActiveSupport::Cache.retrieve_cache_key(value) unless value.nil? }
       ActionController::Base.body_sha256_hex(key)[0, 32].to_s
     end
 
     # What the app's `etag { … }` blocks answer (`ingest::controller_etag`).
-    def _etaggers
+    def _etaggers(_options)
       []
     end
 
@@ -91,7 +94,7 @@ module ActionController
         return freshness_time(object.has_attribute?(:updated_at) ? object[:updated_at] : nil)
       end
       return freshness_time(object.maximum(:updated_at)) if object.is_a?(ActiveRecord::Relation)
-      return nil unless object.is_a?(Array)
+      return freshness_modified_at_other(object) unless object.is_a?(Array)
       newest = nil
       object.each do |record|
         next unless record.is_a?(ActiveRecord::Base)
@@ -100,6 +103,11 @@ module ActionController
         newest = at if newest.nil? || at > newest
       end
       newest
+    end
+
+    # An object that is no model: the CRuby overlay asks it for `updated_at`, which Spinel cannot call where no class has one.
+    def freshness_modified_at_other(_object)
+      nil
     end
 
     def freshness_time(value)

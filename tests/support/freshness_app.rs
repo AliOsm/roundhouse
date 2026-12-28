@@ -41,7 +41,7 @@ pub fn app() -> emit_and_run::Overlay {
         .write("app/controllers/application_controller.rb", "class ApplicationController < ActionController::Base\nend\n")
         .write("app/controllers/users_controller.rb", r##"class UsersController < ApplicationController
   etag { request.headers["X-User"] }
-  etag { 7 }
+  etag { |options| options[:public] ? 8 : 7 }
 
   def one
     render plain: "for #{request.headers["X-User"]}" if stale?(etag: "page", template: false)
@@ -81,7 +81,7 @@ end
 
   def stale_each
     if stale?(etag: Note.find(1), last_modified: Note.find(1).updated_at, public: true, template: false)
-      expires_in 300, public: true, stale_while_revalidate: 60
+      expires_in 300, stale_while_revalidate: 60
       render plain: "body"
     end
   end
