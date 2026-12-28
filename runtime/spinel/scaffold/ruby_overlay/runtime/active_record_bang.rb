@@ -3738,7 +3738,11 @@ module ActiveRecord
         Db.empty_query_cache if defined?(::Db) && ::Db.respond_to?(:empty_query_cache)
         dbh = _rh_target_dbh
         raise "No active raw database connection" if dbh.nil?
-        binds.empty? ? dbh.execute(sql) : dbh.execute(sql, *binds)
+        begin
+          binds.empty? ? dbh.execute(sql) : dbh.execute(sql, *binds)
+        ensure
+          Db.release_ended_txn(dbh) if @pool.nil? && defined?(::Db) && ::Db.respond_to?(:release_ended_txn)
+        end
       end
     end
 
@@ -3835,6 +3839,11 @@ module ActiveRecord
                   Db.exec("COMMIT")
                 end
               rescue StandardError
+                # A COMMIT that fails (a deferred foreign key) leaves the transaction, and the writers' queue, held.
+                begin
+                  Db.exec("ROLLBACK")
+                rescue StandardError
+                end
               end
             end
           end
