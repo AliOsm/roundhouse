@@ -150,9 +150,36 @@ module ActiveRecord
       if (m = text.match(/\A\(?(-?\d+(?:\.\d+)?)\)?(?:::[\w\s\[\]\."]+)?\z/))
         return m[1]
       end
-      return "true" if text.casecmp?("true")
-      return "false" if text.casecmp?("false")
+      return "true" if text.match?(/\Atrue(?:::[\w\s\[\]\."]+)?\z/i)
+      return "false" if text.match?(/\Afalse(?:::[\w\s\[\]\."]+)?\z/i)
       nil
+    end
+
+    # Adapter-agnostic `PRAGMA table_info`-shaped rows:
+    # `[cid, name, sql_type, notnull_int, default_raw, pk_pos]`.
+    def table_info_rows(table)
+      table_str = table.to_s
+      if postgresql_adapter?
+        return select_rows(
+          "SELECT a.attnum, a.attname, pg_catalog.format_type(a.atttypid, a.atttypmod), " \
+          "a.attnotnull, pg_catalog.pg_get_expr(ad.adbin, ad.adrelid), " \
+          "COALESCE(pg_catalog.array_position(pk.conkey, a.attnum), 0) " \
+          "FROM pg_catalog.pg_attribute a " \
+          "JOIN pg_catalog.pg_class c ON a.attrelid = c.oid " \
+          "JOIN pg_catalog.pg_namespace n ON c.relnamespace = n.oid " \
+          "LEFT JOIN pg_catalog.pg_attrdef ad ON a.attrelid = ad.adrelid AND a.attnum = ad.adnum " \
+          "LEFT JOIN pg_catalog.pg_constraint pk ON pk.conrelid = c.oid AND pk.contype = 'p' " \
+          "WHERE #{pg_table_filter(table_str)} AND a.attnum > 0 AND NOT a.attisdropped " \
+          "ORDER BY a.attnum"
+        ).map do |row|
+          [row[0].to_i, row[1].to_s, row[2].to_s, pg_truthy?(row[3]) ? 1 : 0, row[4], row[5].to_i]
+        end
+      end
+      select_rows("PRAGMA table_info(#{quote(table_str)})")
+    end
+
+    def schema_cache
+      SchemaCache.new(self)
     end
 
     def columns(table)
@@ -313,6 +340,20 @@ module ActiveRecord
 
     def check_constraints(table)
       table_str = table.to_s
+      if postgresql_adapter?
+        return select_rows(
+          "SELECT con.conname, pg_catalog.pg_get_constraintdef(con.oid, true) " \
+          "FROM pg_catalog.pg_constraint con " \
+          "JOIN pg_catalog.pg_class c ON c.oid = con.conrelid " \
+          "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace " \
+          "WHERE con.contype = 'c' AND #{pg_table_filter(table_str)} " \
+          "ORDER BY con.conname"
+        ).map do |row|
+          raw = row[1].to_s.strip
+          expr = raw.sub(/\ACHECK\s*\(/i, "").sub(/\)\z/, "").strip
+          CheckConstraintDefinition.new(table_str, expr, { name: row[0].to_s })
+        end
+      end
       ddl = select_value("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = #{quote(table_str)}").to_s
       return [] if ddl.empty?
       extract_check_constraints_from_ddl(table_str, ddl)
@@ -1540,7 +1581,7 @@ module ActiveRecord
     def connection
       if @connection
         @connection
-      elsif (active = Db.active_db_pool) && active.respond_to?(:connection)
+      elsif defined?(Db) && Db.respond_to?(:active_db_pool) && (active = Db.active_db_pool) && active.respond_to?(:connection)
         active.connection
       else
         ActiveRecord::Base.connection
@@ -1842,16 +1883,18 @@ module ActiveRecord
       def __dyn_columns_meta
         return @__dyn_columns_meta if @__dyn_columns_meta
         conn = ActiveRecord::Base.connection
-        rows = conn.select_rows("PRAGMA table_info(#{conn.quote(table_name)})")
+        rows = conn.table_info_rows(table_name)
         known_types = conn.respond_to?(:schema_column_types_for_table, true) ? conn.send(:schema_column_types_for_table, table_name.to_s) : {}
         meta = rows.map do |row|
           col_name = row[1].to_s
           sql_type = row[2].to_s
-          col_type = known_types[col_name.to_sym] || ActiveRecord::Column.new(col_name, sql_type, row[3].to_i == 0).type
+          nullable = row[3].to_i == 0
+          col_type = known_types[col_name.to_sym] || ActiveRecord::Column.new(col_name, sql_type, nullable).type
           {
             name: col_name,
             sym: col_name.to_sym,
             sql_type: sql_type,
+            null: nullable,
             type: col_type,
             default_raw: row[4],
             pk: row[5].to_i > 0,
@@ -1902,7 +1945,7 @@ module ActiveRecord
       end
 
       def columns
-        __dyn_columns_meta.map { |c| ActiveRecord::Column.new(c[:name], c[:sql_type], true) }
+        __dyn_columns_meta.map { |c| ActiveRecord::Column.new(c[:name], c[:sql_type], c.key?(:null) ? c[:null] : true) }
       end
 
       def _columns_sql
@@ -3080,8 +3123,7 @@ module ActiveRecord
           stream.write("ActiveRecord::Schema[#{schema_ver}].define do\n")
         end
 
-        tables = conn.select_rows("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
-          .map { |r| r[0].to_s }
+        tables = conn.tables
           .reject { |t| t == "schema_migrations" || t == "ar_internal_metadata" }
 
         all_fks = []
@@ -3120,9 +3162,11 @@ module ActiveRecord
     end
 
     def dump_table(conn, table, stream)
-      rows = conn.select_rows("PRAGMA table_info(#{conn.quote(table)})")
+      pg = conn.postgresql_adapter?
+      rows = conn.table_info_rows(table)
       pk_rows = rows.select { |r| r[5].to_i > 0 }.sort_by { |r| r[5].to_i }
-      has_default_id = pk_rows.length == 1 && pk_rows[0][1].to_s == "id" && pk_rows[0][2].to_s.downcase == "integer"
+      has_default_id = pk_rows.length == 1 && pk_rows[0][1].to_s == "id" &&
+        %w[integer bigint bigserial serial].include?(pk_rows[0][2].to_s.downcase)
       tbl_opts = +""
       if pk_rows.empty?
         tbl_opts << "id: false, "
@@ -3148,7 +3192,8 @@ module ActiveRecord
         opts << "precision: #{spec_opts[:precision]}" if spec_opts[:precision]
         opts << "scale: #{spec_opts[:scale]}" if spec_opts[:scale]
         if !raw_default.nil? && raw_default.to_s.casecmp("NULL") != 0
-          opts << "default: #{format_default(raw_default, type_sym)}"
+          formatted_default = format_default(raw_default, type_sym, postgresql: pg)
+          opts << "default: #{formatted_default}" unless formatted_default.nil?
         end
         opts << "null: false" if not_null
         line = +"    t.#{type_sym} #{col_name.inspect}"
@@ -3185,38 +3230,47 @@ module ActiveRecord
     def parse_sql_type(sql_type)
       t = sql_type.to_s.strip.downcase
       opts = {}
-      if (m = t.match(/\Adecimal\s*\(\s*(\d+)\s*,\s*(\d+)\s*\)\z/))
+      if (m = t.match(/\A(?:decimal|numeric)\s*\(\s*(\d+)\s*,\s*(\d+)\s*\)\z/))
         return [:decimal, { precision: m[1].to_i, scale: m[2].to_i }]
-      elsif (m = t.match(/\Adecimal\s*\(\s*(\d+)\s*\)\z/))
+      elsif (m = t.match(/\A(?:decimal|numeric)\s*\(\s*(\d+)\s*\)\z/))
         return [:decimal, { precision: m[1].to_i }]
-      elsif (m = t.match(/\Avarchar\s*\(\s*(\d+)\s*\)\z/))
+      elsif (m = t.match(/\A(?:varchar|character varying)\s*\(\s*(\d+)\s*\)\z/))
         return [:string, { limit: m[1].to_i }]
       elsif (m = t.match(/\Ainteger\s*\(\s*(\d+)\s*\)\z/))
         lim = m[1].to_i
         return lim == 8 ? [:bigint, {}] : [:integer, { limit: lim }]
       end
       sym = case t
-      when "varchar", "string", /^character varying/ then :string
+      when "varchar", "string", /^character varying/, /^character\b/ then :string
       when "text" then :text
-      when "integer", "int" then :integer
-      when "bigint" then :bigint
-      when "float", "real", "double" then :float
+      when "integer", "int", "smallint", "serial" then :integer
+      when "bigint", "bigserial" then :bigint
+      when "float", "real", "double", "double precision" then :float
       when "decimal", "numeric" then :decimal
       when "boolean", "bool" then :boolean
-      when "datetime", "timestamp", /^datetime/ then :datetime
+      when "datetime", "timestamp", /^datetime/, /^timestamp/ then :datetime
       when "date" then :date
-      when "time" then :time
+      when "time", /^time/ then :time
       when "json", "jsonb" then :json
-      when "blob", "binary" then :binary
+      when "blob", "binary", "bytea" then :binary
       else :string
       end
       [sym, opts]
     end
 
-    def format_default(raw_default, type_sym)
-      expression = raw_default.to_s
-      return "-> { #{expression.inspect} }" if expression.match?(/\A(?:\w+\(.*\)|CURRENT_(?:TIME|DATE|TIMESTAMP))\z/m)
-      val = Connection.parse_column_default(raw_default)
+    def format_default(raw_default, type_sym, postgresql: false)
+      expression = raw_default.to_s.strip
+      if postgresql
+        return nil if expression.empty? || expression.start_with?("nextval(") || expression.match?(/\ANULL(?:::.*)?\z/i)
+        val = Connection.parse_pg_column_default(raw_default)
+        if val.nil?
+          return "-> { #{expression.inspect} }" if expression.match?(/\A(?:\w+\(.*\)|CURRENT_(?:TIME|DATE|TIMESTAMP))\z/im)
+          return nil
+        end
+      else
+        return "-> { #{expression.inspect} }" if expression.match?(/\A(?:\w+\(.*\)|CURRENT_(?:TIME|DATE|TIMESTAMP))\z/m)
+        val = Connection.parse_column_default(raw_default)
+      end
       case type_sym
       when :integer, :bigint
         val.to_i.inspect
@@ -3254,6 +3308,61 @@ module ActiveRecord
       line = +"  add_foreign_key #{fk.from_table.inspect}, #{fk.to_table.inspect}"
       line << ", #{parts.join(", ")}" unless parts.empty?
       line
+    end
+  end
+
+  # Route `SchemaCache` and `Base` schema introspection through `Connection`,
+  # which dispatches to PostgreSQL `pg_catalog` on PG and `PRAGMA table_info`
+  # on SQLite (replacing the SQLite-only `PRAGMA` defaults in shared `connection.rb`).
+  class SchemaCache
+    def initialize(connection = nil)
+      @connection = connection
+    end
+
+    def columns_hash(table)
+      (@connection || ActiveRecord::Base.connection).columns_hash(table)
+    end
+
+    def columns(table)
+      (@connection || ActiveRecord::Base.connection).columns(table)
+    end
+
+    def data_source_exists?(table)
+      (@connection || ActiveRecord::Base.connection).data_source_exists?(table)
+    end
+
+    def clear!
+      nil
+    end
+  end
+
+  class Base
+    def self.table_exists?
+      connection.data_source_exists?(table_name)
+    end
+
+    if singleton_class.method_defined?(:_shared_column_names)
+      def self._shared_column_names
+        connection.column_names(table_name)
+      end
+    else
+      def self.column_names
+        connection.column_names(table_name)
+      end
+    end
+
+    if singleton_class.method_defined?(:_shared_columns_hash)
+      def self._shared_columns_hash
+        connection.columns_hash(table_name)
+      end
+    else
+      def self.columns_hash
+        connection.columns_hash(table_name)
+      end
+
+      def self.columns
+        columns_hash.values
+      end
     end
   end
 
@@ -3362,7 +3471,7 @@ module ActiveRecord
 
       def with_active_db
         prev = Fiber[:rh_active_db_pool]
-        Db.active_db_pool = self
+        Db.active_db_pool = self if defined?(Db) && Db.respond_to?(:active_db_pool=)
         yield
       ensure
         Fiber[:rh_active_db_pool] = prev
@@ -3767,7 +3876,7 @@ module ActiveRecord
     def _rh_active_secondary_pool
       pool = _rh_secondary_pool_for_class
       return pool if pool
-      explicit = Db.active_db_pool
+      explicit = (defined?(Db) && Db.respond_to?(:active_db_pool)) ? Db.active_db_pool : nil
       return explicit if explicit.is_a?(ActiveRecord::ConnectionAdapters::SecondaryDbPool) && explicit.owner_class.nil? && !explicit.closed?
       nil
     end
