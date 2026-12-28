@@ -22770,6 +22770,8 @@ mod qualified_loop_constant;
 mod qualified_loop_app;
 #[path = "support/solid_queue_worker.rs"]
 mod solid_queue_worker_contract;
+#[path = "emit_and_run/own_block_select.rs"]
+mod own_block_select;
 #[path = "emit_and_run/job_reads_itself.rs"]
 mod job_reads_itself;
 #[path = "emit_and_run/scoped_class_method_heads.rs"]
