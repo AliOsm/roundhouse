@@ -194,7 +194,7 @@ pub fn ingest_migration_with_generated_expression_dialect(
     };
 
     let mut err: Option<IngestError> = None;
-    walk_calls(&body, &mut |call| {
+    walk_migration(&body, schema, &mut |call, schema| {
         // Top-level migration verbs are receiver-less; receiver-bearing
         // calls are either `t.<column>` (handled inside create_table)
         // or app code in a backfill (not schema-affecting).
@@ -221,6 +221,70 @@ pub fn ingest_migration_with_generated_expression_dialect(
             }
             Ok(())
         }
+    }
+}
+
+/// Not `walk_calls` alone, which leaves out both branches of an `add_column … unless column_exists?(…)`. `false` once a `return` ran.
+fn walk_migration(node: &Node<'_>, schema: &mut Schema, f: &mut impl FnMut(&ruby_prism::CallNode<'_>, &mut Schema)) -> bool {
+    if let Some(statements) = node.as_statements_node() {
+        return statements.body().iter().all(|statement| walk_migration(&statement, schema, f));
+    }
+    if node.as_return_node().is_some() {
+        return false;
+    }
+    let (condition, holds, otherwise) = if let Some(n) = node.as_if_node() {
+        (n.predicate(), n.statements(), n.subsequent())
+    } else if let Some(n) = node.as_unless_node() {
+        // `unless c; a; else; b; end` runs `b` where `c` holds.
+        let Some(answer) = schema_answers(&n.predicate(), schema) else { return true };
+        let branch = if answer { n.else_clause().and_then(|e| e.statements()) } else { n.statements() };
+        return branch.is_none_or(|b| walk_migration(&b.as_node(), schema, f));
+    } else {
+        walk_calls(node, &mut |call| f(call, schema));
+        return true;
+    };
+    match schema_answers(&condition, schema) {
+        Some(true) => holds.is_none_or(|b| walk_migration(&b.as_node(), schema, f)),
+        Some(false) => match otherwise {
+            Some(next) => match next.as_else_node() {
+                Some(e) => e.statements().is_none_or(|b| walk_migration(&b.as_node(), schema, f)),
+                None => walk_migration(&next, schema, f),
+            },
+            None => true,
+        },
+        None => true,
+    }
+}
+
+fn schema_answers(condition: &Node<'_>, schema: &Schema) -> Option<bool> {
+    if let Some(group) = condition.as_parentheses_node() {
+        let body = group.body()?.as_statements_node()?.body();
+        return if body.len() == 1 { schema_answers(&body.iter().next()?, schema) } else { None };
+    }
+    if let Some(both) = condition.as_and_node() {
+        return Some(schema_answers(&both.left(), schema)? && schema_answers(&both.right(), schema)?);
+    }
+    if let Some(either) = condition.as_or_node() {
+        return Some(schema_answers(&either.left(), schema)? || schema_answers(&either.right(), schema)?);
+    }
+    let call = condition.as_call_node()?;
+    let name = constant_id_str(&call.name());
+    if name == "!" {
+        return Some(!schema_answers(&call.receiver()?, schema)?);
+    }
+    if call.receiver().is_some_and(|r| r.as_self_node().is_none()) || call.block().is_some() {
+        return None;
+    }
+    let args = call_arguments(&call);
+    let table = schema.tables.get(&Symbol::from(table_name_value(args.first()?)?.as_str()));
+    match (name, args.as_slice()) {
+        ("table_exists?", [_]) => Some(table.is_some()),
+        // Not with a type or options: Rails compares those too.
+        ("column_exists?", [_, column]) => {
+            let column = name_value(column)?;
+            Some(table.is_some_and(|t| t.columns.iter().any(|c| c.name.as_str() == column)))
+        }
+        _ => None,
     }
 }
 
@@ -3868,7 +3932,7 @@ pub fn record_migration(source: &[u8], file: &str, fold: &mut MigrationFold) -> 
                 let first = text.lines().next().unwrap_or("").trim();
                 gap(&mut migration, format!("`{first}` is not a schema change the migration fold models"));
                 // its verbs still fold, as `ingest_migration` would fold them
-                walk_calls(&stmt, &mut |inner| {
+                let went_on = walk_migration(&stmt, schema, &mut |inner, schema| {
                     let v = constant_id_str(&inner.name()).to_string();
                     // `connection.execute` or a receiver's schema verb changes tables the fold cannot name.
                     if inner.receiver().is_some_and(|r| r.as_self_node().is_none()) {
@@ -3886,6 +3950,9 @@ pub fn record_migration(source: &[u8], file: &str, fold: &mut MigrationFold) -> 
                         }
                     }
                 });
+                if !went_on {
+                    break;
+                }
             }
         }
     }

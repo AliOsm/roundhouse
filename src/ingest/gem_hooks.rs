@@ -533,7 +533,7 @@ pub(super) fn devise_strategy_class(app: &App, class: &str, ivars: &HashMap<Stri
     let found = app
         .library_classes
         .iter()
-        .filter(|c| c.includes.iter().any(|i| i.0.as_str().trim_start_matches("::") == "OmniAuth::Strategy"))
+        .filter(|c| c.includes().any(|i| i.0.as_str().trim_start_matches("::") == "OmniAuth::Strategy"))
         .find(|c| c.name.0.as_str().ends_with(&wanted) || named(c));
     if let Some(c) = found {
         return Some(c.name.0.as_str().to_string());
@@ -1457,11 +1457,9 @@ fn compile_components<V: crate::vfs::Vfs + ?Sized>(app: &mut App, vfs: &V) {
                     .is_some_and(|parent| parent.0.as_str() != "ViewComponent::Base" && renders_as_component(app, &parent));
                 if !inherits_them
                     && let Some(lc) = app.library_classes.iter_mut().find(|c| &c.name == class)
-                    && !lc.includes.iter().any(|i| i.0.as_str() == "RouteHelpers")
+                    && !lc.includes().any(|i| i.0.as_str() == "RouteHelpers")
                 {
-                    crate::dialect::include_statements::added(&mut lc.include_statements, lc.includes.len(), 0);
-                    lc.includes.insert(0, crate::ident::ClassId(crate::ident::Symbol::from("RouteHelpers")));
-                    lc.include_spans.insert(0, crate::span::Span::synthetic());
+                    lc.prepend_include(crate::ident::ClassId(crate::ident::Symbol::from("RouteHelpers")));
                 }
                 view_component_slots(app, vfs, &path, class, is_v4);
                 let instance = translations_answered(app, class, crate::dialect::MethodReceiver::Instance);
@@ -2372,7 +2370,7 @@ fn aasm_record_class(app: &App) -> Option<String> {
     let named = |id: &crate::ident::ClassId| id.0.as_str().trim_start_matches("::") == "AASM";
     let models = app.models.iter().filter(|m| crate::analyze::model_includes(m).iter().any(named)).map(|m| m.name.0.as_str());
     let mut includers: Vec<&str> = models.collect();
-    for lc in app.library_classes.iter().filter(|lc| lc.includes.iter().any(named)) {
+    for lc in app.library_classes.iter().filter(|lc| lc.includes().any(named)) {
         if lc.is_module {
             return None;
         }

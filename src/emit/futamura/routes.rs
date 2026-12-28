@@ -121,7 +121,7 @@ impl<'a> Index<'a> {
         for (name, lcs) in &index.classes {
             let mut out = Vec::new();
             for lc in lcs {
-                for p in lc.includes.iter().chain(lc.parent.iter()) {
+                for p in lc.includes().chain(lc.parent.iter()) {
                     let p = p.0.as_str();
                     out.push(p.to_string());
                     out.extend(index.app_classes_named_str(p));
@@ -245,7 +245,7 @@ impl<'a> Index<'a> {
                 }
             }
             for lc in lcs {
-                for inc in &lc.includes {
+                for inc in lc.includes() {
                     queue.push_back(inc.0.as_str().to_string());
                 }
                 if let Some(p) = &lc.parent {

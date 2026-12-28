@@ -219,7 +219,7 @@ fn build_fixture_class(
         .iter()
         .enumerate()
         .map(|(idx, r)| {
-            let body = build_find_call(&f.class, record_id(idx, r, keeps_keys, identify_labels));
+            let body = build_find_call(&f.class, stored_id(idx, r, keeps_keys, identify_labels));
             MethodDef {
                 visibility: crate::dialect::MethodVisibility::Public,
                 unsupported_formals: None,
@@ -428,7 +428,7 @@ fn build_by_label_body(cls: &ClassId, records: &[LoweredFixtureRecord], keeps_ke
             Span::synthetic(),
             ExprNode::If {
                 cond,
-                then_branch: build_find_call(cls, record_id(idx, r, keeps_keys, identify_labels)),
+                then_branch: build_find_call(cls, stored_id(idx, r, keeps_keys, identify_labels)),
                 else_branch: chain,
             },
         );
@@ -456,7 +456,7 @@ fn fixture_identify(label: &str) -> i64 {
 /// keeps a row's explicit key; else when `identify_labels` is set, Rails'
 /// `FixtureSet.identify(label)`; else its 1-based position in the file.
 /// An `id:` the YAML does not give as an integer literal (an ERB tag)
-/// falls back to the unlabeled key.
+/// falls back to the unlabeled key, and is found by [`stored_id`].
 fn record_id(idx: usize, r: &LoweredFixtureRecord, keeps_keys: bool, identify_labels: bool) -> i64 {
     if !keeps_keys {
         return (idx + 1) as i64;
@@ -477,9 +477,38 @@ fn record_id(idx: usize, r: &LoweredFixtureRecord, keeps_keys: bool, identify_la
         })
 }
 
+/// Whether the row's own `id:` is known only once the row is loaded: an ERB tag, or a String key.
+fn id_known_at_load(r: &LoweredFixtureRecord, keeps_keys: bool) -> bool {
+    keeps_keys
+        && r.fields.iter().any(|f| {
+            f.column.as_str() == "id"
+                && match &f.value {
+                    LoweredFixtureValue::Literal { raw, .. } => raw.trim().parse::<i64>().is_err(),
+                    LoweredFixtureValue::Ruby(_) => true,
+                    LoweredFixtureValue::FkLookup { .. } => false,
+                }
+        })
+}
+
+/// The ivar a fixture module keeps such an id in. Not `__fx_id_`, the Ruby emit's cache slot of a row labelled `id_one`.
+pub(crate) const ID_SLOT: &str = "__fxid_";
+
+fn id_slot(r: &LoweredFixtureRecord) -> Symbol {
+    Symbol::from(format!("{ID_SLOT}{}", r.label.as_str()))
+}
+
+/// The id a label method finds its row by.
+fn stored_id(idx: usize, r: &LoweredFixtureRecord, keeps_keys: bool, identify_labels: bool) -> Expr {
+    // Not the tag's expression again: `SecureRandom.random_number` answers another number each time.
+    if id_known_at_load(r, keeps_keys) {
+        return Expr::new(Span::synthetic(), ExprNode::Ivar { name: id_slot(r) });
+    }
+    lit_int(record_id(idx, r, keeps_keys, identify_labels))
+}
+
 /// `<Class>.find(<id>)` — used by each label method to return the
 /// persisted record corresponding to that fixture row.
-fn build_find_call(cls: &ClassId, id: i64) -> Expr {
+fn build_find_call(cls: &ClassId, id: Expr) -> Expr {
     let class_const = with_ty(
         Expr::new(
             Span::synthetic(),
@@ -493,7 +522,7 @@ fn build_find_call(cls: &ClassId, id: i64) -> Expr {
             ExprNode::Send {
                 recv: Some(class_const),
                 method: Symbol::from("find"),
-                args: vec![lit_int(id)],
+                args: vec![id],
                 block: None,
                 parenthesized: true,
             },
@@ -723,6 +752,16 @@ fn build_load_method_body(
             ),
             Ty::Bool,
         ));
+        if id_known_at_load(r, keeps_keys) {
+            let id = Expr::new(
+                Span::synthetic(),
+                ExprNode::Send { recv: Some(instance_var), method: Symbol::from("id"), args: vec![], block: None, parenthesized: false },
+            );
+            exprs.push(Expr::new(
+                Span::synthetic(),
+                ExprNode::Assign { target: crate::expr::LValue::Ivar { name: id_slot(r) }, value: id },
+            ));
+        }
     }
     Expr::new(Span::synthetic(), ExprNode::Seq { exprs })
 }

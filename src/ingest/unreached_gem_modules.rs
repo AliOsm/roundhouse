@@ -55,7 +55,7 @@ pub(super) fn drop(app: &mut App, dir: &Path) {
                 && lc.methods.is_empty()
                 && !lc.has_calls()
                 && lc.constants.is_empty()
-                && lc.includes.is_empty()
+                && !lc.has_includes()
         };
         let classes = by_file.get(path).map(Vec::as_slice).unwrap_or_default();
         let models = models_by_file.get(path).map(Vec::as_slice).unwrap_or_default();
@@ -103,6 +103,10 @@ pub(super) fn drop(app: &mut App, dir: &Path) {
     let mut live_targets: HashSet<String> = HashSet::default();
     // Not only what a source spells: a model macro includes the modules it builds the names of (devise's `const_get(m.to_s.classify)`).
     live_targets.extend(app.macro_includes.iter().map(|(_, m)| m.0.to_string()));
+    // `SolidQueue.schedule_recurring_task` names the module, and runs on the record.
+    if live.iter().any(|text| super::recurring_task_api::named_in(text.as_bytes())) {
+        live_targets.insert("SolidQueue::RecurringTask".to_string());
+    }
     for model in &app.models {
         let targets: Vec<String> = model.associations().flat_map(association_targets).collect();
         match model_file(model).and_then(path_of).filter(|p| candidates.contains_key(p)) {
@@ -256,7 +260,7 @@ fn spans(lc: &LibraryClass) -> impl Iterator<Item = Span> + '_ {
     lc.methods
         .iter()
         .map(|m| m.name_span)
-        .chain(lc.include_spans.iter().copied())
+        .chain(lc.include_spans().copied())
         .chain(std::iter::once(lc.parent_span))
         .chain(lc.calls().map(|c| c.span))
         .chain(lc.constants.iter().map(|(_, e)| e.span))

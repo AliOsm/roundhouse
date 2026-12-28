@@ -544,7 +544,7 @@ fn synthesize(class: &mut LibraryClass, decl: &Decl) -> IngestResult<()> {
     }
     class.methods.append(&mut methods);
     class.parent = None;
-    class.includes.retain(|i| i.0.as_str() != JSON_MODULE);
+    class.retain_includes(|i| i.0.as_str() != JSON_MODULE);
     class.retain_calls(|_| false);
     class.origin = Some(LibraryClassOrigin::RepresentableDecorator {
         declaration_span: span,

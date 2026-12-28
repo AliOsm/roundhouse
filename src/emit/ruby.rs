@@ -1839,7 +1839,9 @@ fn emit_spinel_with_param_binds_inner(app: &App, param_binds: bool, cruby: bool)
                      \x20\x20\x20\x20else\n\
                      \x20\x20\x20\x20\x20\x20path = yield\n\
                      \x20\x20\x20\x20end\n\
-                     \x20\x20\x20\x20path + RouteHelpers.query_suffix(opts_h)\n\
+                     \x20\x20\x20\x20suffix = RouteHelpers.query_suffix(opts_h)\n\
+                     \x20\x20\x20\x20# Not a second slash: the root path ends in the one `trailing_slash:` asks for.\n\
+                     \x20\x20\x20\x20path + (path.end_with?(\"/\") ? suffix.delete_prefix(\"/\") : suffix)\n\
                      \x20\x20end\n\n\
                      \x20\x20def self._append_extra_query(path, extra, handle_anchor)\n\
                      \x20\x20\x20\x20return _apply_script_name(path) if extra.nil?\n\
@@ -2393,8 +2395,7 @@ fn emit_spinel_with_param_binds_inner(app: &App, param_binds: bool, cruby: bool)
                 if !class_helpers.is_empty() {
                     let mut helper_lc = lc_for_emit.clone();
                     helper_lc.methods = class_helpers.clone();
-                    helper_lc.includes.clear();
-                    helper_lc.include_statements.clear();
+                    helper_lc.clear_includes();
                     helper_lc.constants.clear();
                     let helper_emitted = library::emit_library_class_decl_with_synthesized(
                         &helper_lc,

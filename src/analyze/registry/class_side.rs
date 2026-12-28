@@ -172,7 +172,7 @@ fn declaration_closed(lc: &LibraryClass, declarations: &HashMap<&ClassId, Vec<&L
         && lc.origin.is_none()
         && lc.constants.iter().all(|(_, value)| !reaches_metaprogramming(value))
         && lc.ran.variables().all(|value| !reaches_metaprogramming(value))
-        && lc.includes.iter().all(module_ok)
+        && lc.includes().all(module_ok)
         && methods_closed(lc)
 }
 
