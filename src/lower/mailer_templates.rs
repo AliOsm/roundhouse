@@ -206,13 +206,13 @@ fn module_mails(app: &App, mailers: &BTreeSet<String>) -> (BTreeSet<String>, Has
             .library_classes
             .iter()
             .filter(|c| chain.iter().any(|k| k == c.name.0.as_str()))
-            .flat_map(|c| c.includes.iter().map(|m| m.0.to_string()))
+            .flat_map(|c| c.includes().map(|m| m.0.to_string()))
             .collect();
         let mut included: BTreeSet<String> = BTreeSet::new();
         while let Some(m) = pending.pop() {
             for module in resolve(&m) {
                 if included.insert(module.name.0.to_string()) {
-                    pending.extend(module.includes.iter().map(|i| i.0.to_string()));
+                    pending.extend(module.includes().map(|i| i.0.to_string()));
                     if module.methods.iter().any(|m| calls_mail(&m.body)) {
                         module_mail.insert(module.name.0.to_string());
                     }

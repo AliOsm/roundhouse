@@ -1233,7 +1233,7 @@ impl<'a> SourceContractIndex<'a> {
             index.add_fragment(
                 &class.name,
                 class.parent.as_ref(),
-                class.includes.iter().cloned(),
+                class.includes().cloned(),
             );
             index.add_methods(&class.name, class.methods.iter(), false);
             // Not one branch's contract for all: a constructor a load-time conditional defines differs by which branch ran.

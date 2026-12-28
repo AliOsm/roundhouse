@@ -233,7 +233,7 @@ pub(super) fn resolve(app: &mut App) {
                     // which copied that one. `ancestor_method` finding none is no proof, so no declaration may name one.
                     let alone = candidates.iter().filter(|c| c.name == lc.name).all(|c| {
                         c.parent.is_none()
-                            && c.includes.is_empty()
+                            && !c.has_includes()
                             && !c.calls().any(|call| matches!(&*call.node, ExprNode::Send { recv: None, method, .. } if matches!(method.as_str(), "include" | "prepend" | "extend")))
                     });
                     // Nor a name every object answers (`to_s`): then Object's is what an alias read ahead of the other file copies.
@@ -353,17 +353,18 @@ fn ancestor_method<'a>(
     receiver: MethodReceiver,
     at: Span,
 ) -> Option<&'a MethodDef> {
-    if named(app, lc.name.0.as_str()).into_iter().any(|c| !std::ptr::eq(c, lc) && !c.includes.is_empty()) {
+    if named(app, lc.name.0.as_str()).into_iter().any(|c| !std::ptr::eq(c, lc) && c.has_includes()) {
         return None;
     }
     let prepends = lc.calls().any(|call| {
         matches!(&*call.node, ExprNode::Send { recv: None, method, .. } if method.as_str() == "prepend")
     });
-    if prepends || lc.includes.len() != lc.include_spans.len() {
+    if prepends {
         return None;
     }
-    for (module, span) in lc.includes.iter().zip(&lc.include_spans) {
-        if span.is_synthetic() || span.file != at.file || span.start > at.start {
+    for include in lc.include_entries() {
+        let module = &include.module;
+        if include.source().is_none_or(|span| span.file != at.file || span.start > at.start) {
             return None;
         }
         let modules: Vec<&LibraryClass> = app.iter().copied().filter(|c| c.is_module && c.name == *module).collect();
@@ -378,7 +379,7 @@ fn ancestor_method<'a>(
         if receiver != MethodReceiver::Instance {
             return None;
         }
-        let includes: Vec<&ClassId> = named(app, id).into_iter().flat_map(|c| c.includes.iter()).collect();
+        let includes: Vec<&ClassId> = named(app, id).into_iter().flat_map(|c| c.includes()).collect();
         includes.into_iter().rev().find_map(|module| {
             app.iter()
                 .filter(|c| c.is_module && c.name == *module)
@@ -444,7 +445,7 @@ fn answered_outside_the_app(app: &[&LibraryClass], lc: &LibraryClass, name: &str
     // An include is the app's module it names from where the class is (rexml's `include Node` in `REXML::Child`), or
     // one the app does not carry (erb's `include ERB::Escape`, a C extension's), which Ruby resolves the alias in.
     let includes_it = |class: &str| {
-        named(app, class).into_iter().flat_map(|c| c.includes.iter()).any(|module| {
+        named(app, class).into_iter().flat_map(|c| c.includes()).any(|module| {
             let Some(resolved) = module_named(app, class, module.0.as_str()) else { return true };
             app.iter().filter(|c| c.is_module && c.name.0.as_str() == resolved).flat_map(|c| c.methods.iter()).any(|m| m.name.as_str() == name)
                 || core_module_answers(&resolved, name)

@@ -225,7 +225,7 @@ fn shadows_supplied_initialize(app: &App) -> HashSet<ClassId> {
         None => !catalog_leaves(module.0.as_str(), Question::NewOrInitialize),
         Some(known) => known.iter().any(|c| {
             !c.is_module
-                || !c.includes.is_empty()
+                || c.has_includes()
                 || c.calls().any(prepends)
                 || c.methods.iter().any(|m| m.receiver == MethodReceiver::Instance && m.name == initialize)
         }),
@@ -239,7 +239,7 @@ fn shadows_supplied_initialize(app: &App) -> HashSet<ClassId> {
                 .all(|m| declared(name, m))
             && parts.iter().all(|class| class.parent.as_ref().is_none_or(|parent| out.contains(parent)))
             && parts.iter().any(|class| class.parent.is_some())
-            && !parts.iter().any(|class| class.includes.iter().any(&brings_initialize) || class.calls().any(prepends))
+            && !parts.iter().any(|class| class.includes().any(&brings_initialize) || class.calls().any(prepends))
             && !parts.iter().any(|class| may_define_initialize(class.methods.iter()))
             && !prepended_elsewhere(name)
     };

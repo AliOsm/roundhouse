@@ -422,7 +422,7 @@ fn walk_inheritance_for_method(
         // Visit includes (mixins) before parent — matches Ruby MRO
         // for the single-include shape framework Ruby uses.
         // Reverse-iter so the stack pop order matches source order.
-        for inc in lc.includes.iter().rev() {
+        for inc in lc.includes().rev() {
             if let Some(inc_lc) = registry.get(inc).and_then(|v| v.first()) {
                 stack.push(*inc_lc);
             }
@@ -459,7 +459,7 @@ fn lookup_method<'a>(
             if let Some(m) = lc.methods.iter().find(|m| m.name == *method) {
                 return Some((lc.name.clone(), m));
             }
-            for inc in lc.includes.iter().rev() {
+            for inc in lc.includes().rev() {
                 if let Some(inc_lc) = registry.get(inc).and_then(|v| v.first()) {
                     stack.push(*inc_lc);
                 }

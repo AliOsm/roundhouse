@@ -103,8 +103,7 @@ impl OwnerIndex {
             }
             includes.insert(
                 name.clone(),
-                lc.includes
-                    .iter()
+                lc.includes()
                     .filter_map(|m| resolve_const(&names, &name, m.0.as_str()))
                     .collect(),
             );

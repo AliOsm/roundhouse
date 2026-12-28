@@ -533,7 +533,7 @@ impl<'a> Ctx<'a> {
         out: &mut Vec<&'a LibraryClass>,
         seen: &mut HashSet<ClassId>,
     ) {
-        for include in class.includes.iter().rev() {
+        for include in class.includes().rev() {
             let Some(module) = self.module(include, &class.name) else {
                 continue;
             };
@@ -561,8 +561,8 @@ impl<'a> Ctx<'a> {
                 return Some("computed include".to_owned());
             }
             class
-                .includes
-                .iter()
+                .includes()
+                
                 .find(|i| self.module(i, &class.name).is_none())
                 .map(|i| format!("includes `{}`", i.0.as_str()))
         })

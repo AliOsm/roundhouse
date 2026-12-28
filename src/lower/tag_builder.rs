@@ -472,7 +472,7 @@ fn classes_owning(
                     if lc.methods.iter().any(|m| m.name == tag && (m.receiver == crate::dialect::MethodReceiver::Instance || (class_side && !included))) {
                         return true;
                     }
-                    stack.extend(lc.includes.iter().map(|m| (m, true)));
+                    stack.extend(lc.includes().map(|m| (m, true)));
                 }
                 continue;
             }

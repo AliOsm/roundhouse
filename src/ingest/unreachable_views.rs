@@ -658,7 +658,7 @@ fn render_literals_outside_controllers(app: &App, unrouted: &HashSet<String>) ->
     let live_actions = spans_of(true);
     let model_spans: HashSet<crate::span::Span> = app.models.iter().flat_map(|m| m.methods().map(|m| m.body.span)).collect();
     let included = |lc: &crate::dialect::LibraryClass| {
-        app.library_classes.iter().any(|c| c.includes.iter().any(|i| i.0.as_str().trim_start_matches("::") == lc.name.0.as_str()))
+        app.library_classes.iter().any(|c| c.includes().any(|i| i.0.as_str().trim_start_matches("::") == lc.name.0.as_str()))
     };
     let mut out = Vec::new();
     let mut collect = |e: &Expr| visit_renders(e, &mut |lits, _, _| out.extend(lits.iter().cloned()));

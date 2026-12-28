@@ -448,7 +448,7 @@ pub fn unrecorded(lc: &LibraryClass) -> impl Iterator<Item = (&'static str, Body
     lc.constants
         .iter()
         .map(move |(_, value)| of("constant", value))
-        .chain(lc.include_spans.iter().map(|span| ("include", BodyStatement::own(*span))))
+        .chain(lc.include_spans().map(|span| ("include", BodyStatement::own(*span))))
         .filter(|(_, s)| {
             s.span().file != FileId(0) && !lc.ran.0.iter().any(|r| r.span() == s.span() && r.step() == s.step())
         })
