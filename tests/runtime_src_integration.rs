@@ -1669,7 +1669,8 @@ fn every_runtime_method_body_concretely_typed() {
     // with is a record, a list or a relation, of any class.
     // Together: 1595.
     // MEASURED 1613 with the condition's `records` and its two columns (relation.rb), +18: a list's members are records, keys or nil.
-    const CEILING: usize = 1613;
+    // MEASURED 1614 with `UnfilteredParameters.hash_of` (parameter_missing.rb), +1: the empty Hash it answers for an absent param.
+    const CEILING: usize = 1614;
     assert!(
         total_gradual <= CEILING,
         "{total_gradual} Ty::Untyped sites exceeds ceiling of {CEILING}"

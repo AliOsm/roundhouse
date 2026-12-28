@@ -11,6 +11,11 @@ module ActionController
   class UnpermittedParameters < StandardError
   end
 
+  class UnfilteredParameters < ArgumentError
+    def initialize: () -> void
+    def self.hash_of: (Roundhouse::ParamValue value) -> Hash[String, Roundhouse::ParamValue]
+  end
+
   class BadRequest < StandardError
     def initialize: (?String msg) -> void
   end

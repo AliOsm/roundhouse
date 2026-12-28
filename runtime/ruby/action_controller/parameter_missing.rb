@@ -38,6 +38,20 @@ module ActionController
   class UnpermittedParameters < StandardError
   end
 
+  # Raised where the app turns params no `permit` answered into a Hash (`params[:post].to_h`), as Rails does.
+  class UnfilteredParameters < ArgumentError
+    def initialize
+      super("unable to convert unpermitted parameters to hash")
+    end
+
+    def self.hash_of(value)
+      return {} if value.nil?
+      raise NoMethodError, "undefined method 'to_h' for a request's value that is not a Hash" unless value.is_a?(Hash)
+      raise UnfilteredParameters.new unless Rails.application.action_controller_permit_all_parameters
+      value
+    end
+  end
+
   # Raised by app code to answer 400; the dispatchers rescue it beside `ParameterMissing`, as Rails' rescue_responses do.
   class BadRequest < StandardError
     def initialize(msg = "ActionController::BadRequest")

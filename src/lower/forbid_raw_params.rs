@@ -1,6 +1,7 @@
 //! `Post.new(params[:post])` → `Post.new(ActiveRecord::Base._no_raw_params?(p = params[:post]) ? {} : p)`: a request's params
 //! reach the emitted program as a plain Hash, which no longer says whether a `permit` answered it. Rails refuses the
-//! unpermitted ones with `ActiveModel::ForbiddenAttributesError`, so the call that hands them over does.
+//! unpermitted ones with `ActiveModel::ForbiddenAttributesError`, so the call that hands them over does. `params[:post].to_h`
+//! is refused too, with Rails' `ActionController::UnfilteredParameters`.
 
 use crate::app::App;
 use crate::det::{HashMap, HashSet};
@@ -166,6 +167,18 @@ fn raw_locals(body: &Expr, helpers: &HashSet<Symbol>) -> HashSet<Symbol> {
 
 fn rewrite(e: &mut Expr, models: &Models, helpers: &HashSet<Symbol>, locals: &HashSet<Symbol>) {
     e.node.for_each_child_mut(&mut |c| rewrite(c, models, helpers, locals));
+    // `params[:post].to_h`, which would hand the model an ordinary Hash. Not `(params[:post] || {}).to_h`, whose Hash may be the app's.
+    if let ExprNode::Send { recv: Some(r), method, args, block: None, .. } = &mut *e.node
+        && matches!(method.as_str(), "to_h" | "to_hash")
+        && args.is_empty()
+        && !matches!(&*r.node, ExprNode::BoolOp { .. })
+        && is_raw(r, helpers, locals)
+    {
+        args.push(r.clone());
+        *r = Expr::new(e.span, ExprNode::Const { path: vec![Symbol::from("ActionController"), Symbol::from("UnfilteredParameters")] });
+        *method = Symbol::from("hash_of");
+        return;
+    }
     let empty_for_nil = match &*e.node {
         ExprNode::Send { recv: Some(r), method, args, .. } if matches!(args.as_slice(), [arg] if is_raw(arg, helpers, locals)) => {
             let name = method.as_str();
