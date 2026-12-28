@@ -323,7 +323,7 @@ fn add_callbacks(model: &Model, assoc: &Association) -> Option<Vec<(bool, Vec<As
     }
     // Rails stops the add at a `throw :abort`, which nothing here catches.
     let throws = |handler: &AssociationCallbackHandler| match handler {
-        AssociationCallbackHandler::Method(name) => model.methods().find(|m| &m.name == name).is_none_or(|m| throws(&m.body)),
+        AssociationCallbackHandler::Method(name) => !model.methods().any(|m| &m.name == name) || reaches_throw(model, name, &mut BTreeSet::new()),
         AssociationCallbackHandler::Proc { body, .. } => body.contains("throw"),
     };
     adds.into_iter()
@@ -334,13 +334,25 @@ fn add_callbacks(model: &Model, assoc: &Association) -> Option<Vec<(bool, Vec<As
         .collect()
 }
 
-fn throws(e: &Expr) -> bool {
-    if matches!(&*e.node, ExprNode::Send { recv: None, method, .. } if method.as_str() == "throw") {
-        return true;
+/// Whether the method, or one of the model's own it calls, throws.
+fn reaches_throw(model: &Model, name: &Symbol, seen: &mut BTreeSet<Symbol>) -> bool {
+    fn walk(model: &Model, e: &Expr, seen: &mut BTreeSet<Symbol>) -> bool {
+        if let ExprNode::Send { recv, method, .. } = &*e.node
+            && recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef))
+            && (method.as_str() == "throw" || reaches_throw(model, method, seen))
+        {
+            return true;
+        }
+        let mut found = false;
+        e.node.for_each_child(&mut |c| found = found || walk(model, c, seen));
+        found
     }
-    let mut found = false;
-    e.node.for_each_child(&mut |c| found = found || throws(c));
-    found
+    seen.insert(name.clone()) && model.methods().filter(|m| &m.name == name).any(|m| walk(model, &m.body, seen))
+}
+
+/// Rails keeps the last declaration of a name.
+fn declared_again(body: &[ModelBodyItem], index: usize, name: &Symbol) -> bool {
+    body[index + 1..].iter().any(|later| matches!(later, ModelBodyItem::Association { assoc, .. } if assoc.name() == name))
 }
 
 /// The held has_many's source with its callbacks around each add, as Rails' `replace_on_target` runs them: a created or
@@ -375,9 +387,9 @@ fn with_add_callbacks(
     format!(
         "{head}{procs}  def __adding_{n}(record)\n{before}    nil\n  end\n\n  def __added_{n}(record)\n{after}    nil\n  end\n\n  \
          def __hold_{n}(record)\n    __adding_{n}(record)\n    __keep_{n}(record)\n    __added_{n}(record)\n    record\n  end\n\n  \
-         def __create_{n}(record)\n    {owner}.transaction do\n      __adding_{n}(record)\n      saved = record.save\n      __keep_{n}(record)\n      __added_{n}(record)\n      raise ActiveRecord::Rollback unless saved\n    end\n    record\n  end\n\n  \
-         def __create_bang_{n}(record)\n    {owner}.transaction do\n      __adding_{n}(record)\n      record.save!\n      __keep_{n}(record)\n      __added_{n}(record)\n    end\n    record\n  end\n\n  \
-         def __push_{n}(record)\n    if new_record?\n      __adding_{n}(record)\n{set_owner}{set_type}      __keep_{n}(record)\n      __added_{n}(record)\n      return {n}\n    end\n    pushed = false\n    {owner}.transaction do\n      __adding_{n}(record)\n      record.{fk} = id\n{set_type}      pushed = record.save\n      @{n}_loaded = false\n      __added_{n}(record)\n      raise ActiveRecord::Rollback unless pushed\n    end\n    pushed ? {n} : nil\n  end\n\n{}",
+         def __create_{n}(record)\n    {owner}.transaction do\n      __adding_{n}(record)\n      record.{fk} = id\n{set_type}      saved = record.save\n      __keep_{n}(record)\n      __added_{n}(record)\n      raise ActiveRecord::Rollback unless saved\n    end\n    record\n  end\n\n  \
+         def __create_bang_{n}(record)\n    {owner}.transaction do\n      __adding_{n}(record)\n      record.{fk} = id\n{set_type}      record.save!\n      __keep_{n}(record)\n      __added_{n}(record)\n    end\n    record\n  end\n\n  \
+         def __push_{n}(record)\n    if new_record?\n      __adding_{n}(record)\n{set_owner}{set_type}      __keep_{n}(record)\n      __added_{n}(record)\n      return {n}\n    end\n    pushed = false\n    {owner}.transaction do\n      __adding_{n}(record)\n      record.{fk} = id\n{set_type}      pushed = record.save\n      @{n}_loaded = false\n      __keep_{n}(record) unless pushed\n      __added_{n}(record)\n      raise ActiveRecord::Rollback unless pushed\n    end\n    pushed ? {n} : nil\n  end\n\n{}",
         &src[push_all..]
     )
 }
@@ -389,7 +401,7 @@ fn kept_by_writer(writer: &str, n: &str) -> String {
     writer.replacen(
         &all,
         &format!(
-            "      before = __held_{n}_list\n      stay = before.select {{ |h| records.any? {{ |record| record.equal?(h) }} }}\n      @__held_{n} = stay.empty? ? nil : stay\n      records.each {{ |record| __push_{n}(record) unless before.any? {{ |h| h.equal?(record) }} }}\n"
+            "      before = __held_{n}_list\n      stay = before.select {{ |h| records.any? {{ |record| record.equal?(h) || (!record.new_record? && record.id == h.id) }} }}\n      @__held_{n} = stay.empty? ? nil : stay\n      records.each {{ |record| __push_{n}(record) unless before.any? {{ |h| h.equal?(record) || (!record.new_record? && record.id == h.id) }} }}\n"
         ),
         1,
     )
@@ -414,10 +426,14 @@ pub(crate) fn report_callbacks_no_target_runs(app: &mut App) {
             continue;
         }
         let snapshot = model.clone();
-        for item in &mut model.body {
+        for (index, item) in model.body.iter_mut().enumerate() {
             let ModelBodyItem::Association { assoc, .. } = item else { continue };
             let runs = add_callbacks(&snapshot, assoc).is_some();
             let Association::HasMany { name, callbacks, .. } = assoc else { continue };
+            if declared_again(&snapshot.body, index, name) {
+                callbacks.clear();
+                continue;
+            }
             callbacks.retain(|callback| {
                 let kept = runs && adds(callback);
                 if !kept {
@@ -427,6 +443,22 @@ pub(crate) fn report_callbacks_no_target_runs(app: &mut App) {
             });
         }
     }
+}
+
+/// The has_many names a callback lambda adds to: its body is source here, which [`used_names`] cannot walk.
+fn names_in_callbacks(app: &App) -> BTreeSet<String> {
+    static ADDS: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"\.(\w+)(?:\.(?:build|create!?|update)\b|\s*<<)").expect("literal pattern"));
+    let mut out = BTreeSet::new();
+    for assoc in app.models.iter().flat_map(|m| m.associations()) {
+        let Association::HasMany { callbacks, .. } = assoc else { continue };
+        for handler in callbacks.iter().flat_map(|c| c.handlers.iter().flatten()) {
+            if let AssociationCallbackHandler::Proc { body, .. } = handler {
+                out.extend(ADDS.captures_iter(body).map(|c| c[1].to_string()));
+            }
+        }
+    }
+    out
 }
 
 /// The rest, for a target that does not expand them.
@@ -451,6 +483,7 @@ pub(crate) fn expand(app: &mut App) {
     assigned.extend(attribute_keys(app));
     let mut used = used_names(app);
     used.extend(assigned.iter().cloned());
+    used.extend(names_in_callbacks(app));
     if used.is_empty() && !app.models.iter().any(|m| m.associations().any(|a| matches!(a, Association::HasMany { callbacks, .. } if !callbacks.is_empty()))) {
         return;
     }
@@ -509,6 +542,9 @@ pub(crate) fn expand(app: &mut App) {
             else {
                 continue;
             };
+            if declared_again(&model.body, index, name) {
+                continue;
+            }
             let adds = add_callbacks(model, assoc);
             if !used.contains(name.as_str()) && adds.is_none() {
                 continue;

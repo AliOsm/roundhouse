@@ -28,6 +28,27 @@ fn the_forms_no_target_runs_are_reported_by_check() {
     assert_eq!(named(with_callbacks("nil").ingest_warnings()), ["after_remove:"]);
 }
 
+/// What a method of the owner's cannot hold, or would stop the add from further down.
+#[test]
+fn a_handler_it_cannot_carry_is_reported() {
+    let written = |options: &str| {
+        named(
+            emit_and_run::real_blog()
+                .edit("app/models/article.rb", "has_many :comments, dependent: :destroy", &format!("prefix = \"x\"\n  has_many :comments, dependent: :destroy, {options}\n\n  def stop(_comment)\n    halt\n  end\n\n  def halt\n    throw :abort\n  end"))
+                .ingest_warnings(),
+        )
+    };
+    assert!(written("before_add: ->(owner, comment) { comment.body = owner.title }").is_empty());
+    for handler in [
+        ":stop",
+        "->(_owner, comment) { comment.body = prefix }",
+        "->(_owner, comment, **options) { comment.body = options.to_s }",
+        "->(_owner, comment) { @last = comment }",
+    ] {
+        assert_eq!(written(&format!("before_add: {handler}")), ["before_add:"], "{handler}");
+    }
+}
+
 #[test]
 fn a_target_with_no_callbacks_reports_them() {
     let of = |target| named(with_callbacks("nil").lowering_warnings(target).into_iter().map(|w| w.message).collect());

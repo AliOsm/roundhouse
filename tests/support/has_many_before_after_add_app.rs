@@ -34,8 +34,17 @@ new with: before "w" false false 0; after w false 1
 loaded create: before "lc" false true 2; after lc true 3
 ["one", "three", "lc"]
 loaded build: before "lb" false true 3; after lb false 4
+push invalid: before "" false false 4; after  false 5
+push detach: before "detach" false false 5; after detach true 6
+create detach: before "detach" false true 6; after detach true 7
+2
+after raises: before "late" false true 7 raised ArgumentError
+0
+same row: before "kept" true false 0; after kept true 1
+same row again: 
+[]
 found owner: 
-4
+6
 load: 
 owner destroy: 
 "##;
@@ -53,7 +62,7 @@ end
             "app/models/playlist.rb",
             r##"class Playlist < ApplicationRecord
   has_many :tracks, dependent: :destroy,
-    before_add: [:note_before, :limit], after_add: ->(owner, track) { owner.events << "after #{track.title} #{track.persisted?} #{owner.tracks.size}" }
+    before_add: [:note_before, :limit, :detach], after_add: [:refuse_late, ->(owner, track) { owner.events << "after #{track.title} #{track.persisted?} #{owner.tracks.size}" }]
 
   def events
     @events ||= []
@@ -73,6 +82,14 @@ end
     errors.add(:tracks, "too many") if tracks.size >= 3
     raise ArgumentError, "banned" if track.title == "banned"
   end
+
+  def detach(track)
+    track.playlist_id = nil if track.title == "detach"
+  end
+
+  def refuse_late(track)
+    raise ArgumentError, "late" if track.title == "late"
+  end
 end
 "##,
         )
@@ -81,6 +98,29 @@ end
             r##"class Track < ApplicationRecord
   belongs_to :playlist, optional: true
   validates :title, presence: true
+end
+"##,
+        )
+        .write(
+            "app/models/mixtape.rb",
+            r##"class Mixtape < ApplicationRecord
+  has_many :songs, before_add: :note
+  has_many :songs
+
+  def note(song)
+    log << song.title
+  end
+
+  def log
+    @log ||= []
+  end
+end
+"##,
+        )
+        .write(
+            "app/models/song.rb",
+            r##"class Song < ApplicationRecord
+  belongs_to :mixtape, optional: true
 end
 "##,
         )
@@ -136,6 +176,19 @@ end
     show("loaded create", r) { r.tracks.create!(title: "lc") }
     puts r.tracks.map(&:title).inspect
     show("loaded build", r) { r.tracks.build(title: "lb") }
+    show("push invalid", r) { r.tracks << Track.new(title: "") }
+    show("push detach", r) { r.tracks << Track.new(title: "detach") }
+    show("create detach", r) { r.tracks.create!(title: "detach") }
+    puts Track.where(title: "detach", playlist_id: r.id).count
+    show("after raises", r) { r.tracks.create!(title: "late") }
+    puts Track.where(title: "late").count
+    kept = Track.create!(title: "kept")
+    o = Playlist.new(name: "same row")
+    show("same row", o) { o.tracks = [kept] }
+    show("same row again", o) { o.tracks = [Track.find(kept.id)] }
+    m = Mixtape.create!(name: "again")
+    m.songs.create!(title: "s")
+    puts m.log.inspect
     show("found owner", r) { Playlist.find(r.id).tracks.create!(title: "fo") }
     puts Track.where(playlist_id: r.id).count
     show("load", q) { Playlist.find(q.id).tracks.to_a }
@@ -153,6 +206,13 @@ end
   create_table "tracks", force: :cascade do |t|
     t.string "title"
     t.integer "playlist_id"
+  end
+  create_table "mixtapes", force: :cascade do |t|
+    t.string "name"
+  end
+  create_table "songs", force: :cascade do |t|
+    t.string "title"
+    t.integer "mixtape_id"
   end
 end
 "##,

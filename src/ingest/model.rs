@@ -7456,13 +7456,22 @@ fn callback_handlers(value: &ruby_prism::Node<'_>, file: &str) -> Option<Vec<cra
             .filter_map(|p| p.as_required_parameter_node().map(|p| String::from_utf8_lossy(p.name().as_slice()).into_owned()))
             .collect();
         let [owner, record] = names.as_slice() else { return None };
-        if params.requireds().iter().count() != 2 || params.optionals().iter().count() != 0 || params.rest().is_some() || params.keywords().iter().count() != 0 {
+        if params.requireds().iter().count() != 2 || params.optionals().iter().count() != 0 || params.rest().is_some()
+            || params.posts().iter().count() != 0 || params.keywords().iter().count() != 0 || params.keyword_rest().is_some() || params.block().is_some()
+        {
             return None;
         }
         let body = lambda.body()?;
         let read = ingest_expr(&body, file).ok()?;
         // Rails calls it with the class as `self`, which a method of the owner's is not.
         if reads_self(&read) {
+            return None;
+        }
+        // Nor what a method cannot see: a local of the class body.
+        let mut bound: Vec<String> = names.clone();
+        let mut read_names = Vec::new();
+        local_names(&read, &mut bound, &mut read_names);
+        if read_names.iter().any(|name| !bound.contains(name)) {
             return None;
         }
         Some(Handler::Proc { owner: owner.clone(), record: record.clone(), body: String::from_utf8_lossy(body.location().as_slice()).into_owned() })
@@ -7473,9 +7482,29 @@ fn callback_handlers(value: &ruby_prism::Node<'_>, file: &str) -> Option<Vec<cra
     }
 }
 
+fn local_names(e: &Expr, bound: &mut Vec<String>, read: &mut Vec<String>) {
+    use crate::expr::{ExprNode, LValue};
+    match &*e.node {
+        ExprNode::Var { name, .. } => read.push(name.as_str().to_string()),
+        ExprNode::Assign { target: LValue::Var { name, .. }, .. } => bound.push(name.as_str().to_string()),
+        ExprNode::Lambda { params, .. } => bound.extend(params.iter().map(|p| p.as_str().to_string())),
+        _ => {}
+    }
+    e.node.for_each_child(&mut |c| local_names(c, bound, read));
+}
+
 fn reads_self(e: &Expr) -> bool {
     use crate::expr::ExprNode;
-    if matches!(&*e.node, ExprNode::SelfRef | ExprNode::Ivar { .. } | ExprNode::Send { recv: None, .. } | ExprNode::Return { .. }) {
+    if matches!(
+        &*e.node,
+        ExprNode::SelfRef
+            | ExprNode::Ivar { .. }
+            | ExprNode::Send { recv: None, .. }
+            | ExprNode::Return { .. }
+            | ExprNode::MultiAssign { .. }
+            | ExprNode::Assign { target: crate::expr::LValue::Ivar { .. }, .. }
+            | ExprNode::OpAssign { target: crate::expr::LValue::Ivar { .. }, .. }
+    ) {
         return true;
     }
     let mut found = false;
