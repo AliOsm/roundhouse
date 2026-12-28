@@ -1614,6 +1614,10 @@ mod erb_util_json_escape_native;
 mod application_message_verifier;
 #[path = "spinel_toolchain/application_message_verifier.rs"]
 mod application_message_verifier_native;
+#[path = "support/temporal_attribute_values_app.rs"]
+mod temporal_attribute_values_app;
+#[path = "spinel_toolchain/temporal_attribute_values.rs"]
+mod temporal_attribute_values;
 #[path = "support/dirty_will_change.rs"]
 mod dirty_will_change_contract;
 #[path = "spinel_toolchain/dirty_will_change.rs"]

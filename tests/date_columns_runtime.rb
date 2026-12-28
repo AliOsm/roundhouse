@@ -62,7 +62,7 @@ if ARGV.first == "native"
 else
   equal("2024-01-31", entry.due_on_raw)
   equal("2024-01-31", entry.attributes["due_on"]) # attributes remains stored text
-  equal(String, entry[:observed_at].class) # timestamp index behavior is unchanged
+  equal(Time, entry[:observed_at].class)
   equal(Time, entry[:opens_at].class)
   ActiveSupport.use_zone("Pacific/Auckland") do
     date_value("2024-01-31", entry.due_on)
