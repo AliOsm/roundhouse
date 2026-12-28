@@ -14,7 +14,6 @@ pub fn app() -> Overlay {
         .write("app/models/item.rb", "class Item < ApplicationRecord\nend\n")
         .write("app/models/ticket_item.rb", "class TicketItem < Item\n  has_many :photos, dependent: :destroy\n  has_many :uploads, as: :owner, dependent: :delete_all\n  has_one :seat, dependent: :destroy\n  has_many :tags, dependent: :destroy\nend\n")
         .write("app/models/ticket_item/tag.rb", "class TicketItem::Tag < ApplicationRecord\n  self.table_name = \"item_tags\"\nend\n")
-        .write("app/models/item/photo.rb", "class Item::Photo < ApplicationRecord\n  self.table_name = \"item_photos\"\nend\n")
         .write("app/models/tag.rb", "class Tag < ApplicationRecord\nend\n")
         .write("app/models/vip_item.rb", "class VipItem < TicketItem\nend\n")
         .write("app/models/plain_item.rb", "class PlainItem < Item\nend\n")
@@ -38,10 +37,6 @@ const SCHEMA: &str = r#"ActiveRecord::Schema.define(version: 1) do
   create_table "uploads" do |t|
     t.string "owner_type"
     t.integer "owner_id"
-    t.string "name"
-  end
-  create_table "item_photos" do |t|
-    t.integer "item_id"
     t.string "name"
   end
   create_table "item_tags" do |t|
@@ -76,10 +71,9 @@ const RUN: &str = r#"class ItemRun
     lines << [Photo.pluck(:name), Upload.pluck(:name), Seat.count]
     loose = LooseItem.create!(name: "l")
     loose.notes.create!(name: "n")
-    Item::Photo.create!(name: "inside", item_id: loose.id)
     lines << [loose.notes.first.class.name, LooseItem.find(loose.id).notes.map(&:name)]
     loose.destroy
-    lines << Item::Photo.pluck(:item_id).map(&:nil?) << Photo.where(name: "n").pluck(:item_id)
+    lines << Photo.where(name: "n").pluck(:item_id)
     tagged = TicketItem.create!(name: "g")
     tagged.tags.create!
     Tag.create!(ticket_item_id: tagged.id)
@@ -113,7 +107,7 @@ end
 "#;
 
 pub const SCRIPT: &str = r#"got = ItemRun.lines
-want = [true, "Item", ["p"], 1, [3, 2, 2], [["same id"], ["same id"], 1], ["Photo", ["n"]], [false], [nil], ["TicketItem::Tag", 1], [0, 1], [true, true, 1], 0, ["mine"], [false, ["Cannot delete record because dependent seats exist"]], ["second"], 0]
+want = [true, "Item", ["p"], 1, [3, 2, 2], [["same id"], ["same id"], 1], ["Photo", ["n"]], [nil], ["TicketItem::Tag", 1], [0, 1], [true, true, 1], 0, ["mine"], [false, ["Cannot delete record because dependent seats exist"]], ["second"], 0]
 raise got.inspect unless got == want
 puts "subclass associations passed"
 "#;

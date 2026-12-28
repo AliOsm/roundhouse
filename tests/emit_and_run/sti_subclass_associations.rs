@@ -7,6 +7,19 @@ fn a_subclass_s_associations_are_its_own_records() {
     assert!(run.stdout.contains("subclass associations passed"), "{}", run.stdout);
 }
 
+/// `::Photo` is not the `Item::Photo` beside it. Not in the native half: Spinel takes the one for the other there, for a model's
+/// own association as well, and raises.
+#[test]
+fn a_rooted_target_is_not_the_class_of_its_name_inside_the_model() {
+    let run = app()
+        .edit("db/schema.rb", "  create_table \"seats\" do |t|\n", "  create_table \"item_photos\" do |t|\n    t.integer \"item_id\"\n    t.string \"name\"\n  end\n  create_table \"seats\" do |t|\n")
+        .write("app/models/item/photo.rb", "class Item::Photo < ApplicationRecord\n  self.table_name = \"item_photos\"\nend\n")
+        .write("app/models/item_run.rb", "class ItemRun\n  def self.lines\n    loose = LooseItem.create!(name: \"l\")\n    loose.notes.create!(name: \"n\")\n    Item::Photo.create!(name: \"inside\", item_id: loose.id)\n    lines = [loose.notes.first.class.name, LooseItem.find(loose.id).notes.map(&:name)]\n    loose.destroy\n    lines << Item::Photo.pluck(:item_id).map(&:nil?) << Photo.pluck(:item_id)\n  end\nend\n")
+        .run_ruby("p ItemRun.lines\n");
+    run.assert_passes();
+    assert_eq!(run.stdout.trim_end(), "[\"Photo\", [\"n\"], [false], [nil]]");
+}
+
 /// Rails runs the hook first, on rows that are still there; here it would run after them.
 #[test]
 fn a_dependent_that_a_hook_precedes_is_reported() {
