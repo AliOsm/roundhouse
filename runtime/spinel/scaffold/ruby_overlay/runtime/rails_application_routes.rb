@@ -93,15 +93,23 @@ module Rails
       @initializer_key_generator_digest = prev
     end
 
+    @key_generator_mutex = Mutex.new
+
     def self.cached_key_generator(secret)
-      if @key_generator.nil? || @key_generator_secret != secret
+      entry = @key_generator_entry
+      return entry[1] if entry && entry[0] == secret
+
+      @key_generator_mutex.synchronize do
+        entry = @key_generator_entry
+        return entry[1] if entry && entry[0] == secret
+
         snapshot = secret.dup.freeze
-        @key_generator_secret = snapshot
         digest = @initializer_key_generator_digest ? "SHA1" : "SHA256"
-        @key_generator = KeyGenerator.new(snapshot, digest: digest)
+        generator = KeyGenerator.new(snapshot, digest: digest)
+        @key_generator_entry = [snapshot, generator].freeze
         MESSAGE_VERIFIERS.clear if defined?(MESSAGE_VERIFIERS)
+        generator
       end
-      @key_generator
     end
 
     # Returns the application's cached KeyGenerator when `secret` matches the
@@ -111,7 +119,8 @@ module Rails
     # cached (SHA1 if primed during config/initializers, SHA256 after boot).
     def self.key_generator_for(secret)
       s = secret.to_s
-      return @key_generator if !@key_generator.nil? && @key_generator_secret == s
+      entry = @key_generator_entry
+      return entry[1] if entry && entry[0] == s
       if defined?(Rails) && Rails.respond_to?(:application) && Rails.application.secret_key_base.to_s == s
         return cached_key_generator(s)
       end
