@@ -10022,12 +10022,6 @@ fn descends_from_active_record(
     true
 }
 
-/// Instantiate a catalog [`crate::catalog::ReturnKind`] against a
-/// concrete model class. Shared between the per-model registry seeding
-/// in `with_adapter` (Class/Instance receiver contexts, where `self_id`
-/// is the model being seeded) and Relation-receiver dispatch in
-/// `body/send.rs` (where "Self" denotes the relation's *element* model
-/// — `Relation { of }`'s `of`).
 /// Whether `ty` is what the catalog gives `owner`'s class method `name`.
 fn is_class_catalog_seed(owner: &ClassId, name: &Symbol, ty: &Ty) -> bool {
     crate::catalog::AR_CATALOG.iter().any(|entry| {
@@ -10037,6 +10031,12 @@ fn is_class_catalog_seed(owner: &ClassId, name: &Symbol, ty: &Ty) -> bool {
     })
 }
 
+/// Instantiate a catalog [`crate::catalog::ReturnKind`] against a
+/// concrete model class. Shared between the per-model registry seeding
+/// in `with_adapter` (Class/Instance receiver contexts, where `self_id`
+/// is the model being seeded) and Relation-receiver dispatch in
+/// `body/send.rs` (where "Self" denotes the relation's *element* model
+/// — `Relation { of }`'s `of`).
 pub(crate) fn instantiate_return_kind(
     kind: crate::catalog::ReturnKind,
     self_id: &ClassId,
