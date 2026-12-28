@@ -1997,7 +1997,8 @@ pub(super) fn js_library_class(
     // resolves (#1223). Only a literal value TS renders as written is
     // declared; a constant whose name a static method or field also
     // takes is left out, as is any other value.
-    for (name, value) in &class.constants {
+    // Of two fields of one name, the last is read.
+    for (name, value) in class.constants_own_last() {
         let Some(literal) = declarable_constant_value(value) else {
             report_undeclared_constant(class, name, value.span, "finds nothing", "its value is not a literal TypeScript renders as written (a constant read, a call, `Struct.new`)");
             continue;

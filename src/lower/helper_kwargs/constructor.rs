@@ -191,7 +191,7 @@ pub(super) fn lexical_refinement_calls(app: &App) -> HashSet<crate::span::Span> 
         for expr in class.calls() {
             using_spans(expr, owner, &mut activations);
         }
-        for (_, expr) in &class.constants {
+        for (_, expr) in class.constants() {
             using_spans(expr, owner, &mut activations);
         }
     }
@@ -252,7 +252,7 @@ pub(super) fn lexical_refinement_calls(app: &App) -> HashSet<crate::span::Span> 
             for expr in class.calls() {
                 collect_new_calls(expr, &refinements, &mut spans);
             }
-            for (_, expr) in &class.constants {
+            for (_, expr) in class.constants() {
                 collect_new_calls(expr, &refinements, &mut spans);
             }
             for expr in class.ran.variables() {

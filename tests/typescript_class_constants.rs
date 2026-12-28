@@ -151,3 +151,17 @@ fn the_cli_reports_each_constant_the_typescript_emit_leaves_out() {
     assert!(line("LEVEL").contains("gauge.rb:5:") && line("LEVEL").contains("a `Gauge.LEVEL` read reaches the class's static method or field of that name instead"), "{ts:#?}");
     assert!(rb.is_empty(), "{rb:#?}");
 }
+
+/// A constant the file writes outside the class is hosted by the class. The class's own of that name is the one its
+/// code reads, whichever the file writes last: of two fields of one name, the last counts.
+#[test]
+fn the_classs_own_constant_wins_over_the_files() {
+    let class = "class Outer\n  LIMIT = 1\n\n  def run\n    LIMIT\n  end\nend\n";
+    for source in [format!("{class}LIMIT = 2\n"), format!("LIMIT = 2\n{class}")] {
+        let (emitted, errors) = emit_and_run::real_blog().write("app/services/outer.rb", &source).emit(BuildTarget::Typescript);
+        assert!(errors.is_empty(), "{errors:?}");
+        let outer = std::fs::read_to_string(emitted.join("app/models/outer.ts")).expect("outer.ts");
+        let declared = outer.lines().filter(|line| line.contains("static LIMIT = ")).last().map(str::trim);
+        assert_eq!(declared, Some("static LIMIT = 1;"), "{source}\n{outer}");
+    }
+}

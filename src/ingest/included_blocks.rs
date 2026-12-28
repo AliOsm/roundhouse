@@ -270,8 +270,8 @@ pub(super) fn carry(app: &mut App, sources: &[SourceFile], resolver: &crate::ana
     let mut constants: HashMap<ClassId, Vec<Symbol>> = HashMap::default();
     for class in &app.library_classes {
         defined.insert(class.name.0.as_str().to_string());
-        defined.extend(class.constants.iter().map(|(name, _)| format!("{}::{}", class.name.0.as_str(), name.as_str())));
-        constants.entry(class.name.clone()).or_default().extend(class.constants.iter().map(|(name, _)| name.clone()));
+        defined.extend(class.constants().map(|(name, _)| format!("{}::{}", class.name.0.as_str(), name.as_str())));
+        constants.entry(class.name.clone()).or_default().extend(class.constants().map(|(name, _)| name.clone()));
     }
     defined.extend(app.models.iter().map(|model| model.name.0.as_str().to_string()));
 

@@ -2039,7 +2039,7 @@ fn app_uses_date(app: &App) -> bool {
     }
     fn class_has_date(lc: &crate::dialect::LibraryClass) -> bool {
         lc.methods.iter().any(method_has_date)
-            || lc.constants.iter().any(|(_, e)| expr_has_date(e))
+            || lc.constants().any(|(_, e)| expr_has_date(e))
             || lc.calls().any(expr_has_date)
     }
     let mut has_date = app.schema.tables.values().any(|table|
@@ -2353,7 +2353,7 @@ fn app_uses_active_record_encryption(app: &App) -> bool {
     }
     fn class_mentions(lc: &crate::dialect::LibraryClass) -> bool {
         lc.methods.iter().any(method_mentions)
-            || lc.constants.iter().any(|(_, e)| mentions_ar_encryption(e))
+            || lc.constants().any(|(_, e)| mentions_ar_encryption(e))
             || lc.calls().any(mentions_ar_encryption)
     }
     if app.boot_program.iter().any(mentions_ar_encryption) {
@@ -2538,7 +2538,7 @@ fn refuse_file_constants(app: &App, target: BuildTarget) -> Result<(), String> {
     let Some(holder) = app.library_classes.iter().find(|lc| lc.is_file_constants()) else {
         return Ok(());
     };
-    let span = holder.constants.first().map(|(_, value)| value.span).unwrap_or_default();
+    let span = holder.constants().next().map(|(_, value)| value.span).unwrap_or_default();
     let message = format!(
         "{} is a file of top-level constants with no class or module, which this target has no representation for; use Ruby, JRuby or Spinel",
         holder.name.0.as_str()
@@ -2573,7 +2573,7 @@ fn report_spinel_file_constant_uses(app: &App) {
         .library_classes
         .iter()
         .filter(|lc| lc.is_file_constants())
-        .flat_map(|lc| lc.constants.iter().map(|(name, value)| (name.as_str(), value)))
+        .flat_map(|lc| lc.constants().map(|(name, value)| (name.as_str(), value)))
         .collect();
     if constants.is_empty() {
         return;
@@ -2681,7 +2681,7 @@ fn report_spinel_file_constant_uses(app: &App) {
             let mut spans = vec![lc.parent_span];
             spans.extend(lc.include_spans().copied());
             spans.extend(lc.methods.iter().map(|m| m.name_span));
-            spans.extend(lc.constants.iter().map(|(_, value)| value.span));
+            spans.extend(lc.constants().map(|(_, value)| value.span));
             (lc.name.0.as_str(), lc.parent.as_ref(), lc.parent_span, spans)
         })
         .chain(app.models.iter().map(|m| (m.name.0.as_str(), m.parent.as_ref(), m.parent_span, vec![m.parent_span, m.span])))
@@ -2718,7 +2718,7 @@ fn report_spinel_file_constant_uses(app: &App) {
         }
         mixins(owner, &lc.calls().collect::<Vec<_>>());
         // A class-body call the tree replays (`register Object::Legacy`) runs as the class loads too.
-        for expr in lc.constants.iter().map(|(_, value)| value).chain(lc.calls()) {
+        for expr in lc.constants().map(|(_, value)| value).chain(lc.calls()) {
             object_reads(expr, owner);
         }
     }
@@ -3462,7 +3462,7 @@ fn report_dry_struct_stdlib(app: &App, target: BuildTarget) {
                 visit(&method.body, target);
             }
             // Shared defaults are class constants, evaluated at load.
-            for (_, value) in &lc.constants {
+            for (_, value) in lc.constants() {
                 visit(value, target);
             }
         }
@@ -4081,8 +4081,7 @@ fn report_test_unknown_constants(app: &App, target: BuildTarget) {
             let full = c.name.0.as_str().to_string();
             let last = full.rsplit("::").next().unwrap_or_default().to_string();
             let constants: Vec<String> = c
-                .constants
-                .iter()
+                .constants()
                 .flat_map(|(name, _)| [format!("{full}::{}", name.as_str()), format!("{last}::{}", name.as_str())])
                 .collect();
             [full, last].into_iter().chain(constants)
@@ -8109,7 +8108,7 @@ fn apply_file_programs(files: &mut Vec<(String, String)>, app: &App) {
     };
     let gem_alone = |lc: &crate::dialect::LibraryClass| {
         lc.methods.iter().all(|m| in_program(m.body.span))
-            && lc.constants.iter().all(|(_, value)| in_program(value.span))
+            && lc.constants().all(|(_, value)| in_program(value.span))
             && lc.include_spans().all(|span| in_program(*span))
     };
     for lc in &app.library_classes {
@@ -12105,6 +12104,7 @@ fn report_keyword_params(app: &App, target: &str) {
 pub const RUBY_FAMILY_RUNTIME_CONSTANTS: &[&str] = &[
     "ActionController::ParameterMissing",
     "ActionController::UnpermittedParameters",
+    "ActionController::UnfilteredParameters",
     "ActionController::UnknownFormat",
     "ActionController::BadRequest",
     "ActionController::Redirecting::UnsafeRedirectError",
@@ -13084,7 +13084,7 @@ fn report_unsupported_bundled_constants(app: &App, target: BuildTarget) {
                 let matches_owner = |cls: &str| cls == owner || (!rooted && cls.ends_with(&suffix));
                 app.library_classes
                     .iter()
-                    .any(|c| matches_owner(c.name.0.as_str()) && c.constants.iter().any(|(k, _)| k.as_str() == name))
+                    .any(|c| matches_owner(c.name.0.as_str()) && c.constants().any(|(k, _)| k.as_str() == name))
             };
             let segs: Vec<&str> = path.iter().map(|s| s.as_str()).skip_while(|s| matches!(*s, "" | "Object")).collect();
             match segs.as_slice() {
@@ -13608,7 +13608,7 @@ fn report_unsupported_bundled_constants(app: &App, target: BuildTarget) {
                     }
                 }
             }
-            for (_, value) in &class.constants {
+            for (_, value) in class.constants() {
                 visit(value);
             }
             for call in class.calls() {
@@ -20052,7 +20052,7 @@ fn carry_source_file_path_targets(
     let mut needed = BTreeSet::new();
     crate::lower::for_each_emit_body_ref(app, &mut |e| collect(e, &mut needed));
     for lc in &app.library_classes {
-        for (_, val) in &lc.constants {
+        for (_, val) in lc.constants() {
             collect(val, &mut needed);
         }
         for init in lc.ran.variables() {
@@ -20231,7 +20231,7 @@ fn carry_rails_root_joined_files(
         collect(&view.body, &mut candidates);
     }
     for lc in &app.library_classes {
-        for (_, val) in &lc.constants {
+        for (_, val) in lc.constants() {
             collect(val, &mut candidates);
         }
     }
@@ -20252,7 +20252,7 @@ fn carry_rails_root_joined_files(
             collect(&helper.body, &mut candidates);
         }
         for inner in &tm.inner_classes {
-            for (_, val) in &inner.constants {
+            for (_, val) in inner.constants() {
                 collect(val, &mut candidates);
             }
             for method in &inner.methods {

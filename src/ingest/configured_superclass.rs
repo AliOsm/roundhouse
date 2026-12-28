@@ -1536,7 +1536,7 @@ impl<'a> Eval<'a> {
                     return Err(format!("`{c}.const_get({name:?})` names no class or module here"));
                 }
                 // Ruby looks in the module, its ancestors and Object: false only where every one of them is declared here without it.
-                let declares = |owner: &str| self.classes_named(owner).any(|lc| lc.constants.iter().any(|(n, _)| n.as_str() == name));
+                let declares = |owner: &str| self.classes_named(owner).any(|lc| lc.constants().any(|(n, _)| n.as_str() == name));
                 let mut seen = HashSet::default();
                 let mut pending = vec![c.clone()];
                 while let Some(owner) = pending.pop() {
@@ -2606,7 +2606,7 @@ impl<'a> Eval<'a> {
                 .classes
                 .iter()
                 .filter(|c| c.name.0.as_str() == class)
-                .flat_map(|c| c.constants.iter())
+                .flat_map(|c| c.constants())
                 .find(|(n, _)| n.as_str() == last)
                 .map(|(_, v)| v.clone());
             if let Some(value) = value {
@@ -2658,7 +2658,7 @@ impl<'a> Eval<'a> {
         };
         let mut at = if path.first().is_some_and(|s| s.as_str().is_empty()) && owner.is_none() { None } else { owner.or_else(|| scope.map(str::to_string)) };
         while let Some(class) = at {
-            if self.classes_named(&class).any(|c| c.constants.iter().any(|(n, _)| n.as_str() == last)) {
+            if self.classes_named(&class).any(|c| c.constants().any(|(n, _)| n.as_str() == last)) {
                 return Some(format!("{class}::{last}"));
             }
             at = class.rsplit_once("::").map(|(o, _)| o.to_string());

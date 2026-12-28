@@ -102,10 +102,6 @@ pub(super) fn unread_class_parameter(block: &ruby_prism::BlockNode<'_>) -> bool 
     !reads.1
 }
 
-/// A constant a `Data.define` block writes, with the factory constant it
-/// belongs ahead of: `(factory, name, value)`.
-pub(super) type BlockConstant = (Symbol, Symbol, Expr);
-
 /// Lift direct custom factory constants from an owner's body into library classes.
 /// Preserve instance and `self` methods, keyword formals, and instance visibility;
 /// reject block parameters and other statements instead of discarding them.
@@ -118,9 +114,9 @@ pub(super) fn collect(
     body: Option<Node<'_>>,
     owner: &ClassId,
     file: &str,
-) -> IngestResult<(Vec<LibraryClass>, Vec<BlockConstant>)> {
+) -> IngestResult<(Vec<LibraryClass>, Vec<(Symbol, Expr)>)> {
     let mut factories = Vec::new();
-    let mut constants: Vec<BlockConstant> = Vec::new();
+    let mut constants = Vec::new();
     let Some(body) = body else {
         return Ok((factories, constants));
     };
@@ -321,7 +317,7 @@ pub(super) fn collect(
                 if !super::library_class::data_literal(&value) && !matches!(&*value.node, ExprNode::Lit { .. }) {
                     return Err(IngestError::Unsupported { file: file.into(), message: format!("constant `{constant}` in a Data.define block is not a literal") });
                 }
-                constants.push((Symbol::from(constant_id_str(&name)), Symbol::from(constant), value));
+                constants.push((Symbol::from(constant), value));
             } else if statement.as_call_node().is_some_and(|call| {
                 call.receiver().is_none() && call.block().is_none() && call.arguments().is_none()
                     && matches!(constant_id_str(&call.name()), "public" | "protected" | "private")
@@ -343,22 +339,20 @@ pub(super) fn collect(
         if !unknown_calls.is_empty() && (missing_delegate || methods.iter().any(|method| method.receiver == crate::dialect::MethodReceiver::Class && method.name.as_str() == "delegate")) {
             return Err(IngestError::Unsupported { file: file.into(), message: if missing_delegate { "Data.define blocks combining delegate and delegate_missing_to are not modeled" } else { "app-defined delegate on a Data class is not modeled" }.into() });
         }
-        let mut factory = LibraryClass {
+        let factory = LibraryClass {
             parent: Some(ClassId(Symbol::from("Data"))),
             parent_span: node_span(&call.receiver().unwrap(), file),
             methods,
             origin: Some(LibraryClassOrigin::DataFactory {
                 declaration_span: node_span(&call.as_node(), file),
             }),
-            constants: factory_constants,
             ran: {
                 let mut ran = crate::class_body::ClassBody::default();
-                ran.take_walked(includes, unknown_calls);
+                ran.take_walked(factory_constants, includes, unknown_calls);
                 ran
             },
             ..LibraryClass::new(id)
         };
-        crate::class_body::record(&mut factory);
         factories.push(factory);
     }
     Ok((factories, constants))

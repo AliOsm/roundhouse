@@ -43,7 +43,7 @@ pub(super) fn lower(app: &mut App, sources: &[SourceFile]) {
         return;
     }
     let classes = app.library_classes.iter().map(|c| c.name.0.to_string()).chain(app.models.iter().map(|m| m.name.0.to_string()));
-    let values = app.library_classes.iter().flat_map(|c| c.constants.iter().map(move |(name, _)| format!("{}::{name}", c.name.0)));
+    let values = app.library_classes.iter().flat_map(|c| c.constants().map(move |(name, _)| format!("{}::{name}", c.name.0)));
     let declared: HashSet<String> = classes.chain(values).collect();
     let methods = || app.library_classes.iter().flat_map(|c| &c.methods).chain(app.models.iter().flat_map(|m| m.methods()));
     let not_bare = NotBare {

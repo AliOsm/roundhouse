@@ -186,9 +186,9 @@ pub fn emit_library_class(lc: &LibraryClass) -> String {
         // lowers to): a runtime module's constants are already emitted at
         // file scope by the runtime-unit path.
         let view_name = lc.name.0.as_str();
-        let view_constants: &[(crate::ident::Symbol, Expr)] =
-            if view_name == "Views" || view_name.starts_with("Views::") { &lc.constants } else { &[] };
-        for (name, value) in view_constants {
+        let view_constants: Vec<&(crate::ident::Symbol, Expr)> =
+            if view_name == "Views" || view_name.starts_with("Views::") { lc.constants().collect() } else { Vec::new() };
+        for (name, value) in &view_constants {
             out.push_str(&format!("    val {} by lazy {{ {} }}\n", name.as_str(), emit_expr(value)));
         }
         if !accessor_props.is_empty() || !ivars.is_empty() || !view_constants.is_empty() {

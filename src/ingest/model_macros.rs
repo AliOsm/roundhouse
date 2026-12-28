@@ -43,7 +43,7 @@ pub(crate) fn expand_model_macros(
         .collect();
     let mut shadowed_consts: HashSet<String> = app_names.clone();
     for c in &app.library_classes {
-        for (name, _) in &c.constants {
+        for (name, _) in c.constants() {
             shadowed_consts.insert(format!("{}::{}", c.name.0, name));
         }
     }

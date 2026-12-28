@@ -54,7 +54,7 @@ pub(super) fn drop(app: &mut App, dir: &Path) {
             expected.starts_with(&format!("{}::", lc.name.0.as_str()))
                 && lc.methods.is_empty()
                 && !lc.has_calls()
-                && lc.constants.is_empty()
+                && !lc.has_constants()
                 && !lc.has_includes()
         };
         let classes = by_file.get(path).map(Vec::as_slice).unwrap_or_default();
@@ -263,7 +263,7 @@ fn spans(lc: &LibraryClass) -> impl Iterator<Item = Span> + '_ {
         .chain(lc.include_spans().copied())
         .chain(std::iter::once(lc.parent_span))
         .chain(lc.calls().map(|c| c.span))
-        .chain(lc.constants.iter().map(|(_, e)| e.span))
+        .chain(lc.constants().map(|(_, e)| e.span))
         .filter(|s| !s.is_synthetic())
 }
 

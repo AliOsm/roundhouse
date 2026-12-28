@@ -148,7 +148,7 @@ pub(super) fn mark(app: &mut App) {
     for lc in app.library_classes.iter_mut().filter(|lc| lc.origin.is_none()) {
         let name = lc.name.0.as_str().to_string();
         let singleton_ok = lc.is_module || index.answered_by_app(&name);
-        let constants: HashSet<String> = lc.constants.iter().map(|(n, _)| n.as_str().to_string()).collect();
+        let constants: HashSet<String> = lc.constants().map(|(n, _)| n.as_str().to_string()).collect();
         let alias_copies: HashSet<(String, bool)> = lc
             .methods
             .iter()

@@ -599,7 +599,7 @@ pub(super) fn source_defaults(m: &MethodDef, class: &LibraryClass) -> Vec<Option
         if !outer.is_empty() && outer != class.name.0.as_str() {
             return default.clone();
         }
-        let Some((_, value)) = class.constants.iter().find(|(constant, _)| constant == name) else { return default.clone() };
+        let Some((_, value)) = class.constants().find(|(constant, _)| constant == name) else { return default.clone() };
         match &*value.node {
             ExprNode::Send { recv: Some(frozen), method, args, .. } if method.as_str() == "freeze" && args.is_empty() => frozen.clone(),
             _ => value.clone(),

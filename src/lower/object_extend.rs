@@ -1713,7 +1713,7 @@ fn factories(tm: &crate::dialect::TestModule) -> Vec<Factory> {
         let Some(lc) = tm.inner_classes.iter().find(|c| &c.name == inc) else {
             continue;
         };
-        let constants: Vec<Symbol> = lc.constants.iter().map(|(n, _)| n.clone()).collect();
+        let constants: Vec<Symbol> = lc.constants().map(|(n, _)| n.clone()).collect();
         for m in lc
             .methods
             .iter()

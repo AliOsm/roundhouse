@@ -222,7 +222,7 @@ impl Facts {
         }
         for lc in app.library_classes.iter().chain(app.rails_application.iter()) {
             let name = lc.name.0.as_str().to_string();
-            for (c, _) in &lc.constants {
+            for (c, _) in lc.constants() {
                 tree.insert(format!("{name}::{}", c.as_str()));
             }
             tree.insert(name);
@@ -440,7 +440,7 @@ impl LoadTimeRoots {
             for call in lc.calls() {
                 class_stmts.insert(addr(call));
             }
-            for (_, v) in &lc.constants {
+            for (_, v) in lc.constants() {
                 load_time.insert(addr(v));
             }
             for v in lc.ran.variables() {
@@ -469,7 +469,7 @@ pub(crate) fn load_time_roots(app: &App) -> HashSet<usize> {
             class_stmts.insert(addr(v));
         }
         for class in &tm.inner_classes {
-            for (_, v) in &class.constants {
+            for (_, v) in class.constants() {
                 class_stmts.insert(addr(v));
             }
             for call in class.calls() {
