@@ -290,7 +290,8 @@ pull requests merged between the two. The last run that passed it is read
 from the records of the five runs before (not cancelled ones); a test none
 of them passed, because it failed or its shard's limit stopped it, is
 listed without a range. It rewrites the one issue while anything fails,
-keeps a test the limit stopped or whose shard left no record, and closes
+keeps a test the limit stopped or whose shard left no record, marked as
+not answered in that run with the commit where it last failed, and closes
 the issue when every test that ran passes. Where the pin moved inside a
 range the issue says so, since the change may then be Spinel's. A run
 whose commit is older than the one the issue was last written for (a run
