@@ -2145,6 +2145,19 @@ fn collect_limits(
     let mut found: Vec<(usize, Limit)> = Vec::new();
     let mut methods: std::collections::BTreeSet<String> = controller.actions()
         .map(|a| a.name.as_str().to_string()).collect();
+    // Nor a method `by:` or `with:` names, which may be a parent's: the filter would call itself.
+    for item in &controller.body {
+        if let ControllerBodyItem::Unknown { expr, .. } = item
+            && let ExprNode::Send { recv: None, method, args, .. } = &*expr.node
+            && method.as_str() == "rate_limit"
+            && let Some(ExprNode::Hash { entries, .. }) = args.first().map(|a| &*a.node)
+        {
+            methods.extend(entries.iter().filter_map(|(_, v)| match &*v.node {
+                ExprNode::Lit { value: Literal::Sym { value } } => Some(value.as_str().to_string()),
+                _ => None,
+            }));
+        }
+    }
     let mut constants: std::collections::BTreeSet<Symbol> = controller.body.iter()
         .filter_map(|item| match item {
             ControllerBodyItem::Unknown { expr, .. } => match &*expr.node {

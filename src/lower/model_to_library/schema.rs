@@ -5362,6 +5362,11 @@ fn alias_arms(model: &Model, table: &Table, arms: &[crate::expr::Arm]) -> Vec<cr
     out
 }
 
+/// What `record[…]` takes. Not a Symbol alone on the ruby family: Spinel trusts the declaration, and reads a String as one.
+fn index_name_ty(ruby_family: bool) -> Ty {
+    if ruby_family { Ty::Union { variants: vec![Ty::Sym, Ty::Str].into() } } else { Ty::Sym }
+}
+
 fn synth_index_read(owner: &ClassId, table: &Table, model: &Model, runtime_relation: super::RuntimeRelation) -> MethodDef {
     let name = Symbol::from("name");
     let ruby_family = runtime_relation == super::RuntimeRelation::Present;
@@ -5488,7 +5493,7 @@ fn synth_index_read(owner: &ClassId, table: &Table, model: &Model, runtime_relat
         params: vec![Param::positional(name.clone())],
         body,
         // Heterogeneous return (per-column type union); approximate as Untyped.
-        signature: Some(fn_sig(vec![(name, Ty::Sym)], Ty::Untyped)),
+        signature: Some(fn_sig(vec![(name, index_name_ty(ruby_family))], Ty::Untyped)),
         effects: EffectSet::default(),
         enclosing_class: Some(owner.0.clone()),
         kind: AccessorKind::Method,
@@ -6743,7 +6748,7 @@ fn synth_index_write(owner: &ClassId, table: &Table, model: &Model, runtime_rela
         params: vec![Param::positional(name.clone()), Param::positional(value.clone())],
         body,
         signature: Some(fn_sig(
-            vec![(name, Ty::Sym), (value, value_ty)],
+            vec![(name, index_name_ty(ruby_family)), (value, value_ty)],
             return_ty,
         )),
         effects: EffectSet::default(),

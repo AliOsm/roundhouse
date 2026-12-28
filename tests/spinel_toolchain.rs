@@ -851,6 +851,10 @@ mod argument_packets;
 mod untyped_argument_app;
 #[path = "spinel_toolchain/untyped_argument.rs"]
 mod untyped_argument;
+#[path = "support/record_index_by_string_app.rs"]
+mod record_index_by_string_app;
+#[path = "spinel_toolchain/record_index_by_string.rs"]
+mod record_index_by_string;
 #[path = "support/untyped_query_option_app.rs"]
 mod untyped_query_option_app;
 #[path = "spinel_toolchain/untyped_query_option.rs"]

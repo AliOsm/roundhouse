@@ -420,6 +420,24 @@ raise statuses.inspect unless statuses == [200, 200, 403, 200]
     run.assert_passes();
 }
 
+/// The filter takes another name than the method its key asks, which the parent has.
+#[test]
+fn a_key_method_named_as_the_filter_is_the_parents() {
+    let run = emit_and_run::real_blog()
+        .write("app/controllers/keyed_parent_controller.rb", "class KeyedParentController < ActionController::Base\n  private\n\n  def rate_limit\n    params[:key]\n  end\nend\n")
+        .write("app/controllers/keyed_controller.rb", "class KeyedController < KeyedParentController\n  rate_limit to: 1, within: 60, by: :rate_limit\n\n  def index\n    head :ok\n  end\nend\n")
+        .edit("config/routes.rb", "Rails.application.routes.draw do", "Rails.application.routes.draw do\n  get \"/keyed\", to: \"keyed#index\"")
+        .run_ruby(
+            r##"
+statuses = %w[a a b].map do |key|
+  Main.run_rack({ "REQUEST_METHOD" => "GET", "PATH_INFO" => "/keyed", "QUERY_STRING" => "key=#{key}", "HTTP_HOST" => "test.host", "REMOTE_ADDR" => "127.0.0.1", "rack.input" => StringIO.new("") })[0].to_i
+end
+raise statuses.inspect unless statuses == [200, 429, 200]
+"##,
+        );
+    run.assert_passes();
+}
+
 /// `check` without `--continue` collects no survey, and the guard is gone from the output all the same.
 #[test]
 fn a_limit_left_out_is_reported_without_a_survey() {
