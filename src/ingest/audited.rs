@@ -29,8 +29,10 @@ const USER: &str = "__audited_user";
 const GEM_CLASS: &str = "Audited::Audit";
 const ROW: &str = include_str!("audited/row.rb");
 const AUDITOR: &str = "module Audited\n  module Auditor\n    module AuditedInstanceMethods\n      REDACTED = \"[REDACTED]\"\n    end\n  end\nend\n";
+const AUDITOR_FALLBACK: &str = "module Audited\n  module Auditor\n    module AuditedInstanceMethods\n      REDACTED ||= \"[REDACTED]\"\n    end\n  end\nend\n";
 const REDACTED_DECL: &str = "REDACTED = \"[REDACTED]\"";
 const AUDITOR_PATH: [&str; 3] = ["Audited", "Auditor", "AuditedInstanceMethods"];
+const REDACTED_PATH: [&str; 4] = ["Audited", "Auditor", "AuditedInstanceMethods", "REDACTED"];
 const EVENTS: [&str; 4] = ["create", "update", "touch", "destroy"];
 
 /// The gem's model, for an app that has its table and no file of that name: its body as a concern, and the class that has it.
@@ -44,19 +46,25 @@ pub(super) fn model_files<V: crate::vfs::Vfs + ?Sized>(vfs: &V, dir: &Path, lock
     let auditor_instance_methods = dir.join("app/models/audited/auditor/audited_instance_methods.rb");
     if !vfs.exists(&auditor_instance_methods) {
         out.push((auditor_instance_methods, AUDITOR.as_bytes().to_vec()));
-    } else if let Ok(mut text) = vfs.read_to_string(&auditor_instance_methods) {
-        let existing = AuditorInstanceMethods::of(&text);
+    } else if let Ok(mut bytes) = vfs.read(&auditor_instance_methods) {
+        let existing = AuditorInstanceMethods::of(&bytes);
         if !existing.defines_redacted {
-            if let Some(insert_at) = existing.module_header_end {
-                // On the module header's line, so what follows keeps its line numbers.
-                text.insert_str(insert_at, &format!("; {REDACTED_DECL}"));
-            } else {
-                if !text.ends_with('\n') {
-                    text.push('\n');
+            if existing.defines_redacted_conditionally {
+                if !bytes.ends_with(b"\n") {
+                    bytes.push(b'\n');
                 }
-                text.push_str(AUDITOR);
+                bytes.extend_from_slice(AUDITOR_FALLBACK.as_bytes());
+            } else if let Some(insert_at) = existing.module_header_end {
+                // On the module header's line, so what follows keeps its line numbers.
+                let splice = format!("; {REDACTED_DECL}");
+                bytes.splice(insert_at..insert_at, splice.into_bytes());
+            } else {
+                if !bytes.ends_with(b"\n") {
+                    bytes.push(b'\n');
+                }
+                bytes.extend_from_slice(AUDITOR.as_bytes());
             }
-            out.push((auditor_instance_methods, text.into_bytes()));
+            out.push((auditor_instance_methods, bytes));
         }
     }
     let row = dir.join("app/models/audited/row.rb");
@@ -89,20 +97,46 @@ pub(super) fn model_files<V: crate::vfs::Vfs + ?Sized>(vfs: &V, dir: &Path, lock
 #[derive(Default)]
 struct AuditorInstanceMethods {
     scope: Vec<String>,
+    conditional_depth: usize,
     defines_redacted: bool,
+    defines_redacted_conditionally: bool,
     module_header_end: Option<usize>,
 }
 
 impl AuditorInstanceMethods {
-    fn of(text: &str) -> Self {
+    fn of(bytes: &[u8]) -> Self {
         let mut found = Self::default();
-        ruby_prism::Visit::visit(&mut found, &ruby_prism::parse(text.as_bytes()).node());
+        ruby_prism::Visit::visit(&mut found, &ruby_prism::parse(bytes).node());
         found
     }
 
     fn at_target_module(&self) -> bool {
         self.scope.len() == AUDITOR_PATH.len()
             && self.scope.iter().zip(AUDITOR_PATH).all(|(a, b)| a == b)
+    }
+
+    fn record_redacted_write(&mut self) {
+        if self.conditional_depth == 0 {
+            self.defines_redacted = true;
+        } else {
+            self.defines_redacted_conditionally = true;
+        }
+    }
+
+    fn resolves_lexically_to(&self, segs: &[String], rooted: bool, target: &[&str]) -> bool {
+        if rooted {
+            return segs.len() == target.len() && segs.iter().zip(target).all(|(a, b)| a == b);
+        }
+        // Ruby looks up the leading segment of a qualified path in enclosing lexical scopes
+        // from innermost to outermost, then at top level.
+        for prefix_len in (0..=self.scope.len()).rev() {
+            if prefix_len + segs.len() == target.len()
+                && self.scope[..prefix_len].iter().chain(segs.iter()).zip(target).all(|(a, b)| a == b)
+            {
+                return true;
+            }
+        }
+        false
     }
 
     fn resolves_to_redacted(&self, path_node: &ruby_prism::ConstantPathNode<'_>) -> bool {
@@ -112,15 +146,8 @@ impl AuditorInstanceMethods {
         let Some(segs) = super::util::constant_path_of(&path_node.as_node()) else {
             return false;
         };
-        let mut full = if super::util::constant_path_is_rooted(path_node) {
-            Vec::new()
-        } else {
-            self.scope.clone()
-        };
-        full.extend(segs);
-        full.len() == AUDITOR_PATH.len() + 1
-            && full[..AUDITOR_PATH.len()].iter().zip(AUDITOR_PATH).all(|(a, b)| a == b)
-            && full[AUDITOR_PATH.len()] == "REDACTED"
+        let rooted = super::util::constant_path_is_rooted(path_node);
+        self.resolves_lexically_to(&segs, rooted, &REDACTED_PATH)
     }
 
     fn push_scope(&mut self, node: &ruby_prism::Node<'_>) -> Option<Vec<String>> {
@@ -129,8 +156,11 @@ impl AuditorInstanceMethods {
         }
         let segs = super::util::constant_path_of(node)?;
         let prev = self.scope.clone();
-        if node.as_constant_path_node().is_some_and(|p| super::util::constant_path_is_rooted(&p)) {
+        let rooted = node.as_constant_path_node().is_some_and(|p| super::util::constant_path_is_rooted(&p));
+        if rooted {
             self.scope = segs;
+        } else if segs.len() > 1 && self.resolves_lexically_to(&segs, false, &AUDITOR_PATH) {
+            self.scope = AUDITOR_PATH.iter().map(|s| (*s).to_string()).collect();
         } else {
             self.scope.extend(segs);
         }
@@ -141,7 +171,7 @@ impl AuditorInstanceMethods {
 impl<'pr> ruby_prism::Visit<'pr> for AuditorInstanceMethods {
     fn visit_module_node(&mut self, node: &ruby_prism::ModuleNode<'pr>) {
         let prev = self.push_scope(&node.constant_path());
-        if self.at_target_module() && self.module_header_end.is_none() {
+        if self.at_target_module() && self.conditional_depth == 0 && self.module_header_end.is_none() {
             self.module_header_end = Some(node.constant_path().location().end_offset());
         }
         ruby_prism::visit_module_node(self, node);
@@ -158,32 +188,113 @@ impl<'pr> ruby_prism::Visit<'pr> for AuditorInstanceMethods {
         }
     }
 
+    fn visit_singleton_class_node(&mut self, node: &ruby_prism::SingletonClassNode<'pr>) {
+        let prev = self.scope.clone();
+        self.scope.push("<singleton>".to_string());
+        ruby_prism::visit_singleton_class_node(self, node);
+        self.scope = prev;
+    }
+
+    fn visit_if_node(&mut self, node: &ruby_prism::IfNode<'pr>) {
+        self.conditional_depth += 1;
+        ruby_prism::visit_if_node(self, node);
+        self.conditional_depth -= 1;
+    }
+
+    fn visit_unless_node(&mut self, node: &ruby_prism::UnlessNode<'pr>) {
+        self.conditional_depth += 1;
+        ruby_prism::visit_unless_node(self, node);
+        self.conditional_depth -= 1;
+    }
+
+    fn visit_case_node(&mut self, node: &ruby_prism::CaseNode<'pr>) {
+        self.conditional_depth += 1;
+        ruby_prism::visit_case_node(self, node);
+        self.conditional_depth -= 1;
+    }
+
+    fn visit_case_match_node(&mut self, node: &ruby_prism::CaseMatchNode<'pr>) {
+        self.conditional_depth += 1;
+        ruby_prism::visit_case_match_node(self, node);
+        self.conditional_depth -= 1;
+    }
+
+    fn visit_def_node(&mut self, node: &ruby_prism::DefNode<'pr>) {
+        self.conditional_depth += 1;
+        ruby_prism::visit_def_node(self, node);
+        self.conditional_depth -= 1;
+    }
+
+    fn visit_block_node(&mut self, node: &ruby_prism::BlockNode<'pr>) {
+        self.conditional_depth += 1;
+        ruby_prism::visit_block_node(self, node);
+        self.conditional_depth -= 1;
+    }
+
+    fn visit_lambda_node(&mut self, node: &ruby_prism::LambdaNode<'pr>) {
+        self.conditional_depth += 1;
+        ruby_prism::visit_lambda_node(self, node);
+        self.conditional_depth -= 1;
+    }
+
     fn visit_constant_write_node(&mut self, node: &ruby_prism::ConstantWriteNode<'pr>) {
         if self.at_target_module() && super::util::constant_id_str(&node.name()) == "REDACTED" {
-            self.defines_redacted = true;
+            self.record_redacted_write();
         }
         ruby_prism::visit_constant_write_node(self, node);
     }
 
     fn visit_constant_or_write_node(&mut self, node: &ruby_prism::ConstantOrWriteNode<'pr>) {
         if self.at_target_module() && super::util::constant_id_str(&node.name()) == "REDACTED" {
-            self.defines_redacted = true;
+            self.record_redacted_write();
         }
         ruby_prism::visit_constant_or_write_node(self, node);
     }
 
+    fn visit_constant_target_node(&mut self, node: &ruby_prism::ConstantTargetNode<'pr>) {
+        if self.at_target_module() && super::util::constant_id_str(&node.name()) == "REDACTED" {
+            self.record_redacted_write();
+        }
+        ruby_prism::visit_constant_target_node(self, node);
+    }
+
     fn visit_constant_path_write_node(&mut self, node: &ruby_prism::ConstantPathWriteNode<'pr>) {
         if self.resolves_to_redacted(&node.target()) {
-            self.defines_redacted = true;
+            self.record_redacted_write();
         }
         ruby_prism::visit_constant_path_write_node(self, node);
     }
 
     fn visit_constant_path_or_write_node(&mut self, node: &ruby_prism::ConstantPathOrWriteNode<'pr>) {
         if self.resolves_to_redacted(&node.target()) {
-            self.defines_redacted = true;
+            self.record_redacted_write();
         }
         ruby_prism::visit_constant_path_or_write_node(self, node);
+    }
+
+    fn visit_constant_path_target_node(&mut self, node: &ruby_prism::ConstantPathTargetNode<'pr>) {
+        if let Some(name) = node.name() {
+            let resolved = match node.parent() {
+                None => Some((Vec::new(), true)),
+                Some(parent) => {
+                    if parent.as_constant_path_node().is_some_and(|cp| super::util::constant_path_has_value_parent(&cp)) {
+                        None
+                    } else {
+                        super::util::constant_path_of(&parent).map(|segs| {
+                            let rooted = parent.as_constant_path_node().is_some_and(|cp| super::util::constant_path_is_rooted(&cp));
+                            (segs, rooted)
+                        })
+                    }
+                }
+            };
+            if let Some((mut segs, rooted)) = resolved {
+                segs.push(super::util::constant_id_str(&name).to_string());
+                if self.resolves_lexically_to(&segs, rooted, &REDACTED_PATH) {
+                    self.record_redacted_write();
+                }
+            }
+        }
+        ruby_prism::visit_constant_path_target_node(self, node);
     }
 }
 
@@ -798,5 +909,60 @@ fn find(e: &Expr, audits: &crate::det::HashSet<String>, audited: &crate::det::Ha
     let (class, method) = (id.0.as_str(), method.as_str());
     if (audits.contains(class) && CLASS_METHODS.contains(&method)) || (audited.contains(class) && matches!(method, "non_audited_columns=" | "audited_options" | "audit_associated_with")) {
         out.push(Diagnostic::unsupported(e.span, None, GEM, format!("`{class}.{method}` is not modelled")));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vfs::MapVfs;
+
+    fn lock_with_audited() -> crate::gems::Lockfile {
+        crate::gems::Lockfile::parse("GEM\n  specs:\n    audited (5.8.0)\n")
+    }
+
+    fn synthesized_auditor(existing: &[u8]) -> Option<Vec<u8>> {
+        let dir = Path::new("/app");
+        let path = dir.join("app/models/audited/auditor/audited_instance_methods.rb");
+        let mut files = crate::vfs::FileTree::default();
+        files.insert(path.clone(), existing.to_vec());
+        let vfs = MapVfs::new(files);
+        let out = model_files(&vfs, dir, Some(&lock_with_audited()), || false);
+        out.into_iter().find(|(p, _)| *p == path).map(|(_, bytes)| bytes)
+    }
+
+    #[test]
+    fn singleton_class_redacted_does_not_suppress_module_default() {
+        let src = b"module Audited\n  module Auditor\n    module AuditedInstanceMethods\n      class << self\n        REDACTED = \"x\"\n      end\n    end\n  end\nend\n";
+        let got = String::from_utf8(synthesized_auditor(src).expect("should splice default")).unwrap();
+        assert!(got.contains("module AuditedInstanceMethods; REDACTED = \"[REDACTED]\""), "{got}");
+    }
+
+    #[test]
+    fn lexical_qualified_path_and_multi_assign_preserve_custom_redacted() {
+        let qualified = b"module Audited\n  module Auditor\n    module AuditedInstanceMethods\n    end\n    Audited::Auditor::AuditedInstanceMethods::REDACTED ||= \"[CUSTOM]\"\n  end\nend\n";
+        assert!(synthesized_auditor(qualified).is_none());
+
+        let multi_bare = b"module Audited\n  module Auditor\n    module AuditedInstanceMethods\n      REDACTED, OTHER = \"[CUSTOM]\", 1\n    end\n  end\nend\n";
+        assert!(synthesized_auditor(multi_bare).is_none());
+
+        let multi_path = b"module Audited\n  module Auditor\n    Audited::Auditor::AuditedInstanceMethods::REDACTED, OTHER = \"[CUSTOM]\", 1\n  end\nend\n";
+        assert!(synthesized_auditor(multi_path).is_none());
+    }
+
+    #[test]
+    fn conditional_redacted_appends_guarded_or_write_fallback() {
+        let src = b"module Audited\n  module Auditor\n    module AuditedInstanceMethods\n      REDACTED = \"[COND]\" if ENV[\"CUSTOM\"]\n    end\n  end\nend\n";
+        let got = String::from_utf8(synthesized_auditor(src).expect("should append fallback")).unwrap();
+        assert!(!got.contains("module AuditedInstanceMethods; REDACTED = \"[REDACTED]\""), "{got}");
+        assert!(got.contains("REDACTED ||= \"[REDACTED]\""), "{got}");
+    }
+
+    #[test]
+    fn non_utf8_existing_file_still_receives_redacted_without_corrupting_bytes() {
+        let src = b"# encoding: ISO-8859-1\n# caf\xe9\nmodule Audited\n  module Auditor\n    module AuditedInstanceMethods\n    end\n  end\nend\n";
+        let got = synthesized_auditor(src).expect("should splice default into raw bytes");
+        assert!(got.windows(4).any(|w| w == b"caf\xe9"), "original non-UTF-8 bytes should stay intact");
+        assert!(got.windows(REDACTED_DECL.len()).any(|w| w == REDACTED_DECL.as_bytes()));
     }
 }
