@@ -1881,6 +1881,15 @@ pub enum AssocBuildTarget {
 impl AssocRegistry {
     pub(crate) fn with_finder_classes(mut self, classes: &HashMap<ClassId, crate::analyze::ClassInfo>) -> Self {
         self.finder_classes.clone_from(classes);
+        // A module the class extends defines them too, which the models alone do not say.
+        for id in classes.keys() {
+            for name in SCOPED_TERMINALS.iter().chain(UNCATALOGED_BUILDERS) {
+                let name = Symbol::from(*name);
+                if crate::analyze::ClassInfo::class_method_implementation_exists(classes, id, &name) {
+                    self.own_queries.insert((id.clone(), name));
+                }
+            }
+        }
         self
     }
     /// Does some model hold what `<name>` builds or is pushed (see the
@@ -4387,6 +4396,7 @@ fn ends_scoped_body(name: &str, args: &[Expr], block: Option<&Expr>) -> bool {
 const SCOPED_TERMINALS: &[&str] = &[
     "sole", "pick", "take", "take!", "first!", "last!", "second", "second!", "third", "third!", "fourth", "fourth!", "fifth",
     "fifth!", "second_to_last!", "third_to_last!", "many?", "one?", "first_or_initialize",
+    "first_or_create", "first_or_create!",
 ];
 
 /// A call a block's own receiver answers (`[1, 2].instance_exec { take(1) }`), not the class the block is written in.
@@ -7521,6 +7531,25 @@ fn rewrite_send_to_one(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Optio
                     let _ = lower_relation_args(self_model, &method, &mut args, ctx);
                     *expr = put(span, Some(var_expr(span, rel)), method, args, block, parenthesized);
                     return Some(self_model.clone());
+                }
+                // Not rooted on the relation: a subclass or a module it extends may define the name, and `self` is that
+                // class. Rails runs the whole body under the relation's `scoping`.
+                if matches!(method.as_str(), "first_or_create" | "first_or_create!") && !own {
+                    let call = put(span, None, method, args, block, parenthesized);
+                    let body = syn(
+                        span,
+                        ExprNode::Lambda {
+                            extra_params: Vec::new(),
+                            rest_param: None,
+                            params: Vec::new(),
+                            block_param: None,
+                            block_locals: Vec::new(),
+                            body: call,
+                            block_style: BlockStyle::Brace,
+                        },
+                    );
+                    *expr = put(span, Some(var_expr(span, rel)), Symbol::from("scoping"), vec![], Some(body), false);
+                    return None;
                 }
                 // A TERMINAL ends on the threaded relation too — `count`
                 // in `Message.paged?` counts THIS association's rows, not
