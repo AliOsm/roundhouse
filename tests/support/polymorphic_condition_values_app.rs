@@ -101,6 +101,10 @@ unscope_both d,d2,t
 range d,d2,t
 range_list d,t
 endless d2
+mixed_merge d
+mixed_into t
+mixed_unscope d,t
+mixed_rewhere d2
 range_build nil
 "##;
 
@@ -255,6 +259,10 @@ end
     show("range_list") { names(Inspection.where(subject: [1..1])) }
     open = (2..)
     show("endless") { names(Inspection.where(subject: open)) }
+    show("mixed_merge") { names(Inspection.where(subject_type: "Depot").merge(Inspection.where(subject: [d, t]))) }
+    show("mixed_into") { names(Inspection.where(subject: [d, t]).merge(Inspection.where(subject_type: "Vehicle"))) }
+    show("mixed_unscope") { names(Inspection.where(subject: [d, t]).unscope(where: :subject_type)) }
+    show("mixed_rewhere") { names(Inspection.where(subject: [d, t]).rewhere(subject: d2)) }
     show("range_build") { Inspection.where(subject: [1..3]).build({}).subject_id.inspect }
   end
 end

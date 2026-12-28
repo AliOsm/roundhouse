@@ -1269,6 +1269,11 @@ module ActiveRecord
           end
           j += 1
         end
+        if cols.include?("")
+          # One predicate over several columns (a polymorphic condition of several types) goes with all of them, or stays.
+          hit = cols.all? { |col| col == "" || targets.include?(col) }
+          other = false
+        end
         if hit && other
           raise ArgumentError, "unscope(where:) cannot split the multi-column condition #{clause}"
         end
@@ -2256,6 +2261,8 @@ module ActiveRecord
       return if @wheres.empty? || other.table_sql != @table
       replaced = []
       other.where_columns.each_with_index do |names, i|
+        # Not one predicate over several columns, which replaces neither's own.
+        next if names.include?("")
         names.each { |name| replaced << name if on_own_column?(other.where_clauses[i], name) }
       end
       return if replaced.empty?
@@ -5557,7 +5564,12 @@ module ActiveRecord
         else
           parts << column_predicate(key.to_s, val)
           @hash_columns << hash_column_name(key.to_s)
-          @hash_columns << val.type_column if val.is_a?(PolymorphicCondition) && !(val.value.is_a?(Relation) ? [val.value] : val.records).all? { |one| polymorphic_type_of(one) == "" }
+          if val.is_a?(PolymorphicCondition)
+            types = (val.value.is_a?(Relation) ? [val.value] : val.records).map { |one| polymorphic_type_of(one) }.uniq
+            @hash_columns << val.type_column unless types.all? { |type| type == "" }
+            # "" marks one predicate over the columns before it.
+            @hash_columns << "" if types.length > 1
+          end
         end
       end
       parts.join(" AND ")
