@@ -272,6 +272,14 @@ impl ClassBody {
         calls.into_iter().for_each(|call| self.take_call(call));
     }
 
+    /// Takes in both lists of a walk. The includes first: all a `class_eval`
+    /// loop's string runs has the loop's span, and its includes stand ahead of
+    /// its calls there, whichever it wrote first.
+    pub fn take_walked(&mut self, includes: impl IntoIterator<Item = Include>, calls: impl IntoIterator<Item = Expr>) {
+        self.take_includes(includes);
+        self.take_calls(calls);
+    }
+
     /// `calls`, ahead of the call at `index` of [`ClassBody::calls`] and
     /// where it runs, or after all that ran when there is none.
     pub fn insert_calls(&mut self, index: usize, calls: impl IntoIterator<Item = Expr>) {

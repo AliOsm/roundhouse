@@ -353,8 +353,7 @@ pub(super) fn collect(
             constants: factory_constants,
             ran: {
                 let mut ran = crate::class_body::ClassBody::default();
-                ran.take_calls(unknown_calls);
-                ran.take_includes(includes);
+                ran.take_walked(includes, unknown_calls);
                 ran
             },
             ..LibraryClass::new(id)

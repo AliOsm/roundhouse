@@ -67,8 +67,7 @@ pub(super) fn constant_classes(
         else {
             continue;
         };
-        ran.take_calls(unknown_calls);
-        ran.take_includes(includes);
+        ran.take_walked(includes, unknown_calls);
         out.push((
             name,
             LibraryClass {

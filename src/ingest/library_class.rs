@@ -299,8 +299,7 @@ pub fn class_eval_openings(source: &[u8], file: &str) -> IngestResult<Vec<ClassE
             Ok(body) => body,
             Err(_) => continue,
         };
-        ran.take_calls(unknown_calls);
-        ran.take_includes(includes);
+        ran.take_walked(includes, unknown_calls);
         let (bare_constants, rooted_constants) = constant_reads(&statements.as_node());
         let opening = LibraryClass {
              ran,
@@ -1421,8 +1420,7 @@ fn data_class(statement: &ruby_prism::Node<'_>, scope: Option<&ClassId>, file: &
             call.decisions |= crate::expr::REPLAYED_CLASS_BODY;
         }
     }
-    ran.take_calls(unknown_calls);
-    ran.take_includes(includes);
+    ran.take_walked(includes, unknown_calls);
     Ok(Some(LibraryClass {
          ran,
         methods,
@@ -2018,8 +2016,7 @@ pub(super) fn library_class_and_struct_base(
         .map(|(members, keyword_init)| struct_base_class(&owner, members, *keyword_init))
         .or(data_base);
     take_class_ivar_initializers(&mut unknown_calls).into_iter().for_each(|write| ran.take(write));
-    ran.take_calls(unknown_calls);
-    ran.take_includes(includes);
+    ran.take_walked(includes, unknown_calls);
     Ok((
         LibraryClass {
             parent,
@@ -3485,8 +3482,7 @@ fn struct_constant_class(owner: &ClassId, spec: StructConstant<'_>, file: &str) 
         class.methods.extend(body.methods);
         class.constants.extend(body.constants);
         class.ran = body.ran;
-        class.ran.take_calls(body.unknown_calls);
-        class.ran.take_includes(body.includes);
+        class.ran.take_walked(body.includes, body.unknown_calls);
     }
     Ok(base.into_iter().chain([class]).collect())
 }
@@ -3547,8 +3543,7 @@ pub(super) fn library_class_from_module_node_with_scope(
     take_class_ivar_initializers(&mut unknown_calls).into_iter().for_each(|write| ran.take(write));
     let mut methods = methods;
     drop_followed_autoload_registrations(module, &mut methods);
-    ran.take_calls(unknown_calls);
-    ran.take_includes(includes);
+    ran.take_walked(includes, unknown_calls);
     Ok(LibraryClass {
         is_module: true,
          ran,

@@ -22784,6 +22784,8 @@ mod include_positions;
 mod include_source_gem;
 #[path = "emit_and_run/include_argument_order.rs"]
 mod include_argument_order;
+#[path = "emit_and_run/hook_extend_order.rs"]
+mod hook_extend_order;
 #[path = "emit_and_run/controller_surface.rs"]
 mod controller_surface;
 #[path = "emit_and_run/rack_attack.rs"]

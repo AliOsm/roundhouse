@@ -4322,8 +4322,7 @@ fn made_class(owner: &ClassId, name: &Symbol, base: &[Symbol], body: bool, call:
     ruby_prism::Visit::visit(&mut find, &parsed.node());
     let decl = find.found.ok_or("its block is not found in its source")??;
     class.ran = decl.ran;
-    class.ran.take_calls(decl.unknown_calls);
-    class.ran.take_includes(decl.includes);
+    class.ran.take_walked(decl.includes, decl.unknown_calls);
     class.methods = decl.methods;
     class.constants = decl.constants;
     class.conditional_definitions = decl.conditional_definitions;
