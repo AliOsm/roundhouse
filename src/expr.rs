@@ -445,6 +445,13 @@ pub struct ExprCold {
     /// render synthesis descends through it while still stopping at source lambdas.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub format_next_wrapper: bool,
+    /// The Hash a route helper's options were split into, under the `params:` that carries it to `query_suffix`: options
+    /// still, where a written `params: h` is query data whatever its keys are named.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub url_options: bool,
+    /// That written `params: h`, as `RouteHelpers.query_suffix`'s argument.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub query_data: bool,
     /// The source wrote this call's last argument as `**value`, set where
     /// `lower::forwarding` erases the splat of a callee it can't resolve.
     /// `ERASED_KEYWORD_SPLAT` says so on the argument, which a later pass
@@ -475,6 +482,8 @@ static EMPTY_COLD: ExprCold = ExprCold {
     nested_def: None,
     nested_def_recv: None,
     format_next_wrapper: false,
+    url_options: false,
+    query_data: false,
     keyword_splat: false,
     macro_step: None,
 };
@@ -486,6 +495,8 @@ impl ExprCold {
             && self.nested_def.is_none()
             && self.nested_def_recv.is_none()
             && !self.format_next_wrapper
+            && !self.url_options
+            && !self.query_data
             && !self.keyword_splat
             && self.macro_step.is_none()
     }
