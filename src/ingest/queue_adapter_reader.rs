@@ -32,9 +32,7 @@ pub(super) fn synthesize(app: &mut App) {
             crate::span::Span::synthetic(),
             ExprNode::Send { recv: None, method: Symbol::from("extend"), args: vec![module], block: None, parenthesized: false },
         ));
-        crate::dialect::include_statements::appended(&mut lc.include_statements, &lc.include_spans, lc.includes.len(), crate::span::Span::synthetic());
-        lc.includes.push(enqueuing);
-        lc.include_spans.push(crate::span::Span::synthetic());
+        lc.push_include(enqueuing, crate::span::Span::synthetic());
         if !lc.methods.iter().any(|m| {
             m.receiver == crate::dialect::MethodReceiver::Class && m.name.as_str() == "queue_adapter_name"
         }) {

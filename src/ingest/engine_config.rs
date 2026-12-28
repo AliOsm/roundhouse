@@ -1570,9 +1570,7 @@ fn carry_boot_mixin(app: &mut App, statement: &Expr) -> bool {
     match app.library_classes.iter_mut().find(|lc| lc.name == name) {
         Some(lc) => {
             for m in mixins {
-                crate::dialect::include_statements::appended(&mut lc.include_statements, &lc.include_spans, lc.includes.len(), statement.span);
-                lc.includes.push(m);
-                lc.include_spans.push(statement.span);
+                lc.push_include(m, statement.span);
             }
         }
         None => {
@@ -1582,8 +1580,7 @@ fn carry_boot_mixin(app: &mut App, statement: &Expr) -> bool {
             let count = mixins.len();
             app.library_classes.push(crate::dialect::LibraryClass {
                 parent_span: statement.span,
-                includes: mixins,
-                include_spans: vec![statement.span; count],
+                include_list: crate::dialect::Include::zip(mixins, vec![statement.span; count], Vec::new()),
                 ..crate::dialect::LibraryClass::new(name)
             });
         }
@@ -2461,7 +2458,7 @@ fn collect_extended_modules(
     }
     while let Some(mod_name) = queue.pop() {
         for c in app.library_classes.iter().filter(|c| c.name.0.as_str() == mod_name.as_str()) {
-            for inc in &c.includes {
+            for inc in c.includes() {
                 let name = inc.0.as_str().trim_start_matches("::");
                 if known_classes.contains(name) && extended.insert(name.to_string()) {
                     queue.push(name.to_string());

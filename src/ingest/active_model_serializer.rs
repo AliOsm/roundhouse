@@ -1837,7 +1837,7 @@ fn chain_facts(app: &crate::App, chain: &[&crate::dialect::Controller]) -> Optio
                     note(m.name.as_str());
                 }
             }
-            pending.extend(lc.includes.iter().cloned());
+            pending.extend(lc.includes().cloned());
             let items = app.concern_model_items.iter().filter(|(id, _)| id.0.as_str().trim_start_matches("::") == name);
             for item in items.flat_map(|(_, items)| items) {
                 let crate::dialect::ModelBodyItem::Unknown { expr, .. } = item else { continue };

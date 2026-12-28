@@ -382,7 +382,7 @@ pub(super) fn mark(app: &mut App, source_gem: &SourceGemCode, shipped: &dyn Fn(&
     // Of every entry by the name: an opening (`X.prepend(M)` read as one) has no parent of its own.
     let mut ancestry: crate::det::HashMap<String, Vec<String>> = crate::det::HashMap::default();
     for c in &app.library_classes {
-        let up = c.parent.iter().chain(c.includes.iter()).map(|p| p.0.as_str().trim_start_matches("::").to_string());
+        let up = c.parent.iter().chain(c.includes()).map(|p| p.0.as_str().trim_start_matches("::").to_string());
         ancestry.entry(c.name.0.as_str().to_string()).or_default().extend(up);
     }
     // In a gem's own code, a bare name the class's lexical scopes, Object, and its ancestors and mixins all lack: the
@@ -683,7 +683,7 @@ impl Ancestry {
             up.entry(name.to_string()).or_default().extend(written);
         };
         for c in &app.library_classes {
-            add(c.name.0.as_str(), c.parent.as_ref(), c.includes.clone());
+            add(c.name.0.as_str(), c.parent.as_ref(), c.cloned_includes());
         }
         for m in &app.models {
             add(m.name.0.as_str(), m.parent.as_ref(), crate::analyze::model_includes(m));

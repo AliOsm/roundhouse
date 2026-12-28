@@ -336,11 +336,11 @@ impl Analyzer {
             .filter(|m| m.receiver == crate::dialect::MethodReceiver::Instance && m.name.as_str().ends_with("_ids"))
             .map(|m| m.name.clone())
             .collect();
-        let module_include_map: HashMap<&ClassId, &Vec<ClassId>> = app
+        let module_include_map: HashMap<&ClassId, Vec<ClassId>> = app
             .library_classes
             .iter()
             .filter(|lc| lc.is_module)
-            .map(|lc| (&lc.name, &lc.includes))
+            .map(|lc| (&lc.name, lc.cloned_includes()))
             .collect();
 
         // Parent links for the AR-descent walk, built once: a model's
@@ -1452,7 +1452,7 @@ impl Analyzer {
             seen: &mut crate::det::HashSet<ClassId>,
         ) -> bool {
             for class in defs {
-                for inc in &class.includes {
+                for inc in class.includes() {
                     if !seen.insert(inc.clone()) {
                         continue;
                     }
@@ -1921,7 +1921,8 @@ impl Analyzer {
         // An unresolvable include is a load-time error, not an open method
         // surface. Keep it in the class-body ledger even when no method is called.
         for class in &mut app.library_classes {
-            for (i, included) in class.includes.iter().enumerate() {
+            let listed = class.cloned_includes();
+            for (i, included) in listed.iter().enumerate() {
                 let known = self.classes.contains_key(included)
                     || body::RUBY_TOP_LEVEL.contains(&included.0.as_str())
                     || (class.is_module && in_every_record(included.0.as_str()))
@@ -1941,7 +1942,7 @@ impl Analyzer {
                 // The call's own span, carried alongside `includes` since
                 // #58 — `Span::synthetic()` when ingest didn't record one
                 // (an older cache, or a lowering-synthesized class).
-                let span = class.include_spans.get(i).copied().unwrap_or_default();
+                let span = class.include_spans().nth(i).copied().unwrap_or_default();
                 let mut refusal = crate::expr::Expr::new(span,
                     crate::expr::ExprNode::Lit { value: crate::expr::Literal::Nil });
                 refusal.set_diagnostic(Some(crate::diagnostic::DiagnosticKind::Unsupported {
@@ -2003,7 +2004,7 @@ impl Analyzer {
             .library_classes
             .iter()
             .filter(|lc| lc.is_module)
-            .map(|lc| (lc.name.clone(), lc.includes.clone()))
+            .map(|lc| (lc.name.clone(), lc.cloned_includes()))
             .collect();
         let module_methods = controller_concern_method_snapshot(app, &module_includes);
         let parent_link_by_name: HashMap<ClassId, Option<ClassId>> = app
@@ -5265,7 +5266,7 @@ impl Analyzer {
             let ran = crate::class_body::RunOrder { file: None, body: &lc.ran };
             let class_side_flow = class_state::class_bindings(&owner, ran, &lc.methods, lc.ran.variables(), statements, superclasses.contains(lc_name.0.as_str()), app.pins_unresolved_params);
             if mailer_names.contains(&lc_name) {
-                let mut pending: Vec<ClassId> = lc.includes.clone();
+                let mut pending: Vec<ClassId> = lc.cloned_includes();
                 let mut seen: crate::det::HashSet<ClassId> = crate::det::HashSet::default();
                 while let Some(m) = pending.pop() {
                     if !seen.insert(m.clone()) {
@@ -9835,7 +9836,7 @@ fn class_ivar_writes(app: &App) -> Option<ClassIvarWrites> {
         }
         let entry = classes.entry(lc.name.clone()).or_default();
         entry.parent = entry.parent.clone().or_else(|| lc.parent.clone());
-        entry.mixins.extend(lc.includes.iter().cloned());
+        entry.mixins.extend(lc.includes().cloned());
         let mut dynamic = false;
         for m in &lc.methods {
             let side = if m.receiver == crate::dialect::MethodReceiver::Class { &mut entry.class } else { &mut entry.instance };
@@ -11385,7 +11386,7 @@ pub(crate) fn source_finder_classes(app: &App, resolver: &ConstResolver) -> Hash
         info.source_instance_methods = class.methods.iter()
             .filter(|m| m.receiver == MethodReceiver::Instance)
             .map(|m| m.name.clone()).collect();
-        info.includes = class.includes.clone();
+        info.includes = class.cloned_includes();
         info.unresolved_include = class.calls().any(|expr| matches!(expr.diagnostic(),
             Some(crate::diagnostic::DiagnosticKind::Unsupported { construct, .. }) if construct.as_str() == "include"));
         declarations.entry(class.name.clone()).or_default().push(info);
@@ -11842,24 +11843,23 @@ pub(crate) fn record_class_side_ownership(classes: &mut HashMap<ClassId, ClassIn
 
     // Library classes: group `includes` by statement span and merge with `LibraryClass::calls` + `loaded` `extend`s.
     for class in &app.library_classes {
-        let spans_complete = class.include_spans.len() == class.includes.len();
-        let has_stmt_ids = class.include_statements.len() == class.includes.len() && !class.include_statements.is_empty();
+        let stmt_ids = class.include_statement_ids().filter(|ids| !ids.is_empty());
         let mut include_events: Vec<MixinEvent> = Vec::new();
         let mut i = 0;
-        while i < class.includes.len() {
-            let span = if spans_complete { class.include_spans[i] } else { crate::span::Span::synthetic() };
-            let mut mods = vec![class.includes[i].clone()];
+        while i < class.include_count() {
+            let span = class.include_span_at(i);
+            let mut mods = vec![class.include_at(i).clone()];
             let mut j = i + 1;
-            while j < class.includes.len() {
-                let same_stmt = if has_stmt_ids {
-                    class.include_statements[j] == class.include_statements[i]
-                } else if spans_complete && !span.is_synthetic() {
-                    class.include_spans[j] == span
+            while j < class.include_count() {
+                let same_stmt = if let Some(ids) = &stmt_ids {
+                    ids[j] == ids[i]
+                } else if !span.is_synthetic() {
+                    class.include_span_at(j) == span
                 } else {
                     false
                 };
                 if !same_stmt { break; }
-                mods.push(class.includes[j].clone());
+                mods.push(class.include_at(j).clone());
                 j += 1;
             }
             include_events.push(MixinEvent::Include(span, mods));
@@ -11886,8 +11886,7 @@ pub(crate) fn record_class_side_ownership(classes: &mut HashMap<ClassId, ClassIn
         } else if include_events.is_empty() {
             replay_events(&all_extends, &mut explicit, &mut hooked, &mut ordered, &mut hook_inc, &mut installed, &mut resolved);
         } else {
-            let can_order_by_span = spans_complete
-                && include_events.iter().chain(&all_extends).all(|ev| !ev.span().is_synthetic())
+            let can_order_by_span = include_events.iter().chain(&all_extends).all(|ev| !ev.span().is_synthetic())
                 && {
                     let first_file = include_events[0].span().file;
                     include_events.iter().chain(&all_extends).all(|ev| ev.span().file == first_file)
@@ -11918,7 +11917,7 @@ pub(crate) fn record_class_side_ownership(classes: &mut HashMap<ClassId, ClassIn
                 }
             }
         }
-        let mut includes = class.includes.clone();
+        let mut includes = class.cloned_includes();
         includes.extend(explicit.iter().cloned());
         includes.extend(hooked.iter().cloned());
         includes.extend(hook_inc.iter().cloned());
@@ -12209,7 +12208,7 @@ impl<'a> SourceMethodIndex<'a> {
                 names.extend(lc.methods.iter().filter(|m| m.receiver == side).map(|m| m.name.clone()));
                 pending.extend(lc.parent.iter().map(|parent| stored_target(&class, parent, &self.classes)));
                 if walk_includes {
-                    pending.extend(lc.includes.iter().map(|include| stored_target(&class, include, &self.classes)));
+                    pending.extend(lc.includes().map(|include| stored_target(&class, include, &self.classes)));
                 }
             }
         }
@@ -12284,7 +12283,7 @@ mod source_method_index_tests {
                         lookup(app, &stored_target(owner, parent, classes), name, side, seen, classes)
                     })
                     || (walk_includes
-                        && class.includes.iter().any(|include| {
+                        && class.includes().any(|include| {
                             lookup(app, &stored_target(owner, include, classes), name, side, seen, classes)
                         }))
             })
@@ -12320,7 +12319,7 @@ mod source_method_index_tests {
         };
         let class = |name: &str, parent: Option<&str>, includes: &[&str], methods: Vec<MethodDef>| LibraryClass {
             parent: parent.map(id),
-            includes: includes.iter().map(|i| id(i)).collect(),
+            include_list: crate::dialect::Include::zip(includes.iter().map(|i| id(i)).collect(), Vec::new(), Vec::new()),
             methods,
             ..LibraryClass::new(id(name))
         };
@@ -13607,7 +13606,7 @@ fn module_ivars(app: &App) -> HashMap<ClassId, (HashMap<Symbol, Ty>, Vec<ClassId
     for c in app.library_classes.iter().filter(|c| c.is_module) {
         let (found, includes) = out.entry(c.name.clone()).or_default();
         *found = module_ivar_writes(c, std::mem::take(found));
-        includes.extend(c.includes.iter().filter(|i| !includes.contains(i)).cloned().collect::<Vec<_>>());
+        includes.extend(c.includes().filter(|i| !includes.contains(i)).cloned().collect::<Vec<_>>());
     }
     out
 }
@@ -13661,7 +13660,7 @@ impl BodySurveys {
                 Some(kept) if declarations[&c.name] == 1 => *found = kept.clone(),
                 _ => *found = module_ivar_writes(c, std::mem::take(found)),
             }
-            includes.extend(c.includes.iter().filter(|i| !includes.contains(i)).cloned().collect::<Vec<_>>());
+            includes.extend(c.includes().filter(|i| !includes.contains(i)).cloned().collect::<Vec<_>>());
         }
         out
     }
@@ -15506,7 +15505,7 @@ mod concern_method_snapshot_tests {
     pub(super) fn module(name: &str, includes: &[&str], methods: Vec<MethodDef>) -> LibraryClass {
         LibraryClass {
             is_module: true,
-            includes: includes.iter().map(|n| ClassId(Symbol::from(*n))).collect(),
+            include_list: crate::dialect::Include::zip(includes.iter().map(|n| ClassId(Symbol::from(*n))).collect(), Vec::new(), Vec::new()),
             methods,
             ..LibraryClass::new(ClassId(Symbol::from(name)))
         }
@@ -15550,7 +15549,7 @@ mod concern_method_snapshot_tests {
         app.library_classes
             .iter()
             .filter(|lc| lc.is_module)
-            .map(|lc| (lc.name.clone(), lc.includes.clone()))
+            .map(|lc| (lc.name.clone(), lc.cloned_includes()))
             .collect()
     }
 

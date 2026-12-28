@@ -1001,7 +1001,7 @@ fn build_library_class(
     }
     LibraryClass {
         parent: tm.parent.clone(),
-        includes: tm.includes.clone(),
+        include_list: crate::dialect::Include::zip(tm.includes.clone(), Vec::new(), Vec::new()),
         methods,
         ..LibraryClass::new(tm.name.clone())
     }

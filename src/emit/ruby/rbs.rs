@@ -387,10 +387,10 @@ fn render_class(
         }
     }
 
-    for inc in &lc.includes {
+    for inc in lc.includes() {
         writeln!(s, "{body_pad}include {}", type_name(inc.0.as_str(), &segments)).unwrap();
     }
-    if !lc.includes.is_empty() && !lc.methods.is_empty() {
+    if lc.has_includes() && !lc.methods.is_empty() {
         writeln!(s).unwrap();
     }
 
