@@ -1709,7 +1709,7 @@ fn guard_answer_slots(app: &mut App, slots: &BTreeMap<(String, String, bool), An
     };
     app.library_classes.push(crate::dialect::LibraryClass {
         methods: vec![clear],
-        constants,
+        ran: crate::class_body::ClassBody::of_constants(constants),
         ..crate::dialect::LibraryClass::new(ClassId(Symbol::from(SLOTS_CLASS)))
     });
 }

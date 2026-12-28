@@ -228,7 +228,7 @@ impl UnreachedGemCode {
             }
             if !class_reached {
                 unreached.extend(c.include_spans().copied().filter(|s| !s.is_synthetic()));
-                unreached.extend(c.constants.iter().map(|(_, v)| v.span).filter(|s| !s.is_synthetic()));
+                unreached.extend(c.constants().map(|(_, v)| v.span).filter(|s| !s.is_synthetic()));
             }
         }
         unreached.extend(app.views.iter().filter(|v| gems.unreached_action_view(v.name.as_str(), &reached)).map(|v| v.body.span).filter(|s| !s.is_synthetic()));
@@ -366,8 +366,8 @@ pub(crate) fn file_of_class(c: &LibraryClass) -> Option<FileId> {
         .chain(c.include_spans().map(|span| span.file))
         // An `include` a pass dropped is still listed. Ahead of the methods, which a gem's hook may have copied in.
         // Not a call: a class a gem only reopens to `prepend` to (devise's `RouteSet`) is Rails' to call, which the shake does not see.
-        .chain(c.ran.own_listed_spans().map(|span| span.file))
-        .chain(c.constants.iter().map(|(_, value)| value.span.file))
+        .chain(c.ran.own_spans().map(|span| span.file))
+        .chain(c.constants().map(|(_, value)| value.span.file))
         .chain(c.methods.iter().map(|m| m.body.span.file))
         .find(|file| file.0 != 0)
 }
@@ -494,7 +494,7 @@ impl<'a> Gems<'a> {
             e.node.for_each_child(&mut |c| consts_in(c, out));
         }
         for c in &app.library_classes {
-            for e in c.methods.iter().map(|m| &m.body).chain(c.calls()).chain(c.constants.iter().map(|(_, v)| v)).chain(c.ran.variables()) {
+            for e in c.methods.iter().map(|m| &m.body).chain(c.calls()).chain(c.constants().map(|(_, v)| v)).chain(c.ran.variables()) {
                 consts_in(e, &mut written_consts);
             }
         }
@@ -508,7 +508,7 @@ impl<'a> Gems<'a> {
         let ivar_writes_by_name = Self::collect_ivar_writes(&entries);
         let mut const_values_by_leaf: HashMap<&'a str, Vec<&'a Expr>> = HashMap::default();
         for entry in entries.values().flatten() {
-            for (name, value) in &entry.constants {
+            for (name, value) in entry.constants() {
                 const_values_by_leaf.entry(name.as_str()).or_default().push(value);
             }
         }
@@ -809,7 +809,7 @@ impl<'a> Gems<'a> {
             for e in c.calls() {
                 scan_scope(&[], e, false);
             }
-            for (_, v) in &c.constants {
+            for (_, v) in c.constants() {
                 scan_scope(&[], v, false);
             }
         }
@@ -1070,7 +1070,7 @@ impl<'a> Gems<'a> {
         let mut walked: HashMap<FileId, Vec<(u32, u32)>> = HashMap::default();
         for c in app.library_classes.iter().filter(|c| self.is_gem(c)) {
             let spans = c.methods.iter().map(|m| m.body.span)
-                .chain(c.constants.iter().map(|(_, v)| v.span))
+                .chain(c.constants().map(|(_, v)| v.span))
                 .chain(c.calls().map(|e| e.span))
                 .chain(c.ran.variables().map(|e| e.span));
             for span in spans.filter(|s| !s.is_synthetic()) {
@@ -1178,7 +1178,7 @@ impl<'a> Gems<'a> {
         }
         let mut s = Scan::new(Some((c, true, "")), Some(self));
         for entry in self.entries.get(c).into_iter().flatten() {
-            for (_, value) in &entry.constants {
+            for (_, value) in entry.constants() {
                 scan(value, &mut s);
             }
             for call in entry.calls() {
@@ -1868,7 +1868,7 @@ fn elems_names(e: &Expr, gems: Option<&Gems<'_>>, context: Option<(&str, bool, &
                 None => (context.map(|c| c.0.to_string()), name.clone()),
             };
             let held = |o: &str| -> Vec<&Expr> {
-                gems.entries.get(o).into_iter().flatten().flat_map(|c| c.constants.iter()).filter(|(n, _)| n.as_str() == leaf).map(|(_, v)| v).collect()
+                gems.entries.get(o).into_iter().flatten().flat_map(|c| c.constants()).filter(|(n, _)| n.as_str() == leaf).map(|(_, v)| v).collect()
             };
             // Not one owner when the body's class is not known (a root's walk): every gem class's constant of the name.
             let mut owner_name: Option<String> = None;
@@ -2343,7 +2343,7 @@ mod tests {
                     }
                     for entry in entries.get(&c).into_iter().flatten() {
                         let mut s = Scan::new(Some((c.as_str(), true, "")), Some(gems));
-                        for (_, value) in &entry.constants {
+                        for (_, value) in entry.constants() {
                             scan(value, &mut s);
                         }
                         for call in entry.calls() {

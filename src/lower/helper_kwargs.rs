@@ -111,7 +111,7 @@ pub fn apply_helper_kwarg_positional_lowering(app: &mut App) -> Vec<crate::diagn
                     lc.methods
                         .iter_mut()
                         .map(|m| &mut m.body)
-                        .chain(lc.constants.iter_mut().map(|(_, v)| v))
+                        .chain(lc.ran.constants_mut().map(|(_, v)| v))
                 }));
             for body in bodies {
                 rewrite_class_and_instance(body, &class_params, &instance_params, &mut diagnostics);
@@ -595,7 +595,7 @@ fn apply_to_test_modules(app: &mut App) {
                 let class_scope = m.receiver == crate::dialect::MethodReceiver::Class;
                 rewrite_test_calls(&mut m.body, &tm_name, &instance_params, &class_params, class_scope);
             }
-            for (_, val) in &mut lc.constants {
+            for (_, val) in lc.constants_mut() {
                 rewrite_test_calls(val, &tm_name, &instance_params, &class_params, true);
             }
         }

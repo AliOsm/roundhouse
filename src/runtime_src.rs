@@ -639,7 +639,7 @@ pub fn parse_library_with_rbs(
         // becomes the attribute it stands in for, plus its zero in
         // `initialize` (see the fn).
         reclassify_abstract_attributes(&mut lc.methods);
-        for (_, value) in &mut lc.constants {
+        for (_, value) in lc.constants_mut() {
             project_runtime_keywords(value);
             bare_hash_new_as_literal(value);
         }

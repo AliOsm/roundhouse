@@ -168,7 +168,7 @@ impl<'a> Constants<'a> {
             others.extend(super::extract_controller_const_assignments(&c.body).keys().map(|n| format!("{}::{}", c.name.0.as_str(), n.as_str())));
         }
         for lc in &app.library_classes {
-            others.extend(lc.constants.iter().map(|(n, _)| format!("{}::{}", lc.name.0.as_str(), n.as_str())));
+            others.extend(lc.constants().map(|(n, _)| format!("{}::{}", lc.name.0.as_str(), n.as_str())));
             if lc.origin.is_none() {
                 classes.insert(lc.name.0.as_str());
                 above.entry(lc.name.0.as_str()).or_default().extend(lc.parent.iter().chain(lc.includes()).map(|p| p.0.as_str()));

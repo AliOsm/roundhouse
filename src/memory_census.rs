@@ -636,10 +636,7 @@ pub fn census(stage: &str, app: &crate::App) {
             count_nodes(&method.body, &mut nodes);
         }
         class_body_bytes += live_delta(|| {
-            (
-                class.ran.clone(),
-                class.constants.clone(),
-            )
+            class.ran.clone()
         });
     }
     let method_body_bytes: i64 = method_body_sizes.iter().sum();

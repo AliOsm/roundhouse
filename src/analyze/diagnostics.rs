@@ -1811,7 +1811,7 @@ fn diagnose_head(app: &App) -> Vec<Diagnostic> {
                 if let Some(default) = &param.default { collect_constants(default, &mut out); }
             }
         }
-        for (_, value) in &class.constants { collect_constants(value, &mut out); }
+        for (_, value) in class.constants() { collect_constants(value, &mut out); }
         for call in class.calls() { collect_constants(call, &mut out); }
     }
     // The analyzer resolves model include identities against the registry.

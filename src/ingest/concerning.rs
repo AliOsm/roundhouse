@@ -115,7 +115,7 @@ fn qualify_model_constants(app: &mut App, module: &ClassId) {
     let mut defined: crate::det::HashSet<String> = crate::det::HashSet::default();
     for class in &app.library_classes {
         defined.insert(class.name.0.as_str().to_string());
-        for (name, _) in &class.constants {
+        for (name, _) in class.constants() {
             defined.insert(format!("{}::{}", class.name.0.as_str(), name.as_str()));
         }
     }
@@ -141,7 +141,7 @@ fn qualify_model_constants(app: &mut App, module: &ClassId) {
         for call in class.calls_mut() {
             qualify(call);
         }
-        for value in class.constants.iter_mut().map(|(_, value)| value) {
+        for value in class.constants_mut().map(|(_, value)| value) {
             qualify(value);
         }
     }

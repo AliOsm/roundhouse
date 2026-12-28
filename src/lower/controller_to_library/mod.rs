@@ -716,9 +716,9 @@ pub(crate) fn lower_controllers_with_arel_views_assocs_routes_and_relation_slots
             parent: controller.parent.clone(),
             parent_span: controller.parent_span,
             methods,
-            constants: collect_class_constants(controller),
             ran: {
                 let mut ran = class_variables(controller);
+                ran.add_constants(collect_class_constants(controller));
                 ran.take_calls(collect_delegate_calls(controller));
                 ran
             },
@@ -798,9 +798,9 @@ pub fn lower_controller_to_library_class(controller: &Controller) -> LibraryClas
         parent: controller.parent.clone(),
         parent_span: controller.parent_span,
         methods,
-        constants: collect_class_constants(controller),
         ran: {
             let mut ran = class_variables(controller);
+            ran.add_constants(collect_class_constants(controller));
             ran.take_calls(collect_delegate_calls(controller));
             ran
         },

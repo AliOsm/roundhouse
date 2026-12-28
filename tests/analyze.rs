@@ -3876,7 +3876,7 @@ end
         .find(|lc| lc.name.0.as_str() == "IntervalConcern")
         .expect("concern module registers as a library class");
     assert!(
-        module.constants.iter().any(|(n, _)| n.as_str() == "TIME_INTERVALS"),
+        module.constants().any(|(n, _)| n.as_str() == "TIME_INTERVALS"),
         "TIME_INTERVALS stays defined on IntervalConcern"
     );
 

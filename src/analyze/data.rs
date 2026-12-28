@@ -87,7 +87,7 @@ pub(super) fn register(
         factories.insert(value.span, instance);
     };
     for class in &app.library_classes {
-        for (name, value) in &class.constants {
+        for (name, value) in class.constants() {
             register(&class.name, name, value);
         }
     }
@@ -139,7 +139,7 @@ pub(super) fn diagnose(app: &App) -> Vec<Diagnostic> {
                     let path = parent.0.as_str().split("::").map(Symbol::from).collect::<Vec<_>>();
                     resolver.namespace(class.parent_span, &path).is_none()
                         || resolver.declaration_name(class.parent_span, &path) == Some(factory.name.0.as_str())
-                })) || app.library_classes.iter().flat_map(|class| &class.constants).any(|(_, value)| {
+                })) || app.library_classes.iter().flat_map(|class| class.constants()).any(|(_, value)| {
                     matches!(&*value.node, ExprNode::Const { path } if resolver.declaration_name(value.span, path) == Some(factory.name.0.as_str()))
                 })) {
             diagnostics.push(Diagnostic::unsupported(span, None, "Data.define",
@@ -147,7 +147,7 @@ pub(super) fn diagnose(app: &App) -> Vec<Diagnostic> {
             continue;
         }
         if factory.data_define().is_some() {
-            for (_, value) in &factory.constants {
+            for (_, value) in factory.constants() {
                 if let ExprNode::Send { recv: Some(recv), method, .. } = &*value.node
                     && let ExprNode::Const { path } = &*recv.node
                     && method.as_str() == "define" && resolver.is_runtime_class(recv.span, path, "Data")
@@ -165,7 +165,7 @@ pub(super) fn diagnose(app: &App) -> Vec<Diagnostic> {
         }
         if let Some((_, span)) = factory.data_define()
             && app.library_classes.iter().any(|other| other.name == factory.name && !std::ptr::eq(other, factory)
-                && (other.data_define().is_some() || !other.methods.is_empty() || !other.constants.is_empty()
+                && (other.data_define().is_some() || !other.methods.is_empty() || other.has_constants()
                     || other.has_includes() || other.has_calls()
                     || other.ran.has_variables() || !other.conditional_definitions.is_empty()))
         {
@@ -193,7 +193,7 @@ pub(super) fn diagnose(app: &App) -> Vec<Diagnostic> {
         let Some(LibraryClassOrigin::DataFactory { declaration_span }) = factory.origin else {
             continue;
         };
-        let admitted = app.library_classes.iter().flat_map(|class| &class.constants)
+        let admitted = app.library_classes.iter().flat_map(|class| class.constants())
             .any(|(_, value)| value.span == declaration_span && value.decisions & RESOLVED_DATA_FACTORY != 0);
         let subclassed = app.library_classes.iter().any(|class| {
             class.parent.as_ref().is_some_and(|parent| {
