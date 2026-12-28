@@ -295,7 +295,7 @@ fn classes_with_own_as_json(app: &App) -> HashSet<ClassId> {
     };
     let instance = |m: &MethodDef| m.receiver == MethodReceiver::Instance;
     for c in app.library_classes.iter().filter(|c| !c.is_module) {
-        let mixed_in = app.library_classes.iter().filter(|module| module.is_module && c.includes.contains(&module.name));
+        let mixed_in = app.library_classes.iter().filter(|module| module.is_module && c.includes().any(|id| *id == module.name));
         let methods = c.methods.iter().chain(mixed_in.flat_map(|module| &module.methods));
         add(&c.name, c.parent.clone(), methods.filter(|m| instance(m)).map(|m| m.name.as_str()).collect());
     }
