@@ -3683,15 +3683,15 @@ impl<'a> BodyTyper<'a> {
                     for a in args.iter_mut() {
                         self.analyze_expr(a, ctx);
                     }
-                    // Specialize only a declared concrete factory such as
-                    // () -> Box[Integer]. Inferred factories and RBS `instance`
-                    // stay late-bound so Child.make still returns a Child.
+                    // A concrete method can use new(...) as an intermediate
+                    // receiver too (new(42).value). Keep inferred factories
+                    // and RBS `instance` late-bound for subclass dispatch.
                     if method.as_str() == "new"
                         && let Some((owner, name, true)) = &ctx.super_method
                         && let Some(Ty::Class { id, args: params }) = &recv_ty
                         && id == owner && params.is_empty()
                         && let Some(Ty::Fn(sig)) = self.classes().get(id).and_then(|c| c.class_methods.get(name))
-                        && matches!(sig.ret.as_ref(), Ty::Class { id: ret, args } if ret == id && !args.is_empty())
+                        && !matches!(sig.ret.as_ref(), Ty::SelfInstance | Ty::Untyped | Ty::Var { .. })
                         && let Some(applied) = self.generic_instance_type(id, args)
                     {
                         return applied;

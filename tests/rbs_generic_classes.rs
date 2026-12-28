@@ -22,6 +22,10 @@ class Box
     self.new("ok")
   end
 
+  def self.default_value
+    new(42).value
+  end
+
   def get_value
     @value
   end
@@ -68,6 +72,7 @@ class Box[T]
   def initialize: (T item) -> void
   def self.number: () -> Box[Integer]
   def self.text: () -> Box[String]
+  def self.default_value: () -> Integer
   def get_value: () -> T
   def read: () -> T
   def value: () -> T
@@ -102,13 +107,21 @@ end
     let sig = |name: &str| {
         print_method_signature(name, &methods[&Symbol::from(name)].subst_self(&receiver)).unwrap()
     };
+    let ivars = parse_app_ivars(source).unwrap();
+    let raw = Ty::Class {
+        id: id.clone(),
+        args: vec![].into(),
+    };
+    assert_eq!(
+        ivars[&id][&Symbol::from("second")].subst_self(&raw),
+        Ty::Untyped
+    );
     assert_eq!(sig("swap"), "def swap: () -> Pair[String, Integer]");
     assert_eq!(
         sig("nested"),
         "def nested: () -> Hash[String, Array[Integer]]"
     );
     assert_eq!(sig("shadow"), "def shadow: (untyped other) -> untyped");
-    let ivars = parse_app_ivars(source).unwrap();
     assert_eq!(
         ivars[&id][&Symbol::from("second")].subst_self(&receiver),
         Ty::Str
@@ -299,6 +312,7 @@ fn main() {
     assert_eq!(probe_answer(), 42);
     assert_eq!(probe_instance(), "ok");
     assert_eq!(probe_class(), 7);
+    assert_eq!(Box::default_value(), 42);
     assert_eq!(Box::number().get_value(), 42);
     assert_eq!(Box::text().read(), "ok");
     assert_eq!(Consumer::mapping()["a"], "b");
@@ -366,6 +380,7 @@ fun main() {
     check(probeAnswer() == 42L)
     check(probeInstance() == "ok")
     check(probeClass() == 7L)
+    check(Box.defaultValue() == 42L)
     check(Box.number().getValue() == 42L)
     check(Box.text().read() == "ok")
     check(Consumer.mapping()["a"] == "b")
@@ -738,6 +753,17 @@ fn receiver_sides_with_the_same_name_retain_their_own_signatures() {
 }
 
 #[test]
+fn rust_does_not_apply_arguments_to_an_erased_class() {
+    let classes = parse_library_with_rbs(
+        b"class Wrapper\n def initialize(item); @item = item; end\nend\nclass Use\n def self.make; Wrapper.new(42); end\nend",
+        "class Wrapper[out T]\n def initialize: (T item) -> void\nend\nclass Use\n def self.make: () -> Wrapper[Integer]\nend",
+        "wrapper.rb",
+    ).unwrap();
+    let code = rust::emit_library_classes(&classes).unwrap();
+    assert!(code.contains("fn make() -> Wrapper {"), "{code}");
+}
+
+#[test]
 fn a_rigid_parameter_has_no_implicit_default() {
     let classes = parse_library_with_rbs(
         b"class Slot\n def initialize\n end\n def store(item)\n @item = item\n end\nend",
@@ -745,6 +771,10 @@ fn a_rigid_parameter_has_no_implicit_default() {
         "slot.rb",
     )
     .unwrap();
+    let (_, diagnostics) = roundhouse::emit::diagnostics::scope(|| {
+        kotlin::emit_library_class_result(&classes[0]).unwrap()
+    });
+    assert!(format!("{diagnostics:?}").contains("uninitialized generic property"));
     let error = rust::emit_library_classes(&classes).unwrap_err();
     assert!(error.contains("@item"), "{error}");
 }

@@ -330,7 +330,7 @@ pub fn emit_library_class(class: &LibraryClass) -> Result<String, String> {
                     // `def self.X` → `pub fn X(...)` with no receiver.
                     // Module-style call from within the impl block.
                     let ctx = super::expr::current_emit_ctx().unwrap();
-                    if let Some(alias) = ctx.class_aliases.get(name.as_str()).and_then(|a| a.get(m.name.as_str())) {
+                    if let Some(alias) = ctx.generic_classes.get(name.as_str()).and_then(|a| a.get(m.name.as_str())) {
                         let mut renamed = m.clone();
                         renamed.name = crate::ident::Symbol::new(alias);
                         emit_module_method(&renamed)?

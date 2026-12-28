@@ -186,14 +186,14 @@ pub(super) fn emit_send(
         rewrite_method_name(&effective_method)
     };
     let class_alias = super::current_emit_ctx().and_then(|ctx| {
-        if ctx.class_aliases.is_empty() { return None; }
+        if ctx.generic_classes.is_empty() { return None; }
         let enclosing = ctx.enclosing_class.borrow();
         let class = match recv.map(|r| &*r.node) {
             Some(ExprNode::Const { path }) => path.last()?.as_str(),
             None | Some(ExprNode::SelfRef) if in_class_method() => enclosing.as_str(),
             _ => return None,
         };
-        ctx.class_aliases.get(class)?.get(method).cloned()
+        ctx.generic_classes.get(class)?.get(method).cloned()
     });
     let rewritten_method = class_alias.map(|name| super::util::sanitize_ident(&name)).unwrap_or(rewritten_method);
     // A generic factory lives outside the instance impl. Infer its

@@ -2627,7 +2627,7 @@ fn collect_global_class_methods(
     for lc in runtime_lcs {
         collect_one(lc, &mut out, &mut out_defaults, &mut out_mutating, &mut out_instance);
     }
-    let mut class_aliases = crate::det::HashMap::default();
+    let mut generic_classes = crate::det::HashMap::default();
     for class in model_lcs.iter().chain(runtime_lcs).filter(|lc| lc.class_params().is_some()) {
         let name = class.name.0.as_str().rsplit("::").next().unwrap();
         let mut aliases = crate::det::HashMap::default();
@@ -2639,10 +2639,10 @@ fn collect_global_class_methods(
                 aliases.insert(key.to_owned(), alias);
             }
         }
-        if !aliases.is_empty() { class_aliases.insert(name.to_owned(), aliases); }
+        generic_classes.insert(name.to_owned(), aliases);
     }
     EmitCtx {
-        class_aliases,
+        generic_classes,
         global_class_methods: out,
         global_class_method_defaults: out_defaults,
         global_mutating_methods: out_mutating,

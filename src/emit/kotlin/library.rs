@@ -337,6 +337,8 @@ pub fn emit_library_class(lc: &LibraryClass) -> String {
 
     let declaration = match lc.class_params() {
         Some(binder) => {
+            // Standalone library emit has no project-wide hierarchy prepass.
+            super::expr::register_instance_methods(&class_name, instance_method_names(lc));
             let names = binder.names.iter().map(|n| n.as_str()).collect::<Vec<_>>();
             format!("{class_name}<{}>", names.join(", "))
         }
@@ -378,7 +380,8 @@ pub fn emit_library_class(lc: &LibraryClass) -> String {
         if inherited_props.contains(n) && !ctor_param_names.contains(n) {
             continue; // inherited slot — don't redeclare
         }
-        if ctor_param_names.contains(n) || (matches!(ty, Ty::TypeParam { .. }) && assigned.contains(n)) {
+        if (ctor_param_names.contains(n) && !matches!(ty, Ty::TypeParam { .. }))
+            || (matches!(ty, Ty::TypeParam { .. }) && assigned.contains(n)) {
             // Constructor-param-backed: assigned in the `init` block, no
             // declaration initializer. Kotlin forbids `open` on a
             // backing-field property without an initializer, so these stay
@@ -1549,6 +1552,13 @@ fn literal_ty(e: &Expr) -> Option<Ty> {
 /// with no initializer; everything else takes its default initializer.
 fn render_member(modifier: &str, name: &str, ty: &Ty) -> String {
     let kt = kotlin_ty(ty);
+    if matches!(ty, Ty::TypeParam { .. }) {
+        crate::emit::diagnostics::report_unsupported(
+            crate::span::Span::synthetic(), "kotlin", "uninitialized generic property",
+            format!("@{name} of type {kt} must be assigned in initialize"),
+        );
+        return format!("{modifier}var {name}: {kt} = error(\"uninitialized generic property\")");
+    }
     let def = default_for(ty);
     if def == "null" && can_lateinit(ty) {
         format!("{modifier}lateinit var {name}: {kt}")

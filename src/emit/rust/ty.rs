@@ -78,7 +78,12 @@ pub fn rust_ty(ty: &Ty) -> String {
             // the import path, not part of the identifier). Matches
             // the Const-emit decision in `expr.rs`.
             let short = name.rsplit("::").next().unwrap_or(name);
-            if args.is_empty() {
+            // The RBS sidecar may apply arguments to a class emitted
+            // without a binder (e.g. unsupported variance). Preserve the
+            // existing bare type for those declarations.
+            if args.is_empty() || super::expr::current_emit_ctx().is_some_and(|ctx|
+                ctx.global_class_methods.contains_key(short) && !ctx.generic_classes.contains_key(short))
+            {
                 short.to_string()
             } else {
                 format!("{short}<{}>", args.iter().map(rust_ty).collect::<Vec<_>>().join(", "))
