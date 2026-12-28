@@ -294,7 +294,7 @@ fn name_records(expr: &mut Expr, helpers: &HashMap<String, Helper>, models: &Has
                 "polymorphic_path" => "_path",
                 _ => url_for,
             };
-            if let Some(url) = record_url(&args[0], suffix, helpers, models) {
+            if let Some(url) = url_by_state(&args[0], suffix, helpers, models) {
                 *expr = url;
             }
             return;
@@ -302,7 +302,10 @@ fn name_records(expr: &mut Expr, helpers: &HashMap<String, Helper>, models: &Has
         "form_with" | "form_for" => return name_form_url(args, helpers, models),
         _ => return,
     };
-    if let Some(url) = args.get(at).and_then(|target| record_url(target, suffix, helpers, models)) {
+    if let Some(url) = args.get(at).and_then(|target| url_by_state(target, suffix, helpers, models)) {
+        if method.as_str() == "button_to" && !name_button_method(args, at) {
+            return;
+        }
         args[at] = url;
     } else if let Some(ExprNode::Hash { entries, .. }) = args.get_mut(at).map(|a| &mut *a.node) {
         let given = |entries: &[(Expr, Expr)], name: &str| {
@@ -350,21 +353,12 @@ fn name_form_url(args: &mut Vec<Expr>, helpers: &HashMap<String, Helper>, models
     }
     let of_model = entries.iter().find(|(k, _)| key(k, "model")).map(|(_, v)| v);
     let Some(target) = of_model.or_else(|| args.first().filter(|_| options != Some(0))) else { return };
-    let record = match &*target.node {
-        ExprNode::Array { elements, .. } => elements.last(),
-        _ => Some(target),
-    };
     // Not a call written once: the record is read again to ask whether it is saved.
-    let Some(record) = record.filter(|r| matches!(&*r.node, ExprNode::Var { .. } | ExprNode::Ivar { .. })) else { return };
-    let (Some(member), Some(list)) = (record_url(target, "_path", helpers, models), list_url(target, helpers, models)) else { return };
+    if reread_record(target).is_none() || list_url(target, "_path", helpers, models).is_none() {
+        return;
+    }
+    let Some(url) = url_by_state(target, "_path", helpers, models) else { return };
     let span = target.span;
-    let mut saved = Expr::new(
-        span,
-        ExprNode::Send { recv: Some(record.clone()), method: Symbol::from("persisted?"), args: Vec::new(), block: None, parenthesized: false },
-    );
-    saved.ty = Some(Ty::Bool);
-    let mut url = Expr::new(span, ExprNode::If { cond: saved, then_branch: member, else_branch: list });
-    url.ty = Some(Ty::Str);
     let entry = (Expr::new(span, ExprNode::Lit { value: Literal::Sym { value: Symbol::from("url") } }), url);
     match options.map(|at| &mut *args[at].node) {
         Some(ExprNode::Hash { entries, .. }) => entries.push(entry),
@@ -406,18 +400,63 @@ fn helper_call(parts: Vec<(String, Option<Expr>)>, suffix: &str, helpers: &HashM
     Some(call)
 }
 
+/// The record of a polymorphic target, where reading it twice reads the same one.
+fn reread_record(target: &Expr) -> Option<&Expr> {
+    let record = match &*target.node {
+        ExprNode::Array { elements, .. } => elements.last(),
+        _ => Some(target),
+    };
+    record.filter(|r| matches!(&*r.node, ExprNode::Var { .. } | ExprNode::Ivar { .. }))
+}
+
+fn persisted(record: &Expr) -> Expr {
+    let mut saved = Expr::new(
+        record.span,
+        ExprNode::Send { recv: Some(record.clone()), method: Symbol::from("persisted?"), args: Vec::new(), block: None, parenthesized: false },
+    );
+    saved.ty = Some(Ty::Bool);
+    saved
+}
+
+/// Rails' `button_to` sends PATCH for a saved record, which the URL alone no longer shows. False where that cannot be written.
+fn name_button_method(args: &mut Vec<Expr>, at: usize) -> bool {
+    let Some(record) = reread_record(&args[at]).cloned() else { return false };
+    let span = record.span;
+    let sym = |name: &str| Expr::new(span, ExprNode::Lit { value: Literal::Sym { value: Symbol::from(name) } });
+    let method = || (sym("method"), Expr::new(span, ExprNode::If { cond: persisted(&record), then_branch: sym("patch"), else_branch: sym("post") }));
+    match args.get_mut(at + 1).map(|a| &mut *a.node) {
+        None => args.push(Expr::new(span, ExprNode::Hash { entries: vec![method()], kwargs: true })),
+        Some(ExprNode::Hash { entries, .. }) if entries.iter().all(|(k, _)| matches!(&*k.node, ExprNode::Lit { .. })) => {
+            if !entries.iter().any(|(k, _)| matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "method")) {
+                entries.push(method());
+            }
+        }
+        Some(_) => return false,
+    }
+    true
+}
+
+/// A saved record's own URL, an unsaved one's list.
+fn url_by_state(target: &Expr, suffix: &str, helpers: &HashMap<String, Helper>, models: &HashSet<ClassId>) -> Option<Expr> {
+    let member = record_url(target, suffix, helpers, models);
+    let (Some(record), Some(list)) = (reread_record(target), list_url(target, suffix, helpers, models)) else { return member };
+    let mut url = Expr::new(target.span, ExprNode::If { cond: persisted(record), then_branch: member?, else_branch: list });
+    url.ty = Some(Ty::Str);
+    Some(url)
+}
+
 fn record_url(target: &Expr, suffix: &str, helpers: &HashMap<String, Helper>, models: &HashSet<ClassId>) -> Option<Expr> {
     helper_call(route_parts(target, models)?, suffix, helpers, target.span)
 }
 
-/// Where a form for an unsaved record posts.
-fn list_url(target: &Expr, helpers: &HashMap<String, Helper>, models: &HashSet<ClassId>) -> Option<Expr> {
+/// Where an unsaved record goes.
+fn list_url(target: &Expr, suffix: &str, helpers: &HashMap<String, Helper>, models: &HashSet<ClassId>) -> Option<Expr> {
     let mut parts = route_parts(target, models)?;
     let (name, record) = parts.last_mut()?;
     record.take()?;
     let plural = crate::naming::pluralize_snake(name);
     *name = if plural == *name { format!("{plural}_index") } else { plural };
-    helper_call(parts, "_path", helpers, target.span)
+    helper_call(parts, suffix, helpers, target.span)
 }
 
 fn rewrite(expr: &mut Expr, helpers: &HashMap<String, Helper>, ctx: &Context<'_>) {
@@ -789,6 +828,10 @@ fn parse_map(e: &Expr, parent: &UrlDefaults, segments: &HashSet<String>) -> Opti
             .map(|(k, v)| {
                 let key = sym(k)?;
                 if key != "path_params" {
+                    // Not a list or a Hash: the values travel as the request's path parameters do, as text.
+                    if matches!(&*v.node, ExprNode::Array { .. } | ExprNode::Hash { .. }) || matches!(&v.ty, Some(Ty::Array { .. } | Ty::Hash { .. })) {
+                        return None;
+                    }
                     return Some((key, Entry::Plain(v.clone())));
                 }
                 let ExprNode::Hash { entries, .. } = &*single(v).node else { return None };

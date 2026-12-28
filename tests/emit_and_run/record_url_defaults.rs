@@ -13,8 +13,11 @@ href="/pl/memos"
 href="/?locale=pl"
 href="http://www.example.com/notes?locale=pl"
 action="/notes/1?locale=pl"
+name="_method" value="delete"
 action="/notes/1?locale=pl"
+name="_method" value="patch"
 action="/pl/memos/1"
+name="_method" value="patch"
 action="/notes?locale=pl"
 href="/notes?locale=pl"
 href="/notes?l=en&amp;locale=pl&amp;z=1"
@@ -23,6 +26,16 @@ href="/notes/1?locale=pl"
 href="/notes/1?locale=pl"
 href="/notes/1?locale=pl"
 href="/pl/memos/1/edit"
+action="/notes/1?locale=pl"
+name="_method" value="patch"
+action="/notes?locale=pl"
+action="/notes/1?locale=pl"
+name="_method" value="delete"
+action="/pl/memos/1"
+name="_method" value="patch"
+href="/notes?locale=pl"
+href="/pl/memos"
+action="/pl/memos"
 /?l=en 200 
 href="/notes?locale=en"
 href="/notes/1?locale=en"
@@ -33,8 +46,11 @@ href="/en/memos"
 href="/?locale=en"
 href="http://www.example.com/notes?locale=en"
 action="/notes/1?locale=en"
+name="_method" value="delete"
 action="/notes/1?locale=en"
+name="_method" value="patch"
 action="/en/memos/1"
+name="_method" value="patch"
 action="/notes?locale=en"
 href="/notes?locale=en"
 href="/notes?l=en&amp;locale=en&amp;z=1"
@@ -43,11 +59,21 @@ href="/notes/1?locale=en"
 href="/notes/1?locale=en"
 href="/notes/1?locale=en"
 href="/en/memos/1/edit"
+action="/notes/1?locale=en"
+name="_method" value="patch"
+action="/notes?locale=en"
+action="/notes/1?locale=en"
+name="_method" value="delete"
+action="/en/memos/1"
+name="_method" value="patch"
+href="/notes?locale=en"
+href="/en/memos"
+action="/en/memos"
 /notes/1 302 http://www.example.com/notes/1?locale=pl
 
 /notes/1/edit 302 http://www.example.com/notes?locale=pl
 
-/notes/new 302 http://www.example.com/?a=1&locale=pl
+/notes/new 302 http://www.example.com/notes?locale=pl
 
 /memos 200 
 /pl/memos/1
@@ -96,7 +122,7 @@ Memo.create!(title: "m")
   env = { "REQUEST_METHOD" => "GET", "PATH_INFO" => at, "SCRIPT_NAME" => "", "QUERY_STRING" => q.to_s, "HTTP_HOST" => "www.example.com", "SERVER_NAME" => "www.example.com", "SERVER_PORT" => "80", "REMOTE_ADDR" => "1.1.1.1", "CONTENT_LENGTH" => "0", "HTTP_ACCEPT" => "text/html", "rack.url_scheme" => "http", "rack.input" => StringIO.new("") }
   status, h, body = Main.run_rack(env)
   text = +""; body.each { |c| text << c.to_s }
-  text = text.scan(/(?:href|action)="[^"]*"/).join("\n") if text.include?("<")
+  text = text.scan(/(?:href|action)="[^"]*"|name="_method" value="[^"]*"|value="[a-z]+" name="_method"/).join("\n") if text.include?("<")
   puts "#{path} #{status} #{h.to_h.transform_keys(&:downcase)["location"]}", (status == 200 ? text : "")
 rescue Exception => e
   puts "#{path} RAISED #{e.class} #{e.message[0, 200]}"
@@ -117,6 +143,8 @@ end
   def index
     @note = Note.find(1)
     @memo = Memo.find(1)
+    @draft = Note.new
+    @sketch = Memo.new
   end
 
   def show
@@ -129,7 +157,8 @@ end
   end
 
   def new
-    redirect_to root_url(a: 1)
+    @note = Note.new
+    redirect_to @note
   end
 end
 "##)
@@ -170,6 +199,14 @@ end
 <%= url_for(@memo) %>
 <%= link_to_if true, "o", @note %>
 <%= link_to "p", polymorphic_path([:edit, @memo]) %>
+<%= button_to "q1", @note, authenticity_token: false %>
+<%= button_to "q2", @draft, authenticity_token: false %>
+<%= button_to "q3", @note, method: :delete, authenticity_token: false %>
+<%= button_to "q4", @memo, class: "b", authenticity_token: false %>
+<%= link_to "q5", @draft %>
+<%= link_to "q6", [@sketch] %>
+<%= url_for(@sketch) %>
+<%= form_with model: @sketch, authenticity_token: false do |f| %><%= f.text_field :title %><% end %>
 "##)
         .write("config/routes.rb", r##"Rails.application.routes.draw do
   resources :notes
@@ -183,4 +220,13 @@ end
         .run_ruby(SCRIPT);
     run.assert_passes();
     assert!(run.stdout.contains(EXPECTED), "{}", run.stdout);
+}
+
+/// The values travel as text, so a list among them is not read.
+#[test]
+fn a_list_in_default_url_options_is_reported() {
+    let warnings = emit_and_run::real_blog()
+        .edit("app/controllers/application_controller.rb", "class ApplicationController < ActionController::Base", "class ApplicationController < ActionController::Base\n  def default_url_options\n    { tags: [\"a\", \"b\"] }\n  end\n")
+        .analyze_warnings(roundhouse::project::BuildTarget::Ruby);
+    assert!(warnings.iter().any(|w| format!("{w:?}").contains("default_url_options")), "{warnings:?}");
 }
