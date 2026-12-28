@@ -3440,17 +3440,66 @@ module ActiveRecord
   end
 
   # Allow both compiled lambda-arg `after_commit(-> { ... })` and dynamic
-  # block-form `connection.current_transaction.after_commit { ... }` on CRuby.
+  # block-form `connection.current_transaction.after_commit { ... }` /
+  # `after_rollback { ... }` on CRuby.
   class Transaction
     def after_commit(work = nil, &block)
       cb = work || block
       ActiveRecord::Base._after_commit(cb) unless cb.nil?
+      nil
+    end
+
+    def after_rollback(work = nil, &block)
+      cb = work || block
+      ActiveRecord::Base._after_rollback(cb) unless cb.nil?
+      nil
     end
 
     # Rails 7.2's `current_transaction.joinable?`.
     def joinable?
       depth = Db._txn_depth
       depth > 0 && ActiveRecord::Base._txn_parent_joinable?(depth)
+    end
+  end
+
+  class Base
+    class RollbackCallback
+      def initialize(work)
+        @work = work
+      end
+
+      def call
+        @work.call
+      end
+    end
+
+    # Rails 7.2's `current_transaction.after_rollback`: registers work to run
+    # only if the current joinable transaction rolls back. Outside a joinable
+    # transaction (Rails' NullTransaction), this is a no-op.
+    def self._after_rollback(work)
+      depth = Db._txn_depth
+      if depth > 0 && _txn_parent_joinable?(depth)
+        Db._txn_callbacks << RollbackCallback.new(work)
+      end
+      nil
+    end
+
+    def self._run_after_commits_from(from)
+      held = Db._txn_callbacks
+      return nil if held.length <= from
+      work = held[from, held.length - from]
+      held.pop while held.length > from
+      work.each { |w| w.call unless w.is_a?(RollbackCallback) }
+      nil
+    end
+
+    def self._run_after_rollbacks_from(from)
+      held = Db._txn_callbacks
+      return nil if held.length <= from
+      work = held[from, held.length - from]
+      held.pop while held.length > from
+      work.each { |w| w.call if w.is_a?(RollbackCallback) }
+      nil
     end
   end
 
@@ -3539,7 +3588,15 @@ module ActiveRecord
       exec_update(sql, name, binds)
     end
 
-    def insert(sql, name = nil, _pk = nil, id_value = nil, _sequence_name = nil, binds = [])
+    def insert(sql, name = nil, pk = nil, id_value = nil, _sequence_name = nil, binds = [])
+      if postgresql_adapter? && id_value.nil?
+        sql_s = sql.to_s
+        if pk && !sql_s.match?(/\bRETURNING\b/i) && (binds.nil? || binds.empty?)
+          return select_value("#{sql_s.sub(/;\s*\z/, "")} RETURNING #{quote_column_name(pk)}")
+        end
+        exec_update(sql, name, binds)
+        return defined?(Db) && Db.respond_to?(:last_insert_rowid) ? Db.last_insert_rowid : nil
+      end
       exec_update(sql, name, binds)
       id_value || select_value("SELECT last_insert_rowid()")
     end
@@ -3646,7 +3703,7 @@ module ActiveRecord
       # whenever `PRAGMA foreign_keys = ON`, and `PRAGMA foreign_keys = OFF` is a no-op
       # inside a transaction. Rebuild the table atomically so non-NULL defaults work
       # under enabled foreign keys without disabling cascades across migrations.
-      if foreign_key && !default.equal?(NO_DEFAULT) && !default.nil? && select_value("PRAGMA foreign_keys").to_i == 1
+      if !postgresql_adapter? && foreign_key && !default.equal?(NO_DEFAULT) && !default.nil? && select_value("PRAGMA foreign_keys").to_i == 1
         table_str = table.to_s
         rebuild_sqlite_table_for_constraint(table_str, preserve_views: true) do |ddl, tmp_table, resolved_table|
           hdr = ddl.match(/\ACREATE\s+(?:TEMP(?:ORARY)?\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:(?:"(?:[^"]|"")*"|`(?:[^`]|``)*`|\[[^\]]*\]|[^\s(.]+)\.)?(?:"(?:[^"]|"")*"|`(?:[^`]|``)*`|\[[^\]]*\]|[^\s(]+)\s*\(/i)

@@ -86,5 +86,12 @@ rescue ActiveRecord::ReadOnlyRecord
   true
 end
 raise through.keys.inspect unless through.keys == [:increment!, :visit, :decrement!, :delete]
+held = Shop.held(Shop.create!(name: "r", n: 5).id)
+steps = [-> { held.increment!(:n) }, -> { held.increment!(:n, touch: true) }, -> { held.decrement!(:n) }, -> { held.decrement!(:n, 4) }]
+stored = steps.map do |step|
+  step.call
+  Shop.find(held.id).n
+end
+raise stored.inspect unless stored == [6, 7, 6, 2]
 puts "increment touch passed"
 "#;
