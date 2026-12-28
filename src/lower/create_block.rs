@@ -34,6 +34,11 @@ use crate::ty::Ty;
 /// source shape, with the reason.
 pub fn apply_create_block_inline(app: &mut App) -> Vec<Diagnostic> {
     let mut diags = Vec::new();
+    let called_back: crate::det::HashSet<(crate::ident::ClassId, String)> = app
+        .models
+        .iter()
+        .flat_map(|m| m.methods().filter_map(|d| Some((m.name.clone(), d.name.as_str().strip_prefix(ADDS)?.to_string()))))
+        .collect();
     let models: crate::det::HashSet<crate::ident::ClassId> = app.models.iter().map(|m| m.name.clone()).collect();
     let non_model_classes: crate::det::HashSet<crate::ident::ClassId> = app
         .library_classes
@@ -41,10 +46,53 @@ pub fn apply_create_block_inline(app: &mut App) -> Vec<Diagnostic> {
         .filter(|lc| !models.contains(&lc.name))
         .map(|lc| lc.name.clone())
         .collect();
-    super::for_each_hook_body(app, &mut |body| {
-        rewrite_create_block(body, &models, &non_model_classes, &mut diags)
+    if called_back.is_empty() {
+        super::for_each_hook_body(app, &mut |body| rewrite_create_block(body, &models, &non_model_classes, &|_| None, &|_| false, &mut diags));
+        return diags;
+    }
+    let scopes: crate::det::HashSet<Symbol> = app.models.iter().flat_map(|m| m.scopes().map(|s| s.name.clone())).collect();
+    let narrows = |hop: &Symbol| crate::catalog::is_relation_builder_name(hop.as_str()) || scopes.contains(hop);
+    super::for_each_owned_hook_body(app, &mut |class, body| {
+        let adder = |recv: &Expr| association_owner(recv, class, &called_back, &narrows);
+        let unknown = |recv: &Expr| {
+            matches!(&*recv.node, ExprNode::Send { recv: Some(owner), method, args, .. }
+                if args.is_empty()
+                    && !matches!(owner.ty.as_ref().map(Ty::peel_nilable), Some(Ty::Class { id, .. }) if models.contains(id))
+                    && called_back.iter().any(|(_, name)| name == method.as_str()))
+        };
+        rewrite_create_block(body, &models, &non_model_classes, &adder, &unknown, &mut diags)
     });
     diags
+}
+
+/// What `ingest::has_many_hold` names the save that runs an association's callbacks.
+const ADDS: &str = "__create_bang_";
+
+/// The owner and the name of the association `recv` reads, or narrows, when its adds run callbacks.
+/// Not past a call that leaves the association: `tracks.first.notes` is a track's own.
+fn association_owner(
+    recv: &Expr,
+    class: Option<&crate::ident::ClassId>,
+    called_back: &crate::det::HashSet<(crate::ident::ClassId, String)>,
+    narrows: &dyn Fn(&Symbol) -> bool,
+) -> Option<(Expr, String)> {
+    let mut read = recv;
+    loop {
+        let ExprNode::Send { recv, method, args, block, .. } = &*read.node else { return None };
+        let owner = recv.clone().unwrap_or_else(|| Expr::new(read.span, ExprNode::SelfRef));
+        let model = match (&*owner.node, owner.ty.as_ref().map(Ty::peel_nilable)) {
+            (ExprNode::SelfRef, _) => class.cloned(),
+            (ExprNode::Var { .. } | ExprNode::Ivar { .. }, Some(Ty::Class { id, .. })) => Some(id.clone()),
+            _ => None,
+        };
+        if args.is_empty() && block.is_none() && model.is_some_and(|m| called_back.contains(&(m, method.as_str().to_string()))) {
+            return Some((owner, method.as_str().to_string()));
+        }
+        if !narrows(method) {
+            return None;
+        }
+        read = recv.as_ref()?;
+    }
 }
 
 fn is_core_or_stdlib_const(name: &str) -> bool {
@@ -82,14 +130,28 @@ fn residue(expr: &Expr, reason: &str) -> Diagnostic {
     )
 }
 
+fn assigns(body: &Expr, owner: &Expr) -> bool {
+    use crate::expr::LValue;
+    let mut found = match (&*body.node, &*owner.node) {
+        (ExprNode::Assign { target: LValue::Var { name, .. }, .. } | ExprNode::OpAssign { target: LValue::Var { name, .. }, .. }, ExprNode::Var { name: own, .. }) => name == own,
+        (ExprNode::Assign { target: LValue::Ivar { name, .. }, .. } | ExprNode::OpAssign { target: LValue::Ivar { name, .. }, .. }, ExprNode::Ivar { name: own, .. }) => name == own,
+        (ExprNode::MultiAssign { .. }, ExprNode::Var { .. } | ExprNode::Ivar { .. }) => true,
+        _ => false,
+    };
+    body.node.for_each_child(&mut |c| found = found || assigns(c, owner));
+    found
+}
+
 fn rewrite_create_block(
     expr: &mut Expr,
     models: &crate::det::HashSet<crate::ident::ClassId>,
     non_model_classes: &crate::det::HashSet<crate::ident::ClassId>,
+    adder: &dyn Fn(&Expr) -> Option<(Expr, String)>,
+    unknown: &dyn Fn(&Expr) -> bool,
     diags: &mut Vec<Diagnostic>,
 ) {
     expr.node
-        .for_each_child_mut(&mut |c| rewrite_create_block(c, models, non_model_classes, diags));
+        .for_each_child_mut(&mut |c| rewrite_create_block(c, models, non_model_classes, adder, unknown, diags));
     let recognized = matches!(
         &*expr.node,
         ExprNode::Send { method, block: Some(_), .. }
@@ -147,6 +209,21 @@ fn rewrite_create_block(
         diags.push(residue(expr, "block is not a single-param lambda"));
         return;
     }
+    if let ExprNode::Send { recv: Some(recv), block: Some(block), .. } = &*expr.node
+        && let Some((owner, _)) = adder(recv)
+        && assigns(block, &owner)
+    {
+        diags.push(residue(expr, "the block assigns the association's owner, which the save after it reads"));
+        return;
+    }
+    // Inlined, the record would be added where it is built: with no type for its owner, nothing can add it after the block.
+    if let ExprNode::Send { recv: Some(recv), .. } = &*expr.node
+        && adder(recv).is_none()
+        && unknown(recv)
+    {
+        diags.push(residue(expr, "the association runs callbacks and its owner has no type"));
+        return;
+    }
     let span = expr.span;
     // Analysis typed the `create` call as the record it builds.
     let created_ty = expr.ty.clone();
@@ -182,6 +259,7 @@ fn rewrite_create_block(
         Some(r) if matches!(&*r.node, ExprNode::SelfRef) => None,
         other => other.clone(),
     };
+    let added = recv.as_ref().and_then(adder);
     let assign = Expr::new(
         span,
         ExprNode::Assign {
@@ -190,7 +268,7 @@ fn rewrite_create_block(
                 span,
                 ExprNode::Send {
                     recv: new_recv,
-                    method: Symbol::from("new"),
+                    method: Symbol::from(if added.is_some() { "build" } else { "new" }),
                     args,
                     block: None,
                     parenthesized: true,
@@ -202,6 +280,9 @@ fn rewrite_create_block(
         (mut a, Some(t)) => {
             if let ExprNode::Assign { value, .. } = &mut *a.node {
                 value.ty = Some(t.clone());
+                if added.is_some() {
+                    value.decisions |= crate::expr::ADDED_AFTER_BLOCK;
+                }
             }
             with_ty(a, t.clone())
         }
@@ -220,7 +301,19 @@ fn rewrite_create_block(
         ),
         Ty::Bool,
     );
-    let save_step = if method.as_str() == "create!" {
+    let save_step = if let Some((owner, name)) = added.filter(|_| record_ty.is_some()) {
+        let prefix = if method.as_str() == "create!" { ADDS } else { "__create_" };
+        Expr::new(
+            span,
+            ExprNode::Send {
+                recv: (!matches!(&*owner.node, ExprNode::SelfRef)).then_some(owner),
+                method: Symbol::from(format!("{prefix}{name}")),
+                args: vec![var(span)],
+                block: None,
+                parenthesized: true,
+            },
+        )
+    } else if method.as_str() == "create!" {
         // raise ActiveRecord::RecordInvalid, kv unless kv.save
         Expr::new(
             span,

@@ -651,3 +651,85 @@ fn a_constant_a_later_splice_round_reaches_follows_what_it_reads() {
         .run_test("test/models/models_article_spec_test.rb")
         .assert_passes();
 }
+
+const DOUBLER: &str = "class Doubler\n  def self.call(n)\n    n * 2\n  end\nend\n";
+
+// Each element's expected value is its own, so an example bound to
+// another element fails. `n` in the example is the loop's, not the
+// group's `let(:n)`, which the hook reads. `"sign +"` and `"sign -"` are
+// one method name in the emitted test.
+const LOOP_SPEC: &str = r##"require "rails_helper"
+
+RSpec.describe Doubler do
+  let(:n) { 50 }
+  before { @doubled = Doubler.call(n) }
+
+  { 1 => 2, 5 => 10, -3 => -6 }.each do |input, expected|
+    it "doubles #{input}" do
+      expect(Doubler.call(input)).to eq(expected)
+    end
+  end
+
+  [7, 8].each do |n|
+    it "doubles #{n} beside the let" do
+      expect([n, @doubled]).to eq([n, 100])
+      expect(n).not_to eq(50)
+    end
+
+    it "works" do
+      expect(Doubler.call(n)).to eq(n + n)
+    end
+  end
+
+  [["+", 4], ["-", -4]].each do |sign, expected|
+    specify "sign #{sign}" do
+      expect(Doubler.call((sign + "2").to_i)).to eq(expected)
+    end
+  end
+
+  %w[ab cd].each do |word|
+    it word do
+      expect(word.length).to eq(2)
+    end
+  end
+
+  %i[call].each do |name|
+    example { expect(name).to eq(:call) }
+  end
+end
+"##;
+
+fn loop_app(spec: &str) -> emit_and_run::Run {
+    app(SPEC)
+        .write("app/models/doubler.rb", DOUBLER)
+        .write("spec/models/doubler_spec.rb", spec)
+        .run_test("test/models/models_doubler_spec_test.rb")
+}
+
+#[test]
+fn a_loop_over_a_literal_runs_an_example_per_element() {
+    let run = loop_app(LOOP_SPEC);
+    run.assert_passes();
+    assert!(run.stdout.contains("ModelsDoublerSpec: 12 tests passed"), "{}\n{}", run.stdout, run.stderr);
+}
+
+// One element's wrong value fails that element's example alone, the
+// first and the last of two emitted under one name included.
+#[test]
+fn a_wrong_element_fails_its_own_example() {
+    for (find, replace, fails) in [
+        ("5 => 10", "5 => 11", "test_doubles_5"),
+        ("[\"+\", 4]", "[\"+\", 5]", "test_sign"),
+        ("[\"-\", -4]", "[\"-\", -5]", "test_sign_2"),
+    ] {
+        let run = loop_app(&LOOP_SPEC.replacen(find, replace, 1));
+        assert!(run.errors.is_empty(), "{replace}: {:?}", run.errors);
+        let failed: Vec<&str> = run.stdout.lines().filter(|l| l.contains("FAIL ")).collect();
+        assert!(
+            !run.program_succeeded() && failed.len() == 1 && failed[0].contains(&format!("#{fails}:")),
+            "{replace}:\n{}\n{}",
+            run.stdout,
+            run.stderr
+        );
+    }
+}
