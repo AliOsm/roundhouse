@@ -599,7 +599,7 @@ fn apply_pattern_name_dispatch(app: &mut App, registry: &HashMap<ClassId, ClassI
                 })
                 .collect();
             let methods = c.methods.iter().map(|m| (m.name.clone(), m.receiver == MethodReceiver::Class, m.params.clone())).collect();
-            (c.name.clone(), c.is_module, c.includes.clone(), c.parent.clone(), extends, methods)
+            (c.name.clone(), c.is_module, c.cloned_includes(), c.parent.clone(), extends, methods)
         })
         .collect();
     let leaf = |id: &ClassId| id.0.as_str().rsplit("::").next().unwrap_or("").to_string();

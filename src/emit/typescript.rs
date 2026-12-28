@@ -1976,16 +1976,16 @@ pub(super) fn js_library_class(
     // subclasses through TS's inheritance chain. Other shapes
     // (include with explicit parent, multiple includes) still emit
     // a comment placeholder — they need the include-as-mixin pass.
-    let synthesized_parent = if parent.is_none() && class.includes.len() == 1 {
-        Some(class.includes[0].0.as_str().rsplit("::").next().unwrap().to_string())
+    let synthesized_parent = if parent.is_none() && class.include_count() == 1 {
+        Some(class.include_at(0).0.as_str().rsplit("::").next().unwrap().to_string())
     } else {
         None
     };
     let effective_parent = parent.as_deref().or(synthesized_parent.as_deref());
     let mut members: Vec<JsClassMember> = Vec::new();
 
-    if synthesized_parent.is_none() && !class.includes.is_empty() {
-        for inc in &class.includes {
+    if synthesized_parent.is_none() && class.has_includes() {
+        for inc in class.includes() {
             members.push(JsClassMember::Comment(format!("include: {}", inc.0.as_str())));
         }
     }

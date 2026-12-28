@@ -22786,6 +22786,8 @@ mod included_block_app;
 mod included_block_statements;
 #[path = "emit_and_run/concern_call_order.rs"]
 mod concern_call_order;
+#[path = "emit_and_run/include_positions.rs"]
+mod include_positions;
 #[path = "emit_and_run/controller_surface.rs"]
 mod controller_surface;
 #[path = "emit_and_run/rack_attack.rs"]

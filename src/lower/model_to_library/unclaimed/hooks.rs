@@ -43,7 +43,7 @@ pub(crate) fn diagnostics(app: &App, target: Option<BuildTarget>) -> Vec<Diagnos
         .library_classes
         .iter()
         .filter(|lc| lc.is_module && crate::app::extends_active_support_concern(lc))
-        .map(|lc| (&lc.name, &lc.includes))
+        .map(|lc| (&lc.name, lc.cloned_includes()))
         .collect();
     let parents = app.class_parents();
     let mut extended_by = HashMap::<&str, Vec<ClassId>>::default();

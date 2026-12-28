@@ -797,6 +797,10 @@ pub struct App {
     /// `ingest::database_yml`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub database_pragmas: Vec<(String, Vec<String>)>,
+    /// `config/storage.yml`'s Disk `root:` per environment (see
+    /// `ingest::storage_yml`), which the disk service stores files under.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub storage_roots: Vec<(String, String)>,
     /// `config/database.yml`'s per-environment `pragmas:` for the primary
     /// database with typed YAML scalar values, exposed in
     /// `ActiveRecord::Base.connection_db_config.configuration_hash[:pragmas]`.
@@ -1616,7 +1620,7 @@ impl App {
         let mut out: BTreeMap<ClassId, Vec<ClassId>> = BTreeMap::new();
         for lc in &self.library_classes {
             let includes = out.entry(lc.name.clone()).or_default();
-            for id in &lc.includes {
+            for id in lc.includes() {
                 if !includes.contains(id) {
                     includes.push(id.clone());
                 }
@@ -1727,7 +1731,7 @@ impl App {
             }
         }
         for lc in self.library_classes.iter().filter(|lc| !lc.is_module) {
-            included.extend(lc.includes.iter().cloned());
+            included.extend(lc.includes().cloned());
             let mut extends = Vec::new();
             mixed(&mut lc.calls(), "extend", &mut extends);
             for m in extends {
@@ -1752,7 +1756,7 @@ impl App {
         let mut seen: HashSet<crate::ident::ClassId> = live.iter().cloned().collect();
         while let Some(id) = live.pop() {
             for lc in self.library_classes.iter().filter(|lc| lc.is_module && lc.name == id) {
-                for nested in &lc.includes {
+                for nested in lc.includes() {
                     included.insert(nested.clone());
                     if seen.insert(nested.clone()) {
                         live.push(nested.clone());
@@ -1902,6 +1906,7 @@ impl App {
             app_requires: Vec::new(),
             sql_functions: Vec::new(),
             database_pragmas: Vec::new(),
+            storage_roots: Vec::new(),
             database_pragma_options: Vec::new(),
             database_timeouts: Vec::new(),
             database_pool_sizes: Vec::new(),
@@ -2011,7 +2016,7 @@ mod includers_of_modules_tests {
     fn opening(name: &str, is_module: bool, includes: &[&str]) -> LibraryClass {
         LibraryClass {
             is_module,
-            includes: includes.iter().map(|n| ClassId(Symbol::from(*n))).collect(),
+            include_list: crate::dialect::Include::zip(includes.iter().map(|n| ClassId(Symbol::from(*n))).collect(), Vec::new(), Vec::new()),
             ..LibraryClass::new(ClassId(Symbol::from(name)))
         }
     }
@@ -2346,7 +2351,7 @@ impl<'a> IncludeGraph<'a> {
             crate::det::HashMap::default();
         let mut concerns: crate::det::HashSet<&'a crate::ident::ClassId> = crate::det::HashSet::default();
         for lc in library_classes.iter().filter(|lc| lc.is_module) {
-            if !lc.includes.is_empty() {
+            if lc.has_includes() {
                 includes.entry(&lc.name).or_default().extend(crate::ingest::app::include_statements(lc));
             }
             if extends_active_support_concern(lc) {

@@ -176,11 +176,10 @@ fn url_helpers_include_records_the_route_helpers_marker() {
         .expect("Routes ingested");
     assert!(
         routes
-            .includes
-            .iter()
+            .includes()
             .any(|i| i.0.as_str() == "RouteHelpers"),
         "url_helpers include records the RouteHelpers marker: {:?}",
-        routes.includes
+        routes.cloned_includes()
     );
 }
 
@@ -245,7 +244,7 @@ fn a_sidekiq_worker_without_a_positional_perform_keeps_its_include_and_errors() 
         .find(|lc| lc.name.0.as_str() == "KeywordWorker")
         .expect("app/workers ingests as a library class");
     assert!(
-        worker.includes.iter().any(|inc| inc.0.as_str() == "Sidekiq::Job"),
+        worker.includes().any(|inc| inc.0.as_str() == "Sidekiq::Job"),
         "the include is kept on an unwrapped worker"
     );
     assert!(
@@ -320,9 +319,9 @@ fn an_abstract_worker_with_no_perform_is_stripped_quietly() {
 
     let base = app.library_classes.iter().find(|lc| lc.name.0.as_str() == "BaseWorker").expect("ingested");
     assert!(
-        !base.includes.iter().any(|inc| inc.0.as_str() == "Sidekiq::Worker"),
+        !base.includes().any(|inc| inc.0.as_str() == "Sidekiq::Worker"),
         "the abstract base's Sidekiq include is stripped: {:?}",
-        base.includes
+        base.cloned_includes()
     );
     assert!(
         base.methods.iter().any(|m| m.name.as_str() == "helper"),
@@ -369,9 +368,9 @@ fn a_worker_whose_perform_comes_from_a_mixin_is_refused_not_stripped() {
     );
     let worker = app.library_classes.iter().find(|lc| lc.name.0.as_str() == "MixinWorker").expect("ingested");
     assert!(
-        worker.includes.iter().any(|inc| inc.0.as_str() == "Sidekiq::Worker"),
+        worker.includes().any(|inc| inc.0.as_str() == "Sidekiq::Worker"),
         "a refused worker keeps its Sidekiq include, as on main: {:?}",
-        worker.includes
+        worker.cloned_includes()
     );
     assert!(
         !worker.methods.iter().any(|m| m.name.as_str() == "perform_async"),
@@ -397,9 +396,9 @@ fn a_worker_including_an_unresolved_module_is_refused_not_stripped() {
     );
     let worker = app.library_classes.iter().find(|lc| lc.name.0.as_str() == "ExternalWorker").expect("ingested");
     assert!(
-        worker.includes.iter().any(|inc| inc.0.as_str() == "Sidekiq::Worker"),
+        worker.includes().any(|inc| inc.0.as_str() == "Sidekiq::Worker"),
         "a refused worker keeps its Sidekiq include, as on main: {:?}",
-        worker.includes
+        worker.cloned_includes()
     );
     assert!(
         !worker.methods.iter().any(|m| m.name.as_str() == "perform_async"),
@@ -429,9 +428,9 @@ fn a_worker_with_an_unresolved_superclass_is_refused_not_stripped() {
         .find(|lc| lc.name.0.as_str() == "InheritedWorker")
         .expect("ingested");
     assert!(
-        worker.includes.iter().any(|inc| inc.0.as_str() == "Sidekiq::Worker"),
+        worker.includes().any(|inc| inc.0.as_str() == "Sidekiq::Worker"),
         "a refused worker keeps its Sidekiq include, as on main: {:?}",
-        worker.includes
+        worker.cloned_includes()
     );
     assert!(
         !worker.methods.iter().any(|m| m.name.as_str() == "perform_async"),

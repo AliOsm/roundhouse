@@ -183,7 +183,7 @@ pub(crate) fn unconsumed_class_side_hook_excluding(
                     return Some(id);
                 }
             }
-            pending.extend(class.includes.iter().cloned());
+            pending.extend(class.includes().cloned());
         }
     }
     None

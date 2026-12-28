@@ -230,7 +230,7 @@ fn render_class(lc: &LibraryClass) -> String {
         }
     }
 
-    for inc in &lc.includes {
+    for inc in lc.includes() {
         writeln!(s, "{body_pad}include {}", inc.0.as_str()).unwrap();
     }
 

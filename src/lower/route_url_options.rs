@@ -136,7 +136,7 @@ pub(crate) fn bare_url_helper_receivers(app: &mut App, helpers: &crate::det::Has
     let classes: crate::det::HashSet<Symbol> = app
         .library_classes
         .iter()
-        .filter(|lc| lc.includes.iter().any(|i| i.0.as_str() == "RouteHelpers"))
+        .filter(|lc| lc.includes().any(|i| i.0.as_str() == "RouteHelpers"))
         .map(|lc| lc.name.0.clone())
         .collect();
     if classes.is_empty() {
