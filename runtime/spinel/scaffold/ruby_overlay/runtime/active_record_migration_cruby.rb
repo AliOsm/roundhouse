@@ -912,6 +912,9 @@ module ActiveRecord
     end
 
     def create_table(table, id: true, primary_key: nil, force: false, if_not_exists: false, **_options)
+      if !is_a?(ActiveRecord::ConnectionAdapters::SecondaryConnection) && defined?(Db) && Db.respond_to?(:register_primary_table)
+        Db.register_primary_table(table.to_s)
+      end
       drop_table(table, if_exists: true) if force
       t = TableDefinition.new(self, table.to_s, id: id, primary_key: primary_key)
       yield t if block_given?
@@ -4070,20 +4073,9 @@ module ActiveRecord
   end
 
   module PrimaryConnectionPinMethods
-    def create_table(table, *args, &block)
-      if !is_a?(ActiveRecord::ConnectionAdapters::SecondaryConnection) && defined?(Db) && Db.respond_to?(:register_primary_table)
-        Db.register_primary_table(table.to_s)
-      end
-      if !is_a?(ActiveRecord::ConnectionAdapters::SecondaryConnection) && defined?(Db) && Db.respond_to?(:has_secondary_pools?) && Db.has_secondary_pools?
-        Db.with_primary_db { super(table, *args, &block) }
-      else
-        super(table, *args, &block)
-      end
-    end
-    ruby2_keywords(:create_table)
-
     def self._install_methods!
       %i[
+        create_table
         execute exec_query exec_update exec_delete exec_insert
         select_rows select_all select_value select_values select_one
         data_source_exists? table_exists? columns column_names columns_hash

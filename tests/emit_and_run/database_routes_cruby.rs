@@ -55,6 +55,7 @@ raise "find mismatch" unless Article.find(article.id).title == "hello"
 raise "connection mismatch" unless Article.lease_connection.select_value("SELECT 1").to_i == 1
 Article.transaction { article.update!(title: "updated") }
 raise "update mismatch" unless Article.find(article.id).title == "updated"
+ActiveRecord::Base.connection.create_table(:events) { |t| t.string :label }
 
 pool = ActiveRecord::ConnectionAdapters::SecondaryDbPool.new(":memory:")
 begin
@@ -65,7 +66,13 @@ begin
   raise "expected PrimaryConnectionPinMethods prepended" unless ActiveRecord::Connection.ancestors.include?(ActiveRecord::PrimaryConnectionPinMethods)
   raise "post-install find mismatch" unless Article.find(article.id).title == "updated"
   raise "post-install count mismatch" unless Article.where(id: article.id).count == 1
+  Db.register_secondary_pool(pool)
+  pool.connection.create_table(:events) { |t| t.string :label }
+  Db.exec("INSERT INTO events(label) VALUES ('primary_row')")
+  raise "expected ambiguous table write to route to primary" unless ActiveRecord::Base.connection.select_value("SELECT label FROM events") == "primary_row"
+  raise "expected secondary events table to stay empty" unless pool.connection.select_value("SELECT COUNT(*) FROM events").to_i == 0
 ensure
+  Db.unregister_secondary_pool(pool)
   pool.disconnect!
 end
 puts "lazy_wrappers_ok"
