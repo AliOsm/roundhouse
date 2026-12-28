@@ -1668,7 +1668,8 @@ fn every_runtime_method_body_concretely_typed() {
     // MEASURED 1583 with `PolymorphicCondition` and `polymorphic_predicate` (relation.rb), +8: what a polymorphic belongs_to is compared
     // with is a record, a list or a relation, of any class.
     // Together: 1595.
-    const CEILING: usize = 1595;
+    // MEASURED 1604 with the condition's `records` (relation.rb), +9: a list's members are records, keys or nil.
+    const CEILING: usize = 1604;
     assert!(
         total_gradual <= CEILING,
         "{total_gradual} Ty::Untyped sites exceeds ceiling of {CEILING}"
