@@ -45,7 +45,7 @@ fn array_count(method: &str, n: &Expr) -> String {
         _ => "negative array size",
     };
     format!(
-        "{{ let __count: i64 = {}; \
+        "{{ let __count: i64 = {{ {} }}; \
          if __count < 0 {{ crate::errors_ext::raise_msg(crate::errors_ext::ArgumentError, {message:?}.into()); }} \
          usize::try_from(__count).unwrap_or(usize::MAX) }}",
         emit_expr(n)
@@ -175,15 +175,22 @@ pub(super) fn emit(e: &Expr) -> Option<String> {
             let found = if matches!(elem, Ty::Float) { format!("{}.reduce(f64::{name})", items(&recv, elem)) } else { format!("{}.{name}()", items(&recv, elem)) };
             if *present { format!("{found}.unwrap()") } else { found }
         }
-        CoreCall::Take { elem, count: n } => format!("{}.take({}).collect::<Vec<{}>>()", items(&recv, elem), array_count(method.as_str(), n), owned_ty(elem)),
-        CoreCall::Drop { elem, count: n } => format!("{}.skip({}).collect::<Vec<{}>>()", items(&recv, elem), array_count(method.as_str(), n), owned_ty(elem)),
-        CoreCall::TakeLast { elem, count: n } => {
-            // Borrow once and own only the selected elements, including
-            // when the source holds borrowed string literals.
-            format!(
-                "{{ let __v = &({recv}); let __n = {}; let __tail = &__v[__v.len().saturating_sub(__n)..]; {} }}",
-                array_count(method.as_str(), n), list("__tail", elem)
-            )
+        CoreCall::Take { elem, count: n } | CoreCall::Drop { elem, count: n } | CoreCall::TakeLast { elem, count: n } => {
+            let count = array_count(method.as_str(), n);
+            // Reading a local is side-effect free. Its argument can append
+            // to it, so defer borrowing until the count has been evaluated.
+            // A computed receiver must still run once, before the count.
+            let setup = if matches!(&*r.node, ExprNode::Var { .. }) {
+                format!("let __n = {count}; let __v = &({recv});")
+            } else {
+                format!("let __v = &({recv}); let __n = {count};")
+            };
+            let window = match &call {
+                CoreCall::TakeLast { .. } => "&__v[__v.len().saturating_sub(__n)..]",
+                CoreCall::Take { .. } => "&__v[..__n.min(__v.len())]",
+                _ => "&__v[__n.min(__v.len())..]",
+            };
+            format!("{{ {setup} let __window = {window}; {} }}", list("__window", elem))
         }
         CoreCall::Filter { elem, keep, block } => {
             let body = emit_expr(block.body);

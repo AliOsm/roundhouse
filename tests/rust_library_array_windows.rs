@@ -21,6 +21,9 @@ class Windows
   def self.drop_n(items, n)
     items.drop(n)
   end
+  def self.append_then_last(items)
+    items.last(begin; items << 4; 1; end)
+  end
   def self.both(items)
     [items.first(1), items.last(1)]
   end
@@ -32,6 +35,7 @@ class Windows
   def self.suffix: (Array[Integer] items, Integer n) -> Array[Integer]
   def self.take_n: (Array[Integer] items, Integer n) -> Array[Integer]
   def self.drop_n: (Array[Integer] items, Integer n) -> Array[Integer]
+  def self.append_then_last: (Array[Integer] items) -> Array[Integer]
   def self.both: (Array[String] items) -> Array[Array[String]]
 end
 "#;
@@ -41,6 +45,7 @@ end
         r#"
 mod errors_ext;
 fn main() {
+    assert_eq!(append_then_last(vec![1, 2, 3]), [4]);
     assert_eq!(prefix(vec![1, 2, 3], 2), [1, 2]);
     assert_eq!(suffix(vec![1, 2, 3], 2), [2, 3]);
     assert_eq!(both(vec!["one".into(), "two".into()]), [["one"], ["two"]]);
