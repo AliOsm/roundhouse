@@ -45,7 +45,7 @@ fn array_count(method: &str, n: &Expr) -> String {
         _ => "negative array size",
     };
     format!(
-        "{{ let __count: i64 = {{ {} }}; \
+        "{{ let __count: i64 = {}; \
          if __count < 0 {{ crate::errors_ext::raise_msg(crate::errors_ext::ArgumentError, {message:?}.into()); }} \
          usize::try_from(__count).unwrap_or(usize::MAX) }}",
         emit_expr(n)
