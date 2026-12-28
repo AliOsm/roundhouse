@@ -10608,7 +10608,7 @@ fn rewrite_helper_calls(
                 let query = crate::lower::controller_to_library::rewrites::route_helper_query_splat_value(last);
                 if !std::ptr::eq(query, last) {
                     Some((
-                        query.clone(),
+                        crate::lower::controller_to_library::rewrites::query_suffix_argument(last, query.clone()),
                         crate::lower::controller_to_library::rewrites::route_helper_query_splat_anchor(last).cloned(),
                     ))
                 } else if let ExprNode::KeywordSplat { value } = &*last.node {
@@ -11369,7 +11369,7 @@ fn url_for_options_of(stem: &str, mut args: Vec<Expr>, owner: Option<Expr>) -> E
         let query = crate::lower::controller_to_library::rewrites::route_helper_query_splat_value(last);
         if !std::ptr::eq(query, last) {
             Some((
-                query.clone(),
+                crate::lower::controller_to_library::rewrites::query_suffix_argument(last, query.clone()),
                 crate::lower::controller_to_library::rewrites::route_helper_query_splat_anchor(last).cloned(),
             ))
         } else if let ExprNode::KeywordSplat { value } = &*last.node {
