@@ -1966,7 +1966,7 @@ module ActiveRecord
           cname = col[:name]
           unless mod.method_defined?(cname.to_sym, false)
             mod.define_method(cname.to_sym) { @__dyn_attrs[cname] }
-            mod.define_method(:"#{cname}=") { |v| @__dyn_attrs[cname] = v }
+            mod.define_method(:"#{cname}=") { |v| self[cname] = v }
             mod.define_method(:"#{cname}?") { ActiveSupport.present?(@__dyn_attrs[cname]) }
           end
         end
@@ -2012,6 +2012,7 @@ module ActiveRecord
 
       def encode_written(column, value)
         meta = __dyn_column_by_name(column)
+        return RoundhouseJsonColumn.cast_hstore(value) if meta && meta[:type] == :hstore
         meta ? __encode_dyn_value(meta, value) : value
       end
 
@@ -2029,6 +2030,18 @@ module ActiveRecord
         else
           value
         end
+      end
+
+      # The columns whose value a record holds as an object changed in place.
+      def __held_dyn_column_names
+        __dyn_columns_meta.select { |c| %i[json jsonb hstore].include?(c[:type]) && !c[:sql_type].end_with?("[]") }.map { |c| c[:name] }
+      end
+
+      # Rails casts such a value through its text (`Helpers::Mutable#cast`): the record's own copy, as its row reads.
+      def __cast_dyn_value(name, value)
+        return value if value.nil? || !__held_dyn_column_names.include?(name)
+        meta = __dyn_column_by_name(name)
+        __decode_dyn_value(meta, __encode_dyn_value(meta, value))
       end
 
       def __encode_pg_array(arr)
@@ -2057,7 +2070,7 @@ module ActiveRecord
           truthy = !(value == false || value == 0 || value == "0" || value == "f" || value == "false")
           meta[:pg] ? truthy : (truthy ? 1 : 0)
         when :json, :jsonb
-          value.is_a?(String) ? value : RoundhouseJsonColumn.dump(value)
+          RoundhouseJsonColumn.dump(value)
         when :datetime, :time
           value.is_a?(Time) ? ActiveSupport.format_db_time(value) : value
         else
@@ -2175,7 +2188,7 @@ module ActiveRecord
             if respond_to?(setter) && !@__dyn_attrs.key?(k.to_s)
               public_send(setter, v)
             else
-              @__dyn_attrs[k.to_s] = v
+              self[k] = v
             end
           end
         end
@@ -2199,7 +2212,7 @@ module ActiveRecord
       end
 
       def []=(key, value)
-        @__dyn_attrs[key.to_s] = value
+        @__dyn_attrs[key.to_s] = self.class.__cast_dyn_value(key.to_s, value)
       end
 
       def has_attribute?(name)
@@ -2208,6 +2221,29 @@ module ActiveRecord
 
       def attributes
         @__dyn_attrs.dup
+      end
+
+      # Not the held object itself: a change made in place would be the baseline's too.
+      def _attributes_snapshot
+        snap = super
+        self.class.__held_dyn_column_names.each { |name| snap[name] = self.class.__cast_dyn_value(name, snap[name]) if snap.key?(name) }
+        snap
+      end
+
+      def _reread_held_columns
+        self.class.__held_dyn_column_names.each { |name| self[name] = @__dyn_attrs[name] if @__dyn_attrs.key?(name) }
+        nil
+      end
+
+      def _clear_key_for_dup
+        @__dyn_attrs = _attributes_snapshot.transform_values(&:dup)
+        @__dyn_attrs[self.class.primary_key] = nil
+        nil
+      end
+
+      def _clear_for_dup
+        %w[created_at created_on updated_at updated_on].each { |name| @__dyn_attrs[name] = nil if @__dyn_attrs.key?(name) }
+        nil
       end
 
       def id

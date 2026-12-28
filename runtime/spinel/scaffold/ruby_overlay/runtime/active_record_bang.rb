@@ -1967,6 +1967,12 @@ module ActiveRecord
         sql_type = type_raw.to_s.downcase
         val = if sql_type.end_with?("[]")
           unquoted == "{}" ? [] : next
+        elsif ctype == :hstore || sql_type == "hstore" || sql_type.end_with?(".hstore")
+          begin
+            RoundhouseJsonColumn.load_hstore(unquoted)
+          rescue ArgumentError
+            unquoted
+          end
         elsif ctype == :boolean || sql_type.include?("bool")
           !%w[0 false f off no].include?(unquoted.downcase)
         elsif ctype == :integer || sql_type.include?("int")
@@ -1977,12 +1983,6 @@ module ActiveRecord
           begin
             JSON.parse(unquoted)
           rescue StandardError
-            unquoted
-          end
-        elsif ctype == :hstore || sql_type == "hstore" || sql_type.end_with?(".hstore")
-          begin
-            RoundhouseJsonColumn.load_hstore(unquoted)
-          rescue ArgumentError
             unquoted
           end
         else

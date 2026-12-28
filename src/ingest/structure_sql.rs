@@ -430,7 +430,16 @@ fn parse_column_def(
     let col_type = resolve_column_type(element_phrase.unwrap_or(type_phrase), enum_types)
         .filter(|resolved| !(array && *resolved == ColumnType::Hstore))
         .ok_or_else(|| unsupported_col(file, table, &col_name, type_phrase))?;
-    let default = if array { default.and_then(|literal| array_default_json(&literal, &col_type)) } else { default };
+    let default = if array {
+        default.and_then(|literal| array_default_json(&literal, &col_type))
+    } else if col_type == ColumnType::Hstore {
+        match top_level_words(modifiers).iter().find(|(_, word)| word == "DEFAULT") {
+            Some((at, word)) => hstore_default(&modifiers[at + word.len()..], file, table, &col_name)?,
+            None => None,
+        }
+    } else {
+        default
+    };
     let generated_text_compatible = has_nonportable_text_source_type(type_phrase, enum_types)
         .then_some(false);
     let generated_int4_compatible =
@@ -811,7 +820,9 @@ fn handle_alter_table(
     if word_seq_pos_after(&words, 0, &["ALTER", "COLUMN"]).is_some()
         && word_seq_pos_after(&words, 0, &["SET", "DEFAULT"]).is_some()
     {
-        handle_alter_column_default(after, &words, table_sym, schema);
+        if let Err(gap) = handle_alter_column_default(after, &words, table_sym, schema, file) {
+            gaps.push(gap);
+        }
         return;
     }
 
@@ -967,18 +978,22 @@ fn action_after(words: &[(usize, String)], after_byte: usize, kind: &str) -> Ref
 /// how Postgres marks an identity/serial column's next-value default)
 /// is deliberately left uncaptured: it names a sequence, not a schema
 /// fact `Column.default: Option<String>` should hold.
-fn handle_alter_column_default(after: &str, words: &[(usize, String)], table_sym: Symbol, schema: &mut Schema) {
-    let Some(col_pos) = word_seq_pos_after(words, 0, &["ALTER", "COLUMN"]) else { return };
+/// An hstore column's is read by [`hstore_default`], and one that is not read is an error.
+fn handle_alter_column_default(after: &str, words: &[(usize, String)], table_sym: Symbol, schema: &mut Schema, file: &str) -> IngestResult<()> {
+    let Some(col_pos) = word_seq_pos_after(words, 0, &["ALTER", "COLUMN"]) else { return Ok(()) };
     let name_start = col_pos + "ALTER COLUMN".len();
-    let Some((col_name, name_end)) = read_ident(after, name_start) else { return };
-    let Some(set_default_pos) = word_seq_pos_after(words, name_end, &["SET", "DEFAULT"]) else { return };
+    let Some((col_name, name_end)) = read_ident(after, name_start) else { return Ok(()) };
+    let Some(set_default_pos) = word_seq_pos_after(words, name_end, &["SET", "DEFAULT"]) else { return Ok(()) };
     let expr_start = set_default_pos + "SET DEFAULT".len();
-    let Some(value) = try_read_string_literal(after, expr_start) else { return };
-    if let Some(table) = schema.tables.get_mut(&table_sym) {
-        if let Some(col) = table.columns.iter_mut().find(|c| c.name.as_str() == col_name) {
-            col.default = if col.array { array_default_json(&value, &col.col_type) } else { Some(value) };
-        }
+    let Some(col) = schema.tables.get_mut(&table_sym).and_then(|table| table.columns.iter_mut().find(|c| c.name.as_str() == col_name)) else {
+        return Ok(());
+    };
+    if col.col_type == ColumnType::Hstore {
+        col.default = hstore_default(&after[expr_start..], file, table_sym.as_str(), &col_name)?;
+    } else if let Some(value) = try_read_string_literal(after, expr_start) {
+        col.default = if col.array { array_default_json(&value, &col.col_type) } else { Some(value) };
     }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------
@@ -1661,6 +1676,45 @@ fn try_read_string_literal(s: &str, from: usize) -> Option<String> {
         j += clen;
     }
     Some(out)
+}
+
+/// The text of an hstore column's `DEFAULT`, whose expression starts `sql`. Any but a literal or NULL is an error, not
+/// a column without its default.
+fn hstore_default(sql: &str, file: &str, table: &str, column: &str) -> IngestResult<Option<String>> {
+    // What may follow the expression in a column definition.
+    let ends = |rest: &str| {
+        let at = skip_sql_trivia(rest, 0);
+        at == rest.len()
+            || ["NOT", "NULL", "CONSTRAINT", "PRIMARY", "UNIQUE", "CHECK"].iter().any(|word| consume_sql_keyword_ci(rest, at, word).is_some())
+    };
+    let read = match hstore_literal(sql) {
+        Some((text, rest)) if ends(rest) => text.map(super::schema::hstore_readable),
+        _ => Some(Err(format!("an hstore's default is read only from a literal, and this is `{}`", sql.trim()))),
+    };
+    super::schema::hstore_default(read, file, table, column)
+}
+
+/// The literal `sql` starts with, in parentheses, cast to hstore, or neither (`('"a"=>"1"'::public.hstore)`), and what
+/// follows it. A NULL has no text.
+pub(super) fn hstore_literal(sql: &str) -> Option<(Option<String>, &str)> {
+    let sql = &sql[skip_sql_trivia(sql, 0)..];
+    let (text, mut rest) = if let Some(inner) = sql.strip_prefix('(') {
+        let (text, rest) = hstore_literal(inner)?;
+        (text, rest[skip_sql_trivia(rest, 0)..].strip_prefix(')')?)
+    } else if let Some(end) = consume_sql_keyword_ci(sql, 0, "NULL") {
+        (None, &sql[end..])
+    } else {
+        let text = try_read_string_literal(sql, 0)?;
+        (Some(text), &sql[skip_quoted_or_comment(sql.as_bytes(), 0)?..])
+    };
+    while let Some(cast) = rest[skip_sql_trivia(rest, 0)..].strip_prefix("::") {
+        let (name, end) = read_ident(cast, 0)?;
+        if !name.eq_ignore_ascii_case("hstore") {
+            return None;
+        }
+        rest = &cast[end..];
+    }
+    Some((text, rest))
 }
 
 /// Strip every `(...)` group from `phrase`, lowercase and

@@ -198,7 +198,10 @@ fn ingest(
     let as_psych = if hstore.is_empty() {
         serde_yaml_ng::Value::Null
     } else {
-        let mut doc = yaml::parse_as_psych(&split.yaml).unwrap_or_default();
+        let mut doc = yaml::parse_as_psych(&with_literals_rendered(&split.yaml, &values)).map_err(|e| IngestError::Parse {
+            file: file.clone(),
+            message: format!("yaml: {e}"),
+        })?;
         resolve_merge_keys(&mut doc);
         doc
     };
@@ -249,8 +252,8 @@ fn ingest(
         for (k, v) in fields {
             let k = yaml_scalar_as_string(&k).unwrap_or_default();
             if hstore.iter().any(|column| column.as_str() == k) {
-                let read = entry(&as_psych, &label).and_then(|row| entry(row, &k)).unwrap_or(&v);
-                match hstore_value(read, &file, &format!("{label}.{k}"), &split.values, &values) {
+                let read = entry(&as_psych, &label).and_then(|row| entry(row, &k));
+                match hstore_value(read, &file, &label, &k, &split.values, &values) {
                     Ok(value) => {
                         field_map.insert(Symbol::from(k.as_str()), value);
                     }
@@ -307,10 +310,31 @@ fn ingest(
     })
 }
 
-/// A mapping's value under a key, however the key is typed.
+/// A mapping's value under a key [`yaml::parse`] reads as `key`, in what [`yaml::parse_as_psych`] reads.
 fn entry<'a>(mapping: &'a serde_yaml_ng::Value, key: &str) -> Option<&'a serde_yaml_ng::Value> {
-    let found = mapping.as_mapping()?.iter().find(|(k, _)| yaml_scalar_as_string(k).unwrap_or_default() == key);
+    let as_psych = yaml::psych_scalar(key.to_string());
+    let found = mapping.as_mapping()?.iter().find(|(k, _)| **k == as_psych || yaml_scalar_as_string(k).unwrap_or_default() == key);
     found.map(|(_, value)| value)
+}
+
+/// The source as ERB renders it where a tag's value is a literal: its text, for YAML to read where it stands. Any
+/// other tag keeps its slot.
+fn with_literals_rendered(source: &str, values: &[Expr]) -> String {
+    let mut rendered = source.to_string();
+    for (idx, value) in values.iter().enumerate() {
+        let ExprNode::Lit { value } = &*single(value).node else { continue };
+        let text = match value {
+            Literal::Nil => String::new(),
+            Literal::Bool { value } => value.to_string(),
+            Literal::Int { value } => value.to_string(),
+            Literal::Float { value } => super::schema::ruby_float(*value),
+            Literal::Str { value } => value.clone(),
+            Literal::Sym { value } => value.as_str().to_string(),
+            Literal::Regex { .. } => continue,
+        };
+        rendered = rendered.replace(&erb_slot(idx), &text);
+    }
+    rendered
 }
 
 /// The `hstore` columns of the table a fixture set's rows go into.
@@ -335,56 +359,65 @@ fn hstore_columns(app: &App, class: &str, set: &str) -> Vec<Symbol> {
 /// NULL. What is none of these PostgreSQL refuses, so it is an error here.
 ///
 /// A mapping stays a Ruby Hash the column's codec writes, because the
-/// `to_s` of a Float or a nested Hash is for the running Ruby to answer.
+/// `to_s` of a Float or a nested Hash is for the running Ruby to answer,
+/// and so is the text of an ERB tag ([`erb_source`]).
 /// A String is an error when the codec could not read it back
 /// ([`hstore_reads`](crate::lower::column_slot::hstore_reads)).
+///
+/// `None` is a value YAML no longer reads there once ERB is rendered.
 fn hstore_value(
-    value: &serde_yaml_ng::Value,
+    value: Option<&serde_yaml_ng::Value>,
     file: &str,
-    field: &str,
+    label: &str,
+    column: &str,
     sources: &[String],
     exprs: &[Expr],
 ) -> IngestResult<FixtureValue> {
     use serde_yaml_ng::Value;
     let unsupported = |what: &str| IngestError::Unsupported {
         file: file.to_string(),
-        message: format!("fixture field {field}: an hstore column holds a mapping, and this is {what}"),
+        message: format!("fixture field {label}.{column}: an hstore column holds a mapping, and this is {what}"),
     };
     let ruby = |source: &str| {
-        super::expr::ingest_ruby_program(source, &format!("{file} ({field} as an hstore)")).map(FixtureValue::Ruby)
+        super::expr::ingest_ruby_program(source, &format!("{file} ({label}.{column} as an hstore)")).map(FixtureValue::Ruby)
     };
-    let stored = |text: &str| {
-        if crate::lower::column_slot::hstore_reads(text) {
-            Ok(FixtureValue::Scalar(text.to_string()))
-        } else {
-            Err(unsupported(&format!("the text `{text}`, not as PostgreSQL prints an hstore (`\"a\"=>\"1\", \"b\"=>NULL`)")))
-        }
+    // Rails puts the label into a field that is a String, not into one in a mapping.
+    let labelled = |text: &str| text.replace("$LABEL", label);
+    let Some(value) = value else {
+        return Err(unsupported("no field of the row, once ERB is rendered"));
     };
     match value {
         Value::Null => ruby("nil"),
         Value::Mapping(pairs) => {
-            let source = hash_source(pairs, 0, sources, exprs)
-                .ok_or_else(|| unsupported("one with a key or a value whose text is not known (a plain date, time, octal, exponent or Symbol to quote, or an ERB tag)"))?;
+            let source = hash_source(pairs, 0, sources, exprs).ok_or_else(|| {
+                unsupported("one with a key or a value whose text is not known (a plain date, time, octal or Symbol to quote, an ERB tag, a key given twice)")
+            })?;
             ruby(&source)
         }
-        Value::String(text) => match resolve_slot(text, exprs) {
-            SlotMatch::None => stored(text),
-            SlotMatch::Embedded => ruby(&interpolated_source(text, sources)),
-            // A tag that writes a literal: what YAML reads in the text.
-            SlotMatch::Whole(expr) => match string_literal(&expr) {
-                Some(written) => match yaml::parse_as_psych(written) {
-                    Ok(read @ (Value::Null | Value::Mapping(_))) => hstore_value(&read, file, field, &[], &[]),
-                    _ => stored(written),
-                },
-                None => Ok(FixtureValue::Ruby(expr)),
-            },
-        },
-        Value::Tagged(tagged) if tagged.tag == yaml::READ_BY_PSYCH => Err(unsupported(&format!("`{}`", tagged.value.as_str().unwrap_or_default()))),
-        Value::Tagged(tagged) if !matches!(tagged.value, Value::Mapping(_) | Value::Sequence(_)) => {
-            hstore_value(&tagged.value, file, field, sources, exprs)
+        Value::String(text) if !text.contains(ERB_SLOT) => {
+            let text = labelled(text);
+            if crate::lower::column_slot::hstore_reads(&text) {
+                Ok(FixtureValue::Scalar(text))
+            } else {
+                Err(unsupported(&format!("the text `{text}`, not as PostgreSQL prints an hstore (`\"a\"=>\"1\", \"b\"=>NULL`)")))
+            }
         }
+        Value::Tagged(tagged) if tagged.tag == yaml::READ_BY_PSYCH => Err(unsupported(&format!("`{}`", tagged.value.as_str().unwrap_or_default()))),
+        Value::Tagged(tagged) => match tagged.value.as_str() {
+            Some(text) if tagged.tag == yaml::ERB_PLAIN => {
+                let rendered = interpolated_source(&labelled(text), sources);
+                // The mapping a tag renders is JSON.
+                let whole = matches!(resolve_slot(text, exprs), SlotMatch::Whole(_));
+                ruby(&if whole { format!("RoundhouseJsonColumn.load({rendered})") } else { rendered })
+            }
+            Some(text) => match erb_source(&labelled(text), &tagged.tag, sources) {
+                Some(source) => ruby(&source),
+                None => Err(unsupported("a tagged value")),
+            },
+            None => Err(unsupported("a tagged value")),
+        },
+        Value::String(_) => Err(unsupported("a block or tagged scalar with an ERB tag")),
         Value::Sequence(_) => Err(unsupported("a sequence")),
-        Value::Tagged(_) => Err(unsupported("a tagged value")),
         Value::Bool(_) | Value::Number(_) => Err(unsupported("a number or a boolean")),
     }
 }
@@ -393,13 +426,16 @@ fn hstore_value(
 /// key with ERB in it, and below the first level, whose text is
 /// `Hash#to_s`, any ERB (YAML reads a tag's `5` as an Integer).
 fn hash_source(pairs: &serde_yaml_ng::Mapping, depth: usize, sources: &[String], exprs: &[Expr]) -> Option<String> {
+    // hstore has no NULL key, and keeps one of two keys written alike (`1` and `"1"`).
+    let mut keys = Vec::new();
     let pairs = pairs
         .iter()
         .map(|(key, value)| {
-            // hstore has no NULL key.
-            if depth == 0 && key.is_null() {
+            let text = yaml_scalar_as_string(key);
+            if depth == 0 && (key.is_null() || keys.contains(&text)) {
                 return None;
             }
+            keys.push(text);
             Some(format!("{} => {}", value_source(key, depth + 1, &[], &[])?, value_source(value, depth, sources, exprs)?))
         })
         .collect::<Option<Vec<_>>>()?;
@@ -413,15 +449,15 @@ fn value_source(value: &serde_yaml_ng::Value, depth: usize, sources: &[String], 
         Value::Bool(b) => Some(b.to_string()),
         Value::Number(n) if n.as_f64().is_some_and(f64::is_finite) => Some(n.to_string()),
         Value::String(text) if !text.contains(ERB_SLOT) => Some(interpolated_source(text, &[])),
-        Value::String(text) if depth == 0 => match resolve_slot(text, exprs) {
-            // Rendered JSON is a nested value.
-            SlotMatch::Whole(expr) if crate::lower::fixture_to_library::renders_json(single(&expr)) => None,
-            SlotMatch::Whole(_) => {
-                let slot = (0..sources.len()).find(|slot| erb_slot(*slot) == *text)?;
-                Some(format!("({})", sources[slot]))
+        Value::Tagged(tagged) if depth == 0 => {
+            let text = tagged.value.as_str()?;
+            let plain = tagged.tag == yaml::ERB_PLAIN || tagged.tag == yaml::ERB_IN_FLOW;
+            match resolve_slot(text, exprs) {
+                // Rendered JSON is a nested value.
+                SlotMatch::Whole(expr) if plain && crate::lower::fixture_to_library::renders_json(single(&expr)) => None,
+                _ => erb_source(text, &tagged.tag, sources),
             }
-            _ => Some(interpolated_source(text, sources)),
-        },
+        }
         Value::Sequence(items) => {
             let items = items.iter().map(|item| value_source(item, depth + 1, sources, exprs)).collect::<Option<Vec<_>>>()?;
             Some(format!("[{}]", items.join(", ")))
@@ -431,17 +467,31 @@ fn value_source(value: &serde_yaml_ng::Value, depth: usize, sources: &[String], 
     }
 }
 
+/// A scalar with ERB tags as the Ruby that answers what YAML reads there: the runtime's `fixture_scalar` reads the text,
+/// or refuses one that where it stands would be no scalar, or another.
+fn erb_source(text: &str, tag: &serde_yaml_ng::value::Tag, sources: &[String]) -> Option<String> {
+    let read = |text: &str, breaks: &str, quoted: bool| format!("RoundhouseJsonColumn.fixture_scalar({text}, {breaks:?}, {quoted})");
+    let quoted = |breaks: &str| {
+        let sources: Vec<String> = sources.iter().map(|source| read(&format!("({source}).to_s"), breaks, true)).collect();
+        interpolated_source(text, &sources)
+    };
+    if *tag == yaml::ERB_PLAIN {
+        Some(read(&interpolated_source(text, sources), "\n", false))
+    } else if *tag == yaml::ERB_IN_FLOW {
+        Some(read(&interpolated_source(text, sources), "\n,[]{}", false))
+    } else if *tag == yaml::ERB_IN_SINGLE {
+        Some(quoted("\n'"))
+    } else if *tag == yaml::ERB_IN_DOUBLE {
+        Some(quoted("\n\"\\"))
+    } else {
+        None
+    }
+}
+
 fn single(expr: &Expr) -> &Expr {
     match &*expr.node {
         ExprNode::Seq { exprs } if exprs.len() == 1 => &exprs[0],
         _ => expr,
-    }
-}
-
-fn string_literal(expr: &Expr) -> Option<&str> {
-    match &*single(expr).node {
-        ExprNode::Lit { value: Literal::Str { value } } => Some(value.as_str()),
-        _ => None,
     }
 }
 
@@ -545,24 +595,27 @@ fn resolve_slot(s: &str, values: &[Expr]) -> SlotMatch {
 /// Resolve YAML merge keys, innermost first: an anchor is copied where
 /// it is aliased, so in a chain (`c` merges `b`, which merges `a`) the
 /// copy of `b` under `c`'s `<<` still carries its own `<<`, and has to
-/// be resolved before `c` takes its fields. A key the mapping sets
-/// itself wins over a merged one, and within `<<: [*a, *b]` the earlier
-/// mapping wins, as in Psych.
+/// be resolved before `c` takes its fields. A key set after the `<<`
+/// wins over a merged one, a merged one over a key set before it, and
+/// within `<<: [*a, *b]` the earlier mapping wins, as in Psych.
 fn resolve_merge_keys(v: &mut serde_yaml_ng::Value) {
     match v {
         serde_yaml_ng::Value::Mapping(m) => {
-            for (_, child) in m.iter_mut() {
-                resolve_merge_keys(child);
-            }
-            let Some(merge) = m.remove("<<") else { return };
-            let sources = match merge {
-                serde_yaml_ng::Value::Sequence(seq) => seq,
-                other => vec![other],
-            };
-            for source in sources {
-                if let serde_yaml_ng::Value::Mapping(src) = source {
-                    for (k, val) in src {
-                        m.entry(k).or_insert(val);
+            for (key, mut child) in std::mem::take(m) {
+                resolve_merge_keys(&mut child);
+                match child {
+                    serde_yaml_ng::Value::Mapping(source) if key.as_str() == Some("<<") => m.extend(source),
+                    serde_yaml_ng::Value::Sequence(sources)
+                        if key.as_str() == Some("<<") && sources.iter().all(serde_yaml_ng::Value::is_mapping) =>
+                    {
+                        let mut merged = serde_yaml_ng::Mapping::new();
+                        for source in sources.iter().rev().filter_map(serde_yaml_ng::Value::as_mapping) {
+                            merged.extend(source.clone());
+                        }
+                        m.extend(merged);
+                    }
+                    child => {
+                        m.insert(key, child);
                     }
                 }
             }
@@ -616,14 +669,14 @@ mod tests {
 
     #[test]
     fn a_text_hstore_fixture_value_is_stored_as_written() {
-        for (value, text) in [("\"\"", ""), (r#"'"a"=>"1"'"#, r#""a"=>"1""#)] {
+        for (value, text) in [("\"\"", ""), (r#"'"a"=>"1"'"#, r#""a"=>"1""#), (r#"'"a"=>"$LABEL"'"#, r#""a"=>"one""#), ("'<%= \"\" %>'", "")] {
             assert_eq!(options(value), Ok(FixtureValue::Scalar(text.to_string())), "{value}");
         }
     }
 
     #[test]
     fn an_hstore_fixture_mapping_or_null_is_ruby() {
-        for value in ["~", "", "{}", "{ a: 1, b: yes, on: 10cm, c: 1.50 }", "<%= '{\"a\":1}' %>", "{ a: <%= Token.generate(1) %> }", "{ a: '10:30' }", "{ a: { b: 1 } }", "{ a: [1, 2] }", "{ a: 1.5 }", "{ a: <%= 1 + 1 %> }", "<%= { a: 1 }.to_json %>"] {
+        for value in ["~", "nUlL", "{ <%= :a %>: 1 }", "", "<%= \"\" %>", "{ a: nUlL }", "{ a: 1e3, b: 0o7 }", "{ a: '<%= { b: 1 }.to_json %>' }", "{ a: x<%= 1 + 1 %> }", "{}", "{ a: 1, b: yes, on: 10cm, c: 1.50 }", "<%= '{\"a\":1}' %>", "{ a: <%= Token.generate(1) %> }", "{ a: '10:30' }", "{ a: { b: 1 } }", "{ a: [1, 2] }", "{ a: 1.5 }", "{ a: <%= 1 + 1 %> }", "<%= { a: 1 }.to_json %>"] {
             assert!(matches!(options(value), Ok(FixtureValue::Ruby(_))), "{value}: {:?}", options(value));
         }
     }
@@ -631,8 +684,9 @@ mod tests {
     /// PostgreSQL refuses what Rails writes for these, or their text is only known once YAML reads it.
     #[test]
     fn a_fixture_value_no_hstore_holds_is_an_error() {
-        for value in ["[1, 2]", "3", "true", "{ a: [<%= 1 + 1 %>] }", "{ a: <%= { b: 1 }.to_json %> }", "{ <%= :a %>: 1 }",
-            "a=>1", "{ a: 10:30 }", "{ a: 012 }", "{ a: 1_000 }", "{ a: 1e3 }", "{ a: 2024-01-01 }", "{ a: :b }", "{ 0x1F: a }", "{ a: [10:30] }"] {
+        for value in ["[1, 2]", "3", "true", "{ a: [<%= 1 + 1 %>] }", "{ a: <%= { b: 1 }.to_json %> }", "{ <%= :a.to_s %>: 1 }",
+            "a=>1", "{ a: 10:30 }", "{ a: 012 }", "{ a: 1_000 }", "{ a: 1.0e+3 }", "{ nUlL: 1 }", "{ 1: a, '1': b }",
+            "{ a: <%= \"012\" %> }", "{ a: <%= :\":b\" %> }", "{ a: <%= 10 %>:30 }", "\"<%= 'a=>1' %>\"", "<%= 5 %>", "|\n    <%= 1 + 1 %>", "{ a: 2024-01-01 }", "{ a: :b }", "{ 0x1F: a }", "{ a: [10:30] }"] {
             let error = options(value).expect_err(value);
             assert!(error.contains("lamps.yml") && error.contains("one.options: an hstore column holds a mapping"), "{value}: {error}");
         }

@@ -776,8 +776,11 @@ fn apply_table_verb(
             if let (Some(t), Some(c)) = (arg_name(0), arg_name(1)) {
                 let to_kwarg = kwarg_value(args.iter().skip(2), "to");
                 let value = to_kwarg.as_ref().or_else(|| args.get(2));
+                let is_hstore = schema.tables.get(&Symbol::from(t.as_str()))
+                    .is_some_and(|table| table.columns.iter().any(|col| col.name.as_str() == c && col.col_type == ColumnType::Hstore));
+                let hstore = value.filter(|_| is_hstore).and_then(hstore_default_value);
                 let mut left_out_pg: Option<String> = None;
-                let expression = value.filter(|n| sql_default_candidate(n))
+                let expression = value.filter(|n| hstore.is_none() && sql_default_candidate(n))
                     .map(sql_default_expression).transpose()
                     .or_else(|gap| match value {
                         Some(n) if leave_out_default(&gap, dialect, file, node_span(n), &t, &c) => {
@@ -796,13 +799,7 @@ fn apply_table_verb(
                         Ok(expression)
                     }).or_else(|gap| super::survey::continue_or_fail(gap).map(|()| None))?;
                 // (one the column cannot hold is reported, and then left out as a default no rule reads is)
-                let hstore = match value {
-                    Some(value) if schema.tables.get(&Symbol::from(t.as_str())).is_some_and(|table| table.columns.iter().any(|col| col.name.as_str() == c && col.col_type == ColumnType::Hstore)) => {
-                        hstore_default(json_default_value(value).as_deref(), default_unread(value), file, &t, &c)
-                            .or_else(|gap| super::survey::continue_or_fail(gap).map(|()| None))?
-                    }
-                    _ => None,
-                };
+                let hstore = hstore_default(hstore, file, &t, &c)?;
                 let default_for = |col: &Column| {
                     if col.col_type == ColumnType::Hstore {
                         return hstore.clone();
@@ -877,7 +874,7 @@ fn apply_table_verb(
                 let mut id = reference_column(&name);
                 let mut opts = parse_column_opts(options.iter());
                 let physical_name = format!("{name}_id");
-                let pg_default = leave_out_column_default(&mut opts, dialect, file, &t, &physical_name);
+                let pg_default = leave_out_column_default(&mut opts, "references", dialect, file, &t, &physical_name);
                 if opts.array && pg_default.is_some() {
                     return Err(IngestError::Unsupported {
                         file: file.into(),
@@ -1356,7 +1353,7 @@ fn fold_column(
     } else {
         let mut opts = parse_column_opts(option_args.iter());
         default_given = opts.default_given;
-        staged_pg_default = leave_out_column_default(&mut opts, dialect, file, t, &c);
+        staged_pg_default = leave_out_column_default(&mut opts, ty, dialect, file, t, &c);
         let mut col = column_with_type(ty, c, &opts, t, file)?;
         // Every Rails adapter's `change_column` keeps the column's
         // nullability and default unless the call gives them (MySQL
@@ -2518,11 +2515,16 @@ fn leave_out_default(gap: &SqlDefaultGap, dialect: GeneratedExpressionDialect, f
 /// so PostgreSQL DDL can still emit it while SQLite DDL leaves `col.default_expression` empty.
 fn leave_out_column_default(
     opts: &mut ColumnOpts,
+    type_name: &str,
     dialect: GeneratedExpressionDialect,
     file: &str,
     table: &str,
     column: &str,
 ) -> Option<String> {
+    // (an SQL literal is the column's default as a Hash is, for every database)
+    if type_name == "hstore" && opts.hstore_default.is_some() {
+        opts.default_expression = None;
+    }
     // `now()` is MySQL's and PostgreSQL's clock, the one CURRENT_TIMESTAMP is. SQLite has no such function: Rails'
     // table takes the text there and an insert relying on it fails, so a SQLite app's DDL keeps it as written. An app
     // whose database is not known keeps the refusal.
@@ -3207,8 +3209,8 @@ struct ColumnOpts {
     default: Option<String>,
     default_expression: Option<((usize, usize), Result<String, SqlDefaultGap>)>,
     json_default: Option<String>,
-    /// A `default:` that is no literal ([`default_unread`]).
-    default_unread: bool,
+    /// The `default:` of an hstore column ([`hstore_default_value`]).
+    hstore_default: Option<Result<String, String>>,
     /// Whether `default:` was given at all (`default: nil` included):
     /// `change_column` keeps the old default only when it was not.
     default_given: bool,
@@ -3307,25 +3309,80 @@ fn json_default_value(node: &Node<'_>) -> Option<String> {
     }
 }
 
-/// A Hash or an Array that holds more than literals (`{ "dim" => Lamp::DIM }`), so that neither a literal nor an SQL
-/// default is read from it. `nil` is no default.
-fn default_unread(node: &Node<'_>) -> bool {
-    node.as_nil_node().is_none() && json_default_value(node).is_none() && !sql_default_candidate(node)
+/// An hstore column's `default:` as the text it stores: a Hash of scalars, a String or an SQL literal of hstore's text
+/// (`-> { "''::hstore" }`). `None` for `nil` and for another SQL default, and why, for what is no such default.
+fn hstore_default_value(node: &Node<'_>) -> Option<Result<String, String>> {
+    if node.as_nil_node().is_some() {
+        return None;
+    }
+    if sql_default_candidate(node) {
+        let sql = sql_default_expression(node).map_or_else(|gap| gap.sql, Some)?;
+        let (text, rest) = super::structure_sql::hstore_literal(&sql)?;
+        return if rest.trim().is_empty() { text.map(hstore_readable) } else { None };
+    }
+    if let Some(text) = string_value(node) {
+        return Some(hstore_readable(text));
+    }
+    Some(hstore_pairs(node).map(crate::lower::column_slot::hstore_text).ok_or_else(|| match json_default_value(node) {
+        Some(json) => format!("an hstore holds Strings, and `{json}` is not a Hash of them, each under its own key"),
+        None => "an hstore's default is read only from a Hash of literals".into(),
+    }))
 }
 
-/// An hstore column's literal default as the text it stores. A value that is no Hash of scalars, one that is not read
-/// (`unread`), and a String the runtime could not read back are each an error, not a column without its default.
-fn hstore_default(json: Option<&str>, unread: bool, file: &str, table: &str, column: &str) -> Result<Option<String>, IngestError> {
-    let gap = |why: String| IngestError::Unsupported { file: file.into(), message: format!("default for {table}.{column}: {why}") };
-    let Some(json) = json else {
-        return if unread { Err(gap("an hstore's default is read only from a Hash of literals".into())) } else { Ok(None) };
+/// A Hash literal's keys and values as hstore writes them, each its `to_s`. `None` where one is no scalar literal, and
+/// for two keys written alike (`a: 1, "a" => 2`), of which PostgreSQL keeps one.
+fn hstore_pairs(node: &Node<'_>) -> Option<Vec<(String, Option<String>)>> {
+    let scalar = |node: &Node<'_>| {
+        if node.as_nil_node().is_some() {
+            return Some(None);
+        }
+        let number = |n: ruby_prism::FloatNode<'_>| Some(n.value()).filter(|n| n.is_finite()).map(ruby_float);
+        string_value(node)
+            .or_else(|| symbol_value(node))
+            .or_else(|| integer_value(node).map(|n| n.to_string()))
+            .or_else(|| node.as_float_node().and_then(number))
+            .or_else(|| bool_value(node).map(|b| b.to_string()))
+            .map(Some)
     };
-    let text = crate::lower::column_slot::hstore_text(json)
-        .ok_or_else(|| gap(format!("an hstore holds Strings, and `{json}` is not a Hash of them")))?;
-    if !crate::lower::column_slot::hstore_reads(&text) {
-        return Err(gap(format!("`{text}` is not hstore text as PostgreSQL prints it (`\"a\"=>\"1\", \"b\"=>NULL`), the only form read back; a Hash is")));
+    let mut pairs = IndexMap::new();
+    for element in &node.as_hash_node()?.elements() {
+        let assoc = element.as_assoc_node()?;
+        let key = assoc.key();
+        // (a nil key is written as a bare NULL, which PostgreSQL reads as the key "NULL")
+        let text = scalar(&key)?.unwrap_or_else(|| "NULL".into());
+        pairs.insert((std::mem::discriminant(&key), text), scalar(&assoc.value())?);
     }
-    Ok(Some(text))
+    let pairs: Vec<_> = pairs.into_iter().map(|((_, key), value)| (key, value)).collect();
+    let own_keys = pairs.iter().enumerate().all(|(at, (key, _))| pairs[..at].iter().all(|(earlier, _)| earlier != key));
+    own_keys.then_some(pairs)
+}
+
+/// Ruby's `Float#to_s`: `1.0`, `1.0e+20`, `1.0e-05`.
+pub(super) fn ruby_float(value: f64) -> String {
+    let written = format!("{value:e}");
+    let (digits, exponent) = written.split_once('e').unwrap_or((&written, "0"));
+    let exponent: i32 = exponent.parse().unwrap_or(0);
+    if value == 0.0 || (-4..16).contains(&exponent) {
+        return format!("{value:?}");
+    }
+    let point = if digits.contains('.') { "" } else { ".0" };
+    format!("{digits}{point}e{}{:02}", if exponent < 0 { '-' } else { '+' }, exponent.abs())
+}
+
+/// Text that is an hstore's default, or why it is not: the runtime could not read it back.
+pub(super) fn hstore_readable(text: String) -> Result<String, String> {
+    if crate::lower::column_slot::hstore_reads(&text) {
+        return Ok(text);
+    }
+    Err(format!("`{text}` is not hstore text as PostgreSQL prints it (`\"a\"=>\"1\", \"b\"=>NULL`), the only form read back; a Hash is"))
+}
+
+/// The default an hstore column keeps. One it cannot carry is an error, and in survey the column stays without it.
+pub(super) fn hstore_default(read: Option<Result<String, String>>, file: &str, table: &str, column: &str) -> IngestResult<Option<String>> {
+    read.transpose().or_else(|why| {
+        let gap = IngestError::Unsupported { file: file.into(), message: format!("default for {table}.{column}: {why}") };
+        super::survey::continue_or_fail(gap).map(|()| None)
+    })
 }
 
 fn json_literal(node: &Node<'_>) -> Option<String> {
@@ -3401,7 +3458,7 @@ fn parse_column_opts<'pr>(nodes: impl Iterator<Item = &'pr Node<'pr>>) -> Column
                         opts.default_expression = Some((node_span(value), sql_default_expression(value)));
                     }
                     opts.json_default = json_default_value(value);
-                    opts.default_unread = default_unread(value);
+                    opts.hstore_default = hstore_default_value(value);
                     opts.array_default = value.as_array_node().and_then(|_| opts.json_default.clone());
                 }
                 "limit" => {
@@ -3730,8 +3787,7 @@ fn column_with_type(
     let array_default = opts.array_default.clone().filter(|json| array_default_matches(json, &col_type));
     let hstore_default = if col_type == ColumnType::Hstore {
         // (survey keeps the column without it, as above)
-        hstore_default(opts.json_default.as_deref(), opts.default_unread, file, table, &col_name)
-            .or_else(|gap| super::survey::continue_or_fail(gap).map(|()| None))?
+        hstore_default(opts.hstore_default.clone(), file, table, &col_name)?
     } else {
         None
     };
@@ -3851,12 +3907,12 @@ fn column_from_call(
             });
         };
         let mut opts = parse_column_opts(args.iter().skip(2));
-        let pg_default = leave_out_column_default(&mut opts, dialect, file, table, &col_name);
+        let pg_default = leave_out_column_default(&mut opts, &type_name, dialect, file, table, &col_name);
         let col = column_with_type(&type_name, col_name, &opts, table, file)?;
         return Ok(Some((col, pg_default)));
     }
     let mut opts = parse_column_opts(args.iter().skip(1));
-    let pg_default = leave_out_column_default(&mut opts, dialect, file, table, &col_name);
+    let pg_default = leave_out_column_default(&mut opts, &col_type_name, dialect, file, table, &col_name);
     let col = column_with_type(&col_type_name, col_name, &opts, table, file)?;
     Ok(Some((col, pg_default)))
 }
@@ -4665,6 +4721,34 @@ mod tests {
             let schema = attempt(&format!("add_column :posts, :settings, :hstore, default: {given}")).expect(given);
             let settings = schema.tables[&Symbol::from("posts")].columns.iter().find(|c| c.name.as_str() == "settings").unwrap();
             assert_eq!(settings.default.as_deref(), kept, "{given}");
+        }
+        // As native Rails 8.1 writes each: a Float's `to_s`, a nil key as "NULL", an SQL literal as its text.
+        let text = |sql: &str| format!("-> {{ {sql:?} }}");
+        for (given, kept) in [
+            ("{ \"z\" => \"1\", \"a\" => \"2\" }".to_string(), Some(r#""z"=>"1", "a"=>"2""#)),
+            ("{ z: 1, a: 2, z: 3 }".to_string(), Some(r#""z"=>"3", "a"=>"2""#)),
+            ("{ a: 1.0, b: 1e20, c: 1.0e-7, d: 1e15, 2.0 => :x, nil => true }".to_string(),
+                Some(r#""a"=>"1.0", "b"=>"1.0e+20", "c"=>"1.0e-07", "d"=>"1000000000000000.0", "2.0"=>"x", "NULL"=>"true""#)),
+            (text("''"), Some("")),
+            (text("''::hstore"), Some("")),
+            (text(r#"'"a"=>"it''s"'"#), Some(r#""a"=>"it's""#)),
+            (text(r#"('"a"=>NULL'::public.hstore)"#), Some(r#""a"=>NULL"#)),
+        ] {
+            for body in [format!("add_column :posts, :settings, :hstore, default: {given}"), format!("add_column :posts, :settings, :hstore\nchange_column_default :posts, :settings, {given}")] {
+                let schema = attempt(&body).expect(&body);
+                let settings = schema.tables[&Symbol::from("posts")].columns.iter().find(|c| c.name.as_str() == "settings").unwrap();
+                assert_eq!((settings.default.as_deref(), &settings.default_expression), (kept, &None), "{body}");
+            }
+        }
+        for (given, why) in [
+            (text("'a=>1'"), "is not hstore text"),
+            (text("'a=>1'::hstore"), "is not hstore text"),
+            (text("hstore('a','1')"), "SQL defaults require"),
+            ("{ a: 1, \"a\" => 2 }".to_string(), "each under its own key"),
+        ] {
+            for body in [format!("add_column :posts, :settings, :hstore, default: {given}"), format!("add_column :posts, :settings, :hstore\nchange_column_default :posts, :settings, from: nil, to: {given}")] {
+                assert!(message(&body).contains(why), "{body}: {}", message(&body));
+            }
         }
         assert!(message("change_table(:posts, &block)").contains("has no literal block"));
         let schema = attempt("change_table :posts do |t|\n  say \"nothing to see\"\nend").expect("no table call");

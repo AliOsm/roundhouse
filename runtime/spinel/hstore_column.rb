@@ -17,6 +17,16 @@ module RoundhouseJsonColumn
     value.map { |key, held| HstoreText.quote(key) + "=>" + HstoreText.quote(held) }.join(", ")
   end
 
+  # The text of a value a record or a bulk write is given: Rails casts it (`Mutable#cast`), so of two keys with one text
+  # (`"a"` and `:a`) the last stands, where PostgreSQL keeps the first of a text's.
+  def self.cast_hstore(value)
+    return dump_hstore(value) unless value.is_a?(Hash)
+    pairs = {}
+    # (a nil key stays one, which hstore has not: the read raises, as Rails does)
+    value.each { |key, held| pairs[key.nil? ? nil : key.to_s] = held }
+    dump_hstore(pairs)
+  end
+
   def self.hold_hstore(serialized, held)
     return held if held && held.from.equal?(serialized)
     Held.new(serialized, load_hstore(serialized))
@@ -34,6 +44,29 @@ module RoundhouseJsonColumn
   def self.reread_hstore(serialized, held)
     return held unless held && held.from.equal?(serialized)
     load_hstore(serialized) == held.value ? held : nil
+  end
+
+  # What YAML reads in the text an ERB tag writes into a fixture, as `dump_hstore` writes it: `yes` is true, nothing is
+  # nil. `breaks` are the characters that end or change a scalar where the tag stands. A text YAML reads as something
+  # else (`012`, `10:30`, `:a`, `a: b`) is an error.
+  def self.fixture_scalar(text, breaks, quoted)
+    clear = breaks.each_char.none? { |char| text.include?(char) }
+    return text if quoted && clear
+    if clear
+      text = text.strip
+      word = text.downcase
+      return nil if word == "" || word == "~" || word == "null"
+      return "true" if word == "yes" || word == "on" || word == "true"
+      return "false" if word == "no" || word == "off" || word == "false"
+      return text if text.to_i.to_s == text || text.to_f.to_s == text
+      # A Date's or a Time's own text.
+      return text if text.match?(/\A[0-9]{4}-[0-9]{2}-[0-9]{2}( ([01][0-9]|2[0-3])(:[0-5][0-9]){2} ([-+][0-9]{4}|UTC))?\z/)
+      structure = text.match?(/\A[\[\]{}&*!|>%@`"'#,?]|\A-(\s|\z)|:(\s|\z)|\s#/)
+      number = word.match?(/\A[-+]?(0[xb][0-9a-f_,]+|[0-9][0-9_,]*(:[0-5]?[0-9])*(\.[0-9_]*(e[-+][0-9]+)?)?|\.([0-9]+(e[-+][0-9]+)?|inf|nan))\z/)
+      dated = text.match?(/\A(:|-?[0-9]{4}-[0-9]{1,2}-[0-9]{1,2}([Tt\s]|\z))/)
+      return text unless structure || number || dated
+    end
+    raise ArgumentError, "An ERB tag in an hstore fixture writes #{text.inspect}, which YAML does not read as that text where the tag stands"
   end
 
   class HstoreText

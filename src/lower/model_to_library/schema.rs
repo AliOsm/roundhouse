@@ -94,7 +94,7 @@ fn push_decode_plucked(
         table
             .columns
             .iter()
-            .filter(|c| !c.array_stored && matches!(c.col_type, crate::schema::ColumnType::Json | crate::schema::ColumnType::Hstore))
+            .filter(|c| !c.array_stored && matches!(c.col_type, crate::schema::ColumnType::Json | crate::schema::ColumnType::Jsonb | crate::schema::ColumnType::Hstore))
             .collect()
     } else {
         Vec::new()
@@ -226,7 +226,7 @@ fn push_decode_plucked(
 /// (`update_all`, `insert_all`, `upsert_all`) gives a stored array column,
 /// encoded as a record's save encodes it (`ArrayColumn.dump`): JSON text
 /// on SQLite, the array literal on PostgreSQL. A Hash into an hstore column
-/// is its text (`RoundhouseJsonColumn.dump_hstore`), where the ruby family's
+/// is its text (`RoundhouseJsonColumn.cast_hstore`), where the ruby family's
 /// runtime has that codec. Every other column's value is written as given,
 /// so an Array into a json column stays JSON.
 fn push_encode_written(methods: &mut Vec<MethodDef>, owner: &ClassId, table: &Table, runtime_relation: super::RuntimeRelation) {
@@ -235,7 +235,7 @@ fn push_encode_written(methods: &mut Vec<MethodDef>, owner: &ClassId, table: &Ta
         if col.array_stored {
             Some(("ArrayColumn", "dump", Ty::Untyped))
         } else if ruby && !col.array && col.col_type == crate::schema::ColumnType::Hstore {
-            Some(("RoundhouseJsonColumn", "dump_hstore", Ty::Untyped))
+            Some(("RoundhouseJsonColumn", "cast_hstore", Ty::Untyped))
         } else {
             None
         }
@@ -777,8 +777,10 @@ pub(super) fn push_schema_methods(
         if !own_column_predicate(model, col) {
             // The model's own reader, where the predicate can ask it: a strict target types the call again from a
             // registry that doesn't know an unsigned reader's answer, and reads the stored value instead.
-            let own = (runtime_relation == super::RuntimeRelation::Present).then(|| own_reader_ty(model, col)).flatten();
-            methods.push(synth_column_predicate(owner, col, own));
+            let ruby = runtime_relation == super::RuntimeRelation::Present;
+            let own = ruby.then(|| own_reader_ty(model, col)).flatten();
+            let held = ruby && own.is_none() && ColumnSlot::classify(col, model).is_json();
+            methods.push(synth_column_predicate(owner, col, own, held));
         }
         // `<col>_previously_changed?` and `saved_change_to_<col>?`
         // (ActiveModel::Dirty subset) — both read the runtime Base's
@@ -1668,8 +1670,9 @@ fn instance_method_calls_super(model: &Model, name: &Symbol) -> bool {
 
 /// The predicate asks what Rails' `query_attribute` asks, the reader (`public_send`): the model's own, whose answer
 /// is `own`, read once into `value` and cast by that type (a zero number is false, blank text is false); otherwise
-/// the stored value, cast by the column's.
-fn synth_column_predicate(owner: &ClassId, col: &Column, own: Option<Ty>) -> MethodDef {
+/// the stored value, cast by the column's. A `held` one (a JSON-held column's on the ruby family) is the reader's too,
+/// a change made in place included: neither blank (`{}`, `[]`) nor the number zero.
+fn synth_column_predicate(owner: &ClassId, col: &Column, own: Option<Ty>, held: bool) -> MethodDef {
     let reads_own = own.is_some();
     let col_ty = own.as_ref().map_or_else(|| ty_of_column(&col.col_type), |ty| ty.clone().strip_nil());
     // The value's real type: a nullable column's ivar holds nil, and the comparison below has to be against what a
@@ -1733,7 +1736,27 @@ fn synth_column_predicate(owner: &ClassId, col: &Column, own: Option<Ty>) -> Met
         // Everything else (binary, json, references): present (`!nil?`).
         _ => not_nil(),
     };
-    let body = if reads_own {
+    let body = if held {
+        let read = |target: Symbol| with_ty(var_ref(target), Ty::Untyped);
+        let reader = with_ty(no_arg_send(self_of(owner), col.name.as_str()), Ty::Untyped);
+        let bind = Expr::new(Span::synthetic(), ExprNode::Assign { target: LValue::Var { id: VarId(0), name: value.clone() }, value: reader });
+        let blank = Expr::new(
+            Span::synthetic(),
+            ExprNode::Send {
+                recv: Some(class_const(&ClassId(Symbol::from("ActiveSupport")))),
+                method: Symbol::from("blank?"),
+                args: vec![read(value.clone())],
+                block: None,
+                parenthesized: true,
+            },
+        );
+        // (an hstore holds no number)
+        let present = match col.col_type {
+            crate::schema::ColumnType::Hstore => not(blank),
+            _ => and_bool(not(blank), bool_send(read(value), "!=", lit_int(0))),
+        };
+        with_ty(seq(vec![with_ty(bind, Ty::Untyped), present]), Ty::Bool)
+    } else if reads_own {
         let reader = with_ty(no_arg_send(self_of(owner), col.name.as_str()), slot_ty.clone());
         let bind = Expr::new(Span::synthetic(), ExprNode::Assign { target: LValue::Var { id: VarId(0), name: value }, value: reader });
         with_ty(seq(vec![with_ty(bind, slot_ty), body]), Ty::Bool)

@@ -3271,6 +3271,53 @@ fn report_hstore_columns(app: &App, target: BuildTarget) {
     }
 }
 
+/// `serialize` or `store` over an `hstore` column: Rails gives the coder the Hash and writes what it dumps as hstore, so
+/// one that dumps text (JSON's, YAML's) raises there. Here a coder is given the stored text, so each is an error.
+fn report_serialized_hstore_columns(app: &App, target: BuildTarget) {
+    // Not Blog's or futamura's: both keep the app on Rails.
+    if matches!(target, BuildTarget::Blog | BuildTarget::Futamura) {
+        return;
+    }
+    let sym = |e: &crate::expr::Expr| match &*e.node {
+        crate::expr::ExprNode::Lit { value: crate::expr::Literal::Sym { value } } => Some(value.clone()),
+        crate::expr::ExprNode::Lit { value: crate::expr::Literal::Str { value } } => Some(crate::ident::Symbol::from(value.as_str())),
+        _ => None,
+    };
+    for model in &app.models {
+        let Some(table) = app.schema.tables.get(&model.table.0) else { continue };
+        for item in &model.body {
+            let crate::dialect::ModelBodyItem::Unknown { expr, .. } = item else { continue };
+            let crate::expr::ExprNode::Send { recv: None, method, args, .. } = &*expr.node else { continue };
+            let Some((first, rest)) = args.split_first().filter(|_| matches!(method.as_str(), "serialize" | "store")) else { continue };
+            let Some(column) = sym(first) else { continue };
+            if !table.columns.iter().any(|c| c.name == column && c.col_type == crate::schema::ColumnType::Hstore) {
+                continue;
+            }
+            // (`coder: Coder`, or the coder alone, as older Rails took it)
+            let coder = rest.iter().find_map(|arg| match &*arg.node {
+                crate::expr::ExprNode::Hash { entries, .. } => entries.iter().find(|(k, _)| sym(k).is_some_and(|k| k.as_str() == "coder")).map(|(_, v)| v),
+                _ => Some(arg),
+            });
+            let coder = match coder.map(|c| &*c.node) {
+                Some(crate::expr::ExprNode::Const { path }) => format!(" through `{}`", path.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("::")),
+                Some(_) => " through a coder".to_string(),
+                None => String::new(),
+            };
+            crate::emit::diagnostics::report_unsupported(
+                expr.span,
+                target.as_str(),
+                "hstore",
+                &format!(
+                    "`{} :{}`{coder} in the body of `{}` is over a PostgreSQL hstore column, whose Hash the coder is not given here",
+                    method.as_str(),
+                    column.as_str(),
+                    model.name.0.as_str()
+                ),
+            );
+        }
+    }
+}
+
 /// Rails' default forgery check heads every controller rooted at
 /// ActionController::Base, and only the Ruby family's runtime issues and
 /// verifies the token (`runtime/ruby/action_controller/authenticity_token.rb`).
@@ -5219,6 +5266,7 @@ fn target_files_inner(
     report_sqlite_index_predicates(app);
     report_array_columns(app, target);
     report_hstore_columns(app, target);
+    report_serialized_hstore_columns(app, target);
     report_forgery_protection(app, target);
     if !matches!(target, BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Blog | BuildTarget::Roda | BuildTarget::Futamura) {
         for diagnostic in crate::lower::model_to_library::unclaimed::hooks::diagnostics(app, Some(target)) {

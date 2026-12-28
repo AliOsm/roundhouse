@@ -272,14 +272,14 @@ pub fn render_schema_statements_for(schema: &Schema, dialect: Dialect) -> Result
         } else {
             None
         };
-        let statement = create_table_sql_with_pg_defaults(
+        out.push(create_table_sql_with_pg_defaults(
             table,
             dialect,
             true,
             &|to| schema.tables.contains_key(to),
             pg_defaults,
-        )?;
-        out.push(if dialect == Dialect::Postgres { with_hstore_qualified(statement, table, schema) } else { statement });
+            hstore_schema(schema),
+        )?);
     }
     // After every table: a view's query reads them, and an earlier view.
     // What a view may read: not one a table stands in for, whose rows are none and would be counted as if they were its.
@@ -351,7 +351,7 @@ pub fn create_table_sql(
     if_not_exists: bool,
     references_known: &dyn Fn(&crate::ident::Symbol) -> bool,
 ) -> Result<String, String> {
-    create_table_sql_with_pg_defaults(table, dialect, if_not_exists, references_known, None)
+    create_table_sql_with_pg_defaults(table, dialect, if_not_exists, references_known, None, None)
 }
 
 fn create_table_sql_with_pg_defaults(
@@ -360,6 +360,7 @@ fn create_table_sql_with_pg_defaults(
     if_not_exists: bool,
     references_known: &dyn Fn(&crate::ident::Symbol) -> bool,
     pg_defaults: Option<&std::collections::BTreeMap<crate::ident::Symbol, String>>,
+    hstore_schema: Option<&str>,
 ) -> Result<String, String> {
     let table = &*table.as_in_database();
     let ine = if if_not_exists { "IF NOT EXISTS " } else { "" };
@@ -392,7 +393,7 @@ fn create_table_sql_with_pg_defaults(
             lines.push(dialect.key_column(col));
             continue;
         }
-        let mut col_sql = column_definition_sql(col, dialect);
+        let mut col_sql = column_definition_in(col, dialect, hstore_schema);
         if dialect == Dialect::Postgres
             && col.default_expression.is_none()
             && col.stored_default().is_none()
@@ -433,6 +434,11 @@ fn create_table_sql_with_pg_defaults(
 
 /// A non-key column as it appears in CREATE TABLE and `ADD COLUMN`.
 pub fn column_definition_sql(col: &Column, dialect: Dialect) -> String {
+    column_definition_in(col, dialect, None)
+}
+
+/// [`column_definition_sql`] with an `hstore` type named in `hstore_schema` ([`hstore_schema`]) on PostgreSQL.
+fn column_definition_in(col: &Column, dialect: Dialect, hstore_schema: Option<&str>) -> String {
     // A stored array column (`lower::array_columns`) holds the
     // Array as JSON text in SQLite, and in PostgreSQL as an array
     // of its element (`text[]`, `integer[]`).
@@ -441,6 +447,8 @@ pub fn column_definition_sql(col: &Column, dialect: Dialect) -> String {
             Dialect::Sqlite => dialect.column_type(&ColumnType::Text),
             Dialect::Postgres => format!("{}[]", dialect.column_type(&col.col_type)),
         }
+    } else if let (Dialect::Postgres, ColumnType::Hstore, Some(holder)) = (dialect, &col.col_type, hstore_schema) {
+        format!("{holder}.hstore")
     } else {
         dialect.column_type(&col.col_type)
     };
@@ -1774,17 +1782,10 @@ fn postgres_type(ct: &ColumnType) -> String {
     }
 }
 
-/// A PostgreSQL CREATE TABLE with the type of its `hstore` columns named in the schema its extension goes into: that
-/// schema need not be on the connection's `search_path`, so `pg_dump` names it too.
-fn with_hstore_qualified(mut statement: String, table: &Table, schema: &Schema) -> String {
-    let Some(holder) = schema.extensions.iter().find(|e| e.name.as_str() == "hstore").and_then(|e| e.schema.as_ref()) else {
-        return statement;
-    };
-    for col in table.columns.iter().filter(|c| c.col_type == ColumnType::Hstore) {
-        let name = Dialect::Postgres.ident(col.name.as_str());
-        statement = statement.replacen(&format!("\n  {name} hstore"), &format!("\n  {name} {}.hstore", holder.as_str()), 1);
-    }
-    statement
+/// The schema the `hstore` extension goes into, when the app names one. It need not be on the connection's
+/// `search_path`, so the type of a column is named in it, as `pg_dump` does.
+fn hstore_schema(schema: &Schema) -> Option<&str> {
+    schema.extensions.iter().find(|e| e.name.as_str() == "hstore").and_then(|e| e.schema.as_ref()).map(|s| s.as_str())
 }
 
 /// The schemas and extensions `db/schema.rb` declares, as Rails'
@@ -1862,6 +1863,16 @@ mod tests {
   end
 end
 "#;
+
+    /// The type is qualified in its own column, not in a text another column's default holds.
+    #[test]
+    fn an_hstore_column_is_named_in_its_extensions_schema() {
+        let schema = "ActiveRecord::Schema[8.1].define(version: 1) do\n  create_schema \"internal\"\n  enable_extension \"internal.hstore\"\n  create_table \"lamps\", id: false do |t|\n    t.string \"name\", default: \"note\\n  \\\"options\\\" hstore marker\"\n    t.hstore \"options\", default: { \"z\" => \"1\", \"a\" => \"2\" }\n  end\nend\n";
+        let ddl = statements(schema, Dialect::Postgres).pop().unwrap();
+        assert!(ddl.contains("\"name\" character varying DEFAULT 'note\n  \"options\" hstore marker'"), "{ddl}");
+        assert!(ddl.contains("\n  \"options\" internal.hstore DEFAULT '\"z\"=>\"1\", \"a\"=>\"2\"'"), "{ddl}");
+        assert!(statements(schema, Dialect::Sqlite).pop().unwrap().contains("\n  options TEXT DEFAULT"), "SQLite has no such type");
+    }
 
     /// The existing callers still call `render_schema_statements`,
     /// which renders the SQLite dialect, unchanged.

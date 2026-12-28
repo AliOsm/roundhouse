@@ -47,6 +47,43 @@ blank:
   options: ""
 empty:
   options: {}
+labelled:
+  options: '"$LABEL"=>"1"'
+literal_tags:
+  options: { a: <%= "yes" %>, b: <%= "" %>, c: "<%= "yes" %>", d: nUlL, e: "null", f: <%= :off %>, g: x<%= "yes" %>, h: '<%= '{"a":1}' %>' }
+computed_tags:
+  options:
+    a: <%= "ye" + "s" %>
+    b: <%= "" + "" %>
+    c: "<%= "ye" + "s" %>"
+    d: <%= "nU" + "lL" %>
+    e: <%= "n" + "o" %>
+    f: <%= 2 + 3 %>0
+    g: <%= 1.5 + 1 %>
+    h: <%= [true].first %>
+    i: <%= "red, " + "blue" %>
+    j: <%= "0a" + "12" %>
+    k: '<%= { "a" => 1 }.to_json %>'
+keys:
+  options: { yes: 1, 1.50: 2.0 }
+base: &base
+  options: &options { a: 1, b: 2 }
+other: &other
+  options: { a: 3 }
+merged:
+  <<: *base
+merged_twice:
+  <<: *base
+  <<: *other
+merged_under:
+  options:
+    b: 3
+    <<: *options
+    c: 4
+merged_over:
+  options:
+    <<: [*options, { a: 5, d: 6 }]
+    b: 3
 "#;
 
 const TEST: &str = r##"require "test_helper"
@@ -70,6 +107,20 @@ class LampTest < ActiveSupport::TestCase
     assert_equal({}, lamps(:blank).options)
     assert_equal({}, lamps(:empty).options)
     assert_equal 2, Lamp.where(options: nil).count
+  end
+
+  test "an ERB tag is read as YAML reads its text" do
+    assert_equal({ "a" => "true", "b" => nil, "c" => "yes", "d" => nil, "e" => "null", "f" => "false", "g" => "xyes", "h" => "{\"a\":1}" }, lamps(:literal_tags).options)
+    assert_equal({ "a" => "true", "b" => nil, "c" => "yes", "d" => nil, "e" => "false", "f" => "50", "g" => "2.5", "h" => "true", "i" => "red, blue", "j" => "0a12", "k" => "{\"a\":1}" }, lamps(:computed_tags).options)
+  end
+
+  test "labels and merges" do
+    assert_equal({ "labelled" => "1" }, lamps(:labelled).options)
+    assert_equal({ "true" => "1", "1.5" => "2.0" }, lamps(:keys).options)
+    assert_equal({ "a" => "1", "b" => "2" }, lamps(:merged).options)
+    assert_equal({ "a" => "3" }, lamps(:merged_twice).options)
+    assert_equal({ "b" => "2", "a" => "1", "c" => "4" }, lamps(:merged_under).options)
+    assert_equal({ "a" => "1", "b" => "3", "d" => "6" }, lamps(:merged_over).options)
   end
 
   test "a json column beside it keeps its JSON" do
@@ -105,6 +156,25 @@ fn a_fixture_value_is_the_text_hstore_stores() {
     app().run_test("test/models/lamp_test.rb").assert_passes();
 }
 
+/// Text whose reading the program does not know is an error, not the text.
+#[test]
+fn an_erb_tag_yaml_reads_as_another_value_is_an_error() {
+    for (tag, text) in [("{ a: <%= '01' + '2' %> }", "012"), ("{ a: <%= 'red, ' + 'blue' %> }", "red, blue"), (r#"{ a: "<%= 'a' + '\\n' %>" }"#, r"a\\n")] {
+        let run = empty_app()
+            .write("db/schema.rb", SCHEMA)
+            .write("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n")
+            .write("app/models/lamp.rb", "class Lamp < ApplicationRecord\nend\n")
+            .write("config/routes.rb", "Rails.application.routes.draw do\nend\n")
+            .write("test/fixtures/lamps.yml", &format!("one:\n  options: {tag}\n"))
+            .write("test/models/lamp_test.rb", "require \"test_helper\"\n\nclass LampTest < ActiveSupport::TestCase\n  test \"one\" do\n    lamps(:one)\n  end\nend\n")
+            .write("test/test_helper.rb", HELPER)
+            .run_test("test/models/lamp_test.rb");
+        assert!(run.errors.is_empty() && !run.program_succeeded(), "{tag}: {:?}", run.errors);
+        let said = format!("writes \"{text}\", which YAML does not read as that text");
+        assert!(format!("{}{}", run.stdout, run.stderr).contains(&said), "{tag}:\n{}{}", run.stdout, run.stderr);
+    }
+}
+
 /// The same test, compiled as the emitted Makefile's spinel-test recipe compiles one.
 #[test]
 #[ignore = "requires the Spinel toolchain"]
@@ -127,7 +197,7 @@ fn a_fixture_value_is_the_text_hstore_stores_on_spinel() {
     let run = Command::new(emitted.join("lamp_test")).current_dir(&*emitted).output().expect("run");
     let stdout = String::from_utf8_lossy(&run.stdout);
     assert!(
-        run.status.success() && stdout.contains("LampTest: 3 tests passed"),
+        run.status.success() && stdout.contains("LampTest: 5 tests passed"),
         "{stdout}{}",
         String::from_utf8_lossy(&run.stderr)
     );

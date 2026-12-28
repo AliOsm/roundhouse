@@ -50,7 +50,7 @@ fn an_hstore_column_is_a_hash_of_strings() {
 }
 
 #[test]
-#[ignore = "requires the Spinel compiler"]
+#[ignore = "requires the Spinel toolchain"]
 fn an_hstore_column_is_a_hash_of_strings_on_spinel() {
     lamps(SCHEMA).run_spinel_with_db(PROBE).assert_passes();
 }
@@ -135,6 +135,47 @@ dumped = StringIO.new
 ActiveRecord::SchemaDumper.dump(ActiveRecord::Base.connection_pool, dumped)
 raise dumped.string unless dumped.string.include?("t.hstore \"extra\", default: {\"d\" => \"2\"}, null: false")
 raise "extensions" if dumped.string.include?("enable_extension")
+"##,
+        )
+        .assert_passes();
+}
+
+/// A model made at run time holds each hstore or json value as its type casts it, apart from the baseline and a copy's.
+#[test]
+fn a_model_made_at_run_time_casts_and_tracks_a_hash() {
+    lamps(&SCHEMA.replace("    t.hstore \"labels\"", "    t.json \"extra\"\n    t.hstore \"labels\""))
+        .run_ruby(
+            r##"model = Class.new(ActiveRecord::Base) { self.table_name = "lamps" }
+made = model.create!(name: "m", options: { a: 1 }, extra: { a: :b })
+got = [made.options, made.extra, made.changed?]
+raise "created: #{got.inspect}" unless got == [{ "a" => "1" }, { "a" => "b" }, false]
+%w[options extra].each do |column|
+  was = made[column]
+  held = made[column]
+  held["b"] = "2"
+  raise "#{column}, in place: #{made.changes_to_save.inspect}" unless made.changes_to_save == { column => [was.slice("a"), was] }
+  made.save!
+  raise "#{column}, saved: #{made.saved_changes.inspect}" unless made.saved_changes[column] == [was.slice("a"), was] && !made.changed?
+  held["c"] = "3"
+  raise "#{column}, detached: #{made[column].inspect}" if made.changed? || made[column].key?("c")
+  made[column]["d"] = "4"
+  made.restore_attributes
+  made[column]["e"] = "5"
+  raise "#{column}, restored: #{made.changes.inspect}" unless made.changes[column].map(&:keys) == [%w[a b], %w[a b e]]
+  made.reload
+  raise "#{column}, reloaded" if made.changed? || made[column].keys != %w[a b]
+  copy = made.dup
+  copy[column]["f"] = "6"
+  copy.save!
+  got = [copy.id == made.id, made[column].keys, model.find(copy.id)[column].keys]
+  raise "#{column}, dup: #{got.inspect}" unless got == [false, %w[a b], %w[a b f]]
+end
+made.options["on"] = false
+made.save!
+raise "read anew: #{made.options.inspect}" unless made.options["on"] == "false"
+made.extra = "text"
+made.save!
+raise "a json String: #{model.find(made.id).extra.inspect}" unless model.find(made.id).extra == "text"
 "##,
         )
         .assert_passes();

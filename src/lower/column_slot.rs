@@ -298,7 +298,7 @@ impl<'a> ColumnSlot<'a> {
         Some(active_support(cast.span, logical.format(), vec![cast], logical.stored_ty()))
     }
 
-    /// `RoundhouseJsonColumn.dump`, typed as the string slot. `None` for every
+    /// `RoundhouseJsonColumn.dump` (an hstore's `cast_hstore`), typed as the string slot. `None` for every
     /// other column, including temporal — those format instead.
     pub fn json_dump(&self, value: Expr) -> Option<Expr> {
         if !self.is_json() {
@@ -340,7 +340,8 @@ impl<'a> ColumnSlot<'a> {
             ));
         }
         let span = value.span;
-        Some(wrap_encrypt(span, json_column(span, &self.json_method("dump"), vec![value], slot_ty.clone())))
+        let dump = if self.hstore { "cast_hstore".to_string() } else { self.json_method("dump") };
+        Some(wrap_encrypt(span, json_column(span, &dump, vec![value], slot_ty.clone())))
     }
 
     /// `ActiveRecord::Encryption.encrypt_column`, typed as the string slot.
@@ -702,30 +703,18 @@ impl<'a> ColumnSlot<'a> {
     }
 }
 
-/// The text an hstore column stores for a value written as JSON: Rails' `OID::Hstore#serialize` of a Hash
-/// (`{"a":1}` is `"a"=>"1"`), and a String as it is. `None` for any other value, and for a Hash of more than scalars.
-pub(crate) fn hstore_text(json: &str) -> Option<String> {
+/// The text an hstore column stores for these pairs, in their order: Rails' `OID::Hstore#serialize`.
+pub(crate) fn hstore_text(pairs: impl IntoIterator<Item = (String, Option<String>)>) -> String {
     let quoted = |text: &str| format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""));
-    match serde_json::from_str::<serde_json::Value>(json).ok()? {
-        serde_json::Value::String(text) => Some(text),
-        serde_json::Value::Object(pairs) => pairs
-            .iter()
-            .map(|(key, value)| {
-                let value = match value {
-                    serde_json::Value::Null => "NULL".to_string(),
-                    serde_json::Value::String(text) => quoted(text),
-                    serde_json::Value::Bool(_) | serde_json::Value::Number(_) => quoted(&value.to_string()),
-                    _ => return None,
-                };
-                Some(format!("{}=>{value}", quoted(key)))
-            })
-            .collect::<Option<Vec<_>>>()
-            .map(|pairs| pairs.join(", ")),
-        _ => None,
-    }
+    let pairs: Vec<String> = pairs
+        .into_iter()
+        .map(|(key, value)| format!("{}=>{}", quoted(&key), value.map_or("NULL".to_string(), |text| quoted(&text))))
+        .collect();
+    pairs.join(", ")
 }
 
-/// Whether the runtime's `load_hstore` reads the text: what PostgreSQL prints, not all it accepts (`a=>1`, `"a"=>"1","b"=>"2"`).
+/// Whether the runtime's `load_hstore` reads the text: what PostgreSQL prints, not all it accepts (`a=>1`, `"a"=>"1","b"=>"2"`,
+/// a key given twice, of which it keeps one).
 pub(crate) fn hstore_reads(text: &str) -> bool {
     /// What follows the quoted text at the start of `rest`.
     fn quoted(rest: &str) -> Option<&str> {
@@ -743,13 +732,20 @@ pub(crate) fn hstore_reads(text: &str) -> bool {
         None
     }
     let mut rest = text;
+    let mut keys = Vec::new();
     while !rest.is_empty() {
-        let Some(value) = quoted(rest).and_then(|after| after.strip_prefix("=>")) else { return false };
+        let Some(after) = quoted(rest) else { return false };
+        let key = &rest[..rest.len() - after.len()];
+        if keys.contains(&key) {
+            return false;
+        }
+        keys.push(key);
+        let Some(value) = after.strip_prefix("=>") else { return false };
         let Some(after) = value.strip_prefix("NULL").or_else(|| quoted(value)) else { return false };
         rest = match after.strip_prefix(", ") {
-            Some(next) => next,
+            Some(next) if !next.is_empty() => next,
             None if after.is_empty() => after,
-            None => return false,
+            _ => return false,
         };
     }
     true
@@ -1085,10 +1081,12 @@ mod tests {
         for text in ["", r#""a"=>"1""#, r#""a"=>"1", "b"=>NULL"#, r#""q\"\\"=>"x, \"y\"=>z", "ř"=>" ""#] {
             assert!(hstore_reads(text), "{text}");
         }
-        for text in ["a=>1", "nonsense", r#""a"=>"1","b"=>"2""#, r#""a" => "1""#, r#""a"=>"1"#, r#""a"=>null"#, r#""a""#] {
+        for text in ["a=>1", "nonsense", r#""a"=>"1","b"=>"2""#, r#""a" => "1""#, r#""a"=>"1"#, r#""a"=>null"#, r#""a""#, r#""a"=>"1", "a"=>"2""#] {
             assert!(!hstore_reads(text), "{text}");
         }
-        assert!(hstore_reads(&hstore_text(r#"{"a":1,"b":null,"c":"\"\\"}"#).unwrap()));
+        let written = hstore_text([("z".to_string(), Some("\"\\".to_string())), ("a".to_string(), None)]);
+        assert_eq!(written, r#""z"=>"\"\\", "a"=>NULL"#);
+        assert!(hstore_reads(&written));
     }
 
     #[test]

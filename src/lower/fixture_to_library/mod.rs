@@ -201,7 +201,7 @@ fn build_fixture_class(
     wants_by_label: bool,
     defaults: &[&Column],
     temporal: &HashMap<Symbol, bool>,
-    json_cols: &HashMap<Symbol, bool>,
+    json_cols: &HashSet<Symbol>,
     sequence: Option<&str>,
     keeps_keys: bool,
     identify_labels: bool,
@@ -553,7 +553,7 @@ fn build_load_method_body(
     all: &LoweredFixtureSet,
     defaults: &[&Column],
     temporal: &HashMap<Symbol, bool>,
-    json_cols: &HashMap<Symbol, bool>,
+    json_cols: &HashSet<Symbol>,
     keeps_keys: bool,
     identify_labels: bool,
 ) -> Expr {
@@ -647,14 +647,8 @@ fn build_load_method_body(
             // Likewise, a JSON / `serialize :, coder: JSON` column in a fixture carries raw stored JSON text (whether
             // written as a YAML scalar or ERB `*.to_json[.inspect]`): writing through `<col>=` would double-encode it
             // via `RoundhouseJsonColumn.dump`, so route those straight to `_write_<col>_json_raw`.
-            // An `hstore` column's text is hstore's (ingest wrote a mapping so): JSON an ERB tag renders is the
-            // Hash YAML reads in it, which goes through `<col>=`.
-            let rendered_json = match &field.value {
-                LoweredFixtureValue::Ruby(expr) => json_cols.get(&field.column) == Some(&true) && renders_json(expr),
-                _ => false,
-            };
-            let is_json_raw = !rendered_json
-                && json_cols.contains_key(&field.column)
+            // An `hstore` column's text is hstore's; ingest wrote any other value as the Ruby Hash `<col>=` takes.
+            let is_json_raw = json_cols.contains(&field.column)
                 && match &field.value {
                     LoweredFixtureValue::Literal { .. } => true,
                     LoweredFixtureValue::Ruby(expr) => is_json_string_fixture_expr(expr),
@@ -686,7 +680,6 @@ fn build_load_method_body(
                 LoweredFixtureValue::FkLookup { target_fixture, target_label } => {
                     resolve_fk_id(target_fixture, target_label, all, identify_labels)
                 }
-                LoweredFixtureValue::Ruby(expr) if rendered_json => parsed_json(expr),
                 LoweredFixtureValue::Ruby(expr) => expr.clone(),
             };
             let recv = with_ty(
@@ -822,8 +815,8 @@ pub(crate) fn temporal_columns(app: &App, class: &ClassId) -> HashMap<Symbol, bo
 }
 
 /// A model's JSON / `serialize :, coder: JSON` / `store :, coder: JSON` columns
-/// whose generated model carries `_write_<col>_json_raw`, and whether each is an `hstore` one.
-fn json_columns(app: &App, class: &ClassId) -> HashMap<Symbol, bool> {
+/// whose generated model carries `_write_<col>_json_raw`.
+fn json_columns(app: &App, class: &ClassId) -> HashSet<Symbol> {
     app.models
         .iter()
         .find(|m| &m.name == class)
@@ -832,7 +825,7 @@ fn json_columns(app: &App, class: &ClassId) -> HashMap<Symbol, bool> {
             t.columns
                 .iter()
                 .filter(|c| crate::lower::column_slot::ColumnSlot::classify(c, m).is_json())
-                .map(|c| (c.name.clone(), c.col_type == crate::schema::ColumnType::Hstore))
+                .map(|c| c.name.clone())
                 .collect()
         })
         .unwrap_or_default()
@@ -886,24 +879,6 @@ pub(crate) fn renders_json(expr: &Expr) -> bool {
         }
         _ => is_json_string_fixture_expr(expr),
     }
-}
-
-/// `RoundhouseJsonColumn.load(<expr>)`.
-fn parsed_json(expr: &Expr) -> Expr {
-    let codec = Expr::new(Span::synthetic(), ExprNode::Const { path: vec![Symbol::from("RoundhouseJsonColumn")] });
-    with_ty(
-        Expr::new(
-            Span::synthetic(),
-            ExprNode::Send {
-                recv: Some(codec),
-                method: Symbol::from("load"),
-                args: vec![expr.clone()],
-                block: None,
-                parenthesized: true,
-            },
-        ),
-        Ty::Untyped,
-    )
 }
 
 /// Whether a fixture's text for `column` is already what the column stores, so a loader writes it to `<column>_raw`.
