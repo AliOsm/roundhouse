@@ -467,10 +467,10 @@ fn time_select_column_refusal(app: &App, builder: Option<&Ty>, args: &[Expr]) ->
     };
     let column = app.schema.tables.get(&model.table.0).and_then(|t| t.columns.iter().find(|c| c.name.as_str() == field));
     match column.map(|c| &c.col_type) {
-        Some(ColumnType::Time | ColumnType::DateTime) if crate::emit::ruby::app_presents_time_zoned(app) => {
+        Some(ColumnType::Time | ColumnType::Clock | ColumnType::DateTime) if crate::emit::ruby::app_presents_time_zoned(app) => {
             Some(format!("`{field}` is shown in the app's `config.time_zone`, and the lowering writes the stored time"))
         }
-        Some(ColumnType::Time | ColumnType::DateTime) => None,
+        Some(ColumnType::Time | ColumnType::Clock | ColumnType::DateTime) => None,
         _ => Some(format!("`{field}` is not a time or datetime column of {}, so its value isn't one the lowering reads", model.name.0)),
     }
 }
@@ -531,11 +531,11 @@ fn datetime_local_refusal(app: &App, builder: Option<&Ty>, args: &[Expr], kind: 
     };
     let column = app.schema.tables.get(&model.table.0).and_then(|t| t.columns.iter().find(|c| c.name.as_str() == field));
     match column.map(|c| &c.col_type) {
-        Some(ColumnType::DateTime | ColumnType::Time) if crate::emit::ruby::app_presents_time_zoned(app) => Some(format!(
+        Some(ColumnType::DateTime | ColumnType::Time | ColumnType::Clock) if crate::emit::ruby::app_presents_time_zoned(app) => Some(format!(
             "`{field}` is shown in the app's `config.time_zone`, and the lowering writes the stored UTC time"
         )),
         Some(ColumnType::DateTime | ColumnType::Date | ColumnType::String { .. } | ColumnType::Text) => None,
-        Some(ColumnType::Time) if kind == "time" => None,
+        Some(ColumnType::Time | ColumnType::Clock) if kind == "time" => None,
         Some(_) => Some(format!("`{field}` is not a datetime, date or string column, so its value isn't one the lowering formats")),
         None => Some(format!("`{field}` is not a column of {}, so its value isn't one the lowering formats", model.name.0)),
     }
@@ -645,7 +645,7 @@ pub(crate) fn datetime_local_time_reads(app: &App) -> Vec<(crate::span::Span, Sy
             });
             let read = !has_value
                 && column.is_some_and(|c| {
-                    matches!(c.col_type, crate::schema::ColumnType::DateTime | crate::schema::ColumnType::Date | crate::schema::ColumnType::Time)
+                    matches!(c.col_type, crate::schema::ColumnType::DateTime | crate::schema::ColumnType::Date | crate::schema::ColumnType::Time | crate::schema::ColumnType::Clock)
                 });
             if given || read {
                 // Measured off the ruby family for the first of these alone, and for a column's own value.

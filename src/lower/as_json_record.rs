@@ -81,6 +81,7 @@ pub(super) fn column_writer_with(
             }
             // Not written: Rails anchors a time to 2000-01-01, quotes a decimal, nests json, and the schema keeps a reference under its logical name.
             ColumnType::Time
+            | ColumnType::Clock
             | ColumnType::Decimal { .. }
             | ColumnType::Json
             | ColumnType::Jsonb
