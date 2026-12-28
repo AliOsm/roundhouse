@@ -423,6 +423,20 @@ format through `SqliteAdapter.escape_value` →
 `ActiveSupport.format_db_date` so the SQL compares against
 `YYYY-MM-DD` text, not a timestamp.
 
+### A `t.time` column is a time of day on 2000-01-01
+
+`lower::clock_columns` turns `ColumnType::Time` into `ColumnType::Clock` for `ruby`, `jruby` and `spinel`. Its reader and
+writers go through `ActiveSupport.parse_db_clock` and `format_db_clock` (`runtime/spinel/active_record_clock_columns.rb`),
+as `ActiveRecord::Type::Time` casts: a String is read in `Time.zone`, the day becomes 2000-01-01, and a condition's String
+is read in UTC. Only an app with such a column gets the file.
+
+- The stored text is `2000-01-01 HH:MM:SS.ffffff`, a datetime column's form; Rails leaves out a zero fraction, so on
+  SQLite a condition written as SQL text compares differently.
+- Spinel's `ActiveSupport.clock_parts` reads `H:MM[:SS[.f]]`, an hour alone, `am`/`pm`, a day in front and `Z`, `UTC`,
+  `GMT` or an offset behind. Another text with a digit in it raises `ArgumentError`, where Rails asks `Date._parse`.
+- The other targets keep a datetime's codec. `clock_columns::refusals` reports each write or condition whose value is not
+  already on 2000-01-01, and each read where the app's zone is not UTC.
+
 ### `id` is `0` before save on the strict targets, not `nil` (`""` for a string key)
 
 The Ruby family (`--target ruby`, `jruby`, `spinel`) answers as Rails does: a record not saved yet has a nil `id`

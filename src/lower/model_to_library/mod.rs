@@ -2040,6 +2040,7 @@ pub(super) fn column_type_word(t: &crate::schema::ColumnType) -> String {
         ColumnType::Decimal { .. } => "decimal".into(),
         ColumnType::Boolean => "boolean".into(),
         ColumnType::DateTime => "datetime".into(),
+        ColumnType::Clock => "time".into(),
         other => format!("{other:?}").to_lowercase(),
     }
 }
@@ -4598,7 +4599,7 @@ pub fn ty_of_column(t: &ColumnType) -> Ty {
         ColumnType::Float | ColumnType::Decimal { .. } => Ty::Float,
         ColumnType::String { .. } | ColumnType::Text => Ty::Str,
         ColumnType::Boolean => Ty::Bool,
-        ColumnType::Date | ColumnType::DateTime | ColumnType::Time => Ty::Str,
+        ColumnType::Date | ColumnType::DateTime | ColumnType::Time | ColumnType::Clock => Ty::Str,
         ColumnType::Binary => Ty::Str,
         // A schema-less `json` or `jsonb` column is stored TEXT and nothing
         // parses it: the
@@ -4924,6 +4925,7 @@ mod tests {
                 nil_until_saved: false,
                 enum_input_kept: false,
                 in_database: None,
+                integer_limit: None,
                 primary_key: false,
                 generated: None,
                 generated_text_compatible: None,

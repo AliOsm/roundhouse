@@ -2430,6 +2430,29 @@ fn app_uses_active_record_encryption(app: &App) -> bool {
     false
 }
 
+/// Not in every tree: an app without a `t.time` column keeps the output it had.
+fn settle_clock_columns(files: &mut Vec<(String, String)>, app: &App) -> Result<(), String> {
+    const FILES: [&str; 2] = ["runtime/active_record_clock_columns.rb", "runtime/active_support_clock_parts.rb"];
+    const SIG: &str = "sig/runtime/active_record_clock_columns.rbs";
+    const ANCHOR: &str = "require_relative \"runtime/json_column\"\n";
+    const REQUIRE: &str = "require_relative \"runtime/active_record_clock_columns\"\n";
+    if !crate::lower::clock_columns::has_clock_column(app) {
+        files.retain(|(path, _)| !FILES.contains(&path.as_str()));
+        return Ok(());
+    }
+    if !files.iter().any(|(path, _)| path == SIG) {
+        let rbs = crate::runtime_files::read_to_string("runtime/spinel/active_record_clock_columns.rbs")
+            .map_err(|e| format!("read runtime/spinel/active_record_clock_columns.rbs: {e}"))?;
+        files.push((SIG.to_string(), rbs));
+    }
+    let (_, boot) = files.iter_mut().rfind(|(path, _)| path == "boot.rb").ok_or("boot.rb missing for the t.time require")?;
+    if !boot.contains(REQUIRE) {
+        let at = boot.find(ANCHOR).ok_or("boot.rb missing the json_column require (t.time anchor)")?;
+        boot.insert_str(at + ANCHOR.len(), REQUIRE);
+    }
+    Ok(())
+}
+
 /// `boot.rb` requires `runtime/active_record_encryption` after the JSON-column
 /// seam, only for an app that declares `encrypts` or configures
 /// `ActiveRecord::Encryption` at boot. Both Spinel and the ruby overlay call this.
@@ -5096,6 +5119,9 @@ fn target_files_inner(
     report_unrun_after_initialize(app, target);
     reject_model_name_collisions(app, target)?;
     report_datetime_local_reads(app, target);
+    for d in crate::lower::clock_columns::refusals(app, target.as_str()) {
+        emit::diagnostics::push(d);
+    }
     report_counted_words(app, target);
     report_own_field_error_proc(app, target);
     report_roda_form_fields(app, target);
@@ -7419,6 +7445,7 @@ fn ruby_family_runtime_files(
         inject_cruby_date_calendar_boot_requires(&mut files)?;
     }
     settle_typed_store_dates(&mut files, app)?;
+    settle_clock_columns(&mut files, app)?;
     inject_array_column_require(&mut files, app)?;
     inject_active_record_encryption_require(&mut files, app)?;
     // The overlay's json_column carries the store codec over ActiveSupport's own indifferent Hash, and the serialize
@@ -14320,6 +14347,7 @@ fn spinel_files(app: &App, fixture: &Path, param_binds: bool, cruby: bool) -> Re
         files.retain(|(p, _)| !DATE_PACKAGE_FILES.contains(&p.as_str()));
     }
     settle_typed_store_dates(&mut files, app)?;
+    settle_clock_columns(&mut files, app)?;
 
     // Always-on AR JSON entrypoint signatures (date rewrite RBS is gated above).
     {

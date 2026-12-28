@@ -1058,6 +1058,10 @@ mod string_in_time_zone;
 mod zoned_datetime_input_app;
 #[path = "emit_and_run/zoned_datetime_input.rs"]
 mod zoned_datetime_input;
+#[path = "support/clock_columns_app.rs"]
+mod clock_columns_app;
+#[path = "emit_and_run/clock_columns.rs"]
+mod clock_columns;
 #[path = "support/bigint_string_app.rs"]
 mod bigint_string_app;
 #[path = "emit_and_run/bigint_string.rs"]
@@ -22766,6 +22770,10 @@ mod qualified_loop_constant;
 mod qualified_loop_app;
 #[path = "support/solid_queue_worker.rs"]
 mod solid_queue_worker_contract;
+#[path = "emit_and_run/own_block_select.rs"]
+mod own_block_select;
+#[path = "emit_and_run/job_reads_itself.rs"]
+mod job_reads_itself;
 #[path = "emit_and_run/scoped_class_method_heads.rs"]
 mod scoped_class_method_heads;
 #[path = "emit_and_run/solid_queue_surface.rs"]

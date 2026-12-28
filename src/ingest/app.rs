@@ -10840,9 +10840,17 @@ fn refuse_unread_filter_guards(app: &App) -> super::IngestResult<()> {
 fn report_unrecognized_controller_macros(app: &App, inherited_formats: &crate::det::HashSet<crate::ident::ClassId>) {
     use crate::ControllerBodyItem;
     use crate::expr::ExprNode;
-    if !survey::is_active() {
-        return;
-    }
+    // Not the survey alone: without a word here, `check` calls clean a controller whose guard is gone.
+    let report = |span: crate::span::Span, file: String, message: String| {
+        if survey::is_active() {
+            survey::record(&IngestError::Unsupported { file, message });
+        } else {
+            super::prism::push(crate::diagnostic::Diagnostic {
+                severity: crate::diagnostic::Severity::Warning,
+                ..crate::diagnostic::Diagnostic::unsupported(span, None, "controller class-body declaration", message)
+            });
+        }
+    };
     for controller in &app.controllers {
         // `sources::drain` already ran; use the App snapshot via the
         // canonical FileId helper (thread-local `sources::path_of` misses).
@@ -10924,19 +10932,21 @@ fn report_unrecognized_controller_macros(app: &App, inherited_formats: &crate::d
                     && args.is_empty()
                     && block.as_ref().is_some_and(csp_block_is_recognized)
                 {
+                    // The policy is the runtime's own by decision, so the survey alone lists it.
                     survey::record(&IngestError::Unsupported {
                         file: file_of(expr.span.file),
                         message: CSP_DIVERGENCE_MESSAGE.to_string(),
                     });
                     continue;
                 }
-                survey::record(&IngestError::Unsupported {
-                    file: file_of(expr.span.file),
-                    message: format!(
+                report(
+                    expr.span,
+                    file_of(expr.span.file),
+                    format!(
                         "controller class-body block not recognized: `{}` (its effect is dropped from the output)",
                         method.as_str()
                     ),
-                });
+                );
                 continue;
             }
             // `const` / `prop` belong to a lowered `T::Struct` (or a
@@ -10945,13 +10955,14 @@ fn report_unrecognized_controller_macros(app: &App, inherited_formats: &crate::d
             // tree — name that, rather than the generic "macro not
             // recognized" bucket that also covers unmodeled app DSL.
             if matches!(method.as_str(), "const" | "prop") {
-                survey::record(&IngestError::Unsupported {
-                    file: file_of(expr.span.file),
-                    message: format!(
+                report(
+                    expr.span,
+                    file_of(expr.span.file),
+                    format!(
                         "Sorbet `{}` outside a lowered T::Struct (its effect is dropped from the output)",
                         method.as_str()
                     ),
-                });
+                );
                 continue;
             }
             // Class-level `respond_to :json` (the responders gem) — a
@@ -11007,12 +11018,13 @@ fn report_unrecognized_controller_macros(app: &App, inherited_formats: &crate::d
                     _ => None,
                 }
                 .unwrap_or_else(|| "?".to_string());
-                survey::record(&IngestError::Unsupported {
+                report(
+                    expr.span,
                     file,
-                    message: format!(
+                    format!(
                         "refinement activated: `using {refinement}` (not modeled)"
                     ),
-                });
+                );
                 continue;
             }
             // Two more causes that already recorded their OWN specific
@@ -11034,13 +11046,14 @@ fn report_unrecognized_controller_macros(app: &App, inherited_formats: &crate::d
             }) {
                 continue;
             }
-            survey::record(&IngestError::Unsupported {
+            report(
+                expr.span,
                 file,
-                message: format!(
+                format!(
                     "controller class-body macro not recognized: `{}` (its effect is dropped from the output)",
                     method.as_str()
                 ),
-            });
+            );
         }
     }
 }
