@@ -105,7 +105,9 @@ module ActiveSupport
         case value
         when ::BigDecimal then value.finite? ? value.to_s("F") : nil
         when Array, Hash, NilClass, TrueClass, FalseClass, Numeric, String, Symbol, Time then rh_shared_jsonable(value)
-        else value.as_json
+        else
+          raise ArgumentError, "ActiveSupport::JSON.encode: #{value.class} values are not supported yet" unless value.respond_to?(:as_json)
+          value.as_json
         end
       end
 
@@ -122,11 +124,11 @@ module ActiveSupport
         when Float then value.finite? ? value : nil
         when ::BigDecimal then jsonable(value)
         when Symbol then value.to_s
-        when Time then ActiveSupport::JSON.time_json(value)
+        when Time then jsonable(value)
         when NilClass, TrueClass, FalseClass, Integer, String then value
         else
-          return RawJsonFragment.new(invoke_custom_to_json(value)) if custom_to_json?(value) && value.method(:as_json).owner == Object
-          jsonified(value.as_json)
+          return RawJsonFragment.new(invoke_custom_to_json(value)) if custom_to_json?(value) && !(value.respond_to?(:as_json) && value.method(:as_json).owner != Object)
+          jsonified(jsonable(value))
         end
       end
 
@@ -165,7 +167,8 @@ module ActiveSupport
     def to_json(state = nil, *)
       # Not inside another document: the generator passes its state, and the outer call escapes the whole.
       return super if state.is_a?(::JSON::State)
-      return super() if state.is_a?(Hash) && state[:escape] == false
+      # Not `super()`: a Symbol's is Object's below, which escapes.
+      return ActiveSupport::JSON.encode_without_escape(self) if state.is_a?(Hash) && state[:escape] == false
       return ActiveSupport::JSON.encode(state.is_a?(Hash) ? as_json(state) : self) if is_a?(Array) || is_a?(Hash)
       JsonBuilder.escape_html_entities(super)
     end
