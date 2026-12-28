@@ -1664,9 +1664,9 @@ fn every_runtime_method_body_concretely_typed() {
     // column's class, and a key may be given as a record, a relation or a list of keys.
     // MEASURED 1575 with `sum_value` and `written_projection?` (relation.rb), +3: the total of a column picked as the program runs is an
     // Integer, a Float or a BigDecimal, and `pluck` is given a Symbol, a String or a node.
-    // MEASURED 1595 with `_cast_dirty_pairs`, `_cast_dirty_temporal` and the readers over them (connection.rb), +20: an attribute's
+    // MEASURED 1596 with `_cast_dirty_pairs`, `_cast_dirty_temporal` and the readers over them (connection.rb), +21: an attribute's
     // value before and after a change is of its column's class.
-    const CEILING: usize = 1595;
+    const CEILING: usize = 1596;
     assert!(
         total_gradual <= CEILING,
         "{total_gradual} Ty::Untyped sites exceeds ceiling of {CEILING}"

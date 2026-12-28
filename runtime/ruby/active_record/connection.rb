@@ -4086,13 +4086,8 @@ module ActiveRecord
     # `catalog/mod.rs`) for the STATIC type only: the CONCRETE per-model
     # `[]` the lowerer synthesizes (`model_to_library/schema.rs`)
     # answers the REAL column value through a `case` on the attribute
-    # name, declared `Untyped` there — but for a `datetime`/`timestamp`
-    # column (`ColumnSlot::index_read`, `index_reads_logical: false`:
-    # only `date` reads its logical value through `[]`) that REAL value
-    # is the RAW STORED TEXT, not a hydrated `Time` — the same storage
-    # `@updated_at_raw` ivar `format_db_time` writes. `Str` is therefore
-    # exactly what `self[:updated_at]` answers here, not merely an
-    # approximation of it.
+    # name, declared `Untyped` there: the Ruby family's answers the Time
+    # its reader does, a strict target's the raw stored text.
     #
     # Parse it with `ActiveSupport.parse_db_time` BEFORE calling `to_f`
     # (roundhouse #1034, CodeRabbit): a raw timestamp string's `to_f`
@@ -4115,6 +4110,7 @@ module ActiveRecord
       return nil unless has_attribute?(:updated_at)
       ts = self[:updated_at]
       return nil if ts.nil?
+      return ts.to_f.to_s unless ts.is_a?(String)
       parsed = ActiveSupport.parse_db_time(ts)
       parsed.nil? ? nil : parsed.to_f.to_s
     end
