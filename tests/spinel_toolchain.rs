@@ -1793,6 +1793,10 @@ mod own_field_error_proc;
 mod lone_plural_form;
 #[path = "spinel_toolchain/app_plurals.rs"]
 mod app_plurals;
+#[path = "support/has_one_autosave_validates_app.rs"]
+mod has_one_autosave_validates_app;
+#[path = "spinel_toolchain/has_one_autosave_validates.rs"]
+mod has_one_autosave_validates;
 #[path = "spinel_toolchain/view_text_values.rs"]
 mod view_text_values;
 #[path = "support/params_named_multiparameter_app.rs"]

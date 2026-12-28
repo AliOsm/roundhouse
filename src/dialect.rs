@@ -681,6 +681,9 @@ pub enum Association {
         /// matching Rails for a has_one.
         #[serde(default, skip_serializing_if = "is_false")]
         validate: bool,
+        /// `validate: false`, its own or a `with_options` block's: not the option left out, which `autosave: true` turns on.
+        #[serde(default, skip_serializing_if = "is_false")]
+        unvalidated: bool,
         /// `primary_key: :source_id` — the OWNER column the foreign key
         /// matches (Rails' `join_primary_key`). `None` means the owner's
         /// own key, `id`. Every reader of this association must go
