@@ -570,7 +570,19 @@ module Main
       req.req_headers.fetch("content-type", "")
     )
     Thread.current[:roundhouse_route_pattern] = ""
-    matched = RouteTable.match_asking(verb, request_path, Main.route_table, request_obj)
+    matched = ActionDispatch::Router.match_from(verb, request_path, Main.route_table, 0)
+    if !matched.nil? && matched.guard >= 0
+      # Not for every request: the params are parsed again once the route's own are known.
+      request_obj.env["REQUEST_METHOD"] = verb
+      request_obj.env["QUERY_STRING"] = req.raw_query
+      request_obj.query_string = req.raw_query
+      asked_query = ParamBuilder.from_query_string(req.raw_query)
+      request_obj.query_parameters = asked_query unless asked_query.nil?
+      request_obj.user_agent = req.req_headers.fetch("user-agent", "")
+      asked_params = Main.request_params(req, {})
+      asked_params.each { |k, v| request_obj.params[k] = v } unless asked_params.nil?
+      matched = RouteTable.match_asking(verb, request_path, Main.route_table, request_obj)
+    end
     if matched.nil?
       # No route: the format is the `?format=` param, a trusted Accept,
       # or the path's extension (Main.render_not_found).
