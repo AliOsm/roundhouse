@@ -27,6 +27,13 @@ pub const REFINED_EMPTY_SEED: u64 = 1 << 45;
 /// A receiverless call the source wrote with empty parentheses (`h()`): the Ruby emit keeps them, as bare the name
 /// reads a local of the same name. A synthesized call's `parenthesized` is a default and says nothing.
 pub const WRITTEN_EMPTY_PARENS: u64 = 1 << 46;
+/// On an `ExprNode::Hash` whose `kwargs` flag was flipped from `true` to `false` by
+/// `normalize_trailing_kwargs` for strict-typed targets: the source wrote bare `k: v`
+/// call arguments, so CRuby/JRuby (`carries_body_statements()`) still emit bare `k: v`
+/// in trailing call-argument position so both positional-Hash methods and `**kwargs`
+/// stubs receive them as written. Shares its bit with [`WRITTEN_EMPTY_PARENS`], which
+/// only lives on `Send` nodes.
+pub const NORMALIZED_TRAILING_KWARGS: u64 = WRITTEN_EMPTY_PARENS;
 /// An `include M` written in a Concern's `class_methods do … end`: Ruby's ClassMethods includes M, so M's methods are
 /// the includer's class methods (`ingest::app::class_methods_includes` copies them onto the Concern's class side).
 pub const CLASS_METHODS_INCLUDE: u64 = 1 << 47;
