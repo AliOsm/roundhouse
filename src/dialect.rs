@@ -1322,6 +1322,13 @@ pub enum MethodReceiver {
 
 // Library classes -------------------------------------------------------
 
+/// A class's methods as [`LibraryClass`] keeps them: only its own accessors ([`LibraryClass::methods`],
+/// [`LibraryClass::add_method`], …) reach inside, so where they are kept is decided in one place. The field
+/// itself stays public, or a literal ending in `..LibraryClass::new(name)` would not compile elsewhere.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct MethodList(Vec<MethodDef>);
+
 /// A non-model class living under `app/models/`. Surfaced by lowerings
 /// like has_many specialization (`ArticleCommentsProxy`) — the file is
 /// in the models directory but the class doesn't extend
@@ -1357,7 +1364,7 @@ pub struct LibraryClass {
     /// `MethodDef`s at ingest time (not preserved as attr declarations
     /// — surface form is sacrificed for downstream uniformity per the
     /// lowerer-first architecture).
-    pub methods: Vec<MethodDef>,
+    pub methods: MethodList,
     /// Schema columns this class stores that the DB declares NULLABLE.
     /// The slot types already say `Union{[T, Nil]}`, but that shape is
     /// not by itself a column: a framework slot like Flash's `@notice`
@@ -1401,7 +1408,7 @@ impl LibraryClass {
             is_module: false,
             parent: None,
             parent_span: Span::synthetic(),
-            methods: Vec::new(),
+            methods: MethodList::default(),
             nullable_columns: Vec::new(),
             unopened_name_segments: Vec::new(),
             origin: None,
@@ -1449,16 +1456,16 @@ impl LibraryClass {
 
     /// The class's methods, in the order they were added.
     pub fn methods(&self) -> impl DoubleEndedIterator<Item = &MethodDef> + ExactSizeIterator + Clone + '_ {
-        self.methods.iter()
+        self.methods.0.iter()
     }
 
     pub fn methods_mut(&mut self) -> impl DoubleEndedIterator<Item = &mut MethodDef> + ExactSizeIterator + '_ {
-        self.methods.iter_mut()
+        self.methods.0.iter_mut()
     }
 
     /// The body of each method, then the value of each constant.
     pub fn bodies_mut(&mut self) -> impl Iterator<Item = &mut Expr> + '_ {
-        self.methods.iter_mut().map(|method| &mut method.body).chain(self.ran.constants_mut().map(|(_, value)| value))
+        self.methods.0.iter_mut().map(|method| &mut method.body).chain(self.ran.constants_mut().map(|(_, value)| value))
     }
 
     pub fn has_methods(&self) -> bool {
@@ -1479,45 +1486,45 @@ impl LibraryClass {
     }
 
     pub fn add_method(&mut self, method: MethodDef) {
-        self.methods.push(method);
+        self.methods.0.push(method);
     }
 
     pub fn add_methods(&mut self, methods: impl IntoIterator<Item = MethodDef>) {
-        self.methods.extend(methods);
+        self.methods.0.extend(methods);
     }
 
     /// `methods`, ahead of those the class has.
     pub fn prepend_methods(&mut self, methods: impl IntoIterator<Item = MethodDef>) {
-        self.methods.splice(0..0, methods);
+        self.methods.0.splice(0..0, methods);
     }
 
     /// Drops the methods `keep` refuses.
     pub fn retain_methods(&mut self, keep: impl FnMut(&MethodDef) -> bool) {
-        self.methods.retain(keep);
+        self.methods.0.retain(keep);
     }
 
     /// Removes the methods `taken` picks, and gives them.
     pub fn extract_methods(&mut self, taken: impl FnMut(&mut MethodDef) -> bool) -> Vec<MethodDef> {
-        self.methods.extract_if(.., taken).collect()
+        self.methods.0.extract_if(.., taken).collect()
     }
 
     /// Removes every method, and gives them.
     pub fn take_methods(&mut self) -> Vec<MethodDef> {
-        std::mem::take(&mut self.methods)
+        std::mem::take(&mut self.methods.0)
     }
 
     /// The methods of a class given up for them.
     pub fn into_methods(self) -> Vec<MethodDef> {
-        self.methods
+        self.methods.0
     }
 
     pub fn set_methods(&mut self, methods: Vec<MethodDef>) {
-        self.methods = methods;
+        self.methods.0 = methods;
     }
 
     /// For what changes the methods as a list.
     pub fn edit_methods<R>(&mut self, edit: impl FnOnce(&mut Vec<MethodDef>) -> R) -> R {
-        edit(&mut self.methods)
+        edit(&mut self.methods.0)
     }
 
     /// The class with `methods` added: what a literal ends with.
