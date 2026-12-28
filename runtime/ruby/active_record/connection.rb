@@ -16,6 +16,11 @@
 # tree and the stdlib on CRuby, as `runtime/tempfile.rb` has it.
 require "securerandom"
 
+module ActiveModel
+  class RangeError < ::RangeError
+  end
+end
+
 module ActiveRecord
   # Not an ivar on each class: Rails' class_attribute is inherited until a subclass sets its own, so the reader walks the ancestors through this table
   module TimestampSwitches
@@ -2835,7 +2840,7 @@ module ActiveRecord
         return value.is_a?(Symbol) ? _enum_where_value(column.to_s, value) : value
       end
       return ActiveSupport.cast_boolean(value) if schema_boolean_columns.include?(column)
-      return value if value.is_a?(Integer)
+      return _in_integer_range(column, value) if value.is_a?(Integer)
       return ActiveSupport.cast_bigint(value) if schema_integer_query_limits.key?(column)
       type = schema_column_types[column]
       return value.strftime("%Y-%m-%d") if type == :date && value.is_a?(Time)
@@ -2866,9 +2871,17 @@ module ActiveRecord
       return adapter.escape_value(ActiveSupport.cast_boolean(text)) if schema_boolean_columns.include?(column)
       return adapter.escape_value(_cast_other_text(column, text)) unless schema_integer_query_limits.key?(column)
       cast = IntegerKeyCast.parse(text)
-      return adapter.escape_value(cast.value) if cast.valid
+      return adapter.escape_value(_in_integer_range(column, cast.value)) if cast.valid
       return adapter.escape_value(nil) if ActiveSupport.blank?(text)
-      text.to_i == 0 ? adapter.escape_value(0) : adapter.escape_value(text)
+      text.to_i == 0 ? adapter.escape_value(0) : adapter.escape_value(_in_integer_range(column, text.to_i))
+    end
+
+    # Not left to the database: SQLite keeps a number past eight bytes as a float.
+    def self._in_integer_range(column, value)
+      limit = schema_integer_query_limits[column]
+      return value if limit.nil?
+      return value if value.bit_length < limit * 8
+      raise ActiveModel::RangeError, "#{value} is out of range for ActiveModel::Type::Integer with limit #{limit} bytes"
     end
 
     # A text for a column of neither text, number nor flag: a float reads its number, and a blank is no value.
@@ -2876,7 +2889,31 @@ module ActiveRecord
       type = schema_column_types[column]
       return ActiveSupport.cast_float(text) if type == :float
       return nil if (type == :date || type == :datetime || type == :time) && ActiveSupport.blank?(text)
+      return ActiveSupport.cast_db_time(text) if type == :datetime
+      return _cast_date_text(text) if type == :date
       text
+    end
+
+    # Not through Date: a Spinel tree carries it only for an app that reads one.
+    def self._cast_date_text(text)
+      return text if text.match?(/\A\d{4}-\d\d-\d\d\z/) && _civil_date?(text)
+      parts = text.match(/\A\s*(\d{4,})[-\/.](\d\d?)[-\/.](\d\d?)(?!\d)/)
+      parts = text.match(/\A\s*(\d{4})(\d\d)(\d\d)(?!\d)/) if parts.nil?
+      unless parts.nil?
+        day = "#{parts[1]}-#{parts[2].to_s.rjust(2, "0")}-#{parts[3].to_s.rjust(2, "0")}"
+        return _civil_date?(day) ? day : nil
+      end
+      ActiveSupport.civil_date_from_text(text)
+    end
+
+    def self._civil_date?(text)
+      year = text[0, text.length - 6].to_i
+      month = text[-5, 2].to_i
+      day = text[-2, 2].to_i
+      return false if month < 1 || month > 12 || day < 1
+      leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+      days = month == 2 ? (leap ? 29 : 28) : ([4, 6, 9, 11].include?(month) ? 30 : 31)
+      day <= days
     end
 
     # Not in base.rb: a block here would put one on every strict target's runtime.

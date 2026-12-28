@@ -1094,12 +1094,12 @@ pub(crate) fn mailer_translates(app: &App, lc: &crate::dialect::LibraryClass) ->
         }
         seen.push(id.to_string());
         let Some(m) = modules.get(id) else { return false };
-        defines_t(m) || m.includes.iter().any(|i| module_defines_t(i.0.as_str(), modules, defines_t, seen))
+        defines_t(m) || m.includes().any(|i| module_defines_t(i.0.as_str(), modules, defines_t, seen))
     }
     let mut current = Some(lc);
     for _ in 0..32 {
         let Some(c) = current else { return false };
-        if defines_t(c) || c.includes.iter().any(|i| module_defines_t(i.0.as_str(), &modules, &defines_t, &mut Vec::new())) {
+        if defines_t(c) || c.includes().any(|i| module_defines_t(i.0.as_str(), &modules, &defines_t, &mut Vec::new())) {
             return false;
         }
         let Some(parent) = c.parent.as_ref().map(|p| p.0.as_str().trim_start_matches("::")) else { return false };

@@ -110,7 +110,7 @@ pub(super) fn as_declared<'a>(lc: &'a LibraryClass, app: &crate::App) -> std::bo
     if let Cow::Owned(untyped) = with_module_self_params_untyped(&lc, app) {
         lc = Cow::Owned(untyped);
     }
-    if let Cow::Owned(untyped) = with_helper_views_untyped(&lc, app) {
+    if let Cow::Owned(untyped) = with_views_untyped(&lc) {
         lc = Cow::Owned(untyped);
     }
     let held = crate::ingest::held_types(app, lc.name.0.as_str());
@@ -248,8 +248,9 @@ fn with_module_self_params_untyped<'a>(
     std::borrow::Cow::Owned(out)
 }
 
-/// Not `ActionView::Base` where a helper hands its `self` on (`view = self`): emitted, that `self` is the helper module.
-fn with_helper_views_untyped<'a>(lc: &'a LibraryClass, app: &crate::App) -> Cow<'a, LibraryClass> {
+/// Not `ActionView::Base`, which nothing emitted is: a helper's `self` and what `ActionController::Base.helpers` answers
+/// are modules.
+fn with_views_untyped<'a>(lc: &'a LibraryClass) -> Cow<'a, LibraryClass> {
     fn holds_view(ty: &Ty) -> bool {
         match ty {
             Ty::Class { id, .. } => id.0.as_str() == "ActionView::Base",
@@ -260,26 +261,7 @@ fn with_helper_views_untyped<'a>(lc: &'a LibraryClass, app: &crate::App) -> Cow<
     let of_view = |m: &MethodDef| {
         matches!(&m.signature, Some(Ty::Fn(f)) if holds_view(&f.ret) || f.params.iter().any(|p| holds_view(&p.ty)))
     };
-    // Not a walk of the helpers for every class: few have such a slot.
     if !lc.methods.iter().any(of_view) {
-        return Cow::Borrowed(lc);
-    }
-    fn hands_self_on(e: &Expr) -> bool {
-        if matches!(&*e.node, ExprNode::SelfRef) {
-            return true;
-        }
-        let receiver = match &*e.node {
-            ExprNode::Send { recv: Some(recv), .. } if matches!(&*recv.node, ExprNode::SelfRef) => Some(std::ptr::from_ref(recv)),
-            _ => None,
-        };
-        let mut found = false;
-        e.node.for_each_child(&mut |c| found = found || (Some(std::ptr::from_ref(c)) != receiver && hands_self_on(c)));
-        found
-    }
-    let handed = app.library_classes.iter().filter(|h| app.helper_modules.contains(&h.name)).flat_map(|h| &h.methods).any(|m| {
-        hands_self_on(&m.body) || m.params.iter().filter_map(|p| p.default.as_ref()).any(hands_self_on)
-    });
-    if !handed {
         return Cow::Borrowed(lc);
     }
     let mut out = lc.clone();
@@ -405,10 +387,10 @@ fn render_class(
         }
     }
 
-    for inc in &lc.includes {
+    for inc in lc.includes() {
         writeln!(s, "{body_pad}include {}", type_name(inc.0.as_str(), &segments)).unwrap();
     }
-    if !lc.includes.is_empty() && !lc.methods.is_empty() {
+    if lc.has_includes() && !lc.methods.is_empty() {
         writeln!(s).unwrap();
     }
 

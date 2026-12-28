@@ -319,7 +319,7 @@ fn from_opening(app: &App, declared: &crate::det::HashSet<String>, target: &Clas
         }
         for c in app.library_classes.iter().filter(|c| c.name == current) {
             pending.extend(c.parent.iter().cloned());
-            pending.extend(c.includes.iter().cloned());
+            pending.extend(c.includes().cloned());
         }
     }
     None

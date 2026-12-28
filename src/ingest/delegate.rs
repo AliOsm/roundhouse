@@ -67,7 +67,7 @@ pub fn lower_delegates(app: &mut crate::App, resolver: &crate::analyze::ConstRes
             .iter()
             .find(|class| class.name == concern)
         {
-            pending.extend(class.includes.iter().cloned());
+            pending.extend(class.includes().cloned());
         }
     }
 
@@ -240,7 +240,12 @@ fn lower_library_class_delegates(
                 while let Some(name) = pending.pop() { if !seen.insert(name.clone()) { continue; }
                     for class in app.library_classes.iter().filter(|class| class.name == name) {
                         if class.methods.iter().any(|method| method.receiver == MethodReceiver::Class && method.name.as_str() == "new") { return None; }
-                        for (parent, span) in class.includes.iter().zip(&class.include_spans).chain(class.parent.iter().map(|parent| (parent, &class.parent_span))) {
+                        for (parent, span) in class.include_entries().map(|include| (&include.module, &include.span)).chain(class.parent.iter().map(|parent| (parent, &class.parent_span))) {
+                            // A pass's include has no source to resolve from; a module the app holds is followed by its name.
+                            if span.is_synthetic() && app.library_classes.iter().any(|module| module.name == *parent) {
+                                pending.push(parent.clone());
+                                continue;
+                            }
                             pending.push(resolver.namespace(*span, &parent.0.as_str().split("::").map(crate::ident::Symbol::from).collect::<Vec<_>>())?.clone());
                         }
                     }
@@ -360,7 +365,7 @@ fn record_synthesis_failure(delegates: &[Delegation], diags: &[crate::diagnostic
 /// whole app; a single-class caller can just extend its own `methods`
 /// with the result).
 pub(crate) fn expand_delegates_in_class(lc: &mut LibraryClass) -> Vec<MethodDef> {
-    let enumerable = lc.includes.iter().any(|m| m.0.as_str() == "Enumerable");
+    let enumerable = lc.includes().any(|m| m.0.as_str() == "Enumerable");
     expand_delegates_with(lc, enumerable, None, |_| true)
 }
 
@@ -410,7 +415,7 @@ fn includes_enumerable(
     }
     let Some(lc) = classes.first.get(name.0.as_str()) else { return false };
     let unseen = |m: &crate::ident::ClassId| !classes.known.contains(m.0.as_str());
-    lc.includes.iter().any(|m| m.0.as_str() == "Enumerable" || unseen(m) || includes_enumerable(classes, m, seen))
+    lc.includes().any(|m| m.0.as_str() == "Enumerable" || unseen(m) || includes_enumerable(classes, m, seen))
         || lc.parent.as_ref().is_some_and(|p| includes_enumerable(classes, p, seen))
 }
 

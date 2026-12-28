@@ -29,9 +29,9 @@ pub(crate) fn add_many(app: &mut App) {
     let enumerable = |m: &crate::ident::ClassId| m.0.as_str().trim_start_matches("::") == "Enumerable";
     let wants = |lc: &crate::dialect::LibraryClass| {
         !lc.is_module
-            && lc.includes.iter().any(|m| enumerable(m))
+            && lc.includes().any(|m| enumerable(m))
             && !own_many(lc)
-            && !lc.includes.iter().any(|m| !enumerable(m) && named(m))
+            && !lc.includes().any(|m| !enumerable(m) && named(m))
             && !lc.parent.as_ref().is_some_and(|p| named(p))
     };
     if !app.library_classes.iter().any(wants) {

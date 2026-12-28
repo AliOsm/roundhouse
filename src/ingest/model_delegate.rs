@@ -71,7 +71,7 @@ pub(crate) fn lower_model_delegates(app: &mut crate::App) {
             .map(|class| {
                 (
                     class.name.clone(),
-                    (class.methods.as_slice(), class.includes.as_slice()),
+                    (class.methods.as_slice(), class.cloned_includes()),
                 )
             })
             .collect();
@@ -254,7 +254,7 @@ fn inherited_associations<'a>(
 fn inherited_reader_targets(
     model: &Model,
     models_by_name: &HashMap<ClassId, &Model>,
-    concern_methods: &HashMap<ClassId, (&[MethodDef], &[ClassId])>,
+    concern_methods: &HashMap<ClassId, (&[MethodDef], Vec<ClassId>)>,
 ) -> HashSet<String> {
     let mut names = HashSet::default();
     let mut seen_models = HashSet::default();
@@ -479,7 +479,7 @@ fn accepts_zero_args(method: &MethodDef) -> bool {
 
 fn included_concern_method_bodies(
     model: &Model,
-    concern_methods: &HashMap<ClassId, (&[MethodDef], &[ClassId])>,
+    concern_methods: &HashMap<ClassId, (&[MethodDef], Vec<ClassId>)>,
 ) -> Vec<Expr> {
     let mut pending = crate::analyze::model_includes(model);
     let mut methods = Vec::new();
@@ -582,7 +582,7 @@ fn append_concern_surface(
     let Some(class) = library_classes.get(concern) else {
         return;
     };
-    for include in &class.includes {
+    for include in class.includes() {
         append_concern_surface(include, library_classes, seen, surface);
     }
     add_method_definitions(&class.methods, surface);

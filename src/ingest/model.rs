@@ -673,6 +673,9 @@ fn ingest_registered_model(
         .superclass()
         .map(|n| super::util::node_span(&n, file))
         .unwrap_or_default();
+    if table_decl.is_some() && !parent_span.is_synthetic() {
+        super::sources::note_table_name(parent_span);
+    }
     let parent = model_bases
         .resolve_class_superclass(&scope, &nesting, &class)
         .map(|resolved| ClassId(Symbol::from(model_bases.emit_superclass(&resolved))));
@@ -7178,6 +7181,7 @@ fn unrolled_association(expr: &Expr, owner: &ClassId) -> Option<crate::dialect::
             scope: None,
             autosave: autosave.unwrap_or(false),
             validate: validate.unwrap_or(false),
+            unvalidated: validate == Some(false),
             primary_key: primary_key.as_deref().map(Symbol::from),
             inverse_of: inverse_of.as_deref().map(Symbol::from),
         }),
@@ -7777,6 +7781,7 @@ fn parse_association(
             scope,
             autosave: autosave.unwrap_or(false),
             validate: validate.unwrap_or(false),
+            unvalidated: validate == Some(false),
             primary_key: primary_key.as_deref().map(Symbol::from),
             inverse_of: inverse_of.as_deref().map(Symbol::from),
         }),
