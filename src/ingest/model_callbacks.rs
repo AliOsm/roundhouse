@@ -532,6 +532,10 @@ pub(super) fn expand_job_callbacks(app: &mut crate::App) {
                     continue;
                 };
                 for target in targets {
+                    // Not twice: ActiveSupport drops the earlier of two that name one method.
+                    if let Target::Method(name) = &target {
+                        chain.retain(|l| l.kind != kind || !matches!(&l.target, Target::Method(earlier) if earlier == name));
+                    }
                     let link = Link { kind, target, condition: condition.clone() };
                     if prepend { chain.insert(0, link) } else { chain.push(link) }
                 }

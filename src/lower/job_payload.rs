@@ -482,8 +482,16 @@ fn plan_params(
     }
     for p in &keywords {
         let mut codec: Option<Codec> = None;
+        let nil_default = p.default.as_ref().is_some_and(|d| matches!(&*d.node, ExprNode::Lit { value: Literal::Nil }));
         for site in sites {
             match site.keywords.iter().find(|(n, _)| n == &p.name) {
+                // Not `nil`'s type either, given where nil is the default.
+                Some((_, Some(ty))) if nil_default && matches!(ty, Ty::Nil) => {}
+                Some((_, Some(Ty::Union { variants }))) if nil_default && variants.contains(&Ty::Nil) => {
+                    for ty in variants.iter().filter(|v| !matches!(v, Ty::Nil)) {
+                        codec = join_codec(p, codec, ty)?;
+                    }
+                }
                 Some((_, Some(ty))) => codec = join_codec(p, codec, ty)?,
                 Some((_, None)) => return Err(gap(Some(&p.name), "an argument's type is unknown".to_string())),
                 None if p.default.is_none() => return Err(gap(Some(&p.name), "a call site omits a required keyword".to_string())),
@@ -1581,6 +1589,8 @@ pub fn registry_source_with_broadcasts(
                     let key = ruby_str(p.name.as_str());
                     let read = read_expr(&p.codec, &format!("ActiveJob::Arguments.keyword_args(args, {key}), 0"));
                     let value = match &p.default {
+                        // Not read as its type: a job object writes the nil its caller passed, or took by default.
+                        Some(default) if default == "nil" => format!("(ActiveJob::Arguments.keyword_present?(args, {key}) ? {read} : nil)"),
                         Some(default) => format!("(ActiveJob::Arguments.keyword_given?(args, {key}) ? {read} : {default})"),
                         None => read,
                     };

@@ -3929,6 +3929,7 @@ end
     });
     skip_non_locale_segments(&mut app, &lone_segments, implicit.as_deref())?;
     super::locale_templates::merge(&mut app, implicit.as_deref());
+    super::variant_templates::merge(&mut app);
 
     // `sig/**/*.rbs` — user-authored RBS sidecars for app code the
     // Rails conventions can't fully type on their own. Recursively
@@ -4193,17 +4194,13 @@ end
     let written: HashSet<(crate::ident::ClassId, Option<crate::ident::ClassId>)> =
         app.models.iter().filter(|m| !bodiless(m)).map(|m| (m.name.clone(), m.parent.clone())).collect();
     // Not lost with the opening: `self.table_name =` leaves the body as it is read, and the last one run is the model's.
-    let named_table = |m: &crate::dialect::Model| {
-        super::sources::path_of(m.parent_span.file)
-            .and_then(|path| super::sources::with_text(&path, |text| text.contains("self.table_name")))
-            .unwrap_or(false)
-    };
-    let tables: Vec<_> = app
-        .models
-        .iter()
-        .filter(|m| bodiless(m) && written.contains(&(m.name.clone(), m.parent.clone())) && named_table(m))
-        .map(|m| (m.name.clone(), m.table.clone(), m.attributes.clone()))
-        .collect();
+    let mut tables: Vec<(crate::ident::ClassId, crate::ident::TableRef, crate::ty::Row)> = Vec::new();
+    for m in app.models.iter().filter(|m| bodiless(m) && written.contains(&(m.name.clone(), m.parent.clone()))) {
+        let last = app.models.iter().rfind(|o| o.name == m.name && super::sources::names_its_table(o.parent_span));
+        if let Some(last) = last.filter(|_| !tables.iter().any(|(name, ..)| *name == m.name)) {
+            tables.push((m.name.clone(), last.table.clone(), last.attributes.clone()));
+        }
+    }
     app.models.retain(|m| !(bodiless(m) && written.contains(&(m.name.clone(), m.parent.clone()))));
     for (name, table, attributes) in tables {
         for m in app.models.iter_mut().filter(|m| m.name == name) {
@@ -14535,6 +14532,7 @@ fn walk_erb<V: Vfs + ?Sized>(
                 // `<action>_css`, same naming answer.
                 if stem.ends_with(".html")
                     || !stem.contains('.')
+                    || format.is_some_and(|f| super::variant_templates::variant_of(f).is_some())
                     || matches!(
                         format,
                         Some("turbo_stream" | "svg" | "text" | "json" | "js" | "pdf" | "csv" | "txt" | "css" | "md")

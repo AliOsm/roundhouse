@@ -84,8 +84,9 @@ fn rewrite(e: &mut Expr, calls: &[(&str, &str)], shadowed: bool, scheduled: &mut
 fn polls_for_tasks<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> bool {
     let Ok(source) = vfs.read(&dir.join("config").join("queue.yml")) else { return false };
     String::from_utf8_lossy(&source).lines().any(|line| {
-        line.trim_start().strip_prefix("dynamic_tasks_enabled:").is_some_and(|value| {
-            !matches!(value.split('#').next().unwrap_or_default().trim(), "" | "false" | "no" | "off")
+        // Not only at the line's start: `scheduler: { dynamic_tasks_enabled: true }`.
+        line.split('#').next().unwrap_or_default().split_once("dynamic_tasks_enabled:").is_some_and(|(_, value)| {
+            !matches!(value.split([',', '}']).next().unwrap_or_default().trim(), "" | "false" | "no" | "off")
         })
     })
 }

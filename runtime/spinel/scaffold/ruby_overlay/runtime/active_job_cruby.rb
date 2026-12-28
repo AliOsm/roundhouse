@@ -503,11 +503,14 @@ module ActiveJob
         %i[before around after].each do |kind|
           (own && own.key?(:"#{kind}_#{stage}") ? own[:"#{kind}_#{stage}"] : []).each do |cb|
             place = cb[:opts][:prepend] ? [0, -depth[klass], -cb[:at]] : [1, depth[klass], cb[:at]]
-            written << [place, kind, cb]
+            written << [place, kind, cb, [depth[klass], cb[:at]]]
           end
         end
         klass = klass.superclass
       end
+      # Not twice: ActiveSupport drops the earlier of two that name one method, a superclass's included.
+      named, rest = written.partition { |_, _, cb, _| cb[:filter].is_a?(Symbol) }
+      written = rest + named.group_by { |_, kind, cb, _| [kind, cb[:filter]] }.map { |_, same| same.max_by(&:last) }
       written.sort_by(&:first).map { |_, kind, cb| [kind, cb] }
     end
 
