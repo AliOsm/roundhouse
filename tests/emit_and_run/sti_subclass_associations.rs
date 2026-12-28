@@ -79,8 +79,12 @@ fn an_association_that_is_not_read_whole_is_reported() {
         ("a has_many of its own", "  def self.has_many(name, **options) = nil\n  has_many :photos, dependent: :destroy\n"),
         ("a scope from elsewhere", "  has_many :photos, SCOPE, dependent: :destroy\n"),
     ] {
-        let app = app().write("app/models/item_run.rb", "class ItemRun\nend\n").write("app/models/concerns/showing.rb", "module Showing\n  def photos = Photo.all\nend\n");
-        let app = app.write("app/models/concerns/shown.rb", "module Shown\n  include Showing\nend\n");
+        // The modules only where the case is about them: a reader in one declines any `photos`.
+        let mut app = app().write("app/models/item_run.rb", "class ItemRun\nend\n");
+        if what.starts_with("a reader from") {
+            app = app.write("app/models/concerns/showing.rb", "module Showing\n  def photos = Photo.all\nend\n");
+            app = app.write("app/models/concerns/shown.rb", "module Shown\n  include Showing\nend\n");
+        }
         if !app.write("app/models/ticket_item.rb", &class(body)).emit(roundhouse::project::BuildTarget::Ruby).1.join("\n").contains("has_many") {
             silent.push(what);
         }
