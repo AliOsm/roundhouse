@@ -382,13 +382,60 @@ puts JSON.generate([responses, ConcernController.cache_store.read("rate-limit:co
 "#, serde_json::json!([[[200,"ok"],[403,"concern"]],2]));
 }
 
+/// The caller a method names counts apart from the others, as Rails' `by.is_a?(Symbol) ? send(by) : …` has it.
+#[test]
+fn a_method_named_by_the_key_limits_each_caller() {
+    let run = emit_and_run::real_blog()
+        .write(
+            "app/controllers/keyed_controller.rb",
+            r#"class KeyedController < ActionController::Base
+  rate_limit to: 2, within: 60, by: :caller_key, with: :refused
+
+  def index
+    head :ok
+  end
+
+  private
+
+  def caller_key
+    params[:key]
+  end
+
+  def refused
+    head :forbidden
+  end
+end
+"#,
+        )
+        .edit("config/routes.rb", "Rails.application.routes.draw do", "Rails.application.routes.draw do\n  get \"/keyed\", to: \"keyed#index\"")
+        .run_ruby(
+            r##"
+require "stringio"
+statuses = %w[a a a b].map do |key|
+  Main.run_rack({ "REQUEST_METHOD" => "GET", "PATH_INFO" => "/keyed", "QUERY_STRING" => "key=#{key}", "HTTP_HOST" => "test.host", "REMOTE_ADDR" => "127.0.0.1", "rack.input" => StringIO.new("") })[0].to_i
+end
+raise statuses.inspect unless statuses == [200, 200, 403, 200]
+"##,
+        );
+    run.assert_passes();
+}
+
+/// `check` without `--continue` collects no survey, and the guard is gone from the output all the same.
+#[test]
+fn a_limit_left_out_is_reported_without_a_survey() {
+    let warnings = emit_and_run::real_blog()
+        .edit("app/controllers/articles_controller.rb", "class ArticlesController < ApplicationController", "class ArticlesController < ApplicationController\n  rate_limit to: 3, within: 60, bogus: true")
+        .ingest_warnings();
+    assert!(warnings.iter().any(|w| w.contains("`rate_limit`")), "{warnings:?}");
+}
+
 #[test]
 fn unsupported_options_keep_explicit_gaps_without_losing_supported_siblings() {
     use roundhouse::dialect::ControllerBodyItem;
     use roundhouse::ingest::{ingest_app_from_tree, survey};
     use std::collections::HashMap;
     use std::path::PathBuf;
-    for option in ["with: handler", "with: :'not-a-method'", "store: @store", "by: :identity", "scope: scope_for_limits", "name: computed_name", "bogus: true"] {
+    for option in ["with: handler", "with: :'not-a-method'", "store: @store", "by: :'not-a-method'", "scope: scope_for_limits", "name: computed_name", "bogus: true"] {
         let source = format!(r#"class ProbeController < ActionController::API
   rate_limit to: 3, within: 60, {option}
   rate_limit to: 10, within: 60, name: "supported-sibling"
