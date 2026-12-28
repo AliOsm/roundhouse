@@ -51,6 +51,10 @@ module ActiveRecord
       EMPTY_SCHEMA_SYMBOLS
     end
 
+    def self.schema_integer_enum_columns
+      EMPTY_SCHEMA_SYMBOLS
+    end
+
     def self.schema_column_types
       EMPTY_SCHEMA_HASH
     end

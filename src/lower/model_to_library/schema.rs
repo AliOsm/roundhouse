@@ -1223,6 +1223,10 @@ pub(super) fn push_schema_methods(
             });
         }
         push_schema_integer_query_limits(methods, model, table);
+        let integer_enum = |c: &Column| ty_of_column(&c.col_type) == Ty::Int && model.enums.contains_key(&c.name) && enum_arrays(model, c).is_some();
+        if table.columns.iter().any(integer_enum) {
+            push_schema_symbol_list(methods, owner, "schema_integer_enum_columns", table, integer_enum);
+        }
         push_schema_decimal_scales(methods, model, table);
         push_decimal_value(methods, model, table);
         push_schema_uuid_query_columns(methods, model, table);

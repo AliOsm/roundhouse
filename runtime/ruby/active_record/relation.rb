@@ -845,13 +845,20 @@ module ActiveRecord
     # whole (`where(options: ["a"])` under `type: Array`) and a column's own
     # Hash: each is an equality, and Rails seeds it as given.
     # No list is written: `@scope_attributes` is replaced, never changed.
-    def merge_seedable_scope(hash)
+    # `nested` conditions stand under the model's own table, where Rails
+    # reads a Hash's key as a table's name and not as an alias.
+    def merge_seedable_scope(hash, nested = false)
       hash.each do |key, val|
         name = condition_column(key)
-        if val.is_a?(Hash) && !own_column?(name)
-          # Conditions on the model's own table seed as its columns do, on another none.
-          merge_seedable_scope(val) if name == @table
-          next
+        if val.is_a?(Hash)
+          name = key.to_s if nested
+          unless own_column?(name)
+            # Conditions on the model's own table seed as its columns do, on another none.
+            merge_seedable_scope(val, true) if name == @table
+            next
+          end
+          # (an empty Hash is blank to an enum's writer; it refuses another)
+          val = nil if val.empty? && integer_enum?(name)
         end
         name = name.delete_prefix("#{@table}.") if name.start_with?("#{@table}.")
         whole = coded_column?(name) && @model._coded_forces_equality(name, val)
@@ -5694,7 +5701,9 @@ module ActiveRecord
         # its primary key here, not every column.
         "#{qcol} IN (#{val.to_subquery_sql})"
       elsif val.is_a?(Array)
-        return hash_list_predicate(col, qcol, val) if own_column?(own) && holds_hash?(val) && integer_query_limit(own) == 0
+        if own_column?(own) && holds_hash?(val) && integer_query_limit(own) == 0 && !integer_enum?(own)
+          return declared_integer?(own) ? integer_list_predicate(qcol, val, 8) : hash_list_predicate(col, qcol, val)
+        end
         enum_column?(own) ? enum_list_predicate(own, qcol, val) : list_predicate(col, qcol, val)
       elsif val.is_a?(Range)
         range_predicate(qcol, val)
@@ -5731,7 +5740,8 @@ module ActiveRecord
     end
 
     # A Hash compared with a column: the text an hstore or a json column stores for it. An integer column casts it to
-    # nil, as Rails does. Any other stores no Hash, and one there raises rather than leave the condition out.
+    # nil, as Rails does, and an enum over one reads that nil as `IS NULL`. Any other stores no Hash, and one there
+    # raises rather than leave the condition out.
     # SQLite compares that text, so the keys' order counts there; PostgreSQL compares an hstore or a jsonb by its pairs.
     def hash_predicate(col, qcol, val)
       name = col.to_sym
@@ -5741,7 +5751,8 @@ module ActiveRecord
       if type == :json || type == :jsonb || @model.schema_json_coder_columns.include?(name)
         return "#{qcol} = #{bind_literal(ActiveSupport::JSON.encode_without_escape(val))}"
       end
-      return "#{qcol} = NULL" if integer_query_limit(col) > 0
+      return "#{qcol} IS NULL" if integer_enum?(col)
+      return "#{qcol} = NULL" if integer_query_limit(col) > 0 || declared_integer?(col)
       raise TypeError, "can't quote Hash"
     end
 
@@ -6074,6 +6085,15 @@ module ActiveRecord
 
     def enum_column?(col)
       !col.include?(".") && @model.schema_enum_columns.include?(col.to_sym)
+    end
+
+    def integer_enum?(col)
+      !col.include?(".") && @model.schema_integer_enum_columns.include?(col.to_sym)
+    end
+
+    # `attribute :code, :integer` over a column of another type, which `schema_enum_columns` lists too.
+    def declared_integer?(col)
+      enum_column?(col) && integer_column?(col) && !integer_enum?(col)
     end
 
     # An Array on an enum column, cast element by element as Rails'

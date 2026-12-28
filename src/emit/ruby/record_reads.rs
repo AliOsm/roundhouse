@@ -17,7 +17,7 @@ use crate::span::Span;
 use crate::ty::Ty;
 
 /// The class-level lists of column names a record's reads consult.
-const NAME_LISTS: [&str; 11] = [
+const NAME_LISTS: [&str; 12] = [
     "schema_columns",
     "schema_attribute_api_names",
     "schema_attribute_api_casting_names",
@@ -29,6 +29,7 @@ const NAME_LISTS: [&str; 11] = [
     "schema_enum_columns",
     "schema_uuid_query_columns",
     "schema_json_coder_columns",
+    "schema_integer_enum_columns",
 ];
 
 /// Class-level schema lookup Hashes whose bodies are pure symbol/literal Hash literals.
