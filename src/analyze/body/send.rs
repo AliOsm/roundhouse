@@ -1818,11 +1818,16 @@ impl<'a> BodyTyper<'a> {
                 break None;
             }
             let Some(cls) = self.classes().get(cid) else { break None };
-            if let Some(s) = cls
-                .instance_methods
-                .get(&lookup_name)
-                .or_else(|| cls.class_methods.get(&lookup_name))
-            {
+            if let Some(s) = cls.instance_methods.get(&lookup_name) {
+                if cls.from_keyword_instance_methods.contains(&lookup_name) {
+                    return;
+                }
+                break Some(s);
+            }
+            if let Some(s) = cls.class_methods.get(&lookup_name) {
+                if cls.from_keyword_class_methods.contains(&lookup_name) {
+                    return;
+                }
                 break Some(s);
             }
             current_id = cls.parent.as_ref();
