@@ -95,3 +95,22 @@ fn a_read_in_another_opening_counts_and_the_job_serializes_what_it_was_given() {
         .run_ruby("ActiveJob.register_drain\nSelfKick.go\nActiveJob.drain\nraise SelfTrail.lines.inspect unless SelfTrail.lines == [\"[\\\"low\\\", 36, [7]]\"]\n")
         .assert_passes();
 }
+
+/// `perform` changes its arguments and enqueues the job again: what goes is what they are now, as in Rails.
+const AGAIN: &str = "ActiveJob.register_drain\nSelfKick.go\nActiveJob.drain\nraise SelfTrail.lines.inspect unless SelfTrail.lines == [\"1k\", \"2k\", \"3k\"]\n";
+
+fn again() -> emit_and_run::Overlay {
+    app("class SelfKick\n  def self.go = CountingJob.perform_later(1, note: \"k\")\nend\n")
+        .write("app/jobs/counting_job.rb", "class CountingJob < ApplicationJob\n  def perform(n, note: \"d\")\n    SelfTrail.add(\"#{n}#{note}\")\n    return if n > 2\n    arguments[0] = n + 1\n    enqueue\n  end\nend\n")
+}
+
+#[test]
+fn a_job_enqueued_again_carries_its_changed_arguments() {
+    again().run_ruby(AGAIN).assert_passes();
+}
+
+#[test]
+#[ignore = "requires the Spinel toolchain"]
+fn a_job_enqueued_again_carries_its_changed_arguments_on_spinel() {
+    again().run_spinel_with_db(AGAIN).assert_passes();
+}

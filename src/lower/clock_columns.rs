@@ -74,7 +74,7 @@ pub(crate) fn is_fixture_text(value: &Expr) -> bool {
 
 /// Not left silent: a target without the runtime would keep the value's own day, and show it in UTC in any zone.
 pub fn refusals(app: &App, target: &str) -> Vec<Diagnostic> {
-    let columns: Vec<(&ClassId, Vec<&Symbol>)> = app
+    let mut columns: Vec<(&ClassId, Vec<&Symbol>)> = app
         .models
         .iter()
         .filter_map(|m| {
@@ -85,6 +85,15 @@ pub fn refusals(app: &App, target: &str) -> Vec<Diagnostic> {
         .collect();
     if columns.is_empty() {
         return Vec::new();
+    }
+    // Not the models alone: an STI subclass is a library class, on its parent's table.
+    let parents = app.class_parents();
+    for lc in &app.library_classes {
+        let times = crate::app::class_ancestors(&parents, lc.name.0.as_str())
+            .find_map(|up| columns.iter().find(|(name, _)| name.0.as_str() == up).map(|(_, times)| times.clone()));
+        if let Some(times) = times {
+            columns.push((&lc.name, times));
+        }
     }
     let mut walk = Walk { columns, zoned: crate::emit::ruby::app_presents_time_zoned(app), target, out: Vec::new() };
     super::for_each_owned_hook_body_ref(app, &mut |owner, body| walk.visit(body, owner));
@@ -161,7 +170,8 @@ impl<'a> Walk<'a> {
     fn on_its_day(&self, value: &Expr, owner: Option<&ClassId>) -> bool {
         match &*value.node {
             ExprNode::Lit { value: Literal::Nil } => true,
-            ExprNode::Lit { value: Literal::Str { value } } => value.len() == 26 && value.starts_with("2000-01-01 ") && stored_text(value).is_some(),
+            // Not in another zone, where Rails reads the text as the zone's.
+            ExprNode::Lit { value: Literal::Str { value } } => !self.zoned && value.len() == 26 && value.starts_with("2000-01-01 ") && stored_text(value).is_some(),
             ExprNode::Array { elements, .. } => elements.iter().all(|e| self.on_its_day(e, owner)),
             ExprNode::Send { recv: Some(r), method, args, .. } if matches!(method.as_str(), "utc" | "gm") => {
                 matches!(&*r.node, ExprNode::Const { path } if path.last().is_some_and(|s| s.as_str() == "Time"))

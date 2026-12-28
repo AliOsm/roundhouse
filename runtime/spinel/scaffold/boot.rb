@@ -82,6 +82,7 @@ require_relative "runtime/active_support_duration"
 # Blank-predicate helper for receivers `src/lower/blank.rs` had no static
 # type to ground on. Before anything that can hold a `present?` site.
 require_relative "runtime/active_support_ext"
+require_relative "runtime/active_support_object_json"
 require_relative "runtime/active_support_calendar"
 require_relative "runtime/active_model_validator"
 require_relative "runtime/active_model_name"

@@ -904,6 +904,13 @@ module ActiveJob
             raw_args = cur
             raw_kwargs = {}
           end
+        elsif @_rh_claimed_job_data && @arguments.is_a?(Array)
+          # Not the JSON a performing job was read from: `perform` may have changed the arguments it enqueues again.
+          @arguments_json = nil
+          keywords = (method(:perform).super_method || method(:perform)).parameters.any? { |kind, _| %i[key keyreq keyrest].include?(kind) }
+          if keywords && @arguments.last.is_a?(Hash)
+            @arguments = @arguments[0...-1] + [Hash.ruby2_keywords_hash(@arguments.last)]
+          end
         elsif @arguments.is_a?(Array) && !@arguments.empty? && self.class.rh_has_lifecycle_hooks?
           # Not trusted after a callback: a change inside a nested Hash leaves `@arguments` equal to its shallow copy.
           @arguments_json = nil

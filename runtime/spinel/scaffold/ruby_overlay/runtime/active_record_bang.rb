@@ -1651,7 +1651,7 @@ module ActiveRecord
       ignored = ignored_columns
       reset = @__cruby_column_names_reset ||
         (respond_to?(:__cruby_table_reset?) && respond_to?(:table_name) && __cruby_table_reset?(table_name))
-      if !reset && respond_to?(:schema_columns) && !(cols = schema_columns).empty?
+      if !reset && respond_to?(:schema_columns) && method(:schema_columns).owner != ActiveRecord::Base.singleton_class && !(cols = schema_columns).empty?
         names = (@__cruby_schema_column_names ||= cols.map(&:to_s).freeze)
         return ignored.empty? ? names : names.reject { |name| ignored.include?(name) }.freeze
       end
@@ -1897,41 +1897,78 @@ module ActiveRecord
       pair.nil? ? attributes[key] : pair[0]
     end
 
-    # Schema column defaults read via `PRAGMA table_info` directly on the raw
-    # DB handle (avoiding SQL notification pollution) so newly created records
-    # diff `saved_changes` against the table's defaults, matching Rails'
-    # ActiveRecord::Dirty.
+    # Schema column defaults read directly on the raw DB handle (avoiding SQL
+    # notification pollution) so newly created records diff `saved_changes`
+    # against the table's defaults, matching Rails' ActiveRecord::Dirty.
     def self._rh_column_defaults
       return @__rh_column_defaults if instance_variable_defined?(:@__rh_column_defaults) && !@__rh_column_defaults.nil?
       return {} unless respond_to?(:table_name) && table_name && !table_name.empty?
-      return {} unless defined?(Db) && Db.respond_to?(:current_dbh)
-      dbh = Db.current_dbh
-      return {} if dbh.nil?
+      return {} unless defined?(Db)
 
-      quoted = ActiveRecord::Base.connection.quote(table_name.to_s)
-      rows = dbh.execute("PRAGMA table_info(#{quoted})")
+      conn = ActiveRecord::Base.connection
+      pg = conn.respond_to?(:postgresql_adapter?) && conn.postgresql_adapter?
+      col_rows = if pg
+        return {} unless Db.respond_to?(:current_conn)
+        pg_conn = Db.current_conn
+        return {} if pg_conn.nil?
+        raw_pg = pg_conn.client
+        return {} if raw_pg.nil?
+        # Do not issue a catalog query on an aborted PG transaction.
+        return {} if defined?(PG::PQTRANS_INERROR) && raw_pg.respond_to?(:transaction_status) && raw_pg.transaction_status == PG::PQTRANS_INERROR
+        sql = "SELECT a.attname, pg_catalog.format_type(a.atttypid, a.atttypmod), " \
+              "pg_catalog.pg_get_expr(ad.adbin, ad.adrelid) " \
+              "FROM pg_catalog.pg_attribute a " \
+              "JOIN pg_catalog.pg_class c ON a.attrelid = c.oid " \
+              "JOIN pg_catalog.pg_namespace n ON c.relnamespace = n.oid " \
+              "LEFT JOIN pg_catalog.pg_attrdef ad ON a.attrelid = ad.adrelid AND a.attnum = ad.adnum " \
+              "WHERE #{conn.pg_table_filter(table_name)} AND a.attnum > 0 AND NOT a.attisdropped " \
+              "ORDER BY a.attnum"
+        res = raw_pg.exec(sql)
+        extracted = []
+        begin
+          res.ntuples.times do |i|
+            extracted << [res.getvalue(i, 0), res.getvalue(i, 1), res.getvalue(i, 2)]
+          end
+        ensure
+          res.clear if res.respond_to?(:clear)
+        end
+        extracted
+      else
+        return {} unless Db.respond_to?(:current_dbh)
+        dbh = Db.current_dbh
+        return {} if dbh.nil?
+        quoted = conn.quote(table_name.to_s)
+        dbh.execute("PRAGMA table_info(#{quoted})").map { |row| [row[1], row[2], row[4]] }
+      end
+
       col_types = respond_to?(:schema_column_types) ? schema_column_types : {}
       json_cols = respond_to?(:schema_json_coder_columns) ? schema_json_coder_columns : []
       defaults = {}
-      rows.each do |row|
-        col = row[1].to_s
-        raw = row[4]
+      col_rows.each do |col_raw, type_raw, raw|
+        col = col_raw.to_s
         next if raw.nil?
-        raw_s = raw.to_s.strip
-        next if raw_s.upcase == "NULL"
-        unquoted = if raw_s.length >= 2 && ((raw_s.start_with?("'") && raw_s.end_with?("'")) || (raw_s.start_with?('"') && raw_s.end_with?('"')))
-          raw_s[1..-2].gsub("''", "'")
+        unquoted = if pg
+          ActiveRecord::Connection.parse_pg_column_default(raw)
         else
-          raw_s
+          raw_s = raw.to_s.strip
+          next if raw_s.upcase == "NULL"
+          if raw_s.length >= 2 && ((raw_s.start_with?("'") && raw_s.end_with?("'")) || (raw_s.start_with?('"') && raw_s.end_with?('"')))
+            raw_s[1..-2].gsub("''", "'")
+          else
+            raw_s
+          end
         end
+        next if unquoted.nil?
         col_sym = col.to_sym
         ctype = col_types[col_sym]
-        sql_type = row[2].to_s.downcase
-        val = if ctype == :boolean || sql_type.include?("bool")
+        sql_type = type_raw.to_s.downcase
+        val = if sql_type.end_with?("[]")
+          unquoted == "{}" ? [] : next
+        elsif ctype == :boolean || sql_type.include?("bool")
           !%w[0 false f off no].include?(unquoted.downcase)
         elsif ctype == :integer || sql_type.include?("int")
           unquoted.to_i
-        elsif ctype == :float || ctype == :decimal || sql_type.include?("real") || sql_type.include?("float") || sql_type.include?("dec")
+        elsif ctype == :float || ctype == :decimal || sql_type.include?("real") || sql_type.include?("float") || sql_type.include?("dec") || sql_type.include?("numeric") || sql_type.include?("double")
           unquoted.to_f
         elsif ctype == :json || json_cols.include?(col_sym) || sql_type.include?("json")
           begin
@@ -3632,7 +3669,11 @@ module ActiveRecord
     end
 
     def raw_connection
-      bound_pool = defined?(@__rh_pool) && @__rh_pool ? @__rh_pool : Db.active_db_pool
+      bound_pool = if defined?(@__rh_pool) && @__rh_pool
+        @__rh_pool
+      elsif defined?(::Db) && ::Db.respond_to?(:active_db_pool)
+        ::Db.active_db_pool
+      end
       if bound_pool.nil? && defined?(::Db) && ::Db.respond_to?(:connection_slot) && ::Db.connection_slot(false) >= 0
         raise NotImplementedError, "raw_connection is not carried in an app that routes by role and shard"
       end

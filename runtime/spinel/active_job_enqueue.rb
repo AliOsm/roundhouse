@@ -110,7 +110,8 @@ module ActiveJob
     # Not written when the job is built: what a callback, or the caller, changes in the arguments before the enqueue counts.
     def arguments_json
       json = @arguments_json
-      return json unless json.nil?
+      # Not the JSON a performing job was read from: `perform` may have changed the arguments it enqueues again.
+      return json unless json.nil? || @arguments_taken == true
       args = @arguments
       last = args.last
       if last.is_a?(Hash) && JobRegistry.keywords?(self.class.name.to_s)

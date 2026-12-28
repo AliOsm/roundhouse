@@ -964,7 +964,7 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
     // `ActiveSupport::JSON` — Rails' coder, in `runtime/ruby/
     // active_support_ext.rb` (the ruby family and spinel). `encode`
     // answers the document; `decode` whatever the document holds.
-    register_stdlib_class(classes, "ActiveSupport::JSON", &[
+    register_stdlib_class(classes, "ActiveSupport::JSON", &[("jsonable", Ty::Untyped), 
         ("encode", Ty::Str),
         ("encode_without_escape", Ty::Str),
         ("decode", Ty::Untyped),
