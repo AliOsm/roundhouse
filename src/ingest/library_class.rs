@@ -958,7 +958,6 @@ fn ingest_library_classes_impl(
                     }
                 }
                 let (mut own_constants, mut file_values) = (HashSet::default(), HashSet::default());
-                let first_class_constant = class.constant_count();
                 for stmt in program.statements().body().iter() {
                     let Some(write) = stmt.as_constant_path_write_node() else { continue };
                     let Some(mut path) = static_constant_path(&write.target().as_node()) else { continue };
@@ -1008,10 +1007,6 @@ fn ingest_library_classes_impl(
                     }
                     class.ran.insert(reopening.ran.into_statements());
                 }
-                let count = class.constant_count();
-                if let Some(crate::dialect::LibraryClassOrigin::DataDefine { class_constant_start, .. }) = &mut class.origin {
-                    *class_constant_start = (first_class_constant < count).then_some(first_class_constant);
-                }
                 class.methods.sort_by_key(|method| method.name_span.start);
                 let factory_body = file_data_declaration(&statement).and_then(|(_, call)| call.block())
                     .and_then(|block| block.as_block_node()).and_then(|block| block.body());
@@ -1019,8 +1014,7 @@ fn ingest_library_classes_impl(
                     visibility::validate_data(body, file, &class.methods, &class.name)?;
                 }
                 admitted_data_values.insert(class.name.0.to_string(), statement.location().end_offset() as u32);
-                for (index, (name, value)) in class.constants().enumerate() {
-                    if !class.data_class_constant(index) { continue; }
+                for (name, value) in class.constants().filter(|(_, value)| !value.cold().top_level) {
                     if !data_constant_value(value, &class, !file_values.contains(&value.span.start), &admitted_data_values) {
                         let err = IngestError::Unsupported { file: file.into(), message: "Data constant initializer is not a literal or a constructor call".into() };
                         super::error_site::note(&err, value.span.start as usize, value.span.end as usize);
@@ -1105,15 +1099,9 @@ fn ingest_library_classes_impl(
         super::file_constant_hoist::ensure_safe(file, &file_constants, &out, &factories)?;
         if let Some(host) = out.first_mut().or_else(|| factories.first_mut()) {
             for (_, value) in &mut file_constants {
-                crate::expr::ExprCold::update(&mut value.cold, |cold| cold.file_level = true);
+                crate::expr::ExprCold::update(&mut value.cold, |cold| cold.top_level = true);
             }
-            if let Some(crate::dialect::LibraryClassOrigin::DataDefine { class_constant_start: Some(start), .. }) = &mut host.origin {
-                // It counts the constants ahead of the class's own.
-                *start += file_constants.len();
-                host.ran.prepend_constants(file_constants);
-            } else {
-                host.ran.add_constants(file_constants);
-            }
+            host.ran.add_constants(file_constants);
         }
     }
     if file_level {
@@ -1410,8 +1398,11 @@ fn data_class(statement: &ruby_prism::Node<'_>, scope: Option<&ClassId>, file: &
         }
     }
     let visibility = Visibility::resolve_data(body().as_ref(), file, &owner)?;
-    let DeclBody { includes, mut ran, methods, constants, mut unknown_calls, class_body_calls: _, class_attributes: _, noted: _, conditional_definitions } =
+    let DeclBody { includes, mut ran, methods, mut constants, mut unknown_calls, class_body_calls: _, class_attributes: _, noted: _, conditional_definitions } =
         walk_decl_body_with_visibility(body(), &owner, file, DeclBodyMode::Instance, &visibility)?;
+    for (_, value) in &mut constants {
+        crate::expr::ExprCold::update(&mut value.cold, |cold| cold.top_level = true);
+    }
     take_class_ivar_initializers(&mut unknown_calls).into_iter().for_each(|write| ran.take(write));
     for call in &mut unknown_calls {
         if matches!(&*call.node, ExprNode::Send { method, .. }
@@ -1426,7 +1417,6 @@ fn data_class(statement: &ruby_prism::Node<'_>, scope: Option<&ClassId>, file: &
         origin: Some(crate::dialect::LibraryClassOrigin::DataDefine {
             members,
             span: super::util::node_span(&call.as_node(), file),
-            class_constant_start: None,
             superclass_of: None,
         }),
         conditional_definitions,
@@ -2851,7 +2841,6 @@ fn data_superclass(owner: &ClassId, node: &ruby_prism::Node<'_>, file: &str) -> 
     let origin = crate::dialect::LibraryClassOrigin::DataDefine {
         members: data_members(&call)?,
         span: super::util::node_span(node, file),
-        class_constant_start: None,
         superclass_of: Some(owner.0.clone()),
     };
     Some(struct_library_class(ClassId(Symbol::from(format!("{}Data", owner.0.as_str()))), Vec::new(), origin))

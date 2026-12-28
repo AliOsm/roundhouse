@@ -1452,11 +1452,11 @@ impl LibraryClass {
         self.ran.constants()
     }
 
-    /// The constants the file wrote outside the class (`ExprCold::file_level`),
+    /// The top-level constants the class only hosts (`ExprCold::top_level`),
     /// then the class's own, each in run order: of one name, the last is the
     /// one the class's code finds.
     pub fn constants_own_last(&self) -> impl Iterator<Item = &(Symbol, Expr)> + '_ {
-        let of = |file: bool| self.constants().filter(move |(_, value)| value.cold().file_level == file);
+        let of = |top: bool| self.constants().filter(move |(_, value)| value.cold().top_level == top);
         of(true).chain(of(false))
     }
 
@@ -1635,10 +1635,6 @@ impl LibraryClass {
         }
     }
 
-    pub(crate) fn data_class_constant(&self, index: usize) -> bool {
-        matches!(&self.origin, Some(LibraryClassOrigin::DataDefine { class_constant_start: Some(start), .. }) if index >= *start)
-    }
-
     pub(crate) fn data_constructor_visibility(&self) -> Option<Span> {
         self.data_define()?;
         self.ran.calls().find(|call| {
@@ -1784,8 +1780,6 @@ pub enum LibraryClassOrigin {
     DataDefine {
         members: Vec<Symbol>,
         span: Span,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        class_constant_start: Option<usize>,
         /// The full path of `X` when this is the generated base of a
         /// `class X < Data.define(:a, :b)`, as `StructSuperclass`'s `owner`.
         #[serde(default, skip_serializing_if = "Option::is_none")]

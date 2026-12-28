@@ -17007,7 +17007,7 @@ fn emit_library_class_decl_inner(
     let render_constants = |s: &mut String, which: &[usize]| {
         for &i in which {
             let (cname, value) = constants[i];
-            let own = lc.data_class_constant(i);
+            let own = !value.cold().top_level;
             let scope = if data_block && !own { "::" } else { "" };
             nested.borrow_mut().write_expr(s, depth, lc, value);
             let rendered = if own { super::emit_expr(value) } else { super::emit_expr(&top_level(value)) };
