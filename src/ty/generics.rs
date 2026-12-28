@@ -2,7 +2,7 @@
 //! the type, including through nested containers and the method registry.
 
 use super::{ClassParams, Ty};
-use crate::dialect::LibraryClass;
+use crate::dialect::{LibraryClass, MethodDef, MethodReceiver};
 use crate::ident::ClassId;
 use std::sync::Arc;
 
@@ -34,6 +34,36 @@ impl crate::dialect::MethodDef {
 }
 
 impl LibraryClass {
+    /// The emitters look up parameter lists by name. Keep the instance
+    /// entry for a typed value receiver even when a singleton method has
+    /// the same name. Only colliding pairs need a separate lookup key.
+    pub(crate) fn parameter_keys(
+        methods: &[MethodDef],
+    ) -> impl Iterator<Item = (&MethodDef, std::borrow::Cow<'_, str>)> {
+        use std::borrow::Cow;
+        let mut instances = crate::det::HashSet::default();
+        if methods
+            .iter()
+            .any(|m| m.signature.as_ref().is_some_and(Ty::contains_class_param))
+        {
+            instances.extend(
+                methods
+                    .iter()
+                    .filter(|m| m.receiver == MethodReceiver::Instance)
+                    .map(|m| m.name.clone()),
+            );
+        }
+        methods.iter().map(move |m| {
+            let name = m.name.as_str();
+            let key = if m.receiver == MethodReceiver::Class && instances.contains(&m.name) {
+                Cow::Owned(format!("self.{name}"))
+            } else {
+                Cow::Borrowed(name)
+            };
+            (m, key)
+        })
+    }
+
     pub fn class_params(&self) -> Option<&Arc<ClassParams>> {
         self.methods
             .iter()

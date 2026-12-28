@@ -471,7 +471,7 @@ pub fn emit_library_class(lc: &LibraryClass) -> String {
     // the body has a guard `return`, wrap it in `run { }` and emit
     // `return@run`.
     if let Some(m) = init {
-        begin_method(&m.body);
+        begin_method(&m.body, false);
         set_param_names(m.params.iter().map(|p| camel(p.name.as_str())).collect());
         set_returns_unit(true);
         let has_return = body_has_return(&m.body);
@@ -762,10 +762,10 @@ fn synth_inherited_finders(t: &str, present: &HashSet<String>) -> String {
 /// Register every method's parameter names under `receiver.method` for the
 /// kwargs-vs-map call-site decision (see `expr::METHOD_PARAMS`).
 fn register_params_for(receiver: &str, methods: &[MethodDef]) {
-    for m in methods {
+    for (m, key) in LibraryClass::parameter_keys(methods) {
         register_method_params(
             receiver,
-            m.name.as_str(),
+            &key,
             m.params.iter().filter(|p| m.name.as_str() != "initialize"
                 || matches!(p.ty_kind(), crate::ty::ParamKind::Keyword { .. }))
                 .map(|p| camel(p.name.as_str())).collect(),
@@ -774,7 +774,7 @@ fn register_params_for(receiver: &str, methods: &[MethodDef]) {
             Some(Ty::Fn(sig)) => sig.params.as_slice(),
             _ => &[],
         };
-        register_method_param_tys(receiver, m.name.as_str(), params);
+        register_method_param_tys(receiver, &key, params);
     }
 }
 
@@ -1044,7 +1044,7 @@ fn emit_method(m: &MethodDef, modifier: &str) -> String {
         }
     };
 
-    begin_method(&m.body);
+    begin_method(&m.body, m.receiver == MethodReceiver::Class);
     set_param_names(m.params.iter().map(|p| camel(p.name.as_str())).collect());
     // A `Unit` method's guard `return nil` emits a bare `return`.
     set_returns_unit(!returns_value);

@@ -226,6 +226,8 @@ pub(super) fn emit_send(
         };
         ctx.generic_classes.get(class)?.get(method).cloned()
     });
+    let class_key = class_alias.as_ref().map(|_| format!("self.{method}"));
+    let effective_method = class_key.as_deref().unwrap_or(&effective_method);
     let rewritten_method = class_alias.map(|name| super::util::sanitize_ident(&name)).unwrap_or(rewritten_method);
     let args_s: Vec<String> = args.iter().map(emit_expr).collect();
     // Free functions / module functions (Inflector.pluralize → bare
@@ -371,7 +373,7 @@ pub(super) fn emit_send(
         let mut coerced: Vec<String> = args
             .iter()
             .enumerate()
-            .map(|(i, a)| coerce_arg_for_class_method(&effective_method, i, a))
+            .map(|(i, a)| coerce_arg_for_class_method(effective_method, i, a))
             .collect();
         // Trailing default-arg pad for sibling class-method calls that
         // omit a param carrying a source-level default. Ruby
@@ -385,9 +387,9 @@ pub(super) fn emit_send(
         // keeps Keyword params, so the trailing `skip_pipeline` slot is
         // present; the range is empty (a no-op) when the caller already
         // supplies every positional.
-        if let Some(param_tys) = current_class_method_param_tys(&effective_method) {
+        if let Some(param_tys) = current_class_method_param_tys(effective_method) {
             for i in coerced.len()..param_tys.len() {
-                match omitted_arg(super::class_method_param_default(&effective_method, i), &param_tys[i]) {
+                match omitted_arg(super::class_method_param_default(effective_method, i), &param_tys[i]) {
                     Some(d) => coerced.push(d),
                     None => break,
                 }
@@ -416,7 +418,7 @@ pub(super) fn emit_send(
         let mut out: Vec<String> = args
             .iter()
             .enumerate()
-            .map(|(i, a)| coerce_arg_for_class_method(&effective_method, i, a))
+            .map(|(i, a)| coerce_arg_for_class_method(effective_method, i, a))
             .collect();
         // Trailing default-arg pad for AC::Base controller shims —
         // Ruby `head :sym` (no kwargs) and `head :sym, content_type:`
@@ -427,9 +429,9 @@ pub(super) fn emit_send(
         // (`HashMap::new()` for trailing opts). Without this padding,
         // 1-arg `self.head(:not_found)` sites trip E0061 once the shim
         // signature gains the kwargs param to absorb 2-arg calls.
-        if let Some(arity) = dispatch::controller_shim_arity(&effective_method) {
+        if let Some(arity) = dispatch::controller_shim_arity(effective_method) {
             for i in out.len()..arity {
-                if let Some(pt) = dispatch::controller_shim_method_param_ty(&effective_method, i) {
+                if let Some(pt) = dispatch::controller_shim_method_param_ty(effective_method, i) {
                     if let Some(d) = super::util::synth_default_for_ty(&pt) {
                         out.push(d);
                     } else {
@@ -447,9 +449,9 @@ pub(super) fn emit_send(
         // previously only padded controller shims, so lock!'s bare
         // reload call emitted zero-arg against a one-arg rust sig
         // (Full-val compare(rust) E0061).
-        if let Some(param_tys) = current_class_method_param_tys(&effective_method) {
+        if let Some(param_tys) = current_class_method_param_tys(effective_method) {
             for i in out.len()..param_tys.len() {
-                match omitted_arg(super::class_method_param_default(&effective_method, i), &param_tys[i]) {
+                match omitted_arg(super::class_method_param_default(effective_method, i), &param_tys[i]) {
                     Some(d) => out.push(d),
                     None => break,
                 }
@@ -457,6 +459,7 @@ pub(super) fn emit_send(
         }
         out
     } else if let Some(class) = registered_receiver(r, method) {
+        let method = class_key.as_deref().unwrap_or(method);
         // Hand-written runtime sigs first (Db, Broadcasts), then the
         // cross-LC global registry keyed by (ClassName, method). No
         // current-class fallback: that table ignores the Const path, so

@@ -75,6 +75,7 @@ thread_local! {
     /// `new(attrs)` (a companion factory like `Base.create`) resolves to
     /// the Kotlin constructor `Base(attrs)`. Empty for object/module emit.
     static CURRENT_CLASS: RefCell<String> = const { RefCell::new(String::new()) };
+    static CLASS_SIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Class hierarchy: simple class name → (parent simple name, instance
     /// member names). Populated by a pre-scan of every runtime + model class
     /// before any model renders, so a subclass can mark `override` on the
@@ -241,8 +242,27 @@ pub(super) fn register_method_param_tys(receiver: &str, method: &str, params: &[
     });
 }
 
-fn method_params_lookup(receiver: &str, method: &str) -> Option<HashSet<String>> {
-    METHOD_PARAMS.with(|m| m.borrow().get(&format!("{receiver}.{}", camel(method))).cloned())
+fn class_side_call(recv: Option<&Expr>) -> bool {
+    match recv.map(|r| &*r.node) {
+        Some(ExprNode::Const { .. }) => true,
+        None | Some(ExprNode::SelfRef) => CLASS_SIDE.with(|c| c.get()),
+        _ => false,
+    }
+}
+
+// Both the keyword names and the storage types must come from the same
+// Ruby method, including self.foo and implicit foo in a companion.
+fn parameter_entry<'a, T>(
+    table: &'a HashMap<String, T>, receiver: &str, method: &str, class_side: bool,
+) -> Option<&'a T> {
+    if class_side && let Some(entry) = table.get(&format!("{receiver}.{}", camel(&format!("self.{method}")))) {
+        return Some(entry);
+    }
+    table.get(&format!("{receiver}.{}", camel(method)))
+}
+
+fn method_params_lookup(receiver: &str, method: &str, class_side: bool) -> Option<HashSet<String>> {
+    METHOD_PARAMS.with(|m| parameter_entry(&m.borrow(), receiver, method, class_side).cloned())
 }
 
 /// Resolve the callee's parameter names for a `recv.method` (or self-send)
@@ -253,10 +273,10 @@ fn method_params_for(recv: Option<&Expr>, method: &str) -> Option<HashSet<String
     match recv.map(|r| &*r.node) {
         Some(ExprNode::Const { path }) => {
             let name = type_name(&path.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("::"));
-            method_params_lookup(&name, method)
+            method_params_lookup(&name, method, true)
         }
         None | Some(ExprNode::SelfRef) => {
-            method_params_up_chain(CURRENT_CLASS.with(|c| c.borrow().clone()), method)
+            method_params_up_chain(CURRENT_CLASS.with(|c| c.borrow().clone()), method, class_side_call(recv))
         }
         // Typed value receiver — `@controller.render("err", status:
         // :unprocessable_entity)` in a test body. The annotation names
@@ -267,7 +287,7 @@ fn method_params_for(recv: Option<&Expr>, method: &str) -> Option<HashSet<String
         // framework base's, not the stand-in subclass's.
         _ => match recv.and_then(|r| r.ty.as_ref()) {
             Some(crate::ty::Ty::Class { id, .. }) => {
-                method_params_up_chain(type_name(id.0.as_str()), method)
+                method_params_up_chain(type_name(id.0.as_str()), method, false)
             }
             _ => None,
         },
@@ -276,7 +296,7 @@ fn method_params_for(recv: Option<&Expr>, method: &str) -> Option<HashSet<String
 
 /// Walk `start` up `CLASS_HIERARCHY` looking for a registered parameter
 /// list for `method`. Depth-capped against a malformed cycle.
-fn method_params_up_chain(start: String, method: &str) -> Option<HashSet<String>> {
+fn method_params_up_chain(start: String, method: &str, class_side: bool) -> Option<HashSet<String>> {
     let mut cur = Some(start);
     let mut guard = 0;
     while let Some(c) = cur {
@@ -284,7 +304,7 @@ fn method_params_up_chain(start: String, method: &str) -> Option<HashSet<String>
         if c.is_empty() || guard > 32 {
             break;
         }
-        if let Some(p) = method_params_lookup(&c, method) {
+        if let Some(p) = method_params_lookup(&c, method, class_side) {
             return Some(p);
         }
         cur = CLASS_HIERARCHY.with(|h| h.borrow().get(&c).and_then(|(parent, _)| parent.clone()));
@@ -617,7 +637,8 @@ pub(super) fn set_returns_unit(b: bool) {
 /// Reset per-method local-decl tracking and pre-scan the body for
 /// reassignment counts. Called by `library::emit_method` before the body
 /// is rendered.
-pub(super) fn begin_method(body: &Expr) {
+pub(super) fn begin_method(body: &Expr, class_side: bool) {
+    CLASS_SIDE.with(|c| c.set(class_side));
     let mut counts: HashMap<String, usize> = HashMap::default();
     let mut nil_types: HashMap<String, String> = HashMap::default();
     count_assigns(body, &mut counts, &mut nil_types);
@@ -2537,8 +2558,7 @@ fn method_param_ty(
             break;
         }
         let found = METHOD_PARAM_TYS.with(|m| {
-            m.borrow()
-                .get(&format!("{c}.{}", camel(method)))
+            parameter_entry(&m.borrow(), &c, method, class_side_call(recv))
                 .and_then(|params| {
                     use crate::ty::ParamKind;
                     match slot {

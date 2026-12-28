@@ -619,7 +619,7 @@ fn collect_class_method_param_tys(
 ) -> crate::det::HashMap<String, Vec<Ty>> {
     use crate::ty::ParamKind;
     let mut out = crate::det::HashMap::default();
-    for m in methods {
+    for (m, key) in LibraryClass::parameter_keys(methods) {
         let tys: Vec<Ty> = match m.signature.as_ref() {
             Some(Ty::Fn(fn_ty)) => {
                 let FnTy { params, .. } = &**fn_ty;
@@ -640,7 +640,7 @@ fn collect_class_method_param_tys(
         if m.name.as_str() == "initialize" {
             out.insert("new".to_string(), tys.clone());
         }
-        out.insert(m.name.as_str().to_string(), tys);
+        out.insert(key.into_owned(), tys);
     }
     out
 }
@@ -665,12 +665,12 @@ pub(super) fn source_defaults(m: &MethodDef, class: &LibraryClass) -> Vec<Option
 
 fn collect_class_method_defaults(class: &LibraryClass) -> crate::det::HashMap<String, Vec<Option<Expr>>> {
     let mut out = crate::det::HashMap::default();
-    for m in &class.methods {
+    for (m, key) in LibraryClass::parameter_keys(&class.methods) {
         let defaults = source_defaults(m, class);
         if m.name.as_str() == "initialize" {
             out.insert("new".to_string(), defaults.clone());
         }
-        out.insert(m.name.as_str().to_string(), defaults);
+        out.insert(key.into_owned(), defaults);
     }
     out
 }

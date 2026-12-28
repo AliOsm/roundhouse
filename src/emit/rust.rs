@@ -2544,7 +2544,7 @@ fn collect_global_class_methods(
         // name call across the recv kinds. The downstream caller
         // (emit_send Const-recv arm) picks the entry by method name;
         // it doesn't care about receiver kind.
-        for m in &lc.methods {
+        for (m, key) in LibraryClass::parameter_keys(&lc.methods) {
             if m.mutates_self {
                 out_mutating.insert(m.name.as_str().to_string());
             }
@@ -2587,8 +2587,8 @@ fn collect_global_class_methods(
                 entry.insert("new".to_string(), params.clone());
                 defaults_entry.insert("new".to_string(), defaults.clone());
             }
-            entry.insert(m.name.as_str().to_string(), params);
-            defaults_entry.insert(m.name.as_str().to_string(), defaults);
+            entry.insert(key.to_string(), params);
+            defaults_entry.insert(key.into_owned(), defaults);
         }
     }
 

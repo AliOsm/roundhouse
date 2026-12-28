@@ -228,8 +228,26 @@ fn app_calls(target: roundhouse::project::BuildTarget) -> String {
             "class {name}[T]\n def initialize: ({input}) -> void\n def item: () -> {output}\n"
         );
         if name == "IndexBox" {
-            ruby += " def merge(extra); extra; end\n";
-            rbs += " def merge: (Hash[String,T] extra) -> Hash[String,T]\n";
+            ruby += "
+ def merge(extra); extra; end
+ def self.merge; 7; end
+ def self.other; 8; end
+ def self.copy_map(extra); extra; end
+ def copy_map(extra); extra; end
+ def self.from_self; self.copy_map({'answer' => 42}); end
+ def self.from_bare; copy_map({'answer' => 17}); end
+ def other(extra); extra; end
+";
+            rbs += "
+ def merge: (Hash[String,T] extra) -> Hash[String,T]
+ def self.merge: () -> Integer
+ def self.other: () -> Integer
+ def self.copy_map: (Hash[String,Integer] extra) -> Hash[String,Integer]
+ def copy_map: (Hash[String,T] extra) -> Hash[String,T]
+ def self.from_self: () -> Hash[String,Integer]
+ def self.from_bare: () -> Hash[String,Integer]
+ def other: (Hash[String,T] extra) -> Hash[String,T]
+";
         }
         if name == "Twin" {
             ruby += "
@@ -238,6 +256,8 @@ fn app_calls(target: roundhouse::project::BuildTarget) -> String {
  def replicate; self.class.new(@item); end
  def self.seed; number = 17; new(number); end
  def self.explicit; return self.new(23); end
+ def self.wrap(x); new(x); end
+ def add(n); n + 1; end
  def class_item; 9; end
  def empty?; false; end
  def self.empty?; true; end
@@ -248,6 +268,8 @@ fn app_calls(target: roundhouse::project::BuildTarget) -> String {
  def replicate: () -> Twin[T]
  def self.seed: () -> instance
  def self.explicit: () -> instance
+ def self.wrap: (Integer x) -> instance
+ def add: (Integer n) -> Integer
  def class_item: () -> Integer
  def empty?: () -> bool
  def self.empty?: () -> bool
@@ -263,6 +285,12 @@ fn app_calls(target: roundhouse::project::BuildTarget) -> String {
         dir.join("app/models/article.rb"),
         r#"
 class Article < ActiveRecord::Base
+  def self.probe_wrapped; Twin.wrap(17).item; end
+  def self.probe_add; Twin.new(1).add(3); end
+  def self.probe_self; IndexBox.from_self; end
+  def self.probe_bare; IndexBox.from_bare; end
+  def self.probe_other; IndexBox.new({"a" => 1}).other({"b" => 2}); end
+  def self.probe_singleton; IndexBox.other; end
   def self.probe_merge; IndexBox.new({"a" => 1}).merge({"b" => 2}); end
   def self.probe_predicate; Twin.empty?; end
   def self.probe_copy; Twin.new("test").replicate.item; end
@@ -392,6 +420,12 @@ fn main() {
     assert!(Factory::make().enabled());
     assert_eq!(Factory::new("x".to_string(), false).answer(), 7);
     assert_eq!(Lookup::<i64>::default().lookup(std::collections::HashMap::from([(1, "one".into())]), 1).as_deref(), Some("one"));
+    assert_eq!(probe_wrapped(), 17);
+    assert_eq!(probe_add(), 4);
+    assert_eq!(probe_self()["answer"], 42);
+    assert_eq!(probe_bare()["answer"], 17);
+    assert_eq!(probe_other()["b"], 2);
+    assert_eq!(probe_singleton(), 8);
     assert_eq!(probe_merge()["b"], 2);
     assert!(probe_predicate());
     assert_eq!(probe_copy(), "test");
@@ -481,6 +515,12 @@ end
         r#"
 class Article(val id: Long)
 fun main() {
+    check(probeWrapped() == 17L)
+    check(probeAdd() == 4L)
+    check(probeSelf()["answer"] == 42L)
+    check(probeBare()["answer"] == 17L)
+    check(probeOther()["b"] == 2L)
+    check(probeSingleton() == 8L)
     check(probeMerge()["b"] == 2L)
     check(probePredicate())
     check(probeCopy() == "test")

@@ -169,7 +169,14 @@ pub(crate) fn coerce_arg_for_param_ty(arg: &Expr, param_ty: &crate::ty::Ty) -> S
         ExprNode::Cast { value, .. } => value,
         _ => arg,
     };
-    if let (ExprNode::Hash { entries, .. }, Ty::Hash { .. }) = (&*literal.node, param_ty) {
+    if let (ExprNode::Hash { entries, .. }, Ty::Hash { key, value }) = (&*literal.node, param_ty) {
+        // Even when the inferred map matches the signature, bare string
+        // literals would infer &str keys instead of the callee's String.
+        if key.is_stringish() && literal.ty.as_ref() == Some(param_ty)
+            && !super::super::super::ty::rust_value_shaped(value)
+        {
+            return super::super::literal::render_hash(entries, Some(((**key).clone(), (**value).clone())));
+        }
         if entries.iter().any(|(_, v)| !boxes_as_it_is(v)) || entries.is_empty() {
             if let Some(map) = value_container_literal(literal, param_ty, &emit_expr) {
                 return map;
