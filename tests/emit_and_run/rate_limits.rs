@@ -438,6 +438,24 @@ raise statuses.inspect unless statuses == [200, 429, 200]
     run.assert_passes();
 }
 
+/// Nor the name of a guard the parent runs, or of a method a constant gives `with:`.
+#[test]
+fn a_filter_takes_no_name_its_parent_answers_to() {
+    let run = emit_and_run::real_blog()
+        .write("app/controllers/keyed_parent_controller.rb", "class KeyedParentController < ActionController::Base\n  before_action :rate_limit_2\n\n  private\n\n  def rate_limit\n    head :conflict\n  end\n\n  def rate_limit_2\n    head :forbidden if params[:key] == \"no\"\n  end\nend\n")
+        .write("app/controllers/keyed_controller.rb", "class KeyedController < KeyedParentController\n  REFUSED = :rate_limit\n  rate_limit to: 1, within: 60, by: -> { params[:key] }, with: REFUSED\n\n  def index\n    head :ok\n  end\nend\n")
+        .edit("config/routes.rb", "Rails.application.routes.draw do", "Rails.application.routes.draw do\n  get \"/keyed\", to: \"keyed#index\"")
+        .run_ruby(
+            r##"
+statuses = %w[a a b no].map do |key|
+  Main.run_rack({ "REQUEST_METHOD" => "GET", "PATH_INFO" => "/keyed", "QUERY_STRING" => "key=#{key}", "HTTP_HOST" => "test.host", "REMOTE_ADDR" => "127.0.0.1", "rack.input" => StringIO.new("") })[0].to_i
+end
+raise statuses.inspect unless statuses == [200, 409, 200, 403]
+"##,
+        );
+    run.assert_passes();
+}
+
 /// `check` without `--continue` collects no survey, and the guard is gone from the output all the same.
 #[test]
 fn a_limit_left_out_is_reported_without_a_survey() {

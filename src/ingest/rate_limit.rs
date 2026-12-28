@@ -1032,6 +1032,7 @@ struct HandlerEnv<'a> {
     resolver: &'a crate::analyze::ConstResolver,
     bindings: std::collections::BTreeMap<String, Vec<HandlerBinding>>,
     parents: std::collections::BTreeMap<crate::ident::ClassId, crate::ident::ClassId>,
+    methods: std::collections::BTreeMap<crate::ident::ClassId, Vec<String>>,
     unsafe_qualified_consts: std::collections::BTreeSet<String>,
     unsafe_leaf_consts: std::collections::BTreeSet<String>,
     unsafe_owners: std::collections::BTreeSet<String>,
@@ -1181,6 +1182,10 @@ impl<'a> HandlerEnv<'a> {
             resolver,
             bindings,
             parents,
+            methods: app.library_classes.iter()
+                .map(|c| (c.name.clone(), c.methods.iter().map(|m| m.name.as_str().to_string()).collect()))
+                .chain(app.controllers.iter().map(|c| (c.name.clone(), c.actions().map(|a| a.name.as_str().to_string()).collect())))
+                .collect(),
             unsafe_qualified_consts: tracker.qualified,
             unsafe_leaf_consts: tracker.leaves,
             unsafe_owners: tracker.owners,
@@ -2146,15 +2151,25 @@ fn collect_limits(
     let mut found: Vec<(usize, Limit)> = Vec::new();
     let mut methods: std::collections::BTreeSet<String> = controller.actions()
         .map(|a| a.name.as_str().to_string()).collect();
-    // Nor a method `by:` or `with:` names, which may be a parent's: the filter would call itself.
+    // Nor an ancestor's: this class's filter would run in place of the parent's guard, or call itself as its own `with:`.
+    if let Some(env) = env {
+        let mut ancestor = env.parents.get(&controller.name);
+        let mut seen = std::collections::BTreeSet::new();
+        while let Some(id) = ancestor.filter(|id| seen.insert((*id).clone())) {
+            methods.extend(env.methods.get(id).into_iter().flatten().cloned());
+            ancestor = env.parents.get(id);
+        }
+    }
+    // Nor one `by:` or `with:` names that no class here defines, a gem's or a concern's.
     for item in &controller.body {
         if let ControllerBodyItem::Unknown { expr, .. } = item
             && let ExprNode::Send { recv: None, method, args, .. } = &*expr.node
             && method.as_str() == "rate_limit"
             && let Some(ExprNode::Hash { entries, .. }) = args.first().map(|a| &*a.node)
         {
-            methods.extend(entries.iter().filter_map(|(_, v)| match &*v.node {
-                ExprNode::Lit { value: Literal::Sym { value } } => Some(value.as_str().to_string()),
+            methods.extend(entries.iter().filter_map(|(k, v)| match (&*k.node, &*v.node) {
+                (ExprNode::Lit { value: Literal::Sym { value: key } }, ExprNode::Lit { value: Literal::Sym { value } })
+                    if matches!(key.as_str(), "by" | "with") => Some(value.as_str().to_string()),
                 _ => None,
             }));
         }
@@ -2189,7 +2204,8 @@ fn collect_limits(
         // not collide on the method name; the ordinal keeps them apart.
         let stem = limit.method.clone();
         let mut ordinal = 2;
-        while !methods.insert(limit.method.clone()) {
+        let handlers = format!("{} {}", limit.with_src, limit.key_prelude.as_deref().unwrap_or_default());
+        while handlers.contains(&format!("self.{}()", limit.method)) || !methods.insert(limit.method.clone()) {
             limit.method = format!("{stem}_{ordinal}");
             ordinal += 1;
         }
