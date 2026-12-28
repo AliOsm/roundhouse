@@ -160,6 +160,10 @@ module ActiveJob
       !names.nil? && names.include?(name)
     end
 
+    def self.keyword_present?(args, name)
+      keyword_given?(args, name) && !args[args.length - 1][name].nil?
+    end
+
     # Not nil for a keyword the Hash lacks: a defaulted one is read only behind `keyword_given?`, and a required one is an error in Rails too.
     def self.keyword_args(args, name)
       raise ActiveJob::DeserializationError, deserialize_message("missing keyword " + name) unless keyword_given?(args, name)
@@ -317,7 +321,8 @@ module ActiveJob
     # Rails answers the time in the offset it was written with; this one
     # answers the same instant in UTC.
     def self.parse_time(text)
-      Time.iso8601(text).utc
+      # Not `utc`, which Spinel sends to a Time subclass of the program that defines it (tzinfo's TimeWithOffset).
+      Time.iso8601(text).getutc
     rescue ArgumentError
       raise ActiveJob::DeserializationError, deserialize_message("bad time " + text)
     end

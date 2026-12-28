@@ -673,12 +673,16 @@ fn ingest_registered_model(
         .superclass()
         .map(|n| super::util::node_span(&n, file))
         .unwrap_or_default();
+    if table_decl.is_some() && !parent_span.is_synthetic() {
+        super::sources::note_table_name(parent_span);
+    }
     let parent = model_bases
         .resolve_class_superclass(&scope, &nesting, &class)
         .map(|resolved| ClassId(Symbol::from(model_bases.emit_superclass(&resolved))));
 
     let class_loc = class.location();
     Ok(Some(Model {
+        dependent_guards: Default::default(),
         name: owner,
         parent,
         parent_span,
@@ -7177,6 +7181,7 @@ fn unrolled_association(expr: &Expr, owner: &ClassId) -> Option<crate::dialect::
             scope: None,
             autosave: autosave.unwrap_or(false),
             validate: validate.unwrap_or(false),
+            unvalidated: validate == Some(false),
             primary_key: primary_key.as_deref().map(Symbol::from),
             inverse_of: inverse_of.as_deref().map(Symbol::from),
         }),
@@ -7427,7 +7432,7 @@ fn spelled_lambda_parts<'a>(
 
 /// `where(…).order(…)`: sends down to one with no receiver, the shape an
 /// association reader grafts onto its query.
-fn is_implicit_call_chain(e: &crate::expr::Expr) -> bool {
+pub(super) fn is_implicit_call_chain(e: &crate::expr::Expr) -> bool {
     match &*e.node {
         crate::expr::ExprNode::Send { recv: None, .. } => true,
         crate::expr::ExprNode::Send { recv: Some(inner), .. } => is_implicit_call_chain(inner),
@@ -7776,6 +7781,7 @@ fn parse_association(
             scope,
             autosave: autosave.unwrap_or(false),
             validate: validate.unwrap_or(false),
+            unvalidated: validate == Some(false),
             primary_key: primary_key.as_deref().map(Symbol::from),
             inverse_of: inverse_of.as_deref().map(Symbol::from),
         }),

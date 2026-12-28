@@ -263,7 +263,9 @@ def said_in(lines, last=True):
     errors = [line for line in said_lines if TOOL_ERROR.search(line)]
     # Not before the compiler's lines: a program that was built and then failed its tests has none of them, and its first failure is all there is.
     failures = [line for line in said_lines if re.match(r"FAIL \S+#\S+: ", line)]
-    for found in (at_a_line, c_errors, errors, failures, told):
+    # Not left as "failed": a program that raised before any test of its own ran says only this, the exception with its class at the end.
+    raised = [line for line in said_lines if re.search(r" \((?:[A-Z]\w*::)*[A-Z]\w*\)$", line)]
+    for found in (at_a_line, c_errors, errors, failures, raised, told):
         if found:
             return found[0][:300]
     # Not for a test: its last line is its own, or a warning, and "failed" says more than either.

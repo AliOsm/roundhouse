@@ -10608,7 +10608,7 @@ fn rewrite_helper_calls(
                 let query = crate::lower::controller_to_library::rewrites::route_helper_query_splat_value(last);
                 if !std::ptr::eq(query, last) {
                     Some((
-                        query.clone(),
+                        crate::lower::controller_to_library::rewrites::query_suffix_argument(last, query.clone()),
                         crate::lower::controller_to_library::rewrites::route_helper_query_splat_anchor(last).cloned(),
                     ))
                 } else if let ExprNode::KeywordSplat { value } = &*last.node {
@@ -11369,7 +11369,7 @@ fn url_for_options_of(stem: &str, mut args: Vec<Expr>, owner: Option<Expr>) -> E
         let query = crate::lower::controller_to_library::rewrites::route_helper_query_splat_value(last);
         if !std::ptr::eq(query, last) {
             Some((
-                query.clone(),
+                crate::lower::controller_to_library::rewrites::query_suffix_argument(last, query.clone()),
                 crate::lower::controller_to_library::rewrites::route_helper_query_splat_anchor(last).cloned(),
             ))
         } else if let ExprNode::KeywordSplat { value } = &*last.node {
@@ -17393,8 +17393,13 @@ fn emit_library_class_decl_inner(
             })
             .collect()
     } else {
+        // Not by an inherited runner alone: a declaration of its own that was not read made it none.
+        let runs_callbacks = crate::lower::job_instances::runs_enqueue_callbacks(app, lc)
+            && lc.methods.iter().any(|m| m.name.as_str() == crate::lower::job_instances::CALLBACK_RUNNER);
         for call in &dropped {
-            report_dropped_class_body_call(lc, call);
+            if !(runs_callbacks && crate::ingest::is_enqueue_callback(call)) {
+                report_dropped_class_body_call(lc, call);
+            }
         }
         replayed_class_body_calls_in(lc, app, classes).into_iter().filter(|call| !in_body(call)).collect()
     };

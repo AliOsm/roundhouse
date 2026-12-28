@@ -136,10 +136,40 @@ fn json_column(model: &Model, schema: &Schema, column: &crate::ident::Symbol) ->
     slot.is_store() || (slot.is_json() && !slot.is_serialized() && !slot.is_coded() && !col.array)
 }
 
+/// `store :col, accessors: […], coder: JSON` as the two declarations Rails' `store` makes of it.
+fn split_stores(model: &mut Model) {
+    for at in (0..model.body.len()).rev() {
+        let ModelBodyItem::Unknown { expr, .. } = &mut model.body[at] else { continue };
+        let ExprNode::Send { recv: None, method, args, block: None, .. } = &mut *expr.node else { continue };
+        let ("store", [_, options]) = (method.as_str(), args.as_mut_slice()) else { continue };
+        let ExprNode::Hash { entries, .. } = &mut *options.node else { continue };
+        let named = |k: &Expr, name: &str| matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == name);
+        let Some(keys) = entries.iter().rev().find(|(k, _)| named(k, "accessors")).map(|(_, keys)| keys.clone()) else { continue };
+        let affixes: Vec<_> = entries.iter().filter(|(k, _)| named(k, "prefix") || named(k, "suffix")).cloned().collect();
+        entries.retain(|(k, _)| !["accessors", "prefix", "suffix"].iter().any(|name| named(k, name)));
+        let mut call = expr.clone();
+        let ExprNode::Send { method, args, .. } = &mut *call.node else { continue };
+        *method = crate::ident::Symbol::from("store_accessor");
+        let column = args.swap_remove(0);
+        *args = vec![column, keys];
+        if !affixes.is_empty() {
+            args.push(Expr::new(call.span, ExprNode::Hash { entries: affixes, kwargs: true }));
+        }
+        model.body.insert(at + 1, ModelBodyItem::Unknown { expr: call, leading_comments: Vec::new(), leading_blank_line: false });
+    }
+}
+
 /// Write each expanded declaration's reader and writer into its model, after the declaration that last defines
 /// it. A method the model defines itself keeps its own body, and its `super` calls the store's.
 pub(super) fn expand(app: &mut App) {
     for model in &mut app.models {
+        split_stores(model);
+        // Not the text column's own type: its reader answers the decoded value, as a JSON column's does.
+        for decl in crate::lower::serialize::serialize_decls(model) {
+            if let Some(ty) = model.attributes.fields.get_mut(&decl.column) {
+                *ty = crate::ty::Ty::Untyped;
+            }
+        }
         // From the last declaration back, so a later declaration's accessor replaces an earlier one's and inserting
         // after one leaves the earlier positions as they were.
         let mut defined = std::collections::HashSet::new();
