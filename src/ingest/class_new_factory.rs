@@ -57,7 +57,6 @@ pub(super) fn constant_classes(
         // A block the class-body walk refuses stays a constant, as before.
         let Ok(DeclBody {
             includes,
-            include_spans, include_statements,
              mut ran,
             methods,
             constants,
@@ -68,16 +67,14 @@ pub(super) fn constant_classes(
         else {
             continue;
         };
-        ran.take_calls(unknown_calls);
+        ran.take_walked(constants, includes, unknown_calls);
         out.push((
             name,
             LibraryClass {
                 parent: Some(ClassId(Symbol::from(parent))),
                 parent_span: node_span(&parent_node, file),
-                include_list: crate::dialect::Include::zip(includes, include_spans, include_statements),
                  ran,
                 methods,
-                constants,
                 conditional_definitions,
                 ..LibraryClass::new(id)
             },
@@ -409,7 +406,7 @@ fn collect_const_index(app: &App) -> ConstIndex {
         if let Some(parent) = &lc.parent {
             entry.push(parent.0.as_str().trim_start_matches("::").to_string());
         }
-        for (cname, cexpr) in &lc.constants {
+        for (cname, cexpr) in lc.constants() {
             let qualified = format!("{name}::{}", cname.as_str());
             add_binding_with_prefixes(&mut known_bindings, &qualified);
             assigned_const_paths.insert(qualified);
@@ -704,7 +701,7 @@ pub(super) fn expand_class_method_factories(
     let mut by_spec: Vec<Vec<FactorySpecialization>> = (0..specs.len()).map(|_| Vec::new()).collect();
     for owner_lc in &app.library_classes {
         let owner_str = owner_lc.name.0.as_str();
-        for (const_name, const_expr) in &owner_lc.constants {
+        for (const_name, const_expr) in owner_lc.constants() {
             // Decline materialization if this constant binding has any other write.
             if index
                 .const_write_counts
@@ -1043,7 +1040,7 @@ pub(super) fn expand_class_method_factories(
     if !removed_consts.is_empty() {
         for lc in &mut app.library_classes {
             let owner = lc.name.clone();
-            lc.constants.retain(|(name, expr)| {
+            lc.retain_constants(|(name, expr)| {
                 !removed_consts.contains(&(owner.clone(), name.clone(), expr.span))
             });
         }

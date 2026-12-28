@@ -117,6 +117,14 @@ mod params_inherited_json_app;
 mod params_inherited_json;
 #[path = "support/params_splat_lists_app.rs"]
 mod params_splat_lists_app;
+#[path = "spinel_toolchain/param_value_ops.rs"]
+mod param_value_ops;
+#[path = "support/param_value_ops_app.rs"]
+mod param_value_ops_app;
+#[path = "spinel_toolchain/association_string_options.rs"]
+mod association_string_options;
+#[path = "support/association_string_options_app.rs"]
+mod association_string_options_app;
 #[path = "spinel_toolchain/params_splat_lists.rs"]
 mod params_splat_lists;
 #[path = "support/controller_build_hash_var_app.rs"]
@@ -587,6 +595,14 @@ mod index_with_contract;
 mod interpolated_constantize_app;
 #[path = "spinel_toolchain/interpolated_constantize.rs"]
 mod interpolated_constantize;
+#[path = "support/controller_reader_overrides_app.rs"]
+mod controller_reader_overrides_app;
+#[path = "spinel_toolchain/controller_reader_overrides.rs"]
+mod controller_reader_overrides;
+#[path = "support/names_by_action_app.rs"]
+mod names_by_action_app;
+#[path = "spinel_toolchain/names_by_action.rs"]
+mod names_by_action;
 #[path = "support/built_predicate_send_app.rs"]
 mod built_predicate_send_app;
 #[path = "spinel_toolchain/built_predicate_send.rs"]
@@ -661,6 +677,14 @@ mod action_dispatch_request_put;
 mod action_mailer_smtp;
 #[path = "support/action_mailer_smtp_app.rs"]
 mod action_mailer_smtp_app;
+#[path = "spinel_toolchain/mail_hooks.rs"]
+mod mail_hooks;
+#[path = "support/mail_hooks_app.rs"]
+mod mail_hooks_app;
+#[path = "spinel_toolchain/cache_store_name.rs"]
+mod cache_store_name;
+#[path = "support/cache_store_name_app.rs"]
+mod cache_store_name_app;
 #[path = "spinel_toolchain/after_commit_on_list.rs"]
 mod after_commit_on_list;
 #[path = "support/after_commit_on_list_app.rs"]
@@ -891,6 +915,10 @@ mod rails_nilable_receivers;
 mod zoned_datetime_input_app;
 #[path = "spinel_toolchain/zoned_datetime_input.rs"]
 mod zoned_datetime_input;
+#[path = "support/clock_columns_app.rs"]
+mod clock_columns_app;
+#[path = "spinel_toolchain/clock_columns.rs"]
+mod clock_columns;
 #[path = "support/bigint_string_app.rs"]
 mod bigint_string_app;
 #[path = "spinel_toolchain/bigint_string.rs"]
@@ -921,6 +949,18 @@ mod stdlib_singleton_contract;
 mod sti_has_many;
 #[path = "support/sti_has_many_app.rs"]
 mod sti_has_many_app;
+#[path = "spinel_toolchain/select_alias_forms.rs"]
+mod select_alias_forms;
+#[path = "support/select_alias_forms_app.rs"]
+mod select_alias_forms_app;
+#[path = "spinel_toolchain/class_side_delegate.rs"]
+mod class_side_delegate;
+#[path = "support/class_side_delegate_app.rs"]
+mod class_side_delegate_app;
+#[path = "spinel_toolchain/array_answering_scope.rs"]
+mod array_answering_scope;
+#[path = "support/array_answering_scope_app.rs"]
+mod array_answering_scope_app;
 #[path = "spinel_toolchain/sti_subclass_associations.rs"]
 mod sti_subclass_associations;
 #[path = "support/sti_subclass_associations_app.rs"]
@@ -1594,6 +1634,10 @@ mod erb_util_json_escape_native;
 mod application_message_verifier;
 #[path = "spinel_toolchain/application_message_verifier.rs"]
 mod application_message_verifier_native;
+#[path = "support/temporal_attribute_values_app.rs"]
+mod temporal_attribute_values_app;
+#[path = "spinel_toolchain/temporal_attribute_values.rs"]
+mod temporal_attribute_values;
 #[path = "support/dirty_will_change.rs"]
 mod dirty_will_change_contract;
 #[path = "spinel_toolchain/dirty_will_change.rs"]

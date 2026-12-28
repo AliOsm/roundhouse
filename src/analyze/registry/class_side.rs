@@ -170,7 +170,7 @@ fn declaration_closed(lc: &LibraryClass, declarations: &HashMap<&ClassId, Vec<&L
     // Constant values and `@ivar` writes run in the class body too, outside `LibraryClass::calls`.
     !lc.has_calls()
         && lc.origin.is_none()
-        && lc.constants.iter().all(|(_, value)| !reaches_metaprogramming(value))
+        && lc.constants().all(|(_, value)| !reaches_metaprogramming(value))
         && lc.ran.variables().all(|value| !reaches_metaprogramming(value))
         && lc.includes().all(module_ok)
         && methods_closed(lc)

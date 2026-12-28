@@ -277,7 +277,7 @@ fn lift_fresh_builtin_extends(app: &mut App) {
         app.library_classes.push(LibraryClass {
             parent: Some(ClassId(Symbol::from(base.as_str()))),
             parent_span: site,
-            include_list: vec![crate::dialect::Include { module: ClassId(Symbol::from(module.as_str())), span: site, statement: None }],
+            ran: crate::class_body::ClassBody::of_includes([crate::dialect::Include { module: ClassId(Symbol::from(module.as_str())), span: site }]),
             ..LibraryClass::new(ClassId(Symbol::from(name.as_str())))
         });
     }
@@ -1713,7 +1713,7 @@ fn factories(tm: &crate::dialect::TestModule) -> Vec<Factory> {
         let Some(lc) = tm.inner_classes.iter().find(|c| &c.name == inc) else {
             continue;
         };
-        let constants: Vec<Symbol> = lc.constants.iter().map(|(n, _)| n.clone()).collect();
+        let constants: Vec<Symbol> = lc.constants().map(|(n, _)| n.clone()).collect();
         for m in lc
             .methods
             .iter()

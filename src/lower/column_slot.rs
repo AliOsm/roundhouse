@@ -41,6 +41,7 @@ enum Codec {
 enum Logical {
     Date,
     Time,
+    Clock,
     Duration,
 }
 
@@ -48,7 +49,7 @@ impl Logical {
     fn ty(self) -> Ty {
         match self {
             Logical::Date => Ty::Date,
-            Logical::Time => Ty::Time,
+            Logical::Time | Logical::Clock => Ty::Time,
             Logical::Duration => Ty::Class {
                 id: ClassId(Symbol::from("ActiveSupport::Duration")),
                 args: vec![].into(),
@@ -60,6 +61,7 @@ impl Logical {
         match self {
             Logical::Date => "parse_db_date",
             Logical::Time => "parse_db_time",
+            Logical::Clock => "parse_db_clock",
             Logical::Duration => "parse_db_interval",
         }
     }
@@ -68,27 +70,29 @@ impl Logical {
         match self {
             Logical::Date => "format_db_date",
             Logical::Time => "format_db_time",
+            Logical::Clock => "format_db_clock",
             Logical::Duration => "format_db_interval",
         }
     }
 
-    /// `[]` returns the native value for a date and an interval.
+    /// `[]` returns the native value for a date, a time of day and an interval.
     /// Timestamps stay on stored text.
     fn index_reads_logical(self) -> bool {
-        matches!(self, Logical::Date | Logical::Duration)
+        matches!(self, Logical::Date | Logical::Clock | Logical::Duration)
     }
 
     /// Date and timestamps keep stored text in `attributes`. An
-    /// interval's cast value is the duration Rails puts in the hash.
+    /// interval's cast value is the duration Rails puts in the hash, and a
+    /// time of day its Time.
     fn attributes_read_logical(self) -> bool {
-        matches!(self, Logical::Duration)
+        matches!(self, Logical::Clock | Logical::Duration)
     }
 
     /// Date and time are ISO text. An interval is a whole-second count,
     /// so SQLite `ORDER BY` follows numeric order.
     fn stored_ty(self) -> Ty {
         match self {
-            Logical::Date | Logical::Time => Ty::Str,
+            Logical::Date | Logical::Time | Logical::Clock => Ty::Str,
             Logical::Duration => Ty::Int,
         }
     }
@@ -204,6 +208,20 @@ impl<'a> ColumnSlot<'a> {
         }
     }
 
+    /// [`Self::index_read`] for the Ruby family, where `record[:created_at]` is the Time its reader answers. Not on the
+    /// strict targets: their `[]` and its callers hold the stored text.
+    pub fn ruby_index_read(&self) -> Option<Expr> {
+        match self.codec {
+            Some(Codec::Temporal { logical: Logical::Time }) => {
+                let read = self.temporal_reader(Logical::Time);
+                let ty = read.ty.clone().unwrap_or(Ty::Untyped);
+                // In the app's zone, as the reader presents it.
+                Some(active_support(Span::synthetic(), "present_db", vec![read], ty))
+            }
+            _ => self.index_read(),
+        }
+    }
+
     /// `attributes` decodes JSON and decrypts encrypted columns. Date and
     /// timestamp entries stay stored text. An interval entry is the duration
     /// Rails casts into the hash.
@@ -225,10 +243,11 @@ impl<'a> ColumnSlot<'a> {
             return None;
         };
         let stored = logical.stored_ty();
-        let logical = logical.ty();
+        // Not `Time`: the ruby family's writer is handed a form's String too, which Spinel refuses for a parameter typed so.
+        let logical = if matches!(logical, Logical::Clock) { Ty::Untyped } else { logical.ty() };
         if self.col.nullable {
             Some((
-                Ty::Union { variants: vec![logical, Ty::Nil].into() },
+                if logical == Ty::Untyped { logical } else { Ty::Union { variants: vec![logical, Ty::Nil].into() } },
                 Ty::Union { variants: vec![stored, Ty::Nil].into() },
             ))
         } else {
@@ -792,7 +811,7 @@ pub fn serialize_arel_value(expr: &Expr, column: &ColumnType, nullable: bool) ->
     // Interval text is not yet the stored seconds: `PT1H` and `01:00:00`
     // both have to become `3600`. `format_db_interval` leaves a stored
     // count unchanged. A date or time string is already SQL text.
-    if !matches!(logical, Logical::Duration) {
+    if matches!(logical, Logical::Date | Logical::Time) {
         let method = match expr.ty.as_ref().map(Ty::peel_nilable) {
             Some(Ty::Time) => "format_db_time",
             Some(Ty::Date) => "format_db_date",
@@ -835,6 +854,7 @@ fn temporal_codec(col_type: &ColumnType) -> Option<Codec> {
     match col_type {
         ColumnType::Date => Some(Codec::Temporal { logical: Logical::Date }),
         ColumnType::DateTime | ColumnType::Time => Some(Codec::Temporal { logical: Logical::Time }),
+        ColumnType::Clock => Some(Codec::Temporal { logical: Logical::Clock }),
         ColumnType::Interval => Some(Codec::Temporal { logical: Logical::Duration }),
         _ => None,
     }
@@ -929,6 +949,7 @@ mod tests {
             nil_until_saved: false,
             enum_input_kept: false,
             in_database: None,
+            integer_limit: None,
             primary_key: false,
             generated: None,
             generated_text_compatible: None,

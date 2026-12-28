@@ -117,8 +117,7 @@ pub(super) fn splice(
         let direct = &app.library_classes[i];
         // Collect inherited visibility markers ONLY from modules whose hooks
         // actually execute on this opening, in actual Ruby hook execution order:
-        // source order across `include` statements, reverse argument order within
-        // one `include A, B`, deferred Concern dependencies before the
+        // the includes as they stand, deferred Concern dependencies before the
         // dependent hook, ordinary module-body ancestors entering effective
         // ancestry without replaying their hooks, and DFS when an `included do`
         // block includes another module. Synthetic includes added by plain
@@ -130,21 +129,20 @@ pub(super) fn splice(
         let mut direct_exec: Vec<(ClassId, Option<Span>)> = Vec::new();
         let mut hooks = HookRuns::default();
         {
-            let stmt_first = super::included_hook_includes::include_stmt_first_indices(direct);
             let mut seen_direct: crate::det::HashSet<ClassId> = crate::det::HashSet::default();
             // For a module mentioned more than once, its first execution point wins.
             let mut ordered_indices: Vec<usize> = (0..direct.include_count()).collect();
             ordered_indices.sort_by_key(|&idx| {
                 if let Some(&(trigger_span, trigger_idx, seq)) = hook_include_origins.get(&(i, idx)) {
                     if !trigger_span.is_synthetic() {
-                        (0u8, trigger_span.start, stmt_first[trigger_idx], std::cmp::Reverse(trigger_idx), 1 + seq)
+                        (0u8, trigger_span.start, trigger_idx, 1 + seq)
                     } else {
-                        (1u8, trigger_idx as u32, 0usize, std::cmp::Reverse(0usize), 1 + seq)
+                        (1u8, trigger_idx as u32, 0usize, 1 + seq)
                     }
                 } else if let Some(span) = direct.include_source(idx) {
-                    (0u8, span.start, stmt_first[idx], std::cmp::Reverse(idx), 0usize)
+                    (0u8, span.start, idx, 0usize)
                 } else {
-                    (2u8, u32::MAX, idx, std::cmp::Reverse(0usize), 0usize)
+                    (2u8, u32::MAX, idx, 0usize)
                 }
             });
             let mut direct_at: Vec<usize> = Vec::new();
@@ -489,29 +487,15 @@ fn add_hook_includes(lc: &mut LibraryClass, added: Vec<(ClassId, Span, usize)>) 
     if added.is_empty() {
         return;
     }
-    let firsts = super::included_hook_includes::include_stmt_first_indices(lc);
-    // Spans alone read a hook's `include A, B`, run one by one here, as one statement
-    lc.record_include_statements();
     // From the last one on, so the places ahead stay as they are.
     let mut owners: Vec<usize> = added.iter().map(|(_, _, own)| *own).collect();
     owners.sort_unstable();
     owners.dedup();
     for own in owners.into_iter().rev() {
-        let here = added.iter().filter(|(_, _, o)| *o == own);
-        let at = lc.include_source(own).map_or(u32::MAX, |own| own.end);
-        if firsts[own] < own {
-            // Of `include A, Hooked`, Ruby takes `Hooked` first: its hook's modules go in ahead of `A`
-            for (id, _, _) in here {
-                lc.insert_include_beside(own, id.clone());
-            }
-            continue;
+        // Each right behind the class's own include: behind one of these, its place would be read off another file's span.
+        for (id, span, _) in added.iter().rev().filter(|(_, _, o)| *o == own) {
+            lc.insert_include(own + 1, id.clone(), *span);
         }
-        let mut next = firsts.iter().rposition(|first| *first == firsts[own]).map_or(lc.include_count(), |last| last + 1);
-        for (id, span, _) in here {
-            lc.insert_include(next, id.clone(), *span);
-            next += 1;
-        }
-        crate::class_body::record_at(lc, at);
     }
 }
 

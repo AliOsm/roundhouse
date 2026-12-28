@@ -395,7 +395,7 @@ fn sources(tokens: &[Token], known: &Known<'_>, out: &mut Vec<Source>, merged: &
             at = close + 1;
             match query(inner, known) {
                 Some(columns) => (None, columns),
-                // A joined group, `(visits LEFT JOIN retailers ON (…))`.
+                // A joined group, `(loans LEFT JOIN books ON (…))`.
                 None => {
                     let (mut group, mut shared) = (Vec::new(), Vec::new());
                     sources(inner, known, &mut group, &mut shared);

@@ -936,6 +936,17 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         ("read_multi", Ty::Hash { key: std::sync::Arc::new(Ty::Untyped), value: std::sync::Arc::new(Ty::Untyped) }),
         ("write_multi", Ty::Bool),
     ]);
+    // The name both stores answer to (`is_a?(ActiveSupport::Cache::Store)`), with what each of them and `Rails.cache` has.
+    // Not `new`: Rails' is abstract, and the runtime has the name only (`project::apply_cache_store_name`).
+    register_stdlib_class(classes, "ActiveSupport::Cache::Store", &[], &[
+        ("read", Ty::Untyped),
+        ("write", Ty::Untyped),
+        ("fetch", Ty::Untyped),
+        ("delete", Ty::Untyped),
+        ("exist?", Ty::Bool),
+        ("clear", Ty::Untyped),
+        ("increment", Ty::Untyped),
+    ]);
     let null_store = Ty::Class { id: ClassId(Symbol::from("ActiveSupport::Cache::NullStore")), args: vec![].into() };
     register_stdlib_class(classes, "ActiveSupport::Cache::NullStore", &[
         ("new", null_store),
@@ -1438,6 +1449,7 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         // ledger). Keep extras here — inference needs the readers.
         ("ActionController::ParameterMissing", Some(("param", Ty::Str))),
         ("ActionController::UnpermittedParameters", None),
+        ("ActionController::UnfilteredParameters", None),
         ("ActionController::UnknownFormat", None),
         ("ActionController::BadRequest", None),
         ("ActionController::Redirecting::UnsafeRedirectError", None),
@@ -2500,6 +2512,7 @@ pub(crate) const BUILTIN_BLOCK_VALUE_METHODS: &[(&str, &str)] = &[
     ("MonitorMixin", "synchronize"),
     ("ActiveSupport::Cache::MemoryStore", "fetch"),
     ("ActiveSupport::Cache::NullStore", "fetch"),
+    ("ActiveSupport::Cache::Store", "fetch"),
     ("ActiveSupport::Notifications", "subscribed"),
     ("ActiveJob::Continuable", "step"),
     // rest-client: a verb given a block hands it the response and answers

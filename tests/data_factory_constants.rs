@@ -175,7 +175,7 @@ fn a_data_block_without_a_reopening_keeps_its_existing_constants() {
         let mut app = review_record(source, path, None);
         assert!(errors(&mut app).is_empty());
         let record = app.library_classes.iter().find(|c| c.name.0.as_str() == "Artifact").unwrap();
-        assert!(record.constants.iter().any(|(name, _)| name.as_str() == "VALUE"));
+        assert!(record.constants().any(|(name, _)| name.as_str() == "VALUE"));
     }
 }
 
@@ -562,8 +562,7 @@ end
                 .iter()
                 .any(|class| class.name.0.as_str() == owner
                     && class
-                        .constants
-                        .iter()
+                        .constants()
                         .any(|(name, _)| name.as_str() == constant)),
             "{owner}::{constant} was not ingested"
         );
@@ -994,7 +993,7 @@ fn custom_factory_blocks_are_not_silently_discarded() {
     let source = b"class Owner; State = Data.define(:name) do def label; name; end; LIMIT = 4; end; end";
     let classes = roundhouse::ingest::ingest_library_classes(source, "probe.rb").unwrap();
     let owner = classes.iter().find(|c| c.name.0.as_str() == "Owner").unwrap();
-    assert!(owner.constants.iter().any(|(name, _)| name.as_str() == "LIMIT"), "{:?}", owner.constants);
+    assert!(owner.constants().any(|(name, _)| name.as_str() == "LIMIT"), "{:?}", owner.cloned_constants());
     for block in [
         "def label; name; end; puts 'side effect'",
         "def other.label; 1; end",
@@ -1356,7 +1355,7 @@ fn a_data_define_block_is_the_body_of_its_class() {
     let body = "  OPTIONS = { \"all\" => \"All time\" }.freeze\n\n  def self.find(id) = new(id, nil)\n  def label_text = OPTIONS.fetch(id)\n";
     let mut app = ingest_block(body, "[OPTIONS.size, Timeframe.find(\"all\").label_text]").expect("ingest");
     let class = app.library_classes.iter().find(|lc| lc.name.0.as_str() == "Timeframe").unwrap();
-    assert_eq!(class.constants.len(), 1, "{:?}", class.constants);
+    assert_eq!(class.constant_count(), 1, "{:?}", class.cloned_constants());
     assert_eq!(class.methods.len(), 2, "{:?}", class.methods);
     let errors = errors(&mut app);
     assert!(errors.is_empty(), "{errors:?}");

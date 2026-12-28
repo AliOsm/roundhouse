@@ -666,6 +666,8 @@ pub struct BodyTyper<'a> {
     constant_predicates: Option<&'a HashMap<(ClassId, Symbol), bool>>,
     predicate_bodies: Option<&'a HashMap<(ClassId, Symbol), (Vec<Symbol>, Expr)>>,
     relation_params: Option<&'a crate::analyze::relation_params::RelationParams>,
+    /// Whether any body is typed for the actions that reach it (`action_names`).
+    names_by_action: bool,
     /// What the app stores under each session key (`session_keys`).
     session_key_types: Option<&'a HashMap<String, Ty>>,
     /// [`crate::app::App::ractor_lowered`]: no `Ractor` call is read as written.
@@ -984,6 +986,7 @@ impl<'a> BodyTyper<'a> {
             predicate_bodies: None,
             relation_params: None,
             session_key_types: None,
+            names_by_action: false,
             ractor_lowered: false,
             native_object_extend: false,
             app_defines_as_json: false,
@@ -1239,6 +1242,11 @@ impl<'a> BodyTyper<'a> {
 
     pub(super) fn with_session_key_types(mut self, keys: &'a HashMap<String, Ty>) -> Self {
         self.session_key_types = Some(keys);
+        self
+    }
+
+    pub(super) fn with_names_by_action(mut self, on: bool) -> Self {
+        self.names_by_action = on;
         self
     }
 
@@ -2441,6 +2449,9 @@ impl<'a> BodyTyper<'a> {
     }
 
     fn owns_operator(&self, ty: Option<&Ty>, method: &Symbol, class_object: bool) -> bool {
+        if let Some(inner) = super::singleton_of(ty) {
+            return self.owns_operator(Some(inner), method, true);
+        }
         match ty {
             Some(Ty::Union { variants }) => !variants.is_empty()
                 && variants.iter().all(|ty| self.owns_operator(Some(ty), method, class_object)),
@@ -2988,7 +2999,9 @@ impl<'a> BodyTyper<'a> {
                         arms.push(t);
                     }
                 }
-                for rc in rescues.iter() {
+                // Not the handlers of a lookup that finds its class in every run typed here.
+                let handled = !self.names_by_action || else_branch.is_some() || !crate::analyze::action_names::always_found(body, &ctx.ivar_bindings);
+                for rc in rescues.iter().filter(|_| handled) {
                     if let Some(t) = &rc.body.ty {
                         if !matches!(t, Ty::Bottom) {
                             arms.push(t.clone());
@@ -3190,6 +3203,9 @@ impl<'a> BodyTyper<'a> {
                 let et = self.analyze_expr(expr, ctx);
                 self.block_depth.set(self.block_depth.get() - 1);
                 let ft = self.analyze_expr(fallback, ctx);
+                if self.names_by_action && crate::analyze::action_names::always_found(expr, &ctx.ivar_bindings) {
+                    return et;
+                }
                 union_of(et, ft)
             }
 
@@ -4138,6 +4154,16 @@ impl<'a> BodyTyper<'a> {
                 if block.is_some() && let Some(walk) = send::HashEnumerator::walked_by(recv.as_ref(), method) {
                     return walk.answer(block_ret.unwrap_or_else(unknown));
                 }
+                // Not after `select`: Rails' Parameters raise there, where the Hash emitted for them answers.
+                if block.is_some()
+                    && method.as_str() == "with_index"
+                    && let Some(ExprNode::Send { recv: Some(list), method: each, args: none, block: None, .. }) = recv.as_ref().map(|r| &*r.node)
+                    && each.as_str() == "each"
+                    && none.is_empty()
+                    && let Some(ty) = list.ty.as_ref().filter(|ty| send::is_param_value(ty))
+                {
+                    return ty.clone();
+                }
                 if let Some(t) = recv.as_ref().and_then(|recv| send::literal_array_extreme_ty(recv, method, args, block.is_some())) {
                     return t;
                 }
@@ -4273,6 +4299,9 @@ impl<'a> BodyTyper<'a> {
                     }
                 }
                 let on_self = recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef));
+                if self.names_by_action && on_self && let Some(ty) = crate::analyze::action_names::call_value(&ctx.ivar_bindings, method) {
+                    return ty;
+                }
                 let mut dispatched = send::implicit_self_dispatch(on_self, || {
                     self.dispatch_on(recv_ty.as_ref(), method, block_ret.as_ref(), args, instance_receiver
                         || (receiver_is_instance && matches!(recv_ty.as_ref(), Some(Ty::Union { .. }))))
@@ -4701,6 +4730,14 @@ impl<'a> BodyTyper<'a> {
                 {
                     return Ty::Str;
                 }
+                // Not the classes the literals fit, where the runs that reach this body say which it is.
+                if self.names_by_action
+                    && matches!(dispatched, Ty::Var { .. } | Ty::Untyped)
+                    && matches!(method.as_str(), "constantize" | "safe_constantize")
+                    && let Some(ty) = ctx.ivar_bindings.get(&crate::analyze::action_names::site_key(expr_span))
+                {
+                    return crate::analyze::action_names::lookup_value(ty);
+                }
                 if matches!(dispatched, Ty::Var { .. } | Ty::Untyped) && self.inquirers.is_some() && args.is_empty() && block.is_none()
                     && let Some(r) = recv.as_ref()
                     && let Some(ty) = self.constantized_candidates(r, method)
@@ -4841,12 +4878,20 @@ impl<'a> BodyTyper<'a> {
                     }
                 }
                 if matches!(dispatched, Ty::Var { .. } | Ty::Untyped) && self.inquirers.is_some()
-                    && !self.owns_operator(recv_ty.as_ref(), method, class_object_receiver) {
+                    && !self.owns_operator(recv_ty.as_ref(), method, class_object_receiver)
+                    && !(matches!(dispatched, Ty::Untyped)
+                        && !class_object_receiver
+                        && self.owns_operator(recv_ty.as_ref(), method, true))
+                {
+                    let universal_object_method = matches!(method.as_str(), "send" | "public_send" | "__send__")
+                        || (method.as_str() != "dig" && send::universal_method(method).is_some())
+                        || send::object_protocol_method(recv_ty.as_ref(), method, block_ret.as_ref(), class_object_receiver).is_some();
                     let gap = match super::singleton_of(recv_ty.as_ref()).or(recv_ty.as_ref()) {
                         Some(Ty::Class { id, .. }) if matches!(id.0.as_str(), "ActiveModel::Errors" | "ActiveModel::Error") || crate::gems::is_runtime_class(id.0.as_str()) => Some(id.0.as_str()),
                         Some(Ty::Class { id, .. })
                             if matches!(id.0.as_str(), "Rails" | "ActiveRecord::Base")
-                                && !ctx.claimed_macro_template =>
+                                && !ctx.claimed_macro_template
+                                && !(id.0.as_str() == "ActiveRecord::Base" && universal_object_method) =>
                         {
                             Some(id.0.as_str())
                         }

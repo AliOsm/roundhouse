@@ -353,6 +353,7 @@ pub fn census(stage: &str, app: &crate::App) {
         class_method_factory_fallbacks,
         class_method_factory_aot_attrs,
         concern_spliced_actions,
+        named_constants,
         unreachable_views,
         helper_diagnostics,
         helper_modules,
@@ -397,6 +398,7 @@ pub fn census(stage: &str, app: &crate::App) {
         rack_env_writes,
         app_outermost_middlewares,
         gem_middleware_refusals,
+        mail_hooks,
         included_hoist_conflicts,
         superclass_refusals,
         current_attribute_refusals,
@@ -539,6 +541,7 @@ pub fn census(stage: &str, app: &crate::App) {
         ("class_method_factory_fallbacks", live_delta(|| class_method_factory_fallbacks.clone())),
         ("class_method_factory_aot_attrs", live_delta(|| class_method_factory_aot_attrs.clone())),
         ("concern_spliced_actions", live_delta(|| concern_spliced_actions.clone())),
+        ("named_constants", live_delta(|| named_constants.clone())),
         ("unreachable_views", live_delta(|| unreachable_views.clone())),
         ("helper_diagnostics", live_delta(|| helper_diagnostics.clone())),
         ("helper_modules", live_delta(|| helper_modules.clone())),
@@ -582,6 +585,7 @@ pub fn census(stage: &str, app: &crate::App) {
         ("rack_env_writes", live_delta(|| rack_env_writes.clone())),
         ("app_outermost_middlewares", live_delta(|| app_outermost_middlewares.clone())),
         ("gem_middleware_refusals", live_delta(|| gem_middleware_refusals.clone())),
+        ("mail_hooks", live_delta(|| mail_hooks.clone())),
         ("included_hoist_conflicts", live_delta(|| included_hoist_conflicts.clone())),
         ("superclass_refusals", live_delta(|| superclass_refusals.clone())),
         ("current_attribute_refusals", live_delta(|| current_attribute_refusals.clone())),
@@ -632,10 +636,7 @@ pub fn census(stage: &str, app: &crate::App) {
             count_nodes(&method.body, &mut nodes);
         }
         class_body_bytes += live_delta(|| {
-            (
-                class.ran.clone(),
-                class.constants.clone(),
-            )
+            class.ran.clone()
         });
     }
     let method_body_bytes: i64 = method_body_sizes.iter().sum();

@@ -17,7 +17,8 @@ build() {
   cp -R "$work/tree" "$work/tree-$name"
   # Not without a limit: the verdict needs this job's answer, and one build that hangs would hold the pin as undecided at the job's own timeout.
   local began=$SECONDS
-  PATH="$dist:$PATH" timeout -k 30 "${CI_SPINEL_ROLL_CAMPFIRE_SECONDS:-3000}" make -C "$work/tree-$name" build > "$out/$name.log" 2>&1
+  # Not 50 minutes: the pinned revision itself took 40 and 43 here, and the same build has been half again as long on another runner.
+  PATH="$dist:$PATH" timeout -k 30 "${CI_SPINEL_ROLL_CAMPFIRE_SECONDS:-3600}" make -C "$work/tree-$name" build > "$out/$name.log" 2>&1
   echo $? > "$out/$name.status"
   # Not left to the job's own length: that has apt and a second build in it, and a compile half again as slow passes as it did.
   echo $((SECONDS - began)) > "$out/$name.seconds"

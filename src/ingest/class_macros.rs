@@ -565,7 +565,6 @@ pub(crate) fn expand_class_macros(app: &mut App, sources: &[SourceFile], mention
                 .map(|m| m.name.clone())
                 .collect()
         });
-        let mut slot_constants: Vec<(Symbol, Expr)> = Vec::new();
         let mut counter = 0usize;
         let mut defined: HashSet<(Symbol, MethodReceiver)> = HashSet::default();
         let mut added: Vec<MethodDef> = Vec::new();
@@ -731,19 +730,16 @@ pub(crate) fn expand_class_macros(app: &mut App, sources: &[SourceFile], mention
                 // Statements and methods in the order the run came to them, after the call's own arguments.
                 let at = expr.span.end;
                 let ran_as = |e: &Expr| e.cold().macro_step.map_or(0, |step| step.index as usize);
-                let listed = slots.iter().map(|(_, value)| {
-                    (ran_as(value), BodyItem::Listed { span: value.span, step: value.cold().macro_step })
-                });
-                let listed = listed.chain(replays.into_iter().map(|call| (ran_as(&call), BodyItem::Call(call))));
+                let constants = slots.into_iter().map(|slot| (ran_as(&slot.1), BodyItem::Constant(slot)));
+                let held = constants.chain(replays.into_iter().map(|call| (ran_as(&call), BodyItem::Call(call))));
                 let writes = ivar_writes.into_iter().map(|e| (ran_as(&e), BodyItem::Variable(e)));
-                let statements = listed.chain(writes).map(|(i, item)| (i, BodyStatement { item, at }));
+                let statements = held.chain(writes).map(|(i, item)| (i, BodyStatement { item, at }));
                 let methods = run.methods.iter().filter(|m| !m.name_span.is_synthetic())
                     .map(|m| (run.ran_before(m), BodyStatement { at, ..BodyStatement::own(m.name_span) }));
                 let mut ran: Vec<(usize, BodyStatement)> = statements.chain(methods).collect();
                 ran.sort_by_key(|(index, _)| *index);
                 let ran = ran.into_iter().map(|(_, statement)| statement).collect();
                 ran_at.insert(index, ran);
-                slot_constants.extend(slots);
                 Ok(())
             });
             consumed.insert(index);
@@ -795,7 +791,6 @@ pub(crate) fn expand_class_macros(app: &mut App, sources: &[SourceFile], mention
         // A method the expansion added over the class's own `def` (an accessor written after it) replaces it.
         lc.methods.retain(|m| !(m.receiver == MethodReceiver::Class && spent.contains(&m.name)) && !added.iter().any(|a| a.name == m.name && a.receiver == m.receiver));
         lc.methods.extend(added);
-        lc.constants.extend(slot_constants);
         // A call taken in is replaced by what it ran, or goes. From the last, so that the indices still to do hold.
         let mut taken: Vec<usize> = consumed.iter().copied().collect();
         taken.sort_unstable();
@@ -1729,7 +1724,7 @@ fn assigned_constants(app: &App, ancestors: &[ClassId]) -> HashMap<Symbol, Optio
                     _ => None,
                 })
                 .collect(),
-            None => app.library_classes.iter().filter(|lc| &lc.name == id).flat_map(|lc| lc.constants.iter().cloned()).collect(),
+            None => app.library_classes.iter().filter(|lc| &lc.name == id).flat_map(|lc| lc.constants().cloned()).collect(),
         };
         for (name, value) in &assigned {
             let value = match &*value.node {
@@ -4321,11 +4316,9 @@ fn made_class(owner: &ClassId, name: &Symbol, base: &[Symbol], body: bool, call:
     let mut find = Find { start: call.start as usize, end: call.end as usize, id: &id, path: &source.path, found: None };
     ruby_prism::Visit::visit(&mut find, &parsed.node());
     let decl = find.found.ok_or("its block is not found in its source")??;
-    class.set_includes(crate::dialect::Include::zip(decl.includes, decl.include_spans, decl.include_statements));
     class.ran = decl.ran;
-    class.ran.take_calls(decl.unknown_calls);
+    class.ran.take_walked(decl.constants, decl.includes, decl.unknown_calls);
     class.methods = decl.methods;
-    class.constants = decl.constants;
     class.conditional_definitions = decl.conditional_definitions;
     Ok(class)
 }

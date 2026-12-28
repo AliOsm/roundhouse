@@ -306,7 +306,6 @@ fn drop_other_arms(lc: &mut LibraryClass, record: &ConditionalDefinitions, kept:
                 }
                 lc.add_call(st.clone());
             }
-            crate::class_body::record(lc);
         }
     }
 }

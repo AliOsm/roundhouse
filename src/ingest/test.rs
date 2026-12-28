@@ -378,15 +378,14 @@ fn ingest_test_class(
         // `self.prepended` hook run before the test class exists, so none
         // of them can read the class's constants.
         for class in inner_classes.iter().filter(|c| is_hoisted_module(c, &hoisted_modules, &hooks)) {
-            let own: Vec<&str> = class.constants.iter().map(|(c, _)| c.as_str()).collect();
+            let own: Vec<&str> = class.constants().map(|(c, _)| c.as_str()).collect();
             let reads_owner = |path: &[Symbol]| {
                 let Some(at) = lexical_head(path, &owner) else { return false };
                 let qualified_here = at > 0;
                 path.get(at).is_some_and(|h| (qualified_here || !own.contains(&h.as_str())) && own_constants.iter().any(|c| c == h.as_str()))
             };
             let load_time = class
-                .constants
-                .iter()
+                .constants()
                 .map(|(c, v)| (format!("constant `{}`", c.as_str()), v))
                 .chain(class.ran.variables().map(|v| ("a class instance variable".to_string(), v)))
                 .chain(
@@ -419,7 +418,7 @@ fn ingest_test_class(
             }
             // Read as in the class body: the module's own constants first,
             // then the class's modules and constants.
-            let own: Vec<String> = class.constants.iter().map(|(c, _)| c.as_str().to_string()).collect();
+            let own: Vec<String> = class.constants().map(|(c, _)| c.as_str().to_string()).collect();
             // `HookTest::Labels` names the class's, whatever the module has.
             let in_module = |leaf: &str, through_class: bool| {
                 if !through_class && own.iter().any(|c| c == leaf) { None } else { qualified(leaf) }
@@ -427,7 +426,7 @@ fn ingest_test_class(
             for method in &mut class.methods {
                 rewrite_const_reads(&mut method.body, &owner, &in_module);
             }
-            for (_, value) in &mut class.constants {
+            for (_, value) in class.constants_mut() {
                 rewrite_const_reads(value, &owner, &in_module);
             }
             for value in class.ran.variables_mut() {
@@ -2551,7 +2550,7 @@ end
         lc.methods
             .iter()
             .map(|m| &m.body)
-            .chain(lc.constants.iter().map(|(_, v)| v))
+            .chain(lc.constants().map(|(_, v)| v))
             .flat_map(const_paths)
             .map(|p| p.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("::"))
             .collect()

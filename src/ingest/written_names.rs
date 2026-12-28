@@ -166,7 +166,7 @@ pub(super) fn resolve(app: &mut App, sources: &[SourceFile], resolver: &ConstRes
         .library_classes
         .iter()
         .enumerate()
-        .map(|(ci, c)| (c.name.0.as_str().to_string(), include_calls(entries(c), &|at| unresolved.contains(&(ci, at)))))
+        .map(|(ci, c)| (c.name.0.as_str().to_string(), include_calls(c.includes(), &|at| unresolved.contains(&(ci, at)))))
         .chain(app.models.iter().map(|m| (m.name.0.as_str().to_string(), model_includes(&m.body))))
         .collect();
     // One at a time, in source order: an answer is visible to the includes resolved after it.
@@ -175,13 +175,13 @@ pub(super) fn resolve(app: &mut App, sources: &[SourceFile], resolver: &ConstRes
         // Only the calls before this one: Ruby evaluates a call's arguments before the include changes the ancestry.
         let this_call = class.include_span_at(*at);
         let first = class.include_spans().position(|s| *s == this_call).unwrap_or(*at);
-        let earlier = include_calls(entries(class).take(first), &|at| unresolved.contains(&(*ci, at)));
+        let earlier = include_calls(class.includes().take(first), &|at| unresolved.contains(&(*ci, at)));
         let lookup = Lookup { parents: &parents, mixins: &mixins, declared: &declared };
         let Some(hit) = ancestor_constant(class.name.0.as_str(), written, &earlier, &lookup) else { continue };
         unresolved.remove(&(*ci, *at));
         let class = &mut app.library_classes[*ci];
         *class.include_mut(*at) = ClassId(Symbol::from(hit.as_str()));
-        let calls = include_calls(entries(class), &|at| unresolved.contains(&(*ci, at)));
+        let calls = include_calls(class.includes(), &|at| unresolved.contains(&(*ci, at)));
         mixins.insert(class.name.0.as_str().to_string(), calls);
     }
     for controller in &mut app.controllers {
@@ -416,26 +416,16 @@ struct Lookup<'a> {
     declared: &'a crate::det::HashSet<String>,
 }
 
-/// Each module a class includes, with its `include` call's span, if it has one.
-fn entries(class: &crate::dialect::LibraryClass) -> impl Iterator<Item = (&ClassId, Option<Span>)> {
-    class.include_entries().map(|include| (&include.module, include.source()))
-}
-
-/// A class's includes grouped by the call that wrote them (`include A, B` shares one span), a name Rubydex did not
-/// answer marked `?` (its bare spelling may be any declaration of it).
-fn include_calls<'a>(includes: impl Iterator<Item = (&'a ClassId, Option<Span>)>, unresolved: &dyn Fn(usize) -> bool) -> Vec<Vec<String>> {
-    let mut out: Vec<Vec<String>> = Vec::new();
-    let mut last: Option<Span> = None;
-    for (at, (id, span)) in includes.enumerate() {
-        let plain = id.0.as_str().trim_start_matches("::");
-        let name = if unresolved(at) { format!("?{plain}") } else { plain.to_string() };
-        match out.last_mut() {
-            Some(call) if span.is_some() && last == span => call.push(name),
-            _ => out.push(vec![name]),
-        }
-        last = span;
-    }
-    out
+/// A class's includes, each as a call of its own in the order Ruby takes them, a name Rubydex did not answer marked
+/// `?` (its bare spelling may be any declaration of it).
+fn include_calls<'a>(includes: impl Iterator<Item = &'a ClassId>, unresolved: &dyn Fn(usize) -> bool) -> Vec<Vec<String>> {
+    includes
+        .enumerate()
+        .map(|(at, id)| {
+            let plain = id.0.as_str().trim_start_matches("::");
+            vec![if unresolved(at) { format!("?{plain}") } else { plain.to_string() }]
+        })
+        .collect()
 }
 
 fn model_includes(body: &[ModelBodyItem]) -> Vec<Vec<String>> {

@@ -1506,13 +1506,16 @@ fn model_class(model: &Model, mut methods: Vec<MethodDef>, table: Option<&Table>
         parent: model.parent.clone(),
         parent_span: model.parent_span,
         // Mixins and constants must survive in every model projection.
-        include_list: crate::dialect::Include::zip(crate::analyze::model_includes(model), Vec::new(), Vec::new()),
         // A model's own includes stay `ModelBodyItem::Unknown` with a
         // real span (`analyze/mod.rs`'s model loop uses it directly,
-        // not this projection), so `include_spans` stays empty here.
+        // not this projection), so those here have none.
         ran: {
             let mut ran = crate::class_body::of_model(model);
+            if let Some(table) = table {
+                ran.add_constants(schema::enum_constants(model, table));
+            }
             ran.take_calls(unknown_calls);
+            ran.take_includes(crate::analyze::model_includes(model).into_iter().map(crate::dialect::Include::generated));
             ran
         },
         methods,
@@ -1520,13 +1523,6 @@ fn model_class(model: &Model, mut methods: Vec<MethodDef>, table: Option<&Table>
         nullable_columns: table.map_or_else(Vec::new, |t| {
             t.columns.iter().filter(|c| c.holds_nil()).map(schema::col_storage_name).collect()
         }),
-        constants: {
-            let mut constants = collect_model_constants(model);
-            if let Some(table) = table {
-                constants.extend(schema::enum_constants(model, table));
-            }
-            constants
-        },
         ..LibraryClass::new(model.name.clone())
     }
 }
@@ -1752,20 +1748,14 @@ pub(crate) fn writes_class_ivar(expr: &Expr) -> bool {
 /// `ModelBodyItem::Unknown` Const-assigns (the DSL classifier doesn't claim
 /// them); single-segment paths only — qualified writes are something else.
 pub(crate) fn collect_model_constants(model: &Model) -> Vec<(Symbol, Expr)> {
-    let mut out = Vec::new();
-    for item in &model.body {
-        let crate::dialect::ModelBodyItem::Unknown { expr, .. } = item else { continue };
-        if let ExprNode::Assign {
-            target: crate::expr::LValue::Const { path },
-            value,
-        } = &*expr.node
-        {
-            if let [name] = path.as_slice() {
-                out.push((name.clone(), value.clone()));
-            }
-        }
-    }
-    out
+    model
+        .body
+        .iter()
+        .filter_map(|item| match item {
+            crate::dialect::ModelBodyItem::Unknown { expr, .. } => crate::class_body::constant_of(expr),
+            _ => None,
+        })
+        .collect()
 }
 
 /// Untyped-body method synthesis — shared by the single-model and
@@ -2040,6 +2030,7 @@ pub(super) fn column_type_word(t: &crate::schema::ColumnType) -> String {
         ColumnType::Decimal { .. } => "decimal".into(),
         ColumnType::Boolean => "boolean".into(),
         ColumnType::DateTime => "datetime".into(),
+        ColumnType::Clock => "time".into(),
         other => format!("{other:?}").to_lowercase(),
     }
 }
@@ -4598,7 +4589,7 @@ pub fn ty_of_column(t: &ColumnType) -> Ty {
         ColumnType::Float | ColumnType::Decimal { .. } => Ty::Float,
         ColumnType::String { .. } | ColumnType::Text => Ty::Str,
         ColumnType::Boolean => Ty::Bool,
-        ColumnType::Date | ColumnType::DateTime | ColumnType::Time => Ty::Str,
+        ColumnType::Date | ColumnType::DateTime | ColumnType::Time | ColumnType::Clock => Ty::Str,
         ColumnType::Binary => Ty::Str,
         // A schema-less `json` or `jsonb` column is stored TEXT and nothing
         // parses it: the
@@ -4924,6 +4915,7 @@ mod tests {
                 nil_until_saved: false,
                 enum_input_kept: false,
                 in_database: None,
+                integer_limit: None,
                 primary_key: false,
                 generated: None,
                 generated_text_compatible: None,

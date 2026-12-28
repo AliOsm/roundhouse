@@ -274,7 +274,7 @@ fn sequel_column_type(ty: &ColumnType) -> (&'static str, &'static str) {
         ColumnType::Boolean => ("TrueClass", ""),
         ColumnType::Date => ("Date", ""),
         ColumnType::DateTime => ("DateTime", ""),
-        ColumnType::Time => ("Time", ""),
+        ColumnType::Time | ColumnType::Clock => ("Time", ""),
         ColumnType::Binary => ("File", ""),
         // No 1:1 Sequel generic type; store as text.
         ColumnType::Json => ("String", ", text: true"),

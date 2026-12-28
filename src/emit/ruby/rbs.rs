@@ -295,7 +295,7 @@ fn is_class_object(ty: &Ty) -> bool {
 /// (`class RemoteThing = Thing`), any other value with its type.
 fn render_file_constants(lc: &LibraryClass, classes: &[LibraryClass]) -> String {
     let mut s = String::new();
-    for (name, value) in &lc.constants {
+    for (name, value) in lc.constants() {
         let name = name.as_str();
         match (aliased(value, classes, 0), &value.ty) {
             (Some((written, class)), _) => {
@@ -323,7 +323,7 @@ fn aliased(value: &Expr, classes: &[LibraryClass], depth: usize) -> Option<(Stri
     let (_, other) = classes
         .iter()
         .filter(|lc| lc.is_file_constants())
-        .flat_map(|lc| &lc.constants)
+        .flat_map(|lc| lc.constants())
         .find(|(name, _)| name.as_str() == written)?;
     let (_, class) = (depth < 8).then(|| aliased(other, classes, depth + 1)).flatten()?;
     Some((written, class))
@@ -394,7 +394,7 @@ fn render_class(
         writeln!(s).unwrap();
     }
 
-    for (name, value) in &lc.constants {
+    for (name, value) in lc.constants() {
         let factory = super::library::lifted_data_factory(lc, name.as_str(), classes, factories);
         render_data_factory(&mut s, lc, name.as_str(), value, &body_pad, factory);
     }

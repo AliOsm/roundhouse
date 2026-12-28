@@ -7564,10 +7564,10 @@ fn parse_association(
                 "primary_key" => {
                     primary_key = string_value(&value).or_else(|| symbol_value(&value))
                 }
-                "through" => through = symbol_value(&value),
+                "through" => through = symbol_or_string_value(&value),
                 // A name only: `inverse_of: false` (or `nil`) derives nothing.
                 "inverse_of" => inverse_of = symbol_value(&value).or_else(|| string_value(&value)),
-                "source" => source = symbol_value(&value),
+                "source" => source = symbol_or_string_value(&value),
                 "source_type" => source_type = string_value(&value).map(|s| s.trim_start_matches("::").to_string()),
                 "dependent" => {
                     dependent = symbol_value(&value).and_then(|s| dependent_from_sym(&s))
@@ -7620,7 +7620,7 @@ fn parse_association(
                         "the type column of this association is not modelled",
                     ));
                 }
-                "as" => as_interface = symbol_value(&value),
+                "as" => as_interface = symbol_or_string_value(&value),
                 "autosave" => autosave = bool_value(&value),
                 // A has_one's `validate: true` (`HasOne::validate`); any
                 // other association's `validate:` stays reported below.
@@ -8092,7 +8092,7 @@ fn ty_of_column(t: &ColumnType) -> Ty {
         ColumnType::String { .. } | ColumnType::Text => Ty::Str,
         ColumnType::Boolean => Ty::Bool,
         ColumnType::Date => Ty::Date,
-        ColumnType::DateTime | ColumnType::Time => Ty::Time,
+        ColumnType::DateTime | ColumnType::Time | ColumnType::Clock => Ty::Time,
         ColumnType::Binary => Ty::Str,
         // Rails exposes a schema-less JSON value here: it may be an
         // Array, Hash, scalar, or nil, so neither String nor one fixed

@@ -86,7 +86,7 @@ pub(crate) fn column_default(
     // `temporal_ok`): the STI subclass path stores it raw, where it would reach the column unformatted.
     // JSON/JSONB columns store serialized text in the raw slot, so leave array/hash defaults unclaimed
     // rather than writing unserialized Ruby collections directly.
-    let temporal = matches!(column.col_type, crate::schema::ColumnType::Date | crate::schema::ColumnType::DateTime | crate::schema::ColumnType::Time);
+    let temporal = matches!(column.col_type, crate::schema::ColumnType::Date | crate::schema::ColumnType::DateTime | crate::schema::ColumnType::Time | crate::schema::ColumnType::Clock);
     let json = matches!(column.col_type, crate::schema::ColumnType::Json | crate::schema::ColumnType::Jsonb);
     if json || (temporal && !temporal_ok) || enums.contains_key(&name) || ty.is_some_and(|ty| !markers::attribute_matches_column(ty.as_str(), column)) {
         return None;
