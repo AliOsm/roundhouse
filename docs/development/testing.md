@@ -131,6 +131,10 @@ a fix, and one that appears is a wrong answer you are adding.
 ROUNDHOUSE_PROBES_BLESS=1 cargo test --test differential_probes -- --include-ignored
 ```
 
+Then run it again without the variable: writing a ledger does not check the
+`KNOWN` reasons in the test file, and one that no longer covers a failing
+cell has to go.
+
 The Ruby ledgers are checked by the unit job on every pull request.
 TypeScript and Go (`#[ignore]`d: they need Node.js and Go) are checked by
 the advisory `differential-probes` job, in Full validation and when the
