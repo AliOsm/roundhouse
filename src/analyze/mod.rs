@@ -7031,13 +7031,18 @@ impl Analyzer {
                 }
                 let Some(module) = self.classes.get(&m) else { continue };
                 let inst = module.instance_methods.clone();
+                let defined = module.source_instance_methods.clone();
                 let folded = self.concern_folded.entry(id.clone()).or_default();
                 let cls = self.classes.entry(id.clone()).or_default();
                 for (name, ty) in inst {
-                    // Not over an entry but the gem's `import`, which is `ActiveRecord::Base`'s: an extension is nearer.
-                    let gem_seed = !cls.source_class_methods.contains(&name)
-                        && cls.class_methods.get(&name).is_some_and(|ty| crate::lower::activerecord_import::is_seed(&name, ty));
-                    if !prepended && cls.class_methods.contains_key(&name) && !folded.1.contains(&name) && !gem_seed {
+                    // Not over an entry but the catalog's and the gem's `import`, which are `ActiveRecord::Base`'s: an
+                    // extension is nearer.
+                    let base_seed = !cls.source_class_methods.contains(&name)
+                        && cls.class_methods.get(&name).is_some_and(|ty| {
+                            crate::lower::activerecord_import::is_seed(&name, ty)
+                                || defined.contains(&name) && is_class_catalog_seed(&id, &name, ty)
+                        });
+                    if !prepended && cls.class_methods.contains_key(&name) && !folded.1.contains(&name) && !base_seed {
                         continue;
                     }
                     cls.class_methods.insert(name.clone(), ty);
@@ -10023,6 +10028,15 @@ fn descends_from_active_record(
 /// is the model being seeded) and Relation-receiver dispatch in
 /// `body/send.rs` (where "Self" denotes the relation's *element* model
 /// — `Relation { of }`'s `of`).
+/// Whether `ty` is what the catalog gives `owner`'s class method `name`.
+fn is_class_catalog_seed(owner: &ClassId, name: &Symbol, ty: &Ty) -> bool {
+    crate::catalog::AR_CATALOG.iter().any(|entry| {
+        entry.receiver == crate::catalog::ReceiverContext::Class
+            && entry.name == name.as_str()
+            && entry.return_kind.is_some_and(|kind| instantiate_return_kind(kind, owner) == *ty)
+    })
+}
+
 pub(crate) fn instantiate_return_kind(
     kind: crate::catalog::ReturnKind,
     self_id: &ClassId,

@@ -176,3 +176,103 @@ fn the_other_targets_report_it() {
     assert!(!reported("first_or_initialize", BuildTarget::Spinel));
     assert!(!reported("first_or_create!(title: \"One\")", BuildTarget::Jruby));
 }
+
+/// A module the class extends is nearer than `ActiveRecord::Base`: its method runs, on a relation too, and its own type
+/// is the call's.
+#[test]
+fn an_extended_module_keeps_its_own() {
+    let run = emit_and_run::real_blog()
+        .write(
+            "app/models/finders.rb",
+            r#"module Finders
+  def first_or_create(attributes = nil)
+    "module create"
+  end
+
+  def first_or_initialize(attributes = nil)
+    "module initialize"
+  end
+end
+"#,
+        )
+        .write(
+            "app/models/setting.rb",
+            r#"class Setting < ApplicationRecord
+  extend Finders
+  self.table_name = "articles"
+
+  def self.made
+    first_or_create(title: "x")
+  end
+
+  def self.built
+    first_or_initialize(title: "x")
+  end
+
+  def self.titled
+    where(title: "x")
+    first_or_create(title: "x")
+  end
+end
+"#,
+        )
+        .write(
+            "app/models/setting_calls.rb",
+            r#"class SettingCalls
+  def self.direct
+    [Setting.made, Setting.built, Setting.first_or_create.upcase, Setting.first_or_initialize.upcase]
+  end
+
+  def self.scoped
+    Setting.where(body: "b").titled
+  end
+end
+"#,
+        )
+        .run_ruby(
+            r##"
+Article.delete_all
+got = SettingCalls.direct + [SettingCalls.scoped, Article.count]
+want = ["module create", "module initialize", "MODULE CREATE", "MODULE INITIALIZE", "module create", 0]
+raise "#{got.inspect}, Rails #{want.inspect}" unless got == want
+"##,
+        );
+    run.assert_passes();
+}
+
+fn reports(overlay: emit_and_run::Overlay) -> usize {
+    let (_tree, errors) = overlay.emit(roundhouse::project::BuildTarget::Spinel);
+    errors.iter().filter(|e| e.contains("first_or_create on a model class")).count()
+}
+
+const PLAIN: &str = "class Setting < ApplicationRecord\n  self.table_name = \"articles\"\n\n  def self.instance\n    first_or_create!(title: \"One\")\n  end\nend\n";
+
+/// Only the model's class method is reported: not a controller's own method of the name, and not a model's or a
+/// module's that answers the call.
+#[test]
+fn a_method_of_the_apps_own_is_not_reported() {
+    let controller = emit_and_run::real_blog().write(
+        "app/controllers/settings_controller.rb",
+        "class SettingsController < ApplicationController\n  def index\n    render plain: first_or_create!\n  end\n\n  private\n\n  def first_or_create!\n    \"custom\"\n  end\nend\n",
+    );
+    assert_eq!(reports(controller), 0);
+    let extended = emit_and_run::real_blog()
+        .write("app/models/finders.rb", "module Finders\n  def first_or_create!(attributes = nil)\n    \"module\"\n  end\nend\n")
+        .write("app/models/setting.rb", &PLAIN.replace("  self.table", "  extend Finders\n  self.table"))
+        .write("app/models/setting_calls.rb", "class SettingCalls\n  def self.go\n    Setting.first_or_create!\n  end\nend\n");
+    assert_eq!(reports(extended), 0);
+}
+
+/// Another class's method of the name answers nothing here, and a receiver that is one of two classes is both.
+#[test]
+fn a_call_only_rails_answers_is_reported() {
+    let unrelated = emit_and_run::real_blog()
+        .write("app/models/setting.rb", PLAIN)
+        .write("app/models/lead.rb", "class Lead\n  def first_or_create!(attributes = nil)\n    \"lead\"\n  end\nend\n");
+    assert_eq!(reports(unrelated), 1);
+    let either = emit_and_run::real_blog().write(
+        "app/models/setting_calls.rb",
+        "class SettingCalls\n  def self.go(flag)\n    (flag ? Article : Comment).first_or_create!\n  end\nend\n",
+    );
+    assert_eq!(reports(either), 1);
+}

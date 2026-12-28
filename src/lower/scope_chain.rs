@@ -1873,6 +1873,15 @@ pub enum AssocBuildTarget {
 impl AssocRegistry {
     pub(crate) fn with_finder_classes(mut self, classes: &HashMap<ClassId, crate::analyze::ClassInfo>) -> Self {
         self.finder_classes.clone_from(classes);
+        // A module the class extends defines them too, which the models alone do not say.
+        for id in classes.keys() {
+            for name in SCOPED_TERMINALS.iter().chain(UNCATALOGED_BUILDERS) {
+                let name = Symbol::from(*name);
+                if crate::analyze::ClassInfo::class_method_implementation_exists(classes, id, &name) {
+                    self.own_queries.insert((id.clone(), name));
+                }
+            }
+        }
         self
     }
     /// Does some model hold what `<name>` builds or is pushed (see the
