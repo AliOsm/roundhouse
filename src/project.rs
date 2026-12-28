@@ -12105,6 +12105,7 @@ fn report_keyword_params(app: &App, target: &str) {
 pub const RUBY_FAMILY_RUNTIME_CONSTANTS: &[&str] = &[
     "ActionController::ParameterMissing",
     "ActionController::UnpermittedParameters",
+    "ActionController::UnfilteredParameters",
     "ActionController::UnknownFormat",
     "ActionController::BadRequest",
     "ActionController::Redirecting::UnsafeRedirectError",

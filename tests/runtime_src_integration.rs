@@ -1679,7 +1679,8 @@ fn every_runtime_method_body_concretely_typed() {
     // Together: 1636.
     // Together: 1639.
     // Together: 1690.
-    const CEILING: usize = 1690;
+    // MEASURED 1691 with `UnfilteredParameters.refuse` (parameter_missing.rb), +1: it hands back what the request sent.
+    const CEILING: usize = 1691;
     assert!(
         total_gradual <= CEILING,
         "{total_gradual} Ty::Untyped sites exceeds ceiling of {CEILING}"
