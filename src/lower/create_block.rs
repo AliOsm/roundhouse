@@ -34,9 +34,42 @@ use crate::ty::Ty;
 /// source shape, with the reason.
 pub fn apply_create_block_inline(app: &mut App) -> Vec<Diagnostic> {
     let mut diags = Vec::new();
+    let called_back: crate::det::HashSet<(crate::ident::ClassId, String)> = app
+        .models
+        .iter()
+        .flat_map(|m| m.methods().filter_map(|d| Some((m.name.clone(), d.name.as_str().strip_prefix(ADDS)?.to_string()))))
+        .collect();
     let models: crate::det::HashSet<crate::ident::ClassId> = app.models.iter().map(|m| m.name.clone()).collect();
-    super::for_each_hook_body(app, &mut |body| rewrite_create_block(body, &models, &mut diags));
+    if called_back.is_empty() {
+        super::for_each_hook_body(app, &mut |body| rewrite_create_block(body, &models, &|_| None, &mut diags));
+        return diags;
+    }
+    super::for_each_owned_hook_body(app, &mut |class, body| {
+        let adder = |recv: &Expr| association_owner(recv, class, &called_back);
+        rewrite_create_block(body, &models, &adder, &mut diags)
+    });
     diags
+}
+
+/// What `ingest::has_many_hold` names the save that runs an association's callbacks.
+const ADDS: &str = "__create_bang_";
+
+/// The owner and the name of the association `recv` reads, or narrows, when its adds run callbacks.
+fn association_owner(recv: &Expr, class: Option<&crate::ident::ClassId>, called_back: &crate::det::HashSet<(crate::ident::ClassId, String)>) -> Option<(Expr, String)> {
+    let mut read = recv;
+    loop {
+        let ExprNode::Send { recv, method, args, block, .. } = &*read.node else { return None };
+        let owner = recv.clone().unwrap_or_else(|| Expr::new(read.span, ExprNode::SelfRef));
+        let model = match (&*owner.node, owner.ty.as_ref().map(Ty::peel_nilable)) {
+            (ExprNode::SelfRef, _) => class.cloned(),
+            (ExprNode::Var { .. } | ExprNode::Ivar { .. }, Some(Ty::Class { id, .. })) => Some(id.clone()),
+            _ => None,
+        };
+        if args.is_empty() && block.is_none() && model.is_some_and(|m| called_back.contains(&(m, method.as_str().to_string()))) {
+            return Some((owner, method.as_str().to_string()));
+        }
+        read = recv.as_ref()?;
+    }
 }
 
 fn residue(expr: &Expr, reason: &str) -> Diagnostic {
@@ -52,9 +85,14 @@ fn residue(expr: &Expr, reason: &str) -> Diagnostic {
     )
 }
 
-fn rewrite_create_block(expr: &mut Expr, models: &crate::det::HashSet<crate::ident::ClassId>, diags: &mut Vec<Diagnostic>) {
+fn rewrite_create_block(
+    expr: &mut Expr,
+    models: &crate::det::HashSet<crate::ident::ClassId>,
+    adder: &dyn Fn(&Expr) -> Option<(Expr, String)>,
+    diags: &mut Vec<Diagnostic>,
+) {
     expr.node
-        .for_each_child_mut(&mut |c| rewrite_create_block(c, models, diags));
+        .for_each_child_mut(&mut |c| rewrite_create_block(c, models, adder, diags));
     let recognized = matches!(
         &*expr.node,
         ExprNode::Send { method, block: Some(_), .. }
@@ -112,6 +150,7 @@ fn rewrite_create_block(expr: &mut Expr, models: &crate::det::HashSet<crate::ide
         Some(r) if matches!(&*r.node, ExprNode::SelfRef) => None,
         other => other.clone(),
     };
+    let added = recv.as_ref().and_then(adder);
     let assign = Expr::new(
         span,
         ExprNode::Assign {
@@ -120,7 +159,7 @@ fn rewrite_create_block(expr: &mut Expr, models: &crate::det::HashSet<crate::ide
                 span,
                 ExprNode::Send {
                     recv: new_recv,
-                    method: Symbol::from("new"),
+                    method: Symbol::from(if added.is_some() { "build" } else { "new" }),
                     args,
                     block: None,
                     parenthesized: true,
@@ -132,6 +171,9 @@ fn rewrite_create_block(expr: &mut Expr, models: &crate::det::HashSet<crate::ide
         (mut a, Some(t)) => {
             if let ExprNode::Assign { value, .. } = &mut *a.node {
                 value.ty = Some(t.clone());
+                if added.is_some() {
+                    value.decisions |= crate::expr::ADDED_AFTER_BLOCK;
+                }
             }
             with_ty(a, t.clone())
         }
@@ -150,7 +192,19 @@ fn rewrite_create_block(expr: &mut Expr, models: &crate::det::HashSet<crate::ide
         ),
         Ty::Bool,
     );
-    let save_step = if method.as_str() == "create!" {
+    let save_step = if let Some((owner, name)) = added.filter(|_| record_ty.is_some()) {
+        let prefix = if method.as_str() == "create!" { ADDS } else { "__create_" };
+        Expr::new(
+            span,
+            ExprNode::Send {
+                recv: (!matches!(&*owner.node, ExprNode::SelfRef)).then_some(owner),
+                method: Symbol::from(format!("{prefix}{name}")),
+                args: vec![var(span)],
+                block: None,
+                parenthesized: true,
+            },
+        )
+    } else if method.as_str() == "create!" {
         // raise ActiveRecord::RecordInvalid, kv unless kv.save
         Expr::new(
             span,

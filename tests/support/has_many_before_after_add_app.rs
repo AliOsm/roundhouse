@@ -46,13 +46,17 @@ same row again:
 scoped create!: before "sc" false true 0; after sc true true 1
 scoped create: before "over" false true 1; after over true true 2
 scoped build: before "sb" false true 2; after sb false true 3
-["sc", "over"]
-list with a bad one: before "g1" false false 2; after g1 true true 3; before "" false false 3; after  false true 4; before "g2" false false 4; after g2 false true 5
+scoped new: before "sn" false true 3; after sn false true 4
+scoped new given: before "given" false true 4; after given false true 5
+scoped block: before "blk" false true 5; after blk true true 6
+scoped block banned: before "banned" false true 6 raised ArgumentError
+["sc", "over", "blk"]
+list with a bad one: before "g1" false false 3; after g1 true true 4; before "" false false 4; after  false true 5; before "g2" false false 5; after g2 false true 6
 0
-append: before "ap" false false 2; after ap true true 3
-concat: before "c1" false false 3; after c1 true true 4; before "c2" false false 4; after c2 true true 5
-splat: before "s1" false false 5; after s1 true true 6; before "s2" false false 6; after s2 true true 7
-["sc", "over", "ap", "c1", "c2", "s1", "s2"]
+append: before "ap" false false 3; after ap true true 4
+concat: before "c1" false false 4; after c1 true true 5; before "c2" false false 5; after c2 true true 6
+splat: before "s1" false false 6; after s1 true true 7; before "s2" false false 7; after s2 true true 8
+["sc", "over", "blk", "ap", "c1", "c2", "s1", "s2"]
 ["p1", "p2", "p3"]
 found owner: 
 6
@@ -204,6 +208,10 @@ end
     show("scoped create!", v) { v.tracks.where(title: "sc").create! }
     show("scoped create", v) { v.tracks.where(title: "sc").create(title: "over") }
     show("scoped build", v) { v.tracks.where(title: "sb").build }
+    show("scoped new", v) { v.tracks.where(title: "sn").new }
+    show("scoped new given", v) { v.tracks.where(title: "sn").new(title: "given") }
+    show("scoped block", v) { v.tracks.where(title: "sb").create! { |track| track.title = "blk" } }
+    show("scoped block banned", v) { v.tracks.where(title: "sb").create! { |track| track.title = "banned" } }
     puts Track.where(playlist_id: v.id).order(:id).map(&:title).inspect
     v = Playlist.find(v.id)
     show("list with a bad one", v) { v.tracks.push(Track.new(title: "g1"), Track.new(title: ""), Track.new(title: "g2")) }
@@ -253,7 +261,7 @@ pub fn controller_app(create: &str) -> emit_and_run::Overlay {
         .edit(
             "app/models/article.rb",
             "has_many :comments, dependent: :destroy",
-            "has_many :comments, dependent: :destroy, before_add: :sign\n\n  def sign(comment)\n    comment.commenter = \"signed #{comment.commenter} #{comment.persisted?}\"\n  end",
+            "has_many :comments, dependent: :destroy, before_add: :sign\n\n  def self.signed\n    @signed ||= []\n  end\n\n  def sign(comment)\n    Article.signed << comment.persisted?\n    comment.commenter = \"signed #{comment.commenter} #{comment.persisted?}\"\n  end",
         )
         .edit("app/controllers/comments_controller.rb", "@comment = @article.comments.build(comment_params)\n    if @comment.save", create)
 }
@@ -267,5 +275,6 @@ env = { "REQUEST_METHOD" => "POST", "PATH_INFO" => "/articles/#{article.id}/comm
 status, _ = Main.dispatch_core(env, StringIO.new(body))
 raise status.to_s unless status == 302
 raise Comment.all.map(&:commenter).inspect unless Comment.all.map(&:commenter) == ["signed ann false"]
+raise Article.signed.inspect unless Article.signed == [false]
 puts "signed"
 "##;

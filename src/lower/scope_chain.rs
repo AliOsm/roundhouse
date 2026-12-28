@@ -7007,7 +7007,7 @@ fn scoped_add(expr: &Expr, ctx: &Ctx) -> Option<(Expr, &'static str, Symbol)> {
     if ctx.assocs.has_many_called_back.is_empty() {
         return None;
     }
-    let ExprNode::Send { recv: Some(scoped), method, args, block: None, .. } = &*expr.node else { return None };
+    let ExprNode::Send { recv: Some(scoped), method, args, .. } = &*expr.node else { return None };
     let prefix = match method.as_str() {
         "build" | "new" => "__hold_",
         "create" => "__create_",
@@ -7041,15 +7041,21 @@ fn scoped_add(expr: &Expr, ctx: &Ctx) -> Option<(Expr, &'static str, Symbol)> {
 
 pub(crate) fn rewrite(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<ClassId> {
     let Some((owner, prefix, name)) = scoped_add(expr, ctx) else { return rewrite_as_written(expr, ctx, locals) };
+    let after_block = expr.decisions & crate::expr::ADDED_AFTER_BLOCK != 0;
     let model = rewrite_as_written(expr, ctx, locals);
     let span = expr.span;
-    if let ExprNode::Send { recv: Some(_), method, args, .. } = &mut *expr.node
+    if let ExprNode::Send { recv: Some(built_on), method, args, .. } = &mut *expr.node
         && matches!(method.as_str(), "build" | "new" | "create" | "create!")
     {
-        // Not `new`: Spinel's relation has no such method, and its `build` takes the attributes always.
-        *method = Symbol::from("build");
-        if args.is_empty() {
-            args.push(syn(span, ExprNode::Hash { entries: vec![], kwargs: false }));
+        // The model's constructor, given the relation's attributes, or the relation itself: Spinel's has no `new`, and its
+        // `build` takes the attributes always.
+        if matches!(&*built_on.node, ExprNode::Const { .. }) {
+            *method = Symbol::from("new");
+        } else {
+            *method = Symbol::from("build");
+            if args.is_empty() {
+                args.push(syn(span, ExprNode::Hash { entries: vec![], kwargs: false }));
+            }
         }
         let ty = expr.ty.clone();
         let record = std::mem::replace(expr, syn(span, ExprNode::Lit { value: Literal::Nil }));
@@ -7058,7 +7064,8 @@ pub(crate) fn rewrite(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option
             syn(span, ExprNode::Send { recv: recv.clone(), method: Symbol::from(format!("{prefix}{name}")), args: vec![record], block: None, parenthesized: true })
         };
         // The scope gave the record its key alone; Rails hands it the owner too, ahead of `before_add`.
-        *expr = to_owner(prefix, to_owner("__own_", record));
+        let owned = to_owner("__own_", record);
+        *expr = if after_block { owned } else { to_owner(prefix, owned) };
         expr.ty = ty;
     }
     model
@@ -8068,6 +8075,7 @@ fn rewrite_send_to_one(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Optio
                                 && owner_model.as_ref().is_some_and(|m| ctx.assocs.has_many_called_back.contains(&(m.clone(), aname.clone()))))
                             .then_some(if ctor_name == "create" { "__create_" } else { "__create_bang_" });
                             let holds = held
+                                && expr.decisions & crate::expr::ADDED_AFTER_BLOCK == 0
                                 && (ctor_name == "new"
                                     || called_back.is_some()
                                     || (matches!(ctor_name, "create" | "create!") && owner_repeats_safely(ir)));
