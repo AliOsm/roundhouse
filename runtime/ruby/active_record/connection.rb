@@ -1262,6 +1262,10 @@ module ActiveRecord
       nil
     end
 
+    def self._run_after_rollbacks_from(from)
+      _drop_after_commits_from(from)
+    end
+
     # Rails' `uncached { }`: the block's reads go to the database, not
     # the per-request replay cache, which comes back on after it.
     def self.uncached
@@ -1420,8 +1424,12 @@ module ActiveRecord
           Db._txn_depth = depth
           unless savepoint.nil?
             RawConnection._rollback_savepoint(savepoint)
-            ActiveRecord::Base._drop_after_commits_from(after_mark)
-            ActiveRecord::Base._rollback_enlisted(mark)
+            begin
+              ActiveRecord::Base._rollback_enlisted(mark)
+              ActiveRecord::Base._run_after_rollbacks_from(after_mark)
+            ensure
+              ActiveRecord::Base._drop_after_commits_from(after_mark)
+            end
           end
           result = nil
           nil
@@ -1430,8 +1438,12 @@ module ActiveRecord
           Db._txn_depth = depth
           unless savepoint.nil?
             RawConnection._rollback_savepoint(savepoint)
-            ActiveRecord::Base._drop_after_commits_from(after_mark)
-            ActiveRecord::Base._rollback_enlisted(mark)
+            begin
+              ActiveRecord::Base._rollback_enlisted(mark)
+              ActiveRecord::Base._run_after_rollbacks_from(after_mark)
+            ensure
+              ActiveRecord::Base._drop_after_commits_from(after_mark)
+            end
           end
           raise e
         ensure
@@ -1441,8 +1453,12 @@ module ActiveRecord
             Db._txn_depth = depth
             unless savepoint.nil?
               RawConnection._rollback_savepoint(savepoint)
-              ActiveRecord::Base._drop_after_commits_from(after_mark)
-              ActiveRecord::Base._rollback_enlisted(mark)
+              begin
+                ActiveRecord::Base._rollback_enlisted(mark)
+                ActiveRecord::Base._run_after_rollbacks_from(after_mark)
+              ensure
+                ActiveRecord::Base._drop_after_commits_from(after_mark)
+              end
             end
           else
             # Normal exit or non-local return/break/throw (including a
@@ -1455,8 +1471,12 @@ module ActiveRecord
               Db._txn_depth = depth
               unless savepoint.nil?
                 RawConnection._rollback_savepoint(savepoint)
-                ActiveRecord::Base._drop_after_commits_from(after_mark)
-                ActiveRecord::Base._rollback_enlisted(mark)
+                begin
+                  ActiveRecord::Base._rollback_enlisted(mark)
+                  ActiveRecord::Base._run_after_rollbacks_from(after_mark)
+                ensure
+                  ActiveRecord::Base._drop_after_commits_from(after_mark)
+                end
               end
               raise e
             end
@@ -1512,9 +1532,13 @@ module ActiveRecord
           rolled_back = true
           Db._txn_depth = 0
           Db.exec("ROLLBACK")
-          ActiveRecord::Base._drop_after_commits_from(0)
-          ActiveRecord::TransactionHooks.rolled_back
-          ActiveRecord::Base._rollback_enlisted(0)
+          begin
+            ActiveRecord::TransactionHooks.rolled_back
+            ActiveRecord::Base._rollback_enlisted(0)
+            ActiveRecord::Base._run_after_rollbacks_from(0)
+          ensure
+            ActiveRecord::Base._drop_after_commits_from(0)
+          end
           result = nil
           nil
         rescue Exception => e
@@ -1528,9 +1552,13 @@ module ActiveRecord
             # transaction, not just the statement, does this) — the
             # ROLLBACK's own failure must not hide the real error below.
           end
-          ActiveRecord::Base._drop_after_commits_from(0)
-          ActiveRecord::TransactionHooks.rolled_back
-          ActiveRecord::Base._rollback_enlisted(0)
+          begin
+            ActiveRecord::TransactionHooks.rolled_back
+            ActiveRecord::Base._rollback_enlisted(0)
+            ActiveRecord::Base._run_after_rollbacks_from(0)
+          ensure
+            ActiveRecord::Base._drop_after_commits_from(0)
+          end
           raise e
         ensure
           if rolled_back
@@ -1545,9 +1573,13 @@ module ActiveRecord
             rescue StandardError
               # Already ended by SQLite; nothing left to undo.
             end
-            ActiveRecord::Base._drop_after_commits_from(0)
-            ActiveRecord::TransactionHooks.rolled_back
-            ActiveRecord::Base._rollback_enlisted(0)
+            begin
+              ActiveRecord::TransactionHooks.rolled_back
+              ActiveRecord::Base._rollback_enlisted(0)
+              ActiveRecord::Base._run_after_rollbacks_from(0)
+            ensure
+              ActiveRecord::Base._drop_after_commits_from(0)
+            end
           else
             begin
               Db._txn_depth = 0
@@ -1562,9 +1594,13 @@ module ActiveRecord
               rescue StandardError
                 # Already ended; the COMMIT's error is the one to raise.
               end
-              ActiveRecord::Base._drop_after_commits_from(0)
-              ActiveRecord::TransactionHooks.rolled_back
-              ActiveRecord::Base._rollback_enlisted(0)
+              begin
+                ActiveRecord::TransactionHooks.rolled_back
+                ActiveRecord::Base._rollback_enlisted(0)
+                ActiveRecord::Base._run_after_rollbacks_from(0)
+              ensure
+                ActiveRecord::Base._drop_after_commits_from(0)
+              end
               raise e
             end
             # The records' commit callbacks first, then the held jobs,

@@ -1371,12 +1371,12 @@ module RequestDispatch
 end
 
 # CRuby `ActionCable::Connection::TestCase#connect` parity: accepts optional
-# path, `headers:`, `params:`, `cookies:`, and `session:` keyword arguments.
+# path, `headers:`, `params:`, `cookies:`, `session:`, and `env:` keyword arguments.
 if defined?(ActionCable::Connection::TestCase)
   module ActionCable
     module Connection
       class TestCase
-        def connect(path = "/cable", headers: {}, params: {}, cookies: nil, session: nil)
+        def connect(path = "/cable", headers: {}, params: {}, cookies: nil, session: nil, env: nil)
           jar = cookies || self.cookies
           sock = ActionCable::Connection::TestSocket.new(
             ActionCable::Connection::TestSocket.build_request(path.to_s, cookies: jar)
@@ -1385,13 +1385,16 @@ if defined?(ActionCable::Connection::TestCase)
           conn = ActionCable::Connection.build(jar)
           path_str = path.to_s
           path_info, query_string = path_str.split("?", 2)
-          env = {
+          req_env = {
             "REQUEST_METHOD" => "GET",
             "PATH_INFO" => path_info.empty? ? "/cable" : path_info,
             "QUERY_STRING" => query_string.to_s
           }
-          ActionDispatch::Http::Headers.new(env).merge!(headers) if headers.is_a?(Hash)
-          req = ActionDispatch::Request.new(env, params.is_a?(Hash) ? params : {})
+          if env.is_a?(Hash)
+            env.each { |k, v| req_env[k.to_s] = v }
+          end
+          ActionDispatch::Http::Headers.new(req_env).merge!(headers) if headers.is_a?(Hash)
+          req = ActionDispatch::Request.new(req_env, params.is_a?(Hash) ? params : {})
           if session.is_a?(Hash)
             sess = ActionDispatch::Session.new
             session.each { |k, v| sess[k.to_s] = v }

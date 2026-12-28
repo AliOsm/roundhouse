@@ -907,10 +907,13 @@ fn untyped_subexpressions_baseline() {
     // Measured 1975 with `sum_value` and `written_projection?` (active_record/relation.rb), +6: no blog code calls either, so what
     // they are given is unseeded here; relation.rbs types it for the RBS-paired gate.
     // Measured 1981 with `_in_integer_range` and the texts of a date (active_record/connection.rb, active_support_ext.rb), +6: the blog writes neither in bulk.
+    // Measured 1985 with `_run_after_rollbacks_from` and the rollback `ensure` cleanup in `active_record/connection.rb` (+4):
+    // the CRuby overlay overrides `_run_after_rollbacks_from` to fire `after_rollback` callbacks; `connection.rbs` types it for the RBS-paired gate.
     // Measured 1984 with `_cast_dirty_pairs` and `changes` (active_record/connection.rb), +9: the blog reads no pending pair, so
     // the pairs are unseeded here; connection.rbs types them for the RBS-paired gate.
     // Together: 1990.
-    const CEILING: usize = 1990;
+    // Together: 1994.
+    const CEILING: usize = 1994;
     assert!(
         existing_untyped <= CEILING && like_untyped <= LIKE_CEILING,
         "{} untyped sub-expressions on spinel-blog runtime — exceeds ledger: \
