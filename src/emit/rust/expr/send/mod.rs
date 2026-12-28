@@ -138,6 +138,23 @@ pub(super) fn emit_send(
         }
     }
     if let Some(s) = try_constructor_field_assign(recv, method, args) { return s; }
+    // Generic instance methods live on Box<T>, singleton methods on
+    // Box<()>. Use the ordinary constant receiver for self.class calls
+    // and factories so keyword order, defaults and aliases stay identical.
+    let class_of_self = matches!(recv.map(|r| &*r.node),
+        Some(ExprNode::Send { recv: Some(inner), method, args, .. })
+            if method.as_str() == "class" && args.is_empty() && matches!(&*inner.node, ExprNode::SelfRef));
+    let factory = method == "new" && in_class_method()
+        && recv.is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef));
+    if (class_of_self || factory) && let Some(ctx) = super::current_emit_ctx() {
+        let name = ctx.enclosing_class.borrow();
+        if ctx.generic_classes.contains_key(name.as_str()) {
+            let class = Expr::new(crate::span::Span::synthetic(), ExprNode::Const {
+                path: vec![crate::ident::Symbol::new(name.as_str())],
+            });
+            return emit_send(Some(&class), method, args, block, outer_ty);
+        }
+    }
     if let Some(s) = try_stdlib_class_method(recv, method, args) { return s; }
     if let Some(s) = try_binary_operator(recv, method, args) { return s; }
     if let Some(s) = try_unary_not(recv, method, args) { return s; }
@@ -196,21 +213,6 @@ pub(super) fn emit_send(
         ctx.generic_classes.get(class)?.get(method).cloned()
     });
     let rewritten_method = class_alias.map(|name| super::util::sanitize_ident(&name)).unwrap_or(rewritten_method);
-    // A generic factory lives outside the instance impl. Infer its
-    // constructor arguments from the call, never from that impl's Self.
-    if method == "new" && in_class_method()
-        && recv.is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef))
-        && let Some(crate::ty::Ty::Class { id, args: params }) = outer_ty
-        && !params.is_empty()
-        && current_class_method_param_tys("new").is_some_and(|tys|
-            tys.iter().any(|ty| ty.class_binder(id).is_some()))
-    {
-        let name = id.0.as_str().rsplit("::").next().unwrap();
-        let values = args.iter().enumerate()
-            .map(|(i, a)| coerce_arg_for_class_method("new", i, a))
-            .collect::<Vec<_>>();
-        return format!("{name}::new({})", values.join(", "));
-    }
     let args_s: Vec<String> = args.iter().map(emit_expr).collect();
     // Free functions / module functions (Inflector.pluralize → bare
     // pluralize() in the inflector module). Implicit-self bare calls

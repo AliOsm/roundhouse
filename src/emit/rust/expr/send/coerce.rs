@@ -74,6 +74,9 @@ pub(crate) fn coerce_arg_for_param_ty(arg: &Expr, param_ty: &crate::ty::Ty) -> S
         if let (ExprNode::Hash { entries, .. }, Some(Ty::Hash { key, value })) =
             (&*arg.node, &arg.ty)
         {
+            // The declared pattern supplies optionality even if this
+            // literal has no nils. Reuse the element coercion for T?.
+            let value = match param_ty { Ty::Hash { value, .. } => value, _ => value };
             return super::super::literal::render_hash(entries, Some(((**key).clone(), (**value).clone())));
         }
         if let ExprNode::Array { elements, .. } = &*arg.node {

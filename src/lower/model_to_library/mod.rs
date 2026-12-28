@@ -300,7 +300,7 @@ pub(crate) fn lower_with_generic_classes(
         let mut class = source.clone();
         for m in &mut class.methods {
             if let Some(sig) = generic_signature(app, &source.name, m) {
-                m.signature = Some(sig.clone());
+                m.attach_library_signature(sig.clone());
             }
         }
         extras.push((class.name.clone(), class_info_from_library_class(&class)));

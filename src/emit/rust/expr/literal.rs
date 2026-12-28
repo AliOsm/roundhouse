@@ -113,7 +113,9 @@ pub(super) fn render_hash(
                 // strip any prior STR_BORROW bit so the value is
                 // owned String at the storage slot. Other v_ty shapes
                 // fall through to the param-position coerce.
-                if matches!(v_ty, crate::ty::Ty::Str | crate::ty::Ty::Sym)
+                if let (ExprNode::Hash { entries, .. }, crate::ty::Ty::Hash { key, value }) = (&*v.node, v_ty) {
+                    render_hash(entries, Some(((**key).clone(), (**value).clone())))
+                } else if matches!(v_ty, crate::ty::Ty::Str | crate::ty::Ty::Sym)
                     && matches!(
                         &*v.node,
                         ExprNode::Ivar { .. } | ExprNode::Var { .. } | ExprNode::Send { .. }

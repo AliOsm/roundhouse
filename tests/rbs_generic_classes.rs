@@ -156,7 +156,12 @@ fn constructor_infers_independent_arguments() {
 }
 
 fn generated() -> (String, String) {
-    let classes = parse_library_with_rbs(SOURCE, SIG, "box.rb").unwrap();
+    let mut classes = parse_library_with_rbs(SOURCE, SIG, "box.rb").unwrap();
+    classes.extend(parse_library_with_rbs(
+        b"class Store\n def initialize(h); @h=h; end\n def read(k); @h[k]; end\n def maybe(k); @h[k]; end\nend",
+        "class Store[K,V]\n def initialize: (Hash[K,V] h) -> void\n def read: (K k) -> V\n def maybe: (K k) -> V?\nend",
+        "store.rb",
+    ).unwrap());
     let rs = rust::emit_library_classes(&classes).unwrap();
     let kt = classes
         .iter()
@@ -196,9 +201,15 @@ fn app_calls(target: roundhouse::project::BuildTarget) -> String {
     let mut ruby = String::new();
     let mut rbs = String::new();
     for (name, param, input, output) in [
-        ("Named", "item:", "item: T", "T"),
+        ("Named", "item:, label:", "label: String, item: T", "T"),
         ("Names", "item", "Array[T] item", "Array[T]"),
         ("Scores", "item", "Array[T?] item", "Array[T?]"),
+        (
+            "Ratings",
+            "item",
+            "Hash[String, T?] item",
+            "Hash[String, T?]",
+        ),
         (
             "IndexBox",
             "item",
@@ -228,7 +239,13 @@ fn app_calls(target: roundhouse::project::BuildTarget) -> String {
         dir.join("app/models/article.rb"),
         r#"
 class Article < ActiveRecord::Base
-  def self.probe_keyword; Named.new(item: 42).item; end
+  def self.probe_keyword; Named.new(label: "id", item: 42).item; end
+  def self.probe_named_map; Named.new(item: {answer: 42}, label: "id").item; end
+  def self.probe_records; Twin.new([{answer: 42}]).item; end
+  def self.probe_options; Twin.new(answer: 42).item; end
+  def self.probe_nested; Twin.new({"outer" => {"inner" => 1}}).item; end
+  def self.probe_ratings; Ratings.new({"a" => 1}).item; end
+  def self.probe_full; Scores.new([1]).item; end
   def self.probe_scores; Scores.new([1, nil]).item; end
   def self.probe_array; Names.new(["a", "b"]).item; end
   def self.probe_map; IndexBox.new({"a" => "x"}).item; end
@@ -260,9 +277,11 @@ end
                 code += "\n}\n";
             }
         } else if path.contains("/models/")
-            && ["Named", "Names", "Scores", "IndexBox", "Maybe", "Twin"]
-                .iter()
-                .any(|name| body.contains(&format!(" {name}<T>")))
+            && [
+                "Named", "Names", "Scores", "Ratings", "IndexBox", "Maybe", "Twin",
+            ]
+            .iter()
+            .any(|name| body.contains(&format!(" {name}<T>")))
         {
             let start = if rust {
                 "#[derive(Clone, Default)]"
@@ -299,14 +318,59 @@ fn rust_box_runs() {
     )
     .unwrap();
     rs.push_str(&rust::emit_library_classes(&lookup).unwrap());
+    let keys = parse_library_with_rbs(
+        b"class Keys\n def initialize(key); @key=key; end\n def lookup(map); map[@key]; end\nend",
+        "class Keys[K]\n def initialize: (Array[K] key) -> void\n def lookup: (Hash[Array[K],String] map) -> String?\nend",
+        "keys.rb",
+    ).unwrap();
+    rs.push_str(&rust::emit_library_classes(&keys).unwrap());
+    let factory = parse_library_with_rbs(
+        br#"
+class Factory
+  def initialize(item, enabled = true)
+    @item = item
+    @enabled = enabled
+  end
+  def self.make; self.new(42); end
+  def enabled; @enabled; end
+  def self.answer; 7; end
+  def answer; self.class.answer; end
+end
+"#,
+        r#"
+class Factory[T]
+  def initialize: (T item, ?bool enabled) -> void
+  def self.make: () -> Factory[Integer]
+  def enabled: () -> bool
+  def self.answer: () -> Integer
+  def answer: () -> Integer
+end
+"#,
+        "factory.rb",
+    )
+    .unwrap();
+    rs.push_str(&rust::emit_library_classes(&factory).unwrap());
     rs.push_str(&app_calls(roundhouse::project::BuildTarget::Rust));
     rs.push_str(
         r#"
 #[derive(Clone)]
 struct Article { id: i64 }
 fn main() {
+    let index = Keys::new(vec![1_i64]);
+    assert_eq!(index.lookup(std::collections::HashMap::from([(vec![1], "one".into())])).as_deref(), Some("one"));
+    assert!(Factory::make().enabled());
+    assert_eq!(Factory::new("x".to_string(), false).answer(), 7);
     assert_eq!(Lookup::<i64>::default().lookup(std::collections::HashMap::from([(1, "one".into())]), 1).as_deref(), Some("one"));
     assert_eq!(probe_keyword(), 42);
+    let store = Store::new(std::collections::HashMap::from([(1_i64, "one".to_owned())]));
+    assert_eq!(store.read(1), "one");
+    assert_eq!(store.maybe(2), None);
+    assert_eq!(probe_named_map()["answer"], 42);
+    assert_eq!(probe_records()[0]["answer"], 42);
+    assert_eq!(probe_options()["answer"], 42);
+    assert_eq!(probe_nested()["outer"]["inner"], 1);
+    assert_eq!(probe_ratings()["a"], Some(1));
+    assert_eq!(probe_full(), [Some(1)]);
     assert_eq!(probe_scores(), [Some(1), None]);
     assert_eq!(probe_array(), ["a", "b"]);
     assert_eq!(probe_map()["a"], "x");
@@ -376,6 +440,15 @@ end
 class Article(val id: Long)
 fun main() {
     check(probeKeyword() == 42L)
+    val store = Store(mutableMapOf(1L to "one"))
+    check(store.read(1L) == "one")
+    check(store.maybe(2L) == null)
+    check(probeNamedMap()["answer"] == 42L)
+    check(probeRecords()[0]["answer"] == 42L)
+    check(probeOptions()["answer"] == 42L)
+    check(probeNested()["outer"]?.get("inner") == 1L)
+    check(probeRatings()["a"] == 1L)
+    check(probeFull() == listOf(1L))
     check(probeScores() == listOf(1L, null))
     check(probeArray() == listOf("a", "b"))
     check(probeMap()["a"] == "x")
@@ -773,6 +846,56 @@ fn rust_does_not_apply_arguments_to_an_erased_class() {
     ).unwrap();
     let code = rust::emit_library_classes(&classes).unwrap();
     assert!(code.contains("fn make() -> Wrapper {"), "{code}");
+}
+
+#[test]
+fn an_ivar_alone_does_not_leak_a_free_parameter_into_an_erased_class() {
+    let classes = parse_library_with_rbs(
+        b"class Slot\n def initialize(x); @value=x; end\nend",
+        "class Slot[T]\n @value: T?\n def initialize: (untyped x) -> void\nend",
+        "slot.rb",
+    )
+    .unwrap();
+    let rust = rust::emit_library_classes(&classes).unwrap();
+    let kotlin = kotlin::emit_library_class_result(&classes[0]).unwrap();
+    assert!(rust.contains("pub value: serde_json::Value"), "{rust}");
+    assert!(kotlin.contains("var value: Any?"), "{kotlin}");
+}
+
+#[test]
+fn generic_keys_borrow_even_when_missing_values_are_json_null() {
+    let cache = parse_library_with_rbs(
+        b"class Cache\n def initialize(data); @data = data; end\n def lookup(key); @data[key]; end\nend",
+        "class Cache[K]\n def initialize: (Hash[K, untyped] data) -> void\n def lookup: (K key) -> untyped\nend",
+        "cache.rb",
+    ).unwrap();
+    let code = rust::emit_library_classes(&cache).unwrap();
+    assert!(
+        code.contains(".get(&key).cloned().unwrap_or(serde_json::Value::Null)"),
+        "{code}"
+    );
+}
+
+#[test]
+fn generic_tuple_defaults_require_only_the_elements_they_construct() {
+    for (field, allowed) in [
+        ("[T, String]", false),
+        ("[String, [T, Integer]]", false),
+        ("[Array[T], T?]", true),
+        ("Hash[String, T]", true),
+    ] {
+        let classes = parse_library_with_rbs(
+            b"class Slot\n def initialize; end\n def store(item); @item = item; end\nend",
+            &format!("class Slot[T]\n def initialize: () -> void\n def store: ({field} item) -> void\nend"),
+            "slot.rb",
+        ).unwrap();
+        let result = rust::emit_library_classes(&classes);
+        if allowed {
+            assert!(result.is_ok(), "{field}: {result:?}");
+        } else {
+            assert!(result.unwrap_err().contains("@item"), "{field}");
+        }
+    }
 }
 
 #[test]

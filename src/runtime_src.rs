@@ -545,7 +545,7 @@ pub fn parse_library_with_rbs(
     // `propagate_expected_to_empty_container` — without this, Go/Kotlin/
     // C#/Swift emit `[]interface{}` / `MutableList<Any?>` and fail when
     // `[]` returns `String?`.
-    let rbs_ivars_by_class = crate::rbs::parse_app_ivars(rbs_src)?;
+    let mut rbs_ivars_by_class = crate::rbs::parse_app_ivars(rbs_src)?;
 
     // The class-grouped sig parser doesn't carry the `%a{abstract}`
     // annotation; the flat parser does. Use the flat result purely as
@@ -633,7 +633,7 @@ pub fn parse_library_with_rbs(
                     class_name, m.name
                 ));
             }
-            m.signature = Some(sig);
+            m.attach_library_signature(sig);
         }
         // With the signatures on, a raise-bodied reader/writer pair
         // becomes the attribute it stands in for, plus its zero in
@@ -711,6 +711,11 @@ pub fn parse_library_with_rbs(
         let scope_constants = class_constants.get(&lc.name).unwrap_or(&constants);
         let class_name = lc.name.clone();
         let binder = lc.class_params().cloned();
+        // An ivar alone cannot bind a class argument at a call site.
+        // Leave those fields flow-typed, without leaking a free T.
+        if binder.is_none() && let Some(fields) = rbs_ivars_by_class.get_mut(&class_name) {
+            fields.retain(|_, ty| !ty.contains_class_param());
+        }
         let build_ctx = |m: &MethodDef, ivars: &crate::det::HashMap<Symbol, Ty>| {
             let mut ctx = crate::analyze::Ctx::library_method(&class_name, binder.as_ref(), m, ivars);
             ctx.constants = scope_constants.clone();

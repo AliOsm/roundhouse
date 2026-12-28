@@ -100,12 +100,11 @@ thread_local! {
     /// the safe default.
     static METHOD_PARAMS: RefCell<HashMap<String, HashSet<String>>> =
         RefCell::new(HashMap::default());
-    /// `"Receiver.method"` → positional parameter types (required and
-    /// optional only, in call order). A hash literal passed in one of
+    /// Receiver and method name to RBS parameters. A hash literal passed in one of
     /// those slots is pinned to that `Hash[K, V]` instead of the
     /// blanket `<String, Any?>` — Kotlin maps are invariant, so
     /// `MutableMap<String, Any?>` is not a `MutableMap<String, String?>`.
-    static METHOD_PARAM_TYS: RefCell<HashMap<String, Vec<crate::ty::Ty>>> =
+    static METHOD_PARAM_TYS: RefCell<HashMap<String, Vec<crate::ty::Param>>> =
         RefCell::new(HashMap::default());
     /// Full `var <name>: <T> = <default>` declarations for locals whose
     /// first assignment is inside a nested scope (an `if`/loop/block) yet are
@@ -236,12 +235,9 @@ pub(super) fn register_method_params(receiver: &str, method: &str, params: HashS
     });
 }
 
-/// Register positional parameter types for `Receiver.method`. Keyword,
-/// rest, and block params are omitted so index `i` is the i-th
-/// positional argument at the call.
-pub(super) fn register_method_param_tys(receiver: &str, method: &str, tys: Vec<crate::ty::Ty>) {
+pub(super) fn register_method_param_tys(receiver: &str, method: &str, params: &[crate::ty::Param]) {
     METHOD_PARAM_TYS.with(|m| {
-        m.borrow_mut().insert(format!("{receiver}.{}", camel(method)), tys);
+        m.borrow_mut().insert(format!("{receiver}.{}", camel(method)), params.to_vec());
     });
 }
 
@@ -2449,10 +2445,10 @@ fn emit_call_args(recv: Option<&Expr>, method: &str, args: &[Expr]) -> String {
                     let mut parts: Vec<String> = head
                         .iter()
                         .enumerate()
-                        .map(|(i, a)| emit_positional_arg(recv, method, i, a))
+                        .map(|(i, a)| emit_argument(recv, method, ArgSlot::Positional(i), a))
                         .collect();
                     for (k, (_, v)) in keys.iter().zip(entries.iter()) {
-                        parts.push(format!("{k} = {}", emit_expr(v)));
+                        parts.push(format!("{k} = {}", emit_argument(recv, method, ArgSlot::Keyword(k), v)));
                     }
                     return parts.join(", ");
                 }
@@ -2461,33 +2457,58 @@ fn emit_call_args(recv: Option<&Expr>, method: &str, args: &[Expr]) -> String {
     }
     args.iter()
         .enumerate()
-        .map(|(i, a)| emit_positional_arg(recv, method, i, a))
+        .map(|(i, a)| emit_argument(recv, method, ArgSlot::Positional(i), a))
         .collect::<Vec<_>>()
         .join(", ")
 }
 
-/// A positional argument. A non-kwargs hash literal whose callee
-/// parameter is a concrete `Hash[K, V]` is built as that Kotlin map
-/// type. Everywhere else the argument emits as itself, so mixed maps
-/// keep the `<String, Any?>` pin.
-fn emit_positional_arg(recv: Option<&Expr>, method: &str, index: usize, arg: &Expr) -> String {
-    if let ExprNode::Hash { entries, kwargs: false } = &*arg.node {
-        if let Some(ty) = method_positional_param_ty(recv, method, index) {
-            if ty.contains_class_param() {
-                return emit_hash_precise(entries, arg);
-            }
-            if let Some(pinned) = try_emit_pinned_hash(entries, &ty) {
-                return pinned;
-            }
+enum ArgSlot<'a> {
+    Positional(usize),
+    Keyword(&'a str),
+}
+
+fn emit_argument(recv: Option<&Expr>, method: &str, slot: ArgSlot<'_>, arg: &Expr) -> String {
+    if matches!(&*arg.node, ExprNode::Hash { .. } | ExprNode::Array { .. })
+        && let Some(ty) = method_param_ty(recv, method, &slot)
+    {
+        if method == "initialize" && let Some(actual) = &arg.ty
+            && let Some(storage) = ty.argument_storage_type(actual)
+        {
+            return emit_generic_literal(arg, &storage);
+        }
+        if matches!(slot, ArgSlot::Positional(_))
+            && let ExprNode::Hash { entries, kwargs: false } = &*arg.node
+            && let Some(pinned) = try_emit_pinned_hash(entries, &ty)
+        {
+            return pinned;
         }
     }
     emit_expr(arg)
 }
 
-fn method_positional_param_ty(
+/// A generic constructor infers its invariant mutable containers from
+/// the argument. Pin nested literals to the same storage types as the IR.
+fn emit_generic_literal(arg: &Expr, ty: &crate::ty::Ty) -> String {
+    use crate::ty::Ty;
+    match (&*arg.node, ty.peel_nilable()) {
+        (ExprNode::Hash { entries, .. }, Ty::Hash { key, value }) => {
+            let pairs = entries.iter().map(|(k, v)| {
+                format!("{} to {}", emit_generic_literal(k, key), emit_generic_literal(v, value))
+            }).collect::<Vec<_>>();
+            format!("mutableMapOf<{}, {}>({})", kotlin_ty(key), kotlin_ty(value), pairs.join(", "))
+        }
+        (ExprNode::Array { elements, .. }, Ty::Array { elem }) => {
+            let items = elements.iter().map(|e| emit_generic_literal(e, elem)).collect::<Vec<_>>();
+            format!("mutableListOf<{}>({})", kotlin_ty(elem), items.join(", "))
+        }
+        _ => emit_expr(arg),
+    }
+}
+
+fn method_param_ty(
     recv: Option<&Expr>,
     method: &str,
-    index: usize,
+    slot: &ArgSlot<'_>,
 ) -> Option<crate::ty::Ty> {
     let start = match recv.map(|r| &*r.node) {
         Some(ExprNode::Const { path }) => {
@@ -2509,7 +2530,16 @@ fn method_positional_param_ty(
         let found = METHOD_PARAM_TYS.with(|m| {
             m.borrow()
                 .get(&format!("{c}.{}", camel(method)))
-                .and_then(|tys| tys.get(index).cloned())
+                .and_then(|params| {
+                    use crate::ty::ParamKind;
+                    match slot {
+                        ArgSlot::Keyword(name) => params.iter().find(|p|
+                            matches!(p.kind, ParamKind::Keyword { .. }) && camel(p.name.as_str()) == *name),
+                        ArgSlot::Positional(i) => params.iter().filter(|p|
+                            matches!(p.kind, ParamKind::Required | ParamKind::Optional)).nth(*i),
+                    }
+                })
+                .map(|p| (*p.ty).clone())
         });
         if found.is_some() {
             return found;
@@ -2651,9 +2681,13 @@ mod equal_and_hash_pin_tests {
         register_method_param_tys(
             "HeaderStore",
             "merge!",
-            vec![Ty::Hash {
-                key: std::sync::Arc::new(Ty::Str),
-                value: std::sync::Arc::new(Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() }),
+            &[crate::ty::Param {
+                name: Symbol::from("headers"),
+                kind: crate::ty::ParamKind::Required,
+                ty: Ty::Hash {
+                    key: std::sync::Arc::new(Ty::Str),
+                    value: std::sync::Arc::new(Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() }),
+                }.into(),
             }],
         );
         let mut recv = var("headers");

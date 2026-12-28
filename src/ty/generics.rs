@@ -6,6 +6,33 @@ use crate::dialect::LibraryClass;
 use crate::ident::ClassId;
 use std::sync::Arc;
 
+impl crate::dialect::MethodDef {
+    /// RBS groups required and optional keywords, while Ruby keeps source
+    /// order. Align once before body typing and positional target emission.
+    pub(crate) fn attach_library_signature(&mut self, mut sig: Ty) {
+        use super::ParamKind;
+        if sig.contains_class_param()
+            && let Ty::Fn(function) = &mut sig
+        {
+            for (i, param) in self.params.iter().enumerate() {
+                if matches!(param.ty_kind(), ParamKind::Keyword { .. })
+                    && function
+                        .params
+                        .get(i)
+                        .is_some_and(|p| matches!(p.kind, ParamKind::Keyword { .. }))
+                    && let Some(j) = function.params.iter().position(|p| {
+                        matches!(p.kind, ParamKind::Keyword { .. }) && p.name == param.name
+                    })
+                    && i != j
+                {
+                    function.params.swap(i, j);
+                }
+            }
+        }
+        self.signature = Some(sig);
+    }
+}
+
 impl LibraryClass {
     pub fn class_params(&self) -> Option<&Arc<ClassParams>> {
         self.methods
@@ -177,6 +204,27 @@ impl Ty {
                 .map(|t| t.unwrap_or(Ty::Untyped))
                 .collect(),
         })
+    }
+
+    /// The literal fixes T but the pattern still supplies the container
+    /// shape. For Array[T?] and [1], storage is Array[Integer?].
+    pub(crate) fn argument_storage_type(&self, actual: &Ty) -> Option<Ty> {
+        let Ty::TypeParam { binder, .. } =
+            self.find_type(&|t| matches!(t, Ty::TypeParam { .. }))?
+        else {
+            return None;
+        };
+        let mut slots = vec![None; binder.names.len()];
+        self.bind_argument(&binder.owner, actual, &mut slots);
+        Some(
+            self.subst_self(&Ty::Class {
+                id: binder.owner.clone(),
+                args: slots
+                    .into_iter()
+                    .map(|t| t.unwrap_or(Ty::Untyped))
+                    .collect(),
+            }),
+        )
     }
 
     fn bind_argument(&self, owner: &ClassId, actual: &Ty, slots: &mut [Option<Ty>]) {

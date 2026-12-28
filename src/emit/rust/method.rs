@@ -671,7 +671,7 @@ pub(super) fn emit_instance_method(
             collect_ivars_assigned_in_body(&m.body);
         for (fname, fty) in ivars {
             if !assigned.contains(fname) {
-                if matches!(fty, Ty::TypeParam { .. }) {
+                if needs_generic_default(fty) {
                     return Err(format!("generic field @{fname} needs an assignment in initialize"));
                 }
                 writeln!(
@@ -790,6 +790,15 @@ fn synthesize_default_body_if_empty(body: String, return_ty: Option<&Ty>) -> Str
         return body;
     }
     default_value_for_ty(ret)
+}
+
+// Tuple defaults construct every element, unlike an empty map, list or None.
+fn needs_generic_default(ty: &Ty) -> bool {
+    match ty {
+        Ty::TypeParam { .. } => true,
+        Ty::Tuple { elems } => elems.iter().any(needs_generic_default),
+        _ => false,
+    }
 }
 
 fn default_value_for_ty(ty: &Ty) -> String {

@@ -477,7 +477,7 @@ pub fn emit_library_class(lc: &LibraryClass) -> String {
         if has_return {
             set_return_label(Some("run"));
         }
-        let body = emit_body(&m.body, false);
+        let body = emit_body(&m.body, None);
         set_return_label(None);
         let inner = if has_return {
             format!("run {{\n{}\n}}", indent4(&body))
@@ -769,23 +769,12 @@ fn register_params_for(receiver: &str, methods: &[MethodDef]) {
                 || matches!(p.ty_kind(), crate::ty::ParamKind::Keyword { .. }))
                 .map(|p| camel(p.name.as_str())).collect(),
         );
-        register_method_param_tys(receiver, m.name.as_str(), positional_signature_tys(m));
+        let params = match &m.signature {
+            Some(Ty::Fn(sig)) => sig.params.as_slice(),
+            _ => &[],
+        };
+        register_method_param_tys(receiver, m.name.as_str(), params);
     }
-}
-
-/// Positional parameter types from the RBS signature, in call order.
-/// Keyword, rest, and block params are not positional arguments.
-fn positional_signature_tys(m: &MethodDef) -> Vec<Ty> {
-    use crate::ty::ParamKind;
-    let Some(Ty::Fn(fn_ty)) = m.signature.as_ref() else {
-        return Vec::new();
-    };
-    let FnTy { params, .. } = &**fn_ty;
-    params
-        .iter()
-        .filter(|p| matches!(p.kind, ParamKind::Required | ParamKind::Optional))
-        .map(|p| (*p.ty).clone())
-        .collect()
 }
 
 fn indent_method(s: &str) -> String {
@@ -1068,7 +1057,7 @@ fn emit_method(m: &MethodDef, modifier: &str) -> String {
         let ret = ret_ty.clone().unwrap_or(Ty::Untyped);
         format!("return {}", default_for(&ret))
     } else {
-        emit_body(&m.body, returns_value)
+        emit_body(&m.body, ret_ty.as_ref().filter(|_| returns_value))
     };
     // Prepend any hoisted `var` declarations (locals first assigned in a
     // nested scope but used at an outer level) computed by `begin_method`.
@@ -1119,30 +1108,37 @@ fn indent4(s: &str) -> String {
 
 /// Emit a method body, adding an explicit `return` to the final statement
 /// when the method returns a value (Ruby implicit return → Kotlin).
-fn emit_body(body: &Expr, returns_value: bool) -> String {
-    if !returns_value {
-        return emit_expr(body);
-    }
+fn emit_body(body: &Expr, ret: Option<&Ty>) -> String {
+    let Some(ret) = ret else { return emit_expr(body) };
     match &*body.node {
         ExprNode::Seq { exprs } if !exprs.is_empty() => {
             let mut lines: Vec<String> = exprs[..exprs.len() - 1].iter().map(emit_expr).collect();
-            lines.push(wrap_return(&exprs[exprs.len() - 1]));
+            lines.push(wrap_return(&exprs[exprs.len() - 1], ret));
             lines.join("\n")
         }
-        _ => wrap_return(body),
+        _ => wrap_return(body, ret),
     }
 }
 
 /// Prefix `return` unless the expression is already terminal or is a
 /// statement that has no value (assignment, loop).
-fn wrap_return(e: &Expr) -> String {
+fn wrap_return(e: &Expr, ret: &Ty) -> String {
+    // An RBS return of V (not V?) promises the key exists. getValue
+    // also preserves a stored null when V itself is nullable.
+    if let ExprNode::Send { recv: Some(map), method, args, .. } = &*e.node
+        && method.as_str() == "[]" && args.len() == 1
+        && let Some(Ty::Hash { key, value }) = map.ty.as_ref().map(Ty::peel_nilable)
+        && key.contains_class_param() && value.as_ref() == ret && !kotlin_ty(ret).ends_with('?')
+    {
+        return format!("return {}.getValue({})", emit_expr(map), emit_expr(&args[0]));
+    }
     // A nested `Seq` (e.g. the `else` block of a guard-return method) has
     // its *last* statement as its value — recurse so `return` lands there,
     // not on the whole block. Without this, a multi-statement tail emits
     // `return <stmt1>\n<stmt2>…` (the `return val stmt = …` bug).
     if let ExprNode::Seq { exprs } = &*e.node {
         if !exprs.is_empty() {
-            return emit_body(e, true);
+            return emit_body(e, Some(ret));
         }
     }
     // An empty `{}` / `[]` literal in return position: emit the

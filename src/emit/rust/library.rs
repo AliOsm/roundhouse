@@ -260,7 +260,7 @@ pub fn emit_library_class(class: &LibraryClass) -> Result<String, String> {
             let hash_key = ivars.iter().map(|(_, ty)| ty)
                 .chain(class.methods.iter().filter_map(|m| m.signature.as_ref()))
                 .any(|ty| ty.find_type(&|t| matches!(t, Ty::Hash { key, .. }
-                    if matches!(key.as_ref(), Ty::TypeParam { index, .. } if *index == i))).is_some());
+                    if key.find_type(&|t| matches!(t, Ty::TypeParam { index, .. } if *index == i)).is_some())).is_some());
             if hash_key { format!("{n}: Clone + Eq + std::hash::Hash") }
             else { format!("{n}: Clone") }
         }).collect::<Vec<_>>();
