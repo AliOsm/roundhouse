@@ -7042,11 +7042,16 @@ fn scoped_add(expr: &Expr, ctx: &Ctx) -> Option<(Expr, &'static str, Symbol)> {
 pub(crate) fn rewrite(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<ClassId> {
     let Some((owner, prefix, name)) = scoped_add(expr, ctx) else { return rewrite_as_written(expr, ctx, locals) };
     let model = rewrite_as_written(expr, ctx, locals);
-    if let ExprNode::Send { recv: Some(_), method, .. } = &mut *expr.node
+    let span = expr.span;
+    if let ExprNode::Send { recv: Some(_), method, args, .. } = &mut *expr.node
         && matches!(method.as_str(), "build" | "new" | "create" | "create!")
     {
-        *method = Symbol::from("new");
-        let (span, ty) = (expr.span, expr.ty.clone());
+        // Not `new`: Spinel's relation has no such method, and its `build` takes the attributes always.
+        *method = Symbol::from("build");
+        if args.is_empty() {
+            args.push(syn(span, ExprNode::Hash { entries: vec![], kwargs: false }));
+        }
+        let ty = expr.ty.clone();
         let record = std::mem::replace(expr, syn(span, ExprNode::Lit { value: Literal::Nil }));
         let recv = (!matches!(&*owner.node, ExprNode::SelfRef)).then_some(owner);
         let to_owner = |prefix: &str, record: Expr| {
