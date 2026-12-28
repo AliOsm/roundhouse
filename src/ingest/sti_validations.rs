@@ -341,6 +341,15 @@ pub(super) fn apply(
         }
     }
     placed.sort_by_key(|(depth, ..)| *depth);
+    // From the class that declares it, and rooted: the model it moves to may see another class by that name.
+    for (_, _, h) in &mut placed {
+        for item in &mut h.items {
+            if let ModelBodyItem::Association { assoc: Association::HasMany { target, .. } | Association::HasOne { target, .. }, .. } = item {
+                let found = super::app::namespaced_target(h.class.0.as_str(), target, |name| app.models.iter().any(|m| m.name.0.as_str() == name));
+                *target = ClassId(Symbol::from(format!("::{}", found.0)));
+            }
+        }
+    }
     decline_shared_names(app, &mut placed);
     for (_, i, mut h) in placed {
         require_parents(&mut h, required_by_default);
@@ -418,7 +427,7 @@ fn decline_shared_names(app: &App, placed: &mut [(usize, usize, Harvested)]) {
         });
         let table = app.schema.tables.get(&model.table.0);
         let keyless = |target: &ClassId, key: &Symbol| {
-            let table = app.models.iter().find(|m| m.name == *target).and_then(|m| app.schema.tables.get(&m.table.0));
+            let table = app.models.iter().find(|m| m.name.0.as_str() == target.0.as_str().trim_start_matches("::")).and_then(|m| app.schema.tables.get(&m.table.0));
             table.is_none_or(|t| t.columns.iter().all(|c| c.name != *key))
         };
         let taken = |assoc: &Association| {
@@ -429,7 +438,7 @@ fn decline_shared_names(app: &App, placed: &mut [(usize, usize, Harvested)]) {
             };
             !typed
                 || module(&h.class) != module(&model.name)
-                || matches!(assoc, Association::BelongsTo { target, .. } | Association::HasMany { target, .. } | Association::HasOne { target, .. } if inside(&class, target) || inside(&model.name, target))
+                || matches!(assoc, Association::BelongsTo { target, .. } if inside(&class, target) || inside(&model.name, target))
                 || matches!(assoc, Association::HasMany { target, foreign_key, .. } | Association::HasOne { target, foreign_key, .. } if keyless(target, foreign_key))
                 || matches!(assoc, Association::BelongsTo { foreign_key, .. } if table.is_some_and(|t| t.columns.iter().all(|c| c.name != *foreign_key)))
                 || model.associations().any(|own| own.name() == assoc.name())
