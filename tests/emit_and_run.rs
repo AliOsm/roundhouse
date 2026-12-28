@@ -24444,6 +24444,10 @@ mod dup_after_initialize_app;
 mod model_update_override;
 #[path = "emit_and_run/new_nil_assigns_nothing.rs"]
 mod new_nil_assigns_nothing;
+#[path = "support/temporal_attribute_values_app.rs"]
+mod temporal_attribute_values_app;
+#[path = "emit_and_run/temporal_attribute_values.rs"]
+mod temporal_attribute_values;
 #[path = "emit_and_run/partial_select_write.rs"]
 mod partial_select_write;
 #[path = "emit_and_run/record_toggle.rs"]

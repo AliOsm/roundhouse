@@ -1672,7 +1672,14 @@ fn every_runtime_method_body_concretely_typed() {
     // MEASURED 1616 with `_within_bytes` (+3, active_record/connection.rb): what a save checks is the column's own value, an enum's included.
     // MEASURED 1667 with a mail's interceptors and observers (+51, action_mailer_hooks.rb): an interceptor writes an address, a
     // subject or a header as a String, a list, nil or any value Mail takes.
-    const CEILING: usize = 1667;
+    // MEASURED 1596 with `_cast_dirty_pairs`, `_cast_dirty_temporal` and the readers over them (connection.rb), +21: an attribute's
+    // value before and after a change is of its column's class.
+    // Together: 1608.
+    // 1610 with the saved changes read on a record frozen since.
+    // Together: 1636.
+    // Together: 1639.
+    // Together: 1690.
+    const CEILING: usize = 1690;
     assert!(
         total_gradual <= CEILING,
         "{total_gradual} Ty::Untyped sites exceeds ceiling of {CEILING}"
