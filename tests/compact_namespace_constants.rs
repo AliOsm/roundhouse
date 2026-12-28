@@ -237,3 +237,104 @@ end
         "reflective reopen via container holding StepColumn must block live inclusion"
     );
 }
+
+#[test]
+fn unrelated_nested_value_const_does_not_taint_stdlib_boot_call() {
+    let base: Vec<(&str, &str)> = vec![
+        (
+            "db/schema.rb",
+            r#"ActiveRecord::Schema[8.1].define(version: 1) do
+  create_table "boards", force: :cascade do |t|
+    t.string "memory_mode"
+  end
+end
+"#,
+        ),
+        (
+            "app/models/application_record.rb",
+            "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n",
+        ),
+        (
+            "app/models/memory_store.rb",
+            "class MemoryStore\n  MODES = %w[none solo all].freeze\nend\n",
+        ),
+        (
+            "app/models/board.rb",
+            "class Board < ApplicationRecord\n  validates :memory_mode, inclusion: { in: MemoryStore::MODES }\nend\n",
+        ),
+        // An unrelated library/gem defines a nested value constant named `JSON`
+        // and another constant references both `JSON` and `MemoryStore::MODES`
+        // through a shared schema name.
+        (
+            "app/lib/schema_validator/content.rb",
+            "module SchemaValidator\n  module Content\n    JSON = proc { |x| x }\n  end\nend\n",
+        ),
+        (
+            "app/services/mode_tool.rb",
+            "class ModeTool\n  INPUT_SCHEMA = { mode: MemoryStore::MODES, codec: SchemaValidator::Content::JSON }.freeze\n  def self.leak = (x = MemoryStore::MODES; x)\nend\n",
+        ),
+        (
+            "config/initializers/app_tokens.rb",
+            "module AppTokens\n  def self.encode(payload) = JSON.generate(payload)\n  def self.decode(raw) = JSON.parse(raw)\nend\n",
+        ),
+        ("config/routes.rb", "Rails.application.routes.draw do\nend\n"),
+    ];
+
+    let tree: std::collections::HashMap<std::path::PathBuf, Vec<u8>> = base
+        .iter()
+        .map(|(p, s)| (std::path::PathBuf::from(p), s.as_bytes().to_vec()))
+        .collect();
+    let app = roundhouse::ingest::ingest_app_from_tree(tree).expect("ingest");
+    let board = app.models.iter().find(|m| m.name.0.as_str() == "Board").expect("Board");
+    let rules = format!("{:?}", board.validations().collect::<Vec<_>>());
+    assert!(
+        rules.contains("InclusionCall"),
+        "nested SchemaValidator::Content::JSON must not cause JSON.generate in AppTokens to taint boot_taint, got: {rules}"
+    );
+
+    // A boot initializer that reaches MemoryStore::MODES via `include` in a
+    // later-sorting initializer must still taint `MODES` and block live inclusion.
+    let mut included_tree: std::collections::HashMap<std::path::PathBuf, Vec<u8>> = base
+        .iter()
+        .map(|(p, s)| (std::path::PathBuf::from(p), s.as_bytes().to_vec()))
+        .collect();
+    included_tree.insert(
+        std::path::PathBuf::from("app/lib/mode_helper.rb"),
+        b"module ModeHelper\n  MODES = MemoryStore::MODES\nend\n".to_vec(),
+    );
+    included_tree.insert(
+        std::path::PathBuf::from("config/initializers/a_mutate.rb"),
+        b"module BootMutator\n  def self.patch = MODES << \"extra\"\nend\n".to_vec(),
+    );
+    included_tree.insert(
+        std::path::PathBuf::from("config/initializers/z_include.rb"),
+        b"module BootMutator\n  include ModeHelper\nend\n".to_vec(),
+    );
+    let included_app = roundhouse::ingest::ingest_app_from_tree(included_tree).expect("ingest");
+    let board_inc = included_app.models.iter().find(|m| m.name.0.as_str() == "Board").expect("Board");
+    assert!(
+        board_inc.validations().next().is_none(),
+        "boot mutation reaching MODES via an included module must still block live inclusion"
+    );
+
+    // A boot initializer mutating a constant inside `class << self` must stay
+    // conservative and block live inclusion.
+    let mut sclass_tree: std::collections::HashMap<std::path::PathBuf, Vec<u8>> = base
+        .iter()
+        .map(|(p, s)| (std::path::PathBuf::from(p), s.as_bytes().to_vec()))
+        .collect();
+    sclass_tree.insert(
+        std::path::PathBuf::from("app/lib/mode_helper.rb"),
+        b"module ModeHelper\n  MODES = MemoryStore::MODES\nend\n".to_vec(),
+    );
+    sclass_tree.insert(
+        std::path::PathBuf::from("config/initializers/sclass_mutate.rb"),
+        b"module BootSclass\n  class << self\n    include ModeHelper\n    MODES << \"extra\"\n  end\nend\n".to_vec(),
+    );
+    let sclass_app = roundhouse::ingest::ingest_app_from_tree(sclass_tree).expect("ingest");
+    let board_sc = sclass_app.models.iter().find(|m| m.name.0.as_str() == "Board").expect("Board");
+    assert!(
+        board_sc.validations().next().is_none(),
+        "boot mutation inside class << self must still block live inclusion"
+    );
+}

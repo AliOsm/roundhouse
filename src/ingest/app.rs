@@ -1355,11 +1355,17 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
     // constant an initializer appends to, replaces or reassigns has that
     // value when a validation or a constraint reads it, not the input's.
     let boot_files = boot_source_files(vfs, dir, &enum_input_files)?;
+    let mut boot_sources: Vec<(Vec<u8>, String)> = Vec::new();
     for file in &boot_files {
         if let Some(text) = read_or_ledger(vfs, file)? {
-            enum_constants.record_boot(&text, &file.display().to_string());
+            boot_sources.push((text, file.display().to_string()));
         }
     }
+    let boot_refs: Vec<(&[u8], &str)> = boot_sources
+        .iter()
+        .map(|(text, path)| (text.as_slice(), path.as_str()))
+        .collect();
+    enum_constants.record_boot_files(&boot_refs);
     // Controllers and helpers are read after the models, too late for a list one of them appends to: a validation has copied it by then.
     let changeable = enum_constants.unfrozen_list_names();
     if !changeable.is_empty() {
@@ -3073,11 +3079,17 @@ end
                 route_inputs.record_again(&text, &file.display().to_string());
             }
         }
+        let mut route_boot_sources: Vec<(Vec<u8>, String)> = Vec::new();
         for file in &boot_files {
             if let Some(text) = read_or_ledger(vfs, file)? {
-                route_inputs.record_boot(&text, &file.display().to_string());
+                route_boot_sources.push((text, file.display().to_string()));
             }
         }
+        let route_boot_refs: Vec<(&[u8], &str)> = route_boot_sources
+            .iter()
+            .map(|(text, path)| (text.as_slice(), path.as_str()))
+            .collect();
+        route_inputs.record_boot_files(&route_boot_refs);
         route_inputs.finish();
         let mut drawn = Vec::new();
         let rack_scan = literal_rack_apps(&app, dir, || {
