@@ -134,6 +134,7 @@ pub fn emit_module(methods: &[MethodDef]) -> Result<String, String> {
 /// Subsequent commits drive the per-ExprNode body emit until the
 /// produced Rust is `cargo check`-clean.
 pub fn emit_library_class(class: &LibraryClass) -> Result<String, String> {
+    let class = &*class.for_typed_emit();
     // Not for a class: a bare constant in a module body is the module's own nested class, the shape runtime modules raise
     super::expr::set_current_ruby_class_name(if class.is_module { class.name.0.as_str() } else { "" });
     // Strip the namespace prefix (`ActiveSupport::HashWithIndifferentAccess`

@@ -155,6 +155,7 @@ fn emit_object_body_ivars(
 }
 
 pub fn emit_library_class(lc: &LibraryClass) -> String {
+    let lc = &*lc.for_typed_emit();
     mixed_ivars::enter(lc);
     let name = lc.name.0.as_str();
     let class_name = type_name(name);
@@ -1128,7 +1129,8 @@ fn wrap_return(e: &Expr, ret: &Ty) -> String {
     if let ExprNode::Send { recv: Some(map), method, args, .. } = &*e.node
         && method.as_str() == "[]" && args.len() == 1
         && let Some(Ty::Hash { key, value }) = map.ty.as_ref().map(Ty::peel_nilable)
-        && key.contains_class_param() && value.as_ref() == ret && !kotlin_ty(ret).ends_with('?')
+        && (key.contains_class_param() || value.contains_class_param())
+        && value.as_ref() == ret && !kotlin_ty(ret).ends_with('?')
     {
         return format!("return {}.getValue({})", emit_expr(map), emit_expr(&args[0]));
     }

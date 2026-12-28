@@ -157,11 +157,13 @@ fn constructor_infers_independent_arguments() {
 
 fn generated() -> (String, String) {
     let mut classes = parse_library_with_rbs(SOURCE, SIG, "box.rb").unwrap();
-    classes.extend(parse_library_with_rbs(
-        b"class Store\n def initialize(h); @h=h; end\n def read(k); @h[k]; end\n def maybe(k); @h[k]; end\nend",
-        "class Store[K,V]\n def initialize: (Hash[K,V] h) -> void\n def read: (K k) -> V\n def maybe: (K k) -> V?\nend",
-        "store.rb",
-    ).unwrap());
+    for (name, params, key) in [("Store", "K,V", "K"), ("Labels", "V", "String")] {
+        classes.extend(parse_library_with_rbs(
+            format!("class {name}\n def initialize(h); @h=h; end\n def read(k); @h[k]; end\n def maybe(k); @h[k]; end\nend").as_bytes(),
+            &format!("class {name}[{params}]\n def initialize: (Hash[{key},V] h) -> void\n def read: ({key} k) -> V\n def maybe: ({key} k) -> V?\nend"),
+            "store.rb",
+        ).unwrap());
+    }
     let rs = rust::emit_library_classes(&classes).unwrap();
     let kt = classes
         .iter()
@@ -225,9 +227,31 @@ fn app_calls(target: roundhouse::project::BuildTarget) -> String {
         rbs += &format!(
             "class {name}[T]\n def initialize: ({input}) -> void\n def item: () -> {output}\n"
         );
+        if name == "IndexBox" {
+            ruby += " def merge(extra); extra; end\n";
+            rbs += " def merge: (Hash[String,T] extra) -> Hash[String,T]\n";
+        }
         if name == "Twin" {
-            ruby += " def self.item; 7; end\n def answer; 42; end\n";
-            rbs += " def self.item: () -> Integer\n def answer: () -> Integer\n";
+            ruby += "
+ def self.item; 7; end
+ def answer; 42; end
+ def replicate; self.class.new(@item); end
+ def self.seed; number = 17; new(number); end
+ def self.explicit; return self.new(23); end
+ def class_item; 9; end
+ def empty?; false; end
+ def self.empty?; true; end
+";
+            rbs += "
+ def self.item: () -> Integer
+ def answer: () -> Integer
+ def replicate: () -> Twin[T]
+ def self.seed: () -> instance
+ def self.explicit: () -> instance
+ def class_item: () -> Integer
+ def empty?: () -> bool
+ def self.empty?: () -> bool
+";
         }
         ruby += "end\n";
         rbs += "end\n";
@@ -239,11 +263,18 @@ fn app_calls(target: roundhouse::project::BuildTarget) -> String {
         dir.join("app/models/article.rb"),
         r#"
 class Article < ActiveRecord::Base
+  def self.probe_merge; IndexBox.new({"a" => 1}).merge({"b" => 2}); end
+  def self.probe_predicate; Twin.empty?; end
+  def self.probe_copy; Twin.new("test").replicate.item; end
+  def self.probe_explicit; Twin.explicit.item; end
+  def self.probe_seed; Twin.seed.item; end
   def self.probe_keyword; Named.new(label: "id", item: 42).item; end
   def self.probe_named_map; Named.new(item: {answer: 42}, label: "id").item; end
   def self.probe_records; Twin.new([{answer: 42}]).item; end
   def self.probe_options; Twin.new(answer: 42).item; end
   def self.probe_nested; Twin.new({"outer" => {"inner" => 1}}).item; end
+  def self.probe_missing; IndexBox.new({"a" => 1, "b" => nil}).item; end
+  def self.probe_strings; Ratings.new({"a" => "x"}).item; end
   def self.probe_ratings; Ratings.new({"a" => 1}).item; end
   def self.probe_full; Scores.new([1]).item; end
   def self.probe_scores; Scores.new([1, nil]).item; end
@@ -361,14 +392,25 @@ fn main() {
     assert!(Factory::make().enabled());
     assert_eq!(Factory::new("x".to_string(), false).answer(), 7);
     assert_eq!(Lookup::<i64>::default().lookup(std::collections::HashMap::from([(1, "one".into())]), 1).as_deref(), Some("one"));
+    assert_eq!(probe_merge()["b"], 2);
+    assert!(probe_predicate());
+    assert_eq!(probe_copy(), "test");
+    assert_eq!(probe_explicit(), 23);
+    assert_eq!(probe_seed(), 17);
     assert_eq!(probe_keyword(), 42);
     let store = Store::new(std::collections::HashMap::from([(1_i64, "one".to_owned())]));
     assert_eq!(store.read(1), "one");
     assert_eq!(store.maybe(2), None);
+    let labels = Labels::new(std::collections::HashMap::from([("one".to_owned(), 1_i64)]));
+    assert_eq!(labels.read("one"), 1);
+    assert_eq!(labels.maybe("two"), None);
     assert_eq!(probe_named_map()["answer"], 42);
     assert_eq!(probe_records()[0]["answer"], 42);
     assert_eq!(probe_options()["answer"], 42);
     assert_eq!(probe_nested()["outer"]["inner"], 1);
+    assert_eq!(probe_missing()["a"], Some(1));
+    assert_eq!(probe_missing()["b"], None);
+    assert_eq!(probe_strings()["a"].as_deref(), Some("x"));
     assert_eq!(probe_ratings()["a"], Some(1));
     assert_eq!(probe_full(), [Some(1)]);
     assert_eq!(probe_scores(), [Some(1), None]);
@@ -439,14 +481,24 @@ end
         r#"
 class Article(val id: Long)
 fun main() {
+    check(probeMerge()["b"] == 2L)
+    check(probePredicate())
+    check(probeCopy() == "test")
+    check(probeExplicit() == 23L)
+    check(probeSeed() == 17L)
     check(probeKeyword() == 42L)
     val store = Store(mutableMapOf(1L to "one"))
     check(store.read(1L) == "one")
     check(store.maybe(2L) == null)
+    val labels = Labels(mutableMapOf("one" to 1L))
+    check(labels.read("one") == 1L)
+    check(labels.maybe("two") == null)
     check(probeNamedMap()["answer"] == 42L)
     check(probeRecords()[0]["answer"] == 42L)
     check(probeOptions()["answer"] == 42L)
     check(probeNested()["outer"]?.get("inner") == 1L)
+    check(probeMissing() == mapOf("a" to 1L, "b" to null))
+    check(probeStrings()["a"] == "x")
     check(probeRatings()["a"] == 1L)
     check(probeFull() == listOf(1L))
     check(probeScores() == listOf(1L, null))
@@ -814,6 +866,22 @@ end
             .unwrap()
     };
     assert_eq!(body("make"), &Ty::SelfInstance);
+    let factory = parse_library_with_rbs(
+        SOURCE,
+        &SIG.replace("-> Box[String]", "-> instance"),
+        "box.rb",
+    )
+    .unwrap();
+    assert!(
+        rust::emit_library_classes(&factory)
+            .unwrap()
+            .contains("fn text() -> Box<String>")
+    );
+    assert!(
+        kotlin::emit_library_class_result(&factory[0])
+            .unwrap()
+            .contains("fun text(): Box<String>")
+    );
     assert_eq!(print_ty(body("read")), "String?");
     assert_eq!(classes[2].methods[0].body.ty, Some(Ty::Int));
     assert_eq!(classes[2].methods[1].body.ty, Some(Ty::Untyped));

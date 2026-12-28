@@ -71,13 +71,16 @@ pub(crate) fn coerce_arg_for_param_ty(arg: &Expr, param_ty: &crate::ty::Ty) -> S
         if matches!(arg.ty, Some(Ty::Str | Ty::Sym)) {
             return format!("({}).to_string()", emit_expr(arg));
         }
-        if let (ExprNode::Hash { entries, .. }, Some(Ty::Hash { key, value })) =
-            (&*arg.node, &arg.ty)
+        // A constructor takes ownership. Reading through &self cannot
+        // move a field of an arbitrary (potentially non-Copy) type.
+        if matches!(&*arg.node, ExprNode::Ivar { .. }) {
+            return format!("({}).clone()", emit_expr(arg));
+        }
+        if let ExprNode::Hash { entries, .. } = &*arg.node
+            && let Some(actual) = &arg.ty
+            && let Some(Ty::Hash { key, value }) = param_ty.argument_storage_type(actual)
         {
-            // The declared pattern supplies optionality even if this
-            // literal has no nils. Reuse the element coercion for T?.
-            let value = match param_ty { Ty::Hash { value, .. } => value, _ => value };
-            return super::super::literal::render_hash(entries, Some(((**key).clone(), (**value).clone())));
+            return super::super::literal::render_hash(entries, Some(((*key).clone(), (*value).clone())));
         }
         if let ExprNode::Array { elements, .. } = &*arg.node {
             let elem_ty = match param_ty { Ty::Array { elem } => elem.as_ref(), _ => param_ty };

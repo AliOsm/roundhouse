@@ -1832,6 +1832,11 @@ fn emit_send(
     // `Views::Articles.new`) is a method call — keep it, backtick-escaping
     // the keyword.
     if method == "new" {
+        // self.class.new inside an instance method uses the same constructor
+        // and keyword parameter table as new inside a companion factory.
+        let recv = recv.filter(|r| !matches!(&*r.node,
+            ExprNode::Send { recv: Some(inner), method, args, .. }
+                if method.as_str() == "class" && args.is_empty() && matches!(&*inner.node, ExprNode::SelfRef)));
         let is_method = method_params_for(recv, "new").is_some();
         if let Some(r) = recv {
             if is_method {
@@ -2184,7 +2189,7 @@ fn emit_send(
         // `Hash#merge(other)` → a new map (`+` yields a read-only Map; the
         // runtime treats it mutably, so re-wrap). Used by the form/link
         // helpers (`{href: …}.merge(opts)`).
-        if method == "merge" {
+        if method == "merge" && method_params_for(recv, method).is_none() {
             return format!("({} + {}).toMutableMap()", emit_expr(r), args_s[0]);
         }
     }
@@ -2471,10 +2476,14 @@ fn emit_argument(recv: Option<&Expr>, method: &str, slot: ArgSlot<'_>, arg: &Exp
     if matches!(&*arg.node, ExprNode::Hash { .. } | ExprNode::Array { .. })
         && let Some(ty) = method_param_ty(recv, method, &slot)
     {
-        if method == "initialize" && let Some(actual) = &arg.ty
-            && let Some(storage) = ty.argument_storage_type(actual)
-        {
-            return emit_generic_literal(arg, &storage);
+        if ty.contains_class_param() {
+            if method == "initialize" {
+                if let Some(storage) = arg.ty.as_ref().and_then(|actual| ty.argument_storage_type(actual)) {
+                    return emit_generic_literal(arg, &storage);
+                }
+            } else if let Some(receiver @ crate::ty::Ty::Class { .. }) = recv.and_then(|r| r.ty.as_ref()) {
+                return emit_generic_literal(arg, &ty.subst_self(receiver));
+            }
         }
         if matches!(slot, ArgSlot::Positional(_))
             && let ExprNode::Hash { entries, kwargs: false } = &*arg.node

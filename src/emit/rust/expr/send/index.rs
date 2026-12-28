@@ -160,7 +160,7 @@ pub(super) fn try_recv_typed_method(
             // through `.get(...).unwrap_or(...)` instead — nullable
             // columns dropped the default and hit the panicking index.
             if let Some(crate::ty::Ty::Hash { key, value }) = recv_ty
-                && key.contains_class_param()
+                && (key.contains_class_param() || value.contains_class_param())
             {
                 let missing = if map_holds_json_value(recv_ty) {
                     ".unwrap_or(serde_json::Value::Null)"
@@ -169,7 +169,11 @@ pub(super) fn try_recv_typed_method(
                 } else if super::super::in_return_tail() && super::super::current_return_ty().as_ref() == Some(value.as_ref()) {
                     ".expect(\"missing required hash key\")"
                 } else { "" };
-                return Some(format!("{}.get(&{}).cloned(){missing}", emit_expr(r), emit_expr(&args[0])));
+                // String parameters are already &str, but fields are owned.
+                // Borrow the underlying str for either spelling.
+                let arg = emit_expr(&args[0]);
+                let borrowed = if key.is_stringish() { format!("&*({arg})") } else { format!("&{arg}") };
+                return Some(format!("{}.get({borrowed}).cloned(){missing}", emit_expr(r)));
             }
             if map_holds_json_value(recv_ty) {
                 // A `Value` narrowed by `is_a?(Hash)` reads as a `serde_json::Map`, whose `get` borrows its String key.

@@ -287,6 +287,54 @@ pub(crate) fn emits_generic_class(app: &crate::App, class: &LibraryClass) -> boo
     !class.is_module && class.methods.iter().any(|m| generic_signature(app, &class.name, m).is_some())
 }
 
+impl LibraryClass {
+    /// Keep RBS `instance` late-bound during analysis. For a factory whose
+    /// only exit is new(...), use the constructor's inferred arguments in
+    /// the emitted declaration and the registry used by model callers.
+    pub(crate) fn for_typed_emit(&self) -> std::borrow::Cow<'_, Self> {
+        use std::borrow::Cow;
+        let mut class = Cow::Borrowed(self);
+        for (i, method) in self.methods.iter().enumerate() {
+            if method.receiver != MethodReceiver::Class
+                || !matches!(&method.signature, Some(Ty::Fn(sig)) if matches!(sig.ret.as_ref(), Ty::SelfInstance))
+            {
+                continue;
+            }
+            if let Some(ty) = self.factory_result(&method.body)
+                && let Some(Ty::Fn(sig)) = &mut class.to_mut().methods[i].signature
+            {
+                sig.ret = ty.into();
+            }
+        }
+        class
+    }
+
+    fn factory_result(&self, body: &Expr) -> Option<Ty> {
+        let tail = match &*body.node {
+            ExprNode::Seq { exprs } => {
+                let (last, prefix) = exprs.split_last()?;
+                if prefix.iter().any(contains_return) { return None; }
+                last
+            }
+            _ => body,
+        };
+        let tail = match &*tail.node {
+            ExprNode::Return { value } => value,
+            _ => tail,
+        };
+        let ExprNode::Send { recv, method, args, block: None, .. } = &*tail.node else { return None };
+        if method.as_str() != "new"
+            || recv.as_ref().is_some_and(|r| !matches!(&*r.node, ExprNode::SelfRef))
+            || self.methods.iter().any(|m| m.receiver == MethodReceiver::Class && m.name == *method)
+        {
+            return None;
+        }
+        let init = self.methods.iter().find(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == "initialize")?;
+        let ty = init.signature.as_ref()?.constructed_type(&self.name, args)?;
+        ty.find_type(&|t| matches!(t, Ty::Untyped | Ty::Var { .. })).is_none().then_some(ty)
+    }
+}
+
 /// Include RBS-parameterized library classes in the model namespace of
 /// backends with generic declarations. Register their signatures before the
 /// model body pass retypes calls such as `Box.new(article).value`.
@@ -302,6 +350,9 @@ pub(crate) fn lower_with_generic_classes(
             if let Some(sig) = generic_signature(app, &source.name, m) {
                 m.attach_library_signature(sig.clone());
             }
+        }
+        if let std::borrow::Cow::Owned(resolved) = class.for_typed_emit() {
+            class = resolved;
         }
         extras.push((class.name.clone(), class_info_from_library_class(&class)));
         libraries.push(class);
@@ -4994,6 +5045,10 @@ class Box
   def self.wrap
     self.new("wrapped")
   end
+  def self.choose(flag)
+    return new("other") if flag
+    new(42)
+  end
 end
 "#;
         let rbs = r#"
@@ -5003,6 +5058,7 @@ class Box[T]
   def self.label: () -> String
   def self.make: () -> Box[Integer]
   def self.wrap: () -> Box[String]
+  def self.choose: (bool flag) -> instance
 end
 "#;
         let mut app = crate::App::new();
@@ -5018,6 +5074,8 @@ end
         assert!(matches!(body("value"), Ty::TypeParam { .. }), "{:?}", body("value"));
         assert_eq!(crate::rbs::print_ty(body("make")), "Box[Integer]");
         assert_eq!(crate::rbs::print_ty(body("wrap")), "Box[String]");
+        let choose = class.methods.iter().find(|m| m.name.as_str() == "choose").unwrap();
+        assert!(matches!(&choose.signature, Some(Ty::Fn(sig)) if matches!(sig.ret.as_ref(), Ty::SelfInstance)));
     }
 
     /// The held column's `@<col>` reads become reader calls in instance

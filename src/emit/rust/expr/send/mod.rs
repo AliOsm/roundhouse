@@ -30,6 +30,20 @@ use super::{
     current_class_method_param_tys, emit_expr, emit_send_recv, in_class_method, is_static_method,
 };
 
+// A parameterized library instance needs the same signature-driven
+// argument coercions as a constant call (including owned hash keys).
+fn registered_receiver<'a>(recv: &'a Expr, method: &str) -> Option<&'a str> {
+    if let ExprNode::Const { path } = &*recv.node {
+        return path.last().map(|s| s.as_str());
+    }
+    let crate::ty::Ty::Class { id, args } = recv.ty.as_ref()? else { return None };
+    if args.is_empty() { return None; }
+    let class = id.0.as_str().rsplit("::").next()?;
+    let ctx = super::current_emit_ctx()?;
+    (ctx.generic_classes.contains_key(class)
+        && ctx.global_instance_methods.get(class)?.contains(method)).then_some(class)
+}
+
 pub(super) fn emit_send(
     recv: Option<&Expr>,
     method: &str,
@@ -442,8 +456,7 @@ pub(super) fn emit_send(
             }
         }
         out
-    } else if let ExprNode::Const { path } = &*r.node {
-        let class = path.last().map(|s| s.as_str()).unwrap_or("");
+    } else if let Some(class) = registered_receiver(r, method) {
         // Hand-written runtime sigs first (Db, Broadcasts), then the
         // cross-LC global registry keyed by (ClassName, method). No
         // current-class fallback: that table ignores the Const path, so
