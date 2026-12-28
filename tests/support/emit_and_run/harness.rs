@@ -1810,11 +1810,73 @@ pub mod bundle {
 
     /// The program of a build that `scripts` share, each run by its number.
     pub fn contract(scripts: &[&str]) -> String {
-        let mut contract = String::from("require_relative \"boot\"\n");
+        std::iter::once("require_relative \"boot\"\n".to_string()).chain(pieces(scripts).into_iter().map(|(text, _)| text)).collect()
+    }
+
+    /// What follows the `require` in `contract`, each piece with the scripts it is of.
+    fn pieces(scripts: &[&str]) -> Vec<(String, Vec<usize>)> {
+        let mut defs: Vec<(String, Vec<usize>)> = Vec::new();
+        let mut entries = Vec::new();
         for (i, script) in scripts.iter().enumerate() {
-            contract.push_str(&case_entry(i, script));
+            let (own, rest) = top_level_defs(script).unwrap_or_else(|| (Vec::new(), script.to_string()));
+            for (_, text) in own {
+                match defs.iter_mut().find(|(shared, _)| *shared == text) {
+                    Some((_, of)) => of.push(i),
+                    None => defs.push((text, vec![i])),
+                }
+            }
+            entries.push((case_entry(i, &rest), vec![i]));
         }
-        contract
+        defs.extend(entries);
+        defs
+    }
+
+    /// The defs `script` writes at its top level, by name, and the script without them. None where it has none, or where
+    /// they are not plain to take out.
+    // Not left under the case's `if ARGV[0]`: Spinel refuses any `respond_to?` of a name only the run knows beside a def it takes as conditional.
+    pub fn top_level_defs(script: &str) -> Option<(Vec<(String, String)>, String)> {
+        // Not a script with a heredoc: a line of its text can read as a def.
+        if script.match_indices("<<").any(|(at, _)| script[at + 2..].starts_with(|c: char| matches!(c, '~' | '-' | '"' | '\'') || c.is_ascii_uppercase())) {
+            return None;
+        }
+        let (mut defs, mut rest): (Vec<(String, String)>, String) = (Vec::new(), String::new());
+        let mut lines = script.lines();
+        while let Some(line) = lines.next() {
+            let Some(after) = line.strip_prefix("def ") else {
+                rest.push_str(line);
+                rest.push('\n');
+                continue;
+            };
+            let name: String = after.chars().take_while(|c| c.is_alphanumeric() || matches!(c, '_' | '?' | '!')).collect();
+            let signature = &after[name.len()..];
+            // Not `def self.x` or an operator, and not one name twice: which of the two holds depends on where the script is.
+            if name.is_empty() || signature.starts_with(['.', '=']) || defs.iter().any(|(n, _)| *n == name) {
+                return None;
+            }
+            let mut text = format!("{line}\n");
+            let endless = signature.starts_with(" = ") || signature.contains(") = ");
+            if !endless && !line.ends_with("; end") {
+                loop {
+                    let body = lines.next()?;
+                    text.push_str(body);
+                    text.push('\n');
+                    if body == "end" {
+                        break;
+                    }
+                    if !body.is_empty() && !body.starts_with([' ', '\t']) {
+                        return None;
+                    }
+                }
+            }
+            defs.push((name, text));
+        }
+        (!defs.is_empty()).then_some((defs, rest))
+    }
+
+    /// Whether no two of `scripts` write one top-level def differently: `contract` holds them all at once.
+    pub fn defs_agree(scripts: &[&str]) -> bool {
+        let mut seen: BTreeMap<String, String> = BTreeMap::new();
+        scripts.iter().filter_map(|script| top_level_defs(script)).flat_map(|(defs, _)| defs).all(|(name, text)| *seen.entry(name).or_insert_with(|| text.clone()) == text)
     }
 
     /// Which of `scripts` a refusal of their `contract` points into, as `contract.rb:36:` does.
@@ -1829,15 +1891,15 @@ pub mod bundle {
             })
             .collect();
         let mut end = 1;
-        let mut named = Vec::new();
-        for (i, script) in scripts.iter().enumerate() {
+        let mut named = std::collections::BTreeSet::new();
+        for (text, of) in pieces(scripts) {
             let start = end + 1;
-            end += case_entry(i, script).lines().count();
+            end += text.lines().count();
             if at.iter().any(|line| (start..=end).contains(line)) {
-                named.push(i);
+                named.extend(of);
             }
         }
-        named
+        named.into_iter().collect()
     }
 
     fn cases_refused<'a>(cases: &[&'a Case], output: &str) -> Vec<&'a Case> {
@@ -2158,7 +2220,7 @@ pub mod bundle {
                 let mut rest = Vec::new();
                 for case in left {
                     chunk.push(case);
-                    if chunk.len() > GROUP || merged_edits(&chunk).is_none() {
+                    if chunk.len() > GROUP || merged_edits(&chunk).is_none() || !defs_agree(&chunk.iter().map(|c| c.script.as_str()).collect::<Vec<_>>()) {
                         rest.push(chunk.pop().unwrap());
                     }
                 }

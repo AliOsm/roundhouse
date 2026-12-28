@@ -170,6 +170,38 @@ fn a_script_a_method_body_cannot_hold_stays_at_the_top_level() {
 }
 
 #[test]
+fn a_scripts_own_methods_are_defined_outside_its_condition() {
+    use emit_and_run::bundle::{contract, defs_agree, scripts_refused, top_level_defs};
+    let check = "def check(a, b)\n  raise a unless a == b\nend\n";
+    let (one, two) = (format!("{check}check(\"x\", \"x\")"), format!("y = \"y\"\n{check}check(y, \"y\")"));
+    let built = contract(&[&one, "p 1", &two]);
+    assert_eq!(
+        built,
+        format!(
+            "require_relative \"boot\"\n{check}def __rh_case_0\ncheck(\"x\", \"x\")\n\nend\nif ARGV[0] == \"0\"\n  __rh_case_0\nend\n\
+             def __rh_case_1\np 1\nend\nif ARGV[0] == \"1\"\n  __rh_case_1\nend\n\
+             def __rh_case_2\ny = \"y\"\ncheck(y, \"y\")\n\nend\nif ARGV[0] == \"2\"\n  __rh_case_2\nend\n"
+        )
+    );
+    assert_eq!(scripts_refused(&["contract.rb:3: refused"], &[&one, "p 1", &two]), [0, 2]);
+    assert_eq!(scripts_refused(&["contract.rb:12: refused"], &[&one, "p 1", &two]), [1]);
+    assert!(defs_agree(&[&one, &two]));
+    assert!(!defs_agree(&[&one, "def check(a, b) = a == b\np check(1, 1)"]));
+    assert_eq!(top_level_defs("def one = 1\ndef two(a); a; end\np one").unwrap().1, "p one\n");
+    for kept in [
+        "p 1",
+        "def self.one = 1\np one",
+        "def one = 1\ndef one = 2\np one",
+        "def ==(other) = true",
+        "x = <<~TEXT\ndef shown\nend\nTEXT\np x",
+        "def one\n1\nend\np one",
+        "def one\n  1",
+    ] {
+        assert!(top_level_defs(kept).is_none(), "{kept}");
+    }
+}
+
+#[test]
 fn a_method_two_cases_add_with_different_bodies_is_named_for_the_merge_to_refuse() {
     use emit_and_run::bundle::added_methods;
     let find = "class Article < ApplicationRecord\n";
