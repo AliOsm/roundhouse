@@ -12,6 +12,10 @@ fn a_models_own_serializable_hash_is_its_json() {
 /// There a record's JSON is written from its columns, what the method hides among them.
 #[test]
 fn a_strict_target_refuses_it() {
-    let (_emitted, errors) = own_serializable_hash_app::app().emit(roundhouse::project::BuildTarget::Rust);
+    // Not with the probe's date, which Rust refuses before it.
+    let (_emitted, errors) = own_serializable_hash_app::app()
+        .edit("db/schema.rb", "    t.date \"expires_on\"\n", "")
+        .write("app/models/probe.rb", "class Probe\nend\n")
+        .emit(roundhouse::project::BuildTarget::Rust);
     assert!(errors.iter().any(|e| e.contains("own serializable_hash")), "{errors:?}");
 }

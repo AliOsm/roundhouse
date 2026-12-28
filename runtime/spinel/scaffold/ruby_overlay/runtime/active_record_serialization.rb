@@ -31,8 +31,16 @@ module ActiveRecord
 
     # Rails' `serializable_hash`: a model's own calls super here (`ingest::own_serializable_hash`).
     def serializable_hash(options = nil)
-      return _serializable_columns if options.nil? || options.empty?
+      if options.nil? || options.empty?
+        unserialized = self.class._json_left_out
+        return unserialized.empty? ? _serializable_columns : _serializable_columns.reject { |name, _value| unserialized.include?(name.to_sym) }
+      end
       _serialized_attributes(options, false)
+    end
+
+    # A model whose rows name their class adds that column (`ingest::own_serializable_hash`).
+    def self._json_left_out
+      _unserialized_columns
     end
 
     # Each model overrides it with its columns' readers.
@@ -54,7 +62,7 @@ module ActiveRecord
           (self.class.schema_columns + self.class.schema_attribute_api_names).map(&:to_s)
         end
       if only_opt.nil?
-        unserialized = self.class._unserialized_columns
+        unserialized = self.class._json_left_out
         names -= unserialized.map(&:to_s) unless unserialized.empty?
       end
       # Not both: Rails does not look at `except:` beside an `only:`.

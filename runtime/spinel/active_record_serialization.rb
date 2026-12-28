@@ -8,10 +8,17 @@ module ActiveRecord
     # Rails' `serializable_hash`: a model's own calls super here (`ingest::own_serializable_hash`).
     def serializable_hash(options = nil)
       columns = _serializable_columns
-      return columns if options.nil? || options.empty?
+      unserialized = self.class._json_left_out
+      return columns if (options.nil? || options.empty?) && unserialized.empty?
+      return columns.reject { |name, _value| unserialized.include?(name.to_sym) } if options.nil? || options.empty?
       kept = {}
       _json_columns(options).each { |name| kept[name.to_s] = columns[name.to_s] if columns.key?(name.to_s) }
       kept
+    end
+
+    # A model whose rows name their class adds that column (`ingest::own_serializable_hash`).
+    def self._json_left_out
+      _unserialized_columns
     end
 
     # Each model overrides it with its columns' readers.
@@ -44,7 +51,7 @@ module ActiveRecord
       # Not both: Rails does not look at `except:` beside an `only:`.
       return ActiveRecord::Base._json_names(opts[:only]) if opts.key?(:only) && !opts[:only].nil?
       columns = self.class.schema_columns + self.class.schema_attribute_api_names
-      unserialized = self.class._unserialized_columns
+      unserialized = self.class._json_left_out
       names = unserialized.empty? ? columns : columns.reject { |name| unserialized.include?(name) }
       return names unless opts.key?(:except) && !opts[:except].nil?
       hidden = ActiveRecord::Base._json_names(opts[:except])

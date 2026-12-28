@@ -96,7 +96,20 @@ fn found(app: &App) -> Vec<(ClassId, bool)> {
         .collect()
 }
 
+/// Rails' `serializable_hash` leaves out the column that names a row's class, unless `only:` asks for it.
+fn leave_out_the_class_column(app: &mut App) {
+    let columns: Vec<Option<Symbol>> = app.models.iter().map(|m| crate::lower::sti_scope::inheritance_column(app, m)).collect();
+    for (model, column) in app.models.iter_mut().zip(columns) {
+        let Some(column) = column else { continue };
+        let source = format!("class Generated\n  def self._json_left_out\n    _unserialized_columns + [:{}]\n  end\nend\n", column.as_str());
+        if let Some(items) = super::validates_with::ingest_source(&source, &model.name) {
+            model.body.extend(items);
+        }
+    }
+}
+
 pub(crate) fn expand(app: &mut App) {
+    leave_out_the_class_column(app);
     for (id, answers) in found(app) {
         let as_json = if answers { String::new() } else { format!("  def as_json(options = nil)\n    {ANSWER}(options)\n  end\n") };
         let source = format!("class Generated\n  def {ANSWER}(options)\n    _json_of(serializable_hash(options))\n  end\n{as_json}end\n");
