@@ -170,7 +170,6 @@ pub(super) fn try_recv_typed_method(
                     if matches!(value.as_ref(), crate::ty::Ty::TypeParam { .. }) {
                         // A bare V can be instantiated as Option<T>. A miss
                         // then has to produce None, just like a stored nil.
-                        super::super::current_emit_ctx().unwrap().default_lookup_result.set(true);
                         ".unwrap_or_default()"
                     } else {
                         ".expect(\"missing required hash key\")"

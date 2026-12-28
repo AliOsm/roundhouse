@@ -383,7 +383,7 @@ pub(crate) fn lower_with_generic_classes(
             if m.receiver == MethodReceiver::Instance
                 && let Some(sig) = app.rbs_signatures.get(&source.name).and_then(|s| s.get(&m.name))
                 && (sig.class_binder(&source.name).is_some()
-                    || (m.name.as_str() == "initialize" && m.params.is_empty()))
+                    || m.name.as_str() == "initialize")
             {
                 m.attach_library_signature(sig.clone());
             }

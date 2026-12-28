@@ -47,6 +47,7 @@ pub struct EmitCtx {
     /// the Rust inherent-method namespace with an instance method.
     pub generic_classes: HashMap<String, HashMap<String, String>>,
     pub generic_hash_keys: HashSet<(crate::ident::ClassId, usize)>,
+    pub generic_hash_defaults: HashSet<(crate::ident::ClassId, usize)>,
     pub enclosing_class: RefCell<String>,
 
     /// Cross-LC class-method registry: `(ClassName, method) →
@@ -181,8 +182,6 @@ pub struct EmitCtx {
     /// must emit `return None` rather than just `return` (E0069 in
     /// non-unit-returning functions).
     pub current_return_ty: RefCell<Option<Ty>>,
-    /// The current method returns a generic hash value directly on a miss.
-    pub default_lookup_result: Cell<bool>,
 
     /// True while rendering the body of a `pub fn new(...) -> Self`
     /// (Ruby `def initialize`). Rust constructors have no `self`
@@ -256,6 +255,7 @@ impl EmitCtx {
             out.generic_classes.entry(class.clone()).or_insert_with(|| aliases.clone());
         }
         out.generic_hash_keys.extend(self.generic_hash_keys.iter().cloned());
+        out.generic_hash_defaults.extend(self.generic_hash_defaults.iter().cloned());
         out.global_mutating_methods.extend(self.global_mutating_methods.iter().cloned());
         out
     }

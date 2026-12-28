@@ -258,10 +258,13 @@ pub fn emit_library_class(class: &LibraryClass) -> Result<String, String> {
         // Ruby field reads return owned values. The generated getter clones
         // a non-Copy field without consuming its receiver.
         let bounds = names.iter().enumerate().map(|(i, n)| {
-            let hash_key = super::expr::current_emit_ctx()
-                .is_some_and(|ctx| ctx.generic_hash_keys.contains(&(class.name.clone(), i)));
-            if hash_key { format!("{n}: Clone + Eq + std::hash::Hash") }
-            else { format!("{n}: Clone") }
+            let mut bound = format!("{n}: Clone");
+            if let Some(ctx) = super::expr::current_emit_ctx() {
+                let param = (class.name.clone(), i);
+                if ctx.generic_hash_keys.contains(&param) { bound.push_str(" + Eq + std::hash::Hash"); }
+                if ctx.generic_hash_defaults.contains(&param) { bound.push_str(" + Default"); }
+            }
+            bound
         }).collect::<Vec<_>>();
         (format!("<{}>", names.join(", ")), format!("<{}>", bounds.join(", ")))
     };
@@ -546,35 +549,53 @@ fn is_raise_only_body(body: &Expr) -> bool {
     }
 }
 
-/// A type argument used as a hash key requires Eq + Hash, including
-/// when a sibling constructor uses it as the key in another generic.
-pub(super) fn hash_key_parameters<'a>(
+type ParamSet = crate::det::HashSet<(crate::ident::ClassId, usize)>;
+
+/// Hash keys require Eq + Hash. A bare V returned from a lookup needs
+/// Default for a missing Option<T>. Put both bounds on the impl so sibling
+/// methods can call the reader, and propagate them through generic callers.
+pub(super) fn hash_parameters<'a>(
     classes: impl Iterator<Item = &'a LibraryClass>,
-) -> crate::det::HashSet<(crate::ident::ClassId, usize)> {
-    fn collect_types<'a>(e: &'a Expr, types: &mut Vec<&'a Ty>) {
+) -> (ParamSet, ParamSet) {
+    fn collect_types<'a>(e: &'a Expr, types: &mut Vec<&'a Ty>, ret: Option<&Ty>, defaults: &mut ParamSet) {
+        if let ExprNode::Send { recv: Some(map), method, .. } = &*e.node
+            && method.as_str() == "[]"
+            && let Some(Ty::Hash { value, .. }) = map.ty.as_ref().map(Ty::peel_nilable)
+            && let Ty::TypeParam { binder, index } = value.as_ref()
+            && ret == Some(value.as_ref())
+        {
+            defaults.insert((binder.owner.clone(), *index));
+        }
         if let Some(ty) = &e.ty
             && ty.contains_class_param()
         {
             types.push(ty);
         }
-        e.node.for_each_child(&mut |c| collect_types(c, types));
+        e.node.for_each_child(&mut |c| collect_types(c, types, ret, defaults));
     }
+    let mut defaults = ParamSet::default();
     let inputs: Vec<_> = classes.filter_map(|class| {
         let binder = class.class_params()?;
         let mut types = Vec::new();
         for method in &class.methods {
             types.extend(method.signature.as_ref());
-            collect_types(&method.body, &mut types);
+            let ret = super::method::effective_return_ty(method);
+            collect_types(&method.body, &mut types, ret.as_ref(), &mut defaults);
         }
         Some((binder, types))
     }).collect();
     let mut keys = crate::det::HashSet::default();
     loop {
-        let before = keys.len();
+        let before = keys.len() + defaults.len();
         for (binder, types) in &inputs {
             for index in 0..binder.names.len() {
                 let param = Ty::TypeParam { binder: (*binder).clone(), index };
                 let uses = |ty: &Ty| ty.find_type(&|t| t == &param).is_some();
+                let needs_default = |t: &Ty| matches!(t, Ty::Class { id, args } if args.iter()
+                    .enumerate().any(|(i, a)| a == &param && defaults.contains(&(id.clone(), i))));
+                if types.iter().any(|ty| ty.find_type(&needs_default).is_some()) {
+                    defaults.insert((binder.owner.clone(), index));
+                }
                 let needs_hash = |t: &Ty| match t {
                     Ty::Hash { key, .. } => uses(key),
                     Ty::Class { id, args } => args.iter().enumerate()
@@ -586,7 +607,7 @@ pub(super) fn hash_key_parameters<'a>(
                 }
             }
         }
-        if keys.len() == before { return keys; }
+        if keys.len() + defaults.len() == before { return (keys, defaults); }
     }
 }
 

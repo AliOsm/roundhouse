@@ -10079,9 +10079,9 @@ impl BodyTyper<'_> {
         if let Some(ty) = init.constructed_type(id, args) {
             return Some(ty);
         }
-        // An initializer with no parameters has no occurrence of T.
-        // Recover the class binder from a sibling, just as library emit does.
-        if !args.is_empty() || !matches!(init, Ty::Fn(sig) if sig.params.is_empty()) {
+        // Concrete initializer arguments supply no evidence for T. Recover
+        // the binder from a sibling, but never mask a failed generic match.
+        if !matches!(init, Ty::Fn(_)) || init.contains_class_param() {
             return None;
         }
         let binder = methods.values().find_map(|sig| sig.class_binder(id))?;

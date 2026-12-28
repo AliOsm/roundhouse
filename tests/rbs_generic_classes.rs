@@ -165,6 +165,7 @@ fn generated() -> (String, String) {
 class {name}
   def initialize(h); @h=h; end
   def read(k); @h[k]; end
+  def again(k); read(k); end
   def maybe(k); @h[k]; end
   def explicit(k); return @h[k]; end
   def indirect(k); found = @h[k]; found; end
@@ -189,6 +190,7 @@ end
 class {name}[{params}]
   def initialize: (Hash[{key},V] h) -> void
   def read: ({key} k) -> V
+  def again: ({key} k) -> V
   def maybe: ({key} k) -> V?
   def explicit: ({key} k) -> V
   def indirect: ({key} k) -> V
@@ -365,6 +367,8 @@ fn app_calls(target: roundhouse::project::BuildTarget) -> String {
     }
     ruby += "class Lookup\n def initialize; end\n def echo(k); k; end\n def self.run; Lookup.new.echo(42); end\nend\n";
     rbs += "class Lookup[T]\n def initialize: () -> void\n def echo: (T k) -> T\n def self.run: () -> untyped\nend\n";
+    ruby += "class Tagged\n def initialize(label); @label=label; end\n def echo(k); k; end\n def self.run; Tagged.new('a').echo(42); end\nend\n";
+    rbs += "class Tagged[T]\n def initialize: (String label) -> void\n def echo: (T k) -> T\n def self.run: () -> untyped\nend\n";
     ruby += "class Bag\n def initialize(seed); @seed=seed; @items=[nil]; @map={'x'=>nil}; end\n def items; @items; end\n def map; @map; end\nend\n";
     rbs += "class Bag[T]\n @items: Array[T?]\n @map: Hash[String,T?]\n def initialize: (T seed) -> void\n def items: () -> Array[T?]\n def map: () -> Hash[String,T?]\nend\n";
     ruby += "class Coupled\n def initialize(items, right); @items = items; @right = right; end\n def items; @items; end\nend\n";
@@ -433,6 +437,8 @@ end
         // Check the emitted untyped boundary before assembling that harness.
         if path.ends_with("/lookup.rs") {
             assert!(body.contains("Lookup::<serde_json::Value>::new().echo(serde_json::Value::from(42_i64))"), "{body}");
+        } else if path.ends_with("/tagged.rs") {
+            assert!(body.contains(r#"Tagged::<serde_json::Value>::new("a").echo(serde_json::Value::from(42_i64))"#), "{body}");
         } else if path.ends_with("/article.rs") || path.ends_with("/Article.kt") {
             let (start, end) = if rust {
                 ("pub fn probe_", "\n    }")
@@ -455,6 +461,7 @@ end
                 "Twin",
                 "Bag",
                 "Lookup",
+                "Tagged",
                 "Coupled",
                 "PairedMap",
             ]
@@ -477,6 +484,7 @@ end
 fn kotlin_app_emits_typed_constructors_without_a_jvm() {
     let code = app_calls(roundhouse::project::BuildTarget::Kotlin);
     assert!(code.contains("Lookup<Any?>().echo(42L)"), "{code}");
+    assert!(code.contains(r#"Tagged<Any?>("a").echo(42L)"#), "{code}");
     assert!(code.contains("fun probeFactory(): Long"), "{code}");
 }
 
@@ -668,6 +676,7 @@ fn main() {
     assert_eq!(nullable.explicit(1), None);
     assert_eq!(nullable.explicit(2), None);
     assert_eq!(nullable.read(2), None);
+    assert_eq!(nullable.again(2), None);
     let labels = Labels::new(std::collections::HashMap::from([("one".to_owned(), 1_i64)]));
     assert_eq!(labels.read("one"), 1);
     assert_eq!(labels.maybe("two"), None);
@@ -774,6 +783,7 @@ fun main() {
     check(Bag(42L).items() == listOf(null))
     check(Bag(42L).map() == mapOf("x" to null))
     check(Lookup.run() == 42L)
+    check(Tagged.run() == 42L)
     check(Twin.initialize("label") == 7L)
     check(Twin(42L).nested()["outer"]?.get("inner") == 42L)
     val empty: MutableList<Long?> = probeEmptyItems()
@@ -820,6 +830,7 @@ fun main() {
     check(nullable.explicit(1L) == null)
     check(nullable.explicit(2L) == null)
     check(nullable.read(2L) == null)
+    check(nullable.again(2L) == null)
     val labels = Labels(mutableMapOf("one" to 1L))
     check(labels.read("one") == 1L)
     check(labels.maybe("two") == null)
