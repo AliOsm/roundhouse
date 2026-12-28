@@ -75,7 +75,12 @@ fn collect(expr: &Expr, ctx: Option<&ClassId>, models: &[Model], out: &mut Vec<(
         && !args.is_empty()
         && let Some(model) = relation_model(recv.as_ref(), ctx, models)
     {
-        for arg in args {
+        // A list is its elements, as Rails flattens it.
+        let listed = args.iter().flat_map(|arg| match &*arg.node {
+            ExprNode::Array { elements, .. } => elements.iter().collect::<Vec<_>>(),
+            _ => vec![arg],
+        });
+        for arg in listed {
             let Some(sql) = sql_text(arg) else { continue };
             for name in aliases(&sql) {
                 out.push((model.clone(), SelectAlias { name: Symbol::from(name), span: expr.span, source_method: false }));
@@ -93,6 +98,16 @@ fn relation_model(recv: Option<&Expr>, ctx: Option<&ClassId>, models: &[Model]) 
         match &*e.node {
             ExprNode::SelfRef => break ctx.cloned()?,
             ExprNode::Const { path } => break model_named(path, models)?,
+            // `library.loans`: a class by the association alone, whatever it is read from, where every model means one class by it.
+            ExprNode::Send { method, args, .. } if args.is_empty() && !RELATION_HOPS.contains(&method.as_str()) => {
+                match association_target(method, models) {
+                    Some(target) => break target,
+                    None => {
+                        hops.push(method);
+                        cur = recv_of(e);
+                    }
+                }
+            }
             ExprNode::Send { recv, method, .. } => {
                 hops.push(method);
                 cur = recv.as_ref();
@@ -104,6 +119,27 @@ fn relation_model(recv: Option<&Expr>, ctx: Option<&ClassId>, models: &[Model]) 
     hops.iter()
         .all(|hop| RELATION_HOPS.contains(&hop.as_str()) || model.scopes().any(|s| &s.name == *hop))
         .then_some(root)
+}
+
+fn recv_of(expr: &Expr) -> Option<&Expr> {
+    match &*expr.node {
+        ExprNode::Send { recv, .. } => recv.as_ref(),
+        _ => None,
+    }
+}
+
+/// The class of the `has_many` each model that has one by this name gives it, unless two differ or a model has a scope or a
+/// method of the name.
+fn association_target(name: &Symbol, models: &[Model]) -> Option<ClassId> {
+    if models.iter().any(|m| m.scopes().any(|s| s.name == *name) || m.methods().any(|m| m.name == *name)) {
+        return None;
+    }
+    let mut targets = models.iter().flat_map(|m| m.associations()).filter_map(|assoc| match assoc {
+        Association::HasMany { name: own, target, .. } | Association::HasAndBelongsToMany { name: own, target, .. } if own == name => Some(target),
+        _ => None,
+    });
+    let first = targets.next()?;
+    targets.all(|target| target == first).then(|| first.clone())
 }
 
 fn model_named(path: &[Symbol], models: &[Model]) -> Option<ClassId> {
