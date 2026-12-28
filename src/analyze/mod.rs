@@ -791,7 +791,9 @@ impl Analyzer {
             // such scopes resolves whatever order the file declares them.
             let mut materializing: HashMap<Symbol, Ty> = HashMap::default();
             for scope in model.scopes() {
-                if body_tail_terminal_kind(&scope.body, &model.name, &scope_names).is_some() {
+                if body_tail_terminal_kind(&scope.body, &model.name, &scope_names).is_some()
+                    || maps_rows(&scope.body, &model.name, &scope_names)
+                {
                     let seed = scope_return_seed(&scope.body, &model.name, &scope_names);
                     materializing.insert(scope.name.clone(), seed);
                 }
@@ -9354,7 +9356,20 @@ pub(crate) fn scope_return_seed(
         let value = if method.as_str() == "group_by" { Ty::Array { elem: std::sync::Arc::new(record) } } else { record };
         return Ty::Hash { key: std::sync::Arc::new(Ty::Untyped), value: std::sync::Arc::new(value) };
     }
+    if maps_rows(body, model_id, scope_names) {
+        return Ty::Array { elem: std::sync::Arc::new(Ty::Untyped) };
+    }
     Ty::Array { elem: std::sync::Arc::new(record) }
+}
+
+/// `where(…).map(&:owner)`: Rails' `scope` hands back the block's values, which are no records of this model.
+fn maps_rows(body: &Expr, model_id: &ClassId, scope_names: &crate::det::HashSet<Symbol>) -> bool {
+    let tail = match &*body.node {
+        ExprNode::Seq { exprs } => exprs.last().unwrap_or(body),
+        _ => body,
+    };
+    matches!(&*tail.node, ExprNode::Send { recv: Some(recv), method, block: Some(_), .. }
+        if matches!(method.as_str(), "map" | "collect" | "flat_map" | "filter_map") && body_tail_yields_relation(recv, model_id, scope_names))
 }
 
 /// Did [`scope_return_seed`] actually classify this body, or fall back?

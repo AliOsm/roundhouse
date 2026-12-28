@@ -949,6 +949,10 @@ mod select_alias_forms_app;
 mod class_side_delegate;
 #[path = "support/class_side_delegate_app.rs"]
 mod class_side_delegate_app;
+#[path = "spinel_toolchain/array_answering_scope.rs"]
+mod array_answering_scope;
+#[path = "support/array_answering_scope_app.rs"]
+mod array_answering_scope_app;
 #[path = "spinel_toolchain/sti_subclass_associations.rs"]
 mod sti_subclass_associations;
 #[path = "support/sti_subclass_associations_app.rs"]
