@@ -1332,6 +1332,15 @@ fn expand_broadcasts_refreshes(
         })
     };
     let make_commit = |hook: &str, method: &str, target_expr: Expr, comments: Vec<Comment>| {
+        let suppressed = mk(ExprNode::Send {
+            recv: Some(mk(ExprNode::Const {
+                path: vec![Symbol::from("ActiveRecord"), Symbol::from("Base")],
+            })),
+            method: Symbol::from("suppressing_turbo_broadcasts?"),
+            args: Vec::new(),
+            block: None,
+            parenthesized: false,
+        });
         let broadcast_call = mk(ExprNode::Send {
             recv: Some(streams_channel()),
             method: Symbol::from(method),
@@ -1339,13 +1348,18 @@ fn expand_broadcasts_refreshes(
             block: None,
             parenthesized: true,
         });
+        let guarded_call = mk(ExprNode::If {
+            cond: suppressed,
+            then_branch: mk(ExprNode::Lit { value: Literal::Nil }),
+            else_branch: broadcast_call,
+        });
         let block = mk(ExprNode::Lambda {
             params: Vec::new(),
             rest_param: None,
             extra_params: Vec::new(),
             block_param: None,
             block_locals: Vec::new(),
-            body: broadcast_call,
+            body: guarded_call,
             block_style: crate::expr::BlockStyle::Brace,
         });
         ModelBodyItem::Unknown {
