@@ -368,7 +368,7 @@ pub(super) fn mark(app: &mut App, source_gem: &SourceGemCode, shipped: &dyn Fn(&
             let parts: Vec<&str> = name.split("::").filter(|s| !s.is_empty()).collect();
             (1..=parts.len()).map(move |k| parts[..k].join("::"))
         })
-        .chain(app.library_classes.iter().flat_map(|c| c.constants().map(move |(n, _)| format!("{}::{}", c.name.0.as_str(), n.as_str()))))
+        .chain(app.library_classes.iter().flat_map(|c| c.constants_by_full_name().map(|(name, _)| name)))
         .chain(boot_assigned.iter().cloned())
         .chain(gem_written.iter().cloned())
         .chain(app.models.iter().flat_map(|m| m.body.iter().filter_map(move |item| match item {

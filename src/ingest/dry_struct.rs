@@ -93,8 +93,7 @@ pub(super) fn lower_dry_structs(app: &mut App, sources: &[crate::span::SourceFil
         .library_classes
         .iter()
         .flat_map(|lc| {
-            lc.constants()
-                .map(move |(n, v)| (format!("{}::{}", lc.name.0.as_str(), n.as_str()), v.clone()))
+            lc.constants_by_full_name().map(|(name, value)| (name, value.clone()))
         })
         .collect();
     names.extend(constants.keys().cloned());

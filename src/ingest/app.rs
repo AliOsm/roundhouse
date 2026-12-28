@@ -20,6 +20,7 @@ use crate::Symbol;
 use crate::dialect::{LibraryClass, MethodReceiver, TestModule};
 use crate::vfs::{FsVfs, MapVfs, Vfs};
 
+use super::lexical_constants::LexicalConstants;
 use super::controller::ingest_controller;
 use super::expr::ingest_ruby_program;
 use super::fixture::ingest_fixture_file;
@@ -344,7 +345,7 @@ fn keep_initializer_defined(
     let gem_owns_itself = |owner: &str, name: &str| {
         let nested = format!("{owner}::{name}");
         app.library_classes.iter().chain(&candidates).any(|c| {
-            (c.name.0.as_str() == owner && c.constants().any(|(n, _)| n.as_str() == name))
+            (c.name.0.as_str() == owner && c.own_constants().any(|(n, _)| n.as_str() == name))
                 || c.name.0.as_str() == nested
         })
     };
@@ -5825,9 +5826,7 @@ fn splice_concerns_into_models_named(
     let mut defined = crate::det::HashSet::default();
     for class in &app.library_classes {
         defined.insert(class.name.0.as_str().to_string());
-        for (name, _) in class.constants() {
-            defined.insert(format!("{}::{}", class.name.0.as_str(), name.as_str()));
-        }
+        defined.extend(class.constants_by_full_name().map(|(name, _)| name));
     }
     defined.extend(app.models.iter().map(|model| model.name.0.as_str().to_string()));
     // Each concern's own constants whose value is a literal count or
@@ -6971,17 +6970,17 @@ fn rehome_default_fk(
 pub(super) fn concern_class_method_catalog(
     classes: &[LibraryClass],
     carriers: &[ConcernClassMethodSpans],
-) -> HashMap<crate::ident::ClassId, (Vec<crate::dialect::MethodDef>, crate::det::HashSet<Symbol>)> {
+) -> HashMap<crate::ident::ClassId, (Vec<crate::dialect::MethodDef>, LexicalConstants)> {
     use crate::det::HashSet;
     let mut carried: HashMap<&crate::ident::ClassId, HashSet<&crate::span::Span>> = HashMap::default();
     for carrier in carriers {
         carried.entry(&carrier.owner).or_default().extend(&carrier.methods);
     }
-    let mut class_side: HashMap<_, (Vec<crate::dialect::MethodDef>, HashSet<Symbol>)> = HashMap::default();
+    let mut class_side: HashMap<_, (Vec<crate::dialect::MethodDef>, LexicalConstants)> = HashMap::default();
     for lc in classes {
         let Some(spans) = carried.get(&lc.name) else { continue };
         let (methods, consts) = class_side.entry(lc.name.clone()).or_default();
-        consts.extend(lc.constants().map(|(n, _)| n.clone()));
+        consts.add(lc);
         for method in lc.methods.iter()
             .filter(|m| m.receiver == MethodReceiver::Class && spans.contains(&m.name_span))
         {
@@ -6999,18 +6998,10 @@ pub(super) fn concern_class_method_catalog(
 /// constants are spelled so they still name its own.
 pub(super) fn concern_class_method_copy(
     method: &crate::dialect::MethodDef,
-    concern: &crate::ident::ClassId,
-    consts: &crate::det::HashSet<Symbol>,
+    consts: &LexicalConstants,
 ) -> crate::dialect::MethodDef {
     let mut copy = method.clone();
-    if !consts.is_empty() {
-        qualify_lexical_consts(&mut copy.body, concern, consts);
-        for param in &mut copy.params {
-            if let Some(default) = &mut param.default {
-                qualify_lexical_consts(default, concern, consts);
-            }
-        }
-    }
+    consts.qualify_method(&mut copy);
     copy
 }
 
@@ -7319,7 +7310,7 @@ fn splice_concern_class_methods_into_includers(
             for m in methods {
                 if taken.insert(m.name.clone()) {
                     provenance.insert(m.name.clone(), concern.clone());
-                    added.push(concern_class_method_copy(m, concern, consts));
+                    added.push(concern_class_method_copy(m, consts));
                     continue;
                 }
                 // An includer (or nearer included concern) overrides this concern's
@@ -7374,7 +7365,7 @@ fn splice_concern_class_methods_into_includers(
                     winner.block_param = Some(crate::dialect::Param::positional(bname));
                 }
                 redirect_class_super(&mut winner.body, &target, &forwarded, block.as_ref());
-                let mut shadowed = concern_class_method_copy(m, concern, consts);
+                let mut shadowed = concern_class_method_copy(m, consts);
                 shadowed.name = target.clone();
                 shadowed.visibility = crate::dialect::MethodVisibility::Private;
                 provenance.insert(target, concern.clone());
@@ -8010,12 +8001,12 @@ fn splice_concern_to_param_into_includers(app: &mut App) {
     let mut defs: HashMap<ClassId, crate::dialect::MethodDef> = HashMap::default();
     let mut module_includes: HashMap<ClassId, Vec<ClassId>> = HashMap::default();
     // Every opening's constants: the body of one opening's `to_param` reads another's lexically.
-    let mut module_consts: HashMap<ClassId, HashSet<Symbol>> = HashMap::default();
+    let mut module_consts: HashMap<ClassId, LexicalConstants> = HashMap::default();
     let resolver = app.const_resolver.for_sources(&app.sources);
     let settler = super::settled_conditionals::Settler::of(app, &resolver);
     for lc in openings_gem_first(&app.library_classes, &app.sources) {
         module_includes.entry(lc.name.clone()).or_default().extend(lc.includes().cloned());
-        module_consts.entry(lc.name.clone()).or_default().extend(lc.constants().map(|(n, _)| n.clone()));
+        module_consts.entry(lc.name.clone()).or_default().add(lc);
         if !lc.is_module {
             continue;
         }
@@ -8059,8 +8050,8 @@ fn splice_concern_to_param_into_includers(app: &mut App) {
         let Some((concern, method)) = found else { continue };
         let mut method = method.clone();
         method.enclosing_class = Some(model.name.0.clone());
-        if let Some(consts) = module_consts.get(&concern).filter(|c| !c.is_empty()) {
-            qualify_lexical_consts(&mut method.body, &concern, consts);
+        if let Some(consts) = module_consts.get(&concern) {
+            consts.qualify_method(&mut method);
         }
         model.body.push(ModelBodyItem::Method { method, leading_comments: Vec::new(), leading_blank_line: true });
     }
@@ -8538,10 +8529,7 @@ fn splice_concerns_into_controllers(app: &mut App, resolver: &crate::analyze::Co
     // its body cloned below anyway.
     let mut module_methods: HashMap<crate::ident::ClassId, Vec<&crate::dialect::MethodDef>> =
         HashMap::default();
-    let mut module_constants: HashMap<
-        crate::ident::ClassId,
-        crate::det::HashSet<crate::ident::Symbol>,
-    > = HashMap::default();
+    let mut module_constants: HashMap<crate::ident::ClassId, LexicalConstants> = HashMap::default();
     // An `included do … delegate … end` runs in the includer: its forwarders are the controller's (`controller_delegates`).
     // So does its `alias_method :to, :from` of two literal symbols (#2349): lowering copies the controller's `from`.
     // One block's calls keep their source order.
@@ -8623,7 +8611,7 @@ fn splice_concerns_into_controllers(app: &mut App, resolver: &crate::analyze::Co
             methods.retain(|m| !opened.iter().any(|o| o.name == m.name && !conditional(o)));
             methods.extend(opened);
         }
-        module_constants.entry(lc.name.clone()).or_default().extend(lc.constants().map(|(n, _)| n.clone()));
+        module_constants.entry(lc.name.clone()).or_default().add(lc);
         // An opening read while the module isn't a concern yet: its
         // statements ahead of its `extend ActiveSupport::Concern`, or all of
         // them without one, include as plain ones. A statement without a
@@ -9163,10 +9151,10 @@ fn splice_concerns_into_controllers(app: &mut App, resolver: &crate::analyze::Co
                         let mut body = def.body.clone();
                         let mut copy = super::library_class::copy_aliased_method(&def, to.as_str());
                         if let Some(consts) = module_constants.get(&owner) {
-                            qualify_lexical_consts(&mut body, &owner, consts);
+                            consts.qualify(&mut body);
                             // The copy's parameter defaults too: they are read in the def's lexical scope (#2614).
                             for default in copy.params.iter_mut().filter_map(|p| p.default.as_mut()) {
-                                qualify_lexical_consts(default, &owner, consts);
+                                consts.qualify(default);
                             }
                         }
                         method_origins.push((to.clone(), owner.clone()));
@@ -9490,11 +9478,11 @@ fn splice_concerns_into_controllers(app: &mut App, resolver: &crate::analyze::Co
                 let defaults_qualified;
                 let method: &crate::dialect::MethodDef = match module_constants.get(module) {
                     Some(consts) => {
-                        qualify_lexical_consts(&mut body, module, consts);
+                        consts.qualify(&mut body);
                         // A parameter's default is evaluated in the method's lexical scope too, the module's (#2614).
                         let mut copy = method.clone();
                         for default in copy.params.iter_mut().filter_map(|p| p.default.as_mut()) {
-                            qualify_lexical_consts(default, module, consts);
+                            consts.qualify(default);
                         }
                         defaults_qualified = copy;
                         &defaults_qualified
@@ -10408,35 +10396,6 @@ fn dedup_repeated_filters(app: &mut App) {
     }
 }
 
-/// Qualify the bare constant references in a body being lifted out of
-/// `owner`'s lexical scope: `TIME_INTERVALS` -> `IntervalHelper::TIME_INTERVALS`.
-///
-/// Only names `owner` actually defines are touched, so a concern method
-/// reading one of the INCLUDER's constants — or any global one — is left
-/// alone to resolve where it always did. Already-qualified paths are
-/// left alone too: a single segment is the only form whose meaning
-/// changes when the `def` moves.
-pub(super) fn qualify_lexical_consts(
-    expr: &mut crate::expr::Expr,
-    owner: &crate::ident::ClassId,
-    consts: &crate::det::HashSet<crate::ident::Symbol>,
-) {
-    use crate::expr::ExprNode;
-
-    expr.node.for_each_child_mut(&mut |child| qualify_lexical_consts(child, owner, consts));
-    if let ExprNode::Const { path } = &mut *expr.node {
-        if let [segment] = &path[..] {
-            if consts.contains(segment) {
-                // Rooted (`::Owner::NAME`): the includer's own constant named like the owner doesn't answer (#2614).
-                *path = std::iter::once(crate::ident::Symbol::from(""))
-                    .chain(owner.0.as_str().split("::").map(crate::ident::Symbol::from))
-                    .chain(std::iter::once(segment.clone()))
-                    .collect();
-            }
-        }
-    }
-}
-
 /// Give a model's own class methods their implicit receiver.
 ///
 /// `def self.banned?(ip) exists?(ip_address: ip) end` means
@@ -11122,15 +11081,7 @@ fn expand_class_body_macros(app: &mut App) -> IngestResult<()> {
         }
     }
 
-    let mut module_constants: HashMap<ClassId, crate::det::HashSet<crate::Symbol>> = HashMap::default();
-    for lc in &app.library_classes {
-        if lc.has_constants() {
-            let entry = module_constants.entry(lc.name.clone()).or_default();
-            for (cname, _) in lc.constants() {
-                entry.insert(cname.clone());
-            }
-        }
-    }
+    let module_constants = super::lexical_constants::by_class(&app.library_classes);
 
     for controller in &mut app.controllers {
         let includes = &surfaces.controllers[&controller.name].direct_includes;
@@ -11208,7 +11159,7 @@ fn expand_class_body_macros(app: &mut App) -> IngestResult<()> {
                 // The setter is its reader too (`self.class.permitted_accountable_attributes`), which the controller
                 // answers as Rails' extend does; the class-method splice leaves a controller that called it alone.
                 if !expanded.iter().chain(controller.body.iter()).any(|i| matches!(i, ControllerBodyItem::ClassMethod { method: m, .. } if m.name == macro_def.name)) {
-                    let mut method = concern_class_method_copy(macro_def, &module, &Default::default());
+                    let mut method = concern_class_method_copy(macro_def, &Default::default());
                     method.receiver = crate::dialect::MethodReceiver::Class;
                     expanded.push(ControllerBodyItem::ClassMethod {
                         method,
@@ -11246,7 +11197,7 @@ fn expand_class_body_macros(app: &mut App) -> IngestResult<()> {
             }
             // A keyword shape that can't be bound (see `substitute_params`) refuses the macro, like any other
             // statement that isn't filter DSL.
-            let module_consts = module_constants.get(&module).map(|owned| (&module, owned));
+            let module_consts = module_constants.get(&module);
             let Some(body) = substitute_params(macro_def, args, module_consts) else {
                 survey::record(&IngestError::Unsupported {
                     file: format!("{}", controller.name.0.as_str()),
@@ -11413,7 +11364,7 @@ fn expand_nested_filter_macros(
     body: &crate::expr::Expr,
     module: &crate::ident::ClassId,
     macros: &HashMap<crate::ident::ClassId, Vec<&crate::dialect::MethodDef>>,
-    module_consts: Option<(&ClassId, &crate::det::HashSet<crate::Symbol>)>,
+    module_consts: Option<&LexicalConstants>,
     shadowed: &crate::det::HashSet<crate::ident::Symbol>,
     stack: &mut Vec<crate::ident::Symbol>,
 ) -> Option<crate::expr::Expr> {
@@ -11425,7 +11376,7 @@ fn expand_nested_filter_macros(
         body: &Expr,
         module: &crate::ident::ClassId,
         macros: &HashMap<crate::ident::ClassId, Vec<&crate::dialect::MethodDef>>,
-        module_consts: Option<(&ClassId, &crate::det::HashSet<crate::Symbol>)>,
+        module_consts: Option<&LexicalConstants>,
         shadowed: &crate::det::HashSet<crate::ident::Symbol>,
         stack: &mut Vec<crate::ident::Symbol>,
         remaining: &mut usize,
@@ -11619,7 +11570,7 @@ fn method_stores_keyword_rest(method: &crate::dialect::MethodDef) -> bool {
 fn substitute_params(
     macro_def: &crate::dialect::MethodDef,
     args: &[crate::expr::Expr],
-    module_consts: Option<(&ClassId, &crate::det::HashSet<crate::Symbol>)>,
+    module_consts: Option<&LexicalConstants>,
 ) -> Option<crate::expr::Expr> {
     use crate::expr::ExprNode;
 
@@ -11635,8 +11586,8 @@ fn substitute_params(
 
     let qualify_default = |default: &crate::expr::Expr| -> crate::expr::Expr {
         let mut expr = default.clone();
-        if let Some((module, owned)) = module_consts {
-            qualify_macro_module_consts(&mut expr, module, owned);
+        if let Some(consts) = module_consts {
+            consts.qualify(&mut expr);
         }
         expr
     };
@@ -11650,8 +11601,8 @@ fn substitute_params(
     // Qualify bare constants owned by the concern module in the macro's own
     // body BEFORE substituting call-site arguments, so a caller-supplied
     // constant with the same name keeps resolving in the caller's scope.
-    if let Some((module, owned)) = module_consts {
-        qualify_macro_module_consts(&mut body, module, owned);
+    if let Some(consts) = module_consts {
+        consts.qualify(&mut body);
     }
     let mut extracted: Vec<(crate::ident::Symbol, crate::expr::Expr)> = Vec::new();
     if let (ExprNode::Seq { exprs }, Some((rest_index, rest))) = (
@@ -11855,14 +11806,14 @@ fn bind_params_by_name(
     args: &[crate::expr::Expr],
     extracted: &[(crate::ident::Symbol, crate::expr::Expr)],
     span: crate::span::Span,
-    module_consts: Option<(&ClassId, &crate::det::HashSet<crate::Symbol>)>,
+    module_consts: Option<&LexicalConstants>,
 ) -> Option<Vec<(crate::ident::Symbol, crate::expr::Expr)>> {
     use crate::expr::{Expr, ExprNode, Literal};
 
     let qualify_default = |default: &Expr| -> Expr {
         let mut expr = default.clone();
-        if let Some((module, owned)) = module_consts {
-            qualify_macro_module_consts(&mut expr, module, owned);
+        if let Some(consts) = module_consts {
+            consts.qualify(&mut expr);
         }
         expr
     };
@@ -12904,24 +12855,6 @@ fn fold_macro_string_interps(expr: &mut crate::expr::Expr) {
             }
         }
         *expr.node = ExprNode::Lit { value: Literal::Str { value: out } };
-    }
-}
-
-fn qualify_macro_module_consts(
-    expr: &mut crate::expr::Expr,
-    module: &ClassId,
-    owned: &crate::det::HashSet<crate::Symbol>,
-) {
-    use crate::expr::ExprNode;
-    expr.node.for_each_child_mut(&mut |c| qualify_macro_module_consts(c, module, owned));
-    if let ExprNode::Const { path } = &mut *expr.node
-        && path.len() == 1
-        && owned.contains(&path[0])
-    {
-        let mut qualified: Vec<crate::Symbol> =
-            module.0.as_str().split("::").map(crate::Symbol::from).collect();
-        qualified.push(path[0].clone());
-        *path = qualified;
     }
 }
 
@@ -15092,10 +15025,7 @@ fn rename_colliding_struct_bases(app: &mut App, initializer_defined: &[crate::di
         if owner_of(lc).is_none() {
             taken.insert(canonical(name));
         }
-        for (constant, _) in lc.constants() {
-            let path = if lc.is_file_constants() { constant.as_str().to_string() } else { format!("{name}::{}", constant.as_str()) };
-            taken.insert(canonical(&path));
-        }
+        taken.extend(lc.constants_by_full_name().map(|(path, _)| canonical(&path)));
     }
     taken.extend(app.models.iter().map(|m| canonical(m.name.0.as_str())));
     taken.extend(app.controllers.iter().map(|c| canonical(c.name.0.as_str())));
@@ -18005,7 +17935,7 @@ fn content_helper_allow_list_additions<V: Vfs + ?Sized>(
             .library_classes
             .iter()
             .filter(|lc| lc.name.0.as_str() == owner)
-            .find_map(|lc| lc.constants().find(|(n, _)| n == last).map(|(_, v)| v))?;
+            .find_map(|lc| lc.own_constants().find(|(n, _)| n == last).map(|(_, v)| v))?;
         string_list(value)
     };
 

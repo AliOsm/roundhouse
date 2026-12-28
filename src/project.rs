@@ -13084,7 +13084,7 @@ fn report_unsupported_bundled_constants(app: &App, target: BuildTarget) {
                 let matches_owner = |cls: &str| cls == owner || (!rooted && cls.ends_with(&suffix));
                 app.library_classes
                     .iter()
-                    .any(|c| matches_owner(c.name.0.as_str()) && c.constants().any(|(k, _)| k.as_str() == name))
+                    .any(|c| matches_owner(c.name.0.as_str()) && c.own_constants().any(|(k, _)| k.as_str() == name))
             };
             let segs: Vec<&str> = path.iter().map(|s| s.as_str()).skip_while(|s| matches!(*s, "" | "Object")).collect();
             match segs.as_slice() {

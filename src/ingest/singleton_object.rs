@@ -35,7 +35,7 @@ pub(super) fn lower(app: &mut App, sources: &[SourceFile]) {
         .library_classes
         .iter()
         .flat_map(|c| {
-            std::iter::once(c.name.0.to_string()).chain(c.constants().map(move |(n, _)| format!("{}::{n}", c.name.0)))
+            std::iter::once(c.name.0.to_string()).chain(c.constants_by_full_name().map(|(name, _)| name))
         })
         .chain(app.models.iter().map(|m| m.name.0.to_string()))
         .collect();

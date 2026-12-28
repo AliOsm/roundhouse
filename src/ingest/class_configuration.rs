@@ -193,7 +193,7 @@ fn expand_controller(
     configurations: &[&Configuration],
     surface: &ControllerConcernSurface,
     module_includes: &HashMap<ClassId, Vec<ClassId>>,
-    catalog: &HashMap<ClassId, (Vec<MethodDef>, HashSet<Symbol>)>,
+    catalog: &HashMap<ClassId, (Vec<MethodDef>, super::lexical_constants::LexicalConstants)>,
     verified: &HashSet<ClassId>,
 ) -> IngestResult<Vec<ControllerBodyItem>> {
     let refuse = |message: &str| IngestError::Unsupported {

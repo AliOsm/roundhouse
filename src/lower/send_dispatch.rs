@@ -1056,19 +1056,19 @@ struct ListConstants(HashMap<String, Option<Vec<Expr>>>);
 impl ListConstants {
     fn of(app: &App) -> Self {
         let mut found: HashMap<String, Option<Vec<Expr>>> = HashMap::default();
-        let mut add = |class: &ClassId, name: &Symbol, value: &Expr| {
+        let mut add = |name: String, value: &Expr| {
             // Not an unfrozen list: any code may add to it.
             let elems = match (&*value.node, &*unwrap_freeze(value).node) {
                 (ExprNode::Send { .. }, ExprNode::Array { elements, .. }) => Some(elements.clone()),
                 _ => None,
             };
-            found.entry(format!("{}::{name}", class.0)).and_modify(|seen| *seen = None).or_insert(elems);
+            found.entry(name).and_modify(|seen| *seen = None).or_insert(elems);
         };
         let mut add_statement = |class: &ClassId, expr: &Expr| {
             if let ExprNode::Assign { target: crate::expr::LValue::Const { path }, value } = &*expr.node
                 && let [name] = path.as_slice()
             {
-                add(class, name, value);
+                add(format!("{}::{name}", class.0), value);
             }
         };
         for model in &app.models {
@@ -1086,8 +1086,8 @@ impl ListConstants {
             }
         }
         for lc in &app.library_classes {
-            for (name, value) in lc.constants() {
-                add(&lc.name, name, value);
+            for (name, value) in lc.constants_by_full_name() {
+                add(name, value);
             }
         }
         Self(found)
