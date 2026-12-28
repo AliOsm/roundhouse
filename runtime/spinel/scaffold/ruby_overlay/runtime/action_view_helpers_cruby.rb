@@ -1421,10 +1421,9 @@ module ActionView
         nested_html.key?(:multipart) ? nested_html[:multipart] : nested_html["multipart"]
       elsif opts.key?(:multipart) || opts.key?("multipart")
         opts.key?(:multipart) ? opts[:multipart] : opts["multipart"]
-      else
-        default_multipart
       end
-      if explicit_mp
+      # Not the option alone: Rails turns a form with a file field multipart even beside `multipart: false`.
+      if explicit_mp || default_multipart
         html_opts[:enctype] ||= "multipart/form-data"
       end
       html_opts[:action] = action

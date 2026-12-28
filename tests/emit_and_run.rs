@@ -22766,6 +22766,8 @@ mod qualified_loop_constant;
 mod qualified_loop_app;
 #[path = "support/solid_queue_worker.rs"]
 mod solid_queue_worker_contract;
+#[path = "emit_and_run/scoped_class_method_heads.rs"]
+mod scoped_class_method_heads;
 #[path = "emit_and_run/solid_queue_surface.rs"]
 mod solid_queue_surface;
 #[path = "emit_and_run/included_block_attribute_writes.rs"]
@@ -22776,6 +22778,8 @@ mod included_block_app;
 mod included_block_statements;
 #[path = "emit_and_run/concern_call_order.rs"]
 mod concern_call_order;
+#[path = "emit_and_run/include_positions.rs"]
+mod include_positions;
 #[path = "emit_and_run/controller_surface.rs"]
 mod controller_surface;
 #[path = "emit_and_run/rack_attack.rs"]
@@ -22798,6 +22802,14 @@ mod addressable_gem;
 mod addressable;
 #[path = "emit_and_run/solid_queue_worker.rs"]
 mod solid_queue_worker;
+#[path = "emit_and_run/recurring_task_api.rs"]
+mod recurring_task_api;
+#[path = "emit_and_run/job_instance_enqueue.rs"]
+mod job_instance_enqueue;
+#[path = "emit_and_run/enqueue_callback_abort.rs"]
+mod enqueue_callback_abort;
+#[path = "emit_and_run/payload_time_beside_time_subclass.rs"]
+mod payload_time_beside_time_subclass;
 #[path = "emit_and_run/route_helper_segment_escape.rs"]
 mod route_helper_segment_escape;
 #[path = "emit_and_run/solid_queue_clear.rs"]
@@ -24213,6 +24225,8 @@ mod singleton_include_only_module;
 mod superseded_macro_association;
 #[path = "emit_and_run/symbol_key_reads.rs"]
 mod symbol_key_reads;
+#[path = "support/unsaved_id_present_app.rs"]
+mod unsaved_id_present_app;
 #[path = "emit_and_run/unsaved_id_present.rs"]
 mod unsaved_id_present;
 
@@ -24270,6 +24284,8 @@ mod route_default_url_options_app;
 mod route_default_url_options_test_body;
 #[path = "emit_and_run/route_fewer_positionals_url_options.rs"]
 mod route_fewer_positionals_url_options;
+#[path = "support/route_helper_options_hash_app.rs"]
+mod route_helper_options_hash_app;
 #[path = "emit_and_run/route_helper_options_hash.rs"]
 mod route_helper_options_hash;
 #[path = "emit_and_run/route_keyword_params_in_tests.rs"]
@@ -24427,6 +24443,8 @@ mod request_media_type_case;
 mod request_variant_app;
 #[path = "emit_and_run/request_variant.rs"]
 mod request_variant;
+#[path = "support/response_body_writer_app.rs"]
+mod response_body_writer_app;
 #[path = "emit_and_run/response_body_writer.rs"]
 mod response_body_writer;
 #[path = "emit_and_run/test_local_controller.rs"]
@@ -24497,6 +24515,8 @@ mod validation_message_number_helper;
 mod validation_reads_singleton_reader;
 
 // Fork specs: nested attributes.
+#[path = "support/has_one_autosave_validates_app.rs"]
+mod has_one_autosave_validates_app;
 #[path = "emit_and_run/has_one_autosave_validates.rs"]
 mod has_one_autosave_validates;
 #[path = "emit_and_run/nested_built_child_errors.rs"]

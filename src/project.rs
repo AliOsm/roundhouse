@@ -1256,7 +1256,7 @@ fn report_typescript_enumerable(app: &App, target: BuildTarget) {
     if !matches!(target, BuildTarget::Typescript | BuildTarget::TypescriptWorker) {
         return;
     }
-    for lc in app.library_classes.iter().filter(|lc| lc.origin.is_none() && lc.includes.iter().any(|m| m.0.as_str() == "Enumerable")) {
+    for lc in app.library_classes.iter().filter(|lc| lc.origin.is_none() && lc.includes().any(|m| m.0.as_str() == "Enumerable")) {
         emit::diagnostics::report_unsupported(
             lc.methods.first().map(|m| m.name_span).unwrap_or(lc.parent_span),
             target.as_str(),
@@ -2656,7 +2656,7 @@ fn report_spinel_file_constant_uses(app: &App) {
         .filter(|lc| !lc.is_file_constants())
         .map(|lc| {
             let mut spans = vec![lc.parent_span];
-            spans.extend(lc.include_spans.iter().copied());
+            spans.extend(lc.include_spans().copied());
             spans.extend(lc.methods.iter().map(|m| m.name_span));
             spans.extend(lc.constants.iter().map(|(_, value)| value.span));
             (lc.name.0.as_str(), lc.parent.as_ref(), lc.parent_span, spans)
@@ -2684,10 +2684,10 @@ fn report_spinel_file_constant_uses(app: &App) {
     // Modules mixed in through a file constant.
     for lc in app.library_classes.iter().filter(|lc| !lc.is_file_constants()) {
         let owner = lc.name.0.as_str();
-        for (i, included) in lc.includes.iter().enumerate() {
+        for (i, included) in lc.includes().enumerate() {
             if let Some(constant) = named(included.0.as_str()) {
                 report(
-                    lc.include_spans.get(i).copied().unwrap_or_else(|| declared_at(owner, &[])),
+                    lc.include_source(i).unwrap_or_else(|| declared_at(owner, &[])),
                     "a file constant as a mixin",
                     mixed_in_file_constant(owner, "include", &constant),
                 );
@@ -3050,7 +3050,7 @@ fn report_controller_content_type_writers(app: &App, target: BuildTarget) {
         } else if let Some(c) = app.library_classes.iter().find(|c| &c.name == id) {
             if c.methods.iter().any(|m| m.name.as_str() == "content_type="
                 && m.receiver == crate::dialect::MethodReceiver::Instance) { return Some(false); }
-            (c.parent.as_ref(), c.includes.clone())
+            (c.parent.as_ref(), c.cloned_includes())
         } else {
             (None, Vec::new())
         };
@@ -4199,12 +4199,12 @@ fn report_url_helpers_includes(app: &App, target: BuildTarget) {
         return;
     }
     for class in &app.library_classes {
-        for (i, included) in class.includes.iter().enumerate() {
+        for (i, included) in class.includes().enumerate() {
             if included.0.as_str() != "RouteHelpers" {
                 continue;
             }
             crate::emit::diagnostics::report_unsupported(
-                class.include_spans.get(i).copied().unwrap_or_default(), target.as_str(), "include of the route url_helpers",
+                class.include_spans().nth(i).copied().unwrap_or_default(), target.as_str(), "include of the route url_helpers",
                 format!("`{}` includes Rails.application.routes.url_helpers, whose helpers only the ruby emit gives a class", class.name.0),
             );
         }
@@ -4808,7 +4808,7 @@ fn without_auto_source_gems(app: &App, target: BuildTarget) -> Option<App> {
     let file_of_class = |c: &crate::dialect::LibraryClass| {
         // The class's own header first: a macro the gem defines (parslet's `rule`) leaves its expanded methods' spans in the gem.
         std::iter::once(c.parent_span.file)
-            .chain(c.include_spans.iter().map(|span| span.file))
+            .chain(c.include_spans().map(|span| span.file))
             .chain(c.constants.iter().map(|(_, value)| value.span.file))
             .chain(c.methods.iter().map(|m| m.body.span.file))
             .find(|file| file.0 != 0)
@@ -7392,6 +7392,7 @@ fn ruby_family_runtime_files(
     if flavor == RubyFlavor::CRuby {
         apply_locked_external_gem_wiring(&mut files, app);
     }
+    apply_solid_queue_fugit(&mut files, app);
     // AGAIN, on purpose, and this time PERFORMING them. `spinel_files`
     // appended a commented-out block to the spinel tree's boot.rb (that
     // target cannot perform a mixin — see `apply_module_mixins`), and the
@@ -7445,6 +7446,7 @@ fn ruby_family_runtime_files(
     // Not CRuby's alone: JRuby bundles net-smtp as a gem too.
     apply_net_smtp_gem(&mut files);
     drop_solid_queue_standin(app, &mut files);
+    apply_job_instances(app, &mut files);
     // The overlay's entries (main.rb, config.ru, sidekiq.rb) replaced the spinel tree's.
     apply_app_initializers(&mut files, app, RequireTarget::RubyFamily)?;
     // Last of the passes that write boot.rb, as `enable_yjit` is the last initializer of Rails' boot.
@@ -8089,7 +8091,7 @@ fn apply_file_programs(files: &mut Vec<(String, String)>, app: &App) {
     let gem_alone = |lc: &crate::dialect::LibraryClass| {
         lc.methods.iter().all(|m| in_program(m.body.span))
             && lc.constants.iter().all(|(_, value)| in_program(value.span))
-            && lc.include_spans.iter().all(|span| in_program(*span))
+            && lc.include_spans().all(|span| in_program(*span))
     };
     for lc in &app.library_classes {
         let name = lc.name.0.as_str();
@@ -9415,7 +9417,7 @@ fn apply_cable_actions(files: &mut [(String, String)], app: &App) {
             for module in initializer_mixins(class, MixinKind::Include).into_iter().rev() {
                 order.push((module, false));
             }
-            for include in lc.includes.iter().rev() {
+            for include in lc.includes().rev() {
                 if let Some(module) = class_named(include.0.as_str()) {
                     order.push((module, false));
                 }
@@ -9629,6 +9631,29 @@ fn apply_database_pragmas(files: &mut [(String, String)], app: &App) {
         generated.push_str(&format!("{indent}end\n{indent}{TAIL_MARK}"));
         content.replace_range(mark..end, &generated);
     }
+}
+
+/// `config/storage.yml`'s Disk roots (`App::storage_roots`) into the disk
+/// service's `root`: one arm per environment, keyed as the pragmas are. An
+/// environment without one keeps the service's default.
+fn apply_storage_roots(files: &mut [(String, String)], app: &App) {
+    const DEFAULT: &str = "      Rails.env_name == \"test\" ? \"tmp/storage\" : \"storage/files\"\n";
+    if app.storage_roots.is_empty() {
+        return;
+    }
+    let (_, disk) = files
+        .iter_mut()
+        .find(|(path, _)| path == "runtime/active_storage_disk.rb")
+        .expect("the ruby family ships the disk service");
+    let lit = crate::emit::ruby::expr::ruby_str_literal;
+    let mut arms = String::from("      case Rails.env_name.to_s\n");
+    for (env, root) in &app.storage_roots {
+        let unset = if env == "development" { ", \"\"" } else { "" };
+        arms.push_str(&format!("      when {}{unset} then {}\n", lit(env), lit(root)));
+    }
+    arms.push_str(&format!("      else\n  {DEFAULT}      end\n"));
+    assert!(disk.contains(DEFAULT), "active_storage_disk.rb's default root moved");
+    *disk = disk.replacen(DEFAULT, &arms, 1);
 }
 
 /// `config/database.yml`'s literal pool sizes (`App::database_pool_sizes`,
@@ -13661,11 +13686,11 @@ fn report_unsupported_bundled_constants(app: &App, target: BuildTarget) {
 /// through here: `Comparable` and `Enumerable` the strict emitters model,
 /// so their includes are not the module's absence.
 fn report_unmodeled_includes(app: &App, target: &str, class: &crate::dialect::LibraryClass) {
-    for (i, included) in class.includes.iter().enumerate() {
+    for (i, included) in class.includes().enumerate() {
         if !UNMODELED_MIXINS.contains(&included.0.as_str()) {
             continue;
         }
-        let span = class.include_spans.get(i).copied().unwrap_or_default();
+        let span = class.include_spans().nth(i).copied().unwrap_or_default();
         report_unavailable_class_value(app, target, included.0.as_str(), span);
     }
 }
@@ -13811,6 +13836,25 @@ fn drop_solid_queue_standin(app: &App, files: &mut Vec<(String, String)>) {
     for (path, text) in files.iter_mut() {
         if path == "boot.rb" {
             *text = text.replace(line, "");
+        }
+    }
+}
+
+fn apply_job_instances(app: &App, files: &mut Vec<(String, String)>) {
+    const PATH: &str = "runtime/active_job_enqueue.rb";
+    const HEAD: &str = "  # >>> generated: job-instances\n";
+    const TAIL: &str = "  # <<< generated: job-instances\n";
+    if !app.enqueues_job_instances {
+        files.retain(|(path, _)| path != PATH && path != "sig/runtime/active_job_enqueue.rbs");
+        for (_, text) in files.iter_mut().filter(|(path, _)| path == "boot.rb") {
+            *text = text.replace("require_relative \"runtime/active_job_enqueue\"\n", "");
+        }
+        return;
+    }
+    let generated = format!("{HEAD}{}{TAIL}", crate::lower::job_instances::registry_source(app));
+    for (_, text) in files.iter_mut().filter(|(path, _)| path == PATH) {
+        if let (Some(start), Some(end)) = (text.find(HEAD), text.find(TAIL)) {
+            text.replace_range(start..end + TAIL.len(), &generated);
         }
     }
 }
@@ -14367,6 +14411,9 @@ fn spinel_files(app: &App, fixture: &Path, param_binds: bool, cruby: bool) -> Re
         let rbs = crate::runtime_files::read_to_string("runtime/spinel/active_job_serialization.rbs")
             .map_err(|e| format!("read runtime/spinel/active_job_serialization.rbs: {e}"))?;
         files.push(("sig/runtime/active_job_serialization.rbs".to_string(), rbs));
+        let rbs = crate::runtime_files::read_to_string("runtime/spinel/active_job_enqueue.rbs")
+            .map_err(|e| format!("read runtime/spinel/active_job_enqueue.rbs: {e}"))?;
+        files.push(("sig/runtime/active_job_enqueue.rbs".to_string(), rbs));
     }
 
     // Sidekiq pushes (queue_adapter :sidekiq): the envelope writer and
@@ -15048,6 +15095,7 @@ fn spinel_files(app: &App, fixture: &Path, param_binds: bool, cruby: bool) -> Re
     // is read in later, by `ruby_family_runtime_files`.
     apply_database_pragmas(&mut files, app);
     apply_database_pool_sizes(&mut files, app);
+    apply_storage_roots(&mut files, app);
     apply_database_config_options(&mut files, app);
     apply_seeds_boot_require(&mut files);
     apply_database_routes(&mut files, app);
@@ -15087,6 +15135,7 @@ fn spinel_files(app: &App, fixture: &Path, param_binds: bool, cruby: bool) -> Re
     // Not a program's anchor: this tree writes no gem file programs.
     rewrite_carried_requires(&mut files, app, |_| None);
     drop_solid_queue_standin(app, &mut files);
+    apply_job_instances(app, &mut files);
     apply_app_initializers(&mut files, app, RequireTarget::Spinel)?;
     // Not the sending deliveries for an app with no mailer of its own: it sends nothing, and net/smtp and openssl
     // would cost its build about 44% more analysis (real-blog).
@@ -16269,6 +16318,27 @@ end
     files.push(("runtime/git_gems.rb".into(), body));
     files.retain(|(path, _)| path != "Gemfile.lock");
     Ok(())
+}
+
+// Not left to the model's own `require "fugit"`: solid_queue's models are compiled in without the gem's files' requires.
+fn apply_solid_queue_fugit(files: &mut Vec<(String, String)>, app: &App) {
+    let Some(lock) = app.gem_lock.as_ref() else { return };
+    let Some(version) = lock.version_of("fugit") else { return };
+    let named = app.models.iter().any(|m| m.name.0.as_str() == "SolidQueue::RecurringTask")
+        && files.iter().any(|(path, content)| path.ends_with("solid_queue/recurring_task.rb") && names_constant(content, "Fugit"));
+    if !named || lock.is_source("fugit") {
+        return;
+    }
+    for (path, content) in files.iter_mut() {
+        if path == "Gemfile" && !content.contains("gem \"fugit\"") {
+            content.push_str(&format!("\n# Required by solid_queue's RecurringTask.\ngem \"fugit\", \"= {version}\"\n"));
+        }
+        if path == "boot.rb" && !content.contains("require \"fugit\"\n") {
+            // Not a require: only a recurring task's own methods reach fugit, and most apps on solid_queue call none.
+            insert_require_line(content, "autoload :Fugit, \"fugit\"\n");
+        }
+    }
+    files.retain(|(path, _)| path != "Gemfile.lock");
 }
 
 /// Carry direct, unmodeled gems that the emitted CRuby app actually names.

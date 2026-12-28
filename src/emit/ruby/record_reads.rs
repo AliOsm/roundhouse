@@ -824,7 +824,7 @@ fn collect_reachable_modules<'a>(
         let Some(id) = cur else { break };
         if let Some(defs) = by_name.get(&id) {
             for def in defs {
-                for inc in &def.includes {
+                for inc in def.includes() {
                     if visited.insert(inc.clone()) {
                         stack.push(inc.clone());
                     }
@@ -854,7 +854,7 @@ fn collect_reachable_modules<'a>(
         if let Some(defs) = by_name.get(&mod_id) {
             for def in defs {
                 out.push(*def);
-                for inc in &def.includes {
+                for inc in def.includes() {
                     if visited.insert(inc.clone()) {
                         stack.push(inc.clone());
                     }

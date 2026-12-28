@@ -348,8 +348,7 @@ pub(super) fn collect(
         let mut factory = LibraryClass {
             parent: Some(ClassId(Symbol::from("Data"))),
             parent_span: node_span(&call.receiver().unwrap(), file),
-            includes,
-            include_spans,
+            include_list: crate::dialect::Include::zip(includes, include_spans, Vec::new()),
             methods,
             origin: Some(LibraryClassOrigin::DataFactory {
                 declaration_span: node_span(&call.as_node(), file),

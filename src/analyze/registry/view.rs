@@ -245,7 +245,7 @@ pub(in crate::analyze) fn register(
     // What a gem's `ActiveSupport.on_load(:action_view) { include M }` mixes into every view (simple_form's
     // `ActionViewExtensions::FormHelper`): its methods answer a template's receiverless calls, as Rails' do.
     for lc in app.library_classes.iter().filter(|c| c.name.0.as_str() == "ActionView::Base") {
-        for m in &lc.includes {
+        for m in lc.includes() {
             if !action_view.includes.contains(m) {
                 action_view.includes.push(m.clone());
             }
@@ -261,7 +261,7 @@ pub(in crate::analyze) fn register(
             .library_classes
             .iter()
             .filter(|c| app.helper_modules.contains(&c.name) || c.name.0.as_str() == "ActionView::Base")
-            .any(|c| c.includes.iter().any(|m| m.0.as_str().trim_start_matches("::") == "Pagy::Frontend"))
+            .any(|c| c.includes().any(|m| m.0.as_str().trim_start_matches("::") == "Pagy::Frontend"))
     {
         action_view.instance_methods.insert(Symbol::from("pagy_url_for"), Ty::Str);
     }

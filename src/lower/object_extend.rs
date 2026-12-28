@@ -277,8 +277,7 @@ fn lift_fresh_builtin_extends(app: &mut App) {
         app.library_classes.push(LibraryClass {
             parent: Some(ClassId(Symbol::from(base.as_str()))),
             parent_span: site,
-            includes: vec![ClassId(Symbol::from(module.as_str()))],
-            include_spans: vec![site],
+            include_list: vec![crate::dialect::Include { module: ClassId(Symbol::from(module.as_str())), span: site, statement: None }],
             ..LibraryClass::new(ClassId(Symbol::from(name.as_str())))
         });
     }
@@ -1623,7 +1622,7 @@ fn extend_defined_names<'a>(
                 .parent
                 .as_ref()
                 .is_some_and(|p| out.contains(p.0.as_str()));
-            let include_defines = lc.includes.iter().any(|inc| out.contains(inc.0.as_str()));
+            let include_defines = lc.includes().any(|inc| out.contains(inc.0.as_str()));
             if defines_instance_extend(lc)
                 || parent_defines
                 || include_defines

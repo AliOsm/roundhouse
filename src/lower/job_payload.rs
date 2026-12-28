@@ -174,6 +174,10 @@ fn suffix(class_name: &str) -> String {
 pub fn plan_jobs(app: &App, jobs: &BTreeSet<String>, wrapped: &BTreeSet<String>) -> Vec<JobPlan> {
     let sites = call_site_types(app, jobs);
     let recurring_with_args: BTreeSet<String> = recurring_task_classes(app, true).into_iter().collect();
+    let mut sites = sites;
+    if app.enqueues_job_instances {
+        super::job_instances::collect_sites(app, jobs, &mut sites);
+    }
     let (unattributed, wildcard_spans) = unattributed_jobs(app, jobs);
     let sti = crate::lower::sti_scope::sti_bases(app);
     let sidekiq = app.queue_adapter.as_deref() == Some("sidekiq");
@@ -226,9 +230,40 @@ pub fn plan_jobs(app: &App, jobs: &BTreeSet<String>, wrapped: &BTreeSet<String>)
 /// argument whose type is unknown or which is a splat or a Hash), and the
 /// keywords it passes by name.
 #[derive(Default)]
-struct Site {
+pub(super) struct Site {
     args: Vec<Option<Ty>>,
     keywords: Vec<(Symbol, Option<Ty>)>,
+}
+
+impl Site {
+    pub(super) fn of(args: &[Expr]) -> Self {
+        let mut given: Vec<&Expr> = args.iter().collect();
+        let mut site = Site::default();
+        if let Some(last) = given.last()
+            && let ExprNode::Hash { entries, kwargs: true } = &*last.node
+        {
+            let named: Option<Vec<(Symbol, Option<Ty>)>> = entries
+                .iter()
+                .map(|(k, v)| match &*k.node {
+                    ExprNode::Lit { value: Literal::Sym { value } } => Some((value.clone(), v.ty.clone())),
+                    _ => None,
+                })
+                .collect();
+            if let Some(named) = named {
+                site.keywords = named;
+                given.pop();
+            }
+        }
+        site.args = given
+            .iter()
+            .map(|a| match &*a.node {
+                ExprNode::Splat { .. } | ExprNode::KeywordSplat { .. } => None,
+                ExprNode::Hash { .. } => None,
+                _ => a.ty.clone(),
+            })
+            .collect();
+        site
+    }
 }
 
 fn call_site_types(app: &App, jobs: &BTreeSet<String>) -> BTreeMap<String, Vec<Site>> {
@@ -363,31 +398,7 @@ fn collect_sites(e: &Expr, jobs: &BTreeSet<String>, out: &mut BTreeMap<String, V
                 let name = path.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("::");
                 if jobs.contains(&name) {
                     let skip = if method.as_str() == "perform_later_with" { 2 } else { 0 };
-                    let mut given: Vec<&Expr> = args.iter().skip(skip).collect();
-                    let mut site = Site::default();
-                    if let Some(last) = given.last()
-                        && let ExprNode::Hash { entries, kwargs: true } = &*last.node
-                    {
-                        let named: Option<Vec<(Symbol, Option<Ty>)>> = entries
-                            .iter()
-                            .map(|(k, v)| match &*k.node {
-                                ExprNode::Lit { value: Literal::Sym { value } } => Some((value.clone(), v.ty.clone())),
-                                _ => None,
-                            })
-                            .collect();
-                        if let Some(named) = named {
-                            site.keywords = named;
-                            given.pop();
-                        }
-                    }
-                    site.args = given
-                        .iter()
-                        .map(|a| match &*a.node {
-                            ExprNode::Splat { .. } | ExprNode::KeywordSplat { .. } => None,
-                            ExprNode::Hash { .. } => None,
-                            _ => a.ty.clone(),
-                        })
-                        .collect();
+                    let site = Site::of(args.get(skip..).unwrap_or_default());
                     out.entry(name).or_default().push(site);
                 }
             }
@@ -471,8 +482,16 @@ fn plan_params(
     }
     for p in &keywords {
         let mut codec: Option<Codec> = None;
+        let nil_default = p.default.as_ref().is_some_and(|d| matches!(&*d.node, ExprNode::Lit { value: Literal::Nil }));
         for site in sites {
             match site.keywords.iter().find(|(n, _)| n == &p.name) {
+                // Not `nil`'s type either, given where nil is the default.
+                Some((_, Some(ty))) if nil_default && matches!(ty, Ty::Nil) => {}
+                Some((_, Some(Ty::Union { variants }))) if nil_default && variants.contains(&Ty::Nil) => {
+                    for ty in variants.iter().filter(|v| !matches!(v, Ty::Nil)) {
+                        codec = join_codec(p, codec, ty)?;
+                    }
+                }
                 Some((_, Some(ty))) => codec = join_codec(p, codec, ty)?,
                 Some((_, None)) => return Err(gap(Some(&p.name), "an argument's type is unknown".to_string())),
                 None if p.default.is_none() => return Err(gap(Some(&p.name), "a call site omits a required keyword".to_string())),
@@ -1027,7 +1046,7 @@ pub fn modelled_class_body_call(app: &App, lc: &LibraryClass, call: &Expr) -> bo
 }
 
 /// The class, then its parents within the ingested set.
-fn ancestry<'a>(app: &'a App, lc: &'a LibraryClass) -> Vec<&'a LibraryClass> {
+pub(super) fn ancestry<'a>(app: &'a App, lc: &'a LibraryClass) -> Vec<&'a LibraryClass> {
     let mut out = vec![lc];
     let mut cursor = lc.parent.clone();
     while let Some(p) = cursor {
@@ -1057,11 +1076,21 @@ pub fn apply_ruby(lcs: &mut [LibraryClass], app: &App) {
     for d in handler_diagnostics(app) {
         crate::emit::diagnostics::push(d);
     }
+    let live_arguments = crate::emit::ruby::expr::carries_body_statements();
+    if app.enqueues_job_instances && !sidekiq && (durable.is_some() || !live_arguments) {
+        for (span, message) in super::job_instances::unplanned_enqueues(app) {
+            crate::emit::diagnostics::push(crate::diagnostic::Diagnostic::unsupported(span, None, "ActiveJob::Base#enqueue", message));
+        }
+    }
+    if !live_arguments && !sidekiq {
+        super::job_instances::route_through_callbacks(lcs, app);
+    }
     let mut emitted_wildcard = false;
     for lc in lcs.iter_mut() {
         let own_name = lc.name.0.as_str().to_string();
         if matches!(job_adapter(app, &own_name).as_deref(), Some("inline" | "test")) { continue; }
         let Some(plan) = app.job_plans.iter().find(|p| p.job == own_name) else { continue };
+        if super::job_instances::routed(lc) { continue; }
         // Under every adapter that queues (`:inline`/`:test` left above):
         // a scheduled payload job is reloaded and held to COMMIT as an
         // unscheduled one is.
@@ -1560,6 +1589,8 @@ pub fn registry_source_with_broadcasts(
                     let key = ruby_str(p.name.as_str());
                     let read = read_expr(&p.codec, &format!("ActiveJob::Arguments.keyword_args(args, {key}), 0"));
                     let value = match &p.default {
+                        // Not read as its type: a job object writes the nil its caller passed, or took by default.
+                        Some(default) if default == "nil" => format!("(ActiveJob::Arguments.keyword_present?(args, {key}) ? {read} : nil)"),
                         Some(default) => format!("(ActiveJob::Arguments.keyword_given?(args, {key}) ? {read} : {default})"),
                         None => read,
                     };
@@ -1764,7 +1795,7 @@ pub(crate) fn fresh_name(base: &str, taken: &[&str]) -> String {
     name
 }
 
-fn ruby_str(s: &str) -> String {
+pub(super) fn ruby_str(s: &str) -> String {
     let mut out = String::from("\"");
     for c in s.chars() {
         match c {

@@ -227,7 +227,7 @@ impl UnreachedGemCode {
                 }
             }
             if !class_reached {
-                unreached.extend(c.include_spans.iter().copied().filter(|s| !s.is_synthetic()));
+                unreached.extend(c.include_spans().copied().filter(|s| !s.is_synthetic()));
                 unreached.extend(c.constants.iter().map(|(_, v)| v.span).filter(|s| !s.is_synthetic()));
             }
         }
@@ -362,7 +362,7 @@ fn mounted(app: &App, file: FileId) -> bool {
 fn file_of_class(c: &LibraryClass) -> Option<FileId> {
     // The class's own header first: a macro the gem defines (parslet's `rule`) leaves its expanded methods' spans in the gem.
     std::iter::once(c.parent_span.file)
-        .chain(c.include_spans.iter().map(|span| span.file))
+        .chain(c.include_spans().map(|span| span.file))
         .chain(c.constants.iter().map(|(_, value)| value.span.file))
         .chain(c.methods.iter().map(|m| m.body.span.file))
         .find(|file| file.0 != 0)
@@ -883,7 +883,7 @@ impl<'a> Gems<'a> {
         let Some(entries) = self.entries.get(name) else {
             return self.app_classes.get(name).into_iter().flat_map(|(_, mixins)| mixins.iter()).filter_map(|m| self.resolve(Some(name), m)).collect();
         };
-        entries.iter().flat_map(|c| c.includes.iter()).filter_map(|m| self.resolve(Some(name), m.0.as_str())).collect()
+        entries.iter().flat_map(|c| c.includes()).filter_map(|m| self.resolve(Some(name), m.0.as_str())).collect()
     }
 
     /// The modules a class body `extend`s: their instance methods are the class's own class methods.

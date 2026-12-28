@@ -201,7 +201,7 @@ fn module_defines(app: &App, name: &Symbol, method: &Symbol) -> bool {
     if lc.methods.iter().any(|m| m.name == *method) {
         return true;
     }
-    lc.includes.iter().any(|inc| {
+    lc.includes().any(|inc| {
         app.library_classes
             .iter()
             .find(|l| l.name == *inc)
