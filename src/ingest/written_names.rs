@@ -416,24 +416,24 @@ struct Lookup<'a> {
     declared: &'a crate::det::HashSet<String>,
 }
 
-/// Each module a class includes, with its `include` call's span.
-fn entries(class: &crate::dialect::LibraryClass) -> impl Iterator<Item = (&ClassId, Span)> {
-    class.includes().zip(class.include_spans().copied())
+/// Each module a class includes, with its `include` call's span, if it has one.
+fn entries(class: &crate::dialect::LibraryClass) -> impl Iterator<Item = (&ClassId, Option<Span>)> {
+    class.include_entries().map(|include| (&include.module, include.source()))
 }
 
 /// A class's includes grouped by the call that wrote them (`include A, B` shares one span), a name Rubydex did not
 /// answer marked `?` (its bare spelling may be any declaration of it).
-fn include_calls<'a>(includes: impl Iterator<Item = (&'a ClassId, Span)>, unresolved: &dyn Fn(usize) -> bool) -> Vec<Vec<String>> {
+fn include_calls<'a>(includes: impl Iterator<Item = (&'a ClassId, Option<Span>)>, unresolved: &dyn Fn(usize) -> bool) -> Vec<Vec<String>> {
     let mut out: Vec<Vec<String>> = Vec::new();
     let mut last: Option<Span> = None;
     for (at, (id, span)) in includes.enumerate() {
         let plain = id.0.as_str().trim_start_matches("::");
         let name = if unresolved(at) { format!("?{plain}") } else { plain.to_string() };
         match out.last_mut() {
-            Some(call) if last == Some(span) && !span.is_synthetic() => call.push(name),
+            Some(call) if span.is_some() && last == span => call.push(name),
             _ => out.push(vec![name]),
         }
-        last = Some(span);
+        last = span;
     }
     out
 }

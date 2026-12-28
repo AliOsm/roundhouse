@@ -1467,6 +1467,16 @@ impl LibraryClass {
         self.include_list.iter().map(|include| &include.module)
     }
 
+    /// Each include with its span and statement.
+    pub fn include_entries(&self) -> std::slice::Iter<'_, Include> {
+        self.include_list.iter()
+    }
+
+    /// [`Include::source`] of the include at `index`.
+    pub fn include_source(&self, index: usize) -> Option<Span> {
+        self.include_list[index].source()
+    }
+
     /// The same as a list of its own.
     pub fn cloned_includes(&self) -> Vec<ClassId> {
         self.includes().cloned().collect()
@@ -3347,6 +3357,12 @@ pub struct Include {
 }
 
 impl Include {
+    /// Where the source wrote this `include`; `None` for one a pass added,
+    /// which is beside no other include and in no file.
+    pub fn source(&self) -> Option<Span> {
+        Some(self.span).filter(|span| !span.is_synthetic())
+    }
+
     /// What a body walk's three lists say, one entry a module. A span or a
     /// statement list out of step with the modules says nothing.
     pub fn zip(modules: Vec<ClassId>, spans: Vec<Span>, statements: Vec<u32>) -> Vec<Include> {

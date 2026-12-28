@@ -16227,7 +16227,7 @@ fn emit_library_class_decl_inner(
             }
         }
     } else {
-        for (inc, span) in lc.includes().zip(lc.include_spans()) {
+        for crate::dialect::Include { module: inc, span, .. } in lc.include_entries() {
             let in_body = !span.is_synthetic() && body_file.is_some_and(|file| span.file == file);
             let after_first = ordered_includes.last().is_some_and(|(start, _)| *start <= span.start);
             if in_body && (after_first || hooked_include_position(lc, inc, app, classes).is_some()) {
@@ -16376,8 +16376,8 @@ fn emit_library_class_decl_inner(
     // constant and requires the file, as for a constant initializer.
     let readers = constant_readers(lc, app, classes, &resolve);
     let include_span = |i: usize, inc: &ClassId| -> Option<Span> {
-        if let Some(span) = lc.include_spans().nth(i).filter(|span| !span.is_synthetic()) {
-            return Some(*span);
+        if let Some(span) = lc.include_source(i) {
+            return Some(span);
         }
         let written = inc.0.as_str().trim_start_matches("::");
         app.models.iter().filter(|m| m.name == lc.name && Some(m.span.file) == model_file).find_map(|m| {
@@ -16493,7 +16493,7 @@ fn emit_library_class_decl_inner(
         .or(model_file)
         .or_else(|| eager.first().map(|&i| lc.constants[i].1.span.file))
         .or_else(|| (!lc.parent_span.is_synthetic()).then_some(lc.parent_span.file))
-        .or_else(|| lc.include_spans().find(|s| !s.is_synthetic()).map(|s| s.file))
+        .or_else(|| lc.include_entries().find_map(|include| include.source()).map(|s| s.file))
         .or_else(|| lc.methods.iter().find(|m| !m.name_span.is_synthetic()).map(|m| m.name_span.file));
     let mut in_body_visibility: Vec<&Expr> = Vec::new();
     let mut in_body_replayed: Vec<&Expr> = Vec::new();
@@ -17007,11 +17007,11 @@ fn emit_library_class_decl_inner(
                 let mut groups: Vec<(u32, Vec<&str>)> = Vec::new();
                 let ids = factory.include_statement_ids();
                 for (i, include) in factory.includes().enumerate() {
-                    let start = factory.include_spans().nth(i).map_or(0, |span| span.start);
+                    let start = factory.include_span_at(i).start;
                     // Not by the span alone: `concern_order` splits one statement, its span kept
                     let same = i > 0 && ids.as_ref().map(|ids| ids[i]) == ids.as_ref().map(|ids| ids[i - 1]);
                     match groups.last_mut() {
-                        Some((at, names)) if same && *at == start && factory.include_spans().count() == factory.include_count() => names.push(include.0.as_str()),
+                        Some((at, names)) if same && *at == start => names.push(include.0.as_str()),
                         _ => groups.push((start, vec![include.0.as_str()])),
                     }
                 }
@@ -17958,11 +17958,9 @@ fn methods_traveling_with_constant_call<'a>(
             let followed = &lc.methods[positioned[slot].0 - 1];
             let after_method = followed.name_span.end.max(followed.name_span.start.saturating_add(1));
             let source = lc
-                .includes()
-                
-                .zip(lc.include_spans())
-                .find_map(|(inc, span)| std::ptr::eq(inc, positioned[slot].1).then_some(span))
-                .filter(|span| !span.is_synthetic())
+                .include_entries()
+                .find(|include| std::ptr::eq(&include.module, positioned[slot].1))
+                .and_then(|include| include.source())
                 .map(|span| span.start);
             (slot, source.map(|start| start.max(after_method)).unwrap_or(after_method))
         })

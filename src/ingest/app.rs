@@ -5693,7 +5693,7 @@ fn decline_owned_validate_calls(
             .filter(|m| m.receiver == MethodReceiver::Class && m.name == name)
             .filter(|m| !class_side.values().any(|(methods, _)| methods.iter().any(|cm| cm.name_span == m.name_span)))
             .map(|m| (m.name_span, None)).collect();
-        events.extend(class.includes().zip(class.include_spans()).filter(|(id, _)| concern_owns(id)).map(|(_, span)| (*span, None)));
+        events.extend(class.include_entries().filter(|include| concern_owns(&include.module)).map(|include| (include.span, None)));
         events.extend(class.calls().map(|expr| (expr.span, Some(expr))));
         events.sort_by_key(|(span, _)| (span.file.0, span.start));
         for (span, expr) in events {
@@ -6721,9 +6721,8 @@ fn concern_dependencies(
     };
     let mut out: crate::det::HashMap<crate::ident::ClassId, Vec<crate::ident::ClassId>> = Default::default();
     for lc in app.library_classes.iter().filter(|lc| lc.is_module && concerns.contains(lc.name.0.as_str())) {
-        let has_spans = lc.include_spans().count() == lc.include_count();
         for idx in super::included_hook_includes::include_exec_order(lc) {
-            let inc_span = if has_spans { lc.include_span_at(idx) } else { crate::span::Span::synthetic() };
+            let inc_span = lc.include_span_at(idx);
             if !include_after_concern_ext(&lc.name, inc_span) {
                 continue;
             }
@@ -8066,7 +8065,7 @@ fn spanned_include_statements(lc: &LibraryClass) -> Vec<(crate::span::Span, Vec<
     let ids = lc.include_statement_ids();
     let mut out: Vec<(crate::span::Span, Vec<crate::ident::ClassId>)> = Vec::new();
     let mut last_id = None;
-    for (i, (module, span)) in lc.includes().zip(lc.include_spans()).enumerate() {
+    for (i, crate::dialect::Include { module, span, .. }) in lc.include_entries().enumerate() {
         let id = ids.as_ref().map(|ids| ids[i]);
         match out.last_mut() {
             Some((last, group)) if last == span && !span.is_synthetic() && id == last_id => group.push(module.clone()),

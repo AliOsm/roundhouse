@@ -1199,20 +1199,16 @@ fn mark_data_factory_constants(openings: &mut [LibraryClass], classes: &[Library
                 .map(|statement| statement.span.start)
                 .chain(class.conditional_definitions.iter().map(|definitions| definitions.span.start))
                 .collect();
-            if class.include_count() == class.include_spans().count() {
-                for (inc, span) in class.includes().zip(class.include_spans()) {
-                    let raw = inc.0.as_str();
-                    let rooted = raw.starts_with("::");
-                    let name = raw.trim_start_matches("::");
-                    let resolves_to_stdlib = SAFE_STDLIB_INCLUDES.contains(&name)
-                        && !file_defines_name(name)
-                        && (rooted || !class.name.0.as_str().contains("::"));
-                    if !resolves_to_stdlib {
-                        spans.push(span.start);
-                    }
+            for include in class.include_entries() {
+                let raw = include.module.0.as_str();
+                let rooted = raw.starts_with("::");
+                let name = raw.trim_start_matches("::");
+                let resolves_to_stdlib = SAFE_STDLIB_INCLUDES.contains(&name)
+                    && !file_defines_name(name)
+                    && (rooted || !class.name.0.as_str().contains("::"));
+                if !resolves_to_stdlib {
+                    spans.push(include.span.start);
                 }
-            } else {
-                spans.extend(class.include_spans().map(|span| span.start));
             }
             spans
         })

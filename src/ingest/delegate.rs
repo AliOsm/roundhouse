@@ -240,7 +240,7 @@ fn lower_library_class_delegates(
                 while let Some(name) = pending.pop() { if !seen.insert(name.clone()) { continue; }
                     for class in app.library_classes.iter().filter(|class| class.name == name) {
                         if class.methods.iter().any(|method| method.receiver == MethodReceiver::Class && method.name.as_str() == "new") { return None; }
-                        for (parent, span) in class.includes().zip(class.include_spans()).chain(class.parent.iter().map(|parent| (parent, &class.parent_span))) {
+                        for (parent, span) in class.include_entries().map(|include| (&include.module, &include.span)).chain(class.parent.iter().map(|parent| (parent, &class.parent_span))) {
                             // A pass's include has no source to resolve from; a module the app holds is followed by its name.
                             if span.is_synthetic() && app.library_classes.iter().any(|module| module.name == *parent) {
                                 pending.push(parent.clone());

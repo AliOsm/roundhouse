@@ -359,11 +359,12 @@ fn ancestor_method<'a>(
     let prepends = lc.calls().any(|call| {
         matches!(&*call.node, ExprNode::Send { recv: None, method, .. } if method.as_str() == "prepend")
     });
-    if prepends || lc.include_count() != lc.include_spans().count() {
+    if prepends {
         return None;
     }
-    for (module, span) in lc.includes().zip(lc.include_spans()) {
-        if span.is_synthetic() || span.file != at.file || span.start > at.start {
+    for include in lc.include_entries() {
+        let module = &include.module;
+        if include.source().is_none_or(|span| span.file != at.file || span.start > at.start) {
             return None;
         }
         let modules: Vec<&LibraryClass> = app.iter().copied().filter(|c| c.is_module && c.name == *module).collect();
