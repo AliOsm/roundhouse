@@ -668,6 +668,7 @@ fn rewrite_view_node(
     super::dirty_predicate_kwargs::rewrite_node(e);
     super::relation_select_block::rewrite_node(e, block_select);
     super::arel_attribute::rewrite_node(e);
+    super::relation_update::rewrite_node(e);
     super::errors_full_messages::rewrite_node(e, full_messages);
     super::each_with_index::rewrite_node(e);
     rewrite_time_node(e, skip_to_date);

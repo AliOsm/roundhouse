@@ -12,7 +12,8 @@ pub(crate) fn attributes<'a>(method: &Symbol, args: &'a [Expr]) -> Option<&'a [(
     }
     let [attributes] = args else { return None };
     let ExprNode::Hash { entries, .. } = &*attributes.node else { return None };
-    let named = |key: &Expr| matches!(&*key.node, ExprNode::Lit { value: Literal::Sym { .. } | Literal::Str { .. } });
+    // Not a String key: a generated writer reads Symbols, and would leave it out without a word.
+    let named = |key: &Expr| matches!(&*key.node, ExprNode::Lit { value: Literal::Sym { .. } });
     (!entries.is_empty() && entries.iter().all(|(key, _)| named(key))).then_some(entries.as_slice())
 }
 
@@ -20,6 +21,10 @@ pub(crate) fn rewrite_node(expr: &mut Expr) {
     let ExprNode::Send { recv: Some(recv), method, args, block: None, .. } = &*expr.node else { return };
     let Some(Ty::Relation { of }) = recv.ty.as_ref() else { return };
     let Some(entries) = attributes(method, args) else { return };
+    // Not one the typer refused: the error would go with the call.
+    if crate::expr::ExprCold::diagnostic(&expr.cold).is_some() {
+        return;
+    }
     let (span, record) = (expr.span, Ty::Class { id: of.clone(), args: vec![].into() });
     let rows = Ty::Array { elem: std::sync::Arc::new(record.clone()) };
     let typed = |node: ExprNode, ty: Option<Ty>| {
@@ -36,7 +41,7 @@ pub(crate) fn rewrite_node(expr: &mut Expr) {
     let mut before = Vec::new();
     let mut given = Vec::new();
     for (index, (key, value)) in entries.iter().enumerate() {
-        if matches!(&*value.node, ExprNode::Lit { .. } | ExprNode::Var { .. }) {
+        if matches!(&*value.node, ExprNode::Lit { .. }) {
             given.push((key.clone(), value.clone()));
             continue;
         }
@@ -48,7 +53,7 @@ pub(crate) fn rewrite_node(expr: &mut Expr) {
     if let ExprNode::Hash { entries, .. } = &mut *attributes.node {
         *entries = given;
     }
-    let row = Symbol::from("__row");
+    let row = Symbol::from(format!("__row_{}", span.start));
     let call = |recv: Expr, method: &str, args: Vec<Expr>, block: Option<Expr>, ty: Option<Ty>| {
         let parenthesized = !args.is_empty();
         typed(ExprNode::Send { recv: Some(recv), method: Symbol::from(method), args, block, parenthesized }, ty)

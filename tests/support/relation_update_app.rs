@@ -64,6 +64,12 @@ const DESK: &str = r##"class Desk
     [Loan.where(title: "first").map(&:year), year]
   end
 
+  def shadowed
+    year = 2020
+    Loan.where(title: "first").update(year: year, title: (year = 2032; "second"))
+    Loan.where(title: "second").map(&:year)
+  end
+
   def none = Loan.where(year: 1).update(title: "x")
 
   def narrowed
@@ -78,16 +84,16 @@ const DESK: &str = r##"class Desk
     loans.to_a
     loans.where!(year: 1)
     "changed"
-  rescue ActiveRecord::UnmodifiableRelation
-    "refused"
+  rescue ActiveRecord::UnmodifiableRelation => e
+    e.message
   end
 end
 "##;
 
 pub const SCRIPT: &str = r##"[["a", 2020], ["b", 2021], ["c", 2022]].each { |title, year| Loan.create!(title: title, year: year) }
 desk = Desk.new
-got = [desk.narrowed, desk.renamed, desk.statement, desk.refused, desk.raised, desk.in_order, desk.none, desk.loaded]
-want = [["a"], [[["title 1", 2030, 2], ["title 1", 2030, 2]], 1, 2], 2, [[1], "a"], "Validation failed: Title can't be blank", [[2020], 2031], [], "refused"]
+got = [desk.narrowed, desk.renamed, desk.statement, desk.refused, desk.raised, desk.in_order, desk.shadowed, desk.none, desk.loaded]
+want = [["a"], [[["title 1", 2030, 2], ["title 1", 2030, 2]], 1, 2], 2, [[1], "a"], "Validation failed: Title can't be blank", [[2020], 2031], [2020], [], "ActiveRecord::UnmodifiableRelation"]
 raise got.inspect unless got == want
 puts "relation update passed"
 "##;

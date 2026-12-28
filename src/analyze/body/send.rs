@@ -293,6 +293,13 @@ impl<'a> BodyTyper<'a> {
             || class.includes.iter().chain(&class.parent).any(|above| self.defines_reader(above, name, depth + 1))
     }
 
+    fn defines_update(&self, id: &ClassId, depth: usize) -> bool {
+        let Some(class) = self.classes().get(id) else { return false };
+        depth > 32
+            || ["update", "update!"].iter().any(|name| class.source_instance_methods.contains(&Symbol::from(*name)))
+            || class.includes.iter().chain(&class.parent).any(|above| self.defines_update(above, depth + 1))
+    }
+
     pub(super) fn reader_projection(&self, recv: &Ty, columns: &[Symbol]) -> Option<Ty> {
         let id = match recv {
             Ty::Array { elem } => match elem.as_ref() {
@@ -3999,7 +4006,8 @@ impl<'a> BodyTyper<'a> {
                 if matches!(method.as_str(), "where!" | "order!") {
                     return Ty::Relation { of: of.clone() };
                 }
-                if block_ret.is_none() && crate::lower::relation_update::attributes(method, args).is_some() {
+                // Not where the model defines its own: the rows' updates are lowered to attribute writes, past it.
+                if block_ret.is_none() && crate::lower::relation_update::attributes(method, args).is_some() && !self.defines_update(of, 0) {
                     return Ty::Array { elem: std::sync::Arc::new(Ty::Class { id: of.clone(), args: vec![].into() }) };
                 }
                 if (matches!(method.as_str(), "find_by" | "find_by!") || method.as_str().starts_with("find_by_"))
