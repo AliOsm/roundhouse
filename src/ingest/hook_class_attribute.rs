@@ -313,11 +313,9 @@ fn expand_hooks(app: &mut App) {
             // write after them (`emit::ruby::library::hooked_include_position`).
             let lc = &app.library_classes[i];
             let at = lc
-                .includes()
-                
-                .zip(lc.include_spans())
-                .find(|(inc, _)| resolve(&names, inc.0.as_str(), lc.name.0.as_str()).as_deref() == Some(module_name.as_str()))
-                .map(|(_, span)| *span)
+                .include_entries()
+                .find(|include| resolve(&names, include.module.0.as_str(), lc.name.0.as_str()).as_deref() == Some(module_name.as_str()))
+                .map(|include| include.span)
                 .unwrap_or_else(Span::synthetic);
             let mut added = Vec::new();
             for statement in &statements {

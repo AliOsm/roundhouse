@@ -72,17 +72,15 @@ pub(super) fn include_stmt_first_indices(lc: &crate::dialect::LibraryClass) -> V
 /// and arguments within one statement in reverse (`include A, B` runs B then A).
 pub(super) fn include_exec_order(lc: &crate::dialect::LibraryClass) -> Vec<usize> {
     let mut ordered_indices: Vec<usize> = (0..lc.include_count()).collect();
-    if lc.include_spans().count() == lc.include_count() {
-        let stmt_first = include_stmt_first_indices(lc);
-        ordered_indices.sort_by_key(|&idx| {
-            let s = lc.include_span_at(idx);
-            if s.is_synthetic() {
-                (1u8, u32::MAX, idx, std::cmp::Reverse(0usize))
-            } else {
-                (0u8, s.start, stmt_first[idx], std::cmp::Reverse(idx))
-            }
-        });
-    }
+    let stmt_first = include_stmt_first_indices(lc);
+    ordered_indices.sort_by_key(|&idx| {
+        let s = lc.include_span_at(idx);
+        if s.is_synthetic() {
+            (1u8, u32::MAX, idx, std::cmp::Reverse(0usize))
+        } else {
+            (0u8, s.start, stmt_first[idx], std::cmp::Reverse(idx))
+        }
+    });
     ordered_indices
 }
 
@@ -182,7 +180,6 @@ pub(super) fn carry(
         if lc.is_module || lc.origin.is_some() {
             continue;
         }
-        let has_spans = lc.include_spans().count() == lc.include_count();
         let ordered_indices = include_exec_order(lc);
         let mut present: HashSet<ClassId> = lc.includes().cloned().collect();
         let mut executed: HashSet<ClassId> = HashSet::default();
@@ -191,7 +188,7 @@ pub(super) fn carry(
             if !executed.insert(direct_mod.clone()) {
                 continue;
             }
-            let trigger_span = if has_spans { lc.include_span_at(direct_idx) } else { crate::span::Span::synthetic() };
+            let trigger_span = lc.include_span_at(direct_idx);
             let mut stack: Vec<ClassId> = hops.get(direct_mod).cloned().unwrap_or_default();
             stack.reverse();
             let mut seq = 0usize;

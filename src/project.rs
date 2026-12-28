@@ -2687,7 +2687,7 @@ fn report_spinel_file_constant_uses(app: &App) {
         for (i, included) in lc.includes().enumerate() {
             if let Some(constant) = named(included.0.as_str()) {
                 report(
-                    lc.include_spans().nth(i).copied().unwrap_or_else(|| declared_at(owner, &[])),
+                    lc.include_source(i).unwrap_or_else(|| declared_at(owner, &[])),
                     "a file constant as a mixin",
                     mixed_in_file_constant(owner, "include", &constant),
                 );

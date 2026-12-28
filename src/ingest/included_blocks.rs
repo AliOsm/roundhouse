@@ -155,16 +155,13 @@ fn statements(body: &Expr) -> Vec<&Expr> {
 /// and within `include A, B` the last argument first.
 fn hook_order(lc: &LibraryClass) -> Vec<usize> {
     let mut order: Vec<usize> = (0..lc.include_count()).collect();
-    if lc.include_spans().count() == lc.include_count() {
-        // Only neighbours of one span are one statement; a carried include has another file's offsets.
-        let mut start = 0;
-        while start < order.len() {
-            let first = lc.include_span_at(start);
-            // Includes a pass added have no source, and are no one statement.
-            let end = (start + 1..order.len()).find(|&k| first.is_synthetic() || lc.include_span_at(k) != first).unwrap_or(order.len());
-            order[start..end].sort_by_key(|k| Reverse(*k));
-            start = end;
-        }
+    // Only neighbours of one span are one statement; a carried include has another file's offsets.
+    let mut start = 0;
+    while start < order.len() {
+        let first = lc.include_source(start);
+        let end = (start + 1..order.len()).find(|&k| first.is_none() || lc.include_source(k) != first).unwrap_or(order.len());
+        order[start..end].sort_by_key(|k| Reverse(*k));
+        start = end;
     }
     order
 }
@@ -316,8 +313,8 @@ pub(super) fn carry(app: &mut App, sources: &[SourceFile], resolver: &crate::ana
         let mut parts: Vec<(Part, Span)> = Vec::new();
         for k in hook_order(lc) {
             // An include another file writes runs after the one before it.
-            if let Some(span) = lc.include_spans().nth(k).filter(|s| !s.is_synthetic() && Some(s.file) == file) {
-                at = Some(*span);
+            if let Some(span) = lc.include_source(k).filter(|s| Some(s.file) == file) {
+                at = Some(span);
             }
             let mut ran = Vec::new();
             run(app, lc.include_at(k), &mut seen, &mut ran);

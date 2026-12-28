@@ -11841,18 +11841,17 @@ pub(crate) fn record_class_side_ownership(classes: &mut HashMap<ClassId, ClassIn
 
     // Library classes: group `includes` by statement span and merge with `LibraryClass::calls` + `loaded` `extend`s.
     for class in &app.library_classes {
-        let spans_complete = class.include_spans().count() == class.include_count();
         let stmt_ids = class.include_statement_ids().filter(|ids| !ids.is_empty());
         let mut include_events: Vec<MixinEvent> = Vec::new();
         let mut i = 0;
         while i < class.include_count() {
-            let span = if spans_complete { class.include_span_at(i) } else { crate::span::Span::synthetic() };
+            let span = class.include_span_at(i);
             let mut mods = vec![class.include_at(i).clone()];
             let mut j = i + 1;
             while j < class.include_count() {
                 let same_stmt = if let Some(ids) = &stmt_ids {
                     ids[j] == ids[i]
-                } else if spans_complete && !span.is_synthetic() {
+                } else if !span.is_synthetic() {
                     class.include_span_at(j) == span
                 } else {
                     false
@@ -11885,8 +11884,7 @@ pub(crate) fn record_class_side_ownership(classes: &mut HashMap<ClassId, ClassIn
         } else if include_events.is_empty() {
             replay_events(&all_extends, &mut explicit, &mut hooked, &mut ordered, &mut hook_inc, &mut installed, &mut resolved);
         } else {
-            let can_order_by_span = spans_complete
-                && include_events.iter().chain(&all_extends).all(|ev| !ev.span().is_synthetic())
+            let can_order_by_span = include_events.iter().chain(&all_extends).all(|ev| !ev.span().is_synthetic())
                 && {
                     let first_file = include_events[0].span().file;
                     include_events.iter().chain(&all_extends).all(|ev| ev.span().file == first_file)
