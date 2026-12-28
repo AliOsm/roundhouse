@@ -2792,6 +2792,35 @@ pub(super) fn rewrite_helpers_in_expr(e: &Expr, ctx: &ViewCtx) -> Expr {
                     return call;
                 }
             }
+            // Receiverless `link_to` / `button_to` / `content_tag` in expression
+            // position that declined inline expansion (e.g. dynamic URL or options
+            // inside `safe_join(items.map { |x| link_to(x.label, x.url, ...) })`):
+            // wrap the runtime fallback in `ViewHelpers.raw(...)` just like the
+            // inline arm above so `safe_join` / enclosing `<%= ... %>` does not
+            // double-escape the returned HTML tag.
+            if !is_app_helper_call(e)
+                && !args.is_empty()
+                && !ctx.is_local(method.as_str())
+                && !ctx.app_helper_names.contains(method.as_str())
+                && matches!(method.as_str(), "link_to" | "button_to" | "content_tag")
+            {
+                let rewritten_args = args.iter().map(|a| rewrite_helpers_in_expr(a, ctx)).collect();
+                let mut call = Expr::new(
+                    e.span,
+                    ExprNode::Send {
+                        recv: None,
+                        method: method.clone(),
+                        args: rewritten_args,
+                        block: None,
+                        parenthesized: *parenthesized,
+                    },
+                );
+                call.ty = e.ty.clone();
+                call.decisions |= e.decisions & crate::expr::ERASED_KEYWORD_SPLAT;
+                let mut safe = view_helpers_call("raw", vec![call]);
+                safe.inherit_span(e.span);
+                return safe;
+            }
             // ERB can interpolate a route `_url` directly, not only as
             // the URL argument to link_to/button_to. Ground it at the
             // shared seam here so Ruby-family views use the request
