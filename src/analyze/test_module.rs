@@ -36,6 +36,13 @@ pub(super) fn register(classes: &mut HashMap<ClassId, ClassInfo>, app: &App) {
                 MethodReceiver::Class => &mut cls.class_method_kinds,
             }
             .insert(method.name.clone(), method.kind);
+            if method.params.iter().any(|p| p.from_keyword) {
+                match method.receiver {
+                    MethodReceiver::Instance => &mut cls.from_keyword_instance_methods,
+                    MethodReceiver::Class => &mut cls.from_keyword_class_methods,
+                }
+                .insert(method.name.clone());
+            }
         }
         // Register fixture accessors only on source test roots. Children
         // inherit that surface; a synthetic child entry would shadow a

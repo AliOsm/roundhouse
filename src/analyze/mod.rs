@@ -1561,6 +1561,14 @@ impl Analyzer {
             .chain(app.library_classes.iter()
                 .flat_map(|class| class.methods().map(move |method| (&class.name, method))))
         {
+            if method.params.iter().any(|p| p.from_keyword) {
+                let info = classes.entry(id.clone()).or_default();
+                match method.receiver {
+                    crate::dialect::MethodReceiver::Instance => &mut info.from_keyword_instance_methods,
+                    crate::dialect::MethodReceiver::Class => &mut info.from_keyword_class_methods,
+                }
+                .insert(method.name.clone());
+            }
             if method.receiver == crate::dialect::MethodReceiver::Class {
                 classes.entry(id.clone()).or_default().source_class_methods.insert(method.name.clone());
                 // A source finder delegate owns even an unresolved return.
