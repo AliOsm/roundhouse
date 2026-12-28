@@ -270,6 +270,7 @@ fn ingest_registered_model(
         class_consts.set_distinct_class_scope(enum_owners.clone(), enum_constants.distinct_class_names());
         class_consts.import_foreign(&stmts, enum_constants, &enum_owners);
         class_consts.collect_into(&stmts, file);
+        class_consts.import_owner_runtime_arrays(enum_constants, &enum_owners);
         class_consts.promote_element_hash_keys(enum_constants, &enum_owners);
         class_consts.import_enum_key_lists(&stmts, enum_constants, &enum_owners);
         let resolve_constant = |node: &Node<'_>| enum_constants.resolve(node, &enum_owners);
@@ -2159,6 +2160,7 @@ fn folded_enum_validation_lists(
     let mut table = ClassConsts::default();
     table.import_foreign(&stmts, constants, &owners);
     table.collect_into(&stmts, &source.path);
+    table.import_owner_runtime_arrays(constants, &owners);
     table.promote_element_hash_keys(constants, &owners);
     table.import_enum_key_lists(&stmts, constants, &owners);
     struct Reads<'a> {
@@ -2647,6 +2649,13 @@ struct ConstTaint {
     /// the right-hand side may share): the two may be one object, so a
     /// mutation through either taints both.
     aliases: Vec<(String, String)>,
+    /// Subset of `aliases` from constant writes whose right-hand side may
+    /// evaluate to an existing Class/Module object (excluding guaranteed
+    /// non-namespace literals such as Strings, Regexps, Arrays, Hashes,
+    /// Ranges, Numbers, Symbols, Booleans, and `nil`). The optional third
+    /// element names a fresh-class factory (`"Data"` or `"Struct"`) whose
+    /// call only aliases an existing namespace if the app redefines it.
+    namespace_aliases: Vec<(String, String, Option<&'static str>)>,
     /// `(source, target)` for constants read only to derive a fresh value
     /// (`DESCRIPTION = "up to #{MAX}"`, `COUNT = MODES.size`): tainting
     /// `source` taints `target`, while mutating `target` cannot reach `source`.
@@ -2665,6 +2674,11 @@ struct ConstTaint {
     /// define. A call on one, or a variable holding one, is not a change
     /// to a constant (`Gadget.count`); see [`ConstTaint::names_boot_namespace`].
     boot_namespaces: Option<crate::det::HashSet<String>>,
+    /// For a boot source: the leaf names of non-namespace value constants
+    /// defined by inputs, so bare calls on external framework/stdlib names
+    /// (`Rails`, `ENV`, `JSON`, `Pathname`) that no input defines as a value
+    /// constant do not taint `boot_taint`.
+    boot_value_consts: Option<crate::det::HashSet<String>>,
     /// True during single-owner [`ConstTaint::scan_with_proven_reads`]: bare
     /// `NAME = …` inside a nested `class`/`module` defines on that nested owner,
     /// not the outer owner being collected.
@@ -3164,6 +3178,8 @@ pub(super) struct TreeTaint {
     pub(super) reopened: crate::det::HashSet<String>,
     /// `ALIAS = H` edges recorded in this file, for cross-file alias closure.
     pub(super) aliases: Vec<(String, String)>,
+    /// Subset of `aliases` whose RHS may evaluate to a Class/Module namespace.
+    pub(super) namespace_aliases: Vec<(String, String, Option<&'static str>)>,
     /// One-way `source -> target` derived edges recorded in this file.
     pub(super) derived: Vec<(String, String)>,
     pub(super) snapshot_taint: crate::det::HashSet<String>,
@@ -3198,6 +3214,7 @@ impl ConstTaint {
             tainted: Default::default(),
             rebinding_tainted: Default::default(),
             aliases: Vec::new(),
+            namespace_aliases: Vec::new(),
             derived: Vec::new(),
             snapshot_aliases: Vec::new(),
             snapshot_derived: Vec::new(),
@@ -3205,6 +3222,7 @@ impl ConstTaint {
             reopened: Default::default(),
             named_writes: Default::default(),
             boot_namespaces: None,
+            boot_value_consts: None,
             ignore_nested_writes: true,
             nested_scope_depth: 0,
             element_escapes: Default::default(),
@@ -3236,6 +3254,7 @@ impl ConstTaint {
             tainted: Default::default(),
             rebinding_tainted: Default::default(),
             aliases: Vec::new(),
+            namespace_aliases: Vec::new(),
             derived: Vec::new(),
             snapshot_aliases: Vec::new(),
             snapshot_derived: Vec::new(),
@@ -3243,6 +3262,7 @@ impl ConstTaint {
             reopened: Default::default(),
             named_writes: Default::default(),
             boot_namespaces: None,
+            boot_value_consts: None,
             ignore_nested_writes: true,
             nested_scope_depth: 0,
             element_escapes: Default::default(),
@@ -3287,6 +3307,7 @@ impl ConstTaint {
             tainted: Default::default(),
             rebinding_tainted: Default::default(),
             aliases: Vec::new(),
+            namespace_aliases: Vec::new(),
             derived: Vec::new(),
             snapshot_aliases: Vec::new(),
             snapshot_derived: Vec::new(),
@@ -3294,6 +3315,7 @@ impl ConstTaint {
             reopened: Default::default(),
             named_writes: Default::default(),
             boot_namespaces: None,
+            boot_value_consts: None,
             ignore_nested_writes: false,
             nested_scope_depth: 0,
             element_escapes: Default::default(),
@@ -3303,6 +3325,7 @@ impl ConstTaint {
             mut tainted,
             mut rebinding_tainted,
             aliases,
+            namespace_aliases,
             derived,
             snapshot_aliases,
             snapshot_derived,
@@ -3319,7 +3342,7 @@ impl ConstTaint {
         snapshot_taint.extend(named_writes.iter().cloned());
         rebinding_tainted.extend(named_writes);
         Self::alias_closure(&mut tainted, &aliases, &derived);
-        TreeTaint { tainted, rebinding_tainted, keys, reflected, reopened, aliases, derived, snapshot_taint, snapshot_aliases, snapshot_derived }
+        TreeTaint { tainted, rebinding_tainted, keys, reflected, reopened, aliases, namespace_aliases, derived, snapshot_taint, snapshot_aliases, snapshot_derived }
     }
 
     /// The names a source that runs at boot may leave with another value:
@@ -3333,6 +3356,7 @@ impl ConstTaint {
         root: &Node<'_>,
         direct_writes: crate::det::HashSet<usize>,
         namespaces: crate::det::HashSet<String>,
+        value_consts: crate::det::HashSet<String>,
     ) -> (
         crate::det::HashSet<String>,
         crate::det::HashSet<String>,
@@ -3346,6 +3370,7 @@ impl ConstTaint {
             tainted: Default::default(),
             rebinding_tainted: Default::default(),
             aliases: Vec::new(),
+            namespace_aliases: Vec::new(),
             derived: Vec::new(),
             snapshot_aliases: Vec::new(),
             snapshot_derived: Vec::new(),
@@ -3353,6 +3378,7 @@ impl ConstTaint {
             reopened: Default::default(),
             named_writes: Default::default(),
             boot_namespaces: Some(namespaces),
+            boot_value_consts: Some(value_consts),
             ignore_nested_writes: false,
             nested_scope_depth: 0,
             element_escapes: Default::default(),
@@ -3390,7 +3416,10 @@ impl ConstTaint {
         let Some(path) = chain_root_path(node) else { return false };
         let path = path.trim_start_matches("::");
         match path.split_once("::") {
-            None => namespaces.iter().any(|ns| ns.rsplit("::").next() == Some(path)),
+            None => {
+                namespaces.iter().any(|ns| ns.rsplit("::").next() == Some(path))
+                    || self.boot_value_consts.as_ref().is_some_and(|v| !v.contains(path))
+            }
             Some((first, _)) => {
                 namespaces.contains(path) || !namespaces.iter().any(|ns| ns.split("::").next() == Some(first))
             }
@@ -3452,12 +3481,80 @@ impl ConstTaint {
 
     /// `NAME = written` at the top of the body.
     fn top_write(&mut self, name: String, written: &Node<'_>) {
+        enum NamespaceAliasKind {
+            Never,
+            OnlyIfRedefined(&'static str),
+            Possible,
+        }
+        fn classify_namespace_rhs(node: &Node<'_>) -> NamespaceAliasKind {
+            if let Some(inner) = single_parenthesized(node) {
+                return classify_namespace_rhs(&inner);
+            }
+            if let Some(inner) = make_shareable_value(node) {
+                return classify_namespace_rhs(&inner);
+            }
+            if let Some(call) = node.as_call_node() {
+                let method = constant_id_str(&call.name());
+                if method == "freeze"
+                    && call.arguments().is_none()
+                    && call.block().is_none()
+                    && let Some(recv) = call.receiver()
+                {
+                    return classify_namespace_rhs(&recv);
+                }
+                if let Some(recv) = call.receiver()
+                    && let Some(path) = enum_constants::EnumConstants::path(&recv)
+                {
+                    let bare = path.trim_start_matches("::");
+                    if bare == "Data" && method == "define" {
+                        return NamespaceAliasKind::OnlyIfRedefined("Data");
+                    }
+                    if bare == "Struct" && method == "new" {
+                        return NamespaceAliasKind::OnlyIfRedefined("Struct");
+                    }
+                }
+            }
+            if matches!(
+                node,
+                Node::StringNode { .. }
+                    | Node::InterpolatedStringNode { .. }
+                    | Node::RegularExpressionNode { .. }
+                    | Node::InterpolatedRegularExpressionNode { .. }
+                    | Node::ArrayNode { .. }
+                    | Node::HashNode { .. }
+                    | Node::KeywordHashNode { .. }
+                    | Node::RangeNode { .. }
+                    | Node::IntegerNode { .. }
+                    | Node::FloatNode { .. }
+                    | Node::RationalNode { .. }
+                    | Node::ImaginaryNode { .. }
+                    | Node::SymbolNode { .. }
+                    | Node::InterpolatedSymbolNode { .. }
+                    | Node::TrueNode { .. }
+                    | Node::FalseNode { .. }
+                    | Node::NilNode { .. }
+            ) {
+                NamespaceAliasKind::Never
+            } else {
+                NamespaceAliasKind::Possible
+            }
+        }
         // `NAME = Ractor.make_shareable(value)` is `value`, frozen: it aliases what `value` reads, not `Ractor`.
         let value = make_shareable_value(written);
         let value = value.as_ref().unwrap_or(written);
         let (aliased, derived) = constant_reads_classified(value);
+        let ns_kind = classify_namespace_rhs(value);
         for read in &aliased {
             self.aliases.push((name.clone(), read.clone()));
+            match ns_kind {
+                NamespaceAliasKind::Never => {}
+                NamespaceAliasKind::OnlyIfRedefined(factory) => {
+                    self.namespace_aliases.push((name.clone(), read.clone(), Some(factory)));
+                }
+                NamespaceAliasKind::Possible => {
+                    self.namespace_aliases.push((name.clone(), read.clone(), None));
+                }
+            }
         }
         for read in &derived {
             self.derived.push((read.clone(), name.clone()));
@@ -5101,8 +5198,23 @@ impl ClassConsts {
     /// owner, which this skips: its own table already answers.
     pub(super) fn import(&mut self, stmts: &[Node<'_>], constants: &enum_constants::EnumConstants, owners: &[String]) {
         self.import_foreign(stmts, constants, owners);
+        self.import_owner_runtime_arrays(constants, owners);
         self.promote_element_hash_keys(constants, owners);
         self.import_enum_key_lists(stmts, constants, owners);
+    }
+
+    pub(super) fn import_owner_runtime_arrays(
+        &mut self,
+        constants: &enum_constants::EnumConstants,
+        owners: &[String],
+    ) {
+        if let Some(own) = owners.first() {
+            for member in constants.owner_runtime_arrays(own) {
+                if !self.lists.contains_key(&member) {
+                    self.runtime_array_names.insert(member);
+                }
+            }
+        }
     }
 
     /// Expose locally collected `element_hash_keys` once app-wide key taint
