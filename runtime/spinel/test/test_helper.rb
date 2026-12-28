@@ -3048,7 +3048,9 @@ module RequestDispatch
       if matched.nil?
         if Rails.application.config_test_show_exceptions == "rescuable"
           @__answered_error = true
-          json = asked.format == :json || as == :json
+          json = ActionDispatch::MimeNegotiation.json_format?("", last_segment.include?(".") ? last_segment.split(".").last.to_s : "",
+            asked_env.fetch("HTTP_ACCEPT", "").to_s, asked_env.fetch("HTTP_X_REQUESTED_WITH", "").to_s,
+            (as == :json || json_body?(headers)) ? "application/json" : "") || as == :json
           @__response = ActionResponse.new(
             status: 404,
             body: ActionDispatch::PublicExceptions.body(404, "Not Found", json),

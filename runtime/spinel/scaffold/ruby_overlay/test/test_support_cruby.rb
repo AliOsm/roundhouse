@@ -470,7 +470,9 @@ module RequestDispatch
           run_dispatch.call
         end
       ensure
-        @__answered_error = true if controller.instance_variable_get(:@_forgery_refused)
+        # Not where the app's own `handle_unverified_request` rendered over it.
+        refusal = controller.instance_variable_get(:@_forgery_refusal)
+        @__answered_error = true if refusal && controller.status.to_i == 422 && controller.__rh_response_body == refusal
         Thread.current[:__rh_executor_depth] = prev_executor_depth
         ActiveSupport.reset_current_attributes! if prev_executor_depth == 0
       end
