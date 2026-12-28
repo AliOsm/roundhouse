@@ -789,6 +789,14 @@ RSpec.describe Doubler do
     end
   end
 
+  # Ruby freezes a Hash's String keys, not its values.
+  { "key" => "value" }.each do |key, value|
+    it "keeps a String key frozen" do
+      expect([key.frozen?, value.frozen?]).to eq([true, false])
+      expect(key + value).to eq("keyvalue")
+    end
+  end
+
   %i[call].each do |name|
     example { expect(name).to eq(:call) }
   end
@@ -806,7 +814,7 @@ fn loop_app(spec: &str) -> emit_and_run::Run {
 fn a_loop_over_a_literal_runs_an_example_per_element() {
     let run = loop_app(LOOP_SPEC);
     run.assert_passes();
-    assert!(run.stdout.contains("ModelsDoublerSpec: 12 tests passed"), "{}\n{}", run.stdout, run.stderr);
+    assert!(run.stdout.contains("ModelsDoublerSpec: 13 tests passed"), "{}\n{}", run.stdout, run.stderr);
 }
 
 // One element's wrong value fails that element's example alone, the
@@ -828,4 +836,27 @@ fn a_wrong_element_fails_its_own_example() {
             run.stderr
         );
     }
+}
+
+// A lambda owns its `return` however it is written: the example goes on
+// after it, to a last expectation that fails when it is false.
+#[test]
+fn a_return_a_lambda_owns_does_not_end_the_example() {
+    let spec = r#"require "rails_helper"
+
+RSpec.describe Article, type: :model do
+  it "goes on" do
+    seen = []
+    [1, 2].each(&->(n) { seen << n; return 5 })
+    [3].each(&lambda { |n| seen << n; return 5 })
+    seen << Kernel.lambda { return 5 }.call
+    expect(seen).to eq([1, 2, 3, 5])
+  end
+end
+"#;
+    let run = |spec: &str| app(SPEC).write("spec/models/article_lambda_spec.rb", spec).run_test("test/models/models_article_lambda_spec_test.rb");
+    run(spec).assert_passes();
+    let wrong = run(&spec.replace("[1, 2, 3, 5]", "[1, 2, 3, 6]"));
+    assert!(wrong.errors.is_empty(), "{:?}", wrong.errors);
+    assert!(!wrong.program_succeeded(), "the expectation did not run:\n{}\n{}", wrong.stdout, wrong.stderr);
 }
