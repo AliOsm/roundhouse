@@ -1044,6 +1044,10 @@ mod sti_global_id;
 mod sti_has_many;
 #[path = "support/sti_has_many_app.rs"]
 mod sti_has_many_app;
+#[path = "emit_and_run/select_alias_forms.rs"]
+mod select_alias_forms;
+#[path = "support/select_alias_forms_app.rs"]
+mod select_alias_forms_app;
 #[path = "emit_and_run/sti_subclass_associations.rs"]
 mod sti_subclass_associations;
 #[path = "support/sti_subclass_associations_app.rs"]
@@ -1058,6 +1062,10 @@ mod string_in_time_zone;
 mod zoned_datetime_input_app;
 #[path = "emit_and_run/zoned_datetime_input.rs"]
 mod zoned_datetime_input;
+#[path = "support/clock_columns_app.rs"]
+mod clock_columns_app;
+#[path = "emit_and_run/clock_columns.rs"]
+mod clock_columns;
 #[path = "support/bigint_string_app.rs"]
 mod bigint_string_app;
 #[path = "emit_and_run/bigint_string.rs"]
@@ -22766,6 +22774,10 @@ mod qualified_loop_constant;
 mod qualified_loop_app;
 #[path = "support/solid_queue_worker.rs"]
 mod solid_queue_worker_contract;
+#[path = "emit_and_run/own_block_select.rs"]
+mod own_block_select;
+#[path = "emit_and_run/job_reads_itself.rs"]
+mod job_reads_itself;
 #[path = "emit_and_run/scoped_class_method_heads.rs"]
 mod scoped_class_method_heads;
 #[path = "emit_and_run/solid_queue_surface.rs"]
@@ -24360,6 +24372,10 @@ mod touch_saved_changes_app;
 mod increment_touch;
 #[path = "support/increment_touch_app.rs"]
 mod increment_touch_app;
+#[path = "emit_and_run/pluck_rows.rs"]
+mod pluck_rows;
+#[path = "support/pluck_rows_app.rs"]
+mod pluck_rows_app;
 #[path = "emit_and_run/touch_saved_changes.rs"]
 mod touch_saved_changes;
 #[path = "support/run_callbacks_app.rs"]
@@ -25145,6 +25161,8 @@ mod as_json_keyword_call_app;
 mod params_merge_wins_app;
 #[path = "emit_and_run/params_merge_wins.rs"]
 mod params_merge_wins;
+#[path = "emit_and_run/classes_after_a_model.rs"]
+mod classes_after_a_model;
 #[path = "emit_and_run/cruby_parity_edges.rs"]
 mod cruby_parity_edges;
 #[path = "emit_and_run/migration_reversal.rs"]

@@ -8192,7 +8192,7 @@ fn ty_of_column(t: &ColumnType) -> Ty {
         ColumnType::String { .. } | ColumnType::Text => Ty::Str,
         ColumnType::Boolean => Ty::Bool,
         ColumnType::Date => Ty::Date,
-        ColumnType::DateTime | ColumnType::Time => Ty::Time,
+        ColumnType::DateTime | ColumnType::Time | ColumnType::Clock => Ty::Time,
         ColumnType::Binary => Ty::Str,
         // Rails exposes a schema-less JSON value here: it may be an
         // Array, Hash, scalar, or nil, so neither String nor one fixed

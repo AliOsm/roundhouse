@@ -864,6 +864,12 @@ module ActiveJob
       halted ? false : res
     end
 
+    # Not the shared one: `ErrorHandling#perform` restores the job, its retry counters and its own `deserialize` from this.
+    def take_payload(job_data, _own)
+      Fiber[:rh_executing_job_data] ||= job_data
+      nil
+    end
+
     def run_callbacks(kind, &core)
       %i[enqueue perform].include?(kind) ? _rh_run_job_callbacks(kind, &core) : super
     end
@@ -897,6 +903,13 @@ module ActiveJob
           else
             raw_args = cur
             raw_kwargs = {}
+          end
+        elsif @_rh_claimed_job_data && @arguments.is_a?(Array)
+          # Not the JSON a performing job was read from: `perform` may have changed the arguments it enqueues again.
+          @arguments_json = nil
+          keywords = (method(:perform).super_method || method(:perform)).parameters.any? { |kind, _| %i[key keyreq keyrest].include?(kind) }
+          if keywords && @arguments.last.is_a?(Hash)
+            @arguments = @arguments[0...-1] + [Hash.ruby2_keywords_hash(@arguments.last)]
           end
         elsif @arguments.is_a?(Array) && !@arguments.empty? && self.class.rh_has_lifecycle_hooks?
           # Not trusted after a callback: a change inside a nested Hash leaves `@arguments` equal to its shallow copy.

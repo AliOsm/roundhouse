@@ -29,7 +29,7 @@ use super::library_class::{
     classify_class_file_with_siblings, ingest_concern_class_method_spans,
     ingest_concern_filters, ingest_concern_included_redefs,
     ingest_concern_model_items_with_constants, ingest_helper_method_names,
-    ingest_library_classes, ingest_nested_library_classes,
+    ingest_library_classes, ingest_library_classes_beside, ingest_nested_library_classes,
     ingest_rails_application_singleton_methods,
 };
 use super::model::{ingest_model_with_enum_constants, ingest_model_with_enum_constants_and_siblings};
@@ -1472,13 +1472,20 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
                                 seen_names.extend(nested.iter().map(|c| c.name.clone()));
                                 app.library_classes.extend(nested);
                             }
-                            if promoted_sibling {
-                                // Record all concern filters in the promoted file once (including nested
-                                // concerns such as `Entry::Guard`) just as the LibraryClass route did.
-                                record_concern_filters(&mut app, ingest_concern_filters(&source, &path_str), |_| true);
-                                if let Ok((mut beside, constants)) =
+                            let left_out =
+                                super::library_class::left_out_beside(&source, outer.0.as_str(), &model_bases);
+                            if promoted_sibling || left_out.is_some() {
+                                let read = if promoted_sibling {
+                                    // Record all concern filters in the promoted file once (including nested
+                                    // concerns such as `Entry::Guard`) just as the LibraryClass route did.
+                                    record_concern_filters(&mut app, ingest_concern_filters(&source, &path_str), |_| true);
                                     super::library_class::ingest_app_file_beside(&source, &path_str, outer.0.as_str())
-                                {
+                                } else {
+                                    // Not the file's constants: the model walk took them where the model comes first.
+                                    ingest_library_classes_beside(&source, &path_str, outer.0.as_str())
+                                        .map(|classes| (classes, Vec::new()))
+                                };
+                                if let Ok((mut beside, constants)) = read {
                                     if let Some(model) = app.models.last_mut() {
                                         model.body.splice(
                                             0..0,
@@ -1488,10 +1495,18 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
                                     // Exclude only declarations already supplied by the nested/value walks so
                                     // repeated openings of the same helper class in `beside` stay intact.
                                     beside.retain(|c| !seen_names.contains(&c.name));
+                                    if let Some(left_out) = left_out.filter(|_| !promoted_sibling) {
+                                        beside.retain(|c| !left_out.contains(c.name.0.as_str()));
+                                    }
                                     if !beside.is_empty() {
                                         append_marker_concerns(&mut beside, &source, &path_str);
                                         let beside_names: crate::det::HashSet<crate::ident::ClassId> =
                                             beside.iter().map(|c| c.name.clone()).collect();
+                                        if !promoted_sibling {
+                                            record_concern_filters(&mut app, ingest_concern_filters(&source, &path_str), |id| {
+                                                beside_names.contains(id)
+                                            });
+                                        }
                                         let scan =
                                             ingest_concern_model_items_with_constants(
                                                 &source, &path_str, &enum_constants,
@@ -10826,9 +10841,17 @@ fn refuse_unread_filter_guards(app: &App) -> super::IngestResult<()> {
 fn report_unrecognized_controller_macros(app: &App, inherited_formats: &crate::det::HashSet<crate::ident::ClassId>) {
     use crate::ControllerBodyItem;
     use crate::expr::ExprNode;
-    if !survey::is_active() {
-        return;
-    }
+    // Not the survey alone: without a word here, `check` calls clean a controller whose guard is gone.
+    let report = |span: crate::span::Span, file: String, message: String| {
+        if survey::is_active() {
+            survey::record(&IngestError::Unsupported { file, message });
+        } else {
+            super::prism::push(crate::diagnostic::Diagnostic {
+                severity: crate::diagnostic::Severity::Warning,
+                ..crate::diagnostic::Diagnostic::unsupported(span, None, "controller class-body declaration", message)
+            });
+        }
+    };
     for controller in &app.controllers {
         // `sources::drain` already ran; use the App snapshot via the
         // canonical FileId helper (thread-local `sources::path_of` misses).
@@ -10910,19 +10933,21 @@ fn report_unrecognized_controller_macros(app: &App, inherited_formats: &crate::d
                     && args.is_empty()
                     && block.as_ref().is_some_and(csp_block_is_recognized)
                 {
+                    // The policy is the runtime's own by decision, so the survey alone lists it.
                     survey::record(&IngestError::Unsupported {
                         file: file_of(expr.span.file),
                         message: CSP_DIVERGENCE_MESSAGE.to_string(),
                     });
                     continue;
                 }
-                survey::record(&IngestError::Unsupported {
-                    file: file_of(expr.span.file),
-                    message: format!(
+                report(
+                    expr.span,
+                    file_of(expr.span.file),
+                    format!(
                         "controller class-body block not recognized: `{}` (its effect is dropped from the output)",
                         method.as_str()
                     ),
-                });
+                );
                 continue;
             }
             // `const` / `prop` belong to a lowered `T::Struct` (or a
@@ -10931,13 +10956,14 @@ fn report_unrecognized_controller_macros(app: &App, inherited_formats: &crate::d
             // tree — name that, rather than the generic "macro not
             // recognized" bucket that also covers unmodeled app DSL.
             if matches!(method.as_str(), "const" | "prop") {
-                survey::record(&IngestError::Unsupported {
-                    file: file_of(expr.span.file),
-                    message: format!(
+                report(
+                    expr.span,
+                    file_of(expr.span.file),
+                    format!(
                         "Sorbet `{}` outside a lowered T::Struct (its effect is dropped from the output)",
                         method.as_str()
                     ),
-                });
+                );
                 continue;
             }
             // Class-level `respond_to :json` (the responders gem) — a
@@ -10993,12 +11019,13 @@ fn report_unrecognized_controller_macros(app: &App, inherited_formats: &crate::d
                     _ => None,
                 }
                 .unwrap_or_else(|| "?".to_string());
-                survey::record(&IngestError::Unsupported {
+                report(
+                    expr.span,
                     file,
-                    message: format!(
+                    format!(
                         "refinement activated: `using {refinement}` (not modeled)"
                     ),
-                });
+                );
                 continue;
             }
             // Two more causes that already recorded their OWN specific
@@ -11020,13 +11047,14 @@ fn report_unrecognized_controller_macros(app: &App, inherited_formats: &crate::d
             }) {
                 continue;
             }
-            survey::record(&IngestError::Unsupported {
+            report(
+                expr.span,
                 file,
-                message: format!(
+                format!(
                     "controller class-body macro not recognized: `{}` (its effect is dropped from the output)",
                     method.as_str()
                 ),
-            });
+            );
         }
     }
 }

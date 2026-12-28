@@ -1596,6 +1596,8 @@ pub struct AssocRegistry {
     finder_classes: HashMap<ClassId, crate::analyze::ClassInfo>,
     /// Not in `finder_classes`: a decimal column's type there is the strict targets' Float. With its scale.
     decimal_columns: HashMap<(ClassId, Symbol), Option<u8>>,
+    /// Not left to the ends as written: the runtime casts each end of a time of day's range.
+    clock_columns: HashSet<(ClassId, Symbol)>,
     /// (model, scope) a gem's code defines as the class loads (aasm's per-state scope, `analyze::aasm_surface`): a
     /// chain hop on the model's relation, which the runtime's `scope` gives the relation too.
     runtime_scopes: HashSet<(ClassId, Symbol)>,
@@ -2360,6 +2362,7 @@ impl AssocRegistry {
         let Self {
             finder_classes: _,
             decimal_columns: _,
+            clock_columns: _,
             runtime_ranges: _,
             runtime_scopes: _,
             own_queries: _,
@@ -2685,6 +2688,10 @@ pub(crate) fn build_assoc_registry_for_app(app: &crate::App) -> AssocRegistry {
     for model in &app.models {
         for (name, scale) in app.schema.tables.get(&model.table.0).into_iter().flat_map(crate::lower::sum_symbol::decimal_columns) {
             reg.decimal_columns.insert((model.name.clone(), name), scale);
+        }
+        let columns = app.schema.tables.get(&model.table.0).into_iter().flat_map(|t| &t.columns);
+        for column in columns.filter(|c| c.col_type == crate::schema::ColumnType::Clock) {
+            reg.clock_columns.insert((model.name.clone(), column.name.clone()));
         }
         for name in crate::analyze::aasm_surface::scope_names(model, app) {
             reg.runtime_scopes.insert((model.name.clone(), name));
@@ -5817,7 +5824,7 @@ fn range_condition_fragment(
     // Not bare: a column named like a keyword (`order`) is a syntax error unquoted, and the Hash form the runtime renders quotes it.
     let col = format!("\"{table}\".\"{key}\"");
     if ctx.assocs.runtime_ranges
-        && let Some(sql) = bounds_as_they_run(model, &col, v)
+        && let Some(sql) = bounds_as_they_run(model, &col, v, ctx.assocs.clock_columns.contains(&(model.clone(), key.clone())))
     {
         return Some((sql, Vec::new()));
     }
@@ -5863,8 +5870,8 @@ fn range_condition_fragment(
 
 /// The SQL where an end may be nil and is no plain read, so it cannot be bound twice: the runtime writes each comparison
 /// from its two ends (`Relation#bounds_predicate`), leaving out one that is nil. Not left to it as a Range, which Spinel
-/// builds of numbers alone. None where every end is written out by [`range_clause`].
-fn bounds_as_they_run(model: &ClassId, col: &str, value: &Expr) -> Option<Expr> {
+/// builds of numbers alone. None where every end is written out by [`range_clause`], never for a `clock` column.
+fn bounds_as_they_run(model: &ClassId, col: &str, value: &Expr, clock: bool) -> Option<Expr> {
     use crate::expr::InterpPart;
     let alternatives: Vec<&Expr> = match &*value.node {
         ExprNode::Range { .. } => vec![value],
@@ -5872,7 +5879,7 @@ fn bounds_as_they_run(model: &ClassId, col: &str, value: &Expr) -> Option<Expr> 
         _ => return None,
     };
     let asks = |e: &Option<Expr>| e.as_ref().is_some_and(|b| may_be_nil(b, true) && !matches!(&*b.node, ExprNode::Var { .. } | ExprNode::Ivar { .. }));
-    if !alternatives.iter().any(|e| matches!(&*e.node, ExprNode::Range { begin, end, .. } if asks(begin) || asks(end))) {
+    if !alternatives.iter().any(|e| matches!(&*e.node, ExprNode::Range { begin, end, .. } if clock || asks(begin) || asks(end))) {
         return None;
     }
     let span = value.span;
@@ -5890,7 +5897,7 @@ fn bounds_as_they_run(model: &ClassId, col: &str, value: &Expr) -> Option<Expr> 
                 let ends = [begin, end].map(|bound| bound.clone().unwrap_or_else(nil));
                 let [low, high] = ends;
                 let args = vec![column, low, high, excluded];
-                let mut sql = syn(span, ExprNode::Send { recv: Some(relation_new(span, model)), method: Symbol::from("bounds_predicate"), args, block: None, parenthesized: true });
+                let mut sql = syn(span, ExprNode::Send { recv: Some(relation_new(span, model)), method: Symbol::from(if clock { "clock_bounds_predicate" } else { "bounds_predicate" }), args, block: None, parenthesized: true });
                 sql.ty = Some(crate::ty::Ty::Str);
                 InterpPart::Expr { expr: sql }
             }

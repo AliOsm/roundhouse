@@ -265,6 +265,34 @@ impl<'a> BodyTyper<'a> {
         })
     }
 
+    /// `reader_projection` where the reader is surely the column's: `Enumerable#pluck` reads `record[:name]`, which no `def name`
+    /// answers, and nil for a name that is no column.
+    pub(super) fn plain_column_projection(&self, recv: &Ty, columns: &[Symbol]) -> Option<Ty> {
+        let Ty::Array { elem } = recv else { return None };
+        // Not a nil element's own answer: the read raises on it, as Rails' does.
+        let elem = match &**elem {
+            Ty::Union { variants } => {
+                let mut records = variants.iter().filter(|variant| !matches!(variant, Ty::Nil));
+                records.next().filter(|_| records.next().is_none())?
+            }
+            elem => elem,
+        };
+        let Ty::Class { id, .. } = elem else { return None };
+        let model = self.classes().get(id).filter(|class| class.active_record_model)?;
+        if !columns.iter().all(|name| model.has_schema_column(name) && !self.defines_reader(id, name, 0)) {
+            return None;
+        }
+        self.reader_projection(&Ty::Array { elem: std::sync::Arc::new(elem.clone()) }, columns)
+    }
+
+    fn defines_reader(&self, id: &ClassId, name: &Symbol, depth: usize) -> bool {
+        let Some(class) = self.classes().get(id) else { return false };
+        depth > 32
+            || class.overridden_attributes.contains(name)
+            || class.source_instance_methods.contains(name)
+            || class.includes.iter().chain(&class.parent).any(|above| self.defines_reader(above, name, depth + 1))
+    }
+
     pub(super) fn reader_projection(&self, recv: &Ty, columns: &[Symbol]) -> Option<Ty> {
         let id = match recv {
             Ty::Array { elem } => match elem.as_ref() {
@@ -2837,7 +2865,7 @@ impl<'a> BodyTyper<'a> {
                 // renders natively (`parse_db_time` → `RhDateTime.parse`
                 // etc.) — so it's resolved here rather than via the class
                 // registry, which would leave it an unresolved `Ty::Var`.
-                if id.0.as_str() == "ActiveSupport" && method.as_str() == "parse_db_time" {
+                if id.0.as_str() == "ActiveSupport" && matches!(method.as_str(), "parse_db_time" | "parse_db_clock") {
                     return Ty::Union { variants: vec![Ty::Time, Ty::Nil].into() };
                 }
                 if id.0.as_str() == "ActiveSupport" && method.as_str() == "parse_db_date" {
@@ -2951,7 +2979,10 @@ impl<'a> BodyTyper<'a> {
                 // synthesized public `<col>=` temporal writer
                 // normalizes through it (`schema::synth_temporal_
                 // writer`).
-                if id.0.as_str() == "ActiveSupport" && method.as_str() == "format_db_time" {
+                if id.0.as_str() == "ActiveSupport" && matches!(method.as_str(), "json_clock" | "clock_text" | "clock_query_text") {
+                    return Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() };
+                }
+                if id.0.as_str() == "ActiveSupport" && matches!(method.as_str(), "format_db_time" | "format_db_clock") {
                     return if first_arg_is_plain_time {
                         Ty::Str
                     } else {
@@ -4815,9 +4846,20 @@ pub(crate) fn indexed_pluck(method: &Symbol, elem: &Ty, args: &[crate::expr::Exp
         Ty::Array { elem } if matches!(key.ty, Some(Ty::Int)) || matches!(&*key.node, ExprNode::Lit { value: crate::expr::Literal::Int { .. } }) => {
             if **elem == Ty::Untyped { Ty::Untyped } else { super::union_of((**elem).clone(), Ty::Nil) }
         }
+        // One whose columns differ (`where(…).pluck(:id, :book_id)`): the column's own type, where the index is written out.
+        Ty::Tuple { elems } => match &*key.node {
+            ExprNode::Lit { value: crate::expr::Literal::Int { value } } => {
+                let at = if *value < 0 { *value + elems.len() as i64 } else { *value };
+                usize::try_from(at).ok().and_then(|at| elems.get(at)).cloned().unwrap_or(Ty::Nil)
+            }
+            _ if matches!(key.ty, Some(Ty::Int)) => elems.iter().cloned().fold(Ty::Nil, super::union_of),
+            _ => return None,
+        },
         Ty::Untyped | Ty::Var { .. } => Ty::Untyped,
+        // Not the nil of one: Rails' `pluck` raises on it, as `nil[key]` does.
         Ty::Union { variants } => variants
             .iter()
+            .filter(|variant| !matches!(variant, Ty::Nil))
             .map(|variant| match indexed_pluck(method, variant, args)? {
                 Ty::Array { elem } => Some((*elem).clone()),
                 _ => None,
