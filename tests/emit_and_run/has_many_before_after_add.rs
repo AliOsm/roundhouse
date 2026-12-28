@@ -18,6 +18,8 @@ fn a_controllers_add_runs_them_too() {
         "@comment = @article.comments.create!(comment_params)\n    if @comment.persisted?",
         "comment = @article.comments.build(comment_params)\n    if comment.save",
         "@article.comments.create!(comment_params)\n    if true",
+        "@comment = @article.comments.build(commenter: \"ann\", body: \"hi\")\n    if @comment.save",
+        "attributes = { commenter: \"ann\", body: \"hi\" }\n    @comment = @article.comments.build(attributes)\n    if @comment.save",
         "@comment = @article.comments.new\n    @comment.commenter = \"ann\"\n    @comment.commenter = \"signed ann false\"\n    @comment.body = \"hi\"\n    if @comment.save",
     ] {
         let run = has_many_before_after_add_app::controller_app(create).run_ruby(has_many_before_after_add_app::POST);

@@ -3223,7 +3223,8 @@ pub(super) fn rewrite_assoc_through_parent_typed(
                 };
                 let ExprNode::Seq { mut exprs } = *built.node else { unreachable!("build sequence") };
                 if assocs.calls_back(inner_recv, assoc_method) {
-                    let at = exprs.len() - 1;
+                    // After the record is there: a Hash's sequence is its assignment alone, the others end by handing the record on.
+                    let at = if spec.is_some() || outer_args.is_empty() { exprs.len() - 1 } else { exprs.len() };
                     exprs.insert(at, hand_to_owner("__hold_", assoc_method, &owner, build_target_read(&build_target, e.span), e.span));
                 }
                 if spec.is_some() || outer_args.is_empty() {
