@@ -6,6 +6,7 @@ use super::emit_and_run;
 const PAGE: &str = r#"<title><%= ["Site", content_for(:title)].compact_blank.join(" | ") %></title>
 <p><%= [@entry.name, " ", "", "<b>"].compact_blank.join(",") %></p>
 <nav><%= safe_join([link_to("Home", "/"), nil, "<i>"].compact_blank, " ") %></nav>
+<ul><%= safe_join([false, @entry.name && "<li>", @entry.name.nil? && link_to("New", "/new"), *["<b>", ""], "Last"].compact_blank, "-") %></ul>
 <a data-keys="<%= { name: @entry.name, kind: "x" }.compact_blank.keys.join(",") %>"></a>
 "#;
 
@@ -13,9 +14,9 @@ const SCRIPT: &str = r#"def expect(html, wanted)
   wanted.each { |w| raise "missing #{w}: #{html}" unless html.include?(w) }
 end
 nav = "<nav><a href=\"/\">Home</a> &lt;i&gt;</nav>"
-expect(Views::Pages.show(Entry.new), ["<title>Site</title>", "<p>&lt;b&gt;</p>", nav, "data-keys=\"kind\""])
+expect(Views::Pages.show(Entry.new), ["<title>Site</title>", "<p>&lt;b&gt;</p>", nav, "<ul><a href=\"/new\">New</a>-&lt;b&gt;-Last</ul>", "data-keys=\"kind\""])
 ActionView::ViewHelpers.content_for_set(:title, "Home")
-expect(Views::Pages.show(Entry.new(name: "Ada")), ["<title>Site | Home</title>", "<p>Ada,&lt;b&gt;</p>", nav, "data-keys=\"name,kind\""])
+expect(Views::Pages.show(Entry.new(name: "Ada")), ["<title>Site | Home</title>", "<p>Ada,&lt;b&gt;</p>", nav, "<ul>&lt;li&gt;-&lt;b&gt;-Last</ul>", "data-keys=\"name,kind\""])
 "#;
 
 fn app() -> emit_and_run::Overlay {

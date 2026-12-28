@@ -1101,6 +1101,17 @@ impl<'a> Body<'a> {
         }
     }
 
+    /// `compact_blank` drops a `false`, which escaped is the text "false".
+    fn escape_unless_false(&self, e: &mut Expr) {
+        match &mut *e.node {
+            ExprNode::Lit { value: Literal::Bool { .. } } => {}
+            ExprNode::BoolOp { op: BoolOpKind::And, right, .. } => self.escape_unless_false(right),
+            ExprNode::Array { .. } => self.escape_elements(e),
+            ExprNode::Splat { value } => self.escape_elements(value),
+            _ => self.escape(e),
+        }
+    }
+
     /// The parts `safe_join` is handed: each escaped where it is written, or on the way in where it is not seen.
     fn escape_elements(&self, parts: &mut Expr) {
         match &mut *parts.node {
@@ -1113,8 +1124,14 @@ impl<'a> Body<'a> {
                 self.escape_elements(then_branch);
                 self.escape_elements(else_branch);
             }
+            ExprNode::Send { recv: Some(recv), method, args, block: None, .. } if method.as_str() == "compact_blank" && args.is_empty() => {
+                match &mut *recv.node {
+                    ExprNode::Array { elements, .. } => elements.iter_mut().for_each(|e| self.escape_unless_false(e)),
+                    _ => self.escape_elements(recv),
+                }
+            }
             ExprNode::Send { recv: Some(recv), method, args, block: None, .. }
-                if matches!(method.as_str(), "compact" | "flatten" | "reverse" | "to_a" | "compact_blank") && args.is_empty() =>
+                if matches!(method.as_str(), "compact" | "flatten" | "reverse" | "to_a") && args.is_empty() =>
             {
                 self.escape_elements(recv);
             }
