@@ -1381,11 +1381,14 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
             }
         }
     }
+    // Not a name the caller gives: it may hold that before a capture is assigned to it.
+    let captured_locals = self::walker::captured_locals(&rewritten).into_iter().filter(|name| !locals.iter().any(|l| l == name.as_str())).collect::<Vec<_>>();
     let mut ctx = ViewCtx {
         in_kept_block: false,
         locals,
         ivar_params,
         assigned_locals: Vec::new(),
+        captured_locals: captured_locals.into(),
         nested_assigned_locals: Vec::new(),
         // Only layouts consult arg_name (emit_yield → the `body` local);
         // action views don't yield, so an empty name is fine for them.
@@ -8148,6 +8151,8 @@ pub(super) struct ViewCtx {
     /// classify as before: a `link_to_if` block parameter of that name
     /// saves and restores it (`walker::emit_link_to_if_block`).
     pub(super) assigned_locals: Vec<String>,
+    /// The locals that hold nothing but a `capture`'s markup (`walker::captured_locals`): shown as they are.
+    pub(super) captured_locals: std::rc::Rc<Vec<Symbol>>,
     /// Template locals assigned only inside an earlier statement's
     /// nested body (an `if` branch, a `case` arm), which Ruby keeps in
     /// scope after it: a `link_to_if` block parameter of that name is

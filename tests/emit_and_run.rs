@@ -1106,6 +1106,10 @@ mod array_answering_scope_app;
 mod relation_update;
 #[path = "support/relation_update_app.rs"]
 mod relation_update_app;
+#[path = "emit_and_run/view_captured_local.rs"]
+mod view_captured_local;
+#[path = "support/view_captured_local_app.rs"]
+mod view_captured_local_app;
 #[path = "emit_and_run/sti_subclass_associations.rs"]
 mod sti_subclass_associations;
 #[path = "support/sti_subclass_associations_app.rs"]
