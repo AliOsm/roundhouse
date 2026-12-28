@@ -192,20 +192,10 @@ pub(super) fn index_methods(app: &mut App, helper: &LibraryClass) {
     app.helper_method_index.extend(found);
 }
 
-/// The app's modules `lc` includes (`false`) and prepends (`true`), in the order written.
+/// The app's modules `lc` includes (`false`) and prepends (`true`), in the order Ruby takes them.
 pub(super) fn mixed_in(classes: &[LibraryClass], lc: &LibraryClass) -> Vec<(ClassId, bool)> {
     let resolve = |id: &ClassId| resolve(classes, &lc.name, id);
-    // `include A, B` puts A ahead of B, where a later `include` goes ahead of the ones above it.
-    let mut written: Vec<&ClassId> = Vec::new();
-    let mut at = 0;
-    while at < lc.include_count() {
-        // Includes a pass added have no source, and are no one statement.
-        let span = lc.include_source(at);
-        let same = 1 + (at + 1..lc.include_count()).take_while(|&i| span.is_some() && lc.include_source(i) == span).count();
-        written.extend((at..at + same).rev().map(|i| lc.include_at(i)));
-        at += same;
-    }
-    let included = written.into_iter().filter_map(|id| Some((resolve(id)?, false)));
+    let included = lc.includes().filter_map(|id| Some((resolve(id)?, false)));
     let prepended = lc.calls().filter(|e| is_mixin(e, "prepend")).flat_map(included_names);
     included.chain(prepended.filter_map(|id| Some((resolve(&id)?, true)))).collect()
 }

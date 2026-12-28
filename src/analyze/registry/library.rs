@@ -301,6 +301,18 @@ pub(in crate::analyze) fn register(
                 }
             }
         }
+        // What an app that registers an interceptor or observer reaches as well, which only its tree ships.
+        if app.mail_hooks.wanted()
+            && let Ok(parsed) = crate::rbs::parse_app_signatures(include_str!("../../../runtime/ruby/action_mailer_hooks.rbs"))
+        {
+            for (id, methods) in parsed {
+                let cls = classes.entry(id.clone()).or_default();
+                for (m, ty) in methods {
+                    let side = if id.0.as_str() == "ActionMailer::Base" { &mut cls.class_methods } else { &mut cls.instance_methods };
+                    side.insert(m, ty);
+                }
+            }
+        }
         let delivery_ty = Ty::Class {
             id: ClassId(Symbol::from("ActionMailer::MessageDelivery")),
             args: vec![].into(),
