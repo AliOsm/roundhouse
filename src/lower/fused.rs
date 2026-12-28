@@ -132,6 +132,7 @@ pub fn apply_fused_context_rewrites(app: &mut App, zoned_time: bool, dynamic_res
             super::time_current::rewrite_node(e, &formats, zoned_time);
             super::global_id_locate::rewrite_node(e, &mut gid_models, &mut gid_signed);
             super::assoc_pluck::rewrite_node(e, &materialized);
+            super::relation_update::rewrite_node(e);
             super::try_guard::rewrite_node(e, &try_definers, &try_parents, dynamic_respond_to);
         });
     });
@@ -145,6 +146,7 @@ pub fn apply_fused_context_rewrites(app: &mut App, zoned_time: bool, dynamic_res
             // Same Array wall as hook bodies: campfire's destroy test
             // plucks `room.memberships` for the enqueued job's args.
             super::assoc_pluck::rewrite_node(e, &materialized);
+            super::relation_update::rewrite_node(e);
             super::try_guard::rewrite_node(e, &try_definers, &try_parents, dynamic_respond_to);
         });
     });
@@ -666,6 +668,7 @@ fn rewrite_view_node(
     super::dirty_predicate_kwargs::rewrite_node(e);
     super::relation_select_block::rewrite_node(e, block_select);
     super::arel_attribute::rewrite_node(e);
+    super::relation_update::rewrite_node(e);
     super::errors_full_messages::rewrite_node(e, full_messages);
     super::each_with_index::rewrite_node(e);
     rewrite_time_node(e, skip_to_date);
