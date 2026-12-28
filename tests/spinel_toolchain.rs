@@ -875,6 +875,10 @@ mod argument_packets;
 mod untyped_argument_app;
 #[path = "spinel_toolchain/untyped_argument.rs"]
 mod untyped_argument;
+#[path = "support/record_index_by_string_app.rs"]
+mod record_index_by_string_app;
+#[path = "spinel_toolchain/record_index_by_string.rs"]
+mod record_index_by_string;
 #[path = "support/untyped_query_option_app.rs"]
 mod untyped_query_option_app;
 #[path = "spinel_toolchain/untyped_query_option.rs"]
@@ -1740,6 +1744,10 @@ mod activerecord_import;
 mod count_column_app;
 #[path = "support/attribute_api_names_app.rs"]
 mod attribute_api_names_app;
+#[path = "support/has_many_before_after_add_app.rs"]
+mod has_many_before_after_add_app;
+#[path = "spinel_toolchain/has_many_before_after_add.rs"]
+mod has_many_before_after_add;
 #[path = "support/has_many_new_attrs_app.rs"]
 mod has_many_new_attrs_app;
 #[path = "spinel_toolchain/has_many_push_answer.rs"]

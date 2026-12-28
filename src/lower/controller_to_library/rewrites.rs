@@ -3222,6 +3222,11 @@ pub(super) fn rewrite_assoc_through_parent_typed(
                     expand_build(&model_class, &fk, &owner, target, &outer_args[0], e.span)
                 };
                 let ExprNode::Seq { mut exprs } = *built.node else { unreachable!("build sequence") };
+                if assocs.calls_back(inner_recv, assoc_method) {
+                    // After the record is there: a Hash's sequence is its assignment alone, the others end by handing the record on.
+                    let at = if spec.is_some() || outer_args.is_empty() { exprs.len() - 1 } else { exprs.len() };
+                    exprs.insert(at, hand_to_owner("__hold_", assoc_method, &owner, build_target_read(&build_target, e.span), e.span));
+                }
                 if spec.is_some() || outer_args.is_empty() {
                     // The source destination is assigned only after the
                     // constructor and FK setter have both completed.
@@ -3250,7 +3255,7 @@ pub(super) fn rewrite_assoc_through_parent_typed(
                 if !has_typed_factory(&model_class, spec) {
                     return None;
                 }
-                expand_create_typed(
+                let created = expand_create_typed(
                     &model_class,
                     &fk,
                     parent_name,
@@ -3259,7 +3264,15 @@ pub(super) fn rewrite_assoc_through_parent_typed(
                     super::params::model_from_params_name(spec),
                     bang,
                     e.span,
-                )
+                );
+                if !assocs.calls_back(inner_recv, assoc_method) {
+                    return Some(created);
+                }
+                let ExprNode::Seq { mut exprs } = *created.node else { unreachable!("create sequence") };
+                exprs.pop().expect("the save");
+                let prefix = if bang { "__create_bang_" } else { "__create_" };
+                exprs.push(hand_to_owner(prefix, assoc_method, inner_recv, ivar(lhs.as_str(), e.span), e.span));
+                Expr::new(e.span, ExprNode::Seq { exprs })
             }
             AssocKind::Find => {
                 let lhs = lhs.expect("checked above");
@@ -3407,6 +3420,20 @@ fn reads_collection_of(read: &Expr, model_class: &str) -> bool {
         Some(Ty::Relation { of }) => of.0.as_str() == model_class,
         _ => false,
     }
+}
+
+/// `<owner>.<prefix><assoc>(<record>)`: the owner's own add, which runs the association's callbacks (`ingest::has_many_hold`).
+fn hand_to_owner(prefix: &str, assoc: &Symbol, owner: &Expr, record: Expr, span: Span) -> Expr {
+    Expr::new(
+        span,
+        ExprNode::Send {
+            recv: Some(owner.clone()),
+            method: Symbol::from(format!("{prefix}{assoc}")),
+            args: vec![record],
+            block: None,
+            parenthesized: true,
+        },
+    )
 }
 
 enum AssocKind {
