@@ -3656,7 +3656,7 @@ jobs:
             echo
             echo "Fix the target, or rewrite its ledger where the change is intended: \`ROUNDHOUSE_PROBES_BLESS=1 cargo test --test differential_probes -- --ignored\`"
             echo '```'
-            grep -aE "^ *(FAIL|TIMEOUT) |panicked at|ledger" "$RUNNER_TEMP/probes.log" | sort -u | head -40 | cut -c1-300
+            sed -n '/panicked at/,/A change that is intended/p' "$RUNNER_TEMP/probes.log" | grep -av '^ *$' | head -80 | cut -c1-300
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
       - *advisory-result
