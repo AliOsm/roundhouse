@@ -550,7 +550,15 @@ fn ship_freshness(app: &App, files: &mut [(String, String)]) -> Result<(), Strin
         digest.update([0]);
     }
     let digest: String = digest.finalize().iter().take(8).map(|b| format!("{b:02x}")).collect();
+    let expires_in = {
+        let base = &files.iter().find(|(p, _)| p == "runtime/action_controller/base.rb").ok_or("ship_freshness: no base.rb")?.1;
+        let at = base.find("    def expires_in(").ok_or("ship_freshness: base.rb defines no expires_in")?;
+        let end = base[at..].find("\n    end\n").ok_or("ship_freshness: base.rb's expires_in has no end")?;
+        base[at..at + end + "\n    end\n".len()].to_string()
+    };
     for (path, cut, put) in [
+        ("runtime/action_controller/base.rb", expires_in.as_str(), String::new()),
+        ("sig/runtime/action_controller/base.rbs", "    def expires_in: (Integer seconds, ?public: bool, ?must_revalidate: bool,\n                      ?stale_while_revalidate: Integer, ?stale_if_error: Integer,\n                      ?immutable: bool) -> void\n", String::new()),
         ("runtime/action_controller/base.rb", "    def fresh_when(subject)\n    end\n\n    def stale?(etag: nil, last_modified: nil, public: false)\n      true\n    end\n\n", String::new()),
         ("sig/runtime/action_controller/base.rbs", "    def fresh_when: (untyped subject) -> void\n    def stale?: (?etag: untyped, ?last_modified: untyped, ?public: bool) -> bool\n", String::new()),
         ("runtime/action_controller_freshness.rb", "    VIEWS_DIGEST = \"\"\n", format!("    VIEWS_DIGEST = \"{digest}\"\n")),

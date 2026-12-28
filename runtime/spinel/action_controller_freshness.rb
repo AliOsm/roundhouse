@@ -26,6 +26,20 @@ module ActionController
       false
     end
 
+    # base.rb's, with the keys Rails passes on as they are (`"s-maxage": 60`). `private:` is one of its own that it drops.
+    def expires_in(seconds, public: false, private: nil, must_revalidate: false, stale_while_revalidate: -1, stale_if_error: -1, immutable: false, **extras)
+      store = response.cache_control
+      store.no_store = false
+      store.max_age = seconds
+      store.public = public
+      store.must_revalidate = must_revalidate
+      stale_while_revalidate == -1 ? store.clear_stale_while_revalidate : store.stale_while_revalidate = stale_while_revalidate
+      stale_if_error == -1 ? store.clear_stale_if_error : store.stale_if_error = stale_if_error
+      store.immutable = immutable
+      store.extras = extras.map { |key, value| "#{key}=#{value}" }
+      nil
+    end
+
     # 100.years, in seconds.
     def http_cache_forever(public: false)
       expires_in(3_155_695_200, public: public, immutable: true)

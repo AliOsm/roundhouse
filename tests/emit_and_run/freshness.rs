@@ -26,6 +26,8 @@ forever = ASK.("/c/forever")[1]
 ann = ASK.("/u/one", "HTTP_X_USER" => "ann")[1]
 puts "forever #{ASK.("/c/forever", "HTTP_IF_NONE_MATCH" => forever)[0]}"
 puts "ann #{ASK.("/u/one", "HTTP_X_USER" => "ann", "HTTP_IF_NONE_MATCH" => ann)[0]} bob #{ASK.("/u/one", "HTTP_X_USER" => "bob", "HTTP_IF_NONE_MATCH" => ann)[0]}"
+shared = Main.run_rack({ "REQUEST_METHOD" => "GET", "PATH_INFO" => "/c/shared", "QUERY_STRING" => "", "HTTP_HOST" => "x", "REMOTE_ADDR" => "1.1.1.1", "rack.input" => StringIO.new("") })[1].to_h.transform_keys(&:downcase)["cache-control"]
+puts "shared #{shared.split(", ").sort.join(",")}"
 ASK.("/change")
 held.each { |path, tag| puts "after #{path} #{ASK.(path, "HTTP_IF_NONE_MATCH" => tag)[0]}" unless tag.empty? }
 "##;
@@ -37,7 +39,7 @@ fn a_page_is_fresh_when_rails_says_so() {
     run.assert_passes();
     let mut want: Vec<String> = ANSWERS.iter().map(|(path, at, again, _)| format!("{path} 200 [{at}] {again:?} ")).collect();
     want.extend(TAGS.iter().map(|(_, tag)| format!("] {tag}\n")));
-    want.extend(["forever 304\n".to_string(), "ann 304 bob 200\n".to_string()]);
+    want.extend(["forever 304\n".to_string(), "ann 304 bob 200\n".to_string(), "shared max-age=60,public,s-maxage=30\n".to_string()]);
     want.extend(ANSWERS.iter().filter(|(_, _, again, _)| again[0] != 0).map(|(path, _, _, after)| format!("after {path} {after}\n")));
     for line in want {
         assert!(run.stdout.contains(&line), "{line}\n{}", run.stdout);

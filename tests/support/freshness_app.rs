@@ -95,6 +95,11 @@ end
     render plain: "ok"
   end
 
+  def shared
+    expires_in 60, public: true, "s-maxage": 30
+    render plain: "shared"
+  end
+
   def after_no_store
     no_store
     fresh_when etag: "z", template: false
@@ -123,6 +128,7 @@ end
   match "/c/forever", to: "notes#forever", via: [:get, :post]
   match "/c/understood", to: "notes#understood", via: [:get, :post]
   match "/c/after_no_store", to: "notes#after_no_store", via: [:get, :post]
+  match "/c/shared", to: "notes#shared", via: [:get, :post]
   get "/u/one", to: "users#one"
 end
 "##);
