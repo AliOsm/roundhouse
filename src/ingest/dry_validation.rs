@@ -417,7 +417,8 @@ pub(super) fn lower_dry_validation(
         let Some(mut classes) = parse_classes(source) else { continue };
         let Some(holder) = app.library_classes.iter_mut().find(|lc| lc.name.0.as_str() == owner) else { continue };
         let Some(slot) = holder.constants.iter_mut().find(|(n, _)| n.as_str() == local) else { continue };
-        let Some(instance) = parse_expr(&format!("::{class}.new")) else { continue };
+        let Some(mut instance) = parse_expr(&format!("::{class}.new")) else { continue };
+        instance.span = slot.1.span;
         slot.1 = instance;
         for c in &mut classes {
             c.name = ClassId(Symbol::from(class.as_str()));

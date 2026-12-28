@@ -564,10 +564,19 @@ impl<'a> RunOrder<'a> {
 }
 
 /// Records what a pass has just given `lc`, each where it is written in the
-/// class's own file. For what another file wrote, [`record_at`].
+/// class's own file: ahead of the statement it is written in, which Ruby
+/// finishes last. For what another file wrote, [`record_at`].
 pub fn record(lc: &mut LibraryClass) {
     let late: Vec<_> = unrecorded(lc).map(|(_, s)| s).collect();
-    lc.ran.insert(late);
+    for statement in late {
+        match lc.ran.find(statement.span(), statement.step()) {
+            Some(around) => {
+                let at = lc.ran.0[around].at;
+                lc.ran.0.insert(around, BodyStatement { at, ..statement });
+            }
+            None => lc.ran.insert([statement]),
+        }
+    }
 }
 
 /// The same for what ran at `at` in the class's file, wherever it is written:

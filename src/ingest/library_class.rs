@@ -1096,6 +1096,7 @@ fn ingest_library_classes_impl(
         }
         let mut holder = file_constants_holder(file, &file_constants);
         holder.constants = file_constants;
+        crate::class_body::record(&mut holder);
         return Ok(vec![holder]);
     }
     if !file_constants.is_empty() {

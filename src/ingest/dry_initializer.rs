@@ -43,6 +43,7 @@ use crate::App;
 use crate::dialect::{LibraryClass, LibraryClassOrigin, MethodReceiver};
 use crate::expr::{Expr, ExprNode, Literal};
 use crate::ident::{ClassId, Symbol};
+use crate::span::Span;
 
 use super::dry_types::{
     Base, DryType, Gen, Scope, coerced, dry_type, resolve, types_modules,
@@ -200,7 +201,7 @@ pub(super) fn lower_dry_initializers(app: &mut App, sources: &[crate::span::Sour
     });
 
     // Build every class's methods before committing to any.
-    let mut built: HashMap<String, (Vec<crate::dialect::MethodDef>, Vec<(Symbol, Expr)>)> =
+    let mut built: HashMap<String, (Vec<crate::dialect::MethodDef>, Vec<(Symbol, Expr)>, Vec<Span>)> =
         HashMap::default();
     let mut failed: HashSet<String> = HashSet::default();
     for (name, declared) in &read {
@@ -211,7 +212,7 @@ pub(super) fn lower_dry_initializers(app: &mut App, sources: &[crate::span::Sour
         let inherited = effective(&ancestors, &read);
         // A class redeclaring an ancestor's option assigns the whole
         // hierarchy itself: the ancestor's would refuse what it now allows.
-        let source = if declared.iter().any(|d| inherited.iter().any(|i| i.name == d.name)) {
+        let (source, defaults) = if declared.iter().any(|d| inherited.iter().any(|i| i.name == d.name)) {
             let all: Vec<Declared> = effective(&chain_of(name), &read).into_iter().cloned().collect();
             synthesized_source(name, &all, 0, true, sentinel)
         } else {
@@ -229,7 +230,7 @@ pub(super) fn lower_dry_initializers(app: &mut App, sources: &[crate::span::Sour
                     methods.extend(c.methods);
                     generated.extend(c.constants);
                 }
-                built.insert(name.clone(), (methods, generated));
+                built.insert(name.clone(), (methods, generated, defaults));
             }
             Ok(_) => {
                 survey::record_synthesis_failure(name.clone(), "Dry::Initializer lowering", &diags);
@@ -264,13 +265,13 @@ pub(super) fn lower_dry_initializers(app: &mut App, sources: &[crate::span::Sour
         if refused_roots.contains(&chain_of(&name)[0]) {
             continue;
         }
-        let Some((mut methods, generated)) = built.remove(&name) else {
+        let Some((mut methods, generated, defaults)) = built.remove(&name) else {
             continue;
         };
         lc.retain_calls(|call| !is_initializer_declaration(call));
         methods.append(&mut lc.methods);
         lc.methods = methods;
-        lc.constants.extend(generated);
+        super::dry_types::add_constants(lc, generated, defaults);
         lc.origin = Some(LibraryClassOrigin::DryInitializer);
         any = true;
     }
@@ -557,7 +558,7 @@ fn synthesized_source(
     inherited: usize,
     is_root: bool,
     sentinel: bool,
-) -> String {
+) -> (String, Vec<Span>) {
     let mut extra = Gen {
         owner: owner.to_string(),
         coercion_error: "::Dry::Types::CoercionError",
@@ -609,7 +610,7 @@ fn synthesized_source(
         ));
     }
     let mut out = format!("class {}\n", owner.rsplit("::").next().unwrap_or(owner));
-    for constant in &extra.constants {
+    for (constant, _) in &extra.constants {
         out.push_str(&format!("  {constant}\n"));
     }
     for helper in &extra.helpers {
@@ -650,7 +651,7 @@ fn synthesized_source(
     ));
     out.push_str(&assign);
     out.push_str("    self\n  end\nend\n");
-    out
+    (out, extra.constants.into_iter().map(|(_, span)| span).collect())
 }
 
 /// dry-types' error classes, which the lowered constructors raise and an

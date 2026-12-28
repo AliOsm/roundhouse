@@ -724,6 +724,7 @@ pub(crate) fn lower_controllers_with_arel_views_assocs_routes_and_relation_slots
             },
             ..LibraryClass::new(controller.name.clone())
         };
+        crate::class_body::record(&mut lc);
         let forwarders = crate::ingest::delegate::expand_delegates_in_class(&mut lc);
         lc.methods.extend(forwarders);
         out.push(lc);
@@ -806,6 +807,7 @@ pub fn lower_controller_to_library_class(controller: &Controller) -> LibraryClas
         },
         ..LibraryClass::new(controller.name.clone())
     };
+    crate::class_body::record(&mut lc);
     let forwarders = crate::ingest::delegate::expand_delegates_in_class(&mut lc);
     lc.methods.extend(forwarders);
     lc
