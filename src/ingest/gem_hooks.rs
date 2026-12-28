@@ -879,21 +879,44 @@ pub(super) fn registers_for_later_with(
     // registers a pure mixin/require hook on a Rails base without mutating gem configuration state.
     if written == ["ActiveSupport"] && method.as_str() == "on_load" {
         if let Some(blk) = block
-            && matches!(args.as_slice(), [hook] if matches!(&*hook.node, ExprNode::Lit { value: Literal::Sym { .. } }))
+            && let [hook] = args.as_slice()
+            && let ExprNode::Lit { value: Literal::Sym { value: hook_name } } = &*hook.node
             && let ExprNode::Lambda { params, rest_param: None, extra_params, block_param: None, body, .. } = &*blk.node
             && params.is_empty()
             && extra_params.is_empty()
         {
+            fn hook_target_bases(hook: &str) -> Option<&'static [&'static str]> {
+                match hook {
+                    "active_record" => Some(&["ActiveRecord::Base"]),
+                    "action_controller" => Some(&["ActionController::Base", "ActionController::API"]),
+                    "action_controller_base" => Some(&["ActionController::Base"]),
+                    "action_controller_api" => Some(&["ActionController::API"]),
+                    "action_view" => Some(&["ActionView::Base"]),
+                    "action_mailer" => Some(&["ActionMailer::Base"]),
+                    "active_job" => Some(&["ActiveJob::Base"]),
+                    "action_cable" => Some(&["ActionCable::Channel::Base", "ActionCable::Connection::Base"]),
+                    "action_cable_channel" => Some(&["ActionCable::Channel::Base"]),
+                    "action_cable_connection" => Some(&["ActionCable::Connection::Base"]),
+                    "active_model" => Some(&["ActiveModel::Model"]),
+                    _ => None,
+                }
+            }
             fn const_written(path: &[crate::ident::Symbol]) -> String {
                 path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("::")
             }
-            fn pure_mixin_stmt(e: &Expr, has_override: &dyn Fn(&str, &str) -> bool) -> bool {
+            fn pure_mixin_stmt(
+                e: &Expr,
+                hook_bases: Option<&[&str]>,
+                has_override: &dyn Fn(&str, &str) -> bool,
+            ) -> bool {
                 match &*e.node {
-                    ExprNode::Seq { exprs } => exprs.iter().all(|s| pure_mixin_stmt(s, has_override)),
+                    ExprNode::Seq { exprs } => exprs.iter().all(|s| pure_mixin_stmt(s, hook_bases, has_override)),
                     ExprNode::Send { recv: None, method, args, block: None, .. }
                         if matches!(method.as_str(), "extend" | "include" | "prepend") && !args.is_empty() =>
                     {
-                        args.iter().all(|a| matches!(&*a.node, ExprNode::Const { .. }))
+                        let Some(bases) = hook_bases else { return false };
+                        bases.iter().all(|base| !has_override(base, method.as_str()))
+                            && args.iter().all(|a| matches!(&*a.node, ExprNode::Const { .. }))
                     }
                     ExprNode::Send { recv: None, method, args, block: None, .. }
                         if matches!(method.as_str(), "require" | "require_relative") && args.len() == 1 =>
@@ -930,7 +953,7 @@ pub(super) fn registers_for_later_with(
                     _ => false,
                 }
             }
-            if pure_mixin_stmt(body, has_program_mixin_override) {
+            if pure_mixin_stmt(body, hook_target_bases(hook_name.as_str()), has_program_mixin_override) {
                 return true;
             }
         }
@@ -1358,6 +1381,13 @@ mod tests {
             &parse_stmt("ActiveSupport.on_load(:action_controller) { Settings::Base.include Settings::Extension }"),
             &|recv, op| recv == "Settings::Base" && op == "include",
         ));
+        assert!(!registers_for_later_with(
+            &parse_stmt("ActiveSupport.on_load(:action_controller) { include Settings::Extension }"),
+            &|recv, op| recv == "ActionController::Base" && op == "include",
+        ));
+        assert!(!registers_for_later(&parse_stmt(
+            "ActiveSupport.on_load(:custom_unknown_hook) { include Settings::Extension }"
+        )));
     }
 }
 

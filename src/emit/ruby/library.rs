@@ -15802,11 +15802,20 @@ fn emit_library_class_decl_inner(
                     && recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef))
         )
     };
+    let has_in_place_gem_macro = lc
+        .calls()
+        .any(|call| !call.span.is_synthetic() && gem_include_in_place_macro_call(lc, call));
+    let in_place_app_extensions: Vec<&Expr> = if has_in_place_gem_macro {
+        app_extension_calls(lc, app, classes)
+    } else {
+        Vec::new()
+    };
     let eligible_in_place = |call: &&Expr| -> bool {
         (call.decisions & (crate::expr::REPLAYED_CLASS_BODY | crate::expr::CONSTANT_STATEMENT) != 0
             || (call.decisions & crate::expr::BODY_STATEMENT != 0 && super::expr::carries_body_statements())
             || inherited_class_method_call(app, classes, lc, call)
-            || gem_include_in_place_macro_call(lc, call))
+            || gem_include_in_place_macro_call(lc, call)
+            || in_place_app_extensions.iter().any(|ext| std::ptr::eq(*ext, *call)))
             && !call.span.is_synthetic()
             && call.decisions & crate::expr::INHERITED_VISIBILITY == 0
             && !is_local_only_visibility_marker(lc, call)

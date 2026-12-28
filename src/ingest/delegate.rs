@@ -72,7 +72,7 @@ pub fn lower_delegates(app: &mut crate::App, resolver: &crate::analyze::ConstRes
         }
     }
 
-    spell_static_splats(app);
+    spell_static_splats(app, resolver);
     let concern_class_shapes = super::model_delegate::concern_class_shapes(app, &model_concerns);
     lower_library_class_delegates(app, &model_concerns, &concern_class_shapes, resolver);
 }
@@ -81,7 +81,7 @@ pub fn lower_delegates(app: &mut crate::App, resolver: &crate::analyze::ConstRes
 /// `keys` of the literal Hash a library class method answers (view_component's
 /// `delegate(*ViewComponent::Config.defaults.keys, to: :config)`, where `defaults` answers
 /// `OrderedOptions.new.merge!({ … })`). Any other splat stays a declaration the expansion does not read.
-fn spell_static_splats(app: &mut crate::App) {
+fn spell_static_splats(app: &mut crate::App, resolver: &crate::analyze::ConstResolver) {
     use crate::expr::{ExprNode, Literal};
     // Not a value that writes as it is read (`register!`, `@x = …`): spelling the names would skip the call that runs it.
     fn writes(e: &Expr) -> bool {
@@ -90,7 +90,13 @@ fn spell_static_splats(app: &mut crate::App) {
         e.node.for_each_child(&mut |c| found = found || writes(c));
         found
     }
-    fn resolve_const_in(app: &crate::App, owner: &str, path: &[crate::ident::Symbol]) -> Option<String> {
+    fn resolve_const_in(
+        app: &crate::App,
+        resolver: &crate::analyze::ConstResolver,
+        owner: &str,
+        span: crate::span::Span,
+        path: &[crate::ident::Symbol],
+    ) -> Option<String> {
         let rooted = path.first().is_some_and(|p| p.as_str().is_empty());
         let written = path
             .iter()
@@ -100,6 +106,15 @@ fn spell_static_splats(app: &mut crate::App) {
             .join("::");
         if written.is_empty() {
             return None;
+        }
+        if !span.is_synthetic() {
+            if let Some(resolved) = resolver.namespace(span, path) {
+                return Some(resolved.0.as_str().trim_start_matches("::").to_string());
+            }
+            // Only fall back to stdlib/unindexed top-level constants when Rubydex did not
+            // resolve a source namespace (avoid mis-resolving compact `class Outer::Config`).
+            return matches!(written.as_str(), "Hash" | "ActiveSupport::OrderedOptions")
+                .then_some(written);
         }
         if !rooted {
             let mut scope = owner;
@@ -116,9 +131,15 @@ fn spell_static_splats(app: &mut crate::App) {
         }
         Some(written)
     }
-    fn empty_options_hierarchy(app: &crate::App, owner: &str, class: &Expr, args: &[Expr]) -> Option<Vec<String>> {
+    fn empty_options_hierarchy(
+        app: &crate::App,
+        resolver: &crate::analyze::ConstResolver,
+        owner: &str,
+        class: &Expr,
+        args: &[Expr],
+    ) -> Option<Vec<String>> {
         let ExprNode::Const { path } = &*class.node else { return None };
-        let Some(mut current) = resolve_const_in(app, owner, path) else { return None };
+        let Some(mut current) = resolve_const_in(app, resolver, owner, class.span, path) else { return None };
         if matches!(current.as_str(), "Hash" | "ActiveSupport::OrderedOptions") {
             return args.is_empty().then_some(Vec::new());
         }
@@ -148,6 +169,18 @@ fn spell_static_splats(app: &mut crate::App) {
             current = parent_name.to_string();
         }
         if !reaches_ordered_options {
+            return None;
+        }
+        // Reject custom class-side `new` constructors on the accepted class chain (they could
+        // populate keys or return another object before/after `super`).
+        let overrides_new = chain.iter().any(|cls_name| {
+            app.library_classes
+                .iter()
+                .filter(|c| c.name.0.as_str() == cls_name)
+                .flat_map(|c| c.methods.iter())
+                .any(|m| m.receiver == MethodReceiver::Class && m.name.as_str() == "new")
+        });
+        if overrides_new {
             return None;
         }
         // Expand any included modules across the accepted ancestor chain; bail if any
@@ -245,13 +278,18 @@ fn spell_static_splats(app: &mut crate::App) {
             _ => None,
         }
     }
-    fn literal_keys(app: &crate::App, owner: &str, e: &Expr) -> Option<Vec<crate::ident::Symbol>> {
+    fn literal_keys(
+        app: &crate::App,
+        resolver: &crate::analyze::ConstResolver,
+        owner: &str,
+        e: &Expr,
+    ) -> Option<Vec<crate::ident::Symbol>> {
         match &*e.node {
             // A body constructing an empty Hash/OrderedOptions (or OrderedOptions subclass)
             // in a local, assigning literal keys on it, and returning that local
             // (e.g. view_component 4.25's `ViewComponent::Config.defaults`).
             ExprNode::Seq { exprs } => match exprs.as_slice() {
-                [only] => literal_keys(app, owner, only),
+                [only] => literal_keys(app, resolver, owner, only),
                 [first, middle @ .., last] if !middle.is_empty() => {
                     let ExprNode::Assign { target: crate::expr::LValue::Var { name: var, .. }, value: init } = &*first.node else {
                         return None;
@@ -268,9 +306,10 @@ fn spell_static_splats(app: &mut crate::App) {
                     if method.as_str() != "new" {
                         return None;
                     }
-                    let hierarchy = empty_options_hierarchy(app, owner, class, args)?;
+                    let hierarchy = empty_options_hierarchy(app, resolver, owner, class, args)?;
                     if hierarchy_defines_method(app, &hierarchy, "method_missing")
                         || hierarchy_defines_method(app, &hierarchy, "[]=")
+                        || hierarchy_defines_method(app, &hierarchy, "keys")
                     {
                         return None;
                     }
@@ -309,7 +348,7 @@ fn spell_static_splats(app: &mut crate::App) {
                                     "Hash" | "ActiveSupport::OrderedOptions"))) =>
             {
                 match args.as_slice() {
-                    [hash] => literal_keys(app, owner, hash),
+                    [hash] => literal_keys(app, resolver, owner, hash),
                     _ => None,
                 }
             }
@@ -340,7 +379,7 @@ fn spell_static_splats(app: &mut crate::App) {
                 if bodies.next().is_some() {
                     return None;
                 }
-                literal_keys(app, &name, &method.body)
+                literal_keys(app, resolver, &name, &method.body)
             }
             _ => None,
         }

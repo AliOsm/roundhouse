@@ -241,7 +241,7 @@ module AASM
   end
 
   module ClassMethods
-    def aasm(&block)
+    def aasm(*_args, &block)
       @aasm_defined = true
       define_method(:draft?) { true }
     end
@@ -252,21 +252,35 @@ module AASM
   end
 end
 "#;
+    let machine_setup_rb = r#"
+module MachineSetup
+  def prepare_machine
+    @prepared_state = :draft
+  end
+
+  def prepared_state
+    @prepared_state || raise("machine not prepared")
+  end
+end
+"#;
     let test_rb = r#"
 require "test_helper"
 
 class StateMachineSpecTest < ActiveSupport::TestCase
   class CycleBox
     include AASM
+    extend MachineSetup
 
-    aasm do
+    prepare_machine
+
+    aasm(prepared_state) do
       state :draft, initial: true
     end
 
     HAS_DRAFT = method_defined?(:draft?)
   end
 
-  test "replays aasm block in source order before dependent constants" do
+  test "replays aasm block in source order after extension setup and before dependent constants" do
     assert CycleBox.aasm_defined?
     assert_equal true, CycleBox::HAS_DRAFT
   end
@@ -278,6 +292,7 @@ end
             "app/models/application_record.rb",
             "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n",
         )
+        .write("app/models/machine_setup.rb", machine_setup_rb)
         .write("config/routes.rb", "Rails.application.routes.draw do\nend\n")
         .write(
             "test/test_helper.rb",
@@ -290,11 +305,23 @@ end
     let emitted_test =
         std::fs::read_to_string(emitted.join("test/models/state_machine_spec_test.rb"))
             .expect("emitted state_machine_spec_test.rb");
-    let aasm_pos = emitted_test.find("aasm do").expect("aasm do replayed");
+    let ext_pos = emitted_test.find("extend MachineSetup").expect("extend MachineSetup replayed");
+    let prep_pos = emitted_test.find("prepare_machine").expect("prepare_machine replayed");
+    let aasm_pos = emitted_test.find("aasm(").expect("aasm replayed");
     let const_pos = emitted_test.find("HAS_DRAFT =").expect("HAS_DRAFT emitted");
     assert!(
-        aasm_pos < const_pos,
-        "expected `aasm do` before `HAS_DRAFT =` in source order:\n{emitted_test}"
+        ext_pos < prep_pos && prep_pos < aasm_pos && aasm_pos < const_pos,
+        "expected `extend MachineSetup` -> `prepare_machine` -> `aasm` -> `HAS_DRAFT =` in source order:\n{emitted_test}"
+    );
+    assert_eq!(
+        emitted_test.matches("prepare_machine").count(),
+        1,
+        "prepare_machine must not be replayed twice:\n{emitted_test}"
+    );
+    assert_eq!(
+        emitted_test.matches("aasm(").count(),
+        1,
+        "aasm must not be replayed twice:\n{emitted_test}"
     );
     // Simulate the `aasm` gem being loaded at boot (as Bundler loads it in Ruby).
     std::fs::write(emitted.join("aasm_gem.rb"), aasm_stub).expect("write aasm_gem.rb");
@@ -350,6 +377,20 @@ module GuardedOpts
     end
   end
 
+  class CustomNewOptions < ActiveSupport::OrderedOptions
+    def self.new(*args)
+      obj = super
+      obj[:seed] = true
+      obj
+    end
+  end
+
+  class CustomKeysOptions < ActiveSupport::OrderedOptions
+    def keys
+      [:selected]
+    end
+  end
+
   class SeededHolder
     class << self
       def defaults
@@ -358,7 +399,7 @@ module GuardedOpts
         o
       end
 
-      delegate(*defaults.keys, to: :defaults)
+      delegate(*GuardedOpts::SeededHolder.defaults.keys, to: :defaults)
     end
   end
 
@@ -370,7 +411,31 @@ module GuardedOpts
         o
       end
 
-      delegate(*defaults.keys, to: :defaults)
+      delegate(*GuardedOpts::RemappedHolder.defaults.keys, to: :defaults)
+    end
+  end
+
+  class CustomNewHolder
+    class << self
+      def defaults
+        o = CustomNewOptions.new
+        o.added = 1
+        o
+      end
+
+      delegate(*GuardedOpts::CustomNewHolder.defaults.keys, to: :defaults)
+    end
+  end
+
+  class CustomKeysHolder
+    class << self
+      def defaults
+        o = CustomKeysOptions.new
+        o.added = 1
+        o
+      end
+
+      delegate(*GuardedOpts::CustomKeysHolder.defaults.keys, to: :defaults)
     end
   end
 end
@@ -435,6 +500,20 @@ end
         !remapped_emitted.contains("def self.feature"),
         "overridden setter feature= must prevent wrong-key splat expansion:\n{remapped_emitted}"
     );
+    let custom_new_emitted =
+        std::fs::read_to_string(guarded_emitted.join("app/models/guarded_opts/custom_new_holder.rb"))
+            .expect("custom_new_holder.rb");
+    assert!(
+        !custom_new_emitted.contains("def self.added"),
+        "overridden self.new must prevent partial splat expansion:\n{custom_new_emitted}"
+    );
+    let custom_keys_emitted =
+        std::fs::read_to_string(guarded_emitted.join("app/models/guarded_opts/custom_keys_holder.rb"))
+            .expect("custom_keys_holder.rb");
+    assert!(
+        !custom_keys_emitted.contains("def self.added"),
+        "overridden keys must prevent wrong splat expansion:\n{custom_keys_emitted}"
+    );
 }
 
 #[test]
@@ -478,6 +557,19 @@ end
     assert!(
         !schema.contains("NOT VALID"),
         "expected validate_check_constraint to clear NOT VALID:\n{schema}"
+    );
+
+    // Also verify `validate_check_constraint ..., expression:` and generic `validate_constraint`.
+    let mut folded_expr = roundhouse::schema::Schema::default();
+    let mig_expr_add = "class AddExprCheck < ActiveRecord::Migration[8.1]\n  def change\n    create_table :items do |t|\n      t.integer :amount, null: false\n    end\n    add_check_constraint :items, \"amount > 0\", validate: false\n    add_check_constraint :items, \"amount < 100\", name: \"items_amount_cap\", validate: false\n  end\nend\n";
+    let mig_expr_val = "class ValidateExprCheck < ActiveRecord::Migration[8.1]\n  def change\n    validate_check_constraint :items, expression: \"amount > 0\"\n    validate_constraint :items, :items_amount_cap\n  end\nend\n";
+    roundhouse::ingest::ingest_migration(mig_expr_add.as_bytes(), "db/migrate/20260101000001_add.rb", &mut folded_expr).expect("fold add");
+    roundhouse::ingest::ingest_migration(mig_expr_val.as_bytes(), "db/migrate/20260101000002_val.rb", &mut folded_expr).expect("fold val");
+    let tbl = folded_expr.tables.get(&roundhouse::ident::Symbol::from("items")).expect("items");
+    assert!(
+        tbl.check_constraints.iter().all(|c| c.validated),
+        "expected both expression: and validate_constraint checks to be validated: {:#?}",
+        tbl.check_constraints
     );
 
     // Unknown constraint target must be rejected rather than silently ignored.
@@ -548,6 +640,22 @@ end
     // Conditional mutation invalidates FIELDS.
     assert!(!check_claimed(
         "class Record < ApplicationRecord\n  FIELDS = [:city]\n  FIELDS.push(:state) if ENV[\"EXTRA\"] == \"1\"\n  encrypts *FIELDS\nend\n"
+    ));
+    // MultiAssign targeting a tracked constant invalidates FIELDS.
+    assert!(!check_claimed(
+        "class Record < ApplicationRecord\n  FIELDS = [:city]\n  FIELDS, UNUSED = [:state], nil\n  encrypts *FIELDS\nend\n"
+    ));
+    // Frozen array containing mutable strings is invalidated on unmodeled mutation.
+    assert!(!check_claimed(
+        "class Record < ApplicationRecord\n  FIELDS = [\"city\"].freeze\n  FIELDS.first.replace(\"state\")\n  encrypts *FIELDS\nend\n"
+    ));
+    // Unmodeled bare helper call invalidates non-frozen tracked arrays.
+    assert!(!check_claimed(
+        "class Record < ApplicationRecord\n  FIELDS = [:city]\n  add_state\n  encrypts *FIELDS\nend\n"
+    ));
+    // Frozen symbol-only array survives intervening class-body calls.
+    assert!(check_claimed(
+        "class Record < ApplicationRecord\n  FIELDS = %i[city state].freeze\n  validates :city, presence: true\n  encrypts *FIELDS\nend\n"
     ));
 }
 

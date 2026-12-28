@@ -440,7 +440,14 @@ fn own_const_name(model_name: &str, path: &[Symbol]) -> Option<Symbol> {
 struct TrackedConstArray {
     values: Vec<Symbol>,
     frozen: bool,
+    all_symbols: bool,
     group: usize,
+}
+
+impl TrackedConstArray {
+    fn deeply_immutable(&self) -> bool {
+        self.frozen && self.all_symbols
+    }
 }
 
 #[derive(Default)]
@@ -473,6 +480,14 @@ impl SymbolArrayConstTable {
         }
     }
 
+    fn invalidate_all_mutable(&mut self) {
+        for slot in self.entries.values_mut() {
+            if slot.as_ref().is_some_and(|e| !e.deeply_immutable()) {
+                *slot = None;
+            }
+        }
+    }
+
     fn freeze_group_of(&mut self, name: &Symbol) {
         let Some(Some(entry)) = self.entries.get(name) else {
             return;
@@ -488,7 +503,7 @@ impl SymbolArrayConstTable {
     }
 }
 
-/// Evaluates a pure symbol/string array expression to `(values, frozen, alias_group)`.
+/// Evaluates a pure symbol/string array expression to `(values, frozen, all_symbols, alias_group)`.
 /// Fresh array literals, copies (`[*A]`, `A.dup`, `A.clone`, `A + B`) produce `alias_group: None`;
 /// bare constant references (`A` or `A.freeze`) return `alias_group: Some(group)` so mutations
 /// through any alias invalidate every alias in the same group.
@@ -497,56 +512,66 @@ fn eval_symbol_array_expr(
     expr: &Expr,
     consts: &SymbolArrayConstTable,
     depth: u8,
-) -> Option<(Vec<Symbol>, bool, Option<usize>)> {
+) -> Option<(Vec<Symbol>, bool, bool, Option<usize>)> {
     if depth > 8 {
         return None;
     }
     match &*expr.node {
         ExprNode::Array { elements, .. } => {
             let mut out = Vec::with_capacity(elements.len());
+            let mut all_symbols = true;
             for el in elements {
                 if let ExprNode::Splat { value } = &*el.node {
-                    let (vals, _, _) = eval_symbol_array_expr(model_name, value, consts, depth + 1)?;
+                    let (vals, _, el_syms, _) =
+                        eval_symbol_array_expr(model_name, value, consts, depth + 1)?;
+                    all_symbols &= el_syms;
                     out.extend(vals);
                 } else {
+                    if !matches!(&*el.node, ExprNode::Lit { value: Literal::Sym { .. } }) {
+                        all_symbols = false;
+                    }
                     out.push(sym_or_str_lit(el)?);
                 }
             }
-            Some((out, false, None))
+            Some((out, false, all_symbols, None))
         }
         ExprNode::Send { recv: Some(recv), method, args, block: None, .. }
             if method.as_str() == "freeze" && args.is_empty() =>
         {
-            let (vals, _, group) = eval_symbol_array_expr(model_name, recv, consts, depth + 1)?;
-            Some((vals, true, group))
+            let (vals, _, all_syms, group) =
+                eval_symbol_array_expr(model_name, recv, consts, depth + 1)?;
+            Some((vals, true, all_syms, group))
         }
         ExprNode::Send { recv: Some(recv), method, args, block: None, .. }
             if matches!(method.as_str(), "dup" | "clone") && args.is_empty() =>
         {
-            let (vals, _, _) = eval_symbol_array_expr(model_name, recv, consts, depth + 1)?;
-            Some((vals, false, None))
+            let (vals, _, all_syms, _) =
+                eval_symbol_array_expr(model_name, recv, consts, depth + 1)?;
+            Some((vals, false, all_syms, None))
         }
         ExprNode::Send { recv: Some(lhs), method, args, block: None, .. }
             if method.as_str() == "+" && args.len() == 1 =>
         {
-            let (mut out, _, _) = eval_symbol_array_expr(model_name, lhs, consts, depth + 1)?;
-            let (rhs, _, _) = eval_symbol_array_expr(model_name, &args[0], consts, depth + 1)?;
+            let (mut out, _, lhs_syms, _) =
+                eval_symbol_array_expr(model_name, lhs, consts, depth + 1)?;
+            let (rhs, _, rhs_syms, _) =
+                eval_symbol_array_expr(model_name, &args[0], consts, depth + 1)?;
             out.extend(rhs);
-            Some((out, false, None))
+            Some((out, false, lhs_syms && rhs_syms, None))
         }
         ExprNode::Const { path } => {
             let name = own_const_name(model_name, path)?;
             let entry = consts.entries.get(&name)?.as_ref()?;
-            Some((entry.values.clone(), entry.frozen, Some(entry.group)))
+            Some((entry.values.clone(), entry.frozen, entry.all_symbols, Some(entry.group)))
         }
         _ => None,
     }
 }
 
 /// Conservatively walks any nested expression to invalidate constants written via
-/// `Assign`/`OpAssign` (at any nesting depth, including conditionals) and any
-/// non-frozen tracked array constant (and all of its aliases) referenced in an
-/// unmodeled expression (covering `push`, `append`, `<<`, `[]=` or passing it to a helper).
+/// `Assign`/`OpAssign`/`MultiAssign` (at any nesting depth, including conditionals)
+/// and any non-deeply-immutable tracked array constant (non-frozen or containing
+/// mutable strings) referenced in an unmodeled expression.
 fn invalidate_expr_effects(model_name: &str, expr: &Expr, consts: &mut SymbolArrayConstTable) {
     match &*expr.node {
         ExprNode::Assign { target: crate::expr::LValue::Const { path }, value }
@@ -557,9 +582,24 @@ fn invalidate_expr_effects(model_name: &str, expr: &Expr, consts: &mut SymbolArr
             invalidate_expr_effects(model_name, value, consts);
             return;
         }
+        ExprNode::MultiAssign { targets, value } => {
+            for target in targets {
+                if let crate::expr::LValue::Const { path } = target
+                    && let Some(name) = own_const_name(model_name, path)
+                {
+                    consts.invalidate_name(&name);
+                }
+            }
+            invalidate_expr_effects(model_name, value, consts);
+            return;
+        }
         ExprNode::Const { path } => {
             if let Some(name) = own_const_name(model_name, path)
-                && consts.entries.get(&name).and_then(|e| e.as_ref()).is_some_and(|e| !e.frozen)
+                && consts
+                    .entries
+                    .get(&name)
+                    .and_then(|e| e.as_ref())
+                    .is_some_and(|e| !e.deeply_immutable())
             {
                 consts.invalidate_group_of(&name);
             }
@@ -568,6 +608,28 @@ fn invalidate_expr_effects(model_name: &str, expr: &Expr, consts: &mut SymbolArr
         _ => {}
     }
     expr.node.for_each_child(&mut |child| invalidate_expr_effects(model_name, child, consts));
+}
+
+fn is_direct_array_mutator_on_tracked_const(
+    model_name: &str,
+    expr: &Expr,
+    consts: &SymbolArrayConstTable,
+) -> Option<Symbol> {
+    let ExprNode::Send { recv: Some(recv), method, block: None, .. } = &*expr.node else {
+        return None;
+    };
+    let is_mutator = method.as_str().ends_with('!')
+        || matches!(
+            method.as_str(),
+            "<<" | "push" | "append" | "pop" | "shift" | "unshift" | "prepend"
+                | "concat" | "replace" | "clear" | "delete" | "delete_at" | "insert" | "fill" | "[]="
+        );
+    if !is_mutator {
+        return None;
+    }
+    let ExprNode::Const { path } = &*recv.node else { return None };
+    let name = own_const_name(model_name, path)?;
+    consts.entries.contains_key(&name).then_some(name)
 }
 
 fn observe_model_symbol_array_stmt(
@@ -580,8 +642,9 @@ fn observe_model_symbol_array_stmt(
             if let Some(name) = own_const_name(model_name, path) {
                 if consts.entries.contains_key(&name) {
                     consts.invalidate_name(&name);
+                    consts.invalidate_all_mutable();
                     invalidate_expr_effects(model_name, value, consts);
-                } else if let Some((values, frozen, alias_group)) =
+                } else if let Some((values, frozen, all_symbols, alias_group)) =
                     eval_symbol_array_expr(model_name, value, consts, 0)
                 {
                     if frozen
@@ -595,13 +658,15 @@ fn observe_model_symbol_array_stmt(
                     let group = alias_group.unwrap_or_else(|| consts.fresh_group());
                     consts.entries.insert(
                         name,
-                        Some(TrackedConstArray { values, frozen, group }),
+                        Some(TrackedConstArray { values, frozen, all_symbols, group }),
                     );
                 } else {
+                    consts.invalidate_all_mutable();
                     invalidate_expr_effects(model_name, value, consts);
                     consts.entries.insert(name, None);
                 }
             } else {
+                consts.invalidate_all_mutable();
                 invalidate_expr_effects(model_name, value, consts);
             }
         }
@@ -613,10 +678,23 @@ fn observe_model_symbol_array_stmt(
             {
                 consts.freeze_group_of(&name);
             } else {
+                consts.invalidate_all_mutable();
                 invalidate_expr_effects(model_name, expr, consts);
             }
         }
-        _ => invalidate_expr_effects(model_name, expr, consts),
+        _ => {
+            if let Some(mutated) = is_direct_array_mutator_on_tracked_const(model_name, expr, consts) {
+                consts.invalidate_group_of(&mutated);
+                invalidate_expr_effects(model_name, expr, consts);
+            } else {
+                // Any unmodeled class-body call (e.g. a bare helper `add_state` or chained
+                // `FIELDS.first.replace(...)`) can mutate non-frozen arrays or non-frozen string
+                // elements; invalidate every entry not proven deeply immutable, and still walk
+                // for constant rebindings (`Assign`/`OpAssign`/`MultiAssign`).
+                consts.invalidate_all_mutable();
+                invalidate_expr_effects(model_name, expr, consts);
+            }
+        }
     }
 }
 
@@ -637,7 +715,7 @@ fn parse_encrypts_args(
     let mut columns = Vec::with_capacity(col_args.len());
     for arg in col_args {
         if let ExprNode::Splat { value } = &*arg.node {
-            let (expanded, _, _) = eval_symbol_array_expr(model_name, value, consts, 0)?;
+            let (expanded, _, _, _) = eval_symbol_array_expr(model_name, value, consts, 0)?;
             if expanded.is_empty() {
                 return None;
             }
