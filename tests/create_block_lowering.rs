@@ -112,3 +112,32 @@ end
     assert_eq!(diags.len(), 1, "expected one residue entry: {diags:?}");
     assert_eq!(diags[0].code(), "lower_residue");
 }
+
+#[test]
+fn tempfile_create_block_is_not_inlined_as_record_factory() {
+    let (out, diags) = lower_and_emit(
+        r#"
+class Uploader
+  def receive(body)
+    Tempfile.create(["upload", ".bin"], binmode: true) do |file|
+      file.write(body)
+      file.path
+    end
+  end
+end
+"#,
+    );
+    assert!(
+        out.contains("Tempfile.create"),
+        "Tempfile.create must stay intact:\n{out}"
+    );
+    assert!(
+        !out.contains("Tempfile.new"),
+        "Tempfile.create must not rewrite to Tempfile.new:\n{out}"
+    );
+    assert!(
+        !out.contains(".save"),
+        "Tempfile.create must not emit file.save:\n{out}"
+    );
+    assert!(diags.is_empty(), "stdlib Tempfile.create must not emit residue: {diags:?}");
+}
