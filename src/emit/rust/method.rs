@@ -475,12 +475,90 @@ fn wrap_last_expression_with_some(body: &str, ir: &crate::expr::Expr) -> String 
     lines.join("\n")
 }
 
+/// A helper can observe and change fields before initialize finishes. Locals
+/// feeding a final Self literal only work when the object never escapes.
+fn constructor_needs_receiver(body: &crate::expr::Expr) -> bool {
+    use crate::expr::ExprNode;
+    if let ExprNode::Send {
+        recv: Some(recv),
+        method,
+        ..
+    } = &*body.node
+        && matches!(&*recv.node, ExprNode::SelfRef)
+        && !is_writer_name(method.as_str())
+        && method.as_str() != "after_initialize"
+        && !super::expr::is_static_method(method.as_str())
+        && super::expr::current_class_method_param_tys(method.as_str()).is_some()
+    {
+        return true;
+    }
+    let mut found = false;
+    body.node
+        .for_each_child(&mut |e| found = found || constructor_needs_receiver(e));
+    found
+}
+
+/// Seed leading parameter stores directly in the literal. In particular a
+/// generic field initialized from an argument need not implement Default.
+/// The remaining statements run in source order on the instance.
+fn constructor_seed(
+    body: &mut crate::expr::Expr,
+    params: &crate::det::HashMap<String, Ty>,
+    ivars: &[(String, Ty)],
+) -> String {
+    use super::expr::util::escape_rust_keyword;
+    use crate::expr::{ExprNode, LValue};
+    let mut inputs = crate::det::HashMap::default();
+    if let ExprNode::Seq { exprs } = &mut *body.node {
+        for expr in exprs.iter() {
+            let ExprNode::Assign {
+                target: LValue::Ivar { name },
+                value,
+            } = &*expr.node
+            else {
+                break;
+            };
+            let ExprNode::Var { name: param, .. } = &*value.node else {
+                break;
+            };
+            let Some(ty) = params.get(param.as_str()) else {
+                break;
+            };
+            if inputs.contains_key(name.as_str())
+                || !ivars.iter().any(|(n, t)| n == name.as_str() && t == ty)
+            {
+                break;
+            }
+            let arg = escape_rust_keyword(param.as_str());
+            let input = match ty {
+                t if t.is_stringish() => format!("{arg}.to_string()"),
+                t if super::expr::util::is_copy_ty(t) => arg,
+                _ => format!("{arg}.clone()"),
+            };
+            inputs.insert(name.as_str().to_string(), input);
+        }
+        exprs.drain(..inputs.len());
+    }
+    ivars
+        .iter()
+        .map(|(name, ty)| {
+            let value = inputs
+                .remove(name)
+                .unwrap_or_else(|| default_value_for_ty(ty));
+            format!("{}: {value}", escape_rust_keyword(name))
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// Emit a single instance method. `mutates_self` decides the
 /// receiver token (`&self` vs `&mut self`). `def initialize` is
 /// special-cased to `pub fn new(...) -> Self` — Rust constructors
 /// don't take a self receiver and return the constructed value.
 ///
 /// A marker field retains any type arguments absent from the stored fields.
+/// Constructors that call instance helpers allocate the receiver first;
+/// simple initializers can still build their final struct from locals.
 pub(super) fn emit_instance_method(
     m: &MethodDef,
     mutates_self: bool,
@@ -542,8 +620,21 @@ pub(super) fn emit_instance_method(
     // Option-ness from RBS to Var reads inside the body, so this is
     // the authoritative source for "is this param Option-typed".
     let param_types = collect_param_types(m);
+    let initializer = (is_init && constructor_needs_receiver(&m.body)).then(|| {
+        let mut body = m.body.clone();
+        let mut seed = constructor_seed(&mut body, &param_types, ivars);
+        if let Some(field) = marker {
+            if !seed.is_empty() {
+                seed.push_str(", ");
+            }
+            write!(seed, "{field}: std::marker::PhantomData").unwrap();
+        }
+        (seed, body)
+    });
     let (body, mut_params) = super::expr::with_iter_mut_params(|| super::expr::with_param_types(param_types, || super::expr::with_current_return_ty(return_ty.clone().filter(|_| !is_writer_name(m.name.as_str())), || super::expr::with_method_scope(&m.body, || {
-        if is_init {
+        if let Some((_, body)) = &initializer {
+            emit_expr(body)
+        } else if is_init {
             let fields: Vec<String> = ivars.iter().map(|(n, _)| n.clone()).collect();
             // Constructor mode renders field writes as `let` bindings
             // feeding the final `Self { … }` literal — a conditional
@@ -570,6 +661,39 @@ pub(super) fn emit_instance_method(
             })
         }
     }))));
+    if let Some((seed, _)) = initializer {
+        // The helper has an ordinary receiver, so assignments before and
+        // after another instance method call observe the same storage.
+        let params = render_instance_params(m, None, block_param.as_deref(), &Default::default());
+        let helper = render_instance_params(m, Some("&mut self"), block_param.as_deref(), &mut_params);
+        let mut args = m.params.iter().map(|p| super::expr::util::escape_rust_keyword(p.name.as_str()))
+            .collect::<Vec<_>>();
+        if let Some(bp) = &block_param {
+            let name = if bp.starts_with("mut f:") { "f" }
+                else { m.block_param.as_ref().map_or("f", |p| p.name.as_str()) };
+            args.push(super::expr::util::escape_rust_keyword(name));
+        }
+        let mut instance = "instance".to_string();
+        while args.contains(&instance) {
+            instance.push('_');
+        }
+        let mut init = "__rh_initialize".to_string();
+        while super::expr::current_class_method_param_tys(&init).is_some() {
+            init.push('_');
+        }
+        writeln!(out, "pub fn new{params} -> Self {{").unwrap();
+        writeln!(out, "    let mut {instance} = Self {{ {seed} }};").unwrap();
+        writeln!(out, "    {instance}.{init}({});", args.join(", ")).unwrap();
+        writeln!(out, "    {instance}\n}}\n").unwrap();
+        writeln!(out, "fn {init}{helper} {{").unwrap();
+        let mut lines = body.trim_end().trim_end_matches(';').lines().peekable();
+        while let Some(line) = lines.next() {
+            let end = if lines.peek().is_none() { ";" } else { "" };
+            writeln!(out, "    {line}{end}").unwrap();
+        }
+        out.push_str("}\n");
+        return Ok(out);
+    }
     let params = render_instance_params(m, receiver, block_param.as_deref(), &mut_params);
     let ret_clause = if is_init {
         " -> Self".to_string()
