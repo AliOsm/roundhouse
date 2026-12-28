@@ -25,7 +25,7 @@ fn lower_view(view_src: &str) -> String {
     let app = ingest_app_from_tree(tree).expect("ingest tree");
     let view = app.views.first().expect("view ingested");
     let lc = lower_view_to_library_class(view, &app);
-    format!("{:?}", lc.methods.first().expect("view method").body)
+    format!("{:?}", lc.methods().next().expect("view method").body)
 }
 
 #[test]
@@ -69,5 +69,45 @@ fn collection_form_expands_to_static_reader_loop() {
     assert!(
         !body.contains("include_blank"),
         "include_blank is behavior, not an attribute:\n{body}"
+    );
+}
+
+#[test]
+fn hyphenated_html_option_key_binds_valid_local_identifier() {
+    let body = lower_view(
+        r#"<%= form_with model: user do |f| %>
+  <%= f.select :mailing_list_mode, [ [ "No e-mails", 0 ], [ "Both", 1 ] ], {}, { disabled: user.locked?, "aria-describedby": (user.locked? ? "hint" : nil) } %>
+<% end %>
+"#,
+    );
+    assert!(
+        !body.contains("rh_aria-describedby"),
+        "hyphenated attribute key must not produce invalid local identifier:\n{body}"
+    );
+    assert!(
+        body.contains("rh_aria_describedby_mailing_list_mode"),
+        "sanitized local identifier expected:\n{body}"
+    );
+    assert!(
+        body.contains("aria-describedby"),
+        "HTML attribute name itself must remain hyphenated:\n{body}"
+    );
+}
+
+#[test]
+fn repeated_identical_option_key_reuses_binding_while_distinct_sanitized_keys_disambiguate() {
+    let body = lower_view(
+        r#"<%= form_with model: user do |f| %>
+  <%= f.select :mailing_list_mode, [ [ "No e-mails", 0 ], [ "Both", 1 ] ], { selected: user.first_mode, selected: user.last_mode }, { "aria-label": user.label_a, aria_label: user.label_b } %>
+<% end %>
+"#,
+    );
+    assert!(
+        !body.contains("rh_selected_mailing_list_mode_2"),
+        "repeated identical keys must reuse the same local so last assignment wins:\n{body}"
+    );
+    assert!(
+        body.contains("rh_aria_label_mailing_list_mode_2"),
+        "distinct keys colliding after sanitization must disambiguate:\n{body}"
     );
 }

@@ -2758,13 +2758,12 @@ fn build_params_class(spec: &ParamsSpec) -> LibraryClass {
     }
 
     LibraryClass {
-        methods,
         origin: Some(LibraryClassOrigin::ResourceParams {
             resource: spec.resource.clone(),
             fields: spec.fields.clone(),
         }),
         ..LibraryClass::new(spec.class_id.clone())
-    }
+    }.with_methods(methods)
 }
 
 /// `def initialize` — zero-arg constructor that assigns each permitted
@@ -3725,7 +3724,7 @@ end
 "#;
     crate::runtime_src::parse_library_with_rbs(source.as_bytes(), signatures, "<params_lookup>")
         .expect("typed params lookup template")
-        .into_iter().flat_map(|class| class.methods)
+        .into_iter().flat_map(|class| class.into_methods())
         .map(|mut method| {
             method.enclosing_class = Some(owner.0.clone());
             method
@@ -4710,7 +4709,7 @@ fn fn_sig(params: Vec<(Symbol, Ty)>, ret: Ty) -> Ty {
 /// — mirrors `model_to_library/row.rs::row_class_info`.
 pub fn params_class_info(lc: &LibraryClass) -> crate::analyze::ClassInfo {
     let mut info = crate::analyze::ClassInfo::default();
-    for m in &lc.methods {
+    for m in lc.methods() {
         if let Some(sig) = &m.signature {
             match m.receiver {
                 MethodReceiver::Instance => {

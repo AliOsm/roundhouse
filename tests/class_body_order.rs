@@ -93,21 +93,27 @@ fn an_added_constant_has_its_place() {
 }
 
 /// The file's `Pick` is not the class's: an `include` of the class's names what that one holds, whichever is written last.
-/// Of two the file writes, the last counts.
+/// Of two the file writes, the last counts, and `Outer::Pick` finds neither: Ruby raises a NameError.
 #[test]
 fn an_included_alias_is_the_classs_own() {
     let class = "class Outer\n  Pick = Left\n  include Pick\nend\n";
-    let of_the_file = "Pick = Right\nPick = Left\nclass Outer\n  include Pick\nend\n".to_string();
-    for outer in [format!("{class}Pick = Right\n"), format!("Pick = Right\n{class}"), of_the_file] {
+    let of_the_file = "Pick = Right\nPick = Left\nclass Outer\n  include Pick\nend\n";
+    for (outer, written, held) in [
+        (format!("{class}Pick = Right\n"), "Outer::Pick", "Left"),
+        (format!("Pick = Right\n{class}"), "Outer::Pick", "Left"),
+        (format!("{class}Pick = Right\n"), "Pick", "Right"),
+        (of_the_file.to_string(), "Pick", "Left"),
+        (of_the_file.to_string(), "Outer::Pick", "Outer::Pick"),
+    ] {
         let app = ingest(&[
             ("lib/left.rb", "module Left\n  def who = \"left\"\nend\n"),
             ("lib/right.rb", "module Right\n  def who = \"right\"\nend\n"),
             ("lib/outer.rb", &outer),
-            ("lib/other.rb", "class Other\n  include Outer::Pick\nend\n"),
+            ("lib/other.rb", &format!("class Other\n  include {written}\nend\n")),
         ]);
-        for name in ["Outer", "Other"] {
+        for (name, held) in [("Outer", "Left"), ("Other", held)] {
             let class = app.library_classes.iter().find(|c| c.name.0.as_str() == name).unwrap();
-            assert_eq!(class.includes().map(|module| module.0.as_str()).collect::<Vec<_>>(), ["Left"], "{name} of {outer}");
+            assert_eq!(class.includes().map(|module| module.0.as_str()).collect::<Vec<_>>(), [held], "{name}, {written} of {outer}");
         }
     }
 }

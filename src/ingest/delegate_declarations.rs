@@ -29,6 +29,8 @@ pub(super) struct Delegation {
     /// (`expr::SINGLETON_BODY`), so its forwarders belong on the class
     /// (`def self.<name>`) rather than instances (`def <name>`).
     pub(super) class_side: bool,
+    /// Hands on whatever it is given, as Rails' `...` does.
+    pub(super) all: bool,
 }
 
 #[derive(Default)]
@@ -57,7 +59,7 @@ enum DelegatePrefix {
 }
 
 pub(super) struct DelegateEligibility<'a> {
-    methods: &'a [MethodDef],
+    methods: &'a [&'a MethodDef],
     called_with_args: &'a CallsWithArguments,
     class_called_with_args: Option<&'a CallsWithArguments>,
     blocked_names: &'a HashSet<String>,
@@ -73,7 +75,7 @@ pub(super) struct DelegateEligibility<'a> {
 
 impl<'a> DelegateEligibility<'a> {
     pub(super) fn new(
-        methods: &'a [MethodDef],
+        methods: &'a [&'a MethodDef],
         called_with_args: &'a CallsWithArguments,
         blocked_names: &'a HashSet<String>,
         supported_target_methods: Option<&'a HashSet<(String, String, usize)>>,
@@ -264,7 +266,14 @@ impl<'a> DelegateEligibility<'a> {
             let class_shape = (!class_side && matches!(declaration.target.as_str(), "class" | "self.class"))
                 .then(|| self.class_shapes.and_then(|shapes| shapes.get(method.as_str())))
                 .flatten();
+            // Not a shape read from the class's own calls: `Flags.on(:x)` is written anywhere in the app.
+            let all = class_side
+                && is_constant_target(declaration.target.as_str())
+                && super::operator_forwarder("", method.as_str()).is_none()
+                && !matches!(method.as_str(), "!" | "~" | "+@" | "-@")
+                && !method.as_str().ends_with('=');
             let Some((block, arity)) = (match class_shape {
+                _ if all => Some((false, 0)),
                 // Not the class method's own arity for an operator or a setter: their forwarder's signature is fixed.
                 Some(shape) if super::operator_forwarder("", method.as_str()).is_some() || method.as_str().ends_with('=') => {
                     (*shape == Some(synthesized_arity(method.as_str()))).then_some((false, 0))
@@ -285,6 +294,7 @@ impl<'a> DelegateEligibility<'a> {
                 block,
                 arity,
                 class_side,
+                all,
             });
         }
         if self.supported_target_methods.is_some_and(|supported| {
@@ -397,6 +407,7 @@ pub(super) fn take_delegate_decls_from_calls<C: std::borrow::Borrow<Expr>>(
                 block,
                 arity,
                 class_side: source.class_side,
+                all: source.all,
             };
             out.retain(|d| !(d.name == aliased.name && d.class_side == aliased.class_side));
             out.push(aliased);
@@ -601,20 +612,20 @@ fn generated_name(method: &str, prefix: &DelegatePrefix, target: &str) -> String
     }
 }
 
-pub(super) fn names_called_with_arguments(
-    methods: &[MethodDef],
+pub(super) fn names_called_with_arguments<'a>(
+    methods: impl Iterator<Item = &'a MethodDef>,
     additional_method_bodies: &[Expr],
 ) -> CallsWithArguments {
     names_called_with_arguments_for(methods, MethodReceiver::Instance, additional_method_bodies)
 }
 
-pub(super) fn names_called_with_arguments_for(
-    methods: &[MethodDef],
+pub(super) fn names_called_with_arguments_for<'a>(
+    methods: impl Iterator<Item = &'a MethodDef>,
     receiver: MethodReceiver,
     additional_method_bodies: &[Expr],
 ) -> CallsWithArguments {
     let mut out = CallsWithArguments::default();
-    for method in methods.iter().filter(|method| method.receiver == receiver) {
+    for method in methods.filter(|method| method.receiver == receiver) {
         collect_calls_with_args(&method.body, &mut out);
     }
     for expr in additional_method_bodies {

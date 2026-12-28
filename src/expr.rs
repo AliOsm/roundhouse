@@ -463,11 +463,6 @@ pub struct ExprCold {
     /// when it runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub macro_step: Option<MacroStep>,
-    /// On a constant's value: the file wrote it outside any class, and the
-    /// class holding it is only its host. The class's own of the same name is
-    /// another constant, which code in the class finds first.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub file_level: bool,
 }
 
 /// The place of one statement among all that one macro call ran. A class
@@ -491,7 +486,6 @@ static EMPTY_COLD: ExprCold = ExprCold {
     query_data: false,
     keyword_splat: false,
     macro_step: None,
-    file_level: false,
 };
 
 impl ExprCold {
@@ -505,7 +499,6 @@ impl ExprCold {
             && !self.query_data
             && !self.keyword_splat
             && self.macro_step.is_none()
-            && !self.file_level
     }
 
     /// Apply `f` to the annotations in `slot` (an [`Expr::cold`] field),

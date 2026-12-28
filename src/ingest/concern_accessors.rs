@@ -160,7 +160,7 @@ pub(crate) fn unconsumed_class_side_hook_excluding(
             continue;
         }
         for class in by_name.get(&id).into_iter().flatten().copied() {
-            for method in &class.methods {
+            for method in class.methods() {
                 let intercepts_registration = app.concern_model_items.get(&id)
                     .into_iter().flatten().any(|item| {
                         matches!(item, ModelBodyItem::Unknown { expr, .. } if is_candidate(item)

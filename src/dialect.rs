@@ -1322,6 +1322,13 @@ pub enum MethodReceiver {
 
 // Library classes -------------------------------------------------------
 
+/// A class's methods as [`LibraryClass`] keeps them: only its own accessors ([`LibraryClass::methods`],
+/// [`LibraryClass::add_method`], …) reach inside, so where they are kept is decided in one place. The field
+/// itself stays public, or a literal ending in `..LibraryClass::new(name)` would not compile elsewhere.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct MethodList(Vec<MethodDef>);
+
 /// A non-model class living under `app/models/`. Surfaced by lowerings
 /// like has_many specialization (`ArticleCommentsProxy`) — the file is
 /// in the models directory but the class doesn't extend
@@ -1357,7 +1364,7 @@ pub struct LibraryClass {
     /// `MethodDef`s at ingest time (not preserved as attr declarations
     /// — surface form is sacrificed for downstream uniformity per the
     /// lowerer-first architecture).
-    pub methods: Vec<MethodDef>,
+    pub methods: MethodList,
     /// Schema columns this class stores that the DB declares NULLABLE.
     /// The slot types already say `Union{[T, Nil]}`, but that shape is
     /// not by itself a column: a framework slot like Flash's `@notice`
@@ -1401,7 +1408,7 @@ impl LibraryClass {
             is_module: false,
             parent: None,
             parent_span: Span::synthetic(),
-            methods: Vec::new(),
+            methods: MethodList::default(),
             nullable_columns: Vec::new(),
             unopened_name_segments: Vec::new(),
             origin: None,
@@ -1447,17 +1454,113 @@ impl LibraryClass {
         self.ran.insert_calls(index, calls);
     }
 
+    /// The class's methods, in the order they were added.
+    pub fn methods(&self) -> impl DoubleEndedIterator<Item = &MethodDef> + ExactSizeIterator + Clone + '_ {
+        self.methods.0.iter()
+    }
+
+    pub fn methods_mut(&mut self) -> impl DoubleEndedIterator<Item = &mut MethodDef> + ExactSizeIterator + '_ {
+        self.methods.0.iter_mut()
+    }
+
+    /// The body of each method, then the value of each constant.
+    pub fn bodies_mut(&mut self) -> impl Iterator<Item = &mut Expr> + '_ {
+        self.methods.0.iter_mut().map(|method| &mut method.body).chain(self.ran.constants_mut().map(|(_, value)| value))
+    }
+
+    pub fn has_methods(&self) -> bool {
+        self.methods().next().is_some()
+    }
+
+    pub fn method_count(&self) -> usize {
+        self.methods().count()
+    }
+
+    /// The method at `index` of [`LibraryClass::methods`].
+    pub fn method_at(&self, index: usize) -> &MethodDef {
+        self.methods().nth(index).expect("a method at the index")
+    }
+
+    pub fn method_at_mut(&mut self, index: usize) -> &mut MethodDef {
+        self.methods_mut().nth(index).expect("a method at the index")
+    }
+
+    pub fn add_method(&mut self, method: MethodDef) {
+        self.methods.0.push(method);
+    }
+
+    pub fn add_methods(&mut self, methods: impl IntoIterator<Item = MethodDef>) {
+        self.methods.0.extend(methods);
+    }
+
+    /// `methods`, ahead of those the class has.
+    pub fn prepend_methods(&mut self, methods: impl IntoIterator<Item = MethodDef>) {
+        self.methods.0.splice(0..0, methods);
+    }
+
+    /// Drops the methods `keep` refuses.
+    pub fn retain_methods(&mut self, keep: impl FnMut(&MethodDef) -> bool) {
+        self.methods.0.retain(keep);
+    }
+
+    /// Removes the methods `taken` picks, and gives them.
+    pub fn extract_methods(&mut self, taken: impl FnMut(&mut MethodDef) -> bool) -> Vec<MethodDef> {
+        self.methods.0.extract_if(.., taken).collect()
+    }
+
+    /// Removes every method, and gives them.
+    pub fn take_methods(&mut self) -> Vec<MethodDef> {
+        std::mem::take(&mut self.methods.0)
+    }
+
+    /// The methods of a class given up for them.
+    pub fn into_methods(self) -> Vec<MethodDef> {
+        self.methods.0
+    }
+
+    pub fn set_methods(&mut self, methods: Vec<MethodDef>) {
+        self.methods.0 = methods;
+    }
+
+    /// For what changes the methods as a list.
+    pub fn edit_methods<R>(&mut self, edit: impl FnOnce(&mut Vec<MethodDef>) -> R) -> R {
+        edit(&mut self.methods.0)
+    }
+
+    /// The class with `methods` added: what a literal ends with.
+    pub fn with_methods(mut self, methods: impl IntoIterator<Item = MethodDef>) -> Self {
+        self.add_methods(methods);
+        self
+    }
+
     /// The class's constants, each a name and its value, in run order.
     pub fn constants(&self) -> impl DoubleEndedIterator<Item = &(Symbol, Expr)> + Clone + '_ {
         self.ran.constants()
     }
 
-    /// The constants the file wrote outside the class (`ExprCold::file_level`),
-    /// then the class's own, each in run order: of one name, the last is the
-    /// one the class's code finds.
-    pub fn constants_own_last(&self) -> impl Iterator<Item = &(Symbol, Expr)> + '_ {
-        let of = |file: bool| self.constants().filter(move |(_, value)| value.cold().file_level == file);
-        of(true).chain(of(false))
+    /// The constants that are the class's own (`Outer::LIMIT`), without the top-level ones it only hosts.
+    pub fn own_constants(&self) -> impl DoubleEndedIterator<Item = &(Symbol, Expr)> + Clone + '_ {
+        self.ran.own_constants()
+    }
+
+    /// The top-level constants (`::LIMIT`) the class only hosts.
+    pub fn hosted_constants(&self) -> impl DoubleEndedIterator<Item = &(Symbol, Expr)> + Clone + '_ {
+        self.ran.hosted_constants()
+    }
+
+    /// Whether `constant`, one of [`LibraryClass::constants`], is a top-level one.
+    pub fn hosts(&self, constant: &(Symbol, Expr)) -> bool {
+        self.hosted_constants().any(|hosted| std::ptr::eq(hosted, constant))
+    }
+
+    /// Each constant's value by the full name Ruby gives it: `Outer::LIMIT` for the class's own, `LIMIT` for a
+    /// top-level one it hosts.
+    pub fn constants_by_full_name(&self) -> impl Iterator<Item = (String, &Expr)> + '_ {
+        self.constants().map(|constant| {
+            let (name, value) = constant;
+            let full = if self.hosts(constant) { name.as_str().to_string() } else { format!("{}::{name}", self.name.0) };
+            (full, value)
+        })
     }
 
     pub fn constants_mut(&mut self) -> impl DoubleEndedIterator<Item = &mut (Symbol, Expr)> + '_ {
@@ -1603,8 +1706,8 @@ impl LibraryClass {
         std::iter::once(self.parent_span)
             .chain(self.include_spans().copied())
             .chain(self.constants().map(|(_, v)| v.span))
-            .chain(self.methods.iter().map(|m| m.name_span))
-            .chain(self.methods.iter().map(|m| m.body.span))
+            .chain(self.methods().map(|m| m.name_span))
+            .chain(self.methods().map(|m| m.body.span))
             .chain(self.ran.variables().map(|e| e.span))
             .chain(self.ran.calls().map(|c| c.span))
             .find(|s| !s.is_synthetic())
@@ -1633,10 +1736,6 @@ impl LibraryClass {
             Some(LibraryClassOrigin::DataDefine { superclass_of, .. }) => superclass_of.as_ref(),
             _ => None,
         }
-    }
-
-    pub(crate) fn data_class_constant(&self, index: usize) -> bool {
-        matches!(&self.origin, Some(LibraryClassOrigin::DataDefine { class_constant_start: Some(start), .. }) if index >= *start)
     }
 
     pub(crate) fn data_constructor_visibility(&self) -> Option<Span> {
@@ -1784,8 +1883,6 @@ pub enum LibraryClassOrigin {
     DataDefine {
         members: Vec<Symbol>,
         span: Span,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        class_constant_start: Option<usize>,
         /// The full path of `X` when this is the generated base of a
         /// `class X < Data.define(:a, :b)`, as `StructSuperclass`'s `owner`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3000,7 +3097,7 @@ impl TestModule {
         self.inner_classes
             .iter()
             .filter(|lc| lc.is_module && self.includes.contains(&lc.name))
-            .flat_map(|lc| lc.methods.iter())
+            .flat_map(|lc| lc.methods())
             .filter(|m| m.receiver == MethodReceiver::Instance)
             .map(|m| &m.name)
     }

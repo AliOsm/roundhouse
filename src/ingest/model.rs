@@ -1332,6 +1332,15 @@ fn expand_broadcasts_refreshes(
         })
     };
     let make_commit = |hook: &str, method: &str, target_expr: Expr, comments: Vec<Comment>| {
+        let suppressed = mk(ExprNode::Send {
+            recv: Some(mk(ExprNode::Const {
+                path: vec![Symbol::from("ActiveRecord"), Symbol::from("Base")],
+            })),
+            method: Symbol::from("suppressing_turbo_broadcasts?"),
+            args: Vec::new(),
+            block: None,
+            parenthesized: false,
+        });
         let broadcast_call = mk(ExprNode::Send {
             recv: Some(streams_channel()),
             method: Symbol::from(method),
@@ -1339,13 +1348,18 @@ fn expand_broadcasts_refreshes(
             block: None,
             parenthesized: true,
         });
+        let guarded_call = mk(ExprNode::If {
+            cond: suppressed,
+            then_branch: mk(ExprNode::Lit { value: Literal::Nil }),
+            else_branch: broadcast_call,
+        });
         let block = mk(ExprNode::Lambda {
             params: Vec::new(),
             rest_param: None,
             extra_params: Vec::new(),
             block_param: None,
             block_locals: Vec::new(),
-            body: broadcast_call,
+            body: guarded_call,
             block_style: crate::expr::BlockStyle::Brace,
         });
         ModelBodyItem::Unknown {
@@ -7564,10 +7578,10 @@ fn parse_association(
                 "primary_key" => {
                     primary_key = string_value(&value).or_else(|| symbol_value(&value))
                 }
-                "through" => through = symbol_value(&value),
+                "through" => through = symbol_or_string_value(&value),
                 // A name only: `inverse_of: false` (or `nil`) derives nothing.
                 "inverse_of" => inverse_of = symbol_value(&value).or_else(|| string_value(&value)),
-                "source" => source = symbol_value(&value),
+                "source" => source = symbol_or_string_value(&value),
                 "source_type" => source_type = string_value(&value).map(|s| s.trim_start_matches("::").to_string()),
                 "dependent" => {
                     dependent = symbol_value(&value).and_then(|s| dependent_from_sym(&s))
@@ -7620,7 +7634,7 @@ fn parse_association(
                         "the type column of this association is not modelled",
                     ));
                 }
-                "as" => as_interface = symbol_value(&value),
+                "as" => as_interface = symbol_or_string_value(&value),
                 "autosave" => autosave = bool_value(&value),
                 // A has_one's `validate: true` (`HasOne::validate`); any
                 // other association's `validate:` stays reported below.
@@ -8101,7 +8115,8 @@ fn ty_of_column(t: &ColumnType) -> Ty {
         // boundary (`RoundhouseJsonColumn`); analysis uses the deliberate gradual
         // type. A `has_json` declaration adds its stronger per-key schema
         // separately in `lower::has_json`.
-        ColumnType::Json | ColumnType::Jsonb => Ty::Untyped,
+        // An hstore is read through the same boundary, a Hash of Strings or nil.
+        ColumnType::Json | ColumnType::Jsonb | ColumnType::Hstore => Ty::Untyped,
         ColumnType::Uuid => Ty::Str,
         // Rails casts a PostgreSQL interval to ActiveSupport::Duration.
         // Storage stays text (`lower::model_to_library::ty_of_column`).

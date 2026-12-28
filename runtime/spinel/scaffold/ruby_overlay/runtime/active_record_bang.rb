@@ -1743,7 +1743,7 @@ module ActiveRecord
         next if enums.include?(col_sym)
         if col_types
           ct = col_types[col_sym]
-          next if ct == :json || ct == :jsonb || ct == :binary || ct == :decimal
+          next if ct == :json || ct == :jsonb || ct == :hstore || ct == :binary || ct == :decimal
         end
         out[col_str] = [idx, kind, spec[1], col_sym].freeze
       end
@@ -1874,6 +1874,7 @@ module ActiveRecord
       end
       @__before_last_save = previous
       @__last_saved_attributes = _attributes_snapshot
+      _reread_held_columns
       @__rh_raw_row = nil
       @__rh_raw_cols = nil
       @__touched_updated_at = nil
@@ -1895,6 +1896,26 @@ module ActiveRecord
 
     def attribute_was(name)
       key = name.to_s
+      if @__rh_has_singleton_override.nil? && self.class._rh_default_changes_to_save?
+        previous = _dirty_baseline
+        if previous.nil?
+          defaults = self.class._new_record_defaults_snapshot
+          if defaults.key?(key)
+            val = defaults[key]
+            if val == ""
+              cur = self[key]
+              val = (!cur.nil? && cur != "") || (!@__forced_changes.nil? && @__forced_changes.include?(key)) ? nil : cur
+            end
+            val = @__touched_updated_at if key == "updated_at" && !@__touched_updated_at.nil?
+            return _cast_dirty_temporal(key, val)
+          end
+        elsif previous.key?(key)
+          prev = previous[key]
+          prev = prev.decode if defined?(RoundhouseJsonColumn::RawBaseline) && prev.is_a?(RoundhouseJsonColumn::RawBaseline)
+          prev = @__touched_updated_at if key == "updated_at" && !@__touched_updated_at.nil?
+          return _cast_dirty_temporal(key, prev)
+        end
+      end
       pair = changes_to_save[key]
       _cast_dirty_temporal(key, pair.nil? ? attributes[key] : pair[0])
     end
@@ -1966,6 +1987,12 @@ module ActiveRecord
         sql_type = type_raw.to_s.downcase
         val = if sql_type.end_with?("[]")
           unquoted == "{}" ? [] : next
+        elsif ctype == :hstore || sql_type == "hstore" || sql_type.end_with?(".hstore")
+          begin
+            RoundhouseJsonColumn.load_hstore(unquoted)
+          rescue ArgumentError
+            unquoted
+          end
         elsif ctype == :boolean || sql_type.include?("bool")
           !%w[0 false f off no].include?(unquoted.downcase)
         elsif ctype == :integer || sql_type.include?("int")
@@ -1988,14 +2015,14 @@ module ActiveRecord
       {}
     end
 
-    # Bulk-insert / upsert SQL serialization: pass Arrays through `encode_written`
-    # first (for PG array columns), a String through the column's type as the
+    # Bulk-insert / upsert SQL serialization: pass Arrays, Hashes and `ActionController::Parameters` through
+    # `encode_written` first (for PG array and hstore columns), a String through the column's type as the
     # shared body does, then JSON-encode remaining Hash/Array values (JSON /
     # `serialize ..., coder: JSON` columns) so `insert_all` writes valid JSON
     # instead of Ruby's `Hash#to_s` / `Array#to_s`.
     def self._written_sql(column, value)
       return value.to_s if value.is_a?(Arel::Nodes::SqlLiteral)
-      value = encode_written(column, value) if value.is_a?(Array)
+      value = encode_written(column, value) if value.is_a?(Array) || value.is_a?(Hash) || value.respond_to?(:to_unsafe_h)
       scale = schema_decimal_scales[column.to_sym]
       return ActiveRecord.adapter.escape_value(ActiveSupport.cast_decimal_to_scale(value, scale)) unless scale.nil? || value.nil?
       return _written_text_sql(column.to_sym, value) if value.is_a?(String)
@@ -3861,6 +3888,7 @@ module ActiveRecord
 
       def deserialize(value)
         return nil if value.nil?
+        return value.is_a?(::String) ? RoundhouseJsonColumn.load_hstore(value) : value if @type == :hstore
         if json_encoded?
           return value.is_a?(::String) ? RoundhouseJsonColumn.load(value) : value
         end
@@ -4202,6 +4230,8 @@ module RoundhouseJsonColumn
         RoundhouseJsonColumn.load(@raw)
       when :load_store
         RoundhouseJsonColumn.load_store(@raw)
+      when :load_hstore
+        RoundhouseJsonColumn.load_hstore(@raw)
       when :load_coded
         RoundhouseJsonColumn.load_coded(@coder, @raw)
       when :decrypt
@@ -4237,6 +4267,18 @@ module RoundhouseJsonColumn
 
   def self.raw_store_baseline(raw)
     RawBaseline.new(raw, :load_store)
+  end
+
+  # `runtime/hstore_column`'s, given what a controller has: Rails writes the pairs of an `ActionController::Parameters`.
+  module HstoreParameters
+    def dump_hstore(value)
+      super(value.respond_to?(:to_unsafe_h) ? value.to_unsafe_h : value)
+    end
+  end
+  singleton_class.prepend(HstoreParameters)
+
+  def self.raw_hstore_baseline(raw)
+    raw.nil? ? nil : RawBaseline.new(raw, :load_hstore)
   end
 
   def self.raw_coded_baseline(coder, raw)

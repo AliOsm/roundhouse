@@ -354,6 +354,9 @@ pub enum ColumnType {
     /// `t.jsonb` — distinct from `t.json` for faithful PostgreSQL schema
     /// round-trips. Both JSON variants share serialized-text model storage.
     Jsonb,
+    /// `t.hstore`: PostgreSQL's Hash of Strings, each value a String or nil. Stored as the text PostgreSQL prints
+    /// (`"a"=>"1", "b"=>NULL`), TEXT on SQLite.
+    Hstore,
     /// `t.uuid` — a Postgres `uuid` column. SQLite has no uuid type, so
     /// storage is TEXT (the 36-char canonical form); typing is a String.
     /// Not modeled as `String` at ingest so a schema round-trip and a
@@ -369,7 +372,7 @@ pub enum ColumnType {
 
 impl ColumnType {
     pub(crate) fn stores_sql_literal_default_as_text(&self) -> bool {
-        matches!(self, Self::String { .. } | Self::Text | Self::Json | Self::Jsonb | Self::Uuid)
+        matches!(self, Self::String { .. } | Self::Text | Self::Json | Self::Jsonb | Self::Hstore | Self::Uuid)
     }
 }
 

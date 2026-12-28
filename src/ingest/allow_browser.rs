@@ -91,7 +91,7 @@ pub fn lower_allow_browser(app: &mut crate::App) {
         });
         let methods = match parsed {
             Ok(classes) if diags.is_empty() => {
-                classes.into_iter().flat_map(|c| c.methods).collect()
+                classes.into_iter().flat_map(|c| c.into_methods()).collect()
             }
             Ok(_) => {
                 super::survey::record_synthesis_failure(
@@ -110,7 +110,7 @@ pub fn lower_allow_browser(app: &mut crate::App) {
         concern_filters.push((lc.name.clone(), filter(&gate, "allow_browser")));
     }
     for (i, methods) in generated {
-        app.library_classes[i].methods.extend(methods);
+        app.library_classes[i].add_methods(methods);
     }
     for (module, f) in concern_filters {
         app.concern_filters.entry(module).or_default().push(f);

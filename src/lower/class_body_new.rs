@@ -86,7 +86,7 @@ pub fn apply_class_body_new_lowering(app: &mut App) -> Vec<Diagnostic> {
     // visibility. Native Data resolves the implicit receiver itself.
     let data_classes: crate::det::HashSet<String> = app.library_classes.iter()
         .filter(|lc| lc.data_define().is_some() && (lc.data_constructor_visibility().is_some()
-            || lc.methods.iter().any(|m| m.receiver == MethodReceiver::Class && m.name.as_str() == "new"
+            || lc.methods().any(|m| m.receiver == MethodReceiver::Class && m.name.as_str() == "new"
                 && m.visibility != crate::dialect::MethodVisibility::Public)))
         .map(|lc| lc.name.0.as_str().to_string()).collect();
 
@@ -141,9 +141,10 @@ pub fn apply_class_body_new_lowering(app: &mut App) -> Vec<Diagnostic> {
                 rewrite(value, &owner);
             }
         }
-        for m in &mut lc.methods {
+        let is_module = lc.is_module;
+        for m in lc.methods_mut() {
             if matches!(m.receiver, MethodReceiver::Class) {
-                rewrite(&mut m.body, &owner);
+                rewrite_method(&mut m.body, &owner, is_module);
             }
         }
     }
@@ -218,7 +219,7 @@ fn monomorphize_subclassed(
         if !subclassed.contains(owner.as_str()) || data_classes.contains(owner.as_str()) {
             continue;
         }
-        for m in &lc.methods {
+        for m in lc.methods() {
             if !matches!(m.receiver, MethodReceiver::Class) || !constructs(&m.body) {
                 continue;
             }
@@ -228,8 +229,8 @@ fn monomorphize_subclassed(
 
     for (idx, mut method) in planned {
         let dest = app.library_classes[idx].name.0.as_str().to_string();
-        rewrite(&mut method.body, &dest);
-        app.library_classes[idx].methods.push(method);
+        rewrite_method(&mut method.body, &dest, false);
+        app.library_classes[idx].add_method(method);
     }
 
     diags
@@ -252,7 +253,7 @@ fn plan_copies(
     let Some(kids) = children.get(owner) else { return };
     for kid in kids {
         let Some(&i) = index.get(kid.as_str()) else { continue };
-        let shadows = classes[i].methods.iter().any(|m| {
+        let shadows = classes[i].methods().any(|m| {
             matches!(m.receiver, MethodReceiver::Class) && m.name == method.name
         });
         if shadows {
@@ -307,9 +308,22 @@ fn subclassed_names(app: &App) -> crate::det::HashSet<String> {
 }
 
 fn rewrite(expr: &mut Expr, owner: &str) {
-    expr.node.for_each_child_mut(&mut |c| rewrite(c, owner));
-    let ExprNode::Send { recv: recv @ None, method, .. } = &mut *expr.node else { return };
+    bind(expr, owner, false);
+}
+
+/// `rewrite` for a class-side method, whose `new(...)` stays bare in a class.
+fn rewrite_method(expr: &mut Expr, owner: &str, is_module: bool) {
+    bind(expr, owner, !is_module);
+}
+
+fn bind(expr: &mut Expr, owner: &str, keep_packets: bool) {
+    expr.node.for_each_child_mut(&mut |c| bind(c, owner, keep_packets));
+    let ExprNode::Send { recv: recv @ None, method, args, .. } = &mut *expr.node else { return };
     if method.as_str() != "new" {
+        return;
+    }
+    // Not `Owner.new(...)`: Spinel refuses it for a class with no initialize (matz/spinel#20118). Drop this once the pin has the fix.
+    if keep_packets && args.iter().any(|a| matches!(&*a.node, ExprNode::ForwardArgs)) {
         return;
     }
     let span = expr.span;
