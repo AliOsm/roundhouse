@@ -1452,12 +1452,29 @@ impl LibraryClass {
         self.ran.constants()
     }
 
-    /// The constants the file wrote outside the class (`ExprCold::file_level`),
-    /// then the class's own, each in run order: of one name, the last is the
-    /// one the class's code finds.
-    pub fn constants_own_last(&self) -> impl Iterator<Item = &(Symbol, Expr)> + '_ {
-        let of = |file: bool| self.constants().filter(move |(_, value)| value.cold().file_level == file);
-        of(true).chain(of(false))
+    /// The constants that are the class's own (`Outer::LIMIT`), without the top-level ones it only hosts.
+    pub fn own_constants(&self) -> impl DoubleEndedIterator<Item = &(Symbol, Expr)> + Clone + '_ {
+        self.ran.own_constants()
+    }
+
+    /// The top-level constants (`::LIMIT`) the class only hosts.
+    pub fn hosted_constants(&self) -> impl DoubleEndedIterator<Item = &(Symbol, Expr)> + Clone + '_ {
+        self.ran.hosted_constants()
+    }
+
+    /// Whether `constant`, one of [`LibraryClass::constants`], is a top-level one.
+    pub fn hosts(&self, constant: &(Symbol, Expr)) -> bool {
+        self.hosted_constants().any(|hosted| std::ptr::eq(hosted, constant))
+    }
+
+    /// Each constant's value by the full name Ruby gives it: `Outer::LIMIT` for the class's own, `LIMIT` for a
+    /// top-level one it hosts.
+    pub fn constants_by_full_name(&self) -> impl Iterator<Item = (String, &Expr)> + '_ {
+        self.constants().map(|constant| {
+            let (name, value) = constant;
+            let full = if self.hosts(constant) { name.as_str().to_string() } else { format!("{}::{name}", self.name.0) };
+            (full, value)
+        })
     }
 
     pub fn constants_mut(&mut self) -> impl DoubleEndedIterator<Item = &mut (Symbol, Expr)> + '_ {
@@ -1635,10 +1652,6 @@ impl LibraryClass {
         }
     }
 
-    pub(crate) fn data_class_constant(&self, index: usize) -> bool {
-        matches!(&self.origin, Some(LibraryClassOrigin::DataDefine { class_constant_start: Some(start), .. }) if index >= *start)
-    }
-
     pub(crate) fn data_constructor_visibility(&self) -> Option<Span> {
         self.data_define()?;
         self.ran.calls().find(|call| {
@@ -1784,8 +1797,6 @@ pub enum LibraryClassOrigin {
     DataDefine {
         members: Vec<Symbol>,
         span: Span,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        class_constant_start: Option<usize>,
         /// The full path of `X` when this is the generated base of a
         /// `class X < Data.define(:a, :b)`, as `StructSuperclass`'s `owner`.
         #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -80,8 +80,7 @@ pub(super) fn lower_dry_initializers(app: &mut App, sources: &[crate::span::Sour
         .iter()
         .flat_map(|lc| {
             std::iter::once(lc.name.0.as_str().to_string()).chain(
-                lc.constants()
-                    .map(move |(n, _)| format!("{}::{}", lc.name.0.as_str(), n.as_str())),
+                lc.constants_by_full_name().map(|(name, _)| name),
             )
         })
         .collect();
@@ -96,8 +95,7 @@ pub(super) fn lower_dry_initializers(app: &mut App, sources: &[crate::span::Sour
         .library_classes
         .iter()
         .flat_map(|lc| {
-            lc.constants()
-                .map(move |(n, v)| (format!("{}::{}", lc.name.0.as_str(), n.as_str()), v.clone()))
+            lc.constants_by_full_name().map(|(name, value)| (name, value.clone()))
         })
         .collect();
     // Only a struct lowered by `ingest::dry_struct` can be built here.

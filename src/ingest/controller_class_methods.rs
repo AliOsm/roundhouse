@@ -108,7 +108,7 @@ pub(super) fn splice(app: &mut App, carriers: &[ConcernClassMethodSpans]) {
             }
             for method in methods.iter().filter(|m| wanted.contains(&m.name)) {
                 if taken.insert(method.name.clone()) {
-                    let mut method = concern_class_method_copy(method, concern, consts);
+                    let mut method = concern_class_method_copy(method, consts);
                     fold_unwritten_ivars(&mut method.body, &written);
                     added.push(ControllerBodyItem::ClassMethod {
                         method,

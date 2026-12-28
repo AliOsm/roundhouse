@@ -365,8 +365,8 @@ fn store_namespace(
 fn store_bindings(app: &crate::App) -> StoreBindings {
     let mut bindings = StoreBindings::new();
     for class in &app.library_classes {
-        for (name, value) in class.constants() {
-            bindings.entry(format!("{}::{}", class.name.0.as_str(), name.as_str())).or_default().push(value.clone());
+        for (name, value) in class.constants_by_full_name() {
+            bindings.entry(name).or_default().push(value.clone());
         }
     }
     for controller in &app.controllers {
@@ -1067,9 +1067,9 @@ impl<'a> HandlerEnv<'a> {
             for (_, value) in class.constants() {
                 collect_scope_locals(value, &mut locals);
             }
-            for (name, value) in class.constants() {
+            for (name, value) in class.constants_by_full_name() {
                 bindings
-                    .entry(format!("{}::{}", class.name.0.as_str(), name.as_str()))
+                    .entry(name)
                     .or_default()
                     .push(HandlerBinding {
                         owner: class.name.clone(),

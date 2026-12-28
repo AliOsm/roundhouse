@@ -22830,6 +22830,8 @@ mod include_source_gem;
 mod include_argument_order;
 #[path = "emit_and_run/hook_extend_order.rs"]
 mod hook_extend_order;
+#[path = "emit_and_run/top_level_constants.rs"]
+mod top_level_constants;
 #[path = "emit_and_run/generated_constant_order.rs"]
 mod generated_constant_order;
 #[path = "emit_and_run/controller_surface.rs"]

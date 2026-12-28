@@ -209,7 +209,7 @@ pub(super) fn lower_dry_validation(
         .library_classes
         .iter()
         .flat_map(|lc| {
-            lc.constants().map(move |(n, v)| (format!("{}::{}", lc.name.0.as_str(), n.as_str()), v.clone()))
+            lc.constants_by_full_name().map(|(name, value)| (name, value.clone()))
         })
         .collect();
     let classes: HashSet<String> = app
@@ -373,7 +373,7 @@ pub(super) fn lower_dry_validation(
         match &schemas[full] {
             Ok(schema) => {
                 let (owner, constant) = full.rsplit_once("::").unwrap_or(("", full));
-                let class = format!("{owner}::DrySchema{constant}");
+                let class = if owner.is_empty() { format!("DrySchema{constant}") } else { format!("{owner}::DrySchema{constant}") };
                 let messages = Messages::new(&Config::default(), None, read_file, "dry_schema");
                 schema_classes.push((full.clone(), class.clone(), schema_source(&class, schema, &messages, &mut used)));
             }
@@ -413,13 +413,16 @@ pub(super) fn lower_dry_validation(
         any = true;
     }
     for (constant, class, source) in &schema_classes {
-        let (owner, local) = constant.rsplit_once("::").unwrap_or(("", constant));
         let Some(mut classes) = parse_classes(source) else { continue };
-        let Some(holder) = app.library_classes.iter_mut().find(|lc| lc.name.0.as_str() == owner) else { continue };
-        let Some(slot) = holder.constants_mut().find(|(n, _)| n.as_str() == local) else { continue };
+        // Not by the constant's owner: a top-level one is held by the class its file hosts it on.
+        let Some((holder, span)) = app.library_classes.iter_mut().find_map(|lc| {
+            let span = lc.constants_by_full_name().find(|(name, _)| name == constant)?.1.span;
+            Some((lc, span))
+        }) else { continue };
+        let Some((_, value)) = holder.constants_mut().find(|(_, value)| value.span == span) else { continue };
         let Some(mut instance) = parse_expr(&format!("::{class}.new")) else { continue };
-        instance.span = slot.1.span;
-        slot.1 = instance;
+        instance.span = span;
+        *value = instance;
         for c in &mut classes {
             c.name = ClassId(Symbol::from(class.as_str()));
             c.origin = Some(LibraryClassOrigin::DryValidation);

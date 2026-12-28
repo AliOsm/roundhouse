@@ -1997,10 +1997,11 @@ pub(super) fn js_library_class(
     // resolves (#1223). Only a literal value TS renders as written is
     // declared; a constant whose name a static method or field also
     // takes is left out, as is any other value.
-    // Of two fields of one name, the last is read.
-    for (name, value) in class.constants_own_last() {
+    // A top-level constant the class hosts is its module's
+    // (`library::top_level_constant_decls`).
+    for (name, value) in class.own_constants() {
         let Some(literal) = declarable_constant_value(value) else {
-            report_undeclared_constant(class, name, value.span, "finds nothing", "its value is not a literal TypeScript renders as written (a constant read, a call, `Struct.new`)");
+            report_undeclared_constant(class, &format!("{}::{name}", class.name.0), value.span, "finds nothing", NOT_A_LITERAL);
             continue;
         };
         // Only a static member collides: TypeScript keeps a class's static
@@ -2011,7 +2012,7 @@ pub(super) fn js_library_class(
         {
             report_undeclared_constant(
                 class,
-                name,
+                &format!("{}::{name}", class.name.0),
                 value.span,
                 "reaches the class's static method or field of that name instead",
                 "a static member for the constant would collide with it",
@@ -2246,13 +2247,15 @@ fn memoized_literals(
     out
 }
 
-/// A class-body constant the TypeScript emit leaves out, reported as a
-/// gap: a `Klass.NAME` read finds no such member, or (`reaches`) the
-/// static member that took the name. The runtime's own classes (an
-/// `origin`) are not reported.
+const NOT_A_LITERAL: &str = "its value is not a literal TypeScript renders as written (a constant read, a call, `Struct.new`)";
+
+/// A constant (`Klass::NAME`, or a top-level `NAME`) the TypeScript emit
+/// leaves out, reported as a gap: a read finds nothing of that name, or
+/// (`reaches`) the static member that took it. The runtime's own classes
+/// (an `origin`) are not reported.
 fn report_undeclared_constant(
     class: &crate::dialect::LibraryClass,
-    name: &crate::ident::Symbol,
+    name: &str,
     span: crate::span::Span,
     reaches: &str,
     why: &str,
@@ -2260,16 +2263,16 @@ fn report_undeclared_constant(
     if class.origin.is_some() {
         return;
     }
-    let owner = class.name.0.as_str();
+    // As TypeScript spells it: the class by its last segment.
+    let read = match name.rsplit_once("::") {
+        Some((owner, leaf)) => format!("{}.{leaf}", owner.rsplit("::").next().unwrap_or(owner)),
+        None => name.to_string(),
+    };
     let mut d = crate::diagnostic::Diagnostic::unsupported(
         span,
         Some(crate::ident::Symbol::from("typescript")),
-        format!("constant {owner}::{}", name.as_str()),
-        format!(
-            "`{owner}::{name}` is not declared in the typescript emit, so a `{}.{name}` read {reaches}: {why}",
-            owner.rsplit("::").next().unwrap_or(owner),
-            name = name.as_str(),
-        ),
+        format!("constant {name}"),
+        format!("`{name}` is not declared in the typescript emit, so a `{read}` read {reaches}: {why}"),
     );
     d.severity = crate::diagnostic::Severity::Warning;
     crate::emit::diagnostics::push(d);

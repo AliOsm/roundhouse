@@ -1907,9 +1907,7 @@ impl AppConstants {
         classes.extend(app.controllers.iter().map(|controller| controller.name.0.as_str().to_string()));
         classes.extend(app.library_classes.iter().map(|class| class.name.0.as_str().to_string()));
         for class in app.library_classes.iter().chain(app.rails_application.iter()) {
-            for (name, _) in class.constants() {
-                values.insert(format!("{}::{}", class.name.0.as_str(), name.as_str()));
-            }
+            values.extend(class.constants_by_full_name().map(|(name, _)| name));
         }
         for model in &app.models {
             for item in &model.body {

@@ -3673,12 +3673,8 @@ fn within_namespaces(block: String, parent: &str, child: &str, classes: &[Librar
 }
 
 fn program_writes_constant<'a>(name: &str, classes: impl IntoIterator<Item = &'a LibraryClass>) -> bool {
-    let (owner, last) = name.rsplit_once("::").unwrap_or(("", name));
     classes.into_iter().any(|class| {
-        class.constants().any(|(constant, _)| {
-            (class.name.0.as_str() == owner && constant.as_str() == last)
-                || (class.is_file_constants() && constant.as_str() == name)
-        })
+        class.constants_by_full_name().any(|(constant, _)| constant == name)
     })
 }
 
@@ -3686,14 +3682,14 @@ fn program_writes_constant_in(name: &str, app: &App, classes: ClassScope<'_>) ->
     let (owner, last) = name.rsplit_once("::").unwrap_or(("", name));
     if library_classes_named(owner, app, classes)
         .iter()
-        .any(|class| class.constants().any(|(constant, _)| constant.as_str() == last))
+        .any(|class| class.own_constants().any(|(constant, _)| constant.as_str() == last))
     {
         return true;
     }
     if !std::ptr::eq(classes.base, app.library_classes.as_slice())
         && library_classes_named(owner, app, ClassScope::from_slice(&app.library_classes))
             .iter()
-            .any(|class| class.constants().any(|(constant, _)| constant.as_str() == last))
+            .any(|class| class.own_constants().any(|(constant, _)| constant.as_str() == last))
     {
         return true;
     }
@@ -14753,12 +14749,18 @@ pub(crate) fn apply_constant_rooting(
         .iter()
         .chain(lcs.iter())
         .flat_map(|c| {
-            c.constants()
+            c.constants_by_full_name()
                 .filter(|(_, value)| value.decisions & crate::expr::SINGLETON_BODY == 0)
-                .map(|(constant, _)| format!("{}::{constant}", c.name.0))
+                .map(|(constant, _)| constant)
         })
         .collect();
     let known_value = |n: &str| value_names.contains(n);
+    let hosted: crate::det::HashSet<Symbol> = app
+        .library_classes
+        .iter()
+        .chain(lcs.iter())
+        .flat_map(|c| c.hosted_constants().map(|(constant, _)| constant.clone()))
+        .collect();
     // A top-level path the app defines, counting a namespace it only
     // opens on the way to a class: `module Audit; module Events; class
     // Item` gives `Audit::Events` no record of its own, yet a template's
@@ -14819,12 +14821,40 @@ pub(crate) fn apply_constant_rooting(
             .filter(|seg| !value_names.contains(&format!("{name}::{seg}")))
             .cloned()
             .collect();
+        // Analysis spells a read of an enclosing class's constant in full, so
+        // one still bare is of the top level, where the emit's nesting puts
+        // that class's constant of the same name in its way.
+        let hidden: crate::det::HashSet<Symbol> = hosted
+            .iter()
+            .filter(|constant| prefixes.iter().any(|p| known_value(&format!("{p}::{constant}"))))
+            .cloned()
+            .collect();
         for m in &mut lc.methods {
             root_shadowed_constants(&mut m.body, name, &shadowing, &unopened, &prefixes, &known, &known_value, &top_level);
             for default in m.params.iter_mut().filter_map(|p| p.default.as_mut()) {
                 root_shadowed_constants(default, name, &shadowing, &unopened, &prefixes, &known, &known_value, &top_level);
             }
         }
+        if hidden.is_empty() {
+            continue;
+        }
+        for m in &mut lc.methods {
+            root_named(&mut m.body, &hidden);
+            m.params.iter_mut().filter_map(|p| p.default.as_mut()).for_each(|default| root_named(default, &hidden));
+        }
+        lc.constants_mut().for_each(|(_, value)| root_named(value, &hidden));
+        lc.ran.held_mut().for_each(|statement| root_named(statement, &hidden));
+    }
+}
+
+/// Writes each bare read of one of `names` as a read from the top level.
+fn root_named(expr: &mut Expr, names: &crate::det::HashSet<Symbol>) {
+    expr.node.for_each_child_mut(&mut |child| root_named(child, names));
+    if let ExprNode::Const { path } = &mut *expr.node
+        && let [name] = path.as_mut_slice()
+        && names.contains(name)
+    {
+        *name = Symbol::from(format!("::{name}"));
     }
 }
 
@@ -15787,7 +15817,7 @@ fn emit_library_class_decl_inner(
     }
 
     // A constant whose initializer runs this class's own methods at load
-    // time (see `partition_deferred_constants`) drags those method
+    // time (see `deferred_constants`) drags those method
     // bodies' constant refs into LOAD time with it — `Sound::BUILTIN`
     // calls `initialize`, which reads `Sound::Image`. Those refs would
     // otherwise be classified body-only and left to the aggregator.
@@ -15847,14 +15877,13 @@ fn emit_library_class_decl_inner(
             || !in_place_freezes.is_empty()
             || (lc.data_define().is_some() && lc.has_constants()))
         && !app.controllers.iter().any(|controller| controller.name == lc.name);
-    // By number, as `eager` and `deferred` name them.
-    let constants: Vec<&(Symbol, Expr)> = lc.constants().collect();
-    let (mut eager, mut deferred, initializers_call_self) = partition_deferred_constants(lc);
+    let (mut deferred, initializers_call_self) = deferred_constants(lc);
     let load_time_bodies = !deferred.is_empty();
     if ordered_body {
-        eager = (0..lc.constant_count()).collect();
         deferred.clear();
     }
+    // One that runs in its place in the body, not after the methods.
+    let is_eager = |constant: &(Symbol, Expr)| !deferred.iter().any(|d| std::ptr::eq(*d, constant));
 
     // Parent + body-derived `require_relative` headers. Helpers return
     // project-root-anchored paths; we relpath each one against `out_dir`
@@ -16174,7 +16203,7 @@ fn emit_library_class_decl_inner(
     // Initializers and eager constants share the source's load-time order,
     // including when a dependency requires closing and reopening the class.
     enum BodyItem<'a> {
-        Constant(usize, &'a Expr),
+        Constant(&'a (Symbol, Expr)),
         Initializer(&'a Expr),
         Call(&'a Expr),
         Include(&'a ClassId),
@@ -16197,8 +16226,8 @@ fn emit_library_class_decl_inner(
     let in_block = |span: &crate::span::Span| app.in_included_block(&lc.name, *span);
     // The one order of the body, whichever file or list has the item (`crate::class_body`).
     let ran = crate::class_body::RunOrder { file: model_file, body: &lc.ran };
-    let mut body: Vec<_> = ran.constants().enumerate().filter(|(i, _)| eager.contains(i))
-        .map(|(i, (place, (_, value)))| (place, BodyItem::Constant(i, value))).collect();
+    let mut body: Vec<_> = ran.constants().filter(|(_, constant)| is_eager(constant))
+        .map(|(place, constant)| (place, BodyItem::Constant(constant))).collect();
     body.extend(lc.ran.variables().filter(|init| {
         // Source-ordered bodies interleave only real `@ivar` and `@@cvar` writes; keep
         // synthetic mattr/cattr `@@` seeds on the partitioned path below.
@@ -16301,9 +16330,9 @@ fn emit_library_class_decl_inner(
         walk_load_time_paths(call, lc, &mut BTreeSet::new(), &mut paths);
         body_requires.extend(paths.iter().filter_map(|p| resolve(p, true)));
     }
-    for &i in &deferred {
-        body_requires.extend(resolve_all(&constants[i].1, true));
-        if let Some(factory) = lifted_data_factory_in(lc, constants[i].0.as_str(), app, classes, factories) {
+    for (name, value) in &deferred {
+        body_requires.extend(resolve_all(value, true));
+        if let Some(factory) = lifted_data_factory_in(lc, name.as_str(), app, classes, factories) {
             for (_, fc_val) in factory.constants() {
                 let (load_reqs, stored_reqs) = resolve_factory_const(fc_val, factory);
                 body_requires.extend(load_reqs);
@@ -16443,10 +16472,10 @@ fn emit_library_class_decl_inner(
             continue;
         }
         let reads_earlier = body.iter().any(|(at, item)| match item {
-            BodyItem::Constant(c, value) => {
+            BodyItem::Constant((name, value)) => {
                 *at < ran.place_at(span.start)
                     && value.span.file == span.file
-                    && readers.get(constants[*c].0.as_str()).is_some_and(|r| r.contains(require))
+                    && readers.get(name.as_str()).is_some_and(|r| r.contains(require))
             }
             _ => false,
         });
@@ -16510,7 +16539,7 @@ fn emit_library_class_decl_inner(
     // the narrowed visibility while earlier statements keep the original one.
     let visibility_body_file = body_file
         .or(model_file)
-        .or_else(|| eager.first().map(|&i| constants[i].1.span.file))
+        .or_else(|| lc.constants().find(|constant| is_eager(constant)).map(|(_, value)| value.span.file))
         .or_else(|| (!lc.parent_span.is_synthetic()).then_some(lc.parent_span.file))
         .or_else(|| lc.include_entries().find_map(|include| include.source()).map(|s| s.file))
         .or_else(|| lc.methods.iter().find(|m| !m.name_span.is_synthetic()).map(|m| m.name_span.file));
@@ -16611,9 +16640,9 @@ fn emit_library_class_decl_inner(
     let mut per_body: Vec<BTreeSet<String>> = Vec::with_capacity(body.len());
     for (_, item) in &body {
         let reqs = match item {
-            BodyItem::Constant(i, expr) => {
-                let mut reqs = resolve_all(expr, true);
-                if let Some(factory) = lifted_data_factory_in(lc, constants[*i].0.as_str(), app, classes, factories) {
+            BodyItem::Constant((name, value)) => {
+                let mut reqs = resolve_all(value, true);
+                if let Some(factory) = lifted_data_factory_in(lc, name.as_str(), app, classes, factories) {
                     for (_, fc_val) in factory.constants() {
                         let (load_reqs, stored_reqs) = resolve_factory_const(fc_val, factory);
                         reqs.extend(load_reqs);
@@ -16640,7 +16669,7 @@ fn emit_library_class_decl_inner(
         let earlier: BTreeSet<&String> = body[..p]
             .iter()
             .filter_map(|(_, item)| match item {
-                BodyItem::Constant(i, _) => readers.get(constants[*i].0.as_str()),
+                BodyItem::Constant((name, _)) => readers.get(name.as_str()),
                 _ => None,
             })
             .flatten()
@@ -17004,13 +17033,18 @@ fn emit_library_class_decl_inner(
     // reaches Object#initialize and raises. Those (and any constant
     // reading them) emit after the methods, which is where the source
     // had them. `emit_deferred_constants` renders that tail.
-    let render_constants = |s: &mut String, which: &[usize]| {
-        for &i in which {
-            let (cname, value) = constants[i];
-            let own = lc.data_class_constant(i);
-            let scope = if data_block && !own { "::" } else { "" };
+    let render_constants = |s: &mut String, which: &[&(Symbol, Expr)]| {
+        for constant @ (cname, value) in which.iter().copied() {
+            let own = !lc.hosts(constant);
+            let scope = if own { "" } else { "::" };
             nested.borrow_mut().write_expr(s, depth, lc, value);
-            let rendered = if own { super::emit_expr(value) } else { super::emit_expr(&top_level(value)) };
+            let rendered = if own {
+                super::emit_expr(value)
+            } else {
+                let mut value = value.clone();
+                read_constants_from_top_level(&mut value);
+                super::emit_expr(&value)
+            };
             // Not the statements written after `NAME =`: only the first would be the constant's, the rest would run as the body's own.
             let rendered = if matches!(&*value.node, ExprNode::Seq { exprs } if exprs.len() > 1) {
                 let inner: String = rendered.lines().map(|l| format!("  {l}\n")).collect();
@@ -17317,7 +17351,7 @@ fn emit_library_class_decl_inner(
     let render_body = |s: &mut String, items: &[(crate::class_body::BodyPlace, BodyItem<'_>)]| {
         for (_, item) in items {
             match item {
-                BodyItem::Constant(i, _) => render_constants(s, &[*i]),
+                BodyItem::Constant(constant) => render_constants(s, &[*constant]),
                 BodyItem::Call(expr) => {
                     nested.borrow_mut().write_expr(s, depth, lc, expr);
                     for line in super::emit_expr(&top_level(expr)).lines() {
@@ -17380,7 +17414,7 @@ fn emit_library_class_decl_inner(
         start = *at;
     }
     render_body(&mut s, &body[start..]);
-    if !eager.is_empty() && !lc.methods.is_empty() {
+    if lc.constants().any(&is_eager) && !lc.methods.is_empty() {
         writeln!(s).unwrap();
     }
 
@@ -17522,7 +17556,7 @@ fn emit_library_class_decl_inner(
     //   run AFTER `deferred` so the constant is already defined.
     let remaining_inits = |init: &Expr| !ordered_body || !source_ordered_initializer(init);
     let deferred_const_names: crate::det::HashSet<&str> =
-        deferred.iter().map(|&idx| constants[idx].0.as_str()).collect();
+        deferred.iter().map(|(name, _)| name.as_str()).collect();
     let owner_segments: Vec<&str> = lc.name.0.as_str().split("::").collect();
     fn is_const_named(expr: &Expr, want: &str) -> bool {
         let ExprNode::Const { path } = &*expr.node else { return false };
@@ -18509,15 +18543,14 @@ fn is_model_or_library_class(name: &str, app: &App, classes: ClassScope<'_>) -> 
     is_model_named(name, app) || !library_classes_named(name, app, classes).is_empty()
 }
 
-/// Split a class's constants into the ones that can be initialized
-/// before its methods exist and the ones that can't. A constant defers
+/// The class's constants that can't be initialized before its methods
+/// exist, in run order. A constant defers
 /// when its initializer dispatches to this class — a bare `new(…)` or a
 /// receiverless call naming one of its own methods, or either of those
 /// SPELLED WITH THE CLASS NAME (`Sound.new(…)`) — or when it reads a
 /// constant that already deferred. A self-dispatch inside a STORED
-/// closure doesn't count: that body runs on call, not on load. Returns
-/// index lists so both groups keep source order, and whether class-ivar
-/// initializers also reach method bodies at load time.
+/// closure doesn't count: that body runs on call, not on load. Also
+/// whether class-ivar initializers reach method bodies at load time.
 ///
 /// The class-name spelling is not hypothetical: `lower::class_body_new`
 /// gives a class body's bare `new` its receiver (a receiverless call is
@@ -18529,36 +18562,26 @@ fn is_model_or_library_class(name: &str, app: &App, classes: ClassScope<'_>) -> 
 /// suite's 52 files. The fact the rule is about is "does this
 /// initializer dispatch to this class", and both spellings are that
 /// fact.
-fn partition_deferred_constants(lc: &LibraryClass) -> (Vec<usize>, Vec<usize>, bool) {
+fn deferred_constants(lc: &LibraryClass) -> (Vec<&(Symbol, Expr)>, bool) {
     fn is_own_class(recv: &Option<Expr>, class_name: &str) -> bool {
         let Some(r) = recv else { return false };
         if matches!(&*r.node, ExprNode::SelfRef) { return true; }
         let ExprNode::Const { path } = &*r.node else { return false };
         path.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("::") == class_name
     }
-    /// Does this Const name a constant already marked deferred — bare
-    /// `BUILTIN`, or `OwnClass::BUILTIN` (qualified by a later rewrite)?
+    /// Does this Const name a constant already marked deferred, held by its
+    /// full name: the class's `BUILTIN`, bare or as `OwnClass::BUILTIN`
+    /// (qualified by a later rewrite), or a top-level one it hosts?
     fn const_names_deferred(
         path: &[crate::ident::Symbol],
         deferred_names: &crate::det::HashSet<String>,
         class_name: &str,
     ) -> bool {
-        if path.is_empty() {
-            return false;
+        let written = path.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("::");
+        match written.strip_prefix("::") {
+            Some(from_the_top) => deferred_names.contains(from_the_top),
+            None => deferred_names.contains(&written) || deferred_names.contains(&format!("{class_name}::{written}")),
         }
-        if path.len() == 1 {
-            return deferred_names.contains(path[0].as_str());
-        }
-        let leaf = path[path.len() - 1].as_str();
-        if !deferred_names.contains(leaf) {
-            return false;
-        }
-        let prefix = path[..path.len() - 1]
-            .iter()
-            .map(|s| s.as_str())
-            .collect::<Vec<_>>()
-            .join("::");
-        prefix == class_name
     }
     fn calls_self(expr: &Expr, own: &crate::det::HashSet<&str>, deferred_names: &crate::det::HashSet<String>, class_name: &str) -> bool {
         match &*expr.node {
@@ -18626,31 +18649,29 @@ fn partition_deferred_constants(lc: &LibraryClass) -> (Vec<usize>, Vec<usize>, b
     /// child, including blocks and branches the typing registry excludes.
     /// Deferring a constant that reads one of those is harmless: a later
     /// definition order is always valid, a missing one is not.
-    fn written_constants(expr: &Expr, out: &mut crate::det::HashSet<String>) {
+    fn written_constants(expr: &Expr, class_name: &str, out: &mut crate::det::HashSet<String>) {
         if let ExprNode::Assign { target: crate::expr::LValue::Const { path }, .. } = &*expr.node {
             if let [name] = path.as_slice() {
-                out.insert(name.as_str().to_string());
+                out.insert(format!("{class_name}::{name}"));
             }
         }
-        expr.node.for_each_child(&mut |child| written_constants(child, out));
+        expr.node.for_each_child(&mut |child| written_constants(child, class_name, out));
     }
 
     let own: crate::det::HashSet<&str> =
         lc.methods.iter().map(|m| m.name.as_str()).collect();
     let mut deferred_names: crate::det::HashSet<String> = crate::det::HashSet::default();
-    let (mut eager, mut deferred) = (Vec::new(), Vec::new());
-    for (i, (name, value)) in lc.constants().enumerate() {
+    let mut deferred = Vec::new();
+    for (constant, (full_name, value)) in lc.constants().zip(lc.constants_by_full_name()) {
         if calls_self(value, &own, &deferred_names, lc.name.0.as_str()) {
-            deferred_names.insert(name.as_str().to_string());
-            written_constants(value, &mut deferred_names);
-            deferred.push(i);
-        } else {
-            eager.push(i);
+            deferred_names.insert(full_name);
+            written_constants(value, lc.name.0.as_str(), &mut deferred_names);
+            deferred.push(constant);
         }
     }
     let initializers_call_self = lc.ran.variables()
         .any(|init| calls_self(init, &own, &deferred_names, lc.name.0.as_str()));
-    (eager, deferred, initializers_call_self)
+    (deferred, initializers_call_self)
 }
 
 /// Writes every relative constant read in `expr` as a read from the top
@@ -19528,8 +19549,8 @@ fn owns_a_file(name: &str, app: &App, classes: ClassScope<'_>) -> bool {
     library_classes_named(name, app, classes).iter().any(|c| !c.is_module)
 }
 
-/// The first file of constants alone, among `classes` and then the app's
-/// library classes, that defines the constant `name`.
+/// The first class or file of constants alone, among `classes` and then the
+/// app's library classes, whose file writes the top-level constant `name`.
 fn file_constant_owner(name: &str, app: &App, classes: ClassScope<'_>) -> Option<String> {
     let base_is_app = std::ptr::eq(classes.base, app.library_classes.as_slice());
     let base_files = || {
@@ -19537,7 +19558,6 @@ fn file_constant_owner(name: &str, app: &App, classes: ClassScope<'_>) -> Option
             .base
             .iter()
             .chain(if base_is_app { [].as_slice() } else { app.library_classes.as_slice() })
-            .filter(|class| class.is_file_constants())
     };
     let in_base = match NameIndex::current(app).filter(|index| index.covers(classes.base)) {
         Some(index) => index
@@ -19545,7 +19565,7 @@ fn file_constant_owner(name: &str, app: &App, classes: ClassScope<'_>) -> Option
             .get_or_init(|| {
                 let mut owners: HashMap<String, String> = HashMap::default();
                 for class in base_files() {
-                    for (constant, _) in class.constants() {
+                    for (constant, _) in class.hosted_constants() {
                         owners
                             .entry(constant.as_str().to_string())
                             .or_insert_with(|| class.name.0.as_str().to_string());
@@ -19556,7 +19576,7 @@ fn file_constant_owner(name: &str, app: &App, classes: ClassScope<'_>) -> Option
             .get(name)
             .cloned(),
         None => base_files()
-            .find(|class| class.constants().any(|(constant, _)| constant.as_str() == name))
+            .find(|class| class.hosted_constants().any(|(constant, _)| constant.as_str() == name))
             .map(|class| class.name.0.as_str().to_string()),
     };
     in_base.or_else(|| {
@@ -19564,8 +19584,7 @@ fn file_constant_owner(name: &str, app: &App, classes: ClassScope<'_>) -> Option
             .extra
             .iter()
             .copied()
-            .filter(|class| class.is_file_constants())
-            .find(|class| class.constants().any(|(constant, _)| constant.as_str() == name))
+            .find(|class| class.hosted_constants().any(|(constant, _)| constant.as_str() == name))
             .map(|class| class.name.0.as_str().to_string())
     })
 }
@@ -19688,7 +19707,7 @@ fn assigns_constant_path(path: &str, app: &App, classes: ClassScope<'_>) -> bool
     };
     library_classes_named(owner, app, classes)
         .into_iter()
-        .any(|lc| lc.constants().any(|(c, _)| c.as_str() == leaf))
+        .any(|lc| lc.own_constants().any(|(c, _)| c.as_str() == leaf))
 }
 
 fn span_is_rooted(span: Span, app: &App) -> bool {
@@ -20008,9 +20027,10 @@ fn require_path_for_body_const(
             scope = prefix.rsplit_once("::").map(|(outer, _)| outer);
         }
     }
-    // Any constant of a file of constants alone is that file's, not only
-    // the one it is named for: `Labels = DEFAULT` beside `DEFAULT = […]`.
-    if let Some(owner) = file_constant_owner(first, app, classes) {
+    // A top-level constant is the file's that writes it, whatever the file
+    // is named for: `Labels = DEFAULT` beside `DEFAULT = […]`.
+    if let Some(host) = file_constant_owner(first, app, classes) {
+        let owner = file_owner_in(&host, app, classes);
         return (owner != self_name).then(|| super::class_paths::class_anchor(&owner));
     }
     if first == self_name {
@@ -20268,7 +20288,7 @@ pub(super) fn walk_const_paths(e: &Expr, out: &mut BTreeSet<Vec<String>>) {
 /// body of a closure it stores (`-> { … }`, `proc { … }`, `lambda { … }`,
 /// `Proc.new { … }`), which runs when something calls it, unless the
 /// expression calls it right there (`(-> { … }).call`). A block a call
-/// runs now (`map`, `each`) is walked, as `partition_deferred_constants`
+/// runs now (`map`, `each`) is walked, as `deferred_constants`
 /// reads it.
 /// The constants the methods `e` calls name, as they run: `K.m(…)` on a class of `classes` walks `K.m` (`K.new` its
 /// `initialize`), and a receiverless call in a method the same class's method of the name on that side, to `depth`
