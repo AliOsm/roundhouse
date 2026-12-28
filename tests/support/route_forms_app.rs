@@ -86,6 +86,65 @@ PATHS.each do |path|
 end
 "##;
 
+/// A requirement written in more than one place.
+pub const ORDERED: &str = r##"/cr1/1/bs/12 200 b show 12
+/cr1/1/bs/ab 404
+/ns/12/admin/live 200 a show 12
+/ns/ab/admin/live 404
+/ns/12/in/live 200 a show 12
+/ns/ab/in/live 404
+/conc/12/ping 200 a show 12
+/conc/ab/ping 404
+/rt/12 200 a show 12
+/rt/ab 404
+/n1/12/live 200 a show 12
+/n1/ab/live 404
+/n2/12/live 200 a show 12
+/n2/ab/live 404
+/n3/12/live 404
+/n3/ab/live 200 a show ab
+/n4/12/live 404
+/n4/ab/live 200 a show ab
+/n7/12/live 404
+/n7/ab/live 200 a show ab
+/n7/12/two 404
+/n7/ab/two 200 a show ab
+/n7/12/three 404
+/n7/ab/three 200 a show ab
+/n7/12/four 404
+/n7/ab/four 200 a show ab
+/n7/12/five 404
+/n7/ab/five 200 a show ab
+/m1/12/live 404
+/m1/ab/live 200 a show ab
+/m2/12/live 404
+/m2/ab/live 200 a show ab
+/v1/12 404
+/v1/ab 200 a show ab
+/v2/12 404
+/v2/ab 200 a show ab
+/v3/12 200 a show 12
+/v3/ab 404
+/res/1/cs/12 200 c show 12
+/res/1/cs/ab 404
+/res/1/cs/12/ping 404
+/res/1/cs/ab/ping 404
+/res/1/cs/12/pong 200 a show 12
+/res/1/cs/ab/pong 404
+"##;
+
+pub const ORDERED_SCRIPT: &str = r##"P = %w[cr1/1/bs/X ns/X/admin/live ns/X/in/live conc/X/ping rt/X n1/X/live n2/X/live n3/X/live n4/X/live n7/X/live n7/X/two n7/X/three n7/X/four n7/X/five m1/X/live m2/X/live v1/X v2/X v3/X res/1/cs/X res/1/cs/X/ping res/1/cs/X/pong]
+PATHS = P.flat_map { |q| %w[12 ab].map { |v| "/" + q.sub("X", v) } }
+
+PATHS.each do |path|
+  at, query = path.split("?")
+  env = { "REQUEST_METHOD" => "GET", "PATH_INFO" => at.to_s, "QUERY_STRING" => query.to_s, "HTTP_HOST" => "x", "SERVER_NAME" => "x", "SERVER_PORT" => "80",
+          "REMOTE_ADDR" => "1.1.1.1", "CONTENT_LENGTH" => "0", "HTTP_ACCEPT" => "text/html" }
+  status, body = Main.dispatch_core(env, StringIO.new(""))
+  puts "#{path} #{status} #{body if status == 200}".rstrip
+end
+"##;
+
 pub fn drawn_app() -> emit_and_run::Overlay {
     emit_and_run::empty_app()
         .write("app/controllers/clubs_controller.rb", r##"class ClubsController < ActionController::Base
@@ -397,6 +456,107 @@ end
   end
   root to: "bs#index", constraints: ->(r) { r.params["admin"] == "1" }, as: :first_root
   root to: "as#index", constraints: { ip: /192\.168\.1\.\d{1,3}/ }
+end
+"##)
+}
+
+pub fn ordered_app() -> emit_and_run::Overlay {
+    emit_and_run::empty_app()
+        .write("app/controllers/as_controller.rb", r##"class AsController < ActionController::Base
+  def index
+    render plain: "a index"
+  end
+
+  def show
+    render plain: "a show #{params[:id]}"
+  end
+end
+"##)
+        .write("app/controllers/bs_controller.rb", r##"class BsController < ActionController::Base
+  def index
+    render plain: "b index"
+  end
+
+  def show
+    render plain: "b show #{params[:id]}"
+  end
+end
+"##)
+        .write("app/controllers/cs_controller.rb", r##"class CsController < ActionController::Base
+  def index
+    render plain: "c index"
+  end
+
+  def show
+    render plain: "c show #{params[:id]}"
+  end
+end
+"##)
+        .write("config/routes.rb", r##"Rails.application.routes.draw do
+  concern :pingable do
+    get "ping", to: "as#show"
+  end
+  scope "cr1/:id", constraints: { id: /\d+/ } do
+    resources :bs, only: :show
+  end
+  scope "ns/:id", constraints: { id: /\d+/ } do
+    namespace :admin do
+      get "live", to: "/as#show"
+    end
+    scope module: nil, path: "in" do
+      get "live", to: "as#show"
+    end
+  end
+  scope "conc/:id", constraints: { id: /\d+/ } do
+    concerns :pingable
+  end
+  scope "rt/:id", constraints: { id: /\d+/ } do
+    root to: "as#show", as: :rt_root
+  end
+  scope "n1/:id", id: /\d+/ do
+    scope constraints: { id: /[a-z]+/ } do
+      get "live", to: "as#show"
+    end
+  end
+  scope "n2/:id", id: /\d+/ do
+    constraints(id: /[a-z]+/) { get "live", to: "as#show" }
+  end
+  scope "n3/:id", id: /\d+/ do
+    scope id: /[a-z]+/ do
+      get "live", to: "as#show"
+    end
+  end
+  scope "n4/:id", id: /\d+/ do
+    scope constraints: { id: /foo/ } do
+      get "live", to: "as#show", constraints: { id: /[a-z]+/ }
+    end
+  end
+  scope "n7/:id", constraints: { id: /\d+/ } do
+    constraints(id: /[a-z]+/) { get "live", to: "as#show" }
+    scope constraints: { id: /[a-z]+/ } do
+      get "two", to: "as#show"
+    end
+    scope id: /[a-z]+/ do
+      get "three", to: "as#show"
+    end
+    get "four", to: "as#show", id: /[a-z]+/
+    get "five", to: "as#show", constraints: { id: /[a-z]+/ }
+  end
+  scope "m1/:id", constraints: { id: /\d+/ }, id: /[a-z]+/ do
+    get "live", to: "as#show"
+  end
+  scope "m2/:id", id: /[a-z]+/, constraints: { id: /\d+/ } do
+    get "live", to: "as#show"
+  end
+  get "v1/:id", to: "as#show", id: /[a-z]+/
+  get "v2/:id" => "as#show", :id => /[a-z]+/
+  get "v3/:id", to: "as#show", id: /[a-z]+/, constraints: { id: /\d+/ }
+  scope "res/:id", constraints: { id: /\d+/ } do
+    resources :cs, only: :show do
+      member { get :ping, to: "as#show", id: /[a-z]+/ }
+      get :pong, to: "as#show", on: :member
+    end
+  end
 end
 "##)
 }

@@ -15,3 +15,10 @@ fn a_constraint_the_path_has_no_segment_for_is_asked_of_the_request() {
     run.assert_passes();
     assert!(run.stdout.contains(route_forms_app::ASKED), "{}", run.stdout);
 }
+
+#[test]
+fn a_requirement_written_twice_is_the_one_rails_takes() {
+    let run = route_forms_app::ordered_app().run_ruby(route_forms_app::ORDERED_SCRIPT);
+    run.assert_passes();
+    assert!(run.stdout.contains(route_forms_app::ORDERED), "{}", run.stdout);
+}
