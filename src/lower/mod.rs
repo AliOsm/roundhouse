@@ -181,6 +181,7 @@ pub mod including;
 pub mod enum_symbols;
 pub mod has_json;
 pub mod serialize;
+pub mod clock_columns;
 pub mod column_slot;
 pub mod assoc_loaded;
 pub mod object_extend;

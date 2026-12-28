@@ -2241,6 +2241,8 @@ fn limit_from_call(
                     let (resolved, same_owner, enclosing_locals) =
                         resolve_handler_const(v, controller, ctrl_idx, call_idx, env)?;
                     lambda_body_source_checked(resolved, &enclosing_locals, same_owner, true)?
+                } else if let ExprNode::Lit { value: Literal::Sym { value } } = &*v.node {
+                    symbol_handler_source(value)?
                 } else {
                     lambda_body_source(v, true)?
                 });

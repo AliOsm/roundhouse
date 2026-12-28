@@ -8271,6 +8271,36 @@ pub(super) fn is_model_class(
     }
 }
 
+/// Whether `source` writes a class or module beside the model `model` (a `class QuoteLog` after `class Quote <
+/// ApplicationRecord`, which Ruby loads with the model's file), and if so the names a walk of it has to leave out: the
+/// model's own, the names around it (`module Billing; class Quote`), and another model's. Read as a library class that
+/// one would have no columns, and a read of it is reported as long as it is left out.
+pub(super) fn left_out_beside(source: &[u8], model: &str, bases: &ModelBases) -> Option<crate::det::HashSet<String>> {
+    let result = super::prism::parse_silent(source);
+    let root = result.node();
+    let inside = |name: &str, outer: &str| name.strip_prefix(outer).is_some_and(|rest| rest.starts_with("::"));
+    let mut names = Vec::new();
+    let mut models = vec![model.to_string()];
+    for (scope, nesting, class) in super::util::find_all_classes_with_nesting(&root) {
+        let Some(path) = class_name_path(&class) else { continue };
+        let name = scope.iter().cloned().chain(path).collect::<Vec<_>>().join("::");
+        if is_model_class(&scope, &nesting, &class, bases) {
+            models.push(name);
+        } else {
+            names.push(name);
+        }
+    }
+    for (scope, module) in find_all_modules_with_scope(&root) {
+        if let Some(path) = module_name_path(&module) {
+            names.push(scope.iter().cloned().chain(path).collect::<Vec<_>>().join("::"));
+        }
+    }
+    let (left_out, beside): (Vec<_>, Vec<_>) =
+        names.into_iter().partition(|name| models.iter().any(|m| m == name || inside(name, m) || inside(m, name)));
+    // Not the names beside: a walk adds its own to them (the `QuoteRowData` of `class QuoteRow < Data.define(:v)`).
+    (!beside.is_empty()).then(|| left_out.into_iter().chain(models).collect())
+}
+
 /// The file's model class when the file declares one, even if a non-model helper
 /// class (e.g. a custom `ActiveModel::Type::Value` subtype) precedes a single
 /// concrete model in the same file (`app/models` or source-gem files). Falls

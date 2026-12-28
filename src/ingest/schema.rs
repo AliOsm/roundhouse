@@ -558,7 +558,7 @@ fn apply_table_verb(
     // kept the dropped columns.
     let named = match verb {
         "drop_table" | "add_timestamps" | "remove_timestamps"
-        | "add_index" | "add_check_constraint" | "remove_check_constraint" => 1,
+        | "add_index" | "add_check_constraint" | "remove_check_constraint" | "validate_check_constraint" | "validate_constraint" => 1,
         "rename_table" | "remove_column" | "change_column_null" | "change_column_default"
         | "add_reference" | "add_belongs_to" | "remove_reference" | "remove_belongs_to" => 2,
         "add_column" | "change_column" | "rename_column" | "rename_index" => 3,
@@ -886,6 +886,7 @@ fn apply_table_verb(
                     }
                 }
                 id.nullable = opts.nullable.unwrap_or(true);
+                id.integer_limit = integer_reference_limit(options, opts.limit);
                 id.default = opts.default;
                 id.default_expression = opts.default_expression.and_then(|(_, sql)| sql.ok());
                 let (cols, idxs) = reference_definition(&t, id, options, file)?;
@@ -1058,7 +1059,7 @@ fn apply_table_verb(
         // ordinary integer column from `create_table`.
         "add_foreign_key" => apply_add_foreign_key(args, schema, file)?,
         "remove_foreign_key" => apply_remove_foreign_key(args, file, schema)?,
-        "add_check_constraint" | "remove_check_constraint" => {
+        "add_check_constraint" | "remove_check_constraint" | "validate_check_constraint" | "validate_constraint" => {
             if let Some(table) = arg_name(0).and_then(|n| schema.tables.get_mut(&Symbol::from(n))) {
                 if verb == "add_check_constraint" {
                     let mut check = check_constraint(&args[1..], file, table.name.as_str())?;
@@ -1072,7 +1073,7 @@ fn apply_table_verb(
                         }
                     }
                     table.check_constraints.push(check);
-                } else {
+                } else if verb == "remove_check_constraint" {
                     let name = kwarg_value(args.iter().skip(1), "name").map(|n| name_value(&n).ok_or_else(|| IngestError::Unsupported { file: file.into(), message: "CHECK name must be literal".into() })).transpose()?;
                     let expression = args.get(1).and_then(string_value);
                     if hides_options(&args[1..]) || name.is_none() && expression.is_none()
@@ -1085,6 +1086,34 @@ fn apply_table_verb(
                     // same, or a carried one's rewritten text, stays.
                     let name = name.or_else(|| expression.as_deref().map(|e| rails_check_name(table.name.as_str(), e)));
                     table.check_constraints.retain(|c| c.name != name);
+                } else if verb == "validate_check_constraint" {
+                    let name = kwarg_value(args.iter().skip(1), "name").map(|n| name_value(&n).ok_or_else(|| IngestError::Unsupported { file: file.into(), message: "CHECK name must be literal".into() })).transpose()?;
+                    let kw_expression = kwarg_value(args.iter().skip(1), "expression").map(|e| string_value(&e).ok_or_else(|| IngestError::Unsupported { file: file.into(), message: "CHECK expression must be literal".into() })).transpose()?;
+                    let expression = kw_expression.or_else(|| args.get(1).and_then(string_value));
+                    if hides_options(&args[1..]) || name.is_none() && expression.is_none()
+                        || args.get(1).is_some_and(|n| n.as_keyword_hash_node().is_none() && n.as_nil_node().is_none() && string_value(n).is_none()) {
+                        return Err(IngestError::Unsupported { file: file.into(), message: "validate_check_constraint requires a literal name or expression".into() });
+                    }
+                    let target_name = name.or_else(|| expression.as_deref().map(|e| rails_check_name(table.name.as_str(), e)));
+                    let Some(existing) = table.check_constraints.iter_mut().find(|c| c.name == target_name) else {
+                        return Err(IngestError::Unsupported {
+                            file: file.into(),
+                            message: format!("validate_check_constraint could not find matching CHECK constraint on {}", table.name),
+                        });
+                    };
+                    existing.validated = true;
+                } else {
+                    // Generic `validate_constraint :table, :constraint_name` (or `name:` kwarg):
+                    // update matching recorded CHECK constraints; other constraint kinds (e.g. FK) remain no-ops.
+                    let kw_name = kwarg_value(args.iter().skip(1), "name").map(|n| name_value(&n).ok_or_else(|| IngestError::Unsupported { file: file.into(), message: "constraint name must be literal".into() })).transpose()?;
+                    let pos_name = args.get(1).filter(|n| n.as_keyword_hash_node().is_none()).map(|n| name_value(n).ok_or_else(|| IngestError::Unsupported { file: file.into(), message: "validate_constraint requires a literal constraint name".into() })).transpose()?;
+                    let target_name = kw_name.or(pos_name);
+                    if hides_options(&args[1..]) || target_name.is_none() {
+                        return Err(IngestError::Unsupported { file: file.into(), message: "validate_constraint requires a literal constraint name".into() });
+                    }
+                    if let Some(existing) = table.check_constraints.iter_mut().find(|c| c.name == target_name) {
+                        existing.validated = true;
+                    }
                 }
             }
         }
@@ -1650,6 +1679,8 @@ fn apply_table_method<'pr>(
         "remove_foreign_key" => delegate("remove_foreign_key", schema),
         "check_constraint" => delegate("add_check_constraint", schema),
         "remove_check_constraint" => delegate("remove_check_constraint", schema),
+        "validate_check_constraint" => delegate("validate_check_constraint", schema),
+        "validate_constraint" => delegate("validate_constraint", schema),
         "column" => {
             delegate("add_column", schema)?;
             let args = call_arguments(inner);
@@ -1673,7 +1704,7 @@ fn apply_table_method<'pr>(
         }
         // Questions about the table, and other unmodeled constraint kinds.
         "name" | "column_exists?" | "index_exists?" | "foreign_key_exists?"
-        | "check_constraint_exists?" | "validate_check_constraint" | "validate_constraint"
+        | "check_constraint_exists?"
         | "unique_constraint" | "remove_unique_constraint" | "exclusion_constraint"
         | "remove_exclusion_constraint" => Ok(()),
         // Everything else is a column type: `t.string :title, null:
@@ -2326,8 +2357,11 @@ fn check_constraint(args: &[Node<'_>], file: &str, table: &str) -> IngestResult<
         }
     }
     let name = kwarg_value(args.iter().skip(1), "name").map(|n| name_value(&n).ok_or_else(gap)).transpose()?.unwrap_or_else(|| rails_check_name(table, &expression));
-    if kwarg_value(args.iter().skip(1), "validate").is_some_and(|v| bool_value(&v) != Some(true)) { return Err(gap()); }
-    Ok(crate::schema::CheckConstraint { name: Some(name), expression, carried_from: None })
+    let validated = match kwarg_value(args.iter().skip(1), "validate") {
+        Some(v) => bool_value(&v).ok_or_else(gap)?,
+        None => true,
+    };
+    Ok(crate::schema::CheckConstraint { name: Some(name), expression, validated, carried_from: None })
 }
 
 /// Rails 8.1.4's name for a CHECK given without `name:`
@@ -2636,6 +2670,7 @@ fn table_from_create_table(
                 nil_until_saved: false,
                 enum_input_kept: false,
                 in_database: None,
+                integer_limit: None,
                 primary_key: true,
                 generated: None,
                 generated_text_compatible: None,
@@ -2728,6 +2763,7 @@ fn table_from_create_table(
                                 continue;
                             }
                             let names: Vec<String> = rargs.iter().filter_map(name_value).collect();
+                            let integer_limit = integer_reference_limit(&rargs, parse_column_opts(rargs.iter()).limit);
                             match column_from_call(&call, &table_name, file, dialect) {
                                 Ok(Some((col, pg_default))) => {
                                     for name in &names {
@@ -2736,7 +2772,7 @@ fn table_from_create_table(
                                             ColumnType::Reference { .. } => ColumnType::Reference { table: TableRef(Symbol::from(name.as_str())) },
                                             other => other.clone(),
                                         };
-                                        let col = Column { name: Symbol::from(name.as_str()), col_type, ..col.clone() };
+                                        let col = Column { name: Symbol::from(name.as_str()), col_type, integer_limit, ..col.clone() };
                                         match reference_definition(&table_name, col, &rargs[1.min(rargs.len())..], file) {
                                             Ok((cols, idxs)) => {
                                                 if let Some(id_col) = cols.first() {
@@ -2921,6 +2957,7 @@ fn virtual_table_from_call(call: &ruby_prism::CallNode<'_>) -> Option<(Symbol, T
             nil_until_saved: false,
             enum_input_kept: false,
             in_database: None,
+            integer_limit: None,
             primary_key: false,
             generated: None,
             generated_text_compatible: None,
@@ -2963,6 +3000,7 @@ pub(super) fn view_columns_from_sql(sql: &str, tables: &IndexMap<Symbol, Table>)
             nil_until_saved: false,
             enum_input_kept: false,
             in_database: None,
+            integer_limit: None,
             primary_key: false,
             generated: None,
             generated_text_compatible: None,
@@ -3007,6 +3045,7 @@ fn timestamp_columns_with(nullable: bool) -> [Column; 2] {
         nil_until_saved: false,
         enum_input_kept: false,
         in_database: None,
+        integer_limit: None,
         primary_key: false,
         generated: None,
         generated_text_compatible: None,
@@ -3117,6 +3156,12 @@ fn length_safe_index_name(full: String, columns: &[&str]) -> String {
     format!("{short}{suffix}")
 }
 
+/// Not a reference's `limit:` whatever its type: a `:string` key's counts characters.
+fn integer_reference_limit(options: &[Node<'_>], limit: Option<u32>) -> Option<u8> {
+    let integer = kwarg_value(options.iter(), "type").and_then(|t| name_value(&t)).is_some_and(|t| t == "integer");
+    limit.filter(|limit| integer && (1..=7).contains(limit)).map(|limit| limit as u8)
+}
+
 /// A `references`/`belongs_to` column under the reference's own name (the
 /// Reference type carries the target table), as `t.references` reads
 /// it; reference_definition then names it `<name>_id`, as Rails does.
@@ -3131,6 +3176,7 @@ fn reference_column(name: &str) -> Column {
         nil_until_saved: false,
         enum_input_kept: false,
         in_database: None,
+        integer_limit: None,
         primary_key: false,
         generated: None,
         generated_text_compatible: None,
@@ -3563,6 +3609,10 @@ fn column_with_type(
                 .map(|()| sql)
         }).map_err(|why| IngestError::Unsupported { file: file.into(), message: format!("line {}: default for {table}.{col_name}: {why}", super::sources::line_at(file, span.0).unwrap_or(1)) })
     }).transpose().or_else(|gap| super::survey::continue_or_fail(gap).map(|()| None))?;
+    let integer_limit = match (type_name, opts.limit) {
+        ("integer", Some(limit @ 1..=7)) => Some(limit as u8),
+        _ => None,
+    };
     let col_type = match type_name {
         // An integer's `limit:` is its size in bytes, and Rails' PostgreSQL
         // and MySQL adapters make 5 to 8 a `bigint`. Rails 4.2 and earlier
@@ -3660,6 +3710,7 @@ fn column_with_type(
         nil_until_saved: false,
         enum_input_kept: false,
         in_database: None,
+        integer_limit,
         primary_key: false,
         generated: None,
         generated_text_compatible,

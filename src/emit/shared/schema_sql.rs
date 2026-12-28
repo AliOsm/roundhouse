@@ -189,7 +189,7 @@ impl Dialect {
                 serde_json::from_str::<serde_json::Value>(raw).ok()
                     .map(|_| format!("'{}'", raw.replace('\'', "''")))
             }
-            ColumnType::Date | ColumnType::DateTime | ColumnType::Time => col.temporal_default().map(|text| format!("'{text}'")),
+            ColumnType::Date | ColumnType::DateTime | ColumnType::Time | ColumnType::Clock => col.temporal_default().map(|text| format!("'{text}'")),
             _ => None,
         }
     }
@@ -422,7 +422,8 @@ fn create_table_sql_with_pg_defaults(
     }
     for check in &table.check_constraints {
         let name = check.name.as_ref().map(|n| format!("CONSTRAINT {} ", dialect.ident(n))).unwrap_or_default();
-        lines.push(format!("  {name}CHECK ({})", check.expression));
+        let not_valid = if dialect == Dialect::Postgres && !check.validated { " NOT VALID" } else { "" };
+        lines.push(format!("  {name}CHECK ({}){not_valid}", check.expression));
     }
     writeln!(s, "{}", lines.join(",\n")).unwrap();
     s.push(')');
@@ -1714,6 +1715,7 @@ fn sqlite_type(ct: &ColumnType) -> &'static str {
         | ColumnType::Date
         | ColumnType::DateTime
         | ColumnType::Time
+        | ColumnType::Clock
         | ColumnType::Json
         | ColumnType::Jsonb
         | ColumnType::Uuid => "TEXT",
@@ -1760,7 +1762,7 @@ fn postgres_type(ct: &ColumnType) -> String {
         ColumnType::Boolean => "boolean".into(),
         ColumnType::Date => "date".into(),
         ColumnType::DateTime => "timestamp(6) without time zone".into(),
-        ColumnType::Time => "time without time zone".into(),
+        ColumnType::Time | ColumnType::Clock => "time without time zone".into(),
         ColumnType::Binary => "bytea".into(),
         ColumnType::Json => "json".into(),
         ColumnType::Jsonb => "jsonb".into(),
@@ -1812,6 +1814,7 @@ mod tests {
             nil_until_saved: false,
             enum_input_kept: false,
             in_database: None,
+            integer_limit: None,
             primary_key,
             generated: None,
             generated_text_compatible: None,
