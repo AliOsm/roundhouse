@@ -2811,6 +2811,16 @@ fn render_autorun_shim(lc: &LibraryClass, reset_lines: &[String], cruby: bool, g
             }
             writeln!(s, "__run_one = -> {{").unwrap();
             writeln!(s, "  __ran_body = true").unwrap();
+            // Rails wraps every ActiveSupport::TestCase example in
+            // `Rails.application.executor.wrap`, which enables the ActiveRecord
+            // query cache for the duration of the test (auto-cleared on SQL
+            // writes and torn down on exit) so repeated integration requests
+            // within one test reuse unchanged cached reads just like Rails.
+            if transactional {
+                writeln!(s, "  __qc_was = defined?(Db) && Db.respond_to?(:query_cache_enabled?) && Db.query_cache_enabled?").unwrap();
+                writeln!(s, "  Db.query_cache_begin if !__qc_was && defined?(Db) && Db.respond_to?(:query_cache_begin)").unwrap();
+                writeln!(s, "  begin").unwrap();
+            }
             writeln!(s, "begin").unwrap();
             if transactional {
                 writeln!(s, "  __ran_txn = true").unwrap();
@@ -2855,6 +2865,9 @@ fn render_autorun_shim(lc: &LibraryClass, reset_lines: &[String], cruby: bool, g
             writeln!(s, "end").unwrap();
             if transactional {
                 writeln!(s, "end").unwrap();
+                writeln!(s, "  ensure").unwrap();
+                writeln!(s, "    Db.query_cache_end if !__qc_was && defined?(Db) && Db.respond_to?(:query_cache_end)").unwrap();
+                writeln!(s, "  end").unwrap();
             }
             writeln!(s, "}}").unwrap();
             writeln!(s, "begin").unwrap();
