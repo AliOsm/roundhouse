@@ -3282,6 +3282,13 @@ fn formats_only_render_template(
     Some(first.name.clone())
 }
 
+/// The routed action's name under a controller's own `action_name` (`lower::params_permit`).
+fn reads_ivar(body: &Expr, name: &Symbol) -> bool {
+    let mut found = matches!(&*body.node, ExprNode::Ivar { name: n } if n == name);
+    body.node.for_each_child(&mut |c| found = found || reads_ivar(c, name));
+    found
+}
+
 /// Does this body call `name` with no receiver (or on `self`)?
 fn body_calls_method(body: &Expr, name: &Symbol) -> bool {
     let hit = matches!(
@@ -3609,7 +3616,8 @@ fn reads_action_name(
     partials: &PartialMap,
 ) -> bool {
     let action_name = Symbol::from("action_name");
-    let reads = |e: &Expr| body_calls_method(e, &action_name);
+    let overridden = all.iter().any(|c| c.actions().any(|a| a.name == action_name));
+    let reads = |e: &Expr| body_calls_method(e, &action_name) || (overridden && reads_ivar(e, &action_name));
     let mut chain = ancestor_chain(controller, all);
     chain.push(controller);
     // A method that renders a partial passes the request's `action_name` on to it, outside an action too (a helper, an inherited one).
