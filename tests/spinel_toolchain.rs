@@ -937,6 +937,10 @@ mod stdlib_singleton_contract;
 mod sti_has_many;
 #[path = "support/sti_has_many_app.rs"]
 mod sti_has_many_app;
+#[path = "spinel_toolchain/select_alias_forms.rs"]
+mod select_alias_forms;
+#[path = "support/select_alias_forms_app.rs"]
+mod select_alias_forms_app;
 #[path = "spinel_toolchain/sti_subclass_associations.rs"]
 mod sti_subclass_associations;
 #[path = "support/sti_subclass_associations_app.rs"]

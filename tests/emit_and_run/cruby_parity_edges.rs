@@ -145,7 +145,8 @@ fn a_filtered_columns_value_stays_out_of_the_conditions_in_the_log() {
             r##"
 require "stringio"
 LOG = StringIO.new
-ActiveRecord::Base.logger = Logger.new(LOG)
+# Not the default format: its clock (`07:18:04.770042`) can hold the digits looked for below.
+ActiveRecord::Base.logger = Logger.new(LOG, formatter: ->(_level, _time, _name, text) { "#{text}\n" })
 ActiveRecord::Base.filter_attributes = [:title, :article_id]
 
 def logged
