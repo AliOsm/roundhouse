@@ -3589,7 +3589,7 @@ fn ingest_route_call(
     cx: &Ctx<'_>,
 ) -> IngestResult<Option<RouteSpec>> {
     within_path_of(call, || {
-        let guard = if matches!(method, "resources" | "resource") || http_method_from(method).is_some() { request_guard(call, file)? } else { None };
+        let guard = if matches!(method, "resources" | "resource" | "root") || http_method_from(method).is_some() { request_guard(call, file)? } else { None };
         let spec = ingest_unguarded_route_call(call, method, file, parent, cx)?;
         Ok(match (spec, guard) {
             (Some(spec), Some(guard)) => Some(RouteSpec::Guarded { guard, entries: vec![spec] }),
