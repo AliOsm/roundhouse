@@ -3617,6 +3617,11 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: '24'
+      # Not the runner's own: a new image would move the ledger.
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.24'
+          cache: false
       - uses: actions/download-artifact@v8
         with:
           name: real-blog-fixture
@@ -3630,6 +3635,7 @@ jobs:
       - *unit-test-bundle
       - *unit-test-bundle-again
       - name: Compare each target's answers with CRuby's and its ledger
+        id: probes
         env:
           ROUNDHOUSE_REQUIRE_PREREQUISITES: "1"
         shell: bash
@@ -3643,7 +3649,7 @@ jobs:
             --select differential_probes::probes_answer_as_cruby_on_go 2>&1 | tee "$RUNNER_TEMP/probes.log"
       # The job is green whatever happens above, so the run's page says it.
       - name: Say which ledger no longer holds
-        if: failure()
+        if: ${{ failure() && steps.probes.outcome == 'failure' }}
         run: |
           {
             echo "### Differential probes: a ledger no longer says what the target answers"
