@@ -3590,7 +3590,8 @@ fn build_optional_path_expr(
         }
     }
     let rooted = !pieces.iter().any(|p| matches!(p, Piece::Always(_)));
-    let groups = pieces.iter().filter(|p| matches!(p, Piece::When(..))).count();
+    let slash_stays = rooted && pieces.iter().skip(1).all(|p| matches!(p, Piece::When(_, parts) if matches!(&parts[0], InterpPart::Text { value } if value == "/")));
+    let mut first = true;
     let mut result: Option<Expr> = None;
     for piece in pieces {
         let expr = match piece {
@@ -3610,9 +3611,9 @@ fn build_optional_path_expr(
                     ),
                     Ty::Bool,
                 );
-                // A path of one optional group is `/` without it; of
-                // several it is empty, as `ActionDispatch` answers.
-                let absent = if rooted && groups == 1 { "/" } else { "" };
+                // `ActionDispatch`'s `normalize_path` keeps the leading `/` outside the first group.
+                let absent = if slash_stays && first { "/" } else { "" };
+                first = false;
                 with_ty(
                     Expr::new(
                         Span::synthetic(),
