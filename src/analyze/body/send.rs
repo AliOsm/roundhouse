@@ -1271,7 +1271,7 @@ impl<'a> BodyTyper<'a> {
         }
         if matches!(recv_ty, Ty::Class { id, .. } if id.0.as_str() == PARAM_VALUE) {
             return match method.as_str() {
-                "each_with_index" | "each_with_object" => Some(vec![param_value_ty(), Ty::Int]),
+                "each_with_index" | "with_index" | "each_with_object" => Some(vec![param_value_ty(), Ty::Int]),
                 "each" | "each_pair" | "map" | "collect" | "flat_map" | "filter_map" | "select"
                 | "filter" | "reject" | "any?" | "all?" | "none?" | "count" | "find" | "detect"
                 | "each_value" | "each_key" | "sort_by" | "group_by" | "partition" | "sum" => {
@@ -6474,6 +6474,8 @@ fn param_value_method(method: &Symbol, block_ret: Option<&Ty>) -> Option<Ty> {
         "tap" | "dup" | "freeze" | "compact_blank" => pv(),
         // A list's own, raising for another shape as Ruby does.
         "map!" | "collect!" | "select!" | "reject!" | "keep_if" | "delete_if" if block_ret.is_some() => maybe_pv(),
+        // `each.with_index(1) { … }` answers what `each` walks.
+        "with_index" if block_ret.is_some() => pv(),
         "&" | "|" => Ty::Untyped,
         // Not an Array: a JSON body's number answers these too.
         "-" => Ty::Untyped,

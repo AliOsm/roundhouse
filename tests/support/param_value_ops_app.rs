@@ -4,30 +4,33 @@ use super::emit_and_run;
 
 const CONTROLLER: &str = r##"class ReturnsController < ApplicationController
   def lists
-    params[:rows].map! { |row| row["copies"] = 1 if row["copies"].to_i > 1; row }
+    loan = params[:loan]
+    loan[:rows].map! { |row| row["copies"] = 1 if row["copies"].to_i > 1; row }
     ranked = []
-    params[:ids].each.with_index(1) { |id, rank| ranked << "#{rank}#{id}" }
+    start = loan[:ids].size
+    loan[:ids].each.with_index(1) { |id, rank| ranked << "#{rank}#{id}" }
+    loan[:ids].each.with_index(start) { |id, rank| ranked << "#{rank}#{id}" }
     render plain: [
-      (params[:ids] - ["2"]).join("+"),
-      (params[:ids] & ["2"]).join("+"),
-      (params[:ids] | ["4"]).join("+"),
-      params[:rows].map { |row| row[:copies] }.join("+"),
+      (loan[:ids] - ["2"]).join("+"),
+      (loan[:ids] & ["2"]).join("+"),
+      (loan[:ids] | ["4"]).join("+"),
+      loan[:rows].map { |row| row[:copies] }.join("+"),
       ranked.join("+")
     ].join(",")
   end
 
   def numbers
-    render plain: [params[:count] - 2, params[:count].between?(0, 5)].join(",")
+    render plain: [params[:loan][:count] - 2, params[:loan][:count].between?(0, 5)].join(",")
   end
 
   def files
-    names = params[:files].map(&:original_filename)
-    params[:files].each { |file| names << File.basename(file.original_filename, ".*") }
-    render plain: [names.join("+"), params[:files].first.content_type].join(",")
+    names = params[:loan][:files].map(&:original_filename)
+    params[:loan][:files].each { |file| names << File.basename(file.original_filename, ".*") }
+    render plain: [names.join("+"), params[:loan][:files].first.content_type].join(",")
   end
 
   def text
-    render plain: params[:files].original_filename
+    render plain: params[:loan][:files].original_filename
   rescue NoMethodError
     render plain: "raised"
   end
@@ -37,7 +40,7 @@ end
 pub const SCRIPT: &str = r##"
 def probe(action, params)
   c = ReturnsController.new
-  c.params = params
+  c.params = { "loan" => params }
   c.process_action(action)
   c.response_body
 end
@@ -49,7 +52,7 @@ got = [
   probe(:files, { "files" => [file] }),
   probe(:text, { "files" => "a.txt" })
 ]
-want = ["1+3,2,1+2+3+4,1+1,11+22+33", "3,true", "a.txt+a,text/plain", "raised"]
+want = ["1+3,2,1+2+3+4,1+1,11+22+33+31+42+53", "3,true", "a.txt+a,text/plain", "raised"]
 raise got.inspect unless got == want
 puts "param value ops passed"
 "##;
