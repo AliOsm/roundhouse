@@ -456,6 +456,28 @@ raise statuses.inspect unless statuses == [200, 409, 200, 403]
     run.assert_passes();
 }
 
+/// A child's own limit beside its parent's, and beside a concern's guard: each is asked, as Rails keeps every callback.
+#[test]
+fn a_childs_limit_leaves_its_parents_and_a_concerns_guard() {
+    let parent = "class KeyedParentController < ActionController::Base\n  rate_limit to: 1, within: 60, by: -> { params[:key] }\n\n  def rate_limit\n  end\n  private :rate_limit\nend\n";
+    let concern = "module Guarded\n  extend ActiveSupport::Concern\n\n  included do\n    before_action :rate_limit_2\n  end\n\n  private\n\n  def rate_limit_2\n    head :forbidden if params[:key] == \"no\"\n  end\nend\n";
+    let child = "class KeyedController < KeyedParentController\n  include Guarded\n  rate_limit to: 100, within: 60, by: -> { params[:key] }\n\n  def index\n    head :ok\n  end\nend\n";
+    let run = emit_and_run::real_blog()
+        .write("app/controllers/keyed_parent_controller.rb", parent)
+        .write("app/controllers/concerns/guarded.rb", concern)
+        .write("app/controllers/keyed_controller.rb", child)
+        .edit("config/routes.rb", "Rails.application.routes.draw do", "Rails.application.routes.draw do\n  get \"/keyed\", to: \"keyed#index\"")
+        .run_ruby(
+            r##"
+statuses = %w[a a b no].map do |key|
+  Main.run_rack({ "REQUEST_METHOD" => "GET", "PATH_INFO" => "/keyed", "QUERY_STRING" => "key=#{key}", "HTTP_HOST" => "test.host", "REMOTE_ADDR" => "127.0.0.1", "rack.input" => StringIO.new("") })[0].to_i
+end
+raise statuses.inspect unless statuses == [200, 429, 200, 403]
+"##,
+        );
+    run.assert_passes();
+}
+
 /// `check` without `--continue` collects no survey, and the guard is gone from the output all the same.
 #[test]
 fn a_limit_left_out_is_reported_without_a_survey() {

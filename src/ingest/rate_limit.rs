@@ -1033,6 +1033,8 @@ struct HandlerEnv<'a> {
     bindings: std::collections::BTreeMap<String, Vec<HandlerBinding>>,
     parents: std::collections::BTreeMap<crate::ident::ClassId, crate::ident::ClassId>,
     methods: std::collections::BTreeMap<crate::ident::ClassId, Vec<String>>,
+    /// The controllers that declare a `rate_limit`.
+    limited: std::collections::BTreeSet<crate::ident::ClassId>,
     unsafe_qualified_consts: std::collections::BTreeSet<String>,
     unsafe_leaf_consts: std::collections::BTreeSet<String>,
     unsafe_owners: std::collections::BTreeSet<String>,
@@ -1185,6 +1187,11 @@ impl<'a> HandlerEnv<'a> {
             methods: app.library_classes.iter()
                 .map(|c| (c.name.clone(), c.methods().map(|m| m.name.as_str().to_string()).collect()))
                 .chain(app.controllers.iter().map(|c| (c.name.clone(), c.actions().map(|a| a.name.as_str().to_string()).collect())))
+                .collect(),
+            limited: app.controllers.iter()
+                .filter(|c| c.body.iter().any(|item| matches!(item, ControllerBodyItem::Unknown { expr, .. }
+                    if matches!(&*expr.node, ExprNode::Send { recv: None, method, .. } if method.as_str() == "rate_limit"))))
+                .map(|c| c.name.clone())
                 .collect(),
             unsafe_qualified_consts: tracker.qualified,
             unsafe_leaf_consts: tracker.leaves,
@@ -2152,11 +2159,13 @@ fn collect_limits(
     let mut methods: std::collections::BTreeSet<String> = controller.actions()
         .map(|a| a.name.as_str().to_string()).collect();
     // Nor an ancestor's: this class's filter would run in place of the parent's guard, or call itself as its own `with:`.
+    let mut inherits_a_limit = false;
     if let Some(env) = env {
         let mut ancestor = env.parents.get(&controller.name);
         let mut seen = std::collections::BTreeSet::new();
         while let Some(id) = ancestor.filter(|id| seen.insert((*id).clone())) {
             methods.extend(env.methods.get(id).into_iter().flatten().cloned());
+            inherits_a_limit |= env.limited.contains(id);
             ancestor = env.parents.get(id);
         }
     }
@@ -2202,7 +2211,14 @@ fn collect_limits(
         };
         // Two macros on one controller (or one without a `name:`) must
         // not collide on the method name; the ordinal keeps them apart.
-        let stem = limit.method.clone();
+        // Not the ordinal alone beside other classes' methods: an ancestor's limiter or a concern's guard may be `rate_limit_2`.
+        let own = limit.method.clone();
+        let stem = format!("{own}_of_{}", path.replace('/', "_"));
+        if inherits_a_limit {
+            limit.method = stem.clone();
+        }
+        let twice = found.iter().any(|(_, earlier): &(usize, Limit)| earlier.method == own);
+        let stem = if twice && !inherits_a_limit { own } else { stem };
         let mut ordinal = 2;
         let handlers = format!("{} {}", limit.with_src, limit.key_prelude.as_deref().unwrap_or_default());
         while handlers.contains(&format!("self.{}()", limit.method)) || !methods.insert(limit.method.clone()) {
