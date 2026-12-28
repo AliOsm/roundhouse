@@ -24356,6 +24356,10 @@ mod touch_saved_changes_app;
 mod increment_touch;
 #[path = "support/increment_touch_app.rs"]
 mod increment_touch_app;
+#[path = "emit_and_run/pluck_rows.rs"]
+mod pluck_rows;
+#[path = "support/pluck_rows_app.rs"]
+mod pluck_rows_app;
 #[path = "emit_and_run/touch_saved_changes.rs"]
 mod touch_saved_changes;
 #[path = "support/run_callbacks_app.rs"]
@@ -25141,6 +25145,8 @@ mod as_json_keyword_call_app;
 mod params_merge_wins_app;
 #[path = "emit_and_run/params_merge_wins.rs"]
 mod params_merge_wins;
+#[path = "emit_and_run/classes_after_a_model.rs"]
+mod classes_after_a_model;
 #[path = "emit_and_run/cruby_parity_edges.rs"]
 mod cruby_parity_edges;
 #[path = "emit_and_run/migration_reversal.rs"]

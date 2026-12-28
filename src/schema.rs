@@ -393,10 +393,17 @@ fn deserialize_key_columns<'de, D: serde::Deserializer<'de>>(input: D) -> Result
     Ok(match Columns::deserialize(input)? { Columns::One(c) => vec![c], Columns::Many(cs) => cs })
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CheckConstraint {
     pub name: Option<String>,
     pub expression: String,
+    /// `validate: false` on PostgreSQL emits `NOT VALID` (still enforces all new rows).
+    #[serde(default = "default_true")]
+    pub validated: bool,
     /// Ingest-only: the PostgreSQL text `expression` was rewritten from
     /// for SQLite (`carry_postgres_check`). PostgreSQL rereads that text
     /// when a column it names changes, so ingest carries it again then.
