@@ -7467,11 +7467,12 @@ fn callback_handlers(value: &ruby_prism::Node<'_>, file: &str) -> Option<Vec<cra
         if reads_self(&read) {
             return None;
         }
-        // Nor what a method cannot see: a local of the class body.
-        let mut bound: Vec<String> = names.clone();
-        let mut read_names = Vec::new();
-        local_names(&read, &mut bound, &mut read_names);
-        if read_names.iter().any(|name| !bound.contains(name)) {
+        // Nor what a method cannot see: a local of the class body, read or written.
+        let mut bound = LocalTables(names.iter().cloned().collect());
+        ruby_prism::Visit::visit_lambda_node(&mut bound, &lambda);
+        let mut used = Vec::new();
+        local_names(&read, &mut used);
+        if used.iter().any(|name| !bound.0.contains(name)) {
             return None;
         }
         Some(Handler::Proc { owner: owner.clone(), record: record.clone(), body: String::from_utf8_lossy(body.location().as_slice()).into_owned() })
@@ -7482,15 +7483,26 @@ fn callback_handlers(value: &ruby_prism::Node<'_>, file: &str) -> Option<Vec<cra
     }
 }
 
-fn local_names(e: &Expr, bound: &mut Vec<String>, read: &mut Vec<String>) {
-    use crate::expr::{ExprNode, LValue};
-    match &*e.node {
-        ExprNode::Var { name, .. } => read.push(name.as_str().to_string()),
-        ExprNode::Assign { target: LValue::Var { name, .. }, .. } => bound.push(name.as_str().to_string()),
-        ExprNode::Lambda { params, .. } => bound.extend(params.iter().map(|p| p.as_str().to_string())),
-        _ => {}
+/// The locals a lambda and the blocks in it introduce.
+struct LocalTables(std::collections::BTreeSet<String>);
+
+impl<'pr> ruby_prism::Visit<'pr> for LocalTables {
+    fn visit_lambda_node(&mut self, node: &ruby_prism::LambdaNode<'pr>) {
+        self.0.extend(node.locals().iter().map(|l| constant_id_str(&l).to_string()));
+        ruby_prism::visit_lambda_node(self, node);
     }
-    e.node.for_each_child(&mut |c| local_names(c, bound, read));
+    fn visit_block_node(&mut self, node: &ruby_prism::BlockNode<'pr>) {
+        self.0.extend(node.locals().iter().map(|l| constant_id_str(&l).to_string()));
+        ruby_prism::visit_block_node(self, node);
+    }
+}
+
+fn local_names(e: &Expr, used: &mut Vec<String>) {
+    use crate::expr::{ExprNode, LValue};
+    if let ExprNode::Var { name, .. } | ExprNode::Assign { target: LValue::Var { name, .. }, .. } | ExprNode::OpAssign { target: LValue::Var { name, .. }, .. } = &*e.node {
+        used.push(name.as_str().to_string());
+    }
+    e.node.for_each_child(&mut |c| local_names(c, used));
 }
 
 fn reads_self(e: &Expr) -> bool {
@@ -7501,6 +7513,7 @@ fn reads_self(e: &Expr) -> bool {
             | ExprNode::Ivar { .. }
             | ExprNode::Send { recv: None, .. }
             | ExprNode::Return { .. }
+            | ExprNode::Next { .. }
             | ExprNode::MultiAssign { .. }
             | ExprNode::Assign { target: crate::expr::LValue::Ivar { .. }, .. }
             | ExprNode::OpAssign { target: crate::expr::LValue::Ivar { .. }, .. }
@@ -7720,6 +7733,7 @@ fn parse_association(
                 }
                 // Not reported here: only the ruby family runs them, so the target decides (`has_many_hold`).
                 "before_add" | "after_add" | "before_remove" | "after_remove" if method == "has_many" => {
+                    callbacks.retain(|earlier| earlier.kind.as_str() != key);
                     callbacks.push(crate::dialect::AssociationCallback {
                         kind: Symbol::from(key.as_str()),
                         handlers: callback_handlers(&value, file),

@@ -38,7 +38,7 @@ pub(crate) fn method_for(call: &str, args: usize) -> Option<&'static str> {
         ("delete_all", 0) => Some(DELETE_ALL),
         ("clear", 0) => Some(CLEAR),
         ("destroy_all", 0) => Some(DESTROY_ALL),
-        ("<<", 1) => Some(APPEND),
+        ("<<", 1) | ("push" | "append" | "concat", 1..) => Some(APPEND),
         _ => None,
     }
 }

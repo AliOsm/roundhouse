@@ -5,44 +5,55 @@ use super::emit_and_run;
 
 pub const SCRIPT: &str = "Probe.run\nputs \"probe passed\"\n";
 
-pub const EXPECTED: &str = r##"build: before "a" false true 0; after a false 1
-new: before "n" false true 1; after n false 2
-create!: before "b" false true 0; after b true 1
-create: before "c" false true 1; after c true 2
-create invalid: before "" false true 2; after  false 3
+pub const EXPECTED: &str = r##"build: before "a" false true 0; after a false true 1
+new: before "n" false true 1; after n false true 2
+create!: before "b" false true 0; after b true true 1
+create: before "c" false true 1; after c true true 2
+create invalid: before "" false true 2; after  false true 3
 create! invalid: before "" false true 3 raised ActiveRecord::RecordInvalid
-push: before "d" false false 2; after d true 3
-push two: before "e" false false 3; after e true 4; before "f" false false 4; after f true 5
+push: before "d" false false 2; after d true true 3
+push two: before "e" false false 3; after e true true 4; before "f" false false 4; after f true true 5
 banned: before "banned" false true 5 raised ArgumentError
 after banned 5 0
 delete: 
 destroy: 
-replace: before "x" false false 0; after x true 1
+replace: before "x" false false 0; after x true true 1
 clear: 
 destroy_all: 
-new owner build: before "q" false true 0; after q false 1
-new owner push: before "r" false false 1; after r false 2
+new owner build: before "q" false true 0; after q false true 1
+new owner push: before "r" false false 1; after r false true 2
 new owner save: 
-limit: before "l0" false true 2; after l0 false 3; before "l1" false true 3; after l1 false 4; before "l2" false true 4; after l2 false 5
+limit: before "l0" false true 2; after l0 false true 3; before "l1" false true 3; after l1 false true 4; before "l2" false true 4; after l2 false true 5
 ["Tracks too many", "Tracks too many"]
-new owner assign: before "one" false false 0; after one false 1; before "two" false false 1; after two false 2
-new owner assign again: before "three" false false 1; after three false 2
+new owner assign: before "one" false false 0; after one false true 1; before "two" false false 1; after two false true 2
+new owner assign again: before "three" false false 1; after three false true 2
 assigned save: 
 ["one", "three"]
 ["one", "three"]
-new with: before "w" false false 0; after w false 1
-loaded create: before "lc" false true 2; after lc true 3
+new with: before "w" false false 0; after w false true 1
+loaded create: before "lc" false true 2; after lc true true 3
 ["one", "three", "lc"]
-loaded build: before "lb" false true 3; after lb false 4
-push invalid: before "" false false 4; after  false 5
-push detach: before "detach" false false 5; after detach true 6
-create detach: before "detach" false true 6; after detach true 7
+loaded build: before "lb" false true 3; after lb false true 4
+push invalid: before "" false false 4; after  false true 5
+push detach: before "detach" false false 5; after detach true true 6
+create detach: before "detach" false true 6; after detach true true 7
 2
 after raises: before "late" false true 7 raised ArgumentError
 0
-same row: before "kept" true false 0; after kept true 1
+same row: before "kept" true false 0; after kept true true 1
 same row again: 
 []
+scoped create!: before "sc" false true 0; after sc true true 1
+scoped create: before "over" false true 1; after over true true 2
+scoped build: before "sb" false true 2; after sb false true 3
+["sc", "over"]
+list with a bad one: before "g1" false false 2; after g1 true true 3; before "" false false 3; after  false true 4; before "g2" false false 4; after g2 false true 5
+0
+append: before "ap" false false 2; after ap true true 3
+concat: before "c1" false false 3; after c1 true true 4; before "c2" false false 4; after c2 true true 5
+splat: before "s1" false false 5; after s1 true true 6; before "s2" false false 6; after s2 true true 7
+["sc", "over", "ap", "c1", "c2", "s1", "s2"]
+["p1", "p2", "p3"]
 found owner: 
 6
 load: 
@@ -62,7 +73,7 @@ end
             "app/models/playlist.rb",
             r##"class Playlist < ApplicationRecord
   has_many :tracks, dependent: :destroy,
-    before_add: [:note_before, :limit, :detach], after_add: [:refuse_late, ->(owner, track) { owner.events << "after #{track.title} #{track.persisted?} #{owner.tracks.size}" }]
+    before_add: [:note_before, :limit, :detach], after_add: [:refuse_late, ->(owner, track) { owner.events << "after #{track.title} #{track.persisted?} #{track.playlist.equal?(owner)} #{owner.tracks.size}" }]
 
   def events
     @events ||= []
@@ -189,6 +200,23 @@ end
     m = Mixtape.create!(name: "again")
     m.songs.create!(title: "s")
     puts m.log.inspect
+    v = Playlist.create!(name: "more")
+    show("scoped create!", v) { v.tracks.where(title: "sc").create! }
+    show("scoped create", v) { v.tracks.where(title: "sc").create(title: "over") }
+    show("scoped build", v) { v.tracks.where(title: "sb").build }
+    puts Track.where(playlist_id: v.id).order(:id).map(&:title).inspect
+    v = Playlist.find(v.id)
+    show("list with a bad one", v) { v.tracks.push(Track.new(title: "g1"), Track.new(title: ""), Track.new(title: "g2")) }
+    puts Track.where(title: ["g1", "g2"]).count
+    v = Playlist.find(v.id)
+    show("append", v) { v.tracks.append(Track.new(title: "ap")) }
+    show("concat", v) { v.tracks.concat([Track.new(title: "c1"), Track.new(title: "c2")]) }
+    show("splat", v) { v.tracks.push(*[Track.new(title: "s1"), Track.new(title: "s2")]) }
+    puts Track.where(playlist_id: v.id).order(:id).map(&:title).inspect
+    x = Mixtape.create!(name: "plain")
+    x.songs.push(Song.new(title: "p1"), Song.new(title: "p2"))
+    x.songs.concat(Song.new(title: "p3"))
+    puts Song.where(mixtape_id: x.id).order(:id).map(&:title).inspect
     show("found owner", r) { Playlist.find(r.id).tracks.create!(title: "fo") }
     puts Track.where(playlist_id: r.id).count
     show("load", q) { Playlist.find(q.id).tracks.to_a }
@@ -218,3 +246,26 @@ end
 "##,
         )
 }
+
+/// A controller's own spellings of the add, whose attributes are its permitted params.
+pub fn controller_app(create: &str) -> emit_and_run::Overlay {
+    emit_and_run::real_blog()
+        .edit(
+            "app/models/article.rb",
+            "has_many :comments, dependent: :destroy",
+            "has_many :comments, dependent: :destroy, before_add: :sign\n\n  def sign(comment)\n    comment.commenter = \"signed #{comment.commenter} #{comment.persisted?}\"\n  end",
+        )
+        .edit("app/controllers/comments_controller.rb", "@comment = @article.comments.build(comment_params)\n    if @comment.save", create)
+}
+
+pub const POST: &str = r##"
+ActionController::Base.allow_forgery_protection = false
+article = Article.create!(title: "Hello", body: "A body long enough for validation.")
+body = "comment[commenter]=ann&comment[body]=hi"
+env = { "REQUEST_METHOD" => "POST", "PATH_INFO" => "/articles/#{article.id}/comments", "CONTENT_LENGTH" => body.bytesize.to_s,
+        "CONTENT_TYPE" => "application/x-www-form-urlencoded", "HTTP_ACCEPT" => "text/html" }
+status, _ = Main.dispatch_core(env, StringIO.new(body))
+raise status.to_s unless status == 302
+raise Comment.all.map(&:commenter).inspect unless Comment.all.map(&:commenter) == ["signed ann false"]
+puts "signed"
+"##;

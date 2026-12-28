@@ -82,7 +82,7 @@ use crate::lower::model_to_library::markers::is_abstract_class;
 fn used_names(app: &App) -> BTreeSet<String> {
     fn walk(e: &Expr, out: &mut BTreeSet<String>) {
         if let ExprNode::Send { recv: Some(recv), method, args, .. } = &*e.node
-            && matches!(method.as_str(), "build" | "<<" | "create" | "create!" | "update")
+            && matches!(method.as_str(), "build" | "<<" | "push" | "append" | "concat" | "create" | "create!" | "update")
             && let ExprNode::Send { method: name, args: assoc_args, .. } = &*recv.node
             && assoc_args.is_empty()
             && (method.as_str() != "update" || args.len() == 1)
@@ -104,7 +104,7 @@ fn used_names(app: &App) -> BTreeSet<String> {
         }
         fn uses(e: &Expr, map: &std::collections::BTreeMap<String, String>, out: &mut BTreeSet<String>) {
             if let ExprNode::Send { recv: Some(recv), method, args, .. } = &*e.node
-                && matches!(method.as_str(), "build" | "<<" | "create" | "create!" | "update")
+                && matches!(method.as_str(), "build" | "<<" | "push" | "append" | "concat" | "create" | "create!" | "update")
                 && (method.as_str() != "update" || args.len() == 1)
                 && let ExprNode::Var { name, .. } = &*recv.node
                 && let Some(read) = map.get(name.as_str())
@@ -337,6 +337,12 @@ fn add_callbacks(model: &Model, assoc: &Association) -> Option<Vec<(bool, Vec<As
 /// Whether the method, or one of the model's own it calls, throws.
 fn reaches_throw(model: &Model, name: &Symbol, seen: &mut BTreeSet<Symbol>) -> bool {
     fn walk(model: &Model, e: &Expr, seen: &mut BTreeSet<Symbol>) -> bool {
+        if let ExprNode::Send { recv: Some(recv), method, .. } = &*e.node
+            && method.as_str() == "throw"
+            && matches!(&*recv.node, ExprNode::Const { path } if path.last().is_some_and(|c| c.as_str() == "Kernel"))
+        {
+            return true;
+        }
         if let ExprNode::Send { recv, method, .. } = &*e.node
             && recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef))
             && (method.as_str() == "throw" || reaches_throw(model, method, seen))
@@ -382,15 +388,20 @@ fn with_add_callbacks(
         }
     }
     let push = src.find(&format!("  def __push_{n}(record)\n")).expect("the held source pushes");
-    let push_all = src.find(&format!("  def __push_all_{n}(records)\n")).expect("the held source pushes lists");
+    let rest = src.find(&format!("  def __{n}_update(attrs)\n")).expect("the held source updates in place");
     let head = src[..push].replacen(&format!("def __hold_{n}("), &format!("def __keep_{n}("), 1);
+    // The owner itself where the record has a reader of it, as Rails sets the inverse; its writer stores the key too.
+    let own = set_owner.replace("      ", "    ");
+    let adopt = if set_owner.is_empty() { format!("record.{fk} = id\n{set_type}") } else { format!("{}{set_type}", set_owner.trim_start()) };
     format!(
         "{head}{procs}  def __adding_{n}(record)\n{before}    nil\n  end\n\n  def __added_{n}(record)\n{after}    nil\n  end\n\n  \
+         def __own_{n}(record)\n{own}    record\n  end\n\n  \
          def __hold_{n}(record)\n    __adding_{n}(record)\n    __keep_{n}(record)\n    __added_{n}(record)\n    record\n  end\n\n  \
-         def __create_{n}(record)\n    {owner}.transaction do\n      __adding_{n}(record)\n      record.{fk} = id\n{set_type}      saved = record.save\n      __keep_{n}(record)\n      __added_{n}(record)\n      raise ActiveRecord::Rollback unless saved\n    end\n    record\n  end\n\n  \
-         def __create_bang_{n}(record)\n    {owner}.transaction do\n      __adding_{n}(record)\n      record.{fk} = id\n{set_type}      record.save!\n      __keep_{n}(record)\n      __added_{n}(record)\n    end\n    record\n  end\n\n  \
-         def __push_{n}(record)\n    if new_record?\n      __adding_{n}(record)\n{set_owner}{set_type}      __keep_{n}(record)\n      __added_{n}(record)\n      return {n}\n    end\n    pushed = false\n    {owner}.transaction do\n      __adding_{n}(record)\n      record.{fk} = id\n{set_type}      pushed = record.save\n      @{n}_loaded = false\n      __keep_{n}(record) unless pushed\n      __added_{n}(record)\n      raise ActiveRecord::Rollback unless pushed\n    end\n    pushed ? {n} : nil\n  end\n\n{}",
-        &src[push_all..]
+         def __create_{n}(record)\n    {owner}.transaction do\n      __adding_{n}(record)\n      {adopt}      saved = record.save\n      __keep_{n}(record)\n      __added_{n}(record)\n      raise ActiveRecord::Rollback unless saved\n    end\n    record\n  end\n\n  \
+         def __create_bang_{n}(record)\n    {owner}.transaction do\n      __adding_{n}(record)\n      {adopt}      record.save!\n      __keep_{n}(record)\n      __added_{n}(record)\n    end\n    record\n  end\n\n  \
+         def __push_{n}(record)\n    __push_all_{n}([record])\n  end\n\n  \
+         def __push_all_{n}(records)\n    if new_record?\n      records.each do |record|\n        __adding_{n}(record)\n{set_owner}{set_type}        __keep_{n}(record)\n        __added_{n}(record)\n      end\n      return {n}\n    end\n    pushed = true\n    {owner}.transaction do\n      records.each do |record|\n        __adding_{n}(record)\n        {adopt}        if pushed\n          pushed = record.save\n          @{n}_loaded = false\n        end\n        __keep_{n}(record) unless pushed\n        __added_{n}(record)\n      end\n      raise ActiveRecord::Rollback unless pushed\n    end\n    pushed ? {n} : nil\n  end\n\n{}",
+        &src[rest..]
     )
 }
 
@@ -487,7 +498,8 @@ pub(crate) fn expand(app: &mut App) {
     if used.is_empty() && !app.models.iter().any(|m| m.associations().any(|a| matches!(a, Association::HasMany { callbacks, .. } if !callbacks.is_empty()))) {
         return;
     }
-    let built = called_names(app, "build");
+    let mut built = called_names(app, "build");
+    built.extend(names_in_callbacks(app));
     // The staged `build`s' signatures, as the held ones' below.
     let mut builds: Vec<(crate::ident::ClassId, String, crate::ident::ClassId)> = Vec::new();
     let snapshot = app.models.clone();
@@ -703,7 +715,7 @@ pub(crate) fn expand(app: &mut App) {
             effects: Default::default(),
         }));
         let table = app.rbs_signatures.entry(model).or_default();
-        for kept in ["keep", "create", "create_bang"] {
+        for kept in ["own", "keep", "create", "create_bang"] {
             table.insert(crate::ident::Symbol::from(format!("__{kept}_{name}")), takes(record.clone()));
         }
         for around in ["adding", "added"] {

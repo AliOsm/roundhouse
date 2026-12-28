@@ -10,6 +10,22 @@ fn the_callbacks_run_around_each_add() {
     assert!(run.stdout.contains(has_many_before_after_add_app::EXPECTED), "{}", run.stdout);
 }
 
+#[test]
+fn a_controllers_add_runs_them_too() {
+    for create in [
+        "@comment = @article.comments.build(comment_params)\n    if @comment.save",
+        "@comment = @article.comments.create(comment_params)\n    if @comment.persisted?",
+        "@comment = @article.comments.create!(comment_params)\n    if @comment.persisted?",
+        "comment = @article.comments.build(comment_params)\n    if comment.save",
+        "@article.comments.create!(comment_params)\n    if true",
+        "@comment = @article.comments.new\n    @comment.commenter = \"ann\"\n    @comment.commenter = \"signed ann false\"\n    @comment.body = \"hi\"\n    if @comment.save",
+    ] {
+        let run = has_many_before_after_add_app::controller_app(create).run_ruby(has_many_before_after_add_app::POST);
+        run.assert_passes();
+        assert!(run.stdout.contains("signed"), "{create}: {}", run.stdout);
+    }
+}
+
 fn with_callbacks(handler: &str) -> emit_and_run::Overlay {
     emit_and_run::real_blog().edit(
         "app/models/article.rb",
@@ -44,6 +60,8 @@ fn a_handler_it_cannot_carry_is_reported() {
         "->(_owner, comment) { comment.body = prefix }",
         "->(_owner, comment, **options) { comment.body = options.to_s }",
         "->(_owner, comment) { @last = comment }",
+        "->(_owner, comment) { prefix = comment.body }",
+        "->(_owner, comment) { next if comment.body.nil?; comment.body = \"x\" }",
     ] {
         assert_eq!(written(&format!("before_add: {handler}")), ["before_add:"], "{handler}");
     }
