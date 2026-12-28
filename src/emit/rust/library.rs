@@ -258,6 +258,23 @@ pub fn emit_library_class(class: &LibraryClass) -> Result<String, String> {
         (format!("<{}>", names.join(", ")), format!("<{}>", bounds.join(", ")))
     };
     writeln!(out, "pub struct {name}{params} {{").unwrap();
+    // Ruby allows a class parameter used only in method signatures.
+    // Rust requires it to appear in the struct as well (E0392).
+    let mut marker = None;
+    if let Some(binder) = class.class_params() {
+        let missing: Vec<_> = names.iter().enumerate().filter_map(|(index, n)| {
+            let param = Ty::TypeParam { binder: binder.clone(), index };
+            (!ivars.iter().any(|(_, ty)| ty == &param)).then_some(*n)
+        }).collect();
+        if !missing.is_empty() {
+            let mut field = String::from("_marker");
+            while ivars.iter().any(|(n, _)| *n == field) {
+                field.push('_');
+            }
+            writeln!(out, "    {field}: std::marker::PhantomData<fn() -> ({},)>,", missing.join(", ")).unwrap();
+            marker = Some(field);
+        }
+    }
     // Fields are `pub` so legacy-emit-style controller test bodies
     // (`@article.title`, `Article.last.id`) — which use field
     // access syntax rather than getter method calls — resolve
@@ -302,7 +319,7 @@ pub fn emit_library_class(class: &LibraryClass) -> Result<String, String> {
                 MethodReceiver::Instance => {
                     let is_static = static_method_names.contains(m.name.as_str());
                     let mutates = mutating_methods.contains(m.name.as_str());
-                    emit_instance_method(m, mutates, is_static, &name, &ivars)?
+                    emit_instance_method(m, mutates, is_static, marker.as_deref(), &ivars)?
                 }
             };
             for line in body.lines() {

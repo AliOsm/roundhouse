@@ -43,10 +43,34 @@ impl Ty {
         let Ty::Fn(sig) = self else { return None };
         let binder = self.class_binder(owner)?;
         let mut slots = vec![None; binder.names.len()];
-        for (param, arg) in sig.params.iter().zip(args) {
-            if let Some(actual) = &arg.ty {
-                param.ty.bind_argument(owner, actual, &mut slots);
+        use super::ParamKind;
+        // Reserve trailing required arguments before consuming an optional
+        // or a splat. Keyword parameters have no positional slot.
+        let mut next = 0;
+        for (i, param) in sig.params.iter().enumerate() {
+            let tail = || {
+                sig.params[i + 1..]
+                    .iter()
+                    .filter(|p| matches!(p.kind, ParamKind::Required))
+                    .count()
+            };
+            let (pattern, count) = match param.kind {
+                ParamKind::Required => (param.ty.as_ref(), 1),
+                ParamKind::Optional if args.len() > next + tail() => (param.ty.as_ref(), 1),
+                ParamKind::Rest => {
+                    let Ty::Array { elem } = param.ty.as_ref() else {
+                        continue;
+                    };
+                    (elem.as_ref(), args.len().saturating_sub(next + tail()))
+                }
+                _ => continue,
+            };
+            for arg in args.iter().skip(next).take(count) {
+                if let Some(actual) = &arg.ty {
+                    pattern.bind_argument(owner, actual, &mut slots);
+                }
             }
+            next += count;
         }
         Some(Ty::Class {
             id: owner.clone(),
@@ -65,6 +89,13 @@ impl Ty {
                     Some(previous) if &previous != actual => Ty::Untyped,
                     _ => actual.clone(),
                 });
+            }
+            (Ty::Union { variants }, _) if variants.len() == 2 && variants.contains(&Ty::Nil) => {
+                let pattern = self.peel_nilable();
+                let actual = actual.peel_nilable();
+                if !matches!(actual, Ty::Nil) && !matches!(pattern, Ty::Union { .. }) {
+                    pattern.bind_argument(owner, actual, slots);
+                }
             }
             (Ty::Array { elem }, Ty::Array { elem: arg }) => elem.bind_argument(owner, arg, slots),
             (Ty::Hash { key, value }, Ty::Hash { key: k, value: v }) => {

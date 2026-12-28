@@ -309,6 +309,35 @@ pub(crate) fn lower_with_generic_classes(
     let (mut classes, registry) = lower_models_with_registry_params_and_views(
         &app.models, &app.schema, &app.views, extras, specs,
     );
+    // App analysis leaves implicit receivers bare. Resolve them after
+    // all sibling signatures are present, as for other library methods.
+    let typer = crate::analyze::BodyTyper::new(&registry);
+    for class in &mut libraries {
+        let Some(binder) = class.class_params().cloned() else { continue };
+        let mut ivars = HashMap::default();
+        for method in &class.methods {
+            crate::analyze::extract_ivar_assignments(&method.body, &mut ivars);
+        }
+        for method in &mut class.methods {
+            let mut ctx = crate::analyze::Ctx::default();
+            ctx.self_ty = Some(Ty::Class {
+                id: class.name.clone(),
+                args: (0..binder.names.len()).map(|index| Ty::TypeParam {
+                    binder: binder.clone(), index,
+                }).collect(),
+            });
+            ctx.class_side = method.receiver == MethodReceiver::Class;
+            ctx.instance_body = !ctx.class_side;
+            ctx.annotate_self_dispatch = true;
+            ctx.ivar_bindings = ivars.clone();
+            if let Some(Ty::Fn(sig)) = &method.signature {
+                for (p, t) in method.params.iter().zip(&sig.params) {
+                    ctx.local_bindings.insert(p.name.clone(), (*t.ty).clone());
+                }
+            }
+            typer.analyze_expr(&mut method.body, &ctx);
+        }
+    }
     classes.extend(libraries);
     (classes, registry)
 }

@@ -10,8 +10,12 @@ mod scratch;
 
 const SOURCE: &[u8] = br#"
 class Box
-  def initialize(value)
-    @value = value
+  def initialize(item)
+    @value = item
+  end
+
+  def read
+    value
   end
 
   def value
@@ -22,6 +26,10 @@ end
 class Consumer
   def self.number
     Box.new(42).value
+  end
+
+  def self.labels
+    Box.new(["left", "right"]).value
   end
 
   def self.text
@@ -37,12 +45,14 @@ end
 const SIG: &str = r#"
 class Box[T]
   @value: T
-  def initialize: (T value) -> void
+  def initialize: (T item) -> void
+  def read: () -> T
   def value: () -> T
 end
 
 class Consumer
   def self.number: () -> Integer
+  def self.labels: () -> Array[String]
   def self.text: () -> String
   def self.article: (Article article) -> Article
 end
@@ -87,6 +97,7 @@ fn constructor_infers_independent_arguments() {
         let expected = match method.name.as_str() {
             "number" => "Integer",
             "text" => "String",
+            "labels" => "Array[String]",
             "article" => "Article",
             _ => unreachable!(),
         };
@@ -119,7 +130,7 @@ fn declarations_keep_type_parameters() {
     let (rs, kt) = generated();
     assert!(rs.contains("struct Box<T>"), "{rs}");
     assert!(rs.contains("pub value: T,"), "{rs}");
-    assert!(kt.contains("class Box<T>(value: T)"), "{kt}");
+    assert!(kt.contains("class Box<T>(item: T)"), "{kt}");
     assert!(kt.contains("fun value(): T"), "{kt}");
 }
 
@@ -137,11 +148,20 @@ fn run(cmd: &mut Command) {
 fn rust_box_runs() {
     let dir = scratch::dir("rust-box");
     let (mut rs, _) = generated();
+    let classes = parse_library_with_rbs(
+        b"class Pair\n def initialize(first, ignored)\n @first = first\n end\n def replace(item)\n @first = item\n end\n def first\n @first\n end\nend",
+        "class Pair[A, B]\n def initialize: (A first, B ignored) -> void\n def replace: (A item) -> void\n def first: () -> A\nend",
+        "pair.rb",
+    ).unwrap();
+    rs.push_str(&rust::emit_library_classes(&classes).unwrap());
     rs.push_str(
         r#"
 #[derive(Clone)]
 struct Article { id: i64 }
 fn main() {
+    let mut pair = Pair::new(1_i64, true);
+    pair.replace(3_i64);
+    assert_eq!(pair.first(), 3);
     let number: i64 = Box::new(42_i64).value();
     assert_eq!(number, 42);
     let text = Box::new(String::from("hello"));
@@ -149,6 +169,7 @@ fn main() {
     assert_eq!(text.value(), "hello");
     let article: Article = Box::new(Article { id: 7 }).value();
     assert_eq!(article.id, 7);
+    assert_eq!(Consumer::labels(), ["left", "right"]);
     assert_eq!(Consumer::number(), 42);
     assert_eq!(Consumer::text(), "hello");
     assert_eq!(Consumer::article(article).id, 7);
@@ -178,6 +199,7 @@ fun main() {
     val article = Article(7L)
     val same: Article = Box(article).value()
     check(same === article)
+    check(Consumer.labels() == listOf("left", "right"))
     check(Consumer.number() == 42L)
     check(Consumer.text() == "hello")
     check(Consumer.article(article) === article)
@@ -247,9 +269,75 @@ fn application_sidecar_supplies_the_generic_library_and_model_call() {
         let (files, diagnostics) =
             roundhouse::emit::diagnostics::scope(|| target_files(&app, &dir, target).unwrap());
         assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        let boxed = &files
+            .iter()
+            .find(|(name, _)| name.ends_with(path))
+            .unwrap()
+            .1;
+        let call = if target == BuildTarget::Rust {
+            "self.value()"
+        } else {
+            "this.value()"
+        };
+        assert!(boxed.contains(call), "{boxed}");
         for (file, snippet) in [(path, declaration), (caller, signature)] {
             let (_, code) = files.iter().find(|(name, _)| name.ends_with(file)).unwrap();
             assert!(code.contains(snippet), "{file} lacks {snippet}");
         }
+    }
+}
+
+#[test]
+fn constructors_reserve_trailing_arguments_and_match_nullable_patterns() {
+    for (signature, params, args) in [
+        (
+            "*String labels, T value",
+            "*labels, value",
+            "\"a\", \"b\", 42",
+        ),
+        ("?String label, T value", "label = nil, value", "42"),
+        ("T? value", "value", "42"),
+    ] {
+        let source = format!(
+            "class Holder\n def initialize({params})\n @value = value\n end\nend\nclass Use\n def self.run\n Holder.new({args})\n end\nend"
+        );
+        let sig = format!(
+            "class Holder[T]\n def initialize: ({signature}) -> void\nend\nclass Use\n def self.run: () -> Holder[Integer]\nend"
+        );
+        let classes = parse_library_with_rbs(source.as_bytes(), &sig, "holder.rb").unwrap();
+        assert_eq!(
+            print_ty(classes[1].methods[0].body.ty.as_ref().unwrap()),
+            "Holder[Integer]",
+            "{signature}"
+        );
+    }
+}
+
+#[test]
+fn rust_library_only_project_provides_view_imports() {
+    use roundhouse::project::{BuildTarget, target_files};
+    let dir = scratch::dir("library-only");
+    for sub in ["lib", "sig"] {
+        std::fs::create_dir_all(dir.join(sub)).unwrap();
+    }
+    std::fs::write(
+        dir.join("lib/box.rb"),
+        std::str::from_utf8(SOURCE)
+            .unwrap()
+            .split("class Consumer")
+            .next()
+            .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("sig/box.rbs"),
+        SIG.split("class Consumer").next().unwrap(),
+    )
+    .unwrap();
+    let mut app = roundhouse::ingest::ingest_app(&dir).unwrap();
+    roundhouse::analyze::Analyzer::new(&app).analyze(&mut app);
+    let files = target_files(&app, &dir, BuildTarget::Rust).unwrap();
+    for file in ["src/models/box.rs", "src/views/mod.rs"] {
+        assert!(files.iter().any(|(name, _)| name.ends_with(file)), "{file}");
     }
 }

@@ -55,10 +55,15 @@ pub(crate) fn coerce_arg_for_param_ty(arg: &Expr, param_ty: &crate::ty::Ty) -> S
     use crate::ty::Ty;
     // Generic fields store the owned Ruby string. Inferring T as &str
     // from a literal would make Box.new("x").value return a borrow.
-    if matches!(param_ty, Ty::TypeParam { .. })
-        && matches!(arg.ty, Some(Ty::Str | Ty::Sym))
-    {
-        return format!("({}).to_string()", emit_expr(arg));
+    if matches!(param_ty, Ty::TypeParam { .. }) {
+        if matches!(arg.ty, Some(Ty::Str | Ty::Sym)) {
+            return format!("({}).to_string()", emit_expr(arg));
+        }
+        if let ExprNode::Array { elements, .. } = &*arg.node {
+            let items = elements.iter().map(|item| coerce_arg_for_param_ty(item, param_ty))
+                .collect::<Vec<_>>();
+            return format!("vec![{}]", items.join(", "));
+        }
     }
     // Bare `nil` into an Untyped/Value param is JSON null, not
     // `Option::None` (AssociationReflection.new(name, nil) — #832).

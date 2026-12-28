@@ -27,7 +27,9 @@ pub use runtime_method::emit_method;
 /// Render a library unit with the same cross-class constructor signatures
 /// used in project emission.
 pub fn emit_library_classes(classes: &[crate::dialect::LibraryClass]) -> Result<String, String> {
-    let ctx = collect_global_class_methods(&[], None, None, &[], &[], &[], classes);
+    let mut classes = classes.to_vec();
+    crate::analyze::mutates_self::propagate(&mut classes);
+    let ctx = collect_global_class_methods(&[], None, None, &[], &[], &[], &classes);
     expr::with_emit_ctx(ctx, || {
         classes.iter().map(library::emit_library_class).collect()
     })
@@ -1158,6 +1160,9 @@ pub fn emit(app: &App) -> Vec<EmittedFile> {
             view_entries.push((stem, struct_name));
         }
         files.push(emit_views_mod_rs(&view_entries));
+    } else if !model_lcs.is_empty() {
+        // MODEL_IMPORTS includes crate::views even for a library-only project.
+        files.push(emit_views_mod_rs(&[]));
     }
 
     // Controllers — controller LCs with `origin: None` go to

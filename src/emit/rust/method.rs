@@ -480,17 +480,12 @@ fn wrap_last_expression_with_some(body: &str, ir: &crate::expr::Expr) -> String 
 /// special-cased to `pub fn new(...) -> Self` — Rust constructors
 /// don't take a self receiver and return the constructed value.
 ///
-/// The `_struct_name` and `_ivars` params are passed for the
-/// `initialize → new` body synthesis (next commit's scope): the
-/// constructor needs to render the user's body then close with a
-/// `Self { f1, f2, .. }` literal initialized from the ivars. For
-/// now they're unused — `initialize` emits the body as-is and the
-/// resulting Rust will fail to compile until that synthesis lands.
+/// A marker field retains any type arguments absent from the stored fields.
 pub(super) fn emit_instance_method(
     m: &MethodDef,
     mutates_self: bool,
     is_static: bool,
-    _struct_name: &str,
+    marker: Option<&str>,
     ivars: &[(String, Ty)],
 ) -> Result<String, String> {
     if !matches!(m.receiver, MethodReceiver::Instance) {
@@ -686,7 +681,10 @@ pub(super) fn emit_instance_method(
                 .unwrap();
             }
         }
-        let fields: Vec<String> = ivars.iter().map(|(n, _)| crate::emit::rust::expr::util::escape_rust_keyword(n)).collect();
+        let mut fields: Vec<String> = ivars.iter().map(|(n, _)| crate::emit::rust::expr::util::escape_rust_keyword(n)).collect();
+        if let Some(field) = marker {
+            fields.push(format!("{field}: std::marker::PhantomData"));
+        }
         writeln!(out, "    Self {{ {} }}", fields.join(", ")).unwrap();
     }
     out.push_str("}\n");
@@ -1143,7 +1141,7 @@ mod tests {
             block_param: Some(Param::positional(Symbol::from("blk"))),
         };
         let emitted = with_emit_ctx(EmitCtx::default(), || {
-            emit_instance_method(&m, false, false, "Dummy", &[])
+            emit_instance_method(&m, false, false, None, &[])
         })
         .expect("emit");
         assert!(

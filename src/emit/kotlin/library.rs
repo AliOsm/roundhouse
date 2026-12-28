@@ -358,12 +358,26 @@ pub fn emit_library_class(lc: &LibraryClass) -> String {
     let ctor_param_names: crate::det::HashSet<String> = init
         .map(|m| m.params.iter().map(|p| camel(p.name.as_str())).collect())
         .unwrap_or_default();
+    // A generic property needs definite assignment in init. Its name
+    // need not match the argument (e.g. @value = item).
+    let mut assigned = HashSet::default();
+    if let Some(init) = init {
+        let statements = match &*init.body.node {
+            ExprNode::Seq { exprs } => exprs.as_slice(),
+            _ => std::slice::from_ref(&init.body),
+        };
+        for stmt in statements {
+            if let ExprNode::Assign { target: LValue::Ivar { name }, .. } = &*stmt.node {
+                assigned.insert(camel(name.as_str()));
+            }
+        }
+    }
     let taken = |n: &str| accessor_taken(&class_name, &lc.methods, n);
     for (n, ty) in &prop_types {
         if inherited_props.contains(n) && !ctor_param_names.contains(n) {
             continue; // inherited slot — don't redeclare
         }
-        if ctor_param_names.contains(n) {
+        if ctor_param_names.contains(n) || (matches!(ty, Ty::TypeParam { .. }) && assigned.contains(n)) {
             // Constructor-param-backed: assigned in the `init` block, no
             // declaration initializer. Kotlin forbids `open` on a
             // backing-field property without an initializer, so these stay
@@ -389,7 +403,7 @@ pub fn emit_library_class(lc: &LibraryClass) -> String {
             match inferred_ivar_types.get(n) {
                 // An unconstrained T can itself be nullable. Neither null nor
                 // lateinit is a valid initializer for a property of that type.
-                Some(ty @ Ty::TypeParam { .. }) if ctor_param_names.contains(n) => {
+                Some(ty @ Ty::TypeParam { .. }) if assigned.contains(n) => {
                     out.push_str(&format!("    var {n}: {}\n", kotlin_ty(ty)));
                 }
                 Some(ty) => out.push_str(&format!("    {}\n", render_member(&m, n, ty))),
