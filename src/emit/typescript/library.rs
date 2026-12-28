@@ -701,10 +701,16 @@ pub(super) fn emit_class_file_with_nested(
 /// One named like something else the module reads by that name (an
 /// import, a class of the file, a JavaScript global) is refused.
 fn top_level_constant_decls(classes: &[&LibraryClass], imports: &[JsImport]) -> Vec<JsDecl> {
-    // The globals the emit writes itself, whatever the app named.
+    // Every global ECMAScript names with a capital, and the web's and Node's the emit writes. Not only those it writes now:
+    // one it comes to write would read the app's constant.
     const GLOBALS: &[&str] = &[
-        "Array", "BigInt", "Boolean", "Buffer", "Date", "Error", "Function", "Intl", "JSON", "Map", "Math", "Number", "Object", "Promise", "Reflect",
-        "RegExp", "Set", "String", "Symbol", "URL", "URLSearchParams",
+        "AggregateError", "Array", "ArrayBuffer", "AsyncDisposableStack", "Atomics", "BigInt", "BigInt64Array", "BigUint64Array", "Boolean",
+        "DataView", "Date", "DisposableStack", "Error", "EvalError", "FinalizationRegistry", "Float16Array", "Float32Array", "Float64Array",
+        "Function", "Infinity", "Int16Array", "Int32Array", "Int8Array", "Intl", "Iterator", "JSON", "Map", "Math", "NaN", "Number", "Object",
+        "Promise", "Proxy", "RangeError", "ReferenceError", "Reflect", "RegExp", "Set", "SharedArrayBuffer", "String", "SuppressedError", "Symbol",
+        "SyntaxError", "Temporal", "TypeError", "URIError", "Uint16Array", "Uint32Array", "Uint8Array", "Uint8ClampedArray", "WeakMap", "WeakRef",
+        "WeakSet",
+        "Buffer", "TextDecoder", "TextEncoder", "URL", "URLSearchParams",
     ];
     let taken = |name: &str| {
         GLOBALS.contains(&name)

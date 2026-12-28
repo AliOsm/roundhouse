@@ -201,6 +201,7 @@ fn a_files_constant_named_like_something_the_module_reads_is_refused() {
     for source in [
         "Error = 2\nclass Failure < StandardError\nend\n",
         "RecordInvalid = 2\nclass Failure\n  def check(error)\n    error.is_a?(ActiveRecord::RecordInvalid)\n  end\nend\n",
+        "TextEncoder = 2\nclass Failure\n  def run(text)\n    Base64.strict_encode64(text)\n  end\nend\n",
         "Inflector = 2\nclass Failure\n  def run\n    Inflector\n  end\nend\n",
     ] {
         let (_, errors) = emit_and_run::real_blog().write("app/services/failure.rb", source).emit(BuildTarget::Typescript);
