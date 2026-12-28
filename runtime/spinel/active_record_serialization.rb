@@ -7,8 +7,11 @@ module ActiveRecord
   class Base
     # Rails' `serializable_hash`: a model's own calls super here (`ingest::own_serializable_hash`).
     def serializable_hash(options = nil)
-      return _serializable_columns if options.nil? || options.empty?
-      _json_columns(options)
+      columns = _serializable_columns
+      return columns if options.nil? || options.empty?
+      kept = {}
+      _json_columns(options).each { |name| kept[name.to_s] = columns[name.to_s] if columns.key?(name.to_s) }
+      kept
     end
 
     # Each model overrides it with its columns' readers.
@@ -17,7 +20,21 @@ module ActiveRecord
     end
 
     def as_json(options = {})
-      _json_columns(options.nil? ? {} : options)
+      own = _own_serializable_json(options)
+      return own unless own.nil?
+      _as_json_only(_json_columns(options.nil? ? {} : options))
+    end
+
+    # A model with its own `serializable_hash` overrides it (`ingest::own_serializable_hash`).
+    def _own_serializable_json(_options)
+      nil
+    end
+
+    def _json_of(hash)
+      out = {}
+      # Not `jsonable` for a Date, which answers its own `as_json` here where an app has one.
+      hash.each { |name, value| out[name.to_s] = value.respond_to?(:as_json) ? value.as_json : ActiveSupport::JSON.jsonable(value) }
+      out
     end
 
     def _json_columns(opts)
@@ -25,19 +42,13 @@ module ActiveRecord
       raise NotImplementedError, "as_json(methods:) of a record" if opts.key?(:methods)
       raise NotImplementedError, "as_json(include:) of a record" if opts.key?(:include)
       # Not both: Rails does not look at `except:` beside an `only:`.
-      narrowed = opts.key?(:only) && !opts[:only].nil?
-      names = if narrowed
-        ActiveRecord::Base._json_names(opts[:only])
-      else
-        columns = self.class.schema_columns + self.class.schema_attribute_api_names
-        unserialized = self.class._unserialized_columns
-        unserialized.empty? ? columns : columns.reject { |name| unserialized.include?(name) }
-      end
-      if !narrowed && opts.key?(:except) && !opts[:except].nil?
-        hidden = ActiveRecord::Base._json_names(opts[:except])
-        names = names.reject { |name| hidden.include?(name) }
-      end
-      _as_json_only(names)
+      return ActiveRecord::Base._json_names(opts[:only]) if opts.key?(:only) && !opts[:only].nil?
+      columns = self.class.schema_columns + self.class.schema_attribute_api_names
+      unserialized = self.class._unserialized_columns
+      names = unserialized.empty? ? columns : columns.reject { |name| unserialized.include?(name) }
+      return names unless opts.key?(:except) && !opts[:except].nil?
+      hidden = ActiveRecord::Base._json_names(opts[:except])
+      names.reject { |name| hidden.include?(name) }
     end
 
     # Not left to Object: its `to_json` is the record's `to_s` in quotes.

@@ -17,7 +17,16 @@
 module ActiveRecord
   class Base
     def as_json(options = {})
-      _serialized_attributes(options.is_a?(Hash) ? options : {}, true)
+      _own_serializable_json(options) || _serialized_attributes(options.is_a?(Hash) ? options : {}, true)
+    end
+
+    # A model with its own `serializable_hash` overrides it (`ingest::own_serializable_hash`).
+    def _own_serializable_json(_options)
+      nil
+    end
+
+    def _json_of(hash)
+      hash.as_json
     end
 
     # Rails' `serializable_hash`: a model's own calls super here (`ingest::own_serializable_hash`).
