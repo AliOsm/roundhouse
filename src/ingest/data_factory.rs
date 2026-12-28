@@ -172,7 +172,7 @@ pub(super) fn collect(
         let mut methods = Vec::new();
         let mut factory_constants = Vec::new();
         let mut unknown_calls = Vec::new();
-        let (mut includes, mut include_spans) = (Vec::new(), Vec::new());
+        let mut includes = Vec::new();
         let block_statements = flatten_statements(body);
         let named = super::define_method_loop::named_visibility(&block_statements);
         // A bare `private` before the loop would make its methods private;
@@ -242,10 +242,8 @@ pub(super) fn collect(
                 methods.extend(unrolled);
             } else if let Some(paths) = statement.as_call_node().and_then(|call| constant_include(&call)) {
                 // `Data.define(:value) { include Name }`: Ruby runs the block on the new class, so the module is its own include.
-                for path in paths {
-                    includes.push(ClassId(Symbol::from(path.join("::"))));
-                    include_spans.push(node_span(&statement, file));
-                }
+                let modules = paths.iter().map(|path| ClassId(Symbol::from(path.join("::")))).collect();
+                includes.extend(crate::dialect::Include::of_call(modules, node_span(&statement, file)));
             } else if let Some(target) = statement.as_call_node().and_then(|call| delegate_missing_target(&call)) {
                 // Rails' `delegate_missing_to :target` (active_support/core_ext/module/delegation.rb): the two
                 // methods it defines. The target read through `self`, not bare: a target named `block` or `args`
@@ -348,7 +346,6 @@ pub(super) fn collect(
         let mut factory = LibraryClass {
             parent: Some(ClassId(Symbol::from("Data"))),
             parent_span: node_span(&call.receiver().unwrap(), file),
-            include_list: crate::dialect::Include::zip(includes, include_spans, Vec::new()),
             methods,
             origin: Some(LibraryClassOrigin::DataFactory {
                 declaration_span: node_span(&call.as_node(), file),
@@ -356,7 +353,7 @@ pub(super) fn collect(
             constants: factory_constants,
             ran: {
                 let mut ran = crate::class_body::ClassBody::default();
-                ran.take_calls(unknown_calls);
+                ran.take_walked(includes, unknown_calls);
                 ran
             },
             ..LibraryClass::new(id)

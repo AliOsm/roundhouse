@@ -4075,6 +4075,11 @@ end
     let mut callback_constants = super::after_initialize::named_constants(&callbacks);
     callback_constants.extend(autoload_setup.pushed.iter().filter_map(|(_, namespace)| namespace.clone()));
     initializer_defined.extend(implicit_namespaces.iter().map(|name| super::autoload_setup::implicit_module(name)));
+    // A mail interceptor or observer written where it is registered: the registration names it, in no file of `app/`.
+    callback_constants.extend(initializer_defined.iter().filter(|c| super::mail_hooks::hears_of_mail(c)).map(|c| {
+        let name = c.name.0.as_str();
+        name.split("::").next().unwrap_or(name).to_string()
+    }));
     let class_evals_taken = keep_initializer_defined(&mut app, dir, &sources, &gem_mounts, initializer_defined, &initializer_mixed_in, class_eval_openings, &callback_constants);
     // `self.queue_adapter =` on ApplicationJob (see `App::queue_adapter`).
     apply_application_job_queue_adapter(&mut app);
@@ -4671,6 +4676,7 @@ end
     crate::lower::known_super_forwarding::restate(&mut app);
     // After the controllers and views are in: their bodies read framework settings too.
     lift_read_framework_settings(vfs, dir, &mut app);
+    super::mail_hooks::carry(vfs, dir, &path_gems, &mut app);
     // After every body is in: a `config_for` call anywhere names a file.
     super::config_for::lift(vfs, dir, &mut app);
     collect_binary_assets(vfs, dir, &mut app);
@@ -7417,12 +7423,7 @@ fn splice_concern_class_methods_into_includers(
             if lc.is_module {
                 return Vec::new();
             }
-            let stmts = include_statements(lc);
-            if stmts.is_empty() && lc.has_includes() {
-                lc.includes().map(|id| vec![id.clone()]).collect()
-            } else {
-                stmts
-            }
+            include_statements(lc)
         })
         .collect();
     let mut lc_own_modules: HashMap<ClassId, Vec<ClassId>> = HashMap::default();
@@ -8066,30 +8067,10 @@ fn splice_concern_to_param_into_includers(app: &mut App) {
     }
 }
 
-/// An opening's `include` statements, each the modules it names in the
-/// order written: `include A, B` is one statement of two. The includes of
-/// one statement share its span. An opening without a span per include
-/// (one a lowering built) has each as a statement of its own.
+/// An opening's includes, each as a statement of its own, in the order Ruby
+/// takes them: `include A, B` is `B`, then `A`.
 pub(crate) fn include_statements(lc: &LibraryClass) -> Vec<Vec<crate::ident::ClassId>> {
-    spanned_include_statements(lc).into_iter().map(|(_, group)| group).collect()
-}
-
-/// [`include_statements`], each with its span: a synthetic one where the
-/// opening has no span per include.
-fn spanned_include_statements(lc: &LibraryClass) -> Vec<(crate::span::Span, Vec<crate::ident::ClassId>)> {
-    // A record of the statements, where spans alone don't tell them apart (a `class_eval` loop's, #2278).
-    let ids = lc.include_statement_ids();
-    let mut out: Vec<(crate::span::Span, Vec<crate::ident::ClassId>)> = Vec::new();
-    let mut last_id = None;
-    for (i, crate::dialect::Include { module, span, .. }) in lc.include_entries().enumerate() {
-        let id = ids.as_ref().map(|ids| ids[i]);
-        match out.last_mut() {
-            Some((last, group)) if last == span && !span.is_synthetic() && id == last_id => group.push(module.clone()),
-            _ => out.push((*span, vec![module.clone()])),
-        }
-        last_id = id;
-    }
-    out
+    lc.includes().map(|module| vec![module.clone()]).collect()
 }
 
 fn bind_super(winner: &mut crate::dialect::Action, name: &Symbol, defined: &mut crate::det::HashSet<Symbol>) -> Option<Symbol> {
@@ -8357,12 +8338,12 @@ impl ModuleOrder {
     pub(crate) fn open(&mut self, module: &LibraryClass) {
         let extended = extends_active_support_concern(module);
         let statements = self.statements.entry(module.name.clone()).or_default();
-        for (span, group) in spanned_include_statements(module) {
+        for crate::dialect::Include { module: included, span } in module.include_entries() {
             let ahead = extended.is_none_or(|at| span.file == at.file && span.start < at.start);
             if !self.concerns.contains(&module.name) && !span.is_synthetic() && ahead {
                 self.before_concern.insert((module.name.clone(), statements.len()));
             }
-            statements.push(group);
+            statements.push(vec![included.clone()]);
         }
         if extended.is_some() {
             self.concerns.insert(module.name.clone());
@@ -8388,11 +8369,6 @@ impl ModuleOrder {
     /// Whether a concern leaves one it names to its includer.
     pub(crate) fn defers(&self) -> bool {
         self.concerns.iter().any(|module| !self.ancestry().expanded(module).dependencies.is_empty())
-    }
-
-    /// The same statements where no concern defers one: Ruby's own `include`.
-    pub(crate) fn undeferred(&self) -> Self {
-        Self { statements: self.statements.clone(), ..Self::default() }
     }
 
     /// The order of the Ruby this emits: no concern defers, and each module has an `include` line of its own.
@@ -8655,12 +8631,12 @@ fn splice_concerns_into_controllers(app: &mut App, resolver: &crate::analyze::Co
         // span is taken to come after it.
         let extended = extends_active_support_concern(lc);
         let statements = module_statements.entry(lc.name.clone()).or_default();
-        for (span, group) in spanned_include_statements(lc) {
+        for crate::dialect::Include { module: included, span } in lc.include_entries() {
             let ahead = extended.is_none_or(|at| span.file == at.file && span.start < at.start);
             if !concerns.contains(&lc.name) && !span.is_synthetic() && ahead {
                 before_concern.insert((lc.name.clone(), statements.len()));
             }
-            statements.push(group);
+            statements.push(vec![included.clone()]);
         }
         if extended.is_some() {
             concerns.insert(lc.name.clone());
@@ -10237,12 +10213,12 @@ mod controller_concern_surface_tests {
             .collect()
     }
 
-    /// One `include A, B` in a `class_eval` loop's string stays one
-    /// statement (#2211). Ruby 4.0.7: `[OneStatementHost, LoopA, LoopB]`.
+    /// One `include A, B` in a `class_eval` loop's string takes `B` first
+    /// (#2211). Ruby 4.0.7: `[OneStatementHost, LoopA, LoopB]`.
     #[test]
-    fn a_class_eval_string_s_include_of_two_modules_is_one_statement() {
+    fn a_class_eval_string_s_include_of_two_modules_takes_the_last_first() {
         let app = include_statements_app();
-        assert_eq!(statements_of(&app, "OneStatementHost"), vec![vec!["LoopA".to_string(), "LoopB".to_string()]]);
+        assert_eq!(statements_of(&app, "OneStatementHost"), vec![vec!["LoopB".to_string()], vec!["LoopA".to_string()]]);
     }
 
     /// A `class_eval` loop's includes come where the loop stands, ahead of
@@ -10254,15 +10230,15 @@ mod controller_concern_surface_tests {
         assert_eq!(statements_of(&app, "LoopThenIncludeHost"), vec![vec!["LoopA".to_string()], vec!["LoopB".to_string()]]);
     }
 
-    /// An include another body adds is a statement of its own, and the
-    /// module's `include A, B` stays one (#2211). Ruby 4.0.7:
+    /// An include another body adds comes behind the module's own
+    /// `include A, B` (#2211). Ruby 4.0.7:
     /// `[CarryHost, CarryExtra, CarryA, CarryB]`.
     #[test]
     fn an_include_another_body_adds_keeps_the_module_s_statements() {
         let app = include_statements_app();
         assert_eq!(
             statements_of(&app, "CarryHost"),
-            vec![vec!["CarryA".to_string(), "CarryB".to_string()], vec!["CarryExtra".to_string()]]
+            vec![vec!["CarryB".to_string()], vec!["CarryA".to_string()], vec!["CarryExtra".to_string()]]
         );
     }
 
@@ -18423,7 +18399,7 @@ pub(super) enum TimeFormatSource {
 fn lift_read_framework_settings<V: Vfs + ?Sized>(vfs: &V, dir: &Path, app: &mut App) {
     let mut reads = framework_config_reads(app);
     // Not only what the app's bodies read: ActionMailer's delivery reads these for each mail (runtime/ruby/action_mailer.rb).
-    for leaf in ["delivery_method", "smtp_settings", "raise_delivery_errors", "perform_deliveries"] {
+    for leaf in ["delivery_method", "smtp_settings", "raise_delivery_errors", "perform_deliveries", "interceptors", "observers"] {
         reads.insert(("action_mailer".to_string(), leaf.to_string()));
     }
     let application_rb = dir.join("config/application.rb");

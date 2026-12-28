@@ -1819,8 +1819,10 @@ module ActiveRecord
       return false unless changes.key?(key)
       pair = changes[key]
       return false unless pair.is_a?(Array)
-      return false if !from.equal?(DIRTY_UNSET) && pair[0] != from
-      return false if !to.equal?(DIRTY_UNSET) && pair[1] != to
+      # The stored text, or the Time or Date `attribute_was` reads it as.
+      cast = _cast_dirty_pairs({ key => pair })[key]
+      return false if !from.equal?(DIRTY_UNSET) && pair[0] != from && cast[0] != from
+      return false if !to.equal?(DIRTY_UNSET) && pair[1] != to && cast[1] != to
       true
     end
 
@@ -1894,7 +1896,7 @@ module ActiveRecord
     def attribute_was(name)
       key = name.to_s
       pair = changes_to_save[key]
-      pair.nil? ? attributes[key] : pair[0]
+      _cast_dirty_temporal(key, pair.nil? ? attributes[key] : pair[0])
     end
 
     # Schema column defaults read directly on the raw DB handle (avoiding SQL

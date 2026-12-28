@@ -963,13 +963,6 @@ fn carried_framework_include_preserves_call_span_for_unresolved_include_diagnost
     assert_eq!(ar.include_count(), 1);
     assert_eq!(ar.include_span_at(0).start, expected_start);
     assert_eq!(ar.include_span_at(0).end, expected_end);
-    let spans: Vec<_> = ar.include_spans().copied().collect();
-    assert!(
-        ar.include_statement_ids().is_none_or(|ids| ids == roundhouse::dialect::include_statements::of_spans(&spans)),
-        "statement ids must stay consistent with spans: {:?}",
-        ar.include_statement_ids()
-    );
-
     let mut analyzer = Analyzer::new(&app);
     analyzer.analyze(&mut app);
     let ar = app

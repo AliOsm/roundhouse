@@ -24,6 +24,7 @@ fn app(files: &[(&str, &str)]) -> roundhouse::App {
     ingest_app_from_tree(tree).expect("ingest tree")
 }
 
+/// The modules `class` includes, in the order Ruby takes them.
 fn includes(app: &roundhouse::App, class: &str) -> Vec<String> {
     app.library_classes
         .iter()
@@ -59,7 +60,7 @@ fn a_calls_arguments_keep_their_order() {
         ("app/models/shop/base.rb", "class Shop::Base < Shop\n  include Pack::A, Pack::B\nend\n"),
         ("app/models/shop/sub.rb", "class Shop::Sub < Shop::Base\n  include Tone, Hue\nend\n"),
     ]);
-    assert_eq!(includes(&app, "Shop::Sub")[1], "Pack::A::Hue");
+    assert_eq!(includes(&app, "Shop::Sub")[0], "Pack::A::Hue");
 }
 
 #[test]
@@ -68,5 +69,5 @@ fn a_modules_own_includes_come_before_the_next_module() {
         ("app/models/shop/base.rb", "class Shop::Base < Shop\n  include Pack::Other\n  include Pack::Outer\nend\n"),
         ("app/models/shop/sub.rb", "class Shop::Sub < Shop::Base\n  include Tone, Hue\nend\n"),
     ]);
-    assert_eq!(includes(&app, "Shop::Sub")[1], "Pack::Inner::Hue");
+    assert_eq!(includes(&app, "Shop::Sub")[0], "Pack::Inner::Hue");
 }

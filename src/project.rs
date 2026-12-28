@@ -4827,15 +4827,6 @@ fn without_auto_source_gems(app: &App, target: BuildTarget) -> Option<App> {
         })
     };
     let mut trimmed = app.clone();
-    // A class records no span of its own: the first real file among its parts names where it was written.
-    let file_of_class = |c: &crate::dialect::LibraryClass| {
-        // The class's own header first: a macro the gem defines (parslet's `rule`) leaves its expanded methods' spans in the gem.
-        std::iter::once(c.parent_span.file)
-            .chain(c.include_spans().map(|span| span.file))
-            .chain(c.constants.iter().map(|(_, value)| value.span.file))
-            .chain(c.methods.iter().map(|m| m.body.span.file))
-            .find(|file| file.0 != 0)
-    };
     let dropped: crate::det::HashSet<String> = app
         .library_classes
         .iter()
@@ -4868,7 +4859,7 @@ fn without_auto_source_gems(app: &App, target: BuildTarget) -> Option<App> {
     Some(trimmed)
 }
 
-pub(crate) use crate::source_gem_shake::{compiled_on_the_ruby_family, shakes_source_gems};
+pub(crate) use crate::source_gem_shake::{compiled_on_the_ruby_family, file_of_class, shakes_source_gems};
 
 fn target_files_inner(
     mut lent: Lent<'_>,
@@ -7428,6 +7419,7 @@ fn ruby_family_runtime_files(
     // the ruby family is the one that can run the lines.
     apply_module_mixins(&mut files, app, MixinForm::ExplicitReceiver);
     apply_boot_program(&mut files, app, RequireTarget::RubyFamily);
+    apply_cache_store_name(&mut files, true)?;
     // Overlay boot replaced the spinel boot, so the flags written into
     // that file in `spinel_files` are gone. Write them again here.
     apply_environment_flags(&mut files, app);
@@ -12369,7 +12361,7 @@ fn unavailable_class_module_construct(name: &str, target: &str) -> Option<&'stat
         | "FileUtils" | "ActiveRecord::ConnectionAdapters::SQLite3Adapter"
         // runtime/spinel/active_support_cache.rb.
         | "ActiveSupport::Cache" | "ActiveSupport::Cache::MemoryStore"
-        | "ActiveSupport::Cache::NullStore"
+        | "ActiveSupport::Cache::NullStore" | "ActiveSupport::Cache::Store"
         // rqrcode_core's / spinel-rqrcode's.
         | "RQRCodeCore::QRCodeRunTimeError" | "RQRCodeCore::QRCodeArgumentError"
         | "GC" | "OpenSSL::HMAC" | "CSV::MalformedCSVError"
@@ -15159,6 +15151,10 @@ fn spinel_files(app: &App, fixture: &Path, param_binds: bool, cruby: bool) -> Re
     drop_solid_queue_standin(app, &mut files);
     apply_job_instances(app, &mut files);
     apply_app_initializers(&mut files, app, RequireTarget::Spinel)?;
+    apply_mail_hooks(&mut files, app)?;
+    if !cruby {
+        apply_cache_store_name(&mut files, false)?;
+    }
     // Not the sending deliveries for an app with no mailer of its own: it sends nothing, and net/smtp and openssl
     // would cost its build about 44% more analysis (real-blog).
     if !cruby {
@@ -15172,6 +15168,65 @@ fn spinel_files(app: &App, fixture: &Path, param_binds: bool, cruby: bool) -> Re
         }
     }
     Ok((files, test_stems))
+}
+
+/// `ActiveSupport::Cache::Store`, the parent Rails' stores share, for an app that names it. Every store of the Spinel
+/// tree is a `Rails::Cache`, so there it is that class by another name. The Ruby family's `Rails.cache` is a class of its
+/// own (`runtime/rails_cache.rb`), so there it is a module both include.
+fn apply_cache_store_name(files: &mut Vec<(String, String)>, cruby: bool) -> Result<(), String> {
+    const NAME: &str = "ActiveSupport::Cache::Store";
+    if !files.iter().any(|(p, c)| p.ends_with(".rb") && !p.starts_with("runtime/") && c.contains(NAME)) {
+        return Ok(());
+    }
+    let (path, text) = if cruby {
+        ("runtime/rails_cache.rb", "\nmodule ActiveSupport\n  module Cache\n    module Store\n    end\n  end\nend\nRails::Cache.include(ActiveSupport::Cache::Store)\nRails::MemoryStore.include(ActiveSupport::Cache::Store)\n")
+    } else {
+        ("runtime/active_support_cache.rb", "\nmodule ActiveSupport\n  module Cache\n    Store = Rails::Cache\n  end\nend\n")
+    };
+    let file = files.iter_mut().find(|(p, _)| p == path).ok_or_else(|| format!("the tree has no {path}"))?;
+    file.1.push_str(text);
+    if !cruby {
+        // Not the alias: Spinel reads a signature's type by the class's own name.
+        for (_, sig) in files.iter_mut().filter(|(p, _)| p.ends_with(".rbs") && !p.starts_with("sig/runtime/")) {
+            *sig = sig.replace(NAME, "Rails::Cache");
+        }
+    }
+    Ok(())
+}
+
+/// `runtime/ruby/action_mailer_hooks.rb` rides the tree only for an app that registers a mail interceptor or observer
+/// (`ingest::mail_hooks`): it redefines how `ActionMailer::Message` delivers, and any other app keeps the plain one.
+fn apply_mail_hooks(files: &mut Vec<(String, String)>, app: &App) -> Result<(), String> {
+    if !app.mail_hooks.wanted() {
+        return Ok(());
+    }
+    // Not redefinitions of the whole methods: the one line the reopened class changes in each.
+    const DELIVERS: &str = "ActionMailer::Base.__deliver_message(self) if @perform_deliveries\n";
+    const ANCHOR: &str = "      unless @attachments.empty?\n        out = out + \"Content-Type: multipart/mixed;";
+    let mailer = files
+        .iter_mut()
+        .find(|(p, _)| p == "runtime/action_mailer.rb")
+        .ok_or("the tree has no runtime/action_mailer.rb")?;
+    if mailer.1.matches(ANCHOR).count() != 1 || mailer.1.matches(DELIVERS).count() != 1 {
+        return Err("runtime/action_mailer.rb: `__push` or `encoded` no longer has the line a mail's hooks take the place of".into());
+    }
+    mailer.1 = mailer.1.replacen(DELIVERS, "__deliver_hooked\n", 1);
+    mailer.1 = mailer.1.replacen(ANCHOR, &format!("      __set_headers.each {{ |header| added = added + header.__line }}\n{ANCHOR}"), 1);
+    mailer.1.push_str("\nrequire_relative \"action_mailer_hooks\"\n");
+    // Not left beside the reopened class's wider signatures: Spinel takes one declaration per method.
+    if let Some((_, sig)) = files.iter_mut().find(|(p, _)| p == "sig/runtime/action_mailer.rbs") {
+        for narrow in ["    def headers: () -> Hash[String, String]\n", "    def []: (String name) -> Header?\n"] {
+            if sig.matches(narrow).count() != 1 {
+                return Err(format!("runtime/action_mailer.rbs no longer declares {:?} once", narrow.trim()));
+            }
+            *sig = sig.replacen(narrow, "", 1);
+        }
+    }
+    for (extension, folder) in [("rb", "runtime"), ("rbs", "sig/runtime")] {
+        let content = crate::runtime_files::read_to_string(&format!("runtime/ruby/action_mailer_hooks.{extension}"))?;
+        files.push((format!("{folder}/action_mailer_hooks.{extension}"), content));
+    }
+    Ok(())
 }
 
 /// geared_pagination's `set_page_and_extract_portion_from` sets `@page` on

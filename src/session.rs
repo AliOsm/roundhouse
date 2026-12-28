@@ -227,12 +227,14 @@ pub fn analyze_and_lower_for(app: &mut App, target: crate::build_target::BuildTa
         found.extend(crate::ingest::mailer_helpers::apply(app, target.as_str()));
         found.extend(crate::ingest::mailer_callbacks::expand(app, target.as_str()));
         crate::ingest::mail_delivery_classes::expand(app);
+        crate::ingest::mail_hooks::expand(app);
         found
     } else {
         let mut found = crate::ingest::each_validator::refuse(app, target.as_str());
         found.extend(crate::ingest::sitemap_config::refuse(app, target.as_str()));
         found.extend(crate::lower::serialize::refuse_coded(app, target.as_str()));
         found.extend(crate::ingest::mailer_callbacks::refuse(app, target.as_str()));
+        found.extend(crate::ingest::mail_hooks::refuse(app, target.as_str()));
         found.extend(crate::ingest::has_one_write::refuse(app, false));
         found.extend(crate::ingest::own_serializable_hash::refuse(app, target.as_str()));
         found.extend(crate::ingest::validate_block::refuse(app, target.as_str()));

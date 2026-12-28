@@ -483,6 +483,10 @@ mod params_inherited_json_app;
 mod params_inherited_json;
 #[path = "support/params_splat_lists_app.rs"]
 mod params_splat_lists_app;
+#[path = "emit_and_run/param_value_ops.rs"]
+mod param_value_ops;
+#[path = "support/param_value_ops_app.rs"]
+mod param_value_ops_app;
 #[path = "emit_and_run/params_splat_lists.rs"]
 mod params_splat_lists;
 #[path = "support/controller_build_hash_var_app.rs"]
@@ -623,6 +627,14 @@ mod interpolated_constantize;
 mod multi_constant_calls;
 #[path = "support/interpolated_constantize_app.rs"]
 mod interpolated_constantize_app;
+#[path = "emit_and_run/controller_reader_overrides.rs"]
+mod controller_reader_overrides;
+#[path = "support/controller_reader_overrides_app.rs"]
+mod controller_reader_overrides_app;
+#[path = "emit_and_run/names_by_action.rs"]
+mod names_by_action;
+#[path = "support/names_by_action_app.rs"]
+mod names_by_action_app;
 #[path = "support/built_predicate_send_app.rs"]
 mod built_predicate_send_app;
 #[path = "emit_and_run/built_predicate_send.rs"]
@@ -980,6 +992,14 @@ mod action_dispatch_request_remote_ip;
 mod action_mailer_smtp;
 #[path = "support/action_mailer_smtp_app.rs"]
 mod action_mailer_smtp_app;
+#[path = "emit_and_run/mail_hooks.rs"]
+mod mail_hooks;
+#[path = "support/mail_hooks_app.rs"]
+mod mail_hooks_app;
+#[path = "emit_and_run/cache_store_name.rs"]
+mod cache_store_name;
+#[path = "support/cache_store_name_app.rs"]
+mod cache_store_name_app;
 #[path = "emit_and_run/after_commit_on_list.rs"]
 mod after_commit_on_list;
 #[path = "support/after_commit_on_list_app.rs"]
@@ -1044,6 +1064,10 @@ mod sti_global_id;
 mod sti_has_many;
 #[path = "support/sti_has_many_app.rs"]
 mod sti_has_many_app;
+#[path = "emit_and_run/select_alias_forms.rs"]
+mod select_alias_forms;
+#[path = "support/select_alias_forms_app.rs"]
+mod select_alias_forms_app;
 #[path = "emit_and_run/sti_subclass_associations.rs"]
 mod sti_subclass_associations;
 #[path = "support/sti_subclass_associations_app.rs"]
@@ -22788,6 +22812,12 @@ mod included_block_statements;
 mod concern_call_order;
 #[path = "emit_and_run/include_positions.rs"]
 mod include_positions;
+#[path = "emit_and_run/include_source_gem.rs"]
+mod include_source_gem;
+#[path = "emit_and_run/include_argument_order.rs"]
+mod include_argument_order;
+#[path = "emit_and_run/hook_extend_order.rs"]
+mod hook_extend_order;
 #[path = "emit_and_run/controller_surface.rs"]
 mod controller_surface;
 #[path = "emit_and_run/rack_attack.rs"]
@@ -24418,6 +24448,10 @@ mod dup_after_initialize_app;
 mod model_update_override;
 #[path = "emit_and_run/new_nil_assigns_nothing.rs"]
 mod new_nil_assigns_nothing;
+#[path = "support/temporal_attribute_values_app.rs"]
+mod temporal_attribute_values_app;
+#[path = "emit_and_run/temporal_attribute_values.rs"]
+mod temporal_attribute_values;
 #[path = "emit_and_run/partial_select_write.rs"]
 mod partial_select_write;
 #[path = "emit_and_run/record_toggle.rs"]

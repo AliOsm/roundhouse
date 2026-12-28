@@ -470,7 +470,7 @@ pub(super) fn emit_library_class_decls(app: &App) -> Vec<EmittedFile> {
                 });
                 LibraryClass {
                     parent: m.parent.clone(),
-                    include_list: crate::dialect::Include::zip(crate::analyze::model_includes(m), Vec::new(), Vec::new()),
+                    ran: crate::class_body::ClassBody::of_includes(crate::analyze::model_includes(m).into_iter().map(crate::dialect::Include::generated)),
                     methods,
                     ..LibraryClass::new(m.name.clone())
                 }
@@ -17036,21 +17036,10 @@ fn emit_library_class_decl_inner(
                     nested.borrow_mut().write_expr(s, depth, factory, fc_val);
                 }
                 writeln!(s, "{body_pad}{} = {rendered} do", cname.as_str()).unwrap();
-                // Each `include A, B` and `const_set(:NAME, val)` interleaved among the methods in source
-                // order: Ruby includes a call's arguments last first, an `included` hook may read a method
+                // Each `include` and `const_set(:NAME, val)` interleaved among the methods in source
+                // order: an `included` hook may read a method
                 // or constant defined above it, and a `const_set` initializer may call a singleton method
                 // or rely on an include written above it.
-                let mut groups: Vec<(u32, Vec<&str>)> = Vec::new();
-                let ids = factory.include_statement_ids();
-                for (i, include) in factory.includes().enumerate() {
-                    let start = factory.include_span_at(i).start;
-                    // Not by the span alone: `concern_order` splits one statement, its span kept
-                    let same = i > 0 && ids.as_ref().map(|ids| ids[i]) == ids.as_ref().map(|ids| ids[i - 1]);
-                    match groups.last_mut() {
-                        Some((at, names)) if same && *at == start => names.push(include.0.as_str()),
-                        _ => groups.push((start, vec![include.0.as_str()])),
-                    }
-                }
                 let factory_span = match factory.origin {
                     Some(crate::dialect::LibraryClassOrigin::DataFactory { declaration_span })
                         if !declaration_span.is_synthetic() =>
@@ -17073,12 +17062,12 @@ fn emit_library_class_decl_inner(
                     }
                 }
                 enum FactoryStmt<'a> {
-                    Include(Vec<&'a str>),
+                    Include(&'a str),
                     Const(&'a Symbol, &'a Expr),
                 }
-                let mut stmts: Vec<(u32, FactoryStmt<'_>)> = groups
-                    .into_iter()
-                    .map(|(at, names)| (at, FactoryStmt::Include(names)))
+                let mut stmts: Vec<(u32, FactoryStmt<'_>)> = factory
+                    .include_entries()
+                    .map(|include| (include.span.start, FactoryStmt::Include(include.module.0.as_str())))
                     .chain(
                         block_constants
                             .into_iter()
@@ -17088,8 +17077,8 @@ fn emit_library_class_decl_inner(
                 stmts.sort_by_key(|(at, _)| *at);
                 let mut pending = stmts.into_iter().peekable();
                 let write_stmt = |s: &mut String, stmt: FactoryStmt<'_>| match stmt {
-                    FactoryStmt::Include(names) => {
-                        writeln!(s, "{body_pad}  include {}", names.join(", ")).unwrap();
+                    FactoryStmt::Include(name) => {
+                        writeln!(s, "{body_pad}  include {name}").unwrap();
                     }
                     FactoryStmt::Const(fc_name, fc_val) => {
                         writeln!(s, "{body_pad}  const_set(:{}, {})", fc_name.as_str(), super::expr::emit_arg(fc_val)).unwrap();

@@ -161,6 +161,13 @@ impl<'a> Walk<'a> {
         self.out.push(Diagnostic::unsupported(span, Some(Symbol::from(self.target)), "time column", detail));
     }
 
+    /// Not `written`: Rails reads a condition's text, and `update_column`'s, in UTC whatever the app's zone.
+    fn compared(&mut self, span: Span, name: &Symbol, value: &Expr, owner: Option<&ClassId>) {
+        let zoned = std::mem::replace(&mut self.zoned, false);
+        self.written(span, name, value, owner);
+        self.zoned = zoned;
+    }
+
     fn written(&mut self, span: Span, name: &Symbol, value: &Expr, owner: Option<&ClassId>) {
         if !self.on_its_day(value, owner) {
             self.report(span, format!("`{name}` is a `t.time` column: Rails keeps the time of day it is given on 2000-01-01, and this target would keep the value's own day"));
@@ -188,17 +195,21 @@ impl<'a> Walk<'a> {
         }
     }
 
-    fn pairs(&mut self, args: &[Expr], times: &[&Symbol], owner: Option<&ClassId>) {
+    fn pairs(&mut self, args: &[Expr], times: &[&Symbol], owner: Option<&ClassId>, compared: bool) {
         for arg in args {
             match &*arg.node {
                 ExprNode::Hash { entries, .. } => {
                     for (key, value) in entries {
                         if let Some(name) = name_of(key).filter(|n| times.contains(&n)) {
-                            self.written(key.span, &name, value, owner);
+                            if compared {
+                                self.compared(key.span, &name, value, owner);
+                            } else {
+                                self.written(key.span, &name, value, owner);
+                            }
                         }
                     }
                 }
-                ExprNode::Array { elements, .. } => self.pairs(elements, times, owner),
+                ExprNode::Array { elements, .. } => self.pairs(elements, times, owner, compared),
                 _ => {}
             }
         }
@@ -235,7 +246,11 @@ impl<'a> Walk<'a> {
                         && matches!(method.as_str(), "[]=" | "write_attribute" | "update_attribute" | "update_column")
                         && let Some(value) = args.get(1)
                     {
-                        self.written(e.span, &name, value, owner);
+                        if method.as_str() == "update_column" {
+                            self.compared(e.span, &name, value, owner);
+                        } else {
+                            self.written(e.span, &name, value, owner);
+                        }
                     } else if self.zoned && args.is_empty() && times.contains(&method) {
                         self.report(e.span, format!("`{method}` is a `t.time` column, which Rails shows in the app's `config.time_zone` and this target in UTC"));
                     }
@@ -246,7 +261,11 @@ impl<'a> Walk<'a> {
                     }
                     // A sort's Hash holds directions.
                     if !matches!(method.as_str(), "order" | "reorder" | "in_order_of" | "group" | "select" | "reselect") {
-                        self.pairs(args, &times, owner);
+                        let compared = matches!(
+                            method.as_str(),
+                            "where" | "not" | "rewhere" | "find_by" | "find_by!" | "exists?" | "update_columns" | "delete_by" | "destroy_by" | "find_sole_by"
+                        );
+                        self.pairs(args, &times, owner, compared);
                     }
                 }
             }
