@@ -17577,6 +17577,7 @@ pub(super) const FRAMEWORK_CONFIG_KEYS: &[&str] = &[
     "load_defaults",
     "eager_load",
     "cache_classes",
+    "enable_reloading",
     "autoload_lib",
     "active_record",
     "action_controller",
