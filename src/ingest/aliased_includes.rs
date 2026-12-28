@@ -37,14 +37,18 @@ pub(super) fn resolve(app: &mut App) {
     }
     for lc in &mut app.library_classes {
         let owner = lc.name.0.to_string();
-        for included in lc.includes_mut() {
+        'includes: for included in lc.includes_mut() {
             let written = included.0.to_string();
             // Not only the name as written: a bare `include Accessor` in `Shelf::Box` reads `Shelf::Accessor` first.
             let mut name = written.clone();
             let mut scope = Some(owner.as_str());
             while let Some(s) = scope {
                 let candidate = format!("{s}::{written}");
-                if declared.contains(&candidate) || aliases.contains_key(&candidate) {
+                // Its own module, unless `::Alias` was written, which this cannot see: not taken for the alias either way.
+                if declared.contains(&candidate) {
+                    continue 'includes;
+                }
+                if aliases.contains_key(&candidate) {
                     name = candidate;
                     break;
                 }
@@ -57,7 +61,7 @@ pub(super) fn resolve(app: &mut App) {
                 name = target.clone();
                 hops += 1;
             }
-            if name != written {
+            if hops > 0 {
                 *included = ClassId(Symbol::from(name.as_str()));
             }
         }

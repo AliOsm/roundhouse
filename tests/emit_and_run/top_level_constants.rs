@@ -122,14 +122,21 @@ fn a_files_alias_names_a_top_level_module() {
     );
 }
 
+// `Alias` is `Holder`'s own module and `::Alias` the file's, and both arrive as `Alias`: refused, not guessed.
 #[test]
-fn a_classs_own_module_comes_before_a_files_alias_of_its_name() {
+fn a_files_alias_does_not_stand_in_for_the_classs_own_module() {
+    const TARGET: &str = "module Target\n  def who\n    \"top\"\n  end\nend\nAlias = Target\n";
+    let holder = |own: &str, include: &str| format!("class Holder\n  module {own}\n    def who\n      \"own\"\n    end\n  end\n  include Comparable\n  include {include}\nend\n");
+    for include in ["Alias, Alias", "::Alias"] {
+        let (_, errors) = real_blog()
+            .write("app/services/target.rb", TARGET)
+            .write("app/services/holder.rb", &holder("Alias", include))
+            .emit(roundhouse::project::BuildTarget::Ruby);
+        assert!(format!("{errors:?}").contains("Holder includes unresolved Alias"), "{include}: {errors:?}");
+    }
     passes(
-        &[
-            ("app/services/target.rb", "module Target\n  def who\n    \"top\"\n  end\nend\nAlias = Target\n"),
-            ("app/services/holder.rb", "class Holder\n  module Alias\n    def who\n      \"own\"\n    end\n  end\n  include Comparable\n  include Alias, Alias\nend\n"),
-        ],
-        "raise Holder.new.who unless Holder.new.who == \"own\"\n",
+        &[("app/services/target.rb", TARGET), ("app/services/holder.rb", &holder("Target", "::Target"))],
+        "raise Holder.new.who unless Holder.new.who == \"top\"\n",
     );
 }
 
