@@ -286,8 +286,8 @@ impl ClassBody {
         ClassBody(calls.into_iter().map(|call| BodyStatement { at: call.span.start, item: BodyItem::Call(call) }).collect())
     }
 
-    /// The modules the class includes, in run order. The arguments of one
-    /// `include A, B` stand as written: Ruby takes `B` first.
+    /// The modules the class includes, in run order. What it inherits reads off
+    /// it: a later one is nearer, and one already there stays where it is.
     pub fn includes(&self) -> impl DoubleEndedIterator<Item = &Include> + Clone {
         self.0.iter().filter_map(BodyStatement::include)
     }

@@ -1569,18 +1569,15 @@ fn carry_boot_mixin(app: &mut App, statement: &Expr) -> bool {
     }
     match app.library_classes.iter_mut().find(|lc| lc.name == name) {
         Some(lc) => {
-            for m in mixins {
-                lc.push_include(m, statement.span);
-            }
+            crate::dialect::Include::of_call(mixins, statement.span).for_each(|include| lc.ran.add_include(include));
         }
         None => {
             if !BOOT_MIXIN_CLASSES.contains(&name.0.as_str()) {
                 return false;
             }
-            let count = mixins.len();
             app.library_classes.push(crate::dialect::LibraryClass {
                 parent_span: statement.span,
-                ran: crate::class_body::ClassBody::of_includes(crate::dialect::Include::zip(mixins, vec![statement.span; count], Vec::new())),
+                ran: crate::class_body::ClassBody::of_includes(crate::dialect::Include::of_call(mixins, statement.span)),
                 ..crate::dialect::LibraryClass::new(name)
             });
         }

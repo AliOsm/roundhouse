@@ -2016,7 +2016,7 @@ mod includers_of_modules_tests {
     fn opening(name: &str, is_module: bool, includes: &[&str]) -> LibraryClass {
         LibraryClass {
             is_module,
-            ran: crate::class_body::ClassBody::of_includes(crate::dialect::Include::zip(includes.iter().map(|n| ClassId(Symbol::from(*n))).collect(), Vec::new(), Vec::new())),
+            ran: crate::class_body::ClassBody::of_includes(includes.iter().map(|n| ClassId(Symbol::from(*n))).map(crate::dialect::Include::generated)),
             ..LibraryClass::new(ClassId(Symbol::from(name)))
         }
     }

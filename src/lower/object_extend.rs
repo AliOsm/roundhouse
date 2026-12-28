@@ -277,7 +277,7 @@ fn lift_fresh_builtin_extends(app: &mut App) {
         app.library_classes.push(LibraryClass {
             parent: Some(ClassId(Symbol::from(base.as_str()))),
             parent_span: site,
-            ran: crate::class_body::ClassBody::of_includes([crate::dialect::Include { module: ClassId(Symbol::from(module.as_str())), span: site, statement: None }]),
+            ran: crate::class_body::ClassBody::of_includes([crate::dialect::Include { module: ClassId(Symbol::from(module.as_str())), span: site }]),
             ..LibraryClass::new(ClassId(Symbol::from(name.as_str())))
         });
     }

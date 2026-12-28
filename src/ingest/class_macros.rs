@@ -4323,7 +4323,7 @@ fn made_class(owner: &ClassId, name: &Symbol, base: &[Symbol], body: bool, call:
     let decl = find.found.ok_or("its block is not found in its source")??;
     class.ran = decl.ran;
     class.ran.take_calls(decl.unknown_calls);
-    class.ran.take_includes(crate::dialect::Include::zip(decl.includes, decl.include_spans, decl.include_statements));
+    class.ran.take_includes(decl.includes);
     class.methods = decl.methods;
     class.constants = decl.constants;
     class.conditional_definitions = decl.conditional_definitions;

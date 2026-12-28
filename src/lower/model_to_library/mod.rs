@@ -1511,7 +1511,7 @@ fn model_class(model: &Model, mut methods: Vec<MethodDef>, table: Option<&Table>
         ran: {
             let mut ran = crate::class_body::of_model(model);
             ran.take_calls(unknown_calls);
-            ran.take_includes(crate::dialect::Include::zip(crate::analyze::model_includes(model), Vec::new(), Vec::new()));
+            ran.take_includes(crate::analyze::model_includes(model).into_iter().map(crate::dialect::Include::generated));
             ran
         },
         methods,

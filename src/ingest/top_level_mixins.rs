@@ -20,7 +20,7 @@
 use ruby_prism::Node;
 
 use crate::App;
-use crate::dialect::LibraryClass;
+use crate::dialect::{Include, LibraryClass};
 use crate::expr::{Expr, ExprNode};
 use crate::ident::{ClassId, Symbol};
 use crate::span::Span;
@@ -65,12 +65,8 @@ pub(super) fn openings(root: &Node<'_>, file: &str, made_here: &[&str]) -> Vec<L
             .collect();
         let mut body = Expr::new(span, ExprNode::Send { recv: None, method: Symbol::from(verb.as_str()), args: module_exprs, block: None, parenthesized: false });
         body.decisions |= crate::expr::REPLAYED_CLASS_BODY | crate::expr::TOP_LEVEL_MIXIN;
-        let (includes, include_spans) = if verb == "include" {
-            (modules.iter().map(|m| ClassId(Symbol::from(m.join("::")))).collect(), vec![span; modules.len()])
-        } else {
-            (Vec::new(), Vec::new())
-        };
-        out.push(opening(target.join("::"), includes, include_spans, Vec::new(), vec![body]));
+        let included = if verb == "include" { modules.iter().map(|m| ClassId(Symbol::from(m.join("::")))).collect() } else { Vec::new() };
+        out.push(opening(target.join("::"), Include::of_call(included, span).collect(), Vec::new(), vec![body]));
     }
     out
 }
@@ -105,7 +101,7 @@ fn constant_writes(statements: Vec<Node<'_>>, scope: &[String], file: &str, made
         let namespaces = if rooted { 0 } else { scope.len() };
         for depth in (0..=namespaces).rev() {
             let owner: Vec<&str> = scope[..depth].iter().chain(path.iter()).map(String::as_str).collect();
-            out.push(opening(owner.join("::"), Vec::new(), Vec::new(), vec![(Symbol::from(name.as_str()), value.clone())], Vec::new()));
+            out.push(opening(owner.join("::"), Vec::new(), vec![(Symbol::from(name.as_str()), value.clone())], Vec::new()));
         }
     }
 }
@@ -119,9 +115,9 @@ fn root_constants(expr: &mut Expr) {
     expr.node.for_each_child_mut(&mut root_constants);
 }
 
-fn opening(name: String, includes: Vec<ClassId>, include_spans: Vec<Span>, constants: Vec<(Symbol, Expr)>, unknown_calls: Vec<Expr>) -> LibraryClass {
+fn opening(name: String, includes: Vec<Include>, constants: Vec<(Symbol, Expr)>, unknown_calls: Vec<Expr>) -> LibraryClass {
     let mut ran = crate::class_body::ClassBody::of_calls(unknown_calls);
-    ran.take_includes(crate::dialect::Include::zip(includes, include_spans, Vec::new()));
+    ran.take_includes(includes);
     LibraryClass {
         constants,
         ran,

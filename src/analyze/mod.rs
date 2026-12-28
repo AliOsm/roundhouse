@@ -11841,30 +11841,10 @@ pub(crate) fn record_class_side_ownership(classes: &mut HashMap<ClassId, ClassIn
         info.unknown_class_side_hook |= crate::ingest::unconsumed_class_side_hook_excluding(&includes, app, &by_name, &resolved).is_some();
     }
 
-    // Library classes: group `includes` by statement span and merge with `LibraryClass::calls` + `loaded` `extend`s.
+    // Library classes: merge `includes` with `LibraryClass::calls` + `loaded` `extend`s.
     for class in &app.library_classes {
-        let stmt_ids = class.include_statement_ids().filter(|ids| !ids.is_empty());
-        let mut include_events: Vec<MixinEvent> = Vec::new();
-        let mut i = 0;
-        while i < class.include_count() {
-            let span = class.include_span_at(i);
-            let mut mods = vec![class.include_at(i).clone()];
-            let mut j = i + 1;
-            while j < class.include_count() {
-                let same_stmt = if let Some(ids) = &stmt_ids {
-                    ids[j] == ids[i]
-                } else if !span.is_synthetic() {
-                    class.include_span_at(j) == span
-                } else {
-                    false
-                };
-                if !same_stmt { break; }
-                mods.push(class.include_at(j).clone());
-                j += 1;
-            }
-            include_events.push(MixinEvent::Include(span, mods));
-            i = j;
-        }
+        let include_events: Vec<MixinEvent> =
+            class.include_entries().map(|include| MixinEvent::Include(include.span, vec![include.module.clone()])).collect();
         let mut all_extends = extend_events(class.calls(), resolver);
         if let Some(more) = loaded.get(&class.name) {
             for ev in more {
@@ -12319,7 +12299,7 @@ mod source_method_index_tests {
         };
         let class = |name: &str, parent: Option<&str>, includes: &[&str], methods: Vec<MethodDef>| LibraryClass {
             parent: parent.map(id),
-            ran: crate::class_body::ClassBody::of_includes(crate::dialect::Include::zip(includes.iter().map(|i| id(i)).collect(), Vec::new(), Vec::new())),
+            ran: crate::class_body::ClassBody::of_includes(includes.iter().map(|i| id(i)).map(crate::dialect::Include::generated)),
             methods,
             ..LibraryClass::new(id(name))
         };
@@ -15505,7 +15485,7 @@ mod concern_method_snapshot_tests {
     pub(super) fn module(name: &str, includes: &[&str], methods: Vec<MethodDef>) -> LibraryClass {
         LibraryClass {
             is_module: true,
-            ran: crate::class_body::ClassBody::of_includes(crate::dialect::Include::zip(includes.iter().map(|n| ClassId(Symbol::from(*n))).collect(), Vec::new(), Vec::new())),
+            ran: crate::class_body::ClassBody::of_includes(includes.iter().map(|n| ClassId(Symbol::from(*n))).map(crate::dialect::Include::generated)),
             methods,
             ..LibraryClass::new(ClassId(Symbol::from(name)))
         }

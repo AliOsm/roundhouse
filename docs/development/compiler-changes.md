@@ -70,7 +70,8 @@ A `LibraryClass` keeps its constants and methods in separate lists;
 variable writes, the calls and the includes itself. A pass adds a write with
 `ran.take(write)`, a call with `lc.add_call(call)` (`lc.insert_calls` where
 the place among the calls is known) and an include with `lc.push_include` or
-`lc.insert_include`. An ingest pass that adds a constant from source must
+`lc.insert_include`; `include A, B` is two entries, `B` then `A`, as Ruby takes
+them (`Include::of_call`). An ingest pass that adds a constant from source must
 record it as well:
 
 - `class_body::record(lc)` when it is written in the class's own file;

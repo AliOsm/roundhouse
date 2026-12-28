@@ -13,7 +13,6 @@
 //! A block's `def`s and `include`s are not taken here: the declaration walk
 //! hoists the first onto the module, and `library_concern_items` carries both.
 
-use std::cmp::Reverse;
 
 use crate::App;
 use crate::app::IncludedBlock;
@@ -151,21 +150,6 @@ fn statements(body: &Expr) -> Vec<&Expr> {
     }
 }
 
-/// The includes of an opening as Ruby runs their hooks: statement order,
-/// and within `include A, B` the last argument first.
-fn hook_order(lc: &LibraryClass) -> Vec<usize> {
-    let mut order: Vec<usize> = (0..lc.include_count()).collect();
-    // Only neighbours of one span are one statement; a carried include has another file's offsets.
-    let mut start = 0;
-    while start < order.len() {
-        let first = lc.include_source(start);
-        let end = (start + 1..order.len()).find(|&k| first.is_none() || lc.include_source(k) != first).unwrap_or(order.len());
-        order[start..end].sort_by_key(|k| Reverse(*k));
-        start = end;
-    }
-    order
-}
-
 /// `module`'s block on an includer, after the Concerns it includes itself,
 /// and split where the block includes another. Nothing for a module that is
 /// no Concern: those it includes ran on it.
@@ -174,8 +158,8 @@ fn run(app: &App, module: &ClassId, seen: &mut HashSet<ClassId>, out: &mut Vec<P
         return;
     }
     for opening in app.library_classes.iter().filter(|c| c.is_module && c.name == *module) {
-        for k in hook_order(opening) {
-            run(app, opening.include_at(k), seen, out);
+        for included in opening.includes() {
+            run(app, included, seen, out);
         }
     }
     for call in included_calls(app, module) {
@@ -311,13 +295,13 @@ pub(super) fn carry(app: &mut App, sources: &[SourceFile], resolver: &crate::ana
         let file = lc.source_span().map(|s| s.file);
         let mut at: Option<Span> = None;
         let mut parts: Vec<(Part, Span)> = Vec::new();
-        for k in hook_order(lc) {
+        for include in lc.include_entries() {
             // An include another file writes runs after the one before it.
-            if let Some(span) = lc.include_source(k).filter(|s| Some(s.file) == file) {
+            if let Some(span) = include.source().filter(|s| Some(s.file) == file) {
                 at = Some(span);
             }
             let mut ran = Vec::new();
-            run(app, lc.include_at(k), &mut seen, &mut ran);
+            run(app, &include.module, &mut seen, &mut ran);
             parts.extend(ran.into_iter().map(|part| (part, at.unwrap_or_else(Span::synthetic))));
         }
         if parts.is_empty() {
