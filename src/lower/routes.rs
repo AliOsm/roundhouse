@@ -1183,7 +1183,13 @@ fn collect_flat_routes(spec: &RouteSpec, out: &mut Vec<FlatRoute>, ctx: &Ctx) {
             // named once, on the longest, as an explicit route is.
             let variants = expand_optional_paths(&path);
             // Not without the scope's format (`namespace :api, format: "json"`): Rails refuses `/api.xml` here too.
-            let (seg_patterns, refused) = with_format_requirement(constraints, &ctx.param_defaults, (Vec::new(), None));
+            let asked: Vec<(String, String)> = constraints
+                .iter()
+                .filter(|(name, _)| path_ordered_params(&path, &nested_params).iter().any(|p| p == name.as_str()))
+                .map(|(name, rx)| (name.as_str().to_string(), rx.clone()))
+                .collect();
+            let (digits, others): (Vec<_>, Vec<_>) = asked.into_iter().partition(|(_, rx)| digit_class_regex(rx));
+            let (seg_patterns, refused) = with_format_requirement(constraints, &ctx.param_defaults, compile_seg_patterns(&others, &path));
             let undrawable = undrawable(out, ctx, ctx.helpers_enabled, &helper, *span, &path);
             let shortest = variants.last().cloned().unwrap_or_else(|| path.clone());
             let optional = variants.len() > 1;
@@ -1210,8 +1216,8 @@ fn collect_flat_routes(spec: &RouteSpec, out: &mut Vec<FlatRoute>, ctx: &Ctx) {
                     helpers_enabled: ctx.helpers_enabled,
                     format: ctx.default_format_for(false),
                     required_path: (i == 0 && optional).then(|| shortest.clone()),
-                    int_params: vec![],
-                    constraints: vec![],
+                    int_params: digits.iter().map(|(name, _)| name.clone()).collect(),
+                    constraints: others.clone(),
                     seg_patterns: seg_patterns.clone(),
                     refused: ctx.guard_refusal().or_else(|| refused.clone()),
                     format_required: false,
