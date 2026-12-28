@@ -631,7 +631,7 @@ pub fn census(stage: &str, app: &crate::App) {
     let mut nodes = 0u64;
     let mut class_body_bytes = 0i64;
     for class in library_classes {
-        for method in &class.methods {
+        for method in class.methods() {
             method_body_sizes.push(live_delta(|| method.body.clone()));
             count_nodes(&method.body, &mut nodes);
         }

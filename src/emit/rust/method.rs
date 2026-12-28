@@ -1139,13 +1139,11 @@ mod tests {
             block_param: Some(Param::positional(blk)),
         };
         let mut class = LibraryClass {
-            methods: vec![callee, forwarder],
             ..LibraryClass::new(ClassId(Symbol::from("Holder")))
-        };
+        }.with_methods(vec![callee, forwarder]);
         block_refine::propagate_one(&mut class);
         let fwd = class
-            .methods
-            .iter()
+            .methods()
             .find(|m| m.name.as_str() == "forwarder")
             .unwrap();
         let emitted = with_emit_ctx(EmitCtx::default(), || emit_module_method(fwd)).expect("emit");

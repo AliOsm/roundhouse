@@ -79,7 +79,7 @@ fn called(app: &App) -> BTreeSet<(String, &'static str)> {
         controller.actions().for_each(|a| walk(&a.body, &mut out));
         controller.class_methods().for_each(|m| walk(&m.body, &mut out));
     }
-    app.library_classes.iter().flat_map(|c| &c.methods).for_each(|m| walk(&m.body, &mut out));
+    app.library_classes.iter().flat_map(|c| c.methods()).for_each(|m| walk(&m.body, &mut out));
     app.views.iter().for_each(|v| walk(&v.body, &mut out));
     app.seeds.iter().for_each(|s| walk(s, &mut out));
     for module in &app.test_modules {

@@ -55,7 +55,7 @@ pub(crate) fn expand_class_macros(app: &mut App, sources: &[SourceFile], mention
         .library_classes
         .iter()
         .flat_map(|c| {
-            c.methods.iter().filter(|m| m.receiver == MethodReceiver::Class && m.params.is_empty()).filter_map(move |m| {
+            c.methods().filter(|m| m.receiver == MethodReceiver::Class && m.params.is_empty()).filter_map(move |m| {
                 let body = match &*m.body.node {
                     ExprNode::Seq { exprs } if exprs.len() == 1 => &exprs[0],
                     _ => &m.body,
@@ -71,14 +71,14 @@ pub(crate) fn expand_class_macros(app: &mut App, sources: &[SourceFile], mention
         .collect();
     let mut module_methods: HashMap<String, Vec<MethodDef>> = HashMap::default();
     for lc in app.library_classes.iter().filter(|lc| lc.is_module) {
-        module_methods.entry(lc.name.0.as_str().to_string()).or_default().extend(lc.methods.iter().filter(|m| m.receiver == MethodReceiver::Instance).cloned());
+        module_methods.entry(lc.name.0.as_str().to_string()).or_default().extend(lc.methods().filter(|m| m.receiver == MethodReceiver::Instance).cloned());
     }
     let extended_from: HashMap<Symbol, ClassId> = app
         .load_hook_extended_macros
         .iter()
         .flat_map(|id| {
             app.library_classes.iter().filter(move |c| &c.name == id).flat_map(move |c| {
-                c.methods.iter().filter(|m| m.receiver == MethodReceiver::Instance).map(move |m| (m.name.clone(), id.clone()))
+                c.methods().filter(|m| m.receiver == MethodReceiver::Instance).map(move |m| (m.name.clone(), id.clone()))
             })
         })
         .collect();
@@ -86,7 +86,7 @@ pub(crate) fn expand_class_macros(app: &mut App, sources: &[SourceFile], mention
     let mut class_instance_methods: HashMap<String, HashSet<Symbol>> = HashMap::default();
     for lc in &app.library_classes {
         class_instance_methods.entry(lc.name.0.as_str().to_string()).or_default().extend(
-            lc.methods.iter().filter(|m| m.receiver == MethodReceiver::Instance && m.visibility != MethodVisibility::Private).map(|m| m.name.clone()),
+            lc.methods().filter(|m| m.receiver == MethodReceiver::Instance && m.visibility != MethodVisibility::Private).map(|m| m.name.clone()),
         );
     }
     let known: HashSet<String> = app
@@ -294,7 +294,7 @@ pub(crate) fn expand_class_macros(app: &mut App, sources: &[SourceFile], mention
             if let Some(concerns) = file_concerns {
                 for origin in concerns {
                     if let Some(lc) = app.library_classes.iter().find(|c| &c.name == origin) {
-                        for cm in lc.methods.iter().filter(|m| m.receiver == MethodReceiver::Class) {
+                        for cm in lc.methods().filter(|m| m.receiver == MethodReceiver::Class) {
                             if !spliced_origins.contains_key(&cm.name) && !live_own.contains(&cm.name) {
                                 call_ambiguous.insert(cm.name.clone());
                             }
@@ -491,12 +491,11 @@ pub(crate) fn expand_class_macros(app: &mut App, sources: &[SourceFile], mention
             })
             .collect();
         let redefined = table.contains_key(&Symbol::from("define_method")) || table.contains_key(&Symbol::from("define_singleton_method"));
-        let own: HashSet<(Symbol, MethodReceiver)> = lc.methods.iter().map(|m| (m.name.clone(), m.receiver)).collect();
+        let own: HashSet<(Symbol, MethodReceiver)> = lc.methods().map(|m| (m.name.clone(), m.receiver)).collect();
         // The class's own class methods that define nothing (OmniAuth's `KeyStore.override_logging`): a call of one runs
         // as the class loads, where one that defines methods and cannot expand is reported.
         let own_plain: HashSet<Symbol> = lc
-            .methods
-            .iter()
+            .methods()
             .filter(|m| m.receiver == MethodReceiver::Class && !defines_methods(&m.body))
             .map(|m| m.name.clone())
             .collect();
@@ -516,7 +515,7 @@ pub(crate) fn expand_class_macros(app: &mut App, sources: &[SourceFile], mention
         let plain_program_module = |full: &str| {
             let mut openings = app.library_classes.iter().filter(|m| m.is_module && m.name.0.as_str() == full).peekable();
             openings.peek().is_some() && openings.all(|m| {
-                !m.methods.iter().any(|d| d.receiver == MethodReceiver::Class && d.name.as_str() == "included")
+                !m.methods().any(|d| d.receiver == MethodReceiver::Class && d.name.as_str() == "included")
                     && !m.calls().any(|call| matches!(&*call.node, ExprNode::Send { method, .. } if matches!(method.as_str(), "class_methods" | "included" | "extend")))
                     && !app.library_classes.iter().any(|o| o.name.0.as_str() == format!("{full}::ClassMethods"))
             })
@@ -559,7 +558,7 @@ pub(crate) fn expand_class_macros(app: &mut App, sources: &[SourceFile], mention
             lineage
                 .iter()
                 .flat_map(|id| app.library_classes.iter().filter(move |c| &c.name == id))
-                .flat_map(|c| c.methods.iter())
+                .flat_map(|c| c.methods())
                 .chain(included.iter().flat_map(|full| module_methods.get(full).into_iter().flatten()))
                 .filter(|m| m.receiver == MethodReceiver::Instance && m.visibility != MethodVisibility::Private)
                 .map(|m| m.name.clone())
@@ -705,7 +704,7 @@ pub(crate) fn expand_class_macros(app: &mut App, sources: &[SourceFile], mention
                 // Against the class's own `def` of the name, the later in its body wins, as Ruby has it.
                 let mut replacing: HashSet<(Symbol, MethodReceiver)> = HashSet::default();
                 for (index, m) in accessors {
-                    let own_at = lc.methods.iter().find(|d| d.name == m.name && d.receiver == m.receiver).map(|d| d.name_span).filter(|at| at.file == expr.span.file);
+                    let own_at = lc.methods().find(|d| d.name == m.name && d.receiver == m.receiver).map(|d| d.name_span).filter(|at| at.file == expr.span.file);
                     if let Some(at) = own_at {
                         if at.start >= expr.span.end {
                             continue;
@@ -789,8 +788,8 @@ pub(crate) fn expand_class_macros(app: &mut App, sources: &[SourceFile], mention
             .collect();
         let lc = &mut app.library_classes[lc_index];
         // A method the expansion added over the class's own `def` (an accessor written after it) replaces it.
-        lc.methods.retain(|m| !(m.receiver == MethodReceiver::Class && spent.contains(&m.name)) && !added.iter().any(|a| a.name == m.name && a.receiver == m.receiver));
-        lc.methods.extend(added);
+        lc.retain_methods(|m| !(m.receiver == MethodReceiver::Class && spent.contains(&m.name)) && !added.iter().any(|a| a.name == m.name && a.receiver == m.receiver));
+        lc.add_methods(added);
         // A call taken in is replaced by what it ran, or goes. From the last, so that the indices still to do hold.
         let mut taken: Vec<usize> = consumed.iter().copied().collect();
         taken.sort_unstable();
@@ -805,7 +804,7 @@ pub(crate) fn expand_class_macros(app: &mut App, sources: &[SourceFile], mention
     // On the class itself: the first declaration of it, where its own methods are.
     for (target, method) in foreign_added {
         if let Some(lc) = app.library_classes.iter_mut().find(|lc| lc.name.0.as_str() == target) {
-            lc.methods.push(method);
+            lc.add_method(method);
         }
     }
     // So does an ancestor's (`class Phrases < RuleBase; rule(:word) { … }`), once every call anywhere expanded.
@@ -820,7 +819,7 @@ pub(crate) fn expand_class_macros(app: &mut App, sources: &[SourceFile], mention
         let defining: Vec<&ClassId> = app
             .library_classes
             .iter()
-            .filter(|lc| lc.methods.iter().any(|m| m.receiver == MethodReceiver::Class && &m.name == name && defines(&m.body)))
+            .filter(|lc| lc.methods().any(|m| m.receiver == MethodReceiver::Class && &m.name == name && defines(&m.body)))
             .map(|lc| &lc.name)
             .collect();
         app.library_classes
@@ -877,7 +876,7 @@ pub(crate) fn expand_class_macros(app: &mut App, sources: &[SourceFile], mention
         let mut class_side: HashMap<Symbol, usize> = HashMap::default();
         for lc in &app.library_classes {
             let only: HashSet<String> = std::iter::once(lc.name.0.to_string()).collect();
-            for m in lc.methods.iter().filter(|m| m.receiver == MethodReceiver::Class) {
+            for m in lc.methods().filter(|m| m.receiver == MethodReceiver::Class) {
                 if let Some((&name, _)) = names.get_key_value(&m.name) {
                     let mut counted = HashMap::default();
                     class_side_mentions(&m.body, &HashMap::from_iter([(name, only.clone())]), false, &mut counted);
@@ -906,7 +905,7 @@ pub(crate) fn expand_class_macros(app: &mut App, sources: &[SourceFile], mention
     if !spent.is_empty() {
         // Not another class's method of the name, which defines nothing (OmniAuth's `default_options` reader).
         for lc in app.library_classes.iter_mut().filter(|lc| !lc.is_module) {
-            lc.methods.retain(|m| !(m.receiver == MethodReceiver::Class && spent.contains(&m.name) && defines(&m.body)));
+            lc.retain_methods(|m| !(m.receiver == MethodReceiver::Class && spent.contains(&m.name) && defines(&m.body)));
         }
     }
     // An extended module's macro (doorkeeper's `Option#option`), by the same IR count over the classes that extend it.
@@ -931,14 +930,14 @@ pub(crate) fn expand_class_macros(app: &mut App, sources: &[SourceFile], mention
             }
             let on_itself: HashMap<&Symbol, HashSet<String>> = std::iter::once((name, std::iter::once(module.clone()).collect())).collect();
             for lc in app.library_classes.iter().filter(|lc| lc.name.0.as_str() == module) {
-                lc.methods.iter().filter(|m| &m.name != name).for_each(|m| class_side_mentions(&m.body, &on_itself, true, &mut left));
+                lc.methods().filter(|m| &m.name != name).for_each(|m| class_side_mentions(&m.body, &on_itself, true, &mut left));
             }
             left.is_empty()
         })
         .collect();
     for (module, name) in &module_spent {
         for lc in app.library_classes.iter_mut().filter(|lc| lc.is_module && lc.name.0.as_str() == module) {
-            lc.methods.retain(|m| !(m.receiver == MethodReceiver::Instance && &m.name == name));
+            lc.retain_methods(|m| !(m.receiver == MethodReceiver::Instance && &m.name == name));
         }
     }
     // Not before the plain classes': one of theirs may write a method that calls the macro.
@@ -1062,7 +1061,7 @@ pub(crate) fn drop_expanded_hook_macros(app: &mut App, expanded: &HashSet<Symbol
     let dead: HashSet<Symbol> = app
         .library_classes
         .iter()
-        .flat_map(|c| c.methods.iter().filter(|m| hooked(&c.name, m)))
+        .flat_map(|c| c.methods().filter(|m| hooked(&c.name, m)))
         .filter(|m| !expanded.contains(&m.name) && !implicitly_called(m.name.as_str()) && !mention_counts.mentioned(m.name.as_str()))
         .map(|m| m.name.clone())
         .collect();
@@ -1090,7 +1089,7 @@ pub(crate) fn drop_expanded_hook_macros(app: &mut App, expanded: &HashSet<Symbol
         for call in class.calls() {
             note(call);
         }
-        for m in &class.methods {
+        for m in class.methods() {
             if !expanded.contains(&m.name) && !(hooked(&class.name, m) && dead.contains(&m.name)) {
                 note(&m.body);
             }
@@ -1098,7 +1097,7 @@ pub(crate) fn drop_expanded_hook_macros(app: &mut App, expanded: &HashSet<Symbol
     }
     for class in app.library_classes.iter_mut() {
         let name = class.name.clone();
-        class.methods.retain(|m| {
+        class.retain_methods(|m| {
             !origins.iter().any(|(id, receiver)| id == &name && *receiver == m.receiver)
                 || (!dead.contains(&m.name) && (!expanded.contains(&m.name) || called.contains(&m.name)))
         });
@@ -1117,7 +1116,7 @@ fn hook_macro_table(app: &App) -> HashMap<Symbol, MethodDef> {
         .chain(app.load_hook_extended_macros.iter().map(|id| (id, MethodReceiver::Instance)));
     for (id, receiver) in sources {
         for class in app.library_classes.iter().filter(|c| &c.name == id) {
-            for m in class.methods.iter().filter(|m| m.receiver == receiver) {
+            for m in class.methods().filter(|m| m.receiver == receiver) {
                 let mut def = m.clone();
                 def.receiver = MethodReceiver::Class;
                 table.entry(def.name.clone()).or_insert(def);
@@ -1156,14 +1155,14 @@ fn frozen_readers(app: &App, sources: &[SourceFile], mention_counts: &Mentions<'
             .chain(extenders(app, class).into_iter().map(|owner| (owner, MethodReceiver::Instance)))
             .collect();
         for (owner, receiver) in owners {
-            for reader in class.methods.iter().filter(|m| m.receiver == receiver && m.params.is_empty()) {
+            for reader in class.methods().filter(|m| m.receiver == receiver && m.params.is_empty()) {
                 let body = match &*reader.body.node {
                     ExprNode::Seq { exprs } if exprs.len() == 1 => &exprs[0],
                     _ => &reader.body,
                 };
                 let ExprNode::Var { name: cvar, .. } = &*body.node else { continue };
                 let Some(value) = initial.get(cvar.as_str()) else { continue };
-                let writers: Vec<&MethodDef> = class.methods.iter().filter(|m| assigns(&m.body, cvar)).collect();
+                let writers: Vec<&MethodDef> = class.methods().filter(|m| assigns(&m.body, cvar)).collect();
                 if writers.iter().any(|w| !w.name.as_str().ends_with('=')) {
                     continue;
                 }
@@ -1206,7 +1205,7 @@ fn extenders<'a>(app: &'a App, module: &LibraryClass) -> Vec<&'a str> {
 fn uncalled_bodies(app: &App, mention_counts: &Mentions<'_>) -> Vec<(usize, usize, usize)> {
     // The word index is asked here, on this thread; the bodies are read in parallel.
     let uncalled: Vec<&MethodDef> =
-        app.library_classes.iter().flat_map(|class| class.methods.iter()).filter(|m| !mention_counts.mentioned(m.name.as_str())).collect();
+        app.library_classes.iter().flat_map(|class| class.methods()).filter(|m| !mention_counts.mentioned(m.name.as_str())).collect();
     crate::par::map(&uncalled, |m| {
         // Not the body's own span: a multi-statement body is a synthetic Seq.
         let mut range: Option<(crate::span::FileId, u32, u32)> = None;
@@ -1529,7 +1528,7 @@ fn hook_extensions(app: &App, module_methods: &HashMap<String, Vec<MethodDef>>, 
     if openings.iter().flat_map(|m| m.calls()).any(|call| matches!(&*call.node, ExprNode::Send { method, .. } if matches!(method.as_str(), "class_methods" | "included" | "extend"))) {
         return None;
     }
-    let mut hooks = openings.iter().flat_map(|m| m.methods.iter()).filter(|d| d.receiver == MethodReceiver::Class && d.name.as_str() == "included");
+    let mut hooks = openings.iter().flat_map(|m| m.methods()).filter(|d| d.receiver == MethodReceiver::Class && d.name.as_str() == "included");
     let hook = hooks.next_back()?;
     let [base] = hook.params.as_slice() else { return None };
     let statements = match &*hook.body.node {
@@ -1548,7 +1547,7 @@ fn hook_extensions(app: &App, module_methods: &HashMap<String, Vec<MethodDef>>, 
         let written = path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("::");
         let target = [format!("{full}::{written}"), written].into_iter().find(|c| module_methods.contains_key(c))?;
         // Not past a module of its own hook: what `extended` adds is not read here.
-        if app.library_classes.iter().any(|m| m.name.0.as_str() == target && m.methods.iter().any(|d| d.receiver == MethodReceiver::Class && d.name.as_str() == "extended")) {
+        if app.library_classes.iter().any(|m| m.name.0.as_str() == target && m.methods().any(|d| d.receiver == MethodReceiver::Class && d.name.as_str() == "extended")) {
             return None;
         }
         names.extend(module_methods[&target].iter().filter(|m| m.visibility != MethodVisibility::Private).map(|m| m.name.clone()));
@@ -1615,7 +1614,7 @@ fn class_method_table(app: &App, named: &Named, ancestors: &[ClassId]) -> HashMa
     for id in ancestors.iter().rev() {
         let methods: Vec<&MethodDef> = match named.model.get(id) {
             Some(&i) => app.models[i].methods().collect(),
-            None => named.library.get(id).into_iter().flatten().flat_map(|&i| app.library_classes[i].methods.iter()).collect(),
+            None => named.library.get(id).into_iter().flatten().flat_map(|&i| app.library_classes[i].methods()).collect(),
         };
         for m in methods.into_iter().filter(|m| m.receiver == MethodReceiver::Class) {
             table.insert(m.name.clone(), m.clone());
@@ -4216,7 +4215,7 @@ mod tests {
         for id in ancestors.iter().rev() {
             let methods: Vec<&MethodDef> = match app.models.iter().find(|m| &m.name == id) {
                 Some(model) => model.methods().collect(),
-                None => app.library_classes.iter().filter(|lc| &lc.name == id).flat_map(|lc| lc.methods.iter()).collect(),
+                None => app.library_classes.iter().filter(|lc| &lc.name == id).flat_map(|lc| lc.methods()).collect(),
             };
             for m in methods.into_iter().filter(|m| m.receiver == MethodReceiver::Class) {
                 table.insert(m.name.clone(), m.clone());
@@ -4318,7 +4317,7 @@ fn made_class(owner: &ClassId, name: &Symbol, base: &[Symbol], body: bool, call:
     let decl = find.found.ok_or("its block is not found in its source")??;
     class.ran = decl.ran;
     class.ran.take_walked(decl.constants, decl.includes, decl.unknown_calls);
-    class.methods = decl.methods;
+    class.set_methods(decl.methods);
     class.conditional_definitions = decl.conditional_definitions;
     Ok(class)
 }

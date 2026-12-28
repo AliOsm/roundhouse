@@ -176,7 +176,7 @@ pub(crate) fn helper_module_shadows(app: &App) -> HashSet<Symbol> {
     app.library_classes
         .iter()
         .filter(|lc| lc.is_module)
-        .flat_map(|lc| lc.methods.iter())
+        .flat_map(|lc| lc.methods())
         .map(|m| m.name.clone())
         .filter(is_helper_shaped)
         .collect()
@@ -197,7 +197,7 @@ pub fn qualify_lcs(lcs: &mut [crate::dialect::LibraryClass], app: &App) {
     helper_shadows.extend(
         lcs.iter()
             .filter(|lc| lc.is_module)
-            .flat_map(|lc| lc.methods.iter())
+            .flat_map(|lc| lc.methods())
             .map(|m| m.name.clone())
             .filter(is_helper_shaped),
     );
@@ -206,7 +206,7 @@ pub fn qualify_lcs(lcs: &mut [crate::dialect::LibraryClass], app: &App) {
         .map(|lc| {
             (
                 lc.name.clone(),
-                lc.methods.iter().map(|m| m.name.clone()).filter(is_helper_shaped).collect(),
+                lc.methods().map(|m| m.name.clone()).filter(is_helper_shaped).collect(),
             )
         })
         .collect();
@@ -221,7 +221,7 @@ pub fn qualify_lcs(lcs: &mut [crate::dialect::LibraryClass], app: &App) {
         })
         .collect();
     for (lc, shadows) in lcs.iter_mut().zip(shadow_sets.iter()) {
-        for m in &mut lc.methods {
+        for m in lc.methods_mut() {
             for p in &mut m.params {
                 if let Some(default) = &mut p.default {
                     *default = qualify(default, &answered, shadows, &id_segments);
@@ -275,9 +275,8 @@ mod tests {
     fn helper_module(name: &str, methods: Vec<MethodDef>) -> LibraryClass {
         LibraryClass {
             is_module: true,
-            methods,
             ..LibraryClass::new(ClassId(Symbol::from(name)))
-        }
+        }.with_methods(methods)
     }
 
     fn app_with_room_route() -> App {
@@ -308,7 +307,7 @@ mod tests {
             vec![helper_module("AttachmentPresentation", vec![method("preview", bare_call("rails_blob_path"))])];
         qualify_lcs(&mut lcs, &app);
         assert_eq!(
-            receiver_of(&lcs[0].methods[0].body).as_deref(),
+            receiver_of(&lcs[0].method_at(0).body).as_deref(),
             Some("RouteHelpers"),
             "an engine-mounted route helper must reach the RouteHelpers stub"
         );
@@ -319,7 +318,7 @@ mod tests {
         let app = app_with_room_route();
         let mut lcs = vec![helper_module("Presenter", vec![method("link", bare_call("room_path"))])];
         qualify_lcs(&mut lcs, &app);
-        assert_eq!(receiver_of(&lcs[0].methods[0].body).as_deref(), Some("RouteHelpers"));
+        assert_eq!(receiver_of(&lcs[0].method_at(0).body).as_deref(), Some("RouteHelpers"));
     }
 
     /// campfire's `Messages::AttachmentPresentation` calls
@@ -338,7 +337,7 @@ mod tests {
         )];
         qualify_lcs(&mut lcs, &app);
         assert_eq!(
-            receiver_of(&lcs[0].methods[1].body),
+            receiver_of(&lcs[0].method_at(1).body),
             None,
             "a call to the module's own `_url` method must not be retargeted"
         );
@@ -357,7 +356,7 @@ mod tests {
         ];
         qualify_lcs(&mut lcs, &app);
         assert_eq!(
-            receiver_of(&lcs[1].methods[0].body),
+            receiver_of(&lcs[1].method_at(0).body),
             None,
             "a helper module's own `room_path` outranks the route of that name"
         );
@@ -374,8 +373,8 @@ mod tests {
             vec![method("a", bare_call("asset_path")), method("b", bare_call("polymorphic_url"))],
         )];
         qualify_lcs(&mut lcs, &app);
-        assert_eq!(receiver_of(&lcs[0].methods[0].body), None);
-        assert_eq!(receiver_of(&lcs[0].methods[1].body), None);
+        assert_eq!(receiver_of(&lcs[0].method_at(0).body), None);
+        assert_eq!(receiver_of(&lcs[0].method_at(1).body), None);
     }
 
     /// `RouteHelpers` emits no `_url` form; a later pass rewrites the
@@ -387,6 +386,6 @@ mod tests {
         let app = app_with_room_route();
         let mut lcs = vec![helper_module("Presenter", vec![method("link", bare_call("room_url"))])];
         qualify_lcs(&mut lcs, &app);
-        assert_eq!(receiver_of(&lcs[0].methods[0].body), None);
+        assert_eq!(receiver_of(&lcs[0].method_at(0).body), None);
     }
 }

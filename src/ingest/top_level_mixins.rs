@@ -127,7 +127,7 @@ fn opening(name: String, includes: Vec<Include>, constants: Vec<(Symbol, Expr)>,
 
 fn is_opening(lc: &LibraryClass) -> bool {
     let marked = |e: &Expr| e.decisions & crate::expr::TOP_LEVEL_MIXIN != 0;
-    lc.methods.is_empty()
+    !lc.has_methods()
         && (lc.has_calls() || lc.has_constants())
         && lc.calls().all(marked)
         && lc.constants().all(|(_, v)| marked(v))

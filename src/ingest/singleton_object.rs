@@ -195,7 +195,6 @@ fn asks_itself(e: &Expr) -> bool {
 
 fn object_class(name: ClassId, methods: Vec<MethodDef>) -> LibraryClass {
     LibraryClass {
-        methods,
         ..LibraryClass::new(name)
-    }
+    }.with_methods(methods)
 }

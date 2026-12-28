@@ -126,7 +126,9 @@ methods are preserved as identifiers, but their extension must already be
 installed by a PostgreSQL deployment.
 Postgres column types map to their SQLite storage at
 ingest (`uuid` → TEXT via `ColumnType::Uuid`, `json`/`jsonb` → the same
-text-backed JSON representation, `citext` → text, `timestamptz` → datetime,
+text-backed JSON representation, `hstore` → PostgreSQL's text of one via
+`ColumnType::Hstore` (a default that is not a Hash of literals, or text in
+PostgreSQL's own form, is refused), `citext` → text, `timestamptz` → datetime,
 `interval` → INTEGER via `ColumnType::Interval` with an `ActiveSupport::Duration`
 reader, `inet`/`cidr`/`macaddr`/`enum` → string); a type with no mapping is an
 ingest error (a ledger line under `--survey`), never a silent drop — its index would still be
@@ -609,7 +611,11 @@ PostgreSQL's `pg_dump` format. It skips the `\restrict` and
 `\unrestrict` lines that pg_dump 18 (and the August 2025 minor
 releases) brackets a dump with and that Rails before 7.2.3/8.0.3 keeps;
 any other psql meta-command is ledgered as a statement it does not
-model. A composite primary key (`PRIMARY KEY (shop_id, id)`) is kept
+model. `CREATE EXTENSION hstore` is recorded as `schema.rb`'s
+`enable_extension` is, so PostgreSQL DDL creates it, and the schema it names,
+ahead of the tables; any other extension is skipped, since no emitted column
+has its type.
+A composite primary key (`PRIMARY KEY (shop_id, id)`) is kept
 whole in `Table.primary_key_columns`, with no column flagged as the key.
 A model on such a table keys on the column it declares
 (`self.primary_key = :id`, in its own file or a reopen), which ingest

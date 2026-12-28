@@ -645,7 +645,7 @@ module ActiveRecord
             target_model.respond_to?(:_rh_decode_plucked_as_written) &&
             target_model.method(:decode_plucked) == target_model.method(:_rh_decode_plucked_as_written)
         !target_col.nil? && target_model._rh_decode_plucked_cols.key?(target_col)
-      elsif !allow_probe || col_type == :json || col_type == :jsonb ||
+      elsif !allow_probe || col_type == :json || col_type == :jsonb || col_type == :hstore ||
             (target_model.respond_to?(:schema_json_coder_columns) && target_model.schema_json_coder_columns.include?(target_col))
         true
       else

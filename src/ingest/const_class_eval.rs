@@ -95,9 +95,8 @@ pub(super) fn lift(app: &mut App, sources: &[SourceFile], resolver: &ConstResolv
         let is_module = app.library_classes.iter().find(|c| c.name == target).is_some_and(|c| c.is_module);
         let opening = LibraryClass {
             is_module,
-            methods,
             ..LibraryClass::new(target.clone())
-        };
+        }.with_methods(methods);
         // Before the first opening of the class its file writes after the
         // statement, else after the class's last opening: the emit keeps a
         // name's openings in this order within a file.
@@ -211,7 +210,7 @@ fn defined_later<'a>(app: &'a App, target: &'a ClassId, statement: Span, methods
     app.library_classes
         .iter()
         .filter(move |c| c.name == *target)
-        .flat_map(|c| c.methods.iter())
+        .flat_map(|c| c.methods())
         .filter(move |m| {
             m.name_span.file == statement.file
                 && m.name_span.start > statement.end

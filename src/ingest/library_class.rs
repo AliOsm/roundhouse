@@ -127,7 +127,7 @@ fn module_may_define(classes: &[LibraryClass], owner: &str, written: &str, name:
     seen.push(resolved.clone());
     // Every reopen: each declaration of the module is an entry of its own.
     let decls: Vec<&LibraryClass> = classes.iter().filter(|lc| lc.name.0.as_str() == resolved).collect();
-    decls.iter().any(|lc| lc.methods.iter().any(|m| m.name == *name && m.receiver == MethodReceiver::Instance))
+    decls.iter().any(|lc| lc.methods().any(|m| m.name == *name && m.receiver == MethodReceiver::Instance))
         || decls.iter().flat_map(|lc| lc.includes()).any(|inc| module_may_define(classes, &resolved, inc.0.as_str(), name, seen))
 }
 // A computed module (`include Foo.for(:x)`) is kept as a name no module has, so the hoist beside it is refused.
@@ -303,10 +303,9 @@ pub fn class_eval_openings(source: &[u8], file: &str) -> IngestResult<Vec<ClassE
         let (bare_constants, rooted_constants) = constant_reads(&statements.as_node());
         let opening = LibraryClass {
              ran,
-            methods,
             conditional_definitions,
             ..LibraryClass::new(owner)
-        };
+        }.with_methods(methods);
         out.push(ClassEvalOpening { start: node.location().start_offset() as u32, phase, opening, bare_constants, rooted_constants });
     }
     Ok(out)
@@ -1000,18 +999,19 @@ fn ingest_library_classes_impl(
                     }, &statement));
                 }
                 // The emitter interleaves these declarations by their source spans.
-                for mut reopening in out.extract_if(.., |other| other.name == class.name) {
-                    class.methods.extend(reopening.methods);
+                let class_name = class.name.clone();
+                for mut reopening in out.extract_if(.., |other| other.name == class_name) {
+                    class.add_methods(reopening.take_methods());
                     for call in reopening.ran.calls_mut() {
                         call.decisions |= crate::expr::REPLAYED_CLASS_BODY;
                     }
                     class.ran.insert(reopening.ran.into_statements());
                 }
-                class.methods.sort_by_key(|method| method.name_span.start);
+                class.edit_methods(|methods| methods.sort_by_key(|method| method.name_span.start));
                 let factory_body = file_data_declaration(&statement).and_then(|(_, call)| call.block())
                     .and_then(|block| block.as_block_node()).and_then(|block| block.body());
                 for body in std::iter::once(factory_body).chain(reopenings.iter().map(|(_, node)| node.body())) {
-                    visibility::validate_data(body, file, &class.methods, &class.name)?;
+                    visibility::validate_data(body, file, class.methods(), &class.name)?;
                 }
                 admitted_data_values.insert(class.name.0.to_string(), statement.location().end_offset() as u32);
                 for (name, value) in class.own_constants() {
@@ -1025,9 +1025,11 @@ fn ingest_library_classes_impl(
                 // A replayed visibility declaration needs the definitions present at its source position.
                 let replayed = class.calls().any(|call| call.decisions & crate::expr::REPLAYED_CLASS_BODY != 0);
                 let mut seen = HashSet::default();
-                class.methods.reverse();
-                class.methods.retain(|method| replayed || seen.insert((method.name.clone(), method.receiver)));
-                class.methods.reverse();
+                class.edit_methods(|methods| {
+                    methods.reverse();
+                    methods.retain(|method| replayed || seen.insert((method.name.clone(), method.receiver)));
+                    methods.reverse();
+                });
                 made.push((class.name.0.clone(), class));
             }
         }
@@ -1282,10 +1284,9 @@ fn data_block_classes(
         ran.take_walked(constants, includes, unknown_calls);
         out.push(LibraryClass {
              ran,
-            methods,
             conditional_definitions,
             ..LibraryClass::new(name)
-        });
+        }.with_methods(methods));
     }
     Ok(out)
 }
@@ -1331,7 +1332,7 @@ fn data_constant_value(value: &Expr, class: &LibraryClass, class_scope: bool, kn
                 }
                 _ => false,
             };
-            own && !class.has_includes() && !class.methods.iter().any(|method|
+            own && !class.has_includes() && !class.methods().any(|method|
                 method.receiver == MethodReceiver::Class && matches!(method.name.as_str(), "new" | "[]" | "allocate")
                     || method.receiver == MethodReceiver::Instance && method.name.as_str() == "initialize")
                 && args.iter().all(|arg| match &*arg.node {
@@ -1369,7 +1370,7 @@ fn data_class(statement: &ruby_prism::Node<'_>, scope: Option<&ClassId>, file: &
         None => ClassId(Symbol::from(name)),
     };
     let body = || call.block().and_then(|block| block.as_block_node()).and_then(|block| block.body());
-    visibility::validate_data(body(), file, &[], &owner)?;
+    visibility::validate_data(body(), file, std::iter::empty(), &owner)?;
     if super::data_factory::combined_delegation(body()) { return Err(IngestError::Unsupported { file: file.into(), message: "Data.define blocks combining delegate and delegate_missing_to are not modeled".into() }); }
     if let Some(body) = body() {
         let statements = flatten_statements(body);
@@ -1408,7 +1409,6 @@ fn data_class(statement: &ruby_prism::Node<'_>, scope: Option<&ClassId>, file: &
     ran.host_all_constants();
     Ok(Some(LibraryClass {
          ran,
-        methods,
         origin: Some(crate::dialect::LibraryClassOrigin::DataDefine {
             members,
             span: super::util::node_span(&call.as_node(), file),
@@ -1416,7 +1416,7 @@ fn data_class(statement: &ruby_prism::Node<'_>, scope: Option<&ClassId>, file: &
         }),
         conditional_definitions,
         ..LibraryClass::new(owner)
-    }))
+    }.with_methods(methods)))
 }
 
 /// `X = Data.define(:a) do … end` or `X = Struct.new(:a) do … end` in a
@@ -1485,7 +1485,7 @@ pub(super) fn test_value_class_of(
     }
     let mut class = data_class(statement, None, file).ok().flatten()?;
     class.name = hoisted_name.clone();
-    for m in &mut class.methods {
+    for m in class.methods_mut() {
         m.enclosing_class = Some(hoisted_name.0.clone());
     }
     Some(vec![class])
@@ -1535,7 +1535,7 @@ fn file_struct_class_named(name: String, spec: StructConstant<'_>, file: &str) -
     let id = ClassId(Symbol::from(name));
     let (base, mut class) = struct_constant_shell(&id, &spec);
     if spec.body.is_some() {
-        class.methods.extend(walk_decl_body(spec.body, &id, file, DeclBodyMode::Instance)?.methods);
+        class.add_methods(walk_decl_body(spec.body, &id, file, DeclBodyMode::Instance)?.methods);
     }
     Ok(Some(base.into_iter().chain([class]).collect()))
 }
@@ -2011,10 +2011,9 @@ pub(super) fn library_class_and_struct_base(
                 source_parent_span
             },
              ran,
-            methods,
             conditional_definitions,
             ..LibraryClass::new(owner)
-        },
+        }.with_methods(methods),
         base,
     ))
 }
@@ -3003,10 +3002,9 @@ fn struct_class(
 
 fn struct_library_class(base: ClassId, methods: Vec<MethodDef>, origin: crate::dialect::LibraryClassOrigin) -> LibraryClass {
     LibraryClass {
-        methods,
         origin: Some(origin),
         ..LibraryClass::new(base)
-    }
+    }.with_methods(methods)
 }
 
 /// `Result = Struct.new(:a, :b[, keyword_init: true]) do … end` written
@@ -3430,7 +3428,7 @@ fn struct_constant_shell(id: &ClassId, spec: &StructConstant<'_>) -> (Option<Lib
     let mut class = struct_class(id.clone(), &spec.members, spec.keyword_init, origin);
     let base_id = struct_base_id(id);
     let mut constructor: Vec<MethodDef> = Vec::new();
-    class.methods.retain(|m| {
+    class.retain_methods(|m| {
         let generated = m.name.as_str() == "initialize" && m.receiver == MethodReceiver::Instance;
         if generated {
             let mut m = m.clone();
@@ -3460,7 +3458,7 @@ fn struct_constant_class(owner: &ClassId, spec: StructConstant<'_>, file: &str) 
     let (base, mut class) = struct_constant_shell(&id, &spec);
     if spec.body.is_some() {
         let body = walk_decl_body(spec.body, &id, file, DeclBodyMode::Instance)?;
-        class.methods.extend(body.methods);
+        class.add_methods(body.methods);
         class.ran = body.ran;
         class.ran.take_walked(body.constants, body.includes, body.unknown_calls);
     }
@@ -3527,10 +3525,9 @@ pub(super) fn library_class_from_module_node_with_scope(
     Ok(LibraryClass {
         is_module: true,
          ran,
-        methods,
         conditional_definitions,
         ..LibraryClass::new(owner)
-    })
+    }.with_methods(methods))
 }
 
 /// A module body that registers its files through its own class method, as the mail gem does:
@@ -6095,7 +6092,7 @@ fn walk_decl_body_hosted<'pr>(
                 let mut classes = parsed?;
                 let Some(mut class) = classes.pop() else { continue };
                 let constants = class.take_constants();
-                (wrapped, (class.include_entries().cloned().collect(), class.ran.calls().cloned().collect(), class.methods, constants))
+                (wrapped, (class.include_entries().cloned().collect(), class.ran.calls().cloned().collect(), class.take_methods(), constants))
             }
         };
         // The string's `included` blocks, at their offsets in it, and a span inside the loop's own for them and the
@@ -10629,8 +10626,8 @@ pub(super) fn expand_props_bases(app: &mut crate::App) {
             .any(|i| i.0.as_str() == "T::Struct::ActsAsComparable");
         lc.retain_calls(|call| !is_struct_declaration(call));
         let mut synthesized = synth_sorbet_struct_methods(&lc.name, &members, comparable, false);
-        synthesized.append(&mut lc.methods);
-        lc.methods = synthesized;
+        synthesized.append(&mut lc.take_methods());
+        lc.set_methods(synthesized);
     }
 }
 
@@ -11124,7 +11121,7 @@ end
             .library_classes
             .iter()
             .filter(|c| c.name.0.as_str() == "Helper")
-            .flat_map(|c| c.methods.iter().map(|m| m.name.as_str()))
+            .flat_map(|c| c.methods().map(|m| m.name.as_str()))
             .collect();
         assert!(helper_methods.contains(&"first"), "{helper_methods:?}");
         assert!(helper_methods.contains(&"second"), "{helper_methods:?}");

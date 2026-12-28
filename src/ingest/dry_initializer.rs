@@ -193,7 +193,7 @@ pub(super) fn lower_dry_initializers(app: &mut App, sources: &[crate::span::Sour
     // it, as under the gem. Otherwise nil, keeping the variable one type.
     let sentinel = app.library_classes.iter().any(|lc| {
         lc.calls().any(reads_undefined)
-            || lc.methods.iter().any(|m| reads_undefined(&m.body))
+            || lc.methods().any(|m| reads_undefined(&m.body))
     });
 
     // Build every class's methods before committing to any.
@@ -224,7 +224,7 @@ pub(super) fn lower_dry_initializers(app: &mut App, sources: &[crate::span::Sour
                 let mut generated = Vec::new();
                 for mut c in classes {
                     generated.extend(c.take_constants());
-                    methods.extend(c.methods);
+                    methods.extend(c.take_methods());
                 }
                 built.insert(name.clone(), (methods, generated, defaults));
             }
@@ -265,8 +265,8 @@ pub(super) fn lower_dry_initializers(app: &mut App, sources: &[crate::span::Sour
             continue;
         };
         lc.retain_calls(|call| !is_initializer_declaration(call));
-        methods.append(&mut lc.methods);
-        lc.methods = methods;
+        methods.append(&mut lc.take_methods());
+        lc.set_methods(methods);
         super::dry_types::add_constants(lc, generated, defaults);
         lc.origin = Some(LibraryClassOrigin::DryInitializer);
         any = true;
@@ -392,8 +392,7 @@ fn read_class(
     // the lowered one is the class's own, so only a class that gets none
     // (a subclass adding no params) may write its own and `super` to it.
     let own_initialize = lc
-        .methods
-        .iter()
+        .methods()
         .any(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == "initialize");
     let redeclares = declared.iter().any(|d| inherited.iter().any(|i| i.name == d.name));
     if own_initialize && (is_root || redeclares || declared.iter().any(|d| d.param.is_some())) {

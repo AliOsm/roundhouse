@@ -44,7 +44,7 @@ module Rows
 end
 "#;
     let classes = parse_library_with_rbs(source, rbs, "rows.rb").unwrap();
-    let mut rs = rust::emit_runtime_module(&classes[0].methods).unwrap();
+    let mut rs = rust::emit_runtime_module(&classes[0].methods().cloned().collect::<Vec<_>>()).unwrap();
     rs.push_str(
         r#"
 fn main() {
