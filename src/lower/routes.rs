@@ -194,6 +194,10 @@ fn compile_seg_patterns(
             continue;
         }
         match crate::lower::segment_pattern::compile(rx) {
+            // The router looks a glob's requirement up by the segment as written.
+            Some(pattern) if path.split('/').any(|s| s.strip_prefix('*') == Some(name.as_str())) => {
+                out.push((crate::lower::segment_pattern::span_key(name), pattern))
+            }
             Some(pattern) => out.push((name.clone(), pattern)),
             None => match crate::lower::segment_pattern::split_format_lookahead(rx)
                 .and_then(|(body, exts)| Some((crate::lower::segment_pattern::compile(&body)?, exts)))
