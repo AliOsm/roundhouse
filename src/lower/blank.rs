@@ -93,11 +93,7 @@ pub fn apply_blank_lowering(app: &mut App) -> Vec<Diagnostic> {
 }
 
 pub(crate) fn apply_blank_lowering_for(app: &mut App, target: BuildTarget) -> Vec<Diagnostic> {
-    let mut defs = AppDefinitions::collect(app, matches!(target, BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Spinel));
-    // Not on CRuby, whose Array, Hash and Relation answer it, nor for an app whose own class may be the receiver.
-    defs.asks_compact_blank_at_runtime = target == BuildTarget::Spinel
-        && !app.library_classes.iter().flat_map(|c| c.methods()).any(|m| m.name.as_str() == "compact_blank")
-        && !app.models.iter().flat_map(|m| m.methods()).any(|m| m.name.as_str() == "compact_blank");
+    let defs = definitions_for(app, target);
     let mut diags = Vec::new();
 
     // View bodies are deliberately NOT walked (`for_each_hook_body`
@@ -122,6 +118,31 @@ pub(crate) fn apply_blank_lowering_for(app: &mut App, target: BuildTarget) -> Ve
     });
 
     diags
+}
+
+fn definitions_for(app: &App, target: BuildTarget) -> AppDefinitions {
+    let mut defs = AppDefinitions::collect(app, matches!(target, BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Spinel));
+    // Not on CRuby, whose Array, Hash and Relation answer it, nor for an app whose own class may be the receiver.
+    defs.asks_compact_blank_at_runtime = target == BuildTarget::Spinel
+        && !app.library_classes.iter().flat_map(|c| c.methods()).any(|m| m.name.as_str() == "compact_blank")
+        && !app.models.iter().flat_map(|m| m.methods()).any(|m| m.name.as_str() == "compact_blank");
+    defs
+}
+
+/// `compact_blank` in the templates, which [`apply_blank_lowering`] does not walk. Spinel cannot dispatch it on an
+/// Array or a Hash.
+pub(crate) fn apply_compact_blank_in_views(app: &mut App) -> Vec<Diagnostic> {
+    let defs = definitions_for(app, BuildTarget::Spinel);
+    let mut diags = Vec::new();
+    for view in &mut app.views {
+        walk_compact_blank(&mut view.body, &defs, &mut diags);
+    }
+    diags
+}
+
+fn walk_compact_blank(expr: &mut Expr, defs: &AppDefinitions, diags: &mut Vec<Diagnostic>) {
+    expr.node.for_each_child_mut(&mut |child| walk_compact_blank(child, defs, diags));
+    try_rewrite_compact_blank(expr, defs, diags);
 }
 
 /// Ground the blank predicates in ONE already-typed body.

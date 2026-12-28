@@ -755,6 +755,17 @@ module ActiveRecord
 
     def add_reference(table, ref_name, null: true, index: true, polymorphic: false, foreign_key: false, type: :integer, default: NO_DEFAULT, **_options)
       fk = :"#{ref_name}_id"
+      alter_notified = false
+      if foreign_key && !postgresql_adapter? && respond_to?(:alter_table, true)
+        prev_ddl = @__rh_in_ddl_alter
+        @__rh_in_ddl_alter = true
+        begin
+          alter_table(table.to_s) {}
+          alter_notified = true
+        ensure
+          @__rh_in_ddl_alter = prev_ddl
+        end
+      end
       if polymorphic
         add_column(table, :"#{ref_name}_type", :string, null: null)
       end
@@ -768,7 +779,13 @@ module ActiveRecord
       if foreign_key
         fk_opts = foreign_key.is_a?(Hash) ? foreign_key : {}
         to_table = fk_opts[:to_table] || ActiveSupport::Inflector.pluralize(ref_name.to_s)
-        add_foreign_key(table, to_table, column: fk, primary_key: fk_opts[:primary_key], on_delete: fk_opts[:on_delete], on_update: fk_opts[:on_update], name: fk_opts[:name])
+        prev_skip = @__rh_skip_alter_table_hook
+        @__rh_skip_alter_table_hook = alter_notified
+        begin
+          add_foreign_key(table, to_table, column: fk, primary_key: fk_opts[:primary_key], on_delete: fk_opts[:on_delete], on_update: fk_opts[:on_update], name: fk_opts[:name])
+        ensure
+          @__rh_skip_alter_table_hook = prev_skip
+        end
       end
       nil
     end
@@ -1314,6 +1331,16 @@ module ActiveRecord
           "CREATE TABLE #{Connection.quote_identifier(tmp_table)}"
         )
         raise ArgumentError, "Cannot rewrite CREATE TABLE SQL for #{table_str}" if tmp_ddl == new_ddl
+
+        if !@__rh_skip_alter_table_hook && respond_to?(:alter_table, true)
+          prev_ddl = @__rh_in_ddl_alter
+          @__rh_in_ddl_alter = true
+          begin
+            alter_table(table_str) {}
+          ensure
+            @__rh_in_ddl_alter = prev_ddl
+          end
+        end
 
         in_txn = _sqlite_transaction_open?
         fk_was = select_value("PRAGMA foreign_keys").to_i

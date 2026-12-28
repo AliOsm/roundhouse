@@ -907,12 +907,30 @@ module ActiveJob
         ActiveJob.perform_held(only)
         return nil
       end
-      ActiveJob.run_enqueued
+      was_enqueue_only = ActiveJob.enqueue_only
+      ActiveJob.run_enqueued if was_enqueue_only
       begin
         block.call
       ensure
-        ActiveJob.enqueue_without_running
+        ActiveJob.enqueue_without_running if was_enqueue_only
       end
+    end
+
+    def assert_performed_jobs(count, only: [], except: [], &block)
+      before = @__jobs_from || 0
+      if block
+        before = ActiveJob.performed.length
+        perform_enqueued_jobs(only: only, &block)
+      end
+      slice = ActiveJob.performed[before..] || []
+      actual = slice.select { |name| (only.empty? || only.include?(name)) && !except.include?(name) }.length
+      return if actual == count
+      raise("assert_performed_jobs failed: expected #{count} " \
+            "job(s)#{only.empty? ? "" : " of #{only.join(", ")}"}, got #{actual}")
+    end
+
+    def assert_no_performed_jobs(only: [], except: [], &block)
+      assert_performed_jobs(0, only: only, except: except, &block)
     end
 
     # `assert_enqueued_with(job: RemoveBannedContentJob, args: [ user ])`.
@@ -3048,7 +3066,9 @@ module RequestDispatch
       if matched.nil?
         if Rails.application.config_test_show_exceptions == "rescuable"
           @__answered_error = true
-          json = asked.format == :json || as == :json
+          json = ActionDispatch::MimeNegotiation.json_format?("", last_segment.include?(".") ? last_segment.split(".").last.to_s : "",
+            asked_env.fetch("HTTP_ACCEPT", "").to_s, asked_env.fetch("HTTP_X_REQUESTED_WITH", "").to_s,
+            (as == :json || json_body?(headers)) ? "application/json" : "") || as == :json
           @__response = ActionResponse.new(
             status: 404,
             body: ActionDispatch::PublicExceptions.body(404, "Not Found", json),

@@ -17577,6 +17577,7 @@ pub(super) const FRAMEWORK_CONFIG_KEYS: &[&str] = &[
     "load_defaults",
     "eager_load",
     "cache_classes",
+    "enable_reloading",
     "autoload_lib",
     "active_record",
     "action_controller",
@@ -17759,6 +17760,46 @@ pub(super) fn extract_module_mixins(source: &[u8], file: &str) -> Vec<crate::app
     let mut out = Vec::new();
     for stmt in initializer_statements(&program) {
         let Some(call) = stmt.as_call_node() else { continue };
+        // `ActiveSupport.on_load(:active_record_sqlite3adapter) { prepend M }`
+        // (or `include M`): a mixin onto the SQLite adapter, which the runtime
+        // models as `ActiveRecord::Connection`.
+        if super::util::constant_id_str(&call.name()) == "on_load"
+            && call
+                .receiver()
+                .and_then(|r| constant_text(&r, &src))
+                .as_deref()
+                == Some("ActiveSupport")
+            && let Some(args) = call.arguments()
+            && let [hook_arg] = args.arguments().iter().collect::<Vec<_>>().as_slice()
+            && super::util::symbol_value(hook_arg).as_deref() == Some("active_record_sqlite3adapter")
+            && let Some(body) = call
+                .block()
+                .and_then(|b| b.as_block_node())
+                .and_then(|b| b.body())
+                .and_then(|b| b.as_statements_node())
+        {
+            for inner in body.body().iter() {
+                let Some(icall) = inner.as_call_node() else { continue };
+                if icall.receiver().is_some() {
+                    continue;
+                }
+                let kind = match super::util::constant_id_str(&icall.name()) {
+                    "prepend" => MixinKind::Prepend,
+                    "include" => MixinKind::Include,
+                    _ => continue,
+                };
+                let Some(iargs) = icall.arguments() else { continue };
+                let iargs: Vec<_> = iargs.arguments().iter().collect();
+                let [arg] = iargs.as_slice() else { continue };
+                let Some(module) = constant_text(arg, &src) else { continue };
+                out.push(ModuleMixin {
+                    target: Symbol::from("ActiveRecord::Connection"),
+                    module: Symbol::from(module),
+                    kind,
+                });
+            }
+            continue;
+        }
         let kind = match super::util::constant_id_str(&call.name()) {
             "prepend" => MixinKind::Prepend,
             "include" => MixinKind::Include,
@@ -19369,7 +19410,7 @@ pub(crate) enum FilterParametersLine {
 /// Ruby's to skip). `%i[...]` and `%w[...]` lists count as literals.
 pub(crate) fn extract_filter_parameters(source: &[u8]) -> Vec<FilterParametersLine> {
     let source_str = String::from_utf8_lossy(source);
-    let binding_events = collect_filter_parameter_bindings(source, &source_str);
+    let (binding_events, namespace_spans) = collect_filter_parameter_bindings(source, &source_str);
     let lines: Vec<&str> = source_str.lines().collect();
     let mut line_offsets: Vec<usize> = Vec::with_capacity(lines.len());
     let mut off = 0usize;
@@ -19393,6 +19434,9 @@ pub(crate) fn extract_filter_parameters(source: &[u8]) -> Vec<FilterParametersLi
         }
         let Some(idx) = t.find("config.filter_parameters") else { continue };
         let stmt_offset = line_offset + leading_ws + idx;
+        let top_level_scope = !namespace_spans
+            .iter()
+            .any(|&(start, end)| stmt_offset >= start && stmt_offset < end);
         let rest = t[idx + "config.filter_parameters".len()..].trim_start();
         let (replace, rest) = if let Some(r) = rest.strip_prefix("+=") {
             (false, r)
@@ -19435,7 +19479,7 @@ pub(crate) fn extract_filter_parameters(source: &[u8]) -> Vec<FilterParametersLi
                     .as_program_node()
                     .is_some_and(|p| p.statements().body().iter().next().is_some());
                 (has_operand && parsed.errors().next().is_none())
-                    .then(|| filter_parameter_list(&parsed, &text, &bindings))
+                    .then(|| filter_parameter_list(&parsed, &text, &bindings, top_level_scope))
             };
             if found.is_some() {
                 filters = found;
@@ -19505,13 +19549,33 @@ fn config_x_binding_key(node: &ruby_prism::Node<'_>, write_attr: Option<&str>) -
 fn collect_filter_parameter_bindings(
     source: &[u8],
     source_str: &str,
-) -> Vec<(usize, String, Option<(Vec<String>, bool)>)> {
+) -> (Vec<(usize, String, Option<(Vec<String>, bool)>)>, Vec<(usize, usize)>) {
     let mut events: Vec<(usize, String, Option<(Vec<String>, bool)>)> = Vec::new();
     let mut bindings: HashMap<String, (Vec<String>, bool)> = HashMap::default();
+    let mut namespace_spans: Vec<(usize, usize)> = Vec::new();
     let parsed = ruby_prism::parse(source);
     let Some(program) = parsed.node().as_program_node() else {
-        return events;
+        return (events, namespace_spans);
     };
+    struct NamespaceCollector<'a>(&'a mut Vec<(usize, usize)>);
+    impl<'pr> ruby_prism::Visit<'pr> for NamespaceCollector<'_> {
+        fn visit_class_node(&mut self, node: &ruby_prism::ClassNode<'pr>) {
+            let loc = node.location();
+            self.0.push((loc.start_offset(), loc.end_offset()));
+            ruby_prism::visit_class_node(self, node);
+        }
+        fn visit_module_node(&mut self, node: &ruby_prism::ModuleNode<'pr>) {
+            let loc = node.location();
+            self.0.push((loc.start_offset(), loc.end_offset()));
+            ruby_prism::visit_module_node(self, node);
+        }
+        fn visit_singleton_class_node(&mut self, node: &ruby_prism::SingletonClassNode<'pr>) {
+            let loc = node.location();
+            self.0.push((loc.start_offset(), loc.end_offset()));
+            ruby_prism::visit_singleton_class_node(self, node);
+        }
+    }
+    ruby_prism::Visit::visit(&mut NamespaceCollector(&mut namespace_spans), &parsed.node());
     fn record(
         offset: usize,
         key: String,
@@ -19611,6 +19675,7 @@ fn collect_filter_parameter_bindings(
         source_str: &str,
         bindings: &mut HashMap<String, (Vec<String>, bool)>,
         events: &mut Vec<(usize, String, Option<(Vec<String>, bool)>)>,
+        top_level_scope: bool,
     ) {
         for stmt in stmts.body().iter() {
             let offset = stmt.location().start_offset();
@@ -19620,7 +19685,7 @@ fn collect_filter_parameter_bindings(
                     let name = super::util::constant_id_str(&lv.name());
                     record(offset, format!("local:{name}"), None, bindings, events);
                 } else {
-                    let val = filter_parameter_expr(&lv.value(), source_str, bindings);
+                    let val = filter_parameter_expr(&lv.value(), source_str, bindings, top_level_scope);
                     let name = super::util::constant_id_str(&lv.name());
                     record(offset, format!("local:{name}"), val, bindings, events);
                 }
@@ -19633,7 +19698,8 @@ fn collect_filter_parameter_bindings(
                     record(offset, key, None, bindings, events);
                 } else if op == "+"
                     && let Some((mut lhs, l_non_lit)) = bindings.get(&key).cloned()
-                    && let Some((rhs, r_non_lit)) = filter_parameter_expr(&lvo.value(), source_str, bindings)
+                    && let Some((rhs, r_non_lit)) =
+                        filter_parameter_expr(&lvo.value(), source_str, bindings, top_level_scope)
                 {
                     lhs.extend(rhs);
                     record(offset, key, Some((lhs, l_non_lit || r_non_lit)), bindings, events);
@@ -19660,7 +19726,7 @@ fn collect_filter_parameter_bindings(
                     let name = super::util::constant_id_str(&cw.name());
                     record(offset, format!("const:{name}"), None, bindings, events);
                 } else {
-                    let val = filter_parameter_expr(&cw.value(), source_str, bindings);
+                    let val = filter_parameter_expr(&cw.value(), source_str, bindings, top_level_scope);
                     let name = super::util::constant_id_str(&cw.name());
                     record(offset, format!("const:{name}"), val, bindings, events);
                 }
@@ -19675,7 +19741,8 @@ fn collect_filter_parameter_bindings(
                     record(offset, key, None, bindings, events);
                 } else if op == "+"
                     && let Some((mut lhs, l_non_lit)) = bindings.get(&key).cloned()
-                    && let Some((rhs, r_non_lit)) = filter_parameter_expr(&cwo.value(), source_str, bindings)
+                    && let Some((rhs, r_non_lit)) =
+                        filter_parameter_expr(&cwo.value(), source_str, bindings, top_level_scope)
                 {
                     lhs.extend(rhs);
                     record(offset, key, Some((lhs, l_non_lit || r_non_lit)), bindings, events);
@@ -19708,7 +19775,7 @@ fn collect_filter_parameter_bindings(
                         invalidate_all(offset, bindings, events);
                         record(offset, key, None, bindings, events);
                     } else {
-                        let val = filter_parameter_expr(&rhs, source_str, bindings);
+                        let val = filter_parameter_expr(&rhs, source_str, bindings, top_level_scope);
                         record(offset, key, val, bindings, events);
                     }
                 } else {
@@ -19718,7 +19785,7 @@ fn collect_filter_parameter_bindings(
                     if let Some(block) = call.block().and_then(|b| b.as_block_node())
                         && let Some(body) = block.body().and_then(|b| b.as_statements_node())
                     {
-                        walk_stmts(&body, source_str, bindings, events);
+                        walk_stmts(&body, source_str, bindings, events, top_level_scope);
                     }
                 }
             } else if let Some(cls) = stmt.as_class_node()
@@ -19736,7 +19803,7 @@ fn collect_filter_parameter_bindings(
                     events.push((offset, k.clone(), None));
                 }
                 let outer_consts = consts_of(bindings);
-                walk_stmts(&body, source_str, bindings, events);
+                walk_stmts(&body, source_str, bindings, events, false);
                 // A constant of the class or module is not the one of that name outside it.
                 for (k, _) in consts_of(bindings) {
                     let outside = outer_consts.iter().find(|(name, _)| *name == k).map(|(_, value)| value.clone());
@@ -19777,7 +19844,7 @@ fn collect_filter_parameter_bindings(
                     events.push((offset, k.clone(), None));
                 }
                 let outer_consts = consts_of(bindings);
-                walk_stmts(&body, source_str, bindings, events);
+                walk_stmts(&body, source_str, bindings, events, false);
                 // A constant of the class or module is not the one of that name outside it.
                 for (k, _) in consts_of(bindings) {
                     let outside = outer_consts.iter().find(|(name, _)| *name == k).map(|(_, value)| value.clone());
@@ -19822,8 +19889,243 @@ fn collect_filter_parameter_bindings(
         consts.sort_by(|a, b| a.0.cmp(&b.0));
         consts
     }
-    walk_stmts(&program.statements(), source_str, &mut bindings, &mut events);
-    events
+    walk_stmts(&program.statements(), source_str, &mut bindings, &mut events, true);
+    (events, namespace_spans)
+}
+
+/// Return the Ruby source of a self-contained stabby lambda parameter filter
+/// (`->(_key, value) { ... }` or `->(key, value, original) { ... }`) suitable
+/// for `ActiveSupport::ParameterFilter`. Rejects lambdas that rely on outer
+/// local variables (including compound writes), `self`, instance/class/global
+/// variables, lexical constants when defined inside a class/module body,
+/// receiverless calls, non-positional parameters, or syntax `parse_methods`
+/// cannot lower. Top-level constant reads are rooted with `::` so lifting into
+/// `Rails::Application#config_filter_parameters` preserves top-level lookup.
+fn filter_parameter_lambda_source(
+    node: &ruby_prism::Node<'_>,
+    text: &str,
+    top_level_scope: bool,
+) -> Option<String> {
+    let lam = node.as_lambda_node()?;
+    let bpn = lam.parameters()?.as_block_parameters_node()?;
+    if bpn.locals().iter().next().is_some() {
+        return None;
+    }
+    let pn = bpn.parameters()?;
+    if pn.optionals().iter().next().is_some()
+        || pn.rest().is_some()
+        || pn.posts().iter().next().is_some()
+        || pn.keywords().iter().next().is_some()
+        || pn.keyword_rest().is_some()
+        || pn.block().is_some()
+    {
+        return None;
+    }
+    let mut bound = Vec::new();
+    for req in pn.requireds().iter() {
+        let rp = req.as_required_parameter_node()?;
+        bound.push(super::util::constant_id_str(&rp.name()).to_string());
+    }
+    if !(2..=3).contains(&bound.len()) {
+        return None;
+    }
+
+    struct Checker {
+        bound: Vec<String>,
+        top_level_scope: bool,
+        unqualified_const_offsets: Vec<usize>,
+        rejected: bool,
+    }
+    impl<'pr> ruby_prism::Visit<'pr> for Checker {
+        fn visit_self_node(&mut self, _: &ruby_prism::SelfNode<'pr>) { self.rejected = true; }
+        fn visit_super_node(&mut self, _: &ruby_prism::SuperNode<'pr>) { self.rejected = true; }
+        fn visit_forwarding_super_node(&mut self, _: &ruby_prism::ForwardingSuperNode<'pr>) { self.rejected = true; }
+        fn visit_yield_node(&mut self, _: &ruby_prism::YieldNode<'pr>) { self.rejected = true; }
+        fn visit_instance_variable_read_node(&mut self, _: &ruby_prism::InstanceVariableReadNode<'pr>) { self.rejected = true; }
+        fn visit_instance_variable_write_node(&mut self, _: &ruby_prism::InstanceVariableWriteNode<'pr>) { self.rejected = true; }
+        fn visit_instance_variable_or_write_node(&mut self, _: &ruby_prism::InstanceVariableOrWriteNode<'pr>) { self.rejected = true; }
+        fn visit_instance_variable_and_write_node(&mut self, _: &ruby_prism::InstanceVariableAndWriteNode<'pr>) { self.rejected = true; }
+        fn visit_instance_variable_operator_write_node(&mut self, _: &ruby_prism::InstanceVariableOperatorWriteNode<'pr>) { self.rejected = true; }
+        fn visit_instance_variable_target_node(&mut self, _: &ruby_prism::InstanceVariableTargetNode<'pr>) { self.rejected = true; }
+        fn visit_class_variable_read_node(&mut self, _: &ruby_prism::ClassVariableReadNode<'pr>) { self.rejected = true; }
+        fn visit_class_variable_write_node(&mut self, _: &ruby_prism::ClassVariableWriteNode<'pr>) { self.rejected = true; }
+        fn visit_class_variable_or_write_node(&mut self, _: &ruby_prism::ClassVariableOrWriteNode<'pr>) { self.rejected = true; }
+        fn visit_class_variable_and_write_node(&mut self, _: &ruby_prism::ClassVariableAndWriteNode<'pr>) { self.rejected = true; }
+        fn visit_class_variable_operator_write_node(&mut self, _: &ruby_prism::ClassVariableOperatorWriteNode<'pr>) { self.rejected = true; }
+        fn visit_class_variable_target_node(&mut self, _: &ruby_prism::ClassVariableTargetNode<'pr>) { self.rejected = true; }
+        fn visit_global_variable_read_node(&mut self, _: &ruby_prism::GlobalVariableReadNode<'pr>) { self.rejected = true; }
+        fn visit_global_variable_write_node(&mut self, _: &ruby_prism::GlobalVariableWriteNode<'pr>) { self.rejected = true; }
+        fn visit_global_variable_or_write_node(&mut self, _: &ruby_prism::GlobalVariableOrWriteNode<'pr>) { self.rejected = true; }
+        fn visit_global_variable_and_write_node(&mut self, _: &ruby_prism::GlobalVariableAndWriteNode<'pr>) { self.rejected = true; }
+        fn visit_global_variable_operator_write_node(&mut self, _: &ruby_prism::GlobalVariableOperatorWriteNode<'pr>) { self.rejected = true; }
+        fn visit_global_variable_target_node(&mut self, _: &ruby_prism::GlobalVariableTargetNode<'pr>) { self.rejected = true; }
+        fn visit_constant_write_node(&mut self, _: &ruby_prism::ConstantWriteNode<'pr>) { self.rejected = true; }
+        fn visit_constant_or_write_node(&mut self, _: &ruby_prism::ConstantOrWriteNode<'pr>) { self.rejected = true; }
+        fn visit_constant_and_write_node(&mut self, _: &ruby_prism::ConstantAndWriteNode<'pr>) { self.rejected = true; }
+        fn visit_constant_operator_write_node(&mut self, _: &ruby_prism::ConstantOperatorWriteNode<'pr>) { self.rejected = true; }
+        fn visit_constant_target_node(&mut self, _: &ruby_prism::ConstantTargetNode<'pr>) { self.rejected = true; }
+        fn visit_constant_path_write_node(&mut self, _: &ruby_prism::ConstantPathWriteNode<'pr>) { self.rejected = true; }
+        fn visit_constant_path_or_write_node(&mut self, _: &ruby_prism::ConstantPathOrWriteNode<'pr>) { self.rejected = true; }
+        fn visit_constant_path_and_write_node(&mut self, _: &ruby_prism::ConstantPathAndWriteNode<'pr>) { self.rejected = true; }
+        fn visit_constant_path_operator_write_node(&mut self, _: &ruby_prism::ConstantPathOperatorWriteNode<'pr>) { self.rejected = true; }
+        fn visit_constant_path_target_node(&mut self, _: &ruby_prism::ConstantPathTargetNode<'pr>) { self.rejected = true; }
+        fn visit_def_node(&mut self, _: &ruby_prism::DefNode<'pr>) { self.rejected = true; }
+        fn visit_class_node(&mut self, _: &ruby_prism::ClassNode<'pr>) { self.rejected = true; }
+        fn visit_module_node(&mut self, _: &ruby_prism::ModuleNode<'pr>) { self.rejected = true; }
+        fn visit_singleton_class_node(&mut self, _: &ruby_prism::SingletonClassNode<'pr>) { self.rejected = true; }
+        fn visit_constant_read_node(&mut self, node: &ruby_prism::ConstantReadNode<'pr>) {
+            if !self.top_level_scope {
+                self.rejected = true;
+            } else {
+                self.unqualified_const_offsets.push(node.location().start_offset());
+            }
+        }
+        fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
+            if node.receiver().is_none() {
+                self.rejected = true;
+                return;
+            }
+            ruby_prism::visit_call_node(self, node);
+        }
+        fn visit_local_variable_write_node(&mut self, node: &ruby_prism::LocalVariableWriteNode<'pr>) {
+            ruby_prism::visit_local_variable_write_node(self, node);
+            let name = super::util::constant_id_str(&node.name()).to_string();
+            if !self.bound.contains(&name) {
+                self.bound.push(name);
+            }
+        }
+        fn visit_local_variable_operator_write_node(&mut self, node: &ruby_prism::LocalVariableOperatorWriteNode<'pr>) {
+            let name = super::util::constant_id_str(&node.name());
+            if !self.bound.iter().any(|b| b == name) {
+                self.rejected = true;
+            }
+            ruby_prism::visit_local_variable_operator_write_node(self, node);
+        }
+        fn visit_local_variable_or_write_node(&mut self, node: &ruby_prism::LocalVariableOrWriteNode<'pr>) {
+            let name = super::util::constant_id_str(&node.name());
+            if !self.bound.iter().any(|b| b == name) {
+                self.rejected = true;
+            }
+            ruby_prism::visit_local_variable_or_write_node(self, node);
+        }
+        fn visit_local_variable_and_write_node(&mut self, node: &ruby_prism::LocalVariableAndWriteNode<'pr>) {
+            let name = super::util::constant_id_str(&node.name());
+            if !self.bound.iter().any(|b| b == name) {
+                self.rejected = true;
+            }
+            ruby_prism::visit_local_variable_and_write_node(self, node);
+        }
+        fn visit_local_variable_target_node(&mut self, node: &ruby_prism::LocalVariableTargetNode<'pr>) {
+            let name = super::util::constant_id_str(&node.name()).to_string();
+            if !self.bound.contains(&name) {
+                self.bound.push(name);
+            }
+        }
+        fn visit_block_node(&mut self, node: &ruby_prism::BlockNode<'pr>) {
+            let mark = self.bound.len();
+            if let Some(params) = node.parameters() {
+                collect_param_names(&params, &mut self.bound);
+                ruby_prism::Visit::visit(self, &params);
+            }
+            if let Some(body) = node.body() {
+                ruby_prism::Visit::visit(self, &body);
+            }
+            self.bound.truncate(mark);
+        }
+        fn visit_lambda_node(&mut self, node: &ruby_prism::LambdaNode<'pr>) {
+            let mark = self.bound.len();
+            if let Some(params) = node.parameters() {
+                collect_param_names(&params, &mut self.bound);
+                ruby_prism::Visit::visit(self, &params);
+            }
+            if let Some(body) = node.body() {
+                ruby_prism::Visit::visit(self, &body);
+            }
+            self.bound.truncate(mark);
+        }
+        fn visit_local_variable_read_node(&mut self, node: &ruby_prism::LocalVariableReadNode<'pr>) {
+            let name = super::util::constant_id_str(&node.name());
+            if !self.bound.iter().any(|b| b == name) {
+                self.rejected = true;
+            }
+        }
+    }
+
+    fn collect_param_names(params: &ruby_prism::Node<'_>, bound: &mut Vec<String>) {
+        struct ParamCollector<'a>(&'a mut Vec<String>);
+        impl ParamCollector<'_> {
+            fn push(&mut self, name: ruby_prism::ConstantId<'_>) {
+                let s = super::util::constant_id_str(&name).to_string();
+                if !self.0.contains(&s) {
+                    self.0.push(s);
+                }
+            }
+        }
+        impl<'pr> ruby_prism::Visit<'pr> for ParamCollector<'_> {
+            fn visit_required_parameter_node(&mut self, n: &ruby_prism::RequiredParameterNode<'pr>) {
+                self.push(n.name());
+            }
+            fn visit_optional_parameter_node(&mut self, n: &ruby_prism::OptionalParameterNode<'pr>) {
+                self.push(n.name());
+            }
+            fn visit_rest_parameter_node(&mut self, n: &ruby_prism::RestParameterNode<'pr>) {
+                if let Some(name) = n.name() {
+                    self.push(name);
+                }
+            }
+            fn visit_required_keyword_parameter_node(&mut self, n: &ruby_prism::RequiredKeywordParameterNode<'pr>) {
+                self.push(n.name());
+            }
+            fn visit_optional_keyword_parameter_node(&mut self, n: &ruby_prism::OptionalKeywordParameterNode<'pr>) {
+                self.push(n.name());
+            }
+            fn visit_keyword_rest_parameter_node(&mut self, n: &ruby_prism::KeywordRestParameterNode<'pr>) {
+                if let Some(name) = n.name() {
+                    self.push(name);
+                }
+            }
+            fn visit_block_parameter_node(&mut self, n: &ruby_prism::BlockParameterNode<'pr>) {
+                if let Some(name) = n.name() {
+                    self.push(name);
+                }
+            }
+            fn visit_block_local_variable_node(&mut self, n: &ruby_prism::BlockLocalVariableNode<'pr>) {
+                self.push(n.name());
+            }
+            fn visit_local_variable_target_node(&mut self, n: &ruby_prism::LocalVariableTargetNode<'pr>) {
+                self.push(n.name());
+            }
+        }
+        ruby_prism::Visit::visit(&mut ParamCollector(bound), params);
+    }
+
+    let mut checker = Checker {
+        bound,
+        top_level_scope,
+        unqualified_const_offsets: Vec::new(),
+        rejected: false,
+    };
+    if let Some(body) = lam.body() {
+        ruby_prism::Visit::visit(&mut checker, &body);
+    }
+    if checker.rejected {
+        return None;
+    }
+    let loc = node.location();
+    let base_start = loc.start_offset();
+    let mut src = text.get(base_start..loc.end_offset())?.to_string();
+    checker.unqualified_const_offsets.sort_unstable();
+    checker.unqualified_const_offsets.dedup();
+    for abs_off in checker.unqualified_const_offsets.into_iter().rev() {
+        let rel = abs_off.checked_sub(base_start)?;
+        if rel <= src.len() && src.is_char_boundary(rel) {
+            src.insert_str(rel, "::");
+        } else {
+            return None;
+        }
+    }
+    crate::runtime_src::parse_methods(&format!("def __rh_filter_parameter_check\n  {src}\nend\n")).ok()?;
+    Some(src)
 }
 
 /// Evaluate a filter-parameter expression: literal `[...]` / `%i[...]` / `%w[...]`,
@@ -19833,6 +20135,7 @@ fn filter_parameter_expr(
     node: &ruby_prism::Node<'_>,
     text: &str,
     bindings: &HashMap<String, (Vec<String>, bool)>,
+    top_level_scope: bool,
 ) -> Option<(Vec<String>, bool)> {
     if let Some(array) = node.as_array_node() {
         let mut literals = Vec::new();
@@ -19840,7 +20143,8 @@ fn filter_parameter_expr(
         for element in array.elements().iter() {
             if let Some(splat) = element.as_splat_node() {
                 if let Some(inner) = splat.expression()
-                    && let Some((sub_lits, sub_non_lit)) = filter_parameter_expr(&inner, text, bindings)
+                    && let Some((sub_lits, sub_non_lit)) =
+                        filter_parameter_expr(&inner, text, bindings, top_level_scope)
                 {
                     literals.extend(sub_lits);
                     has_non_literal |= sub_non_lit;
@@ -19862,6 +20166,10 @@ fn filter_parameter_expr(
                     continue;
                 }
             }
+            if let Some(lambda_src) = filter_parameter_lambda_source(&element, text, top_level_scope) {
+                literals.push(lambda_src);
+                continue;
+            }
             has_non_literal = true;
         }
         return Some((literals, has_non_literal));
@@ -19878,13 +20186,13 @@ fn filter_parameter_expr(
         let body = parens.body()?.as_statements_node()?;
         let stmts: Vec<_> = body.body().iter().collect();
         let [only] = stmts.as_slice() else { return None };
-        return filter_parameter_expr(only, text, bindings);
+        return filter_parameter_expr(only, text, bindings, top_level_scope);
     }
     if let Some(call) = node.as_call_node() {
         let mname = super::util::constant_id_str(&call.name());
         if mname == "freeze" && call.arguments().is_none() {
             let recv = call.receiver()?;
-            return filter_parameter_expr(&recv, text, bindings);
+            return filter_parameter_expr(&recv, text, bindings, top_level_scope);
         }
         if mname == "+"
             && let Some(recv) = call.receiver()
@@ -19892,8 +20200,8 @@ fn filter_parameter_expr(
         {
             let args_vec: Vec<_> = args.arguments().iter().collect();
             if args_vec.len() == 1 {
-                let (mut lhs, lhs_non_lit) = filter_parameter_expr(&recv, text, bindings)?;
-                let (rhs, rhs_non_lit) = filter_parameter_expr(&args_vec[0], text, bindings)?;
+                let (mut lhs, lhs_non_lit) = filter_parameter_expr(&recv, text, bindings, top_level_scope)?;
+                let (rhs, rhs_non_lit) = filter_parameter_expr(&args_vec[0], text, bindings, top_level_scope)?;
                 lhs.extend(rhs);
                 return Some((lhs, lhs_non_lit || rhs_non_lit));
             }
@@ -19925,11 +20233,12 @@ fn filter_parameter_list(
     parsed: &ruby_prism::ParseResult<'_>,
     text: &str,
     bindings: &HashMap<String, (Vec<String>, bool)>,
+    top_level_scope: bool,
 ) -> Option<(Vec<String>, bool)> {
     let program = parsed.node();
     let statements: Vec<_> = program.as_program_node()?.statements().body().iter().collect();
     let [operand] = statements.as_slice() else { return None };
-    filter_parameter_expr(operand, text, bindings)
+    filter_parameter_expr(operand, text, bindings, top_level_scope)
 }
 
 /// `(Vips.block_untrusted(true) seen, operations named by Vips.block(
@@ -24610,6 +24919,118 @@ mod filter_parameters_tests {
     fn a_modules_constant_is_not_the_one_outside_it() {
         assert_eq!(read_after("KEYS = [:password]\nmodule Other\n  KEYS = [:name]\nend", "KEYS"), literal("password"));
         assert_eq!(read_after("module Other\n  KEYS = [:name]\nend", "KEYS"), vec![FilterParametersLine::Computed { replace: false }]);
+    }
+
+    #[test]
+    fn self_contained_lambda_filters_are_lifted_and_capturing_ones_stay_partial() {
+        let ok = extract_filter_parameters(
+            b"Rails.application.config.filter_parameters += [:passw, /\\Aenv\\z/, ->(_key, value) { SecretGuard.filter_logged!(value) }]\n",
+        );
+        assert_eq!(
+            ok,
+            vec![FilterParametersLine::Literal {
+                replace: false,
+                filters: vec![
+                    "\"passw\"".to_string(),
+                    "/\\Aenv\\z/".to_string(),
+                    "->(_key, value) { ::SecretGuard.filter_logged!(value) }".to_string(),
+                ],
+            }]
+        );
+
+        let capturing = extract_filter_parameters(
+            b"mask = \"[X]\"\nRails.application.config.filter_parameters += [:passw, ->(_key, value) { value.replace(mask) }]\n",
+        );
+        assert_eq!(
+            capturing,
+            vec![FilterParametersLine::Partial {
+                replace: false,
+                filters: vec!["\"passw\"".to_string()],
+            }]
+        );
+
+        let compound_outer_local = extract_filter_parameters(
+            b"count = 0\nRails.application.config.filter_parameters += [:passw, ->(_key, value) { value.replace((count += 1).to_s) }]\n",
+        );
+        assert_eq!(
+            compound_outer_local,
+            vec![FilterParametersLine::Partial {
+                replace: false,
+                filters: vec!["\"passw\"".to_string()],
+            }]
+        );
+
+        let or_write_outer_local = extract_filter_parameters(
+            b"Rails.application.config.filter_parameters += [:passw, ->(_key, value) { value.replace((mask ||= \"[X]\")) }]\n",
+        );
+        assert_eq!(
+            or_write_outer_local,
+            vec![FilterParametersLine::Partial {
+                replace: false,
+                filters: vec!["\"passw\"".to_string()],
+            }]
+        );
+
+        let inner_bound_compound = extract_filter_parameters(
+            b"Rails.application.config.filter_parameters += [:passw, ->(_key, value) { n = 0; n += 1; value.replace(n.to_s) }]\n",
+        );
+        assert_eq!(
+            inner_bound_compound,
+            vec![FilterParametersLine::Literal {
+                replace: false,
+                filters: vec![
+                    "\"passw\"".to_string(),
+                    "->(_key, value) { n = 0; n += 1; value.replace(n.to_s) }".to_string(),
+                ],
+            }]
+        );
+
+        let global_or_write = extract_filter_parameters(
+            b"Rails.application.config.filter_parameters += [:passw, ->(_key, value) { value.replace($mask ||= \"[X]\") }]\n",
+        );
+        assert_eq!(
+            global_or_write,
+            vec![FilterParametersLine::Partial {
+                replace: false,
+                filters: vec!["\"passw\"".to_string()],
+            }]
+        );
+
+        let lexical_const = extract_filter_parameters(
+            b"module Shop\n  MASK = \"[X]\"\n  class Application < Rails::Application\n    config.filter_parameters += [:passw, ->(_key, value) { value.replace(MASK) }]\n  end\nend\n",
+        );
+        assert_eq!(
+            lexical_const,
+            vec![FilterParametersLine::Partial {
+                replace: false,
+                filters: vec!["\"passw\"".to_string()],
+            }]
+        );
+
+        let rooted_const_in_namespace = extract_filter_parameters(
+            b"module Shop\n  MASK = \"[X]\"\n  class Application < Rails::Application\n    config.filter_parameters += [:passw, ->(_key, value) { value.replace(::Shop::MASK) }]\n  end\nend\n",
+        );
+        assert_eq!(
+            rooted_const_in_namespace,
+            vec![FilterParametersLine::Literal {
+                replace: false,
+                filters: vec![
+                    "\"passw\"".to_string(),
+                    "->(_key, value) { value.replace(::Shop::MASK) }".to_string(),
+                ],
+            }]
+        );
+
+        let wrong_arity = extract_filter_parameters(
+            b"Rails.application.config.filter_parameters += [:passw, ->(value) { SecretGuard.filter_logged!(value) }]\n",
+        );
+        assert_eq!(
+            wrong_arity,
+            vec![FilterParametersLine::Partial {
+                replace: false,
+                filters: vec!["\"passw\"".to_string()],
+            }]
+        );
     }
 }
 

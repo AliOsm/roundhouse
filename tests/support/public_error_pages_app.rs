@@ -13,7 +13,14 @@ pub const ANSWERS: &[(&str, &str, u16, &str, &str)] = &[
     ("/missing", "text/html", 400, "text/html; charset=UTF-8", ""),
     ("/missing.json", "", 400, "application/json; charset=UTF-8", "{\"status\":400,\"error\":\"Bad Request\"}"),
     ("/missing.html", "application/json", 400, "text/html; charset=UTF-8", ""),
+    ("/missing.html?x=%ZZ", "application/json", 400, "text/html; charset=UTF-8", ""),
     ("/stale", "text/html", 409, "text/html; charset=UTF-8", ""),
+];
+
+/// A POST with no token: Accept, content type, body
+pub const FORGED: &[(&str, &str, &str)] = &[
+    ("text/html", "text/html; charset=UTF-8", "the app's 422\n"),
+    ("application/json", "application/json; charset=UTF-8", "{\"status\":422,\"error\":\"Unprocessable Content\"}"),
 ];
 
 pub fn app() -> emit_and_run::Overlay {
@@ -23,11 +30,11 @@ pub fn app() -> emit_and_run::Overlay {
         .write("app/models/note.rb", "class Note < ApplicationRecord\n  validates :title, presence: true\nend\n")
         .write(
             "app/controllers/notes_controller.rb",
-            "class NotesController < ActionController::Base\n  def show\n    @note = Note.find(params[:id])\n    render plain: @note.title\n  end\n\n  def invalid\n    Note.create!(title: \"\")\n    head :ok\n  end\n\n  def missing\n    params.require(:note)\n    head :ok\n  end\n\n  def stale\n    raise ActiveRecord::StaleObjectError\n  end\nend\n",
+            "class NotesController < ActionController::Base\n  protect_from_forgery with: :exception\n\n  def show\n    @note = Note.find(params[:id])\n    render plain: @note.title\n  end\n\n  def invalid\n    Note.create!(title: \"\")\n    head :ok\n  end\n\n  def missing\n    params.require(:note)\n    head :ok\n  end\n\n  def stale\n    raise ActiveRecord::StaleObjectError\n  end\nend\n",
         )
         .write(
             "config/routes.rb",
-            "Rails.application.routes.draw do\n  resources :notes, only: :show\n  get \"/invalid\", to: \"notes#invalid\"\n  get \"/missing\", to: \"notes#missing\"\n  get \"/stale\", to: \"notes#stale\"\nend\n",
+            "Rails.application.routes.draw do\n  resources :notes, only: :show\n  get \"/invalid\", to: \"notes#invalid\"\n  get \"/missing\", to: \"notes#missing\"\n  post \"/forged\", to: \"notes#stale\"\n  get \"/stale\", to: \"notes#stale\"\nend\n",
         )
         .write("public/404.html", "the app's 404\n")
         .write("public/422.html", "the app's 422\n")

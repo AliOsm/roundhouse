@@ -94,8 +94,10 @@ module ActionController
       elsif respond_to?(:_rh_rescues_invalid_authenticity_token?) && _rh_rescues_invalid_authenticity_token?
         raise ActionController::InvalidAuthenticityToken
       else
-        @_forgery_refused = true
-        render(ActionDispatch::PublicExceptions.page(422), status: :unprocessable_content)
+        json = request_format == :json
+        refusal = ActionDispatch::PublicExceptions.body(422, "Unprocessable Content", json)
+        @_forgery_refusal = refusal
+        render(refusal, status: :unprocessable_content, content_type: ActionDispatch::PublicExceptions.content_type(json))
       end
       nil
     end
