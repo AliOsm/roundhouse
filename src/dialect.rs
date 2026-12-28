@@ -1447,6 +1447,85 @@ impl LibraryClass {
         self.ran.insert_calls(index, calls);
     }
 
+    /// The class's methods, in the order they were added.
+    pub fn methods(&self) -> impl DoubleEndedIterator<Item = &MethodDef> + ExactSizeIterator + Clone + '_ {
+        self.methods.iter()
+    }
+
+    pub fn methods_mut(&mut self) -> impl DoubleEndedIterator<Item = &mut MethodDef> + ExactSizeIterator + '_ {
+        self.methods.iter_mut()
+    }
+
+    /// The body of each method, then the value of each constant.
+    pub fn bodies_mut(&mut self) -> impl Iterator<Item = &mut Expr> + '_ {
+        self.methods.iter_mut().map(|method| &mut method.body).chain(self.ran.constants_mut().map(|(_, value)| value))
+    }
+
+    pub fn has_methods(&self) -> bool {
+        self.methods().next().is_some()
+    }
+
+    pub fn method_count(&self) -> usize {
+        self.methods().count()
+    }
+
+    /// The method at `index` of [`LibraryClass::methods`].
+    pub fn method_at(&self, index: usize) -> &MethodDef {
+        self.methods().nth(index).expect("a method at the index")
+    }
+
+    pub fn method_at_mut(&mut self, index: usize) -> &mut MethodDef {
+        self.methods_mut().nth(index).expect("a method at the index")
+    }
+
+    pub fn add_method(&mut self, method: MethodDef) {
+        self.methods.push(method);
+    }
+
+    pub fn add_methods(&mut self, methods: impl IntoIterator<Item = MethodDef>) {
+        self.methods.extend(methods);
+    }
+
+    /// `methods`, ahead of those the class has.
+    pub fn prepend_methods(&mut self, methods: impl IntoIterator<Item = MethodDef>) {
+        self.methods.splice(0..0, methods);
+    }
+
+    /// Drops the methods `keep` refuses.
+    pub fn retain_methods(&mut self, keep: impl FnMut(&MethodDef) -> bool) {
+        self.methods.retain(keep);
+    }
+
+    /// Removes the methods `taken` picks, and gives them.
+    pub fn extract_methods(&mut self, taken: impl FnMut(&mut MethodDef) -> bool) -> Vec<MethodDef> {
+        self.methods.extract_if(.., taken).collect()
+    }
+
+    /// Removes every method, and gives them.
+    pub fn take_methods(&mut self) -> Vec<MethodDef> {
+        std::mem::take(&mut self.methods)
+    }
+
+    /// The methods of a class given up for them.
+    pub fn into_methods(self) -> Vec<MethodDef> {
+        self.methods
+    }
+
+    pub fn set_methods(&mut self, methods: Vec<MethodDef>) {
+        self.methods = methods;
+    }
+
+    /// For what changes the methods as a list.
+    pub fn edit_methods<R>(&mut self, edit: impl FnOnce(&mut Vec<MethodDef>) -> R) -> R {
+        edit(&mut self.methods)
+    }
+
+    /// The class with `methods` added: what a literal ends with.
+    pub fn with_methods(mut self, methods: impl IntoIterator<Item = MethodDef>) -> Self {
+        self.add_methods(methods);
+        self
+    }
+
     /// The class's constants, each a name and its value, in run order.
     pub fn constants(&self) -> impl DoubleEndedIterator<Item = &(Symbol, Expr)> + Clone + '_ {
         self.ran.constants()
