@@ -2251,7 +2251,7 @@ module ActiveRecord
         # Not `[]` for an `attribute` name: serialization reads the public reader, an override too.
         value = declared.include?(k) ? _attribute_api_read(k) : self[k]
         # Not left a Time: a `datetime` attribute holds one, which JSON writes as `TimeWithZone#as_json` does.
-        h[k.to_s] = if time_columns.include?(k)
+        h[k.to_s] = if time_columns.include?(k) && (value.nil? || value.is_a?(String))
           ActiveSupport.json_time(value)
         elsif value.is_a?(Time)
           ActiveSupport::JSON.time_json(value)
