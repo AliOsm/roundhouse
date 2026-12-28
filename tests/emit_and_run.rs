@@ -623,6 +623,10 @@ mod interpolated_constantize;
 mod multi_constant_calls;
 #[path = "support/interpolated_constantize_app.rs"]
 mod interpolated_constantize_app;
+#[path = "emit_and_run/controller_reader_overrides.rs"]
+mod controller_reader_overrides;
+#[path = "support/controller_reader_overrides_app.rs"]
+mod controller_reader_overrides_app;
 #[path = "support/built_predicate_send_app.rs"]
 mod built_predicate_send_app;
 #[path = "emit_and_run/built_predicate_send.rs"]

@@ -2174,20 +2174,17 @@ fn build_methods(
     // Specialize `controller_name` / `controller_path` as string
     // literals so Base does not need `self.class.to_s` reflection or
     // an ActiveSupport char-walk that several AOT string emits cannot
-    // host yet. Upsert (retain + push) so a source-defined method of
-    // the same name cannot leave a duplicate MethodDef.
-    upsert_controller_string_method(
-        &mut methods,
-        controller,
-        "controller_name",
-        &crate::analyze::controller_name_of(&controller.name),
-    );
-    upsert_controller_string_method(
-        &mut methods,
-        controller,
-        "controller_path",
-        &crate::analyze::controller_view_prefix(&controller.name),
-    );
+    // host yet.
+    // Not over the app's own (`def controller_name = params[:controller].camelize`), nor below one it inherits.
+    for (name, value) in [
+        ("controller_name", crate::analyze::controller_name_of(&controller.name)),
+        ("controller_path", crate::analyze::controller_view_prefix(&controller.name)),
+    ] {
+        let own = |c: &Controller| c.actions().any(|a| a.name.as_str() == name);
+        if !own(controller) && !ancestor_chain(controller, all_controllers).into_iter().any(own) {
+            methods.push(synthesize_controller_string_method(controller, name, &value));
+        }
+    }
 
     methods
 }
@@ -2247,18 +2244,6 @@ fn controller_json_escape(controller: &Controller, all: &[Controller]) -> Result
         return Err(controller_provenance_span(controller).unwrap_or_default());
     }
     Ok(predicate.or(getter).or(assigned))
-}
-
-/// Replace any prior def of `name`, then push the AOT string-literal
-/// override — duplicate MethodDefs break several emitters.
-fn upsert_controller_string_method(
-    methods: &mut Vec<MethodDef>,
-    controller: &Controller,
-    name: &str,
-    value: &str,
-) {
-    methods.retain(|m| m.name.as_str() != name);
-    methods.push(synthesize_controller_string_method(controller, name, value));
 }
 
 /// A real span in this controller's source file — same provenance rule

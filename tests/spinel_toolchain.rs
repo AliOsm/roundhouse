@@ -587,6 +587,10 @@ mod index_with_contract;
 mod interpolated_constantize_app;
 #[path = "spinel_toolchain/interpolated_constantize.rs"]
 mod interpolated_constantize;
+#[path = "support/controller_reader_overrides_app.rs"]
+mod controller_reader_overrides_app;
+#[path = "spinel_toolchain/controller_reader_overrides.rs"]
+mod controller_reader_overrides;
 #[path = "support/built_predicate_send_app.rs"]
 mod built_predicate_send_app;
 #[path = "spinel_toolchain/built_predicate_send.rs"]
