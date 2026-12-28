@@ -1,0 +1,402 @@
+//! Route forms Action Pack's own routing tests draw, and the constraints it asks of a request. The expected lines are
+//! ActionDispatch 8.1.4's.
+
+use super::emit_and_run;
+
+pub const DRAWN: &str = r##"/notes/summary-text 200 notes#summary_text
+/notes/new/preview 200 notes#preview
+/notes/new/draft 200 notes#draft
+/notes/4/own 200 notes#custom 4
+/notes/4 200 notes#show 4
+/tags 200 tags#index
+/labels 200 labels#index
+/lists/ab 200 lists#show ab
+/lists/12 404
+/lists/ab/items/3 200 items#show 3 ab
+/lists/12/items/3 404
+/lists/ab/items/x 404
+/login 200 sessions#fresh
+/logout 200 sessions#gone
+/search 200 search#search
+/pages 200 pages#show home
+/pages/7 200 pages#show 7
+/clubs 200 clubs#index
+/clubs/1 404
+/teams 404
+/teams/1 200 teams#show 1
+/plans/neu 200 plans#new
+/plans/new 404
+/plans/2/aendern 200 plans#edit 2
+/plans/2/an 200 plans#activate 2
+/plans/2/activate 404
+/v3/admin/me 200 mes#show
+/shelves 200 shelves#front
+/sections/1/edit 200 sections#edit 1
+/sections/1/2 200 sections#show 1/2
+/hooks/abc 200 hooks#show
+/hooks/123 404
+"##;
+
+pub const DRAWN_SCRIPT: &str = r##"PATHS = %w[/notes/summary-text /notes/new/preview /notes/new/draft /notes/4/own /notes/4 /tags /labels /lists/ab /lists/12 /lists/ab/items/3 /lists/12/items/3 /lists/ab/items/x /login /logout /search /pages /pages/7 /clubs /clubs/1 /teams /teams/1 /plans/neu /plans/new /plans/2/aendern /plans/2/an /plans/2/activate /v3/admin/me /shelves /sections/1/edit /sections/1/2 /hooks/abc /hooks/123]
+
+PATHS.each do |path|
+  at, query = path.split("?")
+  env = { "REQUEST_METHOD" => "GET", "PATH_INFO" => at.to_s, "QUERY_STRING" => query.to_s, "HTTP_HOST" => "x", "SERVER_NAME" => "x", "SERVER_PORT" => "80",
+          "REMOTE_ADDR" => "1.1.1.1", "CONTENT_LENGTH" => "0", "HTTP_ACCEPT" => "text/html" }
+  status, body = Main.dispatch_core(env, StringIO.new(""))
+  puts "#{path} #{status} #{body if status == 200}".rstrip
+end
+"##;
+
+pub const ASKED: &str = r##"/as/index 404
+/bs/index 200 b index
+/c 404
+/ds 404
+/es 404
+/fs/index 404
+/gs/index 404
+/hs 404
+/ 404
+/?admin=1 200 b index
+/x1 404
+/x2 200 a index
+/x3 404
+/x4 404
+/x4?a=1 200 a index
+/x5 200 a index
+/x5?a=1 404
+/x6 200 a index
+/x7 404
+/ip/10.0.0.1 200 a show
+/ip/abc 404
+/page/abc 200 a show
+/page/123 404
+/home/in 200 a show
+/123/in 404
+"##;
+
+pub const ASKED_SCRIPT: &str = r##"PATHS = %w[/as/index /bs/index /c /ds /es /fs/index /gs/index /hs / /?admin=1 /x1 /x2 /x3 /x4 /x4?a=1 /x5 /x5?a=1 /x6 /x7 /ip/10.0.0.1 /ip/abc /page/abc /page/123 /home/in /123/in]
+
+PATHS.each do |path|
+  at, query = path.split("?")
+  env = { "REQUEST_METHOD" => "GET", "PATH_INFO" => at.to_s, "QUERY_STRING" => query.to_s, "HTTP_HOST" => "x", "SERVER_NAME" => "x", "SERVER_PORT" => "80",
+          "REMOTE_ADDR" => "1.1.1.1", "CONTENT_LENGTH" => "0", "HTTP_ACCEPT" => "text/html" }
+  status, body = Main.dispatch_core(env, StringIO.new(""))
+  puts "#{path} #{status} #{body if status == 200}".rstrip
+end
+"##;
+
+pub fn drawn_app() -> emit_and_run::Overlay {
+    emit_and_run::empty_app()
+        .write("app/controllers/clubs_controller.rb", r##"class ClubsController < ActionController::Base
+  def index
+    render plain: "clubs#index #{params[:id]} #{params[:list_id]}"
+  end
+
+  def show
+    render plain: "clubs#show #{params[:id]} #{params[:list_id]}"
+  end
+end
+"##)
+        .write("app/controllers/hooks_controller.rb", r##"class HooksController < ActionController::Base
+  def show
+    render plain: "hooks#show #{params[:id]} #{params[:list_id]}"
+  end
+end
+"##)
+        .write("app/controllers/items_controller.rb", r##"class ItemsController < ActionController::Base
+  def show
+    render plain: "items#show #{params[:id]} #{params[:list_id]}"
+  end
+
+  def index
+    render plain: "items#index #{params[:id]} #{params[:list_id]}"
+  end
+end
+"##)
+        .write("app/controllers/labels_controller.rb", r##"class LabelsController < ActionController::Base
+  def index
+    render plain: "labels#index #{params[:id]} #{params[:list_id]}"
+  end
+end
+"##)
+        .write("app/controllers/lists_controller.rb", r##"class ListsController < ActionController::Base
+  def show
+    render plain: "lists#show #{params[:id]} #{params[:list_id]}"
+  end
+end
+"##)
+        .write("app/controllers/mes_controller.rb", r##"class MesController < ActionController::Base
+  def show
+    render plain: "mes#show #{params[:id]} #{params[:list_id]}"
+  end
+end
+"##)
+        .write("app/controllers/notes_controller.rb", r##"class NotesController < ActionController::Base
+  def index
+    render plain: "notes#index #{params[:id]} #{params[:list_id]}"
+  end
+
+  def show
+    render plain: "notes#show #{params[:id]} #{params[:list_id]}"
+  end
+
+  def edit
+    render plain: "notes#edit #{params[:id]} #{params[:list_id]}"
+  end
+
+  def new
+    render plain: "notes#new #{params[:id]} #{params[:list_id]}"
+  end
+
+  def preview
+    render plain: "notes#preview #{params[:id]} #{params[:list_id]}"
+  end
+
+  def draft
+    render plain: "notes#draft #{params[:id]} #{params[:list_id]}"
+  end
+
+  def summary_text
+    render plain: "notes#summary_text #{params[:id]} #{params[:list_id]}"
+  end
+
+  def custom
+    render plain: "notes#custom #{params[:id]} #{params[:list_id]}"
+  end
+end
+"##)
+        .write("app/controllers/pages_controller.rb", r##"class PagesController < ActionController::Base
+  def show
+    render plain: "pages#show #{params[:id]} #{params[:list_id]}"
+  end
+end
+"##)
+        .write("app/controllers/plans_controller.rb", r##"class PlansController < ActionController::Base
+  def index
+    render plain: "plans#index #{params[:id]} #{params[:list_id]}"
+  end
+
+  def new
+    render plain: "plans#new #{params[:id]} #{params[:list_id]}"
+  end
+
+  def edit
+    render plain: "plans#edit #{params[:id]} #{params[:list_id]}"
+  end
+
+  def activate
+    render plain: "plans#activate #{params[:id]} #{params[:list_id]}"
+  end
+end
+"##)
+        .write("app/controllers/search_controller.rb", r##"class SearchController < ActionController::Base
+  def search
+    render plain: "search#search #{params[:id]} #{params[:list_id]}"
+  end
+end
+"##)
+        .write("app/controllers/sections_controller.rb", r##"class SectionsController < ActionController::Base
+  def show
+    render plain: "sections#show #{params[:id]} #{params[:list_id]}"
+  end
+
+  def edit
+    render plain: "sections#edit #{params[:id]} #{params[:list_id]}"
+  end
+end
+"##)
+        .write("app/controllers/sessions_controller.rb", r##"class SessionsController < ActionController::Base
+  def fresh
+    render plain: "sessions#fresh #{params[:id]} #{params[:list_id]}"
+  end
+
+  def gone
+    render plain: "sessions#gone #{params[:id]} #{params[:list_id]}"
+  end
+end
+"##)
+        .write("app/controllers/shelves_controller.rb", r##"class ShelvesController < ActionController::Base
+  def index
+    render plain: "shelves#index #{params[:id]} #{params[:list_id]}"
+  end
+
+  def front
+    render plain: "shelves#front #{params[:id]} #{params[:list_id]}"
+  end
+end
+"##)
+        .write("app/controllers/tags_controller.rb", r##"class TagsController < ActionController::Base
+  def index
+    render plain: "tags#index #{params[:id]} #{params[:list_id]}"
+  end
+
+  def show
+    render plain: "tags#show #{params[:id]} #{params[:list_id]}"
+  end
+end
+"##)
+        .write("app/controllers/teams_controller.rb", r##"class TeamsController < ActionController::Base
+  def index
+    render plain: "teams#index #{params[:id]} #{params[:list_id]}"
+  end
+
+  def show
+    render plain: "teams#show #{params[:id]} #{params[:list_id]}"
+  end
+end
+"##)
+        .write("config/routes.rb", r##"Rails.application.routes.draw do
+  resources :notes do
+    get "summary-text", on: :collection
+    new do
+      get :preview
+    end
+    get :draft, on: :new
+    get "own" => :custom, on: :member
+  end
+  resources :tags, :labels, only: :index
+  resources :lists, id: /[a-z]+/, only: :show do
+    resources :items, id: /\d+/, only: [:show, :index]
+  end
+  controller :sessions do
+    get "login" => :fresh
+    get "logout" => :gone
+  end
+  get "search" => "search"
+  defaults id: "home" do
+    get "pages/(:id)", to: "pages#show"
+  end
+  scope only: :index do
+    resources :clubs
+    resources :teams, only: :show
+  end
+  resources_path_names new: "neu"
+  resources :plans, path_names: { edit: "aendern", activate: "an" }, only: [:index, :new, :edit] do
+    get :activate, on: :member
+  end
+  scope :v3, :admin do
+    resource :me, only: :show
+  end
+  resources :shelves, only: :index do
+    root to: "shelves#front"
+  end
+  resources :sections, id: /.+/, only: [:show, :edit]
+  get "/hooks/*path", to: "hooks#show", constraints: { path: /[a-z]+/ }
+end
+"##)
+}
+
+pub fn asked_app() -> emit_and_run::Overlay {
+    emit_and_run::empty_app()
+        .write("app/controllers/as_controller.rb", r##"class AsController < ActionController::Base
+  def index
+    render plain: "a index"
+  end
+
+  def show
+    render plain: "a show #{params[:id]}"
+  end
+end
+"##)
+        .write("app/controllers/bs_controller.rb", r##"class BsController < ActionController::Base
+  def index
+    render plain: "b index"
+  end
+
+  def show
+    render plain: "b show #{params[:id]}"
+  end
+end
+"##)
+        .write("app/controllers/cs_controller.rb", r##"class CsController < ActionController::Base
+  def index
+    render plain: "c index"
+  end
+
+  def show
+    render plain: "c show #{params[:id]}"
+  end
+end
+"##)
+        .write("app/controllers/ds_controller.rb", r##"class DsController < ActionController::Base
+  def index
+    render plain: "d index"
+  end
+
+  def show
+    render plain: "d show #{params[:id]}"
+  end
+end
+"##)
+        .write("app/controllers/es_controller.rb", r##"class EsController < ActionController::Base
+  def index
+    render plain: "e index"
+  end
+
+  def show
+    render plain: "e show #{params[:id]}"
+  end
+end
+"##)
+        .write("app/controllers/fs_controller.rb", r##"class FsController < ActionController::Base
+  def index
+    render plain: "f index"
+  end
+
+  def show
+    render plain: "f show #{params[:id]}"
+  end
+end
+"##)
+        .write("app/controllers/gs_controller.rb", r##"class GsController < ActionController::Base
+  def index
+    render plain: "g index"
+  end
+
+  def show
+    render plain: "g show #{params[:id]}"
+  end
+end
+"##)
+        .write("app/controllers/hs_controller.rb", r##"class HsController < ActionController::Base
+  def index
+    render plain: "h index"
+  end
+
+  def show
+    render plain: "h show #{params[:id]}"
+  end
+end
+"##)
+        .write("config/routes.rb", r##"Rails.application.routes.draw do
+  get "/as/index", to: "as#index", constraints: { ip: /192\.168\.1\.\d{1,3}/ }
+  get "/bs/index", to: "bs#index", constraints: { ip: /1\.1\.1\.1/ }
+  resource :c, controller: "cs", only: :show, constraints: { ip: /192\.168\.1\.\d{1,3}/ }
+  resources :ds, only: :index, constraints: { ip: /192\.168\.1\.\d{1,3}/ }
+  resources :es, only: :index, constraints: { subdomain: "api" }
+  constraints(ip: /192\.168\.1\.\d{1,3}/) { get "/fs/index", to: "fs#index" }
+  scope constraints: { ip: /192\.168\.1\.\d{1,3}/ } do
+    get "/gs/index", to: "gs#index"
+    resources :hs, only: :index
+  end
+  get "/x1", to: "as#index", constraints: { user_agent: /Fox/ }
+  get "/x2", to: "as#index", constraints: { request_method: ["GET", "PUT"] }
+  get "/x3", to: "as#index", constraints: { request_method: ["POST"] }
+  get "/x4", to: "as#index", constraints: { query_string: true }
+  get "/x5", to: "as#index", constraints: { query_string: false }
+  get "/x6", to: "as#index", constraints: { port: 80 }
+  get "/x7", to: "as#index", constraints: { port: /81/ }
+  get "/ip/:ip", to: "as#show", constraints: { ip: /[0-9.]+/ }
+  get "/page/*path", to: "as#show", constraints: { path: /[a-z]+/ }
+  scope ":host" do
+    get "in", to: "as#show", constraints: { host: /[a-z]+/ }
+  end
+  namespace :adm, constraints: { ip: /192\.168/ } do
+    get "x", to: "/as#index"
+  end
+  root to: "bs#index", constraints: ->(r) { r.params["admin"] == "1" }, as: :first_root
+  root to: "as#index", constraints: { ip: /192\.168\.1\.\d{1,3}/ }
+end
+"##)
+}
