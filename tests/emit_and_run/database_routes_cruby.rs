@@ -38,3 +38,39 @@ fn shards_route_to_their_own_files_on_cruby() {
         .collect();
     assert!(differing.is_empty(), "{}", differing.join("\n"));
 }
+
+#[test]
+fn single_db_app_skips_secondary_pool_wrappers_until_secondary_pool_is_created() {
+    let run = super::emit_and_run::real_blog().run_ruby(
+        r#"
+raise "expected single-DB app to skip SecondaryPoolQueryClassMethods" if ActiveRecord::Base.singleton_class.ancestors.include?(ActiveRecord::SecondaryPoolQueryClassMethods)
+raise "expected single-DB app to skip SecondaryPoolInstanceMethods" if ActiveRecord::Base.ancestors.include?(ActiveRecord::SecondaryPoolInstanceMethods)
+raise "expected single-DB app to skip SecondaryPoolRelationMethods" if ActiveRecord::Relation.ancestors.include?(ActiveRecord::SecondaryPoolRelationMethods)
+raise "expected single-DB app to skip PrimaryConnectionPinMethods" if ActiveRecord::Connection.ancestors.include?(ActiveRecord::PrimaryConnectionPinMethods)
+raise "expected wrappers_installed? false" if ActiveRecord._secondary_pool_wrappers_installed?
+
+article = Article.create!(title: "hello", body: "hello world body")
+raise "count mismatch" unless Article.where(id: article.id).count == 1
+raise "find mismatch" unless Article.find(article.id).title == "hello"
+raise "connection mismatch" unless Article.lease_connection.select_value("SELECT 1").to_i == 1
+Article.transaction { article.update!(title: "updated") }
+raise "update mismatch" unless Article.find(article.id).title == "updated"
+
+pool = ActiveRecord::ConnectionAdapters::SecondaryDbPool.new(":memory:")
+begin
+  raise "expected wrappers_installed? true" unless ActiveRecord._secondary_pool_wrappers_installed?
+  raise "expected SecondaryPoolQueryClassMethods prepended" unless ActiveRecord::Base.singleton_class.ancestors.include?(ActiveRecord::SecondaryPoolQueryClassMethods)
+  raise "expected SecondaryPoolInstanceMethods prepended" unless ActiveRecord::Base.ancestors.include?(ActiveRecord::SecondaryPoolInstanceMethods)
+  raise "expected SecondaryPoolRelationMethods prepended" unless ActiveRecord::Relation.ancestors.include?(ActiveRecord::SecondaryPoolRelationMethods)
+  raise "expected PrimaryConnectionPinMethods prepended" unless ActiveRecord::Connection.ancestors.include?(ActiveRecord::PrimaryConnectionPinMethods)
+  raise "post-install find mismatch" unless Article.find(article.id).title == "updated"
+  raise "post-install count mismatch" unless Article.where(id: article.id).count == 1
+ensure
+  pool.disconnect!
+end
+puts "lazy_wrappers_ok"
+"#,
+    );
+    run.assert_passes();
+    assert!(run.stdout.contains("lazy_wrappers_ok"), "{}", run.stdout);
+}

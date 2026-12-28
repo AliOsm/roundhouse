@@ -3334,6 +3334,7 @@ module ActiveRecord
         @all_handles = []
         @closed = false
         @connection = SecondaryConnection.new(self)
+        ActiveRecord._install_secondary_pool_wrappers!
       end
 
       def closed?
@@ -3753,6 +3754,30 @@ module ActiveRecord
     end
   end
 
+  @_rh_secondary_pool_wrappers_installed = false
+  @_rh_secondary_pool_wrappers_mutex = Mutex.new
+
+  def self._secondary_pool_wrappers_installed?
+    @_rh_secondary_pool_wrappers_installed
+  end
+
+  def self._install_secondary_pool_wrappers!
+    return false if @_rh_secondary_pool_wrappers_installed
+    @_rh_secondary_pool_wrappers_mutex.synchronize do
+      return false if @_rh_secondary_pool_wrappers_installed
+      SecondaryPoolQueryClassMethods._install_methods!
+      SecondaryPoolInstanceMethods._install_methods!
+      SecondaryPoolRelationMethods._install_methods!
+      PrimaryConnectionPinMethods._install_methods!
+      Base.singleton_class.prepend(SecondaryPoolQueryClassMethods)
+      Base.prepend(SecondaryPoolInstanceMethods)
+      Relation.prepend(SecondaryPoolRelationMethods) if defined?(ActiveRecord::Relation)
+      Connection.prepend(PrimaryConnectionPinMethods) if defined?(ActiveRecord::Connection)
+      @_rh_secondary_pool_wrappers_installed = true
+    end
+    true
+  end
+
   module SecondaryPoolClassMethods
     def _rh_secondary_pool_for_class
       klass = self
@@ -3770,18 +3795,6 @@ module ActiveRecord
       explicit = Db.active_db_pool
       return explicit if explicit.is_a?(ActiveRecord::ConnectionAdapters::SecondaryDbPool) && explicit.owner_class.nil? && !explicit.closed?
       nil
-    end
-
-    def connection_pool
-      pool = _rh_active_secondary_pool
-      return pool if pool
-      super
-    end
-
-    def connection
-      pool = _rh_active_secondary_pool
-      return pool.connection if pool
-      super
     end
 
     def lease_connection
@@ -3834,16 +3847,18 @@ module ActiveRecord
     end
 
     def transaction(isolation: nil, requires_new: nil, joinable: true, &block)
-      pool = _rh_active_secondary_pool
-      if pool
-        return pool.transaction(requires_new: requires_new, joinable: joinable, &block)
-      end
-      if defined?(Db) && Db.respond_to?(:has_secondary_pools?) && Db.has_secondary_pools?
-        return Db.with_primary_db do
-          if _rh_primary_raw_requires_new?(requires_new)
-            _rh_primary_raw_requires_new(&block)
-          else
-            super(isolation: isolation, requires_new: requires_new, joinable: joinable, &block)
+      if ActiveRecord._secondary_pool_wrappers_installed?
+        pool = _rh_active_secondary_pool
+        if pool
+          return pool.transaction(requires_new: requires_new, joinable: joinable, &block)
+        end
+        if defined?(Db) && Db.respond_to?(:has_secondary_pools?) && Db.has_secondary_pools?
+          return Db.with_primary_db do
+            if _rh_primary_raw_requires_new?(requires_new)
+              _rh_primary_raw_requires_new(&block)
+            else
+              super(isolation: isolation, requires_new: requires_new, joinable: joinable, &block)
+            end
           end
         end
       end
@@ -3866,21 +3881,6 @@ module ActiveRecord
           Db.with_primary_db { yield }
         end
       end
-    end
-
-    %i[
-      find find_by find_by! create create! create_or_find_by create_or_find_by!
-      insert insert! insert_all insert_all! upsert upsert_all
-      delete delete_all destroy destroy_all update update_all
-      count exists? first first! last last! take take! pluck pick ids
-      minimum maximum sum average
-      column_names columns columns_hash table_exists?
-    ].each do |meth|
-      next unless ActiveRecord::Base.singleton_class.method_defined?(meth)
-      define_method(meth) do |*args, &block|
-        _rh_with_model_db { super(*args, &block) }
-      end
-      ruby2_keywords(meth)
     end
 
     def self._wrap_adapter_methods_for(klass)
@@ -3982,55 +3982,90 @@ module ActiveRecord
     end
   end
 
+  module SecondaryPoolQueryClassMethods
+    def connection_pool
+      pool = _rh_active_secondary_pool
+      return pool if pool
+      super
+    end
+
+    def connection
+      pool = _rh_active_secondary_pool
+      return pool.connection if pool
+      super
+    end
+
+    def self._install_methods!
+      %i[
+        find find_by find_by! create create! create_or_find_by create_or_find_by!
+        insert insert! insert_all insert_all! upsert upsert_all
+        delete delete_all destroy destroy_all update update_all
+        count exists? first first! last last! take take! pluck pick ids
+        minimum maximum sum average
+        column_names columns columns_hash table_exists?
+      ].each do |meth|
+        next unless ActiveRecord::Base.singleton_class.method_defined?(meth)
+        define_method(meth) do |*args, &block|
+          _rh_with_model_db { super(*args, &block) }
+        end
+        ruby2_keywords(meth)
+      end
+    end
+  end
+
   module SecondaryPoolInstanceMethods
-    %i[
-      save save! update update! destroy destroy! delete reload touch
-      update_column update_columns increment! decrement! toggle! lock! with_lock
-    ].each do |meth|
-      next unless ActiveRecord::Base.method_defined?(meth)
-      define_method(meth) do |*args, &block|
-        return super(*args, &block) unless defined?(Db) && Db.respond_to?(:has_secondary_pools?) && Db.has_secondary_pools?
-        pool = self.class._rh_secondary_pool_for_class
-        if pool
-          pool.with_active_db { super(*args, &block) }
-        else
-          explicit = Db.active_db_pool
-          if explicit.is_a?(ActiveRecord::ConnectionAdapters::SecondaryDbPool) && explicit.owner_class.nil? && !explicit.closed?
-            super(*args, &block)
+    def self._install_methods!
+      %i[
+        save save! update update! destroy destroy! delete reload touch
+        update_column update_columns increment! decrement! toggle! lock! with_lock
+      ].each do |meth|
+        next unless ActiveRecord::Base.method_defined?(meth)
+        define_method(meth) do |*args, &block|
+          return super(*args, &block) unless defined?(Db) && Db.respond_to?(:has_secondary_pools?) && Db.has_secondary_pools?
+          pool = self.class._rh_secondary_pool_for_class
+          if pool
+            pool.with_active_db { super(*args, &block) }
           else
-            Db.with_primary_db { super(*args, &block) }
+            explicit = Db.active_db_pool
+            if explicit.is_a?(ActiveRecord::ConnectionAdapters::SecondaryDbPool) && explicit.owner_class.nil? && !explicit.closed?
+              super(*args, &block)
+            else
+              Db.with_primary_db { super(*args, &block) }
+            end
           end
         end
+        ruby2_keywords(meth)
       end
-      ruby2_keywords(meth)
     end
   end
 
   module SecondaryPoolRelationMethods
-    %i[
-      to_a load load_records each pluck pick ids count size empty? any? many? one? none? exists?
-      first first! last last! take take! find find_by find_by! sole find_sole_by
-      minimum maximum sum average calculate
-      delete_all update_all destroy_all create create! first_or_create first_or_create!
-      insert_all insert_all! upsert_all
-    ].each do |meth|
-      next unless defined?(ActiveRecord::Relation) && ActiveRecord::Relation.method_defined?(meth)
-      define_method(meth) do |*args, &block|
-        return super(*args, &block) unless defined?(Db) && Db.respond_to?(:has_secondary_pools?) && Db.has_secondary_pools?
-        model = @model
-        pool = (model && model.respond_to?(:_rh_secondary_pool_for_class)) ? model._rh_secondary_pool_for_class : nil
-        if pool
-          pool.with_active_db { super(*args, &block) }
-        else
-          explicit = Db.active_db_pool
-          if explicit.is_a?(ActiveRecord::ConnectionAdapters::SecondaryDbPool) && explicit.owner_class.nil? && !explicit.closed?
-            super(*args, &block)
+    def self._install_methods!
+      %i[
+        to_a load load_records each pluck pick ids count size empty? any? many? one? none? exists?
+        first first! last last! take take! find find_by find_by! sole find_sole_by
+        minimum maximum sum average calculate
+        delete_all update_all destroy_all create create! first_or_create first_or_create!
+        insert_all insert_all! upsert_all
+      ].each do |meth|
+        next unless defined?(ActiveRecord::Relation) && ActiveRecord::Relation.method_defined?(meth)
+        define_method(meth) do |*args, &block|
+          return super(*args, &block) unless defined?(Db) && Db.respond_to?(:has_secondary_pools?) && Db.has_secondary_pools?
+          model = @model
+          pool = (model && model.respond_to?(:_rh_secondary_pool_for_class)) ? model._rh_secondary_pool_for_class : nil
+          if pool
+            pool.with_active_db { super(*args, &block) }
           else
-            Db.with_primary_db { super(*args, &block) }
+            explicit = Db.active_db_pool
+            if explicit.is_a?(ActiveRecord::ConnectionAdapters::SecondaryDbPool) && explicit.owner_class.nil? && !explicit.closed?
+              super(*args, &block)
+            else
+              Db.with_primary_db { super(*args, &block) }
+            end
           end
         end
+        ruby2_keywords(meth)
       end
-      ruby2_keywords(meth)
     end
   end
 
@@ -4047,35 +4082,35 @@ module ActiveRecord
     end
     ruby2_keywords(:create_table)
 
-    %i[
-      execute exec_query exec_update exec_delete exec_insert
-      select_rows select_all select_value select_values select_one
-      data_source_exists? table_exists? columns column_names columns_hash
-      indexes foreign_keys check_constraints
-      drop_table rename_table change_table
-      add_column remove_column rename_column change_column change_column_null change_column_default
-      add_index remove_index rename_index index_exists?
-      add_columns remove_columns add_timestamps remove_timestamps create_join_table drop_join_table
-      add_foreign_key remove_foreign_key
-      add_reference remove_reference add_belongs_to remove_belongs_to
-      add_check_constraint remove_check_constraint
-    ].each do |meth|
-      next unless defined?(ActiveRecord::Connection) && ActiveRecord::Connection.method_defined?(meth)
-      define_method(meth) do |*args, &block|
-        if !is_a?(ActiveRecord::ConnectionAdapters::SecondaryConnection) && defined?(Db) && Db.respond_to?(:has_secondary_pools?) && Db.has_secondary_pools?
-          Db.with_primary_db { super(*args, &block) }
-        else
-          super(*args, &block)
+    def self._install_methods!
+      %i[
+        execute exec_query exec_update exec_delete exec_insert
+        select_rows select_all select_value select_values select_one
+        data_source_exists? table_exists? columns column_names columns_hash
+        indexes foreign_keys check_constraints
+        drop_table rename_table change_table
+        add_column remove_column rename_column change_column change_column_null change_column_default
+        add_index remove_index rename_index index_exists?
+        add_columns remove_columns add_timestamps remove_timestamps create_join_table drop_join_table
+        add_foreign_key remove_foreign_key
+        add_reference remove_reference add_belongs_to remove_belongs_to
+        add_check_constraint remove_check_constraint
+      ].each do |meth|
+        next unless defined?(ActiveRecord::Connection) && ActiveRecord::Connection.method_defined?(meth)
+        define_method(meth) do |*args, &block|
+          if !is_a?(ActiveRecord::ConnectionAdapters::SecondaryConnection) && defined?(Db) && Db.respond_to?(:has_secondary_pools?) && Db.has_secondary_pools?
+            Db.with_primary_db { super(*args, &block) }
+          else
+            super(*args, &block)
+          end
         end
+        ruby2_keywords(meth)
       end
-      ruby2_keywords(meth)
     end
   end
 
   Base.singleton_class.prepend(SecondaryPoolClassMethods)
-  Base.prepend(SecondaryPoolInstanceMethods)
-  Relation.prepend(SecondaryPoolRelationMethods) if defined?(ActiveRecord::Relation)
-  Connection.prepend(PrimaryConnectionPinMethods) if defined?(ActiveRecord::Connection)
+  _install_secondary_pool_wrappers! if defined?(Db) && Db.respond_to?(:has_secondary_pools?) && Db.has_secondary_pools?
 end
 
 if defined?(SolidQueue)
