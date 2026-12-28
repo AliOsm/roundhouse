@@ -16,6 +16,45 @@ module Scan
     end
     0
   end
+  def self.nested(rows, columns)
+    rows.each do |row|
+      columns.each do |column|
+        return column if column > row
+      end
+    end
+    0
+  end
+  def self.strict(values)
+    values.each(&->(value) { return })
+    7
+  end
+  def self.reassign(values)
+    values.each do |value|
+      value = 2 if value == 1
+      return value
+    end
+    0
+  end
+  def self.shadow(values)
+    value = 9
+    values.each do |value|
+      value = 2
+      break
+    end
+    value
+  end
+  def self.local_jumps(values)
+    begin
+      values.each do |value|
+        next if value == 0
+        break if value < 0
+      end
+      values.each(&->(value) { return })
+      7
+    ensure
+      1
+    end
+  end
   def self.count(n)
     i = 0
     total = 0
@@ -32,6 +71,11 @@ end
     let rbs = r#"
 module Scan
   def self.search: (Array[Integer] values) -> Integer
+  def self.nested: (Array[Integer] rows, Array[Integer] columns) -> Integer
+  def self.strict: (Array[Integer] values) -> Integer
+  def self.reassign: (Array[Integer] values) -> Integer
+  def self.shadow: (Array[Integer] values) -> Integer
+  def self.local_jumps: (Array[Integer] values) -> Integer
   def self.count: (Integer n) -> Integer
 end
 "#;
@@ -42,6 +86,13 @@ end
 fn main() {
     assert_eq!(search(vec![0, 3, 7, 9]), 7);
     assert_eq!(search(vec![0, -1, 8]), 0);
+    assert_eq!(nested(vec![8, 1], vec![1, 4]), 4);
+    assert_eq!(nested(vec![8, 7], vec![1, 4]), 0);
+    assert_eq!(strict(vec![1]), 7);
+    assert_eq!(reassign(vec![1]), 2);
+    assert_eq!(reassign(vec![3]), 3);
+    assert_eq!(shadow(vec![1]), 9);
+    assert_eq!(local_jumps(vec![0, -1]), 7);
     assert_eq!(count(4), 8);
     assert_eq!(count(9), 13);
 }
@@ -60,4 +111,39 @@ fn main() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(Command::new(dir.join("probe")).status().unwrap().success());
+}
+
+#[test]
+fn each_method_returns_cannot_cross_catch_unwind() {
+    let rbs = "module Scan\n  def self.scan: (Array[Integer] values) -> Integer\nend";
+    for handler in ["rescue", "ensure"] {
+        for after in ["", "0"] {
+            let source = format!(
+                r#"
+module Scan
+  def self.scan(values)
+    begin
+      values.each {{ |value| return 7 if value == 1 }}
+      3
+    {handler}
+      4
+    end
+    {after}
+  end
+end
+"#
+            );
+            let classes = parse_library_with_rbs(source.as_bytes(), rbs, "scan.rb").unwrap();
+            let (rs, diagnostics) = roundhouse::emit::diagnostics::scope(|| {
+                rust::emit_runtime_module(&classes[0].methods).unwrap()
+            });
+            assert!(
+                diagnostics
+                    .iter()
+                    .any(|d| d.message.contains("BeginRescue not supported (rust)")),
+                "{source}\n{rs}\n{diagnostics:?}"
+            );
+            assert!(!rs.contains("catch_unwind"), "{source}\n{rs}");
+        }
+    }
 }
