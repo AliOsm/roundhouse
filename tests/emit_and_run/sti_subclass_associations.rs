@@ -41,6 +41,8 @@ fn a_dependent_that_a_hook_precedes_is_reported() {
         ("a block's include", photos(" do\n    include Keeping\n  end")),
         ("an owner's scope", photos(", ->(item) { where(name: item.name) }, dependent: :delete_all")),
         ("a scope", photos(", -> { where(name: \"p\") }, dependent: :destroy")),
+        ("a computed class", photos(", class_name: Photo.name")),
+        ("options from elsewhere", photos(", **OPTIONS")),
         ("an inverse's key", photos(", inverse_of: :parent")),
     ] {
         if !errors(ticket, plain).contains("has_many") {

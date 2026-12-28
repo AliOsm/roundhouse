@@ -116,7 +116,16 @@ pub(super) fn harvest(source: &[u8], file: &str) -> Vec<Harvested> {
                 // Not by what was read of them: a block's `include` and a scope that takes the owner leave nothing, and a reader
                 // cannot attach one that is no chain of calls.
                 let lambda = call.arguments().is_some_and(|args| args.arguments().iter().skip(1).any(|arg| arg.as_keyword_hash_node().is_none()));
-                if call.block().is_some() || (lambda && !scope.as_ref().is_some_and(super::model::is_implicit_call_chain)) || scope.as_ref().is_some_and(|scope| names_any(scope, &own)) {
+                // An expression that names the class is read after the move, from the model.
+                let computed = call.arguments().is_some_and(|args| {
+                    args.arguments().iter().filter_map(|arg| arg.as_keyword_hash_node()).flat_map(|hash| hash.elements().iter().collect::<Vec<_>>()).any(|el| {
+                        el.as_assoc_node().is_none_or(|a| {
+                            super::util::symbol_value(&a.key()).as_deref() == Some("class_name")
+                                && super::util::string_value(&a.value()).or_else(|| super::util::symbol_value(&a.value())).is_none()
+                        })
+                    })
+                });
+                if computed || call.block().is_some() || (lambda && !scope.as_ref().is_some_and(super::model::is_implicit_call_chain)) || scope.as_ref().is_some_and(|scope| names_any(scope, &own)) {
                     continue;
                 }
             }
