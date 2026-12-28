@@ -56,7 +56,7 @@ pub(super) fn settle_conditional_constants(classes: &mut [LibraryClass]) {
     let mut defined: crate::det::HashSet<String> = Default::default();
     for class in classes.iter() {
         defined.insert(class.name.0.as_str().to_string());
-        for (name, value) in &class.constants {
+        for (name, value) in class.constants() {
             *writes.entry((class.name.0.as_str().to_string(), name.as_str().to_string(), singleton(value))).or_default() += 1;
             if !singleton(value) {
                 defined.insert(format!("{}::{}", class.name.0.as_str(), name.as_str()));
@@ -72,7 +72,7 @@ pub(super) fn settle_conditional_constants(classes: &mut [LibraryClass]) {
     };
     for class in classes.iter_mut() {
         let owner = class.name.0.as_str().to_string();
-        class.constants.retain(|(name, value)| {
+        class.retain_constants(|(name, value)| {
             if !conditional.contains(&value.span) {
                 return true;
             }
@@ -817,8 +817,8 @@ fn ingest_library_classes_impl(
         let structs = struct_constant_classes(&owner, &class.body(), file)?;
         let made = super::class_new_factory::constant_classes(Some(&owner), class.body(), file);
         if let Some(lc) = lc.as_mut() {
-            lc.constants.retain(|(name, _)| !structs.iter().any(|(s, _)| s == name));
-            lc.constants.retain(|(name, _)| !made.iter().any(|(s, _)| s == name));
+            lc.retain_constants(|(name, _)| !structs.iter().any(|(s, _)| s == name));
+            lc.retain_constants(|(name, _)| !made.iter().any(|(s, _)| s == name));
         }
         let (factories, block_constants) = super::data_factory::collect(class.body(), &owner, file)?;
         if let Some(lc) = lc.as_mut() {
@@ -854,9 +854,9 @@ fn ingest_library_classes_impl(
         }
         let owner = lc.name.clone();
         let structs = struct_constant_classes(&owner, &module.body(), file)?;
-        lc.constants.retain(|(name, _)| !structs.iter().any(|(s, _)| s == name));
+        lc.retain_constants(|(name, _)| !structs.iter().any(|(s, _)| s == name));
         let made = super::class_new_factory::constant_classes(Some(&owner), module.body(), file);
-        lc.constants.retain(|(name, _)| !made.iter().any(|(s, _)| s == name));
+        lc.retain_constants(|(name, _)| !made.iter().any(|(s, _)| s == name));
         let (factories, block_constants) = super::data_factory::collect(module.body(), &owner, file)?;
         hoist_block_constants(&mut lc, block_constants, file)?;
         out.extend(factories);
@@ -959,7 +959,7 @@ fn ingest_library_classes_impl(
                     }
                 }
                 let (mut own_constants, mut file_values) = (HashSet::default(), HashSet::default());
-                let first_class_constant = class.constants.len();
+                let first_class_constant = class.constant_count();
                 for stmt in program.statements().body().iter() {
                     let Some(write) = stmt.as_constant_path_write_node() else { continue };
                     let Some(mut path) = static_constant_path(&write.target().as_node()) else { continue };
@@ -1012,8 +1012,9 @@ fn ingest_library_classes_impl(
                 }
                 crate::class_body::record(&mut class);
                 class.constants.sort_by_key(|(_, value)| value.span.start);
+                let count = class.constant_count();
                 if let Some(crate::dialect::LibraryClassOrigin::DataDefine { class_constant_start, .. }) = &mut class.origin {
-                    *class_constant_start = (first_class_constant < class.constants.len()).then_some(first_class_constant);
+                    *class_constant_start = (first_class_constant < count).then_some(first_class_constant);
                 }
                 class.methods.sort_by_key(|method| method.name_span.start);
                 let factory_body = file_data_declaration(&statement).and_then(|(_, call)| call.block())
@@ -1022,7 +1023,7 @@ fn ingest_library_classes_impl(
                     visibility::validate_data(body, file, &class.methods, &class.name)?;
                 }
                 admitted_data_values.insert(class.name.0.to_string(), statement.location().end_offset() as u32);
-                for (index, (name, value)) in class.constants.iter().enumerate() {
+                for (index, (name, value)) in class.constants().enumerate() {
                     if !class.data_class_constant(index) { continue; }
                     if !data_constant_value(value, &class, !file_values.contains(&value.span.start), &admitted_data_values) {
                         let err = IngestError::Unsupported { file: file.into(), message: "Data constant initializer is not a literal or a constructor call".into() };
@@ -1191,7 +1192,7 @@ fn mark_data_factory_constants(openings: &mut [LibraryClass], classes: &[Library
     ];
     let running: Vec<u32> = classes.iter().chain(factories).chain(openings.iter())
         .flat_map(|class| {
-            let mut spans: Vec<u32> = class.constants.iter().map(|(_, value)| value)
+            let mut spans: Vec<u32> = class.constants().map(|(_, value)| value)
                 .chain(class.ran.variables())
                 .chain(class.calls())
                 .filter(|statement| runs(statement))
@@ -1213,7 +1214,7 @@ fn mark_data_factory_constants(openings: &mut [LibraryClass], classes: &[Library
         })
         .collect();
     for opening in openings {
-        let [(_, value)] = opening.constants.as_slice() else { continue };
+        let [(_, value)] = opening.constants().collect::<Vec<_>>()[..] else { continue };
         let Some(origin) = classes.iter().find(|class| class.name == opening.name).and_then(|class| class.origin.as_ref()) else { continue };
         let crate::dialect::LibraryClassOrigin::DataFactory { declaration_span } = origin else { continue };
         let allowed_value = data_literal(value) || (!file_defines_rails && is_rails_root_path(value));
@@ -1344,7 +1345,7 @@ fn data_constant_value(value: &Expr, class: &LibraryClass, class_scope: bool, kn
                 Some(ExprNode::Const { path }) => {
                     let name = path.iter().filter(|part| !part.as_str().is_empty()).map(Symbol::as_str).collect::<Vec<_>>().join("::");
                     name == class.name.0.as_str() && (!class_scope || path.first().is_some_and(|part| part.as_str().is_empty())
-                        || !class.constants.iter().any(|(name, _)| name == path.first().unwrap()))
+                        || !class.constants().any(|(name, _)| name == path.first().unwrap()))
                 }
                 _ => false,
             };
@@ -2092,8 +2093,8 @@ pub(super) struct SorbetEnumMember {
     pub(super) serialized: Expr,
 }
 
-pub(super) fn sorbet_enum_members(owner: &ClassId, constants: &[(Symbol, Expr)]) -> Vec<SorbetEnumMember> {
-    constants.iter().filter(|(_, value)| is_enum_member(owner, value))
+pub(super) fn sorbet_enum_members<'a>(owner: &ClassId, constants: impl IntoIterator<Item = &'a (Symbol, Expr)>) -> Vec<SorbetEnumMember> {
+    constants.into_iter().filter(|(_, value)| is_enum_member(owner, value))
         .map(|(name, value)| {
             let ExprNode::Send { args, .. } = &*value.node else { unreachable!() };
             SorbetEnumMember {
@@ -2145,7 +2146,7 @@ pub(super) fn literal_sorbet_members(
         return None;
     }
     let library = library_class_from_node_with_scope(class, scope, file).ok()?;
-    let members = sorbet_enum_members(&library.name, &library.constants);
+    let members = sorbet_enum_members(&library.name, library.constants());
     if members.len() != statements.len() {
         return None;
     }
@@ -10993,10 +10994,10 @@ fn mutates_constant(e: &Expr, name: &str) -> bool {
 /// owner writes too; one two blocks write is refused here.
 fn hoist_block_constants(lc: &mut LibraryClass, constants: Vec<super::data_factory::BlockConstant>, file: &str) -> IngestResult<()> {
     for (factory, name, value) in constants {
-        if lc.constants.iter().any(|(n, _)| *n == name) {
+        if lc.constants().any(|(n, _)| *n == name) {
             return Err(IngestError::Unsupported { file: file.into(), message: format!("constant `{name}` written in two Data.define blocks is not modeled") });
         }
-        let at = lc.constants.iter().position(|(n, _)| *n == factory).unwrap_or(lc.constants.len());
+        let at = lc.constants().position(|(n, _)| *n == factory).unwrap_or(lc.constant_count());
         lc.constants.insert(at, (name, value));
     }
     crate::class_body::record(lc);
@@ -11185,9 +11186,9 @@ end
         assert!(hoisted.is_empty(), "{hoisted:?}");
         let helper = classes.iter().find(|c| c.name.0.as_str() == "Helper").expect("Helper class");
         assert!(
-            helper.constants.iter().any(|(name, _)| name.as_str() == "LIMIT"),
+            helper.constants().any(|(name, _)| name.as_str() == "LIMIT"),
             "expected LIMIT on Helper, got {:?}",
-            helper.constants.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>()
+            helper.constants().map(|(n, _)| n.as_str()).collect::<Vec<_>>()
         );
     }
 

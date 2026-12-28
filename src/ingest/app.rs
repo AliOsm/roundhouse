@@ -344,7 +344,7 @@ fn keep_initializer_defined(
     let gem_owns_itself = |owner: &str, name: &str| {
         let nested = format!("{owner}::{name}");
         app.library_classes.iter().chain(&candidates).any(|c| {
-            (c.name.0.as_str() == owner && c.constants.iter().any(|(n, _)| n.as_str() == name))
+            (c.name.0.as_str() == owner && c.constants().any(|(n, _)| n.as_str() == name))
                 || c.name.0.as_str() == nested
         })
     };
@@ -535,7 +535,7 @@ fn opening_constant_reads(lc: &LibraryClass, sources: &[crate::span::SourceFile]
         .flat_map(|method| {
             std::iter::once(method.body.span).chain(method.params.iter().filter_map(|p| p.default.as_ref().map(|d| d.span)))
         })
-        .chain(lc.constants.iter().map(|(_, value)| value.span))
+        .chain(lc.constants().map(|(_, value)| value.span))
         .chain(lc.ran.variables().map(|value| value.span))
         // A body-level call the opening keeps as written, such as
         // `extend TagSource`, reads its arguments when the class loads.
@@ -4195,7 +4195,7 @@ end
             && !lc.has_includes()
             && lc.methods.is_empty()
             && !lc.ran.has_variables()
-            && lc.constants.is_empty()
+            && !lc.has_constants()
             && !lc.has_calls()
             && lc.origin.is_none();
         !(bodiless && model_names.contains(lc.name.0.as_str()))
@@ -5825,7 +5825,7 @@ fn splice_concerns_into_models_named(
     let mut defined = crate::det::HashSet::default();
     for class in &app.library_classes {
         defined.insert(class.name.0.as_str().to_string());
-        for (name, _) in &class.constants {
+        for (name, _) in class.constants() {
             defined.insert(format!("{}::{}", class.name.0.as_str(), name.as_str()));
         }
     }
@@ -5837,8 +5837,7 @@ fn splice_concerns_into_models_named(
         .iter()
         .map(|class| {
             let consts = class
-                .constants
-                .iter()
+                .constants()
                 .filter(|(_, value)| crate::lower::duration::literal_seconds(value).is_some())
                 .cloned()
                 .collect::<Vec<_>>();
@@ -6982,7 +6981,7 @@ pub(super) fn concern_class_method_catalog(
     for lc in classes {
         let Some(spans) = carried.get(&lc.name) else { continue };
         let (methods, consts) = class_side.entry(lc.name.clone()).or_default();
-        consts.extend(lc.constants.iter().map(|(n, _)| n.clone()));
+        consts.extend(lc.constants().map(|(n, _)| n.clone()));
         for method in lc.methods.iter()
             .filter(|m| m.receiver == MethodReceiver::Class && spans.contains(&m.name_span))
         {
@@ -8016,7 +8015,7 @@ fn splice_concern_to_param_into_includers(app: &mut App) {
     let settler = super::settled_conditionals::Settler::of(app, &resolver);
     for lc in openings_gem_first(&app.library_classes, &app.sources) {
         module_includes.entry(lc.name.clone()).or_default().extend(lc.includes().cloned());
-        module_consts.entry(lc.name.clone()).or_default().extend(lc.constants.iter().map(|(n, _)| n.clone()));
+        module_consts.entry(lc.name.clone()).or_default().extend(lc.constants().map(|(n, _)| n.clone()));
         if !lc.is_module {
             continue;
         }
@@ -8624,7 +8623,7 @@ fn splice_concerns_into_controllers(app: &mut App, resolver: &crate::analyze::Co
             methods.retain(|m| !opened.iter().any(|o| o.name == m.name && !conditional(o)));
             methods.extend(opened);
         }
-        module_constants.entry(lc.name.clone()).or_default().extend(lc.constants.iter().map(|(n, _)| n.clone()));
+        module_constants.entry(lc.name.clone()).or_default().extend(lc.constants().map(|(n, _)| n.clone()));
         // An opening read while the module isn't a concern yet: its
         // statements ahead of its `extend ActiveSupport::Concern`, or all of
         // them without one, include as plain ones. A statement without a
@@ -11125,9 +11124,9 @@ fn expand_class_body_macros(app: &mut App) -> IngestResult<()> {
 
     let mut module_constants: HashMap<ClassId, crate::det::HashSet<crate::Symbol>> = HashMap::default();
     for lc in &app.library_classes {
-        if !lc.constants.is_empty() {
+        if lc.has_constants() {
             let entry = module_constants.entry(lc.name.clone()).or_default();
-            for (cname, _) in &lc.constants {
+            for (cname, _) in lc.constants() {
                 entry.insert(cname.clone());
             }
         }
@@ -15093,7 +15092,7 @@ fn rename_colliding_struct_bases(app: &mut App, initializer_defined: &[crate::di
         if owner_of(lc).is_none() {
             taken.insert(canonical(name));
         }
-        for (constant, _) in &lc.constants {
+        for (constant, _) in lc.constants() {
             let path = if lc.is_file_constants() { constant.as_str().to_string() } else { format!("{name}::{}", constant.as_str()) };
             taken.insert(canonical(&path));
         }
@@ -18006,7 +18005,7 @@ fn content_helper_allow_list_additions<V: Vfs + ?Sized>(
             .library_classes
             .iter()
             .filter(|lc| lc.name.0.as_str() == owner)
-            .find_map(|lc| lc.constants.iter().find(|(n, _)| n == last).map(|(_, v)| v))?;
+            .find_map(|lc| lc.constants().find(|(n, _)| n == last).map(|(_, v)| v))?;
         string_list(value)
     };
 
@@ -18477,7 +18476,7 @@ fn lift_read_framework_settings<V: Vfs + ?Sized>(vfs: &V, dir: &Path, app: &mut 
     }
     let rails_application = app.rails_application.get_or_insert_with(crate::ingest::rails_application_class);
     let mut constants = String::new();
-    if !rails_application.constants.iter().any(|(name, _)| name.as_str() == "CONFIG_LOCK") {
+    if !rails_application.constants().any(|(name, _)| name.as_str() == "CONFIG_LOCK") {
         constants.push_str("CONFIG_LOCK = Mutex.new\n");
     }
     for (segments, value, helpers) in &assignments {
@@ -22322,7 +22321,7 @@ fn reopened_test_base_methods<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> IngestRes
             && lc.parent.is_none()
             && RAILS_TEST_BASES.iter().any(|(base, _)| *base == name.as_str())
         {
-            if lc.methods.iter().any(|m| m.receiver == MethodReceiver::Instance) || !lc.constants.is_empty() {
+            if lc.methods.iter().any(|m| m.receiver == MethodReceiver::Instance) || lc.has_constants() {
                 // `helper_kwargs` cannot flatten call sites of methods with `*rest`
                 // or `**kwrest` (`ready_loop(board: nil, **choices)`,
                 // `account_group(*agents, owner: ...)`), so those methods must keep
@@ -22509,7 +22508,7 @@ fn carry_nested_classes_from_candidates(
             for m in &lc.methods {
                 collect_referenced_names(&m.body, &mut ignored, &mut needed);
             }
-            for (_, v) in &lc.constants {
+            for (_, v) in lc.constants() {
                 collect_referenced_names(v, &mut ignored, &mut needed);
             }
             chosen.push(i);
@@ -22573,7 +22572,7 @@ fn carry_nested_classes_from_candidates(
             for m in &mut ic.methods {
                 rewrite_const_paths(&mut m.body, &rewrites);
             }
-            for (_, v) in &mut ic.constants {
+            for (_, v) in ic.constants_mut() {
                 rewrite_const_paths(v, &rewrites);
             }
         }
@@ -22625,7 +22624,7 @@ fn collect_test_module_consts(
                 }
             }
         }
-        for (_, v) in &ic.constants {
+        for (_, v) in ic.constants() {
             collect_referenced_names(v, ignored, needed);
         }
     }
@@ -23216,7 +23215,7 @@ fn carry_included_test_helpers(
                             }
                         }
                     }
-                    for (_, v) in &lc.constants {
+                    for (_, v) in lc.constants() {
                         collect_referenced_names(v, &mut ignored, &mut referenced_consts);
                     }
                     tm.inner_classes.push(lc.clone());
@@ -23661,20 +23660,19 @@ pub(super) fn splice_test_helpers(tm: &mut TestModule, helpers: &[LibraryClass])
     // would read one value, so each module's copy gets a name of its own.
     let shared: crate::det::HashSet<Symbol> = helpers
         .iter()
-        .flat_map(|lc| lc.constants.iter().map(|(n, _)| n.clone()))
-        .filter(|n| helpers.iter().filter(|lc| lc.constants.iter().any(|(c, _)| c == n)).count() > 1)
+        .flat_map(|lc| lc.constants().map(|(n, _)| n.clone()))
+        .filter(|n| helpers.iter().filter(|lc| lc.constants().any(|(c, _)| c == n)).count() > 1)
         .collect();
     // Not `<MODULE>_<NAME>` unchecked: a constant of that name may already exist, and the copy would shadow it.
     let mut in_use: crate::det::HashSet<Symbol> = helpers
         .iter()
-        .flat_map(|lc| lc.constants.iter().map(|(n, _)| n.clone()))
+        .flat_map(|lc| lc.constants().map(|(n, _)| n.clone()))
         .chain(tm.constants.iter().map(|(n, _)| n.clone()))
         .collect();
     let renames: Vec<Vec<(Symbol, Symbol)>> = helpers
         .iter()
         .map(|lc| {
-            lc.constants
-                .iter()
+            lc.constants()
                 .filter(|(n, _)| shared.contains(n))
                 .map(|(n, value)| {
                     let mut to = format!("{}_{}", lc.name.0.as_str().replace("::", "_").to_uppercase(), n.as_str());
@@ -23715,7 +23713,7 @@ pub(super) fn splice_test_helpers(tm: &mut TestModule, helpers: &[LibraryClass])
             && !first.as_str().is_empty()
             && tm_local.contains(first)
             && *first != lc.name.0
-            && !lc.constants.iter().any(|(c, _)| c == first)
+            && !lc.constants().any(|(c, _)| c == first)
             && !own_renames.iter().any(|(from, to)| from == first || to == first)
         {
             path.insert(0, Symbol::from(""));
@@ -23855,8 +23853,7 @@ pub(super) fn splice_test_helpers(tm: &mut TestModule, helpers: &[LibraryClass])
         .iter()
         .zip(&renames)
         .flat_map(|(lc, own)| {
-            lc.constants
-                .iter()
+            lc.constants()
                 .map(|(n, _)| {
                     let to = own.iter().find(|(from, _)| from == n).map_or_else(|| n.clone(), |(_, to)| to.clone());
                     (lc.name.0.clone(), n.clone(), to)
@@ -23887,7 +23884,7 @@ pub(super) fn splice_test_helpers(tm: &mut TestModule, helpers: &[LibraryClass])
     // Every constant the class can be given, under its name in the class: a shared one by its module's own name.
     let mut offered: Vec<(Symbol, crate::expr::Expr)> = Vec::new();
     for (lc, own) in helpers.iter().zip(&renames) {
-        for (name, value) in &lc.constants {
+        for (name, value) in lc.constants() {
             let to = own.iter().find(|(from, _)| from == name).map_or_else(|| name.clone(), |(_, to)| to.clone());
             if offered.iter().any(|(n, _)| *n == to) || tm.constants.iter().any(|(n, _)| *n == to) {
                 continue;

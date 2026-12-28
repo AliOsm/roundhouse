@@ -131,7 +131,7 @@ fn constant_ty(app: &App, path: &[Symbol]) -> Option<Ty> {
         _ => None,
     };
     for lc in app.library_classes.iter().filter(|lc| lc.name.0.as_str() == owner_name) {
-        if let Some((_, value)) = lc.constants.iter().find(|(n, _)| n == name) {
+        if let Some((_, value)) = lc.constants().find(|(n, _)| n == name) {
             return value.ty.clone();
         }
     }
@@ -167,8 +167,9 @@ fn insert_stack(app: &mut App, path: &[Symbol]) -> bool {
         if lc.name.0.as_str() != owner_name {
             continue;
         }
-        if let Some(i) = lc.constants.iter().position(|(n, _)| n == name) {
-            let value = at_span(stack_value(path), lc.constants[i].1.span);
+        let written = lc.constants().enumerate().find(|(_, (n, _))| n == name).map(|(i, (_, value))| (i, value.span));
+        if let Some((i, span)) = written {
+            let value = at_span(stack_value(path), span);
             lc.constants.insert(i + 1, (stack, value));
             return true;
         }

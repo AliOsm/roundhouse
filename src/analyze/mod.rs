@@ -2927,7 +2927,7 @@ impl Analyzer {
         for lc in &app.library_classes {
             // A file of constants alone writes them at the top level.
             let owner = if lc.is_file_constants() { ClassId(Symbol::from("Object")) } else { lc.name.clone() };
-            for (name, value) in &lc.constants {
+            for (name, value) in lc.constants() {
                 let self_ty = Ty::Class { id: owner.clone(), args: vec![].into() };
                 let id = declaration_id(name, value).or_else(|| {
                     matches!(lc.origin, Some(crate::dialect::LibraryClassOrigin::DataFactory { .. }))
@@ -2992,8 +2992,8 @@ impl Analyzer {
         // Their constants participate in the value fixpoint, but must
         // not change the bare-name fallback used by production views.
         for module in &app.test_modules {
-            for (owner, constants) in std::iter::once((&module.name, &module.constants))
-                .chain(module.inner_classes.iter().map(|inner| (&inner.name, &inner.constants)))
+            for (owner, constants) in std::iter::once((&module.name, module.constants.iter().collect::<Vec<_>>()))
+                .chain(module.inner_classes.iter().map(|inner| (&inner.name, inner.constants().collect())))
             {
                 for (name, value) in constants {
                     let self_ty = Ty::Class { id: owner.clone(), args: vec![].into() };
@@ -3238,7 +3238,7 @@ impl Analyzer {
                 class_side: true,
                 ..Ctx::default()
             };
-            for (_, value) in &mut class.constants {
+            for (_, value) in class.constants_mut() {
                 self.body_typer().analyze_expr(value, &ctx);
             }
         }
@@ -5247,7 +5247,7 @@ impl Analyzer {
                 for initializer in lc.ran.variables_mut() {
                     self.body_typer().analyze_expr(initializer, &body_ctx);
                 }
-                for (_, value) in &mut lc.constants {
+                for (_, value) in lc.constants_mut() {
                     if self.data_factories.contains_key(&value.span) || self.class_factories.contains_key(&value.span) {
                         self.body_typer().analyze_expr(value, &class_ctx);
                     }
@@ -5275,8 +5275,8 @@ impl Analyzer {
             // Each side's variables (`class_state`): an instance's, as its
             // methods write them, and the class object's.
             let mut flow_ivars = class_state::instance_writes(&lc.methods, app.pins_unresolved_params);
-            let statements = lc.constants.iter().map(|(_, value)| value).chain(lc.ran.variables()).chain(lc.calls());
-            let owner = class_state::Owner { name: lc_name.0.as_str(), constants: lc.constants.iter().map(|(name, _)| name).collect() };
+            let statements = lc.constants().map(|(_, value)| value).chain(lc.ran.variables()).chain(lc.calls());
+            let owner = class_state::Owner { name: lc_name.0.as_str(), constants: lc.constants().map(|(name, _)| name).collect() };
             let ran = crate::class_body::RunOrder { file: None, body: &lc.ran };
             let class_side_flow = class_state::class_bindings(&owner, ran, &lc.methods, lc.ran.variables(), statements, superclasses.contains(lc_name.0.as_str()), app.pins_unresolved_params);
             if mailer_names.contains(&lc_name) {
@@ -9587,7 +9587,7 @@ fn constant_predicates(app: &App) -> HashMap<(ClassId, Symbol), bool> {
         record_dynamic_defs(&m.body, &mut defs);
     }
     for c in &app.library_classes {
-        for (_, val) in &c.constants {
+        for (_, val) in c.constants() {
             record_dynamic_defs(val, &mut defs);
         }
         for call in c.calls() {
@@ -9605,7 +9605,7 @@ fn constant_predicates(app: &App) -> HashMap<(ClassId, Symbol), bool> {
             record_dynamic_defs(&test.body, &mut defs);
         }
         for c in &tm.inner_classes {
-            for (_, val) in &c.constants {
+            for (_, val) in c.constants() {
                 record_dynamic_defs(val, &mut defs);
             }
             for call in c.calls() {
@@ -9869,7 +9869,7 @@ fn class_ivar_writes(app: &App) -> Option<ClassIvarWrites> {
             let side = if m.receiver == crate::dialect::MethodReceiver::Class { &mut entry.class } else { &mut entry.instance };
             walk(&m.body, side, &mut dynamic);
         }
-        for e in lc.calls().chain(lc.ran.variables()).chain(lc.constants.iter().map(|(_, v)| v)) {
+        for e in lc.calls().chain(lc.ran.variables()).chain(lc.constants().map(|(_, v)| v)) {
             walk(e, &mut entry.class, &mut dynamic);
         }
         entry.any |= dynamic;

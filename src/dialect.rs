@@ -1457,6 +1457,37 @@ impl LibraryClass {
         self.ran.insert_calls(index, calls);
     }
 
+    /// The class's constants, each a name and its value, in run order.
+    pub fn constants(&self) -> impl DoubleEndedIterator<Item = &(Symbol, Expr)> + Clone + '_ {
+        self.constants.iter()
+    }
+
+    pub fn constants_mut(&mut self) -> impl DoubleEndedIterator<Item = &mut (Symbol, Expr)> + '_ {
+        self.constants.iter_mut()
+    }
+
+    pub fn constant_at(&self, index: usize) -> &(Symbol, Expr) {
+        self.constants().nth(index).expect("a constant at this index")
+    }
+
+    pub fn constant_count(&self) -> usize {
+        self.constants().count()
+    }
+
+    pub fn has_constants(&self) -> bool {
+        self.constants().next().is_some()
+    }
+
+    /// The same as a list of its own.
+    pub fn cloned_constants(&self) -> Vec<(Symbol, Expr)> {
+        self.constants().cloned().collect()
+    }
+
+    /// Keeps the constants `keep` answers for.
+    pub fn retain_constants(&mut self, keep: impl FnMut(&(Symbol, Expr)) -> bool) {
+        self.constants.retain(keep);
+    }
+
     /// The modules this opening includes.
     pub fn includes(&self) -> impl DoubleEndedIterator<Item = &ClassId> + Clone + '_ {
         self.include_entries().map(|include| &include.module)
@@ -1561,7 +1592,7 @@ impl LibraryClass {
     pub fn source_span(&self) -> Option<Span> {
         std::iter::once(self.parent_span)
             .chain(self.include_spans().copied())
-            .chain(self.constants.iter().map(|(_, v)| v.span))
+            .chain(self.constants().map(|(_, v)| v.span))
             .chain(self.methods.iter().map(|m| m.name_span))
             .chain(self.methods.iter().map(|m| m.body.span))
             .chain(self.ran.variables().map(|e| e.span))

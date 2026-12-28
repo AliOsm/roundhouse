@@ -1863,7 +1863,7 @@ pub(crate) fn for_each_sided_hook_body_ref(
             visit_param_defaults(&method.params, f);
             f(&method.body);
         }
-        for (_name, value) in &lc.constants {
+        for (_name, value) in lc.constants() {
             f(value);
         }
         for call in lc.calls() {
@@ -1880,7 +1880,7 @@ pub(crate) fn for_each_sided_hook_body_ref(
             visit_param_defaults(&method.params, f);
             f(&method.body);
         }
-        for (_name, value) in &lc.constants {
+        for (_name, value) in lc.constants() {
             f(value);
         }
         for call in lc.calls() {
@@ -1940,6 +1940,11 @@ macro_rules! held {
     ($class:ident, mut) => { $class.ran.held_mut() };
 }
 
+macro_rules! constants {
+    ($class:ident) => { $class.constants() };
+    ($class:ident, mut) => { $class.constants_mut() };
+}
+
 // Every emit-bound body of one test module: its setup, tests, constants,
 // helpers (and their defaults), and its own classes' methods (and
 // defaults), constants, class-body calls and class-level ivars.
@@ -1957,7 +1962,7 @@ macro_rules! test_module_roots {
                 $f(& $($mutable)? method.body);
                 for default in method.params.$iter().filter_map(|p| p.default.$option()) { $f(default); }
             }
-            for (_, value) in & $($mutable)? class.constants { $f(value); }
+            for (_, value) in constants!(class $(, $mutable)?) { $f(value); }
             for statement in held!(class $(, $mutable)?) { $f(statement); }
         }
     }

@@ -595,7 +595,7 @@ fn apply_to_test_modules(app: &mut App) {
                 let class_scope = m.receiver == crate::dialect::MethodReceiver::Class;
                 rewrite_test_calls(&mut m.body, &tm_name, &instance_params, &class_params, class_scope);
             }
-            for (_, val) in &mut lc.constants {
+            for (_, val) in lc.constants_mut() {
                 rewrite_test_calls(val, &tm_name, &instance_params, &class_params, true);
             }
         }

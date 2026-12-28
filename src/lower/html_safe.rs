@@ -674,7 +674,7 @@ fn apply_filter_chain_h_exemption(app: &mut App) {
     // `module ContentFilters; TextMessagePresentationFilters = ...`
     // yields ["ContentFilters", "TextMessagePresentationFilters"].
     let mut chains: Vec<Vec<Symbol>> = Vec::new();
-    let mut collect = |owner: &crate::ident::ClassId, constants: &[(Symbol, Expr)]| {
+    let mut collect = |owner: &crate::ident::ClassId, constants: Vec<&(Symbol, Expr)>| {
         for (name, init) in constants {
             let ExprNode::Send { method, recv: Some(recv), block: None, .. } = &*init.node else {
                 continue;
@@ -693,7 +693,7 @@ fn apply_filter_chain_h_exemption(app: &mut App) {
         }
     };
     for lc in &app.library_classes {
-        collect(&lc.name, &lc.constants);
+        collect(&lc.name, lc.constants().collect());
     }
     if chains.is_empty() {
         return;

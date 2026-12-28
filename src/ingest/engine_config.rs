@@ -2246,7 +2246,7 @@ fn proven_registry_classes(
         for e in c.ran.variables() {
             scan_expr(e, &scope, in_owner, false, true);
         }
-        for (_, e) in &c.constants {
+        for (_, e) in c.constants() {
             scan_expr(e, &scope, in_owner, false, true);
         }
     }

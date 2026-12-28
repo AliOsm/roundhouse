@@ -231,7 +231,7 @@ fn filter(gate: &Gate, method_name: &str) -> Filter {
 /// `LibraryClass::calls` entry), leaving the block's other statements. An
 /// emptied block is dropped whole.
 fn take_from_included_block(lc: &mut LibraryClass) -> Option<Gate> {
-    let constants = lc.constants.clone();
+    let constants = lc.cloned_constants();
     let mut found: Option<Gate> = None;
     lc.retain_calls_mut(|call| {
         if found.is_some() {

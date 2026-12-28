@@ -438,7 +438,7 @@ pub(crate) fn hoist_pure_helper_constants(lcs: &mut [LibraryClass]) {
     // app constant defined in a sibling file of the same namespace either.
     let mut used: crate::det::HashSet<String> = lcs
         .iter()
-        .flat_map(|lc| lc.constants.iter().map(|(n, _)| n.as_str().to_string()))
+        .flat_map(|lc| lc.constants().map(|(n, _)| n.as_str().to_string()))
         .collect();
     for lc in lcs.iter_mut() {
         let mut minted: crate::det::HashMap<String, Symbol> =

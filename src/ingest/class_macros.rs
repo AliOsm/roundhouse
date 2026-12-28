@@ -1729,7 +1729,7 @@ fn assigned_constants(app: &App, ancestors: &[ClassId]) -> HashMap<Symbol, Optio
                     _ => None,
                 })
                 .collect(),
-            None => app.library_classes.iter().filter(|lc| &lc.name == id).flat_map(|lc| lc.constants.iter().cloned()).collect(),
+            None => app.library_classes.iter().filter(|lc| &lc.name == id).flat_map(|lc| lc.constants().cloned()).collect(),
         };
         for (name, value) in &assigned {
             let value = match &*value.node {

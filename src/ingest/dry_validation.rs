@@ -209,7 +209,7 @@ pub(super) fn lower_dry_validation(
         .library_classes
         .iter()
         .flat_map(|lc| {
-            lc.constants.iter().map(move |(n, v)| (format!("{}::{}", lc.name.0.as_str(), n.as_str()), v.clone()))
+            lc.constants().map(move |(n, v)| (format!("{}::{}", lc.name.0.as_str(), n.as_str()), v.clone()))
         })
         .collect();
     let classes: HashSet<String> = app
@@ -416,7 +416,7 @@ pub(super) fn lower_dry_validation(
         let (owner, local) = constant.rsplit_once("::").unwrap_or(("", constant));
         let Some(mut classes) = parse_classes(source) else { continue };
         let Some(holder) = app.library_classes.iter_mut().find(|lc| lc.name.0.as_str() == owner) else { continue };
-        let Some(slot) = holder.constants.iter_mut().find(|(n, _)| n.as_str() == local) else { continue };
+        let Some(slot) = holder.constants_mut().find(|(n, _)| n.as_str() == local) else { continue };
         let Some(mut instance) = parse_expr(&format!("::{class}.new")) else { continue };
         instance.span = slot.1.span;
         slot.1 = instance;

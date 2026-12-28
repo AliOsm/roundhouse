@@ -80,8 +80,7 @@ pub(super) fn lower_dry_initializers(app: &mut App, sources: &[crate::span::Sour
         .iter()
         .flat_map(|lc| {
             std::iter::once(lc.name.0.as_str().to_string()).chain(
-                lc.constants
-                    .iter()
+                lc.constants()
                     .map(move |(n, _)| format!("{}::{}", lc.name.0.as_str(), n.as_str())),
             )
         })
@@ -97,8 +96,7 @@ pub(super) fn lower_dry_initializers(app: &mut App, sources: &[crate::span::Sour
         .library_classes
         .iter()
         .flat_map(|lc| {
-            lc.constants
-                .iter()
+            lc.constants()
                 .map(move |(n, v)| (format!("{}::{}", lc.name.0.as_str(), n.as_str()), v.clone()))
         })
         .collect();
@@ -306,7 +304,7 @@ pub(super) fn drop_type_constants(app: &mut App, sources: &[crate::span::SourceF
     let plain = super::dry_types::plain_constants(&app.library_classes, &types_modules, &names);
     for lc in &mut app.library_classes {
         let holder = lc.name.0.as_str().to_string();
-        lc.constants.retain(|(_, value)| {
+        lc.retain_constants(|(_, value)| {
             !super::dry_types::holds_dry_type(value, &holder, &types_modules, &names, &plain)
         });
     }

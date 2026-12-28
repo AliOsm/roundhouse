@@ -718,7 +718,7 @@ pub(super) fn plain_constants(
             .filter(|lc| types_modules.iter().any(|(m, _)| m == lc.name.0.as_str()))
             .flat_map(|lc| {
                 let holder = lc.name.0.as_str();
-                lc.constants.iter().map(move |(n, v)| (format!("{holder}::{}", n.as_str()), v, holder))
+                lc.constants().map(move |(n, v)| (format!("{holder}::{}", n.as_str()), v, holder))
             })
             .filter(|(full, v, holder)| {
                 !plain.contains(full) && !holds_dry_type(v, holder, types_modules, names, &plain)

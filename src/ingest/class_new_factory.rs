@@ -407,7 +407,7 @@ fn collect_const_index(app: &App) -> ConstIndex {
         if let Some(parent) = &lc.parent {
             entry.push(parent.0.as_str().trim_start_matches("::").to_string());
         }
-        for (cname, cexpr) in &lc.constants {
+        for (cname, cexpr) in lc.constants() {
             let qualified = format!("{name}::{}", cname.as_str());
             add_binding_with_prefixes(&mut known_bindings, &qualified);
             assigned_const_paths.insert(qualified);
@@ -702,7 +702,7 @@ pub(super) fn expand_class_method_factories(
     let mut by_spec: Vec<Vec<FactorySpecialization>> = (0..specs.len()).map(|_| Vec::new()).collect();
     for owner_lc in &app.library_classes {
         let owner_str = owner_lc.name.0.as_str();
-        for (const_name, const_expr) in &owner_lc.constants {
+        for (const_name, const_expr) in owner_lc.constants() {
             // Decline materialization if this constant binding has any other write.
             if index
                 .const_write_counts
@@ -1041,7 +1041,7 @@ pub(super) fn expand_class_method_factories(
     if !removed_consts.is_empty() {
         for lc in &mut app.library_classes {
             let owner = lc.name.clone();
-            lc.constants.retain(|(name, expr)| {
+            lc.retain_constants(|(name, expr)| {
                 !removed_consts.contains(&(owner.clone(), name.clone(), expr.span))
             });
         }

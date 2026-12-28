@@ -595,8 +595,7 @@ pub fn unrecorded(lc: &LibraryClass) -> impl Iterator<Item = (&'static str, Body
         let at = step.map_or(e.span.start, |step| step.at.start);
         (kind, BodyStatement { item: BodyItem::Listed { span: e.span, step }, at })
     };
-    lc.constants
-        .iter()
+    lc.constants()
         .map(move |(_, value)| of("constant", value))
         .filter(|(_, s)| {
             s.span().file != FileId(0) && !lc.ran.0.iter().any(|r| r.span() == s.span() && r.step() == s.step())

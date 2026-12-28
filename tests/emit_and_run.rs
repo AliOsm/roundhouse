@@ -6888,7 +6888,7 @@ fn dry_struct_hierarchy_is_lowered_whole_or_not_at_all() {
     // refusal — refused siblings still require Types modules, and residual
     // `Types.Constructor` / `Coercible` would crash the boot.
     assert!(
-        class("Shop::Kept").constants.iter().all(|(n, _)| n.as_str() != "CODE"),
+        class("Shop::Kept").constants().all(|(n, _)| n.as_str() != "CODE"),
         "dry-type constant kept under Class-safe shell"
     );
     // Unmodeled class DSL refuses rather than being dropped.

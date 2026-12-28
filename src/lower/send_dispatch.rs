@@ -1086,7 +1086,7 @@ impl ListConstants {
             }
         }
         for lc in &app.library_classes {
-            for (name, value) in &lc.constants {
+            for (name, value) in lc.constants() {
                 add(&lc.name, name, value);
             }
         }
@@ -1837,8 +1837,7 @@ fn collect_hash_providers(app: &App) -> HashProviders {
     for lc in &app.library_classes {
         // Constants visible to this class's method bodies.
         let consts: HashMap<String, &Expr> = lc
-            .constants
-            .iter()
+            .constants()
             .flat_map(|(n, e)| [(n.as_str().to_string(), e), (format!("{}::{n}", lc.name.0), e)])
             .collect();
         for m in &lc.methods {

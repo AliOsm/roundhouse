@@ -408,7 +408,7 @@ fn validate_resource_graph(
                 return Err(fail("reopened resource"));
             }
             let class = classes[0];
-            if class.is_module || !class.methods.is_empty() || !class.constants.is_empty() {
+            if class.is_module || !class.methods.is_empty() || class.has_constants() {
                 return Err(fail("custom resource methods or constants are unsupported"));
             }
             if !resources.contains(current) {

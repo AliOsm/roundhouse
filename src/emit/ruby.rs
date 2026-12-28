@@ -1095,7 +1095,7 @@ fn analyze_and_freeze_safe_view_literals(lc: &LibraryClass, app: &App) -> (Libra
     for cd in &mut lc.conditional_definitions {
         visit_view_literals_in_cond_defs(cd, app, &mut has_escaping, &mut frozen_cache);
     }
-    for (name, val) in &mut lc.constants {
+    for (name, val) in lc.constants_mut() {
         if !name.as_str().starts_with("HOISTED_") {
             visit_view_literals(val, app, false, &mut has_escaping, &mut frozen_cache);
         }
@@ -2710,7 +2710,7 @@ fn collect_test_extra_requires(
         walk(&m.body, self_class, parent_class, test_paths, controller_stems, false, sibs, ctls);
     }
     for inner in &lowered.inner_classes {
-        for (_, value) in &inner.constants {
+        for (_, value) in inner.constants() {
             walk(value, self_class, parent_class, test_paths, controller_stems, true, sibs, ctls);
         }
         for m in &inner.methods {

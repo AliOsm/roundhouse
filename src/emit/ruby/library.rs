@@ -379,7 +379,7 @@ pub(super) fn emit_library_class_decls(app: &App) -> Vec<EmittedFile> {
     let spliced_factories: crate::det::HashSet<String> = lcs
         .iter()
         .flat_map(|lc| {
-            lc.constants.iter().filter(|(_, value)| is_data_factory(value)).map(move |(name, _)| {
+            lc.constants().filter(|(_, value)| is_data_factory(value)).map(move |(name, _)| {
                 format!("{}::{}", lc.name.0.as_str(), name.as_str())
             })
         })
@@ -683,7 +683,7 @@ fn order_unranked_openings<'a>(roots: &mut [(&'a LibraryClass, Vec<&'a LibraryCl
                             *entry = true;
                         }
                     }
-                    for (cname, _) in &kid.constants {
+                    for (cname, _) in kid.constants() {
                         record_writer(kname, cname.as_str(), unit_idx, &mut const_writers, &mut known_consts_by_class);
                     }
                     for m in &kid.methods {
@@ -693,7 +693,7 @@ fn order_unranked_openings<'a>(roots: &mut [(&'a LibraryClass, Vec<&'a LibraryCl
                             .insert(unit_idx);
                     }
                 }
-                for (cname, _) in &lc.constants {
+                for (cname, _) in lc.constants() {
                     const_owner.entry(cname.as_str()).or_insert(unit_idx);
                     record_writer(name, cname.as_str(), unit_idx, &mut const_writers, &mut known_consts_by_class);
                 }
@@ -795,7 +795,7 @@ fn order_unranked_openings<'a>(roots: &mut [(&'a LibraryClass, Vec<&'a LibraryCl
                     const_writes: &mut dyn_const_writes,
                 };
                 let empty_guard = BTreeSet::new();
-                for value in lc.constants.iter().map(|(_, v)| v)
+                for value in lc.constants().map(|(_, v)| v)
                     .chain(lc.ran.variables())
                     .chain(lc.calls())
                 {
@@ -847,7 +847,7 @@ fn order_unranked_openings<'a>(roots: &mut [(&'a LibraryClass, Vec<&'a LibraryCl
                         cvar_writes: &mut cvar_writes,
                         const_writes: &mut dyn_const_writes,
                     };
-                    for value in kid.constants.iter().map(|(_, v)| v)
+                    for value in kid.constants().map(|(_, v)| v)
                         .chain(kid.ran.variables())
                         .chain(kid.calls())
                     {
@@ -1140,7 +1140,7 @@ fn hoist_nested_superclasses<'a>(roots: &mut [(&'a LibraryClass, Vec<&'a Library
                     let mut later_symbols: BTreeSet<&str> = BTreeSet::new();
                     for &mid_slot in &group[(earlier + 1)..=later] {
                         let (mid_lc, mid_kids) = &roots[mid_slot];
-                        for (cname, _) in &mid_lc.constants {
+                        for (cname, _) in mid_lc.constants() {
                             later_symbols.insert(cname.as_str());
                         }
                         for mk in mid_kids {
@@ -1150,13 +1150,13 @@ fn hoist_nested_superclasses<'a>(roots: &mut [(&'a LibraryClass, Vec<&'a Library
                             if let Some(short) = mk.name.0.as_str().strip_prefix(&prefix).and_then(|r| r.split("::").next()) {
                                 later_symbols.insert(short);
                             }
-                            for (cname, _) in &mk.constants {
+                            for (cname, _) in mk.constants() {
                                 later_symbols.insert(cname.as_str());
                             }
                         }
                     }
                     let mut paths: BTreeSet<Vec<String>> = BTreeSet::new();
-                    for (_, v) in &base.constants {
+                    for (_, v) in base.constants() {
                         walk_load_time_paths(v, base, &mut BTreeSet::new(), &mut paths);
                     }
                     for cls in base.parent.iter().chain(base.includes()) {
@@ -2844,7 +2844,7 @@ fn associate_data_factories(classes: &[LibraryClass]) -> Vec<DataFactoryOwner> {
     }
     let mut owners = Vec::new();
     for class in classes {
-        for (name, value) in &class.constants {
+        for (name, value) in class.constants() {
             let Some(&index) = by_span.get(&value.span) else { continue };
             let owner = class.name.0.as_str();
             let constant = name.as_str();
@@ -2872,7 +2872,7 @@ pub(super) fn lifted_data_factory<'a>(
         let index = factories.iter().find(|link| link.owner == owner_name && link.constant == constant)?.index;
         return classes.get(index);
     }
-    let span = owner.constants.iter().find(|(name, _)| name.as_str() == constant)?.1.span;
+    let span = owner.constants().find(|(name, _)| name.as_str() == constant)?.1.span;
     classes.iter().find(|class| {
         matches!(class.origin, Some(LibraryClassOrigin::DataFactory { declaration_span })
             if declaration_span == span)
@@ -2891,7 +2891,7 @@ fn lifted_data_factory_in<'a>(
         let index = factories.iter().find(|link| link.owner == owner_name && link.constant == constant)?.index;
         return classes.base.get(index);
     }
-    let span = owner.constants.iter().find(|(name, _)| name.as_str() == constant)?.1.span;
+    let span = owner.constants().find(|(name, _)| name.as_str() == constant)?.1.span;
     let key = (span.file.0, span.start, span.end);
     let in_base = match NameIndex::current(app).filter(|index| index.covers(classes.base)) {
         Some(index) => {
@@ -3303,7 +3303,7 @@ struct NestedBlock {
 
 fn nested_dependencies(kid: &LibraryClass, kids: &[&LibraryClass]) -> BTreeSet<String> {
     let mut paths = BTreeSet::new();
-    for value in kid.constants.iter().map(|(_, value)| value)
+    for value in kid.constants().map(|(_, value)| value)
         .chain(kid.ran.variables()).chain(kid.calls())
     {
         walk_load_time_paths(value, kid, &mut BTreeSet::new(), &mut paths);
@@ -3338,7 +3338,7 @@ fn nested_dependencies(kid: &LibraryClass, kids: &[&LibraryClass]) -> BTreeSet<S
 }
 
 fn nested_names_in_paths(owner: &LibraryClass, paths: &BTreeSet<Vec<String>>, names: &BTreeSet<String>) -> BTreeSet<String> {
-    let local: BTreeSet<&str> = owner.constants.iter().map(|(name, _)| name.as_str()).collect();
+    let local: BTreeSet<&str> = owner.constants().map(|(name, _)| name.as_str()).collect();
     let mut out = BTreeSet::new();
     for path in paths {
         if path.len() == 1 && local.contains(path[0].as_str()) {
@@ -3675,7 +3675,7 @@ fn within_namespaces(block: String, parent: &str, child: &str, classes: &[Librar
 fn program_writes_constant<'a>(name: &str, classes: impl IntoIterator<Item = &'a LibraryClass>) -> bool {
     let (owner, last) = name.rsplit_once("::").unwrap_or(("", name));
     classes.into_iter().any(|class| {
-        class.constants.iter().any(|(constant, _)| {
+        class.constants().any(|(constant, _)| {
             (class.name.0.as_str() == owner && constant.as_str() == last)
                 || (class.is_file_constants() && constant.as_str() == name)
         })
@@ -3686,14 +3686,14 @@ fn program_writes_constant_in(name: &str, app: &App, classes: ClassScope<'_>) ->
     let (owner, last) = name.rsplit_once("::").unwrap_or(("", name));
     if library_classes_named(owner, app, classes)
         .iter()
-        .any(|class| class.constants.iter().any(|(constant, _)| constant.as_str() == last))
+        .any(|class| class.constants().any(|(constant, _)| constant.as_str() == last))
     {
         return true;
     }
     if !std::ptr::eq(classes.base, app.library_classes.as_slice())
         && library_classes_named(owner, app, ClassScope::from_slice(&app.library_classes))
             .iter()
-            .any(|class| class.constants.iter().any(|(constant, _)| constant.as_str() == last))
+            .any(|class| class.constants().any(|(constant, _)| constant.as_str() == last))
     {
         return true;
     }
@@ -8095,7 +8095,7 @@ pub(crate) fn apply_helper_lowering(lcs: &mut [LibraryClass], app: &App) {
                 rewrite_view_ivar_writes(&mut m.body, &view_ivars);
             }
         }
-        for (_, value) in &mut lc.constants {
+        for (_, value) in lc.constants_mut() {
             rewrite_url_helpers_absolute(value);
             collapse_url_helpers_in_expr(value);
         }
@@ -14753,8 +14753,7 @@ pub(crate) fn apply_constant_rooting(
         .iter()
         .chain(lcs.iter())
         .flat_map(|c| {
-            c.constants
-                .iter()
+            c.constants()
                 .filter(|(_, value)| value.decisions & crate::expr::SINGLETON_BODY == 0)
                 .map(|(constant, _)| format!("{}::{constant}", c.name.0))
         })
@@ -15741,7 +15740,7 @@ fn emit_library_class_decl_inner(
     // names its constants when it is called, not here.
     if lc.is_file_constants() {
         let mut required: BTreeSet<String> = BTreeSet::new();
-        for (cname, value) in &lc.constants {
+        for (cname, value) in lc.constants() {
             let mut paths: BTreeSet<Vec<String>> = BTreeSet::new();
             walk_load_time_const_paths(value, &mut paths);
             let requires: BTreeSet<String> = paths
@@ -15846,12 +15845,12 @@ fn emit_library_class_decl_inner(
         && (lc.has_source_ivar_initializers()
             || !replayed_in_place.is_empty()
             || !in_place_freezes.is_empty()
-            || (lc.data_define().is_some() && !lc.constants.is_empty()))
+            || (lc.data_define().is_some() && lc.has_constants()))
         && !app.controllers.iter().any(|controller| controller.name == lc.name);
     let (mut eager, mut deferred, initializers_call_self) = partition_deferred_constants(lc);
     let load_time_bodies = !deferred.is_empty();
     if ordered_body {
-        eager = (0..lc.constants.len()).collect();
+        eager = (0..lc.constant_count()).collect();
         deferred.clear();
     }
 
@@ -16015,7 +16014,7 @@ fn emit_library_class_decl_inner(
             if !module.calls().all(is_load_inert_module_call)
                 || module.ran.has_variables()
                 || !module.conditional_definitions.is_empty()
-                || !module.constants.iter().all(|(_, value)| is_literal_value(value))
+                || !module.constants().all(|(_, value)| is_literal_value(value))
             {
                 return false;
             }
@@ -16045,8 +16044,7 @@ fn emit_library_class_decl_inner(
         .collect();
     // A lifted `X = Data.define(…) { include M }` this file writes runs its include where the constant stands, as the class's own does.
     let factory_includes: Vec<crate::ident::ClassId> = lc
-        .constants
-        .iter()
+        .constants()
         .filter_map(|(cname, _)| lifted_data_factory_in(lc, cname.as_str(), app, classes, factories))
         .flat_map(|factory| factory.includes().cloned())
         .collect();
@@ -16198,7 +16196,7 @@ fn emit_library_class_decl_inner(
     // The one order of the body, whichever file or list has the item (`crate::class_body`).
     let ran = crate::class_body::RunOrder { file: model_file, body: &lc.ran };
     let mut body: Vec<_> = eager.iter().map(|&i| {
-        (ran.place_of(&lc.constants[i].1), BodyItem::Constant(i, &lc.constants[i].1))
+        (ran.place_of(&lc.constant_at(i).1), BodyItem::Constant(i, &lc.constant_at(i).1))
     }).collect();
     body.extend(lc.ran.variables().filter(|init| {
         // Source-ordered bodies interleave only real `@ivar` and `@@cvar` writes; keep
@@ -16303,9 +16301,9 @@ fn emit_library_class_decl_inner(
         body_requires.extend(paths.iter().filter_map(|p| resolve(p, true)));
     }
     for &i in &deferred {
-        body_requires.extend(resolve_all(&lc.constants[i].1, true));
-        if let Some(factory) = lifted_data_factory_in(lc, lc.constants[i].0.as_str(), app, classes, factories) {
-            for (_, fc_val) in &factory.constants {
+        body_requires.extend(resolve_all(&lc.constant_at(i).1, true));
+        if let Some(factory) = lifted_data_factory_in(lc, lc.constant_at(i).0.as_str(), app, classes, factories) {
+            for (_, fc_val) in factory.constants() {
                 let (load_reqs, stored_reqs) = resolve_factory_const(fc_val, factory);
                 body_requires.extend(load_reqs);
                 tail_requires.extend(stored_reqs);
@@ -16351,8 +16349,7 @@ fn emit_library_class_decl_inner(
     let views_require = has_subclasses.then(|| relpath(&out_dir, "app/views"));
     let mut tail_requires: BTreeSet<String> = BTreeSet::new();
     let factory_methods: Vec<&MethodDef> = lc
-        .constants
-        .iter()
+        .constants()
         .filter_map(|(name, _)| lifted_data_factory_in(lc, name.as_str(), app, classes, factories))
         .flat_map(|class| class.methods.iter())
         .collect();
@@ -16448,7 +16445,7 @@ fn emit_library_class_decl_inner(
             BodyItem::Constant(c, value) => {
                 *at < ran.place_at(span.start)
                     && value.span.file == span.file
-                    && readers.get(lc.constants[*c].0.as_str()).is_some_and(|r| r.contains(require))
+                    && readers.get(lc.constant_at(*c).0.as_str()).is_some_and(|r| r.contains(require))
             }
             _ => false,
         });
@@ -16512,7 +16509,7 @@ fn emit_library_class_decl_inner(
     // the narrowed visibility while earlier statements keep the original one.
     let visibility_body_file = body_file
         .or(model_file)
-        .or_else(|| eager.first().map(|&i| lc.constants[i].1.span.file))
+        .or_else(|| eager.first().map(|&i| lc.constant_at(i).1.span.file))
         .or_else(|| (!lc.parent_span.is_synthetic()).then_some(lc.parent_span.file))
         .or_else(|| lc.include_entries().find_map(|include| include.source()).map(|s| s.file))
         .or_else(|| lc.methods.iter().find(|m| !m.name_span.is_synthetic()).map(|m| m.name_span.file));
@@ -16615,8 +16612,8 @@ fn emit_library_class_decl_inner(
         let reqs = match item {
             BodyItem::Constant(i, expr) => {
                 let mut reqs = resolve_all(expr, true);
-                if let Some(factory) = lifted_data_factory_in(lc, lc.constants[*i].0.as_str(), app, classes, factories) {
-                    for (_, fc_val) in &factory.constants {
+                if let Some(factory) = lifted_data_factory_in(lc, lc.constant_at(*i).0.as_str(), app, classes, factories) {
+                    for (_, fc_val) in factory.constants() {
                         let (load_reqs, stored_reqs) = resolve_factory_const(fc_val, factory);
                         reqs.extend(load_reqs);
                         tail_requires.extend(stored_reqs);
@@ -16642,7 +16639,7 @@ fn emit_library_class_decl_inner(
         let earlier: BTreeSet<&String> = body[..p]
             .iter()
             .filter_map(|(_, item)| match item {
-                BodyItem::Constant(i, _) => readers.get(lc.constants[*i].0.as_str()),
+                BodyItem::Constant(i, _) => readers.get(lc.constant_at(*i).0.as_str()),
                 _ => None,
             })
             .flatten()
@@ -16941,7 +16938,7 @@ fn emit_library_class_decl_inner(
         }
     }
     if !generated_for_super.is_empty() {
-        let mod_name = if lc.constants.iter().any(|(c, _)| c.as_str() == "GeneratedAttributeMethods")
+        let mod_name = if lc.constants().any(|(c, _)| c.as_str() == "GeneratedAttributeMethods")
             || nested.borrow().names.iter().any(|n| n.as_str() == "GeneratedAttributeMethods")
         {
             "RoundhouseGeneratedAttributeMethods"
@@ -17008,7 +17005,7 @@ fn emit_library_class_decl_inner(
     // had them. `emit_deferred_constants` renders that tail.
     let render_constants = |s: &mut String, which: &[usize]| {
         for &i in which {
-            let (cname, value) = &lc.constants[i];
+            let (cname, value) = lc.constant_at(i);
             let own = lc.data_class_constant(i);
             let scope = if data_block && !own { "::" } else { "" };
             nested.borrow_mut().write_expr(s, depth, lc, value);
@@ -17032,7 +17029,7 @@ fn emit_library_class_decl_inner(
                 for include in factory.includes() {
                     nested.borrow_mut().write_include(s, depth, lc, include);
                 }
-                for (_, fc_val) in &factory.constants {
+                for (_, fc_val) in factory.constants() {
                     nested.borrow_mut().write_expr(s, depth, factory, fc_val);
                 }
                 writeln!(s, "{body_pad}{} = {rendered} do", cname.as_str()).unwrap();
@@ -17054,7 +17051,7 @@ fn emit_library_class_decl_inner(
                 };
                 let mut block_constants: Vec<(&Symbol, &Expr)> = Vec::new();
                 let mut below_constants: Vec<(&Symbol, &Expr)> = Vec::new();
-                for (fc_name, fc_val) in &factory.constants {
+                for (fc_name, fc_val) in factory.constants() {
                     if in_factory_block(fc_val.span) {
                         block_constants.push((fc_name, fc_val));
                     } else {
@@ -17524,7 +17521,7 @@ fn emit_library_class_decl_inner(
     //   run AFTER `deferred` so the constant is already defined.
     let remaining_inits = |init: &Expr| !ordered_body || !source_ordered_initializer(init);
     let deferred_const_names: crate::det::HashSet<&str> =
-        deferred.iter().map(|&idx| lc.constants[idx].0.as_str()).collect();
+        deferred.iter().map(|&idx| lc.constant_at(idx).0.as_str()).collect();
     let owner_segments: Vec<&str> = lc.name.0.as_str().split("::").collect();
     fn is_const_named(expr: &Expr, want: &str) -> bool {
         let ExprNode::Const { path } = &*expr.node else { return false };
@@ -18100,13 +18097,13 @@ fn constant_readers(
 ) -> crate::det::HashMap<String, BTreeSet<String>> {
     let mut out: crate::det::HashMap<String, BTreeSet<String>> =
         crate::det::HashMap::default();
-    if lc.constants.is_empty() {
+    if !lc.has_constants() {
         return out;
     }
     let own = lc.name.0.as_str();
     let own_segs: Vec<&str> = own.split("::").collect();
     let names: crate::det::HashSet<&str> =
-        lc.constants.iter().map(|(n, _)| n.as_str()).collect();
+        lc.constants().map(|(n, _)| n.as_str()).collect();
     let scan_one = |other: &LibraryClass, out: &mut crate::det::HashMap<String, BTreeSet<String>>| {
         #[cfg(test)]
         lookup_tests::READER_SCAN_VISITS.with(|n| n.set(n.get() + 1));
@@ -18116,7 +18113,7 @@ fn constant_readers(
         }
         let nested = other_name.starts_with(&format!("{own}::"));
         let mut paths: BTreeSet<Vec<String>> = BTreeSet::new();
-        for (_, v) in &other.constants {
+        for (_, v) in other.constants() {
             walk_const_paths(v, &mut paths);
         }
         for call in other.calls().chain(other.ran.variables()) {
@@ -18143,7 +18140,7 @@ fn constant_readers(
         // The same reads as the walk below, looked up: a qualified
         // `Own::NAME` from any other class, or a bare `NAME` from a
         // class nested inside this one.
-        for (cname, _) in &lc.constants {
+        for (cname, _) in lc.constants() {
             let mut qualified: Vec<String> = own_segs.iter().map(|s| s.to_string()).collect();
             qualified.push(cname.as_str().to_string());
             let bare = vec![cname.as_str().to_string()];
@@ -18228,7 +18225,7 @@ impl ConstantReaderIndex {
             #[cfg(test)]
             lookup_tests::READER_CLASS_VISITS.with(|n| n.set(n.get() + 1));
             let mut paths: BTreeSet<Vec<String>> = BTreeSet::new();
-            for (_, v) in &other.constants {
+            for (_, v) in other.constants() {
                 walk_const_paths(v, &mut paths);
             }
             for call in other.calls().chain(other.ran.variables()) {
@@ -18641,7 +18638,7 @@ fn partition_deferred_constants(lc: &LibraryClass) -> (Vec<usize>, Vec<usize>, b
         lc.methods.iter().map(|m| m.name.as_str()).collect();
     let mut deferred_names: crate::det::HashSet<String> = crate::det::HashSet::default();
     let (mut eager, mut deferred) = (Vec::new(), Vec::new());
-    for (i, (name, value)) in lc.constants.iter().enumerate() {
+    for (i, (name, value)) in lc.constants().enumerate() {
         if calls_self(value, &own, &deferred_names, lc.name.0.as_str()) {
             deferred_names.insert(name.as_str().to_string());
             written_constants(value, &mut deferred_names);
@@ -19498,8 +19495,7 @@ fn file_owner_in(name: &str, app: &App, classes: ClassScope<'_>) -> String {
     if let Some((parent, leaf)) = name.rsplit_once("::")
         && library_classes_named(parent, app, classes).iter().any(|owner| {
             owner
-                .constants
-                .iter()
+                .constants()
                 .any(|(cname, val)| cname.as_str() == leaf && is_data_factory(val))
         })
     {
@@ -19548,7 +19544,7 @@ fn file_constant_owner(name: &str, app: &App, classes: ClassScope<'_>) -> Option
             .get_or_init(|| {
                 let mut owners: HashMap<String, String> = HashMap::default();
                 for class in base_files() {
-                    for (constant, _) in &class.constants {
+                    for (constant, _) in class.constants() {
                         owners
                             .entry(constant.as_str().to_string())
                             .or_insert_with(|| class.name.0.as_str().to_string());
@@ -19559,7 +19555,7 @@ fn file_constant_owner(name: &str, app: &App, classes: ClassScope<'_>) -> Option
             .get(name)
             .cloned(),
         None => base_files()
-            .find(|class| class.constants.iter().any(|(constant, _)| constant.as_str() == name))
+            .find(|class| class.constants().any(|(constant, _)| constant.as_str() == name))
             .map(|class| class.name.0.as_str().to_string()),
     };
     in_base.or_else(|| {
@@ -19568,7 +19564,7 @@ fn file_constant_owner(name: &str, app: &App, classes: ClassScope<'_>) -> Option
             .iter()
             .copied()
             .filter(|class| class.is_file_constants())
-            .find(|class| class.constants.iter().any(|(constant, _)| constant.as_str() == name))
+            .find(|class| class.constants().any(|(constant, _)| constant.as_str() == name))
             .map(|class| class.name.0.as_str().to_string())
     })
 }
@@ -19691,7 +19687,7 @@ fn assigns_constant_path(path: &str, app: &App, classes: ClassScope<'_>) -> bool
     };
     library_classes_named(owner, app, classes)
         .into_iter()
-        .any(|lc| lc.constants.iter().any(|(c, _)| c.as_str() == leaf))
+        .any(|lc| lc.constants().any(|(c, _)| c.as_str() == leaf))
 }
 
 fn span_is_rooted(span: Span, app: &App) -> bool {
@@ -19947,7 +19943,7 @@ fn require_path_for_body_const(
         && self_name != "Object"
         && library_classes_named("Object", app, ClassScope::from_slice(&app.library_classes))
             .iter()
-            .any(|class| class.constants.iter().any(|(name, _)| name.as_str() == path[1]))
+            .any(|class| class.constants().any(|(name, _)| name.as_str() == path[1]))
     {
         return Some("app/models/object".to_string());
     }
@@ -20403,7 +20399,7 @@ fn reach_called_gems(app: &App, lc: &LibraryClass, e: &Expr, classes: ClassScope
 /// The source gem a class was compiled from (`tzinfo-2.0.6`), by its file's path under `source_gems/`.
 fn source_gem_dir(app: &App, c: &LibraryClass) -> Option<String> {
     let file = std::iter::once(c.parent_span.file)
-        .chain(c.constants.iter().map(|(_, value)| value.span.file))
+        .chain(c.constants().map(|(_, value)| value.span.file))
         .chain(c.methods.iter().map(|m| m.body.span.file))
         .find(|file| file.0 != 0)?;
     let path = app.source_path(file)?;
