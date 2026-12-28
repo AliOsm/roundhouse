@@ -15,3 +15,10 @@ fn a_bare_key_and_a_type_of_its_own_are_compared_as_rails_does() {
     run.assert_passes();
     assert!(run.stdout.contains(polymorphic_condition_values_app::KEYS_EXPECTED), "{}", run.stdout);
 }
+
+#[test]
+fn what_is_deleted_by_it_is_of_its_type() {
+    let run = polymorphic_condition_values_app::app().run_ruby(polymorphic_condition_values_app::FINDERS_SCRIPT);
+    run.assert_passes();
+    assert!(run.stdout.contains(polymorphic_condition_values_app::FINDERS_EXPECTED), "{}", run.stdout);
+}

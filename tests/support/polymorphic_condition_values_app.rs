@@ -58,6 +58,26 @@ typed_first
 bool 
 "##;
 
+pub const FINDERS_SCRIPT: &str = "FinderProbe.run\nputs \"probe passed\"\n";
+
+/// Each way to delete or find by the condition: from the model, an association and a chain.
+pub const FINDERS_EXPECTED: &str = r##"destroy_by d2,t
+delete_by d2,t
+through d2,t
+through_delete d2,t
+chain d2,t
+chain_one d2,t
+sole d
+chain_sole d
+through_find d true t
+rewhere d2
+rewhere_all d2
+update_all d2,t,zz
+merge t
+or d2,t
+unscope 1
+"##;
+
 pub fn app() -> emit_and_run::Overlay {
     emit_and_run::empty_app()
         .write(
@@ -107,6 +127,58 @@ end
             r##"class Yard < ApplicationRecord
   has_many :inspections
   has_many :depots
+end
+"##,
+        )
+        .write(
+            "app/models/finder_probe.rb",
+            r##"class FinderProbe
+  def self.left
+    Inspection.order(:result).pluck(:result).join(",")
+  end
+
+  def self.fill(t, d, d2, y)
+    Inspection.delete_all
+    Inspection.create!(result: "t", subject: t, yard_id: y.id)
+    Inspection.create!(result: "d", subject: d, yard_id: y.id)
+    Inspection.create!(result: "d2", subject: d2)
+  end
+
+  def self.run
+    t = Truck.create!(plate: "T1")
+    d = Depot.create!(name: "D1")
+    d2 = Depot.create!(name: "D2")
+    y = Yard.create!(name: "Y")
+    fill(t, d, d2, y)
+    Inspection.destroy_by(subject: [d])
+    puts "destroy_by #{left}"
+    fill(t, d, d2, y)
+    Inspection.delete_by(subject: Depot.where(name: "D1"))
+    puts "delete_by #{left}"
+    fill(t, d, d2, y)
+    y.inspections.destroy_by(subject: [d])
+    puts "through #{left}"
+    fill(t, d, d2, y)
+    y.inspections.delete_by(subject: [d])
+    puts "through_delete #{left}"
+    fill(t, d, d2, y)
+    Inspection.where(yard_id: y.id).destroy_by(subject: [d])
+    puts "chain #{left}"
+    fill(t, d, d2, y)
+    Inspection.where(yard_id: y.id).delete_by(subject: d)
+    puts "chain_one #{left}"
+    fill(t, d, d2, y)
+    puts "sole #{Inspection.find_sole_by(subject: [d]).result}"
+    puts "chain_sole #{Inspection.where(yard_id: y.id).find_sole_by(subject: [d]).result}"
+    puts "through_find #{y.inspections.find_by(subject: [d])&.result} #{y.inspections.exists?(subject: [t])} #{y.inspections.find_by!(subject: [t]).result}"
+    puts "rewhere #{Inspection.where(subject: [t]).rewhere(subject: [d2]).pluck(:result).join(",")}"
+    puts "rewhere_all #{Inspection.where(subject: [t, d]).rewhere(subject: d2).pluck(:result).join(",")}"
+    Inspection.where(subject: [d]).update_all(result: "zz")
+    puts "update_all #{left}"
+    puts "merge #{Inspection.where(yard_id: y.id).merge(Inspection.where(subject: [t])).pluck(:result).join(",")}"
+    puts "or #{Inspection.where(subject: [t]).or(Inspection.where(subject: [d2])).order(:result).pluck(:result).join(",")}"
+    puts "unscope #{Inspection.where(subject: [t]).unscope(where: :subject).count}"
+  end
 end
 "##,
         )

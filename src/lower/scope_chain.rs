@@ -6465,7 +6465,7 @@ fn lower_relation_args(
                             // of the app's own, whose key the switch would take: Rails asks for both.
                             let read_once = matches!(&*v.node, ExprNode::Send { .. });
                             if !(simple && one_record && !read_once && !targets.is_empty() && !written.contains(type_col))
-                                && matches!(canonical, "where" | "not" | "find_by" | "find_by!" | "exists?" | "rewhere")
+                                && matches!(canonical, "where" | "not" | "find_by" | "find_by!" | "find_sole_by" | "exists?" | "rewhere" | "destroy_by" | "delete_by")
                             {
                                 let value = std::mem::replace(v, syn(span, ExprNode::Lit { value: Literal::Nil }));
                                 *v = syn(span, ExprNode::Send {
