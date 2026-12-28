@@ -41,7 +41,7 @@ const FORMS: &[(&str, &str)] = &[
     ("inline_last", r##"<%= b.hidden_field :id if b.object.title == "a" %>"##),
     ("inline", r##"<%= b.hidden_field :id if b.object.title == "a" %><% n = 1 %>"##),
     ("rescued", r##"<% begin %>z<% if b.object.title == "a" %><%= b.hidden_field :id %><% end %><% rescue ArgumentError %>r<% end %><% n = 1 %>"##),
-    ("captured", r##"<% kept = capture do %>x<% end %><% if b.object.title == "a" %><%= b.hidden_field :id %><% end %>"##),
+    ("captured", r##"<% content_for :kept do %>x<% end %><% if b.object.title == "a" %><%= b.hidden_field :id %><% end %>"##),
 ];
 
 pub const SCRIPT: &str = r##"shelf = Shelf.create!(name: "s")
