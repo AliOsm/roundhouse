@@ -11830,8 +11830,8 @@ pub(crate) fn apply_fixture_memoization(lcs: &mut [LibraryClass]) {
     }
 }
 
-/// The lowered accessor shape — `<Model>.find(<literal id>)` and
-/// nothing else. `by_label` (an if/elsif chain) and `_fixtures_load!`
+/// The lowered accessor shape — `<Model>.find(<literal id>)`, or the
+/// id the loader kept for a row whose own is an ERB tag, and nothing else. `by_label` (an if/elsif chain) and `_fixtures_load!`
 /// (a Seq of inserts) both fail this, which is how the pass tells the
 /// three kinds of method in a fixture module apart without knowing
 /// their names.
@@ -11839,7 +11839,11 @@ fn is_fixture_lookup(body: &Expr) -> bool {
     matches!(&*body.node, ExprNode::Send { recv: Some(r), method, args, block: None, .. }
         if method.as_str() == "find"
             && args.len() == 1
-            && matches!(&*args[0].node, ExprNode::Lit { value: Literal::Int { .. } })
+            && match &*args[0].node {
+                ExprNode::Lit { value: Literal::Int { .. } } => true,
+                ExprNode::Ivar { name } => name.as_str().starts_with(crate::lower::fixture_to_library::ID_SLOT),
+                _ => false,
+            }
             && matches!(&*r.node, ExprNode::Const { .. }))
 }
 
