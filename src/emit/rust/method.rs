@@ -796,6 +796,9 @@ fn synthesize_default_body_if_empty(body: String, return_ty: Option<&Ty>) -> Str
 fn needs_generic_default(ty: &Ty) -> bool {
     match ty {
         Ty::TypeParam { .. } => true,
+        // Derived Default on an emitted class requires Default on its
+        // arguments. Box<Vec<T>> only needs Vec<T>: Default.
+        Ty::Class { args, .. } => args.iter().any(needs_generic_default),
         Ty::Tuple { elems } => elems.iter().any(needs_generic_default),
         _ => false,
     }

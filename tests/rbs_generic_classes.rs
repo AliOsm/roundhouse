@@ -985,16 +985,20 @@ fn generic_keys_borrow_even_when_missing_values_are_json_null() {
 }
 
 #[test]
-fn generic_tuple_defaults_require_only_the_elements_they_construct() {
+fn generic_defaults_require_only_the_elements_they_construct() {
     for (field, allowed) in [
         ("[T, String]", false),
         ("[String, [T, Integer]]", false),
+        ("Box[T]", false),
+        ("[String, Box[T]]", false),
+        ("Box[Array[T]]", true),
+        ("Box[T]?", true),
         ("[Array[T], T?]", true),
         ("Hash[String, T]", true),
     ] {
         let classes = parse_library_with_rbs(
-            b"class Slot\n def initialize; end\n def store(item); @item = item; end\nend",
-            &format!("class Slot[T]\n def initialize: () -> void\n def store: ({field} item) -> void\nend"),
+            b"class Box\n def initialize(item); @item=item; end\nend\nclass Slot\n def initialize; end\n def store(item); @item = item; end\nend",
+            &format!("class Box[T]\n def initialize: (T item) -> void\nend\nclass Slot[T]\n def initialize: () -> void\n def store: ({field} item) -> void\nend"),
             "slot.rb",
         ).unwrap();
         let result = rust::emit_library_classes(&classes);
