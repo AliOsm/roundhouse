@@ -22472,6 +22472,9 @@ mod rebuild_with_old_violations;
 #[path = "emit_and_run/first_or_create_held_list.rs"]
 mod first_or_create_held_list;
 
+#[path = "emit_and_run/class_first_or_create.rs"]
+mod class_first_or_create;
+
 #[path = "emit_and_run/unlisted_attributes.rs"]
 mod unlisted_attributes;
 

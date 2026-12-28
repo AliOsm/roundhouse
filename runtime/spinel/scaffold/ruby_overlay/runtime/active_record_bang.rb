@@ -164,6 +164,14 @@ module ActiveRecord
       all.first_or_initialize(attrs, &block)
     end
 
+    def self.first_or_create(attributes = nil, &block)
+      all.first_or_create(attributes, &block)
+    end
+
+    def self.first_or_create!(attributes = nil, &block)
+      all.first_or_create!(attributes, &block)
+    end
+
     def self.cache
       was = Db.query_cache_enabled?
       Db.query_cache_begin unless was

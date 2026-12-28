@@ -4319,6 +4319,7 @@ fn ends_scoped_body(name: &str, args: &[Expr], block: Option<&Expr>) -> bool {
 const SCOPED_TERMINALS: &[&str] = &[
     "sole", "pick", "take", "take!", "first!", "last!", "second", "second!", "third", "third!", "fourth", "fourth!", "fifth",
     "fifth!", "second_to_last!", "third_to_last!", "many?", "one?", "first_or_initialize",
+    "first_or_create", "first_or_create!",
 ];
 
 /// A call a block's own receiver answers (`[1, 2].instance_exec { take(1) }`), not the class the block is written in.

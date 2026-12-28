@@ -13456,6 +13456,27 @@ fn report_unsupported_bundled_constants(app: &App, target: BuildTarget) {
                 format!("a find-or-create through a scope, with a block, or with `!` is lowered for {target} only in statement position with literal or variable conditions"),
             );
         }
+        // `Model.first_or_create(!)`, and `first_or_initialize` given attributes or a block, are the CRuby and JRuby
+        // overlay's (`active_record_bang.rb`); Spinel's class answers a plain `first_or_initialize`.
+        if !matches!(target, "jruby" | "futamura")
+            && let crate::expr::ExprNode::Send { recv, method, args, block, .. } = &*expr.node
+            && matches!(method.as_str(), "first_or_create" | "first_or_create!" | "first_or_initialize")
+            && !(target == "spinel" && method.as_str() == "first_or_initialize" && args.is_empty() && block.is_none())
+            && match recv.as_ref().map(|r| (r.decisions & crate::expr::CLASS_OBJECT_VALUE != 0, r.ty.as_ref())) {
+                Some((true, Some(crate::ty::Ty::Class { id, .. }))) => !crate::analyze::source_class_method(app, id, method.as_str()),
+                Some(_) => false,
+                // No receiver says whose method it is: not reported where the app defines one of the name.
+                None => !app.models.iter().any(|m| m.methods().any(|m| m.name == *method))
+                    && !app.library_classes.iter().any(|c| c.methods().any(|m| m.name == *method)),
+            }
+        {
+            emit::diagnostics::report_unsupported(
+                expr.span,
+                target,
+                "first_or_create on a model class",
+                format!("`{}` called on the class is the Ruby runtime's; the {target} runtime ships none", method.as_str()),
+            );
+        }
         // `translate_site` / `translate_runtime` are reported with their call (`report_i18n_table_sites`).
         if let crate::expr::ExprNode::Send { recv: Some(recv), method, .. } = &*expr.node
             && matches!(&*recv.node, crate::expr::ExprNode::Const { path } if path.iter().map(|s| s.as_str()).skip_while(|s| s.is_empty()).eq(["I18n"]))
