@@ -7514,6 +7514,7 @@ fn reads_self(e: &Expr) -> bool {
             | ExprNode::Send { recv: None, .. }
             | ExprNode::Return { .. }
             | ExprNode::Next { .. }
+            | ExprNode::Break { .. }
             | ExprNode::MultiAssign { .. }
             | ExprNode::Assign { target: crate::expr::LValue::Ivar { .. }, .. }
             | ExprNode::OpAssign { target: crate::expr::LValue::Ivar { .. }, .. }

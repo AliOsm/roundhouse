@@ -4538,7 +4538,12 @@ fn pushed_records(arg: &Expr) -> Option<Expr> {
             let mut elements = Vec::new();
             flat(arg, &mut elements);
             let elem = elements.first().and_then(|e| e.ty.clone());
+            // `push(first, more)`: an element that is a list itself, or may be, gives its records.
+            let nested = elements.iter().any(|e| !matches!(e.ty.as_ref().map(Ty::peel_nilable), Some(Ty::Class { .. })));
             let mut list = Expr::new(arg.span, ExprNode::Array { elements, style: style.clone() });
+            if nested {
+                return Some(syn(arg.span, ExprNode::Send { recv: Some(list), method: Symbol::from("flatten"), args: vec![], block: None, parenthesized: false }));
+            }
             if let Some(elem) = elem {
                 list.ty = Some(Ty::Array { elem: elem.into() });
             }

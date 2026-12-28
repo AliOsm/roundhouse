@@ -494,3 +494,33 @@ pub fn ruby_only_app() -> emit_and_run::Overlay {
 end
 "##)
 }
+
+/// A list beside a record in one push, whose records are added one by one.
+pub const PUSHED_EXPECTED: &str = r##"before "1" false false 0; after 1 true true 1; before "2" false false 1; after 2 true true 2; before "3" false false 2; after 3 true true 3
+before "4" false false 3; after 4 true true 4; before "5" false false 4; after 5 true true 5
+before "6" false false 5; after 6 true true 6; before "7" false false 6; after 7 true true 7
+before "8" false false 0; after 8 false true 1; before "9" false false 1; after 9 false true 2
+["8", "9"]
+["1", "2", "3", "4", "5", "6", "7"]
+"##;
+
+pub fn pushed_app() -> emit_and_run::Overlay {
+    near_app().write("app/models/probe.rb", r##"class Probe
+  def self.run
+    p = Playlist.create!(name: "a")
+    first = Track.new(title: "1")
+    more = [Track.new(title: "2"), Track.new(title: "3")]
+    p.tracks.push(first, more)
+    puts p.drain
+    p.tracks.concat(Track.new(title: "4"), [Track.new(title: "5")])
+    puts p.drain
+    p.tracks << [Track.new(title: "6"), Track.new(title: "7")]
+    puts p.drain
+    q = Playlist.new(name: "q")
+    q.tracks.push(Track.new(title: "8"), [Track.new(title: "9")])
+    puts q.drain, q.tracks.map(&:title).inspect
+    puts Track.order(:id).map(&:title).inspect
+  end
+end
+"##)
+}

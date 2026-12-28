@@ -18,6 +18,13 @@ fn a_list_and_a_scoped_add_are_as_rails() {
 }
 
 #[test]
+fn a_list_beside_a_record_is_added_record_by_record() {
+    let run = has_many_before_after_add_app::pushed_app().run_ruby(has_many_before_after_add_app::SCRIPT);
+    run.assert_passes();
+    assert!(run.stdout.contains(has_many_before_after_add_app::PUSHED_EXPECTED), "{}", run.stdout);
+}
+
+#[test]
 fn a_controllers_add_runs_them_too() {
     for create in [
         "@comment = @article.comments.build(comment_params)\n    if @comment.save",
@@ -71,6 +78,7 @@ fn a_handler_it_cannot_carry_is_reported() {
         "->(_owner, comment) { @last = comment }",
         "->(_owner, comment) { prefix = comment.body }",
         "->(_owner, comment) { next if comment.body.nil?; comment.body = \"x\" }",
+        "->(_owner, comment) { break if comment.body.nil?; comment.body = \"x\" }",
     ] {
         assert_eq!(written(&format!("before_add: {handler}")), ["before_add:"], "{handler}");
     }

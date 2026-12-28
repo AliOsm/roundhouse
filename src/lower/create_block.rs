@@ -130,6 +130,18 @@ fn residue(expr: &Expr, reason: &str) -> Diagnostic {
     )
 }
 
+fn assigns(body: &Expr, owner: &Expr) -> bool {
+    use crate::expr::LValue;
+    let mut found = match (&*body.node, &*owner.node) {
+        (ExprNode::Assign { target: LValue::Var { name, .. }, .. } | ExprNode::OpAssign { target: LValue::Var { name, .. }, .. }, ExprNode::Var { name: own, .. }) => name == own,
+        (ExprNode::Assign { target: LValue::Ivar { name, .. }, .. } | ExprNode::OpAssign { target: LValue::Ivar { name, .. }, .. }, ExprNode::Ivar { name: own, .. }) => name == own,
+        (ExprNode::MultiAssign { .. }, ExprNode::Var { .. } | ExprNode::Ivar { .. }) => true,
+        _ => false,
+    };
+    body.node.for_each_child(&mut |c| found = found || assigns(c, owner));
+    found
+}
+
 fn rewrite_create_block(
     expr: &mut Expr,
     models: &crate::det::HashSet<crate::ident::ClassId>,
@@ -195,6 +207,13 @@ fn rewrite_create_block(
     );
     if !matches {
         diags.push(residue(expr, "block is not a single-param lambda"));
+        return;
+    }
+    if let ExprNode::Send { recv: Some(recv), block: Some(block), .. } = &*expr.node
+        && let Some((owner, _)) = adder(recv)
+        && assigns(block, &owner)
+    {
+        diags.push(residue(expr, "the block assigns the association's owner, which the save after it reads"));
         return;
     }
     // Inlined, the record would be added where it is built: with no type for its owner, nothing can add it after the block.
