@@ -702,6 +702,31 @@ module ActiveJob
       ActiveJob::PERFORMED_CRUBY.clear
       nil
     end
+
+    def assert_performed_jobs(count, only: [], except: [], &block)
+      only_names = Array(only).map { |j| j.is_a?(Module) ? j.name.to_s : j.to_s }
+      except_names = Array(except).map { |j| j.is_a?(Module) ? j.name.to_s : j.to_s }
+      before = 0
+      if block
+        before = ActiveJob::PERFORMED_CRUBY.length
+        perform_enqueued_jobs(only: only_names, &block)
+      end
+      slice = ActiveJob::PERFORMED_CRUBY[before..] || []
+      matching = slice.select do |entry|
+        cls = entry["job_class"] || (entry[:job].is_a?(Module) ? entry[:job].name : entry[:job])
+        cls_name = cls.to_s
+        (only_names.empty? || only_names.include?(cls_name)) && !except_names.include?(cls_name)
+      end
+      actual = matching.length
+      return if actual == count
+      raise(Minitest::Assertion,
+            "assert_performed_jobs failed: expected #{count} " \
+            "job(s)#{only_names.empty? ? "" : " of #{only_names.join(", ")}"}, got #{actual}")
+    end
+
+    def assert_no_performed_jobs(only: [], except: [], &block)
+      assert_performed_jobs(0, only: only, except: except, &block)
+    end
   end
 end
 
