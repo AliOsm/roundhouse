@@ -198,6 +198,7 @@ fn app_calls(target: roundhouse::project::BuildTarget) -> String {
     for (name, param, input, output) in [
         ("Named", "item:", "item: T", "T"),
         ("Names", "item", "Array[T] item", "Array[T]"),
+        ("Scores", "item", "Array[T?] item", "Array[T?]"),
         (
             "IndexBox",
             "item",
@@ -228,6 +229,7 @@ fn app_calls(target: roundhouse::project::BuildTarget) -> String {
         r#"
 class Article < ActiveRecord::Base
   def self.probe_keyword; Named.new(item: 42).item; end
+  def self.probe_scores; Scores.new([1, nil]).item; end
   def self.probe_array; Names.new(["a", "b"]).item; end
   def self.probe_map; IndexBox.new({"a" => "x"}).item; end
   def self.probe_optional; Maybe.new(42).item; end
@@ -258,7 +260,7 @@ end
                 code += "\n}\n";
             }
         } else if path.contains("/models/")
-            && ["Named", "Names", "IndexBox", "Maybe", "Twin"]
+            && ["Named", "Names", "Scores", "IndexBox", "Maybe", "Twin"]
                 .iter()
                 .any(|name| body.contains(&format!(" {name}<T>")))
         {
@@ -305,6 +307,7 @@ struct Article { id: i64 }
 fn main() {
     assert_eq!(Lookup::<i64>::default().lookup(std::collections::HashMap::from([(1, "one".into())]), 1).as_deref(), Some("one"));
     assert_eq!(probe_keyword(), 42);
+    assert_eq!(probe_scores(), [Some(1), None]);
     assert_eq!(probe_array(), ["a", "b"]);
     assert_eq!(probe_map()["a"], "x");
     assert_eq!(probe_optional(), Some(42));
@@ -373,6 +376,7 @@ end
 class Article(val id: Long)
 fun main() {
     check(probeKeyword() == 42L)
+    check(probeScores() == listOf(1L, null))
     check(probeArray() == listOf("a", "b"))
     check(probeMap()["a"] == "x")
     check(probeOptional() == 42L)
@@ -702,6 +706,9 @@ class Use
   def self.run
     Child.make.child_only
   end
+  def self.inherited_memo
+    Child.make.memo
+  end
 end
 "#;
     let sig = r#"
@@ -718,6 +725,7 @@ class Child < Box[Integer]
 end
 class Use
   def self.run: () -> Integer
+  def self.inherited_memo: () -> untyped
 end
 "#;
     let classes = parse_library_with_rbs(source, sig, "factory.rb").unwrap();
@@ -735,16 +743,20 @@ end
     assert_eq!(body("make"), &Ty::SelfInstance);
     assert_eq!(print_ty(body("read")), "String?");
     assert_eq!(classes[2].methods[0].body.ty, Some(Ty::Int));
+    assert_eq!(classes[2].methods[1].body.ty, Some(Ty::Untyped));
 }
 
 #[test]
 fn receiver_sides_with_the_same_name_retain_their_own_signatures() {
-    let classes = parse_library_with_rbs(
-        b"class Box\n def value\n @value\n end\n def self.value\n 1\n end\nend",
-        "class Box[T]\n def value: () -> T\n def self.value: () -> Integer\nend",
-        "box.rb",
-    )
-    .unwrap();
+    let source = b"class Box\n def value\n @value\n end\n def self.value\n 1\n end\nend";
+    let sig = "class Box[T]\n def value: () -> T\n def self.value: () -> Integer\nend";
+    let dir = box_app("receiver-sides");
+    std::fs::write(dir.join("lib/box.rb"), source).unwrap();
+    std::fs::write(dir.join("sig/box.rbs"), sig).unwrap();
+    let app = roundhouse::ingest::ingest_app(&dir).unwrap();
+    let signature = &app.rbs_signatures[&ClassId("Box".into())][&Symbol::from("value")];
+    assert!(matches!(signature, Ty::Fn(sig) if matches!(sig.ret.as_ref(), Ty::TypeParam { .. })));
+    let classes = parse_library_with_rbs(source, sig, "box.rb").unwrap();
     let methods = &classes[0].methods;
     assert!(
         matches!(&methods[0].signature, Some(Ty::Fn(sig)) if matches!(sig.ret.as_ref(), Ty::TypeParam { .. }))

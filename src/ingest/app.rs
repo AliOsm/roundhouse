@@ -3957,38 +3957,25 @@ end
                 }
                 let Some(source) = read_to_string_or_ledger(vfs, &entry)? else { continue };
                 let path_str = entry.display().to_string();
-                let (parsed, spellings) = crate::rbs::collect_spellings(|| crate::rbs::parse_app_signatures(&source));
+                let (parsed, spellings) = crate::rbs::collect_spellings(|| crate::rbs::parse_sidecar(&source, None));
                 let parsed = parsed.map_err(|message| {
                     IngestError::Parse {
                         file: path_str.clone(),
                         message,
                     }
                 });
-                if let Some(mut sigs) = unwrap_or_record(parsed)? {
-                    // The shared sidecar table has one slot per name. For a generic
-                    // class keep its instance contract there (for substitution),
-                    // and attach a colliding singleton signature to its own def.
-                    let mut sides = None;
-                    let generic: HashSet<_> = sigs.iter().filter(|(_, methods)| methods.values().any(|ty| ty.contains_class_param()))
-                        .map(|(owner, _)| owner.clone()).collect();
-                    if !generic.is_empty() {
-                        for class in app.library_classes.iter_mut().filter(|class| generic.contains(&class.name)) {
-                            let Some(methods) = sigs.get_mut(&class.name) else { continue };
+                if let Some(sidecar) = unwrap_or_record(parsed)? {
+                    if !sidecar.generic_singletons.is_empty() {
+                        for class in &mut app.library_classes {
+                            let Some(sigs) = sidecar.generic_singletons.get(&class.name) else { continue };
                             for method in class.methods.iter_mut().filter(|m| m.receiver == MethodReceiver::Class) {
-                                if !methods.contains_key(&method.name) { continue; }
-                                let (instances, singletons) = sides.get_or_insert_with(|| (
-                                    crate::rbs::parse_signatures_on(&source, Some(MethodReceiver::Instance)).unwrap_or_default(),
-                                    crate::rbs::parse_signatures_on(&source, Some(MethodReceiver::Class)).unwrap_or_default(),
-                                ));
-                                if let Some(sig) = instances.get(&class.name).and_then(|m| m.get(&method.name))
-                                    && let Some(other) = singletons.get(&class.name).and_then(|m| m.get(&method.name))
-                                {
-                                    methods.insert(method.name.clone(), sig.clone());
-                                    method.signature = Some(other.clone());
+                                if let Some(sig) = sigs.get(&method.name) {
+                                    method.signature = Some(sig.clone());
                                 }
                             }
                         }
                     }
+                    let sigs = sidecar.methods;
                     let instance = crate::rbs::parse_unambiguous_instance_method_names(&source).unwrap_or_default();
                     for (class_id, methods) in sigs {
                         // This file's word on each method wins, so it also says which side it was declared on.

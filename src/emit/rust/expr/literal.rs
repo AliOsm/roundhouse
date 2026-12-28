@@ -190,7 +190,10 @@ pub(super) fn emit_array(elements: &[Expr], ty: Option<&crate::ty::Ty>) -> Strin
 /// Generic arguments own their strings, including inside nested arrays.
 /// Share the normal array renderer for optional and mixed elements.
 pub(super) fn emit_owned_array(elements: &[Expr], ty: Option<&crate::ty::Ty>, param: &crate::ty::Ty) -> String {
-    render_array(elements, ty, None, &|e| coerce_arg_for_param_ty(e, param))
+    // An explicit T? already wraps each argument in coerce_arg_for_param_ty.
+    // Only infer optionality from the literal for an unconstrained element.
+    let optional = super::util::is_option_ty(param).then(|| param.clone());
+    render_array(elements, ty, optional, &|e| coerce_arg_for_param_ty(e, param))
 }
 
 fn render_array(

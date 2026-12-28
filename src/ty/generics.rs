@@ -39,6 +39,23 @@ impl Ty {
         Some(binder)
     }
 
+    /// An inherited signature can still contain the ancestor's parameters.
+    /// Until superclass arguments are projected, the receiver cannot bind
+    /// those slots. Keep late-bound instance returns on the actual receiver.
+    pub(crate) fn subst_receiver(&self, owner: &ClassId, receiver: &Ty) -> Ty {
+        let applied = self.subst_self(receiver);
+        if matches!(receiver, Ty::Class { id, .. } if id != owner)
+            && self.class_binder(owner).is_some()
+        {
+            applied.subst_self(&Ty::Class {
+                id: owner.clone(),
+                args: Default::default(),
+            })
+        } else {
+            applied
+        }
+    }
+
     pub(crate) fn contains_class_param(&self) -> bool {
         self.find_type(&|ty| matches!(ty, Ty::TypeParam { .. }))
             .is_some()

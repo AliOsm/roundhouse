@@ -1544,11 +1544,11 @@ impl<'a> BodyTyper<'a> {
                                         Some(
                                             params
                                                 .iter()
-                                                .map(|p| p.ty.subst_self(self_ty))
+                                                .map(|p| p.ty.subst_receiver(&cid, self_ty))
                                                 .collect(),
                                         )
                                     },
-                                    _ => Some(vec![block_ty.subst_self(self_ty)]),
+                                    _ => Some(vec![block_ty.subst_receiver(&cid, self_ty)]),
                                 },
                                 _ => None,
                             };
@@ -2542,7 +2542,7 @@ impl<'a> BodyTyper<'a> {
                             // Same substitution as dispatch, against the
                             // receiver's class: `try(:instance)` on a
                             // subclass answers the subclass.
-                            let ty = ty.subst_self(&Ty::Class { id: id.clone(), args: args.clone() });
+                            let ty = ty.subst_receiver(&cid, &Ty::Class { id: id.clone(), args: args.clone() });
                             return union_of(unwrap_fn_ret(&ty), Ty::Nil);
                         }
                         depth += 1;
@@ -3243,7 +3243,7 @@ impl<'a> BodyTyper<'a> {
                     // kwargs-flip checks see a concrete type.
                     // Not the ancestor's own class either: an inherited scope or finder answers the receiver's (`User.active` is a `Relation[User]`).
                     let subst = |ty: &Ty| {
-                        let ty = ty.subst_self(&Ty::Class { id: id.clone(), args: args.clone() });
+                        let ty = ty.subst_receiver(&cid, &Ty::Class { id: id.clone(), args: args.clone() });
                         let receiver_is_model = self.classes().get(id).is_some_and(|c| c.table.is_some())
                             || (method.as_str() == "new" && ClassInfo::active_record_class(self.classes(), id)
                                 && !self.source_class_side(id, method) && !matches!(ty, Ty::Fn { .. }));
@@ -4433,7 +4433,7 @@ impl<'a> BodyTyper<'a> {
             for ty in cls.instance_methods.values() {
                 // `-> self` on an ancestor answers the receiver, not
                 // the ancestor — substitute before the return is read.
-                let r = unwrap_fn_ret(&ty.subst_self(recv_ty));
+                let r = unwrap_fn_ret(&ty.subst_receiver(&cid, recv_ty));
                 // A single gradual method makes the dynamic union
                 // gradual — bail early with the absorbing type.
                 if matches!(r, Ty::Untyped) {

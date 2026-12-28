@@ -90,16 +90,34 @@ pub fn parse_signatures_on(
     source: &str,
     side: Option<MethodReceiver>,
 ) -> Result<crate::det::HashMap<ClassId, crate::det::HashMap<Symbol, Ty>>, String> {
+    Ok(parse_sidecar(source, side)?.methods)
+}
+
+type MethodTable = crate::det::HashMap<ClassId, crate::det::HashMap<Symbol, Ty>>;
+
+#[derive(Default)]
+pub(crate) struct Sidecar {
+    pub methods: MethodTable,
+    pub generic_singletons: MethodTable,
+}
+
+/// Preserve both contracts when a generic instance and its class answer
+/// the same name. The shared lookup table needs the instance for substitution.
+pub(crate) fn parse_sidecar(source: &str, side: Option<MethodReceiver>) -> Result<Sidecar, String> {
     let signature = parse(source)?;
-    let mut out: crate::det::HashMap<ClassId, crate::det::HashMap<Symbol, Ty>> =
-        crate::det::HashMap::default();
+    let mut out = Sidecar::default();
     let decls: Vec<Node<'_>> = signature.declarations().iter().collect();
     let top_aliases = resolve_aliases(&decls, None, &AliasTable::default());
 
     for decl in decls {
         walk_decl(&decl, None, &top_aliases, side, &mut out)?;
     }
-
+    for (owner, singleton) in &out.generic_singletons {
+        let methods = out.methods.entry(owner.clone()).or_default();
+        for (name, ty) in singleton {
+            methods.entry(name.clone()).or_insert_with(|| ty.clone());
+        }
+    }
     Ok(out)
 }
 
@@ -314,7 +332,7 @@ fn walk_decl(
     parent: Option<(&str, bool)>,
     aliases: &AliasTable,
     side: Option<MethodReceiver>,
-    out: &mut crate::det::HashMap<ClassId, crate::det::HashMap<Symbol, Ty>>,
+    out: &mut Sidecar,
 ) -> Result<(), String> {
     let (parent, nesting_matches) = parent.map_or((None, true), |(name, matches)| (Some(name), matches));
     match decl {
@@ -414,7 +432,7 @@ fn collect_class_methods<'a, I: Iterator<Item = Node<'a>>>(
     nesting_matches: bool,
     outer: &AliasTable,
     side: Option<MethodReceiver>,
-    out: &mut crate::det::HashMap<ClassId, crate::det::HashMap<Symbol, Ty>>,
+    out: &mut Sidecar,
 ) -> Result<(), String> {
     let class_id = ClassId(Symbol::new(class_name));
     let members: Vec<Node<'a>> = members.collect();
@@ -430,7 +448,12 @@ fn collect_class_methods<'a, I: Iterator<Item = Node<'a>>>(
                 let name = Symbol::new(method.name().as_str());
                 let (ty, spelled) = spelled(|| method_signature_ty(binder.as_ref(), &method, Some(class_name), aliases));
                 file_spellings(&class_id, &name, spelled, nesting_matches);
-                out.entry(class_id.clone()).or_default().insert(name, ty?);
+                let table = if side.is_none() && on_class && binder.is_some() {
+                    &mut out.generic_singletons
+                } else {
+                    &mut out.methods
+                };
+                table.entry(class_id.clone()).or_default().insert(name, ty?);
             }
             // Nested class/module inside this one — recurse with the
             // combined namespace.
