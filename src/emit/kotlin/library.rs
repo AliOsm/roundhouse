@@ -434,13 +434,18 @@ pub fn emit_library_class(lc: &LibraryClass) -> String {
     // temporal computed getters), so a `self.x` zero-arg send in a body
     // emits as a property read; everything else gets `()`. Active for the
     // rest of this function's method emit.
-    let instance_props: HashSet<String> = prop_types
+    let mut instance_props: HashSet<String> = prop_types
         .keys()
         .chain(body_ivars.keys())
         .chain(temporal_names.iter())
         .chain(inherited_props.iter())
         .cloned()
         .collect();
+    // A real zero-argument method can share its name with an ivar.
+    // Only the ivar read uses field syntax in that case.
+    for method in instance_method_names(lc) {
+        instance_props.remove(&method);
+    }
     set_instance_props(instance_props);
     // Column scalar types, so a `self.<col> = row[k]`/`attrs[k]` write
     // coerces the untyped value to the property's type — plus inferred

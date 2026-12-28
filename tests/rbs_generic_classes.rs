@@ -250,6 +250,19 @@ fn application_sidecar_supplies_the_generic_library_and_model_call() {
         .unwrap();
     assert_eq!(method.body.ty, Some(Ty::Int));
     use roundhouse::project::{BuildTarget, target_files};
+    // Both TypeScript backends already emitted the unparameterized
+    // class. Parsing its binder must preserve the gradual field type.
+    for target in [BuildTarget::Typescript, BuildTarget::TypescriptWorker] {
+        let (files, diagnostics) =
+            roundhouse::emit::diagnostics::scope(|| target_files(&app, &dir, target).unwrap());
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        let boxed = &files
+            .iter()
+            .find(|(name, _)| name.ends_with("app/models/box.ts"))
+            .unwrap()
+            .1;
+        assert!(boxed.contains("value: any"), "{boxed}");
+    }
     for (target, path, declaration, caller, signature) in [
         (
             BuildTarget::Rust,
