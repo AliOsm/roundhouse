@@ -392,7 +392,8 @@ pub(crate) fn unflatten_test_helpers(app: &mut App) {
             a.decisions & crate::expr::ERASED_KEYWORD_SPLAT != 0
                 || matches!(
                     &*a.node,
-                    ExprNode::KeywordSplat { .. }
+                    ExprNode::Splat { .. }
+                        | ExprNode::KeywordSplat { .. }
                         | ExprNode::ForwardKeywords
                         | ExprNode::ForwardKeywordsWithPairs { .. }
                         | ExprNode::ForwardArgs
