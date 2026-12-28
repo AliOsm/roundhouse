@@ -22,3 +22,10 @@ fn what_is_deleted_by_it_is_of_its_type() {
     run.assert_passes();
     assert!(run.stdout.contains(polymorphic_condition_values_app::FINDERS_EXPECTED), "{}", run.stdout);
 }
+
+#[test]
+fn its_type_and_its_key_are_replaced_apart() {
+    let run = polymorphic_condition_values_app::app().run_ruby(polymorphic_condition_values_app::MERGES_SCRIPT);
+    run.assert_passes();
+    assert!(run.stdout.contains(polymorphic_condition_values_app::MERGES_EXPECTED), "{}", run.stdout);
+}

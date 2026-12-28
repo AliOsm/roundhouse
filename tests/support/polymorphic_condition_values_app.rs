@@ -84,6 +84,26 @@ rewhere_yard d2
 only_find d
 "##;
 
+pub const MERGES_SCRIPT: &str = "MergeProbe.run\nputs \"probe passed\"\n";
+
+/// The type and the key are a condition each: what `merge`, `rewhere` and `unscope` replace or take out, and a range.
+pub const MERGES_EXPECTED: &str = r##"merge d2
+merge_type d2
+merge_key d2
+merge_column d2
+merge_into d
+rewhere_key t
+rewhere_record d
+unscope_key d,d2,t
+unscope_one d,d2
+unscope_type d,t
+unscope_both d,d2,t
+range d,d2,t
+range_list d,t
+endless d2
+range_build nil
+"##;
+
 pub fn app() -> emit_and_run::Overlay {
     emit_and_run::empty_app()
         .write(
@@ -195,6 +215,47 @@ end
 
   def self.only(thing)
     Inspection.find_by!(subject: thing).result
+  end
+end
+"##,
+        )
+        .write(
+            "app/models/merge_probe.rb",
+            r##"class MergeProbe
+  def self.names(rel)
+    rel.order(:result).pluck(:result).join(",")
+  end
+
+  def self.show(label)
+    puts "#{label} #{yield}"
+  rescue StandardError => e
+    puts "#{label} raised #{e.class}"
+  end
+
+  def self.run
+    t = Truck.create!(plate: "T1")
+    d = Depot.create!(name: "D1")
+    d2 = Depot.create!(name: "D2")
+    Inspection.create!(result: "t", subject: t)
+    Inspection.create!(result: "d", subject: d)
+    Inspection.create!(result: "d2", subject: d2)
+    show("merge") { names(Inspection.where(subject: [d]).merge(Inspection.where(subject: [d2]))) }
+    show("merge_type") { names(Inspection.where(subject: [t]).merge(Inspection.where(subject: [d2]))) }
+    show("merge_key") { names(Inspection.where(subject: [d]).merge(Inspection.where(subject: [2]))) }
+    show("merge_column") { names(Inspection.where(subject: [d]).merge(Inspection.where(subject_id: 2))) }
+    show("merge_into") { names(Inspection.where(subject_type: "Vehicle").merge(Inspection.where(subject: [d]))) }
+    show("rewhere_key") { names(Inspection.where(subject_type: "Vehicle").rewhere(subject: [1])) }
+    show("rewhere_record") { names(Inspection.where(subject_type: "Vehicle").rewhere(subject: [d])) }
+    show("unscope_key") { names(Inspection.where(subject: [1]).unscope(where: :subject_id)) }
+    show("unscope_one") { names(Inspection.where(subject: [d]).unscope(where: :subject_id)) }
+    show("unscope_type") { names(Inspection.where(subject: [d]).unscope(where: :subject_type)) }
+    show("unscope_both") { names(Inspection.where(subject: [d]).unscope(where: [:subject_type, :subject_id])) }
+    range = (1..2)
+    show("range") { names(Inspection.where(subject: range)) }
+    show("range_list") { names(Inspection.where(subject: [1..1])) }
+    open = (2..)
+    show("endless") { names(Inspection.where(subject: open)) }
+    show("range_build") { Inspection.where(subject: [1..3]).build({}).subject_id.inspect }
   end
 end
 "##,

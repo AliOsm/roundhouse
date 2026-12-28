@@ -910,9 +910,9 @@ fn untyped_subexpressions_baseline() {
     // Measured 1998 with `polymorphic_predicate` and `polymorphic_type_of` (active_record/relation.rb), +23: the blog has no
     // polymorphic association, so the condition is unseeded here; relation.rbs types it for the RBS-paired gate.
     // Together: 2004.
-    // Measured 2050 with the condition's `records` and what a build takes of them (active_record/relation.rb), +46: the blog
+    // Measured 2057 with the condition's `records`, its two columns and what a build takes of them (active_record/relation.rb), +53: the blog
     // has no polymorphic association, so each is unseeded here; relation.rbs types them for the RBS-paired gate.
-    const CEILING: usize = 2050;
+    const CEILING: usize = 2057;
     assert!(
         existing_untyped <= CEILING && like_untyped <= LIKE_CEILING,
         "{} untyped sub-expressions on spinel-blog runtime — exceeds ledger: \

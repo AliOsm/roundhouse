@@ -189,7 +189,7 @@ module ActiveRecord
 
     # What a value other than a relation holds: a list's members, or the one record, key or nil.
     def records
-      return [@value] if @value.nil? || @value.is_a?(Base) || @value.is_a?(String) || @value.is_a?(Integer) || @value.is_a?(Symbol)
+      return [@value] if @value.nil? || @value.is_a?(Base) || @value.is_a?(String) || @value.is_a?(Integer) || @value.is_a?(Symbol) || @value.is_a?(Range)
       return @value if @value.is_a?(Array)
       @value.respond_to?(:to_a) ? @value.to_a : [@value]
     end
@@ -766,6 +766,14 @@ module ActiveRecord
               one[key] = nested
               add_condition(one, args, false)
             end
+          elsif value.is_a?(PolymorphicCondition)
+            by_column = polymorphic_columns(key.to_s, value)
+            if by_column.empty?
+              one = {}
+              one[key] = value
+              by_column << one
+            end
+            by_column.each { |one| add_condition(one, args, false) }
           else
             one = {}
             one[key] = value
@@ -828,7 +836,7 @@ module ActiveRecord
           records = val.records
           types = records.map { |record| polymorphic_type_of(record) }.uniq
           @scope_attributes = @scope_attributes.merge({ val.type_column.to_sym => types[0] }) if types.length == 1 && types[0] != ""
-          next if records.length != 1 || records[0].is_a?(Relation)
+          next if records.length != 1 || records[0].is_a?(Relation) || records[0].is_a?(Range)
           one = records[0]
           @scope_attributes = @scope_attributes.merge({ name.to_sym => one.is_a?(Base) ? one._primary_key_value : one })
           next
@@ -5549,7 +5557,7 @@ module ActiveRecord
         else
           parts << column_predicate(key.to_s, val)
           @hash_columns << hash_column_name(key.to_s)
-          @hash_columns << val.type_column if val.is_a?(PolymorphicCondition)
+          @hash_columns << val.type_column if val.is_a?(PolymorphicCondition) && !(val.value.is_a?(Relation) ? [val.value] : val.records).all? { |one| polymorphic_type_of(one) == "" }
         end
       end
       parts.join(" AND ")
@@ -5843,6 +5851,19 @@ module ActiveRecord
         parts << (name == "" ? list_predicate(col, qcol, keys) : "(#{type} = #{bind_literal(name)} AND #{list_predicate(col, qcol, keys)})")
       end
       "(#{parts.join(" OR ")})"
+    end
+
+    # The condition as one on each column, as Rails keeps them: a merge replaces, and `unscope` takes out, one of the two.
+    # None where the records are of several types, whose columns stand together.
+    def polymorphic_columns(key, condition)
+      value = condition.value
+      records = value.is_a?(Relation) ? [value] : condition.records
+      types = records.map { |record| polymorphic_type_of(record) }.uniq
+      return [] if types.length > 1 || (records.length > 1 && records.any? { |record| record.is_a?(Relation) })
+      keys = records.length == 1 ? records[0] : records
+      of_key = { key.to_sym => keys }
+      return [of_key] if types.empty? || types[0] == ""
+      [{ condition.type_column.to_sym => types[0] }, of_key]
     end
 
     def polymorphic_type

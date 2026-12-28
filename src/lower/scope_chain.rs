@@ -6462,7 +6462,8 @@ fn lower_relation_args(
                             }
                             // Not the key alone: a list's or a called value's rows of the other types would match too. Not the
                             // switch either for a value that may be a list. A build from the conditions reads the record itself.
-                            let one_record = matches!(v.ty.as_ref().map(|t| t.clone().strip_nil()), Some(crate::ty::Ty::Class { .. }));
+                            let one_record = matches!(v.ty.as_ref().map(|t| t.clone().strip_nil()), Some(crate::ty::Ty::Class { id, .. })
+                                if targets.contains(&id) || ctx.models.contains(&id));
                             // Nor a call, which the switch would make once for each place it reads the value; nor beside a type
                             // of the app's own, whose key the switch would take: Rails asks for both.
                             let read_once = matches!(&*v.node, ExprNode::Send { .. });
