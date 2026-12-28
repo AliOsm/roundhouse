@@ -1299,7 +1299,7 @@ impl<'a> BodyTyper<'a> {
         }
         if matches!(recv_ty, Ty::Class { id, .. } if id.0.as_str() == PARAM_VALUE) {
             return match method.as_str() {
-                "each_with_index" | "each_with_object" => Some(vec![param_value_ty(), Ty::Int]),
+                "each_with_index" | "with_index" | "each_with_object" => Some(vec![param_value_ty(), Ty::Int]),
                 "each" | "each_pair" | "map" | "collect" | "flat_map" | "filter_map" | "select"
                 | "filter" | "reject" | "any?" | "all?" | "none?" | "count" | "find" | "detect"
                 | "each_value" | "each_key" | "sort_by" | "group_by" | "partition" | "sum" => {
@@ -6505,6 +6505,7 @@ fn param_value_method(method: &Symbol, block_ret: Option<&Ty>) -> Option<Ty> {
         "map" | "collect" | "flat_map" | "filter_map" => {
             Ty::Array { elem: std::sync::Arc::new(block_ret.cloned().unwrap_or(Ty::Untyped)) }
         }
+        "map!" | "collect!" if block_ret.is_some() => Ty::Array { elem: std::sync::Arc::new(block_ret.cloned().unwrap_or(Ty::Untyped)) },
         "keys" => Ty::Array { elem: std::sync::Arc::new(Ty::Str) },
         "values" | "to_a" => Ty::Array { elem: std::sync::Arc::new(pv()) },
         "size" | "length" | "count" | "to_i" => Ty::Int,
@@ -6514,6 +6515,14 @@ fn param_value_method(method: &Symbol, block_ret: Option<&Ty>) -> Option<Ty> {
         "to_s" | "join" => Ty::Str,
         "to_sym" => Ty::Sym,
         "tap" | "dup" | "freeze" | "compact_blank" => pv(),
+        // Not `select!`/`reject!`: Rails' Parameters answer themselves where the Hash emitted for them answers nil.
+        "keep_if" | "delete_if" if block_ret.is_some() => pv(),
+        "&" | "|" => Ty::Untyped,
+        // Not an Array: a JSON body's number answers these too.
+        "-" => Ty::Untyped,
+        "between?" => Ty::Bool,
+        // Not an uploaded file's `content_type` or `tempfile`: the part parsed here has a type Rails leaves nil, and no whole Tempfile.
+        "original_filename" => Ty::Str,
         "!" => Ty::Bool,
         "inspect" | "to_json" => Ty::Str,
         _ => return None,

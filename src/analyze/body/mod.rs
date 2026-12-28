@@ -4151,6 +4151,16 @@ impl<'a> BodyTyper<'a> {
                 if block.is_some() && let Some(walk) = send::HashEnumerator::walked_by(recv.as_ref(), method) {
                     return walk.answer(block_ret.unwrap_or_else(unknown));
                 }
+                // Not after `select`: Rails' Parameters raise there, where the Hash emitted for them answers.
+                if block.is_some()
+                    && method.as_str() == "with_index"
+                    && let Some(ExprNode::Send { recv: Some(list), method: each, args: none, block: None, .. }) = recv.as_ref().map(|r| &*r.node)
+                    && each.as_str() == "each"
+                    && none.is_empty()
+                    && let Some(ty) = list.ty.as_ref().filter(|ty| send::is_param_value(ty))
+                {
+                    return ty.clone();
+                }
                 if let Some(t) = recv.as_ref().and_then(|recv| send::literal_array_extreme_ty(recv, method, args, block.is_some())) {
                     return t;
                 }
