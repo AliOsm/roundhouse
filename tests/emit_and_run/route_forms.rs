@@ -22,3 +22,10 @@ fn a_requirement_written_twice_is_the_one_rails_takes() {
     run.assert_passes();
     assert!(run.stdout.contains(route_forms_app::ORDERED), "{}", run.stdout);
 }
+
+#[test]
+fn the_forms_beside_them_are_as_rails() {
+    let run = route_forms_app::beside_app().run_ruby(route_forms_app::BESIDE_SCRIPT);
+    run.assert_passes();
+    assert!(run.stdout.contains(route_forms_app::BESIDE), "{}", run.stdout);
+}

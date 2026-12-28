@@ -545,12 +545,21 @@ impl Ctx<'_> {
         let Some(frames) = &*self.scope_constraints.borrow() else { return out; };
         // Rails' `Mapping`: what a scope writes bare (`id: /re/`) goes ahead of any `constraints`, and within each the innermost.
         let mut seen = skip.clone();
+        let mut taken: HashMap<&Symbol, &String> = HashMap::default();
         for of_constraints in [false, true] {
             for (_, frame) in frames.iter().rev().filter(|(is_constraints, _)| *is_constraints == of_constraints) {
                 for (k, v) in frame {
                     if seen.insert(k.clone()) && let Some(rx) = v {
-                        out.entry(k.clone()).or_insert_with(|| rx.clone());
+                        taken.insert(k, rx);
                     }
+                }
+            }
+        }
+        // In the scopes' order, not that of precedence: a `scope` and the `constraints` block it stands for emit alike.
+        for (_, frame) in frames.iter().rev() {
+            for k in frame.keys() {
+                if let Some(rx) = taken.get(k) {
+                    out.entry(k.clone()).or_insert_with(|| (*rx).clone());
                 }
             }
         }

@@ -145,6 +145,48 @@ PATHS.each do |path|
 end
 "##;
 
+/// The forms beside those: what is written as a path and what as an action, and a requirement for a segment and for the request.
+pub const BESIDE: &str = r##"/files/12 200 b#show   12
+/files/abc 404
+/bs/abc 200 b#show abc
+/bs/12 404
+/cs/abc 200 c#show abc
+/cs/12 404
+/ds/1/sample 200 d#sample 1
+/ds/1/preview 404
+/ds/1/custom 200 d#custom 1
+/ds/1/edit 200 d#custom 1
+/ds/1/aendern 404
+/es/1/preview 200 e#sample 1
+/es/1/sample 404
+/fs/new 200 f#show
+/fs/new/show 404
+/gs 200 g#index
+/gs/3 200 g#show 3
+/hs 200 h#index
+/hs/1 200 h#show 1
+/ 200 b#index
+/r/abc 200 b#index
+/r/12 404
+/ua1 404
+/ua2 200 a#custom
+/live 404
+/zz/live 404
+/sections/neu 200 a#new
+/sections/new 404
+"##;
+
+pub const BESIDE_SCRIPT: &str = r##"PATHS = %w[/files/12 /files/abc /bs/abc /bs/12 /cs/abc /cs/12 /ds/1/sample /ds/1/preview /ds/1/custom /ds/1/edit /ds/1/aendern /es/1/preview /es/1/sample /fs/new /fs/new/show /gs /gs/3 /hs /hs/1 / /r/abc /r/12 /ua1 /ua2 /live /zz/live /sections/neu /sections/new]
+
+PATHS.each do |path|
+  at, query = path.split("?")
+  env = { "REQUEST_METHOD" => "GET", "PATH_INFO" => at.to_s, "QUERY_STRING" => query.to_s, "HTTP_HOST" => "x", "SERVER_NAME" => "x", "SERVER_PORT" => "80",
+          "REMOTE_ADDR" => "1.1.1.1", "CONTENT_LENGTH" => "0", "HTTP_ACCEPT" => "text/html" }
+  status, body = Main.dispatch_core(env, StringIO.new(""))
+  puts "#{path} #{status} #{body if status == 200}".rstrip
+end
+"##;
+
 pub fn drawn_app() -> emit_and_run::Overlay {
     emit_and_run::empty_app()
         .write("app/controllers/clubs_controller.rb", r##"class ClubsController < ActionController::Base
@@ -557,6 +599,261 @@ end
       get :pong, to: "as#show", on: :member
     end
   end
+end
+"##)
+}
+
+pub fn beside_app() -> emit_and_run::Overlay {
+    emit_and_run::empty_app()
+        .write("app/controllers/as_controller.rb", r##"class AsController < ActionController::Base
+  def index
+    render plain: "a#index #{params[:id]} #{params[:ip]} #{params[:path]}"
+  end
+
+  def show
+    render plain: "a#show #{params[:id]} #{params[:ip]} #{params[:path]}"
+  end
+
+  def edit
+    render plain: "a#edit #{params[:id]} #{params[:ip]} #{params[:path]}"
+  end
+
+  def new
+    render plain: "a#new #{params[:id]} #{params[:ip]} #{params[:path]}"
+  end
+
+  def sample
+    render plain: "a#sample #{params[:id]} #{params[:ip]} #{params[:path]}"
+  end
+
+  def custom
+    render plain: "a#custom #{params[:id]} #{params[:ip]} #{params[:path]}"
+  end
+
+end
+"##)
+        .write("app/controllers/bs_controller.rb", r##"class BsController < ActionController::Base
+  def index
+    render plain: "b#index #{params[:id]} #{params[:ip]} #{params[:path]}"
+  end
+
+  def show
+    render plain: "b#show #{params[:id]} #{params[:ip]} #{params[:path]}"
+  end
+
+  def edit
+    render plain: "b#edit #{params[:id]} #{params[:ip]} #{params[:path]}"
+  end
+
+  def new
+    render plain: "b#new #{params[:id]} #{params[:ip]} #{params[:path]}"
+  end
+
+  def sample
+    render plain: "b#sample #{params[:id]} #{params[:ip]} #{params[:path]}"
+  end
+
+  def custom
+    render plain: "b#custom #{params[:id]} #{params[:ip]} #{params[:path]}"
+  end
+
+end
+"##)
+        .write("app/controllers/cs_controller.rb", r##"class CsController < ActionController::Base
+  def index
+    render plain: "c#index #{params[:id]} #{params[:ip]} #{params[:path]}"
+  end
+
+  def show
+    render plain: "c#show #{params[:id]} #{params[:ip]} #{params[:path]}"
+  end
+
+  def edit
+    render plain: "c#edit #{params[:id]} #{params[:ip]} #{params[:path]}"
+  end
+
+  def new
+    render plain: "c#new #{params[:id]} #{params[:ip]} #{params[:path]}"
+  end
+
+  def sample
+    render plain: "c#sample #{params[:id]} #{params[:ip]} #{params[:path]}"
+  end
+
+  def custom
+    render plain: "c#custom #{params[:id]} #{params[:ip]} #{params[:path]}"
+  end
+
+end
+"##)
+        .write("app/controllers/ds_controller.rb", r##"class DsController < ActionController::Base
+  def index
+    render plain: "d#index #{params[:id]} #{params[:ip]} #{params[:path]}"
+  end
+
+  def show
+    render plain: "d#show #{params[:id]} #{params[:ip]} #{params[:path]}"
+  end
+
+  def edit
+    render plain: "d#edit #{params[:id]} #{params[:ip]} #{params[:path]}"
+  end
+
+  def new
+    render plain: "d#new #{params[:id]} #{params[:ip]} #{params[:path]}"
+  end
+
+  def sample
+    render plain: "d#sample #{params[:id]} #{params[:ip]} #{params[:path]}"
+  end
+
+  def custom
+    render plain: "d#custom #{params[:id]} #{params[:ip]} #{params[:path]}"
+  end
+
+end
+"##)
+        .write("app/controllers/es_controller.rb", r##"class EsController < ActionController::Base
+  def index
+    render plain: "e#index #{params[:id]} #{params[:ip]} #{params[:path]}"
+  end
+
+  def show
+    render plain: "e#show #{params[:id]} #{params[:ip]} #{params[:path]}"
+  end
+
+  def edit
+    render plain: "e#edit #{params[:id]} #{params[:ip]} #{params[:path]}"
+  end
+
+  def new
+    render plain: "e#new #{params[:id]} #{params[:ip]} #{params[:path]}"
+  end
+
+  def sample
+    render plain: "e#sample #{params[:id]} #{params[:ip]} #{params[:path]}"
+  end
+
+  def custom
+    render plain: "e#custom #{params[:id]} #{params[:ip]} #{params[:path]}"
+  end
+
+end
+"##)
+        .write("app/controllers/fs_controller.rb", r##"class FsController < ActionController::Base
+  def index
+    render plain: "f#index #{params[:id]} #{params[:ip]} #{params[:path]}"
+  end
+
+  def show
+    render plain: "f#show #{params[:id]} #{params[:ip]} #{params[:path]}"
+  end
+
+  def edit
+    render plain: "f#edit #{params[:id]} #{params[:ip]} #{params[:path]}"
+  end
+
+  def new
+    render plain: "f#new #{params[:id]} #{params[:ip]} #{params[:path]}"
+  end
+
+  def sample
+    render plain: "f#sample #{params[:id]} #{params[:ip]} #{params[:path]}"
+  end
+
+  def custom
+    render plain: "f#custom #{params[:id]} #{params[:ip]} #{params[:path]}"
+  end
+
+end
+"##)
+        .write("app/controllers/gs_controller.rb", r##"class GsController < ActionController::Base
+  def index
+    render plain: "g#index #{params[:id]} #{params[:ip]} #{params[:path]}"
+  end
+
+  def show
+    render plain: "g#show #{params[:id]} #{params[:ip]} #{params[:path]}"
+  end
+
+  def edit
+    render plain: "g#edit #{params[:id]} #{params[:ip]} #{params[:path]}"
+  end
+
+  def new
+    render plain: "g#new #{params[:id]} #{params[:ip]} #{params[:path]}"
+  end
+
+  def sample
+    render plain: "g#sample #{params[:id]} #{params[:ip]} #{params[:path]}"
+  end
+
+  def custom
+    render plain: "g#custom #{params[:id]} #{params[:ip]} #{params[:path]}"
+  end
+
+end
+"##)
+        .write("app/controllers/hs_controller.rb", r##"class HsController < ActionController::Base
+  def index
+    render plain: "h#index #{params[:id]} #{params[:ip]} #{params[:path]}"
+  end
+
+  def show
+    render plain: "h#show #{params[:id]} #{params[:ip]} #{params[:path]}"
+  end
+
+  def edit
+    render plain: "h#edit #{params[:id]} #{params[:ip]} #{params[:path]}"
+  end
+
+  def new
+    render plain: "h#new #{params[:id]} #{params[:ip]} #{params[:path]}"
+  end
+
+  def sample
+    render plain: "h#sample #{params[:id]} #{params[:ip]} #{params[:path]}"
+  end
+
+  def custom
+    render plain: "h#custom #{params[:id]} #{params[:ip]} #{params[:path]}"
+  end
+
+end
+"##)
+        .write("config/routes.rb", r##"Rails.application.routes.draw do
+  get "/files/*path", to: "bs#show", constraints: { path: /\d+/ }
+  resources :bs, only: :show, id: /[a-z]+/, constraints: { id: /\d+/ }
+  resources :cs, only: :show, constraints: { id: /\d+/ }, id: /[a-z]+/
+  resources :ds, only: [], path_names: { sample: "preview", edit: "aendern" } do
+    get "sample", on: :member
+    get :custom, on: :member
+    member { get "edit", to: "ds#custom" }
+  end
+  resources :es, only: [], path_names: { sample: "preview" } do
+    get :sample, on: :member
+  end
+  resources :fs, only: [] do
+    new { get :show }
+  end
+  resources :gs, only: [:index] do
+    member { root to: "gs#show", as: :detail }
+  end
+  scope only: :index do
+    resources :hs, except: []
+  end
+  scope "(/r/:slug)" do
+    root to: "bs#index", constraints: { slug: /[a-z]+/ }
+  end
+  get "/ua1", to: "as#custom", constraints: { user_agent: true }
+  get "/ua2", to: "as#custom", constraints: { user_agent: false }
+  concern :live do
+    get "live", to: "as#custom", constraints: { host: /admin/, ip: /1\.1\.1\.1/ }
+  end
+  scope(":host") { concerns :live }
+  concerns :live
+  resources_path_names({ new: "neu" })
+  resources :sections, controller: "as", only: [:new]
 end
 "##)
 }
