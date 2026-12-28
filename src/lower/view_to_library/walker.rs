@@ -608,7 +608,7 @@ fn walk_stmt(stmt: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
             block: Some(block),
             ..
         } if is_template_iteration(method.as_str(), args) => {
-            let ExprNode::Lambda { params, rest_param, extra_params, block_locals, body, block_style, .. } = &*block.node else {
+            let ExprNode::Lambda { params, rest_param, extra_params, block_param, block_locals, body, block_style } = &*block.node else {
                 return vec![todo_io_append("each block shape", stmt.span)];
             };
             // Not walked when it writes no markup: the walk has no arm for `next`, and a statement block keeps its own.
@@ -630,7 +630,13 @@ fn walk_stmt(stmt: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
             };
             let mut inner_ctx = ViewCtx {
                 in_kept_block: true,
-                ..ctx.with_locals(params.iter().chain(extra_params.iter().map(|p| &p.name)).map(|p| p.as_str().to_string()))
+                ..ctx.with_locals(
+                    params
+                        .iter()
+                        .chain(extra_params.iter().map(|p| &p.name))
+                        .chain(block_param.iter())
+                        .map(|p| p.as_str().to_string()),
+                )
             };
             inner_ctx
                 .non_model_locals
@@ -645,7 +651,7 @@ fn walk_stmt(stmt: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
                 Span::synthetic(),
                 ExprNode::Lambda { rest_param: rest_param.clone(), extra_params: extra_params.clone(),
                     params: params.clone(),
-                    block_param: None,
+                    block_param: block_param.clone(),
                     block_locals: block_locals.clone(),
                     body: inner_body,
                     block_style: *block_style,
@@ -655,7 +661,7 @@ fn walk_stmt(stmt: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
             vec![Expr::new(
                 Span::synthetic(),
                 ExprNode::Send {
-                    recv: Some(recv.clone()),
+                    recv: Some(rewrite_helpers_in_expr(recv, ctx)),
                     method: method.clone(),
                     args: args.iter().map(|a| rewrite_helpers_in_expr(a, ctx)).collect(),
                     block: Some(block_lambda),
@@ -3065,7 +3071,8 @@ pub(super) fn record_segment_method(a: &Expr, ctx: &ViewCtx) -> Option<&'static 
 fn is_template_iteration(method: &str, args: &[Expr]) -> bool {
     match method {
         "each" | "each_with_index" | "reverse_each" | "each_pair" | "each_key" | "each_value" | "times" => args.is_empty(),
-        "each_slice" | "each_cons" | "each_with_object" | "upto" | "downto" | "step" => args.len() == 1,
+        "each_slice" | "each_cons" | "each_with_object" | "with_object" | "upto" | "downto" | "step" => args.len() == 1,
+        "with_index" => args.len() <= 1,
         _ => false,
     }
 }
