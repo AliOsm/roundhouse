@@ -59,8 +59,8 @@ pub(crate) fn copy_into_models(app: &mut App, target: &str) -> Vec<Diagnostic> {
         });
     });
     for class in app.library_classes.iter().filter(|c| c.is_module && taken.contains(&c.name)) {
-        for (at, id) in class.includes.iter().enumerate().filter(|(_, id)| !modules.contains_key(id)) {
-            let span = class.include_spans.get(at).copied().unwrap_or_default();
+        for (at, id) in class.includes().enumerate().filter(|(_, id)| !modules.contains_key(id)) {
+            let span = class.include_spans().nth(at).copied().unwrap_or_default();
             refuse(span, "module include", format!("`{}` includes `{}`, which is not a module of the app: a model that includes `{0}` takes none of its methods", class.name.0, id.0));
         }
     }
@@ -129,9 +129,9 @@ fn passed_over_in_classes(app: &App, modules: &Modules, order: &ModuleOrder) -> 
         if above.is_empty() {
             continue;
         }
-        for (at, id) in class.includes.iter().enumerate() {
+        for (at, id) in class.includes().enumerate() {
             if let Some(name) = ahead(id, &above, &inherited).filter(|name| !defines(&class.name, name)) {
-                let span = class.include_spans.get(at).copied().unwrap_or_else(crate::span::Span::synthetic);
+                let span = class.include_spans().nth(at).copied().unwrap_or_else(crate::span::Span::synthetic);
                 out.push((span, "include", format!("`{}`'s `{name}` stands ahead of the one `{}` inherits, which this target has no form for", id.0, class.name.0)));
             }
         }
@@ -168,11 +168,11 @@ pub(crate) fn drop_included(app: &mut App) {
         .library_classes
         .iter()
         .filter(|c| !c.is_module)
-        .flat_map(|c| c.includes.iter().cloned())
+        .flat_map(|c| c.includes().cloned())
         .chain(app.controllers.iter().flat_map(crate::analyze::controller_includes))
         .collect();
     let nested = |of: &BTreeSet<ClassId>| -> BTreeSet<ClassId> {
-        let below = app.library_classes.iter().filter(|c| c.is_module && of.contains(&c.name)).flat_map(|c| c.includes.iter().cloned());
+        let below = app.library_classes.iter().filter(|c| c.is_module && of.contains(&c.name)).flat_map(|c| c.includes().cloned());
         of.iter().cloned().chain(below).collect()
     };
     for set in [&mut kept, &mut dropped] {
@@ -186,9 +186,7 @@ pub(crate) fn drop_included(app: &mut App) {
     }
     for class in app.library_classes.iter_mut().filter(|c| c.is_module && dropped.contains(&c.name) && !kept.contains(&c.name)) {
         class.methods.retain(|m| m.receiver != MethodReceiver::Instance);
-        class.includes.clear();
-        class.include_spans.clear();
-        class.include_statements.clear();
+        class.clear_includes();
     }
 }
 

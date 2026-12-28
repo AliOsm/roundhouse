@@ -107,7 +107,7 @@ fn classes_with_delay(app: &App, names: &crate::det::HashSet<String>) -> crate::
         let more: Vec<String> = app
             .library_classes
             .iter()
-            .filter(|c| c.parent.iter().chain(c.includes.iter()).any(|id| has(id, &c.name)))
+            .filter(|c| c.parent.iter().chain(c.includes()).any(|id| has(id, &c.name)))
             .map(|c| c.name.0.to_string())
             .chain(app.models.iter().filter(|m| m.parent.iter().any(|id| has(id, &m.name)) || model_mixins(m, names).iter().any(|id| found.contains(id))).map(|m| m.name.0.to_string()))
             .filter(|name| !found.contains(name))
@@ -352,7 +352,7 @@ fn payload_method(app: &App, class: &str, side: MethodReceiver) -> Option<&'stat
             }
             left.extend(held.parent.iter().map(|p| (near(p, &held.name), side)));
             if side == MethodReceiver::Instance {
-                left.extend(held.includes.iter().map(|m| (near(m, &held.name), side)));
+                left.extend(held.includes().map(|m| (near(m, &held.name), side)));
             }
         }
     }

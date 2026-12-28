@@ -136,8 +136,8 @@ pub(super) fn candidates_with_extensions<V: Vfs + ?Sized>(app: &App, vfs: &V, di
     }
     // Not only bodies and superclasses: a module the class mixes in names its gem too (fugit's `include Raabro`).
     for lc in &app.library_classes {
-        for (i, module) in lc.includes.iter().enumerate() {
-            let from_gem = lc.include_spans.get(i).is_some_and(|span| in_source_file(span.file));
+        for (i, module) in lc.includes().enumerate() {
+            let from_gem = lc.include_spans().nth(i).is_some_and(|span| in_source_file(span.file));
             consider(module.0.as_str(), from_gem, false);
         }
     }

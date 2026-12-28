@@ -256,6 +256,7 @@ module Db
         _recompute_secondary_table_route(key)
       end
     end
+    ActiveRecord._install_secondary_pool_wrappers! if defined?(ActiveRecord) && ActiveRecord.respond_to?(:_install_secondary_pool_wrappers!)
     nil
   end
 

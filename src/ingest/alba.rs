@@ -50,7 +50,7 @@ pub(super) fn lower_alba_resources(
 fn selected_resources(classes: &[LibraryClass]) -> HashSet<ClassId> {
     let mut candidates: HashSet<_> = classes
         .iter()
-        .filter(|c| c.includes.iter().any(|i| i.0.as_str() == RESOURCE))
+        .filter(|c| c.includes().any(|i| i.0.as_str() == RESOURCE))
         .map(|c| c.name.clone())
         .collect();
     loop {
@@ -557,7 +557,7 @@ fn synthesize_methods(class: &mut LibraryClass, fields: &[Field], span: Span) ->
     class.origin = Some(LibraryClassOrigin::AlbaResource {
         declaration_span: span,
     });
-    class.includes.retain(|i| i.0.as_str() != RESOURCE);
+    class.retain_includes(|i| i.0.as_str() != RESOURCE);
     class.retain_calls(|_| false);
     Ok(())
 }

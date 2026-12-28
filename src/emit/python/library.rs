@@ -170,7 +170,7 @@ pub fn emit_library_class(class: &LibraryClass) -> Result<String, String> {
     if let Some(parent) = &class.parent {
         bases.push(python_base_class(parent.0.as_str()));
     }
-    for inc in &class.includes {
+    for inc in class.includes() {
         bases.push(class_name(inc.0.as_str()));
     }
     if bases.is_empty() {

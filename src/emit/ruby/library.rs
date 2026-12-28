@@ -441,7 +441,7 @@ pub(super) fn emit_library_class_decls(app: &App) -> Vec<EmittedFile> {
         let mut queue: Vec<ClassId> = lcs
             .iter()
             .filter(|lc| lc.calls().any(|c| c.decisions & crate::expr::INHERITED_VISIBILITY != 0))
-            .flat_map(|lc| lc.parent.iter().cloned().chain(lc.includes.iter().cloned()))
+            .flat_map(|lc| lc.parent.iter().cloned().chain(lc.includes().cloned()))
             .collect();
         while let Some(cur) = queue.pop() {
             if !needed.insert(cur.clone()) {
@@ -451,7 +451,7 @@ pub(super) fn emit_library_class_decls(app: &App) -> Vec<EmittedFile> {
                 if let Some(p) = &c.parent {
                     queue.push(p.clone());
                 }
-                queue.extend(c.includes.iter().cloned());
+                queue.extend(c.includes().cloned());
             }
             for m in app.models.iter().filter(|m| m.name == cur) {
                 if let Some(p) = &m.parent {
@@ -470,7 +470,7 @@ pub(super) fn emit_library_class_decls(app: &App) -> Vec<EmittedFile> {
                 });
                 LibraryClass {
                     parent: m.parent.clone(),
-                    includes: crate::analyze::model_includes(m),
+                    include_list: crate::dialect::Include::zip(crate::analyze::model_includes(m), Vec::new(), Vec::new()),
                     methods,
                     ..LibraryClass::new(m.name.clone())
                 }
@@ -808,7 +808,7 @@ fn order_unranked_openings<'a>(roots: &mut [(&'a LibraryClass, Vec<&'a LibraryCl
                 // and `include` hooks (`included`) that run when this opening executes.
                 walk_method_definition_callbacks(lc, &empty_guard, &mut ctx);
                 walk_include_hooks(lc, &empty_guard, &mut ctx);
-                for class in lc.parent.iter().chain(&lc.includes) {
+                for class in lc.parent.iter().chain(lc.includes()) {
                     own_scoped_paths.insert((
                         lc.name.0.as_str().to_string(),
                         class.0.as_str().split("::").map(str::to_string).collect(),
@@ -858,7 +858,7 @@ fn order_unranked_openings<'a>(roots: &mut [(&'a LibraryClass, Vec<&'a LibraryCl
                     }
                     walk_method_definition_callbacks(kid, &empty_guard, &mut kctx);
                     walk_include_hooks(kid, &empty_guard, &mut kctx);
-                    for class in kid.parent.iter().chain(&kid.includes) {
+                    for class in kid.parent.iter().chain(kid.includes()) {
                         kid_scoped_paths.insert((
                             kid.name.0.as_str().to_string(),
                             class.0.as_str().split("::").map(str::to_string).collect(),
@@ -1071,14 +1071,14 @@ fn hoist_nested_superclasses<'a>(roots: &mut [(&'a LibraryClass, Vec<&'a Library
             }
             'search: for (earlier, &early_slot) in group.iter().enumerate() {
                 let mut refs: Vec<(&str, &ClassId, bool)> = Vec::new();
-                for inc in &roots[early_slot].0.includes {
+                for inc in roots[early_slot].0.includes() {
                     refs.push((roots[early_slot].0.name.0.as_str(), inc, true));
                 }
                 for kid in &roots[early_slot].1 {
                     if let Some(parent) = kid.parent.as_ref() {
                         refs.push((kid.name.0.as_str(), parent, false));
                     }
-                    for inc in &kid.includes {
+                    for inc in kid.includes() {
                         refs.push((kid.name.0.as_str(), inc, true));
                     }
                 }
@@ -1159,7 +1159,7 @@ fn hoist_nested_superclasses<'a>(roots: &mut [(&'a LibraryClass, Vec<&'a Library
                     for (_, v) in &base.constants {
                         walk_load_time_paths(v, base, &mut BTreeSet::new(), &mut paths);
                     }
-                    for cls in base.parent.iter().chain(&base.includes) {
+                    for cls in base.parent.iter().chain(base.includes()) {
                         paths.insert(cls.0.as_str().split("::").map(str::to_string).collect());
                     }
                     let depends_on_later = paths.iter().any(|p| {
@@ -1241,7 +1241,7 @@ fn build_cvar_ancestors(
     for (cls, openings) in group_classes {
         let entry = direct.entry(cls.clone()).or_default();
         for o in openings {
-            for rel in o.parent.iter().chain(&o.includes) {
+            for rel in o.parent.iter().chain(o.includes()) {
                 entry.insert(resolve_rel(cls, rel.0.as_str()));
             }
         }
@@ -1482,7 +1482,7 @@ fn walk_include_hooks(
     ctx: &mut OpeningWalkCtx<'_>,
 ) {
     let dummy_base = [Expr::new(Span::synthetic(), ExprNode::SelfRef)];
-    for inc in &lc.includes {
+    for inc in lc.includes() {
         let raw = inc.0.as_str();
         let rooted = raw.starts_with("::");
         let clean = raw.trim_start_matches("::");
@@ -1604,7 +1604,7 @@ fn extract_presence_guard<'a>(
                         .is_some_and(|openings| {
                             openings
                                 .iter()
-                                .any(|o| o.parent.is_some() || !o.includes.is_empty())
+                                .any(|o| o.parent.is_some() || o.has_includes())
                         });
                     if has_ancestors {
                         return None;
@@ -3153,7 +3153,7 @@ fn emit_library_class_with_nested(
             |k| {
                 k.parent
                     .iter()
-                    .chain(k.includes.iter())
+                    .chain(k.includes())
                     .map(|p| dependency_name(p.0.as_str()))
                     .collect()
             },
@@ -3308,7 +3308,7 @@ fn nested_dependencies(kid: &LibraryClass, kids: &[&LibraryClass]) -> BTreeSet<S
     {
         walk_load_time_paths(value, kid, &mut BTreeSet::new(), &mut paths);
     }
-    for class in kid.parent.iter().chain(&kid.includes) {
+    for class in kid.parent.iter().chain(kid.includes()) {
         paths.insert(class.0.as_str().split("::").map(str::to_string).collect());
     }
     let names: BTreeSet<String> = kids.iter().map(|class| class.name.0.as_str().to_string())
@@ -6500,13 +6500,7 @@ pub(crate) fn apply_has_one_builders(lcs: &mut Vec<LibraryClass>, app: &App) {
         }
         if let Some(mut module) = module {
             module.origin = Some(crate::dialect::LibraryClassOrigin::GeneratedAssociationMethods);
-            lc.includes.insert(0, module.name.clone());
-            if !lc.include_spans.is_empty() {
-                lc.include_spans.insert(0, Span::synthetic());
-            }
-            if lc.include_statements.len() + 1 == lc.includes.len() {
-                lc.include_statements.insert(0, u32::MAX);
-            }
+            lc.prepend_include(module.name.clone());
             generated.push(module);
         }
     }
@@ -7746,7 +7740,7 @@ pub(crate) fn apply_helper_lowering(lcs: &mut [LibraryClass], app: &App) {
     let url_helper_classes: crate::det::HashSet<Symbol> = app
         .library_classes
         .iter()
-        .filter(|lc| lc.includes.iter().any(|i| i.0.as_str() == "RouteHelpers"))
+        .filter(|lc| lc.includes().any(|i| i.0.as_str() == "RouteHelpers"))
         .map(|lc| lc.name.0.clone())
         .collect();
     URL_OPTION_CLASSES.with(|c| {
@@ -7912,7 +7906,7 @@ pub(crate) fn apply_helper_lowering(lcs: &mut [LibraryClass], app: &App) {
                 let parts: &[&crate::dialect::LibraryClass] = openings.get(class).map_or(&[], Vec::as_slice);
                 // Popped last-in first: the parent goes on before the modules, which come off last included first.
                 pending.extend(parts.iter().filter_map(|p| p.parent.as_ref()));
-                pending.extend(parts.iter().flat_map(|p| p.includes.iter()));
+                pending.extend(parts.iter().flat_map(|p| p.includes()));
             }
             // Each helper name goes to the first class in `order` that defines it.
             let mut answered = crate::det::HashSet::default();
@@ -11830,8 +11824,8 @@ pub(crate) fn apply_fixture_memoization(lcs: &mut [LibraryClass]) {
     }
 }
 
-/// The lowered accessor shape — `<Model>.find(<literal id>)` and
-/// nothing else. `by_label` (an if/elsif chain) and `_fixtures_load!`
+/// The lowered accessor shape — `<Model>.find(<literal id>)`, or the
+/// id the loader kept for a row whose own is an ERB tag, and nothing else. `by_label` (an if/elsif chain) and `_fixtures_load!`
 /// (a Seq of inserts) both fail this, which is how the pass tells the
 /// three kinds of method in a fixture module apart without knowing
 /// their names.
@@ -11839,7 +11833,11 @@ fn is_fixture_lookup(body: &Expr) -> bool {
     matches!(&*body.node, ExprNode::Send { recv: Some(r), method, args, block: None, .. }
         if method.as_str() == "find"
             && args.len() == 1
-            && matches!(&*args[0].node, ExprNode::Lit { value: Literal::Int { .. } })
+            && match &*args[0].node {
+                ExprNode::Lit { value: Literal::Int { .. } } => true,
+                ExprNode::Ivar { name } => name.as_str().starts_with(crate::lower::fixture_to_library::ID_SLOT),
+                _ => false,
+            }
             && matches!(&*r.node, ExprNode::Const { .. }))
 }
 
@@ -13367,7 +13365,7 @@ fn ancestry_methods(
                 .filter(|m| m.receiver == MethodReceiver::Instance)
                 .map(|m| m.name.as_str().to_string()),
         );
-        pending.extend(class.parent.iter().chain(class.includes.iter()).map(|p| p.0.as_str().to_string()));
+        pending.extend(class.parent.iter().chain(class.includes()).map(|p| p.0.as_str().to_string()));
     }
     Some(names)
 }
@@ -14189,7 +14187,7 @@ pub(crate) fn apply_loaded_row_seeds(lcs: &mut [LibraryClass], app: &App) {
     };
     let runs_app_code = |class: &ClassId| {
         defines(class)
-            || app.library_classes.iter().any(|lc| &lc.name == class && lc.includes.iter().any(defines))
+            || app.library_classes.iter().any(|lc| &lc.name == class && lc.includes().any(defines))
             || app.module_mixins.iter().any(|mixin| mixin.target.as_str() == class.0.as_str() && defines(&ClassId(mixin.module.clone())))
     };
     let mut bases = crate::lower::sti_bases(app);
@@ -15769,7 +15767,7 @@ fn emit_library_class_decl_inner(
     }
 
     let mut emitted_external_require = false;
-    for included in &lc.includes {
+    for included in lc.includes() {
         let detail = format!("{} includes unresolved {}", lc.name.0, included.0);
         if external_include_is_enabled(&detail) {
             for feature in super::expr::external_include_features(&detail) {
@@ -16033,11 +16031,11 @@ fn emit_library_class_decl_inner(
         .constants
         .iter()
         .filter_map(|(cname, _)| lifted_data_factory_in(lc, cname.as_str(), app, classes, factories))
-        .flat_map(|factory| factory.includes.iter().cloned())
+        .flat_map(|factory| factory.includes().cloned())
         .collect();
     for (is_direct_include, inc) in lc
-        .includes
-        .iter()
+        .includes()
+        
         .map(|inc| (true, inc))
         .chain(prepends.iter().flatten().map(|inc| (false, inc)))
         .chain(factory_includes.iter().map(|inc| (false, inc)))
@@ -16226,14 +16224,14 @@ fn emit_library_class_decl_inner(
     // after the methods above it its hook calls on `base`.
     let mut ordered_includes: Vec<(u32, &ClassId)> = Vec::new();
     if !ordered_body {
-        for inc in &lc.includes {
+        for inc in lc.includes() {
             let floor = positioned.last().map(|(at, _)| *at);
             if let Some(at) = hooked_include_position(lc, inc, app, classes).max(floor) {
                 positioned.push((at, inc));
             }
         }
     } else {
-        for (inc, span) in lc.includes.iter().zip(&lc.include_spans) {
+        for crate::dialect::Include { module: inc, span, .. } in lc.include_entries() {
             let in_body = !span.is_synthetic() && body_file.is_some_and(|file| span.file == file);
             let after_first = ordered_includes.last().is_some_and(|(start, _)| *start <= span.start);
             if in_body && (after_first || hooked_include_position(lc, inc, app, classes).is_some()) {
@@ -16382,8 +16380,8 @@ fn emit_library_class_decl_inner(
     // constant and requires the file, as for a constant initializer.
     let readers = constant_readers(lc, app, classes, &resolve);
     let include_span = |i: usize, inc: &ClassId| -> Option<Span> {
-        if let Some(span) = lc.include_spans.get(i).filter(|span| !span.is_synthetic()) {
-            return Some(*span);
+        if let Some(span) = lc.include_source(i) {
+            return Some(span);
         }
         let written = inc.0.as_str().trim_start_matches("::");
         app.models.iter().filter(|m| m.name == lc.name && Some(m.span.file) == model_file).find_map(|m| {
@@ -16405,7 +16403,7 @@ fn emit_library_class_decl_inner(
     let mut late_from: Option<u32> = None;
     let mut late_file = None;
     let mut late_includes: Vec<(&ClassId, String)> = Vec::new();
-    for (i, inc) in lc.includes.iter().enumerate() {
+    for (i, inc) in lc.includes().enumerate() {
         let Some(span) = include_span(i, inc) else { continue };
         let Some((_, require)) = include_require_of.iter().find(|(of, _)| of == inc) else { continue };
         if non_include_requires.contains(require)
@@ -16416,7 +16414,7 @@ fn emit_library_class_decl_inner(
         }
         // Keep the top-level require if an earlier include in the same class
         // also depends on the same file.
-        let needed_earlier = lc.includes.iter().enumerate().any(|(j, other)| {
+        let needed_earlier = lc.includes().enumerate().any(|(j, other)| {
             j != i
                 && include_require_of.iter().any(|(of, r)| of == other && r == require)
                 && include_span(j, other).is_none_or(|other_span| other_span.file != span.file || other_span.start < span.start)
@@ -16454,7 +16452,7 @@ fn emit_library_class_decl_inner(
         // it, so the moved includes keep the order `lc.includes` gives
         // them. Before that, it stays at the class top.
         let mut last_at: Option<u32> = None;
-        for (i, inc) in lc.includes.iter().enumerate() {
+        for (i, inc) in lc.includes().enumerate() {
             let at = match include_span(i, inc) {
                 Some(span) if span.file == file => {
                     if span.start < from {
@@ -16499,7 +16497,7 @@ fn emit_library_class_decl_inner(
         .or(model_file)
         .or_else(|| eager.first().map(|&i| lc.constants[i].1.span.file))
         .or_else(|| (!lc.parent_span.is_synthetic()).then_some(lc.parent_span.file))
-        .or_else(|| lc.include_spans.iter().find(|s| !s.is_synthetic()).map(|s| s.file))
+        .or_else(|| lc.include_entries().find_map(|include| include.source()).map(|s| s.file))
         .or_else(|| lc.methods.iter().find(|m| !m.name_span.is_synthetic()).map(|m| m.name_span.file));
     let mut in_body_visibility: Vec<&Expr> = Vec::new();
     let mut in_body_replayed: Vec<&Expr> = Vec::new();
@@ -16707,7 +16705,16 @@ fn emit_library_class_decl_inner(
         let qualified = segments[..=i].join("::");
         let parent = outer_class_parent(&qualified, app, classes);
         match (is_app_class(&qualified, app, classes), parent) {
-            (true, Some(p)) => format!("class {seg} < {}", lexically_qualified(p.0.as_str(), &segments[..i], app, classes)),
+            (true, Some(p)) => format!(
+                "class {seg} < {}",
+                qualify_parent(
+                    p.0.as_str(),
+                    outer_class_parent_rooted(&qualified, app, classes),
+                    &segments[..i],
+                    app,
+                    classes,
+                )
+            ),
             (true, None) => format!("class {seg}"),
             (false, _) => format!("module {seg}"),
         }
@@ -16755,7 +16762,13 @@ fn emit_library_class_decl_inner(
             }
             match lc.parent.as_ref() {
                 Some(p) => {
-                    let parent = lexically_qualified(p.0.as_str(), &segments[..depth - 1], app, classes);
+                    let parent = qualify_parent(
+                        p.0.as_str(),
+                        span_is_rooted(lc.parent_span, app),
+                        &segments[..depth - 1],
+                        app,
+                        classes,
+                    );
                     writeln!(s, "{pad}class {last} < {parent}").unwrap()
                 }
                 None => writeln!(s, "{pad}class {last}").unwrap(),
@@ -16823,12 +16836,12 @@ fn emit_library_class_decl_inner(
     let mut generated_for_super: Vec<usize> = Vec::new();
     if app.native_library_keywords
         && !lc.is_module
-        && !lc.includes.is_empty()
+        && lc.has_includes()
         && app.models.iter().any(|m| m.name == lc.name)
     {
         let mut concern_methods: crate::det::HashSet<Symbol> = crate::det::HashSet::default();
         let mut seen_mods: crate::det::HashSet<ClassId> = crate::det::HashSet::default();
-        let mut queue: Vec<ClassId> = lc.includes.clone();
+        let mut queue: Vec<ClassId> = lc.cloned_includes();
         while let Some(inc_id) = queue.pop() {
             if !seen_mods.insert(inc_id.clone()) {
                 continue;
@@ -16855,7 +16868,7 @@ fn emit_library_class_decl_inner(
                         concern_methods.insert(m.name.clone());
                     }
                 }
-                for next_inc in &mod_lc.includes {
+                for next_inc in mod_lc.includes() {
                     queue.push(next_inc.clone());
                 }
             }
@@ -16938,7 +16951,7 @@ fn emit_library_class_decl_inner(
     // earlier than it, so the includes keep their source order, and with
     // it the class's ancestors. An ordered body interleaves its methods
     // with ivar writes and keeps the other includes first.
-    for inc in &lc.includes {
+    for inc in lc.includes() {
         if positioned.iter().any(|(_, p)| *p == inc)
             || ordered_includes.iter().any(|(_, p)| *p == inc)
             || moved_to_body.contains(&inc)
@@ -16962,7 +16975,7 @@ fn emit_library_class_decl_inner(
         let names: Vec<String> = statement.iter().map(|inc| include_name(inc)).collect();
         writeln!(s, "{body_pad}prepend {}", names.join(", ")).unwrap();
     }
-    if lc.includes.len() > positioned.len() + ordered_includes.len() + moved_to_body.len() && !lc.methods.is_empty() {
+    if lc.include_count() > positioned.len() + ordered_includes.len() + moved_to_body.len() && !lc.methods.is_empty() {
         writeln!(s).unwrap();
     }
 
@@ -16999,7 +17012,7 @@ fn emit_library_class_decl_inner(
                         call.span, None, "Data.define", "delegate in a Data.define block could not be lowered"));
                 }
                 // A nested module an include or constant initializer names is written ahead of the factory.
-                for include in &factory.includes {
+                for include in factory.includes() {
                     nested.borrow_mut().write_include(s, depth, lc, include);
                 }
                 for (_, fc_val) in &factory.constants {
@@ -17011,12 +17024,13 @@ fn emit_library_class_decl_inner(
                 // or constant defined above it, and a `const_set` initializer may call a singleton method
                 // or rely on an include written above it.
                 let mut groups: Vec<(u32, Vec<&str>)> = Vec::new();
-                for (i, include) in factory.includes.iter().enumerate() {
-                    let start = factory.include_spans.get(i).map_or(0, |span| span.start);
+                let ids = factory.include_statement_ids();
+                for (i, include) in factory.includes().enumerate() {
+                    let start = factory.include_span_at(i).start;
                     // Not by the span alone: `concern_order` splits one statement, its span kept
-                    let same = i > 0 && factory.include_statements.get(i) == factory.include_statements.get(i - 1);
+                    let same = i > 0 && ids.as_ref().map(|ids| ids[i]) == ids.as_ref().map(|ids| ids[i - 1]);
                     match groups.last_mut() {
-                        Some((at, names)) if same && *at == start && factory.include_spans.len() == factory.includes.len() => names.push(include.0.as_str()),
+                        Some((at, names)) if same && *at == start => names.push(include.0.as_str()),
                         _ => groups.push((start, vec![include.0.as_str()])),
                     }
                 }
@@ -17472,7 +17486,7 @@ fn emit_library_class_decl_inner(
         .filter(|call| !in_body_visibility.iter().any(|kept| std::ptr::eq(*kept, *call)))
         .collect();
     if !inherited_visibility_calls.is_empty() {
-        if !lc.methods.is_empty() || !lc.includes.is_empty() {
+        if !lc.methods.is_empty() || lc.has_includes() {
             writeln!(s).unwrap();
         }
         for call in inherited_visibility_calls {
@@ -17963,11 +17977,9 @@ fn methods_traveling_with_constant_call<'a>(
             let followed = &lc.methods[positioned[slot].0 - 1];
             let after_method = followed.name_span.end.max(followed.name_span.start.saturating_add(1));
             let source = lc
-                .includes
-                .iter()
-                .zip(lc.include_spans.iter())
-                .find_map(|(inc, span)| std::ptr::eq(inc, positioned[slot].1).then_some(span))
-                .filter(|span| !span.is_synthetic())
+                .include_entries()
+                .find(|include| std::ptr::eq(&include.module, positioned[slot].1))
+                .and_then(|include| include.source())
                 .map(|span| span.start);
             (slot, source.map(|start| start.max(after_method)).unwrap_or(after_method))
         })
@@ -18929,7 +18941,7 @@ fn method_carried_on_hierarchy(
         if let Some(p) = &lc.parent {
             queue.push(p.clone());
         }
-        queue.extend(lc.includes.iter().cloned());
+        queue.extend(lc.includes().cloned());
         while let Some(cur) = queue.pop() {
             if !seen.insert(cur.clone()) {
                 continue;
@@ -18943,7 +18955,7 @@ fn method_carried_on_hierarchy(
                 if let Some(p) = &lm.parent {
                     queue.push(p.clone());
                 }
-                queue.extend(lm.includes.iter().cloned());
+                queue.extend(lm.includes().cloned());
             }
             let mut found_in_classes = false;
             for opening in library_classes_named(cur.0.as_str(), app, classes) {
@@ -18954,7 +18966,7 @@ fn method_carried_on_hierarchy(
                 if let Some(p) = &opening.parent {
                     queue.push(p.clone());
                 }
-                queue.extend(opening.includes.iter().cloned());
+                queue.extend(opening.includes().cloned());
             }
             if !found_in_classes && !std::ptr::eq(classes.base, app.library_classes.as_slice()) {
                 for opening in library_classes_named(cur.0.as_str(), app, ClassScope::from_slice(&app.library_classes)) {
@@ -18964,7 +18976,7 @@ fn method_carried_on_hierarchy(
                     if let Some(p) = &opening.parent {
                         queue.push(p.clone());
                     }
-                    queue.extend(opening.includes.iter().cloned());
+                    queue.extend(opening.includes().cloned());
                 }
             }
             for model in app.models.iter().filter(|m| m.name == cur) {
@@ -19054,7 +19066,7 @@ fn method_carried_on_hierarchy(
             if opening.methods.iter().any(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == target_name) {
                 return true;
             }
-            extended_mods.extend(opening.includes.iter().cloned());
+            extended_mods.extend(opening.includes().cloned());
         }
     }
     false
@@ -19263,7 +19275,7 @@ const GEM_INCLUDE_MACROS: &[(&str, &[&str])] =
 fn gem_include_macro_calls(lc: &LibraryClass) -> Vec<&Expr> {
     let macros: Vec<&str> = GEM_INCLUDE_MACROS
         .iter()
-        .filter(|(module, _)| lc.includes.iter().any(|id| id.0.as_str() == *module))
+        .filter(|(module, _)| lc.includes().any(|id| id.0.as_str() == *module))
         .flat_map(|(_, macros)| macros.iter().copied())
         .collect();
     lc.calls()
@@ -19652,6 +19664,35 @@ fn is_framework_runtime_root(name: &str) -> bool {
 /// `Adapters::ActiveRecord::Model < ::ActiveRecord::Base`) unless that
 /// scope declares the full path itself. Any other undeclared name stays
 /// as written.
+fn assigns_constant_path(path: &str, app: &App, classes: ClassScope<'_>) -> bool {
+    let Some((owner, leaf)) = path.rsplit_once("::") else {
+        return false;
+    };
+    library_classes_named(owner, app, classes)
+        .into_iter()
+        .any(|lc| lc.constants.iter().any(|(c, _)| c.as_str() == leaf))
+}
+
+fn span_is_rooted(span: Span, app: &App) -> bool {
+    if span.is_synthetic() {
+        return false;
+    }
+    let Some(index) = span.file.0.checked_sub(1) else {
+        return false;
+    };
+    app.sources
+        .get(index as usize)
+        .and_then(|file| file.text.get(span.start as usize..))
+        .is_some_and(|written| written.starts_with("::"))
+}
+
+fn qualify_parent(name: &str, rooted: bool, scopes: &[&str], app: &App, classes: ClassScope<'_>) -> String {
+    if rooted && !scopes.is_empty() && !name.starts_with("::") {
+        return format!("::{name}");
+    }
+    lexically_qualified(name, scopes, app, classes)
+}
+
 fn lexically_qualified(name: &str, scopes: &[&str], app: &App, classes: ClassScope<'_>) -> String {
     if name.starts_with("::") || scopes.is_empty() {
         return name.to_string();
@@ -19664,9 +19705,11 @@ fn lexically_qualified(name: &str, scopes: &[&str], app: &App, classes: ClassSco
     let Some(shadow_scope) = shadow_scope else {
         return name.to_string();
     };
+    let shadowed_full = format!("{shadow_scope}::{name}");
     if declares_constant_path(name, app, classes)
         || (is_framework_runtime_root(name)
-            && !declares_constant_path(&format!("{shadow_scope}::{name}"), app, classes))
+            && !declares_constant_path(&shadowed_full, app, classes)
+            && !assigns_constant_path(&shadowed_full, app, classes))
     {
         return format!("::{name}");
     }
@@ -19694,6 +19737,23 @@ fn outer_class_parent(name: &str, app: &App, classes: ClassScope<'_>) -> Option<
     }
     library_classes_named(name, app, classes).into_iter()
         .find(|c| !c.is_module).and_then(|c| c.parent.clone())
+}
+
+fn outer_class_parent_rooted(name: &str, app: &App, classes: ClassScope<'_>) -> bool {
+    if is_model_named(name, app) {
+        if let Some(m) = app.models.iter().find(|m| m.name.0.as_str() == name) {
+            return span_is_rooted(m.parent_span, app);
+        }
+    }
+    if is_controller_named(name, app) {
+        if let Some(c) = app.controllers.iter().find(|c| c.name.0.as_str() == name) {
+            return span_is_rooted(c.parent_span, app);
+        }
+    }
+    library_classes_named(name, app, classes)
+        .into_iter()
+        .find(|c| !c.is_module && c.parent.is_some())
+        .is_some_and(|c| span_is_rooted(c.parent_span, app))
 }
 
 fn require_path_for_parent(parent: &ClassId, app: &App, classes: ClassScope<'_>) -> Option<String> {

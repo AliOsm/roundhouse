@@ -533,7 +533,7 @@ fn module_defines_instance_controller_path(
         }) {
             return true;
         }
-        for inc in &lc.includes {
+        for inc in lc.includes() {
             let inc_name = inc.0.as_str();
             if inc_name.trim_start_matches("::") == "ActiveSupport::Concern" {
                 continue;
@@ -635,7 +635,7 @@ fn included_concern_overrides_controller_path(
         }) {
             return true;
         }
-        for sub_inc in &lc.includes {
+        for sub_inc in lc.includes() {
             if included_concern_overrides_controller_path(
                 sub_inc.0.as_str(),
                 Some(resolved.as_str()),
@@ -660,7 +660,7 @@ fn library_class_overrides_controller_path(
         return true;
     }
     let mut concern_visited = std::collections::BTreeSet::new();
-    for inc in &class.includes {
+    for inc in class.includes() {
         if included_concern_overrides_controller_path(
             inc.0.as_str(),
             Some(class.name.0.as_str()),

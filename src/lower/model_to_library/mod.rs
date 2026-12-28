@@ -1504,8 +1504,9 @@ fn model_class(model: &Model, mut methods: Vec<MethodDef>, table: Option<&Table>
     unknown_calls.extend(unmatched_visibility);
     LibraryClass {
         parent: model.parent.clone(),
+        parent_span: model.parent_span,
         // Mixins and constants must survive in every model projection.
-        includes: crate::analyze::model_includes(model),
+        include_list: crate::dialect::Include::zip(crate::analyze::model_includes(model), Vec::new(), Vec::new()),
         // A model's own includes stay `ModelBodyItem::Unknown` with a
         // real span (`analyze/mod.rs`'s model loop uses it directly,
         // not this projection), so `include_spans` stays empty here.
