@@ -185,3 +185,15 @@ fn audited_instance_methods_redacted_constant_is_available() {
     run.assert_passes();
     assert!(run.stdout.contains("redacted_ok"), "{}", run.stdout);
 }
+
+#[test]
+fn base_typed_receiver_can_read_and_write_audit_comment_when_audited_is_locked() {
+    let run = app()
+        .write(
+            "app/models/comment_tagger.rb",
+            "module CommentTagger\n  #: (ActiveRecord::Base record) -> String?\n  def self.tag(record)\n    return nil unless record.respond_to?(:audit_comment=)\n    record.audit_comment = [\"tagged\", record.audit_comment].compact.join(\": \")\n    record.audit_comment\n  end\nend\n",
+        )
+        .run_ruby("shop = Shop.new(name: \"a\")\nshop.audit_comment = \"orig\"\ngot = CommentTagger.tag(shop)\nraise \"got #{got.inspect}\" unless got == \"tagged: orig\"\nputs \"tagger_ok\"\n");
+    run.assert_passes();
+    assert!(run.stdout.contains("tagger_ok"), "{}", run.stdout);
+}

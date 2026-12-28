@@ -225,3 +225,50 @@ end
     assert!(loader.contains("record.association(@name).loaded?"), "{loader}");
     assert!(!loader.contains("not supported"), "{loader}");
 }
+
+#[test]
+fn base_typed_receivers_dispatch_shared_persistence_dirty_and_unscoped_methods() {
+    const INSPECTOR: &str = r#"module RecordInspector
+  #: (ActiveRecord::Base record, singleton(ActiveRecord::Base) klass) -> Array[untyped]
+  def self.inspect_record(record, klass)
+    klass.unscoped do
+      [
+        klass.table_name,
+        klass.primary_key,
+        record.persisted?,
+        record.new_record?,
+        record.destroyed?,
+        record.has_attribute?(:title),
+        record.will_save_change_to_attribute?(:title),
+        record.attribute_in_database("title"),
+      ]
+    end
+  end
+
+  #: (ActiveRecord::Base record) -> untyped
+  def self.bad(record)
+    record.some_unknown_instance_api
+  end
+end
+"#;
+    let (emitted, errors) = emit_and_run::real_blog()
+        .write("app/models/record_inspector.rb", INSPECTOR)
+        .emit(roundhouse::project::BuildTarget::Ruby);
+    let inspector = std::fs::read_to_string(emitted.join("app/models/record_inspector.rb")).expect("emitted inspector");
+    for send in [
+        "klass.unscoped",
+        "klass.table_name",
+        "klass.primary_key",
+        "record.persisted?",
+        "record.new_record?",
+        "record.destroyed?",
+        "record.has_attribute?(:title)",
+        "record.will_save_change_to_attribute?(:title)",
+        "record.attribute_in_database(\"title\")",
+    ] {
+        assert!(inspector.contains(send), "missing {send:?} in:\n{inspector}");
+    }
+    let refused: Vec<&String> = errors.iter().filter(|e| e.contains("ActiveRecord::Base not supported")).collect();
+    assert_eq!(refused.len(), 1, "{errors:#?}");
+    assert!(refused[0].contains(&refusal("some_unknown_instance_api")), "{refused:#?}");
+}

@@ -1309,6 +1309,13 @@ impl Analyzer {
         if app.gem_lock.as_ref().is_some_and(|lock| lock.has("sentry-ruby")) {
             registry::ar::register_sentry(&mut classes);
         }
+        if app.gem_lock.as_ref().is_some_and(|lock| lock.has("audited")) {
+            let base = classes.entry(ClassId(Symbol::from("ActiveRecord::Base"))).or_default();
+            base.instance_methods.entry(Symbol::from("audit_comment")).or_insert(Ty::Union {
+                variants: vec![Ty::Str, Ty::Nil].into(),
+            });
+            base.instance_methods.entry(Symbol::from("audit_comment=")).or_insert(Ty::Untyped);
+        }
 
         // ActiveModel::Validations / Model modules + the ActiveModel::Errors
         // collection and individual ActiveModel::Error classes — see
