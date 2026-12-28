@@ -83,7 +83,7 @@ module ActionView
           rest[k] = v unless v.nil?
         end
       elsif !more.nil?
-        rest["params"] = more
+        rest[:params] = more
       end
       query = to_query_pairs(rest, "")
       out = fmt.empty? ? "" : ".#{escape_segment(fmt)}"
