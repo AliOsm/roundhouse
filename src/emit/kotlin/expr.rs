@@ -911,6 +911,18 @@ fn indent(s: &str) -> String {
         .join("\n")
 }
 
+/// A Ruby argument typed as Any? cannot be used directly as a Kotlin
+/// Boolean. Only nil and false fail the test, even for zero or empty text.
+fn emit_condition(cond: &Expr) -> String {
+    let value = emit_expr(cond);
+    if matches!(cond.ty, None | Some(crate::ty::Ty::Untyped | crate::ty::Ty::Var { .. }))
+        && matches!(&*cond.node, ExprNode::Var { name, .. } if is_param(name.as_str()))
+    {
+        return format!("{value} != null && {value} != false");
+    }
+    value
+}
+
 fn is_empty_branch(e: &Expr) -> bool {
     matches!(&*e.node, ExprNode::Seq { exprs } if exprs.is_empty())
         || matches!(&*e.node, ExprNode::Lit { value: Literal::Nil })
@@ -926,9 +938,8 @@ fn emit_node(n: &ExprNode, e: &Expr) -> String {
             let n = camel(name.as_str());
             let read = if is_object_tl_field(&n) {
                 format!("{n}.get()")
-            } else if is_param(name.as_str()) {
-                // A parameter of the same name (`head(status)` reading
-                // `@status`) shadows the bare property.
+            } else if is_param(name.as_str()) || DECLARED.with_borrow(|names| names.contains(&n)) {
+                // Both parameters and local declarations shadow the bare property.
                 format!("this.{}", nonnull_read(n))
             } else {
                 nonnull_read(n)
@@ -963,7 +974,7 @@ fn emit_node(n: &ExprNode, e: &Expr) -> String {
                 && matches!(&*then_branch.node, ExprNode::Lit { value } if !matches!(value, Literal::Nil))
                 && matches!(e.ty.as_ref(), Some(t) if !matches!(t, crate::ty::Ty::Nil)) =>
         {
-            format!("(if ({}) {} else null)", emit_expr(cond), emit_expr(then_branch))
+            format!("(if ({}) {} else null)", emit_condition(cond), emit_expr(then_branch))
         }
         ExprNode::If { cond, then_branch, else_branch } => {
             emit_if(cond, then_branch, else_branch)
@@ -997,7 +1008,7 @@ fn emit_node(n: &ExprNode, e: &Expr) -> String {
             }
         }
         ExprNode::While { cond, body, until_form } => {
-            let c = emit_expr(cond);
+            let c = emit_condition(cond);
             let c = if *until_form { format!("!({c})") } else { c };
             format!("while ({c}) {{\n{}\n}}", indent(&emit_expr(body)))
         }
@@ -1351,7 +1362,7 @@ pub(super) fn emit_return_value(e: &Expr) -> String {
 /// return-position literal does (`c ? { k: true } : {}` would otherwise
 /// type one arm `<String, Any?>` against a `<String, Boolean>` return).
 pub(super) fn emit_if_return_value(cond: &Expr, then_branch: &Expr, else_branch: &Expr) -> String {
-    let c = emit_expr(cond);
+    let c = emit_condition(cond);
     let (mut then_nn, mut else_nn) = (Vec::new(), Vec::new());
     guarded_nonnull(cond, &mut then_nn, &mut else_nn);
     let then = with_nonnull(&then_nn, || indent(&emit_value_arm(then_branch)));
@@ -1434,7 +1445,7 @@ fn emit_bool_op(op: BoolOpKind, left: &Expr, right: &Expr, e: &Expr) -> String {
 }
 
 fn emit_if(cond: &Expr, then_branch: &Expr, else_branch: &Expr) -> String {
-    let c = emit_expr(cond);
+    let c = emit_condition(cond);
     // Properties the condition proves non-null are read with `!!` in the
     // branch where they hold (Kotlin won't smart-cast a mutable property).
     let (mut then_nn, mut else_nn) = (Vec::new(), Vec::new());
