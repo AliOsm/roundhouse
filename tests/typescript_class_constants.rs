@@ -201,9 +201,11 @@ fn a_files_constant_named_like_something_the_module_reads_is_refused() {
     for source in [
         "Error = 2\nclass Failure < StandardError\nend\n",
         "RecordInvalid = 2\nclass Failure\n  def check(error)\n    error.is_a?(ActiveRecord::RecordInvalid)\n  end\nend\n",
+        "Inflector = 2\nclass Failure\n  def run\n    Inflector\n  end\nend\n",
     ] {
         let (_, errors) = emit_and_run::real_blog().write("app/services/failure.rb", source).emit(BuildTarget::Typescript);
-        assert_eq!(errors.len(), 1, "{source}{errors:?}");
-        assert!(format!("{errors:?}").contains("already reads as something else"), "{errors:?}");
+        // The app's views read `Inflector` too, which is refused as another file's.
+        let clashes = errors.iter().filter(|error| format!("{error:?}").contains("already reads as something else")).count();
+        assert_eq!(clashes, 1, "{source}{errors:?}");
     }
 }

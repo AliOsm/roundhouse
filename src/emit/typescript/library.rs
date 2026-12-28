@@ -708,8 +708,10 @@ fn top_level_constant_decls(classes: &[&LibraryClass], imports: &[JsImport]) -> 
     ];
     let taken = |name: &str| {
         GLOBALS.contains(&name)
-            || imports.iter().any(|import| matches!(import, JsImport::Named { names, .. }
-                if names.iter().any(|(imported, alias)| alias.as_deref().unwrap_or(imported.as_str()) == name)))
+            || imports.iter().any(|import| match import {
+                JsImport::Named { names, .. } => names.iter().any(|(imported, alias)| alias.as_deref().unwrap_or(imported.as_str()) == name),
+                JsImport::Star { alias, .. } => alias == name,
+            })
             || classes.iter().any(|class| class.name.0.as_str().split("::").any(|segment| segment == name))
     };
     let mut decls: indexmap::IndexMap<&str, JsDecl> = indexmap::IndexMap::new();
