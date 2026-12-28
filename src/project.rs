@@ -1256,7 +1256,7 @@ fn report_typescript_enumerable(app: &App, target: BuildTarget) {
     if !matches!(target, BuildTarget::Typescript | BuildTarget::TypescriptWorker) {
         return;
     }
-    for lc in app.library_classes.iter().filter(|lc| lc.origin.is_none() && lc.includes.iter().any(|m| m.0.as_str() == "Enumerable")) {
+    for lc in app.library_classes.iter().filter(|lc| lc.origin.is_none() && lc.includes().any(|m| m.0.as_str() == "Enumerable")) {
         emit::diagnostics::report_unsupported(
             lc.methods.first().map(|m| m.name_span).unwrap_or(lc.parent_span),
             target.as_str(),
@@ -2039,7 +2039,7 @@ fn app_uses_date(app: &App) -> bool {
     }
     fn class_has_date(lc: &crate::dialect::LibraryClass) -> bool {
         lc.methods.iter().any(method_has_date)
-            || lc.constants.iter().any(|(_, e)| expr_has_date(e))
+            || lc.constants().any(|(_, e)| expr_has_date(e))
             || lc.calls().any(expr_has_date)
     }
     let mut has_date = app.schema.tables.values().any(|table|
@@ -2353,7 +2353,7 @@ fn app_uses_active_record_encryption(app: &App) -> bool {
     }
     fn class_mentions(lc: &crate::dialect::LibraryClass) -> bool {
         lc.methods.iter().any(method_mentions)
-            || lc.constants.iter().any(|(_, e)| mentions_ar_encryption(e))
+            || lc.constants().any(|(_, e)| mentions_ar_encryption(e))
             || lc.calls().any(mentions_ar_encryption)
     }
     if app.boot_program.iter().any(mentions_ar_encryption) {
@@ -2428,6 +2428,29 @@ fn app_uses_active_record_encryption(app: &App) -> bool {
         }
     }
     false
+}
+
+/// Not in every tree: an app without a `t.time` column keeps the output it had.
+fn settle_clock_columns(files: &mut Vec<(String, String)>, app: &App) -> Result<(), String> {
+    const FILES: [&str; 2] = ["runtime/active_record_clock_columns.rb", "runtime/active_support_clock_parts.rb"];
+    const SIG: &str = "sig/runtime/active_record_clock_columns.rbs";
+    const ANCHOR: &str = "require_relative \"runtime/json_column\"\n";
+    const REQUIRE: &str = "require_relative \"runtime/active_record_clock_columns\"\n";
+    if !crate::lower::clock_columns::has_clock_column(app) {
+        files.retain(|(path, _)| !FILES.contains(&path.as_str()));
+        return Ok(());
+    }
+    if !files.iter().any(|(path, _)| path == SIG) {
+        let rbs = crate::runtime_files::read_to_string("runtime/spinel/active_record_clock_columns.rbs")
+            .map_err(|e| format!("read runtime/spinel/active_record_clock_columns.rbs: {e}"))?;
+        files.push((SIG.to_string(), rbs));
+    }
+    let (_, boot) = files.iter_mut().rfind(|(path, _)| path == "boot.rb").ok_or("boot.rb missing for the t.time require")?;
+    if !boot.contains(REQUIRE) {
+        let at = boot.find(ANCHOR).ok_or("boot.rb missing the json_column require (t.time anchor)")?;
+        boot.insert_str(at + ANCHOR.len(), REQUIRE);
+    }
+    Ok(())
 }
 
 /// `boot.rb` requires `runtime/active_record_encryption` after the JSON-column
@@ -2515,7 +2538,7 @@ fn refuse_file_constants(app: &App, target: BuildTarget) -> Result<(), String> {
     let Some(holder) = app.library_classes.iter().find(|lc| lc.is_file_constants()) else {
         return Ok(());
     };
-    let span = holder.constants.first().map(|(_, value)| value.span).unwrap_or_default();
+    let span = holder.constants().next().map(|(_, value)| value.span).unwrap_or_default();
     let message = format!(
         "{} is a file of top-level constants with no class or module, which this target has no representation for; use Ruby, JRuby or Spinel",
         holder.name.0.as_str()
@@ -2550,7 +2573,7 @@ fn report_spinel_file_constant_uses(app: &App) {
         .library_classes
         .iter()
         .filter(|lc| lc.is_file_constants())
-        .flat_map(|lc| lc.constants.iter().map(|(name, value)| (name.as_str(), value)))
+        .flat_map(|lc| lc.constants().map(|(name, value)| (name.as_str(), value)))
         .collect();
     if constants.is_empty() {
         return;
@@ -2656,9 +2679,9 @@ fn report_spinel_file_constant_uses(app: &App) {
         .filter(|lc| !lc.is_file_constants())
         .map(|lc| {
             let mut spans = vec![lc.parent_span];
-            spans.extend(lc.include_spans.iter().copied());
+            spans.extend(lc.include_spans().copied());
             spans.extend(lc.methods.iter().map(|m| m.name_span));
-            spans.extend(lc.constants.iter().map(|(_, value)| value.span));
+            spans.extend(lc.constants().map(|(_, value)| value.span));
             (lc.name.0.as_str(), lc.parent.as_ref(), lc.parent_span, spans)
         })
         .chain(app.models.iter().map(|m| (m.name.0.as_str(), m.parent.as_ref(), m.parent_span, vec![m.parent_span, m.span])))
@@ -2684,10 +2707,10 @@ fn report_spinel_file_constant_uses(app: &App) {
     // Modules mixed in through a file constant.
     for lc in app.library_classes.iter().filter(|lc| !lc.is_file_constants()) {
         let owner = lc.name.0.as_str();
-        for (i, included) in lc.includes.iter().enumerate() {
+        for (i, included) in lc.includes().enumerate() {
             if let Some(constant) = named(included.0.as_str()) {
                 report(
-                    lc.include_spans.get(i).copied().unwrap_or_else(|| declared_at(owner, &[])),
+                    lc.include_source(i).unwrap_or_else(|| declared_at(owner, &[])),
                     "a file constant as a mixin",
                     mixed_in_file_constant(owner, "include", &constant),
                 );
@@ -2695,7 +2718,7 @@ fn report_spinel_file_constant_uses(app: &App) {
         }
         mixins(owner, &lc.calls().collect::<Vec<_>>());
         // A class-body call the tree replays (`register Object::Legacy`) runs as the class loads too.
-        for expr in lc.constants.iter().map(|(_, value)| value).chain(lc.calls()) {
+        for expr in lc.constants().map(|(_, value)| value).chain(lc.calls()) {
             object_reads(expr, owner);
         }
     }
@@ -3050,7 +3073,7 @@ fn report_controller_content_type_writers(app: &App, target: BuildTarget) {
         } else if let Some(c) = app.library_classes.iter().find(|c| &c.name == id) {
             if c.methods.iter().any(|m| m.name.as_str() == "content_type="
                 && m.receiver == crate::dialect::MethodReceiver::Instance) { return Some(false); }
-            (c.parent.as_ref(), c.includes.clone())
+            (c.parent.as_ref(), c.cloned_includes())
         } else {
             (None, Vec::new())
         };
@@ -3439,7 +3462,7 @@ fn report_dry_struct_stdlib(app: &App, target: BuildTarget) {
                 visit(&method.body, target);
             }
             // Shared defaults are class constants, evaluated at load.
-            for (_, value) in &lc.constants {
+            for (_, value) in lc.constants() {
                 visit(value, target);
             }
         }
@@ -4058,8 +4081,7 @@ fn report_test_unknown_constants(app: &App, target: BuildTarget) {
             let full = c.name.0.as_str().to_string();
             let last = full.rsplit("::").next().unwrap_or_default().to_string();
             let constants: Vec<String> = c
-                .constants
-                .iter()
+                .constants()
                 .flat_map(|(name, _)| [format!("{full}::{}", name.as_str()), format!("{last}::{}", name.as_str())])
                 .collect();
             [full, last].into_iter().chain(constants)
@@ -4199,12 +4221,12 @@ fn report_url_helpers_includes(app: &App, target: BuildTarget) {
         return;
     }
     for class in &app.library_classes {
-        for (i, included) in class.includes.iter().enumerate() {
+        for (i, included) in class.includes().enumerate() {
             if included.0.as_str() != "RouteHelpers" {
                 continue;
             }
             crate::emit::diagnostics::report_unsupported(
-                class.include_spans.get(i).copied().unwrap_or_default(), target.as_str(), "include of the route url_helpers",
+                class.include_spans().nth(i).copied().unwrap_or_default(), target.as_str(), "include of the route url_helpers",
                 format!("`{}` includes Rails.application.routes.url_helpers, whose helpers only the ruby emit gives a class", class.name.0),
             );
         }
@@ -4804,15 +4826,6 @@ fn without_auto_source_gems(app: &App, target: BuildTarget) -> Option<App> {
         })
     };
     let mut trimmed = app.clone();
-    // A class records no span of its own: the first real file among its parts names where it was written.
-    let file_of_class = |c: &crate::dialect::LibraryClass| {
-        // The class's own header first: a macro the gem defines (parslet's `rule`) leaves its expanded methods' spans in the gem.
-        std::iter::once(c.parent_span.file)
-            .chain(c.include_spans.iter().map(|span| span.file))
-            .chain(c.constants.iter().map(|(_, value)| value.span.file))
-            .chain(c.methods.iter().map(|m| m.body.span.file))
-            .find(|file| file.0 != 0)
-    };
     let dropped: crate::det::HashSet<String> = app
         .library_classes
         .iter()
@@ -4845,7 +4858,7 @@ fn without_auto_source_gems(app: &App, target: BuildTarget) -> Option<App> {
     Some(trimmed)
 }
 
-pub(crate) use crate::source_gem_shake::{compiled_on_the_ruby_family, shakes_source_gems};
+pub(crate) use crate::source_gem_shake::{compiled_on_the_ruby_family, file_of_class, shakes_source_gems};
 
 fn target_files_inner(
     mut lent: Lent<'_>,
@@ -5096,6 +5109,9 @@ fn target_files_inner(
     report_unrun_after_initialize(app, target);
     reject_model_name_collisions(app, target)?;
     report_datetime_local_reads(app, target);
+    for d in crate::lower::clock_columns::refusals(app, target.as_str()) {
+        emit::diagnostics::push(d);
+    }
     report_counted_words(app, target);
     report_own_field_error_proc(app, target);
     report_roda_form_fields(app, target);
@@ -7392,6 +7408,7 @@ fn ruby_family_runtime_files(
     if flavor == RubyFlavor::CRuby {
         apply_locked_external_gem_wiring(&mut files, app);
     }
+    apply_solid_queue_fugit(&mut files, app);
     // AGAIN, on purpose, and this time PERFORMING them. `spinel_files`
     // appended a commented-out block to the spinel tree's boot.rb (that
     // target cannot perform a mixin — see `apply_module_mixins`), and the
@@ -7401,6 +7418,7 @@ fn ruby_family_runtime_files(
     // the ruby family is the one that can run the lines.
     apply_module_mixins(&mut files, app, MixinForm::ExplicitReceiver);
     apply_boot_program(&mut files, app, RequireTarget::RubyFamily);
+    apply_cache_store_name(&mut files, true)?;
     // Overlay boot replaced the spinel boot, so the flags written into
     // that file in `spinel_files` are gone. Write them again here.
     apply_environment_flags(&mut files, app);
@@ -7418,6 +7436,7 @@ fn ruby_family_runtime_files(
         inject_cruby_date_calendar_boot_requires(&mut files)?;
     }
     settle_typed_store_dates(&mut files, app)?;
+    settle_clock_columns(&mut files, app)?;
     inject_array_column_require(&mut files, app)?;
     inject_active_record_encryption_require(&mut files, app)?;
     // The overlay's json_column carries the store codec over ActiveSupport's own indifferent Hash, and the serialize
@@ -7445,6 +7464,7 @@ fn ruby_family_runtime_files(
     // Not CRuby's alone: JRuby bundles net-smtp as a gem too.
     apply_net_smtp_gem(&mut files);
     drop_solid_queue_standin(app, &mut files);
+    apply_job_instances(app, &mut files);
     // The overlay's entries (main.rb, config.ru, sidekiq.rb) replaced the spinel tree's.
     apply_app_initializers(&mut files, app, RequireTarget::RubyFamily)?;
     // Last of the passes that write boot.rb, as `enable_yjit` is the last initializer of Rails' boot.
@@ -8088,8 +8108,8 @@ fn apply_file_programs(files: &mut Vec<(String, String)>, app: &App) {
     };
     let gem_alone = |lc: &crate::dialect::LibraryClass| {
         lc.methods.iter().all(|m| in_program(m.body.span))
-            && lc.constants.iter().all(|(_, value)| in_program(value.span))
-            && lc.include_spans.iter().all(|span| in_program(*span))
+            && lc.constants().all(|(_, value)| in_program(value.span))
+            && lc.include_spans().all(|span| in_program(*span))
     };
     for lc in &app.library_classes {
         let name = lc.name.0.as_str();
@@ -9408,7 +9428,7 @@ fn apply_cable_actions(files: &mut [(String, String)], app: &App) {
             for module in initializer_mixins(class, MixinKind::Include).into_iter().rev() {
                 order.push((module, false));
             }
-            for include in lc.includes.iter().rev() {
+            for include in lc.includes().rev() {
                 if let Some(module) = class_named(include.0.as_str()) {
                     order.push((module, false));
                 }
@@ -9622,6 +9642,29 @@ fn apply_database_pragmas(files: &mut [(String, String)], app: &App) {
         generated.push_str(&format!("{indent}end\n{indent}{TAIL_MARK}"));
         content.replace_range(mark..end, &generated);
     }
+}
+
+/// `config/storage.yml`'s Disk roots (`App::storage_roots`) into the disk
+/// service's `root`: one arm per environment, keyed as the pragmas are. An
+/// environment without one keeps the service's default.
+fn apply_storage_roots(files: &mut [(String, String)], app: &App) {
+    const DEFAULT: &str = "      Rails.env_name == \"test\" ? \"tmp/storage\" : \"storage/files\"\n";
+    if app.storage_roots.is_empty() {
+        return;
+    }
+    let (_, disk) = files
+        .iter_mut()
+        .find(|(path, _)| path == "runtime/active_storage_disk.rb")
+        .expect("the ruby family ships the disk service");
+    let lit = crate::emit::ruby::expr::ruby_str_literal;
+    let mut arms = String::from("      case Rails.env_name.to_s\n");
+    for (env, root) in &app.storage_roots {
+        let unset = if env == "development" { ", \"\"" } else { "" };
+        arms.push_str(&format!("      when {}{unset} then {}\n", lit(env), lit(root)));
+    }
+    arms.push_str(&format!("      else\n  {DEFAULT}      end\n"));
+    assert!(disk.contains(DEFAULT), "active_storage_disk.rb's default root moved");
+    *disk = disk.replacen(DEFAULT, &arms, 1);
 }
 
 /// `config/database.yml`'s literal pool sizes (`App::database_pool_sizes`,
@@ -12061,6 +12104,7 @@ fn report_keyword_params(app: &App, target: &str) {
 pub const RUBY_FAMILY_RUNTIME_CONSTANTS: &[&str] = &[
     "ActionController::ParameterMissing",
     "ActionController::UnpermittedParameters",
+    "ActionController::UnfilteredParameters",
     "ActionController::UnknownFormat",
     "ActionController::BadRequest",
     "ActionController::Redirecting::UnsafeRedirectError",
@@ -12316,7 +12360,7 @@ fn unavailable_class_module_construct(name: &str, target: &str) -> Option<&'stat
         | "FileUtils" | "ActiveRecord::ConnectionAdapters::SQLite3Adapter"
         // runtime/spinel/active_support_cache.rb.
         | "ActiveSupport::Cache" | "ActiveSupport::Cache::MemoryStore"
-        | "ActiveSupport::Cache::NullStore"
+        | "ActiveSupport::Cache::NullStore" | "ActiveSupport::Cache::Store"
         // rqrcode_core's / spinel-rqrcode's.
         | "RQRCodeCore::QRCodeRunTimeError" | "RQRCodeCore::QRCodeArgumentError"
         | "GC" | "OpenSSL::HMAC" | "CSV::MalformedCSVError"
@@ -13040,7 +13084,7 @@ fn report_unsupported_bundled_constants(app: &App, target: BuildTarget) {
                 let matches_owner = |cls: &str| cls == owner || (!rooted && cls.ends_with(&suffix));
                 app.library_classes
                     .iter()
-                    .any(|c| matches_owner(c.name.0.as_str()) && c.constants.iter().any(|(k, _)| k.as_str() == name))
+                    .any(|c| matches_owner(c.name.0.as_str()) && c.constants().any(|(k, _)| k.as_str() == name))
             };
             let segs: Vec<&str> = path.iter().map(|s| s.as_str()).skip_while(|s| matches!(*s, "" | "Object")).collect();
             match segs.as_slice() {
@@ -13564,7 +13608,7 @@ fn report_unsupported_bundled_constants(app: &App, target: BuildTarget) {
                     }
                 }
             }
-            for (_, value) in &class.constants {
+            for (_, value) in class.constants() {
                 visit(value);
             }
             for call in class.calls() {
@@ -13654,11 +13698,11 @@ fn report_unsupported_bundled_constants(app: &App, target: BuildTarget) {
 /// through here: `Comparable` and `Enumerable` the strict emitters model,
 /// so their includes are not the module's absence.
 fn report_unmodeled_includes(app: &App, target: &str, class: &crate::dialect::LibraryClass) {
-    for (i, included) in class.includes.iter().enumerate() {
+    for (i, included) in class.includes().enumerate() {
         if !UNMODELED_MIXINS.contains(&included.0.as_str()) {
             continue;
         }
-        let span = class.include_spans.get(i).copied().unwrap_or_default();
+        let span = class.include_spans().nth(i).copied().unwrap_or_default();
         report_unavailable_class_value(app, target, included.0.as_str(), span);
     }
 }
@@ -13804,6 +13848,25 @@ fn drop_solid_queue_standin(app: &App, files: &mut Vec<(String, String)>) {
     for (path, text) in files.iter_mut() {
         if path == "boot.rb" {
             *text = text.replace(line, "");
+        }
+    }
+}
+
+fn apply_job_instances(app: &App, files: &mut Vec<(String, String)>) {
+    const PATH: &str = "runtime/active_job_enqueue.rb";
+    const HEAD: &str = "  # >>> generated: job-instances\n";
+    const TAIL: &str = "  # <<< generated: job-instances\n";
+    if !app.enqueues_job_instances {
+        files.retain(|(path, _)| path != PATH && path != "sig/runtime/active_job_enqueue.rbs");
+        for (_, text) in files.iter_mut().filter(|(path, _)| path == "boot.rb") {
+            *text = text.replace("require_relative \"runtime/active_job_enqueue\"\n", "");
+        }
+        return;
+    }
+    let generated = format!("{HEAD}{}{TAIL}", crate::lower::job_instances::registry_source(app));
+    for (_, text) in files.iter_mut().filter(|(path, _)| path == PATH) {
+        if let (Some(start), Some(end)) = (text.find(HEAD), text.find(TAIL)) {
+            text.replace_range(start..end + TAIL.len(), &generated);
         }
     }
 }
@@ -14276,6 +14339,7 @@ fn spinel_files(app: &App, fixture: &Path, param_binds: bool, cruby: bool) -> Re
         files.retain(|(p, _)| !DATE_PACKAGE_FILES.contains(&p.as_str()));
     }
     settle_typed_store_dates(&mut files, app)?;
+    settle_clock_columns(&mut files, app)?;
 
     // Always-on AR JSON entrypoint signatures (date rewrite RBS is gated above).
     {
@@ -14360,6 +14424,9 @@ fn spinel_files(app: &App, fixture: &Path, param_binds: bool, cruby: bool) -> Re
         let rbs = crate::runtime_files::read_to_string("runtime/spinel/active_job_serialization.rbs")
             .map_err(|e| format!("read runtime/spinel/active_job_serialization.rbs: {e}"))?;
         files.push(("sig/runtime/active_job_serialization.rbs".to_string(), rbs));
+        let rbs = crate::runtime_files::read_to_string("runtime/spinel/active_job_enqueue.rbs")
+            .map_err(|e| format!("read runtime/spinel/active_job_enqueue.rbs: {e}"))?;
+        files.push(("sig/runtime/active_job_enqueue.rbs".to_string(), rbs));
     }
 
     // Sidekiq pushes (queue_adapter :sidekiq): the envelope writer and
@@ -15041,6 +15108,7 @@ fn spinel_files(app: &App, fixture: &Path, param_binds: bool, cruby: bool) -> Re
     // is read in later, by `ruby_family_runtime_files`.
     apply_database_pragmas(&mut files, app);
     apply_database_pool_sizes(&mut files, app);
+    apply_storage_roots(&mut files, app);
     apply_database_config_options(&mut files, app);
     apply_seeds_boot_require(&mut files);
     apply_database_routes(&mut files, app);
@@ -15080,7 +15148,12 @@ fn spinel_files(app: &App, fixture: &Path, param_binds: bool, cruby: bool) -> Re
     // Not a program's anchor: this tree writes no gem file programs.
     rewrite_carried_requires(&mut files, app, |_| None);
     drop_solid_queue_standin(app, &mut files);
+    apply_job_instances(app, &mut files);
     apply_app_initializers(&mut files, app, RequireTarget::Spinel)?;
+    apply_mail_hooks(&mut files, app)?;
+    if !cruby {
+        apply_cache_store_name(&mut files, false)?;
+    }
     // Not the sending deliveries for an app with no mailer of its own: it sends nothing, and net/smtp and openssl
     // would cost its build about 44% more analysis (real-blog).
     if !cruby {
@@ -15094,6 +15167,65 @@ fn spinel_files(app: &App, fixture: &Path, param_binds: bool, cruby: bool) -> Re
         }
     }
     Ok((files, test_stems))
+}
+
+/// `ActiveSupport::Cache::Store`, the parent Rails' stores share, for an app that names it. Every store of the Spinel
+/// tree is a `Rails::Cache`, so there it is that class by another name. The Ruby family's `Rails.cache` is a class of its
+/// own (`runtime/rails_cache.rb`), so there it is a module both include.
+fn apply_cache_store_name(files: &mut Vec<(String, String)>, cruby: bool) -> Result<(), String> {
+    const NAME: &str = "ActiveSupport::Cache::Store";
+    if !files.iter().any(|(p, c)| p.ends_with(".rb") && !p.starts_with("runtime/") && c.contains(NAME)) {
+        return Ok(());
+    }
+    let (path, text) = if cruby {
+        ("runtime/rails_cache.rb", "\nmodule ActiveSupport\n  module Cache\n    module Store\n    end\n  end\nend\nRails::Cache.include(ActiveSupport::Cache::Store)\nRails::MemoryStore.include(ActiveSupport::Cache::Store)\n")
+    } else {
+        ("runtime/active_support_cache.rb", "\nmodule ActiveSupport\n  module Cache\n    Store = Rails::Cache\n  end\nend\n")
+    };
+    let file = files.iter_mut().find(|(p, _)| p == path).ok_or_else(|| format!("the tree has no {path}"))?;
+    file.1.push_str(text);
+    if !cruby {
+        // Not the alias: Spinel reads a signature's type by the class's own name.
+        for (_, sig) in files.iter_mut().filter(|(p, _)| p.ends_with(".rbs") && !p.starts_with("sig/runtime/")) {
+            *sig = sig.replace(NAME, "Rails::Cache");
+        }
+    }
+    Ok(())
+}
+
+/// `runtime/ruby/action_mailer_hooks.rb` rides the tree only for an app that registers a mail interceptor or observer
+/// (`ingest::mail_hooks`): it redefines how `ActionMailer::Message` delivers, and any other app keeps the plain one.
+fn apply_mail_hooks(files: &mut Vec<(String, String)>, app: &App) -> Result<(), String> {
+    if !app.mail_hooks.wanted() {
+        return Ok(());
+    }
+    // Not redefinitions of the whole methods: the one line the reopened class changes in each.
+    const DELIVERS: &str = "ActionMailer::Base.__deliver_message(self) if @perform_deliveries\n";
+    const ANCHOR: &str = "      unless @attachments.empty?\n        out = out + \"Content-Type: multipart/mixed;";
+    let mailer = files
+        .iter_mut()
+        .find(|(p, _)| p == "runtime/action_mailer.rb")
+        .ok_or("the tree has no runtime/action_mailer.rb")?;
+    if mailer.1.matches(ANCHOR).count() != 1 || mailer.1.matches(DELIVERS).count() != 1 {
+        return Err("runtime/action_mailer.rb: `__push` or `encoded` no longer has the line a mail's hooks take the place of".into());
+    }
+    mailer.1 = mailer.1.replacen(DELIVERS, "__deliver_hooked\n", 1);
+    mailer.1 = mailer.1.replacen(ANCHOR, &format!("      __set_headers.each {{ |header| added = added + header.__line }}\n{ANCHOR}"), 1);
+    mailer.1.push_str("\nrequire_relative \"action_mailer_hooks\"\n");
+    // Not left beside the reopened class's wider signatures: Spinel takes one declaration per method.
+    if let Some((_, sig)) = files.iter_mut().find(|(p, _)| p == "sig/runtime/action_mailer.rbs") {
+        for narrow in ["    def headers: () -> Hash[String, String]\n", "    def []: (String name) -> Header?\n"] {
+            if sig.matches(narrow).count() != 1 {
+                return Err(format!("runtime/action_mailer.rbs no longer declares {:?} once", narrow.trim()));
+            }
+            *sig = sig.replacen(narrow, "", 1);
+        }
+    }
+    for (extension, folder) in [("rb", "runtime"), ("rbs", "sig/runtime")] {
+        let content = crate::runtime_files::read_to_string(&format!("runtime/ruby/action_mailer_hooks.{extension}"))?;
+        files.push((format!("{folder}/action_mailer_hooks.{extension}"), content));
+    }
+    Ok(())
 }
 
 /// geared_pagination's `set_page_and_extract_portion_from` sets `@page` on
@@ -16262,6 +16394,27 @@ end
     files.push(("runtime/git_gems.rb".into(), body));
     files.retain(|(path, _)| path != "Gemfile.lock");
     Ok(())
+}
+
+// Not left to the model's own `require "fugit"`: solid_queue's models are compiled in without the gem's files' requires.
+fn apply_solid_queue_fugit(files: &mut Vec<(String, String)>, app: &App) {
+    let Some(lock) = app.gem_lock.as_ref() else { return };
+    let Some(version) = lock.version_of("fugit") else { return };
+    let named = app.models.iter().any(|m| m.name.0.as_str() == "SolidQueue::RecurringTask")
+        && files.iter().any(|(path, content)| path.ends_with("solid_queue/recurring_task.rb") && names_constant(content, "Fugit"));
+    if !named || lock.is_source("fugit") {
+        return;
+    }
+    for (path, content) in files.iter_mut() {
+        if path == "Gemfile" && !content.contains("gem \"fugit\"") {
+            content.push_str(&format!("\n# Required by solid_queue's RecurringTask.\ngem \"fugit\", \"= {version}\"\n"));
+        }
+        if path == "boot.rb" && !content.contains("require \"fugit\"\n") {
+            // Not a require: only a recurring task's own methods reach fugit, and most apps on solid_queue call none.
+            insert_require_line(content, "autoload :Fugit, \"fugit\"\n");
+        }
+    }
+    files.retain(|(path, _)| path != "Gemfile.lock");
 }
 
 /// Carry direct, unmodeled gems that the emitted CRuby app actually names.
@@ -19899,7 +20052,7 @@ fn carry_source_file_path_targets(
     let mut needed = BTreeSet::new();
     crate::lower::for_each_emit_body_ref(app, &mut |e| collect(e, &mut needed));
     for lc in &app.library_classes {
-        for (_, val) in &lc.constants {
+        for (_, val) in lc.constants() {
             collect(val, &mut needed);
         }
         for init in lc.ran.variables() {
@@ -20078,7 +20231,7 @@ fn carry_rails_root_joined_files(
         collect(&view.body, &mut candidates);
     }
     for lc in &app.library_classes {
-        for (_, val) in &lc.constants {
+        for (_, val) in lc.constants() {
             collect(val, &mut candidates);
         }
     }
@@ -20099,7 +20252,7 @@ fn carry_rails_root_joined_files(
             collect(&helper.body, &mut candidates);
         }
         for inner in &tm.inner_classes {
-            for (_, val) in &inner.constants {
+            for (_, val) in inner.constants() {
                 collect(val, &mut candidates);
             }
             for method in &inner.methods {

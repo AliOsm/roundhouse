@@ -8653,7 +8653,7 @@ impl HtmlSafeMarks {
             if c.parent.is_none() {
                 c.parent = lc.parent.as_ref().map(|p| p.0.as_str().to_string());
             }
-            c.includes.extend(lc.includes.iter().map(|i| i.0.as_str().to_string()));
+            c.includes.extend(lc.includes().map(|i| i.0.as_str().to_string()));
             c.defines.extend(lc.methods.iter().map(|d| (d.name.as_str().to_string(), singleton(d))));
             for e in lc.calls() {
                 macro_shadows(e, c);
@@ -9106,7 +9106,7 @@ fn time_column_names(
         let mut set = crate::det::HashSet::default();
         if let Some(table) = app.schema.tables.get(&m.table.0) {
             for col in &table.columns {
-                if matches!(col.col_type, crate::schema::ColumnType::DateTime | crate::schema::ColumnType::Date | crate::schema::ColumnType::Time) {
+                if matches!(col.col_type, crate::schema::ColumnType::DateTime | crate::schema::ColumnType::Date | crate::schema::ColumnType::Time | crate::schema::ColumnType::Clock) {
                     set.insert(col.name.as_str().to_string());
                 }
             }
@@ -9962,7 +9962,7 @@ pub(crate) fn view_context_helpers(app: &crate::App) -> crate::det::HashSet<Stri
         .library_classes
         .iter()
         .filter(|c| c.name.0.as_str() == "ActionView::Base")
-        .flat_map(|c| c.includes.iter())
+        .flat_map(|c| c.includes())
         .collect();
     let mut seen = crate::det::HashSet::default();
     let mut out = crate::det::HashSet::default();
@@ -9977,7 +9977,7 @@ pub(crate) fn view_context_helpers(app: &crate::App) -> crate::det::HashSet<Stri
                     .filter(|m| m.receiver == crate::dialect::MethodReceiver::Instance && m.visibility == crate::dialect::MethodVisibility::Public)
                     .map(|m| m.name.as_str().to_string()),
             );
-            pending.extend(c.includes.iter());
+            pending.extend(c.includes());
         }
     }
     out

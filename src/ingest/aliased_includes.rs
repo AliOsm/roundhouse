@@ -10,7 +10,7 @@ pub(super) fn resolve(app: &mut App) {
     let declared: crate::det::HashSet<String> = app.library_classes.iter().map(|lc| lc.name.0.to_string()).collect();
     let mut aliases: crate::det::HashMap<String, String> = crate::det::HashMap::default();
     for lc in &app.library_classes {
-        for (name, value) in &lc.constants {
+        for (name, value) in lc.constants_own_last() {
             if let ExprNode::Const { path } = &*value.node {
                 let rooted = path.first().is_some_and(|p| p.as_str().is_empty());
                 let written = path.iter().map(|p| p.as_str()).filter(|p| !p.is_empty()).collect::<Vec<_>>().join("::");
@@ -36,7 +36,7 @@ pub(super) fn resolve(app: &mut App) {
     }
     for lc in &mut app.library_classes {
         let owner = lc.name.0.to_string();
-        for included in &mut lc.includes {
+        for included in lc.includes_mut() {
             let written = included.0.to_string();
             // Not only the name as written: a bare `include Accessor` in `Shelf::Box` reads `Shelf::Accessor` first.
             let mut name = written.clone();

@@ -1721,8 +1721,8 @@ pub fn statically_resolved_external_includes(
         // The gem owning each include first: most classes include none,
         // and finding a class's source can scan every file of the app.
         let gems: Vec<(&crate::ident::ClassId, &str)> = class
-            .includes
-            .iter()
+            .includes()
+            
             .filter_map(|included| gem_owning_constant(&census, included.0.as_str()).map(|gem| (included, gem)))
             // Fail-closed: Git-sourced gems have no Gemfile pin path that
             // preserves the git remote — keep their includes unresolved.
@@ -1786,8 +1786,7 @@ fn source_for_library_class<'a>(
         })
         .or_else(|| {
             class
-                .constants
-                .iter()
+                .constants()
                 .find_map(|(_, expr)| from_file(expr.span.file))
         })
         .or_else(|| {
@@ -1908,7 +1907,7 @@ impl AppConstants {
         classes.extend(app.controllers.iter().map(|controller| controller.name.0.as_str().to_string()));
         classes.extend(app.library_classes.iter().map(|class| class.name.0.as_str().to_string()));
         for class in app.library_classes.iter().chain(app.rails_application.iter()) {
-            for (name, _) in &class.constants {
+            for (name, _) in class.constants() {
                 values.insert(format!("{}::{}", class.name.0.as_str(), name.as_str()));
             }
         }
@@ -2111,7 +2110,7 @@ fn gem_refusals(app: &crate::App, target: Option<&str>, inferred: bool) -> Vec<c
     }
     let defined_names = resolver.defined_names();
     for class in app.library_classes.iter().chain(app.rails_application.iter()) {
-        for parent in class.parent.iter().chain(&class.includes) {
+        for parent in class.parent.iter().chain(class.includes()) {
             if defined_names.contains(parent.0.as_str()) {
                 continue;
             }

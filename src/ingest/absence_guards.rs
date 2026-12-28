@@ -303,7 +303,7 @@ pub(super) fn mark(app: &mut App, source_gem: &SourceGemCode, shipped: &dyn Fn(&
     let mut declared: crate::det::HashSet<String> = app
         .library_classes
         .iter()
-        .flat_map(|c| c.constants.iter().map(|(n, _)| n.as_str().to_string()))
+        .flat_map(|c| c.constants().map(|(n, _)| n.as_str().to_string()))
         .chain(app.models.iter().flat_map(|m| m.body.iter().filter_map(|item| match item {
             crate::dialect::ModelBodyItem::Unknown { expr, .. } => match &*expr.node {
                 ExprNode::Assign { target: crate::expr::LValue::Const { path }, .. } => path.last().map(|n| n.as_str().to_string()),
@@ -368,7 +368,7 @@ pub(super) fn mark(app: &mut App, source_gem: &SourceGemCode, shipped: &dyn Fn(&
             let parts: Vec<&str> = name.split("::").filter(|s| !s.is_empty()).collect();
             (1..=parts.len()).map(move |k| parts[..k].join("::"))
         })
-        .chain(app.library_classes.iter().flat_map(|c| c.constants.iter().map(move |(n, _)| format!("{}::{}", c.name.0.as_str(), n.as_str()))))
+        .chain(app.library_classes.iter().flat_map(|c| c.constants().map(move |(n, _)| format!("{}::{}", c.name.0.as_str(), n.as_str()))))
         .chain(boot_assigned.iter().cloned())
         .chain(gem_written.iter().cloned())
         .chain(app.models.iter().flat_map(|m| m.body.iter().filter_map(move |item| match item {
@@ -382,7 +382,7 @@ pub(super) fn mark(app: &mut App, source_gem: &SourceGemCode, shipped: &dyn Fn(&
     // Of every entry by the name: an opening (`X.prepend(M)` read as one) has no parent of its own.
     let mut ancestry: crate::det::HashMap<String, Vec<String>> = crate::det::HashMap::default();
     for c in &app.library_classes {
-        let up = c.parent.iter().chain(c.includes.iter()).map(|p| p.0.as_str().trim_start_matches("::").to_string());
+        let up = c.parent.iter().chain(c.includes()).map(|p| p.0.as_str().trim_start_matches("::").to_string());
         ancestry.entry(c.name.0.as_str().to_string()).or_default().extend(up);
     }
     // In a gem's own code, a bare name the class's lexical scopes, Object, and its ancestors and mixins all lack: the
@@ -683,7 +683,7 @@ impl Ancestry {
             up.entry(name.to_string()).or_default().extend(written);
         };
         for c in &app.library_classes {
-            add(c.name.0.as_str(), c.parent.as_ref(), c.includes.clone());
+            add(c.name.0.as_str(), c.parent.as_ref(), c.cloned_includes());
         }
         for m in &app.models {
             add(m.name.0.as_str(), m.parent.as_ref(), crate::analyze::model_includes(m));
@@ -923,7 +923,7 @@ fn unreached_gated_classes(app: &mut App, source_gem_classes: &crate::det::HashS
         for m in &lc.methods {
             reads(&m.body, &mut named);
         }
-        for e in lc.calls().chain(lc.ran.variables()).chain(lc.constants.iter().map(|(_, v)| v)) {
+        for e in lc.calls().chain(lc.ran.variables()).chain(lc.constants().map(|(_, v)| v)) {
             reads(e, &mut named);
         }
     }

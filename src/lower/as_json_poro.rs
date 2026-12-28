@@ -276,6 +276,65 @@ pub fn apply_as_json_synthesis(app: &mut App, registry: &HashMap<ClassId, ClassI
     for view in &mut app.views {
         rewrite_to_json(&mut view.body, &written, &variants, &plain);
     }
+    let own = classes_with_own_as_json(app);
+    if !own.is_empty() {
+        super::for_each_hook_body(app, &mut |body| encode_through_as_json(body, &own));
+        for view in &mut app.views {
+            encode_through_as_json(&mut view.body, &own);
+        }
+    }
+}
+
+/// The classes no table backs that answer their own `as_json`, or an ancestor's, and no `to_json` of the app's.
+fn classes_with_own_as_json(app: &App) -> HashSet<ClassId> {
+    let mut parents: HashMap<ClassId, Option<ClassId>> = HashMap::default();
+    let mut defines: HashMap<ClassId, (bool, bool)> = HashMap::default();
+    let mut add = |id: &ClassId, parent: Option<ClassId>, names: Vec<&str>| {
+        parents.insert(id.clone(), parent);
+        defines.insert(id.clone(), (names.contains(&"as_json"), names.contains(&"to_json")));
+    };
+    let instance = |m: &MethodDef| m.receiver == MethodReceiver::Instance;
+    for c in app.library_classes.iter().filter(|c| !c.is_module) {
+        let mixed_in = app.library_classes.iter().filter(|module| module.is_module && c.includes().any(|id| *id == module.name));
+        let methods = c.methods.iter().chain(mixed_in.flat_map(|module| &module.methods));
+        add(&c.name, c.parent.clone(), methods.filter(|m| instance(m)).map(|m| m.name.as_str()).collect());
+    }
+    for m in app.models.iter().filter(|m| !app.schema.tables.contains_key(&m.table.0)) {
+        add(&m.name, m.parent.clone(), m.methods().filter(|m| instance(m)).map(|m| m.name.as_str()).collect());
+    }
+    parents
+        .keys()
+        .filter(|id| {
+            let mut at = Some((*id).clone());
+            let mut answers = false;
+            // Bounded: a parent chain written in a circle has no end.
+            for _ in 0..32 {
+                let Some(id) = at else { break };
+                match defines.get(&id) {
+                    // An inherited `to_json` too, above the class whose `as_json` it is.
+                    Some((_, true)) => return false,
+                    Some((as_json, false)) => answers |= as_json,
+                    None => break,
+                }
+                at = parents.get(&id).cloned().flatten();
+            }
+            answers
+        })
+        .cloned()
+        .collect()
+}
+
+/// `shape.to_json`: Ruby's `Object#to_json` is the `to_s`, quoted, where Rails' writes what `as_json` answers.
+fn encode_through_as_json(e: &mut Expr, own: &HashSet<ClassId>) {
+    e.node.for_each_child_mut(&mut |c| encode_through_as_json(c, own));
+    let ExprNode::Send { recv: Some(r), method, args, block: None, .. } = &mut *e.node else { return };
+    if method.as_str() == "to_json"
+        && args.is_empty()
+        && matches!(r.ty.as_ref(), Some(Ty::Class { id, .. }) if own.contains(id))
+    {
+        let value = std::mem::replace(r, Expr::new(e.span, ExprNode::SelfRef));
+        *e = super::to_json::encoded(value);
+    }
 }
 
 /// `<value>.to_json` → the same text a `render json:` of it writes; what has no writer falls back to `JSON.generate`, as before.
@@ -710,6 +769,7 @@ fn settle_ams_writers(app: &mut App, registry: &HashMap<ClassId, ClassInfo>) -> 
                             Some(crate::schema::ColumnType::DateTime | crate::schema::ColumnType::Time) => {
                                 Some(("time", method.as_str().to_string()))
                             }
+                            Some(crate::schema::ColumnType::Clock) => Some(("clock", method.as_str().to_string())),
                             Some(crate::schema::ColumnType::Date) => Some(("date", method.as_str().to_string())),
                             _ => None,
                         }
@@ -783,7 +843,7 @@ fn settle_ams_writers(app: &mut App, registry: &HashMap<ClassId, ClassInfo>) -> 
                         } else {
                             let support = Expr::new(span, ExprNode::Const { path: vec![Symbol::from("ActiveSupport")] });
                             with_ty(
-                                Expr::new(span, ExprNode::Send { recv: Some(support), method: Symbol::from("json_time"), args: vec![raw], block: None, parenthesized: true }),
+                                Expr::new(span, ExprNode::Send { recv: Some(support), method: Symbol::from(if kind == "clock" { "json_clock" } else { "json_time" }), args: vec![raw], block: None, parenthesized: true }),
                                 Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() },
                             )
                         };
@@ -1357,6 +1417,9 @@ fn pair_encoding(pair: &JsonPair, table: Option<&crate::schema::Table>, info: &C
                 }
                 if matches!(c.col_type, crate::schema::ColumnType::DateTime | crate::schema::ColumnType::Time) {
                     return Ok(PairEncoding::ZonedTime);
+                }
+                if c.col_type == crate::schema::ColumnType::Clock {
+                    return Ok(PairEncoding::ClockColumn);
                 }
             }
             let ty = match info.instance_methods.get(name) {

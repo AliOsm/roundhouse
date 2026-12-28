@@ -483,6 +483,10 @@ mod params_inherited_json_app;
 mod params_inherited_json;
 #[path = "support/params_splat_lists_app.rs"]
 mod params_splat_lists_app;
+#[path = "emit_and_run/param_value_ops.rs"]
+mod param_value_ops;
+#[path = "support/param_value_ops_app.rs"]
+mod param_value_ops_app;
 #[path = "emit_and_run/params_splat_lists.rs"]
 mod params_splat_lists;
 #[path = "support/controller_build_hash_var_app.rs"]
@@ -623,6 +627,14 @@ mod interpolated_constantize;
 mod multi_constant_calls;
 #[path = "support/interpolated_constantize_app.rs"]
 mod interpolated_constantize_app;
+#[path = "emit_and_run/controller_reader_overrides.rs"]
+mod controller_reader_overrides;
+#[path = "support/controller_reader_overrides_app.rs"]
+mod controller_reader_overrides_app;
+#[path = "emit_and_run/names_by_action.rs"]
+mod names_by_action;
+#[path = "support/names_by_action_app.rs"]
+mod names_by_action_app;
 #[path = "support/built_predicate_send_app.rs"]
 mod built_predicate_send_app;
 #[path = "emit_and_run/built_predicate_send.rs"]
@@ -980,6 +992,14 @@ mod action_dispatch_request_remote_ip;
 mod action_mailer_smtp;
 #[path = "support/action_mailer_smtp_app.rs"]
 mod action_mailer_smtp_app;
+#[path = "emit_and_run/mail_hooks.rs"]
+mod mail_hooks;
+#[path = "support/mail_hooks_app.rs"]
+mod mail_hooks_app;
+#[path = "emit_and_run/cache_store_name.rs"]
+mod cache_store_name;
+#[path = "support/cache_store_name_app.rs"]
+mod cache_store_name_app;
 #[path = "emit_and_run/after_commit_on_list.rs"]
 mod after_commit_on_list;
 #[path = "support/after_commit_on_list_app.rs"]
@@ -1044,6 +1064,10 @@ mod sti_global_id;
 mod sti_has_many;
 #[path = "support/sti_has_many_app.rs"]
 mod sti_has_many_app;
+#[path = "emit_and_run/select_alias_forms.rs"]
+mod select_alias_forms;
+#[path = "support/select_alias_forms_app.rs"]
+mod select_alias_forms_app;
 #[path = "emit_and_run/sti_subclass_associations.rs"]
 mod sti_subclass_associations;
 #[path = "support/sti_subclass_associations_app.rs"]
@@ -1058,6 +1082,10 @@ mod string_in_time_zone;
 mod zoned_datetime_input_app;
 #[path = "emit_and_run/zoned_datetime_input.rs"]
 mod zoned_datetime_input;
+#[path = "support/clock_columns_app.rs"]
+mod clock_columns_app;
+#[path = "emit_and_run/clock_columns.rs"]
+mod clock_columns;
 #[path = "support/bigint_string_app.rs"]
 mod bigint_string_app;
 #[path = "emit_and_run/bigint_string.rs"]
@@ -6864,7 +6892,7 @@ fn dry_struct_hierarchy_is_lowered_whole_or_not_at_all() {
     // refusal — refused siblings still require Types modules, and residual
     // `Types.Constructor` / `Coercible` would crash the boot.
     assert!(
-        class("Shop::Kept").constants.iter().all(|(n, _)| n.as_str() != "CODE"),
+        class("Shop::Kept").constants().all(|(n, _)| n.as_str() != "CODE"),
         "dry-type constant kept under Class-safe shell"
     );
     // Unmodeled class DSL refuses rather than being dropped.
@@ -22766,6 +22794,12 @@ mod qualified_loop_constant;
 mod qualified_loop_app;
 #[path = "support/solid_queue_worker.rs"]
 mod solid_queue_worker_contract;
+#[path = "emit_and_run/own_block_select.rs"]
+mod own_block_select;
+#[path = "emit_and_run/job_reads_itself.rs"]
+mod job_reads_itself;
+#[path = "emit_and_run/scoped_class_method_heads.rs"]
+mod scoped_class_method_heads;
 #[path = "emit_and_run/solid_queue_surface.rs"]
 mod solid_queue_surface;
 #[path = "emit_and_run/included_block_attribute_writes.rs"]
@@ -22776,6 +22810,16 @@ mod included_block_app;
 mod included_block_statements;
 #[path = "emit_and_run/concern_call_order.rs"]
 mod concern_call_order;
+#[path = "emit_and_run/include_positions.rs"]
+mod include_positions;
+#[path = "emit_and_run/include_source_gem.rs"]
+mod include_source_gem;
+#[path = "emit_and_run/include_argument_order.rs"]
+mod include_argument_order;
+#[path = "emit_and_run/hook_extend_order.rs"]
+mod hook_extend_order;
+#[path = "emit_and_run/generated_constant_order.rs"]
+mod generated_constant_order;
 #[path = "emit_and_run/controller_surface.rs"]
 mod controller_surface;
 #[path = "emit_and_run/rack_attack.rs"]
@@ -22798,6 +22842,14 @@ mod addressable_gem;
 mod addressable;
 #[path = "emit_and_run/solid_queue_worker.rs"]
 mod solid_queue_worker;
+#[path = "emit_and_run/recurring_task_api.rs"]
+mod recurring_task_api;
+#[path = "emit_and_run/job_instance_enqueue.rs"]
+mod job_instance_enqueue;
+#[path = "emit_and_run/enqueue_callback_abort.rs"]
+mod enqueue_callback_abort;
+#[path = "emit_and_run/payload_time_beside_time_subclass.rs"]
+mod payload_time_beside_time_subclass;
 #[path = "emit_and_run/route_helper_segment_escape.rs"]
 mod route_helper_segment_escape;
 #[path = "emit_and_run/solid_queue_clear.rs"]
@@ -24076,6 +24128,12 @@ mod has_many_through_before_add;
 mod has_many_writer_under_overridden_reader;
 #[path = "emit_and_run/has_one_create_bang_holds_record.rs"]
 mod has_one_create_bang_holds_record;
+#[path = "support/polymorphic_condition_values_app.rs"]
+mod polymorphic_condition_values_app;
+#[path = "emit_and_run/polymorphic_condition_values.rs"]
+mod polymorphic_condition_values;
+#[path = "support/where_polymorphic_record_app.rs"]
+mod where_polymorphic_record_app;
 #[path = "emit_and_run/where_polymorphic_record.rs"]
 mod where_polymorphic_record;
 
@@ -24173,6 +24231,8 @@ mod runtime_registered_callbacks;
 mod reopened_alias;
 
 // Fork specs: ruby semantics.
+#[path = "support/array_as_json_elements_app.rs"]
+mod array_as_json_elements_app;
 #[path = "emit_and_run/array_as_json_elements.rs"]
 mod array_as_json_elements;
 #[path = "emit_and_run/association_named_ivars.rs"]
@@ -24213,6 +24273,8 @@ mod singleton_include_only_module;
 mod superseded_macro_association;
 #[path = "emit_and_run/symbol_key_reads.rs"]
 mod symbol_key_reads;
+#[path = "support/unsaved_id_present_app.rs"]
+mod unsaved_id_present_app;
 #[path = "emit_and_run/unsaved_id_present.rs"]
 mod unsaved_id_present;
 
@@ -24270,6 +24332,8 @@ mod route_default_url_options_app;
 mod route_default_url_options_test_body;
 #[path = "emit_and_run/route_fewer_positionals_url_options.rs"]
 mod route_fewer_positionals_url_options;
+#[path = "support/route_helper_options_hash_app.rs"]
+mod route_helper_options_hash_app;
 #[path = "emit_and_run/route_helper_options_hash.rs"]
 mod route_helper_options_hash;
 #[path = "emit_and_run/route_keyword_params_in_tests.rs"]
@@ -24332,6 +24396,10 @@ mod touch_saved_changes_app;
 mod increment_touch;
 #[path = "support/increment_touch_app.rs"]
 mod increment_touch_app;
+#[path = "emit_and_run/pluck_rows.rs"]
+mod pluck_rows;
+#[path = "support/pluck_rows_app.rs"]
+mod pluck_rows_app;
 #[path = "emit_and_run/touch_saved_changes.rs"]
 mod touch_saved_changes;
 #[path = "support/run_callbacks_app.rs"]
@@ -24382,6 +24450,10 @@ mod dup_after_initialize_app;
 mod model_update_override;
 #[path = "emit_and_run/new_nil_assigns_nothing.rs"]
 mod new_nil_assigns_nothing;
+#[path = "support/temporal_attribute_values_app.rs"]
+mod temporal_attribute_values_app;
+#[path = "emit_and_run/temporal_attribute_values.rs"]
+mod temporal_attribute_values;
 #[path = "emit_and_run/partial_select_write.rs"]
 mod partial_select_write;
 #[path = "emit_and_run/record_toggle.rs"]
@@ -24427,6 +24499,8 @@ mod request_media_type_case;
 mod request_variant_app;
 #[path = "emit_and_run/request_variant.rs"]
 mod request_variant;
+#[path = "support/response_body_writer_app.rs"]
+mod response_body_writer_app;
 #[path = "emit_and_run/response_body_writer.rs"]
 mod response_body_writer;
 #[path = "emit_and_run/test_local_controller.rs"]
@@ -24497,6 +24571,8 @@ mod validation_message_number_helper;
 mod validation_reads_singleton_reader;
 
 // Fork specs: nested attributes.
+#[path = "support/has_one_autosave_validates_app.rs"]
+mod has_one_autosave_validates_app;
 #[path = "emit_and_run/has_one_autosave_validates.rs"]
 mod has_one_autosave_validates;
 #[path = "emit_and_run/nested_built_child_errors.rs"]
@@ -24614,6 +24690,10 @@ mod params_string_filter_scalars;
 mod hidden_field_autocomplete;
 #[path = "emit_and_run/yjit_boot.rs"]
 mod yjit_boot;
+#[path = "support/own_serializable_hash_app.rs"]
+mod own_serializable_hash_app;
+#[path = "emit_and_run/own_serializable_hash.rs"]
+mod own_serializable_hash;
 #[path = "emit_and_run/record_as_json_in_literal.rs"]
 mod record_as_json_in_literal;
 #[path = "emit_and_run/empty_base_list_override.rs"]
@@ -25109,6 +25189,8 @@ mod as_json_keyword_call_app;
 mod params_merge_wins_app;
 #[path = "emit_and_run/params_merge_wins.rs"]
 mod params_merge_wins;
+#[path = "emit_and_run/classes_after_a_model.rs"]
+mod classes_after_a_model;
 #[path = "emit_and_run/cruby_parity_edges.rs"]
 mod cruby_parity_edges;
 #[path = "emit_and_run/migration_reversal.rs"]

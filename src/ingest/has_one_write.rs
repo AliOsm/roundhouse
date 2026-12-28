@@ -166,22 +166,33 @@ pub(crate) fn expand(app: &mut App) {
             // `validate: true`: Rails' `validate_single_association` checks
             // the loaded target when it is new or changed, and the owner
             // takes `<name> is invalid`.
-            if let Association::HasOne { name, target, foreign_key, as_interface, validate: true, through: None, autosave, .. } = assoc {
+            // `autosave: true` validates it as well unless `validate: false` is beside it (`reflection.validate?`).
+            if let Association::HasOne { name, target, foreign_key, as_interface, validate, unvalidated, through: None, autosave, .. } = assoc
+                && (*validate || *autosave && !*unvalidated)
+            {
                 let n = name.as_str();
                 // An autosaved target's own messages, and none for one marked for destruction.
                 let (loaded, record, skip_marked, report) = if *autosave {
+                    // Nor what `accepts_nested_attributes_for` was given, which its own validation checks.
+                    let nested = model.methods().any(|m| m.name.as_str() == format!("__nested_{n}_valid"));
+                    let skip_marked = if nested {
+                        format!("    return if record.marked_for_destruction?\n    return if !@__nested_{n}.nil? && @__nested_{n}.include?(record)\n")
+                    } else {
+                        "    return if record.marked_for_destruction?\n".to_string()
+                    };
                     let owner = snapshot.iter().find(|m| m.name == model.name);
                     let inverse = owner.zip(snapshot.iter().find(|m| &m.name == target)).and_then(|(owner, target)| {
                         super::nested_attributes::inverse_name(owner, name, foreign_key, as_interface.as_ref(), target, &sources)
                     });
                     let skip = inverse.map(|i| format!("        next if attribute == \"{i}\" && error.type.to_s == \"blank\"\n")).unwrap_or_default();
                     let copied = super::nested_attributes::copied_errors(n, &super::nested_attributes::humanize(n), &skip);
-                    (format!("{n}_loaded?"), format!("self.{n}"), "    return if record.marked_for_destruction?\n", format!("    child = record\n    return if child.valid?\n    added = []\n{copied}"))
+                    (format!("{n}_loaded?"), format!("self.{n}"), skip_marked, format!("    child = record\n    return if child.valid?\n    added = []\n{copied}"))
                 } else {
-                    (format!("@{n}_loaded"), format!("@{n}_cache"), "", format!("    errors.add(:{n}, :invalid) unless record.valid?\n"))
+                    (format!("@{n}_loaded"), format!("@{n}_cache"), String::new(), format!("    errors.add(:{n}, :invalid) unless record.valid?\n"))
                 };
+                // Not entered again: two records that hold each other would validate without end (`define_non_cyclic_method`).
                 let src = format!(
-                    "class Generated\n  def __validate_{n}_target\n    return unless {loaded}\n    record = {record}\n    return if record.nil?\n{skip_marked}    return unless record.new_record? || record.changed?\n{report}  end\n\n  validate :__validate_{n}_target\nend\n"
+                    "class Generated\n  def __validate_{n}_target\n    return if @__validating_{n}_target\n    return unless {loaded}\n    record = {record}\n    return if record.nil?\n{skip_marked}    return unless record.new_record? || record.changed?\n    @__validating_{n}_target = true\n    begin\n{report}    ensure\n      @__validating_{n}_target = false\n    end\n  end\n\n  validate :__validate_{n}_target\nend\n"
                 );
                 if let Some(items) = super::validates_with::ingest_source(&src, &model.name) {
                     inserts.push((index + 1, items));

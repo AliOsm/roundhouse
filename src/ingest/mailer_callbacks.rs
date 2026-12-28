@@ -383,7 +383,7 @@ fn carry_included_callbacks(app: &mut App, mailers: &BTreeSet<String>) {
         let includers: Vec<&str> = app
             .library_classes
             .iter()
-            .filter(|lc| lc.includes.iter().any(|i| i.0.as_str() == module))
+            .filter(|lc| lc.includes().any(|i| i.0.as_str() == module))
             .map(|lc| lc.name.0.as_str())
             .collect();
         if !includers.is_empty() && includers.iter().all(|n| mailers.contains(*n)) {
@@ -394,23 +394,8 @@ fn carry_included_callbacks(app: &mut App, mailers: &BTreeSet<String>) {
         if !mailers.contains(lc.name.0.as_str()) {
             continue;
         }
-        let sites: Vec<(String, Option<crate::span::Span>)> = lc
-            .includes
-            .iter()
-            .enumerate()
-            .map(|(i, module)| (module.0.as_str().to_string(), lc.include_spans.get(i).copied().filter(|s| !s.is_synthetic())))
-            .collect();
-        // Not as listed within one statement: `include A, B` includes B first, so B's `included do` runs first.
-        let mut sites = sites;
-        let mut start = 0;
-        while start < sites.len() {
-            let mut end = start + 1;
-            while end < sites.len() && sites[start].1.is_some() && sites[end].1 == sites[start].1 {
-                end += 1;
-            }
-            sites[start..end].reverse();
-            start = end;
-        }
+        let sites: Vec<(String, Option<crate::span::Span>)> =
+            lc.include_entries().map(|include| (include.module.0.as_str().to_string(), include.source())).collect();
         let mut ahead = 0;
         for (module, site) in sites {
             let Some(calls) = carried.get(&module) else { continue };
@@ -656,7 +641,7 @@ fn defined(app: &App, i: usize, parents: &HashMap<String, String>, mailers: &BTr
             out.extend(lc.methods.iter().filter(|m| m.receiver == MethodReceiver::Instance).map(|m| m.name.as_str().to_string()));
             // A module it includes (a mailer concern), and the modules that
             // one includes.
-            let mut modules: Vec<String> = lc.includes.iter().map(|id| id.0.as_str().to_string()).collect();
+            let mut modules: Vec<String> = lc.includes().map(|id| id.0.as_str().to_string()).collect();
             let mut seen: BTreeSet<String> = BTreeSet::new();
             while let Some(module) = modules.pop() {
                 if !seen.insert(module.clone()) {
@@ -664,7 +649,7 @@ fn defined(app: &App, i: usize, parents: &HashMap<String, String>, mailers: &BTr
                 }
                 if let Some(m) = app.library_classes.iter().find(|c| c.is_module && c.name.0.as_str() == module) {
                     out.extend(m.methods.iter().filter(|d| d.receiver == MethodReceiver::Instance).map(|d| d.name.as_str().to_string()));
-                    modules.extend(m.includes.iter().map(|id| id.0.as_str().to_string()));
+                    modules.extend(m.includes().map(|id| id.0.as_str().to_string()));
                 }
             }
         }
@@ -680,7 +665,7 @@ fn module_actions<'a>(app: &'a App, class_name: &str) -> Vec<(String, &'a crate:
     let mut out: Vec<(String, &crate::dialect::MethodDef)> = Vec::new();
     let Some(lc) = app.library_classes.iter().find(|c| c.name.0.as_str() == class_name) else { return out };
     // Last included first, as Ruby's ancestors list them.
-    let mut modules: Vec<String> = lc.includes.iter().map(|id| id.0.as_str().to_string()).collect();
+    let mut modules: Vec<String> = lc.includes().map(|id| id.0.as_str().to_string()).collect();
     let mut seen: BTreeSet<String> = BTreeSet::new();
     while let Some(module) = modules.pop() {
         if !seen.insert(module.clone()) {
@@ -693,7 +678,7 @@ fn module_actions<'a>(app: &'a App, class_name: &str) -> Vec<(String, &'a crate:
                     out.push((a, d));
                 }
             }
-            modules.extend(m.includes.iter().map(|id| id.0.as_str().to_string()));
+            modules.extend(m.includes().map(|id| id.0.as_str().to_string()));
         }
     }
     out
@@ -967,7 +952,8 @@ fn generated_methods(
     // asks the mailer that built the mail); a `throw :abort` in one stops
     // the delivery, which answers nil.
     let delivering: Vec<&Callback> = chain.iter().filter(|c| c.deliver).collect();
-    if !delivering.is_empty() {
+    // Nor without callbacks when an interceptor or observer may raise: Rails offers its error to the handlers too.
+    if !delivering.is_empty() || (app.mail_hooks.wanted() && !handlers.is_empty()) {
         let resolved = resolve(&delivering, &callable)?;
         let body = nested(&resolved, "__delivered = __mail.__push", 6);
         let rescue = if handlers.is_empty() { "" } else { "  rescue => __error\n    raise unless __rescue(__error)\n    nil\n" };
@@ -1036,7 +1022,7 @@ fn method_arity(
             }
             // A module it includes (a mailer concern), as `defined` reads
             // it, and the modules that one includes.
-            let mut modules: Vec<String> = lc.includes.iter().map(|id| id.0.as_str().to_string()).collect();
+            let mut modules: Vec<String> = lc.includes().map(|id| id.0.as_str().to_string()).collect();
             let mut seen: BTreeSet<String> = BTreeSet::new();
             while let Some(module) = modules.pop() {
                 if !seen.insert(module.clone()) {
@@ -1046,7 +1032,7 @@ fn method_arity(
                     if let Some(d) = m.methods.iter().find(|d| d.receiver == MethodReceiver::Instance && d.name.as_str() == name) {
                         return Some(d.params.len());
                     }
-                    modules.extend(m.includes.iter().map(|id| id.0.as_str().to_string()));
+                    modules.extend(m.includes().map(|id| id.0.as_str().to_string()));
                 }
             }
         }

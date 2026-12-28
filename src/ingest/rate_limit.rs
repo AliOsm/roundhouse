@@ -195,13 +195,13 @@ pub(super) fn lower_rate_limit(
 ) {
     let boot_constants: std::collections::BTreeSet<Symbol> = app.library_classes.iter()
         .filter(|class| class.name.0.as_str() == "Object")
-        .flat_map(|class| class.constants.iter().map(|(name, _)| name.clone())).collect();
+        .flat_map(|class| class.constants().map(|(name, _)| name.clone())).collect();
     let contexts = store_contexts(app);
     let bindings = store_bindings(app);
     let handler_env = HandlerEnv::build(app, &blocked, resolver, sources);
     let boot_values: std::collections::BTreeMap<_, _> = app.library_classes.iter()
         .filter(|class| class.name.0.as_str() == "Object")
-        .flat_map(|class| class.constants.iter().cloned()).collect();
+        .flat_map(|class| class.constants().cloned()).collect();
     for (ctrl_idx, controller) in app.controllers.iter_mut().enumerate() {
         let context = &contexts[&controller.name];
         let local = &context.constants;
@@ -365,7 +365,7 @@ fn store_namespace(
 fn store_bindings(app: &crate::App) -> StoreBindings {
     let mut bindings = StoreBindings::new();
     for class in &app.library_classes {
-        for (name, value) in &class.constants {
+        for (name, value) in class.constants() {
             bindings.entry(format!("{}::{}", class.name.0.as_str(), name.as_str())).or_default().push(value.clone());
         }
     }
@@ -533,7 +533,7 @@ fn module_defines_instance_controller_path(
         }) {
             return true;
         }
-        for inc in &lc.includes {
+        for inc in lc.includes() {
             let inc_name = inc.0.as_str();
             if inc_name.trim_start_matches("::") == "ActiveSupport::Concern" {
                 continue;
@@ -635,7 +635,7 @@ fn included_concern_overrides_controller_path(
         }) {
             return true;
         }
-        for sub_inc in &lc.includes {
+        for sub_inc in lc.includes() {
             if included_concern_overrides_controller_path(
                 sub_inc.0.as_str(),
                 Some(resolved.as_str()),
@@ -660,7 +660,7 @@ fn library_class_overrides_controller_path(
         return true;
     }
     let mut concern_visited = std::collections::BTreeSet::new();
-    for inc in &class.includes {
+    for inc in class.includes() {
         if included_concern_overrides_controller_path(
             inc.0.as_str(),
             Some(class.name.0.as_str()),
@@ -814,7 +814,7 @@ fn store_contexts(app: &crate::App) -> std::collections::BTreeMap<crate::ident::
                     for class in matching_libs {
                         context.overrides_controller_path |=
                             library_class_overrides_controller_path(class, &app.library_classes);
-                        for (name, value) in &class.constants {
+                        for (name, value) in class.constants() {
                             local.entry(name.clone()).or_default().push(value.clone());
                         }
                         context.discarded_cache_store |= class.calls().any(writes_cache_store);
@@ -941,16 +941,17 @@ pub(super) fn install_boot_stores(
     if !constants.is_empty() {
         if let Some(object) = app.library_classes.iter_mut().find(|c| c.name.0.as_str() == "Object") {
             for (name, value) in constants {
-                if object.constants.iter().any(|(existing, _)| existing == &name) {
+                if object.constants().any(|(existing, _)| existing == &name) {
                     blocked.insert(name);
                 } else {
                     carried.push(value.span);
-                    object.constants.push((name, value));
+                    object.ran.push_constant(name, value);
                 }
             }
         } else {
             carried.extend(constants.iter().map(|(_, value)| value.span));
-            app.library_classes.push(LibraryClass { constants,
+            app.library_classes.push(LibraryClass {
+                ran: crate::class_body::ClassBody::of_constants(constants),
                 ..LibraryClass::new(crate::ident::ClassId(Symbol::from("Object")))
             });
         }
@@ -1063,10 +1064,10 @@ impl<'a> HandlerEnv<'a> {
             for expr in class.ran.variables() {
                 collect_scope_locals(expr, &mut locals);
             }
-            for (_, value) in &class.constants {
+            for (_, value) in class.constants() {
                 collect_scope_locals(value, &mut locals);
             }
-            for (name, value) in &class.constants {
+            for (name, value) in class.constants() {
                 bindings
                     .entry(format!("{}::{}", class.name.0.as_str(), name.as_str()))
                     .or_default()
@@ -2241,6 +2242,8 @@ fn limit_from_call(
                     let (resolved, same_owner, enclosing_locals) =
                         resolve_handler_const(v, controller, ctrl_idx, call_idx, env)?;
                     lambda_body_source_checked(resolved, &enclosing_locals, same_owner, true)?
+                } else if let ExprNode::Lit { value: Literal::Sym { value } } = &*v.node {
+                    symbol_handler_source(value)?
                 } else {
                     lambda_body_source(v, true)?
                 });

@@ -120,6 +120,7 @@ pub mod attachable;
 pub mod attachables_grep;
 pub mod errors_index;
 pub mod job_class_side;
+pub mod job_instances;
 pub mod transaction_after_commit;
 pub mod module_mattr_storage;
 mod class_lists;
@@ -180,6 +181,7 @@ pub mod including;
 pub mod enum_symbols;
 pub mod has_json;
 pub mod serialize;
+pub mod clock_columns;
 pub mod column_slot;
 pub mod assoc_loaded;
 pub mod object_extend;
@@ -1310,6 +1312,10 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     ran!("mailer_class_side");
     diags.extend(mailer_templates::apply_mailer_templates_for(app, target));
     ran!("mailer_templates");
+    // Not on CRuby and JRuby, which replay the declarations, nor on a strict target, which refuses a job object.
+    if target != crate::build_target::BuildTarget::Spinel {
+        job_instances::drop_callback_methods(app);
+    }
     diags.extend(job_class_side::apply_job_class_side_for(app, target.has_runtime_relation()));
     ran!("job_class_side");
     transaction_after_commit::apply_transaction_after_commit(app);
@@ -1678,13 +1684,13 @@ pub(crate) fn for_each_sided_hook_body(
         }
     }
     for lc in &mut app.library_classes {
-        let crate::dialect::LibraryClass { name, methods, constants, ran, .. } = lc;
+        let crate::dialect::LibraryClass { name, methods, ran, .. } = lc;
         let f = &mut |e: &mut crate::expr::Expr| f(Some(&*name), None, e);
         for method in methods.iter_mut() {
             visit_param_defaults(&mut method.params, f);
             f(&mut method.body);
         }
-        for (_name, value) in constants.iter_mut() {
+        for (_name, value) in ran.constants_mut() {
             f(value);
         }
         for statement in ran.held_mut() {
@@ -1699,13 +1705,13 @@ pub(crate) fn for_each_sided_hook_body(
     // compiled to `undefined method 'presence' for an instance of
     // String`: a body that ships has to be walked.
     if let Some(lc) = &mut app.rails_application {
-        let crate::dialect::LibraryClass { name, methods, constants, ran, .. } = lc;
+        let crate::dialect::LibraryClass { name, methods, ran, .. } = lc;
         let f = &mut |e: &mut crate::expr::Expr| f(Some(&*name), None, e);
         for method in methods.iter_mut() {
             visit_param_defaults(&mut method.params, f);
             f(&mut method.body);
         }
-        for (_name, value) in constants.iter_mut() {
+        for (_name, value) in ran.constants_mut() {
             f(value);
         }
         for statement in ran.held_mut() {
@@ -1857,7 +1863,7 @@ pub(crate) fn for_each_sided_hook_body_ref(
             visit_param_defaults(&method.params, f);
             f(&method.body);
         }
-        for (_name, value) in &lc.constants {
+        for (_name, value) in lc.constants() {
             f(value);
         }
         for call in lc.calls() {
@@ -1874,7 +1880,7 @@ pub(crate) fn for_each_sided_hook_body_ref(
             visit_param_defaults(&method.params, f);
             f(&method.body);
         }
-        for (_name, value) in &lc.constants {
+        for (_name, value) in lc.constants() {
             f(value);
         }
         for call in lc.calls() {
@@ -1934,6 +1940,11 @@ macro_rules! held {
     ($class:ident, mut) => { $class.ran.held_mut() };
 }
 
+macro_rules! constants {
+    ($class:ident) => { $class.constants() };
+    ($class:ident, mut) => { $class.constants_mut() };
+}
+
 // Every emit-bound body of one test module: its setup, tests, constants,
 // helpers (and their defaults), and its own classes' methods (and
 // defaults), constants, class-body calls and class-level ivars.
@@ -1951,7 +1962,7 @@ macro_rules! test_module_roots {
                 $f(& $($mutable)? method.body);
                 for default in method.params.$iter().filter_map(|p| p.default.$option()) { $f(default); }
             }
-            for (_, value) in & $($mutable)? class.constants { $f(value); }
+            for (_, value) in constants!(class $(, $mutable)?) { $f(value); }
             for statement in held!(class $(, $mutable)?) { $f(statement); }
         }
     }
@@ -2351,8 +2362,8 @@ mod body_root_tests {
         // Config ingest filters class-body DSL. The walker still owns every
         // LibraryClass field, including roots supplied by later passes.
         let config = app.rails_application.as_mut().unwrap();
-        config.constants.push((crate::ident::Symbol::from("ITEM"),
-            Expr::new(crate::span::Span::synthetic(), ExprNode::Lit { value: Literal::Int { value: 32 } })));
+        config.add_constant(crate::ident::Symbol::from("ITEM"),
+            Expr::new(crate::span::Span::synthetic(), ExprNode::Lit { value: Literal::Int { value: 32 } }));
         config.add_call(Expr::new(crate::span::Span::synthetic(),
             ExprNode::Lit { value: Literal::Int { value: 33 } }));
         let hooks = ["11", "12", "13", "14", "15", "16", "17", "18",

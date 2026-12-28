@@ -607,7 +607,11 @@ fn self_rooted_query(
     block: Option<&Expr>,
     owner: &ClassId,
     scopes: &ScopeRegistry,
+    assocs: &AssocRegistry,
 ) -> bool {
+    if assocs.own_queries.contains(&(owner.clone(), method.clone())) {
+        return false;
+    }
     match recv {
         None => {}
         Some(r) => match &*r.node {
@@ -620,8 +624,9 @@ fn self_rooted_query(
         },
     }
     is_relation_chain_method(method.as_str())
+        || is_uncataloged_builder(method.as_str())
         || method.as_str() == "all"
-        || is_relation_terminal(method.as_str(), args, block)
+        || ends_scoped_body(method.as_str(), args, block)
         || scopes.get(owner).is_some_and(|s| s.contains_key(method))
 }
 
@@ -638,6 +643,7 @@ fn assoc_scope_shape(
     method_def: &crate::dialect::MethodDef,
     owner: &ClassId,
     scopes: &ScopeRegistry,
+    assocs: &AssocRegistry,
 ) -> AssocScopeShape {
     if method_def.params.iter().any(|p| p.forwarding) {
         return AssocScopeShape::Blocked("full forwarding cannot use the relation-threading argument ABI".into());
@@ -664,6 +670,7 @@ fn assoc_scope_shape(
         e: &Expr,
         owner: &ClassId,
         scopes: &ScopeRegistry,
+        assocs: &AssocRegistry,
         hash_params: &HashSet<Symbol>,
         found: &mut bool,
         queries: &mut bool,
@@ -697,18 +704,26 @@ fn assoc_scope_shape(
                 block.as_ref(),
                 owner,
                 scopes,
+                assocs,
             ) {
                 *queries = true;
             }
         }
+        if let ExprNode::Send { recv, method, args, block: Some(_), .. } = &*e.node
+            && rebinds_self(method.as_str())
+        {
+            recv.iter().chain(args).for_each(|c| walk(c, owner, scopes, assocs, hash_params, found, queries, blocked));
+            return;
+        }
         e.node.for_each_child(&mut |c| {
-            walk(c, owner, scopes, hash_params, found, queries, blocked)
+            walk(c, owner, scopes, assocs, hash_params, found, queries, blocked)
         });
     }
     walk(
         &method_def.body,
         owner,
         scopes,
+        assocs,
         &hash_params,
         &mut found,
         &mut queries,
@@ -1244,7 +1259,7 @@ fn build_assoc_class_methods_with_implicit(
             if !seen.insert((target.clone(), mname.clone())) {
                 continue;
             }
-            match assoc_scope_shape(method, target, scopes) {
+            match assoc_scope_shape(method, target, scopes, assocs) {
                 AssocScopeShape::None => {}
                 AssocScopeShape::Takes { creates, queries } => {
                     reg.entry(target.clone()).or_default().insert(
@@ -1321,7 +1336,7 @@ fn build_assoc_class_methods_with_implicit(
         if !seen.insert((target.clone(), mname.clone())) {
             continue;
         }
-        match assoc_scope_shape(method, target, scopes) {
+        match assoc_scope_shape(method, target, scopes, assocs) {
             // A body that neither constructs nor queries at implicit
             // self is INDIFFERENT to the scope — but the call still has
             // to reach it, and a Relation has no such method. Register
@@ -1403,7 +1418,7 @@ fn build_assoc_class_methods_with_implicit(
             continue;
         }
         let is_private = method.visibility == crate::dialect::MethodVisibility::Private;
-        match assoc_scope_shape(method, target, scopes) {
+        match assoc_scope_shape(method, target, scopes, assocs) {
             AssocScopeShape::None => {
                 // Keep forwarding-only helpers available for backward
                 // reachability in `survey_assoc_class_methods`; helpers that do
@@ -1581,9 +1596,14 @@ pub struct AssocRegistry {
     finder_classes: HashMap<ClassId, crate::analyze::ClassInfo>,
     /// Not in `finder_classes`: a decimal column's type there is the strict targets' Float. With its scale.
     decimal_columns: HashMap<(ClassId, Symbol), Option<u8>>,
+    /// Not left to the ends as written: the runtime casts each end of a time of day's range.
+    clock_columns: HashSet<(ClassId, Symbol)>,
     /// (model, scope) a gem's code defines as the class loads (aasm's per-state scope, `analyze::aasm_surface`): a
     /// chain hop on the model's relation, which the runtime's `scope` gives the relation too.
     runtime_scopes: HashSet<(ClassId, Symbol)>,
+    /// (model, name) of a class method the app, or a gem, writes over one of the query names a body hands its relation
+    /// to: the call in the body is that method's.
+    own_queries: HashSet<(ClassId, Symbol)>,
     /// (model, association name) -> `"<target_table> ON <cond>"`; the
     /// rewrite prefixes `INNER JOIN` / `LEFT OUTER JOIN` by call. Direct
     /// `belongs_to`/`has_many`/`has_one`, plus resolvable `has_many
@@ -2327,8 +2347,10 @@ impl AssocRegistry {
         let Self {
             finder_classes: _,
             decimal_columns: _,
+            clock_columns: _,
             runtime_ranges: _,
             runtime_scopes: _,
+            own_queries: _,
             join_tails,
             unrenderable_join_scopes,
             belongs_to_fk,
@@ -2650,6 +2672,10 @@ pub(crate) fn build_assoc_registry_for_app(app: &crate::App) -> AssocRegistry {
         for (name, scale) in app.schema.tables.get(&model.table.0).into_iter().flat_map(crate::lower::sum_symbol::decimal_columns) {
             reg.decimal_columns.insert((model.name.clone(), name), scale);
         }
+        let columns = app.schema.tables.get(&model.table.0).into_iter().flat_map(|t| &t.columns);
+        for column in columns.filter(|c| c.col_type == crate::schema::ColumnType::Clock) {
+            reg.clock_columns.insert((model.name.clone(), column.name.clone()));
+        }
         for name in crate::analyze::aasm_surface::scope_names(model, app) {
             reg.runtime_scopes.insert((model.name.clone(), name));
         }
@@ -2673,7 +2699,7 @@ pub(crate) fn build_assoc_registry_for_app(app: &crate::App) -> AssocRegistry {
                     .flat_map(|m| m.associations().map(|a| a.name().as_str().to_string()))
                     .collect::<Vec<_>>();
                 // An included module's method stands between the subclass and its parent too.
-                let included = lc.includes.iter().filter_map(|m| app.library_classes.iter().find(|c| c.is_module && &c.name == m));
+                let included = lc.includes().filter_map(|m| app.library_classes.iter().find(|c| c.is_module && &c.name == m));
                 let overrides = std::iter::once(lc).chain(included).flat_map(|c| c.methods.iter()).any(|m| {
                     matches!(m.receiver, crate::dialect::MethodReceiver::Instance)
                         && lineage_assocs.iter().any(|a| m.name.as_str() == a || m.name.as_str().strip_suffix('=') == Some(a.as_str()))
@@ -2900,7 +2926,7 @@ impl AssocRegistry {
                 }
                 _ => {}
             }
-            for (_const_name, value) in &lc.constants {
+            for (_const_name, value) in lc.constants() {
                 for member in factory_call_members(value) {
                     mark(&member, from_non_model_class);
                 }
@@ -2919,6 +2945,14 @@ pub fn build_assoc_registry(models: &[Model]) -> AssocRegistry {
             .filter(|m| m.receiver == crate::dialect::MethodReceiver::Class)
             .map(|m| m.name.clone()).chain(model.scopes().map(|s| s.name.clone())).collect();
         reg.finder_classes.insert(model.name.clone(), info);
+    }
+    for model in models {
+        for name in SCOPED_TERMINALS.iter().chain(UNCATALOGED_BUILDERS) {
+            let name = Symbol::from(*name);
+            if class_method_owner(models, &model.name, &name).is_some() {
+                reg.own_queries.insert((model.name.clone(), name));
+            }
+        }
     }
     for m in models {
         reg.tables.insert(m.name.clone(), m.table.0.as_str().to_string());
@@ -3671,8 +3705,8 @@ pub(crate) fn app_method(
                 return true;
             }
             if class
-                .includes
-                .iter()
+                .includes()
+                
                 .any(|inc| visit(app, inc, name, side, seen))
             {
                 return true;
@@ -4104,6 +4138,8 @@ pub fn mentions_model_chain_start(expr: &Expr, models: &HashSet<ClassId>) -> boo
                 || method.as_str() == "all"
                 || is_unscoped_root(method, args, block.as_ref())
                 || CLASS_ROOT_TERMINALS.contains(&method.as_str())
+                // The condition may name a polymorphic association, which only the rewriter knows.
+                || matches!(method.as_str(), "find_by" | "find_by!") && matches!(args.as_slice(), [a] if matches!(&*a.node, ExprNode::Hash { .. }))
                 || counted_terminal(method, args, block.as_ref()).is_some())
                 && const_model(r, models).is_some()
             {
@@ -4265,6 +4301,30 @@ fn extract_associated(span: crate::span::Span, rel: Expr, args: Vec<Expr>, aname
         },
     );
     put(span, Some(rows), Symbol::from("map"), vec![], Some(block), false)
+}
+
+/// Not in the catalog as builders, and Base's own class methods answer each over the whole table: a bare one in a class method
+/// that runs against a relation has to be sent to that relation.
+const UNCATALOGED_BUILDERS: &[&str] = &["lock", "annotate", "optimizer_hints"];
+
+fn is_uncataloged_builder(name: &str) -> bool {
+    UNCATALOGED_BUILDERS.contains(&name)
+}
+
+/// The same for what ends a chain. Not in [`is_relation_terminal`]: an Array answers most of these, and an association
+/// read's own records are where they belong.
+fn ends_scoped_body(name: &str, args: &[Expr], block: Option<&Expr>) -> bool {
+    is_relation_terminal(name, args, block) || SCOPED_TERMINALS.contains(&name)
+}
+
+const SCOPED_TERMINALS: &[&str] = &[
+    "sole", "pick", "take", "take!", "first!", "last!", "second", "second!", "third", "third!", "fourth", "fourth!", "fifth",
+    "fifth!", "second_to_last!", "third_to_last!", "many?", "one?", "first_or_initialize",
+];
+
+/// A call a block's own receiver answers (`[1, 2].instance_exec { take(1) }`), not the class the block is written in.
+fn rebinds_self(method: &str) -> bool {
+    matches!(method, "instance_eval" | "instance_exec" | "class_eval" | "class_exec" | "module_eval" | "module_exec")
 }
 
 pub(crate) fn is_relation_chain_method(name: &str) -> bool {
@@ -5744,7 +5804,7 @@ fn range_condition_fragment(
     // Not bare: a column named like a keyword (`order`) is a syntax error unquoted, and the Hash form the runtime renders quotes it.
     let col = format!("\"{table}\".\"{key}\"");
     if ctx.assocs.runtime_ranges
-        && let Some(sql) = bounds_as_they_run(model, &col, v)
+        && let Some(sql) = bounds_as_they_run(model, &col, v, ctx.assocs.clock_columns.contains(&(model.clone(), key.clone())))
     {
         return Some((sql, Vec::new()));
     }
@@ -5790,8 +5850,8 @@ fn range_condition_fragment(
 
 /// The SQL where an end may be nil and is no plain read, so it cannot be bound twice: the runtime writes each comparison
 /// from its two ends (`Relation#bounds_predicate`), leaving out one that is nil. Not left to it as a Range, which Spinel
-/// builds of numbers alone. None where every end is written out by [`range_clause`].
-fn bounds_as_they_run(model: &ClassId, col: &str, value: &Expr) -> Option<Expr> {
+/// builds of numbers alone. None where every end is written out by [`range_clause`], never for a `clock` column.
+fn bounds_as_they_run(model: &ClassId, col: &str, value: &Expr, clock: bool) -> Option<Expr> {
     use crate::expr::InterpPart;
     let alternatives: Vec<&Expr> = match &*value.node {
         ExprNode::Range { .. } => vec![value],
@@ -5799,7 +5859,7 @@ fn bounds_as_they_run(model: &ClassId, col: &str, value: &Expr) -> Option<Expr> 
         _ => return None,
     };
     let asks = |e: &Option<Expr>| e.as_ref().is_some_and(|b| may_be_nil(b, true) && !matches!(&*b.node, ExprNode::Var { .. } | ExprNode::Ivar { .. }));
-    if !alternatives.iter().any(|e| matches!(&*e.node, ExprNode::Range { begin, end, .. } if asks(begin) || asks(end))) {
+    if !alternatives.iter().any(|e| matches!(&*e.node, ExprNode::Range { begin, end, .. } if clock || asks(begin) || asks(end))) {
         return None;
     }
     let span = value.span;
@@ -5817,7 +5877,7 @@ fn bounds_as_they_run(model: &ClassId, col: &str, value: &Expr) -> Option<Expr> 
                 let ends = [begin, end].map(|bound| bound.clone().unwrap_or_else(nil));
                 let [low, high] = ends;
                 let args = vec![column, low, high, excluded];
-                let mut sql = syn(span, ExprNode::Send { recv: Some(relation_new(span, model)), method: Symbol::from("bounds_predicate"), args, block: None, parenthesized: true });
+                let mut sql = syn(span, ExprNode::Send { recv: Some(relation_new(span, model)), method: Symbol::from(if clock { "clock_bounds_predicate" } else { "bounds_predicate" }), args, block: None, parenthesized: true });
                 sql.ty = Some(crate::ty::Ty::Str);
                 InterpPart::Expr { expr: sql }
             }
@@ -6333,7 +6393,7 @@ fn lower_relation_args(
         // are `find_by`'s — a list that names some of them renames
         // `user:` to `user_id:` on one spelling and emits the
         // nonexistent `memberships.user` column on the next.
-        "where" | "not" | "find_by" | "find_by!" | "find_sole_by" | "destroy_by" | "delete_by"
+        "where" | "not" | "rewhere" | "find_by" | "find_by!" | "find_sole_by" | "destroy_by" | "delete_by"
         | "exists?" => {
             // `where(connected_at: TTL.ago..)` — a RANGE value. Rails
             // renders `>=` / `<=` / `<` / BETWEEN. Only the
@@ -6366,6 +6426,13 @@ fn lower_relation_args(
                 // (value, type column) of each polymorphic condition whose
                 // value may be nil at run time; see the guard after the loop.
                 let mut nil_guards: Vec<(Expr, Symbol)> = Vec::new();
+                let written: Vec<Symbol> = entries
+                    .iter()
+                    .filter_map(|(k, _)| match &*k.node {
+                        ExprNode::Lit { value: Literal::Sym { value } } => Some(value.clone()),
+                        _ => None,
+                    })
+                    .collect();
                 for (k, v) in entries.iter_mut() {
                     let ExprNode::Lit { value: Literal::Sym { value: key } } = &*k.node else {
                         continue;
@@ -6397,6 +6464,27 @@ fn lower_relation_args(
                                 // Rails: `where(voter: nil)` is `voter_id IS NULL`
                                 // alone — no type condition (verified against
                                 // Rails 8.1), so only the key is renamed.
+                                *k.node = ExprNode::Lit { value: Literal::Sym { value: fk.clone() } };
+                                continue;
+                            }
+                            // Not the key alone: a list's or a called value's rows of the other types would match too. Not the
+                            // switch either for a value that may be a list. A build from the conditions reads the record itself.
+                            let one_record = matches!(v.ty.as_ref().map(|t| t.clone().strip_nil()), Some(crate::ty::Ty::Class { id, .. })
+                                if targets.contains(&id) || ctx.models.contains(&id));
+                            // Nor a call, which the switch would make once for each place it reads the value; nor beside a type
+                            // of the app's own, whose key the switch would take: Rails asks for both.
+                            let read_once = matches!(&*v.node, ExprNode::Send { .. });
+                            if !(simple && one_record && !read_once && !targets.is_empty() && !written.contains(type_col))
+                                && matches!(canonical, "where" | "not" | "find_by" | "find_by!" | "find_sole_by" | "exists?" | "rewhere" | "destroy_by" | "delete_by")
+                            {
+                                let value = std::mem::replace(v, syn(span, ExprNode::Lit { value: Literal::Nil }));
+                                *v = syn(span, ExprNode::Send {
+                                    recv: Some(syn(span, ExprNode::Const { path: vec![Symbol::from("ActiveRecord"), Symbol::from("PolymorphicCondition")] })),
+                                    method: Symbol::from("new"),
+                                    args: vec![syn(span, ExprNode::Lit { value: Literal::Str { value: type_col.as_str().to_string() } }), value],
+                                    block: None,
+                                    parenthesized: true,
+                                });
                                 *k.node = ExprNode::Lit { value: Literal::Sym { value: fk.clone() } };
                                 continue;
                             }
@@ -7201,12 +7289,14 @@ fn rewrite_send_to_one(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Optio
             // the body inside the relation's `scoping`, so `self.find(id)`
             // is the scoped find a bare `find(id)` is.
             match self_model {
+                Some(m) if ctx.assocs.own_queries.contains(&(m.clone(), method.clone())) => Some(r),
                 Some(m)
                     if is_relation_chain_method(method.as_str())
                         || method.as_str() == "all"
                         || is_unscoped_root(&method, &args, block.as_ref())
                         || ctx.scope_of(m, &method)
-                        || (ctx.scope_body.is_some() && is_relation_terminal(method.as_str(), &args, block.as_ref())) =>
+                        || (ctx.scope_body.is_some()
+                            && (is_uncataloged_builder(method.as_str()) || ends_scoped_body(method.as_str(), &args, block.as_ref()))) =>
                 {
                     None
                 }
@@ -7252,7 +7342,11 @@ fn rewrite_send_to_one(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Optio
         a.decisions |= splat;
     }
     if let Some(b) = &mut block {
-        rewrite(b, &arg_ctx, locals);
+        if rebinds_self(method.as_str()) && recv.is_some() {
+            rewrite(b, &Ctx { scope_body: None, class_self: None, ..ctx.at_callsite() }, locals);
+        } else {
+            rewrite(b, &arg_ctx, locals);
+        }
     }
 
     // Rebuilding the send drops `decisions`. A grounded `iso8601` is
@@ -7312,7 +7406,8 @@ fn rewrite_send_to_one(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Optio
                     *expr = put(span, Some(const_expr(span, self_model)), method, new_args, block, true);
                     return None;
                 }
-                if is_relation_chain_method(method.as_str()) {
+                let own = ctx.assocs.own_queries.contains(&(self_model.clone(), method.clone()));
+                if is_relation_chain_method(method.as_str()) || is_uncataloged_builder(method.as_str()) && !own {
                     // Receiver is the bare `__rel` param — any `joins`
                     // sits in a separate chain link handled below.
                     let _ = lower_relation_args(self_model, &method, &mut args, ctx);
@@ -7327,7 +7422,7 @@ fn rewrite_send_to_one(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Optio
                 // with no `__rel` to thread) the bare form stays put and
                 // the arel pass folds it to a whole-table query, which is
                 // what an unscoped `Model.count` means.
-                if is_relation_terminal(method.as_str(), &args, block.as_ref()) {
+                if ends_scoped_body(method.as_str(), &args, block.as_ref()) && !own {
                     // The condition hash keys off the model's associations here too: `find_by(act: act)` in a scope is `act_id` (#2733).
                     if let Some(lowered) = lower_finder(span, &var_expr(span, rel), true, self_model, &method, &args, block.as_ref(), parenthesized, ctx) {
                         *expr = lowered;
@@ -7520,6 +7615,18 @@ fn rewrite_send_to_one(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Optio
                         *expr = put(span, Some(seed), method, args, block, parenthesized);
                     }
                     return Some(m);
+                }
+                // Not the runtime's `find_by`: it knows no association, and `subject: record` is two columns.
+                if matches!(method.as_str(), "find_by" | "find_by!")
+                    && let [arg] = args.as_slice()
+                    && let ExprNode::Hash { entries, .. } = &*arg.node
+                    && entries.iter().any(|(k, _)| matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } }
+                        if ctx.assocs.polymorphic_belongs_to(&m, value).is_some()))
+                {
+                    if let Some(lowered) = lower_finder(span, &relation_new(span, &m), true, &m, &method, &args, block.as_ref(), parenthesized, ctx) {
+                        *expr = lowered;
+                        return None;
+                    }
                 }
                 if let Some(keyed) = keyed_find_or(span, &relation_new(span, &m), &m, &method, &args, block.as_ref(), ctx) {
                     *expr = keyed;
@@ -9242,13 +9349,15 @@ mod tests {
     #[test]
     fn polymorphic_with_targets_adds_the_type_switch() {
         let reg = polymorphic_fixture(vec![ClassId(Symbol::from("Message"))]);
-        let keys: Vec<String> = where_record(var("message"), &reg).into_iter().map(|(k, _)| k).collect();
+        let mut message = var("message");
+        message.ty = Some(crate::ty::Ty::Class { id: ClassId(Symbol::from("Message")), args: vec![].into() });
+        let keys: Vec<String> = where_record(message.clone(), &reg).into_iter().map(|(k, _)| k).collect();
         assert_eq!(keys, ["record_id", "record_type"]);
         // The type switch has an otherwise-arm no stored row can match, so a
         // value that is none of the implementors finds nothing (not `IS NULL`).
         let (scopes, models) = (ScopeRegistry::default(), HashSet::default());
         let ctx = ctx_with(&scopes, &models, &reg);
-        let mut args = vec![hash_arg(vec![(sym_lit("record"), var("message"))])];
+        let mut args = vec![hash_arg(vec![(sym_lit("record"), message)])];
         lower_relation_args(&ClassId(Symbol::from("ActionText::RichText")), &Symbol::from("where"), &mut args, &ctx);
         // A possibly-nil variable chooses the hash by `v.nil?`: the nil branch
         // is `record_id` alone (Rails), the other carries the type switch.
@@ -9263,7 +9372,7 @@ mod tests {
             &*arms[1].body.node,
             ExprNode::Lit { value: Literal::Str { value } } if value == POLYMORPHIC_NO_TYPE
         ));
-        // A non-simple value cannot be read twice: id-only, as before.
+        // A non-simple value cannot be read twice: the run compares its type and id.
         let call = Expr::new(
             span(),
             ExprNode::Send {
@@ -9276,6 +9385,15 @@ mod tests {
         );
         let keys: Vec<String> = where_record(call, &reg).into_iter().map(|(k, _)| k).collect();
         assert_eq!(keys, ["record_id"]);
+    }
+
+    #[test]
+    fn a_polymorphic_value_that_may_be_a_list_is_the_runs_to_compare() {
+        let reg = polymorphic_fixture(vec![ClassId(Symbol::from("Message"))]);
+        let entries = where_record(var("message"), &reg);
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(entries[0].0, "record_id");
+        assert!(entries[0].1.starts_with("Send"), "{entries:?}");
     }
 
     #[test]

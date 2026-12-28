@@ -599,7 +599,7 @@ fn apply_pattern_name_dispatch(app: &mut App, registry: &HashMap<ClassId, ClassI
                 })
                 .collect();
             let methods = c.methods.iter().map(|m| (m.name.clone(), m.receiver == MethodReceiver::Class, m.params.clone())).collect();
-            (c.name.clone(), c.is_module, c.includes.clone(), c.parent.clone(), extends, methods)
+            (c.name.clone(), c.is_module, c.cloned_includes(), c.parent.clone(), extends, methods)
         })
         .collect();
     let leaf = |id: &ClassId| id.0.as_str().rsplit("::").next().unwrap_or("").to_string();
@@ -1086,7 +1086,7 @@ impl ListConstants {
             }
         }
         for lc in &app.library_classes {
-            for (name, value) in &lc.constants {
+            for (name, value) in lc.constants() {
                 add(&lc.name, name, value);
             }
         }
@@ -1837,8 +1837,7 @@ fn collect_hash_providers(app: &App) -> HashProviders {
     for lc in &app.library_classes {
         // Constants visible to this class's method bodies.
         let consts: HashMap<String, &Expr> = lc
-            .constants
-            .iter()
+            .constants_own_last()
             .flat_map(|(n, e)| [(n.as_str().to_string(), e), (format!("{}::{n}", lc.name.0), e)])
             .collect();
         for m in &lc.methods {

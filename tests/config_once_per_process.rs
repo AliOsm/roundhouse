@@ -85,7 +85,7 @@ fn a_leaf_lifts_a_build_a_memoizing_reader_and_a_writer() {
     for expected in ["x_pool__build", "x_pool", "x_pool="] {
         assert!(names.contains(&expected), "missing {expected}: {names:?}");
     }
-    let constants: Vec<&str> = lc.constants.iter().map(|(n, _)| n.as_str()).collect();
+    let constants: Vec<&str> = lc.constants().map(|(n, _)| n.as_str()).collect();
     assert!(constants.contains(&"X_POOL_SLOT"), "{constants:?}");
     assert!(constants.contains(&"CONFIG_LOCK"), "{constants:?}");
     // The memo reads the slot, not the expression.

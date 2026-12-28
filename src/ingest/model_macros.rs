@@ -43,7 +43,7 @@ pub(crate) fn expand_model_macros(
         .collect();
     let mut shadowed_consts: HashSet<String> = app_names.clone();
     for c in &app.library_classes {
-        for (name, _) in &c.constants {
+        for (name, _) in c.constants() {
             shadowed_consts.insert(format!("{}::{}", c.name.0, name));
         }
     }
@@ -354,7 +354,7 @@ pub(super) fn include_closure(app: &App, id: ClassId, included: &mut HashSet<Cla
         return;
     }
     if let Some(class) = app.library_classes.iter().find(|c| c.name == id) {
-        for nested in &class.includes {
+        for nested in class.includes() {
             include_closure(app, nested.clone(), included);
         }
     }

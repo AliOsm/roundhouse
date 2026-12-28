@@ -132,7 +132,7 @@ pub(in crate::analyze) fn register(
         // `RequestHelperMethods`, `RequestBuyerSession`, ...), and each
         // reopen is a library class of the same name. Assigning kept only
         // the last file's mixins and lost the methods of every other.
-        for inc in &lc.includes {
+        for inc in lc.includes() {
             if !cls.includes.contains(inc) {
                 cls.includes.push(inc.clone());
             }
@@ -143,7 +143,7 @@ pub(in crate::analyze) fn register(
         // (`ActivityPub::TagManager.instance.uri_for(...)`) and the
         // module itself is stdlib, never ingested, so the concern
         // fold can't supply it.
-        if lc.includes.iter().any(|i| i.0.as_str() == "Singleton") {
+        if lc.includes().any(|i| i.0.as_str() == "Singleton") {
             cls.class_methods.entry(Symbol::from("instance")).or_insert(Ty::Class {
                 id: lc.name.clone(),
                 args: vec![].into(),
@@ -154,7 +154,7 @@ pub(in crate::analyze) fn register(
         // module — lobsters' Routes class does this inside
         // `class << self`): the whole route-helper surface becomes
         // class-callable, every helper returning a path/URL String.
-        if lc.includes.iter().any(|i| i.0.as_str() == "RouteHelpers") {
+        if lc.includes().any(|i| i.0.as_str() == "RouteHelpers") {
             for name in route_helper_names {
                 cls.class_methods
                     .entry(Symbol::from(name.as_str()))
@@ -298,6 +298,18 @@ pub(in crate::analyze) fn register(
                     }) {
                         cls.class_methods.entry(m.clone()).or_insert_with(|| ty.clone());
                     }
+                }
+            }
+        }
+        // What an app that registers an interceptor or observer reaches as well, which only its tree ships.
+        if app.mail_hooks.wanted()
+            && let Ok(parsed) = crate::rbs::parse_app_signatures(include_str!("../../../runtime/ruby/action_mailer_hooks.rbs"))
+        {
+            for (id, methods) in parsed {
+                let cls = classes.entry(id.clone()).or_default();
+                for (m, ty) in methods {
+                    let side = if id.0.as_str() == "ActionMailer::Base" { &mut cls.class_methods } else { &mut cls.instance_methods };
+                    side.insert(m, ty);
                 }
             }
         }
@@ -485,8 +497,8 @@ pub(in crate::analyze) fn register(
             while let Some(id) = cur {
                 let Some(lc) = lc_of.get(id) else { break };
                 if lc
-                    .includes
-                    .iter()
+                    .includes()
+                    
                     .any(|inc| matches!(inc.0.as_str(), "Sidekiq::Worker" | "Sidekiq::Job"))
                 {
                     return true;

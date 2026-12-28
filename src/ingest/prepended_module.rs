@@ -72,8 +72,8 @@ fn resolve<'a>(app: &'a App, owner: &str, path: &[Symbol]) -> Option<&'a Library
 
 /// Only instance methods: a hook, a constant or a mixin of the module's own would not come along.
 fn is_plain(module: &LibraryClass) -> bool {
-    module.includes.is_empty()
-        && module.constants.is_empty()
+    !module.has_includes()
+        && !module.has_constants()
         && !module.has_calls()
         && !module.ran.has_variables()
         && module.conditional_definitions.is_empty()

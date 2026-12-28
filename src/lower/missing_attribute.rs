@@ -113,7 +113,7 @@ pub fn apply(lcs: &mut [LibraryClass], app: &App) {
         if let Some(m) = lc
             .methods
             .iter_mut()
-            .find(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == "serializable_hash")
+            .find(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == crate::ingest::own_serializable_hash::COLUMNS)
         {
             loaded_serializable_hash(&mut m.body);
         }

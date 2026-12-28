@@ -1510,7 +1510,7 @@ fn classifies_models_vs_library_classes() {
     // Library class carries `include Enumerable`, picked up by ingest.
     let proxy = &app.library_classes[0];
     let include_names: Vec<&str> =
-        proxy.includes.iter().map(|c| c.0.as_str()).collect();
+        proxy.includes().map(|c| c.0.as_str()).collect();
     assert_eq!(include_names, vec!["Enumerable"]);
 
     // Methods present on the proxy: initialize, to_a, each, size,

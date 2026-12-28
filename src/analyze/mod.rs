@@ -24,6 +24,7 @@
 //! Each of those comes when a fixture forces it.
 
 pub(crate) mod aasm_surface;
+pub(crate) mod action_names;
 mod alba;
 pub mod relation_params;
 pub(crate) mod assoc_pluck;
@@ -44,6 +45,7 @@ pub(crate) use body::{ConstResolver, ConstResolverTask, definition_index, has_am
 pub use body::DefinitionIndex;
 pub use body::PreparedConstResolver;
 pub mod async_color;
+mod attr_writes;
 pub mod attribution;
 pub mod preload;
 pub mod block_refine;
@@ -212,6 +214,8 @@ pub struct Analyzer {
     /// `Var`. Persisting it here lets the whole-program fixpoint carry
     /// the answer the way it carries method returns.
     refined_action_bindings: HashMap<(ClassId, Symbol), HashMap<Symbol, Ty>>,
+    /// The classes controllers name from their path and the action being run.
+    action_names: action_names::ActionNames,
     /// Resolved once from the source snapshot supplied to `Analyzer::new`.
     const_resolver: std::sync::Arc<body::ConstResolver>,
     /// Explicit source-free API mode never certifies source indexing.
@@ -335,11 +339,11 @@ impl Analyzer {
             .filter(|m| m.receiver == crate::dialect::MethodReceiver::Instance && m.name.as_str().ends_with("_ids"))
             .map(|m| m.name.clone())
             .collect();
-        let module_include_map: HashMap<&ClassId, &Vec<ClassId>> = app
+        let module_include_map: HashMap<&ClassId, Vec<ClassId>> = app
             .library_classes
             .iter()
             .filter(|lc| lc.is_module)
-            .map(|lc| (&lc.name, &lc.includes))
+            .map(|lc| (&lc.name, lc.cloned_includes()))
             .collect();
 
         // Parent links for the AR-descent walk, built once: a model's
@@ -1458,7 +1462,7 @@ impl Analyzer {
             seen: &mut crate::det::HashSet<ClassId>,
         ) -> bool {
             for class in defs {
-                for inc in &class.includes {
+                for inc in class.includes() {
                     if !seen.insert(inc.clone()) {
                         continue;
                     }
@@ -1741,6 +1745,7 @@ impl Analyzer {
             concern_folded: HashMap::default(),
             host_folded: HashMap::default(),
             refined_action_bindings: HashMap::default(),
+            action_names: Default::default(),
             inquirers: inquiry::inquirer_methods(app),
             i18n: std::sync::Arc::clone(&app.i18n),
             helper_modules: app.helper_method_index.values().cloned().collect(),
@@ -1838,7 +1843,7 @@ impl Analyzer {
         } else {
             typer
         };
-        let typer = typer.with_class_factories(&self.class_factories).with_constant_predicates(&self.constant_predicates).with_predicate_bodies(&self.predicate_bodies).with_relation_params(&self.relation_params).with_session_key_types(&self.session_key_types).with_ractor_lowered(self.ractor_lowered).with_native_object_extend(self.native_object_extend).with_app_defines_as_json(self.app_defines_as_json);
+        let typer = typer.with_class_factories(&self.class_factories).with_constant_predicates(&self.constant_predicates).with_predicate_bodies(&self.predicate_bodies).with_relation_params(&self.relation_params).with_session_key_types(&self.session_key_types).with_names_by_action(!self.action_names.is_empty()).with_ractor_lowered(self.ractor_lowered).with_native_object_extend(self.native_object_extend).with_app_defines_as_json(self.app_defines_as_json);
         if self.source_indexed { typer.with_const_resolver(self.const_resolver.clone()) } else { typer }
     }
 
@@ -1924,10 +1929,14 @@ impl Analyzer {
         // Before any signature is copied. Anonymous `**` / `...` cannot
         // survive flattened keywords, and `check` does not lower.
         forwarding::restore_anonymous_forward_contracts(app, &self.const_resolver);
+        action_names::const_gets_as_constantize(app, &self.classes, &self.const_resolver);
+        self.action_names = action_names::ActionNames::of(app, &self.classes);
+        app.named_constants = std::mem::take(&mut self.action_names.names);
         // An unresolvable include is a load-time error, not an open method
         // surface. Keep it in the class-body ledger even when no method is called.
         for class in &mut app.library_classes {
-            for (i, included) in class.includes.iter().enumerate() {
+            let listed = class.cloned_includes();
+            for (i, included) in listed.iter().enumerate() {
                 let known = self.classes.contains_key(included)
                     || body::RUBY_TOP_LEVEL.contains(&included.0.as_str())
                     || (class.is_module && in_every_record(included.0.as_str()))
@@ -1947,7 +1956,7 @@ impl Analyzer {
                 // The call's own span, carried alongside `includes` since
                 // #58 — `Span::synthetic()` when ingest didn't record one
                 // (an older cache, or a lowering-synthesized class).
-                let span = class.include_spans.get(i).copied().unwrap_or_default();
+                let span = class.include_spans().nth(i).copied().unwrap_or_default();
                 let mut refusal = crate::expr::Expr::new(span,
                     crate::expr::ExprNode::Lit { value: crate::expr::Literal::Nil });
                 refusal.set_diagnostic(Some(crate::diagnostic::DiagnosticKind::Unsupported {
@@ -2009,7 +2018,7 @@ impl Analyzer {
             .library_classes
             .iter()
             .filter(|lc| lc.is_module)
-            .map(|lc| (lc.name.clone(), lc.includes.clone()))
+            .map(|lc| (lc.name.clone(), lc.cloned_includes()))
             .collect();
         let module_methods = controller_concern_method_snapshot(app, &module_includes);
         let parent_link_by_name: HashMap<ClassId, Option<ClassId>> = app
@@ -2434,6 +2443,7 @@ impl Analyzer {
 
         self.publish_sidecar_untyped(app);
         self.stamp_inferred_method_signatures(app);
+        app.missing_attribute_writers = attr_writes::diagnose(app, &self.classes);
         self.report_fixpoint_checks(app);
     }
 
@@ -2924,7 +2934,7 @@ impl Analyzer {
         for lc in &app.library_classes {
             // A file of constants alone writes them at the top level.
             let owner = if lc.is_file_constants() { ClassId(Symbol::from("Object")) } else { lc.name.clone() };
-            for (name, value) in &lc.constants {
+            for (name, value) in lc.constants() {
                 let self_ty = Ty::Class { id: owner.clone(), args: vec![].into() };
                 let id = declaration_id(name, value).or_else(|| {
                     matches!(lc.origin, Some(crate::dialect::LibraryClassOrigin::DataFactory { .. }))
@@ -2989,8 +2999,8 @@ impl Analyzer {
         // Their constants participate in the value fixpoint, but must
         // not change the bare-name fallback used by production views.
         for module in &app.test_modules {
-            for (owner, constants) in std::iter::once((&module.name, &module.constants))
-                .chain(module.inner_classes.iter().map(|inner| (&inner.name, &inner.constants)))
+            for (owner, constants) in std::iter::once((&module.name, module.constants.iter().collect::<Vec<_>>()))
+                .chain(module.inner_classes.iter().map(|inner| (&inner.name, inner.constants().collect())))
             {
                 for (name, value) in constants {
                     let self_ty = Ty::Class { id: owner.clone(), args: vec![].into() };
@@ -3166,6 +3176,11 @@ impl Analyzer {
         let global_constants = body::ConstScope::global(fallback);
         match mode {
             TypingMode::Production { dirty } => {
+                let moved = self.type_action_names(app, &global_constants);
+                let widened: Option<crate::det::HashSet<ClassId>> = dirty
+                    .filter(|d| moved.iter().any(|class| !d.contains(class)))
+                    .map(|d| d.iter().cloned().chain(moved).collect());
+                let dirty = widened.as_ref().or(dirty);
                 match (dirty, self.retyped_since_unify.as_mut()) {
                     (Some(d), Some(retyped)) => retyped.extend(d.iter().cloned()),
                     (None, _) => self.retyped_since_unify = None,
@@ -3230,7 +3245,7 @@ impl Analyzer {
                 class_side: true,
                 ..Ctx::default()
             };
-            for (_, value) in &mut class.constants {
+            for (_, value) in class.constants_mut() {
                 self.body_typer().analyze_expr(value, &ctx);
             }
         }
@@ -4491,6 +4506,7 @@ impl Analyzer {
                         }
                     }
                 }
+                self.action_names.bind_view(&mut ivars, &ctrl_name, &action.name, |name| self.controller_answer(&ctrl_name, name));
                 for layout_name in layouts_for(&ctrl_name, &action.name) {
                     events.push(Event::Feeder(layout_name.clone(), ctrl_name.clone()));
                     if view_name_for_action(&ctrl_name, action).is_some() {
@@ -4761,6 +4777,7 @@ impl Analyzer {
                         if let Some(body) = ancestor.action_bodies.get(name) {
                             fold_called_helper_ivars(name, body, ancestor_id, &mut ivars);
                         }
+                        self.action_names.bind_view(&mut ivars, &ctrl_name, name, |name| self.controller_answer(&ctrl_name, name));
                         events.push(Event::Feeder(view_name.clone(), ctrl_name.clone()));
                         // Not left out of the layout: the inherited page renders through the child's layout as its own actions do.
                         for layout_name in layouts_for(&ctrl_name, name) {
@@ -5237,7 +5254,7 @@ impl Analyzer {
                 for initializer in lc.ran.variables_mut() {
                     self.body_typer().analyze_expr(initializer, &body_ctx);
                 }
-                for (_, value) in &mut lc.constants {
+                for (_, value) in lc.constants_mut() {
                     if self.data_factories.contains_key(&value.span) || self.class_factories.contains_key(&value.span) {
                         self.body_typer().analyze_expr(value, &class_ctx);
                     }
@@ -5265,12 +5282,12 @@ impl Analyzer {
             // Each side's variables (`class_state`): an instance's, as its
             // methods write them, and the class object's.
             let mut flow_ivars = class_state::instance_writes(&lc.methods, app.pins_unresolved_params);
-            let statements = lc.constants.iter().map(|(_, value)| value).chain(lc.ran.variables()).chain(lc.calls());
-            let owner = class_state::Owner { name: lc_name.0.as_str(), constants: lc.constants.iter().map(|(name, _)| name).collect() };
+            let statements = lc.constants().map(|(_, value)| value).chain(lc.ran.variables()).chain(lc.calls());
+            let owner = class_state::Owner { name: lc_name.0.as_str(), constants: lc.constants().map(|(name, _)| name).collect() };
             let ran = crate::class_body::RunOrder { file: None, body: &lc.ran };
             let class_side_flow = class_state::class_bindings(&owner, ran, &lc.methods, lc.ran.variables(), statements, superclasses.contains(lc_name.0.as_str()), app.pins_unresolved_params);
             if mailer_names.contains(&lc_name) {
-                let mut pending: Vec<ClassId> = lc.includes.clone();
+                let mut pending: Vec<ClassId> = lc.cloned_includes();
                 let mut seen: crate::det::HashSet<ClassId> = crate::det::HashSet::default();
                 while let Some(m) = pending.pop() {
                     if !seen.insert(m.clone()) {
@@ -5428,6 +5445,10 @@ impl Analyzer {
         for (layout, (rendering, assigning)) in &layout_presence {
             let Some(map) = layout_ivars_by_view.get_mut(layout) else { continue };
             for (k, ty) in map.iter_mut() {
+                // Not nil where another action renders: a method's answer (`action_names`) is no ivar left unassigned.
+                if action_names::is_call_key(k) {
+                    continue;
+                }
                 if assigning.get(k).copied().unwrap_or(0) < *rendering && !ty.is_unknown() {
                     *ty = crate::analyze::body::union_of(ty.clone(), Ty::Nil);
                 }
@@ -5686,6 +5707,10 @@ impl Analyzer {
                     view_ivar_seed(&view.name)
                 };
                 (view.name.clone(), ivars)
+            })
+            .map(|(name, mut ivars)| {
+                ivars.retain(|k, _| !action_names::is_call_key(k));
+                (name, ivars)
             })
             .filter(|(_, ivars)| !ivars.is_empty())
             .collect();
@@ -6138,6 +6163,9 @@ impl Analyzer {
         ctx.instance_body = !ctx.class_side;
         ctx.method_body = true;
         ctx.super_method = Some((class_id.clone(), method.name.clone(), ctx.class_side));
+        if ctx.instance_body {
+            self.action_names.bind(&mut ctx.ivar_bindings, class_id, &method.name);
+        }
         // A Module hook's implicit self mixes in while the includer's body loads; an explicit existing class is still a live change
         ctx.building_self = ctx.class_side
             && matches!(
@@ -6281,6 +6309,7 @@ impl Analyzer {
         let from_origin = origin
             .and_then(|m| self.inferred_params.get(&(m.clone(), action_name.clone(), MethodReceiver::Instance)));
         let mut ctx = base.clone();
+        self.action_names.bind(&mut ctx.ivar_bindings, class_id, action_name);
         ctx.method_body = true;
         ctx.instance_body = true;
         for (i, name) in params.fields.keys().enumerate() {
@@ -6548,7 +6577,8 @@ impl Analyzer {
             });
         }
         for name in wanted {
-            if let Some(ty) = answers.remove(name) {
+            // Not the first controller's: each action's answer is its own, and a helper module's call may be any of them.
+            if let Some(ty) = self.action_names.anywhere(name).or_else(|| answers.remove(name)) {
                 self.classes.entry(view_ctx.clone()).or_default().instance_methods.insert(name.clone(), ty);
             }
         }
@@ -9564,7 +9594,7 @@ fn constant_predicates(app: &App) -> HashMap<(ClassId, Symbol), bool> {
         record_dynamic_defs(&m.body, &mut defs);
     }
     for c in &app.library_classes {
-        for (_, val) in &c.constants {
+        for (_, val) in c.constants() {
             record_dynamic_defs(val, &mut defs);
         }
         for call in c.calls() {
@@ -9582,7 +9612,7 @@ fn constant_predicates(app: &App) -> HashMap<(ClassId, Symbol), bool> {
             record_dynamic_defs(&test.body, &mut defs);
         }
         for c in &tm.inner_classes {
-            for (_, val) in &c.constants {
+            for (_, val) in c.constants() {
                 record_dynamic_defs(val, &mut defs);
             }
             for call in c.calls() {
@@ -9840,13 +9870,13 @@ fn class_ivar_writes(app: &App) -> Option<ClassIvarWrites> {
         }
         let entry = classes.entry(lc.name.clone()).or_default();
         entry.parent = entry.parent.clone().or_else(|| lc.parent.clone());
-        entry.mixins.extend(lc.includes.iter().cloned());
+        entry.mixins.extend(lc.includes().cloned());
         let mut dynamic = false;
         for m in &lc.methods {
             let side = if m.receiver == crate::dialect::MethodReceiver::Class { &mut entry.class } else { &mut entry.instance };
             walk(&m.body, side, &mut dynamic);
         }
-        for e in lc.calls().chain(lc.ran.variables()).chain(lc.constants.iter().map(|(_, v)| v)) {
+        for e in lc.calls().chain(lc.ran.variables()).chain(lc.constants().map(|(_, v)| v)) {
             walk(e, &mut entry.class, &mut dynamic);
         }
         entry.any |= dynamic;
@@ -11390,7 +11420,7 @@ pub(crate) fn source_finder_classes(app: &App, resolver: &ConstResolver) -> Hash
         info.source_instance_methods = class.methods.iter()
             .filter(|m| m.receiver == MethodReceiver::Instance)
             .map(|m| m.name.clone()).collect();
-        info.includes = class.includes.clone();
+        info.includes = class.cloned_includes();
         info.unresolved_include = class.calls().any(|expr| matches!(expr.diagnostic(),
             Some(crate::diagnostic::DiagnosticKind::Unsupported { construct, .. }) if construct.as_str() == "include"));
         declarations.entry(class.name.clone()).or_default().push(info);
@@ -11845,31 +11875,10 @@ pub(crate) fn record_class_side_ownership(classes: &mut HashMap<ClassId, ClassIn
         info.unknown_class_side_hook |= crate::ingest::unconsumed_class_side_hook_excluding(&includes, app, &by_name, &resolved).is_some();
     }
 
-    // Library classes: group `includes` by statement span and merge with `LibraryClass::calls` + `loaded` `extend`s.
+    // Library classes: merge `includes` with `LibraryClass::calls` + `loaded` `extend`s.
     for class in &app.library_classes {
-        let spans_complete = class.include_spans.len() == class.includes.len();
-        let has_stmt_ids = class.include_statements.len() == class.includes.len() && !class.include_statements.is_empty();
-        let mut include_events: Vec<MixinEvent> = Vec::new();
-        let mut i = 0;
-        while i < class.includes.len() {
-            let span = if spans_complete { class.include_spans[i] } else { crate::span::Span::synthetic() };
-            let mut mods = vec![class.includes[i].clone()];
-            let mut j = i + 1;
-            while j < class.includes.len() {
-                let same_stmt = if has_stmt_ids {
-                    class.include_statements[j] == class.include_statements[i]
-                } else if spans_complete && !span.is_synthetic() {
-                    class.include_spans[j] == span
-                } else {
-                    false
-                };
-                if !same_stmt { break; }
-                mods.push(class.includes[j].clone());
-                j += 1;
-            }
-            include_events.push(MixinEvent::Include(span, mods));
-            i = j;
-        }
+        let include_events: Vec<MixinEvent> =
+            class.include_entries().map(|include| MixinEvent::Include(include.span, vec![include.module.clone()])).collect();
         let mut all_extends = extend_events(class.calls(), resolver);
         if let Some(more) = loaded.get(&class.name) {
             for ev in more {
@@ -11891,8 +11900,7 @@ pub(crate) fn record_class_side_ownership(classes: &mut HashMap<ClassId, ClassIn
         } else if include_events.is_empty() {
             replay_events(&all_extends, &mut explicit, &mut hooked, &mut ordered, &mut hook_inc, &mut installed, &mut resolved);
         } else {
-            let can_order_by_span = spans_complete
-                && include_events.iter().chain(&all_extends).all(|ev| !ev.span().is_synthetic())
+            let can_order_by_span = include_events.iter().chain(&all_extends).all(|ev| !ev.span().is_synthetic())
                 && {
                     let first_file = include_events[0].span().file;
                     include_events.iter().chain(&all_extends).all(|ev| ev.span().file == first_file)
@@ -11923,7 +11931,7 @@ pub(crate) fn record_class_side_ownership(classes: &mut HashMap<ClassId, ClassIn
                 }
             }
         }
-        let mut includes = class.includes.clone();
+        let mut includes = class.cloned_includes();
         includes.extend(explicit.iter().cloned());
         includes.extend(hooked.iter().cloned());
         includes.extend(hook_inc.iter().cloned());
@@ -12214,7 +12222,7 @@ impl<'a> SourceMethodIndex<'a> {
                 names.extend(lc.methods.iter().filter(|m| m.receiver == side).map(|m| m.name.clone()));
                 pending.extend(lc.parent.iter().map(|parent| stored_target(&class, parent, &self.classes)));
                 if walk_includes {
-                    pending.extend(lc.includes.iter().map(|include| stored_target(&class, include, &self.classes)));
+                    pending.extend(lc.includes().map(|include| stored_target(&class, include, &self.classes)));
                 }
             }
         }
@@ -12289,7 +12297,7 @@ mod source_method_index_tests {
                         lookup(app, &stored_target(owner, parent, classes), name, side, seen, classes)
                     })
                     || (walk_includes
-                        && class.includes.iter().any(|include| {
+                        && class.includes().any(|include| {
                             lookup(app, &stored_target(owner, include, classes), name, side, seen, classes)
                         }))
             })
@@ -12325,7 +12333,7 @@ mod source_method_index_tests {
         };
         let class = |name: &str, parent: Option<&str>, includes: &[&str], methods: Vec<MethodDef>| LibraryClass {
             parent: parent.map(id),
-            includes: includes.iter().map(|i| id(i)).collect(),
+            ran: crate::class_body::ClassBody::of_includes(includes.iter().map(|i| id(i)).map(crate::dialect::Include::generated)),
             methods,
             ..LibraryClass::new(id(name))
         };
@@ -13612,7 +13620,7 @@ fn module_ivars(app: &App) -> HashMap<ClassId, (HashMap<Symbol, Ty>, Vec<ClassId
     for c in app.library_classes.iter().filter(|c| c.is_module) {
         let (found, includes) = out.entry(c.name.clone()).or_default();
         *found = module_ivar_writes(c, std::mem::take(found));
-        includes.extend(c.includes.iter().filter(|i| !includes.contains(i)).cloned().collect::<Vec<_>>());
+        includes.extend(c.includes().filter(|i| !includes.contains(i)).cloned().collect::<Vec<_>>());
     }
     out
 }
@@ -13666,7 +13674,7 @@ impl BodySurveys {
                 Some(kept) if declarations[&c.name] == 1 => *found = kept.clone(),
                 _ => *found = module_ivar_writes(c, std::mem::take(found)),
             }
-            includes.extend(c.includes.iter().filter(|i| !includes.contains(i)).cloned().collect::<Vec<_>>());
+            includes.extend(c.includes().filter(|i| !includes.contains(i)).cloned().collect::<Vec<_>>());
         }
         out
     }
@@ -15511,7 +15519,7 @@ mod concern_method_snapshot_tests {
     pub(super) fn module(name: &str, includes: &[&str], methods: Vec<MethodDef>) -> LibraryClass {
         LibraryClass {
             is_module: true,
-            includes: includes.iter().map(|n| ClassId(Symbol::from(*n))).collect(),
+            ran: crate::class_body::ClassBody::of_includes(includes.iter().map(|n| ClassId(Symbol::from(*n))).map(crate::dialect::Include::generated)),
             methods,
             ..LibraryClass::new(ClassId(Symbol::from(name)))
         }
@@ -15555,7 +15563,7 @@ mod concern_method_snapshot_tests {
         app.library_classes
             .iter()
             .filter(|lc| lc.is_module)
-            .map(|lc| (lc.name.clone(), lc.includes.clone()))
+            .map(|lc| (lc.name.clone(), lc.cloned_includes()))
             .collect()
     }
 
@@ -15722,7 +15730,7 @@ impl Analyzer {
     /// is measured on a copy. Destructured without `..`, so a new field has
     /// to be listed here; `Copy` fields own no heap.
     pub fn census_drop(self) -> HashMap<ClassId, ClassInfo> {
-        let Analyzer { classes, module_self_types, upload_array_fields, materialized_associations, inferred_params, open_param_slots, pinned_param_slots, sidecar_slots, defaulted_param_slots, seeding_unseen_params: _, deferring_pending_slots: _, unseen_or_assign_classes, test_call_arities, declared_signatures, adapter, concern_folded, host_folded, inquirers, i18n, helper_modules, helper_index, open_classes, refined_action_bindings, const_resolver, source_indexed, typed_constants, data_factories, class_factories, constant_predicates, data_factories_without_custom_initialize, strict_descendants_index, view_seeds, callers_by_target, controller_action_meta_cache, fixpoint_rounds, fixpoint_checks, settle, written_ivars, class_ivar_writes, site_cache, retyped_since_unify, settled_constants, surveys, retyped_since_survey, unify_memo, session_key_types, ractor_lowered: _, native_object_extend: _, app_defines_as_json: _, predicate_bodies, relation_params, class_object_params, sole_includers } = self;
+        let Analyzer { classes, module_self_types, upload_array_fields, materialized_associations, inferred_params, open_param_slots, pinned_param_slots, sidecar_slots, defaulted_param_slots, seeding_unseen_params: _, deferring_pending_slots: _, unseen_or_assign_classes, test_call_arities, declared_signatures, adapter, concern_folded, host_folded, inquirers, i18n, helper_modules, helper_index, open_classes, refined_action_bindings, action_names, const_resolver, source_indexed, typed_constants, data_factories, class_factories, constant_predicates, data_factories_without_custom_initialize, strict_descendants_index, view_seeds, callers_by_target, controller_action_meta_cache, fixpoint_rounds, fixpoint_checks, settle, written_ivars, class_ivar_writes, site_cache, retyped_since_unify, settled_constants, surveys, retyped_since_survey, unify_memo, session_key_types, ractor_lowered: _, native_object_extend: _, app_defines_as_json: _, predicate_bodies, relation_params, class_object_params, sole_includers } = self;
         let mut freed: Vec<(&str, i64)> = vec![
             ("classes (kept)", crate::memory_census::live_delta(|| classes.clone())),
             ("module_self_types", crate::memory_census::freed_by(|| drop(module_self_types))),
@@ -15745,6 +15753,7 @@ impl Analyzer {
             ("helper_index", crate::memory_census::freed_by(|| drop(helper_index))),
             ("open_classes", crate::memory_census::freed_by(|| drop(open_classes))),
             ("refined_action_bindings", crate::memory_census::freed_by(|| drop(refined_action_bindings))),
+            ("action_names", crate::memory_census::freed_by(|| drop(action_names))),
             ("const_resolver", crate::memory_census::freed_by(|| drop(const_resolver))),
             ("source_indexed", crate::memory_census::freed_by(|| drop(source_indexed))),
             ("typed_constants", crate::memory_census::freed_by(|| drop(typed_constants))),

@@ -533,7 +533,7 @@ pub(super) fn devise_strategy_class(app: &App, class: &str, ivars: &HashMap<Stri
     let found = app
         .library_classes
         .iter()
-        .filter(|c| c.includes.iter().any(|i| i.0.as_str().trim_start_matches("::") == "OmniAuth::Strategy"))
+        .filter(|c| c.includes().any(|i| i.0.as_str().trim_start_matches("::") == "OmniAuth::Strategy"))
         .find(|c| c.name.0.as_str().ends_with(&wanted) || named(c));
     if let Some(c) = found {
         return Some(c.name.0.as_str().to_string());
@@ -861,7 +861,12 @@ pub(super) fn skips(known: &HashSet<String>, caller: Option<(&str, &str)>, state
 }
 
 /// A top-level statement that only registers its block for later, so replaying the files runs none of it.
-pub(super) fn registers_for_later(statement: &Expr) -> bool {
+/// `has_program_mixin_override(recv, op)` reports whether an explicit constant receiver overrides a mixin
+/// method (e.g. `Settings::Base.include`) in the program, in which case write analysis must inspect it.
+pub(super) fn registers_for_later_with(
+    statement: &Expr,
+    has_program_mixin_override: &dyn Fn(&str, &str) -> bool,
+) -> bool {
     // Warden's `Manager.after_set_user { … }` and the other `Warden::Hooks`: each appends its block to a list Warden runs per request.
     let ExprNode::Send { recv: Some(recv), method, block, args, .. } = &*statement.node else { return false };
     let ExprNode::Const { path } = &*recv.node else { return false };
@@ -870,6 +875,89 @@ pub(super) fn registers_for_later(statement: &Expr) -> bool {
     if written == ["Warden", "Strategies"] && method.as_str() == "add" && block.is_none() {
         return matches!(args.as_slice(), [label, class] if matches!(&*label.node, ExprNode::Lit { value: Literal::Sym { .. } }) && matches!(&*class.node, ExprNode::Const { .. }));
     }
+    // `ActiveSupport.on_load(:active_record) { extend Devise::Models }` (and similar ORM load hooks):
+    // registers a pure mixin/require hook on a Rails base without mutating gem configuration state.
+    if written == ["ActiveSupport"] && method.as_str() == "on_load" {
+        if let Some(blk) = block
+            && let [hook] = args.as_slice()
+            && let ExprNode::Lit { value: Literal::Sym { value: hook_name } } = &*hook.node
+            && let ExprNode::Lambda { params, rest_param: None, extra_params, block_param: None, body, .. } = &*blk.node
+            && params.is_empty()
+            && extra_params.is_empty()
+        {
+            fn hook_target_bases(hook: &str) -> Option<&'static [&'static str]> {
+                match hook {
+                    "active_record" => Some(&["ActiveRecord::Base"]),
+                    "action_controller" => Some(&["ActionController::Base", "ActionController::API"]),
+                    "action_controller_base" => Some(&["ActionController::Base"]),
+                    "action_controller_api" => Some(&["ActionController::API"]),
+                    "action_view" => Some(&["ActionView::Base"]),
+                    "action_mailer" => Some(&["ActionMailer::Base"]),
+                    "active_job" => Some(&["ActiveJob::Base"]),
+                    "action_cable" => Some(&["ActionCable::Channel::Base", "ActionCable::Connection::Base"]),
+                    "action_cable_channel" => Some(&["ActionCable::Channel::Base"]),
+                    "action_cable_connection" => Some(&["ActionCable::Connection::Base"]),
+                    "active_model" => Some(&["ActiveModel::Model"]),
+                    _ => None,
+                }
+            }
+            fn const_written(path: &[crate::ident::Symbol]) -> String {
+                path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("::")
+            }
+            fn pure_mixin_stmt(
+                e: &Expr,
+                hook_bases: Option<&[&str]>,
+                has_override: &dyn Fn(&str, &str) -> bool,
+            ) -> bool {
+                match &*e.node {
+                    ExprNode::Seq { exprs } => exprs.iter().all(|s| pure_mixin_stmt(s, hook_bases, has_override)),
+                    ExprNode::Send { recv: None, method, args, block: None, .. }
+                        if matches!(method.as_str(), "extend" | "include" | "prepend") && !args.is_empty() =>
+                    {
+                        let Some(bases) = hook_bases else { return false };
+                        bases.iter().all(|base| !has_override(base, method.as_str()))
+                            && args.iter().all(|a| matches!(&*a.node, ExprNode::Const { .. }))
+                    }
+                    ExprNode::Send { recv: None, method, args, block: None, .. }
+                        if matches!(method.as_str(), "require" | "require_relative") && args.len() == 1 =>
+                    {
+                        matches!(&*args[0].node, ExprNode::Lit { value: Literal::Str { .. } })
+                    }
+                    ExprNode::Send { recv: Some(r), method, args, block: None, .. }
+                        if matches!(method.as_str(), "send" | "__send__") =>
+                    {
+                        let ExprNode::Const { path } = &*r.node else { return false };
+                        let recv_name = const_written(path);
+                        match args.as_slice() {
+                            [op, target]
+                                if matches!(&*target.node, ExprNode::Const { .. }) =>
+                            {
+                                let ExprNode::Lit { value: Literal::Sym { value: op_name } } = &*op.node else {
+                                    return false;
+                                };
+                                matches!(op_name.as_str(), "extend" | "include" | "prepend")
+                                    && !has_override(&recv_name, method.as_str())
+                                    && !has_override(&recv_name, op_name.as_str())
+                            }
+                            _ => false,
+                        }
+                    }
+                    ExprNode::Send { recv: Some(r), method, args, block: None, .. }
+                        if matches!(method.as_str(), "extend" | "include" | "prepend") && !args.is_empty() =>
+                    {
+                        let ExprNode::Const { path } = &*r.node else { return false };
+                        let recv_name = const_written(path);
+                        !has_override(&recv_name, method.as_str())
+                            && args.iter().all(|a| matches!(&*a.node, ExprNode::Const { .. }))
+                    }
+                    _ => false,
+                }
+            }
+            if pure_mixin_stmt(body, hook_target_bases(hook_name.as_str()), has_program_mixin_override) {
+                return true;
+            }
+        }
+    }
     block.is_some()
         && written == ["Warden", "Manager"]
         && matches!(
@@ -877,6 +965,11 @@ pub(super) fn registers_for_later(statement: &Expr) -> bool {
             "after_set_user" | "after_authentication" | "after_fetch" | "after_failed_fetch" | "before_failure" | "before_logout" | "on_request"
                 | "prepend_after_set_user" | "prepend_after_authentication" | "prepend_after_fetch" | "prepend_before_failure" | "prepend_before_logout" | "prepend_on_request"
         )
+}
+
+#[cfg(test)]
+pub(super) fn registers_for_later(statement: &Expr) -> bool {
+    registers_for_later_with(statement, &|_, _| false)
 }
 
 /// What a statement passed over in a gem's method may write, when the gem's own contract bounds it tighter than its calls do.
@@ -1258,6 +1351,44 @@ mod tests {
         assert!(source.contains("\n  raise ArgumentError, \"`new_user_session_path` needs its 1 path segment(s), which a Devise url helper does not pass\" if scope == :user\n"), "{source}");
         assert!(!source.contains("devise_path_with(raise"), "{source}");
     }
+
+    #[test]
+    fn on_load_pure_mixin_hooks_register_for_later_only_when_pure() {
+        let parse_stmt = |src: &str| {
+            let mut classes = crate::ingest::ingest_library_classes(
+                format!("module OnLoadProbe\n  def self.run\n    {src}\n  end\nend\n").as_bytes(),
+                "on_load_probe.rb",
+            )
+            .expect("parse on_load probe");
+            classes.remove(0).methods.remove(0).body
+        };
+        assert!(registers_for_later(&parse_stmt(
+            "ActiveSupport.on_load(:active_record) { extend Foo::Models }"
+        )));
+        assert!(registers_for_later(&parse_stmt(
+            "ActiveSupport.on_load(:action_controller) { include Foo::Helpers; require \"foo/bar\" }"
+        )));
+        assert!(registers_for_later(&parse_stmt(
+            "ActiveSupport.on_load(:active_record) { Foo::Base.send(:include, Foo::Ext) }"
+        )));
+        assert!(!registers_for_later(&parse_stmt(
+            "ActiveSupport.on_load(:active_record) { Foo.secret = \"x\" }"
+        )));
+        assert!(!registers_for_later(&parse_stmt(
+            "ActiveSupport.on_load(:active_record) { extend compute_mod() }"
+        )));
+        assert!(!registers_for_later_with(
+            &parse_stmt("ActiveSupport.on_load(:action_controller) { Settings::Base.include Settings::Extension }"),
+            &|recv, op| recv == "Settings::Base" && op == "include",
+        ));
+        assert!(!registers_for_later_with(
+            &parse_stmt("ActiveSupport.on_load(:action_controller) { include Settings::Extension }"),
+            &|recv, op| recv == "ActionController::Base" && op == "include",
+        ));
+        assert!(!registers_for_later(&parse_stmt(
+            "ActiveSupport.on_load(:custom_unknown_hook) { include Settings::Extension }"
+        )));
+    }
 }
 
 fn visit(e: &Expr, f: &mut dyn FnMut(&Expr)) {
@@ -1383,11 +1514,9 @@ fn compile_components<V: crate::vfs::Vfs + ?Sized>(app: &mut App, vfs: &V) {
                     .is_some_and(|parent| parent.0.as_str() != "ViewComponent::Base" && renders_as_component(app, &parent));
                 if !inherits_them
                     && let Some(lc) = app.library_classes.iter_mut().find(|c| &c.name == class)
-                    && !lc.includes.iter().any(|i| i.0.as_str() == "RouteHelpers")
+                    && !lc.includes().any(|i| i.0.as_str() == "RouteHelpers")
                 {
-                    crate::dialect::include_statements::added(&mut lc.include_statements, lc.includes.len(), 0);
-                    lc.includes.insert(0, crate::ident::ClassId(crate::ident::Symbol::from("RouteHelpers")));
-                    lc.include_spans.insert(0, crate::span::Span::synthetic());
+                    lc.prepend_include(crate::ident::ClassId(crate::ident::Symbol::from("RouteHelpers")));
                 }
                 view_component_slots(app, vfs, &path, class, is_v4);
                 let instance = translations_answered(app, class, crate::dialect::MethodReceiver::Instance);
@@ -1799,7 +1928,7 @@ fn sole_component_class(app: &App, named: &str, by_string: bool) -> Option<Strin
     // Not only the leaf: a prefix that is an alias, or a namespace name two modules share, can be resolved by Ruby
     // through a namespace (or its ancestors) other than the one whose class the suffix matches.
     for (i, seg) in segments.iter().enumerate() {
-        if app.library_classes.iter().any(|c| c.constants.iter().any(|(n, _)| n.as_str() == *seg)) {
+        if app.library_classes.iter().any(|c| c.constants().any(|(n, _)| n.as_str() == *seg)) {
             return None;
         }
         if i + 1 < segments.len() {
@@ -2298,7 +2427,7 @@ fn aasm_record_class(app: &App) -> Option<String> {
     let named = |id: &crate::ident::ClassId| id.0.as_str().trim_start_matches("::") == "AASM";
     let models = app.models.iter().filter(|m| crate::analyze::model_includes(m).iter().any(named)).map(|m| m.name.0.as_str());
     let mut includers: Vec<&str> = models.collect();
-    for lc in app.library_classes.iter().filter(|lc| lc.includes.iter().any(named)) {
+    for lc in app.library_classes.iter().filter(|lc| lc.includes().any(named)) {
         if lc.is_module {
             return None;
         }

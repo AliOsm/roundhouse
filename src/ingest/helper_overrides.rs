@@ -192,19 +192,10 @@ pub(super) fn index_methods(app: &mut App, helper: &LibraryClass) {
     app.helper_method_index.extend(found);
 }
 
-/// The app's modules `lc` includes (`false`) and prepends (`true`), in the order written.
+/// The app's modules `lc` includes (`false`) and prepends (`true`), in the order Ruby takes them.
 pub(super) fn mixed_in(classes: &[LibraryClass], lc: &LibraryClass) -> Vec<(ClassId, bool)> {
     let resolve = |id: &ClassId| resolve(classes, &lc.name, id);
-    // `include A, B` puts A ahead of B, where a later `include` goes ahead of the ones above it.
-    let mut written: Vec<&ClassId> = Vec::new();
-    let mut at = 0;
-    while at < lc.includes.len() {
-        let span = lc.include_spans.get(at);
-        let same = 1 + (at + 1..lc.includes.len()).take_while(|&i| span.is_some() && lc.include_spans.get(i) == span).count();
-        written.extend(lc.includes[at..at + same].iter().rev());
-        at += same;
-    }
-    let included = written.into_iter().filter_map(|id| Some((resolve(id)?, false)));
+    let included = lc.includes().filter_map(|id| Some((resolve(id)?, false)));
     let prepended = lc.calls().filter(|e| is_mixin(e, "prepend")).flat_map(included_names);
     included.chain(prepended.filter_map(|id| Some((resolve(&id)?, true)))).collect()
 }
@@ -521,7 +512,7 @@ fn callers(app: &App, helpers: &HelperModules, templates: &Templates) -> HashMap
         for method in &lc.methods {
             bodies(method).for_each(|e| helper_calls(e, &mut |name, on| match on {
                 On::Bare if helper => within.push((method.name.clone(), name.clone())),
-                On::Bare if lc.includes.iter().any(|i| helpers.closure.contains(i)) => drop(add(name, Some(&BTreeSet::from([OUTSIDE])))),
+                On::Bare if lc.includes().any(|i| helpers.closure.contains(i)) => drop(add(name, Some(&BTreeSet::from([OUTSIDE])))),
                 On::Bare => {}
                 On::View if helper => within.push((method.name.clone(), name.clone())),
                 On::View => drop(add(name, None)),

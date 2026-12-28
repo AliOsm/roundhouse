@@ -133,6 +133,7 @@ pub fn analyze_and_lower_for(app: &mut App, target: crate::build_target::BuildTa
     }
     // Not in analyze_and_lower_in_session: strict-target emitters and their tests come through `analyze_and_lower` too.
     let ruby_family = replays;
+    crate::lower::clock_columns::mark(app, ruby_family);
     for column in app.schema.tables.values_mut().flat_map(|table| &mut table.columns) {
         column.nil_until_saved = ruby_family && column.primary_key;
         column.enum_input_kept = false;
@@ -208,6 +209,7 @@ pub fn analyze_and_lower_for(app: &mut App, target: crate::build_target::BuildTa
     if ruby_family {
         crate::ingest::concern_order::write_out(app);
         crate::ingest::habtm::expand(app);
+        crate::ingest::own_serializable_hash::expand(app);
     }
     if target.lowers_nested_attributes() {
         crate::ingest::nested_attributes::expand(app);
@@ -225,13 +227,16 @@ pub fn analyze_and_lower_for(app: &mut App, target: crate::build_target::BuildTa
         found.extend(crate::ingest::mailer_helpers::apply(app, target.as_str()));
         found.extend(crate::ingest::mailer_callbacks::expand(app, target.as_str()));
         crate::ingest::mail_delivery_classes::expand(app);
+        crate::ingest::mail_hooks::expand(app);
         found
     } else {
         let mut found = crate::ingest::each_validator::refuse(app, target.as_str());
         found.extend(crate::ingest::sitemap_config::refuse(app, target.as_str()));
         found.extend(crate::lower::serialize::refuse_coded(app, target.as_str()));
         found.extend(crate::ingest::mailer_callbacks::refuse(app, target.as_str()));
+        found.extend(crate::ingest::mail_hooks::refuse(app, target.as_str()));
         found.extend(crate::ingest::has_one_write::refuse(app, false));
+        found.extend(crate::ingest::own_serializable_hash::refuse(app, target.as_str()));
         found.extend(crate::ingest::validate_block::refuse(app, target.as_str()));
         if !matches!(target, crate::build_target::BuildTarget::Blog | crate::build_target::BuildTarget::Futamura) {
             found.extend(crate::lower::encrypts::refuse_non_ruby(app, target.as_str()));

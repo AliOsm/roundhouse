@@ -24,7 +24,7 @@ fn initial(a: &mut Analyzer, app: &mut App) {
         .library_classes
         .iter()
         .filter(|c| c.is_module)
-        .map(|c| (c.name.clone(), c.includes.clone()))
+        .map(|c| (c.name.clone(), c.cloned_includes()))
         .collect();
     let methods = controller_concern_method_snapshot(app, &includes);
     let parents = app

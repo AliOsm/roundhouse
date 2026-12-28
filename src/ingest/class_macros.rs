@@ -212,7 +212,7 @@ pub(crate) fn expand_class_macros(app: &mut App, sources: &[SourceFile], mention
                 }
             }
             for lc in app.library_classes.iter().filter(|lc| &lc.name == id) {
-                included.extend(lc.includes.iter().map(|i| i.0.as_str().trim_start_matches("::").to_string()));
+                included.extend(lc.includes().map(|i| i.0.as_str().trim_start_matches("::").to_string()));
             }
         }
         // Track included/prepended concern origins per source file as we walk
@@ -504,7 +504,7 @@ pub(crate) fn expand_class_macros(app: &mut App, sources: &[SourceFile], mention
         let included: Vec<String> = lineage
             .iter()
             .flat_map(|id| app.library_classes.iter().filter(move |c| &c.name == id))
-            .flat_map(|c| c.includes.iter().map(|i| i.0.as_str().trim_start_matches("::").to_string()))
+            .flat_map(|c| c.includes().map(|i| i.0.as_str().trim_start_matches("::").to_string()))
             .collect();
         // Not answered past a parent this program does not define: its methods are not known here.
         let known_root = lineage.last().is_none_or(|top| {
@@ -528,7 +528,7 @@ pub(crate) fn expand_class_macros(app: &mut App, sources: &[SourceFile], mention
             && !lineage.iter().any(|id| app.models.iter().any(|m| &m.name == id))
             && lineage.iter().flat_map(|id| app.library_classes.iter().filter(move |c| &c.name == id)).all(|c| {
                 extended_modules(c, &module_methods).len() == extend_candidates(c).len()
-                    && c.includes.iter().all(|inc| plain_program_module(inc.0.as_str().trim_start_matches("::")))
+                    && c.includes().all(|inc| plain_program_module(inc.0.as_str().trim_start_matches("::")))
             });
         // The class side known as well where an `extend` or `include` names a Rails module of `FRAMEWORK_CLASS_SIDE`
         // instead of one of the program's: what such a module adds is listed there.
@@ -542,7 +542,7 @@ pub(crate) fn expand_class_macros(app: &mut App, sources: &[SourceFile], mention
                         }
                         names.extend(framework_class_side(&candidates[top], false)?.iter().map(|n| Symbol::from(*n)));
                     }
-                    for inc in &c.includes {
+                    for inc in c.includes() {
                         let full = inc.0.as_str().trim_start_matches("::");
                         if let Some(methods) = framework_class_side(full, true) {
                             names.extend(methods.iter().map(|n| Symbol::from(*n)));
@@ -565,7 +565,6 @@ pub(crate) fn expand_class_macros(app: &mut App, sources: &[SourceFile], mention
                 .map(|m| m.name.clone())
                 .collect()
         });
-        let mut slot_constants: Vec<(Symbol, Expr)> = Vec::new();
         let mut counter = 0usize;
         let mut defined: HashSet<(Symbol, MethodReceiver)> = HashSet::default();
         let mut added: Vec<MethodDef> = Vec::new();
@@ -731,19 +730,16 @@ pub(crate) fn expand_class_macros(app: &mut App, sources: &[SourceFile], mention
                 // Statements and methods in the order the run came to them, after the call's own arguments.
                 let at = expr.span.end;
                 let ran_as = |e: &Expr| e.cold().macro_step.map_or(0, |step| step.index as usize);
-                let listed = slots.iter().map(|(_, value)| {
-                    (ran_as(value), BodyItem::Listed { span: value.span, step: value.cold().macro_step })
-                });
-                let listed = listed.chain(replays.into_iter().map(|call| (ran_as(&call), BodyItem::Call(call))));
+                let constants = slots.into_iter().map(|slot| (ran_as(&slot.1), BodyItem::Constant(slot)));
+                let held = constants.chain(replays.into_iter().map(|call| (ran_as(&call), BodyItem::Call(call))));
                 let writes = ivar_writes.into_iter().map(|e| (ran_as(&e), BodyItem::Variable(e)));
-                let statements = listed.chain(writes).map(|(i, item)| (i, BodyStatement { item, at }));
+                let statements = held.chain(writes).map(|(i, item)| (i, BodyStatement { item, at }));
                 let methods = run.methods.iter().filter(|m| !m.name_span.is_synthetic())
                     .map(|m| (run.ran_before(m), BodyStatement { at, ..BodyStatement::own(m.name_span) }));
                 let mut ran: Vec<(usize, BodyStatement)> = statements.chain(methods).collect();
                 ran.sort_by_key(|(index, _)| *index);
                 let ran = ran.into_iter().map(|(_, statement)| statement).collect();
                 ran_at.insert(index, ran);
-                slot_constants.extend(slots);
                 Ok(())
             });
             consumed.insert(index);
@@ -795,7 +791,6 @@ pub(crate) fn expand_class_macros(app: &mut App, sources: &[SourceFile], mention
         // A method the expansion added over the class's own `def` (an accessor written after it) replaces it.
         lc.methods.retain(|m| !(m.receiver == MethodReceiver::Class && spent.contains(&m.name)) && !added.iter().any(|a| a.name == m.name && a.receiver == m.receiver));
         lc.methods.extend(added);
-        lc.constants.extend(slot_constants);
         // A call taken in is replaced by what it ran, or goes. From the last, so that the indices still to do hold.
         let mut taken: Vec<usize> = consumed.iter().copied().collect();
         taken.sort_unstable();
@@ -1729,7 +1724,7 @@ fn assigned_constants(app: &App, ancestors: &[ClassId]) -> HashMap<Symbol, Optio
                     _ => None,
                 })
                 .collect(),
-            None => app.library_classes.iter().filter(|lc| &lc.name == id).flat_map(|lc| lc.constants.iter().cloned()).collect(),
+            None => app.library_classes.iter().filter(|lc| &lc.name == id).flat_map(|lc| lc.constants().cloned()).collect(),
         };
         for (name, value) in &assigned {
             let value = match &*value.node {
@@ -4321,13 +4316,9 @@ fn made_class(owner: &ClassId, name: &Symbol, base: &[Symbol], body: bool, call:
     let mut find = Find { start: call.start as usize, end: call.end as usize, id: &id, path: &source.path, found: None };
     ruby_prism::Visit::visit(&mut find, &parsed.node());
     let decl = find.found.ok_or("its block is not found in its source")??;
-    class.includes = decl.includes;
-    class.include_spans = decl.include_spans;
-    class.include_statements = decl.include_statements;
     class.ran = decl.ran;
-    class.ran.take_calls(decl.unknown_calls);
+    class.ran.take_walked(decl.constants, decl.includes, decl.unknown_calls);
     class.methods = decl.methods;
-    class.constants = decl.constants;
     class.conditional_definitions = decl.conditional_definitions;
     Ok(class)
 }

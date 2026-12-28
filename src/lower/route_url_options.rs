@@ -136,7 +136,7 @@ pub(crate) fn bare_url_helper_receivers(app: &mut App, helpers: &crate::det::Has
     let classes: crate::det::HashSet<Symbol> = app
         .library_classes
         .iter()
-        .filter(|lc| lc.includes.iter().any(|i| i.0.as_str() == "RouteHelpers"))
+        .filter(|lc| lc.includes().any(|i| i.0.as_str() == "RouteHelpers"))
         .map(|lc| lc.name.0.clone())
         .collect();
     if classes.is_empty() {
@@ -432,7 +432,7 @@ fn splat_options(arg: &Expr, index: usize, names: &[String], is_url: bool) -> Op
         let excluded: Vec<Expr> = names
             .iter()
             .map(String::as_str)
-            .chain(["anchor", "params", "format"])
+            .chain(["anchor"])
             .chain(HOST_ONLY_OPTIONS.iter().copied())
             .map(|k| sym_key(k, span))
             .collect();
@@ -453,6 +453,7 @@ fn splat_options(arg: &Expr, index: usize, names: &[String], is_url: bool) -> Op
             rest = send(&lit, "merge", vec![rest]);
         }
         rest.ty = arg.ty.clone();
+        crate::expr::ExprCold::update(&mut rest.cold, |c| c.url_options = true);
         kwargs.push((sym_key("params", span), rest));
     }
     if !kwargs.is_empty() {

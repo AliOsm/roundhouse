@@ -3,12 +3,6 @@
 # What audited 5.8 keeps for the running request: who acts, and which tables are not audited just now. The rows are written
 # by the models (`src/ingest/audited.rs`).
 module Audited
-  module Auditor
-    module AuditedInstanceMethods
-      REDACTED = "[REDACTED]" unless const_defined?(:REDACTED)
-    end
-  end
-
   @auditing_enabled = true
 
   def self.auditing_enabled = @auditing_enabled
@@ -23,8 +17,12 @@ module Audited
     Thread.current[:audited_user] = user
   end
 
-  # A datetime column's value as the gem's JSON has it. The record's changes hold what the database stores.
-  def self.time(value) = value.is_a?(String) ? ActiveSupport.json_time(value) : value
+  # A datetime column's value as the gem's JSON has it, compared with the text the last audit keeps. `attributes` holds what
+  # the database stores, the record's changes a Time.
+  def self.time(value)
+    return ActiveSupport.json_time(value) if value.is_a?(String)
+    value.is_a?(Time) ? ActiveSupport::JSON.time_json(value) : value
+  end
 
   # The tables a block switched, and to what.
   def self.switches = Thread.current[:audited_switches] ||= {}

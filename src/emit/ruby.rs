@@ -1095,7 +1095,7 @@ fn analyze_and_freeze_safe_view_literals(lc: &LibraryClass, app: &App) -> (Libra
     for cd in &mut lc.conditional_definitions {
         visit_view_literals_in_cond_defs(cd, app, &mut has_escaping, &mut frozen_cache);
     }
-    for (name, val) in &mut lc.constants {
+    for (name, val) in lc.constants_mut() {
         if !name.as_str().starts_with("HOISTED_") {
             visit_view_literals(val, app, false, &mut has_escaping, &mut frozen_cache);
         }
@@ -1839,7 +1839,9 @@ fn emit_spinel_with_param_binds_inner(app: &App, param_binds: bool, cruby: bool)
                      \x20\x20\x20\x20else\n\
                      \x20\x20\x20\x20\x20\x20path = yield\n\
                      \x20\x20\x20\x20end\n\
-                     \x20\x20\x20\x20path + RouteHelpers.query_suffix(opts_h)\n\
+                     \x20\x20\x20\x20suffix = RouteHelpers.query_suffix(opts_h)\n\
+                     \x20\x20\x20\x20# Not a second slash: the root path ends in the one `trailing_slash:` asks for.\n\
+                     \x20\x20\x20\x20path + (path.end_with?(\"/\") ? suffix.delete_prefix(\"/\") : suffix)\n\
                      \x20\x20end\n\n\
                      \x20\x20def self._append_extra_query(path, extra, handle_anchor)\n\
                      \x20\x20\x20\x20return _apply_script_name(path) if extra.nil?\n\
@@ -2393,9 +2395,8 @@ fn emit_spinel_with_param_binds_inner(app: &App, param_binds: bool, cruby: bool)
                 if !class_helpers.is_empty() {
                     let mut helper_lc = lc_for_emit.clone();
                     helper_lc.methods = class_helpers.clone();
-                    helper_lc.includes.clear();
-                    helper_lc.include_statements.clear();
-                    helper_lc.constants.clear();
+                    helper_lc.clear_includes();
+                    helper_lc.take_constants();
                     let helper_emitted = library::emit_library_class_decl_with_synthesized(
                         &helper_lc,
                         app,
@@ -2709,7 +2710,7 @@ fn collect_test_extra_requires(
         walk(&m.body, self_class, parent_class, test_paths, controller_stems, false, sibs, ctls);
     }
     for inner in &lowered.inner_classes {
-        for (_, value) in &inner.constants {
+        for (_, value) in inner.constants() {
             walk(value, self_class, parent_class, test_paths, controller_stems, true, sibs, ctls);
         }
         for m in &inner.methods {

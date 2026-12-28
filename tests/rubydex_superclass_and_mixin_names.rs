@@ -119,7 +119,7 @@ fn parent(app: &roundhouse::App, name: &str) -> String {
 }
 
 fn includes(app: &roundhouse::App, name: &str) -> Vec<String> {
-    class(app, name).includes.iter().map(|c| c.0.as_str().to_string()).collect()
+    class(app, name).includes().map(|c| c.0.as_str().to_string()).collect()
 }
 
 #[test]

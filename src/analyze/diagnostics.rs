@@ -467,10 +467,10 @@ fn time_select_column_refusal(app: &App, builder: Option<&Ty>, args: &[Expr]) ->
     };
     let column = app.schema.tables.get(&model.table.0).and_then(|t| t.columns.iter().find(|c| c.name.as_str() == field));
     match column.map(|c| &c.col_type) {
-        Some(ColumnType::Time | ColumnType::DateTime) if crate::emit::ruby::app_presents_time_zoned(app) => {
+        Some(ColumnType::Time | ColumnType::Clock | ColumnType::DateTime) if crate::emit::ruby::app_presents_time_zoned(app) => {
             Some(format!("`{field}` is shown in the app's `config.time_zone`, and the lowering writes the stored time"))
         }
-        Some(ColumnType::Time | ColumnType::DateTime) => None,
+        Some(ColumnType::Time | ColumnType::Clock | ColumnType::DateTime) => None,
         _ => Some(format!("`{field}` is not a time or datetime column of {}, so its value isn't one the lowering reads", model.name.0)),
     }
 }
@@ -531,11 +531,11 @@ fn datetime_local_refusal(app: &App, builder: Option<&Ty>, args: &[Expr], kind: 
     };
     let column = app.schema.tables.get(&model.table.0).and_then(|t| t.columns.iter().find(|c| c.name.as_str() == field));
     match column.map(|c| &c.col_type) {
-        Some(ColumnType::DateTime | ColumnType::Time) if crate::emit::ruby::app_presents_time_zoned(app) => Some(format!(
+        Some(ColumnType::DateTime | ColumnType::Time | ColumnType::Clock) if crate::emit::ruby::app_presents_time_zoned(app) => Some(format!(
             "`{field}` is shown in the app's `config.time_zone`, and the lowering writes the stored UTC time"
         )),
         Some(ColumnType::DateTime | ColumnType::Date | ColumnType::String { .. } | ColumnType::Text) => None,
-        Some(ColumnType::Time) if kind == "time" => None,
+        Some(ColumnType::Time | ColumnType::Clock) if kind == "time" => None,
         Some(_) => Some(format!("`{field}` is not a datetime, date or string column, so its value isn't one the lowering formats")),
         None => Some(format!("`{field}` is not a column of {}, so its value isn't one the lowering formats", model.name.0)),
     }
@@ -645,7 +645,7 @@ pub(crate) fn datetime_local_time_reads(app: &App) -> Vec<(crate::span::Span, Sy
             });
             let read = !has_value
                 && column.is_some_and(|c| {
-                    matches!(c.col_type, crate::schema::ColumnType::DateTime | crate::schema::ColumnType::Date | crate::schema::ColumnType::Time)
+                    matches!(c.col_type, crate::schema::ColumnType::DateTime | crate::schema::ColumnType::Date | crate::schema::ColumnType::Time | crate::schema::ColumnType::Clock)
                 });
             if given || read {
                 // Measured off the ruby family for the first of these alone, and for a column's own value.
@@ -1811,7 +1811,7 @@ fn diagnose_head(app: &App) -> Vec<Diagnostic> {
                 if let Some(default) = &param.default { collect_constants(default, &mut out); }
             }
         }
-        for (_, value) in &class.constants { collect_constants(value, &mut out); }
+        for (_, value) in class.constants() { collect_constants(value, &mut out); }
         for call in class.calls() { collect_constants(call, &mut out); }
     }
     // The analyzer resolves model include identities against the registry.
@@ -1909,6 +1909,7 @@ fn diagnose_head(app: &App) -> Vec<Diagnostic> {
         None => out.extend(diagnose_helper_modules(app)),
     }
     out.extend(app.unknown_association_targets.iter().cloned());
+    out.extend(app.missing_attribute_writers.iter().cloned());
     // A pagy before 43's initializer settings pagy9.rb does not carry: the emitted app would paginate without them.
     if let Some(major) = crate::ingest::pagy_locked_major(app).filter(|m| *m < 9)
         && let Some(lock) = app.gem_lock.as_ref()
@@ -1930,8 +1931,10 @@ fn diagnose_head(app: &App) -> Vec<Diagnostic> {
     out.extend(crate::ingest::delayed_job::refusals(app));
     out.extend(crate::ingest::audited::refusals(app));
     out.extend(app.gem_middleware_refusals.iter().cloned());
+    out.extend(app.mail_hooks.refusals.iter().cloned());
     out.extend(app.included_hoist_conflicts.iter().cloned());
     out.extend(app.superclass_refusals.iter().cloned());
+    cache_store_uses(app, &mut out);
     out.extend(app.current_attribute_refusals.iter().cloned());
     out.extend(app.gem_route_gaps.iter().cloned());
     out.extend(app.sitemap_gaps.iter().cloned());
@@ -1964,6 +1967,29 @@ fn diagnose_head(app: &App) -> Vec<Diagnostic> {
     }
     unresolved_test_constants(app, &mut out);
     out
+}
+
+/// `ActiveSupport::Cache::Store` is a name to ask for (`is_a?`, `when`, a declared type): the runtime has none of what a
+/// store inherits from Rails' (`read_entry` behind `fetch`), so inheriting it or building one is an error.
+fn cache_store_uses(app: &App, out: &mut Vec<Diagnostic>) {
+    const NAME: &str = "ActiveSupport::Cache::Store";
+    for class in &app.library_classes {
+        if class.parent.as_ref().is_some_and(|p| p.0.as_str().trim_start_matches("::") == NAME) {
+            let detail = format!("`{}` inherits {NAME}, whose own methods the runtime does not have", class.name.0.as_str());
+            out.push(Diagnostic::unsupported(class.parent_span, None, "superclass", detail));
+        }
+    }
+    fn walk(e: &Expr, out: &mut Vec<Diagnostic>) {
+        if let ExprNode::Send { recv: Some(recv), method, .. } = &*e.node
+            && !matches!(method.as_str(), "===" | "==" | "name" | "to_s")
+            && matches!(&*recv.node, ExprNode::Const { path }
+                if path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).eq(["ActiveSupport", "Cache", "Store"]))
+        {
+            out.push(Diagnostic::unsupported(e.span, None, format!("{NAME}.{method}"), "the runtime has the class's name to ask for, not its own methods"));
+        }
+        e.node.for_each_child(&mut |c| walk(c, out));
+    }
+    crate::lower::for_each_emit_body_ref(app, &mut |body| walk(body, out));
 }
 
 /// A test that names a member of a Ruby core or standard-library

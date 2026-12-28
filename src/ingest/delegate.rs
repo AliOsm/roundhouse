@@ -40,7 +40,8 @@
 pub(crate) mod declarations;
 
 use declarations::{
-    DelegateEligibility, Delegation, names_called_with_arguments, take_delegate_decls_from_calls,
+    DelegateEligibility, Delegation, names_called_with_arguments, names_called_with_arguments_for,
+    take_delegate_decls_from_calls,
 };
 
 use crate::dialect::{LibraryClass, MethodDef, MethodReceiver};
@@ -67,11 +68,11 @@ pub fn lower_delegates(app: &mut crate::App, resolver: &crate::analyze::ConstRes
             .iter()
             .find(|class| class.name == concern)
         {
-            pending.extend(class.includes.iter().cloned());
+            pending.extend(class.includes().cloned());
         }
     }
 
-    spell_static_splats(app);
+    spell_static_splats(app, resolver);
     let concern_class_shapes = super::model_delegate::concern_class_shapes(app, &model_concerns);
     lower_library_class_delegates(app, &model_concerns, &concern_class_shapes, resolver);
 }
@@ -80,7 +81,7 @@ pub fn lower_delegates(app: &mut crate::App, resolver: &crate::analyze::ConstRes
 /// `keys` of the literal Hash a library class method answers (view_component's
 /// `delegate(*ViewComponent::Config.defaults.keys, to: :config)`, where `defaults` answers
 /// `OrderedOptions.new.merge!({ … })`). Any other splat stays a declaration the expansion does not read.
-fn spell_static_splats(app: &mut crate::App) {
+fn spell_static_splats(app: &mut crate::App, resolver: &crate::analyze::ConstResolver) {
     use crate::expr::{ExprNode, Literal};
     // Not a value that writes as it is read (`register!`, `@x = …`): spelling the names would skip the call that runs it.
     fn writes(e: &Expr) -> bool {
@@ -89,11 +90,244 @@ fn spell_static_splats(app: &mut crate::App) {
         e.node.for_each_child(&mut |c| found = found || writes(c));
         found
     }
-    fn literal_keys(e: &Expr) -> Option<Vec<crate::ident::Symbol>> {
+    fn resolve_const_in(
+        app: &crate::App,
+        resolver: &crate::analyze::ConstResolver,
+        owner: &str,
+        span: crate::span::Span,
+        path: &[crate::ident::Symbol],
+    ) -> Option<String> {
+        let rooted = path.first().is_some_and(|p| p.as_str().is_empty());
+        let written = path
+            .iter()
+            .map(|p| p.as_str())
+            .filter(|p| !p.is_empty())
+            .collect::<Vec<_>>()
+            .join("::");
+        if written.is_empty() {
+            return None;
+        }
+        if !span.is_synthetic() {
+            if let Some(resolved) = resolver.namespace(span, path) {
+                return Some(resolved.0.as_str().trim_start_matches("::").to_string());
+            }
+            // Only fall back to stdlib/unindexed top-level constants when Rubydex did not
+            // resolve a source namespace (avoid mis-resolving compact `class Outer::Config`).
+            return matches!(written.as_str(), "Hash" | "ActiveSupport::OrderedOptions")
+                .then_some(written);
+        }
+        if !rooted {
+            let mut scope = owner;
+            loop {
+                let candidate = format!("{scope}::{written}");
+                if app.library_classes.iter().any(|c| c.name.0.as_str() == candidate) {
+                    return Some(candidate);
+                }
+                match scope.rfind("::") {
+                    Some(at) => scope = &scope[..at],
+                    None => break,
+                }
+            }
+        }
+        Some(written)
+    }
+    fn empty_options_hierarchy(
+        app: &crate::App,
+        resolver: &crate::analyze::ConstResolver,
+        owner: &str,
+        class: &Expr,
+        args: &[Expr],
+    ) -> Option<Vec<String>> {
+        let ExprNode::Const { path } = &*class.node else { return None };
+        let Some(mut current) = resolve_const_in(app, resolver, owner, class.span, path) else { return None };
+        if matches!(current.as_str(), "Hash" | "ActiveSupport::OrderedOptions") {
+            return args.is_empty().then_some(Vec::new());
+        }
+        if args.iter().any(writes) {
+            return None;
+        }
+        let mut depth = 0;
+        let mut reaches_ordered_options = false;
+        let mut seen = crate::det::HashSet::default();
+        let mut chain: Vec<String> = Vec::new();
+        while depth < 8 && seen.insert(current.clone()) {
+            depth += 1;
+            chain.push(current.clone());
+            let parts: Vec<&LibraryClass> = app
+                .library_classes
+                .iter()
+                .filter(|c| c.name.0.as_str() == current)
+                .collect();
+            let Some(parent) = parts.iter().find_map(|c| c.parent.as_ref()) else {
+                break;
+            };
+            let parent_name = parent.0.as_str().trim_start_matches("::");
+            if parent_name == "ActiveSupport::OrderedOptions" {
+                reaches_ordered_options = true;
+                break;
+            }
+            current = parent_name.to_string();
+        }
+        if !reaches_ordered_options {
+            return None;
+        }
+        // Reject custom class-side `new` constructors on the accepted class chain (they could
+        // populate keys or return another object before/after `super`).
+        let overrides_new = chain.iter().any(|cls_name| {
+            app.library_classes
+                .iter()
+                .filter(|c| c.name.0.as_str() == cls_name)
+                .flat_map(|c| c.methods.iter())
+                .any(|m| m.receiver == MethodReceiver::Class && m.name.as_str() == "new")
+        });
+        if overrides_new {
+            return None;
+        }
+        // Expand any included modules across the accepted ancestor chain; bail if any
+        // included module is unknown (it could define `initialize` or override setters).
+        let mut hierarchy: Vec<String> = Vec::new();
+        let mut queue: std::collections::VecDeque<String> = chain.into_iter().collect();
+        let mut visited = crate::det::HashSet::default();
+        while let Some(name) = queue.pop_front() {
+            if !visited.insert(name.clone()) {
+                continue;
+            }
+            hierarchy.push(name.clone());
+            for c in app.library_classes.iter().filter(|c| c.name.0.as_str() == name) {
+                for inc in c.includes() {
+                    let inc_name = inc.0.as_str().trim_start_matches("::");
+                    if !app.library_classes.iter().any(|m| m.name.0.as_str() == inc_name) {
+                        return None;
+                    }
+                    queue.push_back(inc_name.to_string());
+                }
+            }
+        }
+        // Only treat an OrderedOptions subclass as initially empty when every `initialize`
+        // along its accepted ancestor chain performs no key writes (just `super(...)` and
+        // `@ivar` / local assignments).
+        fn init_leaves_keys_empty(e: &Expr) -> bool {
+            match &*e.node {
+                ExprNode::Seq { exprs } => exprs.iter().all(init_leaves_keys_empty),
+                ExprNode::Super { args, block: None } => !args.as_deref().unwrap_or(&[]).iter().any(writes),
+                ExprNode::Assign {
+                    target: crate::expr::LValue::Ivar { .. } | crate::expr::LValue::Var { .. },
+                    value,
+                } => !writes(value),
+                ExprNode::Lit { .. } => true,
+                _ => false,
+            }
+        }
+        let all_inits_empty = hierarchy.iter().all(|cls_name| {
+            app.library_classes
+                .iter()
+                .filter(|c| c.name.0.as_str() == cls_name)
+                .flat_map(|c| c.methods.iter())
+                .filter(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == "initialize")
+                .all(|m| init_leaves_keys_empty(&m.body))
+        });
+        all_inits_empty.then_some(hierarchy)
+    }
+    fn hierarchy_defines_method(app: &crate::App, hierarchy: &[String], method_name: &str) -> bool {
+        hierarchy.iter().any(|cls_name| {
+            app.library_classes
+                .iter()
+                .filter(|c| c.name.0.as_str() == cls_name)
+                .flat_map(|c| c.methods.iter())
+                .any(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == method_name)
+        })
+    }
+    fn uses_var(e: &Expr, var: &crate::ident::Symbol) -> bool {
+        let mut found = matches!(&*e.node, ExprNode::Var { name, .. } if name == var);
+        e.node.for_each_child(&mut |c| found = found || uses_var(c, var));
+        found
+    }
+    fn assigned_option_key<'a>(e: &'a Expr, var: &crate::ident::Symbol) -> Option<(crate::ident::Symbol, &'a Expr, bool)> {
         match &*e.node {
-            // Not a body of several statements: the earlier ones run for their effects.
+            ExprNode::Assign { target: crate::expr::LValue::Attr { recv, name }, value }
+                if matches!(&*recv.node, ExprNode::Var { name: v, .. } if v == var) =>
+            {
+                Some((name.clone(), value, true))
+            }
+            ExprNode::Send { recv: Some(recv), method, args, block: None, .. }
+                if matches!(&*recv.node, ExprNode::Var { name: v, .. } if v == var)
+                    && args.len() == 1
+                    && method.as_str().ends_with('=')
+                    && !matches!(method.as_str(), "==" | "!=" | "<=" | ">=" | "===" | "[]=") =>
+            {
+                Some((crate::ident::Symbol::from(method.as_str().trim_end_matches('=')), &args[0], true))
+            }
+            ExprNode::Assign { target: crate::expr::LValue::Index { recv, index }, value }
+                if matches!(&*recv.node, ExprNode::Var { name: v, .. } if v == var) =>
+            {
+                let ExprNode::Lit { value: Literal::Sym { value: key } } = &*index.node else {
+                    return None;
+                };
+                Some((key.clone(), value, false))
+            }
+            ExprNode::Send { recv: Some(recv), method, args, block: None, .. }
+                if matches!(&*recv.node, ExprNode::Var { name: v, .. } if v == var)
+                    && method.as_str() == "[]="
+                    && args.len() == 2 =>
+            {
+                let ExprNode::Lit { value: Literal::Sym { value: key } } = &*args[0].node else {
+                    return None;
+                };
+                Some((key.clone(), &args[1], false))
+            }
+            _ => None,
+        }
+    }
+    fn literal_keys(
+        app: &crate::App,
+        resolver: &crate::analyze::ConstResolver,
+        owner: &str,
+        e: &Expr,
+    ) -> Option<Vec<crate::ident::Symbol>> {
+        match &*e.node {
+            // A body constructing an empty Hash/OrderedOptions (or OrderedOptions subclass)
+            // in a local, assigning literal keys on it, and returning that local
+            // (e.g. view_component 4.25's `ViewComponent::Config.defaults`).
             ExprNode::Seq { exprs } => match exprs.as_slice() {
-                [only] => literal_keys(only),
+                [only] => literal_keys(app, resolver, owner, only),
+                [first, middle @ .., last] if !middle.is_empty() => {
+                    let ExprNode::Assign { target: crate::expr::LValue::Var { name: var, .. }, value: init } = &*first.node else {
+                        return None;
+                    };
+                    let ExprNode::Var { name: returned, .. } = &*last.node else {
+                        return None;
+                    };
+                    if returned != var {
+                        return None;
+                    }
+                    let ExprNode::Send { recv: Some(class), method, args, block: None, .. } = &*init.node else {
+                        return None;
+                    };
+                    if method.as_str() != "new" {
+                        return None;
+                    }
+                    let hierarchy = empty_options_hierarchy(app, resolver, owner, class, args)?;
+                    if hierarchy_defines_method(app, &hierarchy, "method_missing")
+                        || hierarchy_defines_method(app, &hierarchy, "[]=")
+                        || hierarchy_defines_method(app, &hierarchy, "keys")
+                    {
+                        return None;
+                    }
+                    let mut keys: Vec<crate::ident::Symbol> = Vec::with_capacity(middle.len());
+                    for stmt in middle {
+                        let (key, val, via_setter) = assigned_option_key(stmt, var)?;
+                        if via_setter && hierarchy_defines_method(app, &hierarchy, &format!("{}=", key.as_str())) {
+                            return None;
+                        }
+                        if writes(val) || uses_var(val, var) {
+                            return None;
+                        }
+                        if !keys.contains(&key) {
+                            keys.push(key);
+                        }
+                    }
+                    Some(keys)
+                }
                 _ => None,
             },
             ExprNode::Hash { entries, .. } => entries
@@ -114,7 +348,7 @@ fn spell_static_splats(app: &mut crate::App) {
                                     "Hash" | "ActiveSupport::OrderedOptions"))) =>
             {
                 match args.as_slice() {
-                    [hash] => literal_keys(hash),
+                    [hash] => literal_keys(app, resolver, owner, hash),
                     _ => None,
                 }
             }
@@ -145,7 +379,7 @@ fn spell_static_splats(app: &mut crate::App) {
                 if bodies.next().is_some() {
                     return None;
                 }
-                literal_keys(&method.body)
+                literal_keys(app, resolver, &name, &method.body)
             }
             _ => None,
         }
@@ -186,7 +420,8 @@ fn spell_static_splats(app: &mut crate::App) {
                 if let ExprNode::Splat { value } = &*arg.node
                     && let Some(names) = names_of(app, value)
                 {
-                    if let Some(run) = evaluation(app, value) {
+                    if let Some(mut run) = evaluation(app, value) {
+                        run.decisions |= call.decisions & crate::expr::SINGLETON_BODY;
                         evaluations.push((ci, ui, run));
                     }
                     spelled.push((ci, ui, ai, names));
@@ -240,7 +475,12 @@ fn lower_library_class_delegates(
                 while let Some(name) = pending.pop() { if !seen.insert(name.clone()) { continue; }
                     for class in app.library_classes.iter().filter(|class| class.name == name) {
                         if class.methods.iter().any(|method| method.receiver == MethodReceiver::Class && method.name.as_str() == "new") { return None; }
-                        for (parent, span) in class.includes.iter().zip(&class.include_spans).chain(class.parent.iter().map(|parent| (parent, &class.parent_span))) {
+                        for (parent, span) in class.include_entries().map(|include| (&include.module, &include.span)).chain(class.parent.iter().map(|parent| (parent, &class.parent_span))) {
+                            // A pass's include has no source to resolve from; a module the app holds is followed by its name.
+                            if span.is_synthetic() && app.library_classes.iter().any(|module| module.name == *parent) {
+                                pending.push(parent.clone());
+                                continue;
+                            }
                             pending.push(resolver.namespace(*span, &parent.0.as_str().split("::").map(crate::ident::Symbol::from).collect::<Vec<_>>())?.clone());
                         }
                     }
@@ -360,7 +600,7 @@ fn record_synthesis_failure(delegates: &[Delegation], diags: &[crate::diagnostic
 /// whole app; a single-class caller can just extend its own `methods`
 /// with the result).
 pub(crate) fn expand_delegates_in_class(lc: &mut LibraryClass) -> Vec<MethodDef> {
-    let enumerable = lc.includes.iter().any(|m| m.0.as_str() == "Enumerable");
+    let enumerable = lc.includes().any(|m| m.0.as_str() == "Enumerable");
     expand_delegates_with(lc, enumerable, None, |_| true)
 }
 
@@ -410,7 +650,7 @@ fn includes_enumerable(
     }
     let Some(lc) = classes.first.get(name.0.as_str()) else { return false };
     let unseen = |m: &crate::ident::ClassId| !classes.known.contains(m.0.as_str());
-    lc.includes.iter().any(|m| m.0.as_str() == "Enumerable" || unseen(m) || includes_enumerable(classes, m, seen))
+    lc.includes().any(|m| m.0.as_str() == "Enumerable" || unseen(m) || includes_enumerable(classes, m, seen))
         || lc.parent.as_ref().is_some_and(|p| includes_enumerable(classes, p, seen))
 }
 
@@ -468,6 +708,8 @@ pub(super) fn expand_delegates<C: std::borrow::Borrow<Expr>>(
     nil_errors: bool,
 ) -> Vec<MethodDef> {
     let mut called_with_args = names_called_with_arguments(methods, additional_method_bodies);
+    let class_called_with_args =
+        names_called_with_arguments_for(methods, MethodReceiver::Class, &[]);
     // Not over the class's own calls: one with arguments (`count(2)`) keeps the forwarder its arity gives.
     for name in implicit_block {
         if called_with_args.get(*name).is_some_and(|calls| calls.positional_arities.iter().any(|n| *n > 0)) {
@@ -485,6 +727,7 @@ pub(super) fn expand_delegates<C: std::borrow::Borrow<Expr>>(
         method_targets,
         sources,
     )
+    .with_class_called_with_args(&class_called_with_args)
     .with_class_shapes(class_shapes);
     let delegates = take_delegate_decls_from_calls(unknown_calls, &mut eligibility);
     if delegates.is_empty() {
@@ -505,10 +748,10 @@ pub(super) fn expand_delegates<C: std::borrow::Borrow<Expr>>(
             .into_iter()
             .flat_map(|class| class.methods)
             .map(|mut method| {
-                if let Some(delegate) = delegates
-                    .iter()
-                    .find(|delegate| delegate.name == method.name.as_str())
-                {
+                if let Some(delegate) = delegates.iter().find(|delegate| {
+                    delegate.name == method.name.as_str()
+                        && delegate.class_side == (method.receiver == MethodReceiver::Class)
+                }) {
                     method.visibility = delegate.visibility;
                     method.name_span = crate::span::Span {
                         file: delegate.declaration_span.file,
@@ -592,9 +835,14 @@ fn synthesized_source(
     delegates: &[Delegation],
     nil_errors: bool,
 ) -> String {
-    let defined_after = |name: &str, declaration: crate::span::Span| {
+    let defined_after = |name: &str, class_side: bool, declaration: crate::span::Span| {
+        let expected_receiver = if class_side {
+            MethodReceiver::Class
+        } else {
+            MethodReceiver::Instance
+        };
         methods.iter().any(|method| {
-            method.receiver == MethodReceiver::Instance
+            method.receiver == expected_receiver
                 && method.name.as_str() == name
                 && method.name_span.file == declaration.file
                 && method.name_span.start > declaration.start
@@ -605,10 +853,10 @@ fn synthesized_source(
     for d in delegates.iter().rev() {
         // A later explicit definition wins, while a delegate declaration
         // that follows an earlier definition replaces it just as Rails does.
-        if defined_after(&d.name, d.declaration_span) {
+        if defined_after(&d.name, d.class_side, d.declaration_span) {
             continue;
         }
-        if !generated_names.insert(d.name.as_str()) {
+        if !generated_names.insert((d.class_side, d.name.as_str())) {
             continue;
         }
         let (target, m) = (receiver(d.target.as_str()), d.method.as_str());
@@ -618,9 +866,14 @@ fn synthesized_source(
         // `<prefix>_name=`); an operator takes its fixed operands.
         // Where a Data's own block writes the target, nothing here says what
         // it answers, so the forwarder hands on all it is given, as Rails' does.
+        let expected_receiver = if d.class_side {
+            MethodReceiver::Class
+        } else {
+            MethodReceiver::Instance
+        };
         let written = nil_errors
             && methods.iter().any(|method| {
-                method.receiver == MethodReceiver::Instance
+                method.receiver == expected_receiver
                     && method.kind == crate::dialect::AccessorKind::Method
                     && method.name.as_str() == d.target.as_str()
             });
@@ -666,7 +919,8 @@ fn synthesized_source(
             // Raise that exception explicitly, retaining its name, args and receiver.
             format!("__allow_nil_target__ = {t}\n    begin\n      if __allow_nil_target__.nil? && !nil.respond_to?(:{m})\n        __delegate_private__ = nil.respond_to?(:{m}, true)\n        raise ::NoMethodError.new(__delegate_private__ ? {private:?} : {missing:?}, :{m}, [{missing_args}], __delegate_private__, receiver: nil)\n      end\n      {invoke}\n    rescue ::NoMethodError => __delegate_error__\n      if __allow_nil_target__.nil? && __delegate_error__.name == :{m}\n        raise ::ActiveSupport::DelegationError, {message:?}\n      end\n      raise\n    end")
         } else { call };
-        body.push_str(&format!("  def {signature}\n    {call}\n  end\n\n"));
+        let def_prefix = if d.class_side { "def self." } else { "def " };
+        body.push_str(&format!("  {def_prefix}{signature}\n    {call}\n  end\n\n"));
     }
     // The class name is irrelevant — only the METHODS are lifted out of
     // the parse — but a wrapper is needed for the bodies to be methods.

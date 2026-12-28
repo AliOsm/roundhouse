@@ -592,12 +592,63 @@ impl<'a> Eval<'a> {
         self.value(expr, &mut top.clone())
     }
 
+    /// Whether a program/gem class overrides a mixin method (`include`/`extend`/`prepend`/`send`)
+    /// or defines `method_missing` on its class side, so an `ActiveSupport.on_load` hook calling
+    /// it may carry configuration writes and must stay visible to write analysis.
+    fn overrides_mixin_method(&self, recv_written: &str, op: &str) -> bool {
+        let Some(resolved) = self.resolve(recv_written, None) else {
+            return false;
+        };
+        if self.answers_missing(&resolved)
+            || self
+                .lookup_in_indexed(&resolved, op, MethodReceiver::Class, &mut HashSet::default())
+                .is_some()
+        {
+            return true;
+        }
+        for ancestor in self.ancestry(&resolved) {
+            let Some(indices) = self.index.by_class.get(ancestor.as_str()) else {
+                continue;
+            };
+            for &ci in indices {
+                for call in self.classes[ci].calls() {
+                    let ExprNode::Send { recv: None, method, args, block: None, .. } = &*call.node else {
+                        continue;
+                    };
+                    if method.as_str() != "extend" {
+                        continue;
+                    }
+                    for arg in args {
+                        let ExprNode::Const { path } = &*arg.node else { continue };
+                        let written = path
+                            .iter()
+                            .map(|s| s.as_str())
+                            .filter(|s| !s.is_empty())
+                            .collect::<Vec<_>>()
+                            .join("::");
+                        if let Some(ext_name) = self.resolve(&written, Some(ancestor.as_str()))
+                            && self
+                                .lookup_in_indexed(&ext_name, op, MethodReceiver::Instance, &mut HashSet::default())
+                                .is_some()
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
     /// The initializers' calls on `root`; one that names it any other way (under an `if`, in a
     /// `to_prepare`, through `Root::Config`) and may write an instance variable may set what the
     /// answer reads, so nothing folds.
     fn replay(&mut self, initializers: &[Expr], root: &str) -> Res<()> {
         let top = Frame { this: Val::Class("Object".into()), locals: HashMap::default(), block: None, scope: None };
-        for statement in initializers.iter().filter(|s| !super::gem_hooks::registers_for_later(s)) {
+        for statement in initializers {
+            if super::gem_hooks::registers_for_later_with(statement, &|recv, op| self.overrides_mixin_method(recv, op)) {
+                continue;
+            }
             // Not the whole path: `Admin::Settings.configure` calls on what `Admin` holds.
             if root_constant(statement).is_some_and(|r| r.split("::").next() == Some(root)) {
                 self.statement(statement, &mut top.clone())?;
@@ -792,7 +843,7 @@ impl<'a> Eval<'a> {
             let decls: Vec<&LibraryClass> = self.classes_named(&c).collect();
             if side == MethodReceiver::Instance {
                 for d in decls.iter().rev() {
-                    for inc in d.includes.iter().rev() {
+                    for inc in d.includes().rev() {
                         if let Some(m) = self.resolve(inc.0.as_str(), Some(&c)) {
                             for x in self.mro(&m, side) {
                                 if !out.contains(&x) {
@@ -822,7 +873,7 @@ impl<'a> Eval<'a> {
             }
             out.push(c.clone());
             for decl in self.classes_named(&c) {
-                todo.extend(decl.includes.iter().filter_map(|i| self.resolve(i.0.as_str(), Some(&c))));
+                todo.extend(decl.includes().filter_map(|i| self.resolve(i.0.as_str(), Some(&c))));
                 todo.extend(decl.parent.iter().filter_map(|p| self.resolve(p.0.as_str(), Some(&c))));
             }
         }
@@ -1485,7 +1536,7 @@ impl<'a> Eval<'a> {
                     return Err(format!("`{c}.const_get({name:?})` names no class or module here"));
                 }
                 // Ruby looks in the module, its ancestors and Object: false only where every one of them is declared here without it.
-                let declares = |owner: &str| self.classes_named(owner).any(|lc| lc.constants.iter().any(|(n, _)| n.as_str() == name));
+                let declares = |owner: &str| self.classes_named(owner).any(|lc| lc.constants().any(|(n, _)| n.as_str() == name));
                 let mut seen = HashSet::default();
                 let mut pending = vec![c.clone()];
                 while let Some(owner) = pending.pop() {
@@ -1496,11 +1547,11 @@ impl<'a> Eval<'a> {
                         return Ok(Val::Bool(true));
                     }
                     let decls: Vec<&LibraryClass> = self.classes_named(&owner).collect();
-                    if decls.is_empty() || decls.iter().any(|lc| lc.includes.iter().any(|i| !self.known.contains(i.0.as_str())) || lc.parent.as_ref().is_some_and(|p| !self.known.contains(p.0.as_str()))) {
+                    if decls.is_empty() || decls.iter().any(|lc| lc.includes().any(|i| !self.known.contains(i.0.as_str())) || lc.parent.as_ref().is_some_and(|p| !self.known.contains(p.0.as_str()))) {
                         return Err(format!("{STOP}`{c}.const_defined?({name:?})` asks of an ancestor not declared here"));
                     }
                     for lc in decls {
-                        pending.extend(lc.includes.iter().map(|i| i.0.to_string()));
+                        pending.extend(lc.includes().map(|i| i.0.to_string()));
                         pending.extend(lc.parent.iter().map(|p| p.0.to_string()));
                     }
                 }
@@ -2496,7 +2547,7 @@ impl<'a> Eval<'a> {
         if receiver == MethodReceiver::Instance {
             for &ci in decl_indices {
                 let c = &self.classes[ci];
-                for inc in c.includes.iter().rev() {
+                for inc in c.includes().rev() {
                     if let Some(full) = self.resolve(inc.0.as_str(), Some(class))
                         && let Some(found) = self.lookup_in_indexed(&full, name, MethodReceiver::Instance, seen)
                     {
@@ -2555,7 +2606,7 @@ impl<'a> Eval<'a> {
                 .classes
                 .iter()
                 .filter(|c| c.name.0.as_str() == class)
-                .flat_map(|c| c.constants.iter())
+                .flat_map(|c| c.constants())
                 .find(|(n, _)| n.as_str() == last)
                 .map(|(_, v)| v.clone());
             if let Some(value) = value {
@@ -2607,7 +2658,7 @@ impl<'a> Eval<'a> {
         };
         let mut at = if path.first().is_some_and(|s| s.as_str().is_empty()) && owner.is_none() { None } else { owner.or_else(|| scope.map(str::to_string)) };
         while let Some(class) = at {
-            if self.classes_named(&class).any(|c| c.constants.iter().any(|(n, _)| n.as_str() == last)) {
+            if self.classes_named(&class).any(|c| c.constants().any(|(n, _)| n.as_str() == last)) {
                 return Some(format!("{class}::{last}"));
             }
             at = class.rsplit_once("::").map(|(o, _)| o.to_string());
@@ -2621,7 +2672,7 @@ impl<'a> Eval<'a> {
         while let Some(c) = current.take() {
             seen += 1;
             let Some(class) = self.classes_named(&c).next() else { return false };
-            if class.includes.iter().any(|i| i.0.as_str().trim_start_matches("::") == "Singleton") {
+            if class.includes().any(|i| i.0.as_str().trim_start_matches("::") == "Singleton") {
                 return true;
             }
             current = class.parent.as_ref().map(|p| p.0.as_str().to_string()).filter(|_| seen < 32);
@@ -4116,7 +4167,7 @@ pub(super) fn expand_model_mixin_macros<V: Vfs + ?Sized>(vfs: &V, dir: &Path, ge
             }
             let mut includes = Vec::new();
             // Not a module whose `included` hook ran here and that has no instance surface of its own (devise's `Devise::Orm`): what the hook included stands for it.
-            let surfaceless = |m: &str| app.library_classes.iter().filter(|c| c.name.0.as_str() == m).all(|c| c.methods.iter().all(|d| d.receiver == MethodReceiver::Class) && c.includes.is_empty())
+            let surfaceless = |m: &str| app.library_classes.iter().filter(|c| c.name.0.as_str() == m).all(|c| c.methods.iter().all(|d| d.receiver == MethodReceiver::Class) && !c.has_includes())
                 && !app.concern_model_items.contains_key(&ClassId(Symbol::from(m)));
             let mut extends = false;
             for (_, kind, module) in &eval.mixed_in[mixed_before..] {
@@ -4210,7 +4261,7 @@ pub(super) fn expand_model_mixin_macros<V: Vfs + ?Sized>(vfs: &V, dir: &Path, ge
             rewrites.iter().flat_map(|r| r.5.iter().map(|m| (app.models[r.0].name.clone(), m.clone()))).collect();
         let shared = |module: &String| {
             let id = ClassId(Symbol::from(module.as_str()));
-            app.library_classes.iter().any(|c| c.includes.contains(&id))
+            app.library_classes.iter().any(|c| c.has_include(&id))
                 || app.models.iter().any(|m| !hooking.contains(&(m.name.clone(), module.clone())) && crate::analyze::model_includes(m).contains(&id))
         };
         let before = rewrites.len();
@@ -4313,7 +4364,7 @@ pub(super) fn expand_model_mixin_macros<V: Vfs + ?Sized>(vfs: &V, dir: &Path, ge
     // A hook the expansion ran for every class that includes its module has done its work there; the module keeps none to run again.
     for (module, owners) in hooked_by.iter().filter(|_| !retained_macro) {
         let id = ClassId(Symbol::from(module.as_str()));
-        let elsewhere = app.library_classes.iter().any(|c| c.includes.contains(&id))
+        let elsewhere = app.library_classes.iter().any(|c| c.has_include(&id))
             || app.models.iter().any(|m| !owners.contains(&m.name) && crate::analyze::model_includes(m).contains(&id));
         if elsewhere {
             continue;

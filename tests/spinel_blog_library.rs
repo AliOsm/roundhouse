@@ -221,9 +221,9 @@ fn base_rb_ingests_module_with_singleton_class_and_class() {
     // `validates :x, …` now inlines at lower time. Base no longer
     // mixes in anything.
     assert!(
-        base.includes.is_empty(),
+        base.cloned_includes().is_empty(),
         "Base should not include any modules after Validations retirement; got {:?}",
-        base.includes,
+        base.cloned_includes(),
     );
 
     let base_methods: Vec<&str> = base.methods.iter().map(|m| m.name.as_str()).collect();

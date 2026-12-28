@@ -960,17 +960,9 @@ fn carried_framework_include_preserves_call_span_for_unresolved_include_diagnost
         .iter()
         .find(|c| c.name.0.as_str() == "ActiveRecord::Base")
         .expect("carried ActiveRecord::Base");
-    assert_eq!(ar.include_spans.len(), 1);
-    assert_eq!(ar.include_spans[0].start, expected_start);
-    assert_eq!(ar.include_spans[0].end, expected_end);
-    assert!(
-        ar.include_statements.is_empty()
-            || ar.include_statements
-                == roundhouse::dialect::include_statements::of_spans(&ar.include_spans),
-        "include_statements must stay consistent with include_spans: {:?}",
-        ar.include_statements
-    );
-
+    assert_eq!(ar.include_count(), 1);
+    assert_eq!(ar.include_span_at(0).start, expected_start);
+    assert_eq!(ar.include_span_at(0).end, expected_end);
     let mut analyzer = Analyzer::new(&app);
     analyzer.analyze(&mut app);
     let ar = app

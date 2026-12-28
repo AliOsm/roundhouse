@@ -163,6 +163,7 @@ pub(crate) fn qualify(
             shadowed,
             id_segments,
         );
+        let splat = crate::lower::controller_to_library::rewrites::query_suffix_argument(&args[i], splat);
         let anchor = crate::lower::controller_to_library::rewrites::route_helper_query_splat_anchor(&args[i])
             .map(|a| qualify(a, answered, shadowed, id_segments));
         Some(crate::lower::controller_to_library::rewrites::query_suffix_after(call, splat, anchor, e.span))
@@ -213,7 +214,7 @@ pub fn qualify_lcs(lcs: &mut [crate::dialect::LibraryClass], app: &App) {
         .iter()
         .map(|lc| {
             let mut set = helper_shadows.clone();
-            for id in std::iter::once(&lc.name).chain(lc.includes.iter()).chain(lc.parent.iter()) {
+            for id in std::iter::once(&lc.name).chain(lc.includes()).chain(lc.parent.iter()) {
                 set.extend(owned.get(id).into_iter().flatten().cloned());
             }
             set

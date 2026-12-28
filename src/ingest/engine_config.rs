@@ -1569,21 +1569,15 @@ fn carry_boot_mixin(app: &mut App, statement: &Expr) -> bool {
     }
     match app.library_classes.iter_mut().find(|lc| lc.name == name) {
         Some(lc) => {
-            for m in mixins {
-                crate::dialect::include_statements::appended(&mut lc.include_statements, &lc.include_spans, lc.includes.len(), statement.span);
-                lc.includes.push(m);
-                lc.include_spans.push(statement.span);
-            }
+            crate::dialect::Include::of_call(mixins, statement.span).for_each(|include| lc.ran.add_include(include));
         }
         None => {
             if !BOOT_MIXIN_CLASSES.contains(&name.0.as_str()) {
                 return false;
             }
-            let count = mixins.len();
             app.library_classes.push(crate::dialect::LibraryClass {
                 parent_span: statement.span,
-                includes: mixins,
-                include_spans: vec![statement.span; count],
+                ran: crate::class_body::ClassBody::of_includes(crate::dialect::Include::of_call(mixins, statement.span)),
                 ..crate::dialect::LibraryClass::new(name)
             });
         }
@@ -2252,7 +2246,7 @@ fn proven_registry_classes(
         for e in c.ran.variables() {
             scan_expr(e, &scope, in_owner, false, true);
         }
-        for (_, e) in &c.constants {
+        for (_, e) in c.constants() {
             scan_expr(e, &scope, in_owner, false, true);
         }
     }
@@ -2461,7 +2455,7 @@ fn collect_extended_modules(
     }
     while let Some(mod_name) = queue.pop() {
         for c in app.library_classes.iter().filter(|c| c.name.0.as_str() == mod_name.as_str()) {
-            for inc in &c.includes {
+            for inc in c.includes() {
                 let name = inc.0.as_str().trim_start_matches("::");
                 if known_classes.contains(name) && extended.insert(name.to_string()) {
                     queue.push(name.to_string());
