@@ -24720,6 +24720,10 @@ mod yjit_boot;
 mod own_serializable_hash_app;
 #[path = "emit_and_run/own_serializable_hash.rs"]
 mod own_serializable_hash;
+#[path = "support/record_index_by_string_app.rs"]
+mod record_index_by_string_app;
+#[path = "emit_and_run/record_index_by_string.rs"]
+mod record_index_by_string;
 #[path = "emit_and_run/record_as_json_in_literal.rs"]
 mod record_as_json_in_literal;
 #[path = "emit_and_run/empty_base_list_override.rs"]
