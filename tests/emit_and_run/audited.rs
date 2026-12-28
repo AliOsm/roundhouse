@@ -44,6 +44,49 @@ fn the_table_and_the_class_are_found_however_they_are_written() {
     assert!(lost.is_empty(), "{}", lost.join("\n"));
 }
 
+/// An app whose schema is SQL, or its migrations alone, has the gem's model too; one whose superclass is a value's does not.
+#[test]
+fn the_table_is_found_in_whatever_the_schema_is_read_from() {
+    let audits = include_str!("../support/audited/schema.rb").split("  end\n").next().unwrap().split_once('\n').unwrap().1;
+    let sql = "CREATE TABLE public.audits (id bigint NOT NULL, action character varying, auditable_id bigint, auditable_type character varying, associated_id bigint, associated_type character varying, audited_changes jsonb, comment character varying, created_at timestamp without time zone, remote_address character varying, request_uuid character varying, user_id bigint, user_type character varying, username character varying, version integer DEFAULT 0);\nCREATE TABLE public.shops (id bigint NOT NULL, name character varying);\n";
+    let migration = format!("class CreateAudits < ActiveRecord::Migration[8.1]\n  def change\n{audits}  end\n    create_table :shops do |t|\n      t.string :name\n    end\n  end\nend\n");
+    let read = |schema: (&str, &str), class: &str| {
+        let tree = [
+            ("Gemfile.lock", super::audited_app::LOCK),
+            schema,
+            ("config/initializers/audited.rb", "Audited.config { |config| config.audit_class = \"ShopAudit\" }\n"),
+            ("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\n  self.abstract_class = true\nend\n"),
+            ("app/models/shop.rb", "class Shop < ApplicationRecord\n  audited\nend\n"),
+            ("app/models/shop_audit.rb", class),
+        ];
+        let tree = tree.map(|(path, text)| (std::path::PathBuf::from(path), text.as_bytes().to_vec()));
+        roundhouse::ingest::ingest_app_from_tree(tree.into_iter().collect()).err().map(|e| e.to_string()).unwrap_or_default()
+    };
+    let class = "class ShopAudit < Audited::Audit\nend\n";
+    assert_eq!(read(("db/structure.sql", sql), class), "");
+    assert_eq!(read(("db/migrate/20250101000000_create_audits.rb", &migration), class), "");
+    assert_eq!(read(("db/migrate-2010/20100101000000_create_audits.rb", &migration), class), "");
+    let other = read(("db/structure.sql", sql), "class ShopAudit < namespace::Audited::Audit\nend\n");
+    assert!(other.contains("ShopAudit"), "{other}");
+}
+
+/// A later migration that drops the table leaves the app without the gem's model.
+#[test]
+fn a_dropped_table_brings_no_model() {
+    let tree = |last: &str| {
+        let files = [
+            ("Gemfile.lock", super::audited_app::LOCK),
+            ("db/migrate/1_create_audits.rb", "class CreateAudits < ActiveRecord::Migration[8.1]\n  def change\n    create_table :audits do |t|\n      t.json :audited_changes\n    end\n  end\nend\n"),
+            ("db/migrate/2_last.rb", last),
+            ("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\n  self.abstract_class = true\nend\n"),
+        ];
+        let app = roundhouse::ingest::ingest_app_from_tree(files.map(|(path, text)| (std::path::PathBuf::from(path), text.as_bytes().to_vec())).into_iter().collect());
+        app.expect("the app ingests").models.iter().any(|m| m.name.0.as_str() == "Audited::Audit")
+    };
+    assert!(tree("class Last < ActiveRecord::Migration[8.1]\n  def change\n    add_column :audits, :version, :integer\n  end\nend\n"));
+    assert!(!tree("class Last < ActiveRecord::Migration[8.1]\n  def up\n    drop_table :audits\n  end\nend\n"));
+}
+
 #[test]
 fn what_is_not_modelled_is_reported() {
     let model = |body: &str| format!("class User < ApplicationRecord\n  {body}\nend\n");
@@ -129,4 +172,59 @@ end
         )
         .run_test("test/controllers/shops_controller_test.rb");
     run.assert_passes();
+}
+
+#[test]
+fn audited_instance_methods_redacted_constant_is_available() {
+    let run = app()
+        .write(
+            "app/models/redaction_check.rb",
+            "class RedactionCheck\n  PLACEHOLDER = Audited::Auditor::AuditedInstanceMethods::REDACTED\n  def self.value = PLACEHOLDER\nend\n",
+        )
+        .run_ruby("raise \"got #{RedactionCheck.value.inspect}\" unless RedactionCheck.value == \"[REDACTED]\"\nputs \"redacted_ok\"\n");
+    run.assert_passes();
+    assert!(run.stdout.contains("redacted_ok"), "{}", run.stdout);
+}
+
+#[test]
+fn audited_redacted_constant_survives_without_audits_table_and_on_reopen() {
+    let without_table = super::emit_and_run::real_blog()
+        .write("Gemfile.lock", "GEM\n  specs:\n    audited (5.8.0)\n")
+        .write(
+            "app/models/redaction_check.rb",
+            "class RedactionCheck\n  def self.value = Audited::Auditor::AuditedInstanceMethods::REDACTED\nend\n",
+        )
+        .run_ruby("raise \"got #{RedactionCheck.value.inspect}\" unless RedactionCheck.value == \"[REDACTED]\"\nputs \"no_table_ok\"\n");
+    without_table.assert_passes();
+    assert!(without_table.stdout.contains("no_table_ok"), "{}", without_table.stdout);
+
+    let reopened = app()
+        .write(
+            "app/models/audited/auditor/audited_instance_methods.rb",
+            "module Audited\n  module Auditor\n    module AuditedInstanceMethods\n      def self.custom_placeholder = REDACTED\n    end\n  end\nend\n",
+        )
+        .run_ruby("got = Audited::Auditor::AuditedInstanceMethods.custom_placeholder\nraise \"got #{got.inspect}\" unless got == \"[REDACTED]\"\nputs \"reopened_ok\"\n");
+    reopened.assert_passes();
+    assert!(reopened.stdout.contains("reopened_ok"), "{}", reopened.stdout);
+
+    let overridden = app()
+        .write(
+            "app/models/audited/auditor/audited_instance_methods.rb",
+            "module Audited\n  module Auditor\n    module AuditedInstanceMethods\n      REDACTED = \"[CUSTOM]\"\n    end\n  end\nend\n",
+        )
+        .run_ruby("got = Audited::Auditor::AuditedInstanceMethods::REDACTED\nraise \"got #{got.inspect}\" unless got == \"[CUSTOM]\"\nputs \"override_ok\"\n");
+    overridden.assert_passes();
+    assert!(overridden.stdout.contains("override_ok"), "{}", overridden.stdout);
+}
+
+#[test]
+fn base_typed_receiver_can_read_and_write_audit_comment_when_audited_is_locked() {
+    let run = app()
+        .write(
+            "app/models/comment_tagger.rb",
+            "module CommentTagger\n  #: (ActiveRecord::Base record) -> String?\n  def self.tag(record)\n    return nil unless record.respond_to?(:audit_comment=)\n    record.audit_comment = [\"tagged\", record.audit_comment].compact.join(\": \")\n    record.audit_comment\n  end\nend\n",
+        )
+        .run_ruby("shop = Shop.new(name: \"a\")\nshop.audit_comment = \"orig\"\ngot = CommentTagger.tag(shop)\nraise \"got #{got.inspect}\" unless got == \"tagged: orig\"\nputs \"tagger_ok\"\n");
+    run.assert_passes();
+    assert!(run.stdout.contains("tagger_ok"), "{}", run.stdout);
 }

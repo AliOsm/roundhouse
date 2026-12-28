@@ -427,6 +427,10 @@ fn calls(
         if super::adapter_emit::locking::is_setting(expr) {
             continue;
         }
+        // What of it is not carried, `composite_key::diagnostics` says.
+        if name == "primary_key=" && crate::lower::composite_key::declared(model).is_some() {
+            continue;
+        }
         // `include Notifications` — a model concern, spliced by the
         // analyzer (`model_includes` + `concern_model_items`) into the
         // includer's registry and lowered with its methods; nothing is
@@ -489,6 +493,8 @@ pub(crate) fn diagnostics(app: &App) -> Vec<Diagnostic> {
     }
     out.extend(app.models.iter().filter_map(|model| own_initialize(app, model)));
     out.extend(subclasses::diagnostics(app));
+    out.extend(crate::lower::composite_key::diagnostics(app));
+    out.extend(crate::lower::composite_key::id_reads(app));
     // The caller keeps the earlier, more specific error at a declaration's span.
     out.extend(hooks::diagnostics(app, None));
     out
@@ -555,6 +561,7 @@ mod tests {
 
     fn model(body: Vec<Expr>) -> Model {
         Model {
+            dependent_guards: Default::default(),
             name: crate::ident::ClassId(Symbol::from("Article")),
             parent: None,
             parent_span: Default::default(),

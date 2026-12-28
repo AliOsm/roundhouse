@@ -545,6 +545,87 @@ fn controller_state_ivars(files: &mut [(String, String)]) -> Result<(), String> 
 /// path. Binary files (anything containing a NUL byte, or files that
 /// don't decode as UTF-8) are silently skipped — the archive payload
 /// is text-only by construction.
+/// The runtime of a key of several columns, only for an app with a model keyed so, and signatures that admit its list.
+fn ship_composite_keys(app: &App, files: &mut Vec<(String, String)>) -> Result<(), String> {
+    if !crate::lower::composite_key::used(app) {
+        files.retain(|(p, _)| !p.contains("active_record/composite_key."));
+        return Ok(());
+    }
+    let require = "require_relative \"active_record/relation\"\n";
+    let (_, entry) = files.iter_mut().find(|(p, _)| p == "runtime/active_record.rb").ok_or("ship_composite_keys: no runtime/active_record.rb")?;
+    if !entry.contains(require) {
+        return Err("ship_composite_keys: active_record.rb no longer requires active_record/relation".into());
+    }
+    *entry = entry.replacen(require, &format!("{require}require_relative \"active_record/composite_key\"\n"), 1);
+    // The definitions it replaces go: Spinel compiles both, the first against keys no caller of it has.
+    let source = files.iter().find(|(p, _)| p == "runtime/active_record/composite_key.rb").ok_or("ship_composite_keys: no composite_key.rb")?.1.clone();
+    let (of_base, of_relation) = source.split_once("  class Relation\n").ok_or("ship_composite_keys: composite_key.rb reopens no Relation")?;
+    for (home, replacing) in [("runtime/active_record/connection.rb", of_base), ("runtime/active_record/relation.rb", of_relation)] {
+        let (_, text) = files.iter_mut().find(|(p, _)| p == home).ok_or_else(|| format!("ship_composite_keys: no {home}"))?;
+        for head in replacing.lines().filter(|line| line.starts_with("    def ")) {
+            let Some(at) = text.find(&format!("{head}\n")) else { continue };
+            let end = text[at..].find("\n    end\n").ok_or_else(|| format!("ship_composite_keys: {home}'s `{}` has no end", head.trim()))?;
+            text.replace_range(at..at + end + "\n    end\n".len(), "");
+        }
+    }
+    // A member's signature is declared once in a tree: what `composite_key.rb` defines again takes its place there.
+    let at = files.iter().position(|(p, _)| p == "sig/runtime/active_record/composite_key.rbs").ok_or("ship_composite_keys: no composite_key.rbs")?;
+    let own = std::mem::take(&mut files[at].1);
+    let mut kept = String::new();
+    let mut of_base = true;
+    for line in own.lines() {
+        of_base &= line.trim() != "class Relation";
+        let member = line.split_once(": ").filter(|(head, _)| head.trim_start().starts_with("def ")).map(|(head, _)| format!("{head}: "));
+        let home = if of_base { "sig/runtime/active_record/connection.rbs" } else { "sig/runtime/active_record/relation.rbs" };
+        let declared = member.and_then(|member| {
+            let (_, text) = files.iter_mut().find(|(p, _)| p == home)?;
+            let old = text.lines().find(|l| l.starts_with(&member))?.to_string();
+            *text = text.replacen(&old, line, 1);
+            Some(())
+        });
+        if declared.is_none() {
+            kept.push_str(line);
+            kept.push('\n');
+        }
+    }
+    files[at].1 = kept;
+    for (path, text) in files.iter_mut() {
+        if path == "sig/runtime/active_record/errors.rbs" {
+            let single = "?String? primary_key";
+            if !text.contains(single) {
+                return Err(format!("ship_composite_keys: errors.rbs no longer declares {single:?}"));
+            }
+            *text = text.replacen(single, "?untyped primary_key", 1);
+        }
+        let widened: &[&str] = match path.as_str() {
+            "sig/runtime/active_record/base.rbs" => &["id", "id=", "_primary_key_value", "_adapter_insert", "self.primary_key", "self._cast_primary_key", "to_key"],
+            "sig/runtime/active_record/connection.rbs" => &["self._cast_primary_key"],
+            "sig/runtime/active_record/relation.rbs" => &["record_key", "find_ids", "find_single_key", "key_values", "primary_key"],
+            "sig/runtime/active_record/errors.rbs" => &["primary_key"],
+            _ => continue,
+        };
+        *text = text
+            .lines()
+            .map(|line| {
+                let name = line.trim_start().strip_prefix("def ").and_then(|rest| rest.split_once(": ("));
+                match name {
+                    Some((name, _)) if widened.contains(&name) => untyped_signature(line),
+                    _ => line.to_string(),
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+    }
+    Ok(())
+}
+
+/// The one-line signature with each parameter and the answer `untyped`.
+fn untyped_signature(line: &str) -> String {
+    let (head, rest) = line.split_once(": (").expect("a signature");
+    if rest.starts_with(')') { format!("{head}: () -> untyped") } else { format!("{head}: (untyped value) -> untyped") }
+}
+
 /// The base's key contract, as wide as the app's keys. `runtime/ruby/
 /// active_record/base.rbs` declares `id`, `id=` and `_adapter_insert`
 /// over `Integer` — Rails' default, and the only key the transpiled
@@ -1137,8 +1218,7 @@ fn report_unemitted_library_classes(app: &App, target: BuildTarget) {
             continue;
         }
         let span = lc
-            .methods
-            .first()
+            .methods().next()
             .map(|m| m.name_span)
             .unwrap_or_else(crate::span::Span::synthetic);
         emit::diagnostics::report_unsupported(
@@ -1175,9 +1255,9 @@ fn report_typescript_enumerable(app: &App, target: BuildTarget) {
     if !matches!(target, BuildTarget::Typescript | BuildTarget::TypescriptWorker) {
         return;
     }
-    for lc in app.library_classes.iter().filter(|lc| lc.origin.is_none() && lc.includes.iter().any(|m| m.0.as_str() == "Enumerable")) {
+    for lc in app.library_classes.iter().filter(|lc| lc.origin.is_none() && lc.includes().any(|m| m.0.as_str() == "Enumerable")) {
         emit::diagnostics::report_unsupported(
-            lc.methods.first().map(|m| m.name_span).unwrap_or(lc.parent_span),
+            lc.methods().next().map(|m| m.name_span).unwrap_or(lc.parent_span),
             target.as_str(),
             "Enumerable mixin",
             format!("`{}` includes Enumerable, which the {} runtime does not port", lc.name.0.as_str(), target.as_str()),
@@ -1297,8 +1377,7 @@ fn report_mailers(app: &App, target: BuildTarget) {
     // Not every mailer: real-blog's bare `ApplicationMailer` has no action to deliver.
     for lc in app.library_classes.iter().filter(|lc| mailers.contains(lc.name.0.as_str())) {
         let Some(span) = lc
-            .methods
-            .iter()
+            .methods()
             .filter(|m| m.receiver == crate::dialect::MethodReceiver::Instance && m.name.as_str() != "initialize")
             .map(|m| m.name_span)
             .find(|s| !s.is_synthetic())
@@ -1511,7 +1590,7 @@ fn report_counted_words(app: &App, target: BuildTarget) {
     if runs_ruby_family_runtime(target) {
         return;
     }
-    let helpers = || app.library_classes.iter().filter(|lc| app.helper_modules.contains(&lc.name)).flat_map(|lc| &lc.methods);
+    let helpers = || app.library_classes.iter().filter(|lc| app.helper_modules.contains(&lc.name)).flat_map(|lc| lc.methods());
     if helpers().any(|m| m.name.as_str() == "pluralize") {
         return;
     }
@@ -1855,7 +1934,7 @@ fn report_unrun_after_initialize(app: &App, target: BuildTarget) {
         return;
     }
     for class in app.library_classes.iter().filter(|c| c.name.0.as_str() == crate::app::AFTER_INITIALIZE_RUNNER) {
-        for method in class.methods.iter().filter(|m| !m.name_span.is_synthetic()) {
+        for method in class.methods().filter(|m| !m.name_span.is_synthetic()) {
             emit::diagnostics::report_unsupported(
                 method.name_span,
                 target.as_str(),
@@ -1957,8 +2036,8 @@ fn app_uses_date(app: &App) -> bool {
             || m.params.iter().filter_map(|p| p.default.as_ref()).any(expr_has_date)
     }
     fn class_has_date(lc: &crate::dialect::LibraryClass) -> bool {
-        lc.methods.iter().any(method_has_date)
-            || lc.constants.iter().any(|(_, e)| expr_has_date(e))
+        lc.methods().any(method_has_date)
+            || lc.constants().any(|(_, e)| expr_has_date(e))
             || lc.calls().any(expr_has_date)
     }
     let mut has_date = app.schema.tables.values().any(|table|
@@ -2242,6 +2321,42 @@ fn inject_array_column_require(files: &mut [(String, String)], app: &App) -> Res
     Ok(())
 }
 
+/// Whether the app has an `hstore` column, or the extension one needs.
+fn app_uses_hstore(app: &App) -> bool {
+    app.schema.extensions.iter().any(|e| e.name.as_str() == "hstore")
+        || app.schema.tables.values().any(|t| t.columns.iter().any(|c| c.col_type == crate::schema::ColumnType::Hstore))
+}
+
+/// Whether a migration the ruby family carries as written ([`ruby_family_runtime_files`]) names hstore: run there, it
+/// writes the column's default through the codec, though the schema may have dropped the column since.
+fn carried_migrations_use_hstore(fixture: &Path) -> Result<bool, String> {
+    let dir = fixture.join("db/migrate");
+    if !dir.is_dir() {
+        return Ok(false);
+    }
+    let mut migrations = Vec::new();
+    walk_dir_into(&dir, "db/migrate/", &mut migrations)?;
+    Ok(migrations.iter().any(|(_, text)| text.lines().any(|line| !line.trim_start().starts_with('#') && line.contains("hstore"))))
+}
+
+/// `boot.rb` requires `runtime/hstore_column` after the JSON-column seam it adds to, only in a tree that ships it.
+/// Both Spinel and the ruby overlay call this.
+fn inject_hstore_column_require(files: &mut [(String, String)]) -> Result<(), String> {
+    if !files.iter().any(|(p, _)| p == "runtime/hstore_column.rb") {
+        return Ok(());
+    }
+    let anchor = "require_relative \"runtime/json_column\"\n";
+    let Some((_, boot)) = files.iter_mut().find(|(p, _)| p == "boot.rb") else {
+        return Err("boot.rb missing for the hstore-column require".into());
+    };
+    if boot.contains("require_relative \"runtime/hstore_column\"") {
+        return Ok(());
+    }
+    let at = boot.find(anchor).ok_or("boot.rb missing the json_column require (hstore-column anchor)")?;
+    boot.insert_str(at + anchor.len(), "require_relative \"runtime/hstore_column\"\n");
+    Ok(())
+}
+
 fn app_uses_active_record_encryption(app: &App) -> bool {
     if app.models.iter().any(|m| !crate::lower::encrypts::encrypts_decls(m).is_empty()) {
         return true;
@@ -2271,8 +2386,8 @@ fn app_uses_active_record_encryption(app: &App) -> bool {
             || m.params.iter().filter_map(|p| p.default.as_ref()).any(mentions_ar_encryption)
     }
     fn class_mentions(lc: &crate::dialect::LibraryClass) -> bool {
-        lc.methods.iter().any(method_mentions)
-            || lc.constants.iter().any(|(_, e)| mentions_ar_encryption(e))
+        lc.methods().any(method_mentions)
+            || lc.constants().any(|(_, e)| mentions_ar_encryption(e))
             || lc.calls().any(mentions_ar_encryption)
     }
     if app.boot_program.iter().any(mentions_ar_encryption) {
@@ -2347,6 +2462,29 @@ fn app_uses_active_record_encryption(app: &App) -> bool {
         }
     }
     false
+}
+
+/// Not in every tree: an app without a `t.time` column keeps the output it had.
+fn settle_clock_columns(files: &mut Vec<(String, String)>, app: &App) -> Result<(), String> {
+    const FILES: [&str; 2] = ["runtime/active_record_clock_columns.rb", "runtime/active_support_clock_parts.rb"];
+    const SIG: &str = "sig/runtime/active_record_clock_columns.rbs";
+    const ANCHOR: &str = "require_relative \"runtime/json_column\"\n";
+    const REQUIRE: &str = "require_relative \"runtime/active_record_clock_columns\"\n";
+    if !crate::lower::clock_columns::has_clock_column(app) {
+        files.retain(|(path, _)| !FILES.contains(&path.as_str()));
+        return Ok(());
+    }
+    if !files.iter().any(|(path, _)| path == SIG) {
+        let rbs = crate::runtime_files::read_to_string("runtime/spinel/active_record_clock_columns.rbs")
+            .map_err(|e| format!("read runtime/spinel/active_record_clock_columns.rbs: {e}"))?;
+        files.push((SIG.to_string(), rbs));
+    }
+    let (_, boot) = files.iter_mut().rfind(|(path, _)| path == "boot.rb").ok_or("boot.rb missing for the t.time require")?;
+    if !boot.contains(REQUIRE) {
+        let at = boot.find(ANCHOR).ok_or("boot.rb missing the json_column require (t.time anchor)")?;
+        boot.insert_str(at + ANCHOR.len(), REQUIRE);
+    }
+    Ok(())
 }
 
 /// `boot.rb` requires `runtime/active_record_encryption` after the JSON-column
@@ -2434,7 +2572,7 @@ fn refuse_file_constants(app: &App, target: BuildTarget) -> Result<(), String> {
     let Some(holder) = app.library_classes.iter().find(|lc| lc.is_file_constants()) else {
         return Ok(());
     };
-    let span = holder.constants.first().map(|(_, value)| value.span).unwrap_or_default();
+    let span = holder.constants().next().map(|(_, value)| value.span).unwrap_or_default();
     let message = format!(
         "{} is a file of top-level constants with no class or module, which this target has no representation for; use Ruby, JRuby or Spinel",
         holder.name.0.as_str()
@@ -2469,7 +2607,7 @@ fn report_spinel_file_constant_uses(app: &App) {
         .library_classes
         .iter()
         .filter(|lc| lc.is_file_constants())
-        .flat_map(|lc| lc.constants.iter().map(|(name, value)| (name.as_str(), value)))
+        .flat_map(|lc| lc.constants().map(|(name, value)| (name.as_str(), value)))
         .collect();
     if constants.is_empty() {
         return;
@@ -2575,9 +2713,9 @@ fn report_spinel_file_constant_uses(app: &App) {
         .filter(|lc| !lc.is_file_constants())
         .map(|lc| {
             let mut spans = vec![lc.parent_span];
-            spans.extend(lc.include_spans.iter().copied());
-            spans.extend(lc.methods.iter().map(|m| m.name_span));
-            spans.extend(lc.constants.iter().map(|(_, value)| value.span));
+            spans.extend(lc.include_spans().copied());
+            spans.extend(lc.methods().map(|m| m.name_span));
+            spans.extend(lc.constants().map(|(_, value)| value.span));
             (lc.name.0.as_str(), lc.parent.as_ref(), lc.parent_span, spans)
         })
         .chain(app.models.iter().map(|m| (m.name.0.as_str(), m.parent.as_ref(), m.parent_span, vec![m.parent_span, m.span])))
@@ -2603,10 +2741,10 @@ fn report_spinel_file_constant_uses(app: &App) {
     // Modules mixed in through a file constant.
     for lc in app.library_classes.iter().filter(|lc| !lc.is_file_constants()) {
         let owner = lc.name.0.as_str();
-        for (i, included) in lc.includes.iter().enumerate() {
+        for (i, included) in lc.includes().enumerate() {
             if let Some(constant) = named(included.0.as_str()) {
                 report(
-                    lc.include_spans.get(i).copied().unwrap_or_else(|| declared_at(owner, &[])),
+                    lc.include_source(i).unwrap_or_else(|| declared_at(owner, &[])),
                     "a file constant as a mixin",
                     mixed_in_file_constant(owner, "include", &constant),
                 );
@@ -2614,7 +2752,7 @@ fn report_spinel_file_constant_uses(app: &App) {
         }
         mixins(owner, &lc.calls().collect::<Vec<_>>());
         // A class-body call the tree replays (`register Object::Legacy`) runs as the class loads too.
-        for expr in lc.constants.iter().map(|(_, value)| value).chain(lc.calls()) {
+        for expr in lc.constants().map(|(_, value)| value).chain(lc.calls()) {
             object_reads(expr, owner);
         }
     }
@@ -2865,6 +3003,22 @@ fn report_optimistic_locking(app: &App, target: BuildTarget) {
     }
 }
 
+/// A model keyed on several columns on a target whose record holds one `id`.
+fn report_composite_keys(app: &App, target: BuildTarget) {
+    if matches!(target, BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Spinel) {
+        return;
+    }
+    for model in app.models.iter().filter(|m| crate::lower::composite_key::is_keyed(m, &app.schema)) {
+        let Some((_, span)) = crate::lower::composite_key::declared(model) else { continue };
+        emit::diagnostics::report_unsupported(
+            span,
+            target.as_str(),
+            "primary_key=",
+            format!("`{}` is keyed on several columns, which only the Ruby family carries", model.name.0.as_str()),
+        );
+    }
+}
+
 /// Not the emitted calls alone: the store is YAML text, and no strict target's runtime reads or writes it (#1265).
 fn report_typed_store(app: &App, target: BuildTarget) {
     if matches!(target, BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Spinel | BuildTarget::Blog | BuildTarget::Roda | BuildTarget::Futamura) {
@@ -2951,9 +3105,9 @@ fn report_controller_content_type_writers(app: &App, target: BuildTarget) {
             if c.actions().any(|a| a.name.as_str() == "content_type=") { return Some(false); }
             (c.parent.as_ref(), crate::analyze::controller_includes(c))
         } else if let Some(c) = app.library_classes.iter().find(|c| &c.name == id) {
-            if c.methods.iter().any(|m| m.name.as_str() == "content_type="
+            if c.methods().any(|m| m.name.as_str() == "content_type="
                 && m.receiver == crate::dialect::MethodReceiver::Instance) { return Some(false); }
-            (c.parent.as_ref(), c.includes.clone())
+            (c.parent.as_ref(), c.cloned_includes())
         } else {
             (None, Vec::new())
         };
@@ -3092,6 +3246,72 @@ fn report_array_columns(app: &App, target: BuildTarget) {
             );
             d.severity = crate::diagnostic::Severity::Warning;
             emit::diagnostics::push(d);
+        }
+    }
+}
+
+/// An `hstore` column is a Hash only through the ruby family's runtime (`runtime/spinel/hstore_column.rb`): elsewhere
+/// the column would read as PostgreSQL's text of it, so each is an error there, as it was before the type was read.
+fn report_hstore_columns(app: &App, target: BuildTarget) {
+    // Not Blog's or futamura's: both keep the app on Rails.
+    if matches!(target, BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Spinel | BuildTarget::Blog | BuildTarget::Futamura) {
+        return;
+    }
+    for table in app.schema.tables.values() {
+        for column in table.columns.iter().filter(|c| c.col_type == crate::schema::ColumnType::Hstore) {
+            crate::emit::diagnostics::report_unsupported(
+                crate::span::Span::synthetic(),
+                target.as_str(),
+                "hstore",
+                &format!("table {}: `{}` is a PostgreSQL hstore column, whose Hash this target's runtime does not read", table.name.as_str(), column.name.as_str()),
+            );
+        }
+    }
+}
+
+/// `serialize` or `store` over an `hstore` column: Rails gives the coder the Hash and writes what it dumps as hstore, so
+/// one that dumps text (JSON's, YAML's) raises there. Here a coder is given the stored text, so each is an error.
+fn report_serialized_hstore_columns(app: &App, target: BuildTarget) {
+    // Not Blog's or futamura's: both keep the app on Rails.
+    if matches!(target, BuildTarget::Blog | BuildTarget::Futamura) {
+        return;
+    }
+    let sym = |e: &crate::expr::Expr| match &*e.node {
+        crate::expr::ExprNode::Lit { value: crate::expr::Literal::Sym { value } } => Some(value.clone()),
+        crate::expr::ExprNode::Lit { value: crate::expr::Literal::Str { value } } => Some(crate::ident::Symbol::from(value.as_str())),
+        _ => None,
+    };
+    for model in &app.models {
+        let Some(table) = app.schema.tables.get(&model.table.0) else { continue };
+        for item in &model.body {
+            let crate::dialect::ModelBodyItem::Unknown { expr, .. } = item else { continue };
+            let crate::expr::ExprNode::Send { recv: None, method, args, .. } = &*expr.node else { continue };
+            let Some((first, rest)) = args.split_first().filter(|_| matches!(method.as_str(), "serialize" | "store")) else { continue };
+            let Some(column) = sym(first) else { continue };
+            if !table.columns.iter().any(|c| c.name == column && c.col_type == crate::schema::ColumnType::Hstore) {
+                continue;
+            }
+            // (`coder: Coder`, or the coder alone, as older Rails took it)
+            let coder = rest.iter().find_map(|arg| match &*arg.node {
+                crate::expr::ExprNode::Hash { entries, .. } => entries.iter().find(|(k, _)| sym(k).is_some_and(|k| k.as_str() == "coder")).map(|(_, v)| v),
+                _ => Some(arg),
+            });
+            let coder = match coder.map(|c| &*c.node) {
+                Some(crate::expr::ExprNode::Const { path }) => format!(" through `{}`", path.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("::")),
+                Some(_) => " through a coder".to_string(),
+                None => String::new(),
+            };
+            crate::emit::diagnostics::report_unsupported(
+                expr.span,
+                target.as_str(),
+                "hstore",
+                &format!(
+                    "`{} :{}`{coder} in the body of `{}` is over a PostgreSQL hstore column, whose Hash the coder is not given here",
+                    method.as_str(),
+                    column.as_str(),
+                    model.name.0.as_str()
+                ),
+            );
         }
     }
 }
@@ -3338,11 +3558,11 @@ fn report_dry_struct_stdlib(app: &App, target: BuildTarget) {
                     | crate::dialect::LibraryClassOrigin::DryValidation
             )
         ) {
-            for method in &lc.methods {
+            for method in lc.methods() {
                 visit(&method.body, target);
             }
             // Shared defaults are class constants, evaluated at load.
-            for (_, value) in &lc.constants {
+            for (_, value) in lc.constants() {
                 visit(value, target);
             }
         }
@@ -3432,7 +3652,7 @@ fn report_native_ruby_syntax(app: &App, target: BuildTarget) {
     // `report_ruby_only_sends` keeps them: the call's body carries no mark of the method it dispatched to.
     let defines = |name: &str| {
         app.models.iter().any(|model| model.methods().any(|method| method.name.as_str() == name))
-            || app.library_classes.iter().any(|class| class.methods.iter().any(|method| method.name.as_str() == name))
+            || app.library_classes.iter().any(|class| class.methods().any(|method| method.name.as_str() == name))
             || app.controllers.iter().any(|controller| controller.actions().any(|action| action.name.as_str() == name))
     };
     let app_loaders: Vec<&str> = ["require", "load"].into_iter().filter(|name| defines(name)).collect();
@@ -3496,7 +3716,7 @@ fn report_builtin_aliases(app: &App, target: BuildTarget) {
         e.node.for_each_child(&mut |c| find(c, out));
     }
     for class in &app.library_classes {
-        for method in &class.methods {
+        for method in class.methods() {
             let mut found = Vec::new();
             find(&method.body, &mut found);
             for (span, builtin) in found {
@@ -3618,7 +3838,7 @@ fn report_ruby_only_sends(app: &App, target: BuildTarget) {
     // of the same name anywhere keeps its calls out of the refusal.
     let defines = |name: &str| {
         app.models.iter().any(|model| model.methods().any(|method| method.name.as_str() == name))
-            || app.library_classes.iter().any(|class| class.methods.iter().any(|method| method.name.as_str() == name))
+            || app.library_classes.iter().any(|class| class.methods().any(|method| method.name.as_str() == name))
             || app.controllers.iter().any(|controller| controller.actions().any(|action| action.name.as_str() == name))
     };
     let kernel: Vec<&str> = ["Rational", "Integer", "Float", "throw", "catch", "update_attribute", "attribute_in_database", "attribute_present?", "increment!", "decrement!", "mark_for_destruction", "marked_for_destruction?", "create_or_find_by", "create_or_find_by!", "find_by_sql", "cache_page", "expire_page", "page_cache_directory", "view_context"]
@@ -3787,6 +4007,13 @@ fn report_ruby_only_sends(app: &App, target: BuildTarget) {
                 _ if expr.decisions & crate::expr::WIDE_INTEGER_LITERAL != 0 => Some("Integer literal wider than 64 bits"),
                 (Some(_), name) if crate::analyze::ACTIVE_JOB_RUBY_FIELDS.contains(&name)
                     && recv_ty.is_some_and(|t| names_job(t, jobs)) => Some("ActiveJob::Base job fields"),
+                // runtime/spinel/action_dispatch_request_reads.rb's.
+                (Some(r), "requested_variant")
+                    if matches!(&*r.node, ExprNode::Const { path } if path.last().is_some_and(|c| c.as_str() == "ViewHelpers")) => Some("request variant template"),
+                (Some(_), "ip" | "scheme" | "standard_port?" | "port_string" | "delete?" | "options?" | "xml_http_request?" | "GET" | "POST"
+                | "has_header?" | "local?" | "cookies" | "origin" | "accept" | "accept_language" | "accept_encoding"
+                | "if_none_match" | "x_csrf_token" | "x_forwarded_for" | "variant" | "variant=")
+                    if recv_ty.is_some_and(|t| matches!(t, Ty::Class { id, .. } if id.0.as_str() == "ActionDispatch::Request")) => Some("ActionDispatch::Request reader"),
                 _ => None,
             };
             if let Some(construct) = construct {
@@ -3954,8 +4181,7 @@ fn report_test_unknown_constants(app: &App, target: BuildTarget) {
             let full = c.name.0.as_str().to_string();
             let last = full.rsplit("::").next().unwrap_or_default().to_string();
             let constants: Vec<String> = c
-                .constants
-                .iter()
+                .constants()
                 .flat_map(|(name, _)| [format!("{full}::{}", name.as_str()), format!("{last}::{}", name.as_str())])
                 .collect();
             [full, last].into_iter().chain(constants)
@@ -3985,7 +4211,7 @@ fn report_test_unknown_constants(app: &App, target: BuildTarget) {
         if let Some(setup) = &module.setup {
             walk(setup);
         }
-        let methods = module.helpers.iter().chain(module.inner_classes.iter().flat_map(|c| c.methods.iter()));
+        let methods = module.helpers.iter().chain(module.inner_classes.iter().flat_map(|c| c.methods()));
         for method in methods {
             walk(&method.body);
             for default in method.params.iter().filter_map(|p| p.default.as_ref()) {
@@ -4095,12 +4321,12 @@ fn report_url_helpers_includes(app: &App, target: BuildTarget) {
         return;
     }
     for class in &app.library_classes {
-        for (i, included) in class.includes.iter().enumerate() {
+        for (i, included) in class.includes().enumerate() {
             if included.0.as_str() != "RouteHelpers" {
                 continue;
             }
             crate::emit::diagnostics::report_unsupported(
-                class.include_spans.get(i).copied().unwrap_or_default(), target.as_str(), "include of the route url_helpers",
+                class.include_spans().nth(i).copied().unwrap_or_default(), target.as_str(), "include of the route url_helpers",
                 format!("`{}` includes Rails.application.routes.url_helpers, whose helpers only the ruby emit gives a class", class.name.0),
             );
         }
@@ -4700,15 +4926,6 @@ fn without_auto_source_gems(app: &App, target: BuildTarget) -> Option<App> {
         })
     };
     let mut trimmed = app.clone();
-    // A class records no span of its own: the first real file among its parts names where it was written.
-    let file_of_class = |c: &crate::dialect::LibraryClass| {
-        // The class's own header first: a macro the gem defines (parslet's `rule`) leaves its expanded methods' spans in the gem.
-        std::iter::once(c.parent_span.file)
-            .chain(c.include_spans.iter().map(|span| span.file))
-            .chain(c.constants.iter().map(|(_, value)| value.span.file))
-            .chain(c.methods.iter().map(|m| m.body.span.file))
-            .find(|file| file.0 != 0)
-    };
     let dropped: crate::det::HashSet<String> = app
         .library_classes
         .iter()
@@ -4741,7 +4958,7 @@ fn without_auto_source_gems(app: &App, target: BuildTarget) -> Option<App> {
     Some(trimmed)
 }
 
-pub(crate) use crate::source_gem_shake::{compiled_on_the_ruby_family, shakes_source_gems};
+pub(crate) use crate::source_gem_shake::{compiled_on_the_ruby_family, file_of_class, shakes_source_gems};
 
 fn target_files_inner(
     mut lent: Lent<'_>,
@@ -4969,6 +5186,7 @@ fn target_files_inner(
     report_i18n_table_sites(app, target);
     report_controller_content_type_writers(app, target);
     report_optimistic_locking(app, target);
+    report_composite_keys(app, target);
     report_restrict_with_error(app, target);
     report_activerecord_import(app, target);
     report_paperclip(app, target);
@@ -4991,6 +5209,9 @@ fn target_files_inner(
     report_unrun_after_initialize(app, target);
     reject_model_name_collisions(app, target)?;
     report_datetime_local_reads(app, target);
+    for d in crate::lower::clock_columns::refusals(app, target.as_str()) {
+        emit::diagnostics::push(d);
+    }
     report_counted_words(app, target);
     report_own_field_error_proc(app, target);
     report_roda_form_fields(app, target);
@@ -5042,6 +5263,8 @@ fn target_files_inner(
     report_mailers(app, target);
     report_sqlite_index_predicates(app);
     report_array_columns(app, target);
+    report_hstore_columns(app, target);
+    report_serialized_hstore_columns(app, target);
     report_forgery_protection(app, target);
     if !matches!(target, BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Blog | BuildTarget::Roda | BuildTarget::Futamura) {
         for diagnostic in crate::lower::model_to_library::unclaimed::hooks::diagnostics(app, Some(target)) {
@@ -5205,7 +5428,7 @@ fn target_files_inner(
                 continue;
             }
             let mut methods = crate::det::HashSet::default();
-            for m in declarations.iter().flat_map(|lc| &lc.methods) {
+            for m in declarations.iter().flat_map(|lc| lc.methods()) {
                 if !methods.insert((m.receiver == crate::dialect::MethodReceiver::Class, &m.name)) {
                     return Err(format!(
                         "class-instance-variable initialization with method redefinition is not supported (spinel): {}.{}",
@@ -7287,6 +7510,7 @@ fn ruby_family_runtime_files(
     if flavor == RubyFlavor::CRuby {
         apply_locked_external_gem_wiring(&mut files, app);
     }
+    apply_solid_queue_fugit(&mut files, app);
     // AGAIN, on purpose, and this time PERFORMING them. `spinel_files`
     // appended a commented-out block to the spinel tree's boot.rb (that
     // target cannot perform a mixin — see `apply_module_mixins`), and the
@@ -7296,6 +7520,7 @@ fn ruby_family_runtime_files(
     // the ruby family is the one that can run the lines.
     apply_module_mixins(&mut files, app, MixinForm::ExplicitReceiver);
     apply_boot_program(&mut files, app, RequireTarget::RubyFamily);
+    apply_cache_store_name(&mut files, true)?;
     // Overlay boot replaced the spinel boot, so the flags written into
     // that file in `spinel_files` are gone. Write them again here.
     apply_environment_flags(&mut files, app);
@@ -7313,7 +7538,9 @@ fn ruby_family_runtime_files(
         inject_cruby_date_calendar_boot_requires(&mut files)?;
     }
     settle_typed_store_dates(&mut files, app)?;
+    settle_clock_columns(&mut files, app)?;
     inject_array_column_require(&mut files, app)?;
+    inject_hstore_column_require(&mut files)?;
     inject_active_record_encryption_require(&mut files, app)?;
     // The overlay's json_column carries the store codec over ActiveSupport's own indifferent Hash, and the serialize
     // coders over CRuby's Psych.
@@ -7340,6 +7567,7 @@ fn ruby_family_runtime_files(
     // Not CRuby's alone: JRuby bundles net-smtp as a gem too.
     apply_net_smtp_gem(&mut files);
     drop_solid_queue_standin(app, &mut files);
+    apply_job_instances(app, &mut files);
     // The overlay's entries (main.rb, config.ru, sidekiq.rb) replaced the spinel tree's.
     apply_app_initializers(&mut files, app, RequireTarget::RubyFamily)?;
     // Last of the passes that write boot.rb, as `enable_yjit` is the last initializer of Rails' boot.
@@ -7982,9 +8210,9 @@ fn apply_file_programs(files: &mut Vec<(String, String)>, app: &App) {
         source.is_none_or(|source| programs.contains_key(&normalize_source(&source.path)))
     };
     let gem_alone = |lc: &crate::dialect::LibraryClass| {
-        lc.methods.iter().all(|m| in_program(m.body.span))
-            && lc.constants.iter().all(|(_, value)| in_program(value.span))
-            && lc.include_spans.iter().all(|span| in_program(*span))
+        lc.methods().all(|m| in_program(m.body.span))
+            && lc.constants().all(|(_, value)| in_program(value.span))
+            && lc.include_spans().all(|span| in_program(*span))
     };
     for lc in &app.library_classes {
         let name = lc.name.0.as_str();
@@ -8062,7 +8290,7 @@ fn conditional_names_answered_elsewhere(app: &App, lc: &crate::dialect::LibraryC
             let Some(id) = current else { break };
             let mut parent = None;
             for class in app.library_classes.iter().filter(|c| c.name == id) {
-                let elsewhere = class.methods.iter().any(|m| {
+                let elsewhere = class.methods().any(|m| {
                     &m.name == name
                         && m.receiver == *receiver
                         && (class.name != lc.name || !class.conditional_definitions.iter().any(|c| c.contains(m)))
@@ -8371,7 +8599,16 @@ at_exit { Db.exec(\"DROP SCHEMA IF EXISTS \" + TEST_SCHEMA + \" CASCADE\") }\n";
     if !helper.1.contains(TEST_SQLITE) {
         return Err("PostgreSQL tree: test_helper.rb's database setup no longer matches".to_string());
     }
-    helper.1 = helper.1.replace(TEST_SQLITE, test_postgresql);
+    // An extension is installed once per database, usually in `public`, where the test's own schema alone would not
+    // find its type and operators.
+    let test_postgresql = if app_uses_hstore(app) {
+        test_postgresql
+            .replace("search_path=\" + _test_schema\n", "search_path=\" + _test_schema + \",public\"\n")
+            .replace("schema_search_path: TEST_SCHEMA)", "schema_search_path: TEST_SCHEMA + \",public\")")
+    } else {
+        test_postgresql.to_string()
+    };
+    helper.1 = helper.1.replace(TEST_SQLITE, &test_postgresql);
     Ok(())
 }
 
@@ -9303,7 +9540,7 @@ fn apply_cable_actions(files: &mut [(String, String)], app: &App) {
             for module in initializer_mixins(class, MixinKind::Include).into_iter().rev() {
                 order.push((module, false));
             }
-            for include in lc.includes.iter().rev() {
+            for include in lc.includes().rev() {
                 if let Some(module) = class_named(include.0.as_str()) {
                     order.push((module, false));
                 }
@@ -9319,7 +9556,7 @@ fn apply_cable_actions(files: &mut [(String, String)], app: &App) {
         let mut effective: Vec<(&str, &crate::dialect::MethodDef, bool)> = Vec::new();
         let mut own_public: Vec<&str> = Vec::new();
         for (lc, own) in order {
-            for method in &lc.methods {
+            for method in lc.methods() {
                 let name = method.name.as_str();
                 if method.receiver != MethodReceiver::Instance {
                     continue;
@@ -9517,6 +9754,29 @@ fn apply_database_pragmas(files: &mut [(String, String)], app: &App) {
         generated.push_str(&format!("{indent}end\n{indent}{TAIL_MARK}"));
         content.replace_range(mark..end, &generated);
     }
+}
+
+/// `config/storage.yml`'s Disk roots (`App::storage_roots`) into the disk
+/// service's `root`: one arm per environment, keyed as the pragmas are. An
+/// environment without one keeps the service's default.
+fn apply_storage_roots(files: &mut [(String, String)], app: &App) {
+    const DEFAULT: &str = "      Rails.env_name == \"test\" ? \"tmp/storage\" : \"storage/files\"\n";
+    if app.storage_roots.is_empty() {
+        return;
+    }
+    let (_, disk) = files
+        .iter_mut()
+        .find(|(path, _)| path == "runtime/active_storage_disk.rb")
+        .expect("the ruby family ships the disk service");
+    let lit = crate::emit::ruby::expr::ruby_str_literal;
+    let mut arms = String::from("      case Rails.env_name.to_s\n");
+    for (env, root) in &app.storage_roots {
+        let unset = if env == "development" { ", \"\"" } else { "" };
+        arms.push_str(&format!("      when {}{unset} then {}\n", lit(env), lit(root)));
+    }
+    arms.push_str(&format!("      else\n  {DEFAULT}      end\n"));
+    assert!(disk.contains(DEFAULT), "active_storage_disk.rb's default root moved");
+    *disk = disk.replacen(DEFAULT, &arms, 1);
 }
 
 /// `config/database.yml`'s literal pool sizes (`App::database_pool_sizes`,
@@ -10401,7 +10661,7 @@ enum RequireTarget {
 
 fn puma_boot_hooks(app: &App) -> bool {
     app.library_classes.iter().any(|class| class.name.0.as_str() == crate::ingest::puma_boot::CLASS && {
-        class.methods.iter().any(|method| method.name.as_str() == crate::ingest::puma_boot::BOOTED)
+        class.methods().any(|method| method.name.as_str() == crate::ingest::puma_boot::BOOTED)
     })
 }
 
@@ -10955,7 +11215,7 @@ fn append_cruby_current_attributes_set(files: &mut Vec<(String, String)>, app: &
         let name = class_id.0.as_str();
         let has_custom_set = app.library_classes.iter().any(|lc| {
             lc.name == *class_id
-                && lc.methods.iter().any(|m| {
+                && lc.methods().any(|m| {
                     m.receiver == crate::dialect::MethodReceiver::Class
                         && m.name.as_str() == "set"
                         && !m.name_span.is_synthetic()
@@ -11804,7 +12064,9 @@ fn apply_route_table_root(files: &mut [(String, String)], app: &App) {
     // The test helper's route generation puts the root back among the
     // declarations (`RoutingAssertions#generated_route`).
     const ROOT_INSERT: &str = "        routes.insert(RouteTable.root_position, RouteTable.root)\n";
-    let has_root = crate::lower::flatten_routes(app).iter().any(|r| r.path == "/");
+    // Not the flattened routes alone: a root with a constraint is no route to those, and the Ruby family serves it.
+    let has_root = crate::lower::flatten_routes(app).iter().any(|r| r.path == "/")
+        || files.iter().any(|(path, content)| path == "config/routes.rb" && content.contains("def self.root\n"));
     if has_root {
         return;
     }
@@ -11956,6 +12218,7 @@ fn report_keyword_params(app: &App, target: &str) {
 pub const RUBY_FAMILY_RUNTIME_CONSTANTS: &[&str] = &[
     "ActionController::ParameterMissing",
     "ActionController::UnpermittedParameters",
+    "ActionController::UnfilteredParameters",
     "ActionController::UnknownFormat",
     "ActionController::BadRequest",
     "ActionController::Redirecting::UnsafeRedirectError",
@@ -12211,7 +12474,7 @@ fn unavailable_class_module_construct(name: &str, target: &str) -> Option<&'stat
         | "FileUtils" | "ActiveRecord::ConnectionAdapters::SQLite3Adapter"
         // runtime/spinel/active_support_cache.rb.
         | "ActiveSupport::Cache" | "ActiveSupport::Cache::MemoryStore"
-        | "ActiveSupport::Cache::NullStore"
+        | "ActiveSupport::Cache::NullStore" | "ActiveSupport::Cache::Store"
         // rqrcode_core's / spinel-rqrcode's.
         | "RQRCodeCore::QRCodeRunTimeError" | "RQRCodeCore::QRCodeArgumentError"
         | "GC" | "OpenSSL::HMAC" | "CSV::MalformedCSVError"
@@ -12395,7 +12658,7 @@ fn calls_synthesized_method(recv: &crate::expr::Expr, method: &str, app: &App) -
             m.body.iter().any(|item| matches!(item, crate::dialect::ModelBodyItem::Method { method: def, .. }
                 if def.name.as_str() == method && def.name_span.is_synthetic()))
         }) || app.library_classes.iter().filter(|c| c.name == *id).any(|c| {
-            c.methods.iter().any(|def| def.name.as_str() == method && def.name_span.is_synthetic())
+            c.methods().any(|def| def.name.as_str() == method && def.name_span.is_synthetic())
         })
     })
 }
@@ -12449,7 +12712,7 @@ fn report_unavailable_class_value(
 /// lowers-added exception Consts surveyed from a throwaway controller
 /// lower (emit still lowers controllers after this gate today).
 fn unrolled_define(app: &App, name: crate::span::Span) -> bool {
-    app.models.iter().flat_map(|m| m.methods()).chain(app.library_classes.iter().flat_map(|lc| lc.methods.iter())).any(|m| m.name_span == name)
+    app.models.iter().flat_map(|m| m.methods()).chain(app.library_classes.iter().flat_map(|lc| lc.methods())).any(|m| m.name_span == name)
 }
 
 /// A call of `not_nil!` with no arguments, no block and no diagnostic
@@ -12525,7 +12788,7 @@ fn report_config_for(app: &App, target: BuildTarget) {
         }
         expr.node.for_each_child(&mut |child| visit(child, in_application, target));
     }
-    for method in app.rails_application.iter().flat_map(|class| class.methods.iter()) {
+    for method in app.rails_application.iter().flat_map(|class| class.methods()) {
         visit(&method.body, true, target.as_str());
     }
     crate::lower::for_each_emit_body_ref(app, &mut |expr| visit(expr, false, target.as_str()));
@@ -12556,10 +12819,29 @@ fn report_enum_before_type_cast(app: &App, target: BuildTarget) {
 const UNION_ANSWERED_MODULE_QUERIES: &[&str] =
     &["method_defined?", "public_method_defined?", "private_method_defined?", "include?"];
 
+/// `first_or_create(!)`, and `first_or_initialize` given attributes or a block, called on a class: the CRuby and JRuby
+/// overlay's (`active_record_bang.rb`). Spinel's class answers a plain `first_or_initialize`.
+fn class_first_or(expr: &crate::expr::Expr, target: &str) -> bool {
+    let crate::expr::ExprNode::Send { method, args, block, .. } = &*expr.node else { return false };
+    !matches!(target, "jruby" | "futamura")
+        && matches!(method.as_str(), "first_or_create" | "first_or_create!" | "first_or_initialize")
+        && !(target == "spinel" && method.as_str() == "first_or_initialize" && args.is_empty() && block.is_none())
+}
+
+fn report_class_first_or(expr: &crate::expr::Expr, target: &str) {
+    let crate::expr::ExprNode::Send { method, .. } = &*expr.node else { return };
+    emit::diagnostics::report_unsupported(
+        expr.span,
+        target,
+        "first_or_create on a model class",
+        format!("`{}` called on the class is the Ruby runtime's; the {target} runtime ships none", method.as_str()),
+    );
+}
+
 fn report_unsupported_bundled_constants(app: &App, target: BuildTarget) {
     report_enum_before_type_cast(app, target);
     if puma_boot_hooks(app) && !matches!(target, BuildTarget::Blog | BuildTarget::Futamura | BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Spinel) {
-        let method = app.library_classes.iter().find(|c| c.name.0.as_str() == crate::ingest::puma_boot::CLASS).unwrap().methods.iter()
+        let method = app.library_classes.iter().find(|c| c.name.0.as_str() == crate::ingest::puma_boot::CLASS).unwrap().methods()
             .find(|method| method.name.as_str() == crate::ingest::puma_boot::BOOTED).unwrap();
         emit::diagnostics::report_unsupported(
             method.name_span,
@@ -12703,6 +12985,36 @@ fn report_unsupported_bundled_constants(app: &App, target: BuildTarget) {
             }
         }
     }
+    // `first_or_create` with no receiver is the class's only in a model's class method: elsewhere the name is that
+    // class's own (a controller's private method).
+    fn bare_first_or(expr: &crate::expr::Expr, defined: &dyn Fn(&crate::ident::Symbol) -> bool, target: &str) {
+        if let crate::expr::ExprNode::Send { recv: None, method, .. } = &*expr.node
+            && class_first_or(expr, target)
+            && !defined(method)
+        {
+            report_class_first_or(expr, target);
+        }
+        expr.node.for_each_child(&mut |child| bare_first_or(child, defined, target));
+    }
+    if !matches!(target, BuildTarget::Jruby | BuildTarget::Futamura) {
+        let declared = crate::analyze::merged_source_classes(app);
+        // A subclass of a model is a library class.
+        let methods = app.models.iter().flat_map(|m| m.methods().map(move |method| (&m.name, method))).chain(
+            app.library_classes.iter().flat_map(|c| c.methods().map(move |method| (&c.name, method))),
+        );
+        for (owner, method) in methods {
+            if method.receiver == crate::dialect::MethodReceiver::Class
+                && crate::analyze::ClassInfo::active_record_class(&declared, owner)
+            {
+                let defined = |name: &crate::ident::Symbol| {
+                    crate::analyze::ClassInfo::class_method_implementation_exists(&declared, owner, name)
+                };
+                for expr in method.params.iter().filter_map(|param| param.default.as_ref()).chain([&method.body]) {
+                    bare_first_or(expr, &defined, target.as_str());
+                }
+            }
+        }
+    }
     fn visit(expr: &crate::expr::Expr, app: &App, target: &str) {
         if target == "spinel"
             && let crate::expr::ExprNode::Send { recv: Some(recv), method, args, .. } = &*expr.node
@@ -12720,7 +13032,7 @@ fn report_unsupported_bundled_constants(app: &App, target: BuildTarget) {
                 let cipher = std::cell::Cell::new(false);
                 ty.map_class_ids(&|id| { cipher.set(cipher.get() || (id.0.as_str() == "OpenSSL::Cipher"
                     && !["new", method.as_str()].iter().any(|m| crate::analyze::source_class_method(app, id, m))
-                    && !app.library_classes.iter().any(|c| c.name == *id && c.methods.iter().any(|m|
+                    && !app.library_classes.iter().any(|c| c.name == *id && c.methods().any(|m|
                         m.name.as_str() == "initialize" && m.receiver == crate::dialect::MethodReceiver::Instance)))); id.clone() });
                 cipher.get()
             })
@@ -12753,7 +13065,7 @@ fn report_unsupported_bundled_constants(app: &App, target: BuildTarget) {
                                     .any(|m| crate::analyze::source_class_method(app, id, m))
                                 && !app.library_classes.iter().any(|c| {
                                     c.name == *id
-                                        && c.methods.iter().any(|m| {
+                                        && c.methods().any(|m| {
                                             m.name.as_str() == "initialize"
                                                 && m.receiver == crate::dialect::MethodReceiver::Instance
                                         })
@@ -12935,7 +13247,7 @@ fn report_unsupported_bundled_constants(app: &App, target: BuildTarget) {
                 let matches_owner = |cls: &str| cls == owner || (!rooted && cls.ends_with(&suffix));
                 app.library_classes
                     .iter()
-                    .any(|c| matches_owner(c.name.0.as_str()) && c.constants.iter().any(|(k, _)| k.as_str() == name))
+                    .any(|c| matches_owner(c.name.0.as_str()) && c.own_constants().any(|(k, _)| k.as_str() == name))
             };
             let segs: Vec<&str> = path.iter().map(|s| s.as_str()).skip_while(|s| matches!(*s, "" | "Object")).collect();
             match segs.as_slice() {
@@ -13195,6 +13507,23 @@ fn report_unsupported_bundled_constants(app: &App, target: BuildTarget) {
                 format!("a find-or-create through a scope, with a block, or with `!` is lowered for {target} only in statement position with literal or variable conditions"),
             );
         }
+        if let crate::expr::ExprNode::Send { recv: Some(recv), method, .. } = &*expr.node
+            && recv.decisions & crate::expr::CLASS_OBJECT_VALUE != 0
+            && class_first_or(expr, target)
+        {
+            // `(flag ? A : B).first_or_create`: refused when either class leaves it to Rails.
+            let classes = match recv.ty.as_ref() {
+                Some(crate::ty::Ty::Union { variants }) => variants.as_slice(),
+                Some(ty) => std::slice::from_ref(ty),
+                None => &[],
+            };
+            let declared = crate::analyze::merged_source_classes(app);
+            if classes.iter().any(|ty| matches!(ty, crate::ty::Ty::Class { id, .. }
+                if !crate::analyze::ClassInfo::class_method_implementation_exists(&declared, id, method)))
+            {
+                report_class_first_or(expr, target);
+            }
+        }
         // `translate_site` / `translate_runtime` are reported with their call (`report_i18n_table_sites`).
         if let crate::expr::ExprNode::Send { recv: Some(recv), method, .. } = &*expr.node
             && matches!(&*recv.node, crate::expr::ExprNode::Const { path } if path.iter().map(|s| s.as_str()).skip_while(|s| s.is_empty()).eq(["I18n"]))
@@ -13347,7 +13676,7 @@ fn report_unsupported_bundled_constants(app: &App, target: BuildTarget) {
         )
     });
     for class in &lowered_controllers {
-        for method in &class.methods {
+        for method in class.methods() {
             visit(&method.body);
             for param in &method.params {
                 if let Some(default) = &param.default {
@@ -13451,7 +13780,7 @@ fn report_unsupported_bundled_constants(app: &App, target: BuildTarget) {
             visit(value);
         }
         for class in &module.inner_classes {
-            for method in &class.methods {
+            for method in class.methods() {
                 visit(&method.body);
                 for param in &method.params {
                     if let Some(default) = &param.default {
@@ -13459,7 +13788,7 @@ fn report_unsupported_bundled_constants(app: &App, target: BuildTarget) {
                     }
                 }
             }
-            for (_, value) in &class.constants {
+            for (_, value) in class.constants() {
                 visit(value);
             }
             for call in class.calls() {
@@ -13549,11 +13878,11 @@ fn report_unsupported_bundled_constants(app: &App, target: BuildTarget) {
 /// through here: `Comparable` and `Enumerable` the strict emitters model,
 /// so their includes are not the module's absence.
 fn report_unmodeled_includes(app: &App, target: &str, class: &crate::dialect::LibraryClass) {
-    for (i, included) in class.includes.iter().enumerate() {
+    for (i, included) in class.includes().enumerate() {
         if !UNMODELED_MIXINS.contains(&included.0.as_str()) {
             continue;
         }
-        let span = class.include_spans.get(i).copied().unwrap_or_default();
+        let span = class.include_spans().nth(i).copied().unwrap_or_default();
         report_unavailable_class_value(app, target, included.0.as_str(), span);
     }
 }
@@ -13699,6 +14028,25 @@ fn drop_solid_queue_standin(app: &App, files: &mut Vec<(String, String)>) {
     for (path, text) in files.iter_mut() {
         if path == "boot.rb" {
             *text = text.replace(line, "");
+        }
+    }
+}
+
+fn apply_job_instances(app: &App, files: &mut Vec<(String, String)>) {
+    const PATH: &str = "runtime/active_job_enqueue.rb";
+    const HEAD: &str = "  # >>> generated: job-instances\n";
+    const TAIL: &str = "  # <<< generated: job-instances\n";
+    if !app.enqueues_job_instances {
+        files.retain(|(path, _)| path != PATH && path != "sig/runtime/active_job_enqueue.rbs");
+        for (_, text) in files.iter_mut().filter(|(path, _)| path == "boot.rb") {
+            *text = text.replace("require_relative \"runtime/active_job_enqueue\"\n", "");
+        }
+        return;
+    }
+    let generated = format!("{HEAD}{}{TAIL}", crate::lower::job_instances::registry_source(app));
+    for (_, text) in files.iter_mut().filter(|(path, _)| path == PATH) {
+        if let (Some(start), Some(end)) = (text.find(HEAD), text.find(TAIL)) {
+            text.replace_range(start..end + TAIL.len(), &generated);
         }
     }
 }
@@ -14171,6 +14519,7 @@ fn spinel_files(app: &App, fixture: &Path, param_binds: bool, cruby: bool) -> Re
         files.retain(|(p, _)| !DATE_PACKAGE_FILES.contains(&p.as_str()));
     }
     settle_typed_store_dates(&mut files, app)?;
+    settle_clock_columns(&mut files, app)?;
 
     // Always-on AR JSON entrypoint signatures (date rewrite RBS is gated above).
     {
@@ -14205,6 +14554,17 @@ fn spinel_files(app: &App, fixture: &Path, param_binds: bool, cruby: bool) -> Re
     // ships it under its own name.
     files.retain(|(p, _)| p != "runtime/array_column_pg.rb");
     inject_array_column_require(&mut files, app)?;
+
+    // PostgreSQL's hstore text, read and written through the JSON-column seam, only for an app that uses hstore.
+    if app_uses_hstore(app) || (cruby && carried_migrations_use_hstore(fixture)?) {
+        let rbs = crate::runtime_files::read_to_string("runtime/spinel/hstore_column.rbs")
+            .map_err(|e| format!("read runtime/spinel/hstore_column.rbs: {e}"))?;
+        files.push(("sig/runtime/hstore_column.rbs".to_string(), rbs));
+    } else {
+        files.retain(|(p, _)| p != "runtime/hstore_column.rb");
+    }
+    files.retain(|(p, _)| p != "runtime/hstore_column.rbs");
+    inject_hstore_column_require(&mut files)?;
 
     // `encrypts :col` column encryption seam (`ActiveRecord::Encryption`), only
     // for an app that declares `encrypts` or configures encryption at boot.
@@ -14255,6 +14615,9 @@ fn spinel_files(app: &App, fixture: &Path, param_binds: bool, cruby: bool) -> Re
         let rbs = crate::runtime_files::read_to_string("runtime/spinel/active_job_serialization.rbs")
             .map_err(|e| format!("read runtime/spinel/active_job_serialization.rbs: {e}"))?;
         files.push(("sig/runtime/active_job_serialization.rbs".to_string(), rbs));
+        let rbs = crate::runtime_files::read_to_string("runtime/spinel/active_job_enqueue.rbs")
+            .map_err(|e| format!("read runtime/spinel/active_job_enqueue.rbs: {e}"))?;
+        files.push(("sig/runtime/active_job_enqueue.rbs".to_string(), rbs));
     }
 
     // Sidekiq pushes (queue_adapter :sidekiq): the envelope writer and
@@ -14374,6 +14737,12 @@ fn spinel_files(app: &App, fixture: &Path, param_binds: bool, cruby: bool) -> Re
         let rbs = crate::runtime_files::read_to_string("runtime/spinel/action_controller_head.rbs")
             .map_err(|e| format!("read runtime/spinel/action_controller_head.rbs: {e}"))?;
         files.push(("sig/runtime/action_controller_head.rbs".to_string(), rbs));
+    }
+
+    {
+        let rbs = crate::runtime_files::read_to_string("runtime/spinel/action_dispatch_request_reads.rbs")
+            .map_err(|e| format!("read runtime/spinel/action_dispatch_request_reads.rbs: {e}"))?;
+        files.push(("sig/runtime/action_dispatch_request_reads.rbs".to_string(), rbs));
     }
 
     // Any flash key (Rails' FlashHash): a Ruby-family and Spinel reopen of the shared Flash.
@@ -14722,6 +15091,7 @@ fn spinel_files(app: &App, fixture: &Path, param_binds: bool, cruby: bool) -> Re
     // table's own comment records what it cost to have the two disagree.
     // A lane is evidence only if it runs the same code.
     files.retain(|(p, _)| p != "sig/runtime/tempfile.rbs" && p != "sig/runtime/zlib.rbs");
+    ship_composite_keys(app, &mut files)?;
     for (path, content) in files.iter_mut() {
         if path == "runtime/tempfile.rb" {
             *content = "# The bundled tempfile library — see `project::spinel_files`.\n\
@@ -14929,6 +15299,7 @@ fn spinel_files(app: &App, fixture: &Path, param_binds: bool, cruby: bool) -> Re
     // is read in later, by `ruby_family_runtime_files`.
     apply_database_pragmas(&mut files, app);
     apply_database_pool_sizes(&mut files, app);
+    apply_storage_roots(&mut files, app);
     apply_database_config_options(&mut files, app);
     apply_seeds_boot_require(&mut files);
     apply_database_routes(&mut files, app);
@@ -14968,7 +15339,12 @@ fn spinel_files(app: &App, fixture: &Path, param_binds: bool, cruby: bool) -> Re
     // Not a program's anchor: this tree writes no gem file programs.
     rewrite_carried_requires(&mut files, app, |_| None);
     drop_solid_queue_standin(app, &mut files);
+    apply_job_instances(app, &mut files);
     apply_app_initializers(&mut files, app, RequireTarget::Spinel)?;
+    apply_mail_hooks(&mut files, app)?;
+    if !cruby {
+        apply_cache_store_name(&mut files, false)?;
+    }
     // Not the sending deliveries for an app with no mailer of its own: it sends nothing, and net/smtp and openssl
     // would cost its build about 44% more analysis (real-blog).
     if !cruby {
@@ -14982,6 +15358,65 @@ fn spinel_files(app: &App, fixture: &Path, param_binds: bool, cruby: bool) -> Re
         }
     }
     Ok((files, test_stems))
+}
+
+/// `ActiveSupport::Cache::Store`, the parent Rails' stores share, for an app that names it. Every store of the Spinel
+/// tree is a `Rails::Cache`, so there it is that class by another name. The Ruby family's `Rails.cache` is a class of its
+/// own (`runtime/rails_cache.rb`), so there it is a module both include.
+fn apply_cache_store_name(files: &mut Vec<(String, String)>, cruby: bool) -> Result<(), String> {
+    const NAME: &str = "ActiveSupport::Cache::Store";
+    if !files.iter().any(|(p, c)| p.ends_with(".rb") && !p.starts_with("runtime/") && c.contains(NAME)) {
+        return Ok(());
+    }
+    let (path, text) = if cruby {
+        ("runtime/rails_cache.rb", "\nmodule ActiveSupport\n  module Cache\n    module Store\n    end\n  end\nend\nRails::Cache.include(ActiveSupport::Cache::Store)\nRails::MemoryStore.include(ActiveSupport::Cache::Store)\n")
+    } else {
+        ("runtime/active_support_cache.rb", "\nmodule ActiveSupport\n  module Cache\n    Store = Rails::Cache\n  end\nend\n")
+    };
+    let file = files.iter_mut().find(|(p, _)| p == path).ok_or_else(|| format!("the tree has no {path}"))?;
+    file.1.push_str(text);
+    if !cruby {
+        // Not the alias: Spinel reads a signature's type by the class's own name.
+        for (_, sig) in files.iter_mut().filter(|(p, _)| p.ends_with(".rbs") && !p.starts_with("sig/runtime/")) {
+            *sig = sig.replace(NAME, "Rails::Cache");
+        }
+    }
+    Ok(())
+}
+
+/// `runtime/ruby/action_mailer_hooks.rb` rides the tree only for an app that registers a mail interceptor or observer
+/// (`ingest::mail_hooks`): it redefines how `ActionMailer::Message` delivers, and any other app keeps the plain one.
+fn apply_mail_hooks(files: &mut Vec<(String, String)>, app: &App) -> Result<(), String> {
+    if !app.mail_hooks.wanted() {
+        return Ok(());
+    }
+    // Not redefinitions of the whole methods: the one line the reopened class changes in each.
+    const DELIVERS: &str = "ActionMailer::Base.__deliver_message(self) if @perform_deliveries\n";
+    const ANCHOR: &str = "      unless @attachments.empty?\n        out = out + \"Content-Type: multipart/mixed;";
+    let mailer = files
+        .iter_mut()
+        .find(|(p, _)| p == "runtime/action_mailer.rb")
+        .ok_or("the tree has no runtime/action_mailer.rb")?;
+    if mailer.1.matches(ANCHOR).count() != 1 || mailer.1.matches(DELIVERS).count() != 1 {
+        return Err("runtime/action_mailer.rb: `__push` or `encoded` no longer has the line a mail's hooks take the place of".into());
+    }
+    mailer.1 = mailer.1.replacen(DELIVERS, "__deliver_hooked\n", 1);
+    mailer.1 = mailer.1.replacen(ANCHOR, &format!("      __set_headers.each {{ |header| added = added + header.__line }}\n{ANCHOR}"), 1);
+    mailer.1.push_str("\nrequire_relative \"action_mailer_hooks\"\n");
+    // Not left beside the reopened class's wider signatures: Spinel takes one declaration per method.
+    if let Some((_, sig)) = files.iter_mut().find(|(p, _)| p == "sig/runtime/action_mailer.rbs") {
+        for narrow in ["    def headers: () -> Hash[String, String]\n", "    def []: (String name) -> Header?\n"] {
+            if sig.matches(narrow).count() != 1 {
+                return Err(format!("runtime/action_mailer.rbs no longer declares {:?} once", narrow.trim()));
+            }
+            *sig = sig.replacen(narrow, "", 1);
+        }
+    }
+    for (extension, folder) in [("rb", "runtime"), ("rbs", "sig/runtime")] {
+        let content = crate::runtime_files::read_to_string(&format!("runtime/ruby/action_mailer_hooks.{extension}"))?;
+        files.push((format!("{folder}/action_mailer_hooks.{extension}"), content));
+    }
+    Ok(())
 }
 
 /// geared_pagination's `set_page_and_extract_portion_from` sets `@page` on
@@ -16152,6 +16587,27 @@ end
     Ok(())
 }
 
+// Not left to the model's own `require "fugit"`: solid_queue's models are compiled in without the gem's files' requires.
+fn apply_solid_queue_fugit(files: &mut Vec<(String, String)>, app: &App) {
+    let Some(lock) = app.gem_lock.as_ref() else { return };
+    let Some(version) = lock.version_of("fugit") else { return };
+    let named = app.models.iter().any(|m| m.name.0.as_str() == "SolidQueue::RecurringTask")
+        && files.iter().any(|(path, content)| path.ends_with("solid_queue/recurring_task.rb") && names_constant(content, "Fugit"));
+    if !named || lock.is_source("fugit") {
+        return;
+    }
+    for (path, content) in files.iter_mut() {
+        if path == "Gemfile" && !content.contains("gem \"fugit\"") {
+            content.push_str(&format!("\n# Required by solid_queue's RecurringTask.\ngem \"fugit\", \"= {version}\"\n"));
+        }
+        if path == "boot.rb" && !content.contains("require \"fugit\"\n") {
+            // Not a require: only a recurring task's own methods reach fugit, and most apps on solid_queue call none.
+            insert_require_line(content, "autoload :Fugit, \"fugit\"\n");
+        }
+    }
+    files.retain(|(path, _)| path != "Gemfile.lock");
+}
+
 /// Carry direct, unmodeled gems that the emitted CRuby app actually names.
 /// The source lockfile is the version authority; source constants are the
 /// demand signal. Remove the scaffold lock so Bundler can resolve those pins.
@@ -16674,8 +17130,7 @@ fn propshaft_stylesheet_asset_name(app: &App, stem: &str) -> Option<String> {
         .is_some_and(|lock| lock.has("propshaft"))
         && app.rails_application.as_ref().is_some_and(|class| {
             class
-                .methods
-                .iter()
+                .methods()
                 .any(|method| method.name.as_str() == "propshaft_asset_path")
         });
     if !propshaft {
@@ -19787,7 +20242,7 @@ fn carry_source_file_path_targets(
     let mut needed = BTreeSet::new();
     crate::lower::for_each_emit_body_ref(app, &mut |e| collect(e, &mut needed));
     for lc in &app.library_classes {
-        for (_, val) in &lc.constants {
+        for (_, val) in lc.constants() {
             collect(val, &mut needed);
         }
         for init in lc.ran.variables() {
@@ -19966,7 +20421,7 @@ fn carry_rails_root_joined_files(
         collect(&view.body, &mut candidates);
     }
     for lc in &app.library_classes {
-        for (_, val) in &lc.constants {
+        for (_, val) in lc.constants() {
             collect(val, &mut candidates);
         }
     }
@@ -19987,10 +20442,10 @@ fn carry_rails_root_joined_files(
             collect(&helper.body, &mut candidates);
         }
         for inner in &tm.inner_classes {
-            for (_, val) in &inner.constants {
+            for (_, val) in inner.constants() {
                 collect(val, &mut candidates);
             }
-            for method in &inner.methods {
+            for method in inner.methods() {
                 collect(&method.body, &mut candidates);
             }
         }
@@ -20631,9 +21086,8 @@ mod tests {
     fn puma_boot_hooks_refuse_a_missing_native_startup_anchor() {
         let mut app = App::new();
         app.library_classes.push(crate::dialect::LibraryClass {
-            methods: crate::runtime_src::parse_methods("def __roundhouse_puma_after_booted\n  nil\nend").unwrap(),
             ..crate::dialect::LibraryClass::new(crate::ident::ClassId(crate::ident::Symbol::from(crate::ingest::puma_boot::CLASS)))
-        });
+        }.with_methods(crate::runtime_src::parse_methods("def __roundhouse_puma_after_booted\n  nil\nend").unwrap()));
         let mut files = vec![("main.rb".into(), "Main.configure_default_adapter!\n".into())];
         let error = apply_puma_boot_hooks(&mut files, &app, RequireTarget::Spinel).unwrap_err();
         assert!(error.contains("main.rb lost its configure_default_adapter! anchor"), "{error}");
@@ -20891,7 +21345,7 @@ mod tests {
         let mut empty_reopen = app.library_classes.iter()
             .find(|class| class.name.0.as_str() == "RawValues")
             .unwrap().clone();
-        empty_reopen.methods.clear();
+        empty_reopen.set_methods(Vec::new());
         app.library_classes.insert(0, empty_reopen);
         let receiver = |node, ty| {
             let mut expr = Expr::new(Span::synthetic(), node);
@@ -20962,7 +21416,7 @@ mod tests {
         ].into_iter().map(|(path, text)| (PathBuf::from(path), text.as_bytes().to_vec())).collect();
         let mut base = crate::ingest::ingest_app_from_tree(tree).unwrap();
         let method = base.library_classes.iter().find(|class| class.name.0.as_str() == "Probe")
-            .unwrap().methods[0].clone();
+            .unwrap().method_at(0).clone();
         base.library_classes.clear();
 
         for root in 0..8 {

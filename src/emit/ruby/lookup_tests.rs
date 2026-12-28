@@ -84,16 +84,16 @@ fn reader_index_matches_load_time_scan_including_ivars_and_bare_nested_reads() {
         .ran.take(read);
     let owner = app.library_classes.iter().find(|c| c.name.0.as_str() == "Owner").unwrap();
     let resolve = |path: &Vec<String>, _: bool| Some(path.join("/"));
-    let scanned = constant_readers(owner, &app, &app.library_classes, &resolve);
+    let scanned = constant_readers(owner, &app, ClassScope::from_slice(&app.library_classes), &resolve);
     assert_eq!(scanned["VALUE"], BTreeSet::from([
         "Qualified".into(), "Owner/Nested".into(), "Unrelated".into(),
     ]));
     let _guard = install_lookup_indexes(&app);
-    assert_eq!(constant_readers(owner, &app, &app.library_classes, &resolve), scanned);
+    assert_eq!(constant_readers(owner, &app, ClassScope::from_slice(&app.library_classes), &resolve), scanned);
     let mut other = App::default();
     other.library_classes = classes("module Owner\n VALUE = 2\nend\n");
     assert!(ConstantReaderIndex::current(&other).is_none());
-    assert!(constant_readers(&other.library_classes[0], &other, &other.library_classes, &resolve).is_empty());
+    assert!(constant_readers(&other.library_classes[0], &other, ClassScope::from_slice(&other.library_classes), &resolve).is_empty());
 }
 
 #[test]
@@ -105,19 +105,19 @@ fn ordered_reopenings_parent_precedence_and_rooted_modules_match_scans() {
     let mut rooted = app.library_classes.iter().find(|c| c.name.0.as_str() == "Hook").unwrap().clone();
     rooted.name = ClassId(Symbol::from("::Hook"));
     app.library_classes.insert(0, rooted);
-    let positions = |app: &App| library_classes_named("Same", app, &app.library_classes).iter()
+    let positions = |app: &App| library_classes_named("Same", app, ClassScope::from_slice(&app.library_classes)).iter()
         .map(|c| (c.is_module, c.parent.clone())).collect::<Vec<_>>();
     let expected = positions(&app);
-    let parent = outer_class_parent("Same", &app, &app.library_classes);
+    let parent = outer_class_parent("Same", &app, ClassScope::from_slice(&app.library_classes));
     assert!(parent.is_none(), "first model's None parent wins over library classes");
-    let bare = first_module_bare_named("Hook", &app, &app.library_classes).unwrap() as *const _;
+    let bare = first_module_bare_named("Hook", &app, ClassScope::from_slice(&app.library_classes)).unwrap() as *const _;
     reset();
     let _guard = install_lookup_indexes(&app);
     assert_eq!(positions(&app), expected);
-    assert_eq!(outer_class_parent("Same", &app, &app.library_classes), parent);
-    assert_eq!(outer_class_parent("Missing", &app, &app.library_classes), None);
-    assert_eq!(first_module_bare_named("Hook", &app, &app.library_classes).unwrap() as *const _, bare);
-    assert_eq!(first_module_bare_named("Hook", &app, &app.library_classes).unwrap() as *const _, bare);
+    assert_eq!(outer_class_parent("Same", &app, ClassScope::from_slice(&app.library_classes)), parent);
+    assert_eq!(outer_class_parent("Missing", &app, ClassScope::from_slice(&app.library_classes)), None);
+    assert_eq!(first_module_bare_named("Hook", &app, ClassScope::from_slice(&app.library_classes)).unwrap() as *const _, bare);
+    assert_eq!(first_module_bare_named("Hook", &app, ClassScope::from_slice(&app.library_classes)).unwrap() as *const _, bare);
     assert_eq!(BARE_MODULE_BUILDS.get(), 1);
 }
 
@@ -164,11 +164,11 @@ fn real_app_extension_selection_keeps_first_of_either_name_not_innermost_first()
         "Widget::Registry" => 0, "Registry" => 1, _ => 2,
     });
     let widget = app.library_classes.iter().find(|c| c.name.0.as_str() == "Widget").unwrap();
-    let scanned = app_extension_calls(widget, &app, &app.library_classes).iter().map(|e| super::super::emit_expr(e)).collect::<Vec<_>>();
+    let scanned = app_extension_calls(widget, &app, ClassScope::from_slice(&app.library_classes)).iter().map(|e| super::super::emit_expr(e)).collect::<Vec<_>>();
     assert!(scanned.iter().any(|s| s.trim() == "nested"));
     assert!(!scanned.iter().any(|s| s.trim() == "top"));
     let _guard = install_lookup_indexes(&app);
-    assert_eq!(app_extension_calls(widget, &app, &app.library_classes).iter().map(|e| super::super::emit_expr(e)).collect::<Vec<_>>(), scanned);
+    assert_eq!(app_extension_calls(widget, &app, ClassScope::from_slice(&app.library_classes)).iter().map(|e| super::super::emit_expr(e)).collect::<Vec<_>>(), scanned);
     assert_eq!(output(emit_library_class_decls(&app)), uncached(|| output(emit_library_class_decls(&app))));
 }
 
@@ -343,10 +343,10 @@ fn hook_position_uses_the_first_reopening_with_or_without_indexes() {
     app.library_classes = classes("module Hook\n def self.included(base); base.ready; end\nend\nmodule Hook\n def self.included(base); base.other; end\nend\nclass Container\n def self.ready; 1; end\n def self.other; 2; end\n include Hook\nend\n");
     let class = app.library_classes.iter().find(|c| c.name.0.as_str() == "Container").unwrap();
     let target = ClassId(Symbol::from("::Hook"));
-    let scanned = hooked_include_position(class, &target, &app, &app.library_classes);
+    let scanned = hooked_include_position(class, &target, &app, ClassScope::from_slice(&app.library_classes));
     assert_eq!(scanned, Some(1));
     let _guard = install_lookup_indexes(&app);
-    assert_eq!(hooked_include_position(class, &target, &app, &app.library_classes), scanned);
+    assert_eq!(hooked_include_position(class, &target, &app, ClassScope::from_slice(&app.library_classes)), scanned);
     assert_eq!(output(emit_library_class_decls(&app)), uncached(|| output(emit_library_class_decls(&app))));
 }
 
@@ -405,7 +405,10 @@ fn installed_indexes_keep_the_app_and_models_slice_immutably_borrowed() {
             name: ClassId, constants: Vec<(String, ())>,
             ran: ClassBody,
         }
-        impl LibraryClass { fn calls(&self) -> std::iter::Empty<&()> { std::iter::empty() } }
+        impl LibraryClass {
+            fn calls(&self) -> std::iter::Empty<&()> { std::iter::empty() }
+            fn constants(&self) -> std::slice::Iter<'_, (String, ())> { self.constants.iter() }
+        }
         #[derive(Default)] struct App {
             models: Vec<Model>, controllers: Vec<Controller>, library_classes: Vec<LibraryClass>,
         }
@@ -456,15 +459,158 @@ fn namespace_prefix_set_reuses_original_algorithm_without_changing_shadowing() {
     app.library_classes = classes("module Outer::Catalog\n VALUE = 1\nend\nclass Catalog::Base\n def label; 1; end\nend\nclass Root::Leaf\n def label; 1; end\nend\n");
     app.library_classes.iter_mut().find(|c| c.name.0.as_str() == "Root::Leaf").unwrap().name = ClassId(Symbol::from("::Root::Leaf"));
     let names = ["ModelSpace", "ModelSpace::Record", "Model", "Outer", "Outer::Catalog", "Outer::Cat", "Catalog", "Catalog::Base", "Root", "Root::Leaf", "Missing"];
-    let expected = names.map(|name| declares_constant_path(name, &app, &app.library_classes));
-    let qualified = lexically_qualified("Catalog::Base", &["Outer"], &app, &app.library_classes);
+    let scope = ClassScope::from_slice(&app.library_classes);
+    let expected = names.map(|name| declares_constant_path(name, &app, scope));
+    let qualified = lexically_qualified("Catalog::Base", &["Outer"], &app, scope);
     assert_eq!(qualified, "::Catalog::Base");
     reset();
     let _guard = install_lookup_indexes(&app);
-    assert_eq!(names.map(|name| declares_constant_path(name, &app, &app.library_classes)), expected);
-    assert_eq!(lexically_qualified("Catalog::Base", &["Outer"], &app, &app.library_classes), qualified);
+    assert_eq!(names.map(|name| declares_constant_path(name, &app, scope)), expected);
+    assert_eq!(lexically_qualified("Catalog::Base", &["Outer"], &app, scope), qualified);
     assert_eq!(CONSTANT_PATH_BUILDS.get(), 1);
     assert_eq!(output(emit_library_class_decls(&app)), uncached(|| output(emit_library_class_decls(&app))));
+}
+
+#[test]
+fn shadowed_framework_superclass_is_rooted_unless_scope_declares_it() {
+    let mut app = models(1, false);
+    app.library_classes = classes(
+        "module Adapters\n  class ActiveRecord\n    class Model < ::ActiveRecord::Base\n    end\n  end\nend\n",
+    );
+    let scope = ClassScope::from_slice(&app.library_classes);
+    assert_eq!(
+        lexically_qualified("ActiveRecord::Base", &["Adapters", "ActiveRecord"], &app, scope),
+        "::ActiveRecord::Base"
+    );
+    assert_eq!(
+        lexically_qualified("ActiveRecord::Base", &["ActiveRecord"], &app, scope),
+        "ActiveRecord::Base"
+    );
+    let mut custom = models(1, false);
+    custom.library_classes = classes(
+        "module Adapters\n  class ActiveRecord\n    class Base\n    end\n    class Model < Base\n    end\n  end\nend\n",
+    );
+    let custom_scope = ClassScope::from_slice(&custom.library_classes);
+    assert_eq!(
+        lexically_qualified("ActiveRecord::Base", &["Adapters", "ActiveRecord"], &custom, custom_scope),
+        "ActiveRecord::Base"
+    );
+    let mut aliased = models(1, false);
+    aliased.library_classes = classes(
+        "module Custom\n  class Parent\n  end\nend\nmodule Adapters\n  module ActiveRecord\n    Base = Custom::Parent\n  end\n  class Child < ActiveRecord::Base\n  end\nend\n",
+    );
+    let aliased_scope = ClassScope::from_slice(&aliased.library_classes);
+    assert_eq!(
+        lexically_qualified("ActiveRecord::Base", &["Adapters"], &aliased, aliased_scope),
+        "ActiveRecord::Base"
+    );
+
+    let mut rooted_app = tree(&[
+        ("db/schema.rb", "ActiveRecord::Schema.define do\n create_table :widgets do |t|\n t.string :label\n end\nend\n"),
+        ("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\n self.abstract_class = true\nend\n"),
+        ("lib/adapters/active_record.rb", "module Adapters\n  module ActiveRecord\n    Base = External.parent\n  end\nend\n"),
+        ("lib/adapters/alias_child.rb", "module Adapters\n  class AliasChild < ActiveRecord::Base\n  end\nend\n"),
+        ("lib/adapters/action_mailer.rb", "module Adapters\n  module ActionMailer\n    Base = External.mailer\n  end\nend\n"),
+        ("lib/adapters/rooted_lib.rb", "module Adapters\n  class RootedLib < ::ActionMailer::Base\n  end\nend\n"),
+        ("app/models/adapters/rooted_model.rb", "module Adapters\n  class RootedModel < ::ActiveRecord::Base\n    class Inner\n    end\n  end\nend\n"),
+    ]);
+    let lowered_models = crate::lower::model_to_library::lower_models_to_library_classes(&rooted_app.models, &rooted_app.schema, Vec::new());
+    rooted_app.library_classes.extend(lowered_models);
+    let rooted_scope = ClassScope::from_slice(&rooted_app.library_classes);
+    assert!(outer_class_parent_rooted("Adapters::RootedLib", &rooted_app, rooted_scope));
+    assert!(!outer_class_parent_rooted("Adapters::AliasChild", &rooted_app, rooted_scope));
+    let emitted = output(emit_library_class_decls(&rooted_app));
+    let find_emitted = |path: &str| {
+        emitted
+            .iter()
+            .find(|(p, _)| p == path)
+            .map(|(_, s)| s.as_str())
+            .unwrap_or_else(|| panic!("missing {path} in {:?}", emitted.iter().map(|(p, _)| p).collect::<Vec<_>>()))
+    };
+    let alias_rb = find_emitted("app/models/adapters/alias_child.rb");
+    assert!(alias_rb.contains("class AliasChild < ActiveRecord::Base\n"), "{alias_rb}");
+    let rooted_lib_rb = find_emitted("app/models/adapters/rooted_lib.rb");
+    assert!(rooted_lib_rb.contains("class RootedLib < ::ActionMailer::Base\n"), "{rooted_lib_rb}");
+    let rooted_model_rb = find_emitted("app/models/adapters/rooted_model.rb");
+    assert!(rooted_model_rb.contains("class RootedModel < ::ActiveRecord::Base\n"), "{rooted_model_rb}");
+    let model_inner_rb = find_emitted("app/models/adapters/rooted_model/inner.rb");
+    assert!(model_inner_rb.contains("class RootedModel < ::ActiveRecord::Base\n"), "{model_inner_rb}");
+}
+
+#[test]
+fn class_scope_with_extra_keeps_base_indexes_hot_and_matches_combined_scan() {
+    let mut app = App::default();
+    let template = classes("class BaseItem\n VALUE = 1\n def run; nil; end\nend\n").remove(0);
+    app.library_classes = (0..100)
+        .map(|i| {
+            let mut lc = template.clone();
+            lc.name = ClassId(Symbol::from(format!("BaseItem{i}")));
+            lc
+        })
+        .collect();
+    let extras = classes(
+        "class FakeService\n  TOKEN = 1\nend\nclass FakeService::Connection\n  COPY = TOKEN\n  def connect; FakeService::TOKEN; end\nend\n",
+    );
+    let extra_refs: Vec<&LibraryClass> = extras.iter().collect();
+    let scope = ClassScope::with_extra(&app.library_classes, &extra_refs);
+
+    let mut combined = app.library_classes.clone();
+    combined.extend(extras.iter().cloned());
+    let resolve = |path: &Vec<String>, _: bool| Some(path.join("/"));
+
+    let expected_readers = uncached(|| constant_readers(&extras[0], &app, ClassScope::from_slice(&combined), &resolve));
+    let expected_emitted = uncached(|| {
+        emit_library_class_decl_with_synthesized_in(
+            &extras[1],
+            &app,
+            ClassScope::from_slice(&combined),
+            PathBuf::from("test/fake_service_connection_inner.rb"),
+            &[],
+        )
+    });
+
+    reset();
+    let _guard = install_lookup_indexes(&app);
+    let actual_readers = constant_readers(&extras[0], &app, scope, &resolve);
+    assert_eq!(actual_readers, expected_readers);
+    assert_eq!(READER_SCAN_VISITS.get(), extra_refs.len(), "should scan only extra classes, not base");
+    assert!(declares_constant_path("FakeService", &app, scope));
+    assert!(declares_constant_path("FakeService::Connection", &app, scope));
+    assert!(declares_constant_path("BaseItem0", &app, scope));
+    assert_eq!(CONSTANT_PATH_BUILDS.get(), 1);
+    let actual_emitted = emit_library_class_decl_with_synthesized_in(
+        &extras[1],
+        &app,
+        scope,
+        PathBuf::from("test/fake_service_connection_inner.rb"),
+        &[],
+    );
+    assert_eq!(actual_emitted.content, expected_emitted.content);
+    assert_eq!(READER_SCAN_VISITS.get(), extra_refs.len() * 2, "emit should only scan extra classes");
+}
+
+#[test]
+fn indexed_descendants_of_matches_uncached_chains_cycles_and_depth_limit() {
+    let mut app = App::default();
+    let mut src = String::from("class Root\nend\n");
+    let mut prev = "Root".to_string();
+    for i in 1..=35 {
+        let cur = format!("Level{i}");
+        src.push_str(&format!("class {cur} < {prev}\nend\n"));
+        prev = cur;
+    }
+    src.push_str("class CycleA < CycleB\nend\nclass CycleB < CycleA\nend\nclass Leaf\nend\n");
+    app.library_classes = classes(&src);
+    let _guard = install_lookup_indexes(&app);
+    for target in ["Root", "Level10", "CycleA", "Leaf", "Missing"] {
+        let (mut indexed, indexed_has) = descendants_of(target, &app, &app.library_classes);
+        let (mut scanned, scanned_has) = uncached(|| descendants_of(target, &app, &app.library_classes));
+        indexed.sort();
+        scanned.sort();
+        assert_eq!((&indexed, indexed_has), (&scanned, scanned_has), "target={target}");
+    }
+    let (root_desc, _) = descendants_of("Root", &app, &app.library_classes);
+    assert_eq!(root_desc.len(), 32, "depth-32 bound preserved");
 }
 
 #[test]

@@ -29,7 +29,7 @@ use crate::span::Span;
 /// A class-level `error_status` or `redirect_status` is read where the response is written, and the gem's own class stops the walk.
 pub(super) fn responders_with_behavior(classes: &[crate::dialect::LibraryClass]) -> crate::det::HashSet<String> {
     const BASE: &str = "ActionController::Responder";
-    let defines = |c: &crate::dialect::LibraryClass| c.methods.iter().any(|m| m.receiver == crate::dialect::MethodReceiver::Instance);
+    let defines = |c: &crate::dialect::LibraryClass| c.methods().any(|m| m.receiver == crate::dialect::MethodReceiver::Instance);
     classes
         .iter()
         .filter(|c| c.name.0.as_str() != BASE)
@@ -195,7 +195,7 @@ pub(crate) fn inherited<'a>(controller: &'a Controller, all: &'a [Controller]) -
 /// The methods a request to `controller` or a class below it can run; `None` when no routes are known.
 fn reached(controller: &Controller, chain: &[&Controller], all: &[Controller], routed: Option<&RoutedActions>) -> Option<crate::det::HashSet<Symbol>> {
     let routed = routed?;
-    let below = all.iter().filter(|c| super::ancestor_chain(c, all).iter().any(|p| p.name == controller.name));
+    let below = super::descendants(controller, all);
     let mut pending: Vec<Symbol> =
         std::iter::once(controller).chain(below).filter_map(|c| routed.get(&c.name)).flatten().cloned().collect();
     pending.extend(chain.iter().flat_map(|c| c.filters()).map(|f| f.target.clone()));

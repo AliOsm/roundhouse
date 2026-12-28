@@ -70,6 +70,10 @@ fn apply_spinel_relation_model_handle(scratch: &Path) {
             }
         }
     }
+    // Not the opt-in reopen for a key of several columns: a tree without such a model has none of it (`ship_composite_keys`).
+    for file in ["composite_key.rb", "composite_key.rbs"] {
+        std::fs::remove_file(scratch.join("runtime/active_record").join(file)).expect("the reopen is in runtime/ruby");
+    }
     let mut files = Vec::new();
     collect(&scratch.join("runtime"), scratch, &mut files);
     roundhouse::project::spinel_relation_model_handle(&mut files)
@@ -129,7 +133,8 @@ fn build_and_run(test_file: &Path, tag: &str) {
     for entry in std::fs::read_dir(runtime_ruby).expect("readdir runtime/ruby") {
         let entry = entry.expect("entry");
         let name = entry.file_name().to_string_lossy().into_owned();
-        if name == "test" {
+        // Nor the opt-in reopen for a mail's interceptors and observers, which few trees have (`apply_mail_hooks`).
+        if name == "test" || name == "action_mailer_hooks.rb" {
             continue;
         }
         if entry.path().is_dir() {
