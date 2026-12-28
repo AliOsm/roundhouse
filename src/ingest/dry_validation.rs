@@ -422,8 +422,6 @@ pub(super) fn lower_dry_validation(
         let Some((_, value)) = holder.constants_mut().find(|(_, value)| value.span == span) else { continue };
         let Some(mut instance) = parse_expr(&format!("::{class}.new")) else { continue };
         instance.span = span;
-        let top_level = value.cold().top_level;
-        crate::expr::ExprCold::update(&mut instance.cold, |cold| cold.top_level = top_level);
         *value = instance;
         for c in &mut classes {
             c.name = ClassId(Symbol::from(class.as_str()));

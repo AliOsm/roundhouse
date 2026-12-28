@@ -17034,8 +17034,8 @@ fn emit_library_class_decl_inner(
     // reading them) emit after the methods, which is where the source
     // had them. `emit_deferred_constants` renders that tail.
     let render_constants = |s: &mut String, which: &[&(Symbol, Expr)]| {
-        for (cname, value) in which.iter().copied() {
-            let own = !value.cold().top_level;
+        for constant @ (cname, value) in which.iter().copied() {
+            let own = !lc.hosts(constant);
             let scope = if own { "" } else { "::" };
             nested.borrow_mut().write_expr(s, depth, lc, value);
             let rendered = if own {

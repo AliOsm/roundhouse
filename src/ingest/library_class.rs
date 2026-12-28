@@ -1014,7 +1014,7 @@ fn ingest_library_classes_impl(
                     visibility::validate_data(body, file, &class.methods, &class.name)?;
                 }
                 admitted_data_values.insert(class.name.0.to_string(), statement.location().end_offset() as u32);
-                for (name, value) in class.constants().filter(|(_, value)| !value.cold().top_level) {
+                for (name, value) in class.own_constants() {
                     if !data_constant_value(value, &class, !file_values.contains(&value.span.start), &admitted_data_values) {
                         let err = IngestError::Unsupported { file: file.into(), message: "Data constant initializer is not a literal or a constructor call".into() };
                         super::error_site::note(&err, value.span.start as usize, value.span.end as usize);
@@ -1086,7 +1086,7 @@ fn ingest_library_classes_impl(
             return Ok(super::top_level_mixins::openings(&root, file, &[]));
         }
         let mut holder = file_constants_holder(file, &file_constants);
-        holder.ran.add_constants(file_constants);
+        holder.ran.host_constants(file_constants);
         return Ok(vec![holder]);
     }
     if !file_constants.is_empty() {
@@ -1098,10 +1098,7 @@ fn ingest_library_classes_impl(
         // or call time (invariant 6).
         super::file_constant_hoist::ensure_safe(file, &file_constants, &out, &factories)?;
         if let Some(host) = out.first_mut().or_else(|| factories.first_mut()) {
-            for (_, value) in &mut file_constants {
-                crate::expr::ExprCold::update(&mut value.cold, |cold| cold.top_level = true);
-            }
-            host.ran.add_constants(file_constants);
+            host.ran.host_constants(file_constants);
         }
     }
     if file_level {
@@ -1398,11 +1395,8 @@ fn data_class(statement: &ruby_prism::Node<'_>, scope: Option<&ClassId>, file: &
         }
     }
     let visibility = Visibility::resolve_data(body().as_ref(), file, &owner)?;
-    let DeclBody { includes, mut ran, methods, mut constants, mut unknown_calls, class_body_calls: _, class_attributes: _, noted: _, conditional_definitions } =
+    let DeclBody { includes, mut ran, methods, constants, mut unknown_calls, class_body_calls: _, class_attributes: _, noted: _, conditional_definitions } =
         walk_decl_body_with_visibility(body(), &owner, file, DeclBodyMode::Instance, &visibility)?;
-    for (_, value) in &mut constants {
-        crate::expr::ExprCold::update(&mut value.cold, |cold| cold.top_level = true);
-    }
     take_class_ivar_initializers(&mut unknown_calls).into_iter().for_each(|write| ran.take(write));
     for call in &mut unknown_calls {
         if matches!(&*call.node, ExprNode::Send { method, .. }
@@ -1411,6 +1405,7 @@ fn data_class(statement: &ruby_prism::Node<'_>, scope: Option<&ClassId>, file: &
         }
     }
     ran.take_walked(constants, includes, unknown_calls);
+    ran.host_all_constants();
     Ok(Some(LibraryClass {
          ran,
         methods,

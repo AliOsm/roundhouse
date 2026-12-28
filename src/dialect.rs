@@ -1452,26 +1452,27 @@ impl LibraryClass {
         self.ran.constants()
     }
 
-    /// Whether `value`, one of the class's constants, is only hosted here: Ruby writes it at the top level.
-    fn hosts(&self, value: &Expr) -> bool {
-        value.cold().top_level || self.is_file_constants()
-    }
-
     /// The constants that are the class's own (`Outer::LIMIT`), without the top-level ones it only hosts.
     pub fn own_constants(&self) -> impl DoubleEndedIterator<Item = &(Symbol, Expr)> + Clone + '_ {
-        self.constants().filter(|(_, value)| !self.hosts(value))
+        self.ran.own_constants()
     }
 
     /// The top-level constants (`::LIMIT`) the class only hosts.
     pub fn hosted_constants(&self) -> impl DoubleEndedIterator<Item = &(Symbol, Expr)> + Clone + '_ {
-        self.constants().filter(|(_, value)| self.hosts(value))
+        self.ran.hosted_constants()
+    }
+
+    /// Whether `constant`, one of [`LibraryClass::constants`], is a top-level one.
+    pub fn hosts(&self, constant: &(Symbol, Expr)) -> bool {
+        self.hosted_constants().any(|hosted| std::ptr::eq(hosted, constant))
     }
 
     /// Each constant's value by the full name Ruby gives it: `Outer::LIMIT` for the class's own, `LIMIT` for a
     /// top-level one it hosts.
     pub fn constants_by_full_name(&self) -> impl Iterator<Item = (String, &Expr)> + '_ {
-        self.constants().map(|(name, value)| {
-            let full = if self.hosts(value) { name.as_str().to_string() } else { format!("{}::{name}", self.name.0) };
+        self.constants().map(|constant| {
+            let (name, value) = constant;
+            let full = if self.hosts(constant) { name.as_str().to_string() } else { format!("{}::{name}", self.name.0) };
             (full, value)
         })
     }

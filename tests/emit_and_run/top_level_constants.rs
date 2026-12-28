@@ -122,6 +122,22 @@ fn a_files_alias_names_a_top_level_module() {
     );
 }
 
+#[test]
+fn a_dry_types_module_keeps_a_plain_constant_read_from_the_file() {
+    passes(
+        &[("app/services/types.rb", "LABEL = \"hello\"\nmodule Types\n  include Dry.Types()\n  TITLE = LABEL\nend\n")],
+        "raise Types::TITLE.inspect unless Types::TITLE == \"hello\"\n",
+    );
+}
+
+#[test]
+fn a_files_dry_schema_is_lowered() {
+    passes(
+        &[("app/services/check.rb", "class Check\n  def self.ok(input)\n    CHECKED.call(input).success?\n  end\nend\nCHECKED = Dry::Schema.Params do\n  required(:name).filled(:string)\nend\n")],
+        "raise \"schema\" unless Check.ok({ \"name\" => \"a\" }) && !Check.ok({ \"name\" => \"\" })\n",
+    );
+}
+
 // Compiled, a `::LIMIT` written in a class's body and another file's read of it answer the same.
 #[test]
 #[ignore = "requires the Spinel toolchain"]

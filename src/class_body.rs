@@ -37,6 +37,11 @@ pub struct BodyStatement {
 pub enum BodyItem {
     /// A constant's name and its value, held here and nowhere else.
     Constant((Symbol, Expr)),
+    /// The same of a top-level constant, which the class only hosts: the file
+    /// wrote it outside any class, or in the block of a file-level
+    /// `Data.define`, whose lexical scope is the top level. The class's own of
+    /// the same name is another constant, which code in the class finds first.
+    TopLevelConstant((Symbol, Expr)),
     /// A write to the class object's `@x` or to `@@x`. Held here and nowhere
     /// else.
     Variable(Expr),
@@ -77,7 +82,7 @@ impl BodyStatement {
     /// Where it is written.
     pub fn span(&self) -> Span {
         match &self.item {
-            BodyItem::Constant((_, expr)) | BodyItem::Variable(expr) | BodyItem::Call(expr) => expr.span,
+            BodyItem::Constant((_, expr)) | BodyItem::TopLevelConstant((_, expr)) | BodyItem::Variable(expr) | BodyItem::Call(expr) => expr.span,
             BodyItem::Include(include) => include.span,
             BodyItem::Listed { span, .. } | BodyItem::Dropped { span, .. } => *span,
         }
@@ -85,7 +90,7 @@ impl BodyStatement {
 
     pub fn step(&self) -> Option<MacroStep> {
         match &self.item {
-            BodyItem::Constant((_, expr)) | BodyItem::Variable(expr) | BodyItem::Call(expr) => expr.cold().macro_step,
+            BodyItem::Constant((_, expr)) | BodyItem::TopLevelConstant((_, expr)) | BodyItem::Variable(expr) | BodyItem::Call(expr) => expr.cold().macro_step,
             BodyItem::Include(_) => None,
             BodyItem::Listed { step, .. } | BodyItem::Dropped { step, .. } => *step,
         }
@@ -107,7 +112,7 @@ impl BodyStatement {
 
     fn constant(&self) -> Option<&(Symbol, Expr)> {
         match &self.item {
-            BodyItem::Constant(constant) => Some(constant),
+            BodyItem::Constant(constant) | BodyItem::TopLevelConstant(constant) => Some(constant),
             _ => None,
         }
     }
@@ -180,9 +185,18 @@ impl ClassBody {
         self.0.iter().filter_map(BodyStatement::constant)
     }
 
+    /// Those that are the class's own, and the top-level ones it only hosts.
+    pub fn own_constants(&self) -> impl DoubleEndedIterator<Item = &(Symbol, Expr)> + Clone {
+        self.0.iter().filter(|s| matches!(s.item, BodyItem::Constant(_))).filter_map(BodyStatement::constant)
+    }
+
+    pub fn hosted_constants(&self) -> impl DoubleEndedIterator<Item = &(Symbol, Expr)> + Clone {
+        self.0.iter().filter(|s| matches!(s.item, BodyItem::TopLevelConstant(_))).filter_map(BodyStatement::constant)
+    }
+
     pub fn constants_mut(&mut self) -> impl DoubleEndedIterator<Item = &mut (Symbol, Expr)> {
         self.0.iter_mut().filter_map(|s| match &mut s.item {
-            BodyItem::Constant(constant) => Some(constant),
+            BodyItem::Constant(constant) | BodyItem::TopLevelConstant(constant) => Some(constant),
             _ => None,
         })
     }
@@ -193,11 +207,15 @@ impl ClassBody {
     /// no source wrote is ahead of the body, whose statements may read it,
     /// behind those already there.
     pub fn add_constant(&mut self, name: Symbol, value: Expr) {
+        self.place_constant(BodyItem::Constant((name, value)));
+    }
+
+    fn place_constant(&mut self, item: BodyItem) {
+        let (BodyItem::Constant((_, value)) | BodyItem::TopLevelConstant((_, value))) = &item else { return };
         let (span, step) = (value.span, value.cold().macro_step);
-        let item = BodyItem::Constant((name, value));
         if is_generated(span) {
             // Past the place of one a pass dropped, too.
-            let made = |s: &&BodyStatement| matches!(s.item, BodyItem::Constant(_) | BodyItem::Dropped { .. }) && is_generated(s.span());
+            let made = |s: &&BodyStatement| (s.constant().is_some() || matches!(s.item, BodyItem::Dropped { .. })) && is_generated(s.span());
             let ahead = self.0.iter().take_while(made).count();
             return self.0.insert(ahead, BodyStatement { item, at: 0 });
         }
@@ -220,6 +238,20 @@ impl ClassBody {
 
     pub fn add_constants(&mut self, constants: impl IntoIterator<Item = (Symbol, Expr)>) {
         constants.into_iter().for_each(|(name, value)| self.add_constant(name, value));
+    }
+
+    /// The same for top-level constants the class is to host.
+    pub fn host_constants(&mut self, constants: impl IntoIterator<Item = (Symbol, Expr)>) {
+        constants.into_iter().for_each(|constant| self.place_constant(BodyItem::TopLevelConstant(constant)));
+    }
+
+    /// Every constant so far is a top-level one the class only hosts.
+    pub fn host_all_constants(&mut self) {
+        for statement in &mut self.0 {
+            if let BodyItem::Constant(constant) = &statement.item {
+                statement.item = BodyItem::TopLevelConstant(constant.clone());
+            }
+        }
     }
 
     /// A constant after all that ran, wherever it is written.
