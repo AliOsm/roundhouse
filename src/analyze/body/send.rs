@@ -1794,8 +1794,7 @@ impl<'a> BodyTyper<'a> {
         }
         let arg_count = args.len();
         let Some(last) = args.last_mut() else { return };
-        let ExprNode::Hash { kwargs, .. } = &mut *last.node else { return };
-        if !*kwargs {
+        if !matches!(&*last.node, ExprNode::Hash { kwargs: true, .. }) {
             return;
         }
         let Some(Ty::Class { id, .. }) = recv_ty else { return };
@@ -1858,7 +1857,10 @@ impl<'a> BodyTyper<'a> {
                 .iter()
                 .all(|p| matches!(p.kind, ParamKind::Required | ParamKind::Optional));
         if !has_keyword_params && last_kind_positional && last_ty_is_hash && lands_on_last {
-            *kwargs = false;
+            if let ExprNode::Hash { kwargs, .. } = &mut *last.node {
+                *kwargs = false;
+            }
+            last.decisions |= crate::expr::NORMALIZED_TRAILING_KWARGS;
         }
     }
 
