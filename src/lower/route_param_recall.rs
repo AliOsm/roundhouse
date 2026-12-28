@@ -52,6 +52,8 @@ struct Context<'a> {
     /// The named GET routes of each `controller#action`, as drawn.
     actions: &'a HashMap<String, Vec<String>>,
     provided: Vec<String>,
+    /// The ones of those a URL without the segment has as its query: not what `path_params:` holds.
+    queried: Vec<String>,
     recall: &'static str,
 }
 
@@ -227,6 +229,14 @@ pub fn apply_route_param_recall(app: &mut App) {
             _ => Vec::new(),
         }
     };
+    let queried = |name: &ClassId| -> Vec<String> {
+        match defaults.get(name) {
+            Some(UrlDefaults::Read { map, .. }) => {
+                map.iter().filter(|(key, entry)| matches!(entry, Entry::Plain(_)) && segments.contains(key)).map(|(key, _)| key.clone()).collect()
+            }
+            _ => Vec::new(),
+        }
+    };
     let models: HashSet<ClassId> = app.models.iter().map(|m| m.name.clone()).collect();
     let by_path: HashMap<String, ClassId> = app
         .controllers
@@ -240,6 +250,7 @@ pub fn apply_route_param_recall(app: &mut App) {
         let ctx = Context {
             actions: &actions,
             provided: provided(&controller.name),
+            queried: queried(&controller.name),
             recall: if overlaid.contains(&controller.name) { OVERLAY } else { "path_parameters" },
         };
         for action in controller.actions_mut() {
@@ -258,7 +269,7 @@ pub fn apply_route_param_recall(app: &mut App) {
         }
         let (dir, _) = super::view_to_library::split_view_name(view.name.as_str());
         let owner = by_path.get(dir).unwrap_or(&application);
-        let ctx = Context { actions: &actions, provided: provided(owner), recall: "path_parameters" };
+        let ctx = Context { actions: &actions, provided: provided(owner), queried: queried(owner), recall: "path_parameters" };
         if !ctx.provided.is_empty() {
             name_records(&mut view.body, &helpers, &models, &ctx, "_path");
         }
@@ -452,7 +463,7 @@ fn bind(helper: &Helper, args: &[Expr], ctx: &Context<'_>, span: Span) -> Option
     let count = helper.names.iter().filter(|n| n.as_str() != "format").count();
     let written = |n: &str| rest.iter().any(|(k, _)| matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == n));
     let query: Vec<(Expr, Expr)> = ctx
-        .provided
+        .queried
         .iter()
         .filter(|n| !helper.names.contains(n) && !written(n))
         .map(|n| (Expr::new(span, ExprNode::Lit { value: Literal::Sym { value: Symbol::from(n.as_str()) } }), recalled_if_any(n, ctx.recall, span)))
