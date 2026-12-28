@@ -1139,6 +1139,10 @@ impl<'a> Gems<'a> {
         if app.library_classes.iter().any(|c| c.methods.iter().any(|m| m.name.as_str() == "__deliver_through")) {
             calls.push((Target::Any, "__deliver_through".to_string()));
         }
+        if app.mail_hooks.wanted() {
+            calls.push((Target::Any, "__intercept".to_string()));
+            calls.push((Target::Any, "__observe".to_string()));
+        }
         // Then Rails finalizes the routes (`ActionDispatch::Routing::RouteSet.finalize_app!`), which a gem prepends to.
         if !app.gem_middlewares.is_empty() {
             calls.push((Target::Any, "finalize!".to_string()));

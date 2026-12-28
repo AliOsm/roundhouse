@@ -4075,6 +4075,11 @@ end
     let mut callback_constants = super::after_initialize::named_constants(&callbacks);
     callback_constants.extend(autoload_setup.pushed.iter().filter_map(|(_, namespace)| namespace.clone()));
     initializer_defined.extend(implicit_namespaces.iter().map(|name| super::autoload_setup::implicit_module(name)));
+    // A mail interceptor or observer written where it is registered: the registration names it, in no file of `app/`.
+    callback_constants.extend(initializer_defined.iter().filter(|c| super::mail_hooks::hears_of_mail(c)).map(|c| {
+        let name = c.name.0.as_str();
+        name.split("::").next().unwrap_or(name).to_string()
+    }));
     let class_evals_taken = keep_initializer_defined(&mut app, dir, &sources, &gem_mounts, initializer_defined, &initializer_mixed_in, class_eval_openings, &callback_constants);
     // `self.queue_adapter =` on ApplicationJob (see `App::queue_adapter`).
     apply_application_job_queue_adapter(&mut app);
@@ -4671,6 +4676,7 @@ end
     crate::lower::known_super_forwarding::restate(&mut app);
     // After the controllers and views are in: their bodies read framework settings too.
     lift_read_framework_settings(vfs, dir, &mut app);
+    super::mail_hooks::carry(vfs, dir, &path_gems, &mut app);
     // After every body is in: a `config_for` call anywhere names a file.
     super::config_for::lift(vfs, dir, &mut app);
     collect_binary_assets(vfs, dir, &mut app);
@@ -18423,7 +18429,7 @@ pub(super) enum TimeFormatSource {
 fn lift_read_framework_settings<V: Vfs + ?Sized>(vfs: &V, dir: &Path, app: &mut App) {
     let mut reads = framework_config_reads(app);
     // Not only what the app's bodies read: ActionMailer's delivery reads these for each mail (runtime/ruby/action_mailer.rb).
-    for leaf in ["delivery_method", "smtp_settings", "raise_delivery_errors", "perform_deliveries"] {
+    for leaf in ["delivery_method", "smtp_settings", "raise_delivery_errors", "perform_deliveries", "interceptors", "observers"] {
         reads.insert(("action_mailer".to_string(), leaf.to_string()));
     }
     let application_rb = dir.join("config/application.rb");

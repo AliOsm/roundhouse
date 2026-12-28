@@ -258,6 +258,9 @@ pub struct App {
     /// The insertions it could not read, reported by analyze.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub gem_middleware_refusals: Vec<crate::diagnostic::Diagnostic>,
+    /// The classes ActionMailer's `register_interceptor` and `register_observer` name (`ingest::mail_hooks`).
+    #[serde(default, skip_serializing_if = "crate::ingest::mail_hooks::MailHooks::is_empty")]
+    pub mail_hooks: crate::ingest::mail_hooks::MailHooks,
     /// A def hoisted out of a concern's `included do` that a module the same block includes also defines.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub included_hoist_conflicts: Vec<crate::diagnostic::Diagnostic>,
@@ -1830,6 +1833,7 @@ impl App {
             shard_resolver_source: None,
             config_ru_url_map: None,
             gem_middleware_refusals: Vec::new(),
+            mail_hooks: Default::default(),
             included_hoist_conflicts: Vec::new(),
             superclass_refusals: Vec::new(),
             current_attribute_refusals: Vec::new(),

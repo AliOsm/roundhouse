@@ -247,6 +247,7 @@ fn tiny_blog_round_trips() {
         rack_env_writes: Default::default(),
         app_outermost_middlewares: vec!["OuterGate".to_string(), "InnerGate".to_string()],
         gem_middleware_refusals: Vec::new(),
+        mail_hooks: Default::default(),
         included_hoist_conflicts: Vec::new(),
         superclass_refusals: Vec::new(),
         gem_route_gaps: Vec::new(),

@@ -967,7 +967,8 @@ fn generated_methods(
     // asks the mailer that built the mail); a `throw :abort` in one stops
     // the delivery, which answers nil.
     let delivering: Vec<&Callback> = chain.iter().filter(|c| c.deliver).collect();
-    if !delivering.is_empty() {
+    // Nor without callbacks when an interceptor or observer may raise: Rails offers its error to the handlers too.
+    if !delivering.is_empty() || (app.mail_hooks.wanted() && !handlers.is_empty()) {
         let resolved = resolve(&delivering, &callable)?;
         let body = nested(&resolved, "__delivered = __mail.__push", 6);
         let rescue = if handlers.is_empty() { "" } else { "  rescue => __error\n    raise unless __rescue(__error)\n    nil\n" };

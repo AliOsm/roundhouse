@@ -1670,7 +1670,9 @@ fn every_runtime_method_body_concretely_typed() {
     // Together: 1595.
     // MEASURED 1613 with the condition's `records` and its two columns (relation.rb), +18: a list's members are records, keys or nil.
     // MEASURED 1616 with `_within_bytes` (+3, active_record/connection.rb): what a save checks is the column's own value, an enum's included.
-    const CEILING: usize = 1616;
+    // MEASURED 1667 with a mail's interceptors and observers (+51, action_mailer_hooks.rb): an interceptor writes an address, a
+    // subject or a header as a String, a list, nil or any value Mail takes.
+    const CEILING: usize = 1667;
     assert!(
         total_gradual <= CEILING,
         "{total_gradual} Ty::Untyped sites exceeds ceiling of {CEILING}"
