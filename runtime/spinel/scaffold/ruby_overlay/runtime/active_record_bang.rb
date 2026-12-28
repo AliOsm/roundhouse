@@ -3640,6 +3640,23 @@ module ActiveRecord
     end
   end
 
+  # `db_cruby.rb` and `db_jruby.rb` define `Db.active_db_pool` / `active_db_pool=`,
+  # while `db_pg.rb` (shared with Spinel) does not; provide the Fiber/Thread-scoped
+  # fallback on CRuby so PostgreSQL trees can call `Db.active_db_pool` without
+  # `NoMethodError` in `SecondaryPoolClassMethods` and `raw_connection`.
+  if defined?(::Db) && !::Db.respond_to?(:active_db_pool)
+    module ::Db
+      def self.active_db_pool
+        held = Fiber[:rh_active_db_pool]
+        held && held[0].equal?(Thread.current) ? held[1] : nil
+      end
+
+      def self.active_db_pool=(pool)
+        Fiber[:rh_active_db_pool] = pool.nil? ? nil : [Thread.current, pool].freeze
+      end
+    end
+  end
+
   class RawConnection
     def initialize(pool = nil)
       @pool = pool
