@@ -44,6 +44,7 @@ pub(crate) use body::{ConstResolver, ConstResolverTask, definition_index, has_am
 pub use body::DefinitionIndex;
 pub use body::PreparedConstResolver;
 pub mod async_color;
+mod attr_writes;
 pub mod attribution;
 pub mod preload;
 pub mod block_refine;
@@ -2427,6 +2428,7 @@ impl Analyzer {
 
         self.publish_sidecar_untyped(app);
         self.stamp_inferred_method_signatures(app);
+        app.missing_attribute_writers = attr_writes::diagnose(app, &self.classes);
         self.report_fixpoint_checks(app);
     }
 

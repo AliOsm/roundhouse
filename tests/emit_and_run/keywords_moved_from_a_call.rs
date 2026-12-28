@@ -137,3 +137,43 @@ fn keywords_moved_from_a_call_answer_as_rails_does() {
         .run_test("test/controllers/moved_keywords_controller_test.rb")
         .assert_passes();
 }
+
+/// `try` with a block is the runtime's own `Object#try`, not the lowered call: the keywords reach the method as
+/// keywords, and a Hash in braces stays a Hash.
+#[test]
+fn a_try_with_a_block_hands_the_keywords_over() {
+    emit_and_run::real_blog()
+        .write(
+            "app/models/caller_of_blocks.rb",
+            r#"class CallerOfBlocks
+  def pair(a, k: 1) = yield(a, k)
+  def all(*args, **opts) = yield(args, opts)
+  def hash(given) = yield(given)
+
+  def self.answers
+    it = new
+    opts = { k: 5 }
+    [
+      it.try(:pair, 1, k: 2) { |a, k| [a, k] },
+      it.try(:pair, 1) { |a, k| [a, k] },
+      it.try(:pair, 1, **opts) { |a, k| [a, k] },
+      it.try!(:pair, 1, k: 3) { |a, k| [a, k] },
+      it.try(:all, 1, { k: 2 }) { |args, given| [args, given] },
+      it.try(:hash, { k: 2 }) { |given| given },
+      it.try(:hash, k: 2) { |given| given },
+      it.try(:missing, k: 2) { |given| given },
+      nil.try(:pair, 1, k: 2) { |a, k| [a, k] }
+    ]
+  end
+end
+"#,
+        )
+        .run_ruby(
+            r#"
+got = CallerOfBlocks.answers
+want = [[1, 2], [1, 1], [1, 5], [1, 3], [[1, { k: 2 }], {}], { k: 2 }, { k: 2 }, nil, nil]
+raise got.inspect unless got == want
+"#,
+        )
+        .assert_passes();
+}

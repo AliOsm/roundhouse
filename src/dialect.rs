@@ -123,6 +123,11 @@ pub struct Model {
     #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
     pub attribute_defaults: IndexMap<Symbol, crate::expr::Expr>,
 
+    /// The association a subclass declares with a `dependent:` (`ingest::sti_validations`), and the test its records pass:
+    /// the model has it for all, but another's row of the same number is not the record's to destroy.
+    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    pub dependent_guards: IndexMap<Symbol, crate::expr::Expr>,
+
     /// `mattr_*` / `cattr_*` seeds lowered into
     /// `LibraryClass::ran` as `@@attr = <expr>`.
     /// Plain (no `default:`) declarations store `nil` so first read
@@ -676,6 +681,9 @@ pub enum Association {
         /// matching Rails for a has_one.
         #[serde(default, skip_serializing_if = "is_false")]
         validate: bool,
+        /// `validate: false`, its own or a `with_options` block's: not the option left out, which `autosave: true` turns on.
+        #[serde(default, skip_serializing_if = "is_false")]
+        unvalidated: bool,
         /// `primary_key: :source_id` — the OWNER column the foreign key
         /// matches (Rails' `join_primary_key`). `None` means the owner's
         /// own key, `id`. Every reader of this association must go

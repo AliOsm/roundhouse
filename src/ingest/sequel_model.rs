@@ -83,6 +83,7 @@ pub fn ingest_sequel_model(
 
     let class_loc = class.location();
     Ok(Some(Model {
+        dependent_guards: Default::default(),
         name: owner,
         // The emitted app runs on the AR-shaped framework runtime;
         // `Sequel::Model` plays the role `ApplicationRecord` does there.
@@ -279,6 +280,7 @@ fn parse_sequel_association(
             scope: None,
             autosave: false,
             validate: false,
+            unvalidated: false,
             primary_key: None,
             inverse_of: None,
         },

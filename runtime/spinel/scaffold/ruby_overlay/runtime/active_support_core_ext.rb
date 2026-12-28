@@ -779,6 +779,9 @@ unless Object.method_defined?(:try)
         public_send(*args, &block)
       end
     end
+
+    # Not `(*args, **opts, &block)`: a trailing Hash the caller wrote with braces has to stay one.
+    ruby2_keywords :try, :try!
   end
 
   class Object

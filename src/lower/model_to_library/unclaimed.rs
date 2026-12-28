@@ -560,6 +560,7 @@ mod tests {
 
     fn model(body: Vec<Expr>) -> Model {
         Model {
+            dependent_guards: Default::default(),
             name: crate::ident::ClassId(Symbol::from("Article")),
             parent: None,
             parent_span: Default::default(),
