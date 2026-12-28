@@ -83,22 +83,45 @@ fn seat_optional_segments(app: &mut App) {
         })
         .collect();
     // A module's method, or a view's helper, runs for whichever controller includes it.
+    let none: HashSet<String> = HashSet::default();
     let any: HashSet<String> = given.values().flatten().cloned().collect();
     let seat = |body: &mut Expr, given: &HashSet<String>| {
         name_format(body, &counts);
         seat(body, &orders, given);
     };
     super::for_each_owned_hook_body(app, &mut |class, body| seat(body, class.and_then(|c| given.get(c)).unwrap_or(&any)));
+    let by_path = controllers_by_path(app);
+    let application = given.get(&ClassId(Symbol::from("ApplicationController"))).unwrap_or(&none);
     for view in &mut app.views {
-        seat(&mut view.body, &any);
+        let (dir, _) = super::view_to_library::split_view_name(view.name.as_str());
+        seat(&mut view.body, by_path.get(dir).and_then(|owner| given.get(owner)).unwrap_or(application));
     }
     super::for_each_test_body(app, &mut |body| seat(body, &HashSet::default()));
+}
+
+/// Each controller by the directory of its views.
+fn controllers_by_path(app: &App) -> HashMap<String, ClassId> {
+    app.controllers
+        .iter()
+        .filter_map(|c| {
+            let stem = c.name.0.as_str().strip_suffix("Controller")?;
+            Some((crate::naming::underscore(stem), c.name.clone()))
+        })
+        .collect()
+}
+
+/// Whether a call on `recv` is a route helper's: the class's own, or `Rails.application.routes.url_helpers`'.
+fn names_a_route(recv: Option<&Expr>) -> bool {
+    recv.is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef) || matches!(&*r.node, ExprNode::Send { method, .. } if method.as_str() == "url_helpers"))
 }
 
 /// `item_path(1, :json)`: what follows the segments is the format, which the helper takes by name.
 fn name_format(expr: &mut Expr, counts: &HashMap<String, usize>) {
     expr.node.for_each_child_mut(&mut |c| name_format(c, counts));
-    let ExprNode::Send { method, args, block: None, .. } = &mut *expr.node else { return };
+    let ExprNode::Send { recv, method, args, block: None, .. } = &mut *expr.node else { return };
+    if !names_a_route(recv.as_ref()) {
+        return;
+    }
     let Some(&count) = counts.get(method.as_str()) else { return };
     let options = args.last().is_some_and(|a| matches!(&*a.node, ExprNode::Hash { kwargs: true, .. }));
     if args.len() != count + 1 + usize::from(options)
@@ -124,7 +147,10 @@ struct Order {
 fn seat(expr: &mut Expr, orders: &HashMap<String, Order>, given: &HashSet<String>) {
     expr.node.for_each_child_mut(&mut |c| seat(c, orders, given));
     let span = expr.span;
-    let ExprNode::Send { method, args, block: None, .. } = &mut *expr.node else { return };
+    let ExprNode::Send { recv, method, args, block: None, .. } = &mut *expr.node else { return };
+    if !names_a_route(recv.as_ref()) {
+        return;
+    }
     let Some(seated) = orders.get(method.as_str()).and_then(|order| seated(order, args, given, span)) else { return };
     *args = seated;
 }
@@ -238,14 +264,7 @@ pub fn apply_route_param_recall(app: &mut App) {
         }
     };
     let models: HashSet<ClassId> = app.models.iter().map(|m| m.name.clone()).collect();
-    let by_path: HashMap<String, ClassId> = app
-        .controllers
-        .iter()
-        .filter_map(|c| {
-            let stem = c.name.0.as_str().strip_suffix("Controller")?;
-            Some((crate::naming::underscore(stem), c.name.clone()))
-        })
-        .collect();
+    let by_path = controllers_by_path(app);
     for controller in &mut app.controllers {
         let ctx = Context {
             actions: &actions,
