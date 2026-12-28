@@ -177,6 +177,21 @@ pub(super) fn emit_array(elements: &[Expr], ty: Option<&crate::ty::Ty>) -> Strin
     } else {
         None
     };
+    render_array(elements, ty, return_elem_ty, &emit_expr)
+}
+
+/// Generic arguments own their strings, including inside nested arrays.
+/// Share the normal array renderer for optional and mixed elements.
+pub(super) fn emit_owned_array(elements: &[Expr], ty: Option<&crate::ty::Ty>, param: &crate::ty::Ty) -> String {
+    render_array(elements, ty, None, &|e| coerce_arg_for_param_ty(e, param))
+}
+
+fn render_array(
+    elements: &[Expr],
+    ty: Option<&crate::ty::Ty>,
+    return_elem_ty: Option<crate::ty::Ty>,
+    render: &dyn Fn(&Expr) -> String,
+) -> String {
     // Not the bare elements: `vec!` takes one Rust type
     if return_elem_ty.is_none() && let Some(crate::ty::Ty::Array { elem }) = ty {
         if matches!(&**elem, crate::ty::Ty::Union { .. }) && super::super::ty::rust_value_shaped(elem) {
@@ -191,7 +206,7 @@ pub(super) fn emit_array(elements: &[Expr], ty: Option<&crate::ty::Ty>) -> Strin
                     _ if is_nil(e) => "None".to_string(),
                     Some(t) if super::util::is_option_ty(t) => emit_expr(e),
                     Some(t) if t.is_stringish() => format!("Some(({}).to_string())", emit_expr(e)),
-                    _ => format!("Some({})", emit_expr(e)),
+                    _ => format!("Some({})", render(e)),
                 })
                 .collect();
             return format!("vec![{}]", items.join(", "));
@@ -221,7 +236,7 @@ pub(super) fn emit_array(elements: &[Expr], ty: Option<&crate::ty::Ty>) -> Strin
                     return coerce_arg_for_param_ty(e, ty);
                 }
             }
-            let raw = emit_expr(e);
+            let raw = render(e);
             if coerce_to_string_elem
                 && matches!(
                     &*e.node,

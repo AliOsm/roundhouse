@@ -3654,6 +3654,15 @@ impl<'a> BodyTyper<'a> {
                     for a in args.iter_mut() {
                         self.analyze_expr(a, ctx);
                     }
+                    // Generic factories need the arguments inferred from
+                    // initialize. Keep late binding for ordinary factories.
+                    if method.as_str() == "new"
+                        && let Some(Ty::Class { id, args: params }) = &recv_ty
+                        && params.is_empty()
+                        && let Some(applied) = self.generic_instance_type(id, args)
+                    {
+                        return applied;
+                    }
                     return Ty::SelfInstance;
                 }
                 for a in args.iter_mut() {
@@ -10029,6 +10038,12 @@ impl BodyTyper<'_> {
             next = class.parent.as_ref();
         }
         false
+    }
+
+    fn generic_instance_type(&self, id: &crate::ident::ClassId, args: &[Expr]) -> Option<Ty> {
+        self.classes().get(id)?
+            .instance_methods.get(&Symbol::from("initialize"))?
+            .constructed_type(id, args)
     }
 
     fn has_declared_constructor(&self, ty: Option<&Ty>) -> bool {

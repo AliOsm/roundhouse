@@ -32,6 +32,10 @@ class Consumer
     Box.new(["left", "right"]).value
   end
 
+  def self.optional_numbers
+    Box.new([1, nil]).value
+  end
+
   def self.text
     Box.new("hello").value
   end
@@ -53,6 +57,7 @@ end
 class Consumer
   def self.number: () -> Integer
   def self.labels: () -> Array[String]
+  def self.optional_numbers: () -> Array[Integer?]
   def self.text: () -> String
   def self.article: (Article article) -> Article
 end
@@ -98,6 +103,7 @@ fn constructor_infers_independent_arguments() {
             "number" => "Integer",
             "text" => "String",
             "labels" => "Array[String]",
+            "optional_numbers" => "Array[Integer?]",
             "article" => "Article",
             _ => unreachable!(),
         };
@@ -170,6 +176,7 @@ fn main() {
     let article: Article = Box::new(Article { id: 7 }).value();
     assert_eq!(article.id, 7);
     assert_eq!(Consumer::labels(), ["left", "right"]);
+    assert_eq!(Consumer::optional_numbers(), [Some(1), None]);
     assert_eq!(Consumer::number(), 42);
     assert_eq!(Consumer::text(), "hello");
     assert_eq!(Consumer::article(article).id, 7);
@@ -188,6 +195,24 @@ fn main() {
 fn kotlin_box_runs() {
     let dir = scratch::dir("kotlin-box");
     let (_, mut kt) = generated();
+    let guarded = parse_library_with_rbs(
+        br#"
+class Guarded
+  def initialize(item)
+    @value = item
+  end
+  def value
+    @value
+  end
+  def required
+    if @value.nil? then "" else @value end
+  end
+end
+"#,
+        "class Guarded\n  def initialize: (String? item) -> void\n  def value: () -> String?\n  def required: () -> String\nend",
+        "guarded.rb",
+    ).unwrap();
+    kt.push_str(&kotlin::emit_library_class_result(&guarded[0]).unwrap());
     kt.push_str(
         r#"
 class Article(val id: Long)
@@ -200,6 +225,9 @@ fun main() {
     val same: Article = Box(article).value()
     check(same === article)
     check(Consumer.labels() == listOf("left", "right"))
+    check(Consumer.optionalNumbers() == listOf(1L, null))
+    check(Guarded(null).required() == "")
+    check(Guarded("ok").required() == "ok")
     check(Consumer.number() == 42L)
     check(Consumer.text() == "hello")
     check(Consumer.article(article) === article)
@@ -268,6 +296,16 @@ fn application_sidecar_supplies_the_generic_library_and_model_call() {
         caller.contains("def self.boxed:") && !caller.contains("Box["),
         "{caller}"
     );
+    let models = roundhouse::emit::ruby::emit_lowered_models(&app);
+    let standalone = &models
+        .iter()
+        .find(|f| f.path.ends_with("article.rbs"))
+        .unwrap()
+        .content;
+    assert!(
+        standalone.contains("def self.boxed:") && !standalone.contains("Box["),
+        "{standalone}"
+    );
     // Both TypeScript backends already emitted the unparameterized
     // class. Parsing its binder must preserve the gradual field type.
     for target in [BuildTarget::Typescript, BuildTarget::TypescriptWorker] {
@@ -328,6 +366,12 @@ fn constructors_reserve_trailing_arguments_and_match_nullable_patterns() {
         ),
         ("?String label, T value", "label = nil, value", "42"),
         ("T? value", "value", "42"),
+        (
+            "?String label, T value, tag: Integer",
+            "label = nil, value, tag:",
+            "42, tag: 0",
+        ),
+        ("Hash[Symbol, T] value", "value", "{tag: 42}"),
     ] {
         let source = format!(
             "class Holder\n def initialize({params})\n @value = value\n end\nend\nclass Use\n def self.run\n Holder.new({args})\n end\nend"
@@ -414,4 +458,34 @@ end
         panic!("expected lambda")
     };
     assert_eq!(body.ty, Some(Ty::Int));
+}
+
+#[test]
+fn splats_do_not_bind_the_entire_array_as_one_argument() {
+    for (param, signature) in [("value", "T value"), ("*items", "*T items")] {
+        let src = format!(
+            "class Holder\n def initialize({param})\n end\nend\nclass Use\n def self.run\n Holder.new(*[42])\n end\nend"
+        );
+        let sig = format!(
+            "class Holder[T]\n def initialize: ({signature}) -> void\nend\nclass Use\n def self.run: () -> Holder\nend"
+        );
+        let classes = parse_library_with_rbs(src.as_bytes(), &sig, "splat.rb").unwrap();
+        assert_eq!(
+            print_ty(classes[1].methods[0].body.ty.as_ref().unwrap()),
+            "Holder",
+            "{signature}"
+        );
+    }
+}
+
+#[test]
+fn generic_mixed_arrays_use_the_same_value_boxing_as_other_arrays() {
+    let source = std::str::from_utf8(SOURCE)
+        .unwrap()
+        .replace("[1, nil]", r#"[1, "two"]"#);
+    let sig = SIG.replace("Array[Integer?]", "Array[untyped]");
+    let classes = parse_library_with_rbs(source.as_bytes(), &sig, "mixed.rb").unwrap();
+    let rs = rust::emit_library_classes(&classes).unwrap();
+    let line = rs.lines().find(|line| line.contains("two")).unwrap();
+    assert!(line.matches("Value::").count() >= 2, "{line}");
 }

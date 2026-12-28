@@ -151,7 +151,9 @@ fn nonnull_read(name: String) -> String {
 /// it names a known instance property — else `None`.
 fn read_prop_name(e: &Expr) -> Option<String> {
     let name = match &*e.node {
-        ExprNode::Ivar { name } => camel(name.as_str()),
+        // An explicit @field always reads storage, even when a sibling
+        // method with that name requires parentheses on a self send.
+        ExprNode::Ivar { name } => return Some(camel(name.as_str())),
         ExprNode::Var { name, .. } => camel(name.as_str()),
         // An accessor read lowers to a zero-arg (implicit-)self send.
         ExprNode::Send { recv, method, args, .. }

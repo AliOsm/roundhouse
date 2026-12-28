@@ -352,12 +352,6 @@ pub fn emit_library_class(lc: &LibraryClass) -> String {
     out.push_str(&header);
     out.push_str(" {\n");
 
-    // Properties. Constructor-param-backed properties are assigned in the
-    // `init` block, so they need no initializer (and a non-null type like
-    // `Base` can't be defaulted to null anyway).
-    let ctor_param_names: crate::det::HashSet<String> = init
-        .map(|m| m.params.iter().map(|p| camel(p.name.as_str())).collect())
-        .unwrap_or_default();
     // A generic property needs definite assignment in init. Its name
     // need not match the argument (e.g. @value = item).
     let mut assigned = HashSet::default();
@@ -372,6 +366,13 @@ pub fn emit_library_class(lc: &LibraryClass) -> String {
             }
         }
     }
+
+    // Properties. Constructor-param-backed properties are assigned in the
+    // `init` block, so they need no initializer (and a non-null type like
+    // `Base` can't be defaulted to null anyway).
+    let ctor_param_names: crate::det::HashSet<String> = init
+        .map(|m| m.params.iter().map(|p| camel(p.name.as_str())).collect())
+        .unwrap_or_default();
     let taken = |n: &str| accessor_taken(&class_name, &lc.methods, n);
     for (n, ty) in &prop_types {
         if inherited_props.contains(n) && !ctor_param_names.contains(n) {

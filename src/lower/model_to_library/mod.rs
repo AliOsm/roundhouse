@@ -314,21 +314,30 @@ pub(crate) fn lower_with_generic_classes(
     let typer = crate::analyze::BodyTyper::new(&registry);
     for class in &mut libraries {
         let Some(binder) = class.class_params().cloned() else { continue };
-        let mut ivars = HashMap::default();
+        let mut instance_ivars = HashMap::default();
+        let mut class_ivars = HashMap::default();
         for method in &class.methods {
-            crate::analyze::extract_ivar_assignments(&method.body, &mut ivars);
+            let bindings = match method.receiver {
+                MethodReceiver::Class => &mut class_ivars,
+                MethodReceiver::Instance => &mut instance_ivars,
+            };
+            crate::analyze::extract_ivar_assignments(&method.body, bindings);
         }
+        let instance_ty = binder.instance_type();
+        let class_ty = Ty::Class { id: class.name.clone(), args: Default::default() };
         for method in &mut class.methods {
             let mut ctx = crate::analyze::Ctx::default();
-            ctx.self_ty = Some(Ty::Class {
-                id: class.name.clone(),
-                args: (0..binder.names.len()).map(|index| Ty::TypeParam {
-                    binder: binder.clone(), index,
-                }).collect(),
-            });
             ctx.class_side = method.receiver == MethodReceiver::Class;
             ctx.instance_body = !ctx.class_side;
             ctx.annotate_self_dispatch = true;
+            // A factory calls new on the unparameterized class. Only
+            // instances inherit the class binder and initializer writes.
+            let (receiver, ivars) = if ctx.class_side {
+                (&class_ty, &class_ivars)
+            } else {
+                (&instance_ty, &instance_ivars)
+            };
+            ctx.self_ty = Some(receiver.clone());
             ctx.ivar_bindings = ivars.clone();
             if let Some(Ty::Fn(sig)) = &method.signature {
                 for (p, t) in method.params.iter().zip(&sig.params) {
@@ -4951,6 +4960,51 @@ pub(crate) fn nullable_column_names(table: Option<&Table>) -> Vec<Symbol> {
 mod tests {
     use super::*;
     use std::{collections::HashMap, path::PathBuf};
+
+    #[test]
+    fn generic_factories_and_instance_methods_have_separate_receivers() {
+        let source = br#"
+class Box
+  def initialize(item)
+    @value = item
+  end
+  def value
+    @value
+  end
+  def self.label
+    @value = "label"
+  end
+  def self.make
+    new(42)
+  end
+  def self.wrap
+    self.new("wrapped")
+  end
+end
+"#;
+        let rbs = r#"
+class Box[T]
+  def initialize: (T item) -> void
+  def value: () -> T
+  def self.label: () -> String
+  def self.make: () -> Box[Integer]
+  def self.wrap: () -> Box[String]
+end
+"#;
+        let mut app = crate::App::new();
+        app.rbs_signatures = crate::rbs::parse_app_signatures(rbs).unwrap();
+        app.library_classes = crate::runtime_src::parse_library_with_rbs(source, rbs, "box.rb").unwrap();
+        let specs = crate::lower::controller_to_library::params::collect_specs(&[]);
+        let (classes, _) = lower_with_generic_classes(&app, vec![], &specs);
+        let class = classes.iter().find(|c| c.name.0.as_str() == "Box").unwrap();
+        let body = |name: &str| {
+            let method = class.methods.iter().find(|m| m.name.as_str() == name).unwrap();
+            method.body.ty.as_ref().unwrap()
+        };
+        assert!(matches!(body("value"), Ty::TypeParam { .. }), "{:?}", body("value"));
+        assert_eq!(crate::rbs::print_ty(body("make")), "Box[Integer]");
+        assert_eq!(crate::rbs::print_ty(body("wrap")), "Box[String]");
+    }
 
     /// The held column's `@<col>` reads become reader calls in instance
     /// methods only; a class method's `@<col>` is the class's own state.

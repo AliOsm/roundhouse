@@ -3436,9 +3436,7 @@ impl<'a> BodyTyper<'a> {
                     return ty;
                 }
                 if method.as_str() == "new" && args.is_empty()
-                    && let Some(init) = self.classes().get(id)
-                        .and_then(|c| c.instance_methods.get(&Symbol::from("initialize")))
-                    && let Some(applied) = init.constructed_type(id, call_args)
+                    && let Some(applied) = self.generic_instance_type(id, call_args)
                 {
                     return applied;
                 }

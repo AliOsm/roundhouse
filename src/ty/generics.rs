@@ -14,6 +14,20 @@ impl LibraryClass {
     }
 }
 
+impl ClassParams {
+    pub(crate) fn instance_type(self: &Arc<Self>) -> Ty {
+        Ty::Class {
+            id: self.owner.clone(),
+            args: (0..self.names.len())
+                .map(|index| Ty::TypeParam {
+                    binder: self.clone(),
+                    index,
+                })
+                .collect(),
+        }
+    }
+}
+
 impl Ty {
     pub(crate) fn class_binder(&self, owner: &ClassId) -> Option<&Arc<ClassParams>> {
         let find = |ty| Ty::class_binder(ty, owner);
@@ -42,8 +56,34 @@ impl Ty {
     pub(crate) fn constructed_type(&self, owner: &ClassId, args: &[crate::Expr]) -> Option<Ty> {
         let Ty::Fn(sig) = self else { return None };
         let binder = self.class_binder(owner)?;
-        let mut slots = vec![None; binder.names.len()];
+        use crate::expr::ExprNode;
+        // An unexpanded splat has the type of the whole collection. It
+        // cannot be matched to a single positional parameter.
+        if args.iter().any(|a| {
+            matches!(
+                &*a.node,
+                ExprNode::Splat { .. } | ExprNode::KeywordSplat { .. }
+            )
+        }) {
+            return None;
+        }
         use super::ParamKind;
+        // A trailing keyword hash is positional when the constructor
+        // has no keyword parameters, as for Box.new(key: value).
+        let accepts_keywords = sig
+            .params
+            .iter()
+            .any(|p| matches!(p.kind, ParamKind::Keyword { .. } | ParamKind::KeywordRest));
+        let args = match args.split_last() {
+            Some((last, positional))
+                if accepts_keywords
+                    && matches!(&*last.node, ExprNode::Hash { kwargs: true, .. }) =>
+            {
+                positional
+            }
+            _ => args,
+        };
+        let mut slots = vec![None; binder.names.len()];
         // Reserve trailing required arguments before consuming an optional
         // or a splat. Keyword parameters have no positional slot.
         let mut next = 0;

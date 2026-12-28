@@ -561,7 +561,13 @@ pub fn emit(app: &App) -> Vec<EmittedFile> {
     let (mut model_lcs, model_registry): (
         Vec<crate::dialect::LibraryClass>,
         crate::det::HashMap<crate::ident::ClassId, crate::analyze::ClassInfo>,
-    ) = {
+    ) = if app.models.is_empty() && !app.library_classes.iter().any(|lc| {
+        crate::lower::model_to_library::emits_generic_class(app, lc)
+    }) {
+        // With no model namespace, framework tests must use their RBS
+        // signatures. A synthetic model registry would shadow those entries.
+        (Vec::new(), crate::det::HashMap::default())
+    } else {
         let (mut lcs, registry) = crate::lower::model_to_library::lower_with_generic_classes(
             app, vec![], &params_specs,
         );
