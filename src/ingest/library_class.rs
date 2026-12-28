@@ -8271,6 +8271,34 @@ pub(super) fn is_model_class(
     }
 }
 
+/// The classes and modules `source` writes beside the model `model`, by full name: a `class QuoteLog` after
+/// `class Quote < ApplicationRecord`, which Ruby loads with the model's file. Not another model: read as a library class
+/// it would have no columns, and a read of it is reported as long as it is left out.
+pub(super) fn library_names_beside(source: &[u8], model: &str, bases: &ModelBases) -> crate::det::HashSet<String> {
+    let result = super::prism::parse_silent(source);
+    let root = result.node();
+    let inside = |name: &str, outer: &str| name.strip_prefix(outer).is_some_and(|rest| rest.starts_with("::"));
+    let mut names = crate::det::HashSet::default();
+    let mut models = vec![model.to_string()];
+    for (scope, nesting, class) in super::util::find_all_classes_with_nesting(&root) {
+        let Some(path) = class_name_path(&class) else { continue };
+        let name = scope.iter().cloned().chain(path).collect::<Vec<_>>().join("::");
+        if is_model_class(&scope, &nesting, &class, bases) {
+            models.push(name);
+        } else {
+            names.insert(name);
+        }
+    }
+    for (scope, module) in find_all_modules_with_scope(&root) {
+        if let Some(path) = module_name_path(&module) {
+            names.insert(scope.iter().cloned().chain(path).collect::<Vec<_>>().join("::"));
+        }
+    }
+    // A name around the model (`module Billing; class Quote`) is where it lives, not a declaration beside it.
+    names.retain(|name| !models.iter().any(|m| m == name || inside(name, m) || inside(m, name)));
+    names
+}
+
 /// The file's model class when the file declares one, even if a non-model helper
 /// class (e.g. a custom `ActiveModel::Type::Value` subtype) precedes a single
 /// concrete model in the same file (`app/models` or source-gem files). Falls

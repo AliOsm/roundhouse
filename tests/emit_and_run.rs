@@ -25129,6 +25129,8 @@ mod as_json_keyword_call_app;
 mod params_merge_wins_app;
 #[path = "emit_and_run/params_merge_wins.rs"]
 mod params_merge_wins;
+#[path = "emit_and_run/classes_after_a_model.rs"]
+mod classes_after_a_model;
 #[path = "emit_and_run/cruby_parity_edges.rs"]
 mod cruby_parity_edges;
 #[path = "emit_and_run/migration_reversal.rs"]

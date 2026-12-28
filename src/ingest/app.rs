@@ -29,7 +29,7 @@ use super::library_class::{
     classify_class_file_with_siblings, ingest_concern_class_method_spans,
     ingest_concern_filters, ingest_concern_included_redefs,
     ingest_concern_model_items_with_constants, ingest_helper_method_names,
-    ingest_library_classes, ingest_nested_library_classes,
+    ingest_library_classes, ingest_library_classes_beside, ingest_nested_library_classes,
     ingest_rails_application_singleton_methods,
 };
 use super::model::{ingest_model_with_enum_constants, ingest_model_with_enum_constants_and_siblings};
@@ -1472,13 +1472,20 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
                                 seen_names.extend(nested.iter().map(|c| c.name.clone()));
                                 app.library_classes.extend(nested);
                             }
-                            if promoted_sibling {
-                                // Record all concern filters in the promoted file once (including nested
-                                // concerns such as `Entry::Guard`) just as the LibraryClass route did.
-                                record_concern_filters(&mut app, ingest_concern_filters(&source, &path_str), |_| true);
-                                if let Ok((mut beside, constants)) =
+                            let own_beside =
+                                super::library_class::library_names_beside(&source, outer.0.as_str(), &model_bases);
+                            if promoted_sibling || !own_beside.is_empty() {
+                                let read = if promoted_sibling {
+                                    // Record all concern filters in the promoted file once (including nested
+                                    // concerns such as `Entry::Guard`) just as the LibraryClass route did.
+                                    record_concern_filters(&mut app, ingest_concern_filters(&source, &path_str), |_| true);
                                     super::library_class::ingest_app_file_beside(&source, &path_str, outer.0.as_str())
-                                {
+                                } else {
+                                    // Not the file's constants: the model walk took them where the model comes first.
+                                    ingest_library_classes_beside(&source, &path_str, outer.0.as_str())
+                                        .map(|classes| (classes, Vec::new()))
+                                };
+                                if let Ok((mut beside, constants)) = read {
                                     if let Some(model) = app.models.last_mut() {
                                         model.body.splice(
                                             0..0,
@@ -1488,6 +1495,9 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
                                     // Exclude only declarations already supplied by the nested/value walks so
                                     // repeated openings of the same helper class in `beside` stay intact.
                                     beside.retain(|c| !seen_names.contains(&c.name));
+                                    if !promoted_sibling {
+                                        beside.retain(|c| own_beside.contains(c.name.0.as_str()));
+                                    }
                                     if !beside.is_empty() {
                                         append_marker_concerns(&mut beside, &source, &path_str);
                                         let beside_names: crate::det::HashSet<crate::ident::ClassId> =
