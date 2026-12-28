@@ -4213,9 +4213,29 @@ impl<'a> BodyTyper<'a> {
                 }
                 if let (Some(receiver), Some(materialized)) = (recv.as_ref(), self.materialized_associations)
                     && let Some(columns) = super::assoc_pluck::reader_columns(receiver, method, args, block.as_ref(), materialized)
-                    && let Some(projected) = receiver.ty.as_ref().and_then(|ty| self.reader_projection(ty, &columns))
                 {
-                    return projected;
+                    const MADE: &str = "pluck from an Array";
+                    let made = super::assoc_pluck::makes_array(receiver);
+                    let projected = receiver.ty.as_ref().and_then(|ty| match made {
+                        true => self.plain_column_projection(ty, &columns),
+                        false => self.reader_projection(ty, &columns),
+                    });
+                    if self.inquirers.is_some() && made {
+                        if matches!(crate::expr::ExprCold::diagnostic(&expr.cold), Some(crate::diagnostic::DiagnosticKind::Unsupported { construct, .. }) if construct.as_str() == MADE) {
+                            crate::expr::ExprCold::set_diagnostic(&mut expr.cold, None);
+                        }
+                        // Not left to the relation surface below: it types the call, and the reader the lowerer calls answers something else.
+                        if projected.is_none() {
+                            crate::expr::ExprCold::set_diagnostic(&mut expr.cold, Some(crate::diagnostic::DiagnosticKind::Unsupported {
+                                target: None,
+                                construct: Symbol::from(MADE),
+                                detail: "`pluck` reads `row[:name]`; only a model's column that no method of the app replaces is supported".to_string(),
+                            }));
+                        }
+                    }
+                    if let Some(projected) = projected {
+                        return projected;
+                    }
                 }
                 // Only the constant `Class` builds a class with `new`. A class object
                 // of unknown identity (`x.class`, campfire's `sanitizer_class`) builds

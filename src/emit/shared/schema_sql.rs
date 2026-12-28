@@ -422,7 +422,8 @@ fn create_table_sql_with_pg_defaults(
     }
     for check in &table.check_constraints {
         let name = check.name.as_ref().map(|n| format!("CONSTRAINT {} ", dialect.ident(n))).unwrap_or_default();
-        lines.push(format!("  {name}CHECK ({})", check.expression));
+        let not_valid = if dialect == Dialect::Postgres && !check.validated { " NOT VALID" } else { "" };
+        lines.push(format!("  {name}CHECK ({}){not_valid}", check.expression));
     }
     writeln!(s, "{}", lines.join(",\n")).unwrap();
     s.push(')');
