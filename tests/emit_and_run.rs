@@ -623,6 +623,14 @@ mod interpolated_constantize;
 mod multi_constant_calls;
 #[path = "support/interpolated_constantize_app.rs"]
 mod interpolated_constantize_app;
+#[path = "emit_and_run/controller_reader_overrides.rs"]
+mod controller_reader_overrides;
+#[path = "support/controller_reader_overrides_app.rs"]
+mod controller_reader_overrides_app;
+#[path = "emit_and_run/names_by_action.rs"]
+mod names_by_action;
+#[path = "support/names_by_action_app.rs"]
+mod names_by_action_app;
 #[path = "support/built_predicate_send_app.rs"]
 mod built_predicate_send_app;
 #[path = "emit_and_run/built_predicate_send.rs"]
@@ -980,6 +988,14 @@ mod action_dispatch_request_remote_ip;
 mod action_mailer_smtp;
 #[path = "support/action_mailer_smtp_app.rs"]
 mod action_mailer_smtp_app;
+#[path = "emit_and_run/mail_hooks.rs"]
+mod mail_hooks;
+#[path = "support/mail_hooks_app.rs"]
+mod mail_hooks_app;
+#[path = "emit_and_run/cache_store_name.rs"]
+mod cache_store_name;
+#[path = "support/cache_store_name_app.rs"]
+mod cache_store_name_app;
 #[path = "emit_and_run/after_commit_on_list.rs"]
 mod after_commit_on_list;
 #[path = "support/after_commit_on_list_app.rs"]

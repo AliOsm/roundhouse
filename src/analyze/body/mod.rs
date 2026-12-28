@@ -666,6 +666,8 @@ pub struct BodyTyper<'a> {
     constant_predicates: Option<&'a HashMap<(ClassId, Symbol), bool>>,
     predicate_bodies: Option<&'a HashMap<(ClassId, Symbol), (Vec<Symbol>, Expr)>>,
     relation_params: Option<&'a crate::analyze::relation_params::RelationParams>,
+    /// Whether any body is typed for the actions that reach it (`action_names`).
+    names_by_action: bool,
     /// What the app stores under each session key (`session_keys`).
     session_key_types: Option<&'a HashMap<String, Ty>>,
     /// [`crate::app::App::ractor_lowered`]: no `Ractor` call is read as written.
@@ -984,6 +986,7 @@ impl<'a> BodyTyper<'a> {
             predicate_bodies: None,
             relation_params: None,
             session_key_types: None,
+            names_by_action: false,
             ractor_lowered: false,
             native_object_extend: false,
             app_defines_as_json: false,
@@ -1239,6 +1242,11 @@ impl<'a> BodyTyper<'a> {
 
     pub(super) fn with_session_key_types(mut self, keys: &'a HashMap<String, Ty>) -> Self {
         self.session_key_types = Some(keys);
+        self
+    }
+
+    pub(super) fn with_names_by_action(mut self, on: bool) -> Self {
+        self.names_by_action = on;
         self
     }
 
@@ -2988,7 +2996,9 @@ impl<'a> BodyTyper<'a> {
                         arms.push(t);
                     }
                 }
-                for rc in rescues.iter() {
+                // Not the handlers of a lookup that finds its class in every run typed here.
+                let handled = !self.names_by_action || else_branch.is_some() || !crate::analyze::action_names::always_found(body, &ctx.ivar_bindings);
+                for rc in rescues.iter().filter(|_| handled) {
                     if let Some(t) = &rc.body.ty {
                         if !matches!(t, Ty::Bottom) {
                             arms.push(t.clone());
@@ -3190,6 +3200,9 @@ impl<'a> BodyTyper<'a> {
                 let et = self.analyze_expr(expr, ctx);
                 self.block_depth.set(self.block_depth.get() - 1);
                 let ft = self.analyze_expr(fallback, ctx);
+                if self.names_by_action && crate::analyze::action_names::always_found(expr, &ctx.ivar_bindings) {
+                    return et;
+                }
                 union_of(et, ft)
             }
 
@@ -4273,6 +4286,9 @@ impl<'a> BodyTyper<'a> {
                     }
                 }
                 let on_self = recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef));
+                if self.names_by_action && on_self && let Some(ty) = crate::analyze::action_names::call_value(&ctx.ivar_bindings, method) {
+                    return ty;
+                }
                 let mut dispatched = send::implicit_self_dispatch(on_self, || {
                     self.dispatch_on(recv_ty.as_ref(), method, block_ret.as_ref(), args, instance_receiver
                         || (receiver_is_instance && matches!(recv_ty.as_ref(), Some(Ty::Union { .. }))))
@@ -4700,6 +4716,14 @@ impl<'a> BodyTyper<'a> {
                     && crate::lower::errors_add::full_message_bakes(recv.as_ref(), args, block.as_ref())
                 {
                     return Ty::Str;
+                }
+                // Not the classes the literals fit, where the runs that reach this body say which it is.
+                if self.names_by_action
+                    && matches!(dispatched, Ty::Var { .. } | Ty::Untyped)
+                    && matches!(method.as_str(), "constantize" | "safe_constantize")
+                    && let Some(ty) = ctx.ivar_bindings.get(&crate::analyze::action_names::site_key(expr_span))
+                {
+                    return crate::analyze::action_names::lookup_value(ty);
                 }
                 if matches!(dispatched, Ty::Var { .. } | Ty::Untyped) && self.inquirers.is_some() && args.is_empty() && block.is_none()
                     && let Some(r) = recv.as_ref()
