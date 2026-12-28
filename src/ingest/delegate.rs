@@ -89,11 +89,162 @@ fn spell_static_splats(app: &mut crate::App) {
         e.node.for_each_child(&mut |c| found = found || writes(c));
         found
     }
-    fn literal_keys(e: &Expr) -> Option<Vec<crate::ident::Symbol>> {
+    fn resolve_const_in(app: &crate::App, owner: &str, path: &[crate::ident::Symbol]) -> Option<String> {
+        let rooted = path.first().is_some_and(|p| p.as_str().is_empty());
+        let written = path
+            .iter()
+            .map(|p| p.as_str())
+            .filter(|p| !p.is_empty())
+            .collect::<Vec<_>>()
+            .join("::");
+        if written.is_empty() {
+            return None;
+        }
+        if !rooted {
+            let mut scope = owner;
+            loop {
+                let candidate = format!("{scope}::{written}");
+                if app.library_classes.iter().any(|c| c.name.0.as_str() == candidate) {
+                    return Some(candidate);
+                }
+                match scope.rfind("::") {
+                    Some(at) => scope = &scope[..at],
+                    None => break,
+                }
+            }
+        }
+        Some(written)
+    }
+    fn is_empty_options_class(app: &crate::App, owner: &str, class: &Expr, args: &[Expr]) -> bool {
+        let ExprNode::Const { path } = &*class.node else { return false };
+        let Some(mut current) = resolve_const_in(app, owner, path) else { return false };
+        if matches!(current.as_str(), "Hash" | "ActiveSupport::OrderedOptions") {
+            return args.is_empty();
+        }
+        if args.iter().any(writes) {
+            return false;
+        }
+        let mut depth = 0;
+        let mut reaches_ordered_options = false;
+        let mut seen = crate::det::HashSet::default();
+        let initial = current.clone();
+        while depth < 8 && seen.insert(current.clone()) {
+            depth += 1;
+            let parts: Vec<&LibraryClass> = app
+                .library_classes
+                .iter()
+                .filter(|c| c.name.0.as_str() == current)
+                .collect();
+            let Some(parent) = parts.iter().find_map(|c| c.parent.as_ref()) else {
+                break;
+            };
+            let parent_name = parent.0.as_str().trim_start_matches("::");
+            if parent_name == "ActiveSupport::OrderedOptions" {
+                reaches_ordered_options = true;
+                break;
+            }
+            current = parent_name.to_string();
+        }
+        if !reaches_ordered_options {
+            return false;
+        }
+        // Only treat an OrderedOptions subclass as initially empty when its `initialize`
+        // performs no key writes (just `super(...)` and `@ivar` / local assignments).
+        fn init_leaves_keys_empty(e: &Expr) -> bool {
+            match &*e.node {
+                ExprNode::Seq { exprs } => exprs.iter().all(init_leaves_keys_empty),
+                ExprNode::Super { args, block: None } => !args.as_deref().unwrap_or(&[]).iter().any(writes),
+                ExprNode::Assign {
+                    target: crate::expr::LValue::Ivar { .. } | crate::expr::LValue::Var { .. },
+                    value,
+                } => !writes(value),
+                ExprNode::Lit { .. } => true,
+                _ => false,
+            }
+        }
+        app.library_classes
+            .iter()
+            .filter(|c| c.name.0.as_str() == initial)
+            .flat_map(|c| c.methods.iter())
+            .filter(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == "initialize")
+            .all(|m| init_leaves_keys_empty(&m.body))
+    }
+    fn uses_var(e: &Expr, var: &crate::ident::Symbol) -> bool {
+        let mut found = matches!(&*e.node, ExprNode::Var { name, .. } if name == var);
+        e.node.for_each_child(&mut |c| found = found || uses_var(c, var));
+        found
+    }
+    fn assigned_option_key<'a>(e: &'a Expr, var: &crate::ident::Symbol) -> Option<(crate::ident::Symbol, &'a Expr)> {
         match &*e.node {
-            // Not a body of several statements: the earlier ones run for their effects.
+            ExprNode::Assign { target: crate::expr::LValue::Attr { recv, name }, value }
+                if matches!(&*recv.node, ExprNode::Var { name: v, .. } if v == var) =>
+            {
+                Some((name.clone(), value))
+            }
+            ExprNode::Send { recv: Some(recv), method, args, block: None, .. }
+                if matches!(&*recv.node, ExprNode::Var { name: v, .. } if v == var)
+                    && args.len() == 1
+                    && method.as_str().ends_with('=')
+                    && !matches!(method.as_str(), "==" | "!=" | "<=" | ">=" | "===" | "[]=") =>
+            {
+                Some((crate::ident::Symbol::from(method.as_str().trim_end_matches('=')), &args[0]))
+            }
+            ExprNode::Assign { target: crate::expr::LValue::Index { recv, index }, value }
+                if matches!(&*recv.node, ExprNode::Var { name: v, .. } if v == var) =>
+            {
+                let ExprNode::Lit { value: Literal::Sym { value: key } } = &*index.node else {
+                    return None;
+                };
+                Some((key.clone(), value))
+            }
+            ExprNode::Send { recv: Some(recv), method, args, block: None, .. }
+                if matches!(&*recv.node, ExprNode::Var { name: v, .. } if v == var)
+                    && method.as_str() == "[]="
+                    && args.len() == 2 =>
+            {
+                let ExprNode::Lit { value: Literal::Sym { value: key } } = &*args[0].node else {
+                    return None;
+                };
+                Some((key.clone(), &args[1]))
+            }
+            _ => None,
+        }
+    }
+    fn literal_keys(app: &crate::App, owner: &str, e: &Expr) -> Option<Vec<crate::ident::Symbol>> {
+        match &*e.node {
+            // A body constructing an empty Hash/OrderedOptions (or OrderedOptions subclass)
+            // in a local, assigning literal keys on it, and returning that local
+            // (e.g. view_component 4.25's `ViewComponent::Config.defaults`).
             ExprNode::Seq { exprs } => match exprs.as_slice() {
-                [only] => literal_keys(only),
+                [only] => literal_keys(app, owner, only),
+                [first, middle @ .., last] if !middle.is_empty() => {
+                    let ExprNode::Assign { target: crate::expr::LValue::Var { name: var, .. }, value: init } = &*first.node else {
+                        return None;
+                    };
+                    let ExprNode::Var { name: returned, .. } = &*last.node else {
+                        return None;
+                    };
+                    if returned != var {
+                        return None;
+                    }
+                    let ExprNode::Send { recv: Some(class), method, args, block: None, .. } = &*init.node else {
+                        return None;
+                    };
+                    if method.as_str() != "new" || !is_empty_options_class(app, owner, class, args) {
+                        return None;
+                    }
+                    let mut keys: Vec<crate::ident::Symbol> = Vec::with_capacity(middle.len());
+                    for stmt in middle {
+                        let (key, val) = assigned_option_key(stmt, var)?;
+                        if writes(val) || uses_var(val, var) {
+                            return None;
+                        }
+                        if !keys.contains(&key) {
+                            keys.push(key);
+                        }
+                    }
+                    Some(keys)
+                }
                 _ => None,
             },
             ExprNode::Hash { entries, .. } => entries
@@ -114,7 +265,7 @@ fn spell_static_splats(app: &mut crate::App) {
                                     "Hash" | "ActiveSupport::OrderedOptions"))) =>
             {
                 match args.as_slice() {
-                    [hash] => literal_keys(hash),
+                    [hash] => literal_keys(app, owner, hash),
                     _ => None,
                 }
             }
@@ -145,7 +296,7 @@ fn spell_static_splats(app: &mut crate::App) {
                 if bodies.next().is_some() {
                     return None;
                 }
-                literal_keys(&method.body)
+                literal_keys(app, &name, &method.body)
             }
             _ => None,
         }
@@ -186,7 +337,8 @@ fn spell_static_splats(app: &mut crate::App) {
                 if let ExprNode::Splat { value } = &*arg.node
                     && let Some(names) = names_of(app, value)
                 {
-                    if let Some(run) = evaluation(app, value) {
+                    if let Some(mut run) = evaluation(app, value) {
+                        run.decisions |= call.decisions & crate::expr::SINGLETON_BODY;
                         evaluations.push((ci, ui, run));
                     }
                     spelled.push((ci, ui, ai, names));
@@ -505,10 +657,10 @@ pub(super) fn expand_delegates<C: std::borrow::Borrow<Expr>>(
             .into_iter()
             .flat_map(|class| class.methods)
             .map(|mut method| {
-                if let Some(delegate) = delegates
-                    .iter()
-                    .find(|delegate| delegate.name == method.name.as_str())
-                {
+                if let Some(delegate) = delegates.iter().find(|delegate| {
+                    delegate.name == method.name.as_str()
+                        && delegate.class_side == (method.receiver == MethodReceiver::Class)
+                }) {
                     method.visibility = delegate.visibility;
                     method.name_span = crate::span::Span {
                         file: delegate.declaration_span.file,
@@ -592,9 +744,14 @@ fn synthesized_source(
     delegates: &[Delegation],
     nil_errors: bool,
 ) -> String {
-    let defined_after = |name: &str, declaration: crate::span::Span| {
+    let defined_after = |name: &str, class_side: bool, declaration: crate::span::Span| {
+        let expected_receiver = if class_side {
+            MethodReceiver::Class
+        } else {
+            MethodReceiver::Instance
+        };
         methods.iter().any(|method| {
-            method.receiver == MethodReceiver::Instance
+            method.receiver == expected_receiver
                 && method.name.as_str() == name
                 && method.name_span.file == declaration.file
                 && method.name_span.start > declaration.start
@@ -605,10 +762,10 @@ fn synthesized_source(
     for d in delegates.iter().rev() {
         // A later explicit definition wins, while a delegate declaration
         // that follows an earlier definition replaces it just as Rails does.
-        if defined_after(&d.name, d.declaration_span) {
+        if defined_after(&d.name, d.class_side, d.declaration_span) {
             continue;
         }
-        if !generated_names.insert(d.name.as_str()) {
+        if !generated_names.insert((d.class_side, d.name.as_str())) {
             continue;
         }
         let (target, m) = (receiver(d.target.as_str()), d.method.as_str());
@@ -666,7 +823,8 @@ fn synthesized_source(
             // Raise that exception explicitly, retaining its name, args and receiver.
             format!("__allow_nil_target__ = {t}\n    begin\n      if __allow_nil_target__.nil? && !nil.respond_to?(:{m})\n        __delegate_private__ = nil.respond_to?(:{m}, true)\n        raise ::NoMethodError.new(__delegate_private__ ? {private:?} : {missing:?}, :{m}, [{missing_args}], __delegate_private__, receiver: nil)\n      end\n      {invoke}\n    rescue ::NoMethodError => __delegate_error__\n      if __allow_nil_target__.nil? && __delegate_error__.name == :{m}\n        raise ::ActiveSupport::DelegationError, {message:?}\n      end\n      raise\n    end")
         } else { call };
-        body.push_str(&format!("  def {signature}\n    {call}\n  end\n\n"));
+        let def_prefix = if d.class_side { "def self." } else { "def " };
+        body.push_str(&format!("  {def_prefix}{signature}\n    {call}\n  end\n\n"));
     }
     // The class name is irrelevant — only the METHODS are lifted out of
     // the parse — but a wrapper is needed for the bodies to be methods.

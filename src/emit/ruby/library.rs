@@ -19252,8 +19252,10 @@ fn app_extension_calls<'a>(lc: &'a LibraryClass, app: &App, classes: ClassScope<
 /// includer (`include ElasticAPM::SpanHelpers`, then `span_method :call`).
 /// The gem is loaded on this tree, so the call is what Ruby runs. A target
 /// that refuses the gem drops the include first, so nothing replays there.
-const GEM_INCLUDE_MACROS: &[(&str, &[&str])] =
-    &[("ElasticAPM::SpanHelpers", &["span_method", "span_class_method"])];
+const GEM_INCLUDE_MACROS: &[(&str, &[&str])] = &[
+    ("ElasticAPM::SpanHelpers", &["span_method", "span_class_method"]),
+    ("AASM", &["aasm"]),
+];
 
 fn gem_include_macro_calls(lc: &LibraryClass) -> Vec<&Expr> {
     let macros: Vec<&str> = GEM_INCLUDE_MACROS

@@ -2262,8 +2262,11 @@ fn check_constraint(args: &[Node<'_>], file: &str, table: &str) -> IngestResult<
         }
     }
     let name = kwarg_value(args.iter().skip(1), "name").map(|n| name_value(&n).ok_or_else(gap)).transpose()?.unwrap_or_else(|| rails_check_name(table, &expression));
-    if kwarg_value(args.iter().skip(1), "validate").is_some_and(|v| bool_value(&v) != Some(true)) { return Err(gap()); }
-    Ok(crate::schema::CheckConstraint { name: Some(name), expression, carried_from: None })
+    let validated = match kwarg_value(args.iter().skip(1), "validate") {
+        Some(v) => bool_value(&v).ok_or_else(gap)?,
+        None => true,
+    };
+    Ok(crate::schema::CheckConstraint { name: Some(name), expression, validated, carried_from: None })
 }
 
 /// Rails 8.1.4's name for a CHECK given without `name:`

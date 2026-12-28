@@ -25,6 +25,10 @@ pub(super) struct Delegation {
     pub(super) block: bool,
     /// Every call passes this many arguments and no block: the forwarder hands them on, as Rails' `...` does.
     pub(super) arity: usize,
+    /// True when the `delegate` declaration lived inside `class << self`
+    /// (`expr::SINGLETON_BODY`), so its forwarders belong on the class
+    /// (`def self.<name>`) rather than instances (`def <name>`).
+    pub(super) class_side: bool,
 }
 
 #[derive(Default)]
@@ -190,6 +194,12 @@ impl<'a> DelegateEligibility<'a> {
             return None;
         }
 
+        let class_side = call.decisions & crate::expr::SINGLETON_BODY != 0;
+        let expected_receiver = if class_side {
+            MethodReceiver::Class
+        } else {
+            MethodReceiver::Instance
+        };
         let mut entries = Vec::new();
         for method in &declaration.names {
             // Rails' allow_nil forwarder is `_ = target; _.m if !_.nil? ||
@@ -213,13 +223,13 @@ impl<'a> DelegateEligibility<'a> {
                 declaration.target.as_str(),
             );
             let earlier_local_definition = self.methods.iter().any(|definition| {
-                definition.receiver == MethodReceiver::Instance
+                definition.receiver == expected_receiver
                     && definition.name.as_str() == name
                     && definition.name_span.file == call.span.file
                     && definition.name_span.start < call.span.start
             });
             let later_local_definition = self.methods.iter().any(|definition| {
-                definition.receiver == MethodReceiver::Instance
+                definition.receiver == expected_receiver
                     && definition.name.as_str() == name
                     && definition.name_span.file == call.span.file
                     && definition.name_span.start > call.span.start
@@ -256,6 +266,7 @@ impl<'a> DelegateEligibility<'a> {
                 allow_nil: declaration.allow_nil,
                 block,
                 arity,
+                class_side,
             });
         }
         if self.supported_target_methods.is_some_and(|supported| {
@@ -351,8 +362,9 @@ pub(super) fn take_delegate_decls_from_calls<C: std::borrow::Borrow<Expr>>(
                 allow_nil: source.allow_nil,
                 block,
                 arity,
+                class_side: source.class_side,
             };
-            out.retain(|d| d.name != aliased.name);
+            out.retain(|d| !(d.name == aliased.name && d.class_side == aliased.class_side));
             out.push(aliased);
             return false;
         }

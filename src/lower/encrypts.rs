@@ -99,9 +99,11 @@ pub fn stamp_declined_encrypts(app: &mut crate::App) {
                     &lib_by_name,
                 );
             let table = app.schema.tables.get(&model.table.0);
+            let mut const_arrays: crate::det::HashMap<Symbol, Option<Vec<Symbol>>> = Default::default();
             let mut declined = Vec::new();
             for item in &model.body {
                 let ModelBodyItem::Unknown { expr, .. } = item else { continue };
+                track_model_symbol_array_const(model.name.0.as_str(), expr, &mut const_arrays);
                 let ExprNode::Send { recv: None, method, args, block: None, .. } = &*expr.node else {
                     continue;
                 };
@@ -114,7 +116,7 @@ pub fn stamp_declined_encrypts(app: &mut crate::App) {
                     declined.push(expr.span);
                     continue;
                 }
-                if let Some((columns, _)) = parse_encrypts_args(args) {
+                if let Some((columns, _)) = parse_encrypts_args(model.name.0.as_str(), args, &const_arrays) {
                     let all_encryptable = table.is_some_and(|t| {
                         columns.iter().all(|col_name| {
                             t.columns.iter().find(|c| c.name == *col_name).is_some_and(is_encryptable_column)
@@ -174,9 +176,11 @@ fn raw_encrypts_decls(model: &Model) -> Vec<EncryptsDecl> {
         .map(|d| d.column)
         .collect();
 
+    let mut const_arrays: crate::det::HashMap<Symbol, Option<Vec<Symbol>>> = Default::default();
     let mut out = Vec::new();
     for item in &model.body {
         let ModelBodyItem::Unknown { expr, .. } = item else { continue };
+        track_model_symbol_array_const(model.name.0.as_str(), expr, &mut const_arrays);
         if expr.decisions & (crate::expr::REPLAYED_CLASS_BODY | crate::expr::INHERITED_VISIBILITY) != 0
             || model.declined_encrypts.contains(&expr.span)
         {
@@ -188,7 +192,7 @@ fn raw_encrypts_decls(model: &Model) -> Vec<EncryptsDecl> {
         if method.as_str() != "encrypts" || args.is_empty() {
             continue;
         }
-        let Some((columns, opts)) = parse_encrypts_args(args) else {
+        let Some((columns, opts)) = parse_encrypts_args(model.name.0.as_str(), args, &const_arrays) else {
             continue;
         };
         // Decline if any column in this call overlaps `has_json` or enums:
@@ -411,7 +415,105 @@ fn resolve_class_name(owner: &str, written: &str, known: &HashSet<String>) -> Op
     known.contains(trimmed).then(|| trimmed.to_string())
 }
 
-fn parse_encrypts_args(args: &[Expr]) -> Option<(Vec<Symbol>, EncryptedOpts)> {
+/// Match a constant path referring to a constant owned by `model_name`,
+/// handling both bare `FOO` (pre-analyze) and qualified `Model::FOO` /
+/// `::Model::FOO` / `Ns::Model::FOO` (post-analyze qualification).
+fn own_const_name(model_name: &str, path: &[Symbol]) -> Option<Symbol> {
+    let segs: Vec<&str> = path
+        .iter()
+        .map(|s| s.as_str())
+        .filter(|s| !s.is_empty())
+        .collect();
+    match segs.as_slice() {
+        [name] => Some(Symbol::from(*name)),
+        [prefix @ .., name] if !prefix.is_empty() => {
+            let owner = model_name.trim_start_matches("::");
+            (prefix.join("::") == owner).then(|| Symbol::from(*name))
+        }
+        _ => None,
+    }
+}
+
+fn eval_symbol_array_expr(
+    model_name: &str,
+    expr: &Expr,
+    consts: &crate::det::HashMap<Symbol, Option<Vec<Symbol>>>,
+    depth: u8,
+) -> Option<Vec<Symbol>> {
+    if depth > 8 {
+        return None;
+    }
+    match &*expr.node {
+        ExprNode::Array { elements, .. } => {
+            let mut out = Vec::with_capacity(elements.len());
+            for el in elements {
+                if let ExprNode::Splat { value } = &*el.node {
+                    out.extend(eval_symbol_array_expr(model_name, value, consts, depth + 1)?);
+                } else {
+                    out.push(sym_or_str_lit(el)?);
+                }
+            }
+            Some(out)
+        }
+        ExprNode::Send { recv: Some(recv), method, args, block: None, .. }
+            if method.as_str() == "freeze" && args.is_empty() =>
+        {
+            eval_symbol_array_expr(model_name, recv, consts, depth + 1)
+        }
+        ExprNode::Send { recv: Some(lhs), method, args, block: None, .. }
+            if method.as_str() == "+" && args.len() == 1 =>
+        {
+            let mut out = eval_symbol_array_expr(model_name, lhs, consts, depth + 1)?;
+            out.extend(eval_symbol_array_expr(model_name, &args[0], consts, depth + 1)?);
+            Some(out)
+        }
+        ExprNode::Const { path } => {
+            let name = own_const_name(model_name, path)?;
+            consts.get(&name)?.clone()
+        }
+        _ => None,
+    }
+}
+
+fn track_model_symbol_array_const(
+    model_name: &str,
+    expr: &Expr,
+    consts: &mut crate::det::HashMap<Symbol, Option<Vec<Symbol>>>,
+) {
+    match &*expr.node {
+        ExprNode::Assign { target: crate::expr::LValue::Const { path }, value } => {
+            if let Some(name) = own_const_name(model_name, path) {
+                if consts.contains_key(&name) {
+                    consts.insert(name, None);
+                } else {
+                    let evaluated = eval_symbol_array_expr(model_name, value, consts, 0);
+                    consts.insert(name, evaluated);
+                }
+            }
+        }
+        ExprNode::Send { recv: Some(recv), method, .. }
+            if method.as_str().ends_with('!')
+                || matches!(
+                    method.as_str(),
+                    "<<" | "push" | "pop" | "shift" | "unshift" | "concat" | "replace" | "clear" | "delete" | "[]="
+                ) =>
+        {
+            if let ExprNode::Const { path } = &*recv.node
+                && let Some(name) = own_const_name(model_name, path)
+                && consts.contains_key(&name)
+            {
+                consts.insert(name, None);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn parse_encrypts_args(
+    model_name: &str,
+    args: &[Expr],
+    consts: &crate::det::HashMap<Symbol, Option<Vec<Symbol>>>,
+) -> Option<(Vec<Symbol>, EncryptedOpts)> {
     let (col_args, opts) = match args.last() {
         Some(last) if matches!(&*last.node, ExprNode::Hash { .. }) => {
             (&args[..args.len() - 1], parse_options(last)?)
@@ -423,7 +525,15 @@ fn parse_encrypts_args(args: &[Expr]) -> Option<(Vec<Symbol>, EncryptedOpts)> {
     }
     let mut columns = Vec::with_capacity(col_args.len());
     for arg in col_args {
-        columns.push(sym_or_str_lit(arg)?);
+        if let ExprNode::Splat { value } = &*arg.node {
+            let expanded = eval_symbol_array_expr(model_name, value, consts, 0)?;
+            if expanded.is_empty() {
+                return None;
+            }
+            columns.extend(expanded);
+        } else {
+            columns.push(sym_or_str_lit(arg)?);
+        }
     }
     Some((columns, opts))
 }

@@ -870,6 +870,53 @@ pub(super) fn registers_for_later(statement: &Expr) -> bool {
     if written == ["Warden", "Strategies"] && method.as_str() == "add" && block.is_none() {
         return matches!(args.as_slice(), [label, class] if matches!(&*label.node, ExprNode::Lit { value: Literal::Sym { .. } }) && matches!(&*class.node, ExprNode::Const { .. }));
     }
+    // `ActiveSupport.on_load(:active_record) { extend Devise::Models }` (and similar ORM load hooks):
+    // registers a pure mixin/require hook on a Rails base without mutating gem configuration state.
+    if written == ["ActiveSupport"] && method.as_str() == "on_load" {
+        if let Some(blk) = block
+            && matches!(args.as_slice(), [hook] if matches!(&*hook.node, ExprNode::Lit { value: Literal::Sym { .. } }))
+            && let ExprNode::Lambda { params, rest_param: None, extra_params, block_param: None, body, .. } = &*blk.node
+            && params.is_empty()
+            && extra_params.is_empty()
+        {
+            fn pure_mixin_stmt(e: &Expr) -> bool {
+                match &*e.node {
+                    ExprNode::Seq { exprs } => exprs.iter().all(pure_mixin_stmt),
+                    ExprNode::Send { recv: None, method, args, block: None, .. }
+                        if matches!(method.as_str(), "extend" | "include" | "prepend") && !args.is_empty() =>
+                    {
+                        args.iter().all(|a| matches!(&*a.node, ExprNode::Const { .. }))
+                    }
+                    ExprNode::Send { recv: None, method, args, block: None, .. }
+                        if matches!(method.as_str(), "require" | "require_relative") && args.len() == 1 =>
+                    {
+                        matches!(&*args[0].node, ExprNode::Lit { value: Literal::Str { .. } })
+                    }
+                    ExprNode::Send { recv: Some(r), method, args, block: None, .. }
+                        if matches!(&*r.node, ExprNode::Const { .. }) && matches!(method.as_str(), "send" | "__send__") =>
+                    {
+                        matches!(
+                            args.as_slice(),
+                            [op, target]
+                                if matches!(&*op.node, ExprNode::Lit { value: Literal::Sym { value } } if matches!(value.as_str(), "extend" | "include" | "prepend"))
+                                    && matches!(&*target.node, ExprNode::Const { .. })
+                        )
+                    }
+                    ExprNode::Send { recv: Some(r), method, args, block: None, .. }
+                        if matches!(&*r.node, ExprNode::Const { .. })
+                            && matches!(method.as_str(), "extend" | "include" | "prepend")
+                            && !args.is_empty() =>
+                    {
+                        args.iter().all(|a| matches!(&*a.node, ExprNode::Const { .. }))
+                    }
+                    _ => false,
+                }
+            }
+            if pure_mixin_stmt(body) {
+                return true;
+            }
+        }
+    }
     block.is_some()
         && written == ["Warden", "Manager"]
         && matches!(
@@ -1257,6 +1304,33 @@ mod tests {
         let source = devise_url_helpers_source(&facts, &routes);
         assert!(source.contains("\n  raise ArgumentError, \"`new_user_session_path` needs its 1 path segment(s), which a Devise url helper does not pass\" if scope == :user\n"), "{source}");
         assert!(!source.contains("devise_path_with(raise"), "{source}");
+    }
+
+    #[test]
+    fn on_load_pure_mixin_hooks_register_for_later_only_when_pure() {
+        let parse_stmt = |src: &str| {
+            let mut classes = crate::ingest::ingest_library_classes(
+                format!("module OnLoadProbe\n  def self.run\n    {src}\n  end\nend\n").as_bytes(),
+                "on_load_probe.rb",
+            )
+            .expect("parse on_load probe");
+            classes.remove(0).methods.remove(0).body
+        };
+        assert!(registers_for_later(&parse_stmt(
+            "ActiveSupport.on_load(:active_record) { extend Foo::Models }"
+        )));
+        assert!(registers_for_later(&parse_stmt(
+            "ActiveSupport.on_load(:action_controller) { include Foo::Helpers; require \"foo/bar\" }"
+        )));
+        assert!(registers_for_later(&parse_stmt(
+            "ActiveSupport.on_load(:active_record) { Foo::Base.send(:include, Foo::Ext) }"
+        )));
+        assert!(!registers_for_later(&parse_stmt(
+            "ActiveSupport.on_load(:active_record) { Foo.secret = \"x\" }"
+        )));
+        assert!(!registers_for_later(&parse_stmt(
+            "ActiveSupport.on_load(:active_record) { extend compute_mod() }"
+        )));
     }
 }
 
