@@ -730,4 +730,11 @@ fn an_inherited_hook_that_reads_the_class_s_name_leaves_its_constructor_known() 
     ] {
         assert!(refused(named, &format!("{core}\n---\n"), "name"), "{what}");
     }
+    let names = "module Names\n  def label = 1\nend\n\n";
+    for call in ["Class.include(Names)", "Object.class_eval { def tag = 1 }", "::Module.send(:include, Names)", "Kernel.singleton_class.prepend(Names)", "Class.method(:include).call(Names)"] {
+        let boot = format!("{names}class Boot\n  def self.run = {call}\nend\n\n---\n");
+        assert!(refused(named, &boot, "name"), "{call}");
+    }
+    let harmless = "class Boot\n  def self.run\n    Kernel.warn(\"slow\")\n    Object.const_get(:Page) if Object.const_defined?(:Page)\n    Class.new\n  end\nend\n\n---\n";
+    assert!(!refused(named, harmless, "name"), "a call that changes nothing of Kernel, Object or Class");
 }

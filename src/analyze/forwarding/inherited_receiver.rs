@@ -10,7 +10,7 @@ use crate::expr::{Expr, ExprNode, SINGLETON_BODY};
 use crate::ident::{ClassId, Symbol};
 
 use super::SourceContractIndex;
-use super::constructor::{ConstructorMutationContext, changes_lookup, leaves_constructors, literal_method_name, local_writes};
+use super::constructor::{ConstructorMutationContext, changes_lookup, leaves_constructors, literal_method_name, local_writes, lookup_primitive};
 
 /// What every class answers with `Module`'s own method, which reads.
 const CLASS_READS: &[&str] = &["name", "to_s", "superclass", "ancestors", "instance_methods"];
@@ -85,12 +85,18 @@ fn core_answers(app: &App, index: &SourceContractIndex<'_>, context: &Constructo
         })
 }
 
-/// `Class.include(Names)`, `Object.class_eval { … }`, `Module.send(:alias_method, …)`: any call on such a class but one that
-/// makes or asks something of it.
+/// `Class.include(Names)`, `Object.class_eval { … }`, `Module.send(:alias_method, …)`, and one bound to be called later. Not any
+/// call: `Kernel.warn` and `Object.const_get` change nothing of the class.
 fn acts_on_core(expr: &Expr) -> bool {
     if let ExprNode::Send { recv: Some(recv), method, .. } = &*expr.node
         && spelling(recv).is_some_and(|name| CLASS_ANCESTORS.contains(&name.trim_start_matches("::")))
-        && !matches!(method.as_str(), "new" | "===" | "==" | "const_get" | "const_defined?" | "name" | "instance_method" | "instance_methods" | "method_defined?")
+        && (lookup_primitive(method.as_str())
+            || method.as_str().starts_with("attr")
+            || matches!(
+                method.as_str(),
+                "private" | "public" | "protected" | "module_function" | "refine" | "using" | "singleton_class" | "private_class_method"
+                    | "public_class_method" | "method" | "public_method" | "tap" | "then" | "yield_self" | "instance_variable_set"
+            ))
     {
         return true;
     }

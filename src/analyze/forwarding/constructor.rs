@@ -1377,7 +1377,7 @@ fn eval_only_registers_filters(
 }
 
 /// A method that may change lookup by what it is handed (`extend(Factory)`), or by running code (`class_eval`).
-fn lookup_primitive(name: &str) -> bool {
+pub(super) fn lookup_primitive(name: &str) -> bool {
     matches!(
         name,
         "include" | "extend" | "prepend" | "define_method" | "define_singleton_method" | "remove_method" | "undef_method"
