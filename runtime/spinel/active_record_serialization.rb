@@ -5,8 +5,22 @@
 # the omit-when-unused sibling `active_record_date_serialization.rb`.
 module ActiveRecord
   class Base
+    # Rails' `serializable_hash`: a model's own calls super here (`ingest::own_serializable_hash`).
+    def serializable_hash(options = nil)
+      return _serializable_columns if options.nil? || options.empty?
+      _json_columns(options)
+    end
+
+    # Each model overrides it with its columns' readers.
+    def _serializable_columns
+      {}
+    end
+
     def as_json(options = {})
-      opts = options.nil? ? {} : options
+      _json_columns(options.nil? ? {} : options)
+    end
+
+    def _json_columns(opts)
       # Not passed over: each names a method to call, which Spinel cannot do by a name it reads at run time.
       raise NotImplementedError, "as_json(methods:) of a record" if opts.key?(:methods)
       raise NotImplementedError, "as_json(include:) of a record" if opts.key?(:include)

@@ -24614,6 +24614,10 @@ mod params_string_filter_scalars;
 mod hidden_field_autocomplete;
 #[path = "emit_and_run/yjit_boot.rs"]
 mod yjit_boot;
+#[path = "support/own_serializable_hash_app.rs"]
+mod own_serializable_hash_app;
+#[path = "emit_and_run/own_serializable_hash.rs"]
+mod own_serializable_hash;
 #[path = "emit_and_run/record_as_json_in_literal.rs"]
 mod record_as_json_in_literal;
 #[path = "emit_and_run/empty_base_list_override.rs"]

@@ -17,7 +17,22 @@
 module ActiveRecord
   class Base
     def as_json(options = {})
-      opts = options.is_a?(Hash) ? options : {}
+      _serialized_attributes(options.is_a?(Hash) ? options : {}, true)
+    end
+
+    # Rails' `serializable_hash`: a model's own calls super here (`ingest::own_serializable_hash`).
+    def serializable_hash(options = nil)
+      return _serializable_columns if options.nil? || options.empty?
+      _serialized_attributes(options, false)
+    end
+
+    # Each model overrides it with its columns' readers.
+    def _serializable_columns
+      {}
+    end
+
+    # `json`: each value as `as_json` answers it, where `serializable_hash` holds what the reader does.
+    def _serialized_attributes(opts, json)
       only_opt = opts.key?(:only) ? opts[:only] : opts["only"]
       except_opt = opts.key?(:except) ? opts[:except] : opts["except"]
       methods_opt = opts.key?(:methods) ? opts[:methods] : opts["methods"]
@@ -64,13 +79,13 @@ module ActiveRecord
           # Date-only JSON is YYYY-MM-DD. DateTime is a distinct
           # timestamp domain despite being a Ruby subclass of Date.
           # Not the Time itself: Rails' as_json answers each value as JSON reads it, a Time as `xmlschema(3)`.
-          h[n] = _as_json_value(value)
+          h[n] = json ? _as_json_value(value) : value
         end
       end
       unless methods_opt.nil?
         Array(methods_opt).each do |m|
           m_name = m.to_s
-          h[m_name] = _as_json_value(send(m)) if respond_to?(m)
+          h[m_name] = json ? _as_json_value(send(m)) : send(m) if respond_to?(m)
         end
       end
       unless include_opt.nil?
@@ -80,9 +95,9 @@ module ActiveRecord
           h[assoc_name.to_s] = if assoc_val.nil?
             nil
           elsif assoc_val.is_a?(ActiveRecord::Base)
-            sub_opts.empty? ? assoc_val.as_json : assoc_val.as_json(sub_opts)
+            _serialized_record(assoc_val, sub_opts, json)
           elsif assoc_val.respond_to?(:to_a) && !assoc_val.is_a?(Hash)
-            assoc_val.to_a.map { |rec| rec.respond_to?(:as_json) ? (sub_opts.empty? ? rec.as_json : rec.as_json(sub_opts)) : _as_json_value(rec) }
+            assoc_val.to_a.map { |rec| rec.is_a?(ActiveRecord::Base) ? _serialized_record(rec, sub_opts, json) : rec.respond_to?(:as_json) ? (sub_opts.empty? ? rec.as_json : rec.as_json(sub_opts)) : _as_json_value(rec) }
           elsif assoc_val.respond_to?(:as_json)
             sub_opts.empty? ? assoc_val.as_json : assoc_val.as_json(sub_opts)
           else
@@ -92,6 +107,12 @@ module ActiveRecord
       end
       h
     end
+
+    def _serialized_record(record, options, json)
+      return options.empty? ? record.serializable_hash : record.serializable_hash(options) unless json
+      options.empty? ? record.as_json : record.as_json(options)
+    end
+    private :_serialized_record
 
     def _as_json_value(value)
       if value.instance_of?(Date)

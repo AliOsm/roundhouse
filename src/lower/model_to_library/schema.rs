@@ -5221,7 +5221,12 @@ fn synth_serializable_hash(owner: &ClassId, table: &Table, model: &Model, runtim
         unsupported_formals: None,
         has_anonymous_block: false,
         name_span: crate::span::Span::synthetic(),
-        name: Symbol::from("serializable_hash"),
+        // Not under Rails' name on the Ruby family: an app's own, or its module's, would be the one hidden.
+        name: Symbol::from(if runtime_relation == super::RuntimeRelation::Present {
+            crate::ingest::own_serializable_hash::COLUMNS
+        } else {
+            "serializable_hash"
+        }),
         receiver: MethodReceiver::Instance,
         params: Vec::new(),
         body,

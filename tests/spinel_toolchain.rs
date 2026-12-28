@@ -425,6 +425,10 @@ mod relation_merge;
 mod in_order_of_app;
 #[path = "spinel_toolchain/in_order_of.rs"]
 mod in_order_of;
+#[path = "support/own_serializable_hash_app.rs"]
+mod own_serializable_hash_app;
+#[path = "spinel_toolchain/own_serializable_hash.rs"]
+mod own_serializable_hash;
 #[path = "support/attribute_present_app.rs"]
 mod attribute_present_app;
 #[path = "spinel_toolchain/attribute_present.rs"]
