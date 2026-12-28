@@ -487,6 +487,10 @@ mod params_splat_lists_app;
 mod param_value_ops;
 #[path = "support/param_value_ops_app.rs"]
 mod param_value_ops_app;
+#[path = "emit_and_run/association_string_options.rs"]
+mod association_string_options;
+#[path = "support/association_string_options_app.rs"]
+mod association_string_options_app;
 #[path = "emit_and_run/params_splat_lists.rs"]
 mod params_splat_lists;
 #[path = "support/controller_build_hash_var_app.rs"]
