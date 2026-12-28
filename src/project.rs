@@ -7392,6 +7392,7 @@ fn ruby_family_runtime_files(
     if flavor == RubyFlavor::CRuby {
         apply_locked_external_gem_wiring(&mut files, app);
     }
+    apply_solid_queue_fugit(&mut files, app);
     // AGAIN, on purpose, and this time PERFORMING them. `spinel_files`
     // appended a commented-out block to the spinel tree's boot.rb (that
     // target cannot perform a mixin — see `apply_module_mixins`), and the
@@ -7445,6 +7446,7 @@ fn ruby_family_runtime_files(
     // Not CRuby's alone: JRuby bundles net-smtp as a gem too.
     apply_net_smtp_gem(&mut files);
     drop_solid_queue_standin(app, &mut files);
+    apply_job_instances(app, &mut files);
     // The overlay's entries (main.rb, config.ru, sidekiq.rb) replaced the spinel tree's.
     apply_app_initializers(&mut files, app, RequireTarget::RubyFamily)?;
     // Last of the passes that write boot.rb, as `enable_yjit` is the last initializer of Rails' boot.
@@ -13808,6 +13810,25 @@ fn drop_solid_queue_standin(app: &App, files: &mut Vec<(String, String)>) {
     }
 }
 
+fn apply_job_instances(app: &App, files: &mut Vec<(String, String)>) {
+    const PATH: &str = "runtime/active_job_enqueue.rb";
+    const HEAD: &str = "  # >>> generated: job-instances\n";
+    const TAIL: &str = "  # <<< generated: job-instances\n";
+    if !app.enqueues_job_instances {
+        files.retain(|(path, _)| path != PATH && path != "sig/runtime/active_job_enqueue.rbs");
+        for (_, text) in files.iter_mut().filter(|(path, _)| path == "boot.rb") {
+            *text = text.replace("require_relative \"runtime/active_job_enqueue\"\n", "");
+        }
+        return;
+    }
+    let generated = format!("{HEAD}{}{TAIL}", crate::lower::job_instances::registry_source(app));
+    for (_, text) in files.iter_mut().filter(|(path, _)| path == PATH) {
+        if let (Some(start), Some(end)) = (text.find(HEAD), text.find(TAIL)) {
+            text.replace_range(start..end + TAIL.len(), &generated);
+        }
+    }
+}
+
 /// The response a Spinel middleware stack answered with its own headers, onto the server's response.
 /// `cookie_note` says why the server's cookies stay: Rails' Cookies middleware sits outside one stack and inside the other.
 fn spinel_replace_headers(cookie_note: &str) -> String {
@@ -14360,6 +14381,9 @@ fn spinel_files(app: &App, fixture: &Path, param_binds: bool, cruby: bool) -> Re
         let rbs = crate::runtime_files::read_to_string("runtime/spinel/active_job_serialization.rbs")
             .map_err(|e| format!("read runtime/spinel/active_job_serialization.rbs: {e}"))?;
         files.push(("sig/runtime/active_job_serialization.rbs".to_string(), rbs));
+        let rbs = crate::runtime_files::read_to_string("runtime/spinel/active_job_enqueue.rbs")
+            .map_err(|e| format!("read runtime/spinel/active_job_enqueue.rbs: {e}"))?;
+        files.push(("sig/runtime/active_job_enqueue.rbs".to_string(), rbs));
     }
 
     // Sidekiq pushes (queue_adapter :sidekiq): the envelope writer and
@@ -15080,6 +15104,7 @@ fn spinel_files(app: &App, fixture: &Path, param_binds: bool, cruby: bool) -> Re
     // Not a program's anchor: this tree writes no gem file programs.
     rewrite_carried_requires(&mut files, app, |_| None);
     drop_solid_queue_standin(app, &mut files);
+    apply_job_instances(app, &mut files);
     apply_app_initializers(&mut files, app, RequireTarget::Spinel)?;
     // Not the sending deliveries for an app with no mailer of its own: it sends nothing, and net/smtp and openssl
     // would cost its build about 44% more analysis (real-blog).
@@ -16262,6 +16287,27 @@ end
     files.push(("runtime/git_gems.rb".into(), body));
     files.retain(|(path, _)| path != "Gemfile.lock");
     Ok(())
+}
+
+// Not left to the model's own `require "fugit"`: solid_queue's models are compiled in without the gem's files' requires.
+fn apply_solid_queue_fugit(files: &mut Vec<(String, String)>, app: &App) {
+    let Some(lock) = app.gem_lock.as_ref() else { return };
+    let Some(version) = lock.version_of("fugit") else { return };
+    let named = app.models.iter().any(|m| m.name.0.as_str() == "SolidQueue::RecurringTask")
+        && files.iter().any(|(path, content)| path.ends_with("solid_queue/recurring_task.rb") && names_constant(content, "Fugit"));
+    if !named || lock.is_source("fugit") {
+        return;
+    }
+    for (path, content) in files.iter_mut() {
+        if path == "Gemfile" && !content.contains("gem \"fugit\"") {
+            content.push_str(&format!("\n# Required by solid_queue's RecurringTask.\ngem \"fugit\", \"= {version}\"\n"));
+        }
+        if path == "boot.rb" && !content.contains("require \"fugit\"\n") {
+            // Not a require: only a recurring task's own methods reach fugit, and most apps on solid_queue call none.
+            insert_require_line(content, "autoload :Fugit, \"fugit\"\n");
+        }
+    }
+    files.retain(|(path, _)| path != "Gemfile.lock");
 }
 
 /// Carry direct, unmodeled gems that the emitted CRuby app actually names.

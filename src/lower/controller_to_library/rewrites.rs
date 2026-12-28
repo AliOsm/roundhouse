@@ -4936,6 +4936,7 @@ fn rewrite_route_helpers_with(
                 id_segments,
                 absolute_urls,
             );
+            let splat = query_suffix_argument(&args_all[i], splat);
             let anchor = route_helper_query_splat_anchor(&args_all[i])
                 .map(|a| rewrite_route_helpers_with(a, shadowed, id_segments, absolute_urls));
             Some(to_url(query_suffix_after(call, splat, anchor, e.span)))
@@ -5030,6 +5031,15 @@ pub fn route_helper_query_splat_index(
 /// value under `params:` when that is how it was written.
 pub fn route_helper_query_splat_value(arg: &Expr) -> &Expr {
     params_option_value(arg).unwrap_or(arg)
+}
+
+/// `value` as `query_suffix`'s argument. A written `params: h` is marked: a `host` or `format` in it is a query parameter
+/// of that name, where one among the helper's own options is not.
+pub fn query_suffix_argument(arg: &Expr, mut value: Expr) -> Expr {
+    if params_option_value(arg).is_some_and(|h| !h.cold().url_options) {
+        crate::expr::ExprCold::update(&mut value.cold, |c| c.query_data = true);
+    }
+    value
 }
 
 /// `params: h` as the only entry of a keyword hash (beside an `anchor:`) → `h`.

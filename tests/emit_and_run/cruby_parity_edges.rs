@@ -107,3 +107,50 @@ fn the_cruby_runtime_answers_these_edges_as_rails_does() {
     run.assert_passes();
     assert!(run.stdout.contains("EDGES_OK"), "{}", run.stdout);
 }
+
+/// A value of a column `filter_attributes` names stays out of the SQL log wherever Rails binds it: in the conditions of
+/// a DELETE and of an UPDATE too, whatever their form.
+#[test]
+fn a_filtered_columns_value_stays_out_of_the_conditions_in_the_log() {
+    real_blog()
+        .run_ruby(
+            r##"
+require "stringio"
+LOG = StringIO.new
+ActiveRecord::Base.logger = Logger.new(LOG)
+ActiveRecord::Base.filter_attributes = [:title, :article_id]
+
+def logged
+  LOG.truncate(0)
+  LOG.rewind
+  yield
+  LOG.string
+end
+
+forms = {
+  "eq" => { title: "s3cret" },
+  "quote" => { title: "s3cret's" },
+  "in" => { title: ["s3cret", "other s3cret"] },
+  "in with nil" => { title: ["s3cret", nil] },
+  "beside another" => { body: "shown", title: "s3cret" }
+}
+forms.each do |name, conditions|
+  [logged { Article.where(conditions).delete_all }, logged { Article.where(conditions).update_all(body: "x") }].each do |text|
+    raise "#{name}: #{text}" if text.include?("s3cret") || !text.include?("[FILTERED]")
+    raise "#{name}: #{text}" if conditions.key?(:body) && !text.include?("'shown'")
+  end
+end
+text = logged { Article.where.not(title: "s3cret").delete_all }
+raise text if text.include?("s3cret")
+[77001.., 77001..77002, 77001...77002, [77001, 77002]].each do |ids|
+  text = logged { Comment.where(article_id: ids).delete_all }
+  raise "#{ids}: #{text}" if text.include?("7700") || !text.include?("[FILTERED]")
+end
+
+# A String that only reads like a condition is another column's value, and shown.
+text = logged { Article.where(body: %("title" = 5)).delete_all }
+raise text if !text.include?(%("title" = 5)) || text.include?("[FILTERED]")
+"##,
+        )
+        .assert_passes();
+}

@@ -1664,7 +1664,8 @@ fn every_runtime_method_body_concretely_typed() {
     // column's class, and a key may be given as a record, a relation or a list of keys.
     // MEASURED 1575 with `sum_value` and `written_projection?` (relation.rb), +3: the total of a column picked as the program runs is an
     // Integer, a Float or a BigDecimal, and `pluck` is given a Symbol, a String or a node.
-    const CEILING: usize = 1575;
+    // MEASURED 1587 with a bulk write's date and time texts and its integer range (+12, active_record/connection.rb, active_support_ext.rb): its value is the caller's.
+    const CEILING: usize = 1587;
     assert!(
         total_gradual <= CEILING,
         "{total_gradual} Ty::Untyped sites exceeds ceiling of {CEILING}"

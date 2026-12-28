@@ -535,6 +535,11 @@ enum Grounding {
     Skip(&'static str),
 }
 
+fn reads_id(r: &Expr) -> bool {
+    matches!(&*r.node, ExprNode::Send { method, args, block: None, .. } if method.as_str() == "id" && args.is_empty())
+        && matches!(r.ty, Some(Ty::Int))
+}
+
 /// `params[:x]` / `@params["x"]` — one index read off the request
 /// parameters, whatever spelling the lowering has left it in.
 fn is_params_read(r: &Expr) -> bool {
@@ -867,6 +872,11 @@ fn try_rewrite(
             Grounding::Runtime
         } else {
             grounding
+        };
+        // Not the column's Integer: an unsaved record's `id` is nil in the Ruby family.
+        let grounding = match grounding {
+            Grounding::NeverBlank { nilable: false } if defs.runtime_strings && reads_id(r) => Grounding::NeverBlank { nilable: true },
+            other => other,
         };
         // An IVAR read keeps its nil arm whatever its stamp says. An
         // unassigned ivar reads nil, and the controller-wide ivar

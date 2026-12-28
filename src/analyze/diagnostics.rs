@@ -1909,6 +1909,7 @@ fn diagnose_head(app: &App) -> Vec<Diagnostic> {
         None => out.extend(diagnose_helper_modules(app)),
     }
     out.extend(app.unknown_association_targets.iter().cloned());
+    out.extend(app.missing_attribute_writers.iter().cloned());
     // A pagy before 43's initializer settings pagy9.rb does not carry: the emitted app would paginate without them.
     if let Some(major) = crate::ingest::pagy_locked_major(app).filter(|m| *m < 9)
         && let Some(lock) = app.gem_lock.as_ref()

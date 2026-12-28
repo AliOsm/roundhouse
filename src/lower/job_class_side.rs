@@ -761,7 +761,11 @@ pub fn apply_job_class_side_for(app: &mut App, drains: bool) -> Vec<Diagnostic> 
         }
         lc.methods.extend(wrappers);
     }
+    app.enqueues_job_instances = super::job_instances::enqueued(app, &jobs);
     app.job_plans = super::job_payload::plan_jobs(app, &jobs, &payload_jobs);
+    if sidekiq {
+        diags.extend(super::job_instances::sidekiq_refusals(app, &jobs));
+    }
     app.native_plans = if sidekiq {
         super::sidekiq_native::plan_workers(app, &native_workers, &native_options)
     } else {

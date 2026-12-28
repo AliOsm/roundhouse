@@ -3289,9 +3289,33 @@ module Db
       tbl = m[1]
       filters = _effective_filtered_columns(tbl)
       return sql unless filters
-      return _mask_filtered_assignments(sql, filters)
+      return _mask_filtered_predicates(_mask_filtered_assignments(sql, filters), filters)
+    elsif (m = /\ADELETE\s+FROM\s+"([^"]+)"/i.match(sql))
+      filters = _effective_filtered_columns(m[1])
+      return sql unless filters
+      return _mask_filtered_predicates(sql, filters)
     end
     sql
+  end
+
+  SQL_LITERAL = /X?'(?:[^']|'')*'|-?\d+(?:\.\d+)?(?:e[+-]?\d+)?\b/i
+  # The String literals come first, so that a value which reads like a condition (`'"token" = 5'`) is passed over whole.
+  SQL_PREDICATE = /
+    '(?:[^']|'')*' |
+    "((?:""|[^"])+)"(
+      \s*(?:<=|>=|!=|<>|=|<|>)\s*#{SQL_LITERAL} |
+      \s+(?:NOT\s+)?LIKE\s+#{SQL_LITERAL} |
+      \s+(?:NOT\s+)?BETWEEN\s+#{SQL_LITERAL}\s+AND\s+#{SQL_LITERAL} |
+      \s+(?:NOT\s+)?IN\s*\(\s*#{SQL_LITERAL}(?:\s*,\s*#{SQL_LITERAL})*
+    )
+  /ix
+
+  def self._mask_filtered_predicates(sql, filters)
+    sql.gsub(SQL_PREDICATE) do |found|
+      m = Regexp.last_match
+      next found if m[1].nil? || !_column_filtered?(m[1].gsub('""', '"'), filters)
+      %("#{m[1]}"#{m[2].gsub(SQL_LITERAL, "[FILTERED]")})
+    end
   end
 
   def self._mask_sql_value_tuples(rest, expected_cols, filtered_idxs)

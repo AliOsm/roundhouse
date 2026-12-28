@@ -635,7 +635,10 @@ picks: the first matching every part it gives (target table, `column:`,
 `primary_key:`), and without `column:` one on the default column
 (`author_id` for `:authors`) when there is one; a key named by `name:`
 is a gap, since the fold does not
-record key names. Questions (`column_exists?` and the like) and other
+record key names. An `if` / `unless` around top-level verbs is followed
+where the schema folded so far answers its condition (`table_exists?`,
+`column_exists?` with a table and a column, and `!`, `&&`, `||` of them);
+any other condition leaves its verbs out. Other questions and other
 constraint verbs change nothing the fold models. A non-literal table or
 column name, a block that is not a literal block, an unmapped column
 type, and a `t` used other than as the receiver of a plain statement

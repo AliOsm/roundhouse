@@ -2145,6 +2145,25 @@ evaluate, at run time) gets no wrapper, and each call to its
   `assert_enqueued_with(at:)` matches one its block enqueued within a
   second, as Rails does, and `perform_enqueued_jobs` runs it whatever
   its time.
+- **A job object's own `enqueue`.** `ReportJob.new(1).enqueue(wait: 60)`
+  answers the job, or false when a callback aborts, and goes where
+  `perform_later` would (`runtime/spinel/active_job_enqueue.rb`, shipped only
+  to an app that enqueues one). `before_enqueue`, `around_enqueue` and
+  `after_enqueue` run around it: CRuby and JRuby replay the
+  declarations, and on Spinel `ingest::model_callbacks` writes them as
+  methods, which that job's `perform_later` runs too. A declaration it
+  doesn't read (an `around_enqueue` block without the chain as its
+  second parameter, say) stays ledgered as dropped. The payload is read
+  back by the types the app's calls pass, `new(...)` included, so on
+  Spinel and under Solid Queue's records arguments of other types raise
+  `ActiveJob::SerializationError` at the enqueue, where Rails takes
+  them. Under `:sidekiq` a job object's `enqueue` is an error.
+- **Dynamic recurring tasks are stored, not run.**
+  `SolidQueue.schedule_recurring_task` and `unschedule_recurring_task`
+  write and remove the gem's `RecurringTask` row
+  (`ingest::recurring_task_api`). Solid Queue's scheduler, which runs
+  them when `config/queue.yml` sets `dynamic_tasks_enabled`, is not in
+  the emitted server; with that set, each schedule call is a warning.
 - **Recurring tasks run in process.** Solid Queue's
   `config/recurring.yml` is read as its scheduler reads it: the section
   for `Rails.env` when the file has one, else the whole file, every
