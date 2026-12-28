@@ -821,11 +821,14 @@ module ActiveRecord
         next if val.is_a?(Relation) || val.is_a?(Range)
         next if name.include?(".")
         if val.is_a?(PolymorphicCondition)
-          next if val.value.is_a?(Relation)
+          if val.value.is_a?(Relation)
+            @scope_attributes = @scope_attributes.merge({ val.type_column.to_sym => val.value.polymorphic_type })
+            next
+          end
           records = val.records
           types = records.map { |record| polymorphic_type_of(record) }.uniq
           @scope_attributes = @scope_attributes.merge({ val.type_column.to_sym => types[0] }) if types.length == 1 && types[0] != ""
-          next if records.length != 1
+          next if records.length != 1 || records[0].is_a?(Relation)
           one = records[0]
           @scope_attributes = @scope_attributes.merge({ name.to_sym => one.is_a?(Base) ? one._primary_key_value : one })
           next
@@ -5546,6 +5549,7 @@ module ActiveRecord
         else
           parts << column_predicate(key.to_s, val)
           @hash_columns << hash_column_name(key.to_s)
+          @hash_columns << val.type_column if val.is_a?(PolymorphicCondition)
         end
       end
       parts.join(" AND ")
@@ -5822,10 +5826,17 @@ module ActiveRecord
       if value.is_a?(Relation)
         return "(#{type} = #{bind_literal(value.polymorphic_type)} AND #{qcol} IN (#{value.to_subquery_sql}))"
       end
-      records = condition.records
-      names = records.map { |record| polymorphic_type_of(record) }
-      return "1=0" if names.empty?
       parts = []
+      records = []
+      condition.records.each do |record|
+        if record.is_a?(Relation)
+          parts << "(#{type} = #{bind_literal(record.polymorphic_type)} AND #{qcol} IN (#{record.to_subquery_sql}))"
+        else
+          records << record
+        end
+      end
+      names = records.map { |record| polymorphic_type_of(record) }
+      return "1=0" if names.empty? && parts.empty?
       names.uniq.each do |name|
         keys = records.select { |record| polymorphic_type_of(record) == name }
         # A bare key is compared alone, as Rails does: any type's row with it matches.
@@ -5840,6 +5851,7 @@ module ActiveRecord
 
     # "" for nil or a bare key, which names no type.
     def polymorphic_type_of(record)
+      return record.polymorphic_type if record.is_a?(Relation)
       record.is_a?(Base) ? record._polymorphic_type : ""
     end
 

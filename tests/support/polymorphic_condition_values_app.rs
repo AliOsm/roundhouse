@@ -76,6 +76,12 @@ update_all d2,t,zz
 merge t
 or d2,t
 unscope 1
+relation_build ["Depot", nil]
+relations d,t
+one_relation d2
+rewhere_rel d2
+rewhere_yard d2
+only_find d
 "##;
 
 pub fn app() -> emit_and_run::Overlay {
@@ -178,6 +184,17 @@ end
     puts "merge #{Inspection.where(yard_id: y.id).merge(Inspection.where(subject: [t])).pluck(:result).join(",")}"
     puts "or #{Inspection.where(subject: [t]).or(Inspection.where(subject: [d2])).order(:result).pluck(:result).join(",")}"
     puts "unscope #{Inspection.where(subject: [t]).unscope(where: :subject).count}"
+    puts "relation_build #{Inspection.where(subject: Depot.where(name: "D1")).build({}).then { |b| [b.subject_type, b.subject_id] }.inspect}"
+    fill(t, d, d2, y)
+    puts "relations #{Inspection.where(subject: [Depot.where(name: "D1"), t]).order(:result).pluck(:result).join(",")}"
+    puts "one_relation #{Inspection.where(subject: [Depot.where(name: "D2")]).pluck(:result).join(",")}"
+    puts "rewhere_rel #{Inspection.where(subject: [t, d]).rewhere(subject: Depot.where(name: "D2")).pluck(:result).join(",")}"
+    puts "rewhere_yard #{Inspection.where(yard: y).rewhere(yard: nil).pluck(:result).join(",")}"
+    puts "only_find #{only(d)}"
+  end
+
+  def self.only(thing)
+    Inspection.find_by!(subject: thing).result
   end
 end
 "##,
