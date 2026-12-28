@@ -79,7 +79,7 @@ fn builder_defines(app: &App, id: &crate::ident::ClassId, method: &str) -> bool 
         }
         let mut classes = app.library_classes.iter().filter(|c| c.name == current);
         let Some(class) = classes.next() else { return false };
-        if std::iter::once(class).chain(classes).any(|c| c.methods.iter().any(|m| m.name.as_str() == method && m.receiver == crate::dialect::MethodReceiver::Instance)) {
+        if std::iter::once(class).chain(classes).any(|c| c.methods().any(|m| m.name.as_str() == method && m.receiver == crate::dialect::MethodReceiver::Instance)) {
             return true;
         }
         let Some(parent) = app.library_classes.iter().filter(|c| c.name == current).find_map(|c| c.parent.clone()) else { return false };
@@ -1004,7 +1004,7 @@ fn helper_stylesheet_link_tags(app: &App) -> Vec<Diagnostic> {
     }
     let mut out = Vec::new();
     for lc in app.library_classes.iter().filter(|lc| app.helper_modules.contains(&lc.name)) {
-        for method in &lc.methods {
+        for method in lc.methods() {
             for default in method.params.iter().filter_map(|p| p.default.as_ref()) {
                 visit(default, &mut out);
             }
@@ -1042,7 +1042,7 @@ fn unlowered_time_tags(app: &App) -> Vec<Diagnostic> {
         visit(&view.body, app.unreachable_views.contains(&view.name), &mut out);
     }
     for lc in &app.library_classes {
-        for method in &lc.methods {
+        for method in lc.methods() {
             visit(&method.body, false, &mut out);
         }
     }
@@ -1336,7 +1336,7 @@ fn unlowered_simple_format(app: &App) -> Vec<Diagnostic> {
     // An app helper's runs on CRuby and JRuby (`ViewHelpers.simple_format_text`), and so does one of a module a helper includes.
     let in_a_view = |name: &ClassId| app.helper_modules.contains(name) || app.helper_method_index.values().any(|owner| owner == name);
     for lc in app.library_classes.iter().filter(|lc| !(app.native_object_extend && in_a_view(&lc.name))) {
-        for method in &lc.methods {
+        for method in lc.methods() {
             visit(&method.body, None, &mut out);
         }
     }
@@ -1414,7 +1414,7 @@ fn controller_shadowed_view_helpers(app: &App) -> Vec<Diagnostic> {
                 }) || app.library_classes.iter().any(|lc| {
                     lc.is_module
                         && !app.helper_modules.contains(&lc.name)
-                        && lc.methods.iter().any(|m| m.name == name && matches!(m.receiver, crate::dialect::MethodReceiver::Instance))
+                        && lc.methods().any(|m| m.name == name && matches!(m.receiver, crate::dialect::MethodReceiver::Instance))
                 })
             };
             let everywhere = app.helper_method_index.get(&name).is_some_and(|owner| {
@@ -1454,7 +1454,7 @@ fn controller_shadowed_view_helpers(app: &App) -> Vec<Diagnostic> {
         visit(&view.body, &names, app.unreachable_views.contains(&view.name), &mut out);
     }
     for lc in &app.library_classes {
-        for method in &lc.methods {
+        for method in lc.methods() {
             visit(&method.body, &names, false, &mut out);
         }
     }
@@ -1800,7 +1800,7 @@ fn diagnose_head(app: &App) -> Vec<Diagnostic> {
     // Declaration DSL arguments are handled by the class-body ledger;
     // this pass covers executable support methods and initializers.
     for class in app.library_classes.iter().chain(app.rails_application.iter()) {
-        for method in &class.methods {
+        for method in class.methods() {
             if class.name.0.as_str() == crate::ingest::puma_boot::CLASS {
                 diagnose_expr_in(&method.body, &mut out, false);
                 unchecked_boot_calls(&method.body, method.name_span, &mut out);
@@ -1945,7 +1945,7 @@ fn diagnose_head(app: &App) -> Vec<Diagnostic> {
     // the library policy, so a call with no runtime behind it is an error.
     if app.runs_after_initialize {
         for class in app.library_classes.iter().filter(|c| c.name.0.as_str() == crate::app::AFTER_INITIALIZE_RUNNER) {
-            for method in &class.methods {
+            for method in class.methods() {
                 diagnose_expr(&method.body, &mut out);
                 // `run` is generated; only the callbacks carry the app's spans.
                 if !method.name_span.is_synthetic() {
@@ -2203,7 +2203,7 @@ pub fn diagnose_helper_modules(app: &App) -> Vec<Diagnostic> {
     let helper_modules: crate::det::HashSet<&crate::ident::ClassId> = app.helper_method_index.values().chain(app.helper_modules.iter()).collect();
     let mut helper_out = Vec::new();
     for class in app.library_classes.iter().filter(|c| helper_modules.contains(&c.name)) {
-        for method in &class.methods {
+        for method in class.methods() {
             for default in method.params.iter().filter_map(|p| p.default.as_ref()) {
                 diagnose_expr(default, &mut helper_out);
             }
@@ -2319,7 +2319,7 @@ fn route_guard_untyped_sends(app: &App) -> Vec<Diagnostic> {
     }
     let mut out = Vec::new();
     for class in app.library_classes.iter().filter(|c| c.name.0.as_str() == crate::lower::route_guards::GUARD_CLASS) {
-        for method in &class.methods {
+        for method in class.methods() {
             // One per constraint, its first such call: the rest follow from the same value.
             let mut found = Vec::new();
             visit(&method.body, method.body.span, &mut found);

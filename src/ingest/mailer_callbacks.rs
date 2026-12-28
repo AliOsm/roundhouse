@@ -525,13 +525,13 @@ pub(crate) fn expand(app: &mut App, target: &str) -> Vec<crate::diagnostic::Diag
                                 || n == "__rescue"
                         }),
                 );
-                for m in lc.methods.iter_mut() {
+                for m in lc.methods_mut() {
                     if m.receiver == MethodReceiver::Instance && actions.contains(&m.name.as_str().to_string()) {
                         m.name = crate::ident::Symbol::from(format!("{ACTION_PREFIX}{}", m.name.as_str()));
                         m.visibility = MethodVisibility::Private;
                     }
                 }
-                lc.methods.extend(methods);
+                lc.add_methods(methods);
                 let consumed: Vec<usize> = lc
                     .calls()
                     .enumerate()
@@ -614,8 +614,7 @@ fn remove_calls(lc: &mut LibraryClass, indices: &[usize]) {
 /// The class's own public actions: what ActionMailer's class-side proxy
 /// answers (`action_methods`).
 fn actions(lc: &LibraryClass) -> Vec<String> {
-    lc.methods
-        .iter()
+    lc.methods()
         .filter(|m| {
             m.receiver == MethodReceiver::Instance
                 && m.visibility == MethodVisibility::Public
@@ -638,7 +637,7 @@ fn defined(app: &App, i: usize, parents: &HashMap<String, String>, mailers: &BTr
             break;
         }
         if let Some(lc) = app.library_classes.iter().find(|c| c.name.0.as_str() == name) {
-            out.extend(lc.methods.iter().filter(|m| m.receiver == MethodReceiver::Instance).map(|m| m.name.as_str().to_string()));
+            out.extend(lc.methods().filter(|m| m.receiver == MethodReceiver::Instance).map(|m| m.name.as_str().to_string()));
             // A module it includes (a mailer concern), and the modules that
             // one includes.
             let mut modules: Vec<String> = lc.includes().map(|id| id.0.as_str().to_string()).collect();
@@ -648,7 +647,7 @@ fn defined(app: &App, i: usize, parents: &HashMap<String, String>, mailers: &BTr
                     continue;
                 }
                 if let Some(m) = app.library_classes.iter().find(|c| c.is_module && c.name.0.as_str() == module) {
-                    out.extend(m.methods.iter().filter(|d| d.receiver == MethodReceiver::Instance).map(|d| d.name.as_str().to_string()));
+                    out.extend(m.methods().filter(|d| d.receiver == MethodReceiver::Instance).map(|d| d.name.as_str().to_string()));
                     modules.extend(m.includes().map(|id| id.0.as_str().to_string()));
                 }
             }
@@ -674,7 +673,7 @@ fn module_actions<'a>(app: &'a App, class_name: &str) -> Vec<(String, &'a crate:
         if let Some(m) = app.library_classes.iter().find(|c| c.is_module && c.name.0.as_str() == module) {
             for a in actions(m) {
                 if !out.iter().any(|(n, _)| *n == a) {
-                    let d = m.methods.iter().find(|d| d.receiver == MethodReceiver::Instance && d.name.as_str() == a).expect("an action is a method");
+                    let d = m.methods().find(|d| d.receiver == MethodReceiver::Instance && d.name.as_str() == a).expect("an action is a method");
                     out.push((a, d));
                 }
             }
@@ -790,8 +789,7 @@ fn generated_methods(
     let own_actions: BTreeSet<String> = actions(lc)
         .into_iter()
         .filter(|a| {
-            lc.methods
-                .iter()
+            lc.methods()
                 .find(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == a)
                 .is_some_and(|m| wrapper_params(m).is_some())
         })
@@ -831,13 +829,12 @@ fn generated_methods(
     // chain for an inherited action, so it gets this class's wrapper,
     // around the ancestor's body.
     let own_methods: BTreeSet<String> =
-        lc.methods.iter().filter(|m| m.receiver == MethodReceiver::Instance).map(|m| m.name.as_str().to_string()).collect();
+        lc.methods().filter(|m| m.receiver == MethodReceiver::Instance).map(|m| m.name.as_str().to_string()).collect();
     // (action, its method, the class's own, its body is a module's)
     let mut targets: Vec<(String, &crate::dialect::MethodDef, bool, bool)> = Vec::new();
     for action in actions(lc) {
         let m = lc
-            .methods
-            .iter()
+            .methods()
             .find(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == action)
             .expect("an action is a method");
         targets.push((action, m, true, false));
@@ -863,7 +860,7 @@ fn generated_methods(
                 .library_classes
                 .iter()
                 .find(|c| c.name.0.as_str() == p)
-                .and_then(|c| c.methods.iter().find(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == body))
+                .and_then(|c| c.methods().find(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == body))
             {
                 found = Some(m);
                 break;
@@ -990,7 +987,7 @@ fn generated_methods(
     if !diags.is_empty() {
         return Err("the generated chain did not ingest".into());
     }
-    let mut methods: Vec<crate::dialect::MethodDef> = classes.into_iter().flat_map(|c| c.methods).collect();
+    let mut methods: Vec<crate::dialect::MethodDef> = classes.into_iter().flat_map(|c| c.into_methods()).collect();
     for m in methods.iter_mut() {
         if let Some((_, body, _)) = generated_bodies.iter().find(|(n, _, _)| n == m.name.as_str()) {
             m.body = body.clone();
@@ -1017,7 +1014,7 @@ fn method_arity(
             break;
         }
         if let Some(lc) = app.library_classes.iter().find(|c| c.name.0.as_str() == class) {
-            if let Some(m) = lc.methods.iter().find(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == name) {
+            if let Some(m) = lc.methods().find(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == name) {
                 return Some(m.params.len());
             }
             // A module it includes (a mailer concern), as `defined` reads
@@ -1029,7 +1026,7 @@ fn method_arity(
                     continue;
                 }
                 if let Some(m) = app.library_classes.iter().find(|c| c.is_module && c.name.0.as_str() == module) {
-                    if let Some(d) = m.methods.iter().find(|d| d.receiver == MethodReceiver::Instance && d.name.as_str() == name) {
+                    if let Some(d) = m.methods().find(|d| d.receiver == MethodReceiver::Instance && d.name.as_str() == name) {
                         return Some(d.params.len());
                     }
                     modules.extend(m.includes().map(|id| id.0.as_str().to_string()));

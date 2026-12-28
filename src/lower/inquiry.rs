@@ -173,7 +173,7 @@ impl Reach {
         }
         for lc in &app.library_classes {
             let owner = lc.name.0.as_str();
-            for m in lc.methods.iter().filter(|m| m.receiver == crate::dialect::MethodReceiver::Instance) {
+            for m in lc.methods().filter(|m| m.receiver == crate::dialect::MethodReceiver::Instance) {
                 define(&mut r, owner, &m.name, crate::analyze::inquiry::tail_is_inquiry(&m.body));
             }
             let mut up: Vec<String> = lc.includes().rev().map(|i| resolve(owner, i)).collect();
@@ -239,7 +239,7 @@ fn app_predicate_methods(app: &App) -> crate::det::HashSet<Symbol> {
         }
     }
     for lc in &app.library_classes {
-        for m in lc.methods.iter().filter(|m| m.receiver == crate::dialect::MethodReceiver::Instance) {
+        for m in lc.methods().filter(|m| m.receiver == crate::dialect::MethodReceiver::Instance) {
             if m.name.as_str().ends_with('?') {
                 out.insert(m.name.clone());
             }
@@ -269,8 +269,7 @@ pub(crate) fn app_string_methods(app: &App) -> crate::det::HashSet<Symbol> {
         }
         for lc in app.library_classes.iter().filter(|lc| lc.name == id) {
             out.extend(
-                lc.methods
-                    .iter()
+                lc.methods()
                     .filter(|m| m.receiver == crate::dialect::MethodReceiver::Instance)
                     .map(|m| m.name.clone()),
             );
@@ -461,7 +460,7 @@ fn app_defines_inquiry(app: &App) -> bool {
         || app
             .library_classes
             .iter()
-            .any(|lc| lc.methods.iter().any(|d| named(&d.name)))
+            .any(|lc| lc.methods().any(|d| named(&d.name)))
         || app
             .controllers
             .iter()

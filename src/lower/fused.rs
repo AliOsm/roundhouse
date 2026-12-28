@@ -195,7 +195,7 @@ pub fn apply_fused_context_rewrites(app: &mut App, zoned_time: bool, dynamic_res
             });
         }
         for ic in &mut tm.inner_classes {
-            for m in &mut ic.methods {
+            for m in ic.methods_mut() {
                 walk_postorder(&mut m.body, &mut |e| {
                     super::webmock::rewrite_node(e);
                     super::try_guard::rewrite_node(e, &try_definers, &try_parents, dynamic_respond_to);
@@ -388,7 +388,7 @@ pub fn apply_fused_narrow_rewrites(app: &mut App) {
         }
     }
     for class in &mut app.library_classes {
-        for m in &mut class.methods {
+        for m in class.methods_mut() {
             walk_postorder(&mut m.body, &mut |e| {
                 super::session_options::rewrite_node(e);
                 super::status_literal::rewrite_node(e);

@@ -144,8 +144,7 @@ fn effects(statements: &[Node<'_>], file: &str) -> Vec<(Span, Effect)> {
 /// Whether `module`, outside its `included do`, defines the instance method `name`.
 pub(super) fn module_defines(classes: &[LibraryClass], module: &ClassId, name: &Symbol) -> bool {
     classes.iter().filter(|c| c.is_module && c.name == *module).any(|c| {
-        c.methods
-            .iter()
+        c.methods()
             .any(|m| m.receiver == MethodReceiver::Instance && m.name == *name && !super::library_concern_items::in_included_hook(c, m))
     })
 }
@@ -204,7 +203,7 @@ pub(super) fn settle_model(model: &mut Model, hooks: &[HookDef], classes: &[Libr
         let hook = method(&model.body[last]).and_then(|def| hooks.iter().find(|h| h.name == *name && h.name_span == def.name_span).map(|h| (def, h.at)));
         if let Some((mut def, at)) = hook {
             let copies = OwnBody::around(at).copies_below(&mut def);
-            let module = classes.iter().filter(|c| c.is_module).find(|c| c.methods.iter().any(|m| m.name == *name && m.name_span == def.name_span));
+            let module = classes.iter().filter(|c| c.is_module).find(|c| c.methods().any(|m| m.name == *name && m.name_span == def.name_span));
             let read_from_module = |mut def: MethodDef| {
                 if let Some(module) = module {
                     qualify(&mut def, classes, &module.name);

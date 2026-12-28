@@ -258,7 +258,7 @@ fn untyped_subexpressions_baseline() {
     let mut all_untyped: Vec<String> = Vec::new();
     let mut like_untyped = 0;
     for lc in &app.library_classes {
-        for method in &lc.methods {
+        for method in lc.methods() {
             let path = format!("{}#{}", lc.name.0.as_str(), method.name.as_str());
             let before = all_untyped.len();
             collect_untyped(&method.body, &path, &mut all_untyped);

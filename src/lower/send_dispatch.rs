@@ -80,7 +80,7 @@ pub fn apply_send_static_dispatch(
     }
     for class in &mut app.library_classes {
         if registry.get(&class.name).is_some_and(|c| c.active_record_model) { continue; }
-        for method in &mut class.methods { finders(&mut method.body, registry); }
+        for method in class.methods_mut() { finders(&mut method.body, registry); }
     }
     let providers = collect_hash_providers(app);
     let defined = defined_method_name_counts(app);
@@ -295,8 +295,9 @@ fn apply_param_selector_dispatch(
         rewrite(&mut m.body, &HashMap::default(), &lists, providers, &HashMap::default(), &bindings, registry, diags);
     };
     for lc in &mut app.library_classes {
-        for m in &mut lc.methods {
-            ground(&lc.name, m);
+        let class_name = lc.name.clone();
+        for m in lc.methods_mut() {
+            ground(&class_name, m);
         }
     }
     for model in &mut app.models {
@@ -324,7 +325,7 @@ fn selector_key(class: &ClassId, m: &MethodDef) -> SelectorKey {
 
 fn for_each_app_method<'a>(app: &'a App, f: &mut dyn FnMut(&'a ClassId, &'a MethodDef)) {
     for lc in &app.library_classes {
-        lc.methods.iter().for_each(|m| f(&lc.name, m));
+        lc.methods().for_each(|m| f(&lc.name, m));
     }
     for model in &app.models {
         model.methods().for_each(|m| f(&model.name, m));
@@ -598,7 +599,7 @@ fn apply_pattern_name_dispatch(app: &mut App, registry: &HashMap<ClassId, ClassI
                     _ => None,
                 })
                 .collect();
-            let methods = c.methods.iter().map(|m| (m.name.clone(), m.receiver == MethodReceiver::Class, m.params.clone())).collect();
+            let methods = c.methods().map(|m| (m.name.clone(), m.receiver == MethodReceiver::Class, m.params.clone())).collect();
             (c.name.clone(), c.is_module, c.cloned_includes(), c.parent.clone(), extends, methods)
         })
         .collect();
@@ -687,7 +688,7 @@ fn apply_pattern_name_dispatch(app: &mut App, registry: &HashMap<ClassId, ClassI
     };
     for lc in &mut app.library_classes {
         let owner = lc.name.clone();
-        for m in &mut lc.methods {
+        for m in lc.methods_mut() {
             let side = m.receiver == MethodReceiver::Class;
             crate::lower::controller_to_library::util::map_expr_mut(&mut m.body, &|e| {
                 let ExprNode::Send { recv, method, args, block: None, .. } = &*e.node else { return None };
@@ -1841,7 +1842,7 @@ fn collect_hash_providers(app: &App) -> HashProviders {
             .chain(lc.own_constants())
             .flat_map(|(n, e)| [(n.as_str().to_string(), e), (format!("{}::{n}", lc.name.0), e)])
             .collect();
-        for m in &lc.methods {
+        for m in lc.methods() {
             register(lc.name.0.as_str(), &consts, &m.name, &m.body);
         }
     }
@@ -1895,7 +1896,7 @@ fn defined_method_name_counts(app: &App) -> HashMap<Symbol, usize> {
             }
         }
         for lc in &app.library_classes {
-            for m in &lc.methods {
+            for m in lc.methods() {
                 bump(&m.name, m.name_span);
             }
         }

@@ -128,7 +128,7 @@ fn qualify_model_constants(app: &mut App, module: &ClassId) {
     let concern = module.0.as_str();
     for class in app.library_classes.iter_mut().filter(|class| class.name == *module) {
         let qualify = |expr: &mut Expr| super::app::qualify_carried_constants(expr, concern, &defined);
-        for method in &mut class.methods {
+        for method in class.methods_mut() {
             for param in &mut method.params {
                 if let Some(default) = &mut param.default {
                     qualify(default);

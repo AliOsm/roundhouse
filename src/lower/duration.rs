@@ -155,7 +155,7 @@ pub(crate) fn app_defined_units(app: &App) -> BTreeSet<String> {
     }
     let mut out = BTreeSet::new();
     for lc in &app.library_classes {
-        for m in &lc.methods {
+        for m in lc.methods() {
             if m.receiver == crate::dialect::MethodReceiver::Instance {
                 record_unit(&mut out, m.name.as_str());
             }
@@ -397,7 +397,7 @@ pub(crate) fn app_defines_temporal_predicates(app: &App) -> bool {
     }) || app
         .library_classes
         .iter()
-        .any(|c| c.methods.iter().any(|m| is_pred(&m.name)))
+        .any(|c| c.methods().any(|m| is_pred(&m.name)))
 }
 
 /// `<t>.after?(x)` → `<t> > x`, `<t>.before?(x)` → `<t> < x`.

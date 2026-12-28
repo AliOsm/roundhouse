@@ -1533,7 +1533,7 @@ impl App {
         }
         for lc in &self.library_classes {
             if lc.name.0.as_str() == name {
-                if let Some(lit) = explicit_model_name_of_methods(lc.methods.iter()) {
+                if let Some(lit) = explicit_model_name_of_methods(lc.methods()) {
                     return Some(lit);
                 }
             }

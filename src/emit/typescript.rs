@@ -531,7 +531,7 @@ pub fn emit(app: &App) -> Vec<EmittedFile> {
         let mut all_async_names: crate::det::HashSet<crate::ident::Symbol> =
             crate::det::HashSet::default();
         for class in &all_classes {
-            for method in &class.methods {
+            for method in class.methods() {
                 if method.is_async {
                     all_async_names.insert(method.name.clone());
                 }
@@ -596,8 +596,8 @@ pub fn emit(app: &App) -> Vec<EmittedFile> {
         // tsc-rejects with TS1308 (await outside async function).
         for (idx, lc) in test_lcs.iter().enumerate() {
             if let Some(target) = test_lowered.get_mut(idx) {
-                for (mi, m) in lc.methods.iter().enumerate() {
-                    if let Some(t) = target.test_class.methods.get_mut(mi) {
+                for (mi, m) in lc.methods().enumerate() {
+                    if let Some(t) = target.test_class.methods_mut().nth(mi) {
                         t.is_async = m.is_async;
                     }
                 }
@@ -607,8 +607,8 @@ pub fn emit(app: &App) -> Vec<EmittedFile> {
         for lowered in test_lowered.iter_mut() {
             for ic_target in lowered.inner_classes.iter_mut() {
                 if let Some(ic_src) = tic_iter.next() {
-                    for (mi, m) in ic_src.methods.iter().enumerate() {
-                        if let Some(t) = ic_target.methods.get_mut(mi) {
+                    for (mi, m) in ic_src.methods().enumerate() {
+                        if let Some(t) = ic_target.methods_mut().nth(mi) {
                             t.is_async = m.is_async;
                         }
                     }
@@ -702,7 +702,7 @@ pub fn emit(app: &App) -> Vec<EmittedFile> {
             Some(shakeable) => {
                 let filtered =
                     crate::treeshake::filter_synthesized_model_methods(lc, shakeable, &reach);
-                synth_dropped += lc.methods.len() - filtered.methods.len();
+                synth_dropped += lc.method_count() - filtered.method_count();
                 filtered
             }
             None => lc.clone(),
@@ -737,8 +737,7 @@ pub fn emit(app: &App) -> Vec<EmittedFile> {
             .iter()
             .flat_map(|c| {
                 let cname = c.name.clone();
-                c.methods
-                    .iter()
+                c.methods()
                     .filter(|m| m.is_async)
                     .map(move |m| (cname.clone(), m.name.clone()))
             })
@@ -756,10 +755,9 @@ pub fn emit(app: &App) -> Vec<EmittedFile> {
             .into_iter()
             .map(|c| {
                 use crate::dialect::AccessorKind;
-                let total = c.methods.len();
+                let total = c.method_count();
                 let always = c
-                    .methods
-                    .iter()
+                    .methods()
                     .filter(|m| {
                         matches!(
                             m.kind,
@@ -774,8 +772,7 @@ pub fn emit(app: &App) -> Vec<EmittedFile> {
                 // share bounds how much typed-receiver precision work
                 // could still shrink the output.
                 let fallback_only = filtered
-                    .methods
-                    .iter()
+                    .methods()
                     .filter(|m| {
                         use crate::dialect::AccessorKind;
                         !matches!(
@@ -789,7 +786,7 @@ pub fn emit(app: &App) -> Vec<EmittedFile> {
                     c.name.0.as_str().to_string(),
                     total,
                     always,
-                    filtered.methods.len(),
+                    filtered.method_count(),
                     fallback_only,
                 ));
                 filtered
@@ -801,13 +798,14 @@ pub fn emit(app: &App) -> Vec<EmittedFile> {
         // mismatch (`Base` vs `ActiveRecord::Base`).
         if !runtime_async_marks.is_empty() {
             for class in classes.iter_mut() {
-                let cname_raw = class.name.0.as_str();
+                let class_name = class.name.clone();
+                let cname_raw = class_name.0.as_str();
                 let cname_last = cname_raw.rsplit("::").next().unwrap_or(cname_raw);
-                for method in class.methods.iter_mut() {
+                for method in class.methods_mut() {
                     if method.is_async {
                         continue;
                     }
-                    let exact = (class.name.clone(), method.name.clone());
+                    let exact = (class_name.clone(), method.name.clone());
                     if runtime_async_marks.contains(&exact) {
                         method.is_async = true;
                         continue;
@@ -1778,7 +1776,7 @@ fn static_field_names(class: &crate::dialect::LibraryClass) -> crate::det::HashS
     use crate::dialect::{AccessorKind, MethodReceiver};
     let mut names = crate::det::HashSet::default();
     let mut ivars: indexmap::IndexMap<String, Ty> = indexmap::IndexMap::new();
-    for m in &class.methods {
+    for m in class.methods() {
         if !matches!(m.receiver, MethodReceiver::Class) {
             continue;
         }
@@ -1796,7 +1794,7 @@ fn instance_field_names(class: &crate::dialect::LibraryClass) -> crate::det::Has
     use crate::dialect::{AccessorKind, MethodReceiver};
     let mut names = crate::det::HashSet::default();
     let mut ivars: indexmap::IndexMap<String, Ty> = indexmap::IndexMap::new();
-    for m in &class.methods {
+    for m in class.methods() {
         if !matches!(m.receiver, MethodReceiver::Instance) {
             continue;
         }
@@ -1872,7 +1870,7 @@ pub(super) fn js_library_class(
     // `def self.label` are both kept).
     let mut side_field_names: [crate::det::HashSet<String>; 2] = Default::default();
     let side = |is_static: bool| usize::from(is_static);
-    for m in &class.methods {
+    for m in class.methods() {
         if is_attr_reader(m) {
             // A temporal reader emits as a `Date` getter (below), not a
             // stored field — reserve the name and skip the stored-field
@@ -1903,7 +1901,7 @@ pub(super) fn js_library_class(
     // didn't infer one.
     let mut ivar_assignments: indexmap::IndexMap<String, Ty> = indexmap::IndexMap::new();
     let mut static_ivar_assignments: indexmap::IndexMap<String, Ty> = indexmap::IndexMap::new();
-    for m in &class.methods {
+    for m in class.methods() {
         match m.receiver {
             MethodReceiver::Instance => {
                 collect_ivar_assignments(&m.body, &mut ivar_assignments);
@@ -2008,7 +2006,7 @@ pub(super) fn js_library_class(
         // and instance sides apart, as Ruby keeps a constant apart from an
         // instance method of the same name.
         if fields.iter().any(|f| f.2 && f.0 == name.as_str())
-            || class.methods.iter().any(|m| m.receiver == crate::dialect::MethodReceiver::Class && m.name.as_str() == name.as_str())
+            || class.methods().any(|m| m.receiver == crate::dialect::MethodReceiver::Class && m.name.as_str() == name.as_str())
         {
             report_undeclared_constant(
                 class,
@@ -2110,7 +2108,7 @@ pub(super) fn js_library_class(
     // gated these out of the stored-field passes above.) Reuse
     // `js_class_member` for the body/return-type machinery, then flip
     // the member kind to a getter.
-    for m in &class.methods {
+    for m in class.methods() {
         if is_temporal_reader(m) {
             let mut member = class_member(class, m, has_parent)?;
             if let js_ast::JsClassMember::Method { kind, .. } = &mut member {
@@ -2135,7 +2133,7 @@ pub(super) fn js_library_class(
     // Per side, as `side_field_names`: a static `ready?` keeps its name
     // beside an instance `is_ready`.
     let mut sanitized_seen: [crate::det::HashSet<String>; 2] = side_field_names.clone();
-    for m in &class.methods {
+    for m in class.methods() {
         let raw = m.name.as_str();
         if !raw.ends_with('?') && !raw.ends_with('!') {
             sanitized_seen[side(matches!(m.receiver, MethodReceiver::Class))]
@@ -2144,8 +2142,7 @@ pub(super) fn js_library_class(
     }
 
     let methods_to_emit: Vec<&crate::dialect::MethodDef> = class
-        .methods
-        .iter()
+        .methods()
         .filter(|m| !is_attr_reader(m) && !is_attr_writer(m))
         .filter(|m| {
             // Operator-method names (`[]`, `[]=`, `==`, …) aren't
@@ -2225,7 +2222,7 @@ fn memoized_literals(
 ) -> crate::det::HashMap<(String, bool), &crate::expr::Expr> {
     use crate::expr::{ExprNode, LValue, OpAssignOp};
     let mut out = crate::det::HashMap::default();
-    for m in &class.methods {
+    for m in class.methods() {
         if !m.params.is_empty() {
             continue;
         }
@@ -2993,7 +2990,7 @@ fn class_body_static_ivars<'a>(
         e.node.for_each_child(&mut |c| reads(c, out));
     }
     let mut read = crate::det::HashSet::default();
-    for m in class.methods.iter().filter(|m| matches!(m.receiver, crate::dialect::MethodReceiver::Class)) {
+    for m in class.methods().filter(|m| matches!(m.receiver, crate::dialect::MethodReceiver::Class)) {
         reads(&m.body, &mut read);
         // A parameter default (`def self.status(value = @armed)`) reads
         // it too.

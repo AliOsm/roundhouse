@@ -52,7 +52,7 @@ impl Modules {
         let mut out = Modules { known, hooked: HashSet::default() };
         for lc in modules() {
             let own = app.concern_model_items.get(&lc.name).is_some_and(|items| !items.is_empty())
-                || lc.methods.iter().any(|m| {
+                || lc.methods().any(|m| {
                     (m.receiver == MethodReceiver::Class && hook(m.name.as_str())) || app.concern_class_side_spans.contains(&m.name_span)
                 })
                 || lc.calls().any(|e| matches!(&*e.node, ExprNode::Send { recv: None, method, block: Some(_), .. } if hook(method.as_str())));
@@ -61,7 +61,7 @@ impl Modules {
             }
         }
         let hooks: HashSet<String> = modules()
-            .filter(|lc| lc.methods.iter().any(|m| m.receiver == MethodReceiver::Instance && hook(m.name.as_str())))
+            .filter(|lc| lc.methods().any(|m| m.receiver == MethodReceiver::Instance && hook(m.name.as_str())))
             .map(|lc| lc.name.0.as_str().to_string())
             .collect();
         for lc in modules() {
