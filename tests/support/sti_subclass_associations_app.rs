@@ -12,10 +12,12 @@ pub fn app() -> Overlay {
         .write("app/models/upload.rb", "class Upload < ApplicationRecord\nend\n")
         .write("app/models/seat.rb", "class Seat < ApplicationRecord\nend\n")
         .write("app/models/item.rb", "class Item < ApplicationRecord\nend\n")
-        .write("app/models/ticket_item.rb", "class TicketItem < Item\n  has_many :photos, dependent: :destroy\n  has_many :uploads, as: :owner, dependent: :delete_all\n  has_one :seat, dependent: :destroy\nend\n")
+        .write("app/models/ticket_item.rb", "class TicketItem < Item\n  has_many :photos, dependent: :destroy\n  has_many :uploads, as: :owner, dependent: :delete_all\n  has_one :seat, dependent: :destroy\n  has_many :tags, dependent: :destroy\nend\n")
+        .write("app/models/ticket_item/tag.rb", "class TicketItem::Tag < ApplicationRecord\n  self.table_name = \"item_tags\"\nend\n")
+        .write("app/models/tag.rb", "class Tag < ApplicationRecord\nend\n")
         .write("app/models/vip_item.rb", "class VipItem < TicketItem\nend\n")
         .write("app/models/plain_item.rb", "class PlainItem < Item\nend\n")
-        .write("app/models/loose_item.rb", "class LooseItem < Item\n  has_many :notes, class_name: \"Photo\", foreign_key: :item_id, dependent: :nullify\nend\n")
+        .write("app/models/loose_item.rb", "class LooseItem < Item\n  has_many :notes, class_name: \"::Photo\", foreign_key: :item_id, dependent: :nullify\nend\n")
         .write("app/models/coded_item.rb", "class CodedItem < Item\n  has_many :shots, class_name: \"Photo\", foreign_key: :item_id, primary_key: :code, dependent: :delete_all\n  has_many :files, -> { where(name: \"mine\") }, class_name: \"Upload\", as: :owner\nend\n")
         .write("app/models/held_item.rb", "class HeldItem < Item\n  has_many :seats, foreign_key: :ticket_item_id, dependent: :restrict_with_error\n  has_one :record, class_name: \"Photo\", foreign_key: :item_id, dependent: :destroy\nend\n")
         .write("app/models/item_run.rb", RUN)
@@ -36,6 +38,12 @@ const SCHEMA: &str = r#"ActiveRecord::Schema.define(version: 1) do
     t.string "owner_type"
     t.integer "owner_id"
     t.string "name"
+  end
+  create_table "item_tags" do |t|
+    t.integer "ticket_item_id"
+  end
+  create_table "tags" do |t|
+    t.integer "ticket_item_id"
   end
   create_table "seats" do |t|
     t.integer "ticket_item_id"
@@ -63,8 +71,15 @@ const RUN: &str = r#"class ItemRun
     lines << [Photo.pluck(:name), Upload.pluck(:name), Seat.count]
     loose = LooseItem.create!(name: "l")
     loose.notes.create!(name: "n")
+    lines << [loose.notes.first.class.name, LooseItem.find(loose.id).notes.map(&:name)]
     loose.destroy
     lines << Photo.where(name: "n").pluck(:item_id)
+    tagged = TicketItem.create!(name: "g")
+    tagged.tags.create!
+    Tag.create!(ticket_item_id: tagged.id)
+    lines << [tagged.tags.first.class.name, TicketItem::Tag.count]
+    Item.find(tagged.id).destroy
+    lines << [TicketItem::Tag.count, Tag.count]
     held = TicketItem.create!(name: "h")
     held.photos.create!(name: "kept")
     lines << [Item.find(held.id).destroy == false, Item.exists?(held.id), Photo.where(name: "kept").count]
@@ -92,7 +107,7 @@ end
 "#;
 
 pub const SCRIPT: &str = r#"got = ItemRun.lines
-want = [true, "Item", ["p"], 1, [3, 2, 2], [["same id"], ["same id"], 1], [nil], [true, true, 1], 0, ["mine"], [false, ["Cannot delete record because dependent seats exist"]], ["second"], 0]
+want = [true, "Item", ["p"], 1, [3, 2, 2], [["same id"], ["same id"], 1], ["Photo", ["n"]], [nil], ["TicketItem::Tag", 1], [0, 1], [true, true, 1], 0, ["mine"], [false, ["Cannot delete record because dependent seats exist"]], ["second"], 0]
 raise got.inspect unless got == want
 puts "subclass associations passed"
 "#;

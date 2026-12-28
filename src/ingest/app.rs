@@ -13878,10 +13878,6 @@ fn resolve_namespaced_targets(app: &mut App) {
     let models: crate::det::HashSet<String> = app.models.iter().map(|m| m.name.0.as_str().to_string()).collect();
     for model in &mut app.models {
         let owner = model.name.0.as_str().to_string();
-        let scopes: Vec<String> = {
-            let parts: Vec<&str> = owner.split("::").collect();
-            (1..=parts.len()).rev().map(|n| parts[..n].join("::")).collect()
-        };
         for item in &mut model.body {
             let ModelBodyItem::Association { assoc, .. } = item else { continue };
             let target = match assoc {
@@ -13891,21 +13887,26 @@ fn resolve_namespaced_targets(app: &mut App) {
                 | Association::HasOne { target, .. }
                 | Association::HasAndBelongsToMany { target, .. } => target,
             };
-            let written = target.0.as_str().to_string();
-            if let Some(top) = written.strip_prefix("::") {
-                *target = crate::ident::ClassId(crate::ident::Symbol::from(top));
-                continue;
-            }
-            // Rails' `_klass`: an association named for its own model (`belongs_to :article` in `Article`) tries
-            // the top-level class first.
-            if crate::naming::demodulize(&owner) == written && models.contains(&written) {
-                continue;
-            }
-            if let Some(found) = scopes.iter().map(|scope| format!("{scope}::{written}")).find(|name| models.contains(name)) {
-                *target = crate::ident::ClassId(crate::ident::Symbol::from(found.as_str()));
-            }
+            *target = namespaced_target(&owner, target, |name| models.contains(name));
         }
     }
+}
+
+/// The class `written` names in an association of `owner`.
+pub(super) fn namespaced_target(owner: &str, written: &crate::ident::ClassId, is_model: impl Fn(&str) -> bool) -> crate::ident::ClassId {
+    let named = |name: &str| crate::ident::ClassId(crate::ident::Symbol::from(name));
+    let name = written.0.as_str();
+    if let Some(top) = name.strip_prefix("::") {
+        return named(top);
+    }
+    // Rails' `_klass`: an association named for its own model (`belongs_to :article` in `Article`) tries
+    // the top-level class first.
+    if crate::naming::demodulize(owner) == name && is_model(name) {
+        return written.clone();
+    }
+    let parts: Vec<&str> = owner.split("::").collect();
+    let mut inside = (1..=parts.len()).rev().map(|n| format!("{}::{name}", parts[..n].join("::")));
+    inside.find(|name| is_model(name)).map_or_else(|| written.clone(), |found| named(&found))
 }
 
 fn resolve_through_targets(app: &mut App) {
