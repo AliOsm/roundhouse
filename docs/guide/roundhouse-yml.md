@@ -127,7 +127,12 @@ test, and the emitted runner reports `<Class>: <N> tests passed`.
 The supported subset:
 
 - `RSpec.describe`, `describe`, `context`, with a constant, a string,
-  or both, and `type: :model`, `:lib` or `:request` metadata;
+  or both, and `type:` metadata. `:request` is an integration test;
+  `:model`, `:lib`, `:job` and any type of the suite's own
+  (`type: :service`) are plain test cases. The types rspec-rails gives
+  more to (`:controller`, `:helper`, `:mailer`, `:view`, `:routing`,
+  `:feature`, `:system`, `:channel`, `:generator`, `:mailbox`) are
+  refused;
 - `let`, `let!`, `subject`, `subject(:name)`, `described_class`, and the
   implicit `subject` (`described_class.new`);
 - `before` and `after`, bare or `(:each)` / `(:example)`; `after` hooks
@@ -217,9 +222,10 @@ form:
   `infer_spec_type_from_file_location!`, and settings that change no
   verdict (fixture paths, ordering, backtraces, formatters, the
   transaction mode);
-- a hook or `include` filtered by `type:` applies to that type; one
-  filtered by other metadata applies to no supported example, because
-  such examples are refused themselves;
+- a hook or `include` filtered by `type:` applies to that type, the
+  suite's own types included; one filtered by a refused type or by other
+  metadata applies to no supported example, because such examples are
+  refused themselves;
 - methods the helper files define at the top level, for the examples
   that call them;
 - `RSpec::Matchers.define`, so a spec that uses the custom matcher is
@@ -234,7 +240,10 @@ Anything else is refused by name: `roundhouse check` reports it, and
 that need it. Not read yet: `spy`, `instance_spy`, `class_spy` and
 `object_double`, shared examples and contexts,
 `around` hooks, `before(:all)` and `before(:suite)`, and modules from
-gems (`config.include FactoryBot::Syntax::Methods`).
+gems (`config.include FactoryBot::Syntax::Methods`),
+`config.define_derived_metadata`, and a shared context that its own
+metadata includes (`RSpec.shared_context "setup", type: :service`, unless
+`shared_context_metadata_behavior` is `:apply_to_host_groups`).
 
 ## `exclude`
 
