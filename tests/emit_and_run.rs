@@ -24348,6 +24348,10 @@ mod touch_saved_changes_app;
 mod increment_touch;
 #[path = "support/increment_touch_app.rs"]
 mod increment_touch_app;
+#[path = "emit_and_run/pluck_rows.rs"]
+mod pluck_rows;
+#[path = "support/pluck_rows_app.rs"]
+mod pluck_rows_app;
 #[path = "emit_and_run/touch_saved_changes.rs"]
 mod touch_saved_changes;
 #[path = "support/run_callbacks_app.rs"]
