@@ -79,6 +79,12 @@ mod time_change_usec_contract;
 mod time_change_usec;
 #[path = "emit_and_run/controller_constant_rooting.rs"]
 mod controller_constant_rooting;
+#[path = "support/route_forms_app.rs"]
+mod route_forms_app;
+#[path = "emit_and_run/route_forms.rs"]
+mod route_forms;
+#[path = "emit_and_run/route_scope_options.rs"]
+mod route_scope_options;
 #[path = "emit_and_run/rate_limits.rs"]
 mod rate_limits;
 #[path = "emit_and_run/config_for.rs"]

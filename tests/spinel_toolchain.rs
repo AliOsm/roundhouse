@@ -955,6 +955,10 @@ mod inserted_rows_result;
 mod stdlib_singleton_contract;
 #[path = "spinel_toolchain/sti_has_many.rs"]
 mod sti_has_many;
+#[path = "support/route_forms_app.rs"]
+mod route_forms_app;
+#[path = "spinel_toolchain/route_forms.rs"]
+mod route_forms;
 #[path = "support/sti_has_many_app.rs"]
 mod sti_has_many_app;
 #[path = "spinel_toolchain/select_alias_forms.rs"]
