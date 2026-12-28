@@ -12,8 +12,11 @@ pub(super) fn register(classes: &mut HashMap<ClassId, ClassInfo>, app: &App) {
     // same declared surface as test lowering, without replacing an
     // already registered production class or guessing a return type.
     for inner in app.test_modules.iter().flat_map(|module| &module.inner_classes) {
-        classes.entry(inner.name.clone())
-            .or_insert_with(|| crate::lower::class_info_from_library_class(inner));
+        classes.entry(inner.name.clone()).or_insert_with(|| {
+            let mut info = crate::lower::class_info_from_library_class(inner);
+            info.test_declared = true;
+            info
+        });
     }
     for module in &app.test_modules {
         let cls = classes.entry(module.name.clone()).or_default();
