@@ -536,6 +536,34 @@ fn controller_state_ivars(files: &mut [(String, String)]) -> Result<(), String> 
     Ok(())
 }
 
+/// `fresh_when` and `stale?` of the Ruby family take Rails' arguments, where every other target keeps base.rb's stubs: those
+/// go from its tree, and the runtime's `VIEWS_DIGEST` becomes the digest of the app's views.
+fn ship_freshness(app: &App, files: &mut [(String, String)]) -> Result<(), String> {
+    use sha2::{Digest, Sha256};
+    let mut views: Vec<(&str, String)> = app.views.iter().map(|v| (v.name.as_str(), crate::emit::ruby::expr::emit_expr(&v.body))).collect();
+    views.sort();
+    let mut digest = Sha256::new();
+    for (name, body) in &views {
+        digest.update(name.as_bytes());
+        digest.update([0]);
+        digest.update(body.as_bytes());
+        digest.update([0]);
+    }
+    let digest: String = digest.finalize().iter().take(8).map(|b| format!("{b:02x}")).collect();
+    for (path, cut, put) in [
+        ("runtime/action_controller/base.rb", "    def fresh_when(subject)\n    end\n\n    def stale?(etag: nil, last_modified: nil, public: false)\n      true\n    end\n\n", String::new()),
+        ("sig/runtime/action_controller/base.rbs", "    def fresh_when: (untyped subject) -> void\n    def stale?: (?etag: untyped, ?last_modified: untyped, ?public: bool) -> bool\n", String::new()),
+        ("runtime/action_controller_freshness.rb", "    VIEWS_DIGEST = \"\"\n", format!("    VIEWS_DIGEST = \"{digest}\"\n")),
+    ] {
+        let (_, text) = files.iter_mut().find(|(p, _)| p == path).ok_or_else(|| format!("ship_freshness: no {path}"))?;
+        if !text.contains(cut) {
+            return Err(format!("ship_freshness: {path} no longer has {cut:?}"));
+        }
+        *text = text.replacen(cut, &put, 1);
+    }
+    Ok(())
+}
+
 /// Produce the file set for `target`. `app` must already be ingested
 /// and analyzed. `fixture` is the source-app path on disk — needed
 /// by `Blog` (walks the fixture) and `Ruby` (copies `app/javascript`
@@ -14851,6 +14879,7 @@ fn spinel_files(app: &App, fixture: &Path, param_binds: bool, cruby: bool) -> Re
     widen_key_contract(app, &mut files)?;
     widen_unknown_attribute_record(app, &mut files)?;
     controller_state_ivars(&mut files)?;
+    ship_freshness(app, &mut files)?;
     // Relation Base→untyped rewrite is Spinel-only (see
     // `spinel_relation_model_handle` call sites). `ruby_family_runtime_files`
     // shares this tree and must keep Base for CRuby/JRuby Bar A/B.

@@ -1,0 +1,15 @@
+module ActionController
+  class Base
+    VIEWS_DIGEST: String
+    def fresh_when: (?untyped object, ?etag: untyped, ?weak_etag: untyped, ?strong_etag: untyped, ?last_modified: untyped, ?public: bool, ?cache_control: Hash[Symbol, untyped]?, ?template: untyped) -> void
+    def stale?: (?untyped object, ?etag: untyped, ?weak_etag: untyped, ?strong_etag: untyped, ?last_modified: untyped, ?public: bool, ?cache_control: Hash[Symbol, untyped]?, ?template: untyped) -> bool
+    def http_cache_forever: (?public: bool) { () -> untyped } -> untyped
+    def must_understand: () -> nil
+    def describe_freshness: (untyped object, untyped etag, untyped weak_etag, untyped strong_etag, untyped last_modified, bool public, Hash[Symbol, untyped]? cache_control, untyped template) -> nil
+    def freshness_digest: (untyped validator, untyped template) -> String
+    def _etaggers: () -> Array[untyped]
+    def freshness_modified_at: (untyped object) -> untyped
+    def freshness_time: (untyped value) -> untyped
+    def request_fresh?: () -> bool
+  end
+end

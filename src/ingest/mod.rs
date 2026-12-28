@@ -101,6 +101,7 @@ mod action_controller_caching_config;
 mod json_response_config;
 mod active_job_config;
 mod caches_page;
+mod controller_etag;
 pub(crate) mod own_serializable_hash;
 mod variant_templates;
 mod rescue_from_lists;

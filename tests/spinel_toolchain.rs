@@ -731,6 +731,10 @@ mod route_files_contract;
 mod public_error_pages_app;
 #[path = "spinel_toolchain/public_error_pages.rs"]
 mod public_error_pages;
+#[path = "support/freshness_app.rs"]
+mod freshness_app;
+#[path = "spinel_toolchain/freshness.rs"]
+mod freshness;
 #[path = "spinel_toolchain/route_files.rs"]
 mod route_files;
 #[path = "support/route_request_defaults.rs"]

@@ -283,5 +283,17 @@ module ActionDispatch
     def [](key)
       @flash[key]
     end
+
+    def alert=(value)
+      @flash.alert = value
+      @flash.mark_shown(:alert)
+      value
+    end
+
+    def notice=(value)
+      @flash.notice = value
+      @flash.mark_shown(:notice)
+      value
+    end
   end
 end
