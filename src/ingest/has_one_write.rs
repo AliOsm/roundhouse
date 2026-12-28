@@ -190,8 +190,9 @@ pub(crate) fn expand(app: &mut App) {
                 } else {
                     (format!("@{n}_loaded"), format!("@{n}_cache"), String::new(), format!("    errors.add(:{n}, :invalid) unless record.valid?\n"))
                 };
+                // Not entered again: two records that hold each other would validate without end (`define_non_cyclic_method`).
                 let src = format!(
-                    "class Generated\n  def __validate_{n}_target\n    return unless {loaded}\n    record = {record}\n    return if record.nil?\n{skip_marked}    return unless record.new_record? || record.changed?\n{report}  end\n\n  validate :__validate_{n}_target\nend\n"
+                    "class Generated\n  def __validate_{n}_target\n    return if @__validating_{n}_target\n    return unless {loaded}\n    record = {record}\n    return if record.nil?\n{skip_marked}    return unless record.new_record? || record.changed?\n    @__validating_{n}_target = true\n    begin\n{report}    ensure\n      @__validating_{n}_target = false\n    end\n  end\n\n  validate :__validate_{n}_target\nend\n"
                 );
                 if let Some(items) = super::validates_with::ingest_source(&src, &model.name) {
                     inserts.push((index + 1, items));

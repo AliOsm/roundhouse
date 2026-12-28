@@ -23,6 +23,11 @@ end
   accepts_nested_attributes_for :nested_delivery
 end
 "##)
+        .write("app/models/peer.rb", r##"class Peer < ApplicationRecord
+  has_one :peer, class_name: "Peer", foreign_key: :peer_id, autosave: true
+  validates :name, presence: true
+end
+"##)
         .write("app/models/delivery.rb", r##"class Delivery < ApplicationRecord
   belongs_to :quote, optional: true
   validates :title, presence: true, length: { maximum: 10 }
@@ -45,6 +50,11 @@ end
     loose = Quote.new
     loose.build_loose_delivery(title: "")
     check("validate: false does not check it", loose.valid?)
+    left = Peer.new(name: "l")
+    right = Peer.new(name: "")
+    left.peer = right
+    right.peer = left
+    check("two that hold each other end", !left.valid? && left.errors.full_messages == ["Peer name can't be blank"])
     grouped = Quote.new
     grouped.build_grouped_delivery(title: "")
     check("nor one with_options gives", grouped.valid?)
@@ -59,6 +69,10 @@ end
         .write("db/schema.rb", r##"ActiveRecord::Schema.define do
   create_table "quotes", force: :cascade do |t|
     t.string "ref"
+  end
+  create_table "peers", force: :cascade do |t|
+    t.integer "peer_id"
+    t.string "name"
   end
   create_table "deliveries", force: :cascade do |t|
     t.integer "quote_id"
