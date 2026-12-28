@@ -815,8 +815,24 @@ pub(super) fn has_str_coercion(e: &Expr) -> bool {
         != 0
 }
 
+fn with_native_loop<R>(active: bool, f: impl FnOnce() -> R) -> R {
+    let ctx = current_emit_ctx().expect("native loop outside with_emit_ctx");
+    let previous = ctx.in_native_loop.replace(active);
+    let result = f();
+    ctx.in_native_loop.set(previous);
+    result
+}
+
+fn emit_loop_body(body: &Expr) -> String {
+    with_native_loop(true, || with_declared_vars_scope(|| emit_expr(body)))
+}
+
 /// Render a Rust expression node after shared complete-call primitive classification.
 fn emit_expr_inner(e: &Expr) -> String {
+    let native_loop = current_emit_ctx().is_some_and(|ctx| ctx.in_native_loop.get());
+    if native_loop && matches!(&*e.node, ExprNode::Lambda { .. } | ExprNode::Send { block: Some(_), .. }) {
+        return with_native_loop(false, || emit_expr_inner(e));
+    }
     if let Some(s) = rescued_expr(e) {
         return s;
     }
@@ -1108,6 +1124,20 @@ fn emit_expr_inner(e: &Expr) -> String {
                             && each_block_mutates_param(body, p)
                             && matches!(&*r.node, ExprNode::Var { name, .. } if is_mut_var(name.as_str()));
                         let recv_s = if recv_mutated { emit_send_recv(r) } else { emit_expr(r) };
+                        // A return inside Ruby each exits the surrounding
+                        // method. A for_each closure would catch it. Use a
+                        // loop for scalar arrays so the binding is a value,
+                        // and retain existing storage rules for other types.
+                        if contains_jump(body) && !was_option && matches!(
+                            r.ty.as_ref(), Some(crate::ty::Ty::Array { elem }) if is_copy_ty(elem)
+                        ) {
+                            let name = util::escape_rust_keyword(p);
+                            let body = emit_loop_body(body);
+                            return format!(
+                                "for {name} in ({recv_s}).iter().copied() {{\n{};\n}}",
+                                indent(&body, 1)
+                            );
+                        }
                         let body_s = emit_expr(body);
                         let closure = if body_s.contains('\n') {
                             format!("|{p}| {{\n{};\n}}", indent(&body_s, 1))
@@ -1288,6 +1318,8 @@ fn emit_expr_inner(e: &Expr) -> String {
             emit_expr(&crate::expr::desugar_op_assign(target, *op, value, e.span))
         }
         ExprNode::Return { value } => emit_return(value),
+        ExprNode::Next { value: None } if native_loop => "continue".to_string(),
+        ExprNode::Break { value: None } if native_loop => "break".to_string(),
         ExprNode::While { cond, body, until_form } => emit_while(cond, body, *until_form),
         ExprNode::Hash { entries, .. } => emit_hash(entries),
         ExprNode::Array { elements, .. } => emit_array(elements, e.ty.as_ref()),
