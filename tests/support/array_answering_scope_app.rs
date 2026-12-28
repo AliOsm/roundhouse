@@ -26,8 +26,8 @@ end
 const GOAL: &str = r##"class Goal < ApplicationRecord
   belongs_to :reader
   scope :readers_in, ->(year) { where(year: year).map(&:reader) }
-  scope :years, -> { order(:year).map { |goal| goal.year } }
-  scope :late_years, -> { where("year > 2020").years }
+  scope :year_list, -> { order(:year).map { |goal| goal.year } }
+  scope :late_list, -> { where("year > 2020").year_list }
 end
 "##;
 
@@ -39,8 +39,8 @@ const REPORT: &str = r##"class Report
     [
       Goal.order(:id).readers_in(2020).uniq.map { |reader| reader.shout },
       ann.goals.readers_in(2020).map { |reader| reader.goals.count },
-      Goal.years,
-      Goal.late_years,
+      Goal.year_list,
+      Goal.late_list,
       Goal.readers_in(1999)
     ]
   end
