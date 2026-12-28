@@ -2124,3 +2124,6 @@ mod controller_response_forms;
 mod token_for_include_app;
 #[path = "spinel_toolchain/token_for_include.rs"]
 mod token_for_include;
+
+#[path = "spinel_toolchain/view_compact_blank.rs"]
+mod view_compact_blank;
