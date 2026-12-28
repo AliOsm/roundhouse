@@ -190,7 +190,8 @@ fn render_params(m: &MethodDef, mut_params: &crate::det::HashSet<String>) -> Str
             .as_ref()
             .map(|p| p.name.as_str())
             .unwrap_or("f");
-        parts.push(render_block_closure_param(name, &bp.ty));
+        let repeated = may_repeat_yield(&m.body);
+        parts.push(render_block_closure_param(name, &bp.ty, repeated));
     } else if let Some(bp) = m.block_param.as_ref() {
         // RBS didn't supply a block signature, but the def-site
         // declared `&block` (carried in `MethodDef.block_param`).
@@ -220,6 +221,28 @@ fn render_block_param_placeholder(name: &str) -> String {
     format!("{name}: Box<dyn FnOnce()>")
 }
 
+/// A yield inside a loop or iterator can be reached more than once,
+/// even if the body contains only one syntactic yield. Keep FnOnce for
+/// single-use blocks so callers can still move a captured value out.
+fn may_repeat_yield(body: &crate::expr::Expr) -> bool {
+    use crate::expr::{Expr, ExprNode};
+    fn walk(e: &Expr, nested: bool, seen: &mut bool) -> bool {
+        if matches!(&*e.node, ExprNode::Yield { .. }) {
+            if nested || *seen {
+                return true;
+            }
+            *seen = true;
+        }
+        let nested = nested || matches!(&*e.node, ExprNode::Lambda { .. } | ExprNode::While { .. });
+        let mut repeated = false;
+        e.node.for_each_child(&mut |child| {
+            repeated = repeated || walk(child, nested, seen);
+        });
+        repeated
+    }
+    walk(body, false, &mut false)
+}
+
 /// Render the `<name>: impl FnOnce(...) -> R` parameter that backs
 /// `yield` (or a forwarded `&block`) in the body. `block_ty` should
 /// be a `Ty::Fn` parsed from the RBS block clause or refined by
@@ -228,7 +251,8 @@ fn render_block_param_placeholder(name: &str) -> String {
 /// `Ty::Untyped`. The `name` argument lets callers thread the
 /// source-declared identifier so body Var refs resolve against the
 /// same parameter; legacy `yield`-only callers pass "f".
-fn render_block_closure_param(name: &str, block_ty: &Ty) -> String {
+fn render_block_closure_param(name: &str, block_ty: &Ty, repeated: bool) -> String {
+    let (binding, call) = if repeated { ("mut ", "FnMut") } else { ("", "FnOnce") };
     if let Ty::Fn(fn_ty) = block_ty {
         let FnTy { params, ret, .. } = &**fn_ty;
         let arg_tys: Vec<String> = params
@@ -237,12 +261,12 @@ fn render_block_closure_param(name: &str, block_ty: &Ty) -> String {
             .map(|p| rust_param_ty(&p.ty))
             .collect();
         let ret_s = rust_ty(ret);
-        format!("{name}: impl FnOnce({}) -> {}", arg_tys.join(", "), ret_s)
+        format!("{binding}{name}: impl {call}({}) -> {}", arg_tys.join(", "), ret_s)
     } else {
         // Permissive fallback for blocks the RBS didn't sign with a
         // signature. Author-signed Untyped accepts any args + returns
         // a String (the common form-helper shape).
-        format!("{name}: impl FnOnce(serde_json::Value) -> String")
+        format!("{binding}{name}: impl {call}(serde_json::Value) -> String")
     }
 }
 
