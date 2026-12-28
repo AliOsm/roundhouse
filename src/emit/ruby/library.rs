@@ -16707,7 +16707,16 @@ fn emit_library_class_decl_inner(
         let qualified = segments[..=i].join("::");
         let parent = outer_class_parent(&qualified, app, classes);
         match (is_app_class(&qualified, app, classes), parent) {
-            (true, Some(p)) => format!("class {seg} < {}", lexically_qualified(p.0.as_str(), &segments[..i], app, classes)),
+            (true, Some(p)) => format!(
+                "class {seg} < {}",
+                qualify_parent(
+                    p.0.as_str(),
+                    outer_class_parent_rooted(&qualified, app, classes),
+                    &segments[..i],
+                    app,
+                    classes,
+                )
+            ),
             (true, None) => format!("class {seg}"),
             (false, _) => format!("module {seg}"),
         }
@@ -16755,7 +16764,13 @@ fn emit_library_class_decl_inner(
             }
             match lc.parent.as_ref() {
                 Some(p) => {
-                    let parent = lexically_qualified(p.0.as_str(), &segments[..depth - 1], app, classes);
+                    let parent = qualify_parent(
+                        p.0.as_str(),
+                        span_is_rooted(lc.parent_span, app),
+                        &segments[..depth - 1],
+                        app,
+                        classes,
+                    );
                     writeln!(s, "{pad}class {last} < {parent}").unwrap()
                 }
                 None => writeln!(s, "{pad}class {last}").unwrap(),
@@ -19656,6 +19671,26 @@ fn assigns_constant_path(path: &str, app: &App, classes: ClassScope<'_>) -> bool
         .any(|lc| lc.constants.iter().any(|(c, _)| c.as_str() == leaf))
 }
 
+fn span_is_rooted(span: Span, app: &App) -> bool {
+    if span.is_synthetic() {
+        return false;
+    }
+    let Some(index) = span.file.0.checked_sub(1) else {
+        return false;
+    };
+    app.sources
+        .get(index as usize)
+        .and_then(|file| file.text.get(span.start as usize..))
+        .is_some_and(|written| written.starts_with("::"))
+}
+
+fn qualify_parent(name: &str, rooted: bool, scopes: &[&str], app: &App, classes: ClassScope<'_>) -> String {
+    if rooted && !scopes.is_empty() && !name.starts_with("::") {
+        return format!("::{name}");
+    }
+    lexically_qualified(name, scopes, app, classes)
+}
+
 fn lexically_qualified(name: &str, scopes: &[&str], app: &App, classes: ClassScope<'_>) -> String {
     if name.starts_with("::") || scopes.is_empty() {
         return name.to_string();
@@ -19700,6 +19735,23 @@ fn outer_class_parent(name: &str, app: &App, classes: ClassScope<'_>) -> Option<
     }
     library_classes_named(name, app, classes).into_iter()
         .find(|c| !c.is_module).and_then(|c| c.parent.clone())
+}
+
+fn outer_class_parent_rooted(name: &str, app: &App, classes: ClassScope<'_>) -> bool {
+    if is_model_named(name, app) {
+        if let Some(m) = app.models.iter().find(|m| m.name.0.as_str() == name) {
+            return span_is_rooted(m.parent_span, app);
+        }
+    }
+    if is_controller_named(name, app) {
+        if let Some(c) = app.controllers.iter().find(|c| c.name.0.as_str() == name) {
+            return span_is_rooted(c.parent_span, app);
+        }
+    }
+    library_classes_named(name, app, classes)
+        .into_iter()
+        .find(|c| !c.is_module && c.parent.is_some())
+        .is_some_and(|c| span_is_rooted(c.parent_span, app))
 }
 
 fn require_path_for_parent(parent: &ClassId, app: &App, classes: ClassScope<'_>) -> Option<String> {

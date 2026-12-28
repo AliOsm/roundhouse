@@ -29,16 +29,40 @@ const USER: &str = "__audited_user";
 const GEM_CLASS: &str = "Audited::Audit";
 const ROW: &str = include_str!("audited/row.rb");
 const AUDITOR: &str = "module Audited\n  module Auditor\n    module AuditedInstanceMethods\n      REDACTED = \"[REDACTED]\"\n    end\n  end\nend\n";
+const REDACTED_DECL: &str = "REDACTED = \"[REDACTED]\"";
+const AUDITOR_PATH: [&str; 3] = ["Audited", "Auditor", "AuditedInstanceMethods"];
 const EVENTS: [&str; 4] = ["create", "update", "touch", "destroy"];
 
 /// The gem's model, for an app that has its table and no file of that name: its body as a concern, and the class that has it.
 /// That is the app's own where `audit_class` names one (`class ShopAudit < Audited::Audit`), whose superclass is then the
 /// concern. Not a subclass of the gem's: the rows are its, and a subclass of a model has no scopes here.
 pub(super) fn model_files<V: crate::vfs::Vfs + ?Sized>(vfs: &V, dir: &Path, lock: Option<&crate::gems::Lockfile>, has_table: impl FnOnce() -> bool) -> Vec<(PathBuf, Vec<u8>)> {
+    if !lock.is_some_and(|lock| lock.has(GEM)) {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let auditor_instance_methods = dir.join("app/models/audited/auditor/audited_instance_methods.rb");
+    if !vfs.exists(&auditor_instance_methods) {
+        out.push((auditor_instance_methods, AUDITOR.as_bytes().to_vec()));
+    } else if let Ok(mut text) = vfs.read_to_string(&auditor_instance_methods) {
+        let existing = AuditorInstanceMethods::of(&text);
+        if !existing.defines_redacted {
+            if let Some(insert_at) = existing.module_header_end {
+                // On the module header's line, so what follows keeps its line numbers.
+                text.insert_str(insert_at, &format!("; {REDACTED_DECL}"));
+            } else {
+                if !text.ends_with('\n') {
+                    text.push('\n');
+                }
+                text.push_str(AUDITOR);
+            }
+            out.push((auditor_instance_methods, text.into_bytes()));
+        }
+    }
     let row = dir.join("app/models/audited/row.rb");
     let audit = dir.join("app/models/audited/audit.rb");
-    if !lock.is_some_and(|lock| lock.has(GEM)) || vfs.exists(&row) || vfs.exists(&audit) || !has_table() {
-        return Vec::new();
+    if vfs.exists(&row) || vfs.exists(&audit) || !has_table() {
+        return out;
     }
     let class = survey::surveying(|| settings(vfs, dir)).unwrap_or_default().class;
     let own = if class == GEM_CLASS {
@@ -53,13 +77,114 @@ pub(super) fn model_files<V: crate::vfs::Vfs + ?Sized>(vfs: &V, dir: &Path, lock
             Some((path, text))
         })
     };
-    let Some((path, text)) = own else { return Vec::new() };
-    let mut out = vec![(row, ROW.as_bytes().to_vec()), (path, text.into_bytes())];
-    let auditor_instance_methods = dir.join("app/models/audited/auditor/audited_instance_methods.rb");
-    if !vfs.exists(&auditor_instance_methods) {
-        out.push((auditor_instance_methods, AUDITOR.as_bytes().to_vec()));
+    if let Some((path, text)) = own {
+        out.push((row, ROW.as_bytes().to_vec()));
+        out.push((path, text.into_bytes()));
     }
     out
+}
+
+/// Checks an app-supplied `audited/auditor/audited_instance_methods.rb` for a `REDACTED` assignment
+/// and locates the `Audited::Auditor::AuditedInstanceMethods` header when splicing the default.
+#[derive(Default)]
+struct AuditorInstanceMethods {
+    scope: Vec<String>,
+    defines_redacted: bool,
+    module_header_end: Option<usize>,
+}
+
+impl AuditorInstanceMethods {
+    fn of(text: &str) -> Self {
+        let mut found = Self::default();
+        ruby_prism::Visit::visit(&mut found, &ruby_prism::parse(text.as_bytes()).node());
+        found
+    }
+
+    fn at_target_module(&self) -> bool {
+        self.scope.len() == AUDITOR_PATH.len()
+            && self.scope.iter().zip(AUDITOR_PATH).all(|(a, b)| a == b)
+    }
+
+    fn resolves_to_redacted(&self, path_node: &ruby_prism::ConstantPathNode<'_>) -> bool {
+        if super::util::constant_path_has_value_parent(path_node) {
+            return false;
+        }
+        let Some(segs) = super::util::constant_path_of(&path_node.as_node()) else {
+            return false;
+        };
+        let mut full = if super::util::constant_path_is_rooted(path_node) {
+            Vec::new()
+        } else {
+            self.scope.clone()
+        };
+        full.extend(segs);
+        full.len() == AUDITOR_PATH.len() + 1
+            && full[..AUDITOR_PATH.len()].iter().zip(AUDITOR_PATH).all(|(a, b)| a == b)
+            && full[AUDITOR_PATH.len()] == "REDACTED"
+    }
+
+    fn push_scope(&mut self, node: &ruby_prism::Node<'_>) -> Option<Vec<String>> {
+        if node.as_constant_path_node().is_some_and(|p| super::util::constant_path_has_value_parent(&p)) {
+            return None;
+        }
+        let segs = super::util::constant_path_of(node)?;
+        let prev = self.scope.clone();
+        if node.as_constant_path_node().is_some_and(|p| super::util::constant_path_is_rooted(&p)) {
+            self.scope = segs;
+        } else {
+            self.scope.extend(segs);
+        }
+        Some(prev)
+    }
+}
+
+impl<'pr> ruby_prism::Visit<'pr> for AuditorInstanceMethods {
+    fn visit_module_node(&mut self, node: &ruby_prism::ModuleNode<'pr>) {
+        let prev = self.push_scope(&node.constant_path());
+        if self.at_target_module() && self.module_header_end.is_none() {
+            self.module_header_end = Some(node.constant_path().location().end_offset());
+        }
+        ruby_prism::visit_module_node(self, node);
+        if let Some(prev) = prev {
+            self.scope = prev;
+        }
+    }
+
+    fn visit_class_node(&mut self, node: &ruby_prism::ClassNode<'pr>) {
+        let prev = self.push_scope(&node.constant_path());
+        ruby_prism::visit_class_node(self, node);
+        if let Some(prev) = prev {
+            self.scope = prev;
+        }
+    }
+
+    fn visit_constant_write_node(&mut self, node: &ruby_prism::ConstantWriteNode<'pr>) {
+        if self.at_target_module() && super::util::constant_id_str(&node.name()) == "REDACTED" {
+            self.defines_redacted = true;
+        }
+        ruby_prism::visit_constant_write_node(self, node);
+    }
+
+    fn visit_constant_or_write_node(&mut self, node: &ruby_prism::ConstantOrWriteNode<'pr>) {
+        if self.at_target_module() && super::util::constant_id_str(&node.name()) == "REDACTED" {
+            self.defines_redacted = true;
+        }
+        ruby_prism::visit_constant_or_write_node(self, node);
+    }
+
+    fn visit_constant_path_write_node(&mut self, node: &ruby_prism::ConstantPathWriteNode<'pr>) {
+        if self.resolves_to_redacted(&node.target()) {
+            self.defines_redacted = true;
+        }
+        ruby_prism::visit_constant_path_write_node(self, node);
+    }
+
+    fn visit_constant_path_or_write_node(&mut self, node: &ruby_prism::ConstantPathOrWriteNode<'pr>) {
+        if self.resolves_to_redacted(&node.target()) {
+            self.defines_redacted = true;
+        }
+        ruby_prism::visit_constant_path_or_write_node(self, node);
+    }
 }
 
 /// Where a file's class names the gem's model as its superclass.
