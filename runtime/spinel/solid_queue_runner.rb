@@ -30,7 +30,7 @@ module ActiveJob
     def self.execute(job_data)
       name = job_data["job_class"].to_s
       begin
-        raise NameError, "uninitialized constant #{name}" unless JobRegistry.perform(name, job_data["arguments"])
+        raise NameError, "uninitialized constant #{name}" unless JobRegistry.perform(name, job_data["arguments"], job_data)
       rescue Exception => e
         gone = e.is_a?(ActiveJob::DeserializationError)
         handler = JobRegistry.handler_for(name, e)

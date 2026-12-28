@@ -864,6 +864,12 @@ module ActiveJob
       halted ? false : res
     end
 
+    # Not the shared one: `ErrorHandling#perform` restores the job, its retry counters and its own `deserialize` from this.
+    def take_payload(job_data)
+      Fiber[:rh_executing_job_data] ||= job_data
+      nil
+    end
+
     def run_callbacks(kind, &core)
       %i[enqueue perform].include?(kind) ? _rh_run_job_callbacks(kind, &core) : super
     end

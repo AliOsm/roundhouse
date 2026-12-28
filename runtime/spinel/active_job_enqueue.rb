@@ -66,7 +66,8 @@ module ActiveJob
 
   # Not `perform_payload`: what the job raises reaches the caller here, as from `perform_later` run inline or held.
   def self.perform_instance(name, json)
-    JobRegistry.perform(name, JSON.parse(json)["arguments"])
+    job = JSON.parse(json)
+    JobRegistry.perform(name, job["arguments"], job)
     nil
   end
 
