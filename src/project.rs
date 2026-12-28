@@ -9626,6 +9626,29 @@ fn apply_database_pragmas(files: &mut [(String, String)], app: &App) {
     }
 }
 
+/// `config/storage.yml`'s Disk roots (`App::storage_roots`) into the disk
+/// service's `root`: one arm per environment, keyed as the pragmas are. An
+/// environment without one keeps the service's default.
+fn apply_storage_roots(files: &mut [(String, String)], app: &App) {
+    const DEFAULT: &str = "      Rails.env_name == \"test\" ? \"tmp/storage\" : \"storage/files\"\n";
+    if app.storage_roots.is_empty() {
+        return;
+    }
+    let (_, disk) = files
+        .iter_mut()
+        .find(|(path, _)| path == "runtime/active_storage_disk.rb")
+        .expect("the ruby family ships the disk service");
+    let lit = crate::emit::ruby::expr::ruby_str_literal;
+    let mut arms = String::from("      case Rails.env_name.to_s\n");
+    for (env, root) in &app.storage_roots {
+        let unset = if env == "development" { ", \"\"" } else { "" };
+        arms.push_str(&format!("      when {}{unset} then {}\n", lit(env), lit(root)));
+    }
+    arms.push_str(&format!("      else\n  {DEFAULT}      end\n"));
+    assert!(disk.contains(DEFAULT), "active_storage_disk.rb's default root moved");
+    *disk = disk.replacen(DEFAULT, &arms, 1);
+}
+
 /// `config/database.yml`'s literal pool sizes (`App::database_pool_sizes`,
 /// see `ingest::database_yml`) into the threaded Db shims'
 /// `configured_pool_size`, the pool `configure` opens when not given one:
@@ -15065,6 +15088,7 @@ fn spinel_files(app: &App, fixture: &Path, param_binds: bool, cruby: bool) -> Re
     // is read in later, by `ruby_family_runtime_files`.
     apply_database_pragmas(&mut files, app);
     apply_database_pool_sizes(&mut files, app);
+    apply_storage_roots(&mut files, app);
     apply_database_config_options(&mut files, app);
     apply_seeds_boot_require(&mut files);
     apply_database_routes(&mut files, app);
