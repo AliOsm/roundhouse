@@ -167,6 +167,7 @@ module ActiveRecord
     def self._condition_model: (String _name) -> Base?
     def self.schema_uuid_query_columns: () -> Array[Symbol]
     def self.schema_json_coder_columns: () -> Array[Symbol]
+    def self.schema_integer_enum_columns: () -> Array[Symbol]
     def self.type_for_attribute: (String | Symbol name) -> ActiveRecord::Type::Value
     def self.default_scoped: () -> Relation
     # cache_key / cache_version / cache_key_with_version — see

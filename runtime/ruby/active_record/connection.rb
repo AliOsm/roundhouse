@@ -1008,6 +1008,11 @@ module ActiveRecord
       []
     end
 
+    # The enums over an integer column.
+    def self.schema_integer_enum_columns
+      []
+    end
+
     # Rails' `type_for_attribute(name)`: the column's type name, nil for a
     # name that is no column, and its `serialize …, coder: JSON` coder.
     def self.type_for_attribute(name)

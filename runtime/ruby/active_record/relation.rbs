@@ -179,7 +179,7 @@ module ActiveRecord
     def where_scope!: (Hash[Symbol, untyped] condition) -> Relation
     def scope_attributes: () -> Hash[Symbol, untyped]
     def common_seeds: (Hash[Symbol, untyped] theirs) -> Hash[Symbol, untyped]
-    def merge_seedable_scope: (Hash[String | Symbol, untyped] hash) -> void
+    def merge_seedable_scope: (Hash[String | Symbol, untyped] hash, ?bool nested) -> void
     def not: (?(Hash[String | Symbol, untyped] | String | nil) condition, *untyped args) -> Relation
     def excluding: (*untyped records) -> Relation
     def excluding_value!: (untyped val) -> Relation
@@ -644,6 +644,8 @@ module ActiveRecord
     def coded_predicate: (String col, String qcol, untyped val) -> String
     def own_column_name: (String col) -> String
     def enum_column?: (String col) -> bool
+    def integer_enum?: (String col) -> bool
+    def declared_integer?: (String col) -> bool
     def polymorphic_predicate: (String col, String qcol, PolymorphicCondition condition) -> String
     def polymorphic_columns: (String key, PolymorphicCondition condition) -> Array[Hash[Symbol, untyped]]
     def polymorphic_type: () -> String
