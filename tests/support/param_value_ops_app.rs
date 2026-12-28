@@ -51,8 +51,8 @@ end
 
 file = ActionDispatch::Http::UploadedFile.new("abc", "a.txt", "text/plain")
 got = [
-  probe(:lists, { "ids" => ["1", "2", "3"], "rows" => [{ "copies" => "2" }, { "copies" => "1" }] }),
-  probe(:numbers, { "count" => 5 }),
+  probe(:lists, JSON.parse('{ "ids": ["1", "2", "3"], "rows": [{ "copies": "2" }, { "copies": "1" }] }')),
+  probe(:numbers, JSON.parse('{ "count": 5 }')),
   probe(:files, { "files" => [file] }),
   probe(:text, { "files" => "a.txt" })
 ]
