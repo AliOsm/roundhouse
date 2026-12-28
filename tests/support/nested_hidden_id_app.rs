@@ -35,6 +35,9 @@ const FORMS: &[(&str, &str)] = &[
     ("either", r##"<% if b.object.title == "a" %><%= b.hidden_field :id %><% else %>z<% end %>"##),
     ("nested", r##"<% if b.object.title != "c" %><i>n</i><% if b.object.title == "a" %><%= b.hidden_field :id %><% end %><% end %>"##),
     ("looped", r##"<% [1].each do |n| %><%= n %><% if b.object.title == "a" %><%= b.hidden_field :id %><% end %><% end %>"##),
+    ("blank_last", r##"<% if b.object.title == "a" %><%= b.hidden_field :id %><% else %> <% end %>"##),
+    ("blank_inside", r##"<% if b.object.title == "a" %><%= b.hidden_field :id %><% else %> <% end %><% n = 1 %>"##),
+    ("skipped", r##"<% [1].each do |n| %><% next if b.object.title == "b" %>x<% if b.object.title == "a" %><%= b.hidden_field :id %><% end %><% end %>"##),
 ];
 
 pub const SCRIPT: &str = r##"shelf = Shelf.create!(name: "s")
@@ -51,7 +54,10 @@ got << ids("before_end") { |io| Views::Shelves.before_end_into(io, shelf, nil, n
 got << ids("either") { |io| Views::Shelves.either_into(io, shelf, nil, nil) }
 got << ids("nested") { |io| Views::Shelves.nested_into(io, shelf, nil, nil) }
 got << ids("looped") { |io| Views::Shelves.looped_into(io, shelf, nil, nil) }
-want = ["alone=1", "beside=1,2,3", "before_end=1,2,3", "either=1,2,3", "nested=1,2", "looped=1,2,3"]
+got << ids("blank_last") { |io| Views::Shelves.blank_last_into(io, shelf, nil, nil) }
+got << ids("blank_inside") { |io| Views::Shelves.blank_inside_into(io, shelf, nil, nil) }
+got << ids("skipped") { |io| Views::Shelves.skipped_into(io, shelf, nil, nil) }
+want = ["alone=1", "beside=1,2,3", "before_end=1,2,3", "either=1,2,3", "nested=1,2", "looped=1,2,3", "blank_last=1,2,3", "blank_inside=1", "skipped=1,3"]
 raise got.inspect unless got == want
 puts "hidden id passed"
 "##;

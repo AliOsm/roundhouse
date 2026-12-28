@@ -34,7 +34,7 @@ pub(crate) fn mark(body: &Expr, param: &Symbol) -> Option<Marked> {
     let top = statements(body);
     // The last text is what the block answers, blank or not.
     let always = top.iter().any(|s| shows(s)) || top.iter().rev().find(|s| !reads_buffer(s)).is_some_and(|s| appended(s).is_some());
-    let body = place(body, param, &wrote, if always { None } else { Some(&shown) }, true)?;
+    let body = place(body, param, &wrote, if always { None } else { Some(&shown) }, true, true)?;
     Some(Marked { body, shown: (!always).then_some(shown), wrote })
 }
 
@@ -94,21 +94,27 @@ fn writes_directly(e: &Expr, param: &Symbol) -> bool {
     found
 }
 
-fn place(e: &Expr, param: &Symbol, wrote: &Symbol, shown: Option<&Symbol>, top: bool) -> Option<Expr> {
+/// `last`: what `e` ends in is what the block answers, so a blank text there counts.
+fn place(e: &Expr, param: &Symbol, wrote: &Symbol, shown: Option<&Symbol>, top: bool, last: bool) -> Option<Expr> {
     let list = statements(e);
+    let end = list.iter().rposition(|s| !reads_buffer(s));
     let mut out = Vec::new();
-    if let Some(shown) = shown
-        && !top
-        && list.iter().any(|s| shows(s))
-    {
-        out.push(set(shown, true));
-    }
-    for stmt in list {
+    let mut said = top;
+    for (at, stmt) in list.into_iter().enumerate() {
+        let ends = last && Some(at) == end;
+        // Not at the head of the branch: a `next` may leave it before anything is shown.
+        if let Some(shown) = shown
+            && !said
+            && (shows(stmt) || (ends && appended(stmt).is_some()))
+        {
+            out.push(set(shown, true));
+            said = true;
+        }
         if writes_directly(stmt, param) {
             appended(stmt)?;
             out.push(set(wrote, true));
         }
-        out.push(inside(stmt, param, wrote, shown)?);
+        out.push(inside(stmt, param, wrote, shown, ends)?);
     }
     Some(match out.len() {
         1 => out.remove(0),
@@ -117,24 +123,24 @@ fn place(e: &Expr, param: &Symbol, wrote: &Symbol, shown: Option<&Symbol>, top: 
 }
 
 /// `stmt` with the marks placed in its branches and blocks.
-fn inside(stmt: &Expr, param: &Symbol, wrote: &Symbol, shown: Option<&Symbol>) -> Option<Expr> {
-    fn walk(e: &mut Expr, go: &dyn Fn(&Expr) -> Option<Expr>, param: &Symbol, ok: &mut bool) {
-        let mut body = |b: &mut Expr| match go(b) {
+fn inside(stmt: &Expr, param: &Symbol, wrote: &Symbol, shown: Option<&Symbol>, ends: bool) -> Option<Expr> {
+    fn walk(e: &mut Expr, go: &dyn Fn(&Expr, bool) -> Option<Expr>, param: &Symbol, ends: bool, ok: &mut bool) {
+        let mut body = |b: &mut Expr, ends: bool| match go(b, ends) {
             Some(placed) => *b = placed,
             None => *ok = false,
         };
         match &mut *e.node {
             ExprNode::If { then_branch, else_branch, .. } => {
-                body(then_branch);
+                body(then_branch, ends);
                 if !reads_buffer(else_branch) {
-                    body(else_branch);
+                    body(else_branch, ends);
                 }
             }
-            ExprNode::Case { arms, .. } => arms.iter_mut().for_each(|arm| body(&mut arm.body)),
-            ExprNode::While { body: b, .. } | ExprNode::Lambda { body: b, .. } => body(b),
+            ExprNode::Case { arms, .. } => arms.iter_mut().for_each(|arm| body(&mut arm.body, ends)),
+            ExprNode::While { body: b, .. } | ExprNode::Lambda { body: b, .. } => body(b, false),
             // Its right side is no statement a mark can stand before.
             ExprNode::BoolOp { .. } => *ok &= !contains(e, param),
-            _ => e.node.for_each_child_mut(&mut |c| walk(c, go, param, ok)),
+            _ => e.node.for_each_child_mut(&mut |c| walk(c, go, param, false, ok)),
         }
     }
     fn contains(e: &Expr, param: &Symbol) -> bool {
@@ -144,6 +150,6 @@ fn inside(stmt: &Expr, param: &Symbol, wrote: &Symbol, shown: Option<&Symbol>) -
     }
     let mut out = stmt.clone();
     let mut ok = true;
-    walk(&mut out, &|b| place(b, param, wrote, shown, false), param, &mut ok);
+    walk(&mut out, &|b, ends| place(b, param, wrote, shown, false, ends), param, ends, &mut ok);
     ok.then_some(out)
 }
