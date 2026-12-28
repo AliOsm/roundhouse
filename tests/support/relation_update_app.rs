@@ -58,6 +58,12 @@ const DESK: &str = r##"class Desk
     e.message
   end
 
+  def in_order
+    year = 2020
+    Loan.where(year: year).update(title: (year = 2031; "first"))
+    [Loan.where(title: "first").map(&:year), year]
+  end
+
   def none = Loan.where(year: 1).update(title: "x")
 
   def narrowed
@@ -80,8 +86,8 @@ end
 
 pub const SCRIPT: &str = r##"[["a", 2020], ["b", 2021], ["c", 2022]].each { |title, year| Loan.create!(title: title, year: year) }
 desk = Desk.new
-got = [desk.narrowed, desk.renamed, desk.statement, desk.refused, desk.raised, desk.none, desk.loaded]
-want = [["a"], [[["title 1", 2030, 2], ["title 1", 2030, 2]], 1, 2], 2, [[1], "a"], "Validation failed: Title can't be blank", [], "refused"]
+got = [desk.narrowed, desk.renamed, desk.statement, desk.refused, desk.raised, desk.in_order, desk.none, desk.loaded]
+want = [["a"], [[["title 1", 2030, 2], ["title 1", 2030, 2]], 1, 2], 2, [[1], "a"], "Validation failed: Title can't be blank", [[2020], 2031], [], "refused"]
 raise got.inspect unless got == want
 puts "relation update passed"
 "##;

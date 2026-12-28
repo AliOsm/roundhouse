@@ -29,19 +29,19 @@ pub(crate) fn rewrite_node(expr: &mut Expr) {
     };
     let var = |name: &Symbol, ty: Option<Ty>| typed(ExprNode::Var { id: VarId(0), name: name.clone() }, ty);
 
-    // Not in the block as written: Rails evaluates them once, before any row.
+    let set = |name: &Symbol, value: &Expr| {
+        typed(ExprNode::Assign { target: LValue::Var { id: VarId(0), name: name.clone() }, value: value.clone() }, value.ty.clone())
+    };
+    // Not in the block as written: Rails evaluates them once, after the relation and before any row.
     let mut before = Vec::new();
     let mut given = Vec::new();
     for (index, (key, value)) in entries.iter().enumerate() {
-        if matches!(&*value.node, ExprNode::Lit { .. }) {
+        if matches!(&*value.node, ExprNode::Lit { .. } | ExprNode::Var { .. }) {
             given.push((key.clone(), value.clone()));
             continue;
         }
         let name = Symbol::from(format!("__update_{}_{index}", span.start));
-        before.push(typed(
-            ExprNode::Assign { target: LValue::Var { id: VarId(0), name: name.clone() }, value: value.clone() },
-            value.ty.clone(),
-        ));
+        before.push(set(&name, value));
         given.push((key.clone(), var(&name, value.ty.clone())));
     }
     let mut attributes = args[0].clone();
@@ -66,7 +66,14 @@ pub(crate) fn rewrite_node(expr: &mut Expr) {
         },
         None,
     );
-    let loaded = call(recv.clone(), "to_a", Vec::new(), None, Some(rows.clone()));
+    let rows_of = if before.is_empty() {
+        recv.clone()
+    } else {
+        let name = Symbol::from(format!("__updated_{}", span.start));
+        before.insert(0, set(&name, recv));
+        var(&name, recv.ty.clone())
+    };
+    let loaded = call(rows_of, "to_a", Vec::new(), None, Some(rows.clone()));
     let updated = call(loaded, "each", Vec::new(), Some(block), Some(rows.clone()));
     before.push(updated);
     *expr = match before.len() {
