@@ -12,6 +12,7 @@ pub const ANSWERS: &[(&str, &str, u16, &str, &str)] = &[
     ("/invalid", "application/json", 422, "application/json; charset=UTF-8", "{\"status\":422,\"error\":\"Unprocessable Content\"}"),
     ("/missing", "text/html", 400, "text/html; charset=UTF-8", ""),
     ("/missing.json", "", 400, "application/json; charset=UTF-8", "{\"status\":400,\"error\":\"Bad Request\"}"),
+    ("/missing.html", "application/json", 400, "text/html; charset=UTF-8", ""),
     ("/stale", "text/html", 409, "text/html; charset=UTF-8", ""),
 ];
 

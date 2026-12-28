@@ -2959,6 +2959,7 @@ module RequestDispatch
   end
 
   def dispatch_request(method, path, params, headers = {}, as = nil, raw_env = {})
+    @__answered_error = false
     path = integration_request_path(path)
     # turbo-rails' `as: :turbo_stream` encoder: the params travel as
     # they are, and the request accepts a stream first, then HTML,
@@ -3047,17 +3048,18 @@ module RequestDispatch
       if matched.nil?
         if Rails.application.config_test_show_exceptions == "rescuable"
           @__answered_error = true
+          json = asked.format == :json || as == :json
           @__response = ActionResponse.new(
             status: 404,
-            body: ActionDispatch::PublicExceptions.page(404),
+            body: ActionDispatch::PublicExceptions.body(404, "Not Found", json),
             location: nil,
             flash: ActionDispatch::Flash.new,
             cookies: ActionController::CookieJar.new({}),
-            content_type: ActionDispatch::PublicExceptions.content_type(false),
+            content_type: ActionDispatch::PublicExceptions.content_type(json),
             headers: {},
           )
           @response = @__response
-          next [404, { "Content-Type" => "text/html; charset=utf-8" }, [@__response.body]]
+          next [404, { "Content-Type" => ActionDispatch::PublicExceptions.content_type(json) }, [@__response.body]]
         end
         raise "No route matches #{method} #{path}"
       end

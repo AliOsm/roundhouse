@@ -470,6 +470,7 @@ module RequestDispatch
           run_dispatch.call
         end
       ensure
+        @__answered_error = true if controller.instance_variable_get(:@_forgery_refused)
         Thread.current[:__rh_executor_depth] = prev_executor_depth
         ActiveSupport.reset_current_attributes! if prev_executor_depth == 0
       end
@@ -1767,6 +1768,7 @@ if defined?(RequestDispatch)
     end
 
     def dispatch_request(method, path, *rest, **kwargs)
+      @__answered_error = false
       if rest[0].is_a?(Hash) && rest[0].keys.any? { |k| k.is_a?(String) && k.include?("[") }
         rest = rest.dup
         rest[0] = _rh_expand_bracket_params(rest[0])

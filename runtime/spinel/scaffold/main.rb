@@ -746,9 +746,9 @@ module Main
       req.req_headers.fetch("content-type", ""),
       controller.params.key?("format") || !matched.req_format.nil?)
 
-    # The routed format (extension, route default) is the `format`
-    # param; an html one may still name `?format=`.
-    error_format = request_format == :html ? req.req_params.fetch("format", "") : fmt_name
+    # The routed format: the path's extension, `?format=`, or the route's own.
+    error_format = fmt_name
+    error_format = explicit_format == "none" ? "" : explicit_format if request_format == :html
 
     begin
       # Not the class name built per request: only a start_processing / process_action listener reads it.

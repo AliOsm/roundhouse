@@ -16,6 +16,9 @@ module ActionDispatch
     def self.page(status)
       path = "public/#{status}.html"
       File.file?(path) ? File.read(path) : ""
+    rescue SystemCallError
+      # Not raised: the request's own error is what the caller answers, with or without its page.
+      ""
     end
   end
 end
