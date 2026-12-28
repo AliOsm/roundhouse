@@ -152,7 +152,7 @@ def logged
   LOG.truncate(0)
   LOG.rewind
   yield
-  LOG.string
+  LOG.string.dup
 end
 
 forms = {
