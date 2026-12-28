@@ -7395,6 +7395,25 @@ fn rewrite_send_to_one(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Optio
                 // with no `__rel` to thread) the bare form stays put and
                 // the arel pass folds it to a whole-table query, which is
                 // what an unscoped `Model.count` means.
+                // Not rooted on the relation: a subclass or a module it extends may define the name, and `self` is that
+                // class. Rails runs the whole body under the relation's `scoping`.
+                if matches!(method.as_str(), "first_or_create" | "first_or_create!") && !own {
+                    let call = put(span, None, method, args, block, parenthesized);
+                    let body = syn(
+                        span,
+                        ExprNode::Lambda {
+                            extra_params: Vec::new(),
+                            rest_param: None,
+                            params: Vec::new(),
+                            block_param: None,
+                            block_locals: Vec::new(),
+                            body: call,
+                            block_style: BlockStyle::Brace,
+                        },
+                    );
+                    *expr = put(span, Some(var_expr(span, rel)), Symbol::from("scoping"), vec![], Some(body), false);
+                    return None;
+                }
                 if ends_scoped_body(method.as_str(), &args, block.as_ref()) && !own {
                     // The condition hash keys off the model's associations here too: `find_by(act: act)` in a scope is `act_id` (#2733).
                     if let Some(lowered) = lower_finder(span, &var_expr(span, rel), true, self_model, &method, &args, block.as_ref(), parenthesized, ctx) {

@@ -12995,7 +12995,7 @@ fn report_unsupported_bundled_constants(app: &App, target: BuildTarget) {
         expr.node.for_each_child(&mut |child| bare_first_or(child, defined, target));
     }
     if !matches!(target, BuildTarget::Jruby | BuildTarget::Futamura) {
-        let declared = crate::analyze::source_finder_classes(app, &app.const_resolver.for_sources(&app.sources));
+        let declared = crate::analyze::merged_source_classes(app);
         // A subclass of a model is a library class.
         let methods = app.models.iter().flat_map(|m| m.methods().map(move |method| (&m.name, method))).chain(
             app.library_classes.iter().flat_map(|c| c.methods().map(move |method| (&c.name, method))),
@@ -13007,7 +13007,9 @@ fn report_unsupported_bundled_constants(app: &App, target: BuildTarget) {
                 let defined = |name: &crate::ident::Symbol| {
                     crate::analyze::ClassInfo::class_method_implementation_exists(&declared, owner, name)
                 };
-                bare_first_or(&method.body, &defined, target.as_str());
+                for expr in method.params.iter().filter_map(|param| param.default.as_ref()).chain([&method.body]) {
+                    bare_first_or(expr, &defined, target.as_str());
+                }
             }
         }
     }
@@ -13513,7 +13515,7 @@ fn report_unsupported_bundled_constants(app: &App, target: BuildTarget) {
                 Some(ty) => std::slice::from_ref(ty),
                 None => &[],
             };
-            let declared = crate::analyze::source_finder_classes(app, &app.const_resolver.for_sources(&app.sources));
+            let declared = crate::analyze::merged_source_classes(app);
             if classes.iter().any(|ty| matches!(ty, crate::ty::Ty::Class { id, .. }
                 if !crate::analyze::ClassInfo::class_method_implementation_exists(&declared, id, method)))
             {

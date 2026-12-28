@@ -240,6 +240,108 @@ raise "#{got.inspect}, Rails #{want.inspect}" unless got == want
     run.assert_passes();
 }
 
+/// The type of a method the extended module itself includes is the call's too.
+#[test]
+fn a_module_the_extended_one_includes_keeps_its_own() {
+    let run = emit_and_run::real_blog()
+        .write("app/models/inner.rb", "module Inner\n  def first_or_create(attributes = nil)\n    \"inner\"\n  end\nend\n")
+        .write("app/models/finders.rb", "module Finders\n  include Inner\nend\n")
+        .write("app/models/setting.rb", "class Setting < ApplicationRecord\n  extend Finders\n  self.table_name = \"articles\"\nend\n")
+        .write("app/models/setting_calls.rb", "class SettingCalls\n  def self.go\n    Setting.first_or_create.upcase\n  end\nend\n")
+        .run_ruby("raise SettingCalls.go.inspect unless SettingCalls.go == \"INNER\"\n");
+    run.assert_passes();
+}
+
+/// An inherited class method calls the method of the class it runs on, on the class and on its relation.
+#[test]
+fn an_inherited_method_calls_the_subclass_own() {
+    let run = emit_and_run::real_blog()
+        .write(
+            "app/models/finders.rb",
+            "module Finders\n  def first_or_create!(attributes = nil)\n    \"module\"\n  end\nend\n",
+        )
+        .write(
+            "app/models/base_setting.rb",
+            r#"class BaseSetting < ApplicationRecord
+  self.abstract_class = true
+
+  def self.instance
+    first_or_create!(body: "A long enough body")
+  end
+
+  def self.on_self
+    self.first_or_create!(body: "A long enough body")
+  end
+end
+"#,
+        )
+        .write("app/models/child_setting.rb", "class ChildSetting < BaseSetting\n  extend Finders\n  self.table_name = \"articles\"\nend\n")
+        .write(
+            "app/models/own_setting.rb",
+            "class OwnSetting < BaseSetting\n  self.table_name = \"articles\"\n\n  def self.first_or_create!(attributes = nil)\n    \"own\"\n  end\nend\n",
+        )
+        .write("app/models/plain_setting.rb", "class PlainSetting < BaseSetting\n  self.table_name = \"articles\"\nend\n")
+        .write(
+            "app/models/setting_calls.rb",
+            r#"class SettingCalls
+  def self.overridden
+    [
+      ChildSetting.instance, ChildSetting.where(body: "b").instance, ChildSetting.where(body: "b").on_self,
+      OwnSetting.instance, OwnSetting.where(body: "b").instance, OwnSetting.where(body: "b").on_self
+    ]
+  end
+
+  def self.plain(title)
+    PlainSetting.where(title: title).instance
+  end
+end
+"#,
+        )
+        .run_ruby(
+            r##"
+Article.delete_all
+got = SettingCalls.overridden + [Article.count]
+want = ["module", "module", "module", "own", "own", "own", 0]
+raise "#{got.inspect}, Rails #{want.inspect}" unless got == want
+SettingCalls.plain("kept")
+SettingCalls.plain("other")
+SettingCalls.plain("other")
+raise Article.count.to_s unless Article.count == 2
+"##,
+        );
+    run.assert_passes();
+}
+
+/// Through a `has_many`, the record joins the owner's list, and an unsaved owner refuses it.
+#[test]
+fn a_class_method_called_on_an_association_creates_in_it() {
+    let run = emit_and_run::real_blog()
+        .edit(
+            "app/models/comment.rb",
+            "  belongs_to :article\n",
+            "  belongs_to :article\n\n  def self.made\n    first_or_create(commenter: \"c\", body: \"b\")\n  end\n",
+        )
+        .write("app/models/setting_calls.rb", "class SettingCalls\n  def self.go(article)\n    article.comments.made\n  end\nend\n")
+        .run_ruby(
+            r##"
+Comment.delete_all
+Article.delete_all
+article = Article.create!(title: "t", body: "A long enough body")
+article.comments.to_a
+made = SettingCalls.go(article)
+got = [made.article_id == article.id, article.comments.to_a.size, SettingCalls.go(article).id == made.id, Comment.count]
+raise "#{got.inspect}, Rails [true, 1, true, 1]" unless got == [true, 1, true, 1]
+begin
+  SettingCalls.go(Article.new(title: "new"))
+  raise "an unsaved owner created a comment"
+rescue ActiveRecord::RecordNotSaved
+end
+raise Comment.count.to_s unless Comment.count == 1
+"##,
+        );
+    run.assert_passes();
+}
+
 fn reports(overlay: emit_and_run::Overlay) -> usize {
     let (_tree, errors) = overlay.emit(roundhouse::project::BuildTarget::Spinel);
     errors.iter().filter(|e| e.contains("first_or_create on a model class")).count()
@@ -261,6 +363,14 @@ fn a_method_of_the_apps_own_is_not_reported() {
         .write("app/models/setting.rb", &PLAIN.replace("  self.table", "  extend Finders\n  self.table"))
         .write("app/models/setting_calls.rb", "class SettingCalls\n  def self.go\n    Setting.first_or_create!\n  end\nend\n");
     assert_eq!(reports(extended), 0);
+    // Defined in one file, reopened in another.
+    for (own, class) in [("class Finder\n", "Finder"), ("class Setting < ApplicationRecord\n  self.table_name = \"articles\"\n", "Setting")] {
+        let reopened = emit_and_run::real_blog()
+            .write("app/models/first_file.rb", &format!("{own}  def self.first_or_create!(attributes = nil)\n    \"own\"\n  end\nend\n"))
+            .write("app/models/second_file.rb", &format!("class {class}\n  def self.instance\n    first_or_create!\n  end\nend\n"))
+            .write("app/models/setting_calls.rb", &format!("class SettingCalls\n  def self.go\n    {class}.first_or_create!\n  end\nend\n"));
+        assert_eq!(reports(reopened), 0, "{class}");
+    }
 }
 
 /// Another class's method of the name answers nothing here, and a receiver that is one of two classes is both.
@@ -275,4 +385,9 @@ fn a_call_only_rails_answers_is_reported() {
         "class SettingCalls\n  def self.go(flag)\n    (flag ? Article : Comment).first_or_create!\n  end\nend\n",
     );
     assert_eq!(reports(either), 1);
+    let default = emit_and_run::real_blog().write(
+        "app/models/setting.rb",
+        &PLAIN.replace("instance\n    first_or_create!(title: \"One\")", "instance(record = first_or_create!(title: \"One\"))\n    record"),
+    );
+    assert_eq!(reports(default), 1);
 }

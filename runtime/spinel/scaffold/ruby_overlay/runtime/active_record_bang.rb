@@ -165,11 +165,18 @@ module ActiveRecord
     end
 
     def self.first_or_create(attributes = nil, &block)
-      all.first_or_create(attributes, &block)
+      _all_in_scope.first_or_create(attributes, &block)
     end
 
     def self.first_or_create!(attributes = nil, &block)
-      all.first_or_create!(attributes, &block)
+      _all_in_scope.first_or_create!(attributes, &block)
+    end
+
+    # Rails' `all` clones the current scope, which keeps the association it was built off: the record joins that list,
+    # and an unsaved owner refuses it. The shared `all` copies only the query.
+    def self._all_in_scope
+      scope = ActiveRecord::Relation.current_scope_for(self)
+      scope.nil? ? all : scope.unloaded_spawn
     end
 
     def self.cache

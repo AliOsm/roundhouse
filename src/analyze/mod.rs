@@ -7031,7 +7031,16 @@ impl Analyzer {
                 }
                 let Some(module) = self.classes.get(&m) else { continue };
                 let inst = module.instance_methods.clone();
-                let defined = module.source_instance_methods.clone();
+                // Its own and those of the modules it includes, not the catalog's entries `inst` may also hold.
+                let mut defined = crate::det::HashSet::default();
+                let mut pending = vec![&m];
+                let mut seen = crate::det::HashSet::default();
+                while let Some(id) = pending.pop() {
+                    if seen.insert(id) && let Some(module) = self.classes.get(id) {
+                        defined.extend(module.source_instance_methods.iter().cloned());
+                        pending.extend(&module.includes);
+                    }
+                }
                 let folded = self.concern_folded.entry(id.clone()).or_default();
                 let cls = self.classes.entry(id.clone()).or_default();
                 for (name, ty) in inst {
@@ -11462,6 +11471,28 @@ pub(crate) fn source_finder_classes(app: &App, resolver: &ConstResolver) -> Hash
         (id, info)
     }).collect();
     record_class_side_ownership(&mut classes, app, resolver);
+    classes
+}
+
+/// [`source_finder_classes`] with a class written in several places read as one class: what it defines somewhere, for a
+/// caller that does not ask which definition runs.
+pub(crate) fn merged_source_classes(app: &App) -> HashMap<ClassId, ClassInfo> {
+    let mut classes = source_finder_classes(app, &app.const_resolver.for_sources(&app.sources));
+    let models = app.models.iter().map(|m| (&m.name, &m.parent, model_mixins(m), m.methods().collect::<Vec<_>>()));
+    let library = app.library_classes.iter().map(|c| (&c.name, &c.parent, c.cloned_includes(), c.methods().collect()));
+    for (id, parent, includes, methods) in models.chain(library) {
+        let Some(info) = classes.get_mut(id).filter(|info| info.finder_ownership_ambiguous) else { continue };
+        info.parent = info.parent.take().or_else(|| parent.clone());
+        info.includes.extend(includes);
+        for method in methods {
+            let side = match method.receiver {
+                MethodReceiver::Class => &mut info.source_class_methods,
+                MethodReceiver::Instance => &mut info.source_instance_methods,
+            };
+            side.insert(method.name.clone());
+        }
+    }
+    classes.values_mut().for_each(|info| info.finder_ownership_ambiguous = false);
     classes
 }
 
