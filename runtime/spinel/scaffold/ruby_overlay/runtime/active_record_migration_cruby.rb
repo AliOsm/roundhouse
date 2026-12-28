@@ -150,9 +150,36 @@ module ActiveRecord
       if (m = text.match(/\A\(?(-?\d+(?:\.\d+)?)\)?(?:::[\w\s\[\]\."]+)?\z/))
         return m[1]
       end
-      return "true" if text.casecmp?("true")
-      return "false" if text.casecmp?("false")
+      return "true" if text.match?(/\Atrue(?:::[\w\s\[\]\."]+)?\z/i)
+      return "false" if text.match?(/\Afalse(?:::[\w\s\[\]\."]+)?\z/i)
       nil
+    end
+
+    # Adapter-agnostic `PRAGMA table_info`-shaped rows:
+    # `[cid, name, sql_type, notnull_int, default_raw, pk_pos]`.
+    def table_info_rows(table)
+      table_str = table.to_s
+      if postgresql_adapter?
+        return select_rows(
+          "SELECT a.attnum, a.attname, pg_catalog.format_type(a.atttypid, a.atttypmod), " \
+          "a.attnotnull, pg_catalog.pg_get_expr(ad.adbin, ad.adrelid), " \
+          "COALESCE(pg_catalog.array_position(pk.conkey, a.attnum), 0) " \
+          "FROM pg_catalog.pg_attribute a " \
+          "JOIN pg_catalog.pg_class c ON a.attrelid = c.oid " \
+          "JOIN pg_catalog.pg_namespace n ON c.relnamespace = n.oid " \
+          "LEFT JOIN pg_catalog.pg_attrdef ad ON a.attrelid = ad.adrelid AND a.attnum = ad.adnum " \
+          "LEFT JOIN pg_catalog.pg_constraint pk ON pk.conrelid = c.oid AND pk.contype = 'p' " \
+          "WHERE #{pg_table_filter(table_str)} AND a.attnum > 0 AND NOT a.attisdropped " \
+          "ORDER BY a.attnum"
+        ).map do |row|
+          [row[0].to_i, row[1].to_s, row[2].to_s, pg_truthy?(row[3]) ? 1 : 0, row[4], row[5].to_i]
+        end
+      end
+      select_rows("PRAGMA table_info(#{quote(table_str)})")
+    end
+
+    def schema_cache
+      SchemaCache.new(self)
     end
 
     def columns(table)
@@ -313,6 +340,20 @@ module ActiveRecord
 
     def check_constraints(table)
       table_str = table.to_s
+      if postgresql_adapter?
+        return select_rows(
+          "SELECT con.conname, pg_catalog.pg_get_constraintdef(con.oid, true) " \
+          "FROM pg_catalog.pg_constraint con " \
+          "JOIN pg_catalog.pg_class c ON c.oid = con.conrelid " \
+          "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace " \
+          "WHERE con.contype = 'c' AND #{pg_table_filter(table_str)} " \
+          "ORDER BY con.conname"
+        ).map do |row|
+          raw = row[1].to_s.strip
+          expr = raw.sub(/\ACHECK\s*\(/i, "").sub(/\)\z/, "").strip
+          CheckConstraintDefinition.new(table_str, expr, { name: row[0].to_s })
+        end
+      end
       ddl = select_value("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = #{quote(table_str)}").to_s
       return [] if ddl.empty?
       extract_check_constraints_from_ddl(table_str, ddl)
@@ -1543,7 +1584,7 @@ module ActiveRecord
     def connection
       if @connection
         @connection
-      elsif (active = Db.active_db_pool) && active.respond_to?(:connection)
+      elsif defined?(Db) && Db.respond_to?(:active_db_pool) && (active = Db.active_db_pool) && active.respond_to?(:connection)
         active.connection
       else
         ActiveRecord::Base.connection
@@ -1845,19 +1886,23 @@ module ActiveRecord
       def __dyn_columns_meta
         return @__dyn_columns_meta if @__dyn_columns_meta
         conn = ActiveRecord::Base.connection
-        rows = conn.select_rows("PRAGMA table_info(#{conn.quote(table_name)})")
+        pg = conn.respond_to?(:postgresql_adapter?) && conn.postgresql_adapter?
+        rows = conn.table_info_rows(table_name)
         known_types = conn.respond_to?(:schema_column_types_for_table, true) ? conn.send(:schema_column_types_for_table, table_name.to_s) : {}
         meta = rows.map do |row|
           col_name = row[1].to_s
           sql_type = row[2].to_s
-          col_type = known_types[col_name.to_sym] || ActiveRecord::Column.new(col_name, sql_type, row[3].to_i == 0).type
+          nullable = row[3].to_i == 0
+          col_type = known_types[col_name.to_sym] || ActiveRecord::Column.new(col_name, sql_type, nullable).type
           {
             name: col_name,
             sym: col_name.to_sym,
             sql_type: sql_type,
+            null: nullable,
             type: col_type,
             default_raw: row[4],
             pk: row[5].to_i > 0,
+            pg: pg,
           }
         end
         @__dyn_columns_meta = meta
@@ -1905,7 +1950,7 @@ module ActiveRecord
       end
 
       def columns
-        __dyn_columns_meta.map { |c| ActiveRecord::Column.new(c[:name], c[:sql_type], true) }
+        __dyn_columns_meta.map { |c| ActiveRecord::Column.new(c[:name], c[:sql_type], c.key?(:null) ? c[:null] : true) }
       end
 
       def _columns_sql
@@ -1953,12 +1998,30 @@ module ActiveRecord
         end
       end
 
+      def __encode_pg_array(arr)
+        elems = arr.map do |v|
+          if v.nil?
+            "NULL"
+          elsif v.is_a?(Integer) || v.is_a?(Float) || v == true || v == false
+            v.to_s
+          else
+            escaped = v.to_s.gsub("\\") { "\\\\" }.gsub('"') { '\\"' }
+            "\"#{escaped}\""
+          end
+        end
+        "{#{elems.join(",")}}"
+      end
+
       def __encode_dyn_value(meta, value)
         return nil if value.nil?
+        if value.is_a?(Array) && meta[:pg] && meta[:sql_type].to_s.downcase.end_with?("[]")
+          return __encode_pg_array(value)
+        end
         return RoundhouseJsonColumn.dump(value) if value.is_a?(Hash) || value.is_a?(Array)
         case meta[:type]
         when :boolean
-          (value == false || value == 0 || value == "0" || value == "f" || value == "false") ? 0 : 1
+          truthy = !(value == false || value == 0 || value == "0" || value == "f" || value == "false")
+          meta[:pg] ? truthy : (truthy ? 1 : 0)
         when :json, :jsonb
           value.is_a?(String) ? value : RoundhouseJsonColumn.dump(value)
         when :datetime, :time
@@ -1971,6 +2034,30 @@ module ActiveRecord
       def __parse_sqlite_default(meta)
         raw = meta[:default_raw]
         return nil if raw.nil?
+        if meta[:pg]
+          parsed = Connection.parse_pg_column_default(raw)
+          return nil if parsed.nil?
+          sql_t = meta[:sql_type].to_s.downcase
+          if sql_t.end_with?("[]")
+            return parsed == "{}" ? [] : nil
+          end
+          return case meta[:type]
+          when :boolean
+            __decode_dyn_value(meta, parsed)
+          when :integer
+            parsed.to_i
+          when :float, :decimal
+            parsed.to_f
+          when :json, :jsonb
+            begin
+              JSON.parse(parsed)
+            rescue StandardError
+              parsed
+            end
+          else
+            __decode_dyn_value(meta, parsed)
+          end
+        end
         text = raw.to_s
         return nil if text.casecmp("NULL") == 0
         if text.length >= 2 && text.start_with?("'") && text.end_with?("'")
@@ -2701,18 +2788,22 @@ module ActiveRecord
           opts
         end
 
-        def _cruby_sql_type_with_opts(type_name, opts)
+        def _cruby_sql_type_with_opts(type_name, opts, postgresql: false)
           raise "unsupported column type #{type_name}" unless SUPPORTED_TYPES.include?(type_name)
-          case type_name
+          base = case type_name
           when "integer", "primary_key"
             opts[:limit] ? "integer(#{opts[:limit].to_i})" : "integer"
           when "bigint"
-            "integer(8)"
+            postgresql ? "bigint" : "integer(8)"
           when "string"
-            opts[:limit] ? "varchar(#{opts[:limit].to_i})" : "varchar"
+            if postgresql
+              opts[:limit] ? "character varying(#{opts[:limit].to_i})" : "character varying"
+            else
+              opts[:limit] ? "varchar(#{opts[:limit].to_i})" : "varchar"
+            end
           when "text" then "text"
           when "boolean" then "boolean"
-          when "float" then "float"
+          when "float" then postgresql ? "double precision" : "float"
           when "decimal"
             if opts[:precision] && opts[:scale]
               "decimal(#{opts[:precision].to_i},#{opts[:scale].to_i})"
@@ -2721,20 +2812,40 @@ module ActiveRecord
             else
               "decimal"
             end
-          when "binary", "blob" then "blob"
-          when "datetime", "timestamp" then "datetime"
+          when "binary", "blob" then postgresql ? "bytea" : "blob"
+          when "datetime", "timestamp" then postgresql ? "timestamp without time zone" : "datetime"
           when "date" then "date"
           when "time" then "time"
-          when "json", "jsonb" then "json"
+          when "jsonb" then postgresql ? "jsonb" : "json"
+          when "json" then "json"
+          end
+          if opts[:array] == "true"
+            postgresql ? "#{base}[]" : "text"
+          else
+            base
           end
         end
 
-        def _cruby_default_sql(raw)
+        def _cruby_pg_array_literal(arr)
+          elems = arr.map do |v|
+            if v.nil?
+              "NULL"
+            elsif v.is_a?(Integer) || v.is_a?(Float) || v == true || v == false
+              v.to_s
+            else
+              escaped = v.to_s.gsub("\\") { "\\\\" }.gsub('"') { '\\"' }
+              "\"#{escaped}\""
+            end
+          end
+          "{#{elems.join(",")}}"
+        end
+
+        def _cruby_default_sql(raw, postgresql: false, array: false)
           return nil if raw.nil? || raw.empty? || raw == "nil"
           if raw == "true"
-            "1"
+            postgresql ? "TRUE" : "1"
           elsif raw == "false"
-            "0"
+            postgresql ? "FALSE" : "0"
           elsif (raw.start_with?("\"") && raw.end_with?("\"")) || (raw.start_with?("'") && raw.end_with?("'"))
             "'#{_cruby_unquote(raw).gsub("'", "''")}'"
           elsif (lambda_body = raw.match(/\A->\s*\{\s*((["']).*\2)\s*\}\z/m))
@@ -2744,7 +2855,11 @@ module ActiveRecord
             raw
           elsif (raw.start_with?("{") && raw.end_with?("}")) || (raw.start_with?("[") && raw.end_with?("]"))
             parsed = _cruby_parse_structured_literal(raw)
-            "'#{JSON.generate(parsed).gsub("'", "''")}'"
+            if postgresql && array && parsed.is_a?(Array)
+              "'#{_cruby_pg_array_literal(parsed).gsub("'", "''")}'"
+            else
+              "'#{JSON.generate(parsed).gsub("'", "''")}'"
+            end
           else
             raise "unsupported column default #{raw}"
           end
@@ -2989,8 +3104,9 @@ module ActiveRecord
               raise "unsupported schema statement: #{line}" if col_args.empty?
               col_name = _cruby_unquote(col_args[0])
               col_opts = _cruby_parse_kwargs(col_args[1..])
-              sql_t = _cruby_sql_type_with_opts(kind, col_opts)
-              def_sql = col_opts.key?(:default) ? _cruby_default_sql(col_opts[:default]) : nil
+              pg = defined?(ActiveRecord::Base) && ActiveRecord::Base.connection.respond_to?(:postgresql_adapter?) && ActiveRecord::Base.connection.postgresql_adapter?
+              sql_t = _cruby_sql_type_with_opts(kind, col_opts, postgresql: pg)
+              def_sql = col_opts.key?(:default) ? _cruby_default_sql(col_opts[:default], postgresql: pg, array: col_opts[:array] == "true") : nil
               null_sql = col_opts[:null] == "false" ? " NOT NULL" : ""
               col_def = +"#{ActiveRecord::Connection.quote_identifier(col_name)} #{sql_t}"
               col_def << " DEFAULT #{def_sql}" if def_sql
@@ -3083,8 +3199,7 @@ module ActiveRecord
           stream.write("ActiveRecord::Schema[#{schema_ver}].define do\n")
         end
 
-        tables = conn.select_rows("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
-          .map { |r| r[0].to_s }
+        tables = conn.tables
           .reject { |t| t == "schema_migrations" || t == "ar_internal_metadata" }
 
         all_fks = []
@@ -3123,9 +3238,12 @@ module ActiveRecord
     end
 
     def dump_table(conn, table, stream)
-      rows = conn.select_rows("PRAGMA table_info(#{conn.quote(table)})")
+      pg = conn.postgresql_adapter?
+      rows = conn.table_info_rows(table)
       pk_rows = rows.select { |r| r[5].to_i > 0 }.sort_by { |r| r[5].to_i }
-      has_default_id = pk_rows.length == 1 && pk_rows[0][1].to_s == "id" && pk_rows[0][2].to_s.downcase == "integer"
+      default_pk_types = pg ? %w[integer bigint bigserial serial] : %w[integer]
+      has_default_id = pk_rows.length == 1 && pk_rows[0][1].to_s == "id" &&
+        default_pk_types.include?(pk_rows[0][2].to_s.downcase)
       tbl_opts = +""
       if pk_rows.empty?
         tbl_opts << "id: false, "
@@ -3151,9 +3269,11 @@ module ActiveRecord
         opts << "precision: #{spec_opts[:precision]}" if spec_opts[:precision]
         opts << "scale: #{spec_opts[:scale]}" if spec_opts[:scale]
         if !raw_default.nil? && raw_default.to_s.casecmp("NULL") != 0
-          opts << "default: #{format_default(raw_default, type_sym)}"
+          formatted_default = format_default(raw_default, type_sym, postgresql: pg, array: spec_opts[:array] == true)
+          opts << "default: #{formatted_default}" unless formatted_default.nil?
         end
         opts << "null: false" if not_null
+        opts << "array: true" if spec_opts[:array]
         line = +"    t.#{type_sym} #{col_name.inspect}"
         line << ", #{opts.join(", ")}" unless opts.empty?
         stream.write("#{line}\n")
@@ -3187,39 +3307,105 @@ module ActiveRecord
 
     def parse_sql_type(sql_type)
       t = sql_type.to_s.strip.downcase
+      if t.end_with?("[]")
+        base_sym, base_opts = parse_sql_type(t[0..-3])
+        return [base_sym, base_opts.merge(array: true)]
+      end
       opts = {}
-      if (m = t.match(/\Adecimal\s*\(\s*(\d+)\s*,\s*(\d+)\s*\)\z/))
+      if (m = t.match(/\A(?:decimal|numeric)\s*\(\s*(\d+)\s*,\s*(\d+)\s*\)\z/))
         return [:decimal, { precision: m[1].to_i, scale: m[2].to_i }]
-      elsif (m = t.match(/\Adecimal\s*\(\s*(\d+)\s*\)\z/))
+      elsif (m = t.match(/\A(?:decimal|numeric)\s*\(\s*(\d+)\s*\)\z/))
         return [:decimal, { precision: m[1].to_i }]
-      elsif (m = t.match(/\Avarchar\s*\(\s*(\d+)\s*\)\z/))
+      elsif (m = t.match(/\A(?:varchar|character varying)\s*\(\s*(\d+)\s*\)\z/))
         return [:string, { limit: m[1].to_i }]
       elsif (m = t.match(/\Ainteger\s*\(\s*(\d+)\s*\)\z/))
         lim = m[1].to_i
         return lim == 8 ? [:bigint, {}] : [:integer, { limit: lim }]
       end
       sym = case t
-      when "varchar", "string", /^character varying/ then :string
+      when "varchar", "string", /^character varying/, /^character\b/ then :string
       when "text" then :text
-      when "integer", "int" then :integer
-      when "bigint" then :bigint
-      when "float", "real", "double" then :float
+      when "integer", "int", "smallint", "serial" then :integer
+      when "bigint", "bigserial" then :bigint
+      when "float", "real", "double", "double precision" then :float
       when "decimal", "numeric" then :decimal
       when "boolean", "bool" then :boolean
-      when "datetime", "timestamp", /^datetime/ then :datetime
+      when "datetime", "timestamp", /^datetime/, /^timestamp/ then :datetime
       when "date" then :date
-      when "time" then :time
-      when "json", "jsonb" then :json
-      when "blob", "binary" then :binary
+      when "time", /^time/ then :time
+      when "jsonb" then :jsonb
+      when "json" then :json
+      when "blob", "binary", "bytea" then :binary
       else :string
       end
       [sym, opts]
     end
 
-    def format_default(raw_default, type_sym)
-      expression = raw_default.to_s
-      return "-> { #{expression.inspect} }" if expression.match?(/\A(?:\w+\(.*\)|CURRENT_(?:TIME|DATE|TIMESTAMP))\z/m)
-      val = Connection.parse_column_default(raw_default)
+    def parse_pg_array_default(val, type_sym)
+      s = val.to_s.strip
+      return nil unless s.start_with?("{") && s.end_with?("}")
+      inner = s[1..-2]
+      return [] if inner.empty?
+      items = []
+      i = 0
+      len = inner.length
+      while i < len
+        return nil if inner[i] == "{" || inner[i] == "}"
+        if inner[i] == '"'
+          i += 1
+          buf = +""
+          while i < len
+            ch = inner[i]
+            if ch == "\\" && i + 1 < len
+              buf << inner[i + 1]
+              i += 2
+            elsif ch == '"'
+              i += 1
+              break
+            else
+              buf << ch
+              i += 1
+            end
+          end
+          items << buf
+          i += 1 if i < len && inner[i] == ","
+        else
+          comma = inner.index(",", i)
+          raw_item = comma ? inner[i...comma] : inner[i..]
+          return nil if raw_item.include?("{") || raw_item.include?("}")
+          i = comma ? comma + 1 : len
+          items << if raw_item.casecmp("NULL") == 0
+            nil
+          elsif type_sym == :integer || type_sym == :bigint
+            raw_item.to_i
+          elsif type_sym == :float
+            raw_item.to_f
+          elsif type_sym == :boolean
+            %w[t true 1].include?(raw_item.downcase)
+          else
+            raw_item
+          end
+        end
+      end
+      items
+    end
+
+    def format_default(raw_default, type_sym, postgresql: false, array: false)
+      expression = raw_default.to_s.strip
+      if postgresql
+        return nil if expression.empty? || expression.start_with?("nextval(") || expression.match?(/\ANULL(?:::.*)?\z/i)
+        val = Connection.parse_pg_column_default(raw_default)
+        if val.nil?
+          return "-> { #{expression.inspect} }"
+        end
+        if array
+          parsed = parse_pg_array_default(val, type_sym)
+          return parsed.nil? ? "-> { #{expression.inspect} }" : parsed.inspect
+        end
+      else
+        return "-> { #{expression.inspect} }" if expression.match?(/\A(?:\w+\(.*\)|CURRENT_(?:TIME|DATE|TIMESTAMP))\z/m)
+        val = Connection.parse_column_default(raw_default)
+      end
       case type_sym
       when :integer, :bigint
         val.to_i.inspect
@@ -3234,7 +3420,7 @@ module ActiveRecord
         else
           s.inspect
         end
-      when :json
+      when :json, :jsonb
         begin
           JSON.parse(val).inspect
         rescue StandardError
@@ -3257,6 +3443,61 @@ module ActiveRecord
       line = +"  add_foreign_key #{fk.from_table.inspect}, #{fk.to_table.inspect}"
       line << ", #{parts.join(", ")}" unless parts.empty?
       line
+    end
+  end
+
+  # Route `SchemaCache` and `Base` schema introspection through `Connection`,
+  # which dispatches to PostgreSQL `pg_catalog` on PG and `PRAGMA table_info`
+  # on SQLite (replacing the SQLite-only `PRAGMA` defaults in shared `connection.rb`).
+  class SchemaCache
+    def initialize(connection = nil)
+      @connection = connection
+    end
+
+    def columns_hash(table)
+      (@connection || ActiveRecord::Base.connection).columns_hash(table)
+    end
+
+    def columns(table)
+      (@connection || ActiveRecord::Base.connection).columns(table)
+    end
+
+    def data_source_exists?(table)
+      (@connection || ActiveRecord::Base.connection).data_source_exists?(table)
+    end
+
+    def clear!
+      nil
+    end
+  end
+
+  class Base
+    def self.table_exists?
+      connection.data_source_exists?(table_name)
+    end
+
+    if singleton_class.method_defined?(:_shared_column_names)
+      def self._shared_column_names
+        connection.column_names(table_name)
+      end
+    else
+      def self.column_names
+        connection.column_names(table_name)
+      end
+    end
+
+    if singleton_class.method_defined?(:_shared_columns_hash)
+      def self._shared_columns_hash
+        connection.columns_hash(table_name)
+      end
+    else
+      def self.columns_hash
+        connection.columns_hash(table_name)
+      end
+
+      def self.columns
+        columns_hash.values
+      end
     end
   end
 
@@ -3366,7 +3607,7 @@ module ActiveRecord
 
       def with_active_db
         prev = Fiber[:rh_active_db_pool]
-        Db.active_db_pool = self
+        Db.active_db_pool = self if defined?(Db) && Db.respond_to?(:active_db_pool=)
         yield
       ensure
         Fiber[:rh_active_db_pool] = prev
@@ -3587,8 +3828,12 @@ module ActiveRecord
                   rolled_back = true
                   exec("ROLLBACK")
                   self.txn_depth = 0
-                  ActiveRecord::Base._drop_after_commits_from(0)
-                  ActiveRecord::Base._rollback_enlisted(0)
+                  begin
+                    ActiveRecord::Base._rollback_enlisted(0)
+                    ActiveRecord::Base._run_after_rollbacks_from(0)
+                  ensure
+                    ActiveRecord::Base._drop_after_commits_from(0)
+                  end
                   return nil
                 rescue Exception
                   rolled_back = true
@@ -3598,8 +3843,12 @@ module ActiveRecord
                     nil
                   end
                   self.txn_depth = 0
-                  ActiveRecord::Base._drop_after_commits_from(0)
-                  ActiveRecord::Base._rollback_enlisted(0)
+                  begin
+                    ActiveRecord::Base._rollback_enlisted(0)
+                    ActiveRecord::Base._run_after_rollbacks_from(0)
+                  ensure
+                    ActiveRecord::Base._drop_after_commits_from(0)
+                  end
                   raise
                 ensure
                   unless rolled_back
@@ -3610,8 +3859,12 @@ module ActiveRecord
                         nil
                       end
                       self.txn_depth = 0
-                      ActiveRecord::Base._drop_after_commits_from(0)
-                      ActiveRecord::Base._rollback_enlisted(0)
+                      begin
+                        ActiveRecord::Base._rollback_enlisted(0)
+                        ActiveRecord::Base._run_after_rollbacks_from(0)
+                      ensure
+                        ActiveRecord::Base._drop_after_commits_from(0)
+                      end
                     else
                       begin
                         exec("COMMIT")
@@ -3624,8 +3877,12 @@ module ActiveRecord
                           nil
                         end
                         self.txn_depth = 0
-                        ActiveRecord::Base._drop_after_commits_from(0)
-                        ActiveRecord::Base._rollback_enlisted(0)
+                        begin
+                          ActiveRecord::Base._rollback_enlisted(0)
+                          ActiveRecord::Base._run_after_rollbacks_from(0)
+                        ensure
+                          ActiveRecord::Base._drop_after_commits_from(0)
+                        end
                         raise
                       end
                     end
@@ -3672,8 +3929,12 @@ module ActiveRecord
               if sp
                 exec("ROLLBACK TO SAVEPOINT #{sp}")
                 exec("RELEASE SAVEPOINT #{sp}")
-                ActiveRecord::Base._drop_after_commits_from(after_mark)
-                ActiveRecord::Base._rollback_enlisted(mark)
+                begin
+                  ActiveRecord::Base._rollback_enlisted(mark)
+                  ActiveRecord::Base._run_after_rollbacks_from(after_mark)
+                ensure
+                  ActiveRecord::Base._drop_after_commits_from(after_mark)
+                end
               end
               return nil
             rescue Exception
@@ -3686,8 +3947,12 @@ module ActiveRecord
                 rescue StandardError
                   nil
                 end
-                ActiveRecord::Base._drop_after_commits_from(after_mark)
-                ActiveRecord::Base._rollback_enlisted(mark)
+                begin
+                  ActiveRecord::Base._rollback_enlisted(mark)
+                  ActiveRecord::Base._run_after_rollbacks_from(after_mark)
+                ensure
+                  ActiveRecord::Base._drop_after_commits_from(after_mark)
+                end
               end
               raise
             ensure
@@ -3701,8 +3966,12 @@ module ActiveRecord
                     rescue StandardError
                       nil
                     end
-                    ActiveRecord::Base._drop_after_commits_from(after_mark)
-                    ActiveRecord::Base._rollback_enlisted(mark)
+                    begin
+                      ActiveRecord::Base._rollback_enlisted(mark)
+                      ActiveRecord::Base._run_after_rollbacks_from(after_mark)
+                    ensure
+                      ActiveRecord::Base._drop_after_commits_from(after_mark)
+                    end
                   end
                 else
                   begin
@@ -3716,8 +3985,12 @@ module ActiveRecord
                       rescue StandardError
                         nil
                       end
-                      ActiveRecord::Base._drop_after_commits_from(after_mark)
-                      ActiveRecord::Base._rollback_enlisted(mark)
+                      begin
+                        ActiveRecord::Base._rollback_enlisted(mark)
+                        ActiveRecord::Base._run_after_rollbacks_from(after_mark)
+                      ensure
+                        ActiveRecord::Base._drop_after_commits_from(after_mark)
+                      end
                     end
                     raise
                   end
@@ -3795,7 +4068,7 @@ module ActiveRecord
     def _rh_active_secondary_pool
       pool = _rh_secondary_pool_for_class
       return pool if pool
-      explicit = Db.active_db_pool
+      explicit = (defined?(Db) && Db.respond_to?(:active_db_pool)) ? Db.active_db_pool : nil
       return explicit if explicit.is_a?(ActiveRecord::ConnectionAdapters::SecondaryDbPool) && explicit.owner_class.nil? && !explicit.closed?
       nil
     end
