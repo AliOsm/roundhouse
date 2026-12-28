@@ -24,12 +24,12 @@ pub(crate) fn apply(app: &mut App) {
 /// The bare calls that reach a method the class itself has, by its own body, a superclass or a mixin: not Action View's.
 fn calls_of_the_class(app: &App) -> crate::det::HashSet<crate::span::Span> {
     let mut out = crate::det::HashSet::default();
-    let defines: Vec<(&crate::ident::ClassId, &Symbol)> = app
+    let defines: Vec<(&crate::ident::ClassId, crate::dialect::MethodReceiver, &Symbol)> = app
         .library_classes
         .iter()
-        .flat_map(|lc| lc.methods.iter().map(move |m| (&lc.name, &m.name)))
-        .chain(app.models.iter().flat_map(|model| model.methods().map(move |m| (&model.name, &m.name))))
-        .filter(|(_, name)| attributes_after(name.as_str()).is_some())
+        .flat_map(|lc| lc.methods.iter().map(move |m| (&lc.name, m.receiver, &m.name)))
+        .chain(app.models.iter().flat_map(|model| model.methods().map(move |m| (&model.name, m.receiver, &m.name))))
+        .filter(|(_, _, name)| attributes_after(name.as_str()).is_some())
         .collect();
     if defines.is_empty() {
         return out;
@@ -47,7 +47,7 @@ fn calls_of_the_class(app: &App) -> crate::det::HashSet<crate::span::Span> {
         }
         e.node.for_each_child(&mut |c| walk(c, wanted, out));
     }
-    super::for_each_owned_hook_body_ref(app, &mut |owner, body| {
+    super::for_each_sided_hook_body_ref(app, &mut |owner, side, body| {
         let Some(owner) = owner else { return };
         let mut chain = vec![owner.clone()];
         let mut at = 0;
@@ -56,7 +56,10 @@ fn calls_of_the_class(app: &App) -> crate::det::HashSet<crate::span::Span> {
             chain.extend(more);
             at += 1;
         }
-        walk(body, &|name| defines.iter().any(|(id, defined)| *defined == name && chain.contains(id)), &mut out);
+        let reached = |name: &Symbol| {
+            defines.iter().any(|(id, at, defined)| *defined == name && side.is_none_or(|side| side == *at) && chain.contains(id))
+        };
+        walk(body, &reached, &mut out);
     });
     out
 }

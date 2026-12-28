@@ -83,6 +83,20 @@ fn app() -> emit_and_run::Overlay {
         .write("app/models/probe.rb", PROBE)
 }
 
+/// The app's own `pick`, and a block another object answers, are not the relation's.
+#[test]
+fn a_name_the_app_defines_or_another_object_answers_is_left_to_it() {
+    emit_and_run::real_blog()
+        .edit(
+            "app/models/comment.rb",
+            "belongs_to :article\n",
+            "belongs_to :article\n\n  def self.pick(column) = \"custom #{column}\"\n  def self.label = pick(:body)\n  def self.own_label = self.pick(:id)\n  def self.sample = [1, 2].instance_exec { take(1) }\n",
+        )
+        .write("app/models/probe.rb", "class Probe\n  def self.all_of = [Comment.where(body: \"x\").label, Comment.where(body: \"x\").own_label, Comment.where(body: \"x\").sample, Comment.label]\nend\n")
+        .run_ruby("got = Probe.all_of\nraise got.inspect unless got == [\"custom body\", \"custom id\", [1], \"custom body\"]\n")
+        .assert_passes();
+}
+
 #[test]
 fn a_class_method_runs_against_its_relation_whatever_it_opens_with() {
     app().run_ruby(SCRIPT).assert_passes();

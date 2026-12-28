@@ -314,3 +314,38 @@ fn a_strict_target_and_sidekiq_refuse_a_job_object() {
     let refused = messages(sidekiq, BuildTarget::Ruby, "does not");
     assert!(refused.iter().any(|m| m.starts_with("Error") && m.contains("ActiveJob::Base#enqueue")), "{refused:?}");
 }
+
+/// A keyword whose default is nil, given and left out, and a callback a subclass names again. The answers are Rails 8.1.4's.
+const NIL_KEYWORDS: &str = r##"
+ActiveJob.register_drain
+NilKick.go
+ActiveJob.drain
+got = Trail.take
+raise got.inspect unless got == ["", "mark", "mark", "mark", "mark", "mark", "1 nil 3", "2 \"x\" 3", "3 nil 3", "4 nil 3", "5 \"y\" 4"]
+"##;
+
+fn nil_keywords() -> emit_and_run::Overlay {
+    emit_and_run::real_blog()
+        .write("app/models/trail.rb", TRAIL)
+        .write("app/jobs/marked_job.rb", "class MarkedJob < ApplicationJob\n  before_enqueue :mark\n  def mark = Trail.add(\"mark\")\n  def perform(n, note: nil, size: 3)\n    Trail.add(\"#{n} #{note.inspect} #{size}\")\n  end\nend\n")
+        .write("app/jobs/again_job.rb", "class AgainJob < MarkedJob\n  before_enqueue :mark\n  def perform(n, note: nil, size: 3)\n    super\n  end\nend\n")
+        .write("app/models/nil_kick.rb", "class NilKick\n  def self.go\n    AgainJob.perform_later(1)\n    AgainJob.perform_later(2, note: \"x\")\n    AgainJob.new(3).enqueue\n    AgainJob.new(4, note: nil).enqueue\n    AgainJob.new(5, note: \"y\", size: 4).enqueue\n  end\nend\n")
+}
+
+#[test]
+fn a_nil_keyword_default_and_a_callback_named_twice_are_as_in_rails() {
+    nil_keywords().run_ruby(NIL_KEYWORDS).assert_passes();
+}
+
+#[test]
+#[ignore = "requires the Spinel toolchain"]
+fn a_nil_keyword_default_and_a_callback_named_twice_are_as_in_rails_on_spinel() {
+    nil_keywords().run_spinel_with_db(NIL_KEYWORDS).assert_passes();
+}
+
+#[test]
+fn a_subclass_callback_that_is_not_read_is_reported_beside_its_parents() {
+    let app = nil_keywords().write("app/jobs/again_job.rb", "class AgainJob < MarkedJob\n  around_enqueue { |_job| nil }\nend\n");
+    let dropped = app.emit_warnings(BuildTarget::Spinel);
+    assert!(dropped.iter().any(|d| d.message.contains("`around_enqueue` in the body of `AgainJob`")), "{dropped:?}");
+}

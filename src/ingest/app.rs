@@ -4193,17 +4193,13 @@ end
     let written: HashSet<(crate::ident::ClassId, Option<crate::ident::ClassId>)> =
         app.models.iter().filter(|m| !bodiless(m)).map(|m| (m.name.clone(), m.parent.clone())).collect();
     // Not lost with the opening: `self.table_name =` leaves the body as it is read, and the last one run is the model's.
-    let named_table = |m: &crate::dialect::Model| {
-        super::sources::path_of(m.parent_span.file)
-            .and_then(|path| super::sources::with_text(&path, |text| text.contains("self.table_name")))
-            .unwrap_or(false)
-    };
-    let tables: Vec<_> = app
-        .models
-        .iter()
-        .filter(|m| bodiless(m) && written.contains(&(m.name.clone(), m.parent.clone())) && named_table(m))
-        .map(|m| (m.name.clone(), m.table.clone(), m.attributes.clone()))
-        .collect();
+    let mut tables: Vec<(crate::ident::ClassId, crate::ident::TableRef, crate::ty::Row)> = Vec::new();
+    for m in app.models.iter().filter(|m| bodiless(m) && written.contains(&(m.name.clone(), m.parent.clone()))) {
+        let last = app.models.iter().rfind(|o| o.name == m.name && super::sources::names_its_table(o.parent_span));
+        if let Some(last) = last.filter(|_| !tables.iter().any(|(name, ..)| *name == m.name)) {
+            tables.push((m.name.clone(), last.table.clone(), last.attributes.clone()));
+        }
+    }
     app.models.retain(|m| !(bodiless(m) && written.contains(&(m.name.clone(), m.parent.clone()))));
     for (name, table, attributes) in tables {
         for m in app.models.iter_mut().filter(|m| m.name == name) {

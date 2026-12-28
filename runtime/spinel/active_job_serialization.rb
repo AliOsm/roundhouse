@@ -160,6 +160,10 @@ module ActiveJob
       !names.nil? && names.include?(name)
     end
 
+    def self.keyword_present?(args, name)
+      keyword_given?(args, name) && !args[args.length - 1][name].nil?
+    end
+
     # Not nil for a keyword the Hash lacks: a defaulted one is read only behind `keyword_given?`, and a required one is an error in Rails too.
     def self.keyword_args(args, name)
       raise ActiveJob::DeserializationError, deserialize_message("missing keyword " + name) unless keyword_given?(args, name)

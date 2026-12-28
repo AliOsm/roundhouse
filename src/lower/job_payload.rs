@@ -1581,6 +1581,8 @@ pub fn registry_source_with_broadcasts(
                     let key = ruby_str(p.name.as_str());
                     let read = read_expr(&p.codec, &format!("ActiveJob::Arguments.keyword_args(args, {key}), 0"));
                     let value = match &p.default {
+                        // Not read as its type: a job object writes the nil its caller passed, or took by default.
+                        Some(default) if default == "nil" => format!("(ActiveJob::Arguments.keyword_present?(args, {key}) ? {read} : nil)"),
                         Some(default) => format!("(ActiveJob::Arguments.keyword_given?(args, {key}) ? {read} : {default})"),
                         None => read,
                     };

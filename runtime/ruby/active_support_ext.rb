@@ -2650,6 +2650,8 @@ module ActiveSupport
       # Not with its time, which would move the day into the app's zone.
       date = text.sub(/[ T]+\d\d?:\d\d.*/, "")
       date = text unless date.match?(/\d{4}/)
+      # Not asked of the parser, which on Spinel raises for a year, or a year and a month, alone.
+      return nil if date.scan(/\d+/).length < 2 || date.match?(/\A\s*\d{4}-\d\d?\s*\z/)
       day = ActiveSupport.zone_parse(date).strftime("%Y-%m-%d")
       # Not a day the text does not name: "Jan 2026" is read as its first, and "Feb 30 2026" as March 2.
       date.scan(/\d+/).any? { |n| n.to_i == day[-2, 2].to_i } ? day : nil

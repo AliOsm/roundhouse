@@ -207,6 +207,15 @@ fn a_writer_an_object_is_given_from_outside_its_class_is_no_miss() {
     let totals = "module Totals\n  attr_accessor :total\nend\n";
     let extended = "class Counter\n  attr_reader :total\nend\nclass Adder\n  def run\n    c = Counter.new\n    c.extend(Totals)\n    c.total = 1\n    c.totl = 1\n  end\nend\n";
     assert_eq!(missing(&[("app/services/totals.rb", totals), ("app/services/counter.rb", extended)]), ["9:totl="]);
-    let object = "class Object\n  attr_accessor :total\nend\nclass Counter < Object\n  attr_reader :total\n  def self.make\n    new.total = 1\n  end\nend\n";
+    let object = "class Object\n  attr_accessor :total\nend\nclass Counter < Object\n  attr_reader :total\n  def self.make\n    Counter.new.total = 1\n  end\nend\n";
     assert_eq!(missing_in(object), Vec::<String>::new());
+}
+
+#[test]
+fn a_record_bases_writer_is_a_records_alone_and_a_sent_macro_may_name_any() {
+    let base = "class ActiveRecord::Base\n  attr_accessor :total\nend\n";
+    let counter = "class Counter\n  attr_reader :total\n  def self.make\n    Counter.new.total = 1\n  end\nend\n";
+    assert_eq!(missing(&[("lib/base.rb", base), ("app/services/counter.rb", counter)]), ["4:total="]);
+    let sent = "class Counter\n  attr_reader :total\n  def initialize\n    self.class.public_send(:attr_accessor, :total)\n    self.total = 1\n  end\nend\n";
+    assert_eq!(missing_in(sent), Vec::<String>::new());
 }

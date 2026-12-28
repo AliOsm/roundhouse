@@ -362,6 +362,10 @@ fn accepts(plan: &JobPlan) -> String {
         // Rails writes no Hash for a call that leaves every keyword at its default.
         tests.push(if keywords.iter().all(|k| k.default.is_some()) { format!("(args.length == {fixed} || {hash})") } else { hash });
     }
+    if !keywords.is_empty() {
+        let names: Vec<String> = keywords.iter().map(|k| format!(":{}", k.name.as_str())).collect();
+        tests.push(format!("(args.length == {fixed} || args[{fixed}].keys.all? {{ |k| [{}].include?(k) }})", names.join(", ")));
+    }
     for (i, p) in plan.params.iter().enumerate() {
         if p.rest {
             tests.push(format!("args[{fixed}..].all? {{ |a| {} }}", fits(&p.codec, "a")));
@@ -369,6 +373,7 @@ fn accepts(plan: &JobPlan) -> String {
             let value = format!("args[{fixed}][:{}]", p.name.as_str());
             let given = format!("args[{fixed}].key?(:{})", p.name.as_str());
             tests.push(match &p.default {
+                Some(d) if d == "nil" => format!("(args.length == {fixed} || {value}.nil? || {})", fits(&p.codec, &value)),
                 Some(_) => format!("(args.length == {fixed} || !{given} || {})", fits(&p.codec, &value)),
                 None => format!("({given} && {})", fits(&p.codec, &value)),
             });

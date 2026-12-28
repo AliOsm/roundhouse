@@ -85,7 +85,7 @@ pub(super) fn diagnose(app: &App, classes: &HashMap<ClassId, ClassInfo>) -> Vec<
         let write = Write { span, method, recv_ty: &recv_ty };
         let Some(ids) = lacking(&write, classes) else { continue };
         if !ids.iter().all(|id| settled(id, &write.method, classes, &subclasses, &sources)) || sources.mentions(&write.method)
-            || given_elsewhere(&write.method, extends, classes)
+            || given_elsewhere(&write.method, &ids, extends, classes)
         {
             continue;
         }
@@ -164,9 +164,14 @@ fn chain<'a>(id: &'a ClassId, classes: &'a HashMap<ClassId, ClassInfo>) -> Optio
 }
 
 // Not in the receiver's chain, and still its writer: one the app gives every object, or a module's that an object is extended with.
-fn given_elsewhere(method: &Symbol, extends: bool, classes: &HashMap<ClassId, ClassInfo>) -> bool {
+fn given_elsewhere(method: &Symbol, ids: &[&ClassId], extends: bool, classes: &HashMap<ClassId, ClassInfo>) -> bool {
+    let record = ids.iter().any(|id| {
+        let root = chain(id, classes).and_then(|c| classes[*c.last()?].parent.as_ref());
+        root.is_some_and(|p| p.0.as_str().trim_start_matches("::") == "ActiveRecord::Base")
+    });
     classes.iter().any(|(id, info)| {
-        let every_object = matches!(id.0.as_str().trim_start_matches("::"), "Object" | "Kernel" | "BasicObject" | "ActiveRecord::Base");
+        let name = id.0.as_str().trim_start_matches("::");
+        let every_object = matches!(name, "Object" | "Kernel" | "BasicObject") || record && name == "ActiveRecord::Base";
         (every_object || extends && info.is_module)
             && (info.instance_methods.contains_key(method) || info.source_instance_methods.contains(method))
     })
@@ -459,7 +464,13 @@ fn metaprograms(node: &Node<'_>) -> bool {
     struct Finder(bool);
     impl<'pr> Visit<'pr> for Finder {
         fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
-            self.0 = self.0 || METAPROGRAMMING.iter().any(|m| m.as_bytes() == node.name().as_slice());
+            let names = |name: &[u8]| METAPROGRAMMING.iter().any(|m| m.as_bytes() == name);
+            // Not by the call's own name alone: `public_send(:attr_accessor, :total)`.
+            let sent = matches!(node.name().as_slice(), b"send" | b"public_send" | b"__send__")
+                && node.arguments().and_then(|a| a.arguments().iter().next()).is_some_and(|first| {
+                    first.as_symbol_node().map(|s| names(s.unescaped())).or_else(|| first.as_string_node().map(|s| names(s.unescaped()))).unwrap_or(true)
+                });
+            self.0 = self.0 || sent || names(node.name().as_slice());
             ruby_prism::visit_call_node(self, node);
         }
     }

@@ -74,3 +74,22 @@ end
         .run_test("test/models/table_test.rb");
     run.assert_passes();
 }
+
+#[test]
+fn the_last_table_name_written_is_the_models_and_a_comment_writes_none() {
+    let app = |files: &[(&str, &str)]| {
+        let tree = [("db/schema.rb", "ActiveRecord::Schema[8.1].define(version: 1) do\n  create_table \"articles\" do |t|\n    t.string \"a\"\n  end\n  create_table \"archived\" do |t|\n    t.string \"b\"\n  end\n  create_table \"live\" do |t|\n    t.string \"c\"\n  end\nend\n"), ("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n")]
+            .iter()
+            .chain(files)
+            .map(|(path, text)| (std::path::PathBuf::from(path), text.as_bytes().to_vec()))
+            .collect();
+        let app = roundhouse::ingest::ingest_app_from_tree(tree).expect("ingest");
+        let tables: Vec<String> = app.models.iter().filter(|m| m.name.0.as_str() == "Article").map(|m| m.table.0.to_string()).collect();
+        tables
+    };
+    let commented = "class Article < ApplicationRecord\n  # self.table_name is the model's\n  class Digest\n  end\nend\n";
+    let model = |table: &str| format!("class Article < ApplicationRecord\n  self.table_name = \"{table}\"\n  def name = 1\nend\n");
+    assert_eq!(app(&[("app/models/article.rb", &model("archived")), ("lib/article/digest.rb", commented)]), ["archived"]);
+    let only = "class Article < ApplicationRecord\n  self.table_name = \"archived\"\nend\n";
+    assert_eq!(app(&[("app/models/article.rb", only), ("lib/article_more.rb", &model("live"))]), ["live"]);
+}

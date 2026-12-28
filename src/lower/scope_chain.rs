@@ -607,7 +607,11 @@ fn self_rooted_query(
     block: Option<&Expr>,
     owner: &ClassId,
     scopes: &ScopeRegistry,
+    assocs: &AssocRegistry,
 ) -> bool {
+    if assocs.own_queries.contains(&(owner.clone(), method.clone())) {
+        return false;
+    }
     match recv {
         None => {}
         Some(r) => match &*r.node {
@@ -639,6 +643,7 @@ fn assoc_scope_shape(
     method_def: &crate::dialect::MethodDef,
     owner: &ClassId,
     scopes: &ScopeRegistry,
+    assocs: &AssocRegistry,
 ) -> AssocScopeShape {
     if method_def.params.iter().any(|p| p.forwarding) {
         return AssocScopeShape::Blocked("full forwarding cannot use the relation-threading argument ABI".into());
@@ -665,6 +670,7 @@ fn assoc_scope_shape(
         e: &Expr,
         owner: &ClassId,
         scopes: &ScopeRegistry,
+        assocs: &AssocRegistry,
         hash_params: &HashSet<Symbol>,
         found: &mut bool,
         queries: &mut bool,
@@ -698,18 +704,26 @@ fn assoc_scope_shape(
                 block.as_ref(),
                 owner,
                 scopes,
+                assocs,
             ) {
                 *queries = true;
             }
         }
+        if let ExprNode::Send { recv, method, args, block: Some(_), .. } = &*e.node
+            && rebinds_self(method.as_str())
+        {
+            recv.iter().chain(args).for_each(|c| walk(c, owner, scopes, assocs, hash_params, found, queries, blocked));
+            return;
+        }
         e.node.for_each_child(&mut |c| {
-            walk(c, owner, scopes, hash_params, found, queries, blocked)
+            walk(c, owner, scopes, assocs, hash_params, found, queries, blocked)
         });
     }
     walk(
         &method_def.body,
         owner,
         scopes,
+        assocs,
         &hash_params,
         &mut found,
         &mut queries,
@@ -1245,7 +1259,7 @@ fn build_assoc_class_methods_with_implicit(
             if !seen.insert((target.clone(), mname.clone())) {
                 continue;
             }
-            match assoc_scope_shape(method, target, scopes) {
+            match assoc_scope_shape(method, target, scopes, assocs) {
                 AssocScopeShape::None => {}
                 AssocScopeShape::Takes { creates, queries } => {
                     reg.entry(target.clone()).or_default().insert(
@@ -1322,7 +1336,7 @@ fn build_assoc_class_methods_with_implicit(
         if !seen.insert((target.clone(), mname.clone())) {
             continue;
         }
-        match assoc_scope_shape(method, target, scopes) {
+        match assoc_scope_shape(method, target, scopes, assocs) {
             // A body that neither constructs nor queries at implicit
             // self is INDIFFERENT to the scope — but the call still has
             // to reach it, and a Relation has no such method. Register
@@ -1404,7 +1418,7 @@ fn build_assoc_class_methods_with_implicit(
             continue;
         }
         let is_private = method.visibility == crate::dialect::MethodVisibility::Private;
-        match assoc_scope_shape(method, target, scopes) {
+        match assoc_scope_shape(method, target, scopes, assocs) {
             AssocScopeShape::None => {
                 // Keep forwarding-only helpers available for backward
                 // reachability in `survey_assoc_class_methods`; helpers that do
@@ -1585,6 +1599,9 @@ pub struct AssocRegistry {
     /// (model, scope) a gem's code defines as the class loads (aasm's per-state scope, `analyze::aasm_surface`): a
     /// chain hop on the model's relation, which the runtime's `scope` gives the relation too.
     runtime_scopes: HashSet<(ClassId, Symbol)>,
+    /// (model, name) of a class method the app, or a gem, writes over one of the query names a body hands its relation
+    /// to: the call in the body is that method's.
+    own_queries: HashSet<(ClassId, Symbol)>,
     /// (model, association name) -> `"<target_table> ON <cond>"`; the
     /// rewrite prefixes `INNER JOIN` / `LEFT OUTER JOIN` by call. Direct
     /// `belongs_to`/`has_many`/`has_one`, plus resolvable `has_many
@@ -2330,6 +2347,7 @@ impl AssocRegistry {
             decimal_columns: _,
             runtime_ranges: _,
             runtime_scopes: _,
+            own_queries: _,
             join_tails,
             unrenderable_join_scopes,
             belongs_to_fk,
@@ -2920,6 +2938,14 @@ pub fn build_assoc_registry(models: &[Model]) -> AssocRegistry {
             .filter(|m| m.receiver == crate::dialect::MethodReceiver::Class)
             .map(|m| m.name.clone()).chain(model.scopes().map(|s| s.name.clone())).collect();
         reg.finder_classes.insert(model.name.clone(), info);
+    }
+    for model in models {
+        for name in SCOPED_TERMINALS.iter().chain(UNCATALOGED_BUILDERS) {
+            let name = Symbol::from(*name);
+            if class_method_owner(models, &model.name, &name).is_some() {
+                reg.own_queries.insert((model.name.clone(), name));
+            }
+        }
     }
     for m in models {
         reg.tables.insert(m.name.clone(), m.table.0.as_str().to_string());
@@ -4270,19 +4296,26 @@ fn extract_associated(span: crate::span::Span, rel: Expr, args: Vec<Expr>, aname
 
 /// Not in the catalog as builders, and Base's own class methods answer each over the whole table: a bare one in a class method
 /// that runs against a relation has to be sent to that relation.
+const UNCATALOGED_BUILDERS: &[&str] = &["lock", "annotate", "optimizer_hints"];
+
 fn is_uncataloged_builder(name: &str) -> bool {
-    matches!(name, "lock" | "annotate" | "optimizer_hints")
+    UNCATALOGED_BUILDERS.contains(&name)
 }
 
 /// The same for what ends a chain. Not in [`is_relation_terminal`]: an Array answers most of these, and an association
 /// read's own records are where they belong.
 fn ends_scoped_body(name: &str, args: &[Expr], block: Option<&Expr>) -> bool {
-    is_relation_terminal(name, args, block)
-        || matches!(
-            name,
-            "sole" | "pick" | "take" | "take!" | "first!" | "last!" | "second" | "second!" | "third" | "third!" | "fourth"
-                | "fourth!" | "fifth" | "fifth!" | "second_to_last!" | "third_to_last!" | "many?" | "one?" | "first_or_initialize"
-        )
+    is_relation_terminal(name, args, block) || SCOPED_TERMINALS.contains(&name)
+}
+
+const SCOPED_TERMINALS: &[&str] = &[
+    "sole", "pick", "take", "take!", "first!", "last!", "second", "second!", "third", "third!", "fourth", "fourth!", "fifth",
+    "fifth!", "second_to_last!", "third_to_last!", "many?", "one?", "first_or_initialize",
+];
+
+/// A call a block's own receiver answers (`[1, 2].instance_exec { take(1) }`), not the class the block is written in.
+fn rebinds_self(method: &str) -> bool {
+    matches!(method, "instance_eval" | "instance_exec" | "class_eval" | "class_exec" | "module_eval" | "module_exec")
 }
 
 pub(crate) fn is_relation_chain_method(name: &str) -> bool {
@@ -7219,6 +7252,7 @@ fn rewrite_send_to_one(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Optio
             // the body inside the relation's `scoping`, so `self.find(id)`
             // is the scoped find a bare `find(id)` is.
             match self_model {
+                Some(m) if ctx.assocs.own_queries.contains(&(m.clone(), method.clone())) => Some(r),
                 Some(m)
                     if is_relation_chain_method(method.as_str())
                         || method.as_str() == "all"
@@ -7271,7 +7305,11 @@ fn rewrite_send_to_one(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Optio
         a.decisions |= splat;
     }
     if let Some(b) = &mut block {
-        rewrite(b, &arg_ctx, locals);
+        if rebinds_self(method.as_str()) && recv.is_some() {
+            rewrite(b, &Ctx { scope_body: None, class_self: None, ..ctx.at_callsite() }, locals);
+        } else {
+            rewrite(b, &arg_ctx, locals);
+        }
     }
 
     // Rebuilding the send drops `decisions`. A grounded `iso8601` is
@@ -7331,7 +7369,8 @@ fn rewrite_send_to_one(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Optio
                     *expr = put(span, Some(const_expr(span, self_model)), method, new_args, block, true);
                     return None;
                 }
-                if is_relation_chain_method(method.as_str()) || is_uncataloged_builder(method.as_str()) {
+                let own = ctx.assocs.own_queries.contains(&(self_model.clone(), method.clone()));
+                if is_relation_chain_method(method.as_str()) || is_uncataloged_builder(method.as_str()) && !own {
                     // Receiver is the bare `__rel` param — any `joins`
                     // sits in a separate chain link handled below.
                     let _ = lower_relation_args(self_model, &method, &mut args, ctx);
@@ -7346,7 +7385,7 @@ fn rewrite_send_to_one(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Optio
                 // with no `__rel` to thread) the bare form stays put and
                 // the arel pass folds it to a whole-table query, which is
                 // what an unscoped `Model.count` means.
-                if ends_scoped_body(method.as_str(), &args, block.as_ref()) {
+                if ends_scoped_body(method.as_str(), &args, block.as_ref()) && !own {
                     // The condition hash keys off the model's associations here too: `find_by(act: act)` in a scope is `act_id` (#2733).
                     if let Some(lowered) = lower_finder(span, &var_expr(span, rel), true, self_model, &method, &args, block.as_ref(), parenthesized, ctx) {
                         *expr = lowered;
