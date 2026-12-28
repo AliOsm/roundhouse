@@ -578,19 +578,20 @@ fn a_scopes_requirement_reaches_every_route_in_rails_order() {
         assert_eq!(r.int_params, vec!["id".to_string()], "{path}: {r:#?}");
     }
     assert_eq!(find("/cr3/tickets/:ticket_id/badge").int_params, vec!["ticket_id".to_string()]);
+    // A default beside a `constraints:` leaves it in place.
+    assert_eq!(find("/dflt/:id/live").int_params, vec!["id".to_string()]);
     for (path, key) in [("/cr1/tickets/:id", "id"), ("/nest3/:id/live", "id"), ("/mix1/:k/show", "k"), ("/mix2/:k/show", "k")] {
         let r = find(path);
         assert_eq!(r.constraints, vec![(key.to_string(), "[a-z]+".to_string())], "{path}: {r:#?}");
     }
 
-    // A subtree with an option that is not read, and a default beside a requirement.
+    // A subtree with an option that is not read.
     for path in [
         "/splat/:id/live",
         "/splat/:id/:tag/deep",
         "/splat/:id/kw_splat",
         "/splat/:id/computed_key",
         "/splat/:id/block_splat",
-        "/dflt/:id/live",
     ] {
         let r = find(path);
         assert!(
@@ -923,16 +924,14 @@ end
         false,
     );
 
-    // Under the narrowed rule, a route naming `id:` (even a literal default) or a nested
-    // scope naming `id:` keeps main's unconstrained output for `id`.
+    // A default, the route's or an inner scope's, replaces what an outer scope writes bare and leaves its `constraints:`,
+    // as ActionDispatch 8.1.4's `Mapping` merges them.
     let inner_flat = flat(
         "  scope \"hash_default/:id\", constraints: { id: /\\d+/ } do\n    get \"read\", to: \"rooms#live\", id: \"latest\"\n  end\n  scope \"inner_bare/:id\", id: /\\d+/ do\n    scope id: \"latest\" do\n      get \"show\", to: \"rooms#live\"\n    end\n  end\n  scope \"inner_hash/:id\", constraints: { id: /[a-z]+/ } do\n    scope id: \"latest\" do\n      get \"show\", to: \"rooms#live\"\n    end\n  end\n",
     );
     assert_eq!(inner_flat.len(), 3, "{inner_flat:#?}");
-    assert!(
-        inner_flat.iter().all(|r| r.int_params.is_empty() && r.constraints.is_empty()),
-        "route-local option and shadowing inner scope keep main output: {inner_flat:#?}"
-    );
+    let asked: Vec<_> = inner_flat.iter().map(|r| (r.path.as_str(), r.int_params.len(), r.constraints.len())).collect();
+    assert_eq!(asked, [("/hash_default/:id/read", 1, 0), ("/inner_bare/:id/show", 0, 0), ("/inner_hash/:id/show", 0, 1)], "{inner_flat:#?}");
 
     // Non-literal route option (constant/expression) also drops the scope's bare requirement, matching main.
     let expr_flat = flat(
