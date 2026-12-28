@@ -74,6 +74,8 @@ pub(crate) fn apply(lcs: &mut [LibraryClass], app: &App) {
         // Whether a nearer class declares one of them again: the parent's
         // `_save_in_list` would still join it.
         let mut replaced = false;
+        // The ones whose adds run callbacks (`ingest::has_many_hold`), by what it named their save.
+        let mut called_back: Vec<&str> = Vec::new();
         let mut declared: Vec<&Symbol> = Vec::new();
         let mut at = Some(model);
         while let Some(m) = at {
@@ -96,14 +98,19 @@ pub(crate) fn apply(lcs: &mut [LibraryClass], app: &App) {
                     joined.push((assoc.name(), &m.name, join));
                 }
             }
+            called_back.extend(m.methods().filter_map(|d| d.name.as_str().strip_prefix("__create_bang_")).filter(|n| !declared.iter().any(|d| d.as_str() == *n)));
             declared.extend(m.associations().map(|a| a.name()));
             at = m.parent.as_ref().and_then(|p| app.models.iter().find(|pm| &pm.name == p));
         }
         if !from_queries.is_empty() {
             push_parsed(lc, &set_inverse_from_queries_source(&from_queries));
         }
-        if !joined.is_empty() || replaced {
-            push_parsed(lc, &save_in_list_source(&joined));
+        if !joined.is_empty() || replaced || !called_back.is_empty() {
+            push_parsed(lc, &save_in_list_source(&joined, &called_back));
+        }
+        if !called_back.is_empty() {
+            let arms: String = called_back.iter().map(|name| format!("  when :{name}\n    __hold_{name}(__own_{name}(record))\n")).collect();
+            push_parsed(lc, &format!("def _add_in_list(name, record)\n  case name\n{arms}  end\n  nil\nend\n"));
         }
         // The seat each inverse this model is the target of calls.
         let mut seated: Vec<&Symbol> = Vec::new();
@@ -223,8 +230,8 @@ fn set_inverse_from_queries_source(arms: &[&Inverse]) -> String {
 /// row is given the records themselves: read by their keys, one outside its
 /// model's default scope would not be found. With no such list, the record
 /// alone, as the runtime's own.
-fn save_in_list_source(joined: &[(&Symbol, &ClassId, PlainJoin)]) -> String {
-    if joined.is_empty() {
+fn save_in_list_source(joined: &[(&Symbol, &ClassId, PlainJoin)], called_back: &[&str]) -> String {
+    if joined.is_empty() && called_back.is_empty() {
         return "def _save_in_list(name, record, bang)\n  record.save! if bang\n  bang || record.save\nend\n".to_string();
     }
     // A list already loaded reads its rows again, unless one has changes to keep.
@@ -244,6 +251,11 @@ fn save_in_list_source(joined: &[(&Symbol, &ClassId, PlainJoin)]) -> String {
             join.0,
             reread(name, "record"),
             reread(hop, "row"),
+        ));
+    }
+    for name in called_back {
+        src.push_str(&format!(
+            "  when :{name}\n    if bang\n      __create_bang_{name}(__own_{name}(record))\n    else\n      __create_{name}(__own_{name}(record))\n    end\n    saved = !record.new_record?\n"
         ));
     }
     src.push_str("  else\n    record.save! if bang\n    saved = bang || record.save\n  end\n  saved\nend\n");

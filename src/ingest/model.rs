@@ -7334,6 +7334,7 @@ fn unrolled_association(expr: &Expr, owner: &ClassId) -> Option<crate::dialect::
             primary_key: primary_key.as_deref().map(Symbol::from),
             inverse_of: inverse_of.as_deref().map(Symbol::from),
             extension: Vec::new(),
+            callbacks: Vec::new(),
         }),
         _ => None,
     }
@@ -7566,6 +7567,91 @@ pub(super) fn is_implicit_call_chain(e: &crate::expr::Expr) -> bool {
     }
 }
 
+/// The handlers of an association callback option: method names, and two-parameter lambdas that read nothing of the class.
+fn callback_handlers(value: &ruby_prism::Node<'_>, file: &str) -> Option<Vec<crate::dialect::AssociationCallbackHandler>> {
+    use crate::dialect::AssociationCallbackHandler as Handler;
+    let one = |node: &ruby_prism::Node<'_>| -> Option<Handler> {
+        if let Some(name) = symbol_value(node) {
+            return Some(Handler::Method(Symbol::from(name.as_str())));
+        }
+        let lambda = node.as_lambda_node()?;
+        let params = lambda.parameters()?.as_block_parameters_node()?.parameters()?;
+        let names: Vec<String> = params
+            .requireds()
+            .iter()
+            .filter_map(|p| p.as_required_parameter_node().map(|p| String::from_utf8_lossy(p.name().as_slice()).into_owned()))
+            .collect();
+        let [owner, record] = names.as_slice() else { return None };
+        if params.requireds().iter().count() != 2 || params.optionals().iter().count() != 0 || params.rest().is_some()
+            || params.posts().iter().count() != 0 || params.keywords().iter().count() != 0 || params.keyword_rest().is_some() || params.block().is_some()
+        {
+            return None;
+        }
+        let body = lambda.body()?;
+        let read = ingest_expr(&body, file).ok()?;
+        // Rails calls it with the class as `self`, which a method of the owner's is not.
+        if reads_self(&read) {
+            return None;
+        }
+        // Nor what a method cannot see: a local of the class body, read or written.
+        let mut bound = LocalTables(names.iter().cloned().collect());
+        ruby_prism::Visit::visit_lambda_node(&mut bound, &lambda);
+        let mut used = Vec::new();
+        local_names(&read, &mut used);
+        if used.iter().any(|name| !bound.0.contains(name)) {
+            return None;
+        }
+        Some(Handler::Proc { owner: owner.clone(), record: record.clone(), body: String::from_utf8_lossy(body.location().as_slice()).into_owned() })
+    };
+    match value.as_array_node() {
+        Some(list) => list.elements().iter().map(|node| one(&node)).collect(),
+        None => one(value).map(|handler| vec![handler]),
+    }
+}
+
+/// The locals a lambda and the blocks in it introduce.
+struct LocalTables(std::collections::BTreeSet<String>);
+
+impl<'pr> ruby_prism::Visit<'pr> for LocalTables {
+    fn visit_lambda_node(&mut self, node: &ruby_prism::LambdaNode<'pr>) {
+        self.0.extend(node.locals().iter().map(|l| constant_id_str(&l).to_string()));
+        ruby_prism::visit_lambda_node(self, node);
+    }
+    fn visit_block_node(&mut self, node: &ruby_prism::BlockNode<'pr>) {
+        self.0.extend(node.locals().iter().map(|l| constant_id_str(&l).to_string()));
+        ruby_prism::visit_block_node(self, node);
+    }
+}
+
+fn local_names(e: &Expr, used: &mut Vec<String>) {
+    use crate::expr::{ExprNode, LValue};
+    if let ExprNode::Var { name, .. } | ExprNode::Assign { target: LValue::Var { name, .. }, .. } | ExprNode::OpAssign { target: LValue::Var { name, .. }, .. } = &*e.node {
+        used.push(name.as_str().to_string());
+    }
+    e.node.for_each_child(&mut |c| local_names(c, used));
+}
+
+fn reads_self(e: &Expr) -> bool {
+    use crate::expr::ExprNode;
+    if matches!(
+        &*e.node,
+        ExprNode::SelfRef
+            | ExprNode::Ivar { .. }
+            | ExprNode::Send { recv: None, .. }
+            | ExprNode::Return { .. }
+            | ExprNode::Next { .. }
+            | ExprNode::Break { .. }
+            | ExprNode::MultiAssign { .. }
+            | ExprNode::Assign { target: crate::expr::LValue::Ivar { .. }, .. }
+            | ExprNode::OpAssign { target: crate::expr::LValue::Ivar { .. }, .. }
+    ) {
+        return true;
+    }
+    let mut found = false;
+    e.node.for_each_child(&mut |c| found = found || reads_self(c));
+    found
+}
+
 fn parse_association(
     call: &ruby_prism::CallNode<'_>,
     owner: &ClassId,
@@ -7589,6 +7675,7 @@ fn parse_association(
     })?;
     let name = Symbol::from(name_str.as_str());
 
+    let mut callbacks: Vec<crate::dialect::AssociationCallback> = Vec::new();
     let mut class_name: Option<String> = None;
     let mut foreign_key: Option<String> = None;
     let mut primary_key: Option<String> = None;
@@ -7771,6 +7858,19 @@ fn parse_association(
                 "required" if method == "belongs_to" && class_consts.truthiness(&value).is_some() => {
                     required = class_consts.truthiness(&value);
                 }
+                // Not reported here: only the ruby family runs them, so the target decides (`has_many_hold`).
+                "before_add" | "after_add" | "before_remove" | "after_remove" if method == "has_many" => {
+                    callbacks.retain(|earlier| earlier.kind.as_str() != key);
+                    callbacks.push(crate::dialect::AssociationCallback {
+                        kind: Symbol::from(key.as_str()),
+                        handlers: callback_handlers(&value, file),
+                        span: Span {
+                            file: super::sources::file_id(file),
+                            start: el.location().start_offset() as u32,
+                            end: el.location().end_offset() as u32,
+                        },
+                    });
+                }
                 // Options that change what Rails does and that nothing here
                 // models: reported rather than dropped silently.
                 "index_errors" | "counter_cache" | "validate" | "required" | "before_add" | "after_add"
@@ -7829,6 +7929,7 @@ fn parse_association(
         "has_many" => Some(Association::HasMany {
             name: name.clone(),
             extension,
+            callbacks,
             // `source:` names the association on the `through:` model
             // that supplies the rows (`has_many :upvoted_stories,
             // through: :votes, source: :story` → Story, not the
