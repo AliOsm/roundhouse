@@ -3493,7 +3493,7 @@ module ActiveRecord
       nil
     end
 
-    def self._drop_after_commits_from(from)
+    def self._run_after_rollbacks_from(from)
       held = Db._txn_callbacks
       return nil if held.length <= from
       work = held[from, held.length - from]

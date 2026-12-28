@@ -323,12 +323,12 @@ module ActiveRecord
     # (`{"p":"<b64>","h":{"iv":"<12B b64>","at":"<16B b64>"}}`), matching
     # Rails' `ActiveRecord::Encryption.encryptor.encrypted?(text)`.
     def self.encrypted_payload?(raw)
-      return false unless raw.is_a?(String)
-      stripped = raw.strip
-      return false unless stripped.start_with?("{") && stripped.end_with?("}")
+      return false unless raw.is_a?(String) && raw.valid_encoding?
 
       parsed = nil
       begin
+        stripped = raw.strip
+        return false unless stripped.start_with?("{") && stripped.end_with?("}")
         parsed = JSON.parse(stripped)
       rescue StandardError
         return false

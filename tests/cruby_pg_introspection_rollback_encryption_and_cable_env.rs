@@ -166,6 +166,27 @@ class CrubyWave1SqliteTest < ActiveSupport::TestCase
       raise ActiveRecord::Rollback
     end
     assert_equal [:nested_r], events
+
+    events.clear
+    assert_raises(RuntimeError) do
+      ActiveRecord::Base.transaction do
+        conn.current_transaction.after_commit { raise "post-commit-boom" }
+        conn.current_transaction.after_rollback { events << :must_not_run }
+      end
+    end
+    assert_equal [], events
+
+    events.clear
+    created = nil
+    assert_raises(RuntimeError) do
+      ActiveRecord::Base.transaction do
+        created = Item.create!(name: "rolled-back")
+        conn.current_transaction.after_rollback { raise "rollback-cb-boom" }
+        raise ActiveRecord::Rollback
+      end
+    end
+    refute created.persisted?
+    assert_equal 0, Item.where(name: "rolled-back").count
   end
 
   test "ActiveRecord::Encryption.encryptor encrypted? and roundtrip" do
@@ -178,6 +199,8 @@ class CrubyWave1SqliteTest < ActiveSupport::TestCase
     assert_equal "det-secret", enc.decrypt(det, true)
     refute enc.encrypted?("plain text")
     refute enc.encrypted?('{"p":"abc","h":{}}')
+    refute enc.encrypted?("\xFF".dup.force_encoding("UTF-8"))
+    refute enc.encrypted?('{"p":"a","h":{}}'.encode("UTF-16LE"))
     refute enc.encrypted?(nil)
     refute enc.encrypted?(42)
   end
@@ -224,9 +247,19 @@ class CrubyWave1PgTest < ActiveSupport::TestCase
     assert_equal :jsonb, Item.columns_hash["payload"].type
 
     dyn = Class.new(ActiveRecord::Base)
-    dyn.define_singleton_method(:table_name) { "items" }
+    dyn.table_name = "items"
     assert_includes dyn.column_names, "legacy"
     assert_includes dyn.column_names, "name"
+    dyn_rec = dyn.new
+    assert_nil dyn_rec.id
+    assert_equal "draft", dyn_rec.name
+    assert_equal 42, dyn_rec.count
+    assert_equal [], dyn_rec.tags
+
+    dyn_bare = Class.new(ActiveRecord::Base)
+    dyn_bare.define_singleton_method(:table_name) { "items" }
+    assert_includes dyn_bare.column_names, "legacy"
+    assert_includes dyn_bare.column_names, "name"
 
     defs = Item._rh_column_defaults
     assert_equal "draft", defs["name"]
@@ -256,11 +289,14 @@ class CrubyWave1PgTest < ActiveSupport::TestCase
     checks = conn.check_constraints("items")
     assert_includes checks.map(&:name), "items_count_non_negative"
 
+    conn.execute("ALTER TABLE items ADD COLUMN due_on date DEFAULT (CURRENT_DATE + 1)")
     io = StringIO.new
     ActiveRecord::SchemaDumper.dump(ActiveRecord::Base.connection_pool, io)
     dumped = io.string
     assert_includes dumped, 'create_table "items", force: :cascade do |t|'
     assert_includes dumped, 't.string "name", limit: 60, default: "draft", null: false'
+    assert_includes dumped, 't.text "tags", default: [], null: false, array: true'
+    assert_includes dumped, 't.date "due_on", default: -> { "(CURRENT_DATE + 1)" }'
     assert_includes dumped, 't.check_constraint'
 
     inserted_id = conn.insert("INSERT INTO items (name, created_at, updated_at) VALUES ('ok', NOW(), NOW())", nil, "id")
