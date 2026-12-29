@@ -51,7 +51,7 @@ pub(super) fn emit_form_builder_inline(
         && field_symbol(Some(field)).is_none()
         && let Some(method_name) = dynamic_form_field_method(kind)
     {
-        return emit_dynamic_form_field(method_name, field, &args[1..], binding, ctx);
+        return emit_dynamic_form_field(method_name, field, &args[1..], shows_errors(kind, binding, ctx), binding, ctx);
     }
     if let Some((field, rest)) = args.split_first()
         && field_symbol(Some(field)).is_none()
@@ -710,6 +710,22 @@ fn through_own_proc(tag: Expr, flag: &Symbol) -> Expr {
     whole
 }
 
+/// `!record.nil? && read`.
+fn where_there_is(record: &Symbol, read: Expr) -> Expr {
+    let record = Expr::new(Span::synthetic(), ExprNode::Var { id: VarId(0), name: record.clone() });
+    let there = send(Some(send(Some(record), "nil?", vec![], None, false)), "!", vec![], None, false);
+    Expr::new(Span::synthetic(), ExprNode::BoolOp { op: crate::expr::BoolOpKind::And, surface: Default::default(), left: there, right: read })
+}
+
+/// Whether a field of `kind` is wrapped, by Rails' default proc, where its record has errors on it.
+fn shows_errors(kind: FormBuilderMethod, binding: &FormBuilderBinding, ctx: &ViewCtx) -> bool {
+    kind.wraps_field_errors()
+        && !binding.recordless
+        && binding.metadata_class(ctx).is_some_and(|class| ctx.i18n.has_errors_for(class))
+        && !leaves_field_errors(ctx)
+        && !ctx.i18n.field_error_proc_compiled()
+}
+
 /// Rails' default `field_error_proc`: a control whose field has errors
 /// renders inside `<div class="field_with_errors">`, decided per render.
 fn wrap_field_errors(
@@ -724,7 +740,12 @@ fn wrap_field_errors(
     }
     let Some(field_sym) = field_symbol(field) else { return out };
     // The check box's unchecked-value companion stays outside the wrapper, as Rails renders it
-    let first = usize::from(kind == FormBuilderMethod::CheckBox && out.len() > 1);
+    let first = match kind {
+        FormBuilderMethod::CheckBox => usize::from(out.len() > 1),
+        // Nor the empty one of a multiple file field, nor the locals either is written with.
+        FormBuilderMethod::FileField => out.len().saturating_sub(1),
+        _ => 0,
+    };
     // Not a leading underscore: Elixir warns on reading such a variable, and its lanes treat warnings as errors
     let flag = Symbol::from(format!("rh_{}_{}_errors", binding.form_param, field_sym.as_str()));
     let record = Expr::new(Span::synthetic(), ExprNode::Var { id: VarId(0), name: binding.record_var.clone() });
@@ -3582,11 +3603,34 @@ pub(super) fn emit_form_builder_block_inline(
                     } else {
                         open_args.push(literal_opts);
                     }
-                    let open = view_helpers_call("form_builder_label_open", open_args);
-                    let mut out = vec![accumulator_append_call(open, ctx)];
+                    let mut out = Vec::new();
+                    let mut wrap = [None, None];
+                    if shows_errors(kind, binding, ctx) {
+                        let seq = ctx.temp_seq.get();
+                        ctx.temp_seq.set(seq + 1);
+                        let var = |name: &str| Expr::new(Span::synthetic(), ExprNode::Var { id: VarId(0), name: Symbol::from(name) });
+                        let (name, flag) = (format!("rh_field_name_{seq}"), format!("rh_field_errors_{seq}"));
+                        let assign = |name: &str, value: Expr| Expr::new(
+                            Span::synthetic(),
+                            ExprNode::Assign { target: crate::expr::LValue::Var { id: VarId(0), name: Symbol::from(name) }, value },
+                        );
+                        out.push(assign(&name, send(Some(rw(field)), "to_s", vec![], None, false)));
+                        let messages = send(Some(var(binding.record_var.as_str())), "error_messages_for", vec![var(&name)], None, true);
+                        out.push(assign(&flag, where_there_is(&binding.record_var, send(Some(messages), "any?", vec![], None, false))));
+                        open_args[2] = var(&name);
+                        wrap = ["<div class=\"field_with_errors\">", "</div>"].map(|text| Some(Expr::new(Span::synthetic(), ExprNode::If {
+                            cond: var(&flag),
+                            then_branch: accumulator_append_call(lit_str(text.to_string()), ctx),
+                            else_branch: super::nil_lit(),
+                        })));
+                    }
+                    let [before, after] = wrap;
+                    out.extend(before);
+                    out.push(accumulator_append_call(view_helpers_call("form_builder_label_open", open_args), ctx));
                     let inner = ctx.with_locals(params.iter().map(|p| p.as_str().to_string()));
                     out.extend(walk_body(body, &inner));
                     out.push(accumulator_append_call(lit_str("</label>".to_string()), ctx));
+                    out.extend(after);
                     return Some(out);
                 }
                 let (field, rest) = args.split_first()?;
@@ -3606,6 +3650,17 @@ pub(super) fn emit_form_builder_block_inline(
             let inner = ctx.with_locals(params.iter().map(|p| p.as_str().to_string()));
             out.extend(walk_body(body, &inner));
             out.push(accumulator_append_call(lit_str("</label>".to_string()), ctx));
+            // Not the app's own `field_error_proc`: it takes one tag, and this one is written around a body.
+            if ctx.i18n.field_error_proc_compiled() {
+                return Some(out);
+            }
+            let mut out = wrap_field_errors(out, kind, positional.first().copied(), binding, ctx);
+            // A child's record may be nil (`fields_for :card, nil`), and a label reads nothing else of it.
+            if binding.model_name.contains('[')
+                && let Some(ExprNode::Assign { value, .. }) = out.first_mut().map(|e| &mut *e.node)
+            {
+                *value = where_there_is(&binding.record_var, value.clone());
+            }
             Some(out)
         }
         FormBuilderMethod::FieldsFor => {
@@ -6078,6 +6133,22 @@ fn dynamic_form_field_method(kind: FormBuilderMethod) -> Option<&'static str> {
 /// What stands for a field's name while it is written.
 const FIELD_NAME_MARK: &str = "rhfieldmark";
 
+/// The locals named for the marked field, by its number: one inside a label's block would write over the label's.
+fn own_locals(e: &mut Expr, seq: usize) {
+    let numbered = |name: &mut Symbol| {
+        if name.as_str().contains(FIELD_NAME_MARK) {
+            // Not `rh_…`, which a field written out names its own.
+            *name = Symbol::from(format!("rhnamed{seq}_{}", name.as_str().replace(FIELD_NAME_MARK, "field")));
+        }
+    };
+    match &mut *e.node {
+        ExprNode::Var { name, .. } => numbered(name),
+        ExprNode::Assign { target: crate::expr::LValue::Var { name, .. }, .. } => numbered(name),
+        _ => {}
+    }
+    e.node.for_each_child_mut(&mut |c| own_locals(c, seq));
+}
+
 /// Whether `e` reads the record, or anything else, by the marked name.
 fn reads_marked(e: &Expr) -> bool {
     let named = match &*e.node {
@@ -6127,6 +6198,7 @@ fn emit_field_named_at_render(field: &Expr, texted: bool, binding: &FormBuilderB
         let escaped = Symbol::from(format!("rh_field_attr_{seq}"));
         let attr = Expr::new(Span::synthetic(), ExprNode::Var { id: VarId(0), name: escaped.clone() });
         written.iter_mut().for_each(|statement| mark_text(statement, FIELD_NAME_MARK, &var(), &attr));
+        written.iter_mut().for_each(|statement| own_locals(statement, seq));
         // `Tags::Base#sanitized_method_name`.
         let shown = send(Some(var()), "delete_suffix", vec![lit_str("?".to_string())], None, true);
         let mut out = vec![assign(&escaped, view_helpers_call("html_escape", vec![shown]))];
@@ -6228,6 +6300,7 @@ fn emit_dynamic_form_field(
     method_name: &str,
     field: &Expr,
     rest_args: &[Expr],
+    errors: bool,
     binding: &FormBuilderBinding,
     ctx: &ViewCtx,
 ) -> Vec<Expr> {
@@ -6261,6 +6334,7 @@ fn emit_dynamic_form_field(
             record_expr,
             rw(field),
             rest_array,
+            Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Bool { value: errors } }),
         ],
     );
     vec![accumulator_append_call(call, ctx)]
