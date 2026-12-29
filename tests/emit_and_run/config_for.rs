@@ -402,6 +402,25 @@ fn a_hash_method_that_spinels_options_lack_is_an_error_on_spinel() {
 }
 
 #[test]
+#[ignore = "requires the Spinel toolchain"]
+fn every_way_to_assign_the_options_reads_their_keys_on_spinel() {
+    emit_and_run::empty_app()
+        .write(
+            "config/application.rb",
+            "module Demo\nclass Application < Rails::Application\nconfig.uploads = config_for :uploads\nconfig.merged = config_for(:uploads).merge!({ label: \"merged\" })\nend\nend\n",
+        )
+        .write("config/environments/test.rb", "Rails.application.configure do\n  config.by_env = config_for :uploads\nend\n")
+        .write("config/initializers/uploads.rb", "Rails.application.config.by_initializer = Rails.application.config_for :uploads\n")
+        .write("config/uploads.yml", "shared:\n  tag: \"<%% x\"\n  label: shared\n  size_limit: <%= 2 * 3 %>\n")
+        .write(
+            "app/models/assigned.rb",
+            "class Assigned\n  def self.values\n    [Rails.configuration.uploads.tag, Rails.configuration.merged.label, Rails.configuration.by_env.label, Rails.configuration.by_initializer.size_limit]\n  end\nend\n",
+        )
+        .run_spinel_env("puts Assigned.values.inspect\nraise \"values\" unless Assigned.values == [\"<% x\", \"merged\", \"shared\", 6]\nputs \"assigned passed\"\n", &[("RAILS_ENV", "test")])
+        .assert_passes();
+}
+
+#[test]
 fn a_file_that_holds_no_options_is_an_error_on_spinel() {
     let (_, empty) = empty_file_app().emit(roundhouse::project::BuildTarget::Spinel);
     let (_, list) = app().write("config/uploads.yml", "shared:\n  - 1\n").emit(roundhouse::project::BuildTarget::Spinel);

@@ -207,6 +207,11 @@ fn without_erb(text: &str) -> String {
     let mut rest = text;
     while let Some((before, tag)) = rest.split_once("<%") {
         out.push_str(before);
+        if let Some(after) = tag.strip_prefix('%') {
+            out.push_str("<%");
+            rest = after;
+            continue;
+        }
         let Some((code, after)) = tag.split_once("%>") else { break };
         out.push_str(if code.starts_with('=') { "0" } else { "" });
         rest = after;

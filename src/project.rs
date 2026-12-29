@@ -15492,7 +15492,7 @@ fn drop_yaml_configuration_file(files: &mut Vec<(String, String)>) {
 }
 
 fn names_config_for(files: &[(String, String)]) -> bool {
-    files.iter().any(|(path, text)| path.ends_with(".rb") && !path.starts_with("runtime/") && text.contains("config_for("))
+    files.iter().any(|(path, text)| path.ends_with(".rb") && !path.starts_with("runtime/") && text.contains("config_for"))
 }
 
 fn apply_pagination_demand(files: &mut Vec<(String, String)>) -> Result<(), String> {

@@ -2529,19 +2529,37 @@ pub(crate) const BUILTIN_BLOCK_VALUE_METHODS: &[(&str, &str)] = &[
 /// The classes behind `Rails.application` and its `config`: open, so a name missing here answers untyped as before.
 pub(crate) const OPEN_FRAMEWORK_RECEIVERS: &[&str] = &["Rails::Application", "Rails::FrameworkConfig"];
 
-/// `config_for`, and each `config.<key> = config_for(:name)` that ingest lifted to a `<key>__build` method, typed as the
-/// options object they answer: a key read on it is then known to go through `method_missing`.
+/// `config_for`, and each `config.<key> = config_for(:name)`, typed as the options object they answer: a key read on it
+/// is then known to go through `method_missing`. Ingest lifts the value to `<key>__build`, or to one `<key>__from_<n>`
+/// for each file that assigns the key.
 pub(crate) fn register_config_for(classes: &mut HashMap<ClassId, ClassInfo>, app: &crate::app::App) {
+    use crate::expr::{Expr, ExprNode, LValue};
     if !app.config_for_options {
         return;
     }
     let options = Ty::Class { id: ClassId(Symbol::from("ActiveSupport::OrderedOptions")), args: vec![].into() };
     let config = ClassId(Symbol::from("Rails::FrameworkConfig"));
-    let keys = app.rails_application.iter().flat_map(|c| c.methods()).filter_map(|m| {
-        let key = m.name.as_str().strip_suffix("__build")?;
-        crate::ingest::config_for::is_app_config_for(&m.body, true).then_some(key)
-    });
-    for key in keys {
+    fn answers_options(e: &Expr) -> bool {
+        crate::ingest::config_for::is_app_config_for(e, true)
+            || matches!(&*e.node, ExprNode::Send { recv: Some(r), method, .. } if method.as_str() == "merge!" && answers_options(r))
+    }
+    fn assigned(e: &Expr, all: &mut bool) {
+        if let ExprNode::Assign { target: LValue::Var { name, .. }, value } = &*e.node
+            && name.as_str() == "__value"
+        {
+            *all &= answers_options(value);
+        }
+        e.node.for_each_child(&mut |c| assigned(c, all));
+    }
+    let mut keys: std::collections::BTreeMap<&str, bool> = Default::default();
+    for m in app.rails_application.iter().flat_map(|c| c.methods()) {
+        if let Some((key, _)) = m.name.as_str().split_once("__from_") {
+            assigned(&m.body, keys.entry(key).or_insert(true));
+        } else if let Some(key) = m.name.as_str().strip_suffix("__build").filter(|_| answers_options(&m.body)) {
+            keys.insert(key, true);
+        }
+    }
+    for key in keys.into_iter().filter_map(|(key, options)| options.then_some(key)) {
         let methods = &mut classes.entry(config.clone()).or_default().instance_methods;
         // `config.x.<key>`, which ingest lifts as `x_<key>`.
         if let Some(key) = key.strip_prefix("x_") {

@@ -216,6 +216,7 @@ fn tiny_blog_round_trips() {
         sql_functions: Vec::new(),
         database_pragmas: Vec::new(),
         storage_roots: Vec::new(),
+        config_for_options: false,
         database_pragma_options: Vec::new(),
         database_timeouts: Vec::new(),
         database_pool_sizes: Vec::new(),
