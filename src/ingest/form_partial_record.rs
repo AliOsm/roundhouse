@@ -202,7 +202,11 @@ fn named_partials(app: &App) -> (Vec<(String, Symbol)>, Vec<String>) {
             // No record behind it: Rails' nested builder holds nil, which only its object answers for.
             let recordless = match args.as_slice() {
                 // On no builder, the lowering knows by its type whether the record may be nil, and refuses it handed on.
-                _ if recv.is_none() => args.get(1).is_none_or(|given| matches!(&*given.node, ExprNode::Hash { .. } | ExprNode::Lit { value: Literal::Nil })),
+                // `fields_for card` is over the record it names the fields for.
+                _ if recv.is_none() => {
+                    let nothing = |e: &Expr| matches!(&*e.node, ExprNode::Hash { .. } | ExprNode::Lit { .. } | ExprNode::StringInterp { .. });
+                    args.get(1).or(args.first()).is_none_or(nothing)
+                }
                 [name, ..] if args.len() == 1 || matches!(&*args[1].node, ExprNode::Hash { kwargs: true, .. }) => match &*name.node {
                     ExprNode::Lit { value: Literal::Sym { value } } => !accepted(value.as_str()),
                     _ => true,

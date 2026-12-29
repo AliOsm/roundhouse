@@ -3650,7 +3650,7 @@ fn partial_form_bindings_and_conflicts(
                 }
             }
         }
-        if let ExprNode::Send { method, block: Some(block), .. } = &*e.node
+        if let ExprNode::Send { recv, method, block: Some(block), .. } = &*e.node
             && method.as_str() == "fields_for"
             && let ExprNode::Lambda { params, extra_params, body, .. } = &*block.node
             && extra_params.is_empty()
@@ -3665,6 +3665,8 @@ fn partial_form_bindings_and_conflicts(
                 options: Vec::new(),
                 nested: true,
             };
+            // A form's `namespace:` is its builder's, and no other's.
+            let id_prefix = if recv.is_some() { id_prefix } else { "" };
             render_edges(body, own_dir, param.as_str(), &HashSet::default(), id_prefix, &nested, stems, out);
             if param.as_str() == form_param {
                 return;
@@ -3813,6 +3815,22 @@ fn partial_form_bindings_and_conflicts(
         for (key, binding) in pending.drain(..) {
             if poisoned.contains(&key) {
                 continue;
+            }
+            let mut binding = binding;
+            // One caller may know the record's class where another does not: the same partial, over the same fields.
+            if let Some(existing) = out.get(&key)
+                && binding.name_local.is_some()
+                && (existing.model_class.is_none() || binding.model_class.is_none())
+                && existing.model_class != binding.model_class
+            {
+                let known = existing.model_class.clone().or(binding.model_class.clone());
+                let had = existing.model_class.is_some();
+                binding.model_class = known.clone();
+                let as_known = PartialFormBinding { model_class: known, ..existing.clone() };
+                // Taken again below with the class, for the partials it hands the builder on to.
+                if !had && as_known == binding {
+                    out.remove(&key);
+                }
             }
             match out.get(&key) {
                 Some(existing) if *existing != binding => {

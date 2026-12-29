@@ -3986,7 +3986,7 @@ pub(super) fn emit_formless_fields_for(span: Span, args: &[Expr], block: &Expr, 
     // Numbered: a `fields_for` inside this one may name its builder the same.
     let record_var = Symbol::from(format!("{form_param}_record{seq}"));
     let method_var = Symbol::from(format!("{form_param}_method{seq}"));
-    let written = |recordless: bool| {
+    let written = |body: &Expr, recordless: bool| {
         let mut inner = ctx.with_locals([form_param.clone(), record_var.as_str().to_string()]);
         inner.form_records.push(FormBuilderBinding {
             overridden: Default::default(),
@@ -4037,17 +4037,12 @@ pub(super) fn emit_formless_fields_for(span: Span, args: &[Expr], block: &Expr, 
     let mut out = vec![assign(record_var.as_str(), record.map_or_else(|| Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Nil }), grounded))];
     // Rails writes the fields of a nil record without values.
     let fields = if there || record.is_none() {
-        written(record.is_none())
+        written(body, record.is_none())
     } else {
-        // The partial's fields are written once, for a record: nil raises here, and says why, not on the first read there.
-        let without = if names_handed(body, &form_param) {
-            let error = Expr::new(Span::synthetic(), ExprNode::Const { path: vec![Symbol::from("ArgumentError")] });
-            let why = lit_str("fields_for outside a form: its builder is handed to a partial, which needs a record and got nil".to_string());
-            Some(vec![send(None, "raise", vec![error, why], None, true)])
-        } else {
-            written(true)
-        };
-        without.zip(written(false)).map(|(without, with)| vec![Expr::new(Span::synthetic(), ExprNode::If {
+        // A partial's fields are written once, for a record: where nil gets to one, it raises and says why.
+        let mut stopped = body.clone();
+        raise_where_handed(&mut stopped, &form_param);
+        written(&stopped, true).zip(written(body, false)).map(|(without, with)| vec![Expr::new(Span::synthetic(), ExprNode::If {
             cond: send(Some(var(record_var.as_str())), "nil?", vec![], None, false),
             then_branch: super::seq(without),
             else_branch: super::seq(with),
@@ -4306,13 +4301,22 @@ pub(crate) fn hands_names(render: &Expr) -> bool {
     matches!(&*render.node, ExprNode::Send { args, .. } if args.iter().any(named))
 }
 
-/// Whether a block hands its builder on with its names.
-fn names_handed(body: &Expr, param: &str) -> bool {
-    let mut found = matches!(&*body.node, ExprNode::Send { recv: None, method, args, .. } if method.as_str() == "render"
-        && hands_names(body)
-        && args.iter().any(|a| mentions_var(a, &Symbol::from(param))));
-    body.node.for_each_child(&mut |c| found |= names_handed(c, param));
-    found
+/// Each `render` that hands the builder `param` on with its names, as a `raise` in its place.
+fn raise_where_handed(e: &mut Expr, param: &str) {
+    let name = Symbol::from(param);
+    if matches!(&*e.node, ExprNode::Lambda { .. }) && crate::lower::nested_hidden_id::binds(e, &name) {
+        return;
+    }
+    if matches!(&*e.node, ExprNode::Send { recv: None, method, args, .. } if method.as_str() == "render"
+        && hands_names(e)
+        && args.iter().any(|a| mentions_var(a, &name)))
+    {
+        let error = Expr::new(e.span, ExprNode::Const { path: vec![Symbol::from("ArgumentError")] });
+        let why = lit_str("fields_for outside a form: its builder is handed to a partial, which needs a record and got nil".to_string());
+        *e = send(None, "raise", vec![error, why], None, true);
+        return;
+    }
+    e.node.for_each_child_mut(&mut |c| raise_where_handed(c, param));
 }
 
 /// Whether a block hands its builder to a `render` (`render "poll_fields", f: poll_form`).
