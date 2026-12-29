@@ -6785,7 +6785,7 @@ impl Analyzer {
             let earlier: Vec<_> = lc.methods().zip(&rets).filter_map(|(m, ret)| Some((m.replaced_name()?, m.receiver, ret.clone()))).collect();
             for (method, mut ret) in lc.methods().zip(rets) {
                 for (_, _, other) in earlier.iter().filter(|(name, receiver, _)| *name == method.name.as_str() && *receiver == method.receiver) {
-                    ret = ret.zip(other.clone()).map(|(a, b)| body::union_of(a, b));
+                    ret = ret.zip(other.clone()).map(|(a, b)| harvest_return::either(a, b));
                 }
                 let target = match method.receiver {
                     crate::dialect::MethodReceiver::Instance => {

@@ -25055,6 +25055,8 @@ mod module_conditional_constant;
 mod serialize_yaml;
 #[path = "emit_and_run/macro_defines_twice.rs"]
 mod macro_defines_twice;
+#[path = "emit_and_run/own_reader_over_generated.rs"]
+mod own_reader_over_generated;
 #[path = "emit_and_run/static_rows_macro.rs"]
 mod static_rows_macro;
 #[path = "emit_and_run/static_data_macro.rs"]

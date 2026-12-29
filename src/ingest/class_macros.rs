@@ -3005,7 +3005,7 @@ impl Run<'_> {
                 if args.is_empty()
                     && recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef))
                     && !self.class_attrs.contains_key(method)
-                    && !self.methods.iter().any(|m| &m.name == method)
+                    && !self.methods.iter().any(|m| m.receiver == MethodReceiver::Class && &m.name == method)
                     && let Some(def) = self.method_def(method)
                     && def.params.is_empty()
                     && let ExprNode::Lit { .. } = &*match &*def.body.node {

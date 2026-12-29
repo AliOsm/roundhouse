@@ -1993,7 +1993,7 @@ fn invoke_class_or_instance_method(
         let matching: Vec<&crate::dialect::MethodDef> = local_defs
             .iter()
             .flat_map(|o| o.methods())
-            .filter(|m| m.name.as_str() == called && m.receiver == on)
+            .filter(|m| m.load_time_name() == called && m.receiver == on)
             .collect();
         if !matching.is_empty() {
             invoke_resolved_methods(
@@ -2031,7 +2031,7 @@ fn invoke_class_or_instance_method(
                     .into_iter()
                     .flat_map(|openings| openings.iter())
                     .flat_map(|o| o.methods())
-                    .filter(|m| m.name.as_str() == called && m.receiver == on)
+                    .filter(|m| m.load_time_name() == called && m.receiver == on)
                     .collect();
                 if !provider_matching.is_empty() {
                     invoke_resolved_methods(
@@ -3519,7 +3519,7 @@ fn walk_load_time_paths_on(expr: &Expr, owner: &LibraryClass, side: MethodReceiv
         };
         for (called, on) in targets {
             if own && visited.insert(format!("{}{called}", if on == MethodReceiver::Class { "." } else { "#" })) {
-                for method in owner.methods().filter(|method| method.name.as_str() == called && method.receiver == on) {
+                for method in owner.methods().filter(|method| method.load_time_name() == called && method.receiver == on) {
                     walk_param_defaults(&method.params, owner, on, visited, paths);
                     if let Some(block) = &method.block_param {
                         walk_param_defaults(std::slice::from_ref(block), owner, on, visited, paths);
@@ -20510,7 +20510,7 @@ fn walk_load_time_method(
     let mut given = given;
     let mut supplied = supplied;
     while let Some(c) = owner {
-        let defs: Vec<&MethodDef> = c.methods().filter(|m| m.name.as_str() == called && m.receiver == on).collect();
+        let defs: Vec<&MethodDef> = c.methods().filter(|m| m.load_time_name() == called && m.receiver == on).collect();
         if !defs.is_empty() {
             // The receiver's class too: an inherited method's receiverless calls reach each receiver's overrides.
             // (and the count it is given, fewer arguments running more defaults, and the depth left: a shallower visit

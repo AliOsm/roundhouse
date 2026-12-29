@@ -1247,6 +1247,11 @@ impl MethodDef {
     pub fn replaced_name(&self) -> Option<&str> {
         self.name.as_str().strip_prefix(Self::REPLACED)?.split_once('_').map(|(_, name)| name)
     }
+
+    /// The name a call that runs while the class loads may reach it by: that of a replaced definition is the one it had.
+    pub fn load_time_name(&self) -> &str {
+        self.replaced_name().unwrap_or(self.name.as_str())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

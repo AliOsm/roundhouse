@@ -253,7 +253,17 @@ impl ClassBody {
         let copy = self.methods().any(|m| m.name_span == span && m.name == method.name);
         if written && !copy {
             let listed = |s: &BodyStatement| matches!(s.item, BodyItem::Listed { .. }) && s.span() == span;
-            if let Some(i) = self.0.iter().position(listed) {
+            if let Some(mut i) = self.0.iter().position(listed) {
+                // A generated one of its name that was added first (a Struct's reader) is what it replaces, so that goes
+                // ahead of it.
+                let replaced = |s: &BodyStatement| {
+                    s.is_generated_method() && s.method().is_some_and(|m| m.name == method.name && m.receiver == method.receiver)
+                };
+                while let Some(after) = self.0[i..].iter().position(replaced) {
+                    let earlier = self.0.remove(i + after);
+                    self.0.insert(i, BodyStatement { at: self.0[i].at, ..earlier });
+                    i += 1;
+                }
                 self.0[i].item = BodyItem::Method(Box::new(method), self.0[i].step());
                 return;
             }
@@ -885,6 +895,16 @@ mod tests {
         assert_eq!(names(&lc), ["a", "c"]);
         lc.add_method(b);
         assert_eq!(names(&lc), ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn a_def_follows_the_generated_method_it_replaces() {
+        let mut lc = class(THREE);
+        let b = lc.extract_methods(|m| m.name.as_str() == "b").remove(0);
+        lc.add_method(crate::dialect::MethodDef { name_span: crate::span::Span::synthetic(), ..b.clone() });
+        lc.add_method(b.clone());
+        assert_eq!(names(&lc), ["a", "b", "b", "c"]);
+        assert_eq!(lc.method_at(2).name_span, b.name_span);
     }
 
     #[test]

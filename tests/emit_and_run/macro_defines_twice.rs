@@ -30,6 +30,8 @@ const CASES: &[(&str, &str)] = &[
     ("define_method(:value) { I18n.t(\"hello\") }; @seen = new.value; define_method(:value) { 2 }", "[\"Hello world\", 2]"),
     ("define_method(:value) { super() + 5 }; @seen = new.value; define_method(:value) { 2 }", "[5, 2]"),
     ("define_method(:value) { __method__ }; @seen = new.value; define_method(:value) { 2 }", "[:value, 2]"),
+    // A String's instance method is not the class-side one a later statement of the macro calls.
+    ("class_eval \"def ready = 1\"; @seen = 0; define_method(:value) { given } if ready", "[0, 3]"),
     // The call between is not typed by the last one alone.
     ("define_method(:value) { \"a\" }; @seen = new.value.present?; define_method(:value) { nil }", "[true, nil]"),
     ("define_method(:value) { \"a\" }; @seen = new.value + \"b\"; define_method(:value) { 2 }", "[\"ab\", 2]"),
@@ -48,7 +50,7 @@ fn a_use_between_two_definitions_calls_the_first() {
         let body = body.replace("; ", "\n    ");
         files.push((
             format!("app/services/gauge{index}.rb"),
-            format!("class Gauge{index} < Base\n  def self.install(given)\n    {body}\n  end\n  def self.seen = @again ? [@seen, @again] : @seen\n  install 3\nend\n"),
+            format!("class Gauge{index} < Base\n  def self.install(given)\n    {body}\n  end\n  def self.seen = @again ? [@seen, @again] : @seen\n  def self.ready = true\n  install 3\nend\n"),
         ));
         script += &format!("got = [Gauge{index}.seen, Gauge{index}.new.value].inspect\napart << [{index}, {want:?}, got] unless got == {want:?}\n");
     }
@@ -72,12 +74,33 @@ fn a_models_macro_that_defines_a_name_twice_is_reported() {
     }
 }
 
+/// A constant the replaced definition reads is there when the class loads: its own nested class, and another file's.
+#[test]
+fn what_a_replaced_body_reads_is_loaded_ahead_of_the_call() {
+    let gauge = "class Gauge\n  class Nested\n    VALUE = 7\n  end\n  def self.install(given)\n    define_singleton_method(:part) { Nested::VALUE + Rate::BASE }\n    define_singleton_method(:value) { part }\n    @seen = value\n    define_singleton_method(:part) { given }\n  end\n  def self.seen = @seen\n  install 2\nend\n";
+    app(&[("app/services/gauge.rb", gauge), ("app/services/rate.rb", "class Rate\n  BASE = 20\nend\n")])
+        .run_ruby("got = [Gauge.seen, Gauge.value]\nraise got.inspect unless got == [27, 2]\n")
+        .assert_passes();
+}
+
 /// What the first definition cannot do is reported, though a later one replaces it.
 #[test]
 fn an_unsupported_replaced_body_is_reported() {
     let gauge = "class Gauge\n  def self.install(given)\n    define_method(:value) { ObjectSpace.count_objects }\n    @seen = new.value\n    define_method(:value) { given }\n  end\n  install 2\nend\n";
     let (_tree, errors) = app(&[("app/services/gauge.rb", gauge)]).emit(roundhouse::project::BuildTarget::Ruby);
     assert!(errors.iter().any(|e| e.contains("ObjectSpace")), "{errors:#?}");
+}
+
+/// With nothing between the two, a model has only the last one to keep.
+#[test]
+fn a_models_macro_that_defines_a_name_twice_in_a_row_keeps_the_last() {
+    app(&[
+        ("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\n  self.abstract_class = true\nend\n"),
+        ("app/models/macros.rb", "class Macros < ApplicationRecord\n  self.abstract_class = true\n  def self.install(given)\n    define_method(:value) { 1 }\n    define_method(:value) { given }\n  end\nend\n"),
+        ("app/models/gauge.rb", "class Gauge < Macros\n  install 2\nend\n"),
+    ])
+    .run_ruby("got = Gauge.new.value\nraise got.inspect unless got == 2\n")
+    .assert_passes();
 }
 
 /// The name a replaced definition has while it is compiled is written nowhere, and its signature is not the class's.
