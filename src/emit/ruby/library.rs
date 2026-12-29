@@ -4835,6 +4835,7 @@ pub(crate) fn apply_scope_lowering(lcs: &mut [LibraryClass], app: &App) {
             lc.edit_methods(|methods| crate::lower::attached::push_preload_scope_methods(methods, model));
             lc.edit_methods(|methods| crate::lower::attachable::push_attachable_sgid(methods, model, &attachable));
             lc.edit_methods(|methods| crate::lower::broadcasts::push_to_gid_param(methods, model));
+            lc.edit_methods(|methods| methods.extend(crate::lower::model_to_library::dom_key_text(model, methods)));
             lc.edit_methods(|methods| crate::lower::job_payload::push_model_to_gid_uri(methods, model));
         }
     }

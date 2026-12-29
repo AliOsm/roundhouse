@@ -595,6 +595,8 @@ mod cable_broadcast_json_contract;
 mod cable_transmit_contract;
 #[path = "support/turbo_sender.rs"]
 mod turbo_sender_contract;
+#[path = "spinel_toolchain/turbo_action_helper.rs"]
+mod turbo_action_helper;
 #[path = "spinel_toolchain/turbo_sender.rs"]
 mod turbo_sender;
 #[path = "spinel_toolchain/cable_transmit.rs"]

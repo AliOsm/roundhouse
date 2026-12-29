@@ -2243,6 +2243,10 @@ fn inject_spinel_active_support_requires(files: &mut Vec<(String, String)>, app:
         requires.push_str("require_relative \"runtime/ordered_options_spinel\"\n");
         sigs.push("ordered_options_spinel");
     }
+    if own(&|text| text.contains("Turbo::Streams::ActionHelper")) {
+        requires.push_str("require_relative \"runtime/turbo_action_helper_spinel\"\n");
+        sigs.push("turbo_action_helper_spinel");
+    }
     if own(&|text| text.contains("Gzip.decompress") || text.contains("Gzip.compress") || text.contains("ActiveSupport::Gzip")) {
         requires.push_str("require_relative \"runtime/active_support_gzip_spinel\"\n");
         sigs.push("active_support_gzip_spinel");
@@ -3889,7 +3893,9 @@ fn report_cruby_only_includes(app: &App, target: BuildTarget) {
     for class in &app.library_classes {
         for include in class.include_entries() {
             let module = include.module.0.as_str().trim_start_matches("::");
-            if CRUBY_TURBO_MODULES.contains(&module) {
+            // runtime/spinel/turbo_action_helper_spinel.rb.
+            let ported = target == BuildTarget::Spinel && module == "Turbo::Streams::ActionHelper";
+            if CRUBY_TURBO_MODULES.contains(&module) && !ported {
                 crate::emit::diagnostics::push(crate::diagnostic::Diagnostic::unsupported(
                     include.span,
                     Some(crate::ident::Symbol::from(target.as_str())),
