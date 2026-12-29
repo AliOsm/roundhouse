@@ -837,6 +837,14 @@ impl<'a> RunOrder<'a> {
         })
     }
 
+    /// The calls the class body makes, each where it runs.
+    pub fn calls(&self) -> impl Iterator<Item = (BodyPlace, &'a Expr)> + use<'a> {
+        self.body.0.iter().enumerate().filter_map(|(index, s)| {
+            let call = s.call()?;
+            Some((BodyPlace { index, listed: true, start: call.span.start }, call))
+        })
+    }
+
     /// The class's constants, each where it runs.
     pub fn constants(&self) -> impl Iterator<Item = (BodyPlace, &'a (Symbol, Expr))> + use<'a> {
         self.body.0.iter().enumerate().filter_map(|(index, s)| {
@@ -857,9 +865,18 @@ impl<'a> RunOrder<'a> {
         Some(BodyPlace { index, listed: true, start: method.name_span.start })
     }
 
-    /// Where the class defines `method`, an entry of this list.
+    /// Where the class defines `method`, an entry of this list. By the entry
+    /// too when a write has its span: one declaration made both, the writes first.
     pub fn place_of_method(&self, method: &MethodDef) -> BodyPlace {
-        self.place_in_macro(method).unwrap_or_else(|| self.place(method.name_span))
+        self.place_in_macro(method).unwrap_or_else(|| {
+            let place = self.place(method.name_span);
+            let statements = &self.body.0;
+            if !place.listed || statements[place.index].write().is_none_or(|write| write.span != method.name_span) {
+                return place;
+            }
+            let entry = statements.iter().position(|s| s.method().is_some_and(|m| std::ptr::eq(m, method)));
+            entry.map_or(place, |index| BodyPlace { index, ..place })
+        })
     }
 
     /// Where the item `span` names runs.
@@ -868,15 +885,6 @@ impl<'a> RunOrder<'a> {
             let foreign = self.file.is_some_and(|file| span.file != file);
             self.place_at(if foreign { 0 } else { span.start })
         })
-    }
-
-    /// The same for a statement, which a macro's call may have run.
-    pub fn place_of(&self, statement: &Expr) -> BodyPlace {
-        let statement = statement_of(statement);
-        match statement.cold().macro_step {
-            Some(step) => self.find(statement.span, Some(step)).unwrap_or_else(|| self.place(step.at)),
-            None => self.place(statement.span),
-        }
     }
 
     /// Where the class's own statement at `offset` runs; with none there,
