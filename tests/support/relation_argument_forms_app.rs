@@ -34,6 +34,7 @@ const LIBRARY: &str = r##"class Library < ApplicationRecord
   has_many :loans
   has_many :newest_loans, -> { order(id: :desc) }, class_name: "Loan"
   has_many :ann_loans, -> { where(reader: "ann").order(:id) }, class_name: "Loan"
+  has_many :keyed_loans, -> { order(:id) }, class_name: "Loan", foreign_key: :library
 end
 "##;
 
@@ -68,7 +69,7 @@ const PAGES: &str = r##"class PagesController < ApplicationController
 
   def unsaved
     fresh = Library.new(name: "New")
-    render plain: "#{limited(fresh.newest_loans).count} #{limited(params[:x] ? fresh.ann_loans : fresh.loans).count}"
+    render plain: "#{limited(fresh.newest_loans).count} #{limited(params[:x] ? fresh.ann_loans : fresh.loans).count} #{limited(fresh.keyed_loans).count}"
   end
 
   private
@@ -125,8 +126,8 @@ class PagesControllerTest < ActionDispatch::IntegrationTest
   end
 
   test "an unsaved owner has none" do
-    assert_equal "0 0", page("/unsaved?only=ann")
-    assert_equal "0 0", page("/unsaved?only=ann&x=1")
+    assert_equal "0 0 0", page("/unsaved?only=ann")
+    assert_equal "0 0 0", page("/unsaved?only=ann&x=1")
   end
 end
 "##;

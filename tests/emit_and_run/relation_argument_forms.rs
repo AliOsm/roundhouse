@@ -5,6 +5,24 @@ fn a_branch_or_a_scoped_association_is_handed_over_as_its_relation() {
     app().run_test(TEST).assert_passes();
 }
 
+/// Nor is one that would not answer the association's rows: a scope that takes the owner's key back out or names it, a
+/// default scope of the target's on that key, and an association with methods of its own.
+#[test]
+fn a_scope_the_query_would_not_answer_alike_stays_reported() {
+    let library = |newest: &str| format!("class Library < ApplicationRecord\n  has_many :loans\n  has_many :newest_loans, {newest}\n  has_many :ann_loans, -> {{ order(:id) }}, class_name: \"Loan\"\n  has_many :keyed_loans, -> {{ order(:id) }}, class_name: \"Loan\"\nend\n");
+    let scoped = "class Loan < ApplicationRecord\n  belongs_to :library, optional: true\n  default_scope { where(library_id: 1) }\nend\n";
+    let ordered = library("-> { order(id: :desc) }, class_name: \"Loan\"");
+    for case in [
+        app().write("app/models/library.rb", &library("-> { unscope(where: :library_id) }, class_name: \"Loan\"")),
+        app().write("app/models/library.rb", &library("-> { where(library_id: 1) }, class_name: \"Loan\"")),
+        app().write("app/models/library.rb", &library("-> { order(:id) }, class_name: \"Loan\" do\n    def recent = limit(1)\n  end")),
+        app().write("app/models/library.rb", &ordered).write("app/models/loan.rb", scoped),
+    ] {
+        let (_emitted, errors) = case.emit(roundhouse::project::BuildTarget::Ruby);
+        assert!(errors.iter().any(|e| e.contains("records passed as a relation")), "{errors:?}");
+    }
+}
+
 /// A scope that works something out is not written out at the call.
 #[test]
 fn a_scope_with_a_value_worked_out_stays_reported() {

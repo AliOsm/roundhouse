@@ -2547,7 +2547,8 @@ fn scope_is_written_out(scope: &Expr) -> bool {
     }
     match &*scope.node {
         ExprNode::Send { recv, method, args, block: None, .. } => {
-            is_relation_chain_method(method.as_str())
+            // Not `unscope`, `rewhere` or the rest: one that takes the owner's key back out answers other owners' rows.
+            matches!(method.as_str(), "where" | "order" | "reorder" | "limit" | "offset" | "distinct" | "includes" | "preload" | "eager_load" | "joins" | "left_joins" | "left_outer_joins" | "references" | "readonly")
                 && args.iter().all(literal)
                 && recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef) || scope_is_written_out(r))
         }
@@ -2572,6 +2573,8 @@ fn written_scope_query(ctx: &Ctx, read: &Expr) -> Option<Expr> {
     let declaring = ctx.assocs.declaring_class(&owner_model, aname)?.clone();
     let scope = ctx.assocs.has_many_written_scope.get(&(declaring.clone(), aname.clone()))?;
     let (target, fk) = ctx.assocs.has_many_fk(&declaring, aname)?.clone();
+    // `foreign_key: :parent` names an association: the guard looks for the column `where` asks.
+    let fk = ctx.assocs.belongs_to_fk(&target, &fk).cloned().unwrap_or(fk);
     let span = read.span;
     let key = Expr::new(span, ExprNode::Lit { value: Literal::Sym { value: fk } });
     let owned_by = key.clone();
@@ -3218,7 +3221,15 @@ pub fn build_assoc_registry(models: &[Model]) -> AssocRegistry {
                     }
                     if scope.as_ref().is_some_and(|s| !scope_is_row_preserving(s)) {
                         reg.has_many_unseedable.insert((m.name.clone(), name.clone()));
-                        if let Some(scope) = scope.as_ref().filter(|s| as_interface.is_none() && scope_is_written_out(s)) {
+                        if let Some(scope) = scope.as_ref().filter(|s| {
+                            // Nor where a scope of its own names the owner's key, which the association's stands in for,
+                            // nor past a method of the association's extension.
+                            as_interface.is_none()
+                                && extension.is_empty()
+                                && scope_is_written_out(s)
+                                && !crate::lower::default_scope::names_key(s, foreign_key)
+                                && !crate::lower::default_scope::default_names_key(models, target, foreign_key)
+                        }) {
                             reg.has_many_written_scope.insert((m.name.clone(), name.clone()), scope.clone());
                         }
                     }
