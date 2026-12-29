@@ -3796,6 +3796,7 @@ fn answers_within(
         }
         if let ExprNode::Send { recv, method, .. } = &*e.node {
             if method.as_str() == "render_404"
+                || method.as_str() == "render_unsupported_browser"
                 || crate::lower::controller::HTTP_AUTH_CHALLENGES.contains(&method.as_str())
             {
                 *found = true;
