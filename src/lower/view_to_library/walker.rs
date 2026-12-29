@@ -1177,6 +1177,9 @@ fn emit_io_append(arg: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
         if method.as_str() == "form_with" {
             return emit_form_with_inline(sa, block, ctx);
         }
+        if method.as_str() == "fields_for" && !ctx.app_helper_names.contains("fields_for") {
+            return super::form_builder::emit_formless_fields_for(inner.span, sa, block, ctx);
+        }
         // `form_for :filter, url: ..., method: :get do |form|`: a form for
         // no record, which is form_with's `scope:` form (Rails moves
         // form_for's top-level `data:` into its html options, as

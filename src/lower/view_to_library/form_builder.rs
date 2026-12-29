@@ -3845,6 +3845,104 @@ fn emit_fields_for(
     Some(out)
 }
 
+/// What stands for the name of a `fields_for` of its own that the page works out, followed by its number and `[name]`, or
+/// `_name` in an `id`.
+const FORMLESS_NAME_MARK: &str = "rhformlessmark";
+
+/// `fields_for "loan[cards_attributes][#{i}]", card do |f|` outside a form: fields named for the name, over the record.
+pub(super) fn emit_formless_fields_for(span: Span, args: &[Expr], block: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
+    let refuse = |why: &str| {
+        crate::emit::diagnostics::push(crate::diagnostic::Diagnostic::unsupported(span, None, Symbol::from("fields_for"), format!("`fields_for` outside a form: {why}")));
+        vec![accumulator_append_call(lit_str(String::new()), ctx)]
+    };
+    let ExprNode::Lambda { params, extra_params, body, .. } = &*block.node else { return refuse("it needs a block that takes the builder") };
+    let [param] = params.as_slice() else { return refuse("it needs a block that takes the builder") };
+    if !extra_params.is_empty() || args.iter().any(|arg| matches!(&*arg.node, ExprNode::Hash { .. })) || args.len() > 2 {
+        return refuse("an option (`index:`, `builder:` and the like) is not modeled");
+    }
+    let Some(first) = args.first() else { return refuse("it needs the name of its fields") };
+    let class_of = |e: &Expr| match e.ty.as_ref().map(|ty| ty.peel_nilable()) {
+        Some(crate::ty::Ty::Class { id, .. }) => Some(id.0.as_str().to_string()),
+        _ => None,
+    };
+    let seq = ctx.temp_seq.get();
+    ctx.temp_seq.set(seq + 1);
+    let mark = format!("{FORMLESS_NAME_MARK}{seq}");
+    // The name written out, the one the page works out, or the record's own.
+    // A name with what an attribute must escape goes the way of one worked out, which is escaped.
+    let plain = field_symbol(Some(first)).filter(|name| !name.as_str().contains(['&', '<', '>', '"', '\'']));
+    let (model_name, worked_out, record) = match (plain, args.get(1)) {
+        (Some(name), record) => (name.as_str().to_string(), None, record),
+        (None, None) if class_of(first).is_some() => {
+            let Some(name) = class_of(first).and_then(|class| ctx.model_param_keys.get(&class).cloned()) else {
+                return refuse("its first argument is neither a name nor a record of a known model");
+            };
+            (name, None, Some(first))
+        }
+        (None, record) if matches!(&*first.node, ExprNode::StringInterp { .. } | ExprNode::Lit { value: Literal::Str { .. } | Literal::Sym { .. } }) || matches!(first.ty.as_ref(), Some(crate::ty::Ty::Str | crate::ty::Ty::Sym)) => {
+            (format!("{mark}[name]"), Some(first.clone()), record)
+        }
+        _ => return refuse("its name is not known to be a String or a Symbol"),
+    };
+    let record = record.filter(|record| !matches!(&*record.node, ExprNode::Lit { value: Literal::Nil }));
+    if record.is_none() && (worked_out.is_some() || ctx.ivar_models.contains_key(&model_name) || ctx.record_classes.contains_key(&model_name)) {
+        return refuse("without a record it reads the page's variable of that name, which is not modeled");
+    }
+    let var = |name: &str| Expr::new(Span::synthetic(), ExprNode::Var { id: VarId(0), name: Symbol::from(name) });
+    let assign = |name: &str, value: Expr| Expr::new(Span::synthetic(), ExprNode::Assign {
+        target: super::LValue::Var { id: VarId(0), name: Symbol::from(name) },
+        value,
+    });
+    let grounded = |e: &Expr| super::predicates::rewrite_predicates_in(&super::walker::rewrite_helpers_in_expr(e, ctx), ctx);
+    let form_param = param.as_str().to_string();
+    let record_var = Symbol::from(format!("{form_param}_record"));
+    let written = |recordless: bool| {
+        let mut inner = ctx.with_locals([form_param.clone(), record_var.as_str().to_string()]);
+        inner.form_records.push(FormBuilderBinding {
+            overridden: Default::default(),
+            builder: None,
+            form_param: form_param.clone(),
+            model_name: model_name.clone(),
+            model_class: record.and_then(|record| super::form_with::form_model_class(record, "", ctx)),
+            record_var: record_var.clone(),
+            form_method_var: Symbol::from(format!("{form_param}_method")),
+            id_prefix: String::new(),
+            id_prefix_expr: None,
+            recordless,
+            child_counters: Default::default(),
+        });
+        let nil = Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Nil });
+        let body = super::form_with::rewrite_form_object_reads(body, &form_param, &record_var, &model_name);
+        let body = super::form_with::rewrite_form_field_id_reads(&body, &form_param, "", None, &model_name, ctx.dynamic_form_fields);
+        let body = super::form_with::rewrite_form_index_reads(&body, &form_param, &nil);
+        super::walk_counting(&body, &inner)
+    };
+    let mut out = vec![assign(record_var.as_str(), record.map_or_else(|| Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Nil }), grounded))];
+    // Rails writes the fields of a nil record without values.
+    out.extend(match record {
+        None => written(true),
+        Some(record) if matches!(record.ty.as_ref(), Some(crate::ty::Ty::Class { .. })) => written(false),
+        Some(_) => vec![Expr::new(Span::synthetic(), ExprNode::If {
+            cond: send(Some(var(record_var.as_str())), "nil?", vec![], None, false),
+            then_branch: super::seq(written(true)),
+            else_branch: super::seq(written(false)),
+        })],
+    });
+    if let Some(name) = worked_out {
+        let (given, attr, id) = (format!("rh_formless_name_{seq}"), format!("rh_formless_attr_{seq}"), format!("rh_formless_id_{seq}"));
+        for statement in &mut out {
+            mark_text(statement, &format!("{mark}[name]"), &var(&given), &var(&attr));
+            mark_text(statement, &format!("{mark}_name"), &var(&id), &var(&id));
+        }
+        out.splice(0..0, [
+            assign(&given, send(Some(grounded(&name)), "to_s", vec![], None, false)),
+            assign(&attr, view_helpers_call("html_escape", vec![var(&given)])),
+            assign(&id, view_helpers_call("object_name_id", vec![var(&given)])),
+        ]);
+    }
+    out
+}
+
 /// The index a nested child's names carry while its fields are written (`parent[assoc_attributes][<here>][field]`),
 /// replaced by the child's index once they are, and what an `id` makes of it: its `+` tells the two apart.
 const CHILD_INDEX_MARK: &str = "rhnestedchild+indexmark";
@@ -3852,7 +3950,7 @@ const CHILD_INDEX_ID_MARK: &str = "rhnestedchild_indexmark";
 
 /// Whether a builder's names hold a mark: what stands there is known when the page is written.
 pub(super) fn named_when_run(model_name: &str) -> bool {
-    model_name.contains(CHILD_INDEX_MARK) || model_name.contains(BUILDER_NAME_MARK)
+    model_name.contains(CHILD_INDEX_MARK) || model_name.contains(BUILDER_NAME_MARK) || model_name.contains(FORMLESS_NAME_MARK)
 }
 
 /// Rails' `fields_for_with_nested_attributes` for a has_many: each child of the association (or the one record or
