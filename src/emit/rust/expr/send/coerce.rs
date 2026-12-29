@@ -108,6 +108,11 @@ pub(in crate::emit::rust::expr) fn generic_value(arg: &Expr, storage: &crate::ty
         if matches!(&*arg.node, ExprNode::Lit { value: Literal::Nil }) {
             return "None".to_string();
         }
+        // A computed nil (e.g. a missing tuple slot) is unit outside
+        // optional storage. Evaluate it once before widening to None.
+        if matches!(source, Some(Ty::Nil)) {
+            return format!("{{ let _ = {}; None }}", emit_expr(arg));
+        }
         if !source.is_some_and(is_option_ty) {
             return format!("Some({})", generic_value(arg, peel_nil(storage)));
         }

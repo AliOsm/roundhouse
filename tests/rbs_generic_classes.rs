@@ -62,6 +62,8 @@ class Consumer
 
   def self.nil_slot(pair); Box.new(pair[1]); end
   def self.past_end(pair); Box.new(pair[2]); end
+  def self.optional_slot(pair); Box.new(pair[1]); end
+  def self.optional_miss(pair); Box.new(pair[2]); end
   def self.saved_nil(pair); x = pair[2]; x.nil?; end
   def self.boxed_nil(pair); Box.new(pair[2]).value.nil?; end
 
@@ -91,6 +93,8 @@ class Consumer
   def self.text: () -> String
   def self.nil_slot: ([Integer, nil] pair) -> Box[nil]
   def self.past_end: ([Integer, Integer] pair) -> Box[nil]
+  def self.optional_slot: ([Integer, nil] pair) -> Box[Integer?]
+  def self.optional_miss: ([Integer, Integer] pair) -> Box[Integer?]
   def self.saved_nil: ([Integer, Integer] pair) -> bool
   def self.boxed_nil: ([Integer, Integer] pair) -> bool
   def self.article: (Article article) -> Article
@@ -152,7 +156,7 @@ fn constructor_infers_independent_arguments() {
                 assert_eq!(method.body.ty, Some(Ty::Bool));
                 continue;
             }
-            "nil_slot" | "past_end" => {
+            "nil_slot" | "past_end" | "optional_slot" | "optional_miss" => {
                 assert_eq!(print_ty(method.body.ty.as_ref().unwrap()), "Box[nil]");
                 continue;
             }
@@ -1366,6 +1370,8 @@ fn main() {
     assert_eq!(Consumer::text(), "hello");
     let () = Consumer::nil_slot((1, ())).value();
     let () = Consumer::past_end((1, 2)).value();
+    assert_eq!(Consumer::optional_slot((1, ())).value(), None);
+    assert_eq!(Consumer::optional_miss((1, 2)).value(), None);
     assert!(Consumer::saved_nil((1, 2)));
     assert!(Consumer::boxed_nil((1, 2)));
     assert_eq!(Consumer::article(article).id, 7);
@@ -1705,6 +1711,8 @@ fun main() {
     check(Consumer.text() == "hello")
     check(Consumer.nilSlot(Pair(1L, null)).value() == null)
     check(Consumer.pastEnd(Pair(1L, 2L)).value() == null)
+    check(Consumer.optionalSlot(Pair(1L, null)).value() == null)
+    check(Consumer.optionalMiss(Pair(1L, 2L)).value() == null)
     check(Consumer.savedNil(Pair(1L, 2L)))
     check(Consumer.boxedNil(Pair(1L, 2L)))
     check(Consumer.article(article) === article)
