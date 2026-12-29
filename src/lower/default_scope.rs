@@ -461,12 +461,21 @@ pub(crate) fn names_key(scope: &Expr, key: &Symbol) -> bool {
     found
 }
 
-/// [`names_key`] of the default scope of `target`, or of a model it inherits from.
+/// Whether a `default_scope` declaration calls a method of the model's, a named scope say, whose conditions are not in it.
+fn calls_own(scope: &Expr) -> bool {
+    let mut found = matches!(&*scope.node, ExprNode::Send { recv, method, .. }
+        if recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef))
+            && !matches!(method.as_str(), "default_scope" | "lambda" | "proc" | "where" | "order" | "limit" | "distinct" | "includes" | "preload" | "eager_load" | "joins"));
+    scope.node.for_each_child(&mut |c| found |= calls_own(c));
+    found
+}
+
+/// Whether the default scope of `target`, or of a model it inherits from, may name `key`.
 pub(crate) fn default_names_key(models: &[Model], target: &ClassId, key: &Symbol) -> bool {
     let mut at = Some(target.clone());
     for _ in 0..32 {
         let Some(model) = at.as_ref().and_then(|id| models.iter().find(|m| m.name == *id)) else { return false };
-        if declarations(model).any(|scope| names_key(scope, key)) {
+        if declarations(model).any(|scope| names_key(scope, key) || calls_own(scope)) {
             return true;
         }
         at = model.parent.clone();

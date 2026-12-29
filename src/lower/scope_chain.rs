@@ -2548,7 +2548,7 @@ fn scope_is_written_out(scope: &Expr) -> bool {
     match &*scope.node {
         ExprNode::Send { recv, method, args, block: None, .. } => {
             // Not `unscope`, `rewhere` or the rest: one that takes the owner's key back out answers other owners' rows.
-            matches!(method.as_str(), "where" | "order" | "reorder" | "limit" | "offset" | "distinct" | "includes" | "preload" | "eager_load" | "joins" | "left_joins" | "left_outer_joins" | "references" | "readonly")
+            matches!(method.as_str(), "where" | "order" | "reorder" | "limit" | "offset" | "distinct" | "readonly")
                 && args.iter().all(literal)
                 && recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef) || scope_is_written_out(r))
         }
@@ -2556,8 +2556,8 @@ fn scope_is_written_out(scope: &Expr) -> bool {
     }
 }
 
-/// `article.comments` as `Comment.where(article_id: article.id).order(:id)`, for a has_many whose scope the seed does
-/// not carry. Not the reader's answer: a loaded association's is an Array.
+/// `article.comments` as the seed of a plain has_many and its scope after it, for one whose scope the seed does not carry.
+/// Not the reader's answer: a loaded association's is an Array.
 fn written_scope_query(ctx: &Ctx, read: &Expr) -> Option<Expr> {
     let ExprNode::Send { recv: Some(owner), method: aname, args, block: None, .. } = &*read.node else { return None };
     if !args.is_empty() || !(matches!(&*owner.node, ExprNode::Ivar { .. } | ExprNode::Var { .. } | ExprNode::SelfRef) || owner_reads_once(owner)) {
@@ -2576,15 +2576,15 @@ fn written_scope_query(ctx: &Ctx, read: &Expr) -> Option<Expr> {
     // `foreign_key: :parent` names an association: the guard looks for the column `where` asks.
     let fk = ctx.assocs.belongs_to_fk(&target, &fk).cloned().unwrap_or(fk);
     let span = read.span;
-    let key = Expr::new(span, ExprNode::Lit { value: Literal::Sym { value: fk } });
-    let owned_by = key.clone();
-    let send = |recv: Expr, method: Symbol, args: Vec<Expr>| syn(span, ExprNode::Send { recv: Some(recv), method, args, block: None, parenthesized: true });
-    let id = send(owner.clone(), ctx.assocs.has_many_owner_key(Some(&declaring), aname), vec![]);
-    let mut query = send(
-        const_expr(span, &target),
-        Symbol::from("where"),
-        vec![syn(span, ExprNode::Hash { entries: vec![(key, id)], kwargs: true })],
-    );
+    let (first, rest) = if ctx.owner_objects { owner_read_once(owner, aname, span) } else { (owner.clone(), owner.clone()) };
+    let id = syn(span, ExprNode::Send {
+        recv: Some(first),
+        method: ctx.assocs.has_many_owner_key(Some(&declaring), aname),
+        args: vec![],
+        block: None,
+        parenthesized: false,
+    });
+    let mut query = build_association_seed(span, &target, fk, id, None, &rest, aname, false, ctx.owner_objects);
     let mut steps = Vec::new();
     let mut at = Some(scope);
     while let Some(ExprNode::Send { recv, method, args, .. }) = at.map(|e| &*e.node) {
@@ -2592,10 +2592,9 @@ fn written_scope_query(ctx: &Ctx, read: &Expr) -> Option<Expr> {
         at = recv.as_ref();
     }
     for (method, args) in steps.into_iter().rev() {
-        query = send(query, method, args);
+        query = syn(span, ExprNode::Send { recv: Some(query), method, args, block: None, parenthesized: true });
     }
-    // An unsaved owner's is empty, not the rows without one.
-    Some(send(query, Symbol::from("_null_without"), vec![owned_by]))
+    Some(query)
 }
 
 /// Does this association-scope lambda leave what `<assoc>.<call>`

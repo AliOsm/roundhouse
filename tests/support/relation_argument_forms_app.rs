@@ -5,7 +5,7 @@ use super::emit_and_run::{Overlay, empty_app};
 
 pub fn app() -> Overlay {
     empty_app()
-        .write("config/routes.rb", "Rails.application.routes.draw do\n  get \"/tern\", to: \"pages#tern\"\n  get \"/scoped\", to: \"pages#scoped\"\n  get \"/either\", to: \"pages#either\"\n  get \"/unsaved\", to: \"pages#unsaved\"\n  get \"/nested\", to: \"pages#nested\"\nend\n")
+        .write("config/routes.rb", "Rails.application.routes.draw do\n  get \"/tern\", to: \"pages#tern\"\n  get \"/scoped\", to: \"pages#scoped\"\n  get \"/either\", to: \"pages#either\"\n  get \"/unsaved\", to: \"pages#unsaved\"\n  get \"/nested\", to: \"pages#nested\"\n  get \"/lend\", to: \"pages#lend\"\nend\n")
         .write("db/schema.rb", SCHEMA)
         .write("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\n  self.abstract_class = true\nend\n")
         .write("app/models/library.rb", LIBRARY)
@@ -59,6 +59,10 @@ const LIMITS: &str = r##"module LimitsRows
     limited(scope, column: column)
   end
 
+  def lent(scope, reader)
+    scope.where(reader: reader).create!
+  end
+
   def by_id(scope, column: :id)
     return scope unless params[:id]
     scope.where(column => params[:id])
@@ -91,6 +95,14 @@ const PAGES: &str = r##"class PagesController < ApplicationController
     chained = current_library.shelf_loans.where.not(reader: "bob")
     chained = by_id(handed_on(chained))
     render plain: "#{through} #{own} #{chained.count}"
+  end
+
+  def lend
+    owner = params[:id] ? Library.new(id: params[:id].to_i) : current_library
+    loan = lent(owner.newest_loans, "eve")
+    render plain: "#{loan.reader} #{loan.library_id == current_library.id} #{current_library.newest_loans.count}"
+  rescue ActiveRecord::RecordNotSaved
+    render plain: "refused #{Loan.where(reader: "eve").count}"
   end
 
   def unsaved
@@ -157,6 +169,11 @@ class PagesControllerTest < ActionDispatch::IntegrationTest
     assert_equal "ann,bob ann,bob,ann 1", page("/nested")
     assert_equal "bob bob 0", page("/nested?only=bob")
     assert_equal "ann ann 1", page("/nested?only=bob&every=1&id=#{@ann.id}")
+  end
+
+  test "a record made through it is the owner's" do
+    assert_equal "refused 0", page("/lend?id=77")
+    assert_equal "eve true 4", page("/lend")
   end
 
   test "an unsaved owner has none" do
