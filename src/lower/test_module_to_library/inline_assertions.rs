@@ -1049,7 +1049,9 @@ fn materialised_for_array_literal(expected: &Expr, actual: Expr) -> Expr {
     send_method(span, actual, "to_a", vec![])
 }
 
+/// A bare hash last in the assertion (`assert_equal x, "id" => 1`) is an operand here, so it is braced.
 fn send_method(span: Span, recv: Expr, method: &str, args: Vec<Expr>) -> Expr {
+    let args = args.into_iter().map(Expr::braced).collect();
     Expr::new(
         span,
         ExprNode::Send {

@@ -2010,7 +2010,7 @@ fn expectation(expr: &Expr, ctx: &Ctx<'_>) -> Result<Option<Expr>, String> {
         return Err(format!("`{}` with a matcher other than `receive`", target_method.as_str()));
     }
     let actual = match (target_method.as_str(), target_args.as_slice(), target_block) {
-        ("expect", [actual], None) => desugar(actual, ctx)?,
+        ("expect", [actual], None) => desugar(actual, ctx)?.braced(),
         ("is_expected", [], None) => self_call("subject", target.span),
         ("expect", [], Some(block)) => {
             let body = lambda_body(&desugar(block, ctx)?)?;
@@ -2731,7 +2731,7 @@ fn change_expectation(
             _ => return Err(format!("`change.{qualifier}` here")),
         };
         let bound = name(slot);
-        stmts.push(assign_var(&bound, arg.clone(), span));
+        stmts.push(assign_var(&bound, arg.clone().braced(), span));
         let read = var(&bound, span);
         match slot {
             "by" => by = Some((qualifier.clone(), read)),
@@ -2859,7 +2859,7 @@ fn matcher_conditions(
     let call = |m: &str, args: Vec<Expr>| send(Some(actual.clone()), m, args, span);
     let one = |args: &[Expr]| -> Result<Expr, String> {
         match args {
-            [a] => Ok(a.clone()),
+            [a] => Ok(a.clone().braced()),
             _ => Err(format!("`{name}` without exactly one argument")),
         }
     };
