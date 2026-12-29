@@ -12,12 +12,11 @@ module Turbo
         many = one ? nil : turbo_stream_dom_id(targets, "#")
         attributes[:target] = one if one
         attributes[:targets] = many if many
-        ActionView::ViewHelpers.content_tag_html(:"turbo-stream", inner, attributes)
+        ActionView::ViewHelpers.content_tag_html(:"turbo-stream", inner, attributes).html_safe
       end
 
       def turbo_stream_refresh_tag(request_id: Turbo.current_request_id, **attributes)
-        id = request_id.to_s
-        turbo_stream_action_tag(:refresh, "request-id": id.strip.empty? ? nil : id, **attributes)
+        turbo_stream_action_tag(:refresh, "request-id": request_id.presence, **attributes)
       end
 
       private

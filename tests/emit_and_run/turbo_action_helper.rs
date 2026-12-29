@@ -13,6 +13,8 @@ fn a_class_that_includes_the_action_helper_writes_its_tags() {
 end
 "##,
         )
+        .write("app/models/keyless.rb", "class Keyless < ApplicationRecord\n  self.table_name = \"articles\"\n\n  def to_key\n    persisted? ? [id] : nil\n  end\nend\n")
+        .write("app/models/halved.rb", "class Halved < ApplicationRecord\n  self.table_name = \"articles\"\n\n  def to_key\n    [id, nil]\n  end\nend\n")
         .run_ruby(
             r##"
 writer = StreamWriter.new
@@ -29,6 +31,11 @@ pairs = [
   [writer.turbo_stream_action_tag("update", targets: ".a", foo: nil, hello: "w"), %(<turbo-stream hello="w" action="update" targets=".a"><template></template></turbo-stream>)],
   [writer.turbo_stream_refresh_tag(request_id: "r"), %(<turbo-stream request-id="r" action="refresh"></turbo-stream>)],
   [writer.turbo_stream_refresh_tag, %(<turbo-stream action="refresh"></turbo-stream>)],
+  [writer.turbo_stream_refresh_tag(request_id: false), %(<turbo-stream action="refresh"></turbo-stream>)],
+  [writer.turbo_stream_refresh_tag(request_id: "\u00A0 "), %(<turbo-stream action="refresh"></turbo-stream>)],
+  [writer.turbo_stream_refresh_tag(request_id: "r").html_safe?, true],
+  [ActionView::RecordIdentifier.dom_id(Keyless.new(id: 7, title: "t", body: "long enough")), "new_keyless"],
+  [ActionView::RecordIdentifier.dom_id(Halved.new(id: 7, title: "t", body: "long enough")), "new_halved"],
   [ActionView::RecordIdentifier.dom_id(gone), "article_#{gone_id}"],
   [ActionView::RecordIdentifier.dom_id(Article.new), "new_article"],
   [ActionView::RecordIdentifier.dom_id(Article.new, :edit), "edit_article"],
