@@ -5,7 +5,7 @@ use super::emit_and_run::{Overlay, empty_app};
 
 pub fn app() -> Overlay {
     empty_app()
-        .write("config/routes.rb", "Rails.application.routes.draw do\n  get \"/tern\", to: \"pages#tern\"\n  get \"/scoped\", to: \"pages#scoped\"\n  get \"/either\", to: \"pages#either\"\n  get \"/unsaved\", to: \"pages#unsaved\"\n  get \"/nested\", to: \"pages#nested\"\n  get \"/lend\", to: \"pages#lend\"\nend\n")
+        .write("config/routes.rb", "Rails.application.routes.draw do\n  get \"/tern\", to: \"pages#tern\"\n  get \"/scoped\", to: \"pages#scoped\"\n  get \"/either\", to: \"pages#either\"\n  get \"/unsaved\", to: \"pages#unsaved\"\n  get \"/nested\", to: \"pages#nested\"\n  get \"/lend\", to: \"pages#lend\"\n  get \"/loaded\", to: \"pages#loaded\"\nend\n")
         .write("db/schema.rb", SCHEMA)
         .write("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\n  self.abstract_class = true\nend\n")
         .write("app/models/library.rb", LIBRARY)
@@ -97,6 +97,15 @@ const PAGES: &str = r##"class PagesController < ApplicationController
     render plain: "#{through} #{own} #{chained.count}"
   end
 
+  def loaded
+    library = current_library
+    before = [library.newest_loans.to_a.size, library.ann_loans.to_a.size]
+    Loan.create!(library_id: library.id, reader: "ann")
+    handed = [limited(library.newest_loans).map(&:id).size, limited(library.ann_loans).map(&:id).size]
+    narrowed = [by_id(library.newest_loans, column: :reader).count, by_id(library.ann_loans, column: :reader).count]
+    render plain: [before, handed, narrowed].flatten.join(",")
+  end
+
   def lend
     owner = params[:id] ? Library.new(id: params[:id].to_i) : current_library
     loan = lent(owner.newest_loans, "eve")
@@ -169,6 +178,10 @@ class PagesControllerTest < ActionDispatch::IntegrationTest
     assert_equal "ann,bob ann,bob,ann 1", page("/nested")
     assert_equal "bob bob 0", page("/nested?only=bob")
     assert_equal "ann ann 1", page("/nested?only=bob&every=1&id=#{@ann.id}")
+  end
+
+  test "loaded rows are handed over, and a narrowed list is asked again" do
+    assert_equal "3,2,3,2,3,3", page("/loaded?id=ann")
   end
 
   test "a record made through it is the owner's" do

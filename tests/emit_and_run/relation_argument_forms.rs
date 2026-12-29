@@ -12,6 +12,7 @@ fn a_scope_the_query_would_not_answer_alike_stays_reported() {
     let library = |newest: &str| format!("class Library < ApplicationRecord\n  has_many :loans\n  has_many :newest_loans, {newest}\n  has_many :ann_loans, -> {{ order(:id) }}, class_name: \"Loan\"\n  has_many :keyed_loans, -> {{ order(:id) }}, class_name: \"Loan\"\nend\n");
     let scoped = "class Loan < ApplicationRecord\n  belongs_to :library, optional: true\n  default_scope { where(library_id: 1) }\nend\n";
     let named = "class Loan < ApplicationRecord\n  belongs_to :library, optional: true\n  scope :for_main, -> { where(library_id: 1) }\n  default_scope { for_main }\nend\n";
+    let overlapping = "class Loan < ApplicationRecord\n  belongs_to :library, optional: true\n  default_scope { where(reader: \"bob\") }\nend\n";
     let ordered = library("-> { order(id: :desc) }, class_name: \"Loan\"");
     for case in [
         app().write("app/models/library.rb", &library("-> { unscope(where: :library_id) }, class_name: \"Loan\"")),
@@ -19,6 +20,7 @@ fn a_scope_the_query_would_not_answer_alike_stays_reported() {
         app().write("app/models/library.rb", &library("-> { order(:id) }, class_name: \"Loan\" do\n    def recent = limit(1)\n  end")),
         app().write("app/models/library.rb", &ordered).write("app/models/loan.rb", scoped),
         app().write("app/models/library.rb", &ordered).write("app/models/loan.rb", named),
+        app().write("app/models/library.rb", &library("-> { where(reader: \"ann\") }, class_name: \"Loan\"")).write("app/models/loan.rb", overlapping),
     ] {
         let (_emitted, errors) = case.emit(roundhouse::project::BuildTarget::Ruby);
         assert!(errors.iter().any(|e| e.contains("records passed as a relation")), "{errors:?}");

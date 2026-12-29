@@ -2535,6 +2535,20 @@ pub(crate) fn scope_is_row_preserving(scope: &Expr) -> bool {
     walk(scope)
 }
 
+/// The columns a written-out scope compares: Rails' association puts its own in place of a default scope's.
+fn where_columns(scope: &Expr) -> Vec<Symbol> {
+    let mut out = Vec::new();
+    if let ExprNode::Hash { entries, .. } = &*scope.node {
+        out.extend(entries.iter().filter_map(|(k, _)| match &*k.node {
+            ExprNode::Lit { value: Literal::Sym { value } } => Some(value.clone()),
+            ExprNode::Lit { value: Literal::Str { value } } => Some(Symbol::from(value.as_str())),
+            _ => None,
+        }));
+    }
+    scope.node.for_each_child(&mut |c| out.extend(where_columns(c)));
+    out
+}
+
 /// A chain of query methods on the lambda's own receiver, every argument a literal.
 fn scope_is_written_out(scope: &Expr) -> bool {
     fn literal(e: &Expr) -> bool {
@@ -2584,14 +2598,23 @@ fn written_scope_query(ctx: &Ctx, read: &Expr) -> Option<Expr> {
         block: None,
         parenthesized: false,
     });
-    let mut query = build_association_seed(span, &target, fk, id, None, &rest, aname, false, ctx.owner_objects);
+    let seed = build_association_seed(span, &target, fk, id, None, &rest, aname, false, ctx.owner_objects);
+    // The scope goes before the rows the owner has loaded, which are its already: after them, a `where` would drop them.
+    let mut loaded = Vec::new();
+    let mut query = seed;
+    while let ExprNode::Send { recv: Some(recv), method, args, .. } = &*query.node
+        && matches!(method.as_str(), "preloaded" | "_inversed_from")
+    {
+        loaded.push((method.clone(), args.clone()));
+        query = recv.clone();
+    }
     let mut steps = Vec::new();
     let mut at = Some(scope);
     while let Some(ExprNode::Send { recv, method, args, .. }) = at.map(|e| &*e.node) {
         steps.push((method.clone(), args.clone()));
         at = recv.as_ref();
     }
-    for (method, args) in steps.into_iter().rev() {
+    for (method, args) in steps.into_iter().rev().chain(loaded.into_iter().rev()) {
         query = syn(span, ExprNode::Send { recv: Some(query), method, args, block: None, parenthesized: true });
     }
     Some(query)
@@ -3228,6 +3251,7 @@ pub fn build_assoc_registry(models: &[Model]) -> AssocRegistry {
                                 && scope_is_written_out(s)
                                 && !crate::lower::default_scope::names_key(s, foreign_key)
                                 && !crate::lower::default_scope::default_names_key(models, target, foreign_key)
+                                && !where_columns(s).iter().any(|column| crate::lower::default_scope::default_names_key(models, target, column))
                         }) {
                             reg.has_many_written_scope.insert((m.name.clone(), name.clone()), scope.clone());
                         }
