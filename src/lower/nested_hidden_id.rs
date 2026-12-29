@@ -215,11 +215,17 @@ fn inside(stmt: &Expr, param: &Symbol, wrote: &Symbol, shown: Option<&Symbol>, e
                 }
             }
             ExprNode::Case { arms, .. } => arms.iter_mut().for_each(|arm| body(&mut arm.body, ends)),
-            ExprNode::While { body: b, .. } | ExprNode::Lambda { body: b, .. } => body(b, false),
+            ExprNode::Lambda { body: b, extra_params, .. } => {
+                body(b, false);
+                *ok &= !extra_params.iter().filter_map(|extra| extra.default.as_ref()).any(|default| contains(default, param));
+            }
+            ExprNode::While { body: b, .. } => body(b, false),
             // What it raises may leave a mark for a statement that never finished.
             ExprNode::BeginRescue { .. } => *ok = false,
             // Its right side is no statement a mark can stand before.
             ExprNode::BoolOp { .. } | ExprNode::RescueModifier { .. } => *ok &= !contains(e, param),
+            // The two builders' records share a local, so this one's id would be read off the other's record.
+            ExprNode::Send { method, block: Some(block), .. } if method.as_str() == "fields_for" && binds(block, param) => *ok = false,
             // Its block does not run where the text is stored, so no mark in it would say what was shown.
             ExprNode::Send { recv: None, method, block: Some(_), .. } if matches!(method.as_str(), "cache" | "cache_if" | "cache_unless") => *ok = false,
             ExprNode::Send { recv: None, method, block: Some(block), .. } if matches!(method.as_str(), "capture" | "content_for" | "provide") => *ok &= !contains(block, param),
