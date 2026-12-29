@@ -1410,7 +1410,7 @@ fn lower_negotiated_arm(arm: &NegotiatedArm, breadth: FormatBreadth, ctx: Action
                 return or_refused(implicit_template_arm("json", arm.span, ctx));
             }
             match negotiated_json_drop_reason(&arm.body, breadth) {
-                None => ArmOutcome::Body(mark_render_format(&recurse_outer(&arm.body), "json")),
+                None => ArmOutcome::Body(mark_render_format(&answer_in_arm_type(recurse_outer(&arm.body), "json"), "json")),
                 Some(reason) => ArmOutcome::FallsBackToHtml(reason),
             }
         }
@@ -1475,6 +1475,8 @@ fn lower_negotiated_arm(arm: &NegotiatedArm, breadth: FormatBreadth, ctx: Action
 /// only to a response that has none.
 fn answer_in_arm_type(mut body: Expr, fmt: &str) -> Expr {
     fn walk(e: &mut Expr, mime: &str) {
+        // `render json:` in its own arm names its type already.
+        let own = mime.starts_with("application/json");
         let names = |entries: &[(Expr, Expr)], keys: &[&str]| {
             entries.iter().any(|(k, _)| matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if keys.contains(&value.as_str())))
         };
@@ -1483,6 +1485,7 @@ fn answer_in_arm_type(mut body: Expr, fmt: &str) -> Expr {
         if let ExprNode::Send { recv: None, method, args, .. } = &mut *e.node
             && method.as_str() == "rendered_content_type"
             && let [default] = args.as_mut_slice()
+            && !(own && matches!(&*default.node, ExprNode::Lit { value: Literal::Str { value } } if value.starts_with("application/json")))
         {
             *default.node = ExprNode::Lit { value: Literal::Str { value: mime.to_string() } };
             return;
@@ -1491,7 +1494,7 @@ fn answer_in_arm_type(mut body: Expr, fmt: &str) -> Expr {
             && method.as_str() == "render"
             && let [arg] = args.as_slice()
             && let ExprNode::Hash { entries, .. } = &*arg.node
-            && names(entries, &["plain", "body", "json", "xml"])
+            && names(entries, if own { &["plain", "body", "xml"] } else { &["plain", "body", "json", "xml"] })
             // Not beside `html:`, whose type Rails sends over the arm's, nor JSONP, which is a script in any arm.
             && !names(entries, &["content_type", "html", "callback"])
         {
