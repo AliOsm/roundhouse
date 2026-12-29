@@ -1430,6 +1430,14 @@ fn infer_body_ivar_types(methods: &[MethodDef]) -> BTreeMap<String, Ty> {
         collect_ivar_node_types(&m.body, &mut out);
     }
 
+    // A guarded write can narrow T? to T, even though initialize
+    // assigned nil. Keep the property nullable in that case.
+    for name in nilable_assigned {
+        if let Some(ty @ Ty::TypeParam { .. }) = out.get_mut(&name) {
+            *ty = Ty::Union { variants: vec![ty.clone(), Ty::Nil].into() };
+        }
+    }
+
     // Signal 2: literal assignments, only for ivars not already inferred.
     for m in methods {
         collect_ivar_literal_types(&m.body, &mut out);

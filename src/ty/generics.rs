@@ -103,7 +103,17 @@ impl Ty {
     /// Until superclass arguments are projected, the receiver cannot bind
     /// those slots. Keep late-bound instance returns on the actual receiver.
     pub(crate) fn subst_receiver(&self, owner: &ClassId, receiver: &Ty) -> Ty {
-        let applied = self.subst_self(receiver);
+        let mut applied = self.subst_self(receiver);
+        // A method returning V? with V = Integer? answers Integer? in Ruby.
+        // Normalize only the result, not parameter or collection storage.
+        if matches!(receiver, Ty::Class { args, .. } if !args.is_empty())
+            && let Ty::Fn(sig) = &mut applied
+        {
+            let (result, layers) = sig.ret.collapse_nilable();
+            if layers != 0 {
+                sig.ret = result.clone().into();
+            }
+        }
         if matches!(receiver, Ty::Class { id, .. } if id != owner)
             && self.class_binder(owner).is_some()
         {
@@ -260,14 +270,22 @@ impl Ty {
         )
     }
 
-    fn bind_argument(&self, owner: &ClassId, mut actual: &Ty, slots: &mut [Option<Ty>]) {
-        // Substitution can leave (V?)? on a lookup. Ruby has one nil:
-        // match V? against both T (bind T = V?) and T? (bind T = V).
-        while let Ty::Union { variants } = actual.peel_nilable()
+    /// The Ruby value type and the number of redundant nil layers
+    /// introduced by substitution. Do not descend into collection storage.
+    pub(crate) fn collapse_nilable(&self) -> (&Ty, usize) {
+        let mut ty = self;
+        let mut layers = 0;
+        while let Ty::Union { variants } = ty.peel_nilable()
             && variants.len() == 2 && variants.contains(&Ty::Nil)
         {
-            actual = actual.peel_nilable();
+            ty = ty.peel_nilable();
+            layers += 1;
         }
+        (ty, layers)
+    }
+
+    fn bind_argument(&self, owner: &ClassId, actual: &Ty, slots: &mut [Option<Ty>]) {
+        let (actual, _) = actual.collapse_nilable();
         match (self, actual) {
             // An empty collection contributes fresh, unconstrained slots.
             // They neither supply a binding nor conflict with a sibling

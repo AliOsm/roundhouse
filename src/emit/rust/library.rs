@@ -134,9 +134,11 @@ pub fn emit_module(methods: &[MethodDef]) -> Result<String, String> {
 /// Subsequent commits drive the per-ExprNode body emit until the
 /// produced Rust is `cargo check`-clean.
 pub fn emit_library_class(class: &LibraryClass) -> Result<String, String> {
-    if class.class_params().is_some() {
-        check_generic_nil_tests(class)?;
-    }
+    let nil_checks = if class.class_params().is_some() {
+        check_generic_nil_tests(class)?
+    } else {
+        Vec::new()
+    };
     let class = &*class.for_typed_emit()?;
     // Not for a class: a bare constant in a module body is the module's own nested class, the shape runtime modules raise
     super::expr::set_current_ruby_class_name(if class.is_module { class.name.0.as_str() } else { "" });
@@ -152,7 +154,14 @@ pub fn emit_library_class(class: &LibraryClass) -> Result<String, String> {
         .unwrap_or(class.name.0.as_str())
         .to_string();
 
-    let ivars = collect_ivar_types(&class.methods);
+    let mut ivars = collect_ivar_types(&class.methods);
+    // A guarded write sees T after narrowing, but the field can still be
+    // nil before the first write. Bare T writes were rejected above.
+    for (name, ty) in &mut ivars {
+        if matches!(ty, Ty::TypeParam { .. }) && nil_checks.iter().any(|n| n.as_str() == name) {
+            *ty = Ty::Union { variants: vec![ty.clone(), Ty::Nil].into() };
+        }
+    }
 
     // Module-singleton classes (Ruby `class << self; attr_accessor
     // :slot; end` inside a `module X`) have only class methods —
@@ -335,7 +344,7 @@ pub fn emit_library_class(class: &LibraryClass) -> Result<String, String> {
                     // `def self.X` → `pub fn X(...)` with no receiver.
                     // Module-style call from within the impl block.
                     let ctx = super::expr::current_emit_ctx().unwrap();
-                    if let Some(alias) = ctx.generic_classes.get(name.as_str()).and_then(|a| a.get(m.name.as_str())) {
+                    if let Some(alias) = ctx.generic_classes.get(name.as_str()).and_then(|info| info.aliases.get(m.name.as_str())) {
                         let mut renamed = m.clone();
                         renamed.name = crate::ident::Symbol::new(alias);
                         emit_module_method(&renamed)?
@@ -617,13 +626,13 @@ pub(super) fn hash_parameters<'a>(
 
 /// Rust cannot test a bare T for nil. Even when the field is Option<T>,
 /// assigning a T would store a nullable caller's None as Some(None).
-fn check_generic_nil_tests(class: &LibraryClass) -> Result<(), String> {
+fn check_generic_nil_tests(class: &LibraryClass) -> Result<Vec<crate::ident::Symbol>, String> {
     use crate::ident::Symbol;
     use super::expr::util::is_option_of;
     type Params = crate::det::HashMap<String, Ty>;
 
-    // A guard can narrow the original T? parameter to T. An assignment
-    // or a block argument with the same name does not share that proof.
+    // A guard can narrow a T? parameter to T. A block argument with
+    // the same name does not share that proof.
     fn bare<'a>(e: &'a Expr, params: &Params) -> Option<&'a Ty> {
         let ty @ Ty::TypeParam { .. } = e.ty.as_ref()? else { return None };
         if let ExprNode::Var { name, .. } = &*e.node
@@ -663,13 +672,23 @@ fn check_generic_nil_tests(class: &LibraryClass) -> Result<(), String> {
             params
         };
         for name in names {
+            // Only transfer proof from another tracked nullable parameter.
+            // A lookup with the same type may wrap a bare T in Some.
+            if let ExprNode::Assign { target: LValue::Var { .. }, value } = &*e.node
+                && let ExprNode::Var { name: source, .. } = &*value.node
+                && let Some(ty) = params.get(name.as_str())
+                && params.get(source.as_str()) == Some(ty)
+                && value.ty.as_ref().is_some_and(|t| t == ty || is_option_of(ty, t))
+            {
+                continue;
+            }
             params.remove(name.as_str());
         }
         match &*e.node {
             ExprNode::Assign { target: LValue::Ivar { name }, value }
                 if bare(value, params).is_some() => writes.push(name.clone()),
             ExprNode::Send { recv, method, args, .. } => {
-                if method.as_str() == "nil?" && args.is_empty()
+                if super::expr::is_nil_test(method.as_str(), args)
                     && let Some(ExprNode::Ivar { name }) = recv.as_ref().map(|r| &*r.node)
                 {
                     checks.push(name.clone());
@@ -712,7 +731,7 @@ fn check_generic_nil_tests(class: &LibraryClass) -> Result<(), String> {
     if let Some(name) = checks.iter().find(|name| writes.contains(name)) {
         return Err(format!("{} tests @{name}.nil? after storing a bare type parameter. Use a nullable parameter (T?) for the write", class.name.0));
     }
-    Ok(())
+    Ok(checks)
 }
 
 /// A generic method needs its receiver for type inference at ordinary

@@ -307,33 +307,44 @@ impl LibraryClass {
         {
             return Err(format!("{}.{} uses a class instance variable in a generic class", self.name.0, m.name));
         }
+        // Only descend into statements in the same scope. A block parameter
+        // with the same spelling does not reassign the method argument.
+        fn branch_write(e: &Expr, name: &Symbol, ty: &Ty) -> Option<VarId> {
+            match &*e.node {
+                ExprNode::Assign { target: crate::expr::LValue::Var { name: dest, id }, value }
+                    if dest == name && value.ty.as_ref().is_some_and(|t| t == ty || t == ty.peel_nilable()) => Some(*id),
+                ExprNode::Seq { exprs } => exprs.iter().find_map(|e| branch_write(e, name, ty)),
+                ExprNode::If { then_branch, else_branch, .. } => branch_write(then_branch, name, ty)
+                    .or_else(|| branch_write(else_branch, name, ty)),
+                _ => None,
+            }
+        }
         let mut class = self.resolve_factories(&|_| false);
         // Keep the destination type on a generic lookup or literal passed
         // through a final local. Preserve earlier statements and their effects.
         for (index, method) in self.methods.iter().enumerate() {
             // A parameter reassigned in a branch must outlive the branch.
             // Seed a mutable local from the argument before either arm runs.
-            if let Some(Ty::Fn(sig)) = &method.signature
-                && let ExprNode::Seq { exprs } = &*method.body.node
-            {
+            if let Some(Ty::Fn(sig)) = &method.signature {
+                let statements = match &*method.body.node {
+                    ExprNode::Seq { exprs } => exprs.as_slice(),
+                    _ => std::slice::from_ref(&method.body),
+                };
                 for (param, formal) in method.params.iter().zip(&sig.params) {
                     if !formal.ty.contains_class_param() { continue; }
-                    for (i, stmt) in exprs.iter().enumerate() {
-                        let ExprNode::If { then_branch, else_branch, .. } = &*stmt.node else { continue };
-                        let Some(target) = [then_branch, else_branch].iter().find_map(|arm| match &*arm.node {
-                            ExprNode::Assign { target: t @ crate::expr::LValue::Var { name, .. }, value }
-                                if *name == param.name && value.ty.as_ref() == Some(formal.ty.as_ref()) => Some(t),
-                            _ => None,
-                        }) else { continue };
-                        if exprs[i+1..].iter().any(|e| crate::lower::uses_name(e, param.name.as_str()))
-                            && let crate::expr::LValue::Var { name, id } = target
-                            && let ExprNode::Seq { exprs } = &mut *class.to_mut().methods[index].body.node
-                        {
-                            let mut value = Expr::new(stmt.span, ExprNode::Var { id: *id, name: name.clone() });
-                            value.ty = Some((*formal.ty).clone());
-                            exprs.insert(0, Expr::new(stmt.span, ExprNode::Assign { target: target.clone(), value }));
-                        }
-                        break;
+                    // A read after a nested if can still be inside the outer arm.
+                    let Some(id) = statements.iter().filter(|e| matches!(&*e.node, ExprNode::If { .. }))
+                        .find_map(|e| branch_write(e, &param.name, &formal.ty)) else { continue };
+                    let body = &mut class.to_mut().methods[index].body;
+                    let name = param.name.clone();
+                    let target = crate::expr::LValue::Var { id, name: name.clone() };
+                    let mut value = Expr::new(body.span, ExprNode::Var { id, name });
+                    value.ty = Some((*formal.ty).clone());
+                    let seed = Expr::new(body.span, ExprNode::Assign { target, value });
+                    if let ExprNode::Seq { exprs } = &mut *body.node {
+                        exprs.insert(0, seed);
+                    } else {
+                        body.node = Box::new(ExprNode::Seq { exprs: vec![seed, body.clone()] });
                     }
                 }
             }

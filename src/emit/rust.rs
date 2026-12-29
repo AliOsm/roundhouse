@@ -2631,18 +2631,24 @@ fn collect_global_class_methods(
     let mut generic_classes = crate::det::HashMap::default();
     for class in model_lcs.iter().chain(runtime_lcs).filter(|lc| lc.class_params().is_some()) {
         let name = class.name.0.as_str().rsplit("::").next().unwrap();
-        let mut aliases = crate::det::HashMap::default();
+        let mut info = ctx::GenericClass::default();
         let mut occupied: crate::det::HashSet<String> = out[name].keys().cloned().collect();
-        for method in class.methods.iter().filter(|m| m.receiver == crate::dialect::MethodReceiver::Class) {
+        for method in &class.methods {
             let key = method.name.as_str();
-            if out_instance[name].contains(key) {
+            if method.receiver == crate::dialect::MethodReceiver::Instance {
+                if let Some(Ty::Fn(sig)) = &method.signature
+                    && matches!(sig.ret.peel_nilable(), Ty::TypeParam { .. })
+                {
+                    info.results.insert(key.to_owned(), sig.ret.clone());
+                }
+            } else if out_instance[name].contains(key) {
                 let mut alias = format!("class_{key}");
                 while occupied.contains(&alias) { alias.push('_'); }
                 occupied.insert(alias.clone());
-                aliases.insert(key.to_owned(), alias);
+                info.aliases.insert(key.to_owned(), alias);
             }
         }
-        generic_classes.insert(name.to_owned(), aliases);
+        generic_classes.insert(name.to_owned(), info);
     }
     let (generic_hash_keys, generic_hash_defaults) =
         library::hash_parameters(model_lcs.iter().chain(runtime_lcs));

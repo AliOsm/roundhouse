@@ -82,6 +82,11 @@ fn mark_iter_mut_param(name: &str) {
     ctx.iter_mut_params.borrow_mut().insert(name.to_string());
 }
 
+pub(super) fn is_nil_test(method: &str, args: &[Expr]) -> bool {
+    (method == "nil?" && args.is_empty()) || (matches!(method, "==" | "!=")
+        && matches!(args, [arg] if matches!(&*arg.node, ExprNode::Lit { value: crate::expr::Literal::Nil })))
+}
+
 fn is_rebound_var(name: &str) -> bool {
     current_emit_ctx()
         .map(|ctx| ctx.rebound_vars.borrow().contains(name))
@@ -968,6 +973,25 @@ fn emit_expr_inner(e: &Expr) -> String {
         ExprNode::StringInterp { parts } => emit_string_interp(parts),
         ExprNode::If { cond, then_branch, else_branch } => emit_if(cond, then_branch, else_branch),
         ExprNode::Send { recv, method, args, block, .. } => {
+            if is_nil_test(method.as_str(), args) && let Some(r) = recv {
+                let predicate = if method.as_str() == "!=" { "is_some" } else { "is_none" };
+                // Comparing an Option<T> with None would require T: PartialEq.
+                if method.as_str() != "nil?" && let ExprNode::Ivar { name } = &*r.node
+                    && let Some(ty) = ivar_field_ty(name.as_str())
+                    && util::is_option_ty(&ty) && matches!(ty.peel_nilable(), crate::ty::Ty::TypeParam { .. })
+                {
+                    return format!("{}.{predicate}()", emit_expr(r));
+                }
+                // A guard may already have narrowed the read of a T? parameter.
+                // Test its storage, not the unwrapped T.
+                if let ExprNode::Var { name, .. } = &*r.node
+                    && let Some(t @ crate::ty::Ty::TypeParam { .. }) = &r.ty
+                    && param_ty(name.as_str()).is_some_and(|p| util::is_option_of(&p, t))
+                    && !is_rebound_var(name.as_str())
+                {
+                    return format!("{}.{predicate}()", util::escape_rust_keyword(name.as_str()));
+                }
+            }
             // `recv.each { ... }` on Hash / Vec — Ruby returns the
             // receiver after iterating; Rust has no `each` method on
             // these types. Emit as `.iter().for_each(...)` (Hash) /
@@ -1272,17 +1296,21 @@ fn emit_expr_inner(e: &Expr) -> String {
                 None => base,
                 Some(b) => attach_block(&base, b),
             };
-            // Substituting V = Option<T> into a method returning V? gives
-            // two Rust options. Ruby has a single nil at the call boundary.
-            if let Some(ty) = &e.ty
-                && util::is_option_ty(ty) && util::is_option_ty(util::peel_nil(ty))
-                && matches!(recv.as_ref().and_then(|r| r.ty.as_ref()).map(crate::ty::Ty::peel_nilable),
-                    Some(crate::ty::Ty::Class { args, .. }) if args.iter().any(util::is_option_ty))
+            // The declaration retains its Rust storage layers, but the
+            // caller sees the same single nil as receiver substitution.
+            if let Some(bound @ crate::ty::Ty::Class { id, args }) = recv.as_ref()
+                .and_then(|r| r.ty.as_ref()).map(crate::ty::Ty::peel_nilable)
+                && args.iter().any(util::is_option_ty)
+                && let Some(ctx) = current_emit_ctx()
+                && let Some(info) = ctx.generic_classes.get(id.0.as_str().rsplit("::").next().unwrap())
+                && let Some(result) = info.results.get(method.as_str())
             {
-                format!("{call}.flatten()")
-            } else {
-                call
+                let (_, layers) = result.subst_self(bound).collapse_nilable();
+                if layers > 0 {
+                    return call + &".flatten()".repeat(layers);
+                }
             }
+            call
         }
         ExprNode::Lambda { params, block_param: _, body, .. } => {
             // Standalone lambda (e.g. `-> { ... }` or `lambda { |x| x }`)

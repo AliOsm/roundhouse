@@ -231,7 +231,7 @@ pub(super) fn emit_send(
             None | Some(ExprNode::SelfRef) if in_class_method() => enclosing.as_str(),
             _ => return None,
         };
-        ctx.generic_classes.get(class)?.get(method).cloned()
+        ctx.generic_classes.get(class)?.aliases.get(method).cloned()
     });
     let class_key = class_alias.as_ref().map(|_| format!("self.{method}"));
     let effective_method = class_key.as_deref().unwrap_or(&effective_method);

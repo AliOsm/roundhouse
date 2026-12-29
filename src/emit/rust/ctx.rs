@@ -29,6 +29,14 @@ use crate::det::{HashMap, HashSet};
 use crate::expr::Expr;
 use crate::ty::{Param, Ty};
 
+#[derive(Debug, Default, Clone)]
+pub struct GenericClass {
+    /// Singleton methods sharing Rust's namespace with an instance method.
+    pub aliases: HashMap<String, String>,
+    /// Declared result before substituting the receiver's type arguments.
+    pub results: HashMap<String, std::sync::Arc<Ty>>,
+}
+
 /// Emit-pipeline state. Built once per `rust::emit` call (in
 /// `collect_global_class_methods`) after every category of
 /// `LibraryClass` has been assembled. Holds the cross-LC dispatch
@@ -43,9 +51,7 @@ use crate::ty::{Param, Ty};
 /// boundary via save-restore.
 #[derive(Debug, Default)]
 pub struct EmitCtx {
-    /// Generic declarations, with aliases for singleton methods sharing
-    /// the Rust inherent-method namespace with an instance method.
-    pub generic_classes: HashMap<String, HashMap<String, String>>,
+    pub generic_classes: HashMap<String, GenericClass>,
     pub generic_hash_keys: HashSet<(crate::ident::ClassId, usize)>,
     pub generic_hash_defaults: HashSet<(crate::ident::ClassId, usize)>,
     pub enclosing_class: RefCell<String>,
@@ -251,8 +257,8 @@ impl EmitCtx {
         for (class, methods) in &self.global_instance_methods {
             out.global_instance_methods.entry(class.clone()).or_insert_with(|| methods.clone());
         }
-        for (class, aliases) in &self.generic_classes {
-            out.generic_classes.entry(class.clone()).or_insert_with(|| aliases.clone());
+        for (class, info) in &self.generic_classes {
+            out.generic_classes.entry(class.clone()).or_insert_with(|| info.clone());
         }
         out.generic_hash_keys.extend(self.generic_hash_keys.iter().cloned());
         out.generic_hash_defaults.extend(self.generic_hash_defaults.iter().cloned());

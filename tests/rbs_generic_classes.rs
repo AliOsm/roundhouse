@@ -221,6 +221,21 @@ end
 class Slots
   def initialize(x); @x=x; @items=[x]; @labels={"x"=>x}; @marker=0; end
   def marker; @marker; end
+  def nested_choice(x,y,outer,inner)
+    if outer
+      if inner; x=y; @marker=9; end
+      [x]
+    else
+      [x]
+    end
+  end
+  def choose(x,y,flag)
+    if flag
+      x=y
+      @marker=9
+    end
+    [x]
+  end
   def branch_values(x,y,z,flag)
     if flag; x=y; else; x=z; end
     @marker=9
@@ -240,6 +255,8 @@ end
 class Table
   def initialize(h); @h=h; end
   def read(k); @h[k]; end
+  def wrap(x); Slots.new(x); end
+  def self.unwrap(t); t.wrap(42).single; end
   def self.fetch(k); Table.new({"a"=>42,"b"=>nil}).read(k); end
   def missing(x); x.nil?; end
   def self.absent(k)
@@ -247,6 +264,15 @@ class Table
     t.missing(t.read(k))
   end
   def self.reboxed(k); Slots.new(Table.new({"a"=>42,"b"=>nil}).read(k)).single; end
+end
+class StoredSlots
+  def initialize(slots); @items=slots.items; @labels=slots.labels; end
+end
+class GuardedSlot
+  def initialize; @x=nil; end
+  def relay(x,y); x=y; return if x.nil?; @x=x; end
+  def guarded(x,y); return if y.nil?; x=y; return if x.nil?; @x=x; end
+  def missing; @x.nil?; end
 end
 class ForwardBox
   def self.wrap(t, k); ForwardBox.new(t.read(k)); end
@@ -279,6 +305,8 @@ class Slots[T]
   def initialize: (T x) -> void
   def items: () -> Array[T?]
   def marker: () -> Integer
+  def nested_choice: (T x, T y, bool outer, bool inner) -> Array[T]
+  def choose: (T x, T y, bool flag) -> Array[T]
   def branch_values: (T x, T y, T z, bool flag) -> Array[T]
   def labels: () -> Hash[String,T?]
   def copies: (T v) -> Hash[String,T]
@@ -292,10 +320,22 @@ end
 class Table[V]
   def initialize: (Hash[String,V] h) -> void
   def read: (String k) -> V?
+  def wrap: (V? x) -> Slots[V?]
+  def self.unwrap: (Table[Integer?] t) -> Integer?
   def self.fetch: (String k) -> Integer?
   def missing: (V? x) -> bool
   def self.absent: (String k) -> bool
   def self.reboxed: (String k) -> Integer?
+end
+class StoredSlots
+  def initialize: (Slots[Integer?] slots) -> void
+end
+class GuardedSlot[T]
+  @x: T?
+  def initialize: () -> void
+  def relay: (T? x, T? y) -> void
+  def guarded: (T? x, T? y) -> void
+  def missing: () -> bool
 end
 class ForwardBox[T]
   def self.wrap: (Table[Integer?] t, String k) -> ForwardBox[Integer]
@@ -391,6 +431,7 @@ fn app_calls(target: roundhouse::project::BuildTarget) -> String {
         if name == "IndexBox" {
             ruby += "
  def merge(extra); extra; end
+ def read(key); @item[key]; end
  def echo(item); item; end
  def self.merge; 7; end
  def self.other; 8; end
@@ -402,6 +443,7 @@ fn app_calls(target: roundhouse::project::BuildTarget) -> String {
 ";
             rbs += "
  def merge: (Hash[String,T] extra) -> Hash[String,T]
+ def read: (String key) -> T?
  def echo: (T item) -> T
  def self.merge: () -> Integer
  def self.other: () -> Integer
@@ -467,6 +509,13 @@ fn app_calls(target: roundhouse::project::BuildTarget) -> String {
         r#"
 class Article < ActiveRecord::Base
   def self.probe_factory; Twin.make(item: 42).item; end
+  def self.probe_direct_read; IndexBox.new({"a" => 42, "b" => nil}).read("a"); end
+  def self.probe_read_list; [IndexBox.new({"a" => 42, "b" => nil}).read("a")]; end
+  def self.probe_local_read
+    table = IndexBox.new({"a" => 42, "b" => nil})
+    value = table.read("b")
+    value
+  end
   def self.probe_nullable; IndexBox.new({"a" => 1, "b" => nil}).echo(nil); end
   def self.probe_nullable_merge; IndexBox.new({"a" => 1, "b" => nil}).merge({"c" => 2}); end
   def self.probe_string_echo; IndexBox.new({"a" => "x"}).echo("ok"); end
@@ -595,6 +644,12 @@ fn rust_box_runs() {
         "pair.rb",
     ).unwrap();
     rs.push_str(&rust::emit_library_classes(&classes).unwrap());
+    let implicit = parse_library_with_rbs(
+        b"class LateSlot\n def initialize; end\n def relay(x,y); x=y; return if x.nil?; @x=x; end\n def missing; @x == nil; end\n def choose(d); @x == nil ? d : @x; end\n def present(d); @x != nil ? @x : d; end\nend",
+        "class LateSlot[T]\n @x: T?\n def initialize: () -> void\n def relay: (T? x, T? y) -> void\n def missing: () -> bool\n def choose: (T d) -> T\n def present: (T d) -> T\nend",
+        "late_slot.rb",
+    ).unwrap();
+    rs.push_str(&rust::emit_library_classes(&implicit).unwrap());
     let cache = parse_library_with_rbs(
         b"class Cache\n def initialize(data)\n @data = data\n end\n def lookup(key)\n @data[key]\n end\nend",
         "class Cache[K]\n def initialize: (Hash[K, String] data) -> void\n def lookup: (K key) -> String?\nend",
@@ -719,10 +774,38 @@ end
 #[derive(Clone)]
 struct Article { id: i64 }
 fn main() {
-    let mut slots = Slots::new("x".to_owned());
-    assert_eq!(slots.branch_values("x".into(), "y".into(), "z".into(), true), vec!["y"]);
-    assert_eq!(slots.marker(), 9);
-    assert_eq!(slots.branch_values("x".into(), "y".into(), "z".into(), false), vec!["z"]);
+    for (flag, expected) in [(true, "y"), (false, "z")] {
+        let mut slots = Slots::new("x".to_owned());
+        assert_eq!(slots.marker(), 0);
+        assert_eq!(slots.branch_values("x".into(), "y".into(), "z".into(), flag), vec![expected]);
+        assert_eq!(slots.marker(), 9);
+        let mut probe = Slots::new(0_i64);
+        assert_eq!(probe.choose(1, 2, flag), vec![if flag { 2 } else { 1 }]);
+        assert_eq!(probe.marker(), if flag { 9 } else { 0 });
+        assert_eq!(probe.nested_choice(1, 2, true, flag), vec![if flag { 2 } else { 1 }]);
+        assert_eq!(probe.nested_choice(1, 2, false, flag), vec![1]);
+    }
+    let mut late = LateSlot::<i64>::new();
+    assert!(late.missing());
+    assert_eq!((late.choose(7), late.present(7)), (7, 7));
+    late.relay(None, Some(2));
+    assert_eq!((late.choose(7), late.present(7)), (2, 2));
+    let mut guarded = GuardedSlot::<i64>::new();
+    guarded.relay(Some(1), None);
+    assert!(guarded.missing());
+    guarded.relay(None, Some(2));
+    assert!(!guarded.missing());
+    assert_eq!(guarded.x, Some(2));
+    guarded.guarded(None, Some(3));
+    guarded.guarded(Some(4), None);
+    assert_eq!(guarded.x, Some(3));
+    let stored = StoredSlots::new(Slots::new(Some(42_i64)));
+    assert_eq!(stored.items, vec![Some(Some(42))]);
+    assert_eq!(stored.labels["x"], Some(Some(42)));
+    assert_eq!(probe_read_list(), vec![Some(42_i64)]);
+    assert_eq!(probe_direct_read(), Some(42_i64));
+    assert_eq!(probe_local_read(), None::<i64>);
+    let slots = Slots::new("x".to_owned());
     assert_eq!(slots.items(), vec![Some("x".to_owned())]);
     assert_eq!(slots.labels()["x"].as_deref(), Some("x"));
     assert_eq!(slots.values(), vec!["x"]);
@@ -738,6 +821,7 @@ fn main() {
         assert_eq!(ForwardBox::wrap(table, key).value(), expected);
         assert_eq!(ForwardBox::read_or(key), expected.unwrap_or(0));
     }
+    assert_eq!(Table::unwrap(Table::new(Default::default())), Some(42));
     let mut slot = ForwardBox::new(Some(1_i64));
     slot.put_present(Some(2));
     slot.put_present(None);
@@ -916,10 +1000,29 @@ fun main() {
     check(probeFactory() == 42L)
     check(Bag(42L).items() == listOf(null))
     check(Bag(42L).map() == mapOf("x" to null))
+    for ((flag, expected) in mapOf(true to "y", false to "z")) {
+        val slots = Slots("x")
+        check(slots.marker() == 0L)
+        check(slots.branchValues("x", "y", "z", flag) == listOf(expected))
+        check(slots.marker() == 9L)
+        val probe = Slots(0L)
+        check(probe.choose(1L, 2L, flag) == listOf(if (flag) 2L else 1L))
+        check(probe.marker() == if (flag) 9L else 0L)
+        check(probe.nestedChoice(1L, 2L, true, flag) == listOf(if (flag) 2L else 1L))
+        check(probe.nestedChoice(1L, 2L, false, flag) == listOf(1L))
+    }
+    val guarded = GuardedSlot<Long>()
+    guarded.relay(1L, null)
+    check(guarded.missing())
+    guarded.relay(null, 2L)
+    check(!guarded.missing() && guarded.x == 2L)
+    guarded.guarded(null, 3L)
+    guarded.guarded(4L, null)
+    check(guarded.x == 3L)
+    check(probeReadList() == listOf(42L))
+    check(probeDirectRead() == 42L)
+    check(probeLocalRead() == null)
     val slots = Slots("x")
-    check(slots.branchValues("x", "y", "z", true) == listOf("y"))
-    check(slots.marker() == 9L)
-    check(slots.branchValues("x", "y", "z", false) == listOf("z"))
     check(slots.items() == listOf("x"))
     check(slots.labels()["x"] == "x")
     check(slots.values() == listOf("x"))
@@ -934,6 +1037,7 @@ fun main() {
         check(ForwardBox.wrap(table, key).value() == expected)
         check(ForwardBox.readOr(key) == (expected ?: 0L))
     }
+    check(Table.unwrap(Table(mutableMapOf())) == 42L)
     val slot = ForwardBox(1L)
     slot.putPresent(2L)
     slot.putPresent(null)
@@ -1494,6 +1598,8 @@ end
 fn rust_rejects_nil_checks_after_writing_an_unconstrained_parameter() {
     for (writer, sig) in [
         ("def put(x); @x=x; end", "def put: (T x) -> void"),
+        ("def put(x,h,k); x=h[k]; return if x.nil?; @x=x; end",
+         "def put: (T? x, Hash[String,T] h, String k) -> void"),
         ("def put(x,items); items.each { |x| @x=x }; end", "def put: (Integer? x, Array[T] items) -> void"),
     ] {
         let classes = parse_library_with_rbs(

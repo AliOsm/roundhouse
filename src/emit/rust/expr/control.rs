@@ -185,16 +185,22 @@ pub(super) fn emit_if(cond: &Expr, then_branch: &Expr, else_branch: &Expr) -> St
     // the field stores Option<T>. Match once and keep the fallback lazy.
     if in_return_tail() && !in_constructor()
         && let ExprNode::Send { recv: Some(recv), method, args, block: None, .. } = &*cond.node
-        && method.as_str() == "nil?" && args.is_empty()
+        && super::is_nil_test(method.as_str(), args)
         && let ExprNode::Ivar { name } = &*recv.node
-        && matches!(&*else_branch.node, ExprNode::Ivar { name: read } if read == name)
         && let Some(ret) = current_return_ty()
         && ret.contains_class_param()
         && super::ivar_field_ty(name.as_str()).is_some_and(|ty| super::util::is_option_of(&ty, &ret))
     {
-        let field = super::util::escape_rust_keyword(name.as_str());
-        let fallback = with_declared_vars_scope(|| emit_expr_tail(then_branch));
-        return format!("match self.{field}.clone() {{ Some(value) => value, None => {{ {fallback} }} }}");
+        let (present, absent) = if method.as_str() == "!=" {
+            (then_branch, else_branch)
+        } else {
+            (else_branch, then_branch)
+        };
+        if matches!(&*present.node, ExprNode::Ivar { name: read } if read == name) {
+            let field = super::util::escape_rust_keyword(name.as_str());
+            let fallback = with_declared_vars_scope(|| emit_expr_tail(absent));
+            return format!("match self.{field}.clone() {{ Some(value) => value, None => {{ {fallback} }} }}");
+        }
     }
     // Per-branch DECLARED_VARS scope: each branch's body is a separate
     // Rust scope, so a `let json = X` in one branch doesn't carry the
