@@ -88,11 +88,11 @@ pub fn apply_bare_model_saves_for(app: &mut App, bang_save_after_validation: boo
         if !lc.is_module
             || !included.contains(&lc.name)
             || elsewhere.contains(&lc.name)
-            || lc.methods.iter().any(|m| matches!(m.name.as_str(), "save" | "save!"))
+            || lc.methods().any(|m| matches!(m.name.as_str(), "save" | "save!"))
         {
             continue;
         }
-        for method in lc.methods.iter_mut().filter(|m| matches!(m.receiver, crate::dialect::MethodReceiver::Instance)) {
+        for method in lc.methods_mut().filter(|m| matches!(m.receiver, crate::dialect::MethodReceiver::Instance)) {
             rewrite_bare(&mut method.body, bang_save_after_validation);
         }
     }

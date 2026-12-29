@@ -322,6 +322,7 @@ mod tests {
             as_interface: None,
             scope: None,
             extension: Vec::new(),
+                callbacks: Vec::new(),
             primary_key: None,
             inverse_of: None,
         }

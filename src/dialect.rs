@@ -518,6 +518,22 @@ pub enum CounterCache {
     Column(Symbol),
 }
 
+/// One `before_add:`, `after_add:`, `before_remove:` or `after_remove:` option of a has_many.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AssociationCallback {
+    pub kind: Symbol,
+    /// In their order; `None` when one of them is a form no target expands.
+    pub handlers: Option<Vec<AssociationCallbackHandler>>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum AssociationCallbackHandler {
+    Method(Symbol),
+    /// `->(owner, record) { … }`, its body as source: it closes over nothing, so a method of the owner's can hold it.
+    Proc { owner: String, record: String, body: String },
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Association {
@@ -629,6 +645,9 @@ pub enum Association {
         /// blockless common case.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         extension: Vec<MethodDef>,
+        /// `before_add:` and its three siblings, as written, for the ruby family to expand (`ingest::has_many_hold`).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        callbacks: Vec<AssociationCallback>,
         /// `primary_key: :source_id` — the OWNER column the foreign key
         /// matches (Rails' `join_primary_key`). `None` means the owner's
         /// own key, `id`. Every reader of this association must go
@@ -1214,6 +1233,27 @@ impl UnsupportedFormal {
     }
 }
 
+impl MethodDef {
+    /// What the name of a definition a later one of its name replaced starts with, then its number and `_`.
+    const REPLACED: &str = "__roundhouse_replaced_";
+
+    /// Names a definition a macro's later one of the name replaced, `number` among those of the call. Every pass
+    /// sees it as a method of its own, and the emit writes the name it had, where the macro defined it.
+    pub fn hide_replaced(&mut self, number: usize) {
+        self.name = Symbol::from(format!("{}{number}_{}", Self::REPLACED, self.name.as_str()));
+    }
+
+    /// The name such a definition had; none for any other method.
+    pub fn replaced_name(&self) -> Option<&str> {
+        self.name.as_str().strip_prefix(Self::REPLACED)?.split_once('_').map(|(_, name)| name)
+    }
+
+    /// The name a call that runs while the class loads may reach it by: that of a replaced definition is the one it had.
+    pub fn load_time_name(&self) -> &str {
+        self.replaced_name().unwrap_or(self.name.as_str())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MethodDef {
     pub name: Symbol,
@@ -1352,12 +1392,6 @@ pub struct LibraryClass {
     /// too (`LibraryClass::calls`), and the includes (`LibraryClass::includes`).
     #[serde(default, skip_serializing_if = "crate::class_body::ClassBody::is_empty")]
     pub ran: crate::class_body::ClassBody,
-    /// All instance + class methods in the class. `attr_reader` /
-    /// `attr_writer` / `attr_accessor` are lowered to synthetic
-    /// `MethodDef`s at ingest time (not preserved as attr declarations
-    /// — surface form is sacrificed for downstream uniformity per the
-    /// lowerer-first architecture).
-    pub methods: Vec<MethodDef>,
     /// Schema columns this class stores that the DB declares NULLABLE.
     /// The slot types already say `Union{[T, Nil]}`, but that shape is
     /// not by itself a column: a framework slot like Flash's `@notice`
@@ -1401,7 +1435,6 @@ impl LibraryClass {
             is_module: false,
             parent: None,
             parent_span: Span::synthetic(),
-            methods: Vec::new(),
             nullable_columns: Vec::new(),
             unopened_name_segments: Vec::new(),
             origin: None,
@@ -1447,17 +1480,123 @@ impl LibraryClass {
         self.ran.insert_calls(index, calls);
     }
 
+    /// Gives the class another body and keeps its methods, which assigning `ran` would drop. For a class just
+    /// made: what its macros defined would lose its place.
+    pub fn replace_body(&mut self, ran: crate::class_body::ClassBody) {
+        debug_assert!(!self.methods().any(|m| m.replaced_name().is_some()));
+        let methods = self.take_methods();
+        self.ran = ran;
+        self.add_methods(methods);
+    }
+
+    /// The class's methods, in run order.
+    pub fn methods(&self) -> impl DoubleEndedIterator<Item = &MethodDef> + Clone + '_ {
+        self.ran.methods()
+    }
+
+    pub fn methods_mut(&mut self) -> impl DoubleEndedIterator<Item = &mut MethodDef> + '_ {
+        self.ran.methods_mut()
+    }
+
+    /// The body of each method, then the value of each constant.
+    pub fn bodies_mut(&mut self) -> impl Iterator<Item = &mut Expr> + '_ {
+        self.ran.bodies_mut()
+    }
+
+    pub fn has_methods(&self) -> bool {
+        self.methods().next().is_some()
+    }
+
+    pub fn method_count(&self) -> usize {
+        self.methods().count()
+    }
+
+    /// The method at `index` of [`LibraryClass::methods`].
+    pub fn method_at(&self, index: usize) -> &MethodDef {
+        self.methods().nth(index).expect("a method at the index")
+    }
+
+    pub fn method_at_mut(&mut self, index: usize) -> &mut MethodDef {
+        self.methods_mut().nth(index).expect("a method at the index")
+    }
+
+    pub fn add_method(&mut self, method: MethodDef) {
+        self.ran.add_method(method);
+    }
+
+    pub fn add_methods(&mut self, methods: impl IntoIterator<Item = MethodDef>) {
+        self.ran.add_methods(methods);
+    }
+
+    /// See [`ClassBody::add_overridable_methods`].
+    pub fn add_overridable_methods(&mut self, methods: impl IntoIterator<Item = MethodDef>) {
+        self.ran.add_overridable_methods(methods);
+    }
+
+    /// Drops the methods `keep` refuses.
+    pub fn retain_methods(&mut self, mut keep: impl FnMut(&MethodDef) -> bool) {
+        self.ran.extract_methods(|method| !keep(method));
+    }
+
+    /// Removes the methods `taken` picks, and gives them.
+    pub fn extract_methods(&mut self, taken: impl FnMut(&mut MethodDef) -> bool) -> Vec<MethodDef> {
+        self.ran.extract_methods(taken)
+    }
+
+    /// Removes every method, and gives them.
+    pub fn take_methods(&mut self) -> Vec<MethodDef> {
+        self.ran.extract_methods(|_| true)
+    }
+
+    /// The methods of a class given up for them.
+    pub fn into_methods(mut self) -> Vec<MethodDef> {
+        self.take_methods()
+    }
+
+    pub fn set_methods(&mut self, methods: Vec<MethodDef>) {
+        self.take_methods();
+        self.add_methods(methods);
+    }
+
+    /// For what changes the methods as a list.
+    pub fn edit_methods<R>(&mut self, edit: impl FnOnce(&mut Vec<MethodDef>) -> R) -> R {
+        self.ran.edit_methods(edit)
+    }
+
+    /// The class with `methods` added: what a literal ends with.
+    pub fn with_methods(mut self, methods: impl IntoIterator<Item = MethodDef>) -> Self {
+        self.add_methods(methods);
+        self
+    }
+
     /// The class's constants, each a name and its value, in run order.
     pub fn constants(&self) -> impl DoubleEndedIterator<Item = &(Symbol, Expr)> + Clone + '_ {
         self.ran.constants()
     }
 
-    /// The constants the file wrote outside the class (`ExprCold::file_level`),
-    /// then the class's own, each in run order: of one name, the last is the
-    /// one the class's code finds.
-    pub fn constants_own_last(&self) -> impl Iterator<Item = &(Symbol, Expr)> + '_ {
-        let of = |file: bool| self.constants().filter(move |(_, value)| value.cold().file_level == file);
-        of(true).chain(of(false))
+    /// The constants that are the class's own (`Outer::LIMIT`), without the top-level ones it only hosts.
+    pub fn own_constants(&self) -> impl DoubleEndedIterator<Item = &(Symbol, Expr)> + Clone + '_ {
+        self.ran.own_constants()
+    }
+
+    /// The top-level constants (`::LIMIT`) the class only hosts.
+    pub fn hosted_constants(&self) -> impl DoubleEndedIterator<Item = &(Symbol, Expr)> + Clone + '_ {
+        self.ran.hosted_constants()
+    }
+
+    /// Whether `constant`, one of [`LibraryClass::constants`], is a top-level one.
+    pub fn hosts(&self, constant: &(Symbol, Expr)) -> bool {
+        self.hosted_constants().any(|hosted| std::ptr::eq(hosted, constant))
+    }
+
+    /// Each constant's value by the full name Ruby gives it: `Outer::LIMIT` for the class's own, `LIMIT` for a
+    /// top-level one it hosts.
+    pub fn constants_by_full_name(&self) -> impl Iterator<Item = (String, &Expr)> + '_ {
+        self.constants().map(|constant| {
+            let (name, value) = constant;
+            let full = if self.hosts(constant) { name.as_str().to_string() } else { format!("{}::{name}", self.name.0) };
+            (full, value)
+        })
     }
 
     pub fn constants_mut(&mut self) -> impl DoubleEndedIterator<Item = &mut (Symbol, Expr)> + '_ {
@@ -1603,8 +1742,8 @@ impl LibraryClass {
         std::iter::once(self.parent_span)
             .chain(self.include_spans().copied())
             .chain(self.constants().map(|(_, v)| v.span))
-            .chain(self.methods.iter().map(|m| m.name_span))
-            .chain(self.methods.iter().map(|m| m.body.span))
+            .chain(self.methods().map(|m| m.name_span))
+            .chain(self.methods().map(|m| m.body.span))
             .chain(self.ran.variables().map(|e| e.span))
             .chain(self.ran.calls().map(|c| c.span))
             .find(|s| !s.is_synthetic())
@@ -1633,10 +1772,6 @@ impl LibraryClass {
             Some(LibraryClassOrigin::DataDefine { superclass_of, .. }) => superclass_of.as_ref(),
             _ => None,
         }
-    }
-
-    pub(crate) fn data_class_constant(&self, index: usize) -> bool {
-        matches!(&self.origin, Some(LibraryClassOrigin::DataDefine { class_constant_start: Some(start), .. }) if index >= *start)
     }
 
     pub(crate) fn data_constructor_visibility(&self) -> Option<Span> {
@@ -1784,8 +1919,6 @@ pub enum LibraryClassOrigin {
     DataDefine {
         members: Vec<Symbol>,
         span: Span,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        class_constant_start: Option<usize>,
         /// The full path of `X` when this is the generated base of a
         /// `class X < Data.define(:a, :b)`, as `StructSuperclass`'s `owner`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2560,6 +2693,9 @@ pub enum ResourceScope {
     /// Declared inside `collection do … end` — acts on the whole
     /// collection, no id segment (`/photos/search`).
     Collection,
+    /// Declared inside `new do … end` or `on: :new` — acts on a record
+    /// not saved yet, under the resource's `/new` (`/replies/new/preview`).
+    New,
 }
 
 impl ResourceScope {
@@ -3000,7 +3136,7 @@ impl TestModule {
         self.inner_classes
             .iter()
             .filter(|lc| lc.is_module && self.includes.contains(&lc.name))
-            .flat_map(|lc| lc.methods.iter())
+            .flat_map(|lc| lc.methods())
             .filter(|m| m.receiver == MethodReceiver::Instance)
             .map(|m| &m.name)
     }

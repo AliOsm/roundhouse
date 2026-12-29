@@ -36,6 +36,10 @@ pub(super) fn emit_assign(target: &LValue, value: &Expr) -> String {
     } else {
         emit_expr(value)
     };
+    emit_rendered_assign(target, value, rhs)
+}
+
+pub(super) fn emit_rendered_assign(target: &LValue, value: &Expr, rhs: String) -> String {
     match target {
         // `_ = x`: Ruby's discard, which evaluates `x` and keeps nothing.
         // Rust's `_` is a pattern, not a binding (`let mut _` is a

@@ -9,6 +9,43 @@
 
 use crate::ty::Ty;
 
+// Keep traversal in sync with the class-argument erasure in rust_ty.
+pub(super) fn retains_class_args(id: &crate::ident::ClassId) -> bool {
+    let name = id.0.as_str();
+    let short = name.rsplit("::").next().unwrap_or(name);
+    // External and erased declarations keep the original bare type.
+    // Only a class emitted with a binder can accept Rust type arguments.
+    name != "Time" && super::expr::current_emit_ctx()
+        .is_none_or(|ctx| ctx.generic_classes.contains_key(short))
+}
+
+pub(super) fn visit_rendered(ty: &Ty, visit: &mut dyn FnMut(&Ty)) {
+    visit(ty);
+    match ty {
+        Ty::Class { id, args } if retains_class_args(id) =>
+            for t in args { visit_rendered(t, visit); },
+        Ty::Array { elem } => visit_rendered(elem, visit),
+        Ty::Hash { key, value } => {
+            visit_rendered(key, visit);
+            visit_rendered(value, visit);
+        }
+        Ty::Tuple { elems } => for t in elems { visit_rendered(t, visit); },
+        Ty::Union { variants } if !ty.is_stringish() && variants.len() == 2 => {
+            if let (Ty::Nil, other) | (other, Ty::Nil) = (&variants[0], &variants[1]) {
+                visit_rendered(other, visit);
+            }
+        }
+        _ => {}
+    }
+}
+
+pub(super) fn tuple(items: &[String]) -> String {
+    match items {
+        [one] => format!("({one},)"),
+        _ => format!("({})", items.join(", ")),
+    }
+}
+
 pub fn rust_ty(ty: &Ty) -> String {
     match ty {
         Ty::Int => "i64".to_string(),
@@ -45,7 +82,7 @@ pub fn rust_ty(ty: &Ty) -> String {
         ),
         Ty::Tuple { elems } => {
             let parts: Vec<String> = elems.iter().map(rust_ty).collect();
-            format!("({})", parts.join(", "))
+            tuple(&parts)
         }
         Ty::Record { .. } => "serde_json::Value".to_string(),
         Ty::Union { .. } if ty.is_stringish() => "String".to_string(),
@@ -78,7 +115,10 @@ pub fn rust_ty(ty: &Ty) -> String {
             // the import path, not part of the identifier). Matches
             // the Const-emit decision in `expr.rs`.
             let short = name.rsplit("::").next().unwrap_or(name);
-            if args.is_empty() {
+            // The RBS sidecar may apply arguments to a class emitted
+            // without a binder (e.g. unsupported variance). Preserve the
+            // existing bare type for those declarations.
+            if args.is_empty() || !retains_class_args(id) {
                 short.to_string()
             } else {
                 format!("{short}<{}>", args.iter().map(rust_ty).collect::<Vec<_>>().join(", "))

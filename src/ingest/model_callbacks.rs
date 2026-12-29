@@ -396,7 +396,7 @@ pub(super) fn expand_model_callbacks(app: &mut crate::App) {
                     Ok(Some(m)) if diags.is_empty() => {
                         let lc = &mut app.library_classes[i];
                         lc.remove_calls(&consumed);
-                        lc.methods.extend(m.methods().cloned().map(|mut m| {
+                        lc.add_methods(m.methods().cloned().map(|mut m| {
                             m.enclosing_class = Some(name.0.clone());
                             m
                         }));
@@ -453,7 +453,7 @@ fn rewrite_run_callbacks(app: &mut crate::App, runners: &HashMap<ClassId, HashSe
         }
     }
     let named = |m: &crate::dialect::MethodDef| m.name.as_str() == "run_callbacks";
-    let mut own_runner: HashSet<ClassId> = app.library_classes.iter().filter(|c| c.methods.iter().any(named)).map(|c| c.name.clone()).collect();
+    let mut own_runner: HashSet<ClassId> = app.library_classes.iter().filter(|c| c.methods().any(named)).map(|c| c.name.clone()).collect();
     own_runner.extend(app.models.iter().filter(|m| m.methods().any(named)).map(|m| m.name.clone()));
     let mixing: Vec<ClassId> = app
         .models
@@ -466,7 +466,7 @@ fn rewrite_run_callbacks(app: &mut crate::App, runners: &HashMap<ClassId, HashSe
     let own = app
         .library_classes
         .iter()
-        .flat_map(|c| c.methods.iter())
+        .flat_map(|c| c.methods())
         .chain(app.models.iter().flat_map(|m| m.methods()))
         .any(|m| m.name.as_str() == "run_callbacks");
     crate::lower::for_each_owned_hook_body(app, &mut |owner, e| {
@@ -549,11 +549,11 @@ pub(super) fn expand_job_callbacks(app: &mut crate::App) {
                 let (parsed, diags) = super::prism::scope(|| super::library_class::ingest_library_classes(source.as_bytes(), "<callbacks>"));
                 match parsed {
                     Ok(classes) if diags.is_empty() => {
-                        let methods = classes.into_iter().flat_map(|c| c.methods).map(|mut m| {
+                        let methods = classes.into_iter().flat_map(|c| c.into_methods()).map(|mut m| {
                             m.enclosing_class = Some(name.0.clone());
                             m
                         });
-                        app.library_classes[i].methods.extend(methods);
+                        app.library_classes[i].add_methods(methods);
                     }
                     _ => super::survey::record_synthesis_failure("<callbacks>", &format!("enqueue callbacks for `{}`", name.0.as_str()), &diags),
                 }

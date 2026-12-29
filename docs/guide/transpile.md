@@ -21,6 +21,7 @@ native binary.
 
 ```
 roundhouse --target LANG [-o OUT] [INPUT] [--survey] [--allow-unsupported] [--audit]
+           [--query-optimization=on|off]
 ```
 
 - `LANG` — one of `crystal`, `csharp`, `elixir`, `go`, `kotlin`,
@@ -31,6 +32,19 @@ roundhouse --target LANG [-o OUT] [INPUT] [--survey] [--allow-unsupported] [--au
   is created if needed; files are written over an existing one, and
   files a previous run left behind are not removed, so regenerate into
   a clean directory when the app has lost files.
+
+## Compare runtime queries with direct SQL
+
+By default Roundhouse compiles eligible reads directly to SQL. For a
+single Ruby, JRuby or Spinel build, use `--query-optimization=off` to
+send those reads through the runtime Relation instead. For example,
+`Article.where(title: "Ruby").count` stays a chain of method calls.
+This switch leaves schema checks, writes and database adapters in place.
+
+```sh
+roundhouse --target ruby --query-optimization=on -o out/optimized /path/to/app
+roundhouse --target ruby --query-optimization=off -o out/runtime /path/to/app
+```
 
 ## Configuration
 

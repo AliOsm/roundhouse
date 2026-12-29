@@ -92,7 +92,7 @@ pub(super) fn rename_ivars(app: &mut App) {
         }
     }
     let helpers = app.helper_modules.clone();
-    for method in app.library_classes.iter_mut().filter(|lc| helpers.contains(&lc.name)).flat_map(|lc| &mut lc.methods) {
+    for method in app.library_classes.iter_mut().filter(|lc| helpers.contains(&lc.name)).flat_map(|lc| lc.methods_mut()) {
         rename(&mut method.body, &map);
     }
 }

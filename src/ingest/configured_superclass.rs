@@ -25,6 +25,7 @@
 use std::cell::RefCell;
 use std::path::Path;
 
+use crate::class_body::{BodyItem, BodyStatement};
 use crate::App;
 use crate::det::{HashMap, HashSet};
 use crate::dialect::{LibraryClass, MethodDef, MethodReceiver};
@@ -450,7 +451,7 @@ impl<'a> EvalIndex<'a> {
             let mut method_missing_classes: HashSet<&'a str> = HashSet::default();
             for (ci, c) in classes.iter().enumerate() {
                 let cname = c.name.0.as_str();
-                for (mi, m) in c.methods.iter().enumerate() {
+                for (mi, m) in c.methods().enumerate() {
                     let mname = m.name.as_str();
                     by_name.entry(mname).or_default().push((ci, mi));
                     if mname == "method_missing" {
@@ -566,7 +567,7 @@ impl<'a> Eval<'a> {
             .load_hook_extended_macros
             .iter()
             .flat_map(|m| index.by_class.get(m.0.as_str()).into_iter().flatten())
-            .flat_map(|&ci| app.library_classes[ci].methods.iter().map(|d| d.name.as_str().to_string()))
+            .flat_map(|&ci| app.library_classes[ci].methods().map(|d| d.name.as_str().to_string()))
             .collect();
         Eval { classes: &app.library_classes, concern_items: &app.concern_model_items, class_side_spans: &app.concern_class_side_spans, models: &app.models, macro_names, known, heap: Vec::new(), class_ivars: HashMap::default(), unsure: HashMap::default(), written: HashMap::default(), tick: 0, depth: 0, subject: None, inherited_side: Vec::new(), calls: Vec::new(), drawn: Vec::new(), cvars: HashMap::default(), router: RouterState::default(), facts: super::gem_hooks::Facts::of(app), consts: HashMap::default(), evaled: HashMap::default(), singleton_attrs: Vec::new(), passed_over: false, mixed_in: Vec::new(), ancestors: HashMap::default(), hooked: HashSet::default(), side_calls: Vec::new(), helper_methods: Vec::new(), evaled_by: HashSet::default(), omitted: Vec::new(), class_body: Vec::new(), index }
     }
@@ -1102,7 +1103,7 @@ impl<'a> Eval<'a> {
                     self.classes
                         .iter()
                         .filter(|d| d.name.0.as_str() == c)
-                        .flat_map(|d| d.methods.iter())
+                        .flat_map(|d| d.methods())
                         .filter(|m| m.name.as_str() == name && m.receiver == side)
                         .last()
                         .map(|m| (m.clone(), m.enclosing_class.as_ref().map(|s| s.as_str().to_string()).unwrap_or_else(|| c.clone())))
@@ -2488,7 +2489,7 @@ impl<'a> Eval<'a> {
             let mixed = |own: bool| {
                 self.mixed_in.iter().rev().filter(move |(owner, kind, _)| (owner == c) == own && self.descends(c, owner) && *kind == "include").find_map(|(_, _, module)| {
                     self.classes_named(module).rev().find_map(|decl| {
-                        let m = decl.methods.iter().rev().find(|m| {
+                        let m = decl.methods().rev().find(|m| {
                             m.receiver == MethodReceiver::Class && m.name.as_str() == name && self.class_side_spans.contains(&m.name_span)
                         })?;
                         let scope = m.enclosing_class.as_ref().map(|s| s.as_str().to_string()).unwrap_or_else(|| module.clone());
@@ -2538,7 +2539,7 @@ impl<'a> Eval<'a> {
         let decl_indices: &[usize] = self.index.by_class.get(class).map_or(&[], Vec::as_slice);
         for &ci in decl_indices.iter().rev() {
             let c = &self.classes[ci];
-            if let Some((mi, m)) = c.methods.iter().enumerate().rev().find(|(_, m)| m.name.as_str() == name && m.receiver == receiver) {
+            if let Some((mi, m)) = c.methods().enumerate().filter(|(_, m)| m.name.as_str() == name && m.receiver == receiver).last() {
                 let scope = m.enclosing_class.as_ref().map(|s| s.as_str().to_string()).unwrap_or_else(|| class.to_string());
                 return Some((m.clone(), scope, Some((ci, mi))));
             }
@@ -2876,7 +2877,7 @@ impl<'a> Eval<'a> {
             .get(name)
             .map_or(&[][..], Vec::as_slice)
             .iter()
-            .map(move |&(ci, mi)| (&classes[ci], &classes[ci].methods[mi]))
+            .map(move |&(ci, mi)| (&classes[ci], classes[ci].method_at(mi)))
     }
 
     fn method_indices_named(&self, name: &str) -> &[(usize, usize)] {
@@ -2921,7 +2922,7 @@ impl<'a> Eval<'a> {
             .get_or_init(|| {
                 let mut out = HashSet::default();
                 for c in self.classes {
-                    for m in &c.methods {
+                    for m in c.methods() {
                         let (owner, side) = self.owner_tag(c, m);
                         if !self.direct_writes(&m.body, &owner, side, &mut out) {
                             return None;
@@ -3003,7 +3004,7 @@ impl<'a> Eval<'a> {
             return std::rc::Rc::clone(cached);
         }
         let c = &self.classes[ci];
-        let m = &c.methods[mi];
+        let m = c.method_at(mi);
         let (owner, side) = self.owner_tag(c, m);
         let mut tag_set = HashSet::default();
         self.direct_writes(&m.body, &owner, side, &mut tag_set);
@@ -3081,7 +3082,7 @@ impl<'a> Eval<'a> {
         let push_method = |ci: usize, mi: usize, class_ctx: Option<String>, visited: &mut HashSet<(usize, usize)>, work: &mut Vec<(usize, usize, bool, Option<String>)>| {
             if visited.insert((ci, mi)) {
                 let c = &self.classes[ci];
-                let m = &c.methods[mi];
+                let m = c.method_at(mi);
                 let (_, s) = self.owner_tag(c, m);
                 work.push((ci, mi, s, class_ctx));
             }
@@ -3116,7 +3117,7 @@ impl<'a> Eval<'a> {
                         for ancestor in self.ancestry(c) {
                             for &ci in self.index.by_class.get(ancestor.as_str()).map_or(&[][..], Vec::as_slice) {
                                 let decl = &self.classes[ci];
-                                for (mi, m) in decl.methods.iter().enumerate() {
+                                for (mi, m) in decl.methods().enumerate() {
                                     if m.receiver == receiver || decl.is_module {
                                         push_method(ci, mi, Some(ancestor.clone()), &mut visited, &mut work);
                                     }
@@ -3163,7 +3164,7 @@ impl<'a> Eval<'a> {
             match exact {
                 Some((_, _, Some((ci, mi)))) => {
                     let c = &self.classes[ci];
-                    let m = &c.methods[mi];
+                    let m = c.method_at(mi);
                     let at = (!c.is_module || m.receiver == MethodReceiver::Class).then(|| c.name.0.as_str().to_string());
                     push_method(ci, mi, at, &mut visited, &mut work);
                 }
@@ -3186,7 +3187,7 @@ impl<'a> Eval<'a> {
                     });
                     for &(ci, mi) in self.method_indices_named(name) {
                         let c = &self.classes[ci];
-                        let m = &c.methods[mi];
+                        let m = c.method_at(mi);
                         if core.as_ref().is_none_or(|owners| m.receiver == MethodReceiver::Instance && owners.contains(c.name.0.as_str())) {
                             let at = (!c.is_module || m.receiver == MethodReceiver::Class).then(|| c.name.0.as_str().to_string());
                             push_method(ci, mi, at, &mut visited, &mut work);
@@ -3212,7 +3213,7 @@ impl<'a> Eval<'a> {
                             for ancestor in self.ancestry(c) {
                                 for &aci in self.index.by_class.get(ancestor.as_str()).map_or(&[][..], Vec::as_slice) {
                                     let decl = &self.classes[aci];
-                                    for (ami, m) in decl.methods.iter().enumerate() {
+                                    for (ami, m) in decl.methods().enumerate() {
                                         if m.receiver == receiver || decl.is_module {
                                             push_method(aci, ami, Some(ancestor.clone()), &mut visited, &mut work);
                                         }
@@ -3253,7 +3254,7 @@ impl<'a> Eval<'a> {
                 match exact {
                     Some((_, _, Some((tci, tmi)))) => {
                         let c = &self.classes[tci];
-                        let m = &c.methods[tmi];
+                        let m = c.method_at(tmi);
                         let at = (!c.is_module || m.receiver == MethodReceiver::Class).then(|| c.name.0.as_str().to_string());
                         push_method(tci, tmi, at, &mut visited, &mut work);
                     }
@@ -3281,7 +3282,7 @@ impl<'a> Eval<'a> {
                         });
                         for &(tci, tmi) in self.method_indices_named(&call.name) {
                             let c = &self.classes[tci];
-                            let m = &c.methods[tmi];
+                            let m = c.method_at(tmi);
                             if core.as_ref().is_none_or(|owners| m.receiver == MethodReceiver::Instance && owners.contains(c.name.0.as_str())) {
                                 let at = (!c.is_module || m.receiver == MethodReceiver::Class).then(|| c.name.0.as_str().to_string());
                                 push_method(tci, tmi, at, &mut visited, &mut work);
@@ -3924,13 +3925,8 @@ fn substitute_var(e: &mut Expr, name: &Symbol, with: &Expr) {
 /// methods its strings define) becomes the class's own in place of the call. A call that passed a
 /// statement over, or changed anything but that class, stays as it was.
 pub(super) fn expand_load_time_definers(app: &mut App, sources: &[crate::span::SourceFile]) -> Vec<(ClassId, Span)> {
-    struct Expansion {
-        class: usize,
-        call: usize,
-        methods: Vec<MethodDef>,
-        ivars: Vec<Expr>,
-    }
-    let mut found: Vec<Expansion> = Vec::new();
+    // By the class's index and the call's: what it ran.
+    let mut found: HashMap<usize, HashMap<usize, Vec<BodyStatement>>> = HashMap::default();
     let mut carried: Vec<(ClassId, Span)> = Vec::new();
     let mut definers: HashSet<(String, String)> = HashSet::default();
     let mut kept: HashSet<(String, String)> = HashSet::default();
@@ -3961,7 +3957,7 @@ pub(super) fn expand_load_time_definers(app: &mut App, sources: &[crate::span::S
                     .get(target.as_str())
                     .into_iter()
                     .flatten()
-                    .flat_map(|&ci| app.library_classes[ci].methods.iter())
+                    .flat_map(|&ci| app.library_classes[ci].methods())
                     .find(|m| m.receiver == MethodReceiver::Class && m.name == *method)
                 else {
                     continue;
@@ -3999,7 +3995,10 @@ pub(super) fn expand_load_time_definers(app: &mut App, sources: &[crate::span::S
                         if in_class_methods {
                             carried.extend(methods.iter().map(|m| (lc.name.clone(), m.name_span)));
                         }
-                        found.push(Expansion { class: i, call: j, methods, ivars })
+                        let methods = methods.into_iter().map(|m| BodyItem::Method(Box::new(m), None));
+                        let run = methods.chain(ivars.into_iter().map(BodyItem::Variable));
+                        let run = run.map(|item| BodyStatement { item, at: call.span.start }).collect();
+                        found.entry(i).or_default().insert(j, run);
                     }
                     None => {
                         kept.insert(key);
@@ -4008,12 +4007,8 @@ pub(super) fn expand_load_time_definers(app: &mut App, sources: &[crate::span::S
             }
         }
     }
-    found.sort_by(|a, b| (b.class, b.call).cmp(&(a.class, a.call)));
-    for e in found {
-        let lc = &mut app.library_classes[e.class];
-        lc.remove_calls(&[e.call]);
-        lc.methods.extend(e.methods);
-        e.ivars.into_iter().for_each(|write| lc.ran.take(write));
+    for (class, ran) in found {
+        app.library_classes[class].ran.replace_calls(ran);
     }
     // Not the definer's own body once no call is left to run it: it is never reached.
     for (owner, name) in definers.iter().filter(|k| !kept.contains(*k)) {
@@ -4036,14 +4031,14 @@ pub(super) fn expand_load_time_definers(app: &mut App, sources: &[crate::span::S
         };
         let called = app.library_classes.iter().any(|lc| {
             let own = lc.name.0.as_str() == owner.as_str();
-            lc.methods.iter().filter(|m| !(own && m.receiver == MethodReceiver::Class && m.name.as_str() == name.as_str())).any(|m| calls_it(&m.body, own))
+            lc.methods().filter(|m| !(own && m.receiver == MethodReceiver::Class && m.name.as_str() == name.as_str())).any(|m| calls_it(&m.body, own))
                 || lc.calls().any(|c| calls_it(c, own))
         }) || app.models.iter().any(|m| m.methods().any(|d| calls_it(&d.body, false)));
         if called {
             continue;
         }
         for lc in app.library_classes.iter_mut().filter(|lc| lc.name.0.as_str() == owner.as_str()) {
-            for m in lc.methods.iter_mut().filter(|m| m.receiver == MethodReceiver::Class && m.name.as_str() == name.as_str()) {
+            for m in lc.methods_mut().filter(|m| m.receiver == MethodReceiver::Class && m.name.as_str() == name.as_str()) {
                 fn unreached(e: &mut Expr) {
                     e.decisions |= crate::expr::UNCALLED_DEFINER;
                     e.node.for_each_child_mut(&mut unreached);
@@ -4065,7 +4060,7 @@ pub(super) fn expand_model_mixin_macros<V: Vfs + ?Sized>(vfs: &V, dir: &Path, ge
         .load_hook_extended_macros
         .iter()
         .flat_map(|m| app.library_classes.iter().filter(move |c| c.name == *m))
-        .flat_map(|c| c.methods.iter().filter(|d| d.receiver == MethodReceiver::Instance).map(move |d| (c.name.0.to_string(), d.clone())))
+        .flat_map(|c| c.methods().filter(|d| d.receiver == MethodReceiver::Instance).map(move |d| (c.name.0.to_string(), d.clone())))
         .collect();
     if macros.is_empty() {
         return;
@@ -4167,7 +4162,7 @@ pub(super) fn expand_model_mixin_macros<V: Vfs + ?Sized>(vfs: &V, dir: &Path, ge
             }
             let mut includes = Vec::new();
             // Not a module whose `included` hook ran here and that has no instance surface of its own (devise's `Devise::Orm`): what the hook included stands for it.
-            let surfaceless = |m: &str| app.library_classes.iter().filter(|c| c.name.0.as_str() == m).all(|c| c.methods.iter().all(|d| d.receiver == MethodReceiver::Class) && !c.has_includes())
+            let surfaceless = |m: &str| app.library_classes.iter().filter(|c| c.name.0.as_str() == m).all(|c| c.methods().all(|d| d.receiver == MethodReceiver::Class) && !c.has_includes())
                 && !app.concern_model_items.contains_key(&ClassId(Symbol::from(m)));
             let mut extends = false;
             for (_, kind, module) in &eval.mixed_in[mixed_before..] {
@@ -4369,7 +4364,7 @@ pub(super) fn expand_model_mixin_macros<V: Vfs + ?Sized>(vfs: &V, dir: &Path, ge
         if elsewhere {
             continue;
         }
-        let hooks = app.library_classes.iter().filter(|c| c.name == id).flat_map(|c| c.methods.iter()).filter(|d| d.receiver == MethodReceiver::Class && d.name.as_str() == "included");
+        let hooks = app.library_classes.iter().filter(|c| c.name == id).flat_map(|c| c.methods()).filter(|d| d.receiver == MethodReceiver::Class && d.name.as_str() == "included");
         let spans: Vec<Span> = hooks.map(|d| d.name_span).collect();
         app.modelled_included_hooks.extend(spans);
     }
@@ -4386,7 +4381,7 @@ pub(super) fn expand_model_mixin_macros<V: Vfs + ?Sized>(vfs: &V, dir: &Path, ge
                 hit
             })
         }) || app.library_classes.iter().any(|lc| {
-            lc.methods.iter().filter(|d| d.name.as_str() != name).any(|d| {
+            lc.methods().filter(|d| d.name.as_str() != name).any(|d| {
                 let mut hit = false;
                 visit(&d.body, &mut |e| if let ExprNode::Send { method, .. } = &*e.node && method.as_str() == name { hit = true; });
                 hit
@@ -4397,7 +4392,7 @@ pub(super) fn expand_model_mixin_macros<V: Vfs + ?Sized>(vfs: &V, dir: &Path, ge
         }
         let owners: Vec<ClassId> = app.load_hook_extended_macros.clone();
         for lc in app.library_classes.iter_mut().filter(|lc| owners.contains(&lc.name)) {
-            for m in lc.methods.iter_mut().filter(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == name) {
+            for m in lc.methods_mut().filter(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == name) {
                 fn unreached(e: &mut Expr) {
                     e.decisions |= crate::expr::UNCALLED_DEFINER;
                     e.node.for_each_child_mut(&mut unreached);
@@ -4422,7 +4417,7 @@ pub(super) fn expand_boot_base_mixins(app: &mut App) {
         let ExprNode::Send { recv: Some(recv), method, block: None, .. } = &*stmt.node else { continue };
         let ExprNode::Const { path } = &*recv.node else { continue };
         let class = path.iter().map(|p| p.as_str()).filter(|p| !p.is_empty()).collect::<Vec<_>>().join("::");
-        let Some(def) = app.library_classes.iter().filter(|c| c.name.0.as_str() == class).flat_map(|c| c.methods.iter()).find(|m| m.receiver == MethodReceiver::Class && m.name == *method) else { continue };
+        let Some(def) = app.library_classes.iter().filter(|c| c.name.0.as_str() == class).flat_map(|c| c.methods()).find(|m| m.receiver == MethodReceiver::Class && m.name == *method) else { continue };
         let mut loads = false;
         visit(&def.body, &mut |e| if let ExprNode::Send { method, .. } = &*e.node && method.as_str() == "on_load" { loads = true; });
         if !loads {
@@ -4471,7 +4466,7 @@ pub(super) fn expand_boot_base_mixins(app: &mut App) {
             continue;
         }
         for lc in app.library_classes.iter_mut().filter(|lc| lc.name.0.as_str() == class) {
-            for m in lc.methods.iter_mut().filter(|m| m.receiver == MethodReceiver::Class && m.name.as_str() == method) {
+            for m in lc.methods_mut().filter(|m| m.receiver == MethodReceiver::Class && m.name.as_str() == method) {
                 fn unreached(e: &mut Expr) {
                     e.decisions |= crate::expr::UNCALLED_DEFINER;
                     e.node.for_each_child_mut(&mut unreached);
@@ -4917,14 +4912,14 @@ mod tests {
         .collect();
         let app = crate::ingest::ingest_app_from_tree(tree).expect("ingest");
         let eval = Eval::new(&app);
-        let mut names: Vec<&str> = app.library_classes.iter().flat_map(|c| c.methods.iter().map(|m| m.name.as_str())).collect();
+        let mut names: Vec<&str> = app.library_classes.iter().flat_map(|c| c.methods().map(|m| m.name.as_str())).collect();
         names.push("absent");
         assert!(names.iter().filter(|n| **n == "run").count() >= 4, "{names:?}");
         for name in names {
             let scanned: Vec<(&str, usize)> = app
                 .library_classes
                 .iter()
-                .flat_map(|c| c.methods.iter().filter(|m| m.name.as_str() == name).map(move |m| (c.name.0.as_str(), m.body.span.start as usize)))
+                .flat_map(|c| c.methods().filter(|m| m.name.as_str() == name).map(move |m| (c.name.0.as_str(), m.body.span.start as usize)))
                 .collect();
             let indexed: Vec<(&str, usize)> = eval.methods_named(name).map(|(c, m)| (c.name.0.as_str(), m.body.span.start as usize)).collect();
             assert_eq!(indexed, scanned, "{name}");
@@ -4952,7 +4947,7 @@ mod tests {
         let shared_span = crate::span::Span::synthetic();
         for c in &mut app.library_classes {
             if matches!(c.name.0.as_str(), "Alpha" | "Beta") {
-                for m in &mut c.methods {
+                for m in c.methods_mut() {
                     if m.name.as_str() == "flag=" {
                         m.body.span = shared_span;
                     }

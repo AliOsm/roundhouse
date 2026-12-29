@@ -166,7 +166,7 @@ pub fn build_registry(
             .next()
             .unwrap_or(class.name.0.as_str());
         let class_name = Symbol::from(bare);
-        for method in &class.methods {
+        for method in class.methods() {
             let sig = signature_from_method(method);
             reg.methods.entry(method.name.clone()).or_insert(sig.clone());
             reg.class_methods
@@ -199,7 +199,7 @@ pub fn build_registry(
 /// `def self.*` runtime methods (router.rb, view_helpers.rb's
 /// module-level helpers) that the runtime loader's Library-mode
 /// transform closure doesn't see.
-pub fn build_registry_from_methods(methods: &[MethodDef]) -> CallableRegistry {
+pub fn build_registry_from_methods<'a>(methods: impl IntoIterator<Item = &'a MethodDef>) -> CallableRegistry {
     let mut reg = CallableRegistry::new();
     for method in methods {
         let sig = signature_from_method(method);
@@ -286,7 +286,7 @@ fn register_hand_written_runtime(_reg: &mut CallableRegistry) {
 pub fn color_classes(classes: &mut [LibraryClass], registry: &CallableRegistry) -> usize {
     let mut annotated = 0;
     for class in classes.iter_mut() {
-        for method in class.methods.iter_mut() {
+        for method in class.methods_mut() {
             annotated += color_method(method, registry);
         }
     }
@@ -304,6 +304,16 @@ pub fn color_classes(classes: &mut [LibraryClass], registry: &CallableRegistry) 
 /// literals (`def name; "x"; end` shape) the same as an explicit
 /// `Return { value: lit }`.
 pub fn color_method(method: &mut MethodDef, registry: &CallableRegistry) -> usize {
+    color_method_with_owned_locals(method, registry, Default::default())
+}
+
+/// A mutable local shadowing a borrowed parameter needs the same
+/// ownership on its initializer and every subsequent assignment arm.
+pub(in crate::emit::rust) fn color_method_with_owned_locals(
+    method: &mut MethodDef,
+    registry: &CallableRegistry,
+    owned_init_vars: crate::det::HashSet<Symbol>,
+) -> usize {
     let return_color = registry
         .sig_for_method(&method.name)
         .and_then(|s| s.return_str_color);
@@ -311,7 +321,8 @@ pub fn color_method(method: &mut MethodDef, registry: &CallableRegistry) -> usiz
         registry,
         return_color,
         owned_str_locals: crate::det::HashSet::default(),
-        owned_init_vars: crate::det::HashSet::default(),
+        owned_init_vars,
+        in_loop: false,
     };
     let expect = return_color.map_or(ParentExpect::None, ParentExpect::Color);
     walk(&mut method.body, expect, &mut ctx)
@@ -323,6 +334,7 @@ pub fn color_method(method: &mut MethodDef, registry: &CallableRegistry) -> usiz
 /// (If, BoolOp, Case) can propagate the same expectation into
 /// each arm.
 struct WalkCtx<'a> {
+    in_loop: bool,
     registry: &'a CallableRegistry,
     return_color: Option<StrColor>,
     /// Local Vars known to be bound to owned `String` (via a Seq-level
@@ -353,10 +365,18 @@ struct WalkCtx<'a> {
 enum ParentExpect {
     None,
     Color(StrColor),
+    BorrowedArm,
 }
 
 fn walk(e: &mut Expr, expect: ParentExpect, ctx: &mut WalkCtx<'_>) -> usize {
     let mut count = 0;
+    // Ownership is decided after last-use analysis for mutable parameters.
+    // Even a single read in the loop can consume the String on iteration one.
+    if ctx.in_loop && let ExprNode::Var { name, .. } = &*e.node
+        && ctx.owned_str_locals.contains(name)
+    {
+        e.decisions |= super::bits::CLONE_AT;
+    }
     // Annotate THIS node first (if it's string-typed and there's an
     // expectation that differs from what we'll produce), then recurse
     // with appropriate per-child expectations.
@@ -368,7 +388,15 @@ fn walk(e: &mut Expr, expect: ParentExpect, ctx: &mut WalkCtx<'_>) -> usize {
     // method name alone tells us the result will emit as `String`.
     if is_str_ty(e.ty.as_ref()) || is_known_str_send(e) {
         let producer = producer_color_with_locals(e, &ctx.owned_str_locals);
-        if let (Some(producer), ParentExpect::Color(consumer)) = (producer, expect) {
+        // A temporary clone in a branch would be dropped before the
+        // enclosing call uses it. Direct arguments live through the call.
+        let consumer = if matches!(expect, ParentExpect::BorrowedArm) {
+            if matches!(&*e.node, ExprNode::Var { .. }) && producer == Some(StrColor::Owned) {
+                e.decisions &= !super::bits::CLONE_AT;
+            }
+            ParentExpect::Color(StrColor::Borrowed)
+        } else { expect };
+        if let (Some(producer), ParentExpect::Color(consumer)) = (producer, consumer) {
             if let Some(c) = coercion_for(producer, consumer) {
                 // Stage 2 of #22: stamp `STR_TO_OWNED` / `STR_BORROW`
                 // bits in place of the legacy `Expr.str_coercion`
@@ -506,6 +534,12 @@ fn producer_color(e: &Expr) -> Option<StrColor> {
 /// get their own per-position expectation (callee param color for
 /// args; None elsewhere).
 fn walk_children(e: &mut Expr, tail_expect: ParentExpect, ctx: &mut WalkCtx<'_>) -> usize {
+    // A borrow forwarded to a value-producing child must survive that
+    // child's scope. A direct argument instead gets its own expectation.
+    let tail_expect = match tail_expect {
+        ParentExpect::Color(StrColor::Borrowed) => ParentExpect::BorrowedArm,
+        other => other,
+    };
     let mut count = 0;
     match e.node.as_mut() {
         ExprNode::Send { recv, args, block, method, .. } => {
@@ -693,7 +727,7 @@ fn walk_children(e: &mut Expr, tail_expect: ParentExpect, ctx: &mut WalkCtx<'_>)
             // type-mismatch error.
             count += walk(cond, ParentExpect::None, ctx);
             let branch_expect = match tail_expect {
-                ParentExpect::Color(_) => tail_expect,
+                ParentExpect::Color(_) | ParentExpect::BorrowedArm => tail_expect,
                 ParentExpect::None => {
                     unify_branches_expect(then_branch, else_branch, &ctx.owned_str_locals)
                 }
@@ -701,11 +735,16 @@ fn walk_children(e: &mut Expr, tail_expect: ParentExpect, ctx: &mut WalkCtx<'_>)
             count += walk(then_branch, branch_expect, ctx);
             count += walk(else_branch, branch_expect, ctx);
         }
-        ExprNode::BoolOp { left, right, .. } => {
-            // `a || b` evaluates to whichever side short-circuits;
-            // both produce the value, so both inherit the expectation.
+        ExprNode::BoolOp { op, left, right, .. } => {
             count += walk(left, tail_expect, ctx);
-            count += walk(right, tail_expect, ctx);
+            // Option<String>::unwrap_or takes an owned fallback even
+            // when the enclosing call only borrows its result.
+            let fallback = if matches!(op, crate::expr::BoolOpKind::Or)
+                && left.ty.as_ref().is_some_and(|ty| ty != ty.peel_nilable() && ty.peel_nilable().is_stringish())
+            {
+                ParentExpect::Color(StrColor::Owned)
+            } else { tail_expect };
+            count += walk(right, fallback, ctx);
         }
         ExprNode::StringInterp { parts } => {
             for part in parts.iter_mut() {
@@ -777,8 +816,10 @@ fn walk_children(e: &mut Expr, tail_expect: ParentExpect, ctx: &mut WalkCtx<'_>)
             });
         }
         ExprNode::While { cond, body, .. } => {
+            let outer = std::mem::replace(&mut ctx.in_loop, true);
             count += walk(cond, ParentExpect::None, ctx);
             count += walk(body, ParentExpect::None, ctx);
+            ctx.in_loop = outer;
         }
         ExprNode::Range { begin, end, .. } => {
             if let Some(b) = begin {
@@ -1070,9 +1111,8 @@ mod tests {
 
     fn class(name: &str, methods: Vec<MethodDef>) -> LibraryClass {
         LibraryClass {
-            methods,
             ..LibraryClass::new(ClassId(Symbol::from(name)))
-        }
+        }.with_methods(methods)
     }
 
     fn method(name: &str, params: Vec<&str>, signature: Ty, body: Expr) -> MethodDef {

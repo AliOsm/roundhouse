@@ -72,7 +72,7 @@ fn collect_surfaces(
             continue;
         };
         let occupied = surfaces.entry(class.name.clone()).or_default();
-        for method in &class.methods {
+        for method in class.methods() {
             if !is_source_method(model, method) {
                 occupied.insert(method.name.clone());
             }
@@ -162,8 +162,7 @@ pub(crate) fn observe_analyzed(
         for class in &mut generated {
             if let Some(model) = models.get(&class.name) {
                 class
-                    .methods
-                    .retain(|method| !is_source_method(model, method));
+                    .retain_methods(|method| !is_source_method(model, method));
             }
         }
         crate::emit::ruby::apply_model_lowering(&mut generated, analyzed);
@@ -484,8 +483,7 @@ mod tests {
                     .iter()
                     .find(|c| c.name.0.as_str() == owner)
                     .unwrap()
-                    .methods
-                    .iter()
+                    .methods()
                     .find(|m| m.name.as_str() == name)
                     .unwrap()
                     .clone()

@@ -327,6 +327,9 @@ pub struct App {
     /// Empty when the app ships no `sig/` directory.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub rbs_signatures: HashMap<ClassId, HashMap<Symbol, Ty>>,
+    /// Declared instance storage for supported generic classes.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub rbs_generic_ivars: crate::rbs::IvarTable,
     /// How the `sig/` sidecars and inline signatures behind
     /// `rbs_signatures` spelled each class name (`crate::rbs::Spellings`).
     /// Provenance only: the Ruby RBS writer reads it to keep a declared
@@ -1121,6 +1124,11 @@ pub struct App {
     /// sets `config.action_view.remove_hidden_field_autocomplete = false`). Off, the runtime's default, is 8.1's.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hidden_field_autocomplete: bool,
+    /// Rails wraps every `ActiveSupport::TestCase` example in `Rails.application.executor`
+    /// (enabling the ActiveRecord query cache across the test): on when `config.load_defaults`
+    /// is 7.0 or later, unless `config.active_support.executor_around_test_case = false`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub executor_around_test_case: bool,
     /// `ActiveJob::Base.retry_jitter`, app-wide: 0.15 when
     /// `config.load_defaults` is 6.1 or later, else 0.0, unless
     /// `config.active_job.retry_jitter = <number>` sets it (application,
@@ -1533,7 +1541,7 @@ impl App {
         }
         for lc in &self.library_classes {
             if lc.name.0.as_str() == name {
-                if let Some(lit) = explicit_model_name_of_methods(lc.methods.iter()) {
+                if let Some(lit) = explicit_model_name_of_methods(lc.methods()) {
                     return Some(lit);
                 }
             }
@@ -1851,6 +1859,7 @@ impl App {
             vite_manifest: None,
             stylesheets: Vec::new(),
             rbs_signatures: HashMap::default(),
+            rbs_generic_ivars: HashMap::default(),
             rbs_spellings: HashMap::default(),
             rbs_instance_methods: HashMap::default(),
             rbs_includes: HashMap::default(),
@@ -1966,6 +1975,7 @@ impl App {
             sources: Vec::new(),
             wrap_parameters_by_default: false,
             hidden_field_autocomplete: false,
+            executor_around_test_case: false,
             active_job_retry_jitter: 0.0,
             yjit: Yjit::default(),
             ports_active_model_validator: false,

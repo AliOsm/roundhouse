@@ -11,10 +11,13 @@ class Bucket
   def initialize(owner, instance)
     @owner = owner
     @count = instance
-    advance
+    step
     @snapshot = @count
     advance
   end
+
+  def step; advance; end
+  def __rh_initialize; 17; end
 
   def advance
     @count = @count + 1
@@ -28,6 +31,8 @@ class Bucket[T]
   @count: Integer
   @snapshot: Integer
   def initialize: (T owner, Integer instance) -> void
+  def step: () -> void
+  def __rh_initialize: () -> Integer
   def advance: () -> void
 end
 "#;
@@ -43,6 +48,7 @@ fn main() {
     assert_eq!(bucket.owner.0, 7);
     assert_eq!(bucket.snapshot, 11);
     assert_eq!(bucket.count, 12);
+    assert_eq!(bucket.__rh_initialize(), 17);
 }
 "#,
     );

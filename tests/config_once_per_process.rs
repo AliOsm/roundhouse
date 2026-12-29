@@ -81,7 +81,7 @@ fn sends(expr: &Expr, out: &mut Vec<String>) {
 fn a_leaf_lifts_a_build_a_memoizing_reader_and_a_writer() {
     let app = app();
     let lc = app.rails_application.as_ref().expect("reopen");
-    let names: Vec<&str> = lc.methods.iter().map(|m| m.name.as_str()).collect();
+    let names: Vec<&str> = lc.methods().map(|m| m.name.as_str()).collect();
     for expected in ["x_pool__build", "x_pool", "x_pool="] {
         assert!(names.contains(&expected), "missing {expected}: {names:?}");
     }
@@ -89,7 +89,7 @@ fn a_leaf_lifts_a_build_a_memoizing_reader_and_a_writer() {
     assert!(constants.contains(&"X_POOL_SLOT"), "{constants:?}");
     assert!(constants.contains(&"CONFIG_LOCK"), "{constants:?}");
     // The memo reads the slot, not the expression.
-    let reader = lc.methods.iter().find(|m| m.name.as_str() == "x_pool").unwrap();
+    let reader = lc.methods().find(|m| m.name.as_str() == "x_pool").unwrap();
     let mut calls = Vec::new();
     sends(&reader.body, &mut calls);
     assert!(calls.contains(&"x_pool__build/0".to_string()), "{calls:?}");

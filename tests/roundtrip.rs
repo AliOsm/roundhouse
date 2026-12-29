@@ -264,6 +264,8 @@ fn tiny_blog_round_trips() {
         vite_manifest: None,
         stylesheets: vec![],
         rbs_signatures: roundhouse::det::HashMap::default(),
+        rbs_generic_ivars: roundhouse::rbs::parse_app_ivars("class Bag[T]\n  @items: Array[T]\nend")
+            .expect("parse generic ivar"),
         gem_lock: None,
         loaded_frameworks: None,
         assume_ssl_envs: Vec::new(),
@@ -344,6 +346,7 @@ fn tiny_blog_round_trips() {
         sources: vec![],
         wrap_parameters_by_default: false,
         hidden_field_autocomplete: false,
+        executor_around_test_case: false,
         active_job_retry_jitter: 0.0,
         yjit: Default::default(),
         ports_active_model_validator: false,
