@@ -350,6 +350,7 @@ module ActiveRecord
     def _clear_lazy_dirty: () -> nil
     def _note_hydrated: () -> void
     def initialize_dup: (Base other) -> nil
+    def _take_errors: (Base other) -> nil
     def _note_reloaded: () -> nil
     def id_previously_was: () -> untyped
     def _note_unloaded: (Hash[String, untyped] row) -> nil

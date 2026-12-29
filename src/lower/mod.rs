@@ -167,6 +167,7 @@ mod framework_named_actions;
 pub mod dirty_predicate_kwargs;
 pub mod job_test_only;
 pub mod test_cookie_jar;
+mod record_class_calls;
 pub mod sti_scope;
 pub mod composite_key;
 pub mod default_scope;
@@ -405,6 +406,7 @@ const POST_ANALYZE_PASS_ORDER: &[(&str, &[&str])] = &[
     // Before the views and the helper bodies write a link's attributes out.
     ("link_method_option", &["bool_fold"]),
     ("html_attribute_keys", &["bool_fold"]),
+    ("record_class_calls", &["bool_fold"]),
     ("association_new", &["bool_fold"]),
     // Before every `errors` rewrite, which match an `errors` send as the receiver.
     ("errors_safe_nav", &["bool_fold"]),
@@ -1017,6 +1019,10 @@ pub(crate) fn apply_post_analyze_lowerings_for(
         html_attribute_keys::apply(app);
     }
     ran!("html_attribute_keys");
+    if target.has_runtime_relation() {
+        record_class_calls::apply(app);
+    }
+    ran!("record_class_calls");
     association_new::apply_association_new_lowering(app);
     ran!("association_new");
     errors_safe_nav::apply_errors_safe_nav_lowering(app);
