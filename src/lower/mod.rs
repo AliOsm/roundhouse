@@ -1278,7 +1278,7 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     ran!("i18n_translate");
     create_rows::apply_create_rows_lowering(app);
     ran!("create_rows");
-    diags.extend(create_block::apply_create_block_inline(app));
+    diags.extend(create_block::apply_create_block_inline_for(app, target.has_runtime_relation()));
     ran!("create_block");
     diags.extend(params_merge::apply_params_merge_lowering(app));
     ran!("params_merge");
