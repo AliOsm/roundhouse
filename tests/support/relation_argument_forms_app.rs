@@ -5,11 +5,12 @@ use super::emit_and_run::{Overlay, empty_app};
 
 pub fn app() -> Overlay {
     empty_app()
-        .write("config/routes.rb", "Rails.application.routes.draw do\n  get \"/tern\", to: \"pages#tern\"\n  get \"/scoped\", to: \"pages#scoped\"\n  get \"/either\", to: \"pages#either\"\n  get \"/unsaved\", to: \"pages#unsaved\"\nend\n")
+        .write("config/routes.rb", "Rails.application.routes.draw do\n  get \"/tern\", to: \"pages#tern\"\n  get \"/scoped\", to: \"pages#scoped\"\n  get \"/either\", to: \"pages#either\"\n  get \"/unsaved\", to: \"pages#unsaved\"\n  get \"/nested\", to: \"pages#nested\"\nend\n")
         .write("db/schema.rb", SCHEMA)
         .write("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\n  self.abstract_class = true\nend\n")
         .write("app/models/library.rb", LIBRARY)
-        .write("app/models/loan.rb", "class Loan < ApplicationRecord\n  belongs_to :library, optional: true\nend\n")
+        .write("app/models/shelf.rb", "class Shelf < ApplicationRecord\n  belongs_to :library\n  has_many :loans\nend\n")
+        .write("app/models/loan.rb", "class Loan < ApplicationRecord\n  belongs_to :library, optional: true\n  belongs_to :shelf, optional: true\nend\n")
         .write("app/controllers/application_controller.rb", "class ApplicationController < ActionController::Base\nend\n")
         .write("app/controllers/concerns/limits_rows.rb", LIMITS)
         .write("app/controllers/pages_controller.rb", PAGES)
@@ -23,8 +24,13 @@ const SCHEMA: &str = r##"ActiveRecord::Schema.define(version: 1) do
     t.string "name"
   end
 
+  create_table "shelves" do |t|
+    t.integer "library_id"
+  end
+
   create_table "loans" do |t|
     t.integer "library_id"
+    t.integer "shelf_id"
     t.string "reader"
   end
 end
@@ -32,6 +38,8 @@ end
 
 const LIBRARY: &str = r##"class Library < ApplicationRecord
   has_many :loans
+  has_many :shelves
+  has_many :shelf_loans, through: :shelves, source: :loans
   has_many :newest_loans, -> { order(id: :desc) }, class_name: "Loan"
   has_many :ann_loans, -> { where(reader: "ann").order(:id) }, class_name: "Loan"
   has_many :keyed_loans, -> { order(:id) }, class_name: "Loan", foreign_key: :library
@@ -44,6 +52,16 @@ const LIMITS: &str = r##"module LimitsRows
   def limited(scope, column: :reader)
     return scope unless params[:only]
     scope.where(column => params[:only])
+  end
+
+  def handed_on(scope, column: :reader)
+    return scope if params[:every]
+    limited(scope, column: column)
+  end
+
+  def by_id(scope, column: :id)
+    return scope unless params[:id]
+    scope.where(column => params[:id])
   end
 end
 "##;
@@ -65,6 +83,14 @@ const PAGES: &str = r##"class PagesController < ApplicationController
   def either
     rows = limited(params[:new] ? current_library.newest_loans : current_library.ann_loans)
     render plain: rows.map(&:reader).join(",")
+  end
+
+  def nested
+    through = by_id(handed_on(current_library.shelf_loans)).order(:id).map(&:reader).join(",")
+    own = by_id(handed_on(current_library.loans)).order(:id).map(&:reader).join(",")
+    chained = current_library.shelf_loans.where.not(reader: "bob")
+    chained = by_id(handed_on(chained))
+    render plain: "#{through} #{own} #{chained.count}"
   end
 
   def unsaved
@@ -123,6 +149,14 @@ class PagesControllerTest < ActionDispatch::IntegrationTest
     assert_equal "ann,ann", page("/either")
     assert_equal "ann,bob,ann", page("/either?new=1")
     assert_equal "bob", page("/either?new=1&only=bob")
+  end
+
+  test "a helper hands on what it was handed" do
+    shelf = Shelf.create!(library: @ann.library)
+    [@ann, @bob].each { |loan| loan.update!(shelf: shelf) }
+    assert_equal "ann,bob ann,bob,ann 1", page("/nested")
+    assert_equal "bob bob 0", page("/nested?only=bob")
+    assert_equal "ann ann 1", page("/nested?only=bob&every=1&id=#{@ann.id}")
   end
 
   test "an unsaved owner has none" do

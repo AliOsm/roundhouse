@@ -105,6 +105,13 @@ impl<'a> BodyTyper<'a> {
         {
             return Some(Ok(Ty::Relation { of }));
         }
+        // What a helper that only hands its parameter on was handed is judged there: `narrowed(limited(library.loans))`.
+        if let ExprNode::Send { recv, method, args, block: None, .. } = &*arg.node
+            && recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef))
+            && self.relation_params.is_some_and(|params| (0..args.len()).any(|i| params.returns(method, i)))
+        {
+            return None;
+        }
         let Some(Ty::Array { elem }) = arg.ty.as_ref() else {
             // A union holding records may be them at run time, and they answer no `where`.
             let records = matches!(arg.ty.as_ref(), Some(Ty::Union { variants }) if variants.iter().any(|v| matches!(v,
