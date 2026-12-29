@@ -536,6 +536,21 @@ fn controller_state_ivars(files: &mut [(String, String)]) -> Result<(), String> 
     Ok(())
 }
 
+/// The builder of a template not written as text, only where a view makes one.
+fn ship_jbuilder(files: &mut Vec<(String, String)>) -> Result<(), String> {
+    if files.iter().any(|(p, text)| p.starts_with("app/views/") && text.contains("Jbuilder.new")) {
+        return Ok(());
+    }
+    files.retain(|(p, _)| p != "runtime/jbuilder.rb");
+    let require = "require_relative \"runtime/jbuilder\"\n";
+    let (_, boot) = files.iter_mut().find(|(p, _)| p == "boot.rb").ok_or("ship_jbuilder: no boot.rb")?;
+    if !boot.contains(require) {
+        return Err("ship_jbuilder: boot.rb no longer requires runtime/jbuilder".into());
+    }
+    *boot = boot.replacen(require, "", 1);
+    Ok(())
+}
+
 /// `fresh_when` and `stale?` of the Ruby family take Rails' arguments, where every other target keeps base.rb's stubs: those
 /// go from its tree, and the runtime's `VIEWS_DIGEST` becomes the digest of the app's views.
 fn ship_freshness(app: &App, files: &mut [(String, String)]) -> Result<(), String> {
@@ -7597,6 +7612,7 @@ fn ruby_family_runtime_files(
     mark_gem_file_stubs_loaded(&mut files, app);
     // After the file programs: a gem's top-level file may be the only code that calls it.
     drop_unnamed_gzip(&mut files);
+    ship_jbuilder(&mut files)?;
     // After every pass that writes app code into a file: the boot
     // program (an initializer may be the only caller) and the file
     // programs (a top-level statement may be).
@@ -13952,6 +13968,7 @@ fn spinel_files_with_source_markers(
     // directly and keeps `ConfigurationFile`.
     drop_yaml_configuration_file(&mut files);
     inject_spinel_active_support_requires(&mut files, app)?;
+    ship_jbuilder(&mut files)?;
     Ok((files, stems))
 }
 
