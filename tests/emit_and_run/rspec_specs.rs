@@ -184,6 +184,60 @@ fn a_failing_expectation_fails_the_emitted_test() {
     assert!(!run.program_succeeded(), "a false `eq` passed:\n{}\n{}", run.stdout, run.stderr);
 }
 
+// A bare hash is an argument in the source and an operand (`x == { "id" => 1 }`)
+// or a value bound to a local in the emitted test, where Ruby needs its braces.
+// Passes under rspec-expectations 3.13 on CRuby.
+const BARE_HASH: &str = r#"require "rails_helper"
+
+RSpec.describe Article, type: :model do
+  it "matches a bare hash" do
+    counts = { "id" => 1, total: 2 }
+    expect(counts).to eq("id" => 1, total: 2)
+    expect(counts).not_to eq("id" => 1)
+    expect(counts).to eql("id" => 1, total: 2)
+    expect(counts).not_to be("id" => 1, total: 2)
+    expect("id" => 1, total: 2).to eq(counts)
+    expect { counts = { "id" => 2 } }.to change { counts }.from("id" => 1, total: 2).to("id" => 2)
+  end
+end
+"#;
+
+#[test]
+fn a_bare_hash_is_compared_with_its_braces() {
+    let file = "test/models/models_article_spec_test.rb";
+    app(BARE_HASH).run_test(file).assert_passes();
+    for (find, wrong) in [
+        ("to eq(\"id\" => 1, total: 2)", "to eq(\"id\" => 9, total: 2)"),
+        ("to eq(counts)", "not_to eq(counts)"),
+        (".to(\"id\" => 2)", ".to(\"id\" => 3)"),
+    ] {
+        let run = app(&BARE_HASH.replacen(find, wrong, 1)).run_test(file);
+        assert!(run.errors.is_empty(), "{wrong}: {:?}", run.errors);
+        assert!(run.stdout.contains("assertion failed") || run.stdout.contains("refute failed"), "{wrong}:\n{}\n{}", run.stdout, run.stderr);
+    }
+}
+
+#[test]
+fn a_minitest_assertion_compares_a_bare_hash_with_its_braces() {
+    let file = "test/models/article_hash_test.rb";
+    let test = r#"require "test_helper"
+
+class ArticleHashTest < ActiveSupport::TestCase
+  test "a bare hash as the last argument" do
+    counts = { "id" => 1 }
+    assert_equal counts, "id" => 1
+    assert_not_equal counts, "id" => 2
+    assert_not_same counts, "id" => 1
+    assert_includes [counts], "id" => 1
+  end
+end
+"#;
+    let run = |source: &str| emit_and_run::real_blog().write(file, source).run_test(file);
+    run(test).assert_passes();
+    let wrong = run(&test.replacen("assert_equal counts, \"id\" => 1", "assert_equal counts, \"id\" => 9", 1));
+    assert!(wrong.stdout.contains("assert_equal failed"), "{}\n{}", wrong.stdout, wrong.stderr);
+}
+
 // Two files can give one module name (`article/comments_spec.rb` and
 // `article_comments_spec.rb` are both `ModelsArticleComments`). Each
 // keeps its own test file: the second is numbered, and its failing

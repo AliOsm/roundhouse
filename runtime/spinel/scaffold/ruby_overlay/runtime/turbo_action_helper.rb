@@ -3,6 +3,15 @@
 # own `turbo_stream.append` is lowered to its markup and never comes here.
 module Turbo
   module Streams
+    module StreamName
+      # turbo_streams.rb's, with the `to_param` of an object that is no record: a class that includes `Turbo::Broadcastable`.
+      def self.stream_name_from(streamables)
+        return streamables.map { |streamable| stream_name_from(streamable) }.join(":") if streamables.is_a?(Array)
+        return streamables.to_gid_param if streamables.respond_to?(:to_gid_param)
+        streamables.respond_to?(:to_param) ? streamables.to_param.to_s : streamables.to_s
+      end
+    end
+
     module ActionHelper
       def turbo_stream_action_tag(action, target: nil, targets: nil, template: nil, **attributes)
         name = action.to_s

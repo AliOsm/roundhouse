@@ -167,6 +167,7 @@ mod framework_named_actions;
 pub mod dirty_predicate_kwargs;
 pub mod job_test_only;
 pub mod test_cookie_jar;
+mod mutable_attributes;
 mod record_class_calls;
 pub mod sti_scope;
 pub mod composite_key;
@@ -407,6 +408,7 @@ const POST_ANALYZE_PASS_ORDER: &[(&str, &[&str])] = &[
     ("link_method_option", &["bool_fold"]),
     ("html_attribute_keys", &["bool_fold"]),
     ("record_class_calls", &["bool_fold"]),
+    ("mutable_attributes", &["bool_fold"]),
     ("association_new", &["bool_fold"]),
     // Before every `errors` rewrite, which match an `errors` send as the receiver.
     ("errors_safe_nav", &["bool_fold"]),
@@ -1023,6 +1025,10 @@ pub(crate) fn apply_post_analyze_lowerings_for(
         record_class_calls::apply(app);
     }
     ran!("record_class_calls");
+    if target.has_runtime_relation() {
+        mutable_attributes::apply(app);
+    }
+    ran!("mutable_attributes");
     association_new::apply_association_new_lowering(app);
     ran!("association_new");
     errors_safe_nav::apply_errors_safe_nav_lowering(app);
@@ -1368,7 +1374,7 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     ran!("helper_kwargs");
     view_to_library::form_wrapper::preserve_argument_owners(app, registry);
     ran!("form_wrapper_owners");
-    broadcast_calls::apply_broadcast_calls_lowering(app);
+    diags.extend(broadcast_calls::apply_broadcast_calls_lowering(app, target));
     ran!("broadcast_calls");
     diags.extend(crate::timings::phase("post-analyze: relation_residue", || {
         relation_residue::apply_relation_residue_ledger(app, registry)

@@ -40,6 +40,7 @@ gem install --no-document webmock
 gem install --no-document faker -v 3.8.0
 # devise and what it requires, compiled from source (tests/emit_and_run/devise.rs).
 gem install --no-document --ignore-dependencies devise -v 4.9.4
+gem install --no-document --ignore-dependencies devise -v 5.0.4
 gem install --no-document --ignore-dependencies warden -v 1.2.9
 gem install --no-document --ignore-dependencies orm_adapter -v 0.5.0
 gem install --no-document --ignore-dependencies responders -v 3.1.1

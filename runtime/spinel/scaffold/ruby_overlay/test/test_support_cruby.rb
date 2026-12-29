@@ -240,6 +240,14 @@ class TestBase
   include RoundhouseSelectorAssertions
 end
 
+# turbo-rails' module of the Turbo stream assertions, which every test case has here: a test class may be named under it.
+module Turbo
+  module Broadcastable
+    module TestHelper
+    end
+  end
+end
+
 # ActionCable::TestHelper#assert_broadcast_on: some broadcast to
 # `stream` — during the block, or so far in this test without one —
 # carries `data`, compared as Rails compares it, after a JSON round
@@ -263,7 +271,11 @@ module ActionCable
         [:text, value]
       end
       want = wire.(data)
-      payloads = entries.map { |entry| entry[:payload] }.compact
+      # A Turbo action is logged as its parts, not as a payload.
+      payloads = entries.map do |entry|
+        next entry[:payload] if entry[:action] == :message
+        Broadcasts.render_fragment(action: entry[:action], target: entry[:target], html: entry[:html], attributes: entry[:attributes].to_s)
+      end.compact
       return if payloads.any? { |payload| wire.(payload) == want }
       raise "assert_broadcast_on failed: no broadcast to #{stream.inspect} carried #{want.last.inspect}; " \
             "got #{payloads.inspect}"
@@ -1949,6 +1961,9 @@ end
 if defined?(ActionView::TestCase)
   module ActionView
     class TestCase
+      # Every view helper is the test case's own method in Rails.
+      include ActionView::ViewDynamicDispatch
+
       alias_method :__rh_shared_view_setup, :setup unless method_defined?(:__rh_shared_view_setup)
 
       def setup

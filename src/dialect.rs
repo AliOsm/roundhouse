@@ -1422,6 +1422,12 @@ pub struct LibraryClass {
     /// methods. See [`ConditionalDefinitions`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub conditional_definitions: Vec<ConditionalDefinitions>,
+    /// True when the class body itself says `extend T::Generic`, i.e. the
+    /// class is a Sorbet generic and `Foo[Bar]` on it applies type
+    /// arguments rather than indexing. `T::Sig` / `T::Helpers` don't set it,
+    /// and a module never does, so `Mod[X]` on one stays a `[]` send.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_sorbet_generic: bool,
 }
 
 impl LibraryClass {
@@ -1439,6 +1445,7 @@ impl LibraryClass {
             unopened_name_segments: Vec::new(),
             origin: None,
             conditional_definitions: Vec::new(),
+            is_sorbet_generic: false,
         }
     }
 
@@ -2997,6 +3004,10 @@ pub struct View {
     /// `check`, the LSP and the MCP keep them.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub analysis_only: bool,
+    /// The locals a broadcast gave this partial by a call that `broadcast_calls::records` has since written out: the
+    /// partial's parameters are read off the calls, and that one no longer names it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub broadcast_locals: Vec<String>,
     /// A `.jbuilder` template: its body is `json.*` DSL Ruby, lowered by
     /// `jbuilder_to_library`, not `_buf` text. Format alone can't say so
     /// any more — a `.json.erb` (campfire's PWA manifest) is json-format

@@ -180,8 +180,13 @@ class ActionDispatch::IntegrationTest
   end
 end
 
+module OnlyDelegates
+  delegate :count, to: Article
+end
+
 class ActionCable::Channel::TestCase
   include RenderingHelpers
+  include OnlyDelegates
 end
 "##,
         )
@@ -207,6 +212,7 @@ class RenderingChannelTest < ActionCable::Channel::TestCase
   test "a channel's test has them too" do
     assert_equal "module", named
     assert_equal "plain text", render(plain: "plain text")
+    assert_equal Article.count, count
   end
 end
 "##,
