@@ -26,12 +26,12 @@ fn hash_locals(e: &Expr, out: &mut Vec<Symbol>) {
 }
 
 /// The first statement the String form writes other JSON for, whatever it holds.
-pub(super) fn set_wrong(body: &Expr) -> Option<Span> {
+pub(super) fn set_wrong(body: &Expr, settings_only: bool) -> Option<Span> {
     if is_setting(body) {
         return Some(body.span);
     }
     let mut seen: Vec<(String, bool)> = Vec::new();
-    for stmt in stmts_of(body) {
+    for stmt in stmts_of(body).into_iter().filter(|_| !settings_only) {
         let mut keys = Vec::new();
         written_keys(stmt, &mut keys);
         let block = matches!(&*stmt.node, ExprNode::Send { block: Some(_), args, .. } if args.is_empty());
@@ -43,7 +43,7 @@ pub(super) fn set_wrong(body: &Expr) -> Option<Span> {
     let mut found = None;
     body.node.for_each_child(&mut |c| {
         if found.is_none() {
-            found = set_wrong(c);
+            found = set_wrong(c, settings_only);
         }
     });
     found
@@ -126,6 +126,9 @@ fn literal_key(e: &Expr) -> Option<String> {
 
 /// The template through the builder, or `None` where one of its statements has no form there.
 pub(super) fn walk(body: &Expr, ctx: &Ctx) -> Option<Vec<Expr>> {
+    if sets_and_renders(body) {
+        return None;
+    }
     let mut body = body.clone();
     rewrite(&mut body, ctx)?;
     let builder = Symbol::from("json");
@@ -145,6 +148,10 @@ fn rewrite(e: &mut Expr, ctx: &Ctx) -> Option<()> {
                 return None;
             }
         }
+    }
+    if is_json_receiver_call(e) && renders_partial(e) {
+        *e = by_text(e, ctx)?;
+        return Some(());
     }
     let ours = matches!(&*e.node, ExprNode::Send { recv: Some(recv), .. } if is_builder(recv));
     if !ours {
@@ -193,6 +200,41 @@ fn rewrite(e: &mut Expr, ctx: &Ctx) -> Option<()> {
     Some(())
 }
 
+fn is_json_receiver_call(e: &Expr) -> bool {
+    matches!(&*e.node, ExprNode::Send { recv: Some(recv), block: None, .. } if is_json_receiver(recv))
+}
+
+fn renders_partial(e: &Expr) -> bool {
+    matches!(&*e.node, ExprNode::Send { method, args, .. } if method.as_str() == "partial!" || renders_a_partial(args))
+}
+
+/// A partial answers its JSON as text: the statement's own text, read back into the object.
+fn by_text(stmt: &Expr, ctx: &Ctx) -> Option<Expr> {
+    let text = super::fresh_local("jb_text", ctx);
+    let own = Ctx { accumulator: text.as_str().to_string(), ..ctx.clone() };
+    let mut out = vec![super::assign_accumulator_string_new(text.as_str())];
+    out.extend(super::emit_object(&[stmt], &own));
+    if out.iter().any(super::refuses) {
+        return None;
+    }
+    out.push(on("merge_json!", vec![var_ref(text)], None));
+    let mut out = seq(out);
+    out.inherit_span(stmt.span);
+    Some(out)
+}
+
+/// A setting reaches into the partials a template renders, which are written without it.
+fn sets_and_renders(body: &Expr) -> bool {
+    fn any(e: &Expr, test: &dyn Fn(&Expr) -> bool) -> bool {
+        let mut found = test(e);
+        e.node.for_each_child(&mut |c| found = found || any(c, test));
+        found
+    }
+    any(body, &|e| is_json_receiver_call(e) && renders_partial(e))
+        && any(body, &|e| matches!(&*e.node, ExprNode::Send { recv: Some(recv), method, .. } if is_json_receiver(recv)
+            && matches!(method.as_str(), "key_format!" | "ignore_nil!" | "deep_format_keys!")))
+}
+
 fn is_builder(e: &Expr) -> bool {
     is_json_receiver(e) || matches!(&*e.node, ExprNode::Var { name, .. } if name.as_str() == "json")
 }
@@ -223,7 +265,9 @@ fn statement(name: &str, mut args: Vec<Expr>, block: Option<Expr>, ctx: &Ctx) ->
         ("merge!", 1, None) => Some(on("merge!", args, None)),
         ("cache!" | "cache_if!", _, Some(block)) if takes(&block, 0) => {
             let ExprNode::Lambda { body, .. } = *block.node else { return None };
-            Some(body)
+            // The arguments first, as Ruby evaluates them whether or not anything is cached.
+            args.push(body);
+            Some(seq(args))
         }
         ("child!", 0, Some(block)) if takes(&block, 0) => Some(on("child!", args, Some(block))),
         ("array!", 0, None) => Some(on("concat!", vec![array(Vec::new())], None)),
@@ -232,14 +276,16 @@ fn statement(name: &str, mut args: Vec<Expr>, block: Option<Expr>, ctx: &Ctx) ->
         ("call", 1, Some(block)) if takes(&block, 1) => Some(on("array!", args, Some(block))),
         ("array!", _, None) => {
             let attrs = literal_attribute_names(&args[1..])?;
+            let keys = args[1..].to_vec();
             let item = super::fresh_local("jb_item", ctx);
-            Some(on("array!", vec![args.swap_remove(0)], Some(lambda(vec![item.clone()], seq(pairs_of(&item, &attrs))))))
+            Some(on("array!", vec![args.swap_remove(0)], Some(lambda(vec![item.clone()], seq(pairs_of(&item, &attrs, &keys))))))
         }
         ("extract!" | "call", 1.., None) => {
             let attrs = literal_attribute_names(&args[1..])?;
+            let keys = args[1..].to_vec();
             let from = super::fresh_local("jb_from", ctx);
             let mut out = vec![assign(&from, args.swap_remove(0))];
-            out.extend(pairs_of(&from, &attrs));
+            out.extend(pairs_of(&from, &attrs, &keys));
             Some(seq(out))
         }
         ("set!", 1.., block) => {
@@ -264,9 +310,10 @@ fn keyed(key: Expr, mut args: Vec<Expr>, block: Option<Expr>, ctx: &Ctx) -> Opti
         (1, Some(block)) if takes(&block, 1) => Some(on("list!", vec![key, args.remove(0)], Some(block))),
         (2.., None) => {
             let attrs = literal_attribute_names(&args[1..])?;
+            let keys = args[1..].to_vec();
             let (from, item) = (super::fresh_local("jb_from", ctx), super::fresh_local("jb_item", ctx));
-            let many = on("list!", vec![key.clone(), var_ref(from.clone())], Some(lambda(vec![item.clone()], seq(pairs_of(&item, &attrs)))));
-            let one = on("block!", vec![key], Some(lambda(Vec::new(), seq(pairs_of(&from, &attrs)))));
+            let many = on("list!", vec![key.clone(), var_ref(from.clone())], Some(lambda(vec![item.clone()], seq(pairs_of(&item, &attrs, &keys)))));
+            let one = on("block!", vec![key], Some(lambda(Vec::new(), seq(pairs_of(&from, &attrs, &keys)))));
             let cond = send(Some(const_path(&[Symbol::from("Jbuilder")])), "collection?", vec![var_ref(from.clone())], None, true);
             Some(seq(vec![
                 assign(&from, args.swap_remove(0)),
@@ -278,18 +325,18 @@ fn keyed(key: Expr, mut args: Vec<Expr>, block: Option<Expr>, ctx: &Ctx) -> Opti
 }
 
 /// `extract!`: a Hash is asked for each key, anything else for each method.
-fn pairs_of(from: &Symbol, attrs: &[Symbol]) -> Vec<Expr> {
+fn pairs_of(from: &Symbol, attrs: &[Symbol], keys: &[Expr]) -> Vec<Expr> {
     attrs
         .iter()
-        .map(|attr| {
+        .zip(keys)
+        .map(|(attr, key)| {
             let read = || var_ref(from.clone());
             let is_hash = send(Some(read()), "is_a?", vec![const_path(&[Symbol::from("Hash")])], None, true);
-            let key = Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Sym { value: attr.clone() } });
             let value = Expr::new(
                 Span::synthetic(),
                 ExprNode::If {
                     cond: is_hash,
-                    then_branch: send(Some(read()), "fetch", vec![key], None, true),
+                    then_branch: send(Some(read()), "fetch", vec![key.clone()], None, true),
                     else_branch: send(Some(read()), attr.as_str(), Vec::new(), None, false),
                 },
             );

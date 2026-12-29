@@ -21,10 +21,25 @@ class Jbuilder
 
   BLANK = Blank.new
 
+  # The procs of a `key_format!`, each key formatted once however often it is set.
+  class KeyFormatter
+    def initialize(formats)
+      @formats = formats
+      @formatted = {}
+    end
+
+    def format(key)
+      return @formatted[key] if @formatted.key?(key)
+      name = key
+      @formats.each { |step| name = step.call(name) }
+      @formatted[key] = name
+      name
+    end
+  end
+
   def initialize
     @attributes = BLANK
-    @formats = []
-    @formatted = false
+    @formatter = nil
     @ignore_nil = false
     @deep = false
   end
@@ -45,8 +60,7 @@ class Jbuilder
 
   # Each a proc from the key to the key.
   def key_format!(formats)
-    @formats = formats
-    @formatted = true
+    @formatter = KeyFormatter.new(formats)
     nil
   end
 
@@ -72,55 +86,48 @@ class Jbuilder
   def block!(key)
     current = held(key)
     raise NullError, "Failed to add #{key.inspect} property to null object" if current.nil?
-    outer = @attributes
-    formats = @formats
-    was_formatted = @formatted
-    deep = @deep
-    @attributes = BLANK
-    begin
-      yield
-      inner = @attributes
-    ensure
-      @attributes = outer
-      @formats = formats
-      @formatted = was_formatted
-      @deep = deep
-    end
+    inner = scope { yield }
     put(key, merged(current, inner))
   end
 
   def list!(key, collection)
-    items = []
-    collection&.map { |element| add_scope(items) { yield element } }
-    put(key, items)
+    items = collection.nil? ? [] : collection.map { |element| scope { yield element } }
+    put(key, items.reject { |item| blank?(item) })
   end
 
   def array!(collection)
-    items = []
-    collection&.map { |element| add_scope(items) { yield element } }
-    @attributes = merged(@attributes, items)
-    nil
+    items = collection.nil? ? [] : collection.map { |element| scope { yield element } }
+    @attributes = merged(@attributes, items.reject { |item| blank?(item) })
   end
 
   def concat!(collection)
     @attributes = merged(@attributes, collection.nil? ? [] : formatted(collection.to_a))
-    nil
   end
 
   def child!
     items = @attributes.is_a?(Array) ? @attributes : []
-    outer = items
-    kept = []
-    add_scope(kept) { yield }
+    item = scope { yield }
     # Not dropped where the block sets nothing, as an element of a list is: jbuilder keeps its blank, written `{}`.
-    outer << (kept.empty? ? {} : kept[0])
-    @attributes = outer
-    nil
+    items << (blank?(item) ? {} : item)
+    @attributes = items
   end
 
   def merge!(object)
     @attributes = merged(@attributes, formatted(object.is_a?(Jbuilder) ? object.attributes! : object))
-    nil
+  end
+
+  # The JSON a partial wrote: its pairs are set, and its objects added to, as they are by a partial that shares the builder.
+  def merge_json!(text)
+    value = JSON.parse(text)
+    unless value.is_a?(Hash)
+      @attributes = merged(@attributes, value)
+      return @attributes
+    end
+    value.each do |key, item|
+      current = item.is_a?(Hash) ? held(key) : BLANK
+      put(key, current.is_a?(Hash) ? deep_merged(current, item) : item)
+    end
+    @attributes
   end
 
   def self.collection?(value)
@@ -163,13 +170,12 @@ class Jbuilder
     return nil if blank?(value) || (@ignore_nil && value.nil?)
     @attributes = {} if blank?(@attributes)
     @attributes[format_key(key)] = value
-    nil
+    value
   end
 
-  def add_scope(items)
+  def scope
     outer = @attributes
-    formats = @formats
-    was_formatted = @formatted
+    formatter = @formatter
     deep = @deep
     @attributes = BLANK
     begin
@@ -177,19 +183,14 @@ class Jbuilder
       inner = @attributes
     ensure
       @attributes = outer
-      @formats = formats
-      @formatted = was_formatted
+      @formatter = formatter
       @deep = deep
     end
-    items << inner unless blank?(inner)
-    nil
+    inner
   end
 
   def format_key(key)
-    return key unless @formatted
-    name = key
-    @formats.each { |format| name = format.call(name) }
-    name
+    @formatter.nil? ? key : @formatter.format(key)
   end
 
   def formatted(value)

@@ -23,6 +23,12 @@ pub const TEMPLATES: &[(&str, &str, &str)] = &[
     ("called", "json.(@comments) do |comment|\n  json.content comment.content\nend\n", r#"[{"content":"hello"},{"content":"world"}]"#),
     ("wrapped", "json.comments @wrapped do |comment|\n  json.id comment.id\nend\n", r#"{"comments":[{"id":1},{"id":2}]}"#),
     ("with_local", "json.comments @comments, partial: \"comment\", as: :comment, loud: true\njson.one @comments.first, partial: \"comment\", as: :comment\n", r#"{"comments":[{"content":"hello","loud":true},{"content":"world","loud":true}],"one":{"content":"hello","loud":null}}"#),
+    ("around_partial", "json.a { json.x 1 }\njson.partial! \"tail\"\njson.a { json.z 3 }\n", r#"{"a":{"x":1,"y":2,"z":3},"tail":true}"#),
+    ("string_keys", "json.extract!({ \"name\" => \"a\" }, \"name\")\n", r#"{"name":"a"}"#),
+    ("outer_name", "comment = \"outer\"\njson.array! @comments, partial: \"comment\", as: :comment, loud: comment\n", r#"[{"content":"hello","loud":"outer"},{"content":"world","loud":"outer"}]"#),
+    ("answered", "json.ignore_nil!\nvalue = json.a(1)\njson.b value\n", r#"{"a":1,"b":1}"#),
+    ("once_a_key", "i = 0\njson.key_format!(->(key) { i += 1; key + i.to_s })\njson.a 1\njson.a 2\n", r#"{"a1":2}"#),
+    ("either", "one = @comments.size == 2\njson.a 1 if one\njson.a 2 unless one\n", r#"{"a":1}"#),
     ("cached", "json.cache_if! @comments.size > 1, \"key\", expires_in: 60 do\n  json.a 1\nend\njson.b 2\n", r#"{"a":1,"b":2}"#),
     ("time", "json.at Time.utc(2018, 5, 13, 11, 51, 0)\n", r#"{"at":"2018-05-13T11:51:00.000Z"}"#),
 ];
@@ -34,7 +40,8 @@ pub fn app() -> emit_and_run::Overlay {
         .write("app/controllers/application_controller.rb", "class ApplicationController < ActionController::Base\nend\n")
         .write("app/models/note.rb", "class Note\n  attr_reader :content, :id\n\n  def initialize(content, id)\n    @content = content\n    @id = id\n  end\nend\n")
         .write("app/models/wrapped.rb", "class Wrapped\n  def initialize(items)\n    @items = items\n  end\n\n  delegate :map, :count, to: :@items\nend\n")
-        .write("app/views/trees/_comment.json.jbuilder", "json.content comment.content\njson.loud local_assigns[:loud]\n");
+        .write("app/views/trees/_comment.json.jbuilder", "json.content comment.content\njson.loud local_assigns[:loud]\n")
+        .write("app/views/trees/_tail.json.jbuilder", "json.a { json.y 2 }\njson.tail true\n");
     for (name, template, _) in TEMPLATES {
         actions.push_str(&format!("\n  def {name}\n  end\n"));
         routes.push_str(&format!("  get \"/{name}\", to: \"trees#{name}\", defaults: {{ format: :json }}\n"));
