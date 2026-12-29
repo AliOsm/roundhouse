@@ -710,6 +710,13 @@ fn through_own_proc(tag: Expr, flag: &Symbol) -> Expr {
     whole
 }
 
+/// `!record.nil? && read`.
+fn where_there_is(record: &Symbol, read: Expr) -> Expr {
+    let record = Expr::new(Span::synthetic(), ExprNode::Var { id: VarId(0), name: record.clone() });
+    let there = send(Some(send(Some(record), "nil?", vec![], None, false)), "!", vec![], None, false);
+    Expr::new(Span::synthetic(), ExprNode::BoolOp { op: crate::expr::BoolOpKind::And, surface: Default::default(), left: there, right: read })
+}
+
 /// Whether a field of `kind` is wrapped, by Rails' default proc, where its record has errors on it.
 fn shows_errors(kind: FormBuilderMethod, binding: &FormBuilderBinding, ctx: &ViewCtx) -> bool {
     kind.wraps_field_errors()
@@ -733,7 +740,12 @@ fn wrap_field_errors(
     }
     let Some(field_sym) = field_symbol(field) else { return out };
     // The check box's unchecked-value companion stays outside the wrapper, as Rails renders it
-    let first = usize::from(kind == FormBuilderMethod::CheckBox && out.len() > 1);
+    let first = match kind {
+        FormBuilderMethod::CheckBox => usize::from(out.len() > 1),
+        // Nor the empty one of a multiple file field, nor the locals either is written with.
+        FormBuilderMethod::FileField => out.len().saturating_sub(1),
+        _ => 0,
+    };
     // Not a leading underscore: Elixir warns on reading such a variable, and its lanes treat warnings as errors
     let flag = Symbol::from(format!("rh_{}_{}_errors", binding.form_param, field_sym.as_str()));
     let record = Expr::new(Span::synthetic(), ExprNode::Var { id: VarId(0), name: binding.record_var.clone() });
@@ -3604,7 +3616,7 @@ pub(super) fn emit_form_builder_block_inline(
                         );
                         out.push(assign(&name, send(Some(rw(field)), "to_s", vec![], None, false)));
                         let messages = send(Some(var(binding.record_var.as_str())), "error_messages_for", vec![var(&name)], None, true);
-                        out.push(assign(&flag, send(Some(messages), "any?", vec![], None, false)));
+                        out.push(assign(&flag, where_there_is(&binding.record_var, send(Some(messages), "any?", vec![], None, false))));
                         open_args[2] = var(&name);
                         wrap = ["<div class=\"field_with_errors\">", "</div>"].map(|text| Some(Expr::new(Span::synthetic(), ExprNode::If {
                             cond: var(&flag),
@@ -3642,7 +3654,14 @@ pub(super) fn emit_form_builder_block_inline(
             if ctx.i18n.field_error_proc_compiled() {
                 return Some(out);
             }
-            Some(wrap_field_errors(out, kind, positional.first().copied(), binding, ctx))
+            let mut out = wrap_field_errors(out, kind, positional.first().copied(), binding, ctx);
+            // A child's record may be nil (`fields_for :card, nil`), and a label reads nothing else of it.
+            if binding.model_name.contains('[')
+                && let Some(ExprNode::Assign { value, .. }) = out.first_mut().map(|e| &mut *e.node)
+            {
+                *value = where_there_is(&binding.record_var, value.clone());
+            }
+            Some(out)
         }
         FormBuilderMethod::FieldsFor => {
             emit_fields_for(binding, &positional, opts.as_slice(), params, body, ctx)
@@ -6118,7 +6137,8 @@ const FIELD_NAME_MARK: &str = "rhfieldmark";
 fn own_locals(e: &mut Expr, seq: usize) {
     let numbered = |name: &mut Symbol| {
         if name.as_str().contains(FIELD_NAME_MARK) {
-            *name = Symbol::from(name.as_str().replace(FIELD_NAME_MARK, &format!("field{seq}")));
+            // Not `rh_…`, which a field written out names its own.
+            *name = Symbol::from(format!("rhnamed{seq}_{}", name.as_str().replace(FIELD_NAME_MARK, "field")));
         }
     };
     match &mut *e.node {

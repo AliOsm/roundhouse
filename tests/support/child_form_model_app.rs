@@ -52,6 +52,12 @@ const PAGE: &str = r##"<%= form_with(model: @loan, url: "/loans") do |f| %><%= f
 <% end %><p><%= cf.label :tag1 do %><b>L</b><% end %></p>
 <p><%= cf.label "tag1".to_s do %><%= cf.text_field "tag2".to_s %><% end %></p>
 <p><%= cf.date_field :due %></p>
+<p><%= cf.file_field "tag1".to_s, multiple: true, include_hidden: true %></p>
+<p><%= cf.file_field :tag1, multiple: true, include_hidden: true %></p>
+<p><%= cf.select "tag1".to_s, ["x"], {}, multiple: true %></p>
+<% end %><% extra = @loan.cards.find { |card| card.tag1 == "none" } %><%= f.fields_for :extra, extra do |ef| %>
+<p><%= ef.label :tag1 do %>E<% end %></p>
+<p><%= ef.label "tag1".to_s do %>E<% end %></p>
 <% end %><% end %>
 "##;
 
@@ -80,6 +86,9 @@ const WANT: &str = r##"      <p><div class="field_with_errors"><label for="loan_
       <p><div class="field_with_errors"><label for="loan_cards_attributes_0_tag1"><b>L</b></label></div></p>
       <p><div class="field_with_errors"><label for="loan_cards_attributes_0_tag1"><input type="text" value="b" name="loan[cards_attributes][0][tag2]" id="loan_cards_attributes_0_tag2" /></label></div></p>
       <p><input type="date" name="loan[cards_attributes][0][due]" id="loan_cards_attributes_0_due" /></p>
+      <p><input name="loan[cards_attributes][0][tag1][]" type="hidden" value="" autocomplete="off" /><div class="field_with_errors"><input multiple="multiple" type="file" name="loan[cards_attributes][0][tag1][]" id="loan_cards_attributes_0_tag1" /></div></p>
+      <p><input name="loan[cards_attributes][0][tag1][]" type="hidden" value="" autocomplete="off" /><div class="field_with_errors"><input multiple="multiple" type="file" name="loan[cards_attributes][0][tag1][]" id="loan_cards_attributes_0_tag1" /></div></p>
+      <p><div class="field_with_errors"><input name="loan[cards_attributes][0][tag1][]" type="hidden" value="" autocomplete="off" /></div><div class="field_with_errors"><select multiple="multiple" name="loan[cards_attributes][0][tag1][]" id="loan_cards_attributes_0_tag1"><option value="x">x</option></select></div></p>
       <p><label for="loan_cards_attributes_1_tag1">First tag</label></p>
       <p><input type="text" value="a" name="loan[cards_attributes][1][tag1]" id="loan_cards_attributes_1_tag1" /></p>
       <p><label for="loan_cards_attributes_1_tag1">Tag</label><input class="t" type="text" value="a" name="loan[cards_attributes][1][tag1]" id="loan_cards_attributes_1_tag1" /></p>
@@ -91,4 +100,9 @@ const WANT: &str = r##"      <p><div class="field_with_errors"><label for="loan_
       <p><label for="loan_cards_attributes_1_tag1"><b>L</b></label></p>
       <p><label for="loan_cards_attributes_1_tag1"><input type="text" name="loan[cards_attributes][1][tag2]" id="loan_cards_attributes_1_tag2" /></label></p>
       <p><input value="2026-01-02" type="date" name="loan[cards_attributes][1][due]" id="loan_cards_attributes_1_due" /></p>
+      <p><input name="loan[cards_attributes][1][tag1][]" type="hidden" value="" autocomplete="off" /><input multiple="multiple" type="file" name="loan[cards_attributes][1][tag1][]" id="loan_cards_attributes_1_tag1" /></p>
+      <p><input name="loan[cards_attributes][1][tag1][]" type="hidden" value="" autocomplete="off" /><input multiple="multiple" type="file" name="loan[cards_attributes][1][tag1][]" id="loan_cards_attributes_1_tag1" /></p>
+      <p><input name="loan[cards_attributes][1][tag1][]" type="hidden" value="" autocomplete="off" /><select multiple="multiple" name="loan[cards_attributes][1][tag1][]" id="loan_cards_attributes_1_tag1"><option value="x">x</option></select></p>
+      <p><label for="loan_extra_tag1">E</label></p>
+      <p><label for="loan_extra_tag1">E</label></p>
 "##;
