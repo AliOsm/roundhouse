@@ -140,6 +140,11 @@ end
 const ROOM: &str = r#"class Room < ApplicationRecord
   has_many :lamps
   has_one :spot, class_name: "Lamp"
+
+  # A text column, where Lamp has a json one.
+  def prefs=(value)
+    super(value.to_s)
+  end
   accepts_nested_attributes_for :lamps, :spot
 
   # One Hash given to several records is each one's own.
@@ -229,7 +234,10 @@ check "built", Lamp.where(name: %w[p q]).order(:name).map(&:prefs), [{ "k" => "p
 "##;
 
 /// A subclass's writer, which Spinel leaves an unknown attribute, String keys, which its `update!` does not take, and what only this runtime's lookup and casts could mistake.
-const SUBCLASS: &str = r##"desk = DeskLamp.create!(name: "d")
+const SUBCLASS: &str = r##"check "a text column of that name", [Attic.new.fill, Attic.fill_new], ["Hash", ["Hash", "Hash", "{}"]]
+check "read through a json column", Room.fill_notes, { "k" => "v" }
+check "another record's self", Attic.new.fill_lamp(Lamp.new(name: "lent")), { "k" => "v" }
+desk = DeskLamp.create!(name: "d")
 desk.update_attribute(:arm, "long")
 desk.assign_attributes(arm: "longer", color: "red")
 desk.save!
@@ -261,11 +269,52 @@ end
 
 const DESK_LAMP: &str = "class DeskLamp < Lamp\n  attr_accessor :name_raw\n  attr_reader :sized\n\n  def sized=(value)\n    @sized = \"#{name} #{value[\"w\"]}\"\n  end\n\n  def arm=(value)\n    self.nick = value\n  end\nend\n";
 
+/// Methods of Room that answer a Hash for a text column, which Spinel types as a String.
+const NOTES: &str = r#"  # A text column read through the json one.
+  def notes = settings
+
+  def notes=(value)
+    self.settings = value
+  end
+
+  def self.fill_notes
+    room = Room.create!(title: "notes")
+    (room.notes ||= {})["k"] = "v"
+    room.save!
+    Room.find(room.id).settings
+  end
+"#;
+
+/// Fills a text column, which Spinel does not compile.
+const ATTIC: &str = r#"class Attic < Room
+  def fill
+    (self.prefs ||= {}).class.name
+  end
+
+  def self.fill_new
+    room = Room.new
+    room = Attic.new if room.title == "attic"
+    attic = Attic.new
+    [(room.prefs ||= {}).class.name, (attic.prefs ||= {}).class.name, attic.prefs]
+  end
+
+  def fill_lamp(lamp)
+    lamp.instance_eval { (self.prefs ||= {})["k"] = "v" }
+    lamp.save!
+    Lamp.find(lamp.id).prefs
+  end
+end
+"#;
+
+fn room_with_notes() -> String {
+    ROOM.replacen("  has_one ", &format!("{NOTES}\n  has_one "), 1)
+}
+
 fn app() -> Overlay {
     empty_app()
         .write(
             "db/schema.rb",
-            &format!("ActiveRecord::Schema[8.1].define(version: 1) do\n  create_table \"lamps\", force: :cascade do |t|\n{COLUMNS}  end\n\n  create_table \"rooms\", force: :cascade do |t|\n    t.string \"title\"\n  end\nend\n"),
+            &format!("ActiveRecord::Schema[8.1].define(version: 1) do\n  create_table \"lamps\", force: :cascade do |t|\n{COLUMNS}  end\n\n  create_table \"rooms\", force: :cascade do |t|\n    t.string \"title\"\n    t.string \"type\"\n    t.text \"prefs\"\n    t.text \"notes\"\n    t.json \"settings\"\n  end\nend\n"),
         )
         .write("app/models/application_record.rb", BASE)
         .write("app/models/blank_coder.rb", CODER)
@@ -278,7 +327,10 @@ fn app() -> Overlay {
 
 #[test]
 fn an_attribute_write_goes_through_the_records_writer() {
-    app().run_ruby(&format!("{WRITES}{SUBCLASS}")).assert_passes();
+    app()
+        .write("app/models/attic.rb", ATTIC)
+        .write("app/models/room.rb", &room_with_notes())
+        .run_ruby(&format!("{WRITES}{SUBCLASS}")).assert_passes();
 }
 
 /// `room.update(room_params)` where the parameters come to a model as the object that stands for them.
@@ -308,6 +360,7 @@ fn an_attribute_write_goes_through_the_records_writer_on_spinel() {
 #[test]
 fn an_attribute_write_answers_the_same_on_rails() {
     let helper = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/rails_oracle.rb");
+    let room = room_with_notes();
     let script = format!(
         r#"require {helper:?}
 unless RailsOracle.available?("activerecord", sqlite3: ">= 2.9")
@@ -321,9 +374,9 @@ ActiveRecord::Schema.verbose = false
 ActiveRecord::Schema.define do
   create_table(:lamps) do |t|
 {COLUMNS}  end
-  create_table(:rooms) {{ |t| t.string :title }}
+  create_table(:rooms) {{ |t| t.string :title; t.string :type; t.text :prefs; t.text :notes; t.json :settings }}
 end
-{BASE}{CODER}{SHADE}{LAMP}{DESK_LAMP}{ROOM}{WRITES}{SUBCLASS}"#
+{BASE}{CODER}{SHADE}{LAMP}{DESK_LAMP}{room}{ATTIC}{WRITES}{SUBCLASS}"#
     );
     let Some(out) = prerequisite::output_of(std::process::Command::new("ruby").args(["-e", &script])) else {
         return;

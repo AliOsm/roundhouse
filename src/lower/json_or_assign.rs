@@ -9,64 +9,98 @@
 //! receiver that may answer another record the second time (`Lamp.first`, an ivar a writer sets) is held in a local.
 
 use crate::app::App;
-use crate::det::HashSet;
+use crate::det::{HashMap, HashSet};
 use crate::expr::{BoolOpKind, BoolOpSurface, Expr, ExprNode, LValue, OpAssignOp};
-use crate::ident::{Symbol, VarId};
+use crate::ident::{ClassId, Symbol, VarId};
 use crate::ty::Ty;
 
 pub(crate) fn apply(app: &mut App) {
     let mut columns: HashSet<Symbol> = HashSet::default();
+    let mut others: HashMap<ClassId, HashSet<Symbol>> = HashMap::default();
     for model in &app.models {
         let Some(table) = app.schema.tables.get(&model.table.0) else { continue };
-        let json = table.columns.iter().filter(|c| super::column_slot::ColumnSlot::classify(c, model).is_json());
-        columns.extend(json.map(|c| c.name.clone()));
+        for column in &table.columns {
+            if super::column_slot::ColumnSlot::classify(column, model).is_json() {
+                columns.insert(column.name.clone());
+            } else if !super::model_to_library::associations::model_defines_instance_method(model, &column.name) {
+                others.entry(model.name.clone()).or_default().insert(column.name.clone());
+            }
+        }
     }
     if columns.is_empty() {
         return;
     }
-    let mut pass = Pass { columns, locals: HashSet::default() };
-    super::for_each_hook_body(app, &mut |body| pass.body(body));
+    let reads = |c: &crate::dialect::LibraryClass| {
+        let own = c.methods().filter(|m| m.receiver == crate::dialect::MethodReceiver::Instance && columns.contains(&m.name));
+        (c.name.clone(), own.map(|m| m.name.clone()).collect())
+    };
+    let readers = app.library_classes.iter().map(reads).collect();
+    let parents = app.library_classes.iter().filter_map(|c| Some((c.name.clone(), c.parent.clone()?)));
+    let mut pass = Pass { columns, others, readers, parents: parents.collect(), locals: HashSet::default() };
+    super::for_each_owned_hook_body(app, &mut |owner, body| pass.body(body, owner));
     for view in &mut app.views {
-        pass.body(&mut view.body);
+        pass.body(&mut view.body, None);
     }
-    super::for_each_test_body(app, &mut |body| pass.body(body));
+    super::for_each_test_body(app, &mut |body| pass.body(body, None));
 }
 
 struct Pass {
     columns: HashSet<Symbol>,
+    /// A model's columns that hold no decoded value, read by the reader every column has.
+    others: HashMap<ClassId, HashSet<Symbol>>,
+    /// The readers of those names a class that is no such model (a subclass of one) defines.
+    readers: HashMap<ClassId, HashSet<Symbol>>,
+    parents: HashMap<ClassId, ClassId>,
     /// The names the body has for its locals.
     locals: HashSet<String>,
 }
 
 impl Pass {
-    fn body(&mut self, body: &mut Expr) {
+    fn body(&mut self, body: &mut Expr, owner: Option<&ClassId>) {
         self.locals = super::assoc_attr_key::collect_local_names(body);
-        self.visit(body, true);
+        self.visit(body, owner, true);
     }
 
-    fn visit(&mut self, e: &mut Expr, used: bool) {
+    fn visit(&mut self, e: &mut Expr, owner: Option<&ClassId>, used: bool) {
         match &mut *e.node {
             ExprNode::Seq { exprs } => {
                 let last = exprs.len().saturating_sub(1);
-                exprs.iter_mut().enumerate().for_each(|(i, x)| self.visit(x, used && i == last));
+                exprs.iter_mut().enumerate().for_each(|(i, x)| self.visit(x, owner, used && i == last));
             }
             ExprNode::If { cond, then_branch, else_branch } => {
-                self.visit(cond, true);
-                self.visit(then_branch, used);
-                self.visit(else_branch, used);
+                self.visit(cond, owner, true);
+                self.visit(then_branch, owner, used);
+                self.visit(else_branch, owner, used);
             }
-            node => node.for_each_child_mut(&mut |c| self.visit(c, true)),
+            node => node.for_each_child_mut(&mut |c| self.visit(c, owner, true)),
         }
-        if used && self.takes(e) {
+        if used && self.takes(e, owner) {
             self.read_back(e);
         }
     }
 
     /// By the attribute's name alone: a record's class is not always known (a concern, an abstract class, a delegate), and
-    /// an attribute of another class answers what was assigned to it, or the value itself where that is nil.
-    fn takes(&self, e: &Expr) -> bool {
-        matches!(&*e.node, ExprNode::OpAssign { target: LValue::Attr { name, .. }, op: OpAssignOp::OrOr, value }
-            if empty_collection(value) && self.columns.contains(name))
+    /// an attribute of another class answers what was assigned to it, or the value itself where that is nil. Not where the
+    /// class is a model whose own column of that name is of another type, and may answer a String.
+    fn takes(&self, e: &Expr, owner: Option<&ClassId>) -> bool {
+        let ExprNode::OpAssign { target: LValue::Attr { recv, name }, op: OpAssignOp::OrOr, value } = &*e.node else { return false };
+        if !empty_collection(value) || !self.columns.contains(name) {
+            return false;
+        }
+        // Its type first: in the block of an `instance_eval` it is not the body's owner.
+        let classes = match &recv.ty {
+            Some(ty) => classes(ty),
+            None if matches!(&*recv.node, ExprNode::SelfRef) => owner.into_iter().collect(),
+            None => Vec::new(),
+        };
+        classes.is_empty() || !classes.iter().all(|class| self.of_another_type(class, name))
+    }
+
+    fn of_another_type(&self, class: &ClassId, name: &Symbol) -> bool {
+        let mut seen = HashSet::default();
+        std::iter::successors(Some(class), |class| self.parents.get(*class))
+            .take_while(|class| seen.insert(*class) && !self.readers.get(*class).is_some_and(|own| own.contains(name)))
+            .any(|class| self.others.get(class).is_some_and(|columns| columns.contains(name)))
     }
 
     fn fresh_local(&mut self) -> Symbol {
@@ -117,6 +151,18 @@ impl Pass {
         filled.ty = e.ty.clone();
         *e = filled;
         e.decisions |= placement;
+    }
+}
+
+/// The classes a record may be of, nil aside; none where one of them is not known.
+fn classes(ty: &Ty) -> Vec<&ClassId> {
+    match ty {
+        Ty::Class { id, .. } => vec![id],
+        Ty::Union { variants } => {
+            let each: Vec<_> = variants.iter().filter(|ty| !matches!(ty, Ty::Nil)).map(classes).collect();
+            if each.iter().any(Vec::is_empty) { Vec::new() } else { each.concat() }
+        }
+        _ => Vec::new(),
     }
 }
 
