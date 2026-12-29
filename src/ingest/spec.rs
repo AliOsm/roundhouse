@@ -978,9 +978,8 @@ const INERT_SETTINGS: &[&str] = &[
 ];
 
 /// Top-level statements of a helper file that change no verdict either:
-/// coverage, Ruby's warning categories, and RSpec's own warnings.
+/// Ruby's warning categories, and RSpec's own warnings. (Coverage: `is_coverage_setup`.)
 const INERT_STATEMENTS: &[(&str, &str)] = &[
-    ("SimpleCov", "start"),
     ("Warning", "[]="),
     ("RSpec::Expectations.configuration", "on_potential_false_positives="),
     ("RSpec::Expectations.configuration", "warn_about_potential_false_positives="),
@@ -1012,7 +1011,7 @@ impl SpecConfig {
     /// mixes into its test cases (the harness's TestBase provides it).
     /// Expectations in the helper methods read like those in examples.
     pub fn finish(&mut self, file: &str) -> IngestResult<()> {
-        const PROVIDED: [&str; 1] = ["ActiveSupport::Testing::TimeHelpers"];
+        const PROVIDED: [&str; 2] = ["ActiveSupport::Testing::TimeHelpers", "ActiveJob::TestHelper"];
         let mut kept = Vec::new();
         for (filter, name) in std::mem::take(&mut self.includes) {
             if PROVIDED.contains(&name.0.as_str()) {
@@ -1069,6 +1068,9 @@ impl SpecConfig {
                 // A redefinition replaces the earlier one, as Ruby's later `def` does.
                 self.helper_defs.retain(|d| d.name != def.name);
                 self.helper_defs.push(def);
+                continue;
+            }
+            if is_coverage_setup(&stmt) {
                 continue;
             }
             // Boot boilerplate: the environment, the production guard,
@@ -1268,6 +1270,12 @@ impl SpecConfig {
                         self.includes.push((filter.clone(), ClassId(Symbol::from(path.join("::")))));
                     }
                 }
+                // Filtered as `before` is: `around(:each, :site_manager)` reaches no supported example.
+                "around" => {
+                    if let Some(filter) = self.hook_filter(&args, file, &t)? {
+                        self.refuse_hook(file, &format!("`{}` in RSpec.configure", first_line(&t)), filter)?;
+                    }
+                }
                 _ => {
                     let metadata: Vec<&Node<'_>> = args.iter().filter(|a| a.as_keyword_hash_node().is_some() || a.as_hash_node().is_some()).collect();
                     // `define_derived_metadata(file_path: ...)` may give any example its type. (Not a setting's
@@ -1280,11 +1288,7 @@ impl SpecConfig {
                     // it can reach none of them.
                     let Some(filter) = metadata_filter(&metadata) else { continue };
                     let what = format!("`{}` in RSpec.configure", first_line(&t));
-                    if name == "around" {
-                        self.refuse_hook(file, &what, filter)?;
-                    } else {
-                        self.refuse_helper(file, &what, filter)?;
-                    }
+                    self.refuse_helper(file, &what, filter)?;
                 }
             }
         }
@@ -1423,6 +1427,54 @@ fn merged_support_module(modules: &[LibraryClass], name: &ClassId) -> Option<Lib
         merged.include_missing(later);
     }
     Some(merged)
+}
+
+/// SimpleCov's setup, which measures the run and changes no example: its calls, and the requires beside
+/// them, on their own or in an `if` / `unless` that reads ENV.
+fn is_coverage_setup(stmt: &Node<'_>) -> bool {
+    fn rooted_at(node: &Node<'_>, root: &str) -> bool {
+        match node.as_call_node() {
+            Some(call) => call.receiver().is_some_and(|r| rooted_at(&r, root)),
+            None => constant_path_of(node).is_some_and(|p| p.iter().find(|s| !s.is_empty()).is_some_and(|s| s == root)),
+        }
+    }
+    fn reads_env(node: &Node<'_>) -> bool {
+        rooted_at(node, "ENV")
+            && node.as_call_node().is_some_and(|c| {
+                c.block().is_none()
+                    && matches!(constant_id_str(&c.name()), "[]" | "fetch" | "key?" | "has_key?" | "==" | "!=" | "!" | "nil?" | "present?" | "blank?")
+                    && c.arguments().is_none_or(|a| a.arguments().iter().all(|a| a.as_string_node().is_some() || a.as_nil_node().is_some()))
+                    && c.receiver().is_some_and(|r| r.as_call_node().is_none() || reads_env(&r))
+            })
+    }
+    fn all(statements: Option<ruby_prism::StatementsNode<'_>>) -> bool {
+        statements.is_none_or(|s| {
+            s.body().iter().all(|stmt| {
+                is_coverage_setup(&stmt)
+                    || stmt.as_call_node().is_some_and(|c| {
+                        c.receiver().is_none()
+                            && constant_id_str(&c.name()) == "require"
+                            && c.arguments().is_some_and(|a| {
+                                a.arguments().iter().all(|a| {
+                                    a.as_string_node().is_some_and(|s| s.unescaped().starts_with(b"simplecov"))
+                                })
+                            })
+                    })
+            })
+        })
+    }
+    if let Some(cond) = stmt.as_if_node() {
+        return reads_env(&cond.predicate())
+            && all(cond.statements())
+            && cond.subsequent().is_none_or(|s| match s.as_else_node() {
+                Some(e) => all(e.statements()),
+                None => is_coverage_setup(&s),
+            });
+    }
+    if let Some(cond) = stmt.as_unless_node() {
+        return reads_env(&cond.predicate()) && all(cond.statements()) && cond.else_clause().is_none_or(|e| all(e.statements()));
+    }
+    stmt.as_call_node().is_some() && rooted_at(stmt, "SimpleCov")
 }
 
 fn first_line(text: &str) -> &str {
@@ -3308,11 +3360,31 @@ end
     }
 
     #[test]
+    fn helper_items_that_reach_no_example_are_read() {
+        for (find, replace) in [
+            ("config.filter_rails_from_backtrace!", "config.around(:each, :i18n) { |example| example.run }"),
+            ("config.filter_rails_from_backtrace!", "config.around(:example, locale: true) { |example| example.run }"),
+            ("config.filter_rails_from_backtrace!", "config.include ActiveJob::TestHelper"),
+            ("def count_things", "unless ENV[\"NO_COVERAGE\"]\n  require \"simplecov\"\n  SimpleCov.start(\"rails\") { add_filter \"/db/\" }\n  SimpleCov.formatter = SimpleCov::Formatter::HTMLFormatter\nend\ndef count_things"),
+            ("def count_things", "SimpleCov.start \"rails\" if ENV.fetch(\"COVERAGE\", nil) == \"1\"\ndef count_things"),
+        ] {
+            let helper = RAILS_HELPER.replacen(find, replace, 1);
+            assert!(helper.contains(replace), "{replace}");
+            let config = config(&helper, SUPPORT).expect(replace);
+            assert!(config.refused.is_empty() && config.refused_hooks.is_empty(), "{replace}");
+        }
+    }
+
+    #[test]
     fn unread_helper_items_are_refused() {
         for (find, replace) in [
             ("config.include JsonHelpers, type: :request", "config.include FactoryBot::Syntax::Methods"),
             ("config.filter_rails_from_backtrace!", "config.around { |example| example.run }"),
+            ("config.filter_rails_from_backtrace!", "config.around(:each) { |example| example.run }"),
+            ("config.filter_rails_from_backtrace!", "config.around(:each, type: :model) { |example| example.run }"),
             ("config.filter_rails_from_backtrace!", "config.before(:suite) { DatabaseCleaner.clean }"),
+            ("def count_things", "if ENV[\"CI\"]\n  SimpleCov.start\n  Time.zone = \"UTC\"\nend\ndef count_things"),
+            ("def count_things", "if configure_suite\n  SimpleCov.start\nend\ndef count_things"),
             ("def count_things", "Timecop.safe_mode = true\ndef count_things"),
         ] {
             let helper = RAILS_HELPER.replacen(find, replace, 1);
