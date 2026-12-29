@@ -1272,6 +1272,12 @@ impl SpecConfig {
                 }
                 // Filtered as `before` is: `around(:each, :site_manager)` reaches no supported example.
                 "around" => {
+                    // RSpec runs `around(:context)` around each example, with a warning.
+                    let scope = args.first().and_then(|a| a.as_symbol_node());
+                    if scope.is_some_and(|s| !matches!(s.unescaped(), b"each" | b"example")) {
+                        self.refuse_helper(file, &format!("`{}` in RSpec.configure", first_line(&t)), TypeFilter(None))?;
+                        continue;
+                    }
                     if let Some(filter) = self.hook_filter(&args, file, &t)? {
                         self.refuse_hook(file, &format!("`{}` in RSpec.configure", first_line(&t)), filter)?;
                     }
@@ -1429,6 +1435,12 @@ fn merged_support_module(modules: &[LibraryClass], name: &ClassId) -> Option<Lib
     Some(merged)
 }
 
+const SIMPLECOV_SETTINGS: &[&str] = &[
+    "add_filter", "add_group", "command_name", "coverage_dir", "enable_coverage", "formatter=", "formatters=",
+    "maximum_coverage_drop", "merge_timeout", "minimum_coverage", "minimum_coverage_by_file", "primary_coverage",
+    "refuse_coverage_drop", "track_files", "use_merging",
+];
+
 /// SimpleCov's setup, which measures the run and changes no example: its calls, and the requires beside
 /// them, on their own or in an `if` / `unless` that reads ENV.
 fn is_coverage_setup(stmt: &Node<'_>) -> bool {
@@ -1444,6 +1456,8 @@ fn is_coverage_setup(stmt: &Node<'_>) -> bool {
                 c.block().is_none()
                     && matches!(constant_id_str(&c.name()), "[]" | "fetch" | "key?" | "has_key?" | "==" | "!=" | "!" | "nil?" | "present?" | "blank?")
                     && c.arguments().is_none_or(|a| a.arguments().iter().all(|a| a.as_string_node().is_some() || a.as_nil_node().is_some()))
+                    // With no default it raises where the variable is unset.
+                    && (constant_id_str(&c.name()) != "fetch" || c.arguments().is_some_and(|a| a.arguments().iter().count() == 2))
                     && c.receiver().is_some_and(|r| r.as_call_node().is_none() || reads_env(&r))
             })
     }
@@ -1474,7 +1488,33 @@ fn is_coverage_setup(stmt: &Node<'_>) -> bool {
     if let Some(cond) = stmt.as_unless_node() {
         return reads_env(&cond.predicate()) && all(cond.statements()) && cond.else_clause().is_none_or(|e| all(e.statements()));
     }
-    stmt.as_call_node().is_some() && rooted_at(stmt, "SimpleCov")
+    // `start`'s block is SimpleCov's own configuration. Another call is one of its settings, given plain values.
+    fn plain(node: &Node<'_>) -> bool {
+        node.as_string_node().is_some()
+            || node.as_symbol_node().is_some()
+            || node.as_integer_node().is_some()
+            || node.as_true_node().is_some()
+            || node.as_false_node().is_some()
+            || constant_path_of(node).is_some()
+            || node.as_array_node().is_some_and(|a| a.elements().iter().all(|e| plain(&e)))
+            || node.as_keyword_hash_node().is_some_and(|h| {
+                h.elements().iter().all(|e| e.as_assoc_node().is_some_and(|a| plain(&a.key()) && plain(&a.value())))
+            })
+            || node.as_call_node().is_some_and(|c| {
+                constant_id_str(&c.name()) == "new"
+                    && c.block().is_none()
+                    && c.receiver().is_some_and(|r| r.as_call_node().is_none() && rooted_at(&r, "SimpleCov"))
+                    && c.arguments().is_none_or(|a| a.arguments().iter().all(|a| plain(&a)))
+            })
+    }
+    stmt.as_call_node().is_some_and(|c| {
+        let name = constant_id_str(&c.name());
+        c.receiver().and_then(|r| constant_path_of(&r)).is_some_and(|p| p.iter().filter(|s| !s.is_empty()).eq(["SimpleCov"]))
+            && (name == "start"
+                || SIMPLECOV_SETTINGS.contains(&name)
+                    && c.block().is_none()
+                    && c.arguments().is_none_or(|a| a.arguments().iter().all(|a| plain(&a))))
+    })
 }
 
 fn first_line(text: &str) -> &str {
@@ -3366,6 +3406,7 @@ end
             ("config.filter_rails_from_backtrace!", "config.around(:example, locale: true) { |example| example.run }"),
             ("config.filter_rails_from_backtrace!", "config.include ActiveJob::TestHelper"),
             ("def count_things", "unless ENV[\"NO_COVERAGE\"]\n  require \"simplecov\"\n  SimpleCov.start(\"rails\") { add_filter \"/db/\" }\n  SimpleCov.formatter = SimpleCov::Formatter::HTMLFormatter\nend\ndef count_things"),
+            ("def count_things", "SimpleCov.formatters = SimpleCov::Formatter::MultiFormatter.new([SimpleCov::Formatter::HTMLFormatter])\nSimpleCov.minimum_coverage line: 90\ndef count_things"),
             ("def count_things", "SimpleCov.start \"rails\" if ENV.fetch(\"COVERAGE\", nil) == \"1\"\ndef count_things"),
         ] {
             let helper = RAILS_HELPER.replacen(find, replace, 1);
@@ -3382,6 +3423,11 @@ end
             ("config.filter_rails_from_backtrace!", "config.around { |example| example.run }"),
             ("config.filter_rails_from_backtrace!", "config.around(:each) { |example| example.run }"),
             ("config.filter_rails_from_backtrace!", "config.around(:each, type: :model) { |example| example.run }"),
+            ("config.filter_rails_from_backtrace!", "config.around(:i18n) { |example| example.run }"),
+            ("config.filter_rails_from_backtrace!", "config.around(:context, locale: true) { |example| example.run }"),
+            ("def count_things", "SimpleCov.start if ENV.fetch(\"COVERAGE\")\ndef count_things"),
+            ("def count_things", "SimpleCov.tap { Time.zone = \"UTC\" }\ndef count_things"),
+            ("def count_things", "SimpleCov.minimum_coverage(configure_suite)\ndef count_things"),
             ("config.filter_rails_from_backtrace!", "config.before(:suite) { DatabaseCleaner.clean }"),
             ("def count_things", "if ENV[\"CI\"]\n  SimpleCov.start\n  Time.zone = \"UTC\"\nend\ndef count_things"),
             ("def count_things", "if configure_suite\n  SimpleCov.start\nend\ndef count_things"),
