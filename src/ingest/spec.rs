@@ -1933,6 +1933,12 @@ fn desugar(expr: &Expr, ctx: &Ctx<'_>) -> Result<Expr, String> {
                 let args = args.iter().map(|a| desugar(a, ctx)).collect::<Result<Vec<_>, _>>()?;
                 return Ok(send(Some(constant(&["WebMock".to_string()], expr.span)), "stub_request", args, expr.span));
             }
+            // Not Rails' `stub_const(Owner, :NAME, value) { }`: this one names the constant whole and
+            // lasts until the example ends.
+            "stub_const" if args.len() == 2 => {
+                let args = args.iter().map(|a| desugar(a, ctx)).collect::<Result<Vec<_>, _>>()?;
+                return Ok(send(None, "stub_const_until_teardown", args, expr.span));
+            }
             "double" | "instance_double" | "class_double" => return test_double(expr.span, method.as_str(), args, ctx),
             "expect" | "is_expected" | "expect_any_instance_of" | "allow" | "allow_any_instance_of"
             | "object_double" | "spy" | "instance_spy" | "class_spy" | "pending" | "skip"
