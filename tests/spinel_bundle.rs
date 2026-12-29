@@ -187,6 +187,10 @@ fn a_scripts_own_methods_are_defined_outside_its_condition() {
     assert_eq!(scripts_refused(&["contract.rb:12: refused"], &[&one, "p 1", &two]), [1]);
     assert!(defs_agree(&[&one, &two]));
     assert!(!defs_agree(&[&one, "def check(a, b) = a == b\np check(1, 1)"]));
+    assert!(!defs_agree(&[&one, "p respond_to?(:check, true)\ndef check\n  2\nend # kept in place"]));
+    assert!(!defs_agree(&["p respond_to?(:check, true)", &one]));
+    assert!(defs_agree(&[&one, "p 1"]));
+    assert!(top_level_defs("x = [\n  1,\n]\nx.each do |n|\n  p n\nend\ndef one\n  1\nend\np one").is_some());
     assert_eq!(top_level_defs("def one = 1\ndef two(a); a; end\np one").unwrap().1, "p one\n");
     for kept in [
         "p 1",
@@ -196,6 +200,14 @@ fn a_scripts_own_methods_are_defined_outside_its_condition() {
         "x = <<~TEXT\ndef shown\nend\nTEXT\np x",
         "def one\n1\nend\np one",
         "def one\n  1",
+        "def one = (\n  1\n)\np one",
+        "def one = [1]\n  .first\np one",
+        "class Probe\ndef one = 1\nend\np Probe",
+        "if false\ndef one = 1\nend\np 1",
+        "x = if true\ndef one = 1\nend\np 1",
+        "[1].each do |n|\ndef one = 1\nend\np one",
+        "p defined?(one)\ndef one = 1",
+        "x = <<text\ndef one\nend\ntext\np x",
     ] {
         assert!(top_level_defs(kept).is_none(), "{kept}");
     }

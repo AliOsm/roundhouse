@@ -1836,26 +1836,46 @@ pub mod bundle {
     // Not left under the case's `if ARGV[0]`: Spinel refuses any `respond_to?` of a name only the run knows beside a def it takes as conditional.
     pub fn top_level_defs(script: &str) -> Option<(Vec<(String, String)>, String)> {
         // Not a script with a heredoc: a line of its text can read as a def.
-        if script.match_indices("<<").any(|(at, _)| script[at + 2..].starts_with(|c: char| matches!(c, '~' | '-' | '"' | '\'') || c.is_ascii_uppercase())) {
+        if script.match_indices("<<").any(|(at, _)| script[at + 2..].starts_with(|c: char| matches!(c, '~' | '-' | '"' | '\'' | '_') || c.is_ascii_alphabetic())) {
             return None;
         }
         let (mut defs, mut rest): (Vec<(String, String)>, String) = (Vec::new(), String::new());
-        let mut lines = script.lines();
+        let mut lines = script.lines().peekable();
+        // Not trusted to the indent: a def can be written at the margin inside a class or an `if`.
+        let mut open = 0i32;
         while let Some(line) = lines.next() {
             let Some(after) = line.strip_prefix("def ") else {
+                open += margin_depth(line);
+                if open < 0 {
+                    return None;
+                }
                 rest.push_str(line);
                 rest.push('\n');
                 continue;
             };
+            if open != 0 {
+                return None;
+            }
             let name: String = after.chars().take_while(|c| c.is_alphanumeric() || matches!(c, '_' | '?' | '!')).collect();
             let signature = &after[name.len()..];
             // Not `def self.x` or an operator, and not one name twice: which of the two holds depends on where the script is.
             if name.is_empty() || signature.starts_with(['.', '=']) || defs.iter().any(|(n, _)| *n == name) {
                 return None;
             }
+            // Not one the script names before it: `defined?(helper)` above the def answers nil.
+            if names(&rest, &name) {
+                return None;
+            }
             let mut text = format!("{line}\n");
             let endless = signature.starts_with(" = ") || signature.contains(") = ");
-            if !endless && !line.ends_with("; end") {
+            if endless {
+                let count = |of: &[char]| line.matches(of).count();
+                let goes_on = line.ends_with(['=', ',', '\\', '|', '&', '+', '-', '*', '.', '?', ':'])
+                    || lines.peek().is_some_and(|next| next.starts_with([' ', '\t', '.', '&', ')', ']', '}']));
+                if count(&['(', '[', '{']) != count(&[')', ']', '}']) || goes_on {
+                    return None;
+                }
+            } else if !line.ends_with("; end") {
                 loop {
                     let body = lines.next()?;
                     text.push_str(body);
@@ -1870,13 +1890,34 @@ pub mod bundle {
             }
             defs.push((name, text));
         }
-        (!defs.is_empty()).then_some((defs, rest))
+        (!defs.is_empty() && open == 0).then_some((defs, rest))
     }
 
-    /// Whether no two of `scripts` write one top-level def differently: `contract` holds them all at once.
+    /// How many more blocks `line` opens at the margin than it closes.
+    fn margin_depth(line: &str) -> i32 {
+        let word = line.split(|c: char| !(c.is_alphanumeric() || c == '_')).next().unwrap_or("");
+        if word == "end" || line.starts_with([')', ']', '}']) {
+            return -1;
+        }
+        let code = line.trim_end();
+        let opens = matches!(word, "class" | "module" | "if" | "unless" | "while" | "until" | "case" | "begin" | "for")
+            || code.ends_with(['(', '[', '{'])
+            || code.ends_with(" do")
+            || code.ends_with('|') && (code.contains(" do |") || code.contains("{ |"));
+        i32::from(opens && !line.starts_with([' ', '\t']) && !code.ends_with(" end"))
+    }
+
+    fn names(text: &str, name: &str) -> bool {
+        text.split(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '?' | '!'))).any(|word| word.trim_end_matches(['?', '!']) == name.trim_end_matches(['?', '!']))
+    }
+
+    /// Whether `contract` can hold all of `scripts`: a def one of them writes at its top level is there for the others too.
     pub fn defs_agree(scripts: &[&str]) -> bool {
-        let mut seen: BTreeMap<String, String> = BTreeMap::new();
-        scripts.iter().filter_map(|script| top_level_defs(script)).flat_map(|(defs, _)| defs).all(|(name, text)| *seen.entry(name).or_insert_with(|| text.clone()) == text)
+        let own: Vec<Vec<(String, String)>> = scripts.iter().map(|script| top_level_defs(script).map_or_else(Vec::new, |(defs, _)| defs)).collect();
+        // Not only where both write it: a script that asks for the name, or whose def of it stays in place, would find this one.
+        own.iter().enumerate().all(|(i, defs)| {
+            defs.iter().all(|def| scripts.iter().enumerate().all(|(j, script)| i == j || own[j].contains(def) || !names(script, &def.0)))
+        })
     }
 
     /// Which of `scripts` a refusal of their `contract` points into, as `contract.rb:36:` does.
@@ -2259,6 +2300,9 @@ pub mod bundle {
         for group in groups {
             // Not a group with a case of another shard's: its tree would be neither the plan's nor this shard's own.
             let Some(chunk) = group.iter().map(|key| by_key.get(key.as_str()).copied()).collect::<Option<Vec<_>>>() else { continue };
+            if !defs_agree(&chunk.iter().map(|c| c.script.as_str()).collect::<Vec<_>>()) {
+                continue;
+            }
             taken.extend(chunk.iter().map(|c| c.key.as_str()));
             out.push(chunk);
         }
