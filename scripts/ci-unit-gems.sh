@@ -8,6 +8,8 @@ gem install --no-document surfguard -v 0.3.0
 gem install --no-document net-smtp
 # mocha: an emitted RSpec suite's rspec-mocks chains run through it (tests/emit_and_run/rspec_specs.rs).
 gem install --no-document mocha
+# factory_bot: an emitted RSpec suite's factories are built by it (tests/emit_and_run/rspec_specs.rs).
+gem install --no-document factory_bot
 # rspec: gems' own specs (tests/upstream).
 gem install --no-document rspec -v 3.13.2
 # The Rails the fixture locks (see generate-fixture), whole: the native Rails controls need

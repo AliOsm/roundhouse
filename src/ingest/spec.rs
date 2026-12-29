@@ -681,6 +681,15 @@ impl Reader<'_> {
             here.append(&mut included);
             included = here;
         }
+        let mut gem_modules: Vec<ClassId> = Vec::new();
+        for (filter, name) in &self.config.includes {
+            if GEM_MODULES.contains(&name.0.as_str())
+                && types.iter().any(|t| filter.applies_to(*t))
+                && !gem_modules.contains(name)
+            {
+                gem_modules.push(name.clone());
+            }
+        }
         // Not the session's `response` when the group, or a module it includes, defines its own.
         let session_response = request
             && !lets.iter().any(|(n, _, _)| n == "response")
@@ -815,7 +824,7 @@ impl Reader<'_> {
             body_classes: Vec::new(),
             helpers,
             constants: Vec::new(),
-            includes: Vec::new(),
+            includes: gem_modules,
             prepends: Vec::new(),
             unharnessed: None,
             top_level_loads: Vec::new(),
@@ -907,6 +916,10 @@ pub fn helper_file_name(required: &str) -> Option<&'static str> {
         _ => None,
     }
 }
+
+/// Modules of gems the emitted Ruby test helper loads: each group's test class includes the gem's own.
+/// (`lower::ruby_family_gems` refuses them on a target that does not run the gem.)
+const GEM_MODULES: &[&str] = &["FactoryBot::Syntax::Methods"];
 
 /// Configuration blocks that set up only matchers, which a spec reaches by name (refused there).
 const MATCHER_LIBRARIES: &[&str] = &["Shoulda::Matchers"];
@@ -1009,7 +1022,8 @@ impl SpecConfig {
 
     /// Once every helper file is read: a `config.include` of a module no
     /// support file defines is refused, unless it is one Rails already
-    /// mixes into its test cases (the harness's TestBase provides it).
+    /// mixes into its test cases (the harness's TestBase provides it) or
+    /// one of `GEM_MODULES`.
     /// Expectations in the helper methods read like those in examples.
     pub fn finish(&mut self, file: &str) -> IngestResult<()> {
         const PROVIDED: [&str; 1] = ["ActiveSupport::Testing::TimeHelpers"];
@@ -1018,7 +1032,7 @@ impl SpecConfig {
             if PROVIDED.contains(&name.0.as_str()) {
                 continue;
             }
-            if self.support_modules.iter().any(|lc| lc.name == name) {
+            if GEM_MODULES.contains(&name.0.as_str()) || self.support_modules.iter().any(|lc| lc.name == name) {
                 kept.push((filter, name));
                 continue;
             }
@@ -3310,7 +3324,7 @@ end
     #[test]
     fn unread_helper_items_are_refused() {
         for (find, replace) in [
-            ("config.include JsonHelpers, type: :request", "config.include FactoryBot::Syntax::Methods"),
+            ("config.include JsonHelpers, type: :request", "config.include Capybara::DSL"),
             ("config.filter_rails_from_backtrace!", "config.around { |example| example.run }"),
             ("config.filter_rails_from_backtrace!", "config.before(:suite) { DatabaseCleaner.clean }"),
             ("def count_things", "Timecop.safe_mode = true\ndef count_things"),

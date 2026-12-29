@@ -2451,13 +2451,13 @@ if defined?(TestBase) && !TestBase.method_defined?(:name)
   end
 end
 
-# Load FactoryBot definitions when the emitted tree carries `test/factories` or `spec/factories`
-# and the `factory_bot` gem is available. Guard ActiveSupport requires while loading `factory_bot`
+# Load FactoryBot definitions when the emitted tree carries `test/factories` or `spec/factories` (a folder, or
+# one `.rb` file) and the `factory_bot` gem is available. Guard ActiveSupport requires while loading `factory_bot`
 # so it binds to Roundhouse's CRuby runtime instead of pulling real `activesupport` on top of it.
 _rh_factory_paths = [
   File.expand_path("factories", __dir__),
   File.expand_path("../spec/factories", __dir__),
-].select { |dir| File.directory?(dir) }
+].select { |path| File.directory?(path) || File.file?("#{path}.rb") }
 unless _rh_factory_paths.empty?
   begin
     _rh_orig_req = Kernel.instance_method(:require)

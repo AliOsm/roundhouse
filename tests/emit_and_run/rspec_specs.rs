@@ -860,3 +860,100 @@ end
     assert!(wrong.errors.is_empty(), "{:?}", wrong.errors);
     assert!(!wrong.program_succeeded(), "the expectation did not run:\n{}\n{}", wrong.stdout, wrong.stderr);
 }
+
+// Factories from `spec/factories`, built by the factory_bot gem over the emitted models.
+const ARTICLE_FACTORY: &str = r#"FactoryBot.define do
+  factory :article do
+    sequence(:title) { |n| "Article #{n}" }
+    body { "A body that is long enough." }
+
+    trait :short do
+      body { "Short" }
+    end
+
+    trait :commented do
+      after(:create) { |article| create(:comment, article: article) }
+    end
+  end
+
+  factory :comment do
+    commenter { "Ann" }
+    body { "A comment that is long enough." }
+    article
+  end
+end
+"#;
+
+const FACTORY_SPEC: &str = r#"require "rails_helper"
+
+RSpec.describe Article, type: :model do
+  let(:article) { create(:article, title: "Named") }
+
+  it "creates a record" do
+    expect { article }.to change(Article, :count).by(1)
+    expect(article).to be_persisted
+    expect(article.title).to eq("Named")
+  end
+
+  it "builds without saving" do
+    draft = build(:article, :short)
+    expect(draft).to be_new_record
+    expect(draft).not_to be_valid
+    expect(draft.errors[:body].size).to eq(1)
+  end
+
+  it "runs a trait's callback" do
+    expect(create(:article, :commented).comments.count).to eq(1)
+  end
+
+  it "creates a list, and an association's own record" do
+    titles = create_list(:article, 3).map(&:title)
+    expect(titles.uniq.size).to eq(3)
+    expect(create(:comment).article).to be_persisted
+    expect(attributes_for(:article)[:body]).to eq("A body that is long enough.")
+  end
+end
+"#;
+
+const FACTORY_SUPPORT: &str = "RSpec.configure do |config|\n  config.include FactoryBot::Syntax::Methods\nend\n";
+
+fn factory_app(spec: &str) -> emit_and_run::Overlay {
+    app(SPEC)
+        .write("spec/support/factory_bot.rb", FACTORY_SUPPORT)
+        .write("spec/factories/articles.rb", ARTICLE_FACTORY)
+        .write("spec/models/article_factory_spec.rb", spec)
+}
+
+#[test]
+fn factory_bot_builds_the_records_of_an_example() {
+    let file = "test/models/models_article_factory_spec_test.rb";
+    factory_app(FACTORY_SPEC).run_test(file).assert_passes();
+    // Without the trait, the record no longer has the comment.
+    let run = factory_app(&FACTORY_SPEC.replacen("create(:article, :commented)", "create(:article)", 1)).run_test(file);
+    assert!(run.errors.is_empty(), "{:?}", run.errors);
+    assert!(!run.program_succeeded(), "the example passed without its trait:\n{}\n{}", run.stdout, run.stderr);
+}
+
+#[test]
+fn factory_bot_reads_a_single_factories_file() {
+    app(SPEC)
+        .write("spec/support/factory_bot.rb", FACTORY_SUPPORT)
+        .write("spec/factories.rb", ARTICLE_FACTORY)
+        .write("spec/models/article_factory_spec.rb", FACTORY_SPEC)
+        .run_test("test/models/models_article_factory_spec_test.rb")
+        .assert_passes();
+}
+
+#[test]
+fn factory_bot_is_declared_on_ruby_and_refused_where_the_gem_does_not_run() {
+    use roundhouse::project::BuildTarget;
+    for target in [BuildTarget::Ruby, BuildTarget::Jruby] {
+        let (emitted, errors) = factory_app(FACTORY_SPEC).emit(target);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(std::fs::read_to_string(emitted.join("Gemfile")).unwrap().contains("gem \"factory_bot\""));
+    }
+    for target in [BuildTarget::Spinel, BuildTarget::Go] {
+        let (_, errors) = factory_app(FACTORY_SPEC).emit(target);
+        assert!(errors.iter().any(|e| e.contains("FactoryBot::Syntax::Methods")), "{errors:?}");
+    }
+}

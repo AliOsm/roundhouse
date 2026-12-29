@@ -15802,7 +15802,7 @@ fn apply_test_gem_wiring(files: &mut Vec<(String, String)>, lock: Option<&crate:
     // every understood `stub_request` chain to the slot by the time this
     // scan runs, so on the ruby family the slot's delegate is what reaches
     // the gem — and that is the demand.
-    const TEST_GEMS: [(Marker, &str, &str); 12] = [
+    const TEST_GEMS: [(Marker, &str, &str); 13] = [
         (Marker::AnyText(&["WebMock.", "WebMock::", "HttpStub."]), "webmock", "webmock/minitest"),
         // `MochaBridge.` is the lowering's own spelling of a chain it hands
         // back to the gem (`lower::mocha`), and the paren-less forms are
@@ -15830,12 +15830,14 @@ fn apply_test_gem_wiring(files: &mut Vec<(String, String)>, lock: Option<&crate:
         (Marker::Constant("Marcel"), "marcel", "marcel"),
         (Marker::Constant("Net::SSH"), "net-ssh", "net/ssh"),
         (Marker::Constant("Ed25519"), "ed25519", "ed25519"),
+        // No require here: `test_support_cruby.rb` loads it, keeping its Active Support out.
+        (Marker::Constant("FactoryBot"), "factory_bot", ""),
     ];
 
     let mut needed: Vec<(&str, &str)> = Vec::new();
     for (marker, gem, entry) in TEST_GEMS {
         let demanded = files.iter().any(|(p, c)| {
-            p.starts_with("test/")
+            (p.starts_with("test/") || p.starts_with("spec/factories"))
                 && p.ends_with(".rb")
                 // …but NOT our own shim. `test/test_helper.rb` is the
                 // emitted helper, not a test body, so a gem name in it is
@@ -15846,6 +15848,7 @@ fn apply_test_gem_wiring(files: &mut Vec<(String, String)>, lock: Option<&crate:
                 // for every app, and the blog fixture (which has no such
                 // gem) stopped loading at all.
                 && p != "test/test_helper.rb"
+                && p != "test/test_support_cruby.rb"
                 && match marker {
                     Marker::Constant(konst) => names_constant(c, konst),
                     Marker::AnyText(needles) => needles.iter().any(|n| c.contains(n)),
@@ -15871,7 +15874,7 @@ fn apply_test_gem_wiring(files: &mut Vec<(String, String)>, lock: Option<&crate:
     // One require, in the helper every test file loads — the place the
     // app put it.
     if let Some((_, helper)) = files.iter_mut().find(|(p, _)| p == "test/test_helper.rb") {
-        for (gem, entry) in &needed {
+        for (gem, entry) in needed.iter().filter(|(_, entry)| !entry.is_empty()) {
             let line = format!("require {entry:?}");
             if helper.contains(&line) {
                 continue;
@@ -20972,7 +20975,7 @@ fn walk_ruby(
 }
 
 /// Copy `.rb` FactoryBot definition files from `test/factories/` and
-/// `spec/factories/` for the Ruby target. Rejects hidden entries and symlinks,
+/// `spec/factories/`, and `test/factories.rb` / `spec/factories.rb`, for the Ruby target. Rejects hidden entries and symlinks,
 /// and enforces canonical containment inside `fixture`. Secret data-filename
 /// filtering is intentionally not applied because these are Ruby code files
 /// (e.g. `test/factories/api_tokens.rb`), not raw data/credential assets.
@@ -21012,6 +21015,15 @@ fn carry_factory_files(fixture: &Path, out: &mut Vec<(String, String)>) -> Resul
     }
 
     let Ok(canon_fixture) = fs::canonicalize(fixture) else { return Ok(()) };
+    for single in ["test/factories.rb", "spec/factories.rb"] {
+        let path = fixture.join(single);
+        if fs::symlink_metadata(&path).is_ok_and(|m| m.is_file())
+            && fs::canonicalize(&path).is_ok_and(|p| p.starts_with(&canon_fixture))
+            && let Ok(text) = fs::read_to_string(&path)
+        {
+            out.push((single.to_string(), text));
+        }
+    }
     for (src_rel, dst_prefix) in [
         ("test/factories", "test/factories/"),
         ("spec/factories", "spec/factories/"),
