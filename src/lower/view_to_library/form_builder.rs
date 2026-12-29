@@ -3703,7 +3703,33 @@ pub(super) fn emit_form_builder_block_inline(
 /// so nothing in the corpus reaches that read; an app that does needs
 /// the store-flattening to be taught about nested bindings, not a
 /// workaround here.
+/// [`child_fields`], whose runtime builder, where it has one, is numbered: the block around it may hand on one of its name.
 fn emit_fields_for(
+    binding: &FormBuilderBinding,
+    positional: &[&Expr],
+    opts: &[(Expr, Expr)],
+    params: &[Symbol],
+    body: &Expr,
+    ctx: &ViewCtx,
+) -> Option<Vec<Expr>> {
+    fn assigns(e: &Expr, name: &Symbol) -> bool {
+        let mut found = matches!(&*e.node, ExprNode::Assign { target: super::LValue::Var { name: written, .. }, value }
+            if written == name && matches!(&*value.node, ExprNode::Send { method, recv: Some(_), .. } if method.as_str() == "new"));
+        e.node.for_each_child(&mut |c| found |= assigns(c, name));
+        found
+    }
+    let mut out = child_fields(binding, positional, opts, params, body, ctx)?;
+    let Some(param) = params.first().filter(|param| ctx.form_records.iter().any(|outer| outer.form_param == param.as_str())) else { return Some(out) };
+    if out.iter().any(|e| assigns(e, param)) {
+        let seq = ctx.temp_seq.get();
+        ctx.temp_seq.set(seq + 1);
+        let own = Symbol::from(format!("{}_builder{seq}", param.as_str()));
+        out.iter_mut().for_each(|e| renamed_var(e, param, &own));
+    }
+    Some(out)
+}
+
+fn child_fields(
     binding: &FormBuilderBinding,
     positional: &[&Expr],
     opts: &[(Expr, Expr)],
@@ -3847,17 +3873,27 @@ fn emit_fields_for(
 
 /// `name` read as `with` in `e`, but in a block that binds it.
 fn renamed_var(e: &mut Expr, name: &Symbol, with: &Symbol) {
+    if matches!(&*e.node, ExprNode::Lambda { .. }) && crate::lower::nested_hidden_id::binds(e, name) {
+        return;
+    }
+    let target = |target: &mut super::LValue| {
+        if let super::LValue::Var { name: written, .. } = target
+            && written == name
+        {
+            *written = with.clone();
+        }
+    };
     match &mut *e.node {
-        ExprNode::Lambda { params, .. } if params.contains(name) => return,
         ExprNode::Var { name: read, .. } if read == name => *read = with.clone(),
-        ExprNode::Assign { target: super::LValue::Var { name: written, .. }, .. } if written == name => *written = with.clone(),
+        ExprNode::Assign { target: written, .. } | ExprNode::OpAssign { target: written, .. } => target(written),
+        ExprNode::MultiAssign { targets, .. } => targets.iter_mut().for_each(target),
         _ => {}
     }
     e.node.for_each_child_mut(&mut |c| renamed_var(c, name, with));
 }
 
 fn mentions_var(e: &Expr, name: &Symbol) -> bool {
-    if matches!(&*e.node, ExprNode::Lambda { params, .. } if params.contains(name)) {
+    if matches!(&*e.node, ExprNode::Lambda { .. }) && crate::lower::nested_hidden_id::binds(e, name) {
         return false;
     }
     let mut found = matches!(&*e.node, ExprNode::Var { name: read, .. } if read == name);
@@ -3895,7 +3931,7 @@ pub(super) fn emit_formless_fields_for(span: Span, args: &[Expr], block: &Expr, 
         }),
         _ => field_symbol(Some(first)).map(|name| name.as_str().to_string()),
     };
-    if ends.is_some_and(|end| end.ends_with("[]") || end.is_empty()) {
+    if ends.is_some_and(|end| end.ends_with("[]") || end.ends_with("[]]") || end.is_empty()) {
         return refuse("an empty name, or one that ends in `[]`, is not modeled");
     }
     let class_of = |e: &Expr| match e.ty.as_ref().map(|ty| ty.peel_nilable()) {
@@ -4012,12 +4048,9 @@ pub(super) fn emit_formless_fields_for(span: Span, args: &[Expr], block: &Expr, 
         // The name, the record, then what is made of the name: the record's expression may write to it.
         out.insert(0, assign(&given, send(Some(grounded(&name)), "to_s", vec![], None, false)));
         // Not written as if it named fields: what Rails makes of these two is not modeled.
-        let unnamed = Expr::new(Span::synthetic(), ExprNode::BoolOp {
-            op: crate::expr::BoolOpKind::Or,
-            surface: Default::default(),
-            left: send(Some(var(&given)), "empty?", vec![], None, false),
-            right: send(Some(var(&given)), "end_with?", vec![lit_str("[]".to_string())], None, true),
-        });
+        let or = |left: Expr, right: Expr| Expr::new(Span::synthetic(), ExprNode::BoolOp { op: crate::expr::BoolOpKind::Or, surface: Default::default(), left, right });
+        let ends = |with: &str| send(Some(var(&given)), "end_with?", vec![lit_str(with.to_string())], None, true);
+        let unnamed = or(or(send(Some(var(&given)), "empty?", vec![], None, false), ends("[]")), ends("[]]"));
         let error = Expr::new(Span::synthetic(), ExprNode::Const { path: vec![Symbol::from("ArgumentError")] });
         out.push(Expr::new(Span::synthetic(), ExprNode::If {
             cond: unnamed,

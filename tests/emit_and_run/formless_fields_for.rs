@@ -28,6 +28,10 @@ const HANDED_PAGE: &str = r##"<% @cards.each_with_index do |card, i| %><%= field
 const HANDED_TWICE: &str = r##"<%= fields_for :outer, @cards.first do |f| %><%= fields_for :inner, @cards.last do |f| %><%= render "loans/card", f: f %><% end %><%= render "loans/card", f: f %><% end %>
 "##;
 
+/// The inner one on the outer builder, which nothing numbered.
+const HANDED_ON_ITS_OWN: &str = r##"<%= fields_for :outer, @cards.first do |f| %><%= f.fields_for :inner, @cards.last do |f| %><%= render "loans/card", f: f %><% end %><%= render "loans/card", f: f %><% end %>
+"##;
+
 const REBOUND: &str = r##"<%= fields_for :card, @cards.first do |f| %><% ["x"].each do |f| %><i><%= f %></i><% end %><%= f.text_field :tag1 %><% end %>
 "##;
 
@@ -66,13 +70,14 @@ fn builders_of_one_name_are_told_apart() {
         let test = HANDED.split("  test ").next().unwrap().to_owned()
             + "  test \"the page\" do\n    get \"/loans/new\"\n    assert_equal %w["
             + wanted
-            + "], response.body.scan(/name=\"(\\w+\\[tag1\\])\"/).flatten\n  end\nend\n";
+            + "], response.body.scan(/name=\"([\\w\\[\\]]+\\[tag1\\])\"/).flatten\n  end\nend\n";
         app()
             .write("app/views/loans/new.html.erb", page)
             .write("app/views/loans/_card.html.erb", "<p><%= f.text_field :tag1, class: \"k\" %></p>\n")
             .write(TEST, &test)
     };
     page(HANDED_TWICE, "inner[tag1] outer[tag1]").run_test(TEST).assert_passes();
+    page(HANDED_ON_ITS_OWN, "outer[inner][tag1] outer[tag1]").run_test(TEST).assert_passes();
     page(REBOUND, "card[tag1]").run_test(TEST).assert_passes();
     let (_emitted, errors) = page(REBOUND, "card[tag1]").emit(roundhouse::project::BuildTarget::Spinel);
     assert!(errors.is_empty(), "{errors:?}");
