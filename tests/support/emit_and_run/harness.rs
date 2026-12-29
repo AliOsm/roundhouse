@@ -2199,6 +2199,48 @@ pub mod bundle {
         chunk.len() > 1 || chunk.iter().any(|case| case.tests.len() > 1)
     }
 
+    /// What each constant `files` open at their top level is: `module`, or `class` and the superclass it names, if any.
+    pub fn constant_kinds<'a>(files: impl IntoIterator<Item = &'a str>) -> BTreeMap<String, std::collections::BTreeSet<String>> {
+        let mut kinds: BTreeMap<String, std::collections::BTreeSet<String>> = BTreeMap::new();
+        for file in files {
+            let parsed = ruby_prism::parse(file.as_bytes());
+            let Some(program) = parsed.node().as_program_node() else { continue };
+            for statement in program.statements().body().iter() {
+                let source = |node: ruby_prism::Node| String::from_utf8_lossy(node.location().as_slice()).trim_start_matches("::").to_string();
+                let (path, kind) = if let Some(class) = statement.as_class_node() {
+                    (class.constant_path(), format!("class {}", class.superclass().map(source).unwrap_or_default()))
+                } else if let Some(module) = statement.as_module_node() {
+                    (module.constant_path(), "module".to_string())
+                } else {
+                    continue;
+                };
+                kinds.entry(source(path)).or_default().insert(kind);
+            }
+        }
+        kinds
+    }
+
+    /// Whether the files these are the kinds of can be one program: no name is a class in one and a module in another, nor
+    /// a class of two superclasses.
+    pub fn kinds_agree(all: &[&BTreeMap<String, std::collections::BTreeSet<String>>]) -> bool {
+        let mut seen: BTreeMap<&str, &str> = BTreeMap::new();
+        // Not `class X` without a superclass against `class X < Y`: it reopens it.
+        all.iter().flat_map(|kinds| kinds.iter()).flat_map(|(name, kinds)| kinds.iter().map(move |kind| (name.as_str(), kind.as_str()))).all(|(name, kind)| {
+            let held = seen.entry(name).or_insert(kind);
+            if *held == "class " && kind != "module" {
+                *held = kind;
+            }
+            *held == kind || kind == "class " && *held != "module"
+        })
+    }
+
+    fn case_kinds(case: &Case) -> BTreeMap<String, std::collections::BTreeSet<String>> {
+        constant_kinds(case.edits.iter().filter_map(|edit| match edit {
+            Edit::Write { path, content } if path.ends_with(".rb") => std::str::from_utf8(content).ok(),
+            _ => None,
+        }))
+    }
+
     /// The cases that may share one build, at most `GROUP` each.
     fn chunks<'a>(cases: impl IntoIterator<Item = &'a Case>) -> Vec<Vec<&'a Case>> {
         // Not apart on their edits to the app's files: a test that fails beside a shared build runs again alone
@@ -2211,12 +2253,18 @@ pub mod bundle {
         // routes and schema) does not compose, so each chunk takes only cases that merge with it.
         let mut out = Vec::new();
         for group in groups.into_values() {
+            // Not read again for each chunk tried: that parses every file hundreds of times.
+            let kinds: BTreeMap<&str, _> = group.iter().map(|case| (case.key.as_str(), case_kinds(case))).collect();
             let mut left = group;
             while !left.is_empty() {
                 let mut chunk = vec![left.remove(0)];
                 let mut rest = Vec::new();
                 for case in left {
                     chunk.push(case);
+                    if !kinds_agree(&chunk.iter().map(|c| &kinds[c.key.as_str()]).collect::<Vec<_>>()) {
+                        rest.push(chunk.pop().unwrap());
+                        continue;
+                    }
                     if chunk.len() > GROUP || merged_edits(&chunk).is_none() || !defs_agree(&chunk.iter().map(|c| c.script.as_str()).collect::<Vec<_>>()) {
                         rest.push(chunk.pop().unwrap());
                     }

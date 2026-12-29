@@ -222,6 +222,22 @@ fn a_scripts_own_methods_are_defined_outside_its_condition() {
 }
 
 #[test]
+fn a_name_that_is_a_class_in_one_case_and_a_module_in_another_keeps_them_apart() {
+    use emit_and_run::bundle::{constant_kinds, kinds_agree};
+    let model = constant_kinds(["class Shelf < ApplicationRecord\n  class Row; end\nend\n"]);
+    let gem = constant_kinds(["module Shelf\nend\n", "module Shelf\n  class Config; end\nend\n"]);
+    let reopened = constant_kinds(["class Shelf\nend\n"]);
+    let other_parent = constant_kinds(["class ::Shelf < Array\nend\n"]);
+    assert!(!kinds_agree(&[&model, &gem]));
+    assert!(!kinds_agree(&[&gem, &model]));
+    assert!(!kinds_agree(&[&gem, &reopened]));
+    assert!(!kinds_agree(&[&reopened, &gem]));
+    assert!(!kinds_agree(&[&model, &reopened, &other_parent]));
+    assert!(kinds_agree(&[&reopened, &model, &reopened, &model]));
+    assert!(kinds_agree(&[&gem, &gem, &constant_kinds(["class Row\nend\n", "x = 1\n"])]));
+}
+
+#[test]
 fn a_method_two_cases_add_with_different_bodies_is_named_for_the_merge_to_refuse() {
     use emit_and_run::bundle::added_methods;
     let find = "class Article < ApplicationRecord\n";
