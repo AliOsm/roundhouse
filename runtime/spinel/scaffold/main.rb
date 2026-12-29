@@ -473,7 +473,7 @@ module Main
     # loop once res.start_websocket is set; none of the HTTP routing
     # below applies to the upgraded connection.
     if req.path == "/cable"
-      Cable.upgrade(req, res)
+      Cable.upgrade(req, res, request_obj)
       return
     end
 
