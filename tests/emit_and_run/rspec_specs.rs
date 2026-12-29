@@ -239,6 +239,11 @@ end
     let file = "test/models/models_article_net_spec_test.rb";
     overlay(SUPPORT).run_test(file).assert_passes();
     overlay(&SUPPORT.replacen("WebMock.disable_net_connect!(allow_localhost: true)\n", "", 1)).run_test(file).assert_passes();
+    // VCR's rule alone, with nothing of WebMock's own.
+    let vcr = SUPPORT.replacen("require \"webmock/rspec\"\n", "", 1).replacen("WebMock.disable_net_connect!(allow_localhost: true)\n", "", 1);
+    let (stubbed, stopped) = (SPEC_BODY.find("  it \"answers").unwrap(), SPEC_BODY.find("  it \"stops").unwrap());
+    let only_stopped = format!("{}{}", &SPEC_BODY[..stubbed], &SPEC_BODY[stopped..]);
+    overlay(&vcr).write("spec/models/article_net_spec.rb", &only_stopped).run_test(file).assert_passes();
     let (_, errors) = overlay(SUPPORT).emit(roundhouse::project::BuildTarget::Spinel);
     assert!(errors.is_empty(), "{errors:?}");
 }
