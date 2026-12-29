@@ -4567,6 +4567,8 @@ end
     app.sources = macro_sources;
     // After the splice: a guard constant may live on an ancestor or arrive with a concern.
     super::caches_page::expand(&mut app);
+    // After the splice: a concern's `included do` may add one.
+    super::controller_etag::expand(&mut app);
     super::rescue_from_lists::expand(&mut app);
     // After the splice and the macros: a concern's action, or one a macro synthesizes, gates its permit too.
     super::conditional_permit::apply(&mut app);
