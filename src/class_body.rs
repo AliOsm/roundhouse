@@ -107,7 +107,7 @@ impl BodyStatement {
         }
     }
 
-    fn call(&self) -> Option<&Expr> {
+    pub fn call(&self) -> Option<&Expr> {
         match &self.item {
             BodyItem::Call(call) => Some(call),
             _ => None,
@@ -154,7 +154,7 @@ impl BodyStatement {
         matches!(self.item, BodyItem::Listed { span, .. } if is_generated(span))
     }
 
-    fn include(&self) -> Option<&Include> {
+    pub fn include(&self) -> Option<&Include> {
         match &self.item {
             BodyItem::Include(include) => Some(include),
             _ => None,
@@ -294,6 +294,21 @@ impl ClassBody {
             (self.0.len(), self.0.last().map_or(0, |s| s.at))
         };
         self.0.insert(index, BodyStatement { item: BodyItem::Method(Box::new(method), None), at });
+    }
+
+    pub fn add_methods(&mut self, methods: impl IntoIterator<Item = MethodDef>) {
+        methods.into_iter().for_each(|method| self.add_method(method));
+    }
+
+    /// `methods`, ahead of the first statement `there` picks, which needs them
+    /// as it runs; taken in as others are when it picks none.
+    pub fn insert_methods(&mut self, methods: impl IntoIterator<Item = MethodDef>, there: impl Fn(&BodyStatement) -> bool) {
+        let Some(index) = self.0.iter().position(there) else {
+            return self.add_methods(methods);
+        };
+        let at = self.0[index].at;
+        let methods = methods.into_iter().map(|method| BodyStatement { item: BodyItem::Method(Box::new(method), None), at });
+        self.0.splice(index..index, methods);
     }
 
     /// Methods the class's own of the same name override, so none goes behind one of those. A generated one goes
@@ -893,11 +908,12 @@ impl<'a> RunOrder<'a> {
         })
     }
 
-    /// Where the class's own statement at `offset` runs; with none there,
-    /// after those ahead of it.
+    /// Where the `include` at `offset` runs; with none there, after the
+    /// statements ahead of it. Not any statement there: the methods a hook
+    /// makes have the span of the `include` that runs it.
     pub fn place_at(&self, offset: u32) -> BodyPlace {
         let statements = &self.body.0;
-        let own = statements.iter().position(|s| s.step().is_none() && s.at == offset && s.span().start == offset);
+        let own = statements.iter().position(|s| s.at == offset && s.include().is_some_and(|include| include.span.start == offset));
         let index = own.unwrap_or_else(|| statements.iter().rposition(|s| s.at < offset).map_or(0, |i| i + 1));
         BodyPlace { index, listed: own.is_some(), start: offset }
     }
@@ -965,6 +981,25 @@ mod tests {
         lc.ran.insert([super::BodyStatement::own(original.name_span)]);
         lc.add_method(original);
         assert_eq!(names(&lc), ["a", "b", "c", "a"]);
+    }
+
+    #[test]
+    fn a_method_can_go_ahead_of_an_empty_body() {
+        let mut lc = class("class A\nend\n");
+        let a = class(THREE).method_at(0).clone();
+        lc.ran.insert_methods([a], |_| true);
+        assert_eq!(names(&lc), ["a"]);
+    }
+
+    #[test]
+    fn methods_go_ahead_of_the_statement_that_needs_them() {
+        let mut lc = class("class A\n  def a = 1\n  include M\n  def b = 2\nend\n");
+        let made = |name: &str| crate::dialect::MethodDef { name: name.into(), ..lc.method_at(1).clone() };
+        let (x, y) = (made("x"), made("y"));
+        lc.ran.insert_methods([x, y], |s| s.include().is_some());
+        assert_eq!(names(&lc), ["a", "x", "y", "b"]);
+        let include = lc.ran.statements().iter().position(|s| s.include().is_some());
+        assert_eq!(include, Some(3));
     }
 
     #[test]

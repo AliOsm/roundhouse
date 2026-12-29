@@ -5470,7 +5470,7 @@ pub(crate) fn apply_scope_lowering(lcs: &mut [LibraryClass], app: &App) {
                 }
             }
         }
-        lc.add_methods(includer_copies);
+        lc.ran.insert_methods(includer_copies, |s| s.include().is_some());
         lc.conditional_definitions.extend(carried_conditionals);
     }
     drop(_span);
