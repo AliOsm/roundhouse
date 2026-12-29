@@ -4461,7 +4461,9 @@ pub(super) fn rewrite_redirect_to(
             let new_first = match &*first.node {
                 // Not a String (`redirect_to @url`), nor a name no route has: both are the runtime's to answer.
                 ExprNode::Ivar { name }
-                    if !matches!(first.ty, Some(crate::ty::Ty::Str)) && route_helpers.contains_key(&format!("{}_path", name.as_str())) =>
+                    if !matches!(first.ty, Some(crate::ty::Ty::Str))
+                        // Empty where the target does not hand its routes over.
+                        && (route_helpers.is_empty() || route_helpers.contains_key(&format!("{}_path", name.as_str()))) =>
                 {
                     polymorphic_path(name, e.span, route_helpers)
                 }
