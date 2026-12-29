@@ -39,12 +39,16 @@ fn walk(e: &Expr) {
             },
             _ => continue,
         };
+        // A string of its own (`body: "B"`) is `render_to_string`'s other half, which reads its options itself.
+        let of_template = !entries.iter().any(|(key, _)| {
+            matches!(&*key.node, ExprNode::Lit { value: Literal::Sym { value } } if matches!(value.as_str(), "body" | "plain" | "html" | "json" | "xml"))
+        });
         for (key, value) in entries {
             let ExprNode::Lit { value: Literal::Sym { value: name } } = &*key.node else { continue };
             let detail = match name.as_str() {
                 "variants" => "the template of a named variant is not picked; `request.variant =` before the render is",
                 "inline" | "collection" if to_string => "it is rendered by `render` alone",
-                "layout" if to_string && !matches!(&*value.node, ExprNode::Lit { .. }) => "a layout known only when the action runs is chosen by `render` alone",
+                "layout" if to_string && of_template && !matches!(&*value.node, ExprNode::Lit { .. }) => "a layout known only when the action runs is chosen by `render` alone",
                 _ => continue,
             };
             super::prism::push(Diagnostic::unsupported(e.span, None, Symbol::from(format!("{} {}:", method.as_str(), name.as_str())), detail));

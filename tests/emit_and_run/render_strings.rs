@@ -44,10 +44,10 @@ fn a_render_option_nothing_reads_is_reported() {
 /// A subclass has the template the base's action falls back to, which the base's own body cannot name.
 #[test]
 fn an_arm_that_falls_back_to_a_subclasss_template_is_reported() {
-    let errors = super::emit_and_run::real_blog()
+    let (_emitted, errors) = super::emit_and_run::real_blog()
         .write("app/controllers/shown_controller.rb", "class ShownController < ApplicationController\n  def odd\n    respond_to do |format|\n      format.html { |v| v.phone { head :ok } }\n    end\n  end\nend\n")
         .write("app/controllers/pages_controller.rb", "class PagesController < ShownController\nend\n")
         .write("app/views/pages/odd.html.erb", "<p>odd</p>\n")
-        .check_errors();
+        .emit(roundhouse::project::BuildTarget::Ruby);
     assert!(errors.iter().any(|e| e.contains("per request variant")), "{errors:?}");
 }

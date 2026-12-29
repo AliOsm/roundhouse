@@ -35,10 +35,15 @@ pub(super) fn expand(app: &mut App) {
         src.push_str(&format!("  def _etaggers(options)\n    super(options) + [{}]\n  end\n", calls.join(", ")));
         if super::controller_macro_synth::append_private_actions(controller, "<etag>", &src) {
             controller.body.retain(|item| etagger(item).is_none());
-        } else {
-            // Not a warning: without the block, one user's ETag answers another's request.
+        }
+    }
+    for item in app.controllers.iter().flat_map(|c| &c.body) {
+        // Not a warning: without the block, one user's ETag answers another's request.
+        if let ControllerBodyItem::Unknown { expr, .. } = item
+            && matches!(&*expr.node, ExprNode::Send { recv: None, method, block: Some(_), .. } if method.as_str() == "etag")
+        {
             super::prism::push(crate::diagnostic::Diagnostic::unsupported(
-                blocks[0].1.span,
+                expr.span,
                 None,
                 Symbol::from("etag"),
                 "an `etag` block that cannot be written as a method",
