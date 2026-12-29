@@ -71,7 +71,7 @@ fn branches(e: &Expr) -> bool {
 }
 
 /// Whether `e` is a block that names `param` again: what it calls on the name is another builder's.
-fn binds(e: &Expr, param: &Symbol) -> bool {
+pub(crate) fn binds(e: &Expr, param: &Symbol) -> bool {
     let ExprNode::Lambda { params, extra_params, rest_param, block_param, block_locals, .. } = &*e.node else { return false };
     params.contains(param)
         || extra_params.iter().any(|extra| extra.name == *param)

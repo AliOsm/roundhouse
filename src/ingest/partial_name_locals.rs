@@ -16,12 +16,13 @@ pub(super) fn expand(app: &mut App) {
         }
         let mut locals = Vec::new();
         rendered_locals(&view.body, &mut locals);
-        // Not a local the partial writes itself, nor a method a helper answers.
-        locals.retain(|local| !assigns(&view.body, local) && !app.library_classes.iter().any(|lc| lc.methods().any(|m| m.name == *local)));
+        // Not a local the partial writes itself, nor a method a helper answers, nor the record `object:` and `collection:` give.
+        let record = view.name.as_str().rsplit('/').next().unwrap_or_default().trim_start_matches('_');
+        let helper = |local: &Symbol| app.library_classes.iter().any(|lc| lc.name.0.as_str().ends_with("Helper") && lc.methods().any(|m| m.name == *local));
+        locals.retain(|local| local.as_str() != record && !assigns(&view.body, local) && !helper(local));
         for local in locals {
-            if let Some(names) = handed_names(app, view.name.as_str(), &local)
-                && !names.is_empty()
-            {
+            let declared = view.strict_locals.iter().flatten().find(|param| param.name == local).and_then(|param| param.default.as_ref());
+            if let Some(names) = handed_names(app, view.name.as_str(), &local, declared) {
                 found.push((at, local, names));
             }
         }
@@ -70,46 +71,63 @@ fn assigns(e: &Expr, local: &Symbol) -> bool {
     let mut found = match &*e.node {
         ExprNode::Assign { target, .. } | ExprNode::OpAssign { target, .. } => names(target),
         ExprNode::MultiAssign { targets, .. } => targets.iter().any(names),
-        ExprNode::Lambda { params, .. } => params.contains(local),
+        ExprNode::Lambda { .. } => crate::lower::nested_hidden_id::binds(e, local),
         _ => false,
     };
     e.node.for_each_child(&mut |c| found |= assigns(c, local));
     found
 }
 
+/// What the renders of a partial hand it under one name.
+struct Handed {
+    names: Vec<String>,
+    /// Whether any hands it something: a partial nothing renders is left alone.
+    given: bool,
+    /// Whether every one of them is written out.
+    known: bool,
+}
+
 /// Every name a render of `partial` hands it as `local`, or `None` where one of them is not written out.
-fn handed_names(app: &App, partial: &str, local: &Symbol) -> Option<Vec<String>> {
-    let mut names = Vec::new();
-    let mut known = true;
+fn handed_names(app: &App, partial: &str, local: &Symbol, declared: Option<&Expr>) -> Option<Vec<String>> {
+    let mut handed = Handed { names: Vec::new(), given: false, known: true };
     for view in &app.views {
         let dir = view.name.as_str().rsplit_once('/').map(|(dir, _)| dir);
-        scan(&view.body, dir, partial, local, &mut names, &mut known);
+        scan(&view.body, dir, partial, local, &mut handed);
     }
-    let mut outside = |body: &Expr| scan(body, None, partial, local, &mut names, &mut known);
+    let mut outside = |body: &Expr| scan(body, None, partial, local, &mut handed);
     for controller in &app.controllers {
         for item in &controller.body {
             match item {
                 ControllerBodyItem::Action { action, .. } => outside(&action.body),
                 ControllerBodyItem::ClassMethod { method, .. } => outside(&method.body),
+                // A `rescue_from` block among them.
+                ControllerBodyItem::Unknown { expr, .. } => outside(expr),
                 _ => {}
             }
         }
     }
     app.library_classes.iter().flat_map(|lc| lc.methods()).for_each(|m| outside(&m.body));
     for item in app.models.iter().flat_map(|model| &model.body) {
-        if let ModelBodyItem::Method { method, .. } = item {
-            outside(&method.body);
+        match item {
+            ModelBodyItem::Method { method, .. } => outside(&method.body),
+            ModelBodyItem::Unknown { expr, .. } => outside(expr),
+            _ => {}
         }
     }
-    known.then_some(names)
+    // What a render that leaves it out gets.
+    if let Some(default) = declared {
+        handed.known &= names_in(default, &mut handed.names);
+    }
+    (handed.known && handed.given).then_some(handed.names)
 }
 
 fn entry<'a>(entries: &'a [(Expr, Expr)], key: &str) -> Option<&'a Expr> {
-    entries.iter().find(|(k, _)| matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == key)).map(|(_, v)| v)
+    // The last of a key written twice, as Ruby keeps.
+    entries.iter().rev().find(|(k, _)| matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == key)).map(|(_, v)| v)
 }
 
-fn scan(e: &Expr, dir: Option<&str>, partial: &str, local: &Symbol, names: &mut Vec<String>, known: &mut bool) {
-    e.node.for_each_child(&mut |c| scan(c, dir, partial, local, names, known));
+fn scan(e: &Expr, dir: Option<&str>, partial: &str, local: &Symbol, handed: &mut Handed) {
+    e.node.for_each_child(&mut |c| scan(c, dir, partial, local, handed));
     let ExprNode::Send { method, args, .. } = &*e.node else { return };
     if !matches!(method.as_str(), "render" | "render_to_string") {
         return;
@@ -140,21 +158,32 @@ fn scan(e: &Expr, dir: Option<&str>, partial: &str, local: &Symbol, names: &mut 
     let (target, base) = partial.rsplit_once('/').unwrap_or(("", partial));
     let same = |written: &str| match written.rsplit_once('/') {
         Some((d, n)) => d.trim_start_matches('/') == target && base.strip_prefix('_') == Some(n),
-        // Beside the view, or where the controller of the page keeps its own.
-        None => base.strip_prefix('_') == Some(written) && dir.is_none_or(|dir| dir == target || dir.is_empty()),
+        None => base.strip_prefix('_') == Some(written) && dir == Some(target),
     };
     if named.is_some_and(|written| !same(written)) {
+        // A name without a directory may still be this one: Rails looks in the controller's and its ancestors' directories.
+        handed.known &= named != base.strip_prefix('_');
+        return;
+    }
+    // `object: x, as: :top` hands it under that name.
+    if options.as_ref().and_then(|options| entry(options, "as")).is_some_and(|name| {
+        matches!(&*name.node, ExprNode::Lit { value: Literal::Sym { value } } if value == local) || !matches!(&*name.node, ExprNode::Lit { .. })
+    }) {
+        handed.known = false;
         return;
     }
     let Some(given) = given else {
         // Locals that are not written out may hold any name; a render of something unnamed may be of another partial.
-        *known &= named.is_none();
+        handed.known &= named.is_none();
         return;
     };
     let splat = given.iter().any(|(k, _)| matches!(&*k.node, ExprNode::KeywordSplat { .. })) || given.iter().any(|(_, v)| matches!(&*v.node, ExprNode::KeywordSplat { .. }));
     match entry(&given, local.as_str()) {
-        Some(value) => *known &= names_in(value, names),
-        None => *known &= !(splat && named.is_some()),
+        Some(value) => {
+            handed.given = true;
+            handed.known &= names_in(value, &mut handed.names);
+        }
+        None => handed.known &= !(splat && named.is_some()),
     }
 }
 
