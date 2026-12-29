@@ -222,8 +222,8 @@ form:
 - in `RSpec.configure`: `before` and `after` hooks (also `prepend_` and
   `append_`), `include` of a module a support file defines or of
   `FactoryBot::Syntax::Methods` (Ruby and JRuby, which run the gem over
-  `spec/factories/` or `spec/factories.rb`, and `faker` where those or
-  an example name it; refused on other targets),
+  `spec/factories/` or `spec/factories.rb`, loading `faker` where those
+  or an example name it; the `include` is refused on other targets),
   `infer_spec_type_from_file_location!`, and settings that change no
   verdict (fixture paths, ordering, backtraces, formatters, the
   transaction mode);
