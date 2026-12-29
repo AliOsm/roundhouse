@@ -220,8 +220,7 @@ the file alone, unrequired, registers nothing, as in RSpec), and the
 form:
 
 - in `RSpec.configure`: `before` and `after` hooks (also `prepend_` and
-  `append_`), `include` of a module a support file defines or of
-  `ActiveJob::TestHelper`,
+  `append_`), `include` of a module a support file defines,
   `infer_spec_type_from_file_location!`, and settings that change no
   verdict (fixture paths, ordering, backtraces, formatters, the
   transaction mode);
@@ -232,7 +231,8 @@ form:
 - methods the helper files define at the top level, for the examples
   that call them;
 - SimpleCov's setup, also behind an `if` or `unless` that reads `ENV`,
-  which changes no verdict;
+  which changes no verdict, and `include` of `ActiveJob::TestHelper`,
+  which every emitted test has;
 - `RSpec::Matchers.define`, so a spec that uses the custom matcher is
   refused rather than misread.
 
