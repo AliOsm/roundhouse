@@ -274,6 +274,10 @@ fn rewrite_reload_body_not_found(body: &mut Expr, model_name: &str) -> bool {
 /// participate in lowering but emit inside their owner's constant declaration,
 /// never as standalone class files.
 pub(super) fn emit_library_class_decls(app: &App) -> Vec<EmittedFile> {
+    emit_library_class_decls_for_target(app, false)
+}
+
+pub(super) fn emit_library_class_decls_for_target(app: &App, cruby: bool) -> Vec<EmittedFile> {
     let _indexes = install_lookup_indexes(app);
     let mut lcs: Vec<LibraryClass> = app.library_classes.clone();
     order_openings_by_load(&mut lcs, app);

@@ -4167,7 +4167,7 @@ impl<'a> BodyTyper<'a> {
             }
             // A method the app adds by reopening `String` (campfire's
             // `all_emoji?`) answers where the builtin table has nothing.
-            Some(Ty::Str) if method.as_str() == "bytes" && block_ret.is_some() => Ty::Str,
+            Some(Ty::Str) if matches!(method.as_str(), "bytes" | "each_line" | "each_char") && block_ret.is_some() => Ty::Str,
             // Not typed with a zone of its own or a block: only `Time.zone.parse(self)` lowers (invariant 6).
             // Not on every String-like receiver: a subclass (`Rails.env`'s StringInquirer) keeps its nominal type, which the
             // rewrite to `Time.zone.parse` does not see, so only a plain String's zone-less, blockless call is typed.
@@ -5725,7 +5725,7 @@ pub(super) fn str_method(method: &Symbol) -> Ty {
         // `index`/`rindex` → the substring position or nil.
         "index" | "rindex" => Ty::Union { variants: vec![Ty::Int, Ty::Nil].into() },
         "bytes" => Ty::Array { elem: std::sync::Arc::new(Ty::Int) },
-        "chars" | "lines" | "split" | "scan" | "each_char" | "grapheme_clusters" => Ty::Array { elem: std::sync::Arc::new(Ty::Str) },
+        "chars" | "lines" | "split" | "scan" | "each_char" | "each_line" | "grapheme_clusters" => Ty::Array { elem: std::sync::Arc::new(Ty::Str) },
         // `String#count(chars)` — how many of the given characters occur.
         "count" => Ty::Int,
         // `String#ascii_only?`, `valid_encoding?` and
