@@ -420,6 +420,7 @@ pub fn census(stage: &str, app: &crate::App) {
         unknown_association_targets,
         missing_attribute_writers,
         hidden_field_autocomplete,
+        executor_around_test_case,
         paperclip_bucket,
         shard_resolver_source,
         config_ru_url_map,
@@ -608,6 +609,7 @@ pub fn census(stage: &str, app: &crate::App) {
         ("unknown_association_targets", live_delta(|| unknown_association_targets.clone())),
         ("missing_attribute_writers", live_delta(|| missing_attribute_writers.clone())),
         ("hidden_field_autocomplete", live_delta(|| hidden_field_autocomplete.clone())),
+        ("executor_around_test_case", live_delta(|| executor_around_test_case.clone())),
         ("paperclip_bucket", live_delta(|| paperclip_bucket.clone())),
         ("shard_resolver_source", live_delta(|| shard_resolver_source.clone())),
         ("config_ru_url_map", live_delta(|| config_ru_url_map.clone())),
@@ -633,7 +635,7 @@ pub fn census(stage: &str, app: &crate::App) {
     let mut nodes = 0u64;
     let mut class_body_bytes = 0i64;
     for class in library_classes {
-        for method in &class.methods {
+        for method in class.methods() {
             method_body_sizes.push(live_delta(|| method.body.clone()));
             count_nodes(&method.body, &mut nodes);
         }

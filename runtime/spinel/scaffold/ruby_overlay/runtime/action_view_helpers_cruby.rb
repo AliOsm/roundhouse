@@ -164,17 +164,18 @@ module ActionView
     }.freeze
 
     def self.form_field_name(model_name, field_str, multiple: false)
+      field_str = field_str.delete_suffix("?")
       base = model_name.empty? ? field_str : "#{model_name}[#{field_str}]"
       multiple ? "#{base}[]" : base
     end
 
     def self.form_field_id(id_prefix, model_name, field_str, *suffixes)
       sanitized_obj = model_name.to_s.gsub(/\]\[|[^-a-zA-Z0-9:.]/, "_").sub(/_$/, "")
-      sanitized_field = field_str.to_s.sub(/\?\z/, "").gsub(/\]\[|[^-a-zA-Z0-9:.]/, "_").sub(/_$/, "")
       parts = []
       parts << id_prefix.to_s unless id_prefix.nil? || id_prefix.to_s.empty?
       parts << sanitized_obj unless sanitized_obj.empty?
-      parts << sanitized_field unless sanitized_field.empty?
+      # Not sanitized as the object's name is: Rails keeps `tier[a]` whole.
+      parts << field_str.to_s.delete_suffix("?")
       suffixes.each do |suffix|
         next if suffix.nil?
         text = suffix.to_s
@@ -399,6 +400,25 @@ module ActionView
     # String / nil through) when a layout partial actually reaches `<%= yield %>`.
     def self.render_yield(value)
       value.is_a?(Proc) ? value.call.to_s : value.to_s
+    end
+
+    def self.render_yield_into(io, value)
+      if value.is_a?(Proc)
+        if value.arity == 0
+          io << value.call.to_s
+        else
+          mark = io.respond_to?(:length) ? io.length : nil
+          begin
+            value.call(io)
+          rescue Exception
+            io.slice!(mark, io.length - mark) if mark && io.respond_to?(:slice!) && io.length > mark
+            raise
+          end
+        end
+      elsif !value.nil?
+        io << value.to_s
+      end
+      nil
     end
 
     # Rails' `tag_options` for a single dynamic attribute: expand nested Hash
@@ -1183,7 +1203,8 @@ module ActiveSupport
       def local(*args)
         out = super
         if out.is_a?(Time) && @name && @name != "UTC" && ActiveSupport.const_defined?(:RH_TIME_ZONES)
-          ActiveSupport::RH_TIME_ZONES[out] = ActiveSupport.respond_to?(:retain_time_zone_name) ? ActiveSupport.retain_time_zone_name(@name) : @name
+          retained = ActiveSupport.respond_to?(:retain_time_zone_name) ? ActiveSupport.retain_time_zone_name(@name) : @name
+          ActiveSupport.respond_to?(:_rh_tag_time_zone) ? ActiveSupport._rh_tag_time_zone(out, retained) : (ActiveSupport::RH_TIME_ZONES[out] = retained)
         end
         out
       end
@@ -1201,7 +1222,8 @@ module ActiveSupport
           ActiveSupport.local_time(year, month, day, hour, min, whole_sec, nsec)
         end
         if out.is_a?(Time) && @name && @name != "UTC" && ActiveSupport.const_defined?(:RH_TIME_ZONES)
-          ActiveSupport::RH_TIME_ZONES[out] = ActiveSupport.respond_to?(:retain_time_zone_name) ? ActiveSupport.retain_time_zone_name(@name) : @name
+          retained = ActiveSupport.respond_to?(:retain_time_zone_name) ? ActiveSupport.retain_time_zone_name(@name) : @name
+          ActiveSupport.respond_to?(:_rh_tag_time_zone) ? ActiveSupport._rh_tag_time_zone(out, retained) : (ActiveSupport::RH_TIME_ZONES[out] = retained)
         end
         out
       end unless method_defined?(:local)
@@ -1717,6 +1739,55 @@ module I18n
   def self.l(object, format: :default, locale: nil)
     ActionView::ViewHelpers.localize(object, format: format, locale: locale)
   end unless respond_to?(:l)
+end
+
+if defined?(ActionView::Base)
+  module ActionView
+    class Base
+      @_rh_form_with_observed = false
+
+      def self._form_with_entry
+        new.form_with if @_rh_form_with_observed
+      end
+
+      class << self
+        def method_added(name)
+          @_rh_form_with_observed = true if name == :form_with || name == :initialize
+          super
+        end
+
+        def singleton_method_added(name)
+          @_rh_form_with_observed = true if name == :new || name == :allocate
+          super
+        end
+
+        def include(*mods)
+          @_rh_form_with_observed = true unless mods.empty?
+          super
+        end
+
+        def prepend(*mods)
+          @_rh_form_with_observed = true unless mods.empty?
+          super
+        end
+
+        def extend(*mods)
+          @_rh_form_with_observed = true unless mods.empty?
+          super
+        end
+      end
+
+      singleton_class.define_singleton_method(:include) do |*mods|
+        ActionView::Base.instance_variable_set(:@_rh_form_with_observed, true) unless mods.empty?
+        super(*mods)
+      end
+
+      singleton_class.define_singleton_method(:prepend) do |*mods|
+        ActionView::Base.instance_variable_set(:@_rh_form_with_observed, true) unless mods.empty?
+        super(*mods)
+      end
+    end
+  end
 end
 
 module ActionView

@@ -16,10 +16,12 @@
 
 pub mod build;
 pub mod ir;
+mod optimization;
 pub mod visitor;
 mod ruby_values;
 
 pub use build::{try_build_arel, try_build_arel_with_assocs};
+pub use optimization::QueryOptimization;
 pub use ir::{
     ArelOp, Assignment, ColRef, ColumnSpec, Delete, Direction, Insert, Join, JoinKind, LimitSpec,
     Order, Predicate, PreloadDirective, Select, Update, Value, ValueType,
@@ -35,7 +37,23 @@ use crate::ident::{ClassId, Symbol, VarId};
 use crate::schema::Schema;
 use crate::ty::Ty;
 
-/// Rewrite an Expr tree in-place: every Send that `try_build_arel`
+/// The residue ledger and the emitter must agree on which expressions
+/// become direct SQL. Keep the builder available for schema checks even
+/// when the application requests runtime reads.
+pub(crate) fn try_specialize(
+    expr: &Expr,
+    schema: &Schema,
+    registry: &HashMap<ClassId, ClassInfo>,
+    assocs: &[crate::lower::model_associations::AssociationEdge],
+) -> Option<(ArelOp, ClassId)> {
+    let plan = try_build_arel_with_assocs(expr, schema, registry, assocs)?;
+    if QueryOptimization::current() == QueryOptimization::Off && matches!(plan.0, ArelOp::Select(_)) {
+        return None;
+    }
+    Some(plan)
+}
+
+/// Rewrite an Expr tree in-place: every Send that `try_specialize`
 /// recognizes is replaced by the visitor-emitted Expr. Sends that
 /// don't match are left intact; recursion continues into their
 /// receiver, args, and block.
@@ -96,6 +114,10 @@ pub(crate) struct RelationArgCalleeSlots {
     pub(crate) ancestors: crate::det::HashMap<ClassId, Vec<ClassId>>,
     /// Controller -> the ivars its own templates chain a relation call on (`@parts.named("b")` in `index.json.jbuilder`).
     view_ivars: crate::det::HashMap<ClassId, RefinedNames>,
+    /// CRuby `(Model, class_method)` pairs stubbed or singleton-overridden in
+    /// the app or tests (e.g. `Model.stub(:pluck, ...)`). Any Arel chain
+    /// rooted at such a call stays on Ruby dispatch so the stub runs.
+    pub(crate) stubbed_class_methods: crate::det::HashSet<(ClassId, Symbol)>,
 }
 
 impl RelationArgCalleeSlots {
@@ -338,7 +360,7 @@ pub(crate) fn collect_relation_arg_callee_slots(app: &crate::App) -> RelationArg
         }
     }
     for lc in &app.library_classes {
-        for m in &lc.methods {
+        for m in lc.methods() {
             push_method_def(&lc.name, &mut all_methods, &mut defined_methods, m);
         }
     }
@@ -552,6 +574,7 @@ pub(crate) fn collect_relation_arg_callee_slots(app: &crate::App) -> RelationArg
             unambiguous_keyword: u_kw,
             ancestors: ancestors.clone(),
             view_ivars: Default::default(),
+            stubbed_class_methods: Default::default(),
         };
         let mut grew = false;
         for ((owner, side, mname, pos_params, kw_params, body), (pos_aliases, kw_aliases)) in
@@ -615,6 +638,8 @@ pub(crate) fn collect_relation_arg_callee_slots(app: &crate::App) -> RelationArg
         }
     }
 
+    let stubbed_class_methods = collect_stubbed_model_class_methods_for_app_with_ancestors(app, &ancestors);
+
     RelationArgCalleeSlots {
         positional: refined_pos,
         keyword: refined_kw,
@@ -623,7 +648,175 @@ pub(crate) fn collect_relation_arg_callee_slots(app: &crate::App) -> RelationArg
         unambiguous_keyword,
         ancestors,
         view_ivars,
+        stubbed_class_methods,
     }
+}
+
+pub(crate) fn collect_stubbed_model_class_methods_for_app(
+    app: &crate::App,
+) -> crate::det::HashSet<(ClassId, Symbol)> {
+    if !app.native_object_extend {
+        return crate::det::HashSet::default();
+    }
+    let mut parents: crate::det::HashMap<ClassId, ClassId> = crate::det::HashMap::default();
+    for m in &app.models {
+        if let Some(p) = &m.parent {
+            parents.insert(m.name.clone(), p.clone());
+        }
+    }
+    let mut ancestors: crate::det::HashMap<ClassId, Vec<ClassId>> = crate::det::HashMap::default();
+    for m in &app.models {
+        let mut chain = vec![m.name.clone()];
+        let mut cur = m.parent.as_ref();
+        let mut seen = crate::det::HashSet::default();
+        seen.insert(m.name.clone());
+        while let Some(p) = cur {
+            if !seen.insert(p.clone()) {
+                break;
+            }
+            chain.push(p.clone());
+            cur = parents.get(p);
+        }
+        ancestors.insert(m.name.clone(), chain);
+    }
+    collect_stubbed_model_class_methods_for_app_with_ancestors(app, &ancestors)
+}
+
+fn collect_stubbed_model_class_methods_for_app_with_ancestors(
+    app: &crate::App,
+    ancestors: &crate::det::HashMap<ClassId, Vec<ClassId>>,
+) -> crate::det::HashSet<(ClassId, Symbol)> {
+    let mut stubbed_class_methods: crate::det::HashSet<(ClassId, Symbol)> =
+        crate::det::HashSet::default();
+    if !app.native_object_extend {
+        return stubbed_class_methods;
+    }
+    let model_names: crate::det::HashSet<ClassId> =
+        app.models.iter().map(|m| m.name.clone()).collect();
+    let mut raw_stubbed: crate::det::HashSet<(ClassId, Symbol)> =
+        crate::det::HashSet::default();
+    for tm in &app.test_modules {
+        if let Some(s) = &tm.setup {
+            collect_stubbed_model_class_methods(s, &mut raw_stubbed);
+        }
+        for t in &tm.tests {
+            collect_stubbed_model_class_methods(&t.body, &mut raw_stubbed);
+        }
+        for h in &tm.helpers {
+            collect_stubbed_model_class_methods(&h.body, &mut raw_stubbed);
+        }
+        for ic in &tm.inner_classes {
+            for m in ic.methods() {
+                collect_stubbed_model_class_methods(&m.body, &mut raw_stubbed);
+            }
+        }
+    }
+    for m in &app.models {
+        for md in m.methods() {
+            collect_stubbed_model_class_methods(&md.body, &mut raw_stubbed);
+        }
+    }
+    for c in &app.controllers {
+        for a in c.actions() {
+            collect_stubbed_model_class_methods(&a.body, &mut raw_stubbed);
+        }
+        for md in c.class_methods() {
+            collect_stubbed_model_class_methods(&md.body, &mut raw_stubbed);
+        }
+    }
+    for lc in &app.library_classes {
+        for md in lc.methods() {
+            collect_stubbed_model_class_methods(&md.body, &mut raw_stubbed);
+        }
+    }
+    for (target_cls, method) in raw_stubbed {
+        if model_names.contains(&target_cls) {
+            stubbed_class_methods.insert((target_cls.clone(), method.clone()));
+        }
+        for m in &model_names {
+            if ancestors
+                .get(m)
+                .is_some_and(|chain| chain.contains(&target_cls))
+            {
+                stubbed_class_methods.insert((m.clone(), method.clone()));
+            }
+        }
+    }
+    stubbed_class_methods
+}
+
+fn const_class_id(e: &Expr) -> Option<ClassId> {
+    let ExprNode::Const { path } = &*e.node else {
+        return None;
+    };
+    let fqn: Vec<&str> = path
+        .iter()
+        .map(|s| s.as_str())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if fqn.is_empty() {
+        None
+    } else {
+        Some(ClassId(Symbol::from(fqn.join("::").as_str())))
+    }
+}
+
+fn literal_method_name(e: &Expr) -> Option<Symbol> {
+    match &*e.node {
+        ExprNode::Lit { value: crate::expr::Literal::Sym { value } } => Some(value.clone()),
+        ExprNode::Lit { value: crate::expr::Literal::Str { value } } if !value.is_empty() => {
+            Some(Symbol::from(value.as_str()))
+        }
+        _ => None,
+    }
+}
+
+fn collect_stubbed_model_class_methods(
+    e: &Expr,
+    out: &mut crate::det::HashSet<(ClassId, Symbol)>,
+) {
+    if let ExprNode::Send { recv: Some(r), method, args, .. } = &*e.node {
+        match method.as_str() {
+            "stub" | "define_singleton_method" => {
+                if let Some(cid) = const_class_id(r)
+                    && let Some(name) = args.first().and_then(literal_method_name)
+                {
+                    out.insert((cid, name));
+                }
+            }
+            "define_method" => {
+                if let ExprNode::Send { recv: Some(inner), method: inner_m, args: inner_args, .. } =
+                    &*r.node
+                    && inner_m.as_str() == "singleton_class"
+                    && inner_args.is_empty()
+                    && let Some(cid) = const_class_id(inner)
+                    && let Some(name) = args.first().and_then(literal_method_name)
+                {
+                    out.insert((cid, name));
+                }
+            }
+            _ => {}
+        }
+    }
+    e.node
+        .for_each_child(&mut |c| collect_stubbed_model_class_methods(c, out));
+}
+
+fn chain_hits_stubbed_class_method(
+    expr: &Expr,
+    stubbed: &crate::det::HashSet<(ClassId, Symbol)>,
+) -> bool {
+    if stubbed.is_empty() {
+        return false;
+    }
+    let mut cur = expr;
+    while let ExprNode::Send { recv: Some(r), method, .. } = &*cur.node {
+        if let Some(cid) = const_class_id(r) {
+            return stubbed.contains(&(cid, method.clone()));
+        }
+        cur = r;
+    }
+    false
 }
 
 pub(crate) fn rewrite_arel_in_expr_with_ruby_values(
@@ -1408,10 +1601,13 @@ fn rewrite_arel_inner(
     // sends. Leave the normalized call on the runtime path: its
     // delegate may be application-defined.
     let normalized = normalize_dynamic_finder_send(expr, registry, None, false);
-    if !normalized && expr.decisions & crate::expr::FINDER_DISPATCH_FALLBACK == 0
-        && let ExprNode::Send { .. } = expr.node.as_ref() {
+    if !normalized
+        && expr.decisions & crate::expr::FINDER_DISPATCH_FALLBACK == 0
+        && !chain_hits_stubbed_class_method(expr, &relation_arg_slots.stubbed_class_methods)
+        && let ExprNode::Send { .. } = expr.node.as_ref()
+    {
         if let Some((mut op, owner)) =
-            build::try_build_arel_with_assocs(expr, schema, registry, assocs)
+            try_specialize(expr, schema, registry, assocs)
         {
             if let Some(enums) = ruby_read_values {
                 ruby_values::normalize(&mut op, schema, enums.of(&owner));
@@ -1553,7 +1749,7 @@ fn branch_is_unlifted_relation(
     if let ExprNode::Case { arms, .. } = &*tail.node {
         return arms.iter().any(|arm| branch_is_unlifted_relation(&arm.body, schema, registry, assocs, scopes));
     }
-    if build::try_build_arel_with_assocs(tail, schema, registry, assocs).is_some() {
+    if try_specialize(tail, schema, registry, assocs).is_some() {
         return false;
     }
     if matches!(tail.ty.as_ref().map(Ty::peel_nilable), Some(Ty::Relation { .. })) {
@@ -1576,7 +1772,7 @@ fn is_liftable_multi_row_select(
     assocs: &[crate::lower::model_associations::AssociationEdge],
 ) -> bool {
     matches!(
-        build::try_build_arel_with_assocs(expr, schema, registry, assocs),
+        try_specialize(expr, schema, registry, assocs),
         Some((ArelOp::Select(sel), _)) if matches!(sel.columns, ColumnSpec::All) && !sel.single_record
     )
 }

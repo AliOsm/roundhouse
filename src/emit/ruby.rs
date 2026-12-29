@@ -45,6 +45,7 @@ pub mod reopen;
 pub mod shake;
 mod shared;
 pub mod source_markers;
+mod type_hints;
 
 /// Render a `Ty` to its RBS string form (`String`, `Array[Comment]`,
 /// `Article`, `Integer?`). Re-exported for non-emit consumers — e.g. the
@@ -167,6 +168,10 @@ pub fn emit_library(app: &App) -> Vec<EmittedFile> {
     library::emit_library_class_decls(app)
 }
 
+pub fn emit_library_for_target(app: &App, cruby: bool) -> Vec<EmittedFile> {
+    library::emit_library_class_decls_for_target(app, cruby)
+}
+
 /// Swap façade-fated extras emits (Sponge) for their raising façades —
 /// scaffold-base step; see `library::EXTRAS_FACADES`.
 pub fn apply_extras_facades(files: &mut [(String, String)], app: &crate::App) {
@@ -191,7 +196,7 @@ pub fn emit_rails_application(app: &App) -> Option<EmittedFile> {
         // protocol:)` (lobsters' root_url) — the routing internals
         // behind url_helpers aren't modeled, but the absolute URL is
         // just protocol + "://" + host + RouteHelpers.<x>_path.
-        for m in &mut lc.methods {
+        for m in lc.methods_mut() {
             library::rewrite_url_helpers_absolute(&mut m.body);
         }
         library::emit_library_class_decl(&lc, app, PathBuf::from("config/application.rb"))
@@ -215,7 +220,7 @@ pub fn emit_rails_application(app: &App) -> Option<EmittedFile> {
 /// a ruby/spinel-only adapter (the stmt handle is a `void *` here, an
 /// integer cursor on the strict targets).
 fn relax_from_stmt_handle(lc: &mut LibraryClass) {
-    for m in &mut lc.methods {
+    for m in lc.methods_mut() {
         if m.name.as_str() == "from_stmt" && m.receiver == MethodReceiver::Class {
             if let Some(crate::ty::Ty::Fn(fn_ty)) = m.signature.as_mut() {
                 let crate::ty::FnTy { params, .. } = &mut **fn_ty;
@@ -307,9 +312,14 @@ pub fn emit_lowered_models(app: &App) -> Vec<EmittedFile> {
     emit_model_classes(&lcs, app, &params_specs)
 }
 
-fn emit_lowered_models_with_param_binds(app: &App, param_binds: bool, cruby: bool) -> Vec<EmittedFile> {
+fn emit_lowered_models_with_param_binds_and_lcs(
+    app: &App,
+    param_binds: bool,
+    cruby: bool,
+) -> (Vec<EmittedFile>, Vec<LibraryClass>) {
     let (lcs, params_specs) = lowered_model_lcs_with_param_binds(app, param_binds, cruby);
-    emit_model_classes(&lcs, app, &params_specs)
+    let files = emit_model_classes(&lcs, app, &params_specs);
+    (files, lcs)
 }
 
 /// The model classes `emit_lowered_models` writes, before rendering.
@@ -355,7 +365,7 @@ fn lowered_model_lcs_with_param_binds(
     if cruby {
         let keeps_defaults = crate::lower::model_to_library::hydration_keeps_defaults(app);
         let keeps_defaults_hard = crate::lower::model_to_library::hydration_keeps_defaults_hard(app);
-        record_reads::apply(&mut lcs, &app.library_classes, &keeps_defaults, &keeps_defaults_hard);
+        record_reads::apply(&mut lcs, app, &app.library_classes, &keeps_defaults, &keeps_defaults_hard);
         widen_cruby_dirty_predicates(&mut lcs);
     }
     (lcs, params_specs)
@@ -399,7 +409,7 @@ fn widen_cruby_dirty_predicates(lcs: &mut [LibraryClass]) {
     };
 
     for lc in lcs {
-        for m in &mut lc.methods {
+        for m in lc.methods_mut() {
             if m.receiver != MethodReceiver::Instance || !m.params.is_empty() {
                 continue;
             }
@@ -764,6 +774,14 @@ pub fn emit_lowered_controllers(app: &App) -> Vec<EmittedFile> {
 }
 
 fn emit_lowered_controllers_with_param_binds(app: &App, param_binds: bool, cruby: bool) -> Vec<EmittedFile> {
+    emit_lowered_controllers_with_param_binds_and_lcs(app, param_binds, cruby).0
+}
+
+fn emit_lowered_controllers_with_param_binds_and_lcs(
+    app: &App,
+    param_binds: bool,
+    cruby: bool,
+) -> (Vec<EmittedFile>, Vec<LibraryClass>) {
     // RSS_ONLY: the spinel tree compiles these, so the inline-json arms
     // stay out — they reference the CRuby-overlay JsonRender and don't
     // type under the AOT compile (CI caught `render(JsonRender.encode
@@ -793,7 +811,8 @@ fn emit_lowered_controllers_with_param_binds(app: &App, param_binds: bool, cruby
     // (`module Gadget; class WidgetsController`), which would put
     // `Gadget::Util` in a bare `Util`'s scope; Ruby reads `::Util`.
     library::apply_constant_rooting(&mut lcs, app, library::RootingScope::AppAndRuntime);
-    emit_lowered_controllers_from_lcs(&lcs, app)
+    let files = emit_lowered_controllers_from_lcs(&lcs, app);
+    (files, lcs)
 }
 
 /// CRuby/JRuby-tree variant: controllers with the layout wrap —
@@ -1079,7 +1098,7 @@ fn analyze_and_freeze_safe_view_literals(lc: &LibraryClass, app: &App) -> (Libra
     let mut lc = lc.clone();
     let mut has_escaping = false;
     let mut frozen_cache = crate::det::HashMap::default();
-    for m in &mut lc.methods {
+    for m in lc.methods_mut() {
         for p in &mut m.params {
             if let Some(d) = &mut p.default {
                 visit_view_literals(d, app, false, &mut has_escaping, &mut frozen_cache);
@@ -1608,6 +1627,13 @@ fn emit_jbuilder_view_files(
 /// cross-format visibility it needs, exactly as combining jbuilder's
 /// own per-view slices did for the jbuilder-jbuilder case.
 pub(crate) fn emit_lowered_views_and_jbuilder(app: &App, cruby: bool) -> Vec<EmittedFile> {
+    emit_lowered_views_and_jbuilder_with_lcs(app, cruby).0
+}
+
+fn emit_lowered_views_and_jbuilder_with_lcs(
+    app: &App,
+    cruby: bool,
+) -> (Vec<EmittedFile>, Vec<LibraryClass>) {
     let (html_views, mut html_lcs) = lowered_view_lcs_pre_helper(app, cruby);
     // Not in `lowered_view_lcs_pre_helper`: the views-only entry points serve harnesses that load the views without ActiveSupport::Notifications, which only a whole tree ships.
     crate::lower::view_instrumentation::apply(&html_views, &mut html_lcs, app);
@@ -1643,7 +1669,8 @@ pub(crate) fn emit_lowered_views_and_jbuilder(app: &App, cruby: bool) -> Vec<Emi
         })
         .collect();
     files.extend(emit_jbuilder_view_files(&jbuilder_views, &jbuilder_lcs, app));
-    files
+    html_lcs.extend(jbuilder_lcs);
+    (files, html_lcs)
 }
 
 /// Map a view name (`articles/index`, `articles/_article`,
@@ -1762,19 +1789,26 @@ fn emit_spinel_with_param_binds_inner(app: &App, param_binds: bool, cruby: bool)
                 .to_string(),
         }),
     }
-    files.extend(emit_lowered_models_with_param_binds(app, param_binds, cruby));
+    let (model_files, model_lcs) = emit_lowered_models_with_param_binds_and_lcs(app, param_binds, cruby);
+    files.extend(model_files);
     if let Some(f) = library::emit_relation_scope_delegates(app, cruby) {
         files.push(f);
     }
-    files.extend(emit_lowered_controllers_with_param_binds(app, param_binds, cruby));
+    let (controller_files, controller_lcs) =
+        emit_lowered_controllers_with_param_binds_and_lcs(app, param_binds, cruby);
+    files.extend(controller_files);
     // One combined call, not `emit_lowered_views` then
     // `emit_lowered_jbuilder_views` separately (roundhouse #1034,
     // CodeRabbit): see `emit_lowered_views_and_jbuilder`'s doc comment
     // for why the two formats' hoisted helper constants must share one
     // `apply_helper_lowering` pass when they land in the same app.
-    files.extend(crate::lower::view_to_library::with_lazy_layout_body(cruby, || {
-        emit_lowered_views_and_jbuilder(app, cruby)
-    }));
+    let (view_files, view_lcs) = crate::lower::view_to_library::with_lazy_layout_body(cruby, || {
+        emit_lowered_views_and_jbuilder_with_lcs(app, cruby)
+    });
+    files.extend(view_files);
+    if cruby {
+        files.push(type_hints::emit_type_hints(app, &model_lcs, &controller_lcs, &view_lcs));
+    }
 
     // RouteHelpers — `app/route_helpers.rb` with `def self.<x>_path(args)`
     // per named route. Generated from `app.routes`; supersedes the
@@ -2267,18 +2301,18 @@ fn emit_spinel_with_param_binds_inner(app: &App, param_binds: bool, cruby: bool)
             // helpers BEFORE the constants so constant initializers can call
             // them at load time.
             let class_helpers: Vec<crate::dialect::MethodDef> = if !lowered.constants.is_empty()
-                && lc_for_emit.methods.iter().any(|m| m.receiver == crate::dialect::MethodReceiver::Class)
+                && lc_for_emit.methods().any(|m| m.receiver == crate::dialect::MethodReceiver::Class)
             {
                 let mut cls = Vec::new();
                 let mut rest = Vec::new();
-                for m in std::mem::take(&mut lc_for_emit.methods) {
+                for m in lc_for_emit.take_methods() {
                     if m.receiver == crate::dialect::MethodReceiver::Class {
                         cls.push(m);
                     } else {
                         rest.push(m);
                     }
                 }
-                lc_for_emit.methods = rest;
+                lc_for_emit.set_methods(rest);
                 cls
             } else {
                 Vec::new()
@@ -2395,7 +2429,7 @@ fn emit_spinel_with_param_binds_inner(app: &App, param_binds: bool, cruby: bool)
             if !lowered.constants.is_empty() {
                 if !class_helpers.is_empty() {
                     let mut helper_lc = lc_for_emit.clone();
-                    helper_lc.methods = class_helpers.clone();
+                    helper_lc.set_methods(class_helpers.clone());
                     helper_lc.clear_includes();
                     helper_lc.take_constants();
                     let helper_emitted = library::emit_library_class_decl_with_synthesized(
@@ -2550,10 +2584,16 @@ fn emit_spinel_with_param_binds_inner(app: &App, param_binds: bool, cruby: bool)
             // A base with no tests of its own is loaded by its subclasses'
             // files; a driver there would report on it once per require.
             let is_bare_base = test_parents.contains(class_name)
-                && lowered.test_class.methods.iter().all(|m| !m.name.as_str().starts_with("test_"));
+                && lowered.test_class.methods().all(|m| !m.name.as_str().starts_with("test_"));
             if !is_bare_base {
                 let guard_as_main = cruby && test_required_by_sibling.contains(class_name);
-                emitted.content.push_str(&render_autorun_shim(&lc_for_emit, &reset_lines, cruby, guard_as_main));
+                emitted.content.push_str(&render_autorun_shim(
+                    &lc_for_emit,
+                    &reset_lines,
+                    cruby,
+                    guard_as_main,
+                    app.executor_around_test_case,
+                ));
             }
             let rbs_path = emitted.path.clone();
             files.push(emitted);
@@ -2562,7 +2602,7 @@ fn emit_spinel_with_param_binds_inner(app: &App, param_binds: bool, cruby: bool)
             // inferred helpers. No preamble / autorun shim — RBS is
             // pure type info, the runtime bootstrap doesn't apply.
             if !class_helpers.is_empty() {
-                lc_for_emit.methods.extend(class_helpers);
+                lc_for_emit.add_methods(class_helpers);
             }
             files.push(library::emit_rbs_sidecar(&lc_for_emit, app, &rbs_path));
         }
@@ -2707,24 +2747,29 @@ fn collect_test_extra_requires(
     for (_, value) in &lowered.constants {
         walk(value, self_class, parent_class, test_paths, controller_stems, true, sibs, ctls);
     }
-    for m in &lowered.test_class.methods {
+    for m in lowered.test_class.methods() {
         walk(&m.body, self_class, parent_class, test_paths, controller_stems, false, sibs, ctls);
     }
     for inner in &lowered.inner_classes {
         for (_, value) in inner.constants() {
             walk(value, self_class, parent_class, test_paths, controller_stems, true, sibs, ctls);
         }
-        for m in &inner.methods {
+        for m in inner.methods() {
             walk(&m.body, self_class, parent_class, test_paths, controller_stems, false, sibs, ctls);
         }
     }
 }
 
-fn render_autorun_shim(lc: &LibraryClass, reset_lines: &[String], cruby: bool, guard_as_main: bool) -> String {
+fn render_autorun_shim(
+    lc: &LibraryClass,
+    reset_lines: &[String],
+    cruby: bool,
+    guard_as_main: bool,
+    executor_around_test_case: bool,
+) -> String {
     let class_name = lc.name.0.as_str();
     let test_methods: Vec<&str> = lc
-        .methods
-        .iter()
+        .methods()
         .filter(|m| matches!(m.receiver, MethodReceiver::Instance))
         .map(|m| m.name.as_str())
         .filter(|n| n.starts_with("test_"))
@@ -2811,8 +2856,19 @@ fn render_autorun_shim(lc: &LibraryClass, reset_lines: &[String], cruby: bool, g
             if transactional {
                 writeln!(s, "__ran_txn = false").unwrap();
             }
+            let wrap_query_cache = transactional && executor_around_test_case;
             writeln!(s, "__run_one = -> {{").unwrap();
             writeln!(s, "  __ran_body = true").unwrap();
+            // Rails wraps every ActiveSupport::TestCase example in
+            // `Rails.application.executor` when `executor_around_test_case` is
+            // enabled (`config.load_defaults >= 7.0`), which keeps the ActiveRecord
+            // query cache active for the duration of the test (auto-cleared on SQL
+            // writes / release_connection and torn down on exit).
+            if wrap_query_cache {
+                writeln!(s, "  __qc_was = defined?(Db) && Db.respond_to?(:query_cache_enabled?) && Db.query_cache_enabled?").unwrap();
+                writeln!(s, "  Db.query_cache_begin if !__qc_was && defined?(Db) && Db.respond_to?(:query_cache_begin)").unwrap();
+                writeln!(s, "  begin").unwrap();
+            }
             writeln!(s, "begin").unwrap();
             if transactional {
                 writeln!(s, "  __ran_txn = true").unwrap();
@@ -2857,6 +2913,11 @@ fn render_autorun_shim(lc: &LibraryClass, reset_lines: &[String], cruby: bool, g
             writeln!(s, "end").unwrap();
             if transactional {
                 writeln!(s, "end").unwrap();
+            }
+            if wrap_query_cache {
+                writeln!(s, "  ensure").unwrap();
+                writeln!(s, "    Db.query_cache_end if !__qc_was && defined?(Db) && Db.respond_to?(:query_cache_end)").unwrap();
+                writeln!(s, "  end").unwrap();
             }
             writeln!(s, "}}").unwrap();
             writeln!(s, "begin").unwrap();

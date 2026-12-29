@@ -1898,8 +1898,26 @@ pub(super) fn emit_send_base(
     {
         return emit_send_base(recv, method, &[under_params(query)], true);
     }
-    let args_s: Vec<String> = args.iter().map(emit_keyword_forward_arg).collect();
     let m = method.as_str();
+    let allow_bare_trailing_kwargs = carries_body_statements()
+        && !is_setter_method(m)
+        && !(recv.is_some() && is_binary_operator(m) && args.len() == 1)
+        && !(recv.is_some() && matches!(m, "[]" | "[]="));
+    let args_s: Vec<String> = args
+        .iter()
+        .enumerate()
+        .map(|(idx, arg)| {
+            if allow_bare_trailing_kwargs && idx + 1 == args.len() {
+                if let ExprNode::Hash { entries, kwargs: false } = &*arg.node
+                    && !entries.is_empty()
+                    && arg.decisions & crate::expr::NORMALIZED_TRAILING_KWARGS != 0
+                {
+                    return emit_hash(entries, true);
+                }
+            }
+            emit_keyword_forward_arg(arg)
+        })
+        .collect();
     // `...` is a send argument packet, never an index or infix operand.
     // Preserve explicit call syntax even for operator/setter method names
     // and `self`, before any surface-syntax prettification below.

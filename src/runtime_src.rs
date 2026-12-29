@@ -583,7 +583,7 @@ pub fn parse_library_with_rbs(
 
     let mut two_sided = two_sided_signatures(
         rbs_src,
-        library_classes.iter().flat_map(|lc| lc.methods.iter().map(|m| (lc.name.0.as_str(), m))),
+        library_classes.iter().flat_map(|lc| lc.methods().map(|m| (lc.name.0.as_str(), m))),
         |class| class,
     )?;
 
@@ -600,7 +600,7 @@ pub fn parse_library_with_rbs(
             !on(MethodReceiver::Class) && !on(MethodReceiver::Instance)
         });
 
-        for m in &mut lc.methods {
+        for m in lc.methods_mut() {
             if m.params.iter().any(|p| p.forwarding) {
                 return Err(format!("class `{class_name}` method `{}`: full forwarding is outside the typed runtime-source subset", m.name));
             }
@@ -640,7 +640,7 @@ pub fn parse_library_with_rbs(
         // With the signatures on, a raise-bodied reader/writer pair
         // becomes the attribute it stands in for, plus its zero in
         // `initialize` (see the fn).
-        reclassify_abstract_attributes(&mut lc.methods);
+        lc.edit_methods(|methods| reclassify_abstract_attributes(methods));
         for (_, value) in lc.constants_mut() {
             project_runtime_keywords(value);
             bare_hash_new_as_literal(value);
@@ -712,6 +712,38 @@ pub fn parse_library_with_rbs(
     for lc in &mut library_classes {
         let scope_constants = class_constants.get(&lc.name).unwrap_or(&constants);
         let class_name = lc.name.clone();
+        // A runtime unit has no application constant index. In a lexically
+        // opened namespace its own short name still names the class, even
+        // when another namespace defines the same leaf. Restrict this to
+        // constant receivers of known class methods. Compact declarations
+        // (class A::B) do not introduce A as a lexical scope.
+        if let Some((parent, leaf)) = lc.name.0.as_str().rsplit_once("::")
+            // Repeated segments are ambiguous here. In module X followed by
+            // class Y::Y, the bare Y can name X::Y through the enclosing X.
+            && !parent.split("::").any(|segment| segment == leaf)
+        {
+            let leaf = Symbol::from(leaf);
+            if !lc.unopened_name_segments.contains(&leaf)
+                && scope_constants.get_own(&leaf).is_none()
+                && !class_registry.contains_key(&ClassId(format!("{}::{leaf}", lc.name.0).into()))
+            {
+                let full: Vec<_> = lc.name.0.as_str().split("::").map(Symbol::from).collect();
+                let info = &class_registry[&lc.name];
+                fn qualify(e: &mut Expr, leaf: &Symbol, full: &[Symbol], info: &crate::analyze::ClassInfo) {
+                    if let ExprNode::Send { recv: Some(recv), method, .. } = &mut *e.node
+                        && info.class_methods.contains_key(method)
+                        && let ExprNode::Const { path } = &mut *recv.node
+                        && path.as_slice() == std::slice::from_ref(leaf)
+                    {
+                        *path = full.to_vec();
+                    }
+                    e.node.for_each_child_mut(&mut |c| qualify(c, leaf, full, info));
+                }
+                for method in lc.methods_mut() {
+                    qualify(&mut method.body, &leaf, &full, info);
+                }
+            }
+        }
         let binder = lc.class_params().cloned();
         // An ivar alone cannot bind a class argument at a call site.
         // Erase free parameters while retaining the surrounding storage shape.
@@ -737,7 +769,7 @@ pub fn parse_library_with_rbs(
 
         let empty_ivars: crate::det::HashMap<Symbol, Ty> =
             crate::det::HashMap::default();
-        for m in &mut lc.methods {
+        for m in lc.methods_mut() {
             stamp_sig_return_on_empty_tail(m);
             let ctx = build_ctx(m, &empty_ivars);
             typer.analyze_expr(&mut m.body, &ctx);
@@ -746,7 +778,7 @@ pub fn parse_library_with_rbs(
         let separate_class = binder.is_some()
             || rbs_class_ivars.contains_key(&class_name)
             || rbs_ivars_by_class.contains_key(&class_name);
-        let (mut flow_ivars, mut class_ivars) = crate::analyze::library_ivars(&lc.methods, separate_class);
+        let (mut flow_ivars, mut class_ivars) = crate::analyze::library_ivars(lc.methods(), separate_class);
         if let Some(declared) = rbs_class_ivars.get(&class_name) {
             for (name, ty) in declared {
                 class_ivars.insert(name.clone(), crate::analyze::union_of(ty.clone(), Ty::Nil));
@@ -788,7 +820,7 @@ pub fn parse_library_with_rbs(
             // field stays T. Adding nil would turn a local [@x] into Array[T?].
             let mut initialized = std::borrow::Cow::Borrowed(&reseeded);
             if binder.is_some()
-                && let Some(init) = lc.methods.iter().find(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == "initialize")
+                && let Some(init) = lc.methods().find(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == "initialize")
                 && !crate::lower::model_to_library::contains_return(&init.body)
             {
                 let statements = match &*init.body.node {
@@ -804,7 +836,7 @@ pub fn parse_library_with_rbs(
                     }
                 }
             }
-            for m in &mut lc.methods {
+            for m in lc.methods_mut() {
                 stamp_sig_return_on_empty_tail(m);
                 let bindings = if separate_class && m.receiver == MethodReceiver::Class {
                     &class_ivars
@@ -819,7 +851,7 @@ pub fn parse_library_with_rbs(
         }
         // Not the assigned local's own type: `@table = table` built from `{}` keeps an open key, and each emitter declares the ivar from what is assigned
         {
-            for m in &mut lc.methods {
+            for m in lc.methods_mut() {
                 let declarations = if separate_class && m.receiver == MethodReceiver::Class {
                     rbs_class_ivars.get(&class_name)
                 } else {
@@ -2167,7 +2199,7 @@ mod tests {
         let rbs = "class Policy\n  def self.strict: () -> Policy\n  def strict: (bool on) -> bool\nend\n";
         let classes = parse_library_with_rbs(ruby, rbs, "policy.rb").expect("both signatures match");
         let returned = |receiver: MethodReceiver| {
-            let m = classes[0].methods.iter().find(|m| m.receiver == receiver).expect("defined");
+            let m = classes[0].methods().find(|m| m.receiver == receiver).expect("defined");
             match m.signature.as_ref() {
                 Some(Ty::Fn(f)) => (*f.ret).clone(),
                 other => panic!("{other:?}"),
@@ -2301,8 +2333,7 @@ mod tests {
             .find(|c| c.name.0.as_str() == "ActionController::Base")
             .expect("Base class");
         let m = base
-            .methods
-            .iter()
+            .methods()
             .find(|m| m.name.as_str() == "default_url_options")
             .expect("default_url_options");
         match m.body.ty.as_ref() {
@@ -2350,8 +2381,7 @@ mod tests {
             .find(|c| c.name.0.as_str() == "ActionController::HeaderStore")
             .expect("HeaderStore class");
         let init = hs
-            .methods
-            .iter()
+            .methods()
             .find(|m| m.name.as_str() == "initialize")
             .expect("initialize");
         fn ivar_assign_ty<'a>(e: &'a crate::expr::Expr, name: &str) -> Option<&'a Ty> {

@@ -59,8 +59,7 @@ fn source_gem_singleton_signature_and_app_precedence() {
             .unwrap();
         let method = |receiver| {
             class
-                .methods
-                .iter()
+                .methods()
                 .find(|m| m.name.as_str() == "item" && m.receiver == receiver)
                 .unwrap()
         };
@@ -82,8 +81,7 @@ fn runtime_ivars_keep_their_receiver_and_container_shape() {
     ).unwrap();
     let method = |receiver| {
         classes[0]
-            .methods
-            .iter()
+            .methods()
             .find(|m| m.name.as_str() == "labels" && m.receiver == receiver)
             .unwrap()
     };
@@ -108,8 +106,7 @@ fn unbound_ivar_parameters_preserve_container_shape() {
         "slot.rb",
     ).unwrap();
     let init = classes[0]
-        .methods
-        .iter()
+        .methods()
         .find(|m| m.name.as_str() == "initialize")
         .unwrap();
     let mut found = false;

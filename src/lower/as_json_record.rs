@@ -85,6 +85,7 @@ pub(super) fn column_writer_with(
             | ColumnType::Decimal { .. }
             | ColumnType::Json
             | ColumnType::Jsonb
+            | ColumnType::Hstore
             | ColumnType::Binary
             | ColumnType::Reference { .. }
             | ColumnType::Interval => {

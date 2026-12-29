@@ -142,9 +142,58 @@ end
 }
 
 #[test]
+fn lexical_class_receiver_and_generic_instance_share_a_library_body() {
+    let source = br#"
+module Catalog
+  class Box
+    def initialize(item); @item = item; end
+    def self.label; "box"; end
+    def label; Box.label; end
+    def value; @item; end
+  end
+end
+class Box
+  def self.label; 42; end
+end
+"#;
+    let sig = r#"
+module Catalog
+  class Box[T]
+    def initialize: (T item) -> void
+    def self.label: () -> String
+    def label: () -> String
+    def value: () -> T
+  end
+end
+class Box
+  def self.label: () -> Integer
+end
+"#;
+    let classes = parse_library_with_rbs(source, sig, "catalog.rb").unwrap();
+    let nested = classes
+        .iter()
+        .find(|c| c.name.0.as_str() == "Catalog::Box")
+        .unwrap();
+    let instance_body = |name| {
+        let method = nested
+            .methods()
+            .find(|m| {
+                m.receiver == roundhouse::dialect::MethodReceiver::Instance
+                    && m.name.as_str() == name
+            })
+            .unwrap();
+        method.body.ty.as_ref().unwrap()
+    };
+    assert_eq!(instance_body("label"), &Ty::Str);
+    assert!(
+        matches!(instance_body("value"), Ty::TypeParam { binder, .. } if binder.owner == nested.name)
+    );
+}
+
+#[test]
 fn constructor_infers_independent_arguments() {
     let classes = parse_library_with_rbs(SOURCE, SIG, "box.rb").unwrap();
-    for method in &classes[1].methods {
+    for method in classes[1].methods() {
         let expected = match method.name.as_str() {
             "number" => "Integer",
             "text" => "String",
@@ -1882,7 +1931,7 @@ fn constructors_reserve_trailing_arguments_and_match_nullable_patterns() {
         );
         let classes = parse_library_with_rbs(source.as_bytes(), &sig, "holder.rb").unwrap();
         assert_eq!(
-            print_ty(classes[1].methods[0].body.ty.as_ref().unwrap()),
+            print_ty(classes[1].method_at(0).body.ty.as_ref().unwrap()),
             "Holder[Integer]",
             "{signature}"
         );
@@ -1896,7 +1945,7 @@ fn rest_bindings_preserve_agreement_and_erase_conflicts() {
         "class Same[T]\n def initialize: (*T items) -> void\nend\nclass Use\n def self.ok: () -> Same\n def self.mixed: () -> Same\nend",
         "rest.rb",
     ).unwrap();
-    for method in &classes[1].methods {
+    for method in classes[1].methods() {
         let expected = if method.name.as_str() == "ok" {
             "Same[Integer]"
         } else {
@@ -2014,7 +2063,7 @@ end
     .unwrap();
     let ExprNode::Send {
         block: Some(block), ..
-    } = &*classes[1].methods[0].body.node
+    } = &*classes[1].method_at(0).body.node
     else {
         panic!("expected visit block")
     };
@@ -2035,7 +2084,7 @@ fn splats_do_not_bind_the_entire_array_as_one_argument() {
         );
         let classes = parse_library_with_rbs(src.as_bytes(), &sig, "splat.rb").unwrap();
         assert_eq!(
-            print_ty(classes[1].methods[0].body.ty.as_ref().unwrap()),
+            print_ty(classes[1].method_at(0).body.ty.as_ref().unwrap()),
             "Holder",
             "{signature}"
         );
@@ -2309,7 +2358,7 @@ class Reader
 end
 "#;
     let classes = parse_library_with_rbs(source, sig, "read.rb").unwrap();
-    let result = |i: usize| print_ty(classes[1].methods[i].body.ty.as_ref().unwrap());
+    let result = |i: usize| print_ty(classes[1].method_at(i).body.ty.as_ref().unwrap());
     assert_eq!(result(0), "Holder[Integer]");
     assert_eq!(result(1), "Array[Integer]?");
 }
@@ -2413,7 +2462,7 @@ fn constructors_keep_class_values_and_tuple_components() {
         );
         let classes = parse_library_with_rbs(ruby.as_bytes(), &rbs, "argument.rb").unwrap();
         assert_eq!(
-            print_ty(classes[1].methods[0].body.ty.as_ref().unwrap()),
+            print_ty(classes[1].method_at(0).body.ty.as_ref().unwrap()),
             format!("Holder[{expected}]")
         );
     }
@@ -2473,8 +2522,7 @@ end
     let classes = parse_library_with_rbs(source, sig, "factory.rb").unwrap();
     let body = |name: &str| {
         classes[0]
-            .methods
-            .iter()
+            .methods()
             .find(|m| m.name.as_str() == name)
             .unwrap()
             .body
@@ -2500,8 +2548,8 @@ end
             .contains("fun text(): Box<String>")
     );
     assert_eq!(print_ty(body("read")), "String?");
-    assert_eq!(classes[2].methods[0].body.ty, Some(Ty::Int));
-    assert_eq!(classes[2].methods[1].body.ty, Some(Ty::Untyped));
+    assert_eq!(classes[2].method_at(0).body.ty, Some(Ty::Int));
+    assert_eq!(classes[2].method_at(1).body.ty, Some(Ty::Untyped));
 }
 
 #[test]
@@ -2595,11 +2643,11 @@ fn receiver_sides_with_the_same_name_retain_their_own_signatures() {
     let signature = &app.rbs_signatures[&ClassId("Box".into())][&Symbol::from("value")];
     assert!(matches!(signature, Ty::Fn(sig) if matches!(sig.ret.as_ref(), Ty::TypeParam { .. })));
     let classes = parse_library_with_rbs(source, sig, "box.rb").unwrap();
-    let methods = &classes[0].methods;
+    let class = &classes[0];
     assert!(
-        matches!(&methods[0].signature, Some(Ty::Fn(sig)) if matches!(sig.ret.as_ref(), Ty::TypeParam { .. }))
+        matches!(&class.method_at(0).signature, Some(Ty::Fn(sig)) if matches!(sig.ret.as_ref(), Ty::TypeParam { .. }))
     );
-    assert!(matches!(&methods[1].signature, Some(Ty::Fn(sig)) if *sig.ret == Ty::Int));
+    assert!(matches!(&class.method_at(1).signature, Some(Ty::Fn(sig)) if *sig.ret == Ty::Int));
 }
 
 #[test]

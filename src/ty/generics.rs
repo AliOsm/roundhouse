@@ -65,23 +65,23 @@ impl LibraryClass {
     /// The emitters look up parameter lists by name. Keep the instance
     /// entry for a typed value receiver even when a singleton method has
     /// the same name. Only colliding pairs need a separate lookup key.
-    pub(crate) fn parameter_keys(
-        methods: &[MethodDef],
-    ) -> impl Iterator<Item = (&MethodDef, std::borrow::Cow<'_, str>)> {
+    pub(crate) fn parameter_keys<'a>(
+        methods: impl Iterator<Item = &'a MethodDef> + Clone,
+    ) -> impl Iterator<Item = (&'a MethodDef, std::borrow::Cow<'a, str>)> {
         use std::borrow::Cow;
         let mut instances = crate::det::HashSet::default();
         if methods
-            .iter()
+            .clone()
             .any(|m| m.signature.as_ref().is_some_and(Ty::contains_class_param))
         {
             instances.extend(
                 methods
-                    .iter()
+                    .clone()
                     .filter(|m| m.receiver == MethodReceiver::Instance)
                     .map(|m| m.name.clone()),
             );
         }
-        methods.iter().map(move |m| {
+        methods.map(move |m| {
             let name = m.name.as_str();
             let key = if m.receiver == MethodReceiver::Class && instances.contains(&m.name) {
                 Cow::Owned(format!("self.{name}"))
@@ -93,8 +93,7 @@ impl LibraryClass {
     }
 
     pub fn class_params(&self) -> Option<&Arc<ClassParams>> {
-        self.methods
-            .iter()
+        self.methods()
             .find_map(|m| m.signature.as_ref()?.class_binder(&self.name))
     }
 }

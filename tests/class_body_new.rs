@@ -108,7 +108,7 @@ fn an_explicit_constructor_in_an_instance_method_keeps_its_receiver() {
     );
 }
 
-/// THE ORDERING IS PART OF THE FIX. `partition_deferred_constants`
+/// THE ORDERING IS PART OF THE FIX. `deferred_constants`
 /// holds back a constant whose initializer dispatches to its own class
 /// until after the methods are defined — a class body runs top to
 /// bottom, so `Sound.new` above `def initialize` is
@@ -278,4 +278,18 @@ fn an_unsubclassed_class_is_not_monomorphized() {
         src.contains("Sound.new(name: \"first\")") && !src.contains("self.new"),
         "no subclass, no late binding, no copies:\n{src}"
     );
+}
+
+/// Ruby runs the last definition of a name, so a subclass's copies keep
+/// the order the superclass defines them in.
+#[test]
+fn a_subclass_gets_inherited_constructors_in_their_order() {
+    let files = emitted_files(&[
+        ("app/models/base.rb", "class Base\n  def initialize(n)\n    @n = n\n  end\n\n  def self.build = new(1)\n  def self.build = new(2)\nend\n"),
+        ("app/models/gauge.rb", "class Gauge < Base\n  def self.own = 3\nend\n"),
+    ]);
+    let src = file_named(&files, "gauge.rb");
+    let at = |text: &str| src.find(text).unwrap_or_else(|| panic!("no `{text}` in:\n{src}"));
+    assert!(at("Gauge.new(1)") < at("Gauge.new(2)"), "the second `build` is the last:\n{src}");
+    assert!(at("Gauge.new(2)") < at("def self.own"), "an inherited method is there from the start:\n{src}");
 }

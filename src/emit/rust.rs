@@ -642,10 +642,10 @@ pub fn emit(app: &App) -> Vec<EmittedFile> {
                 .entry(struct_name)
                 .and_modify(|acc: &mut crate::dialect::LibraryClass| {
                     let seen: std::collections::BTreeSet<String> =
-                        acc.methods.iter().map(|m| m.name.as_str().to_string()).collect();
-                    for m in lc.methods.clone() {
+                        acc.methods().map(|m| m.name.as_str().to_string()).collect();
+                    for m in lc.methods().cloned().collect::<Vec<_>>() {
                         if !seen.contains(m.name.as_str()) {
-                            acc.methods.push(m);
+                            acc.add_method(m);
                         }
                     }
                 })
@@ -796,8 +796,7 @@ pub fn emit(app: &App) -> Vec<EmittedFile> {
             // (abstract, no table) and synthesized Row classes (no
             // adapter methods).
             let needs_ar_shim = lc
-                .methods
-                .iter()
+                .methods()
                 .any(|m| m.name.as_str() == "_adapter_insert");
             // Per-model lifecycle hooks emitted by the lowerer:
             // `before_destroy` exists when the model declares
@@ -812,8 +811,7 @@ pub fn emit(app: &App) -> Vec<EmittedFile> {
             // not every model has the hook; emitting a bare call to
             // a missing method would E0599.
             let has_before_destroy = lc
-                .methods
-                .iter()
+                .methods()
                 .any(|m| m.name.as_str() == "before_destroy");
             // After-commit lifecycle hooks emitted by the lowerer when the
             // model declares `broadcasts_to` / `after_*_commit` (Comment in
@@ -826,7 +824,7 @@ pub fn emit(app: &App) -> Vec<EmittedFile> {
             // The hooks are `&self` methods; calling them on `&mut self`
             // auto-reborrows. Fired after the adapter write so `self.id`
             // (and the persisted row) are in place.
-            let has_method = |n: &str| lc.methods.iter().any(|m| m.name.as_str() == n);
+            let has_method = |n: &str| lc.methods().any(|m| m.name.as_str() == n);
             // In the runtime Base's order: the lifecycle's own hook, then `after_save_commit`, then `after_commit`.
             let hooks = |names: &[&str]| -> String {
                 names.iter().filter(|n| has_method(n)).map(|n| format!(" self.{n}();")).collect()
@@ -1467,7 +1465,7 @@ pub fn emit(app: &App) -> Vec<EmittedFile> {
             // `impl`. Helpers (non-test methods on the test class) ride
             // along with the same flip; they become free fns reachable
             // by tests in the same file.
-            for m in &mut lc.methods {
+            for m in lc.methods_mut() {
                 m.receiver = crate::dialect::MethodReceiver::Class;
             }
 
@@ -1479,7 +1477,7 @@ pub fn emit(app: &App) -> Vec<EmittedFile> {
             decide::decide_classes(&mut tmp_lcs);
             let lc = tmp_lcs.into_iter().next().unwrap();
 
-            let body = match library::emit_module(&lc.methods) {
+            let body = match library::emit_module(&lc.methods().cloned().collect::<Vec<_>>()) {
                 Ok(s) => s,
                 Err(e) => emit_failure_stub(&format!("test `{class_name}`"), &e),
             };
@@ -1710,7 +1708,7 @@ fn lc_calls_method(lc: &crate::dialect::LibraryClass, method: &str) -> bool {
         e.node.for_each_child(&mut |c| found = found || walk(c, method));
         found
     }
-    lc.methods.iter().any(|m| walk(&m.body, method))
+    lc.methods().any(|m| walk(&m.body, method))
 }
 
 /// Add the `action_name` field to the controller struct in `body`. The
@@ -2077,7 +2075,7 @@ fn render_route_helpers_bare_wrappers(lc: &crate::dialect::LibraryClass) -> Stri
     let mut out = String::from(
         "\n// Wedge 2c.3 bare-fn compat shims — delegate to `impl RouteHelpers`.\n",
     );
-    for m in &lc.methods {
+    for m in lc.methods() {
         let name = m.name.as_str();
         // Skip non-public / synthetic helpers.
         if name.starts_with('_') {
@@ -2132,7 +2130,7 @@ fn render_fixture_bare_wrappers(
     let mut out = String::from(
         "\n// Wedge 2c.3 bare-fn compat shims — delegate to the impl.\n",
     );
-    for m in &lc.methods {
+    for m in lc.methods() {
         if !matches!(m.receiver, MethodReceiver::Class) {
             continue;
         }
@@ -2545,7 +2543,7 @@ fn collect_global_class_methods(
         // name call across the recv kinds. The downstream caller
         // (emit_send Const-recv arm) picks the entry by method name;
         // it doesn't care about receiver kind.
-        for (m, key) in LibraryClass::parameter_keys(&lc.methods) {
+        for (m, key) in LibraryClass::parameter_keys(lc.methods()) {
             if m.mutates_self {
                 out_mutating.insert(m.name.as_str().to_string());
             }
@@ -2632,9 +2630,9 @@ fn collect_global_class_methods(
     for class in model_lcs.iter().chain(runtime_lcs).filter(|lc| lc.class_params().is_some()) {
         let name = class.name.0.as_str().rsplit("::").next().unwrap();
         let mut info = ctx::GenericClass::default();
-        let mut occupied: crate::det::HashSet<String> = class.methods.iter()
+        let mut occupied: crate::det::HashSet<String> = class.methods()
             .map(|m| expr::sanitize_ident(m.name.as_str())).collect();
-        for method in &class.methods {
+        for method in class.methods() {
             let key = method.name.as_str();
             if method.receiver == crate::dialect::MethodReceiver::Instance {
                 if let Some(Ty::Fn(sig)) = &method.signature

@@ -284,7 +284,7 @@ fn generic_signature<'a>(
 }
 
 pub(crate) fn emits_generic_class(app: &crate::App, class: &LibraryClass) -> bool {
-    !class.is_module && class.methods.iter().any(|m| generic_signature(app, &class.name, m).is_some())
+    !class.is_module && class.methods().any(|m| generic_signature(app, &class.name, m).is_some())
 }
 
 impl LibraryClass {
@@ -304,7 +304,7 @@ impl LibraryClass {
         }
         let generic = self.class_params().is_some();
         if generic
-            && let Some(m) = self.methods.iter().find(|m| m.receiver == MethodReceiver::Class && class_storage(&m.body))
+            && let Some(m) = self.methods().find(|m| m.receiver == MethodReceiver::Class && class_storage(&m.body))
         {
             return Err(format!("{}.{} uses a class instance variable in a generic class", self.name.0, m.name));
         }
@@ -346,13 +346,13 @@ impl LibraryClass {
         let mut class = self.resolve_factories(&|_| false);
         // Keep the destination type on a generic lookup or literal passed
         // through a final local. Preserve earlier statements and their effects.
-        for (index, method) in self.methods.iter().enumerate() {
+        for (index, method) in self.methods().enumerate() {
             // A method on a generic class may use only concrete parameters.
             // Its loop controls still have to survive each iteration.
             if generic && let Some(Ty::Fn(sig)) = &method.signature {
                 for (param, formal) in method.params.iter().zip(&sig.params) {
                     let Some(id) = branch_write(&method.body, &param.name, &formal.ty, false, false) else { continue };
-                    let body = &mut class.to_mut().methods[index].body;
+                    let body = &mut class.to_mut().method_at_mut(index).body;
                     let name = param.name.clone();
                     let target = crate::expr::LValue::Var { id, name: name.clone() };
                     let mut value = Expr::new(body.span, ExprNode::Var { id, name });
@@ -380,7 +380,7 @@ impl LibraryClass {
                     _ => false,
                 }
             {
-                let body = &mut class.to_mut().methods[index].body;
+                let body = &mut class.to_mut().method_at_mut(index).body;
                 if prefix.is_empty() {
                     *body = value.clone();
                 } else if let ExprNode::Seq { exprs } = &mut *body.node {
@@ -396,7 +396,7 @@ impl LibraryClass {
     fn resolve_factories(&self, pending: &dyn Fn(&Ty) -> bool) -> std::borrow::Cow<'_, Self> {
         use std::borrow::Cow;
         let mut class = Cow::Borrowed(self);
-        for (i, method) in self.methods.iter().enumerate() {
+        for (i, method) in self.methods().enumerate() {
             if method.receiver != MethodReceiver::Class
                 || !matches!(&method.signature, Some(Ty::Fn(sig)) if matches!(sig.ret.as_ref(), Ty::SelfInstance))
             {
@@ -404,7 +404,7 @@ impl LibraryClass {
             }
             if let Some(ty) = self.factory_result(&method.body)
                 && ty.find_type(pending).is_none()
-                && let Some(Ty::Fn(sig)) = &mut class.to_mut().methods[i].signature
+                && let Some(Ty::Fn(sig)) = &mut class.to_mut().method_at_mut(i).signature
             {
                 sig.ret = ty.into();
             }
@@ -438,11 +438,11 @@ impl LibraryClass {
         if method.as_str() != "new"
             || !own_receiver
             || contains_return(tail)
-            || self.methods.iter().any(|m| m.receiver == MethodReceiver::Class && m.name == *method)
+            || self.methods().any(|m| m.receiver == MethodReceiver::Class && m.name == *method)
         {
             return None;
         }
-        let init = self.methods.iter().find(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == "initialize")?;
+        let init = self.methods().find(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == "initialize")?;
         let ty = init.signature.as_ref()?.constructed_type(&self.name, args)?;
         ty.find_type(&|t| matches!(t, Ty::Untyped | Ty::Var { .. })).is_none().then_some(ty)
     }
@@ -459,7 +459,7 @@ pub(crate) fn lower_with_generic_classes(
     let mut libraries = Vec::new();
     for source in app.library_classes.iter().filter(|c| emits_generic_class(app, c)) {
         let mut class = source.clone();
-        for m in &mut class.methods {
+        for m in class.methods_mut() {
             // The initializer can be the only method with no occurrence
             // of T. Retain its signature for constructor lookup as well.
             if m.receiver == MethodReceiver::Instance
@@ -479,7 +479,7 @@ pub(crate) fn lower_with_generic_classes(
     let pending = |ty: &Ty| matches!(ty, Ty::Class { id, args } if args.is_empty() && generic.contains(id));
     let factory = |m: &MethodDef| m.receiver == MethodReceiver::Class
         && matches!(&m.signature, Some(Ty::Fn(sig)) if matches!(sig.ret.as_ref(), Ty::SelfInstance));
-    if libraries.iter().any(|c| c.methods.iter().any(&factory)) {
+    if libraries.iter().any(|c| c.methods().any(&factory)) {
         let mut preliminary: HashMap<_, _> = extras.iter().cloned().collect();
         // Seed ordinary schema readers without lowering every model a second
         // time. User-defined readers take precedence over schema inference.
@@ -518,8 +518,9 @@ pub(crate) fn lower_with_generic_classes(
             for class in &mut libraries {
                 let binder = class.class_params().cloned();
                 let empty = crate::det::HashMap::default();
-                for m in class.methods.iter_mut().filter(|m| factory(m)) {
-                    let ctx = crate::analyze::Ctx::library_method(&class.name, binder.as_ref(), m, &empty);
+                let owner = class.name.clone();
+                for m in class.methods_mut().filter(|m| factory(m)) {
+                    let ctx = crate::analyze::Ctx::library_method(&owner, binder.as_ref(), m, &empty);
                     typer.analyze_expr(&mut m.body, &ctx);
                 }
             }
@@ -570,7 +571,7 @@ pub(crate) fn lower_with_generic_classes(
         // Harvest assignments only after their expressions have been typed.
         let owner = class.name.clone();
         let empty = crate::det::HashMap::default();
-        for method in &mut class.methods {
+        for method in class.methods_mut() {
             let ctx = crate::analyze::Ctx::library_method(&owner, Some(&binder), method, &empty);
             typer.analyze_expr(&mut method.body, &ctx);
         }
@@ -587,12 +588,12 @@ fn type_library_with_ivars(
     typer: &crate::analyze::BodyTyper<'_>,
     declared: Option<&crate::det::HashMap<crate::ident::Symbol, Ty>>,
 ) {
-    let (mut instance_ivars, class_ivars) = crate::analyze::library_ivars(&class.methods, true);
+    let (mut instance_ivars, class_ivars) = crate::analyze::library_ivars(class.methods(), true);
     if let Some(declared) = declared {
         instance_ivars.extend(declared.iter().map(|(name, ty)| (name.clone(), ty.clone())));
     }
     let owner = class.name.clone();
-    for method in &mut class.methods {
+    for method in class.methods_mut() {
         let ivars = match method.receiver {
             MethodReceiver::Class => &class_ivars,
             MethodReceiver::Instance => &instance_ivars,
@@ -717,7 +718,7 @@ impl Drop for ModuleWritersGuard {
 pub(crate) fn share_module_writers(app: &crate::App) -> ModuleWritersGuard {
     let mut writers: HashMap<String, Vec<Symbol>> = HashMap::default();
     for lc in app.library_classes.iter().filter(|c| c.is_module) {
-        for m in lc.methods.iter().filter(|m| m.receiver == crate::dialect::MethodReceiver::Instance && m.visibility == crate::dialect::MethodVisibility::Public) {
+        for m in lc.methods().filter(|m| m.receiver == crate::dialect::MethodReceiver::Instance && m.visibility == crate::dialect::MethodVisibility::Public) {
             let Some(base) = m.name.as_str().strip_suffix('=') else { continue };
             let mut chars = base.chars();
             if chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_') && chars.all(|c| c.is_ascii_alphanumeric() || c == '_') {
@@ -1388,7 +1389,7 @@ pub(crate) fn lower_models_inner_with_ruby_values(
             .iter()
             .find(|m| m.name.0.as_str() == model_name)
             .and_then(|m| model_schemas.get(&m.name).unwrap_or(schema).tables.get(&m.table.0));
-        for method in &mut row_lc.methods {
+        for method in row_lc.methods_mut() {
             // Row classes hold scalar schema fields only — no
             // associations, so no cache ivars to seed.
             type_method_body(method, &classes, table, None);
@@ -1759,7 +1760,7 @@ pub fn class_info_from_library_class(lc: &LibraryClass) -> crate::analyze::Class
             _ => {}
         }
     }
-    for m in &lc.methods {
+    for m in lc.methods() {
         if matches!(m.receiver, MethodReceiver::Instance) {
             collect_ivars(&m.body, &mut ivar_names);
         }
@@ -1767,7 +1768,7 @@ pub fn class_info_from_library_class(lc: &LibraryClass) -> crate::analyze::Class
 
     let mut info = crate::analyze::ClassInfo::default();
     info.parent = lc.parent.clone();
-    for m in &lc.methods {
+    for m in lc.methods() {
         if let Some(sig) = &m.signature {
             // If a Method-kind instance method's name matches an ivar
             // in the class body, treat as AttributeReader for the
@@ -1791,6 +1792,13 @@ pub fn class_info_from_library_class(lc: &LibraryClass) -> crate::analyze::Class
                     info.class_methods.insert(m.name.clone(), sig.clone());
                     info.class_method_kinds.insert(m.name.clone(), kind);
                 }
+            }
+            if m.params.iter().any(|p| p.from_keyword) {
+                match m.receiver {
+                    MethodReceiver::Instance => &mut info.from_keyword_instance_methods,
+                    MethodReceiver::Class => &mut info.from_keyword_class_methods,
+                }
+                .insert(m.name.clone());
             }
         }
     }
@@ -1851,13 +1859,12 @@ fn model_class(model: &Model, mut methods: Vec<MethodDef>, table: Option<&Table>
             ran.take_includes(crate::analyze::model_includes(model).into_iter().map(crate::dialect::Include::generated));
             ran
         },
-        methods,
         // Not the reader's name: a nullable datetime is held in its `<col>_raw` text, and the reader answers a Time
         nullable_columns: table.map_or_else(Vec::new, |t| {
             t.columns.iter().filter(|c| c.holds_nil()).map(schema::col_storage_name).collect()
         }),
         ..LibraryClass::new(model.name.clone())
-    }
+    }.with_methods(methods)
 }
 
 /// `private :comments` on a method the lowering synthesizes or inherits from
@@ -4932,7 +4939,8 @@ pub fn ty_of_column(t: &ColumnType) -> Ty {
         // such a column STRUCTURE is a `has_json` declaration, and that
         // is modeled as typed per-key accessors over this text
         // (`lower::has_json`), not as a Hash the whole column decodes to.
-        ColumnType::Json | ColumnType::Jsonb => Ty::Str,
+        // An hstore column is PostgreSQL's text of it the same way.
+        ColumnType::Json | ColumnType::Jsonb | ColumnType::Hstore => Ty::Str,
         ColumnType::Uuid => Ty::Str,
         // Whole seconds. The public reader is ActiveSupport::Duration;
         // this is the storage slot, an integer so order matches the count.
@@ -5261,19 +5269,19 @@ end
         let (classes, _) = lower_with_generic_classes(&app, vec![], &specs);
         let class = classes.iter().find(|c| c.name.0.as_str() == "Box").unwrap();
         let result = |name: &str| {
-            let m = class.methods.iter().find(|m| m.name.as_str() == name).unwrap();
+            let m = class.methods().find(|m| m.name.as_str() == name).unwrap();
             let Some(Ty::Fn(sig)) = &m.signature else { panic!("missing signature") };
             crate::rbs::print_ty(&sig.ret)
         };
         assert_eq!(result("of"), "Box[String]");
         assert_eq!(result("custom"), "Box[Integer]");
         let book = classes.iter().find(|c| c.name.0.as_str() == "Book").unwrap();
-        let fetch = book.methods.iter().find(|m| m.name.as_str() == "fetch").unwrap();
+        let fetch = book.methods().find(|m| m.name.as_str() == "fetch").unwrap();
         assert_eq!(fetch.body.ty, Some(Ty::Int));
         assert_eq!(result("explicit"), "Box[String]");
         assert_eq!(result("outer"), "Box[Integer]");
         assert_eq!(result("pick"), "instance");
-        assert!(matches!(&class.methods.iter().find(|m| m.name.as_str() == "other").unwrap().signature,
+        assert!(matches!(&class.methods().find(|m| m.name.as_str() == "other").unwrap().signature,
             Some(Ty::Fn(sig)) if matches!(sig.ret.as_ref(), Ty::SelfInstance)));
     }
 
@@ -5325,13 +5333,13 @@ end
         let specs = crate::lower::controller_to_library::params::collect_specs(&[]);
         let (classes, _) = lower_with_generic_classes(&app, vec![], &specs);
         let wrap = classes.iter().find(|c| c.name.0.as_str() == "Wrap").unwrap();
-        let factory = wrap.methods.iter().find(|m| m.name.as_str() == "wrap").unwrap();
+        let factory = wrap.methods().find(|m| m.name.as_str() == "wrap").unwrap();
         let Some(Ty::Fn(sig)) = &factory.signature else { panic!("missing factory signature") };
         assert_eq!(crate::rbs::print_ty(&sig.ret), "Wrap[Box[Integer]]");
-        let plain = wrap.methods.iter().find(|m| m.name.as_str() == "plain").unwrap();
+        let plain = wrap.methods().find(|m| m.name.as_str() == "plain").unwrap();
         let Some(Ty::Fn(sig)) = &plain.signature else { panic!("missing plain signature") };
         assert_eq!(crate::rbs::print_ty(&sig.ret), "Wrap[Article]");
-        let read = wrap.methods.iter().find(|m| m.name.as_str() == "read").unwrap();
+        let read = wrap.methods().find(|m| m.name.as_str() == "read").unwrap();
         // Hash#[] may miss. The declared return contract is enforced at emission.
         assert_eq!(crate::rbs::print_ty(read.body.ty.as_ref().unwrap()), "T?");
     }
@@ -5392,13 +5400,13 @@ end
         let (classes, _) = lower_with_generic_classes(&app, vec![], &specs);
         let class = classes.iter().find(|c| c.name.0.as_str() == "Box").unwrap();
         let body = |name: &str| {
-            let method = class.methods.iter().find(|m| m.name.as_str() == name).unwrap();
+            let method = class.methods().find(|m| m.name.as_str() == name).unwrap();
             method.body.ty.as_ref().unwrap()
         };
         assert!(matches!(body("value"), Ty::TypeParam { .. }), "{:?}", body("value"));
         assert_eq!(crate::rbs::print_ty(body("make")), "Box[Integer]");
         assert_eq!(crate::rbs::print_ty(body("wrap")), "Box[String]");
-        let choose = class.methods.iter().find(|m| m.name.as_str() == "choose").unwrap();
+        let choose = class.methods().find(|m| m.name.as_str() == "choose").unwrap();
         assert!(matches!(&choose.signature, Some(Ty::Fn(sig)) if matches!(sig.ret.as_ref(), Ty::SelfInstance)));
     }
 

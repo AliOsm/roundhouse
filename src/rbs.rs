@@ -111,7 +111,7 @@ impl Sidecar {
         if !self.generic_singletons.is_empty() {
             for class in classes {
                 let Some(sigs) = self.generic_singletons.get_mut(&class.name) else { continue };
-                for method in class.methods.iter_mut().filter(|m| m.receiver == MethodReceiver::Class) {
+                for method in class.methods_mut().filter(|m| m.receiver == MethodReceiver::Class) {
                     if let Some(sig) = sigs.get(&method.name)
                         && (!defaults || method.signature.is_none())
                     {
@@ -120,7 +120,7 @@ impl Sidecar {
                 }
                 // A singleton cannot occupy an instance slot in the shared
                 // lookup table. The singleton has its own signature above.
-                for method in class.methods.iter().filter(|m| m.receiver == MethodReceiver::Instance) {
+                for method in class.methods().filter(|m| m.receiver == MethodReceiver::Instance) {
                     sigs.remove(&method.name);
                 }
             }
