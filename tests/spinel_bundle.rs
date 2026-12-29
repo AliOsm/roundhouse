@@ -224,17 +224,16 @@ fn a_scripts_own_methods_are_defined_outside_its_condition() {
 #[test]
 fn a_name_that_is_a_class_in_one_case_and_a_module_in_another_keeps_them_apart() {
     use emit_and_run::bundle::{constant_kinds, kinds_agree};
-    let model = constant_kinds(["class Shelf < ApplicationRecord\n  class Row; end\nend\n"]);
+    let model = constant_kinds(["class Shelf < ApplicationRecord\n  class Row; end\nend\n", "class Shelf\nend\n"]);
     let gem = constant_kinds(["module Shelf\nend\n", "module Shelf\n  class Config; end\nend\n"]);
-    let reopened = constant_kinds(["class Shelf\nend\n"]);
-    let other_parent = constant_kinds(["class ::Shelf < Array\nend\n"]);
-    assert!(!kinds_agree(&[&model, &gem]));
-    assert!(!kinds_agree(&[&gem, &model]));
-    assert!(!kinds_agree(&[&gem, &reopened]));
-    assert!(!kinds_agree(&[&reopened, &gem]));
-    assert!(!kinds_agree(&[&model, &reopened, &other_parent]));
-    assert!(kinds_agree(&[&reopened, &model, &reopened, &model]));
-    assert!(kinds_agree(&[&gem, &gem, &constant_kinds(["class Row\nend\n", "x = 1\n"])]));
+    let plain = constant_kinds(["class Shelf\nend\n"]);
+    let nested = constant_kinds(["module Shelf\n  x = 1\n  module Config; end\nend\n"]);
+    assert!(kinds_agree(&[&model, &model, &constant_kinds(["class ::Shelf < ::ApplicationRecord\nend\n"])]));
+    assert!(kinds_agree(&[&gem, &gem, &constant_kinds(["class Row\nend\n", "x = 1\n", "class Shelf\n"])]));
+    for (one, other) in [(&model, &gem), (&gem, &plain), (&model, &plain), (&gem, &nested), (&gem, &constant_kinds(["module Shelf::Config\nend\n"]))] {
+        assert!(!kinds_agree(&[one, other]), "{one:?} {other:?}");
+        assert!(!kinds_agree(&[other, one]), "{other:?} {one:?}");
+    }
 }
 
 #[test]

@@ -2199,44 +2199,55 @@ pub mod bundle {
         chunk.len() > 1 || chunk.iter().any(|case| case.tests.len() > 1)
     }
 
-    /// What each constant `files` open at their top level is: `module`, or `class` and the superclass it names, if any.
-    pub fn constant_kinds<'a>(files: impl IntoIterator<Item = &'a str>) -> BTreeMap<String, std::collections::BTreeSet<String>> {
-        let mut kinds: BTreeMap<String, std::collections::BTreeSet<String>> = BTreeMap::new();
+    /// What each constant `files` open is, by its full name: `module`, or `class` and the superclass it names, if any does.
+    pub fn constant_kinds<'a>(files: impl IntoIterator<Item = &'a str>) -> BTreeMap<String, String> {
+        let mut kinds = BTreeMap::new();
         for file in files {
             let parsed = ruby_prism::parse(file.as_bytes());
-            let Some(program) = parsed.node().as_program_node() else { continue };
-            for statement in program.statements().body().iter() {
-                let source = |node: ruby_prism::Node| String::from_utf8_lossy(node.location().as_slice()).trim_start_matches("::").to_string();
-                let (path, kind) = if let Some(class) = statement.as_class_node() {
-                    (class.constant_path(), format!("class {}", class.superclass().map(source).unwrap_or_default()))
-                } else if let Some(module) = statement.as_module_node() {
-                    (module.constant_path(), "module".to_string())
-                } else {
-                    continue;
-                };
-                kinds.entry(source(path)).or_default().insert(kind);
+            if parsed.errors().count() == 0 {
+                note_kinds(&parsed.node(), "", &mut kinds);
             }
         }
         kinds
     }
 
-    /// Whether the files these are the kinds of can be one program: no name is a class in one and a module in another, nor
-    /// a class of two superclasses.
-    pub fn kinds_agree(all: &[&BTreeMap<String, std::collections::BTreeSet<String>>]) -> bool {
-        let mut seen: BTreeMap<&str, &str> = BTreeMap::new();
-        // Not `class X` without a superclass against `class X < Y`: it reopens it.
-        all.iter().flat_map(|kinds| kinds.iter()).flat_map(|(name, kinds)| kinds.iter().map(move |kind| (name.as_str(), kind.as_str()))).all(|(name, kind)| {
-            let held = seen.entry(name).or_insert(kind);
-            if *held == "class " && kind != "module" {
-                *held = kind;
+    fn note_kinds(node: &ruby_prism::Node, outer: &str, kinds: &mut BTreeMap<String, String>) {
+        let source = |node: ruby_prism::Node| String::from_utf8_lossy(node.location().as_slice()).into_owned();
+        let named = |path: String| match path.strip_prefix("::") {
+            Some(root) => root.to_string(),
+            None if outer.is_empty() => path,
+            None => format!("{outer}::{path}"),
+        };
+        if let Some(program) = node.as_program_node() {
+            program.statements().body().iter().for_each(|statement| note_kinds(&statement, outer, kinds));
+        } else if let Some(statements) = node.as_statements_node() {
+            statements.body().iter().for_each(|statement| note_kinds(&statement, outer, kinds));
+        } else if let Some(class) = node.as_class_node() {
+            let (name, parent) = (named(source(class.constant_path())), class.superclass().map(source));
+            // Not over one that names its superclass: `class X` beside `class X < Y` in one app reopens it.
+            let held = kinds.entry(name.clone()).or_insert_with(|| "class".to_string());
+            if let Some(parent) = parent {
+                *held = format!("class {}", parent.trim_start_matches("::"));
             }
-            *held == kind || kind == "class " && *held != "module"
-        })
+            class.body().iter().for_each(|body| note_kinds(body, &name, kinds));
+        } else if let Some(module) = node.as_module_node() {
+            let name = named(source(module.constant_path()));
+            kinds.insert(name.clone(), "module".to_string());
+            module.body().iter().for_each(|body| note_kinds(body, &name, kinds));
+        }
     }
 
-    fn case_kinds(case: &Case) -> BTreeMap<String, std::collections::BTreeSet<String>> {
+    /// Whether the apps these are the kinds of can be one program: none has a module of a name another has a class of, nor
+    /// a class of another superclass.
+    pub fn kinds_agree(all: &[&BTreeMap<String, String>]) -> bool {
+        let mut seen: BTreeMap<&str, &str> = BTreeMap::new();
+        all.iter().flat_map(|kinds| kinds.iter()).all(|(name, kind)| *seen.entry(name).or_insert(kind) == kind)
+    }
+
+    fn case_kinds(case: &Case) -> BTreeMap<String, String> {
         constant_kinds(case.edits.iter().filter_map(|edit| match edit {
             Edit::Write { path, content } if path.ends_with(".rb") => std::str::from_utf8(content).ok(),
+            Edit::Replace { path, replace, .. } if path.ends_with(".rb") => Some(replace.as_str()),
             _ => None,
         }))
     }
