@@ -53,7 +53,7 @@
 use crate::class_body::{BodyItem, BodyStatement};
 use crate::App;
 use crate::det::HashMap;
-use crate::dialect::{MethodDef, MethodReceiver, ModelBodyItem};
+use crate::dialect::{Include, MethodDef, MethodReceiver, ModelBodyItem};
 use crate::expr::{Expr, ExprNode, LValue, Literal};
 use crate::ident::{ClassId, Symbol, VarId};
 use crate::span::Span;
@@ -306,11 +306,9 @@ fn expand_hooks(app: &mut App) {
             // At the include that runs the hook, which the Ruby trees
             // write after them (`emit::ruby::library::hooked_include_position`).
             let lc = &app.library_classes[i];
-            let at = lc
-                .include_entries()
-                .find(|include| resolve(&names, include.module.0.as_str(), lc.name.0.as_str()).as_deref() == Some(module_name.as_str()))
-                .map(|include| include.span)
-                .unwrap_or_else(Span::synthetic);
+            let class = lc.name.0.as_str().to_string();
+            let runs_hook = |include: &Include| resolve(&names, include.module.0.as_str(), &class).as_deref() == Some(module_name.as_str());
+            let at = lc.include_entries().find(|include| runs_hook(include)).map_or_else(Span::synthetic, |include| include.span);
             let mut added = Vec::new();
             for statement in &statements {
                 if let Statement::Declarations(decls) = statement {
@@ -319,7 +317,7 @@ fn expand_hooks(app: &mut App) {
                     }
                 }
             }
-            app.library_classes[i].add_overridable_methods(added);
+            app.library_classes[i].ran.insert_methods(added, |s| s.include().is_some_and(runs_hook));
         }
         let hook = app.library_classes[mi].method_at_mut(hi);
         let span = hook.body.span;

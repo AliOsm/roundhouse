@@ -337,7 +337,7 @@ pub(super) fn carry(app: &mut App, sources: &[SourceFile], resolver: &crate::ana
             let taken = match &body {
                 Some((body, defs)) => {
                     let block = Block { module: &module, part, at, body, defs, written: &written };
-                    Merge { app, i, line: &line, constants: &constants, block, taken: Vec::new(), ran: Vec::new() }.run()
+                    Merge { app, i, line: &line, constants: &constants, block, taken: Vec::new() }.run()
                 }
                 None => Vec::new(),
             };
@@ -529,8 +529,6 @@ struct Merge<'a> {
     block: Block<'a>,
     /// The span of each statement the class took.
     taken: Vec<Span>,
-    /// What the block ran on the class, in order.
-    ran: Vec<BodyItem>,
 }
 
 /// What a block does to the class at one place.
@@ -549,7 +547,7 @@ impl<'a> Merge<'a> {
             match step {
                 Step::Defines(method) => {
                     self.taken.push(method.name_span);
-                    self.ran.push(BodyItem::Listed { span: method.name_span, step: None });
+                    self.note(BodyItem::Listed { span: method.name_span, step: None });
                     callable.defined(&method);
                     self.give(method);
                 }
@@ -558,11 +556,14 @@ impl<'a> Merge<'a> {
                 }
             }
         }
-        // At the `include`, after what it has run so far.
-        let at = if self.block.at.is_synthetic() { u32::MAX } else { self.block.at.end };
-        let ran = std::mem::take(&mut self.ran).into_iter().map(|item| BodyStatement { item, at });
-        self.class_mut().ran.insert(ran);
         self.taken
+    }
+
+    /// Lists what the block ran on the class: at the `include`, after what
+    /// that has run so far.
+    fn note(&mut self, item: BodyItem) {
+        let at = if self.block.at.is_synthetic() { u32::MAX } else { self.block.at.end };
+        self.class_mut().ran.insert([BodyStatement { item, at }]);
     }
 
     /// The block's steps, in the order it takes them: each sees the class
@@ -632,21 +633,19 @@ impl<'a> Merge<'a> {
         let stands = (own.is_synthetic() || own.file != at.file || own.start >= at.start) && !self.from_a_block(own);
         if !stands {
             let (name, receiver) = (m.name.clone(), m.receiver);
-            *self.class_mut().method_at_mut(k) = m;
             // An accessor over that definition, whose place its span doesn't say, goes with it unless it is below.
             let again = |(j, o): (usize, &MethodDef)| j > k && o.name == name && o.receiver == receiver;
-            if receiver == MethodReceiver::Instance
+            let accessors_go = receiver == MethodReceiver::Instance
                 && self.class().methods().enumerate().any(again)
-                && !super::hook_redefinition::OwnBody::around(at).defines(&name).1
-            {
-                // Not one written below: a `define_method` loop there names it only as it runs.
-                let below: Vec<Span> = self.class().methods().map(|o| o.name_span).filter(|span| self.written_below(*span)).collect();
-                let mut j = 0;
-                self.class_mut().retain_methods(|o| {
-                    j += 1;
-                    !again((j - 1, o)) || below.contains(&o.name_span)
-                });
-            }
+                && !super::hook_redefinition::OwnBody::around(at).defines(&name).1;
+            // Not one written below: a `define_method` loop there names it only as it runs.
+            let below: Vec<Span> = self.class().methods().map(|o| o.name_span).filter(|span| self.written_below(*span)).collect();
+            let mut j = 0;
+            self.class_mut().retain_methods(|o| {
+                j += 1;
+                j - 1 != k && !(accessors_go && again((j - 1, o)) && !below.contains(&o.name_span))
+            });
+            self.class_mut().add_method(m);
         }
     }
 
@@ -732,13 +731,13 @@ impl<'a> Merge<'a> {
         }
         if matches!(&*call.node, ExprNode::Assign { target: LValue::Ivar { .. }, .. } | ExprNode::OpAssign { target: LValue::Ivar { .. }, .. }) {
             self.taken.push(call.span);
-            self.ran.push(BodyItem::Variable(call.clone()));
+            self.note(BodyItem::Variable(call.clone()));
         } else if let Some((to, from)) = alias_names(call) {
             let Some(source) = aliased(self.app, self.i, self.line, self.block.at, &from, self.constants) else { return };
             let mut copy = super::library_class::copy_aliased_method(&source, to.as_str());
             copy.name_span = call.span;
             self.taken.push(call.span);
-            self.ran.push(BodyItem::Listed { span: call.span, step: None });
+            self.note(BodyItem::Listed { span: call.span, step: None });
             let mut hooked = copy.clone();
             let redefined = self.class().methods().any(|m| m.name == to && m.receiver == MethodReceiver::Instance);
             self.give(copy);
@@ -800,9 +799,8 @@ impl<'a> Merge<'a> {
                     }
             );
             let same = |c: &Expr| c.span == call.span && c == call;
-            let taken = self.class().calls().any(same)
-                || self.ran.iter().any(|item| matches!(item, BodyItem::Call(c) if same(c)));
-            self.ran.push(if already_carried_visibility || taken {
+            let taken = self.class().calls().any(same);
+            self.note(if already_carried_visibility || taken {
                 BodyItem::Listed { span: call.span, step: None }
             } else {
                 BodyItem::Call(call.clone())

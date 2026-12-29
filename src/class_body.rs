@@ -107,7 +107,7 @@ impl BodyStatement {
         }
     }
 
-    fn call(&self) -> Option<&Expr> {
+    pub fn call(&self) -> Option<&Expr> {
         match &self.item {
             BodyItem::Call(call) => Some(call),
             _ => None,
@@ -154,7 +154,7 @@ impl BodyStatement {
         matches!(self.item, BodyItem::Listed { span, .. } if is_generated(span))
     }
 
-    fn include(&self) -> Option<&Include> {
+    pub fn include(&self) -> Option<&Include> {
         match &self.item {
             BodyItem::Include(include) => Some(include),
             _ => None,
@@ -255,13 +255,14 @@ impl ClassBody {
         methods.into_iter().chain(constants)
     }
 
-    /// Takes in a method, in the place the list has for it. A written one with no place goes where its offset
-    /// says, but never ahead of an earlier definition of its name, which it replaces. A generated one is after all
-    /// that ran, and so is a copy of a method the class has (`extend self`): [`RunOrder::place`] finds the first
-    /// by their span.
+    /// Takes in a method: in the place the list has for it, else right behind
+    /// what its span came from ([`ClassBody::behind`]), else after all that
+    /// ran. Never ahead of an earlier definition of its name, which it
+    /// replaces. A pass that knows where else its methods run puts them there
+    /// ([`ClassBody::insert_methods`]).
     ///
-    /// Placing by offset keeps what `RunOrder::place` answered when methods had a list of their own. It goes with
-    /// the other span matching (step 8 of #3156); a pass that knows where its method runs should list it there.
+    /// Not always at the end, so a method's index can change: a pass that holds
+    /// some adds its methods once it is done with them.
     pub fn add_method(&mut self, method: MethodDef) {
         let span = method.name_span;
         let written = !is_generated(span);
@@ -284,16 +285,38 @@ impl ClassBody {
                 return;
             }
         }
-        let (index, at) = if written && !self.methods().any(|m| m.name_span == span) {
-            let by_offset = self.0.iter().rposition(|s| s.at < span.start).map_or(0, |i| i + 1);
-            let replaced = self.0.iter().rposition(|s| {
-                s.method().is_some_and(|m| m.name == method.name && m.receiver == method.receiver)
-            });
-            (by_offset.max(replaced.map_or(0, |i| i + 1)), span.start)
-        } else {
-            (self.0.len(), self.0.last().map_or(0, |s| s.at))
+        let replaced = self.0.iter().rposition(|s| {
+            s.method().is_some_and(|m| m.name == method.name && m.receiver == method.receiver)
+        });
+        let beside = written.then(|| self.behind(span)).flatten();
+        let (index, at) = match beside {
+            Some(index) => (index, self.0[index - 1].at),
+            None => (self.0.len(), if written { span.start } else { self.0.last().map_or(0, |s| s.at) }),
         };
+        let index = index.max(replaced.map_or(0, |i| i + 1));
         self.0.insert(index, BodyStatement { item: BodyItem::Method(Box::new(method), None), at });
+    }
+
+    pub fn add_methods(&mut self, methods: impl IntoIterator<Item = MethodDef>) {
+        methods.into_iter().for_each(|method| self.add_method(method));
+    }
+
+    /// Right behind what `span` came from: the last method with the same span,
+    /// whose copy it is, else the statement that most closely holds it.
+    fn behind(&self, span: Span) -> Option<usize> {
+        let same = self.0.iter().rposition(|s| s.method().is_some_and(|m| m.name_span == span));
+        same.or_else(|| self.find(span, None)).map(|i| i + 1)
+    }
+
+    /// `methods`, ahead of the first statement `there` picks, which needs them
+    /// as it runs; taken in as others are when it picks none.
+    pub fn insert_methods(&mut self, methods: impl IntoIterator<Item = MethodDef>, there: impl Fn(&BodyStatement) -> bool) {
+        let Some(index) = self.0.iter().position(there) else {
+            return self.add_methods(methods);
+        };
+        let at = self.0[index].at;
+        let methods = methods.into_iter().map(|method| BodyStatement { item: BodyItem::Method(Box::new(method), None), at });
+        self.0.splice(index..index, methods);
     }
 
     /// Methods the class's own of the same name override, so none goes behind one of those. A generated one goes
@@ -818,9 +841,6 @@ pub fn of_model(model: &Model) -> ClassBody {
 /// A class's list, as what orders the class reads it.
 #[derive(Clone, Copy, Debug)]
 pub struct RunOrder<'a> {
-    /// The file of a model's own statements. What another file wrote, and no
-    /// block ran, is ahead of them.
-    pub file: Option<FileId>,
     pub body: &'a ClassBody,
 }
 
@@ -843,6 +863,15 @@ impl<'a> RunOrder<'a> {
         })
     }
 
+    /// The class's methods, each where it is defined, and whether a macro's
+    /// call defined it.
+    pub fn methods(&self) -> impl Iterator<Item = (BodyPlace, bool, &'a MethodDef)> + use<'a> {
+        self.body.0.iter().enumerate().filter_map(|(index, s)| {
+            let method = s.method()?;
+            Some((BodyPlace { index, listed: true, start: method.name_span.start }, s.step().is_some(), method))
+        })
+    }
+
     /// The calls the class body makes, each where it runs.
     pub fn calls(&self) -> impl Iterator<Item = (BodyPlace, &'a Expr)> + use<'a> {
         self.body.0.iter().enumerate().filter_map(|(index, s)| {
@@ -859,45 +888,12 @@ impl<'a> RunOrder<'a> {
         })
     }
 
-    /// Where a macro's call defined `method`, an entry of this list; none for
-    /// one no macro did. By the entry: a macro's methods can share a span, and
-    /// another file may have written it.
-    pub fn place_in_macro(&self, method: &MethodDef) -> Option<BodyPlace> {
-        let entry = |s: &BodyStatement| match &s.item {
-            BodyItem::Method(m, Some(_)) => std::ptr::eq(&**m, method),
-            _ => false,
-        };
-        let index = self.body.0.iter().position(entry)?;
-        Some(BodyPlace { index, listed: true, start: method.name_span.start })
-    }
-
-    /// Where the class defines `method`, an entry of this list. By the entry
-    /// too when a write has its span: one declaration made both, the writes first.
-    pub fn place_of_method(&self, method: &MethodDef) -> BodyPlace {
-        self.place_in_macro(method).unwrap_or_else(|| {
-            let place = self.place(method.name_span);
-            let statements = &self.body.0;
-            if !place.listed || statements[place.index].write().is_none_or(|write| write.span != method.name_span) {
-                return place;
-            }
-            let entry = statements.iter().position(|s| s.method().is_some_and(|m| std::ptr::eq(m, method)));
-            entry.map_or(place, |index| BodyPlace { index, ..place })
-        })
-    }
-
-    /// Where the item `span` names runs.
-    pub fn place(&self, span: Span) -> BodyPlace {
-        self.find(span, None).unwrap_or_else(|| {
-            let foreign = self.file.is_some_and(|file| span.file != file);
-            self.place_at(if foreign { 0 } else { span.start })
-        })
-    }
-
-    /// Where the class's own statement at `offset` runs; with none there,
-    /// after those ahead of it.
+    /// Where the `include` at `offset` runs; with none there, after the
+    /// statements ahead of it. Not any statement there: the methods a hook
+    /// makes have the span of the `include` that runs it.
     pub fn place_at(&self, offset: u32) -> BodyPlace {
         let statements = &self.body.0;
-        let own = statements.iter().position(|s| s.step().is_none() && s.at == offset && s.span().start == offset);
+        let own = statements.iter().position(|s| s.at == offset && s.include().is_some_and(|include| include.span.start == offset));
         let index = own.unwrap_or_else(|| statements.iter().rposition(|s| s.at < offset).map_or(0, |i| i + 1));
         BodyPlace { index, listed: own.is_some(), start: offset }
     }
@@ -941,21 +937,22 @@ mod tests {
     }
 
     #[test]
-    fn a_method_with_no_place_goes_by_its_offset() {
+    fn a_method_with_no_place_goes_after_all_that_ran() {
         let mut lc = class(THREE);
         let b = lc.extract_methods(|m| m.name.as_str() == "b").remove(0);
         // Another class of the same file has no place listed for it.
         let mut other = class("class A\n  def a = 1\n\n\n\n\n  def c = 3\nend\n");
         other.add_method(b);
-        assert_eq!(names(&other), ["a", "b", "c"]);
+        assert_eq!(names(&other), ["a", "c", "b"]);
     }
 
     #[test]
-    fn a_second_method_of_one_def_is_appended() {
+    fn a_second_method_of_one_def_is_right_behind_the_first() {
         let mut lc = class(THREE);
-        let copy = lc.method_at(0).clone();
+        let mut copy = lc.method_at(0).clone();
+        copy.name = "x".into();
         lc.add_method(copy);
-        assert_eq!(names(&lc), ["a", "b", "c", "a"]);
+        assert_eq!(names(&lc), ["a", "x", "b", "c"]);
     }
 
     #[test]
@@ -964,7 +961,39 @@ mod tests {
         let original = lc.method_at(0).clone();
         lc.ran.insert([super::BodyStatement::own(original.name_span)]);
         lc.add_method(original);
-        assert_eq!(names(&lc), ["a", "b", "c", "a"]);
+        assert_eq!(names(&lc), ["a", "a", "b", "c"]);
+    }
+
+    #[test]
+    fn a_copy_is_behind_the_definition_it_replaces() {
+        let mut lc = class(THREE);
+        let mut copy = lc.method_at(0).clone();
+        copy.name = "b".into();
+        lc.add_method(copy);
+        assert_eq!(names(&lc), ["a", "b", "b", "c"]);
+        assert_eq!(lc.method_at(2).name_span, lc.method_at(0).name_span);
+    }
+
+    #[test]
+    fn a_method_can_go_ahead_of_an_empty_body() {
+        let mut lc = class("class A\nend\n");
+        let a = class(THREE).method_at(0).clone();
+        lc.ran.insert_methods([a], |_| true);
+        assert_eq!(names(&lc), ["a"]);
+    }
+
+    #[test]
+    fn methods_go_ahead_of_the_statement_that_needs_them() {
+        let mut lc = class("class A\n  def a = 1\n  include M\n  def b = 2\nend\n");
+        let made = |name: &str| crate::dialect::MethodDef { name: name.into(), ..lc.method_at(1).clone() };
+        let (x, y, z) = (made("x"), made("y"), made("z"));
+        lc.ran.insert_methods([x, y], |s| s.include().is_some());
+        assert_eq!(names(&lc), ["a", "x", "y", "b"]);
+        let include = lc.ran.statements().iter().position(|s| s.include().is_some());
+        assert_eq!(include, Some(3));
+        // With nothing to go ahead of: as any other method, here a copy of `b`.
+        lc.ran.insert_methods([z], |_| false);
+        assert_eq!(names(&lc), ["a", "x", "y", "b", "z"]);
     }
 
     #[test]

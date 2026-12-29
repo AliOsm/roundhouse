@@ -7136,7 +7136,7 @@ fn class_methods_includes(app: &mut App, carriers: &mut Vec<ConcernClassMethodSp
                 }
             }
         }
-        lc.add_methods(copies);
+        lc.ran.insert_methods(copies, |s| s.call().is_some_and(|call| call.decisions & crate::expr::CLASS_METHODS_INCLUDE != 0));
         lc.remove_calls(&dropped);
     }
 }
@@ -7538,6 +7538,14 @@ fn splice_concern_class_methods_into_includers(
         }
     }
     let no_prepends: HashSet<ClassId> = HashSet::default();
+    // Each module a class includes, with those it includes in turn.
+    let brought: HashMap<ClassId, Vec<ClassId>> = app
+        .library_classes
+        .iter()
+        .filter(|lc| !lc.is_module)
+        .flat_map(|lc| lc.includes())
+        .map(|module| (module.clone(), include_graph.ancestors(vec![vec![module.clone()]], &HashSet::default())))
+        .collect();
     let lc_orders: Vec<Vec<ClassId>> = app
         .library_classes
         .iter()
@@ -7594,7 +7602,11 @@ fn splice_concern_class_methods_into_includers(
                 taken_entry.insert(m.name.clone());
             }
         }
-        lc.add_methods(added);
+        // Each ahead of the `include` that brings its Concern.
+        for method in added {
+            let concern = provenance[&method.name].clone();
+            lc.ran.insert_methods([method], |s| s.include().is_some_and(|include| brought[&include.module].contains(&concern)));
+        }
         if !provenance.is_empty() {
             spliced.entry(lc.name.clone()).or_default().extend(provenance);
         }

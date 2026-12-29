@@ -1525,7 +1525,7 @@ impl LibraryClass {
     }
 
     pub fn add_methods(&mut self, methods: impl IntoIterator<Item = MethodDef>) {
-        methods.into_iter().for_each(|method| self.add_method(method));
+        self.ran.add_methods(methods);
     }
 
     /// See [`ClassBody::add_overridable_methods`].
