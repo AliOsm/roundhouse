@@ -3678,8 +3678,15 @@ module ActiveRecord
 
     # Not `_assign_mass_attribute`, which knows the names the model itself declares: a parent class, a module or a gem may give a writer too.
     def _assign_unlisted_attribute(name, value)
+      _assign_undeclared_attribute(name.to_s, value)
+    end
+
+    def _assign_undeclared_attribute(name, value)
       setter = "#{name}="
-      respond_to?(setter) ? public_send(setter, value) : _unknown_mass_attribute(name.to_s)
+      # A date or time column's own `x_raw=` is no attribute.
+      column = name.end_with?("_raw") ? name.delete_suffix("_raw").to_sym : nil
+      raw = column && (self.class.schema_time_columns.include?(column) || self.class.schema_date_columns.include?(column))
+      respond_to?(setter) && !raw ? public_send(setter, value) : _unknown_mass_attribute(name)
       nil
     end
 

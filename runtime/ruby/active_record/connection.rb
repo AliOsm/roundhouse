@@ -860,6 +860,18 @@ module ActiveRecord
       nil
     end
 
+    # Each name `update` was given, those of a Hash value last, as Rails assigns them.
+    def _each_attribute_in_turn(attrs)
+      attrs.each { |name, value| yield name unless value.is_a?(Hash) }
+      attrs.each { |name, value| yield name if value.is_a?(Hash) }
+      nil
+    end
+
+    # A name the model itself declares no writer for.
+    def _assign_undeclared_attribute(name, _value)
+      _unknown_mass_attribute(name)
+    end
+
     def _unknown_mass_attribute(name)
       raise ActiveModel::UnknownAttributeError.new(self, name, "unknown attribute '#{name}' for #{self.class.name}.")
     end
@@ -2984,7 +2996,7 @@ module ActiveRecord
     # would break exactly the sites that reach for it. Enters save's
     # extracted post-validation half directly.
     def update_attribute(name, value)
-      self[name] = value
+      _assign_mass_attribute(name.to_s, value)
       save_after_validation
     end
 
