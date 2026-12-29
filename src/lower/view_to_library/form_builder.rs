@@ -3592,7 +3592,7 @@ fn emit_fields_for(
     } else {
         super::form_with::rewrite_form_index_reads(&body, &nested_param_str, &index_value)
     };
-    let marked = (nested_attributes && crate::lower::nested_hidden_id::conditional(&body, &nested_param)).then(|| crate::lower::nested_hidden_id::mark(&body, &nested_param)).flatten();
+    let marked = nested_attributes.then(|| marked_body(&body, &nested_param, nested.as_str())).flatten();
     let mut fields = super::walk_counting(marked.as_ref().map_or(&body, |m| &m.body), &inner);
     if !nested_attributes {
         out.extend(fields);
@@ -3758,7 +3758,7 @@ fn emit_nested_collection_fields(
     loop_body.push(assign(&child_index_var, value));
     let model_name_for_object = format!("{}[{}_attributes][{CHILD_INDEX_MARK}]", binding.model_name, nested.as_str());
     let builder_object = nested_builder_object(binding, nested_param, &model_name_for_object, &record_var, &body, Some(var(&child_index_var)));
-    let marked = crate::lower::nested_hidden_id::conditional(&body, nested_param).then(|| crate::lower::nested_hidden_id::mark(&body, nested_param)).flatten();
+    let marked = marked_body(&body, nested_param, nested.as_str());
     let mut fields = walk_body(marked.as_ref().map_or(&body, |m| &m.body), &inner);
     if include_id
         && (marked.is_some() || !calls_hidden_id(&body, param))
@@ -3933,6 +3933,19 @@ fn mark_text_in(e: &mut Expr, mark: &str, value: &Expr, escaped: &Expr, inside: 
         }
         _ => {}
     }
+}
+
+/// The body with its marks, where it writes the id under a condition.
+fn marked_body(body: &Expr, param: &Symbol, assoc: &str) -> Option<crate::lower::nested_hidden_id::Marked> {
+    if !crate::lower::nested_hidden_id::conditional(body, param) {
+        return None;
+    }
+    let marked = crate::lower::nested_hidden_id::mark(body, param);
+    // Here too: the analysis reports it only where it knows the form's model.
+    if marked.is_none() {
+        crate::emit::diagnostics::push(crate::lower::nested_hidden_id::refusal(body.span, assoc));
+    }
+    marked
 }
 
 /// `if <record>.persisted? && !wrote && shown`: the id Rails adds, with the locals that decide it started before the fields.

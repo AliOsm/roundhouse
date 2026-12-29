@@ -355,12 +355,7 @@ fn unlowered_form_builder_calls(app: &App) -> Vec<Diagnostic> {
             && crate::lower::nested_hidden_id::conditional(body, param)
             && crate::lower::nested_hidden_id::mark(body, param).is_none()
         {
-            out.push(Diagnostic::unsupported(
-                expr.span,
-                None,
-                "fields_for nested attributes",
-                format!("`fields_for :{}` writes the record's hidden id only under a condition: Rails adds it unless the body wrote it at render, which the lowering decides at compile time", assoc.as_str()),
-            ));
+            out.push(crate::lower::nested_hidden_id::refusal(expr.span, assoc.as_str()));
         }
         expr.node.for_each_child(&mut |c| nested_attributes_fields(nested, c, out));
     }

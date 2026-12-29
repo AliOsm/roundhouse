@@ -43,6 +43,15 @@ pub(crate) fn mark(body: &Expr, param: &Symbol) -> Option<Marked> {
     Some(Marked { body, shown: (!always).then_some(shown), wrote })
 }
 
+pub(crate) fn refusal(span: Span, assoc: &str) -> crate::diagnostic::Diagnostic {
+    crate::diagnostic::Diagnostic::unsupported(
+        span,
+        None,
+        "fields_for nested attributes",
+        format!("`fields_for :{assoc}` writes the record's hidden id only under a condition: Rails adds it unless the body wrote it at render, and here nothing can say whether it did"),
+    )
+}
+
 pub(crate) fn set(name: &Symbol, value: bool) -> Expr {
     let mut lit = Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Bool { value } });
     lit.ty = Some(Ty::Bool);
