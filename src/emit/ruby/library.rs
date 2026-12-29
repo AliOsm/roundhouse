@@ -20842,7 +20842,7 @@ pub(crate) fn apply_typed_writer_cast_lowering(lcs: &mut [LibraryClass], app: &A
                     continue;
                 }
                 let cast = match ty.as_str() {
-                    "string" => "cast_string",
+                    "string" | "text" => "cast_string",
                     "integer" => "cast_integer",
                     "float" => "cast_float",
                     "decimal" => "cast_decimal",

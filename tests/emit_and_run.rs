@@ -11,6 +11,10 @@ mod data_record_siblings_contract;
 mod render_strings_app;
 #[path = "emit_and_run/render_strings.rs"]
 mod render_strings;
+#[path = "support/freshness_app.rs"]
+mod freshness_app;
+#[path = "emit_and_run/freshness.rs"]
+mod freshness;
 #[path = "support/public_error_pages_app.rs"]
 mod public_error_pages_app;
 #[path = "emit_and_run/public_error_pages.rs"]
@@ -515,6 +519,10 @@ mod param_value_ops_app;
 mod params_write_values;
 #[path = "support/params_write_values_app.rs"]
 mod params_write_values_app;
+#[path = "emit_and_run/attribute_defaults.rs"]
+mod attribute_defaults;
+#[path = "support/attribute_defaults_app.rs"]
+mod attribute_defaults_app;
 #[path = "emit_and_run/association_string_options.rs"]
 mod association_string_options;
 #[path = "support/association_string_options_app.rs"]
@@ -18816,28 +18824,28 @@ fn fresh_when_etag_answers_not_modified() {
         .run_ruby(
             r##"
 c = ActionController::Base.new
-c.request = ActionDispatch::Request.new({ "HTTP_IF_NONE_MATCH" => "W/\"abc123\"" })
+c.request = ActionDispatch::Request.new({ "HTTP_IF_NONE_MATCH" => "W/\"6ca13d52ca70c883e0f0bb101e425a89\"" })
 c.fresh_when(etag: "abc123", template: false)
 raise "status #{c.status}" unless c.status == 304
 raise "performed" unless c.performed?
-raise "etag #{c.headers["ETag"].inspect}" unless c.headers["ETag"] == "W/\"abc123\""
+raise "etag #{c.headers["ETag"].inspect}" unless c.headers["ETag"] == "W/\"6ca13d52ca70c883e0f0bb101e425a89\""
 
 fresh = ActionController::Base.new
 fresh.request = ActionDispatch::Request.new({ "REQUEST_METHOD" => "GET" })
 fresh.fresh_when(etag: "abc123", template: false)
 raise "fresh status #{fresh.status}" unless fresh.status == 200
 raise "fresh performed" if fresh.performed?
-raise "fresh etag" unless fresh.headers["ETag"] == "W/\"abc123\""
+raise "fresh etag" unless fresh.headers["ETag"] == "W/\"6ca13d52ca70c883e0f0bb101e425a89\""
 
 other = ActionController::Base.new
 other.request = ActionDispatch::Request.new({ "HTTP_IF_NONE_MATCH" => "W/\"old\"" })
-other.fresh_when({ etag: "new" })
+other.fresh_when({ etag: "new" }, template: false)
 raise "mismatch status" unless other.status == 200
-raise "mismatch etag" unless other.headers["ETag"] == "W/\"new\""
+raise "mismatch etag" unless other.headers["ETag"] == "W/\"bf34727d6e947f6d036a57af65ecf723\""
 
 # Quoted opaque-tags may contain commas; blind split must not 304 on `"b"`.
 comma = ActionController::Base.new
-comma.request = ActionDispatch::Request.new({ "HTTP_IF_NONE_MATCH" => "\"a,b\"" })
+comma.request = ActionDispatch::Request.new({ "HTTP_IF_NONE_MATCH" => "\"a,3e23e8160039594a33894f6564e1b134\"" })
 comma.fresh_when(etag: "b", template: false)
 raise "comma status #{comma.status}" unless comma.status == 200
 
@@ -18849,7 +18857,7 @@ raise "star status #{star.status}" unless star.status == 304
 
 # Unquoted tokens are not entity-tags.
 bare = ActionController::Base.new
-bare.request = ActionDispatch::Request.new({ "HTTP_IF_NONE_MATCH" => "abc123" })
+bare.request = ActionDispatch::Request.new({ "HTTP_IF_NONE_MATCH" => "6ca13d52ca70c883e0f0bb101e425a89" })
 bare.fresh_when(etag: "abc123", template: false)
 raise "bare status #{bare.status}" unless bare.status == 200
 
@@ -18857,29 +18865,29 @@ raise "bare status #{bare.status}" unless bare.status == 200
 post = ActionController::Base.new
 post.request = ActionDispatch::Request.new({
   "REQUEST_METHOD" => "POST",
-  "HTTP_IF_NONE_MATCH" => "W/\"abc123\"",
+  "HTTP_IF_NONE_MATCH" => "W/\"6ca13d52ca70c883e0f0bb101e425a89\"",
 })
 post.fresh_when(etag: "abc123", template: false)
 raise "post status #{post.status}" unless post.status == 200
-raise "post etag" unless post.headers["ETag"] == "W/\"abc123\""
+raise "post etag" unless post.headers["ETag"] == "W/\"6ca13d52ca70c883e0f0bb101e425a89\""
 raise "post performed" if post.performed?
 
 # stale? on POST stays stale (true) so `if stale?` still runs the body.
 stale_post = ActionController::Base.new
 stale_post.request = ActionDispatch::Request.new({
   "REQUEST_METHOD" => "POST",
-  "HTTP_IF_NONE_MATCH" => "W/\"abc123\"",
+  "HTTP_IF_NONE_MATCH" => "W/\"6ca13d52ca70c883e0f0bb101e425a89\"",
 })
-raise "stale? post" unless stale_post.stale?(etag: "abc123") == true
+raise "stale? post" unless stale_post.stale?(etag: "abc123", template: false) == true
 raise "stale? post performed" if stale_post.performed?
 
 # Matching INM on GET: stale? is false AND the response is 304.
 stale_fresh = ActionController::Base.new
 stale_fresh.request = ActionDispatch::Request.new({
   "REQUEST_METHOD" => "GET",
-  "HTTP_IF_NONE_MATCH" => "W/\"abc123\"",
+  "HTTP_IF_NONE_MATCH" => "W/\"6ca13d52ca70c883e0f0bb101e425a89\"",
 })
-raise "stale? match" unless stale_fresh.stale?(etag: "abc123") == false
+raise "stale? match" unless stale_fresh.stale?(etag: "abc123", template: false) == false
 raise "stale? match status #{stale_fresh.status}" unless stale_fresh.status == 304
 raise "stale? match performed" unless stale_fresh.performed?
 
@@ -18889,9 +18897,9 @@ stale_miss.request = ActionDispatch::Request.new({
   "REQUEST_METHOD" => "GET",
   "HTTP_IF_NONE_MATCH" => "W/\"old\"",
 })
-raise "stale? miss" unless stale_miss.stale?(etag: "abc123") == true
+raise "stale? miss" unless stale_miss.stale?(etag: "abc123", template: false) == true
 raise "stale? miss performed" if stale_miss.performed?
-raise "stale? miss etag" unless stale_miss.headers["ETag"] == "W/\"abc123\""
+raise "stale? miss etag" unless stale_miss.headers["ETag"] == "W/\"6ca13d52ca70c883e0f0bb101e425a89\""
 "##
         )
         .assert_passes();
@@ -19558,6 +19566,14 @@ end
 #[test]
 fn a_duration_times_out_the_stdlib_and_a_timed_block_keeps_its_type() {
     emit_and_run::real_blog()
+        // Rails 7.0+ (`config.load_defaults 8.1`) enables `executor_around_test_case`,
+        // which keeps the AR query cache active across the whole test. Disable it here
+        // so the test specifically exercises the per-request query cache boundary.
+        .edit(
+            "config/environments/test.rb",
+            "  config.enable_reloading = false\n",
+            "  config.enable_reloading = false\n  config.active_support.executor_around_test_case = false\n",
+        )
         .edit("config/routes.rb", "  resources :articles do\n", "  get \"/timed/:id\", to: \"articles#timed\"\n  get \"/twice\", to: \"articles#twice\"\n  resources :articles do\n")
         .edit("app/controllers/articles_controller.rb", "class ArticlesController < ApplicationController\n", r#"class ArticlesController < ApplicationController
   LIMIT = 2.seconds

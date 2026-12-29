@@ -125,6 +125,10 @@ mod param_value_ops_app;
 mod params_write_values;
 #[path = "support/params_write_values_app.rs"]
 mod params_write_values_app;
+#[path = "spinel_toolchain/attribute_defaults.rs"]
+mod attribute_defaults;
+#[path = "support/attribute_defaults_app.rs"]
+mod attribute_defaults_app;
 #[path = "spinel_toolchain/association_string_options.rs"]
 mod association_string_options;
 #[path = "support/association_string_options_app.rs"]
@@ -735,6 +739,10 @@ mod render_strings;
 mod public_error_pages_app;
 #[path = "spinel_toolchain/public_error_pages.rs"]
 mod public_error_pages;
+#[path = "support/freshness_app.rs"]
+mod freshness_app;
+#[path = "spinel_toolchain/freshness.rs"]
+mod freshness;
 #[path = "spinel_toolchain/route_files.rs"]
 mod route_files;
 #[path = "support/route_request_defaults.rs"]
