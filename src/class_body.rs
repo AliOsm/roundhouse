@@ -100,7 +100,7 @@ impl BodyStatement {
         }
     }
 
-    fn write(&self) -> Option<&Expr> {
+    pub fn write(&self) -> Option<&Expr> {
         match &self.item {
             BodyItem::Variable(write) => Some(write),
             _ => None,
@@ -114,7 +114,7 @@ impl BodyStatement {
         }
     }
 
-    fn constant(&self) -> Option<&(Symbol, Expr)> {
+    pub fn constant(&self) -> Option<&(Symbol, Expr)> {
         match &self.item {
             BodyItem::Constant(constant) | BodyItem::TopLevelConstant(constant) => Some(constant),
             _ => None,
@@ -231,6 +231,11 @@ impl ClassBody {
             .filter(|s| s.is_position() || s.constant().is_some() || s.method().is_some())
             .filter(|s| s.step().is_none() && s.at == s.span().start)
             .map(BodyStatement::span)
+    }
+
+    /// What `pick` takes of the statements, each with its place.
+    pub fn placed<'a, T>(&'a self, pick: impl Fn(&'a BodyStatement) -> Option<T>) -> impl Iterator<Item = (BodyPlace, T)> {
+        self.0.iter().enumerate().filter_map(move |(index, s)| Some((BodyPlace { index, behind: false }, pick(s)?)))
     }
 
     /// The class's methods, in run order.
@@ -802,7 +807,7 @@ pub fn of_model(model: &Model) -> ClassBody {
     let mut ran = ClassBody::default();
     for item in &model.body {
         let listed = |span: Span, step: Option<MacroStep>| BodyItem::Listed { span, step };
-        let item = match item {
+        let taken = match item {
             ModelBodyItem::Method { method, .. } => listed(method.name_span, None),
             ModelBodyItem::Unknown { expr, .. } if crate::lower::model_to_library::writes_class_ivar(expr) => {
                 BodyItem::Variable(expr.clone())
@@ -814,16 +819,19 @@ pub fn of_model(model: &Model) -> ClassBody {
             }
             _ => listed(item.span(), None),
         };
-        let statement = BodyStatement { item, at };
+        let statement = BodyStatement { item: taken, at };
         let own = statement.step().map_or(statement.span(), |step| step.at);
-        if own.is_synthetic() && statement.write().is_none() && statement.constant().is_none() {
-            continue;
-        }
         // One written above where the body has come to is what an `include` or a call ran there.
         if own.file == model.span.file {
             at = at.max(own.start);
         }
-        ran.push(BodyStatement { at, ..statement });
+        // A place no span names finds nothing.
+        if !own.is_synthetic() || statement.write().is_some() || statement.constant().is_some() {
+            ran.push(BodyStatement { at, ..statement });
+        }
+        // Its includes stay in the body with their spans, so those here have none. A macro's `include` has none there either.
+        let includes = crate::analyze::body_includes(std::slice::from_ref(item));
+        ran.extend(includes.into_iter().map(|module| BodyStatement { item: BodyItem::Include(Include::generated(module)), at }));
     }
     // `mattr_*` defaults are kept beside the body.
     ran.insert(model.class_attr_defaults.iter().map(|(name, value)| {
@@ -838,68 +846,17 @@ pub fn of_model(model: &Model) -> ClassBody {
     ran
 }
 
-/// A class's list, as what orders the class reads it.
-#[derive(Clone, Copy, Debug)]
-pub struct RunOrder<'a> {
-    pub body: &'a ClassBody,
-}
-
-/// Where an item of a class body runs. Compares within one class.
+/// Where a statement is in its class's list. Compares within one class.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct BodyPlace {
     index: usize,
-    /// Whether the list has it; if not, it is ahead of the statement at `index`.
-    listed: bool,
-    /// Its own start, among those of one `index`.
-    start: u32,
+    behind: bool,
 }
 
-impl<'a> RunOrder<'a> {
-    /// The writes to the class's variables, each where it runs.
-    pub fn variables(&self) -> impl Iterator<Item = (BodyPlace, &'a Expr)> + use<'a> {
-        self.body.0.iter().enumerate().filter_map(|(index, s)| {
-            let write = s.write()?;
-            Some((BodyPlace { index, listed: true, start: write.span.start }, write))
-        })
-    }
-
-    /// The class's methods, each where it is defined, and whether a macro's
-    /// call defined it.
-    pub fn methods(&self) -> impl Iterator<Item = (BodyPlace, bool, &'a MethodDef)> + use<'a> {
-        self.body.0.iter().enumerate().filter_map(|(index, s)| {
-            let method = s.method()?;
-            Some((BodyPlace { index, listed: true, start: method.name_span.start }, s.step().is_some(), method))
-        })
-    }
-
-    /// The calls the class body makes, each where it runs.
-    pub fn calls(&self) -> impl Iterator<Item = (BodyPlace, &'a Expr)> + use<'a> {
-        self.body.0.iter().enumerate().filter_map(|(index, s)| {
-            let call = s.call()?;
-            Some((BodyPlace { index, listed: true, start: call.span.start }, call))
-        })
-    }
-
-    /// The class's constants, each where it runs.
-    pub fn constants(&self) -> impl Iterator<Item = (BodyPlace, &'a (Symbol, Expr))> + use<'a> {
-        self.body.0.iter().enumerate().filter_map(|(index, s)| {
-            let constant = s.constant()?;
-            Some((BodyPlace { index, listed: true, start: constant.1.span.start }, constant))
-        })
-    }
-
-    /// Where the `include` at `offset` runs; with none there, after the
-    /// statements ahead of it. Not any statement there: the methods a hook
-    /// makes have the span of the `include` that runs it.
-    pub fn place_at(&self, offset: u32) -> BodyPlace {
-        let statements = &self.body.0;
-        let own = statements.iter().position(|s| s.at == offset && s.include().is_some_and(|include| include.span.start == offset));
-        let index = own.unwrap_or_else(|| statements.iter().rposition(|s| s.at < offset).map_or(0, |i| i + 1));
-        BodyPlace { index, listed: own.is_some(), start: offset }
-    }
-
-    fn find(&self, span: Span, step: Option<MacroStep>) -> Option<BodyPlace> {
-        self.body.find(span, step).map(|index| BodyPlace { index, listed: true, start: span.start })
+impl BodyPlace {
+    /// Right behind this one, ahead of the next.
+    pub fn behind(self) -> Self {
+        BodyPlace { behind: true, ..self }
     }
 }
 

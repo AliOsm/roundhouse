@@ -24,8 +24,9 @@ fn ran(app: &App, class: &str) -> Vec<String> {
         let source = &app.sources[span.file.0 as usize - 1].text;
         source[span.start as usize..span.end as usize].split_whitespace().collect::<Vec<_>>().join(" ")
     };
-    // A method a pass made has no source text to quote.
-    let generated = |s: &&BodyStatement| matches!(s.item, roundhouse::class_body::BodyItem::Method(..)) && s.span().file.0 == 0;
+    // A method a pass made has no source text to quote, nor has a model's include, which follows its statement.
+    use roundhouse::class_body::BodyItem;
+    let generated = |s: &&BodyStatement| matches!(s.item, BodyItem::Method(..) | BodyItem::Include(_)) && s.span().file.0 == 0;
     body.iter().filter(|s| !generated(s)).map(|s| text(s.span())).collect()
 }
 
@@ -127,6 +128,27 @@ fn a_nested_concerns_block_runs_at_the_include() {
     let nested = "  module Counted\n    extend ActiveSupport::Concern\n    included do\n      @inside = 10\n    end\n  end\n";
     let app = ingest(&[("app/models/post.rb", &format!("class Post < ApplicationRecord\n{nested}  @above = 1\n  include Counted\n  @below = 2\nend\n"))]);
     assert_eq!(ran(&app, "Post"), ["@above = 1", "include Counted", "@inside = 10", "@below = 2"]);
+}
+
+/// An `include` a macro makes, with a module it worked out, is no source's statement, and still the model's.
+#[test]
+fn a_models_generated_include_is_in_the_list() {
+    let mut app = ingest(&[
+        ("app/models/concerns/counted.rb", COUNTED),
+        ("app/models/post.rb", "class Post < ApplicationRecord\n  LIMIT = 30\n  include Counted\n  def total\n    3\n  end\nend\n"),
+    ]);
+    let model = app.models.iter_mut().find(|m| m.name.0.as_str() == "Post").unwrap();
+    for item in &mut model.body {
+        if let roundhouse::dialect::ModelBodyItem::Unknown { expr, .. } = item
+            && matches!(&*expr.node, roundhouse::expr::ExprNode::Send { method, .. } if method.as_str() == "include")
+        {
+            expr.span = roundhouse::span::Span::synthetic();
+        }
+    }
+    let body = statements(&app, "Post");
+    let include = body.iter().position(|s| s.include().is_some_and(|include| include.module.0.as_str() == "Counted"));
+    let at = |text: fn(&BodyStatement) -> bool| body.iter().position(text);
+    assert!(at(|s| s.constant().is_some()) < include && include.is_some(), "{body:?}");
 }
 
 /// A method a macro defines stands among its statements where the macro defines it.
