@@ -388,6 +388,11 @@ module ActiveRecord
     alias_method :_shared_assign_attributes_hash, :_assign_attributes_hash if method_defined?(:_assign_attributes_hash) && !method_defined?(:_shared_assign_attributes_hash)
 
     def _assign_attributes_hash(attributes)
+      _shared_assign_attributes_hash(_attributes_given(attributes))
+    end
+
+    # The Hash of what was given: a permitted `<Resource>Params`, say, is none.
+    def _attributes_given(attributes)
       if !attributes.is_a?(Hash) && !attributes.is_a?(Array)
         if attributes.instance_variable_defined?(:@__rh_permitted_values)
           attributes = attributes.to_h
@@ -398,7 +403,16 @@ module ActiveRecord
           attributes = attributes.to_hash
         end
       end
-      _shared_assign_attributes_hash(attributes)
+      attributes
+    end
+
+    # A permitted `<Resource>Params` keeps the names as Strings.
+    def _each_attribute_in_turn(attrs)
+      given = _attributes_given(attrs)
+      raise ArgumentError, "When assigning attributes, you must pass a hash as an argument, #{attrs.class} passed." unless given.is_a?(Hash)
+      given.each { |name, value| yield name.to_sym unless value.is_a?(Hash) }
+      given.each { |name, value| yield name.to_sym if value.is_a?(Hash) }
+      nil
     end
 
     class << self

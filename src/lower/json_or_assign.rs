@@ -1,89 +1,78 @@
 //! `(record.options ||= {})["k"] = "v"` on a column that holds a decoded value (`json`, `hstore`, `serialize`, `store`):
-//! the value of the assignment is the column's, `(record.options ||= {}) && record.options`.
+//! where it assigns, its value is the column's, `record.options || (given = {}; record.options = given; record.options || given)`.
 //!
 //! Ruby's `||=` answers the `{}` it assigned. Rails keeps that object and casts it at the first read or save, so what is
 //! put into it before then is saved. The emitted writer dumps it at once, and only the object its reader answers is
 //! written back.
 //!
 //! Only an empty Hash or Array: one with Symbol keys reads them as Strings once cast. Only where the value is used. A
-//! receiver that may answer another record the second time (`Lamp.first`) is held in a local.
+//! receiver that may answer another record the second time (`Lamp.first`, an ivar a writer sets) is held in a local.
 
 use crate::app::App;
-use crate::det::{HashMap, HashSet};
+use crate::det::HashSet;
 use crate::expr::{BoolOpKind, BoolOpSurface, Expr, ExprNode, LValue, OpAssignOp};
-use crate::ident::{ClassId, Symbol, VarId};
+use crate::ident::{Symbol, VarId};
 use crate::ty::Ty;
 
 pub(crate) fn apply(app: &mut App) {
-    let mut columns: HashMap<ClassId, HashSet<Symbol>> = HashMap::default();
-    let mut coded: HashSet<Symbol> = HashSet::default();
+    let mut columns: HashSet<Symbol> = HashSet::default();
     for model in &app.models {
         let Some(table) = app.schema.tables.get(&model.table.0) else { continue };
-        let own = columns.entry(model.name.clone()).or_default();
-        for column in &table.columns {
-            let slot = super::column_slot::ColumnSlot::classify(column, model);
-            if slot.is_json() {
-                own.insert(column.name.clone());
-            }
-            if slot.is_coded() {
-                coded.insert(column.name.clone());
-            }
-        }
+        let json = table.columns.iter().filter(|c| super::column_slot::ColumnSlot::classify(c, model).is_json());
+        columns.extend(json.map(|c| c.name.clone()));
     }
-    let all: HashSet<Symbol> = columns.values().flatten().cloned().collect();
-    if all.is_empty() {
+    if columns.is_empty() {
         return;
     }
-    let mut pass = Pass { columns, all, coded, held: 0 };
-    super::for_each_owned_hook_body(app, &mut |owner, body| pass.visit(body, owner, true));
+    let mut pass = Pass { columns, locals: HashSet::default() };
+    super::for_each_hook_body(app, &mut |body| pass.body(body));
     for view in &mut app.views {
-        pass.visit(&mut view.body, None, false);
+        pass.body(&mut view.body);
     }
-    super::for_each_test_body(app, &mut |body| pass.visit(body, None, false));
+    super::for_each_test_body(app, &mut |body| pass.body(body));
 }
 
 struct Pass {
-    columns: HashMap<ClassId, HashSet<Symbol>>,
-    all: HashSet<Symbol>,
-    /// Those whose coder may read an empty value back as nil.
-    coded: HashSet<Symbol>,
-    held: usize,
+    columns: HashSet<Symbol>,
+    /// The names the body has for its locals.
+    locals: HashSet<String>,
 }
 
 impl Pass {
-    fn visit(&mut self, e: &mut Expr, owner: Option<&ClassId>, used: bool) {
+    fn body(&mut self, body: &mut Expr) {
+        self.locals = super::assoc_attr_key::collect_local_names(body);
+        self.visit(body, true);
+    }
+
+    fn visit(&mut self, e: &mut Expr, used: bool) {
         match &mut *e.node {
             ExprNode::Seq { exprs } => {
                 let last = exprs.len().saturating_sub(1);
-                exprs.iter_mut().enumerate().for_each(|(i, x)| self.visit(x, owner, used && i == last));
+                exprs.iter_mut().enumerate().for_each(|(i, x)| self.visit(x, used && i == last));
             }
             ExprNode::If { cond, then_branch, else_branch } => {
-                self.visit(cond, owner, true);
-                self.visit(then_branch, owner, used);
-                self.visit(else_branch, owner, used);
+                self.visit(cond, true);
+                self.visit(then_branch, used);
+                self.visit(else_branch, used);
             }
-            node => node.for_each_child_mut(&mut |c| self.visit(c, owner, true)),
+            node => node.for_each_child_mut(&mut |c| self.visit(c, true)),
         }
-        if used && self.takes(e, owner) {
+        if used && self.takes(e) {
             self.read_back(e);
         }
     }
 
-    fn takes(&self, e: &Expr, owner: Option<&ClassId>) -> bool {
-        let ExprNode::OpAssign { target: LValue::Attr { recv, name }, op: OpAssignOp::OrOr, value } = &*e.node else { return false };
-        if !empty_collection(value) {
-            return false;
-        }
-        // Not known to be a model's record, an attribute of the same name still reads what was assigned to it.
-        let class = match (&*recv.node, &recv.ty) {
-            (ExprNode::SelfRef, _) => owner.filter(|o| self.columns.contains_key(*o)),
-            (_, Some(Ty::Class { id, .. })) => Some(id),
-            _ => None,
-        };
-        match class {
-            Some(class) => self.columns.get(class).is_some_and(|json| json.contains(name)),
-            None => self.all.contains(name),
-        }
+    /// By the attribute's name alone: a record's class is not always known (a concern, an abstract class, a delegate), and
+    /// an attribute of another class answers what was assigned to it, or the value itself where that is nil.
+    fn takes(&self, e: &Expr) -> bool {
+        matches!(&*e.node, ExprNode::OpAssign { target: LValue::Attr { name, .. }, op: OpAssignOp::OrOr, value }
+            if empty_collection(value) && self.columns.contains(name))
+    }
+
+    fn fresh_local(&mut self) -> Symbol {
+        let name = (1..).map(|n| format!("__rh_filled_{n}")).find(|name| !self.locals.contains(name)).expect("a free name");
+        self.locals.insert(name.clone());
+        Symbol::from(name)
     }
 
     fn read_back(&mut self, e: &mut Expr) {
@@ -93,27 +82,41 @@ impl Pass {
             made.ty = Some(Ty::Untyped);
             made
         };
+        let local = |name: &Symbol| LValue::Var { id: VarId(0), name: name.clone() };
         let read_of = |recv: Expr| node(ExprNode::Send { recv: Some(recv), method: name.clone(), args: vec![], block: None, parenthesized: false });
-        let both = |op, left, right| node(ExprNode::BoolOp { op, surface: BoolOpSurface::Symbol, left, right });
-        let (write, mut read) = if matches!(&*recv.node, ExprNode::SelfRef | ExprNode::Var { .. } | ExprNode::Ivar { .. }) {
-            let mut write = e.clone();
-            write.decisions = Default::default();
-            (write, read_of(recv.clone()))
+        let both = |left, right| node(ExprNode::BoolOp { op: BoolOpKind::Or, surface: BoolOpSurface::Symbol, left, right });
+        let (first, again) = if matches!(&*recv.node, ExprNode::SelfRef | ExprNode::Var { .. } | ExprNode::Const { .. }) {
+            (recv.clone(), recv.clone())
         } else {
-            self.held += 1;
-            let local = Symbol::from(format!("__rh_filled_{}", self.held));
-            let mut held = Expr::new(e.span, ExprNode::Var { id: VarId(0), name: local.clone() });
-            held.ty = recv.ty.clone();
-            let mut hold = Expr::new(e.span, ExprNode::Assign { target: LValue::Var { id: VarId(0), name: local }, value: recv.clone() });
-            hold.ty = recv.ty.clone();
-            let assign = node(ExprNode::Assign { target: LValue::Attr { recv: held.clone(), name: name.clone() }, value: value.clone() });
-            (both(BoolOpKind::Or, read_of(hold), assign), read_of(held))
+            let holder = self.fresh_local();
+            let typed = |node| {
+                let mut made = Expr::new(e.span, node);
+                made.ty = recv.ty.clone();
+                made
+            };
+            (
+                typed(ExprNode::Assign { target: local(&holder), value: recv.clone() }),
+                typed(ExprNode::Var { id: VarId(0), name: holder }),
+            )
         };
-        if self.coded.contains(name) {
-            read = both(BoolOpKind::Or, read, value.clone());
-        }
-        *e.node = ExprNode::BoolOp { op: BoolOpKind::And, surface: BoolOpSurface::Symbol, left: write, right: read };
-        e.ty = Some(Ty::Untyped);
+        let given = self.fresh_local();
+        let of_value = |node| {
+            let mut made = Expr::new(e.span, node);
+            made.ty = value.ty.clone();
+            made
+        };
+        let give = of_value(ExprNode::Assign { target: local(&given), value: value.clone() });
+        let given = of_value(ExprNode::Var { id: VarId(0), name: given });
+        let assign = node(ExprNode::Assign { target: LValue::Attr { recv: again.clone(), name: name.clone() }, value: given.clone() });
+        // A coder, a writer or a reader may have nil for an empty value.
+        let held = both(read_of(again), given);
+        // Where a class body runs the statement stays where the rewrite runs it.
+        let placement = e.decisions & (crate::expr::REPLAYED_CLASS_BODY | crate::expr::BODY_STATEMENT | crate::expr::SINGLETON_BODY);
+        // Not `assign && held`: Spinel answers what the writer returns for the assignment.
+        let mut filled = both(read_of(first), node(ExprNode::Seq { exprs: vec![give, assign, held] }));
+        filled.ty = e.ty.clone();
+        *e = filled;
+        e.decisions |= placement;
     }
 }
 
