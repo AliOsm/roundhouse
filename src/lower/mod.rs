@@ -77,6 +77,7 @@ pub mod case_lambda;
 pub mod first_or_create;
 pub mod default_self_recv;
 mod attr_or_assign;
+mod json_or_assign;
 mod system_exception;
 mod case_class_narrow;
 pub(crate) mod reset_counters;
@@ -421,6 +422,7 @@ const POST_ANALYZE_PASS_ORDER: &[(&str, &[&str])] = &[
     ("params_value_reads", &["params_permit"]),
     // Not with `symbolize_keys`: by then `update!(settings: …)`, which says a merge goes into a JSON column, is taken apart.
     ("deep_merge", &["forwarding_keywords", "params_value_reads"]),
+    ("json_or_assign", &[]),
     // Before the fused rewrites, which key on the plain Hash type this pass leaves on an indifferent hash.
     ("indifferent_access", &[]),
     // Independent send rewrites: one fused tree walk in
@@ -1045,6 +1047,10 @@ pub(crate) fn apply_post_analyze_lowerings_for(
         deep_merge::apply(app);
     }
     ran!("deep_merge");
+    if target.has_runtime_relation() {
+        json_or_assign::apply(app);
+    }
+    ran!("json_or_assign");
     diags.extend(indifferent_access::apply_indifferent_access_lowering(app));
     ran!("indifferent_access");
     // Not fused: a local bound to `arel_table` is a whole-body fact, which a per-node rewrite cannot see
