@@ -545,6 +545,8 @@ const TRUE_SPY_CHECKS: &str = r##"  it "holds each true check" do
     expect(notifier).to have_received(:pair).with(Integer, { "id" => Integer, "tags" => ["a", kind_of(String)] })
     expect(notifier).to_not have_received(:quiet)
     expect(notifier).not_to have_received(:log).with(no_args)
+    count = 2
+    expect(Notifier).to have_received(:deliver).exactly(count).times.with((count += 1) && String, any_args)
     expect(notifier).to have_received(:pair).with(1, "id" => 7, "tags" => ["a", "b"])
     thing = double("thing", ring: 1)
     thing.ring(2)
@@ -574,6 +576,13 @@ const FALSE_SPY_CHECKS: &[&str] = &[
     r##"expect(notifier).to receive(:quiet)
     notifier.quiet
     expect(notifier).to have_received(:quiet)"##,
+    // `with` is evaluated ahead of the count that follows it: two calls are expected.
+    r##"count = 1
+    expect(notifier).to have_received(:pair).with(count += 0, anything).exactly(count += 1).times"##,
+    r##"count = 3
+    expect(notifier).to have_received(:pair).with(count -= 2, anything).exactly(count + 1).times"##,
+    r##"none = 0
+    expect(notifier).to have_received(:quiet).at_least(none).times"##,
 ];
 
 fn spy_app(examples: &str) -> emit_and_run::Run {
@@ -615,17 +624,53 @@ RSpec.describe Article, type: :model do
     expect(Article).to have_received(:find_by_slug).with("direct")
     expect(Article).not_to have_received(:find_by_slug).with("scoped", anything)
   end
+
+  it "reads one with a keyword" do
+    allow(Article).to receive(:by_limit)
+    Article.titled_limit
+    expect(Article).to have_received(:by_limit).with("k", limit: 1)
+  end
+
+  it "reads one with a rest parameter" do
+    model = Article
+    allow(model).to receive(:tagged)
+    Article.titled_tags
+    expect(model).to have_received(:tagged).with("a", "b")
+    expect(model).to have_received(:tagged).with(no_args)
+  end
+
+  it "counts one with an optional parameter" do
+    allow(Article).to receive(:newest)
+    Article.titled_newest
+    Article.newest(2)
+    expect(Article).to have_received(:newest).twice
+  end
+FALSE
 end
 "#;
-    app(SPEC)
+    let run = |examples: &str| app(SPEC)
         .edit(
             "app/models/article.rb",
             "class Article < ApplicationRecord\n",
-            "class Article < ApplicationRecord\n  scope :titled, -> { where.not(title: nil) }\n\n  def self.find_by_slug(slug)\n    where(title: slug).first\n  end\n\n  def self.titled_slug(slug)\n    titled.find_by_slug(slug)\n  end\n\n",
+            "class Article < ApplicationRecord\n  scope :titled, -> { where.not(title: nil) }\n\n  def self.find_by_slug(slug)\n    where(title: slug).first\n  end\n\n  def self.titled_slug(slug)\n    titled.find_by_slug(slug)\n  end\n\n  def self.by_limit(slug, limit: 5)\n    where(title: slug).limit(limit).to_a\n  end\n\n  def self.titled_limit\n    titled.by_limit(\"k\", limit: 1)\n  end\n\n  def self.tagged(*tags)\n    where(title: tags).to_a\n  end\n\n  def self.titled_tags\n    titled.tagged(\"a\", \"b\")\n    titled.tagged\n  end\n\n  def self.newest(count = 3)\n    order(id: :desc).limit(count).to_a\n  end\n\n  def self.titled_newest\n    titled.newest\n  end\n\n",
         )
-        .write("spec/models/article_scoped_spy_spec.rb", spec)
-        .run_test("test/models/models_article_scoped_spy_spec_test.rb")
-        .assert_passes();
+        .write("spec/models/article_scoped_spy_spec.rb", &spec.replace("FALSE", examples))
+        .run_test("test/models/models_article_scoped_spy_spec_test.rb");
+    run("").assert_passes();
+    // None of these passes: the first four calls were made, and the last cannot be told from the record.
+    let falses = [
+        "allow(Article).to receive(:find_by_slug)\n    Article.titled_slug(\"x\")\n    expect(Article).not_to have_received(:find_by_slug).with(\"x\")",
+        "allow(Article).to receive(:by_limit)\n    Article.titled_limit\n    expect(Article).not_to have_received(:by_limit).with(\"k\", limit: 1)",
+        "allow(Article).to receive(:tagged)\n    Article.titled_tags\n    expect(Article).not_to have_received(:tagged).with(\"a\", \"b\")",
+        "allow(Article).to receive(:tagged)\n    Article.titled_tags\n    expect(Article).not_to have_received(:tagged).with(no_args)",
+        "allow(Article).to receive(:newest)\n    Article.titled_newest\n    expect(Article).not_to have_received(:newest).with(no_args)",
+    ];
+    let failing = run(&falses.iter().enumerate().map(|(i, body)| format!("\n  it \"false {i}\" do\n    {body}\n  end\n")).collect::<String>());
+    assert!(failing.errors.is_empty(), "{:?}", failing.errors);
+    for (i, body) in falses.iter().enumerate() {
+        let failed = failing.stdout.lines().find(|l| l.contains("FAIL ") && l.contains(&format!("#test_false_{i}:")));
+        assert!(failed.is_some_and(|l| l.contains("received")), "`{body}` ({failed:?}):\n{}\n{}", failing.stdout, failing.stderr);
+    }
 }
 
 // A spec whose only Mocha call is a `double` still gets Mocha's helper wiring.

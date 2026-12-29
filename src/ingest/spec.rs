@@ -2253,6 +2253,7 @@ fn spy_expectation(span: Span, object: Expr, positive: bool, matcher: &Expr, bas
     let name = message_name("have_received", base_args)?;
     let mut count: Option<(&str, Expr)> = None;
     let mut arguments: Option<Expr> = None;
+    let mut with_first = false;
     for q in matcher_qualifiers(matcher, base) {
         let ExprNode::Send { method, args, block, .. } = &*q.node else { unreachable!() };
         let q_name = method.as_str();
@@ -2278,6 +2279,10 @@ fn spy_expectation(span: Span, object: Expr, positive: bool, matcher: &Expr, bas
             }
             _ => return Err(format!("`have_received(...).{q_name}` in this form")),
         };
+        if given.0 == "at_least" && matches!(&*given.1.node, ExprNode::Lit { value: Literal::Int { value: 0 } }) {
+            return Err("`at_least(0)` (RSpec refuses it too)".into());
+        }
+        with_first = arguments.is_some();
         if count.replace(given).is_some() {
             return Err("`have_received` with two counts".into());
         }
@@ -2287,9 +2292,20 @@ fn spy_expectation(span: Span, object: Expr, positive: bool, matcher: &Expr, bas
         Some(count) => count,
         None => ("exactly", int_lit(i64::from(positive), span)),
     };
-    let mut call = vec![object, name, sym_lit(bound, span), n];
-    call.extend(arguments);
-    Ok(send(Some(mocha_bridge(span)), "received", call, span))
+    let received = |object: Expr, arguments: Option<Expr>| {
+        let mut call = vec![object, name.clone(), sym_lit(bound, span), n.clone()];
+        call.extend(arguments);
+        send(Some(mocha_bridge(span)), "received", call, span)
+    };
+    // `with(a).exactly(n)` evaluates `a` ahead of `n`, which the call takes the other way round.
+    Ok(match arguments {
+        Some(arguments) if with_first && !matches!(&*n.node, ExprNode::Lit { .. }) => {
+            let (spied, with) = (format!("__rspec_spied_{}", span.start), format!("__rspec_with_{}", span.start));
+            let check = received(var(&spied, span), Some(var(&with, span)));
+            Expr::new(span, ExprNode::Seq { exprs: vec![assign_var(&spied, object, span), assign_var(&with, arguments, span), check] })
+        }
+        arguments => received(object, arguments),
+    })
 }
 
 fn mocha_bridge(span: Span) -> Expr {
@@ -3971,6 +3987,7 @@ end
             ("expect(Article).not_to have_received(:count).once", "count"),
             ("expect(Article).to have_received(:count).once.twice", "two counts"),
             ("expect(Article).to have_received(:count).ordered", "ordered"),
+            ("expect(Article).to have_received(:count).at_least(0).times", "at_least(0)"),
             ("expect(Article).to have_received(:count) { 1 }", "block"),
             ("expect(Article).to have_received(:find).with(array_including(1))", "array_including"),
             ("expect(Article).to have_received(:find).with(1, no_args)", "no_args"),

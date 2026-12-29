@@ -6496,8 +6496,7 @@ module MochaBridge
     rel_param =
       %w[stubs expects].include?(kind.to_s) &&
       @rel_params.fetch([target, meth.to_sym]) do |key|
-        parameters = target.respond_to?(meth) ? target.method(meth).parameters : []
-        @rel_params[key] = parameters.last&.last == :__rel && parameters.length - 1
+        @rel_params[key] = target.respond_to?(meth) && target.method(meth).parameters.last&.last == :__rel
       end
     expectation =
       case kind.to_s
@@ -6546,10 +6545,10 @@ module MochaBridge
     if cardinalities.any?(&:needs_verifying?)
       failed!("#{object.mocha_inspect} expected to have received #{meth}, but that method has been mocked instead of stubbed")
     end
+    failed!("at_least(0) is no check of `have_received` (rspec refuses it)") if bound == :at_least && count == 0
     calls = cardinalities.flat_map { |c| c.instance_variable_get(:@invocations) }.map(&:arguments)
-    # The `__rel` the lowering passes a model class method is not the test's.
-    if (at = (@rel_params ||= {})[[object, meth.to_sym]])
-      calls.each { |call| call.delete_at(at) unless Hash === call[at] && Hash.ruby2_keywords_hash?(call[at]) }
+    if args && (parameters = original_parameters(object, meth)).any? { |_, name| name == :__rel }
+      calls = calls.map { |call| written_arguments(call, parameters, meth) }
     end
     seen = args ? calls.count { |call| arguments_match?(args, call) } : calls.length
     met = { exactly: seen == count, at_least: seen >= count, at_most: seen <= count }.fetch(bound)
@@ -6557,6 +6556,33 @@ module MochaBridge
     wanted = " with (#{args.map(&:mocha_inspect).join(", ")})" if args
     got = calls.map { |call| "\n  (#{call.map(&:mocha_inspect).join(", ")})" }.join
     failed!("expected #{object.mocha_inspect}.#{meth} to have been received#{wanted} #{bound} #{count} time(s), got #{seen}; calls:#{got}")
+  end
+
+  # The parameters of the method a stub hides, [] for one the object never had.
+  def self.original_parameters(object, meth)
+    method = Object.instance_method(:method).bind_call(object, meth)
+    method = method.super_method while method && Mocha::StubbedMethod::PrependedModule === method.owner
+    method ? method.parameters : []
+  rescue NameError
+    []
+  end
+
+  # A recorded call without the `__rel` the lowering passes a model class method a relation reaches, which the app's
+  # call does not have (`lower::scope_chain::thread_rel`): a keyword after a rest parameter, else a positional ahead of
+  # any keywords.
+  def self.written_arguments(call, parameters, meth)
+    at = parameters.index { |_, name| name == :__rel }
+    if parameters[at].first == :key
+      return call unless Hash === call.last && call.last.key?(:__rel)
+      keywords = call.last.reject { |key, _| key == :__rel }
+      return call[0...-1] + (keywords.empty? ? [] : [keywords])
+    end
+    return call if call.length <= at || (Hash === call[at] && Hash.ruby2_keywords_hash?(call[at]))
+    # The lowering fills the optional parameters the call left out, and the record does not tell which.
+    if parameters.first(at).any? { |kind, _| kind == :opt }
+      failed!("`have_received(:#{meth}).with` cannot read a call through a relation of a method with optional parameters")
+    end
+    call[0...at] + call[(at + 1)..]
   end
 
   def self.failed!(message)

@@ -196,7 +196,9 @@ The supported subset:
   As in RSpec, a message that is not stubbed on `x`, or that an
   `expect(x).to receive` watches, fails the check, negated or not; one
   stubbed through `allow_any_instance_of` counts as not stubbed on `x`
-  (RSpec reads that one). `ordered`, a block, and `spy` are refused.
+  (RSpec reads that one), and `with` fails on a call through a relation
+  of a model class method with optional parameters, whose left-out
+  arguments Roundhouse fills in. `ordered`, a block, and `spy` are refused.
   What Roundhouse serves of Mocha on each target is what these chains
   get. An app method (a model's or a plain class's, instance or class
   side) answers from a typed slot on every target, Spinel included, when
