@@ -560,13 +560,7 @@ module ActiveRecord
       raw_projections.each_with_index do |col_sql, index|
         projections << (unambiguous ? col_sql : "#{col_sql} AS v#{index}")
       end
-      prior = @select_sql
-      sql = begin
-        @select_sql = projections.join(", ")
-        bound_sql
-      ensure
-        @select_sql = prior
-      end
+      sql = projected_sql(projections.join(", "), @distinct, @orders)
       decoders = columns.each_with_index.map do |col, idx|
         row_key = unambiguous ? plain_keys[idx] : "v#{idx}"
         _cruby_build_pluck_decoder(col, row_key)
@@ -754,13 +748,7 @@ module ActiveRecord
           expected += 1
         end
       end
-      prior = @select_sql
-      sql = begin
-        @select_sql = projections.join(", ")
-        bound_sql
-      ensure
-        @select_sql = prior
-      end
+      sql = projected_sql(projections.join(", "), @distinct, @orders)
       rows, stmt_cols, types = Db._fetch_rows_with_meta(sql)
       return [] if rows.empty?
       ncols = stmt_cols.length

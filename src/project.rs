@@ -7327,7 +7327,8 @@ fn ruby_family_runtime_files(
     let before_factories = files.len();
     carry_factory_files(fixture, &mut files)?;
     if files.len() > before_factories {
-        declare_test_gems(&mut files, &["factory_bot"]);
+        let faker = files[before_factories..].iter().any(|(_, text)| names_constant(text, "Faker"));
+        declare_test_gems(&mut files, if faker { &["factory_bot", "faker"] } else { &["factory_bot"] });
     }
 
     // Gem façades are SPINEL-ONLY: spinel AOT can't link the native
@@ -15861,7 +15862,7 @@ fn apply_test_gem_wiring(files: &mut Vec<(String, String)>, lock: Option<&crate:
     // every understood `stub_request` chain to the slot by the time this
     // scan runs, so on the ruby family the slot's delegate is what reaches
     // the gem — and that is the demand.
-    const TEST_GEMS: [(Marker, &str, &str); 13] = [
+    const TEST_GEMS: [(Marker, &str, &str); 14] = [
         (Marker::AnyText(&["WebMock.", "WebMock::", "HttpStub."]), "webmock", "webmock/minitest"),
         // `MochaBridge.` is the lowering's own spelling of a chain it hands
         // back to the gem (`lower::mocha`), and the paren-less forms are
@@ -15889,9 +15890,10 @@ fn apply_test_gem_wiring(files: &mut Vec<(String, String)>, lock: Option<&crate:
         (Marker::Constant("Marcel"), "marcel", "marcel"),
         (Marker::Constant("Net::SSH"), "net-ssh", "net/ssh"),
         (Marker::Constant("Ed25519"), "ed25519", "ed25519"),
-        // Not required here: `test_support_cruby.rb` loads it, keeping its Active Support out, and reads
-        // `RH_FACTORY_BOT` as "a test class includes the gem's module itself".
+        // Not required here: `test_support_cruby.rb` loads these two, keeping the gems the runtime stands in for out,
+        // where `RH_<GEM>` says a test names one.
         (Marker::Constant("FactoryBot"), "factory_bot", ""),
+        (Marker::Constant("Faker"), "faker", ""),
     ];
 
     let mut needed: Vec<(&str, &str)> = Vec::new();
@@ -15935,7 +15937,7 @@ fn apply_test_gem_wiring(files: &mut Vec<(String, String)>, lock: Option<&crate:
     // app put it.
     if let Some((_, helper)) = files.iter_mut().find(|(p, _)| p == "test/test_helper.rb") {
         for (gem, entry) in &needed {
-            let line = if entry.is_empty() { "RH_FACTORY_BOT = true".to_string() } else { format!("require {entry:?}") };
+            let line = if entry.is_empty() { format!("RH_{} = true", gem.to_uppercase()) } else { format!("require {entry:?}") };
             if helper.contains(&line) {
                 continue;
             }
