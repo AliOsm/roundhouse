@@ -15,7 +15,7 @@ pub fn app() -> Overlay {
 pub const TEST: &str = "test/controllers/loans_controller_test.rb";
 
 const LOANS: &str = r##"class LoansController < ApplicationController
-  helper_method :params, :session, :request, :shelf
+  helper_method :params, :session, :request, :response, :shelf
 
   def index
     session[:desk] = "d1"
@@ -25,7 +25,7 @@ const LOANS: &str = r##"class LoansController < ApplicationController
 end
 "##;
 
-const PAGE: &str = r##"<p><%= params[:from] %>|<%= params["from"] %>|<%= params.dig(:reader, :name) %>|<%= session[:desk] %>|<%= request.path %>|<%= shelf %></p>
+const PAGE: &str = r##"<p><%= params[:from] %>|<%= params["from"] %>|<%= params.dig(:reader, :name) %>|<%= session[:desk] %>|<%= request.path %>|<%= shelf %>|<%= response.status %></p>
 <%= form_with url: "/loans", method: :get do |form| %>
 <%= form.date_field :from, value: params[:from].presence %>
 <% end %>
@@ -36,7 +36,7 @@ const REQUESTS: &str = r##"require "test_helper"
 class LoansControllerTest < ActionDispatch::IntegrationTest
   test "the view that declares it reads the request" do
     get "/loans?from=2026-03-04&reader[name]=ann"
-    assert_includes response.body, "<p>2026-03-04|2026-03-04|ann|d1|/loans|s1</p>"
+    assert_includes response.body, "<p>2026-03-04|2026-03-04|ann|d1|/loans|s1|200</p>"
     assert_includes response.body, %(value="2026-03-04")
   end
 

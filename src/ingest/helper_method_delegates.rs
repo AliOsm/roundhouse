@@ -4,10 +4,8 @@
 use crate::app::App;
 use crate::dialect::ControllerBodyItem;
 
-const DELEGATED: &[&str] = &[
-    "request_forgery_protection_token", "params", "session", "cookies", "response", "headers", "flash", "action_name",
-    "controller_name", "controller_path", "request", "controller",
-];
+// Not `headers`, `response` or `request_forgery_protection_token`: a view reaches those by the declaration alone.
+const DELEGATED: &[&str] = &["params", "session", "cookies", "flash", "request", "action_name", "controller_name", "controller_path"];
 
 pub(super) fn drop_declared(app: &mut App) {
     for name in DELEGATED {
