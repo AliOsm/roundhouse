@@ -22574,6 +22574,55 @@ const RAILS_TEST_BASES: &[(&str, &str)] = &[
     ("ActiveSupport::TestCase", ""),
 ];
 
+/// A module `test/test_helper.rb` defines and a reopened base includes, as one more opening of that base: its instance
+/// methods, and a forwarder for each name it delegates.
+fn as_test_base(module: &LibraryClass, base: &crate::ident::ClassId) -> Option<LibraryClass> {
+    let mut methods: Vec<crate::dialect::MethodDef> =
+        module.methods().filter(|m| m.receiver == MethodReceiver::Instance).cloned().collect();
+    for call in module.calls() {
+        methods.extend(delegated_test_helpers(call));
+    }
+    for m in &mut methods {
+        if m.params.iter().any(|p| p.from_kwrest || p.rest) {
+            restore_source_keywords(&mut m.params);
+        }
+        m.enclosing_class = Some(base.0.clone());
+    }
+    (!methods.is_empty()).then(|| LibraryClass::new(base.clone()).with_methods(methods))
+}
+
+/// `delegate :render, to: ApplicationController`: the tests that call it are not read yet, so each name takes whatever it is
+/// given. Nothing for a call with another option, which stays reported where it is written.
+fn delegated_test_helpers(call: &crate::expr::Expr) -> Vec<crate::dialect::MethodDef> {
+    use crate::expr::{ExprNode, Literal};
+    let ExprNode::Send { recv: None, method, args, block: None, .. } = &*call.node else { return Vec::new() };
+    let Some((options, names)) = args.split_last().filter(|_| method.as_str() == "delegate") else { return Vec::new() };
+    let ExprNode::Hash { entries, .. } = &*options.node else { return Vec::new() };
+    let [(key, to)] = entries.as_slice() else { return Vec::new() };
+    let symbol = |e: &crate::expr::Expr| match &*e.node {
+        ExprNode::Lit { value: Literal::Sym { value } } => Some(value.as_str().to_string()),
+        _ => None,
+    };
+    let target = match &*to.node {
+        ExprNode::Const { path } => path.iter().map(|part| part.as_str()).collect::<Vec<_>>().join("::"),
+        _ => match symbol(to) {
+            Some(name) => name,
+            None => return Vec::new(),
+        },
+    };
+    let names: Option<Vec<String>> = names.iter().map(symbol).collect();
+    let plain = |name: &String| name.chars().all(|c| c == '_' || c.is_ascii_alphanumeric());
+    let Some(names) = names.filter(|names| symbol(key).as_deref() == Some("to") && names.iter().all(plain)) else { return Vec::new() };
+    let body: String = names
+        .iter()
+        .map(|name| format!("  def {name}(*args, **options, &block)\n    {target}.{name}(*args, **options, &block)\n  end\n"))
+        .collect();
+    let source = format!("module TestBaseDelegates\n{body}end\n");
+    ingest_library_classes(source.as_bytes(), "<test helper delegate>")
+        .map(|classes| classes.into_iter().flat_map(|lc| lc.into_methods()).collect())
+        .unwrap_or_default()
+}
+
 struct ReopenedTestBases {
     bases: Vec<LibraryClass>,
     /// Nested classes/structs declared inside a reopened Rails test base
@@ -22600,8 +22649,16 @@ fn reopened_test_base_methods<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> IngestRes
     };
     let mut reopened: Vec<LibraryClass> = Vec::new();
     let mut nested: Vec<(String, LibraryClass)> = Vec::new();
+    let modules: Vec<LibraryClass> = classes.iter().filter(|lc| lc.is_module).cloned().collect();
     for mut lc in classes {
         let name = lc.name.0.as_str().trim_start_matches("::").to_string();
+        if !lc.is_module && lc.parent.is_none() && RAILS_TEST_BASES.iter().any(|(base, _)| *base == name.as_str()) {
+            // Ahead of the class: its own `def` of a name wins over an included module's.
+            for include in lc.includes() {
+                let included = include.0.as_str().trim_start_matches("::");
+                reopened.extend(modules.iter().filter(|m| m.name.0.as_str().trim_start_matches("::") == included).filter_map(|m| as_test_base(m, &lc.name)));
+            }
+        }
         if !lc.is_module
             && lc.parent.is_none()
             && RAILS_TEST_BASES.iter().any(|(base, _)| *base == name.as_str())
