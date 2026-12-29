@@ -1607,6 +1607,16 @@ class TestBase
     raise(msg || "Expected #{act.inspect} to not be the same object as #{exp.inspect}")
   end
 
+  def assert_path_exists(path, msg = nil)
+    return if File.exist?(path.to_s)
+    raise(msg || "Expected path '#{path}' to exist")
+  end
+
+  def refute_path_exists(path, msg = nil)
+    return unless File.exist?(path.to_s)
+    raise(msg || "Expected path '#{path}' to not exist")
+  end
+
   # ---- ActiveSupport::Testing::Assertions ------------------------
   #
   # Methods rather than emit-time rewrites, because each one has to
