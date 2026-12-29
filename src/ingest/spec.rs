@@ -921,6 +921,13 @@ pub fn helper_file_name(required: &str) -> Option<&'static str> {
 /// (`lower::ruby_family_gems` refuses them on a target that does not run the gem.)
 const GEM_MODULES: &[&str] = &["FactoryBot::Syntax::Methods"];
 
+/// What `FactoryBot::Syntax::Methods` defines.
+const FACTORY_BOT_METHODS: &[&str] = &[
+    "attributes_for", "attributes_for_list", "attributes_for_pair", "build", "build_list", "build_pair", "build_stubbed",
+    "build_stubbed_list", "build_stubbed_pair", "create", "create_list", "create_pair", "generate", "generate_list", "null",
+    "null_list", "null_pair",
+];
+
 /// Configuration blocks that set up only matchers, which a spec reaches by name (refused there).
 const MATCHER_LIBRARIES: &[&str] = &["Shoulda::Matchers"];
 
@@ -1046,6 +1053,24 @@ impl SpecConfig {
             self.refused.push(filter);
         }
         self.includes = kept;
+        // A helper's own `create` is copied onto the test class, ahead of the gem's whatever Ruby's order (and its `super`
+        // would find none).
+        let gem_filters: Vec<TypeFilter> =
+            self.includes.iter().filter(|(_, n)| GEM_MODULES.contains(&n.0.as_str())).map(|(f, _)| f.clone()).collect();
+        if !gem_filters.is_empty() {
+            let own = self
+                .includes
+                .iter()
+                .flat_map(|(_, name)| support_ancestors(&self.support_modules, name))
+                .flat_map(|lc| lc.methods().map(|m| m.name.clone()).collect::<Vec<_>>())
+                .chain(self.helper_defs.iter().map(|d| d.name.clone()))
+                .find(|m| FACTORY_BOT_METHODS.contains(&m.as_str()));
+            if let Some(own) = own {
+                for filter in gem_filters {
+                    self.refuse_helper(file, &format!("a helper method `{}` beside FactoryBot's", own.as_str()), filter)?;
+                }
+            }
+        }
         // A helper body this subset cannot read is left as written: the
         // call it makes (`expect`, `described_class`) is then an analysis
         // error in every module that reaches it.
@@ -3328,6 +3353,7 @@ end
             ("config.filter_rails_from_backtrace!", "config.around { |example| example.run }"),
             ("config.filter_rails_from_backtrace!", "config.before(:suite) { DatabaseCleaner.clean }"),
             ("def count_things", "Timecop.safe_mode = true\ndef count_things"),
+            ("config.filter_rails_from_backtrace!\n", "config.include FactoryBot::Syntax::Methods\nend\ndef create(name)\n  name\nend\nRSpec.configure do |config|\n"),
         ] {
             let helper = RAILS_HELPER.replacen(find, replace, 1);
             assert!(config(&helper, SUPPORT).is_err(), "{replace}");

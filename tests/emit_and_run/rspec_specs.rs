@@ -957,3 +957,34 @@ fn factory_bot_is_declared_on_ruby_and_refused_where_the_gem_does_not_run() {
         assert!(errors.iter().any(|e| e.contains("FactoryBot::Syntax::Methods")), "{errors:?}");
     }
 }
+
+#[test]
+fn factory_bot_reaches_only_the_groups_its_include_names() {
+    // Loaded with no factory of its own, too: the include names the gem's module.
+    const OTHER: &str = r#"require "rails_helper"
+
+RSpec.describe Article, type: :other do
+  it "has no factory methods" do
+    expect(respond_to?(:create, true)).to eq(false)
+  end
+end
+"#;
+    let typed = FACTORY_SUPPORT.replacen("Methods", "Methods, type: :model", 1);
+    let (other, model) = ("test/models/models_article_other_spec_test.rb", "test/models/models_article_factory_spec_test.rb");
+    let overlay = || factory_app(FACTORY_SPEC).write("spec/support/factory_bot.rb", &typed).write("spec/models/article_other_spec.rb", OTHER);
+    overlay().run_test(other).assert_passes();
+    overlay().run_test(model).assert_passes();
+    app(SPEC)
+        .write("spec/support/factory_bot.rb", FACTORY_SUPPORT)
+        .write("spec/models/plain_spec.rb", "require \"rails_helper\"\n\nRSpec.describe Article do\n  it(\"runs\") { expect(1).to eq(1) }\nend\n")
+        .run_test("test/models/models_plain_spec_test.rb")
+        .assert_passes();
+}
+
+#[test]
+fn the_gemfile_names_factory_bot_for_a_minitest_suites_factories() {
+    let (emitted, errors) =
+        emit_and_run::real_blog().write("test/factories.rb", ARTICLE_FACTORY).emit(roundhouse::project::BuildTarget::Ruby);
+    assert!(errors.is_empty(), "{errors:?}");
+    assert!(std::fs::read_to_string(emitted.join("Gemfile")).unwrap().contains("gem \"factory_bot\""));
+}

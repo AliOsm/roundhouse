@@ -2458,7 +2458,9 @@ _rh_factory_paths = [
   File.expand_path("factories", __dir__),
   File.expand_path("../spec/factories", __dir__),
 ].select { |path| File.directory?(path) || File.file?("#{path}.rb") }
-unless _rh_factory_paths.empty?
+# `RH_FACTORY_BOT`: a test class includes `FactoryBot::Syntax::Methods` itself (`project::apply_test_gem_wiring`), so the
+# gem is loaded with no definitions too, and an RSpec suite's other classes go without the module, as its `type:` filter says.
+unless _rh_factory_paths.empty? && !defined?(RH_FACTORY_BOT)
   begin
     _rh_orig_req = Kernel.instance_method(:require)
     Kernel.define_method(:require) do |path|
@@ -2475,7 +2477,8 @@ unless _rh_factory_paths.empty?
     end
     FactoryBot.definition_file_paths = _rh_factory_paths
     FactoryBot.find_definitions
-    TestBase.include(FactoryBot::Syntax::Methods) if defined?(TestBase) && !TestBase.ancestors.include?(FactoryBot::Syntax::Methods)
+    _rh_own_includes = defined?(RH_FACTORY_BOT) && _rh_factory_paths.none? { |path| path.start_with?(__dir__) }
+    TestBase.include(FactoryBot::Syntax::Methods) if !_rh_own_includes && defined?(TestBase) && !TestBase.ancestors.include?(FactoryBot::Syntax::Methods)
   rescue LoadError
     nil
   end

@@ -7272,7 +7272,11 @@ fn ruby_family_runtime_files(
     // Carry FactoryBot definition files (`test/factories/*.rb`, `spec/factories/*.rb`)
     // for the Ruby target so test suites that `include FactoryBot::Syntax::Methods`
     // can load their factories against the CRuby runtime.
+    let before_factories = files.len();
     carry_factory_files(fixture, &mut files)?;
+    if files.len() > before_factories {
+        declare_test_gems(&mut files, &["factory_bot"]);
+    }
 
     // Gem façades are SPINEL-ONLY: spinel AOT can't link the native
     // gems, so it ships loudly-raising stubs. On the ruby family the
@@ -15830,14 +15834,15 @@ fn apply_test_gem_wiring(files: &mut Vec<(String, String)>, lock: Option<&crate:
         (Marker::Constant("Marcel"), "marcel", "marcel"),
         (Marker::Constant("Net::SSH"), "net-ssh", "net/ssh"),
         (Marker::Constant("Ed25519"), "ed25519", "ed25519"),
-        // No require here: `test_support_cruby.rb` loads it, keeping its Active Support out.
+        // Not required here: `test_support_cruby.rb` loads it, keeping its Active Support out, and reads
+        // `RH_FACTORY_BOT` as "a test class includes the gem's module itself".
         (Marker::Constant("FactoryBot"), "factory_bot", ""),
     ];
 
     let mut needed: Vec<(&str, &str)> = Vec::new();
     for (marker, gem, entry) in TEST_GEMS {
         let demanded = files.iter().any(|(p, c)| {
-            (p.starts_with("test/") || p.starts_with("spec/factories"))
+            p.starts_with("test/")
                 && p.ends_with(".rb")
                 // …but NOT our own shim. `test/test_helper.rb` is the
                 // emitted helper, not a test body, so a gem name in it is
@@ -15874,8 +15879,8 @@ fn apply_test_gem_wiring(files: &mut Vec<(String, String)>, lock: Option<&crate:
     // One require, in the helper every test file loads — the place the
     // app put it.
     if let Some((_, helper)) = files.iter_mut().find(|(p, _)| p == "test/test_helper.rb") {
-        for (gem, entry) in needed.iter().filter(|(_, entry)| !entry.is_empty()) {
-            let line = format!("require {entry:?}");
+        for (gem, entry) in &needed {
+            let line = if entry.is_empty() { "RH_FACTORY_BOT = true".to_string() } else { format!("require {entry:?}") };
             if helper.contains(&line) {
                 continue;
             }
@@ -15908,6 +15913,22 @@ fn apply_test_gem_wiring(files: &mut Vec<(String, String)>, lock: Option<&crate:
             patch_webmock_api_include(helper);
         }
     }
+    let mut declared: Vec<&str> = needed.iter().map(|(gem, _)| *gem).collect();
+    for (gem, companions) in LOCKED_COMPANIONS {
+        if !declared.contains(gem) {
+            continue;
+        }
+        for companion in *companions {
+            if !declared.contains(companion) && lock.is_some_and(|l| l.has(companion)) {
+                declared.push(companion);
+            }
+        }
+    }
+    declare_test_gems(files, &declared);
+}
+
+/// The emitted Gemfile's `group :test`, with each of `gems` it does not name yet.
+fn declare_test_gems(files: &mut Vec<(String, String)>, gems: &[&str]) {
     // Declared as well as required: a tree whose tests load a gem its
     // Gemfile does not name is a tree that only runs where the gem
     // happens to be installed, which is exactly how three ambient
@@ -15921,18 +15942,7 @@ fn apply_test_gem_wiring(files: &mut Vec<(String, String)>, lock: Option<&crate:
              # tree runs where the gems are NOT already installed.\n\
              group :test do\n",
         );
-        let mut declared: Vec<&str> = needed.iter().map(|(gem, _)| *gem).collect();
-        for (gem, companions) in LOCKED_COMPANIONS {
-            if !declared.contains(gem) {
-                continue;
-            }
-            for companion in *companions {
-                if !declared.contains(companion) && lock.is_some_and(|l| l.has(companion)) {
-                    declared.push(companion);
-                }
-            }
-        }
-        for gem in &declared {
+        for gem in gems {
             if gemfile.contains(&format!("gem {gem:?}")) {
                 continue;
             }
