@@ -19,6 +19,10 @@ mod data_record_siblings_contract;
 mod render_strings_app;
 #[path = "emit_and_run/render_strings.rs"]
 mod render_strings;
+#[path = "support/collection_check_box_values_app.rs"]
+mod collection_check_box_values_app;
+#[path = "emit_and_run/collection_check_box_values.rs"]
+mod collection_check_box_values;
 #[path = "support/freshness_app.rs"]
 mod freshness_app;
 #[path = "emit_and_run/freshness.rs"]
@@ -22534,6 +22538,8 @@ mod first_or_create_held_list;
 
 #[path = "emit_and_run/class_first_or_create.rs"]
 mod class_first_or_create;
+#[path = "emit_and_run/record_blocks.rs"]
+mod record_blocks;
 
 #[path = "emit_and_run/unlisted_attributes.rs"]
 mod unlisted_attributes;
