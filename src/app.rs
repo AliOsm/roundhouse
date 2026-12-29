@@ -1121,6 +1121,11 @@ pub struct App {
     /// sets `config.action_view.remove_hidden_field_autocomplete = false`). Off, the runtime's default, is 8.1's.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hidden_field_autocomplete: bool,
+    /// Rails wraps every `ActiveSupport::TestCase` example in `Rails.application.executor`
+    /// (enabling the ActiveRecord query cache across the test): on when `config.load_defaults`
+    /// is 7.0 or later, unless `config.active_support.executor_around_test_case = false`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub executor_around_test_case: bool,
     /// `ActiveJob::Base.retry_jitter`, app-wide: 0.15 when
     /// `config.load_defaults` is 6.1 or later, else 0.0, unless
     /// `config.active_job.retry_jitter = <number>` sets it (application,
@@ -1966,6 +1971,7 @@ impl App {
             sources: Vec::new(),
             wrap_parameters_by_default: false,
             hidden_field_autocomplete: false,
+            executor_around_test_case: false,
             active_job_retry_jitter: 0.0,
             yjit: Yjit::default(),
             ports_active_model_validator: false,

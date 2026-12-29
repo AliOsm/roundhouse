@@ -19554,6 +19554,14 @@ end
 #[test]
 fn a_duration_times_out_the_stdlib_and_a_timed_block_keeps_its_type() {
     emit_and_run::real_blog()
+        // Rails 7.0+ (`config.load_defaults 8.1`) enables `executor_around_test_case`,
+        // which keeps the AR query cache active across the whole test. Disable it here
+        // so the test specifically exercises the per-request query cache boundary.
+        .edit(
+            "config/environments/test.rb",
+            "  config.enable_reloading = false\n",
+            "  config.enable_reloading = false\n  config.active_support.executor_around_test_case = false\n",
+        )
         .edit("config/routes.rb", "  resources :articles do\n", "  get \"/timed/:id\", to: \"articles#timed\"\n  get \"/twice\", to: \"articles#twice\"\n  resources :articles do\n")
         .edit("app/controllers/articles_controller.rb", "class ArticlesController < ApplicationController\n", r#"class ArticlesController < ApplicationController
   LIMIT = 2.seconds
