@@ -43,7 +43,7 @@ fn a_class_that_includes_the_action_helper_writes_its_tags_natively() {
     let run = emit_and_run::real_blog()
         .write("app/models/stream_writer.rb", "class StreamWriter\n  include Turbo::Streams::ActionHelper\nend\n")
         .write("app/models/keyless.rb", "class Keyless < ApplicationRecord\n  self.table_name = \"articles\"\n\n  def to_key\n    persisted? ? [id] : nil\n  end\nend\n")
-        .run_spinel(SCRIPT);
+        .run_spinel_with_db(SCRIPT);
     run.assert_passes();
     assert_eq!(run.stdout, EXPECTED, "stderr:\n{}", run.stderr);
 }
