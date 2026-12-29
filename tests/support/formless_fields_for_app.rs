@@ -52,6 +52,10 @@ const PAGE: &str = r##"<% @cards.each_with_index do |card, i| %><%= fields_for "
 <%= fields_for "other[a&b]", @cards.first do |f| %><p><%= f.text_field :tag1 %></p><% end %>
 <%= fields_for :query do |f| %><p><%= f.text_field :q, value: "v" %><%= f.check_box :late %></p><% end %>
 <%= form_with(model: @loan, url: "/loans") do |form| %><%= fields_for :card, @cards.first do |f| %><p><%= f.text_field :tag1 %><%= form.text_field :name %></p><% end %><% end %>
+<%= fields_for :outer, @cards.first do |f| %><%= fields_for :inner, @cards.last do |f| %><p><%= f.text_field :tag1 %></p><% end %><p><%= f.text_field :tag1 %></p><% end %>
+<%= fields_for :card, @cards.first do |f| %><p><%= f.submit %></p><% end %>
+<%= fields_for :card, @cards.last do |f| %><p><%= f.submit %><%= f.button %></p><% end %>
+<%= fields_for :query do |f| %><p><%= f.submit %></p><% end %>
 "##;
 
 const REQUESTS: &str = r##"require "test_helper"
@@ -85,4 +89,9 @@ const WANT: &str = r##"      <p><label for="loan_cards_attributes_0_tag1">T</lab
       <p><input type="text" value="a&amp;b" name="other[a&amp;b][tag1]" id="other_a_b_tag1" /></p>
       <p><input value="v" type="text" name="query[q]" id="query_q" /><input name="query[late]" type="hidden" value="0" autocomplete="off" /><input type="checkbox" value="1" name="query[late]" id="query_late" /></p>
       <p><input type="text" value="a&amp;b" name="card[tag1]" id="card_tag1" /><input type="text" value="n" name="loan[name]" id="loan_name" /></p>
+      <p><div class="field_with_errors"><input type="text" value="" name="inner[tag1]" id="inner_tag1" /></div></p>
+      <p><input type="text" value="a&amp;b" name="outer[tag1]" id="outer_tag1" /></p>
+      <p><input type="submit" name="commit" value="Update Card" data-disable-with="Update Card" /></p>
+      <p><input type="submit" name="commit" value="Create Card" data-disable-with="Create Card" /><button name="button" type="submit">Create Card</button></p>
+      <p><input type="submit" name="commit" value="Save Query" data-disable-with="Save Query" /></p>
 "##;
