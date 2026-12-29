@@ -6,7 +6,7 @@ use super::emit_and_run;
 fn app() -> emit_and_run::Overlay {
     emit_and_run::real_blog().write(
         "app/models/walk.rb",
-        r#"class Walk
+        r##"class Walk
   def self.each_with_index
     r = []
     Article.in_batches(of: 2).each_with_index { |articles, i| r << "#{i} #{articles.count}" }
@@ -53,7 +53,7 @@ fn app() -> emit_and_run::Overlay {
     Article.where(body: "all").count
   end
 end
-"#,
+"##,
     )
 }
 
