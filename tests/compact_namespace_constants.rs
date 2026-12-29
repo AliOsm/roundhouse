@@ -337,4 +337,85 @@ end
         board_sc.validations().next().is_none(),
         "boot mutation inside class << self must still block live inclusion"
     );
+
+    // 1. Reopening a namespace alias (`Alias = MemoryStore; module Alias; MODES << ...`)
+    // must conservatively taint `MODES`.
+    let mut alias_tree: std::collections::HashMap<std::path::PathBuf, Vec<u8>> = base
+        .iter()
+        .map(|(p, s)| (std::path::PathBuf::from(p), s.as_bytes().to_vec()))
+        .collect();
+    alias_tree.insert(
+        std::path::PathBuf::from("config/initializers/alias_mutate.rb"),
+        b"StoreAlias = MemoryStore\nmodule StoreAlias\n  MODES << \"extra\"\nend\n".to_vec(),
+    );
+    let alias_app = roundhouse::ingest::ingest_app_from_tree(alias_tree).expect("ingest");
+    let board_alias = alias_app.models.iter().find(|m| m.name.0.as_str() == "Board").expect("Board");
+    assert!(
+        board_alias.validations().next().is_none(),
+        "boot mutation inside reopened namespace alias must block live inclusion"
+    );
+
+    // 2. Inside `class << self`, an unrelated namespace named `MODES` must not
+    // mask a mutation of `MODES`.
+    let mut collide_tree: std::collections::HashMap<std::path::PathBuf, Vec<u8>> = base
+        .iter()
+        .map(|(p, s)| (std::path::PathBuf::from(p), s.as_bytes().to_vec()))
+        .collect();
+    collide_tree.insert(
+        std::path::PathBuf::from("app/lib/other/modes.rb"),
+        b"module Other\n  module MODES\n  end\nend\n".to_vec(),
+    );
+    collide_tree.insert(
+        std::path::PathBuf::from("config/initializers/sclass_collide.rb"),
+        b"class MemoryStore\n  class << self\n    MODES << \"extra\"\n  end\nend\n".to_vec(),
+    );
+    let collide_app = roundhouse::ingest::ingest_app_from_tree(collide_tree).expect("ingest");
+    let board_collide = collide_app.models.iter().find(|m| m.name.0.as_str() == "Board").expect("Board");
+    assert!(
+        board_collide.validations().next().is_none(),
+        "unknown-scope fallback must be value-first even when an unrelated namespace shares leaf name MODES"
+    );
+
+    // 3. A namespace declared in a later boot file must not suppress an earlier
+    // boot file's mutation of an outer value constant.
+    let mut later_ns_tree: std::collections::HashMap<std::path::PathBuf, Vec<u8>> = base
+        .iter()
+        .map(|(p, s)| (std::path::PathBuf::from(p), s.as_bytes().to_vec()))
+        .collect();
+    later_ns_tree.insert(
+        std::path::PathBuf::from("config/initializers/a_mutate.rb"),
+        b"class MemoryStore\n  module Inner\n    MODES << \"extra\"\n  end\nend\n".to_vec(),
+    );
+    later_ns_tree.insert(
+        std::path::PathBuf::from("config/initializers/z_namespace.rb"),
+        b"module MemoryStore::Inner\n  module MODES\n  end\nend\n".to_vec(),
+    );
+    let later_ns_app = roundhouse::ingest::ingest_app_from_tree(later_ns_tree).expect("ingest");
+    let board_later = later_ns_app.models.iter().find(|m| m.name.0.as_str() == "Board").expect("Board");
+    assert!(
+        board_later.validations().next().is_none(),
+        "later boot namespace declaration must not suppress earlier boot mutation"
+    );
+
+    // 4. An included module declaring namespace `Codecs::JSON` must not collide
+    // with unrelated value constant `SchemaValidator::Content::JSON`.
+    let mut anc_ns_tree: std::collections::HashMap<std::path::PathBuf, Vec<u8>> = base
+        .iter()
+        .map(|(p, s)| (std::path::PathBuf::from(p), s.as_bytes().to_vec()))
+        .collect();
+    anc_ns_tree.insert(
+        std::path::PathBuf::from("app/lib/codecs.rb"),
+        b"module Codecs\n  module JSON\n  end\nend\n".to_vec(),
+    );
+    anc_ns_tree.insert(
+        std::path::PathBuf::from("config/initializers/app_tokens.rb"),
+        b"module AppTokens\n  include Codecs\n  def self.encode(payload) = JSON.generate(payload)\nend\n".to_vec(),
+    );
+    let anc_ns_app = roundhouse::ingest::ingest_app_from_tree(anc_ns_tree).expect("ingest");
+    let board_anc = anc_ns_app.models.iter().find(|m| m.name.0.as_str() == "Board").expect("Board");
+    let rules_anc = format!("{:?}", board_anc.validations().collect::<Vec<_>>());
+    assert!(
+        rules_anc.contains("InclusionCall"),
+        "ancestor namespace Codecs::JSON must not falsely match unrelated SchemaValidator::Content::JSON, got: {rules_anc}"
+    );
 }

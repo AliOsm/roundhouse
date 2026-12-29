@@ -2688,6 +2688,11 @@ struct ConstTaint<'a> {
     /// define. A call on one, or a variable holding one, is not a change
     /// to a constant (`Gadget.count`); see [`ConstTaint::names_boot_namespace`].
     boot_namespaces: Option<&'a crate::det::HashSet<String>>,
+    /// Subset of `boot_namespaces` declared before boot (non-boot inputs).
+    /// Only pre-boot namespaces can shadow an outer value constant during
+    /// lexical lookup; a namespace declared in a later boot file must not
+    /// suppress an earlier boot mutation of an outer value constant.
+    boot_input_namespaces: Option<&'a crate::det::HashSet<String>>,
     /// For a boot source: qualified names of non-namespace value constants
     /// defined by inputs (e.g. `Outer::JSON`, `TOP_LEVEL`), so bare calls on
     /// external framework/stdlib names (`Rails`, `ENV`, `JSON`, `Pathname`)
@@ -2697,8 +2702,13 @@ struct ConstTaint<'a> {
     /// Leaf names of `boot_value_consts`, used as a conservative fallback when
     /// lexical scope is uncertain or ancestor information is unavailable.
     boot_value_const_leaves: crate::det::HashSet<String>,
-    /// Ancestor constant-name lookup for a boot source's lexical owners.
-    boot_ancestors: Option<&'a dyn Fn(&str) -> std::rc::Rc<crate::det::HashSet<String>>>,
+    /// Namespace alias names (`Alias = Actual`) so reopening `module Alias`
+    /// falls back to the unknown-scope check instead of missing mutations on
+    /// `Actual::*`.
+    boot_alias_names: Option<&'a crate::det::HashSet<String>>,
+    /// Ancestor owner lookup (`EnumConstants::ancestry_of`) for a boot source's
+    /// lexical owners; `None` means an ancestor includes an unknown module.
+    boot_ancestors: Option<&'a dyn Fn(&str) -> Option<crate::det::HashSet<String>>>,
     /// Lexical `class`/`module` owners enclosing the current node in a boot
     /// source, outermost first.
     boot_nesting: Vec<String>,
@@ -3248,8 +3258,10 @@ impl<'a> ConstTaint<'a> {
             reopened: Default::default(),
             named_writes: Default::default(),
             boot_namespaces: None,
+            boot_input_namespaces: None,
             boot_value_consts: None,
             boot_value_const_leaves: Default::default(),
+            boot_alias_names: None,
             boot_ancestors: None,
             boot_nesting: Vec::new(),
             boot_unknown_scope_depth: 0,
@@ -3292,8 +3304,10 @@ impl<'a> ConstTaint<'a> {
             reopened: Default::default(),
             named_writes: Default::default(),
             boot_namespaces: None,
+            boot_input_namespaces: None,
             boot_value_consts: None,
             boot_value_const_leaves: Default::default(),
+            boot_alias_names: None,
             boot_ancestors: None,
             boot_nesting: Vec::new(),
             boot_unknown_scope_depth: 0,
@@ -3349,8 +3363,10 @@ impl<'a> ConstTaint<'a> {
             reopened: Default::default(),
             named_writes: Default::default(),
             boot_namespaces: None,
+            boot_input_namespaces: None,
             boot_value_consts: None,
             boot_value_const_leaves: Default::default(),
+            boot_alias_names: None,
             boot_ancestors: None,
             boot_nesting: Vec::new(),
             boot_unknown_scope_depth: 0,
@@ -3394,8 +3410,10 @@ impl<'a> ConstTaint<'a> {
         root: &Node<'_>,
         direct_writes: crate::det::HashSet<usize>,
         namespaces: &'a crate::det::HashSet<String>,
+        input_namespaces: &'a crate::det::HashSet<String>,
         value_consts: &'a crate::det::HashSet<String>,
-        ancestors: Option<&'a dyn Fn(&str) -> std::rc::Rc<crate::det::HashSet<String>>>,
+        alias_names: Option<&'a crate::det::HashSet<String>>,
+        ancestors: Option<&'a dyn Fn(&str) -> Option<crate::det::HashSet<String>>>,
     ) -> (
         crate::det::HashSet<String>,
         crate::det::HashSet<String>,
@@ -3421,8 +3439,10 @@ impl<'a> ConstTaint<'a> {
             reopened: Default::default(),
             named_writes: Default::default(),
             boot_namespaces: Some(namespaces),
+            boot_input_namespaces: Some(input_namespaces),
             boot_value_consts: Some(value_consts),
             boot_value_const_leaves: value_const_leaves,
+            boot_alias_names: alias_names,
             boot_ancestors: ancestors,
             boot_nesting: Vec::new(),
             boot_unknown_scope_depth: 0,
@@ -3468,8 +3488,19 @@ impl<'a> ConstTaint<'a> {
         } else if let Some(owner) = self.boot_nesting.last() {
             format!("{owner}::{path}")
         } else {
-            path
+            path.clone()
         };
+        // Reopening a namespace alias (`Alias = Actual; module Alias`) targets
+        // `Actual`'s constants rather than `Alias::*`; treat it as an uncertain
+        // scope so mutations inside it fall back conservatively.
+        let leaf = path.rsplit("::").next().unwrap_or(path.as_str());
+        let is_alias = self.boot_alias_names.is_some_and(|aliases| {
+            aliases.contains(&qualified) || aliases.contains(leaf)
+        }) || self.boot_value_consts.is_some_and(|vc| vc.contains(&qualified));
+        if is_alias {
+            self.boot_unknown_scope_depth += 1;
+            return Some(false);
+        }
         self.boot_nesting.push(qualified);
         Some(true)
     }
@@ -3504,39 +3535,56 @@ impl<'a> ConstTaint<'a> {
                     return namespaces.iter().any(|ns| ns.rsplit("::").next() == Some(path));
                 };
                 // Uncertain lexical scope or no ancestor table (`record_list_changes`):
-                // fall back to checking leaf names across all recorded constants.
+                // value-first conservative fallback so a colliding namespace leaf
+                // cannot mask a mutation of a lexically reachable value constant.
                 let Some(ancestors) = self.boot_ancestors else {
-                    return namespaces.iter().any(|ns| ns.rsplit("::").next() == Some(path))
-                        || !self.boot_value_const_leaves.contains(path);
+                    return !self.boot_value_const_leaves.contains(path);
                 };
                 if !rooted && self.boot_unknown_scope_depth > 0 {
-                    return namespaces.iter().any(|ns| ns.rsplit("::").next() == Some(path))
-                        || !self.boot_value_const_leaves.contains(path);
+                    return !self.boot_value_const_leaves.contains(path);
                 }
+                let input_namespaces = self.boot_input_namespaces.unwrap_or(namespaces);
+                let ancestor_has_value = |owner: &str| -> bool {
+                    match ancestors(owner) {
+                        None => self.boot_value_const_leaves.contains(path),
+                        Some(ancs) => {
+                            for anc in ancs.iter().map(String::as_str).chain(["Object", "Kernel", "BasicObject"]) {
+                                if anc == "Object" && value_consts.contains(path) {
+                                    return true;
+                                }
+                                if value_consts.contains(&format!("{anc}::{path}")) {
+                                    return true;
+                                }
+                            }
+                            false
+                        }
+                    }
+                };
                 if rooted {
                     if value_consts.contains(path) {
                         return false;
                     }
-                    if namespaces.contains(path) {
+                    if input_namespaces.contains(path) {
                         return true;
                     }
-                    return !ancestors("Object").contains(path)
-                        || !self.boot_value_const_leaves.contains(path);
+                    return !ancestor_has_value("Object");
                 }
                 // Ruby lexical lookup: enclosing owners innermost-first, then the
                 // innermost owner's ancestors (which includes Object/Kernel/BasicObject),
-                // then top-level Object.
+                // then top-level Object. Only pre-boot input namespaces can shadow
+                // an outer value constant (a namespace declared in a later boot file
+                // must not suppress an earlier boot mutation).
                 for owner in self.boot_nesting.iter().rev() {
                     let cand = format!("{owner}::{path}");
                     if value_consts.contains(&cand) {
                         return false;
                     }
-                    if namespaces.contains(&cand) {
+                    if input_namespaces.contains(&cand) {
                         return true;
                     }
                 }
                 let innermost = self.boot_nesting.last().map(String::as_str).unwrap_or("Object");
-                if ancestors(innermost).contains(path) && self.boot_value_const_leaves.contains(path) {
+                if ancestor_has_value(innermost) {
                     return false;
                 }
                 if value_consts.contains(path) {

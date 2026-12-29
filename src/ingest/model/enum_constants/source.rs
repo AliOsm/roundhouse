@@ -44,6 +44,12 @@ impl EnumConstants {
     /// every boot file first so lexical constant lookup during taint scanning
     /// does not depend on initializer load order.
     pub(in crate::ingest) fn record_boot_files(&mut self, files: &[(&[u8], &str)]) {
+        let input_namespaces: crate::det::HashSet<String> = self
+            .values
+            .iter()
+            .filter(|(_, value)| matches!(value, EnumConstant::Namespace))
+            .map(|(name, _)| name.clone())
+            .collect();
         let mut parsed = Vec::with_capacity(files.len());
         for &(source, file) in files {
             self.column_exceptions.record(source);
@@ -53,6 +59,12 @@ impl EnumConstants {
         }
         if parsed.is_empty() {
             return;
+        }
+        for (result, direct_writes) in &parsed {
+            let scan = super::super::ConstTaint::scan_tree(&result.node(), direct_writes.clone());
+            self.reopened.extend(scan.reopened);
+            self.namespace_aliases.extend(scan.namespace_aliases);
+            self.snapshot_reflected.extend(scan.reflected);
         }
         let namespaces: crate::det::HashSet<String> = self
             .values
@@ -67,18 +79,21 @@ impl EnumConstants {
             .map(|(name, _)| name.clone())
             .chain(self.write_counts.keys().cloned())
             .collect();
+        let alias_names: crate::det::HashSet<String> = self
+            .namespace_aliases
+            .iter()
+            .map(|(alias, _, _)| alias.clone())
+            .collect();
         for (result, direct_writes) in parsed {
-            let scan = super::super::ConstTaint::scan_tree(&result.node(), direct_writes.clone());
-            self.reopened.extend(scan.reopened);
-            self.namespace_aliases.extend(scan.namespace_aliases);
-            self.snapshot_reflected.extend(scan.reflected);
             let (tainted, rebinding_tainted, aliases, derived) =
                 super::super::ConstTaint::scan_boot(
                     &result.node(),
                     direct_writes,
                     &namespaces,
+                    &input_namespaces,
                     &value_consts,
-                    Some(&|owner| self.ancestor_names(owner)),
+                    Some(&alias_names),
+                    Some(&|owner| self.ancestry_of(owner)),
                 );
             self.snapshot_taint.extend(tainted.iter().cloned());
             self.snapshot_aliases.extend(aliases.iter().cloned());
@@ -124,8 +139,15 @@ impl EnumConstants {
             .map(|(name, _)| name.clone())
             .chain(self.write_counts.keys().cloned())
             .collect();
-        let (tainted, ..) =
-            super::super::ConstTaint::scan_boot(&result.node(), Default::default(), &namespaces, &value_consts, None);
+        let (tainted, ..) = super::super::ConstTaint::scan_boot(
+            &result.node(),
+            Default::default(),
+            &namespaces,
+            &namespaces,
+            &value_consts,
+            None,
+            None,
+        );
         for name in tainted.into_iter().filter(|name| names.contains(name)) {
             self.foreign_key_taint.insert(name.clone());
             self.foreign_taint.insert(name);
