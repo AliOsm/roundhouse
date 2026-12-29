@@ -772,6 +772,16 @@ module ActiveStorage
     end
   end
 
+  # `attach` of a receiver the compiler could not type (a factory's record): Rails' own argument, which
+  # `lower::attached` grounds at the call site where it could.
+  class Attached
+    def attach(attachable, filename = nil, content_type = nil)
+      blob = filename.nil? ? Blob.from_attachable(attachable) : Blob.create_and_upload!(attachable, filename, content_type)
+      attach_blob(blob) unless blob.nil?
+      nil
+    end
+  end
+
   # Full Enumerable & block/enumerator parity on CRuby for `has_many_attached`
   # and `<attr>_attachments` proxies (e.g. `ActionText::RichText#embeds_attachments`).
   class AttachedMany
@@ -784,6 +794,20 @@ module ActiveStorage
       return super if block || ids.empty? || ids[0].respond_to?(:call)
       raise NotImplementedError, "find with a list of ids is not supported on has_many_attached" if ids.length > 1 || ids[0].is_a?(Array)
       _find_id(ids[0].to_s)
+    end
+
+    # As `Attached#attach`, and the list form with it.
+    def attach(*attachables)
+      # The grounded call's bytes, name and type, unless they are three signed ids.
+      if attachables.length == 3 && attachables[1].is_a?(String) && Blob.find_signed(attachables[1]).nil?
+        attach_blob(Blob.create_and_upload!(*attachables))
+      else
+        attachables.flatten.each do |attachable|
+          blob = Blob.from_attachable(attachable)
+          attach_blob(blob) unless blob.nil?
+        end
+      end
+      nil
     end
 
     NO_ROWS = [].freeze

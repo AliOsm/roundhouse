@@ -92,6 +92,45 @@ puts "has_many_attached passed"
         .assert_passes();
 }
 
+/// A receiver the compiler could not type (a factory's record in a spec)
+/// keeps Rails' own argument, which the call site did not ground.
+#[test]
+fn an_untyped_receiver_attaches_what_rails_does() {
+    many_app()
+        .write(
+            "app/models/memo.rb",
+            "class Memo < ApplicationRecord\n  self.table_name = \"docs\"\n  has_one_attached :file\nend\n",
+        )
+        .run_ruby(
+            r##"
+require "stringio"
+names = ->(doc) { doc.uploads.attachments.map { |a| a.filename.to_s } }
+memo = Memo.create!(name: "one")
+memo.file.attach(io: StringIO.new("image bytes"), filename: "a.png", content_type: "image/png")
+raise "hash" unless memo.file.attached? && memo.file.filename.to_s == "a.png" && memo.file.download == "image bytes"
+text = Memo.create!(name: "text")
+text.file.attach("text", "b.txt", "text/plain")
+raise "grounded" unless text.file.filename.to_s == "b.txt"
+blob = text.file.blob
+other = Memo.create!(name: "other")
+other.file.attach(blob)
+raise "blob" unless other.file.filename.to_s == "b.txt"
+third = Memo.create!(name: "third")
+third.file.attach(blob.signed_id)
+raise "signed id" unless third.file.filename.to_s == "b.txt"
+
+doc = Doc.create!(name: "many")
+doc.uploads.attach(io: StringIO.new("c"), filename: "c.txt")
+doc.uploads.attach([{ io: StringIO.new("d"), filename: "d.txt" }, blob])
+raise names.(doc).inspect unless names.(doc) == ["c.txt", "d.txt", "b.txt"]
+ids = Doc.create!(name: "ids")
+ids.uploads.attach(*doc.uploads.attachments.map { |a| a.blob.signed_id })
+raise names.(ids).inspect unless names.(ids) == ["c.txt", "d.txt", "b.txt"]
+"##,
+        )
+        .assert_passes();
+}
+
 #[test]
 fn attachment_find_by_and_find_run() {
     emit_and_run::empty_app()
