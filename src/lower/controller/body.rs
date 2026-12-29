@@ -1962,7 +1962,7 @@ fn is_simple_render_sym(body: &Expr) -> bool {
 }
 
 /// True when `body` renders text that is ALREADY encoded —
-/// `render plain: <str>, …`. `lower::as_json_poro` respells a `render
+/// `render plain: <str>, …` or `body:`. `lower::as_json_poro` respells a `render
 /// json:` it could write down this way (`<v>.as_json_str`), so the arm
 /// no longer reaches the runtime encoder the narrow breadths exclude and
 /// travels like any other plain render.
@@ -1989,7 +1989,7 @@ fn is_encoded_render(body: &Expr) -> bool {
             matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == name)
         })
     };
-    has("plain") && !has("json")
+    (has("plain") || has("body")) && !has("json")
 }
 
 /// Build the `if request_format == :json; <json>; else; <html>; end`
