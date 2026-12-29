@@ -379,8 +379,8 @@ def verdict(directory, shards, lanes, candidate, baseline, campfire=False, logs=
         key, note, changed = campfire_judged(directory, logs)
         if key:
             found[key].append(note)
-            stopped = "stopped at the build's limit" in note
-            found["items"].append({"key": "campfire", "heading": key, "line": "" if key != "regressions" or stopped else note.removeprefix("Campfire's build: ")})
+            # Not without a sentence where the build was stopped: the issue went on quoting a refusal that was fixed, under a build its limit had stopped (2026-12-29).
+            found["items"].append({"key": "campfire", "heading": key, "line": "" if key != "regressions" else note.removeprefix("Campfire's build: ")})
         if changed:
             found["changed"].append(note)
     for lane, result in lanes:
