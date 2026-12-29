@@ -663,7 +663,11 @@ module Main
     end
     controller.params = params
     controller.path_parameters = matched.path_params
-    Main.nest_upload_parts(controller.params, req.upload_parts) if req.upload_parts.length > 0
+    if req.upload_parts.length > 0
+      Main.nest_upload_parts(controller.params, req.upload_parts)
+      # Not left to a file sent under a name of the route's: its own values win, as they do over the query and body.
+      Main.route_parameters(controller, matched).each { |k, v| controller.params[k] = v }
+    end
     RouteTable.route_defaults(matched.defaults, params, matched.path_params)
     # Typed request object + per-request context statics. Helpers are
     # module functions with no controller in scope; the emit rewrites
