@@ -9513,6 +9513,7 @@ fn nested_record_classes(app: &App) -> crate::det::HashMap<(String, String), Str
                     if !readers.insert(association.name()) { continue; }
                     let target = match association {
                         Association::HasOne { target, .. }
+                        | Association::HasMany { target, .. }
                         | Association::BelongsTo { target, polymorphic: false, .. }
                             if definitions.contains_key(target) => Some(target),
                         _ => None,

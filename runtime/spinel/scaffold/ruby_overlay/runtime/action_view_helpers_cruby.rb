@@ -215,7 +215,17 @@ module ActionView
       "<label#{render_attrs(attrs)}>"
     end
 
-    def self.form_builder_field(method_name, model_name, id_prefix, record, field, rest_args = [])
+    def self.form_builder_field(method_name, model_name, id_prefix, record, field, rest_args = [], errors = false)
+      html = form_builder_field_tag(method_name, model_name, id_prefix, record, field, rest_args)
+      return html unless errors && !record.nil? && record.error_messages_for(field.to_s).any?
+      # Not one wrapper around both: Rails leaves out the hidden input ahead of a check box or a file field, and gives a
+      # select's its own. A value's `>` is escaped.
+      hidden = %w[check_box file_field select].include?(method_name) ? html[/\A<input[^>]*type="hidden"[^>]*>/].to_s : ""
+      wrapped = ->(tag) { "<div class=\"field_with_errors\">#{tag}</div>" }
+      "#{method_name == "select" && !hidden.empty? ? wrapped.(hidden) : hidden}#{wrapped.(html[hidden.length..])}"
+    end
+
+    def self.form_builder_field_tag(method_name, model_name, id_prefix, record, field, rest_args)
       field_str = field.to_s
       case method_name
       when "label"
