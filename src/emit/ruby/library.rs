@@ -1993,7 +1993,7 @@ fn invoke_class_or_instance_method(
         let matching: Vec<&crate::dialect::MethodDef> = local_defs
             .iter()
             .flat_map(|o| o.methods())
-            .filter(|m| m.name.as_str() == called && m.receiver == on)
+            .filter(|m| m.load_time_name() == called && m.receiver == on)
             .collect();
         if !matching.is_empty() {
             invoke_resolved_methods(
@@ -2031,7 +2031,7 @@ fn invoke_class_or_instance_method(
                     .into_iter()
                     .flat_map(|openings| openings.iter())
                     .flat_map(|o| o.methods())
-                    .filter(|m| m.name.as_str() == called && m.receiver == on)
+                    .filter(|m| m.load_time_name() == called && m.receiver == on)
                     .collect();
                 if !provider_matching.is_empty() {
                     invoke_resolved_methods(
@@ -3519,7 +3519,7 @@ fn walk_load_time_paths_on(expr: &Expr, owner: &LibraryClass, side: MethodReceiv
         };
         for (called, on) in targets {
             if own && visited.insert(format!("{}{called}", if on == MethodReceiver::Class { "." } else { "#" })) {
-                for method in owner.methods().filter(|method| method.name.as_str() == called && method.receiver == on) {
+                for method in owner.methods().filter(|method| method.load_time_name() == called && method.receiver == on) {
                     walk_param_defaults(&method.params, owner, on, visited, paths);
                     if let Some(block) = &method.block_param {
                         walk_param_defaults(std::slice::from_ref(block), owner, on, visited, paths);
@@ -16291,14 +16291,14 @@ fn emit_library_class_decl_inner(
         methods_traveling_with_constant_call(lc, &positioned, same_file_method);
     let method_in_ordered_body = |m: &MethodDef| {
         ordered_body
-            && !m.name_span.is_synthetic()
-            && body_file.is_some_and(|file| m.name_span.file == file)
+            && (ran.place_in_macro(m).is_some()
+                || !m.name_span.is_synthetic() && body_file.is_some_and(|file| m.name_span.file == file))
     };
     if ordered_body {
         body.extend(
             lc.methods()
                 .filter(|m| method_in_ordered_body(m))
-                .map(|m| (ran.place(m.name_span), BodyItem::Method(m))),
+                .map(|m| (ran.place_of_method(m), BodyItem::Method(m))),
         );
     }
     for (slot, start) in &moved_includes {
@@ -16307,7 +16307,7 @@ fn emit_library_class_decl_inner(
     body.extend(ordered_includes.iter().map(|(start, inc)| (ran.place_at(*start), BodyItem::Include(inc))));
     for index in &moved_methods {
         let method = lc.method_at(*index);
-        body.push((ran.place(method.name_span), BodyItem::Method(method)));
+        body.push((ran.place_of_method(method), BodyItem::Method(method)));
     }
     body.sort_by_key(|(at, _)| *at);
     // Every require the file needs at its TOP: the class-body calls and
@@ -16603,7 +16603,7 @@ fn emit_library_class_decl_inner(
                                     if same_file && m.name_span.start > call.span.start {
                                         continue;
                                     }
-                                    let method_at = if same_file { ran.place(m.name_span) } else { ran.place_of(call) };
+                                    let method_at = if same_file { ran.place_of_method(m) } else { ran.place_of(call) };
                                     body.push((method_at, BodyItem::Method(m)));
                                     let pos = moved_methods.binary_search(&m_idx).unwrap_err();
                                     moved_methods.insert(pos, m_idx);
@@ -17330,6 +17330,9 @@ fn emit_library_class_decl_inner(
             let params = copy.params.clone();
             let block_param = copy.block_param.clone();
             rewrite_renamed_concern_super(&mut copy.body, &lc.name, orig, &params, block_param.as_ref());
+        }
+        if let Some(name) = m.replaced_name() {
+            owned.get_or_insert_with(|| m.clone()).name = Symbol::from(name);
         }
         render_library_method(s, owned.as_ref().unwrap_or(m), &body_pad);
         if super::record_reads::marks_as_written(lc, m) {
@@ -20521,7 +20524,7 @@ fn walk_load_time_method(
     let mut given = given;
     let mut supplied = supplied;
     while let Some(c) = owner {
-        let defs: Vec<&MethodDef> = c.methods().filter(|m| m.name.as_str() == called && m.receiver == on).collect();
+        let defs: Vec<&MethodDef> = c.methods().filter(|m| m.load_time_name() == called && m.receiver == on).collect();
         if !defs.is_empty() {
             // The receiver's class too: an inherited method's receiverless calls reach each receiver's overrides.
             // (and the count it is given, fewer arguments running more defaults, and the depth left: a shallower visit
