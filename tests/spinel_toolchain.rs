@@ -48,6 +48,10 @@ use roundhouse::ingest::ingest_app;
 mod child_form_model_app;
 #[path = "spinel_toolchain/child_form_model.rs"]
 mod child_form_model;
+#[path = "support/formless_fields_for_app.rs"]
+mod formless_fields_for_app;
+#[path = "spinel_toolchain/formless_fields_for.rs"]
+mod formless_fields_for;
 #[path = "support/emit_and_run.rs"]
 mod emit_and_run;
 #[path = "support/collection_check_box_values_app.rs"]

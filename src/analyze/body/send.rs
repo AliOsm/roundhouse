@@ -962,6 +962,17 @@ impl<'a> BodyTyper<'a> {
                 }
             }
         }
+        // `fields_for "loan[cards][0]", card do |f|` on nothing: the stock builder, over the record given, or the one its
+        // first argument is.
+        if method.as_str() == "fields_for" && recv_ty.is_none()
+            && let Some(name) = params.first()
+        {
+            let record = args.get(1).filter(|a| !matches!(&*a.node, ExprNode::Hash { .. })).or(args.first());
+            let record = record.and_then(|r| r.ty.as_ref()).map(super::narrowing::remove_nil).filter(|ty| matches!(ty, Ty::Class { .. }));
+            let id = ClassId(Symbol::from("ActionView::Helpers::FormBuilder"));
+            new_ctx.local_bindings.insert(name.clone(), Ty::Class { id, args: record.into_iter().collect() });
+            return new_ctx;
+        }
         // `form.fields_for :detail do |detail|`: Rails builds the nested builder, of the parent's class, for the record a
         // nested-attributes association answers (each record of a collection), or for the object given after the name.
         if method.as_str() == "fields_for"
