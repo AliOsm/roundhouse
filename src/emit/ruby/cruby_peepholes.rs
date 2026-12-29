@@ -558,8 +558,11 @@ fn expr_reads_last_match(e: &Expr, regex_consts: &HashMap<String, RegexPrefilter
         &*e.node
         && map_m.as_str() == "map"
         && map_args.is_empty()
-        && let ExprNode::Lambda { params, body, .. } = &*map_blk.node
+        && let ExprNode::Lambda { params, rest_param, extra_params, block_param, body, .. } = &*map_blk.node
         && params.is_empty()
+        && rest_param.is_none()
+        && extra_params.is_empty()
+        && block_param.is_none()
         && is_last_match_zero(body)
         && let ExprNode::Send { recv: Some(src), method: te_m, args: te_args, block: None, .. } = &*map_recv.node
         && te_m.as_str() == "to_enum"
@@ -984,8 +987,11 @@ fn try_prefilter_const_regex_scan(
         &*e.node
         && map_m.as_str() == "map"
         && map_args.is_empty()
-        && let ExprNode::Lambda { params, body, .. } = &*map_blk.node
+        && let ExprNode::Lambda { params, rest_param, extra_params, block_param, body, .. } = &*map_blk.node
         && params.is_empty()
+        && rest_param.is_none()
+        && extra_params.is_empty()
+        && block_param.is_none()
         && is_last_match_zero(body)
         && let ExprNode::Send { recv: Some(src), method: te_m, args: te_args, block: None, .. } = &*map_recv.node
         && te_m.as_str() == "to_enum"
