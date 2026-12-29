@@ -7,6 +7,10 @@
 
 #[path = "support/data_record_siblings.rs"]
 mod data_record_siblings_contract;
+#[path = "support/field_named_at_render_app.rs"]
+mod field_named_at_render_app;
+#[path = "emit_and_run/field_named_at_render.rs"]
+mod field_named_at_render;
 #[path = "support/render_strings_app.rs"]
 mod render_strings_app;
 #[path = "emit_and_run/render_strings.rs"]

@@ -53,6 +53,16 @@ pub(super) fn emit_form_builder_inline(
     {
         return emit_dynamic_form_field(method_name, field, &args[1..], binding, ctx);
     }
+    if let Some((field, rest)) = args.split_first()
+        && field_symbol(Some(field)).is_none()
+        && (dynamic_form_field_method(kind).is_some() || matches!(kind, FormBuilderMethod::CollectionSelect | FormBuilderMethod::GroupedCollectionSelect))
+    {
+        return emit_field_named_at_render(field, binding, ctx, |name| {
+            let mut args = vec![name];
+            args.extend_from_slice(rest);
+            emit_form_builder_inline(binding, kind, &args, ctx)
+        });
+    }
     // Only where every option is an attribute: `select`'s `multiple:` / `include_blank:` take a literal `true`, so a
     // merged conditional one would be dropped silently there.
     let flatten = matches!(
@@ -3426,7 +3436,12 @@ pub(super) fn emit_form_builder_block_inline(
                     out.push(accumulator_append_call(lit_str("</label>".to_string()), ctx));
                     return Some(out);
                 }
-                return Some(vec![accumulator_append_call(lit_str(String::new()), ctx)]);
+                let (field, rest) = args.split_first()?;
+                return Some(emit_field_named_at_render(field, binding, ctx, |name| {
+                    let mut args = vec![name];
+                    args.extend_from_slice(rest);
+                    emit_form_builder_block_inline(binding, kind, &args, block, ctx).unwrap_or_default()
+                }));
             };
             let mut parts = vec![InterpPart::Text { value: "<label".to_string() }];
             append_attr_parts(&mut parts, opts.as_slice());
@@ -5903,6 +5918,78 @@ fn dynamic_form_field_method(kind: FormBuilderMethod) -> Option<&'static str> {
         | FormBuilderMethod::CollectionCheckBoxes
         | FormBuilderMethod::TimeSelect => None,
     }
+}
+
+/// A column's name fills a field out at compile time, so one worked out at render is a choice between the columns it can be.
+fn emit_field_named_at_render(field: &Expr, binding: &FormBuilderBinding, ctx: &ViewCtx, write: impl Fn(Expr) -> Vec<Expr>) -> Vec<Expr> {
+    const MOST: usize = 24;
+    let columns = (!binding.recordless).then(|| binding.metadata_class(ctx)).flatten().and_then(|class| ctx.column_names.get(class));
+    let mut names: Vec<&String> = columns.into_iter().flatten().filter(|column| may_be(field, column)).collect();
+    names.sort();
+    if names.is_empty() || names.len() > MOST {
+        let why = if names.is_empty() { "no column of the form's model is known to have it" } else { "too many of the model's columns could have it" };
+        crate::emit::diagnostics::push(crate::diagnostic::Diagnostic::unsupported(
+            field.span,
+            None,
+            Symbol::from("form builder field"),
+            format!("a field name worked out at render: {why}"),
+        ));
+        return vec![accumulator_append_call(lit_str(String::new()), ctx)];
+    }
+    let local = Symbol::from("rh_field_name");
+    let var = || Expr::new(Span::synthetic(), ExprNode::Var { id: VarId(0), name: local.clone() });
+    let read = super::predicates::rewrite_predicates_in(&super::walker::rewrite_helpers_in_expr(field, ctx), ctx);
+    let bind = Expr::new(
+        Span::synthetic(),
+        ExprNode::Assign { target: crate::expr::LValue::Var { id: VarId(0), name: local.clone() }, value: send(Some(read), "to_s", vec![], None, false) },
+    );
+    let unknown = string_interp(vec![
+        InterpPart::Text { value: "undefined method '".to_string() },
+        InterpPart::Expr { expr: var() },
+        InterpPart::Text { value: "' for the form's record".to_string() },
+    ]);
+    let error = Expr::new(Span::synthetic(), ExprNode::Const { path: vec![Symbol::from("NoMethodError")] });
+    let raised = send(None, "raise", vec![error, unknown], None, true);
+    let chosen = names.iter().rev().fold(raised, |rest, name| {
+        Expr::new(
+            Span::synthetic(),
+            ExprNode::If {
+                cond: send(Some(var()), "==", vec![lit_str(name.to_string())], None, false),
+                then_branch: Expr::new(Span::synthetic(), ExprNode::Seq { exprs: write(super::lit_sym(Symbol::from(name.as_str()))) }),
+                else_branch: rest,
+            },
+        )
+    });
+    vec![bind, chosen]
+}
+
+/// Whether `field` may work out to `column`: `"reader#{i}_id"` to any that starts and ends so.
+fn may_be(field: &Expr, column: &str) -> bool {
+    let parts = match &*field.node {
+        ExprNode::StringInterp { parts } => parts,
+        ExprNode::Send { recv: Some(recv), method, args, .. } if args.is_empty() && matches!(method.as_str(), "to_sym" | "to_s") => return may_be(recv, column),
+        _ => return true,
+    };
+    let mut rest = column;
+    let mut open = false;
+    for (at, part) in parts.iter().enumerate() {
+        match part {
+            InterpPart::Expr { .. } => open = true,
+            InterpPart::Text { value } if !open => match rest.strip_prefix(value.as_str()) {
+                Some(after) => rest = after,
+                None => return false,
+            },
+            InterpPart::Text { value } if at + 1 == parts.len() => return rest.ends_with(value.as_str()),
+            InterpPart::Text { value } => match rest.find(value.as_str()) {
+                Some(found) => {
+                    rest = &rest[found + value.len()..];
+                    open = false;
+                }
+                None => return false,
+            },
+        }
+    }
+    open || rest.is_empty()
 }
 
 fn emit_dynamic_form_field(

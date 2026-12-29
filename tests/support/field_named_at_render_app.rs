@@ -1,0 +1,77 @@
+//! Form fields whose name is worked out in a loop. Expected values: Rails 8.1.4, but for the line break between two
+//! options, which the form lowering does not write, and `autocomplete="off"` on a hidden input, which follows a setting.
+
+use super::emit_and_run::{Overlay, empty_app};
+
+pub fn app() -> Overlay {
+    empty_app()
+        .write("config/routes.rb", "Rails.application.routes.draw do\n  resources :loans\nend\n")
+        .write("db/schema.rb", SCHEMA)
+        .write("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\n  self.abstract_class = true\nend\n")
+        .write("app/models/loan.rb", "class Loan < ApplicationRecord\nend\n")
+        .write("app/models/shelf.rb", "Shelf = Struct.new(:id, :name)\n")
+        .write("app/controllers/application_controller.rb", "class ApplicationController < ActionController::Base\nend\n")
+        .write("app/controllers/loans_controller.rb", CONTROLLER)
+        .write("app/views/loans/new.html.erb", PAGE)
+        .write(TEST, &REQUESTS.replace("WANT", WANT))
+}
+
+pub const TEST: &str = "test/controllers/loans_controller_test.rb";
+
+const SCHEMA: &str = r##"ActiveRecord::Schema.define(version: 1) do
+  create_table "loans" do |t|
+    t.integer "reader1_id"
+    t.integer "reader2_id"
+    t.boolean "reader1_late"
+    t.boolean "reader2_late"
+  end
+end
+"##;
+
+const CONTROLLER: &str = r##"class LoansController < ApplicationController
+  def new
+    @loan = Loan.new(reader1_id: 2, reader2_late: true)
+    @shelves = [Shelf.new(1, "a<b"), Shelf.new(2, "c")]
+  end
+end
+"##;
+
+pub const PAGE: &str = r##"<%= form_with(model: @loan, url: "/loans") do |form| %>
+<% (1..2).each do |i| %>
+<p><%= form.label "reader#{i}_id", "Reader #{i}" %></p>
+<p><%= form.collection_select "reader#{i}_id", @shelves, :id, :name, { selected: @loan["reader#{i}_id"], include_blank: true }, class: "pick" %></p>
+<p><%= form.collection_select "reader#{i}_id", @shelves, :id, :name %></p>
+<p><%= form.check_box "reader#{i}_late" %></p>
+<p><%= form.text_field "reader#{i}_id", class: "wide" %></p>
+<p><%= form.label "reader#{i}_late" do %><b>Late</b><% end %></p>
+<% end %>
+<% end %>
+"##;
+
+const REQUESTS: &str = r##"require "test_helper"
+
+class LoansControllerTest < ActionDispatch::IntegrationTest
+  def sorted(html) = html.gsub(" autocomplete=\"off\"", "").gsub(/<(\w+) ([^>]*)>/) { "<#{$1} #{$2.scan(/[\w-]+="[^"]*"/).sort.join(" ")}>" }
+
+  test "each field is the column its name works out to" do
+    get "/loans/new"
+    assert_response :success
+    assert_equal sorted(<<~HTML), sorted(response.body.scan(/<p>.*?<\/p>/).join("\n") + "\n")
+WANT    HTML
+  end
+end
+"##;
+
+const WANT: &str = r##"      <p><label for="loan_reader1_id">Reader 1</label></p>
+      <p><select class="pick" name="loan[reader1_id]" id="loan_reader1_id"><option value="" label=" "></option><option value="1">a&lt;b</option><option selected="selected" value="2">c</option></select></p>
+      <p><select name="loan[reader1_id]" id="loan_reader1_id"><option value="1">a&lt;b</option><option selected="selected" value="2">c</option></select></p>
+      <p><input name="loan[reader1_late]" type="hidden" value="0" autocomplete="off" /><input type="checkbox" value="1" name="loan[reader1_late]" id="loan_reader1_late" /></p>
+      <p><input class="wide" type="text" value="2" name="loan[reader1_id]" id="loan_reader1_id" /></p>
+      <p><label for="loan_reader1_late"><b>Late</b></label></p>
+      <p><label for="loan_reader2_id">Reader 2</label></p>
+      <p><select class="pick" name="loan[reader2_id]" id="loan_reader2_id"><option value="" label=" "></option><option value="1">a&lt;b</option><option value="2">c</option></select></p>
+      <p><select name="loan[reader2_id]" id="loan_reader2_id"><option value="1">a&lt;b</option><option value="2">c</option></select></p>
+      <p><input name="loan[reader2_late]" type="hidden" value="0" autocomplete="off" /><input type="checkbox" value="1" checked="checked" name="loan[reader2_late]" id="loan_reader2_late" /></p>
+      <p><input class="wide" type="text" name="loan[reader2_id]" id="loan_reader2_id" /></p>
+      <p><label for="loan_reader2_late"><b>Late</b></label></p>
+"##;

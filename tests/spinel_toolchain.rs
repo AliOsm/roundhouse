@@ -731,6 +731,10 @@ mod route_files_as_drawn_app;
 mod route_files_as_drawn;
 #[path = "support/route_files.rs"]
 mod route_files_contract;
+#[path = "support/field_named_at_render_app.rs"]
+mod field_named_at_render_app;
+#[path = "spinel_toolchain/field_named_at_render.rs"]
+mod field_named_at_render;
 #[path = "support/render_strings_app.rs"]
 mod render_strings_app;
 #[path = "spinel_toolchain/render_strings.rs"]
