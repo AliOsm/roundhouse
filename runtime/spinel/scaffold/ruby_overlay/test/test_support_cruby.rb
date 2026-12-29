@@ -240,6 +240,14 @@ class TestBase
   include RoundhouseSelectorAssertions
 end
 
+# turbo-rails' module of the Turbo stream assertions, which every test case has here: a test class may be named under it.
+module Turbo
+  module Broadcastable
+    module TestHelper
+    end
+  end
+end
+
 # ActionCable::TestHelper#assert_broadcast_on: some broadcast to
 # `stream` — during the block, or so far in this test without one —
 # carries `data`, compared as Rails compares it, after a JSON round

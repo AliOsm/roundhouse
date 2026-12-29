@@ -357,7 +357,8 @@ module Turbo
       if target.is_a?(String) || target.is_a?(Symbol)
         target.to_s
       elsif defined?(ActionView::RecordIdentifier) && ActionView::RecordIdentifier.respond_to?(:dom_id)
-        dom = ActionView::RecordIdentifier.dom_id(target)
+        # `[record, :prefix]`, as `dom_id` takes the two.
+        dom = target.is_a?(Array) ? ActionView::RecordIdentifier.dom_id(target[0], target[1]) : ActionView::RecordIdentifier.dom_id(target)
         selector ? "##{dom}" : dom
       elsif target.respond_to?(:id)
         base = target.class.name.to_s.split("::").last.gsub(/([A-Z]+)([A-Z][a-z])/, '\1_\2').gsub(/([a-z\d])([A-Z])/, '\1_\2').downcase

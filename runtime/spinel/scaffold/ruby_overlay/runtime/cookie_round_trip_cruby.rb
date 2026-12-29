@@ -137,6 +137,11 @@ if defined?(ActionController::CookieJar)
           assigns = h[:assigns] || assigns
         elsif source.nil? && target.nil? && (args.first.is_a?(Symbol) || args.first.is_a?(String))
           target = args.first.to_s
+        elsif source.nil? && target.nil? && args.first.respond_to?(:to_partial_path)
+          record = args.first
+          target = record.to_partial_path
+          is_partial = true
+          locals = { target.split("/").last.to_sym => record }.merge(locals)
         end
         if source.nil? && !target.nil? && defined?(ActionView::ViewHelpers) && ActionView::ViewHelpers.respond_to?(:render_view_dynamic)
           view_path = target.to_s

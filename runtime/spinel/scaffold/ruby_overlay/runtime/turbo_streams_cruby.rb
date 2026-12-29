@@ -213,6 +213,11 @@ module Turbo
         end
       end
 
+      # Markup as it is, not a `<turbo-stream>` made of it.
+      def broadcast_stream_to(*streamables, content:)
+        broadcast_render_to(*streamables, content: content)
+      end
+
       def broadcast_render_to(*streamables, html: nil, content: nil, partial: nil, template: nil, locals: nil, formats: nil, **_rendering)
         stream = _cruby_stream_name(streamables)
         return nil if stream.nil?
