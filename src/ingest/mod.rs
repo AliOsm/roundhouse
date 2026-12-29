@@ -240,6 +240,7 @@ pub mod sources;
 pub mod spec;
 pub mod type_ascription;
 pub mod sql_functions;
+mod partial_name_locals;
 mod select_aliases;
 mod helper_method_delegates;
 pub mod structure_sql;
