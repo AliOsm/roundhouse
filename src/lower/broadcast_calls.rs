@@ -31,6 +31,7 @@ pub(crate) mod suppress;
 use crate::app::App;
 use crate::project::BuildTarget;
 use crate::dialect::{ControllerBodyItem, Model, ModelBodyItem};
+use crate::expr::{Expr, ExprNode};
 use crate::ident::ClassId;
 
 use super::model_to_library::broadcasts::{
@@ -43,7 +44,7 @@ pub(crate) fn apply_broadcast_calls_lowering(app: &mut App, target: BuildTarget)
     if family {
         suppress::apply(app, target);
     }
-    let left = if target == BuildTarget::Spinel {
+    let mut left = if target == BuildTarget::Spinel {
         records::apply(app)
     } else if family {
         Vec::new()
@@ -96,7 +97,36 @@ pub(crate) fn apply_broadcast_calls_lowering(app: &mut App, target: BuildTarget)
             }
         }
     }
+    left.extend(native_calls(app, target));
     left
+}
+
+/// The `Turbo::Native` calls `ingest::turbo_native` left: their options are known only as they run, and no tree has the method.
+fn native_calls(app: &App, target: BuildTarget) -> Vec<crate::diagnostic::Diagnostic> {
+    fn visit(e: &Expr, own: &dyn Fn(&str) -> bool, target: BuildTarget, out: &mut Vec<crate::diagnostic::Diagnostic>) {
+        if let ExprNode::Send { recv, method, .. } = &*e.node
+            && recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef))
+            && crate::ingest::turbo_native::names(method.as_str())
+            && !own(method.as_str())
+        {
+            out.push(crate::diagnostic::Diagnostic::unsupported(
+                e.span,
+                Some(crate::ident::Symbol::from(target.as_str())),
+                "turbo_native",
+                format!("`{method}` is written out only where its options are"),
+            ));
+        }
+        e.node.for_each_child(&mut |c| visit(c, own, target, out));
+    }
+    let own = |name: &str| {
+        app.controllers.iter().flat_map(|c| c.actions()).any(|a| a.name.as_str() == name)
+            || app.library_classes.iter().flat_map(|c| c.methods()).any(|m| m.name.as_str() == name)
+    };
+    let mut out = Vec::new();
+    app.controllers.iter().flat_map(|c| c.actions()).for_each(|a| visit(&a.body, &own, target, &mut out));
+    app.library_classes.iter().filter(|c| c.is_module).flat_map(|c| c.methods()).for_each(|m| visit(&m.body, &own, target, &mut out));
+    app.views.iter().for_each(|v| visit(&v.body, &own, target, &mut out));
+    out
 }
 
 /// `Message::Broadcasts` → the `Message` model, when there is one. Only

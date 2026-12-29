@@ -3,7 +3,7 @@
 //! routes, come with the first such call.
 
 use crate::app::App;
-use crate::dialect::{ControllerBodyItem, MethodReceiver};
+use crate::dialect::{Controller, ControllerBodyItem, MethodReceiver};
 use crate::expr::{Expr, ExprNode, Literal};
 use crate::ident::Symbol;
 use crate::span::Span;
@@ -12,9 +12,9 @@ const PAGES: &str = "Turbo::Native::NavigationController";
 
 /// Before the views are read: the controllers, their concerns, and what the calls need.
 pub(super) fn expand_controllers(app: &mut App) {
-    let own = Own::of(app);
+    let own: Vec<Own> = app.controllers.iter().map(|c| Own::of_controller(app, c)).collect();
     let mut sent = false;
-    for controller in &mut app.controllers {
+    for (controller, own) in app.controllers.iter_mut().zip(&own) {
         for item in &mut controller.body {
             match item {
                 ControllerBodyItem::Action { action, .. } => own.rewrite(&mut action.body, &mut sent),
@@ -24,7 +24,7 @@ pub(super) fn expand_controllers(app: &mut App) {
             }
         }
     }
-    own.rewrite_modules(app, &mut sent);
+    rewrite_modules(app, &mut sent);
     if sent || names_a_page(app) {
         add_pages(app);
     }
@@ -34,10 +34,15 @@ pub(super) fn expand_controllers(app: &mut App) {
 pub(super) fn expand_views(app: &mut App) {
     let own = Own::of(app);
     let mut sent = false;
-    own.rewrite_modules(app, &mut sent);
+    rewrite_modules(app, &mut sent);
     for view in &mut app.views {
         own.rewrite(&mut view.body, &mut sent);
     }
+}
+
+/// Whether a call of this name was one of the gem's, for the report of what is left (`lower::broadcast_calls`).
+pub(crate) fn names(method: &str) -> bool {
+    PREDICATES.contains(&method) || REDIRECTS.iter().any(|r| r.0 == method)
 }
 
 /// The names the app defines itself, whose calls are its own.
@@ -59,16 +64,43 @@ impl Own {
             app.controllers.iter().flat_map(|c| c.actions()).any(|a| a.name.as_str() == name)
                 || app.library_classes.iter().flat_map(|c| c.methods()).any(|m| m.name.as_str() == name)
         };
+        Own::such(defined)
+    }
+
+    fn such(defined: impl Fn(&str) -> bool) -> Self {
         Own(PREDICATES.into_iter().chain(REDIRECTS.map(|r| r.0)).filter(|n| defined(n)).collect())
     }
 
-    fn rewrite_modules(&self, app: &mut App, sent: &mut bool) {
-        // Not a class: a service has no request to ask.
-        for module in app.library_classes.iter_mut().filter(|c| c.is_module) {
-            for method in module.methods_mut().filter(|m| m.receiver == MethodReceiver::Instance) {
-                self.rewrite(&mut method.body, sent);
+    /// Those of the controller, the ones above it and the modules they include: another controller's method is not this one's.
+    fn of_controller(app: &App, controller: &Controller) -> Self {
+        let mut line = vec![controller];
+        while let Some(above) = line.last().and_then(|c| c.parent.as_ref()).and_then(|p| app.controllers.iter().find(|c| c.name == *p)) {
+            if line.iter().any(|c| c.name == above.name) {
+                break;
+            }
+            line.push(above);
+        }
+        let mut included = Vec::new();
+        for item in line.iter().flat_map(|c| &c.body) {
+            if let ControllerBodyItem::Unknown { expr, .. } = item
+                && let ExprNode::Send { recv: None, method, args, .. } = &*expr.node
+                && matches!(method.as_str(), "include" | "prepend")
+            {
+                included.extend(args.iter().filter_map(|a| match &*a.node {
+                    ExprNode::Const { path } => path.last().map(|s| s.as_str()),
+                    _ => None,
+                }));
             }
         }
+        Own::such(|name| {
+            line.iter().flat_map(|c| c.actions()).any(|a| a.name.as_str() == name)
+                || app
+                    .library_classes
+                    .iter()
+                    .filter(|c| included.contains(&crate::naming::demodulize(c.name.0.as_str())))
+                    .flat_map(|c| c.methods())
+                    .any(|m| m.name.as_str() == name)
+        })
     }
 
     fn rewrite(&self, e: &mut Expr, sent: &mut bool) {
@@ -85,6 +117,16 @@ impl Own {
         {
             *e = written;
             *sent = true;
+        }
+    }
+}
+
+fn rewrite_modules(app: &mut App, sent: &mut bool) {
+    // Not a class: a service has no request to ask.
+    for module in app.library_classes.iter_mut().filter(|c| c.is_module) {
+        let own = Own::such(|name| module.methods().any(|m| m.name.as_str() == name));
+        for method in module.methods_mut().filter(|m| m.receiver == MethodReceiver::Instance) {
+            own.rewrite(&mut method.body, sent);
         }
     }
 }

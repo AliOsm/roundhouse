@@ -1,5 +1,6 @@
 //! `Turbo::Native::Navigation`, on CRuby.
 
+use super::emit_and_run;
 use super::turbo_native_contract as contract;
 
 #[test]
@@ -27,4 +28,26 @@ fn an_apps_own_predicate_is_kept() {
 #[test]
 fn a_refresh_carries_the_id_of_the_request_that_caused_it() {
     contract::refreshes().run_test(contract::REFRESH_TEST).assert_passes();
+}
+
+#[test]
+fn another_controllers_method_of_the_name_is_not_this_ones() {
+    contract::overlay()
+        .write(
+            "app/controllers/desks_controller.rb",
+            "class DesksController < ApplicationController\n  private\n\n  def recede_or_redirect_to(url)\n    head :teapot\n  end\nend\n",
+        )
+        .run_test(contract::TEST)
+        .assert_passes();
+}
+
+#[test]
+fn options_known_only_as_they_run_are_reported() {
+    let (_tree, errors) = emit_and_run::real_blog()
+        .write(
+            "app/controllers/desks_controller.rb",
+            "class DesksController < ApplicationController\n  def index\n    options = { notice: params[:n] }\n    recede_or_redirect_to articles_url, **options\n  end\nend\n",
+        )
+        .emit(roundhouse::project::BuildTarget::Ruby);
+    assert!(errors.iter().any(|e| e.contains("recede_or_redirect_to")), "{errors:?}");
 }
