@@ -256,11 +256,16 @@ module ActionCable
       # The CRuby tree logs the Hash it publishes; the shared harness's
       # version, which this replaces, reads the spinel tree's JSON text.
       # Both compare after the same round trip.
-      wire = ->(value) { ::JSON.parse(value.is_a?(String) ? value : ::JSON.generate(value)) }
+      wire = lambda do |value|
+        [:json, ::JSON.parse(value.is_a?(String) ? value : ::JSON.generate(value))]
+      rescue ::JSON::ParserError
+        # Not JSON: a Turbo stream goes out as its markup, which is no JSON String of the same text.
+        [:text, value]
+      end
       want = wire.(data)
       payloads = entries.map { |entry| entry[:payload] }.compact
       return if payloads.any? { |payload| wire.(payload) == want }
-      raise "assert_broadcast_on failed: no broadcast to #{stream.inspect} carried #{want.inspect}; " \
+      raise "assert_broadcast_on failed: no broadcast to #{stream.inspect} carried #{want.last.inspect}; " \
             "got #{payloads.inspect}"
     end
   end
