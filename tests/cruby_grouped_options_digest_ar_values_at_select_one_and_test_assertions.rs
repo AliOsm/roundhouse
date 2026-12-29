@@ -64,7 +64,7 @@ class ExtraAssertionsAndArMethodsTest < ActiveSupport::TestCase
     assert_path_exists Pathname.new(__FILE__)
     missing = "#{__FILE__}.nonexistent_path_check"
     refute_path_exists missing
-    assert_not_path_exists Pathname.new(missing)
+    refute_path_exists Pathname.new(missing)
     assert_raises(RuntimeError) { assert_path_exists missing }
     assert_raises(RuntimeError) { refute_path_exists __FILE__ }
   end

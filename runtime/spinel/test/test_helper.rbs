@@ -241,7 +241,6 @@ class TestBase
   def assert_not_same: (untyped exp, untyped act, ?String? msg) -> void
   def assert_path_exists: (untyped path, ?String? msg) -> void
   def refute_path_exists: (untyped path, ?String? msg) -> void
-  def assert_not_path_exists: (untyped path, ?String? msg) -> void
 
   # ---- Declared because an UNDECLARED body is not a free pass -----
   #

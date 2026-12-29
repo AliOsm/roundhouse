@@ -1616,7 +1616,6 @@ class TestBase
     return unless File.exist?(path.to_s)
     raise(msg || "Expected path '#{path}' to not exist")
   end
-  alias assert_not_path_exists refute_path_exists
 
   # ---- ActiveSupport::Testing::Assertions ------------------------
   #
