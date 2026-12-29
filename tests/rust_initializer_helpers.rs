@@ -1,4 +1,4 @@
-use roundhouse::{analyze::mutates_self, emit::rust, runtime_src::parse_library_with_rbs};
+use roundhouse::{emit::rust, runtime_src::parse_library_with_rbs};
 use std::process::Command;
 
 #[path = "support/scratch.rs"]
@@ -7,6 +7,16 @@ mod scratch;
 #[test]
 fn helpers_observe_the_same_receiver_throughout_initialize() {
     let source = br#"
+class Label
+  def initialize(text)
+    @text = text
+    remember
+  end
+  def remember
+    @size = @text.size
+    nil
+  end
+end
 class Bucket
   def initialize(owner, instance)
     @owner = owner
@@ -26,6 +36,12 @@ class Bucket
 end
 "#;
     let rbs = r#"
+class Label
+  @text: String
+  @size: Integer
+  def initialize: (String text) -> void
+  def remember: () -> void
+end
 class Bucket[T]
   @owner: T
   @count: Integer
@@ -36,14 +52,16 @@ class Bucket[T]
   def advance: () -> void
 end
 "#;
-    let mut classes = parse_library_with_rbs(source, rbs, "bucket.rb").unwrap();
-    mutates_self::propagate(&mut classes);
+    let classes = parse_library_with_rbs(source, rbs, "bucket.rb").unwrap();
     let mut rs = rust::emit_library_classes(&classes).unwrap();
     rs.push_str(
         r#"
 #[derive(Clone)]
 struct Owner(i64);
 fn main() {
+    let label = Label::new("hello");
+    assert_eq!(label.size, 5);
+    assert_eq!(label.text, "hello");
     let bucket = Bucket::new(Owner(7), 10);
     assert_eq!(bucket.owner.0, 7);
     assert_eq!(bucket.snapshot, 11);
