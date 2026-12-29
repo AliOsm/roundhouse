@@ -724,6 +724,28 @@ fn replace_route_reads(e: &mut Expr, locals: &[crate::ident::Symbol], literal: &
     e.node.for_each_child_mut(&mut |c| replace_route_reads(c, locals, literal));
 }
 
+/// Devise 5's FailureApp takes its status from `ActionDispatch::Response.try(:rack_status_code, status) || Rack::Utils.status_code(status)`:
+/// Rails' method only renames `:unprocessable_entity` or `:unprocessable_content` to the one the Rack knows without a warning, and
+/// `Rack::Utils.status_code` answers 422 for both here.
+pub(super) fn fold_devise_rack_status(app: &mut App) {
+    fn fold(e: &mut Expr) {
+        e.node.for_each_child_mut(&mut |c| fold(c));
+        if let ExprNode::BoolOp { op: crate::expr::BoolOpKind::Or, left, right, .. } = &*e.node
+            && let ExprNode::Send { recv: Some(r), method, args, block: None, .. } = &*left.node
+            && method.as_str() == "try"
+            && matches!(args.first().map(|a| &*a.node), Some(ExprNode::Lit { value: Literal::Sym { value } }) if value.as_str() == "rack_status_code")
+            && matches!(&*r.node, ExprNode::Const { path } if path.iter().map(|p| p.as_str()).filter(|p| !p.is_empty()).eq(["ActionDispatch", "Response"]))
+        {
+            *e = right.clone();
+        }
+    }
+    for lc in app.library_classes.iter_mut().filter(|c| c.name.0.as_str() == "Devise::FailureApp") {
+        for m in lc.methods_mut() {
+            fold(&mut m.body);
+        }
+    }
+}
+
 /// Devise's `rails/warden_compat.rb` reopens `Warden::Mixins::Common` after Warden has loaded (`devise.rb` requires
 /// warden first and `devise/rails` last), so its `request` (an `ActionDispatch::Request` over the env, whose params
 /// are Rails') and `reset_session!` are the ones Ruby keeps. The reopens are not held in load order, so Warden's own

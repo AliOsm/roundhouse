@@ -524,6 +524,10 @@ struct Eval<'a> {
     omitted: Vec<String>,
     /// The statements of a block `class_eval`d on the subject (Devise's Validatable's `validates_*`): the model's own body, after its includes.
     class_body: Vec<Expr>,
+    /// The variables read since it was last cleared (`fold_class_reads`), without their `@`s.
+    read: HashSet<String>,
+    /// The program's files, to ask what may write a value after boot.
+    sources: &'a [crate::span::SourceFile],
     index: std::rc::Rc<EvalIndex<'a>>,
 }
 
@@ -569,7 +573,7 @@ impl<'a> Eval<'a> {
             .flat_map(|m| index.by_class.get(m.0.as_str()).into_iter().flatten())
             .flat_map(|&ci| app.library_classes[ci].methods().map(|d| d.name.as_str().to_string()))
             .collect();
-        Eval { classes: &app.library_classes, concern_items: &app.concern_model_items, class_side_spans: &app.concern_class_side_spans, models: &app.models, macro_names, known, heap: Vec::new(), class_ivars: HashMap::default(), unsure: HashMap::default(), written: HashMap::default(), tick: 0, depth: 0, subject: None, inherited_side: Vec::new(), calls: Vec::new(), drawn: Vec::new(), cvars: HashMap::default(), router: RouterState::default(), facts: super::gem_hooks::Facts::of(app), consts: HashMap::default(), evaled: HashMap::default(), singleton_attrs: Vec::new(), passed_over: false, mixed_in: Vec::new(), ancestors: HashMap::default(), hooked: HashSet::default(), side_calls: Vec::new(), helper_methods: Vec::new(), evaled_by: HashSet::default(), omitted: Vec::new(), class_body: Vec::new(), index }
+        Eval { classes: &app.library_classes, concern_items: &app.concern_model_items, class_side_spans: &app.concern_class_side_spans, models: &app.models, macro_names, known, heap: Vec::new(), class_ivars: HashMap::default(), unsure: HashMap::default(), written: HashMap::default(), tick: 0, depth: 0, subject: None, inherited_side: Vec::new(), calls: Vec::new(), drawn: Vec::new(), cvars: HashMap::default(), router: RouterState::default(), facts: super::gem_hooks::Facts::of(app), consts: HashMap::default(), evaled: HashMap::default(), singleton_attrs: Vec::new(), passed_over: false, mixed_in: Vec::new(), ancestors: HashMap::default(), hooked: HashSet::default(), side_calls: Vec::new(), helper_methods: Vec::new(), evaled_by: HashSet::default(), omitted: Vec::new(), class_body: Vec::new(), read: HashSet::default(), sources: &[], index }
     }
 
     fn classes_named(&self, name: &str) -> impl DoubleEndedIterator<Item = &'a LibraryClass> + '_ {
@@ -740,9 +744,24 @@ impl<'a> Eval<'a> {
                     let Val::Class(target) = self.cvars.get(&("Devise".to_string(), cvar))? else {
                         return None;
                     };
+                    // Not a setter that only warns: devise's `Responder` defines `self.error_status=(*)` so for a `responders` without the setting,
+                    // in the `else` of a `respond_to?` not settled yet. Neither arm's setter writes Devise's own.
+                    let only_warns = |def: &MethodDef| {
+                        let body = match &*def.body.node {
+                            ExprNode::Seq { exprs } if exprs.len() == 1 => &exprs[0],
+                            _ => &def.body,
+                        };
+                        matches!(&*body.node, ExprNode::Send { recv: None, method, args, block: None, .. }
+                            if method.as_str() == "warn" && args.iter().all(|a| match &*a.node {
+                                ExprNode::Lit { .. } => true,
+                                ExprNode::StringInterp { parts } => parts.iter().all(|p| matches!(p, crate::expr::InterpPart::Text { .. })),
+                                _ => false,
+                            }))
+                            && self.lookup_in(target, "warn", MethodReceiver::Class, &mut HashSet::default()).is_none()
+                    };
                     if target == "Devise"
                         || self.answers_missing(target)
-                        || self.lookup_in(target, setter, MethodReceiver::Class, &mut HashSet::default()).is_some()
+                        || self.lookup_in(target, setter, MethodReceiver::Class, &mut HashSet::default()).is_some_and(|(def, _)| !only_warns(&def))
                     {
                         return None;
                     }
@@ -824,6 +843,7 @@ impl<'a> Eval<'a> {
         if matches!(this, Val::Router) && name == "scope" && self.drawn.len() > 1 {
             return Err("`@scope` read inside a routing block it records".into());
         }
+        self.read.insert(name.trim_start_matches('@').to_string());
         let Some(h) = Self::holder(this) else { return Ok(()) };
         let last_unsure = self.unsure.get(&h).into_iter().flatten().filter(|(p, _)| glob(p, &name)).map(|(_, t)| *t).max();
         let written = self.written.get(&(h, name.clone())).copied().unwrap_or(0);
@@ -1906,6 +1926,10 @@ impl<'a> Eval<'a> {
             ("to_sym", Val::Str(s) | Val::Sym(s), []) => Ok(Val::Sym(s.clone())),
             ("nil?", _, []) => Ok(Val::Bool(matches!(this, Val::Nil))),
             ("!", _, []) => Ok(Val::Bool(!this.truthy()?)),
+            ("min" | "max", Val::Range(lo, hi, exclusive), []) => {
+                let last = if *exclusive { hi - 1 } else { *hi };
+                Ok(if last < *lo { Val::Nil } else { Val::Int(if method == "min" { *lo } else { last }) })
+            }
             ("first", Val::Array(items), []) => Ok(items.first().cloned().unwrap_or(Val::Nil)),
             ("name", Val::Class(c), []) => Ok(Val::Str(c.clone())),
             ("is_a?" | "kind_of?", _, [Val::Class(c)]) => {
@@ -2805,18 +2829,25 @@ impl<'a> Eval<'a> {
     }
 
     /// A declaration's option that reads the class (`with: email_regexp`), as the value it reads when the block runs:
-    /// Rails reads it once, there, and the declaration keeps that value.
+    /// Rails reads it once, there, and the declaration keeps that value. A length bound's block (Devise 5's
+    /// `minimum: proc { password_length.min }`) Rails calls at each validation: its value, where nothing changes it after boot.
     fn fold_class_reads(&mut self, statement: &mut Expr, class: &str) {
         let ExprNode::Send { args, .. } = &mut *statement.node else { return };
         let Some(ExprNode::Hash { entries, .. }) = args.last_mut().map(|a| &mut *a.node) else { return };
-        for (_, value) in entries.iter_mut() {
-            if !matches!(&*value.node, ExprNode::Send { recv: None, args, block: None, .. } if args.is_empty()) {
+        for (key, value) in entries.iter_mut() {
+            let bound = matches!(&*key.node, ExprNode::Lit { value: Literal::Sym { value } } if matches!(value.as_str(), "minimum" | "maximum" | "is"))
+                && match &*value.node {
+                    ExprNode::Lambda { .. } => true,
+                    ExprNode::Send { recv: None, method, args, block: Some(_), .. } => args.is_empty() && matches!(method.as_str(), "proc" | "lambda"),
+                    _ => false,
+                };
+            if !bound && !matches!(&*value.node, ExprNode::Send { recv: None, args, block: None, .. } if args.is_empty()) {
                 continue;
             }
             // Not kept: a mattr reader's first read records its default, which would read as a write of the call's own.
             let kept = (self.cvars.clone(), self.written.clone(), self.unsure.clone(), self.evaled.clone(), self.singleton_attrs.clone(), self.mixed_in.clone(), self.passed_over);
             let mut frame = Frame { this: Val::Class(class.to_string()), locals: HashMap::default(), block: None, scope: Some(class.to_string()) };
-            let read = self.value(value, &mut frame);
+            let read = if bound { self.settled_bound(value, &mut frame) } else { self.value(value, &mut frame) };
             (self.cvars, self.written, self.unsure, self.evaled, self.singleton_attrs, self.mixed_in, self.passed_over) = kept;
             let Ok(read) = read else { continue };
             if !matches!(read, Val::Regex(..) | Val::Range(..) | Val::Int(_) | Val::Str(_) | Val::Sym(_) | Val::Bool(_)) {
@@ -2826,6 +2857,37 @@ impl<'a> Eval<'a> {
                 *value = written;
             }
         }
+    }
+
+    /// What a length bound's block answers at every validation.
+    fn settled_bound(&mut self, block: &Expr, frame: &mut Frame) -> Res<Val> {
+        let block = self.value(block, frame)?;
+        // Not one that takes the record.
+        if !matches!(&block, Val::Proc { params, rest: None, .. } if params.is_empty()) {
+            return Err("a bound asked of the record".into());
+        }
+        self.read.clear();
+        self.passed_over = false;
+        let bound = self.call_proc(&block, Vec::new(), frame)?;
+        if self.passed_over || !matches!(bound, Val::Int(_)) {
+            return Err("a bound that is not one Integer".into());
+        }
+        let changed = |name: &String| {
+            let ivar = Symbol::from(name.as_str());
+            let assigns = |m: &MethodDef| {
+                let mut hit = false;
+                visit(&m.body, &mut |e| hit |= matches!(&*e.node, ExprNode::Assign { target: LValue::Ivar { name }, .. } | ExprNode::OpAssign { target: LValue::Ivar { name }, .. } if *name == ivar));
+                // Not the setter itself: only a call of it writes.
+                hit && m.name.as_str().strip_suffix('=') != Some(name.as_str())
+            };
+            self.classes.iter().flat_map(|c| c.methods()).chain(self.models.iter().flat_map(|m| m.methods())).any(assigns)
+                // Not an initializer's write (`config.password_length = 8..72`): it ran before the bound was read.
+                || self.sources.iter().filter(|s| !s.path.contains("config/initializers/")).any(|s| super::class_macros::writes_through(&s.text, &[name], &format!("@@{name}"), &|_| false))
+        };
+        if self.read.iter().any(changed) {
+            return Err("a bound the program changes after boot".into());
+        }
+        Ok(bound)
     }
 
     fn set_ivar(&mut self, this: &Val, name: &str, v: Val) -> Res<()> {
@@ -4055,7 +4117,7 @@ pub(super) fn expand_load_time_definers(app: &mut App, sources: &[crate::span::S
 /// runs it as the class body loads; here it runs once, and the modules it includes take the call's
 /// place as the model's own `include`s, so the concern splice gives the model what they carry. A
 /// call that passed a statement over, or did anything but mix in, stays as it was.
-pub(super) fn expand_model_mixin_macros<V: Vfs + ?Sized>(vfs: &V, dir: &Path, gem_dirs: &[std::path::PathBuf], app: &mut App) {
+pub(super) fn expand_model_mixin_macros<V: Vfs + ?Sized>(vfs: &V, dir: &Path, gem_dirs: &[std::path::PathBuf], app: &mut App, sources: &[crate::span::SourceFile]) {
     let macros: Vec<(String, MethodDef)> = app
         .load_hook_extended_macros
         .iter()
@@ -4086,6 +4148,7 @@ pub(super) fn expand_model_mixin_macros<V: Vfs + ?Sized>(vfs: &V, dir: &Path, ge
     let shared_index = std::rc::Rc::new(EvalIndex::new(app));
     for root in roots {
         let mut eval = Eval::with_index(app, std::rc::Rc::clone(&shared_index));
+        eval.sources = sources;
         eval.ancestors = ancestors.clone();
         let replayed = eval.replay(&initializers, &root).is_ok();
         // Not what the replayed initializers mixed in or hooked: only the models' own doings are checked and written.

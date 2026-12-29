@@ -4287,7 +4287,7 @@ end
         app.concern_class_side_spans.insert(span);
     }
     // After the definers: a hook the macro runs reads what they define (Validatable's `email_regexp`).
-    super::configured_superclass::expand_model_mixin_macros(vfs, dir, &path_gems, &mut app);
+    super::configured_superclass::expand_model_mixin_macros(vfs, dir, &path_gems, &mut app, &sources);
     // Before the concern splices: they read `library_classes`, and this
     // turns `Current`'s metaprogrammed surface into real methods first.
     super::current_attributes::lower_current_attributes(&mut app);
