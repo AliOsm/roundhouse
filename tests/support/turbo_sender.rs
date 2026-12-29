@@ -8,6 +8,13 @@ pub fn overlay() -> emit_and_run::Overlay {
         .write(
             "app/services/sender.rb",
             r##"class Sender
+  def self.award(badge)
+    badge.broadcast_replace
+    badge.broadcast_remove_to "b"
+    badge.broadcast_append_to badge, :shelf
+    badge.broadcast_update_to "b", target: [badge, :edit], html: "e"
+  end
+
   def self.render(article)
     article.broadcast_render_to "r", partial: "notes/frag", locals: { mark: "?" }
   end
@@ -32,6 +39,11 @@ pub fn overlay() -> emit_and_run::Overlay {
 end
 "##,
         )
+        .write(
+            "app/models/badge.rb",
+            "class Badge\n  include ActiveModel::Model\n  include Turbo::Broadcastable\n\n  attr_accessor :id, :name\n\n  def to_param\n    \"badge:#{id}\"\n  end\n\n  def to_partial_path\n    \"badges/badge\"\n  end\nend\n",
+        )
+        .write("app/views/badges/_badge.html.erb", "<b><%= badge.name %></b>\n")
         .write("app/views/notes/_line.html.erb", "<i><%= article.title %><%= mark %></i>\n")
         .write("app/views/notes/_frag.turbo_stream.erb", "<%= turbo_stream.remove article %><b><%= mark %></b>\n")
         .write(
@@ -65,6 +77,21 @@ end
 class SenderTest < ActionCable::Channel::TestCase
   include ActiveJob::TestHelper
   include Turbo::Broadcastable::TestHelper
+
+  test "a class that is no record" do
+    Sender.award(Badge.new(id: 3, name: "gold"))
+    Sender.award(Badge.new(name: "new"))
+    assert_equal [%(<turbo-stream action="replace" target="badge_3"><template><b>gold</b>\n</template></turbo-stream>)],
+      broadcasts("badge:3").map { |sent| JSON.parse(sent) }
+    assert_equal [%(<turbo-stream action="append" target="badges"><template><b>gold</b>\n</template></turbo-stream>)],
+      broadcasts("badge:3:shelf").map { |sent| JSON.parse(sent) }
+    assert_equal [
+      %(<turbo-stream action="remove" target="badge_3"></turbo-stream>),
+      %(<turbo-stream action="update" target="edit_badge_3"><template>e</template></turbo-stream>),
+      %(<turbo-stream action="remove" target="new_badge"></turbo-stream>),
+      %(<turbo-stream action="update" target="edit_badge"><template>e</template></turbo-stream>)
+    ], broadcasts("b").map { |sent| JSON.parse(sent) }
+  end
 
   test "the elements a rendered stream holds" do
     article = articles(:one)

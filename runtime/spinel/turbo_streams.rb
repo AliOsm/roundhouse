@@ -63,6 +63,10 @@ require_relative "action_cable"
 require_relative "broadcasts"
 
 module Turbo
+  # What a class includes: on Spinel its calls are written out (`lower::broadcast_calls::records`), so it holds none.
+  module Broadcastable
+  end
+
   module Streams
     module StreamName
       # turbo-rails' `signed_stream_verifier` is an ordinary

@@ -253,7 +253,7 @@ impl Records<'_> {
         let stream = if call.to {
             stream_name(&positional.iter().map(|s| self.streamable(s, owner)).collect::<Option<Vec<_>>>()?)
         } else {
-            stream_name(&[Streamable::Record { record: record.clone() }])
+            stream_name(&[named(model, &record)?])
         };
         let mut written = self.written(&call, model, &record, stream, given_action, options, span)?;
         // A refresh asks for its own job.
@@ -317,7 +317,7 @@ impl Records<'_> {
             }
             (Some(_), Some(_)) => return None,
             (None, None) => match call.action {
-                "replace" | "update" | "remove" => shared::runtime_dom_id(record.clone(), None, span),
+                "replace" | "update" | "remove" => element_id(model, record, None, span),
                 "append" | "prepend" | "action" => lit_str(&target_default(model), span),
                 _ => return None,
             },
@@ -354,7 +354,7 @@ impl Records<'_> {
                 ExprNode::Lit { value: Literal::Str { value } } if value.contains('/') => value.clone(),
                 _ => return None,
             },
-            None if model.methods().any(|m| m.name.as_str() == "to_partial_path") => return None,
+            None if model.methods().any(|m| m.name.as_str() == "to_partial_path") => written_path(model)?,
             None => {
                 let mut dirs: Vec<String> = name.split("::").map(snake_case).collect();
                 *dirs.last_mut()? = crate::naming::pluralize_snake(demodulize(name));
@@ -392,12 +392,11 @@ impl Records<'_> {
         }
         if let ExprNode::Array { elements, .. } = &*value.node {
             let [of, prefix] = elements.as_slice() else { return None };
-            self.named_record(of, model, record)?;
-            let prefix = Symbol::from(literal(prefix)?);
-            return Some(shared::runtime_dom_id(of.clone(), Some(Expr::new(span, ExprNode::Lit { value: Literal::Sym { value: prefix } })), span));
+            let named = self.named_record(of, model, record)?;
+            return Some(element_id(named, of, Some(&literal(prefix)?), span));
         }
-        if self.named_record(&value, model, record).is_some() {
-            return Some(shared::runtime_dom_id(value, None, span));
+        if let Some(named) = self.named_record(&value, model, record) {
+            return Some(element_id(named, &value, None, span));
         }
         let value = text(value)?;
         let helpers = Expr::new(span, ExprNode::Const { path: vec![Symbol::from("ActionView"), Symbol::from("ViewHelpers")] });
@@ -406,13 +405,12 @@ impl Records<'_> {
         Some(escaped)
     }
 
-    fn named_record(&self, e: &Expr, model: &Model, record: &Expr) -> Option<()> {
+    fn named_record<'m>(&'m self, e: &Expr, model: &'m Model, record: &Expr) -> Option<&'m Model> {
         if matches!((&*e.node, &*record.node), (ExprNode::SelfRef, ExprNode::SelfRef)) {
-            return Some(());
+            return Some(model);
         }
-        let _ = model;
         // Not one that may be nil: turbo-rails writes no target for it.
-        (matches!(e.ty, Some(Ty::Class { .. })) && self.model_of(e).is_some()).then_some(())
+        self.model_of(e).filter(|_| matches!(e.ty, Some(Ty::Class { .. })))
     }
 
     fn streamable(&self, e: &Expr, owner: Option<&Model>) -> Option<Streamable> {
@@ -421,12 +419,12 @@ impl Records<'_> {
             return (!text.trim().is_empty()).then_some(Streamable::Literal(text));
         }
         if matches!(&*e.node, ExprNode::SelfRef) {
-            return owner.map(|_| Streamable::Record { record: e.clone() });
+            return named(owner?, e);
         }
         if let Some(Ty::Class { .. }) = &e.ty
-            && self.model_of(e).is_some()
+            && let Some(model) = self.model_of(e)
         {
-            return Some(Streamable::Record { record: e.clone() });
+            return named(model, e);
         }
         if let (ExprNode::Send { recv: None, method, args, block: None, .. }, Some(owner)) = (&*e.node, owner)
             && args.is_empty()
@@ -441,6 +439,66 @@ impl Records<'_> {
             }
             _ => None,
         }
+    }
+}
+
+/// A class of the app's own that includes `ActiveModel::Model`: no row, so no GlobalID, and its key is its `id`.
+fn rowless(model: &Model) -> bool {
+    model.parent.is_none()
+}
+
+fn read(record: &Expr, method: &str) -> Expr {
+    Expr::new(
+        record.span,
+        ExprNode::Send { recv: Some(record.clone()), method: Symbol::from(method), args: Vec::new(), block: None, parenthesized: false },
+    )
+}
+
+/// `record.to_gid_param || record.to_param`, as turbo-rails names a stream.
+fn named(model: &Model, record: &Expr) -> Option<Streamable> {
+    if !rowless(model) {
+        return Some(Streamable::Record { record: record.clone() });
+    }
+    // Not `ActiveModel::Conversion`'s own, which has none until `persisted?` is the app's too.
+    model.methods().any(|m| m.name.as_str() == "to_param").then(|| Streamable::Text { value: read(record, "to_param") })
+}
+
+fn element_id(model: &Model, record: &Expr, prefix: Option<&str>, span: Span) -> Expr {
+    if !rowless(model) {
+        let prefix = prefix.map(|p| Expr::new(span, ExprNode::Lit { value: Literal::Sym { value: Symbol::from(p) } }));
+        return shared::runtime_dom_id(record.clone(), prefix, span);
+    }
+    let element = crate::naming::underscore(model.name.0.as_str()).replace('/', "_");
+    let mut keyed = Expr::new(
+        span,
+        ExprNode::StringInterp {
+            parts: vec![
+                InterpPart::Text { value: prefix.map_or(format!("{element}_"), |p| format!("{p}_{element}_")) },
+                InterpPart::Expr { expr: read(record, "id") },
+            ],
+        },
+    );
+    keyed.ty = Some(Ty::Str);
+    let mut cond = read(&read(record, "id"), "nil?");
+    cond.ty = Some(Ty::Bool);
+    let mut id = Expr::new(
+        span,
+        ExprNode::If { cond, then_branch: lit_str(&format!("{}_{element}", prefix.unwrap_or("new")), span), else_branch: keyed },
+    );
+    id.ty = Some(Ty::Str);
+    id
+}
+
+/// The path a model's own `to_partial_path` writes out.
+fn written_path(model: &Model) -> Option<String> {
+    let mut body = &model.methods().find(|m| m.name.as_str() == "to_partial_path")?.body;
+    while let ExprNode::Seq { exprs } = &*body.node {
+        let [only] = exprs.as_slice() else { return None };
+        body = only;
+    }
+    match &*body.node {
+        ExprNode::Lit { value: Literal::Str { value } } if value.contains('/') => Some(value.clone()),
+        _ => None,
     }
 }
 
