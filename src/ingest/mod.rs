@@ -238,6 +238,7 @@ pub mod sources;
 pub mod spec;
 pub mod type_ascription;
 pub mod sql_functions;
+mod partial_name_locals;
 mod select_aliases;
 pub mod structure_sql;
 pub mod survey;

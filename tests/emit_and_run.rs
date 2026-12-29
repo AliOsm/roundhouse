@@ -519,6 +519,10 @@ mod params_write_values_app;
 mod attribute_defaults;
 #[path = "support/attribute_defaults_app.rs"]
 mod attribute_defaults_app;
+#[path = "emit_and_run/partial_name_local.rs"]
+mod partial_name_local;
+#[path = "support/partial_name_local_app.rs"]
+mod partial_name_local_app;
 #[path = "emit_and_run/association_string_options.rs"]
 mod association_string_options;
 #[path = "support/association_string_options_app.rs"]
