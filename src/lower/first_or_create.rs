@@ -52,8 +52,6 @@ struct CreationModel {
     deferred_hook: bool,
 }
 
-/// Whether a model has an initialization callback, whether its own `initialize` or an inherited hook keeps `new` from
-/// deferring it, and whether the model itself declares one.
 fn hook_flags(app: &App, model: &crate::dialect::Model) -> (bool, bool, bool) {
     let initialization_hook = std::iter::successors(Some(model), |model| {
         model.parent.as_ref().and_then(|parent| app.models.iter().find(|m| &m.name == parent))

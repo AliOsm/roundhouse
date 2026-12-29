@@ -16,11 +16,13 @@
 //! the bang form's raise-unless-save).
 //!
 //! Runs on the post-analyze hook (`apply_post_analyze_lowerings`) so
-//! every target consumes the inlined form. A `create`/`create!` whose
-//! block isn't the single-param lambda shape stays put and joins the
-//! residue ledger: the blockless runtime factory would silently ignore
-//! the block (Ruby doesn't fault an unused block), which is a behavior
-//! change worth a name, not a silence.
+//! every target consumes the inlined form, and a model's `new`/`build`
+//! with a block too. On the Ruby family a block that cannot be inlined
+//! (it leaves early, rebinds its parameter, is a proc) runs through
+//! `tap`. What is left stays put and joins the residue ledger: the
+//! blockless runtime factory would silently ignore the block (Ruby
+//! doesn't fault an unused block), which is a behavior change worth a
+//! name, not a silence.
 
 use crate::app::App;
 use crate::diagnostic::Diagnostic;
@@ -36,7 +38,6 @@ pub fn apply_create_block_inline(app: &mut App) -> Vec<Diagnostic> {
     apply_create_block_inline_for(app, true)
 }
 
-/// `tap`: the target runs `record.tap { … }`, for the blocks that cannot be inlined.
 pub(crate) fn apply_create_block_inline_for(app: &mut App, tap: bool) -> Vec<Diagnostic> {
     let mut diags = Vec::new();
     let mut deferred = super::first_or_create::deferring_models(app);
@@ -178,10 +179,8 @@ struct Cx<'a> {
     non_model_classes: &'a crate::det::HashSet<crate::ident::ClassId>,
     adder: &'a dyn Fn(&Expr) -> Option<(Expr, String)>,
     unknown: &'a dyn Fn(&Expr) -> bool,
-    /// The models whose initialization callbacks `new(attrs, true)` leaves to the caller.
     deferred: &'a crate::det::HashSet<crate::ident::ClassId>,
     tap: bool,
-    /// How often the whole body names each local.
     names: &'a crate::det::HashMap<Symbol, usize>,
 }
 
@@ -195,7 +194,6 @@ fn local_name_counts(body: &Expr) -> crate::det::HashMap<Symbol, usize> {
     counts
 }
 
-/// The block as a statement over a local that holds the record: the local, and the statement.
 fn block_over_record(call: &Expr, block: &Expr, cx: &Cx<'_>) -> Result<(Symbol, Expr), &'static str> {
     let fresh = Symbol::from(format!("__record_{}", call.span.start));
     if let ExprNode::Lambda { params, rest_param: None, extra_params, block_param: None, block_locals, body, .. } = &*block.node
@@ -224,7 +222,7 @@ fn block_over_record(call: &Expr, block: &Expr, cx: &Cx<'_>) -> Result<(Symbol, 
         }
     }
     if !cx.tap {
-        return Err("block is not a single-param lambda");
+        return Err("this target cannot run a block of this form over the record");
     }
     if matches!(&*block.node, ExprNode::Lambda { body, .. } if breaks(body)) {
         return Err("the block breaks out of the call");
@@ -251,7 +249,6 @@ fn breaks(body: &Expr) -> bool {
     outside_lambdas(body, &|n| matches!(n, ExprNode::Break { .. }))
 }
 
-/// Whether the block gives its parameter another value: the record saved is still the one it was handed.
 fn rebinds(body: &Expr, name: &Symbol) -> bool {
     use crate::expr::LValue;
     let is = |t: &LValue| matches!(t, LValue::Var { name: n, .. } if n == name);
@@ -264,7 +261,6 @@ fn rebinds(body: &Expr, name: &Symbol) -> bool {
     found
 }
 
-/// `from` as `to`, but not in a nested block whose own parameter is `from`.
 fn rename_read(e: &mut Expr, from: &Symbol, to: &Symbol) {
     match &mut *e.node {
         ExprNode::Lambda { params, rest_param, extra_params, block_param, block_locals, .. }
