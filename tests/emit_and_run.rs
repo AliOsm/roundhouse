@@ -5,6 +5,10 @@
 //! disagree: `check` is clean and the emitted program fails. Each is a
 //! complete statement of the fix: make it pass and drop the `#[ignore]`.
 
+#[path = "support/route_params_app.rs"]
+mod route_params_app;
+#[path = "emit_and_run/route_params.rs"]
+mod route_params;
 #[path = "support/data_record_siblings.rs"]
 mod data_record_siblings_contract;
 #[path = "support/render_strings_app.rs"]
