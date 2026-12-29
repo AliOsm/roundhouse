@@ -357,6 +357,7 @@ module ActiveRecord
       return :binary if declared.start_with?("blob", "bytea")
       return :jsonb if declared.start_with?("jsonb")
       return :json if declared.start_with?("json")
+      return :hstore if declared == "hstore" || declared.end_with?(".hstore")
       return :uuid if declared.start_with?("uuid")
       :text
     end
@@ -1004,6 +1005,11 @@ module ActiveRecord
     end
 
     def self.schema_json_coder_columns
+      []
+    end
+
+    # The enums over an integer column.
+    def self.schema_integer_enum_columns
       []
     end
 
@@ -2822,18 +2828,19 @@ module ActiveRecord
     # gives a column, as a record's save would store it. A model with a
     # stored PostgreSQL array column overrides this to encode that
     # column's Array (`ArrayColumn.dump`: JSON on SQLite, the array
-    # literal on PostgreSQL); every other value, an Array into a json
-    # column included, is written as given.
+    # literal on PostgreSQL), and one with an hstore column that column's
+    # Hash; every other value, an Array into a json column included, is
+    # written as given.
     def self.encode_written(column, value)
       value
     end
 
-    # One value of a bulk write as SQL: an Array through `encode_written`
+    # One value of a bulk write as SQL: an Array or a Hash through `encode_written`
     # first, SQL (`Arel.sql`) as given, any other through the column's
     # type and the adapter's quoting.
     def self._written_sql(column, value)
       return value.to_s if value.is_a?(Arel::Nodes::SqlLiteral)
-      value = encode_written(column, value) if value.is_a?(Array)
+      value = encode_written(column, value) if value.is_a?(Array) || value.is_a?(Hash)
       scale = schema_decimal_scales[column.to_sym]
       return ActiveRecord.adapter.escape_value(ActiveSupport.cast_decimal_to_scale(value, scale)) unless scale.nil? || value.nil?
       return _written_text_sql(column.to_sym, value) if value.is_a?(String)
@@ -2841,9 +2848,11 @@ module ActiveRecord
     end
 
     # A value that is not text as the column's type casts it: 3.9 is 3 for an integer, 5 true for a boolean, a time its
-    # day for a date. A record stays itself (its key is written), and so does what a json column encodes.
+    # day for a date. A record stays itself (its key is written), and so does what a json column encodes. An integer
+    # column, an enum's or one `attribute` declares included, has nil for a Hash.
     def self._cast_written(column, value)
       return value if value.nil? || value.is_a?(Base)
+      return nil if value.is_a?(Hash) && schema_column_types[column] == :integer
       if schema_enum_columns.include?(column)
         return value.is_a?(Symbol) ? _enum_where_value(column.to_s, value) : value
       end
@@ -3186,6 +3195,12 @@ module ActiveRecord
     # Save `record`, created through this record's has_many `name`, and
     # answer whether it was. A model with a has_many `through:` a join
     # answers it (generated): that list saves the join's row too.
+    # A record built through this owner's has_many `name` and not saved: a model whose association runs callbacks on an add
+    # overrides it.
+    def _add_in_list(_name, _record)
+      nil
+    end
+
     def _save_in_list(name, record, bang)
       record.save! if bang
       bang || record.save
@@ -3618,6 +3633,7 @@ module ActiveRecord
       end
       @__before_last_save = previous
       @__last_saved_attributes = _attributes_snapshot
+      _reread_held_columns
       _clear_lazy_dirty
       @__touched_updated_at = nil
       @__unloaded_writes = nil
@@ -3735,6 +3751,11 @@ module ActiveRecord
 
     # A model with a JSON column defines its own; an update reaches it through `attributes`, which Dirty reads.
     def _settle_held_columns
+      nil
+    end
+
+    # A model with an hstore column defines its own: once saved, a value set in place reads as the row has it.
+    def _reread_held_columns
       nil
     end
 

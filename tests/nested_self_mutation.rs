@@ -48,7 +48,7 @@ class Counter
 end
 "#;
     let classes = parse_library_with_rbs(source, rbs, "counter.rb").unwrap();
-    let writes = mutates_self::self_mutating(&classes[0].methods);
+    let writes = mutates_self::self_mutating(classes[0].methods());
     for method in ["bump", "record", "bump_all", "reset_all", "label", "nested"] {
         assert!(writes.contains(method), "missed {method} in {writes:?}");
     }

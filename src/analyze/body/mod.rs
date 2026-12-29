@@ -362,6 +362,13 @@ pub struct ClassInfo {
     pub delegating_class_methods: crate::det::HashSet<Symbol>,
     /// Source instance overrides that still reach an inherited implementation.
     pub delegating_instance_methods: crate::det::HashSet<Symbol>,
+    /// Instance methods whose signature still carries an ingest-flattened keyword
+    /// parameter (`Param::from_keyword`), so `normalize_trailing_kwargs` must
+    /// not rewrite trailing `k: v` calls into a positional Hash literal.
+    pub from_keyword_instance_methods: crate::det::HashSet<Symbol>,
+    /// Class methods whose signature still carries an ingest-flattened keyword
+    /// parameter (`Param::from_keyword`).
+    pub from_keyword_class_methods: crate::det::HashSet<Symbol>,
     /// Source supplies an initializer body without delegating to `super`.
     pub implements_initializer: bool,
     /// Which of `class_methods` had their return type inferred FROM a
@@ -476,6 +483,11 @@ pub struct ClassInfo {
     /// lookup (the lexical scope, then the ancestors), never by its last
     /// segment alone.
     pub app_declared: bool,
+    /// Declared inside a test file or test support file (`TestModule::inner_classes`),
+    /// such as a `Struct.new(...)` or `Data.define(...)` helper class. Kept distinct
+    /// from `app_declared` so `respond_to?` folding still treats test classes as open,
+    /// while constant resolution recognizes them as defined classes.
+    pub test_declared: bool,
     pub positional_struct: bool,
     pub keyword_struct: bool,
 }
@@ -2656,7 +2668,7 @@ impl<'a> BodyTyper<'a> {
                         match value {
                             Some(ty) => ty,
                             // Not left unknown: ingest turned `Result = Struct.new(…)` into the class it defines.
-                            None if self.classes().get(&id).is_some_and(|c| c.app_declared) => {
+                            None if self.classes().get(&id).is_some_and(|c| c.app_declared || c.test_declared) => {
                                 expr.decisions |= crate::expr::RESOLVED_CLASS_REF;
                                 Ty::Class { id, args: vec![].into() }
                             }
@@ -4236,6 +4248,31 @@ impl<'a> BodyTyper<'a> {
                     }
                 {
                     return ty.clone();
+                }
+                // Not the plain "unknown method", which another arm may answer: the rows' updates are lowered to attribute writes, past the model's own.
+                if self.inquirers.is_some()
+                    && block.is_none()
+                    && let Some(Ty::Relation { of }) = recv_ty.as_ref()
+                    && matches!(method.as_str(), "update" | "update!")
+                {
+                    const OWN: &str = "update on a relation";
+                    if matches!(crate::expr::ExprCold::diagnostic(&expr.cold), Some(crate::diagnostic::DiagnosticKind::Unsupported { construct, .. }) if construct.as_str() == OWN) {
+                        crate::expr::ExprCold::set_diagnostic(&mut expr.cold, None);
+                    }
+                    let why = if self.defines_update(of, 0) {
+                        Some("which defines its own")
+                    } else if crate::lower::relation_update::attributes(method, args).is_none() {
+                        Some("given something else than attributes written out under Symbol keys")
+                    } else {
+                        None
+                    };
+                    if let Some(why) = why {
+                        crate::expr::ExprCold::set_diagnostic(&mut expr.cold, Some(crate::diagnostic::DiagnosticKind::Unsupported {
+                            target: None,
+                            construct: Symbol::from(OWN),
+                            detail: format!("`{}` on a relation of `{}`, {why}", method.as_str(), of.0.as_str()),
+                        }));
+                    }
                 }
                 if let (Some(receiver), Some(materialized)) = (recv.as_ref(), self.materialized_associations)
                     && let Some(columns) = super::assoc_pluck::reader_columns(receiver, method, args, block.as_ref(), materialized)

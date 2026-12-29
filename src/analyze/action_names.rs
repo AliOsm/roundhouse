@@ -168,7 +168,7 @@ impl<'a> Constants<'a> {
             others.extend(super::extract_controller_const_assignments(&c.body).keys().map(|n| format!("{}::{}", c.name.0.as_str(), n.as_str())));
         }
         for lc in &app.library_classes {
-            others.extend(lc.constants().map(|(n, _)| format!("{}::{}", lc.name.0.as_str(), n.as_str())));
+            others.extend(lc.constants_by_full_name().map(|(name, _)| name));
             if lc.origin.is_none() {
                 classes.insert(lc.name.0.as_str());
                 above.entry(lc.name.0.as_str()).or_default().extend(lc.parent.iter().chain(lc.includes()).map(|p| p.0.as_str()));
@@ -596,7 +596,7 @@ pub(crate) fn const_gets_as_constantize(app: &mut App, known: &HashMap<ClassId, 
     if settled.values().any(Option::is_some) {
         let modules: HashSet<ClassId> = app.concern_spliced_actions.values().flat_map(|m| m.values().cloned()).collect();
         app.controllers.iter_mut().flat_map(|c| c.actions_mut()).for_each(|a| rewrite(&mut a.body, &settled));
-        app.library_classes.iter_mut().filter(|lc| modules.contains(&lc.name)).flat_map(|lc| &mut lc.methods).for_each(|m| rewrite(&mut m.body, &settled));
+        app.library_classes.iter_mut().filter(|lc| modules.contains(&lc.name)).flat_map(|lc| lc.methods_mut()).for_each(|m| rewrite(&mut m.body, &settled));
     }
 }
 

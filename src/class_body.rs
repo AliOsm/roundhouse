@@ -7,15 +7,15 @@
 //! it ran in place of its call. A model's is read off its body ([`of_model`]).
 //!
 //! The list holds the statements itself, and no other list does: the class's
-//! constants ([`ClassBody::constants`]), its own `@x` and `@@x` writes
-//! ([`ClassBody::variables`]), its calls ([`ClassBody::calls`]) and its
-//! includes ([`ClassBody::includes`]). Only its methods it points at by span.
-//! A pass that drops one of those has nothing to keep in step, as it is not
-//! asked for.
+//! methods ([`ClassBody::methods`]), its constants ([`ClassBody::constants`]),
+//! its own `@x` and `@@x` writes ([`ClassBody::variables`]), its calls
+//! ([`ClassBody::calls`]) and its includes ([`ClassBody::includes`]). A pass
+//! that drops one of those has nothing to keep in step, as it is not asked for.
 
 use serde::{Deserialize, Serialize};
 
-use crate::dialect::{Include, Model, ModelBodyItem};
+use crate::det::HashMap;
+use crate::dialect::{Include, MethodDef, Model, ModelBodyItem};
 use crate::expr::{Expr, ExprNode, LValue, Literal, MacroStep};
 use crate::ident::Symbol;
 use crate::span::{FileId, Span};
@@ -37,6 +37,11 @@ pub struct BodyStatement {
 pub enum BodyItem {
     /// A constant's name and its value, held here and nowhere else.
     Constant((Symbol, Expr)),
+    /// The same of a top-level constant, which the class only hosts: the file
+    /// wrote it outside any class, or in the block of a file-level
+    /// `Data.define`, whose lexical scope is the top level. The class's own of
+    /// the same name is another constant, which code in the class finds first.
+    TopLevelConstant((Symbol, Expr)),
     /// A write to the class object's `@x` or to `@@x`. Held here and nowhere
     /// else.
     Variable(Expr),
@@ -48,9 +53,12 @@ pub enum BodyItem {
     Call(Expr),
     /// One module an `include` took, held here and nowhere else.
     Include(Include),
-    /// A method, by its name, which another list of the class holds. It may be
-    /// written in a Concern or a macro. A statement being walked is one too,
-    /// until the list takes it in.
+    /// A method, held here and nowhere else. The step is that of the macro
+    /// call that defined it, whose index counts the statements ahead of it:
+    /// such a method stands where the list has it, whatever its span says.
+    Method(Box<MethodDef>, Option<MacroStep>),
+    /// Where a method or a statement being walked is, until the list takes it
+    /// in. A method may be written in a Concern or a macro.
     Listed {
         span: Span,
         /// The macro call that ran it (`ExprCold::macro_step`): two calls run
@@ -77,17 +85,18 @@ impl BodyStatement {
     /// Where it is written.
     pub fn span(&self) -> Span {
         match &self.item {
-            BodyItem::Constant((_, expr)) | BodyItem::Variable(expr) | BodyItem::Call(expr) => expr.span,
+            BodyItem::Constant((_, expr)) | BodyItem::TopLevelConstant((_, expr)) | BodyItem::Variable(expr) | BodyItem::Call(expr) => expr.span,
             BodyItem::Include(include) => include.span,
+            BodyItem::Method(method, _) => method.name_span,
             BodyItem::Listed { span, .. } | BodyItem::Dropped { span, .. } => *span,
         }
     }
 
     pub fn step(&self) -> Option<MacroStep> {
         match &self.item {
-            BodyItem::Constant((_, expr)) | BodyItem::Variable(expr) | BodyItem::Call(expr) => expr.cold().macro_step,
+            BodyItem::Constant((_, expr)) | BodyItem::TopLevelConstant((_, expr)) | BodyItem::Variable(expr) | BodyItem::Call(expr) => expr.cold().macro_step,
             BodyItem::Include(_) => None,
-            BodyItem::Listed { step, .. } | BodyItem::Dropped { step, .. } => *step,
+            BodyItem::Method(_, step) | BodyItem::Listed { step, .. } | BodyItem::Dropped { step, .. } => *step,
         }
     }
 
@@ -107,9 +116,42 @@ impl BodyStatement {
 
     fn constant(&self) -> Option<&(Symbol, Expr)> {
         match &self.item {
-            BodyItem::Constant(constant) => Some(constant),
+            BodyItem::Constant(constant) | BodyItem::TopLevelConstant(constant) => Some(constant),
             _ => None,
         }
+    }
+
+    pub(crate) fn method(&self) -> Option<&MethodDef> {
+        match &self.item {
+            BodyItem::Method(method, _) => Some(method),
+            _ => None,
+        }
+    }
+
+    fn method_mut(&mut self) -> Option<&mut MethodDef> {
+        match &mut self.item {
+            BodyItem::Method(method, _) => Some(method),
+            _ => None,
+        }
+    }
+
+    /// A method a pass made has no place a span could name.
+    fn is_generated_method(&self) -> bool {
+        self.method().is_some_and(|method| is_generated(method.name_span))
+    }
+
+    /// Takes a method out and leaves its place; false when no span names it, and the entry is to go.
+    fn vacate(&mut self) -> Option<MethodDef> {
+        let (span, step) = (self.method()?.name_span, self.step());
+        match std::mem::replace(&mut self.item, BodyItem::Listed { span, step }) {
+            BodyItem::Method(method, _) => Some(*method),
+            _ => unreachable!("checked above"),
+        }
+    }
+
+    /// The place a method left that no span names.
+    fn is_vacated(&self) -> bool {
+        matches!(self.item, BodyItem::Listed { span, .. } if is_generated(span))
     }
 
     fn include(&self) -> Option<&Include> {
@@ -155,15 +197,30 @@ impl ClassBody {
         }
     }
 
-    /// `run`, which the call at `index` of [`ClassBody::calls`] made, in place
-    /// of the call. By index, as several calls may be written at one place.
-    pub fn replace_call(&mut self, index: usize, run: Vec<BodyStatement>) {
-        let found = self.0.iter().enumerate().filter(|(_, s)| s.call().is_some()).nth(index);
-        let Some((i, call)) = found.map(|(i, s)| (i, s.span())) else { return };
-        // A call a Concern's block made runs where the block does.
-        let there = self.0[i].at;
-        let moved = |s: BodyStatement| if there == call.start { s } else { BodyStatement { at: there, ..s } };
-        self.0.splice(i..=i, run.into_iter().map(moved));
+    /// Puts what calls ran in place of them: `ran` has it by the call's index
+    /// in [`ClassBody::calls`]. Of a call that ran nothing, the place stays.
+    pub fn replace_calls(&mut self, mut ran: HashMap<usize, Vec<BodyStatement>>) {
+        let mut index = 0;
+        for mut statement in std::mem::take(&mut self.0) {
+            let Some(call) = statement.call().map(|call| call.span) else {
+                self.0.push(statement);
+                continue;
+            };
+            let run = ran.remove(&index);
+            index += 1;
+            match run {
+                None => self.0.push(statement),
+                Some(run) if run.is_empty() => {
+                    statement.item = BodyItem::Dropped { span: call, step: statement.step() };
+                    self.0.push(statement);
+                }
+                Some(run) => {
+                    // A call a Concern's block made runs where the block does.
+                    let there = statement.at;
+                    self.0.extend(run.into_iter().map(|s| if there == call.start { s } else { BodyStatement { at: there, ..s } }));
+                }
+            }
+        }
     }
 
     /// The class's own constants and methods and what a pass dropped, in run
@@ -171,8 +228,123 @@ impl ClassBody {
     pub fn own_spans(&self) -> impl Iterator<Item = Span> {
         self.0
             .iter()
-            .filter(|s| (s.is_position() || s.constant().is_some()) && s.step().is_none() && s.at == s.span().start)
+            .filter(|s| s.is_position() || s.constant().is_some() || s.method().is_some())
+            .filter(|s| s.step().is_none() && s.at == s.span().start)
             .map(BodyStatement::span)
+    }
+
+    /// The class's methods, in run order.
+    pub fn methods(&self) -> impl DoubleEndedIterator<Item = &MethodDef> + Clone {
+        self.0.iter().filter_map(BodyStatement::method)
+    }
+
+    pub fn methods_mut(&mut self) -> impl DoubleEndedIterator<Item = &mut MethodDef> {
+        self.0.iter_mut().filter_map(BodyStatement::method_mut)
+    }
+
+    /// The body of each method, then the value of each constant.
+    pub fn bodies_mut(&mut self) -> impl Iterator<Item = &mut Expr> {
+        let (mut methods, mut constants) = (Vec::new(), Vec::new());
+        for statement in &mut self.0 {
+            match &mut statement.item {
+                BodyItem::Method(method, _) => methods.push(&mut method.body),
+                BodyItem::Constant((_, value)) | BodyItem::TopLevelConstant((_, value)) => constants.push(value),
+                _ => {}
+            }
+        }
+        methods.into_iter().chain(constants)
+    }
+
+    /// Takes in a method, in the place the list has for it. A written one with no place goes where its offset
+    /// says, but never ahead of an earlier definition of its name, which it replaces. A generated one is after all
+    /// that ran, and so is a copy of a method the class has (`extend self`): [`RunOrder::place`] finds the first
+    /// by their span.
+    ///
+    /// Placing by offset keeps what `RunOrder::place` answered when methods had a list of their own. It goes with
+    /// the other span matching (step 8 of #3156); a pass that knows where its method runs should list it there.
+    pub fn add_method(&mut self, method: MethodDef) {
+        let span = method.name_span;
+        let written = !is_generated(span);
+        // A copy takes no listed place, or it could get ahead of the copies of earlier `def`s.
+        let copy = self.methods().any(|m| m.name_span == span && m.name == method.name);
+        if written && !copy {
+            let listed = |s: &BodyStatement| matches!(s.item, BodyItem::Listed { .. }) && s.span() == span;
+            if let Some(mut i) = self.0.iter().position(listed) {
+                // A generated one of its name that was added first (a Struct's reader) is what it replaces, so that goes
+                // ahead of it.
+                let replaced = |s: &BodyStatement| {
+                    s.is_generated_method() && s.method().is_some_and(|m| m.name == method.name && m.receiver == method.receiver)
+                };
+                while let Some(after) = self.0[i..].iter().position(replaced) {
+                    let earlier = self.0.remove(i + after);
+                    self.0.insert(i, BodyStatement { at: self.0[i].at, ..earlier });
+                    i += 1;
+                }
+                self.0[i].item = BodyItem::Method(Box::new(method), self.0[i].step());
+                return;
+            }
+        }
+        let (index, at) = if written && !self.methods().any(|m| m.name_span == span) {
+            let by_offset = self.0.iter().rposition(|s| s.at < span.start).map_or(0, |i| i + 1);
+            let replaced = self.0.iter().rposition(|s| {
+                s.method().is_some_and(|m| m.name == method.name && m.receiver == method.receiver)
+            });
+            (by_offset.max(replaced.map_or(0, |i| i + 1)), span.start)
+        } else {
+            (self.0.len(), self.0.last().map_or(0, |s| s.at))
+        };
+        self.0.insert(index, BodyStatement { item: BodyItem::Method(Box::new(method), None), at });
+    }
+
+    /// Methods the class's own of the same name override, so none goes behind one of those. A generated one goes
+    /// ahead of every method. A written one is placed as [`ClassBody::add_method`] places it, unless the class has
+    /// its name: then it is ahead of that one.
+    pub fn add_overridable_methods(&mut self, methods: impl IntoIterator<Item = MethodDef>) {
+        let mut ahead = 0;
+        for method in methods {
+            let span = method.name_span;
+            if !is_generated(span) {
+                let same = |s: &BodyStatement| s.method().is_some_and(|m| m.name == method.name && m.receiver == method.receiver);
+                match self.0.iter().position(same) {
+                    Some(i) => self.0.insert(i, BodyStatement { item: BodyItem::Method(Box::new(method), None), at: self.0[i].at }),
+                    None => self.add_method(method),
+                }
+                continue;
+            }
+            let first = self.0.iter().position(|s| s.method().is_some());
+            let index = first.map_or(self.0.len(), |i| i + ahead);
+            let at = index.checked_sub(1).map_or(0, |i| self.0[i].at);
+            self.0.insert(index, BodyStatement { item: BodyItem::Method(Box::new(method), None), at });
+            ahead += 1;
+        }
+    }
+
+    /// Removes the methods `taken` picks, and gives them. Where each was written stays listed.
+    pub fn extract_methods(&mut self, mut taken: impl FnMut(&mut MethodDef) -> bool) -> Vec<MethodDef> {
+        let mut out = Vec::new();
+        self.0.retain_mut(|statement| {
+            if !statement.method_mut().is_some_and(&mut taken) {
+                return true;
+            }
+            out.extend(statement.vacate());
+            !statement.is_vacated()
+        });
+        out
+    }
+
+    /// The methods as a list to change: each goes back to a place a method had, in the list's new order.
+    pub fn edit_methods<R>(&mut self, edit: impl FnOnce(&mut Vec<MethodDef>) -> R) -> R {
+        let slots: Vec<usize> = (0..self.0.len()).filter(|&i| self.0[i].method().is_some()).collect();
+        let mut methods: Vec<MethodDef> = slots.iter().filter_map(|&i| self.0[i].vacate()).collect();
+        let result = edit(&mut methods);
+        let mut methods = methods.into_iter();
+        for &i in &slots {
+            let Some(method) = methods.next() else { break };
+            self.0[i].item = BodyItem::Method(Box::new(method), self.0[i].step());
+        }
+        self.0.retain(|s| !s.is_vacated());
+        methods.for_each(|method| self.add_method(method));
+        result
     }
 
     /// The class's constants, in run order.
@@ -180,24 +352,37 @@ impl ClassBody {
         self.0.iter().filter_map(BodyStatement::constant)
     }
 
+    /// Those that are the class's own, and the top-level ones it only hosts.
+    pub fn own_constants(&self) -> impl DoubleEndedIterator<Item = &(Symbol, Expr)> + Clone {
+        self.0.iter().filter(|s| matches!(s.item, BodyItem::Constant(_))).filter_map(BodyStatement::constant)
+    }
+
+    pub fn hosted_constants(&self) -> impl DoubleEndedIterator<Item = &(Symbol, Expr)> + Clone {
+        self.0.iter().filter(|s| matches!(s.item, BodyItem::TopLevelConstant(_))).filter_map(BodyStatement::constant)
+    }
+
     pub fn constants_mut(&mut self) -> impl DoubleEndedIterator<Item = &mut (Symbol, Expr)> {
         self.0.iter_mut().filter_map(|s| match &mut s.item {
-            BodyItem::Constant(constant) => Some(constant),
+            BodyItem::Constant(constant) | BodyItem::TopLevelConstant(constant) => Some(constant),
             _ => None,
         })
     }
 
     /// One more constant: in the place the list has for it, else ahead of the
-    /// statement it is written in, which Ruby finishes last, else by its own
-    /// offset. Of two written at one place, the later one added is behind. One
-    /// no source wrote is ahead of the body, whose statements may read it,
+    /// statement it is written in, which Ruby finishes last, else after all
+    /// that ran. Of two written at one place, the later one added is behind.
+    /// One no source wrote is ahead of the body, whose statements may read it,
     /// behind those already there.
     pub fn add_constant(&mut self, name: Symbol, value: Expr) {
+        self.place_constant(BodyItem::Constant((name, value)));
+    }
+
+    fn place_constant(&mut self, item: BodyItem) {
+        let (BodyItem::Constant((_, value)) | BodyItem::TopLevelConstant((_, value))) = &item else { return };
         let (span, step) = (value.span, value.cold().macro_step);
-        let item = BodyItem::Constant((name, value));
         if is_generated(span) {
             // Past the place of one a pass dropped, too.
-            let made = |s: &&BodyStatement| matches!(s.item, BodyItem::Constant(_) | BodyItem::Dropped { .. }) && is_generated(s.span());
+            let made = |s: &&BodyStatement| (s.constant().is_some() || matches!(s.item, BodyItem::Dropped { .. })) && is_generated(s.span());
             let ahead = self.0.iter().take_while(made).count();
             return self.0.insert(ahead, BodyStatement { item, at: 0 });
         }
@@ -214,12 +399,28 @@ impl ClassBody {
                 let at = self.0[around].at;
                 self.0.insert(around, BodyStatement { item, at });
             }
-            None => self.insert([BodyStatement { item, at: step.map_or(span.start, |step| step.at.start) }]),
+            // The walk of the file, not of the body, found it: above the class or below.
+            None if matches!(item, BodyItem::TopLevelConstant(_)) => self.insert([BodyStatement { item, at: span.start }]),
+            None => self.0.push(BodyStatement { item, at: step.map_or(span.start, |step| step.at.start) }),
         }
     }
 
     pub fn add_constants(&mut self, constants: impl IntoIterator<Item = (Symbol, Expr)>) {
         constants.into_iter().for_each(|(name, value)| self.add_constant(name, value));
+    }
+
+    /// The same for top-level constants the class is to host.
+    pub fn host_constants(&mut self, constants: impl IntoIterator<Item = (Symbol, Expr)>) {
+        constants.into_iter().for_each(|constant| self.place_constant(BodyItem::TopLevelConstant(constant)));
+    }
+
+    /// Every constant so far is a top-level one the class only hosts.
+    pub fn host_all_constants(&mut self) {
+        for statement in &mut self.0 {
+            if let BodyItem::Constant(constant) = &statement.item {
+                statement.item = BodyItem::TopLevelConstant(constant.clone());
+            }
+        }
     }
 
     /// A constant after all that ran, wherever it is written.
@@ -262,6 +463,16 @@ impl ClassBody {
     pub fn calls_mut(&mut self) -> impl DoubleEndedIterator<Item = &mut Expr> {
         self.0.iter_mut().filter_map(|s| match &mut s.item {
             BodyItem::Call(call) => Some(call),
+            _ => None,
+        })
+    }
+
+    /// The value of each constant, the writes and the calls, in run order,
+    /// each with whether it is a write to a class variable.
+    pub fn expressions(&self) -> impl Iterator<Item = (&Expr, bool)> {
+        self.0.iter().filter_map(|s| match &s.item {
+            BodyItem::Variable(write) => Some((write, true)),
+            BodyItem::Call(expr) | BodyItem::Constant((_, expr)) | BodyItem::TopLevelConstant((_, expr)) => Some((expr, false)),
             _ => None,
         })
     }
@@ -318,8 +529,7 @@ impl ClassBody {
     }
 
     /// A call a pass makes: after the statement it is written in or came
-    /// from, else after what ran by its own offset. A generated one is after
-    /// all that ran.
+    /// from, else after all that ran.
     pub fn add_call(&mut self, call: Expr) {
         let (span, step) = (call.span, call.cold().macro_step);
         if span.is_synthetic() {
@@ -334,7 +544,7 @@ impl ClassBody {
             }
             None => {
                 let at = step.map_or(span.start, |step| step.at.start);
-                self.insert([BodyStatement { item: BodyItem::Call(call), at }]);
+                self.0.push(BodyStatement { item: BodyItem::Call(call), at });
             }
         }
     }
@@ -501,8 +711,8 @@ impl ClassBody {
     }
 
     /// Takes in a write, in the place the list has for it: that of the
-    /// statement it is or came from, else its own offset. A generated one is
-    /// ahead of the body.
+    /// statement it is or came from, else after all that ran. A generated one
+    /// is ahead of the body.
     pub fn take(&mut self, write: Expr) {
         let step = write.cold().macro_step;
         if write.span.is_synthetic() {
@@ -520,14 +730,19 @@ impl ClassBody {
             }
             None => {
                 let at = step.map_or(write.span.start, |step| step.at.start);
-                self.insert([BodyStatement { item: BodyItem::Variable(write), at }]);
+                self.0.push(BodyStatement { item: BodyItem::Variable(write), at });
             }
         }
     }
 
+    /// Writes that run ahead of the body.
+    pub fn start_with(&mut self, writes: impl IntoIterator<Item = Expr>) {
+        self.0.splice(0..0, writes.into_iter().map(|write| BodyStatement { item: BodyItem::Variable(write), at: 0 }));
+    }
+
     /// The statement that is, or most closely holds, `span`.
     fn find(&self, span: Span, step: Option<MacroStep>) -> Option<usize> {
-        let near = self.0.iter().enumerate().filter(|(_, s)| s.step() == step && s.span().contains(span));
+        let near = self.0.iter().enumerate().filter(|(_, s)| s.step() == step && !s.is_generated_method() && s.span().contains(span));
         near.min_by_key(|(_, s)| s.span().end - s.span().start).map(|(i, _)| i)
     }
 }
@@ -628,11 +843,45 @@ impl<'a> RunOrder<'a> {
         })
     }
 
+    /// The calls the class body makes, each where it runs.
+    pub fn calls(&self) -> impl Iterator<Item = (BodyPlace, &'a Expr)> + use<'a> {
+        self.body.0.iter().enumerate().filter_map(|(index, s)| {
+            let call = s.call()?;
+            Some((BodyPlace { index, listed: true, start: call.span.start }, call))
+        })
+    }
+
     /// The class's constants, each where it runs.
     pub fn constants(&self) -> impl Iterator<Item = (BodyPlace, &'a (Symbol, Expr))> + use<'a> {
         self.body.0.iter().enumerate().filter_map(|(index, s)| {
             let constant = s.constant()?;
             Some((BodyPlace { index, listed: true, start: constant.1.span.start }, constant))
+        })
+    }
+
+    /// Where a macro's call defined `method`, an entry of this list; none for
+    /// one no macro did. By the entry: a macro's methods can share a span, and
+    /// another file may have written it.
+    pub fn place_in_macro(&self, method: &MethodDef) -> Option<BodyPlace> {
+        let entry = |s: &BodyStatement| match &s.item {
+            BodyItem::Method(m, Some(_)) => std::ptr::eq(&**m, method),
+            _ => false,
+        };
+        let index = self.body.0.iter().position(entry)?;
+        Some(BodyPlace { index, listed: true, start: method.name_span.start })
+    }
+
+    /// Where the class defines `method`, an entry of this list. By the entry
+    /// too when a write has its span: one declaration made both, the writes first.
+    pub fn place_of_method(&self, method: &MethodDef) -> BodyPlace {
+        self.place_in_macro(method).unwrap_or_else(|| {
+            let place = self.place(method.name_span);
+            let statements = &self.body.0;
+            if !place.listed || statements[place.index].write().is_none_or(|write| write.span != method.name_span) {
+                return place;
+            }
+            let entry = statements.iter().position(|s| s.method().is_some_and(|m| std::ptr::eq(m, method)));
+            entry.map_or(place, |index| BodyPlace { index, ..place })
         })
     }
 
@@ -642,22 +891,6 @@ impl<'a> RunOrder<'a> {
             let foreign = self.file.is_some_and(|file| span.file != file);
             self.place_at(if foreign { 0 } else { span.start })
         })
-    }
-
-    /// The same for a statement, which a macro's call may have run.
-    pub fn place_of(&self, statement: &Expr) -> BodyPlace {
-        let statement = statement_of(statement);
-        match statement.cold().macro_step {
-            Some(step) => self.find(statement.span, Some(step)).unwrap_or_else(|| self.place(step.at)),
-            None => self.place(statement.span),
-        }
-    }
-
-    /// Whether `a` runs no later than `b`; none when the list has not both,
-    /// and two files wrote them.
-    pub fn runs_by(&self, a: &Expr, b: &Expr) -> Option<bool> {
-        let (first, second) = (self.place_of(a), self.place_of(b));
-        ((first.listed && second.listed) || a.span.file == b.span.file).then(|| first <= second)
     }
 
     /// Where the class's own statement at `offset` runs; with none there,
@@ -671,5 +904,100 @@ impl<'a> RunOrder<'a> {
 
     fn find(&self, span: Span, step: Option<MacroStep>) -> Option<BodyPlace> {
         self.body.find(span, step).map(|index| BodyPlace { index, listed: true, start: span.start })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::dialect::LibraryClass;
+
+    fn class(source: &str) -> LibraryClass {
+        crate::ingest::ingest_library_classes(source.as_bytes(), "a.rb").unwrap().remove(0)
+    }
+
+    fn names(lc: &LibraryClass) -> Vec<&str> {
+        lc.methods().map(|m| m.name.as_str()).collect()
+    }
+
+    const THREE: &str = "class A\n  def a = 1\n  def b = 2\n  def c = 3\nend\n";
+
+    #[test]
+    fn a_method_taken_out_goes_back_to_its_place() {
+        let mut lc = class(THREE);
+        let b = lc.extract_methods(|m| m.name.as_str() == "b").remove(0);
+        assert_eq!(names(&lc), ["a", "c"]);
+        lc.add_method(b);
+        assert_eq!(names(&lc), ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn a_def_follows_the_generated_method_it_replaces() {
+        let mut lc = class(THREE);
+        let b = lc.extract_methods(|m| m.name.as_str() == "b").remove(0);
+        lc.add_method(crate::dialect::MethodDef { name_span: crate::span::Span::synthetic(), ..b.clone() });
+        lc.add_method(b.clone());
+        assert_eq!(names(&lc), ["a", "b", "b", "c"]);
+        assert_eq!(lc.method_at(2).name_span, b.name_span);
+    }
+
+    #[test]
+    fn a_method_with_no_place_goes_by_its_offset() {
+        let mut lc = class(THREE);
+        let b = lc.extract_methods(|m| m.name.as_str() == "b").remove(0);
+        // Another class of the same file has no place listed for it.
+        let mut other = class("class A\n  def a = 1\n\n\n\n\n  def c = 3\nend\n");
+        other.add_method(b);
+        assert_eq!(names(&other), ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn a_second_method_of_one_def_is_appended() {
+        let mut lc = class(THREE);
+        let copy = lc.method_at(0).clone();
+        lc.add_method(copy);
+        assert_eq!(names(&lc), ["a", "b", "c", "a"]);
+    }
+
+    #[test]
+    fn a_copy_takes_no_listed_place() {
+        let mut lc = class(THREE);
+        let original = lc.method_at(0).clone();
+        lc.ran.insert([super::BodyStatement::own(original.name_span)]);
+        lc.add_method(original);
+        assert_eq!(names(&lc), ["a", "b", "c", "a"]);
+    }
+
+    #[test]
+    fn a_generated_method_prepended_is_ahead_of_all_and_one_appended_behind() {
+        let mut lc = class(THREE);
+        let made = |name: &str, from: &LibraryClass| {
+            let mut method = from.method_at(0).clone();
+            method.name = name.into();
+            method.name_span = crate::span::Span::synthetic();
+            method
+        };
+        let (first, second, last) = (made("x", &lc), made("y", &lc), made("z", &lc));
+        lc.add_overridable_methods([first, second]);
+        lc.add_method(last);
+        assert_eq!(names(&lc), ["x", "y", "a", "b", "c", "z"]);
+    }
+
+    #[test]
+    fn a_written_method_prepended_stays_ahead_of_the_one_that_replaces_it() {
+        let mut lc = class(THREE);
+        let mut accessor = lc.method_at(0).clone();
+        accessor.name_span.start = 1000;
+        lc.add_overridable_methods([accessor]);
+        assert_eq!(names(&lc), ["a", "a", "b", "c"]);
+        assert_eq!(lc.method_at(0).name_span.start, 1000);
+    }
+
+    #[test]
+    fn edited_methods_take_the_places_in_their_new_order() {
+        let mut lc = class(THREE);
+        lc.edit_methods(|methods| methods.reverse());
+        assert_eq!(names(&lc), ["c", "b", "a"]);
+        lc.edit_methods(|methods| methods.truncate(1));
+        assert_eq!(names(&lc), ["c"]);
     }
 }

@@ -149,7 +149,7 @@ fn module_method<'a>(app: &'a App, module: &str, name: &Symbol, depth: usize) ->
     let found: Vec<_> = app.library_classes.iter().filter(|c| c.is_module && c.name.0.as_str() == module).collect();
     found
         .iter()
-        .flat_map(|c| &c.methods)
+        .flat_map(|c| c.methods())
         .rfind(|m| m.name == *name && m.receiver == MethodReceiver::Instance)
         .or_else(|| {
             // Not without end: a module can only be reached again through a name two files spell the same.
