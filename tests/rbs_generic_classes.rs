@@ -169,6 +169,9 @@ class {name}
   def maybe(k); @h[k]; end
   def explicit(k); return @h[k]; end
   def indirect(k); found = @h[k]; found; end
+  def keep(k, fallback); found = @h[k]; fallback; end
+  def nullable(value); {{"key" => value}}; end
+  def plain(value); {{"key" => value}}; end
   def accept(h); h; end
   def empty; accept({{}}); end
   def guard(k, flag); return @h[k] if flag; @h[k]; end
@@ -194,6 +197,9 @@ class {name}[{params}]
   def maybe: ({key} k) -> V?
   def explicit: ({key} k) -> V
   def indirect: ({key} k) -> V
+  def keep: ({key} k, V fallback) -> V
+  def nullable: (V value) -> Hash[String, V?]
+  def plain: (V value) -> Hash[String, V]
   def accept: (Hash[{key},V] h) -> Hash[{key},V]
   def empty: () -> Hash[{key},V]
   def guard: ({key} k, bool flag) -> V
@@ -342,6 +348,7 @@ fn app_calls(target: roundhouse::project::BuildTarget) -> String {
             ruby += "
  def self.initialize(label); 7; end
  def nested; {'outer' => {'inner' => @item}}; end
+ def nullable_field; return {'key' => @item}; end
  def self.make(label: \"ok\", item:); new(item); end
  def self.item; 7; end
  def answer; 42; end
@@ -357,6 +364,7 @@ fn app_calls(target: roundhouse::project::BuildTarget) -> String {
             rbs += "
  def self.initialize: (String label) -> Integer
  def nested: () -> Hash[String, Hash[String,T]]
+ def nullable_field: () -> Hash[String,T?]
  def self.make: (item: Integer, ?label: String) -> instance
  def self.item: () -> Integer
  def answer: () -> Integer
@@ -441,15 +449,7 @@ end
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
     let mut code = String::new();
     for (path, body) in files {
-        // The standalone rustc harness has no serde_json dependency.
-        // Check the emitted untyped boundary before assembling that harness.
-        if path.ends_with("/lookup.rs") {
-            assert!(body.contains("Lookup::<serde_json::Value>::new().echo(serde_json::Value::from(42_i64))"), "{body}");
-            assert!(body.contains("Lookup::<serde_json::Value>::new().echo(serde_json::Value::from(43_i64))"), "{body}");
-        } else if path.ends_with("/tagged.rs") {
-            assert!(body.contains(r#"Tagged::<serde_json::Value>::new("ok", 1_i64).echo(serde_json::Value::from(42_i64))"#), "{body}");
-            assert!(body.contains(r#"Tagged::<serde_json::Value>::new("ok", 1_i64).echo(serde_json::Value::from(43_i64))"#), "{body}");
-        } else if path.ends_with("/article.rs") || path.ends_with("/Article.kt") {
+        if path.ends_with("/article.rs") || path.ends_with("/Article.kt") {
             let (start, end) = if rust {
                 ("pub fn probe_", "\n    }")
             } else {
@@ -517,8 +517,8 @@ fn rust_box_runs() {
     ).unwrap();
     rs.push_str(&rust::emit_library_classes(&cache).unwrap());
     let lookup = parse_library_with_rbs(
-        b"class Lookup\n def lookup(data, key); data[key]; end\nend",
-        "class Lookup[K]\n def lookup: (Hash[K, String] data, K key) -> String?\nend",
+        b"class MapLookup\n def lookup(data, key); data[key]; end\nend",
+        "class MapLookup[K]\n def lookup: (Hash[K, String] data, K key) -> String?\nend",
         "lookup.rb",
     )
     .unwrap();
@@ -625,16 +625,25 @@ end
     .unwrap();
     rs.push_str(&rust::emit_library_classes(&helpers).unwrap());
     rs.push_str(&app_calls(roundhouse::project::BuildTarget::Rust));
+    assert!(rs.contains("Lookup::<serde_json::Value>::new().echo(serde_json::Value::from(42_i64))"), "{rs}");
+    assert!(rs.contains("Lookup::<serde_json::Value>::new().echo(serde_json::Value::from(43_i64))"), "{rs}");
+    assert!(rs.contains(r#"Tagged::<serde_json::Value>::new("ok", 1_i64).echo(serde_json::Value::from(42_i64))"#), "{rs}");
+    assert!(rs.contains(r#"Tagged::<serde_json::Value>::new("ok", 1_i64).echo(serde_json::Value::from(43_i64))"#), "{rs}");
     rs.push_str(
         r#"
 #[derive(Clone)]
 struct Article { id: i64 }
 fn main() {
+    assert_eq!(Lookup::run(), 42);
+    assert_eq!(Lookup::bare(), 43);
+    assert_eq!(Tagged::run(), 42);
+    assert_eq!(Tagged::bare(), 43);
     assert_eq!(ForwardBox::make(42).value(), Some(42));
     assert_eq!(probe_factory(), 42);
     assert_eq!(Bag::new(42_i64).items(), vec![None]);
     assert_eq!(Bag::new(42_i64).map()["x"], None);
     assert_eq!(Twin::new(42_i64).nested()["outer"]["inner"], 42);
+    assert_eq!(Twin::new(42_i64).nullable_field()["key"], Some(42));
     let index = Keys::new(vec![1_i64]);
     assert_eq!(index.lookup(std::collections::HashMap::from([(vec![1], "one".into())])).as_deref(), Some("one"));
     // Only the key inherits the nested class's Eq + Hash bounds.
@@ -650,7 +659,7 @@ fn main() {
     let _deferred = Deferred::new(1_i64);
     assert!(Factory::make().enabled());
     assert_eq!(Factory::new("x".to_string(), false).answer(), 7);
-    assert_eq!(Lookup::<i64>::default().lookup(std::collections::HashMap::from([(1, "one".into())]), 1).as_deref(), Some("one"));
+    assert_eq!(MapLookup::<i64>::default().lookup(std::collections::HashMap::from([(1, "one".into())]), 1).as_deref(), Some("one"));
     let empty: Vec<Option<i64>> = probe_empty_items();
     let entries: std::collections::HashMap<String, Option<i64>> = probe_empty_entries();
     assert!(empty.is_empty() && entries.is_empty());
@@ -693,6 +702,9 @@ fn main() {
     assert_eq!(NestedReader::new(boxed).fetch().value(), 42);
     let labels = Labels::new(std::collections::HashMap::from([("one".to_owned(), 1_i64)]));
     assert_eq!(labels.read("one"), 1);
+    assert_eq!(labels.keep("one", 42), 42);
+    assert_eq!(labels.nullable(42)["key"], Some(42));
+    assert_eq!(labels.plain(42)["key"], 42);
     assert_eq!(labels.maybe("two"), None);
     assert_eq!(probe_named_map()["answer"], 42);
     assert_eq!(probe_records()[0]["answer"], 42);
@@ -739,11 +751,28 @@ fn main() {
 }
 "#,
     );
-    std::fs::write(dir.join("main.rs"), rs).unwrap();
-    run(Command::new("rustc")
+    // Compile the actual untyped boundary with the same serde_json dependency
+    // as Roundhouse. Keep the nested build independent of the outer Cargo lock.
+    std::fs::create_dir(dir.join("src")).unwrap();
+    std::fs::write(dir.join("src/main.rs"), rs).unwrap();
+    std::fs::write(
+        dir.join("Cargo.toml"),
+        r#"[package]
+name = "generic-probe"
+version = "0.0.0"
+edition = "2021"
+
+[dependencies]
+serde_json = "1"
+
+[workspace]
+"#,
+    )
+    .unwrap();
+    run(Command::new(env!("CARGO"))
         .current_dir(&dir)
-        .args(["--edition=2021", "main.rs", "-o", "probe"]));
-    run(&mut Command::new(dir.join("probe")));
+        .env("CARGO_TARGET_DIR", dir.join("target"))
+        .args(["run", "--offline", "--quiet"]));
 }
 
 #[test]
@@ -802,6 +831,7 @@ fun main() {
     check(Tagged.bare() == 43L)
     check(Twin.initialize("label") == 7L)
     check(Twin(42L).nested()["outer"]?.get("inner") == 42L)
+    check(Twin(42L).nullableField()["key"] == 42L)
     val empty: MutableList<Long?> = probeEmptyItems()
     val entries: MutableMap<String, Long?> = probeEmptyEntries()
     check(empty.isEmpty() && entries.isEmpty())
@@ -849,6 +879,9 @@ fun main() {
     check(nullable.again(2L) == null)
     check(NestedReader(Labels(mutableMapOf("key" to Box(42L)))).fetch().value() == 42L)
     val labels = Labels(mutableMapOf("one" to 1L))
+    check(labels.keep("one", 42L) == 42L)
+    check(labels.nullable(42L)["key"] == 42L)
+    check(labels.plain(42L)["key"] == 42L)
     check(labels.read("one") == 1L)
     check(labels.maybe("two") == null)
     check(probeNamedMap()["answer"] == 42L)

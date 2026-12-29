@@ -299,9 +299,10 @@ impl LibraryClass {
         for (index, method) in self.methods.iter().enumerate() {
             if let ExprNode::Seq { exprs } = &*method.body.node
                 && let [assignment, tail] = exprs.as_slice()
-                && let ExprNode::Assign { target: crate::expr::LValue::Var { id, .. }, value } = &*assignment.node
-                && let ExprNode::Var { id: read, .. } = &*tail.node
-                && id == read
+                // Ordinary locals can share the placeholder VarId(0).
+                && let ExprNode::Assign { target: crate::expr::LValue::Var { id, name }, value } = &*assignment.node
+                && let ExprNode::Var { id: read, name: returned } = &*tail.node
+                && id == read && name == returned
                 && let ExprNode::Send { recv: Some(map), method: name, .. } = &*value.node
                 && name.as_str() == "[]"
                 && let Some(Ty::Hash { key, value: item }) = map.ty.as_ref().map(Ty::peel_nilable)

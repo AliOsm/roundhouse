@@ -17,20 +17,23 @@ use super::{
 /// Empty literals become `HashMap::new()`. Heterogeneous-value tuples
 /// get `.to_string()` coercion to keep type unification happy when the
 /// surrounding map is String-typed.
-pub(super) fn emit_hash(entries: &[(Expr, Expr)]) -> String {
-    // Tail-position return-type coercion: when the literal is the
-    // method body's tail AND the declared return is `Hash<String, V>`,
-    // coerce keys to String and values to V's storage. Without this,
-    // tuple inference picks the first value's type and trips E0308.
-    let return_hash_kv: Option<(crate::ty::Ty, crate::ty::Ty)> = if in_return_tail() {
-        match current_return_ty() {
-            Some(crate::ty::Ty::Hash { key, value }) => Some((std::sync::Arc::unwrap_or_clone(key), std::sync::Arc::unwrap_or_clone(value))),
-            _ => None,
-        }
-    } else {
-        None
-    };
+pub(super) fn emit_hash(entries: &[(Expr, Expr)], literal: &Expr) -> String {
+    use crate::ty::Ty;
 
+    // The destination may be wider than the literal, e.g. Hash[String, T?]
+    // for a body containing only T. Outside a return, keep the inferred
+    // storage type for generic fields such as @items = {"x" => nil}.
+    let declared = in_return_tail().then(current_return_ty).flatten();
+    let destination = declared.as_ref().map(Ty::peel_nilable).filter(|ty| matches!(ty, Ty::Hash { .. }));
+    if let Some(ty @ Ty::Hash { .. }) = destination.or(literal.ty.as_ref())
+        && ty.contains_class_param()
+    {
+        return super::send::generic_value(literal, ty);
+    }
+    let return_hash_kv = match declared {
+        Some(Ty::Hash { key, value }) => Some((std::sync::Arc::unwrap_or_clone(key), std::sync::Arc::unwrap_or_clone(value))),
+        _ => None,
+    };
     render_hash(entries, return_hash_kv)
 }
 

@@ -1301,10 +1301,7 @@ fn emit_expr_inner(e: &Expr) -> String {
         }
         ExprNode::Return { value } => emit_return(value),
         ExprNode::While { cond, body, until_form } => emit_while(cond, body, *until_form),
-        ExprNode::Hash { entries, .. } if !entries.is_empty()
-            && let Some(ty @ crate::ty::Ty::Hash { .. }) = e.ty.as_ref()
-            && ty.contains_class_param() => send::generic_value(e, ty),
-        ExprNode::Hash { entries, .. } => emit_hash(entries),
+        ExprNode::Hash { entries, .. } => emit_hash(entries, e),
         ExprNode::Array { elements, .. } => emit_array(elements, e.ty.as_ref()),
         ExprNode::Range { begin, end, exclusive } => {
             // Ruby `..` is inclusive end; Rust `..=` is inclusive end.

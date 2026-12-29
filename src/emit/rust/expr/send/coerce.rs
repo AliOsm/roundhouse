@@ -49,7 +49,13 @@ pub(in crate::emit::rust::expr) fn generic_value(arg: &Expr, storage: &crate::ty
         if matches!(&*arg.node, ExprNode::Lit { value: Literal::Nil }) {
             return "None".to_string();
         }
-        if !arg.ty.as_ref().is_some_and(is_option_ty) {
+        // An ivar read may include nil in the IR even when initialize
+        // assigned a required field. Wrap according to the emitted field.
+        let field = match &*arg.node {
+            ExprNode::Ivar { name } => super::super::ivar_field_ty(name.as_str()),
+            _ => None,
+        };
+        if !field.as_ref().or(arg.ty.as_ref()).is_some_and(is_option_ty) {
             return format!("Some({})", generic_value(arg, peel_nil(storage)));
         }
     }
