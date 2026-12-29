@@ -242,6 +242,7 @@ class Table
   def self.reboxed(k); Slots.new(Table.new({"a"=>42,"b"=>nil}).read(k)).single; end
 end
 class ForwardBox
+  def self.wrap(t, k); ForwardBox.new(t.read(k)); end
   def self.make(item); new(item); end
   def initialize(x); @x=x; end
   def value; @x; end
@@ -283,6 +284,7 @@ class Table[V]
   def self.reboxed: (String k) -> Integer?
 end
 class ForwardBox[T]
+  def self.wrap: (Table[Integer?] t, String k) -> ForwardBox[Integer]
   def self.make: (Integer item) -> instance
   def initialize: (T? x) -> void
   def value: () -> T?
@@ -693,6 +695,8 @@ fn main() {
         assert_eq!(Table::fetch(key), expected);
         assert_eq!(Table::absent(key), expected.is_none());
         assert_eq!(Table::reboxed(key), expected);
+        let table = Table::new(std::collections::HashMap::from([("a".to_owned(), Some(42)), ("b".to_owned(), None)]));
+        assert_eq!(ForwardBox::wrap(table, key).value(), expected);
     }
     assert_eq!(Lookup::run(), 42);
     assert_eq!(Lookup::bare(), 43);
@@ -897,6 +901,8 @@ fun main() {
         check(Table.fetch(key) == expected)
         check(Table.absent(key) == (expected == null))
         check(Table.reboxed(key) == expected)
+        val table = Table(mutableMapOf("a" to 42L, "b" to null))
+        check(ForwardBox.wrap(table, key).value() == expected)
     }
     check(Lookup.run() == 42L)
     check(Lookup.bare() == 43L)

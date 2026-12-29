@@ -260,21 +260,20 @@ impl Ty {
         )
     }
 
-    fn bind_argument(&self, owner: &ClassId, actual: &Ty, slots: &mut [Option<Ty>]) {
+    fn bind_argument(&self, owner: &ClassId, mut actual: &Ty, slots: &mut [Option<Ty>]) {
+        // Substitution can leave (V?)? on a lookup. Ruby has one nil:
+        // match V? against both T (bind T = V?) and T? (bind T = V).
+        while let Ty::Union { variants } = actual.peel_nilable()
+            && variants.len() == 2 && variants.contains(&Ty::Nil)
+        {
+            actual = actual.peel_nilable();
+        }
         match (self, actual) {
             // An empty collection contributes fresh, unconstrained slots.
             // They neither supply a binding nor conflict with a sibling
             // argument that does. Explicit untyped still counts as evidence.
             (_, Ty::Var { .. }) => {}
             (Ty::TypeParam { binder, index }, _) if &binder.owner == owner => {
-                // A V? read from a container of nullable values still has
-                // only one nil in Ruby. Do not bind a new T to (V?)?.
-                let mut actual = actual;
-                while let Ty::Union { variants } = actual.peel_nilable()
-                    && variants.len() == 2 && variants.contains(&Ty::Nil)
-                {
-                    actual = actual.peel_nilable();
-                }
                 let slot = &mut slots[*index];
                 *slot = Some(match slot.take() {
                     Some(previous) if &previous != actual => Ty::Untyped,
