@@ -14,6 +14,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::det::HashMap;
 use crate::dialect::{Include, MethodDef, Model, ModelBodyItem};
 use crate::expr::{Expr, ExprNode, LValue, Literal, MacroStep};
 use crate::ident::Symbol;
@@ -196,15 +197,30 @@ impl ClassBody {
         }
     }
 
-    /// `run`, which the call at `index` of [`ClassBody::calls`] made, in place
-    /// of the call. By index, as several calls may be written at one place.
-    pub fn replace_call(&mut self, index: usize, run: Vec<BodyStatement>) {
-        let found = self.0.iter().enumerate().filter(|(_, s)| s.call().is_some()).nth(index);
-        let Some((i, call)) = found.map(|(i, s)| (i, s.span())) else { return };
-        // A call a Concern's block made runs where the block does.
-        let there = self.0[i].at;
-        let moved = |s: BodyStatement| if there == call.start { s } else { BodyStatement { at: there, ..s } };
-        self.0.splice(i..=i, run.into_iter().map(moved));
+    /// Puts what calls ran in place of them: `ran` has it by the call's index
+    /// in [`ClassBody::calls`]. Of a call that ran nothing, the place stays.
+    pub fn replace_calls(&mut self, mut ran: HashMap<usize, Vec<BodyStatement>>) {
+        let mut index = 0;
+        for mut statement in std::mem::take(&mut self.0) {
+            let Some(call) = statement.call().map(|call| call.span) else {
+                self.0.push(statement);
+                continue;
+            };
+            let run = ran.remove(&index);
+            index += 1;
+            match run {
+                None => self.0.push(statement),
+                Some(run) if run.is_empty() => {
+                    statement.item = BodyItem::Dropped { span: call, step: statement.step() };
+                    self.0.push(statement);
+                }
+                Some(run) => {
+                    // A call a Concern's block made runs where the block does.
+                    let there = statement.at;
+                    self.0.extend(run.into_iter().map(|s| if there == call.start { s } else { BodyStatement { at: there, ..s } }));
+                }
+            }
+        }
     }
 
     /// The class's own constants and methods and what a pass dropped, in run
