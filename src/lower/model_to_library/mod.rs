@@ -311,6 +311,32 @@ impl LibraryClass {
         // Keep the destination type on a generic lookup or literal passed
         // through a final local. Preserve earlier statements and their effects.
         for (index, method) in self.methods.iter().enumerate() {
+            // A parameter reassigned in a branch must outlive the branch.
+            // Seed a mutable local from the argument before either arm runs.
+            if let Some(Ty::Fn(sig)) = &method.signature
+                && let ExprNode::Seq { exprs } = &*method.body.node
+            {
+                for (param, formal) in method.params.iter().zip(&sig.params) {
+                    if !formal.ty.contains_class_param() { continue; }
+                    for (i, stmt) in exprs.iter().enumerate() {
+                        let ExprNode::If { then_branch, else_branch, .. } = &*stmt.node else { continue };
+                        let Some(target) = [then_branch, else_branch].iter().find_map(|arm| match &*arm.node {
+                            ExprNode::Assign { target: t @ crate::expr::LValue::Var { name, .. }, value }
+                                if *name == param.name && value.ty.as_ref() == Some(formal.ty.as_ref()) => Some(t),
+                            _ => None,
+                        }) else { continue };
+                        if exprs[i+1..].iter().any(|e| crate::lower::uses_name(e, param.name.as_str()))
+                            && let crate::expr::LValue::Var { name, id } = target
+                            && let ExprNode::Seq { exprs } = &mut *class.to_mut().methods[index].body.node
+                        {
+                            let mut value = Expr::new(stmt.span, ExprNode::Var { id: *id, name: name.clone() });
+                            value.ty = Some((*formal.ty).clone());
+                            exprs.insert(0, Expr::new(stmt.span, ExprNode::Assign { target: target.clone(), value }));
+                        }
+                        break;
+                    }
+                }
+            }
             if let ExprNode::Seq { exprs } = &*method.body.node
                 && let [prefix @ .., assignment, tail] = exprs.as_slice()
                 // Ordinary locals can share the placeholder VarId(0).

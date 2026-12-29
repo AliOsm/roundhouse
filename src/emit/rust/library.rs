@@ -134,6 +134,9 @@ pub fn emit_module(methods: &[MethodDef]) -> Result<String, String> {
 /// Subsequent commits drive the per-ExprNode body emit until the
 /// produced Rust is `cargo check`-clean.
 pub fn emit_library_class(class: &LibraryClass) -> Result<String, String> {
+    if class.class_params().is_some() {
+        check_generic_nil_tests(class)?;
+    }
     let class = &*class.for_typed_emit()?;
     // Not for a class: a bare constant in a module body is the module's own nested class, the shape runtime modules raise
     super::expr::set_current_ruby_class_name(if class.is_module { class.name.0.as_str() } else { "" });
@@ -175,9 +178,6 @@ pub fn emit_library_class(class: &LibraryClass) -> Result<String, String> {
     // companion call-site rewrite in `expr.rs::emit_send` routes
     // `self.method(args)` for these methods to `Self::method(args)`.
     let binder = class.class_params();
-    if binder.is_some() {
-        check_generic_nil_tests(class)?;
-    }
     let static_method_names: crate::det::HashSet<String> = class
         .methods
         .iter()
@@ -644,6 +644,14 @@ fn check_generic_nil_tests(class: &LibraryClass) -> Result<(), String> {
             collect(else_branch, params, writes, checks)?;
             params.retain(|name, _| left.contains_key(name));
             return Ok(());
+        }
+        // Check a write at its source, including assignments in a captured
+        // block or while evaluating the receiver of a subsequent call.
+        if let ExprNode::Assign { target: LValue::Var { name, .. }, value } = &*e.node
+            && let Some(declared) = params.get(name.as_str())
+            && bare(value, params).is_some_and(|ty| is_option_of(declared, ty))
+        {
+            return Err(format!("Rust cannot reassign nullable parameter {name} (T?) from a bare type parameter"));
         }
         let mut names = Vec::new();
         crate::analyze::rebound_names(e, &mut names);

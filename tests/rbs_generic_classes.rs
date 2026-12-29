@@ -247,7 +247,7 @@ class ForwardBox
   def or_else(d); @x.nil? ? d : @x; end
   def put(v); @x=v; end
   def put_present(v); return if v.nil?; @x=v; end
-  def put_branch(v, other); if v.nil?; v=other; else; @x=v; end; end
+  def put_branch(v, other); if v.nil?; v=other; else; @x=v; end; v; end
   def self.make(item); new(item); end
   def initialize(x); @x=x; end
   def value; @x; end
@@ -294,7 +294,7 @@ class ForwardBox[T]
   def or_else: (T d) -> T
   def put: (T? v) -> void
   def put_present: (T? v) -> void
-  def put_branch: (T? v, T? other) -> void
+  def put_branch: (T? v, T? other) -> T?
   def self.make: (Integer item) -> instance
   def initialize: (T? x) -> void
   def value: () -> T?
@@ -730,8 +730,8 @@ fn main() {
     slot.put_present(Some(2));
     slot.put_present(None);
     assert_eq!(slot.or_else(42), 2);
-    slot.put_branch(Some(3), None);
-    slot.put_branch(None, Some(4));
+    assert_eq!(slot.put_branch(Some(3), None), Some(3));
+    assert_eq!(slot.put_branch(None, Some(4)), Some(4));
     assert_eq!(slot.or_else(42), 3);
     slot.put(None);
     assert_eq!(slot.or_else(42), 42);
@@ -923,8 +923,8 @@ fun main() {
     slot.putPresent(2L)
     slot.putPresent(null)
     check(slot.orElse(42L) == 2L)
-    slot.putBranch(3L, null)
-    slot.putBranch(null, 4L)
+    check(slot.putBranch(3L, null) == 3L)
+    check(slot.putBranch(null, 4L) == 4L)
     check(slot.orElse(42L) == 3L)
     slot.put(null)
     check(slot.orElse(42L) == 42L)
@@ -1479,8 +1479,6 @@ end
 fn rust_rejects_nil_checks_after_writing_an_unconstrained_parameter() {
     for (writer, sig) in [
         ("def put(x); @x=x; end", "def put: (T x) -> void"),
-        ("def put(x,y); x=y; @x=x; end", "def put: (T? x, T y) -> void"),
-        ("def put(x,y); x=x.nil? ? y : x; @x=x; end", "def put: (T? x, T y) -> void"),
         ("def put(x,items); items.each { |x| @x=x }; end", "def put: (Integer? x, Array[T] items) -> void"),
     ] {
         let classes = parse_library_with_rbs(
@@ -1490,6 +1488,24 @@ fn rust_rejects_nil_checks_after_writing_an_unconstrained_parameter() {
         ).unwrap();
         let error = rust::emit_library_classes(&classes).unwrap_err();
         assert!(error.contains("@x.nil?") && error.contains("T?"), "{writer}: {error}");
+    }
+}
+
+#[test]
+fn rust_detects_nullable_reassignment_at_the_write() {
+    for body in [
+        "x=y; @x=x",
+        "x=x.nil? ? y : x; @x=x",
+        "[1].each { x=y }; return if x.nil?; @x=x",
+        "(x=y; return if x.nil?; self).put(x)",
+    ] {
+        let classes = parse_library_with_rbs(
+            format!("class Slot\n def initialize; @x=nil; end\n def put(v); @x=v; end\n def relay(x,y); {body}; end\n def missing; @x.nil?; end\nend").as_bytes(),
+            "class Slot[T]\n @x: T?\n def initialize: () -> void\n def put: (T? v) -> void\n def relay: (T? x, T y) -> void\n def missing: () -> bool\nend",
+            "slot.rb",
+        ).unwrap();
+        let error = rust::emit_library_classes(&classes).unwrap_err();
+        assert!(error.contains("reassign nullable parameter x"), "{body}: {error}");
     }
 }
 
