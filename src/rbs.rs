@@ -90,47 +90,61 @@ pub fn parse_signatures_on(
     source: &str,
     side: Option<MethodReceiver>,
 ) -> Result<crate::det::HashMap<ClassId, crate::det::HashMap<Symbol, Ty>>, String> {
-    Ok(parse_sidecar(source, side)?.into_methods())
+    Ok(parse_sidecar(source, side, None)?.into_methods())
 }
 
 type MethodTable = crate::det::HashMap<ClassId, crate::det::HashMap<Symbol, Ty>>;
 
-#[derive(Default)]
-pub(crate) struct Sidecar {
-    methods: MethodTable,
-    generic_singletons: MethodTable,
+pub(crate) type SeparateSingletons = crate::det::HashSet<(ClassId, Symbol)>;
+
+/// Decide which names need separate slots from the Ruby methods, once
+/// across all openings. A sidecar can reopen Box[T] as just Box.
+pub(crate) fn library_singletons(app: &crate::App) -> SeparateSingletons {
+    let names = |receiver| app.library_classes.iter().flat_map(move |class| {
+        class.methods().filter(move |m| m.receiver == receiver)
+            .map(|m| (class.name.clone(), m.name.clone()))
+    });
+    let singletons: SeparateSingletons = names(MethodReceiver::Class).collect();
+    names(MethodReceiver::Instance).filter(|key| singletons.contains(key)).collect()
 }
 
-impl Sidecar {
+#[derive(Default)]
+pub(crate) struct Sidecar<'a> {
+    methods: MethodTable,
+    singletons: MethodTable,
+    separate: Option<&'a mut SeparateSingletons>,
+}
+
+impl Sidecar<'_> {
     /// A source gem only supplies defaults. An instance declaration and
     /// a singleton declaration can override those defaults independently,
     /// even when the two sides are declared in different files.
     pub(crate) fn for_libraries(
         mut self, app: &mut crate::App, defaults: bool,
     ) -> MethodTable {
-        if !self.generic_singletons.is_empty() {
+        if !self.singletons.is_empty() {
             for class in &mut app.library_classes {
                 let owner = class.name.clone();
-                let Some(sigs) = self.generic_singletons.get_mut(&owner) else { continue };
+                let Some(sigs) = self.singletons.get_mut(&owner) else { continue };
                 for method in class.methods_mut().filter(|m| m.receiver == MethodReceiver::Class) {
                     let name = &method.name;
                     let Some(sig) = sigs.get_mut(name) else { continue };
-                    // A generic app sidecar already attached its singleton.
-                    // Its same-named entry in the shared table is the instance.
                     if defaults && method.signature.is_some() {
                         continue;
                     }
-                    // A non-generic app singleton still lives in the shared
-                    // table. Move it before filling the instance from the gem.
+                    // Later app files can omit the binder even for a
+                    // class-only method. Keep updating the attached signature.
+                    if !defaults && let Some(names) = self.separate.as_deref_mut() {
+                        names.insert((owner.clone(), name.clone()));
+                    }
+                    // Without a matching Ruby instance, the app may have
+                    // supplied a plain singleton in the shared table.
                     if defaults
+                        && !self.separate.as_deref().is_some_and(|names| names.contains(&(owner.clone(), name.clone())))
                         && !app.rbs_instance_methods.get(&owner).is_some_and(|m| m.contains_key(name))
-                        && let Some(declared) = app.rbs_signatures.get_mut(&owner)
-                        && let Some(previous) = declared.get(name)
+                        && let Some(previous) = app.rbs_signatures.get(&owner).and_then(|m| m.get(name))
                     {
                         *sig = previous.clone();
-                        if self.methods.get(&owner).is_some_and(|m| m.contains_key(name)) {
-                            declared.remove(name);
-                        }
                     }
                     method.attach_library_signature(sig.clone());
                 }
@@ -138,7 +152,7 @@ impl Sidecar {
             // All openings share one singleton table. Attach every class
             // method before reserving shared lookup slots for instances.
             for class in &app.library_classes {
-                let Some(sigs) = self.generic_singletons.get_mut(&class.name) else { continue };
+                let Some(sigs) = self.singletons.get_mut(&class.name) else { continue };
                 for method in class.methods().filter(|m| m.receiver == MethodReceiver::Instance) {
                     sigs.remove(&method.name);
                 }
@@ -148,10 +162,16 @@ impl Sidecar {
     }
 
     fn into_methods(mut self) -> MethodTable {
-        for (owner, singleton) in self.generic_singletons {
-            let methods = self.methods.entry(owner).or_default();
+        for (owner, singleton) in self.singletons {
+            let methods = self.methods.entry(owner.clone()).or_default();
             for (name, ty) in singleton {
-                methods.entry(name).or_insert(ty);
+                // Attached singletons still here have no Ruby instance
+                // competing for the slot. Replace an earlier plain opening.
+                if self.separate.as_deref().is_some_and(|names| names.contains(&(owner.clone(), name.clone()))) {
+                    methods.insert(name, ty);
+                } else {
+                    methods.entry(name).or_insert(ty);
+                }
             }
         }
         self.methods
@@ -160,9 +180,11 @@ impl Sidecar {
 
 /// Preserve both contracts when a generic instance and its class answer
 /// the same name. The shared lookup table needs the instance for substitution.
-pub(crate) fn parse_sidecar(source: &str, side: Option<MethodReceiver>) -> Result<Sidecar, String> {
+pub(crate) fn parse_sidecar<'a>(
+    source: &str, side: Option<MethodReceiver>, separate: Option<&'a mut SeparateSingletons>,
+) -> Result<Sidecar<'a>, String> {
     let signature = parse(source)?;
-    let mut out = Sidecar::default();
+    let mut out = Sidecar { separate, ..Sidecar::default() };
     let decls: Vec<Node<'_>> = signature.declarations().iter().collect();
     let top_aliases = resolve_aliases(&decls, None, &AliasTable::default());
 
@@ -402,7 +424,7 @@ fn walk_decl(
     parent: Option<(&str, bool)>,
     aliases: &AliasTable,
     side: Option<MethodReceiver>,
-    out: &mut Sidecar,
+    out: &mut Sidecar<'_>,
 ) -> Result<(), String> {
     let (parent, nesting_matches) = parent.map_or((None, true), |(name, matches)| (Some(name), matches));
     match decl {
@@ -504,7 +526,7 @@ fn collect_class_methods<'a, I: Iterator<Item = Node<'a>>>(
     nesting_matches: bool,
     outer: &AliasTable,
     side: Option<MethodReceiver>,
-    out: &mut Sidecar,
+    out: &mut Sidecar<'_>,
 ) -> Result<(), String> {
     let class_id = ClassId(Symbol::new(class_name));
     let members: Vec<Node<'a>> = members.collect();
@@ -520,8 +542,12 @@ fn collect_class_methods<'a, I: Iterator<Item = Node<'a>>>(
                 let name = Symbol::new(method.name().as_str());
                 let (ty, spelled) = spelled(|| method_signature_ty(binder.as_ref(), &method, Some(class_name), aliases));
                 file_spellings(&class_id, &name, spelled, nesting_matches);
-                let table = if side.is_none() && on_class && binder.is_some() {
-                    &mut out.generic_singletons
+                let table = if side.is_none() && on_class
+                    && (binder.is_some()
+                        || out.singletons.get(&class_id).is_some_and(|sigs| sigs.contains_key(&name))
+                        || out.separate.as_deref().is_some_and(|names| names.contains(&(class_id.clone(), name.clone()))))
+                {
+                    &mut out.singletons
                 } else {
                     &mut out.methods
                 };

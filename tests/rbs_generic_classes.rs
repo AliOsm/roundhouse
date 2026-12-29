@@ -830,6 +830,14 @@ fn app_calls(target: roundhouse::project::BuildTarget) -> String {
         rbs += &format!(
             "class {name}[T]\n def initialize: ({input}) -> void\n def item: () -> {output}\n"
         );
+        if matches!(name, "Ratings" | "IndexBox") {
+            ruby += " def lookup(key, fallback); @item[key] || fallback; end\n";
+            rbs += " def lookup: (String key, T fallback) -> T\n";
+            ruby += " def optional(key, fallback); @item[key] || fallback; end\n";
+            rbs += " def optional: (String key, T? fallback) -> T?\n";
+            ruby += " def or_nil(key); @item[key] || nil; end\n";
+            rbs += " def or_nil: (String key) -> T?\n";
+        }
         if name == "IndexBox" {
             ruby += "
  def merge(extra); extra; end
@@ -1451,6 +1459,21 @@ fn main() {
     assert_eq!(NullableResult::branch(false, true), Some(2));
     assert_eq!(NullableResult::reverse(true), None);
     assert_eq!(NullableResult::reverse(false).as_deref(), Some("ok"));
+    let ratings = Ratings::<i64>::new(std::collections::HashMap::from([
+        ("ok".to_string(), Some(42)), ("nil".to_string(), None),
+    ]));
+    assert_eq!(ratings.lookup("ok", 1), 42);
+    assert_eq!(ratings.or_nil("ok"), Some(42));
+    for key in ["nil", "absent"] {
+        assert_eq!(ratings.lookup(key, 1), 1);
+        assert_eq!(ratings.optional(key, Some(2)), Some(2));
+        assert_eq!(ratings.optional(key, None), None);
+    }
+    let index = IndexBox::<i64>::new(Default::default());
+    assert_eq!(index.lookup("absent", 1), 1);
+    assert_eq!(index.optional("absent", Some(2)), Some(2));
+    assert_eq!(index.optional("absent", None), None);
+    assert_eq!(index.or_nil("absent"), None);
     assert_eq!(Bag::new(42_i64).items(), vec![None]);
     assert_eq!(Bag::new(42_i64).map()["x"], None);
     assert_eq!(Twin::new(42_i64).nested()["outer"]["inner"], 42);
@@ -1691,6 +1714,19 @@ fun main() {
     check(NullableResult.branch(false, true) == 2L)
     check(NullableResult.reverse(true) == null)
     check(NullableResult.reverse(false) == "ok")
+    val ratings = Ratings<Long>(mutableMapOf("ok" to 42L, "nil" to null))
+    check(ratings.lookup("ok", 1L) == 42L)
+    check(ratings.orNil("ok") == 42L)
+    for (key in listOf("nil", "absent")) {
+        check(ratings.lookup(key, 1L) == 1L)
+        check(ratings.optional(key, 2L) == 2L)
+        check(ratings.optional(key, null) == null)
+    }
+    val index = IndexBox<Long>(mutableMapOf())
+    check(index.lookup("absent", 1L) == 1L)
+    check(index.optional("absent", 2L) == 2L)
+    check(index.optional("absent", null) == null)
+    check(index.orNil("absent") == null)
     check(Bag(42L).items() == listOf(null))
     check(Bag(42L).map() == mapOf("x" to null))
     for ((flag, expected) in mapOf(true to "y", false to "z")) {

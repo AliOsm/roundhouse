@@ -35,25 +35,34 @@ fn assert_item_signatures(app: &roundhouse::App, instance: Ty, singleton: Ty) {
 
 #[test]
 fn source_gem_singleton_signature_and_app_precedence() {
-    for (binder, declarations, instance, singleton) in [
-        ("[T]", "", Ty::Bool, Ty::Str),
-        ("", "def self.item: () -> Integer", Ty::Bool, Ty::Int),
-        ("[T]", "def item: () -> T", Ty::Bool, Ty::Str),
-        ("[T]", "def self.item: () -> Integer", Ty::Bool, Ty::Int),
+    let plain = "class Box\n def self.item: () -> Integer\nend\n";
+    let generic = "class Box[T]\n def self.item: () -> String\nend\n";
+    let both = "class Box[T]\n def item: () -> Array[T]\n def self.item: () -> String\nend\n";
+    let reader = "class Box[T]\n def item: () -> Array[T]\nend\n";
+    let combined = format!("{reader}{plain}");
+    let reversed = format!("{plain}{reader}");
+    for (first, second, instance, singleton) in [
+        ("", "", Ty::Bool, Ty::Str),
+        (plain, "", Ty::Bool, Ty::Int),
+        ("class Box[T]\n def item: () -> T\nend\n", "", Ty::Bool, Ty::Str),
+        ("class Box[T]\n def self.item: () -> Integer\nend\n", "", Ty::Bool, Ty::Int),
         (
-            "[T]",
-            "def item: () -> T\n def self.item: () -> Integer",
+            "class Box[T]\n def item: () -> T\n def self.item: () -> Integer\nend\n",
+            "",
             Ty::Bool,
             Ty::Int,
         ),
-        (
-            "[T]",
-            "def item: () -> Array[T]\n def self.item: () -> Integer",
-            Ty::Array {
-                elem: Ty::Bool.into(),
-            },
-            Ty::Int,
-        ),
+        (both, "", Ty::Array { elem: Ty::Bool.into() }, Ty::Str),
+        // Last app declaration wins on its own side only, in either file order.
+        (plain, generic, Ty::Bool, Ty::Str),
+        (generic, plain, Ty::Bool, Ty::Int),
+        (plain, both, Ty::Array { elem: Ty::Bool.into() }, Ty::Str),
+        (both, plain, Ty::Array { elem: Ty::Bool.into() }, Ty::Int),
+        (both, generic, Ty::Array { elem: Ty::Bool.into() }, Ty::Str),
+        (reader, plain, Ty::Array { elem: Ty::Bool.into() }, Ty::Int),
+        (plain, reader, Ty::Array { elem: Ty::Bool.into() }, Ty::Int),
+        (combined.as_str(), "", Ty::Array { elem: Ty::Bool.into() }, Ty::Int),
+        (reversed.as_str(), "", Ty::Array { elem: Ty::Bool.into() }, Ty::Int),
     ] {
         let dir = scratch::dir("source-gem-generic");
         let write = |path: &str, content: &str| {
@@ -86,15 +95,46 @@ fn source_gem_singleton_signature_and_app_precedence() {
             &format!("{gem}/sig/box.rbs"),
             "class Box[T]\n def item: () -> T\n def self.item: () -> String\nend\n",
         );
-        if !declarations.is_empty() {
-            write(
-                "sig/box.rbs",
-                &format!("class Box{binder}\n {declarations}\nend\n"),
-            );
+        for (path, declarations) in [("sig/box.rbs", first), ("sig/second.rbs", second)] {
+            if !declarations.is_empty() {
+                write(path, declarations);
+            }
         }
         let mut app = roundhouse::ingest::ingest_app(&dir).unwrap();
         roundhouse::analyze::Analyzer::new(&app).analyze(&mut app);
         assert_item_signatures(&app, instance, singleton);
+    }
+}
+
+#[test]
+fn plain_reopenings_update_an_attached_class_only_signature() {
+    let generic = "class Box[T]\n def self.item: () -> String\nend\n";
+    let plain = "class Box\n def self.item: () -> Integer\nend\n";
+    let combined = format!("{generic}{plain}");
+    let reversed = format!("{plain}{generic}");
+    for (first, second, expected) in [
+        (generic, plain, Ty::Int),
+        (plain, generic, Ty::Str),
+        (combined.as_str(), "", Ty::Int),
+        (reversed.as_str(), "", Ty::Str),
+    ] {
+        let dir = scratch::dir("singleton-reopen");
+        for (path, content) in [
+            ("lib/box.rb", "class Box\n def self.item; 1; end\nend\n"),
+            ("sig/box.rbs", first),
+            ("sig/second.rbs", second),
+        ] {
+            let path = dir.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, content).unwrap();
+        }
+        let app = roundhouse::ingest::ingest_app(&dir).unwrap();
+        let class = app.library_classes.iter().find(|c| c.name.0.as_str() == "Box").unwrap();
+        let method = class.methods().find(|m| m.name.as_str() == "item").unwrap();
+        let declared = &app.rbs_signatures[&class.name][&method.name];
+        assert_eq!(method.signature.as_ref(), Some(declared));
+        let Ty::Fn(sig) = declared else { panic!("missing singleton signature") };
+        assert_eq!(*sig.ret, expected);
     }
 }
 

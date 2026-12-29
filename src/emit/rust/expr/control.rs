@@ -494,13 +494,16 @@ pub(super) fn emit_bool_op(
                     // Thread-local module-singleton slot (ViewHelpers
                     // @slots) — borrow in place instead of cloning the
                     // map snapshot out of the slot first.
-                    if let Some(get_s) = super::module_singleton_hash_get(r, &key_s) {
-                        return format!("{get_s}.unwrap_or({default_s})");
-                    }
-                    let recv_s = emit_expr(r);
-                    return format!(
-                        "{recv_s}.get({key_s}).cloned().unwrap_or({default_s})"
-                    );
+                    let get = super::module_singleton_hash_get(r, &key_s)
+                        .unwrap_or_else(|| format!("{}.get({key_s}).cloned()", emit_expr(r)));
+                    // Hash[K, T?] has two ways to miss: no entry or a stored nil.
+                    // Only the lookup adds an extra Option around the stored value.
+                    let generic = value.contains_class_param();
+                    let flatten = if generic && super::util::is_option_ty(value) { ".flatten()" } else { "" };
+                    let optional_default = right.ty.as_ref().is_some_and(super::util::is_option_ty)
+                        || matches!(&*right.node, ExprNode::Lit { value: Literal::Nil });
+                    let fallback = if generic && optional_default { "or" } else { "unwrap_or" };
+                    return format!("{get}{flatten}.{fallback}({default_s})");
                 }
             }
             // `Option<Untyped>` (Value) `||` literal — the default
