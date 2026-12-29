@@ -2820,3 +2820,19 @@ end
     assert!(matches!(&lookup.method_at(1).body.ty,
         Some(Ty::TypeParam { binder, index: 1 }) if binder.owner == lookup.name));
 }
+
+#[test]
+fn compound_bounds_stay_gradual_and_unbounded_binders_round_trip() {
+    for decl in ["T < Array[String]", "out T", "T"] {
+        let rbs = format!("class Holder[{decl}]\n  @value: T\nend\n");
+        let ivars = parse_app_ivars(&rbs).unwrap();
+        let actual = &ivars[&ClassId("Holder".into())][&Symbol::from("value")];
+        if decl != "T" {
+            assert_eq!(actual, &Ty::Untyped, "{decl}");
+        } else {
+            let encoded = serde_json::to_string(actual).unwrap();
+            assert!(!encoded.contains("upper_bounds"), "{encoded}");
+            assert_eq!(serde_json::from_str::<Ty>(&encoded).unwrap(), *actual);
+        }
+    }
+}
