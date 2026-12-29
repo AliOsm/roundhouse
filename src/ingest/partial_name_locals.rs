@@ -72,6 +72,8 @@ fn assigns(e: &Expr, local: &Symbol) -> bool {
         ExprNode::Assign { target, .. } | ExprNode::OpAssign { target, .. } => names(target),
         ExprNode::MultiAssign { targets, .. } => targets.iter().any(names),
         ExprNode::Lambda { .. } => crate::lower::nested_hidden_id::binds(e, local),
+        // Whatever its pattern binds.
+        ExprNode::MatchRequired { .. } | ExprNode::CaseMatch { .. } | ExprNode::MatchPredicate { .. } => true,
         _ => false,
     };
     e.node.for_each_child(&mut |c| found |= assigns(c, local));
@@ -177,6 +179,11 @@ fn scan(e: &Expr, dir: Option<&str>, partial: &str, local: &Symbol, handed: &mut
         handed.known &= named.is_none();
         return;
     };
+    // Under a String key Rails leaves the local nil, where the lowering of a render reads it.
+    if given.iter().any(|(k, _)| matches!(&*k.node, ExprNode::Lit { value: Literal::Str { value } } if value == local.as_str())) {
+        handed.known = false;
+        return;
+    }
     let splat = given.iter().any(|(k, _)| matches!(&*k.node, ExprNode::KeywordSplat { .. })) || given.iter().any(|(_, v)| matches!(&*v.node, ExprNode::KeywordSplat { .. }));
     match entry(&given, local.as_str()) {
         Some(value) => {

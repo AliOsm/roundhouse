@@ -16,6 +16,7 @@ fn a_name_that_is_not_written_out_stays_reported() {
     for case in [
         page("<%= render \"shared/box\", top: \"desk/#{article.title}\", title: \"k\" %>"),
         page("<%= render partial: \"shared/box\", object: article.title, as: :top, locals: { title: \"k\" } %>"),
+        page("<%= render partial: \"shared/box\", locals: { \"top\" => \"desk/side\", title: \"k\" } %>"),
         page("<%= render \"box\", top: article.title, title: \"k\" %>"),
         app().edit("app/controllers/articles_controller.rb", "class ArticlesController < ApplicationController\n", handler),
     ] {
