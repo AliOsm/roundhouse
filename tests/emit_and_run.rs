@@ -5,6 +5,10 @@
 //! disagree: `check` is clean and the emitted program fails. Each is a
 //! complete statement of the fix: make it pass and drop the `#[ignore]`.
 
+#[path = "support/layout_by_action_app.rs"]
+mod layout_by_action_app;
+#[path = "emit_and_run/layout_by_action.rs"]
+mod layout_by_action;
 #[path = "support/route_params_app.rs"]
 mod route_params_app;
 #[path = "emit_and_run/route_params.rs"]
@@ -22558,6 +22562,10 @@ mod dynamic_where_forms;
 mod enum_cross_class_mapping;
 #[path = "emit_and_run/jbuilder_record_values.rs"]
 mod jbuilder_record_values;
+#[path = "support/jbuilder_trees_app.rs"]
+mod jbuilder_trees_app;
+#[path = "emit_and_run/jbuilder_trees.rs"]
+mod jbuilder_trees;
 #[path = "support/jbuilder_cases.rs"]
 mod jbuilder_cases;
 #[path = "emit_and_run/jbuilder_extract_temporal.rs"]

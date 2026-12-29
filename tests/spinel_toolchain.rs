@@ -24,6 +24,10 @@
 //! (article_broadcasts, views suite) tracked in
 //! `project_lowered_ir_gaps_for_runnability`.
 
+#[path = "support/layout_by_action_app.rs"]
+mod layout_by_action_app;
+#[path = "spinel_toolchain/layout_by_action.rs"]
+mod layout_by_action;
 #[path = "support/route_params_app.rs"]
 mod route_params_app;
 #[path = "spinel_toolchain/route_params.rs"]
@@ -1907,6 +1911,10 @@ mod filter_ivar_type;
 #[path = "support/jbuilder_cases.rs"]
 #[allow(dead_code)]
 mod jbuilder_cases;
+#[path = "support/jbuilder_trees_app.rs"]
+mod jbuilder_trees_app;
+#[path = "spinel_toolchain/jbuilder_trees.rs"]
+mod jbuilder_trees;
 #[path = "spinel_toolchain/jbuilder_blocks_and_values.rs"]
 mod jbuilder_blocks_and_values;
 #[path = "support/time_tag_text_app.rs"]
