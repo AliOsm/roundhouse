@@ -5,6 +5,12 @@ use serde_json::json;
 #[path = "../runtime/rust/param_value.rs"]
 mod param_value;
 
+// The nextest archive can run without a Cargo registry. Compile the emitted
+// module with this test and check its entire source against fresh output.
+mod fields {
+    include!("support/rust_library_union_size.inc");
+}
+
 #[test]
 fn size_and_empty_on_container_unions_use_the_value_representation() {
     let source = br#"
@@ -33,8 +39,18 @@ end
 "#;
     let classes = parse_library_with_rbs(source, rbs, "fields.rb").unwrap();
     let rs = emit_runtime_module(&classes[0].methods().cloned().collect::<Vec<_>>()).unwrap();
-    assert_eq!(rs.matches("crate::param_value::length(").count(), 4, "{rs}");
-    assert!(rs.contains("crate::param_value::is_empty("), "{rs}");
+    assert_eq!(rs.trim(), include_str!("support/rust_library_union_size.inc").trim());
+    assert_eq!(fields::count_items(json!("é🥳")), 2);
+    assert_eq!(fields::count_items(json!([null, false, 1])), 3);
+    assert_eq!(fields::width(json!("é")), 1);
+    assert_eq!(fields::width(json!([1, 2, 3])), 3);
+    assert_eq!(fields::width(json!({"n": 0})), 1);
+    assert_eq!(fields::guarded(json!([1, 2])), 2);
+    assert_eq!(fields::guarded(json!("🥳")), 1);
+    assert!(fields::blank(json!([])));
+    assert!(fields::blank(json!({})));
+    assert!(!fields::blank(json!([""])));
+    assert!(!fields::blank(json!({"n": ""})));
 }
 
 #[test]
