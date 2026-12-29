@@ -683,6 +683,15 @@ impl Reader<'_> {
             here.append(&mut included);
             included = here;
         }
+        let mut gem_modules: Vec<ClassId> = Vec::new();
+        for (filter, name) in &self.config.includes {
+            if GEM_MODULES.contains(&name.0.as_str())
+                && types.iter().any(|t| filter.applies_to(*t))
+                && !gem_modules.contains(name)
+            {
+                gem_modules.push(name.clone());
+            }
+        }
         // Not the session's `response` when the group, or a module it includes, defines its own.
         let session_response = request
             && !lets.iter().any(|(n, _, _)| n == "response")
@@ -823,7 +832,7 @@ impl Reader<'_> {
             body_classes: Vec::new(),
             helpers,
             constants: Vec::new(),
-            includes: Vec::new(),
+            includes: gem_modules,
             prepends: Vec::new(),
             unharnessed: None,
             top_level_loads: Vec::new(),
@@ -915,6 +924,17 @@ pub fn helper_file_name(required: &str) -> Option<&'static str> {
         _ => None,
     }
 }
+
+/// Modules of gems the emitted Ruby test helper loads: each group's test class includes the gem's own.
+/// (`lower::ruby_family_gems` refuses them on a target that does not run the gem.)
+const GEM_MODULES: &[&str] = &["FactoryBot::Syntax::Methods"];
+
+/// What `FactoryBot::Syntax::Methods` defines.
+const FACTORY_BOT_METHODS: &[&str] = &[
+    "attributes_for", "attributes_for_list", "attributes_for_pair", "build", "build_list", "build_pair", "build_stubbed",
+    "build_stubbed_list", "build_stubbed_pair", "create", "create_list", "create_pair", "generate", "generate_list", "null",
+    "null_list", "null_pair",
+];
 
 /// Configuration blocks that set up only matchers, which a spec reaches by name (refused there).
 const MATCHER_LIBRARIES: &[&str] = &["Shoulda::Matchers"];
@@ -1030,7 +1050,8 @@ impl SpecConfig {
 
     /// Once every helper file is read: a `config.include` of a module no
     /// support file defines is refused, unless it is one Rails already
-    /// mixes into its test cases (the harness's TestBase provides it).
+    /// mixes into its test cases (the harness's TestBase provides it) or
+    /// one of `GEM_MODULES`.
     /// Expectations in the helper methods read like those in examples.
     pub fn finish(&mut self, file: &str) -> IngestResult<()> {
         const PROVIDED: [&str; 2] = ["ActiveSupport::Testing::TimeHelpers", "ActiveJob::TestHelper"];
@@ -1039,7 +1060,7 @@ impl SpecConfig {
             if PROVIDED.contains(&name.0.as_str()) {
                 continue;
             }
-            if self.support_modules.iter().any(|lc| lc.name == name) {
+            if GEM_MODULES.contains(&name.0.as_str()) || self.support_modules.iter().any(|lc| lc.name == name) {
                 kept.push((filter, name));
                 continue;
             }
@@ -1053,6 +1074,24 @@ impl SpecConfig {
             self.refused.push(filter);
         }
         self.includes = kept;
+        // A helper's own `create` is copied onto the test class, ahead of the gem's whatever Ruby's order (and its `super`
+        // would find none).
+        let gem_filters: Vec<TypeFilter> =
+            self.includes.iter().filter(|(_, n)| GEM_MODULES.contains(&n.0.as_str())).map(|(f, _)| f.clone()).collect();
+        if !gem_filters.is_empty() {
+            let own = self
+                .includes
+                .iter()
+                .flat_map(|(_, name)| support_ancestors(&self.support_modules, name))
+                .flat_map(|lc| lc.methods().map(|m| m.name.clone()).collect::<Vec<_>>())
+                .chain(self.helper_defs.iter().map(|d| d.name.clone()))
+                .find(|m| FACTORY_BOT_METHODS.contains(&m.as_str()));
+            if let Some(own) = own {
+                for filter in gem_filters {
+                    self.refuse_helper(file, &format!("a helper method `{}` beside FactoryBot's", own.as_str()), filter)?;
+                }
+            }
+        }
         // A helper body this subset cannot read is left as written: the
         // call it makes (`expect`, `described_class`) is then an analysis
         // error in every module that reaches it.
@@ -3580,7 +3619,8 @@ end
     #[test]
     fn unread_helper_items_are_refused() {
         for (find, replace) in [
-            ("config.include JsonHelpers, type: :request", "config.include FactoryBot::Syntax::Methods"),
+            ("config.include JsonHelpers, type: :request", "config.include Capybara::DSL"),
+            ("config.filter_rails_from_backtrace!\n", "config.include FactoryBot::Syntax::Methods\nend\ndef create(name)\n  name\nend\nRSpec.configure do |config|\n"),
             ("config.filter_rails_from_backtrace!", "config.around { |example| example.run }"),
             ("config.filter_rails_from_backtrace!", "config.around(:each) { |example| example.run }"),
             ("config.filter_rails_from_backtrace!", "config.around(:each, type: :model) { |example| example.run }"),
