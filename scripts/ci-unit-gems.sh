@@ -8,13 +8,14 @@ gem install --no-document surfguard -v 0.3.0
 gem install --no-document net-smtp
 # mocha: an emitted RSpec suite's rspec-mocks chains run through it (tests/emit_and_run/rspec_specs.rs).
 gem install --no-document mocha
-# factory_bot: an emitted RSpec suite's factories are built by it (tests/emit_and_run/rspec_specs.rs).
-gem install --no-document factory_bot
 # rspec: gems' own specs (tests/upstream).
 gem install --no-document rspec -v 3.13.2
 # The Rails the fixture locks (see generate-fixture), whole: the native Rails controls need
 # actionpack, actionview, actioncable and railties too, and skip without them.
 gem install --no-document rails -v 8.1.4
+# factory_bot: an emitted RSpec suite's factories are built by it (tests/emit_and_run/rspec_specs.rs). Not above Rails: it
+# would bring in a newer Active Support than that Rails takes.
+gem install --no-document factory_bot
 # jbuilder for the Jbuilder oracle (tests/jbuilder_dynamic_partial_forms.rs), at the release it
 # renders with; its actionview and activesupport are the Rails above.
 gem install --no-document jbuilder -v 2.15.1
