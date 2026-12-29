@@ -127,7 +127,7 @@ fn rewrite(expr: &mut Expr, action: &Symbol, own: &dyn Fn(&str) -> Own) {
         }
     }
     let falls_back = |variants: &Variants| !variants.iter().any(|(name, _)| name == "any");
-    if arms.is_empty() || arms.iter().any(|(_, arm, variants)| !variants.is_empty() && falls_back(variants) && own(mime_of(arm).as_str()) == Own::Unread) {
+    if arms.is_empty() || arms.iter().any(|(_, arm, variants)| falls_back(variants) && own(mime_of(arm).as_str()) == Own::Unread) {
         return;
     }
     for (at, mut arm, variants) in arms {

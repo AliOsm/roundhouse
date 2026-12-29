@@ -83,6 +83,8 @@ mod lobsters_boot_calls;
 mod multi_json;
 #[path = "emit_and_run/active_model_serializer_08.rs"]
 mod active_model_serializer_08;
+#[path = "emit_and_run/respond_to_arm_type.rs"]
+mod respond_to_arm_type;
 #[path = "emit_and_run/respond_to_core_class.rs"]
 mod respond_to_core_class;
 #[path = "emit_and_run/deep_stringify_keys.rs"]
