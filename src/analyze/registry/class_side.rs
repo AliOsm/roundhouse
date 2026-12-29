@@ -177,7 +177,7 @@ fn declaration_closed(lc: &LibraryClass, declarations: &HashMap<&ClassId, Vec<&L
 }
 
 fn methods_closed(lc: &LibraryClass) -> bool {
-    lc.methods.iter().all(|m| {
+    lc.methods().all(|m| {
         !SINGLETON_METAPROGRAMMING.contains(&m.name.as_str())
             && !reaches_metaprogramming(&m.body)
             && m.params.iter().all(|p| p.default.as_ref().is_none_or(|d| !reaches_metaprogramming(d)))

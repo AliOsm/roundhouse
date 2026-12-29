@@ -106,8 +106,7 @@ pub(super) fn register(
         .iter()
         .flat_map(|class| {
             class
-                .methods
-                .iter()
+                .methods()
                 .map(move |method| (&class.name, method))
         })
         .chain(

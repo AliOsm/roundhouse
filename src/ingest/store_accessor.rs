@@ -19,7 +19,9 @@
 //! ```
 //!
 //! (`prepare` assigns the new Hash before either touches it, so reading a key
-//! of a nil column makes it `{}`, as in Rails. The column is read through
+//! of a nil column makes it `{}`, as in Rails. An `hstore` column's writer
+//! assigns the first pair with that Hash, whose values are cast then: Rails
+//! casts it at the next read, a String for a Symbol. The column is read through
 //! `self.`, so a column named `value` is not the writer's parameter.) A later
 //! declaration of the same accessor replaces an earlier one's, as Rails
 //! redefines it. Rails defines them in a module the class includes, so a
@@ -125,11 +127,15 @@ fn identifier(name: &str) -> bool {
     chars.next().is_some_and(|c| c == '_' || c.is_ascii_lowercase()) && chars.all(|c| c == '_' || c.is_ascii_alphanumeric())
 }
 
+fn model_column<'a>(model: &Model, schema: &'a Schema, column: &str) -> Option<&'a crate::schema::Column> {
+    schema.tables.get(&model.table.0)?.columns.iter().find(|c| c.name.as_str() == column)
+}
+
 /// A column whose reader answers the decoded Hash a String key reads as Rails' accessor does: a `store :col, coder:
 /// JSON` column, or a `json`/`jsonb` column of its own (not `serialize`d, coded or `has_json`'s), as the reader the
 /// emit writes classifies it.
 fn json_column(model: &Model, schema: &Schema, column: &crate::ident::Symbol) -> bool {
-    let Some(col) = schema.tables.get(&model.table.0).and_then(|t| t.columns.iter().find(|c| c.name == *column)) else {
+    let Some(col) = model_column(model, schema, column.as_str()) else {
         return false;
     };
     let slot = ColumnSlot::classify(col, model);
@@ -177,13 +183,24 @@ pub(super) fn expand(app: &mut App) {
             let ModelBodyItem::Unknown { expr, .. } = &model.body[at] else { continue };
             let span = expr.span;
             let Some((column, keys)) = accessors(model, &app.schema, expr) else { continue };
+            let hstore = model_column(model, &app.schema, &column).is_some_and(|col| ColumnSlot::classify(col, model).is_hstore());
             let mut source = String::new();
             for (key, accessor) in keys {
                 let init = format!("  self.{column} = {{}} if self.{column}.nil?\n");
                 let slot = format!("self.{column}[{key:?}]");
+                // Rails casts the Hash a write into a NULL column makes only when it is read, so an hstore's first
+                // value is a String at once; one written into a Hash already read is one after the save.
+                let write = if hstore {
+                    format!(
+                        "  if self.{column}.nil? && value.nil?\n    self.{column} = {{}}\n  elsif self.{column}.nil?\n    \
+                         self.{column} = {{ {key:?} => value }}\n  elsif value != {slot}\n    {slot} = value\n  end\n"
+                    )
+                } else {
+                    format!("{init}  {slot} = value if value != {slot}\n")
+                };
                 for (name, store, params, body) in [
                     (accessor.clone(), format!("_read_store_{accessor}"), "", format!("{init}  {slot}\n")),
-                    (format!("{accessor}="), format!("_write_store_{accessor}"), "(value)", format!("{init}  {slot} = value if value != {slot}\n")),
+                    (format!("{accessor}="), format!("_write_store_{accessor}"), "(value)", write),
                 ] {
                     if !defined.insert(name.clone()) {
                         continue;

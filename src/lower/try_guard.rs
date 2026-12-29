@@ -814,7 +814,7 @@ pub(crate) fn collect_definers(app: &App) -> HashMap<Symbol, HashSet<Symbol>> {
     }
     for lc in &app.library_classes {
         let owner = lc.name.0.clone();
-        for method in &lc.methods {
+        for method in lc.methods() {
             if matches!(method.receiver, MethodReceiver::Instance) {
                 out.entry(method.name.clone()).or_default().insert(owner.clone());
             }

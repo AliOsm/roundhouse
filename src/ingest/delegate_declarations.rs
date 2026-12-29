@@ -59,7 +59,7 @@ enum DelegatePrefix {
 }
 
 pub(super) struct DelegateEligibility<'a> {
-    methods: &'a [MethodDef],
+    methods: &'a [&'a MethodDef],
     called_with_args: &'a CallsWithArguments,
     class_called_with_args: Option<&'a CallsWithArguments>,
     blocked_names: &'a HashSet<String>,
@@ -75,7 +75,7 @@ pub(super) struct DelegateEligibility<'a> {
 
 impl<'a> DelegateEligibility<'a> {
     pub(super) fn new(
-        methods: &'a [MethodDef],
+        methods: &'a [&'a MethodDef],
         called_with_args: &'a CallsWithArguments,
         blocked_names: &'a HashSet<String>,
         supported_target_methods: Option<&'a HashSet<(String, String, usize)>>,
@@ -612,20 +612,20 @@ fn generated_name(method: &str, prefix: &DelegatePrefix, target: &str) -> String
     }
 }
 
-pub(super) fn names_called_with_arguments(
-    methods: &[MethodDef],
+pub(super) fn names_called_with_arguments<'a>(
+    methods: impl Iterator<Item = &'a MethodDef>,
     additional_method_bodies: &[Expr],
 ) -> CallsWithArguments {
     names_called_with_arguments_for(methods, MethodReceiver::Instance, additional_method_bodies)
 }
 
-pub(super) fn names_called_with_arguments_for(
-    methods: &[MethodDef],
+pub(super) fn names_called_with_arguments_for<'a>(
+    methods: impl Iterator<Item = &'a MethodDef>,
     receiver: MethodReceiver,
     additional_method_bodies: &[Expr],
 ) -> CallsWithArguments {
     let mut out = CallsWithArguments::default();
-    for method in methods.iter().filter(|method| method.receiver == receiver) {
+    for method in methods.filter(|method| method.receiver == receiver) {
         collect_calls_with_args(&method.body, &mut out);
     }
     for expr in additional_method_bodies {

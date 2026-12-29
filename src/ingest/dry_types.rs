@@ -694,7 +694,12 @@ pub(super) fn holds_dry_type(
 ) -> bool {
     let own = matches!(&*expr.node, ExprNode::Const { path }
         if types_module_of(path, holder, types_modules, names)
-            .is_some_and(|(module, _, rest)| !plain.contains(&format!("{module}::{}", rest.join("::")))))
+            .is_some_and(|(module, _, rest)| {
+                let full = format!("{module}::{}", rest.join("::"));
+                // A bare name the module does not hold is the top level's.
+                let top_level = matches!(path.as_slice(), [name] if !names.contains(&full) && plain.contains(name.as_str()));
+                !plain.contains(&full) && !top_level
+            }))
         // `Instance(X)`, `Constructor(X)` in a `Types` module's own body.
         || matches!(&*expr.node, ExprNode::Send { recv: None, method, .. }
             if matches!(method.as_str(), "Instance" | "Constructor" | "Array" | "Hash" | "Interface")
@@ -718,7 +723,7 @@ pub(super) fn plain_constants(
             .filter(|lc| types_modules.iter().any(|(m, _)| m == lc.name.0.as_str()))
             .flat_map(|lc| {
                 let holder = lc.name.0.as_str();
-                lc.constants().map(move |(n, v)| (format!("{holder}::{}", n.as_str()), v, holder))
+                lc.constants_by_full_name().map(move |(name, value)| (name, value, holder))
             })
             .filter(|(full, v, holder)| {
                 !plain.contains(full) && !holds_dry_type(v, holder, types_modules, names, &plain)

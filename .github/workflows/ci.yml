@@ -369,10 +369,11 @@ jobs:
     needs: plan
     if: ${{ contains(fromJSON(needs.plan.outputs.jobs), 'build-wasm') }}
     runs-on: ubuntu-latest
-    # The job normally finishes in a few minutes; a hung apt install
-    # once rode the old 45-minute ceiling and stalled the whole
-    # build-site → smoke → deploy tail behind it (2026-08-19).
-    timeout-minutes: 15
+    # A hung apt install once rode the old 45-minute ceiling and stalled
+    # the whole build-site → smoke → deploy tail behind it (2026-08-19).
+    # Not 15 minutes any more: the release build alone takes 12 to 14 now,
+    # and the limit cancelled two Full validations in a row (2026-12-28).
+    timeout-minutes: 30
 
     steps:
       - uses: actions/checkout@v7

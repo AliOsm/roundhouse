@@ -222,9 +222,7 @@ impl Facts {
         }
         for lc in app.library_classes.iter().chain(app.rails_application.iter()) {
             let name = lc.name.0.as_str().to_string();
-            for (c, _) in lc.constants() {
-                tree.insert(format!("{name}::{}", c.as_str()));
-            }
+            tree.extend(lc.constants_by_full_name().map(|(name, _)| name));
             tree.insert(name);
         }
         let mut tree_and_prefixes = tree.clone();

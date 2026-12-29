@@ -344,6 +344,7 @@ fn tiny_blog_round_trips() {
         sources: vec![],
         wrap_parameters_by_default: false,
         hidden_field_autocomplete: false,
+        executor_around_test_case: false,
         active_job_retry_jitter: 0.0,
         yjit: Default::default(),
         ports_active_model_validator: false,

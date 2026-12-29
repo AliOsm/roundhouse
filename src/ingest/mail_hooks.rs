@@ -72,7 +72,7 @@ fn hears(method: &crate::dialect::MethodDef) -> bool {
 
 /// Whether a class answers what Mail calls on an interceptor or observer.
 pub(super) fn hears_of_mail(class: &crate::dialect::LibraryClass) -> bool {
-    class.methods.iter().any(hears)
+    class.methods().any(hears)
 }
 
 fn registers(method: &str) -> bool {
@@ -539,7 +539,7 @@ pub(super) fn carry<V: Vfs + ?Sized>(vfs: &V, dir: &Path, path_gems: &[std::path
             moved.push(call);
             false
         });
-        for m in lc.methods.iter_mut() {
+        for m in lc.methods_mut() {
             let implicit = mailer && m.receiver == MethodReceiver::Class;
             // A method's `self` is the class only on the class side.
             let owner = Some(name.as_str());
@@ -668,7 +668,7 @@ fn name_lifted_lists(app: &mut App, setting: &str, names: &Names<'_>) -> usize {
     }
     let mut count = 0;
     let prefix = format!("action_mailer_{setting}__from_");
-    for m in app.rails_application.iter_mut().flat_map(|a| a.methods.iter_mut()).filter(|m| m.name.as_str().starts_with(&prefix)) {
+    for m in app.rails_application.iter_mut().flat_map(|a| a.methods_mut()).filter(|m| m.name.as_str().starts_with(&prefix)) {
         walk(&mut m.body, names, &mut count);
     }
     count
@@ -682,7 +682,7 @@ pub(crate) fn expand(app: &mut App) {
     crate::lower::for_each_emit_body(app, &mut by_name);
     let hooks = app.mail_hooks.clone();
     // Not the registered classes alone: one may inherit the method, or take it from a module.
-    for m in app.library_classes.iter_mut().flat_map(|lc| lc.methods.iter_mut()).filter(|m| hears(m)) {
+    for m in app.library_classes.iter_mut().flat_map(|lc| lc.methods_mut()).filter(|m| hears(m)) {
         if let Some(param) = m.params.first().map(|p| p.name.clone()) {
             on_the_message(&mut m.body, &param);
         }
@@ -703,7 +703,7 @@ pub(crate) fn expand(app: &mut App) {
     let Ok(generated) = super::prism::scope(|| super::library_class::ingest_library_classes(text.as_bytes(), "<mail_hooks>")).0 else {
         return;
     };
-    let methods: Vec<_> = generated.into_iter().flat_map(|c| c.methods).collect();
+    let methods: Vec<_> = generated.into_iter().flat_map(|c| c.into_methods()).collect();
     let mailers = crate::lower::mailer_class_side::mailer_names(app);
     for lc in app.library_classes.iter_mut() {
         let root = !lc.parent.as_ref().is_some_and(|p| mailers.contains(p.0.as_str().trim_start_matches("::")));
@@ -713,7 +713,7 @@ pub(crate) fn expand(app: &mut App) {
         for method in &methods {
             let mut own = method.clone();
             own.enclosing_class = Some(lc.name.0.clone());
-            lc.methods.push(own);
+            lc.add_method(own);
         }
     }
 }
