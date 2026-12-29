@@ -1005,7 +1005,7 @@ fn ingest_library_classes_impl(
                     for call in reopening.ran.calls_mut() {
                         call.decisions |= crate::expr::REPLAYED_CLASS_BODY;
                     }
-                    class.ran.insert(reopening.ran.into_statements());
+                    class.ran.insert_written(reopening.ran.into_statements());
                 }
                 class.edit_methods(|methods| methods.sort_by_key(|method| method.name_span.start));
                 let factory_body = file_data_declaration(&statement).and_then(|(_, call)| call.block())
@@ -3698,8 +3698,8 @@ impl DeclBody {
     /// A write to a class variable, after what the walk has taken.
     fn variable(&mut self, write: Expr) {
         self.note();
-        let at = write.span.start;
-        self.ran.push(crate::class_body::BodyStatement { item: crate::class_body::BodyItem::Variable(write), at });
+        let by = crate::class_body::RanBy::Class;
+        self.ran.push(crate::class_body::BodyStatement { item: crate::class_body::BodyItem::Variable(write), by });
     }
 
     /// The same for what was put anywhere in the lists, not at their ends:
@@ -3710,7 +3710,7 @@ impl DeclBody {
         self.noted = [0; 4];
         self.note();
         let late = std::mem::take(&mut self.ran).into_statements();
-        walked.insert(late.into_iter().filter(|s| !known.contains(&s.span())));
+        walked.insert_written(late.into_iter().filter(|s| !known.contains(&s.span())));
         self.ran = walked;
     }
 
