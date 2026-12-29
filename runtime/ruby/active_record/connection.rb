@@ -846,7 +846,9 @@ module ActiveRecord
       unless attributes.is_a?(Hash)
         raise ArgumentError, "assign_attributes requires an attribute Hash"
       end
-      attributes.each { |name, value| _assign_mass_attribute(name.to_s, value) }
+      # A Hash value last, as Rails assigns it.
+      attributes.each { |name, value| _assign_mass_attribute(name.to_s, value) unless value.is_a?(Hash) }
+      attributes.each { |name, value| _assign_mass_attribute(name.to_s, value) if value.is_a?(Hash) }
       nil
     end
 

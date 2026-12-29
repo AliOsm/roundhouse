@@ -6,7 +6,7 @@ mod prerequisite;
 
 use super::emit_and_run::{Overlay, empty_app};
 
-const COLUMNS: &str = "    t.integer \"room_id\"\n    t.string \"name\"\n    t.string \"nick\"\n    t.string \"type\"\n    t.decimal \"price\", precision: 8, scale: 2\n    t.datetime \"seen_at\"\n    t.json \"prefs\"\n    t.text \"notes\"\n    t.text \"tags\"\n    t.text \"marks\"\n";
+const COLUMNS: &str = "    t.integer \"room_id\"\n    t.string \"name\"\n    t.string \"nick\"\n    t.string \"type\"\n    t.decimal \"price\", precision: 8, scale: 2\n    t.datetime \"seen_at\"\n    t.json \"prefs\"\n    t.text \"notes\"\n    t.text \"tags\"\n    t.text \"marks\"\n    t.json \"extra\"\n";
 
 const LAMP: &str = r#"class Lamp < ApplicationRecord
   belongs_to :room, optional: true
@@ -50,11 +50,43 @@ const LAMP: &str = r#"class Lamp < ApplicationRecord
     prefs
   end
 
+  # Keeps an empty value as NULL.
+  def extra=(value)
+    super(value.presence)
+  end
+
+  def fill_extra
+    (self.extra ||= {}).class.name
+  end
+
+  def self.filled_desk
+    desk = DeskLamp.new(name: "desk")
+    (desk.prefs ||= {})["k"] = "v"
+    desk.save!
+    Lamp.find(desk.id).prefs
+  end
+
+  def self.beside_own_local
+    __rh_filled_1 = "mine"
+    prefs = (Lamp.where(name: "own").first.prefs ||= {})
+    prefs["k"] = "v"
+    __rh_filled_1
+  end
+
   def self.filled(lamp)
     (lamp.prefs ||= {})["k"] ||= "new"
     (lamp.prefs ||= { a: 1 })
     lamp.save!
     lamp.prefs
+  end
+end
+"#;
+
+const BASE: &str = r#"class ApplicationRecord < ActiveRecord::Base
+  primary_abstract_class
+
+  def remember(key, value)
+    (self.prefs ||= {})[key] = value
   end
 end
 "#;
@@ -67,6 +99,40 @@ const CODER: &str = r#"class BlankCoder
 
   def self.load(text)
     text.nil? ? nil : JSON.parse(text)
+  end
+end
+"#;
+
+/// No model, with an attribute named as one's column.
+const SHADE: &str = r#"class Shade
+  def prefs = @prefs
+
+  def prefs=(value)
+    @prefs = value.empty? ? nil : value
+  end
+
+  def fill
+    prefs = (self.prefs ||= {})
+    prefs.class.name
+  end
+
+  attr_writer :notes
+
+  # Kept, though the reader has nil for an empty value.
+  def notes = @notes.presence
+
+  def note
+    (self.notes ||= {})["k"] = "v"
+    notes
+  end
+
+  class << self
+    attr_accessor :tags
+  end
+
+  def self.tag
+    (Shade.tags ||= []) << 1
+    Shade.tags
   end
 end
 "#;
@@ -146,6 +212,17 @@ check "filled over a value", Lamp.filled(Lamp.create!(name: "b", prefs: { "k" =>
 
 Lamp.create!(name: "first")
 check "a record read twice", Lamp.first_filled, { "k" => "v" }
+check "a subclass's record", Lamp.filled_desk, { "k" => "v" }
+Lamp.create!(name: "own")
+check "a local of the same name", Lamp.beside_own_local, "mine"
+check "a writer that keeps it as nil", Lamp.new.fill_extra, "Hash"
+abstract = Lamp.new(name: "z")
+abstract.remember("k", "v")
+abstract.save!
+check "in an abstract class", Lamp.find(abstract.id).prefs, { "k" => "v" }
+check "no model", Shade.new.fill, "Hash"
+check "no model's own reader", Shade.new.note, { "k" => "v" }
+check "a class's attribute", Shade.tag, [1]
 check "an empty value stored as NULL", Lamp.new.mark, "Hash"
 room.hang(%w[p q])
 check "built", Lamp.where(name: %w[p q]).order(:name).map(&:prefs), [{ "k" => "p" }, { "k" => "q" }]
@@ -164,6 +241,14 @@ desk.update!(given)
 raise "nil: #{desk.memo.inspect}" unless desk.memo.nil? && Lamp.find(desk.id).prefs == { "color" => nil }
 desk.update_attribute(:price, 1r / 4)
 raise "price: #{Lamp.find(desk.id).price}" unless Lamp.find(desk.id).price == 0.25
+desk.assign_attributes(sized: { "w" => 1 }, name: "wide")
+raise "a Hash last: #{desk.sized}" unless desk.sized == "wide 1"
+[nil, []].each do |given|
+  desk.update(given)
+  raise "updated with #{given.inspect}"
+rescue ArgumentError
+  nil
+end
 desk.update!(name_raw: "text")
 raise "name_raw: #{desk.name_raw}" unless desk.name_raw == "text"
 begin
@@ -174,7 +259,7 @@ rescue ActiveModel::UnknownAttributeError
 end
 "##;
 
-const DESK_LAMP: &str = "class DeskLamp < Lamp\n  attr_accessor :name_raw\n\n  def arm=(value)\n    self.nick = value\n  end\nend\n";
+const DESK_LAMP: &str = "class DeskLamp < Lamp\n  attr_accessor :name_raw\n  attr_reader :sized\n\n  def sized=(value)\n    @sized = \"#{name} #{value[\"w\"]}\"\n  end\n\n  def arm=(value)\n    self.nick = value\n  end\nend\n";
 
 fn app() -> Overlay {
     empty_app()
@@ -182,8 +267,9 @@ fn app() -> Overlay {
             "db/schema.rb",
             &format!("ActiveRecord::Schema[8.1].define(version: 1) do\n  create_table \"lamps\", force: :cascade do |t|\n{COLUMNS}  end\n\n  create_table \"rooms\", force: :cascade do |t|\n    t.string \"title\"\n  end\nend\n"),
         )
-        .write("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n")
+        .write("app/models/application_record.rb", BASE)
         .write("app/models/blank_coder.rb", CODER)
+        .write("app/models/shade.rb", SHADE)
         .write("app/models/lamp.rb", LAMP)
         .write("app/models/desk_lamp.rb", DESK_LAMP)
         .write("app/models/room.rb", ROOM)
@@ -193,6 +279,24 @@ fn app() -> Overlay {
 #[test]
 fn an_attribute_write_goes_through_the_records_writer() {
     app().run_ruby(&format!("{WRITES}{SUBCLASS}")).assert_passes();
+}
+
+/// `room.update(room_params)` where the parameters come to a model as the object that stands for them.
+#[test]
+fn permitted_parameters_update_a_model_with_its_own_writer() {
+    app()
+        .write("app/models/changer.rb", "class Changer\n  def self.change(record, given)\n    record.update(given)\n    record\n  end\nend\n")
+        .write("config/routes.rb", "Rails.application.routes.draw do\n  resources :rooms, only: :update\nend\n")
+        .write(
+            "app/controllers/rooms_controller.rb",
+            "class RoomsController < ApplicationController\n  def update\n    Changer.change(Room.find(params[:id]), room_params)\n    head :ok\n  end\n\n  private\n\n  def room_params\n    params.require(:room).permit(:title)\n  end\nend\n",
+        )
+        .run_ruby(
+            r##"room = Changer.change(Room.create!(title: "a"), RoomParams.from_raw({ "room" => { "title" => "b" } }))
+raise room.title unless Room.find(room.id).title == "b"
+"##,
+        )
+        .assert_passes();
 }
 
 #[test]
@@ -219,10 +323,7 @@ ActiveRecord::Schema.define do
 {COLUMNS}  end
   create_table(:rooms) {{ |t| t.string :title }}
 end
-class ApplicationRecord < ActiveRecord::Base
-  primary_abstract_class
-end
-{CODER}{LAMP}{DESK_LAMP}{ROOM}{WRITES}{SUBCLASS}"#
+{BASE}{CODER}{SHADE}{LAMP}{DESK_LAMP}{ROOM}{WRITES}{SUBCLASS}"#
     );
     let Some(out) = prerequisite::output_of(std::process::Command::new("ruby").args(["-e", &script])) else {
         return;
