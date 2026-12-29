@@ -4,7 +4,6 @@
 # before `app/models`:
 # - `ActionController::Base#render(body:)` keyword argument and non-textual
 #   `Content-Type` preservation (no `; charset=utf-8` on binary MIME types).
-# - `Turbo::StreamsChannel`'s broadcasts honoring `suppressing_turbo_broadcasts`.
 # - `GlobalID::Locator::BaseLocator`, `UnscopedLocator`, `GlobalID.app`, and
 #   `GlobalID::Locator.use(app, locator)` custom locator dispatch.
 require "cgi"
@@ -67,58 +66,3 @@ module ActionController
   Base.prepend(RenderBodyKwargCruby) if defined?(Base)
 end
 
-# Rails/turbo-rails' `Turbo::StreamsChannel` CRuby parity:
-# - Honor `Thread.current[:__rh_suppressing_turbo_broadcasts]` when models run
-#   inside `suppressing_turbo_broadcasts { ... }`.
-# Defined directly on `StreamsChannel.singleton_class` via `alias_method` rather
-# than `prepend` so Minitest's `Turbo::StreamsChannel.stub(:broadcast_*, ...)`
-# replaces the method cleanly without recursing through a prepended wrapper.
-if defined?(Turbo::StreamsChannel)
-  class << Turbo::StreamsChannel
-    %i[
-      broadcast_replace_to
-      broadcast_update_to
-      broadcast_remove_to
-      broadcast_append_to
-      broadcast_prepend_to
-      broadcast_before_to
-      broadcast_after_to
-      broadcast_action_to
-      broadcast_render_to
-      broadcast_refresh_to
-      broadcast_refresh_later_to
-      broadcast_replace_later_to
-      broadcast_update_later_to
-      broadcast_append_later_to
-      broadcast_prepend_later_to
-      broadcast_action_later_to
-      broadcast_render_later_to
-    ].each do |meth_name|
-      orig_name = :"__rh_orig_#{meth_name}"
-      next unless method_defined?(meth_name) && !method_defined?(orig_name)
-      alias_method orig_name, meth_name
-      define_method(meth_name) do |*args, **kwargs|
-        return nil if Thread.current[:__rh_suppressing_turbo_broadcasts]
-        send(orig_name, *args, **kwargs)
-      end
-    end
-  end
-end
-
-if defined?(ActiveRecord::Base) && !ActiveRecord::Base.respond_to?(:suppressing_turbo_broadcasts)
-  module ActiveRecord
-    class Base
-      def self.suppressing_turbo_broadcasts
-        prev = Thread.current[:__rh_suppressing_turbo_broadcasts]
-        Thread.current[:__rh_suppressing_turbo_broadcasts] = true
-        yield
-      ensure
-        Thread.current[:__rh_suppressing_turbo_broadcasts] = prev
-      end
-
-      def self.suppressed_turbo_broadcasts?
-        Thread.current[:__rh_suppressing_turbo_broadcasts] == true
-      end
-    end
-  end
-end

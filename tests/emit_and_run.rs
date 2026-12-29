@@ -667,6 +667,10 @@ mod active_model_conversion;
 mod turbo_native_contract;
 #[path = "emit_and_run/turbo_native.rs"]
 mod turbo_native;
+#[path = "support/turbo_suppress.rs"]
+mod turbo_suppress_contract;
+#[path = "emit_and_run/turbo_suppress.rs"]
+mod turbo_suppress;
 #[path = "support/turbo_sender.rs"]
 mod turbo_sender_contract;
 #[path = "emit_and_run/turbo_broadcastable.rs"]

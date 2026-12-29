@@ -26,6 +26,8 @@ struct Kind<'a> {
     rowless: bool,
     /// A row's class is known only from its `type`.
     by_type: bool,
+    /// The classes of the app that are kept quiet at times.
+    suppressed: &'a [ClassId],
     /// Answers `model_name`, which every call but a refresh asks for.
     named: bool,
 }
@@ -44,6 +46,7 @@ impl<'a> Kind<'a> {
                 .collect(),
             rowless: model.parent.is_none(),
             by_type: !model.sti_subclass_names.is_empty(),
+            suppressed: &model.suppressed_broadcasts,
             named: true,
         }
     }
@@ -51,7 +54,7 @@ impl<'a> Kind<'a> {
     fn of_class(class: &'a LibraryClass) -> Self {
         let methods: Vec<&MethodDef> = class.methods().collect();
         let named = methods.iter().any(|m| m.name.as_str() == "dom_prefix") && methods.iter().any(|m| m.name.as_str() == "dom_key_text");
-        Kind { name: class.name.0.as_str(), methods, belongs_to: Vec::new(), rowless: true, by_type: false, named }
+        Kind { name: class.name.0.as_str(), methods, belongs_to: Vec::new(), rowless: true, by_type: false, suppressed: &[], named }
     }
 
     fn defines(&self, method: &str) -> bool {
@@ -169,6 +172,17 @@ fn unanswered_in(
             ));
         }
     }
+    if let ExprNode::Send { method, .. } = &*e.node
+        && super::suppress::names(method.as_str())
+        && !own.contains(method)
+    {
+        out.push(Diagnostic::unsupported(
+            e.span,
+            Some(Symbol::from(target.as_str())),
+            "broadcast",
+            format!("`{method}` is answered only by the Ruby family's trees"),
+        ));
+    }
     e.node.for_each_child(&mut |c| unanswered_in(c, owner, kinds, own, target, out));
 }
 
@@ -204,7 +218,7 @@ fn stream_partials(app: &App) -> crate::det::HashSet<(String, String)> {
 fn mentions_broadcast(app: &App) -> bool {
     fn within(e: &Expr) -> bool {
         if let ExprNode::Send { method, .. } = &*e.node
-            && Call::named(method.as_str()).is_some()
+            && (Call::named(method.as_str()).is_some() || super::suppress::names(method.as_str()))
         {
             return true;
         }
@@ -394,6 +408,7 @@ impl<'a> Records<'a> {
             );
             written = send(streams_channel(span), "_rh_later", vec![lit_str(job, span), work], span);
         }
+        written = super::suppress::unless_suppressed(written, &ClassId(Symbol::from(model.name)), model.suppressed, model.by_type, Some(&record));
         if binds.is_empty() {
             return Some(written);
         }

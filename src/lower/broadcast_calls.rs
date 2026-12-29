@@ -26,6 +26,7 @@
 //! the Rubydex-resolved includes already rely on.
 
 pub(crate) mod records;
+pub(crate) mod suppress;
 
 use crate::app::App;
 use crate::project::BuildTarget;
@@ -39,6 +40,9 @@ use super::model_to_library::broadcasts::{
 pub(crate) fn apply_broadcast_calls_lowering(app: &mut App, target: BuildTarget) -> Vec<crate::diagnostic::Diagnostic> {
     // Not CRuby or JRuby: the overlay's `Turbo::Broadcastable` answers every form there.
     let family = matches!(target, BuildTarget::Blog | BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Roda | BuildTarget::Spinel);
+    if family {
+        suppress::apply(app, target);
+    }
     let left = if target == BuildTarget::Spinel {
         records::apply(app)
     } else if family {

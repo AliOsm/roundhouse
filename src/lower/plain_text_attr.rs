@@ -152,6 +152,7 @@ pub fn synthesize_record_model(app: &mut App) {
     }];
     let commit_callbacks_reversed = app.models.iter().any(|m| m.commit_callbacks_reversed);
     app.models.push(Model {
+        suppressed_broadcasts: Vec::new(),
         dependent_guards: Default::default(),
         sti_subclass_names: Vec::new(),
         mixin_sends: Vec::new(),

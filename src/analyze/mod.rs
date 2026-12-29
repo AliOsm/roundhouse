@@ -1101,6 +1101,10 @@ impl Analyzer {
                 }
                 cls.instance_methods.entry(Symbol::from(name)).or_insert(ty);
             }
+            // The block's value, which nothing here types.
+            for (name, ty) in [("suppressing_turbo_broadcasts", Ty::Untyped), ("suppressed_turbo_broadcasts?", Ty::Bool)] {
+                cls.class_methods.entry(Symbol::from(name)).or_insert(ty);
+            }
             // Not the catalog's `Str`: a key that is not a literal reads whatever its column holds.
             for name in ["read_attribute", "write_attribute"] {
                 cls.instance_methods.insert(Symbol::from(name), Ty::Untyped);

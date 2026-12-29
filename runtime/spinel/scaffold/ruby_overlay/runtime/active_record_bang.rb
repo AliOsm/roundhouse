@@ -1746,7 +1746,7 @@ module ActiveRecord
     end
 
     # Rails / turbo-rails `Turbo::Broadcastable` instance methods delegating to
-    # `Turbo::StreamsChannel` (respecting `suppressing_turbo_broadcasts?`).
+    # `Turbo::StreamsChannel` (respecting `suppressing_turbo_broadcasts`).
     include ::Turbo::Broadcastable
 
     # `ActiveModel::Conversion#to_partial_path`; a model's own wins.
@@ -1779,21 +1779,6 @@ module ActiveRecord
     # by model lowering.
     def association(name)
       ActiveRecord::Associations::AssociationProxy.new(self, name)
-    end
-
-    # Rails / turbo-rails `Turbo::Broadcastable::ClassMethods#suppressing_turbo_broadcasts`:
-    # yields while suppressing model turbo broadcasts on the current thread.
-    def self.suppressing_turbo_broadcasts(&block)
-      return unless block_given?
-      prev = Thread.current[:__rh_suppressing_turbo_broadcasts]
-      Thread.current[:__rh_suppressing_turbo_broadcasts] = true
-      yield
-    ensure
-      Thread.current[:__rh_suppressing_turbo_broadcasts] = prev
-    end
-
-    def self.suppressing_turbo_broadcasts?
-      Thread.current[:__rh_suppressing_turbo_broadcasts] == true
     end
 
     # Parse stored String values for temporal (`Time` / `Date`) columns when

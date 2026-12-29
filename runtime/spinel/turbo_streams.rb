@@ -69,6 +69,20 @@ module Turbo
 
   # What a class includes: on Spinel its calls are written out (`lower::broadcast_calls::records`), so it holds none.
   module Broadcastable
+    # The switch is a class's own: a subclass's records and every other class's are sent.
+    def self.suppressing(class_name)
+      before = Thread.current[:turbo_suppressed] || []
+      Thread.current[:turbo_suppressed] = before + [class_name]
+      yield
+    ensure
+      Thread.current[:turbo_suppressed] = before
+    end
+
+    def self.suppressed?(class_name)
+      quiet = Thread.current[:turbo_suppressed]
+      return false if quiet.nil?
+      quiet.include?(class_name)
+    end
   end
 
   module Streams
