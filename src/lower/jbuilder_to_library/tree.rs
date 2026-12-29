@@ -27,7 +27,8 @@ fn hash_locals(e: &Expr, out: &mut Vec<Symbol>) {
 
 /// The first statement the String form writes other JSON for, whatever it holds.
 pub(super) fn set_wrong(body: &Expr, settings_only: bool) -> Option<Span> {
-    if is_setting(body) {
+    // A builder the template makes itself: as text its block would be dropped.
+    if is_setting(body) || matches!(&*body.node, ExprNode::Const { path } if path.len() == 1 && path[0].as_str() == "Jbuilder") {
         return Some(body.span);
     }
     let mut seen: Vec<(String, bool)> = Vec::new();

@@ -29,8 +29,10 @@ fn an_option_that_changes_what_an_array_of_partials_renders_is_reported() {
     let (tree, _) = app()
         .write("app/views/trees/added.json.jbuilder", "json.array! @comments, partial: \"comment\", as: :comment, layout: \"box\"\n")
         .write("app/views/trees/camel.json.jbuilder", "json.key_format! :upcase\njson.partial! \"comment\", comment: @comments.first\n")
+        .write("app/views/trees/nested.json.jbuilder", "nested = Jbuilder.new { |j| j.name \"Jim\" }\njson.nested nested\n")
+        .write("app/views/trees/shared_list.json.jbuilder", "json.partial! partial: \"comment\", as: :comment, loud: @comments.shift.content, collection: @comments.dup\n")
         .emit(roundhouse::project::BuildTarget::Ruby);
-    for name in ["added", "camel"] {
+    for name in ["added", "camel", "nested", "shared_list"] {
         let view = std::fs::read_to_string(tree.join(format!("app/views/trees/{name}_json.rb"))).expect("the view");
         assert!(view.contains("not supported"), "{view}");
     }

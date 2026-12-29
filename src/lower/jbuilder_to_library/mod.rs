@@ -4248,6 +4248,11 @@ fn inline_partial_locals(opts: &[(Expr, Expr)]) -> Option<Vec<(Symbol, &Expr)>> 
         return None;
     }
     let locals = partial_locals(opts, &["partial", "as", "collection", "cached", "formats", "handlers"])?;
+    // The list is read before the locals, as a positional one is; one written after a local that is evaluated is not.
+    let before = opts.iter().take_while(|(key, _)| !matches!(&*key.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "collection"));
+    if hash_has_key(opts, "collection") && before.clone().any(|(_, v)| !is_literal_value(v) && !matches!(&*v.node, ExprNode::Var { .. })) {
+        return None;
+    }
     (!locals.iter().any(|(name, _)| ACTION_VIEW_RENDER_OPTIONS.contains(&name.as_str()))).then_some(locals)
 }
 
