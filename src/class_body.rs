@@ -369,9 +369,9 @@ impl ClassBody {
     }
 
     /// One more constant: in the place the list has for it, else ahead of the
-    /// statement it is written in, which Ruby finishes last, else by its own
-    /// offset. Of two written at one place, the later one added is behind. One
-    /// no source wrote is ahead of the body, whose statements may read it,
+    /// statement it is written in, which Ruby finishes last, else after all
+    /// that ran. Of two written at one place, the later one added is behind.
+    /// One no source wrote is ahead of the body, whose statements may read it,
     /// behind those already there.
     pub fn add_constant(&mut self, name: Symbol, value: Expr) {
         self.place_constant(BodyItem::Constant((name, value)));
@@ -399,7 +399,9 @@ impl ClassBody {
                 let at = self.0[around].at;
                 self.0.insert(around, BodyStatement { item, at });
             }
-            None => self.insert([BodyStatement { item, at: step.map_or(span.start, |step| step.at.start) }]),
+            // The walk of the file, not of the body, found it: above the class or below.
+            None if matches!(item, BodyItem::TopLevelConstant(_)) => self.insert([BodyStatement { item, at: span.start }]),
+            None => self.0.push(BodyStatement { item, at: step.map_or(span.start, |step| step.at.start) }),
         }
     }
 
@@ -527,8 +529,7 @@ impl ClassBody {
     }
 
     /// A call a pass makes: after the statement it is written in or came
-    /// from, else after what ran by its own offset. A generated one is after
-    /// all that ran.
+    /// from, else after all that ran.
     pub fn add_call(&mut self, call: Expr) {
         let (span, step) = (call.span, call.cold().macro_step);
         if span.is_synthetic() {
@@ -543,7 +544,7 @@ impl ClassBody {
             }
             None => {
                 let at = step.map_or(span.start, |step| step.at.start);
-                self.insert([BodyStatement { item: BodyItem::Call(call), at }]);
+                self.0.push(BodyStatement { item: BodyItem::Call(call), at });
             }
         }
     }
@@ -710,8 +711,8 @@ impl ClassBody {
     }
 
     /// Takes in a write, in the place the list has for it: that of the
-    /// statement it is or came from, else its own offset. A generated one is
-    /// ahead of the body.
+    /// statement it is or came from, else after all that ran. A generated one
+    /// is ahead of the body.
     pub fn take(&mut self, write: Expr) {
         let step = write.cold().macro_step;
         if write.span.is_synthetic() {
@@ -729,9 +730,14 @@ impl ClassBody {
             }
             None => {
                 let at = step.map_or(write.span.start, |step| step.at.start);
-                self.insert([BodyStatement { item: BodyItem::Variable(write), at }]);
+                self.0.push(BodyStatement { item: BodyItem::Variable(write), at });
             }
         }
+    }
+
+    /// Writes that run ahead of the body.
+    pub fn start_with(&mut self, writes: impl IntoIterator<Item = Expr>) {
+        self.0.splice(0..0, writes.into_iter().map(|write| BodyStatement { item: BodyItem::Variable(write), at: 0 }));
     }
 
     /// The statement that is, or most closely holds, `span`.
