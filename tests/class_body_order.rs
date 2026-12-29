@@ -24,7 +24,9 @@ fn ran(app: &App, class: &str) -> Vec<String> {
         let source = &app.sources[span.file.0 as usize - 1].text;
         source[span.start as usize..span.end as usize].split_whitespace().collect::<Vec<_>>().join(" ")
     };
-    body.iter().map(|s| text(s.span())).collect()
+    // A method a pass made has no source text to quote.
+    let generated = |s: &&BodyStatement| matches!(s.item, roundhouse::class_body::BodyItem::Method(..)) && s.span().file.0 == 0;
+    body.iter().filter(|s| !generated(s)).map(|s| text(s.span())).collect()
 }
 
 const COUNTED: &str = "module Counted\n  extend ActiveSupport::Concern\n\n  included do\n    @inside = 10\n    @second = 20\n  end\nend\n";
@@ -58,7 +60,8 @@ fn a_macros_statements_run_at_each_call() {
     )]);
     let body = statements(&app, "Gauge");
     let by_call: Vec<Option<(u32, u32)>> = body.iter().map(|s| s.step().map(|step| (step.at.start, step.index))).collect();
-    let between = ran(&app, "Gauge").iter().position(|s| s == "@between = 5").unwrap();
+    let own_write = |s: &BodyStatement| s.step().is_none() && matches!(s.item, roundhouse::class_body::BodyItem::Variable(_));
+    let between = body.iter().position(own_write).unwrap();
     let (first, second) = (&by_call[..between], &by_call[between + 1..]);
     let steps = |calls: &[Option<(u32, u32)>]| calls.iter().flatten().copied().collect::<Vec<_>>();
     assert!(!steps(first).is_empty() && steps(first).len() == steps(second).len(), "{body:#?}");
@@ -93,21 +96,27 @@ fn an_added_constant_has_its_place() {
 }
 
 /// The file's `Pick` is not the class's: an `include` of the class's names what that one holds, whichever is written last.
-/// Of two the file writes, the last counts.
+/// Of two the file writes, the last counts, and `Outer::Pick` finds neither: Ruby raises a NameError.
 #[test]
 fn an_included_alias_is_the_classs_own() {
     let class = "class Outer\n  Pick = Left\n  include Pick\nend\n";
-    let of_the_file = "Pick = Right\nPick = Left\nclass Outer\n  include Pick\nend\n".to_string();
-    for outer in [format!("{class}Pick = Right\n"), format!("Pick = Right\n{class}"), of_the_file] {
+    let of_the_file = "Pick = Right\nPick = Left\nclass Outer\n  include Pick\nend\n";
+    for (outer, written, held) in [
+        (format!("{class}Pick = Right\n"), "Outer::Pick", "Left"),
+        (format!("Pick = Right\n{class}"), "Outer::Pick", "Left"),
+        (format!("{class}Pick = Right\n"), "Pick", "Right"),
+        (of_the_file.to_string(), "Pick", "Left"),
+        (of_the_file.to_string(), "Outer::Pick", "Outer::Pick"),
+    ] {
         let app = ingest(&[
             ("lib/left.rb", "module Left\n  def who = \"left\"\nend\n"),
             ("lib/right.rb", "module Right\n  def who = \"right\"\nend\n"),
             ("lib/outer.rb", &outer),
-            ("lib/other.rb", "class Other\n  include Outer::Pick\nend\n"),
+            ("lib/other.rb", &format!("class Other\n  include {written}\nend\n")),
         ]);
-        for name in ["Outer", "Other"] {
+        for (name, held) in [("Outer", "Left"), ("Other", held)] {
             let class = app.library_classes.iter().find(|c| c.name.0.as_str() == name).unwrap();
-            assert_eq!(class.includes().map(|module| module.0.as_str()).collect::<Vec<_>>(), ["Left"], "{name} of {outer}");
+            assert_eq!(class.includes().map(|module| module.0.as_str()).collect::<Vec<_>>(), [held], "{name}, {written} of {outer}");
         }
     }
 }
@@ -156,4 +165,16 @@ fn a_data_blocks_include_is_recorded() {
     ]);
     let point = app.library_classes.iter().find(|c| c.name.0.as_str().ends_with("Point")).unwrap();
     assert_eq!(ran(&app, point.name.0.as_str())[0], "include Counted");
+}
+
+/// `class_attribute` evaluates its default before it defines the accessors, where the call stands.
+#[test]
+fn a_class_attributes_default_is_ahead_of_its_accessors() {
+    let app = ingest(&[("app/services/gauge.rb", "class Gauge\n  def one = 1\n  class_attribute :level, default: 5\n  @seen = level\nend\n")]);
+    let items: Vec<String> = statements(&app, "Gauge").iter().map(|s| match &s.item {
+        roundhouse::class_body::BodyItem::Method(m, _) => m.name.to_string(),
+        roundhouse::class_body::BodyItem::Variable(_) => "write".to_string(),
+        other => format!("{other:?}"),
+    }).collect();
+    assert_eq!(items, ["one", "write", "write", "level", "level=", "level?", "level", "level=", "level?", "write"]);
 }

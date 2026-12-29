@@ -293,6 +293,13 @@ impl<'a> BodyTyper<'a> {
             || class.includes.iter().chain(&class.parent).any(|above| self.defines_reader(above, name, depth + 1))
     }
 
+    pub(super) fn defines_update(&self, id: &ClassId, depth: usize) -> bool {
+        let Some(class) = self.classes().get(id) else { return false };
+        depth > 32
+            || ["update", "update!"].iter().any(|name| class.source_instance_methods.contains(&Symbol::from(*name)))
+            || class.includes.iter().chain(&class.parent).any(|above| self.defines_update(above, depth + 1))
+    }
+
     pub(super) fn reader_projection(&self, recv: &Ty, columns: &[Symbol]) -> Option<Ty> {
         let id = match recv {
             Ty::Array { elem } => match elem.as_ref() {
@@ -1787,8 +1794,7 @@ impl<'a> BodyTyper<'a> {
         }
         let arg_count = args.len();
         let Some(last) = args.last_mut() else { return };
-        let ExprNode::Hash { kwargs, .. } = &mut *last.node else { return };
-        if !*kwargs {
+        if !matches!(&*last.node, ExprNode::Hash { kwargs: true, .. }) {
             return;
         }
         let Some(Ty::Class { id, .. }) = recv_ty else { return };
@@ -1811,11 +1817,16 @@ impl<'a> BodyTyper<'a> {
                 break None;
             }
             let Some(cls) = self.classes().get(cid) else { break None };
-            if let Some(s) = cls
-                .instance_methods
-                .get(&lookup_name)
-                .or_else(|| cls.class_methods.get(&lookup_name))
-            {
+            if let Some(s) = cls.instance_methods.get(&lookup_name) {
+                if cls.from_keyword_instance_methods.contains(&lookup_name) {
+                    return;
+                }
+                break Some(s);
+            }
+            if let Some(s) = cls.class_methods.get(&lookup_name) {
+                if cls.from_keyword_class_methods.contains(&lookup_name) {
+                    return;
+                }
                 break Some(s);
             }
             current_id = cls.parent.as_ref();
@@ -1846,7 +1857,10 @@ impl<'a> BodyTyper<'a> {
                 .iter()
                 .all(|p| matches!(p.kind, ParamKind::Required | ParamKind::Optional));
         if !has_keyword_params && last_kind_positional && last_ty_is_hash && lands_on_last {
-            *kwargs = false;
+            if let ExprNode::Hash { kwargs, .. } = &mut *last.node {
+                *kwargs = false;
+            }
+            last.decisions |= crate::expr::NORMALIZED_TRAILING_KWARGS;
         }
     }
 
@@ -3996,6 +4010,12 @@ impl<'a> BodyTyper<'a> {
             //      element (`each`/`map`/`size`/…) — same types the
             //      Array representation gives.
             Some(Ty::Relation { of }) => {
+                if matches!(method.as_str(), "where!" | "order!") {
+                    return Ty::Relation { of: of.clone() };
+                }
+                if block_ret.is_none() && crate::lower::relation_update::attributes(method, args).is_some() {
+                    return Ty::Array { elem: std::sync::Arc::new(Ty::Class { id: of.clone(), args: vec![].into() }) };
+                }
                 if (matches!(method.as_str(), "find_by" | "find_by!") || method.as_str().starts_with("find_by_"))
                     && ClassInfo::class_method_ownership_unknown(self.classes(), of, method)
                 { return Ty::Untyped; }

@@ -931,25 +931,27 @@ module ActiveJob
         klass = self.class
         job_name = klass.name.to_s
         work = lambda do
-          inst = klass.new
-          prev_exec_data = Fiber[:rh_executing_job_data]
-          prev_deser_raw = Fiber[:rh_deserialize_raw_serialized_args]
-          Fiber[:rh_executing_job_data] = serialized
-          begin
-            if raw_args
-              Fiber[:rh_deserialize_raw_serialized_args] = false
-              if raw_kwargs.empty?
-                inst.perform(*raw_args)
+          ActiveJob.with_enqueued_job_context do
+            inst = klass.new
+            prev_exec_data = Fiber[:rh_executing_job_data]
+            prev_deser_raw = Fiber[:rh_deserialize_raw_serialized_args]
+            Fiber[:rh_executing_job_data] = serialized
+            begin
+              if raw_args
+                Fiber[:rh_deserialize_raw_serialized_args] = false
+                if raw_kwargs.empty?
+                  inst.perform(*raw_args)
+                else
+                  inst.perform(*raw_args, **raw_kwargs)
+                end
               else
-                inst.perform(*raw_args, **raw_kwargs)
+                Fiber[:rh_deserialize_raw_serialized_args] = true
+                inst.perform
               end
-            else
-              Fiber[:rh_deserialize_raw_serialized_args] = true
-              inst.perform
+            ensure
+              Fiber[:rh_executing_job_data] = prev_exec_data
+              Fiber[:rh_deserialize_raw_serialized_args] = prev_deser_raw
             end
-          ensure
-            Fiber[:rh_executing_job_data] = prev_exec_data
-            Fiber[:rh_deserialize_raw_serialized_args] = prev_deser_raw
           end
           nil
         end

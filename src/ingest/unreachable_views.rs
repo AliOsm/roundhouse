@@ -62,7 +62,7 @@ pub(super) fn mark(app: &mut App) {
     let modules: HashMap<&str, HashSet<&str>> = app
         .library_classes
         .iter()
-        .map(|lc| (lc.name.0.as_str(), lc.methods.iter().map(|m| m.name.as_str()).collect()))
+        .map(|lc| (lc.name.0.as_str(), lc.methods().map(|m| m.name.as_str()).collect()))
         .collect();
     let routes: HashSet<(String, String)> = crate::lower::routes::flatten_routes_for_helpers(app)
         .into_iter()
@@ -667,7 +667,7 @@ fn render_literals_outside_controllers(app: &App, unrouted: &HashSet<String>) ->
         let runs_nowhere = |span: &crate::span::Span| {
             unrouted_actions.contains(span) && !live_actions.contains(span) && !model_spans.contains(span) && !module_included
         };
-        for m in lc.methods.iter().filter(|m| !runs_nowhere(&m.body.span)) {
+        for m in lc.methods().filter(|m| !runs_nowhere(&m.body.span)) {
             collect(&m.body);
         }
     }

@@ -446,7 +446,7 @@ pub(crate) fn hoist_pure_helper_constants(lcs: &mut [LibraryClass]) {
         // Source order of first use, so the emitted constants read down the
         // file in the order the template reaches them.
         let mut order: Vec<(Symbol, Expr)> = Vec::new();
-        for m in &mut lc.methods {
+        for m in lc.methods_mut() {
             hoist_in_expr(&mut m.body, &mut minted, &mut order, &mut used);
         }
         // One may be built from those before it, and none reads a constant the class writes.

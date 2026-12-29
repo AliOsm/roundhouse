@@ -470,6 +470,9 @@ module RequestDispatch
           run_dispatch.call
         end
       ensure
+        # Not where the app's own `handle_unverified_request` rendered over it.
+        refusal = controller.instance_variable_get(:@_forgery_refusal)
+        @__answered_error = true if refusal && controller.status.to_i == 422 && controller.__rh_response_body == refusal
         Thread.current[:__rh_executor_depth] = prev_executor_depth
         ActiveSupport.reset_current_attributes! if prev_executor_depth == 0
       end
@@ -698,6 +701,31 @@ module ActiveJob
     def clear_performed_jobs
       ActiveJob::PERFORMED_CRUBY.clear
       nil
+    end
+
+    def assert_performed_jobs(count, only: [], except: [], &block)
+      only_names = Array(only).map { |j| j.is_a?(Module) ? j.name.to_s : j.to_s }
+      except_names = Array(except).map { |j| j.is_a?(Module) ? j.name.to_s : j.to_s }
+      before = 0
+      if block
+        before = ActiveJob::PERFORMED_CRUBY.length
+        perform_enqueued_jobs(only: only_names, &block)
+      end
+      slice = ActiveJob::PERFORMED_CRUBY[before..] || []
+      matching = slice.select do |entry|
+        cls = entry["job_class"] || (entry[:job].is_a?(Module) ? entry[:job].name : entry[:job])
+        cls_name = cls.to_s
+        (only_names.empty? || only_names.include?(cls_name)) && !except_names.include?(cls_name)
+      end
+      actual = matching.length
+      return if actual == count
+      raise(Minitest::Assertion,
+            "assert_performed_jobs failed: expected #{count} " \
+            "job(s)#{only_names.empty? ? "" : " of #{only_names.join(", ")}"}, got #{actual}")
+    end
+
+    def assert_no_performed_jobs(only: [], except: [], &block)
+      assert_performed_jobs(0, only: only, except: except, &block)
     end
   end
 end
@@ -1767,6 +1795,7 @@ if defined?(RequestDispatch)
     end
 
     def dispatch_request(method, path, *rest, **kwargs)
+      @__answered_error = false
       if rest[0].is_a?(Hash) && rest[0].keys.any? { |k| k.is_a?(String) && k.include?("[") }
         rest = rest.dup
         rest[0] = _rh_expand_bracket_params(rest[0])
@@ -1844,14 +1873,8 @@ if defined?(RequestDispatch)
         end
         raise
       end
-      if _rh_show_all_exceptions? && _rh_exceptions_app && @__response
-        b = @__response.body.to_s
-        if (@__response.status == 404 && (b == "<h1>404 Not Found</h1>" || b == %({"status":404,"error":"Not Found"}))) ||
-           (@__response.status == 400 && b == "<h1>400 Bad Request</h1>") ||
-           (@__response.status == 409 && b == "<h1>409 Conflict</h1>") ||
-           (@__response.status == 422 && b == "<h1>422 Unprocessable Content</h1>")
-          return _rh_dispatch_exceptions_app(@__response.status, nil, method, headers_arg, raw_env_arg)
-        end
+      if _rh_show_all_exceptions? && _rh_exceptions_app && @__answered_error
+        return _rh_dispatch_exceptions_app(@__response.status, nil, method, headers_arg, raw_env_arg)
       end
       res
     end
@@ -2428,14 +2451,16 @@ if defined?(TestBase) && !TestBase.method_defined?(:name)
   end
 end
 
-# Load FactoryBot definitions when the emitted tree carries `test/factories` or `spec/factories`
-# and the `factory_bot` gem is available. Guard ActiveSupport requires while loading `factory_bot`
+# Load FactoryBot definitions when the emitted tree carries `test/factories` or `spec/factories` (a folder, or
+# one `.rb` file) and the `factory_bot` gem is available. Guard ActiveSupport requires while loading `factory_bot`
 # so it binds to Roundhouse's CRuby runtime instead of pulling real `activesupport` on top of it.
 _rh_factory_paths = [
   File.expand_path("factories", __dir__),
   File.expand_path("../spec/factories", __dir__),
-].select { |dir| File.directory?(dir) }
-unless _rh_factory_paths.empty?
+].select { |path| File.directory?(path) || File.file?("#{path}.rb") }
+# `RH_FACTORY_BOT`: a test class includes `FactoryBot::Syntax::Methods` itself (`project::apply_test_gem_wiring`), so the
+# gem is loaded with no definitions too, and an RSpec suite's other classes go without the module, as its `type:` filter says.
+unless _rh_factory_paths.empty? && !defined?(RH_FACTORY_BOT)
   begin
     _rh_orig_req = Kernel.instance_method(:require)
     Kernel.define_method(:require) do |path|
@@ -2452,7 +2477,8 @@ unless _rh_factory_paths.empty?
     end
     FactoryBot.definition_file_paths = _rh_factory_paths
     FactoryBot.find_definitions
-    TestBase.include(FactoryBot::Syntax::Methods) if defined?(TestBase) && !TestBase.ancestors.include?(FactoryBot::Syntax::Methods)
+    _rh_own_includes = defined?(RH_FACTORY_BOT) && _rh_factory_paths.none? { |path| path.start_with?(__dir__) }
+    TestBase.include(FactoryBot::Syntax::Methods) if !_rh_own_includes && defined?(TestBase) && !TestBase.ancestors.include?(FactoryBot::Syntax::Methods)
   rescue LoadError
     nil
   end

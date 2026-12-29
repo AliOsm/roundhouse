@@ -80,7 +80,7 @@ module Scan
 end
 "#;
     let classes = parse_library_with_rbs(source, rbs, "scan.rb").unwrap();
-    let mut rs = rust::emit_runtime_module(&classes[0].methods).unwrap();
+    let mut rs = rust::emit_runtime_module(&classes[0].methods().cloned().collect::<Vec<_>>()).unwrap();
     rs.push_str(
         r#"
 fn main() {
@@ -135,7 +135,7 @@ end
             );
             let classes = parse_library_with_rbs(source.as_bytes(), rbs, "scan.rb").unwrap();
             let (rs, diagnostics) = roundhouse::emit::diagnostics::scope(|| {
-                rust::emit_runtime_module(&classes[0].methods).unwrap()
+                rust::emit_runtime_module(&classes[0].methods().cloned().collect::<Vec<_>>()).unwrap()
             });
             assert!(
                 diagnostics
@@ -146,4 +146,23 @@ end
             assert!(!rs.contains("catch_unwind"), "{source}\n{rs}");
         }
     }
+}
+
+#[test]
+fn narrowed_union_keeps_its_value_backed_iteration() {
+    let source = br#"
+module Scan
+  def self.scan(values)
+    if values.is_a?(Array)
+      values.each { |value| next }
+    end
+    0
+  end
+end
+"#;
+    let rbs = "module Scan\n  def self.scan: (String | Array[Integer] values) -> Integer\nend";
+    let classes = parse_library_with_rbs(source, rbs, "scan.rb").unwrap();
+    let rs = rust::emit_runtime_module(&classes[0].methods().cloned().collect::<Vec<_>>()).unwrap();
+    assert!(rs.contains(".as_array()"), "{rs}");
+    assert!(!rs.contains(".iter().copied()"), "{rs}");
 }

@@ -91,7 +91,7 @@ pub fn lower_allow_browser(app: &mut crate::App) {
         });
         let methods = match parsed {
             Ok(classes) if diags.is_empty() => {
-                classes.into_iter().flat_map(|c| c.methods).collect()
+                classes.into_iter().flat_map(|c| c.into_methods()).collect()
             }
             Ok(_) => {
                 super::survey::record_synthesis_failure(
@@ -110,7 +110,7 @@ pub fn lower_allow_browser(app: &mut crate::App) {
         concern_filters.push((lc.name.clone(), filter(&gate, "allow_browser")));
     }
     for (i, methods) in generated {
-        app.library_classes[i].methods.extend(methods);
+        app.library_classes[i].add_methods(methods);
     }
     for (module, f) in concern_filters {
         app.concern_filters.entry(module).or_default().push(f);
@@ -347,10 +347,12 @@ fn gate_from_call(call: &Expr, constants: &[(Symbol, Expr)]) -> Option<Gate> {
     }
     Some(Gate {
         floors_src: floors_src?,
-        // actionpack's default renders public/406-unsupported-browser.html
-        // with that status; the page is the app's to ship and the
-        // status is the contract.
-        fallback_src: fallback_src.unwrap_or_else(|| "head(:not_acceptable)".to_string()),
+        // ActionPack's default renders public/406-unsupported-browser.html
+        // with status 406 and instruments `render_template.action_view`.
+        // `ActionController::Base#render_unsupported_browser` answers an empty
+        // 406 on strict targets and renders the static file + notification on
+        // CRuby.
+        fallback_src: fallback_src.unwrap_or_else(|| "render_unsupported_browser".to_string()),
         only,
         except,
     })

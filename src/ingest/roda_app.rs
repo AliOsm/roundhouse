@@ -367,9 +367,8 @@ fn ingest_roda_class(source: &[u8], file: &str, app: &mut App) -> IngestResult<S
         }
         app.library_classes.push(LibraryClass {
             is_module: true,
-            methods: helper_methods,
             ..LibraryClass::new(helper_id)
-        });
+        }.with_methods(helper_methods));
     }
 
     // ApplicationController — the synthesized parent every linearized

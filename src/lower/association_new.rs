@@ -169,7 +169,7 @@ pub fn apply_association_new_lowering(app: &mut App) {
         .map(|lc| lc.name.clone())
         .collect();
     for lc in &mut app.library_classes {
-        for method in &mut lc.methods {
+        for method in lc.methods_mut() {
             rewrite(&mut method.body, &assocs, None);
             for param in &mut method.params {
                 if let Some(default) = &mut param.default {

@@ -1129,11 +1129,18 @@ fn emit_expr_inner(e: &Expr) -> String {
                             && each_block_mutates_param(body, p)
                             && matches!(&*r.node, ExprNode::Var { name, .. } if is_mut_var(name.as_str()));
                         let recv_s = if recv_mutated { emit_send_recv(r) } else { emit_expr(r) };
+                        // A `serde_json::Value` an `is_a?(Array)` narrowed, as the Hash case above routes through
+                        // `.as_object()`: the Value itself has no `.iter_mut()`.
+                        let declared = match &*r.node {
+                            ExprNode::Var { name, .. } => var_decl_ty(name.as_str()).filter(super::ty::rust_value_shaped),
+                            _ => None,
+                        };
                         // A return inside Ruby each exits the surrounding
                         // method. A for_each closure would catch it. Use a
                         // loop for scalar arrays so the binding is a value,
                         // and retain existing storage rules for other types.
                         if !was_option
+                            && declared.is_none()
                             && matches!(r.ty.as_ref(), Some(crate::ty::Ty::Array { elem }) if is_copy_ty(elem))
                             && !block.as_ref().is_some_and(|b| is_strict_lambda(b))
                             && (contains_jump(body) || contains_each_return(body))
@@ -1154,12 +1161,6 @@ fn emit_expr_inner(e: &Expr) -> String {
                             format!("|{p}| {{\n{};\n}}", indent(&body_s, 1))
                         } else {
                             format!("|{p}| {{ {body_s}; }}")
-                        };
-                        // A `serde_json::Value` an `is_a?(Array)` narrowed, as the Hash case above routes through
-                        // `.as_object()`: the Value itself has no `.iter_mut()`.
-                        let declared = match &*r.node {
-                            ExprNode::Var { name, .. } => var_decl_ty(name.as_str()).filter(super::ty::rust_value_shaped),
-                            _ => None,
                         };
                         if let Some(declared) = declared {
                             // Not a second `.as_array()` for a param declared `Untyped`: its narrowed read already extracts the Vec.

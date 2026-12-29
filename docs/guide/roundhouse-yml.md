@@ -127,13 +127,26 @@ test, and the emitted runner reports `<Class>: <N> tests passed`.
 The supported subset:
 
 - `RSpec.describe`, `describe`, `context`, with a constant, a string,
-  or both, and `type: :model`, `:lib` or `:request` metadata;
+  or both, and `type:` metadata. `:request` is an integration test;
+  `:model`, `:lib`, `:job` and any type of the suite's own
+  (`type: :service`) are plain test cases. The types rspec-rails gives
+  more to (`:controller`, `:helper`, `:mailer`, `:view`, `:routing`,
+  `:feature`, `:system`, `:channel`, `:generator`, `:mailbox`) are
+  refused;
 - `let`, `let!`, `subject`, `subject(:name)`, `described_class`, and the
   implicit `subject` (`described_class.new`);
 - `before` and `after`, bare or `(:each)` / `(:example)`; `after` hooks
   run inner group first, after the example whether it passed or not;
 - `it`, `specify`, `example`; an example without a block, and `xit`,
-  are pending in RSpec and are not tests here;
+  are pending in RSpec and are not tests here; a `return` that leaves
+  the example (a LocalJumpError in RSpec) is refused;
+- examples inside `each` over a literal Array or Hash of plain literals,
+  one test per element, when the description is a string the loop's
+  parameters complete (`it "doubles #{n}"`) or there is none. The loop
+  holds only `it`, `specify` and `example`: a group, a `let` or a hook
+  inside it is refused, as is any other loop, and so is a String element
+  one example changes in place and another reads. Two examples whose names
+  would be emitted alike are numbered (`works`, `works 2`);
 - `expect(x)` and `is_expected` with `to`, `not_to` and `to_not`, and the
   matchers `eq`, `eql`, `equal`, `be(x)`, `be_nil`, `be_truthy`,
   `be_falsey`, `be_a`, `be_an`, `be_kind_of`, `be_a_kind_of`,
@@ -207,17 +220,30 @@ the file alone, unrequired, registers nothing, as in RSpec), and the
 form:
 
 - in `RSpec.configure`: `before` and `after` hooks (also `prepend_` and
-  `append_`), `include` of a module a support file defines,
+  `append_`), `include` of a module a support file defines or of
+  `FactoryBot::Syntax::Methods` (Ruby and JRuby, which run the gem over
+  `spec/factories/` or `spec/factories.rb`; refused on other targets),
   `infer_spec_type_from_file_location!`, and settings that change no
   verdict (fixture paths, ordering, backtraces, formatters, the
   transaction mode);
-- a hook or `include` filtered by `type:` applies to that type; one
-  filtered by other metadata applies to no supported example, because
-  such examples are refused themselves;
+- a hook or `include` filtered by `type:` applies to that type, the
+  suite's own types included; one filtered by a refused type or by other
+  metadata applies to no supported example, because such examples are
+  refused themselves;
 - methods the helper files define at the top level, for the examples
   that call them;
+- SimpleCov's setup, also behind an `if` or `unless` that reads `ENV`,
+  which changes no verdict, and `include` of `ActiveJob::TestHelper`,
+  which every emitted test has;
 - `RSpec::Matchers.define`, so a spec that uses the custom matcher is
-  refused rather than misread.
+  refused rather than misread;
+- `require "webmock/rspec"` and `WebMock.disable_net_connect!` (with
+  literal `allow:` hosts and `allow_localhost:`), ahead of every
+  example, and `stub_request` in the examples;
+- `VCR.configure` that hooks into WebMock, for what it does to an
+  example with no cassette: a request nothing stubs raises. The error is
+  WebMock's, and a request only an `ignore_request` block lets through
+  raises too. An example that names `VCR` is refused.
 
 Every example starts from an emptied database with `test/fixtures`
 loaded, whatever the transaction mode. A `spec/fixtures` folder is not
@@ -228,7 +254,10 @@ Anything else is refused by name: `roundhouse check` reports it, and
 that need it. Not read yet: `spy`, `instance_spy`, `class_spy` and
 `object_double`, shared examples and contexts,
 `around` hooks, `before(:all)` and `before(:suite)`, and modules from
-gems (`config.include FactoryBot::Syntax::Methods`).
+other gems (`config.include Capybara::DSL`),
+`config.define_derived_metadata`, and a shared context that its own
+metadata includes (`RSpec.shared_context "setup", type: :service`, unless
+`shared_context_metadata_behavior` is `:apply_to_host_groups`).
 
 ## `exclude`
 

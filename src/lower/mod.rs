@@ -193,6 +193,8 @@ pub mod view_test_case;
 pub mod controller_test_case;
 pub mod current_set;
 pub mod update_writer_check;
+pub(crate) mod nested_hidden_id;
+pub(crate) mod relation_update;
 pub mod uploaded_copy_stream;
 pub mod unscope_check;
 pub mod route_format_suffix;
@@ -675,6 +677,8 @@ const POST_ANALYZE_PASS_ORDER: &[(&str, &[&str])] = &[
     // App. No ordering constraints among the lowerings; the view
     // lowerer reads what it records, and that runs later, at emit.
     ("html_safe", &["tag_builder"]),
+    // `html_safe` reads the parts of `safe_join` through `compact_blank`, so the call has to stand until then.
+    ("view_compact_blank", &["html_safe"]),
     // Initializer `X.prepend Y` / `X.include Y`: drop the ones naming a
     // constant this tree does not define, and report them. Reads only
     // the class lists, which every earlier pass has finished populating,
@@ -947,7 +951,7 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     // classes so inference could type their fields.
     for gql in &app.graphql_types {
         if let Some(class) = app.library_classes.iter_mut().find(|c| c.name == gql.class) {
-            class.methods.retain(|m| !gql.synthesized.contains(&m.name));
+            class.retain_methods(|m| !gql.synthesized.contains(&m.name));
         }
     }
     for (class, name) in &app.graphql_signatures {
@@ -1231,6 +1235,10 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     ran!("send_file");
     html_safe::apply_html_safe_lowering(app);
     ran!("html_safe");
+    if target == crate::build_target::BuildTarget::Spinel {
+        diags.extend(blank::apply_compact_blank_in_views(app));
+    }
+    ran!("view_compact_blank");
     diags.extend(crate::ingest::rake_tasks::gap_diagnostics(app));
     diags.extend(module_mixins::apply_module_mixins_lowering(app));
     ran!("module_mixins");
@@ -1271,7 +1279,7 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     ran!("i18n_translate");
     create_rows::apply_create_rows_lowering(app);
     ran!("create_rows");
-    diags.extend(create_block::apply_create_block_inline(app));
+    diags.extend(create_block::apply_create_block_inline_for(app, target.has_runtime_relation()));
     ran!("create_block");
     diags.extend(params_merge::apply_params_merge_lowering(app));
     ran!("params_merge");
@@ -1508,7 +1516,7 @@ pub(crate) fn for_each_model_body_named(
             continue;
         }
         let name = namespace.to_string();
-        for m in &mut lc.methods {
+        for m in lc.methods_mut() {
             f(&name, &mut m.body);
         }
     }
@@ -1684,16 +1692,16 @@ pub(crate) fn for_each_sided_hook_body(
         }
     }
     for lc in &mut app.library_classes {
-        let crate::dialect::LibraryClass { name, methods, ran, .. } = lc;
-        let f = &mut |e: &mut crate::expr::Expr| f(Some(&*name), None, e);
-        for method in methods.iter_mut() {
+        let name = lc.name.clone();
+        let f = &mut |e: &mut crate::expr::Expr| f(Some(&name), None, e);
+        for method in lc.methods_mut() {
             visit_param_defaults(&mut method.params, f);
             f(&mut method.body);
         }
-        for (_name, value) in ran.constants_mut() {
+        for (_name, value) in lc.constants_mut() {
             f(value);
         }
-        for statement in ran.held_mut() {
+        for statement in lc.ran.held_mut() {
             f(statement);
         }
     }
@@ -1705,16 +1713,16 @@ pub(crate) fn for_each_sided_hook_body(
     // compiled to `undefined method 'presence' for an instance of
     // String`: a body that ships has to be walked.
     if let Some(lc) = &mut app.rails_application {
-        let crate::dialect::LibraryClass { name, methods, ran, .. } = lc;
-        let f = &mut |e: &mut crate::expr::Expr| f(Some(&*name), None, e);
-        for method in methods.iter_mut() {
+        let name = lc.name.clone();
+        let f = &mut |e: &mut crate::expr::Expr| f(Some(&name), None, e);
+        for method in lc.methods_mut() {
             visit_param_defaults(&mut method.params, f);
             f(&mut method.body);
         }
-        for (_name, value) in ran.constants_mut() {
+        for (_name, value) in lc.constants_mut() {
             f(value);
         }
-        for statement in ran.held_mut() {
+        for statement in lc.ran.held_mut() {
             f(statement);
         }
     }
@@ -1859,7 +1867,7 @@ pub(crate) fn for_each_sided_hook_body_ref(
     }
     for lc in &app.library_classes {
         let f = &mut |e: &crate::expr::Expr| f(Some(&lc.name), None, e);
-        for method in &lc.methods {
+        for method in lc.methods() {
             visit_param_defaults(&method.params, f);
             f(&method.body);
         }
@@ -1876,7 +1884,7 @@ pub(crate) fn for_each_sided_hook_body_ref(
     // Same set as the mutable twin — see the note there.
     if let Some(lc) = &app.rails_application {
         let f = &mut |e: &crate::expr::Expr| f(Some(&lc.name), None, e);
-        for method in &lc.methods {
+        for method in lc.methods() {
             visit_param_defaults(&method.params, f);
             f(&method.body);
         }
@@ -1940,6 +1948,11 @@ macro_rules! held {
     ($class:ident, mut) => { $class.ran.held_mut() };
 }
 
+macro_rules! methods {
+    ($class:ident) => { $class.methods() };
+    ($class:ident, mut) => { $class.methods_mut() };
+}
+
 macro_rules! constants {
     ($class:ident) => { $class.constants() };
     ($class:ident, mut) => { $class.constants_mut() };
@@ -1958,7 +1971,7 @@ macro_rules! test_module_roots {
             for default in method.params.$iter().filter_map(|p| p.default.$option()) { $f(default); }
         }
         for class in & $($mutable)? $tm.inner_classes {
-            for method in & $($mutable)? class.methods {
+            for method in methods!(class $(, $mutable)?) {
                 $f(& $($mutable)? method.body);
                 for default in method.params.$iter().filter_map(|p| p.default.$option()) { $f(default); }
             }
@@ -2161,7 +2174,7 @@ pub(crate) fn for_each_method_name(app: &crate::App, f: &mut impl FnMut(&crate::
         }
     }
     for class in app.library_classes.iter().chain(&app.rails_application) {
-        for method in &class.methods {
+        for method in class.methods() {
             f(&method.name, method.name_span);
         }
     }
@@ -2178,7 +2191,7 @@ pub(crate) fn for_each_method_name(app: &crate::App, f: &mut impl FnMut(&crate::
         }
     }
     for tm in &app.test_modules {
-        for method in tm.helpers.iter().chain(tm.inner_classes.iter().flat_map(|class| &class.methods)) {
+        for method in tm.helpers.iter().chain(tm.inner_classes.iter().flat_map(|class| class.methods())) {
             f(&method.name, method.name_span);
         }
     }
@@ -2299,9 +2312,8 @@ pub fn module_funcs_to_library_class(
         .collect();
     LibraryClass {
         is_module: true,
-        methods,
         ..LibraryClass::new(ClassId(crate::ident::Symbol::from(name)))
-    }
+    }.with_methods(methods)
 }
 
 #[cfg(test)]
