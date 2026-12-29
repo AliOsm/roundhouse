@@ -3852,16 +3852,10 @@ module ActiveRecord
     # `build_count_subquery` does, its ORDER BY dropped.
     def windowed_count
       return 0 if @limit == 0
-      prior_orders = @orders
-      prior_select = @select_sql
-      @orders = []
-      # Not `SELECT DISTINCT 1`: it collapses every matching row into one, so the key is projected, against the FROM source.
+      # DISTINCT needs the key or explicit projection. Otherwise a constant
+      # yields one result per matching row even for an aggregate select.
       cols = @distinct ? distinct_count_columns : "1 AS one"
-      # Not the relation's own projection unless distinct: Rails counts `1 AS one` rows, and an aggregate would collapse them.
-      @select_sql = nil unless @distinct
-      inner = select_sql_with(cols)
-      @orders = prior_orders
-      @select_sql = prior_select
+      inner = projected_sql(cols, @distinct, [])
       count_rows("SELECT COUNT(*) AS n FROM (#{inner}) AS subquery_for_count")
     end
 
@@ -3893,17 +3887,9 @@ module ActiveRecord
       return 0 if @limit == 0
       # Not `* AS count_column`: a wildcard counts the window's rows.
       return windowed_count if term == "*"
-      prior_select = @select_sql
-      prior_distinct = @distinct
-      prior_orders = @orders
-      @select_sql = "#{dist}#{term} AS count_column"
-      @distinct = false
-      # Not a bare column as ordered: the projection no longer names it, and a join may hold one of the same name.
-      @orders = prior_orders.map { |t| qualified_order(t) }
-      inner = select_sql_with("")
-      @select_sql = prior_select
-      @distinct = prior_distinct
-      @orders = prior_orders
+      # Qualify order terms as a join may hold a column of the same name.
+      orders = @orders.map { |t| qualified_order(t) }
+      inner = projected_sql("#{dist}#{term} AS count_column", false, orders)
       count_rows("SELECT COUNT(count_column) AS n FROM (#{inner}) AS subquery_for_count")
     end
 
@@ -4716,13 +4702,7 @@ module ActiveRecord
       raw_projections.each_with_index do |col_sql, index|
         projections << (unambiguous ? col_sql : "#{col_sql} AS v#{index}")
       end
-      prior = @select_sql
-      begin
-        @select_sql = projections.join(", ")
-        rows = ActiveRecord.adapter.select_rows(bound_sql)
-      ensure
-        @select_sql = prior
-      end
+      rows = ActiveRecord.adapter.select_rows(projected_sql(projections.join(", "), @distinct, @orders))
       if columns.length == 1
         col0 = columns[0]
         cast0 = schema_group_column(col0.to_s)
@@ -4828,13 +4808,7 @@ module ActiveRecord
           expected += 1
         end
       end
-      prior = @select_sql
-      begin
-        @select_sql = projections.join(", ")
-        rows = ActiveRecord.adapter.select_rows(bound_sql)
-      ensure
-        @select_sql = prior
-      end
+      rows = ActiveRecord.adapter.select_rows(projected_sql(projections.join(", "), @distinct, @orders))
       rows.map do |row|
         values = []
         row.each do |name, value|
@@ -5361,15 +5335,17 @@ module ActiveRecord
     # never said `select(...)`; an explicit one always wins.
     def select_sql_with(default_cols)
       cols = @select_sql.nil? ? default_cols : @select_sql
-      distinct = @distinct ? "DISTINCT " : ""
+      projected_sql(cols, @distinct, @orders)
+    end
+
+    # A terminal can replace the projection or ordering for one read. Keep
+    # these inputs local even while building SQL and calling the adapter.
+    def projected_sql(cols, unique, orders)
+      distinct = unique ? "DISTINCT " : ""
       hints = @optimizer_hints.empty? ? "" : "/*+ #{@optimizer_hints} */ "
       sql = "#{cte_prefix}SELECT #{hints}#{distinct}#{cols} FROM #{from_source}"
-      joins = rendered_joins
-      sql = "#{sql} #{joins.join(" ")}" if joins.length > 0
-      sql = "#{sql} WHERE #{@wheres.join(" AND ")}" if @wheres.length > 0
-      sql = "#{sql} GROUP BY #{@groups.join(", ")}" if @groups.length > 0
-      sql = "#{sql} HAVING #{@havings.join(" AND ")}" if @havings.length > 0
-      sql = append_window(sql)
+      sql = append_group_having(append_join_where(sql))
+      sql = append_ordered_window(sql, orders)
       sql = "#{sql} #{@lock_clause}" unless @lock_clause == ""
       @annotations.each { |comment| sql = "#{sql} /* #{sql_comment(comment)} */" }
       sql
@@ -5378,7 +5354,11 @@ module ActiveRecord
     # ORDER BY + LIMIT + OFFSET — shared by reads and the key subquery
     # a windowed bulk write takes (`scoped_write_where`).
     def append_window(sql)
-      sql = "#{sql} ORDER BY #{@orders.join(", ")}" if @orders.length > 0
+      append_ordered_window(sql, @orders)
+    end
+
+    def append_ordered_window(sql, orders)
+      sql = "#{sql} ORDER BY #{orders.join(", ")}" if orders.length > 0
       if !@limit.nil?
         sql = "#{sql} LIMIT #{@limit}"
       elsif !@offset.nil?
