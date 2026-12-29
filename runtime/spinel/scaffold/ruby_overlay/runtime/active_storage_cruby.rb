@@ -772,12 +772,26 @@ module ActiveStorage
     end
   end
 
-  # `attach` of a receiver the compiler could not type (a factory's record): Rails' own argument, which
-  # `lower::attached` grounds at the call site where it could.
+  class Blob
+    # The blobs of `attach`'s own arguments, for a receiver the compiler could not type (a factory's
+    # record); `lower::attached` grounds the others at the call site. Every one is read before any is
+    # attached, and one that is no attachable raises, as in Rails.
+    def self.from_attachables(attachables)
+      given = attachables.flatten.reject { |attachable| attachable.nil? || attachable == "" }
+      given.map do |attachable|
+        blob = from_attachable(attachable)
+        next blob unless blob.nil?
+        raise ActiveSupport::MessageVerifier::InvalidSignature, "mismatched digest" if attachable.is_a?(String)
+        raise ArgumentError, "Could not find or build blob: expected attachable, got #{attachable.inspect}"
+      end
+    end
+  end
+
   class Attached
-    def attach(attachable, filename = nil, content_type = nil)
-      blob = filename.nil? ? Blob.from_attachable(attachable) : Blob.create_and_upload!(attachable, filename, content_type)
-      attach_blob(blob) unless blob.nil?
+    # Rails takes one argument here, so any more are the shared runtime's `attach(data, filename, content_type)`.
+    def attach(attachable, *upload)
+      return attach_blob(Blob.create_and_upload!(attachable, *upload)) unless upload.empty?
+      Blob.from_attachables([attachable]).each { |blob| attach_blob(blob) }
       nil
     end
   end
@@ -796,17 +810,9 @@ module ActiveStorage
       _find_id(ids[0].to_s)
     end
 
-    # As `Attached#attach`, and the list form with it.
+    # Always Rails' list, three Strings too.
     def attach(*attachables)
-      # The grounded call's bytes, name and type, unless they are three signed ids.
-      if attachables.length == 3 && attachables[1].is_a?(String) && Blob.find_signed(attachables[1]).nil?
-        attach_blob(Blob.create_and_upload!(*attachables))
-      else
-        attachables.flatten.each do |attachable|
-          blob = Blob.from_attachable(attachable)
-          attach_blob(blob) unless blob.nil?
-        end
-      end
+      Blob.from_attachables(attachables).each { |blob| attach_blob(blob) }
       nil
     end
 
