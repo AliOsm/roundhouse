@@ -3985,7 +3985,7 @@ end
                             }
                         }
                     }
-                    let sigs = sidecar.for_libraries(&mut app.library_classes, false);
+                    let sigs = sidecar.for_libraries(&mut app, false);
                     let instance = crate::rbs::parse_unambiguous_instance_method_names(&source).unwrap_or_default();
                     for (class_id, methods) in sigs {
                         // This file's word on each method wins, so it also says which side it was declared on.
@@ -5108,7 +5108,7 @@ fn read_source_gem_sigs<V: Vfs + ?Sized>(vfs: &V, dir: &Path, app: &mut App) {
                     }
                 }
             }
-            let signatures = sidecar.for_libraries(&mut app.library_classes, true);
+            let signatures = sidecar.for_libraries(app, true);
             let instance = crate::rbs::parse_unambiguous_instance_method_names(&source).unwrap_or_default();
             for (class_id, methods) in signatures {
                 let declared = app.rbs_signatures.entry(class_id.clone()).or_default();

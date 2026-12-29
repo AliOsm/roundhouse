@@ -7,11 +7,12 @@ use roundhouse::dialect::MethodReceiver;
 
 #[test]
 fn source_gem_singleton_signature_and_app_precedence() {
-    for (declarations, expected) in [
-        ("", Ty::Str),
-        ("def item: () -> T", Ty::Str),
-        ("def self.item: () -> Integer", Ty::Int),
-        ("def item: () -> T\n def self.item: () -> Integer", Ty::Int),
+    for (binder, declarations, expected) in [
+        ("[T]", "", Ty::Str),
+        ("", "def self.item: () -> Integer", Ty::Int),
+        ("[T]", "def item: () -> T", Ty::Str),
+        ("[T]", "def self.item: () -> Integer", Ty::Int),
+        ("[T]", "def item: () -> T\n def self.item: () -> Integer", Ty::Int),
     ] {
         let dir = scratch::dir("source-gem-generic");
         let write = |path: &str, content: &str| {
@@ -47,7 +48,7 @@ fn source_gem_singleton_signature_and_app_precedence() {
         if !declarations.is_empty() {
             write(
                 "sig/box.rbs",
-                &format!("class Box[T]\n {declarations}\nend\n"),
+                &format!("class Box{binder}\n {declarations}\nend\n"),
             );
         }
         let mut app = roundhouse::ingest::ingest_app(&dir).unwrap();

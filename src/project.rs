@@ -1533,6 +1533,11 @@ fn reject_model_name_collisions(app: &App, target: BuildTarget) -> Result<(), St
             names.push((spec.class_id.0.as_str().to_string(), spec.span, "the params class".to_string()));
         }
     }
+    if rust {
+        for class in app.library_classes.iter().filter(|c| crate::lower::model_to_library::emits_generic_class(app, c)) {
+            names.push((class.name.0.as_str().to_string(), class.parent_span, "the generic class".to_string()));
+        }
+    }
     // Only where they are written: elsewhere the class is refused already (`report_unemitted_library_classes`).
     if matches!(target, BuildTarget::Typescript | BuildTarget::TypescriptWorker) {
         for lc in &app.library_classes {

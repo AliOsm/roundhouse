@@ -106,11 +106,30 @@ impl Sidecar {
     /// a singleton declaration can override those defaults independently,
     /// even when the two sides are declared in different files.
     pub(crate) fn for_libraries(
-        mut self, classes: &mut [crate::dialect::LibraryClass], defaults: bool,
+        mut self, app: &mut crate::App, defaults: bool,
     ) -> MethodTable {
         if !self.generic_singletons.is_empty() {
-            for class in classes {
-                let Some(sigs) = self.generic_singletons.get_mut(&class.name) else { continue };
+            for class in &mut app.library_classes {
+                let owner = &class.name;
+                let Some(sigs) = self.generic_singletons.get_mut(owner) else { continue };
+                // Move an earlier singleton declaration to its own slot before
+                // a generic gem supplies the same name on the instance side.
+                if defaults {
+                    for (name, sig) in sigs.iter_mut() {
+                        if app.rbs_instance_methods.get(owner).is_some_and(|m| m.contains_key(name)) {
+                            continue;
+                        }
+                        if let Some(declared) = app.rbs_signatures.get_mut(owner)
+                            && let Some(previous) = declared.get(name)
+                            && class.methods().any(|m| m.receiver == MethodReceiver::Class && m.name == *name)
+                        {
+                            *sig = previous.clone();
+                            if self.methods.get(owner).is_some_and(|m| m.contains_key(name)) {
+                                declared.remove(name);
+                            }
+                        }
+                    }
+                }
                 for method in class.methods_mut().filter(|m| m.receiver == MethodReceiver::Class) {
                     if let Some(sig) = sigs.get(&method.name)
                         && (!defaults || method.signature.is_none())

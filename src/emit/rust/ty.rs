@@ -118,8 +118,15 @@ pub fn rust_ty(ty: &Ty) -> String {
             // The RBS sidecar may apply arguments to a class emitted
             // without a binder (e.g. unsupported variance). Preserve the
             // existing bare type for those declarations.
-            if args.is_empty() || !retains_class_args(id) {
+            if !retains_class_args(id) {
                 short.to_string()
+            } else if args.is_empty() {
+                let arity = super::expr::current_emit_ctx()
+                    .and_then(|ctx| ctx.generic_classes.get(short).map(|info| info.arity));
+                match arity {
+                    Some(n) => format!("{short}<{}>", vec!["serde_json::Value"; n].join(", ")),
+                    None => short.to_string(),
+                }
             } else {
                 format!("{short}<{}>", args.iter().map(rust_ty).collect::<Vec<_>>().join(", "))
             }

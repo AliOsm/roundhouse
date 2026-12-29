@@ -207,6 +207,11 @@ pub(super) fn try_recv_typed_method(
                     ));
                 }
                 if !is_builtin_container_class(cls) {
+                    // Let the ordinary typed send substitute the receiver's
+                    // parameters before rendering a user-defined index call.
+                    if super::registered_receiver(r, method).is_some() && !matches!(&*r.node, ExprNode::Const { .. }) {
+                        return None;
+                    }
                     return Some(format!(
                         "{}.get_index({})",
                         emit_expr(r),
@@ -593,7 +598,9 @@ pub(super) fn try_recv_typed_method(
             && matches!(r.ty.as_ref().map(peel_nil), Some(crate::ty::Ty::Hash { .. }))
         {
             // Not the key by value: HashMap#get takes a borrow, and a computed String key is owned
-            let key_s = if args[0].ty.as_ref().is_some_and(|t| matches!(peel_nil(t), crate::ty::Ty::Str | crate::ty::Ty::Sym))
+            let key_s = if matches!(r.ty.as_ref().map(peel_nil), Some(crate::ty::Ty::Hash { key, .. }) if key.contains_class_param()) {
+                format!("&{}", emit_expr(&args[0]))
+            } else if args[0].ty.as_ref().is_some_and(|t| matches!(peel_nil(t), crate::ty::Ty::Str | crate::ty::Ty::Sym))
                 && !matches!(&*args[0].node, ExprNode::Lit { .. })
             {
                 format!("&*({})", emit_expr(&args[0]))

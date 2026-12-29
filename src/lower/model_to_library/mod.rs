@@ -366,7 +366,7 @@ impl LibraryClass {
                 }
             }
             if let ExprNode::Seq { exprs } = &*method.body.node
-                && let [prefix @ .., assignment, tail] = exprs.as_slice()
+                && let [.., assignment, tail] = exprs.as_slice()
                 // Ordinary locals can share the placeholder VarId(0).
                 && let ExprNode::Assign { target: crate::expr::LValue::Var { id, name }, value } = &*assignment.node
                 && let ExprNode::Var { id: read, name: returned } = &*tail.node
@@ -381,12 +381,15 @@ impl LibraryClass {
                 }
             {
                 let body = &mut class.to_mut().method_at_mut(index).body;
-                if prefix.is_empty() {
-                    *body = value.clone();
-                } else if let ExprNode::Seq { exprs } = &mut *body.node {
-                    // Parameter bindings may have extended the prefix.
-                    exprs.truncate(exprs.len() - 2);
-                    exprs.push(value.clone());
+                // Work on the rewritten body. Even a two-statement source
+                // can now have parameter bindings before the assignment.
+                if let ExprNode::Seq { exprs } = &mut *body.node {
+                    if exprs.len() == 2 {
+                        *body = value.clone();
+                    } else {
+                        exprs.truncate(exprs.len() - 2);
+                        exprs.push(value.clone());
+                    }
                 }
             }
         }
@@ -429,7 +432,7 @@ impl LibraryClass {
         let own_receiver = recv.as_ref().is_none_or(|r| match &*r.node {
             ExprNode::SelfRef => true,
             ExprNode::Const { path } => {
-                path.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("::") == self.name.0.as_str()
+                path.iter().map(|s| s.as_str()).skip_while(|s| s.is_empty()).eq(self.name.0.as_str().split("::"))
             }
             _ => false,
         });

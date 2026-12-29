@@ -31,6 +31,7 @@ use crate::ty::{Param, Ty};
 
 #[derive(Debug, Default, Clone)]
 pub struct GenericClass {
+    pub arity: usize,
     /// Singleton methods sharing Rust's namespace with an instance method.
     pub aliases: HashMap<String, String>,
     /// Declared result before substituting the receiver's type arguments.

@@ -870,14 +870,18 @@ pub fn parse_library_with_rbs(
 /// Retain the declared storage shape when an assignment cannot infer it,
 /// including empty collection literals.
 pub(crate) fn stamp_declared_ivars(body: &mut Expr, declared: &crate::det::HashMap<Symbol, Ty>) {
+    fn widens(actual: &Ty, target: &Ty) -> bool {
+        target.contains_class_param() && target.peel_nilable() != target
+            && (*actual == Ty::Nil || actual == target.peel_nilable())
+    }
     if let ExprNode::Assign { target: crate::expr::LValue::Ivar { name }, value } = &mut *body.node
         && let Some(ty) = declared.get(name)
         // Neither [nil] nor [x] (x: T) infers the declared T? storage.
         && value.ty.as_ref().is_none_or(|t| t.mentions_unknown() || match (&*value.node, t, ty) {
-            (ExprNode::Array { .. }, Ty::Array { elem }, Ty::Array { elem: target })
-            | (ExprNode::Hash { .. }, Ty::Hash { value: elem, .. }, Ty::Hash { value: target, .. }) =>
-                target.contains_class_param() && target.peel_nilable() != target.as_ref()
-                    && (**elem == Ty::Nil || elem.as_ref() == target.peel_nilable()),
+            (ExprNode::Array { .. }, Ty::Array { elem }, Ty::Array { elem: target }) =>
+                widens(elem, target),
+            (ExprNode::Hash { .. }, Ty::Hash { key, value }, Ty::Hash { key: k, value: v }) =>
+                widens(key, k) || widens(value, v),
             _ => false,
         })
     {

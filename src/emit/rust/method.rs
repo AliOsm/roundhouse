@@ -584,7 +584,12 @@ pub(super) fn emit_instance_method(
     let param_types = collect_param_types(m);
     let (body, mut_params) = super::expr::with_iter_mut_params(|| super::expr::with_param_types(param_types, || super::expr::with_current_return_ty(return_ty.clone().filter(|_| !is_writer_name(m.name.as_str())), || super::expr::with_method_scope(&m.body, || {
         if is_init {
-            let fields: Vec<String> = ivars.iter().map(|(n, _)| n.clone()).collect();
+            let mut fields: Vec<_> = ivars.iter()
+                .map(|(n, _)| super::expr::util::escape_rust_keyword(n)).collect();
+            // An early return constructs the same Self as the normal exit.
+            if let Some(field) = marker {
+                fields.push(format!("{field}: std::marker::PhantomData"));
+            }
             // Constructor mode renders field writes as `let` bindings
             // feeding the final `Self { … }` literal — a conditional
             // field write can't be expressed (an If would emit a

@@ -731,6 +731,37 @@ end
         )
         .unwrap(),
     );
+    classes.extend(parse_library_with_rbs(
+        br#"
+class GenericFlow
+  def initialize(item); @item = item; end
+  def self.make; ::GenericFlow.new(42); end
+  def item; @item; end
+  def run(x, y, flag)
+    out = [if flag; x = y; x; else; x; end, x]
+    out
+  end
+end
+class NullableKeys
+  def initialize(x); @items = {x => "value"}; end
+  def items; @items; end
+end
+"#,
+        r#"
+class GenericFlow[T]
+  def initialize: (T item) -> void
+  def self.make: () -> instance
+  def item: () -> T
+  def run: (T x, T y, bool flag) -> Array[T]
+end
+class NullableKeys[T]
+  @items: Hash[T?, String]
+  def initialize: (T x) -> void
+  def items: () -> Hash[T?, String]
+end
+"#,
+        "flow.rb",
+    ).unwrap());
     let rs = rust::emit_library_classes(&classes).unwrap();
     let (kt, diagnostics) = roundhouse::emit::diagnostics::scope(|| {
         classes.iter().map(|class| kotlin::emit_library_class_result(class).unwrap()).collect()
@@ -1008,9 +1039,38 @@ fn kotlin_app_emits_typed_constructors_without_a_jvm() {
 fn rust_box_runs() {
     let dir = scratch::dir("rust-box");
     let (mut rs, _) = generated();
+    let nested = parse_library_with_rbs(
+        br#"
+class OptionalList
+  def initialize(items); @items = items; end
+  def missing; @items == nil; end
+  def present; @items != nil; end
+end
+class IndexSlot
+  def initialize(item); @item = item; end
+  def [](key); key; end
+  def self.run; IndexSlot.new("seed")["key"]; end
+end
+"#,
+        r#"
+class OptionalList[V]
+  @items: Array[V]?
+  def initialize: (Array[V]? items) -> void
+  def missing: () -> bool
+  def present: () -> bool
+end
+class IndexSlot[T]
+  def initialize: (T item) -> void
+  def []: (T key) -> T
+  def self.run: () -> String
+end
+"#,
+        "nested.rb",
+    ).unwrap();
+    rs.push_str(&rust::emit_library_classes(&nested).unwrap());
     let classes = parse_library_with_rbs(
-        b"class Pair\n def initialize(first, ignored)\n @first = first\n end\n def replace(item)\n @first = item\n end\n def first\n @first\n end\nend",
-        "class Pair[A, B]\n def initialize: (A first, B ignored) -> void\n def replace: (A item) -> void\n def first: () -> A\nend",
+        b"class Pair\n def initialize(first, ignored, stop)\n @first = first\n return if stop\n end\n def replace(item)\n @first = item\n end\n def first\n @first\n end\nend",
+        "class Pair[A, B]\n def initialize: (A first, B ignored, bool stop) -> void\n def replace: (A item) -> void\n def first: () -> A\nend",
         "pair.rb",
     ).unwrap();
     rs.push_str(&rust::emit_library_classes(&classes).unwrap());
@@ -1021,8 +1081,8 @@ fn rust_box_runs() {
     ).unwrap();
     rs.push_str(&rust::emit_library_classes(&implicit).unwrap());
     let cache = parse_library_with_rbs(
-        b"class Cache\n def initialize(data)\n @data = data\n end\n def lookup(key)\n @data[key]\n end\nend",
-        "class Cache[K]\n def initialize: (Hash[K, String] data) -> void\n def lookup: (K key) -> String?\nend",
+        b"class Cache\n def initialize(data)\n @data = data\n end\n def fetch_key(key); @data.fetch(key, nil); end\n def lookup(key)\n @data[key]\n end\nend",
+        "class Cache[K]\n def fetch_key: (K key) -> String?\n def initialize: (Hash[K, String] data) -> void\n def lookup: (K key) -> String?\nend",
         "cache.rb",
     ).unwrap();
     rs.push_str(&rust::emit_library_classes(&cache).unwrap());
@@ -1400,7 +1460,18 @@ fn main() {
     let cache = Cache::new(std::collections::HashMap::from([(1_i64, "one".to_owned())]));
     assert_eq!(cache.lookup(1).as_deref(), Some("one"));
     assert_eq!(cache.lookup(2), None);
-    let mut pair = Pair::new(1_i64, true);
+    assert_eq!(cache.fetch_key(1).as_deref(), Some("one"));
+    assert_eq!(cache.fetch_key(2), None);
+    assert_eq!(GenericFlow::make().item(), 42);
+    let flow = GenericFlow::new(1);
+    assert_eq!(flow.run(1, 2, true), [2, 2]);
+    assert_eq!(flow.run(1, 2, false), [1, 1]);
+    assert_eq!(NullableKeys::new(42).items()[&Some(42)], "value");
+    assert_eq!(IndexSlot::run(), "key");
+    assert!(OptionalList::<Article>::new(None).missing());
+    assert!(OptionalList::new(Some(vec![Article { id: 1 }])).present());
+    assert_eq!(Pair::new(2_i64, true, true).first(), 2);
+    let mut pair = Pair::new(1_i64, true, false);
     pair.replace(3_i64);
     assert_eq!(pair.first(), 3);
     let number: i64 = Box::new(42_i64).value();
@@ -1440,6 +1511,21 @@ fn main() {
 fn kotlin_box_runs() {
     let dir = scratch::dir("kotlin-box");
     let (_, mut kt) = generated();
+    let extra = parse_library_with_rbs(
+        br#"
+class Selection
+  def initialize(item, fallback, flag)
+    if flag; @value = item; else; @value = fallback; end
+  end
+  def value; @value; end
+  def self.empty; return {}; end
+  def self.list; return []; end
+end
+"#,
+        "class Selection[T]\n @value: T\n def initialize: (T item, T fallback, bool flag) -> void\n def value: () -> T\n def self.empty: () -> untyped\n def self.list: () -> untyped\nend",
+        "selection.rb",
+    ).unwrap();
+    kt.push_str(&kotlin::emit_library_class_result(&extra[0]).unwrap());
     // This single-class entry point registers each signature as it emits.
     // Feed dependencies first, as the project emitter does in its pre-scan.
     for class in parse_library_with_rbs(TUPLE_SOURCE, TUPLE_SIG, "read.rb").unwrap() {
@@ -1495,6 +1581,15 @@ end
         r#"
 class Article(val id: Long)
 fun main() {
+    check(Selection(1L, 2L, true).value() == 1L)
+    check(Selection(1L, 2L, false).value() == 2L)
+    check(Selection.empty() == emptyMap<String, Any?>())
+    check(Selection.list() == emptyList<Any?>())
+    check(GenericFlow.make().item() == 42L)
+    val flow = GenericFlow(1L)
+    check(flow.run(1L, 2L, true) == listOf(2L, 2L))
+    check(flow.run(1L, 2L, false) == listOf(1L, 1L))
+    check(NullableKeys(42L).items()[42L] == "value")
     check(ForwardBox.make(42L).value() == 42L)
     check(probeFactory() == 42L)
     check(Bag(42L).items() == listOf(null))
@@ -2735,4 +2830,46 @@ fn a_rigid_parameter_has_no_implicit_default() {
     assert!(format!("{diagnostics:?}").contains("uninitialized generic property"));
     let error = rust::emit_library_classes(&classes).unwrap_err();
     assert!(error.contains("@item"), "{error}");
+}
+
+#[test]
+fn parameterized_class_objects_are_distinct_from_instances() {
+    let classes = parse_library_with_rbs(
+        b"class Box\n def initialize(x); @x=x; end\nend\nclass Use\n def self.run; Box.new(Box.new(42).class); end\nend",
+        "class Box[T]\n def initialize: (T x) -> void\nend\nclass Use\n def self.run: () -> Box\nend",
+        "class_object.rb",
+    ).unwrap();
+    assert_eq!(print_ty(classes[1].method_at(0).body.ty.as_ref().unwrap()), "Box[Class[Box[Integer]]]");
+}
+
+#[test]
+fn raw_generic_references_use_the_emitted_arity() {
+    let dir = box_app("raw-signature");
+    std::fs::write(dir.join("lib/peer.rb"), "class Peer\n def initialize(x); @x=x; end\n def pass(other); other; end\nend").unwrap();
+    std::fs::write(dir.join("sig/peer.rbs"), "class Peer[U]\n def initialize: (U x) -> void\n def pass: (Box other) -> Box\nend").unwrap();
+    let mut app = roundhouse::ingest::ingest_app(&dir).unwrap();
+    roundhouse::analyze::Analyzer::new(&app).analyze(&mut app);
+    use roundhouse::project::{BuildTarget, target_files};
+    for (target, path, expected) in [
+        (BuildTarget::Rust, "/peer.rs", "other: Box<serde_json::Value>) -> Box<serde_json::Value>"),
+        (BuildTarget::Kotlin, "/Peer.kt", "other: Box<*>): Box<*>"),
+    ] {
+        let files = target_files(&app, &dir, target).unwrap();
+        let body = &files.iter().find(|f| f.0.ends_with(path)).unwrap().1;
+        assert!(body.contains(expected), "{body}");
+    }
+}
+
+#[test]
+fn generic_library_rust_module_collisions_are_reported() {
+    let dir = box_app("generic-collision");
+    for (path, text) in [("lib/box.rb", std::str::from_utf8(SOURCE).unwrap()), ("sig/box.rbs", SIG)] {
+        let class = text.split_once("class Consumer").unwrap().0;
+        std::fs::write(dir.join(path), format!("{}\nmodule Admin\n{}\nend", class.replace("Box", "AdminNote"), class.replace("Box", "Note"))).unwrap();
+    }
+    let mut app = roundhouse::ingest::ingest_app(&dir).unwrap();
+    roundhouse::analyze::Analyzer::new(&app).analyze(&mut app);
+    use roundhouse::project::{BuildTarget, target_files};
+    let error = target_files(&app, &dir, BuildTarget::Rust).unwrap_err();
+    assert!(error.contains("admin_note.rs") && error.contains("Admin::Note"), "{error}");
 }

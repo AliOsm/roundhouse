@@ -464,7 +464,6 @@ pub(super) fn render_self_literal() -> String {
     if fields.is_empty() {
         "Self {}".to_string()
     } else {
-        let fields: Vec<String> = fields.iter().map(|f| crate::emit::rust::expr::util::escape_rust_keyword(f)).collect();
         format!("Self {{ {} }}", fields.join(", "))
     }
 }
@@ -1005,7 +1004,7 @@ fn emit_expr_inner(e: &Expr) -> String {
                 // Comparing an Option<T> with None would require T: PartialEq.
                 if method.as_str() != "nil?" && let ExprNode::Ivar { name } = &*r.node
                     && let Some(ty) = ivar_field_ty(name.as_str())
-                    && util::is_option_ty(&ty) && matches!(ty.peel_nilable(), crate::ty::Ty::TypeParam { .. })
+                    && util::is_option_ty(&ty) && ty.contains_class_param()
                 {
                     return format!("{}.{predicate}()", emit_expr(r));
                 }

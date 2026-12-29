@@ -235,6 +235,10 @@ pub(super) fn reset_method_params() {
     CLASS_ARITY.with(|m| m.borrow_mut().clear());
 }
 
+pub(super) fn class_arity(name: &str) -> Option<usize> {
+    CLASS_ARITY.with(|m| m.borrow().get(name).copied())
+}
+
 pub(super) fn register_class_arity(name: &str, arity: usize) {
     CLASS_ARITY.with(|m| m.borrow_mut().insert(name.to_string(), arity));
 }
@@ -1432,9 +1436,18 @@ pub(super) fn emit_return_value(e: &Expr) -> String {
         }
         ExprNode::If { cond, then_branch, else_branch } => emit_if_return_value(cond, then_branch, else_branch),
         ExprNode::Case { scrutinee, arms } => emit_case(scrutinee, arms, emit_return_value),
-        ExprNode::Hash { entries, .. } if entries.is_empty() => "mutableMapOf()".to_string(),
+        // An Any? return supplies no type arguments to an empty literal.
+        ExprNode::Hash { entries, .. } if entries.is_empty() => {
+            if RETURN_TY.with(|r| matches!(r.borrow().as_ref().map(Ty::peel_nilable), Some(Ty::Hash { .. }))) {
+                "mutableMapOf()".to_string()
+            } else { emit_expr(e) }
+        }
         ExprNode::Hash { entries, .. } => emit_hash_inferred(entries),
-        ExprNode::Array { elements, .. } if elements.is_empty() => "mutableListOf()".to_string(),
+        ExprNode::Array { elements, .. } if elements.is_empty() => {
+            if RETURN_TY.with(|r| matches!(r.borrow().as_ref().map(Ty::peel_nilable), Some(Ty::Array { .. }))) {
+                "mutableListOf()".to_string()
+            } else { emit_expr(e) }
+        }
         _ => emit_expr(e),
     }
 }
@@ -1941,7 +1954,7 @@ fn emit_send(
         if !cls.is_empty() {
             use crate::ty::Ty;
             // Kotlin cannot infer constructor parameters from a later call.
-            let arity = CLASS_ARITY.with(|m| m.borrow().get(&cls).copied());
+            let arity = class_arity(&cls);
             let types = match (arity, result_ty) {
                 (Some(n), Some(Ty::Class { args, .. })) if n == args.len() => {
                     // Singleton and wide tuples use List<Any?>, so a

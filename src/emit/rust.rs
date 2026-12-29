@@ -2627,9 +2627,10 @@ fn collect_global_class_methods(
         collect_one(lc, &mut out, &mut out_defaults, &mut out_mutating, &mut out_instance);
     }
     let mut generic_classes = crate::det::HashMap::default();
-    for class in model_lcs.iter().chain(runtime_lcs).filter(|lc| lc.class_params().is_some()) {
+    for class in model_lcs.iter().chain(runtime_lcs) {
+        let Some(params) = class.class_params() else { continue };
         let name = class.name.0.as_str().rsplit("::").next().unwrap();
-        let mut info = ctx::GenericClass::default();
+        let mut info = ctx::GenericClass { arity: params.names.len(), ..Default::default() };
         let mut occupied: crate::det::HashSet<String> = class.methods()
             .map(|m| expr::sanitize_ident(m.name.as_str())).collect();
         for method in class.methods() {

@@ -363,18 +363,26 @@ pub fn emit_library_class(lc: &LibraryClass) -> String {
 
     // A generic property needs definite assignment in init. Its name
     // need not match the argument (e.g. @value = item).
-    let mut assigned = HashSet::default();
-    if let Some(init) = init {
-        let statements = match &*init.body.node {
-            ExprNode::Seq { exprs } => exprs.as_slice(),
-            _ => std::slice::from_ref(&init.body),
-        };
-        for stmt in statements {
-            if let ExprNode::Assign { target: LValue::Ivar { name }, .. } = &*stmt.node {
+    fn definite_writes(e: &Expr, assigned: &mut HashSet<String>) {
+        match &*e.node {
+            ExprNode::Assign { target: LValue::Ivar { name }, .. } => {
                 assigned.insert(camel(name.as_str()));
             }
+            ExprNode::Seq { exprs } => {
+                for stmt in exprs { definite_writes(stmt, assigned); }
+            }
+            ExprNode::If { then_branch, else_branch, .. } => {
+                let mut yes = HashSet::default();
+                let mut no = HashSet::default();
+                definite_writes(then_branch, &mut yes);
+                definite_writes(else_branch, &mut no);
+                assigned.extend(yes.intersection(&no).cloned());
+            }
+            _ => {}
         }
     }
+    let mut assigned = HashSet::default();
+    if let Some(init) = init { definite_writes(&init.body, &mut assigned); }
 
     // Properties. Constructor-param-backed properties are assigned in the
     // `init` block, so they need no initializer (and a non-null type like

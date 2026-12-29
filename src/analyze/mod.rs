@@ -11343,7 +11343,7 @@ pub(crate) fn class_object_arg_ty(arg: &Expr, ty: Ty) -> Ty {
         && method.as_str() == "class"
         && args.is_empty()
         && r.decisions & crate::expr::CLASS_OBJECT_VALUE == 0
-        && matches!(&ty, Ty::Class { id, args } if args.is_empty() && !matches!(id.0.as_str(), "Class" | "Module"))
+        && matches!(&ty, Ty::Class { id, .. } if !matches!(id.0.as_str(), "Class" | "Module"))
     {
         return Ty::Class { id: ClassId(Symbol::from("Class")), args: vec![ty].into() };
     }
