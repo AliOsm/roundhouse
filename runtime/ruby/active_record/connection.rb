@@ -3806,6 +3806,13 @@ module ActiveRecord
       nil
     end
 
+    # Not a copy: Rails' `becomes` hands the record it makes the errors of the one it came from.
+    def _take_errors(other)
+      @errors = other.errors
+      @error_details = other.error_details
+      nil
+    end
+
     def _note_reloaded
       @__marked_for_destruction = false
       _note_hydrated
