@@ -2946,6 +2946,8 @@ if defined?(ActiveSupport)
       ZONE_CACHE_MUTEX = Mutex.new
 
       def find_zone!(zone)
+        # A TimeZone's `to_s` is its label ("(GMT+00:00) UTC"), not a name.
+        zone = zone.name if zone.is_a?(ActiveSupport::TimeZone)
         raw = zone.to_s
         iana = ActiveSupport::ZONE_NAMES[raw] || raw
         dir = ENV["TZDIR"] || "/usr/share/zoneinfo"
@@ -3013,6 +3015,7 @@ if defined?(ActiveSupport)
     end
 
     def self.use_zone(zone)
+      zone = zone.name if zone.is_a?(TimeZone)
       previous = Thread.current[:rh_time_zone]
       previous_label = Thread.current[:rh_time_zone_label]
       new_zone = zone.nil? ? nil : find_zone!(zone)

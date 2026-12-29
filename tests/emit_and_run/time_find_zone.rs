@@ -52,6 +52,36 @@ fn time_find_zone_runs_in_emitted_ruby() {
     app().run_ruby(ASSERTIONS).assert_passes();
 }
 
+/// `Time.use_zone` takes a zone object as well as a name, here the way
+/// a controller falls back to the current zone when the browser's is
+/// unknown. The expected values are Active Support 8.1.3's.
+#[test]
+fn use_zone_takes_a_zone_object() {
+    let methods = r#"  def self.zone_or_current(name)
+    Time.use_zone(ActiveSupport::TimeZone[name] || Time.zone) { [Time.zone.name, Time.zone.now.utc_offset] }
+  end
+
+  def self.found_zone
+    Time.use_zone(Time.find_zone("Tokyo")) { Time.zone.name }
+  end
+
+"#;
+    let script = r#"
+got = [Article.zone_or_current("Nowhere"), Article.zone_or_current("Asia/Tokyo"), Article.found_zone, Time.zone.name]
+want = [["UTC", 0], ["Asia/Tokyo", 32400], "Tokyo", "UTC"]
+raise got.inspect unless got == want
+begin
+  Time.use_zone("Nowhere") { }
+  raise "an unknown name passed"
+rescue ArgumentError
+end
+"#;
+    app()
+        .edit("app/models/article.rb", "  def self.tokyo_offset\n", &format!("{methods}  def self.tokyo_offset\n"))
+        .run_ruby(script)
+        .assert_passes();
+}
+
 #[test]
 #[ignore = "requires the Spinel toolchain"]
 fn time_find_zone_runs_in_emitted_spinel() {
