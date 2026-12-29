@@ -267,6 +267,14 @@ impl Ty {
             // argument that does. Explicit untyped still counts as evidence.
             (_, Ty::Var { .. }) => {}
             (Ty::TypeParam { binder, index }, _) if &binder.owner == owner => {
+                // A V? read from a container of nullable values still has
+                // only one nil in Ruby. Do not bind a new T to (V?)?.
+                let mut actual = actual;
+                while let Ty::Union { variants } = actual.peel_nilable()
+                    && variants.len() == 2 && variants.contains(&Ty::Nil)
+                {
+                    actual = actual.peel_nilable();
+                }
                 let slot = &mut slots[*index];
                 *slot = Some(match slot.take() {
                     Some(previous) if &previous != actual => Ty::Untyped,

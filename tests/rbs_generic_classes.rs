@@ -224,6 +224,9 @@ class Slots
   def labels; @labels; end
   def copies(v); {"a"=>v, "b"=>v}; end
   def values; [@x]; end
+  def accept(xs); xs; end
+  def via_local; items = [@x]; accept(items); end
+  def single; @x; end
   def count; self.class.count; end
   def self.count; 42; end
 end
@@ -231,6 +234,12 @@ class Table
   def initialize(h); @h=h; end
   def read(k); @h[k]; end
   def self.fetch(k); Table.new({"a"=>42,"b"=>nil}).read(k); end
+  def missing(x); x.nil?; end
+  def self.absent(k)
+    t = Table.new({"a"=>42,"b"=>nil})
+    t.missing(t.read(k))
+  end
+  def self.reboxed(k); Slots.new(Table.new({"a"=>42,"b"=>nil}).read(k)).single; end
 end
 class ForwardBox
   def self.make(item); new(item); end
@@ -259,6 +268,9 @@ class Slots[T]
   def labels: () -> Hash[String,T?]
   def copies: (T v) -> Hash[String,T]
   def values: () -> Array[T]
+  def accept: (Array[T] xs) -> Array[T]
+  def via_local: () -> Array[T]
+  def single: () -> T
   def count: () -> Integer
   def self.count: () -> Integer
 end
@@ -266,6 +278,9 @@ class Table[V]
   def initialize: (Hash[String,V] h) -> void
   def read: (String k) -> V?
   def self.fetch: (String k) -> Integer?
+  def missing: (V? x) -> bool
+  def self.absent: (String k) -> bool
+  def self.reboxed: (String k) -> Integer?
 end
 class ForwardBox[T]
   def self.make: (Integer item) -> instance
@@ -670,12 +685,15 @@ fn main() {
     assert_eq!(slots.items(), vec![Some("x".to_owned())]);
     assert_eq!(slots.labels()["x"].as_deref(), Some("x"));
     assert_eq!(slots.values(), vec!["x"]);
+    assert_eq!(slots.via_local(), vec!["x"]);
     let copies = slots.copies("ok".to_owned());
     assert_eq!(copies["a"], copies["b"]);
     assert_eq!(slots.count(), 42);
-    assert_eq!(Table::fetch("a"), Some(42));
-    assert_eq!(Table::fetch("b"), None);
-    assert_eq!(Table::fetch("missing"), None);
+    for (key, expected) in [("a", Some(42)), ("b", None), ("missing", None)] {
+        assert_eq!(Table::fetch(key), expected);
+        assert_eq!(Table::absent(key), expected.is_none());
+        assert_eq!(Table::reboxed(key), expected);
+    }
     assert_eq!(Lookup::run(), 42);
     assert_eq!(Lookup::bare(), 43);
     assert_eq!(Tagged::run(), 42);
@@ -872,9 +890,14 @@ fun main() {
     check(slots.items() == listOf("x"))
     check(slots.labels()["x"] == "x")
     check(slots.values() == listOf("x"))
+    check(slots.viaLocal() == listOf("x"))
     check(slots.copies("ok") == mapOf("a" to "ok", "b" to "ok"))
     check(slots.count() == 42L)
-    check(Table.fetch("a") == 42L && Table.fetch("b") == null && Table.fetch("missing") == null)
+    for ((key, expected) in mapOf("a" to 42L, "b" to null, "missing" to null)) {
+        check(Table.fetch(key) == expected)
+        check(Table.absent(key) == (expected == null))
+        check(Table.reboxed(key) == expected)
+    }
     check(Lookup.run() == 42L)
     check(Lookup.bare() == 43L)
     check(Tagged.run() == 42L)

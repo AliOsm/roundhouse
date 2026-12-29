@@ -784,12 +784,34 @@ pub fn parse_library_with_rbs(
                 .into_iter()
                 .map(|(name, ty)| (name, Ty::Union { variants: vec![ty, Ty::Nil].into() }))
                 .collect();
+            // After a direct initialize assignment, a required generic
+            // field stays T. Adding nil would turn a local [@x] into Array[T?].
+            let mut initialized = std::borrow::Cow::Borrowed(&reseeded);
+            if binder.is_some()
+                && let Some(init) = lc.methods.iter().find(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == "initialize")
+                && !crate::lower::model_to_library::contains_return(&init.body)
+            {
+                let statements = match &*init.body.node {
+                    ExprNode::Seq { exprs } => exprs.as_slice(),
+                    _ => std::slice::from_ref(&init.body),
+                };
+                for e in statements {
+                    if let ExprNode::Assign { target: LValue::Ivar { name }, value } = &*e.node
+                        && let Some(ty @ Ty::TypeParam { .. }) = &value.ty
+                        && reseeded.get(name).map(Ty::peel_nilable) == Some(ty)
+                    {
+                        initialized.to_mut().insert(name.clone(), ty.clone());
+                    }
+                }
+            }
             for m in &mut lc.methods {
                 stamp_sig_return_on_empty_tail(m);
                 let bindings = if separate_class && m.receiver == MethodReceiver::Class {
                     &class_ivars
-                } else {
+                } else if m.name.as_str() == "initialize" {
                     &reseeded
+                } else {
+                    &initialized
                 };
                 let ctx = build_ctx(m, bindings);
                 typer.analyze_expr(&mut m.body, &ctx);

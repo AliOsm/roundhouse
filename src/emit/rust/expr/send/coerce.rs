@@ -58,6 +58,11 @@ pub(in crate::emit::rust::expr) fn generic_value(arg: &Expr, storage: &crate::ty
         if !field.as_ref().or(arg.ty.as_ref()).is_some_and(is_option_ty) {
             return format!("Some({})", generic_value(arg, peel_nil(storage)));
         }
+        // A V? parameter with V = Option<T> has two Rust layers. Keep
+        // Ruby nil as outer None so the callee's nil? still succeeds.
+        if is_option_ty(peel_nil(storage)) {
+            return format!("({}).map(Some)", generic_value(arg, peel_nil(storage)));
+        }
     }
     if matches!(arg.ty, Some(Ty::Str | Ty::Sym)) && storage.is_stringish() {
         return format!("({}).to_string()", emit_expr(arg));
