@@ -151,8 +151,6 @@ pub(super) fn apply(
         install_raw_db_time_helpers(lc, &dt_cols_for_model);
         install_cruby_peer_batch_preloading(lc, app);
     }
-    let model_dt_cols = super::cruby_peepholes::collect_model_datetime_columns(app);
-    super::cruby_peepholes::apply(lcs, app, &model_dt_cols, true);
 }
 
 /// The models whose `attributes` is, for every row they hydrate, a new Hash that nothing else holds and that has no
