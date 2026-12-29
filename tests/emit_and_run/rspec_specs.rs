@@ -613,6 +613,34 @@ fn request_specs_run_as_integration_tests() {
     request_app(REQUEST_SPEC).run_test("test/models/requests_articles_spec_test.rb").assert_passes();
 }
 
+/// `include(*names)` asks for each of the names, and `not_to` for none.
+#[test]
+fn include_takes_a_splat() {
+    const SPEC_BODY: &str = r#"require "rails_helper"
+
+RSpec.describe Article, type: :model do
+  let(:words) { %w[alpha beta] }
+  let(:absent) { %w[gamma delta] }
+
+  it "includes each" do
+    expect("alpha beta").to include(*words)
+    expect("alpha beta").to include("alpha", *words)
+    expect(%w[beta alpha]).to include(*words)
+    expect("alpha beta").not_to include(*absent)
+  end
+end
+"#;
+    let overlay = |spec: &str| app(SPEC).write("spec/models/article_splat_spec.rb", spec);
+    let file = "test/models/models_article_splat_spec_test.rb";
+    overlay(SPEC_BODY).run_test(file).assert_passes();
+    // One missing, one present, and nothing to look for, which RSpec refuses.
+    for (from, to) in [("%w[alpha beta] }", "%w[alpha gamma] }"), ("%w[gamma delta] }", "%w[gamma beta] }"), ("%w[gamma delta] }", "[] }")] {
+        let run = overlay(&SPEC_BODY.replacen(from, to, 1)).run_test(file);
+        assert!(run.errors.is_empty(), "{:?}", run.errors);
+        assert!(run.stdout.contains("test_includes_each: assertion failed"), "{}\n{}", run.stdout, run.stderr);
+    }
+}
+
 #[test]
 fn a_request_spec_with_the_wrong_status_fails() {
     let run = request_app(&REQUEST_SPEC.replace("eq(200)", "eq(404)")).run_test("test/models/requests_articles_spec_test.rb");
