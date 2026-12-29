@@ -735,6 +735,10 @@ mod route_files_as_drawn_app;
 mod route_files_as_drawn;
 #[path = "support/route_files.rs"]
 mod route_files_contract;
+#[path = "support/render_strings_app.rs"]
+mod render_strings_app;
+#[path = "spinel_toolchain/render_strings.rs"]
+mod render_strings;
 #[path = "support/public_error_pages_app.rs"]
 mod public_error_pages_app;
 #[path = "spinel_toolchain/public_error_pages.rs"]
@@ -989,6 +993,10 @@ mod array_answering_scope_app;
 mod relation_update;
 #[path = "support/relation_update_app.rs"]
 mod relation_update_app;
+#[path = "spinel_toolchain/nested_hidden_id.rs"]
+mod nested_hidden_id;
+#[path = "support/nested_hidden_id_app.rs"]
+mod nested_hidden_id_app;
 #[path = "spinel_toolchain/view_captured_local.rs"]
 mod view_captured_local;
 #[path = "support/view_captured_local_app.rs"]

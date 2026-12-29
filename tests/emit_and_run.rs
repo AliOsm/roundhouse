@@ -7,6 +7,10 @@
 
 #[path = "support/data_record_siblings.rs"]
 mod data_record_siblings_contract;
+#[path = "support/render_strings_app.rs"]
+mod render_strings_app;
+#[path = "emit_and_run/render_strings.rs"]
+mod render_strings;
 #[path = "support/freshness_app.rs"]
 mod freshness_app;
 #[path = "emit_and_run/freshness.rs"]
@@ -1120,6 +1124,10 @@ mod array_answering_scope_app;
 mod relation_update;
 #[path = "support/relation_update_app.rs"]
 mod relation_update_app;
+#[path = "emit_and_run/nested_hidden_id.rs"]
+mod nested_hidden_id;
+#[path = "support/nested_hidden_id_app.rs"]
+mod nested_hidden_id_app;
 #[path = "emit_and_run/view_captured_local.rs"]
 mod view_captured_local;
 #[path = "support/view_captured_local_app.rs"]

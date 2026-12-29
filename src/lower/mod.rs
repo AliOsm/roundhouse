@@ -193,6 +193,7 @@ pub mod view_test_case;
 pub mod controller_test_case;
 pub mod current_set;
 pub mod update_writer_check;
+pub(crate) mod nested_hidden_id;
 pub(crate) mod relation_update;
 pub mod uploaded_copy_stream;
 pub mod unscope_check;

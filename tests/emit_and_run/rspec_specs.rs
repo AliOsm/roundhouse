@@ -207,6 +207,48 @@ fn spec_files_with_the_same_module_name_keep_their_own_tests() {
 
 // The block expectations fail where RSpec's do.
 #[test]
+fn a_helper_that_stops_real_requests_stops_them_in_the_emitted_test() {
+    const SUPPORT: &str = r#"require "webmock/rspec"
+require "vcr"
+
+WebMock.disable_net_connect!(allow_localhost: true)
+
+VCR.configure do |c|
+  c.cassette_library_dir = "spec/cassettes"
+  c.hook_into :webmock
+  c.ignore_localhost = true
+  c.configure_rspec_metadata!
+end
+"#;
+    const SPEC_BODY: &str = r#"require "rails_helper"
+
+RSpec.describe Article, type: :model do
+  it "answers a stubbed request" do
+    stub_request(:get, "http://news.test/a").to_return(status: 200, body: "stubbed")
+    expect(Net::HTTP.get(URI("http://news.test/a"))).to eq("stubbed")
+  end
+
+  it "stops one nothing stubs, the stub of the example before included" do
+    expect { Net::HTTP.get(URI("http://news.test/a")) }.to raise_error(/http:\/\/news\.test\/a/)
+  end
+end
+"#;
+    let overlay = |support: &str| {
+        app(SPEC).write("spec/support/net.rb", support).write("spec/models/article_net_spec.rb", SPEC_BODY)
+    };
+    let file = "test/models/models_article_net_spec_test.rb";
+    overlay(SUPPORT).run_test(file).assert_passes();
+    overlay(&SUPPORT.replacen("WebMock.disable_net_connect!(allow_localhost: true)\n", "", 1)).run_test(file).assert_passes();
+    // VCR's rule alone, with nothing of WebMock's own.
+    let vcr = SUPPORT.replacen("require \"webmock/rspec\"\n", "", 1).replacen("WebMock.disable_net_connect!(allow_localhost: true)\n", "", 1);
+    let (stubbed, stopped) = (SPEC_BODY.find("  it \"answers").unwrap(), SPEC_BODY.find("  it \"stops").unwrap());
+    let only_stopped = format!("{}{}", &SPEC_BODY[..stubbed], &SPEC_BODY[stopped..]);
+    overlay(&vcr).write("spec/models/article_net_spec.rb", &only_stopped).run_test(file).assert_passes();
+    let (_, errors) = overlay(SUPPORT).emit(roundhouse::project::BuildTarget::Spinel);
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
 fn failing_block_expectations_fail_the_emitted_test() {
     for (find, replace) in [
         ("raise_error(ArgumentError, \"bad value\")", "raise_error(ArgumentError, \"other\")"),
@@ -260,6 +302,40 @@ fn every_after_hook_runs_when_one_raises() {
 }
 
 // A group's own `tap` does not take the `after` hook's call: the raising hook still fails the example.
+#[test]
+fn a_helper_with_coverage_a_filtered_around_hook_and_the_job_helper_keeps_every_example() {
+    const SUPPORT: &str = r#"unless ENV["NO_COVERAGE"]
+  require "simplecov"
+  SimpleCov.start "rails"
+end
+
+RSpec.configure do |config|
+  config.around(:each, :i18n) { |example| example.run }
+  config.include(ActiveJob::TestHelper)
+end
+"#;
+    const SPEC_BODY: &str = r#"require "rails_helper"
+
+RSpec.describe Article, type: :model do
+  it "runs the jobs a block enqueues" do
+    assert_enqueued_jobs(1) { CountJob.perform_later }
+    expect(CountJob.runs).to eq(0)
+    perform_enqueued_jobs { CountJob.perform_later }
+    expect(CountJob.runs).to eq(1)
+  end
+end
+"#;
+    const JOB: &str = "class CountJob < ApplicationJob\n  @runs = 0\n\n  def self.runs\n    @runs\n  end\n\n  def self.count\n    @runs += 1\n  end\n\n  def perform\n    CountJob.count\n  end\nend\n";
+    let overlay = |spec: &str| {
+        app(SPEC).write("spec/support/setup.rb", SUPPORT).write("app/jobs/count_job.rb", JOB).write("spec/models/article_jobs_spec.rb", spec)
+    };
+    let file = "test/models/models_article_jobs_spec_test.rb";
+    overlay(SPEC_BODY).run_test(file).assert_passes();
+    let run = overlay(&SPEC_BODY.replacen("expect(CountJob.runs).to eq(1)", "expect(CountJob.runs).to eq(2)", 1)).run_test(file);
+    assert!(run.errors.is_empty(), "{:?}", run.errors);
+    assert!(!run.program_succeeded(), "a wrong count passed:\n{}\n{}", run.stdout, run.stderr);
+}
+
 #[test]
 fn a_group_tap_does_not_skip_an_after_hook() {
     let spec = SPEC.replacen(
