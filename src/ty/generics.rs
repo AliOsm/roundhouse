@@ -24,6 +24,11 @@ pub(crate) fn constructor_storage<'a>(actual: &'a Ty, ret: Option<&'a Ty>) -> &'
 }
 
 impl crate::dialect::MethodDef {
+    pub(crate) fn accepts_rbs_parameters(&self, sig: &Ty) -> bool {
+        let Ty::Fn(f) = sig else { return false };
+        f.params.len() == self.params.len() && f.params.iter().zip(&self.params).all(|(d, p)| d.kind == p.ty_kind())
+    }
+
     /// RBS groups required and optional keywords, while Ruby keeps source
     /// order. Align once before body typing and positional target emission.
     pub(crate) fn attach_library_signature(&mut self, mut sig: Ty) {

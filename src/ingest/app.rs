@@ -3950,7 +3950,7 @@ end
     // Rails conventions can't fully type on their own. Recursively
     // walk the sig dir, parse each file, merge into app.rbs_signatures
     // keyed by the declared class/module's fully-qualified name.
-    let mut separate = crate::rbs::library_singletons(&app);
+    let mut receivers = crate::rbs::LibraryReceivers::new(&app);
     let sig_dir = dir.join("sig");
     if vfs.is_dir(&sig_dir) {
         let mut stack = vec![sig_dir];
@@ -3967,7 +3967,7 @@ end
                 }
                 let Some(source) = read_to_string_or_ledger(vfs, &entry)? else { continue };
                 let path_str = entry.display().to_string();
-                let (parsed, spellings) = crate::rbs::collect_spellings(|| crate::rbs::parse_sidecar(&source, None, Some(&mut separate)));
+                let (parsed, spellings) = crate::rbs::collect_spellings(|| crate::rbs::parse_sidecar(&source, None, Some(&mut receivers)));
                 let parsed = parsed.map_err(|message| {
                     IngestError::Parse {
                         file: path_str.clone(),
@@ -3986,7 +3986,7 @@ end
                             }
                         }
                     }
-                    let sigs = sidecar.for_libraries(&mut app, false);
+                    let sigs = sidecar.for_libraries(&mut app, None);
                     let instance = crate::rbs::parse_unambiguous_instance_method_names(&source).unwrap_or_default();
                     for (class_id, methods) in sigs {
                         // This file's word on each method wins, so it also says which side it was declared on.
@@ -4086,7 +4086,8 @@ end
 
     // The `sig/**/*.rbs` a gem compiled from source ships: a default, under everything the app declares itself (its
     // `sig/`, the façade contracts, its own `sig` blocks), so it is read last and only fills what is still vacant.
-    read_source_gem_sigs(vfs, dir, &mut app, &mut separate);
+    read_source_gem_sigs(vfs, dir, &mut app, &mut receivers);
+    receivers.finish(&mut app);
 
     // The boot sources were observed before the folds; observing them
     // again would count each of their writes twice.
@@ -5060,7 +5061,7 @@ fn collect_binary_assets<V: Vfs + ?Sized>(vfs: &V, dir: &Path, app: &mut App) {
 /// (this is read after all three), and the gem's earlier name wins over a later one. A gem's RBS the parser cannot read is skipped whole, which only leaves its methods undeclared. Only a
 /// gem compiled from source is read: for one that is not, its RBS would describe a class the app does not compile.
 fn read_source_gem_sigs<V: Vfs + ?Sized>(
-    vfs: &V, dir: &Path, app: &mut App, separate: &mut crate::rbs::SeparateSingletons,
+    vfs: &V, dir: &Path, app: &mut App, receivers: &mut crate::rbs::LibraryReceivers,
 ) {
     /// Not an unbounded walk: a gem's `sig/` is small, and a link loop would not end.
     const LIMIT: usize = 512;
@@ -5101,7 +5102,7 @@ fn read_source_gem_sigs<V: Vfs + ?Sized>(
         files.sort();
         for file in files {
             let Ok(source) = vfs.read_to_string(&file) else { continue };
-            let (parsed, spellings) = crate::rbs::collect_spellings(|| crate::rbs::parse_sidecar(&source, None, Some(separate)));
+            let (parsed, spellings) = crate::rbs::collect_spellings(|| crate::rbs::parse_sidecar(&source, None, Some(receivers)));
             let Ok(sidecar) = parsed else { continue };
             if source.contains('@') && let Ok(ivars) = crate::rbs::parse_generic_ivars(&source) {
                 for (class, fields) in ivars {
@@ -5111,7 +5112,7 @@ fn read_source_gem_sigs<V: Vfs + ?Sized>(
                     }
                 }
             }
-            let signatures = sidecar.for_libraries(app, true);
+            let signatures = sidecar.for_libraries(app, Some(name));
             let instance = crate::rbs::parse_unambiguous_instance_method_names(&source).unwrap_or_default();
             for (class_id, methods) in signatures {
                 let declared = app.rbs_signatures.entry(class_id.clone()).or_default();

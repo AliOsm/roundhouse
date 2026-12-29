@@ -95,67 +95,130 @@ pub fn parse_signatures_on(
 
 type MethodTable = crate::det::HashMap<ClassId, crate::det::HashMap<Symbol, Ty>>;
 
-pub(crate) type SeparateSingletons = crate::det::HashSet<(ClassId, Symbol)>;
+type MethodKey = (ClassId, Symbol);
 
-/// Decide which names need separate slots from the Ruby methods, once
-/// across all openings. A sidecar can reopen Box[T] as just Box.
-pub(crate) fn library_singletons(app: &crate::App) -> SeparateSingletons {
-    let names = |receiver| app.library_classes.iter().flat_map(move |class| {
-        class.methods().filter(move |m| m.receiver == receiver)
-            .map(|m| (class.name.clone(), m.name.clone()))
-    });
-    let singletons: SeparateSingletons = names(MethodReceiver::Class).collect();
-    names(MethodReceiver::Instance).filter(|key| singletons.contains(key)).collect()
+#[derive(Default)]
+struct Declarations {
+    instance: Option<Ty>,
+    singleton: Option<Ty>,
+    instance_gem: Option<String>,
+    singleton_default: bool,
+    generic: bool,
+}
+
+/// Only keep extra state for names the Ruby library defines on the class.
+/// A generic opening may follow a plain one, in the same or another file.
+#[derive(Default)]
+pub(crate) struct LibraryReceivers {
+    singletons: crate::det::HashSet<MethodKey>,
+    declarations: crate::det::HashMap<MethodKey, Declarations>,
+    local_instances: crate::det::HashSet<MethodKey>,
+}
+
+impl LibraryReceivers {
+    pub(crate) fn new(app: &crate::App) -> Self {
+        let names = |receiver| app.library_classes.iter().flat_map(move |class| {
+            class.methods().filter(move |m| m.receiver == receiver)
+                .map(|m| (class.name.clone(), m.name.clone()))
+        });
+        let singletons: crate::det::HashSet<_> = names(MethodReceiver::Class).collect();
+        let local_instances = names(MethodReceiver::Instance).filter(|key| singletons.contains(key)).collect();
+        Self { singletons, local_instances, ..Self::default() }
+    }
+
+    /// Attach only after all openings have been seen. A gem may supply
+    /// the first generic declaration for an app's plain reopening.
+    pub(crate) fn finish(self, app: &mut crate::App) {
+        if self.declarations.is_empty() { return; }
+        for class in &mut app.library_classes {
+            let owner = class.name.clone();
+            for method in class.methods_mut().filter(|m| m.receiver == MethodReceiver::Class) {
+                let key = (owner.clone(), method.name.clone());
+                let Some(seen) = self.declarations.get(&key) else { continue };
+                let local = self.local_instances.contains(&key);
+                if !local && !seen.generic { continue; }
+                let Some(singleton) = &seen.singleton else { continue };
+                if seen.singleton_default && method.signature.is_some() { continue; }
+                method.attach_library_signature(singleton.clone());
+                if !local && let Some(instance) = &seen.instance {
+                    // Name-only parsing omits ambiguous pairs. We know
+                    // which receiver actually won the shared slot.
+                    if app.rbs_signatures.get(&owner).and_then(|s| s.get(&method.name)) == Some(instance) {
+                        app.rbs_instance_methods.entry(owner.clone()).or_default()
+                            .insert(method.name.clone(), seen.instance_gem.clone());
+                    }
+                    // Validate after aligning Ruby and RBS keyword order.
+                    if method.signature.as_ref().is_some_and(|s| !method.accepts_rbs_parameters(s)) {
+                        method.signature = None;
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[derive(Default)]
 pub(crate) struct Sidecar<'a> {
     methods: MethodTable,
     singletons: MethodTable,
-    separate: Option<&'a mut SeparateSingletons>,
+    declarations: crate::det::HashMap<MethodKey, Declarations>,
+    receivers: Option<&'a mut LibraryReceivers>,
 }
 
 impl Sidecar<'_> {
-    /// A source gem only supplies defaults. An instance declaration and
-    /// a singleton declaration can override those defaults independently,
-    /// even when the two sides are declared in different files.
     pub(crate) fn for_libraries(
-        mut self, app: &mut crate::App, defaults: bool,
+        mut self, app: &mut crate::App, gem: Option<&str>,
     ) -> MethodTable {
-        if !self.singletons.is_empty() {
-            for class in &mut app.library_classes {
-                let owner = class.name.clone();
-                let Some(sigs) = self.singletons.get_mut(&owner) else { continue };
-                for method in class.methods_mut().filter(|m| m.receiver == MethodReceiver::Class) {
-                    let name = &method.name;
-                    let Some(sig) = sigs.get_mut(name) else { continue };
-                    if defaults && method.signature.is_some() {
-                        continue;
-                    }
-                    // Later app files can omit the binder even for a
-                    // class-only method. Keep updating the attached signature.
-                    if !defaults && let Some(names) = self.separate.as_deref_mut() {
-                        names.insert((owner.clone(), name.clone()));
-                    }
-                    // Without a matching Ruby instance, the app may have
-                    // supplied a plain singleton in the shared table.
-                    if defaults
-                        && !self.separate.as_deref().is_some_and(|names| names.contains(&(owner.clone(), name.clone())))
-                        && !app.rbs_instance_methods.get(&owner).is_some_and(|m| m.contains_key(name))
-                        && let Some(previous) = app.rbs_signatures.get(&owner).and_then(|m| m.get(name))
-                    {
-                        *sig = previous.clone();
-                    }
-                    method.attach_library_signature(sig.clone());
-                }
+        let Some(receivers) = self.receivers.as_deref_mut() else { return self.into_methods() };
+        let defaults = gem.is_some();
+        for (key, file) in self.declarations.drain() {
+            let (owner, name) = &key;
+            let local = receivers.local_instances.contains(&key);
+            let seen = receivers.declarations.entry(key.clone()).or_default();
+            let declares_instance = file.instance.is_some();
+            let had_instance = seen.instance.is_some();
+            // Last app declaration wins on its own receiver. A source
+            // gem can only fill in a missing declaration.
+            seen.generic |= file.generic;
+            if declares_instance && (!defaults || seen.instance.is_none()) {
+                seen.instance = file.instance;
+                seen.instance_gem = gem.map(str::to_owned);
             }
-            // All openings share one singleton table. Attach every class
-            // method before reserving shared lookup slots for instances.
-            for class in &app.library_classes {
-                let Some(sigs) = self.singletons.get_mut(&class.name) else { continue };
-                for method in class.methods().filter(|m| m.receiver == MethodReceiver::Instance) {
-                    sigs.remove(&method.name);
+            if file.singleton.is_some() && (!defaults || seen.singleton.is_none()) {
+                seen.singleton = file.singleton;
+                seen.singleton_default = defaults;
+            }
+            // Ordinary methods keep the analyzer's validated overlay.
+            if !local && !seen.generic { continue; }
+            let Some(singleton) = &seen.singleton else { continue };
+
+            // The shared lookup slot belongs to an explicit instance
+            // declaration even if its implementation lives on a parent.
+            let shared = self.methods.entry(owner.clone()).or_default();
+            if let Some(instance) = &seen.instance {
+                // Re-publishing a previous instance from a singleton-only
+                // file would erase its receiver in rbs_instance_methods.
+                if !declares_instance && app.rbs_signatures.get(owner).and_then(|s| s.get(name)) == Some(instance) {
+                    shared.remove(name);
+                    continue;
                 }
+                // A gem may be the first file to mention the binder.
+                // Repair a plain opening's class-side copy before the
+                // default merge, retaining the app's own instance if any.
+                if defaults && !local && let Some(previous) = app.rbs_signatures.get_mut(owner)
+                    && previous.get(name) == Some(singleton)
+                {
+                    if had_instance {
+                        previous.insert(name.clone(), instance.clone());
+                    } else {
+                        previous.remove(name);
+                    }
+                }
+                shared.insert(name.clone(), instance.clone());
+            } else if local {
+                shared.remove(name);
+            } else {
+                shared.insert(name.clone(), singleton.clone());
             }
         }
         self.into_methods()
@@ -163,15 +226,9 @@ impl Sidecar<'_> {
 
     fn into_methods(mut self) -> MethodTable {
         for (owner, singleton) in self.singletons {
-            let methods = self.methods.entry(owner.clone()).or_default();
+            let methods = self.methods.entry(owner).or_default();
             for (name, ty) in singleton {
-                // Attached singletons still here have no Ruby instance
-                // competing for the slot. Replace an earlier plain opening.
-                if self.separate.as_deref().is_some_and(|names| names.contains(&(owner.clone(), name.clone()))) {
-                    methods.insert(name, ty);
-                } else {
-                    methods.entry(name).or_insert(ty);
-                }
+                methods.entry(name).or_insert(ty);
             }
         }
         self.methods
@@ -181,10 +238,10 @@ impl Sidecar<'_> {
 /// Preserve both contracts when a generic instance and its class answer
 /// the same name. The shared lookup table needs the instance for substitution.
 pub(crate) fn parse_sidecar<'a>(
-    source: &str, side: Option<MethodReceiver>, separate: Option<&'a mut SeparateSingletons>,
+    source: &str, side: Option<MethodReceiver>, receivers: Option<&'a mut LibraryReceivers>,
 ) -> Result<Sidecar<'a>, String> {
     let signature = parse(source)?;
-    let mut out = Sidecar { separate, ..Sidecar::default() };
+    let mut out = Sidecar { receivers, ..Sidecar::default() };
     let decls: Vec<Node<'_>> = signature.declarations().iter().collect();
     let top_aliases = resolve_aliases(&decls, None, &AliasTable::default());
 
@@ -542,16 +599,23 @@ fn collect_class_methods<'a, I: Iterator<Item = Node<'a>>>(
                 let name = Symbol::new(method.name().as_str());
                 let (ty, spelled) = spelled(|| method_signature_ty(binder.as_ref(), &method, Some(class_name), aliases));
                 file_spellings(&class_id, &name, spelled, nesting_matches);
-                let table = if side.is_none() && on_class
-                    && (binder.is_some()
-                        || out.singletons.get(&class_id).is_some_and(|sigs| sigs.contains_key(&name))
-                        || out.separate.as_deref().is_some_and(|names| names.contains(&(class_id.clone(), name.clone()))))
+                let ty = ty?;
+                let key = (class_id.clone(), name.clone());
+                let library = out.receivers.as_deref().is_some_and(|r| r.singletons.contains(&key));
+                if library {
+                    let file = out.declarations.entry(key).or_default();
+                    file.generic |= binder.is_some();
+                    let slot = if on_class { &mut file.singleton } else { &mut file.instance };
+                    *slot = Some(ty.clone());
+                }
+                let table = if !library && side.is_none() && on_class
+                    && (binder.is_some() || out.singletons.get(&class_id).is_some_and(|sigs| sigs.contains_key(&name)))
                 {
                     &mut out.singletons
                 } else {
                     &mut out.methods
                 };
-                table.entry(class_id.clone()).or_default().insert(name, ty?);
+                table.entry(class_id.clone()).or_default().insert(name, ty);
             }
             // Nested class/module inside this one — recurse with the
             // combined namespace.

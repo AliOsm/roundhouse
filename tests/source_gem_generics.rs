@@ -33,6 +33,39 @@ fn assert_item_signatures(app: &roundhouse::App, instance: Ty, singleton: Ty) {
     }
 }
 
+fn install_source_gem(dir: &std::path::Path, ruby: &str, rbs: &str) {
+    let write = |path: &str, content: &str| {
+        let path = dir.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    };
+    write("Gemfile", "source 'https://rubygems.org'\ngem 'rubyish'\n");
+    write(
+        "Gemfile.lock",
+        "GEM\n  remote: https://rubygems.org/\n  specs:\n    rubyish (0.1.0)\n\nPLATFORMS\n  ruby\n\nDEPENDENCIES\n  rubyish\n",
+    );
+    write(".bundle/config", "---\nBUNDLE_PATH: \"vendor/bundle\"\n");
+    write("roundhouse.yml", "extensions:\n  - config/roundhouse\n");
+    write(
+        "config/roundhouse/gems.yml",
+        "source_gems:\n  - {gem: \"rubyish\"}\n",
+    );
+    write("config/application.rb", "Bundler.require(*Rails.groups)\n");
+    let gem = "vendor/bundle/ruby/3.4.0/gems/rubyish-0.1.0";
+    write(
+        &format!("{gem}/rubyish.gemspec"),
+        "Gem::Specification.new do |s|\n s.name = 'rubyish'\n s.version = '0.1.0'\n s.summary = 'x'\n s.authors = ['roundhouse']\n s.files = Dir['lib/**/*.rb']\nend\n",
+    );
+    write(
+        &format!("{gem}/lib/rubyish.rb"),
+        ruby,
+    );
+    write(
+        &format!("{gem}/sig/box.rbs"),
+        rbs,
+    );
+}
+
 #[test]
 fn source_gem_singleton_signature_and_app_precedence() {
     let plain = "class Box\n def self.item: () -> Integer\nend\n";
@@ -65,39 +98,15 @@ fn source_gem_singleton_signature_and_app_precedence() {
         (reversed.as_str(), "", Ty::Array { elem: Ty::Bool.into() }, Ty::Int),
     ] {
         let dir = scratch::dir("source-gem-generic");
-        let write = |path: &str, content: &str| {
-            let path = dir.join(path);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(path, content).unwrap();
-        };
-        write("Gemfile", "source 'https://rubygems.org'\ngem 'rubyish'\n");
-        write(
-            "Gemfile.lock",
-            "GEM\n  remote: https://rubygems.org/\n  specs:\n    rubyish (0.1.0)\n\nPLATFORMS\n  ruby\n\nDEPENDENCIES\n  rubyish\n",
-        );
-        write(".bundle/config", "---\nBUNDLE_PATH: \"vendor/bundle\"\n");
-        write("roundhouse.yml", "extensions:\n  - config/roundhouse\n");
-        write(
-            "config/roundhouse/gems.yml",
-            "source_gems:\n  - {gem: \"rubyish\"}\n",
-        );
-        write("config/application.rb", "Bundler.require(*Rails.groups)\n");
-        let gem = "vendor/bundle/ruby/3.4.0/gems/rubyish-0.1.0";
-        write(
-            &format!("{gem}/rubyish.gemspec"),
-            "Gem::Specification.new do |s|\n s.name = 'rubyish'\n s.version = '0.1.0'\n s.summary = 'x'\n s.authors = ['roundhouse']\n s.files = Dir['lib/**/*.rb']\nend\n",
-        );
-        write(
-            &format!("{gem}/lib/rubyish.rb"),
+        install_source_gem(
+            &dir,
             "class Box\n def item; @item; end\n def self.item; 'ok'; end\nend\n",
-        );
-        write(
-            &format!("{gem}/sig/box.rbs"),
             "class Box[T]\n def item: () -> T\n def self.item: () -> String\nend\n",
         );
+        std::fs::create_dir_all(dir.join("sig")).unwrap();
         for (path, declarations) in [("sig/box.rbs", first), ("sig/second.rbs", second)] {
             if !declarations.is_empty() {
-                write(path, declarations);
+                std::fs::write(dir.join(path), declarations).unwrap();
             }
         }
         let mut app = roundhouse::ingest::ingest_app(&dir).unwrap();
@@ -135,6 +144,151 @@ fn plain_reopenings_update_an_attached_class_only_signature() {
         assert_eq!(method.signature.as_ref(), Some(declared));
         let Ty::Fn(sig) = declared else { panic!("missing singleton signature") };
         assert_eq!(*sig.ret, expected);
+    }
+}
+
+fn analyze_inherited_reader(
+    singleton: &str,
+    first: &str,
+    second: &str,
+    call: &str,
+    gem: bool,
+) -> (Ty, Ty) {
+    let dir = scratch::dir("inherited-reader");
+    let write = |path: &str, content: &str| {
+        let path = dir.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    };
+    let reader = if first.contains("item: (Integer)") || second.contains("item: (Integer)") {
+        "def item(x); 1.0; end"
+    } else {
+        "def item; 42; end"
+    };
+    let ruby = format!("class Parent\n {reader}\nend\nclass Box < Parent\n {singleton}\nend\n");
+    if gem {
+        install_source_gem(
+            &dir,
+            &ruby,
+            "class Box[T] < Parent\n def item: () -> T\n def self.item: () -> Float\nend\n",
+        );
+    } else {
+        write("lib/box.rb", &ruby);
+    }
+    write("sig/box.rbs", first);
+    if !second.is_empty() {
+        write("sig/second.rbs", second);
+    }
+    write(
+        "db/schema.rb",
+        "ActiveRecord::Schema.define do\n create_table :articles do |t|\n t.string :title\n end\nend\n",
+    );
+    write(
+        "app/models/article.rb",
+        &format!("class Article < ActiveRecord::Base\n def self.probe; {call}; end\nend\n"),
+    );
+    let mut app = roundhouse::ingest::ingest_app(&dir).unwrap();
+    roundhouse::analyze::Analyzer::new(&app).analyze(&mut app);
+    let probe = app
+        .models
+        .iter()
+        .flat_map(|m| m.methods())
+        .find(|m| m.name.as_str() == "probe")
+        .unwrap();
+    let class = app
+        .library_classes
+        .iter()
+        .find(|c| c.name.0.as_str() == "Box")
+        .unwrap();
+    let method = class
+        .methods()
+        .find(|m| m.name.as_str() == "item" && m.receiver == MethodReceiver::Class)
+        .unwrap();
+    if first.contains("Box[T]") || second.contains("Box[T]") || gem {
+        // The app supplies the instance in these pairs, including
+        // when both receivers are declared together in one file.
+        assert_eq!(
+            app.rbs_instance_methods[&class.name].get(&method.name),
+            Some(&None),
+            "{first}{second}"
+        );
+    }
+    let Some(Ty::Fn(sig)) = &method.signature else {
+        panic!("missing Box.item")
+    };
+    (probe.body.ty.clone().unwrap(), (*sig.ret).clone())
+}
+
+#[test]
+fn explicit_inherited_instance_signature_survives_a_same_named_singleton() {
+    let reader = "def item: () -> Integer";
+    let class_item = "def self.item: () -> String";
+    let declare = |body: &str| format!("class Box[T] < Parent\n {body}\nend\n");
+    for (first, last) in [(reader, class_item), (class_item, reader)] {
+        for (one, two) in [
+            (declare(&format!("{first}\n {last}")), String::new()),
+            (declare(first), declare(last)),
+            (declare(first), format!("class Box\n {last}\nend\n")),
+        ] {
+            let actual = analyze_inherited_reader(
+                "def self.item; 'ok'; end",
+                &one,
+                &two,
+                "Box.new.item",
+                false,
+            );
+            assert_eq!(actual, (Ty::Int, Ty::Str), "{one}{two}");
+        }
+    }
+}
+
+#[test]
+fn plain_app_declarations_win_when_the_gem_supplies_the_binder() {
+    let reader = "class Box < Parent\n def item: () -> Integer\nend\n";
+    let class_item = "class Box < Parent\n def self.item: () -> String\nend\n";
+    let both = "class Box < Parent\n def item: () -> Integer\n def self.item: () -> String\nend\n";
+    for (first, last) in [(both, ""), (reader, class_item), (class_item, reader)] {
+        let actual = analyze_inherited_reader(
+            "def self.item; 'ok'; end",
+            first,
+            last,
+            "Box.new.item",
+            true,
+        );
+        assert_eq!(actual, (Ty::Int, Ty::Str), "{first}{last}");
+    }
+}
+
+#[test]
+fn ordinary_singletons_still_validate_the_declared_parameters() {
+    for methods in [
+        "def self.item: () -> String",
+        "def item: () -> Float\n def self.item: () -> String",
+        "def item: () -> Float\n def self.item: (x: Integer) -> String",
+    ] {
+        let sig = format!("class Box < Parent\n {methods}\nend\n");
+        let actual =
+            analyze_inherited_reader("def self.item(x); x; end", &sig, "", "Box.item(42)", false);
+        assert_eq!(actual, (Ty::Int, Ty::Int), "{sig}");
+    }
+    for reader in [
+        "class Box[T] < Parent\n def item: () -> Integer\nend\n",
+        "class Box[T] < Parent\n def item: (Integer) -> Float\nend\n",
+    ] {
+        for params in ["()", "(x: Integer)"] {
+            let class_item = format!("class Box\n def self.item: {params} -> String\nend\n");
+            let together = format!("{reader}{class_item}");
+            for (first, last) in [(reader, class_item.as_str()), (class_item.as_str(), reader), (&together, "")] {
+                let actual = analyze_inherited_reader(
+                    "def self.item(x); x; end",
+                    first,
+                    last,
+                    "Box.item(42)",
+                    false,
+                );
+                assert_eq!(actual, (Ty::Int, Ty::Int), "{first}{last}");
+            }
+        }
     }
 }
 

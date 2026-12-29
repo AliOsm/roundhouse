@@ -2760,10 +2760,7 @@ impl Analyzer {
         let declared = |owner: &ClassId, method: &crate::dialect::MethodDef| -> Option<Ty> {
             let sig = declared_sigs.get(owner)?.get(&method.name)?;
             let sig = resolve_bare_indifferent_ty(sig, owner.0.as_str(), &self.classes);
-            let Ty::Fn(fn_ty) = &sig else { return None };
-            let FnTy { params, .. } = &**fn_ty;
-            (params.len() == method.params.len() && params.iter().zip(&method.params).all(|(d, p)| d.kind == p.ty_kind()))
-                .then_some(sig)
+            method.accepts_rbs_parameters(&sig).then_some(sig)
         };
         // Not left to the model lowering, which types only a method's return: an author's `sig/` declaration of a model method names its parameters too.
         for model in &mut app.models {
@@ -2792,7 +2789,11 @@ impl Analyzer {
                     crate::dialect::MethodReceiver::Class => &ci.class_methods,
                 });
                 // Not the call sites' types over an author's `sig/` declaration: a method no site reaches would read `untyped` where the author wrote the type.
-                if let Some(sig) = declared(&owner, method) {
+                // A rejected singleton must not pick up its namesake's
+                // instance-only declaration from the shared lookup slot.
+                let instance_only = method.receiver == crate::dialect::MethodReceiver::Class
+                    && app.rbs_instance_methods.get(&owner).is_some_and(|names| names.contains_key(&method.name));
+                if !instance_only && let Some(sig) = declared(&owner, method) {
                     method.signature = Some(sig);
                     continue;
                 }
