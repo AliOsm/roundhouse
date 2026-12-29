@@ -392,6 +392,7 @@ ActiveSupport.set_default_zone(tz_name)
 require_relative "runtime/action_controller_fragment_caching"
 require_relative "runtime/public_files"
 require_relative "runtime/public_exceptions"
+require_relative "runtime/jbuilder"
 require_relative "runtime/action_controller_page_caching"
 require_relative "runtime/action_controller_freshness"
 require_relative "runtime/solid_queue"

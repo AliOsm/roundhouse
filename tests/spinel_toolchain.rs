@@ -1915,6 +1915,10 @@ mod filter_ivar_type;
 #[path = "support/jbuilder_cases.rs"]
 #[allow(dead_code)]
 mod jbuilder_cases;
+#[path = "support/jbuilder_trees_app.rs"]
+mod jbuilder_trees_app;
+#[path = "spinel_toolchain/jbuilder_trees.rs"]
+mod jbuilder_trees;
 #[path = "spinel_toolchain/jbuilder_blocks_and_values.rs"]
 mod jbuilder_blocks_and_values;
 #[path = "support/time_tag_text_app.rs"]
