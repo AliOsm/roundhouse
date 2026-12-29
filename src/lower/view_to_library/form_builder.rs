@@ -300,16 +300,18 @@ fn emit_collection_check_boxes(
     if crate::lower::view::collection_check_boxes_refusal(args, block).is_some() {
         return None;
     }
-    let [field, collection, _value_method, text_method, rest @ ..] = args else { return None };
+    let [field, collection, value_method, text_method, rest @ ..] = args else { return None };
     let field_sym = field_symbol(Some(field))?;
     let field_str = field_sym.as_str();
-    let text_method = match &*text_method.node {
-        ExprNode::Lit { value: Literal::Sym { value } } => value.as_str().to_string(),
-        ExprNode::Lit { value: Literal::Str { value } } => value.clone(),
-        _ => return None,
-    };
+    let text_method = field_symbol(Some(text_method))?;
+    let value_method = field_symbol(Some(value_method))?;
+    let by_id = value_method.as_str() == "id";
+    let given = rest.iter().find_map(|options| match &*options.node {
+        ExprNode::Hash { entries, .. } => entries.iter().rev().find(|(k, _)| field_symbol(Some(k)).is_some_and(|k| k.as_str() == "checked")).map(|(_, v)| v.clone()),
+        _ => None,
+    });
     let include_hidden = !rest.iter().any(|o| match &*o.node {
-        ExprNode::Hash { entries, .. } => entries.iter().any(|(_, v)| matches!(&*v.node, ExprNode::Lit { value: Literal::Bool { value: false } })),
+        ExprNode::Hash { entries, .. } => entries.iter().any(|(k, v)| field_symbol(Some(k)).is_some_and(|k| k.as_str() == "include_hidden") && matches!(&*v.node, ExprNode::Lit { value: Literal::Bool { value: false } })),
         _ => false,
     });
     let id = super::field_id(&binding.id_prefix, &binding.model_name, field_str);
@@ -318,11 +320,13 @@ fn emit_collection_check_boxes(
     let assign = |n: &str, value: Expr| {
         Expr::new(Span::synthetic(), ExprNode::Assign { target: crate::expr::LValue::Var { id: VarId(0), name: Symbol::from(n) }, value })
     };
-    let (item, value, text, current) = (
+    let (item, value, text, current, listed, part) = (
         format!("rh_{field_str}_item"),
         format!("rh_{field_str}_value"),
         format!("rh_{field_str}_text"),
         format!("rh_{field_str}_current"),
+        format!("rh_{field_str}_checked"),
+        format!("rh_{field_str}_part"),
     );
 
     let mut out = Vec::new();
@@ -339,38 +343,108 @@ fn emit_collection_check_boxes(
     } else {
         send(Some(var(binding.record_var.as_str())), field_str, vec![], None, false)
     };
+    let nil = || Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Nil });
+    let choose = |cond: Expr, then_branch: Expr, else_branch: Expr| Expr::new(Span::synthetic(), ExprNode::If { cond, then_branch, else_branch });
+    let is_list = |name: &str| send(Some(var(name)), "is_a?", vec![Expr::new(Span::synthetic(), ExprNode::Const { path: vec![Symbol::from("Array")] })], None, true);
+    // Rails asks the record only where `checked:` is nil.
+    let given = given.filter(|given| !matches!(&*given.node, ExprNode::Lit { value: Literal::Nil }));
+    let record_value = match &given {
+        Some(given) => {
+            out.push(assign(&listed, given.clone()));
+            choose(send(Some(var(&listed)), "nil?", vec![], None, false), record_value, nil())
+        }
+        None => record_value,
+    };
     out.push(assign(&current, record_value));
     let checked = Expr::new(Span::synthetic(), ExprNode::BoolOp {
         op: crate::expr::BoolOpKind::And,
         surface: Default::default(),
         left: send(Some(send(Some(var(&current)), "nil?", vec![], None, false)), "!", vec![], None, false),
-        right: send(Some(var(&current)), "include?", vec![var(&value)], None, false),
+        right: if by_id && given.is_none() && !ctx.scalar_columns.get(binding.metadata_class(ctx).unwrap_or("")).is_some_and(|s| s.contains(field_str)) {
+            send(Some(var(&current)), "include?", vec![var(&value)], None, false)
+        } else {
+            // `Tags::CheckBox#input_checked?`, by what the record's value is.
+            let class = binding.metadata_class(ctx).unwrap_or("");
+            let has = |readers: &crate::det::HashMap<String, crate::det::HashSet<String>>| readers.get(class).is_some_and(|names| names.contains(field_str));
+            let one = if has(&ctx.bool_readers) {
+                send(Some(var(&current)), "==", vec![Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Bool { value: true } })], None, false)
+            } else if has(&ctx.int_readers) {
+                send(Some(to_s(var(&current))), "==", vec![to_s(var(&value))], None, false)
+            } else {
+                send(Some(var(&current)), "==", vec![var(&value)], None, false)
+            };
+            choose(is_list(&current), send(Some(var(&current)), "include?", vec![var(&value)], None, false), one)
+        },
     });
-    let check_box = string_interp(vec![
-        InterpPart::Text { value: "<input type=\"checkbox\" value=\"".to_string() },
-        InterpPart::Expr { expr: view_helpers_call("html_escape", vec![to_s(var(&value))]) },
-        InterpPart::Text { value: "\"".to_string() },
+    let checked = match &given {
+        None => checked,
+        Some(_) => {
+            let text = send(Some(var(&value)), "to_s", vec![], None, false);
+            let each = Expr::new(Span::synthetic(), ExprNode::Lambda {
+                extra_params: Vec::new(),
+                rest_param: None,
+                params: vec![Symbol::from("rh_one")],
+                block_param: None,
+                block_locals: Vec::new(),
+                body: send(Some(send(Some(var("rh_one")), "to_s", vec![], None, false)), "==", vec![text.clone()], None, false),
+                block_style: crate::expr::BlockStyle::Brace,
+            });
+            let one = send(Some(send(Some(var(&listed)), "to_s", vec![], None, false)), "==", vec![text], None, false);
+            let among = choose(is_list(&listed), send(Some(var(&listed)), "any?", vec![], Some(each), false), one);
+            choose(send(Some(var(&listed)), "nil?", vec![], None, false), checked, among)
+        }
+    };
+    // An id is never nil and always leaves a part of the box's own; another value may do neither.
+    let own_part = |parts: &mut Vec<InterpPart>| {
+        if by_id {
+            parts.push(InterpPart::Text { value: "_".to_string() });
+            parts.push(id_value_part(&var(&value)));
+        } else {
+            parts.push(InterpPart::Expr { expr: var(&part) });
+        }
+    };
+    let named = |opts: &[(Expr, Expr)], name: &str| opts.iter().any(|(k, _)| field_symbol(Some(k)).is_some_and(|k| k.as_str() == name));
+    let errors = collection_errors_flag(binding, &field_sym, ctx);
+    let box_with = |opts: &[(Expr, Expr)]| {
+    let mut parts = vec![InterpPart::Text { value: "<input type=\"checkbox\"".to_string() }];
+    append_attr_parts(&mut parts, opts);
+    if by_id {
+        parts.extend([
+            InterpPart::Text { value: " value=\"".to_string() },
+            InterpPart::Expr { expr: view_helpers_call("html_escape", vec![to_s(var(&value))]) },
+            InterpPart::Text { value: "\"".to_string() },
+        ]);
+    } else {
+        parts.push(InterpPart::Expr { expr: view_helpers_call("value_attr", vec![var(&value)]) });
+    }
+    parts.push(
         InterpPart::Expr {
             expr: Expr::new(Span::synthetic(), ExprNode::If {
-                cond: checked,
+                cond: checked.clone(),
                 then_branch: lit_str(" checked=\"checked\"".to_string()),
                 else_branch: lit_str(String::new()),
             }),
         },
-        InterpPart::Text { value: format!(" name=\"{name}\" id=\"{id}_") },
-        id_value_part(&var(&value)),
-        InterpPart::Text { value: "\" />".to_string() },
-    ]);
+    );
+    if !named(opts, "name") {
+        parts.push(InterpPart::Text { value: format!(" name=\"{name}\"") });
+    }
+    if !named(opts, "id") {
+        parts.push(InterpPart::Text { value: format!(" id=\"{id}") });
+        own_part(&mut parts);
+        parts.push(InterpPart::Text { value: "\"".to_string() });
+    }
+    parts.push(InterpPart::Text { value: " />".to_string() });
+    let check_box = string_interp(parts);
     // Rails' `field_error_proc` wraps each box (its `Tags::CheckBox` names
     // the field) while the record has errors on it; the label names the
     // item's sanitized attribute (`comment_ids_5`), and the hidden input is
     // exempt, so neither is wrapped.
-    let check_box = match collection_errors_flag(binding, &field_sym, ctx) {
-        Some((flag, assign_flag)) => {
-            out.push(assign_flag);
+    match &errors {
+        Some((flag, _)) => {
             let when = |text: &str| InterpPart::Expr {
                 expr: Expr::new(Span::synthetic(), ExprNode::If {
-                    cond: var(&flag),
+                    cond: var(flag),
                     then_branch: lit_str(text.to_string()),
                     else_branch: lit_str(String::new()),
                 }),
@@ -386,22 +460,38 @@ fn emit_collection_check_boxes(
             }
         }
         None => check_box,
+    }
     };
-    let label = string_interp(vec![
-        InterpPart::Text { value: format!("<label for=\"{id}_") },
-        id_value_part(&var(&value)),
-        InterpPart::Text { value: "\">".to_string() },
-        InterpPart::Expr { expr: view_helpers_call("html_escape", vec![to_s(var(&text))]) },
-        InterpPart::Text { value: "</label>".to_string() },
-    ]);
+    let label_with = |opts: &[(Expr, Expr)]| {
+        let mut parts = vec![InterpPart::Text { value: "<label".to_string() }];
+        append_attr_parts(&mut parts, opts);
+        if !named(opts, "for") {
+            parts.push(InterpPart::Text { value: format!(" for=\"{id}") });
+            own_part(&mut parts);
+            parts.push(InterpPart::Text { value: "\"".to_string() });
+        }
+        parts.push(InterpPart::Text { value: ">".to_string() });
+        parts.push(InterpPart::Expr { expr: view_helpers_call("html_escape", vec![to_s(var(&text))]) });
+        parts.push(InterpPart::Text { value: "</label>".to_string() });
+        string_interp(parts)
+    };
+    if let Some((_, assign_flag)) = &errors {
+        out.push(assign_flag.clone());
+    }
     let mut per_item = vec![
-        assign(&value, send(Some(var(&item)), "id", vec![], None, false)),
-        assign(&text, send(Some(var(&item)), &text_method, vec![], None, false)),
+        assign(&value, send(Some(var(&item)), value_method.as_str(), vec![], None, false)),
+        assign(&text, send(Some(var(&item)), text_method.as_str(), vec![], None, false)),
     ];
+    if !by_id {
+        let dom = view_helpers_call("sanitized_id_value", vec![to_s(var(&value))]);
+        per_item.push(assign(&part, dom));
+        let dashed = string_interp(vec![InterpPart::Text { value: "_".to_string() }, InterpPart::Expr { expr: var(&part) }]);
+        per_item.push(assign(&part, choose(send(Some(var(&part)), "empty?", vec![], None, false), lit_str(String::new()), dashed)));
+    }
     match block {
         None => {
-            per_item.push(accumulator_append_call(check_box, ctx));
-            per_item.push(accumulator_append_call(label, ctx));
+            per_item.push(accumulator_append_call(box_with(&[]), ctx));
+            per_item.push(accumulator_append_call(label_with(&[]), ctx));
         }
         Some(block) => {
             let ExprNode::Lambda { params, body, .. } = &*block.node else { return None };
@@ -409,11 +499,16 @@ fn emit_collection_check_boxes(
             // The builder's answers, written where the template reads
             // them: its elements as markup Rails marks html-safe, its
             // text and value as the plain values `<%= %>` escapes.
-            fn substitute(e: &mut Expr, builder: &Symbol, with: &dyn Fn(&str) -> Option<Expr>) {
-                if let ExprNode::Send { recv: Some(r), method, .. } = &*e.node
+            fn substitute(e: &mut Expr, builder: &Symbol, with: &dyn Fn(&str, &[(Expr, Expr)]) -> Option<Expr>) {
+                if let ExprNode::Send { recv: Some(r), method, args, .. } = &*e.node
                     && matches!(&*r.node, ExprNode::Var { name, .. } if name == builder)
-                    && let Some(replacement) = with(method.as_str())
                 {
+                    let mut opts = match args.first().map(|options| &*options.node) {
+                        Some(ExprNode::Hash { entries, .. }) => entries.clone(),
+                        _ => Vec::new(),
+                    };
+                    opts.iter_mut().for_each(|(_, v)| substitute(v, builder, with));
+                    let Some(replacement) = with(method.as_str(), &opts) else { return };
                     *e = replacement;
                     return;
                 }
@@ -421,16 +516,16 @@ fn emit_collection_check_boxes(
             }
             let raw = |markup: &Expr| send(None, "raw", vec![markup.clone()], None, false);
             let mut body = body.clone();
-            substitute(&mut body, builder, &|method| match method {
-                "check_box" | "checkbox" => Some(raw(&check_box)),
-                "label" => Some(raw(&label)),
+            substitute(&mut body, builder, &|method, opts| match method {
+                "check_box" | "checkbox" => Some(raw(&box_with(opts))),
+                "label" => Some(raw(&label_with(opts))),
                 "text" => Some(var(&text)),
                 "value" => Some(var(&value)),
                 "object" => Some(var(&item)),
                 _ => None,
             });
             // The generated `each` owns the block's `next` and `break`, as the template's block did.
-            let inner = ViewCtx { in_kept_block: true, ..ctx.with_locals([item.clone(), value.clone(), text.clone(), current.clone()]) };
+            let inner = ViewCtx { in_kept_block: true, ..ctx.with_locals([item.clone(), value.clone(), text.clone(), current.clone(), listed.clone(), part.clone()]) };
             per_item.extend(walk_body(&body, &inner));
         }
     }
