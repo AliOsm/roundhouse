@@ -1512,8 +1512,8 @@ impl LibraryClass {
         self.methods.0.extend(methods);
     }
 
-    /// `methods`, ahead of those the class has.
-    pub fn prepend_methods(&mut self, methods: impl IntoIterator<Item = MethodDef>) {
+    /// Methods the class's own of the same name override: none goes behind one of those.
+    pub fn add_overridable_methods(&mut self, methods: impl IntoIterator<Item = MethodDef>) {
         self.methods.0.splice(0..0, methods);
     }
 
