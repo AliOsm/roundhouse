@@ -1931,14 +1931,12 @@ fn emit_send(
         }
     }
 
-    // Not each argument rendered as it is: a Range has no Kotlin value here, and the slice paths below read its bounds instead
-    let args_s: Vec<String> = args
-        .iter()
-        .map(|a| match &*a.node {
-            ExprNode::Range { .. } => String::new(),
-            _ => emit_expr(a),
-        })
-        .collect();
+    // Ordinary calls use emit_call_args below. An eager preview would
+    // register locals before their actual declaration in a typed argument.
+    let args_s = std::cell::LazyCell::new(|| args.iter().map(|a| match &*a.node {
+        ExprNode::Range { .. } => String::new(), // slice paths read the bounds
+        _ => emit_expr(a),
+    }).collect::<Vec<_>>());
 
     // `self.class.METHOD(...)` → unqualified `METHOD(...)`. Ruby's
     // `self.class` reflection has no Kotlin analog, but a per-model class
@@ -2648,6 +2646,15 @@ fn emit_generic_literal(arg: &Expr, ty: &crate::ty::Ty) -> String {
     let widened = !matches!(&*arg.node, ExprNode::Array { .. } | ExprNode::Hash { .. })
         && arg.ty.as_ref().is_some_and(|actual| actual.peel_nilable() != ty.peel_nilable())
         && ty.find_type(&|t| matches!(t, Ty::Array { .. } | Ty::Hash { .. })).is_some();
+    // Union values can come from an array literal (List) or an already
+    // typed tuple. Evaluate once and restore the target tuple representation.
+    if ty.accepts_tuple_union(arg) && let Ty::Tuple { elems } = ty.peel_nilable()
+        && matches!(elems.len(), 2 | 3)
+    {
+        let tuple = if elems.len() == 2 { "Pair(it[0], it[1])" } else { "Triple(it[0], it[1], it[2])" };
+        return format!("(({}).let {{ if (it is List<*>) {tuple} else it }} as {})",
+            emit_expr(arg), storage_ty(ty));
+    }
     if widened || ty.accepts_tuple_union(arg) {
         return format!("({} as {})", emit_expr(arg), storage_ty(ty));
     }

@@ -44,11 +44,15 @@ pub(super) fn try_recv_typed_method(
                 let base = if ivar_fallback.as_ref().is_some_and(super::super::util::is_option_ty) {
                     format!("({base}).as_ref().unwrap()")
                 } else { format!("({base})") };
+                let ret = super::super::in_return_tail().then(super::super::current_return_ty).flatten();
+                // A void method still evaluates both operands, in Ruby order.
+                if matches!(ret, Some(Ty::Nil)) {
+                    return Some(format!("{{ let _ = &{base}; let _ = {}; }}", emit_expr(&args[0])));
+                }
                 if let TupleIndex::Field(at) = selection {
                     let field = format!("{base}.{at}");
                     return Some(if is_copy_ty(&elems[at]) { field } else { format!("{field}.clone()") });
                 }
-                let ret = super::super::in_return_tail().then(super::super::current_return_ty).flatten();
                 let result = ret.as_ref().or(outer_ty).unwrap_or(&Ty::Untyped);
                 let missing = match result {
                     Ty::Nil => "()".to_string(),

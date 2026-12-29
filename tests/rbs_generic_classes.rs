@@ -246,6 +246,7 @@ class TripleRead
   def read; @item[step]; end
   def at(i); @item[i]; end
   def missing; return @item[3]; end
+  def discard; @item[step]; end
 end
 class NilPair
   def value; @item[1]; end
@@ -288,6 +289,7 @@ class TupleUser
   def self.single; SingleTuple.new([42]).first; end
   def self.wide; WideTuple.new([42,"x","b","z"]).first; end
   def self.pair; TupleBox.new([42,"x"]); end
+  def self.assigned; TupleBox.new((n = 42; [n, "x"])); end
   def self.triple; NestedTuple.new(["a",["b",42],"c"]); end
 end
 class Slots
@@ -538,6 +540,7 @@ class TripleRead[T]
   def initialize: ([T, T, T] item) -> void
   def at: (Integer i) -> T?
   def missing: () -> T?
+  def discard: () -> void
 end
 class NilPair[T]
   def value: () -> T?
@@ -576,6 +579,7 @@ class TupleUser
   def self.single: () -> Integer
   def self.wide: () -> Integer
   def self.pair: () -> TupleBox[Integer]
+  def self.assigned: () -> TupleBox[Integer]
   def self.triple: () -> NestedTuple[String]
 end
 class Slots[T]
@@ -1175,6 +1179,10 @@ fn main() {
     assert_eq!(TupleUser::single(), 42);
     assert_eq!(TupleUser::wide(), 42);
     assert_eq!(TupleUser::pair().first(), 42);
+    assert_eq!(TupleUser::assigned().first(), 42);
+    let mut discard = TripleRead::new((1_i64, 2, 3));
+    discard.discard();
+    assert_eq!(discard.step(), 2);
     assert_eq!(TupleUser::pair().item(), (42, "x".to_owned()));
     assert_eq!(TupleUser::triple().item(), ("a".into(), ("b".into(), 42), "c".into()));
     assert_eq!(slots.items(), vec![Some("x".to_owned())]);
@@ -1382,6 +1390,12 @@ fn kotlin_box_runs() {
     for class in parse_library_with_rbs(TUPLE_SOURCE, TUPLE_SIG, "read.rb").unwrap() {
         kt.push_str(&kotlin::emit_library_class_result(&class).unwrap());
     }
+    let source = parse_library_with_rbs(
+        b"class Choice\n def self.choose(flag); flag ? [42, 7] : [\"x\", 7]; end\nend",
+        "class Choice\n def self.choose: (bool flag) -> ([Integer,Integer] | [String,Integer])\nend",
+        "choice.rb",
+    ).unwrap();
+    kt.push_str(&kotlin::emit_library_class_result(&source[0]).unwrap());
     // A shadowed loop condition would make the JVM smoke test hang.
     assert!(!kt.contains("val flag = false"), "{kt}");
     assert!(!kt.contains("var n = n -"), "{kt}");
@@ -1498,6 +1512,8 @@ fun main() {
     val arrays = TupleMaker.mixed(Pair(mutableListOf(42L), "a"))
     check(arrays.item[0].first[0] == 42L && arrays.item[1].first[0] == "x")
     check(TupleMaker.variant(Pair("x", 5L)).item[1] == Pair("x", 5L))
+    check(TupleMaker.variant(Choice.choose(false)).item[1] == Pair("x", 7L))
+    check(TupleMaker.assigned(Sink()) == Pair(42L, "x"))
     check(TupleMaker.pick(Pair(42L, 7L)).item == listOf(Pair(42L, 7L), Pair(true, null)))
     val tripleRead = TripleRead(Triple(1L, 2L, 3L))
     check(tripleRead.read() == 2L)
@@ -1523,6 +1539,7 @@ fun main() {
     check(TupleUser.single() == 42L)
     check(TupleUser.wide() == 42L)
     check(TupleUser.pair().first() == 42L)
+    check(TupleUser.assigned().first() == 42L)
     check(TupleUser.pair().item() == Pair(42L, "x"))
     check(TupleUser.triple().item() == Triple("a", Pair("b", 42L), "c"))
     check(slots.items() == listOf("x"))
@@ -2093,7 +2110,21 @@ class TupleSource
   def initialize(pair); @pair=pair; end
   def select(flag); TupleArrays.new([flag ? @pair : [["x"],"a"]]); end
 end
+class Sink
+  def echo(value); value; end
+end
+module Shapes
+  class Holder
+    def initialize(item); @item=item; end
+  end
+end
+class BoundCaller
+  def wrap(x); Shapes::Holder.new([x, "x"]); end
+  def forward(sink,x); sink.echo(x); end
+  def recover(pair); TupleStore.new([pair]); end
+end
 class TupleMaker
+  def self.assigned(sink); sink.echo((n = 42; [n, "x"])); end
   def self.mixed(pair); TupleArrays.new([pair,[["x"],"a"]]); end
   def self.variant(pair); TupleStore.new([[42,7], pair]); end
   def self.pick(pair); TupleStore.new([pair,[true,nil]]); end
@@ -2157,7 +2188,21 @@ class TupleSource[U]
   def initialize: ([Array[U], String] pair) -> void
   def select: (bool flag) -> TupleArrays[untyped]
 end
+class Sink[T]
+  def echo: (T value) -> T
+end
+module Shapes
+  class Holder[T]
+    def initialize: ([T, String] item) -> void
+  end
+end
+class BoundCaller[A,B,C]
+  def wrap: (A x) -> Shapes::Holder[untyped]
+  def forward: (Sink[untyped] sink, B x) -> untyped
+  def recover: (([Integer,C] | [String,C]) pair) -> TupleStore[untyped,C]
+end
 class TupleMaker
+  def self.assigned: (Sink[[Integer, String]] sink) -> [Integer, String]
   def self.mixed: ([Array[Integer],String] pair) -> TupleArrays[untyped]
   def self.variant: (([Integer,Integer] | [String,Integer]) pair) -> TupleStore[untyped,Integer]
   def self.pick: ([Integer,Integer] pair) -> TupleStore[untyped,Integer]
@@ -2220,6 +2265,11 @@ fn rust_dynamic_tuple_reads_and_nullable_slot_conversions_run() {
     assert_eq!(source.direct().b.0[0], "x");
     assert_eq!(source.select(true).item[0].0[0], 7);
     assert_eq!(source.select(false).item[0].0[0], "x");
+    let caller = tuple_json::BoundCaller::<i64, i64, i64>::default();
+    assert_eq!(caller.wrap(7).item.0, 7);
+    assert_eq!(caller.forward(tuple_json::Sink::default(), 8), 8);
+    assert_eq!(caller.recover(serde_json::json!(["x", 9])).item[0].1, Some(9));
+    assert_eq!(tuple_json::TupleMaker::assigned(tuple_json::Sink::default()), (42, "x".into()));
     let arrays = tuple_json::TupleMaker::mixed((vec![42], "a".into()));
     assert_eq!(arrays.item[0].0[0], 42);
     assert_eq!(arrays.item[1].0[0], "x");
@@ -2228,6 +2278,32 @@ fn rust_dynamic_tuple_reads_and_nullable_slot_conversions_run() {
     let store = tuple_json::TupleMaker::pick((42, 7));
     assert_eq!(store.item[0], (42.into(), Some(7)));
     assert_eq!(store.item[1], (true.into(), None));
+}
+
+#[test]
+fn tuple_inference_skips_divergent_arms_and_preserves_range_slices() {
+    let source = br#"
+class Holder
+  def initialize(item); @item=item; end
+end
+class Reader
+  def self.keep(flag, pair); Holder.new(flag ? pair : raise("stop")); end
+  def self.slice(pair, range); pair[range]; end
+end
+"#;
+    let sig = r#"
+class Holder[T]
+  def initialize: ([T, String] item) -> void
+end
+class Reader
+  def self.keep: (bool flag, [Integer, String] pair) -> untyped
+  def self.slice: ([Integer, Integer] pair, Range[Integer] range) -> untyped
+end
+"#;
+    let classes = parse_library_with_rbs(source, sig, "read.rb").unwrap();
+    let result = |i: usize| print_ty(classes[1].methods[i].body.ty.as_ref().unwrap());
+    assert_eq!(result(0), "Holder[Integer]");
+    assert_eq!(result(1), "Array[Integer]?");
 }
 
 #[test]

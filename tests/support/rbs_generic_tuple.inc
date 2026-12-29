@@ -213,9 +213,52 @@ impl<U: Clone + serde::Serialize> TupleSource<U> {
         TupleArrays::<serde_json::Value>::new(vec![if flag { { let __rh_tuple = (self.pair).clone(); (__rh_tuple.0.into_iter().map(|v| serde_json::to_value(v).expect("tuple component")).collect::<Vec<_>>(), __rh_tuple.1) } } else { (vec![serde_json::Value::from("x")], ("a").to_string()) }])
     }
 }
+#[derive(Clone, Default)]
+pub struct Sink<T> {
+    _marker: std::marker::PhantomData<fn() -> (T,)>,
+}
+
+impl<T: Clone> Sink<T> {
+    pub fn echo(&self, value: T) -> T {
+        value
+    }
+}
+#[derive(Clone, Default)]
+pub struct Holder<T> {
+    pub item: (T, String),
+}
+
+impl<T: Clone> Holder<T> {
+    pub fn new(item: (T, String)) -> Self {
+        let mut item: (T, String) = item;
+        Self { item }
+    }
+}
+#[derive(Clone, Default)]
+pub struct BoundCaller<A, B, C> {
+    _marker: std::marker::PhantomData<fn() -> (A, B, C,)>,
+}
+
+impl<A: Clone + serde::Serialize, B: Clone + serde::Serialize, C: Clone + serde::de::DeserializeOwned> BoundCaller<A, B, C> {
+    pub fn wrap(&self, x: A) -> Holder<serde_json::Value> {
+        Holder::<serde_json::Value>::new((serde_json::to_value((x).clone()).expect("tuple component"), ("x").to_string()))
+    }
+
+    pub fn forward(&self, sink: Sink<serde_json::Value>, x: B) -> serde_json::Value {
+        sink.echo(serde_json::to_value((x).clone()).expect("tuple component"))
+    }
+
+    pub fn recover(&self, pair: serde_json::Value) -> TupleStore<serde_json::Value, C> {
+        TupleStore::<serde_json::Value, C>::new(vec![serde_json::from_value::<(serde_json::Value, Option<C>)>((pair).clone()).expect("RBS tuple")])
+    }
+}
 pub struct TupleMaker;
 
 impl TupleMaker {
+    pub fn assigned(sink: Sink<(i64, String)>) -> (i64, String) {
+        sink.echo({ let n = 42_i64; (n, ("x").to_string()) })
+    }
+
     pub fn mixed(pair: (Vec<i64>, String)) -> TupleArrays<serde_json::Value> {
         TupleArrays::<serde_json::Value>::new(vec![{ let __rh_tuple = (pair).clone(); (__rh_tuple.0.into_iter().map(|v| serde_json::Value::from(v)).collect::<Vec<_>>(), __rh_tuple.1) }, (vec![serde_json::Value::from("x")], ("a").to_string())])
     }

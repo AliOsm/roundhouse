@@ -245,11 +245,14 @@ pub(super) fn emit_send(
     } else { None };
     let rewritten_method = constructor_alias.as_ref().or(class_alias.as_ref())
         .map(|name| super::util::sanitize_ident(name)).unwrap_or(rewritten_method);
-    let args_s: Vec<String> = args.iter().map(emit_expr).collect();
+    // Typed calls render arguments against their parameter types below.
+    // Rendering twice can consume a local declaration in a discarded pass.
+    let render_args = || args.iter().map(emit_expr).collect::<Vec<_>>();
     // Free functions / module functions (Inflector.pluralize → bare
     // pluralize() in the inflector module). Implicit-self bare calls
     // emit as bare function calls.
     if recv.is_none() {
+        let args_s = render_args();
         // `require "X"` inside a method body — Ruby's lazy load
         // statement. Rust resolves cross-file deps through top-level
         // `use` imports (the runtime_loader's `imports` field), so
@@ -541,7 +544,7 @@ pub(super) fn emit_send(
             }
             out
         } else {
-            args_s
+            render_args()
         }
     } else if matches!(r.ty.as_ref(), Some(crate::ty::Ty::Class { .. }))
         && method.ends_with('=')
@@ -575,7 +578,7 @@ pub(super) fn emit_send(
         out.push(coerced);
         out
     } else {
-        args_s
+        render_args()
     };
     let mut recv_s = emit_send_recv(r);
     // No value constrains T in Maybe.new(nil). Make the inferred fallback

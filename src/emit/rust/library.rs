@@ -301,6 +301,7 @@ pub fn emit_library_class(class: &LibraryClass) -> Result<String, String> {
                 if ctx.generic_hash_keys.contains(&param) { bound.push_str(" + Eq + std::hash::Hash"); }
                 if ctx.generic_hash_defaults.contains(&param) { bound.push_str(" + Default"); }
                 if ctx.generic_json.params.contains(&param) { bound.push_str(" + serde::Serialize"); }
+                if ctx.generic_json.decode.contains(&param) { bound.push_str(" + serde::de::DeserializeOwned"); }
             }
             bound
         }).collect::<Vec<_>>();
@@ -598,6 +599,7 @@ type ParamSet = crate::det::HashSet<(crate::ident::ClassId, usize)>;
 #[derive(Debug, Default)]
 pub(crate) struct JsonBounds {
     pub params: ParamSet,
+    pub decode: ParamSet,
     pub classes: crate::det::HashSet<crate::ident::ClassId>,
 }
 
@@ -618,6 +620,14 @@ impl JsonBounds {
                 self.require_value(value),
             _ => if let Some(ty) = &expr.ty { self.require(ty); },
         }
+    }
+
+    fn require_decode(&mut self, storage: &Ty) {
+        super::ty::visit_rendered(storage, &mut |ty| {
+            if let Ty::TypeParam { binder, index } = ty {
+                self.decode.insert((binder.owner.clone(), *index));
+            }
+        });
     }
 
     fn require(&mut self, elem: &Ty) {
@@ -659,6 +669,8 @@ pub(super) fn generic_bounds<'a>(
             tuple_bounds(no, storage, json);
         } else if let Some((last, _)) = storage.tuple_sequence(arg) {
             tuple_bounds(last, storage, json);
+        } else if storage.accepts_tuple_union(arg) {
+            json.require_decode(storage);
         } else if let Some(fields) = storage.tuple_literal(arg) {
             for (ty, expr) in fields { tuple_bounds(expr, ty, json); }
         } else {
@@ -681,15 +693,21 @@ pub(super) fn generic_bounds<'a>(
         e: &'a Expr, types: &mut Vec<&'a Ty>, ret: Option<&Ty>, tail: bool,
         defaults: &mut ParamSet, json: &mut JsonBounds, methods: &super::GlobalMethodsMap,
     ) {
-        if let ExprNode::Send { method, args, .. } = &*e.node
-            && method.as_str() == "new"
-            && let Some(actual @ Ty::Class { .. }) = &e.ty
-            && let bound @ Ty::Class { id, args: bindings } = crate::ty::constructor_storage(actual, ret.filter(|_| tail))
-            && bindings.iter().any(|ty| super::ty::rust_value_shaped(ty.peel_nilable()))
-            && let Some(params) = methods.get(id.0.as_str()).and_then(|m| m.get("new"))
+        // Mirror the receiver substitution used by generic_value for
+        // constructors and instance calls. The registry uses short names.
+        if let ExprNode::Send { recv: Some(recv), method, args, .. } = &*e.node
+            && !args.is_empty()
+            && let Some(bound @ Ty::Class { id, args: bindings }) = (if method.as_str() == "new" {
+                e.ty.as_ref().map(|ty| crate::ty::constructor_storage(ty, ret.filter(|_| tail)))
+            } else {
+                recv.ty.as_ref()
+            })
+            && !bindings.is_empty()
+            && let Some(params) = methods.get(id.0.as_str().rsplit("::").next().unwrap())
+                .and_then(|m| m.get(method.as_str()))
         {
             for (arg, param) in super::expr::aligned_args(args, Some(params)).iter().zip(params) {
-                if let Some(arg) = arg {
+                if let Some(arg) = arg && param.ty.class_binder(id).is_some() {
                     tuple_bounds(arg, &param.ty.subst_self(bound), json);
                 }
             }
@@ -754,7 +772,7 @@ pub(super) fn generic_bounds<'a>(
     let mut keys = crate::det::HashSet::default();
     let mut visited = crate::det::HashSet::default();
     loop {
-        let before = keys.len() + defaults.len() + json.params.len() + json.classes.len();
+        let before = keys.len() + defaults.len() + json.params.len() + json.decode.len() + json.classes.len();
         for (class, types) in &inputs {
             if json.classes.contains(&class.name) && visited.insert(class.name.clone()) {
                 for (_, field) in collect_ivar_types(&class.methods) {
@@ -765,12 +783,13 @@ pub(super) fn generic_bounds<'a>(
             }
             // Propagate a callee's bound to each concrete argument, even
             // when the caller has no class parameters of its own.
-            if !json.params.is_empty() {
+            if !json.params.is_empty() || !json.decode.is_empty() {
                 for ty in types {
                     super::ty::visit_rendered(ty, &mut |ty| {
                         if let Ty::Class { id, args } = ty {
                             for (i, arg) in args.iter().enumerate() {
                                 if json.params.contains(&(id.clone(), i)) { json.require(arg); }
+                                if json.decode.contains(&(id.clone(), i)) { json.require_decode(arg); }
                             }
                         }
                     });
@@ -797,7 +816,7 @@ pub(super) fn generic_bounds<'a>(
                 }
             }
         }
-        if keys.len() + defaults.len() + json.params.len() + json.classes.len() == before { return (keys, defaults, json); }
+        if keys.len() + defaults.len() + json.params.len() + json.decode.len() + json.classes.len() == before { return (keys, defaults, json); }
     }
 }
 

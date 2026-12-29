@@ -320,12 +320,16 @@ impl Ty {
                     .map_or(TupleIndex::Missing, TupleIndex::Field)
             }
             ExprNode::Range { .. } => return None,
+            _ if matches!(index.ty.as_ref().map(Ty::peel_nilable),
+                Some(Ty::Class { id, .. }) if id.0.as_str() == "Range") => return None,
             _ => TupleIndex::Dynamic,
         };
         Some((selection, elems))
     }
 
     fn bind_expr_argument(&self, owner: &ClassId, arg: &crate::Expr, slots: &mut [Option<Ty>]) {
+        // A divergent branch never passes a value to the constructor.
+        if matches!(arg.ty, Some(Ty::Bottom)) { return; }
         if let Some((last, _)) = self.tuple_sequence(arg) {
             self.bind_expr_argument(owner, last, slots);
             return;
