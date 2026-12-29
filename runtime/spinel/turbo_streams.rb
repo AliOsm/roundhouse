@@ -379,10 +379,6 @@ module Turbo
         else
           Thread.current[:view_broadcast_rendering] = true
         end
-        if respond_to?(:_rh_render_turbo_stream_partial, true)
-          rendered = _rh_render_turbo_stream_partial(partial, locals || {})
-          return rendered.to_s unless rendered.nil?
-        end
         if defined?(ActionView::ViewHelpers) && ActionView::ViewHelpers.respond_to?(:render_view_dynamic)
           rendered = ActionView::ViewHelpers.render_view_dynamic(partial: partial, locals: locals || {}, **rendering)
           return rendered.to_s unless rendered.nil?
@@ -448,8 +444,8 @@ module Turbo
 
     def self.broadcast_action_later_to(*streamables, action:, target: nil, targets: nil, content: nil, html: nil, partial: nil, locals: {}, attributes: "", **rendering)
       if defined?(ActiveJob) && ActiveJob.enqueue_only
-        ActiveJob.record_performed("Turbo::Streams::BroadcastStreamJob")
-        ActiveJob.hold_at("Turbo::Streams::BroadcastStreamJob", 0.0, -> {
+        ActiveJob.record_performed("Turbo::Streams::ActionBroadcastJob")
+        ActiveJob.hold_at("Turbo::Streams::ActionBroadcastJob", 0.0, -> {
           broadcast_action_to(*streamables, action: action, target: target, targets: targets, content: content, html: html, partial: partial, locals: locals, attributes: attributes, **rendering)
         })
         nil
@@ -479,13 +475,25 @@ module Turbo
 
     def self.broadcast_render_later_to(*streamables, **rendering)
       if defined?(ActiveJob) && ActiveJob.enqueue_only
-        ActiveJob.record_performed("Turbo::Streams::BroadcastStreamJob")
-        ActiveJob.hold_at("Turbo::Streams::BroadcastStreamJob", 0.0, -> { broadcast_render_to(*streamables, **rendering) })
+        ActiveJob.record_performed("Turbo::Streams::BroadcastJob")
+        ActiveJob.hold_at("Turbo::Streams::BroadcastJob", 0.0, -> { broadcast_render_to(*streamables, **rendering) })
         nil
       else
         broadcast_render_to(*streamables, **rendering)
       end
     end
+    
+    # What a record's `broadcast_*_later` call does, written out by `lower::broadcast_calls::records`.
+    def self._rh_later(job, work)
+      if defined?(ActiveJob) && ActiveJob.enqueue_only
+        ActiveJob.record_performed(job)
+        ActiveJob.hold_at(job, 0.0, work)
+      else
+        work.call
+      end
+      nil
+    end
+
     def self.broadcast_append_to(stream, target:, html:, attributes: "")
       Broadcasts.record(action: :append, stream: stream, target: target, html: html, attributes: attributes)
     end

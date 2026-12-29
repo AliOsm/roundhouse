@@ -234,7 +234,7 @@ fn is_live_broadcast_call(expr: &Expr) -> bool {
                 })
             );
             if names_broadcasts
-                && matches!(method.as_str(), "append" | "prepend" | "replace" | "remove")
+                && matches!(method.as_str(), "append" | "prepend" | "replace" | "update" | "remove" | "record" | "broadcast_raw")
             {
                 return true;
             }
@@ -353,7 +353,7 @@ pub(crate) fn broadcasts_to_args(item: &ModelBodyItem) -> Option<(&Expr, &[Expr]
 }
 
 /// Not `pluralize_snake` of the name: `model_name.plural` writes a namespace as `admin_cars`.
-fn target_default(model: &Model) -> String {
+pub(crate) fn target_default(model: &Model) -> String {
     pluralize_snake(&crate::naming::underscore(model.name.0.as_str()).replace('/', "_"))
 }
 

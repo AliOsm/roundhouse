@@ -160,6 +160,15 @@ pub(super) fn turbo_stream_target(target: &Expr, ctx: &ViewCtx) -> Expr {
                 view_helpers_call("dom_id", vec![rewrite_helpers_in_expr(target, ctx)])
             }
         }
+        // A local the analyzer knows only as a bare call. Not every such one: an untyped local may be the id itself.
+        ExprNode::Send { recv: None, method, args, block: None, .. }
+            if args.is_empty()
+                && ctx.is_local(method.as_str())
+                && !matches!(target.ty.as_ref().map(|t| t.peel_nilable()), Some(crate::ty::Ty::Str | crate::ty::Ty::Sym))
+                && ctx.model_classes.contains(&crate::naming::camelize(method.as_str())) =>
+        {
+            view_helpers_call("dom_id", vec![rewrite_helpers_in_expr(target, ctx)])
+        }
         _ => rewrite_helpers_in_expr(target, ctx),
     }
 }

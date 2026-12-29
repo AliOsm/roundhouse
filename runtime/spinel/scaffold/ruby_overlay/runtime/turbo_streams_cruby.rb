@@ -143,7 +143,7 @@ module Turbo
       end
 
       def broadcast_replace_later_to(*streamables, **rendering)
-        broadcast_replace_to(*streamables, **rendering)
+        _rh_later("Turbo::Streams::ActionBroadcastJob", -> { broadcast_replace_to(*streamables, **rendering) })
       end
 
       def broadcast_update_to(*streamables, target: nil, targets: nil, html: nil, content: nil, attributes: "", partial: nil, template: nil, locals: nil, formats: nil, **_rendering)
@@ -151,7 +151,7 @@ module Turbo
       end
 
       def broadcast_update_later_to(*streamables, **rendering)
-        broadcast_update_to(*streamables, **rendering)
+        _rh_later("Turbo::Streams::ActionBroadcastJob", -> { broadcast_update_to(*streamables, **rendering) })
       end
 
       def broadcast_append_to(*streamables, target: nil, targets: nil, html: nil, content: nil, attributes: "", partial: nil, template: nil, locals: nil, formats: nil, **_rendering)
@@ -159,7 +159,7 @@ module Turbo
       end
 
       def broadcast_append_later_to(*streamables, **rendering)
-        broadcast_append_to(*streamables, **rendering)
+        _rh_later("Turbo::Streams::ActionBroadcastJob", -> { broadcast_append_to(*streamables, **rendering) })
       end
 
       def broadcast_prepend_to(*streamables, target: nil, targets: nil, html: nil, content: nil, attributes: "", partial: nil, template: nil, locals: nil, formats: nil, **_rendering)
@@ -167,7 +167,7 @@ module Turbo
       end
 
       def broadcast_prepend_later_to(*streamables, **rendering)
-        broadcast_prepend_to(*streamables, **rendering)
+        _rh_later("Turbo::Streams::ActionBroadcastJob", -> { broadcast_prepend_to(*streamables, **rendering) })
       end
 
       def broadcast_remove_to(*streamables, target: nil, targets: nil, attributes: "", **_rendering)
@@ -202,15 +202,7 @@ module Turbo
       end
 
       def broadcast_action_later_to(*streamables, action:, **rendering)
-        if defined?(ActiveJob) && ActiveJob.enqueue_only
-          ActiveJob.record_performed("Turbo::Streams::BroadcastStreamJob")
-          ActiveJob.hold_at("Turbo::Streams::BroadcastStreamJob", 0.0, -> {
-            broadcast_action_to(*streamables, action: action, **rendering)
-          })
-          nil
-        else
-          broadcast_action_to(*streamables, action: action, **rendering)
-        end
+        _rh_later("Turbo::Streams::ActionBroadcastJob", -> { broadcast_action_to(*streamables, action: action, **rendering) })
       end
 
       # Markup as it is, not a `<turbo-stream>` made of it.
@@ -236,15 +228,7 @@ module Turbo
       end
 
       def broadcast_render_later_to(*streamables, **rendering)
-        if defined?(ActiveJob) && ActiveJob.enqueue_only
-          ActiveJob.record_performed("Turbo::Streams::BroadcastStreamJob")
-          ActiveJob.hold_at("Turbo::Streams::BroadcastStreamJob", 0.0, -> {
-            broadcast_render_to(*streamables, **rendering)
-          })
-          nil
-        else
-          broadcast_render_to(*streamables, **rendering)
-        end
+        _rh_later("Turbo::Streams::BroadcastJob", -> { broadcast_render_to(*streamables, **rendering) })
       end
     end
   end

@@ -141,7 +141,7 @@ raise "expected 2 broadcasts, got #{log.inspect}" unless log.size == 2
 raise "expected reload action, got #{log[0].inspect}" unless log[0][:action] == :reload && log[0][:stream] == "#{b.to_gid_param}:page" && log[0][:attributes].include?('targets="#now, #flow"')
 frag = Broadcasts.render_fragment(action: log[0][:action], target: log[0][:target], html: log[0][:html], attributes: log[0][:attributes])
 raise "unexpected reload fragment: #{frag}" unless frag == '<turbo-stream action="reload" targets="#now, #flow"><template></template></turbo-stream>'
-raise "expected rendered replace broadcast from partial, got #{log[1].inspect}" unless log[1][:action] == :replace && log[1][:stream] == "#{b.to_gid_param}:page" && log[1][:target] == "board_signal" && log[1][:html].include?("Engenharia")
+raise "expected rendered replace broadcast from partial, got #{log[1].inspect}" unless log[1][:stream] == "#{b.to_gid_param}:page" && log[1][:payload] == %(<turbo-stream action="replace" target="board_signal"><template><span>Engenharia</span></template></turbo-stream>\n)
 
 # 4b. Content precedence over html, record target DOM ID, attribute hash serialization, target escaping, refresh attributes, raw stream doc
 Broadcasts.reset_log!

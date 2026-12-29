@@ -1,0 +1,518 @@
+//! A broadcast asked of a record by its type (`article.broadcast_append_to "s"` in a service, `chat.broadcast_remove` in a
+//! controller), for Spinel, which has no `Turbo::Broadcastable` to answer it: written out as the `Broadcasts` call it makes.
+//! A form left alone here is reported by the emitted-method check, so nothing is dropped quietly.
+
+use crate::app::App;
+use crate::det::HashMap;
+use crate::dialect::{Association, ControllerBodyItem, MethodReceiver, Model, ModelBodyItem};
+use crate::expr::{Expr, ExprNode, InterpPart, LValue, Literal};
+use crate::ident::{Symbol, VarId};
+use crate::lower::broadcasts::{stream_name, target_default, Streamable};
+use crate::lower::controller_to_library::broadcasts as shared;
+use crate::lower::view_to_library::PartialCallContract;
+use crate::naming::{demodulize, snake_case};
+use crate::span::Span;
+use crate::ty::Ty;
+
+type Partials = HashMap<(String, String), PartialCallContract>;
+
+struct Records<'a> {
+    models: HashMap<&'a str, &'a Model>,
+    partials: Partials,
+    /// The partials with a Turbo Stream template and no HTML one.
+    streams: crate::det::HashSet<(String, String)>,
+    /// Every method the app defines: a call of one of these names on a receiver of no known type may be the app's own.
+    own: crate::det::HashSet<Symbol>,
+}
+
+pub(super) fn apply(app: &mut App) {
+    if !mentions_broadcast(app) {
+        return;
+    }
+    let given = |app: &App| crate::lower::view_to_library::render_locals_keys(&app.views, &app.controllers, &app.library_classes, &app.models);
+    let before = given(app);
+    let owners: Vec<Model> = app.models.clone();
+    let partials = crate::lower::view_to_library::partial_call_contracts(&app.views, &app.controllers, &app.library_classes, &app.models);
+    let records = Records { models: owners.iter().map(|m| (m.name.0.as_str(), m)).collect(), partials, streams: stream_partials(app), own: own_methods(app) };
+    for model in &mut app.models {
+        let owner = records.models.get(model.name.0.as_str()).copied();
+        for item in &mut model.body {
+            let ModelBodyItem::Method { method, .. } = item else { continue };
+            let owner = owner.filter(|_| method.receiver == MethodReceiver::Instance);
+            records.rewrite(&mut method.body, owner);
+        }
+    }
+    for class in &mut app.library_classes {
+        let owner = super::enclosing_model(&class.name, &owners).filter(|_| class.is_module);
+        for method in class.methods_mut() {
+            let owner = owner.filter(|_| method.receiver == MethodReceiver::Instance);
+            records.rewrite(&mut method.body, owner);
+        }
+    }
+    for controller in &mut app.controllers {
+        for item in &mut controller.body {
+            if let ControllerBodyItem::Action { action, .. } = item {
+                records.rewrite(&mut action.body, None);
+            }
+        }
+    }
+    // Not in a controller, where `controller_to_library::broadcasts` reads the names it knows and reports the rest.
+    let bodies = app.models.iter().flat_map(|m| m.methods()).map(|m| &m.body);
+    for body in bodies.chain(app.library_classes.iter().flat_map(|c| c.methods()).map(|m| &m.body)) {
+        records.report(body);
+    }
+    for module in &mut app.test_modules {
+        for test in &mut module.tests {
+            records.rewrite(&mut test.body, None);
+        }
+    }
+    let after = given(app);
+    keep_locals(app, &before, &after);
+}
+
+fn keep_locals(app: &mut App, before: &HashMap<(String, String), Vec<String>>, after: &HashMap<(String, String), Vec<String>>) {
+    let stems = crate::lower::view_to_library::PartialStems::of(&app.views);
+    for view in &mut app.views {
+        if !view.name.as_str().rsplit('/').next().is_some_and(|base| base.starts_with('_')) {
+            continue;
+        }
+        let key = crate::lower::view_to_library::view_key(view, &stems);
+        let Some(names) = before.get(&key) else { continue };
+        view.broadcast_locals = names.iter().filter(|n| after.get(&key).is_none_or(|left| !left.contains(n))).cloned().collect();
+    }
+}
+
+fn own_methods(app: &App) -> crate::det::HashSet<Symbol> {
+    let models = app.models.iter().flat_map(|m| m.methods()).map(|m| m.name.clone());
+    models.chain(app.library_classes.iter().flat_map(|c| c.methods()).map(|m| m.name.clone())).collect()
+}
+
+fn stream_partials(app: &App) -> crate::det::HashSet<(String, String)> {
+    let named = |stream: bool| {
+        app.views.iter().filter(move |v| (v.format.as_str() == "turbo_stream") == stream).filter_map(|v| {
+            let (dir, base) = v.name.as_str().rsplit_once('/')?;
+            let base = base.split('.').next()?.strip_prefix('_')?;
+            Some((crate::naming::camelize_path(&snake_case(dir)), base.to_string()))
+        })
+    };
+    let others: crate::det::HashSet<_> = named(false).collect();
+    named(true).filter(|k| !others.contains(k)).collect()
+}
+
+fn mentions_broadcast(app: &App) -> bool {
+    fn within(e: &Expr) -> bool {
+        if let ExprNode::Send { method, .. } = &*e.node
+            && Call::named(method.as_str()).is_some()
+        {
+            return true;
+        }
+        let mut found = false;
+        e.node.for_each_child(&mut |c| found = found || within(c));
+        found
+    }
+    app.models.iter().flat_map(|m| m.methods()).any(|m| within(&m.body))
+        || app.library_classes.iter().flat_map(|c| c.methods()).any(|m| within(&m.body))
+        || app.controllers.iter().flat_map(|c| c.actions()).any(|a| within(&a.body))
+        || app.test_modules.iter().flat_map(|m| &m.tests).any(|t| within(&t.body))
+}
+
+/// A method of `Turbo::Broadcastable`, read off its name.
+struct Call {
+    action: &'static str,
+    /// `_to`: the arguments name the stream, which is the record itself otherwise.
+    to: bool,
+    later: bool,
+}
+
+impl Call {
+    fn named(method: &str) -> Option<Call> {
+        let rest = method.strip_prefix("broadcast_")?;
+        let (rest, to) = rest.strip_suffix("_to").map_or((rest, false), |r| (r, true));
+        let (rest, later) = rest.strip_suffix("_later").map_or((rest, false), |r| (r, true));
+        let action = ["replace", "update", "append", "prepend", "before", "after", "remove", "action", "render", "refresh"]
+            .into_iter()
+            .find(|a| *a == rest)?;
+        // turbo-rails has no such methods.
+        if (later && matches!(action, "before" | "after" | "remove")) || (!to && matches!(action, "before" | "after")) {
+            return None;
+        }
+        Some(Call { action, to, later })
+    }
+}
+
+impl Records<'_> {
+    fn rewrite(&self, e: &mut Expr, owner: Option<&Model>) {
+        if let Some(written) = self.call(e, owner) {
+            *e = written;
+            return;
+        }
+        e.node.for_each_child_mut(&mut |c| self.rewrite(c, owner));
+    }
+
+    /// A call left on a receiver of no known type: the emitted-method check asks for a type, so it would pass this by.
+    fn report(&self, e: &Expr) {
+        if let ExprNode::Send { recv: Some(recv), method, .. } = &*e.node
+            && Call::named(method.as_str()).is_some()
+            && !self.own.contains(method)
+            && !matches!(&*recv.node, ExprNode::Const { .. } | ExprNode::SelfRef)
+            && untyped(recv)
+        {
+            crate::emit::diagnostics::push(crate::diagnostic::Diagnostic::unsupported(
+                e.span,
+                Some(Symbol::from("spinel")),
+                "broadcast",
+                format!("`{method}` is asked of a value whose class is not known here, and is written out only for a model's record"),
+            ));
+        }
+        e.node.for_each_child(&mut |c| self.report(c));
+    }
+
+    /// The model a receiver of no known type is named after, which the call then checks as it runs.
+    fn named_after(&self, e: &Expr) -> Option<&Model> {
+        let name = match &*e.node {
+            ExprNode::Var { name, .. } | ExprNode::Ivar { name } if untyped(e) => name,
+            _ => return None,
+        };
+        self.models.values().find(|m| !m.name.0.as_str().contains("::") && snake_case(m.name.0.as_str()) == name.as_str()).copied()
+    }
+
+    fn model_of(&self, e: &Expr) -> Option<&Model> {
+        match e.ty.as_ref()?.peel_nilable() {
+            Ty::Class { id, .. } => self.models.get(id.0.as_str().trim_start_matches("::")).copied(),
+            _ => None,
+        }
+    }
+
+    fn call(&self, e: &Expr, owner: Option<&Model>) -> Option<Expr> {
+        let ExprNode::Send { recv, method, args, block: None, .. } = &*e.node else { return None };
+        let call = Call::named(method.as_str())?;
+        let span = e.span;
+        if let Some(recv) = recv
+            && !self.own.contains(method)
+            && let Some(model) = self.named_after(recv)
+        {
+            let class = Ty::Class { id: model.name.clone(), args: Vec::new().into() };
+            let mut known = recv.clone();
+            known.ty = Some(class);
+            let mut typed = e.clone();
+            // Every read of the name in the call is of the same record.
+            retype(&mut typed, &known);
+            let then_branch = self.call(&typed, owner)?;
+            let mut cond = send(recv.clone(), "is_a?", vec![Expr::new(span, ExprNode::Const { path: vec![Symbol::from(model.name.0.as_str())] })], span);
+            cond.ty = Some(Ty::Bool);
+            let raised = Expr::new(
+                span,
+                ExprNode::Send {
+                    recv: None,
+                    method: Symbol::from("raise"),
+                    args: vec![
+                        Expr::new(span, ExprNode::Const { path: vec![Symbol::from("NoMethodError")] }),
+                        lit_str(&format!("undefined method '{method}' for a value that is no {}", model.name.0.as_str()), span),
+                    ],
+                    block: None,
+                    parenthesized: false,
+                },
+            );
+            let mut checked = Expr::new(span, ExprNode::If { cond, then_branch, else_branch: raised });
+            checked.ty = Some(Ty::Nil);
+            return Some(checked);
+        }
+        let (model, record) = match recv {
+            Some(recv) if matches!(&*recv.node, ExprNode::SelfRef) => (owner?, recv.clone()),
+            Some(recv) => (self.model_of(recv)?, recv.clone()),
+            None => (owner?, Expr::new(span, ExprNode::SelfRef)),
+        };
+        // Not over the app's own method of the name.
+        if model.methods().any(|m| m.name == *method) {
+            return None;
+        }
+        // Not a row whose class only its `type` column tells: the partial and the names follow that class.
+        if !model.sti_subclass_names.is_empty() {
+            return None;
+        }
+        // Read once: a receiver may be a query.
+        let (bind, record) = match &*record.node {
+            ExprNode::SelfRef | ExprNode::Var { .. } | ExprNode::Ivar { .. } => (None, record),
+            _ => {
+                let name = Symbol::from(format!("bc_{}_{}", snake_case(demodulize(model.name.0.as_str())), span.end));
+                let mut read = Expr::new(span, ExprNode::Var { id: VarId(0), name: name.clone() });
+                read.ty = record.ty.clone();
+                let mut bind = Expr::new(span, ExprNode::Assign { target: LValue::Var { id: VarId(0), name }, value: record.clone() });
+                bind.ty = record.ty.clone();
+                (Some(bind), read)
+            }
+        };
+        let (positional, options) = options(args)?;
+        let (positional, given_action) = match (call.action, call.to, positional) {
+            ("action", false, [name]) => (&[][..], Some(name.clone())),
+            (_, _, rest) => (rest, None),
+        };
+        if call.to == positional.is_empty() {
+            return None;
+        }
+        let stream = if call.to {
+            stream_name(&positional.iter().map(|s| self.streamable(s, owner)).collect::<Option<Vec<_>>>()?)
+        } else {
+            stream_name(&[Streamable::Record { record: record.clone() }])
+        };
+        let mut written = self.written(&call, model, &record, stream, given_action, options, span)?;
+        // A refresh asks for its own job.
+        if call.later && call.action != "refresh" {
+            let job = if call.action == "render" { "Turbo::Streams::BroadcastJob" } else { "Turbo::Streams::ActionBroadcastJob" };
+            let work = Expr::new(
+                span,
+                ExprNode::Lambda {
+                    params: Vec::new(),
+                    rest_param: None,
+                    extra_params: Vec::new(),
+                    block_param: None,
+                    block_locals: Vec::new(),
+                    body: written,
+                    block_style: crate::expr::BlockStyle::Brace,
+                },
+            );
+            written = send(streams_channel(span), "_rh_later", vec![lit_str(job, span), work], span);
+        }
+        Some(match bind {
+            Some(bind) => {
+                let mut both = Expr::new(span, ExprNode::Seq { exprs: vec![bind, written] });
+                both.ty = Some(Ty::Nil);
+                both
+            }
+            None => written,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn written(
+        &self, call: &Call, model: &Model, record: &Expr, stream: Expr, given_action: Option<Expr>, mut options: Vec<(Symbol, Expr)>, span: Span,
+    ) -> Option<Expr> {
+        let mut take = |name: &str| options.iter().position(|(k, _)| k.as_str() == name).map(|i| options.remove(i).1);
+        if call.action == "refresh" {
+            return options.is_empty().then(|| {
+                let method = if call.later { "broadcast_refresh_later_to" } else { "broadcast_refresh_to" };
+                send(streams_channel(span), method, vec![stream], span)
+            });
+        }
+        let (partial, locals, html) = (take("partial"), take("locals"), take("html"));
+        if call.action == "render" {
+            let body = match html {
+                Some(html) if partial.is_none() => text(html)?,
+                Some(_) => return None,
+                None => self.partial(model, record, partial, locals, true, span)?,
+            };
+            return options.is_empty().then(|| broadcasts("broadcast_raw", vec![("stream", stream), ("html", body)], span));
+        }
+        let action = match given_action.or_else(|| take("action")) {
+            Some(name) if call.action == "action" => literal(&name)?,
+            None if call.action != "action" => call.action.to_string(),
+            _ => return None,
+        };
+        let mut attributes = take("attributes").map_or(Some(String::new()), |a| shared::element_attributes(&a, span))?;
+        let target = match (take("target"), take("targets")) {
+            (Some(target), None) => self.target(target, model, record, span)?,
+            (None, Some(targets)) => {
+                attributes.push_str(&format!(" targets=\"{}\"", crate::lower::view_to_library::html_escape_fold(&literal(&targets)?)));
+                lit_str("", span)
+            }
+            (Some(_), Some(_)) => return None,
+            (None, None) => match call.action {
+                "replace" | "update" | "remove" => shared::runtime_dom_id(record.clone(), None, span),
+                "append" | "prepend" | "action" => lit_str(&target_default(model), span),
+                _ => return None,
+            },
+        };
+        let html = match html {
+            _ if call.action == "remove" => (partial.is_none() && locals.is_none() && html.is_none()).then(|| lit_str("", span))?,
+            Some(html) if partial.is_none() => text(html)?,
+            Some(_) => return None,
+            None => self.partial(model, record, partial, locals, false, span)?,
+        };
+        if !options.is_empty() {
+            return None;
+        }
+        let direct = matches!(action.as_str(), "replace" | "update" | "append" | "prepend" | "remove");
+        let mut entries = vec![("stream", stream), ("target", target)];
+        if !direct {
+            entries.insert(0, ("action", Expr::new(span, ExprNode::Lit { value: Literal::Sym { value: Symbol::from(action.as_str()) } })));
+        }
+        if action != "remove" || !direct {
+            entries.push(("html", html));
+        }
+        if !attributes.is_empty() {
+            entries.push(("attributes", lit_str(&attributes, span)));
+        }
+        Some(broadcasts(if direct { action.as_str() } else { "record" }, entries, span))
+    }
+
+    /// The partial the call names, or the record's own, given the record under its model's name as turbo-rails gives it.
+    fn partial(&self, model: &Model, record: &Expr, partial: Option<Expr>, locals: Option<Expr>, stream: bool, span: Span) -> Option<Expr> {
+        let name = model.name.0.as_str();
+        let element = snake_case(demodulize(name));
+        let path = match partial {
+            Some(p) => match &*p.node {
+                ExprNode::Lit { value: Literal::Str { value } } if value.contains('/') => value.clone(),
+                _ => return None,
+            },
+            None if model.methods().any(|m| m.name.as_str() == "to_partial_path") => return None,
+            None => {
+                let mut dirs: Vec<String> = name.split("::").map(snake_case).collect();
+                *dirs.last_mut()? = crate::naming::pluralize_snake(demodulize(name));
+                format!("{}/{element}", dirs.join("/"))
+            }
+        };
+        let mut given = match locals {
+            None => Vec::new(),
+            Some(l) => {
+                let ExprNode::Hash { entries, .. } = &*l.node else { return None };
+                entries.iter().map(|(k, v)| Some((key(k)?, v.clone()))).collect::<Option<Vec<_>>>()?
+            }
+        };
+        if !given.iter().any(|(k, _)| k.as_str() == element) {
+            given.push((Symbol::from(element.as_str()), record.clone()));
+        }
+        let (dir, stem) = path.rsplit_once('/')?;
+        let at = (crate::naming::camelize_path(&snake_case(dir)), stem.trim_start_matches('_').to_string());
+        let contract = self.partials.get(&at)?;
+        // Not one that reads a controller's `@…`: there is no request here to answer it. Nor a template of the other
+        // format: Rails looks for a Turbo Stream one where the call renders the stream itself, and for HTML otherwise.
+        if !contract.closure.is_empty() || self.streams.contains(&at) != stream {
+            return None;
+        }
+        let mut view = crate::lower::controller_to_library::rewrites::partial_view_call_with_record(&path, &given, None, None, &self.partials, None, span)?;
+        if stream && let ExprNode::Send { method, .. } = &mut *view.node {
+            *method = crate::lower::view::view_method_name_for(&at.1, "turbo_stream");
+        }
+        Some(shared::wrap_broadcast_render(view))
+    }
+
+    fn target(&self, value: Expr, model: &Model, record: &Expr, span: Span) -> Option<Expr> {
+        if let Some(text) = literal(&value) {
+            return Some(lit_str(&crate::lower::view_to_library::html_escape_fold(&text), span));
+        }
+        if let ExprNode::Array { elements, .. } = &*value.node {
+            let [of, prefix] = elements.as_slice() else { return None };
+            self.named_record(of, model, record)?;
+            let prefix = Symbol::from(literal(prefix)?);
+            return Some(shared::runtime_dom_id(of.clone(), Some(Expr::new(span, ExprNode::Lit { value: Literal::Sym { value: prefix } })), span));
+        }
+        if self.named_record(&value, model, record).is_some() {
+            return Some(shared::runtime_dom_id(value, None, span));
+        }
+        let value = text(value)?;
+        let helpers = Expr::new(span, ExprNode::Const { path: vec![Symbol::from("ActionView"), Symbol::from("ViewHelpers")] });
+        let mut escaped = send(helpers, "html_escape", vec![value], span);
+        escaped.ty = Some(Ty::Str);
+        Some(escaped)
+    }
+
+    fn named_record(&self, e: &Expr, model: &Model, record: &Expr) -> Option<()> {
+        if matches!((&*e.node, &*record.node), (ExprNode::SelfRef, ExprNode::SelfRef)) {
+            return Some(());
+        }
+        let _ = model;
+        // Not one that may be nil: turbo-rails writes no target for it.
+        (matches!(e.ty, Some(Ty::Class { .. })) && self.model_of(e).is_some()).then_some(())
+    }
+
+    fn streamable(&self, e: &Expr, owner: Option<&Model>) -> Option<Streamable> {
+        if let Some(text) = literal(e) {
+            // Not a blank one, which turbo-rails leaves out of the name.
+            return (!text.trim().is_empty()).then_some(Streamable::Literal(text));
+        }
+        if matches!(&*e.node, ExprNode::SelfRef) {
+            return owner.map(|_| Streamable::Record { record: e.clone() });
+        }
+        if let Some(Ty::Class { .. }) = &e.ty
+            && self.model_of(e).is_some()
+        {
+            return Some(Streamable::Record { record: e.clone() });
+        }
+        if let (ExprNode::Send { recv: None, method, args, block: None, .. }, Some(owner)) = (&*e.node, owner)
+            && args.is_empty()
+            && owner.associations().any(|a| matches!(a, Association::BelongsTo { name, optional: false, .. } if name == method))
+        {
+            return Some(Streamable::Record { record: e.clone() });
+        }
+        match &*e.node {
+            // Text of its own, so never blank.
+            ExprNode::StringInterp { parts } if parts.iter().any(|p| matches!(p, InterpPart::Text { value } if !value.trim().is_empty())) => {
+                Some(Streamable::Text { value: e.clone() })
+            }
+            _ => None,
+        }
+    }
+}
+
+pub(crate) fn untyped(e: &Expr) -> bool {
+    matches!(e.ty, None | Some(Ty::Untyped | Ty::Var { .. }))
+}
+
+fn retype(e: &mut Expr, known: &Expr) {
+    let same = match (&*e.node, &*known.node) {
+        (ExprNode::Var { name: a, .. }, ExprNode::Var { name: b, .. }) | (ExprNode::Ivar { name: a }, ExprNode::Ivar { name: b }) => a == b,
+        _ => false,
+    };
+    if same {
+        e.ty = known.ty.clone();
+        return;
+    }
+    e.node.for_each_child_mut(&mut |c| retype(c, known));
+}
+
+/// The arguments before the options, and the options; `None` where a splat or a key that is no Symbol hides one.
+fn options(args: &[Expr]) -> Option<(&[Expr], Vec<(Symbol, Expr)>)> {
+    if args.iter().any(|a| matches!(&*a.node, ExprNode::Splat { .. })) {
+        return None;
+    }
+    let Some((last, rest)) = args.split_last() else { return Some((args, Vec::new())) };
+    let ExprNode::Hash { entries, kwargs: true } = &*last.node else { return Some((args, Vec::new())) };
+    let options = entries.iter().map(|(k, v)| Some((key(k)?, v.clone()))).collect::<Option<Vec<_>>>()?;
+    Some((rest, options))
+}
+
+fn key(e: &Expr) -> Option<Symbol> {
+    match &*e.node {
+        ExprNode::Lit { value: Literal::Sym { value } } => Some(value.clone()),
+        _ => None,
+    }
+}
+
+fn literal(e: &Expr) -> Option<String> {
+    match &*e.node {
+        ExprNode::Lit { value: Literal::Str { value } } => Some(value.clone()),
+        ExprNode::Lit { value: Literal::Sym { value } } => Some(value.as_str().to_string()),
+        _ => None,
+    }
+}
+
+/// `e` where it is known to be a String.
+fn text(e: Expr) -> Option<Expr> {
+    let known = matches!(&*e.node, ExprNode::Lit { value: Literal::Str { .. } } | ExprNode::StringInterp { .. }) || matches!(e.ty, Some(Ty::Str));
+    known.then_some(e)
+}
+
+fn lit_str(value: &str, span: Span) -> Expr {
+    let mut e = Expr::new(span, ExprNode::Lit { value: Literal::Str { value: value.to_string() } });
+    e.ty = Some(Ty::Str);
+    e
+}
+
+fn streams_channel(span: Span) -> Expr {
+    Expr::new(span, ExprNode::Const { path: vec![Symbol::from("Turbo"), Symbol::from("StreamsChannel")] })
+}
+
+fn send(recv: Expr, method: &str, args: Vec<Expr>, span: Span) -> Expr {
+    let mut e = Expr::new(span, ExprNode::Send { recv: Some(recv), method: Symbol::from(method), args, block: None, parenthesized: true });
+    e.ty = Some(Ty::Nil);
+    e
+}
+
+fn broadcasts(method: &str, entries: Vec<(&str, Expr)>, span: Span) -> Expr {
+    let entries = entries
+        .into_iter()
+        .map(|(k, v)| (Expr::new(span, ExprNode::Lit { value: Literal::Sym { value: Symbol::from(k) } }), v))
+        .collect();
+    let options = Expr::new(span, ExprNode::Hash { entries, kwargs: true });
+    send(Expr::new(span, ExprNode::Const { path: vec![Symbol::from("Broadcasts")] }), method, vec![options], span)
+}

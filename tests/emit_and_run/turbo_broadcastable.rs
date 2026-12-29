@@ -2,6 +2,7 @@
 //! own that includes `Turbo::Broadcastable`. The answers are turbo-rails 2.0.23's under Rails 8.1.4.
 
 use super::emit_and_run;
+use super::turbo_sender_contract as contract;
 
 #[test]
 fn a_broadcast_takes_the_gems_defaults() {
@@ -59,6 +60,11 @@ end
         )
         .run_tests(&["test/channels/broadcast_defaults_test.rb"])
         .assert_passes();
+}
+
+#[test]
+fn a_service_broadcasts_for_a_record() {
+    contract::overlay().run_test(contract::TEST).assert_passes();
 }
 
 #[test]

@@ -24,7 +24,7 @@
 //! top by transforming each action's `body` Expr before it's hung off
 //! the synthesized `MethodDef`.
 
-mod broadcasts;
+pub(crate) mod broadcasts;
 mod inertia;
 mod process_action;
 pub mod params;
