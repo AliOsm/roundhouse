@@ -236,29 +236,35 @@ module Turbo
   # The id the browser gave the request being served, so that it skips the refresh its own change causes: turbo-rails'
   # `Turbo::RequestIdTracking`, read where it is asked for instead of set around every action.
   def self.current_request_id
-    # Asked first: the id given may be nil, for a refresh that names none.
-    return Thread.current[:turbo_request_id] if Thread.current[:turbo_request_id_given] == true
-    # A test's own code, between its requests: `Current` still holds the last.
-    return nil if Thread.current[:turbo_request_over] == true
-    request = ActionController::Current.request
-    return nil if request.nil?
-    request.headers["X-Turbo-Request-Id"]
+    serving = served_request
+    # One given for this request, which may be nil for a refresh that names none; an earlier request's is not this one's.
+    return Thread.current[:turbo_request_id] if Thread.current[:turbo_request_id_in] == serving_key(serving)
+    return nil if serving.nil?
+    serving.headers["X-Turbo-Request-Id"]
   end
 
   def self.current_request_id=(request_id)
     Thread.current[:turbo_request_id] = request_id
-    Thread.current[:turbo_request_id_given] = true
+    Thread.current[:turbo_request_id_in] = serving_key(served_request)
   end
 
   def self.with_request_id(request_id)
     before = Thread.current[:turbo_request_id]
-    given = Thread.current[:turbo_request_id_given] == true
-    Thread.current[:turbo_request_id] = request_id
-    Thread.current[:turbo_request_id_given] = true
+    before_in = Thread.current[:turbo_request_id_in].to_s
+    self.current_request_id = request_id
     yield
   ensure
     Thread.current[:turbo_request_id] = before
-    Thread.current[:turbo_request_id_given] = given
+    Thread.current[:turbo_request_id_in] = before_in
+  end
+
+  # nil in a test's own code, between its requests: `Current` still holds the last.
+  def self.served_request
+    Thread.current[:turbo_request_over] == true ? nil : ActionController::Current.request
+  end
+
+  def self.serving_key(request)
+    request.nil? ? "none" : "request #{request.object_id}"
   end
 
   def self.signed_stream_verifier

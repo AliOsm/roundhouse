@@ -131,6 +131,16 @@ class RefreshesControllerTest < ActionDispatch::IntegrationTest
       broadcasts("d").map { |sent| JSON.parse(sent) }
   end
 
+  test "an id a raise clears, and one given before the request" do
+    assert_raise "the block's own" do
+      Turbo.with_request_id("raised") { raise "the block's own" }
+    end
+    assert_nil Turbo.current_request_id
+    Turbo.current_request_id = nil
+    post refreshes_url, headers: { "X-Turbo-Request-Id" => "q2" }
+    assert_equal "q2", response.body
+  end
+
   test "a request with none" do
     post refreshes_url
     assert_equal "", response.body
