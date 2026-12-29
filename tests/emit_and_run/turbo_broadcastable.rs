@@ -105,3 +105,11 @@ fn a_receiver_of_no_known_class_is_reported_on_spinel() {
         .emit(roundhouse::project::BuildTarget::Spinel);
     assert!(errors.iter().any(|e| e.contains("broadcast_remove_to")), "{errors:?}");
 }
+
+#[test]
+fn a_strict_target_reports_a_broadcast_it_has_no_method_for() {
+    let (_tree, errors) = emit_and_run::real_blog()
+        .write("app/services/teller.rb", "class Teller\n  def self.run\n    article = Article.first\n    article.broadcast_refresh_to \"s\"\n    article.broadcast_append\n  end\nend\n")
+        .emit(roundhouse::project::BuildTarget::Rust);
+    assert!(errors.iter().any(|e| e.contains("broadcast_refresh_to")) && errors.iter().any(|e| e.contains("broadcast_append")), "{errors:?}");
+}

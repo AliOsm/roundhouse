@@ -1,0 +1,138 @@
+//! `Turbo::Native::Navigation` as an app calls it: the redirect a native app is sent, the one a browser is, and what a view
+//! and a helper see. The answers are turbo-rails 2.0.23's under Rails 8.1.4.
+
+use super::emit_and_run;
+
+pub const TEST: &str = "test/controllers/trays_controller_test.rb";
+
+pub fn overlay() -> emit_and_run::Overlay {
+    emit_and_run::real_blog()
+        .edit("config/routes.rb", "Rails.application.routes.draw do\n", "Rails.application.routes.draw do\n  resources :trays, only: %i[show create]\n")
+        .write(
+            "app/controllers/trays_controller.rb",
+            r##"class TraysController < ApplicationController
+  def show
+    @tray_id = params[:id]
+  end
+
+  def create
+    case params[:return_to]
+    when "recede" then recede_or_redirect_to tray_url(id: 1)
+    when "options" then refresh_or_redirect_to tray_url(id: 5), notice: "confirmed", native_params: { custom: 123 }
+    when "back" then resume_or_redirect_back_or_to tray_url(id: 5)
+    end
+  end
+end
+"##,
+        )
+        .write(
+            "app/helpers/trays_helper.rb",
+            r##"module TraysHelper
+  def shell_name
+    hotwire_native_app? ? "in the app" : "in a browser"
+  end
+end
+"##,
+        )
+        .write(
+            "app/views/trays/show.html.erb",
+            r##"<% if turbo_native_app? %>native<% else %>web<% end %> <%= @tray_id %> <%= shell_name %>
+"##,
+        )
+        .write(
+            "test/controllers/trays_controller_test.rb",
+            r##"require "test_helper"
+
+class TraysControllerTest < ActionDispatch::IntegrationTest
+  NATIVE = { "User-Agent" => "MyApp iOS/3.0 Hotwire Native (build 13; iPad Air 2); iOS 9.3" }
+
+  test "to" do
+    post trays_url, params: { return_to: "recede" }
+    assert_redirected_to tray_url(id: 1)
+    post trays_url, params: { return_to: "recede" }, headers: NATIVE
+    assert_redirected_to turbo_recede_historical_location_url
+  end
+
+  test "options" do
+    post trays_url, params: { return_to: "options" }
+    assert_redirected_to tray_url(id: 5)
+    post trays_url, params: { return_to: "options" }, headers: NATIVE
+    assert_redirected_to turbo_refresh_historical_location_url(notice: "confirmed", custom: 123)
+  end
+
+  test "back" do
+    post trays_url, params: { return_to: "back" }
+    assert_redirected_to tray_url(id: 5)
+    post trays_url, params: { return_to: "back" }, headers: { "Referer" => "http://www.example.com/articles" }
+    assert_redirected_to "http://www.example.com/articles"
+    post trays_url, params: { return_to: "back" }, headers: NATIVE
+    assert_redirected_to turbo_resume_historical_location_url
+  end
+
+  test "pages" do
+    get turbo_refresh_historical_location_url
+    assert_response :ok
+    assert_equal "text/html; charset=utf-8", response.content_type
+    assert_equal "Refreshing…", response.body
+    get tray_url(id: 3)
+    assert_match(/web 3 in a browser/, response.body)
+    get tray_url(id: 3), headers: NATIVE
+    assert_match(/native 3 in the app/, response.body)
+  end
+end
+"##,
+        )
+}
+
+/// The id a browser sends with its request, on the refreshes the request causes.
+pub const REFRESH_TEST: &str = "test/controllers/refreshes_controller_test.rb";
+
+pub fn refreshes() -> emit_and_run::Overlay {
+    emit_and_run::real_blog()
+        .edit("config/routes.rb", "Rails.application.routes.draw do\n", "Rails.application.routes.draw do\n  resources :refreshes, only: :create\n")
+        .write(
+            "app/controllers/refreshes_controller.rb",
+            r##"class RefreshesController < ApplicationController
+  skip_forgery_protection
+
+  def create
+    article = Article.first
+    Turbo::StreamsChannel.broadcast_refresh_to "r"
+    article.broadcast_refresh_to "r"
+    article.broadcast_refresh_later_to "r"
+    Turbo::StreamsChannel.broadcast_refresh_to "r", request_id: nil
+    Turbo.with_request_id("inner") { Turbo::StreamsChannel.broadcast_refresh_to "r" }
+    render plain: Turbo.current_request_id.to_s
+  end
+end
+"##,
+        )
+        .write(
+            "test/controllers/refreshes_controller_test.rb",
+            r##"require "test_helper"
+
+class RefreshesControllerTest < ActionDispatch::IntegrationTest
+  include ActionCable::TestHelper
+  include ActiveJob::TestHelper
+
+  test "the id a browser sends" do
+    post refreshes_url, headers: { "X-Turbo-Request-Id" => "q<1" }
+    assert_equal "q<1", response.body
+    assert_equal "", Turbo.current_request_id.to_s
+    perform_enqueued_jobs
+    named = %(<turbo-stream request-id="q&lt;1" action="refresh"></turbo-stream>)
+    assert_equal [
+      named, named, %(<turbo-stream action="refresh"></turbo-stream>),
+      %(<turbo-stream request-id="inner" action="refresh"></turbo-stream>), named
+    ], broadcasts("r").map { |sent| JSON.parse(sent) }
+  end
+
+  test "a request with none" do
+    post refreshes_url
+    assert_equal "", response.body
+    assert_equal %(<turbo-stream action="refresh"></turbo-stream>), JSON.parse(broadcasts("r").first)
+  end
+end
+"##,
+        )
+}

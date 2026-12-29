@@ -28,6 +28,7 @@
 pub(crate) mod records;
 
 use crate::app::App;
+use crate::project::BuildTarget;
 use crate::dialect::{ControllerBodyItem, Model, ModelBodyItem};
 use crate::ident::ClassId;
 
@@ -35,9 +36,16 @@ use super::model_to_library::broadcasts::{
     rewrite_channel_broadcast_calls, rewrite_rails_broadcast_calls,
 };
 
-pub(crate) fn apply_broadcast_calls_lowering(app: &mut App, target: crate::project::BuildTarget) -> Vec<crate::diagnostic::Diagnostic> {
+pub(crate) fn apply_broadcast_calls_lowering(app: &mut App, target: BuildTarget) -> Vec<crate::diagnostic::Diagnostic> {
     // Not CRuby or JRuby: the overlay's `Turbo::Broadcastable` answers every form there.
-    let left = if target == crate::project::BuildTarget::Spinel { records::apply(app) } else { Vec::new() };
+    let family = matches!(target, BuildTarget::Blog | BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Roda | BuildTarget::Spinel);
+    let left = if target == BuildTarget::Spinel {
+        records::apply(app)
+    } else if family {
+        Vec::new()
+    } else {
+        records::unanswered(app, target)
+    };
     // The rewrite reads the owner while its methods are being replaced,
     // so it works from a snapshot. Models are small and this runs once.
     let owners: Vec<Model> = app.models.clone();

@@ -1,0 +1,30 @@
+//! `Turbo::Native::Navigation`, on CRuby.
+
+use super::turbo_native_contract as contract;
+
+#[test]
+fn a_native_app_is_sent_to_its_page_and_a_browser_is_redirected() {
+    contract::overlay().run_test(contract::TEST).assert_passes();
+}
+
+/// Its own `turbo_native_app?` is not the gem's.
+#[test]
+fn an_apps_own_predicate_is_kept() {
+    contract::overlay()
+        .edit(
+            "app/controllers/application_controller.rb",
+            "class ApplicationController < ActionController::Base\n",
+            "class ApplicationController < ActionController::Base\n  helper_method :turbo_native_app?\n\n  def turbo_native_app?\n    params[:id] == \"3\"\n  end\n\n",
+        )
+        .write(
+            "test/controllers/own_predicate_controller_test.rb",
+            "require \"test_helper\"\n\nclass OwnPredicateControllerTest < ActionDispatch::IntegrationTest\n  test \"own\" do\n    get tray_url(id: 3)\n    assert_match(/native 3 in a browser/, response.body)\n  end\nend\n",
+        )
+        .run_test("test/controllers/own_predicate_controller_test.rb")
+        .assert_passes();
+}
+
+#[test]
+fn a_refresh_carries_the_id_of_the_request_that_caused_it() {
+    contract::refreshes().run_test(contract::REFRESH_TEST).assert_passes();
+}

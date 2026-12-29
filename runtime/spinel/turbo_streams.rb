@@ -63,6 +63,10 @@ require_relative "action_cable"
 require_relative "broadcasts"
 
 module Turbo
+  # The namespace of `ingest::turbo_native`'s pages.
+  module Native
+  end
+
   # What a class includes: on Spinel its calls are written out (`lower::broadcast_calls::records`), so it holds none.
   module Broadcastable
   end
@@ -215,6 +219,30 @@ module Turbo
 
   SIGNED_STREAM_VERIFIER = SignedStreamVerifier.new
 
+  # The id the browser gave the request being served, so that it skips the refresh its own change causes: turbo-rails'
+  # `Turbo::RequestIdTracking`, read where it is asked for instead of set around every action.
+  def self.current_request_id
+    given = Thread.current[:turbo_request_id]
+    return given unless given.nil?
+    # A test's own code, between its requests: `Current` still holds the last.
+    return nil if Thread.current[:turbo_request_over] == true
+    request = ActionController::Current.request
+    return nil if request.nil?
+    request.headers["X-Turbo-Request-Id"]
+  end
+
+  def self.current_request_id=(request_id)
+    Thread.current[:turbo_request_id] = request_id
+  end
+
+  def self.with_request_id(request_id)
+    before = Thread.current[:turbo_request_id]
+    Thread.current[:turbo_request_id] = request_id
+    yield
+  ensure
+    Thread.current[:turbo_request_id] = before
+  end
+
   def self.signed_stream_verifier
     SIGNED_STREAM_VERIFIER
   end
@@ -328,17 +356,9 @@ module Turbo
     # calls this directly (an auction house's `Broadcasts.refresh(*s)`),
     # so the name is built here, by the one runtime spelling.
     #
-    # NOT YET: the `request-id` attribute. turbo-rails stamps the refresh
-    # with the id of the request that caused it (`Turbo.current_request
-    # _id`, from the `X-Turbo-Request-Id` header), so the browser that
-    # made the change skips the refresh it already has. Without it that
-    # browser refetches its page once more; every other subscriber sees
-    # exactly what Rails sends.
-    #
     # `**attributes` is turbo-rails' signature, and it is here so a
     # caller's `request_id:` (or any attribute) binds to it rather than
-    # landing in `streamables` as a Hash and renaming the stream. The
-    # attributes are not yet written onto the element, the gap above.
+    # landing in `streamables` as a Hash and renaming the stream.
     def self._rh_turbo_attributes_html(attrs)
       return "" if attrs.nil?
       return attrs if attrs.is_a?(String)
@@ -402,11 +422,15 @@ module Turbo
         streamable.nil? || streamable == false || (streamable.is_a?(String) && streamable.strip.empty?)
       end
       return nil if parts.empty?
-      attr_str = _rh_turbo_attributes_html(attributes)
+      request_id = attributes.key?(:request_id) ? attributes[:request_id] : Turbo.current_request_id
+      named = request_id.nil? || request_id == false || request_id.to_s.strip.empty? ? "" : %( request-id="#{ActionView::ViewHelpers.html_escape(request_id.to_s)}")
+      attr_str = named + _rh_turbo_attributes_html(attributes.reject { |key, _| key == :request_id })
       Broadcasts.record(action: :refresh, stream: Turbo::Streams::StreamName.stream_name_from(parts), target: "", html: "", attributes: attr_str)
     end
 
     def self.broadcast_refresh_later_to(*streamables, **attributes)
+      # Not as the job runs, where no request is being served.
+      attributes = { request_id: Turbo.current_request_id }.merge(attributes)
       if defined?(ActiveJob) && ActiveJob.enqueue_only
         ActiveJob.record_performed("Turbo::Streams::BroadcastStreamJob")
         ActiveJob.hold_at("Turbo::Streams::BroadcastStreamJob", 0.0, -> { broadcast_refresh_to(*streamables, **attributes) })

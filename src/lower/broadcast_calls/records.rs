@@ -131,6 +131,47 @@ pub(super) fn apply(app: &mut App) -> Vec<Diagnostic> {
     left
 }
 
+/// The calls a strict target has no method for: all but the five its models' own bodies are rewritten from.
+pub(super) fn unanswered(app: &App, target: crate::project::BuildTarget) -> Vec<Diagnostic> {
+    if !mentions_broadcast(app) {
+        return Vec::new();
+    }
+    let kinds: HashMap<&str, Kind> = app.models.iter().map(|m| (m.name.0.as_str(), Kind::of_model(m))).collect();
+    let own = own_methods(app);
+    let mut out = Vec::new();
+    let mut visit = |body: &Expr, owner: bool| unanswered_in(body, owner, &kinds, &own, target, &mut out);
+    app.models.iter().flat_map(|m| m.methods()).for_each(|m| visit(&m.body, m.receiver == MethodReceiver::Instance));
+    app.library_classes.iter().flat_map(|c| c.methods()).for_each(|m| visit(&m.body, false));
+    app.controllers.iter().flat_map(|c| c.actions()).for_each(|a| visit(&a.body, false));
+    out
+}
+
+fn unanswered_in(
+    e: &Expr, owner: bool, kinds: &HashMap<&str, Kind>, own: &crate::det::HashSet<Symbol>, target: crate::project::BuildTarget, out: &mut Vec<Diagnostic>,
+) {
+    const REWRITTEN: [&str; 5] = ["broadcast_append_to", "broadcast_prepend_to", "broadcast_replace_to", "broadcast_update_to", "broadcast_remove_to"];
+    if let ExprNode::Send { recv, method, .. } = &*e.node
+        && Call::named(method.as_str()).is_some()
+        && !REWRITTEN.contains(&method.as_str())
+        && !own.contains(method)
+    {
+        let record = match recv {
+            None => owner,
+            Some(r) if matches!(&*r.node, ExprNode::SelfRef) => owner,
+            Some(r) => matches!(r.ty.as_ref().map(Ty::peel_nilable), Some(Ty::Class { id, .. }) if kinds.contains_key(id.0.as_str())),
+        };
+        if record {
+            out.push(Diagnostic::unsupported(
+                e.span,
+                Some(Symbol::from(target.as_str())),
+                "broadcast",
+                format!("`{method}` of a record is answered only by the Ruby family's trees"),
+            ));
+        }
+    }
+    e.node.for_each_child(&mut |c| unanswered_in(c, owner, kinds, own, target, out));
+}
+
 fn keep_locals(app: &mut App, before: &HashMap<(String, String), Vec<String>>, after: &HashMap<(String, String), Vec<String>>) {
     let stems = crate::lower::view_to_library::PartialStems::of(&app.views);
     for view in &mut app.views {
