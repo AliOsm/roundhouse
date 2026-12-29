@@ -7308,7 +7308,11 @@ fn ruby_family_runtime_files(
     // Carry FactoryBot definition files (`test/factories/*.rb`, `spec/factories/*.rb`)
     // for the Ruby target so test suites that `include FactoryBot::Syntax::Methods`
     // can load their factories against the CRuby runtime.
+    let before_factories = files.len();
     carry_factory_files(fixture, &mut files)?;
+    if files.len() > before_factories {
+        declare_test_gems(&mut files, &["factory_bot"]);
+    }
 
     // Gem façades are SPINEL-ONLY: spinel AOT can't link the native
     // gems, so it ships loudly-raising stubs. On the ruby family the
@@ -15839,7 +15843,7 @@ fn apply_test_gem_wiring(files: &mut Vec<(String, String)>, lock: Option<&crate:
     // every understood `stub_request` chain to the slot by the time this
     // scan runs, so on the ruby family the slot's delegate is what reaches
     // the gem — and that is the demand.
-    const TEST_GEMS: [(Marker, &str, &str); 12] = [
+    const TEST_GEMS: [(Marker, &str, &str); 13] = [
         (Marker::AnyText(&["WebMock.", "WebMock::", "HttpStub."]), "webmock", "webmock/minitest"),
         // `MochaBridge.` is the lowering's own spelling of a chain it hands
         // back to the gem (`lower::mocha`), and the paren-less forms are
@@ -15867,6 +15871,9 @@ fn apply_test_gem_wiring(files: &mut Vec<(String, String)>, lock: Option<&crate:
         (Marker::Constant("Marcel"), "marcel", "marcel"),
         (Marker::Constant("Net::SSH"), "net-ssh", "net/ssh"),
         (Marker::Constant("Ed25519"), "ed25519", "ed25519"),
+        // Not required here: `test_support_cruby.rb` loads it, keeping its Active Support out, and reads
+        // `RH_FACTORY_BOT` as "a test class includes the gem's module itself".
+        (Marker::Constant("FactoryBot"), "factory_bot", ""),
     ];
 
     let mut needed: Vec<(&str, &str)> = Vec::new();
@@ -15883,6 +15890,7 @@ fn apply_test_gem_wiring(files: &mut Vec<(String, String)>, lock: Option<&crate:
                 // for every app, and the blog fixture (which has no such
                 // gem) stopped loading at all.
                 && p != "test/test_helper.rb"
+                && p != "test/test_support_cruby.rb"
                 && match marker {
                     Marker::Constant(konst) => names_constant(c, konst),
                     Marker::AnyText(needles) => needles.iter().any(|n| c.contains(n)),
@@ -15909,7 +15917,7 @@ fn apply_test_gem_wiring(files: &mut Vec<(String, String)>, lock: Option<&crate:
     // app put it.
     if let Some((_, helper)) = files.iter_mut().find(|(p, _)| p == "test/test_helper.rb") {
         for (gem, entry) in &needed {
-            let line = format!("require {entry:?}");
+            let line = if entry.is_empty() { "RH_FACTORY_BOT = true".to_string() } else { format!("require {entry:?}") };
             if helper.contains(&line) {
                 continue;
             }
@@ -15942,6 +15950,22 @@ fn apply_test_gem_wiring(files: &mut Vec<(String, String)>, lock: Option<&crate:
             patch_webmock_api_include(helper);
         }
     }
+    let mut declared: Vec<&str> = needed.iter().map(|(gem, _)| *gem).collect();
+    for (gem, companions) in LOCKED_COMPANIONS {
+        if !declared.contains(gem) {
+            continue;
+        }
+        for companion in *companions {
+            if !declared.contains(companion) && lock.is_some_and(|l| l.has(companion)) {
+                declared.push(companion);
+            }
+        }
+    }
+    declare_test_gems(files, &declared);
+}
+
+/// The emitted Gemfile's `group :test`, with each of `gems` it does not name yet.
+fn declare_test_gems(files: &mut Vec<(String, String)>, gems: &[&str]) {
     // Declared as well as required: a tree whose tests load a gem its
     // Gemfile does not name is a tree that only runs where the gem
     // happens to be installed, which is exactly how three ambient
@@ -15955,18 +15979,7 @@ fn apply_test_gem_wiring(files: &mut Vec<(String, String)>, lock: Option<&crate:
              # tree runs where the gems are NOT already installed.\n\
              group :test do\n",
         );
-        let mut declared: Vec<&str> = needed.iter().map(|(gem, _)| *gem).collect();
-        for (gem, companions) in LOCKED_COMPANIONS {
-            if !declared.contains(gem) {
-                continue;
-            }
-            for companion in *companions {
-                if !declared.contains(companion) && lock.is_some_and(|l| l.has(companion)) {
-                    declared.push(companion);
-                }
-            }
-        }
-        for gem in &declared {
+        for gem in gems {
             if gemfile.contains(&format!("gem {gem:?}")) {
                 continue;
             }
@@ -21009,7 +21022,7 @@ fn walk_ruby(
 }
 
 /// Copy `.rb` FactoryBot definition files from `test/factories/` and
-/// `spec/factories/` for the Ruby target. Rejects hidden entries and symlinks,
+/// `spec/factories/`, and `test/factories.rb` / `spec/factories.rb`, for the Ruby target. Rejects hidden entries and symlinks,
 /// and enforces canonical containment inside `fixture`. Secret data-filename
 /// filtering is intentionally not applied because these are Ruby code files
 /// (e.g. `test/factories/api_tokens.rb`), not raw data/credential assets.
@@ -21049,6 +21062,15 @@ fn carry_factory_files(fixture: &Path, out: &mut Vec<(String, String)>) -> Resul
     }
 
     let Ok(canon_fixture) = fs::canonicalize(fixture) else { return Ok(()) };
+    for single in ["test/factories.rb", "spec/factories.rb"] {
+        let path = fixture.join(single);
+        if fs::symlink_metadata(&path).is_ok_and(|m| m.is_file())
+            && fs::canonicalize(&path).is_ok_and(|p| p.starts_with(&canon_fixture))
+            && let Ok(text) = fs::read_to_string(&path)
+        {
+            out.push((single.to_string(), text));
+        }
+    }
     for (src_rel, dst_prefix) in [
         ("test/factories", "test/factories/"),
         ("spec/factories", "spec/factories/"),

@@ -220,7 +220,9 @@ the file alone, unrequired, registers nothing, as in RSpec), and the
 form:
 
 - in `RSpec.configure`: `before` and `after` hooks (also `prepend_` and
-  `append_`), `include` of a module a support file defines,
+  `append_`), `include` of a module a support file defines or of
+  `FactoryBot::Syntax::Methods` (Ruby and JRuby, which run the gem over
+  `spec/factories/` or `spec/factories.rb`; refused on other targets),
   `infer_spec_type_from_file_location!`, and settings that change no
   verdict (fixture paths, ordering, backtraces, formatters, the
   transaction mode);
@@ -252,7 +254,7 @@ Anything else is refused by name: `roundhouse check` reports it, and
 that need it. Not read yet: `spy`, `instance_spy`, `class_spy` and
 `object_double`, shared examples and contexts,
 `around` hooks, `before(:all)` and `before(:suite)`, and modules from
-gems (`config.include FactoryBot::Syntax::Methods`),
+other gems (`config.include Capybara::DSL`),
 `config.define_derived_metadata`, and a shared context that its own
 metadata includes (`RSpec.shared_context "setup", type: :service`, unless
 `shared_context_metadata_behavior` is `:apply_to_host_groups`).
