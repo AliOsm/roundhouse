@@ -164,6 +164,7 @@ module ActionView
     }.freeze
 
     def self.form_field_name(model_name, field_str, multiple: false)
+      field_str = field_str.delete_suffix("?")
       base = model_name.empty? ? field_str : "#{model_name}[#{field_str}]"
       multiple ? "#{base}[]" : base
     end

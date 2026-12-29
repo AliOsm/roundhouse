@@ -56,6 +56,11 @@ pub const PAGE: &str = r##"<%= form_with(model: @loan, url: "/loans") do |form| 
 <p><%= form.radio_button part, "v", checked: true %></p>
 <% end %>
 <p><%= form.check_box nil, name: "q[r]", checked: true %></p>
+<% named = "reader1_id" %>
+<p><%= form.collection_select named, @shelves, :id, :name %></p>
+<p><%= form.text_field "late?".to_s, value: "v" %></p>
+<p><%= form.label :desk, nil %></p>
+<p><%= form.label named, nil %></p>
 <% end %>
 "##;
 
@@ -100,4 +105,8 @@ const WANT: &str = r##"      <p><label for="loan_reader1_id">Reader 1</label></p
       <p><input type="password" name="loan[a&amp;b]" id="loan_a&amp;b" /></p>
       <p><input type="radio" value="v" checked="checked" name="loan[a&amp;b]" id="loan_a&amp;b_v" /></p>
       <p><input name="q[r]" type="hidden" value="0" autocomplete="off" /><input name="q[r]" type="checkbox" value="1" checked="checked" id="loan_" /></p>
+      <p><select name="loan[reader1_id]" id="loan_reader1_id"><option value="1">a&lt;b</option><option selected="selected" value="2">c</option></select></p>
+      <p><input value="v" type="text" name="loan[late]" id="loan_late" /></p>
+      <p><label for="loan_desk">Desk</label></p>
+      <p><label for="loan_reader1_id">Reader1</label></p>
 "##;

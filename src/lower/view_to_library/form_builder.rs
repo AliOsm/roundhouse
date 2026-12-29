@@ -4910,6 +4910,8 @@ fn emit_label(
     let Some(field_sym) = field_symbol(field) else {
         return vec![accumulator_append_call(lit_str(String::new()), ctx)];
     };
+    // A nil text is none.
+    let text = text.filter(|text| !matches!(&*text.node, ExprNode::Lit { value: Literal::Nil }));
     let mut parts = vec![InterpPart::Text { value: "<label".to_string() }];
     // `value:` names the radio button or check box of that value, and is no attribute of the label's.
     let of_value = opt_value(opts, "value");
@@ -5996,7 +5998,10 @@ fn reads_marked(e: &Expr) -> bool {
 /// A field that reads nothing of the record takes its name when the page renders. One that does is a choice between the
 /// columns the name can be, each read as its own type.
 fn emit_field_named_at_render(field: &Expr, texted: bool, binding: &FormBuilderBinding, ctx: &ViewCtx, write: impl Fn(Expr) -> Vec<Expr>) -> Vec<Expr> {
-    let local = Symbol::from("rh_field_name");
+    // Not one name for all: a field written inside another's options would take the outer one's place.
+    let seq = ctx.temp_seq.get();
+    ctx.temp_seq.set(seq + 1);
+    let local = Symbol::from(format!("rh_field_name_{seq}"));
     let var = || Expr::new(Span::synthetic(), ExprNode::Var { id: VarId(0), name: local.clone() });
     let assign = |name: &Symbol, value: Expr| Expr::new(
         Span::synthetic(),
@@ -6007,10 +6012,12 @@ fn emit_field_named_at_render(field: &Expr, texted: bool, binding: &FormBuilderB
     if texted {
         let mut written = write(super::lit_sym(Symbol::from(FIELD_NAME_MARK)));
         if !written.iter().any(reads_marked) {
-            let escaped = Symbol::from("rh_field_attr");
+            let escaped = Symbol::from(format!("rh_field_attr_{seq}"));
             let attr = Expr::new(Span::synthetic(), ExprNode::Var { id: VarId(0), name: escaped.clone() });
             written.iter_mut().for_each(|statement| mark_text(statement, FIELD_NAME_MARK, &var(), &attr));
-            let mut out = vec![bind, assign(&escaped, view_helpers_call("html_escape", vec![var()]))];
+            // `Tags::Base#sanitized_method_name`.
+            let shown = send(Some(var()), "delete_suffix", vec![lit_str("?".to_string())], None, true);
+            let mut out = vec![bind, assign(&escaped, view_helpers_call("html_escape", vec![shown]))];
             out.extend(written);
             return out;
         }
