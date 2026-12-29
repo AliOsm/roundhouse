@@ -32,7 +32,7 @@ class Fields
 end
 "#;
     let classes = parse_library_with_rbs(source, rbs, "fields.rb").unwrap();
-    let rs = emit_runtime_module(&classes[0].methods).unwrap();
+    let rs = emit_runtime_module(&classes[0].methods().cloned().collect::<Vec<_>>()).unwrap();
     assert_eq!(rs.matches("crate::param_value::length(").count(), 4, "{rs}");
     assert!(rs.contains("crate::param_value::is_empty("), "{rs}");
 }

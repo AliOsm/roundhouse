@@ -177,7 +177,7 @@ fn spell_static_splats(app: &mut crate::App, resolver: &crate::analyze::ConstRes
             app.library_classes
                 .iter()
                 .filter(|c| c.name.0.as_str() == cls_name)
-                .flat_map(|c| c.methods.iter())
+                .flat_map(|c| c.methods())
                 .any(|m| m.receiver == MethodReceiver::Class && m.name.as_str() == "new")
         });
         if overrides_new {
@@ -222,7 +222,7 @@ fn spell_static_splats(app: &mut crate::App, resolver: &crate::analyze::ConstRes
             app.library_classes
                 .iter()
                 .filter(|c| c.name.0.as_str() == cls_name)
-                .flat_map(|c| c.methods.iter())
+                .flat_map(|c| c.methods())
                 .filter(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == "initialize")
                 .all(|m| init_leaves_keys_empty(&m.body))
         });
@@ -233,7 +233,7 @@ fn spell_static_splats(app: &mut crate::App, resolver: &crate::analyze::ConstRes
             app.library_classes
                 .iter()
                 .filter(|c| c.name.0.as_str() == cls_name)
-                .flat_map(|c| c.methods.iter())
+                .flat_map(|c| c.methods())
                 .any(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == method_name)
         })
     }
@@ -372,7 +372,7 @@ fn spell_static_splats(app: &mut crate::App, resolver: &crate::analyze::ConstRes
                 }
                 let name = path.iter().map(|p| p.as_str()).filter(|p| !p.is_empty()).collect::<Vec<_>>().join("::");
                 let mut bodies = app.library_classes.iter().filter(|c| c.name.0.as_str() == name).flat_map(|c| {
-                    c.methods.iter().filter(|m| m.receiver == crate::dialect::MethodReceiver::Class && &m.name == reader)
+                    c.methods().filter(|m| m.receiver == crate::dialect::MethodReceiver::Class && &m.name == reader)
                 });
                 let method = bodies.next()?;
                 // Not one of several definitions: which one answers depends on load order.
@@ -400,7 +400,7 @@ fn spell_static_splats(app: &mut crate::App, resolver: &crate::analyze::ConstRes
         let ExprNode::Const { path } = &*owner.node else { return None };
         let name = path.iter().map(|p| p.as_str()).filter(|p| !p.is_empty()).collect::<Vec<_>>().join("::");
         let body = app.library_classes.iter().filter(|c| c.name.0.as_str() == name).find_map(|c| {
-            c.methods.iter().find(|m| m.receiver == crate::dialect::MethodReceiver::Class && &m.name == reader)
+            c.methods().find(|m| m.receiver == crate::dialect::MethodReceiver::Class && &m.name == reader)
         })?;
         let inert = match &*body.body.node {
             ExprNode::Hash { entries, .. } => entries.iter().all(|(_, v)| !calls_anything(v)),
@@ -455,7 +455,7 @@ fn lower_library_class_delegates(
         expr.node.for_each_child(&mut |child| found |= raises_no_method_error(child));
         found
     }
-    let methods: Vec<_> = app.library_classes.iter().flat_map(|class| class.methods.iter().map(move |method| (&class.name, method)))
+    let methods: Vec<_> = app.library_classes.iter().flat_map(|class| class.methods().map(move |method| (&class.name, method)))
         .chain(app.models.iter().flat_map(|model| model.methods().map(move |method| (&model.name, method)))).collect();
     let query_delegates: crate::det::HashSet<_> = app.library_classes.iter().filter(|class| class.calls().any(declarations::declares_query_override)).map(|class| &class.name)
         .chain(app.models.iter().filter(|model| model.body.iter().any(|item| matches!(item, crate::dialect::ModelBodyItem::Unknown { expr, .. } if declarations::declares_query_override(expr)))).map(|model| &model.name)).collect();
@@ -467,14 +467,14 @@ fn lower_library_class_delegates(
             let target = args.iter().find_map(|arg| match &*arg.node { ExprNode::Hash { entries, .. } => entries.iter().find_map(|(key, value)|
                 matches!(&*key.node, ExprNode::Lit { value: crate::expr::Literal::Sym { value } } if value.as_str() == "to").then_some(value)), _ => None });
             let target = target.and_then(|target| match &*target.node { ExprNode::Lit { value: crate::expr::Literal::Sym { value } } => Some(value.as_str()), ExprNode::Lit { value: crate::expr::Literal::Str { value } } => Some(value.as_str()), _ => None });
-            let known = target.and_then(|target| lc.methods.iter().rev().find(|method| method.receiver == MethodReceiver::Instance && method.name.as_str() == target))
+            let known = target.and_then(|target| lc.methods().rev().find(|method| method.receiver == MethodReceiver::Instance && method.name.as_str() == target))
                 .and_then(|method| delegate_target_class(&method.body, resolver));
             let owners = known.and_then(|name| {
                 let mut seen = ["Object", "Kernel", "BasicObject"].into_iter().map(|name| crate::ident::ClassId(crate::ident::Symbol::from(name))).collect::<crate::det::HashSet<_>>();
                 let mut pending = vec![name];
                 while let Some(name) = pending.pop() { if !seen.insert(name.clone()) { continue; }
                     for class in app.library_classes.iter().filter(|class| class.name == name) {
-                        if class.methods.iter().any(|method| method.receiver == MethodReceiver::Class && method.name.as_str() == "new") { return None; }
+                        if class.methods().any(|method| method.receiver == MethodReceiver::Class && method.name.as_str() == "new") { return None; }
                         for (parent, span) in class.include_entries().map(|include| (&include.module, &include.span)).chain(class.parent.iter().map(|parent| (parent, &class.parent_span))) {
                             // A pass's include has no source to resolve from; a module the app holds is followed by its name.
                             if span.is_synthetic() && app.library_classes.iter().any(|module| module.name == *parent) {
@@ -533,7 +533,7 @@ fn lower_library_class_delegates(
         }
     }
     for (i, methods) in generated {
-        app.library_classes[i].methods.extend(methods);
+        app.library_classes[i].add_methods(methods);
     }
 }
 
@@ -669,12 +669,13 @@ fn expand_delegates_with(
     // Enumerable calls `each` with a block, a call no source site of the class shows; a delegate replacing one of
     // Enumerable's own block-taking methods is called with one from outside the class (lobsters' `CommentVoteHydrator`
     // delegates `any?`, which the controller calls with a block).
-    let implicit_block: &[&str] = if enumerable { ENUMERABLE_BLOCK_METHODS } else { &[] };
+    // `each` and `map` whatever the class: jbuilder, for one, maps a collection that is no Enumerable.
+    let implicit_block: &[&str] = if enumerable { ENUMERABLE_BLOCK_METHODS } else { &["each", "map"] };
     let nil_errors = lc.data_define().is_some() || matches!(lc.origin, Some(crate::dialect::LibraryClassOrigin::DataFactory { .. }));
     let mut left: Vec<&Expr> = lc.calls().filter(|call| only(call)).collect();
     let methods = expand_delegates(
         &lc.name,
-        &lc.methods,
+        lc.methods(),
         &mut left,
         &[],
         &crate::det::HashSet::default(),
@@ -694,9 +695,9 @@ fn expand_delegates_with(
     methods
 }
 
-pub(super) fn expand_delegates<C: std::borrow::Borrow<Expr>>(
+pub(super) fn expand_delegates<'a, C: std::borrow::Borrow<Expr>>(
     name: &crate::ident::ClassId,
-    methods: &[MethodDef],
+    methods: impl Iterator<Item = &'a MethodDef> + Clone,
     unknown_calls: &mut Vec<C>,
     additional_method_bodies: &[Expr],
     blocked_names: &crate::det::HashSet<String>,
@@ -707,9 +708,10 @@ pub(super) fn expand_delegates<C: std::borrow::Borrow<Expr>>(
     implicit_block: &[&str],
     nil_errors: bool,
 ) -> Vec<MethodDef> {
-    let mut called_with_args = names_called_with_arguments(methods, additional_method_bodies);
+    let own: Vec<&MethodDef> = methods.clone().collect();
+    let mut called_with_args = names_called_with_arguments(methods.clone(), additional_method_bodies);
     let class_called_with_args =
-        names_called_with_arguments_for(methods, MethodReceiver::Class, &[]);
+        names_called_with_arguments_for(methods.clone(), MethodReceiver::Class, &[]);
     // Not over the class's own calls: one with arguments (`count(2)`) keeps the forwarder its arity gives.
     for name in implicit_block {
         if called_with_args.get(*name).is_some_and(|calls| calls.positional_arities.iter().any(|n| *n > 0)) {
@@ -720,7 +722,7 @@ pub(super) fn expand_delegates<C: std::borrow::Borrow<Expr>>(
         calls.has_block = true;
     }
     let mut eligibility = DelegateEligibility::new(
-        methods,
+        &own,
         &called_with_args,
         blocked_names,
         supported_target_methods,
@@ -746,7 +748,7 @@ pub(super) fn expand_delegates<C: std::borrow::Borrow<Expr>>(
     match parsed {
         Ok(classes) if diags.is_empty() => classes
             .into_iter()
-            .flat_map(|class| class.methods)
+            .flat_map(|class| class.into_methods())
             .map(|mut method| {
                 if let Some(delegate) = delegates.iter().find(|delegate| {
                     delegate.name == method.name.as_str()
@@ -829,9 +831,9 @@ fn operator_forwarder(t: &str, m: &str) -> Option<(&'static str, String)> {
     }
 }
 
-fn synthesized_source(
+fn synthesized_source<'a>(
     name: &crate::ident::ClassId,
-    methods: &[MethodDef],
+    methods: impl Iterator<Item = &'a MethodDef> + Clone,
     delegates: &[Delegation],
     nil_errors: bool,
 ) -> String {
@@ -841,7 +843,7 @@ fn synthesized_source(
         } else {
             MethodReceiver::Instance
         };
-        methods.iter().any(|method| {
+        methods.clone().any(|method| {
             method.receiver == expected_receiver
                 && method.name.as_str() == name
                 && method.name_span.file == declaration.file
@@ -872,7 +874,7 @@ fn synthesized_source(
             MethodReceiver::Instance
         };
         let written = d.all || nil_errors
-            && methods.iter().any(|method| {
+            && methods.clone().any(|method| {
                 method.receiver == expected_receiver
                     && method.kind == crate::dialect::AccessorKind::Method
                     && method.name.as_str() == d.target.as_str()
@@ -947,20 +949,21 @@ mod tests {
     /// catches Bug A (a setter `def` with no parameter and a bare
     /// `x.y=` call is two syntax errors, not zero).
     fn synthesized_methods(lc: &LibraryClass, delegates: &[Delegation]) -> Vec<MethodDef> {
-        let src = synthesized_source(&lc.name, &lc.methods, delegates, false);
+        let src = synthesized_source(&lc.name, lc.methods(), delegates, false);
         crate::ingest::ingest_library_classes(src.as_bytes(), "<test>")
             .unwrap_or_else(|e| panic!("synthesized source failed to parse: {e}\n{src}"))
             .into_iter()
-            .flat_map(|c| c.methods)
+            .flat_map(|c| c.into_methods())
             .collect()
     }
 
     fn take_delegate_decls(lc: &mut LibraryClass) -> Vec<Delegation> {
-        let called_with_args = names_called_with_arguments(&lc.methods, &[]);
+        let own: Vec<_> = lc.methods().collect();
+        let called_with_args = names_called_with_arguments(lc.methods(), &[]);
         let blocked_names = crate::det::HashSet::default();
         let no_targets = crate::det::HashSet::default();
         let mut eligibility =
-            DelegateEligibility::new(&lc.methods, &called_with_args, &blocked_names, None, &no_targets, &[]);
+            DelegateEligibility::new(&own, &called_with_args, &blocked_names, None, &no_targets, &[]);
         let mut calls: Vec<Expr> = lc.calls().cloned().collect();
         let delegates = take_delegate_decls_from_calls(&mut calls, &mut eligibility);
         lc.retain_calls(|call| calls.contains(call));
@@ -980,8 +983,7 @@ mod tests {
         let concern = &app.library_classes[0];
         assert!(
             concern
-                .methods
-                .iter()
+                .methods()
                 .any(|method| method.name.as_str() == "email"),
             "a module not used as a model concern retains ordinary delegate lowering"
         );
@@ -1007,8 +1009,7 @@ mod tests {
         let concern = &app.library_classes[0];
         assert!(
             concern
-                .methods
-                .iter()
+                .methods()
                 .all(|method| method.name.as_str() != "email")
         );
         assert_eq!(concern.calls().count(), 1);
@@ -1075,7 +1076,7 @@ mod tests {
         );
         let delegates = take_delegate_decls(&mut lc);
         assert_eq!(delegates.len(), 1);
-        let source = synthesized_source(&lc.name, &lc.methods, &delegates, false);
+        let source = synthesized_source(&lc.name, lc.methods(), &delegates, false);
         assert!(
             source.contains("second.title"),
             "later declaration should win:\n{source}"
@@ -1130,15 +1131,15 @@ mod tests {
             "class Rendering\n  def render_title\n    title(\"caption\")\n  end\nend\n",
         );
         let concern_bodies: Vec<_> = concern
-            .methods
-            .iter()
+            .methods()
             .map(|method| method.body.clone())
             .collect();
-        let called_with_args = names_called_with_arguments(&model.methods, &concern_bodies);
+        let own: Vec<_> = model.methods().collect();
+        let called_with_args = names_called_with_arguments(model.methods(), &concern_bodies);
         let blocked_names = crate::det::HashSet::default();
         let no_targets = crate::det::HashSet::default();
         let mut eligibility =
-            DelegateEligibility::new(&model.methods, &called_with_args, &blocked_names, None, &no_targets, &[]);
+            DelegateEligibility::new(&own, &called_with_args, &blocked_names, None, &no_targets, &[]);
         let mut calls: Vec<Expr> = model.calls().cloned().collect();
         let delegates = take_delegate_decls_from_calls(&mut calls, &mut eligibility);
         assert_eq!(delegates.len(), 1, "the concern's call forwards its argument");
@@ -1148,11 +1149,12 @@ mod tests {
     #[test]
     fn a_model_accessor_collision_is_left_unexpanded() {
         let mut model = library_class("class Post\n  delegate :title, to: :leaf\nend\n");
-        let called_with_args = names_called_with_arguments(&model.methods, &[]);
+        let own: Vec<_> = model.methods().collect();
+        let called_with_args = names_called_with_arguments(model.methods(), &[]);
         let blocked_names = ["title".to_string()].into_iter().collect();
         let no_targets = crate::det::HashSet::default();
         let mut eligibility =
-            DelegateEligibility::new(&model.methods, &called_with_args, &blocked_names, None, &no_targets, &[]);
+            DelegateEligibility::new(&own, &called_with_args, &blocked_names, None, &no_targets, &[]);
         let mut calls: Vec<Expr> = model.calls().cloned().collect();
         let delegates = take_delegate_decls_from_calls(&mut calls, &mut eligibility);
         assert!(
@@ -1228,7 +1230,7 @@ mod tests {
         let mut lc = library_class(
             "class Deprecation\n  attr_accessor :deprecator\n\n  delegate :behavior=, to: :deprecator\nend\n",
         );
-        lc.methods.push(MethodDef {
+        lc.add_method(MethodDef {
             visibility: crate::dialect::MethodVisibility::Public,
             unsupported_formals: None,
             has_anonymous_block: false,

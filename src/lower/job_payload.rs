@@ -188,10 +188,10 @@ pub fn plan_jobs(app: &App, jobs: &BTreeSet<String>, wrapped: &BTreeSet<String>)
     let mut plans = Vec::new();
     for name in wrapped {
         let Some(lc) = app.library_classes.iter().rev().find(|lc| lc.name.0.as_str() == name
-            && lc.methods.iter().any(|m| m.receiver == crate::dialect::MethodReceiver::Instance && m.name.as_str() == "perform")) else {
+            && lc.methods().any(|m| m.receiver == crate::dialect::MethodReceiver::Instance && m.name.as_str() == "perform")) else {
             continue;
         };
-        let Some(perform) = lc.methods.iter().find(|m| {
+        let Some(perform) = lc.methods().find(|m| {
             m.receiver == crate::dialect::MethodReceiver::Instance && m.name.as_str() == "perform"
         }) else {
             continue;
@@ -267,7 +267,7 @@ fn reads_itself(app: &App, lc: &LibraryClass) -> bool {
         at += 1;
     }
     let mut seen = app.library_classes.iter().filter(|c| names.contains(&c.name));
-    seen.any(|c| c.methods.iter().any(|m| READ.contains(&m.name.as_str()) || reads(&m.body)) || c.calls().any(reads))
+    seen.any(|c| c.methods().any(|m| READ.contains(&m.name.as_str()) || reads(&m.body)) || c.calls().any(reads))
 }
 
 /// One call site: the positional argument types, in order (`None` for an
@@ -360,7 +360,7 @@ fn unattributed_jobs(app: &App, jobs: &BTreeSet<String>) -> (BTreeSet<String>, V
         if !jobs.contains(lc.name.0.as_str()) {
             continue;
         }
-        for m in &lc.methods {
+        for m in lc.methods() {
             let mut hit = false;
             find_self_enqueues(&m.body, &mut hit);
             if hit {
@@ -1139,7 +1139,7 @@ pub fn apply_ruby(lcs: &mut [LibraryClass], app: &App) {
         // a scheduled payload job is reloaded and held to COMMIT as an
         // unscheduled one is.
         if plan.is_payload() {
-            if let Some(with) = lc.methods.iter_mut().find(|m| {
+            if let Some(with) = lc.methods_mut().find(|m| {
                 m.receiver == crate::dialect::MethodReceiver::Class && m.name.as_str() == "perform_later_with"
             }) {
                 let span = with.name_span;
@@ -1159,7 +1159,7 @@ pub fn apply_ruby(lcs: &mut [LibraryClass], app: &App) {
                 }
             }
         }
-        let Some(wrapper) = lc.methods.iter_mut().find(|m| {
+        let Some(wrapper) = lc.methods_mut().find(|m| {
             m.receiver == crate::dialect::MethodReceiver::Class && m.name.as_str() == "perform_later"
         }) else {
             continue;
@@ -1233,7 +1233,7 @@ fn fallback_spans(app: &App, plan: &JobPlan) -> Vec<crate::span::Span> {
     let mut spans = Vec::new();
     crate::lower::for_each_hook_body_ref(app, &mut |body| visit(body, &plan.job, None, &mut spans));
     for lc in &app.library_classes {
-        for m in &lc.methods { visit(&m.body, &plan.job, Some(lc.name.0.as_str()), &mut spans); }
+        for m in lc.methods() { visit(&m.body, &plan.job, Some(lc.name.0.as_str()), &mut spans); }
     }
     for (i, source) in app.sources.iter().enumerate().filter(|(_, s)| s.path.ends_with("config/recurring.yml")) {
         let mut parser = Parser::new_from_str(&source.text);

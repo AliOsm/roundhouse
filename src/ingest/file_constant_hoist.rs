@@ -151,7 +151,7 @@ fn class_sees_host_constants(
 /// constants, class-ivar seeds, and unknown class-body calls.
 fn class_reader_exprs(class: &LibraryClass) -> Vec<&Expr> {
     let mut out = Vec::new();
-    for method in &class.methods {
+    for method in class.methods() {
         out.push(&method.body);
         for param in &method.params {
             if let Some(default) = &param.default {

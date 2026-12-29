@@ -278,7 +278,7 @@ fn sequel_column_type(ty: &ColumnType) -> (&'static str, &'static str) {
         ColumnType::Binary => ("File", ""),
         // No 1:1 Sequel generic type; store as text.
         ColumnType::Json => ("String", ", text: true"),
-        ColumnType::Jsonb => ("String", ", text: true"),
+        ColumnType::Jsonb | ColumnType::Hstore => ("String", ", text: true"),
         ColumnType::Uuid => ("String", ", fixed: true, size: 36"),
         ColumnType::Interval => ("String", ", text: true"),
         ColumnType::Reference { .. } => ("Integer", ""),
@@ -2322,7 +2322,7 @@ mod tests {
             .split('/')
             .filter_map(|s| s.strip_prefix(':').map(|p| p.to_string()))
             .collect();
-        FlatRoute { span: crate::span::Span::synthetic(), undrawable: None, request_defaults: Vec::new(),
+        FlatRoute { span: crate::span::Span::synthetic(), undrawable: None, scope_options: Vec::new(), request_defaults: Vec::new(),
             method,
             source_path: path.to_string(),
             path: path.to_string(),

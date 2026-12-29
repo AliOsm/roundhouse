@@ -325,7 +325,7 @@ fn keyed_apart(app: &App, class: &ClassId, model: &crate::dialect::Model) -> boo
     };
     model.methods().any(names)
         || model.body.iter().any(|item| matches!(item, ModelBodyItem::Unknown { expr, .. } if constrains(expr)))
-        || app.library_classes.iter().filter(|lc| lc.name == *class || descends(app, class, &lc.name)).any(|lc| lc.methods.iter().any(names) || lc.calls().any(constrains))
+        || app.library_classes.iter().filter(|lc| lc.name == *class || descends(app, class, &lc.name)).any(|lc| lc.methods().any(names) || lc.calls().any(constrains))
 }
 
 /// Whether `class` has `ancestor` above it.
@@ -347,7 +347,7 @@ fn answered_apart(app: &App, class: &ClassId, name: &Symbol) -> bool {
     let writer = format!("{name}=");
     app.library_classes.iter().any(|lc| {
         (lc.is_module || lc.name == *class || descends(app, class, &lc.name) || descends(app, &lc.name, class))
-            && lc.methods.iter().any(|m| m.receiver == crate::dialect::MethodReceiver::Instance && (m.name == *name || m.name.as_str() == writer))
+            && lc.methods().any(|m| m.receiver == crate::dialect::MethodReceiver::Instance && (m.name == *name || m.name.as_str() == writer))
     })
 }
 
@@ -487,7 +487,7 @@ fn decline_shared_names(app: &App, placed: &mut [(usize, usize, Harvested)]) {
             // Not one the subclass, or a class under the same model, writes as a class method: that one answers there.
             let written = app.library_classes.iter().any(|lc| {
                 sti.get(&lc.name) == Some(&model.name)
-                    && lc.methods.iter().any(|m| m.receiver == crate::dialect::MethodReceiver::Class && m.name == name)
+                    && lc.methods().any(|m| m.receiver == crate::dialect::MethodReceiver::Class && m.name == name)
             });
             typed
                 && !written

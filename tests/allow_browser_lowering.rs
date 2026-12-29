@@ -105,3 +105,32 @@ fn the_generator_form_is_left_as_written_until_every_request_answers_user_agent(
     );
     assert!(!src.contains("BrowserBlocker"), "{src}");
 }
+
+#[test]
+fn default_fallback_calls_render_unsupported_browser() {
+    let src = emitted(
+        Some(
+            "module AllowBrowser\n  extend ActiveSupport::Concern\n\n  included do\n    allow_browser versions: :modern\n  end\nend\n",
+        ),
+        "class ApplicationController < ActionController::Base\n  include AllowBrowser\nend\n",
+    );
+    assert!(
+        src.contains("render_unsupported_browser"),
+        "default allow_browser fallback must call render_unsupported_browser:\n{src}"
+    );
+    assert!(
+        !src.contains("head(:not_acceptable)"),
+        "default allow_browser fallback must not bypass render_unsupported_browser:\n{src}"
+    );
+    let sessions = emitted_file(
+        Some(
+            "module AllowBrowser\n  extend ActiveSupport::Concern\n\n  included do\n    allow_browser versions: :modern\n  end\nend\n",
+        ),
+        "class ApplicationController < ActionController::Base\n  include AllowBrowser\nend\n",
+        "app/controllers/sessions_controller.rb",
+    );
+    assert!(
+        sessions.contains("allow_browser\n    return if self.performed?"),
+        "default allow_browser fallback must halt before_action chain after render_unsupported_browser:\n{sessions}"
+    );
+}

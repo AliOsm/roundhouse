@@ -149,7 +149,7 @@ pub(crate) fn bare_url_helper_receivers(app: &mut App, helpers: &crate::det::Has
         .iter()
         .filter(|lc| classes.contains(&lc.name.0))
         .filter(|lc| {
-            lc.methods.iter().any(|m| m.receiver == crate::dialect::MethodReceiver::Class && m.name.as_str() == "default_url_options")
+            lc.methods().any(|m| m.receiver == crate::dialect::MethodReceiver::Class && m.name.as_str() == "default_url_options")
         })
         .map(|lc| lc.name.0.clone())
         .collect();
@@ -530,7 +530,7 @@ pub(crate) fn classes_with_own_url_options(app: &App) -> crate::det::HashSet<cra
     };
     let mut out = crate::det::HashSet::default();
     for lc in &app.library_classes {
-        if owns(&lc.name, &lc.methods.iter().collect::<Vec<_>>()) {
+        if owns(&lc.name, &lc.methods().collect::<Vec<_>>()) {
             out.insert(lc.name.clone());
         }
     }
