@@ -818,11 +818,12 @@ pub fn parse_library_with_rbs(
 pub(crate) fn stamp_declared_ivars(body: &mut Expr, declared: &crate::det::HashMap<Symbol, Ty>) {
     if let ExprNode::Assign { target: crate::expr::LValue::Ivar { name }, value } = &mut *body.node
         && let Some(ty) = declared.get(name)
-        // Nil-only literals supply no evidence for a declared T? element.
+        // Neither [nil] nor [x] (x: T) infers the declared T? storage.
         && value.ty.as_ref().is_none_or(|t| t.mentions_unknown() || match (&*value.node, t, ty) {
             (ExprNode::Array { .. }, Ty::Array { elem }, Ty::Array { elem: target })
             | (ExprNode::Hash { .. }, Ty::Hash { value: elem, .. }, Ty::Hash { value: target, .. }) =>
-                **elem == Ty::Nil && target.contains_class_param() && target.peel_nilable() != target.as_ref(),
+                target.contains_class_param() && target.peel_nilable() != target.as_ref()
+                    && (**elem == Ty::Nil || elem.as_ref() == target.peel_nilable()),
             _ => false,
         })
     {

@@ -169,6 +169,7 @@ class {name}
   def maybe(k); @h[k]; end
   def explicit(k); return @h[k]; end
   def indirect(k); found = @h[k]; found; end
+  def prefixed(k); other = k; found = @h[other]; found; end
   def keep(k, fallback); found = @h[k]; fallback; end
   def nullable(value); {{"key" => value}}; end
   def plain(value); {{"key" => value}}; end
@@ -197,6 +198,7 @@ class {name}[{params}]
   def maybe: ({key} k) -> V?
   def explicit: ({key} k) -> V
   def indirect: ({key} k) -> V
+  def prefixed: ({key} k) -> V
   def keep: ({key} k, V fallback) -> V
   def nullable: (V value) -> Hash[String, V?]
   def plain: (V value) -> Hash[String, V]
@@ -216,6 +218,20 @@ end
     classes.extend(
         parse_library_with_rbs(
             br#"
+class Slots
+  def initialize(x); @x=x; @items=[x]; @labels={"x"=>x}; end
+  def items; @items; end
+  def labels; @labels; end
+  def copies(v); {"a"=>v, "b"=>v}; end
+  def values; [@x]; end
+  def count; self.class.count; end
+  def self.count; 42; end
+end
+class Table
+  def initialize(h); @h=h; end
+  def read(k); @h[k]; end
+  def self.fetch(k); Table.new({"a"=>42,"b"=>nil}).read(k); end
+end
 class ForwardBox
   def self.make(item); new(item); end
   def initialize(x); @x=x; end
@@ -235,6 +251,22 @@ class UseBox
 end
 "#,
             r#"
+class Slots[T]
+  @items: Array[T?]
+  @labels: Hash[String,T?]
+  def initialize: (T x) -> void
+  def items: () -> Array[T?]
+  def labels: () -> Hash[String,T?]
+  def copies: (T v) -> Hash[String,T]
+  def values: () -> Array[T]
+  def count: () -> Integer
+  def self.count: () -> Integer
+end
+class Table[V]
+  def initialize: (Hash[String,V] h) -> void
+  def read: (String k) -> V?
+  def self.fetch: (String k) -> Integer?
+end
 class ForwardBox[T]
   def self.make: (Integer item) -> instance
   def initialize: (T? x) -> void
@@ -634,6 +666,16 @@ end
 #[derive(Clone)]
 struct Article { id: i64 }
 fn main() {
+    let slots = Slots::new("x".to_owned());
+    assert_eq!(slots.items(), vec![Some("x".to_owned())]);
+    assert_eq!(slots.labels()["x"].as_deref(), Some("x"));
+    assert_eq!(slots.values(), vec!["x"]);
+    let copies = slots.copies("ok".to_owned());
+    assert_eq!(copies["a"], copies["b"]);
+    assert_eq!(slots.count(), 42);
+    assert_eq!(Table::fetch("a"), Some(42));
+    assert_eq!(Table::fetch("b"), None);
+    assert_eq!(Table::fetch("missing"), None);
     assert_eq!(Lookup::run(), 42);
     assert_eq!(Lookup::bare(), 43);
     assert_eq!(Tagged::run(), 42);
@@ -689,6 +731,7 @@ fn main() {
     assert_eq!(store.maybe(2), None);
     assert_eq!(store.explicit(1), "one");
     assert_eq!(store.indirect(1), "one");
+    assert_eq!(store.prefixed(1), "one");
     assert!(store.empty().is_empty());
     assert_eq!(store.guard(1, true), "one");
     assert_eq!(store.choose(2, 1, false), "one");
@@ -825,6 +868,13 @@ fun main() {
     check(probeFactory() == 42L)
     check(Bag(42L).items() == listOf(null))
     check(Bag(42L).map() == mapOf("x" to null))
+    val slots = Slots("x")
+    check(slots.items() == listOf("x"))
+    check(slots.labels()["x"] == "x")
+    check(slots.values() == listOf("x"))
+    check(slots.copies("ok") == mapOf("a" to "ok", "b" to "ok"))
+    check(slots.count() == 42L)
+    check(Table.fetch("a") == 42L && Table.fetch("b") == null && Table.fetch("missing") == null)
     check(Lookup.run() == 42L)
     check(Lookup.bare() == 43L)
     check(Tagged.run() == 42L)
@@ -866,6 +916,7 @@ fun main() {
     check(store.maybe(2L) == null)
     check(store.explicit(1L) == "one")
     check(store.indirect(1L) == "one")
+    check(store.prefixed(1L) == "one")
     check(store.empty().isEmpty())
     check(store.guard(1L, true) == "one")
     check(store.guard(1L, false) == "one")
@@ -1369,6 +1420,20 @@ end
     assert_eq!(print_ty(body("read")), "String?");
     assert_eq!(classes[2].methods[0].body.ty, Some(Ty::Int));
     assert_eq!(classes[2].methods[1].body.ty, Some(Ty::Untyped));
+}
+
+#[test]
+fn generic_class_storage_never_aliases_an_instance_field() {
+    let classes = parse_library_with_rbs(
+        b"class Slot\n def initialize(x); @x=x; end\n def self.save(x); @x=x; end\n def self.last; @x; end\nend",
+        "class Slot[T]\n @x: T\n self.@x: String?\n def initialize: (T x) -> void\n def self.save: (String x) -> void\n def self.last: () -> String?\nend",
+        "slot.rb",
+    ).unwrap();
+    assert!(rust::emit_library_classes(&classes).unwrap_err().contains("class instance variable"));
+    let (_, diagnostics) = roundhouse::emit::diagnostics::scope(|| {
+        kotlin::emit_library_class_result(&classes[0]).unwrap()
+    });
+    assert!(format!("{diagnostics:?}").contains("generic class storage"));
 }
 
 #[test]

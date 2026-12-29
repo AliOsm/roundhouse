@@ -155,7 +155,13 @@ fn emit_object_body_ivars(
 }
 
 pub fn emit_library_class(lc: &LibraryClass) -> String {
-    let lc = &*lc.for_typed_emit();
+    let class = match lc.for_typed_emit() {
+        Ok(class) => class,
+        Err(detail) => return crate::emit::diagnostics::report_unsupported(
+            crate::span::Span::synthetic(), "kotlin", "generic class storage", detail,
+        ),
+    };
+    let lc = &*class;
     mixed_ivars::enter(lc);
     let name = lc.name.0.as_str();
     let class_name = type_name(name);

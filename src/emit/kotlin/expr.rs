@@ -1414,6 +1414,11 @@ fn emit_if_return_value(cond: &Expr, then_branch: &Expr, else_branch: &Expr) -> 
 }
 
 fn emit_array(elements: &[Expr], e: &Expr) -> String {
+    if let Some(ty @ crate::ty::Ty::Array { .. }) = &e.ty
+        && ty.contains_class_param()
+    {
+        return emit_generic_literal(e, ty);
+    }
     if elements.is_empty() {
         // Use the annotated element type when present, else Any?.
         if let Some(crate::ty::Ty::Array { elem }) = e.ty.as_ref() {
@@ -1927,6 +1932,11 @@ fn emit_send(
                 && a2.is_empty()
                 && matches!(&*inner.node, ExprNode::SelfRef)
             {
+                // An instance method can shadow its companion counterpart.
+                let class = CURRENT_CLASS.with(|c| c.borrow().clone());
+                if CLASS_ARITY.with(|m| m.borrow().contains_key(&class)) {
+                    return format!("{class}.{}({})", camel(method), args_s.join(", "));
+                }
                 return format!("{}({})", camel(method), args_s.join(", "));
             }
         }

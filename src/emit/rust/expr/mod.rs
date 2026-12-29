@@ -1268,9 +1268,20 @@ fn emit_expr_inner(e: &Expr) -> String {
             // receiver-type's method actually accepts a closure is
             // a per-target concern; the emit shape is right and the
             // type-checker surfaces mismatches when present.
-            match block.as_ref() {
+            let call = match block.as_ref() {
                 None => base,
                 Some(b) => attach_block(&base, b),
+            };
+            // Substituting V = Option<T> into a method returning V? gives
+            // two Rust options. Ruby has a single nil at the call boundary.
+            if let Some(ty) = &e.ty
+                && util::is_option_ty(ty) && util::is_option_ty(util::peel_nil(ty))
+                && matches!(recv.as_ref().and_then(|r| r.ty.as_ref()).map(crate::ty::Ty::peel_nilable),
+                    Some(crate::ty::Ty::Class { args, .. }) if args.iter().any(util::is_option_ty))
+            {
+                format!("{call}.flatten()")
+            } else {
+                call
             }
         }
         ExprNode::Lambda { params, block_param: _, body, .. } => {

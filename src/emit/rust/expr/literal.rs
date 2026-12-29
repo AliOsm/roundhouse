@@ -193,6 +193,15 @@ pub(super) fn emit_array(elements: &[Expr], ty: Option<&crate::ty::Ty>) -> Strin
     } else {
         None
     };
+    let inferred = match ty {
+        Some(crate::ty::Ty::Array { elem }) => Some(elem.as_ref()),
+        _ => None,
+    };
+    if let Some(elem) = return_elem_ty.as_ref().or(inferred)
+        && elem.contains_class_param()
+    {
+        return emit_owned_array(elements, ty, elem);
+    }
     render_array(elements, ty, return_elem_ty, &emit_expr)
 }
 

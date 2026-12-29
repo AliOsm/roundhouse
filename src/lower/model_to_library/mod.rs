@@ -291,28 +291,51 @@ impl LibraryClass {
     /// Keep RBS `instance` late-bound during analysis. For a factory whose
     /// only exit is new(...), use the constructor's inferred arguments in
     /// the emitted declaration and the registry used by model callers.
-    pub(crate) fn for_typed_emit(&self) -> std::borrow::Cow<'_, Self> {
+    pub(crate) fn for_typed_emit(&self) -> Result<std::borrow::Cow<'_, Self>, String> {
+        // Singleton storage belongs to the class object, never to the
+        // instance struct. Neither typed emitter has that storage yet.
+        fn class_storage(e: &Expr) -> bool {
+            if matches!(&*e.node, ExprNode::Ivar { .. }) || writes_class_ivar(e) {
+                return true;
+            }
+            let mut found = false;
+            e.node.for_each_child(&mut |child| found |= class_storage(child));
+            found
+        }
+        if self.class_params().is_some()
+            && let Some(m) = self.methods.iter().find(|m| m.receiver == MethodReceiver::Class && class_storage(&m.body))
+        {
+            return Err(format!("{}.{} uses a class instance variable in a generic class", self.name.0, m.name));
+        }
         let mut class = self.resolve_factories(&|_| false);
-        // Keep the lookup in return position when its only consumer is an
-        // immediately returned local. This preserves a stored nil distinct
-        // from a missing key on targets that implement a required lookup.
+        // Keep the destination type on a generic lookup or literal passed
+        // through a final local. Preserve earlier statements and their effects.
         for (index, method) in self.methods.iter().enumerate() {
             if let ExprNode::Seq { exprs } = &*method.body.node
-                && let [assignment, tail] = exprs.as_slice()
+                && let [prefix @ .., assignment, tail] = exprs.as_slice()
                 // Ordinary locals can share the placeholder VarId(0).
                 && let ExprNode::Assign { target: crate::expr::LValue::Var { id, name }, value } = &*assignment.node
                 && let ExprNode::Var { id: read, name: returned } = &*tail.node
                 && id == read && name == returned
-                && let ExprNode::Send { recv: Some(map), method: name, .. } = &*value.node
-                && name.as_str() == "[]"
-                && let Some(Ty::Hash { key, value: item }) = map.ty.as_ref().map(Ty::peel_nilable)
-                && (key.contains_class_param() || item.contains_class_param())
-                && matches!(&method.signature, Some(Ty::Fn(sig)) if sig.ret.as_ref() == item.as_ref())
+                && let Some(Ty::Fn(sig)) = &method.signature
+                && match &*value.node {
+                    ExprNode::Send { recv: Some(map), method, .. } if method.as_str() == "[]" =>
+                        matches!(map.ty.as_ref().map(Ty::peel_nilable), Some(Ty::Hash { key, value })
+                            if (key.contains_class_param() || value.contains_class_param()) && sig.ret == *value),
+                    ExprNode::Hash { .. } | ExprNode::Array { .. } => sig.ret.contains_class_param(),
+                    _ => false,
+                }
             {
-                class.to_mut().methods[index].body = value.clone();
+                let body = &mut class.to_mut().methods[index].body;
+                if prefix.is_empty() {
+                    *body = value.clone();
+                } else if let ExprNode::Seq { exprs } = &mut *body.node {
+                    exprs.truncate(prefix.len());
+                    exprs.push(value.clone());
+                }
             }
         }
-        class
+        Ok(class)
     }
 
     fn resolve_factories(&self, pending: &dyn Fn(&Ty) -> bool) -> std::borrow::Cow<'_, Self> {

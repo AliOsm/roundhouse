@@ -29,6 +29,7 @@ pub use runtime_method::emit_method;
 pub fn emit_library_classes(classes: &[crate::dialect::LibraryClass]) -> Result<String, String> {
     let mut classes = classes.to_vec();
     crate::analyze::mutates_self::propagate(&mut classes);
+    decide::decide_classes(&mut classes);
     let ctx = collect_global_class_methods(&[], None, None, &[], &[], &[], &classes);
     expr::with_emit_ctx(ctx, || {
         classes.iter().map(library::emit_library_class).collect()
