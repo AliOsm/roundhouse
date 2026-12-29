@@ -1469,13 +1469,37 @@ end
 
 #[test]
 fn rust_rejects_nil_checks_after_writing_an_unconstrained_parameter() {
-    let classes = parse_library_with_rbs(
-        b"class Slot\n def initialize; @x=nil; end\n def put(x); @x=x; end\n def choose(d); @x.nil? ? d : @x; end\nend",
-        "class Slot[T]\n @x: T?\n def initialize: () -> void\n def put: (T x) -> void\n def choose: (T d) -> T\nend",
-        "slot.rb",
-    ).unwrap();
-    let error = rust::emit_library_classes(&classes).unwrap_err();
-    assert!(error.contains("@x.nil?") && error.contains("T?"), "{error}");
+    for (writer, sig) in [
+        ("def put(x); @x=x; end", "def put: (T x) -> void"),
+        ("def put(x,y); x=y; @x=x; end", "def put: (T? x, T y) -> void"),
+        ("def put(x,y); x=x.nil? ? y : x; @x=x; end", "def put: (T? x, T y) -> void"),
+        ("def put(x,items); items.each { |x| @x=x }; end", "def put: (Integer? x, Array[T] items) -> void"),
+    ] {
+        let classes = parse_library_with_rbs(
+            format!("class Slot\n def initialize; @x=nil; end\n {writer}\n def choose(d); @x.nil? ? d : @x; end\nend").as_bytes(),
+            &format!("class Slot[T]\n @x: T?\n def initialize: () -> void\n {sig}\n def choose: (T d) -> T\nend"),
+            "slot.rb",
+        ).unwrap();
+        let error = rust::emit_library_classes(&classes).unwrap_err();
+        assert!(error.contains("@x.nil?") && error.contains("T?"), "{writer}: {error}");
+    }
+}
+
+#[test]
+fn rust_rejects_wrapping_a_bare_parameter_before_a_nullable_writer_guard() {
+    for (source, signature) in [
+        ("def relay(x); put(x); end\nend", "def relay: (T x) -> void\nend"),
+        ("end\nclass Caller\n def initialize(s); @s=s; end\n def relay(x); @s.put(x); end\nend",
+         "end\nclass Caller[T]\n def initialize: (Slot[T] s) -> void\n def relay: (T x) -> void\nend"),
+    ] {
+        let classes = parse_library_with_rbs(
+            format!("class Slot\n def initialize; @x=nil; end\n def put(v); return if v.nil?; @x=v; end\n def choose(d); @x.nil? ? d : @x; end\n {source}").as_bytes(),
+            &format!("class Slot[T]\n @x: T?\n def initialize: () -> void\n def put: (T? v) -> void\n def choose: (T d) -> T\n {signature}"),
+            "slot.rb",
+        ).unwrap();
+        let error = rust::emit_library_classes(&classes).unwrap_err();
+        assert!(error.contains("Slot#put") && error.contains("T?"), "{error}");
+    }
 }
 
 #[test]

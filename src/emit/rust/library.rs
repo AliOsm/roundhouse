@@ -619,31 +619,59 @@ pub(super) fn hash_parameters<'a>(
 /// assigning a T would store a nullable caller's None as Some(None).
 fn check_generic_nil_tests(class: &LibraryClass) -> Result<(), String> {
     use crate::ident::Symbol;
-    fn collect(e: &Expr, params: &crate::det::HashMap<String, Ty>, writes: &mut Vec<Symbol>, checks: &mut Vec<Symbol>) {
+    use super::expr::util::is_option_of;
+    type Params = crate::det::HashMap<String, Ty>;
+
+    // A guard can narrow the original T? parameter to T. An assignment
+    // or a block argument with the same name does not share that proof.
+    fn bare<'a>(e: &'a Expr, params: &Params) -> Option<&'a Ty> {
+        let ty @ Ty::TypeParam { .. } = e.ty.as_ref()? else { return None };
+        if let ExprNode::Var { name, .. } = &*e.node
+            && params.get(name.as_str()).is_some_and(|p| is_option_of(p, ty))
+        {
+            return None;
+        }
+        Some(ty)
+    }
+
+    fn collect(e: &Expr, params: &Params, writes: &mut Vec<Symbol>, checks: &mut Vec<Symbol>) -> Result<(), String> {
         match &*e.node {
             ExprNode::Assign { target: LValue::Ivar { name }, value }
-                if matches!(value.ty, Some(Ty::TypeParam { .. })) => {
-                // A nil guard narrows a declared T? parameter to T before
-                // the write. It has already excluded the outer None.
-                let guarded = matches!(&*value.node, ExprNode::Var { name, .. }
-                    if params.get(name.as_str()).is_some_and(super::expr::util::is_option_ty));
-                if !guarded {
-                    writes.push(name.clone());
-                }
-            }
-            ExprNode::Send { recv: Some(r), method, args, block: None, .. }
-                if method.as_str() == "nil?" && args.is_empty() => {
-                if let ExprNode::Ivar { name } = &*r.node {
+                if bare(value, params).is_some() => writes.push(name.clone()),
+            ExprNode::Send { recv: Some(r), method, args, block: None, .. } => {
+                if method.as_str() == "nil?" && args.is_empty()
+                    && let ExprNode::Ivar { name } = &*r.node
+                {
                     checks.push(name.clone());
+                }
+                // Passing an unconstrained T to a T? writer would wrap
+                // nil before the callee can run its guard.
+                if args.iter().any(|a| bare(a, params).is_some())
+                    && let Some(bound @ Ty::Class { id, args: types }) = r.ty.as_ref().map(Ty::peel_nilable)
+                    && !types.is_empty()
+                    && let Some(formals) = super::expr::global_class_method_param_tys(
+                        id.0.as_str().rsplit("::").next().unwrap(), method.as_str(),
+                    )
+                    && args.iter().zip(formals).any(|(arg, formal)| {
+                        bare(arg, params).is_some_and(|ty| is_option_of(&formal.subst_self(bound), ty))
+                    })
+                {
+                    return Err(format!("{}#{method} cannot receive a bare type parameter as T? in Rust. Forward a nullable parameter instead", id.0));
                 }
             }
             _ => {}
         }
-        e.node.for_each_child(&mut |c| collect(c, params, writes, checks));
+        let mut result = Ok(());
+        e.node.for_each_child(&mut |c| {
+            if result.is_ok() { result = collect(c, params, writes, checks); }
+        });
+        result
     }
     let (mut writes, mut checks) = (Vec::new(), Vec::new());
     for m in &class.methods {
-        collect(&m.body, &super::method::collect_param_types(m), &mut writes, &mut checks);
+        let mut params = super::method::collect_param_types(m);
+        params.retain(|name, ty| super::expr::util::is_option_ty(ty) && !crate::lower::rebinds_local(&m.body, name));
+        collect(&m.body, &params, &mut writes, &mut checks)?;
     }
     if let Some(name) = checks.iter().find(|name| writes.contains(name)) {
         return Err(format!("{} tests @{name}.nil? after storing a bare type parameter. Use a nullable parameter (T?) for the write", class.name.0));
