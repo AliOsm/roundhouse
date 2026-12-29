@@ -20,7 +20,7 @@ end
         .write("app/models/memo.rb", "class Memo < Note\nend\n")
         .write(
             "app/models/desk.rb",
-            r#"class Desk
+            r##"class Desk
   def self.named
     [Article.new(title: "a") { |r| r.title = "n" }.title, Article.new { it.title = "i" }.title, Article.new { _1.title = "u" }.title]
   end
@@ -56,6 +56,26 @@ end
     [Note.new(title: "a", &:shout).title, Note.new(title: "a", &name).title]
   end
 
+  def self.wrap(&block)
+    Article.new(title: "a", &block).title
+  end
+
+  def self.handed_on
+    [wrap { |r| r.title = "w" }, wrap]
+  end
+
+  def self.seen_while_building
+    article = Article.create!(title: "a", body: "A long enough body")
+    seen = -1
+    article.comments.build(body: "b") { seen = article.comments.size }
+    [seen, article.comments.size]
+  end
+
+  def self.apart
+    Article.new { scratch = "first" }
+    Article.new { |r| scratch ||= "second"; r.title = scratch }.title
+  end
+
   def self.shadowed
     r = 5
     title = Article.new(title: "a") { |r| r.title = "n" }.title
@@ -75,7 +95,7 @@ end
     "#{memo.class.name} #{memo.title}"
   end
 end
-"#,
+"##,
         )
 }
 
@@ -90,6 +110,9 @@ check "built", Desk.built, ["Ann"]
 check "without a parameter", Desk.without_a_parameter, 5
 check "leaving", Desk.leaving, ["a", "n"]
 check "passed", Desk.passed, ["A", "passed"]
+check "handed on", Desk.handed_on, ["w", "a"]
+check "seen while building", Desk.seen_while_building, [0, 1]
+check "apart", Desk.apart, "second"
 check "shadowed", Desk.shadowed, "5 n"
 check "nested", Desk.nested, "ija"
 check "before callbacks", Desk.before_callbacks, ["init n", "init n", "init m"]

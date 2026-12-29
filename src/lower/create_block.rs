@@ -59,7 +59,9 @@ pub(crate) fn apply_create_block_inline_for(app: &mut App, tap: bool) -> Vec<Dia
             break;
         }
         for lc in app.library_classes.iter().filter(|lc| under.contains(&lc.name)) {
-            let own_hook = lc.methods().any(|m| matches!(m.name.as_str(), "initialize" | "after_initialize"));
+            let own_hook = lc.methods().any(|m| {
+                m.receiver == crate::dialect::MethodReceiver::Instance && matches!(m.name.as_str(), "initialize" | "after_initialize")
+            });
             if !own_hook && lc.parent.as_ref().is_some_and(|p| deferred.contains(p)) {
                 deferred.insert(lc.name.clone());
             }
@@ -72,10 +74,15 @@ pub(crate) fn apply_create_block_inline_for(app: &mut App, tap: bool) -> Vec<Dia
         .filter(|lc| !models.contains(&lc.name))
         .map(|lc| lc.name.clone())
         .collect();
-    if called_back.is_empty() {
+    let held: crate::det::HashSet<(crate::ident::ClassId, String)> = app
+        .models
+        .iter()
+        .flat_map(|m| m.methods().filter_map(|d| Some((m.name.clone(), d.name.as_str().strip_prefix("__hold_")?.to_string()))))
+        .collect();
+    if called_back.is_empty() && held.is_empty() {
         super::for_each_hook_body(app, &mut |body| {
             let names = local_name_counts(body);
-            let cx = Cx { models: &models, non_model_classes: &non_model_classes, adder: &|_| None, unknown: &|_| false, deferred: &deferred, tap, names: &names };
+            let cx = Cx { models: &models, non_model_classes: &non_model_classes, adder: &|_| None, holder: &|_| None, unknown: &|_| false, deferred: &deferred, tap, names: &names };
             rewrite_create_block(body, &cx, &mut diags)
         });
         return diags;
@@ -84,6 +91,7 @@ pub(crate) fn apply_create_block_inline_for(app: &mut App, tap: bool) -> Vec<Dia
     let narrows = |hop: &Symbol| crate::catalog::is_relation_builder_name(hop.as_str()) || scopes.contains(hop);
     super::for_each_owned_hook_body(app, &mut |class, body| {
         let adder = |recv: &Expr| association_owner(recv, class, &called_back, &narrows);
+        let holder = |recv: &Expr| association_owner(recv, class, &held, &narrows);
         let unknown = |recv: &Expr| {
             matches!(&*recv.node, ExprNode::Send { recv: Some(owner), method, args, .. }
                 if args.is_empty()
@@ -91,7 +99,7 @@ pub(crate) fn apply_create_block_inline_for(app: &mut App, tap: bool) -> Vec<Dia
                     && called_back.iter().any(|(_, name)| name == method.as_str()))
         };
         let names = local_name_counts(body);
-        let cx = Cx { models: &models, non_model_classes: &non_model_classes, adder: &adder, unknown: &unknown, deferred: &deferred, tap, names: &names };
+        let cx = Cx { models: &models, non_model_classes: &non_model_classes, adder: &adder, holder: &holder, unknown: &unknown, deferred: &deferred, tap, names: &names };
         rewrite_create_block(body, &cx, &mut diags)
     });
     diags
@@ -178,6 +186,7 @@ struct Cx<'a> {
     models: &'a crate::det::HashSet<crate::ident::ClassId>,
     non_model_classes: &'a crate::det::HashSet<crate::ident::ClassId>,
     adder: &'a dyn Fn(&Expr) -> Option<(Expr, String)>,
+    holder: &'a dyn Fn(&Expr) -> Option<(Expr, String)>,
     unknown: &'a dyn Fn(&Expr) -> bool,
     deferred: &'a crate::det::HashSet<crate::ident::ClassId>,
     tap: bool,
@@ -195,12 +204,16 @@ fn local_name_counts(body: &Expr) -> crate::det::HashMap<Symbol, usize> {
 }
 
 fn block_over_record(call: &Expr, block: &Expr, cx: &Cx<'_>) -> Result<(Symbol, Expr), &'static str> {
-    let fresh = Symbol::from(format!("__record_{}", call.span.start));
+    let mut fresh = Symbol::from(format!("__record_{}", call.span.start));
+    while cx.names.contains_key(&fresh) {
+        fresh = Symbol::from(format!("{fresh}_"));
+    }
     if let ExprNode::Lambda { params, rest_param: None, extra_params, block_param: None, block_locals, body, .. } = &*block.node
         && params.len() <= 1
         && extra_params.is_empty()
         && block_locals.is_empty()
         && !leaves_block(body)
+        && !(cx.tap && shares_a_local(block, body, cx))
     {
         let numbered = if params.is_empty() { crate::ingest::test::numbered_reads(body) } else { Vec::new() };
         let mut body = body.clone();
@@ -227,9 +240,48 @@ fn block_over_record(call: &Expr, block: &Expr, cx: &Cx<'_>) -> Result<(Symbol, 
     if matches!(&*block.node, ExprNode::Lambda { body, .. } if breaks(body)) {
         return Err("the block breaks out of the call");
     }
-    let record = Expr::new(block.span, ExprNode::Var { id: crate::ident::VarId(0), name: fresh.clone() });
+    // Not a bare `tap(&block)`: a method hands its own block on as `&block`, nil where it was given none.
+    if !matches!(&*block.node, ExprNode::Lambda { .. } | ExprNode::MethodRef { .. }) {
+        let local = matches!(&*block.node, ExprNode::Var { .. });
+        let held = Expr::new(block.span, ExprNode::Var { id: crate::ident::VarId(0), name: Symbol::from(format!("{fresh}_block")) });
+        let passed = if local { block.clone() } else { held.clone() };
+        let run = ExprNode::If {
+            cond: passed.clone(),
+            then_branch: tap_over(&fresh, &passed),
+            else_branch: with_ty(Expr::new(block.span, ExprNode::Lit { value: Literal::Nil }), Ty::Nil),
+        };
+        let run = Expr::new(block.span, run);
+        if local {
+            return Ok((fresh, run));
+        }
+        let ExprNode::Var { id, name } = &*held.node else { unreachable!() };
+        let target = crate::expr::LValue::Var { id: *id, name: name.clone() };
+        let bind = Expr::new(block.span, ExprNode::Assign { target, value: block.clone() });
+        return Ok((fresh, Expr::new(block.span, ExprNode::Seq { exprs: vec![bind, run] })));
+    }
+    let run = tap_over(&fresh, block);
+    Ok((fresh, run))
+}
+
+fn tap_over(record: &Symbol, block: &Expr) -> Expr {
+    let record = Expr::new(block.span, ExprNode::Var { id: crate::ident::VarId(0), name: record.clone() });
     let tap = ExprNode::Send { recv: Some(record), method: Symbol::from("tap"), args: vec![], block: Some(block.clone()), parenthesized: false };
-    Ok((fresh, Expr::new(block.span, tap)))
+    Expr::new(block.span, tap)
+}
+
+fn shares_a_local(block: &Expr, body: &Expr, cx: &Cx<'_>) -> bool {
+    let own = local_name_counts(block);
+    fn assigned(e: &Expr, out: &mut Vec<Symbol>) {
+        if let ExprNode::Assign { target: crate::expr::LValue::Var { name, .. }, .. }
+        | ExprNode::OpAssign { target: crate::expr::LValue::Var { name, .. }, .. } = &*e.node
+        {
+            out.push(name.clone());
+        }
+        e.node.for_each_child(&mut |c| assigned(c, out));
+    }
+    let mut names = Vec::new();
+    assigned(body, &mut names);
+    names.iter().any(|n| cx.names.get(n).copied().unwrap_or(0) > own.get(n).copied().unwrap_or(0))
 }
 
 fn outside_lambdas(e: &Expr, hit: &dyn Fn(&ExprNode) -> bool) -> bool {
@@ -255,6 +307,7 @@ fn rebinds(body: &Expr, name: &Symbol) -> bool {
     let mut found = match &*body.node {
         ExprNode::Assign { target, .. } | ExprNode::OpAssign { target, .. } => is(target),
         ExprNode::MultiAssign { targets, .. } => targets.iter().any(is),
+        ExprNode::BeginRescue { rescues, .. } => rescues.iter().any(|c| c.binding.as_ref() == Some(name)),
         _ => false,
     };
     body.node.for_each_child(&mut |c| found = found || rebinds(c, name));
@@ -279,7 +332,7 @@ fn rename_read(e: &mut Expr, from: &Symbol, to: &Symbol) {
 }
 
 fn rewrite_create_block(expr: &mut Expr, cx: &Cx<'_>, diags: &mut Vec<Diagnostic>) {
-    let Cx { models, non_model_classes, adder, unknown, .. } = *cx;
+    let Cx { models, non_model_classes, unknown, .. } = *cx;
     expr.node.for_each_child_mut(&mut |c| rewrite_create_block(c, cx, diags));
     let recognized = match &*expr.node {
         ExprNode::Send { method, block: Some(_), .. } if matches!(method.as_str(), "create" | "create!") => true,
@@ -292,6 +345,8 @@ fn rewrite_create_block(expr: &mut Expr, cx: &Cx<'_>, diags: &mut Vec<Diagnostic
     if !recognized {
         return;
     }
+    let builds = matches!(&*expr.node, ExprNode::Send { method, .. } if matches!(method.as_str(), "new" | "build"));
+    let adder = if builds { cx.holder } else { cx.adder };
     // Never inline Ruby core/stdlib classes (e.g. `Tempfile.create { |f| ... }`)
     // or non-model library classes: their `.create` is not an ActiveRecord
     // record factory, and rewriting it to `.new` + `.save` breaks runtime calls
@@ -360,7 +415,6 @@ fn rewrite_create_block(expr: &mut Expr, cx: &Cx<'_>, diags: &mut Vec<Diagnostic
     let created_ty = expr.ty.clone();
     let node = std::mem::replace(&mut *expr.node, ExprNode::Seq { exprs: vec![] });
     let ExprNode::Send { recv, method, mut args, .. } = node else { unreachable!() };
-    let builds = matches!(method.as_str(), "new" | "build");
     // Reuse the block body's own VarId for the binding so the body's
     // reads reference the local we assign.
     let var_id = find_var_id(&body, &name).unwrap_or(crate::ident::VarId(0));
@@ -384,11 +438,11 @@ fn rewrite_create_block(expr: &mut Expr, cx: &Cx<'_>, diags: &mut Vec<Diagnostic
         Some(r) if matches!(&*r.node, ExprNode::SelfRef) => None,
         other => other.clone(),
     };
-    let added = recv.as_ref().filter(|_| !builds).and_then(adder);
+    let added = recv.as_ref().and_then(adder);
     // Not `new` as written: Rails yields the record before its initialization callbacks (`lower::first_or_create`).
     let defer = added.is_none()
-        && method.as_str() != "build"
         && args.len() <= 1
+        && method.as_str() != "build"
         && matches!(&record_ty, Some(Ty::Class { id, .. }) if cx.deferred.contains(id));
     if defer {
         if args.is_empty() {
@@ -441,8 +495,13 @@ fn rewrite_create_block(expr: &mut Expr, cx: &Cx<'_>, diags: &mut Vec<Diagnostic
         ),
         Ty::Bool,
     );
+    let held_after = added.is_some() && record_ty.is_some();
     let save_step = if let Some((owner, name)) = added.filter(|_| record_ty.is_some()) {
-        let prefix = if method.as_str() == "create!" { ADDS } else { "__create_" };
+        let prefix = match method.as_str() {
+            "create!" => ADDS,
+            "create" => "__create_",
+            _ => "__hold_",
+        };
         Expr::new(
             span,
             ExprNode::Send {
@@ -491,7 +550,7 @@ fn rewrite_create_block(expr: &mut Expr, cx: &Cx<'_>, diags: &mut Vec<Diagnostic
         let hook = ExprNode::Send { recv: Some(var(span)), method: Symbol::from("after_initialize"), args: vec![], block: None, parenthesized: false };
         exprs.push(with_ty(Expr::new(span, hook), Ty::Nil));
     }
-    if !builds {
+    if !builds || held_after {
         exprs.push(save_step);
     }
     exprs.push(var(span));
