@@ -140,7 +140,7 @@ fn expand_class_bodies(app: &mut App) {
             }
             !ours
         });
-        lc.prepend_methods(added);
+        lc.add_overridable_methods(added);
     }
 }
 
@@ -261,7 +261,7 @@ fn expand_model_bodies(app: &mut App) {
     }
     for lc in app.library_classes.iter_mut().filter(|c| !c.is_module && c.origin.is_none()) {
         let added = readers(&lc.name, &|name| lc.methods().any(|m| m.receiver == MethodReceiver::Class && m.name == *name));
-        lc.prepend_methods(added);
+        lc.add_overridable_methods(added);
     }
 }
 
@@ -311,7 +311,7 @@ fn expand_hooks(app: &mut App) {
                     }
                 }
             }
-            app.library_classes[i].prepend_methods(added);
+            app.library_classes[i].add_overridable_methods(added);
         }
         let hook = app.library_classes[mi].method_at_mut(hi);
         let span = hook.body.span;
