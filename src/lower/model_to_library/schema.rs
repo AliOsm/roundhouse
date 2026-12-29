@@ -4077,6 +4077,7 @@ fn synth_initialize(
             // Not the column's default: `attribute :col, default:` replaces it for a new record (`Model::attribute_defaults`).
             // A temporal column's is a Time the raw slot can't take: the temporal branch below formats it instead.
             None => match model.attribute_defaults.get(&col.name).filter(|_| !ColumnSlot::classify(col, model).is_temporal()) {
+                Some(default) if matches!(&*default.node, ExprNode::Lit { value: Literal::Nil }) => None,
                 Some(default) => Some(with_ty(default.clone(), ty_of_column(&col.col_type))),
                 None => column_default_literal(model, col),
             },

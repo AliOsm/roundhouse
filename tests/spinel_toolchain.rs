@@ -125,6 +125,10 @@ mod param_value_ops_app;
 mod params_write_values;
 #[path = "support/params_write_values_app.rs"]
 mod params_write_values_app;
+#[path = "spinel_toolchain/attribute_defaults.rs"]
+mod attribute_defaults;
+#[path = "support/attribute_defaults_app.rs"]
+mod attribute_defaults_app;
 #[path = "spinel_toolchain/association_string_options.rs"]
 mod association_string_options;
 #[path = "support/association_string_options_app.rs"]
@@ -731,6 +735,10 @@ mod route_files_contract;
 mod public_error_pages_app;
 #[path = "spinel_toolchain/public_error_pages.rs"]
 mod public_error_pages;
+#[path = "support/freshness_app.rs"]
+mod freshness_app;
+#[path = "spinel_toolchain/freshness.rs"]
+mod freshness;
 #[path = "spinel_toolchain/route_files.rs"]
 mod route_files;
 #[path = "support/route_request_defaults.rs"]
@@ -977,6 +985,10 @@ mod array_answering_scope_app;
 mod relation_update;
 #[path = "support/relation_update_app.rs"]
 mod relation_update_app;
+#[path = "spinel_toolchain/view_captured_local.rs"]
+mod view_captured_local;
+#[path = "support/view_captured_local_app.rs"]
+mod view_captured_local_app;
 #[path = "spinel_toolchain/sti_subclass_associations.rs"]
 mod sti_subclass_associations;
 #[path = "support/sti_subclass_associations_app.rs"]
