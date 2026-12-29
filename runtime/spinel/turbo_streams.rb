@@ -442,7 +442,7 @@ module Turbo
       return nil if parts.empty?
       request_id = attributes.key?(:request_id) ? attributes[:request_id] : Turbo.current_request_id
       named = request_id.nil? || request_id == false || request_id.to_s.strip.empty? ? "" : %( request-id="#{ActionView::ViewHelpers.html_escape(request_id.to_s)}")
-      attr_str = named + _rh_turbo_attributes_html(attributes.reject { |key, _| key == :request_id })
+      attr_str = named + _rh_turbo_attributes_html(attributes.reject { |key, _| key == :request_id || key.to_s.downcase == "action" })
       Broadcasts.record(action: :refresh, stream: Turbo::Streams::StreamName.stream_name_from(parts), target: "", html: "", attributes: attr_str)
     end
 
