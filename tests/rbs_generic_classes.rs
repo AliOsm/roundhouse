@@ -243,6 +243,8 @@ class Table
 end
 class ForwardBox
   def self.wrap(t, k); ForwardBox.new(t.read(k)); end
+  def self.read_or(k); ForwardBox.new(Table.new({"a"=>42,"b"=>nil}).read(k)).or_else(0); end
+  def or_else(d); @x.nil? ? d : @x; end
   def self.make(item); new(item); end
   def initialize(x); @x=x; end
   def value; @x; end
@@ -285,6 +287,8 @@ class Table[V]
 end
 class ForwardBox[T]
   def self.wrap: (Table[Integer?] t, String k) -> ForwardBox[Integer]
+  def self.read_or: (String k) -> Integer
+  def or_else: (T d) -> T
   def self.make: (Integer item) -> instance
   def initialize: (T? x) -> void
   def value: () -> T?
@@ -697,6 +701,7 @@ fn main() {
         assert_eq!(Table::reboxed(key), expected);
         let table = Table::new(std::collections::HashMap::from([("a".to_owned(), Some(42)), ("b".to_owned(), None)]));
         assert_eq!(ForwardBox::wrap(table, key).value(), expected);
+        assert_eq!(ForwardBox::read_or(key), expected.unwrap_or(0));
     }
     assert_eq!(Lookup::run(), 42);
     assert_eq!(Lookup::bare(), 43);
@@ -903,6 +908,7 @@ fun main() {
         check(Table.reboxed(key) == expected)
         val table = Table(mutableMapOf("a" to 42L, "b" to null))
         check(ForwardBox.wrap(table, key).value() == expected)
+        check(ForwardBox.readOr(key) == (expected ?: 0L))
     }
     check(Lookup.run() == 42L)
     check(Lookup.bare() == 43L)
