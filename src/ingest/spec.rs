@@ -2025,7 +2025,7 @@ fn expectation(expr: &Expr, ctx: &Ctx<'_>) -> Result<Option<Expr>, String> {
             return Ok(Some(assertion));
         }
     }
-    let conditions = matcher_conditions(matcher, actual, ctx)?;
+    let conditions = matcher_conditions(matcher, actual, positive, ctx)?;
     // `include(a, b)` holds when every value is included; its negation
     // when none is, so each value is its own assertion either way.
     let mut asserts: Vec<Expr> = conditions
@@ -2839,12 +2839,37 @@ fn assign_var(name: &str, value: Expr, span: Span) -> Expr {
     )
 }
 
+/// `include(*names)`: `[*names].map { |n| actual.include?(n) }.uniq == [true]`, or `[false]` against
+/// `not_to`. RSpec refuses an `include` of nothing, so an empty list holds for neither.
+fn splat_included(call: &dyn Fn(&str, Vec<Expr>) -> Expr, splat: Expr, positive: bool, span: Span) -> (Expr, bool) {
+    let list = |elements| Expr::new(span, ExprNode::Array { elements, style: Default::default() });
+    let block = Expr::new(
+        span,
+        ExprNode::Lambda {
+            params: vec![Symbol::from("__included")],
+            rest_param: None,
+            extra_params: Vec::new(),
+            block_param: None,
+            block_locals: Vec::new(),
+            body: call("include?", vec![var("__included", span)]),
+            block_style: crate::expr::BlockStyle::Brace,
+        },
+    );
+    let each = Expr::new(
+        span,
+        ExprNode::Send { recv: Some(list(vec![splat])), method: Symbol::from("map"), args: Vec::new(), block: Some(block), parenthesized: false },
+    );
+    let want = list(vec![Expr::new(span, ExprNode::Lit { value: Literal::Bool { value: positive } })]);
+    (send(Some(send(Some(each), "uniq", Vec::new(), span)), "==", vec![want], span), positive)
+}
+
 /// What `matcher` checks of `actual`, as conditions that hold when the
 /// matcher matches: `(cond, true)` means the match is `cond` being truthy,
 /// `(cond, false)` that it is `cond` being falsy (`be_falsey`).
 fn matcher_conditions(
     matcher: &Expr,
     actual: Expr,
+    positive: bool,
     ctx: &Ctx<'_>,
 ) -> Result<Vec<(Expr, bool)>, String> {
     let ExprNode::Send { recv: None, method, args, block: None, .. } = &*matcher.node else {
@@ -2876,7 +2901,9 @@ fn matcher_conditions(
             if args.iter().any(|a| matches!(&*a.node, ExprNode::Hash { .. })) {
                 return Err("`include` with a Hash (key/value inclusion)".into());
             }
-            args.into_iter().map(|a| (call("include?", vec![a]), true)).collect()
+            args.into_iter()
+                .map(|a| if matches!(&*a.node, ExprNode::Splat { .. }) { splat_included(&call, a, positive, span) } else { (call("include?", vec![a]), true) })
+                .collect()
         }
         // `be_true` / `be_false` left RSpec in 3.0; `be_truthy` replaced them.
         "be_true" | "be_false" => return Err(format!("`{name}` (removed in RSpec 3)")),
