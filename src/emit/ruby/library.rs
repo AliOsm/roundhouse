@@ -10889,6 +10889,20 @@ fn rewrite_layout_wrap(
 ) {
     expr.node.for_each_child_mut(&mut |c| rewrite_layout_wrap(c, app, closures, site, used_frame_vary));
     let span = expr.span;
+    if matches!(&*expr.node, ExprNode::Send { .. }) && expr.decisions & crate::expr::STRING_IN_LAYOUT != 0 {
+        // The layout a `render` of the same view gets, without the response.
+        expr.decisions &= !crate::expr::STRING_IN_LAYOUT;
+        let ty = expr.ty.clone();
+        let view = std::mem::replace(expr, Expr::new(span, ExprNode::Lit { value: crate::expr::Literal::Nil }));
+        let mut sent =
+            Expr::new(span, ExprNode::Send { recv: None, method: Symbol::from("render"), args: vec![view], block: None, parenthesized: true });
+        rewrite_layout_wrap(&mut sent, app, closures, site, used_frame_vary);
+        if let ExprNode::Send { args, .. } = *sent.node {
+            *expr = args.into_iter().next().expect("the view");
+        }
+        expr.ty = ty;
+        return;
+    }
     // Post-lowering action bodies carry `render` as a SelfRef-receiver
     // Send (`self.render(...)` shape); accept the bare form too.
     let ExprNode::Send { recv, method, args, .. } = &mut *expr.node else {

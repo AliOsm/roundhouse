@@ -207,6 +207,48 @@ fn spec_files_with_the_same_module_name_keep_their_own_tests() {
 
 // The block expectations fail where RSpec's do.
 #[test]
+fn a_helper_that_stops_real_requests_stops_them_in_the_emitted_test() {
+    const SUPPORT: &str = r#"require "webmock/rspec"
+require "vcr"
+
+WebMock.disable_net_connect!(allow_localhost: true)
+
+VCR.configure do |c|
+  c.cassette_library_dir = "spec/cassettes"
+  c.hook_into :webmock
+  c.ignore_localhost = true
+  c.configure_rspec_metadata!
+end
+"#;
+    const SPEC_BODY: &str = r#"require "rails_helper"
+
+RSpec.describe Article, type: :model do
+  it "answers a stubbed request" do
+    stub_request(:get, "http://news.test/a").to_return(status: 200, body: "stubbed")
+    expect(Net::HTTP.get(URI("http://news.test/a"))).to eq("stubbed")
+  end
+
+  it "stops one nothing stubs, the stub of the example before included" do
+    expect { Net::HTTP.get(URI("http://news.test/a")) }.to raise_error(/http:\/\/news\.test\/a/)
+  end
+end
+"#;
+    let overlay = |support: &str| {
+        app(SPEC).write("spec/support/net.rb", support).write("spec/models/article_net_spec.rb", SPEC_BODY)
+    };
+    let file = "test/models/models_article_net_spec_test.rb";
+    overlay(SUPPORT).run_test(file).assert_passes();
+    overlay(&SUPPORT.replacen("WebMock.disable_net_connect!(allow_localhost: true)\n", "", 1)).run_test(file).assert_passes();
+    // VCR's rule alone, with nothing of WebMock's own.
+    let vcr = SUPPORT.replacen("require \"webmock/rspec\"\n", "", 1).replacen("WebMock.disable_net_connect!(allow_localhost: true)\n", "", 1);
+    let (stubbed, stopped) = (SPEC_BODY.find("  it \"answers").unwrap(), SPEC_BODY.find("  it \"stops").unwrap());
+    let only_stopped = format!("{}{}", &SPEC_BODY[..stubbed], &SPEC_BODY[stopped..]);
+    overlay(&vcr).write("spec/models/article_net_spec.rb", &only_stopped).run_test(file).assert_passes();
+    let (_, errors) = overlay(SUPPORT).emit(roundhouse::project::BuildTarget::Spinel);
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
 fn failing_block_expectations_fail_the_emitted_test() {
     for (find, replace) in [
         ("raise_error(ArgumentError, \"bad value\")", "raise_error(ArgumentError, \"other\")"),

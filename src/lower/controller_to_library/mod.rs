@@ -1251,22 +1251,13 @@ fn subclass_template_hooks(
                 // inheritor's own context — the rewrite's string-valued
                 // arm hands back the bare `Views::…` call.
                 let span = Span::synthetic();
-                let mut args = vec![Expr::new(
-                    span,
-                    ExprNode::Lit { value: Literal::Sym { value: Symbol::from(template.as_str()) } },
-                )];
+                let sym = |name: &str| Expr::new(span, ExprNode::Lit { value: Literal::Sym { value: Symbol::from(name) } });
+                // The `render` around it gives the layout.
+                let mut entries = vec![(sym("layout"), Expr::new(span, ExprNode::Lit { value: Literal::Bool { value: false } }))];
                 if let Some(f) = &format {
-                    args.push(Expr::new(
-                        span,
-                        ExprNode::Hash {
-                            entries: vec![(
-                                Expr::new(span, ExprNode::Lit { value: Literal::Sym { value: Symbol::from("format") } }),
-                                Expr::new(span, ExprNode::Lit { value: Literal::Sym { value: Symbol::from(f.as_str()) } }),
-                            )],
-                            kwargs: true,
-                        },
-                    ));
+                    entries.push((sym("format"), sym(f.as_str())));
                 }
+                let args = vec![sym(template.as_str()), Expr::new(span, ExprNode::Hash { entries, kwargs: true })];
                 let render = Expr::new(
                     span,
                     ExprNode::Send {
@@ -3796,6 +3787,7 @@ fn answers_within(
         }
         if let ExprNode::Send { recv, method, .. } = &*e.node {
             if method.as_str() == "render_404"
+                || method.as_str() == "render_unsupported_browser"
                 || crate::lower::controller::HTTP_AUTH_CHALLENGES.contains(&method.as_str())
             {
                 *found = true;
