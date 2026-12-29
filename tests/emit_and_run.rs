@@ -531,6 +531,10 @@ mod params_write_values_app;
 mod attribute_defaults;
 #[path = "support/attribute_defaults_app.rs"]
 mod attribute_defaults_app;
+#[path = "emit_and_run/partial_name_local.rs"]
+mod partial_name_local;
+#[path = "support/partial_name_local_app.rs"]
+mod partial_name_local_app;
 #[path = "emit_and_run/association_string_options.rs"]
 mod association_string_options;
 #[path = "support/association_string_options_app.rs"]
@@ -25069,6 +25073,10 @@ mod module_conditional_constant_app;
 mod module_conditional_constant;
 #[path = "emit_and_run/serialize_yaml.rs"]
 mod serialize_yaml;
+#[path = "emit_and_run/macro_defines_twice.rs"]
+mod macro_defines_twice;
+#[path = "emit_and_run/own_reader_over_generated.rs"]
+mod own_reader_over_generated;
 #[path = "emit_and_run/static_rows_macro.rs"]
 mod static_rows_macro;
 #[path = "emit_and_run/static_data_macro.rs"]
