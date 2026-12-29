@@ -88,19 +88,30 @@ fn app_with(modules: &str, routes: &str, gems: &[(&str, &str)], specs: &str, lis
         .write("app/models/user.rb", &format!("class User < ApplicationRecord\n  devise {modules}\nend\n"))
         .edit("config/routes.rb", "  root \"articles#index\"\n", &format!("  root \"articles#index\"\n{routes}"));
     for (name, version) in GEMS.iter().chain(gems) {
-        let gem = installed(name, version);
-        let mut files = Vec::new();
-        rb_files(&gem, &gem.join("lib"), &mut files);
-        // Not lib/ alone: an installed engine has its app/ too, devise's controllers and views.
-        all_files(&gem, &gem.join("app"), &mut files);
-        // And config/: an engine's locales are on Rails' load path (devise's `devise.sessions.signed_in`).
-        all_files(&gem, &gem.join("config"), &mut files);
-        for file in files {
-            let text = std::fs::read_to_string(gem.join(&file)).unwrap();
-            overlay = overlay.write(&format!("vendor/bundle/ruby/3.4.0/gems/{name}-{version}/{}", file.display()), &text);
-        }
+        overlay = vendored(overlay, name, version);
     }
     overlay
+}
+
+/// The installed gem written into the app's `vendor/bundle`.
+fn vendored(mut overlay: emit_and_run::Overlay, name: &str, version: &str) -> emit_and_run::Overlay {
+    let gem = installed(name, version);
+    let mut files = Vec::new();
+    rb_files(&gem, &gem.join("lib"), &mut files);
+    // Not lib/ alone: an installed engine has its app/ too, devise's controllers and views.
+    all_files(&gem, &gem.join("app"), &mut files);
+    // And config/: an engine's locales are on Rails' load path (devise's `devise.sessions.signed_in`).
+    all_files(&gem, &gem.join("config"), &mut files);
+    for file in files {
+        let text = std::fs::read_to_string(gem.join(&file)).unwrap();
+        overlay = overlay.write(&format!("vendor/bundle/ruby/3.4.0/gems/{name}-{version}/{}", file.display()), &text);
+    }
+    overlay
+}
+
+/// [`app`] locked to Devise 5.
+fn app_on_devise_5(modules: &str, routes: &str) -> emit_and_run::Overlay {
+    vendored(app(modules, routes), "devise", "5.0.4").edit("Gemfile.lock", "    devise (4.9.4)\n", "    devise (5.0.4)\n")
 }
 
 /// A route by its verb, path, controller and action, which a guard's arguments may follow: not a longer action's name.
@@ -485,12 +496,18 @@ puts "devise sign-in over rack passed"
 
 #[test]
 fn a_devise_user_signs_in_over_rack_on_the_ruby_family() {
-    let run = app(
-        ":database_authenticatable",
-        "  devise_for :users\n  get \"/account/new\", to: \"accounts#create\"\n  authenticate :user do\n    get \"/secret\", to: \"articles#index\"\n  end\n  authenticated :user do\n    get \"/dash\", to: \"articles#index\"\n  end\n",
-    )
-    .write("app/controllers/accounts_controller.rb", ACCOUNTS)
-    .run_ruby(RACK_SIGN_IN);
+    assert_signs_in(app(":database_authenticatable", SIGN_IN_ROUTES));
+}
+
+#[test]
+fn a_devise_5_user_signs_in_over_rack_on_the_ruby_family() {
+    assert_signs_in(app_on_devise_5(":database_authenticatable", SIGN_IN_ROUTES));
+}
+
+const SIGN_IN_ROUTES: &str = "  devise_for :users\n  get \"/account/new\", to: \"accounts#create\"\n  authenticate :user do\n    get \"/secret\", to: \"articles#index\"\n  end\n  authenticated :user do\n    get \"/dash\", to: \"articles#index\"\n  end\n";
+
+fn assert_signs_in(app: emit_and_run::Overlay) {
+    let run = app.write("app/controllers/accounts_controller.rb", ACCOUNTS).run_ruby(RACK_SIGN_IN);
     run.assert_passes();
     assert!(run.stdout.contains("devise sign-in over rack passed"), "{}", run.stdout);
 }
@@ -758,9 +775,80 @@ const VALIDATABLE_CASES: [(&str, &str); 6] = [
     ("email=a%40example.com&password=secret123", "Email has already been taken"),
 ];
 
+/// The settings `rails generate devise:install` leaves uncommented (4.9 and 5.0), with a password length of the app's own.
+const GENERATED_SETUP: &str = r#"Devise.setup do |config|
+  config.mailer_sender = "please-change-me@example.com"
+  require "devise/orm/active_record"
+  config.case_insensitive_keys = [:email]
+  config.strip_whitespace_keys = [:email]
+  config.skip_session_storage = [:http_auth]
+  config.stretches = Rails.env.test? ? 1 : 12
+  config.reconfirmable = true
+  config.expire_all_remember_me_on_sign_out = true
+  config.password_length = 8..72
+  config.email_regexp = /\A[^@\s]+@[^@\s]+\z/
+  config.reset_password_within = 6.hours
+  config.sign_out_via = :delete
+  config.responder.error_status = :unprocessable_content
+  config.responder.redirect_status = :see_other
+end
+"#;
+
+/// [`VALIDATABLE_CASES`] under [`GENERATED_SETUP`]: Rails 8.1.4's errors, with Devise 4.9.4 and with 5.0.4.
+const GENERATED_CASES: [(&str, &str); 4] = [
+    ("email=bad&password=1234567", "Email is invalid|Password is too short (minimum is 8 characters)"),
+    ("email=&password=", "Email can't be blank|Password can't be blank"),
+    ("email=b%40example.com&password=12345678", ""),
+    ("email=b%40example.com&password=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", "Password is too long (maximum is 72 characters)"),
+];
+
 #[test]
 fn devise_validatable_answers_rails_errors_on_the_ruby_family() {
-    let cases = VALIDATABLE_CASES.iter().map(|(query, want)| format!("[{query:?}, {want:?}]")).collect::<Vec<_>>().join(",\n  ");
+    assert_validatable(app(":database_authenticatable, :validatable", VALIDATABLE_ROUTES), &VALIDATABLE_CASES);
+}
+
+/// Devise 5 writes the password's length as `minimum: proc { password_length.min }`, read at each validation.
+#[test]
+fn devise_5_validatable_answers_rails_errors_on_the_ruby_family() {
+    assert_validatable(app_on_devise_5(":database_authenticatable, :validatable", VALIDATABLE_ROUTES), &VALIDATABLE_CASES);
+}
+
+#[test]
+fn devise_validatable_reads_the_generated_setup_on_the_ruby_family() {
+    let modules = ":database_authenticatable, :recoverable, :rememberable, :validatable";
+    let remembered = |app: emit_and_run::Overlay| {
+        app.edit("db/schema.rb", "    t.datetime \"reset_password_sent_at\"\n", "    t.datetime \"reset_password_sent_at\"\n    t.datetime \"remember_created_at\"\n")
+            .write("config/initializers/devise.rb", GENERATED_SETUP)
+    };
+    assert_validatable(remembered(app(modules, VALIDATABLE_ROUTES)), &GENERATED_CASES);
+    assert_validatable(remembered(app_on_devise_5(modules, VALIDATABLE_ROUTES)), &GENERATED_CASES);
+}
+
+/// The model's own `password_length` is the length Devise 5's blocks read, wherever its body defines it; one the
+/// program sets after boot has no fixed length, so the `devise` call stays reported.
+#[test]
+fn devise_5_password_length_is_fixed_only_where_nothing_sets_it_after_boot() {
+    let devise = app_on_devise_5(":database_authenticatable, :validatable", VALIDATABLE_ROUTES);
+    let own = devise
+        .write("app/models/user.rb", "class User < ApplicationRecord\n  devise :database_authenticatable, :validatable\n\n  def self.password_length\n    12...65\n  end\nend\n");
+    let (tree, _) = own.emit(BuildTarget::Ruby);
+    let user = std::fs::read_to_string(tree.join("app/models/user.rb")).unwrap();
+    assert!(user.contains("(minimum is 12 characters)") && user.contains("(maximum is 64 characters)"), "{user}");
+
+    for (file, text) in [
+        ("app/controllers/limits_controller.rb", "class LimitsController < ApplicationController\n  def update\n    User.password_length = 10..20\n    head :ok\n  end\nend\n"),
+        ("app/models/user.rb", "class User < ApplicationRecord\n  devise :database_authenticatable, :validatable\n\n  def self.relax!\n    @password_length = 1..200\n  end\nend\n"),
+    ] {
+        let changed = app_on_devise_5(":database_authenticatable, :validatable", VALIDATABLE_ROUTES).write(file, text);
+        let (tree, errors) = changed.emit(BuildTarget::Ruby);
+        let user = std::fs::read_to_string(tree.join("app/models/user.rb")).unwrap();
+        assert!(!user.contains("(minimum is"), "{file}: {user}");
+        assert!(errors.iter().any(|e| e.contains("`devise` declares on the class")), "{file}: {errors:#?}");
+    }
+}
+
+fn assert_validatable(app: emit_and_run::Overlay, cases: &[(&str, &str)]) {
+    let cases = cases.iter().map(|(query, want)| format!("[{query:?}, {want:?}]")).collect::<Vec<_>>().join(",\n  ");
     let script = format!(
         r##"def get(path, query)
   env = {{ "REQUEST_METHOD" => "GET", "PATH_INFO" => path, "QUERY_STRING" => query, "SERVER_NAME" => "localhost",
@@ -779,7 +867,7 @@ end
 puts "devise validatable passed"
 "##
     );
-    let run = app(":database_authenticatable, :validatable", VALIDATABLE_ROUTES).write("app/controllers/accounts_controller.rb", CHECKS).run_ruby(&script);
+    let run = app.write("app/controllers/accounts_controller.rb", CHECKS).run_ruby(&script);
     run.assert_passes();
     assert!(run.stdout.contains("devise validatable passed"), "{}", run.stdout);
 }

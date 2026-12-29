@@ -19,19 +19,7 @@ struct Classes {
 
 impl Classes {
     fn new(app: &App) -> Self {
-        let mut tables: HashMap<ClassId, ClassId> = app.models.iter().map(|m| (m.name.clone(), m.name.clone())).collect();
-        loop {
-            let under: Vec<(ClassId, ClassId)> = app
-                .library_classes
-                .iter()
-                .filter(|lc| !tables.contains_key(&lc.name))
-                .filter_map(|lc| Some((lc.name.clone(), tables.get(lc.parent.as_ref()?)?.clone())))
-                .collect();
-            if under.is_empty() {
-                break;
-            }
-            tables.extend(under);
-        }
+        let tables = models_by_class(app);
         let own = |name: &str, side: MethodReceiver| -> HashSet<ClassId> {
             let has = |d: &MethodDef| d.receiver == side && d.name.as_str() == name;
             // A module's instance method answers for whatever includes or extends it, which this does not follow.
@@ -64,6 +52,23 @@ impl Classes {
         let name: Vec<&str> = path.iter().map(|s| s.as_str().trim_start_matches("::")).filter(|s| !s.is_empty()).collect();
         let id = ClassId(Symbol::from(name.join("::")));
         self.tables.contains_key(&id).then_some(id)
+    }
+}
+
+/// Each model, and each class under one, with the model whose table it reads.
+pub(super) fn models_by_class(app: &App) -> HashMap<ClassId, ClassId> {
+    let mut tables: HashMap<ClassId, ClassId> = app.models.iter().map(|m| (m.name.clone(), m.name.clone())).collect();
+    loop {
+        let under: Vec<(ClassId, ClassId)> = app
+            .library_classes
+            .iter()
+            .filter(|lc| !tables.contains_key(&lc.name))
+            .filter_map(|lc| Some((lc.name.clone(), tables.get(lc.parent.as_ref()?)?.clone())))
+            .collect();
+        if under.is_empty() {
+            return tables;
+        }
+        tables.extend(under);
     }
 }
 

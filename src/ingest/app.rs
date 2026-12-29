@@ -4288,7 +4288,7 @@ end
         app.concern_class_side_spans.insert(span);
     }
     // After the definers: a hook the macro runs reads what they define (Validatable's `email_regexp`).
-    super::configured_superclass::expand_model_mixin_macros(vfs, dir, &path_gems, &mut app);
+    super::configured_superclass::expand_model_mixin_macros(vfs, dir, &path_gems, &mut app, &sources);
     // Before the concern splices: they read `library_classes`, and this
     // turns `Current`'s metaprogrammed surface into real methods first.
     super::current_attributes::lower_current_attributes(&mut app);
@@ -4771,6 +4771,7 @@ end
     app.included_hoist_conflicts = super::library_class::included_hoist_conflicts(&app.library_classes);
     // Here, once later passes stop giving modules methods: a concern's `to_param` before analysis types it on the model.
     splice_concern_to_param_into_includers(&mut app);
+    super::sorbet_generic_application::rewrite(&mut app);
     super::job_class_lookup::rewrite(&mut app);
     super::recurring_task_api::expand(&mut app, vfs, dir);
     super::uncalled_definers::mark(&mut app);
