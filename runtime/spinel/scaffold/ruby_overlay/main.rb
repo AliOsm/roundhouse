@@ -137,7 +137,10 @@ module Main
       end
       unless rack_bypass_bad_request
         env["roundhouse.declined"] = true unless env["roundhouse.actions"].nil?
-        return error_response(400, "Bad Request", request[:params].to_h["format"].to_s, request[:path], request, env)
+        # The path's extension is the routed format: a query that does not parse leaves no params to hold it.
+        extension = File.extname(request[:path].to_s).delete_prefix(".")
+        pinned = Mime[extension].nil? ? request[:params].to_h["format"].to_s : extension
+        return error_response(400, "Bad Request", pinned, request[:path], request, env)
       end
     end
 

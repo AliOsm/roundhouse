@@ -677,6 +677,8 @@ const POST_ANALYZE_PASS_ORDER: &[(&str, &[&str])] = &[
     // App. No ordering constraints among the lowerings; the view
     // lowerer reads what it records, and that runs later, at emit.
     ("html_safe", &["tag_builder"]),
+    // `html_safe` reads the parts of `safe_join` through `compact_blank`, so the call has to stand until then.
+    ("view_compact_blank", &["html_safe"]),
     // Initializer `X.prepend Y` / `X.include Y`: drop the ones naming a
     // constant this tree does not define, and report them. Reads only
     // the class lists, which every earlier pass has finished populating,
@@ -1233,6 +1235,10 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     ran!("send_file");
     html_safe::apply_html_safe_lowering(app);
     ran!("html_safe");
+    if target == crate::build_target::BuildTarget::Spinel {
+        diags.extend(blank::apply_compact_blank_in_views(app));
+    }
+    ran!("view_compact_blank");
     diags.extend(crate::ingest::rake_tasks::gap_diagnostics(app));
     diags.extend(module_mixins::apply_module_mixins_lowering(app));
     ran!("module_mixins");

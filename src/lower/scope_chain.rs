@@ -1819,6 +1819,15 @@ pub struct AssocRegistry {
     /// and finds through the associations its abstract base declares.
     model_parents: HashMap<ClassId, ClassId>,
     has_many_poly: HashMap<(ClassId, Symbol), (Symbol, String)>,
+    /// `has_many` association names targeted by `define_singleton_method`,
+    /// `stub`, or `singleton_class.define_method` anywhere in a CRuby/JRuby
+    /// app or its tests: lowering `<owner>.<assoc>.create!/create/build`
+    /// keeps a runtime `singleton_methods(false).include?(:<assoc>)` check
+    /// so per-instance overrides still intercept the association read.
+    singleton_overridden_assocs: HashSet<Symbol>,
+    /// CRuby `(Model, class_method)` pairs stubbed or singleton-overridden in
+    /// the app or tests (e.g. `Model.stub(:pluck, ...)`).
+    stubbed_class_methods: HashSet<(ClassId, Symbol)>,
 }
 
 /// One association declaration, as the parent-ivar rewrite reads it
@@ -1875,6 +1884,15 @@ pub enum AssocBuildTarget {
 impl AssocRegistry {
     pub(crate) fn with_finder_classes(mut self, classes: &HashMap<ClassId, crate::analyze::ClassInfo>) -> Self {
         self.finder_classes.clone_from(classes);
+        // A module the class extends defines them too, which the models alone do not say.
+        for id in classes.keys() {
+            for name in SCOPED_TERMINALS.iter().chain(UNCATALOGED_BUILDERS) {
+                let name = Symbol::from(*name);
+                if crate::analyze::ClassInfo::class_method_implementation_exists(classes, id, &name) {
+                    self.own_queries.insert((id.clone(), name));
+                }
+            }
+        }
         self
     }
     /// Does some model hold what `<name>` builds or is pushed (see the
@@ -2400,6 +2418,8 @@ impl AssocRegistry {
             assoc_builds,
             model_parents: _,
             has_many_poly,
+            singleton_overridden_assocs: _,
+            stubbed_class_methods: _,
         } = self;
         let key = (model.clone(), name.clone());
         has_many_reader_counts.remove(&key);
@@ -2685,6 +2705,7 @@ pub fn belongs_to_inverse(models: &[Model], owner: &Model, assoc: &Association) 
 pub(crate) fn build_assoc_registry_for_app(app: &crate::App) -> AssocRegistry {
     let resolver = app.const_resolver.for_sources(&app.sources);
     let mut reg = build_assoc_registry(&app.models).with_finder_classes(&crate::analyze::source_finder_classes(app, &resolver));
+    reg.stubbed_class_methods = super::arel::collect_stubbed_model_class_methods_for_app(app);
     for model in &app.models {
         for (name, scale) in app.schema.tables.get(&model.table.0).into_iter().flat_map(crate::lower::sum_symbol::decimal_columns) {
             reg.decimal_columns.insert((model.name.clone(), name), scale);
@@ -2733,7 +2754,48 @@ pub(crate) fn build_assoc_registry_for_app(app: &crate::App) -> AssocRegistry {
     let helper_modules: crate::det::HashSet<&crate::ident::ClassId> =
         app.helper_method_index.values().collect();
     reg.mark_ambiguous_from_library_classes(&app.library_classes, Some(&helper_modules));
+    if app.native_object_extend {
+        let known_has_many: HashSet<Symbol> = reg.has_many_fk.keys().map(|(_, name)| name.clone()).collect();
+        if !known_has_many.is_empty() {
+            let mut overridden = HashSet::default();
+            super::for_each_emit_body_ref(app, &mut |body| {
+                collect_singleton_assoc_overrides(body, &known_has_many, &mut overridden);
+            });
+            reg.singleton_overridden_assocs = overridden;
+        }
+    }
     reg
+}
+
+fn collect_singleton_assoc_overrides(
+    expr: &Expr,
+    known_has_many: &HashSet<Symbol>,
+    out: &mut HashSet<Symbol>,
+) {
+    if let ExprNode::Send { recv: Some(recv), method, args, .. } = &*expr.node {
+        let is_singleton_override = matches!(method.as_str(), "define_singleton_method" | "stub")
+            || (method.as_str() == "define_method"
+                && matches!(
+                    &*recv.node,
+                    ExprNode::Send { method: rm, args: rargs, .. }
+                        if rm.as_str() == "singleton_class" && rargs.is_empty()
+                ));
+        if is_singleton_override
+            && let Some(first) = args.first()
+        {
+            let name = match &*first.node {
+                ExprNode::Lit { value: Literal::Sym { value } } => Some(value.clone()),
+                ExprNode::Lit { value: Literal::Str { value } } => Some(Symbol::from(value.as_str())),
+                _ => None,
+            };
+            if let Some(name) = name
+                && known_has_many.contains(&name)
+            {
+                out.insert(name);
+            }
+        }
+    }
+    expr.node.for_each_child(&mut |sub| collect_singleton_assoc_overrides(sub, known_has_many, out));
 }
 
 /// Extract member names from a `Data.define(:a, :b, ...)` or
@@ -3057,7 +3119,27 @@ pub fn build_assoc_registry(models: &[Model]) -> AssocRegistry {
                         );
                     }
                     let owner_key = a.owner_key();
-                    if let Some(bt) = automatic_inverse(models, m, a) {
+                    let explicit_ctor_inverse = if as_interface.is_none() && owner_key.as_str() == "id" {
+                        explicit_inverse(models, m, a).filter(|inv| {
+                            models.iter().find(|tm| &tm.name == target).is_some_and(|tm| {
+                                tm.associations().any(|ta| {
+                                    matches!(
+                                        ta,
+                                        Association::BelongsTo {
+                                            name: bt,
+                                            foreign_key: bt_fk,
+                                            polymorphic: false,
+                                            primary_key: None,
+                                            ..
+                                        } if bt == inv && bt_fk == foreign_key
+                                    )
+                                })
+                            })
+                        })
+                    } else {
+                        None
+                    };
+                    if let Some(bt) = explicit_ctor_inverse.or_else(|| automatic_inverse(models, m, a)) {
                         reg.has_many_inverse.insert((m.name.clone(), name.clone()), bt);
                     }
                     if m.methods().any(|d| d.name.as_str() == format!("__hold_{name}")) {
@@ -4339,6 +4421,7 @@ fn ends_scoped_body(name: &str, args: &[Expr], block: Option<&Expr>) -> bool {
 const SCOPED_TERMINALS: &[&str] = &[
     "sole", "pick", "take", "take!", "first!", "last!", "second", "second!", "third", "third!", "fourth", "fourth!", "fifth",
     "fifth!", "second_to_last!", "third_to_last!", "many?", "one?", "first_or_initialize",
+    "first_or_create", "first_or_create!",
 ];
 
 /// A call a block's own receiver answers (`[1, 2].instance_exec { take(1) }`), not the class the block is written in.
@@ -7474,6 +7557,25 @@ fn rewrite_send_to_one(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Optio
                     *expr = put(span, Some(var_expr(span, rel)), method, args, block, parenthesized);
                     return Some(self_model.clone());
                 }
+                // Not rooted on the relation: a subclass or a module it extends may define the name, and `self` is that
+                // class. Rails runs the whole body under the relation's `scoping`.
+                if matches!(method.as_str(), "first_or_create" | "first_or_create!") && !own {
+                    let call = put(span, None, method, args, block, parenthesized);
+                    let body = syn(
+                        span,
+                        ExprNode::Lambda {
+                            extra_params: Vec::new(),
+                            rest_param: None,
+                            params: Vec::new(),
+                            block_param: None,
+                            block_locals: Vec::new(),
+                            body: call,
+                            block_style: BlockStyle::Brace,
+                        },
+                    );
+                    *expr = put(span, Some(var_expr(span, rel)), Symbol::from("scoping"), vec![], Some(body), false);
+                    return None;
+                }
                 // A TERMINAL ends on the threaded relation too — `count`
                 // in `Message.paged?` counts THIS association's rows, not
                 // the table's. Safe here and only here: a scope-body
@@ -7663,16 +7765,49 @@ fn rewrite_send_to_one(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Optio
                     || method.as_str() == "all"
                     || CLASS_ROOT_TERMINALS.contains(&method.as_str())
                 {
+                    let is_stubbed_class_method = ctx.owner_objects
+                        && ctx.assocs.stubbed_class_methods.contains(&(m.clone(), method.clone()));
+                    let stub_call = is_stubbed_class_method.then(|| {
+                        put(span, Some(r.clone()), method.clone(), args.clone(), block.clone(), parenthesized)
+                    });
                     // An STI subclass's scope (`lower::sti_scope`) is the
                     // base's relation holding the subclass, so a row
                     // without `type` is built as the subclass, as Rails does.
                     let queried = super::sti_scope::sti_queried_class(method.as_str(), &args);
                     let seed = relation_new(span, queried.as_ref().unwrap_or(&m));
-                    if method.as_str() == "all" {
-                        *expr = seed;
+                    let normal_call = if method.as_str() == "all" {
+                        seed
                     } else {
                         let _ = lower_relation_args(&m, &method, &mut args, ctx);
-                        *expr = put(span, Some(seed), method, args, block, parenthesized);
+                        put(span, Some(seed), method.clone(), args, block, parenthesized)
+                    };
+                    if let Some(stub_call) = stub_call {
+                        let singleton_methods = put(
+                            span,
+                            Some(r),
+                            Symbol::from("singleton_methods"),
+                            vec![syn(span, ExprNode::Lit { value: Literal::Bool { value: false } })],
+                            None,
+                            true,
+                        );
+                        let has_stub = put(
+                            span,
+                            Some(singleton_methods),
+                            Symbol::from("include?"),
+                            vec![syn(span, ExprNode::Lit { value: Literal::Sym { value: method } })],
+                            None,
+                            true,
+                        );
+                        *expr = syn(
+                            span,
+                            ExprNode::If {
+                                cond: has_stub,
+                                then_branch: stub_call,
+                                else_branch: normal_call,
+                            },
+                        );
+                    } else {
+                        *expr = normal_call;
                     }
                     return Some(m);
                 }
@@ -8056,6 +8191,8 @@ fn rewrite_send_to_one(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Optio
                             _ => None,
                         };
                         if let Some(ctor_name) = ctor {
+                            let singleton_guard = ctx.assocs.singleton_overridden_assocs.contains(aname);
+                            let orig_for_singleton = singleton_guard.then(|| (args.clone(), block.clone()));
                             // Constructed here and saved there: Rails runs `before_add` ahead of the save.
                             let called_back = (held
                                 && ctor_name != "new"
@@ -8071,7 +8208,7 @@ fn rewrite_send_to_one(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Optio
                             let guard_unsaved = matches!(ctor_name, "create" | "create!") && (ctx.owner_objects || owner_repeats_safely(ir));
                             // The owner is named to ask it that, or to hold the record, and again as the record's key.
                             let (owner_first, owner_again) =
-                                if holds || guard_unsaved { owner_read_once(ir, aname, span) } else { (ir.clone(), ir.clone()) };
+                                if holds || guard_unsaved || singleton_guard { owner_read_once(ir, aname, span) } else { (ir.clone(), ir.clone()) };
                             // With an automatic inverse the OWNER goes in
                             // under the `belongs_to` name (`room: room`),
                             // as Rails sets the inverse: the record's
@@ -8258,7 +8395,7 @@ fn rewrite_send_to_one(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Optio
                                     let built = std::mem::replace(expr, syn(span, ExprNode::Lit { value: Literal::Nil }));
                                     *expr = put(
                                         span,
-                                        Some(if guard_unsaved { owner_again.clone() } else { owner_first.clone() }),
+                                        Some(if guard_unsaved || singleton_guard { owner_again.clone() } else { owner_first.clone() }),
                                         Symbol::from(match called_back {
                                             Some(prefix) => format!("{prefix}{aname}"),
                                             None => format!("__hold_{aname}"),
@@ -8272,7 +8409,14 @@ fn rewrite_send_to_one(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Optio
                                 if guard_unsaved {
                                     let ty = expr.ty.clone();
                                     let created = std::mem::replace(expr, syn(span, ExprNode::Lit { value: Literal::Nil }));
-                                    let owner_persisted = put(span, Some(owner_first), Symbol::from("persisted?"), vec![], None, false);
+                                    let owner_persisted = put(
+                                        span,
+                                        Some(if singleton_guard { owner_again.clone() } else { owner_first.clone() }),
+                                        Symbol::from("persisted?"),
+                                        vec![],
+                                        None,
+                                        false,
+                                    );
                                     let refusal = put(
                                         span,
                                         None,
@@ -8286,6 +8430,30 @@ fn rewrite_send_to_one(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Optio
                                     );
                                     let check = syn(span, ExprNode::If { cond: owner_persisted, then_branch: syn(span, ExprNode::Lit { value: Literal::Nil }), else_branch: refusal });
                                     *expr = syn(span, ExprNode::Seq { exprs: vec![check, created] });
+                                    expr.ty = ty;
+                                }
+                                if let Some((orig_args, orig_block)) = orig_for_singleton {
+                                    let ty = expr.ty.clone();
+                                    let lowered = std::mem::replace(expr, syn(span, ExprNode::Lit { value: Literal::Nil }));
+                                    let sm = put(
+                                        span,
+                                        Some(owner_first),
+                                        Symbol::from("singleton_methods"),
+                                        vec![syn(span, ExprNode::Lit { value: Literal::Bool { value: false } })],
+                                        None,
+                                        true,
+                                    );
+                                    let has_override = put(
+                                        span,
+                                        Some(sm),
+                                        Symbol::from("include?"),
+                                        vec![syn(span, ExprNode::Lit { value: Literal::Sym { value: aname.clone() } })],
+                                        None,
+                                        true,
+                                    );
+                                    let orig_assoc = put(span, Some(owner_again), aname.clone(), vec![], None, false);
+                                    let orig_call = put(span, Some(orig_assoc), method.clone(), orig_args, orig_block, parenthesized);
+                                    *expr = syn(span, ExprNode::If { cond: has_override, then_branch: orig_call, else_branch: lowered });
                                     expr.ty = ty;
                                 }
                                 return None;

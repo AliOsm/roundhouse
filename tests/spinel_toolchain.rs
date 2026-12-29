@@ -955,6 +955,10 @@ mod inserted_rows_result;
 mod stdlib_singleton_contract;
 #[path = "spinel_toolchain/sti_has_many.rs"]
 mod sti_has_many;
+#[path = "support/route_forms_app.rs"]
+mod route_forms_app;
+#[path = "spinel_toolchain/route_forms.rs"]
+mod route_forms;
 #[path = "support/sti_has_many_app.rs"]
 mod sti_has_many_app;
 #[path = "spinel_toolchain/select_alias_forms.rs"]
@@ -977,6 +981,10 @@ mod relation_update_app;
 mod nested_hidden_id;
 #[path = "support/nested_hidden_id_app.rs"]
 mod nested_hidden_id_app;
+#[path = "spinel_toolchain/view_captured_local.rs"]
+mod view_captured_local;
+#[path = "support/view_captured_local_app.rs"]
+mod view_captured_local_app;
 #[path = "spinel_toolchain/sti_subclass_associations.rs"]
 mod sti_subclass_associations;
 #[path = "support/sti_subclass_associations_app.rs"]
@@ -2160,3 +2168,6 @@ mod controller_response_forms;
 mod token_for_include_app;
 #[path = "spinel_toolchain/token_for_include.rs"]
 mod token_for_include;
+
+#[path = "spinel_toolchain/view_compact_blank.rs"]
+mod view_compact_blank;

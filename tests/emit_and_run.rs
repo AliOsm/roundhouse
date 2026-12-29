@@ -79,6 +79,14 @@ mod time_change_usec_contract;
 mod time_change_usec;
 #[path = "emit_and_run/controller_constant_rooting.rs"]
 mod controller_constant_rooting;
+#[path = "support/route_forms_app.rs"]
+mod route_forms_app;
+#[path = "emit_and_run/route_forms.rs"]
+mod route_forms;
+#[path = "emit_and_run/record_url_defaults.rs"]
+mod record_url_defaults;
+#[path = "emit_and_run/route_scope_options.rs"]
+mod route_scope_options;
 #[path = "emit_and_run/rate_limits.rs"]
 mod rate_limits;
 #[path = "emit_and_run/config_for.rs"]
@@ -1104,6 +1112,10 @@ mod relation_update_app;
 mod nested_hidden_id;
 #[path = "support/nested_hidden_id_app.rs"]
 mod nested_hidden_id_app;
+#[path = "emit_and_run/view_captured_local.rs"]
+mod view_captured_local;
+#[path = "support/view_captured_local_app.rs"]
+mod view_captured_local_app;
 #[path = "emit_and_run/sti_subclass_associations.rs"]
 mod sti_subclass_associations;
 #[path = "support/sti_subclass_associations_app.rs"]
@@ -22487,6 +22499,9 @@ mod rebuild_with_old_violations;
 
 #[path = "emit_and_run/first_or_create_held_list.rs"]
 mod first_or_create_held_list;
+
+#[path = "emit_and_run/class_first_or_create.rs"]
+mod class_first_or_create;
 
 #[path = "emit_and_run/unlisted_attributes.rs"]
 mod unlisted_attributes;

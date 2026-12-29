@@ -12064,7 +12064,9 @@ fn apply_route_table_root(files: &mut [(String, String)], app: &App) {
     // The test helper's route generation puts the root back among the
     // declarations (`RoutingAssertions#generated_route`).
     const ROOT_INSERT: &str = "        routes.insert(RouteTable.root_position, RouteTable.root)\n";
-    let has_root = crate::lower::flatten_routes(app).iter().any(|r| r.path == "/");
+    // Not the flattened routes alone: a root with a constraint is no route to those, and the Ruby family serves it.
+    let has_root = crate::lower::flatten_routes(app).iter().any(|r| r.path == "/")
+        || files.iter().any(|(path, content)| path == "config/routes.rb" && content.contains("def self.root\n"));
     if has_root {
         return;
     }
@@ -12817,6 +12819,25 @@ fn report_enum_before_type_cast(app: &App, target: BuildTarget) {
 const UNION_ANSWERED_MODULE_QUERIES: &[&str] =
     &["method_defined?", "public_method_defined?", "private_method_defined?", "include?"];
 
+/// `first_or_create(!)`, and `first_or_initialize` given attributes or a block, called on a class: the CRuby and JRuby
+/// overlay's (`active_record_bang.rb`). Spinel's class answers a plain `first_or_initialize`.
+fn class_first_or(expr: &crate::expr::Expr, target: &str) -> bool {
+    let crate::expr::ExprNode::Send { method, args, block, .. } = &*expr.node else { return false };
+    !matches!(target, "jruby" | "futamura")
+        && matches!(method.as_str(), "first_or_create" | "first_or_create!" | "first_or_initialize")
+        && !(target == "spinel" && method.as_str() == "first_or_initialize" && args.is_empty() && block.is_none())
+}
+
+fn report_class_first_or(expr: &crate::expr::Expr, target: &str) {
+    let crate::expr::ExprNode::Send { method, .. } = &*expr.node else { return };
+    emit::diagnostics::report_unsupported(
+        expr.span,
+        target,
+        "first_or_create on a model class",
+        format!("`{}` called on the class is the Ruby runtime's; the {target} runtime ships none", method.as_str()),
+    );
+}
+
 fn report_unsupported_bundled_constants(app: &App, target: BuildTarget) {
     report_enum_before_type_cast(app, target);
     if puma_boot_hooks(app) && !matches!(target, BuildTarget::Blog | BuildTarget::Futamura | BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Spinel) {
@@ -12960,6 +12981,36 @@ fn report_unsupported_bundled_constants(app: &App, target: BuildTarget) {
                     && method.receiver == crate::dialect::MethodReceiver::Instance
                 {
                     implicit_assignments(&method.body, target.as_str());
+                }
+            }
+        }
+    }
+    // `first_or_create` with no receiver is the class's only in a model's class method: elsewhere the name is that
+    // class's own (a controller's private method).
+    fn bare_first_or(expr: &crate::expr::Expr, defined: &dyn Fn(&crate::ident::Symbol) -> bool, target: &str) {
+        if let crate::expr::ExprNode::Send { recv: None, method, .. } = &*expr.node
+            && class_first_or(expr, target)
+            && !defined(method)
+        {
+            report_class_first_or(expr, target);
+        }
+        expr.node.for_each_child(&mut |child| bare_first_or(child, defined, target));
+    }
+    if !matches!(target, BuildTarget::Jruby | BuildTarget::Futamura) {
+        let declared = crate::analyze::merged_source_classes(app);
+        // A subclass of a model is a library class.
+        let methods = app.models.iter().flat_map(|m| m.methods().map(move |method| (&m.name, method))).chain(
+            app.library_classes.iter().flat_map(|c| c.methods().map(move |method| (&c.name, method))),
+        );
+        for (owner, method) in methods {
+            if method.receiver == crate::dialect::MethodReceiver::Class
+                && crate::analyze::ClassInfo::active_record_class(&declared, owner)
+            {
+                let defined = |name: &crate::ident::Symbol| {
+                    crate::analyze::ClassInfo::class_method_implementation_exists(&declared, owner, name)
+                };
+                for expr in method.params.iter().filter_map(|param| param.default.as_ref()).chain([&method.body]) {
+                    bare_first_or(expr, &defined, target.as_str());
                 }
             }
         }
@@ -13455,6 +13506,23 @@ fn report_unsupported_bundled_constants(app: &App, target: BuildTarget) {
                 "scoped find-or-create",
                 format!("a find-or-create through a scope, with a block, or with `!` is lowered for {target} only in statement position with literal or variable conditions"),
             );
+        }
+        if let crate::expr::ExprNode::Send { recv: Some(recv), method, .. } = &*expr.node
+            && recv.decisions & crate::expr::CLASS_OBJECT_VALUE != 0
+            && class_first_or(expr, target)
+        {
+            // `(flag ? A : B).first_or_create`: refused when either class leaves it to Rails.
+            let classes = match recv.ty.as_ref() {
+                Some(crate::ty::Ty::Union { variants }) => variants.as_slice(),
+                Some(ty) => std::slice::from_ref(ty),
+                None => &[],
+            };
+            let declared = crate::analyze::merged_source_classes(app);
+            if classes.iter().any(|ty| matches!(ty, crate::ty::Ty::Class { id, .. }
+                if !crate::analyze::ClassInfo::class_method_implementation_exists(&declared, id, method)))
+            {
+                report_class_first_or(expr, target);
+            }
         }
         // `translate_site` / `translate_runtime` are reported with their call (`report_i18n_table_sites`).
         if let crate::expr::ExprNode::Send { recv: Some(recv), method, .. } = &*expr.node

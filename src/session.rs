@@ -53,6 +53,11 @@ fn analyze_and_lower_in_session(app: &mut App, target: crate::build_target::Buil
     if target == crate::build_target::BuildTarget::Spinel {
         crate::ingest::source_gem_autoload::answer_nil(app);
     }
+    // Unflatten test helpers that must keep Ruby keyword parameters (e.g.
+    // context-bound defaults like `headers: @headers` or `**splat` callers)
+    // before analysis so their inferred signatures and `normalize_trailing_kwargs`
+    // see the real keyword contract instead of a positional Hash parameter.
+    crate::lower::helper_kwargs::unflatten_test_helpers(app);
     let mut analyzer = crate::analyze::Analyzer::new(app);
     analyzer.analyze(app);
     // Before the shake: a render that becomes `render_in` is what reaches the object's rendering code (a gem's).

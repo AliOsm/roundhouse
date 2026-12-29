@@ -1459,6 +1459,13 @@ pub fn class_info_from_library_class(lc: &LibraryClass) -> crate::analyze::Class
                     info.class_method_kinds.insert(m.name.clone(), kind);
                 }
             }
+            if m.params.iter().any(|p| p.from_keyword) {
+                match m.receiver {
+                    MethodReceiver::Instance => &mut info.from_keyword_instance_methods,
+                    MethodReceiver::Class => &mut info.from_keyword_class_methods,
+                }
+                .insert(m.name.clone());
+            }
         }
     }
     info
