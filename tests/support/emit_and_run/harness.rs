@@ -1832,79 +1832,35 @@ pub mod bundle {
     }
 
     /// The defs `script` writes at its top level, by name, and the script without them. None where it has none, or where
-    /// they are not plain to take out.
+    /// one read before the script runs would answer otherwise.
     // Not left under the case's `if ARGV[0]`: Spinel refuses any `respond_to?` of a name only the run knows beside a def it takes as conditional.
     pub fn top_level_defs(script: &str) -> Option<(Vec<(String, String)>, String)> {
-        // Not a script with a heredoc: a line of its text can read as a def.
-        if script.match_indices("<<").any(|(at, _)| script[at + 2..].starts_with(|c: char| matches!(c, '~' | '-' | '"' | '\'' | '_') || c.is_ascii_alphabetic())) {
-            return None;
-        }
-        let (mut defs, mut rest): (Vec<(String, String)>, String) = (Vec::new(), String::new());
-        let mut lines = script.lines().peekable();
-        // Not trusted to the indent: a def can be written at the margin inside a class or an `if`.
-        let mut open = 0i32;
-        while let Some(line) = lines.next() {
-            let Some(after) = line.strip_prefix("def ") else {
-                open += margin_depth(line);
-                if open < 0 {
-                    return None;
-                }
-                rest.push_str(line);
-                rest.push('\n');
-                continue;
-            };
-            if open != 0 {
+        let parsed = ruby_prism::parse(script.as_bytes());
+        let program = parsed.node().as_program_node().filter(|_| parsed.errors().count() == 0)?;
+        let (mut defs, mut rest, mut at): (Vec<(String, String)>, String, usize) = (Vec::new(), String::new(), 0);
+        for statement in program.statements().body().iter() {
+            let bare = statement.as_call_node().filter(|call| call.receiver().is_none());
+            if bare.is_some_and(|call| matches!(call.name().as_slice(), b"public" | b"private" | b"protected")) {
                 return None;
             }
-            let name: String = after.chars().take_while(|c| c.is_alphanumeric() || matches!(c, '_' | '?' | '!')).collect();
-            let signature = &after[name.len()..];
-            // Not `def self.x` or an operator, and not one name twice: which of the two holds depends on where the script is.
-            if name.is_empty() || signature.starts_with(['.', '=']) || defs.iter().any(|(n, _)| *n == name) {
-                return None;
-            }
+            let Some(def) = statement.as_def_node().filter(|def| def.receiver().is_none()) else { continue };
+            let (start, end) = (def.location().start() as usize, def.location().end() as usize);
+            let name = String::from_utf8_lossy(def.name().as_slice()).into_owned();
+            let line = script[..start].rfind('\n').map_or(0, |n| n + 1);
+            let next = script[end..].find('\n').map_or(script.len(), |n| end + n + 1);
+            let alone = script[line..start].trim().is_empty() && script[end..next].trim().is_empty();
             // Not one the script names before it: `defined?(helper)` above the def answers nil.
-            if names(&rest, &name) {
+            if !alone || !name.starts_with(|c: char| c.is_alphabetic() || c == '_') || names(&script[..start], &name) {
                 return None;
             }
-            let mut text = format!("{line}\n");
-            let endless = signature.starts_with(" = ") || signature.contains(") = ");
-            if endless {
-                let count = |of: &[char]| line.matches(of).count();
-                let goes_on = line.ends_with(['=', ',', '\\', '|', '&', '+', '-', '*', '.', '?', ':'])
-                    || lines.peek().is_some_and(|next| next.starts_with([' ', '\t', '.', '&', ')', ']', '}']));
-                if count(&['(', '[', '{']) != count(&[')', ']', '}']) || goes_on {
-                    return None;
-                }
-            } else if !line.ends_with("; end") {
-                loop {
-                    let body = lines.next()?;
-                    text.push_str(body);
-                    text.push('\n');
-                    if body == "end" {
-                        break;
-                    }
-                    if !body.is_empty() && !body.starts_with([' ', '\t']) {
-                        return None;
-                    }
-                }
-            }
-            defs.push((name, text));
+            defs.push((name, format!("{}\n", &script[line..end])));
+            rest.push_str(&script[at..line]);
+            at = next;
         }
-        (!defs.is_empty() && open == 0).then_some((defs, rest))
-    }
-
-    /// How many more blocks `line` opens at the margin than it closes.
-    fn margin_depth(line: &str) -> i32 {
-        let word = line.split(|c: char| !(c.is_alphanumeric() || c == '_')).next().unwrap_or("");
-        if word == "end" || line.starts_with([')', ']', '}']) {
-            return -1;
-        }
-        let code = line.trim_end();
-        let opens = matches!(word, "class" | "module" | "if" | "unless" | "while" | "until" | "case" | "begin" | "for")
-            || code.ends_with(['(', '[', '{'])
-            || code.ends_with(" do")
-            || code.ends_with('|') && (code.contains(" do |") || code.contains("{ |"));
-        i32::from(opens && !line.starts_with([' ', '\t']) && !code.ends_with(" end"))
+        rest.push_str(&script[at..]);
+        // Not where a def ends before its text does: `def text = <<~T` has its heredoc below it.
+        let whole = |ruby: &str| ruby_prism::parse(ruby.as_bytes()).errors().count() == 0;
+        (!defs.is_empty() && whole(&rest) && defs.iter().all(|(_, text)| whole(text))).then_some((defs, rest))
     }
 
     fn names(text: &str, name: &str) -> bool {
