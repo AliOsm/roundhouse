@@ -449,6 +449,16 @@ impl ClassBody {
         })
     }
 
+    /// The value of each constant, the writes and the calls, in run order,
+    /// each with whether it is a write to a class variable.
+    pub fn expressions(&self) -> impl Iterator<Item = (&Expr, bool)> {
+        self.0.iter().filter_map(|s| match &s.item {
+            BodyItem::Variable(write) => Some((write, true)),
+            BodyItem::Call(expr) | BodyItem::Constant((_, expr)) | BodyItem::TopLevelConstant((_, expr)) => Some((expr, false)),
+            _ => None,
+        })
+    }
+
     /// The writes and calls, in run order: what the list itself holds.
     pub fn held(&self) -> impl Iterator<Item = &Expr> {
         self.0.iter().filter_map(|s| match &s.item {
@@ -851,13 +861,6 @@ impl<'a> RunOrder<'a> {
             Some(step) => self.find(statement.span, Some(step)).unwrap_or_else(|| self.place(step.at)),
             None => self.place(statement.span),
         }
-    }
-
-    /// Whether `a` runs no later than `b`; none when the list has not both,
-    /// and two files wrote them.
-    pub fn runs_by(&self, a: &Expr, b: &Expr) -> Option<bool> {
-        let (first, second) = (self.place_of(a), self.place_of(b));
-        ((first.listed && second.listed) || a.span.file == b.span.file).then(|| first <= second)
     }
 
     /// Where the class's own statement at `offset` runs; with none there,
