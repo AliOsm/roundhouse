@@ -24,6 +24,10 @@
 //! (article_broadcasts, views suite) tracked in
 //! `project_lowered_ir_gaps_for_runnability`.
 
+#[path = "support/redirect_options_app.rs"]
+mod redirect_options_app;
+#[path = "spinel_toolchain/redirect_options.rs"]
+mod redirect_options;
 #[path = "support/route_params_app.rs"]
 mod route_params_app;
 #[path = "spinel_toolchain/route_params.rs"]

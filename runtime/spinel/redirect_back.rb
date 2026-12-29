@@ -35,7 +35,7 @@ module ActionController
 
     # Rails' `_compute_redirect_to_location` for a String, then its two checks.
     def redirect_location(target, allow_other_host)
-      raise ArgumentError, "Cannot redirect to nil!" if target.nil?
+      raise ActionController::ActionControllerError, "Cannot redirect to nil!" if target.nil?
       text = target.to_s
       unless text.start_with?("//") || uri_scheme_prefix?(text)
         # Not joined to the host as Rails does before 8.1's defaults: `evil.com` would name the host `blog.testevil.com`.
@@ -48,6 +48,15 @@ module ActionController
         raise ActionController::Redirecting::UnsafeRedirectError, "The redirect URL #{text} contains one or more illegal HTTP header field character. Set of legal characters defined in https://datatracker.ietf.org/doc/html/rfc7230#section-3.2.6"
       end
       allow_other_host ? text : same_host_location(text)
+    end
+
+    # `url_for`'s `host:`, `protocol:` and `port:`; what is not named is the request's.
+    def url_at_site(path, site)
+      return url_from_path(path, site[:protocol]&.to_s, site[:port], site.key?(:port)) if site[:host].nil?
+      asked = site[:port]
+      port = site.key?(:port) ? asked.to_s : ActionController.url_port_of(request_host_for_redirect)
+      protocol = site[:protocol].nil? ? request_protocol_for_url : site[:protocol].to_s
+      ActionController.build_host_url(protocol, site[:host].to_s, port, path)
     end
 
     # A method of its own: the routes' `redirect(…)` controller overrides it, as Rails' routing redirects go to any host.

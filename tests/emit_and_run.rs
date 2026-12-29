@@ -9,6 +9,10 @@
 mod route_params_app;
 #[path = "emit_and_run/route_params.rs"]
 mod route_params;
+#[path = "support/redirect_options_app.rs"]
+mod redirect_options_app;
+#[path = "emit_and_run/redirect_options.rs"]
+mod redirect_options;
 #[path = "support/data_record_siblings.rs"]
 mod data_record_siblings_contract;
 #[path = "support/render_strings_app.rs"]
