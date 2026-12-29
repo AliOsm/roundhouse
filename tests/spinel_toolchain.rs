@@ -751,6 +751,10 @@ mod route_files_as_drawn_app;
 mod route_files_as_drawn;
 #[path = "support/route_files.rs"]
 mod route_files_contract;
+#[path = "support/field_named_at_render_app.rs"]
+mod field_named_at_render_app;
+#[path = "spinel_toolchain/field_named_at_render.rs"]
+mod field_named_at_render;
 #[path = "support/render_strings_app.rs"]
 mod render_strings_app;
 #[path = "spinel_toolchain/render_strings.rs"]
@@ -1915,6 +1919,10 @@ mod filter_ivar_type;
 #[path = "support/jbuilder_cases.rs"]
 #[allow(dead_code)]
 mod jbuilder_cases;
+#[path = "support/jbuilder_trees_app.rs"]
+mod jbuilder_trees_app;
+#[path = "spinel_toolchain/jbuilder_trees.rs"]
+mod jbuilder_trees;
 #[path = "spinel_toolchain/jbuilder_blocks_and_values.rs"]
 mod jbuilder_blocks_and_values;
 #[path = "support/time_tag_text_app.rs"]

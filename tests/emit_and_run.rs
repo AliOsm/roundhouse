@@ -15,6 +15,10 @@ mod route_params_app;
 mod route_params;
 #[path = "support/data_record_siblings.rs"]
 mod data_record_siblings_contract;
+#[path = "support/field_named_at_render_app.rs"]
+mod field_named_at_render_app;
+#[path = "emit_and_run/field_named_at_render.rs"]
+mod field_named_at_render;
 #[path = "support/render_strings_app.rs"]
 mod render_strings_app;
 #[path = "emit_and_run/render_strings.rs"]
@@ -22564,6 +22568,10 @@ mod dynamic_where_forms;
 mod enum_cross_class_mapping;
 #[path = "emit_and_run/jbuilder_record_values.rs"]
 mod jbuilder_record_values;
+#[path = "support/jbuilder_trees_app.rs"]
+mod jbuilder_trees_app;
+#[path = "emit_and_run/jbuilder_trees.rs"]
+mod jbuilder_trees;
 #[path = "support/jbuilder_cases.rs"]
 mod jbuilder_cases;
 #[path = "emit_and_run/jbuilder_extract_temporal.rs"]
