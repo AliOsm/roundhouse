@@ -135,7 +135,7 @@ pub(super) fn apply(app: &mut App) -> Vec<Diagnostic> {
 }
 
 /// The calls a strict target has no method for: all but the five its models' own bodies are rewritten from.
-pub(super) fn unanswered(app: &App, target: crate::project::BuildTarget) -> Vec<Diagnostic> {
+pub(super) fn unanswered(app: &App, target: crate::build_target::BuildTarget) -> Vec<Diagnostic> {
     if !mentions_broadcast(app) {
         return Vec::new();
     }
@@ -150,7 +150,7 @@ pub(super) fn unanswered(app: &App, target: crate::project::BuildTarget) -> Vec<
 }
 
 fn unanswered_in(
-    e: &Expr, owner: bool, kinds: &HashMap<&str, Kind>, own: &crate::det::HashSet<Symbol>, target: crate::project::BuildTarget, out: &mut Vec<Diagnostic>,
+    e: &Expr, owner: bool, kinds: &HashMap<&str, Kind>, own: &crate::det::HashSet<Symbol>, target: crate::build_target::BuildTarget, out: &mut Vec<Diagnostic>,
 ) {
     const REWRITTEN: [&str; 5] = ["broadcast_append_to", "broadcast_prepend_to", "broadcast_replace_to", "broadcast_update_to", "broadcast_remove_to"];
     if let ExprNode::Send { recv, method, .. } = &*e.node

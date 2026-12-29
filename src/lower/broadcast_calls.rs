@@ -29,7 +29,7 @@ pub(crate) mod records;
 pub(crate) mod suppress;
 
 use crate::app::App;
-use crate::project::BuildTarget;
+use crate::build_target::BuildTarget;
 use crate::dialect::{ControllerBodyItem, Model, ModelBodyItem};
 use crate::expr::{Expr, ExprNode};
 use crate::ident::ClassId;

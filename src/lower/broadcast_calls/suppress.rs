@@ -6,7 +6,7 @@ use crate::app::App;
 use crate::dialect::{ControllerBodyItem, MethodReceiver, ModelBodyItem};
 use crate::expr::{Expr, ExprNode, Literal};
 use crate::ident::{ClassId, Symbol};
-use crate::project::BuildTarget;
+use crate::build_target::BuildTarget;
 use crate::span::Span;
 use crate::ty::Ty;
 
