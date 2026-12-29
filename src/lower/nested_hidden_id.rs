@@ -63,7 +63,12 @@ fn branches(e: &Expr) -> bool {
 
 /// Whether `e` is a block that names `param` again: what it calls on the name is another builder's.
 fn binds(e: &Expr, param: &Symbol) -> bool {
-    matches!(&*e.node, ExprNode::Lambda { params, .. } if params.contains(param))
+    let ExprNode::Lambda { params, extra_params, rest_param, block_param, block_locals, .. } = &*e.node else { return false };
+    params.contains(param)
+        || extra_params.iter().any(|extra| extra.name == *param)
+        || rest_param.as_ref() == Some(param)
+        || block_param.as_ref() == Some(param)
+        || block_locals.contains(param)
 }
 
 fn contains(e: &Expr, param: &Symbol) -> bool {
@@ -171,8 +176,8 @@ fn place(e: &Expr, param: &Symbol, wrote: &Symbol, shown: Option<&Symbol>, top: 
 fn inside(stmt: &Expr, param: &Symbol, wrote: &Symbol, shown: Option<&Symbol>, ends: bool) -> Option<Expr> {
     fn walk(e: &mut Expr, go: &dyn Fn(&Expr, Option<bool>) -> Option<Expr>, param: &Symbol, ends: bool, ok: &mut bool) {
         // Another value of the name: what is called on it is not this builder's, though what the block shows is shown here.
-        if let ExprNode::Lambda { params, body, .. } = &mut *e.node
-            && params.contains(param)
+        if binds(e, param)
+            && let ExprNode::Lambda { body, .. } = &mut *e.node
         {
             match go(body, None) {
                 Some(placed) => *body = placed,
@@ -206,6 +211,8 @@ fn inside(stmt: &Expr, param: &Symbol, wrote: &Symbol, shown: Option<&Symbol>, e
             ExprNode::BeginRescue { .. } => *ok = false,
             // Its right side is no statement a mark can stand before.
             ExprNode::BoolOp { .. } | ExprNode::RescueModifier { .. } => *ok &= !contains(e, param),
+            // Its block does not run where the text is stored, so no mark in it would say what was shown.
+            ExprNode::Send { recv: None, method, block: Some(_), .. } if matches!(method.as_str(), "cache" | "cache_if" | "cache_unless") => *ok = false,
             ExprNode::Send { recv: None, method, block: Some(block), .. } if matches!(method.as_str(), "capture" | "content_for" | "provide") => *ok &= !contains(block, param),
             _ => e.node.for_each_child_mut(&mut |c| walk(c, go, param, false, ok)),
         }
