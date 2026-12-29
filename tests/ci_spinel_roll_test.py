@@ -1025,6 +1025,15 @@ class Campfire(unittest.TestCase):
     def test_a_candidate_stopped_at_the_limit_that_the_pinned_revision_builds_within_is_held(self):
         with tempfile.TemporaryDirectory() as directory:
             self.assertEqual(self.built(directory, candidate=124, baseline=0), ("regressions", "Campfire's build: stopped at the build's limit"))
+            # The stop is the item's sentence: a refusal fixed since is not what the issue goes on quoting for it.
+            write_work(Path(directory))
+            result, _ = roll.verdict(directory, [], [], "c" * 40, "b" * 40, campfire=True)
+            self.assertEqual([item["line"] for item in result["items"] if item["key"] == "campfire"], ["stopped at the build's limit"])
+            starts = {"pin": "b" * 40, "whole": "1" * 40, "unknown": {}, "light": None, "last": None,
+                      "starts": {"campfire": [{"good": "b" * 40, "bad": "1" * 40, "line": "spinel: unsupported a splat", "seen": "2" * 40}]}}
+            kept = roll.next_starts(starts, result)["starts"]["campfire"]
+            self.assertEqual([(entry["good"], entry["bad"], entry["line"]) for entry in kept],
+                             [("b" * 40, "1" * 40, "spinel: unsupported a splat"), ("2" * 40, "c" * 40, "stopped at the build's limit")])
 
     def test_an_emit_without_a_result_is_not_read_as_a_failure_both_share(self):
         with tempfile.TemporaryDirectory() as directory:
