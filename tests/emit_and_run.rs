@@ -22576,6 +22576,8 @@ mod class_first_or_create;
 mod record_blocks;
 #[path = "emit_and_run/record_class_calls.rs"]
 mod record_class_calls;
+#[path = "emit_and_run/mutable_attributes.rs"]
+mod mutable_attributes;
 #[path = "emit_and_run/batch_enumerators.rs"]
 mod batch_enumerators;
 
