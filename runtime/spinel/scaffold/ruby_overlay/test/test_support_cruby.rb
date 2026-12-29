@@ -263,7 +263,11 @@ module ActionCable
         [:text, value]
       end
       want = wire.(data)
-      payloads = entries.map { |entry| entry[:payload] }.compact
+      # A Turbo action is logged as its parts, not as a payload.
+      payloads = entries.map do |entry|
+        next entry[:payload] if entry[:action] == :message
+        Broadcasts.render_fragment(action: entry[:action], target: entry[:target], html: entry[:html], attributes: entry[:attributes].to_s)
+      end.compact
       return if payloads.any? { |payload| wire.(payload) == want }
       raise "assert_broadcast_on failed: no broadcast to #{stream.inspect} carried #{want.last.inspect}; " \
             "got #{payloads.inspect}"

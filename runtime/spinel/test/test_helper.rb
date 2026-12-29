@@ -1032,9 +1032,16 @@ module ActionCable
         else
           Broadcasts.log.select { |entry| entry[:stream] == stream }
         end
+      # As the text it goes out as: a Turbo action is logged as its parts, and `pubsub` writes the two alike.
       want = JSON.parse(ActionCable.payload_json(data))
-      payloads = entries.map { |entry| entry[:payload] }.compact
-      return if payloads.any? { |payload| JSON.parse(payload.to_s) == want }
+      payloads = entries.map do |entry|
+        if entry[:action] == :message
+          entry[:payload].to_s
+        else
+          JSON.generate(Broadcasts.render_fragment(action: entry[:action], target: entry[:target], html: entry[:html], attributes: entry[:attributes].to_s))
+        end
+      end
+      return if payloads.any? { |payload| JSON.parse(payload) == want }
       raise "assert_broadcast_on failed: no broadcast to #{stream.inspect} carried #{JSON.generate(want)}; " \
             "got #{payloads.inspect}"
     end
