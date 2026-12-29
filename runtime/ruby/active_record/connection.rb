@@ -3806,10 +3806,10 @@ module ActiveRecord
       nil
     end
 
-    # Not a copy: Rails' `becomes` hands the record it makes the errors of the one it came from.
+    # Not the other's own Arrays: Rails' `becomes` copies the errors, and clearing one record's leaves the other's.
     def _take_errors(other)
-      @errors = other.errors
-      @error_details = other.error_details
+      @errors = other.errors.to_a.dup
+      @error_details = other.error_details.dup
       nil
     end
 

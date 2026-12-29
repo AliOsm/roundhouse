@@ -3,7 +3,7 @@
 
 use crate::app::App;
 use crate::det::{HashMap, HashSet};
-use crate::dialect::{LibraryClass, MethodDef, MethodReceiver, ModelBodyItem};
+use crate::dialect::{MethodDef, MethodReceiver, ModelBodyItem};
 use crate::expr::{Expr, ExprNode};
 use crate::ident::{ClassId, Symbol};
 use crate::ty::Ty;
@@ -20,9 +20,6 @@ struct Classes {
 impl Classes {
     fn new(app: &App) -> Self {
         let mut tables: HashMap<ClassId, ClassId> = app.models.iter().map(|m| (m.name.clone(), m.name.clone())).collect();
-        let defines = |lc: &LibraryClass, name: &str| lc.methods().any(|d| d.name.as_str() == name);
-        let mut own_build: HashSet<ClassId> =
-            app.models.iter().filter(|m| m.methods().any(|d| d.name.as_str() == "build")).map(|m| m.name.clone()).collect();
         loop {
             let under: Vec<(ClassId, ClassId)> = app
                 .library_classes
@@ -35,16 +32,30 @@ impl Classes {
             }
             tables.extend(under);
         }
-        // A module may be extended into any of them.
-        if app.library_classes.iter().any(|lc| lc.is_module && defines(lc, "build")) {
-            own_build.extend(tables.keys().cloned());
-        }
-        own_build.extend(app.library_classes.iter().filter(|lc| defines(lc, "build")).map(|lc| lc.name.clone()));
-        let inherited: Vec<ClassId> = tables.iter().filter(|(_, base)| own_build.contains(*base)).map(|(c, _)| c.clone()).collect();
-        own_build.extend(inherited);
-        let mut own_becomes: HashSet<ClassId> =
-            app.models.iter().filter(|m| m.methods().any(|d| d.name.as_str() == "becomes")).map(|m| m.name.clone()).collect();
-        own_becomes.extend(app.library_classes.iter().filter(|lc| defines(lc, "becomes")).map(|lc| lc.name.clone()));
+        let own = |name: &str, side: MethodReceiver| -> HashSet<ClassId> {
+            let has = |d: &MethodDef| d.receiver == side && d.name.as_str() == name;
+            // A module's instance method answers for whatever includes or extends it, which this does not follow.
+            let by_module = app
+                .library_classes
+                .iter()
+                .any(|lc| lc.is_module && lc.methods().any(|d| d.receiver == MethodReceiver::Instance && d.name.as_str() == name));
+            let mut own: HashSet<ClassId> = app.models.iter().filter(|m| by_module || m.methods().any(has)).map(|m| m.name.clone()).collect();
+            own.extend(app.library_classes.iter().filter(|lc| !lc.is_module && lc.methods().any(has)).map(|lc| lc.name.clone()));
+            loop {
+                let under: Vec<ClassId> = app
+                    .library_classes
+                    .iter()
+                    .filter(|lc| !own.contains(&lc.name) && lc.parent.as_ref().is_some_and(|p| own.contains(p)))
+                    .map(|lc| lc.name.clone())
+                    .collect();
+                if under.is_empty() {
+                    break own;
+                }
+                own.extend(under);
+            }
+        };
+        let own_build = own("build", MethodReceiver::Class);
+        let own_becomes = own("becomes", MethodReceiver::Instance);
         Classes { tables, own_build, own_becomes }
     }
 
@@ -121,14 +132,18 @@ fn synthesize(app: &mut App, classes: &Classes, becoming: &HashSet<ClassId>) {
         let base = &classes.tables[class];
         let Some(model) = app.models.iter().find(|m| &m.name == base) else { continue };
         let columns = app.schema.tables.get(&model.table.0).map(|t| t.columns.as_slice()).unwrap_or_default();
-        let copies: String = columns
-            .iter()
-            .filter(|c| c.name.as_str() != "id")
-            .map(|c| format!("  record[:{0}] = source[:{0}]\n", c.name.as_str()))
-            .collect();
+        let copy = |value: &dyn Fn(&str) -> String| -> String {
+            columns
+                .iter()
+                .filter(|c| c.name.as_str() != "id")
+                .map(|c| format!("  record[:{0:?}] = {1}\n", c.name.as_str(), value(&format!("{:?}", c.name.as_str()))))
+                .collect()
+        };
+        let (saved, current) = (copy(&|c| format!("source.attribute_in_database({c})")), copy(&|c| format!("source[:{c}]")));
         let source = format!(
-            "def self.{BECOMES_OF}(source)\n  record = {}.new\n{copies}  record.id = source.id\n  if source.persisted?\n    record.mark_persisted!\n    \
-             record._note_hydrated unless source.changed?\n  end\n  record._take_errors(source)\n  record\nend\n",
+            "def self.{BECOMES_OF}(source)\n  record = {}.new\n  if source.persisted? && source.changed?\n{saved}    record.id = source.id\n    \
+             record.mark_persisted!\n    record._note_hydrated\n  end\n{current}  record.id = source.id\n  if source.persisted? && !source.changed?\n    \
+             record.mark_persisted!\n    record._note_hydrated\n  end\n  record._take_errors(source)\n  record\nend\n",
             class.0.as_str(),
         );
         let mut method = crate::runtime_src::parse_methods(&source).expect("becomes source parses").remove(0);
