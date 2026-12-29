@@ -1,5 +1,6 @@
 use ruby_prism::{CallNode, Node};
 
+use crate::class_body::BodyStatement;
 use crate::dialect::{LibraryClass, LibraryClassOrigin, MethodReceiver};
 use crate::expr::{Expr, ExprNode};
 use crate::ident::{ClassId, Symbol};
@@ -169,6 +170,8 @@ pub(super) fn collect(
         let mut factory_constants = Vec::new();
         let mut unknown_calls = Vec::new();
         let mut includes = Vec::new();
+        // Where each constant, `include` and call is, as the walk goes.
+        let mut ran = crate::class_body::ClassBody::default();
         let block_statements = flatten_statements(body);
         let named = super::define_method_loop::named_visibility(&block_statements);
         // A bare `private` before the loop would make its methods private;
@@ -229,7 +232,9 @@ pub(super) fn collect(
                     return Err(IngestError::Unsupported { file: file.into(), message: "Data delegate constant target or non-member target has unverified lexical lookup".into() });
                 }
                 // The shared delegate pass validates options and expands these forwarders.
-                unknown_calls.push(ingest_expr(&statement, file)?);
+                let expr = ingest_expr(&statement, file)?;
+                ran.push(BodyStatement::own(expr.span));
+                unknown_calls.push(expr);
             } else if !bare_marker
                 && super::define_method_loop::defining_loop_shape(&statement)
                 && let Some(unrolled) = super::define_method_loop::unroll(&statement, &id, file, MethodReceiver::Instance, &named, false)
@@ -239,6 +244,7 @@ pub(super) fn collect(
             } else if let Some(paths) = statement.as_call_node().and_then(|call| constant_include(&call)) {
                 // `Data.define(:value) { include Name }`: Ruby runs the block on the new class, so the module is its own include.
                 let modules = paths.iter().map(|path| ClassId(Symbol::from(path.join("::")))).collect();
+                ran.push(BodyStatement::own(node_span(&statement, file)));
                 includes.extend(crate::dialect::Include::of_call(modules, node_span(&statement, file)));
             } else if let Some(target) = statement.as_call_node().and_then(|call| delegate_missing_target(&call)) {
                 // Rails' `delegate_missing_to :target` (active_support/core_ext/module/delegation.rb): the two
@@ -306,6 +312,7 @@ pub(super) fn collect(
                 if value_expr.span.is_synthetic() {
                     value_expr.span = node_span(&statement, file);
                 }
+                ran.push(BodyStatement::own(value_expr.span));
                 factory_constants.push((Symbol::from(const_name), value_expr));
             } else if let Some(write) = statement.as_constant_write_node() {
                 let constant = constant_id_str(&write.name()).to_string();
@@ -339,17 +346,14 @@ pub(super) fn collect(
         if !unknown_calls.is_empty() && (missing_delegate || methods.iter().any(|method| method.receiver == crate::dialect::MethodReceiver::Class && method.name.as_str() == "delegate")) {
             return Err(IngestError::Unsupported { file: file.into(), message: if missing_delegate { "Data.define blocks combining delegate and delegate_missing_to are not modeled" } else { "app-defined delegate on a Data class is not modeled" }.into() });
         }
+        ran.take_walked(factory_constants, includes, unknown_calls);
         let factory = LibraryClass {
             parent: Some(ClassId(Symbol::from("Data"))),
             parent_span: node_span(&call.receiver().unwrap(), file),
             origin: Some(LibraryClassOrigin::DataFactory {
                 declaration_span: node_span(&call.as_node(), file),
             }),
-            ran: {
-                let mut ran = crate::class_body::ClassBody::default();
-                ran.take_walked(factory_constants, includes, unknown_calls);
-                ran
-            },
+            ran,
             ..LibraryClass::new(id)
         }.with_methods(methods);
         factories.push(factory);
