@@ -1961,6 +1961,9 @@ end
 if defined?(ActionView::TestCase)
   module ActionView
     class TestCase
+      # Every view helper is the test case's own method in Rails.
+      include ActionView::ViewDynamicDispatch
+
       alias_method :__rh_shared_view_setup, :setup unless method_defined?(:__rh_shared_view_setup)
 
       def setup

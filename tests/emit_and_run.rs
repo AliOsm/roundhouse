@@ -653,6 +653,8 @@ mod gem_method_require_contract;
 mod gem_method_require;
 #[path = "support/block_arg_conditional.rs"]
 mod block_arg_conditional_contract;
+#[path = "emit_and_run/turbo_broadcastable.rs"]
+mod turbo_broadcastable;
 #[path = "emit_and_run/unnamed_block_rest.rs"]
 mod unnamed_block_rest;
 #[path = "emit_and_run/block_arg_conditional.rs"]
