@@ -25264,6 +25264,10 @@ mod rescue_from_env_guard;
 mod url_options_hash_local_app;
 #[path = "emit_and_run/url_options_hash_local.rs"]
 mod url_options_hash_local;
+#[path = "support/formless_collection_select_app.rs"]
+mod formless_collection_select_app;
+#[path = "emit_and_run/formless_collection_select.rs"]
+mod formless_collection_select;
 #[path = "support/as_json_keyword_call_app.rs"]
 mod as_json_keyword_call_app;
 #[path = "support/params_merge_wins_app.rs"]

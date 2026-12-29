@@ -241,6 +241,7 @@ pub mod spec;
 pub mod type_ascription;
 pub mod sql_functions;
 mod select_aliases;
+pub(crate) mod formless_fields;
 pub mod structure_sql;
 pub mod survey;
 mod tableless_inheritance;
