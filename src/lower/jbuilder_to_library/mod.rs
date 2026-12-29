@@ -1045,6 +1045,7 @@ fn only_reads(e: &Expr) -> bool {
         ExprNode::Assign { .. } | ExprNode::OpAssign { .. } | ExprNode::MultiAssign { .. } | ExprNode::Lambda { .. } => return false,
         ExprNode::Send { method, .. } if method.as_str() == "raise" => return false,
         ExprNode::Send { method, .. } if method.as_str().len() > 1 && method.as_str().ends_with(['!', '=']) && !matches!(method.as_str(), "==" | "!=" | "<=" | ">=" | "===") => return false,
+        ExprNode::Send { method, .. } if method.as_str() == "<<" => return false,
         _ => {}
     }
     let mut ok = true;
@@ -1107,8 +1108,10 @@ fn emit_object_filled(raw_stmts: &[&Expr], ctx: &Ctx) -> (Vec<Expr>, bool) {
         };
         let whole = match only {
             JbStmt::ArrayPartial { collection, partial_path, item_var, locals } => {
-                let (mut stmts, locals) = bind_partial_locals(locals, item_var, ctx);
-                stmts.extend(emit_array_partial(collection, partial_path, item_var, &locals, ctx));
+                let (mut stmts, over) = bind_rendered(collection, locals, ctx);
+                let (bound, locals) = bind_partial_locals(locals, item_var, ctx);
+                stmts.extend(bound);
+                stmts.extend(emit_array_partial(&over, partial_path, item_var, &locals, ctx));
                 Some(stmts)
             }
             JbStmt::Partial { partial_path, locals } => {
@@ -1591,8 +1594,10 @@ fn array_value_appends(stmt: &Expr, ctx: &Ctx) -> Vec<Expr> {
     }
     match classify(stmt) {
         JbStmt::ArrayPartial { collection, partial_path, item_var, locals } => {
-            let (mut stmts, locals) = bind_partial_locals(&locals, &item_var, ctx);
-            stmts.extend(nil_collection_guard(collection, ctx, |read| emit_array_partial(&read, &partial_path, &item_var, &locals, ctx)));
+            let (mut stmts, over) = bind_rendered(collection, &locals, ctx);
+            let (bound, locals) = bind_partial_locals(&locals, &item_var, ctx);
+            stmts.extend(bound);
+            stmts.extend(nil_collection_guard(&over, ctx, |read| emit_array_partial(&read, &partial_path, &item_var, &locals, ctx)));
             stmts
         }
         JbStmt::ArrayBlock { collection, item_var, body } => emit_array_block(collection, &item_var, body, ctx),
@@ -1740,6 +1745,8 @@ fn emit_pairs(
                 // Jbuilder's `_set_inline_partial` answers `[]` for a
                 // nil value without rendering the partial, whatever
                 // the value's static type.
+                let (first, arg) = bind_rendered(&arg, locals, ctx);
+                out.extend(first);
                 let (bound, bound_locals) = bind_partial_locals(locals, as_name, ctx);
                 out.extend(bound);
                 if matches!(&*arg.node, ExprNode::Lit { value: Literal::Nil }) {
@@ -4236,17 +4243,36 @@ fn string_literal(e: &Expr) -> Option<String> {
 /// The locals `json.<key> x, partial: P, as: V, k: v` and `array!` hand the partial beside the record, or `None` where an
 /// option changes what is rendered (`layout:`).
 fn inline_partial_locals(opts: &[(Expr, Expr)]) -> Option<Vec<(Symbol, &Expr)>> {
+    // Not dropped where evaluating one does something.
+    if ["formats", "handlers"].iter().any(|key| hash_get_value(opts, key).is_some_and(|v| !is_literal_value(v))) {
+        return None;
+    }
     let locals = partial_locals(opts, &["partial", "as", "collection", "cached", "formats", "handlers"])?;
     (!locals.iter().any(|(name, _)| ACTION_VIEW_RENDER_OPTIONS.contains(&name.as_str()))).then_some(locals)
 }
 
 /// Those locals read from names bound before the array: Ruby evaluates each once, not once an element.
+/// The record or the list a partial is rendered over, read before the locals beside it are evaluated.
+fn bind_rendered(value: &Expr, locals: &[(Symbol, &Expr)], ctx: &Ctx) -> (Vec<Expr>, Expr) {
+    if locals.iter().all(|(_, v)| is_literal_value(v) || matches!(&*v.node, ExprNode::Var { .. })) {
+        return (Vec::new(), value.clone());
+    }
+    let local = fresh_local("jb_over", ctx);
+    let value = rewrite_h_escape(&rewrite_route_helpers(value, ctx));
+    let bind = Expr::new(Span::synthetic(), ExprNode::Assign { target: LValue::Var { id: VarId(0), name: local.clone() }, value });
+    (vec![bind], var_ref(local))
+}
+
 fn bind_partial_locals(locals: &[(Symbol, &Expr)], record: &Symbol, ctx: &Ctx) -> (Vec<Expr>, Vec<(Symbol, Expr)>) {
     let mut stmts = Vec::new();
     let mut bound = Vec::new();
+    // A list or a Hash too: every element's partial is handed the same one.
+    let inline = |value: &Expr| is_literal_value(value) && !matches!(&*value.node, ExprNode::Array { .. } | ExprNode::Hash { .. });
+    // Where one is evaluated, it may assign a variable another names.
+    let evaluates = locals.iter().any(|(_, value)| !inline(value) && !matches!(&*value.node, ExprNode::Var { .. }));
     for (name, value) in locals {
         // Not a variable by the record's name: the block's parameter hides it.
-        if is_literal_value(value) || matches!(&*value.node, ExprNode::Var { name, .. } if name != record) {
+        if inline(value) || (!evaluates && matches!(&*value.node, ExprNode::Var { name, .. } if name != record)) {
             bound.push((name.clone(), (*value).clone()));
             continue;
         }

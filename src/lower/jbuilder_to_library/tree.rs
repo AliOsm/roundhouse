@@ -266,6 +266,13 @@ fn statement(name: &str, mut args: Vec<Expr>, block: Option<Expr>, ctx: &Ctx) ->
         ("cache!" | "cache_if!", _, Some(block)) if takes(&block, 0) => {
             let ExprNode::Lambda { body, .. } = *block.node else { return None };
             // The arguments first, as Ruby evaluates them whether or not anything is cached.
+            args.retain(|arg| !super::is_literal_value(arg));
+            for arg in &mut args {
+                // Not left as keywords, which stand only in a call.
+                if let ExprNode::Hash { kwargs, .. } = &mut *arg.node {
+                    *kwargs = false;
+                }
+            }
             args.push(body);
             Some(seq(args))
         }
@@ -275,17 +282,17 @@ fn statement(name: &str, mut args: Vec<Expr>, block: Option<Expr>, ctx: &Ctx) ->
         ("array!", 1, Some(block)) if takes(&block, 1) => Some(on("array!", args, Some(block))),
         ("call", 1, Some(block)) if takes(&block, 1) => Some(on("array!", args, Some(block))),
         ("array!", _, None) => {
-            let attrs = literal_attribute_names(&args[1..])?;
+            literal_attribute_names(&args[1..])?;
             let keys = args[1..].to_vec();
             let item = super::fresh_local("jb_item", ctx);
-            Some(on("array!", vec![args.swap_remove(0)], Some(lambda(vec![item.clone()], seq(pairs_of(&item, &attrs, &keys))))))
+            Some(on("array!", vec![args.swap_remove(0)], Some(lambda(vec![item.clone()], seq(pairs_of(&item, &keys))))))
         }
         ("extract!" | "call", 1.., None) => {
-            let attrs = literal_attribute_names(&args[1..])?;
+            literal_attribute_names(&args[1..])?;
             let keys = args[1..].to_vec();
             let from = super::fresh_local("jb_from", ctx);
             let mut out = vec![assign(&from, args.swap_remove(0))];
-            out.extend(pairs_of(&from, &attrs, &keys));
+            out.extend(pairs_of(&from, &keys));
             Some(seq(out))
         }
         ("set!", 1.., block) => {
@@ -309,11 +316,11 @@ fn keyed(key: Expr, mut args: Vec<Expr>, block: Option<Expr>, ctx: &Ctx) -> Opti
         (1, None) => Some(on("pair!", vec![key, args.remove(0)], None)),
         (1, Some(block)) if takes(&block, 1) => Some(on("list!", vec![key, args.remove(0)], Some(block))),
         (2.., None) => {
-            let attrs = literal_attribute_names(&args[1..])?;
+            literal_attribute_names(&args[1..])?;
             let keys = args[1..].to_vec();
             let (from, item) = (super::fresh_local("jb_from", ctx), super::fresh_local("jb_item", ctx));
-            let many = on("list!", vec![key.clone(), var_ref(from.clone())], Some(lambda(vec![item.clone()], seq(pairs_of(&item, &attrs, &keys)))));
-            let one = on("block!", vec![key], Some(lambda(Vec::new(), seq(pairs_of(&from, &attrs, &keys)))));
+            let many = on("list!", vec![key.clone(), var_ref(from.clone())], Some(lambda(vec![item.clone()], seq(pairs_of(&item, &keys)))));
+            let one = on("block!", vec![key], Some(lambda(Vec::new(), seq(pairs_of(&from, &keys)))));
             let cond = send(Some(const_path(&[Symbol::from("Jbuilder")])), "collection?", vec![var_ref(from.clone())], None, true);
             Some(seq(vec![
                 assign(&from, args.swap_remove(0)),
@@ -325,10 +332,9 @@ fn keyed(key: Expr, mut args: Vec<Expr>, block: Option<Expr>, ctx: &Ctx) -> Opti
 }
 
 /// `extract!`: a Hash is asked for each key, anything else for each method.
-fn pairs_of(from: &Symbol, attrs: &[Symbol], keys: &[Expr]) -> Vec<Expr> {
-    attrs
-        .iter()
-        .zip(keys)
+fn pairs_of(from: &Symbol, keys: &[Expr]) -> Vec<Expr> {
+    keys.iter()
+        .filter_map(|key| Some((Symbol::from(literal_key(key)?.as_str()), key)))
         .map(|(attr, key)| {
             let read = || var_ref(from.clone());
             let is_hash = send(Some(read()), "is_a?", vec![const_path(&[Symbol::from("Hash")])], None, true);

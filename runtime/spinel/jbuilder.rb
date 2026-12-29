@@ -38,7 +38,8 @@ class Jbuilder
   end
 
   def initialize
-    @attributes = BLANK
+    # Not BLANK, as a scope starts: the root is an object, which `merge! 1` cannot be merged into.
+    @attributes = {}
     @formatter = nil
     @ignore_nil = false
     @deep = false

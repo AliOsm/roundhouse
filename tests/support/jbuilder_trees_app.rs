@@ -29,6 +29,10 @@ pub const TEMPLATES: &[(&str, &str, &str)] = &[
     ("answered", "json.ignore_nil!\nvalue = json.a(1)\njson.b value\n", r#"{"a":1,"b":1}"#),
     ("once_a_key", "i = 0\njson.key_format!(->(key) { i += 1; key + i.to_s })\njson.a 1\njson.a 2\n", r#"{"a1":2}"#),
     ("either", "one = @comments.size == 2\njson.a 1 if one\njson.a 2 unless one\n", r#"{"a":1}"#),
+    ("cached_built", "json.ignore_nil!\njson.cache_if! true, \"key\", expires_in: @comments.size do\n  json.a 1\nend\n", r#"{"a":1}"#),
+    ("twice_named", "json.extract!({ a: 1, b: 2 }, :a, :a, :b)\n", r#"{"a":1,"b":2}"#),
+    ("in_order", "json.one @comments.shift, partial: \"comment\", as: :comment, loud: @comments.shift.content\n", r#"{"one":{"content":"hello","loud":"world"}}"#),
+    ("shared_list", "json.array! @comments, partial: \"seen\", as: :comment, seen: []\n", r#"[{"seen":1},{"seen":2}]"#),
     ("cached", "json.cache_if! @comments.size > 1, \"key\", expires_in: 60 do\n  json.a 1\nend\njson.b 2\n", r#"{"a":1,"b":2}"#),
     ("time", "json.at Time.utc(2018, 5, 13, 11, 51, 0)\n", r#"{"at":"2018-05-13T11:51:00.000Z"}"#),
 ];
@@ -41,7 +45,8 @@ pub fn app() -> emit_and_run::Overlay {
         .write("app/models/note.rb", "class Note\n  attr_reader :content, :id\n\n  def initialize(content, id)\n    @content = content\n    @id = id\n  end\nend\n")
         .write("app/models/wrapped.rb", "class Wrapped\n  def initialize(items)\n    @items = items\n  end\n\n  delegate :map, :count, to: :@items\nend\n")
         .write("app/views/trees/_comment.json.jbuilder", "json.content comment.content\njson.loud local_assigns[:loud]\n")
-        .write("app/views/trees/_tail.json.jbuilder", "json.a { json.y 2 }\njson.tail true\n");
+        .write("app/views/trees/_tail.json.jbuilder", "json.a { json.y 2 }\njson.tail true\n")
+        .write("app/views/trees/_seen.json.jbuilder", "seen << comment.id\njson.seen seen.size\n");
     for (name, template, _) in TEMPLATES {
         actions.push_str(&format!("\n  def {name}\n  end\n"));
         routes.push_str(&format!("  get \"/{name}\", to: \"trees#{name}\", defaults: {{ format: :json }}\n"));
