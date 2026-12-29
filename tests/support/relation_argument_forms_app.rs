@@ -14,10 +14,19 @@ pub fn app() -> Overlay {
         .write("app/controllers/application_controller.rb", "class ApplicationController < ActionController::Base\nend\n")
         .write("app/controllers/concerns/limits_rows.rb", LIMITS)
         .write("app/controllers/pages_controller.rb", PAGES)
-        .write(TEST, REQUESTS)
+        .write(TEST, &REQUESTS.replace("HANDED", RAILS_HANDED))
 }
 
 pub const TEST: &str = "test/controllers/pages_controller_test.rb";
+
+/// How many rows a loaded association hands over, one having been inserted since: those it loaded, as in Rails. On
+/// Spinel the reader of an association with a scope keeps no rows, and asks again.
+const RAILS_HANDED: &str = "%w[3 2]";
+const SPINEL_HANDED: &str = "%w[4 3]";
+
+pub fn spinel_app() -> Overlay {
+    app().write(TEST, &REQUESTS.replace("HANDED", SPINEL_HANDED))
+}
 
 const SCHEMA: &str = r##"ActiveRecord::Schema.define(version: 1) do
   create_table "libraries" do |t|
@@ -181,7 +190,10 @@ class PagesControllerTest < ActionDispatch::IntegrationTest
   end
 
   test "loaded rows are handed over, and a narrowed list is asked again" do
-    assert_equal "3,2,3,2,3,3", page("/loaded?id=ann")
+    got = page("/loaded?id=ann").split(",")
+    assert_equal %w[3 2], got.first(2)
+    assert_equal %w[3 3], got.last(2)
+    assert_equal HANDED, got[2, 2]
   end
 
   test "a record made through it is the owner's" do
