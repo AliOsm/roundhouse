@@ -7,6 +7,10 @@
 
 #[path = "support/data_record_siblings.rs"]
 mod data_record_siblings_contract;
+#[path = "support/render_strings_app.rs"]
+mod render_strings_app;
+#[path = "emit_and_run/render_strings.rs"]
+mod render_strings;
 #[path = "support/public_error_pages_app.rs"]
 mod public_error_pages_app;
 #[path = "emit_and_run/public_error_pages.rs"]
