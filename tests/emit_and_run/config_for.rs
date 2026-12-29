@@ -408,16 +408,16 @@ fn every_way_to_assign_the_options_reads_their_keys_on_spinel() {
     emit_and_run::empty_app()
         .write(
             "config/application.rb",
-            "module Demo\nclass Application < Rails::Application\nconfig.uploads = config_for :uploads\nconfig.merged = config_for(:uploads).merge!({ label: \"merged\" })\nend\nend\n",
+            "module Demo\nclass Application < Rails::Application\nconfig.uploads = config_for :uploads\nconfig.x_prefixed = config_for(:uploads)\nconfig.merged = config_for(:uploads).merge!({ label: \"merged\" })\nend\nend\n",
         )
         .write("config/environments/test.rb", "Rails.application.configure do\n  config.by_env = config_for :uploads\nend\n")
         .write("config/initializers/uploads.rb", "Rails.application.config.by_initializer = Rails.application.config_for :uploads\n")
         .write("config/uploads.yml", "shared:\n  tag: \"<%% x\"\n  label: shared\n  size_limit: <%= 2 * 3 %>\n")
         .write(
             "app/models/assigned.rb",
-            "class Assigned\n  def self.values\n    [Rails.configuration.uploads.tag, Rails.configuration.merged.label, Rails.configuration.by_env.label, Rails.configuration.by_initializer.size_limit]\n  end\nend\n",
+            "class Assigned\n  def self.values\n    [Rails.configuration.uploads.tag, Rails.configuration.merged.label, Rails.configuration.by_env.label, Rails.configuration.by_initializer.size_limit, Rails.configuration.x_prefixed.label]\n  end\nend\n",
         )
-        .run_spinel_env("puts Assigned.values.inspect\nraise \"values\" unless Assigned.values == [\"<% x\", \"merged\", \"shared\", 6]\nputs \"assigned passed\"\n", &[("RAILS_ENV", "test")])
+        .run_spinel_env("puts Assigned.values.inspect\nraise \"values\" unless Assigned.values == [\"<% x\", \"merged\", \"shared\", 6, \"shared\"]\nputs \"assigned passed\"\n", &[("RAILS_ENV", "test")])
         .assert_passes();
 }
 
@@ -471,14 +471,14 @@ fn an_environment_without_a_section_answers_nil_on_spinel() {
 }
 
 #[test]
+#[ignore = "requires the Spinel toolchain"]
 fn an_options_subclass_that_includes_enumerable_answers_its_methods_on_spinel() {
-    let (_, errors) = app_with_model(
+    app_with_model(
         "counted",
-        "class Counted < ActiveSupport::OrderedOptions\n  include Enumerable\n\n  def each(&block)\n    to_h.each(&block)\n  end\n\n  def self.total\n    Counted.new.count\n  end\nend\n",
+        "class Counted < ActiveSupport::OrderedOptions\n  include Enumerable\n\n  def each(&block)\n    keys.each(&block)\n  end\n\n  def self.total\n    counted = Counted.new\n    counted.a = 1\n    counted.count\n  end\nend\n",
     )
-    .emit(roundhouse::project::BuildTarget::Spinel);
-
-    assert!(!errors.iter().any(|e| e.contains("`count` on an")), "{}", errors.join("\n"));
+    .run_spinel("raise \"total\" unless Counted.total == 1\nputs \"counted passed\"\n")
+    .assert_passes();
 }
 
 #[test]

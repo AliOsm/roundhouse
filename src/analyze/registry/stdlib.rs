@@ -2562,12 +2562,11 @@ pub(crate) fn register_config_for(classes: &mut HashMap<ClassId, ClassInfo>, app
         }
     }
     for key in keys.into_iter().filter_map(|(key, options)| options.then_some(key)) {
-        // `config.x.<key>`, which ingest lifts as `x_<key>`.
-        let (owner, key) = match key.strip_prefix("x_") {
-            Some(key) => (&custom, key),
-            None => (&config, key),
-        };
-        classes.entry(owner.clone()).or_default().instance_methods.insert(Symbol::from(key), options.clone());
+        classes.entry(config.clone()).or_default().instance_methods.insert(Symbol::from(key), options.clone());
+        // Ingest lifts `config.x.<key>` as `x_<key>`, the name it also gives `config.x_<key>`.
+        if let Some(key) = key.strip_prefix("x_") {
+            classes.entry(custom.clone()).or_default().instance_methods.insert(Symbol::from(key), options.clone());
+        }
     }
     classes.entry(config).or_default().instance_methods.insert(Symbol::from("x"), Ty::Class { id: custom, args: vec![].into() });
     classes.entry(ClassId(Symbol::from("Rails::Application"))).or_default().instance_methods.insert(Symbol::from("config_for"), options);
