@@ -2,6 +2,9 @@ use roundhouse::emit::rust::emit_runtime_module;
 use roundhouse::runtime_src::parse_library_with_rbs;
 use serde_json::json;
 
+#[cfg(roundhouse_test_bundle)]
+use crate::param_value;
+#[cfg(not(roundhouse_test_bundle))]
 #[path = "../runtime/rust/param_value.rs"]
 mod param_value;
 
