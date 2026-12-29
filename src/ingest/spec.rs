@@ -859,6 +859,7 @@ impl Reader<'_> {
                 h.body = body;
             }
         }
+        rename_harness_names(&mut module);
         self.modules.push(module);
         Ok(())
     }
@@ -1745,6 +1746,63 @@ fn splice_helper_defs(module: &mut TestModule, defs: &[MethodDef], included: &[L
         if !grew {
             break;
         }
+    }
+}
+
+/// Methods the emitted test's driver calls on the test itself, as
+/// Minitest does. To RSpec they are names like any other, and a group's
+/// `def run(message)` or `let(:setup)` would be taken for the hook. Not
+/// `teardown`: the helper of that name is the group's `after` hooks.
+const HARNESS_HOOKS: &[&str] = &["run", "setup"];
+
+/// A group's own method of a [`HARNESS_HOOKS`] name, under a name the
+/// driver does not call, at its definition and at every call on the
+/// example.
+fn rename_harness_names(module: &mut TestModule) {
+    let own: Vec<Symbol> = module.helpers.iter().map(|h| h.name.clone()).collect();
+    let taken: Vec<(Symbol, Symbol)> = own
+        .iter()
+        .filter(|n| HARNESS_HOOKS.contains(&n.as_str()))
+        .map(|n| {
+            let mut free = Symbol::from(format!("spec_{n}"));
+            while own.contains(&free) {
+                free = Symbol::from(format!("spec_{free}"));
+            }
+            (n.clone(), free)
+        })
+        .collect();
+    if taken.is_empty() {
+        return;
+    }
+    let renamed = |name: &Symbol| taken.iter().find(|(from, _)| from == name).map(|(_, to)| to.clone());
+    for t in &mut module.tests {
+        rename_own_calls(&mut t.body, &renamed);
+    }
+    if let Some(setup) = &mut module.setup {
+        rename_own_calls(setup, &renamed);
+    }
+    for h in &mut module.helpers {
+        rename_own_calls(&mut h.body, &renamed);
+        if let Some(name) = renamed(&h.name) {
+            h.name = name;
+        }
+    }
+}
+
+fn rename_own_calls(expr: &mut Expr, renamed: &dyn Fn(&Symbol) -> Option<Symbol>) {
+    expr.node.for_each_child_mut(&mut |c| rename_own_calls(c, renamed));
+    let ExprNode::Send { recv, method, args, .. } = &mut *expr.node else { return };
+    if recv.as_ref().is_some_and(|r| !matches!(&*r.node, ExprNode::SelfRef)) {
+        return;
+    }
+    if let Some(name) = renamed(method) {
+        *method = name;
+    } else if matches!(method.as_str(), "send" | "__send__" | "public_send" | "method" | "respond_to?")
+        && let Some(first) = args.first_mut()
+        && let ExprNode::Lit { value: Literal::Sym { value } } = &mut *first.node
+        && let Some(name) = renamed(value)
+    {
+        *value = name;
     }
 }
 
