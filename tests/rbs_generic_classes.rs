@@ -245,6 +245,7 @@ class ForwardBox
   def self.wrap(t, k); ForwardBox.new(t.read(k)); end
   def self.read_or(k); ForwardBox.new(Table.new({"a"=>42,"b"=>nil}).read(k)).or_else(0); end
   def or_else(d); @x.nil? ? d : @x; end
+  def put(v); @x=v; end
   def self.make(item); new(item); end
   def initialize(x); @x=x; end
   def value; @x; end
@@ -289,6 +290,7 @@ class ForwardBox[T]
   def self.wrap: (Table[Integer?] t, String k) -> ForwardBox[Integer]
   def self.read_or: (String k) -> Integer
   def or_else: (T d) -> T
+  def put: (T? v) -> void
   def self.make: (Integer item) -> instance
   def initialize: (T? x) -> void
   def value: () -> T?
@@ -703,6 +705,9 @@ fn main() {
         assert_eq!(ForwardBox::wrap(table, key).value(), expected);
         assert_eq!(ForwardBox::read_or(key), expected.unwrap_or(0));
     }
+    let mut slot = ForwardBox::new(Some(1_i64));
+    slot.put(None);
+    assert_eq!(slot.or_else(42), 42);
     assert_eq!(Lookup::run(), 42);
     assert_eq!(Lookup::bare(), 43);
     assert_eq!(Tagged::run(), 42);
@@ -910,6 +915,9 @@ fun main() {
         check(ForwardBox.wrap(table, key).value() == expected)
         check(ForwardBox.readOr(key) == (expected ?: 0L))
     }
+    val slot = ForwardBox(1L)
+    slot.put(null)
+    check(slot.orElse(42L) == 42L)
     check(Lookup.run() == 42L)
     check(Lookup.bare() == 43L)
     check(Tagged.run() == 42L)
@@ -1455,6 +1463,17 @@ end
     assert_eq!(print_ty(body("read")), "String?");
     assert_eq!(classes[2].methods[0].body.ty, Some(Ty::Int));
     assert_eq!(classes[2].methods[1].body.ty, Some(Ty::Untyped));
+}
+
+#[test]
+fn rust_rejects_nil_checks_after_writing_an_unconstrained_parameter() {
+    let classes = parse_library_with_rbs(
+        b"class Slot\n def initialize; @x=nil; end\n def put(x); @x=x; end\n def choose(d); @x.nil? ? d : @x; end\nend",
+        "class Slot[T]\n @x: T?\n def initialize: () -> void\n def put: (T x) -> void\n def choose: (T d) -> T\nend",
+        "slot.rb",
+    ).unwrap();
+    let error = rust::emit_library_classes(&classes).unwrap_err();
+    assert!(error.contains("@x.nil?") && error.contains("T?"), "{error}");
 }
 
 #[test]

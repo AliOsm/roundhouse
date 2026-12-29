@@ -175,6 +175,9 @@ pub fn emit_library_class(class: &LibraryClass) -> Result<String, String> {
     // companion call-site rewrite in `expr.rs::emit_send` routes
     // `self.method(args)` for these methods to `Self::method(args)`.
     let binder = class.class_params();
+    if binder.is_some() {
+        check_generic_nil_tests(class)?;
+    }
     let static_method_names: crate::det::HashSet<String> = class
         .methods
         .iter()
@@ -610,6 +613,34 @@ pub(super) fn hash_parameters<'a>(
         }
         if keys.len() + defaults.len() == before { return (keys, defaults); }
     }
+}
+
+/// Rust cannot test a bare T for nil. Even when the field is Option<T>,
+/// assigning a T would store a nullable caller's None as Some(None).
+fn check_generic_nil_tests(class: &LibraryClass) -> Result<(), String> {
+    use crate::ident::Symbol;
+    fn collect(e: &Expr, writes: &mut Vec<Symbol>, checks: &mut Vec<Symbol>) {
+        match &*e.node {
+            ExprNode::Assign { target: LValue::Ivar { name }, value }
+                if matches!(value.ty, Some(Ty::TypeParam { .. })) => writes.push(name.clone()),
+            ExprNode::Send { recv: Some(r), method, args, block: None, .. }
+                if method.as_str() == "nil?" && args.is_empty() => {
+                if let ExprNode::Ivar { name } = &*r.node {
+                    checks.push(name.clone());
+                }
+            }
+            _ => {}
+        }
+        e.node.for_each_child(&mut |c| collect(c, writes, checks));
+    }
+    let (mut writes, mut checks) = (Vec::new(), Vec::new());
+    for m in &class.methods {
+        collect(&m.body, &mut writes, &mut checks);
+    }
+    if let Some(name) = checks.iter().find(|name| writes.contains(name)) {
+        return Err(format!("{} tests @{name}.nil? after storing a bare type parameter. Use a nullable parameter (T?) for the write", class.name.0));
+    }
+    Ok(())
 }
 
 /// A generic method needs its receiver for type inference at ordinary
