@@ -15,6 +15,10 @@ mod render_strings;
 mod freshness_app;
 #[path = "emit_and_run/freshness.rs"]
 mod freshness;
+#[path = "support/helper_method_params_app.rs"]
+mod helper_method_params_app;
+#[path = "emit_and_run/helper_method_params.rs"]
+mod helper_method_params;
 #[path = "support/public_error_pages_app.rs"]
 mod public_error_pages_app;
 #[path = "emit_and_run/public_error_pages.rs"]

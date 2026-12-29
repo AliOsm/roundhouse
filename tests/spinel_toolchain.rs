@@ -40,6 +40,10 @@ mod json_flash_contract;
 mod response_content_type_contract;
 #[path = "spinel_toolchain/response_content_type.rs"]
 mod response_content_type;
+#[path = "support/helper_method_params_app.rs"]
+mod helper_method_params_app;
+#[path = "spinel_toolchain/helper_method_params.rs"]
+mod helper_method_params;
 #[path = "support/rack_escape_html.rs"]
 mod rack_escape_html;
 
