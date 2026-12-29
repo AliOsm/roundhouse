@@ -8,6 +8,8 @@
 # to call (elixir CI: `undefined function find_by/1` in every model).
 # Class-method inheritance makes this reach every model on CRuby. When
 # lobsters comes up on another target, that target grows its own variant.
+require_relative "turbo_broadcastable"
+
 module ActiveModel
   class ForbiddenAttributesError < StandardError
   end unless const_defined?(:ForbiddenAttributesError, false)

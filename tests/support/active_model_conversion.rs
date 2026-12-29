@@ -36,6 +36,25 @@ end
         )
         .write("app/models/bare.rb", "class Bare\n  include ActiveModel::Conversion\nend\n")
         .write("app/models/bell.rb", "class Bell\n  include Turbo::Broadcastable\n\n  def to_param\n    \"bell\"\n  end\nend\n")
+        // The app's own code: a script beside the tree is not compiled with it.
+        .write(
+            "app/services/box_office.rb",
+            r##"class BoxOffice
+  def self.run
+    ticket = Ticket.new(3, true)
+    blank = Ticket.new(nil, true)
+    bell = Bell.new
+    ticket.broadcast_remove_to "s"
+    ticket.broadcast_append_to "s", html: "x"
+    ticket.broadcast_replace
+    ticket.broadcast_update_to "s", target: [ticket, :row], html: "y"
+    blank.broadcast_remove_to "s"
+    bell.broadcast_refresh_to "s"
+    bell.broadcast_refresh
+  end
+end
+"##,
+        )
         .write("app/views/tickets/_ticket.html.erb", "<i><%= ticket.id %></i>\n")
 }
 
@@ -81,16 +100,7 @@ SeasonPass
 "##;
 
 pub const BROADCASTS: &str = r##"
-ticket = Ticket.new(3, true)
-blank = Ticket.new(nil, true)
-bell = Bell.new
-ticket.broadcast_remove_to "s"
-ticket.broadcast_append_to "s", html: "x"
-ticket.broadcast_replace
-ticket.broadcast_update_to "s", target: [ticket, :row], html: "y"
-blank.broadcast_remove_to "s"
-bell.broadcast_refresh_to "s"
-bell.broadcast_refresh
+BoxOffice.run
 Broadcasts.log.each do |sent|
   puts sent[:stream].to_s + " " + Broadcasts.render_fragment(action: sent[:action], target: sent[:target], html: sent[:html], attributes: sent[:attributes])
 end
