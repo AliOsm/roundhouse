@@ -16,12 +16,20 @@ fn app() -> emit_and_run::Overlay {
 end
 "#,
         )
-        .write("app/models/memo.rb", "class Memo < Note\n  def plain = becomes(Note)\nend\n")
+        .write("app/models/memo.rb", "class Memo < Note\n  def self.fresh = build(title: \"fresh\")\n  def plain = becomes(Note)\nend\n")
         .write(
             "app/models/desk.rb",
             r##"class Desk
+  def self.becomes(klass)
+    klass.name
+  end
+
+  def self.its_own
+    [becomes(Note), Desk.becomes(Note)]
+  end
+
   def self.built
-    [Note.build(title: "a").title, Note.build { |n| n.title = "b" }.title, Note.blank.title, Memo.build(title: "m").class.name]
+    [Note.build(title: "a").title, Note.build { |n| n.title = "b" }.title, Note.blank.title, Memo.build(title: "m").class.name, Memo.fresh.title]
   end
 
   def self.became
@@ -54,7 +62,8 @@ def check(name, got, want)
   raise "#{name}: #{got.inspect}, Rails #{want.inspect}" unless got == want
 end
 
-check "built", Desk.built, ["a", "b", "blank", "Memo"]
+check "built", Desk.built, ["a", "b", "blank", "Memo", "fresh"]
+check "its own", Desk.its_own, ["Note", "Note"]
 check "became", Desk.became, "Note m true true false Note"
 check "saved", Desk.saved, "saved 1"
 check "refused", Desk.refused, "Title can't be blank false"

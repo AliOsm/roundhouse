@@ -74,6 +74,13 @@ pub(crate) fn apply(app: &mut App) {
         let class_side = side == Some(MethodReceiver::Class);
         rewrite(body, &classes, Owner { class: owner, class_side }, &mut becoming);
     });
+    // Not by the walk above, which gives a library class's method no side: `class Memo < Note; def self.blank = build`.
+    for lc in &mut app.library_classes {
+        let class = lc.name.clone();
+        for method in lc.methods_mut().filter(|m| m.receiver == MethodReceiver::Class) {
+            rewrite(&mut method.body, &classes, Owner { class: Some(&class), class_side: true }, &mut becoming);
+        }
+    }
     for view in &mut app.views {
         rewrite(&mut view.body, &classes, Owner::default(), &mut becoming);
     }
@@ -102,7 +109,15 @@ fn rewrite(e: &mut Expr, classes: &Classes, owner: Owner<'_>, becoming: &mut Has
                 *method = Symbol::from("new");
             }
         }
-        "becomes" if args.len() == 1 && block.is_none() => {
+        // Not a class's own (`Desk.becomes(Note)`), nor one a class method calls bare.
+        "becomes"
+            if args.len() == 1
+                && block.is_none()
+                && match recv.as_ref() {
+                    Some(r) if !matches!(&*r.node, ExprNode::SelfRef) => !matches!(&*r.node, ExprNode::Const { .. }),
+                    _ => !owner.class_side,
+                } =>
+        {
             let Some(target) = classes.named(&args[0]) else { return };
             // With no type to say whose method it is, an app's own `becomes` may be the one called.
             let class = match recv.as_ref() {
