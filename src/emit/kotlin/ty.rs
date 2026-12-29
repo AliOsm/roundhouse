@@ -67,8 +67,8 @@ pub fn kotlin_ty(t: &Ty) -> String {
         // wider tuples need a generated `data class` (Phase 2) — fall
         // back to `List<Any?>` for now.
         Ty::Tuple { elems } => match elems.as_slice() {
-            [a, b] => format!("Pair<{}, {}>", kotlin_ty(a), kotlin_ty(b)),
-            [a, b, c] => format!("Triple<{}, {}, {}>", kotlin_ty(a), kotlin_ty(b), kotlin_ty(c)),
+            [a, b] => format!("Pair<{}, {}>", storage_ty(a), storage_ty(b)),
+            [a, b, c] => format!("Triple<{}, {}, {}>", storage_ty(a), storage_ty(b), storage_ty(c)),
             _ => "List<Any?>".to_string(),
         },
 

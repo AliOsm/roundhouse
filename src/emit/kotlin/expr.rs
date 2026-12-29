@@ -1358,6 +1358,16 @@ fn emit_hash_inferred(entries: &[(Expr, Expr)]) -> String {
 /// condition or an intermediate read of the same map.
 pub(super) fn emit_return_value(e: &Expr) -> String {
     use crate::ty::Ty;
+    if matches!(&*e.node, ExprNode::Send { method, .. } if method.as_str() == "new")
+        && let Some(actual @ Ty::Class { .. }) = &e.ty
+        && let Some(ret) = RETURN_TY.with(|r| r.borrow().clone())
+        && let storage = crate::ty::constructor_storage(actual, Some(&ret))
+        && storage != actual
+    {
+        let mut call = e.clone();
+        call.ty = Some(storage.clone());
+        return emit_expr(&call);
+    }
     if matches!(&*e.node, ExprNode::Hash { .. } | ExprNode::Array { .. })
         && let Some(ty) = RETURN_TY.with(|r| r.borrow().as_ref().filter(|t| t.contains_class_param()).cloned())
     {
@@ -2198,12 +2208,24 @@ fn emit_send(
                     ExprNode::Ivar { name } => instance_prop_ty(name.as_str()),
                     _ => None,
                 };
-                if let Some((at, elems)) = field.as_ref().or(r.ty.as_ref()).and_then(|ty| ty.tuple_field(&args[0])) {
+                if let Some((selection, elems)) = field.as_ref().or(r.ty.as_ref()).and_then(|ty| ty.tuple_index(&args[0])) {
+                    use crate::ty::TupleIndex;
                     // Kotlin cannot smart-cast a mutable property after a nil guard.
                     let rs = if field.as_ref().is_some_and(|ty| ty != ty.peel_nilable()) { format!("({rs})!!") } else { rs };
-                    return match elems.len() {
-                        2 | 3 => format!("({rs}).{}", ["first", "second", "third"][at]),
-                        _ => format!("({rs}[{at}] as {})", kotlin_ty(&elems[at])),
+                    let read = |base: &str, at: usize| match elems.len() {
+                        2 | 3 => format!("{base}.{}", ["first", "second", "third"][at]),
+                        _ => format!("({base}[{at}] as {})", storage_ty(&elems[at])),
+                    };
+                    return match selection {
+                        TupleIndex::Field(at) => read(&format!("({rs})"), at),
+                        TupleIndex::Missing => format!("({rs}).let {{ null }}"),
+                        TupleIndex::Dynamic => {
+                            let arms = (0..elems.len()).map(|i| {
+                                let neg = elems.len() - i;
+                                format!("{i}L, -{neg}L -> {}", read("__rhTuple", i))
+                            }).collect::<Vec<_>>().join("; ");
+                            format!("({rs}).let {{ __rhTuple -> when ({}) {{ {arms}; else -> null }} }}", args_s[0])
+                        }
                     };
                 }
                 // List/Array index needs an Int (indices are `Long`).
@@ -2567,8 +2589,11 @@ enum ArgSlot<'a> {
 fn emit_argument(
     recv: Option<&Expr>, method: &str, class_side: bool, slot: ArgSlot<'_>, arg: &Expr, receiver_ty: Option<&crate::ty::Ty>,
 ) -> String {
-    if matches!(&*arg.node, ExprNode::Hash { .. } | ExprNode::Array { .. })
-        && let Some(ty) = method_param_ty(recv, method, class_side, &slot)
+    if let Some(ty) = method_param_ty(recv, method, class_side, &slot)
+        && (matches!(&*arg.node, ExprNode::Hash { .. } | ExprNode::Array { .. })
+            || ty.tuple_branches(arg).is_some() || ty.tuple_sequence(arg).is_some() || ty.accepts_tuple_union(arg)
+            || matches!(arg.ty.as_ref().map(crate::ty::Ty::peel_nilable),
+                Some(crate::ty::Ty::Tuple { .. } | crate::ty::Ty::Array { .. } | crate::ty::Ty::Hash { .. })))
     {
         if ty.contains_class_param() {
             if let Some(receiver @ crate::ty::Ty::Class { id, args }) = receiver_ty
@@ -2596,6 +2621,36 @@ fn emit_argument(
 /// the argument. Pin nested literals to the same storage types as the IR.
 fn emit_generic_literal(arg: &Expr, ty: &crate::ty::Ty) -> String {
     use crate::ty::Ty;
+    if let Some((last, prefix)) = ty.tuple_sequence(arg) {
+        let outer = DECLARED.with(|d| d.borrow().clone());
+        let stmts = prefix.iter().map(|e| format!("{}; ", emit_expr(e))).collect::<String>();
+        let value = emit_generic_literal(last, ty);
+        DECLARED.with(|d| *d.borrow_mut() = outer);
+        return format!("run {{ {stmts}{value} }}");
+    }
+    if let Some((cond, yes, no)) = ty.tuple_branches(arg) {
+        let (mut then_nn, mut else_nn) = (Vec::new(), Vec::new());
+        guarded_nonnull(cond, &mut then_nn, &mut else_nn);
+        let yes = with_nonnull(&then_nn, || emit_generic_literal(yes, ty));
+        let no = with_nonnull(&else_nn, || emit_generic_literal(no, ty));
+        let test = emit_expr(cond);
+        let test = match cond.ty.as_ref() {
+            Some(Ty::Bool) => test,
+            Some(t) if matches!(t.peel_nilable(), Ty::Bool) => format!("({test}) == true"),
+            Some(t) if !t.contains_class_param() && !crate::emit::shared::truth::ty_may_be_false(Some(t)) =>
+                format!("({test}) != null"),
+            _ => format!("when ({test} as Any?) {{ null, false -> false; else -> true }}"),
+        };
+        return format!("if ({test}) {{ {yes} }} else {{ {no} }}");
+    }
+    // Pair and Triple are covariant but mutable collection fields
+    // are invariant. Preserve the Ruby collection's identity on widening.
+    let widened = !matches!(&*arg.node, ExprNode::Array { .. } | ExprNode::Hash { .. })
+        && arg.ty.as_ref().is_some_and(|actual| actual.peel_nilable() != ty.peel_nilable())
+        && ty.find_type(&|t| matches!(t, Ty::Array { .. } | Ty::Hash { .. })).is_some();
+    if widened || ty.accepts_tuple_union(arg) {
+        return format!("({} as {})", emit_expr(arg), storage_ty(ty));
+    }
     if let Some(pairs) = ty.tuple_literal(arg) {
         let ctor = match pairs.len() { 2 => "Pair", 3 => "Triple", _ => "listOf" };
         let items = pairs.map(|(ty, item)| emit_generic_literal(item, ty)).collect::<Vec<_>>();

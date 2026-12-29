@@ -54,6 +54,7 @@ pub struct EmitCtx {
     pub generic_classes: HashMap<String, GenericClass>,
     pub generic_hash_keys: HashSet<(crate::ident::ClassId, usize)>,
     pub generic_hash_defaults: HashSet<(crate::ident::ClassId, usize)>,
+    pub generic_json: super::library::JsonBounds,
     pub enclosing_class: RefCell<String>,
 
     /// Cross-LC class-method registry: `(ClassName, method) →
@@ -262,6 +263,8 @@ impl EmitCtx {
         }
         out.generic_hash_keys.extend(self.generic_hash_keys.iter().cloned());
         out.generic_hash_defaults.extend(self.generic_hash_defaults.iter().cloned());
+        out.generic_json.params.extend(self.generic_json.params.iter().cloned());
+        out.generic_json.classes.extend(self.generic_json.classes.iter().cloned());
         out.global_mutating_methods.extend(self.global_mutating_methods.iter().cloned());
         out
     }

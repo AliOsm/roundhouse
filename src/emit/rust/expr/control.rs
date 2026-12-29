@@ -391,7 +391,13 @@ pub(super) fn emit_return(value: &Expr) -> String {
             );
         // `return X` in an Option<T>-returning fn where X is typed T
         // (non-Option). Emit's job to insert the Some-wrap.
-        let needs_some_wrap = current_return_is_option()
+        // A variable or missing tuple read already uses the return
+        // slot for its nil case, including an optional mixed union.
+        let tuple_read = matches!(&*value.node, ExprNode::Send { recv: Some(r), method, args, .. }
+            if method.as_str() == "[]" && args.len() == 1
+            && r.ty.as_ref().and_then(|ty| ty.tuple_index(&args[0]))
+                .is_some_and(|(index, _)| !matches!(index, crate::ty::TupleIndex::Field(_))));
+        let needs_some_wrap = current_return_is_option() && !tuple_read
             && match value.ty.as_ref() {
                 Some(t) if !super::util::is_option_ty(t) => true,
                 _ => false,

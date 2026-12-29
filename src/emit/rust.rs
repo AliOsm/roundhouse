@@ -2651,12 +2651,13 @@ fn collect_global_class_methods(
         }
         generic_classes.insert(name.to_owned(), info);
     }
-    let (generic_hash_keys, generic_hash_defaults) =
-        library::hash_parameters(model_lcs.iter().chain(runtime_lcs));
+    let (generic_hash_keys, generic_hash_defaults, generic_json) =
+        library::generic_bounds(model_lcs.iter().chain(runtime_lcs), &out);
     EmitCtx {
         generic_classes,
         generic_hash_keys,
         generic_hash_defaults,
+        generic_json,
         global_class_methods: out,
         global_class_method_defaults: out_defaults,
         global_mutating_methods: out_mutating,

@@ -2413,9 +2413,14 @@ impl<'a> BodyTyper<'a> {
         // destructuring reads it as one, over the union of its slots.
         if let Some(ty @ Ty::Tuple { elems }) = recv_ty {
             if method.as_str() == "[]" && let [index] = args
-                && let Some((at, fields)) = ty.tuple_field(index)
+                && let Some((selection, _)) = ty.tuple_index(index)
             {
-                return fields[at].clone();
+                use crate::ty::TupleIndex;
+                return match selection {
+                    TupleIndex::Field(at) => elems[at].clone(),
+                    TupleIndex::Missing => Ty::Nil,
+                    TupleIndex::Dynamic => elems.iter().cloned().fold(Ty::Nil, union_of),
+                };
             }
             let as_array = Ty::Array {
                 elem: std::sync::Arc::new(elems.iter().cloned().reduce(union_of).unwrap_or(Ty::Untyped)),

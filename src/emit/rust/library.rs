@@ -282,7 +282,11 @@ pub fn emit_library_class(class: &LibraryClass) -> Result<String, String> {
     // ivar references. If a future non-Default ivar lands, this
     // derive will fail at compile time and we'll need a per-class
     // override.
-    writeln!(out, "#[derive(Clone, Default)]").unwrap();
+    if super::expr::current_emit_ctx().is_some_and(|ctx| ctx.generic_json.classes.contains(&class.name)) {
+        writeln!(out, "#[derive(Clone, Default, serde::Serialize)]").unwrap();
+    } else {
+        writeln!(out, "#[derive(Clone, Default)]").unwrap();
+    }
     let names = binder.map(|b| b.names.iter().map(|n| n.as_str()).collect::<Vec<_>>())
         .unwrap_or_default();
     let (params, bounds) = if names.is_empty() {
@@ -296,6 +300,7 @@ pub fn emit_library_class(class: &LibraryClass) -> Result<String, String> {
                 let param = (class.name.clone(), i);
                 if ctx.generic_hash_keys.contains(&param) { bound.push_str(" + Eq + std::hash::Hash"); }
                 if ctx.generic_hash_defaults.contains(&param) { bound.push_str(" + Default"); }
+                if ctx.generic_json.params.contains(&param) { bound.push_str(" + serde::Serialize"); }
             }
             bound
         }).collect::<Vec<_>>();
@@ -308,7 +313,11 @@ pub fn emit_library_class(class: &LibraryClass) -> Result<String, String> {
     if let Some(binder) = binder {
         let missing: Vec<_> = names.iter().enumerate().filter_map(|(index, n)| {
             let param = Ty::TypeParam { binder: binder.clone(), index };
-            (!ivars.iter().any(|(_, ty)| super::ty::rendered_contains(ty, &|t| t == &param))).then_some(*n)
+            let mut used = false;
+            for (_, ty) in &ivars {
+                super::ty::visit_rendered(ty, &mut |t| used |= t == &param);
+            }
+            (!used).then_some(*n)
         }).collect();
         if !missing.is_empty() {
             let mut field = String::from("_marker");
@@ -584,13 +593,117 @@ fn is_raise_only_body(body: &Expr) -> bool {
 
 type ParamSet = crate::det::HashSet<(crate::ident::ClassId, usize)>;
 
+/// A widened field can contain both a generated class and a parameter,
+/// e.g. Box<U>. Both must support serialization to serde_json::Value.
+#[derive(Debug, Default)]
+pub(crate) struct JsonBounds {
+    pub params: ParamSet,
+    pub classes: crate::det::HashSet<crate::ident::ClassId>,
+}
+
+impl JsonBounds {
+    // Match into_value: a joined IR type such as U | Integer is already
+    // Value-shaped, but each result expression is boxed separately.
+    fn require_value(&mut self, expr: &Expr) {
+        match &*expr.node {
+            ExprNode::Array { elements, .. } => for item in elements { self.require_value(item); },
+            ExprNode::Hash { entries, .. } => for (_, value) in entries { self.require_value(value); },
+            ExprNode::If { then_branch: a, else_branch: b, .. }
+            | ExprNode::BoolOp { left: a, right: b, .. } => {
+                self.require_value(a);
+                self.require_value(b);
+            }
+            ExprNode::Seq { exprs } => if let Some(last) = exprs.last() { self.require_value(last); },
+            ExprNode::Cast { value, .. } if matches!(&*value.node, ExprNode::Array { .. } | ExprNode::Hash { .. }) =>
+                self.require_value(value),
+            _ => if let Some(ty) = &expr.ty { self.require(ty); },
+        }
+    }
+
+    fn require(&mut self, elem: &Ty) {
+        super::ty::visit_rendered(elem, &mut |t| match t {
+            Ty::TypeParam { binder, index } => { self.params.insert((binder.owner.clone(), *index)); }
+            Ty::Class { id, .. } => { self.classes.insert(id.clone()); }
+            _ => {}
+        });
+    }
+}
+
 /// Hash keys require Eq + Hash. A bare V returned from a lookup needs
-/// Default for a missing Option<T>. Put both bounds on the impl so sibling
-/// methods can call the reader, and propagate them through generic callers.
-pub(super) fn hash_parameters<'a>(
+/// Default for a missing Option<T>. A dynamic read of unlike tuple
+/// fields needs Serialize to return Value. Propagate bounds to callers.
+pub(super) fn generic_bounds<'a>(
     classes: impl Iterator<Item = &'a LibraryClass>,
-) -> (ParamSet, ParamSet) {
-    fn collect_types<'a>(e: &'a Expr, types: &mut Vec<&'a Ty>, ret: Option<&Ty>, defaults: &mut ParamSet) {
+    methods: &super::GlobalMethodsMap,
+) -> (ParamSet, ParamSet, JsonBounds) {
+    // If a constructor widens a tuple, only slots that actually
+    // become JSON values need Serialize on the caller's parameters.
+    fn component_bounds(from: &Ty, to: &Ty, json: &mut JsonBounds) {
+        if from == to { return; }
+        match (from.peel_nilable(), to.peel_nilable()) {
+            (src, dst) if super::ty::rust_value_shaped(dst) => json.require(src),
+            (Ty::Tuple { elems: src }, Ty::Tuple { elems: dst }) => {
+                for (a, b) in src.iter().zip(dst) { component_bounds(a, b, json); }
+            }
+            (Ty::Array { elem: a }, Ty::Array { elem: b }) => component_bounds(a, b, json),
+            (Ty::Hash { key, value }, Ty::Hash { key: k, value: v }) => {
+                component_bounds(key, k, json);
+                component_bounds(value, v, json);
+            }
+            _ => {}
+        }
+    }
+    fn tuple_bounds(arg: &Expr, storage: &Ty, json: &mut JsonBounds) {
+        if let Some((_, yes, no)) = storage.tuple_branches(arg) {
+            tuple_bounds(yes, storage, json);
+            tuple_bounds(no, storage, json);
+        } else if let Some((last, _)) = storage.tuple_sequence(arg) {
+            tuple_bounds(last, storage, json);
+        } else if let Some(fields) = storage.tuple_literal(arg) {
+            for (ty, expr) in fields { tuple_bounds(expr, ty, json); }
+        } else {
+            match (&*arg.node, storage.peel_nilable()) {
+                (_, dst) if super::ty::rust_value_shaped(dst) => json.require_value(arg),
+                (ExprNode::Array { elements, .. }, Ty::Array { elem }) =>
+                    for item in elements { tuple_bounds(item, elem, json); },
+                (ExprNode::Hash { entries, .. }, Ty::Hash { key, value }) =>
+                    for (k, v) in entries {
+                        tuple_bounds(k, key, json);
+                        tuple_bounds(v, value, json);
+                    },
+                _ => if let Some(from) = &arg.ty {
+                    component_bounds(from, storage, json);
+                }
+            }
+        }
+    }
+    fn collect_types<'a>(
+        e: &'a Expr, types: &mut Vec<&'a Ty>, ret: Option<&Ty>, tail: bool,
+        defaults: &mut ParamSet, json: &mut JsonBounds, methods: &super::GlobalMethodsMap,
+    ) {
+        if let ExprNode::Send { method, args, .. } = &*e.node
+            && method.as_str() == "new"
+            && let Some(actual @ Ty::Class { .. }) = &e.ty
+            && let bound @ Ty::Class { id, args: bindings } = crate::ty::constructor_storage(actual, ret.filter(|_| tail))
+            && bindings.iter().any(|ty| super::ty::rust_value_shaped(ty.peel_nilable()))
+            && let Some(params) = methods.get(id.0.as_str()).and_then(|m| m.get("new"))
+        {
+            for (arg, param) in super::expr::aligned_args(args, Some(params)).iter().zip(params) {
+                if let Some(arg) = arg {
+                    tuple_bounds(arg, &param.ty.subst_self(bound), json);
+                }
+            }
+        }
+        if let ExprNode::Send { recv: Some(recv), method, args, .. } = &*e.node
+            && method.as_str() == "[]" && let [index] = args.as_slice()
+            && let Some((crate::ty::TupleIndex::Dynamic, elems)) = recv.ty.as_ref().and_then(|ty| ty.tuple_index(index))
+            && ret.filter(|_| tail).or(e.ty.as_ref())
+                .is_some_and(|ty| super::ty::rust_value_shaped(ty.peel_nilable()))
+        {
+            for elem in elems {
+                json.require(elem);
+            }
+        }
         if let ExprNode::Send { recv: Some(map), method, .. } = &*e.node
             && method.as_str() == "[]"
             && let Some(Ty::Hash { value, .. }) = map.ty.as_ref().map(Ty::peel_nilable)
@@ -599,28 +712,71 @@ pub(super) fn hash_parameters<'a>(
         {
             defaults.insert((binder.owner.clone(), *index));
         }
-        if let Some(ty) = &e.ty
-            && ty.contains_class_param()
-        {
+        if let Some(ty) = &e.ty {
             types.push(ty);
         }
-        e.node.for_each_child(&mut |c| collect_types(c, types, ret, defaults));
+        // Only a returned read uses the method's result representation.
+        // A temporary in a method returning Value can still be Option<T>.
+        e.node.for_each_child(&mut |c| {
+            let returned = match &*e.node {
+                ExprNode::Return { .. } => true,
+                ExprNode::Seq { exprs } => tail && exprs.last().is_some_and(|last| std::ptr::eq(last, c)),
+                ExprNode::If { cond, .. } => tail && !std::ptr::eq(cond, c),
+                ExprNode::Case { arms, .. } => tail && arms.iter().any(|arm| std::ptr::eq(&arm.body, c)),
+                _ => false,
+            };
+            collect_types(c, types, ret, returned, defaults, json, methods)
+        });
     }
     let mut defaults = ParamSet::default();
-    let inputs: Vec<_> = classes.filter_map(|class| {
-        let binder = class.class_params()?;
+    let mut json = JsonBounds::default();
+    let classes: Vec<_> = classes.collect();
+    if !classes.iter().any(|c| c.class_params().is_some()) {
+        return (ParamSet::default(), defaults, json);
+    }
+    let inputs: Vec<_> = classes.iter().map(|class| {
         let mut types = Vec::new();
         for method in &class.methods {
-            types.extend(method.signature.as_ref());
+            // Constructor storage can come entirely from the result
+            // signature, as in Box.new(nil) returned as Box[U?].
+            if let Some(Ty::Fn(sig)) = &method.signature {
+                types.extend(sig.params.iter().map(|p| p.ty.as_ref()));
+                types.push(sig.ret.as_ref());
+                types.extend(sig.block.as_deref());
+            } else {
+                types.extend(method.signature.as_ref());
+            }
             let ret = super::method::effective_return_ty(method);
-            collect_types(&method.body, &mut types, ret.as_ref(), &mut defaults);
+            collect_types(&method.body, &mut types, ret.as_ref(), true, &mut defaults, &mut json, methods);
         }
-        Some((binder, types))
+        (*class, types)
     }).collect();
     let mut keys = crate::det::HashSet::default();
+    let mut visited = crate::det::HashSet::default();
     loop {
-        let before = keys.len() + defaults.len();
-        for (binder, types) in &inputs {
+        let before = keys.len() + defaults.len() + json.params.len() + json.classes.len();
+        for (class, types) in &inputs {
+            if json.classes.contains(&class.name) && visited.insert(class.name.clone()) {
+                for (_, field) in collect_ivar_types(&class.methods) {
+                    super::ty::visit_rendered(&field, &mut |ty| {
+                        if let Ty::Class { id, .. } = ty { json.classes.insert(id.clone()); }
+                    });
+                }
+            }
+            // Propagate a callee's bound to each concrete argument, even
+            // when the caller has no class parameters of its own.
+            if !json.params.is_empty() {
+                for ty in types {
+                    super::ty::visit_rendered(ty, &mut |ty| {
+                        if let Ty::Class { id, args } = ty {
+                            for (i, arg) in args.iter().enumerate() {
+                                if json.params.contains(&(id.clone(), i)) { json.require(arg); }
+                            }
+                        }
+                    });
+                }
+            }
+            let Some(binder) = class.class_params() else { continue };
             for index in 0..binder.names.len() {
                 let param = Ty::TypeParam { binder: (*binder).clone(), index };
                 let uses = |ty: &Ty| ty.find_type(&|t| t == &param).is_some();
@@ -641,7 +797,7 @@ pub(super) fn hash_parameters<'a>(
                 }
             }
         }
-        if keys.len() + defaults.len() == before { return (keys, defaults); }
+        if keys.len() + defaults.len() + json.params.len() + json.classes.len() == before { return (keys, defaults, json); }
     }
 }
 

@@ -6,6 +6,23 @@ use crate::dialect::{LibraryClass, MethodDef, MethodReceiver};
 use crate::ident::ClassId;
 use std::sync::Arc;
 
+/// A returned constructor can infer a narrower binding than its RBS
+/// result. Typed emitters need the conversion at construction, before the value
+/// is enclosed in the invariant struct.
+pub(crate) fn constructor_storage<'a>(actual: &'a Ty, ret: Option<&'a Ty>) -> &'a Ty {
+    if let Ty::Class { id, args } = actual
+        && let Some(result @ Ty::Class { id: dest, args: slots }) = ret.map(Ty::peel_nilable)
+        && id == dest && args.len() == slots.len()
+        && args.iter().zip(slots).all(|(a, b)| {
+            a == b || matches!(b, Ty::Untyped)
+                || (b != b.peel_nilable() && (matches!(a, Ty::Nil) || a == b.peel_nilable()))
+        })
+    {
+        return result;
+    }
+    actual
+}
+
 impl crate::dialect::MethodDef {
     /// RBS groups required and optional keywords, while Ruby keeps source
     /// order. Align once before body typing and positional target emission.
@@ -269,17 +286,55 @@ impl Ty {
         Some(elems.iter().zip(elements))
     }
 
-    /// Only a statically known, in-bounds index identifies a tuple field.
-    pub(crate) fn tuple_field(&self, index: &crate::Expr) -> Option<(usize, &[Ty])> {
+    /// The ordinary join of conditional branches erases the positional
+    /// types of array literals. Preserve each arm until storage is known.
+    pub(crate) fn tuple_branches<'a>(&self, arg: &'a crate::Expr) -> Option<(&'a crate::Expr, &'a crate::Expr, &'a crate::Expr)> {
+        let crate::expr::ExprNode::If { cond, then_branch, else_branch } = &*arg.node else { return None };
+        self.find_type(&|t| matches!(t, Ty::Tuple { .. }))?;
+        Some((cond, then_branch, else_branch))
+    }
+
+    /// Only the last statement of an argument block contributes a value.
+    pub(crate) fn tuple_sequence<'a>(&self, arg: &'a crate::Expr) -> Option<(&'a crate::Expr, &'a [crate::Expr])> {
+        let crate::expr::ExprNode::Seq { exprs } = &*arg.node else { return None };
+        self.find_type(&|t| matches!(t, Ty::Tuple { .. }))?;
+        exprs.split_last()
+    }
+
+    /// The targets erase a union of tuples to Value / Any?. Only
+    /// reconstruct tuple storage if every variant has the right arity.
+    pub(crate) fn accepts_tuple_union(&self, arg: &crate::Expr) -> bool {
+        matches!((self.peel_nilable(), &arg.ty),
+            (Ty::Tuple { elems }, Some(Ty::Union { variants }))
+            if variants.iter().all(|v| matches!(v, Ty::Tuple { elems: fields } if fields.len() == elems.len())))
+    }
+
+    pub(crate) fn tuple_index(&self, index: &crate::Expr) -> Option<(super::TupleIndex, &[Ty])> {
+        use super::TupleIndex;
         use crate::expr::{ExprNode, Literal};
         let Ty::Tuple { elems } = self.peel_nilable() else { return None };
-        let ExprNode::Lit { value: Literal::Int { value } } = &*index.node else { return None };
-        let at = if *value < 0 { *value + elems.len() as i64 } else { *value };
-        let at = usize::try_from(at).ok()?;
-        (at < elems.len()).then_some((at, elems))
+        let selection = match &*index.node {
+            ExprNode::Lit { value: Literal::Int { value } } => {
+                let at = if *value < 0 { *value + elems.len() as i64 } else { *value };
+                usize::try_from(at).ok().filter(|i| *i < elems.len() && elems[*i] != Ty::Nil)
+                    .map_or(TupleIndex::Missing, TupleIndex::Field)
+            }
+            ExprNode::Range { .. } => return None,
+            _ => TupleIndex::Dynamic,
+        };
+        Some((selection, elems))
     }
 
     fn bind_expr_argument(&self, owner: &ClassId, arg: &crate::Expr, slots: &mut [Option<Ty>]) {
+        if let Some((last, _)) = self.tuple_sequence(arg) {
+            self.bind_expr_argument(owner, last, slots);
+            return;
+        }
+        if let Some((_, yes, no)) = self.tuple_branches(arg) {
+            self.bind_expr_argument(owner, yes, slots);
+            self.bind_expr_argument(owner, no, slots);
+            return;
+        }
         if let Some(ty) = &arg.ty {
             let actual = crate::analyze::class_object_arg_ty(arg, ty.clone());
             self.bind_argument(owner, &actual, slots);
@@ -294,6 +349,8 @@ impl Ty {
     fn bind_literal_tuples(&self, owner: &ClassId, arg: &crate::Expr, slots: &mut [Option<Ty>]) {
         use crate::expr::ExprNode;
         match (self.peel_nilable(), &*arg.node) {
+            (_, ExprNode::If { .. }) => self.bind_expr_argument(owner, arg, slots),
+            (_, ExprNode::Seq { exprs }) if !exprs.is_empty() => self.bind_expr_argument(owner, arg, slots),
             (Ty::Array { elem }, ExprNode::Array { elements, .. }) => {
                 for item in elements { elem.bind_literal_tuples(owner, item, slots); }
             }
@@ -303,7 +360,7 @@ impl Ty {
                     value.bind_literal_tuples(owner, v, slots);
                 }
             }
-            (Ty::Tuple { .. }, _) => {
+            (Ty::Tuple { elems: pattern }, _) => {
                 if let Some(pairs) = self.tuple_literal(arg) {
                     for (pattern, item) in pairs {
                         pattern.bind_expr_argument(owner, item, slots);
@@ -311,7 +368,27 @@ impl Ty {
                 } else if let Some(actual) = &arg.ty {
                     // A typed tuple and a literal can be siblings. The
                     // joined container may no longer carry either shape.
-                    self.bind_argument(owner, actual, slots);
+                    let alternatives = match actual {
+                        Ty::Union { variants } => variants.as_slice(),
+                        _ => std::slice::from_ref(actual),
+                    };
+                    for alt in alternatives {
+                        if matches!(alt, Ty::Tuple { elems } if pattern.len() == elems.len()) {
+                            self.bind_argument(owner, alt, slots);
+                        } else if !(alt == &Ty::Nil && (self != self.peel_nilable()
+                            || matches!(&*arg.node, ExprNode::Ivar { .. }) && actual != &Ty::Nil))
+                        {
+                            // No positional evidence for this possible value.
+                            // Erase only parameters belonging to this tuple.
+                            for (i, slot) in slots.iter_mut().enumerate() {
+                                if self.find_type(&|t| matches!(t, Ty::TypeParam { binder, index }
+                                    if &binder.owner == owner && *index == i)).is_some()
+                                {
+                                    *slot = Some(Ty::Untyped);
+                                }
+                            }
+                        }
+                    }
                 }
             }
             _ => {}

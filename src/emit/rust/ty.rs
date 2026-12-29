@@ -19,20 +19,23 @@ pub(super) fn retains_class_args(id: &crate::ident::ClassId) -> bool {
         .is_none_or(|ctx| ctx.generic_classes.contains_key(short))
 }
 
-pub(super) fn rendered_contains(ty: &Ty, matches: &dyn Fn(&Ty) -> bool) -> bool {
-    if matches(ty) { return true; }
+pub(super) fn visit_rendered(ty: &Ty, visit: &mut dyn FnMut(&Ty)) {
+    visit(ty);
     match ty {
-        Ty::Class { id, args } => retains_class_args(id) && args.iter().any(|t| rendered_contains(t, matches)),
-        Ty::Array { elem } => rendered_contains(elem, matches),
-        Ty::Hash { key, value } => rendered_contains(key, matches) || rendered_contains(value, matches),
-        Ty::Tuple { elems } => elems.iter().any(|t| rendered_contains(t, matches)),
+        Ty::Class { id, args } if retains_class_args(id) =>
+            for t in args { visit_rendered(t, visit); },
+        Ty::Array { elem } => visit_rendered(elem, visit),
+        Ty::Hash { key, value } => {
+            visit_rendered(key, visit);
+            visit_rendered(value, visit);
+        }
+        Ty::Tuple { elems } => for t in elems { visit_rendered(t, visit); },
         Ty::Union { variants } if !ty.is_stringish() && variants.len() == 2 => {
-            match (&variants[0], &variants[1]) {
-                (Ty::Nil, other) | (other, Ty::Nil) => rendered_contains(other, matches),
-                _ => false,
+            if let (Ty::Nil, other) | (other, Ty::Nil) = (&variants[0], &variants[1]) {
+                visit_rendered(other, visit);
             }
         }
-        _ => false,
+        _ => {}
     }
 }
 

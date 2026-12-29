@@ -24,6 +24,7 @@ pub(super) fn try_recv_typed_method(
     recv: Option<&Expr>,
     method: &str,
     args: &[Expr],
+    outer_ty: Option<&crate::ty::Ty>,
 ) -> Option<String> {
     let r = recv?;
         if method == "[]" && args.len() == 1 {
@@ -37,14 +38,38 @@ pub(super) fn try_recv_typed_method(
                 _ => None,
             };
             let recv_ty = ivar_fallback.as_ref().or(r.ty.as_ref()).map(peel_nil);
-            if let Some((at, elems)) = recv_ty.and_then(|t| t.tuple_field(&args[0])) {
+            if let Some((selection, elems)) = recv_ty.and_then(|t| t.tuple_index(&args[0])) {
+                use crate::ty::{TupleIndex, Ty};
                 let base = emit_expr(r);
-                let field = if ivar_fallback.as_ref().is_some_and(super::super::util::is_option_ty) {
-                    format!("({base}).as_ref().unwrap().{at}")
-                } else {
-                    format!("({base}).{at}")
+                let base = if ivar_fallback.as_ref().is_some_and(super::super::util::is_option_ty) {
+                    format!("({base}).as_ref().unwrap()")
+                } else { format!("({base})") };
+                if let TupleIndex::Field(at) = selection {
+                    let field = format!("{base}.{at}");
+                    return Some(if is_copy_ty(&elems[at]) { field } else { format!("{field}.clone()") });
+                }
+                let ret = super::super::in_return_tail().then(super::super::current_return_ty).flatten();
+                let result = ret.as_ref().or(outer_ty).unwrap_or(&Ty::Untyped);
+                let missing = match result {
+                    Ty::Nil => "()".to_string(),
+                    t if super::super::super::ty::rust_value_shaped(t) => "serde_json::Value::Null".to_string(),
+                    t => format!("None::<{}>", super::super::super::ty::rust_ty(peel_nil(t))),
                 };
-                return Some(if is_copy_ty(&elems[at]) { field } else { format!("{field}.clone()") });
+                if selection == TupleIndex::Missing {
+                    return Some(format!("{{ let _ = &{base}; {missing} }}"));
+                }
+                // Match both spellings of each index. A tuple and its
+                // subscript can both have side effects, in that order.
+                // A method call in the index can mutate the receiver.
+                let snapshot = !matches!(&*args[0].node, ExprNode::Var { .. } | ExprNode::Lit { .. });
+                let tuple = if snapshot { format!("{base}.clone()") } else { format!("&{base}") };
+                let arms = elems.iter().enumerate().map(|(i, ty)| {
+                    let neg = elems.len() - i;
+                    let field = if snapshot || is_copy_ty(ty) { format!("pair.{i}") } else { format!("pair.{i}.clone()") };
+                    let value = super::coerce::tuple_component(field, ty, result);
+                    format!("(pair, {i} | -{neg}) => {value}, ")
+                }).collect::<String>();
+                return Some(format!("match ({tuple}, {}) {{ {arms}_ => {missing} }}", emit_expr(&args[0])));
             }
             let arg_ty = args[0].ty.as_ref().map(peel_nil);
             // Range index on Str/Vec receiver — `pp[1..]`. The Range
@@ -761,6 +786,14 @@ pub(super) fn try_recv_typed_method(
                 .is_some_and(super::super::super::ty::rust_value_shaped)
         {
             return Some(format!("{}.is_null()", emit_expr(r)));
+        }
+        // A known nil, including one propagated through a local or a
+        // generic getter, has no Option to inspect. Preserve side effects.
+        if method == "nil?" && args.is_empty() && matches!(r.ty, Some(crate::ty::Ty::Nil)) {
+            return Some(match &*r.node {
+                ExprNode::Lit { .. } | ExprNode::Var { .. } => "true".into(),
+                _ => format!("{{ let _ = {}; true }}", emit_expr(r)),
+            });
         }
         // `value.nil?` on a non-nilable primitive — body-typer says
         // `Ty::Str` / `Ty::Int` / etc. Ruby/Crystal need the runtime

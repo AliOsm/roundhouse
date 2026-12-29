@@ -58,6 +58,10 @@ pub(super) fn emit_send(
     block: Option<&Expr>,
     outer_ty: Option<&crate::ty::Ty>,
 ) -> String {
+    let ret = (method == "new" && super::in_return_tail()).then(super::current_return_ty).flatten();
+    let outer_ty = if ret.is_some() {
+        outer_ty.map(|t| crate::ty::constructor_storage(t, ret.as_ref()))
+    } else { outer_ty };
     if let Some(recv) = crate::emit::shared::fn_call::function_receiver(recv, method, block) {
         let args_s: Vec<String> = args.iter().map(emit_expr).collect();
         return format!("{}({})", emit_expr(recv), args_s.join(", "));
@@ -181,7 +185,7 @@ pub(super) fn emit_send(
     if let Some(s) = try_unary_not(recv, method, args) { return s; }
     if let Some(s) = try_array_push(recv, method, args) { return s; }
     if let Some(s) = try_string_append(recv, method, args) { return s; }
-    if let Some(s) = try_recv_typed_method(recv, method, args) { return s; }
+    if let Some(s) = try_recv_typed_method(recv, method, args, outer_ty) { return s; }
     if let Some(s) = try_view_helpers_dom_id(recv, method, args) { return s; }
     if let Some(s) = try_view_helpers_const_escape(recv, method, args) { return s; }
     // Ruby/Rust method-name bridge. Sanitize predicates (`foo?` →

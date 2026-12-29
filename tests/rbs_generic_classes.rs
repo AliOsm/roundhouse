@@ -60,6 +60,11 @@ class Consumer
     Box.new("hello").value
   end
 
+  def self.nil_slot(pair); Box.new(pair[1]); end
+  def self.past_end(pair); Box.new(pair[2]); end
+  def self.saved_nil(pair); x = pair[2]; x.nil?; end
+  def self.boxed_nil(pair); Box.new(pair[2]).value.nil?; end
+
   def self.article(article)
     Box.new(article).value
   end
@@ -84,6 +89,10 @@ class Consumer
   def self.labels: () -> Array[String]
   def self.optional_numbers: () -> Array[Integer?]
   def self.text: () -> String
+  def self.nil_slot: ([Integer, nil] pair) -> Box[nil]
+  def self.past_end: ([Integer, Integer] pair) -> Box[nil]
+  def self.saved_nil: ([Integer, Integer] pair) -> bool
+  def self.boxed_nil: ([Integer, Integer] pair) -> bool
   def self.article: (Article article) -> Article
 end
 "#;
@@ -139,6 +148,14 @@ fn constructor_infers_independent_arguments() {
             "mapping" => "Hash[String, String]",
             "optional_numbers" => "Array[Integer?]",
             "article" => "Article",
+            "saved_nil" | "boxed_nil" => {
+                assert_eq!(method.body.ty, Some(Ty::Bool));
+                continue;
+            }
+            "nil_slot" | "past_end" => {
+                assert_eq!(print_ty(method.body.ty.as_ref().unwrap()), "Box[nil]");
+                continue;
+            }
             _ => unreachable!(),
         };
         let roundhouse::expr::ExprNode::Send {
@@ -218,6 +235,24 @@ end
     classes.extend(
         parse_library_with_rbs(
             br#"
+class OptionalTuple
+  def initialize(item); @item=item; end
+  def item; @item; end
+end
+class TripleRead
+  def absent; @item[-4].nil?; end
+  def initialize(item); @item=item; @count=0; end
+  def step; @count=@count+1; @count; end
+  def read; @item[step]; end
+  def at(i); @item[i]; end
+  def missing; return @item[3]; end
+end
+class NilPair
+  def value; @item[1]; end
+  def empty; @item[1].nil?; end
+  def initialize(item); @item=item; end
+  def item; @item; end
+end
 class GuardedTuple
   def initialize; @pair=nil; end
   def put(pair); @pair=pair; end
@@ -244,6 +279,12 @@ class NestedTuple
   def item; @item; end
 end
 class TupleUser
+  def self.pick_pair(text, a, b); OptionalTuple.new(text ? a : b); end
+  def self.sequence_pair(flag)
+    OptionalTuple.new(if flag; n=42; [n,"x"]; else; n=7; [n,"y"]; end)
+  end
+  def self.optional_pair(flag); OptionalTuple.new(flag ? [42,"x"] : nil); end
+  def self.nil_pair; NilPair.new([42,nil]); end
   def self.single; SingleTuple.new([42]).first; end
   def self.wide; WideTuple.new([42,"x","b","z"]).first; end
   def self.pair; TupleBox.new([42,"x"]); end
@@ -486,6 +527,24 @@ class UseBox
 end
 "#,
             r#"
+class OptionalTuple[T]
+  def initialize: ([T, String]? item) -> void
+  def item: () -> [T, String]?
+end
+class TripleRead[T]
+  def absent: () -> bool
+  def step: () -> Integer
+  def read: () -> T?
+  def initialize: ([T, T, T] item) -> void
+  def at: (Integer i) -> T?
+  def missing: () -> T?
+end
+class NilPair[T]
+  def value: () -> T?
+  def empty: () -> bool
+  def initialize: ([T, nil] item) -> void
+  def item: () -> [T, nil]
+end
 class GuardedTuple[T]
   @pair: [T, String]?
   def initialize: () -> void
@@ -510,6 +569,10 @@ class NestedTuple[T]
   def item: () -> [String, [T, Integer], String]
 end
 class TupleUser
+  def self.pick_pair: (String? text, [Integer, String] a, [Integer, String] b) -> OptionalTuple[Integer]
+  def self.sequence_pair: (bool flag) -> OptionalTuple[Integer]
+  def self.optional_pair: (bool flag) -> OptionalTuple[Integer]
+  def self.nil_pair: () -> NilPair[Integer]
   def self.single: () -> Integer
   def self.wide: () -> Integer
   def self.pair: () -> TupleBox[Integer]
@@ -1087,6 +1150,24 @@ fn main() {
     assert_eq!(slots.borrowed_sizes("", "abc", false, 3, Some("ok".into())), 12);
     assert_eq!(slots.copy_sizes("abc", "x", 3), 7);
     assert_eq!(slots.copy_sizes("abc", "x", 0), 0);
+    let mut triple = TripleRead::new((1_i64, 2, 3));
+    assert_eq!(triple.read(), Some(2));
+    assert_eq!(triple.read(), Some(3));
+    assert_eq!(TupleUser::nil_pair().value(), None);
+    assert!(TupleUser::nil_pair().empty());
+    assert_eq!(triple.at(1), Some(2));
+    assert_eq!(triple.at(-1), Some(3));
+    assert_eq!(triple.at(-4), None);
+    assert_eq!(triple.missing(), None);
+    assert!(triple.absent());
+    let pick = |text| TupleUser::pick_pair(text, (1, "a".into()), (2, "b".into())).item().unwrap().0;
+    assert_eq!(pick(None), 2);
+    assert_eq!(pick(Some(String::new())), 1);
+    assert_eq!(TupleUser::sequence_pair(true).item(), Some((42, "x".to_owned())));
+    assert_eq!(TupleUser::sequence_pair(false).item(), Some((7, "y".to_owned())));
+    assert_eq!(TupleUser::optional_pair(true).item(), Some((42, "x".to_owned())));
+    assert_eq!(TupleUser::optional_pair(false).item(), None);
+    assert_eq!(TupleUser::nil_pair().item(), (42, ()));
     let mut guarded_tuple = GuardedTuple::<i64>::new();
     assert_eq!(guarded_tuple.first(), None);
     guarded_tuple.put((42, "x".to_owned()));
@@ -1275,6 +1356,10 @@ fn main() {
     assert_eq!(UseBox::wrapped(), Some(42));
     assert_eq!(Consumer::number(), 42);
     assert_eq!(Consumer::text(), "hello");
+    let () = Consumer::nil_slot((1, ())).value();
+    let () = Consumer::past_end((1, 2)).value();
+    assert!(Consumer::saved_nil((1, 2)));
+    assert!(Consumer::boxed_nil((1, 2)));
     assert_eq!(Consumer::article(article).id, 7);
 }
 "#,
@@ -1292,6 +1377,11 @@ fn main() {
 fn kotlin_box_runs() {
     let dir = scratch::dir("kotlin-box");
     let (_, mut kt) = generated();
+    // This single-class entry point registers each signature as it emits.
+    // Feed dependencies first, as the project emitter does in its pre-scan.
+    for class in parse_library_with_rbs(TUPLE_SOURCE, TUPLE_SIG, "read.rb").unwrap() {
+        kt.push_str(&kotlin::emit_library_class_result(&class).unwrap());
+    }
     // A shadowed loop condition would make the JVM smoke test hang.
     assert!(!kt.contains("val flag = false"), "{kt}");
     assert!(!kt.contains("var n = n -"), "{kt}");
@@ -1377,6 +1467,55 @@ fun main() {
     check(slots.borrowedSizes("", "abc", false, 3L, "ok") == 12L)
     check(slots.copySizes("abc", "x", 3L) == 7L)
     check(slots.copySizes("abc", "x", 0L) == 0L)
+    val values = WidenValues<Long>().nullable(mutableListOf(7L), mutableMapOf("a" to 8L))
+    check(values.pair == Pair(listOf(7L), mapOf("a" to 8L)))
+    val resultOnly = ResultOnly<Long, Long>()
+    check(resultOnly.empty().item == Pair(null, "x"))
+    check(resultOnly.present(7L).item == Pair(7L, "x"))
+    val cond = ConditionalValue<Long,Long,Long,Long>()
+    for (flag in listOf(true, false)) {
+        val expected = if (flag) 7L else 42L
+        check(cond.branch(flag, 7L).item?.first == listOf(expected))
+        check(cond.mapping(flag, 7L).item?.first == mapOf("a" to expected))
+        check(cond.sequence(flag, 7L).item?.first == listOf(expected))
+        check(cond.logical(flag, 7L).item?.first == listOf(if (flag) 7L else false))
+    }
+    val tupleReturn = TupleReturn<Long>()
+    val nestedValue = NestedValue(8L)
+    check(tupleReturn.boxed(nestedValue).item?.first === nestedValue)
+    check(tupleReturn.inlineList(7L).item?.first == listOf(7L))
+    check(tupleReturn.inlineMap(7L).item?.first == mapOf("a" to 7L))
+    check(tupleReturn.nested(7L).item?.first == listOf(mapOf("a" to 7L), 42L))
+    val tupleRead = TupleRead(Pair(42L, "x"))
+    check(tupleRead.at(-2) == 42L && tupleRead.at(1) == "x")
+    check(tupleRead.at(2) == null && tupleRead.missing() == null)
+    val source = TupleSource(Pair(mutableListOf(7L), "a"))
+    check(source.widen(mutableListOf(5L)).a.first[0] == 5L)
+    check(source.list(mutableListOf(9L)).a.first[0] == 9L)
+    check(source.direct().a.first[0] == 7L && source.direct().b.first[0] == "x")
+    check(source.select(true).item[0].first[0] == 7L)
+    check(source.select(false).item[0].first[0] == "x")
+    val arrays = TupleMaker.mixed(Pair(mutableListOf(42L), "a"))
+    check(arrays.item[0].first[0] == 42L && arrays.item[1].first[0] == "x")
+    check(TupleMaker.variant(Pair("x", 5L)).item[1] == Pair("x", 5L))
+    check(TupleMaker.pick(Pair(42L, 7L)).item == listOf(Pair(42L, 7L), Pair(true, null)))
+    val tripleRead = TripleRead(Triple(1L, 2L, 3L))
+    check(tripleRead.read() == 2L)
+    check(tripleRead.read() == 3L)
+    check(TupleUser.nilPair().value() == null)
+    check(TupleUser.nilPair().empty())
+    check(tripleRead.at(1) == 2L)
+    check(tripleRead.at(-1) == 3L)
+    check(tripleRead.at(-4) == null)
+    check(tripleRead.missing() == null)
+    check(tripleRead.absent())
+    check(TupleUser.pickPair(null, Pair(1L, "a"), Pair(2L, "b")).item()?.first == 2L)
+    check(TupleUser.pickPair("", Pair(1L, "a"), Pair(2L, "b")).item()?.first == 1L)
+    check(TupleUser.sequencePair(true).item() == Pair(42L, "x"))
+    check(TupleUser.sequencePair(false).item() == Pair(7L, "y"))
+    check(TupleUser.optionalPair(true).item() == Pair(42L, "x"))
+    check(TupleUser.optionalPair(false).item() == null)
+    check(TupleUser.nilPair().item() == Pair(42L, null))
     val guardedTuple = GuardedTuple<Long>()
     check(guardedTuple.first() == null)
     guardedTuple.put(Pair(42L, "x"))
@@ -1547,6 +1686,10 @@ fun main() {
     check(Guarded("ok").required() == "ok")
     check(Consumer.number() == 42L)
     check(Consumer.text() == "hello")
+    check(Consumer.nilSlot(Pair(1L, null)).value() == null)
+    check(Consumer.pastEnd(Pair(1L, 2L)).value() == null)
+    check(Consumer.savedNil(Pair(1L, 2L)))
+    check(Consumer.boxedNil(Pair(1L, 2L)))
     check(Consumer.article(article) === article)
 }
 "#,
@@ -1886,6 +2029,253 @@ fn generic_mixed_arrays_use_the_same_value_boxing_as_other_arrays() {
     assert!(line.matches("Value::").count() >= 2, "{line}");
 }
 
+// Compile the generated JSON-dependent methods with the test crate,
+// as for the untyped application callers above.
+mod tuple_json {
+    include!("support/rbs_generic_tuple.inc");
+}
+
+const TUPLE_SOURCE: &[u8] = br#"
+class LocalTuple
+  def initialize(item); @item=item; end
+  def tag(i, tag); x=@item[i]; tag; end
+end
+class TupleRead
+  def optional(i); return @item[i]; end
+  def initialize(item); @item=item; end
+  def at(i); @item[i]; end
+  def missing; @item[-3]; end
+end
+class TupleStore
+  def initialize(item); @item=item; end
+end
+class NestedValue
+  def initialize(value); @value=value; end
+end
+class NullableContainers
+  def initialize(pair); @pair=pair; end
+end
+class WidenValues
+  def nullable(xs,ys); NullableContainers.new([xs,ys]); end
+end
+class ResultOnly
+  def empty; TupleRead.new([nil, "x"]); end
+  def present(x); TupleRead.new([x, "x"]); end
+end
+class ConditionalValue
+  def branch(flag,x); TupleRead.new([[flag ? x : 42], "a"]); end
+  def mapping(flag,x); TupleRead.new([{"a"=>(flag ? x : 42)}, "a"]); end
+  def logical(flag,x); TupleRead.new([[flag && x], "a"]); end
+  def sequence(flag,x); TupleRead.new([[if flag; v=x; v; else; 42; end], "a"]); end
+  def objects(xs); TupleRead.new([xs, "a"]); end
+end
+class TupleReturn
+  def boxed(x); TupleRead.new([x, "x"]); end
+  def inline_list(x); TupleRead.new([[x], "x"]); end
+  def inline_map(x); TupleRead.new([{"a"=>x}, "x"]); end
+  def nested(x); TupleRead.new([[{"a"=>x}, 42], "x"]); end
+  def inner(x); TupleStore.new([[42,x]]); end
+  def maybe(x); TupleRead.new([x, "x"]); end
+  def mapping(x); TupleRead.new([x, "x"]); end
+  def typed(x); TupleRead.new([x, "x"]); end
+  def mixed(x); LocalTuple.new([x, "x"]); end
+end
+class TupleArrays
+  def initialize(item); @item=item; end
+end
+class PairSink
+  def initialize(a,b); @a=a; @b=b; end
+end
+class TupleSource
+  def widen(xs); PairSink.new([xs,"a"], [xs,"b"]); end
+  def list(xs); PairSink.new([xs,"a"], [["x"], "a"]); end
+  def direct; PairSink.new(@pair, [["x"], "a"]); end
+  def initialize(pair); @pair=pair; end
+  def select(flag); TupleArrays.new([flag ? @pair : [["x"],"a"]]); end
+end
+class TupleMaker
+  def self.mixed(pair); TupleArrays.new([pair,[["x"],"a"]]); end
+  def self.variant(pair); TupleStore.new([[42,7], pair]); end
+  def self.pick(pair); TupleStore.new([pair,[true,nil]]); end
+end
+"#;
+const TUPLE_SIG: &str = r#"
+class LocalTuple[T]
+  def initialize: ([T, T] item) -> void
+  def tag: (Integer i, untyped tag) -> untyped
+end
+class TupleRead[T]
+  def optional: (Integer i) -> (T | String)?
+  def initialize: ([T, String] item) -> void
+  def at: (Integer i) -> untyped
+  def missing: () -> untyped
+end
+class TupleStore[T,U]
+  def initialize: (Array[[T,U?]] item) -> void
+end
+class NestedValue[T]
+  def initialize: (T value) -> void
+end
+class NullableContainers[T]
+  def initialize: ([Array[T], Hash[String,T]] pair) -> void
+end
+class WidenValues[U]
+  def nullable: (Array[U] xs, Hash[String,U] ys) -> NullableContainers[U?]
+end
+class ResultOnly[U,V]
+  def empty: () -> TupleRead[U?]
+  def present: (V x) -> TupleRead[V?]
+end
+class ConditionalValue[A,B,C,D]
+  def branch: (bool flag, A x) -> TupleRead[untyped]
+  def mapping: (bool flag, B x) -> TupleRead[untyped]
+  def logical: (bool flag, C x) -> TupleRead[untyped]
+  def sequence: (bool flag, D x) -> TupleRead[untyped]
+  def objects: (Hash[String,NestedValue[Integer]] xs) -> TupleRead[untyped]
+end
+class TupleReturn[U]
+  def boxed: (NestedValue[U] x) -> TupleRead[untyped]
+  def inline_list: (U x) -> TupleRead[untyped]
+  def inline_map: (U x) -> TupleRead[untyped]
+  def nested: (U x) -> TupleRead[untyped]
+  def inner: (U? x) -> TupleStore[untyped,untyped]
+  def maybe: (U? x) -> TupleRead[untyped]
+  def mapping: (Hash[String,U] x) -> TupleRead[untyped]
+  def typed: (U x) -> TupleRead[untyped]
+  def mixed: (U x) -> LocalTuple[untyped]
+end
+class TupleArrays[T]
+  def initialize: (Array[[Array[T], String]] item) -> void
+end
+class PairSink[T]
+  def initialize: ([Array[T], String] a, [Array[T], String] b) -> void
+end
+class TupleSource[U]
+  def widen: (Array[U] xs) -> PairSink[untyped]
+  def list: (Array[U] xs) -> PairSink[untyped]
+  def direct: () -> PairSink[untyped]
+  def initialize: ([Array[U], String] pair) -> void
+  def select: (bool flag) -> TupleArrays[untyped]
+end
+class TupleMaker
+  def self.mixed: ([Array[Integer],String] pair) -> TupleArrays[untyped]
+  def self.variant: (([Integer,Integer] | [String,Integer]) pair) -> TupleStore[untyped,Integer]
+  def self.pick: ([Integer,Integer] pair) -> TupleStore[untyped,Integer]
+end
+"#;
+
+#[test]
+fn rust_dynamic_tuple_reads_and_nullable_slot_conversions_run() {
+    let classes = parse_library_with_rbs(TUPLE_SOURCE, TUPLE_SIG, "read.rb").unwrap();
+    let code = rust::emit_library_classes(&classes).unwrap();
+    assert_eq!(code.trim(), include_str!("support/rbs_generic_tuple.inc").trim());
+    #[derive(Clone)]
+    struct LocalOnly;
+    let local = tuple_json::LocalTuple::new((LocalOnly, LocalOnly));
+    assert_eq!(local.tag(0, 7.into()), 7);
+    // Separate parameters ensure one conversion cannot mask a missing
+    // Serialize bound for any of the other expression shapes.
+    let values = tuple_json::WidenValues::<i64>::default();
+    let pair = values.nullable(vec![7], std::collections::HashMap::from([("a".into(), 8)])).pair;
+    assert_eq!(pair.0, vec![Some(7)]);
+    assert_eq!(pair.1["a"], Some(8));
+    let result = tuple_json::ResultOnly::<i64, i64>::default();
+    assert_eq!(result.empty().item.0, None);
+    assert_eq!(result.present(7).item.0, Some(7));
+    let cond = tuple_json::ConditionalValue::<i64, i64, i64, i64>::default();
+    for flag in [true, false] {
+        let expected = if flag { 7 } else { 42 };
+        assert_eq!(cond.branch(flag, 7).item.0[0], expected);
+        assert_eq!(cond.mapping(flag, 7).item.0["a"], expected);
+        assert_eq!(cond.sequence(flag, 7).item.0[0], expected);
+        assert_eq!(cond.logical(flag, 7).item.0[0], if flag { 7.into() } else { serde_json::Value::Bool(false) });
+    }
+    let xs = std::collections::HashMap::from([("a".into(), tuple_json::NestedValue::new(8))]);
+    assert_eq!(cond.objects(xs).item.0["a"]["value"], 8);
+    let caller = tuple_json::TupleReturn::<i64>::default();
+    assert_eq!(caller.boxed(tuple_json::NestedValue::new(8)).item.0["value"], 8);
+    assert_eq!(caller.inline_list(7).item.0, serde_json::json!([7]));
+    assert_eq!(caller.inline_map(7).item.0, serde_json::json!({"a": 7}));
+    assert_eq!(caller.nested(7).item.0, serde_json::json!([{"a": 7}, 42]));
+    assert_eq!(caller.inner(None).item[0].1, None);
+    assert_eq!(caller.inner(Some(7)).item[0].1, Some(7.into()));
+    assert!(caller.maybe(None).item.0.is_null());
+    assert_eq!(caller.maybe(Some(3)).item.0, 3);
+    assert_eq!(caller.mapping(std::collections::HashMap::from([("a".into(), 5)])).item.0["a"], 5);
+    assert_eq!(caller.typed(42).item.0, 42);
+    assert_eq!(caller.mixed(42).item.0, 42);
+    let tuple = tuple_json::TupleRead::new((42_i64, "x".to_string()));
+    assert_eq!(tuple.optional(0), Some(42.into()));
+    assert_eq!(tuple.optional(2), None);
+    assert_eq!(tuple.at(0), 42);
+    assert_eq!(tuple.at(-2), 42);
+    assert_eq!(tuple.at(-1), "x");
+    assert_eq!(tuple.at(1), "x");
+    assert!(tuple.at(2).is_null());
+    assert!(tuple.at(-3).is_null());
+    assert!(tuple.missing().is_null());
+    let source = tuple_json::TupleSource::new((vec![7_i64], "a".into()));
+    assert_eq!(source.list(vec![9]).a.0[0], 9);
+    assert_eq!(source.direct().a.0[0], 7);
+    assert_eq!(source.direct().b.0[0], "x");
+    assert_eq!(source.select(true).item[0].0[0], 7);
+    assert_eq!(source.select(false).item[0].0[0], "x");
+    let arrays = tuple_json::TupleMaker::mixed((vec![42], "a".into()));
+    assert_eq!(arrays.item[0].0[0], 42);
+    assert_eq!(arrays.item[1].0[0], "x");
+    let choice = tuple_json::TupleMaker::variant(serde_json::json!(["x", 5]));
+    assert_eq!(choice.item[1], ("x".into(), Some(5)));
+    let store = tuple_json::TupleMaker::pick((42, 7));
+    assert_eq!(store.item[0], (42.into(), Some(7)));
+    assert_eq!(store.item[1], (true.into(), None));
+}
+
+#[test]
+fn rust_nested_tuple_bounds_only_cover_the_converted_parameter() {
+    for (param, arg) in [
+        ("[[T,V],String]", "choice"),
+        ("[[[T,V],String], Integer]", "[choice, 5]"),
+        ("Hash[String, [[T,V],String]]", r#"{"k" => choice}"#),
+    ] {
+        let value = arg.replace("choice", "(flag ? pair : other)");
+        let source = format!(
+            "class Holder\n def initialize(item); @item=item; end\nend\nclass Caller\n def pick(flag,pair,other); Holder.new({value}); end\nend"
+        );
+        let sig = format!(
+            "class Holder[T,V]\n def initialize: ({param} item) -> void\nend\nclass Caller[U,V]\n def pick: (bool flag, [[U,V],String] pair, [[Integer,V],String] other) -> Holder[untyped,V]\nend"
+        );
+        let classes = parse_library_with_rbs(source.as_bytes(), &sig, "nested.rb").unwrap();
+        let code = rust::emit_library_classes(&classes).unwrap();
+        assert!(code.contains("impl<U: Clone + serde::Serialize, V: Clone> Caller<U, V>"), "{code}");
+    }
+}
+
+#[test]
+fn assigned_tuple_ivar_retains_the_unchanged_generic_slot() {
+    let source = br#"
+class Rows
+  def initialize(item); @item=item; end
+end
+class Source
+  def initialize(pair); @pair=pair; end
+  def select(flag, keep); Rows.new([flag ? @pair : [[keep, "x"], "a"]]); end
+end
+"#;
+    let sig = r#"
+class Rows[A, B]
+  def initialize: (Array[[[A, B], String]] item) -> void
+end
+class Source[U, V]
+  def initialize: ([[U, V], String] pair) -> void
+  def select: (bool flag, U keep) -> Rows[U, untyped]
+end
+"#;
+    let classes = parse_library_with_rbs(source, sig, "keep.rb").unwrap();
+    let code = rust::emit_library_classes(&classes).unwrap();
+    assert!(code.contains("impl<U: Clone, V: Clone + serde::Serialize> Source<U, V>"), "{code}");
+    assert!(code.contains("Rows::<U, serde_json::Value>::new"), "{code}");
+}
+
 #[test]
 fn rust_boxes_only_the_conflicting_tuple_slot() {
     for (param, arg) in [
@@ -1914,6 +2304,8 @@ fn constructors_keep_class_values_and_tuple_components() {
         ("[Integer, T]", "", r#"[42, "x"]"#, "String"),
         ("[T, String]?", "", r#"[42, "x"]"#, "Integer"),
         ("[String, [T, Integer]]", "", r#"["x", [true, 42]]"#, "bool"),
+        ("Array[[T, String]]", "([Integer, String] | [String, String]) pair", r#"[[42, "a"], pair]"#, "untyped"),
+        ("Array[[T, String]]", "([Integer, String] | [Integer, bool]) pair", r#"[[42, "a"], pair]"#, "Integer"),
         ("Array[[T, String]]", "[String, String] pair", r#"[pair, [42, "a"]]"#, "untyped"),
         ("Array[[T, String]]", "[Integer, String] pair", r#"[pair, [42, "a"]]"#, "Integer"),
         ("Hash[String, [T, String]]", "[String, String] pair", r#"{"p"=>pair, "x"=>[42,"a"]}"#, "untyped"),

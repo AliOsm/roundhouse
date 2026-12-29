@@ -41,21 +41,74 @@ pub(super) fn coerce_arg_for_class_method(method: &str, idx: usize, arg: &Expr) 
     coerce_arg_for_param_ty(arg, &param_ty)
 }
 
+/// Convert a stored tuple component without evaluating its source again.
+pub(super) fn tuple_component(raw: String, from: &crate::ty::Ty, to: &crate::ty::Ty) -> String {
+    use crate::ty::Ty;
+    if from == to { return raw; }
+    if is_option_ty(to) {
+        if matches!(from, Ty::Nil) { return "None".into(); }
+        if is_option_ty(from) {
+            let item = tuple_component("v".into(), peel_nil(from), peel_nil(to));
+            return format!("{raw}.map(|v| {item})");
+        }
+        let item = tuple_component(raw, from, peel_nil(to));
+        return format!("Some({item})");
+    }
+    if value_slot(to) && !value_slot(from) {
+        return match from {
+            Ty::Nil => "serde_json::Value::Null".into(),
+            Ty::Int | Ty::Float | Ty::Str | Ty::Sym | Ty::Bool => super::super::util::boxed(&raw),
+            _ => format!("serde_json::to_value({raw}).expect(\"tuple component\")"),
+        };
+    }
+    if let (Ty::Array { elem: src }, Ty::Array { elem: dst }) = (from, to) {
+        let item = tuple_component("v".into(), src, dst);
+        return format!("{raw}.into_iter().map(|v| {item}).collect::<Vec<_>>()");
+    }
+    if let (Ty::Hash { key, value }, Ty::Hash { key: k, value: v }) = (from, to) {
+        let key = tuple_component("k".into(), key, k);
+        let value = tuple_component("v".into(), value, v);
+        return format!("{raw}.into_iter().map(|(k, v)| ({key}, {value})).collect::<std::collections::HashMap<_, _>>()");
+    }
+    if let (Ty::Tuple { elems: src }, Ty::Tuple { elems: dst }) = (from, to)
+        && src.len() == dst.len()
+    {
+        let items = src.iter().zip(dst).enumerate()
+            .map(|(i, (a, b))| tuple_component(format!("{raw}.{i}"), a, b))
+            .collect::<Vec<_>>();
+        return super::super::super::ty::tuple(&items);
+    }
+    raw
+}
+
 /// A generic field owns its value, even when the substituted type is
 /// String. Use the complete receiver binding for nullable and nested slots.
 pub(in crate::emit::rust::expr) fn generic_value(arg: &Expr, storage: &crate::ty::Ty) -> String {
     use crate::ty::Ty;
+    if let Some((last, prefix)) = storage.tuple_sequence(arg) {
+        return super::super::with_declared_vars_scope(|| super::super::with_rebound_vars_scope(|| {
+            let stmts = prefix.iter().map(|e| format!("{}; ", emit_expr(e))).collect::<String>();
+            format!("{{ {stmts}{} }}", generic_value(last, storage))
+        }));
+    }
+    if let Some((cond, yes, no)) = storage.tuple_branches(arg) {
+        let test = super::super::control::emit_cond(cond);
+        let yes = generic_value(yes, storage);
+        let no = generic_value(no, storage);
+        return format!("if {test} {{ {yes} }} else {{ {no} }}");
+    }
+    // An ivar read may include nil in the IR even when initialize
+    // assigned a required field. Use the actual emitted field type.
+    let field = match &*arg.node {
+        ExprNode::Ivar { name } => super::super::ivar_field_ty(name.as_str()),
+        _ => None,
+    };
+    let source = field.as_ref().or(arg.ty.as_ref());
     if is_option_ty(storage) {
         if matches!(&*arg.node, ExprNode::Lit { value: Literal::Nil }) {
             return "None".to_string();
         }
-        // An ivar read may include nil in the IR even when initialize
-        // assigned a required field. Wrap according to the emitted field.
-        let field = match &*arg.node {
-            ExprNode::Ivar { name } => super::super::ivar_field_ty(name.as_str()),
-            _ => None,
-        };
-        if !field.as_ref().or(arg.ty.as_ref()).is_some_and(is_option_ty) {
+        if !source.is_some_and(is_option_ty) {
             return format!("Some({})", generic_value(arg, peel_nil(storage)));
         }
         // A V? parameter with V = Option<T> has two Rust layers. Keep
@@ -67,17 +120,29 @@ pub(in crate::emit::rust::expr) fn generic_value(arg: &Expr, storage: &crate::ty
     if matches!(arg.ty, Some(Ty::Str | Ty::Sym)) && storage.is_stringish() {
         return format!("({}).to_string()", emit_expr(arg));
     }
-    // A container can mix a typed tuple with a literal that widens a
-    // slot to Value. Evaluate the tuple once and box just that slot.
-    if let (Some(Ty::Tuple { elems: actual }), Ty::Tuple { elems: expected }) = (&arg.ty, storage)
-        && actual.len() == expected.len()
-        && actual.iter().zip(expected).any(|(a, b)| !value_slot(a) && value_slot(b))
+    if value_slot(storage) && let Some(from) = source
+        && !value_slot(from) && needs_generic_json(from)
+        && !matches!(&*arg.node, ExprNode::Array { .. } | ExprNode::Hash { .. }
+            | ExprNode::If { .. } | ExprNode::BoolOp { .. })
     {
-        let fields = actual.iter().zip(expected).enumerate().map(|(i, (a, b))| {
-            let field = format!("__rh_tuple.{i}");
-            if !value_slot(a) && value_slot(b) { super::super::util::boxed(&field) } else { field }
-        }).collect::<Vec<_>>();
-        let tuple = super::super::super::ty::tuple(&fields);
+        return tuple_component(format!("({}).clone()", emit_expr(arg)), from, storage);
+    }
+    if storage.accepts_tuple_union(arg) {
+        let target = super::super::super::ty::rust_ty(storage);
+        return format!("serde_json::from_value::<{target}>(({}).clone()).expect(\"RBS tuple\")", emit_expr(arg));
+    }
+    if let Some(from) = source
+        && from != storage
+        && !matches!(&*arg.node, ExprNode::Array { .. } | ExprNode::Hash { .. })
+        && match (peel_nil(from), peel_nil(storage)) {
+            _ if is_option_ty(storage) && is_option_ty(from) && value_slot(peel_nil(storage)) => true,
+            (Ty::Tuple { .. }, Ty::Tuple { .. })
+            | (Ty::Array { .. }, Ty::Array { .. })
+            | (Ty::Hash { .. }, Ty::Hash { .. }) => true,
+            _ => false,
+        }
+    {
+        let tuple = tuple_component("__rh_tuple".into(), from, storage);
         return format!("{{ let __rh_tuple = ({}).clone(); {tuple} }}", emit_expr(arg));
     }
     if matches!(&*arg.node, ExprNode::Ivar { .. })
@@ -833,10 +898,24 @@ pub(crate) fn into_value(e: &Expr, emit: &dyn Fn(&Expr) -> String) -> String {
     }
     let raw = emit(e);
     match e.ty.as_ref().map(peel_nil) {
+        Some(t) if !value_slot(t) && needs_generic_json(t) =>
+            format!("serde_json::to_value(&({raw})).expect(\"generic value\")"),
         // By reference: the Array or Hash is often read again. Not for one that holds a Time, whose JSON is not its stored text.
         Some(t @ (Ty::Array { .. } | Ty::Hash { .. })) if !holds_time(t) => format!("serde_json::to_value(&({raw})).unwrap()"),
         _ => super::super::util::boxed(&raw),
     }
+}
+
+// Value::from does not cover generic parameters or generated classes,
+// including such values nested in a concrete hash, tuple or array.
+fn needs_generic_json(ty: &crate::ty::Ty) -> bool {
+    use crate::ty::Ty;
+    let ctx = super::super::current_emit_ctx();
+    ty.find_type(&|t| match t {
+        Ty::TypeParam { .. } => true,
+        Ty::Class { id, .. } => ctx.as_ref().is_some_and(|ctx| ctx.generic_json.classes.contains(id)),
+        _ => false,
+    }).is_some()
 }
 
 fn value_slot(ty: &crate::ty::Ty) -> bool {
