@@ -12,6 +12,6 @@ fn a_redirect_goes_where_rails_sends_it() {
         let response = server.get(path);
         // The client asks as `Host: 127.0.0.1`, where the answers are for `x`.
         let location = location.replace("//x/", "//127.0.0.1/").replace("//x:", "//127.0.0.1:");
-        assert_eq!((response.status, response.headers.get("location")), (*status, Some(&location)), "{path}\n{}", server.log());
+        assert_eq!((response.status, response.headers.get("location").map_or("", String::as_str)), (*status, location.as_str()), "{path}\n{}", server.log());
     }
 }

@@ -8,6 +8,9 @@ pub const ANSWERS: &[(&str, u16, &str)] = &[
     ("/by_protocol", 302, "https://x/here"),
     ("/by_host", 302, "http://other.test/here?q=1"),
     ("/by_port", 302, "http://x:8080/here"),
+    ("/by_strings", 302, "https://other.test/here"),
+    ("/over_defaults", 302, "https://other.test:8443/defaulted"),
+    ("/no_host", 500, ""),
     ("/whole", 302, "http://x/here"),
     ("/status_hash", 301, "http://x/here"),
     ("/by_proc", 302, "http://x/here"),
@@ -17,8 +20,8 @@ pub const ANSWERS: &[(&str, u16, &str)] = &[
 ];
 
 pub fn app() -> emit_and_run::Overlay {
-    let mut routes = String::from("  get \"/here\", to: \"moves#here\"\n");
-    for (path, ..) in ANSWERS {
+    let mut routes = String::from("  get \"/here\", to: \"moves#here\"\n  get \"/defaulted\", to: \"defaulted#here\"\n  get \"/over_defaults\", to: \"defaulted#over_defaults\"\n");
+    for (path, ..) in ANSWERS.iter().filter(|(path, ..)| *path != "/over_defaults") {
         routes.push_str(&format!("  get \"{path}\", to: \"moves#{}\"\n", &path[1..]));
     }
     emit_and_run::empty_app()
@@ -40,6 +43,17 @@ pub fn app() -> emit_and_run::Overlay {
 
   def by_port
     redirect_to action: "here", port: 8080
+  end
+
+  def by_strings
+    redirect_to({ "action" => "here", "host" => "other.test", "protocol" => "https" }, allow_other_host: true)
+  end
+
+  def no_host
+    redirect_to({ action: "here", host: nil })
+  rescue ArgumentError => e
+    raise unless e.message.start_with?("Missing host to link to!")
+    head :internal_server_error
   end
 
   def whole
@@ -66,6 +80,23 @@ pub fn app() -> emit_and_run::Overlay {
   def ivar_abroad
     @url = params[:to] || "https://other.test/a"
     redirect_to @url, allow_other_host: true, status: :see_other
+  end
+end
+"##,
+        )
+        .write(
+            "app/controllers/defaulted_controller.rb",
+            r##"class DefaultedController < ApplicationController
+  def default_url_options
+    { protocol: "https", port: 8443 }
+  end
+
+  def here
+    head :ok
+  end
+
+  def over_defaults
+    redirect_to({ action: "here", host: "other.test" }, allow_other_host: true)
   end
 end
 "##,

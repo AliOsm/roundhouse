@@ -179,7 +179,15 @@ fn at_site(own: &dyn Fn(&str, Vec<Expr>) -> Expr, path: Expr, site: &[(Expr, Exp
     if site.is_empty() {
         return own("url_from_path", vec![path]);
     }
-    own("url_at_site", vec![path, Expr::new(span, ExprNode::Hash { entries: site.to_vec(), kwargs: false })])
+    // By Symbols, as the runtime reads them.
+    let entries = site
+        .iter()
+        .filter_map(|(key, value)| {
+            let name = Symbol::from(sym_or_str_arg(key)?.as_str());
+            Some((Expr::new(key.span, ExprNode::Lit { value: Literal::Sym { value: name } }), value.clone()))
+        })
+        .collect();
+    own("url_at_site", vec![path, Expr::new(span, ExprNode::Hash { entries, kwargs: false })])
 }
 
 /// `redirect_to` as its other spellings read: a proc's own answer, and `{ status: 301 }` written as a Hash of its own.
@@ -191,7 +199,12 @@ fn plain_redirect(e: &Expr) -> Option<Expr> {
     let mut args = args.clone();
     let mut changed = false;
     let asked = args.first().and_then(proc_body);
-    if let Some(body) = asked {
+    // Not beside a value the call would work out: Rails runs the proc after it.
+    let settled = args[1..].iter().all(|arg| match &*arg.node {
+        ExprNode::Hash { entries, .. } => entries.iter().all(|(_, value)| matches!(&*value.node, ExprNode::Lit { .. })),
+        node => matches!(node, ExprNode::Lit { .. }),
+    });
+    if let Some(body) = asked.filter(|_| settled) {
         args[0] = body;
         changed = true;
     }
@@ -243,7 +256,11 @@ fn url_options(e: &Expr) -> Option<&[(Expr, Expr)]> {
         ) => false,
         key => key.is_some(),
     };
-    entries.iter().all(of_the_route).then_some(entries)
+    // The site's values are read after the route's: only where no value does anything is the order lost on no one.
+    let quiet = |value: &Expr| matches!(&*value.node, ExprNode::Lit { .. } | ExprNode::Var { .. } | ExprNode::Ivar { .. });
+    let named = entries.iter().any(|(key, _)| names_the_site(key));
+    let in_order = !named || entries.iter().all(|(_, value)| quiet(value)) || entries.iter().all(|(key, value)| !names_the_site(key) || matches!(&*value.node, ExprNode::Lit { .. }));
+    (in_order && entries.iter().all(of_the_route)).then_some(entries)
 }
 
 /// A path cut at the parts it names, `:name` and `*rest`: the text before each, its name and whether it takes the rest of

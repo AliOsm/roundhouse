@@ -50,13 +50,19 @@ module ActionController
       allow_other_host ? text : same_host_location(text)
     end
 
-    # `url_for`'s `host:`, `protocol:` and `port:`; what is not named is the request's.
+    # `url_for`'s `host:`, `protocol:` and `port:` over the controller's defaults, and those over the request's.
     def url_at_site(path, site)
-      return url_from_path(path, site[:protocol]&.to_s, site[:port], site.key?(:port)) if site[:host].nil?
-      asked = site[:port]
-      port = site.key?(:port) ? asked.to_s : ActionController.url_port_of(request_host_for_redirect)
-      protocol = site[:protocol].nil? ? request_protocol_for_url : site[:protocol].to_s
-      ActionController.build_host_url(protocol, site[:host].to_s, port, path)
+      given = default_url_options.merge(site)
+      raise ArgumentError, "Missing host to link to! Please provide the :host parameter, set default_url_options[:host], or set :only_path to true" if given.key?(:host) && given[:host].to_s.empty?
+      asked = request_host_for_redirect
+      protocol = request_protocol_for_url
+      port = ActionController.url_port_of(asked)
+      # Not kept for another protocol: a request's port 80 is no part of its own URL.
+      port = "" if port == (protocol == "https://" ? "443" : "80")
+      host = given.key?(:host) ? given[:host].to_s : ActionController.url_host_without_port(asked)
+      protocol = given[:protocol].to_s unless given[:protocol].nil?
+      port = given[:port].to_s if given.key?(:port)
+      ActionController.build_host_url(protocol, host, port, path)
     end
 
     # A method of its own: the routes' `redirect(…)` controller overrides it, as Rails' routing redirects go to any host.
