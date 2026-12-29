@@ -36,6 +36,8 @@ pairs = [
   [writer.turbo_stream_refresh_tag(request_id: "r").html_safe?, true],
   [ActionView::RecordIdentifier.dom_id(Keyless.new(id: 7, title: "t", body: "long enough")), "new_keyless"],
   [ActionView::RecordIdentifier.dom_id(Halved.new(id: 7, title: "t", body: "long enough")), "new_halved"],
+  [ActionView::RecordIdentifier.dom_id(Halved.create!(title: "t", body: "long enough")), "new_halved"],
+  [ActionView::RecordIdentifier.dom_id(Article.new(id: 0)), "article_0"],
   [ActionView::RecordIdentifier.dom_id(gone), "article_#{gone_id}"],
   [ActionView::RecordIdentifier.dom_id(Article.new), "new_article"],
   [ActionView::RecordIdentifier.dom_id(Article.new, :edit), "edit_article"],
