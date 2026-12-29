@@ -31,6 +31,30 @@ end
         .write("app/views/notes/_line.html.erb", "<i><%= article.title %><%= mark %></i>\n")
         .write("app/views/notes/_frag.turbo_stream.erb", "<%= turbo_stream.remove article %><b><%= mark %></b>\n")
         .write(
+            "app/controllers/senders_controller.rb",
+            "class SendersController < ApplicationController\n  def show\n    @article = Article.find(params[:id])\n    @article.broadcast_append_to \"c\", html: \"a\"\n    @article.broadcast_replace_to \"c\", html: \"b\"\n    head :ok\n  end\nend\n",
+        )
+        .edit("config/routes.rb", "Rails.application.routes.draw do\n", "Rails.application.routes.draw do\n  resources :senders, only: :show\n")
+        .write(
+            "test/controllers/senders_controller_test.rb",
+            r##"require "test_helper"
+
+class SendersControllerTest < ActionDispatch::IntegrationTest
+  include ActionCable::TestHelper
+
+  test "what a controller's broadcasts name" do
+    article = articles(:one)
+    get sender_url(article)
+    assert_response :ok
+    assert_equal [
+      %(<turbo-stream action="append" target="articles"><template>a</template></turbo-stream>),
+      %(<turbo-stream action="replace" target="article_#{article.id}"><template>b</template></turbo-stream>)
+    ], broadcasts("c").map { |sent| JSON.parse(sent) }
+  end
+end
+"##,
+        )
+        .write(
             "test/channels/sender_test.rb",
             r##"require "test_helper"
 
@@ -73,3 +97,4 @@ end
 }
 
 pub const TEST: &str = "test/channels/sender_test.rb";
+pub const CONTROLLER_TEST: &str = "test/controllers/senders_controller_test.rb";

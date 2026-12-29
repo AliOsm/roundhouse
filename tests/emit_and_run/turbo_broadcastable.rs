@@ -65,6 +65,7 @@ end
 #[test]
 fn a_service_broadcasts_for_a_record() {
     contract::overlay().run_test(contract::TEST).assert_passes();
+    contract::overlay().run_test(contract::CONTROLLER_TEST).assert_passes();
 }
 
 #[test]

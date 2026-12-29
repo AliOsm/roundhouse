@@ -143,6 +143,7 @@ module Turbo
       end
 
       def broadcast_replace_later_to(*streamables, **rendering)
+        return nil if _cruby_stream_name(streamables).nil?
         _rh_later("Turbo::Streams::ActionBroadcastJob", -> { broadcast_replace_to(*streamables, **rendering) })
       end
 
@@ -151,6 +152,7 @@ module Turbo
       end
 
       def broadcast_update_later_to(*streamables, **rendering)
+        return nil if _cruby_stream_name(streamables).nil?
         _rh_later("Turbo::Streams::ActionBroadcastJob", -> { broadcast_update_to(*streamables, **rendering) })
       end
 
@@ -159,6 +161,7 @@ module Turbo
       end
 
       def broadcast_append_later_to(*streamables, **rendering)
+        return nil if _cruby_stream_name(streamables).nil?
         _rh_later("Turbo::Streams::ActionBroadcastJob", -> { broadcast_append_to(*streamables, **rendering) })
       end
 
@@ -167,6 +170,7 @@ module Turbo
       end
 
       def broadcast_prepend_later_to(*streamables, **rendering)
+        return nil if _cruby_stream_name(streamables).nil?
         _rh_later("Turbo::Streams::ActionBroadcastJob", -> { broadcast_prepend_to(*streamables, **rendering) })
       end
 
@@ -202,6 +206,7 @@ module Turbo
       end
 
       def broadcast_action_later_to(*streamables, action:, **rendering)
+        return nil if _cruby_stream_name(streamables).nil?
         _rh_later("Turbo::Streams::ActionBroadcastJob", -> { broadcast_action_to(*streamables, action: action, **rendering) })
       end
 
@@ -228,6 +233,7 @@ module Turbo
       end
 
       def broadcast_render_later_to(*streamables, **rendering)
+        return nil if _cruby_stream_name(streamables).nil?
         _rh_later("Turbo::Streams::BroadcastJob", -> { broadcast_render_to(*streamables, **rendering) })
       end
     end

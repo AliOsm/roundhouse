@@ -73,11 +73,17 @@ fn try_rewrite(
     let target = match opts.iter().find(|(k, _)| k.as_str() == "target") {
         Some((_, value)) => dom_target(value, e.span)?,
         // Rails defaults an omitted target to the broadcasting
-        // record's dom_id. That needs a receiver to name.
+        // record's dom_id, and to the model's plural where the action adds
+        // to a list. That needs a receiver to name.
         None => {
             let recv = recv.as_ref()?;
             let singular = record_singular(recv)?;
-            record_dom_id(&singular, recv, e.span)
+            match action {
+                Act::Append | Act::Prepend => {
+                    lit_str(&crate::naming::pluralize_snake(&crate::naming::camelize(&singular)).replace('/', "_"), e.span)
+                }
+                Act::Replace | Act::Remove => record_dom_id(&singular, recv, e.span),
+            }
         }
     };
 
