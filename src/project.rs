@@ -4031,6 +4031,7 @@ fn report_ruby_only_sends(app: &App, target: BuildTarget) {
                 // only the ruby family and spinel load); no strict runtime writes a String's byte in place.
                 (Some(_), "setbyte") if recv_ty.is_some_and(answers_as_string) => Some("String#setbyte"),
                 (Some(_), _) if sends_setbyte && recv_ty.is_some_and(answers_as_string) => Some("String#setbyte"),
+                (Some(_), "each_line") if recv_ty.is_some_and(answers_as_string) => Some("String#each_line"),
                 (Some(_), "each_slice") if matches!(recv_ty, Some(Ty::Array { .. })) => Some("Array#each_slice"),
                 (Some(_), "grep") if matches!(recv_ty, Some(Ty::Array { .. })) => Some("Array#grep"),
                 (Some(_), "grep_v") if matches!(recv_ty, Some(Ty::Array { .. })) => Some("Array#grep_v"),
@@ -15169,7 +15170,7 @@ fn spinel_files(app: &App, fixture: &Path, param_binds: bool, cruby: bool) -> Re
     }
 
     let ((app_files, library_files), route_helpers_rbs) = emit::ruby::route_args::covering_calls(app, || {
-        (emit::ruby::emit_spinel_with_param_binds(app, param_binds, cruby), emit::ruby::emit_library(app))
+        (emit::ruby::emit_spinel_with_param_binds(app, param_binds, cruby), emit::ruby::emit_library_for_target(app, cruby))
     });
     let test_stems = app_test_stems(&app_files);
     files.extend(sort_files(app_files));

@@ -4646,6 +4646,7 @@ end
     record_mixin_sends(&mut app);
     // Not at model ingest: the `select` naming a model's aliases can sit in another model, class, controller or view.
     super::select_aliases::stamp(&mut app);
+    super::helper_method_delegates::drop_declared(&mut app);
     super::partial_name_locals::expand(&mut app);
     super::formless_fields::stamp(&mut app);
     gap_uniqueness_on_polymorphic_attribute(&mut app);
@@ -4712,6 +4713,7 @@ end
     super::sources::assert_snapshot_matches(&[], &late_sources);
     // After the concern splices, which copy items in unfolded.
     super::lock_versions::fold_lock_versions(&mut app);
+    super::batch_enumerators::expand(&mut app);
     super::gem_hooks::view_component_templates(&mut app, vfs);
     // A component's template is compiled just above, after the pass that lowers a view's `time_tag`.
     super::time_tag::lower_time_tags(&mut app);

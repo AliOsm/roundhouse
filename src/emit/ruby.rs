@@ -168,6 +168,10 @@ pub fn emit_library(app: &App) -> Vec<EmittedFile> {
     library::emit_library_class_decls(app)
 }
 
+pub fn emit_library_for_target(app: &App, cruby: bool) -> Vec<EmittedFile> {
+    library::emit_library_class_decls_for_target(app, cruby)
+}
+
 /// Swap façade-fated extras emits (Sponge) for their raising façades —
 /// scaffold-base step; see `library::EXTRAS_FACADES`.
 pub fn apply_extras_facades(files: &mut [(String, String)], app: &crate::App) {
@@ -360,7 +364,7 @@ fn lowered_model_lcs_with_param_binds(
     if cruby {
         let keeps_defaults = crate::lower::model_to_library::hydration_keeps_defaults(app);
         let keeps_defaults_hard = crate::lower::model_to_library::hydration_keeps_defaults_hard(app);
-        record_reads::apply(&mut lcs, &app.library_classes, &keeps_defaults, &keeps_defaults_hard);
+        record_reads::apply(&mut lcs, app, &app.library_classes, &keeps_defaults, &keeps_defaults_hard);
         widen_cruby_dirty_predicates(&mut lcs);
     }
     (lcs, params_specs)
