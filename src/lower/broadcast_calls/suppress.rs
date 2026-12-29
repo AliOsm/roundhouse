@@ -102,13 +102,21 @@ fn visit(e: &mut Expr, owner: Option<&ClassId>, models: &[ClassId], written_out:
         },
         None => owner.cloned(),
     };
-    let Some(class) = class else { return };
+    // A class held in a variable: which one is known only as it runs, so any may be kept quiet.
+    let name = match (&class, &*recv) {
+        (Some(class), _) => text(class, span),
+        (None, Some(r)) if matches!(&*r.node, ExprNode::Var { .. } | ExprNode::Ivar { .. }) || switch => send(r.clone(), "name", Vec::new(), span),
+        _ => return,
+    };
     if switch {
-        named.push(class.clone());
+        match class {
+            Some(class) => named.push(class),
+            None => named.extend(models.iter().cloned()),
+        }
     }
     if written_out {
         *recv = Some(broadcastable(span));
-        *args = vec![text(&class, span)];
+        *args = vec![name];
         *method = Symbol::from(if switch { "suppressing" } else { "suppressed?" });
     }
 }

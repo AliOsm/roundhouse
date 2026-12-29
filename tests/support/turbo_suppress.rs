@@ -30,6 +30,12 @@ pub fn overlay() -> emit_and_run::Overlay {
     Memo.suppressing_turbo_broadcasts { Memo.create!(title: title, body: "long enough body text") }
   end
 
+  def self.each(classes, memo)
+    classes.each do |held|
+      held.suppressing_turbo_broadcasts { memo.broadcast_remove_to "h" }
+    end
+  end
+
   def self.asked
     inside = Memo.suppressing_turbo_broadcasts { [Memo.suppressed_turbo_broadcasts?, Article.suppressed_turbo_broadcasts?] }
     (inside + [Memo.suppressed_turbo_broadcasts?]).map { |asked| asked ? "quiet" : "heard" }
@@ -67,6 +73,12 @@ class QuietsControllerTest < ActionDispatch::IntegrationTest
       %(<turbo-stream action="remove" target="memo_#{memo.id}"></turbo-stream>)
     ], broadcasts("s").map { |sent| JSON.parse(sent) }
     assert_equal %w[quiet heard heard], Quiet.asked
+  end
+
+  test "a class held in a variable" do
+    memo = Quiet.save("m")
+    Quiet.each([Memo, Article], memo)
+    assert_equal 1, broadcasts("h").length
   end
 
   test "what a declaration sends" do

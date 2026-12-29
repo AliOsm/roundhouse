@@ -236,8 +236,8 @@ module Turbo
   # The id the browser gave the request being served, so that it skips the refresh its own change causes: turbo-rails'
   # `Turbo::RequestIdTracking`, read where it is asked for instead of set around every action.
   def self.current_request_id
-    given = Thread.current[:turbo_request_id]
-    return given unless given.nil?
+    # Asked first: the id given may be nil, for a refresh that names none.
+    return Thread.current[:turbo_request_id] if Thread.current[:turbo_request_id_given] == true
     # A test's own code, between its requests: `Current` still holds the last.
     return nil if Thread.current[:turbo_request_over] == true
     request = ActionController::Current.request
@@ -247,14 +247,18 @@ module Turbo
 
   def self.current_request_id=(request_id)
     Thread.current[:turbo_request_id] = request_id
+    Thread.current[:turbo_request_id_given] = true
   end
 
   def self.with_request_id(request_id)
     before = Thread.current[:turbo_request_id]
+    given = Thread.current[:turbo_request_id_given] == true
     Thread.current[:turbo_request_id] = request_id
+    Thread.current[:turbo_request_id_given] = true
     yield
   ensure
     Thread.current[:turbo_request_id] = before
+    Thread.current[:turbo_request_id_given] = given
   end
 
   def self.signed_stream_verifier
