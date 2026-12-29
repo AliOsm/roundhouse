@@ -130,7 +130,8 @@ fn the_block_of_a_record_runs_before_it_is_saved_or_returned() {
 #[test]
 #[ignore = "requires the Spinel toolchain"]
 fn the_block_of_a_record_runs_before_it_is_saved_or_returned_natively() {
-    let run = app().run_spinel(SCRIPT);
+    let database = "Db.configure(\":memory:\")\nSchema.statements.each { |sql| Db.exec(sql) }\nActiveRecord.adapter = SqliteAdapter\n";
+    let run = app().run_spinel(&format!("{database}{SCRIPT}"));
     run.assert_passes();
     assert!(run.stdout.contains("record blocks passed"), "{}", run.stdout);
 }
