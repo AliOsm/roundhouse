@@ -41,7 +41,11 @@ pub fn app() -> emit_and_run::Overlay {
         .write("app/controllers/application_controller.rb", "class ApplicationController < ActionController::Base\nend\n")
         .write("app/controllers/users_controller.rb", r##"class UsersController < ApplicationController
   etag { request.headers["X-User"] }
-  etag { |options| options[:public] ? 8 : 7 }
+  etag do |options|
+    next 8 if options[:public]
+
+    7
+  end
 
   def one
     render plain: "for #{request.headers["X-User"]}" if stale?(etag: "page", template: false)

@@ -56,7 +56,5 @@ module ActionDispatch
     def initialize: (Flash flash) -> void
     def []=: (String | Symbol key, String? value) -> String?
     def []: (String | Symbol key) -> String?
-    def alert=: (String? value) -> String?
-    def notice=: (String? value) -> String?
   end
 end

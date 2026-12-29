@@ -15,7 +15,11 @@ use crate::ident::Symbol;
 
 pub(super) fn expand(app: &mut App) {
     for controller in &mut app.controllers {
-        let blocks: Vec<(Option<Symbol>, Expr)> = controller.body.iter().filter_map(etagger).map(|(param, body)| (param.cloned(), body.clone())).collect();
+        let blocks: Vec<(Option<Symbol>, Expr)> = controller.body.iter().filter_map(etagger).map(|(param, body)| {
+            let mut body = body.clone();
+            super::after_initialize::next_to_return(&mut body);
+            (param.cloned(), body)
+        }).collect();
         if blocks.is_empty() {
             continue;
         }
@@ -31,6 +35,14 @@ pub(super) fn expand(app: &mut App) {
         src.push_str(&format!("  def _etaggers(options)\n    super(options) + [{}]\n  end\n", calls.join(", ")));
         if super::controller_macro_synth::append_private_actions(controller, "<etag>", &src) {
             controller.body.retain(|item| etagger(item).is_none());
+        } else {
+            // Not a warning: without the block, one user's ETag answers another's request.
+            super::prism::push(crate::diagnostic::Diagnostic::unsupported(
+                blocks[0].1.span,
+                None,
+                Symbol::from("etag"),
+                "an `etag` block that cannot be written as a method",
+            ));
         }
     }
 }
