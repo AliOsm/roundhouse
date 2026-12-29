@@ -24,7 +24,9 @@ fn ran(app: &App, class: &str) -> Vec<String> {
         let source = &app.sources[span.file.0 as usize - 1].text;
         source[span.start as usize..span.end as usize].split_whitespace().collect::<Vec<_>>().join(" ")
     };
-    body.iter().map(|s| text(s.span())).collect()
+    // A method a pass made has no source text to quote.
+    let generated = |s: &&BodyStatement| matches!(s.item, roundhouse::class_body::BodyItem::Method(_)) && s.span().file.0 == 0;
+    body.iter().filter(|s| !generated(s)).map(|s| text(s.span())).collect()
 }
 
 const COUNTED: &str = "module Counted\n  extend ActiveSupport::Concern\n\n  included do\n    @inside = 10\n    @second = 20\n  end\nend\n";

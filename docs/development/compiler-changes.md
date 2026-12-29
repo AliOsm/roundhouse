@@ -66,9 +66,12 @@ cargo run --bin roundhouse-ast -- --round-trip -e '[:a, :b]'
 ## Adding a statement to a class
 
 `LibraryClass::ran` holds what a class body ran, in the order Ruby runs it: the
-constants, the class variable writes, the calls and the includes. A pass adds
-each through a method that knows its place:
+methods, the constants, the class variable writes, the calls and the includes.
+A pass adds each through a method that knows its place:
 
+- a method with `lc.add_method(method)`: in the place listed for its span, else
+  where its offset says, else (generated, or a copy of one `def`) at the end.
+  `lc.add_overridable_methods` is for ones the class's own definitions override;
 - a constant with `lc.add_constant(name, value)`: where its value is written, or
   ahead of the body when no source wrote it. A constant made from a call's
   argument takes that argument's span (`dry_types::add_constants`);
@@ -78,7 +81,6 @@ each through a method that knows its place:
 - an include with `lc.push_include` or `lc.insert_include`. `include A, B` is
   two entries, `B` then `A`, as Ruby takes them (`Include::of_call`).
 
-Methods are in a list of their own, and `ran` points at those written in source.
 Dropping an item needs nothing. The place is worked out from the span, so what
 an `include` brought from another file must be given its place explicitly;
 assert the order in the test of a new construct (`tests/class_body_order.rs`).

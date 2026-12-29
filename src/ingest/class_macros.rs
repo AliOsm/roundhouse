@@ -789,7 +789,6 @@ pub(crate) fn expand_class_macros(app: &mut App, sources: &[SourceFile], mention
         let lc = &mut app.library_classes[lc_index];
         // A method the expansion added over the class's own `def` (an accessor written after it) replaces it.
         lc.retain_methods(|m| !(m.receiver == MethodReceiver::Class && spent.contains(&m.name)) && !added.iter().any(|a| a.name == m.name && a.receiver == m.receiver));
-        lc.add_methods(added);
         // A call taken in is replaced by what it ran, or goes. From the last, so that the indices still to do hold.
         let mut taken: Vec<usize> = consumed.iter().copied().collect();
         taken.sort_unstable();
@@ -799,6 +798,8 @@ pub(crate) fn expand_class_macros(app: &mut App, sources: &[SourceFile], mention
                 None => lc.remove_calls(&[index]),
             }
         }
+        // Into the places the list now has for them.
+        lc.add_methods(added);
     }
     app.library_classes.extend(made_added);
     // On the class itself: the first declaration of it, where its own methods are.
@@ -4315,7 +4316,7 @@ fn made_class(owner: &ClassId, name: &Symbol, base: &[Symbol], body: bool, call:
     let mut find = Find { start: call.start as usize, end: call.end as usize, id: &id, path: &source.path, found: None };
     ruby_prism::Visit::visit(&mut find, &parsed.node());
     let decl = find.found.ok_or("its block is not found in its source")??;
-    class.ran = decl.ran;
+    class.replace_body(decl.ran);
     class.ran.take_walked(decl.constants, decl.includes, decl.unknown_calls);
     class.set_methods(decl.methods);
     class.conditional_definitions = decl.conditional_definitions;
