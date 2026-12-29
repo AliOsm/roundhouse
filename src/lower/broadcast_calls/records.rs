@@ -4,10 +4,11 @@
 
 use crate::app::App;
 use crate::det::HashMap;
-use crate::dialect::{Association, ControllerBodyItem, MethodReceiver, Model, ModelBodyItem};
+use crate::diagnostic::Diagnostic;
+use crate::dialect::{Association, ControllerBodyItem, LibraryClass, MethodDef, MethodReceiver, Model, ModelBodyItem};
 use crate::expr::{Expr, ExprNode, InterpPart, LValue, Literal};
-use crate::ident::{Symbol, VarId};
-use crate::lower::broadcasts::{stream_name, target_default, Streamable};
+use crate::ident::{ClassId, Symbol, VarId};
+use crate::lower::broadcasts::{stream_name, Streamable};
 use crate::lower::controller_to_library::broadcasts as shared;
 use crate::lower::view_to_library::PartialCallContract;
 use crate::naming::{demodulize, snake_case};
@@ -16,8 +17,58 @@ use crate::ty::Ty;
 
 type Partials = HashMap<(String, String), PartialCallContract>;
 
+/// A class whose instances answer `Turbo::Broadcastable`'s calls.
+struct Kind<'a> {
+    name: &'a str,
+    methods: Vec<&'a MethodDef>,
+    belongs_to: Vec<&'a Symbol>,
+    /// No row, so no GlobalID, and no key but its own.
+    rowless: bool,
+    /// A row's class is known only from its `type`.
+    by_type: bool,
+    /// Answers `model_name`, which every call but a refresh asks for.
+    named: bool,
+}
+
+impl<'a> Kind<'a> {
+    fn of_model(model: &'a Model) -> Self {
+        Kind {
+            name: model.name.0.as_str(),
+            methods: model.methods().collect(),
+            belongs_to: model
+                .associations()
+                .filter_map(|a| match a {
+                    Association::BelongsTo { name, optional: false, .. } => Some(name),
+                    _ => None,
+                })
+                .collect(),
+            rowless: model.parent.is_none(),
+            by_type: !model.sti_subclass_names.is_empty(),
+            named: true,
+        }
+    }
+
+    fn of_class(class: &'a LibraryClass) -> Self {
+        let methods: Vec<&MethodDef> = class.methods().collect();
+        let named = methods.iter().any(|m| m.name.as_str() == "dom_prefix") && methods.iter().any(|m| m.name.as_str() == "dom_key_text");
+        Kind { name: class.name.0.as_str(), methods, belongs_to: Vec::new(), rowless: true, by_type: false, named }
+    }
+
+    fn defines(&self, method: &str) -> bool {
+        self.methods.iter().any(|m| m.name.as_str() == method)
+    }
+
+    fn plural(&self) -> String {
+        crate::naming::pluralize_snake(&crate::naming::underscore(self.name).replace('/', "_"))
+    }
+}
+
+fn broadcastable(class: &LibraryClass) -> bool {
+    !class.is_module && class.includes().any(|i| i.0.as_str().trim_start_matches("::") == "Turbo::Broadcastable")
+}
+
 struct Records<'a> {
-    models: HashMap<&'a str, &'a Model>,
+    models: HashMap<&'a str, Kind<'a>>,
     partials: Partials,
     /// The partials with a Turbo Stream template and no HTML one.
     streams: crate::det::HashSet<(String, String)>,
@@ -25,17 +76,19 @@ struct Records<'a> {
     own: crate::det::HashSet<Symbol>,
 }
 
-pub(super) fn apply(app: &mut App) {
+pub(super) fn apply(app: &mut App) -> Vec<Diagnostic> {
     if !mentions_broadcast(app) {
-        return;
+        return Vec::new();
     }
+    let mut left = Vec::new();
     let given = |app: &App| crate::lower::view_to_library::render_locals_keys(&app.views, &app.controllers, &app.library_classes, &app.models);
     let before = given(app);
     let owners: Vec<Model> = app.models.clone();
+    let classes: Vec<LibraryClass> = app.library_classes.iter().filter(|c| broadcastable(c)).cloned().collect();
     let partials = crate::lower::view_to_library::partial_call_contracts(&app.views, &app.controllers, &app.library_classes, &app.models);
-    let records = Records { models: owners.iter().map(|m| (m.name.0.as_str(), m)).collect(), partials, streams: stream_partials(app), own: own_methods(app) };
+    let records = Records { models: classes.iter().map(|c| (c.name.0.as_str(), Kind::of_class(c))).chain(owners.iter().map(|m| (m.name.0.as_str(), Kind::of_model(m)))).collect(), partials, streams: stream_partials(app), own: own_methods(app) };
     for model in &mut app.models {
-        let owner = records.models.get(model.name.0.as_str()).copied();
+        let owner = records.models.get(model.name.0.as_str());
         for item in &mut model.body {
             let ModelBodyItem::Method { method, .. } = item else { continue };
             let owner = owner.filter(|_| method.receiver == MethodReceiver::Instance);
@@ -43,7 +96,10 @@ pub(super) fn apply(app: &mut App) {
         }
     }
     for class in &mut app.library_classes {
-        let owner = super::enclosing_model(&class.name, &owners).filter(|_| class.is_module);
+        let owner = match class.is_module {
+            true => super::enclosing_model(&class.name, &owners).and_then(|m| records.models.get(m.name.0.as_str())),
+            false => records.models.get(class.name.0.as_str()),
+        };
         for method in class.methods_mut() {
             let owner = owner.filter(|_| method.receiver == MethodReceiver::Instance);
             records.rewrite(&mut method.body, owner);
@@ -57,9 +113,13 @@ pub(super) fn apply(app: &mut App) {
         }
     }
     // Not in a controller, where `controller_to_library::broadcasts` reads the names it knows and reports the rest.
-    let bodies = app.models.iter().flat_map(|m| m.methods()).map(|m| &m.body);
-    for body in bodies.chain(app.library_classes.iter().flat_map(|c| c.methods()).map(|m| &m.body)) {
-        records.report(body);
+    for model in &app.models {
+        let owner = records.models.get(model.name.0.as_str());
+        model.methods().for_each(|m| records.report(&m.body, owner, &mut left));
+    }
+    for class in &app.library_classes {
+        let owner = records.models.get(class.name.0.as_str());
+        class.methods().for_each(|m| records.report(&m.body, owner, &mut left));
     }
     for module in &mut app.test_modules {
         for test in &mut module.tests {
@@ -68,6 +128,7 @@ pub(super) fn apply(app: &mut App) {
     }
     let after = given(app);
     keep_locals(app, &before, &after);
+    left
 }
 
 fn keep_locals(app: &mut App, before: &HashMap<(String, String), Vec<String>>, after: &HashMap<(String, String), Vec<String>>) {
@@ -140,8 +201,8 @@ impl Call {
     }
 }
 
-impl Records<'_> {
-    fn rewrite(&self, e: &mut Expr, owner: Option<&Model>) {
+impl<'a> Records<'a> {
+    fn rewrite(&self, e: &mut Expr, owner: Option<&Kind>) {
         if let Some(written) = self.call(e, owner) {
             *e = written;
             return;
@@ -149,41 +210,56 @@ impl Records<'_> {
         e.node.for_each_child_mut(&mut |c| self.rewrite(c, owner));
     }
 
-    /// A call left on a receiver of no known type: the emitted-method check asks for a type, so it would pass this by.
-    fn report(&self, e: &Expr) {
+    /// A call left as it was that the emitted-method check passes by: on a receiver of no known type, or in a class that is
+    /// no record, on itself.
+    fn report(&self, e: &Expr, owner: Option<&Kind>, left: &mut Vec<Diagnostic>) {
+        let itself = |recv: &Option<Expr>| recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef));
+        if let ExprNode::Send { recv, method, .. } = &*e.node
+            && itself(recv)
+            && Call::named(method.as_str()).is_some()
+            && let Some(owner) = owner.filter(|o| o.rowless && !o.defines(method.as_str()))
+        {
+            let why = if owner.named { "its arguments are not known until it runs" } else { "the class has no `model_name`, which Rails asks it for" };
+            left.push(Diagnostic::unsupported(
+                e.span,
+                Some(Symbol::from("spinel")),
+                "broadcast",
+                format!("`{method}` of `{}` is not written out: {why}", owner.name),
+            ));
+        }
         if let ExprNode::Send { recv: Some(recv), method, .. } = &*e.node
             && Call::named(method.as_str()).is_some()
             && !self.own.contains(method)
             && !matches!(&*recv.node, ExprNode::Const { .. } | ExprNode::SelfRef)
             && untyped(recv)
         {
-            crate::emit::diagnostics::push(crate::diagnostic::Diagnostic::unsupported(
+            left.push(Diagnostic::unsupported(
                 e.span,
                 Some(Symbol::from("spinel")),
                 "broadcast",
                 format!("`{method}` is asked of a value whose class is not known here, and is written out only for a model's record"),
             ));
         }
-        e.node.for_each_child(&mut |c| self.report(c));
+        e.node.for_each_child(&mut |c| self.report(c, owner, left));
     }
 
     /// The model a receiver of no known type is named after, which the call then checks as it runs.
-    fn named_after(&self, e: &Expr) -> Option<&Model> {
+    fn named_after(&self, e: &Expr) -> Option<&Kind<'a>> {
         let name = match &*e.node {
             ExprNode::Var { name, .. } | ExprNode::Ivar { name } if untyped(e) => name,
             _ => return None,
         };
-        self.models.values().find(|m| !m.name.0.as_str().contains("::") && snake_case(m.name.0.as_str()) == name.as_str()).copied()
+        self.models.values().find(|m| !m.name.contains("::") && snake_case(m.name) == name.as_str())
     }
 
-    fn model_of(&self, e: &Expr) -> Option<&Model> {
+    fn model_of(&self, e: &Expr) -> Option<&Kind<'a>> {
         match e.ty.as_ref()?.peel_nilable() {
-            Ty::Class { id, .. } => self.models.get(id.0.as_str().trim_start_matches("::")).copied(),
+            Ty::Class { id, .. } => self.models.get(id.0.as_str().trim_start_matches("::")),
             _ => None,
         }
     }
 
-    fn call(&self, e: &Expr, owner: Option<&Model>) -> Option<Expr> {
+    fn call(&self, e: &Expr, owner: Option<&Kind>) -> Option<Expr> {
         let ExprNode::Send { recv, method, args, block: None, .. } = &*e.node else { return None };
         let call = Call::named(method.as_str())?;
         let span = e.span;
@@ -191,14 +267,14 @@ impl Records<'_> {
             && !self.own.contains(method)
             && let Some(model) = self.named_after(recv)
         {
-            let class = Ty::Class { id: model.name.clone(), args: Vec::new().into() };
+            let class = Ty::Class { id: ClassId(Symbol::from(model.name)), args: Vec::new().into() };
             let mut known = recv.clone();
             known.ty = Some(class);
             let mut typed = e.clone();
             // Every read of the name in the call is of the same record.
             retype(&mut typed, &known);
             let then_branch = self.call(&typed, owner)?;
-            let mut cond = send(recv.clone(), "is_a?", vec![Expr::new(span, ExprNode::Const { path: vec![Symbol::from(model.name.0.as_str())] })], span);
+            let mut cond = send(recv.clone(), "is_a?", vec![Expr::new(span, ExprNode::Const { path: vec![Symbol::from(model.name)] })], span);
             cond.ty = Some(Ty::Bool);
             let raised = Expr::new(
                 span,
@@ -207,7 +283,7 @@ impl Records<'_> {
                     method: Symbol::from("raise"),
                     args: vec![
                         Expr::new(span, ExprNode::Const { path: vec![Symbol::from("NoMethodError")] }),
-                        lit_str(&format!("undefined method '{method}' for a value that is no {}", model.name.0.as_str()), span),
+                        lit_str(&format!("undefined method '{method}' for a value that is no {}", model.name), span),
                     ],
                     block: None,
                     parenthesized: false,
@@ -223,18 +299,22 @@ impl Records<'_> {
             None => (owner?, Expr::new(span, ExprNode::SelfRef)),
         };
         // Not over the app's own method of the name.
-        if model.methods().any(|m| m.name == *method) {
+        if model.defines(method.as_str()) {
             return None;
         }
         // Not a row whose class only its `type` column tells: the partial and the names follow that class.
-        if !model.sti_subclass_names.is_empty() {
+        if model.by_type {
+            return None;
+        }
+        // Nor a class with no `model_name`: Rails raises NameError.
+        if !model.named && call.action != "refresh" {
             return None;
         }
         // Read once: a receiver may be a query.
         let (bind, record) = match &*record.node {
             ExprNode::SelfRef | ExprNode::Var { .. } | ExprNode::Ivar { .. } => (None, record),
             _ => {
-                let name = Symbol::from(format!("bc_{}_{}", snake_case(demodulize(model.name.0.as_str())), span.end));
+                let name = Symbol::from(format!("bc_{}_{}", snake_case(demodulize(model.name)), span.end));
                 let mut read = Expr::new(span, ExprNode::Var { id: VarId(0), name: name.clone() });
                 read.ty = record.ty.clone();
                 let mut bind = Expr::new(span, ExprNode::Assign { target: LValue::Var { id: VarId(0), name }, value: record.clone() });
@@ -285,7 +365,7 @@ impl Records<'_> {
 
     #[allow(clippy::too_many_arguments)]
     fn written(
-        &self, call: &Call, model: &Model, record: &Expr, stream: Expr, given_action: Option<Expr>, mut options: Vec<(Symbol, Expr)>, span: Span,
+        &self, call: &Call, model: &Kind, record: &Expr, stream: Expr, given_action: Option<Expr>, mut options: Vec<(Symbol, Expr)>, span: Span,
     ) -> Option<Expr> {
         let mut take = |name: &str| options.iter().position(|(k, _)| k.as_str() == name).map(|i| options.remove(i).1);
         if call.action == "refresh" {
@@ -317,8 +397,8 @@ impl Records<'_> {
             }
             (Some(_), Some(_)) => return None,
             (None, None) => match call.action {
-                "replace" | "update" | "remove" => element_id(model, record, None, span),
-                "append" | "prepend" | "action" => lit_str(&target_default(model), span),
+                "replace" | "update" | "remove" => element_id(model, record, None, span)?,
+                "append" | "prepend" | "action" => lit_str(&model.plural(), span),
                 _ => return None,
             },
         };
@@ -346,15 +426,15 @@ impl Records<'_> {
     }
 
     /// The partial the call names, or the record's own, given the record under its model's name as turbo-rails gives it.
-    fn partial(&self, model: &Model, record: &Expr, partial: Option<Expr>, locals: Option<Expr>, stream: bool, span: Span) -> Option<Expr> {
-        let name = model.name.0.as_str();
+    fn partial(&self, model: &Kind, record: &Expr, partial: Option<Expr>, locals: Option<Expr>, stream: bool, span: Span) -> Option<Expr> {
+        let name = model.name;
         let element = snake_case(demodulize(name));
         let path = match partial {
             Some(p) => match &*p.node {
                 ExprNode::Lit { value: Literal::Str { value } } if value.contains('/') => value.clone(),
                 _ => return None,
             },
-            None if model.methods().any(|m| m.name.as_str() == "to_partial_path") => written_path(model)?,
+            None if model.defines("to_partial_path") => written_path(model)?,
             None => {
                 let mut dirs: Vec<String> = name.split("::").map(snake_case).collect();
                 *dirs.last_mut()? = crate::naming::pluralize_snake(demodulize(name));
@@ -386,17 +466,17 @@ impl Records<'_> {
         Some(shared::wrap_broadcast_render(view))
     }
 
-    fn target(&self, value: Expr, model: &Model, record: &Expr, span: Span) -> Option<Expr> {
+    fn target(&self, value: Expr, model: &Kind, record: &Expr, span: Span) -> Option<Expr> {
         if let Some(text) = literal(&value) {
             return Some(lit_str(&crate::lower::view_to_library::html_escape_fold(&text), span));
         }
         if let ExprNode::Array { elements, .. } = &*value.node {
             let [of, prefix] = elements.as_slice() else { return None };
             let named = self.named_record(of, model, record)?;
-            return Some(element_id(named, of, Some(&literal(prefix)?), span));
+            return element_id(named, of, Some(&literal(prefix)?), span);
         }
         if let Some(named) = self.named_record(&value, model, record) {
-            return Some(element_id(named, &value, None, span));
+            return element_id(named, &value, None, span);
         }
         let value = text(value)?;
         let helpers = Expr::new(span, ExprNode::Const { path: vec![Symbol::from("ActionView"), Symbol::from("ViewHelpers")] });
@@ -405,7 +485,7 @@ impl Records<'_> {
         Some(escaped)
     }
 
-    fn named_record<'m>(&'m self, e: &Expr, model: &'m Model, record: &Expr) -> Option<&'m Model> {
+    fn named_record<'m>(&'m self, e: &Expr, model: &'m Kind<'a>, record: &Expr) -> Option<&'m Kind<'a>> {
         if matches!((&*e.node, &*record.node), (ExprNode::SelfRef, ExprNode::SelfRef)) {
             return Some(model);
         }
@@ -413,7 +493,7 @@ impl Records<'_> {
         self.model_of(e).filter(|_| matches!(e.ty, Some(Ty::Class { .. })))
     }
 
-    fn streamable(&self, e: &Expr, owner: Option<&Model>) -> Option<Streamable> {
+    fn streamable(&self, e: &Expr, owner: Option<&Kind>) -> Option<Streamable> {
         if let Some(text) = literal(e) {
             // Not a blank one, which turbo-rails leaves out of the name.
             return (!text.trim().is_empty()).then_some(Streamable::Literal(text));
@@ -428,7 +508,7 @@ impl Records<'_> {
         }
         if let (ExprNode::Send { recv: None, method, args, block: None, .. }, Some(owner)) = (&*e.node, owner)
             && args.is_empty()
-            && owner.associations().any(|a| matches!(a, Association::BelongsTo { name, optional: false, .. } if name == method))
+            && owner.belongs_to.contains(&method)
         {
             return Some(Streamable::Record { record: e.clone() });
         }
@@ -442,11 +522,6 @@ impl Records<'_> {
     }
 }
 
-/// A class of the app's own that includes `ActiveModel::Model`: no row, so no GlobalID, and its key is its `id`.
-fn rowless(model: &Model) -> bool {
-    model.parent.is_none()
-}
-
 fn read(record: &Expr, method: &str) -> Expr {
     Expr::new(
         record.span,
@@ -455,43 +530,49 @@ fn read(record: &Expr, method: &str) -> Expr {
 }
 
 /// `record.to_gid_param || record.to_param`, as turbo-rails names a stream.
-fn named(model: &Model, record: &Expr) -> Option<Streamable> {
-    if !rowless(model) {
+fn named(model: &Kind, record: &Expr) -> Option<Streamable> {
+    if !model.rowless {
         return Some(Streamable::Record { record: record.clone() });
     }
     // Not `ActiveModel::Conversion`'s own, which has none until `persisted?` is the app's too.
-    model.methods().any(|m| m.name.as_str() == "to_param").then(|| Streamable::Text { value: read(record, "to_param") })
+    model.defines("to_param").then(|| Streamable::Text { value: read(record, "to_param") })
 }
 
-fn element_id(model: &Model, record: &Expr, prefix: Option<&str>, span: Span) -> Expr {
-    if !rowless(model) {
+fn element_id(model: &Kind, record: &Expr, prefix: Option<&str>, span: Span) -> Option<Expr> {
+    if !model.rowless {
         let prefix = prefix.map(|p| Expr::new(span, ExprNode::Lit { value: Literal::Sym { value: Symbol::from(p) } }));
-        return shared::runtime_dom_id(record.clone(), prefix, span);
+        return Some(shared::runtime_dom_id(record.clone(), prefix, span));
     }
-    let element = crate::naming::underscore(model.name.0.as_str()).replace('/', "_");
+    // `ingest::active_model_conversion`'s, or the `id` a class that includes `ActiveModel::Model` is keyed by.
+    let (key, none) = match model.defines("dom_key_text") {
+        true => ("dom_key_text", "empty?"),
+        false if model.defines("to_key") => return None,
+        false => ("id", "nil?"),
+    };
+    let element = crate::naming::underscore(model.name).replace('/', "_");
     let mut keyed = Expr::new(
         span,
         ExprNode::StringInterp {
             parts: vec![
                 InterpPart::Text { value: prefix.map_or(format!("{element}_"), |p| format!("{p}_{element}_")) },
-                InterpPart::Expr { expr: read(record, "id") },
+                InterpPart::Expr { expr: read(record, key) },
             ],
         },
     );
     keyed.ty = Some(Ty::Str);
-    let mut cond = read(&read(record, "id"), "nil?");
+    let mut cond = read(&read(record, key), none);
     cond.ty = Some(Ty::Bool);
     let mut id = Expr::new(
         span,
         ExprNode::If { cond, then_branch: lit_str(&format!("{}_{element}", prefix.unwrap_or("new")), span), else_branch: keyed },
     );
     id.ty = Some(Ty::Str);
-    id
+    Some(id)
 }
 
 /// The path a model's own `to_partial_path` writes out.
-fn written_path(model: &Model) -> Option<String> {
-    let mut body = &model.methods().find(|m| m.name.as_str() == "to_partial_path")?.body;
+fn written_path(model: &Kind) -> Option<String> {
+    let mut body = &model.methods.iter().find(|m| m.name.as_str() == "to_partial_path")?.body;
     while let ExprNode::Seq { exprs } = &*body.node {
         let [only] = exprs.as_slice() else { return None };
         body = only;

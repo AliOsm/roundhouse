@@ -3882,25 +3882,23 @@ fn report_flash_types(app: &App, target: BuildTarget) {
     }
 }
 
-/// The modules of turbo-rails whose methods only the CRuby and JRuby trees carry (runtime/turbo_action_helper.rb and
+/// The modules of turbo-rails whose methods only the Ruby family's trees carry (runtime/turbo_action_helper.rb and
 /// turbo_broadcastable.rb of the overlay), included by a class that is no record.
-const CRUBY_TURBO_MODULES: [&str; 2] = ["Turbo::Streams::ActionHelper", "Turbo::Broadcastable"];
+const FAMILY_TURBO_MODULES: [&str; 2] = ["Turbo::Streams::ActionHelper", "Turbo::Broadcastable"];
 
-fn report_cruby_only_includes(app: &App, target: BuildTarget) {
-    if matches!(target, BuildTarget::Blog | BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Roda) {
+fn report_family_only_includes(app: &App, target: BuildTarget) {
+    if matches!(target, BuildTarget::Blog | BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Roda | BuildTarget::Spinel) {
         return;
     }
     for class in &app.library_classes {
         for include in class.include_entries() {
             let module = include.module.0.as_str().trim_start_matches("::");
-            // runtime/spinel/turbo_action_helper_spinel.rb.
-            let ported = target == BuildTarget::Spinel && module == "Turbo::Streams::ActionHelper";
-            if CRUBY_TURBO_MODULES.contains(&module) && !ported {
+            if FAMILY_TURBO_MODULES.contains(&module) {
                 crate::emit::diagnostics::push(crate::diagnostic::Diagnostic::unsupported(
                     include.span,
                     Some(crate::ident::Symbol::from(target.as_str())),
                     "include",
-                    format!("`{}` includes `{module}`, whose methods only the CRuby and JRuby trees carry", class.name.0.as_str()),
+                    format!("`{}` includes `{module}`, whose methods only the Ruby family's trees carry", class.name.0.as_str()),
                 ));
             }
         }
@@ -5366,7 +5364,7 @@ fn target_files_inner(
     report_native_ruby_syntax(app, target);
     report_self_bindings(app, target);
     report_ruby_only_sends(app, target);
-    report_cruby_only_includes(app, target);
+    report_family_only_includes(app, target);
     report_reader_overrides(app, target);
     report_untranslated_spaceship(app, target);
     report_core_calls(app, target);

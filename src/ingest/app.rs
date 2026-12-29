@@ -4752,6 +4752,7 @@ end
     super::controller_delegates::expand(&mut app);
     super::prepended_module::splice(&mut app);
     super::active_model_super::rewrite(&mut app);
+    super::active_model_conversion::expand(&mut app);
     super::queue_adapter_reader::synthesize(&mut app);
     super::container_specialize::specialize(&mut app);
     super::unreachable_views::mark(&mut app);

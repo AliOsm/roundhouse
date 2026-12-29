@@ -69,10 +69,28 @@ fn a_service_broadcasts_for_a_record() {
     contract::overlay().run_test(contract::CONTROLLER_TEST).assert_passes();
 }
 
+/// turbo-rails asks such a class for its `model_name`, and raises NameError.
 #[test]
-fn another_target_reports_the_module() {
+fn a_class_without_a_name_broadcasts_nothing_but_a_refresh_on_spinel() {
     let (_tree, errors) = emit_and_run::real_blog()
-        .write("app/models/badge.rb", "class Badge\n  include Turbo::Broadcastable\nend\n")
+        .write("app/models/bell.rb", "class Bell\n  include Turbo::Broadcastable\n\n  def ring\n    broadcast_refresh_to \"s\"\n  end\n\n  def stop\n    broadcast_remove_to \"s\"\n  end\nend\n")
         .emit(roundhouse::project::BuildTarget::Spinel);
-    assert!(errors.iter().any(|e| e.contains("only the CRuby and JRuby trees carry")), "{errors:?}");
+    assert!(errors.iter().any(|e| e.contains("broadcast_remove_to")), "{errors:?}");
+    assert!(!errors.iter().any(|e| e.contains("broadcast_refresh_to")), "{errors:?}");
+}
+
+#[test]
+fn a_strict_target_reports_the_module() {
+    let (_tree, errors) = emit_and_run::real_blog()
+        .write("app/models/bell.rb", "class Bell\n  include Turbo::Broadcastable\nend\n")
+        .emit(roundhouse::project::BuildTarget::Rust);
+    assert!(errors.iter().any(|e| e.contains("only the Ruby family's trees carry")), "{errors:?}");
+}
+
+#[test]
+fn a_receiver_of_no_known_class_is_reported_on_spinel() {
+    let (_tree, errors) = emit_and_run::real_blog()
+        .write("app/services/teller.rb", "class Teller\n  def self.run(thing)\n    thing.broadcast_remove_to \"s\"\n  end\nend\n")
+        .emit(roundhouse::project::BuildTarget::Spinel);
+    assert!(errors.iter().any(|e| e.contains("broadcast_remove_to")), "{errors:?}");
 }

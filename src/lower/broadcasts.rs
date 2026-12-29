@@ -353,7 +353,7 @@ pub(crate) fn broadcasts_to_args(item: &ModelBodyItem) -> Option<(&Expr, &[Expr]
 }
 
 /// Not `pluralize_snake` of the name: `model_name.plural` writes a namespace as `admin_cars`.
-pub(crate) fn target_default(model: &Model) -> String {
+fn target_default(model: &Model) -> String {
     pluralize_snake(&crate::naming::underscore(model.name.0.as_str()).replace('/', "_"))
 }
 

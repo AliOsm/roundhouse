@@ -1362,7 +1362,7 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     ran!("helper_kwargs");
     view_to_library::form_wrapper::preserve_argument_owners(app, registry);
     ran!("form_wrapper_owners");
-    broadcast_calls::apply_broadcast_calls_lowering(app, target);
+    diags.extend(broadcast_calls::apply_broadcast_calls_lowering(app, target));
     ran!("broadcast_calls");
     diags.extend(crate::timings::phase("post-analyze: relation_residue", || {
         relation_residue::apply_relation_residue_ledger(app, registry)
