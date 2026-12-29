@@ -440,15 +440,17 @@ module Turbo
         streamable.nil? || streamable == false || (streamable.is_a?(String) && streamable.strip.empty?)
       end
       return nil if parts.empty?
-      request_id = attributes.key?(:request_id) ? attributes[:request_id] : Turbo.current_request_id
+      request_id = Turbo.current_request_id
+      request_id = attributes["request_id"] if attributes.key?("request_id")
+      request_id = attributes[:request_id] if attributes.key?(:request_id)
       named = request_id.nil? || request_id == false || request_id.to_s.strip.empty? ? "" : %( request-id="#{ActionView::ViewHelpers.html_escape(request_id.to_s)}")
-      attr_str = named + _rh_turbo_attributes_html(attributes.reject { |key, _| key == :request_id || key.to_s.downcase == "action" })
+      attr_str = named + _rh_turbo_attributes_html(attributes.reject { |key, _| ["request_id", "action"].include?(key.to_s.downcase) })
       Broadcasts.record(action: :refresh, stream: Turbo::Streams::StreamName.stream_name_from(parts), target: "", html: "", attributes: attr_str)
     end
 
     def self.broadcast_refresh_later_to(*streamables, **attributes)
       # Not as the job runs, where no request is being served.
-      attributes = { request_id: Turbo.current_request_id }.merge(attributes)
+      attributes = { request_id: Turbo.current_request_id }.merge(attributes) unless attributes.key?("request_id")
       if defined?(ActiveJob) && ActiveJob.enqueue_only
         ActiveJob.record_performed("Turbo::Streams::BroadcastStreamJob")
         ActiveJob.hold_at("Turbo::Streams::BroadcastStreamJob", 0.0, -> { broadcast_refresh_to(*streamables, **attributes) })

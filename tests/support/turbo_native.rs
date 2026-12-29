@@ -137,3 +137,74 @@ end
 "##,
         )
 }
+
+pub const PREDICATES_TEST: &str = "test/controllers/desks_controller_test.rb";
+
+/// In a filter's guards and a concern, by the controller's own answer where it has one, with every argument worked out.
+pub fn predicates() -> emit_and_run::Overlay {
+    overlay()
+        .edit("config/routes.rb", "Rails.application.routes.draw do\n", "Rails.application.routes.draw do\n  resources :desks, only: :index\n  resources :own_desks, only: :index\n")
+        .write("app/controllers/concerns/shelled.rb", "module Shelled\n  def shell\n    turbo_native_app? ? \"app\" : \"web\"\n  end\nend\n")
+        .write(
+            "app/controllers/desks_controller.rb",
+            r##"class DesksController < ApplicationController
+  include Shelled
+
+  before_action :mark, if: :turbo_native_app?
+  before_action :note, unless: -> { hotwire_native_app? }
+
+  def index
+    recede_or_redirect_to counted_url, status: counted_status, native_params: nil
+    response.headers["X-Seen"] = [@marked, @noted, shell, @count].compact.join(" ")
+  end
+
+  private
+
+  def mark = @marked = "marked"
+  def note = @noted = "noted"
+
+  def counted_url
+    @count = @count.to_i + 1
+    articles_url
+  end
+
+  def counted_status
+    @count = @count.to_i + 1
+    :see_other
+  end
+end
+"##,
+        )
+        .write(
+            "app/controllers/own_desks_controller.rb",
+            "class OwnDesksController < DesksController\n  private\n\n  def turbo_native_app?\n    params[:native] == \"1\"\n  end\nend\n",
+        )
+        .write(
+            "test/controllers/desks_controller_test.rb",
+            r##"require "test_helper"
+
+class DesksControllerTest < ActionDispatch::IntegrationTest
+  NATIVE = { "User-Agent" => "MyApp Turbo Native" }
+
+  test "guards, a concern and the arguments" do
+    get desks_url
+    assert_redirected_to articles_url
+    assert_equal "noted web 2", response.headers["X-Seen"]
+    assert_response :see_other
+    get desks_url, headers: NATIVE
+    assert_redirected_to turbo_recede_historical_location_url
+    assert_equal "marked app 2", response.headers["X-Seen"]
+  end
+
+  test "an answer of its own" do
+    get own_desks_url(native: 1)
+    assert_redirected_to turbo_recede_historical_location_url
+    assert_equal "marked noted app 2", response.headers["X-Seen"]
+    get own_desks_url, headers: NATIVE
+    assert_redirected_to articles_url
+    assert_equal "web 2", response.headers["X-Seen"]
+  end
+end
+"##,
+        )
+}

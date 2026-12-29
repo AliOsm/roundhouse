@@ -170,6 +170,8 @@ if defined?(ActionController::CookieJar)
           assigns.each { |k, v| ctrl.instance_variable_set(:"@#{k}", v) } if assigns.is_a?(Hash)
           prev_ctrl = ActionController::Current.controller if defined?(ActionController::Current)
           prev_req = ActionController::Current.request if defined?(ActionController::Current)
+          prev_over = Thread.current[:turbo_request_over]
+          Thread.current[:turbo_request_over] = false
           begin
             if defined?(ActionController::Current)
               ActionController::Current.controller = ctrl
@@ -186,6 +188,7 @@ if defined?(ActionController::CookieJar)
               ActionController::Current.controller = prev_ctrl
               ActionController::Current.request = prev_req
             end
+            Thread.current[:turbo_request_over] = prev_over
           end
         end
         return "" if source.nil?
@@ -340,6 +343,8 @@ if defined?(ActionController::CookieJar)
           ctrl.request = req
           prev_ctrl = ActionController::Current.controller if defined?(ActionController::Current)
           prev_req = ActionController::Current.request if defined?(ActionController::Current)
+          prev_over = Thread.current[:turbo_request_over]
+          Thread.current[:turbo_request_over] = false
           begin
             if defined?(ActionController::Current)
               ActionController::Current.controller = ctrl
@@ -364,6 +369,7 @@ if defined?(ActionController::CookieJar)
               ActionController::Current.controller = prev_ctrl
               ActionController::Current.request = prev_req
             end
+            Thread.current[:turbo_request_over] = prev_over
           end
           hdrs = { "Content-Type" => ctrl.content_type.to_s }
           if ctrl.respond_to?(:headers) && ctrl.headers.respond_to?(:size)

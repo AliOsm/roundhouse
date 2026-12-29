@@ -51,3 +51,8 @@ fn options_known_only_as_they_run_are_reported() {
         .emit(roundhouse::project::BuildTarget::Ruby);
     assert!(errors.iter().any(|e| e.contains("recede_or_redirect_to")), "{errors:?}");
 }
+
+#[test]
+fn the_predicate_is_a_method_of_the_controller() {
+    contract::predicates().run_test(contract::PREDICATES_TEST).assert_passes();
+}

@@ -3,40 +3,108 @@
 //! routes, come with the first such call.
 
 use crate::app::App;
+use crate::det::HashSet;
 use crate::dialect::{Controller, ControllerBodyItem, MethodReceiver};
-use crate::expr::{Expr, ExprNode, Literal};
-use crate::ident::Symbol;
+use crate::expr::{Expr, ExprNode, LValue, Literal};
+use crate::ident::{ClassId, Symbol, VarId};
 use crate::span::Span;
 
 const PAGES: &str = "Turbo::Native::NavigationController";
 
 /// Before the views are read: the controllers, their concerns, and what the calls need.
 pub(super) fn expand_controllers(app: &mut App) {
+    if !mentioned(app) {
+        return;
+    }
+    // A `…_url` the app defines may do anything; a route's only names a page.
+    let made: HashSet<String> = app
+        .controllers
+        .iter()
+        .flat_map(|c| c.actions())
+        .map(|a| a.name.as_str().to_string())
+        .chain(app.library_classes.iter().flat_map(|c| c.methods()).map(|m| m.name.as_str().to_string()))
+        .collect();
     let own: Vec<Own> = app.controllers.iter().map(|c| Own::of_controller(app, c)).collect();
     let mut sent = false;
     for (controller, own) in app.controllers.iter_mut().zip(&own) {
         for item in &mut controller.body {
             match item {
-                ControllerBodyItem::Action { action, .. } => own.rewrite(&mut action.body, &mut sent),
-                ControllerBodyItem::Filter { .. } | ControllerBodyItem::ClassMethod { .. } => {}
-                ControllerBodyItem::Unknown { expr, .. } => own.rewrite(expr, &mut sent),
+                ControllerBodyItem::Action { action, .. } => own.redirects(&mut action.body, &made, &mut sent),
+                ControllerBodyItem::Unknown { expr, .. } => own.redirects(expr, &made, &mut sent),
                 _ => {}
             }
         }
     }
-    rewrite_modules(app, &mut sent);
+    // Only concerns are read so far; a helper has no action to redirect.
+    for module in app.library_classes.iter_mut().filter(|c| c.is_module) {
+        let own = Own::such(|name| module.methods().any(|m| m.name.as_str() == name));
+        for method in module.methods_mut().filter(|m| m.receiver == MethodReceiver::Instance) {
+            own.redirects(&mut method.body, &made, &mut sent);
+        }
+    }
+    define_predicates(app);
     if sent || names_a_page(app) {
         add_pages(app);
     }
 }
 
-/// The predicates in the views and the helpers, which the gem declares with `helper_method`.
+/// The predicates as methods of each controller no other one is above, where the gem's module has them: a filter's `if:`, a
+/// concern and an app's own override all find them as they would there.
+fn define_predicates(app: &mut App) {
+    let names: Vec<ClassId> = app.controllers.iter().map(|c| c.name.clone()).collect();
+    let roots: Vec<(usize, Own)> = app
+        .controllers
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.parent.as_ref().is_none_or(|p| !names.contains(p)))
+        .map(|(at, c)| (at, Own::of_controller(app, c)))
+        .collect();
+    for (at, own) in roots {
+        let methods: String = PREDICATES
+            .iter()
+            .filter(|name| !own.0.contains(name))
+            .map(|name| format!("  def {name}\n    request.user_agent.to_s.match?(/(Turbo|Hotwire) Native/)\n  end\n"))
+            .collect();
+        super::controller_macro_synth::append_private_actions(&mut app.controllers[at], "<turbo/native>", &methods);
+    }
+}
+
+/// Whether a controller or a concern names any of the module's methods, a filter's `if: :turbo_native_app?` among them.
+fn mentioned(app: &App) -> bool {
+    fn within(e: &Expr) -> bool {
+        let mut found = match &*e.node {
+            ExprNode::Send { method, .. } => names(method.as_str()),
+            ExprNode::Lit { value: Literal::Sym { value } } => names(value.as_str()),
+            _ => false,
+        };
+        e.node.for_each_child(&mut |c| found = found || within(c));
+        found
+    }
+    let cond = |c: &Option<Symbol>| c.as_ref().is_some_and(|c| names(c.as_str()));
+    names_a_page(app)
+        || app.library_classes.iter().filter(|c| c.is_module).flat_map(|c| c.methods()).any(|m| within(&m.body))
+        || app.concern_filters.values().flatten().any(|f| cond(&f.if_cond) || cond(&f.unless_cond))
+        || app.controllers.iter().flat_map(|c| &c.body).any(|item| match item {
+            ControllerBodyItem::Action { action, .. } => within(&action.body),
+            ControllerBodyItem::Unknown { expr, .. } => within(expr),
+            ControllerBodyItem::Filter { filter, .. } => cond(&filter.if_cond) || cond(&filter.unless_cond),
+            _ => false,
+        })
+}
+
+/// The predicates in the views and the helpers, which the gem declares with `helper_method`: written out, as neither has the
+/// controller's methods, but where the app declares its own for them.
 pub(super) fn expand_views(app: &mut App) {
-    let own = Own::of(app);
-    let mut sent = false;
-    rewrite_modules(app, &mut sent);
+    let own = Own::such(|name| app.helper_method_declarers.contains_key(&Symbol::from(name)));
+    let helpers = app.helper_modules.clone();
+    for module in app.library_classes.iter_mut().filter(|c| helpers.contains(&c.name)) {
+        let own = Own::such(|name| own.0.contains(&name) || module.methods().any(|m| m.name.as_str() == name));
+        for method in module.methods_mut().filter(|m| m.receiver == MethodReceiver::Instance) {
+            own.predicates(&mut method.body);
+        }
+    }
     for view in &mut app.views {
-        own.rewrite(&mut view.body, &mut sent);
+        own.predicates(&mut view.body);
     }
 }
 
@@ -59,14 +127,6 @@ const REDIRECTS: [(&str, &str, bool); 6] = [
 ];
 
 impl Own {
-    fn of(app: &App) -> Self {
-        let defined = |name: &str| {
-            app.controllers.iter().flat_map(|c| c.actions()).any(|a| a.name.as_str() == name)
-                || app.library_classes.iter().flat_map(|c| c.methods()).any(|m| m.name.as_str() == name)
-        };
-        Own::such(defined)
-    }
-
     fn such(defined: impl Fn(&str) -> bool) -> Self {
         Own(PREDICATES.into_iter().chain(REDIRECTS.map(|r| r.0)).filter(|n| defined(n)).collect())
     }
@@ -92,6 +152,19 @@ impl Own {
                 }));
             }
         }
+        let mut at = 0;
+        while at < included.len() {
+            let more: Vec<&str> = app
+                .library_classes
+                .iter()
+                .filter(|c| c.is_module && crate::naming::demodulize(c.name.0.as_str()) == included[at])
+                .flat_map(|c| c.includes())
+                .map(|i| crate::naming::demodulize(i.0.as_str()))
+                .filter(|i| !included.contains(i))
+                .collect();
+            included.extend(more);
+            at += 1;
+        }
         Own::such(|name| {
             line.iter().flat_map(|c| c.actions()).any(|a| a.name.as_str() == name)
                 || app
@@ -103,36 +176,35 @@ impl Own {
         })
     }
 
-    fn rewrite(&self, e: &mut Expr, sent: &mut bool) {
-        e.node.for_each_child_mut(&mut |c| self.rewrite(c, sent));
+    fn redirects(&self, e: &mut Expr, made: &HashSet<String>, sent: &mut bool) {
+        e.node.for_each_child_mut(&mut |c| self.redirects(c, made, sent));
         let ExprNode::Send { recv, method, args, block: None, .. } = &*e.node else { return };
-        let itself = recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef));
-        if !itself || self.0.contains(&method.as_str()) {
+        if !itself(recv) || self.0.contains(&method.as_str()) {
             return;
         }
-        if PREDICATES.contains(&method.as_str()) && args.is_empty() {
-            *e = native(e.span);
-        } else if let Some((_, action, back)) = REDIRECTS.iter().find(|r| r.0 == method.as_str())
-            && let Some(written) = redirect(args, action, *back, e.span)
+        if let Some((_, action, back)) = REDIRECTS.iter().find(|r| r.0 == method.as_str())
+            && let Some(written) = redirect(args, action, *back, made, e.span)
         {
             *e = written;
             *sent = true;
         }
     }
-}
 
-fn rewrite_modules(app: &mut App, sent: &mut bool) {
-    // Not a class: a service has no request to ask.
-    for module in app.library_classes.iter_mut().filter(|c| c.is_module) {
-        let own = Own::such(|name| module.methods().any(|m| m.name.as_str() == name));
-        for method in module.methods_mut().filter(|m| m.receiver == MethodReceiver::Instance) {
-            own.rewrite(&mut method.body, sent);
+    fn predicates(&self, e: &mut Expr) {
+        e.node.for_each_child_mut(&mut |c| self.predicates(c));
+        let ExprNode::Send { recv, method, args, block: None, .. } = &*e.node else { return };
+        if itself(recv) && args.is_empty() && PREDICATES.contains(&method.as_str()) && !self.0.contains(&method.as_str()) {
+            *e = native(e.span);
         }
     }
 }
 
+fn itself(recv: &Option<Expr>) -> bool {
+    recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef))
+}
+
 /// `None` where an option is not written out: which of them are the page's is not known.
-fn redirect(args: &[Expr], action: &str, back: bool, span: Span) -> Option<Expr> {
+fn redirect(args: &[Expr], action: &str, back: bool, made: &HashSet<String>, span: Span) -> Option<Expr> {
     let (url, options) = match args {
         [url] => (url, Vec::new()),
         [url, options] => match &*options.node {
@@ -144,6 +216,10 @@ fn redirect(args: &[Expr], action: &str, back: bool, span: Span) -> Option<Expr>
     if matches!(&*url.node, ExprNode::Splat { .. }) {
         return None;
     }
+    // Ruby works every argument out before the method chooses; one that only names a page or a value has nothing to do.
+    let mut binds = Vec::new();
+    let url = &settled(url, made, &mut binds);
+    let options: Vec<(Expr, Expr)> = options.into_iter().map(|(k, v)| { let v = settled(&v, made, &mut binds); (k, v) }).collect();
     let mut query = Vec::new();
     let mut native_params = Vec::new();
     let mut rest = Vec::new();
@@ -152,6 +228,7 @@ fn redirect(args: &[Expr], action: &str, back: bool, span: Span) -> Option<Expr>
         match name.as_str() {
             "native_params" => match &*value.node {
                 ExprNode::Hash { entries, .. } => native_params = entries.clone(),
+                ExprNode::Lit { value: Literal::Nil } => {}
                 _ => return None,
             },
             "notice" => {
@@ -179,7 +256,44 @@ fn redirect(args: &[Expr], action: &str, back: bool, span: Span) -> Option<Expr>
         args.extend(kwargs(rest, span));
         send(None, "redirect_to", args, span)
     };
-    Some(Expr::new(span, ExprNode::If { cond: native(span), then_branch: to_page, else_branch: otherwise }))
+    let cond = send(None, "turbo_native_app?", Vec::new(), span);
+    let chosen = Expr::new(span, ExprNode::If { cond, then_branch: to_page, else_branch: otherwise });
+    if binds.is_empty() {
+        return Some(chosen);
+    }
+    binds.push(chosen);
+    Some(Expr::new(span, ExprNode::Seq { exprs: binds }))
+}
+
+/// `value`, or the local it is bound to where working it out may do something.
+fn settled(value: &Expr, made: &HashSet<String>, binds: &mut Vec<Expr>) -> Expr {
+    if plain(value, made) {
+        return value.clone();
+    }
+    if let ExprNode::Hash { entries, kwargs } = &*value.node {
+        let entries = entries.iter().map(|(k, v)| (k.clone(), settled(v, made, binds))).collect();
+        return Expr::new(value.span, ExprNode::Hash { entries, kwargs: *kwargs });
+    }
+    let name = Symbol::from(format!("native_given_{}_{}", value.span.end, binds.len()));
+    let target = LValue::Var { id: VarId(0), name: name.clone() };
+    binds.push(Expr::new(value.span, ExprNode::Assign { target, value: value.clone() }));
+    Expr::new(value.span, ExprNode::Var { id: VarId(0), name })
+}
+
+fn plain(e: &Expr, made: &HashSet<String>) -> bool {
+    let known = match &*e.node {
+        ExprNode::Lit { .. } | ExprNode::SelfRef | ExprNode::Var { .. } | ExprNode::Ivar { .. } | ExprNode::Const { .. } => true,
+        ExprNode::Hash { .. } | ExprNode::Array { .. } | ExprNode::StringInterp { .. } => true,
+        ExprNode::Send { recv, method, block: None, .. } => {
+            let name = method.as_str();
+            itself(recv) && !made.contains(name) && (name.ends_with("_url") || name.ends_with("_path") || name == "params")
+                || name == "[]" && recv.as_ref().is_some_and(|r| matches!(&*r.node, ExprNode::Send { recv: None, method, .. } if method.as_str() == "params"))
+        }
+        _ => false,
+    };
+    let mut all = known;
+    e.node.for_each_child(&mut |c| all = all && plain(c, made));
+    all
 }
 
 fn same_name(a: &Expr, b: &Expr) -> bool {
