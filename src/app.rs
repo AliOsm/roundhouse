@@ -804,6 +804,10 @@ pub struct App {
     /// `ingest::storage_yml`), which the disk service stores files under.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub storage_roots: Vec<(String, String)>,
+    /// Whether every file that the app's `config_for` calls name answers
+    /// an `ActiveSupport::OrderedOptions` (see `ingest::config_for`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub config_for_options: bool,
     /// `config/database.yml`'s per-environment `pragmas:` for the primary
     /// database with typed YAML scalar values, exposed in
     /// `ActiveRecord::Base.connection_db_config.configuration_hash[:pragmas]`.
@@ -1920,6 +1924,7 @@ impl App {
             sql_functions: Vec::new(),
             database_pragmas: Vec::new(),
             storage_roots: Vec::new(),
+            config_for_options: false,
             database_pragma_options: Vec::new(),
             database_timeouts: Vec::new(),
             database_pool_sizes: Vec::new(),
