@@ -130,7 +130,7 @@ pub(super) fn diagnose(app: &App) -> Vec<Diagnostic> {
     for factory in &app.library_classes {
         if let Some(span) = factory.data_constructor_visibility()
             && app.library_classes.iter().any(|owner| matches!(owner.name.0.as_str(), "Module" | "Class")
-                && owner.methods.iter().any(|method| matches!(method.name.as_str(), "private" | "public" | "protected" | "private_class_method"))) {
+                && owner.methods().any(|method| matches!(method.name.as_str(), "private" | "public" | "protected" | "private_class_method"))) {
             diagnostics.push(Diagnostic::unsupported(span, None, "Data.define", "Data visibility macro has an app-defined owner")); continue;
         }
         if let Some(span) = factory.data_constructor_visibility()
@@ -165,7 +165,7 @@ pub(super) fn diagnose(app: &App) -> Vec<Diagnostic> {
         }
         if let Some((_, span)) = factory.data_define()
             && app.library_classes.iter().any(|other| other.name == factory.name && !std::ptr::eq(other, factory)
-                && (other.data_define().is_some() || !other.methods.is_empty() || other.has_constants()
+                && (other.data_define().is_some() || other.has_methods() || other.has_constants()
                     || other.has_includes() || other.has_calls()
                     || other.ran.has_variables() || !other.conditional_definitions.is_empty()))
         {
@@ -225,7 +225,7 @@ fn add_data_methods(app: &App, info: &mut ClassInfo, id: &ClassId, members: impl
     // that calls `super` keeps the generated return.
     let generated = |name: &str, receiver: MethodReceiver| {
         let replaced = app.library_classes.iter().filter(|class| class.name == *id)
-            .flat_map(|class| &class.methods)
+            .flat_map(|class| class.methods())
             .filter(|method| method.name.as_str() == name && method.receiver == receiver)
             .last()
             .is_some_and(|method| method.signature.is_none() && !super::expr_calls_super(&method.body));

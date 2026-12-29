@@ -92,8 +92,7 @@ fn adapter_method(app: &roundhouse::App, name: &str) -> (Ty, String) {
     let model = app.models.iter().find(|m| m.name.0.as_str() == "Widget").expect("Widget");
     let lc = roundhouse::lower::model_to_library::lower_model_to_library_class(model, &app.schema);
     let m = lc
-        .methods
-        .iter()
+        .methods()
         .find(|m| m.name.as_str() == name)
         .unwrap_or_else(|| panic!("no {name} on Widget"));
     (m.signature.clone().expect("signature"), roundhouse::emit::ruby::emit_expr(&m.body))
@@ -224,8 +223,7 @@ end
     let model = app.models.iter().find(|m| m.name.0.as_str() == "Widget").expect("Widget");
     let lc = roundhouse::lower::model_to_library::lower_model_to_library_class(model, &app.schema);
     let id_readers: Vec<_> = lc
-        .methods
-        .iter()
+        .methods()
         .filter(|m| m.name.as_str() == "id" && m.receiver == roundhouse::dialect::MethodReceiver::Instance)
         .collect();
     assert_eq!(id_readers.len(), 1, "the key alias must not cover the id column");
@@ -345,7 +343,7 @@ end
     let lc = roundhouse::lower::model_to_library::lower_model_to_library_class(part, &app.schema);
     let body = |name: &str| {
         roundhouse::emit::ruby::emit_expr(
-            &lc.methods.iter().find(|m| m.name.as_str() == name).unwrap_or_else(|| panic!("no {name}")).body,
+            &lc.methods().find(|m| m.name.as_str() == name).unwrap_or_else(|| panic!("no {name}")).body,
         )
     };
     assert!(body("widget").contains("@widget_id == \"\""), "reader: {}", body("widget"));
@@ -370,7 +368,7 @@ fn the_base_key_contract_transpiles_as_an_attribute() {
     )
     .expect("parse base");
     let base = classes.iter().find(|c| c.name.0.as_str() == "ActiveRecord::Base").expect("Base");
-    let kind = |name: &str| base.methods.iter().find(|m| m.name.as_str() == name).map(|m| m.kind);
+    let kind = |name: &str| base.methods().find(|m| m.name.as_str() == name).map(|m| m.kind);
     assert_eq!(kind("id"), Some(AccessorKind::AttributeReader));
     assert_eq!(kind("id="), Some(AccessorKind::AttributeWriter));
     // …and the source really has no slot: no `@id` outside comments.

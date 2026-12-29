@@ -254,7 +254,7 @@ fn apply_to_self_sends(app: &mut App, sigs: &Signatures, diags: &mut Vec<Diagnos
         if view.is_empty() {
             continue;
         }
-        for m in &mut lc.methods {
+        for m in lc.methods_mut() {
             if matches!(m.receiver, MethodReceiver::Instance) {
                 rewrite_self_sends(&mut m.body, &view, diags);
             }
@@ -384,7 +384,7 @@ fn collect_signatures(app: &App) -> Signatures {
         if let Some(parent) = &lc.parent {
             sigs.parents.insert(lc.name.clone(), parent.clone());
         }
-        for m in &lc.methods {
+        for m in lc.methods() {
             if matches!(m.receiver, MethodReceiver::Instance) {
                 sigs.methods
                     .insert((lc.name.clone(), m.name.clone()), m.params.clone());
@@ -421,7 +421,7 @@ fn collect_signatures(app: &App) -> Signatures {
         e.node.for_each_child(&mut |c| class_selves(c, out));
     }
     for lc in &app.library_classes {
-        for m in lc.methods.iter().filter(|m| matches!(m.receiver, MethodReceiver::Class)) {
+        for m in lc.methods().filter(|m| matches!(m.receiver, MethodReceiver::Class)) {
             class_selves(&m.body, &mut sigs.class_self);
         }
     }

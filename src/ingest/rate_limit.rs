@@ -365,8 +365,8 @@ fn store_namespace(
 fn store_bindings(app: &crate::App) -> StoreBindings {
     let mut bindings = StoreBindings::new();
     for class in &app.library_classes {
-        for (name, value) in class.constants() {
-            bindings.entry(format!("{}::{}", class.name.0.as_str(), name.as_str())).or_default().push(value.clone());
+        for (name, value) in class.constants_by_full_name() {
+            bindings.entry(name).or_default().push(value.clone());
         }
     }
     for controller in &app.controllers {
@@ -527,7 +527,7 @@ fn module_defines_instance_controller_path(
         .filter(|lc| lc.name.0.as_str() == resolved)
         .collect();
     for lc in &found {
-        if lc.methods.iter().any(|m| {
+        if lc.methods().any(|m| {
             m.name.as_str() == "controller_path"
                 && m.receiver == crate::dialect::MethodReceiver::Instance
         }) {
@@ -629,7 +629,7 @@ fn included_concern_overrides_controller_path(
         .filter(|lc| lc.name.0.as_str() == resolved)
         .collect();
     for lc in found {
-        if lc.methods.iter().any(|m| {
+        if lc.methods().any(|m| {
             m.name.as_str() == "controller_path"
                 && m.receiver == crate::dialect::MethodReceiver::Class
         }) {
@@ -653,7 +653,7 @@ fn library_class_overrides_controller_path(
     class: &LibraryClass,
     library_classes: &[LibraryClass],
 ) -> bool {
-    if class.methods.iter().any(|m| {
+    if class.methods().any(|m| {
         m.name.as_str() == "controller_path"
             && m.receiver == crate::dialect::MethodReceiver::Class
     }) {
@@ -1032,6 +1032,9 @@ struct HandlerEnv<'a> {
     resolver: &'a crate::analyze::ConstResolver,
     bindings: std::collections::BTreeMap<String, Vec<HandlerBinding>>,
     parents: std::collections::BTreeMap<crate::ident::ClassId, crate::ident::ClassId>,
+    methods: std::collections::BTreeMap<crate::ident::ClassId, Vec<String>>,
+    /// The controllers that declare a `rate_limit`.
+    limited: std::collections::BTreeSet<crate::ident::ClassId>,
     unsafe_qualified_consts: std::collections::BTreeSet<String>,
     unsafe_leaf_consts: std::collections::BTreeSet<String>,
     unsafe_owners: std::collections::BTreeSet<String>,
@@ -1067,9 +1070,9 @@ impl<'a> HandlerEnv<'a> {
             for (_, value) in class.constants() {
                 collect_scope_locals(value, &mut locals);
             }
-            for (name, value) in class.constants() {
+            for (name, value) in class.constants_by_full_name() {
                 bindings
-                    .entry(format!("{}::{}", class.name.0.as_str(), name.as_str()))
+                    .entry(name)
                     .or_default()
                     .push(HandlerBinding {
                         owner: class.name.clone(),
@@ -1079,7 +1082,7 @@ impl<'a> HandlerEnv<'a> {
                     });
                 scan_unsafe_const_writes(value, class.name.0.as_str(), Some(resolver), &mut tracker);
             }
-            for method in &class.methods {
+            for method in class.methods() {
                 scan_unsafe_const_writes(&method.body, class.name.0.as_str(), Some(resolver), &mut tracker);
             }
             for expr in class.calls() {
@@ -1181,6 +1184,15 @@ impl<'a> HandlerEnv<'a> {
             resolver,
             bindings,
             parents,
+            methods: app.library_classes.iter()
+                .map(|c| (c.name.clone(), c.methods().map(|m| m.name.as_str().to_string()).collect()))
+                .chain(app.controllers.iter().map(|c| (c.name.clone(), c.actions().map(|a| a.name.as_str().to_string()).collect())))
+                .collect(),
+            limited: app.controllers.iter()
+                .filter(|c| c.body.iter().any(|item| matches!(item, ControllerBodyItem::Unknown { expr, .. }
+                    if matches!(&*expr.node, ExprNode::Send { recv: None, method, .. } if method.as_str() == "rate_limit"))))
+                .map(|c| c.name.clone())
+                .collect(),
             unsafe_qualified_consts: tracker.qualified,
             unsafe_leaf_consts: tracker.leaves,
             unsafe_owners: tracker.owners,
@@ -2146,6 +2158,31 @@ fn collect_limits(
     let mut found: Vec<(usize, Limit)> = Vec::new();
     let mut methods: std::collections::BTreeSet<String> = controller.actions()
         .map(|a| a.name.as_str().to_string()).collect();
+    // Nor an ancestor's: this class's filter would run in place of the parent's guard, or call itself as its own `with:`.
+    let mut inherits_a_limit = false;
+    if let Some(env) = env {
+        let mut ancestor = env.parents.get(&controller.name);
+        let mut seen = std::collections::BTreeSet::new();
+        while let Some(id) = ancestor.filter(|id| seen.insert((*id).clone())) {
+            methods.extend(env.methods.get(id).into_iter().flatten().cloned());
+            inherits_a_limit |= env.limited.contains(id);
+            ancestor = env.parents.get(id);
+        }
+    }
+    // Nor one `by:` or `with:` names that no class here defines, a gem's or a concern's.
+    for item in &controller.body {
+        if let ControllerBodyItem::Unknown { expr, .. } = item
+            && let ExprNode::Send { recv: None, method, args, .. } = &*expr.node
+            && method.as_str() == "rate_limit"
+            && let Some(ExprNode::Hash { entries, .. }) = args.first().map(|a| &*a.node)
+        {
+            methods.extend(entries.iter().filter_map(|(k, v)| match (&*k.node, &*v.node) {
+                (ExprNode::Lit { value: Literal::Sym { value: key } }, ExprNode::Lit { value: Literal::Sym { value } })
+                    if matches!(key.as_str(), "by" | "with") => Some(value.as_str().to_string()),
+                _ => None,
+            }));
+        }
+    }
     let mut constants: std::collections::BTreeSet<Symbol> = controller.body.iter()
         .filter_map(|item| match item {
             ControllerBodyItem::Unknown { expr, .. } => match &*expr.node {
@@ -2174,9 +2211,17 @@ fn collect_limits(
         };
         // Two macros on one controller (or one without a `name:`) must
         // not collide on the method name; the ordinal keeps them apart.
-        let stem = limit.method.clone();
+        // Not the ordinal alone beside other classes' methods: an ancestor's limiter or a concern's guard may be `rate_limit_2`.
+        let own = limit.method.clone();
+        let stem = format!("{own}_of_{}", path.replace('/', "_"));
+        if inherits_a_limit {
+            limit.method = stem.clone();
+        }
+        let twice = found.iter().any(|(_, earlier): &(usize, Limit)| earlier.method == own);
+        let stem = if twice && !inherits_a_limit { own } else { stem };
         let mut ordinal = 2;
-        while !methods.insert(limit.method.clone()) {
+        let handlers = format!("{} {}", limit.with_src, limit.key_prelude.as_deref().unwrap_or_default());
+        while handlers.contains(&format!("self.{}()", limit.method)) || !methods.insert(limit.method.clone()) {
             limit.method = format!("{stem}_{ordinal}");
             ordinal += 1;
         }

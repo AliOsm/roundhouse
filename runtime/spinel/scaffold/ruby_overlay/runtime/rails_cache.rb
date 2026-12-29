@@ -693,7 +693,7 @@ module Rails
       encoded
     end
 
-    FAST_PATH_MAX_NODES = 250_000
+    FAST_PATH_MAX_NODES = 2_000_000
 
     # Entry = [encoded_value, expires_at_or_nil, version_or_nil, estimated_bytes].
     # - Plain String / SafeString: frozen copy (shared zero-copy by `read_str`,
@@ -716,8 +716,11 @@ module Rails
         return ImmutableBox.new(value, value.size)
       end
       if value.instance_of?(String)
-        return value.dup.freeze if value.instance_variables.empty? && value.singleton_methods.empty?
+        if value.instance_variables.empty? && value.singleton_methods.empty?
+          return value.frozen? ? value : value.dup.freeze
+        end
       elsif plain_safe_string?(value)
+        return value if value.frozen?
         copy = ::SafeString.new(::String.new(value))
         copy.instance_variable_set(:@html_safe, false) unless value.html_safe?
         return copy.freeze
@@ -725,9 +728,12 @@ module Rails
         if plain_time?(value)
           return ImmutableBox.new(value, 64) if value.frozen?
           copy = value.dup
-          if defined?(ActiveSupport::RH_TIME_ZONES)
+          if defined?(ActiveSupport::RH_TIME_ZONES) &&
+             (!value.utc? || ActiveSupport.instance_variable_get(:@__rh_utc_alias_tz_count).to_i > 0)
             rz = ActiveSupport::RH_TIME_ZONES[value]
-            ActiveSupport::RH_TIME_ZONES[copy] = rz unless rz.nil?
+            if !rz.nil?
+              ActiveSupport.respond_to?(:_rh_tag_time_zone) ? ActiveSupport._rh_tag_time_zone(copy, rz) : (ActiveSupport::RH_TIME_ZONES[copy] = rz)
+            end
           end
           return CopyBox.new(copy, nil, 64)
         end
@@ -810,8 +816,9 @@ module Rails
       return false unless klass.instance_method(:initialize).owner == ::Data
       return false unless klass.respond_to?(:new)
       m = klass.method(:new)
+      raw_loc = m.respond_to?(:__rubun_orig_source_location) ? m.__rubun_orig_source_location : m.source_location
       m.original_name == :new &&
-        m.source_location.nil? &&
+        raw_loc.nil? &&
         m.owner == klass.singleton_class &&
         m.parameters == DATA_NEW_PARAMS
     rescue NameError
@@ -996,9 +1003,12 @@ module Rails
       return memo[val] if memo.key?(val)
       if val.instance_of?(Time)
         copy = val.frozen? ? val : val.dup
-        if !copy.equal?(val) && defined?(ActiveSupport::RH_TIME_ZONES)
+        if !copy.equal?(val) && defined?(ActiveSupport::RH_TIME_ZONES) &&
+           (!val.utc? || ActiveSupport.instance_variable_get(:@__rh_utc_alias_tz_count).to_i > 0)
           rz = ActiveSupport::RH_TIME_ZONES[val]
-          ActiveSupport::RH_TIME_ZONES[copy] = rz unless rz.nil?
+          if !rz.nil?
+            ActiveSupport.respond_to?(:_rh_tag_time_zone) ? ActiveSupport._rh_tag_time_zone(copy, rz) : (ActiveSupport::RH_TIME_ZONES[copy] = rz)
+          end
         end
         memo[val] = copy
         return copy

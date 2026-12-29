@@ -24,8 +24,33 @@ pub(super) fn try_recv_typed_method(
     recv: Option<&Expr>,
     method: &str,
     args: &[Expr],
+    outer_ty: Option<&crate::ty::Ty>,
 ) -> Option<String> {
     let r = recv?;
+    // Literal split can discard every field. The common split(...)[i].to_s
+    // chain must convert a missing field to "" before any unchecked index.
+    if method == "to_s" && args.is_empty()
+        && let ExprNode::Send { recv: Some(parts), method: get, args: indices, block: None, .. } = &*r.node
+        && get.as_str() == "[]"
+        && let [idx] = indices.as_slice()
+        && matches!(idx.ty, Some(crate::ty::Ty::Int))
+        && matches!(parts.ty.as_ref(), Some(crate::ty::Ty::Array { elem }) if matches!(**elem, crate::ty::Ty::Str))
+        && match &*parts.node {
+            ExprNode::Var { name, .. } => super::super::var_decl_ty(name.as_str())
+                .is_some_and(|ty| matches!(ty, crate::ty::Ty::Array { .. })),
+            ExprNode::Send { method, .. } => method.as_str() == "split",
+            _ => false,
+        }
+    {
+        let fields = super::super::emit_send_recv(parts);
+        return Some(format!(
+            "({{ let (__fields, __i) = (&({fields}), ({}).clone() as i64); \
+             let __pos = if __i < 0 {{ __fields.len() as i64 + __i }} else {{ __i }}; \
+             __fields.get(__pos as usize).map(|s| s.to_string()).unwrap_or_default() }})",
+            emit_expr(idx)
+        ));
+    }
+
         if method == "[]" && args.len() == 1 {
             // Peel `Union<T, Nil>` from the recv Ty so receivers bound
             // via `let x = arr[i]` (typed `T | Nil` by the body-typer's
@@ -37,6 +62,43 @@ pub(super) fn try_recv_typed_method(
                 _ => None,
             };
             let recv_ty = ivar_fallback.as_ref().or(r.ty.as_ref()).map(peel_nil);
+            if let Some((selection, elems)) = recv_ty.and_then(|t| t.tuple_index(&args[0])) {
+                use crate::ty::{TupleIndex, Ty};
+                let base = emit_expr(r);
+                let base = if ivar_fallback.as_ref().is_some_and(super::super::util::is_option_ty) {
+                    format!("({base}).as_ref().unwrap()")
+                } else { format!("({base})") };
+                let ret = super::super::in_return_tail().then(super::super::current_return_ty).flatten();
+                // A void method still evaluates both operands, in Ruby order.
+                if matches!(ret, Some(Ty::Nil)) {
+                    return Some(format!("{{ let _ = &{base}; let _ = {}; }}", emit_expr(&args[0])));
+                }
+                if let TupleIndex::Field(at) = selection {
+                    let field = format!("{base}.{at}");
+                    return Some(if is_copy_ty(&elems[at]) { field } else { format!("{field}.clone()") });
+                }
+                let result = ret.as_ref().or(outer_ty).unwrap_or(&Ty::Untyped);
+                let missing = match result {
+                    Ty::Nil => "()".to_string(),
+                    t if super::super::super::ty::rust_value_shaped(t) => "serde_json::Value::Null".to_string(),
+                    t => format!("None::<{}>", super::super::super::ty::rust_ty(peel_nil(t))),
+                };
+                if selection == TupleIndex::Missing {
+                    return Some(format!("{{ let _ = &{base}; {missing} }}"));
+                }
+                // Match both spellings of each index. A tuple and its
+                // subscript can both have side effects, in that order.
+                // A method call in the index can mutate the receiver.
+                let snapshot = !matches!(&*args[0].node, ExprNode::Var { .. } | ExprNode::Lit { .. });
+                let tuple = if snapshot { format!("{base}.clone()") } else { format!("&{base}") };
+                let arms = elems.iter().enumerate().map(|(i, ty)| {
+                    let neg = elems.len() - i;
+                    let field = if snapshot || is_copy_ty(ty) { format!("pair.{i}") } else { format!("pair.{i}.clone()") };
+                    let value = super::coerce::tuple_component(field, ty, result);
+                    format!("(pair, {i} | -{neg}) => {value}, ")
+                }).collect::<String>();
+                return Some(format!("match ({tuple}, {}) {{ {arms}_ => {missing} }}", emit_expr(&args[0])));
+            }
             let arg_ty = args[0].ty.as_ref().map(peel_nil);
             // Range index on Str/Vec receiver — `pp[1..]`. The Range
             // node emits its endpoints unmodified (`1_i64..`), but
@@ -159,6 +221,28 @@ pub(super) fn try_recv_typed_method(
             // read of an attrs bag carried a `|| <default>` that read
             // through `.get(...).unwrap_or(...)` instead — nullable
             // columns dropped the default and hit the panicking index.
+            if let Some(crate::ty::Ty::Hash { key, value }) = recv_ty
+                && (key.contains_class_param() || value.contains_class_param())
+            {
+                let missing = if map_holds_json_value(recv_ty) {
+                    ".unwrap_or(serde_json::Value::Null)"
+                } else if super::super::util::is_option_ty(value) {
+                    ".flatten()"
+                } else if super::super::in_return_tail() && super::super::current_return_ty().as_ref() == Some(value.as_ref()) {
+                    if matches!(value.as_ref(), crate::ty::Ty::TypeParam { .. }) {
+                        // A bare V can be instantiated as Option<T>. A miss
+                        // then has to produce None, just like a stored nil.
+                        ".unwrap_or_default()"
+                    } else {
+                        ".expect(\"missing required hash key\")"
+                    }
+                } else { "" };
+                // String parameters are already &str, but fields are owned.
+                // Borrow the underlying str for either spelling.
+                let arg = emit_expr(&args[0]);
+                let borrowed = if key.is_stringish() { format!("&*({arg})") } else { format!("&{arg}") };
+                return Some(format!("{}.get({borrowed}).cloned(){missing}", emit_expr(r)));
+            }
             if map_holds_json_value(recv_ty) {
                 // A `Value` narrowed by `is_a?(Hash)` reads as a `serde_json::Map`, whose `get` borrows its String key.
                 let narrowed_object = matches!(&*r.node, ExprNode::Var { name, .. }
@@ -567,6 +651,11 @@ pub(super) fn try_recv_typed_method(
                 }
             }
         }
+        if matches!(r.ty, Some(crate::ty::Ty::Str)) {
+            if let Some(result) = string_search_or_split(r, method, args) {
+                return Some(result);
+            }
+        }
         // `str.split(sep)` — Ruby returns an Array; Rust returns a
         // lazy `Split` iterator that doesn't support `.len()` or
         // indexing. Eagerly collect so downstream `parts.length` /
@@ -657,17 +746,8 @@ pub(super) fn try_recv_typed_method(
             let repl_s = emit_expr(&args[1]);
             return Some(format!("{recv_s}.replace({needle_s}, {repl_s})"));
         }
-        // Collection lengths count entries; strings use the character-aware
-        // dispatch below. Ruby Integers lower to i64.
-        if method == "length"
-            && args.is_empty()
-            && matches!(
-                r.ty.as_ref(),
-                Some(crate::ty::Ty::Array { .. }) | Some(crate::ty::Ty::Hash { .. })
-            )
-        {
-            return Some(format!("{}.len() as i64", super::super::emit_send_recv(r)));
-        }
+        // Route length through dispatch as well. A narrowed receiver may
+        // still be stored as serde_json::Value, which has no len().
         // Recv-Ty-aware method bridge — mirrors the structure of
         // `typescript/expr.rs`'s match-on-recv-ty around lines
         // 1972–2245. Each Ruby method on Array/Str/Sym/Hash gets a
@@ -730,6 +810,14 @@ pub(super) fn try_recv_typed_method(
                 .is_some_and(super::super::super::ty::rust_value_shaped)
         {
             return Some(format!("{}.is_null()", emit_expr(r)));
+        }
+        // A known nil, including one propagated through a local or a
+        // generic getter, has no Option to inspect. Preserve side effects.
+        if method == "nil?" && args.is_empty() && matches!(r.ty, Some(crate::ty::Ty::Nil)) {
+            return Some(match &*r.node {
+                ExprNode::Lit { .. } | ExprNode::Var { .. } => "true".into(),
+                _ => format!("{{ let _ = {}; true }}", emit_expr(r)),
+            });
         }
         // `value.nil?` on a non-nilable primitive — body-typer says
         // `Ty::Str` / `Ty::Int` / etc. Ruby/Crystal need the runtime
@@ -839,6 +927,81 @@ fn map_holds_json_value(recv_ty: Option<&crate::ty::Ty>) -> bool {
 /// column): its `T | nil` is the Option itself.
 fn map_holds_option(recv_ty: Option<&crate::ty::Ty>) -> bool {
     matches!(recv_ty, Some(crate::ty::Ty::Hash { value, .. }) if super::super::util::is_option_ty(value))
+}
+
+/// String patterns only. Ruby's index and rindex use character offsets
+/// for both the starting position and the result, while Rust searches
+/// byte ranges. Bind all operands once, in source order.
+fn string_search_or_split(receiver: &Expr, method: &str, args: &[Expr]) -> Option<String> {
+    use crate::ty::Ty;
+    let [pattern, rest @ ..] = args else {
+        return None;
+    };
+    if !matches!(pattern.ty, Some(Ty::Str)) {
+        return None;
+    }
+    let (start, search) = match (method, rest) {
+        ("index", []) => (None, "__s.find(__p)".to_owned()),
+        ("rindex", []) => (None, "__s.rfind(__p)".to_owned()),
+        ("index" | "rindex", [offset]) if matches!(offset.ty, Some(Ty::Int)) => {
+            // A backward match may extend beyond the offset as long as
+            // its first character is at or before that position.
+            let search = if method == "index" {
+                "let __byte = __s.char_indices().map(|(i, _)| i).chain([__s.len()]).nth(__n)?; \
+                 __s[__byte..].find(__p).map(|pos| pos + __byte)"
+            } else {
+                "let __end = __n.saturating_add(__p.chars().count()); \
+                 let __byte = __s.char_indices().nth(__end).map_or(__s.len(), |(i, _)| i); \
+                 __s[..__byte].rfind(__p)"
+            };
+            (Some(offset), format!(
+                "if __start < 0 {{ __start += __s.chars().count() as i64; }} \
+                 usize::try_from(__start).ok().and_then(|__n| {{ {search} }})"
+            ))
+        }
+        ("split", [] | [_]) => {
+            // Empty and single-space delimiters have separate Ruby rules.
+            let ExprNode::Lit {
+                value: Literal::Str { value },
+            } = &*pattern.node
+            else {
+                return None;
+            };
+            if value.is_empty() || value == " " {
+                return None;
+            }
+            let limit = match rest {
+                [] => "0".to_owned(),
+                [limit] if matches!(limit.ty, Some(Ty::Int)) => emit_expr(limit),
+                _ => return None,
+            };
+            return Some(format!(
+                "({{ let (__s, __p, __limit): (&str, &str, i64) = (&({}), &({}), {limit}); \
+                 let mut __parts: Vec<String> = if __s.is_empty() {{ vec![] }} \
+                 else if __limit > 0 {{ __s.splitn(__limit as usize, __p).map(str::to_owned).collect() }} \
+                 else {{ __s.split(__p).map(str::to_owned).collect() }}; \
+                 if __limit == 0 {{ while __parts.last().is_some_and(String::is_empty) {{ __parts.pop(); }} }} \
+                 __parts }})",
+                emit_expr(receiver),
+                emit_expr(pattern)
+            ));
+        }
+        _ => return None,
+    };
+    // Bind together so a user variable named __s or __p in a later
+    // operand still refers to the original Ruby binding.
+    let text = emit_expr(receiver);
+    let needle = emit_expr(pattern);
+    let bindings = match start {
+        Some(offset) => format!(
+            "let (__s, __p, mut __start): (&str, &str, i64) = (&({text}), &({needle}), {});",
+            emit_expr(offset)
+        ),
+        None => format!("let (__s, __p): (&str, &str) = (&({text}), &({needle}));"),
+    };
+    Some(format!(
+        "{{ {bindings} {search}.map(|__i| __s[..__i].chars().count() as i64) }}"
+    ))
 }
 
 #[cfg(test)]

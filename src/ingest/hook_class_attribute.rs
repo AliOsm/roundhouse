@@ -50,8 +50,10 @@
 //! computed name or flag, a block, an unknown option, a call nested in
 //! other code) keeps its text, as does a hook no app class includes.
 
+use crate::class_body::{BodyItem, BodyStatement};
 use crate::App;
-use crate::dialect::{MethodDef, MethodReceiver, ModelBodyItem};
+use crate::det::HashMap;
+use crate::dialect::{Include, MethodDef, MethodReceiver, ModelBodyItem};
 use crate::expr::{Expr, ExprNode, LValue, Literal};
 use crate::ident::{ClassId, Symbol, VarId};
 use crate::span::Span;
@@ -105,41 +107,26 @@ fn make_private(added: &mut [MethodDef], private: &[Symbol]) {
     }
 }
 
-/// A bare read of one of the Concern's own constants, spelled from the top so it still names it in the includer.
-pub(super) fn qualify_constants(e: &mut Expr, module: &str, own: &[Symbol]) {
-    if let ExprNode::Const { path } = &mut *e.node
-        && path.len() == 1
-        && own.contains(&path[0])
-    {
-        let mut full: Vec<Symbol> = std::iter::once(Symbol::from("")).chain(module.split("::").map(Symbol::from)).collect();
-        full.push(path[0].clone());
-        *path = full;
-        return;
-    }
-    e.node.for_each_child_mut(&mut |c| qualify_constants(c, module, own));
-}
-
 /// `class_attribute :live` written in a library class's own body.
 fn expand_class_bodies(app: &mut App) {
     for lc in app.library_classes.iter_mut().filter(|lc| lc.origin.is_none() && !lc.is_module) {
-        let mut decls = Vec::new();
-        lc.retain_calls(|call| match declaration(call, None) {
-            Some(decl @ Decl { kind: Kind::ClassAttribute { .. }, .. }) => {
-                decls.push(decl);
-                false
-            }
-            _ => true,
-        });
-        let mut added = Vec::new();
-        for decl in &decls {
-            added.extend(methods(&lc.name, Some("superclass"), &lc.methods, &added, decl, decl.span));
-            class_body_seeds(decl).into_iter().for_each(|write| lc.ran.take(write));
+        // Each with the index of its call and the accessors it defines.
+        let mut decls: Vec<(usize, Decl, Vec<MethodDef>)> = Vec::new();
+        for (index, call) in lc.calls().enumerate() {
+            let Some(decl @ Decl { kind: Kind::ClassAttribute { .. }, .. }) = declaration(call, None) else { continue };
+            let own = lc.methods().chain(decls.iter().flat_map(|(_, _, made)| made));
+            let made = methods(&lc.name, Some("superclass"), own, &[], &decl, decl.span);
+            decls.push((index, decl, made));
         }
+        if decls.is_empty() {
+            continue;
+        }
+        let mut ran: HashMap<usize, Vec<BodyStatement>> = HashMap::default();
         let blocks = app.included_blocks.get(&lc.name);
-        lc.retain_calls(|call| {
-            let ExprNode::Send { recv: None, method, args, block: None, .. } = &*call.node else { return true };
+        for (index, call) in lc.calls().enumerate() {
+            let ExprNode::Send { recv: None, method, args, block: None, .. } = &*call.node else { continue };
             if method.as_str() != "private_class_method" || !blocks.into_iter().flatten().any(|b| b.part.contains(call.span)) {
-                return true;
+                continue;
             }
             let names: Vec<Symbol> = args
                 .iter()
@@ -148,13 +135,20 @@ fn expand_class_bodies(app: &mut App) {
                     _ => None,
                 })
                 .collect();
-            let ours = names.len() == args.len() && names.iter().all(|n| added.iter().any(|m| m.receiver == MethodReceiver::Class && m.name == *n));
-            if ours {
-                make_private(&mut added, &names);
+            let defined = |n: &Symbol| decls.iter().flat_map(|(_, _, made)| made).any(|m| m.receiver == MethodReceiver::Class && m.name == *n);
+            if names.len() == args.len() && names.iter().all(defined) {
+                decls.iter_mut().for_each(|(_, _, made)| make_private(made, &names));
+                ran.insert(index, Vec::new());
             }
-            !ours
-        });
-        lc.methods.splice(0..0, added);
+        }
+        for (index, decl, made) in decls {
+            // The default ahead of the accessors: Ruby evaluates it first, so
+            // it can read an inherited method of the name.
+            let writes = class_body_seeds(&decl).into_iter().map(BodyItem::Variable);
+            let run = writes.chain(made.into_iter().map(|method| BodyItem::Method(Box::new(method), None)));
+            ran.insert(index, run.map(|item| BodyStatement { item, at: decl.span.start }).collect());
+        }
+        lc.ran.replace_calls(ran);
     }
 }
 
@@ -187,7 +181,7 @@ fn expand_model_bodies(app: &mut App) {
                 body.push(item);
                 continue;
             };
-            let defs = methods(&model.name, None, &own, &added, &decl, decl.span);
+            let defs = methods(&model.name, None, own.iter(), &added, &decl, decl.span);
             added.extend(defs.iter().cloned());
             declared.extend(decl.names.iter().map(|name| (model.name.clone(), name.clone())));
             for method in defs {
@@ -274,8 +268,8 @@ fn expand_model_bodies(app: &mut App) {
         );
     }
     for lc in app.library_classes.iter_mut().filter(|c| !c.is_module && c.origin.is_none()) {
-        let added = readers(&lc.name, &|name| lc.methods.iter().any(|m| m.receiver == MethodReceiver::Class && m.name == *name));
-        lc.methods.splice(0..0, added);
+        let added = readers(&lc.name, &|name| lc.methods().any(|m| m.receiver == MethodReceiver::Class && m.name == *name));
+        lc.add_overridable_methods(added);
     }
 }
 
@@ -286,11 +280,11 @@ fn expand_hooks(app: &mut App) {
         if !module.is_module || module.origin.is_some() {
             continue;
         }
-        let Some(hi) = module.methods.iter().position(|m| m.receiver == MethodReceiver::Class && m.name.as_str() == "included")
+        let Some(hi) = module.methods().position(|m| m.receiver == MethodReceiver::Class && m.name.as_str() == "included")
         else {
             continue;
         };
-        let Some((base, statements)) = hook_declarations(&module.methods[hi]) else { continue };
+        let Some((base, statements)) = hook_declarations(module.method_at(hi)) else { continue };
         if statements.iter().all(|s| matches!(s, Statement::Other(_))) {
             continue;
         }
@@ -312,22 +306,20 @@ fn expand_hooks(app: &mut App) {
             // At the include that runs the hook, which the Ruby trees
             // write after them (`emit::ruby::library::hooked_include_position`).
             let lc = &app.library_classes[i];
-            let at = lc
-                .include_entries()
-                .find(|include| resolve(&names, include.module.0.as_str(), lc.name.0.as_str()).as_deref() == Some(module_name.as_str()))
-                .map(|include| include.span)
-                .unwrap_or_else(Span::synthetic);
+            let class = lc.name.0.as_str().to_string();
+            let runs_hook = |include: &Include| resolve(&names, include.module.0.as_str(), &class).as_deref() == Some(module_name.as_str());
+            let at = lc.include_entries().find(|include| runs_hook(include)).map_or_else(Span::synthetic, |include| include.span);
             let mut added = Vec::new();
             for statement in &statements {
                 if let Statement::Declarations(decls) = statement {
                     for decl in decls {
-                        added.extend(methods(&lc.name, Some("superclass"), &lc.methods, &added, decl, at));
+                        added.extend(methods(&lc.name, Some("superclass"), lc.methods(), &added, decl, at));
                     }
                 }
             }
-            app.library_classes[i].methods.splice(0..0, added);
+            app.library_classes[i].ran.insert_methods(added, |s| s.include().is_some_and(runs_hook));
         }
-        let hook = &mut app.library_classes[mi].methods[hi];
+        let hook = app.library_classes[mi].method_at_mut(hi);
         let span = hook.body.span;
         let base = Expr::new(span, ExprNode::Var { id: VarId(0), name: base });
         let exprs = statements
@@ -510,7 +502,7 @@ fn written(name: &str) -> String {
 
 /// The declaration's defs for `lc`, placed at `at`; a method the class
 /// defines itself (or `added` already holds) stays its own.
-fn methods(owner: &ClassId, up: Option<&str>, own: &[MethodDef], added: &[MethodDef], decl: &Decl, at: Span) -> Vec<MethodDef> {
+fn methods<'a>(owner: &ClassId, up: Option<&str>, own: impl Iterator<Item = &'a MethodDef> + Clone, added: &[MethodDef], decl: &Decl, at: Span) -> Vec<MethodDef> {
     let mut src = String::new();
     for name in &decl.names {
         let n = name.as_str();
@@ -550,7 +542,8 @@ fn methods(owner: &ClassId, up: Option<&str>, own: &[MethodDef], added: &[Method
     }
     let mut out: Vec<MethodDef> = Vec::new();
     for mut method in defs(&src) {
-        if own.iter().chain(added).chain(&out).any(|d| d.name == method.name && d.receiver == method.receiver) {
+        let same = |d: &MethodDef| d.name == method.name && d.receiver == method.receiver;
+        if own.clone().any(same) || added.iter().chain(&out).any(same) {
             continue;
         }
         method.name_span = at;
@@ -574,7 +567,7 @@ fn defs(body: &str) -> Vec<MethodDef> {
     let src = format!("class RoundhouseClassAttribute\n{body}end\n");
     let (parsed, _) = super::prism::scope(|| super::ingest_library_classes(src.as_bytes(), "<class_attribute>"));
     match parsed {
-        Ok(classes) => classes.into_iter().flat_map(|c| c.methods).collect(),
+        Ok(classes) => classes.into_iter().flat_map(|c| c.into_methods()).collect(),
         Err(err) => {
             super::survey::record(&err);
             Vec::new()

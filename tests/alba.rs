@@ -82,8 +82,7 @@ fn consumer_and_serializer_bodies_are_inferred_not_stamped() {
             .find(|c| c.name.0.as_str() == name)
             .unwrap();
         let method = class
-            .methods
-            .iter()
+            .methods()
             .find(|m| m.name.as_str() == "to_h")
             .unwrap();
         assert_typed(&method.body);

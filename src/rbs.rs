@@ -90,16 +90,66 @@ pub fn parse_signatures_on(
     source: &str,
     side: Option<MethodReceiver>,
 ) -> Result<crate::det::HashMap<ClassId, crate::det::HashMap<Symbol, Ty>>, String> {
+    Ok(parse_sidecar(source, side)?.into_methods())
+}
+
+type MethodTable = crate::det::HashMap<ClassId, crate::det::HashMap<Symbol, Ty>>;
+
+#[derive(Default)]
+pub(crate) struct Sidecar {
+    methods: MethodTable,
+    generic_singletons: MethodTable,
+}
+
+impl Sidecar {
+    /// A source gem only supplies defaults. An instance declaration and
+    /// a singleton declaration can override those defaults independently,
+    /// even when the two sides are declared in different files.
+    pub(crate) fn for_libraries(
+        mut self, classes: &mut [crate::dialect::LibraryClass], defaults: bool,
+    ) -> MethodTable {
+        if !self.generic_singletons.is_empty() {
+            for class in classes {
+                let Some(sigs) = self.generic_singletons.get_mut(&class.name) else { continue };
+                for method in class.methods_mut().filter(|m| m.receiver == MethodReceiver::Class) {
+                    if let Some(sig) = sigs.get(&method.name)
+                        && (!defaults || method.signature.is_none())
+                    {
+                        method.attach_library_signature(sig.clone());
+                    }
+                }
+                // A singleton cannot occupy an instance slot in the shared
+                // lookup table. The singleton has its own signature above.
+                for method in class.methods().filter(|m| m.receiver == MethodReceiver::Instance) {
+                    sigs.remove(&method.name);
+                }
+            }
+        }
+        self.into_methods()
+    }
+
+    fn into_methods(mut self) -> MethodTable {
+        for (owner, singleton) in self.generic_singletons {
+            let methods = self.methods.entry(owner).or_default();
+            for (name, ty) in singleton {
+                methods.entry(name).or_insert(ty);
+            }
+        }
+        self.methods
+    }
+}
+
+/// Preserve both contracts when a generic instance and its class answer
+/// the same name. The shared lookup table needs the instance for substitution.
+pub(crate) fn parse_sidecar(source: &str, side: Option<MethodReceiver>) -> Result<Sidecar, String> {
     let signature = parse(source)?;
-    let mut out: crate::det::HashMap<ClassId, crate::det::HashMap<Symbol, Ty>> =
-        crate::det::HashMap::default();
+    let mut out = Sidecar::default();
     let decls: Vec<Node<'_>> = signature.declarations().iter().collect();
     let top_aliases = resolve_aliases(&decls, None, &AliasTable::default());
 
     for decl in decls {
         walk_decl(&decl, None, &top_aliases, side, &mut out)?;
     }
-
     Ok(out)
 }
 
@@ -171,17 +221,36 @@ pub fn parse_unambiguous_instance_method_names(source: &str) -> Result<crate::de
 pub fn parse_app_ivars(
     source: &str,
 ) -> Result<crate::det::HashMap<ClassId, crate::det::HashMap<Symbol, Ty>>, String> {
+    Ok(parse_ivar_tables(source, IvarMode::Merged)?.instance)
+}
+
+pub type IvarTable = crate::det::HashMap<ClassId, crate::det::HashMap<Symbol, Ty>>;
+
+#[derive(Default)]
+pub(crate) struct IvarTables {
+    pub instance: IvarTable,
+    pub singleton: IvarTable,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum IvarMode { Merged, ByReceiver, GenericInstance }
+
+pub(crate) fn parse_ivar_tables(source: &str, mode: IvarMode) -> Result<IvarTables, String> {
     let signature = parse(source)?;
-    let mut out: crate::det::HashMap<ClassId, crate::det::HashMap<Symbol, Ty>> =
-        crate::det::HashMap::default();
+    let mut out = IvarTables::default();
     let decls: Vec<Node<'_>> = signature.declarations().iter().collect();
     let top_aliases = resolve_aliases(&decls, None, &AliasTable::default());
 
     for decl in decls {
-        walk_ivars(&decl, None, &top_aliases, &mut out)?;
+        walk_ivars(&decl, None, &top_aliases, mode, &mut out)?;
     }
 
     Ok(out)
+}
+
+/// Read only instance fields belonging to supported generic classes.
+pub(crate) fn parse_generic_ivars(source: &str) -> Result<IvarTable, String> {
+    Ok(parse_ivar_tables(source, IvarMode::GenericInstance)?.instance)
 }
 
 /// Extract `include X` declarations from each class/module in an RBS
@@ -311,6 +380,7 @@ fn class_binder(class: &ruby_rbs::node::ClassNode<'_>, owner: &str) -> Option<Bi
         });
         names.push(Symbol::new(param.name().as_str()));
     }
+    if upper_bounds.iter().all(Option::is_none) { upper_bounds.clear(); }
     (!names.is_empty()).then(|| std::sync::Arc::new(crate::ty::ClassParams {
         owner: ClassId(Symbol::new(owner)),
         names,
@@ -323,7 +393,7 @@ fn walk_decl(
     parent: Option<(&str, bool)>,
     aliases: &AliasTable,
     side: Option<MethodReceiver>,
-    out: &mut crate::det::HashMap<ClassId, crate::det::HashMap<Symbol, Ty>>,
+    out: &mut Sidecar,
 ) -> Result<(), String> {
     let (parent, nesting_matches) = parent.map_or((None, true), |(name, matches)| (Some(name), matches));
     match decl {
@@ -348,20 +418,21 @@ fn walk_ivars(
     decl: &Node<'_>,
     parent: Option<&str>,
     aliases: &AliasTable,
-    out: &mut crate::det::HashMap<ClassId, crate::det::HashMap<Symbol, Ty>>,
+    mode: IvarMode,
+    out: &mut IvarTables,
 ) -> Result<(), String> {
     match decl {
         Node::Class(class) => {
             let name = declared_path(parent, &class.name());
-            collect_class_ivars(class_binder(class, &name), class.members().iter(), &name, aliases, out)?;
+            collect_class_ivars(class_binder(class, &name), class.members().iter(), &name, aliases, mode, out)?;
         }
         Node::Module(module) => {
             let name = declared_path(parent, &module.name());
-            collect_class_ivars(None, module.members().iter(), &name, aliases, out)?;
+            collect_class_ivars(None, module.members().iter(), &name, aliases, mode, out)?;
         }
         Node::Interface(iface) => {
             let name = declared_path(parent, &iface.name());
-            collect_class_ivars(None, iface.members().iter(), &name, aliases, out)?;
+            collect_class_ivars(None, iface.members().iter(), &name, aliases, mode, out)?;
         }
         _ => {}
     }
@@ -373,7 +444,8 @@ fn collect_class_ivars<'a, I: Iterator<Item = Node<'a>>>(
     members: I,
     class_name: &str,
     outer: &AliasTable,
-    out: &mut crate::det::HashMap<ClassId, crate::det::HashMap<Symbol, Ty>>,
+    mode: IvarMode,
+    out: &mut IvarTables,
 ) -> Result<(), String> {
     let class_id = ClassId(Symbol::new(class_name));
     let members: Vec<Node<'a>> = members.collect();
@@ -388,27 +460,27 @@ fn collect_class_ivars<'a, I: Iterator<Item = Node<'a>>>(
     };
     for member in members {
         match member {
-            Node::InstanceVariable(ivar) => {
+            Node::InstanceVariable(ivar) if mode != IvarMode::GenericInstance || binder.is_some() => {
                 let raw = ivar.name().as_str().to_string();
                 let bare = raw.strip_prefix('@').unwrap_or(raw.as_str());
                 let ty = ty_from_node(&ivar.type_(), ctx)?;
-                out.entry(class_id.clone())
+                out.instance.entry(class_id.clone())
                     .or_default()
                     .insert(Symbol::new(bare), ty);
             }
             // `self.@foo` — class-instance variable on the module/class
-            // object (what `def self.` bodies read). Same ivar map key as
-            // `@foo`; the runtime typer seeds both from this harvest.
-            Node::ClassInstanceVariable(ivar) => {
+            // object (what `def self.` bodies read).
+            Node::ClassInstanceVariable(ivar) if mode != IvarMode::GenericInstance => {
                 let raw = ivar.name().as_str().to_string();
                 let bare = raw.strip_prefix('@').unwrap_or(raw.as_str());
                 let ty = ty_from_node(&ivar.type_(), ctx)?;
-                out.entry(class_id.clone())
+                let table = if mode == IvarMode::ByReceiver { &mut out.singleton } else { &mut out.instance };
+                table.entry(class_id.clone())
                     .or_default()
                     .insert(Symbol::new(bare), ty);
             }
             Node::Class(_) | Node::Module(_) | Node::Interface(_) => {
-                walk_ivars(&member, Some(class_name), aliases, out)?;
+                walk_ivars(&member, Some(class_name), aliases, mode, out)?;
             }
             _ => {}
         }
@@ -423,7 +495,7 @@ fn collect_class_methods<'a, I: Iterator<Item = Node<'a>>>(
     nesting_matches: bool,
     outer: &AliasTable,
     side: Option<MethodReceiver>,
-    out: &mut crate::det::HashMap<ClassId, crate::det::HashMap<Symbol, Ty>>,
+    out: &mut Sidecar,
 ) -> Result<(), String> {
     let class_id = ClassId(Symbol::new(class_name));
     let members: Vec<Node<'a>> = members.collect();
@@ -439,7 +511,12 @@ fn collect_class_methods<'a, I: Iterator<Item = Node<'a>>>(
                 let name = Symbol::new(method.name().as_str());
                 let (ty, spelled) = spelled(|| method_signature_ty(binder.as_ref(), &method, Some(class_name), aliases));
                 file_spellings(&class_id, &name, spelled, nesting_matches);
-                out.entry(class_id.clone()).or_default().insert(name, ty?);
+                let table = if side.is_none() && on_class && binder.is_some() {
+                    &mut out.generic_singletons
+                } else {
+                    &mut out.methods
+                };
+                table.entry(class_id.clone()).or_default().insert(name, ty?);
             }
             // Nested class/module inside this one — recurse with the
             // combined namespace.

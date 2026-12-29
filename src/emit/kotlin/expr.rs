@@ -19,7 +19,7 @@ use crate::expr::{
 
 use crate::emit::shared::truth::OrLeft;
 use super::naming::{camel, type_name};
-use super::ty::kotlin_ty;
+use super::ty::{kotlin_ty, storage_ty};
 
 thread_local! {
     /// Local names already declared in the current method body (so the
@@ -40,10 +40,9 @@ thread_local! {
     /// When set, `return` emits `return@<label>` — used for `initialize`
     /// bodies wrapped in `run { }` (Kotlin `init` blocks can't `return`).
     static RETURN_LABEL: RefCell<Option<&'static str>> = const { RefCell::new(None) };
-    /// Whether the method currently being emitted returns `Unit`. A guard
-    /// `return nil` in a void method must emit a bare `return` — Kotlin's
-    /// `Unit` can't carry a `null` value (`return null` is a type error).
-    static RETURNS_UNIT: RefCell<bool> = const { RefCell::new(false) };
+    /// None denotes a Unit method. Explicit returns use the same return
+    /// contract as the implicit last expression, even inside a guard.
+    static RETURN_TY: RefCell<Option<crate::ty::Ty>> = const { RefCell::new(None) };
     /// camelCased names of the current class's accessor-backed properties
     /// (`attr_*` + body ivars). A zero-arg `self`-receiver send resolves to
     /// a Kotlin property read only when its name is in here; everything else
@@ -75,6 +74,7 @@ thread_local! {
     /// `new(attrs)` (a companion factory like `Base.create`) resolves to
     /// the Kotlin constructor `Base(attrs)`. Empty for object/module emit.
     static CURRENT_CLASS: RefCell<String> = const { RefCell::new(String::new()) };
+    static CLASS_SIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Class hierarchy: simple class name → (parent simple name, instance
     /// member names). Populated by a pre-scan of every runtime + model class
     /// before any model renders, so a subclass can mark `override` on the
@@ -100,12 +100,13 @@ thread_local! {
     /// the safe default.
     static METHOD_PARAMS: RefCell<HashMap<String, HashSet<String>>> =
         RefCell::new(HashMap::default());
-    /// `"Receiver.method"` → positional parameter types (required and
-    /// optional only, in call order). A hash literal passed in one of
+    // A raw constructor result may give no evidence for any type parameter.
+    static CLASS_ARITY: RefCell<HashMap<String, usize>> = RefCell::new(HashMap::default());
+    /// Receiver and method name to RBS parameters. A hash literal passed in one of
     /// those slots is pinned to that `Hash[K, V]` instead of the
     /// blanket `<String, Any?>` — Kotlin maps are invariant, so
     /// `MutableMap<String, Any?>` is not a `MutableMap<String, String?>`.
-    static METHOD_PARAM_TYS: RefCell<HashMap<String, Vec<crate::ty::Ty>>> =
+    static METHOD_PARAM_TYS: RefCell<HashMap<String, Vec<crate::ty::Param>>> =
         RefCell::new(HashMap::default());
     /// Full `var <name>: <T> = <default>` declarations for locals whose
     /// first assignment is inside a nested scope (an `if`/loop/block) yet are
@@ -151,7 +152,9 @@ fn nonnull_read(name: String) -> String {
 /// it names a known instance property — else `None`.
 fn read_prop_name(e: &Expr) -> Option<String> {
     let name = match &*e.node {
-        ExprNode::Ivar { name } => camel(name.as_str()),
+        // An explicit @field always reads storage, even when a sibling
+        // method with that name requires parentheses on a self send.
+        ExprNode::Ivar { name } => return Some(camel(name.as_str())),
         ExprNode::Var { name, .. } => camel(name.as_str()),
         // An accessor read lowers to a zero-arg (implicit-)self send.
         ExprNode::Send { recv, method, args, .. }
@@ -177,13 +180,10 @@ fn nil_test_prop(e: &Expr) -> Option<String> {
     None
 }
 
-/// Collect the props an `if` condition proves non-null in each branch:
-/// `then_nn` (the cond holds) and `else_nn` (it doesn't). Handles
-/// `!prop.nil?` (→ then), `prop.nil?` (→ else), and `&&` of such.
-fn guarded_nonnull(cond: &Expr, then_nn: &mut Vec<String>, else_nn: &mut Vec<String>) {
+fn negated_operand(cond: &Expr) -> Option<&Expr> {
     // Logical-not has two IR shapes: `Send{recv:None, "!", [x]}` and the
     // postfix `Send{recv:Some(x), "!", []}`. Extract the negated operand.
-    let negated = match &*cond.node {
+    match &*cond.node {
         ExprNode::Send { recv: None, method, args, .. }
             if method.as_str() == "!" && args.len() == 1 =>
         {
@@ -195,7 +195,14 @@ fn guarded_nonnull(cond: &Expr, then_nn: &mut Vec<String>, else_nn: &mut Vec<Str
             Some(r)
         }
         _ => None,
-    };
+    }
+}
+
+/// Collect the props an `if` condition proves non-null in each branch:
+/// `then_nn` (the cond holds) and `else_nn` (it doesn't). Handles
+/// `!prop.nil?` (→ then), `prop.nil?` (→ else), and `&&` of such.
+fn guarded_nonnull(cond: &Expr, then_nn: &mut Vec<String>, else_nn: &mut Vec<String>) {
+    let negated = negated_operand(cond);
     if let Some(inner) = negated {
         if let Some(n) = nil_test_prop(inner) {
             then_nn.push(n);
@@ -225,6 +232,11 @@ pub(super) fn hoisted_decls() -> Vec<String> {
 pub(super) fn reset_method_params() {
     METHOD_PARAMS.with(|m| m.borrow_mut().clear());
     METHOD_PARAM_TYS.with(|m| m.borrow_mut().clear());
+    CLASS_ARITY.with(|m| m.borrow_mut().clear());
+}
+
+pub(super) fn register_class_arity(name: &str, arity: usize) {
+    CLASS_ARITY.with(|m| m.borrow_mut().insert(name.to_string(), arity));
 }
 
 /// Register `Receiver.method` → its camelCased parameter names.
@@ -234,31 +246,47 @@ pub(super) fn register_method_params(receiver: &str, method: &str, params: HashS
     });
 }
 
-/// Register positional parameter types for `Receiver.method`. Keyword,
-/// rest, and block params are omitted so index `i` is the i-th
-/// positional argument at the call.
-pub(super) fn register_method_param_tys(receiver: &str, method: &str, tys: Vec<crate::ty::Ty>) {
+pub(super) fn register_method_param_tys(receiver: &str, method: &str, params: &[crate::ty::Param]) {
     METHOD_PARAM_TYS.with(|m| {
-        m.borrow_mut().insert(format!("{receiver}.{}", camel(method)), tys);
+        m.borrow_mut().insert(format!("{receiver}.{}", camel(method)), params.to_vec());
     });
 }
 
-fn method_params_lookup(receiver: &str, method: &str) -> Option<HashSet<String>> {
-    METHOD_PARAMS.with(|m| m.borrow().get(&format!("{receiver}.{}", camel(method))).cloned())
+fn class_side_call(recv: Option<&Expr>) -> bool {
+    match recv.map(|r| &*r.node) {
+        Some(ExprNode::Const { .. }) => true,
+        None | Some(ExprNode::SelfRef) => CLASS_SIDE.with(|c| c.get()),
+        _ => false,
+    }
+}
+
+// Both the keyword names and the storage types must come from the same
+// Ruby method, including self.foo and implicit foo in a companion.
+fn parameter_entry<'a, T>(
+    table: &'a HashMap<String, T>, receiver: &str, method: &str, class_side: bool,
+) -> Option<&'a T> {
+    if class_side && let Some(entry) = table.get(&format!("{receiver}.{}", camel(&format!("self.{method}")))) {
+        return Some(entry);
+    }
+    table.get(&format!("{receiver}.{}", camel(method)))
+}
+
+fn method_params_lookup(receiver: &str, method: &str, class_side: bool) -> Option<HashSet<String>> {
+    METHOD_PARAMS.with(|m| parameter_entry(&m.borrow(), receiver, method, class_side).cloned())
 }
 
 /// Resolve the callee's parameter names for a `recv.method` (or self-send)
 /// call: a `Const` receiver keys directly; a `self`/implicit receiver walks
 /// the current class up its ancestor chain (so a controller's `this.render`
 /// finds `ActionControllerBase.render`). `None` if unregistered.
-fn method_params_for(recv: Option<&Expr>, method: &str) -> Option<HashSet<String>> {
+fn method_params_for(recv: Option<&Expr>, method: &str, class_side: bool) -> Option<HashSet<String>> {
     match recv.map(|r| &*r.node) {
         Some(ExprNode::Const { path }) => {
             let name = type_name(&path.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("::"));
-            method_params_lookup(&name, method)
+            method_params_lookup(&name, method, class_side)
         }
         None | Some(ExprNode::SelfRef) => {
-            method_params_up_chain(CURRENT_CLASS.with(|c| c.borrow().clone()), method)
+            method_params_up_chain(CURRENT_CLASS.with(|c| c.borrow().clone()), method, class_side)
         }
         // Typed value receiver — `@controller.render("err", status:
         // :unprocessable_entity)` in a test body. The annotation names
@@ -269,7 +297,7 @@ fn method_params_for(recv: Option<&Expr>, method: &str) -> Option<HashSet<String
         // framework base's, not the stand-in subclass's.
         _ => match recv.and_then(|r| r.ty.as_ref()) {
             Some(crate::ty::Ty::Class { id, .. }) => {
-                method_params_up_chain(type_name(id.0.as_str()), method)
+                method_params_up_chain(type_name(id.0.as_str()), method, false)
             }
             _ => None,
         },
@@ -278,7 +306,7 @@ fn method_params_for(recv: Option<&Expr>, method: &str) -> Option<HashSet<String
 
 /// Walk `start` up `CLASS_HIERARCHY` looking for a registered parameter
 /// list for `method`. Depth-capped against a malformed cycle.
-fn method_params_up_chain(start: String, method: &str) -> Option<HashSet<String>> {
+fn method_params_up_chain(start: String, method: &str, class_side: bool) -> Option<HashSet<String>> {
     let mut cur = Some(start);
     let mut guard = 0;
     while let Some(c) = cur {
@@ -286,18 +314,12 @@ fn method_params_up_chain(start: String, method: &str) -> Option<HashSet<String>
         if c.is_empty() || guard > 32 {
             break;
         }
-        if let Some(p) = method_params_lookup(&c, method) {
+        if let Some(p) = method_params_lookup(&c, method, class_side) {
             return Some(p);
         }
         cur = CLASS_HIERARCHY.with(|h| h.borrow().get(&c).and_then(|(parent, _)| parent.clone()));
     }
     None
-}
-
-/// True when the resolved callee has every `key` (camelCased) among its
-/// parameters — i.e. a kwargs hash can splat to named args.
-fn kwargs_match_params(recv: Option<&Expr>, method: &str, keys: &[String]) -> bool {
-    method_params_for(recv, method).map(|p| keys.iter().all(|k| p.contains(k))).unwrap_or(false)
 }
 
 /// Register a class's zero-arg instance-method names (camelCased) for the
@@ -610,16 +632,15 @@ pub(super) fn set_return_label(label: Option<&'static str>) {
     RETURN_LABEL.with(|r| *r.borrow_mut() = label);
 }
 
-/// Record whether the method being emitted returns `Unit` (see
-/// `RETURNS_UNIT`).
-pub(super) fn set_returns_unit(b: bool) {
-    RETURNS_UNIT.with(|r| *r.borrow_mut() = b);
+pub(super) fn set_return_ty(ty: Option<&crate::ty::Ty>) {
+    RETURN_TY.with(|r| *r.borrow_mut() = ty.cloned());
 }
 
 /// Reset per-method local-decl tracking and pre-scan the body for
 /// reassignment counts. Called by `library::emit_method` before the body
 /// is rendered.
-pub(super) fn begin_method(body: &Expr) {
+pub(super) fn begin_method(body: &Expr, class_side: bool) {
+    CLASS_SIDE.with(|c| c.set(class_side));
     let mut counts: HashMap<String, usize> = HashMap::default();
     let mut nil_types: HashMap<String, String> = HashMap::default();
     count_assigns(body, &mut counts, &mut nil_types);
@@ -911,6 +932,36 @@ fn indent(s: &str) -> String {
         .join("\n")
 }
 
+/// A Ruby argument typed as Any? cannot be used directly as a Kotlin
+/// Boolean. Only nil and false fail the test, even for zero or empty text.
+fn emit_condition(cond: &Expr) -> String {
+    // Keep the normal expression renderer for entirely typed conditions.
+    fn dynamic(e: &Expr) -> Option<String> {
+        if let Some(inner) = negated_operand(e) {
+            return dynamic(inner).map(|test| format!("!({test})"));
+        }
+        if let ExprNode::BoolOp { op, left, right, .. } = &*e.node {
+            let (l, r) = (dynamic(left), dynamic(right));
+            if l.is_none() && r.is_none() {
+                return None;
+            }
+            let operator = match op { BoolOpKind::And => "&&", BoolOpKind::Or => "||" };
+            let l = l.unwrap_or_else(|| emit_expr(left));
+            let r = r.unwrap_or_else(|| emit_expr(right));
+            return Some(format!("(({l}) {operator} ({r}))"));
+        }
+        if matches!(e.ty, None | Some(crate::ty::Ty::Untyped | crate::ty::Ty::Var { .. }))
+            && matches!(&*e.node, ExprNode::Var { name, .. } if is_param(name.as_str()))
+        {
+            // Calling equals(false) on a Ruby object could run arbitrary user code.
+            let value = emit_expr(e);
+            return Some(format!("({value} != null && ({value} as? Boolean) != false)"));
+        }
+        None
+    }
+    dynamic(cond).unwrap_or_else(|| emit_expr(cond))
+}
+
 fn is_empty_branch(e: &Expr) -> bool {
     matches!(&*e.node, ExprNode::Seq { exprs } if exprs.is_empty())
         || matches!(&*e.node, ExprNode::Lit { value: Literal::Nil })
@@ -924,11 +975,12 @@ fn emit_node(n: &ExprNode, e: &Expr) -> String {
         // field reads through `.get()`.
         ExprNode::Ivar { name } => {
             let n = camel(name.as_str());
+            let shadowed = is_param(name.as_str()) || DECLARED.with_borrow(|names| names.contains(&n));
             let read = if is_object_tl_field(&n) {
-                format!("{n}.get()")
-            } else if is_param(name.as_str()) {
-                // A parameter of the same name (`head(status)` reading
-                // `@status`) shadows the bare property.
+                let owner = if shadowed { "this." } else { "" };
+                format!("{owner}{n}.get()")
+            } else if shadowed {
+                // Both parameters and local declarations shadow the bare property.
                 format!("this.{}", nonnull_read(n))
             } else {
                 nonnull_read(n)
@@ -953,7 +1005,7 @@ fn emit_node(n: &ExprNode, e: &Expr) -> String {
         ExprNode::StringInterp { parts } => emit_string_interp(parts),
         ExprNode::BoolOp { op, left, right, .. } => emit_bool_op(*op, left, right, e),
         ExprNode::Send { recv, method, args, block, .. } => {
-            let rendered = emit_send(recv.as_ref(), method.as_str(), args, block.as_ref());
+            let rendered = emit_send(recv.as_ref(), method.as_str(), args, block.as_ref(), e.ty.as_ref());
             coerce_nullable_finder(rendered, recv.as_ref(), method.as_str(), e.ty.as_ref())
         }
         // `("rtl" if false)` as an argument: Kotlin's `if` expression needs
@@ -963,12 +1015,12 @@ fn emit_node(n: &ExprNode, e: &Expr) -> String {
                 && matches!(&*then_branch.node, ExprNode::Lit { value } if !matches!(value, Literal::Nil))
                 && matches!(e.ty.as_ref(), Some(t) if !matches!(t, crate::ty::Ty::Nil)) =>
         {
-            format!("(if ({}) {} else null)", emit_expr(cond), emit_expr(then_branch))
+            format!("(if ({}) {} else null)", emit_condition(cond), emit_expr(then_branch))
         }
         ExprNode::If { cond, then_branch, else_branch } => {
             emit_if(cond, then_branch, else_branch)
         }
-        ExprNode::Case { scrutinee, arms } => emit_case(scrutinee, arms),
+        ExprNode::Case { scrutinee, arms } => emit_case(scrutinee, arms, emit_expr),
         ExprNode::Seq { exprs } => exprs
             .iter()
             .map(emit_expr)
@@ -982,7 +1034,7 @@ fn emit_node(n: &ExprNode, e: &Expr) -> String {
             // Inside an `init`-block `run {}` wrapper the return is labeled
             // (`return@run`).
             let label = RETURN_LABEL.with(|r| *r.borrow());
-            let nil_in_unit = RETURNS_UNIT.with(|r| *r.borrow())
+            let nil_in_unit = RETURN_TY.with(|r| r.borrow().is_none())
                 && matches!(&*value.node, ExprNode::Lit { value: Literal::Nil });
             if nil_in_unit {
                 return match label {
@@ -990,14 +1042,14 @@ fn emit_node(n: &ExprNode, e: &Expr) -> String {
                     None => "return".to_string(),
                 };
             }
-            let v = emit_expr(value);
+            let v = emit_return_value(value);
             match label {
                 Some(label) => format!("return@{label} {v}"),
                 None => format!("return {v}"),
             }
         }
         ExprNode::While { cond, body, until_form } => {
-            let c = emit_expr(cond);
+            let c = emit_condition(cond);
             let c = if *until_form { format!("!({c})") } else { c };
             format!("while ({c}) {{\n{}\n}}", indent(&emit_expr(body)))
         }
@@ -1247,6 +1299,11 @@ fn escape_str(s: &str) -> String {
 }
 
 fn emit_hash(entries: &[(Expr, Expr)], e: &Expr) -> String {
+    if let Some(ty @ crate::ty::Ty::Hash { .. }) = &e.ty
+        && ty.contains_class_param()
+    {
+        return emit_generic_literal(e, ty);
+    }
     if entries.is_empty() {
         // Untyped/var empty `{}` would be MutableMap<Any?, Any?> and
         // fail Kotlin invariance against String-keyed helper params.
@@ -1332,16 +1389,54 @@ fn emit_hash_inferred(entries: &[(Expr, Expr)]) -> String {
     format!("mutableMapOf({})", pairs.join(", "))
 }
 
-/// Public entry for `wrap_return` (library.rs): render an expression for a
-/// `return`, re-typing a non-empty hash literal so the declared return type
-/// is inferred rather than the literal's heterogeneous `<String, Any?>`.
+/// A return contract applies to each terminal expression, never to a
+/// condition or an intermediate read of the same map.
 pub(super) fn emit_return_value(e: &Expr) -> String {
-    if let ExprNode::Hash { entries, .. } = &*e.node {
-        if !entries.is_empty() {
-            return emit_hash_inferred(entries);
-        }
+    use crate::ty::Ty;
+    if matches!(&*e.node, ExprNode::Send { method, .. } if method.as_str() == "new")
+        && let Some(actual @ Ty::Class { .. }) = &e.ty
+        && let Some(ret) = RETURN_TY.with(|r| r.borrow().clone())
+        && let storage = crate::ty::constructor_storage(actual, Some(&ret))
+        && storage != actual
+    {
+        let mut call = e.clone();
+        call.ty = Some(storage.clone());
+        return emit_expr(&call);
     }
-    emit_expr(e)
+    if matches!(&*e.node, ExprNode::Hash { .. } | ExprNode::Array { .. })
+        && let Some(ty) = RETURN_TY.with(|r| r.borrow().as_ref().filter(|t| t.contains_class_param()).cloned())
+    {
+        return emit_generic_literal(e, &ty);
+    }
+    match &*e.node {
+        // V can itself be nullable. Hash#[] returns nil for a missing key,
+        // whereas getValue throws even for Store<K, String?>.
+        ExprNode::Send { recv: Some(map), method, args, .. }
+            if method.as_str() == "[]" && args.len() == 1
+                && let Some(Ty::Hash { key, value }) = map.ty.as_ref().map(Ty::peel_nilable)
+                && (key.contains_class_param() || value.contains_class_param())
+                && RETURN_TY.with(|r| r.borrow().as_ref() == Some(value.as_ref()))
+                && !kotlin_ty(value).ends_with('?') =>
+        {
+            if matches!(value.as_ref(), Ty::TypeParam { .. }) {
+                format!("{}[{}] as {}", emit_expr(map), emit_expr(&args[0]), kotlin_ty(value))
+            } else {
+                format!("{}.getValue({})", emit_expr(map), emit_expr(&args[0]))
+            }
+        }
+        ExprNode::Seq { exprs } if !exprs.is_empty() => {
+            let (last, prefix) = exprs.split_last().unwrap();
+            let mut lines: Vec<_> = prefix.iter().map(emit_expr).collect();
+            lines.push(emit_return_value(last));
+            lines.join("\n")
+        }
+        ExprNode::If { cond, then_branch, else_branch } => emit_if_return_value(cond, then_branch, else_branch),
+        ExprNode::Case { scrutinee, arms } => emit_case(scrutinee, arms, emit_return_value),
+        ExprNode::Hash { entries, .. } if entries.is_empty() => "mutableMapOf()".to_string(),
+        ExprNode::Hash { entries, .. } => emit_hash_inferred(entries),
+        ExprNode::Array { elements, .. } if elements.is_empty() => "mutableListOf()".to_string(),
+        _ => emit_expr(e),
+    }
 }
 
 /// A value method's tail `If`, as the `return`ed Kotlin `if` expression.
@@ -1350,33 +1445,29 @@ pub(super) fn emit_return_value(e: &Expr) -> String {
 /// arguments so the declared return type drives inference, as a bare
 /// return-position literal does (`c ? { k: true } : {}` would otherwise
 /// type one arm `<String, Any?>` against a `<String, Boolean>` return).
-pub(super) fn emit_if_return_value(cond: &Expr, then_branch: &Expr, else_branch: &Expr) -> String {
-    let c = emit_expr(cond);
+fn emit_if_return_value(cond: &Expr, then_branch: &Expr, else_branch: &Expr) -> String {
+    let c = emit_condition(cond);
     let (mut then_nn, mut else_nn) = (Vec::new(), Vec::new());
     guarded_nonnull(cond, &mut then_nn, &mut else_nn);
-    let then = with_nonnull(&then_nn, || indent(&emit_value_arm(then_branch)));
+    let then = with_nonnull(&then_nn, || indent(&emit_return_value(then_branch)));
     let els = if is_empty_branch(else_branch) {
         indent("null")
     } else {
-        with_nonnull(&else_nn, || indent(&emit_value_arm(else_branch)))
+        with_nonnull(&else_nn, || indent(&emit_return_value(else_branch)))
     };
     format!("if ({c}) {{\n{then}\n}} else {{\n{els}\n}}")
 }
 
-fn emit_value_arm(e: &Expr) -> String {
-    match &*e.node {
-        ExprNode::Hash { entries, .. } if entries.is_empty() => "mutableMapOf()".to_string(),
-        ExprNode::Array { elements, .. } if elements.is_empty() => "mutableListOf()".to_string(),
-        ExprNode::If { cond, then_branch, else_branch } => emit_if_return_value(cond, then_branch, else_branch),
-        _ => emit_return_value(e),
-    }
-}
-
 fn emit_array(elements: &[Expr], e: &Expr) -> String {
+    if let Some(ty @ crate::ty::Ty::Array { .. }) = &e.ty
+        && ty.contains_class_param()
+    {
+        return emit_generic_literal(e, ty);
+    }
     if elements.is_empty() {
         // Use the annotated element type when present, else Any?.
         if let Some(crate::ty::Ty::Array { elem }) = e.ty.as_ref() {
-            return format!("mutableListOf<{}>()", kotlin_ty(elem));
+            return format!("mutableListOf<{}>()", storage_ty(elem));
         }
         return "mutableListOf<Any?>()".to_string();
     }
@@ -1434,7 +1525,7 @@ fn emit_bool_op(op: BoolOpKind, left: &Expr, right: &Expr, e: &Expr) -> String {
 }
 
 fn emit_if(cond: &Expr, then_branch: &Expr, else_branch: &Expr) -> String {
-    let c = emit_expr(cond);
+    let c = emit_condition(cond);
     // Properties the condition proves non-null are read with `!!` in the
     // branch where they hold (Kotlin won't smart-cast a mutable property).
     let (mut then_nn, mut else_nn) = (Vec::new(), Vec::new());
@@ -1465,12 +1556,12 @@ fn with_nonnull<F: FnOnce() -> String>(props: &[String], f: F) -> String {
     out
 }
 
-fn emit_case(scrutinee: &Expr, arms: &[Arm]) -> String {
+fn emit_case(scrutinee: &Expr, arms: &[Arm], render_arm: fn(&Expr) -> String) -> String {
     let s = emit_expr(scrutinee);
     let mut lines = Vec::new();
     let mut has_else = false;
     for arm in arms {
-        let body = emit_expr(&arm.body);
+        let body = render_arm(&arm.body);
         let body_block = if body.contains('\n') {
             format!("{{\n{}\n}}", indent(&body))
         } else {
@@ -1809,6 +1900,7 @@ fn emit_send(
     method: &str,
     args: &[Expr],
     block: Option<&Expr>,
+    result_ty: Option<&crate::ty::Ty>,
 ) -> String {
     if let Some(recv) = crate::emit::shared::fn_call::function_receiver(recv, method, block) {
         let args_s: Vec<String> = args.iter().map(emit_expr).collect();
@@ -1828,11 +1920,58 @@ fn emit_send(
         return format!("!({})", emit_expr(&args[0]));
     }
 
-    // Not each argument rendered as it is: a Range has no Kotlin value here, and the slice paths below read its bounds instead
-    let args_s: Vec<String> = args
-        .iter()
-        .map(|a| if matches!(&*a.node, ExprNode::Range { .. }) { String::new() } else { emit_expr(a) })
-        .collect();
+    // Constructor: `X.new(...)` → `X(...)`. Implicit-self `new(...)` (a
+    // companion factory) resolves to the current class's constructor. But a
+    // view module with an actual `new` method (the `new.html.erb` render,
+    // `Views::Articles.new`) is a method call — keep it, backtick-escaping
+    // the keyword.
+    if method == "new" {
+        // self.class.new inside an instance method uses the same constructor
+        // and keyword parameter table as new inside a companion factory.
+        let recv = recv.filter(|r| !matches!(&*r.node,
+            ExprNode::Send { recv: Some(inner), method, args, .. }
+                if method.as_str() == "class" && args.is_empty() && matches!(&*inner.node, ExprNode::SelfRef)));
+        if let Some(r) = recv && method_params_for(recv, "new", class_side_call(recv)).is_some() {
+            return format!("{}.`new`({})", emit_expr(r), emit_call_args(recv, "new", args, None));
+        }
+        let cls = match recv {
+            Some(r) if !matches!(&*r.node, ExprNode::SelfRef) => emit_expr(r),
+            _ => CURRENT_CLASS.with(|c| c.borrow().clone()),
+        };
+        if !cls.is_empty() {
+            use crate::ty::Ty;
+            // Kotlin cannot infer constructor parameters from a later call.
+            let arity = CLASS_ARITY.with(|m| m.borrow().get(&cls).copied());
+            let types = match (arity, result_ty) {
+                (Some(n), Some(Ty::Class { args, .. })) if n == args.len() => {
+                    // Singleton and wide tuples use List<Any?>, so a
+                    // subsequent call cannot recover their type parameters.
+                    let erased = METHOD_PARAM_TYS.with(|m| {
+                        parameter_entry(&m.borrow(), &cls, "initialize", false).is_some_and(|params| {
+                            params.iter().any(|p| p.ty.find_type(&|t| matches!(t,
+                                Ty::Tuple { elems } if !matches!(elems.len(), 2 | 3) && t.contains_class_param()
+                            )).is_some())
+                        })
+                    });
+                    if erased || args.iter().any(|t| matches!(t, Ty::Untyped)) {
+                        format!("<{}>", args.iter().map(storage_ty).collect::<Vec<_>>().join(", "))
+                    } else { String::new() }
+                }
+                (Some(n), _) if !matches!(result_ty, Some(Ty::SelfInstance)) =>
+                    format!("<{}>", vec!["Any?"; n].join(", ")),
+                _ => String::new(),
+            };
+            let params = emit_call_args(recv, "initialize", args, Some(result_ty.unwrap_or(&Ty::Untyped)));
+            return format!("{cls}{types}({params})");
+        }
+    }
+
+    // Ordinary calls use emit_call_args below. An eager preview would
+    // register locals before their actual declaration in a typed argument.
+    let args_s = std::cell::LazyCell::new(|| args.iter().map(|a| match &*a.node {
+        ExprNode::Range { .. } => String::new(), // slice paths read the bounds
+        _ => emit_expr(a),
+    }).collect::<Vec<_>>());
 
     // `self.class.METHOD(...)` → unqualified `METHOD(...)`. Ruby's
     // `self.class` reflection has no Kotlin analog, but a per-model class
@@ -1845,6 +1984,11 @@ fn emit_send(
                 && a2.is_empty()
                 && matches!(&*inner.node, ExprNode::SelfRef)
             {
+                // An instance method can shadow its companion counterpart.
+                let class = CURRENT_CLASS.with(|c| c.borrow().clone());
+                if CLASS_ARITY.with(|m| m.borrow().contains_key(&class)) {
+                    return format!("{class}.{}({})", camel(method), args_s.join(", "));
+                }
                 return format!("{}({})", camel(method), args_s.join(", "));
             }
         }
@@ -1902,25 +2046,6 @@ fn emit_send(
                 }
                 _ => {}
             }
-        }
-    }
-
-    // Constructor: `X.new(...)` → `X(...)`. Implicit-self `new(...)` (a
-    // companion factory) resolves to the current class's constructor. But a
-    // view module with an actual `new` method (the `new.html.erb` render,
-    // `Views::Articles.new`) is a method call — keep it, backtick-escaping
-    // the keyword.
-    if method == "new" {
-        let is_method = method_params_for(recv, "new").is_some();
-        if let Some(r) = recv {
-            if is_method {
-                return format!("{}.`new`({})", emit_expr(r), emit_call_args(recv, "new", args));
-            }
-            return format!("{}({})", emit_expr(r), args_s.join(", "));
-        }
-        let cls = CURRENT_CLASS.with(|c| c.borrow().clone());
-        if !cls.is_empty() {
-            return format!("{cls}({})", args_s.join(", "));
         }
     }
 
@@ -2112,6 +2237,30 @@ fn emit_send(
                 if let ExprNode::Range { begin, end, exclusive } = &*args[0].node {
                     return emit_slice_range(&rs, begin.as_ref(), end.as_ref(), *exclusive);
                 }
+                let field = match &*r.node {
+                    ExprNode::Ivar { name } => instance_prop_ty(name.as_str()),
+                    _ => None,
+                };
+                if let Some((selection, elems)) = field.as_ref().or(r.ty.as_ref()).and_then(|ty| ty.tuple_index(&args[0])) {
+                    use crate::ty::TupleIndex;
+                    // Kotlin cannot smart-cast a mutable property after a nil guard.
+                    let rs = if field.as_ref().is_some_and(|ty| ty != ty.peel_nilable()) { format!("({rs})!!") } else { rs };
+                    let read = |base: &str, at: usize| match elems.len() {
+                        2 | 3 => format!("{base}.{}", ["first", "second", "third"][at]),
+                        _ => format!("({base}[{at}] as {})", storage_ty(&elems[at])),
+                    };
+                    return match selection {
+                        TupleIndex::Field(at) => read(&format!("({rs})"), at),
+                        TupleIndex::Missing => format!("({rs}).let {{ null }}"),
+                        TupleIndex::Dynamic => {
+                            let arms = (0..elems.len()).map(|i| {
+                                let neg = elems.len() - i;
+                                format!("{i}L, -{neg}L -> {}", read("__rhTuple", i))
+                            }).collect::<Vec<_>>().join("; ");
+                            format!("({rs}).let {{ __rhTuple -> when ({}) {{ {arms}; else -> null }} }}", args_s[0])
+                        }
+                    };
+                }
                 // List/Array index needs an Int (indices are `Long`).
                 if recv_is_array(r) {
                     return format!("{rs}[({}).toInt()]", args_s[0]);
@@ -2181,7 +2330,7 @@ fn emit_send(
         // `Hash#merge(other)` → a new map (`+` yields a read-only Map; the
         // runtime treats it mutably, so re-wrap). Used by the form/link
         // helpers (`{href: …}.merge(opts)`).
-        if method == "merge" {
+        if method == "merge" && method_params_for(recv, method, class_side_call(recv)).is_none() {
             return format!("({} + {}).toMutableMap()", emit_expr(r), args_s[0]);
         }
     }
@@ -2411,7 +2560,7 @@ fn emit_send(
     // arguments (`truncate(body, length = 100)`) when the callee is known to
     // have matching named params; otherwise it stays a map literal.
     let name = camel(method);
-    let call_args = emit_call_args(recv, method, args);
+    let call_args = emit_call_args(recv, method, args, None);
     match recv {
         Some(r) => format!("{}.{name}({call_args})", crate::emit::shared::core_calls::infix_receiver(r, emit_expr(r))),
         None => format!("{name}({call_args})"),
@@ -2425,7 +2574,13 @@ fn emit_send(
 /// params; otherwise (Map-param callees like `Broadcasts.append`, or
 /// unregistered receivers) the hash stays a map literal. The `kwargs` flag
 /// is set by ingest, so it never misfires on a sym-keyed map arg.
-fn emit_call_args(recv: Option<&Expr>, method: &str, args: &[Expr]) -> String {
+fn emit_call_args(recv: Option<&Expr>, method: &str, args: &[Expr], constructed: Option<&crate::ty::Ty>) -> String {
+    // Constructor inference has already unified all arguments. A single
+    // literal such as [nil] may not constrain the element type on its own.
+    // X.new uses instance initialize, even if X.initialize also exists.
+    let class_side = constructed.is_none() && class_side_call(recv);
+    let receiver_ty = constructed.or_else(|| recv.and_then(|r| r.ty.as_ref()));
+    let argument = |slot, arg: &Expr| emit_argument(recv, method, class_side, slot, arg, receiver_ty);
     if let (head, Some(entries)) = crate::emit::shared::args::split_trailing_kwargs(args) {
         if !entries.is_empty() {
             let keys: Option<Vec<String>> = entries
@@ -2438,14 +2593,14 @@ fn emit_call_args(recv: Option<&Expr>, method: &str, args: &[Expr]) -> String {
                 })
                 .collect();
             if let Some(keys) = keys {
-                if kwargs_match_params(recv, method, &keys) {
+                if method_params_for(recv, method, class_side).is_some_and(|p| keys.iter().all(|k| p.contains(k))) {
                     let mut parts: Vec<String> = head
                         .iter()
                         .enumerate()
-                        .map(|(i, a)| emit_positional_arg(recv, method, i, a))
+                        .map(|(i, a)| argument(ArgSlot::Positional(i), a))
                         .collect();
                     for (k, (_, v)) in keys.iter().zip(entries.iter()) {
-                        parts.push(format!("{k} = {}", emit_expr(v)));
+                        parts.push(format!("{k} = {}", argument(ArgSlot::Keyword(k), v)));
                     }
                     return parts.join(", ");
                 }
@@ -2454,30 +2609,115 @@ fn emit_call_args(recv: Option<&Expr>, method: &str, args: &[Expr]) -> String {
     }
     args.iter()
         .enumerate()
-        .map(|(i, a)| emit_positional_arg(recv, method, i, a))
+        .map(|(i, a)| argument(ArgSlot::Positional(i), a))
         .collect::<Vec<_>>()
         .join(", ")
 }
 
-/// A positional argument. A non-kwargs hash literal whose callee
-/// parameter is a concrete `Hash[K, V]` is built as that Kotlin map
-/// type. Everywhere else the argument emits as itself, so mixed maps
-/// keep the `<String, Any?>` pin.
-fn emit_positional_arg(recv: Option<&Expr>, method: &str, index: usize, arg: &Expr) -> String {
-    if let ExprNode::Hash { entries, kwargs: false } = &*arg.node {
-        if let Some(ty) = method_positional_param_ty(recv, method, index) {
-            if let Some(pinned) = try_emit_pinned_hash(entries, &ty) {
-                return pinned;
+enum ArgSlot<'a> {
+    Positional(usize),
+    Keyword(&'a str),
+}
+
+fn emit_argument(
+    recv: Option<&Expr>, method: &str, class_side: bool, slot: ArgSlot<'_>, arg: &Expr, receiver_ty: Option<&crate::ty::Ty>,
+) -> String {
+    if let Some(ty) = method_param_ty(recv, method, class_side, &slot)
+        && (matches!(&*arg.node, ExprNode::Hash { .. } | ExprNode::Array { .. })
+            || ty.tuple_branches(arg).is_some() || ty.tuple_sequence(arg).is_some() || ty.accepts_tuple_union(arg)
+            || matches!(arg.ty.as_ref().map(crate::ty::Ty::peel_nilable),
+                Some(crate::ty::Ty::Tuple { .. } | crate::ty::Ty::Array { .. } | crate::ty::Ty::Hash { .. })))
+    {
+        if ty.contains_class_param() {
+            if let Some(receiver @ crate::ty::Ty::Class { id, args }) = receiver_ty
+                && !args.is_empty() && ty.class_binder(id).is_some()
+            {
+                return emit_generic_literal(arg, &ty.subst_self(receiver));
             }
+            if method == "initialize"
+                && let Some(storage) = ty.argument_storage_type(arg)
+            {
+                return emit_generic_literal(arg, &storage);
+            }
+        }
+        if matches!(slot, ArgSlot::Positional(_))
+            && let ExprNode::Hash { entries, kwargs: false } = &*arg.node
+            && let Some(pinned) = try_emit_pinned_hash(entries, &ty)
+        {
+            return pinned;
         }
     }
     emit_expr(arg)
 }
 
-fn method_positional_param_ty(
+/// A generic constructor infers its invariant mutable containers from
+/// the argument. Pin nested literals to the same storage types as the IR.
+fn emit_generic_literal(arg: &Expr, ty: &crate::ty::Ty) -> String {
+    use crate::ty::Ty;
+    if let Some((last, prefix)) = ty.tuple_sequence(arg) {
+        let outer = DECLARED.with(|d| d.borrow().clone());
+        let stmts = prefix.iter().map(|e| format!("{}; ", emit_expr(e))).collect::<String>();
+        let value = emit_generic_literal(last, ty);
+        DECLARED.with(|d| *d.borrow_mut() = outer);
+        return format!("run {{ {stmts}{value} }}");
+    }
+    if let Some((cond, yes, no)) = ty.tuple_branches(arg) {
+        let (mut then_nn, mut else_nn) = (Vec::new(), Vec::new());
+        guarded_nonnull(cond, &mut then_nn, &mut else_nn);
+        let yes = with_nonnull(&then_nn, || emit_generic_literal(yes, ty));
+        let no = with_nonnull(&else_nn, || emit_generic_literal(no, ty));
+        let test = emit_expr(cond);
+        let test = match cond.ty.as_ref() {
+            Some(Ty::Bool) => test,
+            Some(t) if matches!(t.peel_nilable(), Ty::Bool) => format!("({test}) == true"),
+            Some(t) if !t.contains_class_param() && !crate::emit::shared::truth::ty_may_be_false(Some(t)) =>
+                format!("({test}) != null"),
+            _ => format!("when ({test} as Any?) {{ null, false -> false; else -> true }}"),
+        };
+        return format!("if ({test}) {{ {yes} }} else {{ {no} }}");
+    }
+    // Pair and Triple are covariant but mutable collection fields
+    // are invariant. Preserve the Ruby collection's identity on widening.
+    let widened = !matches!(&*arg.node, ExprNode::Array { .. } | ExprNode::Hash { .. })
+        && arg.ty.as_ref().is_some_and(|actual| actual.peel_nilable() != ty.peel_nilable())
+        && ty.find_type(&|t| matches!(t, Ty::Array { .. } | Ty::Hash { .. })).is_some();
+    // Union values can come from an array literal (List) or an already
+    // typed tuple. Evaluate once and restore the target tuple representation.
+    if ty.accepts_tuple_union(arg) && let Ty::Tuple { elems } = ty.peel_nilable()
+        && matches!(elems.len(), 2 | 3)
+    {
+        let tuple = if elems.len() == 2 { "Pair(it[0], it[1])" } else { "Triple(it[0], it[1], it[2])" };
+        return format!("(({}).let {{ if (it is List<*>) {tuple} else it }} as {})",
+            emit_expr(arg), storage_ty(ty));
+    }
+    if widened || ty.accepts_tuple_union(arg) {
+        return format!("({} as {})", emit_expr(arg), storage_ty(ty));
+    }
+    if let Some(pairs) = ty.tuple_literal(arg) {
+        let ctor = match pairs.len() { 2 => "Pair", 3 => "Triple", _ => "listOf" };
+        let items = pairs.map(|(ty, item)| emit_generic_literal(item, ty)).collect::<Vec<_>>();
+        return format!("{ctor}({})", items.join(", "));
+    }
+    match (&*arg.node, ty.peel_nilable()) {
+        (ExprNode::Hash { entries, .. }, Ty::Hash { key, value }) => {
+            let pairs = entries.iter().map(|(k, v)| {
+                format!("{} to {}", emit_generic_literal(k, key), emit_generic_literal(v, value))
+            }).collect::<Vec<_>>();
+            format!("mutableMapOf<{}, {}>({})", storage_ty(key), storage_ty(value), pairs.join(", "))
+        }
+        (ExprNode::Array { elements, .. }, Ty::Array { elem }) => {
+            let items = elements.iter().map(|e| emit_generic_literal(e, elem)).collect::<Vec<_>>();
+            format!("mutableListOf<{}>({})", storage_ty(elem), items.join(", "))
+        }
+        _ => emit_expr(arg),
+    }
+}
+
+fn method_param_ty(
     recv: Option<&Expr>,
     method: &str,
-    index: usize,
+    class_side: bool,
+    slot: &ArgSlot<'_>,
 ) -> Option<crate::ty::Ty> {
     let start = match recv.map(|r| &*r.node) {
         Some(ExprNode::Const { path }) => {
@@ -2497,9 +2737,17 @@ fn method_positional_param_ty(
             break;
         }
         let found = METHOD_PARAM_TYS.with(|m| {
-            m.borrow()
-                .get(&format!("{c}.{}", camel(method)))
-                .and_then(|tys| tys.get(index).cloned())
+            parameter_entry(&m.borrow(), &c, method, class_side)
+                .and_then(|params| {
+                    use crate::ty::ParamKind;
+                    match slot {
+                        ArgSlot::Keyword(name) => params.iter().find(|p|
+                            matches!(p.kind, ParamKind::Keyword { .. }) && camel(p.name.as_str()) == *name),
+                        ArgSlot::Positional(i) => params.iter().filter(|p|
+                            matches!(p.kind, ParamKind::Required | ParamKind::Optional)).nth(*i),
+                    }
+                })
+                .map(|p| (*p.ty).clone())
         });
         if found.is_some() {
             return found;
@@ -2641,9 +2889,13 @@ mod equal_and_hash_pin_tests {
         register_method_param_tys(
             "HeaderStore",
             "merge!",
-            vec![Ty::Hash {
-                key: std::sync::Arc::new(Ty::Str),
-                value: std::sync::Arc::new(Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() }),
+            &[crate::ty::Param {
+                name: Symbol::from("headers"),
+                kind: crate::ty::ParamKind::Required,
+                ty: Ty::Hash {
+                    key: std::sync::Arc::new(Ty::Str),
+                    value: std::sync::Arc::new(Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() }),
+                }.into(),
             }],
         );
         let mut recv = var("headers");

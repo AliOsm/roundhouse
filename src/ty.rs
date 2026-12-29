@@ -12,6 +12,15 @@
 //! absorbed by unions so a raising branch doesn't widen the type.
 
 mod generics;
+pub(crate) use generics::constructor_storage;
+
+/// Ruby tuple reads distinguish a known miss from a runtime choice.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TupleIndex {
+    Field(usize),
+    Missing,
+    Dynamic,
+}
 
 use indexmap::IndexMap;
 use crate::shared::Shared;
@@ -29,7 +38,8 @@ pub struct ClassParams {
     pub names: Vec<Symbol>,
     /// Nominal RBS bounds, in declaration order. A bound supplies method
     /// lookup inside a generic body without replacing its result parameter.
-    #[serde(default)]
+    /// Empty for unbounded classes, including previously serialized binders.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub upper_bounds: Vec<Option<ClassId>>,
 }
 
@@ -180,9 +190,9 @@ impl Ty {
             Ty::TypeParam { binder, index } => {
                 if let Ty::Class { id, args } = with
                     && id == &binder.owner
-                    && let Some(arg) = args.get(*index)
                 {
-                    return arg.clone();
+                    // A raw receiver has no type argument to expose to its caller.
+                    return args.get(*index).cloned().unwrap_or(Ty::Untyped);
                 }
                 self.clone()
             }

@@ -14,7 +14,7 @@ pub const CALLBACK_BLOCK: &str = "_enqueue_callback_";
 
 pub(super) fn drop_callback_methods(app: &mut App) {
     for lc in app.library_classes.iter_mut() {
-        lc.methods.retain(|m| m.name.as_str() != CALLBACK_RUNNER && !m.name.as_str().starts_with(CALLBACK_BLOCK));
+        lc.retain_methods(|m| m.name.as_str() != CALLBACK_RUNNER && !m.name.as_str().starts_with(CALLBACK_BLOCK));
     }
 }
 
@@ -23,7 +23,7 @@ fn has_callbacks(app: &App, lc: &LibraryClass) -> bool {
 }
 
 fn runs_callbacks(lc: &LibraryClass) -> bool {
-    lc.methods.iter().any(|m| m.name.as_str() == CALLBACK_RUNNER)
+    lc.methods().any(|m| m.name.as_str() == CALLBACK_RUNNER)
 }
 
 fn names_job(ty: &Ty, jobs: &BTreeSet<String>) -> bool {
@@ -68,7 +68,7 @@ fn enqueue_sends(app: &App, jobs: &BTreeSet<String>) -> Vec<Span> {
         e.node.for_each_child(&mut |c| walk(c, in_job, app_defines, jobs, out));
     }
     let defines = |m: &MethodDef| m.name.as_str() == "enqueue";
-    let app_defines = app.library_classes.iter().any(|lc| lc.methods.iter().any(defines))
+    let app_defines = app.library_classes.iter().any(|lc| lc.methods().any(defines))
         || app.models.iter().any(|m| m.methods().any(defines));
     let mut out = Vec::new();
     each_body(app, &mut |owner, body| {
@@ -105,7 +105,7 @@ fn own_initialize(app: &App, job: &str) -> bool {
     app.library_classes.iter().filter(|lc| lc.name.0.as_str() == job).any(|lc| {
         ancestry(app, lc)
             .iter()
-            .any(|c| c.methods.iter().any(|m| m.name.as_str() == "initialize" && m.receiver == MethodReceiver::Instance))
+            .any(|c| c.methods().any(|m| m.name.as_str() == "initialize" && m.receiver == MethodReceiver::Instance))
     })
 }
 
@@ -236,7 +236,7 @@ pub(super) fn routed(lc: &LibraryClass) -> bool {
         e.node.for_each_child(&mut |c| hit = hit || builds(c));
         hit
     }
-    lc.methods.iter().any(|m| m.receiver == MethodReceiver::Class && m.name.as_str() == "perform_later" && builds(&m.body))
+    lc.methods().any(|m| m.receiver == MethodReceiver::Class && m.name.as_str() == "perform_later" && builds(&m.body))
 }
 
 // Not the class-side enqueue `job_class_side` wrote: the callbacks run on a job object.
@@ -245,7 +245,7 @@ pub(super) fn route_through_callbacks(lcs: &mut [LibraryClass], app: &App) {
         if !runs_enqueue_callbacks(app, lc) {
             continue;
         }
-        for m in lc.methods.iter_mut().filter(|m| m.receiver == MethodReceiver::Class) {
+        for m in lc.methods_mut().filter(|m| m.receiver == MethodReceiver::Class) {
             let lead = match m.name.as_str() {
                 "perform_later" => 0,
                 "perform_later_with" => 2,
@@ -331,7 +331,7 @@ pub fn registry_source(app: &App) -> String {
         if let Some(own) = job_adapter(app, &p.job) {
             adapters.push((p.job.clone(), ruby_str(&own)));
         }
-        if lc.is_some_and(|lc| lc.methods.iter().any(|m| {
+        if lc.is_some_and(|lc| lc.methods().any(|m| {
             m.receiver == MethodReceiver::Instance && m.name.as_str() == "perform" && m.params.iter().any(|q| q.keyword)
         })) {
             keywords.push((p.job.clone(), "true".to_string()));

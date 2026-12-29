@@ -74,8 +74,7 @@ pub(super) fn carry(
         // the stale earlier hook would mix a module in where Rails does
         // not.
         let Some(method) = lc
-            .methods
-            .iter()
+            .methods()
             .filter(|m| m.receiver == MethodReceiver::Class && m.name.as_str() == "included")
             .next_back()
         else {

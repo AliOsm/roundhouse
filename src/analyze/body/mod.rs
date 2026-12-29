@@ -263,6 +263,35 @@ pub struct Ctx {
     pub super_method: Option<(ClassId, Symbol, bool)>,
 }
 
+impl Ctx {
+    /// Runtime files and application libraries share receiver and argument binding.
+    pub(crate) fn library_method(
+        owner: &ClassId,
+        binder: Option<&std::sync::Arc<crate::ty::ClassParams>>,
+        m: &crate::dialect::MethodDef,
+        ivars: &HashMap<Symbol, Ty>,
+    ) -> Self {
+        let mut ctx = Self::default();
+        ctx.annotate_self_dispatch = true;
+        ctx.ivar_bindings = ivars.clone();
+        ctx.self_ty = Some(Ty::Class { id: owner.clone(), args: Default::default() });
+        if let Some(binder) = binder {
+            ctx.class_side = m.receiver == crate::dialect::MethodReceiver::Class;
+            ctx.instance_body = !ctx.class_side;
+            ctx.super_method = Some((owner.clone(), m.name.clone(), ctx.class_side));
+            if ctx.instance_body {
+                ctx.self_ty = Some(binder.instance_type());
+            }
+        }
+        if let Some(Ty::Fn(sig)) = &m.signature {
+            for (p, t) in m.params.iter().zip(&sig.params) {
+                ctx.local_bindings.insert(p.name.clone(), (*t.ty).clone());
+            }
+        }
+        ctx
+    }
+}
+
 /// User-class dispatch data: table name (if any), instance shape,
 /// class/instance method tables. Built by [`super::Analyzer`] from
 /// Rails schema + conventions; the body-typer reads it.
@@ -362,6 +391,13 @@ pub struct ClassInfo {
     pub delegating_class_methods: crate::det::HashSet<Symbol>,
     /// Source instance overrides that still reach an inherited implementation.
     pub delegating_instance_methods: crate::det::HashSet<Symbol>,
+    /// Instance methods whose signature still carries an ingest-flattened keyword
+    /// parameter (`Param::from_keyword`), so `normalize_trailing_kwargs` must
+    /// not rewrite trailing `k: v` calls into a positional Hash literal.
+    pub from_keyword_instance_methods: crate::det::HashSet<Symbol>,
+    /// Class methods whose signature still carries an ingest-flattened keyword
+    /// parameter (`Param::from_keyword`).
+    pub from_keyword_class_methods: crate::det::HashSet<Symbol>,
     /// Source supplies an initializer body without delegating to `super`.
     pub implements_initializer: bool,
     /// Which of `class_methods` had their return type inferred FROM a
@@ -476,6 +512,11 @@ pub struct ClassInfo {
     /// lookup (the lexical scope, then the ancestors), never by its last
     /// segment alone.
     pub app_declared: bool,
+    /// Declared inside a test file or test support file (`TestModule::inner_classes`),
+    /// such as a `Struct.new(...)` or `Data.define(...)` helper class. Kept distinct
+    /// from `app_declared` so `respond_to?` folding still treats test classes as open,
+    /// while constant resolution recognizes them as defined classes.
+    pub test_declared: bool,
     pub positional_struct: bool,
     pub keyword_struct: bool,
 }
@@ -2656,7 +2697,7 @@ impl<'a> BodyTyper<'a> {
                         match value {
                             Some(ty) => ty,
                             // Not left unknown: ingest turned `Result = Struct.new(…)` into the class it defines.
-                            None if self.classes().get(&id).is_some_and(|c| c.app_declared) => {
+                            None if self.classes().get(&id).is_some_and(|c| c.app_declared || c.test_declared) => {
                                 expr.decisions |= crate::expr::RESOLVED_CLASS_REF;
                                 Ty::Class { id, args: vec![].into() }
                             }
@@ -3594,6 +3635,20 @@ impl<'a> BodyTyper<'a> {
                 // itself stays `SelfInstance`, so the method still answers
                 // the receiving class.
                 let recv_ty = match (recv_ty, &ctx.self_ty) {
+                    // In new(...).foo, the constructor is an intermediate
+                    // receiver even in an untyped method. Bind its arguments
+                    // here without changing a factory returning new directly.
+                    (Some(Ty::SelfInstance), Some(Ty::Class { id, .. }))
+                        if ctx.class_side
+                            && let Some(r) = recv.as_mut()
+                            && let ExprNode::Send { recv: target, method, args, .. } = &*r.node
+                            && method.as_str() == "new"
+                            && target.as_ref().is_none_or(|t| matches!(&*t.node, ExprNode::SelfRef))
+                            && let Some(applied) = self.generic_instance_type(id, args) =>
+                    {
+                        r.ty = Some(applied.clone());
+                        Some(applied)
+                    }
                     (Some(t), Some(self_ty @ Ty::Class { .. })) if ctx.class_side => {
                         Some(t.subst_self(self_ty))
                     }
@@ -3653,6 +3708,19 @@ impl<'a> BodyTyper<'a> {
                 {
                     for a in args.iter_mut() {
                         self.analyze_expr(a, ctx);
+                    }
+                    // A concrete method can use new(...) as an intermediate
+                    // receiver too (new(42).value). Keep inferred factories
+                    // and RBS `instance` late-bound for subclass dispatch.
+                    if method.as_str() == "new"
+                        && let Some((owner, name, true)) = &ctx.super_method
+                        && let Some(Ty::Class { id, args: params }) = &recv_ty
+                        && id == owner && params.is_empty()
+                        && let Some(Ty::Fn(sig)) = self.classes().get(id).and_then(|c| c.class_methods.get(name))
+                        && !matches!(sig.ret.as_ref(), Ty::SelfInstance | Ty::Untyped | Ty::Var { .. })
+                        && let Some(applied) = self.generic_instance_type(id, args)
+                    {
+                        return applied;
                     }
                     return Ty::SelfInstance;
                 }
@@ -4236,6 +4304,31 @@ impl<'a> BodyTyper<'a> {
                     }
                 {
                     return ty.clone();
+                }
+                // Not the plain "unknown method", which another arm may answer: the rows' updates are lowered to attribute writes, past the model's own.
+                if self.inquirers.is_some()
+                    && block.is_none()
+                    && let Some(Ty::Relation { of }) = recv_ty.as_ref()
+                    && matches!(method.as_str(), "update" | "update!")
+                {
+                    const OWN: &str = "update on a relation";
+                    if matches!(crate::expr::ExprCold::diagnostic(&expr.cold), Some(crate::diagnostic::DiagnosticKind::Unsupported { construct, .. }) if construct.as_str() == OWN) {
+                        crate::expr::ExprCold::set_diagnostic(&mut expr.cold, None);
+                    }
+                    let why = if self.defines_update(of, 0) {
+                        Some("which defines its own")
+                    } else if crate::lower::relation_update::attributes(method, args).is_none() {
+                        Some("given something else than attributes written out under Symbol keys")
+                    } else {
+                        None
+                    };
+                    if let Some(why) = why {
+                        crate::expr::ExprCold::set_diagnostic(&mut expr.cold, Some(crate::diagnostic::DiagnosticKind::Unsupported {
+                            target: None,
+                            construct: Symbol::from(OWN),
+                            detail: format!("`{}` on a relation of `{}`, {why}", method.as_str(), of.0.as_str()),
+                        }));
+                    }
                 }
                 if let (Some(receiver), Some(materialized)) = (recv.as_ref(), self.materialized_associations)
                     && let Some(columns) = super::assoc_pluck::reader_columns(receiver, method, args, block.as_ref(), materialized)
@@ -5899,9 +5992,17 @@ impl<'a> BodyTyper<'a> {
                 // Exprs + walk value. Short-circuit-aware type
                 // narrowing (suppressing the union-widen on `||=` when
                 // the target is already non-Option) is a follow-on;
-                // for now the analyzer treats the result as the value
-                // expression's type, which matches naive desugar.
+                // most operators still use the right operand as a fallback.
                 let value_ty = self.analyze_expr(value, ctx);
+                // A Float counter remains Float after e.g. n -= 1. Its
+                // binding must survive the loop even with an Integer step.
+                if let LValue::Var { name, .. } = &*target
+                    && matches!(value_ty, Ty::Int)
+                    && matches!(op.binary_op(), Some("+" | "-" | "*" | "/"))
+                    && matches!(ctx.local_bindings.get(name), Some(Ty::Float))
+                {
+                    return Ty::Float;
+                }
                 // `@x ||= {}` answers `@x` whenever it is set, so it is the
                 // slot's container, as `x || {}` is (the BoolOp arm): a
                 // memoizing reader `def _kinds = @kinds ||= {}` reads the
@@ -10029,6 +10130,21 @@ impl BodyTyper<'_> {
             next = class.parent.as_ref();
         }
         false
+    }
+
+    fn generic_instance_type(&self, id: &crate::ident::ClassId, args: &[Expr]) -> Option<Ty> {
+        let methods = &self.classes().get(id)?.instance_methods;
+        let init = methods.get(&Symbol::from("initialize"))?;
+        if let Some(ty) = init.constructed_type(id, args) {
+            return Some(ty);
+        }
+        // Concrete initializer arguments supply no evidence for T. Recover
+        // the binder from a sibling, but never mask a failed generic match.
+        if !matches!(init, Ty::Fn(_)) || init.contains_class_param() {
+            return None;
+        }
+        let binder = methods.values().find_map(|sig| sig.class_binder(id))?;
+        Some(Ty::Class { id: id.clone(), args: vec![Ty::Untyped; binder.names.len()].into() })
     }
 
     fn has_declared_constructor(&self, ty: Option<&Ty>) -> bool {

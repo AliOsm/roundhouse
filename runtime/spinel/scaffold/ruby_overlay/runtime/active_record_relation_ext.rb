@@ -476,7 +476,7 @@ module ActiveRecord
       merged = merged.merge(attrs) if attrs.is_a?(Hash)
       rec = @model.new(merged)
       yield(rec) if block_given?
-      rec
+      add_in_list(rec)
     end
 
     def extending(*modules, &block)
@@ -560,13 +560,7 @@ module ActiveRecord
       raw_projections.each_with_index do |col_sql, index|
         projections << (unambiguous ? col_sql : "#{col_sql} AS v#{index}")
       end
-      prior = @select_sql
-      sql = begin
-        @select_sql = projections.join(", ")
-        bound_sql
-      ensure
-        @select_sql = prior
-      end
+      sql = projected_sql(projections.join(", "), @distinct, @orders)
       decoders = columns.each_with_index.map do |col, idx|
         row_key = unambiguous ? plain_keys[idx] : "v#{idx}"
         _cruby_build_pluck_decoder(col, row_key)
@@ -645,7 +639,7 @@ module ActiveRecord
             target_model.respond_to?(:_rh_decode_plucked_as_written) &&
             target_model.method(:decode_plucked) == target_model.method(:_rh_decode_plucked_as_written)
         !target_col.nil? && target_model._rh_decode_plucked_cols.key?(target_col)
-      elsif !allow_probe || col_type == :json || col_type == :jsonb ||
+      elsif !allow_probe || col_type == :json || col_type == :jsonb || col_type == :hstore ||
             (target_model.respond_to?(:schema_json_coder_columns) && target_model.schema_json_coder_columns.include?(target_col))
         true
       else
@@ -754,13 +748,7 @@ module ActiveRecord
           expected += 1
         end
       end
-      prior = @select_sql
-      sql = begin
-        @select_sql = projections.join(", ")
-        bound_sql
-      ensure
-        @select_sql = prior
-      end
+      sql = projected_sql(projections.join(", "), @distinct, @orders)
       rows, stmt_cols, types = Db._fetch_rows_with_meta(sql)
       return [] if rows.empty?
       ncols = stmt_cols.length
@@ -1710,6 +1698,13 @@ module ActiveRecord
         return conditions.map { |c| _create_through_assoc(c, bang, &block) }
       end
       refuse_unsaved_owner
+      # Not `build`, whose record is added before it is saved: the save runs this association's callbacks around itself.
+      if @__assoc_owner && @__assoc_name && @__assoc_owner.respond_to?(:"__own_#{@__assoc_name}")
+        rec = @__assoc_owner.public_send(:"__own_#{@__assoc_name}", @model.new(scope_attributes.merge(conditions || {})))
+        yield rec if block
+        save_in_list(rec, bang)
+        return rec
+      end
       rec = build(conditions, &block)
       saved = false
       rec.instance_variable_set(:@__rh_creating_through_assoc, [@__assoc_owner, @__assoc_name]) if @__assoc_owner && @__assoc_name
@@ -2099,9 +2094,10 @@ module ActiveRecord
   module PreloaderBatch
     # `query` is the relation the root records come from, which an eager
     # load among their specs asks for its rows.
-    def self.run(root_model, root_records, root_specs, query = nil)
+    def self.run(root_model, root_records, root_specs, query = nil, unique_roots: false)
       return nil if root_records.nil? || root_records.empty? || root_specs.nil? || root_specs.empty?
       frontier = [[root_model, root_records, root_specs]]
+      is_root = true
       until frontier.empty?
         by_model = {}
         frontier.each do |entry|
@@ -2146,10 +2142,11 @@ module ActiveRecord
           assoc_seen = {}
           assoc_nested_branches = {}
           eager_calls = []
+          skip_dedup = is_root && unique_roots && entries.length == 1
           entries.each do |entry|
             recs = entry[1]
             next if recs.nil? || recs.empty?
-            collect_specs(recs, entry[2], assoc_owners, assoc_seen, assoc_nested_branches, eager_calls)
+            collect_specs(recs, entry[2], assoc_owners, assoc_seen, assoc_nested_branches, eager_calls, skip_dedup)
           end
 
           # Apply eager filters before ordinary batches so filtered caches are
@@ -2216,6 +2213,7 @@ module ActiveRecord
         end
         frontier = next_frontier
         query = nil
+        is_root = false
       end
       nil
     end
@@ -2252,7 +2250,7 @@ module ActiveRecord
     end
     private_class_method :push_frontier_targets
 
-    def self.collect_specs(recs, specs, assoc_owners, assoc_seen, assoc_nested_branches, eager_calls)
+    def self.collect_specs(recs, specs, assoc_owners, assoc_seen, assoc_nested_branches, eager_calls, skip_dedup = false)
       specs.each do |spec|
         if spec.is_a?(Hash)
           spec.each do |name, nested|
@@ -2260,41 +2258,65 @@ module ActiveRecord
             if nested.is_a?(ActiveRecord::EagerFilter)
               eager_calls << [sym, nested, recs]
             else
-              add_assoc_branch(sym, recs, nested, assoc_owners, assoc_seen, assoc_nested_branches)
+              add_assoc_branch(sym, recs, nested, assoc_owners, assoc_seen, assoc_nested_branches, skip_dedup)
             end
           end
         elsif spec.is_a?(Array)
-          collect_specs(recs, spec, assoc_owners, assoc_seen, assoc_nested_branches, eager_calls)
+          collect_specs(recs, spec, assoc_owners, assoc_seen, assoc_nested_branches, eager_calls, skip_dedup)
         elsif !spec.nil?
           sym = spec.is_a?(Symbol) ? spec : spec.to_sym
-          add_assoc_branch(sym, recs, nil, assoc_owners, assoc_seen, assoc_nested_branches)
+          add_assoc_branch(sym, recs, nil, assoc_owners, assoc_seen, assoc_nested_branches, skip_dedup)
         end
       end
     end
     private_class_method :collect_specs
 
-    def self.add_assoc_branch(sym, recs, nested, assoc_owners, assoc_seen, assoc_nested_branches)
+    def self.add_assoc_branch(sym, recs, nested, assoc_owners, assoc_seen, assoc_nested_branches, skip_dedup = false)
       owners = assoc_owners[sym]
       if owners.nil?
-        seen = {}
-        owners = []
-        recs.each do |r|
-          oid = r.object_id
-          unless seen.key?(oid)
-            seen[oid] = true
-            owners << r
+        if skip_dedup
+          assoc_owners[sym] = recs
+          assoc_seen[sym] = nil
+        else
+          seen = {}.compare_by_identity
+          owners = []
+          i = 0
+          n = recs.length
+          while i < n
+            r = recs[i]
+            unless seen.key?(r)
+              seen[r] = true
+              owners << r
+            end
+            i += 1
           end
+          assoc_owners[sym] = owners
+          assoc_seen[sym] = seen
         end
-        assoc_owners[sym] = owners
-        assoc_seen[sym] = seen
-      else
+      elsif !owners.equal?(recs)
         seen = assoc_seen[sym]
-        recs.each do |r|
-          oid = r.object_id
-          unless seen.key?(oid)
-            seen[oid] = true
+        if seen.nil?
+          seen = {}.compare_by_identity
+          copied = owners.dup
+          i = 0
+          n = copied.length
+          while i < n
+            seen[copied[i]] = true
+            i += 1
+          end
+          owners = copied
+          assoc_owners[sym] = owners
+          assoc_seen[sym] = seen
+        end
+        i = 0
+        n = recs.length
+        while i < n
+          r = recs[i]
+          unless seen.key?(r)
+            seen[r] = true
             owners << r
           end
+          i += 1
         end
       end
       unless nested.nil?
@@ -2326,7 +2348,7 @@ module ActiveRecord
     def self.collect_loaded_targets(owners, sym)
       cache_ivar = :"@#{sym}_cache"
       loaded_m = :"#{sym}_loaded?"
-      seen = {}
+      seen = {}.compare_by_identity
       out = []
       owners.each do |r|
         t = if r.instance_variable_defined?(cache_ivar)
@@ -2343,18 +2365,19 @@ module ActiveRecord
           nil
         end
         if items
-          items.each do |item|
-            next if item.nil?
-            oid = item.object_id
-            unless seen.key?(oid)
-              seen[oid] = true
+          i = 0
+          n = items.length
+          while i < n
+            item = items[i]
+            if !item.nil? && !seen.key?(item)
+              seen[item] = true
               out << item
             end
+            i += 1
           end
         else
-          oid = t.object_id
-          unless seen.key?(oid)
-            seen[oid] = true
+          unless seen.key?(t)
+            seen[t] = true
             out << t
           end
         end
@@ -2711,6 +2734,7 @@ module ActiveRecord
           @_assoc_owner.instance_variable_set(loaded_ivar, false) if @_assoc_owner.instance_variable_defined?(loaded_ivar)
           held_ivar = :"@__held_#{@_assoc_name}"
           @_assoc_owner.instance_variable_set(held_ivar, nil) if @_assoc_owner.instance_variable_defined?(held_ivar)
+          @_assoc_owner._rh_set_batch_peers(nil) if @_assoc_owner.respond_to?(:_rh_set_batch_peers)
         end
         self
       end
@@ -2736,6 +2760,11 @@ module ActiveRecord
       def each(&block)
         return enum_for(:each) unless block
         _load.each(&block)
+      end
+
+      def sole
+        return @_loaded_proxy.sole if @_loaded_proxy
+        _relation.sole
       end
 
       def _held_unsaved_count
@@ -3026,6 +3055,17 @@ module ActiveRecord
       def freeze
         _relation
         super
+      end
+
+      def sole
+        if length == 0
+          model = _relation.model
+          raise ActiveRecord::RecordNotFound.new("Couldn't find #{model.name}", model.name, model.primary_key)
+        elsif length > 1
+          model = _relation.model
+          raise ActiveRecord::SoleRecordExceeded, "Wanted only one #{model.name}"
+        end
+        self[0]
       end
 
       # A copy shares the Relation, so a record written through one is seen by the other.
@@ -3349,6 +3389,7 @@ module ActiveRecord
         cache_ivar = :"@#{@_assoc_name}_cache"
         @_assoc_owner.instance_variable_set(loaded_ivar, false) if @_assoc_owner.instance_variable_defined?(loaded_ivar)
         @_assoc_owner.instance_variable_set(cache_ivar, nil) if @_assoc_owner.instance_variable_defined?(cache_ivar)
+        @_assoc_owner._rh_set_batch_peers(nil) if @_assoc_owner.respond_to?(:_rh_set_batch_peers)
       end
     end
   end
@@ -4226,10 +4267,12 @@ module ActiveRecord
 
     def destroy
       was_persisted = persisted?
+      _rh_set_batch_peers(nil) if respond_to?(:_rh_set_batch_peers)
       res = super
       if was_persisted && destroyed?
         _adjust_loaded_parent_counter_caches(-1)
         _invalidate_auto_cached_parents(false)
+        _rh_clear_destroyed_associations if respond_to?(:_rh_clear_destroyed_associations)
       end
       res
     end
@@ -4314,11 +4357,25 @@ module ActiveRecord
           hydrated = []
           adapter = ActiveRecord.adapter
           adapter.each_row(sql) { |row| hydrated << @model.instantiate(row) }
+          hn = hydrated.length
+          if hn >= 2 && hn <= ActiveRecord::Base::RH_BATCH_PEERS_MAX
+            hi = 0
+            while hi < hn
+              hydrated[hi]._rh_set_batch_peers(hydrated)
+              hi += 1
+            end
+          end
           hydrated
         end
       end
       if @includes.length > 0 && !@skip_preloading && records.length > 0
-        @model.preload_associations(records, @includes.dup, self)
+        if @model.respond_to?(:_rh_preload_targets) &&
+           @model.method(:_rh_preload_targets).owner == @model.singleton_class &&
+           @includes.any? { |s| s.is_a?(Hash) || s.is_a?(Array) }
+          ActiveRecord::PreloaderBatch.run(@model, records, @includes.dup, self, unique_roots: true)
+        else
+          @model.preload_associations(records, @includes.dup, self)
+        end
       end
       records.each { |record| record.readonly! } if @readonly
       owner = @inverse_owner

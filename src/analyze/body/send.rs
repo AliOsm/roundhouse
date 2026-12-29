@@ -293,6 +293,13 @@ impl<'a> BodyTyper<'a> {
             || class.includes.iter().chain(&class.parent).any(|above| self.defines_reader(above, name, depth + 1))
     }
 
+    pub(super) fn defines_update(&self, id: &ClassId, depth: usize) -> bool {
+        let Some(class) = self.classes().get(id) else { return false };
+        depth > 32
+            || ["update", "update!"].iter().any(|name| class.source_instance_methods.contains(&Symbol::from(*name)))
+            || class.includes.iter().chain(&class.parent).any(|above| self.defines_update(above, depth + 1))
+    }
+
     pub(super) fn reader_projection(&self, recv: &Ty, columns: &[Symbol]) -> Option<Ty> {
         let id = match recv {
             Ty::Array { elem } => match elem.as_ref() {
@@ -1544,11 +1551,11 @@ impl<'a> BodyTyper<'a> {
                                         Some(
                                             params
                                                 .iter()
-                                                .map(|p| p.ty.subst_self(self_ty))
+                                                .map(|p| p.ty.subst_receiver(&cid, self_ty))
                                                 .collect(),
                                         )
                                     },
-                                    _ => Some(vec![block_ty.subst_self(self_ty)]),
+                                    _ => Some(vec![block_ty.subst_receiver(&cid, self_ty)]),
                                 },
                                 _ => None,
                             };
@@ -1787,8 +1794,7 @@ impl<'a> BodyTyper<'a> {
         }
         let arg_count = args.len();
         let Some(last) = args.last_mut() else { return };
-        let ExprNode::Hash { kwargs, .. } = &mut *last.node else { return };
-        if !*kwargs {
+        if !matches!(&*last.node, ExprNode::Hash { kwargs: true, .. }) {
             return;
         }
         let Some(Ty::Class { id, .. }) = recv_ty else { return };
@@ -1811,11 +1817,16 @@ impl<'a> BodyTyper<'a> {
                 break None;
             }
             let Some(cls) = self.classes().get(cid) else { break None };
-            if let Some(s) = cls
-                .instance_methods
-                .get(&lookup_name)
-                .or_else(|| cls.class_methods.get(&lookup_name))
-            {
+            if let Some(s) = cls.instance_methods.get(&lookup_name) {
+                if cls.from_keyword_instance_methods.contains(&lookup_name) {
+                    return;
+                }
+                break Some(s);
+            }
+            if let Some(s) = cls.class_methods.get(&lookup_name) {
+                if cls.from_keyword_class_methods.contains(&lookup_name) {
+                    return;
+                }
                 break Some(s);
             }
             current_id = cls.parent.as_ref();
@@ -1846,7 +1857,10 @@ impl<'a> BodyTyper<'a> {
                 .iter()
                 .all(|p| matches!(p.kind, ParamKind::Required | ParamKind::Optional));
         if !has_keyword_params && last_kind_positional && last_ty_is_hash && lands_on_last {
-            *kwargs = false;
+            if let ExprNode::Hash { kwargs, .. } = &mut *last.node {
+                *kwargs = false;
+            }
+            last.decisions |= crate::expr::NORMALIZED_TRAILING_KWARGS;
         }
     }
 
@@ -2411,7 +2425,17 @@ impl<'a> BodyTyper<'a> {
         // A tuple (a method returning `[a, b]` of mixed types — see
         // `tuple_return_ty`) is still an Array at runtime: anything but
         // destructuring reads it as one, over the union of its slots.
-        if let Some(Ty::Tuple { elems }) = recv_ty {
+        if let Some(ty @ Ty::Tuple { elems }) = recv_ty {
+            if method.as_str() == "[]" && let [index] = args
+                && let Some((selection, _)) = ty.tuple_index(index)
+            {
+                use crate::ty::TupleIndex;
+                return match selection {
+                    TupleIndex::Field(at) => elems[at].clone(),
+                    TupleIndex::Missing => Ty::Nil,
+                    TupleIndex::Dynamic => elems.iter().cloned().fold(Ty::Nil, union_of),
+                };
+            }
             let as_array = Ty::Array {
                 elem: std::sync::Arc::new(elems.iter().cloned().reduce(union_of).unwrap_or(Ty::Untyped)),
             };
@@ -2542,7 +2566,7 @@ impl<'a> BodyTyper<'a> {
                             // Same substitution as dispatch, against the
                             // receiver's class: `try(:instance)` on a
                             // subclass answers the subclass.
-                            let ty = ty.subst_self(&Ty::Class { id: id.clone(), args: args.clone() });
+                            let ty = ty.subst_receiver(&cid, &Ty::Class { id: id.clone(), args: args.clone() });
                             return union_of(unwrap_fn_ret(&ty), Ty::Nil);
                         }
                         depth += 1;
@@ -2803,12 +2827,12 @@ impl<'a> BodyTyper<'a> {
             // Dispatch through a type parameter's nominal bound, retaining
             // the parameter for operations that preserve the receiver type.
             Some(param @ Ty::TypeParam { binder, index }) => {
-                if matches!(method.as_str(), "dup" | "clone") {
-                    return param.clone();
-                }
                 let Some(Some(id)) = binder.upper_bounds.get(*index) else {
                     return conversion_fallback(method).unwrap_or_else(unknown);
                 };
+                if matches!(method.as_str(), "dup" | "clone") {
+                    return param.clone();
+                }
                 let bound = Ty::Class { id: id.clone(), args: Vec::new().into() };
                 self.dispatch_on(Some(&bound), method, block_ret, args, instance_receiver)
             }
@@ -3255,7 +3279,7 @@ impl<'a> BodyTyper<'a> {
                     // kwargs-flip checks see a concrete type.
                     // Not the ancestor's own class either: an inherited scope or finder answers the receiver's (`User.active` is a `Relation[User]`).
                     let subst = |ty: &Ty| {
-                        let ty = ty.subst_self(&Ty::Class { id: id.clone(), args: args.clone() });
+                        let ty = ty.subst_receiver(&cid, &Ty::Class { id: id.clone(), args: args.clone() });
                         let receiver_is_model = self.classes().get(id).is_some_and(|c| c.table.is_some())
                             || (method.as_str() == "new" && ClassInfo::active_record_class(self.classes(), id)
                                 && !self.source_class_side(id, method) && !matches!(ty, Ty::Fn { .. }));
@@ -3448,9 +3472,7 @@ impl<'a> BodyTyper<'a> {
                     return ty;
                 }
                 if method.as_str() == "new" && args.is_empty()
-                    && let Some(init) = self.classes().get(id)
-                        .and_then(|c| c.instance_methods.get(&Symbol::from("initialize")))
-                    && let Some(applied) = init.constructed_type(id, call_args)
+                    && let Some(applied) = self.generic_instance_type(id, call_args)
                 {
                     return applied;
                 }
@@ -4014,6 +4036,12 @@ impl<'a> BodyTyper<'a> {
             //      element (`each`/`map`/`size`/…) — same types the
             //      Array representation gives.
             Some(Ty::Relation { of }) => {
+                if matches!(method.as_str(), "where!" | "order!") {
+                    return Ty::Relation { of: of.clone() };
+                }
+                if block_ret.is_none() && crate::lower::relation_update::attributes(method, args).is_some() {
+                    return Ty::Array { elem: std::sync::Arc::new(Ty::Class { id: of.clone(), args: vec![].into() }) };
+                }
                 if (matches!(method.as_str(), "find_by" | "find_by!") || method.as_str().starts_with("find_by_"))
                     && ClassInfo::class_method_ownership_unknown(self.classes(), of, method)
                 { return Ty::Untyped; }
@@ -4165,7 +4193,7 @@ impl<'a> BodyTyper<'a> {
             }
             // A method the app adds by reopening `String` (campfire's
             // `all_emoji?`) answers where the builtin table has nothing.
-            Some(Ty::Str) if method.as_str() == "bytes" && block_ret.is_some() => Ty::Str,
+            Some(Ty::Str) if matches!(method.as_str(), "bytes" | "each_line" | "each_char") && block_ret.is_some() => Ty::Str,
             // Not typed with a zone of its own or a block: only `Time.zone.parse(self)` lowers (invariant 6).
             // Not on every String-like receiver: a subclass (`Rails.env`'s StringInquirer) keeps its nominal type, which the
             // rewrite to `Time.zone.parse` does not see, so only a plain String's zone-less, blockless call is typed.
@@ -4447,7 +4475,7 @@ impl<'a> BodyTyper<'a> {
             for ty in cls.instance_methods.values() {
                 // `-> self` on an ancestor answers the receiver, not
                 // the ancestor — substitute before the return is read.
-                let r = unwrap_fn_ret(&ty.subst_self(recv_ty));
+                let r = unwrap_fn_ret(&ty.subst_receiver(&cid, recv_ty));
                 // A single gradual method makes the dynamic union
                 // gradual — bail early with the absorbing type.
                 if matches!(r, Ty::Untyped) {
@@ -5723,7 +5751,7 @@ pub(super) fn str_method(method: &Symbol) -> Ty {
         // `index`/`rindex` → the substring position or nil.
         "index" | "rindex" => Ty::Union { variants: vec![Ty::Int, Ty::Nil].into() },
         "bytes" => Ty::Array { elem: std::sync::Arc::new(Ty::Int) },
-        "chars" | "lines" | "split" | "scan" | "each_char" | "grapheme_clusters" => Ty::Array { elem: std::sync::Arc::new(Ty::Str) },
+        "chars" | "lines" | "split" | "scan" | "each_char" | "each_line" | "grapheme_clusters" => Ty::Array { elem: std::sync::Arc::new(Ty::Str) },
         // `String#count(chars)` — how many of the given characters occur.
         "count" => Ty::Int,
         // `String#ascii_only?`, `valid_encoding?` and

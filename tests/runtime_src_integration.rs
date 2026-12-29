@@ -1680,7 +1680,11 @@ fn every_runtime_method_body_concretely_typed() {
     // Together: 1639.
     // Together: 1690.
     // MEASURED 1691 with `UnfilteredParameters.refuse` (parameter_missing.rb), +1: it hands back what the request sent.
-    const CEILING: usize = 1691;
+    // MEASURED 1693 with a Hash in a bulk write (`_written_sql`, connection.rb), +2: a column's value is asked whether it is one, as
+    // it is whether it is an Array.
+    // MEASURED 1697 with `csrf_token_hidden_input_option` (view_helpers.rb), +4: a form's dynamic `authenticity_token:` option may be
+    // `String | bool | nil` at runtime and is dispatched dynamically like `csrf_token_hidden_input_with`.
+    const CEILING: usize = 1697;
     assert!(
         total_gradual <= CEILING,
         "{total_gradual} Ty::Untyped sites exceeds ceiling of {CEILING}"

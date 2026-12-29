@@ -492,9 +492,17 @@ if defined?(ActionCable::Server)
 end
 
 # Loaded after `runtime/active_support_ext`: accept any Enumerable /
-# ActiveRecord::Result (not only indexable Arrays) in `ActiveSupport.sole`.
+# ActiveRecord::Result (not only indexable Arrays) in `ActiveSupport.sole`,
+# and delegate ActiveRecord relations / association proxies to `#sole` so
+# `owner.items.sole` probes `LIMIT 2` without loading the association cache
+# and raises `RecordNotFound` / `SoleRecordExceeded` just like Rails.
 module ActiveSupport
   def self.sole(list)
+    if (defined?(ActiveRecord::Relation) && list.is_a?(ActiveRecord::Relation)) ||
+       (defined?(ActiveRecord::Associations::UnloadedCollectionProxy) && list.is_a?(ActiveRecord::Associations::UnloadedCollectionProxy)) ||
+       (defined?(ActiveRecord::Associations::CollectionProxy) && list.is_a?(ActiveRecord::Associations::CollectionProxy))
+      return list.sole
+    end
     if list.respond_to?(:length) && list.respond_to?(:[])
       n = list.length
       raise "no item found" if n == 0
@@ -546,11 +554,30 @@ if defined?(Params)
         end
       end
       # Which keys conflict is left to Rack: `a[]=1&a=2` does not.
+      # Rails' query parser does not enforce Rack 3.2's default 4096-param / 4 MB
+      # `QueryLimitError` cap, so if Rack hits its limit we still validate key
+      # conflicts with a raised limit rather than falsely returning 400.
       if defined?(Rack::Utils) && Rack::Utils.respond_to?(:parse_nested_query)
         begin
           Rack::Utils.parse_nested_query(qs)
         rescue StandardError => e
-          raise ActionController::BadRequest.new("Invalid query parameters: #{e.message}")
+          if defined?(Rack::QueryParser::QueryLimitError) && e.is_a?(Rack::QueryParser::QueryLimitError)
+            begin
+              parser = Rack::QueryParser.new(
+                Rack::QueryParser::Params,
+                32,
+                bytesize_limit: qs.bytesize + 1,
+                params_limit: qs.count("&;") + 2
+              )
+              parser.parse_nested_query(qs)
+            rescue ArgumentError
+              nil
+            rescue StandardError => inner
+              raise ActionController::BadRequest.new("Invalid query parameters: #{inner.message}")
+            end
+          else
+            raise ActionController::BadRequest.new("Invalid query parameters: #{e.message}")
+          end
         end
       end
       nil

@@ -29,6 +29,14 @@ use crate::det::{HashMap, HashSet};
 use crate::expr::Expr;
 use crate::ty::{Param, Ty};
 
+#[derive(Debug, Default, Clone)]
+pub struct GenericClass {
+    /// Singleton methods sharing Rust's namespace with an instance method.
+    pub aliases: HashMap<String, String>,
+    /// Declared result before substituting the receiver's type arguments.
+    pub results: HashMap<String, std::sync::Arc<Ty>>,
+}
+
 /// Emit-pipeline state. Built once per `rust::emit` call (in
 /// `collect_global_class_methods`) after every category of
 /// `LibraryClass` has been assembled. Holds the cross-LC dispatch
@@ -43,6 +51,12 @@ use crate::ty::{Param, Ty};
 /// boundary via save-restore.
 #[derive(Debug, Default)]
 pub struct EmitCtx {
+    pub generic_classes: HashMap<String, GenericClass>,
+    pub generic_hash_keys: HashSet<(crate::ident::ClassId, usize)>,
+    pub generic_hash_defaults: HashSet<(crate::ident::ClassId, usize)>,
+    pub generic_json: super::library::JsonBounds,
+    pub enclosing_class: RefCell<String>,
+
     /// Cross-LC class-method registry: `(ClassName, method) →
     /// Vec<Param>`. Populated from every LC's `MethodDef.signature`
     /// (when typed) or `MethodDef.params` (untyped fallback).
@@ -101,6 +115,7 @@ pub struct EmitCtx {
     /// they compile inside `pub fn new` (no instance yet) and read
     /// as the cleaner Rust form generally.
     pub static_methods: RefCell<HashSet<String>>,
+    pub constructor_helpers: RefCell<HashMap<String, String>>,
 
     /// Field names of the struct being constructed by the currently-
     /// emitting `pub fn new`. Empty outside constructor scope. The
@@ -175,6 +190,10 @@ pub struct EmitCtx {
     /// non-unit-returning functions).
     pub current_return_ty: RefCell<Option<Ty>>,
 
+    /// Bare break and next are valid only inside a Rust loop, never
+    /// through a closure boundary.
+    pub in_native_loop: Cell<bool>,
+
     /// True while rendering the body of a `pub fn new(...) -> Self`
     /// (Ruby `def initialize`). Rust constructors have no `self`
     /// mid-body — ivar reads emit as bare locals, ivar assigns emit
@@ -243,6 +262,14 @@ impl EmitCtx {
         for (class, methods) in &self.global_instance_methods {
             out.global_instance_methods.entry(class.clone()).or_insert_with(|| methods.clone());
         }
+        for (class, info) in &self.generic_classes {
+            out.generic_classes.entry(class.clone()).or_insert_with(|| info.clone());
+        }
+        out.generic_hash_keys.extend(self.generic_hash_keys.iter().cloned());
+        out.generic_hash_defaults.extend(self.generic_hash_defaults.iter().cloned());
+        out.generic_json.params.extend(self.generic_json.params.iter().cloned());
+        out.generic_json.decode.extend(self.generic_json.decode.iter().cloned());
+        out.generic_json.classes.extend(self.generic_json.classes.iter().cloned());
         out.global_mutating_methods.extend(self.global_mutating_methods.iter().cloned());
         out
     }

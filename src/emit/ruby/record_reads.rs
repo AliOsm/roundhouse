@@ -10,13 +10,14 @@
 
 use crate::det::{HashMap, HashSet};
 use crate::dialect::{AccessorKind, LibraryClass, MethodDef, MethodReceiver};
+use crate::emit::shared::schema_sql::Dialect;
 use crate::expr::{Expr, ExprNode, LValue, Literal};
 use crate::ident::{ClassId, Symbol};
 use crate::span::Span;
 use crate::ty::Ty;
 
 /// The class-level lists of column names a record's reads consult.
-const NAME_LISTS: [&str; 11] = [
+const NAME_LISTS: [&str; 12] = [
     "schema_columns",
     "schema_attribute_api_names",
     "schema_attribute_api_casting_names",
@@ -28,6 +29,7 @@ const NAME_LISTS: [&str; 11] = [
     "schema_enum_columns",
     "schema_uuid_query_columns",
     "schema_json_coder_columns",
+    "schema_integer_enum_columns",
 ];
 
 /// Class-level schema lookup Hashes whose bodies are pure symbol/literal Hash literals.
@@ -42,6 +44,7 @@ const SCHEMA_HASH_METHODS: [&str; 3] = [
 /// `keeps_defaults_hard`: models with structural blockers (prepends, subclasses, custom `new`, aliases, dynamic default scope).
 pub(super) fn apply(
     lcs: &mut [LibraryClass],
+    app: &crate::App,
     library: &[LibraryClass],
     keeps_defaults: &HashSet<ClassId>,
     keeps_defaults_hard: &HashSet<ClassId>,
@@ -60,6 +63,17 @@ pub(super) fn apply(
         &builds_its_table,
         &custom_instantiate,
     );
+    let hydrate_all_models: HashSet<ClassId> = lcs
+        .iter()
+        .filter(|lc| {
+            lc.methods().any(|m| {
+                m.receiver == MethodReceiver::Class
+                    && m.name.as_str() == "_hydrate_all"
+                    && m.name_span.is_synthetic()
+            })
+        })
+        .map(|lc| lc.name.clone())
+        .collect();
     for lc in lcs.iter_mut() {
         let keeps_the_row = builds_its_table.contains(&lc.name);
         let needs_runtime_guard = keeps_defaults.contains(&lc.name);
@@ -77,10 +91,11 @@ pub(super) fn apply(
             None
         };
         let mut synthesize_snapshot: Option<MethodDef> = None;
-        for method in &mut lc.methods {
+        for method in lc.methods_mut() {
             freeze_name_list(method);
             freeze_schema_hash(method);
             compare_a_symbol_by_its_name(method);
+            rewrite_single_alias_readers(method);
             compare_a_symbol_by_its_name_in_decode_plucked(method);
             rewrite_loaded_predicate(method);
             if keeps_the_row && method.receiver == MethodReceiver::Class && matches!(method.name.as_str(), "from_row" | "from_stmt") {
@@ -94,13 +109,13 @@ pub(super) fn apply(
             }
         }
         if lazy_json_models.contains(&lc.name)
-            && !lc.methods.iter().any(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == "_attributes_snapshot")
-            && let Some(attrs) = lc.methods.iter().find(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == "attributes")
+            && !lc.methods().any(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == "_attributes_snapshot")
+            && let Some(attrs) = lc.methods().find(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == "attributes")
         {
             synthesize_snapshot = build_lazy_json_snapshot(attrs);
         }
         if let Some(snap) = synthesize_snapshot {
-            lc.methods.push(snap);
+            lc.add_method(snap);
         }
         if let Some(plan) = direct_plan {
             install_direct_hydration(lc, plan);
@@ -112,11 +127,30 @@ pub(super) fn apply(
         if let Some(ivars) = cow_ivars {
             instrument_cow_lazy_dirty_writers(lc, ivars);
         }
-        // Narrow unloaded-column guards and short-circuit nil temporal readers.
-        for method in &mut lc.methods {
+        // Narrow unloaded-column guards, short-circuit nil temporal readers,
+        // synthesize raw DB time ISO8601/JSON helpers, and route folded
+        // multi-row `Db.prepare` + `while Db.step?` + `Model.from_stmt`
+        // loops through `Model._hydrate_all(sql)` (using bulk `Db._fetch_rows`).
+        let mut dt_cols_for_model: Vec<Symbol> = Vec::new();
+        for method in lc.methods_mut() {
             inline_unloaded_column_guard(&mut method.body);
-            short_circuit_nil_temporal_reader(&mut method.body);
+            if method.receiver == MethodReceiver::Instance
+                && method.name_span.is_synthetic()
+                && method.params.is_empty()
+                && short_circuit_nil_temporal_reader(&mut method.body)
+            {
+                dt_cols_for_model.push(method.name.clone());
+            } else {
+                short_circuit_nil_temporal_reader(&mut method.body);
+            }
+            if !(method.receiver == MethodReceiver::Class
+                && matches!(method.name.as_str(), "_hydrate_all" | "_hydrate_all_fallback"))
+            {
+                rewrite_folded_multi_hydrate(&mut method.body, &hydrate_all_models);
+            }
         }
+        install_raw_db_time_helpers(lc, &dt_cols_for_model);
+        install_cruby_peer_batch_preloading(lc, app);
     }
 }
 
@@ -126,7 +160,7 @@ pub(super) fn apply(
 /// snapshot a class overrides is its descendants' too, whose own `attributes` does not replace it.
 fn models_building_their_table(lcs: &[LibraryClass], library: &[LibraryClass]) -> HashSet<ClassId> {
     let is_table = |m: &MethodDef| m.receiver == MethodReceiver::Instance && m.name.as_str() == "attributes" && is_scalar_table(&m.body);
-    let mut models: HashSet<ClassId> = lcs.iter().filter(|lc| lc.methods.iter().any(is_table)).map(|lc| lc.name.clone()).collect();
+    let mut models: HashSet<ClassId> = lcs.iter().filter(|lc| lc.methods().any(is_table)).map(|lc| lc.name.clone()).collect();
     let all = || lcs.iter().chain(library);
     let is_snapshot = |m: &MethodDef| {
         m.receiver == MethodReceiver::Instance && matches!(m.name.as_str(), "_attributes_snapshot" | "_typed_store_stored")
@@ -136,7 +170,7 @@ fn models_building_their_table(lcs: &[LibraryClass], library: &[LibraryClass]) -
         let mut above = parent_of(model);
         for _ in 0..32 {
             let Some(id) = above else { break };
-            if all().any(|c| c.name == id && c.methods.iter().any(is_snapshot)) {
+            if all().any(|c| c.name == id && c.methods().any(is_snapshot)) {
                 return false;
             }
             above = parent_of(&id);
@@ -152,7 +186,7 @@ fn models_building_their_table(lcs: &[LibraryClass], library: &[LibraryClass]) -
                     _ => false,
                 }
         };
-        if !lc.methods.iter().any(overrides) && !lc.calls().any(names_attributes) {
+        if !lc.methods().any(overrides) && !lc.calls().any(names_attributes) {
             continue;
         }
         if lc.is_module {
@@ -211,6 +245,7 @@ fn json_baseline_method(e: &Expr) -> Option<&'static str> {
     match (method.as_str(), args.len()) {
         ("load", 1) => Some("raw_baseline"),
         ("load_store", 1) => Some("raw_store_baseline"),
+        ("load_hstore", 1) => Some("raw_hstore_baseline"),
         ("load_coded", 2) => Some("raw_coded_baseline"),
         _ => None,
     }
@@ -328,7 +363,7 @@ fn models_eligible_for_lazy_json_snapshot(lcs: &[LibraryClass], library: &[Libra
     };
     let mut models: HashSet<ClassId> = lcs
         .iter()
-        .filter(|lc| lc.methods.iter().any(is_synth_json_attrs))
+        .filter(|lc| lc.methods().any(is_synth_json_attrs))
         .map(|lc| lc.name.clone())
         .collect();
     if models.is_empty() {
@@ -345,7 +380,7 @@ fn models_eligible_for_lazy_json_snapshot(lcs: &[LibraryClass], library: &[Libra
             }
     };
     for lc in all() {
-        if !lc.methods.iter().any(blocks_snapshot) && !lc.calls().any(names_attributes) {
+        if !lc.methods().any(blocks_snapshot) && !lc.calls().any(names_attributes) {
             continue;
         }
         if lc.is_module {
@@ -444,14 +479,14 @@ pub(super) fn marks_as_written(lc: &LibraryClass, method: &MethodDef) -> bool {
         e.node.for_each_child(&mut |child| found |= asks(child));
         found
     }
-    method.receiver == MethodReceiver::Instance && method.name.as_str() == "attributes" && lc.methods.iter().any(|m| asks(&m.body))
+    method.receiver == MethodReceiver::Instance && method.name.as_str() == "attributes" && lc.methods().any(|m| asks(&m.body))
 }
 
 pub(super) fn marks_decode_plucked_as_written(lc: &LibraryClass, method: &MethodDef) -> bool {
     method.receiver == MethodReceiver::Class
         && method.name.as_str() == "decode_plucked"
         && method.name_span.is_synthetic()
-        && lc.methods.iter().any(|m| {
+        && lc.methods().any(|m| {
             m.receiver == MethodReceiver::Class
                 && m.name.as_str() == "_rh_decode_plucked_cols"
                 && m.name_span.is_synthetic()
@@ -531,7 +566,7 @@ fn extract_decode_plucked_cols(expr: &Expr, col_param: &str, val_param: &str, ou
 /// `_rh_decode_plucked_as_written`.
 fn install_decode_plucked_metadata(lc: &mut LibraryClass) {
     if lc.is_module
-        || lc.methods.iter().any(|m| {
+        || lc.methods().any(|m| {
             m.receiver == MethodReceiver::Class
                 && (m.name.as_str() == "_rh_decode_plucked_cols"
                     || (m.name.as_str() == "decode_plucked" && !m.name_span.is_synthetic()))
@@ -539,7 +574,7 @@ fn install_decode_plucked_metadata(lc: &mut LibraryClass) {
     {
         return;
     }
-    let Some(dp) = lc.methods.iter().find(|m| {
+    let Some(dp) = lc.methods().find(|m| {
         m.receiver == MethodReceiver::Class
             && m.name.as_str() == "decode_plucked"
             && m.name_span.is_synthetic()
@@ -572,7 +607,7 @@ fn install_decode_plucked_metadata(lc: &mut LibraryClass) {
         m.name_span = Span::synthetic();
         m.enclosing_class = Some(lc.name.0.clone());
     }
-    lc.methods.extend(cls_methods);
+    lc.add_methods(cls_methods);
 }
 
 /// `name = name.name if name.is_a?(::Symbol)` before the `case name.to_s` of a model's `[]`: `Symbol#name` is the
@@ -884,17 +919,17 @@ fn models_eligible_for_direct_hydration(
     let by_name = build_class_index(lcs, library);
     let mut eligible = HashSet::default();
     let has_any_init = |c: &LibraryClass| {
-        c.methods.iter().any(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == "initialize")
+        c.methods().any(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == "initialize")
             || c.calls().any(|u| unknown_call_mentions(u, "initialize"))
     };
     for lc in lcs {
         if lc.is_module || keeps_defaults.contains(&lc.name) {
             continue;
         }
-        let has_synth_init = lc.methods.iter().any(|m| {
+        let has_synth_init = lc.methods().any(|m| {
             m.receiver == MethodReceiver::Instance && m.name.as_str() == "initialize" && m.name_span.is_synthetic()
         });
-        let has_custom_init = lc.methods.iter().any(|m| {
+        let has_custom_init = lc.methods().any(|m| {
             m.receiver == MethodReceiver::Instance && m.name.as_str() == "initialize" && !m.name_span.is_synthetic()
         }) || lc.calls().any(|u| unknown_call_mentions(u, "initialize"));
         if !has_synth_init || has_custom_init {
@@ -930,12 +965,12 @@ pub(super) fn models_with_custom_instantiate(lcs: &[LibraryClass], library: &[Li
     let by_name = build_class_index(lcs, library);
     let mut custom = HashSet::default();
     let has_custom = |c: &LibraryClass| {
-        c.methods.iter().any(|m| {
+        c.methods().any(|m| {
             m.receiver == MethodReceiver::Class && m.name.as_str() == "instantiate" && !m.name_span.is_synthetic()
         }) || c.calls().any(|u| unknown_call_mentions(u, "instantiate"))
     };
     for lc in lcs {
-        let has_synth = lc.methods.iter().any(|m| {
+        let has_synth = lc.methods().any(|m| {
             m.receiver == MethodReceiver::Class && m.name.as_str() == "instantiate" && m.name_span.is_synthetic()
         });
         if !has_synth || has_custom(lc) {
@@ -975,7 +1010,7 @@ fn models_eligible_for_lazy_dirty(lcs: &[LibraryClass], library: &[LibraryClass]
         .iter()
         .filter(|lc| {
             !lc.is_module
-                && lc.methods.iter().any(|m| {
+                && lc.methods().any(|m| {
                     m.receiver == MethodReceiver::Instance
                         && m.name.as_str() == "attributes"
                         && m.name_span.is_synthetic()
@@ -987,7 +1022,7 @@ fn models_eligible_for_lazy_dirty(lcs: &[LibraryClass], library: &[LibraryClass]
         return models;
     }
     let blocks_lazy = |c: &LibraryClass| {
-        c.methods.iter().any(|m| match m.receiver {
+        c.methods().any(|m| match m.receiver {
             MethodReceiver::Instance => match m.name.as_str() {
                 "_typed_store_stored" => true,
                 "attributes" | "_attributes_snapshot" => !m.name_span.is_synthetic(),
@@ -1179,8 +1214,7 @@ fn flatten_seq<'a>(e: &'a Expr, out: &mut Vec<&'a Expr>) {
 
 fn classify_hydration_setter(lc: &LibraryClass, setter: &Symbol, read_kind: ReadKind) -> Option<ColumnWrite> {
     let mut matches = lc
-        .methods
-        .iter()
+        .methods()
         .filter(|m| m.receiver == MethodReceiver::Instance && m.name == *setter);
     let m = matches.next()?;
     if matches.next().is_some() || !m.name_span.is_synthetic() {
@@ -1231,7 +1265,7 @@ fn classify_hydration_setter(lc: &LibraryClass, setter: &Symbol, read_kind: Read
 }
 
 fn extract_schema_columns(lc: &LibraryClass) -> Option<Vec<Symbol>> {
-    let m = lc.methods.iter().find(|m| {
+    let m = lc.methods().find(|m| {
         m.receiver == MethodReceiver::Class
             && m.name.as_str() == "schema_columns"
             && m.name_span.is_synthetic()
@@ -1466,7 +1500,7 @@ fn models_eligible_for_cow_lazy_dirty(
             }
         }
         let mut snapshot_readers: HashSet<Symbol> = HashSet::default();
-        for m in &lc.methods {
+        for m in lc.methods() {
             if m.receiver == MethodReceiver::Instance
                 && m.name_span.is_synthetic()
                 && matches!(m.name.as_str(), "_attributes_snapshot" | "attributes")
@@ -1492,7 +1526,7 @@ fn models_eligible_for_cow_lazy_dirty(
                 let Some(id) = chain_cur else { break };
                 if let Some(defs) = by_name.get(&id) {
                     for def in defs {
-                        for m in &def.methods {
+                        for m in def.methods() {
                             if m.receiver != MethodReceiver::Instance || !m.name_span.is_synthetic() {
                                 continue;
                             }
@@ -1547,7 +1581,7 @@ fn models_eligible_for_cow_lazy_dirty(
                 blocked = true;
                 break;
             }
-            for m in &rel.methods {
+            for m in rel.methods() {
                 let default_writes = m.params.iter().any(|p| {
                     p.default.as_ref().is_some_and(|d| {
                         expr_writes_any_ivar(d, &baseline_ivars)
@@ -1671,7 +1705,7 @@ fn instrument_cow_lazy_dirty_writers(lc: &mut LibraryClass, baseline_ivars: &Has
         .expect("record_reads: cow dirty guard parses")
         .remove(0)
         .body;
-    for m in &mut lc.methods {
+    for m in lc.methods_mut() {
         if m.receiver != MethodReceiver::Instance
             || !m.name_span.is_synthetic()
             || m.kind == AccessorKind::AttributeReader
@@ -1686,12 +1720,10 @@ fn instrument_cow_lazy_dirty_writers(lc: &mut LibraryClass, baseline_ivars: &Has
         }
     }
     let snap_src = lc
-        .methods
-        .iter()
+        .methods()
         .find(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == "_attributes_snapshot" && m.name_span.is_synthetic())
         .or_else(|| {
-            lc.methods
-                .iter()
+            lc.methods()
                 .find(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == "attributes" && m.name_span.is_synthetic())
         });
     if let Some(snap_m) = snap_src
@@ -1701,7 +1733,7 @@ fn instrument_cow_lazy_dirty_writers(lc: &mut LibraryClass, baseline_ivars: &Has
         baseline_m.name = Symbol::from("_rh_cow_dirty_baseline");
         baseline_m.name_span = Span::synthetic();
         baseline_m.body = strip_settle_held_columns(&snap_m.body);
-        lc.methods.push(baseline_m);
+        lc.add_method(baseline_m);
     }
 }
 
@@ -1723,10 +1755,10 @@ fn build_direct_hydration_plan(
         "_rh_direct_hydration_owner",
         "_rh_direct_hydration_writers",
     ];
-    if lc.methods.iter().any(|m| RESERVED.contains(&m.name.as_str())) {
+    if lc.methods().any(|m| RESERVED.contains(&m.name.as_str())) {
         return None;
     }
-    let from_stmt = lc.methods.iter().find(|m| {
+    let from_stmt = lc.methods().find(|m| {
         m.receiver == MethodReceiver::Class && m.name.as_str() == "from_stmt" && m.name_span.is_synthetic()
     })?;
     let [stmt_param] = from_stmt.params.as_slice() else { return None };
@@ -1861,14 +1893,8 @@ fn build_direct_hydration_plan(
     })
 }
 
-fn install_direct_hydration(lc: &mut LibraryClass, plan: DirectHydrationPlan) {
-    let Some(orig_from_stmt) = lc.methods.iter_mut().find(|m| {
-        m.receiver == MethodReceiver::Class && m.name.as_str() == "from_stmt" && m.name_span.is_synthetic()
-    }) else {
-        return;
-    };
-    orig_from_stmt.name = Symbol::from("_from_stmt_fallback");
-
+/// The instance methods that fill a record from the cells of one row.
+fn row_readers(lc: &LibraryClass, plan: &DirectHydrationPlan) -> Vec<MethodDef> {
     // 1. Instance method: `_hydrate_from_row_cols(row)`
     let mut cols_src = String::from("def _hydrate_from_row_cols(row)\n  @persisted = true\n  @destroyed = false\n");
     for col in &plan.columns {
@@ -1946,21 +1972,41 @@ fn install_direct_hydration(lc: &mut LibraryClass, plan: DirectHydrationPlan) {
         m.name_span = Span::synthetic();
         m.enclosing_class = Some(lc.name.0.clone());
     }
-    lc.methods.extend(inst_methods);
+    inst_methods
+}
 
-    // 3. Class methods: `from_stmt(stmt)`, owner/runtime-guard metadata, bulk `_hydrate_all(sql)`, + optional `_rh_hydrate_specs` / flags
-    let owner_path = lc.name.0.as_str();
-    let mut cls_src = format!(
-        "def self.from_stmt(stmt)\n  row = ::Db._current_row(stmt)\n  return _from_stmt_fallback(stmt) if row.nil? || _rh_direct_hydration_blocked?\n  allocate._hydrate_from_row(row)\nend\ndef self._rh_direct_hydration_owner\n  {owner_path}\nend\n",
-    );
-    if let Some(orig_hydrate_all) = lc.methods.iter_mut().find(|m| {
+fn install_direct_hydration(lc: &mut LibraryClass, plan: DirectHydrationPlan) {
+    // Not on PostgreSQL, whose `Db` (runtime/spinel/db_pg.rb) hands out no row and defines no `_row_*` to decode one:
+    // `from_stmt` and `_hydrate_all` stay as lowered there. The class still says what it holds, which
+    // `Relation#load_records` and the Dirty readers ask on either database.
+    let reads_rows = Dialect::current() != Dialect::Postgres;
+    let class_name = lc.name.clone();
+    let owner_path = class_name.0.as_str();
+    let mut cls_src = String::new();
+    if reads_rows {
+        let Some(orig_from_stmt) = lc.methods_mut().find(|m| {
+            m.receiver == MethodReceiver::Class && m.name.as_str() == "from_stmt" && m.name_span.is_synthetic()
+        }) else {
+            return;
+        };
+        orig_from_stmt.name = Symbol::from("_from_stmt_fallback");
+        let readers = row_readers(lc, &plan);
+        lc.add_methods(readers);
+        cls_src.push_str(
+            "def self.from_stmt(stmt)\n  row = ::Db._current_row(stmt)\n  return _from_stmt_fallback(stmt) if row.nil? || _rh_direct_hydration_blocked?\n  allocate._hydrate_from_row(row)\nend\n",
+        );
+    }
+
+    // 3. The other class methods: owner/runtime-guard metadata, bulk `_hydrate_all(sql)`, + optional `_rh_hydrate_specs` / flags
+    cls_src.push_str(&format!("def self._rh_direct_hydration_owner\n  {owner_path}\nend\n"));
+    if reads_rows && let Some(orig_hydrate_all) = lc.methods_mut().find(|m| {
         m.receiver == MethodReceiver::Class
             && m.name.as_str() == "_hydrate_all"
             && m.name_span.is_synthetic()
     }) {
         orig_hydrate_all.name = Symbol::from("_hydrate_all_fallback");
         cls_src.push_str(
-            "def self._hydrate_all(sql)\n  return _hydrate_all_fallback(sql) if _rh_direct_hydration_blocked? || !(defined?(::SqliteAdapter) && ::ActiveRecord.adapter == ::SqliteAdapter && ::Db.respond_to?(:_fetch_rows))\n  rows = ::Db._fetch_rows(sql)\n  n = rows.length\n  return [] if n == 0\n  out = ::Array.new(n)\n  i = 0\n  while i < n\n    out[i] = allocate._hydrate_from_row(rows[i])\n    i += 1\n  end\n  out\nend\n",
+            "def self._hydrate_all(sql)\n  return _hydrate_all_fallback(sql) if _rh_direct_hydration_blocked? || !(defined?(::SqliteAdapter) && ::ActiveRecord.adapter == ::SqliteAdapter && ::Db.respond_to?(:_fetch_rows))\n  rows = ::Db._fetch_rows(sql)\n  n = rows.length\n  return [] if n == 0\n  out = ::Array.new(n)\n  i = 0\n  while i < n\n    out[i] = allocate._hydrate_from_row(rows[i])\n    i += 1\n  end\n  if n >= 2 && n <= ::ActiveRecord::Base::RH_BATCH_PEERS_MAX\n    i = 0\n    while i < n\n      out[i]._rh_set_batch_peers(out)\n      i += 1\n    end\n  end\n  out\nend\n",
         );
     }
     if let Some(specs) = plan.specs {
@@ -2002,7 +2048,7 @@ fn install_direct_hydration(lc: &mut LibraryClass, plan: DirectHydrationPlan) {
         m.name_span = Span::synthetic();
         m.enclosing_class = Some(lc.name.0.clone());
     }
-    lc.methods.extend(cls_methods);
+    lc.add_methods(cls_methods);
 }
 
 fn find_preload_target_const(e: &Expr) -> Option<String> {
@@ -2049,14 +2095,14 @@ fn collect_case_sym_arms(e: &Expr, out: &mut Vec<(Symbol, Option<String>)>) {
 /// keeping flat symbol preloads on the zero-overhead inline loop.
 fn install_cruby_preload_tree(lc: &mut LibraryClass) {
     if lc.is_module
-        || lc.methods.iter().any(|m| {
+        || lc.methods().any(|m| {
             m.receiver == MethodReceiver::Class
                 && matches!(m.name.as_str(), "_rh_preload_targets" | "_rh_preload_bt_groups")
         })
     {
         return;
     }
-    let Some(dispatch) = lc.methods.iter().find(|m| {
+    let Some(dispatch) = lc.methods().find(|m| {
         m.receiver == MethodReceiver::Class && m.name.as_str() == "_preload_dispatch" && m.name_span.is_synthetic()
     }) else {
         return;
@@ -2068,7 +2114,7 @@ fn install_cruby_preload_tree(lc: &mut LibraryClass) {
     }
 
     let mut bt_groups: Vec<(Symbol, usize)> = Vec::new();
-    for m in &lc.methods {
+    for m in lc.methods() {
         if m.receiver == MethodReceiver::Class
             && m.name_span.is_synthetic()
             && let Some(suffix) = m.name.as_str().strip_prefix("_preload_batch_bt_group_")
@@ -2085,7 +2131,8 @@ fn install_cruby_preload_tree(lc: &mut LibraryClass) {
         }
     }
 
-    let Some(preload_assoc) = lc.methods.iter_mut().find(|m| {
+    let class_name = lc.name.clone();
+    let Some(preload_assoc) = lc.methods_mut().find(|m| {
         m.receiver == MethodReceiver::Class
             && m.name.as_str() == "preload_associations"
             && m.name_span.is_synthetic()
@@ -2094,7 +2141,7 @@ fn install_cruby_preload_tree(lc: &mut LibraryClass) {
         return;
     };
 
-    let owner_const = format!("::{}", lc.name.0.as_str());
+    let owner_const = format!("::{}", class_name.0.as_str());
     let guard_src = format!(
         "def self._g(records, specs, query)\n  return nil if records.length == 0\n  return ActiveRecord::PreloaderBatch.run(self, records, specs, query) if equal?({owner_const}) && specs.any? {{ |s| s.is_a?(Hash) || s.is_a?(Array) }}\nend\n"
     );
@@ -2126,7 +2173,7 @@ fn install_cruby_preload_tree(lc: &mut LibraryClass) {
         m.name_span = Span::synthetic();
         m.enclosing_class = Some(lc.name.0.clone());
     }
-    lc.methods.extend(meta_methods);
+    lc.add_methods(meta_methods);
 }
 
 fn is_unknown_mass_attr_call(expr: &Expr, name_param: &Symbol) -> bool {
@@ -2146,7 +2193,7 @@ fn mass_attribute_writer_as_case(lc: &mut LibraryClass) {
     if lc.is_module {
         return;
     }
-    let Some(writer) = lc.methods.iter_mut().find(|m| {
+    let Some(writer) = lc.methods_mut().find(|m| {
         m.receiver == MethodReceiver::Instance
             && m.name.as_str() == "_assign_mass_attribute"
             && m.name_span.is_synthetic()
@@ -2201,11 +2248,11 @@ fn is_self_save_call(e: &Expr, name: &str) -> bool {
 /// halving generated Ruby code and ISeq memory for every model.
 fn dedup_update_methods(lc: &mut LibraryClass) {
     if lc.is_module
-        || lc.methods.iter().any(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == "_rh_apply_update_attrs")
+        || lc.methods().any(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == "_rh_apply_update_attrs")
     {
         return;
     }
-    let Some(upd_idx) = lc.methods.iter().position(|m| {
+    let Some(upd_idx) = lc.methods().position(|m| {
         m.receiver == MethodReceiver::Instance
             && m.name.as_str() == "update"
             && m.name_span.is_synthetic()
@@ -2215,7 +2262,7 @@ fn dedup_update_methods(lc: &mut LibraryClass) {
     }) else {
         return;
     };
-    let Some(bang_idx) = lc.methods.iter().position(|m| {
+    let Some(bang_idx) = lc.methods().position(|m| {
         m.receiver == MethodReceiver::Instance
             && m.name.as_str() == "update!"
             && m.name_span.is_synthetic()
@@ -2225,13 +2272,13 @@ fn dedup_update_methods(lc: &mut LibraryClass) {
     }) else {
         return;
     };
-    if lc.methods[upd_idx].params[0].name != lc.methods[bang_idx].params[0].name {
+    if lc.method_at(upd_idx).params[0].name != lc.method_at(bang_idx).params[0].name {
         return;
     }
-    let param = lc.methods[upd_idx].params[0].clone();
+    let param = lc.method_at(upd_idx).params[0].clone();
     let (prefix, save_call, save_bang_call, self_ref_tail) = {
-        let ExprNode::Seq { exprs: u_exprs } = &*lc.methods[upd_idx].body.node else { return };
-        let ExprNode::Seq { exprs: b_exprs } = &*lc.methods[bang_idx].body.node else { return };
+        let ExprNode::Seq { exprs: u_exprs } = &*lc.method_at(upd_idx).body.node else { return };
+        let ExprNode::Seq { exprs: b_exprs } = &*lc.method_at(bang_idx).body.node else { return };
         if u_exprs.len() < 4 || b_exprs.len() != u_exprs.len() + 1 {
             return;
         }
@@ -2282,15 +2329,15 @@ fn dedup_update_methods(lc: &mut LibraryClass) {
         mutates_self: true,
         block_param: None,
     };
-    lc.methods[upd_idx].body = Expr::new(
+    lc.method_at_mut(upd_idx).body = Expr::new(
         Span::synthetic(),
         ExprNode::Seq { exprs: vec![helper_call.clone(), save_call] },
     );
-    lc.methods[bang_idx].body = Expr::new(
+    lc.method_at_mut(bang_idx).body = Expr::new(
         Span::synthetic(),
         ExprNode::Seq { exprs: vec![helper_call, save_bang_call, self_ref_tail] },
     );
-    lc.methods.push(helper);
+    lc.add_method(helper);
 }
 
 /// On CRuby, narrow synthesized `if @__unloaded_columns; _missing_attribute(:col); end`
@@ -2340,8 +2387,8 @@ fn inline_unloaded_column_guard(expr: &mut Expr) {
 
 /// On CRuby, short-circuit `ActiveSupport.present_db(@__t_<col> ||= ActiveSupport.parse_db_time(@<col>_raw))`
 /// when `@<col>_raw.nil?`, avoiding both `parse_db_time(nil)` and `present_db(nil)` on NULL timestamps
-/// while preserving any preceding `_missing_attribute` guard.
-fn short_circuit_nil_temporal_reader(expr: &mut Expr) {
+/// while preserving any preceding `_missing_attribute` guard. Returns true when rewritten.
+fn short_circuit_nil_temporal_reader(expr: &mut Expr) -> bool {
     let raw_ivar = if let ExprNode::Send { recv: Some(r), method, args, block: None, .. } = &*expr.node
         && method.as_str() == "present_db"
         && args.len() == 1
@@ -2379,7 +2426,554 @@ fn short_circuit_nil_temporal_reader(expr: &mut Expr) {
                 else_branch: orig,
             },
         );
+        return true;
+    }
+    let mut changed = false;
+    expr.node.for_each_child_mut(&mut |c| changed |= short_circuit_nil_temporal_reader(c));
+    changed
+}
+
+/// On CRuby, upgrade synthesized `[]`, select-alias readers, and `has_attribute?`
+/// to check single-alias ivars (`@__rh_alias0_key`, `@__rh_alias0_val`) before
+/// falling back to `@__selected_aliases` Hash.
+fn rewrite_single_alias_readers(method: &mut MethodDef) {
+    if method.receiver != MethodReceiver::Instance {
         return;
     }
-    expr.node.for_each_child_mut(&mut short_circuit_nil_temporal_reader);
+    // 1. Model#[] wildcard fallback arm.
+    if method.name.as_str() == "[]" && method.params.len() == 1 {
+        let param_name = method.params[0].name.as_str().to_string();
+        let case_expr = match &mut *method.body.node {
+            ExprNode::Case { .. } => Some(&mut method.body),
+            ExprNode::Seq { exprs } => exprs.last_mut().filter(|e| matches!(&*e.node, ExprNode::Case { .. })),
+            _ => None,
+        };
+        if let Some(case_e) = case_expr
+            && let ExprNode::Case { arms, .. } = &mut *case_e.node
+            && let Some(last_arm) = arms.last_mut()
+            && matches!(last_arm.pattern, crate::expr::Pattern::Wildcard)
+            && let ExprNode::If { cond, then_branch, else_branch } = &*last_arm.body.node
+            && matches!(&*then_branch.node, ExprNode::Lit { value: Literal::Nil })
+            && matches!(
+                &*cond.node,
+                ExprNode::Send { recv: Some(r), method: m, args, block: None, .. }
+                    if m.as_str() == "nil?" && args.is_empty()
+                        && matches!(&*r.node, ExprNode::Ivar { name } if name.as_str() == "__selected_aliases")
+            )
+            && is_selected_alias_lookup(else_branch, &param_name)
+        {
+            let src = format!(
+                "def _a({param_name})\n  __rh_ak = {param_name}.to_s\n  if @__rh_alias0_key == __rh_ak\n    @__rh_alias0_val\n  elsif @__selected_aliases.nil?\n    nil\n  else\n    @__selected_aliases[__rh_ak]\n  end\nend\n"
+            );
+            let parsed = crate::runtime_src::parse_methods(&src).expect("record_reads: alias0 [] parses");
+            last_arm.body = parsed.into_iter().next().unwrap().body;
+        }
+        return;
+    }
+
+    // 2. Synthesized `has_attribute?(name)` from `select_aliases.rs`.
+    if method.name.as_str() == "has_attribute?" && method.params.len() == 1 {
+        let param_name = method.params[0].name.as_str().to_string();
+        if let ExprNode::Seq { exprs } = &*method.body.node
+            && exprs.len() == 4
+            && matches!(
+                &*exprs[1].node,
+                ExprNode::Assign { target: LValue::Var { name, .. }, value }
+                    if name.as_str() == "selected"
+                        && matches!(&*value.node, ExprNode::Ivar { name: iv } if iv.as_str() == "__selected_aliases")
+            )
+        {
+            let src = format!(
+                "def has_attribute?({param_name})\n  return true if super\n  __rh_ak = {param_name}.is_a?(::Symbol) ? {param_name}.name : {param_name}.to_s\n  return true if @__rh_alias0_key == __rh_ak\n  selected = @__selected_aliases\n  return false if selected.nil?\n  selected.key?(__rh_ak)\nend\n"
+            );
+            let parsed = crate::runtime_src::parse_methods(&src).expect("record_reads: alias0 has_attribute? parses");
+            method.body = parsed.into_iter().next().unwrap().body;
+        }
+        return;
+    }
+
+    // 3. Synthesized select-alias reader `def <alias>` from `select_aliases.rs`.
+    if method.params.is_empty()
+        && let ExprNode::Seq { exprs } = &mut *method.body.node
+        && exprs.len() == 3
+        && matches!(
+            &*exprs[0].node,
+            ExprNode::Assign { target: LValue::Var { name, .. }, value }
+                if name.as_str() == "selected"
+                    && matches!(&*value.node, ExprNode::Ivar { name: iv } if iv.as_str() == "__selected_aliases")
+        )
+    {
+        let alias_lit = super::expr::ruby_str_literal(method.name.as_str());
+        let src = format!("def _r\n  return @__rh_alias0_val if @__rh_alias0_key == {alias_lit}\nend\n");
+        let guard = crate::runtime_src::parse_methods(&src)
+            .expect("record_reads: alias0 reader guard parses")
+            .remove(0)
+            .body;
+        exprs.insert(0, guard);
+    }
+}
+
+/// Synthesize `_rh_iso8601_<col>(digits = 0, utc = false)` and `_rh_json_<col>`
+/// on CRuby models for each synthetic datetime column backed by `@<col>_raw`.
+fn install_raw_db_time_helpers(lc: &mut LibraryClass, dt_cols: &[Symbol]) {
+    if lc.is_module || dt_cols.is_empty() {
+        return;
+    }
+    let mut src = String::new();
+    for col in dt_cols {
+        let c = col.as_str();
+        let iso_name = format!("_rh_iso8601_{c}");
+        let json_name = format!("_rh_json_{c}");
+        if !lc.methods().any(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == iso_name) {
+            src.push_str(&format!(
+                "def {iso_name}(digits = 0, utc = false)\n  _missing_attribute(:{c}) if @__unloaded_columns && @__unloaded_columns.include?(:{c})\n  return nil if @{c}_raw.nil?\n  utc ? ::ActiveSupport._raw_db_time_utc_iso8601(@{c}_raw, digits) : ::ActiveSupport._raw_db_time_to_iso8601(@{c}_raw, digits)\nend\n"
+            ));
+        }
+        if !lc.methods().any(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == json_name) {
+            src.push_str(&format!(
+                "def {json_name}\n  _missing_attribute(:{c}) if @__unloaded_columns && @__unloaded_columns.include?(:{c})\n  return nil if @{c}_raw.nil?\n  ::ActiveSupport._raw_db_time_to_json(@{c}_raw)\nend\n"
+            ));
+        }
+    }
+    if src.is_empty() {
+        return;
+    }
+    let mut helpers = crate::runtime_src::parse_methods(&src)
+        .expect("record_reads: raw db time helpers parse");
+    for m in &mut helpers {
+        m.receiver = MethodReceiver::Instance;
+        m.name_span = Span::synthetic();
+        m.enclosing_class = Some(lc.name.0.clone());
+    }
+    for m in helpers {
+        lc.add_method(m);
+    }
+}
+
+/// Enable sibling batch auto-preloading (`@__rh_batch_peers`) and write-gen-safe
+/// `has_one` nil caching (`@<name>_nil_wgen`) on CRuby models.
+fn install_cruby_peer_batch_preloading(lc: &mut LibraryClass, app: &crate::App) {
+    if lc.is_module {
+        return;
+    }
+    let Some(model) = app.models.iter().find(|m| m.name == lc.name) else {
+        return;
+    };
+    let user_methods: HashSet<&str> = model
+        .methods()
+        .filter(|m| m.receiver == MethodReceiver::Instance)
+        .map(|m| m.name.as_str())
+        .collect();
+
+    // 1. Add optional `__rh_into = nil` parameter to direct `_preload_batch_<name>(records)`
+    //    methods (`BelongsTo`, `HasOne`, `HasMany`, `HasManyScoped`) so peer batch lookups
+    //    can populate a per-request map without eagerly setting `@<assoc>_loaded` on untouched peers.
+    let mut peer_capable: HashSet<String> = HashSet::default();
+    for m in lc.methods_mut() {
+        if m.receiver != MethodReceiver::Class || !m.name_span.is_synthetic() || m.params.len() != 1 {
+            continue;
+        }
+        let Some(assoc_name) = m.name.as_str().strip_prefix("_preload_batch_") else { continue };
+        if assoc_name.starts_with("bt_group_") {
+            continue;
+        }
+        let ExprNode::Seq { exprs } = &mut *m.body.node else { continue };
+        if exprs.len() < 4 {
+            continue;
+        }
+        let Some(last_var) = (match &*exprs[exprs.len() - 1].node {
+            ExprNode::Var { name, .. } => Some(name.as_str().to_string()),
+            _ => None,
+        }) else {
+            continue;
+        };
+        // Second-to-last statement must be `records.each { |r| ... }`.
+        let each_idx = exprs.len() - 2;
+        let is_records_each = matches!(
+            &*exprs[each_idx].node,
+            ExprNode::Send { recv: Some(r), method, args, block: Some(_), .. }
+                if method.as_str() == "each" && args.is_empty()
+                    && matches!(&*r.node, ExprNode::Var { name, .. } if name == &m.params[0].name)
+        );
+        if !is_records_each {
+            continue;
+        }
+        let has_by_id = exprs[..each_idx].iter().any(|e| {
+            matches!(&*e.node, ExprNode::Assign { target: LValue::Var { name, .. }, .. } if name.as_str() == "by_id")
+        });
+        let has_grouped = exprs[..each_idx].iter().any(|e| {
+            matches!(&*e.node, ExprNode::Assign { target: LValue::Var { name, .. }, .. } if name.as_str() == "grouped")
+        });
+        let has_ids = exprs[..each_idx].iter().any(|e| {
+            matches!(&*e.node, ExprNode::Assign { target: LValue::Var { name, .. }, .. } if name.as_str() == "ids")
+        });
+        if !has_ids || (!has_by_id && !has_grouped) {
+            continue;
+        }
+        let map_var = if has_grouped { "grouped" } else { "by_id" };
+        let hook_src = format!(
+            "def self._h\n  if !__rh_into.nil?\n    ids.each {{ |__rh_k| __rh_into[__rh_k] = {map_var}[__rh_k] }}\n    return {last_var}\n  end\nend\n"
+        );
+        let hook_expr = crate::runtime_src::parse_methods(&hook_src)
+            .expect("record_reads: peer batch into hook parses")
+            .remove(0)
+            .body;
+        m.params.push(crate::dialect::Param {
+            name: Symbol::from("__rh_into"),
+            default: Some(Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Nil })),
+            rest: false,
+            keyword: false,
+            forwarding: false,
+            from_keyword: false,
+            from_kwrest: false,
+        });
+        exprs.insert(each_idx, hook_expr);
+        peer_capable.insert(assoc_name.to_string());
+    }
+
+    // 2. Instrument synthesized association readers for peer batch lookup + `has_one` nil cache.
+    let mut has_one_nil_names: Vec<String> = Vec::new();
+    let mut seen_assocs: HashSet<&str> = HashSet::default();
+    for assoc in model.associations().collect::<Vec<_>>().into_iter().rev() {
+        let name = assoc.name().as_str();
+        if !seen_assocs.insert(name) || user_methods.contains(name) {
+            continue;
+        }
+        let has_peer_batch = peer_capable.contains(name);
+        match assoc {
+            crate::dialect::Association::BelongsTo { foreign_key, polymorphic: false, .. } if has_peer_batch => {
+                let fk = foreign_key.as_str();
+                if let Some(reader) = lc.methods_mut().find(|m| {
+                    m.receiver == MethodReceiver::Instance && m.name.as_str() == name && m.params.is_empty()
+                }) && let ExprNode::Seq { exprs } = &mut *reader.body.node
+                    && exprs.len() >= 2
+                    && matches!(&*exprs[0].node, ExprNode::If { cond, .. } if matches!(&*cond.node, ExprNode::Ivar { name: iv } if iv.as_str() == format!("{name}_loaded")))
+                {
+                    let src = format!(
+                        "def _p\n  if !::Fiber[:__rh_peer_map].nil? && !@{fk}.nil? && @{fk} != 0 && @{fk} != \"\"\n    __rh_pv = self.class._rh_peer_batch_lookup(self, :{name}, @{fk}, :{fk})\n    unless __rh_pv.equal?(::ActiveRecord::Base::RH_PEER_MISS)\n      _preload_{name}(__rh_pv)\n      return @{name}_cache\n    end\n  end\nend\n"
+                    );
+                    let hook = crate::runtime_src::parse_methods(&src)
+                        .expect("record_reads: belongs_to peer hook parses")
+                        .remove(0)
+                        .body;
+                    exprs.insert(1, hook);
+                }
+            }
+            crate::dialect::Association::HasOne { primary_key, through: None, .. } => {
+                let ok = primary_key.as_ref().map(|s| s.as_str()).unwrap_or("id");
+                if let Some(reader) = lc.methods_mut().find(|m| {
+                    m.receiver == MethodReceiver::Instance && m.name.as_str() == name && m.params.is_empty()
+                }) && let ExprNode::Seq { exprs } = &mut *reader.body.node
+                    && exprs.len() >= 2
+                    && matches!(&*exprs[0].node, ExprNode::If { cond, .. } if matches!(&*cond.node, ExprNode::Ivar { name: iv } if iv.as_str() == format!("{name}_loaded")))
+                {
+                    // Upgrade `if @<name>_cache.nil?; nil; else; @<name>_loaded = true; end`
+                    // to stamp `@<name>_nil_wgen = ::Db.write_generation` on nil.
+                    let mut upgraded_nil_cache = false;
+                    for stmt in exprs.iter_mut() {
+                        if let ExprNode::If { cond, then_branch, else_branch } = &mut *stmt.node
+                            && matches!(&*then_branch.node, ExprNode::Lit { value: Literal::Nil })
+                            && matches!(
+                                &*cond.node,
+                                ExprNode::Send { recv: Some(r), method, args, block: None, .. }
+                                    if method.as_str() == "nil?" && args.is_empty()
+                                        && matches!(&*r.node, ExprNode::Ivar { name: iv } if iv.as_str() == format!("{name}_cache"))
+                            )
+                            && matches!(
+                                &*else_branch.node,
+                                ExprNode::Assign { target: LValue::Ivar { name: iv }, .. }
+                                    if iv.as_str() == format!("{name}_loaded")
+                            )
+                        {
+                            let stamp_src = format!(
+                                "def _s\n  if defined?(::Db) && ::Db.respond_to?(:write_generation) && (!::Db.respond_to?(:_current_scopes) || ::Db._current_scopes.nil?)\n    @{name}_nil_wgen = ::Db.write_generation\n    @{name}_nil_snap = ::Db.respond_to?(:read_snapshot_token) ? ::Db.read_snapshot_token : nil\n    @{name}_nil_dv = @{name}_nil_snap ? nil : (::Db.respond_to?(:current_data_version) ? ::Db.current_data_version : nil)\n  end\nend\n"
+                            );
+                            *then_branch = crate::runtime_src::parse_methods(&stamp_src)
+                                .expect("record_reads: has_one nil wgen stamp parses")
+                                .remove(0)
+                                .body;
+                            upgraded_nil_cache = true;
+                            break;
+                        }
+                    }
+                    let mut insert_at = 1usize;
+                    if upgraded_nil_cache {
+                        let guard_src = format!(
+                            "def _g\n  return nil if !@{name}_nil_wgen.nil? && defined?(::Db) && ::Db.respond_to?(:write_generation) && (!::Db.respond_to?(:_current_scopes) || ::Db._current_scopes.nil?) && @{name}_nil_wgen == ::Db.write_generation && (@{name}_nil_snap ? (::Db.respond_to?(:read_snapshot_token) && ::Db.read_snapshot_token == @{name}_nil_snap) : (!::Db.respond_to?(:current_data_version) || @{name}_nil_dv == ::Db.current_data_version))\nend\n"
+                        );
+                        let guard = crate::runtime_src::parse_methods(&guard_src)
+                            .expect("record_reads: has_one nil wgen guard parses")
+                            .remove(0)
+                            .body;
+                        exprs.insert(insert_at, guard);
+                        insert_at += 1;
+                        has_one_nil_names.push(name.to_string());
+                    }
+                    // Skip past unsaved-owner early-return guard if present.
+                    if insert_at < exprs.len()
+                        && matches!(&*exprs[insert_at].node, ExprNode::If { then_branch, .. } if matches!(&*then_branch.node, ExprNode::Return { .. }))
+                    {
+                        insert_at += 1;
+                    }
+                    if has_peer_batch {
+                        let nil_branch = if upgraded_nil_cache {
+                            format!("if defined?(::Db) && ::Db.respond_to?(:write_generation) && (!::Db.respond_to?(:_current_scopes) || ::Db._current_scopes.nil?)\n          @{name}_nil_wgen = ::Db.write_generation\n          @{name}_nil_snap = ::Db.respond_to?(:read_snapshot_token) ? ::Db.read_snapshot_token : nil\n    @{name}_nil_dv = @{name}_nil_snap ? nil : (::Db.respond_to?(:current_data_version) ? ::Db.current_data_version : nil)\n        end\n        return nil")
+                        } else {
+                            format!("_preload_{name}(nil)\n        return @{name}_cache")
+                        };
+                        let src = format!(
+                            "def _p\n  if !::Fiber[:__rh_peer_map].nil? && !@{ok}.nil? && @{ok} != 0 && @{ok} != \"\"\n    __rh_pv = self.class._rh_peer_batch_lookup(self, :{name}, @{ok}, :{ok})\n    unless __rh_pv.equal?(::ActiveRecord::Base::RH_PEER_MISS)\n      if __rh_pv.nil?\n        {nil_branch}\n      else\n        _preload_{name}(__rh_pv)\n        return @{name}_cache\n      end\n    end\n  end\nend\n"
+                        );
+                        let hook = crate::runtime_src::parse_methods(&src)
+                            .expect("record_reads: has_one peer hook parses")
+                            .remove(0)
+                            .body;
+                        exprs.insert(insert_at, hook);
+                    }
+                }
+            }
+            crate::dialect::Association::HasMany { primary_key, through: None, scope: None, .. } if has_peer_batch => {
+                let ok = primary_key.as_ref().map(|s| s.as_str()).unwrap_or("id");
+                if let Some(reader) = lc.methods_mut().find(|m| {
+                    m.receiver == MethodReceiver::Instance && m.name.as_str() == name && m.params.is_empty()
+                }) && let ExprNode::Seq { exprs } = &mut *reader.body.node
+                {
+                    // Find `return ActiveRecord::Relation._association_proxy(...) if @<name>_loaded`.
+                    let proxy_ret_pos = exprs.iter().position(|e| {
+                        matches!(
+                            &*e.node,
+                            ExprNode::If { cond, then_branch, .. }
+                                if matches!(&*cond.node, ExprNode::Ivar { name: iv } if iv.as_str() == format!("{name}_loaded"))
+                                    && matches!(&*then_branch.node, ExprNode::Return { value } if matches!(&*value.node, ExprNode::Send { method, .. } if method.as_str() == "_association_proxy"))
+                        )
+                    });
+                    if let Some(pos) = proxy_ret_pos
+                        && let ExprNode::If { then_branch, .. } = &*exprs[pos].node
+                        && let ExprNode::Return { value: proxy_call } = &*then_branch.node
+                    {
+                        let proxy_expr = proxy_call.clone();
+                        let mut insert_at = pos + 1;
+                        if insert_at < exprs.len()
+                            && matches!(&*exprs[insert_at].node, ExprNode::If { then_branch, .. } if matches!(&*then_branch.node, ExprNode::Return { .. }))
+                        {
+                            insert_at += 1;
+                        }
+                        let src = format!(
+                            "def _p\n  if !::Fiber[:__rh_peer_map].nil? && !@{ok}.nil? && @{ok} != 0 && @{ok} != \"\" && (!instance_variable_defined?(:@__held_{name}) || @__held_{name}.nil? || @__held_{name}.empty?)\n    __rh_pv = self.class._rh_peer_batch_lookup(self, :{name}, @{ok}, :{ok})\n    unless __rh_pv.equal?(::ActiveRecord::Base::RH_PEER_MISS)\n      _preload_{name}(__rh_pv.nil? ? [] : __rh_pv)\n      return RH_PEER_PROXY_PLACEHOLDER\n    end\n  end\nend\n"
+                        );
+                        let mut hook = crate::runtime_src::parse_methods(&src)
+                            .expect("record_reads: has_many peer hook parses")
+                            .remove(0)
+                            .body;
+                        fn replace_proxy(e: &mut Expr, with: &Expr) {
+                            if matches!(&*e.node, ExprNode::Const { path } if path.len() == 1 && path[0].as_str() == "RH_PEER_PROXY_PLACEHOLDER") {
+                                *e = with.clone();
+                                return;
+                            }
+                            e.node.for_each_child_mut(&mut |c| replace_proxy(c, with));
+                        }
+                        replace_proxy(&mut hook, &proxy_expr);
+                        exprs.insert(insert_at, hook);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // 3. Clear `@<name>_nil_wgen = nil` on `_adapter_reload`, `reload_<name>`, and `reset_<name>`.
+    if !has_one_nil_names.is_empty() {
+        for name in &has_one_nil_names {
+            let reload_name = format!("reload_{name}");
+            let reset_name = format!("reset_{name}");
+            let clear_src = format!("def _c\n  @{name}_nil_wgen = nil\n  @{name}_nil_dv = nil\nend\n");
+            let clear_stmt = crate::runtime_src::parse_methods(&clear_src)
+                .expect("record_reads: nil wgen clear parses")
+                .remove(0)
+                .body;
+            for target_name in [reload_name.as_str(), reset_name.as_str(), "_adapter_reload"] {
+                if let Some(m) = lc.methods_mut().find(|m| {
+                    m.receiver == MethodReceiver::Instance && m.name.as_str() == target_name
+                }) {
+                    let old = std::mem::replace(&mut m.body, Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Nil }));
+                    m.body = Expr::new(Span::synthetic(), ExprNode::Seq { exprs: vec![clear_stmt.clone(), old] });
+                }
+            }
+        }
+    }
+}
+
+fn is_db_const(expr: &Expr) -> bool {
+    matches!(&*expr.node, ExprNode::Const { path } if path.len() == 1 && path[0].as_str() == "Db")
+}
+
+fn expr_mentions_var(expr: &Expr, name: &Symbol) -> bool {
+    let mut found = matches!(&*expr.node, ExprNode::Var { name: n, .. } if n == name);
+    if !found {
+        expr.node.for_each_child(&mut |child| {
+            if !found {
+                found = expr_mentions_var(child, name);
+            }
+        });
+    }
+    found
+}
+
+/// On CRuby, rewrite folded multi-row `Db.prepare(sql)` + `results = []` +
+/// `while Db.step?(stmt); results << Target.from_stmt(stmt); end` +
+/// `Db.finalize(stmt)` sequences (with no `Db.bind_*` calls) into
+/// `Target._hydrate_all(sql)` so unscoped `has_many` lazy readers and folded
+/// `where` queries hit bulk `Db._fetch_rows` + `_hydrate_from_row` (and Rubun's
+/// direct C SQLite hydrator).
+fn rewrite_folded_multi_hydrate(expr: &mut Expr, hydrate_all_models: &HashSet<ClassId>) {
+    expr.node
+        .for_each_child_mut(&mut |child| rewrite_folded_multi_hydrate(child, hydrate_all_models));
+    let ExprNode::Seq { exprs } = expr.node.as_mut() else { return };
+    let mut i = 0;
+    while i + 3 < exprs.len() {
+        let matched = (|| {
+            let ExprNode::Assign {
+                target: LValue::Var { name: stmt_var, .. },
+                value: prep_val,
+            } = &*exprs[i].node
+            else {
+                return None;
+            };
+            let ExprNode::Send {
+                recv: Some(prep_recv),
+                method: prep_method,
+                args: prep_args,
+                block: None,
+                ..
+            } = &*prep_val.node
+            else {
+                return None;
+            };
+            if !is_db_const(prep_recv) || prep_method.as_str() != "prepare" || prep_args.len() != 1 {
+                return None;
+            }
+            let ExprNode::Assign {
+                target: LValue::Var { id: res_id, name: res_var },
+                value: init_val,
+            } = &*exprs[i + 1].node
+            else {
+                return None;
+            };
+            if !matches!(&*init_val.node, ExprNode::Array { elements, .. } if elements.is_empty()) {
+                return None;
+            }
+            let ExprNode::While { cond, body, until_form: false } = &*exprs[i + 2].node else {
+                return None;
+            };
+            let ExprNode::Send {
+                recv: Some(step_recv),
+                method: step_method,
+                args: step_args,
+                block: None,
+                ..
+            } = &*cond.node
+            else {
+                return None;
+            };
+            if !is_db_const(step_recv)
+                || step_method.as_str() != "step?"
+                || step_args.len() != 1
+                || !matches!(&*step_args[0].node, ExprNode::Var { name, .. } if name == stmt_var)
+            {
+                return None;
+            }
+            let push_expr = match &*body.node {
+                ExprNode::Seq { exprs: body_exprs } if body_exprs.len() == 1 => &body_exprs[0],
+                _ => body,
+            };
+            let ExprNode::Send {
+                recv: Some(push_recv),
+                method: push_method,
+                args: push_args,
+                block: None,
+                ..
+            } = &*push_expr.node
+            else {
+                return None;
+            };
+            if push_method.as_str() != "<<"
+                || push_args.len() != 1
+                || !matches!(&*push_recv.node, ExprNode::Var { name, .. } if name == res_var)
+            {
+                return None;
+            }
+            let ExprNode::Send {
+                recv: Some(from_recv),
+                method: from_method,
+                args: from_args,
+                block: None,
+                ..
+            } = &*push_args[0].node
+            else {
+                return None;
+            };
+            if from_method.as_str() != "from_stmt"
+                || from_args.len() != 1
+                || !matches!(&*from_args[0].node, ExprNode::Var { name, .. } if name == stmt_var)
+            {
+                return None;
+            }
+            let ExprNode::Const { path: target_path } = &*from_recv.node else {
+                return None;
+            };
+            let target_id = ClassId(Symbol::from(
+                target_path.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("::"),
+            ));
+            if !hydrate_all_models.contains(&target_id) {
+                return None;
+            }
+            let ExprNode::Send {
+                recv: Some(fin_recv),
+                method: fin_method,
+                args: fin_args,
+                block: None,
+                ..
+            } = &*exprs[i + 3].node
+            else {
+                return None;
+            };
+            if !is_db_const(fin_recv)
+                || fin_method.as_str() != "finalize"
+                || fin_args.len() != 1
+                || !matches!(&*fin_args[0].node, ExprNode::Var { name, .. } if name == stmt_var)
+            {
+                return None;
+            }
+            if exprs[i + 4..].iter().any(|e| expr_mentions_var(e, stmt_var)) {
+                return None;
+            }
+            Some((prep_args[0].clone(), target_path.clone(), *res_id, res_var.clone()))
+        })();
+        if let Some((sql_expr, target_path, res_id, res_var)) = matched {
+            let s = Span::synthetic();
+            let hydrate_call = Expr::new(
+                s,
+                ExprNode::Send {
+                    recv: Some(Expr::new(s, ExprNode::Const { path: target_path })),
+                    method: Symbol::from("_hydrate_all"),
+                    args: vec![sql_expr],
+                    block: None,
+                    parenthesized: true,
+                },
+            );
+            let assign = Expr::new(
+                s,
+                ExprNode::Assign {
+                    target: LValue::Var { id: res_id, name: res_var },
+                    value: hydrate_call,
+                },
+            );
+            // Always keep any trailing `res_var` expression (`exprs[i + 4]`):
+            // assigning preserves `res_var` for enclosing scopes while the
+            // trailing read avoids Ruby `-wc` "assigned but unused variable"
+            // warnings when `res_var` is the tail return value.
+            exprs.splice(i..=i + 3, [assign]);
+        }
+        i += 1;
+    }
 }

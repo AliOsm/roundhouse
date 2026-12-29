@@ -266,7 +266,9 @@ pub(super) fn dispatch_method_by_recv_ty(
     // before the per-method bridge appends `.<rust_method>(...)`.
     // Mirrors the bare-var clone-suppression path too.
     let raw_recv_s = super::super::emit_send_recv(recv);
-    let args_s: Vec<String> = args.iter().map(emit_expr).collect();
+    // A non-matching bridge falls through to typed argument rendering.
+    // Avoid declaring locals in an argument we are going to discard.
+    let args_s = std::cell::LazyCell::new(|| args.iter().map(emit_expr).collect::<Vec<_>>());
     // Peel `Union<T, Nil>` to `T` for dispatch. The body-typer reports
     // Ruby's nil-on-miss shape but rust emits panic-on-miss, so the
     // runtime value really is `T`. Matching `Some(Ty::Str)` directly
@@ -514,6 +516,18 @@ pub(super) fn dispatch_method_by_recv_ty(
             "to_s" if args.is_empty() => Some(ruby_to_s_emit(recv, &recv_s, false)),
             _ => None,
         },
+        // A nilable pair is an Option, but a union of multiple container
+        // types shares one JSON representation. Only bridge operations
+        // that are defined on every member of that union.
+        Some(ty @ Ty::Union { variants })
+            if args.is_empty()
+                && matches!(method, "length" | "size" | "empty?")
+                && super::super::super::ty::rust_value_shaped(ty)
+                && variants.iter().all(|t| matches!(t, Ty::Str | Ty::Array { .. } | Ty::Hash { .. })) =>
+        {
+            let op = if method == "empty?" { "is_empty" } else { "length" };
+            Some(format!("crate::param_value::{op}(&({recv_s}))"))
+        }
         // Heterogeneous unions / ParamValue / Var that rust-emit as
         // Value (e.g. `optional_value_attr`'s column union). Fully-
         // qualified so files that don't `use RubyToS` still compile
@@ -689,8 +703,7 @@ mod tests {
             .find(|class| class.name.0.as_str() == "Probe")
             .expect("Probe");
         let method = class
-            .methods
-            .iter()
+            .methods()
             .find(|m| m.name.as_str() == method_name)
             .unwrap_or_else(|| panic!("missing {method_name}"));
         method.body.clone()
