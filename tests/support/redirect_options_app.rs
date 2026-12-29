@@ -11,6 +11,7 @@ pub const ANSWERS: &[(&str, u16, &str)] = &[
     ("/by_strings", 302, "https://other.test/here"),
     ("/over_defaults", 302, "https://other.test:8443/defaulted"),
     ("/no_host", 500, ""),
+    ("/nothing_given", 302, "http://x/nothing_given"),
     ("/whole", 302, "http://x/here"),
     ("/status_hash", 301, "http://x/here"),
     ("/by_proc", 302, "http://x/here"),
@@ -54,6 +55,10 @@ pub fn app() -> emit_and_run::Overlay {
   rescue ArgumentError => e
     raise unless e.message.start_with?("Missing host to link to!")
     head :internal_server_error
+  end
+
+  def nothing_given
+    redirect_to()
   end
 
   def whole

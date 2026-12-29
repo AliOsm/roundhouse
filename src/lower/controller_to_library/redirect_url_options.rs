@@ -197,11 +197,15 @@ fn plain_redirect(e: &Expr) -> Option<Expr> {
         return None;
     }
     let mut args = args.clone();
-    let mut changed = false;
+    // Given nothing, Rails goes by no options: to the action itself.
+    let mut changed = args.is_empty();
+    if changed {
+        args.push(Expr::new(e.span, ExprNode::Hash { entries: Vec::new(), kwargs: false }));
+    }
     let asked = args.first().and_then(proc_body);
     // Not beside a value the call would work out: Rails runs the proc after it.
     let settled = args[1..].iter().all(|arg| match &*arg.node {
-        ExprNode::Hash { entries, .. } => entries.iter().all(|(_, value)| matches!(&*value.node, ExprNode::Lit { .. })),
+        ExprNode::Hash { entries, .. } => entries.iter().all(|(key, value)| [key, value].iter().all(|e| matches!(&*e.node, ExprNode::Lit { .. }))),
         node => matches!(node, ExprNode::Lit { .. }),
     });
     if let Some(body) = asked.filter(|_| settled) {
@@ -225,8 +229,8 @@ fn proc_body(e: &Expr) -> Option<Expr> {
         ExprNode::Lambda { .. } => e,
         _ => return None,
     };
-    let ExprNode::Lambda { params, rest_param: None, extra_params, body, .. } = &*lambda.node else { return None };
-    (params.is_empty() && extra_params.is_empty() && !matches!(&*body.node, ExprNode::Seq { .. })).then(|| body.clone())
+    let ExprNode::Lambda { params, rest_param: None, extra_params, block_param: None, block_locals, body, .. } = &*lambda.node else { return None };
+    (params.is_empty() && extra_params.is_empty() && block_locals.is_empty() && !matches!(&*body.node, ExprNode::Seq { .. })).then(|| body.clone())
 }
 
 /// The url options `redirect_to` or `url_for` is given: a Hash literal, its keys the route's or the query's. Not `redirect_back`'s
