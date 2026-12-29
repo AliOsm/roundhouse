@@ -2537,18 +2537,22 @@ pub(crate) fn scope_is_row_preserving(scope: &Expr) -> bool {
 
 /// The columns a written-out scope compares: Rails' association puts its own in place of a default scope's.
 fn where_columns(scope: &Expr) -> Vec<Symbol> {
-    let mut out = Vec::new();
-    let mut at = Some(scope);
-    while let Some(ExprNode::Send { recv, method, args, .. }) = at.map(|e| &*e.node) {
-        // Not `order(reader: :desc)`'s.
-        for arg in args.iter().filter(|_| method.as_str() == "where") {
-            let ExprNode::Hash { entries, .. } = &*arg.node else { continue };
+    /// `where(loans: { reader: "ann" })` compares `reader`.
+    fn keys(condition: &Expr, out: &mut Vec<Symbol>) {
+        if let ExprNode::Hash { entries, .. } = &*condition.node {
             out.extend(entries.iter().filter_map(|(k, _)| match &*k.node {
                 ExprNode::Lit { value: Literal::Sym { value } } => Some(value.clone()),
                 ExprNode::Lit { value: Literal::Str { value } } => Some(Symbol::from(value.as_str())),
                 _ => None,
             }));
         }
+        condition.node.for_each_child(&mut |c| keys(c, out));
+    }
+    let mut out = Vec::new();
+    let mut at = Some(scope);
+    while let Some(ExprNode::Send { recv, method, args, .. }) = at.map(|e| &*e.node) {
+        // Not `order(reader: :desc)`'s.
+        args.iter().filter(|_| method.as_str() == "where").for_each(|arg| keys(arg, &mut out));
         at = recv.as_ref();
     }
     out

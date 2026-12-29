@@ -36,6 +36,7 @@ fn a_scope_the_query_would_not_answer_alike_stays_reported() {
         app().write("app/models/library.rb", &ordered).write("app/models/loan.rb", scoped),
         app().write("app/models/library.rb", &ordered).write("app/models/loan.rb", named),
         app().write("app/models/library.rb", &library("-> { where(reader: \"ann\") }, class_name: \"Loan\"")).write("app/models/loan.rb", overlapping),
+        app().write("app/models/library.rb", &library("-> { where(loans: { reader: \"ann\" }) }, class_name: \"Loan\"")).write("app/models/loan.rb", overlapping),
     ] {
         let (_emitted, errors) = case.emit(roundhouse::project::BuildTarget::Ruby);
         assert!(errors.iter().any(|e| e.contains("records passed as a relation")), "{errors:?}");
