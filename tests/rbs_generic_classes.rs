@@ -373,10 +373,10 @@ fn app_calls(target: roundhouse::project::BuildTarget) -> String {
         ruby += "end\n";
         rbs += "end\n";
     }
-    ruby += "class Lookup\n def initialize; end\n def echo(k); k; end\n def self.run; Lookup.new.echo(42); end\nend\n";
-    rbs += "class Lookup[T]\n def initialize: () -> void\n def echo: (T k) -> T\n def self.run: () -> untyped\nend\n";
-    ruby += "class Tagged\n def initialize(label: 'ok', code:); @label=label; @code=code; end\n def echo(k); k; end\n def self.run; Tagged.new(code: 1).echo(42); end\nend\n";
-    rbs += "class Tagged[T]\n def initialize: (code: Integer, ?label: String) -> void\n def echo: (T k) -> T\n def self.run: () -> untyped\nend\n";
+    ruby += "class Lookup\n def initialize; end\n def echo(k); k; end\n def self.run; Lookup.new.echo(42); end\n def self.bare; new.echo(43); end\nend\n";
+    rbs += "class Lookup[T]\n def initialize: () -> void\n def echo: (T k) -> T\n def self.run: () -> untyped\n def self.bare: () -> untyped\nend\n";
+    ruby += "class Tagged\n def initialize(label: 'ok', code:); @label=label; @code=code; end\n def echo(k); k; end\n def self.run; Tagged.new(code: 1).echo(42); end\n def self.bare; new(code: 1).echo(43); end\nend\n";
+    rbs += "class Tagged[T]\n def initialize: (code: Integer, ?label: String) -> void\n def echo: (T k) -> T\n def self.run: () -> untyped\n def self.bare: () -> untyped\nend\n";
     ruby += "class Bag\n def initialize(seed); @seed=seed; @items=[nil]; @map={'x'=>nil}; end\n def items; @items; end\n def map; @map; end\nend\n";
     rbs += "class Bag[T]\n @items: Array[T?]\n @map: Hash[String,T?]\n def initialize: (T seed) -> void\n def items: () -> Array[T?]\n def map: () -> Hash[String,T?]\nend\n";
     ruby += "class Coupled\n def initialize(items, right); @items = items; @right = right; end\n def items; @items; end\nend\n";
@@ -445,8 +445,10 @@ end
         // Check the emitted untyped boundary before assembling that harness.
         if path.ends_with("/lookup.rs") {
             assert!(body.contains("Lookup::<serde_json::Value>::new().echo(serde_json::Value::from(42_i64))"), "{body}");
+            assert!(body.contains("Lookup::<serde_json::Value>::new().echo(serde_json::Value::from(43_i64))"), "{body}");
         } else if path.ends_with("/tagged.rs") {
             assert!(body.contains(r#"Tagged::<serde_json::Value>::new("ok", 1_i64).echo(serde_json::Value::from(42_i64))"#), "{body}");
+            assert!(body.contains(r#"Tagged::<serde_json::Value>::new("ok", 1_i64).echo(serde_json::Value::from(43_i64))"#), "{body}");
         } else if path.ends_with("/article.rs") || path.ends_with("/Article.kt") {
             let (start, end) = if rust {
                 ("pub fn probe_", "\n    }")
@@ -492,7 +494,9 @@ end
 fn kotlin_app_emits_typed_constructors_without_a_jvm() {
     let code = app_calls(roundhouse::project::BuildTarget::Kotlin);
     assert!(code.contains("Lookup<Any?>().echo(42L)"), "{code}");
+    assert!(code.contains("Lookup<Any?>().echo(43L)"), "{code}");
     assert!(code.contains(r#"Tagged<Any?>(code = 1L).echo(42L)"#), "{code}");
+    assert!(code.contains(r#"Tagged<Any?>(code = 1L).echo(43L)"#), "{code}");
     assert!(code.contains("fun probeFactory(): Long"), "{code}");
 }
 
@@ -793,7 +797,9 @@ fun main() {
     check(Bag(42L).items() == listOf(null))
     check(Bag(42L).map() == mapOf("x" to null))
     check(Lookup.run() == 42L)
+    check(Lookup.bare() == 43L)
     check(Tagged.run() == 42L)
+    check(Tagged.bare() == 43L)
     check(Twin.initialize("label") == 7L)
     check(Twin(42L).nested()["outer"]?.get("inner") == 42L)
     val empty: MutableList<Long?> = probeEmptyItems()

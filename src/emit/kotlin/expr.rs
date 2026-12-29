@@ -1898,7 +1898,7 @@ fn emit_send(
                         format!("<{}>", args.iter().map(storage_ty).collect::<Vec<_>>().join(", "))
                     } else { String::new() }
                 }
-                (Some(n), _) if args.is_empty() && !matches!(result_ty, Some(Ty::SelfInstance)) =>
+                (Some(n), _) if !matches!(result_ty, Some(Ty::SelfInstance)) =>
                     format!("<{}>", vec!["Any?"; n].join(", ")),
                 _ => String::new(),
             };

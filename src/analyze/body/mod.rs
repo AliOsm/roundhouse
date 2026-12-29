@@ -3623,6 +3623,20 @@ impl<'a> BodyTyper<'a> {
                 // itself stays `SelfInstance`, so the method still answers
                 // the receiving class.
                 let recv_ty = match (recv_ty, &ctx.self_ty) {
+                    // In new(...).foo, the constructor is an intermediate
+                    // receiver even in an untyped method. Bind its arguments
+                    // here without changing a factory returning new directly.
+                    (Some(Ty::SelfInstance), Some(Ty::Class { id, .. }))
+                        if ctx.class_side
+                            && let Some(r) = recv.as_mut()
+                            && let ExprNode::Send { recv: target, method, args, .. } = &*r.node
+                            && method.as_str() == "new"
+                            && target.as_ref().is_none_or(|t| matches!(&*t.node, ExprNode::SelfRef))
+                            && let Some(applied) = self.generic_instance_type(id, args) =>
+                    {
+                        r.ty = Some(applied.clone());
+                        Some(applied)
+                    }
                     (Some(t), Some(self_ty @ Ty::Class { .. })) if ctx.class_side => {
                         Some(t.subst_self(self_ty))
                     }
