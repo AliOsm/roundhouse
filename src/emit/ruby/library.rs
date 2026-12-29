@@ -20880,6 +20880,7 @@ pub(crate) fn apply_typed_writer_cast_lowering(lcs: &mut [LibraryClass], app: &A
                 && m.name_span.is_synthetic()
                 && (m.name.as_str() == "assign_attribute"
                     || m.name.as_str().starts_with("from_params")
+                    || (m.name.as_str().starts_with("from_") && m.name.as_str().ends_with("_params"))
                     || m.name.as_str().starts_with("update_from_")
                     || m.name.as_str().starts_with("assign_from_"))
             {
@@ -21051,6 +21052,27 @@ fn rewrite_held_init_setters(
     }
 }
 
+fn unwrap_numericality_cast(rhs: &Expr) -> Option<Expr> {
+    match &*rhs.node {
+        ExprNode::Send { recv: Some(inner), method, args, block: None, .. }
+            if args.is_empty() && matches!(method.as_str(), "to_i" | "to_f") =>
+        {
+            Some(inner.clone())
+        }
+        ExprNode::Send { recv: Some(r), method, args, block: None, .. }
+            if args.len() == 1
+                && matches!(
+                    method.as_str(),
+                    "cast_integer" | "cast_bigint" | "cast_float" | "cast_decimal"
+                )
+                && matches!(&*r.node, ExprNode::Const { path } if path.len() == 1 && path[0].as_str() == "ActiveSupport") =>
+        {
+            Some(args[0].clone())
+        }
+        _ => None,
+    }
+}
+
 /// Preserve raw form/attribute inputs for columns validated with `numericality:`
 /// by stripping premature `.to_i`/`.to_f` and `ActiveSupport.cast_integer`/
 /// `cast_bigint`/`cast_float`/`cast_decimal` casts on calls to `<col>=` (the
@@ -21071,26 +21093,24 @@ fn preserve_raw_numericality_assigns(e: &mut Expr, checked: &BTreeSet<Symbol>) {
     if !checked.contains(&Symbol::from(col_name.as_str())) {
         return;
     }
-    let unwrapped = match &*rhs.node {
-        ExprNode::Send { recv: Some(inner), method, args, block: None, .. }
-            if args.is_empty() && matches!(method.as_str(), "to_i" | "to_f") =>
-        {
-            Some(inner.clone())
-        }
-        ExprNode::Send { recv: Some(r), method, args, block: None, .. }
-            if args.len() == 1
-                && matches!(
-                    method.as_str(),
-                    "cast_integer" | "cast_bigint" | "cast_float" | "cast_decimal"
-                )
-                && matches!(&*r.node, ExprNode::Const { path } if path.len() == 1 && path[0].as_str() == "ActiveSupport") =>
-        {
-            Some(args[0].clone())
-        }
-        _ => None,
-    };
-    if let Some(inner) = unwrapped {
+    if let Some(inner) = unwrap_numericality_cast(rhs) {
         *rhs = inner;
+        return;
+    }
+    // Nullable integer/float params lower to
+    // `p.col.strip.empty? ? nil : p.col.to_i` (or `.to_f`). Unwrap the non-nil
+    // branch so the writer keeps the raw input in `@<col>_before_type_cast`
+    // while blank strings still assign `nil` for `allow_nil: true`.
+    if let ExprNode::If { then_branch, else_branch, .. } = &mut *rhs.node {
+        if matches!(&*then_branch.node, ExprNode::Lit { value: Literal::Nil })
+            && let Some(inner) = unwrap_numericality_cast(else_branch)
+        {
+            *else_branch = inner;
+        } else if matches!(&*else_branch.node, ExprNode::Lit { value: Literal::Nil })
+            && let Some(inner) = unwrap_numericality_cast(then_branch)
+        {
+            *then_branch = inner;
+        }
     }
 }
 

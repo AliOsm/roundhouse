@@ -2621,17 +2621,19 @@ pub(super) fn emit_check_box_tag(args: &[Expr], ctx: &ViewCtx) -> Vec<Expr> {
     let Some(name) = positional.first() else {
         return vec![accumulator_append_call(lit_str(String::new()), ctx)];
     };
-    let explicit_id = opts.iter().find_map(|(k, v)| {
-        matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } }
-            if value.as_str() == "id")
-        .then(|| (*v).clone())
-    });
+    let is_id_key = |k: &Expr| {
+        matches!(
+            &*k.node,
+            ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "id"
+        ) || matches!(
+            &*k.node,
+            ExprNode::Lit { value: Literal::Str { value } } if value == "id"
+        )
+    };
+    let explicit_id = opts.iter().rev().find_map(|(k, v)| is_id_key(k).then(|| (*v).clone()));
     let attr_opts: Vec<(Expr, Expr)> = opts
         .iter()
-        .filter(|(k, _)| {
-            !matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } }
-                if value.as_str() == "id")
-        })
+        .filter(|(k, _)| !is_id_key(k))
         .cloned()
         .collect();
 
@@ -2647,28 +2649,33 @@ pub(super) fn emit_check_box_tag(args: &[Expr], ctx: &ViewCtx) -> Vec<Expr> {
             expr: view_helpers_call("html_escape", vec![to_s((*name).clone())]),
         }),
     }
-    parts.push(InterpPart::Text { value: "\" id=\"".to_string() });
+    parts.push(InterpPart::Text { value: "\"".to_string() });
     match explicit_id {
         Some(id) => match &*id.node {
+            ExprNode::Lit { value: Literal::Nil } => {}
             ExprNode::Lit { value: Literal::Str { value } } => {
-                parts.push(InterpPart::Text { value: html_escape_static(value) })
+                parts.push(InterpPart::Text {
+                    value: format!(" id=\"{}\"", html_escape_static(value)),
+                });
             }
-            _ => parts.push(InterpPart::Expr {
-                expr: view_helpers_call("html_escape", vec![to_s(id.clone())]),
-            }),
+            _ => super::attr_parts::push_escaped_attr(&mut parts, "id", &id),
         },
-        None => match &name_lit {
-            Some(lit) => {
-                parts.push(InterpPart::Text { value: sanitize_to_id_static(lit) })
+        None => {
+            parts.push(InterpPart::Text { value: " id=\"".to_string() });
+            match &name_lit {
+                Some(lit) => {
+                    parts.push(InterpPart::Text { value: sanitize_to_id_static(lit) })
+                }
+                // sanitize_to_id's output alphabet is attr-safe by
+                // construction — no escape wrapper needed.
+                None => parts.push(InterpPart::Expr {
+                    expr: view_helpers_call("sanitize_to_id", vec![to_s((*name).clone())]),
+                }),
             }
-            // sanitize_to_id's output alphabet is attr-safe by
-            // construction — no escape wrapper needed.
-            None => parts.push(InterpPart::Expr {
-                expr: view_helpers_call("sanitize_to_id", vec![to_s((*name).clone())]),
-            }),
-        },
+            parts.push(InterpPart::Text { value: "\"".to_string() });
+        }
     }
-    parts.push(InterpPart::Text { value: "\" value=\"".to_string() });
+    parts.push(InterpPart::Text { value: " value=\"".to_string() });
     match positional.get(1) {
         None => parts.push(InterpPart::Text { value: "1".to_string() }),
         Some(v) => match &*v.node {

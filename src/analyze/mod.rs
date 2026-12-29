@@ -7039,13 +7039,27 @@ impl Analyzer {
                 }
                 let Some(module) = self.classes.get(&m) else { continue };
                 let inst = module.instance_methods.clone();
+                // Its own and those of the modules it includes, not the catalog's entries `inst` may also hold.
+                let mut defined = crate::det::HashSet::default();
+                let mut pending = vec![&m];
+                let mut seen = crate::det::HashSet::default();
+                while let Some(id) = pending.pop() {
+                    if seen.insert(id) && let Some(module) = self.classes.get(id) {
+                        defined.extend(module.source_instance_methods.iter().cloned());
+                        pending.extend(&module.includes);
+                    }
+                }
                 let folded = self.concern_folded.entry(id.clone()).or_default();
                 let cls = self.classes.entry(id.clone()).or_default();
                 for (name, ty) in inst {
-                    // Not over an entry but the gem's `import`, which is `ActiveRecord::Base`'s: an extension is nearer.
-                    let gem_seed = !cls.source_class_methods.contains(&name)
-                        && cls.class_methods.get(&name).is_some_and(|ty| crate::lower::activerecord_import::is_seed(&name, ty));
-                    if !prepended && cls.class_methods.contains_key(&name) && !folded.1.contains(&name) && !gem_seed {
+                    // Not over an entry but the catalog's and the gem's `import`, which are `ActiveRecord::Base`'s: an
+                    // extension is nearer.
+                    let base_seed = !cls.source_class_methods.contains(&name)
+                        && cls.class_methods.get(&name).is_some_and(|ty| {
+                            crate::lower::activerecord_import::is_seed(&name, ty)
+                                || defined.contains(&name) && is_class_catalog_seed(&id, &name, ty)
+                        });
+                    if !prepended && cls.class_methods.contains_key(&name) && !folded.1.contains(&name) && !base_seed {
                         continue;
                     }
                     cls.class_methods.insert(name.clone(), ty);
@@ -10025,6 +10039,15 @@ fn descends_from_active_record(
     true
 }
 
+/// Whether `ty` is what the catalog gives `owner`'s class method `name`.
+fn is_class_catalog_seed(owner: &ClassId, name: &Symbol, ty: &Ty) -> bool {
+    crate::catalog::AR_CATALOG.iter().any(|entry| {
+        entry.receiver == crate::catalog::ReceiverContext::Class
+            && entry.name == name.as_str()
+            && entry.return_kind.is_some_and(|kind| instantiate_return_kind(kind, owner) == *ty)
+    })
+}
+
 /// Instantiate a catalog [`crate::catalog::ReturnKind`] against a
 /// concrete model class. Shared between the per-model registry seeding
 /// in `with_adapter` (Class/Instance receiver contexts, where `self_id`
@@ -11456,6 +11479,28 @@ pub(crate) fn source_finder_classes(app: &App, resolver: &ConstResolver) -> Hash
         (id, info)
     }).collect();
     record_class_side_ownership(&mut classes, app, resolver);
+    classes
+}
+
+/// [`source_finder_classes`] with a class written in several places read as one class: what it defines somewhere, for a
+/// caller that does not ask which definition runs.
+pub(crate) fn merged_source_classes(app: &App) -> HashMap<ClassId, ClassInfo> {
+    let mut classes = source_finder_classes(app, &app.const_resolver.for_sources(&app.sources));
+    let models = app.models.iter().map(|m| (&m.name, &m.parent, model_mixins(m), m.methods().collect::<Vec<_>>()));
+    let library = app.library_classes.iter().map(|c| (&c.name, &c.parent, c.cloned_includes(), c.methods().collect()));
+    for (id, parent, includes, methods) in models.chain(library) {
+        let Some(info) = classes.get_mut(id).filter(|info| info.finder_ownership_ambiguous) else { continue };
+        info.parent = info.parent.take().or_else(|| parent.clone());
+        info.includes.extend(includes);
+        for method in methods {
+            let side = match method.receiver {
+                MethodReceiver::Class => &mut info.source_class_methods,
+                MethodReceiver::Instance => &mut info.source_instance_methods,
+            };
+            side.insert(method.name.clone());
+        }
+    }
+    classes.values_mut().for_each(|info| info.finder_ownership_ambiguous = false);
     classes
 }
 

@@ -87,6 +87,8 @@ mod controller_constant_rooting;
 mod route_forms_app;
 #[path = "emit_and_run/route_forms.rs"]
 mod route_forms;
+#[path = "emit_and_run/record_url_defaults.rs"]
+mod record_url_defaults;
 #[path = "emit_and_run/route_scope_options.rs"]
 mod route_scope_options;
 #[path = "emit_and_run/rate_limits.rs"]
@@ -1110,6 +1112,10 @@ mod array_answering_scope_app;
 mod relation_update;
 #[path = "support/relation_update_app.rs"]
 mod relation_update_app;
+#[path = "emit_and_run/view_captured_local.rs"]
+mod view_captured_local;
+#[path = "support/view_captured_local_app.rs"]
+mod view_captured_local_app;
 #[path = "emit_and_run/sti_subclass_associations.rs"]
 mod sti_subclass_associations;
 #[path = "support/sti_subclass_associations_app.rs"]
@@ -22493,6 +22499,9 @@ mod rebuild_with_old_violations;
 
 #[path = "emit_and_run/first_or_create_held_list.rs"]
 mod first_or_create_held_list;
+
+#[path = "emit_and_run/class_first_or_create.rs"]
+mod class_first_or_create;
 
 #[path = "emit_and_run/unlisted_attributes.rs"]
 mod unlisted_attributes;
