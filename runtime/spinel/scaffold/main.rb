@@ -45,15 +45,14 @@ module Main
   end
 
   # Rails' `request.path_parameters`: the route's captures, with the
-  # controller and action the request was dispatched to. The
-  # controller's own `path_parameters` and params keep the captures alone.
+  # controller and action the request was dispatched to, first as in
+  # Rails. The controller's own `path_parameters` keeps the captures alone.
   def self.route_parameters(controller, matched)
     out = {}
-    matched.path_params.each { |k, v| out[k] = v }
-    # The dispatched controller and action win over a capture of the same
-    # name: Rails dispatches by these two, so they name what ran.
     out["controller"] = controller.controller_path
     out["action"] = matched.action.to_s
+    # Not over the dispatched controller and action: Rails dispatches by these two, so they name what ran.
+    matched.path_params.each { |k, v| out[k] = v unless k == "controller" || k == "action" }
     out
   end
 
@@ -657,7 +656,7 @@ module Main
     controller = Main.instantiate_controller(matched.controller)
     # The nested Rails-style params (params["article"]["title"]) the
     # per-resource *Params.from_raw factories expect; see request_params.
-    params = Main.request_params(req, matched.path_params)
+    params = Main.request_params(req, Main.route_parameters(controller, matched))
     if params.nil?
       Main.render_error(res, 400, "Bad Request", explicit_format == "none" ? "" : explicit_format, request_path, req)
       return

@@ -24,6 +24,10 @@
 //! (article_broadcasts, views suite) tracked in
 //! `project_lowered_ir_gaps_for_runnability`.
 
+#[path = "support/route_params_app.rs"]
+mod route_params_app;
+#[path = "spinel_toolchain/route_params.rs"]
+mod route_params;
 #[path = "support/scratch.rs"]
 mod scratch;
 use std::path::{Path, PathBuf};
