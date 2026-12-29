@@ -488,6 +488,146 @@ fn app_method_stubs_from_specs_pass_in_the_spinel_build() {
     );
 }
 
+// Test spies: the calls the stubs answered, read back where the check
+// stands. What each line answers was taken from rspec-mocks 3.13.9.
+const NOTIFIER: &str = r##"class Notifier
+  def self.deliver(to, subject: nil, body: nil)
+    "real"
+  end
+
+  def log(text)
+    "real " + text
+  end
+
+  def pair(left, right)
+    [left, right]
+  end
+
+  def quiet
+    "real"
+  end
+end
+"##;
+
+const SPY_SETUP: &str = r##"require "rails_helper"
+
+RSpec.describe Notifier do
+  let(:notifier) { Notifier.new }
+
+  before do
+    allow(Notifier).to receive(:deliver).and_return("stubbed")
+    allow(notifier).to receive(:log)
+    allow(notifier).to receive_messages(pair: nil, quiet: nil)
+    Notifier.deliver("ann", subject: "Hello there", body: "x")
+    Notifier.deliver("bob", subject: "Bye")
+    notifier.log("3 sent, 1 failed")
+    notifier.pair(1, { "id" => 7, "tags" => ["a", "b"] })
+  end
+
+"##;
+
+const TRUE_SPY_CHECKS: &str = r##"  it "holds each true check" do
+    expect(Notifier).to have_received(:deliver).twice
+    expect(Notifier).to have_received(:deliver).exactly(2).times
+    expect(Notifier).to have_received(:deliver).at_least(:once)
+    expect(Notifier).to have_received(:deliver).at_most(2).times
+    expect(Notifier).to have_received(:deliver).with("bob", subject: "Bye")
+    expect(Notifier).to have_received(:deliver).with("ann", hash_including(subject: a_string_including("Hello")))
+    expect(Notifier).to have_received(:deliver).with("ann", subject: /there/, body: anything)
+    expect(Notifier).to have_received(:deliver).with("ann", { subject: "Hello there", body: "x" }).once
+    expect(Notifier).to have_received(:deliver).with(String, any_args).twice
+    expect(Notifier).not_to have_received(:deliver).with("cat", any_args)
+    expect(Notifier).not_to have_received(:deliver).with("ann")
+    expect(notifier).to have_received(:log)
+    expect(notifier).to have_received(:log).with(/\d sent, 1 failed/)
+    expect(notifier).to have_received(:log).with(instance_of(String))
+    expect(notifier).to have_received(:log).with(a_string_matching(/failed\z/))
+    expect(notifier).to have_received(:pair).with(Integer, { "id" => Integer, "tags" => ["a", kind_of(String)] })
+    expect(notifier).to_not have_received(:quiet)
+    expect(notifier).not_to have_received(:log).with(no_args)
+    expect(notifier).to have_received(:pair).with(1, "id" => 7, "tags" => ["a", "b"])
+    thing = double("thing", ring: 1)
+    thing.ring(2)
+    expect(thing).to have_received(:ring).with(2)
+    expect(thing).not_to have_received(:ring).with(3)
+  end
+"##;
+
+const FALSE_SPY_CHECKS: &[&str] = &[
+    r##"expect(Notifier).to have_received(:deliver)"##,
+    r##"expect(Notifier).to have_received(:deliver).once"##,
+    r##"expect(Notifier).to have_received(:deliver).at_least(3).times"##,
+    r##"expect(Notifier).to have_received(:deliver).at_most(:once)"##,
+    r##"expect(Notifier).not_to have_received(:deliver)"##,
+    r##"expect(Notifier).to have_received(:deliver).with("bob")"##,
+    r##"expect(Notifier).to have_received(:deliver).with("bob", subject: "Other")"##,
+    r##"expect(Notifier).to have_received(:deliver).with("ann", subject: "Hello there")"##,
+    r##"expect(Notifier).to have_received(:deliver).with("ann", hash_including(cc: anything))"##,
+    r##"expect(Notifier).not_to have_received(:deliver).with("ann", any_args)"##,
+    r##"expect(notifier).to have_received(:log).with(/nothing like it/)"##,
+    r##"expect(notifier).to have_received(:log).with(Integer)"##,
+    r##"expect(notifier).to have_received(:pair).with(1, { "id" => 7, "tags" => ["a"] })"##,
+    r##"expect(notifier).to have_received(:quiet)"##,
+    r##"expect(notifier).to have_received(:object_id)"##,
+    r##"expect(notifier).not_to have_received(:object_id)"##,
+    r##"expect(Notifier).not_to have_received(:new)"##,
+    r##"expect(notifier).to receive(:quiet)
+    notifier.quiet
+    expect(notifier).to have_received(:quiet)"##,
+];
+
+fn spy_app(examples: &str) -> emit_and_run::Run {
+    app(SPEC)
+        .write("app/models/notifier.rb", NOTIFIER)
+        .write("spec/models/notifier_spec.rb", &format!("{SPY_SETUP}{examples}end\n"))
+        .run_test("test/models/models_notifier_spec_test.rb")
+}
+
+#[test]
+fn have_received_reads_the_calls_the_stubs_answered_on_ruby() {
+    spy_app(TRUE_SPY_CHECKS).assert_passes();
+}
+
+#[test]
+fn each_false_have_received_fails_its_example_on_ruby() {
+    let examples: String =
+        FALSE_SPY_CHECKS.iter().enumerate().map(|(i, line)| format!("  it \"false {i}\" do\n    {line}\n  end\n\n")).collect();
+    let run = spy_app(&examples);
+    assert!(run.errors.is_empty(), "{:?}", run.errors);
+    for (i, line) in FALSE_SPY_CHECKS.iter().enumerate() {
+        let failed = run.stdout.lines().find(|l| l.contains("FAIL ") && l.contains(&format!("#test_false_{i}:")));
+        // By the check itself, not by an error on the way to it.
+        assert!(failed.is_some_and(|l| l.contains("received")), "`{line}` ({failed:?}):\n{}\n{}", run.stdout, run.stderr);
+    }
+}
+
+// A model class method a scope reaches is passed the relation too, which is not an argument the spec's call has.
+#[test]
+fn have_received_leaves_out_the_relation_a_scoped_call_passes_on_ruby() {
+    let spec = r#"require "rails_helper"
+
+RSpec.describe Article, type: :model do
+  it "reads the scoped call as the app wrote it" do
+    allow(Article).to receive(:find_by_slug)
+    Article.titled_slug("scoped")
+    Article.find_by_slug("direct")
+    expect(Article).to have_received(:find_by_slug).with("scoped")
+    expect(Article).to have_received(:find_by_slug).with("direct")
+    expect(Article).not_to have_received(:find_by_slug).with("scoped", anything)
+  end
+end
+"#;
+    app(SPEC)
+        .edit(
+            "app/models/article.rb",
+            "class Article < ApplicationRecord\n",
+            "class Article < ApplicationRecord\n  scope :titled, -> { where.not(title: nil) }\n\n  def self.find_by_slug(slug)\n    where(title: slug).first\n  end\n\n  def self.titled_slug(slug)\n    titled.find_by_slug(slug)\n  end\n\n",
+        )
+        .write("spec/models/article_scoped_spy_spec.rb", spec)
+        .run_test("test/models/models_article_scoped_spy_spec_test.rb")
+        .assert_passes();
+}
+
 // A spec whose only Mocha call is a `double` still gets Mocha's helper wiring.
 #[test]
 fn a_double_only_spec_runs_on_ruby() {

@@ -6496,7 +6496,8 @@ module MochaBridge
     rel_param =
       %w[stubs expects].include?(kind.to_s) &&
       @rel_params.fetch([target, meth.to_sym]) do |key|
-        @rel_params[key] = target.respond_to?(meth) && target.method(meth).parameters.last&.last == :__rel
+        parameters = target.respond_to?(meth) ? target.method(meth).parameters : []
+        @rel_params[key] = parameters.last&.last == :__rel && parameters.length - 1
       end
     expectation =
       case kind.to_s
@@ -6532,6 +6533,93 @@ module MochaBridge
       arg = Object.const_get(arg)
     end
     arg.nil? ? public_send(name) : public_send(name, arg)
+  end
+
+  # rspec-mocks' `expect(object).to have_received(meth)`: whether the calls the object's stubs of `meth` have answered
+  # so far, those `with(...)` admits, are `bound` (:exactly, :at_least, :at_most) `count`. Mocha keeps every
+  # invocation, but only its error messages read them. As in rspec, a message nothing stubs, or one an
+  # `expect(...).to receive` watches, fails either way round.
+  def self.received(object, meth, bound, count, args = nil)
+    expectations = (Mocha::Mock === object ? object : object.mocha).__expectations__.to_a.select { |e| e.matches_method?(meth) }
+    failed!("#{object.mocha_inspect} expected to have received #{meth}, but that method has not been stubbed on it") if expectations.empty?
+    cardinalities = expectations.map { |e| e.instance_variable_get(:@cardinality) }
+    if cardinalities.any?(&:needs_verifying?)
+      failed!("#{object.mocha_inspect} expected to have received #{meth}, but that method has been mocked instead of stubbed")
+    end
+    calls = cardinalities.flat_map { |c| c.instance_variable_get(:@invocations) }.map(&:arguments)
+    # The `__rel` the lowering passes a model class method is not the test's.
+    if (at = (@rel_params ||= {})[[object, meth.to_sym]])
+      calls.each { |call| call.delete_at(at) unless Hash === call[at] && Hash.ruby2_keywords_hash?(call[at]) }
+    end
+    seen = args ? calls.count { |call| arguments_match?(args, call) } : calls.length
+    met = { exactly: seen == count, at_least: seen >= count, at_most: seen <= count }.fetch(bound)
+    return if met
+    wanted = " with (#{args.map(&:mocha_inspect).join(", ")})" if args
+    got = calls.map { |call| "\n  (#{call.map(&:mocha_inspect).join(", ")})" }.join
+    failed!("expected #{object.mocha_inspect}.#{meth} to have been received#{wanted} #{bound} #{count} time(s), got #{seen}; calls:#{got}")
+  end
+
+  def self.failed!(message)
+    raise Mocha::ExpectationErrorFactory.build(message, caller)
+  end
+
+  # rspec's ArgumentListMatcher#args_match?
+  def self.arguments_match?(expected, actual)
+    if (at = expected.index { |e| Argument === e && e.name == :any_args })
+      rest = expected.length - at - 1
+      return false if actual.length < at + rest
+      expected = expected.first(at) + [argument(:anything)] * (actual.length - at - rest) + expected.last(rest)
+    end
+    return false if expected.length != actual.length
+    expected.zip(actual).all? { |e, a| value_matches?(e, a) }
+  end
+
+  # rspec's FuzzyMatcher.values_match?
+  def self.value_matches?(expected, actual)
+    failed!("a Mocha parameter matcher is not one `have_received` compares with") if expected.class.name.to_s.start_with?("Mocha::ParameterMatchers")
+    if Hash === actual && Hash === expected
+      return expected.size == actual.size && expected.all? { |k, v| actual.key?(k) && value_matches?(v, actual[k]) }
+    elsif !(Hash === actual) && Array === expected && Enumerable === actual && !(Struct === actual)
+      actual = actual.to_a
+      return expected.length == actual.length && expected.zip(actual).all? { |e, a| value_matches?(e, a) }
+    end
+    return true if expected == actual
+    met = expected === actual
+    failed!("rspec's versions compare a Range `have_received` argument differently") if met && Range === expected
+    met
+  rescue ArgumentError
+    false
+  end
+
+  # An argument matcher of rspec's, compared with `===`.
+  class Argument
+    attr_reader :name
+
+    def initialize(name, operand)
+      @name = name
+      @operand = operand
+    end
+
+    def ===(actual)
+      case @name
+      when :anything then true
+      when :instance_of then actual.instance_of?(@operand)
+      when :kind_of then actual.kind_of?(@operand)
+      when :a_string_including then actual.respond_to?(:include?) && actual.include?(@operand)
+      when :a_string_matching
+        @operand == actual || @operand === actual || (actual.respond_to?(:match) && !actual.match(@operand).nil?)
+      when :hash_including
+        actual.respond_to?(:key?) && @operand.all? { |k, v| actual.key?(k) && MochaBridge.value_matches?(v, actual[k]) }
+      end
+    end
+
+    def mocha_inspect
+      @operand.nil? ? @name.to_s : "#{@name}(#{@operand.mocha_inspect})"
+    end
+  end
+
+  def self.argument(name, operand = nil)
+    Argument.new(name, operand)
   end
 end
 "##;

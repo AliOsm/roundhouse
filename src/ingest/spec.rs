@@ -48,6 +48,7 @@
 //! - rspec-mocks read into Mocha chains for `lower::mocha` (`allow` /
 //!   `expect(...).to receive`, counts, `with` and its common argument
 //!   matchers, `and_return` / `and_raise` / `and_yield`, `receive_messages`,
+//!   `have_received`,
 //!   `*_any_instance_of`, `double` / `instance_double` as `stub`).
 
 use crate::det::HashMap;
@@ -2098,6 +2099,8 @@ fn mock_expectation(
     }
     match base_method.as_str() {
         "receive" => {}
+        "have_received" if target == "expect" => return spy_expectation(span, head, positive, matcher, base, ctx),
+        "have_received" => return Err(format!("`{target}(...).to have_received` (RSpec refuses it too)")),
         "receive_messages" => {
             if !allow || !positive || !std::ptr::eq(base, matcher) {
                 return Err("`receive_messages` other than `allow(x).to receive_messages(...)`".into());
@@ -2119,32 +2122,14 @@ fn mock_expectation(
             return Ok(Expr::new(span, ExprNode::Seq { exprs: stubs }));
         }
         "receive_message_chain" => return Err("`receive_message_chain`".into()),
-        // A spy check reads the calls made so far; Mocha keeps none.
-        other => return Err(format!("`{other}` (test spies)")),
+        other => return Err(format!("`{other}`")),
     }
-    let [name] = base_args.as_slice() else {
-        return Err("`receive` without exactly one message name".into());
-    };
-    let name = match &*name.node {
-        ExprNode::Lit { value: Literal::Sym { .. } } => name.clone(),
-        ExprNode::Lit { value: Literal::Str { value } } => {
-            Expr::new(name.span, ExprNode::Lit { value: Literal::Sym { value: Symbol::from(value.as_str()) } })
-        }
-        _ => return Err("`receive` with a message name that is not a literal".into()),
-    };
+    let name = message_name("receive", base_args)?;
     if allow && !positive {
         return Err("`allow(...).not_to receive` (RSpec refuses it too)".into());
     }
 
-    // The qualifiers, innermost first.
-    let mut qualifiers: Vec<&Expr> = Vec::new();
-    let mut node = matcher;
-    while !std::ptr::eq(node, base) {
-        let ExprNode::Send { recv: Some(inner), .. } = &*node.node else { break };
-        qualifiers.insert(0, node);
-        node = inner;
-    }
-
+    let qualifiers = matcher_qualifiers(matcher, base);
     let mut chain = send(Some(head), if allow { "stubs" } else { "expects" }, vec![name], span);
     let mut counted = false;
     let mut pending_count: Option<(String, Expr)> = None;
@@ -2185,12 +2170,7 @@ fn mock_expectation(
                 let n = one(q_name)?;
                 // `at_least(:once)` reads without `.times`.
                 if let ExprNode::Lit { value: Literal::Sym { value } } = &*n.node {
-                    let count = match value.as_str() {
-                        "once" => 1,
-                        "twice" => 2,
-                        "thrice" => 3,
-                        _ => return Err(format!("`{q_name}(:{})`", value.as_str())),
-                    };
+                    let count = named_count(value.as_str()).ok_or_else(|| format!("`{q_name}(:{})`", value.as_str()))?;
                     counted = true;
                     chain = count_qualifier(chain, q_name, int_lit(count, span), span);
                 } else {
@@ -2217,6 +2197,169 @@ fn mock_expectation(
         chain = send(Some(chain), "never", Vec::new(), span);
     }
     Ok(chain)
+}
+
+/// The one message name `receive` / `have_received` takes, as a Symbol.
+fn message_name(matcher: &str, args: &[Expr]) -> Result<Expr, String> {
+    let [name] = args else {
+        return Err(format!("`{matcher}` without exactly one message name"));
+    };
+    match &*name.node {
+        ExprNode::Lit { value: Literal::Sym { .. } } => Ok(name.clone()),
+        ExprNode::Lit { value: Literal::Str { value } } => Ok(sym_lit(value.as_str(), name.span)),
+        _ => Err(format!("`{matcher}` with a message name that is not a literal")),
+    }
+}
+
+/// The calls chained on `base` up to `matcher`, innermost first.
+fn matcher_qualifiers<'a>(matcher: &'a Expr, base: &Expr) -> Vec<&'a Expr> {
+    let mut qualifiers: Vec<&Expr> = Vec::new();
+    let mut node = matcher;
+    while !std::ptr::eq(node, base) {
+        let ExprNode::Send { recv: Some(inner), .. } = &*node.node else { break };
+        qualifiers.insert(0, node);
+        node = inner;
+    }
+    qualifiers
+}
+
+fn named_count(name: &str) -> Option<i64> {
+    match name {
+        "once" => Some(1),
+        "twice" => Some(2),
+        "thrice" => Some(3),
+        _ => None,
+    }
+}
+
+/// `expect(x).to have_received(:m)`: a check, where it stands, of the
+/// calls a stub filed earlier has answered.
+///
+/// ```ruby
+/// expect(x).to have_received(:m)                 # MochaBridge.received(x, :m, :exactly, 1)
+/// expect(x).to have_received(:m).with(1).twice   # MochaBridge.received(x, :m, :exactly, 2, [1])
+/// expect(x).not_to have_received(:m)             # MochaBridge.received(x, :m, :exactly, 0)
+/// ```
+///
+/// Mocha records each call with its arguments but has no such check, so
+/// the Ruby family's bridge reads them (`project::MOCHA_BRIDGE_REPLAY`)
+/// and `lower::mocha` leaves a spied message's stubs to the gem. The
+/// arguments are compared by rspec's rules (`===`, into Hashes and
+/// Arrays), not Mocha's: what `with` refuses on `receive` is read here.
+fn spy_expectation(span: Span, object: Expr, positive: bool, matcher: &Expr, base: &Expr, ctx: &Ctx<'_>) -> Result<Expr, String> {
+    let ExprNode::Send { args: base_args, .. } = &*base.node else {
+        unreachable!("mock_base answers a Send");
+    };
+    let name = message_name("have_received", base_args)?;
+    let mut count: Option<(&str, Expr)> = None;
+    let mut arguments: Option<Expr> = None;
+    for q in matcher_qualifiers(matcher, base) {
+        let ExprNode::Send { method, args, block, .. } = &*q.node else { unreachable!() };
+        let q_name = method.as_str();
+        if block.is_some() {
+            return Err(format!("a block on `{q_name}`"));
+        }
+        let args = args.iter().map(|a| desugar(a, ctx)).collect::<Result<Vec<_>, _>>()?;
+        let given = match (q_name, args.as_slice()) {
+            ("with", [_, ..]) if arguments.is_none() => {
+                arguments = Some(spy_arguments(args, span)?);
+                continue;
+            }
+            ("times" | "time", []) if count.is_some() => continue,
+            ("once" | "twice" | "thrice", []) => ("exactly", int_lit(named_count(q_name).unwrap(), span)),
+            ("exactly" | "at_least" | "at_most", [n]) => {
+                let n = match &*n.node {
+                    ExprNode::Lit { value: Literal::Sym { value } } => {
+                        int_lit(named_count(value.as_str()).ok_or_else(|| format!("`{q_name}(:{})`", value.as_str()))?, span)
+                    }
+                    _ => n.clone(),
+                };
+                (q_name, n)
+            }
+            _ => return Err(format!("`have_received(...).{q_name}` in this form")),
+        };
+        if count.replace(given).is_some() {
+            return Err("`have_received` with two counts".into());
+        }
+    }
+    let (bound, n) = match count {
+        Some(_) if !positive => return Err("`not_to have_received` with a count (RSpec refuses it too)".into()),
+        Some(count) => count,
+        None => ("exactly", int_lit(i64::from(positive), span)),
+    };
+    let mut call = vec![object, name, sym_lit(bound, span), n];
+    call.extend(arguments);
+    Ok(send(Some(mocha_bridge(span)), "received", call, span))
+}
+
+fn mocha_bridge(span: Span) -> Expr {
+    constant(&["MochaBridge".to_string()], span)
+}
+
+fn sym_lit(name: &str, span: Span) -> Expr {
+    Expr::new(span, ExprNode::Lit { value: Literal::Sym { value: Symbol::from(name) } })
+}
+
+/// `with(...)` on `have_received`, as the Array the bridge compares.
+fn spy_arguments(args: Vec<Expr>, span: Span) -> Result<Expr, String> {
+    let lone = args.len() == 1;
+    let mut any_args = false;
+    let mut elements = Vec::new();
+    for arg in args {
+        elements.push(match &*arg.node {
+            _ if is_bare_call(&arg, "no_args") && lone => continue,
+            _ if is_bare_call(&arg, "any_args") && !any_args => {
+                any_args = true;
+                send(Some(mocha_bridge(span)), "argument", vec![sym_lit("any_args", span)], arg.span)
+            }
+            // rspec drops the keyword flag here, unlike on `receive`: `with(a: 1)` is met by a positional Hash too.
+            ExprNode::Hash { entries, kwargs: true } => {
+                spy_argument(Expr::new(arg.span, ExprNode::Hash { entries: entries.clone(), kwargs: false }))?
+            }
+            _ => spy_argument(arg)?,
+        });
+    }
+    Ok(Expr::new(span, ExprNode::Array { elements, style: Default::default() }))
+}
+
+/// One expected value, its argument matchers read at any depth of a
+/// Hash's values or an Array's elements, as rspec compares them.
+fn spy_argument(arg: Expr) -> Result<Expr, String> {
+    let span = arg.span;
+    Ok(match &*arg.node {
+        ExprNode::Hash { entries, kwargs } => {
+            let entries = entries
+                .iter()
+                .map(|(k, v)| Ok((k.clone(), spy_argument(v.clone())?)))
+                .collect::<Result<Vec<_>, String>>()?;
+            Expr::new(span, ExprNode::Hash { entries, kwargs: *kwargs })
+        }
+        // rspec-support 3.13.7 went from `===` to `==` here, so the same check answers differently across its versions.
+        ExprNode::Range { .. } => return Err("a Range as a `have_received` argument (rspec's versions compare it differently)".into()),
+        ExprNode::Array { elements, style } => {
+            let elements = elements.iter().cloned().map(spy_argument).collect::<Result<Vec<_>, _>>()?;
+            Expr::new(span, ExprNode::Array { elements, style: *style })
+        }
+        ExprNode::Send { recv: None, method, args, block, .. } if is_argument_matcher(method.as_str()) => {
+            let name = match method.as_str() {
+                "an_instance_of" => "instance_of",
+                "a_kind_of" => "kind_of",
+                other => other,
+            };
+            let operand = match (name, args.as_slice()) {
+                _ if block.is_some() => return Err(format!("a block on `{name}`")),
+                ("anything", []) => None,
+                ("instance_of" | "kind_of", [a]) if !matches!(&*a.node, ExprNode::Lit { .. }) => Some(a.clone()),
+                ("a_string_including" | "a_string_matching", [a]) => Some(a.clone()),
+                ("hash_including", [a]) if matches!(&*a.node, ExprNode::Hash { .. }) => Some(spy_argument(a.clone())?),
+                _ => return Err(format!("the argument matcher `{method}` in this form")),
+            };
+            let mut call = vec![sym_lit(name, span)];
+            call.extend(operand);
+            send(Some(mocha_bridge(span)), "argument", call, span)
+        }
+        _ => arg,
+    })
 }
 
 fn int_lit(n: i64, span: Span) -> Expr {
@@ -3808,9 +3951,32 @@ end
     }
 
     #[test]
+    fn a_spy_check_reads_the_calls_the_bridge_kept() {
+        for (body, says) in [
+            ("to have_received(:find)", "MochaBridge.received Article, :find, :exactly, 1"),
+            ("to have_received(\"find\").with(1).at_least(2).times", "MochaBridge.received Article, :find, :at_least, 2, [1]"),
+            ("not_to have_received(:find).with(no_args)", "MochaBridge.received Article, :find, :exactly, 0, []"),
+            ("to have_received(:find).with(/x/, { a: 1 }).at_most(:twice)", "MochaBridge.received Article, :find, :at_most, 2, [/x/, { a: 1 }]"),
+            ("to have_received(:find).with(a: [an_instance_of(Article)])", "MochaBridge.received Article, :find, :exactly, 1, [{ a: [(MochaBridge.argument :instance_of, Article)] }]"),
+        ] {
+            let tms = ingest(&example(&format!("expect(Article).{body}")));
+            assert_eq!(crate::emit::ruby::emit_expr(&tms[0].tests[0].body).trim(), says, "{body}");
+        }
+    }
+
+    #[test]
     fn unread_mock_forms_are_refused() {
         for (body, says) in [
-            ("expect(Article).to have_received(:count)", "spies"),
+            ("allow(Article).to have_received(:count)", "have_received"),
+            ("expect(Article).not_to have_received(:count).once", "count"),
+            ("expect(Article).to have_received(:count).once.twice", "two counts"),
+            ("expect(Article).to have_received(:count).ordered", "ordered"),
+            ("expect(Article).to have_received(:count) { 1 }", "block"),
+            ("expect(Article).to have_received(:find).with(array_including(1))", "array_including"),
+            ("expect(Article).to have_received(:find).with(1, no_args)", "no_args"),
+            ("expect(Article).to have_received(:find).with(any_args, any_args)", "any_args"),
+            ("expect(Article).to have_received(:find).with([any_args])", "any_args"),
+            ("expect(Article).to have_received(:find).with(ids: 1..9)", "Range"),
             ("allow(Article).to receive(:count).and_call_original", "and_call_original"),
             ("allow(Article).not_to receive(:count)", "allow"),
             ("allow(Article).to receive(:count) { 1 }", "block"),
