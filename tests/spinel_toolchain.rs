@@ -129,6 +129,10 @@ mod params_write_values_app;
 mod attribute_defaults;
 #[path = "support/attribute_defaults_app.rs"]
 mod attribute_defaults_app;
+#[path = "spinel_toolchain/partial_name_local.rs"]
+mod partial_name_local;
+#[path = "support/partial_name_local_app.rs"]
+mod partial_name_local_app;
 #[path = "spinel_toolchain/association_string_options.rs"]
 mod association_string_options;
 #[path = "support/association_string_options_app.rs"]
@@ -1852,6 +1856,10 @@ mod rescue_from_env_guard;
 mod url_options_hash_local_app;
 #[path = "spinel_toolchain/url_options_hash_local.rs"]
 mod url_options_hash_local;
+#[path = "support/formless_collection_select_app.rs"]
+mod formless_collection_select_app;
+#[path = "spinel_toolchain/formless_collection_select.rs"]
+mod formless_collection_select;
 #[path = "support/as_json_keyword_call_app.rs"]
 mod as_json_keyword_call_app;
 #[path = "support/params_merge_wins_app.rs"]

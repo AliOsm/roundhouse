@@ -1001,7 +1001,7 @@ fn ingest_library_classes_impl(
                 // The emitter interleaves these declarations by their source spans.
                 let class_name = class.name.clone();
                 for mut reopening in out.extract_if(.., |other| other.name == class_name) {
-                    class.add_methods(reopening.take_methods());
+                    // Its methods come with its list.
                     for call in reopening.ran.calls_mut() {
                         call.decisions |= crate::expr::REPLAYED_CLASS_BODY;
                     }
@@ -3458,9 +3458,9 @@ fn struct_constant_class(owner: &ClassId, spec: StructConstant<'_>, file: &str) 
     let (base, mut class) = struct_constant_shell(&id, &spec);
     if spec.body.is_some() {
         let body = walk_decl_body(spec.body, &id, file, DeclBodyMode::Instance)?;
-        class.add_methods(body.methods);
-        class.ran = body.ran;
+        class.replace_body(body.ran);
         class.ran.take_walked(body.constants, body.includes, body.unknown_calls);
+        class.add_methods(body.methods);
     }
     Ok(base.into_iter().chain([class]).collect())
 }

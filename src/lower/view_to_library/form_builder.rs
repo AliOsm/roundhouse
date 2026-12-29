@@ -531,6 +531,62 @@ fn emit_collection_select(
     out
 }
 
+/// `collection_select :search, :shelf_id, …` outside a form: the builder's field, over `@search` where the page has one.
+pub(super) fn emit_formless_collection_select(span: Span, args: &[Expr], ctx: &ViewCtx) -> Vec<Expr> {
+    let refuse = |why: &str| {
+        crate::emit::diagnostics::push(crate::diagnostic::Diagnostic::unsupported(span, None, Symbol::from("collection_select"), format!("`collection_select`: {why}")));
+        vec![accumulator_append_call(lit_str(String::new()), ctx)]
+    };
+    let Some((object, rest)) = args.split_first() else { return refuse("it needs the object's name") };
+    let mut rest = rest.to_vec();
+    let mut record = None;
+    if let Some(ExprNode::Hash { entries, .. }) = rest.get_mut(4).map(|options| &mut *options.node) {
+        entries.retain(|(k, v)| {
+            let marked = matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == crate::ingest::formless_fields::RECORD);
+            if marked {
+                record = Some(v.clone());
+            }
+            !marked
+        });
+    }
+    let name = field_symbol(Some(object)).map(|name| name.as_str().to_string()).unwrap_or_default();
+    // Rails takes `"search[]"` apart and numbers it by the record.
+    if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return refuse("the object's name must be written out, without brackets");
+    }
+    if let Some(why) = crate::lower::view::collection_select_refusal(&rest, false) {
+        return refuse(why);
+    }
+    let record_var = Symbol::from(format!("rh_{name}_record"));
+    let field = |recordless: bool| {
+        let binding = FormBuilderBinding {
+            form_param: name.clone(),
+            model_name: name.clone(),
+            model_class: record.as_ref().and_then(|record| super::form_with::form_model_class(record, &name, ctx)),
+            record_var: record_var.clone(),
+            form_method_var: Symbol::from(format!("rh_{name}_method")),
+            id_prefix: String::new(),
+            id_prefix_expr: None,
+            recordless,
+            overridden: Default::default(),
+            builder: None,
+            child_counters: Default::default(),
+        };
+        emit_form_builder_inline(&binding, FormBuilderMethod::CollectionSelect, &rest, ctx)
+    };
+    let Some(record) = &record else { return field(true) };
+    let var = Expr::new(Span::synthetic(), ExprNode::Var { id: VarId(0), name: record_var.clone() });
+    let block = |exprs: Vec<Expr>| Expr::new(Span::synthetic(), ExprNode::Seq { exprs });
+    vec![
+        Expr::new(Span::synthetic(), ExprNode::Assign { target: crate::expr::LValue::Var { id: VarId(0), name: record_var.clone() }, value: record.clone() }),
+        Expr::new(Span::synthetic(), ExprNode::If {
+            cond: send(Some(var), "nil?", vec![], None, false),
+            then_branch: block(field(true)),
+            else_branch: block(field(false)),
+        }),
+    ]
+}
+
 /// Whether the app's own `field_error_proc` is one the analysis refuses.
 fn leaves_field_errors(ctx: &ViewCtx) -> bool {
     ctx.i18n.field_error_proc().is_some() && !ctx.i18n.field_error_proc_compiled()

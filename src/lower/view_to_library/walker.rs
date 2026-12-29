@@ -1251,6 +1251,9 @@ fn emit_io_append(arg: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
                 return out;
             }
         }
+        if method.as_str() == "collection_select" && !ctx.app_helper_names.contains("collection_select") {
+            return super::form_builder::emit_formless_collection_select(inner.span, sa, ctx);
+        }
         if method.as_str() == "submit_tag" {
             return emit_submit_tag(sa, ctx);
         }
