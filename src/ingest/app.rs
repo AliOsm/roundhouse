@@ -4646,6 +4646,7 @@ end
     record_mixin_sends(&mut app);
     // Not at model ingest: the `select` naming a model's aliases can sit in another model, class, controller or view.
     super::select_aliases::stamp(&mut app);
+    super::helper_method_delegates::drop_declared(&mut app);
     super::partial_name_locals::expand(&mut app);
     super::formless_fields::stamp(&mut app);
     gap_uniqueness_on_polymorphic_attribute(&mut app);
