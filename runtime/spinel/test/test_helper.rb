@@ -1524,6 +1524,11 @@ class TestBase
           "the stub changes the constant's type, or names a constant the lowering could not find"
   end
 
+  # RSpec's `stub_const("Owner::NAME", value)`, for the same reason.
+  def stub_const_until_teardown(path, _value)
+    raise "stub_const(#{path.inspect}) has no compiled form here"
+  end
+
   # Minitest's `assert_nothing_raised`: the block runs, and an exception
   # from it fails the test by propagating, as any error does here.
   def assert_nothing_raised(*_exceptions)

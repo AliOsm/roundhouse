@@ -48,6 +48,7 @@
 //! - rspec-mocks read into Mocha chains for `lower::mocha` (`allow` /
 //!   `expect(...).to receive`, counts, `with` and its common argument
 //!   matchers, `and_return` / `and_raise` / `and_yield`, `receive_messages`,
+//!   `have_received`,
 //!   `*_any_instance_of`, `double` / `instance_double` as `stub`).
 
 use crate::det::HashMap;
@@ -859,6 +860,7 @@ impl Reader<'_> {
                 h.body = body;
             }
         }
+        rename_harness_names(&mut module);
         self.modules.push(module);
         Ok(())
     }
@@ -1748,6 +1750,63 @@ fn splice_helper_defs(module: &mut TestModule, defs: &[MethodDef], included: &[L
     }
 }
 
+/// Methods the emitted test's driver calls on the test itself, as
+/// Minitest does. To RSpec they are names like any other, and a group's
+/// `def run(message)` or `let(:setup)` would be taken for the hook. Not
+/// `teardown`: the helper of that name is the group's `after` hooks.
+const HARNESS_HOOKS: &[&str] = &["run", "setup"];
+
+/// A group's own method of a [`HARNESS_HOOKS`] name, under a name the
+/// driver does not call, at its definition and at every call on the
+/// example.
+fn rename_harness_names(module: &mut TestModule) {
+    let own: Vec<Symbol> = module.helpers.iter().map(|h| h.name.clone()).collect();
+    let taken: Vec<(Symbol, Symbol)> = own
+        .iter()
+        .filter(|n| HARNESS_HOOKS.contains(&n.as_str()))
+        .map(|n| {
+            let mut free = Symbol::from(format!("spec_{n}"));
+            while own.contains(&free) {
+                free = Symbol::from(format!("spec_{free}"));
+            }
+            (n.clone(), free)
+        })
+        .collect();
+    if taken.is_empty() {
+        return;
+    }
+    let renamed = |name: &Symbol| taken.iter().find(|(from, _)| from == name).map(|(_, to)| to.clone());
+    for t in &mut module.tests {
+        rename_own_calls(&mut t.body, &renamed);
+    }
+    if let Some(setup) = &mut module.setup {
+        rename_own_calls(setup, &renamed);
+    }
+    for h in &mut module.helpers {
+        rename_own_calls(&mut h.body, &renamed);
+        if let Some(name) = renamed(&h.name) {
+            h.name = name;
+        }
+    }
+}
+
+fn rename_own_calls(expr: &mut Expr, renamed: &dyn Fn(&Symbol) -> Option<Symbol>) {
+    expr.node.for_each_child_mut(&mut |c| rename_own_calls(c, renamed));
+    let ExprNode::Send { recv, method, args, .. } = &mut *expr.node else { return };
+    if recv.as_ref().is_some_and(|r| !matches!(&*r.node, ExprNode::SelfRef)) {
+        return;
+    }
+    if let Some(name) = renamed(method) {
+        *method = name;
+    } else if matches!(method.as_str(), "send" | "__send__" | "public_send" | "method" | "respond_to?")
+        && let Some(first) = args.first_mut()
+        && let ExprNode::Lit { value: Literal::Sym { value } } = &mut *first.node
+        && let Some(name) = renamed(value)
+    {
+        *value = name;
+    }
+}
+
 fn referenced_names(expr: &Expr, names: &mut crate::det::HashSet<String>) {
     match &*expr.node {
         ExprNode::Send { method, .. } => {
@@ -1933,6 +1992,12 @@ fn desugar(expr: &Expr, ctx: &Ctx<'_>) -> Result<Expr, String> {
                 let args = args.iter().map(|a| desugar(a, ctx)).collect::<Result<Vec<_>, _>>()?;
                 return Ok(send(Some(constant(&["WebMock".to_string()], expr.span)), "stub_request", args, expr.span));
             }
+            // Not Rails' `stub_const(Owner, :NAME, value) { }`: this one names the constant whole and
+            // lasts until the example ends.
+            "stub_const" if args.len() == 2 => {
+                let args = args.iter().map(|a| desugar(a, ctx)).collect::<Result<Vec<_>, _>>()?;
+                return Ok(send(None, "stub_const_until_teardown", args, expr.span));
+            }
             "double" | "instance_double" | "class_double" => return test_double(expr.span, method.as_str(), args, ctx),
             "expect" | "is_expected" | "expect_any_instance_of" | "allow" | "allow_any_instance_of"
             | "object_double" | "spy" | "instance_spy" | "class_spy" | "pending" | "skip"
@@ -2025,7 +2090,7 @@ fn expectation(expr: &Expr, ctx: &Ctx<'_>) -> Result<Option<Expr>, String> {
             return Ok(Some(assertion));
         }
     }
-    let conditions = matcher_conditions(matcher, actual, ctx)?;
+    let conditions = matcher_conditions(matcher, actual, positive, ctx)?;
     // `include(a, b)` holds when every value is included; its negation
     // when none is, so each value is its own assertion either way.
     let mut asserts: Vec<Expr> = conditions
@@ -2098,6 +2163,8 @@ fn mock_expectation(
     }
     match base_method.as_str() {
         "receive" => {}
+        "have_received" if target == "expect" => return spy_expectation(span, head, positive, matcher, base, ctx),
+        "have_received" => return Err(format!("`{target}(...).to have_received` (RSpec refuses it too)")),
         "receive_messages" => {
             if !allow || !positive || !std::ptr::eq(base, matcher) {
                 return Err("`receive_messages` other than `allow(x).to receive_messages(...)`".into());
@@ -2119,32 +2186,14 @@ fn mock_expectation(
             return Ok(Expr::new(span, ExprNode::Seq { exprs: stubs }));
         }
         "receive_message_chain" => return Err("`receive_message_chain`".into()),
-        // A spy check reads the calls made so far; Mocha keeps none.
-        other => return Err(format!("`{other}` (test spies)")),
+        other => return Err(format!("`{other}`")),
     }
-    let [name] = base_args.as_slice() else {
-        return Err("`receive` without exactly one message name".into());
-    };
-    let name = match &*name.node {
-        ExprNode::Lit { value: Literal::Sym { .. } } => name.clone(),
-        ExprNode::Lit { value: Literal::Str { value } } => {
-            Expr::new(name.span, ExprNode::Lit { value: Literal::Sym { value: Symbol::from(value.as_str()) } })
-        }
-        _ => return Err("`receive` with a message name that is not a literal".into()),
-    };
+    let name = message_name("receive", base_args)?;
     if allow && !positive {
         return Err("`allow(...).not_to receive` (RSpec refuses it too)".into());
     }
 
-    // The qualifiers, innermost first.
-    let mut qualifiers: Vec<&Expr> = Vec::new();
-    let mut node = matcher;
-    while !std::ptr::eq(node, base) {
-        let ExprNode::Send { recv: Some(inner), .. } = &*node.node else { break };
-        qualifiers.insert(0, node);
-        node = inner;
-    }
-
+    let qualifiers = matcher_qualifiers(matcher, base);
     let mut chain = send(Some(head), if allow { "stubs" } else { "expects" }, vec![name], span);
     let mut counted = false;
     let mut pending_count: Option<(String, Expr)> = None;
@@ -2185,12 +2234,7 @@ fn mock_expectation(
                 let n = one(q_name)?;
                 // `at_least(:once)` reads without `.times`.
                 if let ExprNode::Lit { value: Literal::Sym { value } } = &*n.node {
-                    let count = match value.as_str() {
-                        "once" => 1,
-                        "twice" => 2,
-                        "thrice" => 3,
-                        _ => return Err(format!("`{q_name}(:{})`", value.as_str())),
-                    };
+                    let count = named_count(value.as_str()).ok_or_else(|| format!("`{q_name}(:{})`", value.as_str()))?;
                     counted = true;
                     chain = count_qualifier(chain, q_name, int_lit(count, span), span);
                 } else {
@@ -2217,6 +2261,185 @@ fn mock_expectation(
         chain = send(Some(chain), "never", Vec::new(), span);
     }
     Ok(chain)
+}
+
+/// The one message name `receive` / `have_received` takes, as a Symbol.
+fn message_name(matcher: &str, args: &[Expr]) -> Result<Expr, String> {
+    let [name] = args else {
+        return Err(format!("`{matcher}` without exactly one message name"));
+    };
+    match &*name.node {
+        ExprNode::Lit { value: Literal::Sym { .. } } => Ok(name.clone()),
+        ExprNode::Lit { value: Literal::Str { value } } => Ok(sym_lit(value.as_str(), name.span)),
+        _ => Err(format!("`{matcher}` with a message name that is not a literal")),
+    }
+}
+
+/// The calls chained on `base` up to `matcher`, innermost first.
+fn matcher_qualifiers<'a>(matcher: &'a Expr, base: &Expr) -> Vec<&'a Expr> {
+    let mut qualifiers: Vec<&Expr> = Vec::new();
+    let mut node = matcher;
+    while !std::ptr::eq(node, base) {
+        let ExprNode::Send { recv: Some(inner), .. } = &*node.node else { break };
+        qualifiers.insert(0, node);
+        node = inner;
+    }
+    qualifiers
+}
+
+fn named_count(name: &str) -> Option<i64> {
+    match name {
+        "once" => Some(1),
+        "twice" => Some(2),
+        "thrice" => Some(3),
+        _ => None,
+    }
+}
+
+/// `expect(x).to have_received(:m)`: a check, where it stands, of the
+/// calls a stub filed earlier has answered.
+///
+/// ```ruby
+/// expect(x).to have_received(:m)                 # MochaBridge.received(x, :m, :exactly, 1)
+/// expect(x).to have_received(:m).with(1).twice   # MochaBridge.received(x, :m, :exactly, 2, [1])
+/// expect(x).not_to have_received(:m)             # MochaBridge.received(x, :m, :exactly, 0)
+/// ```
+///
+/// Mocha records each call with its arguments but has no such check, so
+/// the Ruby family's bridge reads them (`project::MOCHA_BRIDGE_REPLAY`)
+/// and `lower::mocha` leaves a spied message's stubs to the gem. The
+/// arguments are compared by rspec's rules (`===`, into Hashes and
+/// Arrays), not Mocha's: what `with` refuses on `receive` is read here.
+fn spy_expectation(span: Span, object: Expr, positive: bool, matcher: &Expr, base: &Expr, ctx: &Ctx<'_>) -> Result<Expr, String> {
+    let ExprNode::Send { args: base_args, .. } = &*base.node else {
+        unreachable!("mock_base answers a Send");
+    };
+    let name = message_name("have_received", base_args)?;
+    let mut count: Option<(&str, Expr)> = None;
+    let mut arguments: Option<Expr> = None;
+    let mut with_first = false;
+    for q in matcher_qualifiers(matcher, base) {
+        let ExprNode::Send { method, args, block, .. } = &*q.node else { unreachable!() };
+        let q_name = method.as_str();
+        if block.is_some() {
+            return Err(format!("a block on `{q_name}`"));
+        }
+        let args = args.iter().map(|a| desugar(a, ctx)).collect::<Result<Vec<_>, _>>()?;
+        let given = match (q_name, args.as_slice()) {
+            ("with", [_, ..]) if arguments.is_none() => {
+                arguments = Some(spy_arguments(args, span)?);
+                continue;
+            }
+            ("times" | "time", []) if count.is_some() => continue,
+            ("once" | "twice" | "thrice", []) => ("exactly", int_lit(named_count(q_name).unwrap(), span)),
+            ("exactly" | "at_least" | "at_most", [n]) => {
+                let n = match &*n.node {
+                    ExprNode::Lit { value: Literal::Sym { value } } => {
+                        int_lit(named_count(value.as_str()).ok_or_else(|| format!("`{q_name}(:{})`", value.as_str()))?, span)
+                    }
+                    _ => n.clone(),
+                };
+                (q_name, n)
+            }
+            _ => return Err(format!("`have_received(...).{q_name}` in this form")),
+        };
+        if given.0 == "at_least" && matches!(&*given.1.node, ExprNode::Lit { value: Literal::Int { value: 0 } }) {
+            return Err("`at_least(0)` (RSpec refuses it too)".into());
+        }
+        with_first = arguments.is_some();
+        if count.replace(given).is_some() {
+            return Err("`have_received` with two counts".into());
+        }
+    }
+    let (bound, n) = match count {
+        Some(_) if !positive => return Err("`not_to have_received` with a count (RSpec refuses it too)".into()),
+        Some(count) => count,
+        None => ("exactly", int_lit(i64::from(positive), span)),
+    };
+    let received = |object: Expr, arguments: Option<Expr>| {
+        let mut call = vec![object, name.clone(), sym_lit(bound, span), n.clone()];
+        call.extend(arguments);
+        send(Some(mocha_bridge(span)), "received", call, span)
+    };
+    // `with(a).exactly(n)` evaluates `a` ahead of `n`, which the call takes the other way round.
+    Ok(match arguments {
+        Some(arguments) if with_first && !matches!(&*n.node, ExprNode::Lit { .. }) => {
+            let (spied, with) = (format!("__rspec_spied_{}", span.start), format!("__rspec_with_{}", span.start));
+            let check = received(var(&spied, span), Some(var(&with, span)));
+            Expr::new(span, ExprNode::Seq { exprs: vec![assign_var(&spied, object, span), assign_var(&with, arguments, span), check] })
+        }
+        arguments => received(object, arguments),
+    })
+}
+
+fn mocha_bridge(span: Span) -> Expr {
+    constant(&["MochaBridge".to_string()], span)
+}
+
+fn sym_lit(name: &str, span: Span) -> Expr {
+    Expr::new(span, ExprNode::Lit { value: Literal::Sym { value: Symbol::from(name) } })
+}
+
+/// `with(...)` on `have_received`, as the Array the bridge compares.
+fn spy_arguments(args: Vec<Expr>, span: Span) -> Result<Expr, String> {
+    let lone = args.len() == 1;
+    let mut any_args = false;
+    let mut elements = Vec::new();
+    for arg in args {
+        elements.push(match &*arg.node {
+            _ if is_bare_call(&arg, "no_args") && lone => continue,
+            _ if is_bare_call(&arg, "any_args") && !any_args => {
+                any_args = true;
+                send(Some(mocha_bridge(span)), "argument", vec![sym_lit("any_args", span)], arg.span)
+            }
+            // rspec drops the keyword flag here, unlike on `receive`: `with(a: 1)` is met by a positional Hash too.
+            ExprNode::Hash { entries, kwargs: true } => {
+                spy_argument(Expr::new(arg.span, ExprNode::Hash { entries: entries.clone(), kwargs: false }))?
+            }
+            _ => spy_argument(arg)?,
+        });
+    }
+    Ok(Expr::new(span, ExprNode::Array { elements, style: Default::default() }))
+}
+
+/// One expected value, its argument matchers read at any depth of a
+/// Hash's values or an Array's elements, as rspec compares them.
+fn spy_argument(arg: Expr) -> Result<Expr, String> {
+    let span = arg.span;
+    Ok(match &*arg.node {
+        ExprNode::Hash { entries, kwargs } => {
+            let entries = entries
+                .iter()
+                .map(|(k, v)| Ok((k.clone(), spy_argument(v.clone())?)))
+                .collect::<Result<Vec<_>, String>>()?;
+            Expr::new(span, ExprNode::Hash { entries, kwargs: *kwargs })
+        }
+        // rspec-support 3.13.7 went from `===` to `==` here, so the same check answers differently across its versions.
+        ExprNode::Range { .. } => return Err("a Range as a `have_received` argument (rspec's versions compare it differently)".into()),
+        ExprNode::Array { elements, style } => {
+            let elements = elements.iter().cloned().map(spy_argument).collect::<Result<Vec<_>, _>>()?;
+            Expr::new(span, ExprNode::Array { elements, style: *style })
+        }
+        ExprNode::Send { recv: None, method, args, block, .. } if is_argument_matcher(method.as_str()) => {
+            let name = match method.as_str() {
+                "an_instance_of" => "instance_of",
+                "a_kind_of" => "kind_of",
+                other => other,
+            };
+            let operand = match (name, args.as_slice()) {
+                _ if block.is_some() => return Err(format!("a block on `{name}`")),
+                ("anything", []) => None,
+                ("instance_of" | "kind_of", [a]) if !matches!(&*a.node, ExprNode::Lit { .. }) => Some(a.clone()),
+                ("a_string_including" | "a_string_matching", [a]) => Some(a.clone()),
+                ("hash_including", [a]) if matches!(&*a.node, ExprNode::Hash { .. }) => Some(spy_argument(a.clone())?),
+                _ => return Err(format!("the argument matcher `{method}` in this form")),
+            };
+            let mut call = vec![sym_lit(name, span)];
+            call.extend(operand);
+            send(Some(mocha_bridge(span)), "argument", call, span)
+        }
+        _ => arg,
+    })
 }
 
 fn int_lit(n: i64, span: Span) -> Expr {
@@ -2839,12 +3062,37 @@ fn assign_var(name: &str, value: Expr, span: Span) -> Expr {
     )
 }
 
+/// `include(*names)`: `[*names].map { |n| actual.include?(n) }.uniq == [true]`, or `[false]` against
+/// `not_to`. RSpec refuses an `include` of nothing, so an empty list holds for neither.
+fn splat_included(call: &dyn Fn(&str, Vec<Expr>) -> Expr, splat: Expr, positive: bool, span: Span) -> (Expr, bool) {
+    let list = |elements| Expr::new(span, ExprNode::Array { elements, style: Default::default() });
+    let block = Expr::new(
+        span,
+        ExprNode::Lambda {
+            params: vec![Symbol::from("__included")],
+            rest_param: None,
+            extra_params: Vec::new(),
+            block_param: None,
+            block_locals: Vec::new(),
+            body: call("include?", vec![var("__included", span)]),
+            block_style: crate::expr::BlockStyle::Brace,
+        },
+    );
+    let each = Expr::new(
+        span,
+        ExprNode::Send { recv: Some(list(vec![splat])), method: Symbol::from("map"), args: Vec::new(), block: Some(block), parenthesized: false },
+    );
+    let want = list(vec![Expr::new(span, ExprNode::Lit { value: Literal::Bool { value: positive } })]);
+    (send(Some(send(Some(each), "uniq", Vec::new(), span)), "==", vec![want], span), positive)
+}
+
 /// What `matcher` checks of `actual`, as conditions that hold when the
 /// matcher matches: `(cond, true)` means the match is `cond` being truthy,
 /// `(cond, false)` that it is `cond` being falsy (`be_falsey`).
 fn matcher_conditions(
     matcher: &Expr,
     actual: Expr,
+    positive: bool,
     ctx: &Ctx<'_>,
 ) -> Result<Vec<(Expr, bool)>, String> {
     let ExprNode::Send { recv: None, method, args, block: None, .. } = &*matcher.node else {
@@ -2876,7 +3124,9 @@ fn matcher_conditions(
             if args.iter().any(|a| matches!(&*a.node, ExprNode::Hash { .. })) {
                 return Err("`include` with a Hash (key/value inclusion)".into());
             }
-            args.into_iter().map(|a| (call("include?", vec![a]), true)).collect()
+            args.into_iter()
+                .map(|a| if matches!(&*a.node, ExprNode::Splat { .. }) { splat_included(&call, a, positive, span) } else { (call("include?", vec![a]), true) })
+                .collect()
         }
         // `be_true` / `be_false` left RSpec in 3.0; `be_truthy` replaced them.
         "be_true" | "be_false" => return Err(format!("`{name}` (removed in RSpec 3)")),
@@ -3808,9 +4058,33 @@ end
     }
 
     #[test]
+    fn a_spy_check_reads_the_calls_the_bridge_kept() {
+        for (body, says) in [
+            ("to have_received(:find)", "MochaBridge.received Article, :find, :exactly, 1"),
+            ("to have_received(\"find\").with(1).at_least(2).times", "MochaBridge.received Article, :find, :at_least, 2, [1]"),
+            ("not_to have_received(:find).with(no_args)", "MochaBridge.received Article, :find, :exactly, 0, []"),
+            ("to have_received(:find).with(/x/, { a: 1 }).at_most(:twice)", "MochaBridge.received Article, :find, :at_most, 2, [/x/, { a: 1 }]"),
+            ("to have_received(:find).with(a: [an_instance_of(Article)])", "MochaBridge.received Article, :find, :exactly, 1, [{ a: [(MochaBridge.argument :instance_of, Article)] }]"),
+        ] {
+            let tms = ingest(&example(&format!("expect(Article).{body}")));
+            assert_eq!(crate::emit::ruby::emit_expr(&tms[0].tests[0].body).trim(), says, "{body}");
+        }
+    }
+
+    #[test]
     fn unread_mock_forms_are_refused() {
         for (body, says) in [
-            ("expect(Article).to have_received(:count)", "spies"),
+            ("allow(Article).to have_received(:count)", "have_received"),
+            ("expect(Article).not_to have_received(:count).once", "count"),
+            ("expect(Article).to have_received(:count).once.twice", "two counts"),
+            ("expect(Article).to have_received(:count).ordered", "ordered"),
+            ("expect(Article).to have_received(:count).at_least(0).times", "at_least(0)"),
+            ("expect(Article).to have_received(:count) { 1 }", "block"),
+            ("expect(Article).to have_received(:find).with(array_including(1))", "array_including"),
+            ("expect(Article).to have_received(:find).with(1, no_args)", "no_args"),
+            ("expect(Article).to have_received(:find).with(any_args, any_args)", "any_args"),
+            ("expect(Article).to have_received(:find).with([any_args])", "any_args"),
+            ("expect(Article).to have_received(:find).with(ids: 1..9)", "Range"),
             ("allow(Article).to receive(:count).and_call_original", "and_call_original"),
             ("allow(Article).not_to receive(:count)", "allow"),
             ("allow(Article).to receive(:count) { 1 }", "block"),

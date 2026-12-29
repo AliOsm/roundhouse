@@ -772,6 +772,30 @@ module ActiveStorage
     end
   end
 
+  class Blob
+    # The blobs of `attach`'s own arguments, for a receiver the compiler could not type (a factory's
+    # record); `lower::attached` grounds the others at the call site. Every one is read before any is
+    # attached, and one that is no attachable raises, as in Rails.
+    def self.from_attachables(attachables)
+      given = attachables.flatten.reject { |attachable| attachable.nil? || attachable == "" }
+      given.map do |attachable|
+        blob = from_attachable(attachable)
+        next blob unless blob.nil?
+        raise ActiveSupport::MessageVerifier::InvalidSignature, "mismatched digest" if attachable.is_a?(String)
+        raise ArgumentError, "Could not find or build blob: expected attachable, got #{attachable.inspect}"
+      end
+    end
+  end
+
+  class Attached
+    # Rails takes one argument here, so any more are the shared runtime's `attach(data, filename, content_type)`.
+    def attach(attachable, *upload)
+      return attach_blob(Blob.create_and_upload!(attachable, *upload)) unless upload.empty?
+      Blob.from_attachables([attachable]).each { |blob| attach_blob(blob) }
+      nil
+    end
+  end
+
   # Full Enumerable & block/enumerator parity on CRuby for `has_many_attached`
   # and `<attr>_attachments` proxies (e.g. `ActionText::RichText#embeds_attachments`).
   class AttachedMany
@@ -784,6 +808,12 @@ module ActiveStorage
       return super if block || ids.empty? || ids[0].respond_to?(:call)
       raise NotImplementedError, "find with a list of ids is not supported on has_many_attached" if ids.length > 1 || ids[0].is_a?(Array)
       _find_id(ids[0].to_s)
+    end
+
+    # Always Rails' list, three Strings too.
+    def attach(*attachables)
+      Blob.from_attachables(attachables).each { |blob| attach_blob(blob) }
+      nil
     end
 
     NO_ROWS = [].freeze

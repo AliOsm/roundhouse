@@ -1059,6 +1059,7 @@ def select(
     targets, smoke = set(), set()
     jobs_selected, spinel_tests = set(), set()
     wasm = site = spinel = False
+    wasm_check = ""
     reasons = []
     for path in paths:
         # The module every suite names, not the file it presents: the owners below are keyed by the module.
@@ -1195,6 +1196,9 @@ def select(
         if path.startswith("wasm/"):
             wasm = True
             reasons.append(f"{path}: WASM/browser compiler")
+        # Not only wasm/: the browser compiler is the whole crate with modules left out for wasm32, and a src/ change that named one of them reached main green (#3543).
+        if not wasm_check and (path.startswith(("src/", ".github/actions/build-wasm/")) or path in {"Cargo.toml", "Cargo.lock", "build.rs"}):
+            wasm_check = path
         if path.startswith(("site/", "docs/guide/")):
             site = wasm = True
         # The docs renderer and Progress build alone and offline, with no
@@ -1261,6 +1265,10 @@ def select(
         jobs.append("browser-smoke-typescript")
     if wasm:
         jobs.extend(["build-wasm", "browser-smoke-ide"])
+    elif wasm_check:
+        # Not the release build: a check answers whether the crate still compiles for wasm32, in a fraction of the time.
+        jobs.append("wasm-check")
+        reasons.append(f"{wasm_check}: the browser compiler must still compile")
     if floor_smoke or extra_smoke or site:
         jobs.append("build-site")
     if floor_smoke:
