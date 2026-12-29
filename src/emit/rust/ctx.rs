@@ -118,12 +118,8 @@ pub struct EmitCtx {
     pub static_methods: RefCell<HashSet<String>>,
     pub constructor_helpers: RefCell<HashMap<String, String>>,
 
-    /// Field names of the struct being constructed by the currently-
-    /// emitting `pub fn new`. Empty outside constructor scope. The
-    /// `Return { Nil }` arm reads this to materialize `return Self {
-    /// f1, f2 }` for Ruby `return if cond` early exits — without it,
-    /// the constructor early-exits with bare `return` and the type
-    /// system rejects.
+    /// Rendered field initializers for early returns from `pub fn new`,
+    /// including the marker for type parameters with no stored field.
     pub constructor_fields: RefCell<Vec<String>>,
 
     /// Variable names that the current method body assigns more than

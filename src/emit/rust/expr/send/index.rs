@@ -209,7 +209,9 @@ pub(super) fn try_recv_typed_method(
                 if !is_builtin_container_class(cls) {
                     // Let the ordinary typed send substitute the receiver's
                     // parameters before rendering a user-defined index call.
-                    if super::registered_receiver(r, method).is_some() && !matches!(&*r.node, ExprNode::Const { .. }) {
+                    if !matches!(&*r.node, ExprNode::Const { .. })
+                        && super::registered_receiver(r, method).is_some()
+                    {
                         return None;
                     }
                     return Some(format!(

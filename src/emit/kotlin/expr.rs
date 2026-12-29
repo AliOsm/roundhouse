@@ -810,6 +810,12 @@ fn children(e: &Expr) -> Vec<&Expr> {
     let mut v = Vec::new();
     match &*e.node {
         ExprNode::Seq { exprs } => v.extend(exprs.iter()),
+        // A branch inside a returned collection can write a parameter
+        // that is read again by a later element.
+        ExprNode::Array { elements, .. } => v.extend(elements.iter()),
+        ExprNode::Hash { entries, .. } => {
+            for (key, value) in entries { v.extend([key, value]); }
+        }
         ExprNode::If { cond, then_branch, else_branch } => {
             v.push(cond);
             v.push(then_branch);
