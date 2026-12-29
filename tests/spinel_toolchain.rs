@@ -28,6 +28,10 @@
 mod layout_by_action_app;
 #[path = "spinel_toolchain/layout_by_action.rs"]
 mod layout_by_action;
+#[path = "support/route_params_app.rs"]
+mod route_params_app;
+#[path = "spinel_toolchain/route_params.rs"]
+mod route_params;
 #[path = "support/scratch.rs"]
 mod scratch;
 use std::path::{Path, PathBuf};
