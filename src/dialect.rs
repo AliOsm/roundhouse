@@ -2997,6 +2997,10 @@ pub struct View {
     /// `check`, the LSP and the MCP keep them.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub analysis_only: bool,
+    /// The locals a broadcast gave this partial by a call that `broadcast_calls::records` has since written out: the
+    /// partial's parameters are read off the calls, and that one no longer names it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub broadcast_locals: Vec<String>,
     /// A `.jbuilder` template: its body is `json.*` DSL Ruby, lowered by
     /// `jbuilder_to_library`, not `_buf` text. Format alone can't say so
     /// any more — a `.json.erb` (campfire's PWA manifest) is json-format

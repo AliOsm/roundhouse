@@ -68,7 +68,8 @@ module ActionView
     # Not by `persisted?` alone: Rails goes by the key, which a record given its id, or a destroyed one, still has.
     def self.rh_dom_key_or_nil(record)
       saved = record.respond_to?(:persisted?) && record.persisted?
-      return saved ? rh_dom_record_key(record) : nil unless record.respond_to?(:to_key)
+      # `ActiveModel::Conversion`'s key is the id, which a form object may answer with no `to_key` of the runtime's.
+      return saved || (record.respond_to?(:id) && record.id) ? rh_dom_record_key(record) : nil unless record.respond_to?(:to_key)
       # Not the runtime's own `to_key`, which has none for a record that is not saved; a model's own is asked.
       if defined?(ActiveRecord::Base) && record.method(:to_key).owner == ActiveRecord::Base
         return rh_dom_record_key(record) if saved

@@ -498,6 +498,7 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         "Turbo::Streams::StreamName",
         "Turbo::Streams::StreamName::ClassMethods",
         "Turbo::Streams::ActionHelper",
+        "Turbo::Broadcastable",
         "ActiveModel::Validations::Callbacks",
         "ActionView::Helpers::SanitizeHelper",
     ] {

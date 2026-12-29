@@ -8,6 +8,8 @@
 # to call (elixir CI: `undefined function find_by/1` in every model).
 # Class-method inheritance makes this reach every model on CRuby. When
 # lobsters comes up on another target, that target grows its own variant.
+require_relative "turbo_broadcastable"
+
 module ActiveModel
   class ForbiddenAttributesError < StandardError
   end unless const_defined?(:ForbiddenAttributesError, false)
@@ -1745,111 +1747,12 @@ module ActiveRecord
 
     # Rails / turbo-rails `Turbo::Broadcastable` instance methods delegating to
     # `Turbo::StreamsChannel` (respecting `suppressing_turbo_broadcasts?`).
-    def _turbo_broadcast_suppressed?
-      self.class.respond_to?(:suppressing_turbo_broadcasts?) && self.class.suppressing_turbo_broadcasts?
-    end
-    private :_turbo_broadcast_suppressed?
+    include ::Turbo::Broadcastable
 
-    def broadcast_replace_to(*streamables, **rendering)
-      return nil if _turbo_broadcast_suppressed? || !defined?(::Turbo::StreamsChannel)
-      ::Turbo::StreamsChannel.broadcast_replace_to(*streamables, **rendering)
-    end
-
-    def broadcast_replace_later_to(*streamables, **rendering)
-      return nil if _turbo_broadcast_suppressed? || !defined?(::Turbo::StreamsChannel)
-      ::Turbo::StreamsChannel.broadcast_replace_later_to(*streamables, **rendering)
-    end
-
-    def broadcast_update_to(*streamables, **rendering)
-      return nil if _turbo_broadcast_suppressed? || !defined?(::Turbo::StreamsChannel)
-      ::Turbo::StreamsChannel.broadcast_update_to(*streamables, **rendering)
-    end
-
-    def broadcast_update_later_to(*streamables, **rendering)
-      return nil if _turbo_broadcast_suppressed? || !defined?(::Turbo::StreamsChannel)
-      ::Turbo::StreamsChannel.broadcast_update_later_to(*streamables, **rendering)
-    end
-
-    def broadcast_append_to(*streamables, **rendering)
-      return nil if _turbo_broadcast_suppressed? || !defined?(::Turbo::StreamsChannel)
-      ::Turbo::StreamsChannel.broadcast_append_to(*streamables, **rendering)
-    end
-
-    def broadcast_append_later_to(*streamables, **rendering)
-      return nil if _turbo_broadcast_suppressed? || !defined?(::Turbo::StreamsChannel)
-      ::Turbo::StreamsChannel.broadcast_append_later_to(*streamables, **rendering)
-    end
-
-    def broadcast_prepend_to(*streamables, **rendering)
-      return nil if _turbo_broadcast_suppressed? || !defined?(::Turbo::StreamsChannel)
-      ::Turbo::StreamsChannel.broadcast_prepend_to(*streamables, **rendering)
-    end
-
-    def broadcast_prepend_later_to(*streamables, **rendering)
-      return nil if _turbo_broadcast_suppressed? || !defined?(::Turbo::StreamsChannel)
-      ::Turbo::StreamsChannel.broadcast_prepend_later_to(*streamables, **rendering)
-    end
-
-    def broadcast_remove_to(*streamables, **rendering)
-      return nil if _turbo_broadcast_suppressed? || !defined?(::Turbo::StreamsChannel)
-      ::Turbo::StreamsChannel.broadcast_remove_to(*streamables, **rendering)
-    end
-
-    def broadcast_before_to(*streamables, **rendering)
-      return nil if _turbo_broadcast_suppressed? || !defined?(::Turbo::StreamsChannel)
-      ::Turbo::StreamsChannel.broadcast_before_to(*streamables, **rendering)
-    end
-
-    def broadcast_after_to(*streamables, **rendering)
-      return nil if _turbo_broadcast_suppressed? || !defined?(::Turbo::StreamsChannel)
-      ::Turbo::StreamsChannel.broadcast_after_to(*streamables, **rendering)
-    end
-
-    def broadcast_action_to(*streamables, **rendering)
-      return nil if _turbo_broadcast_suppressed? || !defined?(::Turbo::StreamsChannel)
-      ::Turbo::StreamsChannel.broadcast_action_to(*streamables, **rendering)
-    end
-
-    def broadcast_action_later_to(*streamables, **rendering)
-      return nil if _turbo_broadcast_suppressed? || !defined?(::Turbo::StreamsChannel)
-      ::Turbo::StreamsChannel.broadcast_action_later_to(*streamables, **rendering)
-    end
-
-    def broadcast_render_to(*streamables, **rendering)
-      return nil if _turbo_broadcast_suppressed? || !defined?(::Turbo::StreamsChannel)
-      ::Turbo::StreamsChannel.broadcast_render_to(*streamables, **rendering)
-    end
-
-    def broadcast_render_later_to(*streamables, **rendering)
-      return nil if _turbo_broadcast_suppressed? || !defined?(::Turbo::StreamsChannel)
-      ::Turbo::StreamsChannel.broadcast_render_later_to(*streamables, **rendering)
-    end
-
-    def _default_broadcast_target_options(rendering)
-      return rendering if rendering.key?(:target) || rendering.key?(:targets)
-      target = defined?(::ActionView::ViewHelpers) ? ::ActionView::ViewHelpers.dom_id(self) : "#{self.class.name.downcase}_#{id}"
-      rendering.merge(target: target)
-    end
-    private :_default_broadcast_target_options
-
-    def broadcast_replace(**rendering)
-      broadcast_replace_to(self, **_default_broadcast_target_options(rendering))
-    end
-
-    def broadcast_replace_later(**rendering)
-      broadcast_replace_later_to(self, **_default_broadcast_target_options(rendering))
-    end
-
-    def broadcast_update(**rendering)
-      broadcast_update_to(self, **_default_broadcast_target_options(rendering))
-    end
-
-    def broadcast_update_later(**rendering)
-      broadcast_update_later_to(self, **_default_broadcast_target_options(rendering))
-    end
-
-    def broadcast_remove(**rendering)
-      broadcast_remove_to(self, **_default_broadcast_target_options(rendering))
+    # `ActiveModel::Conversion#to_partial_path`; a model's own wins.
+    def to_partial_path
+      path = ActiveSupport::Inflector.underscore(self.class.name)
+      "#{ActiveSupport::Inflector.pluralize(path)}/#{path.split("/").last}"
     end
 
     # Rails' `ActiveRecord::AttributeMethods#values_at(*methods)`: returns an
@@ -1876,25 +1779,6 @@ module ActiveRecord
     # by model lowering.
     def association(name)
       ActiveRecord::Associations::AssociationProxy.new(self, name)
-    end
-
-    # Turbo::Broadcastable instance helpers delegating to `Turbo::StreamsChannel`.
-    def broadcast_refresh(**attributes)
-      broadcast_refresh_to(self, **attributes)
-    end
-
-    def broadcast_refresh_later(**attributes)
-      broadcast_refresh_later_to(self, **attributes)
-    end
-
-    def broadcast_refresh_to(*streamables, **attributes)
-      return nil unless defined?(::Turbo::StreamsChannel)
-      ::Turbo::StreamsChannel.broadcast_refresh_to(*streamables, **attributes)
-    end
-
-    def broadcast_refresh_later_to(*streamables, **attributes)
-      return nil unless defined?(::Turbo::StreamsChannel)
-      ::Turbo::StreamsChannel.broadcast_refresh_later_to(*streamables, **attributes)
     end
 
     # Rails / turbo-rails `Turbo::Broadcastable::ClassMethods#suppressing_turbo_broadcasts`:

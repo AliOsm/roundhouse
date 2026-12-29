@@ -2243,6 +2243,10 @@ fn inject_spinel_active_support_requires(files: &mut Vec<(String, String)>, app:
         requires.push_str("require_relative \"runtime/ordered_options_spinel\"\n");
         sigs.push("ordered_options_spinel");
     }
+    if own(&|text| text.contains("Turbo::Streams::ActionHelper")) {
+        requires.push_str("require_relative \"runtime/turbo_action_helper_spinel\"\n");
+        sigs.push("turbo_action_helper_spinel");
+    }
     if own(&|text| text.contains("Gzip.decompress") || text.contains("Gzip.compress") || text.contains("ActiveSupport::Gzip")) {
         requires.push_str("require_relative \"runtime/active_support_gzip_spinel\"\n");
         sigs.push("active_support_gzip_spinel");
@@ -3878,6 +3882,29 @@ fn report_flash_types(app: &App, target: BuildTarget) {
     }
 }
 
+/// The modules of turbo-rails whose methods only the Ruby family's trees carry (runtime/turbo_action_helper.rb and
+/// turbo_broadcastable.rb of the overlay), included by a class that is no record.
+const FAMILY_TURBO_MODULES: [&str; 2] = ["Turbo::Streams::ActionHelper", "Turbo::Broadcastable"];
+
+fn report_family_only_includes(app: &App, target: BuildTarget) {
+    if matches!(target, BuildTarget::Blog | BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Roda | BuildTarget::Spinel) {
+        return;
+    }
+    for class in &app.library_classes {
+        for include in class.include_entries() {
+            let module = include.module.0.as_str().trim_start_matches("::");
+            if FAMILY_TURBO_MODULES.contains(&module) {
+                crate::emit::diagnostics::push(crate::diagnostic::Diagnostic::unsupported(
+                    include.span,
+                    Some(crate::ident::Symbol::from(target.as_str())),
+                    "include",
+                    format!("`{}` includes `{module}`, whose methods only the Ruby family's trees carry", class.name.0.as_str()),
+                ));
+            }
+        }
+    }
+}
+
 fn report_ruby_only_sends(app: &App, target: BuildTarget) {
     if matches!(target, BuildTarget::Blog | BuildTarget::Ruby | BuildTarget::Jruby
         | BuildTarget::Spinel | BuildTarget::Roda) {
@@ -5337,6 +5364,7 @@ fn target_files_inner(
     report_native_ruby_syntax(app, target);
     report_self_bindings(app, target);
     report_ruby_only_sends(app, target);
+    report_family_only_includes(app, target);
     report_reader_overrides(app, target);
     report_untranslated_spaceship(app, target);
     report_core_calls(app, target);

@@ -3847,6 +3847,11 @@ fn partial_form_bindings_and_conflicts(
     (out, poisoned)
 }
 
+pub(crate) fn view_key(v: &View, stems: &PartialStems) -> ViewKey {
+    let (dir, base) = split_view_name(v.name.as_str());
+    stems.key(&camelize_path(&snake_case(dir)), base)
+}
+
 pub(crate) fn render_locals_keys(
     views: &[View],
     controllers: &[crate::dialect::Controller],
@@ -3908,6 +3913,7 @@ pub(crate) fn render_locals_keys(
 
     fn record_partial_hash_locals(
         entries: &[(Expr, Expr)],
+        about: Option<&str>,
         allow_layout: bool,
         only_referenced: bool,
         own_dir: Option<&str>,
@@ -3918,7 +3924,7 @@ pub(crate) fn render_locals_keys(
         acc: &mut crate::det::HashMap<(String, String), std::collections::BTreeSet<String>>,
     ) {
         let mut partial: Option<String> = None;
-        let mut keys: Vec<String> = Vec::new();
+        let mut keys: Vec<String> = about.map(str::to_string).into_iter().collect();
         for (k, v) in entries {
             let key = match &*k.node {
                 ExprNode::Lit { value: Literal::Sym { value } } => value.as_str(),
@@ -3990,6 +3996,8 @@ pub(crate) fn render_locals_keys(
         existing: &crate::det::HashSet<(String, String)>,
         partial_reads: &crate::det::HashMap<(String, String), crate::det::HashSet<String>>,
         stems: &PartialStems,
+        // The model whose body this is, which a broadcast with no receiver is about.
+        owner: Option<&str>,
         acc: &mut crate::det::HashMap<(String, String), std::collections::BTreeSet<String>>,
     ) {
         // `render turbo_stream: turbo_stream.update("flash", partial:
@@ -4015,11 +4023,26 @@ pub(crate) fn render_locals_keys(
             let is_broadcast = is_turbo_broadcast_render(method.as_str());
             let is_receiver_render = recv.is_some()
                 && matches!(method.as_str(), "render" | "render_to_string");
+            // turbo-rails gives a broadcast's partial the record under its model's name, whatever `locals:` says.
+            let about = is_broadcast.then(|| match recv {
+                None => owner,
+                Some(r) if matches!(&*r.node, ExprNode::SelfRef) => owner,
+                Some(r) => match (r.ty.as_ref().map(crate::ty::Ty::peel_nilable), &*r.node) {
+                    (Some(crate::ty::Ty::Class { id, .. }), _) => Some(id.0.as_str()),
+                    // No type tells its class, so by its name, as `broadcast_calls::records` asks it.
+                    (_, ExprNode::Var { name, .. } | ExprNode::Ivar { name }) if crate::lower::broadcast_calls::records::untyped(r) => {
+                        Some(name.as_str())
+                    }
+                    _ => None,
+                },
+            });
+            let about = about.flatten().map(|name| snake_case(crate::naming::demodulize(name)));
             if is_turbo_builder || is_broadcast || is_receiver_render {
                 for a in args.iter() {
                     if let ExprNode::Hash { entries, .. } = &*a.node {
                         record_partial_hash_locals(
                             entries,
+                            about.as_deref(),
                             is_receiver_render,
                             !is_turbo_builder,
                             own_dir,
@@ -4144,7 +4167,7 @@ pub(crate) fn render_locals_keys(
                 }
             }
         }
-        e.node.for_each_child(&mut |c| scan(c, own_dir, lookup_dirs, existing, partial_reads, stems, acc));
+        e.node.for_each_child(&mut |c| scan(c, own_dir, lookup_dirs, existing, partial_reads, stems, owner, acc));
     }
 
     let stems = PartialStems::of(views);
@@ -4169,7 +4192,7 @@ pub(crate) fn render_locals_keys(
         let (dir, _) = split_view_name(v.name.as_str());
         let own = (!dir.is_empty()).then_some(dir);
         let dirs: Vec<String> = own.map(str::to_string).into_iter().collect();
-        scan(&v.body, own, &dirs, &existing, &partial_reads, &stems, &mut acc);
+        scan(&v.body, own, &dirs, &existing, &partial_reads, &stems, None, &mut acc);
     }
     // A controller's BARE partial name in a turbo_stream builder is looked
     // up in its own view directory, then each ancestor's, as Rails does.
@@ -4191,26 +4214,31 @@ pub(crate) fn render_locals_keys(
                 .filter(|_| hops < 8);
         }
         for a in c.actions() {
-            scan(&a.body, None, &dirs, &existing, &partial_reads, &stems, &mut acc);
+            scan(&a.body, None, &dirs, &existing, &partial_reads, &stems, None, &mut acc);
         }
         for m in c.class_methods() {
-            scan(&m.body, None, &dirs, &existing, &partial_reads, &stems, &mut acc);
+            scan(&m.body, None, &dirs, &existing, &partial_reads, &stems, None, &mut acc);
         }
     }
     for lc in library_classes {
+        let outer = lc.name.0.as_str().split("::").next().unwrap_or_default();
+        let owner = models.iter().map(|m| m.name.0.as_str()).find(|m| lc.is_module && *m == outer);
         for m in lc.methods() {
-            scan(&m.body, None, &[], &existing, &partial_reads, &stems, &mut acc);
+            scan(&m.body, None, &[], &existing, &partial_reads, &stems, owner, &mut acc);
         }
     }
     for m in models {
         for method in m.methods() {
-            scan(&method.body, None, &[], &existing, &partial_reads, &stems, &mut acc);
+            scan(&method.body, None, &[], &existing, &partial_reads, &stems, Some(m.name.0.as_str()), &mut acc);
         }
         for item in &m.body {
             if let crate::dialect::ModelBodyItem::Unknown { expr, .. } = item {
-                scan(expr, None, &[], &existing, &partial_reads, &stems, &mut acc);
+                scan(expr, None, &[], &existing, &partial_reads, &stems, Some(m.name.0.as_str()), &mut acc);
             }
         }
+    }
+    for v in views.iter().filter(|v| !v.broadcast_locals.is_empty()) {
+        acc.entry(view_key(v, &stems)).or_default().extend(v.broadcast_locals.iter().cloned());
     }
     // A form-builder local is NOT interface: the bound partial inlines
     // every `f.*` call at compile time, so neither the nil-default
