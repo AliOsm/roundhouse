@@ -2232,7 +2232,8 @@ pub(super) fn rewrite_render_to_views(
                         if matches!(&*key.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "layout")
                             && matches!(&*val.node, ExprNode::Lit { value: Literal::Bool { value: false } | Literal::Nil }))
                 });
-                if !bare {
+                // Nor a template of another format: the layouts here are HTML's.
+                if !bare && content_type.is_none() {
                     view_call.decisions |= crate::expr::STRING_IN_LAYOUT;
                 }
                 return Some(wrap_binds(view_call));

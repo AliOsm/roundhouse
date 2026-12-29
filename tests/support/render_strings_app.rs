@@ -4,6 +4,9 @@ use super::emit_and_run;
 
 /// path, status, body
 pub const ANSWERS: &[(&str, u16, &str)] = &[
+    ("/dev_first", 200, "first"),
+    ("/dev_blockless", 200, "any"),
+    ("/xml_string", 200, "xml 1\n"),
     ("/dev_two", 200, "tab"),
     ("/dev_tpl", 200, "<html><p>tpl</p>\n</html>\n"),
     ("/dev_all", 200, "rest"),
@@ -134,6 +137,26 @@ pub fn app() -> emit_and_run::Overlay {
     end
   end
 
+  def dev_first
+    request.variant = :phone
+    respond_to do |format|
+      format.html { |v| v.phone { render plain: "first" } }
+      format.html { |v| v.phone { render plain: "second" } }
+    end
+  end
+
+  def dev_blockless
+    request.variant = :phone
+    respond_to do |format|
+      format.html do |v|
+        v.phone
+        v.any { render plain: "any" }
+      end
+    end
+  end
+
+  def xml_string = render(plain: render_to_string(action: "feed", formats: [:xml]))
+
   def dev_two
     request.variant = [:tablet, :phone]
     respond_to do |format|
@@ -164,6 +187,9 @@ end
   get "/dev_any", to: "pages#dev_any"
   get "/dev_tpl", to: "pages#dev_tpl"
   get "/dev_all", to: "pages#dev_all"
+  get "/dev_first", to: "pages#dev_first"
+  get "/dev_blockless", to: "pages#dev_blockless"
+  get "/xml_string", to: "pages#xml_string"
   get "/dev_two", to: "pages#dev_two"
 end
 "##)

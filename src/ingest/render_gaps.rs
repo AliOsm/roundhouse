@@ -10,8 +10,11 @@ use crate::ident::Symbol;
 pub(super) fn report(app: &App) {
     for controller in &app.controllers {
         for item in &controller.body {
-            if let ControllerBodyItem::Action { action, .. } = item {
-                walk(&action.body);
+            match item {
+                ControllerBodyItem::Action { action, .. } => walk(&action.body),
+                // A callback's block (`before_action { render … }`).
+                ControllerBodyItem::Unknown { expr, .. } => walk(expr),
+                _ => {}
             }
         }
     }
@@ -28,15 +31,23 @@ fn walk(e: &Expr) {
         return;
     }
     for arg in args {
-        let ExprNode::Hash { entries, kwargs: true } = &*arg.node else { continue };
-        for (key, _) in entries {
-            let ExprNode::Lit { value: Literal::Sym { value } } = &*key.node else { continue };
-            let detail = match value.as_str() {
+        let entries = match &*arg.node {
+            ExprNode::Hash { entries, kwargs: true } | ExprNode::ForwardKeywordsWithPairs { entries } => entries,
+            ExprNode::KeywordSplat { value } => match &*value.node {
+                ExprNode::Hash { entries, .. } => entries,
+                _ => continue,
+            },
+            _ => continue,
+        };
+        for (key, value) in entries {
+            let ExprNode::Lit { value: Literal::Sym { value: name } } = &*key.node else { continue };
+            let detail = match name.as_str() {
                 "variants" => "the template of a named variant is not picked; `request.variant =` before the render is",
                 "inline" | "collection" if to_string => "it is rendered by `render` alone",
+                "layout" if to_string && !matches!(&*value.node, ExprNode::Lit { .. }) => "a layout known only when the action runs is chosen by `render` alone",
                 _ => continue,
             };
-            super::prism::push(Diagnostic::unsupported(e.span, None, Symbol::from(format!("{} {}:", method.as_str(), value.as_str())), detail));
+            super::prism::push(Diagnostic::unsupported(e.span, None, Symbol::from(format!("{} {}:", method.as_str(), name.as_str())), detail));
         }
     }
 }

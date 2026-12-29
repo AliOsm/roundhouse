@@ -17,35 +17,78 @@
 //! ```
 //!
 //! `none` answers a request without a variant and `any` one no other name does; with neither, the action's own template does,
-//! or 406 where it has none. A shape this does not read stays as written, for the `respond_to` lowering to refuse.
+//! or 406 where it has none. A call without a block registers nothing. A shape this does not read stays as written, for the
+//! `respond_to` lowering to refuse: a `request.variant =` inside the block, whose old value Rails has taken already, or a
+//! template of the action's own that a subclass has, or that is of another format than HTML.
 
 use crate::app::App;
+use crate::det::{HashMap, HashSet};
 use crate::dialect::ControllerBodyItem;
-use crate::expr::{Arm, Expr, ExprNode, Literal, Pattern};
+use crate::expr::{Arm, Expr, ExprNode, LValue, Literal, Pattern};
 use crate::ident::Symbol;
 use crate::span::Span;
 
 pub(super) fn expand(app: &mut App) {
-    let templates: crate::det::HashSet<String> =
-        app.views.iter().filter(|v| v.format.as_str() == "html" && !v.jbuilder).map(|v| v.name.as_str().to_string()).collect();
+    let templates: HashSet<(String, String)> = app
+        .views
+        .iter()
+        .map(|v| (v.name.as_str().to_string(), if v.jbuilder { "json".to_string() } else { v.format.as_str().to_string() }))
+        .collect();
+    let dir_of = |class: &str| crate::naming::underscore(class.strip_suffix("Controller").unwrap_or(class));
+    let parents: HashMap<String, String> =
+        app.controllers.iter().filter_map(|c| Some((c.name.0.as_str().to_string(), c.parent.as_ref()?.0.as_str().to_string()))).collect();
+    let descends = |class: &str, from: &str| {
+        let mut at = parents.get(class);
+        for _ in 0..16 {
+            match at {
+                Some(parent) if parent == from => return true,
+                Some(parent) => at = parents.get(parent),
+                None => return false,
+            }
+        }
+        false
+    };
+    let below: HashMap<String, Vec<String>> = app
+        .controllers
+        .iter()
+        .map(|c| {
+            let class = c.name.0.as_str();
+            let dirs = app.controllers.iter().map(|d| d.name.0.as_str()).filter(|d| descends(d, class)).map(dir_of).collect();
+            (class.to_string(), dirs)
+        })
+        .collect();
     for controller in &mut app.controllers {
-        let class = controller.name.0.as_str();
-        let dir = crate::naming::underscore(class.strip_suffix("Controller").unwrap_or(class));
+        let class = controller.name.0.as_str().to_string();
+        let dir = dir_of(&class);
         for item in &mut controller.body {
             if let ControllerBodyItem::Action { action, .. } = item {
-                let has_template = templates.contains(&format!("{dir}/{}", action.name.as_str()));
                 let name = action.name.clone();
-                rewrite(&mut action.body, &name, has_template);
+                let own = |mime: &str| {
+                    let has = |dir: &String| templates.contains(&(format!("{dir}/{}", name.as_str()), mime.to_string()));
+                    match (has(&dir), below[&class].iter().any(has)) {
+                        (true, _) if mime == "html" => Own::Html,
+                        (false, false) => Own::Missing,
+                        _ => Own::Unread,
+                    }
+                };
+                rewrite(&mut action.body, &name, &own);
             }
         }
     }
 }
 
-/// What a variant's block runs, `None` for one written without a block (the action's own template).
-type Variants = Vec<(String, Option<Expr>)>;
+/// The action's own template, for a request no arm answers.
+#[derive(Clone, Copy, PartialEq)]
+enum Own {
+    Html,
+    Missing,
+    Unread,
+}
 
-fn rewrite(expr: &mut Expr, action: &Symbol, has_template: bool) {
-    expr.node.for_each_child_mut(&mut |c| rewrite(c, action, has_template));
+type Variants = Vec<(String, Expr)>;
+
+fn rewrite(expr: &mut Expr, action: &Symbol, own: &dyn Fn(&str) -> Own) {
+    expr.node.for_each_child_mut(&mut |c| rewrite(c, action, own));
     let ExprNode::Send { recv: None, method, block: Some(block), .. } = &mut *expr.node else { return };
     if method.as_str() != "respond_to" {
         return;
@@ -53,6 +96,9 @@ fn rewrite(expr: &mut Expr, action: &Symbol, has_template: bool) {
     let ExprNode::Lambda { params, body, .. } = &mut *block.node else { return };
     let [format] = params.as_slice() else { return };
     let format = format.clone();
+    if sets_variant(body) {
+        return;
+    }
     let written = match &*body.node {
         ExprNode::Seq { exprs } => exprs.clone(),
         _ => vec![body.clone()],
@@ -61,28 +107,27 @@ fn rewrite(expr: &mut Expr, action: &Symbol, has_template: bool) {
     let mut arms: Vec<(usize, Expr, Variants)> = Vec::new();
     let mut out: Vec<Option<Expr>> = Vec::new();
     for statement in &written {
-        let Some((arm, variants)) = arm_variants(statement, &format) else {
+        let Some((arm, variants, inline)) = arm_variants(statement, &format) else {
             out.push(Some(statement.clone()));
             continue;
         };
-        let name = |e: &Expr| match &*e.node {
-            ExprNode::Send { method, .. } => method.clone(),
-            _ => Symbol::from(""),
-        };
-        match arms.iter_mut().find(|(_, earlier, _)| name(earlier) == name(&arm)) {
-            Some((_, _, earlier)) => earlier.extend(variants),
+        match arms.iter_mut().find(|(_, earlier, _)| mime_of(earlier) == mime_of(&arm)) {
+            // `format.html.phone` adds to the collector its first call made; a second block for the format is not kept.
+            Some((_, _, earlier)) if inline => earlier.extend(variants),
+            Some(_) => {}
             None => {
                 arms.push((out.len(), arm, variants));
                 out.push(None);
             }
         }
     }
-    if arms.is_empty() {
+    let falls_back = |variants: &Variants| !variants.iter().any(|(name, _)| name == "any");
+    if arms.is_empty() || arms.iter().any(|(_, arm, variants)| falls_back(variants) && own(mime_of(arm).as_str()) == Own::Unread) {
         return;
     }
     for (at, mut arm, variants) in arms {
         let span = arm.span;
-        let chosen = choose(&variants, action, has_template, span);
+        let chosen = choose(&variants, action, own(mime_of(&arm).as_str()) == Own::Html, span);
         let lambda = ExprNode::Lambda {
             params: Vec::new(),
             rest_param: None,
@@ -101,19 +146,37 @@ fn rewrite(expr: &mut Expr, action: &Symbol, has_template: bool) {
     *body = Expr::new(body.span, ExprNode::Seq { exprs });
 }
 
+fn mime_of(arm: &Expr) -> Symbol {
+    match &*arm.node {
+        ExprNode::Send { method, .. } => method.clone(),
+        _ => Symbol::from(""),
+    }
+}
+
+fn sets_variant(e: &Expr) -> bool {
+    let mut found = match &*e.node {
+        ExprNode::Send { recv: Some(_), method, .. } => method.as_str() == "variant=",
+        ExprNode::Assign { target: LValue::Attr { name, .. }, .. } | ExprNode::OpAssign { target: LValue::Attr { name, .. }, .. } => name.as_str() == "variant",
+        _ => false,
+    };
+    e.node.for_each_child(&mut |c| found = found || sets_variant(c));
+    found
+}
+
 fn is_local(e: &Expr, name: &Symbol) -> bool {
     matches!(&*e.node, ExprNode::Var { name: n, .. } if n == name)
         || matches!(&*e.node, ExprNode::Send { recv: None, method, args, block: None, .. } if method == name && args.is_empty())
 }
 
-/// The format's call without a block, and what a statement of the `respond_to` block registers under it.
-fn arm_variants(statement: &Expr, format: &Symbol) -> Option<(Expr, Variants)> {
+/// The format's call without a block, what a statement of the `respond_to` block registers under it, and whether it is written
+/// inline (`format.html.phone { … }`).
+fn arm_variants(statement: &Expr, format: &Symbol) -> Option<(Expr, Variants, bool)> {
     let ExprNode::Send { recv: Some(recv), args, block, .. } = &*statement.node else { return None };
     if let ExprNode::Send { recv: Some(collector), args: mimes, block: None, .. } = &*recv.node
         && is_local(collector, format)
         && mimes.is_empty()
     {
-        return Some((recv.clone(), registered(statement)?));
+        return Some((recv.clone(), registered(statement)?, true));
     }
     if !is_local(recv, format) || !args.is_empty() {
         return None;
@@ -136,30 +199,26 @@ fn arm_variants(statement: &Expr, format: &Symbol) -> Option<(Expr, Variants)> {
     if let ExprNode::Send { block, .. } = &mut *arm.node {
         *block = None;
     }
-    (!variants.is_empty()).then_some((arm, variants))
+    Some((arm, variants, false))
 }
 
 /// `variant.phone { … }`, `variant.any(:tablet, :phone) { … }` or `variant.any { … }`.
 fn registered(call: &Expr) -> Option<Variants> {
     let ExprNode::Send { method, args, block, .. } = &*call.node else { return None };
-    let body = match block {
-        None => None,
-        Some(block) => match &*block.node {
-            ExprNode::Lambda { params, extra_params, body, .. } if params.is_empty() && extra_params.is_empty() => Some(body.clone()),
-            _ => return None,
-        },
-    };
+    let Some(block) = block else { return Some(Vec::new()) };
+    let ExprNode::Lambda { params, extra_params, body, .. } = &*block.node else { return None };
+    if !params.is_empty() || !extra_params.is_empty() {
+        return None;
+    }
     let name = method.as_str();
     if !name.chars().all(|c| c == '_' || c.is_ascii_alphanumeric()) {
         return None;
     }
     if !matches!(name, "any" | "all") {
-        return args.is_empty().then(|| vec![(name.to_string(), body)]);
+        return args.is_empty().then(|| vec![(name.to_string(), body.clone())]);
     }
-    // Rails registers nothing for an `any` with no block.
-    body.as_ref()?;
     if args.is_empty() {
-        return Some(vec![("any".to_string(), body)]);
+        return Some(vec![("any".to_string(), body.clone())]);
     }
     args.iter()
         .map(|arg| match &*arg.node {
@@ -180,7 +239,7 @@ fn choose(variants: &Variants, action: &Symbol, has_template: bool, span: Span) 
         }
     };
     // The last registered under a name is the one Rails keeps.
-    let of = |name: &str| variants.iter().rev().find(|(n, _)| n == name).map(|(_, body)| body.clone().unwrap_or_else(own_template));
+    let of = |name: &str| variants.iter().rev().find(|(n, _)| n == name).map(|(_, body)| body.clone());
     let mut names: Vec<&str> = Vec::new();
     for (name, _) in variants {
         if !matches!(name.as_str(), "none" | "any" | "all") && !names.contains(&name.as_str()) {
