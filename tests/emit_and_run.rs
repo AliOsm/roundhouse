@@ -22536,6 +22536,8 @@ mod first_or_create_held_list;
 mod class_first_or_create;
 #[path = "emit_and_run/record_blocks.rs"]
 mod record_blocks;
+#[path = "emit_and_run/batch_enumerators.rs"]
+mod batch_enumerators;
 
 #[path = "emit_and_run/unlisted_attributes.rs"]
 mod unlisted_attributes;
