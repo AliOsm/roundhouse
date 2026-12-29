@@ -89,6 +89,12 @@ left out where the required `compare` already builds it (`compare-extra` is
 advisory, so its targets are not). Pushes to main and focus labels do not
 select it. CLI help and other `src/bin/roundhouse.rs` edits stay on the Ruby
 floor.
+A change to `src/`, `Cargo.toml`, `Cargo.lock`, `build.rs` or the
+`build-wasm` action runs `wasm-check` (required), on pull requests and on
+main: `cargo check` of the browser compiler for `wasm32-wasip1`, which is
+the whole crate with some modules left out. Where `build-wasm` is selected
+(`wasm/`, `site/`, `docs/guide/`, full validation), its release build
+answers the same and `wasm-check` is not run.
 The planner diffs the PR merge tree (or the PR head) against its base,
 includes both sides of a rename, and does not expand to extra SDKs when
 the trees cannot be identified. A newer main than the event's `base.sha`

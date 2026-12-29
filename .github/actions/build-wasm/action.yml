@@ -4,6 +4,9 @@ inputs:
   wasi-sdk-version:
     description: WASI SDK release
     default: '33.0'
+  check:
+    description: Only check that the crate compiles for wasm32, without building it
+    default: 'false'
 runs:
   using: composite
   steps:
@@ -33,8 +36,16 @@ runs:
         sudo mkdir -p /opt/wasi-sdk
         sudo tar -xzf "$RUNNER_TEMP/wasi-sdk.tar.gz" -C /opt/wasi-sdk --strip-components=1
     - name: Build WebAssembly compiler
+      if: inputs.check != 'true'
       shell: bash
       env:
         WASI_SDK_PATH: /opt/wasi-sdk
         ROUNDHOUSE_COMMIT: ${{ github.sha }}
       run: cargo build --locked --release --target wasm32-wasip1 --manifest-path wasm/Cargo.toml
+    - name: Check that the compiler builds for WebAssembly
+      if: inputs.check == 'true'
+      shell: bash
+      env:
+        WASI_SDK_PATH: /opt/wasi-sdk
+        ROUNDHOUSE_COMMIT: ${{ github.sha }}
+      run: cargo check --locked --target wasm32-wasip1 --manifest-path wasm/Cargo.toml
