@@ -146,9 +146,9 @@ fn a_models_generated_include_is_in_the_list() {
         }
     }
     let body = statements(&app, "Post");
+    let constant = body.iter().position(|s| s.constant().is_some()).expect("LIMIT in the list");
     let include = body.iter().position(|s| s.include().is_some_and(|include| include.module.0.as_str() == "Counted"));
-    let at = |text: fn(&BodyStatement) -> bool| body.iter().position(text);
-    assert!(at(|s| s.constant().is_some()) < include && include.is_some(), "{body:?}");
+    assert!(constant < include.expect("Counted in the list"), "{body:?}");
 }
 
 /// A method a macro defines stands among its statements where the macro defines it.
