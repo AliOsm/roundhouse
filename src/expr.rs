@@ -624,6 +624,16 @@ impl Expr {
         }
     }
 
+    /// This argument as a value of its own: a bare keyword hash
+    /// (`eq("id" => 1)`) becomes a braced one, for a lowering that moves
+    /// it out of the argument list (`x == { "id" => 1 }`, `y = { "id" => 1 }`).
+    pub fn braced(mut self) -> Self {
+        if let ExprNode::Hash { kwargs, .. } = &mut *self.node {
+            *kwargs = false;
+        }
+        self
+    }
+
     /// The rarely-set annotations; all `None` when the node has none.
     pub fn cold(&self) -> &ExprCold {
         ExprCold::of(&self.cold)
