@@ -70,6 +70,16 @@ fn use_zone_takes_a_zone_object() {
 got = [Article.zone_or_current("Nowhere"), Article.zone_or_current("Asia/Tokyo"), Article.found_zone, Time.zone.name]
 want = [["UTC", 0], ["Asia/Tokyo", 32400], "Tokyo", "UTC"]
 raise got.inspect unless got == want
+# "Tokyo" and "Asia/Tokyo" are one zone under two names: the scope reports its own.
+Time.zone = "Tokyo"
+got = [
+  Time.use_zone("Asia/Tokyo") { Time.zone.name },
+  Time.use_zone(ActiveSupport::TimeZone["Asia/Tokyo"]) { Time.zone.name },
+  Time.use_zone("Asia/Tokyo") { Time.zone = "Osaka"; Time.zone.name },
+  Time.zone.name,
+]
+raise got.inspect unless got == ["Asia/Tokyo", "Asia/Tokyo", "Osaka", "Tokyo"]
+Time.zone = nil
 begin
   Time.use_zone("Nowhere") { }
   raise "an unknown name passed"

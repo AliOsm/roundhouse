@@ -3018,10 +3018,13 @@ if defined?(ActiveSupport)
       zone = zone.name if zone.is_a?(TimeZone)
       previous = Thread.current[:rh_time_zone]
       previous_label = Thread.current[:rh_time_zone_label]
+      previous_name = Thread.current[:rh_time_zone_name]
       new_zone = zone.nil? ? nil : find_zone!(zone)
       _rh_note_thread_tz_change(previous, new_zone)
       Thread.current[:rh_time_zone] = new_zone
       Thread.current[:rh_time_zone_label] = zone.nil? ? nil : zone.to_s
+      # Two names of one zone share its data, so the name goes with the scope.
+      Thread.current[:rh_time_zone_name] = zone.nil? ? nil : [new_zone, zone.to_s]
       begin
         yield
       ensure
@@ -3029,6 +3032,7 @@ if defined?(ActiveSupport)
         _rh_note_thread_tz_change(cur, previous)
         Thread.current[:rh_time_zone] = previous
         Thread.current[:rh_time_zone_label] = previous_label
+        Thread.current[:rh_time_zone_name] = previous_name
       end
     end
 
