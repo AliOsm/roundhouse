@@ -401,6 +401,8 @@ mod hstore_conditions;
 mod hstore_fixtures;
 #[path = "emit_and_run/hstore_records.rs"]
 mod hstore_records;
+#[path = "emit_and_run/attribute_writes.rs"]
+mod attribute_writes;
 #[path = "emit_and_run/store_accessor.rs"]
 mod store_accessor;
 #[path = "emit_and_run/rspec_specs.rs"]
