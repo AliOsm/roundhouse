@@ -9,7 +9,8 @@ fn a_branch_or_a_scoped_association_is_handed_over_as_its_relation() {
 #[test]
 fn a_scope_with_a_value_worked_out_stays_reported() {
     let scoped = "class Library < ApplicationRecord\n  has_many :loans\n  has_many :newest_loans, -> { where(reader: [\"a\", \"b\"].sample) }, class_name: \"Loan\"\n  has_many :ann_loans, -> { order(:id) }, class_name: \"Loan\"\nend\n";
-    let errors = app().write("app/models/library.rb", scoped).check_errors();
+    // Not `check_errors`: the lowering reports it.
+    let (_emitted, errors) = app().write("app/models/library.rb", scoped).emit(roundhouse::project::BuildTarget::Ruby);
     assert!(errors.iter().any(|e| e.contains("records passed as a relation")), "{errors:?}");
 }
 
