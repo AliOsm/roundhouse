@@ -985,6 +985,10 @@ mod array_answering_scope_app;
 mod relation_update;
 #[path = "support/relation_update_app.rs"]
 mod relation_update_app;
+#[path = "spinel_toolchain/nested_hidden_id.rs"]
+mod nested_hidden_id;
+#[path = "support/nested_hidden_id_app.rs"]
+mod nested_hidden_id_app;
 #[path = "spinel_toolchain/view_captured_local.rs"]
 mod view_captured_local;
 #[path = "support/view_captured_local_app.rs"]
