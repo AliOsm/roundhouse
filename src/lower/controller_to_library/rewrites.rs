@@ -4459,7 +4459,14 @@ pub(super) fn rewrite_redirect_to(
             // so we don't accidentally mangle an idiom we don't handle.
             let first = &args[0];
             let new_first = match &*first.node {
-                ExprNode::Ivar { name } => polymorphic_path(name, e.span, route_helpers),
+                // Not a String (`redirect_to @url`), nor a name no route has: both are the runtime's to answer.
+                ExprNode::Ivar { name }
+                    if !matches!(first.ty, Some(crate::ty::Ty::Str))
+                        // Empty where the target does not hand its routes over.
+                        && (route_helpers.is_empty() || route_helpers.contains_key(&format!("{}_path", name.as_str()))) =>
+                {
+                    polymorphic_path(name, e.span, route_helpers)
+                }
                 // `redirect_to @mod_mail_message.mod_mail` — a reader on
                 // an ivar, polymorphic the same way, when a one-segment
                 // `<reader>_path` helper exists to name it. That gate is

@@ -649,6 +649,10 @@ mod format_arms;
 mod controller_url_for_app;
 #[path = "spinel_toolchain/controller_url_for.rs"]
 mod controller_url_for;
+#[path = "support/redirect_options_app.rs"]
+mod redirect_options_app;
+#[path = "spinel_toolchain/redirect_options.rs"]
+mod redirect_options;
 #[path = "support/redirect_back_host_app.rs"]
 mod redirect_back_host_app;
 #[path = "spinel_toolchain/redirect_back_host.rs"]
