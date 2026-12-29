@@ -18,6 +18,13 @@ impl<T: Clone + serde::Serialize, U: Clone + serde::Serialize, V: Clone, W: Clon
         vec![serde_json::to_value(&(self.item)).expect("generic value"), serde_json::Value::from(1_i64)]
     }
 
+    pub fn pack(&self, flag: bool, x: T) -> serde_json::Value {
+        serde_json::Value::Array(vec![match flag {
+                true => { serde_json::to_value(&(x)).expect("generic value") },
+                _ => { serde_json::Value::from(1_i64) }
+            }])
+    }
+
     pub fn mapping(&self) -> std::collections::HashMap<String, serde_json::Value> {
         std::collections::HashMap::from([(("item").to_string(), serde_json::to_value((self.other).clone()).expect("tuple component")), (("count").to_string(), serde_json::Value::from(1_i64))])
     }

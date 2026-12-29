@@ -13,7 +13,7 @@ mod index;
 mod ops;
 
 pub(crate) use coerce::{coerce_arg_for_param_ty, value_container_literal};
-pub(super) use coerce::generic_value;
+pub(super) use coerce::{generic_value, tuple_component, value_arm};
 pub(super) use coerce::{cast_via_value_for_union, coerce_arg_for_field_ty, into_value};
 
 use coerce::coerce_arg_for_class_method;
@@ -30,6 +30,13 @@ use super::util::{rewrite_method_name, synth_default_for_ty};
 use super::{
     current_class_method_param_tys, emit_expr, emit_send_recv, in_class_method, is_static_method,
 };
+
+// Both `map[key]` and `map[key] || default` use HashMap::get.
+// String parameters are already &str, but fields are owned.
+pub(super) fn generic_hash_key(key: &crate::ty::Ty, arg: &Expr) -> String {
+    let arg = emit_expr(arg);
+    if key.is_stringish() { format!("&*({arg})") } else { format!("&{arg}") }
+}
 
 // A parameterized library instance needs the same signature-driven
 // argument coercions as a constant call (including owned hash keys).

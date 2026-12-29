@@ -41,13 +41,17 @@ pub(super) fn coerce_arg_for_class_method(method: &str, idx: usize, arg: &Expr) 
     coerce_arg_for_param_ty(arg, &param_ty)
 }
 
-/// Convert a stored tuple component without evaluating its source again.
-pub(super) fn tuple_component(raw: String, from: &crate::ty::Ty, to: &crate::ty::Ty) -> String {
+/// Convert a stored value without evaluating its source again.
+pub(in crate::emit::rust::expr) fn tuple_component(raw: String, from: &crate::ty::Ty, to: &crate::ty::Ty) -> String {
     use crate::ty::Ty;
     if from == to { return raw; }
     if is_option_ty(to) {
         if matches!(from, Ty::Nil) { return "None".into(); }
         if is_option_ty(from) {
+            let (single, layers) = from.collapse_nilable();
+            if layers > 0 && !is_option_ty(peel_nil(to)) {
+                return tuple_component(raw + &".flatten()".repeat(layers), single, to);
+            }
             let item = tuple_component("v".into(), peel_nil(from), peel_nil(to));
             return format!("{raw}.map(|v| {item})");
         }
@@ -88,8 +92,11 @@ pub(in crate::emit::rust::expr) fn generic_value(arg: &Expr, storage: &crate::ty
     // Coerce each arm against the destination. A literal may need boxed
     // elements while an existing collection may need widening (T -> T?).
     let collection = matches!(storage, Ty::Array { .. } | Ty::Hash { .. }) && storage.contains_class_param();
+    // A nullable argument needs a value from both arms. The ordinary
+    // statement form of `if flag then x else nil end` discards x.
+    let branch_storage = collection || is_option_ty(storage);
     if let ExprNode::Seq { exprs } = &*arg.node
-        && (collection || storage.tuple_sequence(arg).is_some())
+        && (branch_storage || storage.tuple_sequence(arg).is_some())
         && let Some((last, prefix)) = exprs.split_last()
     {
         return super::super::with_declared_vars_scope(|| super::super::with_rebound_vars_scope(|| {
@@ -98,14 +105,14 @@ pub(in crate::emit::rust::expr) fn generic_value(arg: &Expr, storage: &crate::ty
         }));
     }
     if let ExprNode::If { cond, then_branch, else_branch } = &*arg.node
-        && (collection || storage.tuple_branches(arg).is_some())
+        && (branch_storage || storage.tuple_branches(arg).is_some())
     {
         let test = super::super::control::emit_cond(cond);
         let yes = super::super::with_declared_vars_scope(|| generic_value(then_branch, storage));
         let no = super::super::with_declared_vars_scope(|| generic_value(else_branch, storage));
         return format!("if {test} {{ {yes} }} else {{ {no} }}");
     }
-    if collection && let ExprNode::Case { scrutinee, arms } = &*arg.node {
+    if branch_storage && let ExprNode::Case { scrutinee, arms } = &*arg.node {
         return super::super::control::emit_case(scrutinee, arms, Some(storage));
     }
     // An ivar read may include nil in the IR even when initialize
@@ -215,6 +222,26 @@ pub(crate) fn coerce_arg_for_param_ty(arg: &Expr, param_ty: &crate::ty::Ty) -> S
     if param_ty.contains_class_param() {
         let storage = param_ty.argument_storage_type(arg);
         return generic_value(arg, storage.as_ref().unwrap_or(param_ty));
+    }
+    // A nested elsif or case may supply nil without a literal nil at
+    // the outer node. Let the destination drive every arm.
+    if is_option_ty(param_ty) && matches!(&*arg.node, ExprNode::If { .. } | ExprNode::Case { .. }) {
+        return generic_value(arg, param_ty);
+    }
+    // A raw Box parameter is emitted as Box<Value>. When the caller
+    // constructs it here, use that storage while rendering its arguments.
+    if let Ty::Class { id, args } = param_ty
+        && args.is_empty()
+        && let Some(Ty::Class { id: actual, args: supplied }) = arg.ty.as_ref()
+        && actual == id && !supplied.is_empty()
+        && let ExprNode::Send { recv: Some(r), method, .. } = &*arg.node
+        && method.as_str() == "new" && matches!(&*r.node, ExprNode::Const { .. })
+        && let Some(ctx) = super::super::current_emit_ctx()
+        && let Some(info) = ctx.generic_classes.get(id.0.as_str().rsplit("::").next().unwrap())
+    {
+        let mut constructor = arg.clone();
+        constructor.ty = Some(Ty::Class { id: id.clone(), args: vec![Ty::Untyped; info.arity].into() });
+        return emit_expr(&constructor);
     }
     // Bare `nil` into an Untyped/Value param is JSON null, not
     // `Option::None` (AssociationReflection.new(name, nil) — #832).
@@ -857,6 +884,18 @@ pub(crate) fn value_container_literal(arg: &Expr, slot: &crate::ty::Ty, emit: &d
     }
 }
 
+pub(in crate::emit::rust::expr) fn value_arm(branch: &Expr, emit: &dyn Fn(&Expr) -> String) -> String {
+    super::super::with_declared_vars_scope(|| match &*branch.node {
+        ExprNode::Seq { exprs } if !exprs.is_empty() => {
+            let (last, before) = exprs.split_last().unwrap();
+            let mut lines: Vec<String> = before.iter().map(|s| format!("{};", emit(s))).collect();
+            lines.push(into_value(last, emit));
+            lines.join(" ")
+        }
+        _ => into_value(branch, emit),
+    })
+}
+
 /// Not `Value::from` of the whole: no Rust type holds a mixed Hash, `flag && "x"` or an `if` with no `else` first.
 pub(crate) fn into_value(e: &Expr, emit: &dyn Fn(&Expr) -> String) -> String {
     use crate::expr::BoolOpKind;
@@ -876,17 +915,14 @@ pub(crate) fn into_value(e: &Expr, emit: &dyn Fn(&Expr) -> String) -> String {
         ExprNode::Cast { value, target_ty } if matches!(&*value.node, ExprNode::Hash { .. } | ExprNode::Array { .. }) && !scalar(Some(target_ty)) => {
             return into_value(value, emit);
         }
+        // A generic arm needs Serialize, even if the case as a whole
+        // is already Value-shaped. Convert the selected arm just as for if.
+        ExprNode::Case { scrutinee, arms } if e.ty.as_ref().is_some_and(Ty::contains_class_param) => {
+            return super::super::control::emit_case(scrutinee, arms, Some(&Ty::Untyped));
+        }
         ExprNode::If { cond, then_branch, else_branch } if !same_scalar(then_branch, else_branch) => {
             let cond_s = super::super::control::emit_cond(cond);
-            let arm = |branch: &Expr| super::super::with_declared_vars_scope(|| match &*branch.node {
-                ExprNode::Seq { exprs } if !exprs.is_empty() => {
-                    let (last, before) = exprs.split_last().unwrap();
-                    let mut lines: Vec<String> = before.iter().map(|s| format!("{};", emit(s))).collect();
-                    lines.push(into_value(last, emit));
-                    lines.join(" ")
-                }
-                _ => into_value(branch, emit),
-            });
+            let arm = |branch: &Expr| value_arm(branch, emit);
             return format!("if {cond_s} {{ {} }} else {{ {} }}", arm(then_branch), arm(else_branch));
         }
         ExprNode::BoolOp { op, left, right, .. } if !boxes_as_it_is(e) => {

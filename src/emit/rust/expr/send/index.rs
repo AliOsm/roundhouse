@@ -244,10 +244,7 @@ pub(super) fn try_recv_typed_method(
                         ".expect(\"missing required hash key\")"
                     }
                 } else { "" };
-                // String parameters are already &str, but fields are owned.
-                // Borrow the underlying str for either spelling.
-                let arg = emit_expr(&args[0]);
-                let borrowed = if key.is_stringish() { format!("&*({arg})") } else { format!("&{arg}") };
+                let borrowed = super::generic_hash_key(key, &args[0]);
                 return Some(format!("{}.get({borrowed}).cloned(){missing}", emit_expr(r)));
             }
             if map_holds_json_value(recv_ty) {

@@ -159,7 +159,7 @@ pub fn emit_library_class(class: &LibraryClass) -> Result<String, String> {
             }
         }
         for (index, strings) in recolor {
-            str_color::color_method_with_owned_locals(prepared.to_mut().method_at_mut(index), &registry, strings);
+            str_color::color_generic_method(prepared.to_mut().method_at_mut(index), &registry, strings);
         }
     }
     let class = &*prepared;
@@ -286,7 +286,7 @@ pub fn emit_library_class(class: &LibraryClass) -> Result<String, String> {
     } else {
         writeln!(out, "#[derive(Clone, Default)]").unwrap();
     }
-    let names = binder.map(|b| b.names.iter().map(|n| n.as_str()).collect::<Vec<_>>())
+    let names = binder.map(|b| (0..b.names.len()).map(|i| crate::emit::shared::class_param_name(b, i)).collect::<Vec<_>>())
         .unwrap_or_default();
     let (params, bounds) = if names.is_empty() {
         (String::new(), String::new())
@@ -317,7 +317,7 @@ pub fn emit_library_class(class: &LibraryClass) -> Result<String, String> {
             for (_, ty) in &ivars {
                 super::ty::visit_rendered(ty, &mut |t| used |= t == &param);
             }
-            (!used).then_some(*n)
+            (!used).then_some(n.as_str())
         }).collect();
         if !missing.is_empty() {
             let mut field = String::from("_marker");

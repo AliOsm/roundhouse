@@ -2637,7 +2637,7 @@ fn collect_global_class_methods(
             let key = method.name.as_str();
             if method.receiver == crate::dialect::MethodReceiver::Instance {
                 if let Some(Ty::Fn(sig)) = &method.signature
-                    && matches!(sig.ret.peel_nilable(), Ty::TypeParam { .. })
+                    && sig.ret.contains_class_param()
                 {
                     info.results.insert(key.to_owned(), sig.ret.clone());
                 }

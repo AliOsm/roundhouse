@@ -5,14 +5,55 @@ mod scratch;
 use roundhouse::Ty;
 use roundhouse::dialect::MethodReceiver;
 
+fn assert_item_signatures(app: &roundhouse::App, instance: Ty, singleton: Ty) {
+    let receiver = Ty::Class {
+        id: roundhouse::ClassId("Box".into()),
+        args: vec![Ty::Bool].into(),
+    };
+    for (side, expected) in [
+        (MethodReceiver::Instance, instance),
+        (MethodReceiver::Class, singleton),
+    ] {
+        let method = app
+            .library_classes
+            .iter()
+            .filter(|class| class.name.0.as_str() == "Box")
+            .flat_map(|class| class.methods())
+            .find(|method| method.receiver == side && method.name.as_str() == "item")
+            .unwrap();
+        let Some(Ty::Fn(sig)) = &method.signature else {
+            panic!("missing {side:?} signature");
+        };
+        let actual = if side == MethodReceiver::Instance {
+            sig.ret.subst_self(&receiver)
+        } else {
+            (*sig.ret).clone()
+        };
+        assert_eq!(actual, expected, "{side:?}");
+    }
+}
+
 #[test]
 fn source_gem_singleton_signature_and_app_precedence() {
-    for (binder, declarations, expected) in [
-        ("[T]", "", Ty::Str),
-        ("", "def self.item: () -> Integer", Ty::Int),
-        ("[T]", "def item: () -> T", Ty::Str),
-        ("[T]", "def self.item: () -> Integer", Ty::Int),
-        ("[T]", "def item: () -> T\n def self.item: () -> Integer", Ty::Int),
+    for (binder, declarations, instance, singleton) in [
+        ("[T]", "", Ty::Bool, Ty::Str),
+        ("", "def self.item: () -> Integer", Ty::Bool, Ty::Int),
+        ("[T]", "def item: () -> T", Ty::Bool, Ty::Str),
+        ("[T]", "def self.item: () -> Integer", Ty::Bool, Ty::Int),
+        (
+            "[T]",
+            "def item: () -> T\n def self.item: () -> Integer",
+            Ty::Bool,
+            Ty::Int,
+        ),
+        (
+            "[T]",
+            "def item: () -> Array[T]\n def self.item: () -> Integer",
+            Ty::Array {
+                elem: Ty::Bool.into(),
+            },
+            Ty::Int,
+        ),
     ] {
         let dir = scratch::dir("source-gem-generic");
         let write = |path: &str, content: &str| {
@@ -53,24 +94,30 @@ fn source_gem_singleton_signature_and_app_precedence() {
         }
         let mut app = roundhouse::ingest::ingest_app(&dir).unwrap();
         roundhouse::analyze::Analyzer::new(&app).analyze(&mut app);
-        let class = app
-            .library_classes
-            .iter()
-            .find(|c| c.name.0.as_str() == "Box")
-            .unwrap();
-        let method = |receiver| {
-            class
-                .methods()
-                .find(|m| m.name.as_str() == "item" && m.receiver == receiver)
-                .unwrap()
-        };
-        assert!(
-            matches!(&method(MethodReceiver::Instance).signature, Some(Ty::Fn(sig)) if matches!(&*sig.ret, Ty::TypeParam { .. }))
-        );
-        assert!(
-            matches!(&method(MethodReceiver::Class).signature, Some(Ty::Fn(sig)) if *sig.ret == expected)
-        );
+        assert_item_signatures(&app, instance, singleton);
     }
+}
+
+#[test]
+fn same_named_receivers_keep_their_signatures_across_class_openings() {
+    let dir = scratch::dir("generic-reopen");
+    for (path, content) in [
+        (
+            "lib/box.rb",
+            "class Box\n def item; @item; end\nend\nclass Box\n def self.item; 'ok'; end\nend\n",
+        ),
+        (
+            "sig/box.rbs",
+            "class Box[T]\n def item: () -> T\n def self.item: () -> String\nend\n",
+        ),
+    ] {
+        let path = dir.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    }
+    let mut app = roundhouse::ingest::ingest_app(&dir).unwrap();
+    roundhouse::analyze::Analyzer::new(&app).analyze(&mut app);
+    assert_item_signatures(&app, Ty::Bool, Ty::Str);
 }
 
 #[test]

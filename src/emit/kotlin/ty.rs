@@ -43,7 +43,7 @@ pub fn kotlin_ty(t: &Ty) -> String {
         // A self type the analyzer should have substituted with
         // the receiving class (see `Ty::SelfInstance`). Reaching
         // here is a defect: report, never guess a class.
-        Ty::TypeParam { binder, index } => binder.names[*index].as_str().to_string(),
+        Ty::TypeParam { binder, index } => crate::emit::shared::class_param_name(binder, *index),
         Ty::SelfInstance => {
             return crate::emit::diagnostics::unsupported_self_instance_ty("kotlin");
         }

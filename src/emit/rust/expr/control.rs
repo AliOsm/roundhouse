@@ -469,20 +469,14 @@ pub(super) fn emit_bool_op(
             if let ExprNode::Send { recv: Some(r), method, args, .. } = &*left.node {
                 if method.as_str() == "[]"
                     && args.len() == 1
-                    && matches!(
-                        r.ty.as_ref().map(peel_nil),
-                        Some(crate::ty::Ty::Hash { .. })
-                    )
+                    && let Some(crate::ty::Ty::Hash { key, value }) = r.ty.as_ref().map(peel_nil)
                 {
-                    let key_s = emit_expr(&args[0]);
-                    // Hash<_, Untyped> recv → `.get(k).cloned()`
-                    // returns `Option<Value>`. Primitive default
-                    // literals need `Value::from(...)` to type-unify.
-                    let value_ty_untyped = matches!(
-                        r.ty.as_ref().map(peel_nil),
-                        Some(crate::ty::Ty::Hash { value, .. })
-                            if matches!(value.as_ref(), crate::ty::Ty::Untyped)
-                    );
+                    let key_s = if key.contains_class_param() || value.contains_class_param() {
+                        super::send::generic_hash_key(key, &args[0])
+                    } else {
+                        emit_expr(&args[0])
+                    };
+                    let value_ty_untyped = matches!(value.as_ref(), crate::ty::Ty::Untyped);
                     // String default literal -> `.to_string()` (defer
                     // to str_color if already annotated).
                     let default_s = if value_ty_untyped {
@@ -651,6 +645,10 @@ pub(super) fn emit_case(scrutinee: &Expr, arms: &[crate::expr::Arm], storage: Op
                 .flatten()
                 .or_else(|| try_emit_case_pattern(&arm.pattern))
                 .expect("emit_case gated unsupported patterns above");
+            if matches!(storage, Some(crate::ty::Ty::Untyped)) {
+                let body = super::send::value_arm(&arm.body, &emit_expr);
+                return format!("        {pat_s} => {{ {body} }}");
+            }
             if let Some(ty) = storage {
                 let body = with_declared_vars_scope(|| super::send::generic_value(&arm.body, ty));
                 return format!("        {pat_s} => {{ {body} }}");
@@ -682,7 +680,7 @@ pub(super) fn emit_case(scrutinee: &Expr, arms: &[crate::expr::Arm], storage: Op
     }
     let default_arm = if return_is_value {
         "serde_json::Value::Null".to_string()
-    } else if answers_option {
+    } else if answers_option || storage.is_some_and(super::util::is_option_ty) {
         "None".to_string()
     } else {
         "()".to_string()

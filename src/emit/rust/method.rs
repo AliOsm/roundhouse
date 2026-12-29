@@ -319,7 +319,23 @@ pub(super) fn effective_return_ty(m: &MethodDef) -> Option<Ty> {
         Some(Ty::Fn(fn_ty)) => Some((*fn_ty.ret).clone()),
         Some(_) => None,
         None if m.name.as_str() == "initialize" || is_writer_name(m.name.as_str()) => None,
-        None => m.body.ty.clone().filter(|t| settled_for_rust(t) && !matches!(t, Ty::Bottom | Ty::Nil)),
+        // A raw generic receiver stores its parameters as Value. A
+        // parameter getter therefore has a known Rust return type even
+        // when there is no RBS type argument for the analyzer to expose.
+        None => {
+            if matches!(m.body.ty, Some(Ty::Untyped))
+                && let crate::expr::ExprNode::Send { recv: Some(r), method, .. } = &*m.body.node
+                && r.decisions & crate::expr::CLASS_OBJECT_VALUE == 0
+                && let Some(Ty::Class { id, args }) = &r.ty
+                && args.is_empty()
+                && let Some(ctx) = super::expr::current_emit_ctx()
+                && let Some(info) = ctx.generic_classes.get(id.0.as_str().rsplit("::").next().unwrap())
+                && matches!(info.results.get(method.as_str()).map(|r| r.as_ref()), Some(Ty::TypeParam { .. }))
+            {
+                return Some(Ty::Untyped);
+            }
+            m.body.ty.clone().filter(|t| settled_for_rust(t) && !matches!(t, Ty::Bottom | Ty::Nil))
+        }
     }
 }
 

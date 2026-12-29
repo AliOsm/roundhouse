@@ -128,15 +128,11 @@ impl Ty {
     /// those slots. Keep late-bound instance returns on the actual receiver.
     pub(crate) fn subst_receiver(&self, owner: &ClassId, receiver: &Ty) -> Ty {
         let mut applied = self.subst_self(receiver);
-        // A method returning V? with V = Integer? answers Integer? in Ruby.
-        // Normalize only the result, not parameter or collection storage.
         if matches!(receiver, Ty::Class { args, .. } if !args.is_empty())
             && let Ty::Fn(sig) = &mut applied
+            && let Some(result) = sig.ret.normalized_result()
         {
-            let (result, layers) = sig.ret.collapse_nilable();
-            if layers != 0 {
-                sig.ret = result.clone().into();
-            }
+            sig.ret = result.into();
         }
         if matches!(receiver, Ty::Class { id, .. } if id != owner)
             && self.class_binder(owner).is_some()
@@ -418,6 +414,32 @@ impl Ty {
                     .collect(),
             }),
         )
+    }
+
+    /// Substituting Integer? for T in Array[T?] gives Array[Integer?].
+    /// Only normalize returned values. Parameters and fields retain their
+    /// declared storage, as do the arguments of an invariant class.
+    pub(crate) fn normalized_result(&self) -> Option<Ty> {
+        match self {
+            Ty::Array { elem } => Some(Ty::Array { elem: elem.normalized_result()?.into() }),
+            Ty::Hash { key, value } => {
+                let k = key.normalized_result();
+                let v = value.normalized_result();
+                if k.is_none() && v.is_none() { return None; }
+                Some(Ty::Hash {
+                    key: k.map(Arc::new).unwrap_or_else(|| key.clone()),
+                    value: v.map(Arc::new).unwrap_or_else(|| value.clone()),
+                })
+            }
+            Ty::Union { variants } if variants.len() == 2 && variants.contains(&Ty::Nil) => {
+                let (single, layers) = self.collapse_nilable();
+                match single.peel_nilable().normalized_result() {
+                    Some(inner) => Some(Ty::Union { variants: vec![inner, Ty::Nil].into() }),
+                    None => (layers > 0).then(|| single.clone()),
+                }
+            }
+            _ => None,
+        }
     }
 
     /// The Ruby value type and the number of redundant nil layers

@@ -1352,9 +1352,9 @@ fn emit_expr_inner(e: &Expr) -> String {
                 && let Some(info) = ctx.generic_classes.get(id.0.as_str().rsplit("::").next().unwrap())
                 && let Some(result) = info.results.get(method.as_str())
             {
-                let (_, layers) = result.subst_self(bound).collapse_nilable();
-                if layers > 0 {
-                    return call + &".flatten()".repeat(layers);
+                let stored = result.subst_self(bound);
+                if let Some(visible) = stored.normalized_result() {
+                    return send::tuple_component(call, &stored, &visible);
                 }
             }
             call

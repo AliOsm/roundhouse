@@ -346,7 +346,7 @@ pub fn emit_library_class(lc: &LibraryClass) -> String {
             super::expr::register_class_arity(&class_name, binder.names.len());
             // Standalone library emit has no project-wide hierarchy prepass.
             super::expr::register_instance_methods(&class_name, instance_method_names(lc));
-            let names = binder.names.iter().map(|n| n.as_str()).collect::<Vec<_>>();
+            let names = (0..binder.names.len()).map(|i| crate::emit::shared::class_param_name(binder, i)).collect::<Vec<_>>();
             format!("{class_name}<{}>", names.join(", "))
         }
         None => class_name.clone(),

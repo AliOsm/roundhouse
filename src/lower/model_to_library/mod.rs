@@ -272,19 +272,17 @@ pub fn lower_models_with_registry_and_params(
     lower_models_inner(models, schema, extra_class_infos, params_specs, &Default::default(), Materialization::Emit, FinderInputs::Scalar)
 }
 
-/// A class binder belongs to instance methods only. Use this same lookup
-/// for target selection, Ruby signature erasure and signature attachment.
-fn generic_signature<'a>(
-    app: &'a crate::App, owner: &ClassId, method: &MethodDef,
-) -> Option<&'a Ty> {
-    if method.receiver != MethodReceiver::Instance { return None; }
-    let sig = app.rbs_signatures.get(owner)?.get(&method.name)?;
-    sig.class_binder(owner)?;
-    Some(sig)
-}
-
+/// A class binder belongs to instance methods only, but the class may
+/// also have openings whose methods never mention a parameter.
 pub(crate) fn emits_generic_class(app: &crate::App, class: &LibraryClass) -> bool {
-    !class.is_module && class.methods().any(|m| generic_signature(app, &class.name, m).is_some())
+    if class.is_module { return false; }
+    let Some(sigs) = app.rbs_signatures.get(&class.name) else { return false };
+    let binds = |c: &LibraryClass| c.methods().any(|m| {
+        m.receiver == MethodReceiver::Instance
+            && sigs.get(&m.name).is_some_and(|sig| sig.class_binder(&class.name).is_some())
+    });
+    binds(class) || (sigs.values().any(|sig| sig.class_binder(&class.name).is_some())
+        && app.library_classes.iter().any(|c| !c.is_module && c.name == class.name && binds(c)))
 }
 
 impl LibraryClass {
@@ -396,7 +394,7 @@ impl LibraryClass {
         Ok(class)
     }
 
-    fn resolve_factories(&self, pending: &dyn Fn(&Ty) -> bool) -> std::borrow::Cow<'_, Self> {
+    fn resolve_factories(&self, pending: &dyn Fn(&Expr) -> bool) -> std::borrow::Cow<'_, Self> {
         use std::borrow::Cow;
         let mut class = Cow::Borrowed(self);
         for (i, method) in self.methods().enumerate() {
@@ -406,7 +404,7 @@ impl LibraryClass {
                 continue;
             }
             if let Some(ty) = self.factory_result(&method.body)
-                && ty.find_type(pending).is_none()
+                && !pending(&method.body)
                 && let Some(Ty::Fn(sig)) = &mut class.to_mut().method_at_mut(i).signature
             {
                 sig.ret = ty.into();
@@ -459,27 +457,62 @@ pub(crate) fn lower_with_generic_classes(
     mut extras: Vec<(ClassId, crate::analyze::ClassInfo)>,
     specs: &crate::lower::controller_to_library::params::ParamsSpecs,
 ) -> (Vec<LibraryClass>, HashMap<ClassId, crate::analyze::ClassInfo>) {
-    let mut libraries = Vec::new();
+    // Ruby opens the same class in source order. The last definition
+    // wins only on its own receiver side, even across different files.
+    let mut libraries: Vec<LibraryClass> = Vec::new();
+    let mut positions = HashMap::default();
     for source in app.library_classes.iter().filter(|c| emits_generic_class(app, c)) {
-        let mut class = source.clone();
+        let index = *positions.entry(&source.name).or_insert(libraries.len());
+        if index == libraries.len() {
+            libraries.push(source.clone());
+            continue;
+        }
+        let class = &mut libraries[index];
+        let replaced: HashSet<_> = source.methods().map(|m| (m.receiver, &m.name)).collect();
+        class.retain_methods(|m| !replaced.contains(&(m.receiver, &m.name)));
+        class.ran.extend(source.ran.statements().iter().cloned());
+        class.conditional_definitions.extend_from_slice(&source.conditional_definitions);
+    }
+    for class in &mut libraries {
+        let owner = class.name.clone();
         for m in class.methods_mut() {
             // The initializer can be the only method with no occurrence
             // of T. Retain its signature for constructor lookup as well.
             if m.receiver == MethodReceiver::Instance
-                && let Some(sig) = app.rbs_signatures.get(&source.name).and_then(|s| s.get(&m.name))
-                && (sig.class_binder(&source.name).is_some()
+                && let Some(sig) = app.rbs_signatures.get(&owner).and_then(|s| s.get(&m.name))
+                && (sig.class_binder(&owner).is_some()
                     || m.name.as_str() == "initialize")
             {
                 m.attach_library_signature(sig.clone());
             }
         }
-        libraries.push(class);
     }
     let generic: crate::det::HashSet<_> = libraries.iter().map(|c| c.name.clone()).collect();
-    // A sibling factory can supply a constructor argument. Resolve only
-    // pending factory bodies, and never freeze a raw generic result. Each
-    // successful iteration replaces at least one instance return permanently.
-    let pending = |ty: &Ty| matches!(ty, Ty::Class { id, args } if args.is_empty() && generic.contains(id));
+    // A raw Box parameter is already settled, but a call to a factory
+    // still returning `instance` can acquire arguments in the next round.
+    // Wait for that call before binding an outer constructor's parameters.
+    fn calls_pending(e: &Expr, owner: &ClassId, pending: &HashSet<(ClassId, Symbol)>) -> bool {
+        if let ExprNode::Send { recv, method, .. } = &*e.node {
+            // Look up the class being called, not the class returned.
+            // Neither a same-named instance method nor another class's
+            // helper returning our type is a dependency on our factory.
+            let receiver = match recv {
+                None => Some(owner),
+                Some(r) if matches!(&*r.node, ExprNode::SelfRef) => Some(owner),
+                Some(r) if r.decisions & crate::expr::CLASS_OBJECT_VALUE != 0 => match &r.ty {
+                    Some(Ty::Class { id, .. }) => Some(id),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if receiver.is_some_and(|id| pending.contains(&(id.clone(), method.clone()))) {
+                return true;
+            }
+        }
+        let mut found = false;
+        e.node.for_each_child(&mut |child| found = found || calls_pending(child, owner, pending));
+        found
+    }
     let factory = |m: &MethodDef| m.receiver == MethodReceiver::Class
         && matches!(&m.signature, Some(Ty::Fn(sig)) if matches!(sig.ret.as_ref(), Ty::SelfInstance));
     if libraries.iter().any(|c| c.methods().any(&factory)) {
@@ -527,9 +560,14 @@ pub(crate) fn lower_with_generic_classes(
                     typer.analyze_expr(&mut m.body, &ctx);
                 }
             }
+            // Snapshot dependencies before replacing any signatures so
+            // declaration order cannot change the results of this round.
+            let pending: HashSet<_> = libraries.iter().flat_map(|class| {
+                class.methods().filter(|m| factory(m)).map(|m| (class.name.clone(), m.name.clone()))
+            }).collect();
             let mut changed = false;
             for class in &mut libraries {
-                if let std::borrow::Cow::Owned(resolved) = class.resolve_factories(&pending) {
+                if let std::borrow::Cow::Owned(resolved) = class.resolve_factories(&|body| calls_pending(body, &class.name, &pending)) {
                     *class = resolved;
                     preliminary.insert(class.name.clone(), class_info_from_library_class(class));
                     changed = true;

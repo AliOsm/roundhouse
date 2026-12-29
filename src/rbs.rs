@@ -110,35 +110,35 @@ impl Sidecar {
     ) -> MethodTable {
         if !self.generic_singletons.is_empty() {
             for class in &mut app.library_classes {
-                let owner = &class.name;
-                let Some(sigs) = self.generic_singletons.get_mut(owner) else { continue };
-                // Move an earlier singleton declaration to its own slot before
-                // a generic gem supplies the same name on the instance side.
-                if defaults {
-                    for (name, sig) in sigs.iter_mut() {
-                        if app.rbs_instance_methods.get(owner).is_some_and(|m| m.contains_key(name)) {
-                            continue;
-                        }
-                        if let Some(declared) = app.rbs_signatures.get_mut(owner)
-                            && let Some(previous) = declared.get(name)
-                            && class.methods().any(|m| m.receiver == MethodReceiver::Class && m.name == *name)
-                        {
-                            *sig = previous.clone();
-                            if self.methods.get(owner).is_some_and(|m| m.contains_key(name)) {
-                                declared.remove(name);
-                            }
-                        }
-                    }
-                }
+                let owner = class.name.clone();
+                let Some(sigs) = self.generic_singletons.get_mut(&owner) else { continue };
                 for method in class.methods_mut().filter(|m| m.receiver == MethodReceiver::Class) {
-                    if let Some(sig) = sigs.get(&method.name)
-                        && (!defaults || method.signature.is_none())
-                    {
-                        method.attach_library_signature(sig.clone());
+                    let name = &method.name;
+                    let Some(sig) = sigs.get_mut(name) else { continue };
+                    // A generic app sidecar already attached its singleton.
+                    // Its same-named entry in the shared table is the instance.
+                    if defaults && method.signature.is_some() {
+                        continue;
                     }
+                    // A non-generic app singleton still lives in the shared
+                    // table. Move it before filling the instance from the gem.
+                    if defaults
+                        && !app.rbs_instance_methods.get(&owner).is_some_and(|m| m.contains_key(name))
+                        && let Some(declared) = app.rbs_signatures.get_mut(&owner)
+                        && let Some(previous) = declared.get(name)
+                    {
+                        *sig = previous.clone();
+                        if self.methods.get(&owner).is_some_and(|m| m.contains_key(name)) {
+                            declared.remove(name);
+                        }
+                    }
+                    method.attach_library_signature(sig.clone());
                 }
-                // A singleton cannot occupy an instance slot in the shared
-                // lookup table. The singleton has its own signature above.
+            }
+            // All openings share one singleton table. Attach every class
+            // method before reserving shared lookup slots for instances.
+            for class in &app.library_classes {
+                let Some(sigs) = self.generic_singletons.get_mut(&class.name) else { continue };
                 for method in class.methods().filter(|m| m.receiver == MethodReceiver::Instance) {
                     sigs.remove(&method.name);
                 }

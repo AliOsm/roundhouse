@@ -4542,7 +4542,7 @@ impl<'a> BodyTyper<'a> {
                 }
                 if let Some(receiver) = recv.as_mut() {
                     receiver.decisions &= !(crate::expr::RESOLVED_OPERATOR_RECEIVER | crate::expr::NILABLE_OPERATOR_RECEIVER);
-                    if matches!(method.as_str(), "+" | "-" | "*" | "/" | "**" | "%" | "<" | "<=" | ">" | ">=") {
+                    if matches!(method.as_str(), "class" | "+" | "-" | "*" | "/" | "**" | "%" | "<" | "<=" | ">" | ">=") {
                         let class_object = self.is_class_object(receiver, ctx);
                         if self.owns_operator(recv_ty.as_ref(), method, class_object) {
                             receiver.decisions |= crate::expr::RESOLVED_OPERATOR_RECEIVER;
