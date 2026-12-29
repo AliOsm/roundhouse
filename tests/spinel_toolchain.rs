@@ -32,6 +32,10 @@ mod layout_by_action;
 mod route_params_app;
 #[path = "spinel_toolchain/route_params.rs"]
 mod route_params;
+#[path = "support/relation_argument_forms_app.rs"]
+mod relation_argument_forms_app;
+#[path = "spinel_toolchain/relation_argument_forms.rs"]
+mod relation_argument_forms;
 #[path = "support/scratch.rs"]
 mod scratch;
 use std::path::{Path, PathBuf};

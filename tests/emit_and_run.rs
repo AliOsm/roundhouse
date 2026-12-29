@@ -13,6 +13,10 @@ mod layout_by_action;
 mod route_params_app;
 #[path = "emit_and_run/route_params.rs"]
 mod route_params;
+#[path = "support/relation_argument_forms_app.rs"]
+mod relation_argument_forms_app;
+#[path = "emit_and_run/relation_argument_forms.rs"]
+mod relation_argument_forms;
 #[path = "support/data_record_siblings.rs"]
 mod data_record_siblings_contract;
 #[path = "support/field_named_at_render_app.rs"]

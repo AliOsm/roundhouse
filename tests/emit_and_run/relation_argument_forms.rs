@@ -1,0 +1,22 @@
+use super::relation_argument_forms_app::{TEST, app};
+
+#[test]
+fn a_branch_or_a_scoped_association_is_handed_over_as_its_relation() {
+    app().run_test(TEST).assert_passes();
+}
+
+/// A scope that works something out is not written out at the call.
+#[test]
+fn a_scope_with_a_value_worked_out_stays_reported() {
+    let scoped = "class Library < ApplicationRecord\n  has_many :loans\n  has_many :newest_loans, -> { where(reader: [\"a\", \"b\"].sample) }, class_name: \"Loan\"\n  has_many :ann_loans, -> { order(:id) }, class_name: \"Loan\"\nend\n";
+    let errors = app().write("app/models/library.rb", scoped).check_errors();
+    assert!(errors.iter().any(|e| e.contains("records passed as a relation")), "{errors:?}");
+}
+
+/// One branch that is loaded records leaves the whole argument refused.
+#[test]
+fn a_loaded_branch_stays_reported() {
+    let page = "class PagesController < ApplicationController\n  include LimitsRows\n\n  def tern\n    library = Library.first\n    render plain: limited(params[:all] ? library.loans.to_a : library.loans).size.to_s\n  end\nend\n";
+    let errors = app().write("app/controllers/pages_controller.rb", page).check_errors();
+    assert!(errors.iter().any(|e| e.contains("records passed as a relation")), "{errors:?}");
+}
