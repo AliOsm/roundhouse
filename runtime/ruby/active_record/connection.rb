@@ -3818,6 +3818,13 @@ module ActiveRecord
       nil
     end
 
+    # Not the other's own Arrays: Rails' `becomes` copies the errors, and clearing one record's leaves the other's.
+    def _take_errors(other)
+      @errors = other.errors.to_a.dup
+      @error_details = other.error_details.dup
+      nil
+    end
+
     def _note_reloaded
       @__marked_for_destruction = false
       _note_hydrated

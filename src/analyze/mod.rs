@@ -606,6 +606,9 @@ impl Analyzer {
                         .or_insert_with(|| array_of_self.clone());
                 }
                 cls.class_methods
+                    .entry(Symbol::from("build"))
+                    .or_insert_with(|| Ty::Class { id: model.name.clone(), args: vec![].into() });
+                cls.class_methods
                     .entry(Symbol::from("in_batches"))
                     .or_insert_with(|| relation_of_self.clone());
                 for proj in ["pluck", "pick"] {
