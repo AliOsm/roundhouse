@@ -125,6 +125,10 @@ mod param_value_ops_app;
 mod params_write_values;
 #[path = "support/params_write_values_app.rs"]
 mod params_write_values_app;
+#[path = "spinel_toolchain/attribute_defaults.rs"]
+mod attribute_defaults;
+#[path = "support/attribute_defaults_app.rs"]
+mod attribute_defaults_app;
 #[path = "spinel_toolchain/association_string_options.rs"]
 mod association_string_options;
 #[path = "support/association_string_options_app.rs"]
@@ -981,10 +985,6 @@ mod relation_update_app;
 mod view_captured_local;
 #[path = "support/view_captured_local_app.rs"]
 mod view_captured_local_app;
-#[path = "spinel_toolchain/attribute_defaults.rs"]
-mod attribute_defaults;
-#[path = "support/attribute_defaults_app.rs"]
-mod attribute_defaults_app;
 #[path = "spinel_toolchain/sti_subclass_associations.rs"]
 mod sti_subclass_associations;
 #[path = "support/sti_subclass_associations_app.rs"]
