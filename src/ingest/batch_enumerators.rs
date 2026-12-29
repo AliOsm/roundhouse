@@ -2,7 +2,7 @@
 //! records, not the batches.
 
 use crate::app::App;
-use crate::expr::{Expr, ExprNode, LValue};
+use crate::expr::{Expr, ExprNode, LValue, Literal};
 use crate::ident::{Symbol, VarId};
 
 /// What `Enumerable` gives Rails' `BatchEnumerator`, and an Enumerator of `find_in_batches`.
@@ -37,14 +37,10 @@ fn rewrite(e: &mut Expr) {
     let span = e.span;
     let ExprNode::Send { recv: Some(recv), method, args, block, .. } = &mut *e.node else { return };
     // `.each.with_index(1)`: the blockless `each` is the enumerator again.
-    if let ExprNode::Send { recv: Some(batches), method: each, args, block: None, .. } = &mut *recv.node
-        && each.as_str() == "each"
-        && args.is_empty()
-        && is_blockless_batches(batches)
-    {
-        let batches = batches.clone();
-        *recv = batches;
-    }
+    let recv: &Expr = match &*recv.node {
+        ExprNode::Send { recv: Some(batches), method: each, args, block: None, .. } if each.as_str() == "each" && args.is_empty() => batches,
+        _ => recv,
+    };
     if !is_blockless_batches(recv) {
         return;
     }
@@ -77,9 +73,12 @@ fn rewrite(e: &mut Expr) {
             let given = block.take().expect("checked");
             *e = with_block(recv, given);
         }
+        // Not a walk of each batch, which a `break` would leave one of.
         "each_record" if args.is_empty() && block.is_some() && !records => {
-            let walk = send(var(&batch), "each", vec![], block.take());
-            *e = with_block(recv, over(&batch, walk));
+            let Some(order) = walk_order(recv) else { return };
+            let ExprNode::Send { recv: rows, .. } = &*recv.node else { return };
+            let node = ExprNode::Send { recv: rows.clone(), method: Symbol::from("find_each"), args: order, block: block.take(), parenthesized: true };
+            *e = Expr::new(span, node);
         }
         name if ENUMERABLE.contains(&name) => {
             let all = Symbol::from(format!("__batches_{}", span.start));
@@ -98,4 +97,17 @@ fn rewrite(e: &mut Expr) {
         }
         _ => {}
     }
+}
+
+fn walk_order(batches: &Expr) -> Option<Vec<Expr>> {
+    let ExprNode::Send { args, .. } = &*batches.node else { return None };
+    let [options] = args.as_slice() else { return args.is_empty().then(Vec::new) };
+    let ExprNode::Hash { entries, kwargs } = &*options.node else { return None };
+    let named = |key: &Expr, name: &str| matches!(&*key.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == name);
+    if !entries.iter().all(|(key, _)| named(key, "of") || named(key, "order")) {
+        return None;
+    }
+    let order: Vec<_> = entries.iter().filter(|(key, _)| named(key, "order")).cloned().collect();
+    let kwargs = *kwargs;
+    Some(if order.is_empty() { vec![] } else { vec![Expr::new(options.span, ExprNode::Hash { entries: order, kwargs })] })
 }

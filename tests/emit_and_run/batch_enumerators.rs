@@ -35,7 +35,10 @@ fn app() -> emit_and_run::Overlay {
 
   def self.each_record
     r = []
-    Article.in_batches(of: 2).each_record { |article| r << article.title }
+    Article.in_batches(of: 2, order: :desc).each_record do |article|
+      break if article.title == "b"
+      r << article.title
+    end
     r
   end
 
@@ -64,9 +67,10 @@ Article.delete_all
 check "each_with_index", Walk.each_with_index, ["0 2", "1 2", "2 1"]
 check "each", Walk.each_batch, ["ab", "cd", "e"]
 check "map", Walk.map_batches, [2, 2, 1]
-check "each_record", Walk.each_record, ["a", "b", "c", "d", "e"]
+check "each_record", Walk.each_record, ["e", "d", "c"]
 check "find_in_batches with_index", Walk.arrays_with_index, ["0 ab", "1 cd", "2 e"]
 check "where", Walk.where_with_index, ["n0"]
+check "where, the others", Article.order(:id).map(&:title), ["a", "n0", "c", "d", "e"]
 check "bulk", Walk.bulk, 5
 puts "batches passed"
 "##;
