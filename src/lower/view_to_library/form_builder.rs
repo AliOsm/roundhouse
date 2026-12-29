@@ -3720,11 +3720,12 @@ fn emit_fields_for(
     }
     let mut out = child_fields(binding, positional, opts, params, body, ctx)?;
     let Some(param) = params.first().filter(|param| ctx.form_records.iter().any(|outer| outer.form_param == param.as_str())) else { return Some(out) };
-    if out.iter().any(|e| assigns(e, param)) {
+    // From the builder on: the record and the options ahead of it are read on the outer one.
+    if let Some(from) = out.iter().position(|e| assigns(e, param)) {
         let seq = ctx.temp_seq.get();
         ctx.temp_seq.set(seq + 1);
         let own = Symbol::from(format!("{}_builder{seq}", param.as_str()));
-        out.iter_mut().for_each(|e| renamed_var(e, param, &own));
+        out[from..].iter_mut().for_each(|e| renamed_var(e, param, &own));
     }
     Some(out)
 }
@@ -3769,7 +3770,14 @@ fn child_fields(
             false,
         )
     }) };
-    let record_var = Symbol::from(format!("{nested_param_str}_record"));
+    // Numbered inside a block of the same builder name, whose fields read its own record after this one.
+    let record_var = if ctx.form_records.iter().any(|outer| outer.form_param == nested_param_str) {
+        let seq = ctx.temp_seq.get();
+        ctx.temp_seq.set(seq + 1);
+        Symbol::from(format!("{nested_param_str}_record{seq}"))
+    } else {
+        Symbol::from(format!("{nested_param_str}_record"))
+    };
     let mut out = vec![Expr::new(
         Span::synthetic(),
         ExprNode::Assign {
@@ -4031,17 +4039,21 @@ pub(super) fn emit_formless_fields_for(span: Span, args: &[Expr], block: &Expr, 
     let fields = if there || record.is_none() {
         written(record.is_none())
     } else {
-        written(true).zip(written(false)).map(|(without, with)| vec![Expr::new(Span::synthetic(), ExprNode::If {
+        // The partial's fields are written once, for a record: nil raises here, and says why, not on the first read there.
+        let without = if names_handed(body, &form_param) {
+            let error = Expr::new(Span::synthetic(), ExprNode::Const { path: vec![Symbol::from("ArgumentError")] });
+            let why = lit_str("fields_for outside a form: its builder is handed to a partial, which needs a record and got nil".to_string());
+            Some(vec![send(None, "raise", vec![error, why], None, true)])
+        } else {
+            written(true)
+        };
+        without.zip(written(false)).map(|(without, with)| vec![Expr::new(Span::synthetic(), ExprNode::If {
             cond: send(Some(var(record_var.as_str())), "nil?", vec![], None, false),
             then_branch: super::seq(without),
             else_branch: super::seq(with),
         })])
     };
     let Some(fields) = fields else { return refuse(HANDED) };
-    // The partial's fields read the record, and are written once for it: not also for none.
-    if !there && names_handed(body, &form_param) {
-        return refuse("its builder is handed to a partial over a record that may be nil");
-    }
     let mut fields = fields;
     if let Some(name) = worked_out {
         let (given, attr, id) = (format!("rh_formless_name_{seq}"), format!("rh_formless_attr_{seq}"), format!("rh_formless_id_{seq}"));
