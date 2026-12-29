@@ -5,6 +5,10 @@
 //! disagree: `check` is clean and the emitted program fails. Each is a
 //! complete statement of the fix: make it pass and drop the `#[ignore]`.
 
+#[path = "support/formless_builder_handed_app.rs"]
+mod formless_builder_handed_app;
+#[path = "emit_and_run/formless_builder_handed.rs"]
+mod formless_builder_handed;
 #[path = "support/formless_fields_for_app.rs"]
 mod formless_fields_for_app;
 #[path = "emit_and_run/formless_fields_for.rs"]

@@ -48,6 +48,10 @@ use roundhouse::ingest::ingest_app;
 mod child_form_model_app;
 #[path = "spinel_toolchain/child_form_model.rs"]
 mod child_form_model;
+#[path = "support/formless_builder_handed_app.rs"]
+mod formless_builder_handed_app;
+#[path = "spinel_toolchain/formless_builder_handed.rs"]
+mod formless_builder_handed;
 #[path = "support/formless_fields_for_app.rs"]
 mod formless_fields_for_app;
 #[path = "spinel_toolchain/formless_fields_for.rs"]

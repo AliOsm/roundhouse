@@ -133,7 +133,7 @@ fn own_builder(args: &[Expr]) -> bool {
 fn builder_block(e: &Expr) -> Option<(&Symbol, &Expr)> {
     let ExprNode::Send { recv, method, block: Some(block), .. } = &*e.node else { return None };
     let known = match recv {
-        None => matches!(method.as_str(), "form_with" | "form_for"),
+        None => matches!(method.as_str(), "form_with" | "form_for" | "fields_for"),
         Some(_) => method.as_str() == "fields_for",
     };
     match &*block.node {
@@ -194,13 +194,15 @@ fn named_partials(app: &App) -> (Vec<(String, Symbol)>, Vec<String>) {
                 refused.extend(on);
             }
         }
-        if let ExprNode::Send { recv: Some(_), method, args, block: Some(block), .. } = &*e.node
+        if let ExprNode::Send { recv, method, args, block: Some(block), .. } = &*e.node
             && method.as_str() == "fields_for"
             && let ExprNode::Lambda { params, body, .. } = &*block.node
             && let Some(param) = params.first()
         {
             // No record behind it: Rails' nested builder holds nil, which only its object answers for.
             let recordless = match args.as_slice() {
+                // On no builder, the lowering knows by its type whether the record may be nil, and refuses it handed on.
+                _ if recv.is_none() => args.get(1).is_none_or(|given| matches!(&*given.node, ExprNode::Hash { .. } | ExprNode::Lit { value: Literal::Nil })),
                 [name, ..] if args.len() == 1 || matches!(&*args[1].node, ExprNode::Hash { kwargs: true, .. }) => match &*name.node {
                     ExprNode::Lit { value: Literal::Sym { value } } => !accepted(value.as_str()),
                     _ => true,
@@ -389,7 +391,7 @@ fn scopes(e: &mut Expr, scope: &Scope<'_>, found: &mut Vec<(String, Symbol)>) {
         });
         renders(body, &param, model.as_deref(), scope, false, found);
     }
-    if let ExprNode::Send { recv: Some(_), method, block: Some(block), .. } = &mut *e.node
+    if let ExprNode::Send { method, block: Some(block), .. } = &mut *e.node
         && method.as_str() == "fields_for"
         && let ExprNode::Lambda { params, extra_params, body, .. } = &mut *block.node
         && extra_params.is_empty()

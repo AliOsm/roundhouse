@@ -4038,6 +4038,10 @@ pub(super) fn emit_formless_fields_for(span: Span, args: &[Expr], block: &Expr, 
         })])
     };
     let Some(fields) = fields else { return refuse(HANDED) };
+    // The partial's fields read the record, and are written once for it: not also for none.
+    if !there && names_handed(body, &form_param) {
+        return refuse("its builder is handed to a partial over a record that may be nil");
+    }
     let mut fields = fields;
     if let Some(name) = worked_out {
         let (given, attr, id) = (format!("rh_formless_name_{seq}"), format!("rh_formless_attr_{seq}"), format!("rh_formless_id_{seq}"));
@@ -4288,6 +4292,15 @@ pub(crate) fn hands_names(render: &Expr) -> bool {
         }
     }
     matches!(&*render.node, ExprNode::Send { args, .. } if args.iter().any(named))
+}
+
+/// Whether a block hands its builder on with its names.
+fn names_handed(body: &Expr, param: &str) -> bool {
+    let mut found = matches!(&*body.node, ExprNode::Send { recv: None, method, args, .. } if method.as_str() == "render"
+        && hands_names(body)
+        && args.iter().any(|a| mentions_var(a, &Symbol::from(param))));
+    body.node.for_each_child(&mut |c| found |= names_handed(c, param));
+    found
 }
 
 /// Whether a block hands its builder to a `render` (`render "poll_fields", f: poll_form`).
