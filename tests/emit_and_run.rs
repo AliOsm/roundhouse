@@ -5,10 +5,10 @@
 //! disagree: `check` is clean and the emitted program fails. Each is a
 //! complete statement of the fix: make it pass and drop the `#[ignore]`.
 
-#[path = "support/jbuilder_trees_app.rs"]
-mod jbuilder_trees_app;
-#[path = "emit_and_run/jbuilder_trees.rs"]
-mod jbuilder_trees;
+#[path = "support/layout_by_action_app.rs"]
+mod layout_by_action_app;
+#[path = "emit_and_run/layout_by_action.rs"]
+mod layout_by_action;
 #[path = "support/route_params_app.rs"]
 mod route_params_app;
 #[path = "emit_and_run/route_params.rs"]
@@ -19,6 +19,10 @@ mod data_record_siblings_contract;
 mod render_strings_app;
 #[path = "emit_and_run/render_strings.rs"]
 mod render_strings;
+#[path = "support/collection_check_box_values_app.rs"]
+mod collection_check_box_values_app;
+#[path = "emit_and_run/collection_check_box_values.rs"]
+mod collection_check_box_values;
 #[path = "support/freshness_app.rs"]
 mod freshness_app;
 #[path = "emit_and_run/freshness.rs"]
@@ -22534,6 +22538,8 @@ mod first_or_create_held_list;
 
 #[path = "emit_and_run/class_first_or_create.rs"]
 mod class_first_or_create;
+#[path = "emit_and_run/record_blocks.rs"]
+mod record_blocks;
 
 #[path = "emit_and_run/unlisted_attributes.rs"]
 mod unlisted_attributes;
@@ -22554,6 +22560,10 @@ mod dynamic_where_forms;
 mod enum_cross_class_mapping;
 #[path = "emit_and_run/jbuilder_record_values.rs"]
 mod jbuilder_record_values;
+#[path = "support/jbuilder_trees_app.rs"]
+mod jbuilder_trees_app;
+#[path = "emit_and_run/jbuilder_trees.rs"]
+mod jbuilder_trees;
 #[path = "support/jbuilder_cases.rs"]
 mod jbuilder_cases;
 #[path = "emit_and_run/jbuilder_extract_temporal.rs"]
