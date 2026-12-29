@@ -215,6 +215,10 @@ class ForwardBox
   def initialize(x); @x=x; end
   def value; @x; end
 end
+class NestedReader
+  def initialize(labels); @labels=labels; end
+  def fetch; @labels.read("key"); end
+end
 class WrappedBox
   def initialize(box); @box=box; end
   def box; @box; end
@@ -229,6 +233,10 @@ class ForwardBox[T]
   def self.make: (Integer item) -> instance
   def initialize: (T? x) -> void
   def value: () -> T?
+end
+class NestedReader[T]
+  def initialize: (Labels[Box[T]] labels) -> void
+  def fetch: () -> Box[T]
 end
 class WrappedBox[T]
   def initialize: (ForwardBox[T] box) -> void
@@ -677,6 +685,8 @@ fn main() {
     assert_eq!(nullable.explicit(2), None);
     assert_eq!(nullable.read(2), None);
     assert_eq!(nullable.again(2), None);
+    let boxed = Labels::new(std::collections::HashMap::from([("key".to_owned(), Box::new(42_i64))]));
+    assert_eq!(NestedReader::new(boxed).fetch().value(), 42);
     let labels = Labels::new(std::collections::HashMap::from([("one".to_owned(), 1_i64)]));
     assert_eq!(labels.read("one"), 1);
     assert_eq!(labels.maybe("two"), None);
@@ -831,6 +841,7 @@ fun main() {
     check(nullable.explicit(2L) == null)
     check(nullable.read(2L) == null)
     check(nullable.again(2L) == null)
+    check(NestedReader(Labels(mutableMapOf("key" to Box(42L)))).fetch().value() == 42L)
     val labels = Labels(mutableMapOf("one" to 1L))
     check(labels.read("one") == 1L)
     check(labels.maybe("two") == null)

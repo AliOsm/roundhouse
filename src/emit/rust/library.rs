@@ -592,7 +592,8 @@ pub(super) fn hash_parameters<'a>(
                 let param = Ty::TypeParam { binder: (*binder).clone(), index };
                 let uses = |ty: &Ty| ty.find_type(&|t| t == &param).is_some();
                 let needs_default = |t: &Ty| matches!(t, Ty::Class { id, args } if args.iter()
-                    .enumerate().any(|(i, a)| a == &param && defaults.contains(&(id.clone(), i))));
+                    .enumerate().any(|(i, a)| defaults.contains(&(id.clone(), i))
+                        && super::method::needs_generic_default(a, Some(&param))));
                 if types.iter().any(|ty| ty.find_type(&needs_default).is_some()) {
                     defaults.insert((binder.owner.clone(), index));
                 }

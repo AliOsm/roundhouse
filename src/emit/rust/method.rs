@@ -671,7 +671,7 @@ pub(super) fn emit_instance_method(
             collect_ivars_assigned_in_body(&m.body);
         for (fname, fty) in ivars {
             if !assigned.contains(fname) {
-                if needs_generic_default(fty) {
+                if needs_generic_default(fty, None) {
                     return Err(format!("generic field @{fname} needs an assignment in initialize"));
                 }
                 writeln!(
@@ -793,13 +793,14 @@ fn synthesize_default_body_if_empty(body: String, return_ty: Option<&Ty>) -> Str
 }
 
 // Tuple defaults construct every element, unlike an empty map, list or None.
-fn needs_generic_default(ty: &Ty) -> bool {
+pub(super) fn needs_generic_default(ty: &Ty, param: Option<&Ty>) -> bool {
+    let needs = |arg: &Ty| needs_generic_default(arg, param);
     match ty {
-        Ty::TypeParam { .. } => true,
+        Ty::TypeParam { .. } => param.is_none_or(|p| ty == p),
         // Derived Default on an emitted class requires Default on its
         // arguments. Box<Vec<T>> only needs Vec<T>: Default.
-        Ty::Class { id, args } => super::ty::retains_class_args(id) && args.iter().any(needs_generic_default),
-        Ty::Tuple { elems } => elems.iter().any(needs_generic_default),
+        Ty::Class { id, args } => super::ty::retains_class_args(id) && args.iter().any(needs),
+        Ty::Tuple { elems } => elems.iter().any(needs),
         _ => false,
     }
 }
