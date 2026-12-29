@@ -712,7 +712,7 @@ pub(crate) fn attribute_matches_column(ty: &str, col: &crate::schema::Column) ->
     !col.array
         && matches!(
         (ty, &col.col_type),
-        ("string", ColumnType::String { .. } | ColumnType::Text)
+        ("string" | "text", ColumnType::String { .. } | ColumnType::Text)
             | ("integer", ColumnType::Integer | ColumnType::BigInt)
             | ("float", ColumnType::Float)
             | ("decimal", ColumnType::Decimal { .. })
