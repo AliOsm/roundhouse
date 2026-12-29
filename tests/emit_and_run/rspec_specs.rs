@@ -775,6 +775,48 @@ end
         .assert_passes();
 }
 
+/// `run` and `setup` are what the emitted driver calls on a test, and
+/// ordinary names to RSpec.
+#[test]
+fn a_group_s_methods_may_have_the_names_the_test_driver_calls() {
+    const SPEC_BODY: &str = r#"require "rails_helper"
+
+RSpec.describe Article, type: :model do
+  let(:setup) { [] }
+  let(:spec_run) { "another method" }
+
+  def run(title)
+    setup << title
+    Article.new(title: title, body: "Long enough for the validation")
+  end
+
+  it "takes arguments" do
+    expect(run("First").title).to eq("First")
+    expect(send(:run, "Second").title).to eq("Second")
+    expect(setup).to eq(["First", "Second"])
+    expect(spec_run).to eq("another method")
+  end
+
+  describe "without arguments" do
+    def run = Article.new(title: "Bare", body: "Long enough for the validation").title
+
+    it "still runs the example" do
+      expect(run).to eq("Bare")
+    end
+  end
+end
+"#;
+    let overlay = |spec: &str| app(SPEC).write("spec/models/article_names_spec.rb", spec);
+    let outer = "test/models/models_article_names_spec_test.rb";
+    let nested = "test/models/models_article_names_without_arguments_spec_test.rb";
+    overlay(SPEC_BODY).run_test(outer).assert_passes();
+    overlay(SPEC_BODY).run_test(nested).assert_passes();
+    let wrong = SPEC_BODY.replacen("eq(\"Bare\")", "eq(\"Other\")", 1);
+    let run = overlay(&wrong).run_test(nested);
+    assert!(run.errors.is_empty(), "{:?}", run.errors);
+    assert!(run.stdout.contains("test_still_runs_the_example: assertion failed"), "failed for another reason:\n{}\n{}", run.stdout, run.stderr);
+}
+
 /// Two support files that open one module: both openings' methods reach the example, the later definition of a name
 /// winning, as Ruby's reopening gives.
 #[test]
