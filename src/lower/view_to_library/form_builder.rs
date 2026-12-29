@@ -59,7 +59,7 @@ pub(super) fn emit_form_builder_inline(
     {
         // Without a text of its own, a label's is the attribute's human name, looked up when the page is compiled.
         let texted = kind != FormBuilderMethod::Label || rest.first().is_some_and(|text| !matches!(&*text.node, ExprNode::Hash { .. } | ExprNode::Lit { value: Literal::Nil }));
-        return emit_field_named_at_render(field, texted, binding, ctx, |name| {
+        return emit_field_named_at_render(field, texted, binding, ctx, |name, ctx| {
             let mut args = vec![name];
             args.extend_from_slice(rest);
             emit_form_builder_inline(binding, kind, &args, ctx)
@@ -3590,7 +3590,7 @@ pub(super) fn emit_form_builder_block_inline(
                     return Some(out);
                 }
                 let (field, rest) = args.split_first()?;
-                return Some(emit_field_named_at_render(field, true, binding, ctx, |name| {
+                return Some(emit_field_named_at_render(field, true, binding, ctx, |name, ctx| {
                     let mut args = vec![name];
                     args.extend_from_slice(rest);
                     emit_form_builder_block_inline(binding, kind, &args, block, ctx).unwrap_or_default()
@@ -6090,9 +6090,28 @@ fn reads_marked(e: &Expr) -> bool {
     found
 }
 
+/// `ctx` where the marked name is a column like `column` of `class`, for a field that asks what kind its column is.
+fn marked_as(column: &str, class: &str, ctx: &ViewCtx) -> ViewCtx {
+    let mut out = ctx.clone();
+    for kinds in [&mut out.scalar_columns, &mut out.kept_empty_columns, &mut out.time_columns, &mut out.bool_readers, &mut out.int_readers, &mut out.store_readers] {
+        let Some(mut names) = kinds.get(class).filter(|names| names.contains(column)).cloned() else { continue };
+        names.insert(FIELD_NAME_MARK.to_string());
+        // This class's alone: a field that reads another's differs from the one it is compared with, and is not taken.
+        *kinds = std::rc::Rc::new([(class.to_string(), names)].into_iter().collect());
+    }
+    out
+}
+
+/// Whether `e` calls a method of the marked name, which no value read when the page renders can stand for.
+fn calls_marked(e: &Expr) -> bool {
+    let mut found = matches!(&*e.node, ExprNode::Send { method, .. } if method.as_str().contains(FIELD_NAME_MARK));
+    e.node.for_each_child(&mut |c| found |= calls_marked(c));
+    found
+}
+
 /// A field that reads nothing of the record takes its name when the page renders. One that does is a choice between the
 /// columns the name can be, each read as its own type.
-fn emit_field_named_at_render(field: &Expr, texted: bool, binding: &FormBuilderBinding, ctx: &ViewCtx, write: impl Fn(Expr) -> Vec<Expr>) -> Vec<Expr> {
+fn emit_field_named_at_render(field: &Expr, texted: bool, binding: &FormBuilderBinding, ctx: &ViewCtx, write: impl Fn(Expr, &ViewCtx) -> Vec<Expr>) -> Vec<Expr> {
     // Not one name for all: a field written inside another's options would take the outer one's place.
     let seq = ctx.temp_seq.get();
     ctx.temp_seq.set(seq + 1);
@@ -6104,24 +6123,36 @@ fn emit_field_named_at_render(field: &Expr, texted: bool, binding: &FormBuilderB
     );
     let read = super::predicates::rewrite_predicates_in(&super::walker::rewrite_helpers_in_expr(field, ctx), ctx);
     let bind = assign(&local, send(Some(read), "to_s", vec![], None, false));
-    if texted {
-        let mut written = write(super::lit_sym(Symbol::from(FIELD_NAME_MARK)));
-        if !written.iter().any(reads_marked) {
-            let escaped = Symbol::from(format!("rh_field_attr_{seq}"));
-            let attr = Expr::new(Span::synthetic(), ExprNode::Var { id: VarId(0), name: escaped.clone() });
-            written.iter_mut().for_each(|statement| mark_text(statement, FIELD_NAME_MARK, &var(), &attr));
-            // `Tags::Base#sanitized_method_name`.
-            let shown = send(Some(var()), "delete_suffix", vec![lit_str("?".to_string())], None, true);
-            let mut out = vec![bind, assign(&escaped, view_helpers_call("html_escape", vec![shown]))];
-            out.extend(written);
-            return out;
-        }
+    let named = |mut written: Vec<Expr>| {
+        let escaped = Symbol::from(format!("rh_field_attr_{seq}"));
+        let attr = Expr::new(Span::synthetic(), ExprNode::Var { id: VarId(0), name: escaped.clone() });
+        written.iter_mut().for_each(|statement| mark_text(statement, FIELD_NAME_MARK, &var(), &attr));
+        // `Tags::Base#sanitized_method_name`.
+        let shown = send(Some(var()), "delete_suffix", vec![lit_str("?".to_string())], None, true);
+        let mut out = vec![assign(&escaped, view_helpers_call("html_escape", vec![shown]))];
+        out.extend(written);
+        out
+    };
+    let mark = || super::lit_sym(Symbol::from(FIELD_NAME_MARK));
+    let marked = texted.then(|| write(mark(), ctx));
+    if let Some(written) = marked.as_ref().filter(|written| !written.iter().any(reads_marked)) {
+        let mut out = vec![bind];
+        out.extend(named(written.clone()));
+        return out;
     }
     const MOST: usize = 24;
     let columns = (!binding.recordless).then(|| binding.metadata_class(ctx)).flatten().and_then(|class| ctx.column_names.get(class));
     let mut names: Vec<&String> = columns.into_iter().flatten().filter(|column| may_be(field, column)).collect();
     names.sort();
-    if names.is_empty() || names.len() > MOST {
+    // Where every column's field is the marked one but for the name, one field reads whichever it is: `record[name]`.
+    let one = marked.and(names.first()).and_then(|first| {
+        let written = write(mark(), &marked_as(first, binding.metadata_class(ctx)?, ctx));
+        let text = format!("{written:?}");
+        (!written.iter().any(calls_marked)
+            && names.iter().all(|name| format!("{:?}", write(super::lit_sym(Symbol::from(name.as_str())), ctx)) == text.replace(FIELD_NAME_MARK, name)))
+        .then_some(written)
+    });
+    if names.is_empty() || one.is_none() && names.len() > MOST {
         let why = if names.is_empty() { "no column of the form's model is known to have it" } else { "too many of the model's columns could have it" };
         crate::emit::diagnostics::push(crate::diagnostic::Diagnostic::unsupported(
             field.span,
@@ -6138,12 +6169,25 @@ fn emit_field_named_at_render(field: &Expr, texted: bool, binding: &FormBuilderB
     ]);
     let error = Expr::new(Span::synthetic(), ExprNode::Const { path: vec![Symbol::from("NoMethodError")] });
     let raised = send(None, "raise", vec![error, unknown], None, true);
+    if let Some(written) = one {
+        let columns = names.iter().map(|name| lit_str(name.to_string())).collect();
+        let columns = Expr::new(Span::synthetic(), ExprNode::Array { elements: columns, style: Default::default() });
+        let known = Expr::new(
+            Span::synthetic(),
+            ExprNode::If {
+                cond: send(Some(columns), "include?", vec![var()], None, true),
+                then_branch: Expr::new(Span::synthetic(), ExprNode::Seq { exprs: named(written) }),
+                else_branch: raised,
+            },
+        );
+        return vec![bind, known];
+    }
     let chosen = names.iter().rev().fold(raised, |rest, name| {
         Expr::new(
             Span::synthetic(),
             ExprNode::If {
                 cond: send(Some(var()), "==", vec![lit_str(name.to_string())], None, false),
-                then_branch: Expr::new(Span::synthetic(), ExprNode::Seq { exprs: write(super::lit_sym(Symbol::from(name.as_str()))) }),
+                then_branch: Expr::new(Span::synthetic(), ExprNode::Seq { exprs: write(super::lit_sym(Symbol::from(name.as_str())), ctx) }),
                 else_branch: rest,
             },
         )
