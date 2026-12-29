@@ -613,6 +613,7 @@ impl JsonBounds {
                 self.require_value(a);
                 self.require_value(b);
             }
+            ExprNode::Case { arms, .. } => for arm in arms { self.require_value(&arm.body); },
             ExprNode::Seq { exprs } => if let Some(last) = exprs.last() { self.require_value(last); },
             ExprNode::Cast { value, .. } if matches!(&*value.node, ExprNode::Array { .. } | ExprNode::Hash { .. }) =>
                 self.require_value(value),
@@ -661,25 +662,28 @@ pub(super) fn generic_bounds<'a>(
             _ => {}
         }
     }
-    fn tuple_bounds(arg: &Expr, storage: &Ty, json: &mut JsonBounds) {
-        if let Some((_, yes, no)) = storage.tuple_branches(arg) {
-            tuple_bounds(yes, storage, json);
-            tuple_bounds(no, storage, json);
-        } else if let Some((last, _)) = storage.tuple_sequence(arg) {
-            tuple_bounds(last, storage, json);
+    fn storage_bounds(arg: &Expr, storage: &Ty, json: &mut JsonBounds) {
+        // The joined type can hide the literals boxed in each branch.
+        if let ExprNode::If { then_branch, else_branch, .. } = &*arg.node {
+            storage_bounds(then_branch, storage, json);
+            storage_bounds(else_branch, storage, json);
+        } else if let ExprNode::Case { arms, .. } = &*arg.node {
+            for arm in arms { storage_bounds(&arm.body, storage, json); }
+        } else if let ExprNode::Seq { exprs } = &*arg.node && let Some(last) = exprs.last() {
+            storage_bounds(last, storage, json);
         } else if storage.accepts_tuple_union(arg) {
             json.require_decode(storage);
         } else if let Some(fields) = storage.tuple_literal(arg) {
-            for (ty, expr) in fields { tuple_bounds(expr, ty, json); }
+            for (ty, expr) in fields { storage_bounds(expr, ty, json); }
         } else {
             match (&*arg.node, storage.peel_nilable()) {
                 (_, dst) if super::ty::rust_value_shaped(dst) => json.require_value(arg),
                 (ExprNode::Array { elements, .. }, Ty::Array { elem }) =>
-                    for item in elements { tuple_bounds(item, elem, json); },
+                    for item in elements { storage_bounds(item, elem, json); },
                 (ExprNode::Hash { entries, .. }, Ty::Hash { key, value }) =>
                     for (k, v) in entries {
-                        tuple_bounds(k, key, json);
-                        tuple_bounds(v, value, json);
+                        storage_bounds(k, key, json);
+                        storage_bounds(v, value, json);
                     },
                 _ => if let Some(from) = &arg.ty {
                     component_bounds(from, storage, json);
@@ -687,10 +691,24 @@ pub(super) fn generic_bounds<'a>(
             }
         }
     }
+    #[derive(Clone, Copy)]
+    enum Position { Tail, Inferred, Contextual }
     fn collect_types<'a>(
-        e: &'a Expr, types: &mut Vec<&'a Ty>, ret: Option<&Ty>, tail: bool,
+        e: &'a Expr, types: &mut Vec<&'a Ty>, ret: Option<&Ty>, position: Position,
         defaults: &mut ParamSet, json: &mut JsonBounds, methods: &super::GlobalMethodsMap,
     ) {
+        let tail = matches!(position, Position::Tail);
+        // A literal may box elements even in a temporary like [x, 1].size.
+        // Don't re-infer an argument already handled with its destination
+        // type: [x, 1] stored as (T, i64) needs no serialization.
+        let mut contextual = Vec::new();
+        let collection = matches!(&*e.node, ExprNode::Array { .. } | ExprNode::Hash { .. });
+        if collection && !matches!(position, Position::Contextual)
+            && let Some(storage) = ret.filter(|_| tail).or(e.ty.as_ref())
+            && (storage.contains_class_param() || e.ty.as_ref().is_some_and(Ty::contains_class_param))
+        {
+            storage_bounds(e, storage, json);
+        }
         // Mirror the receiver substitution used by generic_value for
         // constructors and instance calls. The registry uses short names.
         if let ExprNode::Send { recv: Some(recv), method, args, .. } = &*e.node
@@ -704,9 +722,16 @@ pub(super) fn generic_bounds<'a>(
             && let Some(params) = methods.get(id.0.as_str().rsplit("::").next().unwrap())
                 .and_then(|m| m.get(method.as_str()))
         {
-            for (arg, param) in super::expr::aligned_args(args, Some(params)).iter().zip(params) {
-                if let Some(arg) = arg && param.ty.class_binder(id).is_some() {
-                    tuple_bounds(arg, &param.ty.subst_self(bound), json);
+            for (i, (arg, param)) in super::expr::aligned_args(args, Some(params)).iter().zip(params).enumerate() {
+                let Some(arg) = arg else { continue };
+                // A keyword beside a typed argument can itself box a
+                // parameter, even if its own destination is Array[untyped].
+                if param.ty.class_binder(id).is_some()
+                    || arg.ty.as_ref().is_some_and(Ty::contains_class_param)
+                {
+                    storage_bounds(arg, &param.ty.subst_self(bound), json);
+                    // Aligned arguments are clones. Keywords share the final source hash.
+                    contextual.push(&args[i.min(args.len() - 1)]);
                 }
             }
         }
@@ -734,14 +759,15 @@ pub(super) fn generic_bounds<'a>(
         // Only a returned read uses the method's result representation.
         // A temporary in a method returning Value can still be Option<T>.
         e.node.for_each_child(&mut |c| {
-            let returned = match &*e.node {
-                ExprNode::Return { .. } => true,
-                ExprNode::Seq { exprs } => tail && exprs.last().is_some_and(|last| std::ptr::eq(last, c)),
-                ExprNode::If { cond, .. } => tail && !std::ptr::eq(cond, c),
-                ExprNode::Case { arms, .. } => tail && arms.iter().any(|arm| std::ptr::eq(&arm.body, c)),
-                _ => false,
+            let child = match &*e.node {
+                ExprNode::Return { .. } => Position::Tail,
+                ExprNode::Seq { exprs } if exprs.last().is_some_and(|last| std::ptr::eq(last, c)) => position,
+                ExprNode::If { cond, .. } if !std::ptr::eq(cond, c) => position,
+                ExprNode::Case { arms, .. } if arms.iter().any(|arm| std::ptr::eq(&arm.body, c)) => position,
+                _ if collection || contextual.iter().any(|arg| std::ptr::eq(*arg, c)) => Position::Contextual,
+                _ => Position::Inferred,
             };
-            collect_types(c, types, ret, returned, defaults, json, methods)
+            collect_types(c, types, ret, child, defaults, json, methods)
         });
     }
     let mut defaults = ParamSet::default();
@@ -763,7 +789,7 @@ pub(super) fn generic_bounds<'a>(
                 types.extend(method.signature.as_ref());
             }
             let ret = super::method::effective_return_ty(method);
-            collect_types(&method.body, &mut types, ret.as_ref(), true, &mut defaults, &mut json, methods);
+            collect_types(&method.body, &mut types, ret.as_ref(), Position::Tail, &mut defaults, &mut json, methods);
         }
         (*class, types)
     }).collect();

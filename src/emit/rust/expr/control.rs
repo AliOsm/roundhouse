@@ -598,7 +598,7 @@ fn emits_as_or_infix(e: &Expr) -> bool {
     !lhs_is_option && (lhs_is_bool || left.ty.is_none())
 }
 
-pub(super) fn emit_case(scrutinee: &Expr, arms: &[crate::expr::Arm]) -> String {
+pub(super) fn emit_case(scrutinee: &Expr, arms: &[crate::expr::Arm], storage: Option<&crate::ty::Ty>) -> String {
     // `case scrutinee; when Pat; body; …; end` → Rust `match`. Used by
     // the model lowerer's `synth_index_read` / `synth_index_write`
     // (get_index / set_index), which dispatch on a Symbol-typed `name`
@@ -633,7 +633,7 @@ pub(super) fn emit_case(scrutinee: &Expr, arms: &[crate::expr::Arm]) -> String {
         return crate::emit::diagnostics::report_unsupported(span, "rust", "Case", "");
     }
     let scrutinee_s = emit_expr(scrutinee);
-    let return_ty = current_return_ty();
+    let return_ty = storage.cloned().or_else(current_return_ty);
     let return_is_value = return_ty.as_ref().is_some_and(super::super::ty::rust_value_shaped);
     // Not the literal as the pattern: no literal has the type of a Value
     let held = match &*scrutinee.node {
@@ -642,7 +642,7 @@ pub(super) fn emit_case(scrutinee: &Expr, arms: &[crate::expr::Arm]) -> String {
     };
     let on_value = held.as_ref().is_some_and(super::super::ty::rust_value_shaped)
         && scrutinee.ty.as_ref().is_some_and(super::super::ty::rust_value_shaped);
-    let answers_option = in_return_tail() && super::current_emit_ctx().is_some_and(|ctx| ctx.case_tail_option.get());
+    let answers_option = storage.is_none() && in_return_tail() && super::current_emit_ctx().is_some_and(|ctx| ctx.case_tail_option.get());
     let arm_strs: Vec<String> = arms
         .iter()
         .map(|arm| {
@@ -651,6 +651,10 @@ pub(super) fn emit_case(scrutinee: &Expr, arms: &[crate::expr::Arm]) -> String {
                 .flatten()
                 .or_else(|| try_emit_case_pattern(&arm.pattern))
                 .expect("emit_case gated unsupported patterns above");
+            if let Some(ty) = storage {
+                let body = with_declared_vars_scope(|| super::send::generic_value(&arm.body, ty));
+                return format!("        {pat_s} => {{ {body} }}");
+            }
             // Emit via `emit_expr_tail` so Ivar reads see
             // `IN_RETURN_TAIL=true` and add `.clone()` for non-Copy
             // fields. Without that, `Value::from(self.body)` below

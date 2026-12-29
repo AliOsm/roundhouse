@@ -85,17 +85,28 @@ pub(super) fn tuple_component(raw: String, from: &crate::ty::Ty, to: &crate::ty:
 /// String. Use the complete receiver binding for nullable and nested slots.
 pub(in crate::emit::rust::expr) fn generic_value(arg: &Expr, storage: &crate::ty::Ty) -> String {
     use crate::ty::Ty;
-    if let Some((last, prefix)) = storage.tuple_sequence(arg) {
+    // Coerce each arm against the destination. A literal may need boxed
+    // elements while an existing collection may need widening (T -> T?).
+    let collection = matches!(storage, Ty::Array { .. } | Ty::Hash { .. }) && storage.contains_class_param();
+    if let ExprNode::Seq { exprs } = &*arg.node
+        && (collection || storage.tuple_sequence(arg).is_some())
+        && let Some((last, prefix)) = exprs.split_last()
+    {
         return super::super::with_declared_vars_scope(|| super::super::with_rebound_vars_scope(|| {
             let stmts = prefix.iter().map(|e| format!("{}; ", emit_expr(e))).collect::<String>();
             format!("{{ {stmts}{} }}", generic_value(last, storage))
         }));
     }
-    if let Some((cond, yes, no)) = storage.tuple_branches(arg) {
+    if let ExprNode::If { cond, then_branch, else_branch } = &*arg.node
+        && (collection || storage.tuple_branches(arg).is_some())
+    {
         let test = super::super::control::emit_cond(cond);
-        let yes = generic_value(yes, storage);
-        let no = generic_value(no, storage);
+        let yes = super::super::with_declared_vars_scope(|| generic_value(then_branch, storage));
+        let no = super::super::with_declared_vars_scope(|| generic_value(else_branch, storage));
         return format!("if {test} {{ {yes} }} else {{ {no} }}");
+    }
+    if collection && let ExprNode::Case { scrutinee, arms } = &*arg.node {
+        return super::super::control::emit_case(scrutinee, arms, Some(storage));
     }
     // An ivar read may include nil in the IR even when initialize
     // assigned a required field. Use the actual emitted field type.
@@ -177,6 +188,8 @@ pub(in crate::emit::rust::expr) fn generic_value(arg: &Expr, storage: &crate::ty
         }
         // A nil-only slot stores unit. Only a nullable slot uses None.
         (ExprNode::Lit { value: Literal::Nil }, Ty::Nil) => "()".to_string(),
+        // A union such as T | Integer still stores its concrete arm as Value.
+        _ if storage.contains_class_param() && value_slot(storage) => into_value(arg, &emit_expr),
         _ if storage.contains_class_param() => emit_expr(arg),
         _ => coerce_arg_for_param_ty(arg, storage),
     }

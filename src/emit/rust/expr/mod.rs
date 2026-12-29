@@ -1402,6 +1402,12 @@ fn emit_expr_inner(e: &Expr) -> String {
         ExprNode::Next { value: None } if native_loop => "continue".to_string(),
         ExprNode::Break { value: None } if native_loop => "break".to_string(),
         ExprNode::While { cond, body, until_form } => emit_while(cond, body, *until_form),
+        // A generic collection returned as untyped needs the outer Value
+        // as well as conversions for its individual elements.
+        ExprNode::Array { .. } | ExprNode::Hash { .. } if in_return_tail()
+            && e.ty.as_ref().is_some_and(crate::ty::Ty::contains_class_param)
+            && matches!(current_return_ty(), Some(crate::ty::Ty::Untyped)) =>
+            send::into_value(e, &emit_expr),
         ExprNode::Hash { entries, .. } => emit_hash(entries, e),
         ExprNode::Array { elements, .. } => emit_array(elements, e.ty.as_ref()),
         ExprNode::Range { begin, end, exclusive } => {
@@ -1446,7 +1452,7 @@ fn emit_expr_inner(e: &Expr) -> String {
         // primitive (an Ivar read of `String`/`i64`/etc.); wrap with
         // `serde_json::Value::from(...)` so the match unifies on
         // `Value` regardless of which arm fired.
-        ExprNode::Case { scrutinee, arms } => emit_case(scrutinee, arms),
+        ExprNode::Case { scrutinee, arms } => emit_case(scrutinee, arms, None),
         // `Cast { value, target_ty }` — explicit type narrowing the
         // model lowerer emits at adapter-row sites. The lowerer's
         // `synth_from_row` wraps each `row.<col>` accessor with a

@@ -1041,6 +1041,14 @@ fn rust_box_runs() {
     let (mut rs, _) = generated();
     let nested = parse_library_with_rbs(
         br#"
+class NullableRows
+  def initialize(items); @items=items; end
+end
+class Selector
+  def choose(flag,xs,ys); NullableRows.new(flag ? xs : ys); end
+  def pick(flag,xs,ys); NullableRows.new(case flag when true then xs else ys end); end
+  def last(xs); NullableRows.new((saved = xs; saved)); end
+end
 class OptionalList
   def initialize(items); @items = items; end
   def missing; @items == nil; end
@@ -1053,6 +1061,14 @@ class IndexSlot
 end
 "#,
         r#"
+class NullableRows[V]
+  def initialize: (Array[V?] items) -> void
+end
+class Selector[T]
+  def choose: (bool flag, Array[T] xs, Array[T] ys) -> NullableRows[T]
+  def pick: (bool flag, Array[T] xs, Array[T] ys) -> NullableRows[T]
+  def last: (Array[T] xs) -> NullableRows[T]
+end
 class OptionalList[V]
   @items: Array[V]?
   def initialize: (Array[V]? items) -> void
@@ -1222,6 +1238,11 @@ struct Article { id: i64 }
 mod errors_ext;
 fn main() {
     for (flag, expected) in [(true, "y"), (false, "z")] {
+        let selector = Selector::<i64>::default();
+        let rows = vec![Some(if flag { 1 } else { 2 })];
+        assert_eq!(selector.choose(flag, vec![1], vec![2]).items, rows);
+        assert_eq!(selector.pick(flag, vec![1], vec![2]).items, rows);
+        assert_eq!(selector.last(vec![3]).items, [Some(3)]);
         let mut slots = Slots::new("x".to_owned());
         let selected = if flag { "y" } else { "x" };
         assert_eq!(slots.loop_choice("x".into(), "y".into(), flag), selected);
@@ -2196,6 +2217,83 @@ fn generic_mixed_arrays_use_the_same_value_boxing_as_other_arrays() {
     let rs = rust::emit_library_classes(&classes).unwrap();
     let line = rs.lines().find(|line| line.contains("two")).unwrap();
     assert!(line.matches("Value::").count() >= 2, "{line}");
+}
+
+// Compile the exact emitted code with this crate's serde dependencies.
+mod mixed_json {
+    include!("support/rbs_generic_collections.inc");
+}
+
+#[test]
+fn rust_collection_literals_require_serialize_only_for_boxed_parameters() {
+    let source = br#"
+class Mixed
+  def initialize(item, other, keep); @item=item; @other=other; @keep=keep; end
+  def with_int; [@item, 1]; end
+  def mapping; {"item" => @other, "count" => 1}; end
+  def mixed_len(x); [x, 1].length; end
+  def plain; [@keep]; end
+end
+"#;
+    let sig = r#"
+class Mixed[T,U,V,W]
+  def initialize: (T item, U other, V keep) -> void
+  def with_int: () -> Array[T | Integer]
+  def mapping: () -> Hash[String, U | Integer]
+  def mixed_len: (W x) -> Integer
+  def plain: () -> Array[V]
+end
+"#;
+    let classes = parse_library_with_rbs(source, sig, "mixed.rb").unwrap();
+    let code = rust::emit_library_classes(&classes).unwrap();
+    assert_eq!(code.trim(), include_str!("support/rbs_generic_collections.inc").trim());
+
+    #[derive(Clone)]
+    struct LocalOnly;
+    let mixed = mixed_json::Mixed::new(String::from("x"), true, LocalOnly);
+    assert_eq!(mixed.with_int(), [serde_json::json!("x"), serde_json::json!(1)]);
+    let values = mixed.mapping();
+    assert_eq!(values["item"], true);
+    assert_eq!(values["count"], 1);
+    assert_eq!(mixed.mixed_len(false), 2);
+    let _: Vec<LocalOnly> = mixed.plain();
+}
+
+#[test]
+fn rust_collection_bounds_follow_branches_and_keyword_values() {
+    // Each method boxes a different parameter. The typed keyword must stay unconstrained.
+    let source = br#"
+class Packet
+  def initialize(item:, data:); @item=item; @data=data; end
+end
+class Sender
+  def wrap(flag, x); [flag ? [x, 1] : [2]]; end
+  def as_any(y); [y, 1]; end
+  def pack(key, z); Packet.new(item: key, data: [z, 1]); end
+end
+"#;
+    let sig = r#"
+class Packet[K]
+  def initialize: (item: K, data: untyped) -> void
+end
+class Sender[K,X,Y,Z]
+  def wrap: (bool flag, X x) -> Array[Array[X | Integer]]
+  def as_any: (Y y) -> untyped
+  def pack: (K key, Z z) -> Packet[K]
+end
+"#;
+    let case = std::str::from_utf8(source).unwrap()
+        .replace("flag ? [x, 1] : [2]", "case flag when true then [x, 1] else [2] end")
+        .replace("as_any(y); [y, 1]", "as_any(flag, y); [case flag when true then [y, 1] else [2] end]");
+    let list = sig.replace("data: untyped", "data: Array[untyped]")
+        .replace("as_any: (Y y)", "as_any: (bool flag, Y y)");
+    for (ruby, rbs) in [(source.as_slice(), sig), (case.as_bytes(), list.as_str())] {
+        let classes = parse_library_with_rbs(ruby, rbs, "sender.rb").unwrap();
+        let code = rust::emit_library_classes(&classes).unwrap();
+        assert!(code.contains("impl<K: Clone, X: Clone + serde::Serialize, Y: Clone + serde::Serialize, Z: Clone + serde::Serialize>"), "{code}");
+        assert!(code.contains("vec![serde_json::Value::from(2_i64)]"), "{code}");
+        assert!(code.contains("serde_json::Value::Array(vec![serde_json::to_value(&("), "{code}");
+    }
 }
 
 // Compile the generated JSON-dependent methods with the test crate,
