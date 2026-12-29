@@ -1012,6 +1012,39 @@ fn a_wrong_element_fails_its_own_example() {
 
 // A lambda owns its `return` however it is written: the example goes on
 // after it, to a last expectation that fails when it is false.
+/// RSpec's `stub_const` names the constant whole and holds until the
+/// example ends; Rails' takes a block.
+#[test]
+fn stub_const_holds_until_the_example_ends() {
+    const SPEC_BODY: &str = r#"require "rails_helper"
+
+RSpec.describe Limits do
+  it "a: replaces constants" do
+    stub_const("ENV", ENV.to_hash.merge("LIMITS_KEY" => "from the stub"))
+    stub_const("Limits::SIZE", 2)
+    expect(stub_const("Limits::SIZE", 3)).to eq(3)
+    stub_const("Limits::Missing::DEPTH", 7)
+    expect(Limits.key).to eq("from the stub")
+    expect(Limits.size).to eq(3)
+    expect(Limits::Missing::DEPTH).to eq(7)
+  end
+
+  it "b: finds them as they were" do
+    expect(Limits.key).to eq("unset")
+    expect(Limits.size).to eq(10)
+    expect(Limits.const_defined?(:Missing)).to eq(false)
+  end
+end
+"#;
+    const LIMITS: &str = "class Limits\n  SIZE = 10\n\n  def self.size = SIZE\n\n  def self.key = ENV.fetch(\"LIMITS_KEY\", \"unset\")\nend\n";
+    let overlay = |spec: &str| app(SPEC).write("app/models/limits.rb", LIMITS).write("spec/models/limits_spec.rb", spec);
+    let file = "test/models/models_limits_spec_test.rb";
+    overlay(SPEC_BODY).run_test(file).assert_passes();
+    let run = overlay(&SPEC_BODY.replacen("eq(7)", "eq(8)", 1)).run_test(file);
+    assert!(run.errors.is_empty(), "{:?}", run.errors);
+    assert!(run.stdout.contains("1 of 2 tests failed") || run.stderr.contains("1 of 2 tests failed"), "{}\n{}", run.stdout, run.stderr);
+}
+
 #[test]
 fn a_return_a_lambda_owns_does_not_end_the_example() {
     let spec = r#"require "rails_helper"
