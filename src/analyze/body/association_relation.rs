@@ -42,6 +42,30 @@ impl<'a> BodyTyper<'a> {
         self.reads_has_many(owner_id, assoc, elem)
     }
 
+    /// [`Self::relation_argument`] on what the call is handed: either branch of a condition, each marked on its own.
+    pub(super) fn mark_relation_argument(&self, arg: &mut Expr, ctx: &Ctx) -> Option<Result<Ty, ()>> {
+        arg.decisions &= !crate::expr::RELATION_ARGUMENT;
+        if let ExprNode::If { then_branch, else_branch, .. } = &mut *arg.node {
+            let branches = [then_branch, else_branch].map(|branch| {
+                let answer = self.mark_relation_argument(branch, ctx);
+                if let Some(Ok(rel)) = &answer {
+                    branch.ty = Some(rel.clone());
+                }
+                answer.or_else(|| matches!(&branch.ty, Some(Ty::Relation { .. })).then(|| Ok(branch.ty.clone().unwrap())))
+            });
+            return match branches {
+                [None, None] => None,
+                [Some(Ok(one)), Some(Ok(other))] if one == other => Some(Ok(one)),
+                _ => Some(Err(())),
+            };
+        }
+        let answer = self.relation_argument(arg, ctx);
+        if matches!(answer, Some(Ok(_))) {
+            arg.decisions |= crate::expr::RELATION_ARGUMENT;
+        }
+        answer
+    }
+
     /// An argument a relation parameter takes (`relation_params`): a has_many read, or a local this body last bound to
     /// one, is lowered to its relation. Other records of a model there are ones Rails' `where` would not answer either.
     pub(super) fn relation_argument(&self, arg: &Expr, ctx: &Ctx) -> Option<Result<Ty, ()>> {
@@ -80,6 +104,13 @@ impl<'a> BodyTyper<'a> {
             && is_model(&of)
         {
             return Some(Ok(Ty::Relation { of }));
+        }
+        // What a helper that only hands its parameter on was handed is judged there: `narrowed(limited(library.loans))`.
+        if let ExprNode::Send { recv, method, args, block: None, .. } = &*arg.node
+            && recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef))
+            && self.relation_params.is_some_and(|params| (0..args.len()).any(|i| params.returns(method, i)))
+        {
+            return None;
         }
         let Some(Ty::Array { elem }) = arg.ty.as_ref() else {
             // A union holding records may be them at run time, and they answer no `where`.
