@@ -218,7 +218,7 @@ fn block_over_record(call: &Expr, block: &Expr, cx: &Cx<'_>) -> Result<(Symbol, 
         let numbered = if params.is_empty() { crate::ingest::test::numbered_reads(body) } else { Vec::new() };
         let mut body = body.clone();
         match params.first() {
-            Some(name) if !rebinds(&body, name) => {
+            Some(name) if !super::params_permit::assigns_local(&body, name) => {
                 let own = local_name_counts(block).get(name).copied().unwrap_or(0);
                 // Not the block's own name where the body around it has one: the block's parameter leaves that local alone.
                 if cx.names.get(name).copied().unwrap_or(0) <= own {
@@ -301,19 +301,6 @@ fn breaks(body: &Expr) -> bool {
     outside_lambdas(body, &|n| matches!(n, ExprNode::Break { .. }))
 }
 
-fn rebinds(body: &Expr, name: &Symbol) -> bool {
-    use crate::expr::LValue;
-    let is = |t: &LValue| matches!(t, LValue::Var { name: n, .. } if n == name);
-    let mut found = match &*body.node {
-        ExprNode::Assign { target, .. } | ExprNode::OpAssign { target, .. } => is(target),
-        ExprNode::MultiAssign { targets, .. } => targets.iter().any(is),
-        ExprNode::BeginRescue { rescues, .. } => rescues.iter().any(|c| c.binding.as_ref() == Some(name)),
-        _ => false,
-    };
-    body.node.for_each_child(&mut |c| found = found || rebinds(c, name));
-    found
-}
-
 fn rename_read(e: &mut Expr, from: &Symbol, to: &Symbol) {
     match &mut *e.node {
         ExprNode::Lambda { params, rest_param, extra_params, block_param, block_locals, .. }
@@ -337,7 +324,9 @@ fn rewrite_create_block(expr: &mut Expr, cx: &Cx<'_>, diags: &mut Vec<Diagnostic
     let recognized = match &*expr.node {
         ExprNode::Send { method, block: Some(_), .. } if matches!(method.as_str(), "create" | "create!") => true,
         ExprNode::Send { recv, method, block: Some(_), .. } if matches!(method.as_str(), "new" | "build") => {
-            matches!(&expr.ty, Some(Ty::Class { id, .. }) if models.contains(id))
+            let of_model = |ty: &Option<Ty>| matches!(ty, Some(Ty::Class { id, .. }) if models.contains(id));
+            // Not by the call's type alone: a model's own `new` is typed as an instance of whichever class runs it.
+            (of_model(&expr.ty) || (matches!(expr.ty, Some(Ty::SelfInstance)) && recv.as_ref().is_some_and(|r| of_model(&r.ty))))
                 && (method.as_str() == "new" || recv.is_some())
         }
         _ => false,
@@ -412,7 +401,10 @@ fn rewrite_create_block(expr: &mut Expr, cx: &Cx<'_>, diags: &mut Vec<Diagnostic
     }
     let span = expr.span;
     // Analysis typed the `create` call as the record it builds.
-    let created_ty = expr.ty.clone();
+    let created_ty = match (&expr.ty, &*expr.node) {
+        (Some(Ty::SelfInstance), ExprNode::Send { recv: Some(r), .. }) => r.ty.clone(),
+        (ty, _) => ty.clone(),
+    };
     let node = std::mem::replace(&mut *expr.node, ExprNode::Seq { exprs: vec![] });
     let ExprNode::Send { recv, method, mut args, .. } = node else { unreachable!() };
     // Reuse the block body's own VarId for the binding so the body's
@@ -440,7 +432,10 @@ fn rewrite_create_block(expr: &mut Expr, cx: &Cx<'_>, diags: &mut Vec<Diagnostic
     };
     let added = recv.as_ref().and_then(adder);
     // Not `new` as written: Rails yields the record before its initialization callbacks (`lower::first_or_create`).
+    // Nor a relation's `new` or `create`, which take no flag.
+    let on_class = recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef) || matches!(r.ty, Some(Ty::Class { .. })));
     let defer = added.is_none()
+        && on_class
         && args.len() <= 1
         && method.as_str() != "build"
         && matches!(&record_ty, Some(Ty::Class { id, .. }) if cx.deferred.contains(id));

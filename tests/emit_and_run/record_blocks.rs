@@ -11,6 +11,10 @@ fn app() -> emit_and_run::Overlay {
   self.table_name = "articles"
   after_initialize { self.body = "init #{title}" if body.nil? }
 
+  def self.fresh
+    new(title: "a") { |r| r.title = "f" }
+  end
+
   def shout
     self.title = title.to_s.upcase
   end
@@ -87,7 +91,12 @@ end
   end
 
   def self.before_callbacks
-    [Note.new(title: "a") { |r| r.title = "n" }.body, Note.new { |r| r.title = "n" }.body, Memo.new { |r| r.title = "m" }.body]
+    [Note.new(title: "a") { |r| r.title = "n" }.body, Note.new { |r| r.title = "n" }.body, Memo.new { |r| r.title = "m" }.body, Note.fresh.body]
+  end
+
+  def self.on_a_relation
+    note = Note.where(title: "a").new { |r| r.title = "n" }
+    [note.title, note.body.nil?]
   end
 
   def self.under_a_model
@@ -115,7 +124,8 @@ check "seen while building", Desk.seen_while_building, [0, 1]
 check "apart", Desk.apart, "second"
 check "shadowed", Desk.shadowed, "5 n"
 check "nested", Desk.nested, "ija"
-check "before callbacks", Desk.before_callbacks, ["init n", "init n", "init m"]
+check "before callbacks", Desk.before_callbacks, ["init n", "init n", "init m", "init f"]
+check "on a relation", Desk.on_a_relation, ["n", false]
 check "under a model", Desk.under_a_model, "Memo n"
 puts "record blocks passed"
 "##;
