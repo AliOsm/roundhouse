@@ -60,9 +60,7 @@ puts "ALL OK"
 }
 
 /// A literal `merge!` repeating a key the object already set adds to what
-/// it holds, as Rails 8.1.4 + jbuilder 2.15.1 deep-merges a String key. A
-/// Symbol one is merged the same way here, where Rails answers 500
-/// (`detected duplicate key "profile"`).
+/// it holds, as Rails 8.1.4 + jbuilder 2.15.1 deep-merges a String key.
 #[test]
 fn jbuilder_merge_bang_over_a_set_key_adds_to_it() {
     let run = emit_and_run::empty_app()

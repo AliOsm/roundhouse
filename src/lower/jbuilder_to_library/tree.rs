@@ -322,11 +322,28 @@ fn format(func: &Expr, params: Vec<Expr>, ctx: &Ctx) -> Option<Expr> {
     let key = super::fresh_local("jb_key", ctx);
     match &*func.node {
         ExprNode::Lit { value: Literal::Sym { value } } => {
-            // Not any method: one the runtime's String has.
-            if !matches!(value.as_str(), "upcase" | "downcase" | "capitalize" | "swapcase" | "camelize" | "underscore" | "dasherize" | "titleize" | "humanize" | "pluralize" | "singularize" | "to_s") {
-                return None;
-            }
-            Some(lambda(vec![key.clone()], send(Some(var_ref(key)), value.as_str(), params, None, true)))
+            let read = var_ref(key.clone());
+            let on = |module: &[&str], args: Vec<Expr>| {
+                let path: Vec<Symbol> = module.iter().map(|part| Symbol::from(*part)).collect();
+                send(Some(const_path(&path)), value.as_str(), args, None, true)
+            };
+            // Not a call on the key for the inflections: Spinel's String has none of them.
+            let body = match (value.as_str(), params.as_slice()) {
+                ("upcase" | "downcase" | "capitalize" | "swapcase" | "to_s", []) => send(Some(read), value.as_str(), Vec::new(), None, false),
+                ("camelize", []) => on(&["ActiveSupport", "Inflector"], vec![read]),
+                ("camelize", [first]) => {
+                    let upper = match &*first.node {
+                        ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "lower" => false,
+                        ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "upper" => true,
+                        _ => return None,
+                    };
+                    on(&["ActiveSupport", "Inflector"], vec![read, Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Bool { value: upper } })])
+                }
+                ("underscore" | "dasherize" | "pluralize" | "singularize", []) => on(&["ActiveSupport", "Inflector"], vec![read]),
+                ("humanize" | "titleize", []) => on(&["ActiveSupport"], vec![read]),
+                _ => return None,
+            };
+            Some(lambda(vec![key], body))
         }
         ExprNode::Lambda { .. } if params.is_empty() => Some(func.clone()),
         _ => None,

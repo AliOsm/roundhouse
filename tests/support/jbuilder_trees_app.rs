@@ -9,6 +9,7 @@ pub const TEMPLATES: &[(&str, &str, &str)] = &[
     ("again", "json.a 1\njson.b 2\njson.a 3\n", r#"{"a":3,"b":2}"#),
     ("children", "json.comments do\n  json.child! { json.content \"hello\" }\n  json.child! { json.content \"world\" }\nend\n", r#"{"comments":[{"content":"hello"},{"content":"world"}]}"#),
     ("camel", "json.key_format! camelize: :lower\njson.camel_style do\n  json.sub_key 1\nend\n", r#"{"camelStyle":{"subKey":1}}"#),
+    ("steps", "json.key_format! :singularize, :dasherize, :upcase\njson.big_pills 1\n", r#"{"BIG-PILL":1}"#),
     ("scoped", "json.set! :level2 do\n  json.key_format! :upcase\n  json.value \"two\"\nend\njson.level1 \"one\"\n", r#"{"level2":{"VALUE":"two"},"level1":"one"}"#),
     ("by_proc", "json.key_format! ->(key) { key + \"!\" }\njson.oats \"foo\"\n", r#"{"oats!":"foo"}"#),
     ("deep", "json.key_format! :upcase\njson.deep_format_keys!\njson.names [{ first: 1, last: [{ a: 2 }] }]\n", r#"{"NAMES":[{"FIRST":1,"LAST":[{"A":2}]}]}"#),

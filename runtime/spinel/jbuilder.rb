@@ -39,6 +39,7 @@ class Jbuilder
   end
 
   def target!
+    unique_keys(@attributes)
     ActiveSupport::JSON.encode(attributes!)
   end
 
@@ -128,6 +129,22 @@ class Jbuilder
 
   private
 
+  # A merged Hash keeps its Symbol keys beside the String ones the template sets, and the JSON generator refuses the two.
+  def unique_keys(value)
+    if value.is_a?(Array)
+      value.each { |item| unique_keys(item) }
+    elsif value.is_a?(Hash)
+      seen = {}
+      value.each do |key, item|
+        name = key.to_s
+        raise "detected duplicate key #{name.inspect}" if seen.key?(name)
+        seen[name] = true
+        unique_keys(item)
+      end
+    end
+    nil
+  end
+
   def blank?(value)
     value.is_a?(Blank)
   end
@@ -190,7 +207,9 @@ class Jbuilder
 
   def merged(current, updates)
     return current if blank?(updates)
-    return updates if blank?(current) || updates.nil?
+    return updates if updates.nil?
+    # Not the Hash itself: a later pair would be written into the template's own.
+    return updates.is_a?(Hash) ? deep_merged({}, updates) : updates if blank?(current)
     raise NoMethodError, "undefined method 'empty?' for nil" if current.nil?
     if updates.is_a?(Array)
       return updates if current.is_a?(Hash) && current.empty?
@@ -205,10 +224,8 @@ class Jbuilder
     out = {}
     current.each { |key, value| out[key] = value }
     updates.each do |key, value|
-      # Not by the key as given: an object's own keys are Strings, where a merged Hash may be written with Symbols.
-      name = key.to_s
-      was = out[name]
-      out[name] = was.is_a?(Hash) && value.is_a?(Hash) ? deep_merged(was, value) : value
+      was = out[key]
+      out[key] = was.is_a?(Hash) && value.is_a?(Hash) ? deep_merged(was, value) : value
     end
     out
   end
