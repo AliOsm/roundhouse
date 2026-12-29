@@ -64,7 +64,12 @@ pub(super) fn expand(app: &mut App) {
             if let ControllerBodyItem::Action { action, .. } = item {
                 let name = action.name.clone();
                 let own = |mime: &str| {
-                    let has = |dir: &String| templates.contains(&(format!("{dir}/{}", name.as_str()), mime.to_string()));
+                    let has = |dir: &String| {
+                        let page = format!("{dir}/{}", name.as_str());
+                        templates.contains(&(page.clone(), mime.to_string()))
+                            // One for a variant alone (`show.html+phone.erb`), which a request for it falls back to.
+                            || templates.iter().any(|(view, format)| *view == page && format.strip_prefix(mime).is_some_and(|rest| rest.starts_with('+')))
+                    };
                     match (has(&dir), below[&class].iter().any(has)) {
                         (true, _) if mime == "html" => Own::Html,
                         (false, false) => Own::Missing,
@@ -127,6 +132,11 @@ fn rewrite(expr: &mut Expr, action: &Symbol, own: &dyn Fn(&str) -> Own) {
     }
     for (at, mut arm, variants) in arms {
         let span = arm.span;
+        // No call gave a block, so none is registered: the arm is a bare `format.html`.
+        if variants.is_empty() {
+            out[at] = Some(arm);
+            continue;
+        }
         let chosen = choose(&variants, action, own(mime_of(&arm).as_str()) == Own::Html, span);
         let lambda = ExprNode::Lambda {
             params: Vec::new(),
