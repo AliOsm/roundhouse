@@ -166,3 +166,15 @@ fn a_data_blocks_include_is_recorded() {
     let point = app.library_classes.iter().find(|c| c.name.0.as_str().ends_with("Point")).unwrap();
     assert_eq!(ran(&app, point.name.0.as_str())[0], "include Counted");
 }
+
+/// `class_attribute` evaluates its default before it defines the accessors, where the call stands.
+#[test]
+fn a_class_attributes_default_is_ahead_of_its_accessors() {
+    let app = ingest(&[("app/services/gauge.rb", "class Gauge\n  def one = 1\n  class_attribute :level, default: 5\n  @seen = level\nend\n")]);
+    let items: Vec<String> = statements(&app, "Gauge").iter().map(|s| match &s.item {
+        roundhouse::class_body::BodyItem::Method(m, _) => m.name.to_string(),
+        roundhouse::class_body::BodyItem::Variable(_) => "write".to_string(),
+        other => format!("{other:?}"),
+    }).collect();
+    assert_eq!(items, ["one", "write", "write", "level", "level=", "level?", "level", "level=", "level?", "write"]);
+}

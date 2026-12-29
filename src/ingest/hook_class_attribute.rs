@@ -50,7 +50,9 @@
 //! computed name or flag, a block, an unknown option, a call nested in
 //! other code) keeps its text, as does a hook no app class includes.
 
+use crate::class_body::{BodyItem, BodyStatement};
 use crate::App;
+use crate::det::HashMap;
 use crate::dialect::{MethodDef, MethodReceiver, ModelBodyItem};
 use crate::expr::{Expr, ExprNode, LValue, Literal};
 use crate::ident::{ClassId, Symbol, VarId};
@@ -108,24 +110,23 @@ fn make_private(added: &mut [MethodDef], private: &[Symbol]) {
 /// `class_attribute :live` written in a library class's own body.
 fn expand_class_bodies(app: &mut App) {
     for lc in app.library_classes.iter_mut().filter(|lc| lc.origin.is_none() && !lc.is_module) {
-        let mut decls = Vec::new();
-        lc.retain_calls(|call| match declaration(call, None) {
-            Some(decl @ Decl { kind: Kind::ClassAttribute { .. }, .. }) => {
-                decls.push(decl);
-                false
-            }
-            _ => true,
-        });
-        let mut added = Vec::new();
-        for decl in &decls {
-            added.extend(methods(&lc.name, Some("superclass"), lc.methods(), &added, decl, decl.span));
-            class_body_seeds(decl).into_iter().for_each(|write| lc.ran.take(write));
+        // Each with the index of its call and the accessors it defines.
+        let mut decls: Vec<(usize, Decl, Vec<MethodDef>)> = Vec::new();
+        for (index, call) in lc.calls().enumerate() {
+            let Some(decl @ Decl { kind: Kind::ClassAttribute { .. }, .. }) = declaration(call, None) else { continue };
+            let own = lc.methods().chain(decls.iter().flat_map(|(_, _, made)| made));
+            let made = methods(&lc.name, Some("superclass"), own, &[], &decl, decl.span);
+            decls.push((index, decl, made));
         }
+        if decls.is_empty() {
+            continue;
+        }
+        let mut ran: HashMap<usize, Vec<BodyStatement>> = HashMap::default();
         let blocks = app.included_blocks.get(&lc.name);
-        lc.retain_calls(|call| {
-            let ExprNode::Send { recv: None, method, args, block: None, .. } = &*call.node else { return true };
+        for (index, call) in lc.calls().enumerate() {
+            let ExprNode::Send { recv: None, method, args, block: None, .. } = &*call.node else { continue };
             if method.as_str() != "private_class_method" || !blocks.into_iter().flatten().any(|b| b.part.contains(call.span)) {
-                return true;
+                continue;
             }
             let names: Vec<Symbol> = args
                 .iter()
@@ -134,13 +135,20 @@ fn expand_class_bodies(app: &mut App) {
                     _ => None,
                 })
                 .collect();
-            let ours = names.len() == args.len() && names.iter().all(|n| added.iter().any(|m| m.receiver == MethodReceiver::Class && m.name == *n));
-            if ours {
-                make_private(&mut added, &names);
+            let defined = |n: &Symbol| decls.iter().flat_map(|(_, _, made)| made).any(|m| m.receiver == MethodReceiver::Class && m.name == *n);
+            if names.len() == args.len() && names.iter().all(defined) {
+                decls.iter_mut().for_each(|(_, _, made)| make_private(made, &names));
+                ran.insert(index, Vec::new());
             }
-            !ours
-        });
-        lc.add_overridable_methods(added);
+        }
+        for (index, decl, made) in decls {
+            // The default ahead of the accessors: Ruby evaluates it first, so
+            // it can read an inherited method of the name.
+            let writes = class_body_seeds(&decl).into_iter().map(BodyItem::Variable);
+            let run = writes.chain(made.into_iter().map(|method| BodyItem::Method(Box::new(method), None)));
+            ran.insert(index, run.map(|item| BodyStatement { item, at: decl.span.start }).collect());
+        }
+        lc.ran.replace_calls(ran);
     }
 }
 

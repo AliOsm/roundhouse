@@ -791,15 +791,11 @@ pub(crate) fn expand_class_macros(app: &mut App, sources: &[SourceFile], mention
         // A method the expansion added over the class's own `def` (an accessor written after it) replaces it.
         let made: HashSet<(Symbol, MethodReceiver)> = ran_at.values().flatten().filter_map(BodyStatement::method).map(|m| (m.name.clone(), m.receiver)).collect();
         lc.retain_methods(|m| !(m.receiver == MethodReceiver::Class && spent.contains(&m.name)) && !made.contains(&(m.name.clone(), m.receiver)));
-        // A call taken in is replaced by what it ran, or goes. From the last, so that the indices still to do hold.
-        let mut taken: Vec<usize> = consumed.iter().copied().collect();
-        taken.sort_unstable();
-        for index in taken.into_iter().rev() {
-            match ran_at.remove(&index) {
-                Some(ran) => lc.ran.replace_call(index, ran),
-                None => lc.remove_calls(&[index]),
-            }
+        // A call taken in is replaced by what it ran, or goes.
+        for index in consumed {
+            ran_at.entry(index).or_default();
         }
+        lc.ran.replace_calls(ran_at);
     }
     app.library_classes.extend(made_added);
     // On the class itself: the first declaration of it, where its own methods are.

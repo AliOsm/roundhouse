@@ -3469,16 +3469,9 @@ impl Analyzer {
             }
             // The class object's own (`class_state`): what the class body's
             // `@x = …` sets, and its class methods.
-            let class_body: Vec<&Expr> = model
-                .body
-                .iter()
-                .filter_map(|item| match item {
-                    ModelBodyItem::Unknown { expr, .. } if crate::lower::model_to_library::writes_class_ivar(expr) => Some(expr),
-                    _ => None,
-                })
-                .collect();
+            // A model's body is in run order.
             let statements = model.body.iter().filter_map(|item| match item {
-                ModelBodyItem::Unknown { expr, .. } => Some(expr),
+                ModelBodyItem::Unknown { expr, .. } => Some((expr, crate::lower::model_to_library::writes_class_ivar(expr))),
                 _ => None,
             });
             let constants = model.body.iter().filter_map(|item| match item {
@@ -3489,9 +3482,7 @@ impl Analyzer {
                 _ => None,
             });
             let owner = class_state::Owner { name: model.name.0.as_str(), constants: constants.collect() };
-            let statements_ran = crate::class_body::of_model(model);
-            let ran = crate::class_body::RunOrder { file: Some(model.span.file), body: &statements_ran };
-            let class_side = class_state::class_bindings(&owner, ran, methods.iter().copied(), class_body, statements, superclasses.contains(model.name.0.as_str()), app.pins_unresolved_params);
+            let class_side = class_state::class_bindings(&owner, methods.iter().copied(), statements, superclasses.contains(model.name.0.as_str()), app.pins_unresolved_params);
 
             if !flow_ivars.is_empty() || !class_side.is_empty() {
                 // Re-seed ctx with discovered ivars alongside @attributes.
@@ -5292,10 +5283,8 @@ impl Analyzer {
             // Each side's variables (`class_state`): an instance's, as its
             // methods write them, and the class object's.
             let mut flow_ivars = class_state::instance_writes(lc.methods(), app.pins_unresolved_params);
-            let statements = lc.constants().map(|(_, value)| value).chain(lc.ran.variables()).chain(lc.calls());
             let owner = class_state::Owner { name: lc_name.0.as_str(), constants: lc.constants().map(|(name, _)| name).collect() };
-            let ran = crate::class_body::RunOrder { file: None, body: &lc.ran };
-            let class_side_flow = class_state::class_bindings(&owner, ran, lc.methods(), lc.ran.variables(), statements, superclasses.contains(lc_name.0.as_str()), app.pins_unresolved_params);
+            let class_side_flow = class_state::class_bindings(&owner, lc.methods(), lc.ran.expressions(), superclasses.contains(lc_name.0.as_str()), app.pins_unresolved_params);
             if mailer_names.contains(&lc_name) {
                 let mut pending: Vec<ClassId> = lc.cloned_includes();
                 let mut seen: crate::det::HashSet<ClassId> = crate::det::HashSet::default();

@@ -14,6 +14,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::det::HashMap;
 use crate::dialect::{Include, MethodDef, Model, ModelBodyItem};
 use crate::expr::{Expr, ExprNode, LValue, Literal, MacroStep};
 use crate::ident::Symbol;
@@ -196,15 +197,30 @@ impl ClassBody {
         }
     }
 
-    /// `run`, which the call at `index` of [`ClassBody::calls`] made, in place
-    /// of the call. By index, as several calls may be written at one place.
-    pub fn replace_call(&mut self, index: usize, run: Vec<BodyStatement>) {
-        let found = self.0.iter().enumerate().filter(|(_, s)| s.call().is_some()).nth(index);
-        let Some((i, call)) = found.map(|(i, s)| (i, s.span())) else { return };
-        // A call a Concern's block made runs where the block does.
-        let there = self.0[i].at;
-        let moved = |s: BodyStatement| if there == call.start { s } else { BodyStatement { at: there, ..s } };
-        self.0.splice(i..=i, run.into_iter().map(moved));
+    /// Puts what calls ran in place of them: `ran` has it by the call's index
+    /// in [`ClassBody::calls`]. Of a call that ran nothing, the place stays.
+    pub fn replace_calls(&mut self, mut ran: HashMap<usize, Vec<BodyStatement>>) {
+        let mut index = 0;
+        for mut statement in std::mem::take(&mut self.0) {
+            let Some(call) = statement.call().map(|call| call.span) else {
+                self.0.push(statement);
+                continue;
+            };
+            let run = ran.remove(&index);
+            index += 1;
+            match run {
+                None => self.0.push(statement),
+                Some(run) if run.is_empty() => {
+                    statement.item = BodyItem::Dropped { span: call, step: statement.step() };
+                    self.0.push(statement);
+                }
+                Some(run) => {
+                    // A call a Concern's block made runs where the block does.
+                    let there = statement.at;
+                    self.0.extend(run.into_iter().map(|s| if there == call.start { s } else { BodyStatement { at: there, ..s } }));
+                }
+            }
+        }
     }
 
     /// The class's own constants and methods and what a pass dropped, in run
@@ -353,9 +369,9 @@ impl ClassBody {
     }
 
     /// One more constant: in the place the list has for it, else ahead of the
-    /// statement it is written in, which Ruby finishes last, else by its own
-    /// offset. Of two written at one place, the later one added is behind. One
-    /// no source wrote is ahead of the body, whose statements may read it,
+    /// statement it is written in, which Ruby finishes last, else after all
+    /// that ran. Of two written at one place, the later one added is behind.
+    /// One no source wrote is ahead of the body, whose statements may read it,
     /// behind those already there.
     pub fn add_constant(&mut self, name: Symbol, value: Expr) {
         self.place_constant(BodyItem::Constant((name, value)));
@@ -383,7 +399,9 @@ impl ClassBody {
                 let at = self.0[around].at;
                 self.0.insert(around, BodyStatement { item, at });
             }
-            None => self.insert([BodyStatement { item, at: step.map_or(span.start, |step| step.at.start) }]),
+            // The walk of the file, not of the body, found it: above the class or below.
+            None if matches!(item, BodyItem::TopLevelConstant(_)) => self.insert([BodyStatement { item, at: span.start }]),
+            None => self.0.push(BodyStatement { item, at: step.map_or(span.start, |step| step.at.start) }),
         }
     }
 
@@ -449,6 +467,16 @@ impl ClassBody {
         })
     }
 
+    /// The value of each constant, the writes and the calls, in run order,
+    /// each with whether it is a write to a class variable.
+    pub fn expressions(&self) -> impl Iterator<Item = (&Expr, bool)> {
+        self.0.iter().filter_map(|s| match &s.item {
+            BodyItem::Variable(write) => Some((write, true)),
+            BodyItem::Call(expr) | BodyItem::Constant((_, expr)) | BodyItem::TopLevelConstant((_, expr)) => Some((expr, false)),
+            _ => None,
+        })
+    }
+
     /// The writes and calls, in run order: what the list itself holds.
     pub fn held(&self) -> impl Iterator<Item = &Expr> {
         self.0.iter().filter_map(|s| match &s.item {
@@ -501,8 +529,7 @@ impl ClassBody {
     }
 
     /// A call a pass makes: after the statement it is written in or came
-    /// from, else after what ran by its own offset. A generated one is after
-    /// all that ran.
+    /// from, else after all that ran.
     pub fn add_call(&mut self, call: Expr) {
         let (span, step) = (call.span, call.cold().macro_step);
         if span.is_synthetic() {
@@ -517,7 +544,7 @@ impl ClassBody {
             }
             None => {
                 let at = step.map_or(span.start, |step| step.at.start);
-                self.insert([BodyStatement { item: BodyItem::Call(call), at }]);
+                self.0.push(BodyStatement { item: BodyItem::Call(call), at });
             }
         }
     }
@@ -684,8 +711,8 @@ impl ClassBody {
     }
 
     /// Takes in a write, in the place the list has for it: that of the
-    /// statement it is or came from, else its own offset. A generated one is
-    /// ahead of the body.
+    /// statement it is or came from, else after all that ran. A generated one
+    /// is ahead of the body.
     pub fn take(&mut self, write: Expr) {
         let step = write.cold().macro_step;
         if write.span.is_synthetic() {
@@ -703,9 +730,14 @@ impl ClassBody {
             }
             None => {
                 let at = step.map_or(write.span.start, |step| step.at.start);
-                self.insert([BodyStatement { item: BodyItem::Variable(write), at }]);
+                self.0.push(BodyStatement { item: BodyItem::Variable(write), at });
             }
         }
+    }
+
+    /// Writes that run ahead of the body.
+    pub fn start_with(&mut self, writes: impl IntoIterator<Item = Expr>) {
+        self.0.splice(0..0, writes.into_iter().map(|write| BodyStatement { item: BodyItem::Variable(write), at: 0 }));
     }
 
     /// The statement that is, or most closely holds, `span`.
@@ -811,6 +843,14 @@ impl<'a> RunOrder<'a> {
         })
     }
 
+    /// The calls the class body makes, each where it runs.
+    pub fn calls(&self) -> impl Iterator<Item = (BodyPlace, &'a Expr)> + use<'a> {
+        self.body.0.iter().enumerate().filter_map(|(index, s)| {
+            let call = s.call()?;
+            Some((BodyPlace { index, listed: true, start: call.span.start }, call))
+        })
+    }
+
     /// The class's constants, each where it runs.
     pub fn constants(&self) -> impl Iterator<Item = (BodyPlace, &'a (Symbol, Expr))> + use<'a> {
         self.body.0.iter().enumerate().filter_map(|(index, s)| {
@@ -831,9 +871,18 @@ impl<'a> RunOrder<'a> {
         Some(BodyPlace { index, listed: true, start: method.name_span.start })
     }
 
-    /// Where the class defines `method`, an entry of this list.
+    /// Where the class defines `method`, an entry of this list. By the entry
+    /// too when a write has its span: one declaration made both, the writes first.
     pub fn place_of_method(&self, method: &MethodDef) -> BodyPlace {
-        self.place_in_macro(method).unwrap_or_else(|| self.place(method.name_span))
+        self.place_in_macro(method).unwrap_or_else(|| {
+            let place = self.place(method.name_span);
+            let statements = &self.body.0;
+            if !place.listed || statements[place.index].write().is_none_or(|write| write.span != method.name_span) {
+                return place;
+            }
+            let entry = statements.iter().position(|s| s.method().is_some_and(|m| std::ptr::eq(m, method)));
+            entry.map_or(place, |index| BodyPlace { index, ..place })
+        })
     }
 
     /// Where the item `span` names runs.
@@ -842,22 +891,6 @@ impl<'a> RunOrder<'a> {
             let foreign = self.file.is_some_and(|file| span.file != file);
             self.place_at(if foreign { 0 } else { span.start })
         })
-    }
-
-    /// The same for a statement, which a macro's call may have run.
-    pub fn place_of(&self, statement: &Expr) -> BodyPlace {
-        let statement = statement_of(statement);
-        match statement.cold().macro_step {
-            Some(step) => self.find(statement.span, Some(step)).unwrap_or_else(|| self.place(step.at)),
-            None => self.place(statement.span),
-        }
-    }
-
-    /// Whether `a` runs no later than `b`; none when the list has not both,
-    /// and two files wrote them.
-    pub fn runs_by(&self, a: &Expr, b: &Expr) -> Option<bool> {
-        let (first, second) = (self.place_of(a), self.place_of(b));
-        ((first.listed && second.listed) || a.span.file == b.span.file).then(|| first <= second)
     }
 
     /// Where the class's own statement at `offset` runs; with none there,
