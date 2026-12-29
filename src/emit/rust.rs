@@ -2632,7 +2632,8 @@ fn collect_global_class_methods(
     for class in model_lcs.iter().chain(runtime_lcs).filter(|lc| lc.class_params().is_some()) {
         let name = class.name.0.as_str().rsplit("::").next().unwrap();
         let mut info = ctx::GenericClass::default();
-        let mut occupied: crate::det::HashSet<String> = out[name].keys().cloned().collect();
+        let mut occupied: crate::det::HashSet<String> = class.methods.iter()
+            .map(|m| expr::sanitize_ident(m.name.as_str())).collect();
         for method in &class.methods {
             let key = method.name.as_str();
             if method.receiver == crate::dialect::MethodReceiver::Instance {
@@ -2642,7 +2643,7 @@ fn collect_global_class_methods(
                     info.results.insert(key.to_owned(), sig.ret.clone());
                 }
             } else if out_instance[name].contains(key) {
-                let mut alias = format!("class_{key}");
+                let mut alias = expr::sanitize_ident(&format!("class_{key}"));
                 while occupied.contains(&alias) { alias.push('_'); }
                 occupied.insert(alias.clone());
                 info.aliases.insert(key.to_owned(), alias);

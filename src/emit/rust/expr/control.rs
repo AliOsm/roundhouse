@@ -281,7 +281,7 @@ pub(super) fn emit_seq(exprs: &[Expr]) -> String {
             // but `let mut x = OPT` in Rust still types as `Option<T>`
             // — the let-else form hands Rust the same narrowing.
             if i + 1 <= last {
-                if let Some((name, rendered)) = try_fuse_let_else(&exprs[i], &exprs[i + 1]) {
+                if let Some((name, rendered)) = try_fuse_let_else(&exprs[i], &exprs[i + 1], &exprs[i + 2..]) {
                     mark_rebound_var(&name);
                     lines.push(format!("{rendered};"));
                     i += 2;
@@ -292,7 +292,7 @@ pub(super) fn emit_seq(exprs: &[Expr]) -> String {
             // `if x.nil? { return Y }` where `x` is a Var. Rewrite to
             // `let Some(x) = x else { return Y; };` — rebinds `x` to
             // the unwrapped value.
-            if let Some((name, rendered)) = try_emit_param_guard_unwrap(&exprs[i]) {
+            if let Some((name, rendered)) = try_emit_param_guard_unwrap(&exprs[i], &exprs[i + 1..]) {
                 mark_rebound_var(&name);
                 lines.push(format!("{rendered};"));
                 i += 1;
@@ -784,7 +784,29 @@ pub(in crate::emit::rust) fn owned_literal(branch: &Expr, text: String) -> Strin
     }
 }
 
-fn try_emit_param_guard_unwrap(guard: &Expr) -> Option<(String, String)> {
+// The let-else optimization would shadow mutable Option storage with an
+// immutable binding. Keep the guard and narrow reads at their use sites
+// when a later write still needs the original slot, including in loops.
+fn written_after_guard(name: &crate::ident::Symbol, slot: &Expr, rest: &[Expr]) -> bool {
+    if super::param_ty(name.as_str()).is_none() { return false; }
+    let mut counts = crate::det::HashMap::default();
+    for expr in rest {
+        // Only a replacement of a different type needs a fresh binding.
+        // A concrete write to Option<T> may be followed by a nullable one.
+        if let ExprNode::Assign { target: LValue::Var { name: dest, .. }, value } = &*expr.node
+            && dest == name && !super::is_declared_var(name.as_str())
+            && let (Some(storage), Some(rhs)) = (&slot.ty, &value.ty)
+            && storage != rhs && !super::util::is_option_of(storage, rhs) && !matches!(rhs, crate::ty::Ty::Nil)
+        {
+            return false;
+        }
+        super::collect_var_assign_counts(expr, &mut counts);
+        if counts.contains_key(name.as_str()) { return true; }
+    }
+    false
+}
+
+fn try_emit_param_guard_unwrap(guard: &Expr, rest: &[Expr]) -> Option<(String, String)> {
     use crate::ty::Ty;
     let ExprNode::If { cond, then_branch, else_branch } = &*guard.node else {
         return None;
@@ -808,7 +830,7 @@ fn try_emit_param_guard_unwrap(guard: &Expr) -> Option<(String, String)> {
         &*else_branch.node,
         ExprNode::Lit { value: Literal::Nil }
     );
-    if !then_diverges || !else_is_nil {
+    if !then_diverges || !else_is_nil || written_after_guard(var_name, cond_recv, rest) {
         return None;
     }
     let diverge_s = emit_expr_tail(then_branch);
@@ -824,7 +846,7 @@ fn try_emit_param_guard_unwrap(guard: &Expr) -> Option<(String, String)> {
 ///   return ... if x.nil?
 /// (or `raise ... if x.nil?`). Emit as
 ///   let Some(x) = <opt> else { <then-branch> };
-fn try_fuse_let_else(assign: &Expr, guard: &Expr) -> Option<(String, String)> {
+fn try_fuse_let_else(assign: &Expr, guard: &Expr, rest: &[Expr]) -> Option<(String, String)> {
     use crate::ty::Ty;
     let ExprNode::Assign { target, value } = &*assign.node else {
         return None;
@@ -859,7 +881,7 @@ fn try_fuse_let_else(assign: &Expr, guard: &Expr) -> Option<(String, String)> {
         &*else_branch.node,
         ExprNode::Lit { value: Literal::Nil }
     );
-    if !then_diverges || !else_is_nil {
+    if !then_diverges || !else_is_nil || written_after_guard(assign_name, value, rest) {
         return None;
     }
     let value_s = emit_expr(value);

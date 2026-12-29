@@ -139,7 +139,28 @@ pub fn emit_library_class(class: &LibraryClass) -> Result<String, String> {
     } else {
         Vec::new()
     };
-    let class = &*class.for_typed_emit()?;
+    let mut prepared = class.for_typed_emit()?;
+    // The usual string ownership pass runs before lowering introduces
+    // mutable parameter bindings. Color the new bindings and their writes
+    // together, including both arms of a conditional RHS.
+    if class.class_params().is_some() {
+        use super::decide::str_color;
+        let registry = str_color::build_registry_from_methods(&prepared.methods);
+        for index in 0..prepared.methods.len() {
+            let method = &prepared.methods[index];
+            let ExprNode::Seq { exprs } = &*method.body.node else { continue };
+            let strings: crate::det::HashSet<_> = exprs.iter().filter_map(|expr| {
+                let ExprNode::Assign { target: LValue::Var { name, .. }, value } = &*expr.node else { return None };
+                // An explicit s = t can take the place of the synthetic s = s.
+                (matches!(value.ty, Some(Ty::Str)) && method.params.iter().any(|p| p.name == *name))
+                    .then(|| name.clone())
+            }).collect();
+            if !strings.is_empty() {
+                str_color::color_method_with_owned_locals(&mut prepared.to_mut().methods[index], &registry, strings);
+            }
+        }
+    }
+    let class = &*prepared;
     // Not for a class: a bare constant in a module body is the module's own nested class, the shape runtime modules raise
     super::expr::set_current_ruby_class_name(if class.is_module { class.name.0.as_str() } else { "" });
     // Strip the namespace prefix (`ActiveSupport::HashWithIndifferentAccess`
@@ -765,7 +786,9 @@ fn constructor_helpers(class: &LibraryClass) -> Result<crate::det::HashMap<Strin
         .map(|m| (m.name.as_str(), m)).collect();
     let mut helpers = HashMap::default();
     let Some(init) = methods.get("initialize") else { return Ok(helpers) };
-    let mut occupied: HashSet<_> = class.methods.iter().map(|m| m.name.as_str().to_owned()).collect();
+    // Alias collisions happen after Ruby suffixes become Rust identifiers.
+    let mut occupied: HashSet<_> = class.methods.iter()
+        .map(|m| super::expr::sanitize_ident(m.name.as_str())).collect();
     let mut queue = Vec::new();
     collect(&init.body, &mut queue);
     while let Some(key) = queue.pop() {
@@ -774,7 +797,7 @@ fn constructor_helpers(class: &LibraryClass) -> Result<crate::det::HashMap<Strin
         if key == "initialize" || collect(&method.body, &mut queue) {
             return Err(format!("{}#initialize calls {key} before its instance is available", class.name.0.as_str()));
         }
-        let mut alias = format!("__rh_constructor_{key}");
+        let mut alias = super::expr::sanitize_ident(&format!("__rh_constructor_{key}"));
         while !occupied.insert(alias.clone()) { alias.push('_'); }
         helpers.insert(key, alias);
     }

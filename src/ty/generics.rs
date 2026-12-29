@@ -17,6 +17,14 @@ impl crate::dialect::MethodDef {
             || self.name.as_str() == "initialize")
             && let Ty::Fn(function) = &mut sig
         {
+            // The RBS parser preserves the spelling of (T | nil)? for
+            // round trips. Its executable signature has just one nil.
+            for ty in std::iter::once(&mut function.ret).chain(function.params.iter_mut().map(|p| &mut p.ty)) {
+                let (value, layers) = ty.collapse_nilable();
+                if layers != 0 && value.contains_class_param() {
+                    *ty = value.clone().into();
+                }
+            }
             for (i, param) in self.params.iter().enumerate() {
                 if (param.keyword || param.from_keyword)
                     && function

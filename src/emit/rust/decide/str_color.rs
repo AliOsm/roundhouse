@@ -304,6 +304,16 @@ pub fn color_classes(classes: &mut [LibraryClass], registry: &CallableRegistry) 
 /// literals (`def name; "x"; end` shape) the same as an explicit
 /// `Return { value: lit }`.
 pub fn color_method(method: &mut MethodDef, registry: &CallableRegistry) -> usize {
+    color_method_with_owned_locals(method, registry, Default::default())
+}
+
+/// A mutable local shadowing a borrowed parameter needs the same
+/// ownership on its initializer and every subsequent assignment arm.
+pub(in crate::emit::rust) fn color_method_with_owned_locals(
+    method: &mut MethodDef,
+    registry: &CallableRegistry,
+    owned_init_vars: crate::det::HashSet<Symbol>,
+) -> usize {
     let return_color = registry
         .sig_for_method(&method.name)
         .and_then(|s| s.return_str_color);
@@ -311,7 +321,7 @@ pub fn color_method(method: &mut MethodDef, registry: &CallableRegistry) -> usiz
         registry,
         return_color,
         owned_str_locals: crate::det::HashSet::default(),
-        owned_init_vars: crate::det::HashSet::default(),
+        owned_init_vars,
     };
     let expect = return_color.map_or(ParentExpect::None, ParentExpect::Color);
     walk(&mut method.body, expect, &mut ctx)

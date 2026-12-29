@@ -302,39 +302,56 @@ impl LibraryClass {
             e.node.for_each_child(&mut |child| found |= class_storage(child));
             found
         }
-        if self.class_params().is_some()
+        let generic = self.class_params().is_some();
+        if generic
             && let Some(m) = self.methods.iter().find(|m| m.receiver == MethodReceiver::Class && class_storage(&m.body))
         {
             return Err(format!("{}.{} uses a class instance variable in a generic class", self.name.0, m.name));
         }
-        // Only descend into statements in the same scope. A block parameter
-        // with the same spelling does not reassign the method argument.
-        fn branch_write(e: &Expr, name: &Symbol, ty: &Ty) -> Option<VarId> {
+        // A conditional write binds the method parameter, even inside a
+        // loop or a rescue arm. Do not cross block or local binding scopes.
+        fn branch_write(e: &Expr, name: &Symbol, ty: &Ty, nested: bool, mut shadowed: bool) -> Option<VarId> {
             match &*e.node {
-                ExprNode::Assign { target: crate::expr::LValue::Var { name: dest, id }, value }
-                    if dest == name && value.ty.as_ref().is_some_and(|t| t == ty || t == ty.peel_nilable()) => Some(*id),
-                ExprNode::Seq { exprs } => exprs.iter().find_map(|e| branch_write(e, name, ty)),
-                ExprNode::If { then_branch, else_branch, .. } => branch_write(then_branch, name, ty)
-                    .or_else(|| branch_write(else_branch, name, ty)),
-                _ => None,
+                ExprNode::Seq { exprs } if !nested => {
+                    for stmt in exprs {
+                        // Read the RHS before the assignment replaces the parameter.
+                        if let Some(id) = branch_write(stmt, name, ty, false, shadowed) { return Some(id); }
+                        // A concrete reset needs no nullable storage unless a
+                        // subsequent branch writes the full parameter type.
+                        shadowed |= matches!(&*stmt.node,
+                            ExprNode::Assign { target: crate::expr::LValue::Var { name: dest, .. }, .. } if dest == name);
+                    }
+                    return None;
+                }
+                ExprNode::Lambda { .. } | ExprNode::Let { .. } => return None,
+                ExprNode::Assign { target: crate::expr::LValue::Var { name: dest, id }, .. }
+                    if dest == name && nested
+                        && e.ty.as_ref().is_some_and(|t| t == ty || (!shadowed && t == ty.peel_nilable())) => return Some(*id),
+                // Compound updates read the old binding even at method scope.
+                // A nil guard narrows the parameter without declaring a local.
+                ExprNode::OpAssign { target: crate::expr::LValue::Var { name: dest, id }, .. }
+                    if !shadowed && dest == name
+                        && e.ty.as_ref().is_some_and(|t| t == ty || t == ty.peel_nilable()) => return Some(*id),
+                _ => {}
             }
+            let nested = nested || matches!(&*e.node,
+                ExprNode::If { .. } | ExprNode::While { .. } | ExprNode::Case { .. }
+                | ExprNode::BeginRescue { .. } | ExprNode::RescueModifier { .. });
+            let mut found = None;
+            e.node.for_each_child(&mut |child| {
+                if found.is_none() { found = branch_write(child, name, ty, nested, shadowed); }
+            });
+            found
         }
         let mut class = self.resolve_factories(&|_| false);
         // Keep the destination type on a generic lookup or literal passed
         // through a final local. Preserve earlier statements and their effects.
         for (index, method) in self.methods.iter().enumerate() {
-            // A parameter reassigned in a branch must outlive the branch.
-            // Seed a mutable local from the argument before either arm runs.
-            if let Some(Ty::Fn(sig)) = &method.signature {
-                let statements = match &*method.body.node {
-                    ExprNode::Seq { exprs } => exprs.as_slice(),
-                    _ => std::slice::from_ref(&method.body),
-                };
+            // A method on a generic class may use only concrete parameters.
+            // Its loop controls still have to survive each iteration.
+            if generic && let Some(Ty::Fn(sig)) = &method.signature {
                 for (param, formal) in method.params.iter().zip(&sig.params) {
-                    if !formal.ty.contains_class_param() { continue; }
-                    // A read after a nested if can still be inside the outer arm.
-                    let Some(id) = statements.iter().filter(|e| matches!(&*e.node, ExprNode::If { .. }))
-                        .find_map(|e| branch_write(e, &param.name, &formal.ty)) else { continue };
+                    let Some(id) = branch_write(&method.body, &param.name, &formal.ty, false, false) else { continue };
                     let body = &mut class.to_mut().methods[index].body;
                     let name = param.name.clone();
                     let target = crate::expr::LValue::Var { id, name: name.clone() };

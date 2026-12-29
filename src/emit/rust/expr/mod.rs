@@ -137,7 +137,13 @@ pub(super) fn narrowed_param_read(
     narrowed_ty: Option<&crate::ty::Ty>,
 ) -> Option<String> {
     let narrowed = narrowed_ty?;
-    let declared = var_decl_ty(name)?;
+    // A local shadow may replace a nullable parameter with a concrete
+    // value, or hold a different Option. Narrow the actual Rust binding.
+    let declared = if is_declared_var(name) {
+        local_var_ty(name).or_else(|| param_ty(name))?
+    } else {
+        var_decl_ty(name)?
+    };
     if is_option_of(&declared, narrowed) && !is_rebound_var(name) {
         return Some(format!("{}.clone().unwrap()", util::escape_rust_keyword(name)));
     }
@@ -1336,6 +1342,19 @@ fn emit_expr_inner(e: &Expr) -> String {
         // whole statement, so every `i += 1` loop counter in a
         // transpiled runtime body never advanced.
         ExprNode::OpAssign { target, op, value } => {
+            // Rust requires both sides of a floating-point update to agree.
+            if let LValue::Var { name, .. } = target
+                && matches!(e.ty, Some(crate::ty::Ty::Float))
+                && matches!(value.ty, Some(crate::ty::Ty::Int))
+                && let Some(binary @ ("+" | "-" | "*" | "/")) = op.binary_op()
+            {
+                // A guard may narrow an Option in place or bind a plain
+                // Float. Use the normal local read and write-back for both.
+                let lhs = narrowed_param_read(name.as_str(), e.ty.as_ref())
+                    .unwrap_or_else(|| util::escape_rust_keyword(name.as_str()));
+                let rhs = format!("{lhs} {binary} ({}) as f64", emit_expr(value));
+                return assign::emit_rendered_assign(target, e, rhs);
+            }
             emit_expr(&crate::expr::desugar_op_assign(target, *op, value, e.span))
         }
         ExprNode::Return { value } => emit_return(value),

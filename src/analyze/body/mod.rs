@@ -5955,9 +5955,17 @@ impl<'a> BodyTyper<'a> {
                 // Exprs + walk value. Short-circuit-aware type
                 // narrowing (suppressing the union-widen on `||=` when
                 // the target is already non-Option) is a follow-on;
-                // for now the analyzer treats the result as the value
-                // expression's type, which matches naive desugar.
+                // most operators still use the right operand as a fallback.
                 let value_ty = self.analyze_expr(value, ctx);
+                // A Float counter remains Float after e.g. n -= 1. Its
+                // binding must survive the loop even with an Integer step.
+                if let LValue::Var { name, .. } = &*target
+                    && matches!(value_ty, Ty::Int)
+                    && matches!(op.binary_op(), Some("+" | "-" | "*" | "/"))
+                    && matches!(ctx.local_bindings.get(name), Some(Ty::Float))
+                {
+                    return Ty::Float;
+                }
                 // `@x ||= {}` answers `@x` whenever it is set, so it is the
                 // slot's container, as `x || {}` is (the BoolOp arm): a
                 // memoizing reader `def _kinds = @kinds ||= {}` reads the

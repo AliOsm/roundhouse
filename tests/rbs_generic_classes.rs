@@ -221,6 +221,133 @@ end
 class Slots
   def initialize(x); @x=x; @items=[x]; @labels={"x"=>x}; @marker=0; end
   def marker; @marker; end
+  def loop_choice(x,y,flag)
+    while flag
+      x=y
+      flag=false
+    end
+    x
+  end
+  def temporary(x,flag)
+    if flag; x=0; x+=1; @marker=x; end
+    @x
+  end
+  def repeat_choice(x,y,n)
+    while n > 0
+      n -= 1
+      x=y
+    end
+    x
+  end
+  def decrement(x,n); n -= 1; n; end
+  def step(n); n -= 1; n; end
+  def reset_step(n,flag)
+    n=0.0
+    if flag; n=2.0; end
+    n -= 1
+    n
+  end
+  def suffix(x,s); s += "x"; s; end
+  def copy_suffix(x,s,t); s = t; s += "x"; s; end
+  def change_count(n,other); n=other; return 0 if n.nil?; n+=1; n; end
+  def shift_count(n,other,flag)
+    return nil if n.nil?
+    n = n + 1
+    if flag; n = other; end
+    n
+  end
+  def twice(n,other,x)
+    n = other
+    return 0 if n.nil?
+    saved = n
+    n = x
+    return saved if n.nil?
+    n += 1
+    n
+  end
+  def replace_present(n,other)
+    return 0 if n.nil?
+    n = other
+    n.nil? ? 0 : n
+  end
+  def delayed_guard(n,other)
+    n = other
+    fallback = 0
+    return fallback if n.nil?
+    n = n + 1
+    n
+  end
+  def change_counter(n,other)
+    n = other
+    return 0.0 if n.nil?
+    while n > 0.0
+      n -= 1
+    end
+    n
+  end
+  def replace_count(n,other)
+    fallback = n
+    n = other
+    return fallback if n.nil?
+    n += 1
+    n
+  end
+  def increment_present(x,n); return 0 if n.nil?; n += 1; n; end
+  def decrement_present(n)
+    if n.nil?; nil; else; n -= 1; end
+    n
+  end
+  def guarded_step(n); return 0.0 if n.nil?; n -= 1; n; end
+  def guarded_countdown(n,once)
+    return 0.0 if n.nil?
+    if once
+      n -= 1
+    else
+      while n > 0.0
+        n -= 1
+      end
+    end
+    n
+  end
+  def guarded_choice(x,y,n)
+    return x if n.nil?
+    while n > 0.0
+      n -= 1
+      x = y
+    end
+    x
+  end
+  def select_length(x,s,t,flag)
+    if x.nil?; s = flag ? s : t; end
+    s.length
+  end
+  def after_reset(x,n,other)
+    n = n.nil? ? 0 : n
+    if x.nil?; n = other; end
+    n
+  end
+  def float_choice(x,y,n)
+    while n > 0.0
+      n -= 1
+      x=y
+    end
+    x
+  end
+  def case_choice(x,y,z,flag)
+    case flag
+    when true then x=y
+    else x=z
+    end
+    x
+  end
+  def rescue_choice(x,y,z,flag)
+    begin
+      x=y if flag
+    rescue
+      x=z
+    end
+    x
+  end
   def nested_choice(x,y,outer,inner)
     if outer
       if inner; x=y; @marker=9; end
@@ -305,6 +432,31 @@ class Slots[T]
   def initialize: (T x) -> void
   def items: () -> Array[T?]
   def marker: () -> Integer
+  def loop_choice: (T x, T y, bool flag) -> T
+  def temporary: (T x, bool flag) -> T
+  def repeat_choice: (T x, T y, Integer n) -> T
+  def decrement: (T x, Float n) -> Float
+  def step: (Float n) -> Float
+  def reset_step: (Float? n, bool flag) -> Float
+  def suffix: (T x, String s) -> String
+  def copy_suffix: (T x, String s, String t) -> String
+  def change_count: (Float? n, Integer? other) -> Integer
+  def shift_count: (Integer? n, Integer? other, bool flag) -> Integer?
+  def twice: (Integer? n, Integer? other, Integer? x) -> Integer
+  def replace_present: (Integer? n, Integer? other) -> Integer
+  def delayed_guard: (Integer? n, Integer? other) -> Integer
+  def change_counter: (Integer? n, Float? other) -> Float
+  def replace_count: (Integer n, Integer? other) -> Integer
+  def increment_present: (T x, Integer? n) -> Integer
+  def decrement_present: (Float? n) -> Float?
+  def guarded_step: (Float? n) -> Float
+  def guarded_countdown: (Float? n, bool once) -> Float
+  def guarded_choice: (T x, T y, Float? n) -> T
+  def select_length: (T? x, String s, String t, bool flag) -> Integer
+  def after_reset: (T? x, Integer? n, Integer? other) -> Integer?
+  def float_choice: (T x, T y, Float n) -> T
+  def case_choice: (T x, T y, T z, bool flag) -> T
+  def rescue_choice: (T x, T y, T z, bool flag) -> T
   def nested_choice: (T x, T y, bool outer, bool inner) -> Array[T]
   def choose: (T x, T y, bool flag) -> Array[T]
   def branch_values: (T x, T y, T z, bool flag) -> Array[T]
@@ -341,12 +493,12 @@ class ForwardBox[T]
   def self.wrap: (Table[Integer?] t, String k) -> ForwardBox[Integer]
   def self.read_or: (String k) -> Integer
   def or_else: (T d) -> T
-  def put: (T? v) -> void
+  def put: ((T | nil)? v) -> void
   def put_present: (T? v) -> void
   def put_branch: (T? v, T? other) -> T?
   def self.make: (Integer item) -> instance
-  def initialize: (T? x) -> void
-  def value: () -> T?
+  def initialize: ((T | nil)? x) -> void
+  def value: () -> (T | nil)?
 end
 class NestedReader[T]
   def initialize: (Labels[Box[T]] labels) -> void
@@ -432,6 +584,7 @@ fn app_calls(target: roundhouse::project::BuildTarget) -> String {
             ruby += "
  def merge(extra); extra; end
  def read(key); @item[key]; end
+ def nested_read(key); @item[key]; end
  def echo(item); item; end
  def self.merge; 7; end
  def self.other; 8; end
@@ -444,6 +597,7 @@ fn app_calls(target: roundhouse::project::BuildTarget) -> String {
             rbs += "
  def merge: (Hash[String,T] extra) -> Hash[String,T]
  def read: (String key) -> T?
+ def nested_read: (String key) -> (T | nil)?
  def echo: (T item) -> T
  def self.merge: () -> Integer
  def self.other: () -> Integer
@@ -509,6 +663,8 @@ fn app_calls(target: roundhouse::project::BuildTarget) -> String {
         r#"
 class Article < ActiveRecord::Base
   def self.probe_factory; Twin.make(item: 42).item; end
+  def self.probe_nested_read; IndexBox.new({"a" => 42}).nested_read("a"); end
+  def self.probe_nested_optional; IndexBox.new({"a" => 42, "b" => nil}).nested_read("b"); end
   def self.probe_direct_read; IndexBox.new({"a" => 42, "b" => nil}).read("a"); end
   def self.probe_read_list; [IndexBox.new({"a" => 42, "b" => nil}).read("a")]; end
   def self.probe_local_read
@@ -697,6 +853,16 @@ end
     rs.push_str(&rust::emit_library_classes(&factory).unwrap());
     let helpers = parse_library_with_rbs(
         br#"
+class Shadowed
+  def initialize(item); @item=item; end
+  def width(n,other)
+    fallback = n.nil? ? 0 : n
+    n = other
+    return fallback if n.nil?
+    n = n.to_s
+    n.length
+  end
+end
 class NestedIndex
   def initialize(key, payload); @inner=Keyed.new(key); @payload=payload; end
   def read(key); @inner.read(key); end
@@ -708,8 +874,9 @@ end
 class Cleaner
   def initialize(item); @seed = 1; @item = pick(@seed, self.normalize(item)); end
   def pick(seed, item); item; end
-  def normalize(item); finish(item); end
-  def finish(item); item; end
+  def normalize(item); finish?(item); end
+  def __rh_constructor_finish_pred; 12; end
+  def finish?(item); item; end
   def item; @item; end
   def foo; 1; end
   def foo_; 2; end
@@ -729,6 +896,10 @@ class Deferred
 end
 "#,
         r#"
+class Shadowed[T]
+  def initialize: (T item) -> void
+  def width: (Integer? n, Integer? other) -> Integer
+end
 class NestedIndex[K,V]
   def initialize: (K key, V payload) -> void
   def read: (K key) -> Integer?
@@ -741,7 +912,8 @@ class Cleaner[T]
   def initialize: (T item) -> void
   def pick: (Integer seed, T item) -> T
   def normalize: (T item) -> T
-  def finish: (T item) -> T
+  def finish?: (T item) -> T
+  def __rh_constructor_finish_pred: () -> Integer
   def item: () -> T
   def foo: () -> Integer
   def foo_: () -> Integer
@@ -773,12 +945,19 @@ end
         r#"
 #[derive(Clone)]
 struct Article { id: i64 }
+mod errors_ext;
 fn main() {
     for (flag, expected) in [(true, "y"), (false, "z")] {
         let mut slots = Slots::new("x".to_owned());
+        let selected = if flag { "y" } else { "x" };
+        assert_eq!(slots.loop_choice("x".into(), "y".into(), flag), selected);
+        assert_eq!(slots.case_choice("x".into(), "y".into(), "z".into(), flag), expected);
+        assert_eq!(slots.rescue_choice("x".into(), "y".into(), "z".into(), flag), selected);
         assert_eq!(slots.marker(), 0);
         assert_eq!(slots.branch_values("x".into(), "y".into(), "z".into(), flag), vec![expected]);
         assert_eq!(slots.marker(), 9);
+        assert_eq!(slots.temporary("unused".into(), flag), "x");
+        assert_eq!(slots.marker(), if flag { 1 } else { 9 });
         let mut probe = Slots::new(0_i64);
         assert_eq!(probe.choose(1, 2, flag), vec![if flag { 2 } else { 1 }]);
         assert_eq!(probe.marker(), if flag { 9 } else { 0 });
@@ -803,6 +982,8 @@ fn main() {
     assert_eq!(stored.items, vec![Some(Some(42))]);
     assert_eq!(stored.labels["x"], Some(Some(42)));
     assert_eq!(probe_read_list(), vec![Some(42_i64)]);
+    assert_eq!(probe_nested_read(), Some(42_i64));
+    assert_eq!(probe_nested_optional(), None::<i64>);
     assert_eq!(probe_direct_read(), Some(42_i64));
     assert_eq!(probe_local_read(), None::<i64>);
     let slots = Slots::new("x".to_owned());
@@ -822,6 +1003,49 @@ fn main() {
         assert_eq!(ForwardBox::read_or(key), expected.unwrap_or(0));
     }
     assert_eq!(Table::unwrap(Table::new(Default::default())), Some(42));
+    assert_eq!(slots.repeat_choice("x".into(), "y".into(), 2), "y");
+    assert_eq!(slots.decrement("x".into(), 2.5), 1.5);
+    assert_eq!(slots.step(2.5), 1.5);
+    assert_eq!(slots.reset_step(None, false), -1.0);
+    assert_eq!(slots.reset_step(Some(5.0), true), 1.0);
+    assert_eq!(slots.suffix("x".into(), "abc"), "abcx");
+    assert_eq!(slots.copy_suffix("x".into(), "abc", "def"), "defx");
+    assert_eq!(Shadowed::new(0).width(Some(4), None), 4);
+    assert_eq!(Shadowed::new(0).width(None, Some(123)), 3);
+    assert_eq!(slots.change_count(Some(1.5), None), 0);
+    assert_eq!(slots.change_count(None, Some(3)), 4);
+    assert_eq!(slots.shift_count(None, Some(2), true), None);
+    assert_eq!(slots.shift_count(Some(4), None, true), None);
+    assert_eq!(slots.shift_count(Some(4), None, false), Some(5));
+    assert_eq!(slots.twice(None, Some(3), None), 3);
+    assert_eq!(slots.twice(None, Some(3), Some(5)), 6);
+    assert_eq!(slots.replace_present(Some(4), None), 0);
+    assert_eq!(slots.replace_present(Some(4), Some(3)), 3);
+    assert_eq!(slots.delayed_guard(Some(4), None), 0);
+    assert_eq!(slots.delayed_guard(None, Some(3)), 4);
+    assert_eq!(slots.change_counter(Some(4), None), 0.0);
+    assert_eq!(slots.change_counter(None, Some(2.5)), -0.5);
+    assert_eq!(slots.replace_count(4, None), 4);
+    assert_eq!(slots.replace_count(4, Some(8)), 9);
+    assert_eq!(slots.increment_present("x".into(), None), 0);
+    assert_eq!(slots.increment_present("x".into(), Some(9)), 10);
+    assert_eq!(slots.decrement_present(None), None);
+    assert_eq!(slots.decrement_present(Some(2.5)), Some(1.5));
+    assert_eq!(slots.guarded_step(None), 0.0);
+    assert_eq!(slots.guarded_step(Some(2.5)), 1.5);
+    assert_eq!(slots.guarded_countdown(None, true), 0.0);
+    assert_eq!(slots.guarded_countdown(Some(2.5), true), 1.5);
+    assert_eq!(slots.guarded_countdown(Some(2.5), false), -0.5);
+    assert_eq!(slots.guarded_choice("x".into(), "y".into(), None), "x");
+    assert_eq!(slots.guarded_choice("x".into(), "y".into(), Some(2.5)), "y");
+    assert_eq!(slots.select_length(None, "aa", "b", true), 2);
+    assert_eq!(slots.select_length(None, "aa", "b", false), 1);
+    assert_eq!(slots.select_length(Some("x".into()), "aa", "b", false), 2);
+    assert_eq!(slots.after_reset(None, Some(1), None), None);
+    assert_eq!(slots.after_reset(None, None, Some(2)), Some(2));
+    assert_eq!(slots.after_reset(Some("x".into()), None, None), Some(0));
+    assert_eq!(slots.float_choice("x".into(), "y".into(), 2.0), "y");
+    assert_eq!(slots.float_choice("x".into(), "y".into(), 0.0), "x");
     let mut slot = ForwardBox::new(Some(1_i64));
     slot.put_present(Some(2));
     slot.put_present(None);
@@ -846,6 +1070,7 @@ fn main() {
     let cleaner = Cleaner::new(1_i64);
     assert_eq!(cleaner.item(), 1);
     assert_eq!(cleaner.normalize(2), 2);
+    assert_eq!(cleaner.__rh_constructor_finish_pred(), 12);
     assert_eq!((cleaner.foo(), cleaner.foo_(), cleaner.class_foo()), (1, 2, 3));
     assert_eq!((Cleaner::class_foo_(), Cleaner::class_foo__()), (4, 5));
     let _outer = Outer::<i64>::new(Legacy::new());
@@ -945,6 +1170,9 @@ fn main() {
 }
 "#,
     );
+    // A shadowed loop counter would hang the probe.
+    assert!(!rs.contains("let mut n = n -"), "{rs}");
+    std::fs::write(dir.join("errors_ext.rs"), include_str!("../runtime/rust/errors_ext.rs")).unwrap();
     std::fs::write(dir.join("main.rs"), rs).unwrap();
     run(Command::new("rustc").current_dir(&dir).args(["--edition=2021", "main.rs", "-o", "probe"]));
     run(&mut Command::new(dir.join("probe")));
@@ -955,6 +1183,9 @@ fn main() {
 fn kotlin_box_runs() {
     let dir = scratch::dir("kotlin-box");
     let (_, mut kt) = generated();
+    // A shadowed loop condition would make the JVM smoke test hang.
+    assert!(!kt.contains("val flag = false"), "{kt}");
+    assert!(!kt.contains("var n = n -"), "{kt}");
     kt.push_str(&app_calls(roundhouse::project::BuildTarget::Kotlin));
     let guarded = parse_library_with_rbs(
         br#"
@@ -1002,9 +1233,15 @@ fun main() {
     check(Bag(42L).map() == mapOf("x" to null))
     for ((flag, expected) in mapOf(true to "y", false to "z")) {
         val slots = Slots("x")
+        val selected = if (flag) "y" else "x"
+        check(slots.loopChoice("x", "y", flag) == selected)
+        check(slots.caseChoice("x", "y", "z", flag) == expected)
+        check(slots.rescueChoice("x", "y", "z", flag) == selected)
         check(slots.marker() == 0L)
         check(slots.branchValues("x", "y", "z", flag) == listOf(expected))
         check(slots.marker() == 9L)
+        check(slots.temporary("unused", flag) == "x")
+        check(slots.marker() == if (flag) 1L else 9L)
         val probe = Slots(0L)
         check(probe.choose(1L, 2L, flag) == listOf(if (flag) 2L else 1L))
         check(probe.marker() == if (flag) 9L else 0L)
@@ -1020,6 +1257,8 @@ fun main() {
     guarded.guarded(4L, null)
     check(guarded.x == 3L)
     check(probeReadList() == listOf(42L))
+    check(probeNestedRead() == 42L)
+    check(probeNestedOptional() == null)
     check(probeDirectRead() == 42L)
     check(probeLocalRead() == null)
     val slots = Slots("x")
@@ -1038,6 +1277,47 @@ fun main() {
         check(ForwardBox.readOr(key) == (expected ?: 0L))
     }
     check(Table.unwrap(Table(mutableMapOf())) == 42L)
+    check(slots.repeatChoice("x", "y", 2L) == "y")
+    check(slots.decrement("x", 2.5) == 1.5)
+    check(slots.step(2.5) == 1.5)
+    check(slots.resetStep(null, false) == -1.0)
+    check(slots.resetStep(5.0, true) == 1.0)
+    check(slots.suffix("x", "abc") == "abcx")
+    check(slots.copySuffix("x", "abc", "def") == "defx")
+    check(slots.changeCount(1.5, null) == 0L)
+    check(slots.changeCount(null, 3L) == 4L)
+    check(slots.shiftCount(null, 2L, true) == null)
+    check(slots.shiftCount(4L, null, true) == null)
+    check(slots.shiftCount(4L, null, false) == 5L)
+    check(slots.twice(null, 3L, null) == 3L)
+    check(slots.twice(null, 3L, 5L) == 6L)
+    check(slots.replacePresent(4L, null) == 0L)
+    check(slots.replacePresent(4L, 3L) == 3L)
+    check(slots.delayedGuard(4L, null) == 0L)
+    check(slots.delayedGuard(null, 3L) == 4L)
+    check(slots.changeCounter(4L, null) == 0.0)
+    check(slots.changeCounter(null, 2.5) == -0.5)
+    check(slots.replaceCount(4L, null) == 4L)
+    check(slots.replaceCount(4L, 8L) == 9L)
+    check(slots.incrementPresent("x", null) == 0L)
+    check(slots.incrementPresent("x", 9L) == 10L)
+    check(slots.decrementPresent(null) == null)
+    check(slots.decrementPresent(2.5) == 1.5)
+    check(slots.guardedStep(null) == 0.0)
+    check(slots.guardedStep(2.5) == 1.5)
+    check(slots.guardedCountdown(null, true) == 0.0)
+    check(slots.guardedCountdown(2.5, true) == 1.5)
+    check(slots.guardedCountdown(2.5, false) == -0.5)
+    check(slots.guardedChoice("x", "y", null) == "x")
+    check(slots.guardedChoice("x", "y", 2.5) == "y")
+    check(slots.selectLength(null, "aa", "b", true) == 2L)
+    check(slots.selectLength(null, "aa", "b", false) == 1L)
+    check(slots.selectLength("x", "aa", "b", false) == 2L)
+    check(slots.afterReset(null, 1L, null) == null)
+    check(slots.afterReset(null, null, 2L) == 2L)
+    check(slots.afterReset("x", null, null) == 0L)
+    check(slots.floatChoice("x", "y", 2.0) == "y")
+    check(slots.floatChoice("x", "y", 0.0) == "x")
     val slot = ForwardBox(1L)
     slot.putPresent(2L)
     slot.putPresent(null)
