@@ -1,5 +1,20 @@
 use super::relation_argument_forms_app::{TEST, app};
 
+/// Expected values: Rails 8.1.4.
+const ORDERED: &str = r##"require "test_helper"
+
+class PagesControllerTest < ActionDispatch::IntegrationTest
+  test "the default scope and the association's order both hold" do
+    library = Library.create!(name: "One")
+    %w[ann cat bob ann].each { |reader| Loan.unscoped.create!(library_id: library.id, reader: reader) }
+    get "/either?new=1"
+    assert_equal "bob,ann,ann", response.body
+    get "/either?new=1&only=ann"
+    assert_equal "ann,ann", response.body
+  end
+end
+"##;
+
 #[test]
 fn a_branch_or_a_scoped_association_is_handed_over_as_its_relation() {
     app().run_test(TEST).assert_passes();
@@ -21,10 +36,19 @@ fn a_scope_the_query_would_not_answer_alike_stays_reported() {
         app().write("app/models/library.rb", &ordered).write("app/models/loan.rb", scoped),
         app().write("app/models/library.rb", &ordered).write("app/models/loan.rb", named),
         app().write("app/models/library.rb", &library("-> { where(reader: \"ann\") }, class_name: \"Loan\"")).write("app/models/loan.rb", overlapping),
+        app().write("app/models/library.rb", &library("-> { where(loans: { reader: \"ann\" }) }, class_name: \"Loan\"")).write("app/models/loan.rb", overlapping),
     ] {
         let (_emitted, errors) = case.emit(roundhouse::project::BuildTarget::Ruby);
         assert!(errors.iter().any(|e| e.contains("records passed as a relation")), "{errors:?}");
     }
+}
+
+/// `order(reader: :desc)` compares nothing a default scope on that column would.
+#[test]
+fn an_order_by_a_default_scopes_column_is_handed_over() {
+    let library = "class Library < ApplicationRecord\n  has_many :loans\n  has_many :shelves\n  has_many :shelf_loans, through: :shelves, source: :loans\n  has_many :newest_loans, -> { order(reader: :desc) }, class_name: \"Loan\"\n  has_many :ann_loans, -> { order(:id) }, class_name: \"Loan\"\n  has_many :keyed_loans, -> { order(:id) }, class_name: \"Loan\", foreign_key: :library\nend\n";
+    let loan = "class Loan < ApplicationRecord\n  belongs_to :library, optional: true\n  belongs_to :shelf, optional: true\n  default_scope { where(reader: [\"ann\", \"bob\"]) }\nend\n";
+    app().write("app/models/library.rb", library).write("app/models/loan.rb", loan).write(TEST, ORDERED).run_test(TEST).assert_passes();
 }
 
 /// A scope that works something out is not written out at the call.
