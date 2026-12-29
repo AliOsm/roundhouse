@@ -28,7 +28,7 @@ fn defines(app: &App, controller: &ClassId, name: &Symbol) -> bool {
         let Some(controller) = app.controllers.iter().find(|c| c.name == id) else { break };
         let own = controller.body.iter().any(|item| match item {
             ControllerBodyItem::Action { action, .. } => action.name == *name,
-            ControllerBodyItem::Unknown { expr, .. } => reads(expr, name.as_str()) || super::delegate_declarations::declares_forwarder(expr, name.as_str()),
+            ControllerBodyItem::Unknown { expr, .. } => reads(expr, name.as_str()) || super::delegate::declarations::declares_forwarder(expr, name.as_str()),
             _ => false,
         });
         if own {
