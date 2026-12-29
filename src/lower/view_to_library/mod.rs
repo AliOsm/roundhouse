@@ -287,6 +287,7 @@ pub struct ViewLowerCtx<'a> {
     bool_readers: std::rc::Rc<crate::det::HashMap<String, crate::det::HashSet<String>>>,
     int_readers: std::rc::Rc<crate::det::HashMap<String, crate::det::HashSet<String>>>,
     scalar_columns: std::rc::Rc<crate::det::HashMap<String, crate::det::HashSet<String>>>,
+    column_names: std::rc::Rc<crate::det::HashMap<String, crate::det::HashSet<String>>>,
     kept_empty_columns: std::rc::Rc<crate::det::HashMap<String, crate::det::HashSet<String>>>,
     time_columns: std::rc::Rc<crate::det::HashMap<String, crate::det::HashSet<String>>>,
     store_readers:
@@ -435,6 +436,7 @@ impl<'a> ViewLowerCtx<'a> {
             bool_readers: std::rc::Rc::new(bool_reader_names(app)),
             int_readers: std::rc::Rc::new(int_reader_names(app)),
             scalar_columns: std::rc::Rc::new(scalar_column_names(app)),
+            column_names: std::rc::Rc::new(column_names(app)),
             kept_empty_columns: std::rc::Rc::new(kept_empty_column_names(app)),
             time_columns: std::rc::Rc::new(time_column_names(app)),
             store_readers: std::rc::Rc::new(store_reader_names(app)),
@@ -1410,6 +1412,7 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
         bool_readers: lx.bool_readers.clone(),
         int_readers: lx.int_readers.clone(),
         scalar_columns: lx.scalar_columns.clone(),
+        column_names: lx.column_names.clone(),
         kept_empty_columns: lx.kept_empty_columns.clone(),
         time_columns: lx.time_columns.clone(),
         store_readers: lx.store_readers.clone(),
@@ -8273,6 +8276,7 @@ pub(super) struct ViewCtx {
         std::rc::Rc<crate::det::HashMap<String, crate::det::HashSet<String>>>,
     /// Per-model schema columns holding one value (`scalar_column_names`): a multiple select compares them as Rails'
     /// `Array(value)` does, whole.
+    pub(super) column_names: std::rc::Rc<crate::det::HashMap<String, crate::det::HashSet<String>>>,
     pub(super) scalar_columns:
         std::rc::Rc<crate::det::HashMap<String, crate::det::HashSet<String>>>,
     /// Per-model string columns whose `""` Rails holds too (`kept_empty_column_names`): a field writes it as `value=""`.
@@ -9178,6 +9182,19 @@ fn kept_empty_column_names(
 
 /// Per-model schema columns that hold one value (not `json`/`jsonb`, which may hold a list; an `hstore`'s Hash is no
 /// list of options, in Rails its pairs), keyed like `bool_reader_names`.
+fn column_names(app: &App) -> crate::det::HashMap<String, crate::det::HashSet<String>> {
+    let mut out: crate::det::HashMap<_, _> = app
+        .models
+        .iter()
+        .map(|m| {
+            let columns = app.schema.tables.get(&m.table.0).into_iter().flat_map(|table| &table.columns);
+            (m.name.0.as_str().to_owned(), columns.map(|col| col.name.as_str().to_owned()).collect())
+        })
+        .collect();
+    inherit_model_readers(app, &mut out);
+    out
+}
+
 fn scalar_column_names(
     app: &App,
 ) -> crate::det::HashMap<String, crate::det::HashSet<String>> {
