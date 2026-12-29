@@ -56,3 +56,16 @@ fn options_known_only_as_they_run_are_reported() {
 fn the_predicate_is_a_method_of_the_controller() {
     contract::predicates().run_test(contract::PREDICATES_TEST).assert_passes();
 }
+
+#[test]
+fn a_guard_written_as_a_block_is_enough() {
+    emit_and_run::real_blog()
+        .edit("config/routes.rb", "Rails.application.routes.draw do\n", "Rails.application.routes.draw do\n  resources :mats, only: :index\n")
+        .write("app/controllers/mats_controller.rb", "class MatsController < ApplicationController\n  before_action :mark, if: -> { turbo_native_app? }\n\n  def index\n    render plain: @mark.to_s\n  end\n\n  private\n\n  def mark\n    @mark = \"app\"\n  end\nend\n")
+        .write(
+            "test/controllers/mats_controller_test.rb",
+            "require \"test_helper\"\n\nclass MatsControllerTest < ActionDispatch::IntegrationTest\n  test \"guard\" do\n    get mats_url\n    assert_equal \"\", response.body\n    get mats_url, headers: { \"User-Agent\" => \"X Turbo Native\" }\n    assert_equal \"app\", response.body\n  end\nend\n",
+        )
+        .run_test("test/controllers/mats_controller_test.rb")
+        .assert_passes();
+}

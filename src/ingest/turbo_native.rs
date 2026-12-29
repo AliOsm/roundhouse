@@ -4,7 +4,7 @@
 
 use crate::app::App;
 use crate::det::HashSet;
-use crate::dialect::{Controller, ControllerBodyItem, MethodReceiver};
+use crate::dialect::{Controller, ControllerBodyItem, Filter, MethodReceiver};
 use crate::expr::{Expr, ExprNode, LValue, Literal};
 use crate::ident::{ClassId, Symbol, VarId};
 use crate::span::Span;
@@ -80,14 +80,17 @@ fn mentioned(app: &App) -> bool {
         e.node.for_each_child(&mut |c| found = found || within(c));
         found
     }
-    let cond = |c: &Option<Symbol>| c.as_ref().is_some_and(|c| names(c.as_str()));
+    let guarded = |f: &Filter| {
+        [&f.if_cond, &f.unless_cond].into_iter().flatten().any(|c| names(c.as_str()))
+            || [&f.if_cond_expr, &f.unless_cond_expr].into_iter().flatten().any(within)
+    };
     names_a_page(app)
         || app.library_classes.iter().filter(|c| c.is_module).flat_map(|c| c.methods()).any(|m| within(&m.body))
-        || app.concern_filters.values().flatten().any(|f| cond(&f.if_cond) || cond(&f.unless_cond))
+        || app.concern_filters.values().flatten().any(guarded)
         || app.controllers.iter().flat_map(|c| &c.body).any(|item| match item {
             ControllerBodyItem::Action { action, .. } => within(&action.body),
             ControllerBodyItem::Unknown { expr, .. } => within(expr),
-            ControllerBodyItem::Filter { filter, .. } => cond(&filter.if_cond) || cond(&filter.unless_cond),
+            ControllerBodyItem::Filter { filter, .. } => guarded(filter),
             _ => false,
         })
 }
@@ -228,7 +231,7 @@ fn redirect(args: &[Expr], action: &str, back: bool, made: &HashSet<String>, spa
         match name.as_str() {
             "native_params" => match &*value.node {
                 ExprNode::Hash { entries, .. } => native_params = entries.clone(),
-                ExprNode::Lit { value: Literal::Nil } => {}
+                ExprNode::Lit { value: Literal::Nil | Literal::Bool { value: false } } => {}
                 _ => return None,
             },
             "notice" => {

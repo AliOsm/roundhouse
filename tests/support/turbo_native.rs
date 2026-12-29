@@ -103,6 +103,7 @@ pub fn refreshes() -> emit_and_run::Overlay {
     Turbo::StreamsChannel.broadcast_refresh_to "r", request_id: nil
     Turbo.with_request_id("inner") { Turbo::StreamsChannel.broadcast_refresh_to "r" }
     Turbo.with_request_id(nil) { Turbo::StreamsChannel.broadcast_refresh_to "r" }
+    Turbo::StreamsChannel.broadcast_refresh_to "d", request_id: "\u00A0 ", data: { controller: "example" }, some_key: 1
     render plain: Turbo.current_request_id.to_s
   end
 end
@@ -126,6 +127,8 @@ class RefreshesControllerTest < ActionDispatch::IntegrationTest
       named, named, %(<turbo-stream action="refresh"></turbo-stream>),
       %(<turbo-stream request-id="inner" action="refresh"></turbo-stream>), %(<turbo-stream action="refresh"></turbo-stream>), named
     ], broadcasts("r").map { |sent| JSON.parse(sent) }
+    assert_equal [%(<turbo-stream data-controller="example" some_key="1" action="refresh"></turbo-stream>)],
+      broadcasts("d").map { |sent| JSON.parse(sent) }
   end
 
   test "a request with none" do
