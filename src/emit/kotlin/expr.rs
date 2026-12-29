@@ -1899,7 +1899,16 @@ fn emit_send(
             let arity = CLASS_ARITY.with(|m| m.borrow().get(&cls).copied());
             let types = match (arity, result_ty) {
                 (Some(n), Some(Ty::Class { args, .. })) if n == args.len() => {
-                    if args.iter().any(|t| matches!(t, Ty::Untyped)) {
+                    // Singleton and wide tuples use List<Any?>, so a
+                    // subsequent call cannot recover their type parameters.
+                    let erased = METHOD_PARAM_TYS.with(|m| {
+                        parameter_entry(&m.borrow(), &cls, "initialize", false).is_some_and(|params| {
+                            params.iter().any(|p| p.ty.find_type(&|t| matches!(t,
+                                Ty::Tuple { elems } if !matches!(elems.len(), 2 | 3) && t.contains_class_param()
+                            )).is_some())
+                        })
+                    });
+                    if erased || args.iter().any(|t| matches!(t, Ty::Untyped)) {
                         format!("<{}>", args.iter().map(storage_ty).collect::<Vec<_>>().join(", "))
                     } else { String::new() }
                 }
@@ -2184,6 +2193,18 @@ fn emit_send(
                 // `str[a..]` / `str[a..b]` slice.
                 if let ExprNode::Range { begin, end, exclusive } = &*args[0].node {
                     return emit_slice_range(&rs, begin.as_ref(), end.as_ref(), *exclusive);
+                }
+                let field = match &*r.node {
+                    ExprNode::Ivar { name } => instance_prop_ty(name.as_str()),
+                    _ => None,
+                };
+                if let Some((at, elems)) = field.as_ref().or(r.ty.as_ref()).and_then(|ty| ty.tuple_field(&args[0])) {
+                    // Kotlin cannot smart-cast a mutable property after a nil guard.
+                    let rs = if field.as_ref().is_some_and(|ty| ty != ty.peel_nilable()) { format!("({rs})!!") } else { rs };
+                    return match elems.len() {
+                        2 | 3 => format!("({rs}).{}", ["first", "second", "third"][at]),
+                        _ => format!("({rs}[{at}] as {})", kotlin_ty(&elems[at])),
+                    };
                 }
                 // List/Array index needs an Int (indices are `Long`).
                 if recv_is_array(r) {
@@ -2556,7 +2577,7 @@ fn emit_argument(
                 return emit_generic_literal(arg, &ty.subst_self(receiver));
             }
             if method == "initialize"
-                && let Some(storage) = arg.ty.as_ref().and_then(|actual| ty.argument_storage_type(actual))
+                && let Some(storage) = ty.argument_storage_type(arg)
             {
                 return emit_generic_literal(arg, &storage);
             }
@@ -2575,6 +2596,11 @@ fn emit_argument(
 /// the argument. Pin nested literals to the same storage types as the IR.
 fn emit_generic_literal(arg: &Expr, ty: &crate::ty::Ty) -> String {
     use crate::ty::Ty;
+    if let Some(pairs) = ty.tuple_literal(arg) {
+        let ctor = match pairs.len() { 2 => "Pair", 3 => "Triple", _ => "listOf" };
+        let items = pairs.map(|(ty, item)| emit_generic_literal(item, ty)).collect::<Vec<_>>();
+        return format!("{ctor}({})", items.join(", "));
+    }
     match (&*arg.node, ty.peel_nilable()) {
         (ExprNode::Hash { entries, .. }, Ty::Hash { key, value }) => {
             let pairs = entries.iter().map(|(k, v)| {

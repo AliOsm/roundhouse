@@ -195,10 +195,7 @@ impl Ty {
         };
         let mut slots = vec![None; binder.names.len()];
         let mut bind = |pattern: &Ty, value: &crate::Expr| {
-            if let Some(ty) = &value.ty {
-                let actual = crate::analyze::class_object_arg_ty(value, ty.clone());
-                pattern.bind_argument(owner, &actual, &mut slots);
-            }
+            pattern.bind_expr_argument(owner, value, &mut slots);
         };
         for (key, value) in keywords {
             let ExprNode::Lit {
@@ -257,16 +254,81 @@ impl Ty {
         })
     }
 
+    /// Ruby array literals acquire tuple positions from the formal type.
+    /// A splat or a different arity cannot be zipped positionally.
+    pub(crate) fn tuple_literal<'a>(
+        &'a self,
+        arg: &'a crate::Expr,
+    ) -> Option<impl ExactSizeIterator<Item = (&'a Ty, &'a crate::Expr)>> {
+        use crate::expr::ExprNode;
+        let Ty::Tuple { elems } = self.peel_nilable() else { return None };
+        let ExprNode::Array { elements, .. } = &*arg.node else { return None };
+        if elems.len() != elements.len() || elements.iter().any(|e| matches!(&*e.node, ExprNode::Splat { .. })) {
+            return None;
+        }
+        Some(elems.iter().zip(elements))
+    }
+
+    /// Only a statically known, in-bounds index identifies a tuple field.
+    pub(crate) fn tuple_field(&self, index: &crate::Expr) -> Option<(usize, &[Ty])> {
+        use crate::expr::{ExprNode, Literal};
+        let Ty::Tuple { elems } = self.peel_nilable() else { return None };
+        let ExprNode::Lit { value: Literal::Int { value } } = &*index.node else { return None };
+        let at = if *value < 0 { *value + elems.len() as i64 } else { *value };
+        let at = usize::try_from(at).ok()?;
+        (at < elems.len()).then_some((at, elems))
+    }
+
+    fn bind_expr_argument(&self, owner: &ClassId, arg: &crate::Expr, slots: &mut [Option<Ty>]) {
+        if let Some(ty) = &arg.ty {
+            let actual = crate::analyze::class_object_arg_ty(arg, ty.clone());
+            self.bind_argument(owner, &actual, slots);
+        }
+        // Array and Hash inference normally uses their joined element type.
+        // Recover only tuple positions that this join could not preserve.
+        if self.find_type(&|t| matches!(t, Ty::Tuple { .. })).is_some() {
+            self.bind_literal_tuples(owner, arg, slots);
+        }
+    }
+
+    fn bind_literal_tuples(&self, owner: &ClassId, arg: &crate::Expr, slots: &mut [Option<Ty>]) {
+        use crate::expr::ExprNode;
+        match (self.peel_nilable(), &*arg.node) {
+            (Ty::Array { elem }, ExprNode::Array { elements, .. }) => {
+                for item in elements { elem.bind_literal_tuples(owner, item, slots); }
+            }
+            (Ty::Hash { key, value }, ExprNode::Hash { entries, .. }) => {
+                for (k, v) in entries {
+                    key.bind_literal_tuples(owner, k, slots);
+                    value.bind_literal_tuples(owner, v, slots);
+                }
+            }
+            (Ty::Tuple { .. }, _) => {
+                if let Some(pairs) = self.tuple_literal(arg) {
+                    for (pattern, item) in pairs {
+                        pattern.bind_expr_argument(owner, item, slots);
+                    }
+                } else if let Some(actual) = &arg.ty {
+                    // A typed tuple and a literal can be siblings. The
+                    // joined container may no longer carry either shape.
+                    self.bind_argument(owner, actual, slots);
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// The literal fixes T but the pattern still supplies the container
     /// shape. For Array[T?] and [1], storage is Array[Integer?].
-    pub(crate) fn argument_storage_type(&self, actual: &Ty) -> Option<Ty> {
+    pub(crate) fn argument_storage_type(&self, arg: &crate::Expr) -> Option<Ty> {
+        arg.ty.as_ref()?;
         let Ty::TypeParam { binder, .. } =
             self.find_type(&|t| matches!(t, Ty::TypeParam { .. }))?
         else {
             return None;
         };
         let mut slots = vec![None; binder.names.len()];
-        self.bind_argument(&binder.owner, actual, &mut slots);
+        self.bind_expr_argument(&binder.owner, arg, &mut slots);
         Some(
             self.subst_self(&Ty::Class {
                 id: binder.owner.clone(),

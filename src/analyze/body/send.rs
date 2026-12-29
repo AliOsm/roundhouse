@@ -2411,7 +2411,12 @@ impl<'a> BodyTyper<'a> {
         // A tuple (a method returning `[a, b]` of mixed types — see
         // `tuple_return_ty`) is still an Array at runtime: anything but
         // destructuring reads it as one, over the union of its slots.
-        if let Some(Ty::Tuple { elems }) = recv_ty {
+        if let Some(ty @ Ty::Tuple { elems }) = recv_ty {
+            if method.as_str() == "[]" && let [index] = args
+                && let Some((at, fields)) = ty.tuple_field(index)
+            {
+                return fields[at].clone();
+            }
             let as_array = Ty::Array {
                 elem: std::sync::Arc::new(elems.iter().cloned().reduce(union_of).unwrap_or(Ty::Untyped)),
             };

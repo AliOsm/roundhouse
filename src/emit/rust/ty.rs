@@ -36,6 +36,13 @@ pub(super) fn rendered_contains(ty: &Ty, matches: &dyn Fn(&Ty) -> bool) -> bool 
     }
 }
 
+pub(super) fn tuple(items: &[String]) -> String {
+    match items {
+        [one] => format!("({one},)"),
+        _ => format!("({})", items.join(", ")),
+    }
+}
+
 pub fn rust_ty(ty: &Ty) -> String {
     match ty {
         Ty::Int => "i64".to_string(),
@@ -72,7 +79,7 @@ pub fn rust_ty(ty: &Ty) -> String {
         ),
         Ty::Tuple { elems } => {
             let parts: Vec<String> = elems.iter().map(rust_ty).collect();
-            format!("({})", parts.join(", "))
+            tuple(&parts)
         }
         Ty::Record { .. } => "serde_json::Value".to_string(),
         Ty::Union { .. } if ty.is_stringish() => "String".to_string(),

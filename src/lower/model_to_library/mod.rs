@@ -433,8 +433,11 @@ impl LibraryClass {
             }
             _ => false,
         });
+        // An early return inside an argument bypasses this constructor.
+        // Its Bottom type disappears from the argument's ordinary join.
         if method.as_str() != "new"
             || !own_receiver
+            || contains_return(tail)
             || self.methods.iter().any(|m| m.receiver == MethodReceiver::Class && m.name == *method)
         {
             return None;
@@ -5221,6 +5224,14 @@ class Box
   def self.of(book); new(book.title); end
   def self.custom(book); new(book.custom); end
   def self.explicit(book); Box.new(book.title); end
+  def self.outer; return new(42); end
+  def self.pick(flag)
+    new(if flag
+      return new("text")
+    else
+      42
+    end)
+  end
   def self.other(book); Other::Box.new(book.title); end
 end
 "#;
@@ -5231,6 +5242,8 @@ class Box[T]
   def self.of: (Book book) -> instance
   def self.custom: (Book book) -> instance
   def self.explicit: (Book book) -> instance
+  def self.outer: () -> instance
+  def self.pick: (bool flag) -> instance
   def self.other: (Book book) -> instance
 end
 "#;
@@ -5258,6 +5271,8 @@ end
         let fetch = book.methods.iter().find(|m| m.name.as_str() == "fetch").unwrap();
         assert_eq!(fetch.body.ty, Some(Ty::Int));
         assert_eq!(result("explicit"), "Box[String]");
+        assert_eq!(result("outer"), "Box[Integer]");
+        assert_eq!(result("pick"), "instance");
         assert!(matches!(&class.methods.iter().find(|m| m.name.as_str() == "other").unwrap().signature,
             Some(Ty::Fn(sig)) if matches!(sig.ret.as_ref(), Ty::SelfInstance)));
     }

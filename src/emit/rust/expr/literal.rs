@@ -210,8 +210,11 @@ pub(super) fn emit_array(elements: &[Expr], ty: Option<&crate::ty::Ty>) -> Strin
 pub(super) fn emit_owned_array(elements: &[Expr], ty: Option<&crate::ty::Ty>, param: &crate::ty::Ty) -> String {
     // An explicit T? already wraps each argument in coerce_arg_for_param_ty.
     // Only infer optionality from the literal for an unconstrained element.
-    let optional = super::util::is_option_ty(param).then(|| param.clone());
-    render_array(elements, ty, optional, &|e| super::send::generic_value(e, param))
+    // A literal and a typed tuple can have different inferred types
+    // while both emit into the same tuple storage.
+    let pinned = (super::util::is_option_ty(param) || matches!(param, crate::ty::Ty::Tuple { .. }))
+        .then(|| param.clone());
+    render_array(elements, ty, pinned, &|e| super::send::generic_value(e, param))
 }
 
 fn render_array(

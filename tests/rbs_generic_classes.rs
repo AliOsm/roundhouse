@@ -218,7 +218,67 @@ end
     classes.extend(
         parse_library_with_rbs(
             br#"
+class GuardedTuple
+  def initialize; @pair=nil; end
+  def put(pair); @pair=pair; end
+  def first
+    return nil if @pair.nil?
+    @pair[0]
+  end
+end
+class SingleTuple
+  def initialize(item); @item=item; end
+  def first; @item[0]; end
+end
+class WideTuple
+  def initialize(item); @item=item; end
+  def first; @item[0]; end
+end
+class TupleBox
+  def initialize(item); @item=item; end
+  def first; @item[0]; end
+  def item; @item; end
+end
+class NestedTuple
+  def initialize(item); @item=item; end
+  def item; @item; end
+end
+class TupleUser
+  def self.single; SingleTuple.new([42]).first; end
+  def self.wide; WideTuple.new([42,"x","b","z"]).first; end
+  def self.pair; TupleBox.new([42,"x"]); end
+  def self.triple; NestedTuple.new(["a",["b",42],"c"]); end
+end
 class Slots
+  def second_size(a,b); b.length; end
+  def mutate_argument(s,t)
+    s = t
+    n = second_size(s, if s.empty?; s << "a"; "x"; else; "y"; end)
+    n + s.length
+  end
+  def text_size(s); s.length; end
+  def borrowed_sizes(s,t,flag,n,opt)
+    s = t
+    total = 0
+    while n > 0
+      s << "a"
+      total += text_size(opt || s)
+      total += text_size(flag ? s : "x")
+      total += text_size(case flag; when true; s; else; "x"; end)
+      n -= 1
+    end
+    total
+  end
+  def copy_sizes(s,t,n)
+    size=0
+    while n > 0
+      if n == 1; s=t; end
+      copy=s
+      size += copy.length
+      n -= 1
+    end
+    size
+  end
   def initialize(x); @x=x; @items=[x]; @labels={"x"=>x}; @marker=0; end
   def marker; @marker; end
   def loop_choice(x,y,flag)
@@ -426,7 +486,41 @@ class UseBox
 end
 "#,
             r#"
+class GuardedTuple[T]
+  @pair: [T, String]?
+  def initialize: () -> void
+  def put: ([T, String] pair) -> void
+  def first: () -> T?
+end
+class SingleTuple[T]
+  def initialize: ([T] item) -> void
+  def first: () -> T
+end
+class WideTuple[T]
+  def initialize: ([T, String, String, String] item) -> void
+  def first: () -> T
+end
+class TupleBox[T]
+  def first: () -> T
+  def initialize: ([T, String] item) -> void
+  def item: () -> [T, String]
+end
+class NestedTuple[T]
+  def initialize: ([String, [T, Integer], String] item) -> void
+  def item: () -> [String, [T, Integer], String]
+end
+class TupleUser
+  def self.single: () -> Integer
+  def self.wide: () -> Integer
+  def self.pair: () -> TupleBox[Integer]
+  def self.triple: () -> NestedTuple[String]
+end
 class Slots[T]
+  def second_size: (String a, String b) -> Integer
+  def mutate_argument: (String s, String t) -> Integer
+  def text_size: (String s) -> Integer
+  def borrowed_sizes: (String s, String t, bool flag, Integer n, String? opt) -> Integer
+  def copy_sizes: (String s, String t, Integer n) -> Integer
   @items: Array[T?]
   @labels: Hash[String,T?]
   def initialize: (T x) -> void
@@ -987,6 +1081,21 @@ fn main() {
     assert_eq!(probe_direct_read(), Some(42_i64));
     assert_eq!(probe_local_read(), None::<i64>);
     let slots = Slots::new("x".to_owned());
+    assert_eq!(slots.mutate_argument("", ""), 2);
+    assert_eq!(slots.mutate_argument("", "abc"), 4);
+    assert_eq!(slots.borrowed_sizes("", "abc", true, 3, None), 45);
+    assert_eq!(slots.borrowed_sizes("", "abc", false, 3, Some("ok".into())), 12);
+    assert_eq!(slots.copy_sizes("abc", "x", 3), 7);
+    assert_eq!(slots.copy_sizes("abc", "x", 0), 0);
+    let mut guarded_tuple = GuardedTuple::<i64>::new();
+    assert_eq!(guarded_tuple.first(), None);
+    guarded_tuple.put((42, "x".to_owned()));
+    assert_eq!(guarded_tuple.first(), Some(42));
+    assert_eq!(TupleUser::single(), 42);
+    assert_eq!(TupleUser::wide(), 42);
+    assert_eq!(TupleUser::pair().first(), 42);
+    assert_eq!(TupleUser::pair().item(), (42, "x".to_owned()));
+    assert_eq!(TupleUser::triple().item(), ("a".into(), ("b".into(), 42), "c".into()));
     assert_eq!(slots.items(), vec![Some("x".to_owned())]);
     assert_eq!(slots.labels()["x"].as_deref(), Some("x"));
     assert_eq!(slots.values(), vec!["x"]);
@@ -1262,6 +1371,21 @@ fun main() {
     check(probeDirectRead() == 42L)
     check(probeLocalRead() == null)
     val slots = Slots("x")
+    check(slots.mutateArgument("", "") == 2L)
+    check(slots.mutateArgument("", "abc") == 4L)
+    check(slots.borrowedSizes("", "abc", true, 3L, null) == 45L)
+    check(slots.borrowedSizes("", "abc", false, 3L, "ok") == 12L)
+    check(slots.copySizes("abc", "x", 3L) == 7L)
+    check(slots.copySizes("abc", "x", 0L) == 0L)
+    val guardedTuple = GuardedTuple<Long>()
+    check(guardedTuple.first() == null)
+    guardedTuple.put(Pair(42L, "x"))
+    check(guardedTuple.first() == 42L)
+    check(TupleUser.single() == 42L)
+    check(TupleUser.wide() == 42L)
+    check(TupleUser.pair().first() == 42L)
+    check(TupleUser.pair().item() == Pair(42L, "x"))
+    check(TupleUser.triple().item() == Triple("a", Pair("b", 42L), "c"))
     check(slots.items() == listOf("x"))
     check(slots.labels()["x"] == "x")
     check(slots.values() == listOf("x"))
@@ -1763,10 +1887,40 @@ fn generic_mixed_arrays_use_the_same_value_boxing_as_other_arrays() {
 }
 
 #[test]
+fn rust_boxes_only_the_conflicting_tuple_slot() {
+    for (param, arg) in [
+        ("Array[[T, String]]", r#"[pair, [42, "a"]]"#),
+        ("Hash[String, [T, String]]", r#"{"p"=>pair, "x"=>[42,"a"]}"#),
+    ] {
+        let ruby = format!(
+            "class Holder\n def initialize(item); @item=item; end\nend\nclass Caller\n def self.pick(pair); Holder.new({arg}); end\nend"
+        );
+        let rbs = format!(
+            "class Holder[T]\n def initialize: ({param} item) -> void\nend\nclass Caller\n def self.pick: ([String, String] pair) -> Holder[untyped]\nend"
+        );
+        let classes = parse_library_with_rbs(ruby.as_bytes(), &rbs, "mixed.rb").unwrap();
+        let rs = rust::emit_library_classes(&classes).unwrap();
+        assert!(rs.contains("(serde_json::Value::from(__rh_tuple.0), __rh_tuple.1)"), "{rs}");
+        assert!(rs.contains("serde_json::Value::from(42_i64)"), "{rs}");
+    }
+}
+
+#[test]
 fn constructors_keep_class_values_and_tuple_components() {
     for (param, declaration, arg, expected) in [
         ("T", "", "Widget", "Class[Widget]"),
         ("[T, String]", "[Integer, String] pair", "pair", "Integer"),
+        ("[T, String]", "", r#"[42, "x"]"#, "Integer"),
+        ("[Integer, T]", "", r#"[42, "x"]"#, "String"),
+        ("[T, String]?", "", r#"[42, "x"]"#, "Integer"),
+        ("[String, [T, Integer]]", "", r#"["x", [true, 42]]"#, "bool"),
+        ("Array[[T, String]]", "[String, String] pair", r#"[pair, [42, "a"]]"#, "untyped"),
+        ("Array[[T, String]]", "[Integer, String] pair", r#"[pair, [42, "a"]]"#, "Integer"),
+        ("Hash[String, [T, String]]", "[String, String] pair", r#"{"p"=>pair, "x"=>[42,"a"]}"#, "untyped"),
+        ("Array[[T, String]]", "", r#"[[42, "a"], [7, "b"]]"#, "Integer"),
+        ("Hash[String, [T, String]]", "", r#"{"x"=>[42,"a"]}"#, "Integer"),
+        ("[T, String]", "", "[42]", "untyped"),
+        ("[T, T]", "", r#"[42, "x"]"#, "untyped"),
         (
             "{ value: T, name: String }",
             "{ name: String, value: Integer } pair",

@@ -67,10 +67,27 @@ pub(in crate::emit::rust::expr) fn generic_value(arg: &Expr, storage: &crate::ty
     if matches!(arg.ty, Some(Ty::Str | Ty::Sym)) && storage.is_stringish() {
         return format!("({}).to_string()", emit_expr(arg));
     }
+    // A container can mix a typed tuple with a literal that widens a
+    // slot to Value. Evaluate the tuple once and box just that slot.
+    if let (Some(Ty::Tuple { elems: actual }), Ty::Tuple { elems: expected }) = (&arg.ty, storage)
+        && actual.len() == expected.len()
+        && actual.iter().zip(expected).any(|(a, b)| !value_slot(a) && value_slot(b))
+    {
+        let fields = actual.iter().zip(expected).enumerate().map(|(i, (a, b))| {
+            let field = format!("__rh_tuple.{i}");
+            if !value_slot(a) && value_slot(b) { super::super::util::boxed(&field) } else { field }
+        }).collect::<Vec<_>>();
+        let tuple = super::super::super::ty::tuple(&fields);
+        return format!("{{ let __rh_tuple = ({}).clone(); {tuple} }}", emit_expr(arg));
+    }
     if matches!(&*arg.node, ExprNode::Ivar { .. })
         && (!value_slot(storage) || arg.ty.as_ref().is_some_and(value_slot))
     {
         return format!("({}).clone()", emit_expr(arg));
+    }
+    if let Some(pairs) = storage.tuple_literal(arg) {
+        let items = pairs.map(|(ty, item)| generic_value(item, ty)).collect::<Vec<_>>();
+        return super::super::super::ty::tuple(&items);
     }
     match (&*arg.node, storage) {
         (ExprNode::Hash { entries, .. }, Ty::Hash { key, value }) => {
@@ -113,7 +130,7 @@ pub(in crate::emit::rust::expr) fn generic_value(arg: &Expr, storage: &crate::ty
 pub(crate) fn coerce_arg_for_param_ty(arg: &Expr, param_ty: &crate::ty::Ty) -> String {
     use crate::ty::Ty;
     if param_ty.contains_class_param() {
-        let storage = arg.ty.as_ref().and_then(|actual| param_ty.argument_storage_type(actual));
+        let storage = param_ty.argument_storage_type(arg);
         return generic_value(arg, storage.as_ref().unwrap_or(param_ty));
     }
     // Bare `nil` into an Untyped/Value param is JSON null, not

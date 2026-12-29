@@ -37,6 +37,15 @@ pub(super) fn try_recv_typed_method(
                 _ => None,
             };
             let recv_ty = ivar_fallback.as_ref().or(r.ty.as_ref()).map(peel_nil);
+            if let Some((at, elems)) = recv_ty.and_then(|t| t.tuple_field(&args[0])) {
+                let base = emit_expr(r);
+                let field = if ivar_fallback.as_ref().is_some_and(super::super::util::is_option_ty) {
+                    format!("({base}).as_ref().unwrap().{at}")
+                } else {
+                    format!("({base}).{at}")
+                };
+                return Some(if is_copy_ty(&elems[at]) { field } else { format!("{field}.clone()") });
+            }
             let arg_ty = args[0].ty.as_ref().map(peel_nil);
             // Range index on Str/Vec receiver — `pp[1..]`. The Range
             // node emits its endpoints unmodified (`1_i64..`), but
