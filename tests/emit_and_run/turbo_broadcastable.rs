@@ -51,6 +51,17 @@ class BroadcastDefaultsTest < ActionCable::Channel::TestCase
     sent("s", %(<turbo-stream action="remove" target="badge_3"></turbo-stream>)) { badge.broadcast_remove_to "s" }
   end
 
+  test "nil content and a broadcast that is not sent" do
+    note = Note.new(id: 7, text: "hi")
+    sent("s", %(<turbo-stream action="append" target="notes"><template><p>hi</p>\n</template></turbo-stream>)) { note.broadcast_append_to "s", content: nil }
+    def note.to_partial_path = raise("not asked")
+    Note.suppressing_turbo_broadcasts do
+      assert note.suppressed_turbo_broadcasts?
+      assert_no_broadcasts("q") { note.broadcast_append_to "q" }
+    end
+    assert_not Note.suppressed_turbo_broadcasts?
+  end
+
   test "text that is no markup is compared as text" do
     assert_raises(StandardError, Minitest::Assertion) do
       sent("s", "hello") { ActionCable.server.broadcast("s", { "a" => 1 }) }

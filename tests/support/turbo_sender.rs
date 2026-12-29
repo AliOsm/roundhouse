@@ -15,6 +15,11 @@ pub fn overlay() -> emit_and_run::Overlay {
     badge.broadcast_update_to "b", target: [badge, :edit], html: "e"
   end
 
+  def self.nobody
+    article = Article.find_by(title: "no such title")
+    article.broadcast_update_to "n", target: "x", html: "text"
+  end
+
   def self.pin(article)
     text = +"old"
     Pin.new.broadcast_append_to "p", html: "x"
@@ -100,6 +105,12 @@ class SenderTest < ActionCable::Channel::TestCase
       %(<turbo-stream action="update" target="t"><template>is old</template></turbo-stream>),
       %(<turbo-stream action="replace" target="t"><template><i>#{article.title}OLD</i>\n</template></turbo-stream>)
     ], broadcasts("p").map { |sent| JSON.parse(sent) }.last(2)
+  end
+
+  test "a broadcast asked of nil" do
+    raised = assert_raises(NoMethodError) { Sender.nobody }
+    assert_includes raised.message, "broadcast_update_to"
+    assert_equal [], broadcasts("n")
   end
 
   test "a class that is no record" do

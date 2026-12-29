@@ -30,7 +30,9 @@ pub(super) fn expand(app: &mut App) {
         let classes = || at.iter().map(|i| &app.library_classes[*i]);
         let naming = classes().any(|c| c.calls().any(extends_naming));
         let conversion = classes().any(|c| c.includes().any(is_conversion));
-        if (naming || conversion) && !classes().any(|c| beyond(c)) {
+        // Not in an engine's isolated namespace, which `model_name` leaves out of some of its forms.
+        let isolated = app.isolated_namespaces.iter().any(|ns| name.0.as_str().strip_prefix(ns.as_str()).is_some_and(|rest| rest.starts_with("::")));
+        if (naming || conversion) && !(naming && isolated) && !classes().any(|c| beyond(c)) {
             own.insert(name.clone(), Gives { naming, conversion, itself: true });
         }
     }

@@ -276,19 +276,7 @@ impl<'a> Records<'a> {
             let then_branch = self.call(&typed, owner)?;
             let mut cond = send(recv.clone(), "is_a?", vec![Expr::new(span, ExprNode::Const { path: vec![Symbol::from(model.name)] })], span);
             cond.ty = Some(Ty::Bool);
-            let raised = Expr::new(
-                span,
-                ExprNode::Send {
-                    recv: None,
-                    method: Symbol::from("raise"),
-                    args: vec![
-                        Expr::new(span, ExprNode::Const { path: vec![Symbol::from("NoMethodError")] }),
-                        lit_str(&format!("undefined method '{method}' for a value that is no {}", model.name), span),
-                    ],
-                    block: None,
-                    parenthesized: false,
-                },
-            );
+            let raised = no_method(&format!("undefined method '{method}' for a value that is no {}", model.name), span);
             let mut checked = Expr::new(span, ExprNode::If { cond, then_branch, else_branch: raised });
             checked.ty = Some(Ty::Nil);
             return Some(checked);
@@ -310,6 +298,8 @@ impl<'a> Records<'a> {
         if !model.named && call.action != "refresh" {
             return None;
         }
+        // Asked first where it may be nil: the call written out may not read it, and Ruby raises before the call is made.
+        let may_be_nil = matches!(&*record.node, ExprNode::Ivar { .. }) || !matches!(&record.ty, Some(Ty::Class { .. }) | None);
         // Read once: a receiver may be a query.
         let (bind, record) = match &*record.node {
             ExprNode::SelfRef | ExprNode::Var { .. } | ExprNode::Ivar { .. } => (None, record),
@@ -336,6 +326,13 @@ impl<'a> Records<'a> {
             stream_name(&[named(model, &record)?])
         };
         let mut binds: Vec<Expr> = bind.into_iter().collect();
+        if may_be_nil && recv.as_ref().is_some_and(|r| !matches!(&*r.node, ExprNode::SelfRef)) {
+            let mut cond = read(&record, "nil?");
+            cond.ty = Some(Ty::Bool);
+            let raised = no_method(&format!("undefined method '{method}' for nil"), span);
+            let nothing = Expr::new(span, ExprNode::Lit { value: Literal::Nil });
+            binds.push(Expr::new(span, ExprNode::If { cond, then_branch: raised, else_branch: nothing }));
+        }
         let mut written = self.written(&call, model, &record, stream, given_action, options, span)?;
         // A refresh asks for its own job.
         if call.later && call.action != "refresh" {
@@ -377,6 +374,10 @@ impl<'a> Records<'a> {
             });
         }
         let (partial, locals, html) = (take("partial"), take("locals"), take("html"));
+        // Not dropped: Ruby works the locals out though the markup needs none.
+        if html.is_some() && locals.is_some() {
+            return None;
+        }
         if call.action == "render" {
             let body = match html {
                 Some(html) if partial.is_none() => text(html)?,
@@ -618,6 +619,14 @@ fn options(args: &[Expr]) -> Option<(&[Expr], Vec<(Symbol, Expr)>)> {
     let ExprNode::Hash { entries, kwargs: true } = &*last.node else { return Some((args, Vec::new())) };
     let options = entries.iter().map(|(k, v)| Some((key(k)?, v.clone()))).collect::<Option<Vec<_>>>()?;
     Some((rest, options))
+}
+
+fn no_method(message: &str, span: Span) -> Expr {
+    let class = Expr::new(span, ExprNode::Const { path: vec![Symbol::from("NoMethodError")] });
+    Expr::new(
+        span,
+        ExprNode::Send { recv: None, method: Symbol::from("raise"), args: vec![class, lit_str(message, span)], block: None, parenthesized: false },
+    )
 }
 
 fn key(e: &Expr) -> Option<Symbol> {

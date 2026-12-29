@@ -11,6 +11,7 @@ gone_id = gone.id
 gone.destroy
 puts writer.turbo_stream_action_tag("append", target: made)
 puts writer.turbo_stream_action_tag("append", target: [made, :special])
+puts writer.turbo_stream_action_tag("append", target: [made, nil])
 puts writer.turbo_stream_action_tag("replace", targets: made, template: "<p>x</p>")
 puts writer.turbo_stream_action_tag("remove", target: "a")
 puts writer.turbo_stream_action_tag("update", targets: ".a", foo: nil, hello: "w")
@@ -25,6 +26,7 @@ puts ActionView::RecordIdentifier.dom_id(Article.new, :edit)
 
 const EXPECTED: &str = r##"<turbo-stream action="append" target="article_7"><template></template></turbo-stream>
 <turbo-stream action="append" target="special_article_7"><template></template></turbo-stream>
+<turbo-stream action="append" target="article_7"><template></template></turbo-stream>
 <turbo-stream action="replace" targets="#article_7"><template><p>x</p></template></turbo-stream>
 <turbo-stream action="remove" target="a"></turbo-stream>
 <turbo-stream hello="w" action="update" targets=".a"><template></template></turbo-stream>

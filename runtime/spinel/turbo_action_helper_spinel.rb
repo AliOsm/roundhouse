@@ -12,8 +12,8 @@ module Turbo
         elsif !targets.nil?
           out = out + " targets=\"" + ActionView::ViewHelpers.html_escape(turbo_stream_dom_id(targets, "#")) + "\""
         end
-        return out + "></turbo-stream>" if name == "remove" || name == "refresh"
-        out + "><template>" + template.to_s + "</template></turbo-stream>"
+        return ActionView::ViewHelpers.raw(out + "></turbo-stream>") if name == "remove" || name == "refresh"
+        ActionView::ViewHelpers.raw(out + "><template>" + template.to_s + "</template></turbo-stream>")
       end
 
       def turbo_stream_refresh_tag(request_id: nil, **attributes)
@@ -28,6 +28,7 @@ module Turbo
         if target.is_a?(Array)
           record = target[0]
           raise ArgumentError, "a stream's target is a record and a prefix, or an id" unless record.is_a?(ActiveRecord::Base)
+          return prefix + ActionView::ViewHelpers.dom_id(record) if target[1].nil?
           return prefix + ActionView::ViewHelpers.dom_id(record, target[1].to_s.to_sym)
         end
         return prefix + ActionView::ViewHelpers.dom_id(target) if target.is_a?(ActiveRecord::Base)

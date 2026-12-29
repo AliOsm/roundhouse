@@ -17,13 +17,22 @@ module Turbo
         Thread.current[:__rh_suppressing_turbo_broadcasts] = before
       end
 
-      def suppressing_turbo_broadcasts?
+      def suppressed_turbo_broadcasts?
         Thread.current[:__rh_suppressing_turbo_broadcasts] == true
+      end
+
+      # The name `broadcasts_refreshes`' callbacks ask by (runtime/ruby/active_record/base.rb).
+      def suppressing_turbo_broadcasts?
+        suppressed_turbo_broadcasts?
       end
     end
 
     def self.included(base)
       base.extend(ClassMethods)
+    end
+
+    def suppressed_turbo_broadcasts?
+      self.class.suppressed_turbo_broadcasts?
     end
 
     def broadcast_replace_to(*streamables, **rendering)
@@ -165,16 +174,18 @@ module Turbo
     end
 
     def turbo_broadcast(name, streamables, options)
-      return nil if self.class.suppressing_turbo_broadcasts?
+      return nil if suppressed_turbo_broadcasts?
       Turbo::StreamsChannel.public_send(name, *streamables, **options)
     end
 
     def broadcast_options(rendering, target)
+      # Not worked out for a broadcast that is not sent: a record may have no partial.
+      return rendering if suppressed_turbo_broadcasts?
       options = rendering.dup
       options[:target] = target unless options.key?(:target) || options.key?(:targets)
       options[:locals] = { self.class.model_name.element.to_sym => self }.merge(options[:locals] || {})
       # `content:` too, which Rails takes as text for the template.
-      return options if options[:html] || options[:partial] || options.key?(:content)
+      return options if options[:html] || options[:partial] || !options[:content].nil?
       if options[:template] || options[:renderable]
         options[:layout] = false
       elsif options.delete(:render) != false
