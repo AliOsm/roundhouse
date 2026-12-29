@@ -42,6 +42,7 @@ class BroadcastDefaultsTest < ActionCable::Channel::TestCase
     sent("s", %(<turbo-stream action="update" target="x"><template>text</template></turbo-stream>)) { note.broadcast_update_to "s", target: "x", html: "text" }
     sent("s", %(<turbo-stream data-a="1" action="flash" target="notes">#{body}</turbo-stream>)) { note.broadcast_action_to "s", action: "flash", attributes: { "data-a": 1 } }
     sent(note.to_gid_param, %(<turbo-stream action="append" target="notes">#{body}</turbo-stream>)) { note.broadcast_append }
+    sent("x", %(<turbo-stream action="remove" target="note_7"></turbo-stream>)) { note.broadcast_remove_to [nil], "", "x" }
   end
 
   test "a class that includes the module" do

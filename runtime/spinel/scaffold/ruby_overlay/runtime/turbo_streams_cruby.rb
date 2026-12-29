@@ -6,15 +6,10 @@ module Turbo
   class StreamsChannel
     class << self
       def _cruby_stream_name(streamables)
-        return nil if streamables.empty?
-        if streamables.length == 1
-          only = streamables[0]
-          return nil if only.nil? || only == false || (only.is_a?(String) && only.strip.empty?)
-          return nil if only.is_a?(Array) && only.empty?
-          return only if only.is_a?(String)
-          return Turbo::Streams::StreamName.stream_name_from(only)
+        parts = streamables.flatten.reject do |part|
+          part.nil? || part == false || (part.is_a?(String) && part.strip.empty?)
         end
-        Turbo::Streams::StreamName.stream_name_from(streamables)
+        parts.empty? ? nil : Turbo::Streams::StreamName.stream_name_from(parts)
       end
 
       def _cruby_render_broadcast_body(html:, content:, partial: nil, template: nil, locals: nil, formats: nil, default_format: nil)
