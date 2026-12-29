@@ -66,6 +66,7 @@ pub fn lift<V: Vfs + ?Sized>(vfs: &V, dir: &Path, app: &mut App) {
         }
         walked.insert(name);
     }
+    app.config_for_options = lift.options && !lift.files.is_empty();
     let mut methods: Vec<MethodDef> = Vec::new();
     let mut dispatch = String::from("def config_for_source(name)\ncase name.to_s\n");
     for (i, (name, file)) in lift.files.into_iter().filter_map(|(name, file)| Some((name, file.ok()??))).enumerate() {
@@ -74,7 +75,6 @@ pub fn lift<V: Vfs + ?Sized>(vfs: &V, dir: &Path, app: &mut App) {
         method.name = crate::ident::Symbol::from(format!("config_for_source__{i}"));
         methods.push(method);
     }
-    app.config_for_options = lift.options;
     if methods.is_empty() {
         return;
     }
@@ -191,14 +191,19 @@ fn read<V: Vfs + ?Sized>(vfs: &V, dir: &Path, name: &str) -> Result<Option<Metho
     }
 }
 
-/// Whether every section of `config/<name>.yml` is a mapping, so that
-/// `config_for` answers an `OrderedOptions` and not a list, a scalar or nil.
+/// Whether every section of `config/<name>.yml` is a mapping with keys, so
+/// that `config_for` answers an `OrderedOptions` that is not blank, or nil.
 /// An empty section answers `shared`'s options.
 fn holds_options<V: Vfs + ?Sized>(vfs: &V, dir: &Path, name: &str) -> bool {
     let Ok(text) = vfs.read_to_string(&dir.join(format!("config/{name}.yml"))) else { return false };
     let Ok(serde_yaml_ng::Value::Mapping(sections)) = serde_yaml_ng::from_str(&without_erb(&text)) else { return false };
     let shared = sections.contains_key("shared");
-    !sections.is_empty() && sections.iter().all(|(name, section)| section.is_mapping() || (shared && section.is_null() && name != "shared"))
+    !sections.is_empty()
+        && sections.iter().all(|(name, section)| match section {
+            serde_yaml_ng::Value::Mapping(keys) => !keys.is_empty(),
+            serde_yaml_ng::Value::Null => shared && name != "shared",
+            _ => false,
+        })
 }
 
 /// `text` with `0` for the value of each `<%= %>` and nothing for the other tags.

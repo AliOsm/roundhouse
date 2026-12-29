@@ -387,18 +387,19 @@ end
 }
 
 #[test]
-fn a_hash_method_that_spinels_options_lack_is_an_error_on_spinel() {
-    let overlay = || {
-        app_with_model(
-            "each_option",
-            "class EachOption\n  def self.print\n    Rails.configuration.uploads.each { |key, value| puts key, value }\n  end\nend\n",
-        )
-    };
-    let (_, spinel) = overlay().emit(roundhouse::project::BuildTarget::Spinel);
-    let (_, ruby) = overlay().emit(roundhouse::project::BuildTarget::Ruby);
+fn a_method_that_reads_the_options_as_a_hash_is_an_error_on_spinel() {
+    for call in ["each { |key, value| puts key, value }", "symbolize_keys", "to_json", "is_a?(Hash)", "dup", "public_send(:label)"] {
+        let overlay = || {
+            app_with_model("hash_read", &format!("class HashRead\n  def self.value\n    Rails.configuration.uploads.{call}\n  end\nend\n"))
+        };
+        let name = call.split([' ', '(']).next().unwrap();
 
-    assert_errors_name(&spinel, "`each` on an `ActiveSupport::OrderedOptions`");
-    assert!(ruby.is_empty(), "{}", ruby.join("\n"));
+        let (_, spinel) = overlay().emit(roundhouse::project::BuildTarget::Spinel);
+        let (_, ruby) = overlay().emit(roundhouse::project::BuildTarget::Ruby);
+
+        assert_errors_name(&spinel, &format!("`{name}` on an `ActiveSupport::OrderedOptions`"));
+        assert!(ruby.is_empty(), "{call}: {}", ruby.join("\n"));
+    }
 }
 
 #[test]
@@ -421,12 +422,72 @@ fn every_way_to_assign_the_options_reads_their_keys_on_spinel() {
 }
 
 #[test]
+fn a_setting_under_x_leaves_the_top_level_setting_of_that_name() {
+    app_with_model(
+        "client",
+        "class Client\n  def deliver\n    :delivered\n  end\n\n  def self.deliver\n    Rails.configuration.uploads.deliver\n  end\n\n  def self.label\n    Rails.configuration.x.uploads.label\n  end\nend\n",
+    )
+    .write("config/application.rb", "module Demo\nclass Application < Rails::Application\nconfig.x.uploads = config_for(:uploads)\nend\nend\n")
+    .write("config/initializers/client.rb", "Rails.application.config.uploads = Client.new\n")
+    .write("app/models/limits.rb", "class Limits\nend\n")
+    .run_ruby("raise Client.deliver.inspect unless Client.deliver == :delivered\nraise Client.label.inspect unless Client.label == \"shared\"\nputs \"x passed\"\n")
+    .assert_passes();
+}
+
+#[test]
+fn active_support_methods_read_the_options_as_a_hash() {
+    app_with_model(
+        "converted",
+        "class Converted\n  def self.values\n    options = Rails.configuration.uploads\n    [options.symbolize_keys, options.stringify_keys, options.to_json, options.deep_merge({ z: 1 })[:z], Rails.application.config_for(:uploads).deep_symbolize_keys]\n  end\nend\n",
+    )
+    .run_ruby_env(
+        "expected = [{ max_file_size: 16384, label: \"shared\" }, { \"max_file_size\" => 16384, \"label\" => \"shared\" }, \"{\\\"max_file_size\\\":16384,\\\"label\\\":\\\"shared\\\"}\", 1, { max_file_size: 16384, label: \"shared\" }]\nraise Converted.values.inspect unless Converted.values == expected\nputs \"converted passed\"\n",
+        &[("RAILS_ENV", "test")],
+    )
+    .assert_passes();
+}
+
+const FALLBACK: &str = "class Fallback\n  def self.setting\n    Rails.configuration.fallback || \"none\"\n  end\n\n  def self.limit\n    options = Rails.application.config_for(:only_production) || { limit: 7 }\n    options[:limit]\n  end\nend\n";
+
+const FALLBACK_SCRIPT: &str = "raise \"limit\" unless Fallback.limit == 7\nraise \"setting\" unless Fallback.setting == \"none\"\nputs \"fallback passed\"\n";
+
+#[test]
+fn an_environment_without_a_section_answers_nil() {
+    app_with_model("fallback", FALLBACK)
+        .write("config/only_production.yml", "production:\n  limit: 1\n")
+        .write("config/application.rb", "module Demo\nclass Application < Rails::Application\nconfig.uploads = config_for(:uploads)\nconfig.fallback = config_for(:only_production)\nend\nend\n")
+        .run_ruby_env(FALLBACK_SCRIPT, &[("RAILS_ENV", "development")])
+        .assert_passes();
+}
+
+#[test]
+#[ignore = "requires the Spinel toolchain"]
+fn an_environment_without_a_section_answers_nil_on_spinel() {
+    app_with_model("fallback", FALLBACK)
+        .write("config/only_production.yml", "production:\n  limit: 1\n")
+        .write("config/application.rb", "module Demo\nclass Application < Rails::Application\nconfig.uploads = config_for(:uploads)\nconfig.fallback = config_for(:only_production)\nend\nend\n")
+        .run_spinel_env(FALLBACK_SCRIPT, &[("RAILS_ENV", "development")])
+        .assert_passes();
+}
+
+#[test]
+fn an_options_subclass_that_includes_enumerable_answers_its_methods_on_spinel() {
+    let (_, errors) = app_with_model(
+        "counted",
+        "class Counted < ActiveSupport::OrderedOptions\n  include Enumerable\n\n  def each(&block)\n    to_h.each(&block)\n  end\n\n  def self.total\n    Counted.new.count\n  end\nend\n",
+    )
+    .emit(roundhouse::project::BuildTarget::Spinel);
+
+    assert!(!errors.iter().any(|e| e.contains("`count` on an")), "{}", errors.join("\n"));
+}
+
+#[test]
 fn a_file_that_holds_no_options_is_an_error_on_spinel() {
     let (_, empty) = empty_file_app().emit(roundhouse::project::BuildTarget::Spinel);
     let (_, list) = app().write("config/uploads.yml", "shared:\n  - 1\n").emit(roundhouse::project::BuildTarget::Spinel);
 
-    assert_errors_name(&empty, "has a section that is not a mapping");
-    assert_errors_name(&list, "has a section that is not a mapping");
+    assert_errors_name(&empty, "must exist and hold only sections with keys");
+    assert_errors_name(&list, "must exist and hold only sections with keys");
 }
 
 fn empty_file_app() -> emit_and_run::Overlay {

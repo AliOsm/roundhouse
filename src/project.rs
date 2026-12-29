@@ -2224,7 +2224,7 @@ fn inject_spinel_active_support_requires(files: &mut Vec<(String, String)>, app:
     }
     requires.push_str("end\n");
     let mut sigs = Vec::new();
-    if own(&|text| text.contains("OrderedOptions")) || names_config_for(files) {
+    if own(&|text| text.contains("OrderedOptions")) || app.config_for_options {
         requires.push_str("require_relative \"runtime/ordered_options_spinel\"\n");
         sigs.push("ordered_options_spinel");
     }
@@ -12811,7 +12811,7 @@ fn report_config_for(app: &App, target: BuildTarget) {
     // only a call with no receiver or on `self`, which the second walk
     // never counts.
     let reason = if target == BuildTarget::Spinel {
-        "a file that `config_for` reads is missing, or has a section that is not a mapping, which the spinel runtime does not support".to_string()
+        "each file that `config_for` reads must exist and hold only sections with keys on the spinel runtime, and one does not".to_string()
     } else {
         format!("`config_for` parses its YAML file when it runs, and the {} runtime has no YAML parser", target.as_str())
     };
@@ -13954,7 +13954,7 @@ fn spinel_files_with_source_markers(
     // `spinel_base_files` (the toolchain tree) and `--target spinel`
     // both come through here. The ruby family calls `spinel_files`
     // directly and keeps `ConfigurationFile`.
-    if !names_config_for(&files) {
+    if !app.config_for_options {
         drop_yaml_configuration_file(&mut files);
     }
     inject_spinel_active_support_requires(&mut files, app)?;
@@ -15489,10 +15489,6 @@ fn drop_yaml_configuration_file(files: &mut Vec<(String, String)>) {
         path != "runtime/active_support_configuration_file.rb"
             && path != "sig/runtime/active_support_configuration_file.rbs"
     });
-}
-
-fn names_config_for(files: &[(String, String)]) -> bool {
-    files.iter().any(|(path, text)| path.ends_with(".rb") && !path.starts_with("runtime/") && text.contains("config_for"))
 }
 
 fn apply_pagination_demand(files: &mut Vec<(String, String)>) -> Result<(), String> {
