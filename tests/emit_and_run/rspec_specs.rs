@@ -1064,3 +1064,50 @@ fn the_gemfile_names_factory_bot_for_a_minitest_suites_factories() {
     assert!(errors.is_empty(), "{errors:?}");
     assert!(std::fs::read_to_string(emitted.join("Gemfile")).unwrap().contains("gem \"factory_bot\""));
 }
+
+#[test]
+fn faker_reads_its_translations_beside_the_apps_i18n() {
+    const FACTORY: &str = r##"FactoryBot.define do
+  factory :article do
+    title { Faker::Lorem.sentence(word_count: 4) }
+    body { "#{Faker::Name.name} wrote #{Faker::Lorem.paragraph} at length" }
+  end
+end
+"##;
+    const SPEC_BODY: &str = r#"require "rails_helper"
+
+RSpec.describe Article, type: :model do
+  it "fills a factory" do
+    expect(create(:article).title.split.length).to eq(4)
+  end
+
+  it "answers in another locale, and in English where that has no translation" do
+    Faker::Config.locale = :"pt-BR"
+    expect(Faker::Address.country).to eq("Lugar Nenhum")
+    expect(Faker::Creature::Bird.common_name).to be_a(String)
+    Faker::Config.locale = nil
+    expect(Faker::Address.country).not_to eq("Lugar Nenhum")
+  end
+
+  it "keeps the app's own translations" do
+    expect(I18n.t("greeting")).to eq("Hello from the app")
+    expect(Faker::Internet.email).to include("@")
+  end
+end
+"#;
+    let file = "test/models/models_article_factory_spec_test.rb";
+    let overlay = || {
+        factory_app(SPEC_BODY)
+            .write("spec/factories/articles.rb", FACTORY)
+            .write("config/locales/greeting.en.yml", "en:\n  greeting: Hello from the app\n")
+            .write("config/locales/faker.pt-BR.yml", "pt-BR:\n  faker:\n    address:\n      country: [Lugar Nenhum]\n")
+    };
+    overlay().run_test(file).assert_passes();
+    // Named by the factory alone.
+    let only_factory = "require \"rails_helper\"\n\nRSpec.describe Article, type: :model do\n  it(\"fills\") { expect(create(:article).title).to be_present }\nend\n";
+    let app = overlay().write("spec/models/article_factory_spec.rb", only_factory);
+    let (emitted, errors) = app.emit(roundhouse::project::BuildTarget::Ruby);
+    assert!(errors.is_empty(), "{errors:?}");
+    assert!(std::fs::read_to_string(emitted.join("Gemfile")).unwrap().contains("gem \"faker\""));
+    overlay().write("spec/models/article_factory_spec.rb", only_factory).run_test(file).assert_passes();
+}
