@@ -335,10 +335,13 @@ impl<'a> Records<'a> {
         } else {
             stream_name(&[named(model, &record)?])
         };
+        let mut binds: Vec<Expr> = bind.into_iter().collect();
         let mut written = self.written(&call, model, &record, stream, given_action, options, span)?;
         // A refresh asks for its own job.
         if call.later && call.action != "refresh" {
             let job = if call.action == "render" { "Turbo::Streams::BroadcastJob" } else { "Turbo::Streams::ActionBroadcastJob" };
+            // Not as the job runs: only the partial is rendered then, and what it is given is the call's.
+            hoist(&mut written, &mut binds);
             let work = Expr::new(
                 span,
                 ExprNode::Lambda {
@@ -353,14 +356,13 @@ impl<'a> Records<'a> {
             );
             written = send(streams_channel(span), "_rh_later", vec![lit_str(job, span), work], span);
         }
-        Some(match bind {
-            Some(bind) => {
-                let mut both = Expr::new(span, ExprNode::Seq { exprs: vec![bind, written] });
-                both.ty = Some(Ty::Nil);
-                both
-            }
-            None => written,
-        })
+        if binds.is_empty() {
+            return Some(written);
+        }
+        binds.push(written);
+        let mut all = Expr::new(span, ExprNode::Seq { exprs: binds });
+        all.ty = Some(Ty::Nil);
+        Some(all)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -398,7 +400,15 @@ impl<'a> Records<'a> {
             (Some(_), Some(_)) => return None,
             (None, None) => match call.action {
                 "replace" | "update" | "remove" => element_id(model, record, None, span)?,
-                "append" | "prepend" | "action" => lit_str(&model.plural(), span),
+                "append" | "prepend" | "action" => match model.methods.iter().find(|m| m.name.as_str() == "broadcast_target_default") {
+                    None => lit_str(&model.plural(), span),
+                    // The class's own, which turbo-rails asks for the list.
+                    Some(own) if own.receiver == MethodReceiver::Class => {
+                        let class = Expr::new(span, ExprNode::Const { path: model.name.split("::").map(Symbol::from).collect() });
+                        self.target(Expr { ty: Some(Ty::Str), ..read(&class, "broadcast_target_default") }, model, record, span)?
+                    }
+                    Some(_) => return None,
+                },
                 _ => return None,
             },
         };
@@ -635,6 +645,43 @@ fn lit_str(value: &str, span: Span) -> Expr {
     let mut e = Expr::new(span, ExprNode::Lit { value: Literal::Str { value: value.to_string() } });
     e.ty = Some(Ty::Str);
     e
+}
+
+/// Moves what `call` is given out of it, each to a local bound before it, down to the arguments of the partial it renders.
+fn hoist(call: &mut Expr, binds: &mut Vec<Expr>) {
+    let rendering = |e: &Expr| matches!(&*e.node, ExprNode::Send { recv: Some(r), .. }
+        if matches!(&*r.node, ExprNode::Const { path } if matches!(path.first().map(|s| s.as_str()), Some("Views")) || path.last().is_some_and(|s| s.as_str() == "ViewHelpers")))
+        && !matches!(&*e.node, ExprNode::Send { method, .. } if matches!(method.as_str(), "dom_id" | "html_escape"));
+    let ExprNode::Send { args, .. } = &mut *call.node else { return };
+    for arg in args {
+        if let ExprNode::Hash { entries, kwargs: true } = &mut *arg.node {
+            for (_, value) in entries {
+                hoist_value(value, &rendering, binds);
+            }
+        } else {
+            hoist_value(arg, &rendering, binds);
+        }
+    }
+}
+
+fn hoist_value(value: &mut Expr, rendering: &dyn Fn(&Expr) -> bool, binds: &mut Vec<Expr>) {
+    if let ExprNode::Cast { value: inner, .. } = &mut *value.node {
+        return hoist_value(inner, rendering, binds);
+    }
+    if rendering(value) {
+        return hoist(value, binds);
+    }
+    if matches!(&*value.node, ExprNode::Lit { .. } | ExprNode::SelfRef) {
+        return;
+    }
+    let name = Symbol::from(format!("bc_given_{}_{}", value.span.end, binds.len()));
+    let mut read = Expr::new(value.span, ExprNode::Var { id: VarId(0), name: name.clone() });
+    read.ty = value.ty.clone();
+    let given = std::mem::replace(value, read);
+    let ty = given.ty.clone();
+    let mut bind = Expr::new(given.span, ExprNode::Assign { target: LValue::Var { id: VarId(0), name }, value: given });
+    bind.ty = ty;
+    binds.push(bind);
 }
 
 fn streams_channel(span: Span) -> Expr {

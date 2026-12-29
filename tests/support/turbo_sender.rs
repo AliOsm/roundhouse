@@ -15,6 +15,14 @@ pub fn overlay() -> emit_and_run::Overlay {
     badge.broadcast_update_to "b", target: [badge, :edit], html: "e"
   end
 
+  def self.pin(article)
+    text = +"old"
+    Pin.new.broadcast_append_to "p", html: "x"
+    article.broadcast_update_later_to "p", target: "t", html: "is #{text}"
+    article.broadcast_replace_later_to "p", target: "t", partial: "notes/line", locals: { mark: text.upcase }
+    text << "er"
+  end
+
   def self.render(article)
     article.broadcast_render_to "r", partial: "notes/frag", locals: { mark: "?" }
   end
@@ -42,6 +50,10 @@ end
         .write(
             "app/models/badge.rb",
             "class Badge\n  include ActiveModel::Model\n  include Turbo::Broadcastable\n\n  attr_accessor :id, :name\n\n  def to_param\n    \"badge:#{id}\"\n  end\n\n  def to_partial_path\n    \"badges/badge\"\n  end\nend\n",
+        )
+        .write(
+            "app/models/pin.rb",
+            "class Pin < ApplicationRecord\n  self.table_name = \"articles\"\n\n  def self.broadcast_target_default\n    \"pinned\"\n  end\nend\n",
         )
         .write("app/views/badges/_badge.html.erb", "<b><%= badge.name %></b>\n")
         .write("app/views/notes/_line.html.erb", "<i><%= article.title %><%= mark %></i>\n")
@@ -77,6 +89,18 @@ end
 class SenderTest < ActionCable::Channel::TestCase
   include ActiveJob::TestHelper
   include Turbo::Broadcastable::TestHelper
+
+  test "what a broadcast for later is given is the call's" do
+    article = articles(:one)
+    Sender.pin(article)
+    assert_equal [%(<turbo-stream action="append" target="pinned"><template>x</template></turbo-stream>)],
+      broadcasts("p").map { |sent| JSON.parse(sent) }
+    perform_enqueued_jobs
+    assert_equal [
+      %(<turbo-stream action="update" target="t"><template>is old</template></turbo-stream>),
+      %(<turbo-stream action="replace" target="t"><template><i>#{article.title}OLD</i>\n</template></turbo-stream>)
+    ], broadcasts("p").map { |sent| JSON.parse(sent) }.last(2)
+  end
 
   test "a class that is no record" do
     Sender.award(Badge.new(id: 3, name: "gold"))

@@ -80,7 +80,7 @@ pub(super) fn expand(app: &mut App) {
                 }
             };
             give("to_model", "    self\n");
-            give("to_key", if anywhere("id") { "    key = id\n    key ? [key] : nil\n" } else { "    nil\n" });
+            give("to_key", if anywhere("id") { "    key = id\n    return key if key.is_a?(Array)\n    key ? [key] : nil\n" } else { "    nil\n" });
             // Rails' calls `persisted?`, so a class without one has no `to_param` to answer with.
             if anywhere("persisted?") {
                 give("to_param", "    return nil unless persisted?\n    key = to_key\n    return nil if key.nil?\n    return nil unless key.all?\n    key.join(\"-\")\n");

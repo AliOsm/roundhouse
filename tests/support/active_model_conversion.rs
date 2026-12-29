@@ -34,6 +34,7 @@ end
             "app/models/desk/stamp.rb",
             "module Desk\n  class Stamp\n    extend ActiveModel::Naming\n    include ActiveModel::Conversion\n\n    def to_key\n      [\"a_b\", \"2\"]\n    end\n\n    def persisted?\n      true\n    end\n  end\nend\n",
         )
+        .write("app/models/pair.rb", "class Pair\n  include ActiveModel::Conversion\n\n  def id\n    [7, 9]\n  end\nend\n")
         .write("app/models/bare.rb", "class Bare\n  include ActiveModel::Conversion\nend\n")
         .write("app/models/bell.rb", "class Bell\n  include Turbo::Broadcastable\n\n  def to_param\n    \"bell\"\n  end\nend\n")
         // The app's own code: a script beside the tree is not compiled with it.
@@ -71,6 +72,7 @@ puts blank.to_key.inspect, blank.to_param.inspect
 puts season.to_key.inspect, season.to_param.inspect, season.to_partial_path
 puts stamp.to_param.inspect, stamp.to_partial_path
 puts bare.to_key.inspect, bare.to_partial_path
+puts Pair.new.to_key.inspect
 [Ticket.model_name, SeasonPass.model_name, Desk::Stamp.model_name].each do |name|
   puts [name.name, name.singular, name.plural, name.element, name.human].join(",")
 end
@@ -93,6 +95,7 @@ season_passes/season_pass
 desk/stamps/stamp
 nil
 bares/bare
+[7, 9]
 Ticket,ticket,tickets,ticket,Ticket
 SeasonPass,season_pass,season_passes,season_pass,Season pass
 Desk::Stamp,desk_stamp,desk_stamps,stamp,Stamp

@@ -268,7 +268,7 @@ pub(crate) fn dom_key_text(model: &Model, methods: &[MethodDef]) -> Option<Metho
     }
     let own_key = methods.iter().any(|m| m.name.as_str() == "to_key" && m.receiver == MethodReceiver::Instance);
     let body = if own_key {
-        "    key = to_key\n    return \"\" if key.nil?\n    return \"\" if key.any? { |part| part.nil? }\n    key.join(\"_\")\n"
+        "    key = to_key\n    return \"\" if key.nil?\n    return \"\" unless key.all?\n    key.join(\"_\")\n"
     } else {
         "    text = @id.to_s\n    text == \"0\" && !@persisted ? \"\" : text\n"
     };
