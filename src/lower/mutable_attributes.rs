@@ -31,14 +31,16 @@ struct Texts {
 impl Texts {
     fn new(app: &App) -> Self {
         let models = super::record_class_calls::models_by_class(app);
-        let named = |d: &MethodDef| (d.receiver == MethodReceiver::Instance).then(|| Symbol::from(d.name.as_str().trim_end_matches('=')));
+        // A class method of the name too: a scope reads it bare, and is walked as a callback is.
+        let named = |d: &MethodDef| Symbol::from(d.name.as_str().trim_end_matches('='));
         // A module's may be the reader of whatever includes it, which this does not follow.
-        let of_modules: HashSet<Symbol> = app.library_classes.iter().filter(|lc| lc.is_module).flat_map(|lc| lc.methods()).filter_map(named).collect();
+        let of_modules: HashSet<Symbol> = app.library_classes.iter().filter(|lc| lc.is_module).flat_map(|lc| lc.methods()).map(named).collect();
         let mut columns = HashMap::default();
         for model in &app.models {
             let Some(table) = app.schema.tables.get(&model.table.0) else { continue };
             let under = app.library_classes.iter().filter(|lc| !lc.is_module && models.get(&lc.name) == Some(&model.name));
-            let defined: HashSet<Symbol> = model.methods().chain(under.flat_map(|lc| lc.methods())).filter_map(named).collect();
+            let defined: HashSet<Symbol> = model.methods().chain(under.flat_map(|lc| lc.methods())).map(named).collect();
+            let aliased = |name: &Symbol| model.body.iter().any(|item| matches!(item, ModelBodyItem::Alias { new, .. } if new == name));
             let plain = table.columns.iter().filter(|c| {
                 let slot = super::column_slot::ColumnSlot::classify(c, model);
                 let kept = slot.is_temporal() || slot.is_coded() || slot.is_json() || slot.is_store() || slot.is_hstore() || slot.is_serialized() || slot.is_encrypted();
@@ -48,6 +50,7 @@ impl Texts {
                     && !c.array
                     && c.generated.is_none()
                     && !defined.contains(&c.name)
+                    && !aliased(&c.name)
                     && !of_modules.contains(&c.name)
                     && !model.enums.iter().any(|(column, _)| *column == c.name)
                     && c.name.as_str().bytes().all(|b| b == b'_' || b.is_ascii_alphanumeric())
