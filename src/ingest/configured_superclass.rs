@@ -3814,6 +3814,8 @@ fn sets_after_boot(source: &crate::span::SourceFile, name: &str) -> bool {
     struct Setters<'a> {
         name: &'a str,
         booting: bool,
+        /// Inside a block or a lambda. A method's own variable writes are read off its definition.
+        in_block: bool,
         found: bool,
     }
     impl Setters<'_> {
@@ -3821,6 +3823,16 @@ fn sets_after_boot(source: &crate::span::SourceFile, name: &str) -> bool {
             let was = std::mem::replace(&mut self.booting, false);
             visit(self);
             self.booting = was;
+        }
+        fn block(&mut self, visit: impl FnOnce(&mut Self)) {
+            let was = std::mem::replace(&mut self.in_block, true);
+            self.later(visit);
+            self.in_block = was;
+        }
+        fn variable(&mut self, name: &[u8]) {
+            if self.in_block {
+                self.named(name);
+            }
         }
         fn attribute(&mut self, read: &[u8]) {
             self.found |= !self.booting && read == self.name.as_bytes();
@@ -3835,6 +3847,12 @@ fn sets_after_boot(source: &crate::span::SourceFile, name: &str) -> bool {
             if let Some(read) = node.name().as_slice().strip_suffix(b"=") {
                 self.attribute(read);
             }
+            // A name put together as it runs may be this one. Not an object's own (`instance_variable_set("@#{scope}", v)` in a controller).
+            let on_class = || node.receiver().is_some_and(|r| r.as_constant_read_node().is_some() || r.as_constant_path_node().is_some());
+            if node.name().as_slice() == b"class_variable_set" || (node.name().as_slice() == b"instance_variable_set" && on_class()) {
+                let first = node.arguments().and_then(|a| a.arguments().iter().next());
+                self.found |= !self.booting && first.is_none_or(|a| a.as_symbol_node().is_none() && a.as_string_node().is_none());
+            }
             if matches!(node.name().as_slice(), b"setup" | b"configure") {
                 return ruby_prism::visit_call_node(self, node);
             }
@@ -3845,7 +3863,7 @@ fn sets_after_boot(source: &crate::span::SourceFile, name: &str) -> bool {
                 self.visit_arguments_node(&arguments);
             }
             if let Some(block) = node.block() {
-                self.later(|s| s.visit(&block));
+                self.block(|s| s.visit(&block));
             }
         }
         fn visit_call_target_node(&mut self, node: &ruby_prism::CallTargetNode<'pr>) {
@@ -3870,17 +3888,66 @@ fn sets_after_boot(source: &crate::span::SourceFile, name: &str) -> bool {
         fn visit_string_node(&mut self, node: &ruby_prism::StringNode<'pr>) {
             self.named(node.unescaped());
         }
+        fn visit_class_variable_write_node(&mut self, node: &ruby_prism::ClassVariableWriteNode<'pr>) {
+            self.variable(node.name().as_slice());
+            ruby_prism::visit_class_variable_write_node(self, node);
+        }
+        fn visit_class_variable_or_write_node(&mut self, node: &ruby_prism::ClassVariableOrWriteNode<'pr>) {
+            self.variable(node.name().as_slice());
+            ruby_prism::visit_class_variable_or_write_node(self, node);
+        }
+        fn visit_class_variable_and_write_node(&mut self, node: &ruby_prism::ClassVariableAndWriteNode<'pr>) {
+            self.variable(node.name().as_slice());
+            ruby_prism::visit_class_variable_and_write_node(self, node);
+        }
+        fn visit_class_variable_operator_write_node(&mut self, node: &ruby_prism::ClassVariableOperatorWriteNode<'pr>) {
+            self.variable(node.name().as_slice());
+            ruby_prism::visit_class_variable_operator_write_node(self, node);
+        }
+        fn visit_class_variable_target_node(&mut self, node: &ruby_prism::ClassVariableTargetNode<'pr>) {
+            self.variable(node.name().as_slice());
+            ruby_prism::visit_class_variable_target_node(self, node);
+        }
+        fn visit_instance_variable_write_node(&mut self, node: &ruby_prism::InstanceVariableWriteNode<'pr>) {
+            self.variable(node.name().as_slice());
+            ruby_prism::visit_instance_variable_write_node(self, node);
+        }
+        fn visit_instance_variable_or_write_node(&mut self, node: &ruby_prism::InstanceVariableOrWriteNode<'pr>) {
+            self.variable(node.name().as_slice());
+            ruby_prism::visit_instance_variable_or_write_node(self, node);
+        }
+        fn visit_instance_variable_and_write_node(&mut self, node: &ruby_prism::InstanceVariableAndWriteNode<'pr>) {
+            self.variable(node.name().as_slice());
+            ruby_prism::visit_instance_variable_and_write_node(self, node);
+        }
+        fn visit_instance_variable_operator_write_node(&mut self, node: &ruby_prism::InstanceVariableOperatorWriteNode<'pr>) {
+            self.variable(node.name().as_slice());
+            ruby_prism::visit_instance_variable_operator_write_node(self, node);
+        }
+        fn visit_instance_variable_target_node(&mut self, node: &ruby_prism::InstanceVariableTargetNode<'pr>) {
+            self.variable(node.name().as_slice());
+            ruby_prism::visit_instance_variable_target_node(self, node);
+        }
         fn visit_def_node(&mut self, node: &ruby_prism::DefNode<'pr>) {
             self.later(|s| ruby_prism::visit_def_node(s, node));
         }
         fn visit_lambda_node(&mut self, node: &ruby_prism::LambdaNode<'pr>) {
-            self.later(|s| ruby_prism::visit_lambda_node(s, node));
+            self.block(|s| ruby_prism::visit_lambda_node(s, node));
         }
     }
-    if !source.text.contains(name) {
+    if !source.text.contains(name) && !source.text.contains("class_variable_set") {
         return false;
     }
-    let mut setters = Setters { name, booting: source.path.contains("config/initializers/"), found: false };
+    // A template is not Ruby to parse: any assignment through the name counts, a comparison with it at worst.
+    if [".erb", ".haml", ".slim"].iter().any(|ext| source.path.ends_with(ext)) {
+        return source.text.contains("_variable_set")
+            || source.text.match_indices(name).any(|(at, _)| {
+                let after = source.text[at + name.len()..].trim_start();
+                source.text[..at].ends_with(['.', ':', '"', '\''])
+                    && (after.trim_start_matches(|c: char| "|&+-*/%<>^".contains(c)).starts_with('=') || after.starts_with(','))
+            });
+    }
+    let mut setters = Setters { name, in_block: false, booting: source.path.contains("config/initializers/"), found: false };
     setters.visit(&ruby_prism::parse(source.text.as_bytes()).node());
     setters.found
 }
