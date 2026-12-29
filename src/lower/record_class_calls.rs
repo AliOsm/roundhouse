@@ -71,14 +71,14 @@ pub(crate) fn apply(app: &mut App) {
     let classes = Classes::new(app);
     let mut becoming: HashSet<ClassId> = HashSet::default();
     super::for_each_sided_hook_body(app, &mut |owner, side, body| {
-        let class_side = side == Some(MethodReceiver::Class);
-        rewrite(body, &classes, Owner { class: owner, class_side }, &mut becoming);
+        rewrite(body, &classes, Owner { class: owner, side }, &mut becoming);
     });
     // Not by the walk above, which gives a library class's method no side: `class Memo < Note; def self.blank = build`.
     for lc in &mut app.library_classes {
         let class = lc.name.clone();
-        for method in lc.methods_mut().filter(|m| m.receiver == MethodReceiver::Class) {
-            rewrite(&mut method.body, &classes, Owner { class: Some(&class), class_side: true }, &mut becoming);
+        for method in lc.methods_mut() {
+            let side = Some(method.receiver);
+            rewrite(&mut method.body, &classes, Owner { class: Some(&class), side }, &mut becoming);
         }
     }
     for view in &mut app.views {
@@ -91,7 +91,13 @@ pub(crate) fn apply(app: &mut App) {
 #[derive(Clone, Copy, Default)]
 struct Owner<'a> {
     class: Option<&'a ClassId>,
-    class_side: bool,
+    side: Option<MethodReceiver>,
+}
+
+impl<'a> Owner<'a> {
+    fn model(&self, classes: &Classes, side: MethodReceiver) -> Option<&'a ClassId> {
+        self.class.filter(|c| self.side == Some(side) && classes.tables.contains_key(*c))
+    }
 }
 
 fn rewrite(e: &mut Expr, classes: &Classes, owner: Owner<'_>, becoming: &mut HashSet<ClassId>) {
@@ -101,7 +107,7 @@ fn rewrite(e: &mut Expr, classes: &Classes, owner: Owner<'_>, becoming: &mut Has
         "build" => {
             let class = match recv {
                 Some(r) if !matches!(&*r.node, ExprNode::SelfRef) => classes.named(r),
-                _ => owner.class.filter(|c| owner.class_side && classes.tables.contains_key(*c)).cloned(),
+                _ => owner.model(classes, MethodReceiver::Class).cloned(),
             };
             // An Array of attributes builds a record from each.
             let many = args.first().is_some_and(|a| matches!(&*a.node, ExprNode::Array { .. }) || matches!(a.ty, Some(Ty::Array { .. })));
@@ -115,7 +121,7 @@ fn rewrite(e: &mut Expr, classes: &Classes, owner: Owner<'_>, becoming: &mut Has
                 && block.is_none()
                 && match recv.as_ref() {
                     Some(r) if !matches!(&*r.node, ExprNode::SelfRef) => !matches!(&*r.node, ExprNode::Const { .. }),
-                    _ => !owner.class_side,
+                    _ => owner.model(classes, MethodReceiver::Instance).is_some(),
                 } =>
         {
             let Some(target) = classes.named(&args[0]) else { return };
