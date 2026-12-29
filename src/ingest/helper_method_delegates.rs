@@ -7,20 +7,16 @@ use crate::dialect::ControllerBodyItem;
 use crate::expr::{Expr, ExprNode, Literal};
 use crate::ident::{ClassId, Symbol};
 
-// Not `headers`, `response` or `request_forgery_protection_token`: a view reaches those by the declaration alone.
-const DELEGATED: &[&str] = &["params", "session", "cookies", "flash", "request", "action_name", "controller_name", "controller_path"];
-
 pub(super) fn drop_declared(app: &mut App) {
-    for name in DELEGATED {
-        let name = Symbol::from(*name);
-        let Some(declarers) = app.helper_method_declarers.get(&name) else { continue };
-        // Not any controller's, nor any class's: another's own `params` is not what this declaration shows.
-        let defined = app.library_classes.iter().any(|lc| lc.is_module && lc.methods().any(|m| m.name == name))
-            || declarers.iter().any(|declarer| defines(app, declarer, &name));
-        if !defined {
-            app.view_visible_controller_methods.remove(&name);
-            app.helper_method_declarers.remove(&name);
-        }
+    // Not `request`, `response` or the rest: a view reads those alike either way, or by the declaration alone.
+    let name = Symbol::from("params");
+    let Some(declarers) = app.helper_method_declarers.get(&name) else { return };
+    // Not any controller's, nor any class's: another's own `params` is not what this declaration shows.
+    let defined = app.library_classes.iter().any(|lc| lc.is_module && lc.methods().any(|m| m.name == name))
+        || declarers.iter().any(|declarer| defines(app, declarer, &name));
+    if !defined {
+        app.view_visible_controller_methods.remove(&name);
+        app.helper_method_declarers.remove(&name);
     }
 }
 
@@ -32,7 +28,7 @@ fn defines(app: &App, controller: &ClassId, name: &Symbol) -> bool {
         let Some(controller) = app.controllers.iter().find(|c| c.name == id) else { break };
         let own = controller.body.iter().any(|item| match item {
             ControllerBodyItem::Action { action, .. } => action.name == *name,
-            ControllerBodyItem::Unknown { expr, .. } => reads(expr, name.as_str()),
+            ControllerBodyItem::Unknown { expr, .. } => reads(expr, name.as_str()) || super::delegate_declarations::declares_forwarder(expr, name.as_str()),
             _ => false,
         });
         if own {
