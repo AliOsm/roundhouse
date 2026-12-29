@@ -2746,6 +2746,7 @@ module ActiveRecord
           @_assoc_owner.instance_variable_set(loaded_ivar, false) if @_assoc_owner.instance_variable_defined?(loaded_ivar)
           held_ivar = :"@__held_#{@_assoc_name}"
           @_assoc_owner.instance_variable_set(held_ivar, nil) if @_assoc_owner.instance_variable_defined?(held_ivar)
+          @_assoc_owner._rh_set_batch_peers(nil) if @_assoc_owner.respond_to?(:_rh_set_batch_peers)
         end
         self
       end
@@ -3384,6 +3385,7 @@ module ActiveRecord
         cache_ivar = :"@#{@_assoc_name}_cache"
         @_assoc_owner.instance_variable_set(loaded_ivar, false) if @_assoc_owner.instance_variable_defined?(loaded_ivar)
         @_assoc_owner.instance_variable_set(cache_ivar, nil) if @_assoc_owner.instance_variable_defined?(cache_ivar)
+        @_assoc_owner._rh_set_batch_peers(nil) if @_assoc_owner.respond_to?(:_rh_set_batch_peers)
       end
     end
   end
@@ -4261,10 +4263,12 @@ module ActiveRecord
 
     def destroy
       was_persisted = persisted?
+      _rh_set_batch_peers(nil) if respond_to?(:_rh_set_batch_peers)
       res = super
       if was_persisted && destroyed?
         _adjust_loaded_parent_counter_caches(-1)
         _invalidate_auto_cached_parents(false)
+        _rh_clear_destroyed_associations if respond_to?(:_rh_clear_destroyed_associations)
       end
       res
     end
