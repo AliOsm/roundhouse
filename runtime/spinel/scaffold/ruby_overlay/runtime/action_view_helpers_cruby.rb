@@ -215,7 +215,15 @@ module ActionView
       "<label#{render_attrs(attrs)}>"
     end
 
-    def self.form_builder_field(method_name, model_name, id_prefix, record, field, rest_args = [])
+    def self.form_builder_field(method_name, model_name, id_prefix, record, field, rest_args = [], errors = false)
+      html = form_builder_field_tag(method_name, model_name, id_prefix, record, field, rest_args)
+      return html unless errors && !record.nil? && record.error_messages_for(field.to_s).any?
+      # Not around the hidden input ahead of a check box, as in Rails; a value's `>` is escaped.
+      hidden = method_name == "check_box" ? html[/\A<input[^>]*type="hidden"[^>]*>/].to_s : ""
+      "#{hidden}<div class=\"field_with_errors\">#{html[hidden.length..]}</div>"
+    end
+
+    def self.form_builder_field_tag(method_name, model_name, id_prefix, record, field, rest_args)
       field_str = field.to_s
       case method_name
       when "label"

@@ -51,7 +51,7 @@ pub(super) fn emit_form_builder_inline(
         && field_symbol(Some(field)).is_none()
         && let Some(method_name) = dynamic_form_field_method(kind)
     {
-        return emit_dynamic_form_field(method_name, field, &args[1..], binding, ctx);
+        return emit_dynamic_form_field(method_name, field, &args[1..], shows_errors(kind, binding, ctx), binding, ctx);
     }
     if let Some((field, rest)) = args.split_first()
         && field_symbol(Some(field)).is_none()
@@ -708,6 +708,15 @@ fn through_own_proc(tag: Expr, flag: &Symbol) -> Expr {
     let mut whole = Expr::new(Span::synthetic(), ExprNode::Seq { exprs: vec![hold, chosen] });
     whole.ty = Some(crate::ty::Ty::Str);
     whole
+}
+
+/// Whether a field of `kind` is wrapped, by Rails' default proc, where its record has errors on it.
+fn shows_errors(kind: FormBuilderMethod, binding: &FormBuilderBinding, ctx: &ViewCtx) -> bool {
+    kind.wraps_field_errors()
+        && !binding.recordless
+        && binding.metadata_class(ctx).is_some_and(|class| ctx.i18n.has_errors_for(class))
+        && !leaves_field_errors(ctx)
+        && !ctx.i18n.field_error_proc_compiled()
 }
 
 /// Rails' default `field_error_proc`: a control whose field has errors
@@ -3582,11 +3591,34 @@ pub(super) fn emit_form_builder_block_inline(
                     } else {
                         open_args.push(literal_opts);
                     }
-                    let open = view_helpers_call("form_builder_label_open", open_args);
-                    let mut out = vec![accumulator_append_call(open, ctx)];
+                    let mut out = Vec::new();
+                    let mut wrap = [None, None];
+                    if shows_errors(kind, binding, ctx) {
+                        let seq = ctx.temp_seq.get();
+                        ctx.temp_seq.set(seq + 1);
+                        let var = |name: &str| Expr::new(Span::synthetic(), ExprNode::Var { id: VarId(0), name: Symbol::from(name) });
+                        let (name, flag) = (format!("rh_field_name_{seq}"), format!("rh_field_errors_{seq}"));
+                        let assign = |name: &str, value: Expr| Expr::new(
+                            Span::synthetic(),
+                            ExprNode::Assign { target: crate::expr::LValue::Var { id: VarId(0), name: Symbol::from(name) }, value },
+                        );
+                        out.push(assign(&name, send(Some(rw(field)), "to_s", vec![], None, false)));
+                        let messages = send(Some(var(binding.record_var.as_str())), "error_messages_for", vec![var(&name)], None, true);
+                        out.push(assign(&flag, send(Some(messages), "any?", vec![], None, false)));
+                        open_args[2] = var(&name);
+                        wrap = ["<div class=\"field_with_errors\">", "</div>"].map(|text| Some(Expr::new(Span::synthetic(), ExprNode::If {
+                            cond: var(&flag),
+                            then_branch: accumulator_append_call(lit_str(text.to_string()), ctx),
+                            else_branch: super::nil_lit(),
+                        })));
+                    }
+                    let [before, after] = wrap;
+                    out.extend(before);
+                    out.push(accumulator_append_call(view_helpers_call("form_builder_label_open", open_args), ctx));
                     let inner = ctx.with_locals(params.iter().map(|p| p.as_str().to_string()));
                     out.extend(walk_body(body, &inner));
                     out.push(accumulator_append_call(lit_str("</label>".to_string()), ctx));
+                    out.extend(after);
                     return Some(out);
                 }
                 let (field, rest) = args.split_first()?;
@@ -6228,6 +6260,7 @@ fn emit_dynamic_form_field(
     method_name: &str,
     field: &Expr,
     rest_args: &[Expr],
+    errors: bool,
     binding: &FormBuilderBinding,
     ctx: &ViewCtx,
 ) -> Vec<Expr> {
@@ -6261,6 +6294,7 @@ fn emit_dynamic_form_field(
             record_expr,
             rw(field),
             rest_array,
+            Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Bool { value: errors } }),
         ],
     );
     vec![accumulator_append_call(call, ctx)]

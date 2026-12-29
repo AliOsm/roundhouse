@@ -9,6 +9,10 @@
 mod layout_by_action_app;
 #[path = "emit_and_run/layout_by_action.rs"]
 mod layout_by_action;
+#[path = "support/child_form_model_app.rs"]
+mod child_form_model_app;
+#[path = "emit_and_run/child_form_model.rs"]
+mod child_form_model;
 #[path = "support/route_params_app.rs"]
 mod route_params_app;
 #[path = "emit_and_run/route_params.rs"]

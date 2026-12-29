@@ -44,6 +44,10 @@ use std::process::Command;
 
 use roundhouse::ingest::ingest_app;
 
+#[path = "support/child_form_model_app.rs"]
+mod child_form_model_app;
+#[path = "spinel_toolchain/child_form_model.rs"]
+mod child_form_model;
 #[path = "support/emit_and_run.rs"]
 mod emit_and_run;
 #[path = "support/collection_check_box_values_app.rs"]
