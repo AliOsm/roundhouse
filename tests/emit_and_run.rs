@@ -25067,6 +25067,10 @@ mod module_conditional_constant_app;
 mod module_conditional_constant;
 #[path = "emit_and_run/serialize_yaml.rs"]
 mod serialize_yaml;
+#[path = "emit_and_run/macro_defines_twice.rs"]
+mod macro_defines_twice;
+#[path = "emit_and_run/own_reader_over_generated.rs"]
+mod own_reader_over_generated;
 #[path = "emit_and_run/static_rows_macro.rs"]
 mod static_rows_macro;
 #[path = "emit_and_run/static_data_macro.rs"]
@@ -25270,6 +25274,10 @@ mod rescue_from_env_guard;
 mod url_options_hash_local_app;
 #[path = "emit_and_run/url_options_hash_local.rs"]
 mod url_options_hash_local;
+#[path = "support/formless_collection_select_app.rs"]
+mod formless_collection_select_app;
+#[path = "emit_and_run/formless_collection_select.rs"]
+mod formless_collection_select;
 #[path = "support/as_json_keyword_call_app.rs"]
 mod as_json_keyword_call_app;
 #[path = "support/params_merge_wins_app.rs"]
