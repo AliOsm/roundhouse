@@ -247,6 +247,7 @@ class ForwardBox
   def or_else(d); @x.nil? ? d : @x; end
   def put(v); @x=v; end
   def put_present(v); return if v.nil?; @x=v; end
+  def put_branch(v, other); if v.nil?; v=other; else; @x=v; end; end
   def self.make(item); new(item); end
   def initialize(x); @x=x; end
   def value; @x; end
@@ -293,6 +294,7 @@ class ForwardBox[T]
   def or_else: (T d) -> T
   def put: (T? v) -> void
   def put_present: (T? v) -> void
+  def put_branch: (T? v, T? other) -> void
   def self.make: (Integer item) -> instance
   def initialize: (T? x) -> void
   def value: () -> T?
@@ -728,6 +730,9 @@ fn main() {
     slot.put_present(Some(2));
     slot.put_present(None);
     assert_eq!(slot.or_else(42), 2);
+    slot.put_branch(Some(3), None);
+    slot.put_branch(None, Some(4));
+    assert_eq!(slot.or_else(42), 3);
     slot.put(None);
     assert_eq!(slot.or_else(42), 42);
     assert_eq!(ForwardBox::make(42).value(), Some(42));
@@ -918,6 +923,9 @@ fun main() {
     slot.putPresent(2L)
     slot.putPresent(null)
     check(slot.orElse(42L) == 2L)
+    slot.putBranch(3L, null)
+    slot.putBranch(null, 4L)
+    check(slot.orElse(42L) == 3L)
     slot.put(null)
     check(slot.orElse(42L) == 42L)
     check(Lookup.run() == 42L)
@@ -1499,6 +1507,19 @@ fn rust_rejects_wrapping_a_bare_parameter_before_a_nullable_writer_guard() {
         ).unwrap();
         let error = rust::emit_library_classes(&classes).unwrap_err();
         assert!(error.contains("Slot#put") && error.contains("T?"), "{error}");
+    }
+}
+
+#[test]
+fn rust_checks_nullable_generic_constructor_and_keyword_arguments() {
+    for (call, method) in [("Slot.new(x).missing", "new"), ("s.test(v: x)", "test")] {
+        let classes = parse_library_with_rbs(
+            format!("class Slot\n def initialize(v); @v=v; end\n def missing; @v.nil?; end\n def test(v:); v.nil?; end\nend\nclass Caller\n def relay(x,s); {call}; end\nend").as_bytes(),
+            "class Slot[T]\n def initialize: (T? v) -> void\n def missing: () -> bool\n def test: (v: T?) -> bool\nend\nclass Caller[T]\n def relay: (T x, Slot[T] s) -> bool\nend",
+            "slot.rb",
+        ).unwrap();
+        let error = rust::emit_library_classes(&classes).unwrap_err();
+        assert!(error.contains(&format!("Slot#{method}")) && error.contains("T?"), "{error}");
     }
 }
 

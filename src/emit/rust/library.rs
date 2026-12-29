@@ -634,26 +634,54 @@ fn check_generic_nil_tests(class: &LibraryClass) -> Result<(), String> {
         Some(ty)
     }
 
-    fn collect(e: &Expr, params: &Params, writes: &mut Vec<Symbol>, checks: &mut Vec<Symbol>) -> Result<(), String> {
+    fn collect(e: &Expr, params: &mut Params, writes: &mut Vec<Symbol>, checks: &mut Vec<Symbol>) -> Result<(), String> {
+        // A write in one arm does not shadow a parameter in the other.
+        // After the join only bindings unchanged on both paths are safe.
+        if let ExprNode::If { cond, then_branch, else_branch } = &*e.node {
+            collect(cond, params, writes, checks)?;
+            let mut left = params.clone();
+            collect(then_branch, &mut left, writes, checks)?;
+            collect(else_branch, params, writes, checks)?;
+            params.retain(|name, _| left.contains_key(name));
+            return Ok(());
+        }
+        let mut names = Vec::new();
+        crate::analyze::rebound_names(e, &mut names);
+        let mut block;
+        let params = if matches!(&*e.node, ExprNode::Lambda { .. }) {
+            block = params.clone();
+            &mut block
+        } else {
+            params
+        };
+        for name in names {
+            params.remove(name.as_str());
+        }
         match &*e.node {
             ExprNode::Assign { target: LValue::Ivar { name }, value }
                 if bare(value, params).is_some() => writes.push(name.clone()),
-            ExprNode::Send { recv: Some(r), method, args, block: None, .. } => {
+            ExprNode::Send { recv, method, args, .. } => {
                 if method.as_str() == "nil?" && args.is_empty()
-                    && let ExprNode::Ivar { name } = &*r.node
+                    && let Some(ExprNode::Ivar { name }) = recv.as_ref().map(|r| &*r.node)
                 {
                     checks.push(name.clone());
                 }
                 // Passing an unconstrained T to a T? writer would wrap
                 // nil before the callee can run its guard.
-                if args.iter().any(|a| bare(a, params).is_some())
-                    && let Some(bound @ Ty::Class { id, args: types }) = r.ty.as_ref().map(Ty::peel_nilable)
+                let receiver = if method.as_str() == "new" {
+                    e.ty.as_ref()
+                } else {
+                    recv.as_ref().and_then(|r| r.ty.as_ref())
+                };
+                if !args.is_empty()
+                    && let Some(bound @ Ty::Class { id, args: types }) = receiver.map(Ty::peel_nilable)
                     && !types.is_empty()
-                    && let Some(formals) = super::expr::global_class_method_param_tys(
+                    && let Some(formals) = super::expr::global_class_method_params(
                         id.0.as_str().rsplit("::").next().unwrap(), method.as_str(),
                     )
-                    && args.iter().zip(formals).any(|(arg, formal)| {
-                        bare(arg, params).is_some_and(|ty| is_option_of(&formal.subst_self(bound), ty))
+                    && super::expr::aligned_args(args, Some(&formals)).iter().zip(&formals).any(|(arg, formal)| {
+                        arg.as_ref().and_then(|a| bare(a, params))
+                            .is_some_and(|ty| is_option_of(&formal.ty.subst_self(bound), ty))
                     })
                 {
                     return Err(format!("{}#{method} cannot receive a bare type parameter as T? in Rust. Forward a nullable parameter instead", id.0));
@@ -670,8 +698,8 @@ fn check_generic_nil_tests(class: &LibraryClass) -> Result<(), String> {
     let (mut writes, mut checks) = (Vec::new(), Vec::new());
     for m in &class.methods {
         let mut params = super::method::collect_param_types(m);
-        params.retain(|name, ty| super::expr::util::is_option_ty(ty) && !crate::lower::rebinds_local(&m.body, name));
-        collect(&m.body, &params, &mut writes, &mut checks)?;
+        params.retain(|_, ty| super::expr::util::is_option_ty(ty));
+        collect(&m.body, &mut params, &mut writes, &mut checks)?;
     }
     if let Some(name) = checks.iter().find(|name| writes.contains(name)) {
         return Err(format!("{} tests @{name}.nil? after storing a bare type parameter. Use a nullable parameter (T?) for the write", class.name.0));

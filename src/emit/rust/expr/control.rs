@@ -200,8 +200,19 @@ pub(super) fn emit_if(cond: &Expr, then_branch: &Expr, else_branch: &Expr) -> St
     // Rust scope, so a `let json = X` in one branch doesn't carry the
     // binding into the other branch or the statements after the if.
     let cond_s = emit_cond(cond);
-    let then_s = with_declared_vars_scope(|| emit_expr_tail(then_branch));
-    let else_s = with_declared_vars_scope(|| emit_expr_tail(else_branch));
+    let arm = |branch: &Expr| {
+        let text = with_declared_vars_scope(|| emit_expr_tail(branch));
+        // A branch-local binding is a statement even at the end of a block.
+        if matches!(&*branch.node, ExprNode::Assign { target: LValue::Var { .. }, .. })
+            && text.starts_with("let ") && !text.ends_with(';')
+        {
+            format!("{text};")
+        } else {
+            text
+        }
+    };
+    let then_s = arm(then_branch);
+    let else_s = arm(else_branch);
     // Not a bare literal beside an owned String: the two arms of a Rust `if` are one type, and a literal is a `&str`
     let is_str_lit = |e: &Expr| matches!(&*e.node, ExprNode::Lit { value: Literal::Str { .. } });
     let owned = |e: &Expr, s: &str| {

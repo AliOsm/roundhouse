@@ -45,6 +45,12 @@ fn registered_receiver<'a>(recv: &'a Expr, method: &str) -> Option<&'a str> {
         && ctx.global_instance_methods.get(class)?.contains(method)).then_some(class)
 }
 
+/// Keep validation and emission on the same positional and keyword slots.
+pub(in crate::emit::rust) fn aligned_args(args: &[Expr], params: Option<&[crate::ty::Param]>) -> Vec<Option<Expr>> {
+    params.and_then(|p| unpack_trailing_kwargs(args, p))
+        .unwrap_or_else(|| args.iter().cloned().map(Some).collect())
+}
+
 pub(super) fn emit_send(
     recv: Option<&Expr>,
     method: &str,
@@ -486,10 +492,7 @@ pub(super) fn emit_send(
         // registry), so call sites unknown to the registry retain the
         // existing positional fallback.
         let rich_params = super::global_class_method_params(class, method);
-        let effective_args: Vec<Option<Expr>> = rich_params
-            .as_ref()
-            .and_then(|rp| unpack_trailing_kwargs(args, rp))
-            .unwrap_or_else(|| args.iter().cloned().map(Some).collect());
+        let effective_args = aligned_args(args, rich_params.as_deref());
         if let Some(param_tys) = param_tys {
             let mut out: Vec<String> = Vec::with_capacity(param_tys.len().max(effective_args.len()));
             for (i, _) in param_tys.iter().enumerate() {
