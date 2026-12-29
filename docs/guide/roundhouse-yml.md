@@ -234,7 +234,14 @@ form:
   which changes no verdict, and `include` of `ActiveJob::TestHelper`,
   which every emitted test has;
 - `RSpec::Matchers.define`, so a spec that uses the custom matcher is
-  refused rather than misread.
+  refused rather than misread;
+- `require "webmock/rspec"` and `WebMock.disable_net_connect!` (with
+  literal `allow:` hosts and `allow_localhost:`), ahead of every
+  example, and `stub_request` in the examples;
+- `VCR.configure` that hooks into WebMock, for what it does to an
+  example with no cassette: a request nothing stubs raises. The error is
+  WebMock's, and a request only an `ignore_request` block lets through
+  raises too. An example that names `VCR` is refused.
 
 Every example starts from an emptied database with `test/fixtures`
 loaded, whatever the transaction mode. A `spec/fixtures` folder is not
