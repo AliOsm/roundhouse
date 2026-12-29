@@ -3845,7 +3845,21 @@ fn emit_fields_for(
     Some(out)
 }
 
+/// `name` read as `with` in `e`, but in a block that binds it.
+fn renamed_var(e: &mut Expr, name: &Symbol, with: &Symbol) {
+    match &mut *e.node {
+        ExprNode::Lambda { params, .. } if params.contains(name) => return,
+        ExprNode::Var { name: read, .. } if read == name => *read = with.clone(),
+        ExprNode::Assign { target: super::LValue::Var { name: written, .. }, .. } if written == name => *written = with.clone(),
+        _ => {}
+    }
+    e.node.for_each_child_mut(&mut |c| renamed_var(c, name, with));
+}
+
 fn mentions_var(e: &Expr, name: &Symbol) -> bool {
+    if matches!(&*e.node, ExprNode::Lambda { params, .. } if params.contains(name)) {
+        return false;
+    }
     let mut found = matches!(&*e.node, ExprNode::Var { name: read, .. } if read == name);
     e.node.for_each_child(&mut |c| found |= mentions_var(c, name));
     found
@@ -3909,7 +3923,13 @@ pub(super) fn emit_formless_fields_for(span: Span, args: &[Expr], block: &Expr, 
     };
     let record = record.filter(|record| !matches!(&*record.node, ExprNode::Lit { value: Literal::Nil }));
     let there = record.is_some_and(|record| matches!(record.ty.as_ref(), Some(crate::ty::Ty::Class { .. })));
-    if !there && (record.is_none() && worked_out.is_some() || ctx.ivar_models.contains_key(&model_name) || ctx.record_classes.contains_key(&model_name)) {
+    // One worked out may be any variable's, but for one with a `[` in it.
+    let bracketed = match &*first.node {
+        ExprNode::StringInterp { parts } => parts.iter().any(|part| matches!(part, InterpPart::Text { value } if value.contains('['))),
+        _ => field_symbol(Some(first)).is_some_and(|name| name.as_str().contains('[')),
+    };
+    let any_page_record = worked_out.is_some() && !bracketed && !(ctx.ivar_models.is_empty() && ctx.record_classes.is_empty());
+    if !there && (record.is_none() && worked_out.is_some() || any_page_record || ctx.ivar_models.contains_key(&model_name) || ctx.record_classes.contains_key(&model_name)) {
         return refuse("without a record it reads the page's variable of that name, which is not modeled");
     }
     let var = |name: &str| Expr::new(Span::synthetic(), ExprNode::Var { id: VarId(0), name: Symbol::from(name) });
@@ -3963,6 +3983,9 @@ pub(super) fn emit_formless_fields_for(span: Span, args: &[Expr], block: &Expr, 
                 return None;
             }
             fields.insert(0, nested_builder_object(&binding, param, &model_name, &record_var, &body, None)?);
+            // Numbered as the record is: the block around this one may hand on a builder of the same name.
+            let own = Symbol::from(format!("{form_param}_builder{seq}"));
+            fields.iter_mut().for_each(|e| renamed_var(e, param, &own));
         }
         Some(fields)
     };
@@ -3988,6 +4011,19 @@ pub(super) fn emit_formless_fields_for(span: Span, args: &[Expr], block: &Expr, 
         }
         // The name, the record, then what is made of the name: the record's expression may write to it.
         out.insert(0, assign(&given, send(Some(grounded(&name)), "to_s", vec![], None, false)));
+        // Not written as if it named fields: what Rails makes of these two is not modeled.
+        let unnamed = Expr::new(Span::synthetic(), ExprNode::BoolOp {
+            op: crate::expr::BoolOpKind::Or,
+            surface: Default::default(),
+            left: send(Some(var(&given)), "empty?", vec![], None, false),
+            right: send(Some(var(&given)), "end_with?", vec![lit_str("[]".to_string())], None, true),
+        });
+        let error = Expr::new(Span::synthetic(), ExprNode::Const { path: vec![Symbol::from("ArgumentError")] });
+        out.push(Expr::new(Span::synthetic(), ExprNode::If {
+            cond: unnamed,
+            then_branch: send(None, "raise", vec![error, lit_str("fields_for outside a form: an empty name, or one that ends in `[]`, is not supported".to_string())], None, true),
+            else_branch: super::nil_lit(),
+        }));
         out.push(assign(&attr, view_helpers_call("html_escape", vec![var(&given)])));
         out.push(assign(&id, view_helpers_call("object_name_id", vec![var(&given)])));
     }

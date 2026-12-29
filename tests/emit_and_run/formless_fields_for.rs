@@ -24,6 +24,13 @@ fn what_it_does_not_write_is_reported() {
 const HANDED_PAGE: &str = r##"<% @cards.each_with_index do |card, i| %><%= fields_for "loan[cards_attributes][#{i}]", card do |f| %><%= render "loans/card", f: f %><p><%= f.label :tag1, "T" %></p><% end %><% end %>
 "##;
 
+/// One builder inside another of the same name, each handed on, and a block that binds the name for its own.
+const HANDED_TWICE: &str = r##"<%= fields_for :outer, @cards.first do |f| %><%= fields_for :inner, @cards.last do |f| %><%= render "loans/card", f: f %><% end %><%= render "loans/card", f: f %><% end %>
+"##;
+
+const REBOUND: &str = r##"<%= fields_for :card, @cards.first do |f| %><% ["x"].each do |f| %><i><%= f %></i><% end %><%= f.text_field :tag1 %><% end %>
+"##;
+
 const HANDED: &str = r##"require "test_helper"
 
 class LoansControllerTest < ActionDispatch::IntegrationTest
@@ -51,4 +58,22 @@ fn its_builder_is_handed_to_a_partial_or_the_page_reported() {
     handed().run_test(TEST).assert_passes();
     let (_emitted, errors) = handed().emit(roundhouse::project::BuildTarget::Spinel);
     assert!(errors.iter().any(|e| e.contains("fields_for")), "{errors:?}");
+}
+
+#[test]
+fn builders_of_one_name_are_told_apart() {
+    let page = |page: &str, wanted: &str| {
+        let test = HANDED.split("  test ").next().unwrap().to_owned()
+            + "  test \"the page\" do\n    get \"/loans/new\"\n    assert_equal %w["
+            + wanted
+            + "], response.body.scan(/name=\"(\\w+\\[tag1\\])\"/).flatten\n  end\nend\n";
+        app()
+            .write("app/views/loans/new.html.erb", page)
+            .write("app/views/loans/_card.html.erb", "<p><%= f.text_field :tag1, class: \"k\" %></p>\n")
+            .write(TEST, &test)
+    };
+    page(HANDED_TWICE, "inner[tag1] outer[tag1]").run_test(TEST).assert_passes();
+    page(REBOUND, "card[tag1]").run_test(TEST).assert_passes();
+    let (_emitted, errors) = page(REBOUND, "card[tag1]").emit(roundhouse::project::BuildTarget::Spinel);
+    assert!(errors.is_empty(), "{errors:?}");
 }
