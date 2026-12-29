@@ -49,7 +49,9 @@ const PAGE: &str = r##"<%= form_with(model: @loan, url: "/loans") do |f| %><%= f
 <% (1..2).each do |i| %><p><%= cf.label "tag#{i}", "Tag" %><%= cf.text_field "tag#{i}", class: "t" %></p>
 <p><%= cf.check_box "tag#{i}", { checked: true } %></p>
 <p><%= cf.label "tag#{i}" do %><b>B</b><% end %></p>
-<% end %><p><%= cf.date_field :due %></p>
+<% end %><p><%= cf.label :tag1 do %><b>L</b><% end %></p>
+<p><%= cf.label "tag1".to_s do %><%= cf.text_field "tag2".to_s %><% end %></p>
+<p><%= cf.date_field :due %></p>
 <% end %><% end %>
 "##;
 
@@ -75,6 +77,8 @@ const WANT: &str = r##"      <p><div class="field_with_errors"><label for="loan_
       <p><label for="loan_cards_attributes_0_tag2">Tag</label><input class="t" type="text" value="b" name="loan[cards_attributes][0][tag2]" id="loan_cards_attributes_0_tag2" /></p>
       <p><input name="loan[cards_attributes][0][tag2]" type="hidden" value="0" autocomplete="off" /><input type="checkbox" value="1" checked="checked" name="loan[cards_attributes][0][tag2]" id="loan_cards_attributes_0_tag2" /></p>
       <p><label for="loan_cards_attributes_0_tag2"><b>B</b></label></p>
+      <p><div class="field_with_errors"><label for="loan_cards_attributes_0_tag1"><b>L</b></label></div></p>
+      <p><div class="field_with_errors"><label for="loan_cards_attributes_0_tag1"><input type="text" value="b" name="loan[cards_attributes][0][tag2]" id="loan_cards_attributes_0_tag2" /></label></div></p>
       <p><input type="date" name="loan[cards_attributes][0][due]" id="loan_cards_attributes_0_due" /></p>
       <p><label for="loan_cards_attributes_1_tag1">First tag</label></p>
       <p><input type="text" value="a" name="loan[cards_attributes][1][tag1]" id="loan_cards_attributes_1_tag1" /></p>
@@ -84,5 +88,7 @@ const WANT: &str = r##"      <p><div class="field_with_errors"><label for="loan_
       <p><label for="loan_cards_attributes_1_tag2">Tag</label><input class="t" type="text" name="loan[cards_attributes][1][tag2]" id="loan_cards_attributes_1_tag2" /></p>
       <p><input name="loan[cards_attributes][1][tag2]" type="hidden" value="0" autocomplete="off" /><input type="checkbox" value="1" checked="checked" name="loan[cards_attributes][1][tag2]" id="loan_cards_attributes_1_tag2" /></p>
       <p><label for="loan_cards_attributes_1_tag2"><b>B</b></label></p>
+      <p><label for="loan_cards_attributes_1_tag1"><b>L</b></label></p>
+      <p><label for="loan_cards_attributes_1_tag1"><input type="text" name="loan[cards_attributes][1][tag2]" id="loan_cards_attributes_1_tag2" /></label></p>
       <p><input value="2026-01-02" type="date" name="loan[cards_attributes][1][due]" id="loan_cards_attributes_1_due" /></p>
 "##;

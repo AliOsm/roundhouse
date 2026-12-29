@@ -3638,7 +3638,11 @@ pub(super) fn emit_form_builder_block_inline(
             let inner = ctx.with_locals(params.iter().map(|p| p.as_str().to_string()));
             out.extend(walk_body(body, &inner));
             out.push(accumulator_append_call(lit_str("</label>".to_string()), ctx));
-            Some(out)
+            // Not the app's own `field_error_proc`: it takes one tag, and this one is written around a body.
+            if ctx.i18n.field_error_proc_compiled() {
+                return Some(out);
+            }
+            Some(wrap_field_errors(out, kind, positional.first().copied(), binding, ctx))
         }
         FormBuilderMethod::FieldsFor => {
             emit_fields_for(binding, &positional, opts.as_slice(), params, body, ctx)
@@ -6110,6 +6114,21 @@ fn dynamic_form_field_method(kind: FormBuilderMethod) -> Option<&'static str> {
 /// What stands for a field's name while it is written.
 const FIELD_NAME_MARK: &str = "rhfieldmark";
 
+/// The locals named for the marked field, by its number: one inside a label's block would write over the label's.
+fn own_locals(e: &mut Expr, seq: usize) {
+    let numbered = |name: &mut Symbol| {
+        if name.as_str().contains(FIELD_NAME_MARK) {
+            *name = Symbol::from(name.as_str().replace(FIELD_NAME_MARK, &format!("field{seq}")));
+        }
+    };
+    match &mut *e.node {
+        ExprNode::Var { name, .. } => numbered(name),
+        ExprNode::Assign { target: crate::expr::LValue::Var { name, .. }, .. } => numbered(name),
+        _ => {}
+    }
+    e.node.for_each_child_mut(&mut |c| own_locals(c, seq));
+}
+
 /// Whether `e` reads the record, or anything else, by the marked name.
 fn reads_marked(e: &Expr) -> bool {
     let named = match &*e.node {
@@ -6159,6 +6178,7 @@ fn emit_field_named_at_render(field: &Expr, texted: bool, binding: &FormBuilderB
         let escaped = Symbol::from(format!("rh_field_attr_{seq}"));
         let attr = Expr::new(Span::synthetic(), ExprNode::Var { id: VarId(0), name: escaped.clone() });
         written.iter_mut().for_each(|statement| mark_text(statement, FIELD_NAME_MARK, &var(), &attr));
+        written.iter_mut().for_each(|statement| own_locals(statement, seq));
         // `Tags::Base#sanitized_method_name`.
         let shown = send(Some(var()), "delete_suffix", vec![lit_str("?".to_string())], None, true);
         let mut out = vec![assign(&escaped, view_helpers_call("html_escape", vec![shown]))];
