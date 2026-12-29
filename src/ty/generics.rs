@@ -11,9 +11,10 @@ impl crate::dialect::MethodDef {
     /// order. Align once before body typing and positional target emission.
     pub(crate) fn attach_library_signature(&mut self, mut sig: Ty) {
         use super::ParamKind;
-        // Singleton factories return instance and have no free class
-        // parameter in their own signature. Their keywords still need alignment.
-        if (sig.contains_class_param() || self.receiver == MethodReceiver::Class)
+        // Neither a singleton factory nor a concrete initializer needs to
+        // mention T. Both still have to agree with the Ruby argument order.
+        if (sig.contains_class_param() || self.receiver == MethodReceiver::Class
+            || self.name.as_str() == "initialize")
             && let Ty::Fn(function) = &mut sig
         {
             for (i, param) in self.params.iter().enumerate() {
