@@ -16277,14 +16277,14 @@ fn emit_library_class_decl_inner(
         methods_traveling_with_constant_call(lc, &positioned, same_file_method);
     let method_in_ordered_body = |m: &MethodDef| {
         ordered_body
-            && !m.name_span.is_synthetic()
-            && body_file.is_some_and(|file| m.name_span.file == file)
+            && (ran.place_in_macro(m).is_some()
+                || !m.name_span.is_synthetic() && body_file.is_some_and(|file| m.name_span.file == file))
     };
     if ordered_body {
         body.extend(
             lc.methods()
                 .filter(|m| method_in_ordered_body(m))
-                .map(|m| (ran.place(m.name_span), BodyItem::Method(m))),
+                .map(|m| (ran.place_of_method(m), BodyItem::Method(m))),
         );
     }
     for (slot, start) in &moved_includes {
@@ -16293,7 +16293,7 @@ fn emit_library_class_decl_inner(
     body.extend(ordered_includes.iter().map(|(start, inc)| (ran.place_at(*start), BodyItem::Include(inc))));
     for index in &moved_methods {
         let method = lc.method_at(*index);
-        body.push((ran.place(method.name_span), BodyItem::Method(method)));
+        body.push((ran.place_of_method(method), BodyItem::Method(method)));
     }
     body.sort_by_key(|(at, _)| *at);
     // Every require the file needs at its TOP: the class-body calls and
@@ -16589,7 +16589,7 @@ fn emit_library_class_decl_inner(
                                     if same_file && m.name_span.start > call.span.start {
                                         continue;
                                     }
-                                    let method_at = if same_file { ran.place(m.name_span) } else { ran.place_of(call) };
+                                    let method_at = if same_file { ran.place_of_method(m) } else { ran.place_of(call) };
                                     body.push((method_at, BodyItem::Method(m)));
                                     let pos = moved_methods.binary_search(&m_idx).unwrap_err();
                                     moved_methods.insert(pos, m_idx);
@@ -17316,6 +17316,9 @@ fn emit_library_class_decl_inner(
             let params = copy.params.clone();
             let block_param = copy.block_param.clone();
             rewrite_renamed_concern_super(&mut copy.body, &lc.name, orig, &params, block_param.as_ref());
+        }
+        if let Some(name) = m.replaced_name() {
+            owned.get_or_insert_with(|| m.clone()).name = Symbol::from(name);
         }
         render_library_method(s, owned.as_ref().unwrap_or(m), &body_pad);
         if super::record_reads::marks_as_written(lc, m) {

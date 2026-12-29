@@ -52,8 +52,10 @@ pub enum BodyItem {
     Call(Expr),
     /// One module an `include` took, held here and nowhere else.
     Include(Include),
-    /// A method, held here and nowhere else.
-    Method(Box<MethodDef>),
+    /// A method, held here and nowhere else. The step is that of the macro
+    /// call that defined it, whose index counts the statements ahead of it:
+    /// such a method stands where the list has it, whatever its span says.
+    Method(Box<MethodDef>, Option<MacroStep>),
     /// Where a method or a statement being walked is, until the list takes it
     /// in. A method may be written in a Concern or a macro.
     Listed {
@@ -84,7 +86,7 @@ impl BodyStatement {
         match &self.item {
             BodyItem::Constant((_, expr)) | BodyItem::TopLevelConstant((_, expr)) | BodyItem::Variable(expr) | BodyItem::Call(expr) => expr.span,
             BodyItem::Include(include) => include.span,
-            BodyItem::Method(method) => method.name_span,
+            BodyItem::Method(method, _) => method.name_span,
             BodyItem::Listed { span, .. } | BodyItem::Dropped { span, .. } => *span,
         }
     }
@@ -92,8 +94,8 @@ impl BodyStatement {
     pub fn step(&self) -> Option<MacroStep> {
         match &self.item {
             BodyItem::Constant((_, expr)) | BodyItem::TopLevelConstant((_, expr)) | BodyItem::Variable(expr) | BodyItem::Call(expr) => expr.cold().macro_step,
-            BodyItem::Include(_) | BodyItem::Method(_) => None,
-            BodyItem::Listed { step, .. } | BodyItem::Dropped { step, .. } => *step,
+            BodyItem::Include(_) => None,
+            BodyItem::Method(_, step) | BodyItem::Listed { step, .. } | BodyItem::Dropped { step, .. } => *step,
         }
     }
 
@@ -118,16 +120,16 @@ impl BodyStatement {
         }
     }
 
-    fn method(&self) -> Option<&MethodDef> {
+    pub(crate) fn method(&self) -> Option<&MethodDef> {
         match &self.item {
-            BodyItem::Method(method) => Some(method),
+            BodyItem::Method(method, _) => Some(method),
             _ => None,
         }
     }
 
     fn method_mut(&mut self) -> Option<&mut MethodDef> {
         match &mut self.item {
-            BodyItem::Method(method) => Some(method),
+            BodyItem::Method(method, _) => Some(method),
             _ => None,
         }
     }
@@ -139,9 +141,9 @@ impl BodyStatement {
 
     /// Takes a method out and leaves its place; false when no span names it, and the entry is to go.
     fn vacate(&mut self) -> Option<MethodDef> {
-        let span = self.method()?.name_span;
-        match std::mem::replace(&mut self.item, BodyItem::Listed { span, step: None }) {
-            BodyItem::Method(method) => Some(*method),
+        let (span, step) = (self.method()?.name_span, self.step());
+        match std::mem::replace(&mut self.item, BodyItem::Listed { span, step }) {
+            BodyItem::Method(method, _) => Some(*method),
             _ => unreachable!("checked above"),
         }
     }
@@ -229,7 +231,7 @@ impl ClassBody {
         let (mut methods, mut constants) = (Vec::new(), Vec::new());
         for statement in &mut self.0 {
             match &mut statement.item {
-                BodyItem::Method(method) => methods.push(&mut method.body),
+                BodyItem::Method(method, _) => methods.push(&mut method.body),
                 BodyItem::Constant((_, value)) | BodyItem::TopLevelConstant((_, value)) => constants.push(value),
                 _ => {}
             }
@@ -252,7 +254,7 @@ impl ClassBody {
         if written && !copy {
             let listed = |s: &BodyStatement| matches!(s.item, BodyItem::Listed { .. }) && s.span() == span;
             if let Some(i) = self.0.iter().position(listed) {
-                self.0[i].item = BodyItem::Method(Box::new(method));
+                self.0[i].item = BodyItem::Method(Box::new(method), self.0[i].step());
                 return;
             }
         }
@@ -265,7 +267,7 @@ impl ClassBody {
         } else {
             (self.0.len(), self.0.last().map_or(0, |s| s.at))
         };
-        self.0.insert(index, BodyStatement { item: BodyItem::Method(Box::new(method)), at });
+        self.0.insert(index, BodyStatement { item: BodyItem::Method(Box::new(method), None), at });
     }
 
     /// Methods the class's own of the same name override, so none goes behind one of those. A generated one goes
@@ -278,7 +280,7 @@ impl ClassBody {
             if !is_generated(span) {
                 let same = |s: &BodyStatement| s.method().is_some_and(|m| m.name == method.name && m.receiver == method.receiver);
                 match self.0.iter().position(same) {
-                    Some(i) => self.0.insert(i, BodyStatement { item: BodyItem::Method(Box::new(method)), at: self.0[i].at }),
+                    Some(i) => self.0.insert(i, BodyStatement { item: BodyItem::Method(Box::new(method), None), at: self.0[i].at }),
                     None => self.add_method(method),
                 }
                 continue;
@@ -286,7 +288,7 @@ impl ClassBody {
             let first = self.0.iter().position(|s| s.method().is_some());
             let index = first.map_or(self.0.len(), |i| i + ahead);
             let at = index.checked_sub(1).map_or(0, |i| self.0[i].at);
-            self.0.insert(index, BodyStatement { item: BodyItem::Method(Box::new(method)), at });
+            self.0.insert(index, BodyStatement { item: BodyItem::Method(Box::new(method), None), at });
             ahead += 1;
         }
     }
@@ -312,7 +314,7 @@ impl ClassBody {
         let mut methods = methods.into_iter();
         for &i in &slots {
             let Some(method) = methods.next() else { break };
-            self.0[i].item = BodyItem::Method(Box::new(method));
+            self.0[i].item = BodyItem::Method(Box::new(method), self.0[i].step());
         }
         self.0.retain(|s| !s.is_vacated());
         methods.for_each(|method| self.add_method(method));
@@ -805,6 +807,23 @@ impl<'a> RunOrder<'a> {
             let constant = s.constant()?;
             Some((BodyPlace { index, listed: true, start: constant.1.span.start }, constant))
         })
+    }
+
+    /// Where a macro's call defined `method`, an entry of this list; none for
+    /// one no macro did. By the entry: a macro's methods can share a span, and
+    /// another file may have written it.
+    pub fn place_in_macro(&self, method: &MethodDef) -> Option<BodyPlace> {
+        let entry = |s: &BodyStatement| match &s.item {
+            BodyItem::Method(m, Some(_)) => std::ptr::eq(&**m, method),
+            _ => false,
+        };
+        let index = self.body.0.iter().position(entry)?;
+        Some(BodyPlace { index, listed: true, start: method.name_span.start })
+    }
+
+    /// Where the class defines `method`, an entry of this list.
+    pub fn place_of_method(&self, method: &MethodDef) -> BodyPlace {
+        self.place_in_macro(method).unwrap_or_else(|| self.place(method.name_span))
     }
 
     /// Where the item `span` names runs.

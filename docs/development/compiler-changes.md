@@ -72,6 +72,9 @@ A pass adds each through a method that knows its place:
 - a method with `lc.add_method(method)`: in the place listed for its span, else
   where its offset says, else (generated, or a copy of one `def`) at the end.
   `lc.add_overridable_methods` is for ones the class's own definitions override;
+  Where a macro defines one name twice with statements between, the first is a
+  method too, under a name of its own (`MethodDef::replaced_name` gives the
+  one it had), so a pass treats it as any other;
 - a constant with `lc.add_constant(name, value)`: where its value is written, or
   ahead of the body when no source wrote it. A constant made from a call's
   argument takes that argument's span (`dry_types::add_constants`);

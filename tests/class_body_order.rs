@@ -25,7 +25,7 @@ fn ran(app: &App, class: &str) -> Vec<String> {
         source[span.start as usize..span.end as usize].split_whitespace().collect::<Vec<_>>().join(" ")
     };
     // A method a pass made has no source text to quote.
-    let generated = |s: &&BodyStatement| matches!(s.item, roundhouse::class_body::BodyItem::Method(_)) && s.span().file.0 == 0;
+    let generated = |s: &&BodyStatement| matches!(s.item, roundhouse::class_body::BodyItem::Method(..)) && s.span().file.0 == 0;
     body.iter().filter(|s| !generated(s)).map(|s| text(s.span())).collect()
 }
 
@@ -60,7 +60,8 @@ fn a_macros_statements_run_at_each_call() {
     )]);
     let body = statements(&app, "Gauge");
     let by_call: Vec<Option<(u32, u32)>> = body.iter().map(|s| s.step().map(|step| (step.at.start, step.index))).collect();
-    let between = ran(&app, "Gauge").iter().position(|s| s == "@between = 5").unwrap();
+    let own_write = |s: &BodyStatement| s.step().is_none() && matches!(s.item, roundhouse::class_body::BodyItem::Variable(_));
+    let between = body.iter().position(own_write).unwrap();
     let (first, second) = (&by_call[..between], &by_call[between + 1..]);
     let steps = |calls: &[Option<(u32, u32)>]| calls.iter().flatten().copied().collect::<Vec<_>>();
     assert!(!steps(first).is_empty() && steps(first).len() == steps(second).len(), "{body:#?}");

@@ -1233,6 +1233,22 @@ impl UnsupportedFormal {
     }
 }
 
+impl MethodDef {
+    /// What the name of a definition a later one of its name replaced starts with, then its number and `_`.
+    const REPLACED: &str = "__roundhouse_replaced_";
+
+    /// Names a definition a macro's later one of the name replaced, `number` among those of the call. Every pass
+    /// sees it as a method of its own, and the emit writes the name it had, where the macro defined it.
+    pub fn hide_replaced(&mut self, number: usize) {
+        self.name = Symbol::from(format!("{}{number}_{}", Self::REPLACED, self.name.as_str()));
+    }
+
+    /// The name such a definition had; none for any other method.
+    pub fn replaced_name(&self) -> Option<&str> {
+        self.name.as_str().strip_prefix(Self::REPLACED)?.split_once('_').map(|(_, name)| name)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MethodDef {
     pub name: Symbol,
@@ -1459,8 +1475,10 @@ impl LibraryClass {
         self.ran.insert_calls(index, calls);
     }
 
-    /// Gives the class another body and keeps its methods, which assigning `ran` would drop.
+    /// Gives the class another body and keeps its methods, which assigning `ran` would drop. For a class just
+    /// made: what its macros defined would lose its place.
     pub fn replace_body(&mut self, ran: crate::class_body::ClassBody) {
+        debug_assert!(!self.methods().any(|m| m.replaced_name().is_some()));
         let methods = self.take_methods();
         self.ran = ran;
         self.add_methods(methods);
