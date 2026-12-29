@@ -4712,6 +4712,7 @@ end
     super::sources::assert_snapshot_matches(&[], &late_sources);
     // After the concern splices, which copy items in unfolded.
     super::lock_versions::fold_lock_versions(&mut app);
+    super::batch_enumerators::expand(&mut app);
     super::gem_hooks::view_component_templates(&mut app, vfs);
     // A component's template is compiled just above, after the pass that lowers a view's `time_tag`.
     super::time_tag::lower_time_tags(&mut app);
