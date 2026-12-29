@@ -413,6 +413,7 @@ fn build_library_class(
     let recorded = crate::ingest::survey::mark();
     let written = walk_template(&rewritten, &ctx);
     let needed = tree::needed(&rewritten, &ctx);
+    let refused = crate::ingest::survey::mark();
     let built = if ruby_family && (needed || written.iter().any(refuses)) { tree::walk(&rewritten, &ctx) } else { None };
     match built {
         Some(tree) => {
@@ -420,6 +421,8 @@ fn build_library_class(
             body_stmts.extend(tree);
         }
         None => {
+            // What the builder could not take is the gap the text has recorded.
+            crate::ingest::survey::rewind(refused);
             // Not left to the text alone: it would write a setting as a key.
             if let Some(span) = needed.then(|| tree::set_wrong(&rewritten, !ruby_family)).flatten() {
                 body_stmts.push(refuse_builder(span));
