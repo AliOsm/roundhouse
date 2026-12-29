@@ -1732,6 +1732,8 @@ class TestBase
         payload = entry[:payload].to_s
         html = payload.start_with?("\"") ? JSON.parse(payload).to_s : payload
         TurboStreamElement.scan(html, elements)
+      elsif entry[:action] == :__document
+        TurboStreamElement.scan(entry[:html].to_s, elements)
       else
         action = entry[:action].to_s
         elements << TurboStreamElement.new(action, action == "refresh" ? nil : entry[:target].to_s, entry[:html].to_s)

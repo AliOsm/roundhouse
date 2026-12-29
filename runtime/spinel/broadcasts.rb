@@ -123,7 +123,7 @@ module Broadcasts
   # Broadcast a pre-rendered `<turbo-stream>` document directly over the
   # transport without wrapping it in another `<turbo-stream>` action element.
   def self.broadcast_raw(stream:, html:)
-    entry = { action: :render, stream: stream, target: "", html: html, attributes: "" }
+    entry = { action: :__document, stream: stream, target: "", html: html, attributes: "" }
     log_append(entry)
     TRANSPORTS[0].broadcast(stream, html)
     nil
@@ -133,6 +133,8 @@ module Broadcasts
   # log — used by tests and (eventually) by transport layers that
   # need to ship the fragment over the wire.
   def self.render_fragment(action:, target:, html: "", attributes: "")
+    # `broadcast_raw`'s entry, which went out as it was rendered.
+    return html if action == :__document
     turbo_stream_fragment(action.to_s, target, html, attributes)
   end
 

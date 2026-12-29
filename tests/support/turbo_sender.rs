@@ -8,6 +8,10 @@ pub fn overlay() -> emit_and_run::Overlay {
         .write(
             "app/services/sender.rb",
             r##"class Sender
+  def self.render(article)
+    article.broadcast_render_to "r", partial: "notes/frag", locals: { mark: "?" }
+  end
+
   def self.later(article)
     article.broadcast_update_later_to "s", target: "x", partial: "notes/line", locals: { mark: "*" }
   end
@@ -60,6 +64,13 @@ end
 
 class SenderTest < ActionCable::Channel::TestCase
   include ActiveJob::TestHelper
+  include Turbo::Broadcastable::TestHelper
+
+  test "the elements a rendered stream holds" do
+    article = articles(:one)
+    Sender.render(article)
+    assert_equal "remove", capture_turbo_stream_broadcasts("r").first["action"]
+  end
 
   test "a broadcast for later is a job's" do
     article = articles(:one)
