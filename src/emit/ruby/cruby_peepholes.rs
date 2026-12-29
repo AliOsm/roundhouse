@@ -57,7 +57,7 @@ pub(super) fn apply(
         let is_ar_model = is_models || model_names.contains(lc.name.0.as_str());
 
         for method in lc.methods_mut() {
-            let uses_last_match = expr_reads_last_match(&method.body);
+            let uses_last_match = expr_reads_last_match(&method.body, &regex_consts);
             rewrite_peepholes(
                 &mut method.body,
                 &regex_consts,
@@ -549,7 +549,26 @@ fn is_strip_downcase_method_body(body: &Expr, param: &str) -> bool {
     false
 }
 
-fn expr_reads_last_match(e: &Expr) -> bool {
+fn expr_reads_last_match(e: &Expr, regex_consts: &HashMap<String, RegexPrefilter>) -> bool {
+    // A Form A `<str>.to_enum(:scan, CONST).map { Regexp.last_match[0] }` node is
+    // rewritten to `ActiveSupport._rh_scan_prefiltered(<str>, CONST, ..., true)`, so
+    // its own `{ Regexp.last_match[0] }` block is consumed by the rewrite itself and
+    // must not disable prefiltering for itself (still inspect `<str>` and sibling exprs).
+    if let ExprNode::Send { recv: Some(map_recv), method: map_m, args: map_args, block: Some(map_blk), .. } =
+        &*e.node
+        && map_m.as_str() == "map"
+        && map_args.is_empty()
+        && let ExprNode::Lambda { params, body, .. } = &*map_blk.node
+        && params.is_empty()
+        && is_last_match_zero(body)
+        && let ExprNode::Send { recv: Some(src), method: te_m, args: te_args, block: None, .. } = &*map_recv.node
+        && te_m.as_str() == "to_enum"
+        && te_args.len() == 2
+        && matches!(&*te_args[0].node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "scan")
+        && lookup_regex_const(&te_args[1], regex_consts).is_some()
+    {
+        return expr_reads_last_match(src, regex_consts);
+    }
     match &*e.node {
         ExprNode::Send { recv: Some(r), method, .. }
             if method.as_str() == "last_match"
@@ -565,7 +584,7 @@ fn expr_reads_last_match(e: &Expr) -> bool {
         _ => {}
     }
     let mut found = false;
-    e.node.for_each_child(&mut |c| found |= expr_reads_last_match(c));
+    e.node.for_each_child(&mut |c| found |= expr_reads_last_match(c, regex_consts));
     found
 }
 
