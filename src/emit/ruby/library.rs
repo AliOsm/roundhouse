@@ -16220,31 +16220,32 @@ fn emit_library_class_decl_inner(
         .iter()
         .find(|m| m.name == lc.name && !m.span.is_synthetic())
         .map(|m| m.span.file);
-    let carried_visibility: Vec<Expr> = lc
-        .calls()
-        .filter(|call| call.decisions & crate::expr::INHERITED_VISIBILITY != 0)
-        .filter_map(|call| filter_carried_visibility_call(call, lc, app, classes, lowered_models))
-        .collect();
     let blocks: &[crate::app::IncludedBlock] = app.included_blocks.get(&lc.name).map_or(&[], Vec::as_slice);
     let in_block = |span: &crate::span::Span| app.in_included_block(&lc.name, *span);
     // The one order of the body, whichever file or list has the item (`crate::class_body`).
     let ran = crate::class_body::RunOrder { file: model_file, body: &lc.ran };
+    // Each where the call it narrows runs.
+    let carried_visibility: Vec<(crate::class_body::BodyPlace, Expr)> = ran
+        .calls()
+        .filter(|(_, call)| call.decisions & crate::expr::INHERITED_VISIBILITY != 0)
+        .filter_map(|(place, call)| Some((place, filter_carried_visibility_call(call, lc, app, classes, lowered_models)?)))
+        .collect();
     let mut body: Vec<_> = ran.constants().filter(|(_, constant)| is_eager(constant))
         .map(|(place, constant)| (place, BodyItem::Constant(constant))).collect();
-    body.extend(lc.ran.variables().filter(|init| {
+    body.extend(ran.variables().filter(|(_, init)| {
         // Source-ordered bodies interleave only real `@ivar` and `@@cvar` writes; keep
         // synthetic mattr/cattr `@@` seeds on the partitioned path below.
         !ordered_body || source_ordered_initializer(init)
-    }).map(|init| {
-        (ran.place_of(init), BodyItem::Initializer(init))
-    }));
+    }).map(|(place, init)| (place, BodyItem::Initializer(init))));
     // Where the source has them: a method defined before the call is the macro's to override, one after it overrides the macro's.
-    if ordered_body {
-        body.extend(replayed_in_place.iter().map(|call| (ran.place_of(call), BodyItem::Initializer(call))));
-    }
-    body.extend(constant_calls.iter().filter(|call| {
-        !(ordered_body && replayed_in_place.iter().any(|kept| std::ptr::eq(*kept, **call)))
-    }).map(|call| (ran.place_of(call), BodyItem::Call(call))));
+    body.extend(ran.calls().filter_map(|(place, call)| {
+        let among = |calls: &[&Expr]| calls.iter().any(|kept| std::ptr::eq(*kept, call));
+        if ordered_body && among(&replayed_in_place) {
+            Some((place, BodyItem::Initializer(call)))
+        } else {
+            among(&constant_calls).then_some((place, BodyItem::Call(call)))
+        }
+    }));
     // Concern-spliced and other foreign-file methods keep foreign
     // `name_span` offsets; interleave only same-file declarations.
     let body_file = model_file.or_else(|| lc.ran.variables().find_map(|init| {
@@ -16561,7 +16562,7 @@ fn emit_library_class_decl_inner(
         } else {
             replayed_class_body_calls_in(lc, app, classes)
         };
-        for call in &carried_visibility {
+        for (place, call) in &carried_visibility {
             if !call.span.is_synthetic() && call.span.file == vfile {
                 if let ExprNode::Send { method: marker, args, .. } = &*call.node {
                     let side = if marker.as_str().ends_with("_class_method") {
@@ -16570,19 +16571,19 @@ fn emit_library_class_decl_inner(
                         MethodReceiver::Instance
                     };
                     if side == MethodReceiver::Class {
-                        for ext in &replayed_for_extend {
-                            if matches!(
+                        for (ext_place, ext) in ran.calls() {
+                            if replayed_for_extend.iter().any(|kept| std::ptr::eq(*kept, ext)) && matches!(
                                 &*ext.node,
                                 ExprNode::Send { recv: None, method, block: None, .. }
                                     if method.as_str() == "extend"
                             ) && !ext.span.is_synthetic()
                                 && ext.span.file == vfile
                                 && ext.span.start < call.span.start
-                                && !in_body_replayed.iter().any(|kept| std::ptr::eq(*kept, *ext))
-                                && !constant_calls.iter().any(|kept| std::ptr::eq(*kept, *ext))
-                                && !(ordered_body && replayed_in_place.iter().any(|kept| std::ptr::eq(*kept, *ext)))
+                                && !in_body_replayed.iter().any(|kept| std::ptr::eq(*kept, ext))
+                                && !constant_calls.iter().any(|kept| std::ptr::eq(*kept, ext))
+                                && !(ordered_body && replayed_in_place.iter().any(|kept| std::ptr::eq(*kept, ext)))
                             {
-                                body.push((ran.place_of(ext), BodyItem::Call(ext)));
+                                body.push((ext_place, BodyItem::Call(ext)));
                                 in_body_replayed.push(ext);
                             }
                         }
@@ -16603,7 +16604,7 @@ fn emit_library_class_decl_inner(
                                     if same_file && m.name_span.start > call.span.start {
                                         continue;
                                     }
-                                    let method_at = if same_file { ran.place_of_method(m) } else { ran.place_of(call) };
+                                    let method_at = if same_file { ran.place_of_method(m) } else { *place };
                                     body.push((method_at, BodyItem::Method(m)));
                                     let pos = moved_methods.binary_search(&m_idx).unwrap_err();
                                     moved_methods.insert(pos, m_idx);
@@ -16612,7 +16613,7 @@ fn emit_library_class_decl_inner(
                         }
                     }
                 }
-                body.push((ran.place_of(call), BodyItem::Call(call)));
+                body.push((*place, BodyItem::Call(call)));
                 in_body_visibility.push(call);
             }
         }
@@ -17526,6 +17527,7 @@ fn emit_library_class_decl_inner(
     // ancestor.
     let inherited_visibility_calls: Vec<&Expr> = carried_visibility
         .iter()
+        .map(|(_, call)| call)
         .filter(|call| !in_body_visibility.iter().any(|kept| std::ptr::eq(*kept, *call)))
         .collect();
     if !inherited_visibility_calls.is_empty() {

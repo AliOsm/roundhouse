@@ -1607,7 +1607,8 @@ pub fn collection_select_refusal(args: &[Expr], grouped: bool) -> Option<&'stati
         return Some("it needs the field, the collection, and each method that reads it");
     }
     let (named, rest) = args.split_at(2 + methods);
-    if !literal(&named[0]) || !named[2..].iter().all(literal) {
+    // Not a field name worked out at render: the lowering writes it, or refuses it by the form's model.
+    if !(literal(&named[0]) || !matches!(&*named[0].node, ExprNode::Lit { .. })) || !named[2..].iter().all(literal) {
         return Some("needs its collection, then its value and text methods as literal Symbols or Strings: each option reads them by name, and a method named at render has no lowering");
     }
     if matches!(&*named[1].node, ExprNode::Hash { .. }) {
