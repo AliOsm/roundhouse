@@ -2529,6 +2529,30 @@ pub(crate) const BUILTIN_BLOCK_VALUE_METHODS: &[(&str, &str)] = &[
 /// The classes behind `Rails.application` and its `config`: open, so a name missing here answers untyped as before.
 pub(crate) const OPEN_FRAMEWORK_RECEIVERS: &[&str] = &["Rails::Application", "Rails::FrameworkConfig"];
 
+/// `config_for`, and each `config.<key> = config_for(:name)` that ingest lifted to a `<key>__build` method, typed as the
+/// options object they answer: a key read on it is then known to go through `method_missing`.
+pub(crate) fn register_config_for(classes: &mut HashMap<ClassId, ClassInfo>, app: &crate::app::App) {
+    if !app.config_for_options {
+        return;
+    }
+    let options = Ty::Class { id: ClassId(Symbol::from("ActiveSupport::OrderedOptions")), args: vec![].into() };
+    let config = ClassId(Symbol::from("Rails::FrameworkConfig"));
+    let keys = app.rails_application.iter().flat_map(|c| c.methods()).filter_map(|m| {
+        let key = m.name.as_str().strip_suffix("__build")?;
+        crate::ingest::config_for::is_app_config_for(&m.body, true).then_some(key)
+    });
+    for key in keys {
+        let methods = &mut classes.entry(config.clone()).or_default().instance_methods;
+        // `config.x.<key>`, which ingest lifts as `x_<key>`.
+        if let Some(key) = key.strip_prefix("x_") {
+            methods.insert(Symbol::from("x"), Ty::Class { id: config.clone(), args: vec![].into() });
+            methods.insert(Symbol::from(key), options.clone());
+        }
+        methods.insert(Symbol::from(key), options.clone());
+    }
+    classes.entry(ClassId(Symbol::from("Rails::Application"))).or_default().instance_methods.insert(Symbol::from("config_for"), options);
+}
+
 /// `Rails.application` and `Rails.application.config` (`Rails.configuration`), with what runtime/ruby/rails.rb answers
 /// on them typed. Open, not closed: an app's config takes keys of its own, which ingest lifts and `lower::config_reader`
 /// reads, and an application method the app adds (`class << Rails.application`) is its own.

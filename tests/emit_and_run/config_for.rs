@@ -312,15 +312,109 @@ fn a_file_named_only_by_another_files_erb_reads_its_file() {
 /// `ConfigurationFile.parse` reads that as `{}`, so the call answers nil.
 #[test]
 fn an_empty_file_answers_nil() {
+    empty_file_app()
+        .run_ruby_env(
+            "raise EmptyConfig.value.inspect unless EmptyConfig.value.nil?\nputs \"empty file passed\"\n",
+            &[("RAILS_ENV", "test")],
+        )
+        .assert_passes();
+}
+
+#[test]
+#[ignore = "requires the Spinel toolchain"]
+fn the_shared_section_answers_outside_an_overriding_environment_on_spinel() {
+    app()
+        .run_spinel_env(
+            "raise \"max_file_size\" unless Limits.max_file_size == 104857600\nraise \"label\" unless Limits.label == \"shared\"\nputs \"shared section passed\"\n",
+            &[("RAILS_ENV", "development")],
+        )
+        .assert_passes();
+}
+
+#[test]
+#[ignore = "requires the Spinel toolchain"]
+fn the_environment_section_overrides_the_shared_section_on_spinel() {
+    app()
+        .run_spinel_env(
+            "raise \"max_file_size\" unless Limits.max_file_size == 16384\nraise \"label\" unless Limits.label == \"shared\"\nraise \"application config\" unless Limits.from_application_config == 16384\nraise \"direct call\" unless Limits.from_direct_call == 16384\nputs \"environment section passed\"\n",
+            &[("RAILS_ENV", "test")],
+        )
+        .assert_passes();
+}
+
+#[test]
+#[ignore = "requires the Spinel toolchain"]
+fn the_options_keep_their_keys_through_a_parameter_and_an_ivar_on_spinel() {
+    app_with_model(
+        "options",
+        "class Options
+  def self.read_limit(opts)
+    opts.max_file_size
+  end
+
+  def self.through_a_parameter
+    read_limit(Rails.configuration.uploads)
+  end
+
+  def self.through_an_ivar
+    @settings = Rails.application.config_for(:uploads)
+    @settings.label
+  end
+
+  def self.safe_navigation
+    Rails.configuration.uploads&.max_file_size
+  end
+
+  def self.under_x
+    Rails.configuration.x.nested.label
+  end
+
+  def self.each_key
+    found = []
+    Rails.configuration.uploads.to_h.each { |key, _value| found << key }
+    found
+  end
+end
+",
+    )
+    .write("config/application.rb", "module Demo\nclass Application < Rails::Application\nconfig.uploads = config_for(:uploads)\nconfig.x.nested = config_for(:nested)\nend\nend\n")
+    .write("config/nested.yml", "shared:\n  label: nested\ntest:\n")
+    .run_spinel_env(
+        "raise \"parameter\" unless Options.through_a_parameter == 16384\nraise \"ivar\" unless Options.through_an_ivar == \"shared\"\nraise \"safe navigation\" unless Options.safe_navigation == 16384\nraise \"under x\" unless Options.under_x == \"nested\"\nraise \"each\" unless Options.each_key == [:max_file_size, :label]\nputs \"options passed\"\n",
+        &[("RAILS_ENV", "test")],
+    )
+    .assert_passes();
+}
+
+#[test]
+fn a_hash_method_that_spinels_options_lack_is_an_error_on_spinel() {
+    let overlay = || {
+        app_with_model(
+            "each_option",
+            "class EachOption\n  def self.print\n    Rails.configuration.uploads.each { |key, value| puts key, value }\n  end\nend\n",
+        )
+    };
+    let (_, spinel) = overlay().emit(roundhouse::project::BuildTarget::Spinel);
+    let (_, ruby) = overlay().emit(roundhouse::project::BuildTarget::Ruby);
+
+    assert_errors_name(&spinel, "`each` on an `ActiveSupport::OrderedOptions`");
+    assert!(ruby.is_empty(), "{}", ruby.join("\n"));
+}
+
+#[test]
+fn a_file_that_holds_no_options_is_an_error_on_spinel() {
+    let (_, empty) = empty_file_app().emit(roundhouse::project::BuildTarget::Spinel);
+    let (_, list) = app().write("config/uploads.yml", "shared:\n  - 1\n").emit(roundhouse::project::BuildTarget::Spinel);
+
+    assert_errors_name(&empty, "has a section that is not a mapping");
+    assert_errors_name(&list, "has a section that is not a mapping");
+}
+
+fn empty_file_app() -> emit_and_run::Overlay {
     app()
         .write("config/empty.yml", "# nothing yet\n")
         .write(
             "app/models/empty_config.rb",
             "class EmptyConfig\n  def self.value\n    Rails.application.config_for(:empty)\n  end\nend\n",
         )
-        .run_ruby_env(
-            "raise EmptyConfig.value.inspect unless EmptyConfig.value.nil?\nputs \"empty file passed\"\n",
-            &[("RAILS_ENV", "test")],
-        )
-        .assert_passes();
 }

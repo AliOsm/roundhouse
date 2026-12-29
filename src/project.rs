@@ -2224,7 +2224,7 @@ fn inject_spinel_active_support_requires(files: &mut Vec<(String, String)>, app:
     }
     requires.push_str("end\n");
     let mut sigs = Vec::new();
-    if own(&|text| text.contains("OrderedOptions")) {
+    if own(&|text| text.contains("OrderedOptions")) || names_config_for(files) {
         requires.push_str("require_relative \"runtime/ordered_options_spinel\"\n");
         sigs.push("ordered_options_spinel");
     }
@@ -12796,18 +12796,26 @@ fn report_not_nil(expr: &crate::expr::Expr, app: &App, target: &str) {
 
 /// `config_for` parses YAML when it runs
 /// (`runtime/ruby/active_support_configuration_file.rb`). The CRuby and
-/// JRuby trees ship that file, `futamura` runs the app on Rails itself,
-/// and `blog` walks the source as written. Spinel leaves YAML out of its
-/// boot, and the other targets have no YAML parser. A call that ingest
-/// already refused (`ingest::config_for`) keeps that one error.
+/// JRuby trees ship that file, and so does a Spinel tree that calls
+/// `config_for`. `futamura` runs the app on Rails itself, and `blog` walks
+/// the source as written. The other targets have no YAML parser. Spinel
+/// dispatches no `method_missing`, so a key read there needs the type that
+/// only `App::config_for_options` gives. A call that ingest already refused (`ingest::config_for`) keeps that one error.
 fn report_config_for(app: &App, target: BuildTarget) {
-    if matches!(target, BuildTarget::Blog | BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Futamura) {
+    if matches!(target, BuildTarget::Blog | BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Futamura)
+        || (target == BuildTarget::Spinel && app.config_for_options)
+    {
         return;
     }
     // The application's bodies are walked twice: the first walk counts
     // only a call with no receiver or on `self`, which the second walk
     // never counts.
-    fn visit(expr: &crate::expr::Expr, in_application: bool, target: &str) {
+    let reason = if target == BuildTarget::Spinel {
+        "a file that `config_for` reads is missing, or has a section that is not a mapping, which the spinel runtime does not support".to_string()
+    } else {
+        format!("`config_for` parses its YAML file when it runs, and the {} runtime has no YAML parser", target.as_str())
+    };
+    fn visit(expr: &crate::expr::Expr, in_application: bool, target: &str, reason: &str) {
         let bare = matches!(&*expr.node, crate::expr::ExprNode::Send { recv, .. }
             if recv.as_ref().is_none_or(|r| matches!(&*r.node, crate::expr::ExprNode::SelfRef)));
         if crate::ingest::config_for::may_be_app_config_for(expr, in_application)
@@ -12819,15 +12827,15 @@ fn report_config_for(app: &App, target: BuildTarget) {
                 expr.span,
                 target,
                 "config_for",
-                format!("`config_for` parses its YAML file when it runs, and the {target} runtime has no YAML parser"),
+                reason.to_string(),
             );
         }
-        expr.node.for_each_child(&mut |child| visit(child, in_application, target));
+        expr.node.for_each_child(&mut |child| visit(child, in_application, target, reason));
     }
     for method in app.rails_application.iter().flat_map(|class| class.methods()) {
-        visit(&method.body, true, target.as_str());
+        visit(&method.body, true, target.as_str(), &reason);
     }
-    crate::lower::for_each_emit_body_ref(app, &mut |expr| visit(expr, false, target.as_str()));
+    crate::lower::for_each_emit_body_ref(app, &mut |expr| visit(expr, false, target.as_str(), &reason));
 }
 
 /// A generated enum `<column>_before_type_cast` needs the value as
@@ -13946,7 +13954,9 @@ fn spinel_files_with_source_markers(
     // `spinel_base_files` (the toolchain tree) and `--target spinel`
     // both come through here. The ruby family calls `spinel_files`
     // directly and keeps `ConfigurationFile`.
-    drop_yaml_configuration_file(&mut files);
+    if !names_config_for(&files) {
+        drop_yaml_configuration_file(&mut files);
+    }
     inject_spinel_active_support_requires(&mut files, app)?;
     Ok((files, stems))
 }
@@ -15466,8 +15476,8 @@ fn apply_mail_hooks(files: &mut Vec<(String, String)>, app: &App) -> Result<(), 
 /// which paginates through it, keeps both.
 /// `ConfigurationFile.parse` loads YAML, and `rails.rb` would pull that
 /// file, and with it spinel's whole psych package, into every Spinel
-/// boot; an app that names YAML gets the require itself (`BUNDLED`).
-/// The ruby family keeps both.
+/// boot; an app that names YAML gets the require itself (`BUNDLED`), and
+/// an app that calls `config_for` keeps the file. The ruby family keeps both.
 fn drop_yaml_configuration_file(files: &mut Vec<(String, String)>) {
     const REQUIRE: &str = "require_relative \"active_support_configuration_file\"\n";
     if let Some((_, rails)) = files.iter_mut().find(|(path, _)| path == "runtime/rails.rb") {
@@ -15479,6 +15489,10 @@ fn drop_yaml_configuration_file(files: &mut Vec<(String, String)>) {
         path != "runtime/active_support_configuration_file.rb"
             && path != "sig/runtime/active_support_configuration_file.rbs"
     });
+}
+
+fn names_config_for(files: &[(String, String)]) -> bool {
+    files.iter().any(|(path, text)| path.ends_with(".rb") && !path.starts_with("runtime/") && text.contains("config_for("))
 }
 
 fn apply_pagination_demand(files: &mut Vec<(String, String)>) -> Result<(), String> {

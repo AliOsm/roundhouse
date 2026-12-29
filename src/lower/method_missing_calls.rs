@@ -90,6 +90,29 @@ pub fn apply_method_missing_calls(app: &mut App, registry: &HashMap<ClassId, cra
             }
         }
         crate::lower::for_each_emit_body(app, &mut |body| rename(body, &ordered_options));
+        // A Hash method that Spinel's class does not define would reach `method_missing` and read a key of that name.
+        fn refuse_hash_methods(e: &mut Expr, unanswered: &dyn Fn(&ClassId, &Symbol) -> bool) {
+            e.node.for_each_child_mut(&mut |c| refuse_hash_methods(c, unanswered));
+            if let ExprNode::Send { recv: Some(r), method, .. } = &*e.node
+                && r.decisions & crate::expr::CLASS_OBJECT_VALUE == 0
+                && !matches!(&*r.node, ExprNode::Const { .. })
+                && matches!(r.ty.as_ref().map(Ty::peel_nilable), Some(Ty::Class { id, .. }) if unanswered(id, method))
+            {
+                let detail = format!("`{method}` on an `ActiveSupport::OrderedOptions`: Spinel's class is not a Hash and does not define it (call it on `to_h`)");
+                e.set_diagnostic(Some(crate::diagnostic::DiagnosticKind::Unsupported {
+                    target: Some(Symbol::from("spinel")),
+                    construct: Symbol::from("ordered_options"),
+                    detail,
+                }));
+            }
+        }
+        let unanswered = |id: &ClassId, method: &Symbol| {
+            root_of(id) == "ActiveSupport::OrderedOptions"
+                && crate::ruby_core::instance_methods::HASH.contains(&method.as_str())
+                && !crate::ruby_core::instance_methods::OBJECT.contains(&method.as_str())
+                && !crate::analyze::diagnostics::method_registered_on(registry, Some(&Ty::Class { id: id.clone(), args: vec![].into() }), method)
+        };
+        crate::lower::for_each_emit_body(app, &mut |body| refuse_hash_methods(body, &unanswered));
     }
     // The classes whose nearest `method_missing` is private, which an explicit receiver reaches only through `__send__`.
     let private_missing: crate::det::HashSet<String> = {

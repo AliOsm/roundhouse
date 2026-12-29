@@ -1380,6 +1380,7 @@ impl Analyzer {
         // see `registry::library`.
         let catalog_classes: HashSet<ClassId> = classes.keys().cloned().collect();
         registry::library::register(&mut classes, app, &route_helper_names);
+        registry::stdlib::register_config_for(&mut classes, app);
         for (class, readers) in crate::ingest::method_missing_readers() {
             let Some(cls) = classes.get_mut(&ClassId(Symbol::from(*class))) else { continue };
             for (name, held) in readers.iter() {
