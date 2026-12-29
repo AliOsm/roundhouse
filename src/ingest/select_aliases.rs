@@ -16,7 +16,7 @@ pub(super) fn stamp(app: &mut App) {
     let mut found: Vec<(ClassId, SelectAlias)> = Vec::new();
     {
         let models = &app.models;
-        let mut elsewhere: HashSet<Symbol> = app.library_classes.iter().flat_map(|class| class.methods.iter().map(|m| m.name.clone())).collect();
+        let mut elsewhere: HashSet<Symbol> = app.library_classes.iter().flat_map(|class| class.methods().map(|m| m.name.clone())).collect();
         for item in app.controllers.iter().flat_map(|controller| &controller.body) {
             match item {
                 ControllerBodyItem::Action { action, .. } => drop(elsewhere.insert(action.name.clone())),
@@ -46,7 +46,7 @@ pub(super) fn stamp(app: &mut App) {
             }
         }
         for class in &app.library_classes {
-            for method in &class.methods {
+            for method in class.methods() {
                 visit(&method.body, None);
             }
         }

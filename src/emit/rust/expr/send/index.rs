@@ -26,6 +26,30 @@ pub(super) fn try_recv_typed_method(
     args: &[Expr],
 ) -> Option<String> {
     let r = recv?;
+    // Literal split can discard every field. The common split(...)[i].to_s
+    // chain must convert a missing field to "" before any unchecked index.
+    if method == "to_s" && args.is_empty()
+        && let ExprNode::Send { recv: Some(parts), method: get, args: indices, block: None, .. } = &*r.node
+        && get.as_str() == "[]"
+        && let [idx] = indices.as_slice()
+        && matches!(idx.ty, Some(crate::ty::Ty::Int))
+        && matches!(parts.ty.as_ref(), Some(crate::ty::Ty::Array { elem }) if matches!(**elem, crate::ty::Ty::Str))
+        && match &*parts.node {
+            ExprNode::Var { name, .. } => super::super::var_decl_ty(name.as_str())
+                .is_some_and(|ty| matches!(ty, crate::ty::Ty::Array { .. })),
+            ExprNode::Send { method, .. } => method.as_str() == "split",
+            _ => false,
+        }
+    {
+        let fields = super::super::emit_send_recv(parts);
+        return Some(format!(
+            "({{ let (__fields, __i) = (&({fields}), ({}).clone() as i64); \
+             let __pos = if __i < 0 {{ __fields.len() as i64 + __i }} else {{ __i }}; \
+             __fields.get(__pos as usize).map(|s| s.to_string()).unwrap_or_default() }})",
+            emit_expr(idx)
+        ));
+    }
+
         if method == "[]" && args.len() == 1 {
             // Peel `Union<T, Nil>` from the recv Ty so receivers bound
             // via `let x = arr[i]` (typed `T | Nil` by the body-typer's
@@ -857,9 +881,9 @@ fn string_search_or_split(receiver: &Expr, method: &str, args: &[Expr]) -> Optio
     if !matches!(pattern.ty, Some(Ty::Str)) {
         return None;
     }
-    let search = match (method, rest) {
-        ("index", []) => "__s.find(__p)".to_owned(),
-        ("rindex", []) => "__s.rfind(__p)".to_owned(),
+    let (start, search) = match (method, rest) {
+        ("index", []) => (None, "__s.find(__p)".to_owned()),
+        ("rindex", []) => (None, "__s.rfind(__p)".to_owned()),
         ("index" | "rindex", [offset]) if matches!(offset.ty, Some(Ty::Int)) => {
             // A backward match may extend beyond the offset as long as
             // its first character is at or before that position.
@@ -871,12 +895,10 @@ fn string_search_or_split(receiver: &Expr, method: &str, args: &[Expr]) -> Optio
                  let __byte = __s.char_indices().nth(__end).map_or(__s.len(), |(i, _)| i); \
                  __s[..__byte].rfind(__p)"
             };
-            format!(
-                "let mut __start: i64 = {}; \
-                 if __start < 0 {{ __start += __s.chars().count() as i64; }} \
-                 usize::try_from(__start).ok().and_then(|__n| {{ {search} }})",
-                emit_expr(offset)
-            )
+            (Some(offset), format!(
+                "if __start < 0 {{ __start += __s.chars().count() as i64; }} \
+                 usize::try_from(__start).ok().and_then(|__n| {{ {search} }})"
+            ))
         }
         ("split", [] | [_]) => {
             // Empty and single-space delimiters have separate Ruby rules.
@@ -895,23 +917,31 @@ fn string_search_or_split(receiver: &Expr, method: &str, args: &[Expr]) -> Optio
                 _ => return None,
             };
             return Some(format!(
-                "{{ let __s: &str = &({}); let __p: &str = &({}); let __limit: i64 = {limit}; \
+                "({{ let (__s, __p, __limit): (&str, &str, i64) = (&({}), &({}), {limit}); \
                  let mut __parts: Vec<String> = if __s.is_empty() {{ vec![] }} \
                  else if __limit > 0 {{ __s.splitn(__limit as usize, __p).map(str::to_owned).collect() }} \
                  else {{ __s.split(__p).map(str::to_owned).collect() }}; \
                  if __limit == 0 {{ while __parts.last().is_some_and(String::is_empty) {{ __parts.pop(); }} }} \
-                 __parts }}",
+                 __parts }})",
                 emit_expr(receiver),
                 emit_expr(pattern)
             ));
         }
         _ => return None,
     };
+    // Bind together so a user variable named __s or __p in a later
+    // operand still refers to the original Ruby binding.
+    let text = emit_expr(receiver);
+    let needle = emit_expr(pattern);
+    let bindings = match start {
+        Some(offset) => format!(
+            "let (__s, __p, mut __start): (&str, &str, i64) = (&({text}), &({needle}), {});",
+            emit_expr(offset)
+        ),
+        None => format!("let (__s, __p): (&str, &str) = (&({text}), &({needle}));"),
+    };
     Some(format!(
-        "{{ let __s: &str = &({}); let __p: &str = &({}); {search}\
-         .map(|__i| __s[..__i].chars().count() as i64) }}",
-        emit_expr(receiver),
-        emit_expr(pattern)
+        "{{ {bindings} {search}.map(|__i| __s[..__i].chars().count() as i64) }}"
     ))
 }
 

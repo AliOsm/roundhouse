@@ -216,17 +216,17 @@ pub(super) fn resolve(app: &mut App) {
                     candidates
                         .iter()
                         .filter(|c| c.name == lc.name)
-                        .flat_map(|c| c.methods.iter())
+                        .flat_map(|c| c.methods())
                         .any(|m| m.name.as_str() == name && m.receiver == receiver)
                 };
                 // `alias_method :state_without_scope, :state` in a reopening (aasm's persistence/base.rb), the original
                 // in another file of the class: the gem loads, so that one ran first, and this body's own `state` is
                 // written below the alias.
-                if !defines(to) && !lc.methods.iter().any(|m| m.name.as_str() == from && m.receiver == receiver && (m.name_span.file != call.span.file || m.name_span.start < call.span.start)) {
+                if !defines(to) && !lc.methods().any(|m| m.name.as_str() == from && m.receiver == receiver && (m.name_span.file != call.span.file || m.name_span.start < call.span.start)) {
                     let elsewhere: Vec<&MethodDef> = candidates
                         .iter()
                         .filter(|c| c.name == lc.name && !std::ptr::eq(**c, lc))
-                        .flat_map(|c| c.methods.iter())
+                        .flat_map(|c| c.methods())
                         .filter(|m| m.name.as_str() == from && m.receiver == receiver)
                         .collect();
                     // Not where anything above the class could define it: then another file's def may come after the alias,
@@ -269,7 +269,7 @@ pub(super) fn resolve(app: &mut App) {
         }
     }
     for (i, copy) in copies {
-        app.library_classes[i].methods.push(copy);
+        app.library_classes[i].add_method(copy);
     }
 }
 
@@ -282,7 +282,7 @@ pub(crate) fn drop_replayed_copies(classes: &mut [LibraryClass]) {
             .filter(|call| call.decisions & crate::expr::BODY_STATEMENT != 0)
             .filter_map(|call| alias_call(call).map(|(receiver, to, _)| (receiver, to.to_string())))
             .collect();
-        lc.methods.retain(|m| {
+        lc.retain_methods(|m| {
             m.body.decisions & crate::expr::INHERITED_ALIAS_COPY == 0
                 || !replayed.iter().any(|(receiver, to)| *receiver == m.receiver && to == m.name.as_str())
         });
@@ -293,7 +293,7 @@ pub(crate) fn drop_replayed_copies(classes: &mut [LibraryClass]) {
 /// carries it where the call is not written back.
 pub(crate) fn carried_by_copy(lc: &LibraryClass, call: &Expr) -> bool {
     alias_call(call).is_some_and(|(receiver, to, _)| {
-        lc.methods.iter().any(|m| {
+        lc.methods().any(|m| {
             m.body.decisions & crate::expr::INHERITED_ALIAS_COPY != 0 && m.receiver == receiver && m.name.as_str() == to
         })
     })
@@ -368,12 +368,12 @@ fn ancestor_method<'a>(
             return None;
         }
         let modules: Vec<&LibraryClass> = app.iter().copied().filter(|c| c.is_module && c.name == *module).collect();
-        if modules.is_empty() || modules.iter().flat_map(|c| c.methods.iter()).any(|m| m.name.as_str() == name) {
+        if modules.is_empty() || modules.iter().flat_map(|c| c.methods()).any(|m| m.name.as_str() == name) {
             return None;
         }
     }
     let own = |id: &str| -> Option<&'a MethodDef> {
-        named(app, id).into_iter().flat_map(|c| c.methods.iter()).filter(|m| m.name.as_str() == name && m.receiver == receiver).last()
+        named(app, id).into_iter().flat_map(|c| c.methods()).filter(|m| m.name.as_str() == name && m.receiver == receiver).last()
     };
     let included = |id: &str| -> Option<&'a MethodDef> {
         if receiver != MethodReceiver::Instance {
@@ -383,7 +383,7 @@ fn ancestor_method<'a>(
         includes.into_iter().rev().find_map(|module| {
             app.iter()
                 .filter(|c| c.is_module && c.name == *module)
-                .flat_map(|c| c.methods.iter())
+                .flat_map(|c| c.methods())
                 .filter(|m| m.name.as_str() == name && m.receiver == MethodReceiver::Instance)
                 .last()
         })
@@ -393,7 +393,7 @@ fn ancestor_method<'a>(
     if receiver == MethodReceiver::Class
         && let Some(found) = named(app, lc.name.0.as_str())
             .into_iter()
-            .flat_map(|c| c.methods.iter())
+            .flat_map(|c| c.methods())
             .filter(|m| m.name.as_str() == name && m.receiver == MethodReceiver::Class)
             .filter(|m| m.name_span.file == at.file && m.name_span.start < at.start)
             .last()
@@ -437,7 +437,7 @@ fn answered_outside_the_app(app: &[&LibraryClass], lc: &LibraryClass, name: &str
         // ...or one the app does not define on the class, which Ruby found where the source loads (simplecov's
         // `class << Process; alias fork_without_simplecov fork`).
         return CLASS_METHODS.contains(&name) || extends_outside
-            || !named(app, lc.name.0.as_str()).into_iter().flat_map(|c| c.methods.iter()).any(|m| m.name.as_str() == name && m.receiver == MethodReceiver::Class);
+            || !named(app, lc.name.0.as_str()).into_iter().flat_map(|c| c.methods()).any(|m| m.name.as_str() == name && m.receiver == MethodReceiver::Class);
     }
     if receiver != MethodReceiver::Instance {
         return false;
@@ -447,7 +447,7 @@ fn answered_outside_the_app(app: &[&LibraryClass], lc: &LibraryClass, name: &str
     let includes_it = |class: &str| {
         named(app, class).into_iter().flat_map(|c| c.includes()).any(|module| {
             let Some(resolved) = module_named(app, class, module.0.as_str()) else { return true };
-            app.iter().filter(|c| c.is_module && c.name.0.as_str() == resolved).flat_map(|c| c.methods.iter()).any(|m| m.name.as_str() == name)
+            app.iter().filter(|c| c.is_module && c.name.0.as_str() == resolved).flat_map(|c| c.methods()).any(|m| m.name.as_str() == name)
                 || core_module_answers(&resolved, name)
         })
     };

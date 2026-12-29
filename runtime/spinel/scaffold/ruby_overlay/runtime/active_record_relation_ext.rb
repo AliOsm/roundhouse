@@ -476,7 +476,7 @@ module ActiveRecord
       merged = merged.merge(attrs) if attrs.is_a?(Hash)
       rec = @model.new(merged)
       yield(rec) if block_given?
-      rec
+      add_in_list(rec)
     end
 
     def extending(*modules, &block)
@@ -645,7 +645,7 @@ module ActiveRecord
             target_model.respond_to?(:_rh_decode_plucked_as_written) &&
             target_model.method(:decode_plucked) == target_model.method(:_rh_decode_plucked_as_written)
         !target_col.nil? && target_model._rh_decode_plucked_cols.key?(target_col)
-      elsif !allow_probe || col_type == :json || col_type == :jsonb ||
+      elsif !allow_probe || col_type == :json || col_type == :jsonb || col_type == :hstore ||
             (target_model.respond_to?(:schema_json_coder_columns) && target_model.schema_json_coder_columns.include?(target_col))
         true
       else
@@ -1710,6 +1710,13 @@ module ActiveRecord
         return conditions.map { |c| _create_through_assoc(c, bang, &block) }
       end
       refuse_unsaved_owner
+      # Not `build`, whose record is added before it is saved: the save runs this association's callbacks around itself.
+      if @__assoc_owner && @__assoc_name && @__assoc_owner.respond_to?(:"__own_#{@__assoc_name}")
+        rec = @__assoc_owner.public_send(:"__own_#{@__assoc_name}", @model.new(scope_attributes.merge(conditions || {})))
+        yield rec if block
+        save_in_list(rec, bang)
+        return rec
+      end
       rec = build(conditions, &block)
       saved = false
       rec.instance_variable_set(:@__rh_creating_through_assoc, [@__assoc_owner, @__assoc_name]) if @__assoc_owner && @__assoc_name
@@ -2738,6 +2745,11 @@ module ActiveRecord
         _load.each(&block)
       end
 
+      def sole
+        return @_loaded_proxy.sole if @_loaded_proxy
+        _relation.sole
+      end
+
       def _held_unsaved_count
         return 0 unless @_assoc_owner
         unsaved_m = :"__held_#{@_assoc_name}_unsaved"
@@ -3026,6 +3038,17 @@ module ActiveRecord
       def freeze
         _relation
         super
+      end
+
+      def sole
+        if length == 0
+          model = _relation.model
+          raise ActiveRecord::RecordNotFound.new("Couldn't find #{model.name}", model.name, model.primary_key)
+        elsif length > 1
+          model = _relation.model
+          raise ActiveRecord::SoleRecordExceeded, "Wanted only one #{model.name}"
+        end
+        self[0]
       end
 
       # A copy shares the Relation, so a record written through one is seen by the other.

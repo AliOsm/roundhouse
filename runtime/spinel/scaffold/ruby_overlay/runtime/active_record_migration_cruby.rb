@@ -103,9 +103,35 @@ module ActiveRecord
       when :date then "date"
       when :time then "time"
       when :json, :jsonb then "json"
+      # On SQLite too, where the declared type is all that says a TEXT value is hstore's.
+      when :hstore then "hstore"
       when :binary then "blob"
       else type.to_s
       end
+    end
+
+    # The installed extensions as Rails names them, with the schema of one that is not in the current schema.
+    # SQLite has none, and enabling one there does nothing, as in Rails.
+    def extensions
+      return [] unless postgresql_adapter?
+      select_rows(
+        "SELECT CASE WHEN n.nspname = current_schema() THEN e.extname ELSE n.nspname || '.' || e.extname END " \
+        "FROM pg_catalog.pg_extension e JOIN pg_catalog.pg_namespace n ON n.oid = e.extnamespace"
+      ).map { |row| row[0].to_s }
+    end
+
+    def enable_extension(name, **_options)
+      return nil unless postgresql_adapter?
+      schema, extension = name.to_s.split(".").values_at(-2, -1)
+      execute("CREATE EXTENSION IF NOT EXISTS #{Connection.quote_identifier(extension)}#{" SCHEMA #{schema}" if schema}")
+      nil
+    end
+
+    def disable_extension(name, force: false)
+      return nil unless postgresql_adapter?
+      extension = name.to_s.split(".").last
+      execute("DROP EXTENSION IF EXISTS #{Connection.quote_identifier(extension)}#{" CASCADE" if force == :cascade}")
+      nil
     end
 
     def table_exists?(name)
@@ -729,6 +755,17 @@ module ActiveRecord
 
     def add_reference(table, ref_name, null: true, index: true, polymorphic: false, foreign_key: false, type: :integer, default: NO_DEFAULT, **_options)
       fk = :"#{ref_name}_id"
+      alter_notified = false
+      if foreign_key && !postgresql_adapter? && respond_to?(:alter_table, true)
+        prev_ddl = @__rh_in_ddl_alter
+        @__rh_in_ddl_alter = true
+        begin
+          alter_table(table.to_s) {}
+          alter_notified = true
+        ensure
+          @__rh_in_ddl_alter = prev_ddl
+        end
+      end
       if polymorphic
         add_column(table, :"#{ref_name}_type", :string, null: null)
       end
@@ -742,7 +779,13 @@ module ActiveRecord
       if foreign_key
         fk_opts = foreign_key.is_a?(Hash) ? foreign_key : {}
         to_table = fk_opts[:to_table] || ActiveSupport::Inflector.pluralize(ref_name.to_s)
-        add_foreign_key(table, to_table, column: fk, primary_key: fk_opts[:primary_key], on_delete: fk_opts[:on_delete], on_update: fk_opts[:on_update], name: fk_opts[:name])
+        prev_skip = @__rh_skip_alter_table_hook
+        @__rh_skip_alter_table_hook = alter_notified
+        begin
+          add_foreign_key(table, to_table, column: fk, primary_key: fk_opts[:primary_key], on_delete: fk_opts[:on_delete], on_update: fk_opts[:on_update], name: fk_opts[:name])
+        ensure
+          @__rh_skip_alter_table_hook = prev_skip
+        end
       end
       nil
     end
@@ -1289,6 +1332,16 @@ module ActiveRecord
         )
         raise ArgumentError, "Cannot rewrite CREATE TABLE SQL for #{table_str}" if tmp_ddl == new_ddl
 
+        if !@__rh_skip_alter_table_hook && respond_to?(:alter_table, true)
+          prev_ddl = @__rh_in_ddl_alter
+          @__rh_in_ddl_alter = true
+          begin
+            alter_table(table_str) {}
+          ensure
+            @__rh_in_ddl_alter = prev_ddl
+          end
+        end
+
         in_txn = _sqlite_transaction_open?
         fk_was = select_value("PRAGMA foreign_keys").to_i
         disabled_fk = false
@@ -1376,6 +1429,7 @@ module ActiveRecord
       if (type.to_sym == :json || type.to_sym == :jsonb) && !default.is_a?(String)
         return quote(RoundhouseJsonColumn.dump(default))
       end
+      return quote(RoundhouseJsonColumn.dump_hstore(default)) if type.to_sym == :hstore
       quote(default)
     end
 
@@ -1424,7 +1478,7 @@ module ActiveRecord
         cols
       end
 
-      %i[string text integer bigint float decimal boolean datetime timestamp date time json jsonb binary].each do |kind|
+      %i[string text integer bigint float decimal boolean datetime timestamp date time json jsonb hstore binary].each do |kind|
         define_method(kind) do |name, default: Connection::NO_DEFAULT, null: true, limit: nil, precision: nil, scale: nil, index: false, **_opts|
           if @auto_primary_key && @auto_primary_key.casecmp?(name.to_s)
             raise ArgumentError, "you can't redefine the primary key column '#{name}'. To define a custom primary key, pass { id: false } to create_table."
@@ -1490,7 +1544,7 @@ module ActiveRecord
         @table_name = table_name
       end
 
-      %i[string text integer bigint float decimal boolean datetime timestamp date time json jsonb binary].each do |kind|
+      %i[string text integer bigint float decimal boolean datetime timestamp date time json jsonb hstore binary].each do |kind|
         define_method(kind) do |*names, index: false, **opts|
           names.each do |name|
             @connection.add_column(@table_name, name, kind, **opts)
@@ -1789,6 +1843,10 @@ module ActiveRecord
           changes = args[2].is_a?(Hash) ? args[2] : kwargs
           irreversible.("change_column_default is only reversible if given a :from and :to option.") unless changes.key?(:from) && changes.key?(:to)
           [:change_column_default, args[0, 2], { from: changes[:to], to: changes[:from] }, nil]
+        when :enable_extension
+          [:disable_extension, args, kwargs, nil]
+        when :disable_extension
+          [:enable_extension, args, kwargs, nil]
         when :change_column_null
           [:change_column_null, [args[0], args[1], !args[2], *args.drop(3)], kwargs, nil]
         else
@@ -1935,7 +1993,7 @@ module ActiveRecord
           cname = col[:name]
           unless mod.method_defined?(cname.to_sym, false)
             mod.define_method(cname.to_sym) { @__dyn_attrs[cname] }
-            mod.define_method(:"#{cname}=") { |v| @__dyn_attrs[cname] = v }
+            mod.define_method(:"#{cname}=") { |v| self[cname] = v }
             mod.define_method(:"#{cname}?") { ActiveSupport.present?(@__dyn_attrs[cname]) }
           end
         end
@@ -1981,6 +2039,7 @@ module ActiveRecord
 
       def encode_written(column, value)
         meta = __dyn_column_by_name(column)
+        return RoundhouseJsonColumn.cast_hstore(value) if meta && meta[:type] == :hstore
         meta ? __encode_dyn_value(meta, value) : value
       end
 
@@ -1993,9 +2052,23 @@ module ActiveRecord
           !!value
         when :json, :jsonb
           value.is_a?(String) ? RoundhouseJsonColumn.load(value) : value
+        when :hstore
+          value.is_a?(String) ? RoundhouseJsonColumn.load_hstore(value) : value
         else
           value
         end
+      end
+
+      # The columns whose value a record holds as an object changed in place.
+      def __held_dyn_column_names
+        __dyn_columns_meta.select { |c| %i[json jsonb hstore].include?(c[:type]) && !c[:sql_type].end_with?("[]") }.map { |c| c[:name] }
+      end
+
+      # Rails casts such a value through its text (`Helpers::Mutable#cast`): the record's own copy, as its row reads.
+      def __cast_dyn_value(name, value)
+        return value if value.nil? || !__held_dyn_column_names.include?(name)
+        meta = __dyn_column_by_name(name)
+        __decode_dyn_value(meta, __encode_dyn_value(meta, value))
       end
 
       def __encode_pg_array(arr)
@@ -2014,6 +2087,7 @@ module ActiveRecord
 
       def __encode_dyn_value(meta, value)
         return nil if value.nil?
+        return RoundhouseJsonColumn.dump_hstore(value) if meta[:type] == :hstore
         if value.is_a?(Array) && meta[:pg] && meta[:sql_type].to_s.downcase.end_with?("[]")
           return __encode_pg_array(value)
         end
@@ -2023,7 +2097,7 @@ module ActiveRecord
           truthy = !(value == false || value == 0 || value == "0" || value == "f" || value == "false")
           meta[:pg] ? truthy : (truthy ? 1 : 0)
         when :json, :jsonb
-          value.is_a?(String) ? value : RoundhouseJsonColumn.dump(value)
+          RoundhouseJsonColumn.dump(value)
         when :datetime, :time
           value.is_a?(Time) ? ActiveSupport.format_db_time(value) : value
         else
@@ -2141,7 +2215,7 @@ module ActiveRecord
             if respond_to?(setter) && !@__dyn_attrs.key?(k.to_s)
               public_send(setter, v)
             else
-              @__dyn_attrs[k.to_s] = v
+              self[k] = v
             end
           end
         end
@@ -2165,7 +2239,7 @@ module ActiveRecord
       end
 
       def []=(key, value)
-        @__dyn_attrs[key.to_s] = value
+        @__dyn_attrs[key.to_s] = self.class.__cast_dyn_value(key.to_s, value)
       end
 
       def has_attribute?(name)
@@ -2174,6 +2248,29 @@ module ActiveRecord
 
       def attributes
         @__dyn_attrs.dup
+      end
+
+      # Not the held object itself: a change made in place would be the baseline's too.
+      def _attributes_snapshot
+        snap = super
+        self.class.__held_dyn_column_names.each { |name| snap[name] = self.class.__cast_dyn_value(name, snap[name]) if snap.key?(name) }
+        snap
+      end
+
+      def _reread_held_columns
+        self.class.__held_dyn_column_names.each { |name| self[name] = @__dyn_attrs[name] if @__dyn_attrs.key?(name) }
+        nil
+      end
+
+      def _clear_key_for_dup
+        @__dyn_attrs = _attributes_snapshot.transform_values(&:dup)
+        @__dyn_attrs[self.class.primary_key] = nil
+        nil
+      end
+
+      def _clear_for_dup
+        %w[created_at created_on updated_at updated_on].each { |name| @__dyn_attrs[name] = nil if @__dyn_attrs.key?(name) }
+        nil
       end
 
       def id
@@ -2629,7 +2726,7 @@ module ActiveRecord
       module CrubySchemaReaderExt
         SUPPORTED_TYPES = %w[
           integer bigint primary_key string text boolean float decimal
-          binary blob datetime timestamp date time json jsonb
+          binary blob datetime timestamp date time json jsonb hstore
         ].freeze
 
         def load_ruby_schema(text)
@@ -2657,6 +2754,10 @@ module ActiveRecord
               actions << _cruby_plan_add_index(line)
               next
             end
+            if line.start_with?("enable_extension ")
+              actions << [:enable_extension, _cruby_unquote(line.sub(/\Aenable_extension\s+/, ""))]
+              next
+            end
             next if line == "end" || line.start_with?("ActiveRecord::Schema") || line.include?(".define")
             raise "unsupported schema statement: #{line}"
           end
@@ -2668,6 +2769,8 @@ module ActiveRecord
               conn.execute(act[1])
             when :add_index
               conn.add_index(act[1], act[2], **act[3])
+            when :enable_extension
+              conn.enable_extension(act[1])
             when :add_foreign_key
               conn.add_foreign_key(act[1], act[2], **act[3])
             end
@@ -2818,6 +2921,7 @@ module ActiveRecord
           when "time" then "time"
           when "jsonb" then postgresql ? "jsonb" : "json"
           when "json" then "json"
+          when "hstore" then "hstore"
           end
           if opts[:array] == "true"
             postgresql ? "#{base}[]" : "text"
@@ -2840,7 +2944,7 @@ module ActiveRecord
           "{#{elems.join(",")}}"
         end
 
-        def _cruby_default_sql(raw, postgresql: false, array: false)
+        def _cruby_default_sql(raw, postgresql: false, array: false, hstore: false)
           return nil if raw.nil? || raw.empty? || raw == "nil"
           if raw == "true"
             postgresql ? "TRUE" : "1"
@@ -2857,6 +2961,8 @@ module ActiveRecord
             parsed = _cruby_parse_structured_literal(raw)
             if postgresql && array && parsed.is_a?(Array)
               "'#{_cruby_pg_array_literal(parsed).gsub("'", "''")}'"
+            elsif hstore
+              "'#{RoundhouseJsonColumn.dump_hstore(parsed).gsub("'", "''")}'"
             else
               "'#{JSON.generate(parsed).gsub("'", "''")}'"
             end
@@ -3106,7 +3212,7 @@ module ActiveRecord
               col_opts = _cruby_parse_kwargs(col_args[1..])
               pg = defined?(ActiveRecord::Base) && ActiveRecord::Base.connection.respond_to?(:postgresql_adapter?) && ActiveRecord::Base.connection.postgresql_adapter?
               sql_t = _cruby_sql_type_with_opts(kind, col_opts, postgresql: pg)
-              def_sql = col_opts.key?(:default) ? _cruby_default_sql(col_opts[:default], postgresql: pg, array: col_opts[:array] == "true") : nil
+              def_sql = col_opts.key?(:default) ? _cruby_default_sql(col_opts[:default], postgresql: pg, array: col_opts[:array] == "true", hstore: kind == "hstore") : nil
               null_sql = col_opts[:null] == "false" ? " NOT NULL" : ""
               col_def = +"#{ActiveRecord::Connection.quote_identifier(col_name)} #{sql_t}"
               col_def << " DEFAULT #{def_sql}" if def_sql
@@ -3199,6 +3305,7 @@ module ActiveRecord
           stream.write("ActiveRecord::Schema[#{schema_ver}].define do\n")
         end
 
+        dump_extensions(conn, stream)
         tables = conn.tables
           .reject { |t| t == "schema_migrations" || t == "ar_internal_metadata" }
 
@@ -3221,6 +3328,14 @@ module ActiveRecord
     end
 
     private
+
+    def dump_extensions(conn, stream)
+      extensions = conn.extensions.sort
+      return if extensions.empty?
+      stream.write("  # These are extensions that must be enabled in order to support this database\n")
+      extensions.each { |extension| stream.write("  enable_extension #{extension.inspect}\n") }
+      stream.write("\n")
+    end
 
     def latest_version(conn)
       return nil unless conn.table_exists?("schema_migrations")
@@ -3335,6 +3450,7 @@ module ActiveRecord
       when "time", /^time/ then :time
       when "jsonb" then :jsonb
       when "json" then :json
+      when "hstore", /\.hstore\z/ then :hstore
       when "blob", "binary", "bytea" then :binary
       else :string
       end
@@ -3426,6 +3542,8 @@ module ActiveRecord
         rescue StandardError
           val.inspect
         end
+      when :hstore
+        RoundhouseJsonColumn.load_hstore(val).inspect
       else
         val.inspect
       end
@@ -3516,6 +3634,18 @@ module ActiveRecord
       def connection
         ActiveRecord::Base.connection
       end
+
+      def release_connection
+        if defined?(Db)
+          if Db.respond_to?(:empty_query_cache)
+            Db.empty_query_cache
+          elsif Db.respond_to?(:query_cache_enabled?) && Db.query_cache_enabled?
+            Db.query_cache_end
+            Db.query_cache_begin
+          end
+        end
+        nil
+      end
     end
 
     class SecondaryConnection < ActiveRecord::Connection
@@ -3594,6 +3724,14 @@ module ActiveRecord
       end
 
       def release_connection
+        if defined?(Db)
+          if Db.respond_to?(:empty_query_cache)
+            Db.empty_query_cache
+          elsif Db.respond_to?(:query_cache_enabled?) && Db.query_cache_enabled?
+            Db.query_cache_end
+            Db.query_cache_begin
+          end
+        end
         nil
       end
 
