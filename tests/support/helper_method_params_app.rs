@@ -11,6 +11,7 @@ pub fn app() -> Overlay {
         .write("app/views/desks/index.html.erb", "<p>desks <%= params[:from] %></p>\n")
         .write("app/models/shelf_list.rb", "class ShelfList\n  def params = [\"own\"]\nend\n")
         .write("app/controllers/shelves_controller.rb", SHELVES)
+        .write("app/controllers/exports_controller.rb", "class ExportsController < LoansController\n  def index\n  end\n\n  def params = {}\nend\n")
         .write("app/views/shelves/index.html.erb", "<p>shelves <%= flash_text %> <%= params[:from] %></p>\n")
         .write(TEST, REQUESTS)
 }

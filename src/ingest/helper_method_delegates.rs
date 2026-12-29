@@ -2,27 +2,45 @@
 //! Kept as a method of the app's own, it hid the request's parameters behind one no pass knows.
 
 use crate::app::App;
+use crate::det::HashSet;
 use crate::dialect::ControllerBodyItem;
 use crate::expr::{Expr, ExprNode, Literal};
+use crate::ident::{ClassId, Symbol};
 
 // Not `headers`, `response` or `request_forgery_protection_token`: a view reaches those by the declaration alone.
 const DELEGATED: &[&str] = &["params", "session", "cookies", "flash", "request", "action_name", "controller_name", "controller_path"];
 
 pub(super) fn drop_declared(app: &mut App) {
     for name in DELEGATED {
-        // Not any class's: a plain one with a `params` of its own is no controller's.
-        let defined = app.library_classes.iter().any(|lc| lc.is_module && lc.methods().any(|m| m.name.as_str() == *name))
-            || app.controllers.iter().flat_map(|c| &c.body).any(|item| match item {
-                ControllerBodyItem::Action { action, .. } => action.name.as_str() == *name,
-                ControllerBodyItem::Unknown { expr, .. } => reads(expr, name),
-                _ => false,
-            });
+        let name = Symbol::from(*name);
+        let Some(declarers) = app.helper_method_declarers.get(&name) else { continue };
+        // Not any controller's, nor any class's: another's own `params` is not what this declaration shows.
+        let defined = app.library_classes.iter().any(|lc| lc.is_module && lc.methods().any(|m| m.name == name))
+            || declarers.iter().any(|declarer| defines(app, declarer, &name));
         if !defined {
-            let name = crate::ident::Symbol::from(*name);
             app.view_visible_controller_methods.remove(&name);
             app.helper_method_declarers.remove(&name);
         }
     }
+}
+
+/// Whether the controller, or one it inherits from, has a method of that name.
+fn defines(app: &App, controller: &ClassId, name: &Symbol) -> bool {
+    let mut seen = HashSet::default();
+    let mut at = Some(controller.clone());
+    while let Some(id) = at.take().filter(|id| seen.insert(id.clone())) {
+        let Some(controller) = app.controllers.iter().find(|c| c.name == id) else { break };
+        let own = controller.body.iter().any(|item| match item {
+            ControllerBodyItem::Action { action, .. } => action.name == *name,
+            ControllerBodyItem::Unknown { expr, .. } => reads(expr, name.as_str()),
+            _ => false,
+        });
+        if own {
+            return true;
+        }
+        at = controller.parent.clone();
+    }
+    false
 }
 
 /// `attr_reader :request`, or `attr_accessor`.
