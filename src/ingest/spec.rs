@@ -215,6 +215,8 @@ struct Ctx<'a> {
     /// A bare `response` is the integration session's last response (a
     /// request spec that defines no `response` of its own).
     session_response: bool,
+    /// `webmock/rspec` gives the examples `stub_request`.
+    webmock: bool,
 }
 
 /// One example group on the way down: what it adds to the groups around it.
@@ -686,7 +688,7 @@ impl Reader<'_> {
             && !lets.iter().any(|(n, _, _)| n == "response")
             && !defs.iter().any(|d| d.name.as_str() == "response")
             && !included.iter().any(|lc| lc.methods().any(|m| m.name.as_str() == "response"));
-        let ctx = Ctx { described: described.as_deref(), custom_matchers: &self.config.custom_matchers, session_response };
+        let ctx = Ctx { described: described.as_deref(), custom_matchers: &self.config.custom_matchers, session_response, webmock: self.config.webmock };
         let rewrite = |e: &Expr| -> Result<Expr, String> { desugar(e, &ctx) };
         let mut helpers = Vec::new();
         for (let_name, body, span) in &lets {
@@ -718,6 +720,7 @@ impl Reader<'_> {
         }
 
         let mut setup_stmts = Vec::new();
+        setup_stmts.extend(self.config.net_disabled());
         // `config.before` hooks run ahead of every group's own.
         let global_befores = self.config.befores.iter().filter(|(f, _)| f.applies_to(spec_type)).map(|(_, h)| h);
         for hook in global_befores.chain(chain.iter().flat_map(|f| f.hooks.iter())) {
@@ -836,7 +839,7 @@ impl Reader<'_> {
             }
         }
         // The helpers' expectations read in this group's context: `response` is its own where it defines one.
-        let helper_ctx = Ctx { described: described.as_deref(), custom_matchers: &self.config.custom_matchers, session_response };
+        let helper_ctx = Ctx { described: described.as_deref(), custom_matchers: &self.config.custom_matchers, session_response, webmock: self.config.webmock };
         for h in module.helpers.iter_mut().skip(own) {
             if let Ok(body) = desugar(&h.body, &helper_ctx) {
                 h.body = body;
@@ -951,6 +954,12 @@ pub struct SpecConfig {
     support_modules: Vec<LibraryClass>,
     /// `RSpec::Matchers.define` names, refused where a spec uses them.
     custom_matchers: Vec<String>,
+    /// `webmock/rspec` is loaded: it gives the examples `stub_request` and stops real requests.
+    webmock: bool,
+    /// The `WebMock.disable_net_connect!` in force, run ahead of every example's hooks.
+    net_disabled: Option<Expr>,
+    /// VCR stops the requests no cassette or stub answers, and lets those to this machine through or not.
+    vcr_allows_localhost: Option<bool>,
     /// Items refused in survey mode: the examples they apply to are
     /// left out.
     refused: Vec<TypeFilter>,
@@ -1094,8 +1103,16 @@ impl SpecConfig {
                     {
                         load(self, Load::Helper(name.to_string()))?;
                     }
+                    if required_feature(&call).as_deref() == Some("webmock/rspec") {
+                        self.webmock = true;
+                    }
                 }
                 (None, "puts" | "print" | "warn") => {}
+                (Some("WebMock"), "disable_net_connect!") if allows_literal_hosts(&call) => {
+                    self.webmock = true;
+                    self.net_disabled = Some(ingest_expr(&stmt, file)?);
+                }
+                (Some("VCR"), "configure") => self.read_vcr(&call, file, &at)?,
                 // `:raise` turns a potential false positive into a failure RSpec reports, which the emitted test cannot.
                 (Some("RSpec::Expectations.configuration"), "on_potential_false_positives=") if t.contains(":raise") => {
                     self.refuse_all(file, "`on_potential_false_positives = :raise`")?;
@@ -1160,6 +1177,71 @@ impl SpecConfig {
                 (Some(_), "configure") => self.refuse_helper(file, &at, TypeFilter(None))?,
                 _ => self.refuse_helper(file, &at, TypeFilter(None))?,
             }
+        }
+        Ok(())
+    }
+
+    /// What keeps an example off the network, if anything does: WebMock's own setting, else VCR's.
+    fn net_disabled(&self) -> Option<Expr> {
+        if self.net_disabled.is_some() {
+            return self.net_disabled.clone();
+        }
+        let allow_localhost = self.vcr_allows_localhost.unwrap_or(false);
+        if !self.webmock && self.vcr_allows_localhost.is_none() {
+            return None;
+        }
+        let span = Span::synthetic();
+        let lit = |value| Expr::new(span, ExprNode::Lit { value });
+        let args = if allow_localhost {
+            let entry = (lit(Literal::Sym { value: Symbol::from("allow_localhost") }), lit(Literal::Bool { value: true }));
+            vec![Expr::new(span, ExprNode::Hash { entries: vec![entry], kwargs: true })]
+        } else {
+            Vec::new()
+        };
+        Some(send(Some(constant(&["WebMock".to_string()], span)), "disable_net_connect!", args, span))
+    }
+
+    /// `VCR.configure do |c| ... end`. An example that uses a cassette is refused itself (`:vcr`, `VCR.use_cassette`),
+    /// so of the settings only the one that stops every other real request reaches the ones read.
+    fn read_vcr(&mut self, call: &ruby_prism::CallNode<'_>, file: &str, at: &str) -> IngestResult<()> {
+        const CASSETTE_SETTINGS: &[&str] = &[
+            "allow_http_connections_when_no_cassette=", "before_playback", "before_record", "cassette_library_dir=",
+            "configure_rspec_metadata!", "default_cassette_options=", "define_cassette_placeholder", "filter_sensitive_data",
+            "hook_into", "ignore_hosts", "ignore_localhost=", "ignore_request", "preserve_exact_body_bytes",
+        ];
+        let block = call.block().and_then(|b| b.as_block_node());
+        let settings: Vec<Node<'_>> = block.and_then(|b| b.body()).map(flatten_statements).unwrap_or_default();
+        let (mut hooked, mut open, mut localhost, mut read) = (false, false, false, true);
+        for setting in &settings {
+            let Some(c) = setting.as_call_node().filter(|c| c.receiver().is_some_and(|r| r.as_local_variable_read_node().is_some()))
+            else {
+                read = false;
+                break;
+            };
+            let name = constant_id_str(&c.name());
+            let args: Vec<Node<'_>> = c.arguments().map(|a| a.arguments().iter().collect()).unwrap_or_default();
+            let literal_bool = || match args.as_slice() {
+                [a] if a.as_true_node().is_some() => Some(true),
+                [a] if a.as_false_node().is_some() => Some(false),
+                _ => None,
+            };
+            match (name, literal_bool()) {
+                // Another library's hook is one the emitted suite does not stub.
+                ("hook_into", _) => {
+                    hooked = true;
+                    read &= args.iter().all(|a| symbol_or_string(a).as_deref() == Some("webmock"));
+                }
+                ("allow_http_connections_when_no_cassette=", Some(b)) => open = b,
+                ("ignore_localhost=", Some(b)) => localhost = b,
+                ("allow_http_connections_when_no_cassette=" | "ignore_localhost=", None) => read = false,
+                _ => read &= CASSETTE_SETTINGS.contains(&name),
+            }
+        }
+        if !read {
+            return self.refuse_helper(file, at, TypeFilter(None));
+        }
+        if hooked && !open {
+            self.vcr_allows_localhost = Some(localhost);
         }
         Ok(())
     }
@@ -1429,6 +1511,38 @@ fn first_line(text: &str) -> &str {
     text.lines().next().unwrap_or_default().trim()
 }
 
+/// The String a `require` names.
+fn required_feature(call: &ruby_prism::CallNode<'_>) -> Option<String> {
+    let arg = call.arguments()?.arguments().iter().next()?;
+    arg.as_string_node().map(|s| String::from_utf8_lossy(s.unescaped()).into_owned())
+}
+
+/// `disable_net_connect!`'s options, as far as every target reads them (`lower::webmock`): `allow:` hosts written out
+/// and `allow_localhost:` a literal.
+fn allows_literal_hosts(call: &ruby_prism::CallNode<'_>) -> bool {
+    let args: Vec<Node<'_>> = call.arguments().map(|a| a.arguments().iter().collect()).unwrap_or_default();
+    let options = match args.as_slice() {
+        [] => return call.block().is_none(),
+        [options] => options.as_keyword_hash_node(),
+        _ => None,
+    };
+    call.block().is_none()
+        && options.is_some_and(|h| {
+            h.elements().iter().all(|e| {
+                let Some(assoc) = e.as_assoc_node() else { return false };
+                let value = assoc.value();
+                match symbol_or_string(&assoc.key()).as_deref() {
+                    Some("allow_localhost") => value.as_true_node().is_some() || value.as_false_node().is_some(),
+                    Some("allow") => {
+                        value.as_string_node().is_some()
+                            || value.as_array_node().is_some_and(|a| a.elements().iter().all(|h| h.as_string_node().is_some()))
+                    }
+                    _ => false,
+                }
+            })
+        })
+}
+
 /// Add the helper files' top-level `def`s a module reaches (its own code
 /// names them, or a def it took names them) and does not define itself.
 fn splice_helper_defs(module: &mut TestModule, defs: &[MethodDef], included: &[LibraryClass]) {
@@ -1645,6 +1759,11 @@ fn desugar(expr: &Expr, ctx: &Ctx<'_>) -> Result<Expr, String> {
                     None => Err("`described_class` in a group that describes no constant".into()),
                 };
             }
+            // `webmock/rspec` mixes `WebMock::API` into the examples.
+            "stub_request" if ctx.webmock => {
+                let args = args.iter().map(|a| desugar(a, ctx)).collect::<Result<Vec<_>, _>>()?;
+                return Ok(send(Some(constant(&["WebMock".to_string()], expr.span)), "stub_request", args, expr.span));
+            }
             "double" | "instance_double" | "class_double" => return test_double(expr.span, method.as_str(), args, ctx),
             "expect" | "is_expected" | "expect_any_instance_of" | "allow" | "allow_any_instance_of"
             | "object_double" | "spy" | "instance_spy" | "class_spy" | "pending" | "skip"
@@ -1653,6 +1772,11 @@ fn desugar(expr: &Expr, ctx: &Ctx<'_>) -> Result<Expr, String> {
             }
             _ => {}
         }
+    }
+    if let ExprNode::Const { path } = &*expr.node
+        && path.iter().find(|s| !s.as_str().is_empty()).is_some_and(|s| s.as_str() == "VCR")
+    {
+        return Err("`VCR`, whose cassettes the emitted suite does not play,".into());
     }
     if let ExprNode::Send { recv: None, method, block: Some(_), .. } = &*expr.node {
         if method.as_str() == "expect" {
@@ -3314,10 +3438,48 @@ end
             ("config.filter_rails_from_backtrace!", "config.around { |example| example.run }"),
             ("config.filter_rails_from_backtrace!", "config.before(:suite) { DatabaseCleaner.clean }"),
             ("def count_things", "Timecop.safe_mode = true\ndef count_things"),
+            ("def count_things", "WebMock.allow_net_connect!\ndef count_things"),
+            ("def count_things", "WebMock.disable_net_connect!(allow: /a/)\ndef count_things"),
+            ("def count_things", "VCR.configure { |c| c.hook_into :faraday }\ndef count_things"),
+            ("def count_things", "VCR.configure { |c| c.allow_http_connections_when_no_cassette = ENV[\"X\"] }\ndef count_things"),
         ] {
             let helper = RAILS_HELPER.replacen(find, replace, 1);
             assert!(config(&helper, SUPPORT).is_err(), "{replace}");
         }
+    }
+
+    const VCR: &str = "VCR.configure do |c|\n  c.cassette_library_dir = \"spec/cassettes\"\n  c.hook_into :webmock\n  c.ignore_localhost = true\n  c.allow_http_connections_when_no_cassette = false\n  c.ignore_request { |r| r.uri.include?(\"metadata\") }\n  c.configure_rspec_metadata!\nend\n";
+
+    #[test]
+    fn a_helper_that_stops_real_requests_stops_them_in_every_example() {
+        let first_setup = |items: &str| {
+            let config = config(&RAILS_HELPER.replacen("def count_things", &format!("{items}\ndef count_things"), 1), SUPPORT).expect(items);
+            let tms = with_config(&config, "describe Article do\n  it(\"x\") { stub_request(:get, \"http://a.test\") }\nend\n", "/app/spec/models/article_spec.rb");
+            let setup = tms[0].setup.as_ref().expect("setup");
+            let ExprNode::Seq { exprs } = &*setup.node else { panic!("{setup:?}") };
+            (crate::emit::ruby::emit_expr(&exprs[0]), crate::emit::ruby::emit_expr(&tms[0].tests[0].body))
+        };
+        for (items, expected) in [
+            ("require \"webmock/rspec\"".to_string(), "WebMock.disable_net_connect!"),
+            ("WebMock.disable_net_connect!(allow: [\"a.test\"])".to_string(), "WebMock.disable_net_connect!(allow: [\"a.test\"])"),
+            // WebMock's own setting answers, whichever is written first.
+            (format!("WebMock.disable_net_connect!\n{VCR}"), "WebMock.disable_net_connect!"),
+            (VCR.to_string(), "WebMock.disable_net_connect! allow_localhost: true"),
+        ] {
+            let (setup, _) = first_setup(&items);
+            assert_eq!(setup, expected, "{items}");
+        }
+        assert!(first_setup("require \"webmock/rspec\"").1.starts_with("WebMock.stub_request"));
+        // Lets every request through: nothing is stopped.
+        let open = VCR.replacen("no_cassette = false", "no_cassette = true", 1);
+        assert!(!first_setup(&open).0.contains("WebMock"));
+    }
+
+    #[test]
+    fn an_example_that_names_vcr_is_refused() {
+        let src = "describe Article do\n  it(\"x\") { VCR.use_cassette(\"a\") { Article.first } }\nend\n";
+        let err = ingest_spec_files(src.as_bytes(), "/app/spec/models/article_spec.rb").unwrap_err();
+        assert!(err.to_string().contains("`VCR`"), "{err}");
     }
 
     #[test]

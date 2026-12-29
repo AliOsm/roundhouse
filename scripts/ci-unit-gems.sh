@@ -31,6 +31,8 @@ gem install --no-document --ignore-dependencies rack-attack -v 6.7.0
 # addressable and its public_suffix, compiled from source (tests/emit_and_run/addressable.rs).
 gem install --no-document --ignore-dependencies public_suffix -v 7.0.5
 gem install --no-document --ignore-dependencies addressable -v 2.9.0
+# webmock, over that addressable: what an emitted RSpec suite's stub_request runs through (tests/emit_and_run/rspec_specs.rs).
+gem install --no-document webmock
 # devise and what it requires, compiled from source (tests/emit_and_run/devise.rs).
 gem install --no-document --ignore-dependencies devise -v 4.9.4
 gem install --no-document --ignore-dependencies warden -v 1.2.9
