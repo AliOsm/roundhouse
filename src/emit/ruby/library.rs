@@ -16223,7 +16223,7 @@ fn emit_library_class_decl_inner(
     let blocks: &[crate::app::IncludedBlock] = app.included_blocks.get(&lc.name).map_or(&[], Vec::as_slice);
     let in_block = |span: &crate::span::Span| app.in_included_block(&lc.name, *span);
     // The one order of the body, whichever file or list has the item (`crate::class_body`).
-    let ran = crate::class_body::RunOrder { file: model_file, body: &lc.ran };
+    let ran = crate::class_body::RunOrder { body: &lc.ran };
     // Each where the call it narrows runs.
     let carried_visibility: Vec<(crate::class_body::BodyPlace, Expr)> = ran
         .calls()
@@ -16290,16 +16290,21 @@ fn emit_library_class_decl_inner(
     }
     let (mut moved_methods, moved_includes) =
         methods_traveling_with_constant_call(lc, &positioned, same_file_method);
-    let method_in_ordered_body = |m: &MethodDef| {
+    // In the order of `lc.methods()`.
+    let placed_methods: Vec<_> = ran.methods().collect();
+    let method_in_ordered_body = |index: usize| {
+        let (_, by_macro, m) = placed_methods[index];
         ordered_body
-            && (ran.place_in_macro(m).is_some()
+            && (by_macro
                 || !m.name_span.is_synthetic() && body_file.is_some_and(|file| m.name_span.file == file))
     };
     if ordered_body {
         body.extend(
-            lc.methods()
-                .filter(|m| method_in_ordered_body(m))
-                .map(|m| (ran.place_of_method(m), BodyItem::Method(m))),
+            placed_methods
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| method_in_ordered_body(*index))
+                .map(|(_, (place, _, m))| (*place, BodyItem::Method(m))),
         );
     }
     for (slot, start) in &moved_includes {
@@ -16307,8 +16312,8 @@ fn emit_library_class_decl_inner(
     }
     body.extend(ordered_includes.iter().map(|(start, inc)| (ran.place_at(*start), BodyItem::Include(inc))));
     for index in &moved_methods {
-        let method = lc.method_at(*index);
-        body.push((ran.place_of_method(method), BodyItem::Method(method)));
+        let (place, _, method) = placed_methods[*index];
+        body.push((place, BodyItem::Method(method)));
     }
     body.sort_by_key(|(at, _)| *at);
     // Every require the file needs at its TOP: the class-body calls and
@@ -16604,7 +16609,7 @@ fn emit_library_class_decl_inner(
                                     if same_file && m.name_span.start > call.span.start {
                                         continue;
                                     }
-                                    let method_at = if same_file { ran.place_of_method(m) } else { *place };
+                                    let method_at = if same_file { placed_methods[m_idx].0 } else { *place };
                                     body.push((method_at, BodyItem::Method(m)));
                                     let pos = moved_methods.binary_search(&m_idx).unwrap_err();
                                     moved_methods.insert(pos, m_idx);
@@ -17390,7 +17395,7 @@ fn emit_library_class_decl_inner(
     // source `@ivar` writes; emit them before the interleaved body.
     if ordered_body {
         let mut first = true;
-        for (index, m) in lc.methods().enumerate().filter(|(_, m)| !method_in_ordered_body(m)) {
+        for (index, m) in lc.methods().enumerate().filter(|(index, _)| !method_in_ordered_body(*index)) {
             if generated_for_super.binary_search(&index).is_ok() {
                 continue;
             }
@@ -17400,7 +17405,7 @@ fn emit_library_class_decl_inner(
             first = false;
             render_method(&mut s, m);
         }
-        if lc.methods().enumerate().any(|(index, m)| !method_in_ordered_body(m) && generated_for_super.binary_search(&index).is_err()) && !body.is_empty() {
+        if (0..placed_methods.len()).any(|index| !method_in_ordered_body(index) && generated_for_super.binary_search(&index).is_err()) && !body.is_empty() {
             writeln!(s).unwrap();
         }
     }

@@ -833,9 +833,6 @@ pub fn of_model(model: &Model) -> ClassBody {
 /// A class's list, as what orders the class reads it.
 #[derive(Clone, Copy, Debug)]
 pub struct RunOrder<'a> {
-    /// The file of a model's own statements. What another file wrote, and no
-    /// block ran, is ahead of them.
-    pub file: Option<FileId>,
     pub body: &'a ClassBody,
 }
 
@@ -858,6 +855,15 @@ impl<'a> RunOrder<'a> {
         })
     }
 
+    /// The class's methods, each where it is defined, and whether a macro's
+    /// call defined it.
+    pub fn methods(&self) -> impl Iterator<Item = (BodyPlace, bool, &'a MethodDef)> + use<'a> {
+        self.body.0.iter().enumerate().filter_map(|(index, s)| {
+            let method = s.method()?;
+            Some((BodyPlace { index, listed: true, start: method.name_span.start }, s.step().is_some(), method))
+        })
+    }
+
     /// The calls the class body makes, each where it runs.
     pub fn calls(&self) -> impl Iterator<Item = (BodyPlace, &'a Expr)> + use<'a> {
         self.body.0.iter().enumerate().filter_map(|(index, s)| {
@@ -871,40 +877,6 @@ impl<'a> RunOrder<'a> {
         self.body.0.iter().enumerate().filter_map(|(index, s)| {
             let constant = s.constant()?;
             Some((BodyPlace { index, listed: true, start: constant.1.span.start }, constant))
-        })
-    }
-
-    /// Where a macro's call defined `method`, an entry of this list; none for
-    /// one no macro did. By the entry: a macro's methods can share a span, and
-    /// another file may have written it.
-    pub fn place_in_macro(&self, method: &MethodDef) -> Option<BodyPlace> {
-        let entry = |s: &BodyStatement| match &s.item {
-            BodyItem::Method(m, Some(_)) => std::ptr::eq(&**m, method),
-            _ => false,
-        };
-        let index = self.body.0.iter().position(entry)?;
-        Some(BodyPlace { index, listed: true, start: method.name_span.start })
-    }
-
-    /// Where the class defines `method`, an entry of this list. By the entry
-    /// too when a write has its span: one declaration made both, the writes first.
-    pub fn place_of_method(&self, method: &MethodDef) -> BodyPlace {
-        self.place_in_macro(method).unwrap_or_else(|| {
-            let place = self.place(method.name_span);
-            let statements = &self.body.0;
-            if !place.listed || statements[place.index].write().is_none_or(|write| write.span != method.name_span) {
-                return place;
-            }
-            let entry = statements.iter().position(|s| s.method().is_some_and(|m| std::ptr::eq(m, method)));
-            entry.map_or(place, |index| BodyPlace { index, ..place })
-        })
-    }
-
-    /// Where the item `span` names runs.
-    pub fn place(&self, span: Span) -> BodyPlace {
-        self.find(span, None).unwrap_or_else(|| {
-            let foreign = self.file.is_some_and(|file| span.file != file);
-            self.place_at(if foreign { 0 } else { span.start })
         })
     }
 
