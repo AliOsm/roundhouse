@@ -28,6 +28,10 @@
 mod jbuilder_trees_app;
 #[path = "spinel_toolchain/jbuilder_trees.rs"]
 mod jbuilder_trees;
+#[path = "support/route_params_app.rs"]
+mod route_params_app;
+#[path = "spinel_toolchain/route_params.rs"]
+mod route_params;
 #[path = "support/scratch.rs"]
 mod scratch;
 use std::path::{Path, PathBuf};
