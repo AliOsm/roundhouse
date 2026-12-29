@@ -28,9 +28,26 @@ pub struct ClassBody(Vec<BodyStatement>);
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BodyStatement {
     pub item: BodyItem,
-    /// Where in the class's own file it ran: its own start, or the end of the
-    /// `include` or call that ran it.
-    pub at: u32,
+    pub by: RanBy,
+}
+
+/// Who put a statement on the class.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum RanBy {
+    /// The class body writes it.
+    Class,
+    /// The `include` or call at this span, which the class body writes, ran it.
+    Call(Span),
+    /// A pass made it or brought it from elsewhere.
+    Pass,
+}
+
+impl RanBy {
+    /// For what comes with a statement this one ran: the same call, so that all it ran stays together, or `own` when
+    /// the class body writes the statement.
+    fn or_if_written(self, own: RanBy) -> RanBy {
+        if self == RanBy::Class { own } else { self }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -76,10 +93,19 @@ pub enum BodyItem {
     },
 }
 
+impl BodyItem {
+    pub(crate) fn method(&self) -> Option<&MethodDef> {
+        match self {
+            BodyItem::Method(method, _) => Some(method),
+            _ => None,
+        }
+    }
+}
+
 impl BodyStatement {
     /// An item the class writes itself.
     pub fn own(span: Span) -> Self {
-        BodyStatement { item: BodyItem::Listed { span, step: None }, at: span.start }
+        BodyStatement { item: BodyItem::Listed { span, step: None }, by: RanBy::Class }
     }
 
     /// Where it is written.
@@ -122,10 +148,7 @@ impl BodyStatement {
     }
 
     pub(crate) fn method(&self) -> Option<&MethodDef> {
-        match &self.item {
-            BodyItem::Method(method, _) => Some(method),
-            _ => None,
-        }
+        self.item.method()
     }
 
     fn method_mut(&mut self) -> Option<&mut MethodDef> {
@@ -189,17 +212,35 @@ impl ClassBody {
         self.0.extend(statements);
     }
 
-    /// Puts each of `late` where its `at` says: after what ran there or before.
-    pub fn insert(&mut self, late: impl IntoIterator<Item = BodyStatement>) {
+    /// Puts each of `late` where it is written. For what one file writes on the class at one level, which runs from
+    /// top to bottom: another opening, a constant beside the class.
+    pub fn insert_written(&mut self, late: impl IntoIterator<Item = BodyStatement>) {
         for statement in late {
-            let index = self.0.iter().rposition(|s| s.at <= statement.at).map_or(0, |i| i + 1);
-            self.0.insert(index, statement);
+            self.0.insert(self.written_place(statement.span()), statement);
         }
+    }
+
+    /// Ahead of the first statement the class writes below `span` in its file, else at the end.
+    fn written_place(&self, span: Span) -> usize {
+        let below = |s: &BodyStatement| {
+            let own = s.step().map_or(s.span(), |step| step.at);
+            s.by == RanBy::Class && own.file == span.file && own.start > span.start
+        };
+        self.0.iter().position(below).unwrap_or(self.0.len())
+    }
+
+    /// Lists what a Concern's block ran on the class: behind the include at `index` of [`ClassBody::includes`] and what
+    /// that has run so far. `call` is the `include` in the class body that led to it.
+    pub fn note_run(&mut self, index: usize, call: Span, item: BodyItem) {
+        let by = RanBy::Call(call);
+        let include = self.include_position(index).expect("an include at this index");
+        let last = self.0[include..].iter().rposition(|s| s.by == by).unwrap_or(0);
+        self.0.insert(include + last + 1, BodyStatement { item, by });
     }
 
     /// Puts what calls ran in place of them: `ran` has it by the call's index
     /// in [`ClassBody::calls`]. Of a call that ran nothing, the place stays.
-    pub fn replace_calls(&mut self, mut ran: HashMap<usize, Vec<BodyStatement>>) {
+    pub fn replace_calls(&mut self, mut ran: HashMap<usize, Vec<BodyItem>>) {
         let mut index = 0;
         for mut statement in std::mem::take(&mut self.0) {
             let Some(call) = statement.call().map(|call| call.span) else {
@@ -215,22 +256,21 @@ impl ClassBody {
                     self.0.push(statement);
                 }
                 Some(run) => {
-                    // A call a Concern's block made runs where the block does.
-                    let there = statement.at;
-                    self.0.extend(run.into_iter().map(|s| if there == call.start { s } else { BodyStatement { at: there, ..s } }));
+                    let by = statement.by.or_if_written(RanBy::Call(call));
+                    self.0.extend(run.into_iter().map(|item| BodyStatement { item, by }));
                 }
             }
         }
     }
 
-    /// The class's own constants and methods and what a pass dropped, in run
-    /// order: not what an `include` or a macro ran, nor the writes and calls.
+    /// Spans of the file that writes the class, in run order: of its constants, its methods and what a pass dropped,
+    /// or of what in its body ran them. Not the writes and calls.
     pub fn own_spans(&self) -> impl Iterator<Item = Span> {
-        self.0
-            .iter()
-            .filter(|s| s.is_position() || s.constant().is_some() || s.method().is_some())
-            .filter(|s| s.step().is_none() && s.at == s.span().start)
-            .map(BodyStatement::span)
+        self.0.iter().filter(|s| s.is_position() || s.constant().is_some() || s.method().is_some()).filter_map(|s| match s.by {
+            RanBy::Class => Some(s.span()),
+            RanBy::Call(span) => Some(span),
+            RanBy::Pass => None,
+        })
     }
 
     /// What `pick` takes of the statements, each with its place.
@@ -283,7 +323,7 @@ impl ClassBody {
                 };
                 while let Some(after) = self.0[i..].iter().position(replaced) {
                     let earlier = self.0.remove(i + after);
-                    self.0.insert(i, BodyStatement { at: self.0[i].at, ..earlier });
+                    self.0.insert(i, earlier);
                     i += 1;
                 }
                 self.0[i].item = BodyItem::Method(Box::new(method), self.0[i].step());
@@ -294,12 +334,14 @@ impl ClassBody {
             s.method().is_some_and(|m| m.name == method.name && m.receiver == method.receiver)
         });
         let beside = written.then(|| self.behind(span)).flatten();
-        let (index, at) = match beside {
-            Some(index) => (index, self.0[index - 1].at),
-            None => (self.0.len(), if written { span.start } else { self.0.last().map_or(0, |s| s.at) }),
-        };
-        let index = index.max(replaced.map_or(0, |i| i + 1));
-        self.0.insert(index, BodyStatement { item: BodyItem::Method(Box::new(method), None), at });
+        let index = beside.unwrap_or(self.0.len()).max(replaced.map_or(0, |i| i + 1));
+        self.insert_behind(index, BodyItem::Method(Box::new(method), None));
+    }
+
+    /// `item` at `index`, as part of what ran the statement ahead of it.
+    fn insert_behind(&mut self, index: usize, item: BodyItem) {
+        let by = index.checked_sub(1).map_or(RanBy::Pass, |ahead| self.0[ahead].by.or_if_written(RanBy::Pass));
+        self.0.insert(index, BodyStatement { item, by });
     }
 
     pub fn add_methods(&mut self, methods: impl IntoIterator<Item = MethodDef>) {
@@ -319,8 +361,8 @@ impl ClassBody {
         let Some(index) = self.0.iter().position(there) else {
             return self.add_methods(methods);
         };
-        let at = self.0[index].at;
-        let methods = methods.into_iter().map(|method| BodyStatement { item: BodyItem::Method(Box::new(method), None), at });
+        let by = self.0[index].by.or_if_written(RanBy::Pass);
+        let methods = methods.into_iter().map(|method| BodyStatement { item: BodyItem::Method(Box::new(method), None), by });
         self.0.splice(index..index, methods);
     }
 
@@ -334,15 +376,14 @@ impl ClassBody {
             if !is_generated(span) {
                 let same = |s: &BodyStatement| s.method().is_some_and(|m| m.name == method.name && m.receiver == method.receiver);
                 match self.0.iter().position(same) {
-                    Some(i) => self.0.insert(i, BodyStatement { item: BodyItem::Method(Box::new(method), None), at: self.0[i].at }),
+                    Some(i) => self.0.insert(i, BodyStatement { by: self.0[i].by.or_if_written(RanBy::Pass), item: BodyItem::Method(Box::new(method), None) }),
                     None => self.add_method(method),
                 }
                 continue;
             }
             let first = self.0.iter().position(|s| s.method().is_some());
             let index = first.map_or(self.0.len(), |i| i + ahead);
-            let at = index.checked_sub(1).map_or(0, |i| self.0[i].at);
-            self.0.insert(index, BodyStatement { item: BodyItem::Method(Box::new(method), None), at });
+            self.insert_behind(index, BodyItem::Method(Box::new(method), None));
             ahead += 1;
         }
     }
@@ -412,24 +453,23 @@ impl ClassBody {
             // Past the place of one a pass dropped, too.
             let made = |s: &&BodyStatement| (s.constant().is_some() || matches!(s.item, BodyItem::Dropped { .. })) && is_generated(s.span());
             let ahead = self.0.iter().take_while(made).count();
-            return self.0.insert(ahead, BodyStatement { item, at: 0 });
+            return self.0.insert(ahead, BodyStatement { item, by: RanBy::Pass });
         }
         if let Some(listed) = self.0.iter_mut().find(|s| matches!(s.item, BodyItem::Listed { .. }) && s.span() == span && s.step() == step) {
             listed.item = item;
             return;
         }
         if let Some(same) = self.0.iter().rposition(|s| s.span() == span && s.step() == step) {
-            let at = self.0[same].at;
-            return self.0.insert(same + 1, BodyStatement { item, at });
+            return self.insert_behind(same + 1, item);
         }
         match self.find(span, step) {
             Some(around) => {
-                let at = self.0[around].at;
-                self.0.insert(around, BodyStatement { item, at });
+                let by = self.0[around].by.or_if_written(RanBy::Pass);
+                self.0.insert(around, BodyStatement { item, by });
             }
             // The walk of the file, not of the body, found it: above the class or below.
-            None if matches!(item, BodyItem::TopLevelConstant(_)) => self.insert([BodyStatement { item, at: span.start }]),
-            None => self.0.push(BodyStatement { item, at: step.map_or(span.start, |step| step.at.start) }),
+            None if matches!(item, BodyItem::TopLevelConstant(_)) => self.insert_written([BodyStatement { item, by: RanBy::Class }]),
+            None => self.insert_behind(self.0.len(), item),
         }
     }
 
@@ -453,13 +493,12 @@ impl ClassBody {
 
     /// A constant after all that ran, wherever it is written.
     pub fn push_constant(&mut self, name: Symbol, value: Expr) {
-        let at = self.0.last().map_or(0, |s| s.at);
-        self.0.push(BodyStatement { item: BodyItem::Constant((name, value)), at });
+        self.insert_behind(self.0.len(), BodyItem::Constant((name, value)));
     }
 
     /// `constants`, ahead of all that ran.
     pub fn prepend_constants(&mut self, constants: impl IntoIterator<Item = (Symbol, Expr)>) {
-        self.0.splice(0..0, constants.into_iter().map(|constant| BodyStatement { item: BodyItem::Constant(constant), at: 0 }));
+        self.0.splice(0..0, constants.into_iter().map(|constant| BodyStatement { item: BodyItem::Constant(constant), by: RanBy::Pass }));
     }
 
     /// Drops the constants `keep` refuses. Where each ran stays listed.
@@ -561,20 +600,11 @@ impl ClassBody {
     pub fn add_call(&mut self, call: Expr) {
         let (span, step) = (call.span, call.cold().macro_step);
         if span.is_synthetic() {
-            let at = self.0.last().map_or(0, |s| s.at);
-            return self.0.push(BodyStatement { item: BodyItem::Call(call), at });
+            return self.insert_behind(self.0.len(), BodyItem::Call(call));
         }
         let near = self.0.iter().enumerate().filter(|(_, s)| s.step() == step && s.span().contains(span));
-        match near.min_by_key(|(i, s)| (s.span().end - s.span().start, std::cmp::Reverse(*i))).map(|(i, _)| i) {
-            Some(i) => {
-                let at = self.0[i].at;
-                self.0.insert(i + 1, BodyStatement { item: BodyItem::Call(call), at });
-            }
-            None => {
-                let at = step.map_or(span.start, |step| step.at.start);
-                self.0.push(BodyStatement { item: BodyItem::Call(call), at });
-            }
-        }
+        let near = near.min_by_key(|(i, s)| (s.span().end - s.span().start, std::cmp::Reverse(*i))).map(|(i, _)| i + 1);
+        self.insert_behind(near.unwrap_or(self.0.len()), BodyItem::Call(call));
     }
 
     /// Takes in the calls the walk of a body has listed, each in the place
@@ -602,13 +632,13 @@ impl ClassBody {
     pub fn insert_calls(&mut self, index: usize, calls: impl IntoIterator<Item = Expr>) {
         let found = self.0.iter().enumerate().filter(|(_, s)| s.call().is_some()).nth(index).map(|(i, _)| i);
         let position = found.unwrap_or(self.0.len());
-        let at = self.0.get(position).or(self.0.last()).map_or(0, |s| s.at);
-        self.0.splice(position..position, calls.into_iter().map(|call| BodyStatement { item: BodyItem::Call(call), at }));
+        let by = self.0.get(position).or(self.0.last()).map_or(RanBy::Pass, |s| s.by.or_if_written(RanBy::Pass));
+        self.0.splice(position..position, calls.into_iter().map(|call| BodyStatement { item: BodyItem::Call(call), by }));
     }
 
     /// A list of calls alone, for a class a pass makes.
     pub fn of_calls(calls: impl IntoIterator<Item = Expr>) -> Self {
-        ClassBody(calls.into_iter().map(|call| BodyStatement { at: call.span.start, item: BodyItem::Call(call) }).collect())
+        ClassBody(calls.into_iter().map(|call| BodyStatement { item: BodyItem::Call(call), by: RanBy::Class }).collect())
     }
 
     /// The modules the class includes, in run order. What it inherits reads off
@@ -631,7 +661,7 @@ impl ClassBody {
 
     /// Takes in the includes the walk of a body has listed, each in the place
     /// the list has for it. One it has none for is after the includes ahead of
-    /// it, by its own offset where a source wrote it.
+    /// it, and where it is written when its file writes others of the statements.
     pub fn take_includes(&mut self, includes: impl IntoIterator<Item = Include>) {
         let mut from = 0;
         for include in includes {
@@ -644,8 +674,7 @@ impl ClassBody {
                     from + i
                 }
                 None if span.is_synthetic() => {
-                    let at = from.checked_sub(1).map_or(0, |i| self.0[i].at);
-                    self.0.insert(from, BodyStatement { item: BodyItem::Include(include), at });
+                    self.insert_behind(from, BodyItem::Include(include));
                     from
                 }
                 None => self.place_include(from, include),
@@ -654,51 +683,44 @@ impl ClassBody {
         }
     }
 
-    /// `include` by its own offset, but no earlier than `from`.
+    /// `include` where it is written, but no earlier than `from`.
     fn place_include(&mut self, from: usize, include: Include) -> usize {
-        let at = include.span.start;
-        let position = self.0.iter().rposition(|s| s.at <= at).map_or(0, |i| i + 1).max(from);
-        self.0.insert(position, BodyStatement { item: BodyItem::Include(include), at });
+        let position = self.written_place(include.span).max(from);
+        self.0.insert(position, BodyStatement { item: BodyItem::Include(include), by: RanBy::Class });
         position
     }
 
-    /// One more include, after those there are: where it is written, or after
-    /// all that ran when no source wrote it.
+    /// One more include, after those there are: where it is written, or right
+    /// behind them when no source wrote it.
     pub fn add_include(&mut self, include: Include) {
         let last = self.0.iter().rposition(|s| s.include().is_some());
         if !include.span.is_synthetic() {
             self.place_include(last.map_or(0, |i| i + 1), include);
             return;
         }
-        let position = last.map_or(self.0.len(), |i| i + 1);
-        let at = position.checked_sub(1).map_or(0, |i| self.0[i].at);
-        self.0.insert(position, BodyStatement { item: BodyItem::Include(include), at });
+        self.insert_behind(last.map_or(self.0.len(), |i| i + 1), BodyItem::Include(include));
     }
 
     /// `include` at `index` of [`ClassBody::includes`]: right behind the one
     /// ahead of it, which ran it, or ahead of them all.
     pub fn insert_include(&mut self, index: usize, include: Include) {
-        let (position, at) = match index.checked_sub(1).and_then(|ahead| self.include_position(ahead)) {
-            Some(i) if self.0[i].at == self.0[i].span().start => (i + 1, self.0[i].span().end),
-            Some(i) => (i + 1, self.0[i].at),
-            None => {
-                let first = self.include_position(0).unwrap_or(0);
-                (first, first.checked_sub(1).map_or(0, |i| self.0[i].at))
-            }
+        let (position, by) = match index.checked_sub(1).and_then(|ahead| self.include_position(ahead)) {
+            Some(i) => (i + 1, self.0[i].by.or_if_written(RanBy::Call(self.0[i].span()))),
+            None => (self.include_position(0).unwrap_or(0), RanBy::Pass),
         };
-        self.0.insert(position, BodyStatement { item: BodyItem::Include(include), at });
+        self.0.insert(position, BodyStatement { item: BodyItem::Include(include), by });
     }
 
-    /// Puts what `by` has for each include, by its index, in its place.
-    pub fn replace_includes(&mut self, by: Vec<Vec<Include>>) {
-        let mut by = by.into_iter();
-        for BodyStatement { item, at } in std::mem::take(&mut self.0) {
+    /// Puts what `with` has for each include, by its index, in its place.
+    pub fn replace_includes(&mut self, with: Vec<Vec<Include>>) {
+        let mut with = with.into_iter();
+        for BodyStatement { item, by } in std::mem::take(&mut self.0) {
             match item {
                 BodyItem::Include(_) => {
-                    let these = by.next().into_iter().flatten();
-                    self.0.extend(these.map(|include| BodyStatement { item: BodyItem::Include(include), at }));
+                    let these = with.next().into_iter().flatten();
+                    self.0.extend(these.map(|include| BodyStatement { item: BodyItem::Include(include), by }));
                 }
-                item => self.0.push(BodyStatement { item, at }),
+                item => self.0.push(BodyStatement { item, by }),
             }
         }
     }
@@ -744,7 +766,9 @@ impl ClassBody {
     pub fn take(&mut self, write: Expr) {
         let step = write.cold().macro_step;
         if write.span.is_synthetic() {
-            return self.insert([BodyStatement { item: BodyItem::Variable(write), at: 0 }]);
+            // Behind what else a pass put there.
+            let ahead = self.0.iter().take_while(|s| s.by == RanBy::Pass && is_generated(s.span())).count();
+            return self.0.insert(ahead, BodyStatement { item: BodyItem::Variable(write), by: RanBy::Pass });
         }
         // The last of the closest, so that writes one span made keep their order.
         let near = self.0.iter().enumerate().filter(|(_, s)| s.step() == step && s.span().contains(write.span));
@@ -752,20 +776,14 @@ impl ClassBody {
             Some(i) if self.0[i].span() == write.span && self.0[i].is_position() => {
                 self.0[i].item = BodyItem::Variable(write);
             }
-            Some(i) => {
-                let at = self.0[i].at;
-                self.0.insert(i + 1, BodyStatement { item: BodyItem::Variable(write), at });
-            }
-            None => {
-                let at = step.map_or(write.span.start, |step| step.at.start);
-                self.0.push(BodyStatement { item: BodyItem::Variable(write), at });
-            }
+            Some(i) => self.insert_behind(i + 1, BodyItem::Variable(write)),
+            None => self.insert_behind(self.0.len(), BodyItem::Variable(write)),
         }
     }
 
     /// Writes that run ahead of the body.
     pub fn start_with(&mut self, writes: impl IntoIterator<Item = Expr>) {
-        self.0.splice(0..0, writes.into_iter().map(|write| BodyStatement { item: BodyItem::Variable(write), at: 0 }));
+        self.0.splice(0..0, writes.into_iter().map(|write| BodyStatement { item: BodyItem::Variable(write), by: RanBy::Pass }));
     }
 
     /// The statement that is, or most closely holds, `span`.
@@ -803,11 +821,10 @@ pub fn constant_of(expr: &Expr) -> Option<(Symbol, Expr)> {
 /// Concern's block or a macro gave it stands after the `include` or call.
 pub fn of_model(model: &Model) -> ClassBody {
     use crate::ingest::library_class::{mattr_nil_seed, mattr_seed};
-    let mut at = 0;
     let mut ran = ClassBody::default();
     for item in &model.body {
         let listed = |span: Span, step: Option<MacroStep>| BodyItem::Listed { span, step };
-        let taken = match item {
+        let statement = match item {
             ModelBodyItem::Method { method, .. } => listed(method.name_span, None),
             ModelBodyItem::Unknown { expr, .. } if crate::lower::model_to_library::writes_class_ivar(expr) => {
                 BodyItem::Variable(expr.clone())
@@ -819,30 +836,35 @@ pub fn of_model(model: &Model) -> ClassBody {
             }
             _ => listed(item.span(), None),
         };
-        let statement = BodyStatement { item: taken, at };
+        let mut statement = BodyStatement { item: statement, by: RanBy::Class };
         let own = statement.step().map_or(statement.span(), |step| step.at);
-        // One written above where the body has come to is what an `include` or a call ran there.
-        if own.file == model.span.file {
-            at = at.max(own.start);
+        // What an `include` or a call brought from another file.
+        if own.file != model.span.file {
+            statement.by = RanBy::Pass;
         }
         // A place no span names finds nothing.
         if !own.is_synthetic() || statement.write().is_some() || statement.constant().is_some() {
-            ran.push(BodyStatement { at, ..statement });
+            ran.push(statement);
         }
         // Its includes stay in the body with their spans, so those here have none. A macro's `include` has none there either.
         let includes = crate::analyze::body_includes(std::slice::from_ref(item));
-        ran.extend(includes.into_iter().map(|module| BodyStatement { item: BodyItem::Include(Include::generated(module)), at }));
+        ran.extend(includes.into_iter().map(|module| BodyStatement { item: BodyItem::Include(Include::generated(module)), by: RanBy::Pass }));
     }
-    // `mattr_*` defaults are kept beside the body.
-    ran.insert(model.class_attr_defaults.iter().map(|(name, value)| {
+    // `mattr_*` defaults are kept beside the body. One of another file, a Concern's, is ahead of it.
+    let mut brought = Vec::new();
+    for (name, value) in &model.class_attr_defaults {
         let own = value.cold().macro_step.map_or(value.span, |step| step.at);
         let seed = match &*value.node {
             ExprNode::Lit { value: Literal::Nil } => mattr_nil_seed(name),
             _ => mattr_seed(name, value.clone()),
         };
-        let at = if own.file == model.span.file { own.start } else { 0 };
-        BodyStatement { item: BodyItem::Variable(seed), at }
-    }));
+        if own.file == model.span.file {
+            ran.0.insert(ran.written_place(own), BodyStatement { item: BodyItem::Variable(seed), by: RanBy::Class });
+        } else {
+            brought.push(seed);
+        }
+    }
+    ran.start_with(brought);
     ran
 }
 
@@ -916,7 +938,7 @@ mod tests {
     fn a_copy_takes_no_listed_place() {
         let mut lc = class(THREE);
         let original = lc.method_at(0).clone();
-        lc.ran.insert([super::BodyStatement::own(original.name_span)]);
+        lc.ran.insert_written([super::BodyStatement::own(original.name_span)]);
         lc.add_method(original);
         assert_eq!(names(&lc), ["a", "a", "b", "c"]);
     }
@@ -976,6 +998,34 @@ mod tests {
         lc.add_overridable_methods([accessor]);
         assert_eq!(names(&lc), ["a", "a", "b", "c"]);
         assert_eq!(lc.method_at(0).name_span.start, 1000);
+    }
+
+    #[test]
+    fn an_include_from_another_file_runs_after_the_body() {
+        // Wherever that file has it: offsets of two files say nothing.
+        for start in [0, 1000] {
+            let mut lc = class("class A\n  include K\n  def a = 1\n  LIMIT = 2\nend\n");
+            let span = crate::span::Span { file: crate::span::FileId(9), start, end: start + 9 };
+            lc.push_include(crate::ident::ClassId("M".into()), span);
+            let last = lc.ran.statements().last().and_then(|s| s.include());
+            assert_eq!(last.map(|include| include.module.0.as_str()), Some("M"), "written at {start}");
+        }
+    }
+
+    #[test]
+    fn what_a_block_ran_follows_its_own_include() {
+        let mut lc = class("class A\n  include K\n  def a = 1\nend\n");
+        // One a pass adds, which the call at `K` stands for.
+        lc.push_include(crate::ident::ClassId("L".into()), crate::span::Span::synthetic());
+        let call = lc.include_span_at(0);
+        let made = |name: &str| crate::dialect::MethodDef { name: name.into(), ..lc.method_at(0).clone() };
+        let methods = ["k", "k2", "l", "l2"].map(made);
+        for (method, index) in methods.into_iter().zip([0, 0, 1, 1]) {
+            lc.ran.note_run(index, call, super::BodyItem::Method(Box::new(method), None));
+        }
+        let order: Vec<&str> = lc.ran.statements().iter()
+            .map(|s| s.method().map_or_else(|| s.include().unwrap().module.0.as_str(), |m| m.name.as_str())).collect();
+        assert_eq!(order, ["K", "k", "k2", "L", "l", "l2", "a"]);
     }
 
     #[test]

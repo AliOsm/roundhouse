@@ -25,7 +25,7 @@
 use std::cell::RefCell;
 use std::path::Path;
 
-use crate::class_body::{BodyItem, BodyStatement};
+use crate::class_body::BodyItem;
 use crate::App;
 use crate::det::{HashMap, HashSet};
 use crate::dialect::{LibraryClass, MethodDef, MethodReceiver};
@@ -3926,7 +3926,7 @@ fn substitute_var(e: &mut Expr, name: &Symbol, with: &Expr) {
 /// statement over, or changed anything but that class, stays as it was.
 pub(super) fn expand_load_time_definers(app: &mut App, sources: &[crate::span::SourceFile]) -> Vec<(ClassId, Span)> {
     // By the class's index and the call's: what it ran.
-    let mut found: HashMap<usize, HashMap<usize, Vec<BodyStatement>>> = HashMap::default();
+    let mut found: HashMap<usize, HashMap<usize, Vec<BodyItem>>> = HashMap::default();
     let mut carried: Vec<(ClassId, Span)> = Vec::new();
     let mut definers: HashSet<(String, String)> = HashSet::default();
     let mut kept: HashSet<(String, String)> = HashSet::default();
@@ -3996,8 +3996,7 @@ pub(super) fn expand_load_time_definers(app: &mut App, sources: &[crate::span::S
                             carried.extend(methods.iter().map(|m| (lc.name.clone(), m.name_span)));
                         }
                         let methods = methods.into_iter().map(|m| BodyItem::Method(Box::new(m), None));
-                        let run = methods.chain(ivars.into_iter().map(BodyItem::Variable));
-                        let run = run.map(|item| BodyStatement { item, at: call.span.start }).collect();
+                        let run = methods.chain(ivars.into_iter().map(BodyItem::Variable)).collect();
                         found.entry(i).or_default().insert(j, run);
                     }
                     None => {
