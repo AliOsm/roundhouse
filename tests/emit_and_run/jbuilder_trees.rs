@@ -26,8 +26,12 @@ end
 
 #[test]
 fn an_option_that_changes_what_an_array_of_partials_renders_is_reported() {
-    let (_tree, errors) = app()
+    let (tree, _) = app()
         .write("app/views/trees/added.json.jbuilder", "json.array! @comments, partial: \"comment\", as: :comment, layout: \"box\"\n")
+        .write("app/views/trees/camel.json.jbuilder", "json.key_format! :upcase\njson.partial! \"comment\", comment: @comments.first\n")
         .emit(roundhouse::project::BuildTarget::Ruby);
-    assert!(errors.iter().any(|e| e.contains("jbuilder")), "{errors:?}");
+    for name in ["added", "camel"] {
+        let view = std::fs::read_to_string(tree.join(format!("app/views/trees/{name}_json.rb"))).expect("the view");
+        assert!(view.contains("not supported"), "{view}");
+    }
 }

@@ -25,6 +25,35 @@ fn hash_locals(e: &Expr, out: &mut Vec<Symbol>) {
     e.node.for_each_child(&mut |c| hash_locals(c, out));
 }
 
+/// The first statement the String form writes other JSON for, whatever it holds.
+pub(super) fn set_wrong(body: &Expr) -> Option<Span> {
+    if is_setting(body) {
+        return Some(body.span);
+    }
+    let mut seen: Vec<(String, bool)> = Vec::new();
+    for stmt in stmts_of(body) {
+        let mut keys = Vec::new();
+        written_keys(stmt, &mut keys);
+        let block = matches!(&*stmt.node, ExprNode::Send { block: Some(_), args, .. } if args.is_empty());
+        if keys.iter().any(|k| seen.iter().any(|(key, was_block)| key == k && (block || *was_block))) {
+            return Some(stmt.span);
+        }
+        seen.extend(keys.into_iter().map(|k| (k, block)));
+    }
+    let mut found = None;
+    body.node.for_each_child(&mut |c| {
+        if found.is_none() {
+            found = set_wrong(c);
+        }
+    });
+    found
+}
+
+fn is_setting(e: &Expr) -> bool {
+    matches!(&*e.node, ExprNode::Send { recv: Some(recv), method, .. } if is_json_receiver(recv)
+        && matches!(method.as_str(), "key_format!" | "ignore_nil!" | "deep_format_keys!" | "child!" | "null!" | "nil!"))
+}
+
 fn needs(body: &Expr, hashes: &[Symbol], ctx: &Ctx) -> bool {
     if matches!(&*body.node, ExprNode::Const { path } if path.len() == 1 && path[0].as_str() == "Jbuilder") {
         return true;
@@ -46,13 +75,8 @@ fn needs(body: &Expr, hashes: &[Symbol], ctx: &Ctx) -> bool {
         {
             return true;
         }
-        if is_json_receiver(recv)
-            && matches!(method.as_str(), "key_format!" | "ignore_nil!" | "deep_format_keys!" | "child!" | "null!" | "nil!")
-        {
-            return true;
-        }
     }
-    if sets_a_key_again(body) {
+    if is_setting(body) || sets_a_key_again(body) {
         return true;
     }
     let mut found = false;
@@ -128,6 +152,14 @@ fn rewrite(e: &mut Expr, ctx: &Ctx) -> Option<()> {
             // Not passed on: what takes it would call the methods jbuilder has.
             return None;
         }
+        // Not ours where another method's block names it: its calls go to whatever that method yields.
+        if let ExprNode::Send { recv, block: Some(block), .. } = &*e.node
+            && !recv.as_ref().is_some_and(|r| matches!(&*r.node, ExprNode::Const { path } if path.len() == 1 && path[0].as_str() == "Jbuilder"))
+            && let ExprNode::Lambda { params, .. } = &*block.node
+            && params.iter().any(|p| p.as_str() == "json")
+        {
+            return None;
+        }
         if let ExprNode::Send { recv: Some(recv), method, block: Some(_), .. } = &mut *e.node {
             if matches!(&*recv.node, ExprNode::Const { path } if path.len() == 1 && path[0].as_str() == "Jbuilder") {
                 *recv = send(Some(recv.clone()), "new", Vec::new(), None, false);
@@ -178,7 +210,7 @@ fn renders_a_partial(args: &[Expr]) -> bool {
 }
 
 fn statement(name: &str, mut args: Vec<Expr>, block: Option<Expr>, ctx: &Ctx) -> Option<Expr> {
-    if renders_a_partial(&args) {
+    if renders_a_partial(&args) || args.iter().any(|a| matches!(&*a.node, ExprNode::Splat { .. } | ExprNode::ForwardArgs)) {
         return None;
     }
     match (name, args.len(), block) {
@@ -186,6 +218,8 @@ fn statement(name: &str, mut args: Vec<Expr>, block: Option<Expr>, ctx: &Ctx) ->
         ("ignore_nil!" | "deep_format_keys!", 0 | 1, None) => Some(on(name, args, None)),
         ("null!" | "nil!", 0, None) => Some(on("null!", args, None)),
         ("target!" | "attributes!", 0, None) => Some(on(name, args, None)),
+        // Not `record.attributes`: a column the model hides or casts is not in it as Rails has it.
+        ("merge!", 1, None) if super::reads_attributes(&args[0]) => None,
         ("merge!", 1, None) => Some(on("merge!", args, None)),
         ("cache!" | "cache_if!", _, Some(block)) if takes(&block, 0) => {
             let ExprNode::Lambda { body, .. } = *block.node else { return None };

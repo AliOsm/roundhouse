@@ -408,9 +408,22 @@ fn build_library_class(
 
     let mut body_stmts: Vec<Expr> = Vec::new();
     body_stmts.push(assign_accumulator_string_new(&ctx.accumulator));
+    let recorded = crate::ingest::survey::mark();
     let written = walk_template(&rewritten, &ctx);
-    let tree = if tree::needed(&rewritten, &ctx) || written.iter().any(refuses) { tree::walk(&rewritten, &ctx) } else { None };
-    body_stmts.extend(tree.unwrap_or(written));
+    let needed = tree::needed(&rewritten, &ctx);
+    match if needed || written.iter().any(refuses) { tree::walk(&rewritten, &ctx) } else { None } {
+        Some(tree) => {
+            crate::ingest::survey::rewind(recorded);
+            body_stmts.extend(tree);
+        }
+        None => {
+            // Not left to the text alone: it would write a setting as a key.
+            if let Some(span) = needed.then(|| tree::set_wrong(&rewritten)).flatten() {
+                body_stmts.push(refuse_builder(span));
+            }
+            body_stmts.extend(written);
+        }
+    }
     let mut result = var_ref(Symbol::from(ctx.accumulator.as_str()));
     result.set_hint(Some(IrHint::StringBuilderResult));
     body_stmts.push(result);
@@ -431,6 +444,14 @@ fn build_library_class(
         is_module: true,
         ..LibraryClass::new(module_id)
     }.with_methods(vec![method])
+}
+
+fn refuse_builder(span: Span) -> Expr {
+    crate::ingest::survey::record(&crate::ingest::IngestError::Unsupported {
+        file: String::new(),
+        message: "jbuilder: a builder setting, `child!`, `null!` or a key added to, in a template that also renders a partial or calls the builder in a form the lowering does not recognise".into(),
+    });
+    unsupported_stmt(span, "jbuilder builder setting beside a call", "the template's object cannot be built")
 }
 
 fn refuses(e: &Expr) -> bool {
@@ -6244,7 +6265,17 @@ fn rewrite_ivars_to_locals(expr: &Expr) -> Expr {
             names.ty = value.ty.clone();
             ExprNode::Splat { value: names }
         }
-        other => other.clone(),
+        ExprNode::OpAssign { target, op, value } => {
+            ExprNode::OpAssign { target: rewrite_lvalue(target), op: *op, value: rewrite_ivars_to_locals(value) }
+        }
+        ExprNode::MultiAssign { targets, value } => {
+            ExprNode::MultiAssign { targets: targets.iter().map(rewrite_lvalue).collect(), value: rewrite_ivars_to_locals(value) }
+        }
+        other => {
+            let mut other = other.clone();
+            other.for_each_child_mut(&mut |c| *c = rewrite_ivars_to_locals(c));
+            other
+        }
     };
     let mut out = Expr::new(expr.span, new_node);
     // A rebuilt send keeps the lowering's decisions and hints about it: a grounded
