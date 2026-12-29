@@ -2554,19 +2554,6 @@ fn where_columns(scope: &Expr) -> Vec<Symbol> {
     out
 }
 
-/// Whether the app defines the association's reader once more: what it answers is not the association's rows.
-fn reads_own(ctx: &Ctx, read: &Expr) -> bool {
-    let ExprNode::Send { recv: Some(owner), method: aname, args, block: None, .. } = &*read.node else { return false };
-    let Some(own) = ctx.own_readers.filter(|_| args.is_empty()) else { return false };
-    let owners = match &*owner.node {
-        ExprNode::SelfRef => ctx.instance_self.as_ref().map(|m| vec![m]),
-        _ => ctx.assocs.owner_models(owner, aname),
-    };
-    owners.into_iter().flatten().any(|owner| {
-        ctx.assocs.declaring_class(owner, aname).is_some_and(|class| own.has(ctx.assocs, &(class.clone(), aname.clone())))
-    })
-}
-
 /// A chain of query methods on the lambda's own receiver, every argument a literal.
 fn scope_is_written_out(scope: &Expr) -> bool {
     fn literal(e: &Expr) -> bool {
@@ -7478,9 +7465,7 @@ fn relation_argument(arg: &mut Expr, ctx: &Ctx, locals: &Locals) {
     {
         return;
     }
-    let own = name.is_none() && reads_own(ctx, &read);
     if name.is_none()
-        && !own
         && arg.decisions & crate::expr::RELATION_ARGUMENT != 0
         && let Some(mut query) = written_scope_query(ctx, &read)
     {
@@ -7508,7 +7493,7 @@ fn relation_argument(arg: &mut Expr, ctx: &Ctx, locals: &Locals) {
             None => ctx.assocs.is_assoc_extension(None, aname, &all),
         }
     });
-    if own || own_all || (!aliased && seedable_assoc_read(ctx, &read, read.span).is_none()) {
+    if own_all || (!aliased && seedable_assoc_read(ctx, &read, read.span).is_none()) {
         // A name one path bound to an association and another did not: neither the read nor the value is right for both.
         let unsettled = !aliased && name.as_ref().is_some_and(|k| locals.assoc.contains_key(k) || locals.loaded.contains(k));
         if (arg.decisions & crate::expr::RELATION_ARGUMENT == 0 && !unsettled) || model_query(arg, ctx).is_some() {

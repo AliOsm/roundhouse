@@ -1,5 +1,20 @@
 use super::relation_argument_forms_app::{TEST, app};
 
+/// Expected values: Rails 8.1.4.
+const ORDERED: &str = r##"require "test_helper"
+
+class PagesControllerTest < ActionDispatch::IntegrationTest
+  test "the default scope and the association's order both hold" do
+    library = Library.create!(name: "One")
+    %w[ann cat bob ann].each { |reader| Loan.unscoped.create!(library_id: library.id, reader: reader) }
+    get "/either?new=1"
+    assert_equal "bob,ann,ann", response.body
+    get "/either?new=1&only=ann"
+    assert_equal "ann,ann", response.body
+  end
+end
+"##;
+
 #[test]
 fn a_branch_or_a_scoped_association_is_handed_over_as_its_relation() {
     app().run_test(TEST).assert_passes();
@@ -27,23 +42,12 @@ fn a_scope_the_query_would_not_answer_alike_stays_reported() {
     }
 }
 
-/// Nor is an association whose reader the app defines again, with a scope or without: that reader's rows are its own.
-#[test]
-fn a_reader_the_app_defines_again_stays_reported() {
-    let page = "class PagesController < ApplicationController\n  include LimitsRows\n\n  def tern\n    library = Library.first\n    library.define_singleton_method(:READER) { Loan.where(reader: \"bob\").to_a }\n    render plain: limited(library.READER).size.to_s\n  end\nend\n";
-    for reader in ["loans", "newest_loans"] {
-        let (_emitted, errors) = app().write("app/controllers/pages_controller.rb", &page.replace("READER", reader)).emit(roundhouse::project::BuildTarget::Ruby);
-        assert!(errors.iter().any(|e| e.contains("records passed as a relation")), "{reader}: {errors:?}");
-    }
-}
-
 /// `order(reader: :desc)` compares nothing a default scope on that column would.
 #[test]
 fn an_order_by_a_default_scopes_column_is_handed_over() {
     let library = "class Library < ApplicationRecord\n  has_many :loans\n  has_many :shelves\n  has_many :shelf_loans, through: :shelves, source: :loans\n  has_many :newest_loans, -> { order(reader: :desc) }, class_name: \"Loan\"\n  has_many :ann_loans, -> { order(:id) }, class_name: \"Loan\"\n  has_many :keyed_loans, -> { order(:id) }, class_name: \"Loan\", foreign_key: :library\nend\n";
     let loan = "class Loan < ApplicationRecord\n  belongs_to :library, optional: true\n  belongs_to :shelf, optional: true\n  default_scope { where(reader: [\"ann\", \"bob\"]) }\nend\n";
-    let (_emitted, errors) = app().write("app/models/library.rb", library).write("app/models/loan.rb", loan).emit(roundhouse::project::BuildTarget::Ruby);
-    assert!(!errors.iter().any(|e| e.contains("records passed as a relation")), "{errors:?}");
+    app().write("app/models/library.rb", library).write("app/models/loan.rb", loan).write(TEST, ORDERED).run_test(TEST).assert_passes();
 }
 
 /// A scope that works something out is not written out at the call.
