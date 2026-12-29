@@ -183,8 +183,22 @@ The supported subset:
   is dropped). In `with`, `anything`, `instance_of`, `kind_of`,
   `any_args`, `no_args` and `hash_including` keep their meaning; other
   argument matchers, and a constant, Regexp or Range argument (RSpec
-  matches it with `===`, Mocha with `==`), are refused, as are spies
-  (`have_received`), `and_call_original` and block implementations.
+  matches it with `===`, Mocha with `==`), are refused, as are
+  `and_call_original` and block implementations.
+  `expect(x).to have_received(:m)` checks, where it stands, the calls
+  the example's stubs of `m` on `x` have answered, on the Ruby family
+  only (on Spinel it raises where it runs): exactly once unless `once`,
+  `twice`, `thrice`, `exactly`, `at_least` or `at_most` says otherwise,
+  and never for `not_to`. Its `with` compares as RSpec does, with `===`
+  into Hashes and Arrays, so a constant or a Regexp is read there (a
+  Range is refused: RSpec's versions compare it differently), and so are `anything`, `instance_of`, `kind_of`, `hash_including`,
+  `a_string_including`, `a_string_matching`, `any_args` and `no_args`.
+  As in RSpec, a message that is not stubbed on `x`, or that an
+  `expect(x).to receive` watches, fails the check, negated or not; one
+  stubbed through `allow_any_instance_of` counts as not stubbed on `x`
+  (RSpec reads that one), and `with` fails on a call through a relation
+  of a model class method with optional parameters, whose left-out
+  arguments Roundhouse fills in. `ordered`, a block, and `spy` are refused.
   What Roundhouse serves of Mocha on each target is what these chains
   get. An app method (a model's or a plain class's, instance or class
   side) answers from a typed slot on every target, Spinel included, when
