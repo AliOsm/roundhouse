@@ -1,4 +1,4 @@
-//! Form fields whose name is worked out in a loop. Expected values: Rails 8.1.4, but for the line break between two
+//! Form fields whose name is worked out in a loop, of a column or of none. Expected values: Rails 8.1.4, but for the line break between two
 //! options, which the form lowering does not write, and `autocomplete="off"` on a hidden input, which follows a setting.
 
 use super::emit_and_run::{Overlay, empty_app};
@@ -24,6 +24,7 @@ const SCHEMA: &str = r##"ActiveRecord::Schema.define(version: 1) do
     t.integer "reader2_id"
     t.boolean "reader1_late"
     t.boolean "reader2_late"
+    t.string "desk"
   end
 end
 "##;
@@ -45,6 +46,16 @@ pub const PAGE: &str = r##"<%= form_with(model: @loan, url: "/loans") do |form| 
 <p><%= form.text_field "reader#{i}_id", class: "wide" %></p>
 <p><%= form.label "reader#{i}_late" do %><b>Late</b><% end %></p>
 <% end %>
+<% ["desk", "a&b"].each do |part| %>
+<p><%= form.label part.to_sym, "Part", class: "c" %></p>
+<p><%= form.label "tier[#{part}]", part %></p>
+<p><%= form.check_box part.to_sym, { checked: part == "desk", class: "k" }, "y", "n" %></p>
+<p><%= form.number_field "tier[#{part}]", value: 3 %></p>
+<p><%= form.text_field part, value: part %></p>
+<p><%= form.password_field part %></p>
+<p><%= form.radio_button part, "v", checked: true %></p>
+<% end %>
+<p><%= form.check_box nil, name: "q[r]", checked: true %></p>
 <% end %>
 "##;
 
@@ -74,4 +85,19 @@ const WANT: &str = r##"      <p><label for="loan_reader1_id">Reader 1</label></p
       <p><input name="loan[reader2_late]" type="hidden" value="0" autocomplete="off" /><input type="checkbox" value="1" checked="checked" name="loan[reader2_late]" id="loan_reader2_late" /></p>
       <p><input class="wide" type="text" name="loan[reader2_id]" id="loan_reader2_id" /></p>
       <p><label for="loan_reader2_late"><b>Late</b></label></p>
+      <p><label class="c" for="loan_desk">Part</label></p>
+      <p><label for="loan_tier[desk]">desk</label></p>
+      <p><input name="loan[desk]" type="hidden" value="n" autocomplete="off" /><input class="k" type="checkbox" value="y" checked="checked" name="loan[desk]" id="loan_desk" /></p>
+      <p><input value="3" type="number" name="loan[tier[desk]]" id="loan_tier[desk]" /></p>
+      <p><input value="desk" type="text" name="loan[desk]" id="loan_desk" /></p>
+      <p><input type="password" name="loan[desk]" id="loan_desk" /></p>
+      <p><input type="radio" value="v" checked="checked" name="loan[desk]" id="loan_desk_v" /></p>
+      <p><label class="c" for="loan_a&amp;b">Part</label></p>
+      <p><label for="loan_tier[a&amp;b]">a&amp;b</label></p>
+      <p><input name="loan[a&amp;b]" type="hidden" value="n" autocomplete="off" /><input class="k" type="checkbox" value="y" name="loan[a&amp;b]" id="loan_a&amp;b" /></p>
+      <p><input value="3" type="number" name="loan[tier[a&amp;b]]" id="loan_tier[a&amp;b]" /></p>
+      <p><input value="a&amp;b" type="text" name="loan[a&amp;b]" id="loan_a&amp;b" /></p>
+      <p><input type="password" name="loan[a&amp;b]" id="loan_a&amp;b" /></p>
+      <p><input type="radio" value="v" checked="checked" name="loan[a&amp;b]" id="loan_a&amp;b_v" /></p>
+      <p><input name="q[r]" type="hidden" value="0" autocomplete="off" /><input name="q[r]" type="checkbox" value="1" checked="checked" id="loan_" /></p>
 "##;

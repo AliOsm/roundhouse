@@ -57,7 +57,9 @@ pub(super) fn emit_form_builder_inline(
         && field_symbol(Some(field)).is_none()
         && (dynamic_form_field_method(kind).is_some() || matches!(kind, FormBuilderMethod::CollectionSelect | FormBuilderMethod::GroupedCollectionSelect))
     {
-        return emit_field_named_at_render(field, binding, ctx, |name| {
+        // Without a text of its own, a label's is the attribute's human name, looked up when the page is compiled.
+        let texted = kind != FormBuilderMethod::Label || rest.first().is_some_and(|text| !matches!(&*text.node, ExprNode::Hash { .. } | ExprNode::Lit { value: Literal::Nil }));
+        return emit_field_named_at_render(field, texted, binding, ctx, |name| {
             let mut args = vec![name];
             args.extend_from_slice(rest);
             emit_form_builder_inline(binding, kind, &args, ctx)
@@ -3493,7 +3495,7 @@ pub(super) fn emit_form_builder_block_inline(
                     return Some(out);
                 }
                 let (field, rest) = args.split_first()?;
-                return Some(emit_field_named_at_render(field, binding, ctx, |name| {
+                return Some(emit_field_named_at_render(field, true, binding, ctx, |name| {
                     let mut args = vec![name];
                     args.extend_from_slice(rest);
                     emit_form_builder_block_inline(binding, kind, &args, block, ctx).unwrap_or_default()
@@ -5976,8 +5978,43 @@ fn dynamic_form_field_method(kind: FormBuilderMethod) -> Option<&'static str> {
     }
 }
 
-/// A column's name fills a field out at compile time, so one worked out at render is a choice between the columns it can be.
-fn emit_field_named_at_render(field: &Expr, binding: &FormBuilderBinding, ctx: &ViewCtx, write: impl Fn(Expr) -> Vec<Expr>) -> Vec<Expr> {
+/// What stands for a field's name while it is written.
+const FIELD_NAME_MARK: &str = "rhfieldmark";
+
+/// Whether `e` reads the record, or anything else, by the marked name.
+fn reads_marked(e: &Expr) -> bool {
+    let named = match &*e.node {
+        ExprNode::Send { method, .. } => method.as_str().contains(FIELD_NAME_MARK),
+        ExprNode::Lit { value: Literal::Sym { value } } => value.as_str().contains(FIELD_NAME_MARK),
+        _ => false,
+    };
+    let mut found = named;
+    e.node.for_each_child(&mut |c| found |= reads_marked(c));
+    found
+}
+
+/// A field that reads nothing of the record takes its name when the page renders. One that does is a choice between the
+/// columns the name can be, each read as its own type.
+fn emit_field_named_at_render(field: &Expr, texted: bool, binding: &FormBuilderBinding, ctx: &ViewCtx, write: impl Fn(Expr) -> Vec<Expr>) -> Vec<Expr> {
+    let local = Symbol::from("rh_field_name");
+    let var = || Expr::new(Span::synthetic(), ExprNode::Var { id: VarId(0), name: local.clone() });
+    let assign = |name: &Symbol, value: Expr| Expr::new(
+        Span::synthetic(),
+        ExprNode::Assign { target: crate::expr::LValue::Var { id: VarId(0), name: name.clone() }, value },
+    );
+    let read = super::predicates::rewrite_predicates_in(&super::walker::rewrite_helpers_in_expr(field, ctx), ctx);
+    let bind = assign(&local, send(Some(read), "to_s", vec![], None, false));
+    if texted {
+        let mut written = write(super::lit_sym(Symbol::from(FIELD_NAME_MARK)));
+        if !written.iter().any(reads_marked) {
+            let escaped = Symbol::from("rh_field_attr");
+            let attr = Expr::new(Span::synthetic(), ExprNode::Var { id: VarId(0), name: escaped.clone() });
+            written.iter_mut().for_each(|statement| mark_text(statement, FIELD_NAME_MARK, &var(), &attr));
+            let mut out = vec![bind, assign(&escaped, view_helpers_call("html_escape", vec![var()]))];
+            out.extend(written);
+            return out;
+        }
+    }
     const MOST: usize = 24;
     let columns = (!binding.recordless).then(|| binding.metadata_class(ctx)).flatten().and_then(|class| ctx.column_names.get(class));
     let mut names: Vec<&String> = columns.into_iter().flatten().filter(|column| may_be(field, column)).collect();
@@ -5992,13 +6029,6 @@ fn emit_field_named_at_render(field: &Expr, binding: &FormBuilderBinding, ctx: &
         ));
         return vec![accumulator_append_call(lit_str(String::new()), ctx)];
     }
-    let local = Symbol::from("rh_field_name");
-    let var = || Expr::new(Span::synthetic(), ExprNode::Var { id: VarId(0), name: local.clone() });
-    let read = super::predicates::rewrite_predicates_in(&super::walker::rewrite_helpers_in_expr(field, ctx), ctx);
-    let bind = Expr::new(
-        Span::synthetic(),
-        ExprNode::Assign { target: crate::expr::LValue::Var { id: VarId(0), name: local.clone() }, value: send(Some(read), "to_s", vec![], None, false) },
-    );
     let unknown = string_interp(vec![
         InterpPart::Text { value: "undefined method '".to_string() },
         InterpPart::Expr { expr: var() },
