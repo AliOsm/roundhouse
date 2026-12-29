@@ -219,7 +219,14 @@ end
         parse_library_with_rbs(
             br#"
 class Slots
-  def initialize(x); @x=x; @items=[x]; @labels={"x"=>x}; end
+  def initialize(x); @x=x; @items=[x]; @labels={"x"=>x}; @marker=0; end
+  def marker; @marker; end
+  def branch_values(x,y,z,flag)
+    if flag; x=y; else; x=z; end
+    @marker=9
+    items=[x]
+    items
+  end
   def items; @items; end
   def labels; @labels; end
   def copies(v); {"a"=>v, "b"=>v}; end
@@ -271,6 +278,8 @@ class Slots[T]
   @labels: Hash[String,T?]
   def initialize: (T x) -> void
   def items: () -> Array[T?]
+  def marker: () -> Integer
+  def branch_values: (T x, T y, T z, bool flag) -> Array[T]
   def labels: () -> Hash[String,T?]
   def copies: (T v) -> Hash[String,T]
   def values: () -> Array[T]
@@ -710,7 +719,10 @@ end
 #[derive(Clone)]
 struct Article { id: i64 }
 fn main() {
-    let slots = Slots::new("x".to_owned());
+    let mut slots = Slots::new("x".to_owned());
+    assert_eq!(slots.branch_values("x".into(), "y".into(), "z".into(), true), vec!["y"]);
+    assert_eq!(slots.marker(), 9);
+    assert_eq!(slots.branch_values("x".into(), "y".into(), "z".into(), false), vec!["z"]);
     assert_eq!(slots.items(), vec![Some("x".to_owned())]);
     assert_eq!(slots.labels()["x"].as_deref(), Some("x"));
     assert_eq!(slots.values(), vec!["x"]);
@@ -905,6 +917,9 @@ fun main() {
     check(Bag(42L).items() == listOf(null))
     check(Bag(42L).map() == mapOf("x" to null))
     val slots = Slots("x")
+    check(slots.branchValues("x", "y", "z", true) == listOf("y"))
+    check(slots.marker() == 9L)
+    check(slots.branchValues("x", "y", "z", false) == listOf("z"))
     check(slots.items() == listOf("x"))
     check(slots.labels()["x"] == "x")
     check(slots.values() == listOf("x"))

@@ -356,7 +356,8 @@ impl LibraryClass {
                 if prefix.is_empty() {
                     *body = value.clone();
                 } else if let ExprNode::Seq { exprs } = &mut *body.node {
-                    exprs.truncate(prefix.len());
+                    // Parameter bindings may have extended the prefix.
+                    exprs.truncate(exprs.len() - 2);
                     exprs.push(value.clone());
                 }
             }
