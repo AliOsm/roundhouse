@@ -45,3 +45,12 @@ fn a_page_is_fresh_when_rails_says_so() {
         assert!(run.stdout.contains(&line), "{line}\n{}", run.stdout);
     }
 }
+
+/// Left out, one user's ETag would answer another's request.
+#[test]
+fn an_etag_block_no_method_can_hold_is_an_error() {
+    let errors = super::emit_and_run::real_blog()
+        .edit("app/controllers/articles_controller.rb", "  def index\n", "  etag { |&block| block.nil? }\n\n  def index\n")
+        .check_errors();
+    assert!(errors.iter().any(|e| e.contains("`etag` block")), "{errors:?}");
+}

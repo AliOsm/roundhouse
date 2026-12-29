@@ -11,6 +11,10 @@ mod jbuilder_trees_app;
 mod jbuilder_trees;
 #[path = "support/data_record_siblings.rs"]
 mod data_record_siblings_contract;
+#[path = "support/render_strings_app.rs"]
+mod render_strings_app;
+#[path = "emit_and_run/render_strings.rs"]
+mod render_strings;
 #[path = "support/freshness_app.rs"]
 mod freshness_app;
 #[path = "emit_and_run/freshness.rs"]
