@@ -54,6 +54,14 @@ end
     "#{changed} #{Note.find(note.id).title}"
   end
 
+  def self.twice
+    note = note("six")
+    first = note.title << "!"
+    note.title << "?"
+    note.save!
+    "#{first} #{Note.find(note.id).title}"
+  end
+
   def self.apart
     note = note("four")
     other = Note.find(note.id)
@@ -81,6 +89,7 @@ end
 check "in a callback", Desk.in_a_callback, "one"
 check "saved", Desk.saved, "true two! A long enough body more"
 check "just created", Desk.just_created, "true three!"
+check "twice", Desk.twice, "six!? six!?"
 check "apart", Desk.apart, "four! four four"
 check "safely", Desk.safely, "FIVE Five"
 puts "mutable attributes passed"

@@ -63,8 +63,11 @@ impl Texts {
                 Some(Ty::Class { id, .. }) if !matches!(&*r.node, ExprNode::Const { .. }) => id,
                 _ => return None,
             },
-            // A callback's block has no side, and runs on the record.
-            _ => owner.filter(|_| side != Some(MethodReceiver::Class))?,
+            // A model's callback has no side, and runs on the record. Not a library class's body, which comes again with one.
+            _ => owner.filter(|class| match side {
+                Some(side) => side == MethodReceiver::Instance,
+                None => self.columns.contains_key(*class),
+            })?,
         };
         self.models.get(class)
     }
@@ -121,7 +124,7 @@ fn rewrite(e: &mut Expr, texts: &Texts, owner: Option<&ClassId>, side: Option<Me
 fn holder_method(model: &ClassId, column: &Symbol) -> MethodDef {
     let name = column.as_str();
     // Not a saved record's own String either: what it was saved as is that object, and would change with it.
-    let source = format!("def {0}\n  held = {name}\n  if !held.nil? && (held.frozen? || persisted?)\n    held = held.dup\n    @{name} = held\n  end\n  held\nend\n", holder(name));
+    let source = format!("def {0}\n  held = {name}\n  if !held.nil? && (held.frozen? || held.equal?(attribute_in_database({name:?})))\n    held = held.dup\n    @{name} = held\n  end\n  held\nend\n", holder(name));
     let mut method = crate::runtime_src::parse_methods(&source).expect("mutable attribute source parses").remove(0);
     method.enclosing_class = Some(model.0.clone());
     method.signature = Some(super::typing::fn_sig(vec![], Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() }));
