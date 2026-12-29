@@ -5,6 +5,10 @@
 //! disagree: `check` is clean and the emitted program fails. Each is a
 //! complete statement of the fix: make it pass and drop the `#[ignore]`.
 
+#[path = "support/jbuilder_trees_app.rs"]
+mod jbuilder_trees_app;
+#[path = "emit_and_run/jbuilder_trees.rs"]
+mod jbuilder_trees;
 #[path = "support/data_record_siblings.rs"]
 mod data_record_siblings_contract;
 #[path = "support/freshness_app.rs"]
