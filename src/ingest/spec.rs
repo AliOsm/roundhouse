@@ -3350,10 +3350,10 @@ end
     fn unread_helper_items_are_refused() {
         for (find, replace) in [
             ("config.include JsonHelpers, type: :request", "config.include Capybara::DSL"),
+            ("config.filter_rails_from_backtrace!\n", "config.include FactoryBot::Syntax::Methods\nend\ndef create(name)\n  name\nend\nRSpec.configure do |config|\n"),
             ("config.filter_rails_from_backtrace!", "config.around { |example| example.run }"),
             ("config.filter_rails_from_backtrace!", "config.before(:suite) { DatabaseCleaner.clean }"),
             ("def count_things", "Timecop.safe_mode = true\ndef count_things"),
-            ("config.filter_rails_from_backtrace!\n", "config.include FactoryBot::Syntax::Methods\nend\ndef create(name)\n  name\nend\nRSpec.configure do |config|\n"),
         ] {
             let helper = RAILS_HELPER.replacen(find, replace, 1);
             assert!(config(&helper, SUPPORT).is_err(), "{replace}");
