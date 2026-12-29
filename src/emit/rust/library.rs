@@ -619,10 +619,18 @@ pub(super) fn hash_parameters<'a>(
 /// assigning a T would store a nullable caller's None as Some(None).
 fn check_generic_nil_tests(class: &LibraryClass) -> Result<(), String> {
     use crate::ident::Symbol;
-    fn collect(e: &Expr, writes: &mut Vec<Symbol>, checks: &mut Vec<Symbol>) {
+    fn collect(e: &Expr, params: &crate::det::HashMap<String, Ty>, writes: &mut Vec<Symbol>, checks: &mut Vec<Symbol>) {
         match &*e.node {
             ExprNode::Assign { target: LValue::Ivar { name }, value }
-                if matches!(value.ty, Some(Ty::TypeParam { .. })) => writes.push(name.clone()),
+                if matches!(value.ty, Some(Ty::TypeParam { .. })) => {
+                // A nil guard narrows a declared T? parameter to T before
+                // the write. It has already excluded the outer None.
+                let guarded = matches!(&*value.node, ExprNode::Var { name, .. }
+                    if params.get(name.as_str()).is_some_and(super::expr::util::is_option_ty));
+                if !guarded {
+                    writes.push(name.clone());
+                }
+            }
             ExprNode::Send { recv: Some(r), method, args, block: None, .. }
                 if method.as_str() == "nil?" && args.is_empty() => {
                 if let ExprNode::Ivar { name } = &*r.node {
@@ -631,11 +639,11 @@ fn check_generic_nil_tests(class: &LibraryClass) -> Result<(), String> {
             }
             _ => {}
         }
-        e.node.for_each_child(&mut |c| collect(c, writes, checks));
+        e.node.for_each_child(&mut |c| collect(c, params, writes, checks));
     }
     let (mut writes, mut checks) = (Vec::new(), Vec::new());
     for m in &class.methods {
-        collect(&m.body, &mut writes, &mut checks);
+        collect(&m.body, &super::method::collect_param_types(m), &mut writes, &mut checks);
     }
     if let Some(name) = checks.iter().find(|name| writes.contains(name)) {
         return Err(format!("{} tests @{name}.nil? after storing a bare type parameter. Use a nullable parameter (T?) for the write", class.name.0));

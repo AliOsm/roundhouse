@@ -246,6 +246,7 @@ class ForwardBox
   def self.read_or(k); ForwardBox.new(Table.new({"a"=>42,"b"=>nil}).read(k)).or_else(0); end
   def or_else(d); @x.nil? ? d : @x; end
   def put(v); @x=v; end
+  def put_present(v); return if v.nil?; @x=v; end
   def self.make(item); new(item); end
   def initialize(x); @x=x; end
   def value; @x; end
@@ -291,6 +292,7 @@ class ForwardBox[T]
   def self.read_or: (String k) -> Integer
   def or_else: (T d) -> T
   def put: (T? v) -> void
+  def put_present: (T? v) -> void
   def self.make: (Integer item) -> instance
   def initialize: (T? x) -> void
   def value: () -> T?
@@ -503,6 +505,7 @@ end
         roundhouse::emit::diagnostics::scope(|| target_files(&app, &dir, target).unwrap());
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
     let mut code = String::new();
+    let mut untyped = Vec::new();
     for (path, body) in files {
         if path.ends_with("/article.rs") || path.ends_with("/Article.kt") {
             let (start, end) = if rust {
@@ -538,11 +541,27 @@ end
             } else {
                 "open class "
             };
-            code += &body[body.find(start).unwrap()..];
-            code += "\n";
+            let class = &body[body.find(start).unwrap()..];
+            if rust && (class.contains("struct Lookup<T>") || class.contains("struct Tagged<T>")) {
+                untyped.push(class.trim().to_owned());
+            } else {
+                code += class;
+                code += "\n";
+            }
         }
     }
+    if rust {
+        untyped.sort();
+        assert_eq!(untyped.join("\n\n"), include_str!("support/rbs_generic_untyped.inc").trim());
+    }
     code
+}
+
+// CI runs a nextest archive without a Cargo registry. Compile the two
+// serde_json callers with this test, then compare their complete source
+// with current emission above. The other classes only need rustc.
+mod untyped {
+    include!("support/rbs_generic_untyped.inc");
 }
 
 #[test]
@@ -680,10 +699,10 @@ end
     .unwrap();
     rs.push_str(&rust::emit_library_classes(&helpers).unwrap());
     rs.push_str(&app_calls(roundhouse::project::BuildTarget::Rust));
-    assert!(rs.contains("Lookup::<serde_json::Value>::new().echo(serde_json::Value::from(42_i64))"), "{rs}");
-    assert!(rs.contains("Lookup::<serde_json::Value>::new().echo(serde_json::Value::from(43_i64))"), "{rs}");
-    assert!(rs.contains(r#"Tagged::<serde_json::Value>::new("ok", 1_i64).echo(serde_json::Value::from(42_i64))"#), "{rs}");
-    assert!(rs.contains(r#"Tagged::<serde_json::Value>::new("ok", 1_i64).echo(serde_json::Value::from(43_i64))"#), "{rs}");
+    assert_eq!(untyped::Lookup::run(), 42);
+    assert_eq!(untyped::Lookup::bare(), 43);
+    assert_eq!(untyped::Tagged::run(), 42);
+    assert_eq!(untyped::Tagged::bare(), 43);
     rs.push_str(
         r#"
 #[derive(Clone)]
@@ -706,12 +725,11 @@ fn main() {
         assert_eq!(ForwardBox::read_or(key), expected.unwrap_or(0));
     }
     let mut slot = ForwardBox::new(Some(1_i64));
+    slot.put_present(Some(2));
+    slot.put_present(None);
+    assert_eq!(slot.or_else(42), 2);
     slot.put(None);
     assert_eq!(slot.or_else(42), 42);
-    assert_eq!(Lookup::run(), 42);
-    assert_eq!(Lookup::bare(), 43);
-    assert_eq!(Tagged::run(), 42);
-    assert_eq!(Tagged::bare(), 43);
     assert_eq!(ForwardBox::make(42).value(), Some(42));
     assert_eq!(probe_factory(), 42);
     assert_eq!(Bag::new(42_i64).items(), vec![None]);
@@ -826,28 +844,9 @@ fn main() {
 }
 "#,
     );
-    // Compile the actual untyped boundary with the same serde_json dependency
-    // as Roundhouse. Keep the nested build independent of the outer Cargo lock.
-    std::fs::create_dir(dir.join("src")).unwrap();
-    std::fs::write(dir.join("src/main.rs"), rs).unwrap();
-    std::fs::write(
-        dir.join("Cargo.toml"),
-        r#"[package]
-name = "generic-probe"
-version = "0.0.0"
-edition = "2021"
-
-[dependencies]
-serde_json = "1"
-
-[workspace]
-"#,
-    )
-    .unwrap();
-    run(Command::new(env!("CARGO"))
-        .current_dir(&dir)
-        .env("CARGO_TARGET_DIR", dir.join("target"))
-        .args(["run", "--offline", "--quiet"]));
+    std::fs::write(dir.join("main.rs"), rs).unwrap();
+    run(Command::new("rustc").current_dir(&dir).args(["--edition=2021", "main.rs", "-o", "probe"]));
+    run(&mut Command::new(dir.join("probe")));
 }
 
 #[test]
@@ -916,6 +915,9 @@ fun main() {
         check(ForwardBox.readOr(key) == (expected ?: 0L))
     }
     val slot = ForwardBox(1L)
+    slot.putPresent(2L)
+    slot.putPresent(null)
+    check(slot.orElse(42L) == 2L)
     slot.put(null)
     check(slot.orElse(42L) == 42L)
     check(Lookup.run() == 42L)

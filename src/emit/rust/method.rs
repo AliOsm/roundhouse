@@ -828,7 +828,7 @@ fn default_value_for_ty(ty: &Ty) -> String {
 /// into `emit_assign`'s coercion logic — the body-typer doesn't
 /// always set the Option-ness on Var reads, so the param table is
 /// the authoritative source.
-fn collect_param_types(m: &MethodDef) -> crate::det::HashMap<String, Ty> {
+pub(super) fn collect_param_types(m: &MethodDef) -> crate::det::HashMap<String, Ty> {
     let mut out = crate::det::HashMap::default();
     let Some(Ty::Fn(fn_ty)) = m.signature.as_ref() else {
         return out;
