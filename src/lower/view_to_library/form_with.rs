@@ -3218,6 +3218,7 @@ mod tests {
             locals: Vec::new(),
             ivar_params: Vec::new(),
             assigned_locals: Vec::new(),
+            captured_locals: Default::default(),
             nested_assigned_locals: Vec::new(),
             arg_name: String::new(),
             resource_dir: String::new(),
