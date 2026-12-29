@@ -29,6 +29,27 @@ impl crate::dialect::MethodDef {
         f.params.len() == self.params.len() && f.params.iter().zip(&self.params).all(|(d, p)| d.kind == p.ty_kind())
     }
 
+    /// Match the original Ruby declaration after keyword alignment.
+    /// Ingest sometimes flattens optional keywords and **opts into
+    /// optional positionals. Those slots still require keyword RBS.
+    pub(crate) fn accepts_attached_singleton(&self) -> bool {
+        use super::ParamKind;
+        let Some(Ty::Fn(f)) = &self.signature else { return false };
+        // MethodDef carries &block separately. An implicit yield also
+        // accepts a block without adding a positional argument.
+        let params = f.params.iter().filter(|p| p.kind != ParamKind::Block);
+        params.clone().count() == self.params.len() && params.zip(&self.params).all(|(d, p)| {
+            let kind = if p.from_keyword {
+                ParamKind::Keyword { required: false }
+            } else if p.from_kwrest {
+                ParamKind::KeywordRest
+            } else {
+                p.ty_kind()
+            };
+            d.kind == kind && (!matches!(kind, ParamKind::Keyword { .. }) || d.name == p.name)
+        })
+    }
+
     /// RBS groups required and optional keywords, while Ruby keeps source
     /// order. Align once before body typing and positional target emission.
     pub(crate) fn attach_library_signature(&mut self, mut sig: Ty) {
