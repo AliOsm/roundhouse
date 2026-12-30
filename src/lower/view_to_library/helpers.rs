@@ -246,8 +246,10 @@ pub(super) fn turbo_stream_fragment_call(action: &str, target: Expr, html: Expr)
 /// The element's `target`, or `targets` where `all`: a selector as written, and `#` before a record's id.
 pub(super) fn turbo_stream_named(target: &Expr, all: bool, ctx: &ViewCtx) -> Expr {
     let value = turbo_stream_target(target, ctx);
+    // Not the text a `dom_id(…)` of the call's own answers, which is the selector as written.
+    let called = matches!(&*target.node, ExprNode::Send { method, .. } if method.as_str() == "dom_id");
     let record = match &*value.node {
-        ExprNode::Send { method, .. } => method.as_str() == "dom_id",
+        ExprNode::Send { method, .. } => method.as_str() == "dom_id" && !called,
         _ => matches!(&*target.node, ExprNode::Const { .. }),
     };
     if !(all && record) {
@@ -949,6 +951,10 @@ fn stream_source(name: Expr, entries: &[(Expr, Expr)], ctx: &ViewCtx) -> Expr {
                 Expr::new(v.span, ExprNode::If { cond, then_branch: default(), else_branch: read })
             });
             parts.extend(super::turbo_frames::rendered_attr("channel", channel));
+        } else if matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value: name } } if name.as_str() == "signed-stream-name")
+            || matches!(&*k.node, ExprNode::Lit { value: Literal::Str { value } } if value == "signed-stream-name")
+        {
+            // The name's own replaces it.
         } else {
             append_attr_parts(&mut parts, &[(k.clone(), rewrite_helpers_in_expr(v, ctx))]);
         }
@@ -1641,6 +1647,15 @@ fn typed_record_path(ctx: &ViewCtx, model: &str, record: &Expr) -> Option<Expr> 
 }
 
 pub(super) fn record_url(record: &Expr, ctx: &ViewCtx) -> Option<Expr> {
+    if let ExprNode::Send { recv: Some(class), method, .. } = &*record.node
+        && method.as_str() == "new"
+        && let ExprNode::Const { path } = &*class.node
+    {
+        // One with no row has no page of its own: its collection's.
+        let name = path.iter().map(|s| snake_case(s.as_str())).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("_");
+        let helper = format!("{}_path", crate::naming::pluralize_snake(&name));
+        return (ctx.route_helper_arity.get(helper.as_str()) == Some(&0)).then(|| route_helpers_call(&helper, Vec::new()));
+    }
     let by_type = match record.ty.as_ref().map(Ty::peel_nilable) {
         Some(Ty::Class { id, .. }) => typed_record_path(ctx, id.0.as_str(), record),
         _ => None,

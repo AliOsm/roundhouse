@@ -212,7 +212,9 @@ fn refresh(args: &[Expr], span: Span) -> Option<ExprNode> {
         },
         _ => return None,
     };
-    if entries.iter().any(|(k, _)| !matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { .. } })) {
+    // Nor the tag's own parts, of which Rails writes one each.
+    let plain = |k: &Expr| matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if !matches!(value.as_str(), "action" | "target" | "targets" | "template"));
+    if !entries.iter().all(|(k, _)| plain(k)) {
         return None;
     }
     let turbo = || Expr::new(span, ExprNode::Const { path: vec![Symbol::from("Turbo")] });

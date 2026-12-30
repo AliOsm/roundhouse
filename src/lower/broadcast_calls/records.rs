@@ -416,7 +416,7 @@ impl<'a> Records<'a> {
         }
         let positional = flat(positional);
         // turbo-rails' `broadcast_render_later_to` alone names its stream with the blank parts in it.
-        if call.later && call.action == "render" && positional.iter().any(blank) {
+        if call.later && call.action == "render" && positional.iter().any(|s| blank(s) || self.may_be_nil(s)) {
             return None;
         }
         // Blank parts are left out of the name, and a broadcast to nothing but those is none.
@@ -706,13 +706,16 @@ impl<'a> Records<'a> {
         self.model_of(e).filter(|_| matches!(e.ty, Some(Ty::Class { .. })))
     }
 
+    /// A record of the owner's that a `belongs_to` may not have.
+    fn may_be_nil(&self, e: &Expr) -> bool {
+        matches!(&*e.node, ExprNode::Send { recv: Some(r), args, block: None, .. } if args.is_empty() && matches!(&*r.node, ExprNode::SelfRef))
+            && matches!(e.ty, Some(Ty::Union { .. }))
+            && self.model_of(e).is_some_and(|m| !m.rowless)
+    }
+
     /// The stream's name. turbo-rails leaves a blank part out, with its `:`, so one that may be nil brings its own.
     fn stream(&self, parts: &[Expr], owner: Option<&Kind>) -> Option<Expr> {
-        let may_be_nil = |e: &Expr| {
-            matches!(&*e.node, ExprNode::Send { recv: Some(r), args, block: None, .. } if args.is_empty() && matches!(&*r.node, ExprNode::SelfRef))
-                && matches!(e.ty, Some(Ty::Union { .. }))
-                && self.model_of(e).is_some_and(|m| !m.rowless)
-        };
+        let may_be_nil = |e: &Expr| self.may_be_nil(e);
         let Some(sure) = parts.iter().position(|e| !may_be_nil(e)).filter(|_| parts.iter().any(may_be_nil)) else {
             return Some(stream_name(&parts.iter().map(|s| self.streamable(s, owner)).collect::<Option<Vec<_>>>()?));
         };

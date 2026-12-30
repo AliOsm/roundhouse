@@ -177,6 +177,11 @@ impl Given<'_> {
                 return;
             }
         };
+        // A method of the test's may answer another value each time.
+        if name.starts_with("own_") && self.values.contains_key(&name) {
+            self.refused = true;
+            return;
+        }
         *e.node = ExprNode::Var { id: VarId(0), name: Symbol::from(name.as_str()) };
         self.values.entry(name).or_insert(held);
     }

@@ -19,9 +19,14 @@ const FRAMES: &[(&str, &str)] = &[
         r#"<turbo-frame class="k" id="x_article_ID" target="_top">text &lt;</turbo-frame>"#,
     ),
     (r#"turbo_frame_tag("s") { "t".html_safe }"#, r#"<turbo-frame id="s">t</turbo-frame>"#),
+    (r#"turbo_frame_tag("n", src: Article.new)"#, r#"<turbo-frame id="n" src="/articles"></turbo-frame>"#),
 ];
 
 const SOURCES: &[(&str, &str)] = &[
+    (
+        r#"turbo_stream_from("m", "signed-stream-name": "stale")"#,
+        r#"<turbo-cable-stream-source channel="Turbo::StreamsChannel" signed-stream-name="Im0i"></turbo-cable-stream-source>"#,
+    ),
     (
         r#"turbo_stream_from("messages", data: { stream_target: "source" })"#,
         r#"<turbo-cable-stream-source data-stream-target="source" channel="Turbo::StreamsChannel" signed-stream-name="Im1lc3NhZ2VzIg=="></turbo-cable-stream-source>"#,
@@ -74,6 +79,8 @@ const STREAMS: &[(&str, &str)] = &[
     (r#"turbo_stream.remove(Article)"#, r#"<turbo-stream action="remove" target="new_article"></turbo-stream>"#),
     (r#"turbo_stream.replace_all(".x") { "m" }"#, r#"<turbo-stream action="replace" targets=".x"><template>m</template></turbo-stream>"#),
     (r#"turbo_stream.remove_all(record)"#, r##"<turbo-stream action="remove" targets="#article_ID"></turbo-stream>"##),
+    (r#"turbo_stream.remove_all(dom_id(record))"#, r#"<turbo-stream action="remove" targets="article_ID"></turbo-stream>"#),
+    (r#"turbo_stream.action_all(:remove, ".row", "unused")"#, r#"<turbo-stream action="remove" targets=".row"></turbo-stream>"#),
 ];
 
 pub fn overlay() -> emit_and_run::Overlay {

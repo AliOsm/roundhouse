@@ -50,10 +50,10 @@ fn callbacks(model: &Model, own_stream: bool, args: &[Expr], at: usize, span: Sp
         None => (args, Vec::new()),
     };
     let node = |node: ExprNode| Expr::new(span, node);
+    let plural = crate::naming::pluralize_snake(&crate::naming::underscore(model.name.0.as_str()).replace('/', "_"));
     let stream = match (own_stream, positional) {
         (true, []) => {
-            let plural = crate::naming::pluralize_snake(&crate::naming::underscore(model.name.0.as_str()).replace('/', "_"));
-            Expr { ty: Some(Ty::Str), ..node(ExprNode::Lit { value: Literal::Str { value: plural } }) }
+            Expr { ty: Some(Ty::Str), ..node(ExprNode::Lit { value: Literal::Str { value: plural.clone() } }) }
         }
         (true, [stream]) => {
             matches!(&*stream.node, ExprNode::Lit { value: Literal::Str { .. } | Literal::Sym { .. } }).then(|| stream.clone())?
@@ -98,7 +98,10 @@ fn callbacks(model: &Model, own_stream: bool, args: &[Expr], at: usize, span: Sp
         e.ty = Some(Ty::Nil);
         e
     };
-    let created = target.into_iter().chain(rendering.iter().cloned()).collect();
+    // Not left out: `broadcast_replace_later_to` would aim at the record itself.
+    let list = node(ExprNode::Lit { value: Literal::Str { value: plural } });
+    let target = target.unwrap_or_else(|| (node(ExprNode::Lit { value: Literal::Sym { value: Symbol::from("target") } }), Expr { ty: Some(Ty::Str), ..list }));
+    let created = std::iter::once(target).chain(rendering.iter().cloned()).collect();
     let to = (!own_stream).then_some(&stream);
     let (replace, remove) = if own_stream { ("broadcast_replace_later", "broadcast_remove") } else { ("broadcast_replace_later_to", "broadcast_remove_to") };
     let hooks = [

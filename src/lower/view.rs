@@ -834,7 +834,7 @@ pub fn classify_turbo_stream_call<'a>(
     let (action, targets_attr, args) = turbo_stream_action(method, args)?;
     match args {
         // `turbo_stream.remove @message` / `turbo_stream.remove_all ".flash"` — target(s) only, no template.
-        [target] if action == "remove" => Some(TurboStreamCall {
+        [target, ..] if action == "remove" => Some(TurboStreamCall {
             action,
             target,
             targets_attr,
