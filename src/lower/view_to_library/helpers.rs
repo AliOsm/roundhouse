@@ -144,7 +144,23 @@ pub(super) fn turbo_stream_partial<'a>(
 /// A bare record is its `dom_id`, which is what Rails does; a Symbol is
 /// the id verbatim; anything else (typically an explicit `dom_id(...)`)
 /// is already a String.
+///
+/// Escaped here: `Broadcasts.turbo_stream_fragment` writes it into the tag as given, and it may be the request's.
 pub(super) fn turbo_stream_target(target: &Expr, ctx: &ViewCtx) -> Expr {
+    let value = turbo_stream_target_value(target, ctx);
+    match &*value.node {
+        ExprNode::Lit { value: Literal::Str { value } } => lit_str(super::html_escape_fold(value)),
+        ExprNode::Send { recv: Some(r), method, .. }
+            if method.as_str() == "dom_id"
+                && matches!(&*r.node, ExprNode::Const { path } if path.last().is_some_and(|s| s.as_str() == "ViewHelpers")) =>
+        {
+            value
+        }
+        _ => view_helpers_call("html_escape", vec![send(Some(value), "to_s", Vec::new(), None, false)]),
+    }
+}
+
+fn turbo_stream_target_value(target: &Expr, ctx: &ViewCtx) -> Expr {
     use crate::expr::Literal;
     match &*target.node {
         ExprNode::Lit { value: Literal::Sym { value } } => lit_str(value.as_str().to_string()),

@@ -229,6 +229,44 @@ fn payload(
     )))
 }
 
+/// An interpolated `target:` escaped, for the targets whose runtime writes it into the tag as given. Not the Ruby family's,
+/// which escapes it as it sends: a second time would send another id.
+pub fn lower_for_target(app: &crate::App, target: crate::build_target::BuildTarget) -> Option<crate::App> {
+    use crate::build_target::BuildTarget::{Blog, Futamura, Jruby, Roda, Ruby, Spinel};
+    fn escape(e: &mut Expr, found: &mut bool) {
+        e.node.for_each_child_mut(&mut |c| escape(c, found));
+        let ExprNode::Send { method, args, .. } = &mut *e.node else { return };
+        if !method.as_str().starts_with("broadcast_") {
+            return;
+        }
+        let Some(ExprNode::Hash { entries, .. }) = args.last_mut().map(|a| &mut *a.node) else { return };
+        for (key, value) in entries {
+            if literal_text(key).is_some_and(|k| k.as_str() == "target") && matches!(&*value.node, ExprNode::StringInterp { .. }) {
+                *value = Expr { ty: Some(Ty::Str), ..crate::lower::view_to_library::view_helpers_call("html_escape", vec![value.clone()]) };
+                *found = true;
+            }
+        }
+    }
+    fn broadcasts(e: &Expr) -> bool {
+        let mut any = matches!(&*e.node, ExprNode::Send { method, .. } if method.as_str().starts_with("broadcast_"));
+        e.node.for_each_child(&mut |c| any = any || broadcasts(c));
+        any
+    }
+    if matches!(target, Blog | Futamura | Jruby | Roda | Ruby | Spinel) || !app.controllers.iter().flat_map(|c| c.actions()).any(|a| broadcasts(&a.body)) {
+        return None;
+    }
+    let mut lowered = app.clone();
+    let mut found = false;
+    for controller in &mut lowered.controllers {
+        for item in &mut controller.body {
+            if let crate::dialect::ControllerBodyItem::Action { action, .. } = item {
+                escape(&mut action.body, &mut found);
+            }
+        }
+    }
+    found.then_some(lowered)
+}
+
 /// `target: :shared_rooms` → `"shared_rooms"`; record DOM targets use
 /// `ViewHelpers.dom_id` at runtime so its persisted-record branch is
 /// preserved (`new_article`, not `article_0`, for an unsaved record).
@@ -240,6 +278,12 @@ fn dom_target(value: &Expr, span: Span) -> Option<Expr> {
         // — an id the app spells itself. Already a String; nothing to
         // resolve, and rebuilding it would only be a chance to differ.
         ExprNode::StringInterp { .. } => Some(value.clone()),
+        // One `lower_for_target` escaped.
+        ExprNode::Send { recv: Some(r), method, .. }
+            if method.as_str() == "html_escape" && matches!(&*r.node, ExprNode::Const { path } if path.last().is_some_and(|s| s.as_str() == "ViewHelpers")) =>
+        {
+            Some(value.clone())
+        }
         // `target: helpers.dom_id(record[, :prefix])` (or a bare
         // `dom_id(…)`). Keep this as the runtime helper call: lowering
         // it to dom_prefix/dom_record_key interpolation loses Rails'
