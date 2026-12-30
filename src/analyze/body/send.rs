@@ -1442,7 +1442,7 @@ impl<'a> BodyTyper<'a> {
                 self.block_params_for(Some(&as_hash), method, class_object_receiver)
             }
             Ty::Hash { key, value } => match method.as_str() {
-                "each" | "each_pair" | "map" | "collect"
+                "each" | "each_pair" | "reverse_each" | "map" | "collect"
                 | "flat_map" | "collect_concat"
                 | "select" | "filter" | "reject"
                 | "any?" | "all?" | "none?"
@@ -3919,7 +3919,7 @@ impl<'a> BodyTyper<'a> {
                 if counted_first_last(method, args) {
                     return Ty::Array { elem: std::sync::Arc::new(elem.clone()) };
                 }
-                if let Some(t) = sub_array_slice(method, args, elem) {
+                if let Some(t) = sub_array_slice(method, args, elem).or_else(|| set_operation(method, args, elem)) {
                     return t;
                 }
                 // An initial value decides the result type (`[1, 2].sum(0.0)` is a Float).
@@ -4226,6 +4226,7 @@ impl<'a> BodyTyper<'a> {
             {
                 unknown()
             }
+            Some(own @ (Ty::Time | Ty::Date)) if method.as_str() == "clamp" && clamped(own, args) => own.clone(),
             Some(Ty::Time) => time_method(method).unwrap_or_else(unknown),
             Some(Ty::Date) => date_method(method, args).unwrap_or_else(unknown),
             // `Integer#in_time_zone` lowers only for ≤1 arg (invariant 6).
@@ -4658,14 +4659,14 @@ fn locator_only_class(args: &[crate::expr::Expr]) -> Option<ClassId> {
 
 fn date_constructor(method: &Symbol, args: &[crate::expr::Expr]) -> Option<Ty> {
     // Not held to numeric arguments as `new` is: a nil part answers false.
-    if matches!(method.as_str(), "valid_date?" | "valid_civil?") && args.len() == 3 {
+    if matches!(method.as_str(), "valid_date?" | "valid_civil?" | "valid_commercial?") && args.len() == 3 {
         return Some(Ty::Bool);
     }
     // Every core Date argument is optional. Reject known wrong types
     // and excess arguments rather than declaring a crashing call clean.
     let numeric = Ty::Union { variants: vec![Ty::Int, Ty::Float].into() };
     let expected: Vec<Ty> = match method.as_str() {
-        "new" | "civil" => vec![numeric.clone(), numeric.clone(), numeric.clone(), numeric],
+        "new" | "civil" | "commercial" => vec![numeric.clone(), numeric.clone(), numeric.clone(), numeric],
         "parse" => vec![Ty::Str, Ty::Bool, numeric],
         "strptime" => vec![Ty::Str, Ty::Str, numeric],
         "iso8601" => vec![Ty::Str, numeric],
@@ -4808,6 +4809,47 @@ fn date_method(method: &Symbol, args: &[crate::expr::Expr]) -> Option<Ty> {
         }
         _ => return None,
     })
+}
+
+/// `Array#intersection` / `difference` / `union`. `None` for an operand not known to be an Array.
+fn set_operation(method: &Symbol, args: &[crate::expr::Expr], elem: &Ty) -> Option<Ty> {
+    if !matches!(method.as_str(), "intersection" | "difference" | "union") {
+        return None;
+    }
+    let mut kept = elem.clone();
+    for arg in args {
+        let other = match arg.ty.as_ref().unwrap_or(&Ty::Untyped) {
+            Ty::Array { elem } => (**elem).clone(),
+            Ty::Relation { of } => Ty::Class { id: of.clone(), args: vec![].into() },
+            // A parameter no call types; not a splat, whose elements are the lists.
+            Ty::Untyped | Ty::Var { .. } if !matches!(&*arg.node, ExprNode::Splat { .. }) => Ty::Untyped,
+            _ => return None,
+        };
+        if method.as_str() == "union" {
+            // An empty literal's element is not known, and it gives none.
+            kept = if matches!(kept, Ty::Var { .. } | Ty::Bottom) { other } else if matches!(other, Ty::Var { .. } | Ty::Bottom) { kept } else { union_of(kept, other) };
+        }
+    }
+    Some(Ty::Array { elem: std::sync::Arc::new(kept) })
+}
+
+/// `Time#clamp` / `Date#clamp`: Comparable's, between two of the receiver's own kind or in a range of them.
+fn clamped(own: &Ty, args: &[crate::expr::Expr]) -> bool {
+    let like = |e: &crate::expr::Expr| {
+        e.ty.as_ref().is_none_or(|t| {
+            t == own
+                || matches!(t, Ty::Untyped | Ty::Var { .. })
+                // What `1.day.ago` is typed as.
+                || *own == Ty::Time && matches!(t, Ty::Class { id, .. } if matches!(id.0.as_str(), "Time" | "ActiveSupport::TimeWithZone"))
+        })
+    };
+    match args {
+        [lo, hi] => like(lo) && like(hi),
+        // Not an exclusive one: `clamp` raises for it.
+        [range] => matches!(&*range.node, ExprNode::Range { begin, end, exclusive: false }
+            if (begin.is_some() || end.is_some()) && begin.iter().chain(end).all(like)),
+        _ => false,
+    }
 }
 
 /// `Array#[]` / `slice` return a *sub-array* (`Array<elem> | Nil`) when
@@ -5422,6 +5464,15 @@ pub(super) fn hash_method(
         },
         // Predicate-form indexing tested by `key?` / `value?`.
         "value?" | "has_value?" | "member?" => Ty::Bool,
+        // `flatten` takes the pairs apart, and with a depth over one the values as well.
+        "flatten" if args.len() <= 1 => {
+            let one = args.first().is_none_or(|a| matches!(&*a.node, ExprNode::Lit { value: crate::expr::Literal::Int { value: 1 } }));
+            Ty::Array { elem: std::sync::Arc::new(if one { union_of(key.clone(), value.clone()) } else { Ty::Untyped }) }
+        }
+        "reverse_each" if block_ret.is_some() => Ty::Hash {
+            key: std::sync::Arc::new(key.clone()),
+            value: std::sync::Arc::new(value.clone()),
+        },
         // `each` and similar return the receiver hash for chaining.
         "each" | "each_pair" => Ty::Hash {
             key: std::sync::Arc::new(key.clone()),

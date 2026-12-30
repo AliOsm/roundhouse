@@ -36,6 +36,10 @@ mod layout_by_action;
 mod route_params_app;
 #[path = "spinel_toolchain/route_params.rs"]
 mod route_params;
+#[path = "support/core_method_gaps_app.rs"]
+mod core_method_gaps_app;
+#[path = "spinel_toolchain/core_method_gaps.rs"]
+mod core_method_gaps;
 #[path = "support/relation_argument_forms_app.rs"]
 mod relation_argument_forms_app;
 #[path = "spinel_toolchain/relation_argument_forms.rs"]

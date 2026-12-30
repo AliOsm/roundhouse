@@ -164,7 +164,13 @@ pub fn from_gradual(ty: &Ty) -> Option<Ty> {
 }
 
 fn merged_value(other: &Ty) -> Option<Ty> {
-    from(other).and_then(|t| value_of(&t).cloned())
+    match other {
+        // A parameter whose default is `{}` and that no call gives anything: it brings no value of its own.
+        Ty::Hash { key, value } if matches!((&**key, &**value), (Ty::Var { .. }, Ty::Var { .. })) => Some(Ty::Bottom),
+        // One no call reaches at all.
+        Ty::Var { .. } => Some(Ty::Untyped),
+        _ => from(other).and_then(|t| value_of(&t).cloned()),
+    }
 }
 
 fn without_nil(ty: &Ty) -> Ty {
