@@ -7,6 +7,32 @@ fn the_pagination_links_are_kaminari_s() {
     app().run_test(TEST).assert_passes();
 }
 
+/// The test passes on Rails 8.1.4 with kaminari 1.2.2.
+#[test]
+fn the_initializer_s_settings_are_read() {
+    let settings = r##"Kaminari.configure do |config|
+  config.default_per_page = 10
+  config.window = 1
+  config.outer_window = 2
+  config.right = 1
+  config.param_name = :leaf
+end
+"##;
+    let test = r##"require "test_helper"
+
+class ShelvesControllerTest < ActionDispatch::IntegrationTest
+  test "the windows and the name of the page" do
+    40.times { |n| Shelf.create!(name: "s#{n}") }
+    get "/shelves", params: { page: 10 }
+    nav = response.body.gsub(/\s+/, " ").gsub("> <", "><")[/<nav.*<\/nav>/]
+    assert_equal ["1", "2", "gap", "9", "10", "11", "gap", "20"], nav.scan(/<span class="page([^"]*)">(?:<a[^>]*>)? ?([^< ]+)/).map { |kind, text| kind == " gap" ? "gap" : text }
+    assert_includes nav, 'href="/shelves?leaf=11&amp;page=10"'
+  end
+end
+"##;
+    app().write("config/initializers/kaminari_config.rb", settings).write(TEST, test).run_test(TEST).assert_passes();
+}
+
 fn refused(app: Overlay) {
     let (_emitted, errors) = app.write(TEST, "").emit(BuildTarget::Ruby);
     assert!(errors.iter().any(|e| e.contains("paginate")), "{errors:#?}");
@@ -35,5 +61,5 @@ fn a_route_with_the_page_in_its_path_is_reported() {
 #[test]
 fn strict_targets_report_it() {
     let (_emitted, errors) = app().emit(BuildTarget::Rust);
-    assert!(errors.iter().any(|e| e.contains("app/views/shelves/index.html.erb")), "{errors:#?}");
+    assert!(errors.iter().any(|e| e.contains("request in a view")), "{errors:#?}");
 }

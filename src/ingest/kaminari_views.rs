@@ -10,12 +10,13 @@
 //! reported: a call outside a template, a theme only known at run time, `views_prefix:`, `template:`, `paginator_class:`, a
 //! `params:` that names another action, and a route with the page in its path.
 //!
-//! The templates are kaminari-core 1.2.2's (MIT License, Copyright (c) 2016 Akira Matsuda).
+//! The templates are kaminari-core 1.2.2's, under the licence beside them.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use crate::App;
+use crate::diagnostic::DiagnosticKind;
 use crate::dialect::View;
 use crate::expr::{Expr, ExprNode, Literal};
 use crate::ident::Symbol;
@@ -61,22 +62,45 @@ struct Call {
 }
 
 pub(super) fn expand<V: Vfs + ?Sized>(app: &mut App, vfs: &V, dir: &Path) {
-    let templated = |app: &App| app.views.iter().any(|v| !v.name.as_str().starts_with("kaminari/") && calls(&v.body));
+    let templated = |app: &App| {
+        app.views
+            .iter()
+            .any(|v| !v.name.as_str().starts_with("kaminari/") && calls(&v.body))
+    };
     if !crate::lower::kaminari::locked(app) || !templated(app) {
         return;
     }
-    let Some(mut config) = Config::read(vfs, dir) else { return };
-    config.in_paths = crate::lower::routes::flatten_routes(app).into_iter().flat_map(|route| route.path_params).collect();
     let own = Symbol::from("paginate");
-    if app.library_classes.iter().any(|lc| lc.is_module && lc.methods().any(|m| m.name == own)) {
+    if app
+        .library_classes
+        .iter()
+        .any(|lc| lc.is_module && lc.methods().any(|m| m.name == own))
+    {
         return;
     }
+    let Some(mut config) = Config::read(vfs, dir) else {
+        for view in &mut app.views {
+            decline(
+                &mut view.body,
+                "Kaminari's settings are not literals the emitted app can take",
+            );
+        }
+        return;
+    };
+    config.in_paths = crate::lower::routes::flatten_routes(app)
+        .into_iter()
+        .flat_map(|route| route.path_params)
+        .collect();
     // What the calls of one theme hand its templates beside the gem's own.
     let mut themes: BTreeMap<Option<String>, BTreeSet<String>> = BTreeMap::new();
     for view in &app.views {
         for_each_call(&view.body, &mut |e| {
             if let Some(call) = Call::read(e, &config) {
-                let extra = call.options.keys().filter(|key| !OPTIONS.contains(&key.as_str())).cloned();
+                let extra = call
+                    .options
+                    .keys()
+                    .filter(|key| !OPTIONS.contains(&key.as_str()))
+                    .cloned();
                 themes.entry(call.theme).or_default().extend(extra);
             }
         });
@@ -91,27 +115,71 @@ pub(super) fn expand<V: Vfs + ?Sized>(app: &mut App, vfs: &V, dir: &Path) {
             }
             let file = format!("{folder}/_{name}");
             if !app.views.iter().any(|v| v.name.as_str() == file) {
-                let template = TEMPLATES.iter().find(|(own, _)| *own == name).filter(|_| theme.is_none());
-                let Some(view) = template.and_then(|(_, source)| gem_template(&file, source)) else { return false };
+                let template = TEMPLATES
+                    .iter()
+                    .find(|(own, _)| *own == name)
+                    .filter(|_| theme.is_none());
+                let Some(view) = template.and_then(|(_, source)| gem_template(&file, source))
+                else {
+                    return false;
+                };
                 app.views.push(view);
             }
-            let Some(view) = app.views.iter().find(|v| v.name.as_str() == file) else { return false };
+            let Some(view) = app.views.iter().find(|v| v.name.as_str() == file) else {
+                return false;
+            };
             if name == "paginator" {
-                wanted.extend(TAGS.iter().filter(|(tag, _)| names(&view.body, &format!("{tag}_tag"))).map(|(tag, _)| tag.to_string()));
+                wanted.extend(
+                    TAGS.iter()
+                        .filter(|(tag, _)| names(&view.body, &format!("{tag}_tag")))
+                        .map(|(tag, _)| tag.to_string()),
+                );
             }
         }
-        for view in app.views.iter_mut().filter(|v| seen.iter().any(|name| v.name.as_str() == format!("{folder}/_{name}"))) {
+        for view in app.views.iter_mut().filter(|v| {
+            seen.iter()
+                .any(|name| v.name.as_str() == format!("{folder}/_{name}"))
+        }) {
             write_template(&mut view.body, &folder, extra);
         }
         true
     });
     for view in &mut app.views {
         write_calls(&mut view.body, &themes, &config);
+        decline(
+            &mut view.body,
+            "its theme, options or route give links the emitted app can't write the same",
+        );
     }
 }
 
+/// Told here: a template's call of a helper nothing defines is emitted as written.
+fn decline(e: &mut Expr, detail: &str) {
+    if is_call(e) {
+        let detail = detail.to_string();
+        e.diagnostic_mut()
+            .get_or_insert(DiagnosticKind::Unsupported {
+                target: None,
+                construct: Symbol::from("paginate"),
+                detail,
+            });
+        return;
+    }
+    e.node.for_each_child_mut(&mut |c| decline(c, detail));
+}
+
 const OPTIONS: &[&str] = &[
-    "total_pages", "current_page", "per_page", "remote", "theme", "param_name", "params", "window", "inner_window", "outer_window", "left",
+    "total_pages",
+    "current_page",
+    "per_page",
+    "remote",
+    "theme",
+    "param_name",
+    "params",
+    "window",
+    "inner_window",
+    "outer_window",
+    "left",
     "right",
 ];
 
@@ -124,7 +192,13 @@ fn folder(theme: Option<&str>) -> String {
 
 fn gem_template(file: &str, source: &str) -> Option<View> {
     let path = format!("{file}.html.erb");
-    super::view::ingest_template(source, Path::new(&path), &format!("app/views/{path}"), super::view::ViewEngine::Erb.compile_fn()).ok()
+    super::view::ingest_template(
+        source,
+        Path::new(&path),
+        &format!("app/views/{path}"),
+        super::view::ViewEngine::Erb.compile_fn(),
+    )
+    .ok()
 }
 
 fn is_call(e: &Expr) -> bool {
@@ -146,8 +220,10 @@ fn for_each_call(e: &Expr, f: &mut dyn FnMut(&Expr)) {
 
 /// Whether `name` is asked of the template itself.
 fn names(e: &Expr, name: &str) -> bool {
-    let mut found = matches!(&*e.node, ExprNode::Send { recv: None, method, .. } if method.as_str() == name);
-    e.node.for_each_child(&mut |c| found = found || names(c, name));
+    let mut found =
+        matches!(&*e.node, ExprNode::Send { recv: None, method, .. } if method.as_str() == name);
+    e.node
+        .for_each_child(&mut |c| found = found || names(c, name));
     found
 }
 
@@ -155,14 +231,21 @@ fn names(e: &Expr, name: &str) -> bool {
 fn plain(e: &Expr) -> bool {
     match &*e.node {
         ExprNode::Ivar { .. } | ExprNode::Var { .. } => true,
-        ExprNode::Send { recv, args, block: None, .. } => args.is_empty() && recv.as_ref().is_none_or(plain),
+        ExprNode::Send {
+            recv,
+            args,
+            block: None,
+            ..
+        } => args.is_empty() && recv.as_ref().is_none_or(plain),
         _ => false,
     }
 }
 
 impl Call {
     fn read(e: &Expr, config: &Config) -> Option<Call> {
-        let ExprNode::Send { args, .. } = &*e.node else { return None };
+        let ExprNode::Send { args, .. } = &*e.node else {
+            return None;
+        };
         let (scope, options) = args.split_first()?;
         if !plain(scope) {
             return None;
@@ -173,18 +256,45 @@ impl Call {
             [options] => entries(options, &mut read)?,
             _ => return None,
         }
-        if ["views_prefix", "template", "paginator_class", "paginator", "page", "url"].iter().any(|key| read.contains_key(*key)) {
+        if [
+            "views_prefix",
+            "template",
+            "paginator_class",
+            "paginator",
+            "page",
+            "url",
+        ]
+        .iter()
+        .any(|key| read.contains_key(*key))
+        {
             return None;
         }
         if let Some(params) = read.get("params") {
-            let ExprNode::Hash { entries, .. } = &*params.node else { return None };
+            let ExprNode::Hash { entries, .. } = &*params.node else {
+                return None;
+            };
             // Options of `url_for`, not of the query.
             let query = |key: &Expr| {
                 literal(key).is_some_and(|key| {
                     !matches!(
                         key.as_str(),
-                        "controller" | "action" | "host" | "port" | "protocol" | "only_path" | "anchor" | "script_name" | "format"
-                            | "trailing_slash" | "use_route" | "subdomain" | "domain" | "user" | "password" | "original_script_name" | "params"
+                        "controller"
+                            | "action"
+                            | "host"
+                            | "port"
+                            | "protocol"
+                            | "only_path"
+                            | "anchor"
+                            | "script_name"
+                            | "format"
+                            | "trailing_slash"
+                            | "use_route"
+                            | "subdomain"
+                            | "domain"
+                            | "user"
+                            | "password"
+                            | "original_script_name"
+                            | "params"
                     )
                 })
             };
@@ -193,22 +303,42 @@ impl Call {
             }
         }
         let named = read.get("param_name").and_then(literal);
-        if config.in_paths.contains(named.as_deref().unwrap_or(config.param_name.trim_matches([':', '"', '\'']))) {
+        if config.in_paths.contains(
+            named
+                .as_deref()
+                .unwrap_or(config.param_name.trim_matches([':', '"', '\''])),
+        ) {
             return None;
         }
         let theme = match read.get("theme") {
             None => None,
-            Some(theme) if matches!(&*theme.node, ExprNode::Lit { value: Literal::Nil }) => None,
+            Some(theme)
+                if matches!(
+                    &*theme.node,
+                    ExprNode::Lit {
+                        value: Literal::Nil
+                    }
+                ) =>
+            {
+                None
+            }
             Some(theme) => Some(literal(theme)?),
         };
-        Some(Call { theme, options: read })
+        Some(Call {
+            theme,
+            options: read,
+        })
     }
 }
 
 fn literal(e: &Expr) -> Option<String> {
     match &*e.node {
-        ExprNode::Lit { value: Literal::Str { value } } => Some(value.clone()),
-        ExprNode::Lit { value: Literal::Sym { value } } => Some(value.as_str().to_string()),
+        ExprNode::Lit {
+            value: Literal::Str { value },
+        } => Some(value.clone()),
+        ExprNode::Lit {
+            value: Literal::Sym { value },
+        } => Some(value.as_str().to_string()),
         _ => None,
     }
 }
@@ -224,11 +354,21 @@ fn entries(e: &Expr, out: &mut BTreeMap<String, Expr>) -> Option<()> {
             }
             Some(())
         }
-        ExprNode::Send { recv: Some(recv), method, args, block: None, .. } if method.as_str() == "merge" => {
+        ExprNode::Send {
+            recv: Some(recv),
+            method,
+            args,
+            block: None,
+            ..
+        } if method.as_str() == "merge" => {
             entries(recv, out)?;
             args.iter().try_for_each(|arg| entries(arg, out))
         }
-        ExprNode::If { cond, then_branch, else_branch } => {
+        ExprNode::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
             let (mut yes, mut no) = (BTreeMap::new(), BTreeMap::new());
             entries(then_branch, &mut yes)?;
             entries(else_branch, &mut no)?;
@@ -240,8 +380,23 @@ fn entries(e: &Expr, out: &mut BTreeMap<String, Expr>) -> Option<()> {
                 if out.contains_key(&key) {
                     return None;
                 }
-                let nil = Expr::new(e.span, ExprNode::Lit { value: Literal::Nil });
-                out.insert(key, Expr::new(e.span, ExprNode::If { cond: cond.clone(), then_branch: value, else_branch: nil }));
+                let nil = Expr::new(
+                    e.span,
+                    ExprNode::Lit {
+                        value: Literal::Nil,
+                    },
+                );
+                out.insert(
+                    key,
+                    Expr::new(
+                        e.span,
+                        ExprNode::If {
+                            cond: cond.clone(),
+                            then_branch: value,
+                            else_branch: nil,
+                        },
+                    ),
+                );
             }
             Some(())
         }
@@ -251,11 +406,17 @@ fn entries(e: &Expr, out: &mut BTreeMap<String, Expr>) -> Option<()> {
 
 /// `source`, read as the template's own code at `span`, each `__given_N` the expression given.
 fn code(source: &str, given: &[&Expr], span: Span) -> Expr {
-    let mut e = super::expr::ingest_ruby_program(source, "<kaminari>").expect("the pagination code is Ruby");
+    let mut e = super::expr::ingest_ruby_program(source, "<kaminari>")
+        .expect("the pagination code is Ruby");
     fn place(e: &mut Expr, given: &[&Expr], span: Span) {
         e.span = span;
-        if let ExprNode::Send { recv: None, method, .. } = &*e.node
-            && let Some(n) = method.as_str().strip_prefix("__given_").and_then(|n| n.parse::<usize>().ok())
+        if let ExprNode::Send {
+            recv: None, method, ..
+        } = &*e.node
+            && let Some(n) = method
+                .as_str()
+                .strip_prefix("__given_")
+                .and_then(|n| n.parse::<usize>().ok())
         {
             *e = given[n].clone();
             return;
@@ -277,12 +438,25 @@ fn write_calls(e: &mut Expr, themes: &BTreeMap<Option<String>, BTreeSet<String>>
     {
         let mut given: Vec<&Expr> = vec![&args[0]];
         let mut asked = |key: &str, default: &str| match call.options.get(key) {
-            Some(value) if matches!(&*value.node, ExprNode::Lit { value: Literal::Nil }) => default.to_string(),
+            Some(value)
+                if matches!(
+                    &*value.node,
+                    ExprNode::Lit {
+                        value: Literal::Nil
+                    }
+                ) =>
+            {
+                default.to_string()
+            }
             Some(value) => {
                 given.push(value);
                 let name = format!("__given_{}", given.len() - 1);
                 let sure = matches!(&*value.node, ExprNode::Lit { .. } | ExprNode::Hash { .. });
-                if sure || matches!(default, "nil" | "false") { name } else { format!("({name} || {default})") }
+                if sure || matches!(default, "nil" | "false") {
+                    name
+                } else {
+                    format!("({name} || {default})")
+                }
             }
             None => default.to_string(),
         };
@@ -294,7 +468,10 @@ fn write_calls(e: &mut Expr, themes: &BTreeMap<Option<String>, BTreeSet<String>>
             Ok(_) => side,
             Err(_) => format!("({side} == 0 ? {outer} : {side})"),
         };
-        let (left, right) = (side(asked("left", &config.left)), side(asked("right", &config.right)));
+        let (left, right) = (
+            side(asked("left", &config.left)),
+            side(asked("right", &config.right)),
+        );
         let numbers = [
             asked("total_pages", "__given_0.total_pages"),
             asked("current_page", "__given_0.current_page"),
@@ -308,7 +485,10 @@ fn write_calls(e: &mut Expr, themes: &BTreeMap<Option<String>, BTreeSet<String>>
             left,
             right,
         ];
-        let extra: String = extra.iter().map(|key| format!(", {key}: {}", asked(key, "nil"))).collect();
+        let extra: String = extra
+            .iter()
+            .map(|key| format!(", {key}: {}", asked(key, "nil")))
+            .collect();
         let source = format!(
             "render(partial: \"{}/paginator\", locals: {{ paginator: Kaminari::Helpers::Paginator.new({}){extra} }})",
             folder(call.theme.as_deref()),
@@ -317,7 +497,8 @@ fn write_calls(e: &mut Expr, themes: &BTreeMap<Option<String>, BTreeSet<String>>
         *e = code(&source, &given, e.span);
         return;
     }
-    e.node.for_each_child_mut(&mut |c| write_calls(c, themes, config));
+    e.node
+        .for_each_child_mut(&mut |c| write_calls(c, themes, config));
 }
 
 /// A theme's template, its own names read from the paginator.
@@ -334,8 +515,12 @@ fn write_template(e: &mut Expr, folder: &str, extra: &BTreeSet<String>) {
         *e = shown;
         return;
     }
-    let ExprNode::Send { recv, method, args, .. } = &mut *e.node else {
-        e.node.for_each_child_mut(&mut |c| write_template(c, folder, extra));
+    let ExprNode::Send {
+        recv, method, args, ..
+    } = &mut *e.node
+    else {
+        e.node
+            .for_each_child_mut(&mut |c| write_template(c, folder, extra));
         return;
     };
     if recv.is_none() {
@@ -371,7 +556,8 @@ fn write_template(e: &mut Expr, folder: &str, extra: &BTreeSet<String>) {
     } else if recv.as_ref().is_some_and(|r| matches!(&*r.node, ExprNode::Send { recv: None, method, .. } if method.as_str() == "tag")) {
         args.iter_mut().filter(|arg| is_page(arg)).for_each(|arg| *arg = code("__given_0.to_s", &[&arg.clone()], span));
     }
-    e.node.for_each_child_mut(&mut |c| write_template(c, folder, extra));
+    e.node
+        .for_each_child_mut(&mut |c| write_template(c, folder, extra));
 }
 
 fn extra_none() -> &'static BTreeSet<String> {
@@ -381,16 +567,35 @@ fn extra_none() -> &'static BTreeSet<String> {
 
 fn is_page(e: &Expr) -> bool {
     match &*e.node {
-        ExprNode::Send { recv: None, method, args, .. } => args.is_empty() && matches!(method.as_str(), "page" | "current_page"),
+        ExprNode::Send {
+            recv: None,
+            method,
+            args,
+            ..
+        } => args.is_empty() && matches!(method.as_str(), "page" | "current_page"),
         ExprNode::Var { name, .. } => name.as_str() == "page",
         _ => false,
     }
 }
 
 fn rendered_block(e: &Expr) -> Option<&Expr> {
-    let ExprNode::Send { recv, method, args, block, .. } = &*e.node else { return None };
+    let ExprNode::Send {
+        recv,
+        method,
+        args,
+        block,
+        ..
+    } = &*e.node
+    else {
+        return None;
+    };
     let paginator = |r: &Expr| match &*r.node {
-        ExprNode::Send { recv: None, method, args, .. } => args.is_empty() && method.as_str() == "paginator",
+        ExprNode::Send {
+            recv: None,
+            method,
+            args,
+            ..
+        } => args.is_empty() && method.as_str() == "paginator",
         ExprNode::Var { name, .. } => name.as_str() == "paginator",
         _ => false,
     };
@@ -401,7 +606,9 @@ fn rendered_block(e: &Expr) -> Option<&Expr> {
     {
         return Some(body);
     }
-    recv.as_ref().and_then(rendered_block).or_else(|| args.iter().find_map(rendered_block))
+    recv.as_ref()
+        .and_then(rendered_block)
+        .or_else(|| args.iter().find_map(rendered_block))
 }
 
 impl Config {
@@ -420,8 +627,12 @@ impl Config {
             return Some(config);
         }
         for file in super::app::read_rb_files(vfs, &folder).ok()? {
-            let Ok(text) = vfs.read_to_string(&file) else { continue };
-            for (name, value) in super::app::kaminari_settings(text.as_bytes(), &file.display().to_string()) {
+            let Ok(text) = vfs.read_to_string(&file) else {
+                continue;
+            };
+            for (name, value) in
+                super::app::kaminari_settings(text.as_bytes(), &file.display().to_string())
+            {
                 let number = value.parse::<u32>().is_ok();
                 let slot = match name.as_str() {
                     "window" => &mut config.window,
