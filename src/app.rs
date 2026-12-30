@@ -1452,6 +1452,17 @@ pub struct Importmap {
     pub pins: Vec<ImportmapPin>,
 }
 
+/// importmap-rails' `preload:`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Preload {
+    #[default]
+    Always,
+    Never,
+    /// On a page of one of these entry points.
+    For(Vec<String>),
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ImportmapPin {
     /// Module specifier the page imports (`"application"`,
@@ -1461,6 +1472,25 @@ pub struct ImportmapPin {
     /// `/assets/turbo.min.js`, …). Canonical (no fingerprint);
     /// real deployments sprinkle digests in here.
     pub path: String,
+    #[serde(default)]
+    pub preload: Preload,
+    /// `pin_all_from`'s: the app's own file, so one no asset path serves is missing, and no gem's.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub of_a_directory: bool,
+}
+
+impl ImportmapPin {
+    pub fn new(name: impl Into<String>, path: impl Into<String>) -> Self {
+        ImportmapPin { name: name.into(), path: path.into(), preload: Preload::Always, of_a_directory: false }
+    }
+
+    pub fn preloads(&self, entries: &[&str]) -> bool {
+        match &self.preload {
+            Preload::Always => true,
+            Preload::Never => false,
+            Preload::For(named) => named.iter().any(|n| entries.contains(&n.as_str())),
+        }
+    }
 }
 
 impl App {

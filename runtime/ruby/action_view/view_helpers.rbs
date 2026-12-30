@@ -253,6 +253,12 @@ module ActionView
       ?String entry
     ) -> String
   
+    def self.importmap_tags: (Array[{ name: String, path: String }] pins, Array[String] preloads, String entry) -> String
+    def self.importmap_inline_tag: (Array[{ name: String, path: String }] pins) -> String
+    def self.importmap_preload_tags: (Array[String] paths) -> String
+    def self.importmap_module_tag: (Array[String] names) -> String
+    def self.importmap_nonce_attr: () -> String
+  
     # String channel name or composed Array; JSON.generate handles either.
     def self.turbo_stream_from: (String | Array[untyped] stream, String channel) -> String
     def self.signed_stream_name: (String | Array[untyped] stream) -> String

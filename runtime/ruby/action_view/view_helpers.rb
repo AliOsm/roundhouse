@@ -1554,6 +1554,32 @@ module ActionView
       parts << %(<script type="module") + attr + %(>import "#{entry}"</script>)
       parts.join("\n")
     end
+
+    # Where the import map says which pins an entry point preloads (`preload: false`, `preload: "admin"`): the paths are the caller's.
+    def self.importmap_tags(pins, preloads, entry)
+      importmap_inline_tag(pins) + "\n" + importmap_preload_tags(preloads) + "\n" + importmap_module_tag([entry])
+    end
+
+    def self.importmap_inline_tag(pins)
+      import_lines = pins.map { |p| "    \"#{p[:name]}\": \"#{p[:path]}\"" }.join(",\n")
+      json = "{\n  \"imports\": {\n" + import_lines + "\n  }\n}"
+      %(<script type="importmap" data-turbo-track="reload") + importmap_nonce_attr + ">" + json + %(</script>)
+    end
+
+    def self.importmap_preload_tags(paths)
+      attr = importmap_nonce_attr
+      paths.map { |path| %(<link rel="modulepreload" href="#{attr_escape(path)}") + attr + ">" }.join("\n")
+    end
+
+    def self.importmap_module_tag(names)
+      imports = names.map { |name| %(import "#{name}") }.join("\n")
+      %(<script type="module") + importmap_nonce_attr + ">" + imports + %(</script>)
+    end
+
+    def self.importmap_nonce_attr
+      nonce = content_security_policy_nonce
+      nonce.nil? ? "" : %( nonce="#{nonce}")
+    end
   
     # Matches Rails' `turbo_stream_from` byte-output: the stream name
     # travels through `signed-stream-name` as `signed_stream_name`
