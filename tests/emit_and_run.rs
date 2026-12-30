@@ -24470,6 +24470,10 @@ mod refusal_through_parent;
 mod prepend_around_action;
 #[path = "emit_and_run/around_action_order.rs"]
 mod around_action_order;
+#[path = "support/around_callbacks_app.rs"]
+mod around_callbacks_app;
+#[path = "emit_and_run/around_callbacks.rs"]
+mod around_callbacks;
 #[path = "emit_and_run/url_for_controller_index.rs"]
 mod url_for_controller_index;
 #[path = "emit_and_run/redirect_content_type.rs"]
