@@ -28,4 +28,4 @@ wrong	assoc:pluck#inline	(built, Shelf) | (built+again, Shelf) | (new+built, She
 wrong	assoc:pluck#namesake	(built, Stand) | (built+again, Stand) | (new+built, Stand) | (empty+built, Stand) | (one+built, Stand)
 wrong	assoc:pluck#param	(built, Shelf) | (built+again, Shelf) | (new+built, Shelf) | (empty+built, Shelf) | (one+built, Shelf)
 wrong	assoc:pluck#self	(built, Shelf) | (built+again, Shelf) | (new+built, Shelf) | (empty+built, Shelf) | (one+built, Shelf)
-wrong	assoc:sum(:id)#namesake	(built, Stand, raises TypeError) | (built+again, Stand, raises TypeError) | (loaded+built, Stand, raises TypeError) | (loaded+late, Stand) | (new+built, Stand, raises TypeError) | (empty+loaded+late, Stand) | (empty+built, Stand, raises TypeError) | (one+built, Stand, raises TypeError) | (one+loaded+built, Stand, raises TypeError)
+wrong	assoc:sum(:id)#namesake	(loaded+late, Stand) | (empty+loaded+late, Stand)
