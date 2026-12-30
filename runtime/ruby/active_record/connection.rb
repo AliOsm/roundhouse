@@ -890,6 +890,12 @@ module ActiveRecord
       nil
     end
 
+    # Each name `new` was given, in turn, with the Hash that has its value.
+    def _each_attribute_given(attrs)
+      attrs.each { |name, _value| yield name, attrs }
+      nil
+    end
+
     # Each name `update` was given, those of a Hash value last, as Rails assigns them.
     def _each_attribute_in_turn(attrs)
       attrs.each { |name, value| yield name unless value.is_a?(Hash) }
@@ -3033,6 +3039,23 @@ module ActiveRecord
       save_after_validation
     end
 
+    # `update_attribute`, raising where a callback halts the save. nil where one raises `ActiveRecord::Rollback`, which
+    # the transaction takes.
+    def update_attribute!(name, value)
+      _assign_mass_attribute(name.to_s, value)
+      @_save_halted = false
+      saved = false
+      refused = false
+      self.class.transaction do
+        _autosave_belongs_to
+        saved = create_or_update
+        refused = !saved
+        raise ActiveRecord::Rollback unless saved
+      end
+      raise RecordNotSaved.new("Failed to save the record", self) if refused
+      saved ? true : nil
+    end
+
     # Rails' `save` runs inside a transaction (`with_transaction_
     # returning_status`): the row write, the callbacks and every write
     # they make (autosaved associations, an `after_save` that inserts
@@ -3123,6 +3146,7 @@ module ActiveRecord
       @_save_halted = false
       self.class.transaction do
         begin
+          _autosave_belongs_to
           status = create_or_update
         rescue ActiveRecord::RecordInvalid
           status = false
@@ -3140,6 +3164,7 @@ module ActiveRecord
       @_save_halted = false
       status = false
       self.class.transaction do
+        _autosave_belongs_to
         status = create_or_update
         raise ActiveRecord::Rollback unless status
       end

@@ -243,7 +243,7 @@ impl<'a> Walk<'a> {
                     if let (Some(name), [value]) = (writer, args.as_slice()) {
                         self.written(e.span, &name, value, owner);
                     } else if let Some(name) = args.first().and_then(name_of).filter(|n| times.contains(&n))
-                        && matches!(method.as_str(), "[]=" | "write_attribute" | "update_attribute" | "update_column")
+                        && matches!(method.as_str(), "[]=" | "write_attribute" | "update_attribute" | "update_attribute!" | "update_column")
                         && let Some(value) = args.get(1)
                     {
                         if method.as_str() == "update_column" {
