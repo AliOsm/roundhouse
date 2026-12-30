@@ -1685,7 +1685,9 @@ fn every_runtime_method_body_concretely_typed() {
     // MEASURED 1697 with `csrf_token_hidden_input_option` (view_helpers.rb), +4: a form's dynamic `authenticity_token:` option may be
     // `String | bool | nil` at runtime and is dispatched dynamically like `csrf_token_hidden_input_with`.
     // MEASURED 1698 with `ReadonlyAttributeError` (errors.rb), +1: its `super(message)`, as in each error class beside it.
-    const CEILING: usize = 1698;
+    // MEASURED 1701 with `first_or_create`, `first_or_create!` and `first_or_initialize`'s block (relation.rb), +3: each hands its new
+    // record to the block, as `find_or_create_by` does.
+    const CEILING: usize = 1701;
     assert!(
         total_gradual <= CEILING,
         "{total_gradual} Ty::Untyped sites exceeds ceiling of {CEILING}"
