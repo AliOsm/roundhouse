@@ -406,6 +406,8 @@ pub(crate) const VIEW_HELPERS: &[&str] = &[
     "favicon_link_tag", "stylesheet_link_tag", "stylesheet_path",
     "javascript_include_tag", "javascript_path",
     "javascript_importmap_tags", "javascript_tag",
+    "javascript_inline_importmap_tag", "javascript_importmap_module_preload_tags",
+    "javascript_import_module_tag", "javascript_module_preload_tag",
     "stylesheet_pack_tag", "javascript_pack_tag", "csrf_meta_tags",
     "csrf_meta_tag", "csp_meta_tag", "auto_discovery_link_tag",
     "turbo_refresh_method_tag", "turbo_refresh_scroll_tag",

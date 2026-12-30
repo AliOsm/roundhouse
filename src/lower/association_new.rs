@@ -153,7 +153,7 @@ pub fn apply_association_new_lowering(app: &mut App) {
                     if let Some(cond) = &mut validation.if_cond {
                         rewrite(cond, &assocs, None);
                     }
-                    if let Some(cond) = &mut validation.unless_cond {
+                    for cond in validation.unless_cond.iter_mut().chain(&mut validation.message_proc) {
                         rewrite(cond, &assocs, None);
                     }
                 }
