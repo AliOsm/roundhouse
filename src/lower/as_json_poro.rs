@@ -127,7 +127,7 @@ pub(crate) const ROOTED_HASH: &str = "amsresource_rooted_hash";
 pub(crate) const AMS_JSON: &str = "amsresource_json";
 pub(crate) const ROOTED_JSON: &str = "amsresource_rooted_json";
 
-pub fn apply_as_json_synthesis(app: &mut App, registry: &HashMap<ClassId, ClassInfo>) {
+pub fn apply_as_json_synthesis(app: &mut App, registry: &HashMap<ClassId, ClassInfo>, runtime_encoder: bool) {
     let wanted = json_rendered_classes(app);
     // BOTH homes. A tableless class under `app/models/` — which is what
     // campfire's `Opengraph::Metadata` is — rides in `app.models`, not
@@ -258,6 +258,12 @@ pub fn apply_as_json_synthesis(app: &mut App, registry: &HashMap<ClassId, ClassI
         }
     }
     let plain = plain_records(app);
+    let tabled: HashSet<ClassId> = app
+        .models
+        .iter()
+        .filter(|m| runtime_encoder && app.schema.tables.contains_key(&m.table.0))
+        .map(|m| m.name.clone())
+        .collect();
     let representers = settle_representable_writers(app, registry);
     let serializers = settle_ams_writers(app, registry);
     // Runs even when no class was given a PORO writer: a representer
@@ -269,6 +275,7 @@ pub fn apply_as_json_synthesis(app: &mut App, registry: &HashMap<ClassId, ClassI
                     .or_else(|| rewrite_render_json_methods(e, &plain))
                     .or_else(|| rewrite_render_json_representer(e, &representers))
                     .or_else(|| rewrite_render_json_serializer(e, &serializers))
+                    .or_else(|| rewrite_render_json_unwritten(e, &tabled))
             });
         }
     }
@@ -457,6 +464,34 @@ fn plain_records(app: &App) -> HashSet<ClassId> {
         .filter(|m| app.schema.tables.contains_key(&m.table.0) && !ancestors(*m).any(own))
         .map(|m| m.name.clone())
         .collect()
+}
+
+/// `render json: <record or records>` of a model given no writer → `render plain: ActionController::JsonRender.encode(…)`.
+// Not left as `json:`: a `respond_to` arm keeps only a text that is already written.
+fn rewrite_render_json_unwritten(e: &Expr, tabled: &HashSet<ClassId>) -> Option<Expr> {
+    let ExprNode::Send { recv: None, method, args, .. } = &*e.node else { return None };
+    let [arg] = args.as_slice() else { return None };
+    let ExprNode::Hash { entries, kwargs: true } = &*arg.node else { return None };
+    // Not with `only:`, `include:` or a `callback:`: the encoder is handed the record alone.
+    if method.as_str() != "render" || !entries.iter().all(|(k, _)| RENDER_OWN_OPTIONS.iter().any(|name| is_sym(k, name))) {
+        return None;
+    }
+    let value = entries.iter().find_map(|(k, v)| is_sym(k, "json").then_some(v))?;
+    let given = match value.ty.as_ref()? {
+        Ty::Union { variants } => {
+            let mut present = variants.iter().filter(|v| !matches!(v, Ty::Nil));
+            let one = present.next()?;
+            if present.next().is_some() {
+                return None;
+            }
+            one
+        }
+        ty => ty,
+    };
+    rendered_class(given).filter(|(id, _)| tabled.contains(*id))?;
+    // The controller's own setting, as `rewrites::json_render_encode` reads it outside an arm.
+    let escape = Expr::new(value.span, ExprNode::Send { recv: None, method: Symbol::from("json_render_escape"), args: vec![], block: None, parenthesized: true });
+    Some(with_plain_text(e, runtime_encoded(value.clone(), with_ty(escape, Ty::Bool))))
 }
 
 /// `render json: record, methods: [:a]` of a `plain` model → `render json: record.as_json(…).merge("a" => record.a)`.
@@ -956,7 +991,7 @@ fn render_text(text: Expr) -> Expr {
 }
 
 fn with_plain_json(e: &Expr, encoded: Expr) -> Expr {
-    let ExprNode::Send { method, args, block, parenthesized, .. } = &*e.node else {
+    let ExprNode::Send { args, .. } = &*e.node else {
         unreachable!("with_plain_json is handed a render Send")
     };
     let ExprNode::Hash { entries, .. } = &*args[0].node else {
@@ -964,6 +999,17 @@ fn with_plain_json(e: &Expr, encoded: Expr) -> Expr {
     };
     // Not for JSONP: Rails keeps the encoder's escaping inside a callback.
     let encoded = if entries.iter().any(|(k, _)| is_sym(k, "callback")) { encoded } else { render_text(encoded) };
+    with_plain_text(e, encoded)
+}
+
+/// [`with_plain_json`] of a text that already follows the response's escaping.
+fn with_plain_text(e: &Expr, encoded: Expr) -> Expr {
+    let ExprNode::Send { method, args, block, parenthesized, .. } = &*e.node else {
+        unreachable!("with_plain_text is handed a render Send")
+    };
+    let ExprNode::Hash { entries, .. } = &*args[0].node else {
+        unreachable!("with_plain_text is handed render's keyword Hash")
+    };
     let span = encoded.span;
     let sym = |name: &str| {
         with_ty(
@@ -983,7 +1029,7 @@ fn with_plain_json(e: &Expr, encoded: Expr) -> Expr {
         new_entries.push((
             sym("content_type"),
             with_ty(
-                Expr::new(span, ExprNode::Lit { value: Literal::Str { value: "application/json".to_string() } }),
+                Expr::new(span, ExprNode::Lit { value: Literal::Str { value: crate::lower::controller_to_library::rewrites::JSON_RESPONSE_TYPE.to_string() } }),
                 Ty::Str,
             ),
         ));
@@ -1149,30 +1195,20 @@ pub(super) fn collection_text(value: &Expr, id: &ClassId) -> Expr {
 /// `"[" + <v>.map { |item| ActionController::JsonRender.encode(item.as_json, JsonRender.response_escape) }.join(",") + "]"`.
 fn runtime_collection_text(value: &Expr, id: &ClassId) -> Expr {
     collection_text_with(value, id, |item| {
-        let span = item.span;
-        let as_json = with_ty(
-            Expr::new(span, ExprNode::Send { recv: Some(item), method: Symbol::from("as_json"), args: vec![], block: None, parenthesized: true }),
-            Ty::Untyped,
-        );
-        let json_render = || Expr::new(span, ExprNode::Const { path: vec![Symbol::from("ActionController"), Symbol::from("JsonRender")] });
-        let escape = with_ty(
-            Expr::new(span, ExprNode::Send { recv: Some(json_render()), method: Symbol::from("response_escape"), args: vec![], block: None, parenthesized: true }),
-            Ty::Bool,
-        );
-        with_ty(
-            Expr::new(
-                span,
-                ExprNode::Send {
-                    recv: Some(json_render()),
-                    method: Symbol::from("encode"),
-                    args: vec![as_json, escape],
-                    block: None,
-                    parenthesized: true,
-                },
-            ),
-            Ty::Str,
-        )
+        let as_json = ExprNode::Send { recv: Some(item.clone()), method: Symbol::from("as_json"), args: vec![], block: None, parenthesized: true };
+        let escape = json_render_call(item.span, "response_escape", vec![], Ty::Bool);
+        runtime_encoded(with_ty(Expr::new(item.span, as_json), Ty::Untyped), escape)
     })
+}
+
+/// `ActionController::JsonRender.encode(<v>, <escape>)`.
+fn runtime_encoded(value: Expr, escape: Expr) -> Expr {
+    json_render_call(value.span, "encode", vec![value, escape], Ty::Str)
+}
+
+fn json_render_call(span: crate::span::Span, method: &str, args: Vec<Expr>, ty: Ty) -> Expr {
+    let recv = Expr::new(span, ExprNode::Const { path: vec![Symbol::from("ActionController"), Symbol::from("JsonRender")] });
+    with_ty(Expr::new(span, ExprNode::Send { recv: Some(recv), method: Symbol::from(method), args, block: None, parenthesized: true }), ty)
 }
 
 fn collection_text_named(value: &Expr, id: &ClassId, name: &str) -> Expr {
