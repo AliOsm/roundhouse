@@ -1,6 +1,9 @@
 //! `support/has_many_direct_writes_app.rs` on the Ruby target, whose proxy also takes a list handed to a method.
 
-use super::has_many_direct_writes_app::{BEGUN, KEYED, PUSHED, STARTED, TAKEN, UNKEYED, app, passes, tabbed_app};
+use super::has_many_direct_writes_app::{
+    BEGUN, CREATED, CREATED_ON_A_SCOPE, EVERY_WAY, KEYED, OLDER, OWNED, PUSHED, STARTED, TAKEN, UNKEYED, app, creating_app, older_app,
+    passes, tabbed_app,
+};
 
 /// A list handed to a method: the Ruby target's proxy.
 const PROXY_PUSHED: &str = r##"Probe.clean
@@ -135,4 +138,41 @@ puts "proxy passed"
 #[test]
 fn a_record_begun_on_a_list_knows_its_owner() {
     passes(app().run_ruby(&format!("{BEGUN}{PROXY_BEGUN}")));
+}
+
+/// The forms a model's own method cannot write yet.
+const PROXY_OWNED: &str = r##"Probe.clean
+other = Shelf.create!(code: "o")
+shelf = Shelf.create!(code: "s")
+got = [
+  shelf.long_books.find_or_create_by!(title: "a", shelf_id: other.id),
+  shelf.long_books.find_or_create_by(title: "b", shelf: other) { |book| book.pages = 3 },
+  shelf.books.find_or_create_by!(title: "c", shelf_id: other.id),
+  shelf.long_books.where(title: "w").first_or_create!(title: "d", shelf_id: other.id),
+].map { |book| book.shelf_id == shelf.id }
+raise "found or created: #{got.inspect}" unless got == [true] * 4
+notice = shelf.red_notices.find_or_create_by!(title: "e", about: other)
+got = [notice.about_id == shelf.id, notice.about_type, notice.color]
+raise "a notice found or created: #{got.inspect}" unless got == [true, "Shelf", "red"]
+puts "proxy passed"
+"##;
+
+/// A record is its list's owner's, whatever key, owner or type it is given, as Rails' `initialize_attributes` has it; and a list with
+/// a scope or `inverse_of: false` leaves its new owner off the record.
+#[test]
+fn a_record_made_on_a_list_is_its_owners_whatever_key_it_is_given() {
+    passes(app().run_ruby(&format!("{EVERY_WAY}{OWNED}{PROXY_OWNED}")));
+}
+
+/// The same where the app only creates on its lists, which hold nothing then.
+#[test]
+fn a_record_created_on_a_list_that_holds_none_is_its_owners() {
+    passes(creating_app().run_ruby(CREATED));
+    passes(creating_app().run_ruby(CREATED_ON_A_SCOPE));
+}
+
+/// `config.active_record.automatic_scope_inversing`, on since `load_defaults` 7.0.
+#[test]
+fn a_record_of_a_scoped_list_has_no_owner_to_save_before_rails_7_defaults() {
+    passes(older_app().run_ruby(&format!("{EVERY_WAY}{OLDER}")));
 }

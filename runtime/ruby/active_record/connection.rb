@@ -3220,6 +3220,12 @@ module ActiveRecord
       bang || record.save
     end
 
+    # Give `record`, made through this record's has_many `name`, the key and the type of this one. A model that holds what is
+    # started on a list answers it (generated).
+    def _own_in_list(name, record)
+      nil
+    end
+
     # Hold `record`, started through this record's has_many `name` or `given` to it, for its own save, and answer whether it
     # is held. A model that holds one answers it (generated).
     def _start_in_list(name, record, given)

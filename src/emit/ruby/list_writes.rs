@@ -5,6 +5,7 @@
 //!
 //! ```ruby
 //! def _save_in_list(name, record, bang)              # `tags << tag`, `tags.where(…).create(…)`, and what the owner held
+//! def _own_in_list(name, record)                     # what any of them makes: it is this owner's, whatever key it was given
 //! def _start_in_list(name, record, given)            # `tags.build(…)`, or `tags << tag` of a new owner: whether the list holds it
 //! def _drop_started(name)                            # `tags.reload`: what was started on it is gone
 //! def _waiting_in_list(name)                         # what the list holds unsaved, which its relation shows after the rows
@@ -35,6 +36,8 @@ struct List<'a> {
     declared_by: &'a Model,
     /// Whether it holds what is started on it.
     holds: bool,
+    /// Whether it gives what it makes its owner's key (`__own_<name>`).
+    owns: bool,
     /// Whether an add runs its `before_add:` and `after_add:` (`ingest::has_many_hold`), which save the record between the two.
     called_back: bool,
     /// What makes a record a direct list's, where a class above has a join's list of the name: its `<<` gives the record as it is.
@@ -82,8 +85,12 @@ pub(crate) fn apply(lcs: &mut [LibraryClass], app: &App) {
             sources.extend([joins_list(&joined), leave_list(&joined)]);
         }
         let holds = lists.iter().any(|list| list.holds);
-        if !joined.is_empty() || holds || replaces {
+        let owns = lists.iter().any(|list| list.owns);
+        if !joined.is_empty() || holds || owns || replaces {
             sources.push(save_in_list(&lists));
+        }
+        if owns || replaces {
+            sources.push(own_in_list(&lists));
         }
         if holds || replaces {
             sources.extend([start_in_list(&lists), drop_started(&lists)]);
@@ -159,7 +166,7 @@ fn lists<'a>(app: &'a App, model: &'a Model) -> (Vec<List<'a>>, bool) {
             replaces |= replaced;
             if !replaced {
                 let has = |prefix: &str| class.methods().any(|m| m.name.as_str() == format!("{prefix}{name}"));
-                lists.push(List { name, declared_by: class, holds: has("__hold_"), called_back: has("__create_bang_"), given: None, kind });
+                lists.push(List { name, declared_by: class, holds: has("__hold_"), owns: has("__own_"), called_back: has("__create_bang_"), given: None, kind });
                 own.push(format!("record.{foreign_key} = {}\n", assoc.owner_key()));
             } else if matches!(kind, Kind::Joined(..))
                 && let Some(at) = lists.iter().position(|list| list.name == name && matches!(list.kind, Kind::Direct(..)))
@@ -238,10 +245,13 @@ fn save_in_list(lists: &[List]) -> String {
             }
             // As in Rails, a list already loaded takes the record and keeps what it has.
             Kind::Direct(..) => {
+                let own = if list.owns { format!("__own_{}(record)\n", list.name) } else { list.given.clone().unwrap_or_default() };
+                if !list.holds && list.given.is_none() {
+                    return format!("{own}{save}");
+                }
                 return format!(
-                    "{1}{save}if saved && @{0}_loaded\n  @{0}_cache = {0}_target + [record] unless {0}_target.any? {{ |kept| kept.equal?(record) }}\nend\n",
-                    list.name,
-                    list.given.as_deref().unwrap_or_default()
+                    "{own}{save}if saved && @{0}_loaded\n  @{0}_cache = {0}_target + [record] unless {0}_target.any? {{ |kept| kept.equal?(record) }}\nend\n",
+                    list.name
                 )
             }
         };
@@ -261,15 +271,22 @@ fn save_in_list(lists: &[List]) -> String {
             indent(&reread(hop, "row"), 4),
         )
     };
-    let written = lists.iter().filter(|list| list.holds || list.given.is_some() || matches!(list.kind, Kind::Joined(..)));
+    let written = lists.iter().filter(|list| list.holds || list.owns || list.given.is_some() || matches!(list.kind, Kind::Joined(..)));
     let body = dispatch(written.map(|list| (list.name, arm(list))), save);
     format!("def _save_in_list(name, record, bang)\n  saved = false\n{body}  saved\nend\n")
+}
+
+/// The key and the type of a list of the target's own rows. One that runs `through:` a join gives its records neither.
+fn own_in_list(lists: &[List]) -> String {
+    let direct = lists.iter().filter(|list| list.owns && matches!(list.kind, Kind::Direct(..)));
+    let body = dispatch(direct.map(|list| (list.name, format!("__own_{}(record)\n", list.name))), "");
+    format!("def _own_in_list(name, record)\n{body}  nil\nend\n")
 }
 
 fn start_in_list(lists: &[List]) -> String {
     let arm = |list: &List| match &list.kind {
         Kind::Joined(..) => format!("if given\n  __give_{0}(record)\nelse\n  __hold_{0}(record)\nend\ntrue\n", list.name),
-        Kind::Direct(..) => format!("__start_{}(record)\ntrue\n", list.name),
+        Kind::Direct(..) => format!("__hold_{0}(record) unless __held_{0}_list.any? {{ |held| held.equal?(record) }}\ntrue\n", list.name),
     };
     let body = dispatch(lists.iter().filter(|list| list.holds).map(|list| (list.name, arm(list))), "false\n");
     format!("def _start_in_list(name, record, given)\n{body}end\n")

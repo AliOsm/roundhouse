@@ -681,7 +681,7 @@ got = Shelf.scoped_block_size
 raise "a scoped list, attributes and a block: #{got.inspect}" unless got == [1, [["ax", "red"]]]
 Probe.clean
 got = Shelf.scoped_block_inverse
-raise "a scoped list, read: #{got.inspect}" unless got == [false, ["x"]]
+raise "a scoped list, read: #{got.inspect}" unless got == [true, ["x"]]
 Probe.clean
 got = Shelf.scoped_block_sees
 raise "what the block sees: #{got.inspect}" unless got == [["red", "a", 0]]

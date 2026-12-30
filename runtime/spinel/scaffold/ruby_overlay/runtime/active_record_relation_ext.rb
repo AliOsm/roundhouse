@@ -472,9 +472,7 @@ module ActiveRecord
     def first_or_initialize(attrs = nil, &block)
       found = first
       return found unless found.nil?
-      merged = scope_attributes
-      merged = merged.merge(attrs) if attrs.is_a?(Hash)
-      rec = @model.new(merged)
+      rec = unheld(attrs.is_a?(Hash) ? attrs : {})
       yield(rec) if block_given?
       start_in_list(rec)
     end
@@ -1214,7 +1212,7 @@ module ActiveRecord
       record = first
       return record unless record.nil?
       refuse_unsaved_owner
-      created = @model.new(scope_attributes.merge(attributes || {}))
+      created = unheld(attributes || {})
       yield created if block_given?
       save_in_list(created, false)
       created
@@ -1225,7 +1223,7 @@ module ActiveRecord
       record = first
       return record unless record.nil?
       refuse_unsaved_owner
-      created = @model.new(scope_attributes.merge(attributes || {}))
+      created = unheld(attributes || {})
       yield created if block_given?
       save_in_list(created, true)
       created
@@ -1654,8 +1652,8 @@ module ActiveRecord
       if conditions.is_a?(Array)
         return conditions.map { |c| build(c, &block) }
       end
-      attrs = scope_attributes.merge(conditions || {})
       if @__assoc_owner && @__assoc_name
+        attrs = scope_attributes.merge(conditions || {})
         hold_method = :"__hold_#{@__assoc_name}"
         owner_unsaved = @__assoc_owner.respond_to?(:new_record?) && @__assoc_owner.new_record?
         if owner_unsaved && !@__assoc_owner.respond_to?(hold_method)
@@ -1672,6 +1670,7 @@ module ActiveRecord
           attrs[@__assoc_type_col] = @__assoc_type_val
         end
         rec = @model.new(attrs)
+        list_owner._own_in_list(list_name, rec)
         if @inverse_owner && @inverse_name && @inverse_owner.respond_to?(:_set_inverse_from_queries)
           @inverse_owner._set_inverse_from_queries(@inverse_name, [rec])
         elsif @__assoc_owner.respond_to?(:_set_inverse_from_queries)
@@ -1688,7 +1687,7 @@ module ActiveRecord
         end
         return rec
       end
-      rec = @model.new(attrs)
+      rec = unheld(conditions || {})
       yield rec if block
       start_in_list(rec)
     end
@@ -1700,14 +1699,14 @@ module ActiveRecord
       end
       refuse_unsaved_owner
       # Not `build`, whose record is added before it is saved: the save runs this association's callbacks around itself.
-      if @__assoc_owner && @__assoc_name && @__assoc_owner.respond_to?(:"__own_#{@__assoc_name}")
-        rec = @__assoc_owner.public_send(:"__own_#{@__assoc_name}", @model.new(scope_attributes.merge(conditions || {})))
+      if @__assoc_owner && @__assoc_name && @__assoc_owner.respond_to?(:"__create_bang_#{@__assoc_name}")
+        rec = unheld(conditions || {})
         yield rec if block
         save_in_list(rec, bang)
         return rec
       end
       # Not held by its owner before it is saved, where the list has no attached owner.
-      rec = @__assoc_owner && @__assoc_name ? build(conditions, &block) : @model.new(scope_attributes.merge(conditions || {})).tap { |made| yield made if block }
+      rec = @__assoc_owner && @__assoc_name ? build(conditions, &block) : unheld(conditions || {}).tap { |made| yield made if block }
       saved = false
       rec.instance_variable_set(:@__rh_creating_through_assoc, [@__assoc_owner, @__assoc_name]) if @__assoc_owner && @__assoc_name
       begin

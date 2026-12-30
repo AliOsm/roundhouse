@@ -21,6 +21,8 @@ end
   has_many :notices, as: :about
   has_many :stamps, as: :about
   has_many :long_books, -> { where(pages: 9) }, class_name: "Book"
+  has_many :spare_books, class_name: "Book", inverse_of: false
+  has_many :red_notices, -> { where(color: "red") }, as: :about, class_name: "Notice"
 
   def shelve(one, other)
     !books.push(Book.new(title: one), Book.new(title: other)).nil?
@@ -131,6 +133,37 @@ end
 
   def stamp(title)
     stamps.build(title: title)
+  end
+
+  # Made on this shelf's lists, given what would make each another's.
+  def claim(form, other)
+    case form
+    when "build" then long_books.build(title: form, shelf_id: other.id)
+    when "owner" then long_books.build(title: form, shelf: other)
+    when "block" then long_books.build(shelf_id: other.id) { |book| book.title = form }
+    when "where" then long_books.where(title: "w").build(title: form, shelf_id: other.id)
+    when "find" then long_books.find_or_initialize_by(title: form, shelf_id: other.id)
+    when "spare" then spare_books.find_or_initialize_by(title: form, shelf_id: other.id)
+    when "create!" then long_books.create!(title: form, shelf_id: other.id)
+    else long_books.create_or_find_by!(title: form, shelf_id: other.id)
+    end
+  end
+
+  def claim_notice(form, other)
+    case form
+    when "build" then red_notices.build(title: form, about: other)
+    when "block" then red_notices.build(about_type: "Library", about_id: other.id) { |notice| notice.title = form }
+    when "find" then red_notices.find_or_initialize_by(title: form, about_type: "Library")
+    else red_notices.create_or_find_by!(title: form, about_type: "Library", about_id: other.id)
+    end
+  end
+
+  def keep_long(book)
+    !(long_books << book).nil?
+  end
+
+  def keep_red(notice)
+    !(red_notices << notice).nil?
   end
 
   def make_long(title)
@@ -335,6 +368,7 @@ end
     t.string "about_type"
     t.integer "about_id"
     t.string "title"
+    t.string "color"
   end
   create_table "stamps", force: :cascade do |t|
     t.string "about_type"
@@ -576,5 +610,136 @@ raise "destroyed with one never saved: #{got.inspect}" unless got == [%w[a c], 1
 shelf = Shelf.new
 got = [shelf.label_ends, shelf.label_counts, shelf.label_titles]
 raise "a new shelf with no code: #{got.inspect}" unless got == [[nil, nil], [0, 0, true, false], []]
+puts "probe passed"
+"##;
+
+/// Whose a record is, when what it is given names another shelf.
+/// The ways to make a record that the checks below ask: `EVERY_WAY` or `NATIVE_WAYS` goes before them. On Spinel a list with a
+/// scope is read as a relation that has no owner, so what is made on that relation keeps the key it is given.
+pub const EVERY_WAY: &str = r##"MADE = ["build", "owner", "block", "where", "find", "spare"]
+CREATED = ["create!", "create_or_find_by!"]
+TOLD = ["build", "block", "find"]
+TOLD_CREATED = ["create_or_find_by!"]
+"##;
+
+pub const NATIVE_WAYS: &str = r##"MADE = ["build", "owner", "block", "spare"]
+CREATED = []
+TOLD = ["build", "block"]
+TOLD_CREATED = []
+"##;
+
+pub const OWNED: &str = r##"Probe.clean
+other = Shelf.create!(code: "o")
+shelf = Shelf.create!(code: "s")
+got = (MADE + CREATED).map do |form|
+  book = shelf.claim(form, other)
+  mine = book.shelf_id == shelf.id
+  [mine, book.save, Book.find_by!(title: form).shelf_id == shelf.id]
+end
+raise "a saved shelf's books: #{got.inspect}" unless got == [[true, true, true]] * (MADE + CREATED).size
+got = (TOLD + TOLD_CREATED).map do |form|
+  notice = shelf.claim_notice(form, other)
+  mine = [notice.about_id == shelf.id, notice.about_type]
+  mine + [notice.save, Notice.find_by!(title: form).about_type, Notice.find_by!(title: form).about_id == shelf.id]
+end
+raise "a saved shelf's notices: #{got.inspect}" unless got == [[true, "Shelf", true, "Shelf", true]] * (TOLD + TOLD_CREATED).size
+Probe.clean
+other = Shelf.create!(code: "o")
+got = MADE.map do |form|
+  shelf = Shelf.new(code: form)
+  shelf.claim(form, other)
+  [shelf.save, Book.find_by!(title: form).shelf_id == shelf.id]
+end
+raise "a new shelf's books, saved with it: #{got.inspect}" unless got == [[true, true]] * MADE.size
+got = TOLD.map do |form|
+  shelf = Shelf.new(code: form)
+  shelf.claim_notice(form, other)
+  [shelf.save, Notice.find_by!(title: form).about_type, Notice.find_by!(title: form).about_id == shelf.id]
+end
+raise "a new shelf's notices, saved with it: #{got.inspect}" unless got == [[true, "Shelf", true]] * TOLD.size
+shelf = Shelf.new(code: "p")
+got = [shelf.keep_red(Notice.new(title: "pushed", about_type: "Library")), shelf.save, Notice.find_by!(title: "pushed").about_type]
+raise "one pushed onto a new shelf: #{got.inspect}" unless got == [true, true, "Shelf"]
+Probe.clean
+other = Shelf.create!(code: "o")
+# The record has its new shelf, and its own save saves that one too. Not where the list has no inverse: the shelf stays new.
+got = MADE.map do |form|
+  shelf = Shelf.new(code: form)
+  book = shelf.claim(form, other)
+  [book.shelf_id.nil?, book.save, shelf.new_record?, Book.find_by!(title: form).shelf_id.nil?]
+end
+raise "saved before their new shelf: #{got.inspect}" unless got == [[true, true, false, false]] * (MADE.size - 1) + [[true, true, true, true]]
+shelf = Shelf.new(code: "p")
+book = Book.new(title: "pushed")
+got = [shelf.keep_long(book), book.save, shelf.new_record?]
+raise "one pushed, saved before its new shelf: #{got.inspect}" unless got == [true, true, false]
+puts "probe passed"
+"##;
+
+/// `app` with the defaults of Rails 6.1, where a list with a scope has no inverse.
+pub fn older_app() -> emit_and_run::Overlay {
+    app().write("config/application.rb", r##"module Shelves
+  class Application < Rails::Application
+    config.load_defaults 6.1
+  end
+end
+"##)
+}
+
+pub const OLDER: &str = r##"Probe.clean
+other = Shelf.create!(code: "o")
+got = MADE.map do |form|
+  shelf = Shelf.new(code: form)
+  book = shelf.claim(form, other)
+  [book.shelf_id.nil?, book.save, shelf.new_record?, Book.find_by!(title: form).shelf_id.nil?]
+end
+raise "saved before their new shelf: #{got.inspect}" unless got == [[true, true, true, true]] * MADE.size
+shelf = Shelf.new(code: "p")
+book = Book.new(title: "pushed")
+got = [shelf.keep_long(book), book.save, shelf.new_record?]
+raise "one pushed, saved before its new shelf: #{got.inspect}" unless got == [true, true, true]
+puts "probe passed"
+"##;
+
+/// `app` with a shelf that starts nothing on its lists: it only creates there.
+pub fn creating_app() -> emit_and_run::Overlay {
+    app().write("app/models/shelf.rb", r##"class Shelf < ApplicationRecord
+  has_many :books
+  has_many :long_books, -> { where(pages: 9) }, class_name: "Book"
+  has_many :red_notices, -> { where(color: "red") }, as: :about, class_name: "Notice"
+
+  def claim(title, other)
+    books.create_or_find_by!(title: title, shelf_id: other.id)
+  end
+
+  def claim_long(title, other)
+    long_books.create_or_find_by!(title: title, shelf_id: other.id)
+  end
+
+  def claim_notice(title, other)
+    red_notices.create_or_find_by!(title: title, about_type: "Library", about_id: other.id)
+  end
+end
+"##)
+}
+
+pub const CREATED: &str = r##"Probe.clean
+other = Shelf.create!(code: "o")
+shelf = Shelf.create!(code: "s")
+book = shelf.claim("a", other)
+got = [book.shelf_id == shelf.id, Book.find_by!(title: "a").shelf_id == shelf.id]
+raise "a book: #{got.inspect}" unless got == [true, true]
+puts "probe passed"
+"##;
+
+pub const CREATED_ON_A_SCOPE: &str = r##"Probe.clean
+other = Shelf.create!(code: "o")
+shelf = Shelf.create!(code: "s")
+book = shelf.claim_long("a", other)
+got = [book.shelf_id == shelf.id, Book.find_by!(title: "a").shelf_id == shelf.id, book.pages]
+raise "a book: #{got.inspect}" unless got == [true, true, 9]
+notice = shelf.claim_notice("b", other)
+got = [notice.about_id == shelf.id, notice.about_type, Notice.find_by!(title: "b").about_type]
+raise "a notice: #{got.inspect}" unless got == [true, "Shelf", "Shelf"]
 puts "probe passed"
 "##;

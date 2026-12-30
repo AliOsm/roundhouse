@@ -2737,7 +2737,7 @@ pub fn automatic_inverse(models: &[Model], owner: &Model, assoc: &Association) -
 }
 
 /// The polymorphic `belongs_to` that Rails finds as the inverse of a `has_many` with `as:`, for a record built on the list.
-fn polymorphic_inverse(models: &[Model], assoc: &Association) -> Option<Symbol> {
+pub(crate) fn polymorphic_inverse(models: &[Model], assoc: &Association) -> Option<Symbol> {
     let Association::HasMany {
         target, foreign_key, foreign_key_explicit: false, through: None, as_interface: Some(interface), scope: None, primary_key: None, ..
     } = assoc
@@ -8158,33 +8158,11 @@ fn rewrite_send_to_one(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Optio
                 // `owner.__hold_<name>(Target.new(attrs))`. Not of several records at once, which the relation's `build` makes.
                 let through = || owners().is_some_and(|models| models.iter().all(|m| ctx.assocs.has_many_through.contains(&((*m).clone(), aname.clone()))));
                 let after_block = expr.decisions & crate::expr::ADDED_AFTER_BLOCK != 0;
-                // Of the target's own rows, before its block runs: the constructor, given the scope's attributes and the key. A new
-                // owner's list is no relation that could make it. The owner takes the record after the block.
-                if aargs.is_empty()
-                    && after_block
-                    && args.len() <= 1
-                    && let Some(models) = owners()
-                    && let [model] = models.as_slice()
-                    && let Some(entries) = ctx.assocs.held_with.get(&((*model).clone(), aname.clone()))
-                    && let Some((target, fk)) = ctx.assocs.has_many_fk(model, aname)
-                {
-                    let key = put(span, Some(ir.clone()), ctx.assocs.has_many_owner_key(Some(*model), aname), vec![], None, false);
-                    let mut entries = entries.clone();
-                    entries.push((syn(span, ExprNode::Lit { value: Literal::Sym { value: fk.clone() } }), key));
-                    let scoped = syn(span, ExprNode::Hash { entries, kwargs: args.is_empty() });
-                    let given = match args.pop() {
-                        Some(given) => put(span, Some(scoped), Symbol::from("merge"), vec![given], None, true),
-                        None => scoped,
-                    };
-                    *expr = put(span, Some(const_expr(span, target)), Symbol::from("new"), vec![given], None, true);
-                    return None;
-                }
                 if aargs.is_empty()
                     && matches!(method.as_str(), "build" | "new")
                     && block.is_none()
                     && args.len() <= 1
-                    && args.iter().all(|given| one_record(given, through()))
-                    && (!after_block || through())
+                    && ((after_block && !through()) || args.iter().all(|given| one_record(given, through())))
                     && let Some(models) = owners()
                     && let [model] = models.as_slice()
                     && let Some(entries) = ctx.assocs.held_with.get(&((*model).clone(), aname.clone()))
@@ -8202,14 +8180,17 @@ fn rewrite_send_to_one(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Optio
                         ExprNode::SelfRef => None,
                         _ => Some(ir.clone()),
                     };
-                    // Held once its block has run.
-                    if after_block {
-                        *expr = built;
-                        return None;
-                    }
-                    // With no join row to name the owner, the record is given it.
-                    let holds = if ctx.assocs.has_many_through.contains(&((*model).clone(), aname.clone())) { "hold" } else { "start" };
-                    *expr = put(span, owner, Symbol::from(format!("__{holds}_{aname}")), vec![built], None, true);
+                    // Held once its block has run. With no join row to name the owner, the record is given it, before the block.
+                    let gives = match (through(), after_block) {
+                        (true, true) => {
+                            *expr = built;
+                            return None;
+                        }
+                        (true, false) => "hold",
+                        (false, true) => "own",
+                        (false, false) => "start",
+                    };
+                    *expr = put(span, owner, Symbol::from(format!("__{gives}_{aname}")), vec![built], None, true);
                     return None;
                 }
                 if aargs.is_empty()

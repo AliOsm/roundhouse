@@ -5390,7 +5390,7 @@ module ActiveRecord
     # named `name`; lobsters saves it with the story that names it).
     def first_or_initialize
       record = first
-      record.nil? ? start_in_list(@model.new(scope_attributes)) : record
+      record.nil? ? start_in_list(unheld({})) : record
     end
 
     # Rails' `find_or_create_by` — the first row matching `conditions`,
@@ -5412,7 +5412,7 @@ module ActiveRecord
       record = find_by(lookup_conditions(conditions, lookup_keys))
       return record if !record.nil?
       refuse_unsaved_owner
-      created = @model.new(scope_attributes.merge(conditions))
+      created = unheld(conditions)
       # Rails' `create(attributes, &block)`: the new record handed to the block before it is saved.
       yield created if block_given?
       save_in_list(created, false)
@@ -5421,14 +5421,14 @@ module ActiveRecord
 
     def create(conditions = {})
       refuse_unsaved_owner
-      created = @model.new(scope_attributes.merge(conditions))
+      created = unheld(conditions)
       save_in_list(created, false)
       created
     end
 
     def create!(conditions = {})
       refuse_unsaved_owner
-      created = @model.new(scope_attributes.merge(conditions))
+      created = unheld(conditions)
       save_in_list(created, true)
       created
     end
@@ -5440,7 +5440,7 @@ module ActiveRecord
       record = find_by(lookup_conditions(conditions, lookup_keys))
       return record if !record.nil?
       refuse_unsaved_owner
-      created = @model.new(scope_attributes.merge(conditions))
+      created = unheld(conditions)
       # Rails' `create(attributes, &block)`: the new record handed to the block before it is saved.
       yield created if block_given?
       save_in_list(created, true)
@@ -5453,7 +5453,7 @@ module ActiveRecord
     def find_or_initialize_by(conditions, lookup_keys = {}, &block)
       record = find_by(lookup_conditions(conditions, lookup_keys))
       return record if !record.nil?
-      built = @model.new(scope_attributes.merge(conditions))
+      built = unheld(conditions)
       yield built if block_given?
       start_in_list(built)
     end
@@ -5471,9 +5471,14 @@ module ActiveRecord
       start_in_list(unheld(conditions))
     end
 
-    # A record as `build` makes it, which no list holds yet: for a caller that has the owner save it (`save_in_list`).
+    # A record as `build` makes it, which no list holds yet: for a caller that has the owner save it (`save_in_list`). It is the
+    # owner's, whatever key `conditions` give, as Rails' `initialize_attributes` leaves the key and the type out of what they win.
     def unheld(conditions)
-      @model.new(scope_attributes.merge(conditions))
+      record = @model.new(scope_attributes.merge(conditions))
+      owner = list_owner
+      name = list_name
+      owner._own_in_list(name, record) unless owner.nil? || name.nil?
+      record
     end
 
     # ---- SQL composition --------------------------------------------

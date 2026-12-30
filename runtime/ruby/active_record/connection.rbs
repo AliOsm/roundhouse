@@ -141,6 +141,7 @@ module ActiveRecord
     def _eager_row!: () -> Base
     def _raise_readonly_record_error: () -> nil
     def _save_in_list: (Symbol name, Base record, bool bang) -> bool
+    def _own_in_list: (Symbol name, Base record) -> nil
     def _start_in_list: (Symbol name, Base record, bool given) -> bool
     def _joins_list?: (Symbol name) -> bool
     def _leave_list: (Symbol name, Array[Base] records, Array[untyped] ids, Symbol how) -> Integer

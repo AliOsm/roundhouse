@@ -27,6 +27,7 @@
 //! ```ruby
 //! def __hold_tasks(record)        # a lowered `tasks.build(…)` passes its record
 //! def __push_tasks(record)        # a lowered `tasks << record`
+//! def __own_tasks(record)         # the key and the type of this owner, on a record the list has made
 //! def __start_tasks(record)       # one started on a part of the list: `tasks.where(…).build`, `tasks.find_or_initialize_by(…)`
 //! def __tasks_update(attrs)       # a lowered `tasks.update(…)`
 //! validate :__held_tasks_valid    # each held record still new is valid, else `errors.add(:tasks, :invalid)`
@@ -83,6 +84,7 @@ use crate::dialect::{Association, AssociationCallback, AssociationCallbackHandle
 use crate::expr::{Expr, ExprNode, LValue, Literal};
 use crate::ident::{ClassId, Symbol};
 use crate::lower::model_to_library::markers::is_abstract_class;
+use crate::lower::scope_chain::polymorphic_inverse;
 use crate::span::Span;
 
 /// The has_many names app code creates on, builds on, pushes onto or
@@ -765,6 +767,7 @@ fn with_add_callbacks(
     n: &str,
     fk: &str,
     owner: &str,
+    own: &str,
     set_owner: &str,
     set_type: &str,
     callbacks: &[(bool, Vec<AssociationCallbackHandler>)],
@@ -791,8 +794,6 @@ fn with_add_callbacks(
     let add = format!("    @__held_{n} << record\n");
     assert!(head.contains(&add), "the held list's add moved");
     let head = head.replacen(&add, &format!("    @__held_{n} << record unless @__held_{n}.any? {{ |held| held.equal?(record) }}\n"), 1);
-    // The owner itself where the record has a reader of it, as Rails sets the inverse; its writer stores the key too.
-    let own = set_owner.replace("      ", "    ");
     let saved_owner = "    raise ActiveRecord::RecordNotSaved, \"You cannot call create unless the parent is saved\" if new_record?\n";
     let adopt = if set_owner.is_empty() { format!("record.{fk} = id\n{set_type}") } else { format!("{}{set_type}", set_owner.trim_start()) };
     format!(
@@ -803,7 +804,7 @@ fn with_add_callbacks(
          def __create_{n}(record)\n{saved_owner}    {owner}.transaction do\n      __adding_{n}(record)\n      {adopt}      saved = record.save\n      __keep_{n}(record)\n      __added_{n}(record)\n      raise ActiveRecord::Rollback unless saved\n    end\n    record\n  end\n\n  \
          def __create_bang_{n}(record)\n{saved_owner}    {owner}.transaction do\n      __adding_{n}(record)\n      {adopt}      record.save!\n      __keep_{n}(record)\n      __added_{n}(record)\n    end\n    record\n  end\n\n  \
          def __push_{n}(record)\n    __push_all_{n}([record])\n  end\n\n  \
-         def __push_all_{n}(records)\n    if new_record?\n      records.each do |record|\n        __adding_{n}(record)\n{set_owner}{set_type}        __keep_{n}(record)\n        __added_{n}(record)\n      end\n      return {n}\n    end\n    pushed = true\n    before = __held_{n}_list.dup\n    {owner}.transaction do\n      records.each do |record|\n        __adding_{n}(record)\n        {adopt}        if pushed\n          pushed = record.save\n          @{n}_loaded = false\n        end\n        __keep_{n}(record) unless pushed\n        __added_{n}(record)\n      end\n      raise ActiveRecord::Rollback unless pushed\n    end\n    return {n} if pushed\n    @__held_{n} = before + records.reject {{ |record| before.any? {{ |held| held.equal?(record) }} }}\n    nil\n  end\n\n{}",
+         def __push_all_{n}(records)\n    if new_record?\n      records.each do |record|\n        __adding_{n}(record)\n        __keep_{n}(record)\n        __added_{n}(record)\n      end\n      return {n}\n    end\n    pushed = true\n    before = __held_{n}_list.dup\n    {owner}.transaction do\n      records.each do |record|\n        __adding_{n}(record)\n        {adopt}        if pushed\n          pushed = record.save\n          @{n}_loaded = false\n        end\n        __keep_{n}(record) unless pushed\n        __added_{n}(record)\n      end\n      raise ActiveRecord::Rollback unless pushed\n    end\n    return {n} if pushed\n    @__held_{n} = before + records.reject {{ |record| before.any? {{ |held| held.equal?(record) }} }}\n    nil\n  end\n\n{}",
         &src[rest..]
     )
 }
@@ -917,6 +918,9 @@ pub(crate) fn expand(app: &mut App) {
     // analysis (`lower::scope_chain`), so no call site types `record`.
     let mut signatures: Vec<(crate::ident::ClassId, String, crate::ident::ClassId)> = Vec::new();
     let mut called_back: Vec<(crate::ident::ClassId, String, crate::ident::ClassId)> = Vec::new();
+    let scopes_without_inverse = app.scopes_without_inverse;
+    // The lists that give what they make its owner, with those that only save it and hold none of it.
+    let mut owning: Vec<(crate::ident::ClassId, String, crate::ident::ClassId)> = Vec::new();
     for model in &mut app.models {
         let mut inserts: Vec<(usize, Vec<ModelBodyItem>)> = Vec::new();
         for (index, item) in model.body.iter().enumerate() {
@@ -952,7 +956,7 @@ pub(crate) fn expand(app: &mut App) {
                 continue;
             }
             let Association::HasMany {
-                name, target, foreign_key, through: None, as_interface, dependent, scope, ..
+                name, target, foreign_key, through: None, as_interface, dependent, scope, inverse_of, ..
             } = assoc
             else {
                 continue;
@@ -963,7 +967,7 @@ pub(crate) fn expand(app: &mut App) {
             let adds = add_callbacks(model, assoc);
             // Only an app model: a gem's (`Doorkeeper::Application`) has no
             // `save` here to call.
-            if (!used.contains(name.as_str()) && adds.is_none()) || !snapshot.iter().any(|m| &m.name == target) {
+            if (!started.contains(name.as_str()) && adds.is_none()) || !snapshot.iter().any(|m| &m.name == target) {
                 continue;
             }
             let hold = format!("__hold_{}", name.as_str());
@@ -996,7 +1000,6 @@ pub(crate) fn expand(app: &mut App) {
                 .unwrap_or_default();
             // On a saved owner the list's own key is stored after it: the writer stores the id, where the list may have a `primary_key:`.
             let seat = inverse.as_ref().map(|bt| format!("      record.{bt} = self\n")).unwrap_or_default();
-            let set_owner = if seat.is_empty() { set_type.clone() } else { seat.clone() };
             let n = name.as_str();
             let fk = foreign_key.as_str();
             let key = assoc.owner_key();
@@ -1013,13 +1016,40 @@ pub(crate) fn expand(app: &mut App) {
                     "        record.destroy if record.persisted?\n",
                 )
             };
-            let start = if seat.is_empty() {
-                format!("record.{fk} = {key}\n{}", set_type.replacen("  ", "", 1))
-            } else if key.as_str() == "id" {
-                set_owner.trim_start().to_string()
-            } else {
-                format!("{}      record.{fk} = {key}\n", set_owner.trim_start())
+            // The record is this owner's, whatever key or owner the caller gave it. Where Rails finds no inverse (`inverse_of: false`, or a
+            // scope in an app of before 7.0) it has the owner's key alone: with a new owner on it, its own save would save that one too.
+            let mut unscoped = assoc.clone();
+            if let Association::HasMany { scope, .. } = &mut unscoped {
+                *scope = None;
+            }
+            let inverted = match (inverse_of, as_interface) {
+                (Some(named), _) => inverse.as_deref() == Some(named.as_str()),
+                _ if scope.is_some() && scopes_without_inverse => false,
+                (None, Some(_)) => polymorphic_inverse(&snapshot, &unscoped).is_some(),
+                (None, None) => snapshot
+                    .iter()
+                    .find(|m| &m.name == target)
+                    .is_some_and(|t| super::nested_attributes::inverse_name(model, name, foreign_key, None, t, &app.sources).is_some()),
             };
+            let mut own = match &inverse {
+                Some(bt) if inverted => format!("    record.{bt} = self\n"),
+                _ => set_type.replacen("  ", "", 1),
+            };
+            if !inverted || key.as_str() != "id" {
+                own.push_str(&format!("    record.{fk} = {key}\n"));
+            }
+            // Again as the list takes it, as Rails sets the inverse: a block may have given the record another owner since.
+            let seated = if inverted { own.as_str() } else { "" };
+            let typed = set_type.replacen("      record", "        child", 1);
+            // `find_or_create_by`, `create_or_find_by`, `where(…).create`: the record is saved at once, and its owner's all the same.
+            if !used.contains(n) && adds.is_none() {
+                let src = format!("class Generated\n  def __own_{n}(record)\n{own}    record\n  end\nend\n");
+                if let Some(items) = super::validates_with::ingest_source(&src, &model.name) {
+                    inserts.push((index + 1, items));
+                    owning.push((model.name.clone(), format!("__own_{n}"), target.clone()));
+                }
+                continue;
+            }
             // The model by name, not `self.class`: Spinel loses a local a
             // block assigns when the block raises out of a `self.class` call
             // (matz/spinel#10291).
@@ -1050,11 +1080,11 @@ pub(crate) fn expand(app: &mut App) {
                 (counts, "")
             };
             let src = format!(
-                "class Generated\n  def __hold_{n}(record)\n    @__held_{n} = [] if @__held_{n}.nil?\n    @__held_{n} << record\n    if @{n}_loaded\n      loaded = @{n}_cache\n      unless loaded.any? {{ |c| c.equal?(record) }}\n        cache = []\n        loaded.each {{ |c| cache << c }}\n        cache << record\n        @{n}_cache = cache\n      end\n    end\n    record\n  end\n\n  def __push_{n}(record)\n    if new_record?\n{set_owner}      __hold_{n}(record)\n      {n}\n    else\n{seat}      record.{fk} = {key}\n{set_type}      return __stay_{n}([record]) unless record.save\n      @{n}_loaded = false\n      {n}\n    end\n  end\n\n  def __start_{n}(record)\n    {start}    __hold_{n}(record) unless __held_{n}_list.any? {{ |held| held.equal?(record) }}\n    record\n  end\n\n  def __stay_{n}(records)\n    records.each do |record|\n      next if !record.new_record? || __held_{n}_list.any? {{ |held| held.equal?(record) }}\n      __hold_{n}(record)\n    end\n    nil\n  end\n\n  def __push_all_{n}(records)\n    if new_record?\n      records.each {{ |record| __push_{n}(record) }}\n      return {n}\n    end\n    pushed = true\n    {owner}.transaction do\n      records.each do |record|\n        next unless __push_{n}(record).nil?\n        pushed = false\n        raise ActiveRecord::Rollback\n      end\n    end\n    pushed ? {n} : __stay_{n}(records)\n  end\n\n  def __{n}_update(attrs)\n    records = {n}\n    records.each {{ |record| record.update(attrs) }}\n    records\n  end\n\n  def __held_{n}_list\n    @__held_{n}.nil? ? [] : @__held_{n}\n  end\n\n  def __held_{n}_unsaved\n    unsaved = __held_{n}_list.select {{ |record| {waits} }}\n    return unsaved unless {n}_loaded?\n    loaded = @{n}_cache\n    unsaved.reject {{ |record| loaded.any? {{ |c| c.equal?(record) }} }}\n  end\n\n  def __{n}_first(rel)\n    return __held_{n}_list.first if {unkeyed}\n    unsaved = __held_{n}_unsaved\n    return rel.first if unsaved.empty?\n    found = rel.first\n    found.nil? ? unsaved.first : found\n  end\n\n  def __{n}_last(rel)\n    return __held_{n}_list.last if {unkeyed}\n    unsaved = __held_{n}_unsaved\n    unsaved.empty? ? rel.last : unsaved.last\n  end\n\n  def __{n}_first_n(rel, count)\n    return __held_{n}_list.first(count < 0 ? 0 : count) if new_record? && {key}.nil?\n    found = rel.first(count)\n    return found if @__held_{n}.nil?\n    __held_{n}_unsaved.each {{ |record| found << record if found.length < count }}\n    found\n  end\n\n  def __{n}_last_n(rel, count)\n    return __held_{n}_list.last(count) if new_record? && {key}.nil?\n    return rel.last(count) if @__held_{n}.nil?\n    unsaved = __held_{n}_unsaved\n    return unsaved.last(count) if unsaved.length >= count\n    found = rel.last(count - unsaved.length)\n    unsaved.each {{ |record| found << record }}\n    found\n  end\n\n  def __{n}_size(rel)\n    return __held_{n}_list.size if {unkeyed}\n    rel.size + __held_{n}_unsaved.size\n  end\n\n  def __{n}_length(rel)\n    return __held_{n}_list.size if {unkeyed}\n    rel.length + __held_{n}_unsaved.size\n  end\n\n  def __{n}_empty?(rel)\n    return __held_{n}_list.empty? if {unkeyed}\n    __held_{n}_unsaved.empty? && rel.empty?\n  end\n\n  def __{n}_any?(rel)\n    return !__held_{n}_list.empty? if {unkeyed}\n    !__held_{n}_unsaved.empty? || rel.any?\n  end\n\n  def __{n}_destroy_all(rel)\n    if {unkeyed}\n      destroyed = __held_{n}_list\n      destroyed.each {{ |record| record.destroy if record.persisted? }}\n    else\n      unsaved = __held_{n}_unsaved\n      destroyed = rel.destroy_all\n      unsaved.each do |record|\n{destroys}        destroyed << record unless destroyed.any? {{ |gone| gone.equal?(record) }}\n      end\n    end\n    @__held_{n} = nil\n    @{n}_loaded = false\n    destroyed\n  end\n\n  def __{n}_reset\n    @__held_{n} = nil\n    @{n}_loaded = false\n    @{n}_cache = nil\n    nil\n  end\n\n  def __held_{n}_valid\n    return if @__held_{n}.nil?\n    invalid = false\n{added}    __held_{n}_list.each do |child|\n      next if child.destroyed? || (!new_record? && !child.new_record?)\n{skip_marked}      next if child.valid?\n{counts}    end\n    errors.add(:{n}, :invalid) if invalid\n  end\n\n  validate :__held_{n}_valid\n\n  def __held_{n}_save\n    return if @__held_{n}.nil? || @__held_{n}_saving\n    @__held_{n}_saving = true\n    begin\n{drop_marked}      __held_{n}_list.each do |child|\n        next if child.destroyed? || (!previously_new_record? && !child.new_record?)\n        child.{fk} = {key}\n        child.save!\n      end\n    ensure\n      @__held_{n}_saving = false\n    end\n  end\n\n  after_create :__held_{n}_save\n  after_update :__held_{n}_save\n\n  def __held_{n}_committed\n    return if @__held_{n}.nil?\n    left = @__held_{n}.select {{ |record| record.new_record? }}\n    @__held_{n} = left.empty? ? nil : left\n  end\n\n  after_save_commit :__held_{n}_committed\nend\n"
+                "class Generated\n  def __hold_{n}(record)\n{seated}    @__held_{n} = [] if @__held_{n}.nil?\n    @__held_{n} << record\n    if @{n}_loaded\n      loaded = @{n}_cache\n      unless loaded.any? {{ |c| c.equal?(record) }}\n        cache = []\n        loaded.each {{ |c| cache << c }}\n        cache << record\n        @{n}_cache = cache\n      end\n    end\n    record\n  end\n\n  def __push_{n}(record)\n    if new_record?\n      __hold_{n}(record)\n      {n}\n    else\n{seat}      record.{fk} = {key}\n{set_type}      return __stay_{n}([record]) unless record.save\n      @{n}_loaded = false\n      {n}\n    end\n  end\n\n  def __own_{n}(record)\n{own}    record\n  end\n\n  def __start_{n}(record)\n    __own_{n}(record)\n    __hold_{n}(record) unless __held_{n}_list.any? {{ |held| held.equal?(record) }}\n    record\n  end\n\n  def __stay_{n}(records)\n    records.each do |record|\n      next if !record.new_record? || __held_{n}_list.any? {{ |held| held.equal?(record) }}\n      __hold_{n}(record)\n    end\n    nil\n  end\n\n  def __push_all_{n}(records)\n    if new_record?\n      records.each {{ |record| __push_{n}(record) }}\n      return {n}\n    end\n    pushed = true\n    {owner}.transaction do\n      records.each do |record|\n        next unless __push_{n}(record).nil?\n        pushed = false\n        raise ActiveRecord::Rollback\n      end\n    end\n    pushed ? {n} : __stay_{n}(records)\n  end\n\n  def __{n}_update(attrs)\n    records = {n}\n    records.each {{ |record| record.update(attrs) }}\n    records\n  end\n\n  def __held_{n}_list\n    @__held_{n}.nil? ? [] : @__held_{n}\n  end\n\n  def __held_{n}_unsaved\n    unsaved = __held_{n}_list.select {{ |record| {waits} }}\n    return unsaved unless {n}_loaded?\n    loaded = @{n}_cache\n    unsaved.reject {{ |record| loaded.any? {{ |c| c.equal?(record) }} }}\n  end\n\n  def __{n}_first(rel)\n    return __held_{n}_list.first if {unkeyed}\n    unsaved = __held_{n}_unsaved\n    return rel.first if unsaved.empty?\n    found = rel.first\n    found.nil? ? unsaved.first : found\n  end\n\n  def __{n}_last(rel)\n    return __held_{n}_list.last if {unkeyed}\n    unsaved = __held_{n}_unsaved\n    unsaved.empty? ? rel.last : unsaved.last\n  end\n\n  def __{n}_first_n(rel, count)\n    return __held_{n}_list.first(count < 0 ? 0 : count) if new_record? && {key}.nil?\n    found = rel.first(count)\n    return found if @__held_{n}.nil?\n    __held_{n}_unsaved.each {{ |record| found << record if found.length < count }}\n    found\n  end\n\n  def __{n}_last_n(rel, count)\n    return __held_{n}_list.last(count) if new_record? && {key}.nil?\n    return rel.last(count) if @__held_{n}.nil?\n    unsaved = __held_{n}_unsaved\n    return unsaved.last(count) if unsaved.length >= count\n    found = rel.last(count - unsaved.length)\n    unsaved.each {{ |record| found << record }}\n    found\n  end\n\n  def __{n}_size(rel)\n    return __held_{n}_list.size if {unkeyed}\n    rel.size + __held_{n}_unsaved.size\n  end\n\n  def __{n}_length(rel)\n    return __held_{n}_list.size if {unkeyed}\n    rel.length + __held_{n}_unsaved.size\n  end\n\n  def __{n}_empty?(rel)\n    return __held_{n}_list.empty? if {unkeyed}\n    __held_{n}_unsaved.empty? && rel.empty?\n  end\n\n  def __{n}_any?(rel)\n    return !__held_{n}_list.empty? if {unkeyed}\n    !__held_{n}_unsaved.empty? || rel.any?\n  end\n\n  def __{n}_destroy_all(rel)\n    if {unkeyed}\n      destroyed = __held_{n}_list\n      destroyed.each {{ |record| record.destroy if record.persisted? }}\n    else\n      unsaved = __held_{n}_unsaved\n      destroyed = rel.destroy_all\n      unsaved.each do |record|\n{destroys}        destroyed << record unless destroyed.any? {{ |gone| gone.equal?(record) }}\n      end\n    end\n    @__held_{n} = nil\n    @{n}_loaded = false\n    destroyed\n  end\n\n  def __{n}_reset\n    @__held_{n} = nil\n    @{n}_loaded = false\n    @{n}_cache = nil\n    nil\n  end\n\n  def __held_{n}_valid\n    return if @__held_{n}.nil?\n    invalid = false\n{added}    __held_{n}_list.each do |child|\n      next if child.destroyed? || (!new_record? && !child.new_record?)\n{skip_marked}      next if child.valid?\n{counts}    end\n    errors.add(:{n}, :invalid) if invalid\n  end\n\n  validate :__held_{n}_valid\n\n  def __held_{n}_save\n    return if @__held_{n}.nil? || @__held_{n}_saving\n    @__held_{n}_saving = true\n    begin\n{drop_marked}      __held_{n}_list.each do |child|\n        next if child.destroyed? || (!previously_new_record? && !child.new_record?)\n        child.{fk} = {key}\n{typed}        child.save!\n      end\n    ensure\n      @__held_{n}_saving = false\n    end\n  end\n\n  after_create :__held_{n}_save\n  after_update :__held_{n}_save\n\n  def __held_{n}_committed\n    return if @__held_{n}.nil?\n    left = @__held_{n}.select {{ |record| record.new_record? }}\n    @__held_{n} = left.empty? ? nil : left\n  end\n\n  after_save_commit :__held_{n}_committed\nend\n"
             );
             let src = match &adds {
                 Some(callbacks) => {
-                    with_add_callbacks(&src, n, fk, owner, &seat, &set_type, callbacks)
+                    with_add_callbacks(&src, n, fk, owner, &own, &seat, &set_type, callbacks)
                 }
                 None => src,
             };
@@ -1098,6 +1128,7 @@ pub(crate) fn expand(app: &mut App) {
                 }
                 inserts.push((index + 1, items));
                 signatures.push((model.name.clone(), n.to_string(), target.clone()));
+                owning.push((model.name.clone(), format!("__own_{n}"), target.clone()));
                 if adds.is_some() {
                     called_back.push((model.name.clone(), n.to_string(), target.clone()));
                 }
@@ -1193,6 +1224,12 @@ pub(crate) fn expand(app: &mut App) {
         let given = vec![param("name", crate::ty::Ty::Sym), param("record", crate::ty::Ty::Untyped), param("bang", crate::ty::Ty::Bool)];
         table.insert(Symbol::from("_save_in_list"), method(given, crate::ty::Ty::Bool));
     }
+    for (model, own, target) in owning {
+        let record = crate::ty::Ty::Class { id: target, args: vec![].into() };
+        let given = crate::ty::Param { name: Symbol::from("record"), ty: record.clone().into(), kind: crate::ty::ParamKind::Required };
+        let ty = crate::ty::FnTy { params: vec![given].into(), block: None, ret: record.into(), effects: Default::default() };
+        app.rbs_signatures.entry(model).or_default().insert(Symbol::from(own), crate::ty::Ty::Fn(Box::new(ty)));
+    }
     for (model, name, target) in called_back {
         let record = crate::ty::Ty::Class { id: target, args: vec![].into() };
         let takes = |ret: crate::ty::Ty| crate::ty::Ty::Fn(Box::new(crate::ty::FnTy {
@@ -1207,7 +1244,7 @@ pub(crate) fn expand(app: &mut App) {
             effects: Default::default(),
         }));
         let table = app.rbs_signatures.entry(model).or_default();
-        for kept in ["own", "keep", "create", "create_bang"] {
+        for kept in ["keep", "create", "create_bang"] {
             table.insert(crate::ident::Symbol::from(format!("__{kept}_{name}")), takes(record.clone()));
         }
         for around in ["adding", "added"] {
