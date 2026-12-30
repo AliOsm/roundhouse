@@ -5,7 +5,9 @@
 //!
 //! Taken only where the lambda answers as the method does. The site stays the `nested def` refusal otherwise:
 //! - the `def` is in a branch or a block, or its object is not a local assigned before it, or the local is assigned again;
-//! - the name is called on anything but that local, anywhere in the program: the object may have been passed there;
+//! - the name is called on anything but that local, anywhere in the program: the object may have been passed there. Another
+//!   local whose own `def` of the name comes ahead of the call is not asked for this one's, if its object was made there
+//!   (`{}`, `given.dup`) and so is no other local's;
 //! - the name is one Ruby calls by itself (`to_s`, `each`), or is written as a symbol or a text, or the object is sent a
 //!   name worked out as it runs;
 //! - the body reads instance variables, which are the object's, runs a block on another object (`instance_eval`), or calls a
@@ -50,9 +52,11 @@ pub(super) fn lower(app: &mut App, sources: &[SourceFile]) {
         private: methods().filter(|m| m.visibility != MethodVisibility::Public).map(|m| m.name.clone()).collect(),
         kernel: methods().map(|m| m.name.clone()).filter(|name| KERNEL.contains(&name.as_str())).collect(),
     };
+    let mut defs = Vec::new();
+    crate::lower::for_each_owned_hook_body(app, &mut |_, body| own_defs(body, sources, &mut defs));
     crate::lower::for_each_owned_hook_body(app, &mut |owner, body| {
         if holds_def(body)
-            && let Some(lowered) = with_lambdas(body, sources, owner.map_or("", |o| o.0.as_str()), &declared, &not_bare)
+            && let Some(lowered) = with_lambdas(body, sources, owner.map_or("", |o| o.0.as_str()), &declared, &not_bare, &defs)
         {
             *body = lowered;
         }
@@ -66,6 +70,30 @@ struct NotBare {
     kernel: HashSet<Symbol>,
 }
 
+/// `def object.name`, and the end of the body it stands in, where `object` stays the one it was defined on: an object
+/// made there, or the `def` may be one more of the object asked about.
+struct OwnDef {
+    at: Span,
+    to: u32,
+    object: Symbol,
+    name: Symbol,
+}
+
+fn own_defs(body: &Expr, sources: &[SourceFile], out: &mut Vec<OwnDef>) {
+    let ExprNode::Seq { exprs } = &*body.node else { return };
+    let Some(last) = exprs.last() else { return };
+    for (at, e) in exprs.iter().enumerate() {
+        if let Some(method) = e.nested_def()
+            && let Some(object) = object_of(e.span, sources)
+            && last.span.file == e.span.file
+            && !exprs[at..].iter().any(|e| assigns(e, &object))
+            && exprs[..at].iter().rfind(|e| assigns(e, &object)).is_some_and(makes_new)
+        {
+            out.push(OwnDef { at: e.span, to: last.span.end, object, name: method.name.clone() });
+        }
+    }
+}
+
 /// Whether some `def local.name` is written, `def self.name` aside.
 fn defines_on_local(text: &str) -> bool {
     text.match_indices("def ").any(|(at, def)| {
@@ -75,7 +103,7 @@ fn defines_on_local(text: &str) -> bool {
     })
 }
 
-fn with_lambdas(body: &Expr, sources: &[SourceFile], owner: &str, declared: &HashSet<String>, not_bare: &NotBare) -> Option<Expr> {
+fn with_lambdas(body: &Expr, sources: &[SourceFile], owner: &str, declared: &HashSet<String>, not_bare: &NotBare, defs: &[OwnDef]) -> Option<Expr> {
     let ExprNode::Seq { exprs } = &*body.node else { return None };
     let mut lowered = body.clone();
     let mut made = Vec::new();
@@ -113,7 +141,7 @@ fn with_lambdas(body: &Expr, sources: &[SourceFile], owner: &str, declared: &Has
             || CALLED_BY_RUBY.contains(&method.name.as_str())
             || !stands_alone(&method, &HashSet::default())
             || parts().any(|e| reads_ivar(e) || misreads_bare(e, &not_bare.private, &kernel))
-            || !called_only_here(sources, object.as_str(), method.name.as_str(), span)
+            || !called_only_here(sources, object.as_str(), method.name.as_str(), span, defs)
             || exprs[..at].iter().any(|e| mentions(e, &method.name))
             || exprs[at + 1..].iter().chain(parts()).any(|e| called_otherwise(e, &object, &method.name))
         {
@@ -145,6 +173,16 @@ fn object_of(span: Span, sources: &[SourceFile]) -> Option<Symbol> {
     let (object, _) = text.strip_prefix("def")?.trim_start().split_once('.')?;
     let local = object.starts_with(|c: char| c.is_ascii_lowercase() || c == '_') && object.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
     (local && object != "self").then(|| Symbol::from(object))
+}
+
+/// `left = {}`, `left = given.dup`.
+fn makes_new(e: &Expr) -> bool {
+    let ExprNode::Assign { target: LValue::Var { .. }, value } = &*e.node else { return false };
+    match &*value.node {
+        ExprNode::Hash { .. } | ExprNode::Array { .. } => true,
+        ExprNode::Send { recv: Some(_), method, args, block: None, .. } => matches!(method.as_str(), "dup" | "clone") && args.is_empty(),
+        _ => false,
+    }
 }
 
 fn assigns(e: &Expr, local: &Symbol) -> bool {
@@ -218,7 +256,7 @@ fn misreads_bare(e: &Expr, private: &HashSet<Symbol>, kernel: &HashSet<Symbol>) 
 }
 
 /// Whether every `.name` of the program follows the local, between the two statements, and none is written as a text.
-fn called_only_here(sources: &[SourceFile], object: &str, name: &str, (from, to): (Span, Span)) -> bool {
+fn called_only_here(sources: &[SourceFile], object: &str, name: &str, (from, to): (Span, Span), defs: &[OwnDef]) -> bool {
     let word = |c: char| c.is_alphanumeric() || c == '_';
     sources.iter().enumerate().all(|(index, source)| {
         let text = source.text.as_str();
@@ -233,6 +271,10 @@ fn called_only_here(sources: &[SourceFile], object: &str, name: &str, (from, to)
             };
             let on = &before[before.trim_end_matches(word).len()..];
             here(at) && (on == "self" || on == object)
+                || defs.iter().any(|def| {
+                    let inside = |to: u32| index + 1 == def.at.file.0 as usize && (def.at.start as usize..to as usize).contains(&at);
+                    def.name.as_str() == name && (on == def.object.as_str() && inside(def.to) || on == "self" && inside(def.at.end))
+                })
         })
     })
 }
