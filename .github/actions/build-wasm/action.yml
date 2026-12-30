@@ -16,7 +16,25 @@ runs:
     - uses: Swatinem/rust-cache@v2
       with:
         workspaces: wasm
+    - name: Find the image's libclang for bindgen
+      id: libclang
+      shell: bash
+      run: |
+        # Not apt where the image has one: bindgen loads the library, and the -dev package only adds what compiling against it needs. Its 30 MB took 6 minutes to fetch once (#3562).
+        # Not `ls` of the directories: with none it fails, and under the step's `-e -o pipefail` that ended the step before the install below could run.
+        for dir in $(printf '%s\n' /usr/lib/llvm-*/lib | sort -rV); do
+          # Not libclang-cpp: that is the C++ library, which bindgen does not load.
+          for lib in "$dir"/libclang.so* "$dir"/libclang-[0-9]*.so*; do
+            if [ -e "$lib" ]; then
+              echo "LIBCLANG_PATH=$dir" >> "$GITHUB_ENV"
+              echo "found=true" >> "$GITHUB_OUTPUT"
+              echo "bindgen reads $lib"
+              break 2
+            fi
+          done
+        done
     - name: Install host bindgen dependency
+      if: steps.libclang.outputs.found != 'true'
       shell: bash
       run: '"$GITHUB_WORKSPACE/scripts/ci-apt-install" libclang-dev'
     - name: Cache WASI SDK

@@ -964,7 +964,8 @@ impl<'a> BodyTyper<'a> {
         }
         // `fields_for "loan[cards][0]", card do |f|` on nothing: the stock builder, over the record given, or the one its
         // first argument is.
-        if method.as_str() == "fields_for" && recv_ty.is_none()
+        if method.as_str() == "fields_for"
+            && recv_ty.is_none_or(|ty| matches!(ty, Ty::Class { id, .. } if id.0.as_str() == "ActionView::Base"))
             && let Some(name) = params.first()
         {
             let record = args.get(1).filter(|a| !matches!(&*a.node, ExprNode::Hash { .. })).or(args.first());

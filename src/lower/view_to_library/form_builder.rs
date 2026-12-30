@@ -3720,11 +3720,12 @@ fn emit_fields_for(
     }
     let mut out = child_fields(binding, positional, opts, params, body, ctx)?;
     let Some(param) = params.first().filter(|param| ctx.form_records.iter().any(|outer| outer.form_param == param.as_str())) else { return Some(out) };
-    if out.iter().any(|e| assigns(e, param)) {
+    // From the builder on: the record and the options ahead of it are read on the outer one.
+    if let Some(from) = out.iter().position(|e| assigns(e, param)) {
         let seq = ctx.temp_seq.get();
         ctx.temp_seq.set(seq + 1);
         let own = Symbol::from(format!("{}_builder{seq}", param.as_str()));
-        out.iter_mut().for_each(|e| renamed_var(e, param, &own));
+        out[from..].iter_mut().for_each(|e| renamed_var(e, param, &own));
     }
     Some(out)
 }
@@ -3769,7 +3770,14 @@ fn child_fields(
             false,
         )
     }) };
-    let record_var = Symbol::from(format!("{nested_param_str}_record"));
+    // Numbered inside a block of the same builder name, whose fields read its own record after this one.
+    let record_var = if ctx.form_records.iter().any(|outer| outer.form_param == nested_param_str) {
+        let seq = ctx.temp_seq.get();
+        ctx.temp_seq.set(seq + 1);
+        Symbol::from(format!("{nested_param_str}_record{seq}"))
+    } else {
+        Symbol::from(format!("{nested_param_str}_record"))
+    };
     let mut out = vec![Expr::new(
         Span::synthetic(),
         ExprNode::Assign {
@@ -3978,7 +3986,7 @@ pub(super) fn emit_formless_fields_for(span: Span, args: &[Expr], block: &Expr, 
     // Numbered: a `fields_for` inside this one may name its builder the same.
     let record_var = Symbol::from(format!("{form_param}_record{seq}"));
     let method_var = Symbol::from(format!("{form_param}_method{seq}"));
-    let written = |recordless: bool| {
+    let written = |body: &Expr, recordless: bool| {
         let mut inner = ctx.with_locals([form_param.clone(), record_var.as_str().to_string()]);
         inner.form_records.push(FormBuilderBinding {
             overridden: Default::default(),
@@ -4029,9 +4037,12 @@ pub(super) fn emit_formless_fields_for(span: Span, args: &[Expr], block: &Expr, 
     let mut out = vec![assign(record_var.as_str(), record.map_or_else(|| Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Nil }), grounded))];
     // Rails writes the fields of a nil record without values.
     let fields = if there || record.is_none() {
-        written(record.is_none())
+        written(body, record.is_none())
     } else {
-        written(true).zip(written(false)).map(|(without, with)| vec![Expr::new(Span::synthetic(), ExprNode::If {
+        // A partial's fields are written once, for a record: where nil gets to one, it raises and says why.
+        let mut stopped = body.clone();
+        raise_where_handed(&mut stopped, &form_param);
+        written(&stopped, true).zip(written(body, false)).map(|(without, with)| vec![Expr::new(Span::synthetic(), ExprNode::If {
             cond: send(Some(var(record_var.as_str())), "nil?", vec![], None, false),
             then_branch: super::seq(without),
             else_branch: super::seq(with),
@@ -4288,6 +4299,24 @@ pub(crate) fn hands_names(render: &Expr) -> bool {
         }
     }
     matches!(&*render.node, ExprNode::Send { args, .. } if args.iter().any(named))
+}
+
+/// Each `render` that hands the builder `param` on with its names, as a `raise` in its place.
+fn raise_where_handed(e: &mut Expr, param: &str) {
+    let name = Symbol::from(param);
+    if matches!(&*e.node, ExprNode::Lambda { .. }) && crate::lower::nested_hidden_id::binds(e, &name) {
+        return;
+    }
+    if matches!(&*e.node, ExprNode::Send { recv: None, method, args, .. } if method.as_str() == "render"
+        && hands_names(e)
+        && args.iter().any(|a| mentions_var(a, &name)))
+    {
+        let error = Expr::new(e.span, ExprNode::Const { path: vec![Symbol::from("ArgumentError")] });
+        let why = lit_str("fields_for outside a form: its builder is handed to a partial, which needs a record and got nil".to_string());
+        *e = send(None, "raise", vec![error, why], None, true);
+        return;
+    }
+    e.node.for_each_child_mut(&mut |c| raise_where_handed(c, param));
 }
 
 /// Whether a block hands its builder to a `render` (`render "poll_fields", f: poll_form`).
