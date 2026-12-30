@@ -55,6 +55,28 @@ pub(super) fn lower_before_commit(app: &mut crate::App) {
     }
 }
 
+/// Both need `active_record/connection.rb`, which only the Ruby family and Spinel load: elsewhere a `before_commit` would
+/// never run, and an `around_*` method would skip what it does when the write stops.
+pub(crate) fn refuse_non_ruby(app: &crate::App, target: &str) -> Vec<crate::diagnostic::Diagnostic> {
+    let mut out = Vec::new();
+    for model in &app.models {
+        for method in model.methods() {
+            let what = match method.name.as_str() {
+                "_before_commit" => "before_commit",
+                "_around_exits" => "around callbacks",
+                _ => continue,
+            };
+            out.push(crate::diagnostic::Diagnostic::unsupported(
+                method.body.span,
+                Some(Symbol::from(target)),
+                what,
+                format!("{what} in the body of `{}` run only on the Ruby family and Spinel", model.name.0.as_str()),
+            ));
+        }
+    }
+    out
+}
+
 /// The statements one `before_commit` runs, each under its conditions.
 fn written(expr: &Expr) -> Option<Vec<Expr>> {
     let ExprNode::Send { recv: None, method, args, block, .. } = &*expr.node else { return None };

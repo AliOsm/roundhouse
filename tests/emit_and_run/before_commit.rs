@@ -14,3 +14,14 @@ fn a_form_it_does_not_read_is_reported() {
         assert!(errors.iter().any(|e| e.contains("before_commit")), "{call}: {errors:?}");
     }
 }
+
+#[test]
+fn a_target_without_the_runtime_for_it_reports_it() {
+    let around = "class Card < ApplicationRecord\n  around_save :noted\n\n  def noted\n    yield\n  end\nend\n";
+    for target in [BuildTarget::Typescript, BuildTarget::Rust] {
+        let (_emitted, errors) = app().write("app/models/card.rb", around).emit(target);
+        for what in ["before_commit in the body of `Loan`", "around callbacks in the body of `Card`"] {
+            assert!(errors.iter().any(|e| e.contains(what)), "{what}: {errors:?}");
+        }
+    }
+}
