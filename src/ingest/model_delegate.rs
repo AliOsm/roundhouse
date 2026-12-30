@@ -104,7 +104,6 @@ pub(crate) fn lower_model_delegates(app: &mut crate::App) {
             .iter()
             .filter_map(|target| {
                 let model = models_by_name.get(target)?;
-                let read = crate::lower::model_to_library::schema_without_ignored(model, &app.models, &app.schema);
                 Some((
                     target.clone(),
                     model_zero_argument_surface(
@@ -112,7 +111,7 @@ pub(crate) fn lower_model_delegates(app: &mut crate::App) {
                         &app.models,
                         &models_by_name,
                         &concerns_by_name,
-                        read.as_ref().unwrap_or(&app.schema),
+                        &app.schema,
                         &params_specs,
                         &mut method_cache,
                     ),
@@ -557,8 +556,10 @@ fn model_zero_argument_surface(
     // Use the same synthesized model methods that the emitter will lower;
     // hand-building fields and association accessors here can silently drift
     // from the real model surface as Rails support grows.
+    // Each model by the columns it reads itself: a parent may read one its subclass ignores.
+    let read = crate::lower::model_to_library::schema_without_ignored(model, all_models, schema);
     let model_methods =
-        crate::lower::model_to_library::build_methods(model, all_models, schema, params_specs);
+        crate::lower::model_to_library::build_methods(model, all_models, read.as_ref().unwrap_or(schema), params_specs);
     add_method_definitions(model_methods.iter(), &mut surface);
 
     let mut seen = HashSet::default();
