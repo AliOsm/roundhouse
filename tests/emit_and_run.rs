@@ -1206,6 +1206,10 @@ mod before_action_return;
 mod sti_global_id;
 #[path = "emit_and_run/sti_has_many.rs"]
 mod sti_has_many;
+#[path = "support/sti_repeated_app.rs"]
+mod sti_repeated_app;
+#[path = "emit_and_run/sti_repeated.rs"]
+mod sti_repeated;
 #[path = "support/sti_has_many_app.rs"]
 mod sti_has_many_app;
 #[path = "emit_and_run/select_alias_forms.rs"]
