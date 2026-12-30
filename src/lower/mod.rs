@@ -1307,7 +1307,7 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     if !target.has_runtime_relation() {
         diags.extend(as_json_poro::rooted_resources(app, target));
     }
-    as_json_poro::apply_as_json_synthesis(app, registry);
+    as_json_poro::apply_as_json_synthesis(app, registry, target.has_runtime_relation());
     if !target.has_runtime_relation() {
         diags.extend(as_json_poro::encoded_resources(app, target));
     }
