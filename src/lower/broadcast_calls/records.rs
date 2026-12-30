@@ -568,7 +568,8 @@ impl<'a> Records<'a> {
         let span = e.span;
         let (positional, mut options) = options(args)?;
         let mut take = |name: &str| options.iter().position(|(k, _)| k.as_str() == name).map(|i| options.remove(i).1);
-        let html = match (take("partial"), take("html"), take("locals")) {
+        // `content:` is `html:` as it is given, which a call has one of.
+        let html = match (take("partial"), take("html").or_else(|| take("content")), take("locals")) {
             (Some(partial), None, locals) => {
                 let ExprNode::Lit { value: Literal::Str { value: path } } = &*partial.node else { return None };
                 Some(self.view(path, locals_of(locals)?, call.action == "render", span)?)
@@ -601,7 +602,7 @@ impl<'a> Records<'a> {
                 (Some(target), None) => match literal(&target) {
                     Some(id) => lit_str(&crate::lower::view_to_library::html_escape_fold(&id), span),
                     None if matches!(&*target.node, ExprNode::StringInterp { .. }) || matches!(target.ty, Some(Ty::Str)) => escaped(target, span),
-                    None => return None,
+                    None => self.element(&target, span)?,
                 },
                 (None, Some(targets)) => {
                     attributes.push_str(&format!(" targets=\"{}\"", crate::lower::view_to_library::html_escape_fold(&literal(&targets)?)));
@@ -696,6 +697,21 @@ impl<'a> Records<'a> {
             return element_id(named, &value, None, span);
         }
         Some(escaped(text(value)?, span))
+    }
+
+    /// The element a record names, or a record and a prefix: not one that may be nil, for which turbo-rails writes no target.
+    fn element(&self, target: &Expr, span: Span) -> Option<Expr> {
+        let (of, prefix) = match &*target.node {
+            ExprNode::Array { elements, .. } => match elements.as_slice() {
+                [of] => (of, None),
+                [of, prefix] => (of, Some(literal(prefix)?)),
+                _ => return None,
+            },
+            _ => (target, None),
+        };
+        // One of no known type, by the model it is named after: another answers no id of an element, and Ruby raises.
+        let model = self.model_of(of).filter(|_| matches!(of.ty, Some(Ty::Class { .. }))).or_else(|| self.named_after(of).filter(|m| !m.rowless))?;
+        element_id(model, of, prefix.as_deref(), span)
     }
 
     fn named_record<'m>(&'m self, e: &Expr, model: &'m Kind<'a>, record: &Expr) -> Option<&'m Kind<'a>> {
