@@ -3678,6 +3678,7 @@ class Copied
   def same(a, b); x = a; y = b; x == y; end
   def different(a, b); x = a; x != b; end
   def indexed(a, b); x = a[0]; y = b[0]; x == y; end
+  def shadow(items, b, plain); x = plain[0]; items.map { |x| x == b }; end
 end
 class Saved
   def left(items, b); a = items[0]; a == b; end
@@ -3729,10 +3730,11 @@ class Peers[A < String, B, C < String, D < Object, E < String, F < String, G < S
   def optional: (Array[E?] a, Array[F?] b) -> bool
   def forwarded: (Mixed[Array[G?], Array[H?]] cmp, Array[G?] a, Array[H?] b) -> bool
 end
-class Copied[L < String, R < String, A < String, B < String, X < String, Y < String]
+class Copied[L < String, R < String, A < String, B < String, X < String, Y < String, U < String, V < String]
   def same: (L? a, R? b) -> bool
   def different: (A? a, B? b) -> bool
   def indexed: (Array[X?] a, Array[Y?] b) -> bool
+  def shadow: (Array[U?] items, V? b, Array[U] plain) -> Array[bool]
 end
 class Saved[A < String, B < String, C < String, D < String, E < String, F < String]
   def left: (Array[A] items, B b) -> bool
@@ -3798,7 +3800,8 @@ fn main() {
     assert!(peers.optional(vec![None, Some("a".into())], vec![None, Some("a".into())]));
     assert!(!peers.optional(vec![None], vec![Some("a".into())]));
     assert!(peers.forwarded(Mixed::default(), vec![None], vec![None]));
-    let copied = Copied::<String, String, String, String, String, String>::default();
+    let copied = Copied::<String, String, String, String, String, String, String, String>::default();
+    assert_eq!(copied.shadow(vec![None, Some("a".into())], None, vec!["x".into()]), vec![true, false]);
     assert!(copied.same(None, None));
     assert!(copied.same(Some("a".into()), Some("a".into())));
     assert!(!copied.same(Some("a".into()), None));
