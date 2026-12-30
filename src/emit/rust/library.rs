@@ -767,7 +767,7 @@ pub(super) fn generic_bounds<'a>(
     enum Position { Tail, Inferred, Contextual }
     fn collect_types<'a>(
         e: &'a Expr, types: &mut Vec<&'a Ty>, ret: Option<&Ty>, position: Position,
-        params: &[crate::dialect::Param],
+        indexed: &mut crate::det::HashMap<&'a str, bool>,
         defaults: &mut ParamSet, json: &mut JsonBounds, methods: &super::GlobalMethodsMap,
     ) {
         let tail = matches!(position, Position::Tail);
@@ -784,22 +784,27 @@ pub(super) fn generic_bounds<'a>(
         {
             storage_bounds(e, storage, json);
         }
+        // Rust indexing omits the out-of-bounds nil arm. Only remove that
+        // arm for actual index reads and locals initialized from them.
+        let from_index = |value: &Expr| match &*value.node {
+            ExprNode::Var { name, .. } => indexed.get(name.as_str()) == Some(&true),
+            _ => super::expr::is_array_index_read(value),
+        };
         // A nullable conversion formats the contained value. A direct
         // interpolation uses Rust's Display, which also supplies ToString.
         let bounded = |value: &Expr| value.ty.as_ref().and_then(super::expr::util::bounded_class_param);
         match &*e.node {
+            ExprNode::Assign { target: LValue::Var { name, .. }, value } => {
+                let read = from_index(value);
+                // As in emit_assign, the first binding fixes the Rust storage.
+                indexed.entry(name.as_str()).or_insert(read);
+            }
             ExprNode::Send { recv: Some(recv), method, args, .. } => match method.as_str() {
                 "to_s" => json.to_string_params.extend(bounded(recv)),
                 "==" | "!=" if args.len() == 1 && !super::expr::is_nil_test(method.as_str(), args) => {
-                    // Array reads carry an extra nil arm even after assignment
-                    // to a local. Declared parameters retain their real options.
                     let operand = |value: &'a Expr| {
                         let ty = value.ty.as_ref()?;
-                        Some(match &*value.node {
-                            ExprNode::Var { name, .. } if !params.iter().any(|p| p.name == *name) => ty.peel_nilable(),
-                            ExprNode::Send { .. } if super::expr::is_array_index_read(value) => ty.peel_nilable(),
-                            _ => ty,
-                        })
+                        Some(if from_index(value) { ty.peel_nilable() } else { ty })
                     };
                     if let (Some(lhs), Some(rhs)) = (operand(recv), operand(&args[0])) {
                         json.require_equality(lhs, rhs, None);
@@ -883,7 +888,13 @@ pub(super) fn generic_bounds<'a>(
                 _ if collection || contextual.iter().any(|arg| std::ptr::eq(*arg, c)) => Position::Contextual,
                 _ => Position::Inferred,
             };
-            collect_types(c, types, ret, child, params, defaults, json, methods)
+            if let ExprNode::Lambda { params, .. } = &*e.node {
+                let mut inner = indexed.clone();
+                for param in params { inner.remove(param.as_str()); }
+                collect_types(c, types, ret, child, &mut inner, defaults, json, methods);
+            } else {
+                collect_types(c, types, ret, child, indexed, defaults, json, methods);
+            }
         });
     }
     let mut defaults = ParamSet::default();
@@ -905,7 +916,7 @@ pub(super) fn generic_bounds<'a>(
                 types.extend(method.signature.as_ref());
             }
             let ret = super::method::effective_return_ty(method);
-            collect_types(&method.body, &mut types, ret.as_ref(), Position::Tail, &method.params, &mut defaults, &mut json, methods);
+            collect_types(&method.body, &mut types, ret.as_ref(), Position::Tail, &mut Default::default(), &mut defaults, &mut json, methods);
         }
         (*class, types)
     }).collect();
