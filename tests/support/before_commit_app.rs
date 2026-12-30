@@ -21,6 +21,7 @@ const SCHEMA: &str = r##"ActiveRecord::Schema.define(version: 1) do
   create_table "loans" do |t|
     t.string "name"
     t.integer "pages"
+    t.string "kind"
   end
 
   create_table "cards" do |t|
@@ -33,6 +34,7 @@ const LOAN: &str = r##"class Loan < ApplicationRecord
   before_commit :settle, if: :open?
   before_commit { Note.write("second #{pages.inspect}") }
   before_commit :first_time, on: :create, unless: -> { name.empty? }, if: -> { !name.nil? }
+  before_commit(if: :kind) { Note.write("kind #{kind}") }
   before_commit(on: [:update, :destroy], unless: -> { name == "quiet" }) { Note.write("later") }
   after_commit { Note.write("committed") }
 
@@ -111,6 +113,11 @@ class LoanTest < ActiveSupport::TestCase
   test "an if: is asked ahead of an unless:" do
     Loan.create!(pages: 1)
     assert_equal ["settle ", "second 1", "committed"], Note.take
+  end
+
+  test "an attribute named as the event might be" do
+    Loan.create!(name: "off", kind: "short")
+    assert_equal ["second nil", "first time", "kind short", "committed"], Note.take
   end
 
   test "what one of them writes" do

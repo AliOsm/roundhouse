@@ -220,7 +220,7 @@ pub(super) fn needs_its_scope(body: &Expr) -> bool {
     }
     let mut own = Vec::new();
     locals_assigned(body, &mut own);
-    leaves(body) || jumps(body) || !own.is_empty()
+    leaves(body) || jumps(body) || binds_otherwise(body) || !own.is_empty()
 }
 
 /// Whether it asks for the block Rails gives the method, which neither half has.

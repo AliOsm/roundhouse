@@ -2,23 +2,38 @@
 //! ahead of the outermost COMMIT for each record the transaction wrote (`Base._run_before_commits_from`). `kind` is 0 for
 //! a create, 1 for an update and 2 for a destroy, as for the commit callbacks.
 //!
-//! Left as written, and reported: a block with a parameter, a local, a `return` or a `next`, and any option but `if:`, `unless:` and `on:`.
+//! Left as written, and reported: a block with a parameter, a local, a `return` or a `next`, and any option but `if:`, `unless:` and `on:`;
+//! and a method the model or a parent of its has registered already, which Rails moves to the later place.
 
 use super::around_callbacks::{all_of, every, needs_its_scope};
 use crate::dialect::{AccessorKind, MethodDef, MethodReceiver, MethodVisibility, ModelBodyItem, Param};
 use crate::effect::EffectSet;
 use crate::expr::{BoolOpKind, Expr, ExprNode, Literal};
-use crate::ident::{Symbol, VarId};
+use crate::ident::{ClassId, Symbol, VarId};
 use crate::span::Span;
 
-const KIND: &str = "kind";
+// Not `kind`: the bodies are the app's, and may read an attribute of that name.
+const KIND: &str = "__before_commit_kind";
 
 pub(super) fn lower_before_commit(app: &mut crate::App) {
+    let named: Vec<(ClassId, Option<ClassId>, Vec<Symbol>)> =
+        app.models.iter().map(|model| (model.name.clone(), model.parent.clone(), model.body.iter().flat_map(registered).collect())).collect();
     for model in &mut app.models {
+        // Bounded: a class written as its own ancestor would never end.
+        let of = |class: &ClassId| named.iter().find(|(name, ..)| name == class);
+        let above: Vec<&Symbol> = std::iter::successors(model.parent.as_ref().and_then(of), |(_, parent, _)| parent.as_ref().and_then(of))
+            .take(64)
+            .flat_map(|(.., methods)| methods)
+            .collect();
+        let own = of(&model.name).map(|(.., methods)| methods.clone()).unwrap_or_default();
+        let twice = |method: &Symbol| above.contains(&method) || own.iter().filter(|other| *other == method).count() > 1;
         let mut calls = Vec::new();
         let mut at = None;
         model.body.retain(|item| {
             let ModelBodyItem::Unknown { expr, .. } = item else { return true };
+            if registered(item).iter().any(twice) {
+                return true;
+            }
             let Some(mut statements) = written(expr) else { return true };
             at.get_or_insert(expr.span);
             calls.append(&mut statements);
@@ -75,6 +90,19 @@ pub(crate) fn refuse_non_ruby(app: &crate::App, target: &str) -> Vec<crate::diag
         }
     }
     out
+}
+
+/// The methods a `before_commit` names.
+fn registered(item: &ModelBodyItem) -> Vec<Symbol> {
+    let ModelBodyItem::Unknown { expr, .. } = item else { return Vec::new() };
+    let ExprNode::Send { recv: None, method, args, .. } = &*expr.node else { return Vec::new() };
+    if method.as_str() != "before_commit" {
+        return Vec::new();
+    }
+    args.iter().filter_map(|arg| match &*arg.node {
+        ExprNode::Lit { value: Literal::Sym { value } } => Some(value.clone()),
+        _ => None,
+    }).collect()
 }
 
 /// The statements one `before_commit` runs, each under its conditions.

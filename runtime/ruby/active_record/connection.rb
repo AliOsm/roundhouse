@@ -3504,6 +3504,8 @@ module ActiveRecord
     # share this `Db` walk; only the callback kind differs.
     def _enlist_or_run(kind)
       if Db._txn_depth == 0
+        # Beneath a transaction the app opened on the raw connection, whose COMMIT is not seen here.
+        _halted_by_abort { _before_commit(kind) } if _before_commits?
         _run_commit_callbacks(kind)
       else
         Db._txn_records << ActiveRecord::EnlistedRecord.new(self, kind)
