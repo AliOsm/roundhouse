@@ -335,6 +335,17 @@ fn method_params_lookup(receiver: &str, method: &str, class_side: bool) -> Optio
 /// finds `ActionControllerBase.render`). `None` if unregistered.
 fn call_receiver_ty(recv: Option<&Expr>) -> Option<&crate::Ty> {
     let ty = recv?.ty.as_ref()?;
+    // A conditional rebind can join Box and Box<Integer>. They still
+    // dispatch to the same writer. Use the raw arm for input inference
+    // only when every alternative has the same generic owner.
+    if let crate::Ty::Union { variants } = ty
+        && let Some(raw @ crate::Ty::Class { id, .. }) = variants.iter().find(|t|
+            matches!(t, crate::Ty::Class { args, .. } if args.is_empty()))
+        && class_arity(&type_name(id.0.as_str())).is_some()
+        && variants.iter().all(|t| matches!(t, crate::Ty::Class { id: other, .. } if other == id))
+    {
+        return Some(raw);
+    }
     // A raw local filled with ||= can still have a nullable IR type
     // after Kotlin has smart-cast it to its non-null class.
     if let class @ crate::Ty::Class { id, args } = ty.peel_nilable()
@@ -1787,6 +1798,11 @@ fn emit_assign(target: &LValue, value: &Expr) -> String {
                 if let Some(crate::Ty::Class { id, .. }) = &value.ty {
                     if is_var && rebound {
                         let raw = crate::Ty::Class { id: id.clone(), args: Default::default() };
+                        // In `x = x` the RHS still denotes the parameter.
+                        // A separate declaration would shadow it before the read.
+                        if is_param(name.as_str()) {
+                            return format!("val `{n} initial` = {val}\nvar {n}: {}\n{n} = `{n} initial`", kotlin_ty(&raw));
+                        }
                         return format!("var {n}: {}\n{n} = {val}", kotlin_ty(&raw));
                     }
                     if let Some(t) = projected {
@@ -2949,7 +2965,11 @@ pub(super) fn parameter_ty(
         fn record(&mut self, ty: Ty, invariant: bool) {
             self.invariant |= invariant;
             self.ty = Some(match self.ty.take() {
-                Some(previous) if previous != ty => Ty::Untyped,
+                Some(previous) if previous == ty => previous,
+                Some(previous) if matches!(ty, Ty::Nil) || matches!(previous, Ty::Nil)
+                    || previous.peel_nilable() == ty.peel_nilable() =>
+                    crate::analyze::union_of(previous, ty),
+                Some(_) => Ty::Untyped,
                 _ => ty,
             });
         }
@@ -2963,6 +2983,24 @@ pub(super) fn parameter_ty(
                 is_alias(then_branch, aliases) || is_alias(else_branch, aliases),
             ExprNode::Case { arms, .. } => arms.iter().any(|arm| is_alias(&arm.body, aliases)),
             ExprNode::Seq { exprs } => exprs.last().is_some_and(|last| is_alias(last, aliases)),
+            _ => false,
+        }
+    }
+
+    // Kotlin infers a fresh literal against the captured input of
+    // Store<in T>. An existing mutable collection needs the exact T.
+    fn fresh_collection(formal: &Ty, arg: &Expr) -> bool {
+        if !formal.contains_class_param() || matches!(formal.peel_nilable(), Ty::TypeParam { .. }) {
+            return true;
+        }
+        match (&*arg.node, formal.peel_nilable()) {
+            (ExprNode::Array { elements, .. }, Ty::Array { elem }) =>
+                elements.iter().all(|e| fresh_collection(elem, e)),
+            (ExprNode::Hash { entries, .. }, Ty::Hash { key, value }) =>
+                entries.iter().all(|(k, v)| fresh_collection(key, k) && fresh_collection(value, v)),
+            (ExprNode::If { then_branch, else_branch, .. }, _) =>
+                fresh_collection(formal, then_branch) && fresh_collection(formal, else_branch),
+            (ExprNode::Seq { exprs }, _) => exprs.last().is_some_and(|last| fresh_collection(formal, last)),
             _ => false,
         }
     }
@@ -3112,8 +3150,7 @@ pub(super) fn parameter_ty(
                 } else if matches!(formal.peel_nilable(), Ty::Array { .. } | Ty::Hash { .. })
                     && let Some(binder) = formal.class_binder(id)
                 {
-                    // MutableList<T> and MutableMap<K, T> require an exact T:
-                    // a projected Box<in Long> cannot accept a MutableList<Long>.
+                    let invariant = !fresh_collection(&formal, arg);
                     let mut slots = vec![None; binder.names.len()];
                     if let Some(sites) = scope.sites && !arg.span.is_synthetic() {
                         sites.borrow_mut().insert(arg.span);
@@ -3121,7 +3158,7 @@ pub(super) fn parameter_ty(
                     bind_collection(&formal, id, arg, &mut slots);
                     for (input, slot) in inputs.iter_mut().zip(slots) {
                         if let Some(ty) = slot {
-                            input.record(scope.bind(&ty), true);
+                            input.record(scope.bind(&ty), invariant);
                         }
                     }
                 }
@@ -3144,7 +3181,7 @@ pub(super) fn parameter_ty(
     let mut aliases = [name.clone()].into_iter().collect();
     scan(&method.body, &mut aliases, id, &scope, &mut inputs, &mut HashSet::default());
     let params = inputs.iter().map(|input| match &input.ty {
-        Some(ty) if input.invariant => storage_ty(ty),
+        Some(ty) if input.invariant || matches!(ty, Ty::Untyped) => storage_ty(ty),
         Some(ty) => format!("in {}", storage_ty(ty)),
         None => "*".to_string(),
     }).collect::<Vec<_>>();

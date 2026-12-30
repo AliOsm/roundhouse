@@ -285,6 +285,61 @@ pub(crate) fn emits_generic_class(app: &crate::App, class: &LibraryClass) -> boo
         && app.library_classes.iter().any(|c| !c.is_module && c.name == class.name && binds(c)))
 }
 
+/// Keep the initialized field outside the branch scope. Both typed
+/// targets need a single binding, including when the argument names
+/// differ from the field. Only fold exhaustive, single-write arms.
+fn normalize_generic_init(e: &mut Expr, class: &LibraryClass) {
+    use crate::expr::{LValue, Pattern};
+    fn field(e: &Expr) -> Option<&Symbol> {
+        match &*e.node {
+            ExprNode::Assign { target: LValue::Ivar { name }, .. } => Some(name),
+            _ => None,
+        }
+    }
+    fn unwrap_write(e: &mut Expr) {
+        if let ExprNode::Assign { value, .. } = &*e.node { *e = value.clone(); }
+    }
+    let name = match &mut *e.node {
+        ExprNode::Seq { exprs } => {
+            for stmt in exprs { normalize_generic_init(stmt, class); }
+            return;
+        }
+        ExprNode::If { then_branch, else_branch, .. } => {
+            normalize_generic_init(then_branch, class);
+            normalize_generic_init(else_branch, class);
+            let Some(name) = field(then_branch).cloned() else { return };
+            if field(else_branch) != Some(&name) { return; }
+            unwrap_write(then_branch);
+            unwrap_write(else_branch);
+            name
+        }
+        ExprNode::Case { arms, .. } => {
+            for arm in arms.iter_mut() { normalize_generic_init(&mut arm.body, class); }
+            let Some(name) = arms.first().and_then(|arm| field(&arm.body)).cloned() else { return };
+            if !arms.iter().any(|a| a.guard.is_none() && matches!(a.pattern, Pattern::Wildcard | Pattern::Bind { .. }))
+                || !arms.iter().all(|a| field(&a.body) == Some(&name)) { return; }
+            for arm in arms { unwrap_write(&mut arm.body); }
+            name
+        }
+        // A trivial Ruby setter is exactly a field initialization.
+        // Leave validation, callbacks and other stateful helpers intact.
+        ExprNode::Send { recv: Some(r), method, args, block: None, .. }
+            if matches!(&*r.node, ExprNode::SelfRef) && args.len() == 1
+                && method.as_str().strip_suffix('=').is_some_and(|s| s.ends_with(|c: char| c.is_alphanumeric() || c == '_')) =>
+        {
+            let Some(writer) = class.methods().find(|m| m.receiver == MethodReceiver::Instance && m.name == *method) else { return };
+            let [param] = writer.params.as_slice() else { return };
+            let ExprNode::Assign { target: LValue::Ivar { name }, value } = &*writer.body.node else { return };
+            if !matches!(&*value.node, ExprNode::Var { name, .. } if *name == param.name) { return; }
+            let name = name.clone();
+            *e = args[0].clone();
+            name
+        }
+        _ => return,
+    };
+    e.node = Box::new(ExprNode::Assign { target: LValue::Ivar { name }, value: e.clone() });
+}
+
 impl LibraryClass {
     /// Keep RBS `instance` late-bound during analysis. For a factory whose
     /// only exit is new(...), use the constructor's inferred arguments in
@@ -342,6 +397,11 @@ impl LibraryClass {
             found
         }
         let mut class = self.resolve_factories(&|_| false);
+        if generic && let Some(index) = self.methods().position(|m|
+            m.receiver == MethodReceiver::Instance && m.name.as_str() == "initialize")
+        {
+            normalize_generic_init(&mut class.to_mut().method_at_mut(index).body, self);
+        }
         // Keep the destination type on a generic lookup or literal passed
         // through a final local. Preserve earlier statements and their effects.
         for (index, method) in self.methods().enumerate() {

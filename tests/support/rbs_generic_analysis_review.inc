@@ -200,13 +200,14 @@ fn dual_rbs_scopes_match_separate_declarations() {
         parse_signatures_on(dual, Some(Instance)).unwrap(),
         parse_signatures_on(&instance, Some(Instance)).unwrap()
     );
-    for error in [
-        parse_signatures_on(dual, Some(Class)).unwrap_err(),
-        parse_app_signatures(dual).unwrap_err(),
-        parse_signatures(dual).unwrap_err(),
-    ] {
-        assert!(error.contains("SelfType"), "{error}");
-    }
+    assert_eq!(parse_app_signatures(dual).unwrap(), parse_app_signatures(&instance).unwrap());
+    assert_eq!(parse_signatures(dual).unwrap().methods, parse_signatures(&instance).unwrap().methods);
+    let singleton = dual.replace("self?.", "self.").replace("[self]", "[untyped]");
+    assert_eq!(parse_signatures_on(dual, Some(Class)).unwrap(), parse_app_signatures(&singleton).unwrap());
+    assert!(parse_app_signatures(&dual.replace("self?.", "self.")).unwrap_err().contains("SelfType"));
+    let ruby = b"class Box\n def item; self; end\n def label; \"ok\"; end\nend";
+    let sig = "class Box\n def self?.item: () -> self\n def label: () -> String\nend";
+    parse_library_with_rbs(ruby, sig, "dual.rb").unwrap();
 
     let dual = "class Box[T]\n def self?.item: (T x) -> Array[T]\nend\n";
     for (side, prefix) in [(Instance, ""), (Class, "self.")] {

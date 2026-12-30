@@ -1028,6 +1028,14 @@ fn emit_expr_inner(e: &Expr) -> String {
         ExprNode::Send { recv, method, args, block, .. } => {
             if is_nil_test(method.as_str(), args) && let Some(r) = recv {
                 let predicate = if method.as_str() == "!=" { "is_some" } else { "is_none" };
+                // Render a nullable generic sequence once. Speculative
+                // dispatch would consume its local declaration before
+                // emitting the actual test.
+                if matches!(&*r.node, ExprNode::Seq { .. })
+                    && r.ty.as_ref().is_some_and(|t| util::is_option_ty(t) && t.contains_class_param())
+                {
+                    return format!("{{ {} }}.{predicate}()", with_declared_vars_scope(|| emit_expr(r)));
+                }
                 // Comparing an Option<T> with None would require T: PartialEq.
                 if method.as_str() != "nil?" && let ExprNode::Ivar { name } = &*r.node
                     && let Some(ty) = ivar_field_ty(name.as_str())

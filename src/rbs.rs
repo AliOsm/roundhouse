@@ -587,7 +587,7 @@ fn collect_class_ivars<'a, I: Iterator<Item = Node<'a>>>(
         method_vars: &[],
         scope: Some(class_name),
         self_is_instance: true,
-        dual_instance: false,
+        dual: false,
         aliases,
     };
     for member in members {
@@ -713,9 +713,8 @@ fn collect_members<'a, I: Iterator<Item = Node<'a>>>(
                 if method_is_abstract(&method) {
                     out.abstract_methods.insert(name.clone());
                 }
-                // Keep one entry per declaration in the flat API. A dual
-                // signature has to be readable on the singleton side too.
-                let receiver = method_receivers(method.kind())[0];
+                // The flat API keeps the instance contract for dual declarations.
+                let receiver = *method_receivers(method.kind()).last().unwrap();
                 let ty = method_signature_ty(binder.as_ref(), &method, receiver, scope, aliases)?;
                 out.methods.push((name, ty));
             }
@@ -774,7 +773,7 @@ fn method_signature_ty(
         scope,
         aliases,
         self_is_instance: receiver == MethodReceiver::Instance,
-        dual_instance: receiver == MethodReceiver::Instance && matches!(method.kind(), MethodDefinitionKind::SingletonInstance),
+        dual: matches!(method.kind(), MethodDefinitionKind::SingletonInstance),
     };
     let mut overloads = method.overloads().iter();
     let first = overloads
@@ -1149,7 +1148,7 @@ struct TyCtx<'a> {
     method_vars: &'a [Symbol],
     scope: Option<&'a str>,
     self_is_instance: bool,
-    dual_instance: bool,
+    dual: bool,
     /// The `type name = ...` aliases visible here, already read to `Ty`.
     aliases: &'a AliasTable,
 }
@@ -1210,7 +1209,7 @@ fn ty_from_node(node: &Node<'_>, ctx: TyCtx<'_>) -> Result<Ty, String> {
         Node::ClassInstanceType(class_type) => {
             // ruby-rbs resets class variables for both `self.` and `self?.`.
             // Recover a bare T only for the instance half of the latter.
-            if ctx.dual_instance && let Some(binder) = ctx.binder
+            if ctx.dual && ctx.self_is_instance && let Some(binder) = ctx.binder
                 && class_type.args().iter().next().is_none()
                 && !class_type.name().namespace().absolute()
                 && class_type.name().namespace().path().iter().next().is_none()
@@ -1313,6 +1312,10 @@ fn ty_from_node(node: &Node<'_>, ctx: TyCtx<'_>) -> Result<Ty, String> {
         // spell — that falls through to the error below and stays an
         // honestly unread signature rather than a wrong one.
         Node::SelfType(_) if ctx.self_is_instance => Ok(Ty::SelfInstance),
+        // A dual declaration also has a usable instance half. Preserve
+        // it and its siblings without claiming that the singleton's
+        // class object is an instance. Plain singleton self still errors.
+        Node::SelfType(_) if ctx.dual => Ok(Ty::Untyped),
         // `type path = Array[String | Integer]` names a type, and a
         // signature below it says `(path)`. Sorbet's RBS comments
         // declare them in a class body (`#: type object_type = ::User`),
@@ -1426,7 +1429,7 @@ pub(crate) fn resolve_aliases(members: &[Node<'_>], scope: Option<&str>, outer: 
     while !pending.is_empty() {
         let before = pending.len();
         pending.retain(|(name, node)| {
-            let ctx = TyCtx { binder: None, method_vars: &[], scope, self_is_instance: true, dual_instance: false, aliases: &table };
+            let ctx = TyCtx { binder: None, method_vars: &[], scope, self_is_instance: true, dual: false, aliases: &table };
             match ty_from_node(node, ctx) {
                 Ok(ty) => {
                     table.insert(name.clone(), ty);

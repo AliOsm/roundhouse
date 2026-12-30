@@ -166,9 +166,20 @@ class Store
   def put(value); @item = value; end
   def put_rows(values); @rows = values; end
   def put_index(values); @index = values; end
+  def replace(values); @rows = values; @item; end
   def put_optional(values); @optional = values; end
 end
+class Grid
+  def initialize(rows, groups); @rows = rows; @groups = groups; end
+  def put(rows, groups); @rows = rows; @groups = groups; end
+end
 class Writes
+  def nested(grid, row); grid.put([row], {"k" => row}); end
+  def fresh(grid); grid.put([[42]], {"k" => [42]}); end
+  def read(box); box.replace([42]); end
+  def shadow_param(box, other); box=box; box.put(41); box=other; box.put(42); end
+  def route(box, other, flag); target=box; target=other if flag; target.put(42); end
+  def nullable(box); box.put(nil); box.put(42); end
   def via_alias(box); first = box; target = first; target.put(42); end
   def fallback(box); target = nil; target ||= box; target.put(42); end
   def sequence(box); (target = box; target).put(42); end
@@ -239,9 +250,22 @@ class Store[T]
   def put: (T value) -> void
   def put_rows: (Array[T] values) -> void
   def put_index: (Hash[String, T] values) -> void
+  def replace: (Array[T] values) -> T
   def put_optional: (Array[T?] values) -> void
 end
+class Grid[T]
+  @rows: Array[Array[T]]
+  @groups: Hash[String, Array[T]]
+  def initialize: (Array[Array[T]] rows, Hash[String, Array[T]] groups) -> void
+  def put: (Array[Array[T]] rows, Hash[String, Array[T]] groups) -> void
+end
 class Writes
+  def nested: (Grid grid, Array[Integer] row) -> void
+  def fresh: (Grid grid) -> void
+  def read: (Store box) -> untyped
+  def shadow_param: (Store box, Store[Integer] other) -> void
+  def route: (Store box, Store[Integer] other, bool flag) -> void
+  def nullable: (Store box) -> void
   def via_alias: (Store box) -> void
   def fallback: (Store box) -> void
   def sequence: (Store box) -> void
@@ -283,12 +307,12 @@ fn kotlin_raw_write_tracks_aliases_and_invariant_collection_inputs() {
     assert!(kt.contains("fun viaAlias(box: Store<in Long>)"), "{kt}");
     assert!(kt.contains("fun rebound(box: Store<*>, other: Store<in Long>)"), "{kt}");
     assert!(kt.contains("fun shadow(box: Store<in Long>, others: MutableList<Store<String>>)"), "{kt}");
-    assert!(kt.contains("fun literals(box: Store<Long>)"), "{kt}");
+    assert!(kt.contains("fun literals(box: Store<in Long>)"), "{kt}");
     assert!(kt.contains("fun variables(box: Store<Long>,"), "{kt}");
-    assert!(kt.contains("fun reset(box: Store<Long>)"), "{kt}");
+    assert!(kt.contains("fun reset(box: Store<in Long>)"), "{kt}");
     assert!(kt.contains("fun mixed(box: Store<Any?>)"), "{kt}");
     assert!(kt.contains("fun mixedRows(box: Store<Any?>, rows: MutableList<Long>)"), "{kt}");
-    assert!(kt.contains("fun conditional(box: Store<Long>,"), "{kt}");
+    assert!(kt.contains("fun conditional(box: Store<in Long>,"), "{kt}");
     assert!(kt.contains("fun optional(box: Store<Long>,"), "{kt}");
 }
 
@@ -310,8 +334,18 @@ fn kotlin_generic_truth_and_writes_run() {
     kt.push_str(&kotlin_generic_truth_and_writes());
     kt.push_str(&kotlin_standalone_writer());
     kt.push_str(&kotlin_collection_writers());
+    kt.push_str(&kotlin::emit_library_classes(&generic_initializers()).unwrap());
     kt.push_str(r#"
 fun main() {
+    for (flag in listOf(true,false)) {
+        val expected = if (flag) 1L else 42L
+        check(ByIf(1L,42L,flag).value() == expected)
+        check(ByCase(1L,42L,flag).value() == expected)
+        check(ByBranch(1L,42L,flag).value() == expected)
+        check(ByElsif(1L,42L,flag).value() == expected)
+        check(ByExpr(1L,42L,flag).value() == expected)
+        check(BySetter(1L,42L,flag).value() == 1L)
+    }
     val receiver = Standalone(0L)
     Standalone("x").forward(receiver)
     check(receiver.item == 42L)
@@ -326,16 +360,25 @@ fun main() {
     store.put(0L)
     writes.shadow(store, mutableListOf(text))
     check(text.item == "ok" && store.item == 42L)
+    check(writes.read(Store<Any?>("old", mutableListOf(), mutableMapOf())) == "old")
+    check(writes.read(Store<Long?>(null, mutableListOf(), mutableMapOf())) == null)
     writes.literals(store)
     check(store.rows == listOf(42L) && store.index["n"] == 42L)
     val rows = mutableListOf(7L)
     val index = mutableMapOf("n" to 7L)
+    val grid = Grid<Long>(mutableListOf(), mutableMapOf())
+    writes.nested(grid, rows)
+    check(grid.rows[0] === rows && grid.groups["k"] === rows)
+    val wideGrid = Grid<Any?>(mutableListOf(), mutableMapOf())
+    writes.fresh(wideGrid)
+    check(wideGrid.rows[0] == listOf(42L) && wideGrid.groups["k"] == listOf(42L))
     writes.variables(store, rows, index)
     check(store.rows === rows && store.index === index)
     writes.optional(store, rows)
     check(store.optional === rows)
     writes.clear(store)
     check(store.rows.isEmpty())
+    store.put(0L)
     writes.fallback(store)
     check(store.item == 42L)
     store.put(0L)
@@ -354,7 +397,11 @@ fun main() {
     check(mixed.rows === rows && mixed.item == "a")
     writes.branchRows(mixed, text, rows, true)
     check(text.item == "ok")
+    store.put(0L)
+    mixed.put(0L)
+    mixed.putRows(mutableListOf())
     writes.switchRows(mixed, store, rows)
+    check(mixed.item == "ok")
     check(mixed.rows === rows && store.item == 42L)
     writes.mixed(mixed)
     check(mixed.item == 42L && mixed.rows.single() == "ok")
@@ -372,8 +419,30 @@ fun main() {
     writes.switch(store, text)
     check(store.item == 42L && text.item == "ok")
     val other = Store(0L, mutableListOf<Long>(), mutableMapOf<String, Long>())
-    writes.chooseSwitch(store, other, text, true)
-    check(store.item == 42L && text.item == "ok")
+    for (flag in listOf(true, false)) {
+        store.put(0L)
+        other.put(0L)
+        text.put("x")
+        writes.chooseSwitch(store, other, text, flag)
+        check(text.item == "ok")
+        check(store.item == (if (flag) 42L else 0L))
+        check(other.item == (if (flag) 0L else 42L))
+        store.put(0L)
+        other.put(0L)
+        writes.route(store, other, flag)
+        check(store.item == (if (flag) 0L else 42L))
+        check(other.item == (if (flag) 42L else 0L))
+    }
+    writes.shadowParam(store, other)
+    check(store.item == 41L && other.item == 42L)
+    val nullable = Store<Long?>(null, mutableListOf(), mutableMapOf())
+    writes.nullable(nullable)
+    check(nullable.item == 42L)
+    writes.literals(nullable)
+    check(nullable.rows.single() == 42L && nullable.index["n"] == 42L)
+    writes.literals(mixed)
+    check(mixed.rows.single() == 42L && mixed.index["n"] == 42L)
+    other.put(0L)
     writes.choose(store, other, false)
     check(other.item == 42L)
     store.put(0L)

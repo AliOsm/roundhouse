@@ -210,7 +210,7 @@ pub(super) fn try_recv_typed_method(
                     // Let the ordinary typed send substitute the receiver's
                     // parameters before rendering a user-defined index call.
                     if !matches!(&*r.node, ExprNode::Const { .. })
-                        && super::registered_receiver(r, method).is_some()
+                        && super::registered_receiver(r, method, args).is_some()
                     {
                         return None;
                     }

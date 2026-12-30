@@ -250,6 +250,9 @@ pub(crate) fn coerce_arg_for_param_ty(arg: &Expr, param_ty: &crate::ty::Ty) -> S
         constructor.ty = Some(Ty::Class { id: id.clone(), args: vec![Ty::Untyped; info.arity].into() });
         return emit_expr(&constructor);
     }
+    if value_slot(param_ty) && arg.ty.as_ref().is_some_and(Ty::contains_class_param) {
+        return into_value(arg, &emit_expr);
+    }
     // Bare `nil` into an Untyped/Value param is JSON null, not
     // `Option::None` (AssociationReflection.new(name, nil) — #832).
     if matches!(&*arg.node, ExprNode::Lit { value: Literal::Nil })

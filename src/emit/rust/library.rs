@@ -727,20 +727,27 @@ pub(super) fn generic_bounds<'a>(
         // constructors and instance calls. The registry uses short names.
         if let ExprNode::Send { recv: Some(recv), method, args, .. } = &*e.node
             && !args.is_empty()
-            && let Some(bound @ Ty::Class { id, args: bindings }) = (if method.as_str() == "new" {
+            && let Some(bound) = (if method.as_str() == "new" {
                 e.ty.as_ref().map(|ty| crate::ty::constructor_storage(ty, ret.filter(|_| tail)))
             } else {
                 recv.ty.as_ref()
             })
-            && !bindings.is_empty()
-            && let Some(params) = methods.get(id.0.as_str().rsplit("::").next().unwrap())
-                .and_then(|m| m.get(method.as_str()))
+            && let Some(owner) = (match &*recv.node {
+                ExprNode::Const { path } => path.last().map(|name| name.as_str()),
+                _ => match bound {
+                    Ty::Class { id, .. } => id.0.as_str().rsplit("::").next(),
+                    _ => None,
+                }
+            })
+            && let Some(table) = methods.get(owner)
+            && let Some(params) = matches!(&*recv.node, ExprNode::Const { .. })
+                .then(|| table.get(&format!("self.{method}"))).flatten().or_else(|| table.get(method.as_str()))
         {
             for (i, (arg, param)) in super::expr::aligned_args(args, Some(params)).iter().zip(params).enumerate() {
                 let Some(arg) = arg else { continue };
                 // A keyword beside a typed argument can itself box a
                 // parameter, even if its own destination is Array[untyped].
-                if param.ty.class_binder(id).is_some()
+                if matches!(bound, Ty::Class { id, args } if !args.is_empty() && param.ty.class_binder(id).is_some())
                     || arg.ty.as_ref().is_some_and(Ty::contains_class_param)
                 {
                     storage_bounds(arg, &param.ty.subst_self(bound), json);
@@ -878,14 +885,40 @@ fn check_generic_nil_tests(class: &LibraryClass) -> Result<Vec<crate::ident::Sym
         Some(ty)
     }
 
-    fn collect(e: &Expr, params: &mut Params, writes: &mut Vec<Symbol>, checks: &mut Vec<Symbol>) -> Result<(), String> {
+    // A hash lookup wraps a stored V in Some. Unless the declaration
+    // explicitly admits nil, is_none() only observes a missing key.
+    type Lookups = crate::det::HashSet<Symbol>;
+    fn lookup(e: &Expr, locals: &Lookups) -> bool {
+        match &*e.node {
+            ExprNode::Send { recv: Some(map), method, .. } if method.as_str() == "[]" =>
+                matches!(map.ty.as_ref().map(Ty::peel_nilable),
+                    Some(Ty::Hash { value, .. }) if matches!(value.as_ref(), Ty::TypeParam { .. })),
+            ExprNode::Var { name, .. } => locals.contains(name),
+            ExprNode::Assign { value, .. } => lookup(value, locals),
+            ExprNode::Seq { exprs } => exprs.last().is_some_and(|last| lookup(last, locals)),
+            ExprNode::If { then_branch, else_branch, .. } => lookup(then_branch, locals) || lookup(else_branch, locals),
+            ExprNode::Case { arms, .. } => arms.iter().any(|arm| lookup(&arm.body, locals)),
+            _ => false,
+        }
+    }
+
+    #[derive(Default)]
+    struct NilChecks {
+        writes: Vec<Symbol>,
+        fields: Vec<Symbol>,
+        hash_lookup: bool,
+    }
+
+    fn collect(e: &Expr, params: &mut Params, locals: &mut Lookups, seen: &mut NilChecks) -> Result<(), String> {
         // A write in one arm does not shadow a parameter in the other.
         // After the join only bindings unchanged on both paths are safe.
         if let ExprNode::If { cond, then_branch, else_branch } = &*e.node {
-            collect(cond, params, writes, checks)?;
+            collect(cond, params, locals, seen)?;
             let mut left = params.clone();
-            collect(then_branch, &mut left, writes, checks)?;
-            collect(else_branch, params, writes, checks)?;
+            let mut then_locals = locals.clone();
+            collect(then_branch, &mut left, &mut then_locals, seen)?;
+            collect(else_branch, params, locals, seen)?;
+            locals.extend(then_locals);
             params.retain(|name, _| left.contains_key(name));
             return Ok(());
         }
@@ -899,12 +932,14 @@ fn check_generic_nil_tests(class: &LibraryClass) -> Result<Vec<crate::ident::Sym
         }
         let mut names = Vec::new();
         crate::analyze::rebound_names(e, &mut names);
-        let mut block;
-        let params = if matches!(&*e.node, ExprNode::Lambda { .. }) {
+        let (mut block, mut block_locals);
+        let (params, locals) = if matches!(&*e.node, ExprNode::Lambda { .. }) {
             block = params.clone();
-            &mut block
+            block_locals = locals.clone();
+            for name in &names { block_locals.remove(name); }
+            (&mut block, &mut block_locals)
         } else {
-            params
+            (params, locals)
         };
         for name in names {
             // Only transfer proof from another tracked nullable parameter.
@@ -921,12 +956,12 @@ fn check_generic_nil_tests(class: &LibraryClass) -> Result<Vec<crate::ident::Sym
         }
         match &*e.node {
             ExprNode::Assign { target: LValue::Ivar { name }, value }
-                if bare(value, params).is_some() => writes.push(name.clone()),
+                if bare(value, params).is_some() => seen.writes.push(name.clone()),
             ExprNode::Send { recv, method, args, .. } => {
                 if super::expr::is_nil_test(method.as_str(), args)
                     && let Some(ExprNode::Ivar { name }) = recv.as_ref().map(|r| &*r.node)
                 {
-                    checks.push(name.clone());
+                    seen.fields.push(name.clone());
                 }
                 // Passing an unconstrained T to a T? writer would wrap
                 // nil before the callee can run its guard.
@@ -953,20 +988,32 @@ fn check_generic_nil_tests(class: &LibraryClass) -> Result<Vec<crate::ident::Sym
         }
         let mut result = Ok(());
         e.node.for_each_child(&mut |c| {
-            if result.is_ok() { result = collect(c, params, writes, checks); }
+            if result.is_ok() { result = collect(c, params, locals, seen); }
         });
+        // The receiver itself can bind the local being checked.
+        if let ExprNode::Send { recv: Some(r), method, args, .. } = &*e.node
+            && super::expr::is_nil_test(method.as_str(), args) && lookup(r, locals)
+        {
+            seen.hash_lookup = true;
+        }
+        if let ExprNode::Assign { target: LValue::Var { name, .. }, value } = &*e.node {
+            if lookup(value, locals) { locals.insert(name.clone()); } else { locals.remove(name); }
+        }
         result
     }
-    let (mut writes, mut checks) = (Vec::new(), Vec::new());
+    let mut seen = NilChecks::default();
     for m in class.methods() {
         let mut params = super::method::collect_param_types(m);
         params.retain(|_, ty| super::expr::util::is_option_ty(ty));
-        collect(&m.body, &mut params, &mut writes, &mut checks)?;
+        collect(&m.body, &mut params, &mut Lookups::default(), &mut seen)?;
     }
-    if let Some(name) = checks.iter().find(|name| writes.contains(name)) {
+    if let Some(name) = seen.fields.iter().find(|name| seen.writes.contains(name)) {
         return Err(format!("{} tests @{name}.nil? after storing a bare type parameter. Use a nullable parameter (T?) for the write", class.name.0));
     }
-    Ok(checks)
+    if seen.hash_lookup {
+        return Err("Rust cannot test a bare generic hash value for nil. Declare nullable values explicitly, e.g. Hash[K, V?]".into());
+    }
+    Ok(seen.fields)
 }
 
 /// A generic method needs its receiver for type inference at ordinary

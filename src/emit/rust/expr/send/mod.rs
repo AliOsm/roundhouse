@@ -40,16 +40,17 @@ pub(super) fn generic_hash_key(key: &crate::ty::Ty, arg: &Expr) -> String {
 
 // A parameterized library instance needs the same signature-driven
 // argument coercions as a constant call (including owned hash keys).
-fn registered_receiver<'a>(recv: &'a Expr, method: &str) -> Option<&'a str> {
+fn registered_receiver<'a>(recv: &'a Expr, method: &str, actuals: &[Expr]) -> Option<&'a str> {
     if let ExprNode::Const { path } = &*recv.node {
         return path.last().map(|s| s.as_str());
     }
     let crate::ty::Ty::Class { id, args } = recv.ty.as_ref()? else { return None };
-    if args.is_empty() { return None; }
     let class = id.0.as_str().rsplit("::").next()?;
     let ctx = super::current_emit_ctx()?;
-    (ctx.generic_classes.contains_key(class)
-        && ctx.global_instance_methods.get(class)?.contains(method)).then_some(class)
+    // A non-generic sink can also consume a generic argument.
+    let typed = (!args.is_empty() && ctx.generic_classes.contains_key(class))
+        || actuals.iter().any(|arg| arg.ty.as_ref().is_some_and(crate::ty::Ty::contains_class_param));
+    (typed && ctx.global_instance_methods.get(class)?.contains(method)).then_some(class)
 }
 
 /// Keep validation and emission on the same positional and keyword slots.
@@ -196,7 +197,7 @@ fn emit_send_base(
             }
         }
     }
-    if let Some(s) = try_constructor_field_assign(recv, method, args) { return s; }
+
     // Generic instance methods live on Box<T>, singleton methods on
     // Box<()>. Use the ordinary constant receiver for self.class calls
     // and factories so keyword order, defaults and aliases stay identical.
@@ -245,6 +246,9 @@ fn emit_send_base(
     {
         super::current_emit_ctx().and_then(|ctx| ctx.constructor_helpers.borrow().get(method).cloned())
     } else { None };
+    if constructor_alias.is_none() && let Some(s) = try_constructor_field_assign(recv, method, args) {
+        return s;
+    }
     // A user-defined class index or constructor helper must reach the
     // registered alias before the generic indexing fallback can claim it.
     if class_method.is_none() && constructor_alias.is_none()
@@ -293,14 +297,14 @@ fn emit_send_base(
     } else {
         rewrite_method_name(&effective_method)
     };
-    let writer = class_method.is_some() && super::super::method::is_writer_name(method)
+    let writer = (class_method.is_some() || constructor_alias.is_some()) && super::super::method::is_writer_name(method)
         && expr.decisions & crate::expr::DISCARDED_VALUE == 0
         && !(super::in_return_tail() && matches!(super::current_return_ty(), None | Some(crate::ty::Ty::Nil)));
     let (rewritten_method, class_key) = class_method.unwrap_or((rewritten_method, None));
     let effective_method = class_key.as_deref().unwrap_or(&effective_method);
     let rewritten_method = constructor_alias.clone().unwrap_or(rewritten_method);
-    if writer && let Some(receiver) = recv {
-        let (path, params) = if let ExprNode::Const { path } = &*receiver.node {
+    if writer {
+        let (path, params) = if let Some(receiver) = recv && let ExprNode::Const { path } = &*receiver.node {
             let params = path.last().and_then(|c| super::global_class_method_param_tys(c.as_str(), effective_method));
             (emit_send_recv(receiver), params)
         } else {
@@ -548,7 +552,7 @@ fn emit_send_base(
             }
         }
         out
-    } else if let Some(class) = registered_receiver(r, method) {
+    } else if let Some(class) = registered_receiver(r, method, args) {
         let method = class_key.as_deref().unwrap_or(method);
         // Hand-written runtime sigs first (Db, Broadcasts), then the
         // cross-LC global registry keyed by (ClassName, method). No

@@ -688,8 +688,9 @@ pub(super) fn emit_instance_method(
         let needs_terminator = is_init
             && i == last_idx
             && !line.trim_end().ends_with(';')
-            && !line.trim_end().ends_with('{')
-            && !line.trim_end().ends_with('}');
+            // The final } can close a multiline match on the RHS of
+            // a let. Constructor statements never supply the return value.
+            && !line.trim_end().ends_with('{');
         if needs_terminator || needs_unit_terminator {
             writeln!(out, "    {line};").unwrap();
         } else {

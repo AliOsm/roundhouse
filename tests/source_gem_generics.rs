@@ -716,3 +716,16 @@ fn dual_declarations_override_each_receiver_independently() {
         assert_eq!(probe(&app), &factory);
     }
 }
+
+#[test]
+fn dual_self_keeps_an_unrelated_signature_in_the_same_sidecar() {
+    let ruby = "class Box\n def item; self; end\n def label; \"ok\"; end\nend\n";
+    for owner in ["Box", "Box[T]"] {
+        let sig = format!("class {owner}\n def self?.item: () -> self\n def label: () -> String?\nend\n");
+        for (files, gem) in [(vec![sig.as_str()], None), (vec![], Some(sig.as_str()))] {
+            let app = receiver_app(ruby, &files, gem, "Box.new.label");
+            // Body inference alone gives String, not the declared String?.
+            assert_eq!(probe(&app), &Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() });
+        }
+    }
+}

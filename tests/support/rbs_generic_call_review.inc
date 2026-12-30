@@ -202,9 +202,9 @@ class Box
   def [](x); x; end
   def self.[](x); x + 1; end
   def []=(i, x); @x = x; end
-  def self.[]=(i, x); x = x + 1; end
+  def self.[]=(i, x); x = 10 / x; end
   def value=(x); @x = x; end
-  def self.value=(x); x = x + 1; end
+  def self.value=(x); x = 10 / x; end
   def self.run(x); self.value = x; self[1] = x; self[x]; end
   def self.assign(x); self.value = x; end
   def class_get_index(x); x + 10; end
@@ -282,6 +282,9 @@ fn main() {
     assert_eq!(Caller::read(5), 6);
     assert_eq!(Box::assign(11), 11);
     assert_eq!(Caller::assign(13), 13);
+    // The returned RHS alone cannot prove that either writer ran.
+    assert!(std::panic::catch_unwind(|| Box::assign(0)).is_err());
+    assert!(std::panic::catch_unwind(|| Caller::assign(0)).is_err());
     assert_eq!(b.class_get_index(1), 11);
     assert_eq!(b.class_set_value(1), 21);
     assert_eq!(b.__rh_constructor_get_index(1), 31);
@@ -289,6 +292,113 @@ fn main() {
 "#);
     let dir = scratch::dir("rust-generic-aliases");
     std::fs::write(dir.join("main.rs"), code).unwrap();
+    run(Command::new("rustc").current_dir(&dir).args(["--edition=2021", "main.rs", "-o", "probe"]));
+    run(&mut Command::new(dir.join("probe")));
+}
+
+fn generic_initializers() -> Vec<roundhouse::dialect::LibraryClass> {
+    let mut rb = String::new();
+    let mut rbs = String::new();
+    for (name, body) in [
+        ("ByIf", "if flag; @value=a; else; @value=b; end"),
+        ("ByCase", "case flag; when true; @value=a; else; @value=b; end"),
+        ("ByElsif", "if flag; @value=a; elsif flag; @value=a; else; @value=b; end"),
+        ("ByBranch", "if flag; self.value=a; else; self.value=b; end"),
+        ("ByExpr", "@value=flag ? a : b"),
+        ("BySetter", "self.value = a"),
+    ] {
+        rb += &format!("class {name}\n def initialize(a,b,flag); {body}; end\n def value=(x); @value=x; end\n def value; @value; end\nend\n");
+        rbs += &format!("class {name}[T]\n @value: T\n def initialize: (T a,T b,bool flag) -> void\n def value=: (T x) -> T\n def value: () -> T\nend\n");
+    }
+    parse_library_with_rbs(rb.as_bytes(), &rbs, "init.rb").unwrap()
+}
+
+#[test]
+fn rust_generic_constructor_writes_preserve_the_selected_value() {
+    let mut code = rust::emit_library_classes(&generic_initializers()).unwrap();
+    let classes = parse_library_with_rbs(
+        b"class Slot\n def initialize(x); @a=(self[0]=x); @b=(self.value=x);end\n def []=(i,x);x;end\n def value=(x);x;end\nend",
+        "class Slot[T]\n @a: T\n @b: T\n def initialize: (T x) -> void\n def []=: (Integer i,T x) -> T\n def value=: (T x) -> T\nend",
+        "slot.rb",
+    ).unwrap();
+    code.push_str(&rust::emit_library_classes(&classes).unwrap());
+    code.push_str(r#"
+fn main() {
+    for flag in [true, false] {
+        let expected = if flag { 1 } else { 42 };
+        assert_eq!(ByIf::new(1,42,flag).value(), expected);
+        assert_eq!(ByCase::new(1,42,flag).value(), expected);
+        assert_eq!(ByElsif::new(1,42,flag).value(), expected);
+        assert_eq!(ByBranch::new(1,42,flag).value(), expected);
+        assert_eq!(ByExpr::new(1,42,flag).value(), expected);
+        assert_eq!(BySetter::new(1,42,flag).value(), 1);
+    }
+    let slot = Slot::new(String::from("ok"));
+    assert_eq!(slot.a, "ok");
+    assert_eq!(slot.b, "ok");
+}
+"#);
+    let dir = scratch::dir("generic-init");
+    std::fs::write(dir.join("main.rs"), code).unwrap();
+    run(Command::new("rustc").current_dir(&dir).args(["--edition=2021", "main.rs", "-o", "probe"]));
+    run(&mut Command::new(dir.join("probe")));
+}
+
+#[test]
+fn rust_untyped_class_writers_require_serialization_only_for_the_forwarded_parameter() {
+    let classes = parse_library_with_rbs(
+        b"class Audit\n def initialize(x,y);@x=x;@y=y;end\n def self.value=(x);x;end\n def self.track(x);x;end\n def publish(x);Audit.value=x;end\n def record(x);Audit.track(x);x;end\nend",
+        "class Audit[T,U]\n @x: T\n @y: U\n def initialize: (T x,U y) -> void\n def self.value=: (untyped x) -> untyped\n def self.track: (untyped x) -> untyped\n def publish: (T x) -> T\n def record: (T x) -> T\nend",
+        "audit.rb",
+    ).unwrap();
+    let code = rust::emit_library_classes(&classes).unwrap();
+    assert!(code.contains("impl<T: Clone + serde::Serialize, U: Clone>"), "{code}");
+    assert!(code.contains("Audit::set_value(serde_json::to_value("), "{code}");
+    assert!(code.contains("Audit::track(serde_json::to_value("), "{code}");
+
+    let classes = parse_library_with_rbs(
+        b"class Sink\n def initialize(n);@n=n;end\n def track(x);@n; x;end\nend\nclass Box\n def initialize(x);@x=x;end\n def record(sink,x);sink.track(x);x;end\nend",
+        "class Sink\n @n: Integer\n def initialize: (Integer n) -> void\n def track: (untyped x) -> untyped\nend\nclass Box[T]\n @x: T\n def initialize: (T x) -> void\n def record: (Sink sink,T x) -> T\nend",
+        "sink.rb",
+    ).unwrap();
+    let code = rust::emit_library_classes(&classes).unwrap();
+    assert!(code.contains("impl<T: Clone + serde::Serialize>"), "{code}");
+    assert!(code.contains("sink.track(serde_json::to_value("), "{code}");
+}
+
+#[test]
+fn rust_requires_explicit_nullability_for_generic_hash_nil_tests() {
+    let cases = [
+        "@data[key].nil?",
+        "item = @data[key]; item.nil?",
+        "item = @data[key]; other = item; other.nil?",
+        "(item = @data[key]; item).nil?",
+    ];
+    let mut program = String::new();
+    for (index, body) in cases.iter().enumerate() {
+        let ruby = format!("class Cache\n def initialize(data);@data=data;end\n def missing(key);{body};end\nend");
+        let emit = |value: &str| {
+            let sig = format!("class Cache[K,V]\n @data: Hash[K,{value}]\n def initialize: (Hash[K,{value}] data) -> void\n def missing: (K key) -> bool\nend");
+            let classes = parse_library_with_rbs(ruby.as_bytes(), &sig, "cache.rb").unwrap();
+            rust::emit_library_classes(&classes)
+        };
+        assert!(emit("V").unwrap_err().contains("V?"), "{body}");
+        let code = emit("V?").unwrap();
+        assert!(code.contains(".flatten()") && code.contains(".is_none()"), "{code}");
+        program.push_str(&format!("mod case{index} {{ {code} }}\n"));
+    }
+    program.push_str("fn main() {\n");
+    for index in 0..cases.len() {
+        program.push_str(&format!(r#"
+    let cache = case{index}::Cache::new(std::collections::HashMap::from([(1, None), (2, Some(42))]));
+    assert!(cache.missing(1));
+    assert!(!cache.missing(2));
+    assert!(cache.missing(3));
+"#));
+    }
+    program.push('}');
+    let dir = scratch::dir("generic-hash-nil");
+    std::fs::write(dir.join("main.rs"), program).unwrap();
     run(Command::new("rustc").current_dir(&dir).args(["--edition=2021", "main.rs", "-o", "probe"]));
     run(&mut Command::new(dir.join("probe")));
 }
