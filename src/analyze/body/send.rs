@@ -2296,6 +2296,25 @@ impl<'a> BodyTyper<'a> {
         args: &[crate::expr::Expr],
         instance_receiver: bool,
     ) -> Ty {
+        // A bound selects the instance method table, but RBS `self` still
+        // denotes the original parameter. An explicit return of the bound
+        // (e.g. Entry) must remain distinct from that parameter.
+        let original_receiver = recv_ty;
+        let bound;
+        let (recv_ty, instance_receiver, bounded_self) =
+            if let Some(param @ Ty::TypeParam { binder, index }) = recv_ty
+                && let Some(Some(id)) = binder.upper_bounds.get(*index)
+            {
+                if matches!(method.as_str(), "dup" | "clone" | "itself" | "freeze")
+                    && !self.defines_instance_method(id, method)
+                {
+                    return param.clone();
+                }
+                bound = crate::rbs::map_class_instance(id.0.as_str(), Vec::new());
+                (Some(&bound), true, Some(param))
+            } else {
+                (recv_ty, instance_receiver, None)
+            };
         if !instance_receiver
             && (matches!(method.as_str(), "find_by" | "find_by!") || method.as_str().starts_with("find_by_"))
             && let Some(Ty::Class { id, .. }) = recv_ty
@@ -2558,7 +2577,7 @@ impl<'a> BodyTyper<'a> {
             // User?`) answers the same: `nil.try` is nil, already in the
             // union below.
             let recv_ty = recv_ty.map(|t| t.clone().strip_nil());
-            if let (Some(Ty::Class { id, args }), Some(first)) = (recv_ty.as_ref(), args.first()) {
+            if let (Some(receiver @ Ty::Class { id, .. }), Some(first)) = (recv_ty.as_ref(), args.first()) {
                 // `try(:m)` and `try("m")` name the same method.
                 let name = match &*first.node {
                     ExprNode::Lit { value: crate::expr::Literal::Sym { value } } => Some(value.clone()),
@@ -2574,7 +2593,7 @@ impl<'a> BodyTyper<'a> {
                             // Same substitution as dispatch, against the
                             // receiver's class: `try(:instance)` on a
                             // subclass answers the subclass.
-                            let ty = ty.subst_receiver(&cid, &Ty::Class { id: id.clone(), args: args.clone() });
+                            let ty = ty.subst_receiver(&cid, bounded_self.unwrap_or(receiver));
                             return union_of(unwrap_fn_ret(&ty), Ty::Nil);
                         }
                         depth += 1;
@@ -2616,7 +2635,7 @@ impl<'a> BodyTyper<'a> {
         // none, fall through to `unknown()` like any other receiver-less
         // call.
         if matches!(method.as_str(), "freeze" | "itself") {
-            if let Some(ty) = recv_ty {
+            if let Some(ty) = original_receiver {
                 return ty.clone();
             }
         }
@@ -2628,7 +2647,7 @@ impl<'a> BodyTyper<'a> {
         // the gradual escape). No-receiver falls through like the
         // pair above.
         if method.as_str() == "tap" {
-            if let Some(ty) = recv_ty {
+            if let Some(ty) = original_receiver {
                 return ty.clone();
             }
         }
@@ -2647,7 +2666,7 @@ impl<'a> BodyTyper<'a> {
         // ActiveSupport's takes no argument, so a call given one is never
         // it, even before the owner's method table is complete.
         if method.as_str() == "presence" && args.is_empty() && !self.owns_operator(recv_ty, method, !instance_receiver) {
-            if let Some(ty) = recv_ty.filter(|ty| {
+            if let Some(ty) = original_receiver.filter(|ty| {
                 !matches!(ty, Ty::Var { .. } | Ty::Array { .. } | Ty::Untyped)
             }) {
                 return super::union_of(ty.clone(), Ty::Nil);
@@ -2773,7 +2792,7 @@ impl<'a> BodyTyper<'a> {
                         return ClassInfo::source_class_method_type(self.classes(), id, method)
                             .map(unwrap_fn_ret).unwrap_or(Ty::Untyped);
                     }
-                    return self.dispatch_on(recv_ty, &name, block_ret, &args[1..], instance_receiver);
+                    return self.dispatch_on(original_receiver, &name, block_ret, &args[1..], instance_receiver);
                 }
             }
             return match recv_ty {
@@ -2832,23 +2851,8 @@ impl<'a> BodyTyper<'a> {
             // Signing out of typing for a receiver is not signing out
             // of Ruby's own guarantees about the answer.
             Some(Ty::Untyped) => conversion_fallback(method).unwrap_or(Ty::Untyped),
-            // Dispatch through a type parameter's nominal bound, retaining
-            // the parameter for operations that preserve the receiver type.
-            Some(param @ Ty::TypeParam { binder, index }) => {
-                let Some(Some(id)) = binder.upper_bounds.get(*index) else {
-                    return conversion_fallback(method).unwrap_or_else(unknown);
-                };
-                if matches!(method.as_str(), "dup" | "clone" | "itself" | "freeze")
-                    && !self.defines_instance_method(id, method)
-                {
-                    return param.clone();
-                }
-                // A nominal bound denotes an instance, including when its
-                // class defines a singleton method with the same name.
-                let bound = crate::rbs::map_class_instance(id.0.as_str(), Vec::new());
-                self.dispatch_on(Some(&bound), method, block_ret, args, true)
-            }
-            Some(Ty::Class { id, args }) => {
+            Some(Ty::TypeParam { .. }) => conversion_fallback(method).unwrap_or_else(unknown),
+            Some(receiver @ Ty::Class { id, args }) => {
                 // `GlobalID::Locator.locate(…, only: Model)` /
                 // `locate_signed(…, only: Model, for:)` — the literal
                 // `only:` IS the finder, so the answer is that model
@@ -3291,7 +3295,7 @@ impl<'a> BodyTyper<'a> {
                     // kwargs-flip checks see a concrete type.
                     // Not the ancestor's own class either: an inherited scope or finder answers the receiver's (`User.active` is a `Relation[User]`).
                     let subst = |ty: &Ty| {
-                        let ty = ty.subst_receiver(&cid, &Ty::Class { id: id.clone(), args: args.clone() });
+                        let ty = ty.subst_receiver(&cid, bounded_self.unwrap_or(receiver));
                         let receiver_is_model = self.classes().get(id).is_some_and(|c| c.table.is_some())
                             || (method.as_str() == "new" && ClassInfo::active_record_class(self.classes(), id)
                                 && !self.source_class_side(id, method) && !matches!(ty, Ty::Fn { .. }));

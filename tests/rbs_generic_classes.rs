@@ -3450,3 +3450,69 @@ end
     assert_eq!(lookup.method_at(1).body.ty, Some(Ty::Bool));
     assert_eq!(lookup.method_at(2).body.ty, Some(Ty::Str));
 }
+
+#[test]
+fn bounded_self_returns_keep_the_parameter_but_named_returns_do_not() {
+    let classes = parse_library_with_rbs(
+        br#"
+class Entry
+  def dup; self; end
+  def as_entry; self; end
+end
+class Index
+  def copy(item); item.dup; end
+  def widen(item); item.as_entry; end
+  def present_item(item); item.presence; end
+  def observe(item); item.tap { |x| x }; end
+  def via_send(item); item.send(:dup); end
+end
+"#,
+        r#"
+class Entry
+  def dup: () -> self
+  def as_entry: () -> Entry
+end
+class Index[T < Entry]
+  def copy: (T item) -> T
+  def widen: (T item) -> Entry
+  def present_item: (T item) -> T?
+  def observe: (T item) -> T
+  def via_send: (T item) -> T
+end
+"#,
+        "index.rb",
+    ).unwrap();
+    let index = classes.iter().find(|c| c.name.0.as_str() == "Index").unwrap();
+    assert!(matches!(&index.method_at(0).body.ty,
+        Some(Ty::TypeParam { binder, index: 0 }) if binder.owner == index.name));
+    for (i, expected) in [(1, "Entry"), (2, "T?"), (3, "T"), (4, "T")] {
+        let method = index.method_at(i);
+        assert_eq!(print_ty(method.body.ty.as_ref().unwrap()), expected, "{}", method.name.as_str());
+    }
+}
+
+#[test]
+fn backends_without_class_generics_keep_bounded_signatures_gradual() {
+    use roundhouse::emit::{crystal, csharp, diagnostics, go, python, swift};
+    let emit_all = |decl: &str| {
+        let classes = parse_library_with_rbs(
+            b"class Holder; def identity(item); item; end; def other(x); x; end; end",
+            &format!("class Holder[{decl}]\n  def identity: (T item) -> T\n  def other: (U x) -> U\nend\n"),
+            "holder.rb",
+        ).unwrap();
+        let class = &classes[0];
+        let (output, errors) = diagnostics::scope(|| [
+            go::emit_library_class(class).unwrap(),
+            python::emit_library_class(class).unwrap(),
+            crystal::emit_library_class(class).unwrap(),
+            csharp::emit_library_class_result(class).unwrap(),
+            swift::emit_library_class_result(class).unwrap(),
+        ]);
+        assert!(errors.is_empty(), "{errors:?}");
+        output
+    };
+    // Compound bounds still take the original untyped path for both parameters.
+    let gradual = emit_all("T < Array[String], U");
+    assert!(gradual[0].contains("Identity(item interface{}) interface{}"));
+    assert_eq!(emit_all("T < String, U"), gradual);
+}

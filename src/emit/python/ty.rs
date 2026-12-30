@@ -5,7 +5,7 @@ use crate::ty::Ty;
 // Types ----------------------------------------------------------------
 
 pub fn python_ty(ty: &Ty) -> String {
-    match ty {
+    match crate::emit::shared::gradual_bound(ty) {
         Ty::Int => "int".to_string(),
         Ty::Float => "float".to_string(),
         Ty::Bool => "bool".to_string(),
