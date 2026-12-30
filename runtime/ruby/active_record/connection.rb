@@ -2239,7 +2239,7 @@ module ActiveRecord
     # changes, as in Rails; other unsaved changes stay pending.
     def update_columns(attributes)
       _raise_readonly_record_error if readonly?
-      attributes.each_key { |name| _verify_readonly_attribute(name.to_s) } if _readonly_attributes?
+      attributes.each { |name, _value| _verify_readonly_attribute(name.to_s) } if _readonly_attributes?
       _enlist_direct_write
       names = [""]
       names.pop

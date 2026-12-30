@@ -52,8 +52,8 @@ end
 const ANSWERS: &str = r##"require "test_helper"
 
 class LoanTest < ActiveSupport::TestCase
-  def refused(name, &block)
-    error = assert_raises(ActiveRecord::ReadonlyAttributeError, &block)
+  def refused(name)
+    error = assert_raises(ActiveRecord::ReadonlyAttributeError) { yield }
     assert_equal name, error.message
   end
 
