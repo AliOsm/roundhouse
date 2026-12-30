@@ -809,6 +809,10 @@ mod erb_template_contract;
 mod bare_permit_contract;
 #[path = "support/data_paths.rs"]
 mod data_paths_contract;
+#[path = "support/errors_by_name_app.rs"]
+mod errors_by_name_app;
+#[path = "spinel_toolchain/errors_by_name.rs"]
+mod errors_by_name;
 #[path = "support/eager_load_filter.rs"]
 mod eager_load_filter_contract;
 #[path = "spinel_toolchain/erb_template.rs"]

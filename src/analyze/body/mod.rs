@@ -4829,6 +4829,13 @@ impl<'a> BodyTyper<'a> {
                 {
                     return Ty::Bool;
                 }
+                if method.as_str() == "match?"
+                    && block.is_none()
+                    && matches!(recv_ty.as_ref().map(Ty::peel_nilable), Some(Ty::Class { id, .. }) if id.0.as_str() == "ActiveModel::Error")
+                    && recv.as_ref().is_some_and(|r| crate::lower::errors_index::match_grounds(r, args))
+                {
+                    return Ty::Bool;
+                }
                 if method.as_str() == "full_message"
                     && matches!(dispatched, Ty::Var { .. } | Ty::Untyped)
                     && matches!(recv_ty.as_ref(), Some(Ty::Class { id, .. }) if id.0.as_str() == "ActiveModel::Errors")
