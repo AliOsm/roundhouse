@@ -3782,7 +3782,7 @@ module ActiveRecord
             end
             out << " "
             prev_ident = false
-          elsif b == 36 && (after = skip_pg_dollar_quote(bytes, i))
+          elsif !prev_ident && b == 36 && (after = skip_pg_dollar_quote(bytes, i))
             i = after
             out << " "
             prev_ident = false
@@ -3795,27 +3795,118 @@ module ActiveRecord
         out
       end
 
-      def self.write_sql?(sql)
-        return false if sql.is_a?(String) && sql.start_with?("SELECT ") && !sql.include?(";")
-        s = strip_pg_leading_trivia(sql)
+      CTE_WRITE_VERBS = %w[INSERT UPDATE DELETE MERGE REPLACE].freeze
+
+      def self.split_top_level_statements(sanitized)
+        stmts = []
+        depth = 0
+        start = 0
+        len = sanitized.bytesize
+        i = 0
+        while i < len
+          b = sanitized.getbyte(i)
+          if b == 40 # '('
+            depth += 1
+          elsif b == 41 # ')'
+            depth -= 1 if depth > 0
+          elsif b == 59 && depth == 0 # ';'
+            stmts << sanitized.byteslice(start, i - start)
+            start = i + 1
+          end
+          i += 1
+        end
+        stmts << sanitized.byteslice(start, len - start) if start < len
+        stmts
+      end
+
+      def self.with_write_tokens?(tokens)
+        n = tokens.length
+        i = 0
+        return false unless i < n && tokens[i].upcase == "WITH"
+        i += 1
+        i += 1 if i < n && tokens[i].upcase == "RECURSIVE"
+        loop do
+          # CTE name
+          return false if i >= n
+          i += 1
+          # Optional CTE column list: (col1, col2, ...)
+          if i < n && tokens[i] == "("
+            depth = 1
+            i += 1
+            while i < n && depth > 0
+              depth += 1 if tokens[i] == "("
+              depth -= 1 if tokens[i] == ")"
+              i += 1
+            end
+          end
+          # AS [NOT] [MATERIALIZED] ( <cte_body> )
+          return false unless i < n && tokens[i].upcase == "AS"
+          i += 1
+          i += 1 if i < n && tokens[i].upcase == "NOT"
+          i += 1 if i < n && tokens[i].upcase == "MATERIALIZED"
+          return false unless i < n && tokens[i] == "("
+          body_start = i + 1
+          depth = 1
+          i += 1
+          while i < n && depth > 0
+            depth += 1 if tokens[i] == "("
+            depth -= 1 if tokens[i] == ")"
+            i += 1
+          end
+          body_end = i - 1
+          if body_start < body_end
+            first_tok = tokens[body_start].upcase
+            return true if CTE_WRITE_VERBS.include?(first_tok)
+            return true if first_tok == "WITH" && with_write_tokens?(tokens[body_start...body_end])
+          end
+          if i < n && tokens[i] == ","
+            i += 1
+            next
+          end
+          # Optional PG SEARCH / CYCLE clauses before the next CTE or main query
+          while i < n && %w[SEARCH CYCLE].include?(tokens[i].upcase)
+            i += 1
+            while i < n && tokens[i] != "," && !%w[SELECT VALUES INSERT UPDATE DELETE MERGE REPLACE WITH].include?(tokens[i].upcase)
+              if tokens[i] == "("
+                depth = 1
+                i += 1
+                while i < n && depth > 0
+                  depth += 1 if tokens[i] == "("
+                  depth -= 1 if tokens[i] == ")"
+                  i += 1
+                end
+              else
+                i += 1
+              end
+            end
+          end
+          if i < n && tokens[i] == ","
+            i += 1
+            next
+          end
+          # Main statement verb after the last CTE
+          return false if i >= n
+          main_verb = tokens[i].upcase
+          return true if CTE_WRITE_VERBS.include?(main_verb)
+          return with_write_tokens?(tokens[i..]) if main_verb == "WITH"
+          return false
+        end
+      end
+
+      def self.write_statement?(stmt)
+        s = stmt.lstrip
         return false if s.empty? || s.match?(TXN_VERB)
         return true if s.match?(WRITE_VERB)
-        if s.match?(/\ACOPY\b/i)
-          return strip_pg_literals_and_comments(s).match?(/\ACOPY\b.*\bFROM\b/im)
-        end
+        return s.match?(/\ACOPY\b.*\bFROM\b/im) if s.match?(/\ACOPY\b/i)
         return false unless s.match?(/\AWITH\b/i)
-        depth = 0
-        strip_pg_literals_and_comments(s).scan(/[()]|[[:alnum:]_$]+/) do |tok|
-          if tok == "("
-            depth += 1
-          elsif tok == ")"
-            depth -= 1
-          elsif depth == 0
-            verb = tok.upcase
-            return %w[INSERT UPDATE DELETE MERGE REPLACE].include?(verb) if %w[SELECT VALUES INSERT UPDATE DELETE MERGE REPLACE].include?(verb)
-          end
-        end
-        false
+        tokens = s.scan(/[(),]|[[:alnum:]_$]+/)
+        with_write_tokens?(tokens)
+      end
+
+      def self.write_sql?(sql)
+        return false if sql.is_a?(String) && sql.start_with?("SELECT ") && !sql.include?(";")
+        sanitized = strip_pg_literals_and_comments(sql.to_s.b)
+        split_top_level_statements(sanitized).any? { |stmt| write_statement?(stmt) }
       end
 
       def self.note_committed_write!(sql, conn)
@@ -3823,11 +3914,12 @@ module ActiveRecord
         if sql.is_a?(String) && sql.start_with?("SELECT ", "ROLLBACK", "BEGIN", "SAVEPOINT", "RELEASE", "SET ") && !sql.include?(";")
           return
         end
-        s = strip_pg_leading_trivia(sql)
-        return if s.empty?
-        if s.match?(COMMIT_VERB) || write_sql?(s)
-          bump_non_txn_write_epoch!
+        sanitized = strip_pg_literals_and_comments(sql.to_s.b)
+        changed = split_top_level_statements(sanitized).any? do |stmt|
+          s = stmt.lstrip
+          !s.empty? && (s.match?(COMMIT_VERB) || write_statement?(s))
         end
+        bump_non_txn_write_epoch! if changed
       end
 
       def self.check!(sql)
@@ -3838,16 +3930,20 @@ module ActiveRecord
 
       def simple(sql)
         ::RoundhousePgPreventWritesGuard.check!(sql)
-        res = super
-        ::RoundhousePgPreventWritesGuard.note_committed_write!(sql, self)
-        res
+        begin
+          super
+        ensure
+          ::RoundhousePgPreventWritesGuard.note_committed_write!(sql, self)
+        end
       end
 
       def run(st)
         ::RoundhousePgPreventWritesGuard.check!(st.sql) if st.respond_to?(:sql)
-        res = super
-        ::RoundhousePgPreventWritesGuard.note_committed_write!(st.sql, self) if st.respond_to?(:sql)
-        res
+        begin
+          super
+        ensure
+          ::RoundhousePgPreventWritesGuard.note_committed_write!(st.sql, self) if st.respond_to?(:sql)
+        end
       end
     end
     ::PgConn.prepend(::RoundhousePgPreventWritesGuard)

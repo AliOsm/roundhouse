@@ -2745,6 +2745,7 @@ if defined?(TestBase)
             Dir.glob(File.join(fixtures_dir, "*.rb")).sort.each { |f| require(f) }
           end
           fixtures_dirty = true
+          last_clean_write_epoch = nil
           total_failed = 0
           classes.each do |klass|
             methods = klass.instance_methods(true).select { |m| m.to_s.start_with?("test_") }.sort
@@ -2761,7 +2762,6 @@ if defined?(TestBase)
               did_fail = false
               ok = true
               ran_txn = false
-              write_epoch_before = nil
               run_one = -> do
                 ran_body = true
                 ran = -> do
@@ -2805,13 +2805,13 @@ if defined?(TestBase)
                 end
               end
               begin
-                if fixtures_dirty && defined?(SchemaSetup)
+                if (fixtures_dirty || (!last_clean_write_epoch.nil? && defined?(Db) && Db.respond_to?(:_non_txn_write_epoch) && Db._non_txn_write_epoch != last_clean_write_epoch)) && defined?(SchemaSetup)
                   SchemaSetup.reset!
                   fixtures_dirty = false
+                  last_clean_write_epoch = (defined?(Db) && Db.respond_to?(:_non_txn_write_epoch)) ? Db._non_txn_write_epoch : nil
                 elsif defined?(FixtureLoader) && FixtureLoader.respond_to?(:clear_caches!)
                   FixtureLoader.clear_caches!
                 end
-                write_epoch_before = Db._non_txn_write_epoch if defined?(Db) && Db.respond_to?(:_non_txn_write_epoch)
                 if inst.respond_to?(:__rh_run_with)
                   inst.__rh_run_with(&run_one)
                 else
@@ -2841,7 +2841,7 @@ if defined?(TestBase)
                   puts "  at #{e.class} #{frame}"
                 end
               ensure
-                if !use_txn || !ran_txn || custom_run || (!write_epoch_before.nil? && defined?(Db) && Db.respond_to?(:_non_txn_write_epoch) && Db._non_txn_write_epoch != write_epoch_before) || (defined?(Db) && Db.respond_to?(:has_secondary_pools?) && Db.has_secondary_pools?)
+                if !use_txn || !ran_txn || custom_run || (!last_clean_write_epoch.nil? && defined?(Db) && Db.respond_to?(:_non_txn_write_epoch) && Db._non_txn_write_epoch != last_clean_write_epoch) || (defined?(Db) && Db.respond_to?(:has_secondary_pools?) && Db.has_secondary_pools?)
                   fixtures_dirty = true
                 end
               end

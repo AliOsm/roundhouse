@@ -796,6 +796,201 @@ fn reads_unbound_local(expr: &Expr) -> bool {
                 }
                 ensure.as_ref().is_some_and(|e| walk(e, bound))
             }
+            ExprNode::If { cond, then_branch, else_branch } => {
+                if walk(cond, bound) {
+                    return true;
+                }
+                let mut then_bound = bound.clone();
+                if walk(then_branch, &mut then_bound) {
+                    return true;
+                }
+                let mut else_bound = bound.clone();
+                if walk(else_branch, &mut else_bound) {
+                    return true;
+                }
+                for name in then_bound.iter() {
+                    if else_bound.contains(name) {
+                        bound.insert(name.clone());
+                    }
+                }
+                false
+            }
+            ExprNode::Case { scrutinee, arms } => {
+                fn walk_pattern(p: &crate::expr::Pattern, arm_bound: &mut crate::det::HashSet<Symbol>) -> bool {
+                    match p {
+                        crate::expr::Pattern::Wildcard | crate::expr::Pattern::Lit { .. } => false,
+                        crate::expr::Pattern::Bind { name } => {
+                            arm_bound.insert(name.clone());
+                            false
+                        }
+                        crate::expr::Pattern::Array { elems, rest } => {
+                            for el in elems {
+                                if walk_pattern(el, arm_bound) {
+                                    return true;
+                                }
+                            }
+                            if let Some(r) = rest {
+                                arm_bound.insert(r.clone());
+                            }
+                            false
+                        }
+                        crate::expr::Pattern::Record { fields, .. } => {
+                            for (_, fp) in fields {
+                                if walk_pattern(fp, arm_bound) {
+                                    return true;
+                                }
+                            }
+                            false
+                        }
+                        crate::expr::Pattern::Expr { expr } => walk(expr, arm_bound),
+                    }
+                }
+                if walk(scrutinee, bound) {
+                    return true;
+                }
+                let mut has_unconditional_else = false;
+                let mut arm_bounds: Vec<crate::det::HashSet<Symbol>> = Vec::with_capacity(arms.len());
+                for arm in arms {
+                    let mut arm_bound = bound.clone();
+                    if walk_pattern(&arm.pattern, &mut arm_bound) {
+                        return true;
+                    }
+                    if arm.guard.as_ref().is_some_and(|g| walk(g, &mut arm_bound)) {
+                        return true;
+                    }
+                    if walk(&arm.body, &mut arm_bound) {
+                        return true;
+                    }
+                    if matches!(arm.pattern, crate::expr::Pattern::Wildcard) && arm.guard.is_none() {
+                        has_unconditional_else = true;
+                    }
+                    arm_bounds.push(arm_bound);
+                }
+                if has_unconditional_else {
+                    if let Some((first, rest)) = arm_bounds.split_first() {
+                        for name in first {
+                            if rest.iter().all(|b| b.contains(name)) {
+                                bound.insert(name.clone());
+                            }
+                        }
+                    }
+                }
+                false
+            }
+            ExprNode::CaseMatch { scrutinee, arms, else_body } => {
+                fn bind_match_pattern(p: &crate::expr::MatchPattern, arm_bound: &mut crate::det::HashSet<Symbol>) -> bool {
+                    match p {
+                        crate::expr::MatchPattern::Nil => false,
+                        crate::expr::MatchPattern::Value { expr } => walk(expr, arm_bound),
+                        crate::expr::MatchPattern::Bind { name } => {
+                            arm_bound.insert(name.clone());
+                            false
+                        }
+                        crate::expr::MatchPattern::Capture { pattern, name } => {
+                            if bind_match_pattern(pattern, arm_bound) {
+                                return true;
+                            }
+                            arm_bound.insert(name.clone());
+                            false
+                        }
+                        crate::expr::MatchPattern::Alt { alternatives } => {
+                            alternatives.iter().any(|alt| {
+                                let mut alt_bound = arm_bound.clone();
+                                bind_match_pattern(alt, &mut alt_bound)
+                            })
+                        }
+                        crate::expr::MatchPattern::Array { constant, pre, rest, post } => {
+                            if constant.as_ref().is_some_and(|c| walk(c, arm_bound)) {
+                                return true;
+                            }
+                            for item in pre {
+                                if bind_match_pattern(item, arm_bound) {
+                                    return true;
+                                }
+                            }
+                            if let Some(Some(r)) = rest {
+                                arm_bound.insert(r.clone());
+                            }
+                            for item in post {
+                                if bind_match_pattern(item, arm_bound) {
+                                    return true;
+                                }
+                            }
+                            false
+                        }
+                        crate::expr::MatchPattern::Find { constant, pre_rest, middle, post_rest } => {
+                            if constant.as_ref().is_some_and(|c| walk(c, arm_bound)) {
+                                return true;
+                            }
+                            if let Some(r) = pre_rest {
+                                arm_bound.insert(r.clone());
+                            }
+                            for item in middle {
+                                if bind_match_pattern(item, arm_bound) {
+                                    return true;
+                                }
+                            }
+                            if let Some(r) = post_rest {
+                                arm_bound.insert(r.clone());
+                            }
+                            false
+                        }
+                        crate::expr::MatchPattern::Hash { constant, pairs, rest } => {
+                            if constant.as_ref().is_some_and(|c| walk(c, arm_bound)) {
+                                return true;
+                            }
+                            for (k, v) in pairs {
+                                match v {
+                                    Some(sub) => {
+                                        if bind_match_pattern(sub, arm_bound) {
+                                            return true;
+                                        }
+                                    }
+                                    None => {
+                                        arm_bound.insert(k.clone());
+                                    }
+                                }
+                            }
+                            if let Some(crate::expr::HashRest::Collect { name }) = rest {
+                                arm_bound.insert(name.clone());
+                            }
+                            false
+                        }
+                    }
+                }
+                if walk(scrutinee, bound) {
+                    return true;
+                }
+                let mut arm_bounds: Vec<crate::det::HashSet<Symbol>> = Vec::with_capacity(arms.len() + 1);
+                for arm in arms {
+                    let mut arm_bound = bound.clone();
+                    if bind_match_pattern(&arm.pattern, &mut arm_bound) {
+                        return true;
+                    }
+                    if arm.guard.as_ref().is_some_and(|(_, g)| walk(g, &mut arm_bound)) {
+                        return true;
+                    }
+                    if walk(&arm.body, &mut arm_bound) {
+                        return true;
+                    }
+                    arm_bounds.push(arm_bound);
+                }
+                if let Some(eb) = else_body {
+                    let mut else_bound = bound.clone();
+                    if walk(eb, &mut else_bound) {
+                        return true;
+                    }
+                    arm_bounds.push(else_bound);
+                    if let Some((first, rest)) = arm_bounds.split_first() {
+                        for name in first {
+                            if rest.iter().all(|b| b.contains(name)) {
+                                bound.insert(name.clone());
+                            }
+                        }
+                    }
+                }
+                false
+            }
             _ => {
                 let mut found = false;
                 e.node.for_each_child(&mut |c| {

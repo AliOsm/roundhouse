@@ -2872,6 +2872,7 @@ fn render_autorun_shim(
     writeln!(s, "__skipped = 0").unwrap();
     if cruby && transactional {
         writeln!(s, "__fixtures_dirty = true").unwrap();
+        writeln!(s, "__last_clean_write_epoch = nil").unwrap();
     }
     for tm in &test_methods {
         // Zero-arg `.new` — mirrors Crystal's `@type.new.test_X` shape.
@@ -2887,7 +2888,6 @@ fn render_autorun_shim(
             writeln!(s, "__did_fail = false").unwrap();
             if transactional {
                 writeln!(s, "__ran_txn = false").unwrap();
-                writeln!(s, "__write_epoch_before = nil").unwrap();
             }
             let wrap_query_cache = transactional && executor_around_test_case;
             writeln!(s, "__run_one = -> {{").unwrap();
@@ -2956,13 +2956,14 @@ fn render_autorun_shim(
             writeln!(s, "begin").unwrap();
             if !reset_lines.is_empty() {
                 if transactional {
-                    writeln!(s, "  if __fixtures_dirty").unwrap();
+                    writeln!(s, "  if __fixtures_dirty || (!__last_clean_write_epoch.nil? && defined?(Db) && Db.respond_to?(:_non_txn_write_epoch) && Db._non_txn_write_epoch != __last_clean_write_epoch)").unwrap();
                     writeln!(s, "    FixtureLoader.with_foreign_keys_deferred do").unwrap();
                     for line in reset_lines {
                         writeln!(s, "      {line}").unwrap();
                     }
                     writeln!(s, "    end").unwrap();
                     writeln!(s, "    __fixtures_dirty = false").unwrap();
+                    writeln!(s, "    __last_clean_write_epoch = (defined?(Db) && Db.respond_to?(:_non_txn_write_epoch)) ? Db._non_txn_write_epoch : nil").unwrap();
                     writeln!(s, "  elsif defined?(FixtureLoader) && FixtureLoader.respond_to?(:clear_caches!)").unwrap();
                     writeln!(s, "    FixtureLoader.clear_caches!").unwrap();
                     writeln!(s, "  end").unwrap();
@@ -2973,9 +2974,6 @@ fn render_autorun_shim(
                     }
                     writeln!(s, "  end").unwrap();
                 }
-            }
-            if transactional {
-                writeln!(s, "  __write_epoch_before = Db._non_txn_write_epoch if defined?(Db) && Db.respond_to?(:_non_txn_write_epoch)").unwrap();
             }
             writeln!(s, "  if __t.respond_to?(:__rh_run_with)").unwrap();
             writeln!(s, "    __t.__rh_run_with(&__run_one)").unwrap();
@@ -3011,7 +3009,7 @@ fn render_autorun_shim(
             writeln!(s, "  end").unwrap();
             if transactional {
                 writeln!(s, "ensure").unwrap();
-                writeln!(s, "  if !__ran_txn || !__t.class.use_transactional_tests || (__t.respond_to?(:run) && defined?(TestBase) && __t.method(:run).owner != TestBase) || (!__write_epoch_before.nil? && defined?(Db) && Db.respond_to?(:_non_txn_write_epoch) && Db._non_txn_write_epoch != __write_epoch_before) || (defined?(Db) && Db.respond_to?(:has_secondary_pools?) && Db.has_secondary_pools?)").unwrap();
+                writeln!(s, "  if !__ran_txn || !__t.class.use_transactional_tests || (__t.respond_to?(:run) && defined?(TestBase) && __t.method(:run).owner != TestBase) || (!__last_clean_write_epoch.nil? && defined?(Db) && Db.respond_to?(:_non_txn_write_epoch) && Db._non_txn_write_epoch != __last_clean_write_epoch) || (defined?(Db) && Db.respond_to?(:has_secondary_pools?) && Db.has_secondary_pools?)").unwrap();
                 writeln!(s, "    __fixtures_dirty = true").unwrap();
                 writeln!(s, "  end").unwrap();
             }

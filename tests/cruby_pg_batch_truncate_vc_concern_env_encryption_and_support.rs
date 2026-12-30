@@ -381,10 +381,12 @@ fn cruby_postgresql_batched_truncate_and_transactional_fixture_reuse() {
                   blocked_ar = true
                 end
                 raise "expected AR write blocked" unless blocked_ar
-                # Nested PG block comments and dollar-quoted / E'...' string literals
+                # Nested PG block comments, dollar-quoted / E'...' literals, identifiers with $tag$,
+                # data-modifying CTEs, and multi-statement SQL after SELECT / BEGIN
                 ActiveRecord::Base.connection.select_value("/* outer /* nested */ UPDATE widgets */ SELECT 1")
                 ActiveRecord::Base.connection.select_value("WITH x AS (SELECT $msg$Press ) UPDATE ( to continue$msg$ AS message) SELECT * FROM x")
                 ActiveRecord::Base.connection.select_value("WITH x AS (SELECT E'foo\\' ) UPDATE (' AS msg) SELECT * FROM x")
+                ActiveRecord::Base.connection.select_value("WITH x AS (SELECT replace('abc', 'a', 'z') AS v) SELECT * FROM x")
                 blocked_nested = false
                 begin
                   Db.exec("/* outer /* nested */ SELECT 1 */ UPDATE widgets SET name = 'blocked'")
@@ -399,6 +401,27 @@ fn cruby_postgresql_batched_truncate_and_transactional_fixture_reuse() {
                   blocked_escape = true
                 end
                 raise "expected E-string closing quote before CTE write blocked" unless blocked_escape
+                blocked_ident_dollar = false
+                begin
+                  Db.exec("WITH foo$tag$ AS (SELECT 1) UPDATE widgets SET name = 'blocked'")
+                rescue ActiveRecord::ReadOnlyError
+                  blocked_ident_dollar = true
+                end
+                raise "expected identifier with $tag$ before CTE write blocked" unless blocked_ident_dollar
+                blocked_cte_write = false
+                begin
+                  Db.exec("WITH changed AS (DELETE FROM widgets RETURNING *) SELECT * FROM changed")
+                rescue ActiveRecord::ReadOnlyError
+                  blocked_cte_write = true
+                end
+                raise "expected data-modifying CTE blocked" unless blocked_cte_write
+                blocked_multi_stmt = false
+                begin
+                  Db.exec("SELECT 1; UPDATE widgets SET name = 'blocked'")
+                rescue ActiveRecord::ReadOnlyError
+                  blocked_multi_stmt = true
+                end
+                raise "expected multi-statement write after SELECT blocked" unless blocked_multi_stmt
               end
               raise "expected restored false" if ActiveRecord::Base.current_preventing_writes
               ActiveRecord::Base.connected_to(role: :reading) do
@@ -535,8 +558,14 @@ module MultiArgSecondHelper
 end
 
 module IntegrationArgFirstHelper
+  class ScopedToken
+    def self.label
+      "scoped-token-ok"
+    end
+  end
+
   def integration_arg_val
-    "int-first"
+    "int-first:#{ScopedToken.label}"
   end
 end
 
@@ -546,11 +575,30 @@ module IntegrationArgSecondHelper
   end
 end
 
+module TransitiveInnerHelper
+  def transitive_reinclude_val
+    "from-inner"
+  end
+end
+
+module TransitiveOuterHelper
+  include TransitiveInnerHelper
+end
+
+module TransitiveMidHelper
+  def transitive_reinclude_val
+    "from-mid"
+  end
+end
+
 ActiveSupport::TestCase.include(DirectFirstHelper)
 ActiveSupport::TestCase.include(DirectLastHelper)
 ActiveSupport::TestCase.include(DirectFirstHelper)
 ActiveSupport::TestCase.include(MultiArgFirstHelper, MultiArgSecondHelper)
 ActionDispatch::IntegrationTest.include(IntegrationArgFirstHelper, IntegrationArgSecondHelper)
+ActionDispatch::IntegrationTest.include(TransitiveOuterHelper)
+ActionDispatch::IntegrationTest.include(TransitiveMidHelper)
+ActionDispatch::IntegrationTest.include(TransitiveInnerHelper)
 "#,
         )
         .write(
@@ -562,10 +610,11 @@ ActionDispatch::IntegrationTest.include(IntegrationArgFirstHelper, IntegrationAr
             r#"require "test_helper"
 
 class IncludePrecedenceControllerTest < ActionDispatch::IntegrationTest
-  test "direct includes follow Ruby MRO for multi-statement, re-include, and multi-arg calls" do
+  test "direct includes follow Ruby MRO for multi-statement, re-include, transitive re-include, nested class, and multi-arg calls" do
     assert_equal "last", direct_order_val
     assert_equal "arg-first", multi_arg_val
-    assert_equal "int-first", integration_arg_val
+    assert_equal "int-first:scoped-token-ok", integration_arg_val
+    assert_equal "from-mid", transitive_reinclude_val
   end
 end
 "#,
