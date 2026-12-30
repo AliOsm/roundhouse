@@ -96,13 +96,15 @@ struct BuiltRule {
     message_key: Option<Symbol>,
     /// The key of an `I18n.t(…)` `message:`.
     message_translation: Option<String>,
+    /// The body of a Proc `message:`.
+    message_proc: Option<Expr>,
     /// The rule's own hash named `allow_nil:` / `allow_blank:`, which
     /// wins over the call-level option (Rails merges the call's options
     /// under each validator's own).
     own_allow_nil: bool,
     own_allow_blank: bool,
-    /// Message options this build does not lower (a Proc `message:` or
-    /// `too_long:`). The rule still runs, with its default message: it
+    /// Message options this build does not lower (a Proc `message:` of
+    /// more than one text or `I18n.t`). The rule still runs, with its default message: it
     /// accepts and rejects the records Rails does, and only the error
     /// text differs, where dropping it would save records Rails rejects.
     message_gaps: Vec<String>,
@@ -121,6 +123,7 @@ impl BuiltRule {
             message: None,
             message_key: None,
             message_translation: None,
+            message_proc: None,
             own_allow_nil: false,
             own_allow_blank: false,
             message_gaps: Vec::new(),
@@ -366,7 +369,10 @@ pub(super) fn parse_validates_call(
         let ValidationRule::Length { min, max, message, allow_nil: own, .. } = &mut draft.rule else { continue };
         // Not each bound's own text where nil fails them all: Rails gives every one the first failed bound's.
         if own.or(allow_nil) == Some(false)
-            && (message.take().is_some() | draft.message_key.take().is_some() | draft.message_translation.take().is_some())
+            && (message.take().is_some()
+                | draft.message_key.take().is_some()
+                | draft.message_translation.take().is_some()
+                | draft.message_proc.take().is_some())
         {
             let key = if min.is_some() { "too_short" } else if max.is_some() { "too_long" } else { "wrong_length" };
             draft.message_gaps.push(format!("length: {key}"));
@@ -505,6 +511,7 @@ pub(super) fn parse_validates_call(
                 message: None,
                 message_key: None,
                 message_translation: None,
+                message_proc: None,
             });
             continue;
         }
@@ -528,6 +535,7 @@ pub(super) fn parse_validates_call(
                 message: draft.message.clone(),
                 message_key: draft.message_key.clone(),
                 message_translation: draft.message_translation.clone(),
+                message_proc: draft.message_proc.clone(),
             };
             if draft.prepend {
                 prepended.push((rule_index, std::cmp::Reverse(attr_index), validation));
@@ -539,6 +547,7 @@ pub(super) fn parse_validates_call(
                     && current.message == draft.message
                     && current.message_key == draft.message_key
                     && current.message_translation == draft.message_translation
+                    && current.message_proc == draft.message_proc
                 {
                     current.rules.push(draft.rule.clone());
                     continue;
@@ -590,14 +599,41 @@ fn translated_message(value: &Node<'_>, class_consts: &super::ClassConsts) -> Op
     string_value(key).or_else(|| symbol_value(key))
 }
 
+/// The body of a Proc `message:`, where it is a String or an `I18n.t`: Rails calls it with the record and the error's data.
+fn proc_message(value: &Node<'_>, file: &str, class_consts: &super::ClassConsts) -> Option<Expr> {
+    let before = super::super::survey::recorded().len();
+    let body = super::message_proc_body(value, file)?;
+    let fills = super::super::message_translations::filled_in;
+    let known = match &*body.node {
+        ExprNode::Lit { value: Literal::Str { value } } => !fills(value),
+        ExprNode::StringInterp { parts } => !parts.iter().any(|p| matches!(p, crate::expr::InterpPart::Text { value } if fills(value))),
+        ExprNode::Send { recv: Some(recv), method, args, block: None, .. } => {
+            matches!(&*recv.node, ExprNode::Const { path } if path.len() == 1 && path[0].as_str() == "I18n")
+                && !class_consts.app_defines("I18n")
+                && matches!(method.as_str(), "t" | "translate")
+                && !args.is_empty()
+        }
+        _ => false,
+    };
+    (known && super::super::survey::recorded().len() == before).then_some(body)
+}
+
 fn push_message(
     value: &Node<'_>,
     kind: &str,
     counted: bool,
+    file: &str,
     class_consts: &super::ClassConsts,
     built: &mut BuiltRule,
 ) {
-    let BuiltRule { message: slot, message_key: key_slot, message_translation: translation, message_gaps: gaps, .. } = built;
+    let BuiltRule { message: slot, message_key: key_slot, message_translation: translation, message_proc: proc, message_gaps: gaps, .. } = built;
+    *proc = proc_message(value, file, class_consts);
+    if proc.is_some() {
+        *slot = None;
+        *key_slot = None;
+        *translation = None;
+        return;
+    }
     *translation = translated_message(value, class_consts);
     if translation.is_some() {
         *slot = None;
@@ -932,7 +968,7 @@ fn parse_uniqueness(value: &Node<'_>, file: &str, class_consts: &super::ClassCon
             },
             "if" => push_condition(&child, file, &mut built.if_cond, "if", &mut gaps),
             "unless" => push_condition(&child, file, &mut built.unless_cond, "unless", &mut gaps),
-            "message" => push_message(&child, "uniqueness", false, class_consts, &mut built),
+            "message" => push_message(&child, "uniqueness", false, file, class_consts, &mut built),
             other => gaps.push(format!("uniqueness: {other}")),
         }
     }
@@ -1345,7 +1381,7 @@ fn parse_acceptance(value: &Node<'_>, file: &str, class_consts: &super::ClassCon
             },
             "if" => push_condition(&child, file, &mut built.if_cond, "if", &mut gaps),
             "unless" => push_condition(&child, file, &mut built.unless_cond, "unless", &mut gaps),
-            "message" => push_message(&child, "acceptance", false, class_consts, &mut built),
+            "message" => push_message(&child, "acceptance", false, file, class_consts, &mut built),
             other => gaps.push(format!("acceptance: {other}")),
         }
     }
@@ -1432,7 +1468,7 @@ fn parse_bool_or_hash(
                 Some(false) => built.own_allow_nil = true,
                 _ => gaps.push("allow_nil".to_string()),
             },
-            "message" => push_message(&child, name, false, class_consts, &mut built),
+            "message" => push_message(&child, name, false, file, class_consts, &mut built),
             "allow_blank" | "strict" | "except_on" => gaps.push(format!("{name}: {key}")),
             // Not a gap: Rails' presence and absence validators read no other key (lobsters' `presence: { with: true }`)
             _ => {}
@@ -1645,7 +1681,7 @@ fn parse_numericality(value: &Node<'_>, file: &str, class_consts: &super::ClassC
                 Some(flag) => allow_blank = Some(flag),
                 None => gaps.push("allow_blank".to_string()),
             },
-            "message" => push_message(&child, "numericality", false, class_consts, &mut built),
+            "message" => push_message(&child, "numericality", false, file, class_consts, &mut built),
             other if NUMERICALITY_OPTIONS.contains(&other) => gaps.push(format!("numericality: {other}")),
             other => ignored_validator_option("numericality", other, NUMERICALITY_OPTIONS, &assoc, file),
         }
@@ -1717,7 +1753,7 @@ fn parse_set(value: &Node<'_>, file: &str, exclusion: bool, class_consts: &super
                 }
                 None => gaps.push("allow_blank".to_string()),
             },
-            "message" => push_message(&child, label, false, class_consts, &mut built),
+            "message" => push_message(&child, label, false, file, class_consts, &mut built),
             other => gaps.push(format!("{label}: {other}")),
         }
     }
@@ -1794,7 +1830,7 @@ fn parse_comparison(value: &Node<'_>, file: &str, class_consts: &super::ClassCon
                 }
                 None => gaps.push("allow_blank".to_string()),
             },
-            "message" => push_message(&child, "comparison", false, class_consts, &mut built),
+            "message" => push_message(&child, "comparison", false, file, class_consts, &mut built),
             other => gaps.push(format!("comparison: {other}")),
         }
     }
@@ -1927,7 +1963,7 @@ fn parse_format(value: &Node<'_>, file: &str, class_consts: &super::ClassConsts)
                 Some(flag) => allow_blank = Some(flag),
                 None => gaps.push("allow_blank".to_string()),
             },
-            "message" => push_message(&child, "format", false, class_consts, &mut built),
+            "message" => push_message(&child, "format", false, file, class_consts, &mut built),
             other => gaps.push(format!("format: {other}")),
         }
     }
@@ -2125,7 +2161,8 @@ fn parse_length_rule(value: &ruby_prism::Node<'_>, file: &str, class_consts: &su
             "message" => {
                 has_message = true;
                 built.message_translation = translated_message(&child, class_consts);
-                if built.message_translation.is_some() {
+                built.message_proc = proc_message(&child, file, class_consts);
+                if built.message_translation.is_some() || built.message_proc.is_some() {
                     message = None;
                     built.message_key = None;
                 } else if let Some(sym) = symbol_value(&child) {
@@ -2140,7 +2177,7 @@ fn parse_length_rule(value: &ruby_prism::Node<'_>, file: &str, class_consts: &su
             }
             "too_long" | "too_short" | "wrong_length" => {
                 let mut own = BuiltRule::bare(ValidationRule::Presence);
-                push_message(&child, "length", true, class_consts, &mut own);
+                push_message(&child, "length", true, file, class_consts, &mut own);
                 bound_messages.insert(key, own);
             }
             "on" => match context_guard(&child) {
@@ -2192,13 +2229,14 @@ fn parse_length_rule(value: &ruby_prism::Node<'_>, file: &str, class_consts: &su
                     message = own.message;
                     rule.message_key = own.message_key;
                     rule.message_translation = own.message_translation;
+                    rule.message_proc = own.message_proc;
                 }
             }
             rule.rule = ValidationRule::Length { min, max, is, message, allow_nil };
             rules.push(rule);
         }
         let own_message = |r: &BuiltRule| {
-            r.message_key.is_some() || r.message_translation.is_some() || matches!(r.rule, ValidationRule::Length { message: Some(_), .. })
+            r.message_key.is_some() || r.message_translation.is_some() || r.message_proc.is_some() || matches!(r.rule, ValidationRule::Length { message: Some(_), .. })
         };
         if rules.iter().any(own_message) {
             rules[0].message_gaps = built.message_gaps;

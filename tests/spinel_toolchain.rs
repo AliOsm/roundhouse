@@ -36,10 +36,10 @@ mod layout_by_action;
 mod route_params_app;
 #[path = "spinel_toolchain/route_params.rs"]
 mod route_params;
-#[path = "support/scoped_groups_app.rs"]
-mod scoped_groups_app;
-#[path = "spinel_toolchain/scoped_groups.rs"]
-mod scoped_groups;
+#[path = "support/macro_argument_block_app.rs"]
+mod macro_argument_block_app;
+#[path = "spinel_toolchain/macro_argument_block.rs"]
+mod macro_argument_block;
 #[path = "support/relation_argument_forms_app.rs"]
 mod relation_argument_forms_app;
 #[path = "spinel_toolchain/relation_argument_forms.rs"]
@@ -255,6 +255,10 @@ mod scopeless_form_fields;
 mod importmap_nonce_app;
 #[path = "spinel_toolchain/importmap_nonce.rs"]
 mod importmap_nonce;
+#[path = "support/importmap_preloads_app.rs"]
+mod importmap_preloads_app;
+#[path = "spinel_toolchain/importmap_preloads.rs"]
+mod importmap_preloads;
 #[path = "support/command_argument_parens_app.rs"]
 mod command_argument_parens_app;
 #[path = "spinel_toolchain/command_argument_parens.rs"]
@@ -415,6 +419,10 @@ mod closure_tree_app;
 mod closure_tree;
 #[path = "spinel_toolchain/prepended_form.rs"]
 mod prepended_form;
+#[path = "support/date_from_parts_app.rs"]
+mod date_from_parts_app;
+#[path = "spinel_toolchain/date_from_parts.rs"]
+mod date_from_parts;
 #[path = "support/local_object_defs_app.rs"]
 mod local_object_defs_app;
 #[path = "spinel_toolchain/local_object_defs.rs"]
@@ -689,6 +697,10 @@ mod test_creates;
 mod broadcasts_declared_contract;
 #[path = "spinel_toolchain/broadcasts_declared.rs"]
 mod broadcasts_declared;
+#[path = "support/scoped_groups_app.rs"]
+mod scoped_groups_app;
+#[path = "spinel_toolchain/scoped_groups.rs"]
+mod scoped_groups;
 #[path = "support/turbo_forms.rs"]
 mod turbo_forms_contract;
 #[path = "spinel_toolchain/turbo_forms.rs"]

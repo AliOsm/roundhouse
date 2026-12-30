@@ -14299,10 +14299,9 @@ fn scan_type_literals(
 /// ```
 ///
 /// We parse the AST directly rather than evaluating the Ruby so
-/// ingest stays deterministic across environments. `preload:` /
-/// `ignore:` kwargs are accepted-and-skipped; they don't affect
-/// the rendered importmap tags' name→path entries for our
-/// current needs.
+/// ingest stays deterministic across environments. What is not one of
+/// them, or not written out, is reported: a pin left out is a page
+/// whose script does not load.
 fn ingest_importmap<V: Vfs + ?Sized>(
     vfs: &V,
     source: &str,
@@ -14322,7 +14321,7 @@ pub(super) fn ingest_importmap_of<V: Vfs + ?Sized>(
     file: &str,
     engine: Option<&[String]>,
 ) -> IngestResult<crate::app::Importmap> {
-    use crate::app::{Importmap, ImportmapPin};
+    use crate::app::{Importmap, ImportmapPin, Preload};
     super::sources::register(file, source);
     let result = super::prism::parse(source.as_bytes(), file);
     let root = result.node();
@@ -14330,111 +14329,146 @@ pub(super) fn ingest_importmap_of<V: Vfs + ?Sized>(
         file: file.into(),
         message: "importmap.rb is not a program".into(),
     })?;
-    let stmts = program.statements();
+    struct Dir {
+        dir: String,
+        under: Option<String>,
+        to: Option<String>,
+        preload: Preload,
+    }
+    // As `Importmap::Map` holds them: a Hash of each, where a later pin of a name replaces the first in its place.
     let mut pins: Vec<ImportmapPin> = Vec::new();
-    for stmt in stmts.body().iter() {
-        let Some(call) = stmt.as_call_node() else {
-            continue;
+    let mut dirs: Vec<Dir> = Vec::new();
+    let put = |pins: &mut Vec<ImportmapPin>, pin: ImportmapPin| match pins.iter_mut().find(|p| p.name == pin.name) {
+        Some(held) => *held = pin,
+        None => pins.push(pin),
+    };
+    let statements = program.statements();
+    for stmt in statements.body().iter() {
+        let unread = |why: &str| {
+            let at = stmt.location().start_offset();
+            let line = source.as_bytes()[..at].iter().filter(|b| **b == b'\n').count() + 1;
+            survey::continue_or_fail(IngestError::Unsupported { file: format!("{file}:{line}"), message: format!("import map: {why}") })
         };
-        // Skip receiver-qualified calls; we only recognize top-
-        // level `pin` / `pin_all_from`.
-        if call.receiver().is_some() {
-            continue;
-        }
-        let name = call.name();
-        let name_str = name.as_slice();
-        let Ok(method) = std::str::from_utf8(name_str) else {
-            continue;
-        };
-        let args: Vec<Node<'_>> = call
-            .arguments()
-            .map(|a| a.arguments().iter().collect())
-            .unwrap_or_default();
-
-        match method {
+        let call = stmt.as_call_node().filter(|c| c.receiver().is_none());
+        let method = call.as_ref().map(|c| super::util::constant_id_str(&c.name()).to_string()).unwrap_or_default();
+        let args: Vec<Node<'_>> = call.as_ref().and_then(|c| c.arguments()).map(|a| a.arguments().iter().collect()).unwrap_or_default();
+        match method.as_str() {
             "pin" => {
-                // First positional arg is the name (Str literal);
-                // optional `to:` kwarg overrides the derived path.
-                let Some(name_arg) = args.first() else {
+                let (Some(name), Some(options)) = (args.first().and_then(string_literal_value), pin_options(&args[1.min(args.len())..])) else {
+                    unread("this `pin` is not written out")?;
                     continue;
                 };
-                let Some(name) = string_literal_value(name_arg) else {
-                    continue;
-                };
-                let to = args.iter().skip(1).find_map(|a| extract_kwarg_str(a, "to"));
-                let path = match to {
-                    Some(filename) => format!("/assets/{filename}"),
-                    None => format!("/assets/{name}.js"),
-                };
-                pins.push(ImportmapPin { name, path });
+                let path = asset_path(&options.to.unwrap_or_else(|| format!("{name}.js")));
+                put(&mut pins, ImportmapPin { name, path, preload: options.preload, of_a_directory: false });
             }
             "pin_all_from" => {
-                // `pin_all_from "dir", under: "ns"` — walk dir and
-                // add a pin per *.js file. Name is `ns/basename`;
-                // path is `/assets/ns/basename.js`.
-                let Some(dir_arg) = args.first() else {
+                let dir = args.first().and_then(|d| string_literal_value(d).or_else(|| engine.and_then(|e| engine_root_join(d, e))));
+                let (Some(dir), Some(options)) = (dir, pin_options(&args[1.min(args.len())..])) else {
+                    unread("this `pin_all_from` is not written out")?;
                     continue;
                 };
-                let Some(dir_str) = string_literal_value(dir_arg).or_else(|| engine.and_then(|e| engine_root_join(dir_arg, e))) else {
-                    continue;
-                };
-                let under = args
-                    .iter()
-                    .skip(1)
-                    .find_map(|a| extract_kwarg_str(a, "under"));
-                // importmap-rails' `to:`: the asset path the files live under, when it is not `under:`.
-                let to = args.iter().skip(1).find_map(|a| extract_kwarg_str(a, "to")).or_else(|| under.clone());
-                let walk_dir = app_dir.join(&dir_str);
-                if !vfs.is_dir(&walk_dir) {
-                    continue;
-                }
-                // RECURSIVE. importmap-rails globs `**/*.js` and names
-                // each pin by its path RELATIVE to the pinned root, so
-                // `app/javascript/lib/autocomplete/helpers.js` pins as
-                // `lib/autocomplete/helpers`. Reading one level deep
-                // dropped seventeen of campfire's modules — every file
-                // under `lib/autocomplete/` and `lib/rich_text/` — from
-                // both the import map and the page's modulepreloads,
-                // which is a page that loads and a composer whose
-                // autocomplete never resolves its imports.
-                let mut entries: Vec<PathBuf> = Vec::new();
-                collect_js_tree(vfs, &walk_dir, &mut entries)?;
-                entries.sort();
-                for entry in entries {
-                    let Ok(rel) = entry.strip_prefix(&walk_dir) else { continue };
-                    let Some(rel) = rel.to_str() else { continue };
-                    // MEASURED against the oracle's rendered import map:
-                    // a trailing `index.js` names its DIRECTORY, at any
-                    // depth (`controllers/index.js` → `controllers`),
-                    // matching JS module resolution.
-                    let stem = rel
-                        .strip_suffix(".js")
-                        .unwrap_or(rel)
-                        .trim_end_matches("index")
-                        .trim_end_matches('/')
-                        .to_string();
-                    let name = match (&under, stem.is_empty()) {
-                        (Some(ns), true) => ns.clone(),
-                        (Some(ns), false) => format!("{ns}/{stem}"),
-                        (None, true) => continue,
-                        (None, false) => stem.clone(),
-                    };
-                    let file = rel.strip_suffix(".js").unwrap_or(rel);
-                    let path = match &to {
-                        Some(ns) => format!("/assets/{ns}/{file}.js"),
-                        None => format!("/assets/{file}.js"),
-                    };
-                    pins.push(ImportmapPin { name, path });
+                let entry = Dir { dir, under: options.under, to: options.to, preload: options.preload };
+                match dirs.iter_mut().find(|d| d.dir == entry.dir) {
+                    Some(held) => *held = entry,
+                    None => dirs.push(entry),
                 }
             }
-            _ => {}
+            "enable_integrity!" if writes_no_integrity(vfs, app_dir, source) => {}
+            "enable_integrity!" => unread("the hashes `enable_integrity!` writes are not supported")?,
+            _ => unread("only `pin` and `pin_all_from` are read")?,
+        }
+    }
+    // After every `pin`, wherever they are written.
+    for Dir { dir, under, to, preload } in dirs {
+        let root = app_dir.join(&dir);
+        if !vfs.is_dir(&root) {
+            continue;
+        }
+        let mut files: Vec<PathBuf> = Vec::new();
+        collect_js_tree(vfs, &root, &mut files)?;
+        // Not `sort()`, which compares by component: of `foo.js` and `foo/index.js`, both `foo`, the later one is served.
+        files.sort_by(|a, b| a.as_os_str().cmp(b.as_os_str()));
+        for path in files {
+            let Some(rel) = path.strip_prefix(&root).ok().and_then(|p| p.to_str()) else { continue };
+            let stem = rel.rsplit_once('.').map_or(rel, |(stem, _)| stem);
+            // `index.js` names its directory; `special_index.js` is a module of its own.
+            let stem = if stem == "index" { "" } else { stem.strip_suffix("/index").unwrap_or(stem) };
+            // An empty `under:` is kept, where an empty `to:` is not.
+            let name = [under.as_deref(), Some(stem).filter(|s| !s.is_empty())].into_iter().flatten().collect::<Vec<_>>().join("/");
+            let logical = [to.as_deref().or(under.as_deref()).unwrap_or(""), rel].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("/");
+            put(&mut pins, ImportmapPin { name, path: asset_path(&logical), preload: preload.clone(), of_a_directory: true });
         }
     }
     Ok(Importmap { pins })
 }
 
-/// Every `*.js` under `dir`, at any depth — importmap-rails'
-/// `Dir[path.join("**/*.js")]`.
+fn names_algorithm(line: &str) -> bool {
+    let line = line.trim();
+    line.contains("integrity_hash_algorithm") && !line.starts_with('#') && !line.ends_with("= nil")
+}
+
+/// Whether `enable_integrity!` changes nothing: Propshaft answers no hash until the app names an algorithm, and no pin gives its own.
+fn writes_no_integrity<V: Vfs + ?Sized>(vfs: &V, app_dir: &Path, source: &str) -> bool {
+    let config = app_dir.join("config");
+    let files = [config.clone(), config.join("environments"), config.join("initializers")]
+        .iter()
+        .flat_map(|dir| vfs.read_dir(dir).unwrap_or_default())
+        .filter(|p| p.extension().is_some_and(|e| e == "rb"))
+        .collect::<Vec<_>>();
+    vfs.read_to_string(&app_dir.join("Gemfile.lock")).is_ok_and(|lock| crate::gems::Lockfile::parse(&lock).has("propshaft"))
+        && !source.contains("sha256-") && !source.contains("sha384-") && !source.contains("sha512-")
+        && !files.iter().any(|f| vfs.read_to_string(f).is_ok_and(|text| text.lines().any(names_algorithm)))
+}
+
+/// `path_to_asset`, before the digest: a URL and a path from the root are their own.
+fn asset_path(path: &str) -> String {
+    let scheme = path.to_ascii_lowercase();
+    let url = scheme.split_once("://").is_some_and(|(s, _)| !s.is_empty() && s.bytes().all(|b| b == b'-' || b.is_ascii_lowercase()));
+    let whole = url || path.starts_with('/') || scheme.starts_with("data:") || scheme.starts_with("cid:");
+    if whole { path.to_string() } else { format!("/assets/{path}") }
+}
+
+struct PinOptions {
+    to: Option<String>,
+    under: Option<String>,
+    preload: crate::app::Preload,
+}
+
+/// The options of a pin, or `None` where one is not a literal.
+fn pin_options(rest: &[Node<'_>]) -> Option<PinOptions> {
+    use crate::app::Preload;
+    let mut options = PinOptions { to: None, under: None, preload: Preload::Always };
+    let [hash] = rest else { return rest.is_empty().then_some(options) };
+    for element in hash.as_keyword_hash_node()?.elements().iter() {
+        let pair = element.as_assoc_node()?;
+        let key = String::from_utf8_lossy(pair.key().as_symbol_node()?.unescaped()).into_owned();
+        let value = pair.value();
+        let text = |node: &Node<'_>| string_literal_value(node).or_else(|| node.as_symbol_node().map(|s| format!(":{}", String::from_utf8_lossy(s.unescaped()))));
+        match key.as_str() {
+            "to" if value.as_nil_node().is_none() => options.to = Some(string_literal_value(&value)?),
+            "under" if value.as_nil_node().is_none() => options.under = Some(string_literal_value(&value)?),
+            "to" | "under" => {}
+            "preload" => {
+                options.preload = if value.as_true_node().is_some() {
+                    Preload::Always
+                } else if value.as_false_node().is_some() || value.as_nil_node().is_some() {
+                    Preload::Never
+                } else if let Some(list) = value.as_array_node() {
+                    Preload::For(list.elements().iter().map(|e| text(&e)).collect::<Option<_>>()?)
+                } else {
+                    Preload::For(vec![text(&value)?])
+                }
+            }
+            // Read only under `enable_integrity!`.
+            "integrity" => {}
+            _ => return None,
+        }
+    }
+    Some(options)
+}
+
+/// Every `*.js` and `*.jsm` under `dir`, at any depth — importmap-rails'
+/// `Dir[path.join("**/*.js{,m}")]`.
 fn collect_js_tree<V: Vfs + ?Sized>(
     vfs: &V,
     dir: &Path,
@@ -14443,7 +14477,7 @@ fn collect_js_tree<V: Vfs + ?Sized>(
     for entry in vfs.read_dir(dir)? {
         if vfs.is_dir(&entry) {
             collect_js_tree(vfs, &entry, out)?;
-        } else if entry.extension().and_then(|e| e.to_str()) == Some("js") {
+        } else if matches!(entry.extension().and_then(|e| e.to_str()), Some("js" | "jsm")) {
             out.push(entry);
         }
     }
@@ -14469,23 +14503,6 @@ fn engine_root_join(node: &Node<'_>, engine: &[String]) -> Option<String> {
 fn string_literal_value(node: &Node<'_>) -> Option<String> {
     let s = node.as_string_node()?;
     Some(String::from_utf8_lossy(s.unescaped()).into_owned())
-}
-
-fn extract_kwarg_str(arg: &Node<'_>, key: &str) -> Option<String> {
-    let hash = arg.as_keyword_hash_node()?;
-    for element in hash.elements().iter() {
-        let Some(pair) = element.as_assoc_node() else {
-            continue;
-        };
-        let k = pair.key();
-        let k_node = k.as_symbol_node()?;
-        let k_str = String::from_utf8_lossy(k_node.unescaped()).into_owned();
-        if k_str != key {
-            continue;
-        }
-        return string_literal_value(&pair.value());
-    }
-    None
 }
 
 /// Every `.yml`/`.yaml` under `dir`, RECURSIVELY. Rails fixture sets
@@ -19325,19 +19342,15 @@ pub(super) fn importmap_json_method(pins: &[crate::app::ImportmapPin]) -> Option
     if pins.is_empty() {
         return None;
     }
-    let mut json = String::from("{\n  \"imports\": {\n");
-    for (i, pin) in pins.iter().enumerate() {
-        if i > 0 {
-            json.push_str(",\n");
-        }
-        json.push_str("    \"");
-        json.push_str(&json_escape(&pin.name));
-        json.push_str("\": \"");
-        json.push_str(&json_escape(&pin.path));
-        json.push('"');
+    Some(format!("def importmap_json\n  {:?}\nend\n", importmap_json(pins)))
+}
+
+pub(crate) fn importmap_json(pins: &[crate::app::ImportmapPin]) -> String {
+    if pins.is_empty() {
+        return "{\n  \"imports\": {}\n}".to_string();
     }
-    json.push_str("\n  }\n}");
-    Some(format!("def importmap_json\n  {json:?}\nend\n"))
+    let lines: Vec<String> = pins.iter().map(|p| format!("    \"{}\": \"{}\"", json_escape(&p.name), json_escape(&p.path))).collect();
+    format!("{{\n  \"imports\": {{\n{}\n  }}\n}}", lines.join(",\n"))
 }
 
 fn json_escape(s: &str) -> String {
@@ -25164,11 +25177,8 @@ mod importmap_json_tests {
     #[test]
     fn importmap_json_is_the_pretty_script_body() {
         let pins = vec![
-            ImportmapPin { name: "application".into(), path: "/assets/application.js".into() },
-            ImportmapPin {
-                name: "@hotwired/turbo-rails".into(),
-                path: "/assets/turbo.js".into(),
-            },
+            ImportmapPin::new("application", "/assets/application.js"),
+            ImportmapPin::new("@hotwired/turbo-rails", "/assets/turbo.js"),
         ];
         let method = importmap_json_method(&pins).expect("pins");
         let json = "{\n  \"imports\": {\n    \"application\": \"/assets/application.js\",\n    \"@hotwired/turbo-rails\": \"/assets/turbo.js\"\n  }\n}";
