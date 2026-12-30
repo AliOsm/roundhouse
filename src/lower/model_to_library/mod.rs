@@ -1751,12 +1751,62 @@ fn replayed_class_body(model: &Model) -> Vec<Expr> {
         .collect()
 }
 
-pub(crate) fn writes_class_ivar(expr: &Expr) -> bool {
+pub(crate) fn touches_class_ivar(expr: &Expr) -> bool {
+    touches_class_state(expr, false)
+}
+
+/// Receiverless calls that are Kernel's and `Object`'s own, not a macro of the class.
+pub(crate) const PLAIN_CALLS: &[&str] = &[
+    "Array", "Float", "Hash", "Integer", "String", "catch", "fail", "format", "instance_eval", "instance_exec", "loop",
+    "p", "pp", "print", "printf", "puts", "raise", "sleep", "sprintf", "tap", "then", "warn",
+];
+
+/// Calls whose block is the body of a method, which runs later.
+pub(crate) const METHOD_BODY_CALLS: &[&str] = &["define_method", "define_singleton_method"];
+
+/// Whether a class-body statement has to run where it stands because it names
+/// an instance variable of the class (with `cvars`, or a class variable),
+/// whatever its shape: it may change it, and Ruby runs it either way. A call
+/// on the class itself (a macro, `self.x = …`) and a constant write have
+/// their own rules.
+pub(crate) fn touches_class_state(expr: &Expr, cvars: bool) -> bool {
+    use crate::expr::LValue;
+    fn on_self(recv: &Expr) -> bool {
+        matches!(&*recv.node, ExprNode::SelfRef)
+    }
+    fn named(target: &LValue, cvars: bool) -> bool {
+        match target {
+            LValue::Ivar { .. } => true,
+            LValue::Var { name, .. } => cvars && name.as_str().starts_with("@@"),
+            _ => false,
+        }
+    }
+    fn mentions(e: &Expr, cvars: bool) -> bool {
+        match &*e.node {
+            ExprNode::Ivar { .. } => return true,
+            ExprNode::Var { name, .. } if cvars && name.as_str().starts_with("@@") => return true,
+            // Not evaluated, so `for_each_child` leaves it out; the statement still names the state.
+            ExprNode::Defined { operand } => return mentions(operand, cvars),
+            ExprNode::Assign { target, .. } | ExprNode::OpAssign { target, .. } if named(target, cvars) => return true,
+            ExprNode::MultiAssign { targets, .. } if targets.iter().any(|t| named(t, cvars)) => return true,
+            ExprNode::Send { recv, method, args, .. } if METHOD_BODY_CALLS.contains(&method.as_str()) => {
+                return recv.iter().chain(args).any(|e| mentions(e, cvars));
+            }
+            _ => {}
+        }
+        let mut found = false;
+        e.node.for_each_child(&mut |child| found = found || mentions(child, cvars));
+        found
+    }
     match &*expr.node {
-        ExprNode::Assign { target: crate::expr::LValue::Ivar { .. }, .. }
-        | ExprNode::OpAssign { target: crate::expr::LValue::Ivar { .. }, .. } => true,
-        ExprNode::Send { recv: Some(r), block: None, .. } => matches!(&*r.node, ExprNode::Ivar { .. }),
-        _ => false,
+        ExprNode::Send { recv, method, .. } if recv.as_ref().is_none_or(on_self) && !PLAIN_CALLS.contains(&method.as_str()) => false,
+        ExprNode::Assign { target: LValue::Attr { recv, .. }, .. } | ExprNode::OpAssign { target: LValue::Attr { recv, .. }, .. }
+            if on_self(recv) =>
+        {
+            false
+        }
+        ExprNode::Assign { target: LValue::Const { .. }, .. } => false,
+        _ => mentions(expr, cvars),
     }
 }
 

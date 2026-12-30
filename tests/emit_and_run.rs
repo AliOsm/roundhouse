@@ -239,6 +239,10 @@ mod record_time_iso8601_app;
 mod view_request;
 #[path = "emit_and_run/current_page.rs"]
 mod current_page;
+#[path = "support/current_page_in_helper_app.rs"]
+mod current_page_in_helper_app;
+#[path = "emit_and_run/current_page_in_helper.rs"]
+mod current_page_in_helper;
 #[path = "emit_and_run/strict_json_render_escape.rs"]
 mod strict_json_render_escape;
 #[path = "emit_and_run/stylesheet_helper.rs"]
@@ -930,6 +934,8 @@ mod class_configuration;
 mod class_body_calls_contract;
 #[path = "emit_and_run/class_body_calls.rs"]
 mod class_body_calls;
+#[path = "emit_and_run/class_body_state.rs"]
+mod class_body_state;
 #[path = "support/dry_initializer.rs"]
 mod dry_initializer;
 #[path = "support/runtime_block_signature.rs"]

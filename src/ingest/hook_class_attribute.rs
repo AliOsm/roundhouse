@@ -156,7 +156,7 @@ fn expand_class_bodies(app: &mut App) {
 /// in a Concern's `included` block that the concern splice put there.
 /// The defs go first, as a library class's do; the seed stays where the
 /// declaration stood, and runs when the class body does
-/// (`model_to_library::writes_class_ivar`). The declaring model's reader
+/// (`model_to_library::touches_class_ivar`). The declaring model's reader
 /// reads its own value; a model below it reads its own once written, else
 /// its parent's.
 fn expand_model_bodies(app: &mut App) {
