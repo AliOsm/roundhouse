@@ -111,8 +111,9 @@ pub(super) fn harvest(source: &[u8], file: &str) -> Vec<Harvested> {
             let Some(got) = got.filter(|got: &Vec<ModelBodyItem>| !got.is_empty() && got.iter().all(is_declaration)) else {
                 continue;
             };
-            // An association or a scope is read from its own call, as below.
-            if method == "with_options" && !got.iter().all(|item| matches!(item, ModelBodyItem::Validation { .. })) {
+            // An association or a scope is read from its own call, as below. Nor one whose calls may be the class's own.
+            let answered = own.iter().any(|name| matches!(name.as_str(), "validate" | "validates" | "with_options"));
+            if method == "with_options" && (answered || !got.iter().all(|item| matches!(item, ModelBodyItem::Validation { .. }))) {
                 continue;
             }
             if let [ModelBodyItem::Scope { scope, .. }] = got.as_slice() {
