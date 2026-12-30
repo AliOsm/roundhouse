@@ -1561,7 +1561,8 @@ module ActionView
       importmap_json_tag(json) + "\n" + importmap_preload_tags(preloads) + "\n" + importmap_module_tag(imports)
     end
 
-    # `named` holds the entry points each path is preloaded for, one to a line, and "" for all of them.
+    # `named` holds a line for each entry point a path is preloaded for, the entry point and the path, and `*` for all of them.
+    # Not a list beside `paths`: no way to walk two at once emits for every target.
     def self.importmap_tags_for(json, paths, named, entry)
       importmap_json_tag(json) + "\n" + importmap_preload_tags_for(paths, named, entry) + "\n" + importmap_module_tag(%(import "#{entry}"))
     end
@@ -1577,12 +1578,8 @@ module ActionView
 
     def self.importmap_preload_tags_for(paths, named, entry)
       chosen = []
-      i = 0
       paths.each do |path|
-        names = named[i]
-        wanted = names == "" || "\n#{names}\n".include?("\n#{entry}\n")
-        chosen << path if wanted && !chosen.include?(path)
-        i += 1
+        chosen << path if named.include?("\n#{entry} #{path}\n") || named.include?("\n* #{path}\n")
       end
       importmap_preload_tags(chosen)
     end

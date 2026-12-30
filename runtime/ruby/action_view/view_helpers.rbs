@@ -254,10 +254,10 @@ module ActionView
     ) -> String
   
     def self.importmap_tags: (String json, Array[String] preloads, String imports) -> String
-    def self.importmap_tags_for: (String json, Array[String] paths, Array[String] named, String entry) -> String
+    def self.importmap_tags_for: (String json, Array[String] paths, String named, String entry) -> String
     def self.importmap_json_tag: (String json) -> String
     def self.importmap_preload_tags: (Array[String] paths) -> String
-    def self.importmap_preload_tags_for: (Array[String] paths, Array[String] named, String entry) -> String
+    def self.importmap_preload_tags_for: (Array[String] paths, String named, String entry) -> String
     def self.importmap_module_tag: (String imports) -> String
     def self.importmap_nonce_attr: () -> String
   

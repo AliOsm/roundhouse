@@ -160,7 +160,7 @@ fn plain(pins: &[ImportmapPin]) -> bool {
 
 enum Preloads {
     Known(Expr),
-    /// Every path, and beside each the entry points it is for, one to a line (`""` for all).
+    /// Every path, and a line `<entry point> <path>` for each it is preloaded for (`*` for all).
     ByEntry(Expr, Expr),
 }
 
@@ -190,18 +190,21 @@ fn preloads(pins: &[ImportmapPin], entry: &Expr) -> Result<Preloads, &'static st
     if !one_value(entry) || matches!(entry.ty, Some(Ty::Sym)) {
         return Err("a pin names the entry points it preloads for, and this entry point is not known to be one String");
     }
-    let mut paths = Vec::new();
-    let mut named = Vec::new();
+    let all = "*".to_string();
+    let mut paths: Vec<&str> = Vec::new();
+    let mut named = String::from("\n");
     for pin in pins {
         let names = match &pin.preload {
-            Preload::Always => String::new(),
-            Preload::For(names) if !names.is_empty() => names.join("\n"),
+            Preload::Always => std::slice::from_ref(&all),
+            Preload::For(names) if !names.is_empty() => names.as_slice(),
             _ => continue,
         };
-        paths.push(text(&pin.path, span));
-        named.push(text(&names, span));
+        if !paths.contains(&pin.path.as_str()) {
+            paths.push(&pin.path);
+        }
+        names.iter().for_each(|name| named.push_str(&format!("{name} {}\n", pin.path)));
     }
-    Ok(Preloads::ByEntry(strings(paths, span), strings(named, span)))
+    Ok(Preloads::ByEntry(strings(paths.into_iter().map(|p| text(p, span)).collect(), span), text(&named, span)))
 }
 
 /// Not an Array, which `import "…"` and a path would write as its `inspect`.
