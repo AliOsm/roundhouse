@@ -4,12 +4,26 @@
 
 use crate::app::App;
 use crate::dialect::{ModelBodyItem, ValidationRule};
+use crate::expr::{Expr, ExprNode, Literal};
 use crate::i18n::{Catalog, Translate, Translation};
 
 pub(super) fn write_messages(app: &mut App) {
     let catalog = app.i18n.clone();
     for item in app.models.iter_mut().flat_map(|m| &mut m.body) {
         let ModelBodyItem::Validation { validation, span, .. } = item else { continue };
+        if let Some(key) = validation.message_proc.as_ref().and_then(filled_key)
+            && fills(&catalog, &key)
+        {
+            validation.message_proc = None;
+            let mut gap = crate::diagnostic::Diagnostic::unsupported(
+                *span,
+                None,
+                format!("validates :{}, message:", validation.attribute),
+                format!("the translation `{key}` names a value Rails fills in after the Proc answers; the rule runs with its default message"),
+            );
+            gap.severity = crate::diagnostic::Severity::Warning;
+            super::prism::push(gap);
+        }
         let Some(key) = validation.message_translation.take() else { continue };
         let text = match text_of(&catalog, &key, matches!(validation.rules.as_slice(), [ValidationRule::Length { .. }])) {
             Ok(text) => text,
@@ -30,6 +44,60 @@ pub(super) fn write_messages(app: &mut App) {
             _ => validation.message = Some(text),
         }
     }
+}
+
+/// The key of `I18n.t("key")` with nothing beside it: with values of its own, I18n fills the text in or raises.
+fn filled_key(expr: &Expr) -> Option<String> {
+    let ExprNode::Send { args, .. } = &*expr.node else { return None };
+    match args.as_slice() {
+        [key] => match &*key.node {
+            ExprNode::Lit { value: Literal::Str { value } } => Some(value.clone()),
+            ExprNode::Lit { value: Literal::Sym { value } } => Some(value.to_string()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Whether Rails, which reads a Proc's answer as a translation, changes it: a value named, or a `%%`.
+pub(super) fn filled_in(text: &str) -> bool {
+    ["%{", "%<", "%%"].iter().any(|mark| text.contains(mark))
+}
+
+/// The Proc messages whose key is built as the app runs, for a target that writes no Ruby: the lookup is a `case`, which
+/// those targets do not write inside another expression.
+pub(crate) fn drop_computed_keys(app: &mut App, target: &str) -> Vec<crate::diagnostic::Diagnostic> {
+    fn computed(e: &Expr) -> bool {
+        let here = matches!(&*e.node, ExprNode::Send { recv: Some(recv), args, .. }
+            if matches!(&*recv.node, ExprNode::Const { path } if path.last().is_some_and(|p| p.as_str() == "I18n"))
+                && !args.first().is_some_and(|key| matches!(&*key.node, ExprNode::Lit { .. })));
+        let mut found = here;
+        e.node.for_each_child(&mut |c| found |= computed(c));
+        found
+    }
+    let mut out = Vec::new();
+    for item in app.models.iter_mut().flat_map(|m| &mut m.body) {
+        let ModelBodyItem::Validation { validation, span, .. } = item else { continue };
+        if validation.message_proc.take_if(|message| computed(message)).is_some() {
+            let mut gap = crate::diagnostic::Diagnostic::unsupported(
+                *span,
+                Some(crate::ident::Symbol::from(target)),
+                format!("validates :{}, message:", validation.attribute),
+                "a translation key built as the app runs is read only on the Ruby family; the rule runs with its default message",
+            );
+            gap.severity = crate::diagnostic::Severity::Warning;
+            out.push(gap);
+        }
+    }
+    out
+}
+
+/// Whether the text of `key` names a value in any locale.
+fn fills(catalog: &Catalog, key: &str) -> bool {
+    let call = Translate { key: key.to_string(), ..Default::default() };
+    catalog.variants(&catalog.locales()).iter().any(|variant| {
+        matches!(catalog.resolve_in(&variant.locale, variant.fallbacks.as_deref(), &call), Ok(Translation::One(text)) if filled_in(&text))
+    })
 }
 
 /// What `I18n.t(key)` answers as the class loads, in the default locale and then its fallbacks.

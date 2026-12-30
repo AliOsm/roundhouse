@@ -953,6 +953,7 @@ fn the_default_schedule_does_not_change_serialized_validations() {
         message: None,
         message_key: None,
         message_translation: None,
+        message_proc: None,
     };
     let value = serde_json::to_value(&validation).unwrap();
     assert!(value.get("prepend").is_none());

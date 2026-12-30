@@ -373,7 +373,7 @@ fn model_for(model: &Model, schema: &Schema) -> String {
                 // interpolate none of Rails' `%{value}` / `%{attribute}` /
                 // `%{model}`, so a message using one is not emitted, the way
                 // a guarded validation is not.
-                if validation.message.as_deref().is_some_and(|m| m.contains("%{")) {
+                if validation.message.as_deref().is_some_and(|m| m.contains("%{")) || validation.message_proc.is_some() {
                     validate_lines.push(format!(
                         "    # ROUNDHOUSE-TODO: validation on :{} with an interpolated message not emitted",
                         validation.attribute

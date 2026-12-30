@@ -124,7 +124,7 @@ fn declaration(expr: &Expr) -> Option<(Vec<Symbol>, Options)> {
 }
 
 /// Whether `e` calls a method without a receiver, or reads `self` or an instance variable (the class body's, moved into an instance method).
-fn reads_implicit_self(e: &Expr) -> bool {
+pub(super) fn reads_implicit_self(e: &Expr) -> bool {
     if matches!(&*e.node, ExprNode::SelfRef | ExprNode::Ivar { .. } | ExprNode::Send { recv: None, .. }) {
         return true;
     }
