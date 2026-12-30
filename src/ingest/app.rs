@@ -4716,6 +4716,7 @@ end
     let late_sources = super::sources::drain();
     super::sources::assert_snapshot_matches(&[], &late_sources);
     // After the concern splices, which copy items in unfolded.
+    super::attr_readonly::lower_attr_readonly(&mut app, vfs, dir);
     super::lock_versions::fold_lock_versions(&mut app);
     super::batch_enumerators::expand(&mut app);
     super::gem_hooks::view_component_templates(&mut app, vfs);
