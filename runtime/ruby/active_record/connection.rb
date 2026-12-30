@@ -4033,11 +4033,14 @@ module ActiveRecord
     def _take_unchanged_attributes(row)
       # The row's values, which an `attr_readonly` column takes as well.
       @__taking_row = true if _readonly_attributes?
-      row.attributes.each do |name, value|
-        next if attribute_changed?(name)
-        self[name.to_sym] = value
+      begin
+        row.attributes.each do |name, value|
+          next if attribute_changed?(name)
+          self[name.to_sym] = value
+        end
+      ensure
+        @__taking_row = false if _readonly_attributes?
       end
-      @__taking_row = false if _readonly_attributes?
       self
     end
 

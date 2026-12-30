@@ -28,6 +28,7 @@ const SCHEMA: &str = r##"ActiveRecord::Schema.define(version: 1) do
     t.integer "reader_id"
     t.integer "renewals"
     t.integer "status"
+    t.integer "cover"
     t.string "holder_type"
     t.integer "holder_id"
   end
@@ -37,15 +38,20 @@ end
 const LOAN: &str = r##"class Loan < ApplicationRecord
   attr_readonly :pages, "shelf"
   attr_readonly :reader_id
-  attr_readonly :status, :holder_type
+  attr_readonly :status, :holder_type, :cover
 
   belongs_to :reader, optional: true
   belongs_to :holder, polymorphic: true, optional: true
 
   enum :status, { waiting: 0, lent: 1 }
+  enum :cover, { soft: 0, hard: 1 }
   alias_attribute :length, :pages
 
   before_create { self.pages ||= 10 }
+
+  def cover=(value)
+    super(value)
+  end
 
   def shelf=(value)
     super(value.to_s.upcase)
@@ -106,6 +112,8 @@ class LoanTest < ActiveSupport::TestCase
     @loan.name = "still free"
     refused("status") { @loan.status = :lent }
     refused("status") { @loan.lent! }
+    refused("cover") { @loan.cover = :hard }
+    assert_equal "hard", Loan.create!(name: "c", cover: :hard).reload.cover
     refused("pages") { @loan.length = 11 }
     key = ["length", "name"].first
     refused("holder_type") { @loan.holder = @reader }
@@ -149,7 +157,7 @@ class LoanTest < ActiveSupport::TestCase
   end
 
   test "what a model lists" do
-    assert_equal ["pages", "shelf", "reader_id", "status", "holder_type"], Loan.readonly_attributes
+    assert_equal ["pages", "shelf", "reader_id", "status", "holder_type", "cover"], Loan.readonly_attributes
     assert_equal [], Reader.readonly_attributes
     assert Loan.readonly_attribute?("pages")
     assert_not Loan.readonly_attribute?("name")

@@ -49,7 +49,7 @@ fn errors_rb_ingests_and_emits_via_library_path() {
             "ActiveRecord::ActiveRecordError" => "StandardError",
             "ActiveRecord::RecordNotFound" | "ActiveRecord::RecordInvalid" | "ActiveRecord::RecordNotSaved"
             | "ActiveRecord::RecordNotDestroyed"
-            | "ActiveRecord::ReadOnlyRecord" | "ActiveRecord::DeleteRestrictionError"
+            | "ActiveRecord::ReadOnlyRecord" | "ActiveRecord::ReadonlyAttributeError" | "ActiveRecord::DeleteRestrictionError"
             | "ActiveRecord::SoleRecordExceeded" | "ActiveRecord::StatementInvalid"
             | "ActiveRecord::ReadOnlyError" | "ActiveRecord::SerializationTypeMismatch"
             | "ActiveRecord::IrreversibleMigration"

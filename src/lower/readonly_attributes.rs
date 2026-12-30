@@ -24,9 +24,10 @@ pub fn apply(lcs: &mut [LibraryClass], app: &App) {
                     lc.methods().position(|m| m.receiver == MethodReceiver::Instance && m.name == name)
                 };
                 let (raw, public) = (at(format!("_write_{column}_raw")), at(format!("{column}=")));
-                // An enum has both, and its `status=` does not go through the other.
+                // An enum has both, and its `status=` does not go through the other. The model's own `status=` has a third
+                // for its `super`.
                 let own = family.iter().any(|other| other.methods().any(|m| m.name.as_str() == format!("{column}=")));
-                let writer = if own { raw.or(public) } else { public.or(raw) };
+                let writer = if own { at(format!("_write_{column}_enum")).or(raw).or(public) } else { public.or(raw) };
                 let mut writers: Vec<usize> = writer.into_iter().collect();
                 for assoc in family.iter().flat_map(|other| other.associations()) {
                     let Association::BelongsTo { name, foreign_key, polymorphic, foreign_type, .. } = assoc else { continue };
