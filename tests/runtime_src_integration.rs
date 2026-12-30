@@ -1684,7 +1684,9 @@ fn every_runtime_method_body_concretely_typed() {
     // it is whether it is an Array.
     // MEASURED 1697 with `csrf_token_hidden_input_option` (view_helpers.rb), +4: a form's dynamic `authenticity_token:` option may be
     // `String | bool | nil` at runtime and is dispatched dynamically like `csrf_token_hidden_input_with`.
-    const CEILING: usize = 1697;
+    // MEASURED 1699 with `update_attribute!` and `_each_attribute_given` (connection.rb), +2: what an attribute is given is of its
+    // column's class.
+    const CEILING: usize = 1699;
     assert!(
         total_gradual <= CEILING,
         "{total_gradual} Ty::Untyped sites exceeds ceiling of {CEILING}"
