@@ -392,9 +392,12 @@ pub(crate) fn counter_column(of: &Model, cache: &Option<CounterCache>) -> Option
 pub(crate) fn plain_join(models: &[Model], model: &Model, assoc: &Association) -> Option<PlainJoin> {
     let Association::HasMany { target, through: Some(hop), scope: own_scope, class_explicit, .. } = assoc else { return None };
     let through = lineage(models, model).find_map(|m| m.associations().filter(|a| a.name() == hop).last())?;
-    let Association::HasMany { target: join, foreign_key: owner_fk, through: None, as_interface, scope, primary_key: None, .. } = through else {
+    let Association::HasMany { target: join, foreign_key: owner_fk, through: None, as_interface, scope, primary_key, .. } = through else {
         return None;
     };
+    if primary_key.as_ref().is_some_and(|key| key.as_str() != "id") {
+        return None;
+    }
     let anchored = |id: &ClassId| Symbol::from(id.0.as_str().trim_start_matches("::"));
     let join_model = models.iter().find(|m| anchored(&m.name) == anchored(join))?;
     let table = join_model.table.0.as_str();
@@ -430,7 +433,10 @@ pub(crate) fn plain_join(models: &[Model], model: &Model, assoc: &Association) -
         }
         _ => None,
     });
-    let (owner, owner_counter) = owners.last().unwrap_or_default();
+    let owners: Vec<_> = owners.collect();
+    // Another `belongs_to` on the same key, with no counter, takes none away.
+    let owner_counter = owners.iter().rev().find_map(|(_, counter)| counter.clone());
+    let owner = owners.into_iter().last().and_then(|(owner, _)| owner);
     let Some(Association::BelongsTo { name: source, foreign_key: source_fk, polymorphic, foreign_type, primary_key, counter_cache, target: to, .. }) =
         join_model.through_source(assoc)
     else {
@@ -621,8 +627,10 @@ fn held_through_source(n: &str, plain: &PlainJoin) -> String {
     begin
       at = 0
       while at < @__rows_{n}.length
+        row = @__rows_{n}[at]
         __write_{n}(at)
-        at += 1
+        # A row's callback may take a record off the list, and the rows after its own move up: those written are passed over.
+        at = at < @__rows_{n}.length && @__rows_{n}[at].equal?(row) ? at + 1 : 0
       end
     ensure
       @__rows_{n}_saving = false
@@ -996,8 +1004,10 @@ pub(crate) fn expand(app: &mut App) {
             let unkeyed = if key.as_str() == "id" { "new_record?".to_string() } else { format!("new_record? && {key}.nil?") };
             let start = if seat.is_empty() {
                 format!("record.{fk} = {key}\n{}", set_type.replacen("  ", "", 1))
-            } else {
+            } else if key.as_str() == "id" {
                 set_owner.trim_start().to_string()
+            } else {
+                format!("{}      record.{fk} = {key}\n", set_owner.trim_start())
             };
             // The model by name, not `self.class`: Spinel loses a local a
             // block assigns when the block raises out of a `self.class` call

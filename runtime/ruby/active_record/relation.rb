@@ -255,9 +255,8 @@ module ActiveRecord
       # The owner's own rows of it, when they were loaded, and what the list gives each of its records.
       @list_target = nil
       @list_seeds = @scope_attributes
-      # This relation itself, while it is an owner's whole list (`joined_list?`), and what its owner holds of it unsaved.
+      # This relation itself, while it is an owner's whole list (`joined_list?`).
       @whole_list = nil
-      @list_held = nil
       names = @model._sti_type_names
       where!(type: names) unless names.empty?
       @inherited_scope = false
@@ -2601,12 +2600,8 @@ module ActiveRecord
         @records = held.dup
         return self
       end
-      waiting = held.select { |record| record.new_record? }
-      if rows.nil?
-        @list_held = waiting
-      elsif !waiting.empty?
-        @records = rows_with(rows, waiting.reject { |record| rows.any? { |row| row.equal?(record) } })
-      end
+      waiting = held.select { |record| record.new_record? && !(rows.nil? || rows.any? { |row| row.equal?(record) }) }
+      @records = rows_with(rows, waiting) unless rows.nil? || waiting.empty?
       self
     end
 
@@ -2615,11 +2610,13 @@ module ActiveRecord
       rows + added
     end
 
-    # What an owner's list, and not a part of it, holds unsaved while its rows are not loaded.
+    # What the owner of this list, and not of a part of it, holds of it unsaved. The owner is asked each time: it may have
+    # saved a record since, let go of it, or been given one by another reading of the list.
     def waiting_records
-      waiting = @list_held
-      return [] if waiting.nil? || !@whole_list.equal?(self)
-      waiting
+      owner = @inverse_owner
+      name = @inverse_name
+      return [] if owner.nil? || name.nil? || !@whole_list.equal?(self)
+      owner._waiting_in_list(name)
     end
 
     # The rows in hand. An owner's list with a record not saved yet reads its rows for them, as Rails' `find_from_target?` says.
@@ -2696,13 +2693,7 @@ module ActiveRecord
       return record if owner.nil? || name.nil?
       held = owner._start_in_list(name, record, false)
       rows = @records
-      if held && @whole_list.equal?(self)
-        if rows.nil?
-          @list_held = waiting_records + [record]
-        else
-          @records = rows_with(rows, [record])
-        end
-      end
+      @records = rows_with(rows, [record]) if held && !rows.nil? && @whole_list.equal?(self)
       record
     end
 
@@ -2775,7 +2766,6 @@ module ActiveRecord
       @model.transaction { left = owner._leave_list(name, records, ids, how) }
       rows = @records
       @records = owner._without(rows, records) unless rows.nil?
-      @list_held = owner._without(waiting_records, records)
       left
     end
 
@@ -5297,9 +5287,13 @@ module ActiveRecord
     # push via `add_condition`, run the body, then restore `@wheres`,
     # `@null`, and `@records` so empty IN cannot stick NullRelation and
     # a loaded relation keeps its memo whether the body returns or raises.
+    # An owner's list is a part of it meanwhile: a record waiting on it is
+    # no row that matches.
     def with_borrowed_condition(conditions)
       prior_null = @null
       prior_records = @records
+      prior_list = @whole_list
+      @whole_list = nil
       pushed = false
       begin
         # (inside the ensure: a refused predicate raises after add_condition has cleared @records)
@@ -5309,6 +5303,7 @@ module ActiveRecord
         pop_where if pushed
         @null = prior_null
         @records = prior_records
+        @whole_list = prior_list
       end
     end
 

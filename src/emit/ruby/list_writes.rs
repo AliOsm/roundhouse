@@ -7,6 +7,7 @@
 //! def _save_in_list(name, record, bang)              # `tags << tag`, `tags.where(…).create(…)`, and what the owner held
 //! def _start_in_list(name, record, given)            # `tags.build(…)`, or `tags << tag` of a new owner: whether the list holds it
 //! def _drop_started(name)                            # `tags.reload`: what was started on it is gone
+//! def _waiting_in_list(name)                         # what the list holds unsaved, which its relation shows after the rows
 //! def _joins_list?(name)
 //! def _leave_list(name, records, ids, how)           # `tags.delete(tag)`, `tags.clear`: how many rows went
 //! ```
@@ -86,6 +87,9 @@ pub(crate) fn apply(lcs: &mut [LibraryClass], app: &App) {
         }
         if holds || replaces {
             sources.extend([start_in_list(&lists), drop_started(&lists)]);
+        }
+        if joined.iter().any(|j| j.list.holds) || replaces {
+            sources.push(waiting_in_list(&joined));
         }
         sources.extend(list_dependent(&lists, replaces));
         sources.extend(list_key(&lists, replaces));
@@ -274,6 +278,12 @@ fn start_in_list(lists: &[List]) -> String {
 fn drop_started(lists: &[List]) -> String {
     let body = dispatch(lists.iter().filter(|list| list.holds).map(|list| (list.name, format!("__{}_reset\n", list.name))), "");
     format!("def _drop_started(name)\n{body}  nil\nend\n")
+}
+
+fn waiting_in_list(joined: &[Joined]) -> String {
+    let held = joined.iter().filter(|j| j.list.holds);
+    let body = dispatch(held.map(|j| (j.list.name, format!("__unsaved_{}\n", j.list.name))), "[]\n");
+    format!("def _waiting_in_list(name)\n{body}end\n")
 }
 
 fn joins_list(joined: &[Joined]) -> String {

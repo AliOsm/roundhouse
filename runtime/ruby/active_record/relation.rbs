@@ -352,7 +352,6 @@ module ActiveRecord
     def _inversed_from: (Base owner, Symbol name) -> Relation
     def _merged_with_held: (Base owner, Array[Base]? held) -> (Relation | Array[Base])
     @whole_list: Relation?
-    @list_held: Array[Base]?
     def _with_held: (Array[Base]? held) -> Relation
     def rows_with: (Array[Base] rows, Array[Base] added) -> Array[Base]
     def waiting_records: () -> Array[Base]

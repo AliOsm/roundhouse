@@ -84,7 +84,8 @@ fn counter(on: &Model, foreign_key: &Symbol) -> Option<Symbol> {
         Association::BelongsTo { foreign_key: fk, counter_cache, .. } if fk == foreign_key => Some(counter_column(on, counter_cache)),
         _ => None,
     });
-    counts.last().flatten()
+    // One with no counter, on the same key, takes none away.
+    counts.flatten().last()
 }
 
 /// The source of the methods of a direct has_many.

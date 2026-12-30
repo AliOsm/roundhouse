@@ -3227,6 +3227,12 @@ module ActiveRecord
       nil
     end
 
+    # What this record holds of its has_many `name` and has not saved, for the relation that reads the list. A model with one
+    # that runs `through:` a join answers it (generated); a list of the target's own rows adds its own.
+    def _waiting_in_list(name)
+      []
+    end
+
     # Whether this record's has_many `name` runs `through:` a join. A model with one answers it (generated), as it does the
     # next.
     def _joins_list?(name)

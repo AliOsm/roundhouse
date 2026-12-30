@@ -4007,6 +4007,11 @@ pub fn mentions_assoc_constructor(expr: &Expr, assocs: &AssocRegistry) -> bool {
             return;
         }
         if let ExprNode::Send { recv: Some(r), method, args: call_args, .. } = &*e.node {
+            // Of a part of a list too (`post.tags.where(…).build`), ahead of the block after which its owner takes the record.
+            if method.as_str() == "build" && e.decisions & crate::expr::ADDED_AFTER_BLOCK != 0 {
+                *found = true;
+                return;
+            }
             // NOTE (measured, deliberately NOT widened): the seed arm
             // also handles chain methods and terminals on a has_many
             // read, so a body whose only relation surface is
@@ -4739,6 +4744,18 @@ impl Ctx<'_> {
             own_readers: self.own_readers,
             user_returns: self.user_returns,
         }
+    }
+}
+
+/// Whether `build`'s argument is the attributes of one record. An Array is several; what is not typed may be one, which the
+/// constructor of a list `through:` a join is given as it is.
+fn one_record(given: &Expr, through: bool) -> bool {
+    use crate::ty::Ty;
+    match (&*given.node, given.ty.as_ref().map(Ty::peel_nilable)) {
+        (ExprNode::Array { .. } | ExprNode::Splat { .. }, _) | (_, Some(Ty::Array { .. })) => false,
+        // A class's is the request's parameters.
+        (ExprNode::Hash { .. }, _) | (_, Some(Ty::Hash { .. } | Ty::Record { .. } | Ty::Class { .. })) => true,
+        _ => through,
     }
 }
 
@@ -7254,23 +7271,25 @@ fn scoped_add(expr: &Expr, ctx: &Ctx) -> Option<(Expr, &'static str, Symbol)> {
 }
 
 pub(crate) fn rewrite(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<ClassId> {
-    let Some((owner, prefix, name)) = scoped_add(expr, ctx) else { return rewrite_as_written(expr, ctx, locals) };
     let after_block = expr.decisions & crate::expr::ADDED_AFTER_BLOCK != 0;
+    let Some((owner, prefix, name)) = scoped_add(expr, ctx) else {
+        let model = rewrite_as_written(expr, ctx, locals);
+        // The owner takes the record once its block has run, and the relation's `build` would have it take it here too.
+        if after_block
+            && let ExprNode::Send { recv: Some(built_on), method, args, .. } = &mut *expr.node
+            && method.as_str() == "build"
+        {
+            unheld(built_on, method, args);
+        }
+        return model;
+    };
     let model = rewrite_as_written(expr, ctx, locals);
     let span = expr.span;
     if let ExprNode::Send { recv: Some(built_on), method, args, .. } = &mut *expr.node
         && matches!(method.as_str(), "build" | "new" | "create" | "create!")
     {
-        // The model's constructor, given the relation's attributes, or the relation itself, whose `unheld` takes the attributes
-        // always: its `build` would add the record here, and the owner again below.
-        if matches!(&*built_on.node, ExprNode::Const { .. }) {
-            *method = Symbol::from("new");
-        } else {
-            *method = Symbol::from("unheld");
-            if args.is_empty() {
-                args.push(syn(span, ExprNode::Hash { entries: vec![], kwargs: false }));
-            }
-        }
+        // The owner takes the record below, and the relation's `build` would have it take it here too.
+        unheld(built_on, method, args);
         let ty = expr.ty.clone();
         let record = std::mem::replace(expr, syn(span, ExprNode::Lit { value: Literal::Nil }));
         let recv = (!matches!(&*owner.node, ExprNode::SelfRef)).then_some(owner);
@@ -7283,6 +7302,19 @@ pub(crate) fn rewrite(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option
         expr.ty = ty;
     }
     model
+}
+
+/// A `build` that only makes the record: the model's constructor, given the relation's attributes, or the relation's `unheld`,
+/// which takes the attributes always.
+fn unheld(built_on: &Expr, method: &mut Symbol, args: &mut Vec<Expr>) {
+    if matches!(&*built_on.node, ExprNode::Const { .. }) {
+        *method = Symbol::from("new");
+        return;
+    }
+    *method = Symbol::from("unheld");
+    if args.is_empty() {
+        args.push(syn(built_on.span, ExprNode::Hash { entries: vec![], kwargs: false }));
+    }
 }
 
 fn rewrite_as_written(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<ClassId> {
@@ -8123,11 +8155,36 @@ fn rewrite_send_to_one(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Optio
                     return None;
                 }
                 // The `build` of a list that runs `through:` a join, or has a scope, on an owner that holds it:
-                // `owner.__hold_<name>(Target.new(attrs))`.
+                // `owner.__hold_<name>(Target.new(attrs))`. Not of several records at once, which the relation's `build` makes.
+                let through = || owners().is_some_and(|models| models.iter().all(|m| ctx.assocs.has_many_through.contains(&((*m).clone(), aname.clone()))));
+                let after_block = expr.decisions & crate::expr::ADDED_AFTER_BLOCK != 0;
+                // Of the target's own rows, before its block runs: the constructor, given the scope's attributes and the key. A new
+                // owner's list is no relation that could make it. The owner takes the record after the block.
+                if aargs.is_empty()
+                    && after_block
+                    && args.len() <= 1
+                    && let Some(models) = owners()
+                    && let [model] = models.as_slice()
+                    && let Some(entries) = ctx.assocs.held_with.get(&((*model).clone(), aname.clone()))
+                    && let Some((target, fk)) = ctx.assocs.has_many_fk(model, aname)
+                {
+                    let key = put(span, Some(ir.clone()), ctx.assocs.has_many_owner_key(Some(*model), aname), vec![], None, false);
+                    let mut entries = entries.clone();
+                    entries.push((syn(span, ExprNode::Lit { value: Literal::Sym { value: fk.clone() } }), key));
+                    let scoped = syn(span, ExprNode::Hash { entries, kwargs: args.is_empty() });
+                    let given = match args.pop() {
+                        Some(given) => put(span, Some(scoped), Symbol::from("merge"), vec![given], None, true),
+                        None => scoped,
+                    };
+                    *expr = put(span, Some(const_expr(span, target)), Symbol::from("new"), vec![given], None, true);
+                    return None;
+                }
                 if aargs.is_empty()
                     && matches!(method.as_str(), "build" | "new")
                     && block.is_none()
                     && args.len() <= 1
+                    && args.iter().all(|given| one_record(given, through()))
+                    && (!after_block || through())
                     && let Some(models) = owners()
                     && let [model] = models.as_slice()
                     && let Some(entries) = ctx.assocs.held_with.get(&((*model).clone(), aname.clone()))
@@ -8145,6 +8202,11 @@ fn rewrite_send_to_one(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Optio
                         ExprNode::SelfRef => None,
                         _ => Some(ir.clone()),
                     };
+                    // Held once its block has run.
+                    if after_block {
+                        *expr = built;
+                        return None;
+                    }
                     // With no join row to name the owner, the record is given it.
                     let holds = if ctx.assocs.has_many_through.contains(&((*model).clone(), aname.clone())) { "hold" } else { "start" };
                     *expr = put(span, owner, Symbol::from(format!("__{holds}_{aname}")), vec![built], None, true);

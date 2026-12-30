@@ -24334,6 +24334,10 @@ mod destroyed_record_save_app;
 mod destroyed_record_save;
 #[path = "support/has_many_through_writes_app.rs"]
 mod has_many_through_writes_app;
+#[path = "emit_and_run/has_many_waiting_records.rs"]
+mod has_many_waiting_records;
+#[path = "support/has_many_waiting_records_app.rs"]
+mod has_many_waiting_records_app;
 #[path = "emit_and_run/has_many_through_writes.rs"]
 mod has_many_through_writes;
 #[path = "support/has_many_direct_writes_app.rs"]
