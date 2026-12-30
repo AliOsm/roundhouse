@@ -145,6 +145,10 @@ mod lobsters_zero;
 mod loaded_framework_branch_app;
 #[path = "spinel_toolchain/loaded_framework_branch.rs"]
 mod loaded_framework_branch;
+#[path = "support/sti_nested_attributes_app.rs"]
+mod sti_nested_attributes_app;
+#[path = "spinel_toolchain/sti_nested_attributes.rs"]
+mod sti_nested_attributes;
 #[path = "support/alias_delegated_method_app.rs"]
 mod alias_delegated_method_app;
 #[path = "spinel_toolchain/alias_delegated_method.rs"]
@@ -363,6 +367,10 @@ mod rfc822_zone;
 mod json_held_values_app;
 #[path = "spinel_toolchain/json_held_values.rs"]
 mod json_held_values;
+#[path = "support/core_method_gaps_app.rs"]
+mod core_method_gaps_app;
+#[path = "spinel_toolchain/core_method_gaps.rs"]
+mod core_method_gaps;
 #[path = "support/helper_super_tag_app.rs"]
 mod helper_super_tag_app;
 #[path = "spinel_toolchain/i18n_runtime_keys.rs"]
@@ -471,6 +479,10 @@ mod view_component;
 mod class_attribute;
 #[path = "support/service_params_class.rs"]
 mod service_params_class;
+#[path = "support/model_method_gaps_app.rs"]
+mod model_method_gaps_app;
+#[path = "spinel_toolchain/model_method_gaps.rs"]
+mod model_method_gaps;
 #[path = "support/class_configuration.rs"]
 mod class_configuration;
 #[path = "support/class_body_calls.rs"]
@@ -805,6 +817,10 @@ mod erb_template_contract;
 mod bare_permit_contract;
 #[path = "support/data_paths.rs"]
 mod data_paths_contract;
+#[path = "support/errors_by_name_app.rs"]
+mod errors_by_name_app;
+#[path = "spinel_toolchain/errors_by_name.rs"]
+mod errors_by_name;
 #[path = "support/eager_load_filter.rs"]
 mod eager_load_filter_contract;
 #[path = "spinel_toolchain/erb_template.rs"]
@@ -1944,6 +1960,14 @@ mod ivar_yield_helper_app;
 mod ivar_yield_helper;
 #[path = "support/bare_render_app.rs"]
 mod bare_render_app;
+#[path = "support/param_rows_pluck_app.rs"]
+mod param_rows_pluck_app;
+#[path = "spinel_toolchain/param_rows_pluck.rs"]
+mod param_rows_pluck;
+#[path = "support/find_a_list_app.rs"]
+mod find_a_list_app;
+#[path = "spinel_toolchain/find_a_list.rs"]
+mod find_a_list;
 #[path = "spinel_toolchain/bare_render.rs"]
 mod bare_render;
 #[path = "support/activerecord_import_app.rs"]
@@ -2277,6 +2301,10 @@ mod direct_route_order;
 mod hook_def_over_own_app;
 #[path = "spinel_toolchain/hook_def_over_own.rs"]
 mod hook_def_over_own;
+#[path = "support/own_association_query_app.rs"]
+mod own_association_query_app;
+#[path = "spinel_toolchain/own_association_query.rs"]
+mod own_association_query;
 #[path = "support/undecided_owner_query_app.rs"]
 mod undecided_owner_query_app;
 #[path = "spinel_toolchain/undecided_owner_query.rs"]

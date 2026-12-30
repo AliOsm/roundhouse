@@ -233,6 +233,10 @@ mod singleton_url_options_app;
 mod slot_macro_constructor;
 #[path = "emit_and_run/singleton_url_options.rs"]
 mod singleton_url_options;
+#[path = "support/sti_nested_attributes_app.rs"]
+mod sti_nested_attributes_app;
+#[path = "emit_and_run/sti_nested_attributes.rs"]
+mod sti_nested_attributes;
 #[path = "support/layout_controller_name_app.rs"]
 mod layout_controller_name_app;
 #[path = "emit_and_run/layout_controller_name.rs"]
@@ -675,6 +679,10 @@ mod gem_array_first_contract;
 mod gem_array_first;
 #[path = "support/stdlib_singleton.rs"]
 mod stdlib_singleton_contract;
+#[path = "support/core_method_gaps_app.rs"]
+mod core_method_gaps_app;
+#[path = "emit_and_run/core_method_gaps.rs"]
+mod core_method_gaps;
 #[path = "emit_and_run/stdlib_singleton.rs"]
 mod stdlib_singleton;
 #[path = "support/mutable_literals.rs"]
@@ -897,6 +905,10 @@ mod controller_test_case;
 mod assert_recognizes;
 #[path = "emit_and_run/assert_routing.rs"]
 mod assert_routing;
+#[path = "support/model_method_gaps_app.rs"]
+mod model_method_gaps_app;
+#[path = "emit_and_run/model_method_gaps.rs"]
+mod model_method_gaps;
 #[path = "emit_and_run/test_folders.rs"]
 mod test_folders;
 #[path = "emit_and_run/class_new_constants.rs"]
@@ -17987,6 +17999,10 @@ mod data_attribute_values;
 mod string_bytes;
 #[path = "support/helper_escaping_app.rs"]
 mod helper_escaping_app;
+#[path = "support/errors_by_name_app.rs"]
+mod errors_by_name_app;
+#[path = "emit_and_run/errors_by_name.rs"]
+mod errors_by_name;
 #[path = "emit_and_run/helper_escaping.rs"]
 mod helper_escaping;
 #[path = "emit_and_run/class_body_unknown_call.rs"]
@@ -24720,6 +24736,14 @@ mod execution_context_per_test;
 mod included_setup_block_self;
 #[path = "emit_and_run/private_lifecycle_hooks.rs"]
 mod private_lifecycle_hooks;
+#[path = "support/param_rows_pluck_app.rs"]
+mod param_rows_pluck_app;
+#[path = "emit_and_run/param_rows_pluck.rs"]
+mod param_rows_pluck;
+#[path = "support/find_a_list_app.rs"]
+mod find_a_list_app;
+#[path = "emit_and_run/find_a_list.rs"]
+mod find_a_list;
 #[path = "emit_and_run/test_case_load_hooks.rs"]
 mod test_case_load_hooks;
 #[path = "emit_and_run/test_class_statement_between_constants.rs"]
@@ -25772,6 +25796,10 @@ mod alias_after_private;
 
 #[path = "support/prepended_own_def_app.rs"]
 mod prepended_own_def_app;
+#[path = "support/own_association_query_app.rs"]
+mod own_association_query_app;
+#[path = "emit_and_run/own_association_query.rs"]
+mod own_association_query;
 #[path = "emit_and_run/prepended_own_def.rs"]
 mod prepended_own_def;
 #[path = "support/numericality_read_bounds_app.rs"]

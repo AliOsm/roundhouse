@@ -232,6 +232,25 @@ pub fn apply_alias_attribute_keys(app: &mut App) {
 /// The sites [`apply_alias_attribute_keys`] cannot rename: a listed call naming a declared alias on a receiver it
 /// can't place on a model.
 pub(crate) fn unresolved(app: &App) -> Vec<Diagnostic> {
+    sites(app).into_iter().filter(|(_, why)| *why != STRING_READ).map(|(span, why)| Diagnostic::unsupported(span, None, "alias_attribute", why)).collect()
+}
+
+/// The reads by a String key (`row["name"]`) on a receiver of no known type, for a target outside the Ruby family: a
+/// record's `[]` answers them there alone, and most are a Hash's.
+pub(crate) fn refuse_string_reads(app: &App, target: &str) -> Vec<Diagnostic> {
+    let target = Symbol::from(target);
+    let mut out: Vec<_> = sites(app)
+        .into_iter()
+        .filter(|(_, why)| *why == STRING_READ)
+        .map(|(span, why)| Diagnostic::unsupported(span, Some(target.clone()), "alias_attribute", why))
+        .collect();
+    crate::analyze::warn_in_unreached_views(app, &mut out);
+    out
+}
+
+const STRING_READ: &str = "an attribute alias read by a String on a receiver whose model isn't known: a record's `[]` takes a String on the Ruby family alone";
+
+fn sites(app: &App) -> Vec<(Span, &'static str)> {
     let Some(aliases) = Aliases::of(app) else { return Vec::new() };
     // As the rename reads them: `check` diagnoses an app no lowering has proved the receivers of.
     let mut proved = std::borrow::Cow::Borrowed(app);
@@ -254,7 +273,6 @@ pub(crate) fn unresolved(app: &App) -> Vec<Diagnostic> {
     sites
         .into_iter()
         .filter(|(span, _)| seen.insert(*span))
-        .map(|(span, why)| Diagnostic::unsupported(span, None, "alias_attribute", why))
         .collect()
 }
 
@@ -455,10 +473,13 @@ fn survey(
     let site = site(expr, owner, side, aliases);
     // Not a record's indexer by a Symbol: each model's `[]`/`[]=` resolves its aliases itself (`model_to_library::schema`'s
     // alias arms), so a receiver of no known type reads as Rails' does, a Hash's key as written. A String key stays
-    // refused: a strict target's indexer and every target's `[]=` dispatch on the Symbol.
-    let indexer = matches!(&*expr.node, ExprNode::Send { method, args, .. }
-        if matches!(method.as_str(), "[]" | "[]=" | "read_attribute" | "write_attribute")
-            && matches!(args.first().map(|a| &*a.node), Some(ExprNode::Lit { value: crate::expr::Literal::Sym { .. } })));
+    // refused for a write, which every target dispatches on the Symbol, and for a strict target's read, which does too.
+    let first = |call: &[&str], literal: fn(&Literal) -> bool| {
+        matches!(&*expr.node, ExprNode::Send { method, args, .. }
+            if call.contains(&method.as_str()) && matches!(args.first().map(|a| &*a.node), Some(ExprNode::Lit { value }) if literal(value)))
+    };
+    let indexer = first(&["[]", "[]=", "read_attribute", "write_attribute"], |l| matches!(l, Literal::Sym { .. }));
+    let string_read = first(&["[]"], |l| matches!(l, Literal::Str { .. }));
     let unknown = match &site {
         Some((_, Receiver::Unknown)) => !indexer,
         Some((names, Receiver::Base(base))) => !indexer && names.iter().any(|named| named.nested.is_none() && aliases.bases[base].contains(&named.name)),
@@ -467,7 +488,7 @@ fn survey(
     if unknown {
         unresolved.push((
             expr.span,
-            "an attribute alias named here on a receiver whose model isn't known, so its column can't be put in its place",
+            if string_read { STRING_READ } else { "an attribute alias named here on a receiver whose model isn't known, so its column can't be put in its place" },
         ));
     } else if matches!(site, Some((_, Receiver::EitherSide))) {
         unresolved.push((
