@@ -4760,7 +4760,7 @@ impl<'a> BodyTyper<'a> {
                         },
                         None => None,
                     }
-                    .is_some_and(|id| self.classes.get(&id).is_some_and(|c| c.table.is_some() || crate::lower::human_attribute_name::literal_attribute(args).is_some() && c.includes.iter().any(|m| m.0.as_str().starts_with("ActiveModel::"))))
+                    .is_some_and(|id| self.classes.get(&id).is_some_and(|c| c.active_record_model || crate::lower::human_attribute_name::literal_attribute(args).is_some() && (c.table.is_some() || c.includes.iter().any(|m| m.0.as_str().starts_with("ActiveModel::")))))
                 {
                     return Ty::Str;
                 }

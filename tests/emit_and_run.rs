@@ -3231,7 +3231,7 @@ fn human_attribute_name_answers_the_locale_on_spinel() {
     human_attribute_name_app().run_spinel(HUMAN_ATTRIBUTE_NAME_ASSERTIONS).assert_passes();
 }
 
-/// The runtime names one on a model with a table; a form object has no such method there.
+/// The runtime names one on an Active Record model; a form object has no such method there.
 #[test]
 fn human_attribute_name_on_a_form_objects_dynamic_attribute_stays_an_error() {
     let (_emitted, errors) = emit_and_run::real_blog()

@@ -3,7 +3,7 @@
 //! else the humanized attribute.
 //!
 //! Only a literal attribute on a receiver that names a model, a form
-//! object with no table included, folds. One worked out as the program runs is typed on a model with a table and
+//! object with no table included, folds. One worked out as the program runs is typed on an Active Record model and
 //! left to the Ruby family's runtime (`apply_dynamic_human_attribute_name` writes the locale's names); the other
 //! targets carry no such table and refuse it here.
 //! Hook bodies, test bodies and views all reach it (form headers and
