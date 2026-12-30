@@ -4099,9 +4099,10 @@ impl<'a> BodyTyper<'a> {
                 if block_ret.is_none() && crate::lower::relation_update::attributes(method, args).is_some() {
                     return Ty::Array { elem: std::sync::Arc::new(Ty::Class { id: of.clone(), args: vec![].into() }) };
                 }
-                if (matches!(method.as_str(), "find_by" | "find_by!") || method.as_str().starts_with("find_by_"))
-                    && ClassInfo::class_method_ownership_unknown(self.classes(), of, method)
-                { return Ty::Untyped; }
+                // Not `find_by`, which a relation has of its own: a class's override is not asked.
+                if method.as_str().starts_with("find_by_") && ClassInfo::class_method_ownership_unknown(self.classes(), of, method) {
+                    return Ty::Untyped;
+                }
                 if let Some(t) = self.column_projection(of, method, args) {
                     return t;
                 }

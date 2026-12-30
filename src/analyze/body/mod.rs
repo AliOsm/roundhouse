@@ -4437,7 +4437,7 @@ impl<'a> BodyTyper<'a> {
                 }
                 if block.is_none()
                     && let Some(r) = recv.as_ref()
-                    && let Some(rel) = self.association_scope_relation(r, method, &dispatched)
+                    && let Some(rel) = self.association_scope_relation(r, method, &dispatched, ctx)
                 {
                     dispatched = rel;
                 }

@@ -25788,6 +25788,10 @@ mod alias_after_private;
 
 #[path = "support/prepended_own_def_app.rs"]
 mod prepended_own_def_app;
+#[path = "support/own_association_query_app.rs"]
+mod own_association_query_app;
+#[path = "emit_and_run/own_association_query.rs"]
+mod own_association_query;
 #[path = "emit_and_run/prepended_own_def.rs"]
 mod prepended_own_def;
 #[path = "support/numericality_read_bounds_app.rs"]

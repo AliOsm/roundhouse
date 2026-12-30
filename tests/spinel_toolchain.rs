@@ -2293,6 +2293,10 @@ mod direct_route_order;
 mod hook_def_over_own_app;
 #[path = "spinel_toolchain/hook_def_over_own.rs"]
 mod hook_def_over_own;
+#[path = "support/own_association_query_app.rs"]
+mod own_association_query_app;
+#[path = "spinel_toolchain/own_association_query.rs"]
+mod own_association_query;
 #[path = "support/undecided_owner_query_app.rs"]
 mod undecided_owner_query_app;
 #[path = "spinel_toolchain/undecided_owner_query.rs"]
