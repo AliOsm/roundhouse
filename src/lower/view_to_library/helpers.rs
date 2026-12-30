@@ -170,6 +170,13 @@ pub(super) fn turbo_stream_target(target: &Expr, ctx: &ViewCtx) -> Expr {
         {
             value
         }
+        // A helper that answers escaped text (`truncate`), as `h` does.
+        ExprNode::Send { recv: Some(r), method, .. }
+            if method.as_str() == "html_escape"
+                && matches!(&*r.node, ExprNode::Const { path } if path.last().is_some_and(|s| s.as_str() == "ViewHelpers")) =>
+        {
+            value
+        }
         _ => view_helpers_call("html_escape", vec![send(Some(value), "to_s", Vec::new(), None, false)]),
     }
 }
