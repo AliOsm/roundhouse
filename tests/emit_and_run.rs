@@ -23090,6 +23090,8 @@ mod solid_queue_worker;
 mod recurring_task_api;
 #[path = "emit_and_run/job_instance_enqueue.rs"]
 mod job_instance_enqueue;
+#[path = "emit_and_run/delegate_missing_to.rs"]
+mod delegate_missing_to;
 #[path = "emit_and_run/job_rescue_from.rs"]
 mod job_rescue_from;
 #[path = "emit_and_run/enqueue_callback_abort.rs"]
