@@ -172,8 +172,8 @@ fn a_keyword_job_on_sidekiq_is_pushed_as_a_payload() {
     }
 }
 
-/// A job refused a wrapper (a `**` keyword rest, or a keyword default
-/// that isn't a literal and so must be evaluated by `perform` itself)
+/// A job refused a wrapper (a `**` keyword rest, or more keyword defaults
+/// for `perform` itself to evaluate than a wrapper tells apart)
 /// gets no `perform_later`, and each call to it is an error, not a call
 /// to nothing.
 #[test]
@@ -181,7 +181,7 @@ fn calls_to_a_job_refused_a_wrapper_are_errors() {
     use roundhouse::project::BuildTarget;
     for (perform, why) in [
         ("def perform(article, **options)", "**options"),
-        ("def perform(article, at: Time.now)", "at: Time.now"),
+        ("def perform(article, a: Time.now, b: Time.now, c: Time.now, d: Time.now)", "a: Time.now"),
     ] {
         let job = format!("class GadgetJob < ApplicationJob\n  {perform}\n    puts article.title\n  end\nend\n");
         let (emitted, errors) = emit_and_run::real_blog()
