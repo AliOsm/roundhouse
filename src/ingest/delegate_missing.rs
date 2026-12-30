@@ -18,7 +18,8 @@ pub(super) fn expand(app: &mut App) {
         let nil_target = if allow_nil {
             "nil".to_string()
         } else {
-            format!("raise ::ActiveSupport::DelegationError, \"#{{method}} delegated to {target}, but {target} is nil\"")
+            let shown = target.trim_start_matches("self.");
+            format!("raise ::ActiveSupport::DelegationError, \"#{{method}} delegated to {shown}, but {shown} is nil\"")
         };
         // Not `(method, ...)`: keywords are named apart, so that an empty set of them is not an argument.
         let source = format!(

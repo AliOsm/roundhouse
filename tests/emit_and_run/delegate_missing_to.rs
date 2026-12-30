@@ -92,6 +92,7 @@ want.([tool.respond_to?(:hidden), tool.respond_to?(:hidden, true)], [false, fals
 want.(MaybeHeld.new(nil).title, nil)
 want.(MaybeHeld.new(Tool.new).run(4), "4cm")
 want.(raised.(NoMethodError) { ApplicationDecorator.new(nil).title }, "title delegated to @object, but @object is nil")
+want.(raised.(NoMethodError) { Series.new(nil).last }, "last delegated to values, but values is nil")
 puts "ok"
 "##;
 
