@@ -397,6 +397,10 @@ end
     assert!(code.contains("Sender::set_index(") && !code.contains("Some(match"), "{code}");
 }
 
+mod generic_store {
+    include!("rbs_generic_store.inc");
+}
+
 #[test]
 fn rust_generic_union_hash_tests_follow_the_lookup_representation() {
     let classes = parse_library_with_rbs(
@@ -406,21 +410,35 @@ class Store
   def missing(key); @data[key].nil?; end
   def present(key); @data[key] != nil; end
   def absent(key); @data.fetch(key, nil).nil?; end
+  def equal(key); @data.fetch(key, nil) == nil; end
+  def different(key); @data.fetch(key, nil) != nil; end
 end
 "#,
         r#"
 class Store[K,V]
-  @data: Hash[K,V | Integer]
-  def initialize: (Hash[K,V | Integer] data) -> void
+  @data: Hash[K,V | Integer | nil]
+  def initialize: (Hash[K,V | Integer | nil] data) -> void
   def missing: (K key) -> bool
   def present: (K key) -> bool
   def absent: (K key) -> bool
+  def equal: (K key) -> bool
+  def different: (K key) -> bool
 end
 "#, "store.rb",
     ).unwrap();
     let code = rust::emit_library_classes(&classes).unwrap();
-    assert_eq!(code.matches(".unwrap_or(serde_json::Value::Null).is_null()").count(), 2, "{code}");
-    assert!(code.contains(".get(&key).cloned().is_none()"), "{code}");
+    assert_eq!(code.trim(), include_str!("rbs_generic_store.inc").trim());
+    let store = generic_store::Store::<i64, String>::new(std::collections::HashMap::from([
+        (1, serde_json::Value::Null),
+        (2, serde_json::json!(42)),
+    ]));
+    for (key, nil) in [(1, true), (2, false), (3, true)] {
+        assert_eq!(store.missing(key), nil);
+        assert_eq!(store.present(key), !nil);
+        assert_eq!(store.absent(key), nil);
+        assert_eq!(store.equal(key), nil);
+        assert_eq!(store.different(key), !nil);
+    }
 }
 
 #[test]
