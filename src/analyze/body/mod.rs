@@ -118,6 +118,7 @@ mod pagy;
 mod association_relation;
 mod send;
 pub(crate) use send::HashEnumerator;
+pub(crate) use send::is_bigdecimal;
 mod active_storage;
 mod buffered_stdlib;
 pub(crate) use send::{ENUMERABLE_METHODS, PARAM_VALUE, is_param_value};
