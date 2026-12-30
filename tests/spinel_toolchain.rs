@@ -52,6 +52,10 @@ mod child_form_model;
 mod formless_builder_handed_app;
 #[path = "spinel_toolchain/formless_builder_handed.rs"]
 mod formless_builder_handed;
+#[path = "support/record_in_json_arm_app.rs"]
+mod record_in_json_arm_app;
+#[path = "spinel_toolchain/record_in_json_arm.rs"]
+mod record_in_json_arm;
 #[path = "support/formless_fields_for_app.rs"]
 mod formless_fields_for_app;
 #[path = "spinel_toolchain/formless_fields_for.rs"]

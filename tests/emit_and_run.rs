@@ -9,6 +9,10 @@
 mod formless_builder_handed_app;
 #[path = "emit_and_run/formless_builder_handed.rs"]
 mod formless_builder_handed;
+#[path = "support/record_in_json_arm_app.rs"]
+mod record_in_json_arm_app;
+#[path = "emit_and_run/record_in_json_arm.rs"]
+mod record_in_json_arm;
 #[path = "support/formless_fields_for_app.rs"]
 mod formless_fields_for_app;
 #[path = "emit_and_run/formless_fields_for.rs"]
