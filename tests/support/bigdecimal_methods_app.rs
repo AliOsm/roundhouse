@@ -5,10 +5,12 @@ use super::emit_and_run::{Overlay, empty_app};
 
 pub fn app() -> Overlay {
     empty_app()
-        .write("config/routes.rb", "Rails.application.routes.draw do\nend\n")
+        .write("config/routes.rb", "Rails.application.routes.draw do\n  resources :loans, only: :index\nend\n")
         .write("db/schema.rb", "ActiveRecord::Schema.define(version: 1) do\n  create_table \"loans\" do |t|\n    t.string \"name\"\n  end\nend\n")
         .write("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\n  self.abstract_class = true\nend\n")
         .write("app/models/loan.rb", LOAN)
+        .write("app/controllers/application_controller.rb", "class ApplicationController < ActionController::Base\nend\n")
+        .write("app/controllers/loans_controller.rb", "class LoansController < ApplicationController\n  def index\n    render plain: Loan.step(3)\n  end\nend\n")
         .write(TEST, ANSWERS)
 }
 
