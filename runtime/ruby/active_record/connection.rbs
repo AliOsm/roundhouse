@@ -405,9 +405,9 @@ module ActiveRecord
     def touch_later: () -> bool
     def self._flush_deferred_touches: () -> nil
     def self._flush_deferred_touches_from: (Integer from) -> nil
-    def self._run_before_commits_from: (Integer from) -> untyped
+    def self._run_before_commits_from: (Integer from) -> nil
     def _before_commits?: () -> bool
-    def _before_commit: (Integer _kind) -> untyped
+    def _before_commit: (Integer _kind) -> nil
     def _save_committed: (bool was_new) -> void
     def _destroy_committed: () -> void
     def _enlist_or_run: (Integer kind) -> nil
