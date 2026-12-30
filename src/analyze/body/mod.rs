@@ -118,6 +118,7 @@ mod pagy;
 mod association_relation;
 mod send;
 pub(crate) use send::HashEnumerator;
+pub(crate) use send::is_bigdecimal;
 mod active_storage;
 mod buffered_stdlib;
 pub(crate) use send::{ENUMERABLE_METHODS, PARAM_VALUE, is_param_value};
@@ -4531,10 +4532,11 @@ impl<'a> BodyTyper<'a> {
                 {
                     return ty;
                 }
-                // Not a Float argument: CRuby's `BigDecimal(Float)` needs a precision and spinel's package has none.
+                // Not a Float argument: CRuby's `BigDecimal(Float)` needs a precision, and raises. Any other answers a
+                // BigDecimal or raises, whatever it is, but for `exception: false`.
                 if recv.is_none() && method.as_str() == "BigDecimal" && args.len() == 1 && block.is_none()
                     && matches!(dispatched, Ty::Var { .. } | Ty::Untyped)
-                    && matches!(args[0].ty.as_ref(), Some(Ty::Str | Ty::Int))
+                    && !matches!(args[0].ty.as_ref(), Some(Ty::Float)) && !matches!(&*args[0].node, ExprNode::Hash { .. })
                     && !self.app_defines(ctx.self_ty.as_ref(), method)
                 {
                     return send::bigdecimal();
