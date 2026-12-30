@@ -9,7 +9,7 @@ pub fn app() -> Overlay {
     empty_app()
         .write(
             "config/routes.rb",
-            "Rails.application.routes.draw do\nend\n",
+            "Rails.application.routes.draw do\n  resources :loans, only: :index\nend\n",
         )
         .write("db/schema.rb", SCHEMA)
         .write(
@@ -29,6 +29,8 @@ pub fn app() -> Overlay {
             "class PaperShelf < Shelf\nend\n",
         )
         .write("app/models/loan.rb", LOAN)
+        .write("app/controllers/application_controller.rb", "class ApplicationController < ActionController::Base\nend\n")
+        .write("app/controllers/loans_controller.rb", "class LoansController < ApplicationController\n  def index\n    render plain: Loan.count.to_s\n  end\nend\n")
         .write(TEST, ANSWERS)
 }
 
@@ -47,6 +49,7 @@ const SCHEMA: &str = r##"ActiveRecord::Schema.define(version: 1) do
     t.integer "place_id"
     t.string "reader"
     t.string "day"
+    t.integer "state"
     t.integer "fee"
     t.float "weight"
   end
@@ -58,8 +61,11 @@ const LOAN: &str = r##"class Loan < ApplicationRecord
   belongs_to :shelf, optional: true
   belongs_to :place, polymorphic: true, optional: true
 
+  enum :state, { out: 0, back: 1 }
+
   scope :charged, -> { where.not(fee: nil) }
   scope :by_day, ->(length) { group(Arel.sql("substr(day, 1, #{length.to_i})")) }
+  scope :by_state, -> { group(:state) }
   scope :charged_by_day, -> { charged.by_day(7) }
 
   def self.per_reader
@@ -92,6 +98,13 @@ class LoanTest < ActiveSupport::TestCase
     assert_equal({ "2026-01" => 3, "2026-02" => 1 }, Loan.by_day(7).count)
     assert_equal({ "2026-01" => 8, "2026-02" => 4 }, Loan.charged_by_day.sum(:fee))
     assert_equal({ "ann" => 7, "bob" => 5 }, Loan.per_reader.sum(:fee))
+  end
+
+  test "a scope that groups by an enum" do
+    Loan.where(reader: "bob").update_all(state: 1)
+    Loan.where(reader: "ann").update_all(state: 0)
+    assert_equal({ "out" => 7, "back" => 5 }, Loan.by_state.sum(:fee))
+    assert_equal({ "out" => 2, "back" => 1 }, Loan.by_state.charged.count)
   end
 
   test "both, and what is read from the answer" do
