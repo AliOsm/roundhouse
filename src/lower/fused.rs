@@ -76,7 +76,7 @@ pub fn apply_fused_independent_rewrites(app: &mut App, target: crate::build_targ
     }
     super::for_each_test_body(app, &mut |body| {
         let site = (None, &fold);
-        walk_postorder(body, &mut |e| rewrite_test_node(e, skip_string_access, &sentence_defaults, bang_save_after_validation, &site));
+        walk_postorder(body, &mut |e| rewrite_test_node(e, [skip_exclude, skip_in, skip_including], skip_string_access, &sentence_defaults, bang_save_after_validation, &site));
     });
     // Every emit-bound root of a test module is a generator call site —
     // a helper's parameter default (`def token(value =
@@ -674,7 +674,8 @@ fn rewrite_view_node(
     rewrite_time_node(e, skip_to_date);
 }
 
-fn rewrite_test_node(e: &mut Expr, skip_string_access: bool, sentence_defaults: &[String; 3], bang_save_after_validation: bool, full_messages: &super::errors_full_messages::Site<'_>) {
+/// Not every rewrite of an app's own body: a test's clock, tokens and queries by block have passes and a harness of their own.
+fn rewrite_test_node(e: &mut Expr, [skip_exclude, skip_in, skip_including]: [bool; 3], skip_string_access: bool, sentence_defaults: &[String; 3], bang_save_after_validation: bool, full_messages: &super::errors_full_messages::Site<'_>) {
     super::save_without_validation::rewrite_node_for(e, bang_save_after_validation);
     super::preloader::rewrite_node(e);
     super::bigdecimal::rewrite_node(e);
@@ -684,6 +685,23 @@ fn rewrite_test_node(e: &mut Expr, skip_string_access: bool, sentence_defaults: 
     super::ruby2_keywords_hash::rewrite_node(e);
     super::dirty_predicate_kwargs::rewrite_node(e);
     super::errors_full_messages::rewrite_node(e, full_messages);
+    super::array_ordinal::rewrite_node(e);
+    super::number_to_fs::rewrite_node(e);
+    super::string_core_ext::rewrite_fused_node(e);
+    super::presence_in::rewrite_node(e);
+    super::boolean_cast::rewrite_node(e);
+    super::values_at_splat::rewrite_node(e);
+    if !skip_exclude {
+        super::exclude_predicate::rewrite_node(e);
+    }
+    if !skip_in {
+        super::in_predicate::rewrite_node(e);
+    }
+    if !skip_including {
+        super::including::rewrite_node(e);
+    }
+    super::arel_attribute::rewrite_node(e);
+    super::each_with_index::rewrite_node(e);
     super::time_calendar::rewrite_find_zone(e);
 }
 
