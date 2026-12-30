@@ -118,7 +118,7 @@ pub fn apply_first_or_create_lowering(app: &mut App) -> Vec<crate::diagnostic::D
         })
     }).collect();
     let mut diagnostics = Vec::new();
-    super::for_each_hook_body(app, &mut |body| {
+    let claim = |body: &mut Expr, diagnostics: &mut Vec<crate::diagnostic::Diagnostic>| {
         // A one-statement method body is not a Seq, so the statement
         // walk below never saw it — lobsters'
         // `def find_or_initialize_domain; @domain = Domain
@@ -128,8 +128,13 @@ pub fn apply_first_or_create_lowering(app: &mut App) -> Vec<crate::diagnostic::D
             *body = Expr::new(stmt.span, ExprNode::Seq { exprs: vec![stmt] });
         }
         rewrite(body, &models);
-        ledger_scoped_creations(body, &models, &mut diagnostics);
-    });
+        ledger_scoped_creations(body, &models, diagnostics);
+    };
+    super::for_each_hook_body(app, &mut |body| claim(body, &mut diagnostics));
+    let mut in_tests = Vec::new();
+    super::for_each_test_body(app, &mut |body| claim(body, &mut in_tests));
+    // A test's own call refuses no app.
+    diagnostics.extend(in_tests.into_iter().map(|d| crate::diagnostic::Diagnostic { severity: crate::diagnostic::Severity::Warning, ..d }));
     diagnostics
 }
 

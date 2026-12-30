@@ -719,6 +719,10 @@ mod turbo_view_helpers;
 mod turbo_target_escape_contract;
 #[path = "emit_and_run/turbo_target_escape.rs"]
 mod turbo_target_escape;
+#[path = "support/test_bodies.rs"]
+mod test_bodies_contract;
+#[path = "emit_and_run/test_bodies.rs"]
+mod test_bodies;
 #[path = "support/test_creates.rs"]
 mod test_creates_contract;
 #[path = "emit_and_run/test_creates.rs"]

@@ -1687,7 +1687,9 @@ fn every_runtime_method_body_concretely_typed() {
     // MEASURED 1698 with `ReadonlyAttributeError` (errors.rb), +1: its `super(message)`, as in each error class beside it.
     // MEASURED 1700 with `update_attribute!` and `_each_attribute_given` (connection.rb), +2: what an attribute is given is of its
     // column's class.
-    const CEILING: usize = 1700;
+    // MEASURED 1703 with `first_or_create`, `first_or_create!` and `first_or_initialize`'s block (relation.rb), +3: each hands its new
+    // record to the block, as `find_or_create_by` does.
+    const CEILING: usize = 1703;
     assert!(
         total_gradual <= CEILING,
         "{total_gradual} Ty::Untyped sites exceeds ceiling of {CEILING}"
