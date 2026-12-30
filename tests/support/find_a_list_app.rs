@@ -56,7 +56,8 @@ const CONTROLLER: &str = r##"class BooksController < ApplicationController
   end
 
   def show
-    render plain: Book.find(params[:id]).title
+    book = params[:shelf] ? Shelf.find(params[:shelf]).books.find(params[:id]) : Book.find(params[:id])
+    render plain: book.title
   end
 
   private
@@ -99,6 +100,13 @@ class BooksControllerTest < ActionDispatch::IntegrationTest
   test "one id is one record" do
     get "/books/#{@c.id}"
     assert_equal "c", response.body
+    get "/books/#{@b.id}", params: { shelf: @shelf.id }
+    assert_equal "b", response.body
+  end
+
+  test "one of another shelf is not found" do
+    get "/books/#{@c.id}", params: { shelf: @shelf.id }
+    assert_response :not_found
   end
 end
 "##;

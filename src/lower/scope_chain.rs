@@ -7078,7 +7078,7 @@ fn memoize_finder_owner(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Opti
     let declaring = declaring?;
     if ctx.assocs.is_unseedable(Some(&declaring), association)
         || !matches!(owner.ty.as_ref(), Some(crate::ty::Ty::Class { .. }))
-        || !(matches!(method.as_str(), "find_by" | "find_by!") || method.as_str().starts_with("find_by_")
+        || !(matches!(method.as_str(), "find" | "find_by" | "find_by!") || method.as_str().starts_with("find_by_")
             || ctx.assoc_class_method_params(&target, method).is_some()) { return None; }
     let span = expr.span;
     let mut used = HashSet::default();
