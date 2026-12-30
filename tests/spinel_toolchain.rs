@@ -641,6 +641,10 @@ mod partial_named_name;
 mod named_segments_contract;
 #[path = "spinel_toolchain/named_segments.rs"]
 mod named_segments;
+#[path = "support/turbo_target_escape.rs"]
+mod turbo_target_escape_contract;
+#[path = "spinel_toolchain/turbo_target_escape.rs"]
+mod turbo_target_escape;
 #[path = "support/turbo_forms.rs"]
 mod turbo_forms_contract;
 #[path = "spinel_toolchain/turbo_forms.rs"]
@@ -993,6 +997,10 @@ mod stdlib_rexml_include;
 mod argument_packets_spinel;
 #[path = "spinel_toolchain/argument_packets.rs"]
 mod argument_packets;
+#[path = "support/around_callbacks_app.rs"]
+mod around_callbacks_app;
+#[path = "spinel_toolchain/around_callbacks.rs"]
+mod around_callbacks;
 #[path = "support/untyped_argument_app.rs"]
 mod untyped_argument_app;
 #[path = "spinel_toolchain/untyped_argument.rs"]

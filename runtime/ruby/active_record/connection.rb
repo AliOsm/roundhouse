@@ -3289,7 +3289,14 @@ module ActiveRecord
         yield
         done = true
       end
+      _around_exits unless done
       !done
+    end
+
+    # A model with an `around_save` and the like (`ingest::around_callbacks`): what follows the `yield` of each one the
+    # save had entered, which Rails runs when a later callback stops it too.
+    def _around_exits
+      nil
     end
 
     # Records a `dependent: :restrict_with_error` message on `:base`.

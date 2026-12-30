@@ -15,6 +15,7 @@
 //! type. The expression-level recursive descent lives in [`expr`]; small
 //! cross-cutting Prism AST helpers live in [`util`].
 
+mod around_callbacks;
 mod after_initialize;
 mod alba;
 pub(crate) mod attr_readonly;
