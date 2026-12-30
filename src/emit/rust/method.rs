@@ -535,6 +535,11 @@ fn discard_initializer_result(e: &mut crate::expr::Expr) {
     }
     match &mut *e.node {
         ExprNode::Lambda { .. } => {}
+        // A bare field read has no effects. Discarding it as a Rust
+        // statement would move a non-Copy field out of the receiver.
+        ExprNode::Return { value } if matches!(&*value.node, ExprNode::Ivar { .. }) => {
+            *value = Expr::new(e.span, ExprNode::Lit { value: Literal::Nil });
+        }
         ExprNode::Return { value } if !matches!(&*value.node, ExprNode::Lit { value: Literal::Nil }) => {
             discard_initializer_result(value);
             let nil = Expr::new(e.span, ExprNode::Lit { value: Literal::Nil });

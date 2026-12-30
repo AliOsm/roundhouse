@@ -14,6 +14,7 @@ mod send;
 pub(crate) mod util;
 use assign::emit_assign;
 use control::{emit_bool_op, emit_case, emit_if, emit_return, emit_seq, emit_while};
+use super::ctx::InitializerScope;
 use literal::{emit_array, emit_closure, emit_hash, emit_string_interp};
 pub(super) use control::{owned_literal, with_case_tail_option};
 pub(super) use literal::emit_literal;
@@ -1099,11 +1100,15 @@ fn emit_expr_inner(e: &Expr) -> String {
                 && !is_strict_lambda(block)
                 && let ExprNode::Lambda { body, .. } = &*block.node
                 && let Some(ctx) = current_emit_ctx()
-                && ctx.initializer_closure_exit.get() == Some(false)
+                && let Some(scope @ (InitializerScope::Method | InitializerScope::Lambda)) = ctx.initializer_scope.get()
                 && returns_from_method(body)
             {
-                ctx.initializer_closure_exit.set(Some(true));
+                let owner = if scope == InitializerScope::Lambda { "lambda" } else { "initialize" };
+                ctx.initializer_scope.set(Some(InitializerScope::Intercepted(owner)));
             }
+            let block_body = |body: &Expr| {
+                if block.as_ref().is_some_and(is_strict_lambda) { emit_lambda_body(body) } else { emit_expr(body) }
+            };
             if let Some(r) = each {
                 let block_lambda: Option<(&[crate::ident::Symbol], &Expr, bool)> =
                     block.as_ref().and_then(|b| match &*b.node {
@@ -1117,7 +1122,7 @@ fn emit_expr_inner(e: &Expr) -> String {
                         let recv_s = emit_expr(r);
                         let k = params[0].as_str();
                         let v = params[1].as_str();
-                        let body_s = emit_expr(body);
+                        let body_s = block_body(body);
                         let closure = if body_s.contains('\n') {
                             format!("|({k}, {v})| {{\n{}\n}}", indent(&body_s, 1))
                         } else {
@@ -1232,12 +1237,16 @@ fn emit_expr_inner(e: &Expr) -> String {
                             let mutable = if param.is_some() && assignments.contains_key(p) { "mut " } else { "" };
                             let name = util::escape_rust_keyword(p);
                             let body = emit_loop_body(body, param);
+                            let iter = match r.ty.as_ref() {
+                                Some(crate::ty::Ty::Array { elem }) if is_copy_ty(elem) => "iter().copied()",
+                                _ => "iter()",
+                            };
                             return format!(
-                                "for {mutable}{name} in ({recv_s}).iter().copied() {{\n{};\n}}",
+                                "for {mutable}{name} in ({recv_s}).{iter} {{\n{};\n}}",
                                 indent(&body, 1)
                             );
                         }
-                        let body_s = emit_expr(body);
+                        let body_s = block_body(body);
                         let closure = if body_s.contains('\n') {
                             format!("|{p}| {{\n{};\n}}", indent(&body_s, 1))
                         } else {
@@ -1316,7 +1325,7 @@ fn emit_expr_inner(e: &Expr) -> String {
                             let was_option = field_ty.or_else(|| r.ty.clone()).is_some_and(|t| util::is_option_ty(&t));
                             let iter = if was_option { ".iter().flatten()" } else { ".iter()" };
                             // Not the closure's own `&&T`: the body reads the element as the `&T` every other block here binds
-                            return format!("{}{iter}.find(|__x| {{ let {p} = *__x; {} }}).cloned()", emit_expr(r), emit_expr(body));
+                            return format!("{}{iter}.find(|__x| {{ let {p} = *__x; {} }}).cloned()", emit_expr(r), block_body(body));
                         }
                     }
                 }
@@ -1337,7 +1346,7 @@ fn emit_expr_inner(e: &Expr) -> String {
                         if params.len() == 1 || no_params {
                             let recv_s = emit_expr(r);
                             let p = params.first().map_or("_", |s| s.as_str());
-                            let body_s = emit_expr(body);
+                            let body_s = block_body(body);
                             let closure = if body_s.contains('\n') {
                                 format!("|{p}| {{\n{}\n}}", indent(&body_s, 1))
                             } else {
@@ -1394,7 +1403,7 @@ fn emit_expr_inner(e: &Expr) -> String {
             // emits as a Rust closure literal. Block params are
             // re-emitted as bare names; type inference at the call
             // site fills in the rest. Multi-line bodies wrap in `{}`.
-            emit_closure(params, body)
+            emit_closure(params, body, true)
         }
         ExprNode::Yield { args } => {
             // `yield x, y` in Ruby calls the implicit block param.
@@ -1731,9 +1740,13 @@ fn each_storage(r: &Expr) -> (bool, Option<crate::ty::Ty>) {
 fn native_each_loop(e: &Expr, optional: bool, declared: Option<&crate::ty::Ty>) -> bool {
     let ExprNode::Send { recv: Some(r), method, args, block: Some(block), .. } = &*e.node else { return false };
     let ExprNode::Lambda { params, rest_param, extra_params, block_param, body, .. } = &*block.node else { return false };
+    let unused = no_params_at_all(params, rest_param, extra_params, block_param);
+    // A callback can return directly from a loop over borrowed elements
+    // when it binds none of them, including elements that are not Copy.
+    let borrow = unused && current_emit_ctx().is_some_and(|ctx| ctx.initializer_scope.get() == Some(InitializerScope::Lambda));
     method.as_str() == "each" && args.is_empty() && !optional && declared.is_none()
-        && matches!(r.ty.as_ref(), Some(crate::ty::Ty::Array { elem }) if is_copy_ty(elem))
-        && (params.len() == 1 || no_params_at_all(params, rest_param, extra_params, block_param))
+        && matches!(r.ty.as_ref(), Some(crate::ty::Ty::Array { elem }) if is_copy_ty(elem) || borrow)
+        && (params.len() == 1 || unused)
         && !is_strict_lambda(block) && (contains_jump(body) || contains_each_return(body))
 }
 
@@ -1741,12 +1754,25 @@ fn native_each_loop(e: &Expr, optional: bool, declared: Option<&crate::ty::Ty>) 
 // each block when choosing its iterator, not in a prepass over the body.
 pub(super) fn emit_initializer_body(body: &Expr) -> Result<String, String> {
     let ctx = current_emit_ctx().expect("initializer outside with_emit_ctx");
-    let previous = ctx.initializer_closure_exit.replace(Some(false));
+    let previous = ctx.initializer_scope.replace(Some(InitializerScope::Method));
     let code = emit_expr(body);
-    if ctx.initializer_closure_exit.replace(previous) == Some(true) {
-        return Err("initialize: return from a block emitted as a Rust closure is unsupported".into());
+    if let Some(InitializerScope::Intercepted(owner)) = ctx.initializer_scope.replace(previous) {
+        return Err(format!("{owner}: return from a block emitted as a Rust closure is unsupported"));
     }
     Ok(code)
+}
+
+fn emit_lambda_body(body: &Expr) -> String {
+    let Some(ctx) = current_emit_ctx() else { return emit_expr(body) };
+    if ctx.initializer_scope.get() != Some(InitializerScope::Method) {
+        return emit_expr(body);
+    }
+    ctx.initializer_scope.set(Some(InitializerScope::Lambda));
+    let code = emit_expr(body);
+    if ctx.initializer_scope.get() == Some(InitializerScope::Lambda) {
+        ctx.initializer_scope.set(Some(InitializerScope::Method));
+    }
+    code
 }
 
 // A return also crosses any enclosing ordinary blocks, including

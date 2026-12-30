@@ -118,6 +118,7 @@ end
     for block in [
         r#"["x"].each { return bump }"#,
         "values.each { return bump }",
+        r#"callback = -> { ["x"].each { return } }; values.each { return bump }"#,
         "raw.each { return bump } if raw.is_a?(Array)",
         "items = raw; items.each { return bump } if items.is_a?(Array)",
         "items = raw; items.each { [1].each { return bump } } if items.is_a?(Array)",
@@ -142,6 +143,51 @@ end
         let err = rust::emit_library_classes(&classes).expect_err(block);
         assert!(err.contains("initialize: return from a block"), "{block}: {err}");
     }
+}
+
+#[test]
+fn initializer_keeps_field_ownership_and_lambda_local_returns() {
+    let source = r#"
+class Sample
+  def initialize(values)
+    @values = values
+    @count = 0
+    bump
+    unused = -> { ["x"].each { return } }
+    callback = -> { ["x"].each { return }; bump }
+    callback.call
+    bump
+    return @values
+  end
+  def bump; @count += 1; @count; end
+end
+"#;
+    let rbs = r#"
+class Sample
+  @values: Array[Integer]
+  @count: Integer
+  def initialize: (Array[Integer] values) -> void
+  def bump: () -> Integer
+end
+"#;
+    let emit = |code: &str| {
+        let classes = parse_library_with_rbs(code.as_bytes(), rbs, "sample.rb").unwrap();
+        rust::emit_library_classes(&classes)
+    };
+    let mut rs = emit(source).unwrap();
+    rs.push_str(r#"
+fn main() {
+    let sample = Sample::new(vec![1]);
+    assert_eq!(sample.values, vec![1]);
+    assert_eq!(sample.count, 2);
+}
+"#);
+    compile_and_run(&rs);
+
+    // A closure inside a lambda must not silently swallow its return.
+    let trapped = source.replace(r#"["x"].each { return }; bump"#, "[1].map { return }; bump");
+    let err = emit(&trapped).unwrap_err();
+    assert!(err.contains("lambda: return from a block"), "{err}");
 }
 
 #[test]
