@@ -217,5 +217,5 @@ fn a_module_a_helper_includes_calls_simple_format() {
     run.assert_passes();
     assert!(run.stdout.contains("included passed"), "{}", run.stdout);
     let (_, errors) = app().emit(roundhouse::project::BuildTarget::Spinel);
-    assert!(errors.iter().any(|e| e.contains("simple_format")), "{errors:#?}");
+    assert!(!errors.iter().any(|e| e.contains("simple_format")), "{errors:#?}");
 }

@@ -50,6 +50,10 @@ pub fn apply_errors_add_lowering(app: &mut App) -> Vec<Diagnostic> {
     super::for_each_owned_hook_body(app, &mut |owner, body| {
         rewrite_errors_add(body, &data.at(owner), &mut diags, cruby_runtime)
     });
+    let mut in_tests = Vec::new();
+    super::for_each_test_body(app, &mut |body| rewrite_errors_add(body, &data.at(None), &mut in_tests, cruby_runtime));
+    // A test's own call refuses no app.
+    diags.extend(in_tests.into_iter().map(|d| Diagnostic { severity: crate::diagnostic::Severity::Warning, ..d }));
     if data.used.get() {
         app.library_classes.push(error_tables_class(&data));
     }

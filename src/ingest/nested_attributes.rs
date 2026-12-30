@@ -131,9 +131,15 @@ pub(super) fn moved_names(expr: &Expr) -> Option<Vec<Symbol>> {
     (!own).then_some(names)
 }
 
-/// Whether `e` calls a method without a receiver, or reads `self` or an instance variable (the class body's, moved into an instance method).
-fn reads_implicit_self(e: &Expr) -> bool {
-    if matches!(&*e.node, ExprNode::SelfRef | ExprNode::Ivar { .. } | ExprNode::Send { recv: None, .. }) {
+/// Whether `e` calls a method without a receiver, or reads `self` or an instance variable, or sets one (the class body's, moved into an instance method).
+pub(super) fn reads_implicit_self(e: &Expr) -> bool {
+    let sets = |target: &crate::expr::LValue| matches!(target, crate::expr::LValue::Ivar { .. });
+    let set = match &*e.node {
+        ExprNode::Assign { target, .. } | ExprNode::OpAssign { target, .. } => sets(target),
+        ExprNode::MultiAssign { targets, .. } => targets.iter().any(sets),
+        _ => false,
+    };
+    if set || matches!(&*e.node, ExprNode::SelfRef | ExprNode::Ivar { .. } | ExprNode::Send { recv: None, .. }) {
         return true;
     }
     let mut found = false;
@@ -573,14 +579,7 @@ pub(crate) fn expand(app: &mut App) {
         let mut generated: Vec<(usize, Vec<ModelBodyItem>)> = Vec::new();
         for (index, item) in model.body.iter().enumerate() {
             let ModelBodyItem::Unknown { expr, .. } = item else { continue };
-            let Some((names, options)) = declaration(expr) else { continue };
-            let Some(targets) = targets(model, &names, &options, &snapshot, &sti_bases, &app.sources) else { continue };
-            let src = format!(
-                "class {}\n{}end\n",
-                model.name.0.as_str().replace("::", "__"),
-                targets.iter().map(source).collect::<String>()
-            );
-            let Some(mut items) = ingest_source(&src, &model.name) else { continue };
+            let Some((targets, mut items)) = expansion(model, expr, &snapshot, &sti_bases, &app.sources) else { continue };
             for target in &targets {
                 let Some(limit) = &target.limit else { continue };
                 let method_name = format!("__nested_{}_limit", target.name);
@@ -616,6 +615,45 @@ pub(crate) fn expand(app: &mut App) {
             }
         }
     }
+}
+
+/// The associations `expr`, a declaration in `model`'s body, names, and the items that take its place.
+fn expansion(
+    model: &Model,
+    expr: &Expr,
+    models: &[Model],
+    sti_bases: &crate::det::HashMap<String, String>,
+    sources: &[crate::span::SourceFile],
+) -> Option<(Vec<Target>, Vec<ModelBodyItem>)> {
+    let (names, options) = declaration(expr)?;
+    let targets = targets(model, &names, &options, models, sti_bases, sources)?;
+    let src = format!("class {}\n{}end\n", model.name.0.as_str().replace("::", "__"), targets.iter().map(source).collect::<String>());
+    let items = ingest_source(&src, &model.name)?;
+    Some((targets, items))
+}
+
+/// Whether [`expand`] takes `expr`, a statement of `model`'s body.
+pub(crate) fn expands(app: &App, model: &Model, expr: &Expr) -> bool {
+    declaration(expr).is_some() && expansion(model, expr, &app.models, &sti_bases(app), &app.sources).is_some()
+}
+
+/// One error per declaration [`expand`] would take, on a target that does not expand it: nothing else reports it there.
+pub(crate) fn refuse(app: &App, target: &str) -> Vec<crate::diagnostic::Diagnostic> {
+    let mut out = Vec::new();
+    for model in &app.models {
+        for item in &model.body {
+            let ModelBodyItem::Unknown { expr, .. } = item else { continue };
+            if expands(app, model, expr) {
+                out.push(crate::diagnostic::Diagnostic::unsupported(
+                    expr.span,
+                    Some(Symbol::from(target)),
+                    "accepts_nested_attributes_for",
+                    format!("`accepts_nested_attributes_for` in `{}` runs only on the Ruby family, so it would be dropped from the output", model.name.0.as_str()),
+                ));
+            }
+        }
+    }
+    out
 }
 
 /// Each library class whose ancestry reaches a model, to that model: an STI subclass and its base.

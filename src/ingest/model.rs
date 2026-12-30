@@ -1266,6 +1266,7 @@ pub(super) fn ingest_model_body_items(
                             message: None,
                             message_key: None,
                             message_translation: None,
+                            message_proc: None,
                         })
                         .collect()
                 } else {
@@ -1941,6 +1942,7 @@ pub(super) fn ingest_model_body_item(
                         message: None,
                         message_key: None,
                         message_translation: None,
+                        message_proc: None,
                     },
                     leading_comments,
                     leading_blank_line: false,
@@ -2598,6 +2600,7 @@ pub(super) fn expand_enum_decl(
                         message: None,
                         message_key: None,
                         message_translation: None,
+                        message_proc: None,
                     },
                     leading_comments: Vec::new(),
                     leading_blank_line: false,
@@ -7042,6 +7045,63 @@ fn simple_condition_body<'pr>(
     simple_condition_body_with(params, body, None)
 }
 
+/// The one expression of a `message:` Proc that Rails can call with the record and the error's data: a lambda takes both,
+/// a `proc` any number of them. `None` where it reads the data, or the class as `self`.
+fn message_proc_body(value: &ruby_prism::Node<'_>, file: &str) -> Option<Expr> {
+    let block;
+    let (params, body, strict) = if let Some(lambda) = value.as_lambda_node() {
+        (lambda.parameters(), lambda.body(), true)
+    } else {
+        let call = value.as_call_node()?;
+        let name = constant_id_str(&call.name());
+        let strict = match call.receiver() {
+            None => match name {
+                "proc" => false,
+                "lambda" => true,
+                _ => return None,
+            },
+            Some(recv) if name == "new" && recv.as_constant_read_node().is_some_and(|c| constant_id_str(&c.name()) == "Proc") => false,
+            Some(_) => return None,
+        };
+        if call.arguments().is_some() {
+            return None;
+        }
+        block = call.block()?.as_block_node()?;
+        (block.parameters(), block.body(), strict)
+    };
+    let mut names = Vec::new();
+    if let Some(params) = params {
+        let params = params.as_block_parameters_node()?;
+        let listed = params.parameters()?;
+        let requireds: Vec<_> = listed.requireds().iter().collect();
+        if params.locals().iter().next().is_some()
+            || listed.optionals().iter().next().is_some()
+            || listed.rest().is_some()
+            || listed.posts().iter().next().is_some()
+            || listed.keywords().iter().next().is_some()
+            || listed.keyword_rest().is_some()
+            || listed.block().is_some()
+        {
+            return None;
+        }
+        for name in requireds {
+            names.push(constant_id_str(&name.as_required_parameter_node()?.name()).to_string());
+        }
+    }
+    if names.len() > 2 || (strict && names.len() != 2) {
+        return None;
+    }
+    let body = simple_condition_body_with(None, body, names.first().map(String::as_str))?;
+    let expr = ingest_expr(&body, file).ok()?;
+    if super::nested_attributes::reads_implicit_self(&expr) {
+        return None;
+    }
+    match names.first() {
+        Some(record) => record_as_self(expr, record),
+        None => Some(expr),
+    }
+}
+
 /// `->(record) { … }`: the lambda's one required parameter, when it has
 /// no other.
 fn record_parameter(params: Option<ruby_prism::Node<'_>>) -> Option<String> {
@@ -7376,6 +7436,7 @@ fn unrolled_validations(expr: &Expr) -> Option<Vec<crate::dialect::Validation>> 
                 message: message.clone(),
                 message_key: None,
                 message_translation: None,
+                message_proc: None,
             })
             .collect(),
     )

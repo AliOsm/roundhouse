@@ -594,6 +594,14 @@ jobs:
           name: real-blog-fixture
       - name: Extract fixture
         run: tar -xzf real-blog.tar.gz
+      - name: Add swap for the library's test build
+        # Not left to the runner's 16 GB: passing builds came within 0.14 GB of it, and others were killed (exit 143).
+        run: |
+          sudo fallocate -l 8G /swapfile-unit-build
+          sudo chmod 600 /swapfile-unit-build
+          sudo mkswap /swapfile-unit-build
+          sudo swapon /swapfile-unit-build
+          free -h
       - name: Build the complete test archive and inventory
         run: |
           python3 scripts/ci-resources.py --out "$RUNNER_TEMP/unit-build-resources/build" -- \

@@ -24,6 +24,10 @@
 //! (article_broadcasts, views suite) tracked in
 //! `project_lowered_ir_gaps_for_runnability`.
 
+#[path = "support/helper_simple_format_app.rs"]
+mod helper_simple_format_app;
+#[path = "spinel_toolchain/helper_simple_format.rs"]
+mod helper_simple_format;
 #[path = "support/layout_by_action_app.rs"]
 mod layout_by_action_app;
 #[path = "spinel_toolchain/layout_by_action.rs"]
@@ -32,6 +36,10 @@ mod layout_by_action;
 mod route_params_app;
 #[path = "spinel_toolchain/route_params.rs"]
 mod route_params;
+#[path = "support/macro_argument_block_app.rs"]
+mod macro_argument_block_app;
+#[path = "spinel_toolchain/macro_argument_block.rs"]
+mod macro_argument_block;
 #[path = "support/relation_argument_forms_app.rs"]
 mod relation_argument_forms_app;
 #[path = "spinel_toolchain/relation_argument_forms.rs"]
@@ -137,6 +145,10 @@ mod lobsters_zero;
 mod loaded_framework_branch_app;
 #[path = "spinel_toolchain/loaded_framework_branch.rs"]
 mod loaded_framework_branch;
+#[path = "support/sti_nested_attributes_app.rs"]
+mod sti_nested_attributes_app;
+#[path = "spinel_toolchain/sti_nested_attributes.rs"]
+mod sti_nested_attributes;
 #[path = "support/alias_delegated_method_app.rs"]
 mod alias_delegated_method_app;
 #[path = "spinel_toolchain/alias_delegated_method.rs"]
@@ -247,6 +259,10 @@ mod scopeless_form_fields;
 mod importmap_nonce_app;
 #[path = "spinel_toolchain/importmap_nonce.rs"]
 mod importmap_nonce;
+#[path = "support/importmap_preloads_app.rs"]
+mod importmap_preloads_app;
+#[path = "spinel_toolchain/importmap_preloads.rs"]
+mod importmap_preloads;
 #[path = "support/command_argument_parens_app.rs"]
 mod command_argument_parens_app;
 #[path = "spinel_toolchain/command_argument_parens.rs"]
@@ -407,6 +423,10 @@ mod closure_tree_app;
 mod closure_tree;
 #[path = "spinel_toolchain/prepended_form.rs"]
 mod prepended_form;
+#[path = "support/date_from_parts_app.rs"]
+mod date_from_parts_app;
+#[path = "spinel_toolchain/date_from_parts.rs"]
+mod date_from_parts;
 #[path = "support/local_object_defs_app.rs"]
 mod local_object_defs_app;
 #[path = "spinel_toolchain/local_object_defs.rs"]
@@ -669,6 +689,10 @@ mod turbo_view_helpers;
 mod turbo_target_escape_contract;
 #[path = "spinel_toolchain/turbo_target_escape.rs"]
 mod turbo_target_escape;
+#[path = "support/test_bodies.rs"]
+mod test_bodies_contract;
+#[path = "spinel_toolchain/test_bodies.rs"]
+mod test_bodies;
 #[path = "support/test_creates.rs"]
 mod test_creates_contract;
 #[path = "spinel_toolchain/test_creates.rs"]
@@ -1109,10 +1133,6 @@ mod inserted_rows_result;
 mod stdlib_singleton_contract;
 #[path = "spinel_toolchain/sti_has_many.rs"]
 mod sti_has_many;
-#[path = "support/sti_nested_attributes_app.rs"]
-mod sti_nested_attributes_app;
-#[path = "spinel_toolchain/sti_nested_attributes.rs"]
-mod sti_nested_attributes;
 #[path = "support/sti_repeated_app.rs"]
 mod sti_repeated_app;
 #[path = "spinel_toolchain/sti_repeated.rs"]
