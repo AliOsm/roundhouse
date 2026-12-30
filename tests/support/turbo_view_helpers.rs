@@ -20,6 +20,7 @@ const FRAMES: &[(&str, &str)] = &[
     ),
     (r#"turbo_frame_tag("s") { "t".html_safe }"#, r#"<turbo-frame id="s">t</turbo-frame>"#),
     (r#"turbo_frame_tag("n", src: Article.new)"#, r#"<turbo-frame id="n" src="/articles"></turbo-frame>"#),
+    (r#"turbo_frame_tag("n", src: draft)"#, r#"<turbo-frame id="n" src="/articles"></turbo-frame>"#),
 ];
 
 const SOURCES: &[(&str, &str)] = &[
@@ -79,13 +80,18 @@ const STREAMS: &[(&str, &str)] = &[
     (r#"turbo_stream.remove(Article)"#, r#"<turbo-stream action="remove" target="new_article"></turbo-stream>"#),
     (r#"turbo_stream.replace_all(".x") { "m" }"#, r#"<turbo-stream action="replace" targets=".x"><template>m</template></turbo-stream>"#),
     (r#"turbo_stream.remove_all(record)"#, r##"<turbo-stream action="remove" targets="#article_ID"></turbo-stream>"##),
+    (r#"turbo_stream.remove_all([record, part])"#, r##"<turbo-stream action="remove" targets="#given_article_ID"></turbo-stream>"##),
+    (
+        r#"turbo_stream.action(:highlight, "x", partial: "helpers/marked", locals: { mark: "m" })"#,
+        "<turbo-stream action=\"highlight\" target=\"x\"><template><u>m</u>\n</template></turbo-stream>",
+    ),
     (r#"turbo_stream.remove_all(dom_id(record))"#, r#"<turbo-stream action="remove" targets="article_ID"></turbo-stream>"#),
     (r#"turbo_stream.action_all(:remove, ".row", "unused")"#, r#"<turbo-stream action="remove" targets=".row"></turbo-stream>"#),
 ];
 
 pub fn overlay() -> emit_and_run::Overlay {
     let cases = || FRAMES.iter().chain(SOURCES).chain(STREAMS);
-    let mut view = "<% record = @article %><% titled = @article %><% named = @named %>\n".to_string();
+    let mut view = "<% record = @article %><% titled = @article %><% draft = Article.new %><% part = @named.downcase %><% named = @named %>\n".to_string();
     let mut expected = String::new();
     for (i, (call, answer)) in cases().enumerate() {
         view.push_str(&format!("[{i}]<%= {call} %>[/{i}]\n"));
@@ -112,6 +118,7 @@ end
         .edit("config/routes.rb", "Rails.application.routes.draw do\n", "Rails.application.routes.draw do\n  resources :helpers, only: %i[index]\n")
         .write("app/controllers/helpers_controller.rb", "class HelpersController < ApplicationController\n  def index\n    @article = Article.find(params[:id])\n    @named = \"Given\"\n  end\nend\n")
         .write("app/views/helpers/_boxed.html.erb", "<p><%= yield %></p>\n")
+        .write("app/views/helpers/_marked.html.erb", "<u><%= mark %></u>\n")
         .write("app/views/articles/_article.html.erb", "<h2><%= article.title %></h2>\n")
         .write("app/views/helpers/index.html.erb", &view)
         .write(TEST, &test)

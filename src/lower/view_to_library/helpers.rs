@@ -116,6 +116,11 @@ pub(super) fn turbo_stream_partial<'a>(
         return None;
     }
     let (method, _, args) = crate::lower::view::turbo_stream_action(method, args)?;
+    turbo_stream_partial_options(method, args)
+}
+
+/// [`turbo_stream_partial`] of a call whose action is already read.
+pub(super) fn turbo_stream_partial_options<'a>(method: &'a str, args: &'a [Expr]) -> Option<TurboStreamPartial<'a>> {
     if method == "remove" {
         return None;
     }
@@ -248,7 +253,7 @@ pub(super) fn turbo_stream_named(target: &Expr, all: bool, ctx: &ViewCtx) -> Exp
     let value = turbo_stream_target(target, ctx);
     // Not the text a `dom_id(…)` of the call's own answers, which is the selector as written.
     let called = matches!(&*target.node, ExprNode::Send { method, .. } if method.as_str() == "dom_id");
-    let record = match &*value.node {
+    let record = match &*turbo_stream_target_value(target, ctx).node {
         ExprNode::Send { method, .. } => method.as_str() == "dom_id" && !called,
         _ => matches!(&*target.node, ExprNode::Const { .. }),
     };
@@ -1660,7 +1665,16 @@ pub(super) fn record_url(record: &Expr, ctx: &ViewCtx) -> Option<Expr> {
         Some(Ty::Class { id, .. }) => typed_record_path(ctx, id.0.as_str(), record),
         _ => None,
     };
-    by_type.or_else(|| emit_url_arg(record, ctx, true))
+    let member = by_type.or_else(|| emit_url_arg(record, ctx, true))?;
+    let Some(Ty::Class { id, .. }) = record.ty.as_ref().map(Ty::peel_nilable) else { return Some(member) };
+    let collection = format!("{}_path", crate::naming::pluralize_snake(&snake_case(id.0.as_str()).replace("::", "_")));
+    if ctx.route_helper_arity.get(collection.as_str()) != Some(&0) {
+        return Some(member);
+    }
+    let mut saved = send(Some(record.clone()), "persisted?", Vec::new(), None, false);
+    saved.ty = Some(Ty::Bool);
+    let either = ExprNode::If { cond: saved, then_branch: member, else_branch: route_helpers_call(&collection, Vec::new()) };
+    Some(Expr { ty: Some(Ty::Str), ..Expr::new(record.span, either) })
 }
 
 /// Translate the URL-position argument (`link_to text, URL, opts`)

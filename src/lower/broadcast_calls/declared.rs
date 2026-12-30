@@ -9,6 +9,9 @@ use crate::ident::Symbol;
 use crate::span::Span;
 use crate::ty::Ty;
 
+/// The callbacks' names, which no app writes.
+pub(super) const PREFIX: &str = "_rh_broadcast_";
+
 pub(super) fn expand(app: &mut App) {
     for model in &mut app.models {
         if !model.body.iter().any(|item| declared(item).is_some()) {
@@ -49,6 +52,10 @@ fn callbacks(model: &Model, own_stream: bool, args: &[Expr], at: usize, span: Sp
         },
         None => (args, Vec::new()),
     };
+    // Its own default target, which the class works out as it loads.
+    if model.methods().any(|m| m.name.as_str() == "broadcast_target_default") {
+        return None;
+    }
     let node = |node: ExprNode| Expr::new(span, node);
     let plural = crate::naming::pluralize_snake(&crate::naming::underscore(model.name.0.as_str()).replace('/', "_"));
     let stream = match (own_stream, positional) {
@@ -101,17 +108,27 @@ fn callbacks(model: &Model, own_stream: bool, args: &[Expr], at: usize, span: Sp
     // Not left out: `broadcast_replace_later_to` would aim at the record itself.
     let list = node(ExprNode::Lit { value: Literal::Str { value: plural } });
     let target = target.unwrap_or_else(|| (node(ExprNode::Lit { value: Literal::Sym { value: Symbol::from("target") } }), Expr { ty: Some(Ty::Str), ..list }));
-    let created = std::iter::once(target).chain(rendering.iter().cloned()).collect();
+    let created = std::iter::once(target).chain(rendering.iter().cloned());
+    // turbo-rails has no `broadcast_before_later_to`.
+    let (create, created) = match action.as_str() {
+        "before" | "after" => {
+            let symbol = |name: &str| node(ExprNode::Lit { value: Literal::Sym { value: Symbol::from(name) } });
+            ("broadcast_action_later_to".to_string(), std::iter::once((symbol("action"), symbol(&action))).chain(created).collect())
+        }
+        _ => (format!("broadcast_{action}_later_to"), created.collect()),
+    };
     let to = (!own_stream).then_some(&stream);
     let (replace, remove) = if own_stream { ("broadcast_replace_later", "broadcast_remove") } else { ("broadcast_replace_later_to", "broadcast_remove_to") };
     let hooks = [
-        ("created", CallbackOn::Create, call(&format!("broadcast_{action}_later_to"), Some(&stream), created)),
+        ("created", CallbackOn::Create, call(&create, Some(&stream), created)),
         ("updated", CallbackOn::Update, call(replace, to, rendering)),
         ("destroyed", CallbackOn::Destroy, call(remove, to, Vec::new())),
     ];
     let mut out = Vec::new();
+    // By the class too: a subclass's own would run in its parent's place.
+    let owner = crate::naming::underscore(model.name.0.as_str()).replace('/', "_");
     for (stem, on, body) in hooks {
-        let name = Symbol::from(format!("_broadcast_{stem}_{at}"));
+        let name = Symbol::from(format!("{PREFIX}{owner}_{stem}_{at}"));
         out.push(ModelBodyItem::Callback {
             callback: Callback { hook: CallbackHook::AfterCommit, targets: vec![name.clone()], on: Some(on), also_on: Vec::new(), condition: None, prepend: false },
             leading_comments: Vec::new(),
@@ -144,6 +161,10 @@ fn typed(e: &mut Expr, model: &Model) {
         Association::BelongsTo { name, target, optional, .. } if name == method => Some((target.clone(), *optional)),
         _ => None,
     });
+    if read.is_none() && e.ty.is_none() && !model.enums.contains_key(method) && !model.methods().any(|m| m.name == *method) {
+        e.ty = model.attributes.fields.get(method).cloned();
+        return;
+    }
     if let Some((id, optional)) = read {
         let class = Ty::Class { id, args: vec![].into() };
         e.ty = Some(if optional { Ty::Union { variants: vec![class, Ty::Nil].into() } } else { class });

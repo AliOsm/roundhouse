@@ -153,6 +153,15 @@ impl Forms {
             let text = Expr::new(e.span, ExprNode::Send { recv: Some(plain), method: Symbol::from("to_s"), args: Vec::new(), block: None, parenthesized: false });
             return with(&entries, Some(Expr { ty: Some(Ty::Str), ..text }), None);
         }
+        // An action of the app's own, whose partial the render graph does not read off the call.
+        if matches!(method.as_str(), "action" | "action_all") && entries.iter().any(|(k, _)| named(k, "partial")) {
+            let (turbo, mut rendering): (Vec<_>, Vec<_>) = entries.into_iter().partition(|(k, _)| named(k, "method"));
+            let html = Expr::new(e.span, ExprNode::Array { elements: vec![symbol("html", e.span)], style: ArrayStyle::Brackets });
+            rendering.push((symbol("formats", e.span), html));
+            let hash = Expr::new(e.span, ExprNode::Hash { entries: rendering, kwargs: true });
+            let render = Expr::new(e.span, ExprNode::Send { recv: None, method: Symbol::from("render"), args: vec![hash], block: None, parenthesized: true });
+            return with(&turbo, None, Some(ruby_block(render, e.span)));
+        }
         // Rendering options of its own (`partial:`): `view_to_library`'s to read.
         if entries.iter().any(|(k, _)| !named(k, "method")) {
             return None;
@@ -161,6 +170,10 @@ impl Forms {
             return None;
         }
         let record = self.typed(target).or_else(|| self.by_convention(target));
+        // Not one a call answers, which would be made again for the content.
+        if record.is_some() && crate::lower::view_to_library::bare_record_name(target).is_none() {
+            return None;
+        }
         match record {
             Some(record) => with(&entries, None, Some(ruby_block(self.render(record, target, e.span), e.span))),
             // Not one of no known type, which may be a record.

@@ -19,6 +19,9 @@ class FramesHelperTest < ActionView::TestCase
     assert_dom_equal %(<turbo-frame id="tray"><p>tray!</p></turbo-frame>), turbo_frame_tag("tray") { tag.p("tray!") }
     assert_dom_equal %(<turbo-frame id="part_article_#{record.id}"></turbo-frame>), turbo_frame_tag(record, "part")
     assert_dom_equal %(<turbo-frame id="article_#{@held.id}" target="#{named}"></turbo-frame>), turbo_frame_tag(@held, target: named)
+    subject = "tray"
+    held_held = "x"
+    assert_dom_equal %(<turbo-frame id="tray" class="x" target="article_#{@held.id}"></turbo-frame>), turbo_frame_tag(subject, class: held_held, target: dom_id(@held))
     [1, 2].each { |n| assert_dom_equal %(<turbo-frame id="n_#{n}"></turbo-frame>), turbo_frame_tag("n", n) }
   end
 

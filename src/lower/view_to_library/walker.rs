@@ -1522,7 +1522,7 @@ fn emit_io_append(arg: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
             // `formats: [:html]` (`TagBuilder#render_template`).
             if let Some(ts) = block
                 .is_none()
-                .then(|| super::helpers::turbo_stream_partial(recv.as_ref(), action, sa))
+                .then(|| super::helpers::turbo_stream_partial_options(action, sa))
                 .flatten()
             {
                 let locals = ts.locals.map(|entries| {

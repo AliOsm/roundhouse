@@ -229,7 +229,7 @@ fn extract(e: &mut Expr, host: &Host, forms: &crate::lower::turbo_stream_forms::
     }
     let stem = format!("call_{count}");
     let name = Symbol::from(format!("{}/_{stem}", host.dir));
-    let subject = Symbol::from("subject");
+    let subject = Symbol::from("unread_subject");
     let keywords = given.values.iter().map(|(name, _)| Param::keyword(Symbol::from(name.as_str()), None));
     let mut view = View {
         name: name.clone(),
@@ -304,8 +304,9 @@ impl Given<'_> {
                 self.refused = true;
                 return;
             }
-            ExprNode::Lambda { params, extra_params, block_locals, .. } => {
+            ExprNode::Lambda { params, extra_params, block_locals, rest_param, block_param, .. } => {
                 let before = bound.len();
+                bound.extend(rest_param.iter().chain(block_param.iter()).cloned());
                 bound.extend(params.iter().cloned().chain(extra_params.iter().map(|p| p.name.clone())).chain(block_locals.iter().cloned()));
                 e.node.for_each_child_mut(&mut |c| self.take(c, bound));
                 bound.truncate(before);
@@ -316,6 +317,11 @@ impl Given<'_> {
                 return;
             }
         };
+        // `@item` beside a local `held_item`.
+        let mut name = name;
+        while self.values.iter().any(|(n, v)| *n == name && std::mem::discriminant(&*v.node) != std::mem::discriminant(&*held.node)) {
+            name.push('_');
+        }
         *e.node = ExprNode::Var { id: VarId(0), name: Symbol::from(name.as_str()) };
         if !self.values.iter().any(|(n, _)| *n == name) {
             self.values.push((name, held));

@@ -13,6 +13,11 @@ pub fn overlay() -> emit_and_run::Overlay {
             "class Comment < ApplicationRecord\n",
             "class Comment < ApplicationRecord\n  broadcasts_to ->(comment) { [comment.article, :notes] }, target: ->(comment) { \"notes_#{comment.article_id}\" }, partial: \"articles/note\", locals: { mark: \"?\" }\n\n",
         )
+        .write(
+            "app/models/note.rb",
+            "class Note < ApplicationRecord\n  self.table_name = \"comments\"\n  belongs_to :article, optional: true\n\n  broadcasts_to :article, inserts_by: :before, target: \"end\", partial: \"articles/mark\", locals: { mark: \"1\" }\n  broadcasts_to :commenter, partial: \"articles/mark\", locals: { mark: \"2\" }\nend\n",
+        )
+        .write("app/views/articles/_mark.html.erb", "<u><%= mark %></u>\n")
         .write("app/views/articles/_row.html.erb", "<b><%= article.title.parameterize(separator: \"_\") %><%= mark %></b>\n")
         .write("app/views/articles/_note.html.erb", "<i><%= comment.body %><%= mark %></i>\n")
         .write(
@@ -42,6 +47,16 @@ class DeclaredTest < ActionCable::Channel::TestCase
       sent("#{article.to_gid_param}:notes")
     comment.destroy!
     assert_equal %(<turbo-stream action="remove" target="comment_#{comment.id}"></turbo-stream>), sent("#{article.to_gid_param}:notes").last
+  end
+
+  test "to one stream, which may be blank" do
+    article = articles(:one)
+    note = nil
+    perform_enqueued_jobs { note = Note.create!(article: article, commenter: "carol", body: "b") }
+    assert_equal [%(<turbo-stream action="before" target="end"><template><u>1</u>\n</template></turbo-stream>)], sent(article.to_gid_param)
+    assert_equal [%(<turbo-stream action="append" target="notes"><template><u>2</u>\n</template></turbo-stream>)], sent("carol")
+    note.destroy!
+    assert_equal %(<turbo-stream action="remove" target="note_#{note.id}"></turbo-stream>), sent("carol").last
   end
 
   test "a title that is nil has no slug" do
