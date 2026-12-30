@@ -24,6 +24,32 @@ pub(crate) fn constructor_storage<'a>(actual: &'a Ty, ret: Option<&'a Ty>) -> &'
 }
 
 impl crate::dialect::MethodDef {
+    pub(crate) fn accepts_rbs_parameters(&self, sig: &Ty) -> bool {
+        let Ty::Fn(f) = sig else { return false };
+        f.params.len() == self.params.len() && f.params.iter().zip(&self.params).all(|(d, p)| d.kind == p.ty_kind())
+    }
+
+    /// Match the original Ruby declaration after keyword alignment.
+    /// Ingest sometimes flattens optional keywords and **opts into
+    /// optional positionals. Those slots still require keyword RBS.
+    pub(crate) fn accepts_attached_singleton(&self) -> bool {
+        use super::ParamKind;
+        let Some(Ty::Fn(f)) = &self.signature else { return false };
+        // MethodDef carries &block separately. An implicit yield also
+        // accepts a block without adding a positional argument.
+        let params = f.params.iter().filter(|p| p.kind != ParamKind::Block);
+        params.clone().count() == self.params.len() && params.zip(&self.params).all(|(d, p)| {
+            let kind = if p.from_keyword {
+                ParamKind::Keyword { required: false }
+            } else if p.from_kwrest {
+                ParamKind::KeywordRest
+            } else {
+                p.ty_kind()
+            };
+            d.kind == kind && (!matches!(kind, ParamKind::Keyword { .. }) || d.name == p.name)
+        })
+    }
+
     /// RBS groups required and optional keywords, while Ruby keeps source
     /// order. Align once before body typing and positional target emission.
     pub(crate) fn attach_library_signature(&mut self, mut sig: Ty) {
@@ -128,15 +154,11 @@ impl Ty {
     /// those slots. Keep late-bound instance returns on the actual receiver.
     pub(crate) fn subst_receiver(&self, owner: &ClassId, receiver: &Ty) -> Ty {
         let mut applied = self.subst_self(receiver);
-        // A method returning V? with V = Integer? answers Integer? in Ruby.
-        // Normalize only the result, not parameter or collection storage.
         if matches!(receiver, Ty::Class { args, .. } if !args.is_empty())
             && let Ty::Fn(sig) = &mut applied
+            && let Some(result) = sig.ret.normalized_result()
         {
-            let (result, layers) = sig.ret.collapse_nilable();
-            if layers != 0 {
-                sig.ret = result.clone().into();
-            }
+            sig.ret = result.into();
         }
         if matches!(receiver, Ty::Class { id, .. } if id != owner)
             && self.class_binder(owner).is_some()
@@ -326,7 +348,7 @@ impl Ty {
         Some((selection, elems))
     }
 
-    fn bind_expr_argument(&self, owner: &ClassId, arg: &crate::Expr, slots: &mut [Option<Ty>]) {
+    pub(crate) fn bind_expr_argument(&self, owner: &ClassId, arg: &crate::Expr, slots: &mut [Option<Ty>]) {
         // A divergent branch never passes a value to the constructor.
         if matches!(arg.ty, Some(Ty::Bottom)) { return; }
         if let Some((last, _)) = self.tuple_sequence(arg) {
@@ -418,6 +440,34 @@ impl Ty {
                     .collect(),
             }),
         )
+    }
+
+    /// Substituting Integer? for T in Array[T?] gives Array[Integer?].
+    /// Only normalize returned values. Parameters and fields retain their
+    /// declared storage, as do the arguments of an invariant class.
+    pub(crate) fn normalized_result(&self) -> Option<Ty> {
+        match self {
+            Ty::Array { elem } => Some(Ty::Array { elem: elem.normalized_result()?.into() }),
+            Ty::Hash { key, value } => {
+                let k = key.normalized_result();
+                let v = value.normalized_result();
+                if k.is_none() && v.is_none() { return None; }
+                Some(Ty::Hash {
+                    key: k.map(Arc::new).unwrap_or_else(|| key.clone()),
+                    value: v.map(Arc::new).unwrap_or_else(|| value.clone()),
+                })
+            }
+            Ty::Union { variants } if variants.len() == 2 && variants.contains(&Ty::Nil) => {
+                let (single, layers) = self.collapse_nilable();
+                // T? with T = nil has just one possible Ruby value.
+                if single.peel_nilable() == &Ty::Nil { return Some(Ty::Nil); }
+                match single.peel_nilable().normalized_result() {
+                    Some(inner) => Some(Ty::Union { variants: vec![inner, Ty::Nil].into() }),
+                    None => (layers > 0).then(|| single.clone()),
+                }
+            }
+            _ => None,
+        }
     }
 
     /// The Ruby value type and the number of redundant nil layers

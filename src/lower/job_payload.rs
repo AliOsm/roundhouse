@@ -782,7 +782,7 @@ fn handler_literal(app: &App, owner: &LibraryClass, call: &Expr) -> Option<JobHa
     handler_form(app, owner, call)?.ok()
 }
 
-/// `None` for a call that is neither `retry_on` nor `discard_on`; else
+/// `None` for a call that declares no handler; else
 /// the handler, or why the runtime can't carry it: a block, an option
 /// that isn't literal or isn't known, or an exception class the emitted
 /// tree doesn't define. Under `:sidekiq` that is an error
@@ -793,6 +793,7 @@ fn handler_form(app: &App, owner: &LibraryClass, call: &Expr) -> Option<Result<J
     let retry = match method.as_str() {
         "retry_on" => true,
         "discard_on" => false,
+        "rescue_from" | "after_discard" => return Some(Err(format!("`{method}` isn't supported"))),
         _ => return None,
     };
     Some(handler_parts(app, owner, method.as_str(), retry, args, block.is_some()))

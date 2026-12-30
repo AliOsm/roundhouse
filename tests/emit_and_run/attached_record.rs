@@ -144,7 +144,7 @@ fn app() -> emit_and_run::Overlay {
 
   def self.attach_many_before_save
     doc = new(name: "many before save")
-    doc.uploads.attach("many-bytes", "many.png", "image/png")
+    doc.uploads.attach(io: StringIO.new("many-bytes"), filename: "many.png", content_type: "image/png")
     doc
   end
 

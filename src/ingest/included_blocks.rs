@@ -16,7 +16,7 @@
 
 use crate::App;
 use crate::app::IncludedBlock;
-use crate::class_body::{BodyItem, BodyStatement};
+use crate::class_body::BodyItem;
 use crate::det::{HashMap, HashSet};
 use crate::dialect::{LibraryClass, MethodDef, MethodReceiver, ModelBodyItem};
 use crate::expr::{Expr, ExprNode, LValue, Literal};
@@ -293,15 +293,15 @@ pub(super) fn carry(app: &mut App, sources: &[SourceFile], resolver: &crate::ana
         seen.extend(carried.ran.iter().filter(|(c, _)| *c == class).map(|(_, m)| m.clone()));
         let file = lc.source_span().map(|s| s.file);
         let mut at: Option<Span> = None;
-        let mut parts: Vec<(Part, Span)> = Vec::new();
-        for include in lc.include_entries() {
+        let mut parts: Vec<(Part, Span, usize)> = Vec::new();
+        for (index, include) in lc.include_entries().enumerate() {
             // An include another file writes runs after the one before it.
             if let Some(span) = include.source().filter(|s| Some(s.file) == file) {
                 at = Some(span);
             }
             let mut ran = Vec::new();
             run(app, &include.module, &mut seen, &mut ran);
-            parts.extend(ran.into_iter().map(|part| (part, at.unwrap_or_else(Span::synthetic))));
+            parts.extend(ran.into_iter().map(|part| (part, at.unwrap_or_else(Span::synthetic), index)));
         }
         if parts.is_empty() {
             continue;
@@ -310,7 +310,7 @@ pub(super) fn carry(app: &mut App, sources: &[SourceFile], resolver: &crate::ana
         if on_rails(app, &class) {
             carried.rails.insert(class.clone());
         }
-        for (Part { module, call, part }, at) in parts {
+        for (Part { module, call, part }, at, include) in parts {
             carried.ran.insert((class.clone(), module.clone()));
             carried.blocks.insert(call);
             // Read for each includer: a `cattr_*`'s instance accessors name the class.
@@ -336,7 +336,7 @@ pub(super) fn carry(app: &mut App, sources: &[SourceFile], resolver: &crate::ana
             app.included_blocks.entry(class.clone()).or_default().push(IncludedBlock { part, at });
             let taken = match &body {
                 Some((body, defs)) => {
-                    let block = Block { module: &module, part, at, body, defs, written: &written };
+                    let block = Block { module: &module, part, at, include, body, defs, written: &written };
                     Merge { app, i, line: &line, constants: &constants, block, taken: Vec::new() }.run()
                 }
                 None => Vec::new(),
@@ -419,6 +419,8 @@ impl Line {
                 for job_macro in [
                     "discard_on",
                     "retry_on",
+                    "rescue_from",
+                    "after_discard",
                     "limits_concurrency",
                     "before_enqueue",
                     "after_enqueue",
@@ -512,6 +514,8 @@ struct Block<'a> {
     part: Span,
     /// The `include` that runs it.
     at: Span,
+    /// The index of the class's include that led to it, which a pass may have added behind `at`.
+    include: usize,
     /// The whole block, read as the class's body.
     body: &'a DeclBody,
     /// The spans of the block's `def`s, which are not taken here.
@@ -559,11 +563,10 @@ impl<'a> Merge<'a> {
         self.taken
     }
 
-    /// Lists what the block ran on the class: at the `include`, after what
-    /// that has run so far.
+    /// Lists what the block ran on the class.
     fn note(&mut self, item: BodyItem) {
-        let at = if self.block.at.is_synthetic() { u32::MAX } else { self.block.at.end };
-        self.class_mut().ran.insert([BodyStatement { item, at }]);
+        let (include, at) = (self.block.include, self.block.at);
+        self.class_mut().ran.note_run(include, at, item);
     }
 
     /// The block's steps, in the order it takes them: each sees the class

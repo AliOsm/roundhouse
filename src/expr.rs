@@ -49,7 +49,7 @@ pub const INDEXER_INSTANCE_VALUE: u64 = 1 << 39;
 /// A class-valued query, possibly an unknown subclass. Unlike
 /// `CLASS_OBJECT_VALUE`, this does not establish exact class identity.
 pub const INDEXER_CLASS_QUERY_VALUE: u64 = 1 << 38;
-/// This receiver's operator call is backed by a registered method definition.
+/// This receiver's operator or `class` call is backed by a registered method definition.
 pub const RESOLVED_OPERATOR_RECEIVER: u64 = 1 << 6;
 /// The cast's type was declared by source, rather than synthesized by lowering.
 pub const SOURCE_TYPE_ASCRIPTION: u64 = 1 << 7;
@@ -622,6 +622,16 @@ impl Expr {
             cold: None,
             decisions: 0,
         }
+    }
+
+    /// This argument as a value of its own: a bare keyword hash
+    /// (`eq("id" => 1)`) becomes a braced one, for a lowering that moves
+    /// it out of the argument list (`x == { "id" => 1 }`, `y = { "id" => 1 }`).
+    pub fn braced(mut self) -> Self {
+        if let ExprNode::Hash { kwargs, .. } = &mut *self.node {
+            *kwargs = false;
+        }
+        self
     }
 
     /// The rarely-set annotations; all `None` when the node has none.

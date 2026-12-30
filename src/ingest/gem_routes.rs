@@ -230,6 +230,7 @@ fn write_devise_url_helpers(app: &mut App, draws: DeviseDraws) {
     super::gem_hooks::fold_devise_view_scope(app, &named);
     super::gem_hooks::fold_devise_failure_route(app, &named);
     super::gem_hooks::fold_devise_unnamed_router(app);
+    super::gem_hooks::fold_devise_rack_status(app);
     super::gem_hooks::fold_devise_time_inflector(app);
     super::gem_hooks::fold_devise_module_probes(app);
     super::gem_hooks::devise_warden_compat(app);

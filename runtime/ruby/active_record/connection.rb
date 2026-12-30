@@ -846,7 +846,9 @@ module ActiveRecord
       unless attributes.is_a?(Hash)
         raise ArgumentError, "assign_attributes requires an attribute Hash"
       end
-      attributes.each { |name, value| _assign_mass_attribute(name.to_s, value) }
+      # A Hash value last, as Rails assigns it.
+      attributes.each { |name, value| _assign_mass_attribute(name.to_s, value) unless value.is_a?(Hash) }
+      attributes.each { |name, value| _assign_mass_attribute(name.to_s, value) if value.is_a?(Hash) }
       nil
     end
 
@@ -858,6 +860,18 @@ module ActiveRecord
     def _assign_unlisted_attribute(name, value)
       _assign_mass_attribute(name.to_s, value)
       nil
+    end
+
+    # Each name `update` was given, those of a Hash value last, as Rails assigns them.
+    def _each_attribute_in_turn(attrs)
+      attrs.each { |name, value| yield name unless value.is_a?(Hash) }
+      attrs.each { |name, value| yield name if value.is_a?(Hash) }
+      nil
+    end
+
+    # A name the model itself declares no writer for.
+    def _assign_undeclared_attribute(name, _value)
+      _unknown_mass_attribute(name)
     end
 
     def _unknown_mass_attribute(name)
@@ -2984,7 +2998,7 @@ module ActiveRecord
     # would break exactly the sites that reach for it. Enters save's
     # extracted post-validation half directly.
     def update_attribute(name, value)
-      self[name] = value
+      _assign_mass_attribute(name.to_s, value)
       save_after_validation
     end
 
@@ -3803,6 +3817,13 @@ module ActiveRecord
       @__rollback_unloaded_writes = nil
       _hold_lock(0) unless self.class._lock_column == ""
       _clear_for_dup
+      nil
+    end
+
+    # Not the other's own Arrays: Rails' `becomes` copies the errors, and clearing one record's leaves the other's.
+    def _take_errors(other)
+      @errors = other.errors.to_a.dup
+      @error_details = other.error_details.dup
       nil
     end
 

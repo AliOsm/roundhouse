@@ -49,7 +49,7 @@ use crate::ty::{FnTy, Row, Ty};
 use self::associations::{push_association_methods, ThroughJoins};
 pub(crate) use self::associations::{ThroughWriterJoin, fk_sentinel, through_writer_join};
 pub(crate) use self::associations::model_defines_instance_method;
-pub(crate) use self::markers::attribute_api_decls;
+pub(crate) use self::markers::{attribute_api_decls, dom_key_text};
 pub(crate) use self::markers::block_callback_shape;
 pub(crate) use self::markers::body_item_accessor_methods_at;
 pub(crate) use self::markers::{lifecycle_hooks, model_chain_defines_hook};
@@ -272,19 +272,78 @@ pub fn lower_models_with_registry_and_params(
     lower_models_inner(models, schema, extra_class_infos, params_specs, &Default::default(), Materialization::Emit, FinderInputs::Scalar)
 }
 
-/// A class binder belongs to instance methods only. Use this same lookup
-/// for target selection, Ruby signature erasure and signature attachment.
-fn generic_signature<'a>(
-    app: &'a crate::App, owner: &ClassId, method: &MethodDef,
-) -> Option<&'a Ty> {
-    if method.receiver != MethodReceiver::Instance { return None; }
-    let sig = app.rbs_signatures.get(owner)?.get(&method.name)?;
-    sig.class_binder(owner)?;
-    Some(sig)
+/// A class binder belongs to instance methods only, but the class may
+/// also have openings whose methods never mention a parameter.
+pub(crate) fn emits_generic_class(app: &crate::App, class: &LibraryClass) -> bool {
+    if class.is_module { return false; }
+    let Some(sigs) = app.rbs_signatures.get(&class.name) else { return false };
+    let binds = |c: &LibraryClass| c.methods().any(|m| {
+        m.receiver == MethodReceiver::Instance
+            && sigs.get(&m.name).is_some_and(|sig| sig.class_binder(&class.name).is_some())
+    });
+    binds(class) || (sigs.values().any(|sig| sig.class_binder(&class.name).is_some())
+        && app.library_classes.iter().any(|c| !c.is_module && c.name == class.name && binds(c)))
 }
 
-pub(crate) fn emits_generic_class(app: &crate::App, class: &LibraryClass) -> bool {
-    !class.is_module && class.methods().any(|m| generic_signature(app, &class.name, m).is_some())
+/// Keep the initialized field outside the branch scope. Both typed
+/// targets need a single binding, including when the argument names
+/// differ from the field. Only fold exhaustive, single-write arms.
+fn normalize_generic_init(e: &mut Expr, class: &LibraryClass) -> Result<(), String> {
+    use crate::expr::{LValue, Pattern};
+    fn field(e: &Expr) -> Option<&Symbol> {
+        match &*e.node {
+            ExprNode::Assign { target: LValue::Ivar { name }, .. } => Some(name),
+            _ => None,
+        }
+    }
+    fn unwrap_write(e: &mut Expr) {
+        if let ExprNode::Assign { value, .. } = &*e.node { *e = value.clone(); }
+    }
+    let name = match &mut *e.node {
+        ExprNode::Seq { exprs } => {
+            for stmt in exprs { normalize_generic_init(stmt, class)?; }
+            return Ok(());
+        }
+        ExprNode::If { then_branch, else_branch, .. } => {
+            normalize_generic_init(then_branch, class)?;
+            normalize_generic_init(else_branch, class)?;
+            let Some(name) = field(then_branch).cloned() else { return Ok(()) };
+            if field(else_branch) != Some(&name) { return Ok(()); }
+            unwrap_write(then_branch);
+            unwrap_write(else_branch);
+            name
+        }
+        ExprNode::Case { arms, .. } => {
+            for arm in arms.iter_mut() { normalize_generic_init(&mut arm.body, class)?; }
+            let Some(name) = arms.first().and_then(|arm| field(&arm.body)).cloned() else { return Ok(()) };
+            if !arms.iter().any(|a| a.guard.is_none() && matches!(a.pattern, Pattern::Wildcard | Pattern::Bind { .. }))
+                || !arms.iter().all(|a| field(&a.body) == Some(&name)) { return Ok(()); }
+            for arm in arms { unwrap_write(&mut arm.body); }
+            name
+        }
+        // A trivial Ruby setter is exactly a field initialization.
+        // Leave validation, callbacks and other stateful helpers intact.
+        ExprNode::Send { recv: Some(r), method, args, block: None, .. }
+            if matches!(&*r.node, ExprNode::SelfRef) && args.len() == 1
+                && method.as_str().strip_suffix('=').is_some_and(|s| s.ends_with(|c: char| c.is_alphanumeric() || c == '_')) =>
+        {
+            let Some(writer) = class.methods().find(|m| m.receiver == MethodReceiver::Instance && m.name == *method) else { return Ok(()) };
+            let [param] = writer.params.as_slice() else { return Ok(()) };
+            // A rest writer stores an array, not the argument itself.
+            if param.keyword { return Ok(()); }
+            if param.rest {
+                return Err(format!("{}#initialize calls rest-parameter writer {method} before its instance is available", class.name.0));
+            }
+            let ExprNode::Assign { target: LValue::Ivar { name }, value } = &*writer.body.node else { return Ok(()) };
+            if !matches!(&*value.node, ExprNode::Var { name, .. } if *name == param.name) { return Ok(()); }
+            let name = name.clone();
+            *e = args[0].clone();
+            name
+        }
+        _ => return Ok(()),
+    };
+    e.node = Box::new(ExprNode::Assign { target: LValue::Ivar { name }, value: e.clone() });
+    Ok(())
 }
 
 impl LibraryClass {
@@ -295,7 +354,14 @@ impl LibraryClass {
         // Singleton storage belongs to the class object, never to the
         // instance struct. Neither typed emitter has that storage yet.
         fn class_storage(e: &Expr) -> bool {
-            if matches!(&*e.node, ExprNode::Ivar { .. }) || writes_class_ivar(e) {
+            // Class-body scheduling skips some calls on self. In a method,
+            // an ivar in their arguments still belongs to the class object.
+            use crate::expr::LValue;
+            if matches!(&*e.node,
+                ExprNode::Ivar { .. }
+                | ExprNode::Assign { target: LValue::Ivar { .. }, .. }
+                | ExprNode::OpAssign { target: LValue::Ivar { .. }, .. }
+            ) {
                 return true;
             }
             let mut found = false;
@@ -344,6 +410,11 @@ impl LibraryClass {
             found
         }
         let mut class = self.resolve_factories(&|_| false);
+        if generic && let Some(index) = self.methods().position(|m|
+            m.receiver == MethodReceiver::Instance && m.name.as_str() == "initialize")
+        {
+            normalize_generic_init(&mut class.to_mut().method_at_mut(index).body, self)?;
+        }
         // Keep the destination type on a generic lookup or literal passed
         // through a final local. Preserve earlier statements and their effects.
         for (index, method) in self.methods().enumerate() {
@@ -366,7 +437,7 @@ impl LibraryClass {
                 }
             }
             if let ExprNode::Seq { exprs } = &*method.body.node
-                && let [prefix @ .., assignment, tail] = exprs.as_slice()
+                && let [.., assignment, tail] = exprs.as_slice()
                 // Ordinary locals can share the placeholder VarId(0).
                 && let ExprNode::Assign { target: crate::expr::LValue::Var { id, name }, value } = &*assignment.node
                 && let ExprNode::Var { id: read, name: returned } = &*tail.node
@@ -381,19 +452,22 @@ impl LibraryClass {
                 }
             {
                 let body = &mut class.to_mut().method_at_mut(index).body;
-                if prefix.is_empty() {
-                    *body = value.clone();
-                } else if let ExprNode::Seq { exprs } = &mut *body.node {
-                    // Parameter bindings may have extended the prefix.
-                    exprs.truncate(exprs.len() - 2);
-                    exprs.push(value.clone());
+                // Work on the rewritten body. Even a two-statement source
+                // can now have parameter bindings before the assignment.
+                if let ExprNode::Seq { exprs } = &mut *body.node {
+                    if exprs.len() == 2 {
+                        *body = value.clone();
+                    } else {
+                        exprs.truncate(exprs.len() - 2);
+                        exprs.push(value.clone());
+                    }
                 }
             }
         }
         Ok(class)
     }
 
-    fn resolve_factories(&self, pending: &dyn Fn(&Ty) -> bool) -> std::borrow::Cow<'_, Self> {
+    fn resolve_factories(&self, pending: &dyn Fn(&Expr) -> bool) -> std::borrow::Cow<'_, Self> {
         use std::borrow::Cow;
         let mut class = Cow::Borrowed(self);
         for (i, method) in self.methods().enumerate() {
@@ -403,7 +477,7 @@ impl LibraryClass {
                 continue;
             }
             if let Some(ty) = self.factory_result(&method.body)
-                && ty.find_type(pending).is_none()
+                && !pending(&method.body)
                 && let Some(Ty::Fn(sig)) = &mut class.to_mut().method_at_mut(i).signature
             {
                 sig.ret = ty.into();
@@ -429,7 +503,7 @@ impl LibraryClass {
         let own_receiver = recv.as_ref().is_none_or(|r| match &*r.node {
             ExprNode::SelfRef => true,
             ExprNode::Const { path } => {
-                path.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("::") == self.name.0.as_str()
+                path.iter().map(|s| s.as_str()).skip_while(|s| s.is_empty()).eq(self.name.0.as_str().split("::"))
             }
             _ => false,
         });
@@ -456,27 +530,62 @@ pub(crate) fn lower_with_generic_classes(
     mut extras: Vec<(ClassId, crate::analyze::ClassInfo)>,
     specs: &crate::lower::controller_to_library::params::ParamsSpecs,
 ) -> (Vec<LibraryClass>, HashMap<ClassId, crate::analyze::ClassInfo>) {
-    let mut libraries = Vec::new();
+    // Ruby opens the same class in source order. The last definition
+    // wins only on its own receiver side, even across different files.
+    let mut libraries: Vec<LibraryClass> = Vec::new();
+    let mut positions = HashMap::default();
     for source in app.library_classes.iter().filter(|c| emits_generic_class(app, c)) {
-        let mut class = source.clone();
+        let index = *positions.entry(&source.name).or_insert(libraries.len());
+        if index == libraries.len() {
+            libraries.push(source.clone());
+            continue;
+        }
+        let class = &mut libraries[index];
+        let replaced: HashSet<_> = source.methods().map(|m| (m.receiver, &m.name)).collect();
+        class.retain_methods(|m| !replaced.contains(&(m.receiver, &m.name)));
+        class.ran.extend(source.ran.statements().iter().cloned());
+        class.conditional_definitions.extend_from_slice(&source.conditional_definitions);
+    }
+    for class in &mut libraries {
+        let owner = class.name.clone();
         for m in class.methods_mut() {
             // The initializer can be the only method with no occurrence
             // of T. Retain its signature for constructor lookup as well.
             if m.receiver == MethodReceiver::Instance
-                && let Some(sig) = app.rbs_signatures.get(&source.name).and_then(|s| s.get(&m.name))
-                && (sig.class_binder(&source.name).is_some()
+                && let Some(sig) = app.rbs_signatures.get(&owner).and_then(|s| s.get(&m.name))
+                && (sig.class_binder(&owner).is_some()
                     || m.name.as_str() == "initialize")
             {
                 m.attach_library_signature(sig.clone());
             }
         }
-        libraries.push(class);
     }
     let generic: crate::det::HashSet<_> = libraries.iter().map(|c| c.name.clone()).collect();
-    // A sibling factory can supply a constructor argument. Resolve only
-    // pending factory bodies, and never freeze a raw generic result. Each
-    // successful iteration replaces at least one instance return permanently.
-    let pending = |ty: &Ty| matches!(ty, Ty::Class { id, args } if args.is_empty() && generic.contains(id));
+    // A raw Box parameter is already settled, but a call to a factory
+    // still returning `instance` can acquire arguments in the next round.
+    // Wait for that call before binding an outer constructor's parameters.
+    fn calls_pending(e: &Expr, owner: &ClassId, pending: &HashSet<(ClassId, Symbol)>) -> bool {
+        if let ExprNode::Send { recv, method, .. } = &*e.node {
+            // Look up the class being called, not the class returned.
+            // Neither a same-named instance method nor another class's
+            // helper returning our type is a dependency on our factory.
+            let receiver = match recv {
+                None => Some(owner),
+                Some(r) if matches!(&*r.node, ExprNode::SelfRef) => Some(owner),
+                Some(r) if r.decisions & crate::expr::CLASS_OBJECT_VALUE != 0 => match &r.ty {
+                    Some(Ty::Class { id, .. }) => Some(id),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if receiver.is_some_and(|id| pending.contains(&(id.clone(), method.clone()))) {
+                return true;
+            }
+        }
+        let mut found = false;
+        e.node.for_each_child(&mut |child| found = found || calls_pending(child, owner, pending));
+        found
+    }
     let factory = |m: &MethodDef| m.receiver == MethodReceiver::Class
         && matches!(&m.signature, Some(Ty::Fn(sig)) if matches!(sig.ret.as_ref(), Ty::SelfInstance));
     if libraries.iter().any(|c| c.methods().any(&factory)) {
@@ -524,9 +633,14 @@ pub(crate) fn lower_with_generic_classes(
                     typer.analyze_expr(&mut m.body, &ctx);
                 }
             }
+            // Snapshot dependencies before replacing any signatures so
+            // declaration order cannot change the results of this round.
+            let pending: HashSet<_> = libraries.iter().flat_map(|class| {
+                class.methods().filter(|m| factory(m)).map(|m| (class.name.clone(), m.name.clone()))
+            }).collect();
             let mut changed = false;
             for class in &mut libraries {
-                if let std::borrow::Cow::Owned(resolved) = class.resolve_factories(&pending) {
+                if let std::borrow::Cow::Owned(resolved) = class.resolve_factories(&|body| calls_pending(body, &class.name, &pending)) {
                     *class = resolved;
                     preliminary.insert(class.name.clone(), class_info_from_library_class(class));
                     changed = true;
@@ -814,6 +928,19 @@ pub(crate) fn lower_models_inner(
         &Default::default(),
         false,
     )
+}
+
+/// The schema as this model reads it, without the columns it ignores; None where it ignores none.
+pub(crate) fn schema_without_ignored(model: &Model, models: &[Model], schema: &Schema) -> Option<Schema> {
+    let ignored = ignored_column_names(model, models);
+    if ignored.is_empty() {
+        return None;
+    }
+    let mut filtered = schema.clone();
+    if let Some(table) = filtered.tables.get_mut(&model.table.0) {
+        table.columns.retain(|c| !ignored.contains(c.name.as_str()));
+    }
+    Some(filtered)
 }
 
 /// Column names this model (or an ancestor model) hides via
@@ -1856,7 +1983,6 @@ fn model_class(model: &Model, mut methods: Vec<MethodDef>, table: Option<&Table>
                 ran.add_constants(schema::enum_constants(model, table));
             }
             ran.take_calls(unknown_calls);
-            ran.take_includes(crate::analyze::model_includes(model).into_iter().map(crate::dialect::Include::generated));
             ran
         },
         // Not the reader's name: a nullable datetime is held in its `<col>_raw` text, and the reader answers a Time
@@ -2073,12 +2199,62 @@ fn replayed_class_body(model: &Model) -> Vec<Expr> {
         .collect()
 }
 
-pub(crate) fn writes_class_ivar(expr: &Expr) -> bool {
+pub(crate) fn touches_class_ivar(expr: &Expr) -> bool {
+    touches_class_state(expr, false)
+}
+
+/// Receiverless calls that are Kernel's and `Object`'s own, not a macro of the class.
+pub(crate) const PLAIN_CALLS: &[&str] = &[
+    "Array", "Float", "Hash", "Integer", "String", "catch", "fail", "format", "instance_eval", "instance_exec", "loop",
+    "p", "pp", "print", "printf", "puts", "raise", "sleep", "sprintf", "tap", "then", "warn",
+];
+
+/// Calls whose block is the body of a method, which runs later.
+pub(crate) const METHOD_BODY_CALLS: &[&str] = &["define_method", "define_singleton_method"];
+
+/// Whether a class-body statement has to run where it stands because it names
+/// an instance variable of the class (with `cvars`, or a class variable),
+/// whatever its shape: it may change it, and Ruby runs it either way. A call
+/// on the class itself (a macro, `self.x = …`) and a constant write have
+/// their own rules.
+pub(crate) fn touches_class_state(expr: &Expr, cvars: bool) -> bool {
+    use crate::expr::LValue;
+    fn on_self(recv: &Expr) -> bool {
+        matches!(&*recv.node, ExprNode::SelfRef)
+    }
+    fn named(target: &LValue, cvars: bool) -> bool {
+        match target {
+            LValue::Ivar { .. } => true,
+            LValue::Var { name, .. } => cvars && name.as_str().starts_with("@@"),
+            _ => false,
+        }
+    }
+    fn mentions(e: &Expr, cvars: bool) -> bool {
+        match &*e.node {
+            ExprNode::Ivar { .. } => return true,
+            ExprNode::Var { name, .. } if cvars && name.as_str().starts_with("@@") => return true,
+            // Not evaluated, so `for_each_child` leaves it out; the statement still names the state.
+            ExprNode::Defined { operand } => return mentions(operand, cvars),
+            ExprNode::Assign { target, .. } | ExprNode::OpAssign { target, .. } if named(target, cvars) => return true,
+            ExprNode::MultiAssign { targets, .. } if targets.iter().any(|t| named(t, cvars)) => return true,
+            ExprNode::Send { recv, method, args, .. } if METHOD_BODY_CALLS.contains(&method.as_str()) => {
+                return recv.iter().chain(args).any(|e| mentions(e, cvars));
+            }
+            _ => {}
+        }
+        let mut found = false;
+        e.node.for_each_child(&mut |child| found = found || mentions(child, cvars));
+        found
+    }
     match &*expr.node {
-        ExprNode::Assign { target: crate::expr::LValue::Ivar { .. }, .. }
-        | ExprNode::OpAssign { target: crate::expr::LValue::Ivar { .. }, .. } => true,
-        ExprNode::Send { recv: Some(r), block: None, .. } => matches!(&*r.node, ExprNode::Ivar { .. }),
-        _ => false,
+        ExprNode::Send { recv, method, .. } if recv.as_ref().is_none_or(on_self) && !PLAIN_CALLS.contains(&method.as_str()) => false,
+        ExprNode::Assign { target: LValue::Attr { recv, .. }, .. } | ExprNode::OpAssign { target: LValue::Attr { recv, .. }, .. }
+            if on_self(recv) =>
+        {
+            false
+        }
+        ExprNode::Assign { target: LValue::Const { .. }, .. } => false,
+        _ => mentions(expr, cvars),
     }
 }
 

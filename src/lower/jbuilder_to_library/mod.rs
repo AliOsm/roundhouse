@@ -601,11 +601,13 @@ fn jbuilder_method_parts(
                 let n = l.as_str().to_string();
                 let t = if let Some(iv) = ivar_of(l).filter(|iv| iv.as_str() != n) {
                     // A renamed ivar parameter is typed as its ivar.
-                    crate::lower::view_to_library::ivar_ty(iv.as_str(), &known_models)
+                    crate::lower::view_to_library::ivar_without_records(app, &view.name, iv.as_str())
+                        .unwrap_or_else(|| crate::lower::view_to_library::ivar_ty(iv.as_str(), &known_models))
                 } else if n == arg_name {
                     crate::lower::view_to_library::record_arg_ty(dir, false, &known_models)
                 } else if ivar_of(l).is_some() {
-                    template_param_ty(&n, &known_models)
+                    crate::lower::view_to_library::ivar_without_records(app, &view.name, &n)
+                        .unwrap_or_else(|| template_param_ty(&n, &known_models))
                 } else {
                     crate::lower::view_to_library::ivar_ty(&n, &known_models)
                 };
@@ -621,7 +623,8 @@ fn jbuilder_method_parts(
             .iter()
             .map(|iv| {
                 let n = iv.as_str().to_string();
-                let t = template_param_ty(&n, &known_models);
+                let t = crate::lower::view_to_library::ivar_without_records(app, &view.name, &n)
+                    .unwrap_or_else(|| template_param_ty(&n, &known_models));
                 (n, t)
             })
             .collect();

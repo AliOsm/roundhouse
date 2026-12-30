@@ -50,7 +50,7 @@
 //! computed name or flag, a block, an unknown option, a call nested in
 //! other code) keeps its text, as does a hook no app class includes.
 
-use crate::class_body::{BodyItem, BodyStatement};
+use crate::class_body::BodyItem;
 use crate::App;
 use crate::det::HashMap;
 use crate::dialect::{Include, MethodDef, MethodReceiver, ModelBodyItem};
@@ -121,7 +121,7 @@ fn expand_class_bodies(app: &mut App) {
         if decls.is_empty() {
             continue;
         }
-        let mut ran: HashMap<usize, Vec<BodyStatement>> = HashMap::default();
+        let mut ran: HashMap<usize, Vec<BodyItem>> = HashMap::default();
         let blocks = app.included_blocks.get(&lc.name);
         for (index, call) in lc.calls().enumerate() {
             let ExprNode::Send { recv: None, method, args, block: None, .. } = &*call.node else { continue };
@@ -146,7 +146,7 @@ fn expand_class_bodies(app: &mut App) {
             // it can read an inherited method of the name.
             let writes = class_body_seeds(&decl).into_iter().map(BodyItem::Variable);
             let run = writes.chain(made.into_iter().map(|method| BodyItem::Method(Box::new(method), None)));
-            ran.insert(index, run.map(|item| BodyStatement { item, at: decl.span.start }).collect());
+            ran.insert(index, run.collect());
         }
         lc.ran.replace_calls(ran);
     }
@@ -156,7 +156,7 @@ fn expand_class_bodies(app: &mut App) {
 /// in a Concern's `included` block that the concern splice put there.
 /// The defs go first, as a library class's do; the seed stays where the
 /// declaration stood, and runs when the class body does
-/// (`model_to_library::writes_class_ivar`). The declaring model's reader
+/// (`model_to_library::touches_class_ivar`). The declaring model's reader
 /// reads its own value; a model below it reads its own once written, else
 /// its parent's.
 fn expand_model_bodies(app: &mut App) {

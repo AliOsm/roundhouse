@@ -11,7 +11,7 @@
 //! Keyword args, blocks, rest/splat, and multi-overloads are recognized
 //! but rejected with `Err` rather than silently dropped.
 
-use ruby_rbs::node::{Node, parse};
+use ruby_rbs::node::{MethodDefinitionKind, Node, parse};
 
 use crate::dialect::MethodReceiver;
 use crate::effect::EffectSet;
@@ -90,46 +90,180 @@ pub fn parse_signatures_on(
     source: &str,
     side: Option<MethodReceiver>,
 ) -> Result<crate::det::HashMap<ClassId, crate::det::HashMap<Symbol, Ty>>, String> {
-    Ok(parse_sidecar(source, side)?.into_methods())
+    Ok(parse_sidecar(source, side, None)?.into_methods())
 }
 
 type MethodTable = crate::det::HashMap<ClassId, crate::det::HashMap<Symbol, Ty>>;
 
+type MethodKey = (ClassId, Symbol);
+
 #[derive(Default)]
-pub(crate) struct Sidecar {
-    methods: MethodTable,
-    generic_singletons: MethodTable,
+struct Declarations {
+    instance: Option<Ty>,
+    singleton: Option<Ty>,
+    instance_gem: Option<String>,
+    singleton_default: bool,
+    shadowed_default: bool,
+    instance_spellings: Spellings,
+    local_instance: bool,
+    class_method: bool,
 }
 
-impl Sidecar {
-    /// A source gem only supplies defaults. An instance declaration and
-    /// a singleton declaration can override those defaults independently,
-    /// even when the two sides are declared in different files.
-    pub(crate) fn for_libraries(
-        mut self, classes: &mut [crate::dialect::LibraryClass], defaults: bool,
-    ) -> MethodTable {
-        if !self.generic_singletons.is_empty() {
-            for class in classes {
-                let Some(sigs) = self.generic_singletons.get_mut(&class.name) else { continue };
-                for method in class.methods_mut().filter(|m| m.receiver == MethodReceiver::Class) {
-                    if let Some(sig) = sigs.get(&method.name)
-                        && (!defaults || method.signature.is_none())
-                    {
-                        method.attach_library_signature(sig.clone());
+/// Keep the two RBS receivers separate until Ruby has finished defining
+/// methods. In particular, instance_eval can introduce a singleton after
+/// the last sidecar was read.
+#[derive(Default)]
+pub(crate) struct LibraryReceivers {
+    inline: crate::det::HashMap<MethodKey, Declarations>,
+    declarations: crate::det::HashMap<MethodKey, Declarations>,
+    generic_classes: crate::det::HashSet<ClassId>,
+    replaced: crate::det::HashSet<MethodKey>,
+}
+
+impl LibraryReceivers {
+    /// A replacement contract owns the name even if its type happens to
+    /// be identical to one of the declarations it superseded.
+    pub(crate) fn replace(&mut self, owner: &ClassId, name: &Symbol) {
+        self.replaced.insert((owner.clone(), name.clone()));
+    }
+
+    pub(crate) fn inline(
+        &mut self, owner: &ClassId, name: &Symbol, singleton: bool, ty: Ty,
+        spellings: &Spellings, nesting_matches: bool,
+    ) {
+        let entry = self.inline.entry((owner.clone(), name.clone())).or_default();
+        if singleton {
+            entry.singleton = Some(ty);
+        } else {
+            entry.instance = Some(ty);
+            entry.instance_spellings = spellings.clone();
+            for (_, matches) in entry.instance_spellings.values_mut() { *matches = nesting_matches; }
+        }
+    }
+
+    /// A plain opening may declare a field before a later file (or a
+    /// source gem) supplies its binder. Leave unrelated owners untouched.
+    pub(crate) fn generic_ivars(&self, source: &str) -> Result<IvarTable, String> {
+        let mode = IvarMode::GenericInstance(&self.generic_classes);
+        Ok(parse_ivar_tables(source, mode)?.instance)
+    }
+
+    pub(crate) fn finish(mut self, app: &mut crate::App) {
+        if self.declarations.is_empty() { return; }
+        for class in &app.library_classes {
+            for method in class.methods() {
+                let key = (class.name.clone(), method.name.clone());
+                let Some(seen) = self.declarations.get_mut(&key) else { continue };
+                match method.receiver {
+                    MethodReceiver::Instance => seen.local_instance = true,
+                    MethodReceiver::Class => seen.class_method = true,
+                }
+            }
+        }
+
+        // A generic app sidecar wins over an inline annotation, which
+        // in turn wins over a gem default, independently on each side.
+        for (key, inline) in self.inline {
+            if !self.generic_classes.contains(&key.0) { continue; }
+            let Some(seen) = self.declarations.get_mut(&key) else { continue };
+            if inline.singleton.is_some() && (seen.singleton.is_none() || seen.singleton_default) {
+                seen.singleton = inline.singleton;
+                seen.singleton_default = false;
+            }
+            if inline.instance.is_some() && (seen.instance.is_none() || seen.instance_gem.is_some()) {
+                seen.instance = inline.instance;
+                seen.instance_spellings = inline.instance_spellings;
+                seen.instance_gem = None;
+            }
+            seen.shadowed_default = false;
+        }
+
+        // Separate the lookup slots once, independent of definition order.
+        // A dual declaration (`self?.`) supplies both contracts even if
+        // Ruby only defines the singleton locally.
+        self.declarations.retain(|key, seen| {
+            !seen.shadowed_default && !self.replaced.contains(key)
+                && (seen.local_instance || seen.class_method)
+                && (self.generic_classes.contains(&key.0)
+                    || seen.singleton.is_some() && (seen.instance.is_some() || seen.class_method && seen.local_instance))
+        });
+        for ((owner, name), seen) in &mut self.declarations {
+            let shared = app.rbs_signatures.entry(owner.clone()).or_default();
+            if let Some(instance) = &seen.instance {
+                shared.insert(name.clone(), instance.clone());
+                app.rbs_instance_methods.entry(owner.clone()).or_default().insert(name.clone(), seen.instance_gem.take());
+                app.rbs_spellings.entry(owner.clone()).or_default().insert(name.clone(), std::mem::take(&mut seen.instance_spellings));
+            } else if seen.local_instance {
+                // A singleton cannot supply an undeclared instance's type.
+                shared.remove(name);
+            }
+        }
+
+        for class in &mut app.library_classes {
+            let owner = class.name.clone();
+            for method in class.methods_mut().filter(|m| m.receiver == MethodReceiver::Class) {
+                let Some(seen) = self.declarations.get(&(owner.clone(), method.name.clone())) else { continue };
+                let Some(sig) = &seen.singleton else { continue };
+                if seen.singleton_default && method.signature.is_some() { continue; }
+                // Validate after keyword alignment, independently of
+                // whether the instance method is inherited, local or absent.
+                method.attach_library_signature(sig.clone());
+                if !method.accepts_attached_singleton() {
+                    method.signature = None;
+                }
+                // Don't let a rejected signature re-enter via shared lookup.
+                if !seen.local_instance && seen.instance.is_none() {
+                    let shared = app.rbs_signatures.entry(owner.clone()).or_default();
+                    if method.signature.is_some() {
+                        shared.insert(method.name.clone(), sig.clone());
+                    } else {
+                        shared.remove(&method.name);
                     }
                 }
-                // A singleton cannot occupy an instance slot in the shared
-                // lookup table. The singleton has its own signature above.
-                for method in class.methods().filter(|m| m.receiver == MethodReceiver::Instance) {
-                    sigs.remove(&method.name);
-                }
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Sidecar<'a> {
+    methods: MethodTable,
+    singletons: MethodTable,
+    declarations: crate::det::HashMap<MethodKey, Declarations>,
+    generic_classes: crate::det::HashSet<ClassId>,
+    receivers: Option<&'a mut LibraryReceivers>,
+}
+
+impl Sidecar<'_> {
+    pub(crate) fn for_libraries(
+        mut self, app: &crate::App, gem: Option<&str>,
+    ) -> MethodTable {
+        let Some(receivers) = self.receivers.as_deref_mut() else { return self.into_methods() };
+        receivers.generic_classes.extend(self.generic_classes.drain());
+        for (key, file) in self.declarations.drain() {
+            // Inline signatures already present before the first gem
+            // declaration take priority over that gem's defaults.
+            let seen = receivers.declarations.entry(key.clone()).or_insert_with(|| Declarations {
+                shadowed_default: gem.is_some() && app.rbs_signatures.get(&key.0).is_some_and(|s| s.contains_key(&key.1)),
+                ..Default::default()
+            });
+            // Last app declaration wins on its own receiver. A source
+            // gem can only fill in a missing declaration.
+            if file.instance.is_some() && (gem.is_none() || seen.instance.is_none()) {
+                seen.instance = file.instance;
+                seen.instance_spellings = file.instance_spellings;
+                seen.instance_gem = gem.map(str::to_owned);
+            }
+            if file.singleton.is_some() && (gem.is_none() || seen.singleton.is_none()) {
+                seen.singleton = file.singleton;
+                seen.singleton_default = gem.is_some();
             }
         }
         self.into_methods()
     }
 
     fn into_methods(mut self) -> MethodTable {
-        for (owner, singleton) in self.generic_singletons {
+        for (owner, singleton) in self.singletons {
             let methods = self.methods.entry(owner).or_default();
             for (name, ty) in singleton {
                 methods.entry(name).or_insert(ty);
@@ -141,9 +275,11 @@ impl Sidecar {
 
 /// Preserve both contracts when a generic instance and its class answer
 /// the same name. The shared lookup table needs the instance for substitution.
-pub(crate) fn parse_sidecar(source: &str, side: Option<MethodReceiver>) -> Result<Sidecar, String> {
+pub(crate) fn parse_sidecar<'a>(
+    source: &str, side: Option<MethodReceiver>, receivers: Option<&'a mut LibraryReceivers>,
+) -> Result<Sidecar<'a>, String> {
     let signature = parse(source)?;
-    let mut out = Sidecar::default();
+    let mut out = Sidecar { receivers, ..Sidecar::default() };
     let decls: Vec<Node<'_>> = signature.declarations().iter().collect();
     let top_aliases = resolve_aliases(&decls, None, &AliasTable::default());
 
@@ -151,6 +287,16 @@ pub(crate) fn parse_sidecar(source: &str, side: Option<MethodReceiver>) -> Resul
         walk_decl(&decl, None, &top_aliases, side, &mut out)?;
     }
     Ok(out)
+}
+
+/// A dual declaration has the same receiver scopes as two separate declarations.
+fn method_receivers(kind: MethodDefinitionKind) -> &'static [MethodReceiver] {
+    use MethodReceiver::{Class, Instance};
+    match kind {
+        MethodDefinitionKind::Instance => &[Instance],
+        MethodDefinitionKind::Singleton => &[Class],
+        MethodDefinitionKind::SingletonInstance => &[Class, Instance],
+    }
 }
 
 /// The instance methods each class or module of an RBS source declares, by name only (a class's `def self.x` is
@@ -165,7 +311,7 @@ pub fn parse_instance_method_names(source: &str) -> Result<crate::det::HashMap<C
         for member in members {
             match &member {
                 Node::MethodDefinition(method)
-                    if matches!(method.kind(), ruby_rbs::node::MethodDefinitionKind::Instance | ruby_rbs::node::MethodDefinitionKind::SingletonInstance) =>
+                    if method_receivers(method.kind()).contains(&MethodReceiver::Instance) =>
                 {
                     out.entry(ClassId(Symbol::new(&name))).or_default().insert(Symbol::new(method.name().as_str()));
                 }
@@ -194,7 +340,7 @@ pub fn parse_unambiguous_instance_method_names(source: &str) -> Result<crate::de
         };
         for member in members {
             match &member {
-                Node::MethodDefinition(method) if matches!(method.kind(), ruby_rbs::node::MethodDefinitionKind::Singleton) => {
+                Node::MethodDefinition(method) if method_receivers(method.kind()).contains(&MethodReceiver::Class) => {
                     singleton.entry(ClassId(Symbol::new(&name))).or_default().insert(Symbol::new(method.name().as_str()));
                 }
                 Node::Class(_) | Node::Module(_) => walk(&member, Some(&name), singleton),
@@ -233,9 +379,9 @@ pub(crate) struct IvarTables {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-pub(crate) enum IvarMode { Merged, ByReceiver, GenericInstance }
+pub(crate) enum IvarMode<'a> { Merged, ByReceiver, GenericInstance(&'a crate::det::HashSet<ClassId>) }
 
-pub(crate) fn parse_ivar_tables(source: &str, mode: IvarMode) -> Result<IvarTables, String> {
+pub(crate) fn parse_ivar_tables(source: &str, mode: IvarMode<'_>) -> Result<IvarTables, String> {
     let signature = parse(source)?;
     let mut out = IvarTables::default();
     let decls: Vec<Node<'_>> = signature.declarations().iter().collect();
@@ -246,11 +392,6 @@ pub(crate) fn parse_ivar_tables(source: &str, mode: IvarMode) -> Result<IvarTabl
     }
 
     Ok(out)
-}
-
-/// Read only instance fields belonging to supported generic classes.
-pub(crate) fn parse_generic_ivars(source: &str) -> Result<IvarTable, String> {
-    Ok(parse_ivar_tables(source, IvarMode::GenericInstance)?.instance)
 }
 
 /// Extract `include X` declarations from each class/module in an RBS
@@ -383,7 +524,7 @@ fn walk_decl(
     parent: Option<(&str, bool)>,
     aliases: &AliasTable,
     side: Option<MethodReceiver>,
-    out: &mut Sidecar,
+    out: &mut Sidecar<'_>,
 ) -> Result<(), String> {
     let (parent, nesting_matches) = parent.map_or((None, true), |(name, matches)| (Some(name), matches));
     match decl {
@@ -408,7 +549,7 @@ fn walk_ivars(
     decl: &Node<'_>,
     parent: Option<&str>,
     aliases: &AliasTable,
-    mode: IvarMode,
+    mode: IvarMode<'_>,
     out: &mut IvarTables,
 ) -> Result<(), String> {
     match decl {
@@ -434,7 +575,7 @@ fn collect_class_ivars<'a, I: Iterator<Item = Node<'a>>>(
     members: I,
     class_name: &str,
     outer: &AliasTable,
-    mode: IvarMode,
+    mode: IvarMode<'_>,
     out: &mut IvarTables,
 ) -> Result<(), String> {
     let class_id = ClassId(Symbol::new(class_name));
@@ -446,11 +587,15 @@ fn collect_class_ivars<'a, I: Iterator<Item = Node<'a>>>(
         method_vars: &[],
         scope: Some(class_name),
         self_is_instance: true,
+        dual: false,
         aliases,
     };
     for member in members {
         match member {
-            Node::InstanceVariable(ivar) if mode != IvarMode::GenericInstance || binder.is_some() => {
+            Node::InstanceVariable(ivar) => {
+                if let IvarMode::GenericInstance(owners) = mode && !owners.contains(&class_id) {
+                    continue;
+                }
                 let raw = ivar.name().as_str().to_string();
                 let bare = raw.strip_prefix('@').unwrap_or(raw.as_str());
                 let ty = ty_from_node(&ivar.type_(), ctx)?;
@@ -460,7 +605,7 @@ fn collect_class_ivars<'a, I: Iterator<Item = Node<'a>>>(
             }
             // `self.@foo` — class-instance variable on the module/class
             // object (what `def self.` bodies read).
-            Node::ClassInstanceVariable(ivar) if mode != IvarMode::GenericInstance => {
+            Node::ClassInstanceVariable(ivar) if !matches!(mode, IvarMode::GenericInstance(_)) => {
                 let raw = ivar.name().as_str().to_string();
                 let bare = raw.strip_prefix('@').unwrap_or(raw.as_str());
                 let ty = ty_from_node(&ivar.type_(), ctx)?;
@@ -485,28 +630,46 @@ fn collect_class_methods<'a, I: Iterator<Item = Node<'a>>>(
     nesting_matches: bool,
     outer: &AliasTable,
     side: Option<MethodReceiver>,
-    out: &mut Sidecar,
+    out: &mut Sidecar<'_>,
 ) -> Result<(), String> {
     let class_id = ClassId(Symbol::new(class_name));
+    if binder.is_some() && out.receivers.is_some() {
+        out.generic_classes.insert(class_id.clone());
+    }
     let members: Vec<Node<'a>> = members.collect();
     let aliases = resolve_aliases(&members, Some(class_name), outer);
     let aliases = &aliases;
     for member in members {
         match member {
             Node::MethodDefinition(method) => {
-                let on_class = matches!(method.kind(), ruby_rbs::node::MethodDefinitionKind::Singleton);
-                if side.is_some_and(|side| (side == MethodReceiver::Class) != on_class) {
-                    continue;
-                }
                 let name = Symbol::new(method.name().as_str());
-                let (ty, spelled) = spelled(|| method_signature_ty(binder.as_ref(), &method, Some(class_name), aliases));
-                file_spellings(&class_id, &name, spelled, nesting_matches);
-                let table = if side.is_none() && on_class && binder.is_some() {
-                    &mut out.generic_singletons
-                } else {
-                    &mut out.methods
-                };
-                table.entry(class_id.clone()).or_default().insert(name, ty?);
+                for &receiver in method_receivers(method.kind()) {
+                    if side.is_some_and(|side| side != receiver) {
+                        continue;
+                    }
+                    let (ty, spelled) = spelled(|| method_signature_ty(binder.as_ref(), &method, receiver, Some(class_name), aliases));
+                    let ty = ty?;
+                    let on_class = receiver == MethodReceiver::Class;
+                    if out.receivers.is_some() {
+                        let file = out.declarations.entry((class_id.clone(), name.clone())).or_default();
+                        if on_class {
+                            file.singleton = Some(ty.clone());
+                        } else {
+                            file.instance = Some(ty.clone());
+                            file.instance_spellings = spelled.clone();
+                            for (_, matches) in file.instance_spellings.values_mut() { *matches = nesting_matches; }
+                        }
+                    }
+                    file_spellings(&class_id, &name, spelled, nesting_matches);
+                    let table = if side.is_none() && on_class
+                        && (binder.is_some() || out.singletons.get(&class_id).is_some_and(|sigs| sigs.contains_key(&name)))
+                    {
+                        &mut out.singletons
+                    } else {
+                        &mut out.methods
+                    };
+                    table.entry(class_id.clone()).or_default().insert(name.clone(), ty);
+                }
             }
             // Nested class/module inside this one — recurse with the
             // combined namespace.
@@ -550,7 +713,9 @@ fn collect_members<'a, I: Iterator<Item = Node<'a>>>(
                 if method_is_abstract(&method) {
                     out.abstract_methods.insert(name.clone());
                 }
-                let ty = method_signature_ty(binder.as_ref(), &method, scope, aliases)?;
+                // The flat API keeps the instance contract for dual declarations.
+                let receiver = *method_receivers(method.kind()).last().unwrap();
+                let ty = method_signature_ty(binder.as_ref(), &method, receiver, scope, aliases)?;
                 out.methods.push((name, ty));
             }
             // Nested class / module / interface — recurse so methods
@@ -596,6 +761,7 @@ fn method_is_abstract(method: &ruby_rbs::node::MethodDefinitionNode<'_>) -> bool
 fn method_signature_ty(
     binder: Option<&Binder>,
     method: &ruby_rbs::node::MethodDefinitionNode<'_>,
+    receiver: MethodReceiver,
     scope: Option<&str>,
     aliases: &AliasTable,
 ) -> Result<Ty, String> {
@@ -606,11 +772,8 @@ fn method_signature_ty(
         method_vars: &[],
         scope,
         aliases,
-        self_is_instance: matches!(
-            method.kind(),
-            ruby_rbs::node::MethodDefinitionKind::Instance
-                | ruby_rbs::node::MethodDefinitionKind::SingletonInstance
-        ),
+        self_is_instance: receiver == MethodReceiver::Instance,
+        dual: matches!(method.kind(), MethodDefinitionKind::SingletonInstance),
     };
     let mut overloads = method.overloads().iter();
     let first = overloads
@@ -985,6 +1148,7 @@ struct TyCtx<'a> {
     method_vars: &'a [Symbol],
     scope: Option<&'a str>,
     self_is_instance: bool,
+    dual: bool,
     /// The `type name = ...` aliases visible here, already read to `Ty`.
     aliases: &'a AliasTable,
 }
@@ -1043,6 +1207,16 @@ pub fn collect_spellings<T>(run: impl FnOnce() -> T) -> (T, MethodSpellings) {
 fn ty_from_node(node: &Node<'_>, ctx: TyCtx<'_>) -> Result<Ty, String> {
     match node {
         Node::ClassInstanceType(class_type) => {
+            // ruby-rbs resets class variables for both `self.` and `self?.`.
+            // Recover a bare T only for the instance half of the latter.
+            if ctx.dual && ctx.self_is_instance && let Some(binder) = ctx.binder
+                && class_type.args().iter().next().is_none()
+                && !class_type.name().namespace().absolute()
+                && class_type.name().namespace().path().iter().next().is_none()
+                && let Some(index) = binder.names.iter().position(|v| v.as_str() == class_type.name().name().as_str())
+            {
+                return Ok(Ty::TypeParam { binder: binder.clone(), index });
+            }
             let qualified = qualify_class_ref(&class_type.name(), ctx.scope);
             let args: Vec<Ty> = class_type
                 .args()
@@ -1138,6 +1312,10 @@ fn ty_from_node(node: &Node<'_>, ctx: TyCtx<'_>) -> Result<Ty, String> {
         // spell — that falls through to the error below and stays an
         // honestly unread signature rather than a wrong one.
         Node::SelfType(_) if ctx.self_is_instance => Ok(Ty::SelfInstance),
+        // A dual declaration also has a usable instance half. Preserve
+        // it and its siblings without claiming that the singleton's
+        // class object is an instance. Plain singleton self still errors.
+        Node::SelfType(_) if ctx.dual => Ok(Ty::Untyped),
         // `type path = Array[String | Integer]` names a type, and a
         // signature below it says `(path)`. Sorbet's RBS comments
         // declare them in a class body (`#: type object_type = ::User`),
@@ -1251,7 +1429,7 @@ pub(crate) fn resolve_aliases(members: &[Node<'_>], scope: Option<&str>, outer: 
     while !pending.is_empty() {
         let before = pending.len();
         pending.retain(|(name, node)| {
-            let ctx = TyCtx { binder: None, method_vars: &[], scope, self_is_instance: true, aliases: &table };
+            let ctx = TyCtx { binder: None, method_vars: &[], scope, self_is_instance: true, dual: false, aliases: &table };
             match ty_from_node(node, ctx) {
                 Ok(ty) => {
                     table.insert(name.clone(), ty);

@@ -905,17 +905,27 @@ fn unmodeled_block_renders(app: &App) -> Vec<Diagnostic> {
 }
 
 /// A `current_page?` that `ingest::current_page` left as written: Rails
-/// answers it through `url_for(options)` (an options hash, or
-/// `check_parameters:`/`method:`), which the runtime does not model.
+/// answers it through `url_for(options)` (an options hash) or for another
+/// `method:`, which the runtime does not model.
 fn unlowered_current_page(app: &App) -> Vec<Diagnostic> {
+    // Not a type left open: `ActionView::ViewHelpers.current_page?` raises for what is no String.
+    fn may_be_a_path(ty: &Ty) -> bool {
+        match ty {
+            Ty::Str | Ty::Nil | Ty::Untyped | Ty::Var { .. } => true,
+            // `item[:route]` of a Hash with other values beside its paths.
+            Ty::Union { variants } => variants.iter().any(|v| !matches!(v, Ty::Nil) && may_be_a_path(v)),
+            _ => false,
+        }
+    }
     // The app's own `current_page?` is a call like any other.
     fn visit(expr: &Expr, out: &mut Vec<Diagnostic>) {
         if let ExprNode::Send { recv: None, method, .. } = &*expr.node
             && method.as_str() == "current_page?"
             && expr.decisions & crate::expr::APP_HELPER_CALL == 0
+            && !crate::ingest::current_page::here_call(expr).is_some_and(|path| path.ty.as_ref().is_none_or(may_be_a_path))
             && !expr.span.is_synthetic()
         {
-            let reason = "only a path or URL argument is modeled (not an options hash, a splat, `check_parameters:` or `method:`)";
+            let reason = "only a path or URL argument is modeled (not an options hash, a record, a splat or `method:`)";
             out.push(Diagnostic::unsupported(expr.span, None, "current_page?", reason));
         }
         // `ingest::current_page` rewrites before types: a path analysis

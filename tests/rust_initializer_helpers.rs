@@ -23,14 +23,19 @@ class Bucket
     @count = instance
     step
     @snapshot = @count
-    advance
+    return finish if instance == 0
+    return if instance == -1
+    return (return finish if instance == -3) if instance < -2
+    advance if instance > 0
   end
 
-  def step; advance; end
+  def step; self.after_initialize; end
+  def after_initialize; advance; end
+  def finish; advance; @count; end
   def __rh_initialize; 17; end
 
   def advance
-    @count = @count + 1
+    @count += 1
     nil
   end
 end
@@ -48,6 +53,8 @@ class Bucket[T]
   @snapshot: Integer
   def initialize: (T owner, Integer instance) -> void
   def step: () -> void
+  def after_initialize: () -> void
+  def finish: () -> Integer
   def __rh_initialize: () -> Integer
   def advance: () -> void
 end
@@ -67,6 +74,12 @@ fn main() {
     assert_eq!(bucket.snapshot, 11);
     assert_eq!(bucket.count, 12);
     assert_eq!(bucket.__rh_initialize(), 17);
+    let stopped = Bucket::new(Owner(8), 0);
+    assert_eq!((stopped.owner.0, stopped.snapshot, stopped.count), (8, 1, 2));
+    assert_eq!(Bucket::new(Owner(8), -1).count, 0);
+    assert_eq!(Bucket::new(Owner(8), -3).count, -1);
+    let skipped = Bucket::new(Owner(9), -2);
+    assert_eq!((skipped.snapshot, skipped.count), (-1, -1));
 }
 "#,
     );

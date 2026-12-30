@@ -208,8 +208,13 @@ pub(super) fn emit_array(elements: &[Expr], ty: Option<&crate::ty::Ty>) -> Strin
 /// Generic arguments own their strings, including inside nested arrays.
 /// Share the normal array renderer for optional and mixed elements.
 pub(super) fn emit_owned_array(elements: &[Expr], ty: Option<&crate::ty::Ty>, param: &crate::ty::Ty) -> String {
+    // After conflicting bindings widen T to Value, nil is JSON null.
+    // The literal's original optionality must not wrap it in Option.
+    if super::super::ty::rust_value_shaped(param) {
+        let items: Vec<_> = elements.iter().map(|e| super::send::into_value(e, &emit_expr)).collect();
+        return format!("vec![{}]", items.join(", "));
+    }
     // An explicit T? already wraps each argument in coerce_arg_for_param_ty.
-    // Only infer optionality from the literal for an unconstrained element.
     // A literal and a typed tuple can have different inferred types
     // while both emit into the same tuple storage.
     let pinned = (super::util::is_option_ty(param) || matches!(param, crate::ty::Ty::Tuple { .. }))

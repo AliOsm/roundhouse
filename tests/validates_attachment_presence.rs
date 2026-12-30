@@ -106,7 +106,7 @@ class AttachmentPresenceTest < ActiveSupport::TestCase
 
   test "a has_many_attached with one attachment is present" do
     gallery = Gallery.create!(title: "g")
-    gallery.images.attach("abc", "a.txt", "text/plain")
+    gallery.images.attach(io: StringIO.new("abc"), filename: "a.txt", content_type: "text/plain")
     assert Gallery.find(gallery.id).valid?
   end
 end

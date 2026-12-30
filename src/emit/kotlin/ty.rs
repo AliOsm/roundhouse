@@ -43,7 +43,7 @@ pub fn kotlin_ty(t: &Ty) -> String {
         // A self type the analyzer should have substituted with
         // the receiving class (see `Ty::SelfInstance`). Reaching
         // here is a defect: report, never guess a class.
-        Ty::TypeParam { binder, index } => binder.names[*index].as_str().to_string(),
+        Ty::TypeParam { binder, index } => crate::emit::shared::class_param_name(binder, *index),
         Ty::SelfInstance => {
             return crate::emit::diagnostics::unsupported_self_instance_ty("kotlin");
         }
@@ -138,7 +138,12 @@ fn render_class(full: &str, args: &[Ty]) -> String {
     }
     let base = super::naming::type_name(full);
     if args.is_empty() {
-        base
+        // RBS permits a reference to a generic class without arguments.
+        // Kotlin star projections accept any instantiation at this boundary.
+        match super::expr::class_arity(&base) {
+            Some(n) => format!("{base}<{}>", vec!["*"; n].join(", ")),
+            None => base,
+        }
     } else {
         let parts: Vec<String> = args.iter().map(storage_ty).collect();
         format!("{base}<{}>", parts.join(", "))

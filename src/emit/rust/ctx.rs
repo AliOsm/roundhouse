@@ -31,6 +31,7 @@ use crate::ty::{Param, Ty};
 
 #[derive(Debug, Default, Clone)]
 pub struct GenericClass {
+    pub arity: usize,
     /// Singleton methods sharing Rust's namespace with an instance method.
     pub aliases: HashMap<String, String>,
     /// Declared result before substituting the receiver's type arguments.
@@ -117,12 +118,8 @@ pub struct EmitCtx {
     pub static_methods: RefCell<HashSet<String>>,
     pub constructor_helpers: RefCell<HashMap<String, String>>,
 
-    /// Field names of the struct being constructed by the currently-
-    /// emitting `pub fn new`. Empty outside constructor scope. The
-    /// `Return { Nil }` arm reads this to materialize `return Self {
-    /// f1, f2 }` for Ruby `return if cond` early exits — without it,
-    /// the constructor early-exits with bare `return` and the type
-    /// system rejects.
+    /// Rendered field initializers for early returns from `pub fn new`,
+    /// including the marker for type parameters with no stored field.
     pub constructor_fields: RefCell<Vec<String>>,
 
     /// Variable names that the current method body assigns more than
@@ -253,6 +250,13 @@ pub struct EmitCtx {
 impl EmitCtx {
     pub fn with_classes_of(&self, more: EmitCtx) -> EmitCtx {
         let mut out = more;
+        // The method registry has a slot even for an empty inner class.
+        // Its name shadows the app class, including the app's type parameters.
+        for (class, info) in &self.generic_classes {
+            if !out.global_class_methods.contains_key(class) {
+                out.generic_classes.insert(class.clone(), info.clone());
+            }
+        }
         for (class, methods) in &self.global_class_methods {
             out.global_class_methods.entry(class.clone()).or_insert_with(|| methods.clone());
         }
@@ -262,13 +266,11 @@ impl EmitCtx {
         for (class, methods) in &self.global_instance_methods {
             out.global_instance_methods.entry(class.clone()).or_insert_with(|| methods.clone());
         }
-        for (class, info) in &self.generic_classes {
-            out.generic_classes.entry(class.clone()).or_insert_with(|| info.clone());
-        }
         out.generic_hash_keys.extend(self.generic_hash_keys.iter().cloned());
         out.generic_hash_defaults.extend(self.generic_hash_defaults.iter().cloned());
         out.generic_json.params.extend(self.generic_json.params.iter().cloned());
         out.generic_json.decode.extend(self.generic_json.decode.iter().cloned());
+        out.generic_json.string_keys.extend(self.generic_json.string_keys.iter().cloned());
         out.generic_json.classes.extend(self.generic_json.classes.iter().cloned());
         out.global_mutating_methods.extend(self.global_mutating_methods.iter().cloned());
         out
