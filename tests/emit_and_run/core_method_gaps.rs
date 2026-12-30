@@ -28,6 +28,12 @@ fn strict_targets_report_them() {
             "Comparable#clamp on a Time or a Date",
             "Time.current.clamp(..Time.current)",
         ),
+        ("Array#union", "([\"a\"] if count > 1)&.union([\"b\"])"),
+        ("Hash#flatten", "({ \"a\" => 1 } if count > 1)&.flatten"),
+        (
+            "Comparable#clamp on a Time or a Date",
+            "(Time.current if count > 1)&.clamp(..Time.current)",
+        ),
         (
             "ActiveSupport::NumberHelper.number_to_delimited",
             "ActiveSupport::NumberHelper.number_to_delimited(1000)",
@@ -63,4 +69,22 @@ fn a_clamp_ruby_refuses_is_reported() {
             "{bound}: {errors:?}"
         );
     }
+}
+
+/// An app's own `Date` is not Ruby's.
+#[test]
+fn a_date_of_the_app_s_own_is_not_refused() {
+    let model = "class Loan < ApplicationRecord\n  def self.asked\n    Billing::Date.commercial(2026, 5)\n  end\nend\n";
+    let own = "module Billing\n  class Date\n    def self.commercial(year, week) = \"#{year}-#{week}\"\n  end\nend\n";
+    let schema = "ActiveRecord::Schema.define(version: 1) do\n  create_table \"loans\" do |t|\n    t.string \"reader\"\n  end\nend\n";
+    let (_emitted, errors) = app()
+        .write("db/schema.rb", schema)
+        .write("app/models/loan.rb", model)
+        .write("app/models/billing/date.rb", own)
+        .write(TEST, "")
+        .emit(BuildTarget::Rust);
+    assert!(
+        !errors.iter().any(|e| e.contains("Date.commercial")),
+        "{errors:#?}"
+    );
 }

@@ -94,6 +94,9 @@ class LoanTest < ActionDispatch::IntegrationTest
   test "a hash is walked backwards and flattened by its pairs" do
     ["ann", "bob", "ann"].each { |name| Loan.create!(reader: name) }
     assert_equal ["bob1", "ann2"], Loan.last_first
+    pairs = []
+    { "a" => 1, "b" => 2 }.reverse_each { |pair| pairs << pair.join(":") }
+    assert_equal ["b:2", "a:1"], pairs
     assert_equal ["ann", ["x", ["y"]], "bob", []], { "ann" => ["x", ["y"]], "bob" => [] }.flatten
     assert_equal ["ann", ["x", ["y"]], "bob", []], { "ann" => ["x", ["y"]], "bob" => [] }.flatten(1)
     assert_equal ["ann", "x", ["y"], "bob"], { "ann" => ["x", ["y"]], "bob" => [] }.flatten(2)

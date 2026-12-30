@@ -66,8 +66,8 @@ fn definitely_present(ty: &Ty) -> bool {
 /// Hash methods that yield one `[key, value]` pair (CRuby 4.0.5). The
 /// others `block_params_for` types for a Hash (`select`, `filter`,
 /// `reject`) yield two values, so a lone parameter gets the key.
-const HASH_PAIR_METHODS: [&str; 21] = [
-    "each", "each_pair", "map", "collect", "flat_map", "collect_concat", "any?", "all?",
+const HASH_PAIR_METHODS: [&str; 22] = [
+    "each", "each_pair", "reverse_each", "map", "collect", "flat_map", "collect_concat", "any?", "all?",
     "none?", "count", "find", "detect", "sort_by", "min_by", "max_by", "group_by",
     "partition", "sum", "filter_map", "minmax_by", "find_all",
 ];
@@ -4817,12 +4817,16 @@ fn set_operation(method: &Symbol, args: &[crate::expr::Expr], elem: &Ty) -> Opti
         return None;
     }
     let mut kept = elem.clone();
+    // The elements of a splat are the lists, or no lists at all.
+    if args.iter().any(|arg| matches!(&*arg.node, ExprNode::Splat { .. })) {
+        return None;
+    }
     for arg in args {
         let other = match arg.ty.as_ref().unwrap_or(&Ty::Untyped) {
             Ty::Array { elem } => (**elem).clone(),
             Ty::Relation { of } => Ty::Class { id: of.clone(), args: vec![].into() },
-            // A parameter no call types; not a splat, whose elements are the lists.
-            Ty::Untyped | Ty::Var { .. } if !matches!(&*arg.node, ExprNode::Splat { .. }) => Ty::Untyped,
+            // A parameter no call types.
+            Ty::Untyped | Ty::Var { .. } => Ty::Untyped,
             _ => return None,
         };
         if method.as_str() == "union" {
