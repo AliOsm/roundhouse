@@ -37,7 +37,7 @@ fn errors_rb_ingests_and_emits_via_library_path() {
     // qualified — `ingest_library_classes` walks enclosing module
     // nesting and prepends the path to each class's syntactic name.
     let names: Vec<&str> = classes.iter().map(|c| c.name.0.as_str()).collect();
-    assert_eq!(classes.len(), 31, "names: {names:?}");
+    assert_eq!(classes.len(), 32, "names: {names:?}");
 
     // Rails 8.1's ActiveRecord hierarchy, plus ActiveModel's NoMethodError subclasses.
     for lc in &classes {
@@ -88,7 +88,7 @@ fn errors_rb_ingests_and_emits_via_library_path() {
         .iter()
         .filter(|f| f.path.extension().and_then(|e| e.to_str()) == Some("rb"))
         .count();
-    assert_eq!(rb_count, 31, "one .rb file per LibraryClass");
+    assert_eq!(rb_count, 32, "one .rb file per LibraryClass");
 
     let invalid_file = files
         .iter()
