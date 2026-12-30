@@ -105,6 +105,10 @@ mod comparable_view_contract;
 mod comparable_view;
 #[path = "support/option_dsl.rs"]
 mod option_dsl;
+#[path = "support/owner_create_app.rs"]
+mod owner_create_app;
+#[path = "spinel_toolchain/owner_create.rs"]
+mod owner_create;
 #[path = "spinel_toolchain/option_dsl.rs"]
 mod option_dsl_native;
 #[path = "support/string_truncate.rs"]
