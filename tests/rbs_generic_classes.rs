@@ -3667,6 +3667,18 @@ end
 class Mixed
   def same(a, b); a == b; end
 end
+class Peers
+  def scalar(a, b); a == b; end
+  def mixed(a, b); a == b; end
+  def unlike(a, b); a != b; end
+  def optional(a, b); a == b; end
+  def forwarded(cmp, a, b); cmp.same(a, b); end
+end
+class Saved
+  def left(items, b); a = items[0]; a == b; end
+  def right(a, items); b = items[0]; a != b; end
+  def both(items, others); a = items[0]; b = others[0]; a == b; end
+end
 class Direction
   def arrays(a, b); a == b; end
   def element(items, b); items[0] == b; end
@@ -3675,6 +3687,11 @@ end
 class Siblings
   def same(a, b); a == b; end
   def text(item); "#{item}"; end
+  def local(seed, items)
+    item = seed
+    items.each { |item| "#{item}" }
+    "#{item}"
+  end
   def shadow(item, items)
     items.each { |item| "#{item}" }
     "#{item}"
@@ -3700,6 +3717,18 @@ end
 class Mixed[L < String, R < String]
   def same: (L a, R b) -> bool
 end
+class Peers[A < String, B, C < String, D < Object, E < String, F < String, G < String, H < String, X < String, Y < String]
+  def scalar: (X? a, Y? b) -> bool
+  def mixed: (A a, B b) -> bool
+  def unlike: (C a, D b) -> bool
+  def optional: (Array[E?] a, Array[F?] b) -> bool
+  def forwarded: (Mixed[Array[G?], Array[H?]] cmp, Array[G?] a, Array[H?] b) -> bool
+end
+class Saved[A < String, B < String, C < String, D < String, E < String, F < String]
+  def left: (Array[A] items, B b) -> bool
+  def right: (C a, Array[D] items) -> bool
+  def both: (Array[E] items, Array[F] others) -> bool
+end
 class Direction[A < String, B < String, C < String, D < String, E < String, F < String]
   def arrays: (Array[A] a, Array[B] b) -> bool
   def element: (Array[C] items, D b) -> bool
@@ -3708,6 +3737,7 @@ end
 class Siblings[T < String, U, V, W]
   def same: (U a, U b) -> bool
   def text: (V item) -> String
+  def local: (T? seed, Array[T] items) -> String
   def shadow: (T item, Array[T?] items) -> String
 end
 class Checks[A < Object, B < Object, L < String, R < String, T < String, U < Object, V < Object, W < String]
@@ -3750,12 +3780,26 @@ fn main() {
     assert_eq!(checks.saved_nullable(vec![Some("ok".into())]), "x=ok");
     checks.unused(Opaque);
     // Keep each pair independent so one comparison cannot supply another's bound.
+    let peers = Peers::<Left, Right, Left, Right, String, String, String, String, String, String>::default();
+    assert!(peers.scalar(None, None));
+    assert!(!peers.scalar(None, Some("ok".into())));
+    assert!(peers.mixed(Left(1), Right(1)));
+    assert!(peers.unlike(Left(1), Right(2)));
+    assert!(peers.optional(vec![None, Some("a".into())], vec![None, Some("a".into())]));
+    assert!(!peers.optional(vec![None], vec![Some("a".into())]));
+    assert!(peers.forwarded(Mixed::default(), vec![None], vec![None]));
+    let saved = Saved::<Left, Right, Left, Right, Left, Right>::default();
+    assert!(saved.left(vec![Left(1)], Right(1)));
+    assert!(saved.right(Left(1), vec![Right(2)]));
+    assert!(!saved.both(vec![Left(1)], vec![Right(2)]));
     let direction = Direction::<Left, Right, Left, Right, Left, Right>::default();
     assert!(direction.arrays(vec![Left(1)], vec![Right(1)]));
     assert!(!direction.element(vec![Left(1)], Right(2)));
     assert!(direction.forwarded(Mixed::default(), vec![Left(1)], vec![Right(1)]));
     let siblings = Siblings::<String, i64, String, Opaque>::default();
     assert!(siblings.same(1, 1));
+    assert_eq!(siblings.local(None, vec!["inner".into()]), "");
+    assert_eq!(siblings.local(Some("outer".into()), vec!["inner".into()]), "outer");
     assert_eq!(siblings.text("text".into()), "text");
     assert_eq!(siblings.shadow("outer".into(), vec![None, Some("inner".into())]), "outer");
 }

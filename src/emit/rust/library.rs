@@ -288,6 +288,7 @@ pub fn emit_library_class(class: &LibraryClass) -> Result<String, String> {
     }
     let names = binder.map(|b| (0..b.names.len()).map(|i| crate::emit::shared::class_param_name(b, i)).collect::<Vec<_>>())
         .unwrap_or_default();
+    let mut predicates = Vec::new();
     let (params, bounds) = if names.is_empty() {
         (String::new(), String::new())
     } else {
@@ -300,7 +301,10 @@ pub fn emit_library_class(class: &LibraryClass) -> Result<String, String> {
                 if ctx.generic_hash_keys.contains(&param) { bound.push_str(" + Eq + std::hash::Hash"); }
                 if ctx.generic_hash_defaults.contains(&param) { bound.push_str(" + Default"); }
                 for (j, rhs) in names.iter().enumerate() {
-                    if ctx.generic_json.equality.contains(&(class.name.clone(), i, j)) {
+                    if ctx.generic_json.equality.contains(&(class.name.clone(), i, j, Equality::Optional)) {
+                        predicates.push(format!("Option<{n}>: PartialEq<Option<{rhs}>>"));
+                    }
+                    if ctx.generic_json.equality.contains(&(class.name.clone(), i, j, Equality::Value)) {
                         if i != j {
                             write!(bound, " + PartialEq<{rhs}>").unwrap();
                         } else if !ctx.generic_hash_keys.contains(&param) {
@@ -360,7 +364,11 @@ pub fn emit_library_class(class: &LibraryClass) -> Result<String, String> {
     // receiver) — Rust's free-function-in-impl form. Callers reach
     // them via `Type::name(...)`, same dispatch path static-safe
     // instance methods use.
-    writeln!(out, "impl{bounds} {name}{params} {{").unwrap();
+    write!(out, "impl{bounds} {name}{params}").unwrap();
+    if !predicates.is_empty() {
+        write!(out, " where {}", predicates.join(", ")).unwrap();
+    }
+    out.push_str(" {\n");
     // A class method has no instance to supply T. Put these methods
     // on one concrete specialization so Box::make() needs no turbofish.
     let mut class_body = String::new();
@@ -602,6 +610,10 @@ fn is_raise_only_body(body: &Expr) -> bool {
 
 type ParamSet = crate::det::HashSet<(crate::ident::ClassId, usize)>;
 
+// Option<L> does not inherit L's cross-type PartialEq<R> implementation.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(super) enum Equality { Value, Optional }
+
 /// A widened field can contain both a generated class and a parameter,
 /// e.g. Box<U>. Both must support serialization to serde_json::Value.
 #[derive(Debug, Default)]
@@ -611,7 +623,7 @@ pub(crate) struct JsonBounds {
     pub to_string_params: ParamSet,
     pub display: ParamSet,
     // PartialEq is directional. Equal indices represent ordinary T: PartialEq.
-    pub equality: crate::det::HashSet<(crate::ident::ClassId, usize, usize)>,
+    pub(super) equality: crate::det::HashSet<(crate::ident::ClassId, usize, usize, Equality)>,
     pub classes: crate::det::HashSet<crate::ident::ClassId>,
 }
 
@@ -646,25 +658,29 @@ impl JsonBounds {
 
     // Only classes declaring a nominal bound introduce new requirements. A caller
     // forwarding those requirements may itself have unbounded parameters.
-    fn require_equality(&mut self, lhs: &Ty, rhs: &Ty, forwarded: bool) {
-        // An indexed T and a plain T compare as peers even when the
-        // analysis includes nil for an out-of-bounds index.
-        if lhs.peel_nilable() == rhs.peel_nilable() {
+    fn require_equality(&mut self, lhs: &Ty, rhs: &Ty, forwarded: Option<Equality>) {
+        if lhs == rhs {
             super::ty::visit_rendered(lhs, &mut |ty| {
                 if let Ty::TypeParam { binder, index } = ty
-                    && (forwarded || binder.upper_bounds.iter().any(Option::is_some))
+                    && (forwarded.is_some() || binder.upper_bounds.iter().any(Option::is_some))
                 {
-                    self.equality.insert((binder.owner.clone(), *index, *index));
+                    self.equality.insert((binder.owner.clone(), *index, *index, Equality::Value));
                 }
             });
         } else if let (Ty::Array { elem: left }, Ty::Array { elem: right }) = (lhs, rhs) {
             // Vec<L> == Vec<R> requires L: PartialEq<R>, in that direction.
             self.require_equality(left, right, forwarded);
-        } else if let (Ty::TypeParam { binder: left, index: i }, Ty::TypeParam { binder: right, index: j }) = (lhs, rhs)
+        } else if let (Ty::TypeParam { binder: left, index: i }, Ty::TypeParam { binder: right, index: j }) =
+            (lhs.peel_nilable(), rhs.peel_nilable())
             && left.owner == right.owner
-            && (forwarded || (lhs.nominal_bound().is_some() && lhs.nominal_bound() == rhs.nominal_bound()))
+            && (forwarded.is_some() || left.upper_bounds.iter().any(Option::is_some))
         {
-            self.equality.insert((left.owner.clone(), *i, *j));
+            let shape = if super::expr::util::is_option_ty(lhs) && super::expr::util::is_option_ty(rhs) {
+                Equality::Optional
+            } else {
+                forwarded.unwrap_or(Equality::Value)
+            };
+            self.equality.insert((left.owner.clone(), *i, *j, shape));
         }
     }
 
@@ -751,6 +767,7 @@ pub(super) fn generic_bounds<'a>(
     enum Position { Tail, Inferred, Contextual }
     fn collect_types<'a>(
         e: &'a Expr, types: &mut Vec<&'a Ty>, ret: Option<&Ty>, position: Position,
+        params: &[crate::dialect::Param],
         defaults: &mut ParamSet, json: &mut JsonBounds, methods: &super::GlobalMethodsMap,
     ) {
         let tail = matches!(position, Position::Tail);
@@ -774,8 +791,18 @@ pub(super) fn generic_bounds<'a>(
             ExprNode::Send { recv: Some(recv), method, args, .. } => match method.as_str() {
                 "to_s" => json.to_string_params.extend(bounded(recv)),
                 "==" | "!=" if args.len() == 1 && !super::expr::is_nil_test(method.as_str(), args) => {
-                    if let (Some(lhs), Some(rhs)) = (super::expr::equality_operand(recv), super::expr::equality_operand(&args[0])) {
-                        json.require_equality(lhs, rhs, false);
+                    // Array reads carry an extra nil arm even after assignment
+                    // to a local. Declared parameters retain their real options.
+                    let operand = |value: &'a Expr| {
+                        let ty = value.ty.as_ref()?;
+                        Some(match &*value.node {
+                            ExprNode::Var { name, .. } if !params.iter().any(|p| p.name == *name) => ty.peel_nilable(),
+                            ExprNode::Send { .. } if super::expr::is_array_index_read(value) => ty.peel_nilable(),
+                            _ => ty,
+                        })
+                    };
+                    if let (Some(lhs), Some(rhs)) = (operand(recv), operand(&args[0])) {
+                        json.require_equality(lhs, rhs, None);
                     }
                 }
                 _ => {}
@@ -856,7 +883,7 @@ pub(super) fn generic_bounds<'a>(
                 _ if collection || contextual.iter().any(|arg| std::ptr::eq(*arg, c)) => Position::Contextual,
                 _ => Position::Inferred,
             };
-            collect_types(c, types, ret, child, defaults, json, methods)
+            collect_types(c, types, ret, child, params, defaults, json, methods)
         });
     }
     let mut defaults = ParamSet::default();
@@ -878,7 +905,7 @@ pub(super) fn generic_bounds<'a>(
                 types.extend(method.signature.as_ref());
             }
             let ret = super::method::effective_return_ty(method);
-            collect_types(&method.body, &mut types, ret.as_ref(), Position::Tail, &mut defaults, &mut json, methods);
+            collect_types(&method.body, &mut types, ret.as_ref(), Position::Tail, &method.params, &mut defaults, &mut json, methods);
         }
         (*class, types)
     }).collect();
@@ -910,8 +937,10 @@ pub(super) fn generic_bounds<'a>(
                                     json.display.insert((binder.owner.clone(), *index));
                                 }
                                 for (j, rhs) in args.iter().enumerate() {
-                                    if json.equality.contains(&(id.clone(), i, j)) {
-                                        json.require_equality(arg, rhs, true);
+                                    for shape in [Equality::Value, Equality::Optional] {
+                                        if json.equality.contains(&(id.clone(), i, j, shape)) {
+                                            json.require_equality(arg, rhs, Some(shape));
+                                        }
                                     }
                                 }
                             }

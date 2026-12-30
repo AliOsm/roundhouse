@@ -18,7 +18,7 @@ use literal::{emit_array, emit_closure, emit_hash, emit_string_interp};
 pub(super) use control::{owned_literal, with_case_tail_option};
 pub(super) use literal::emit_literal;
 use send::{cast_via_value_for_union, coerce_arg_for_field_ty, emit_send};
-pub(super) use send::{aligned_args, coerce_arg_for_param_ty, rust_emits_session_or_flash_get, value_container_literal};
+pub(super) use send::{aligned_args, coerce_arg_for_param_ty, is_array_index_read, rust_emits_session_or_flash_get, value_container_literal};
 pub(super) use util::sanitize_ident;
 use util::{indent, is_copy_ty, is_option_of, peel_nil, value_narrowing_coercion};
 
@@ -144,21 +144,13 @@ fn emit_array_body(array: &Expr, param: &str, body: &Expr) -> String {
     {
         let mut types = ctx.param_types.borrow().clone();
         types.insert(param.to_owned(), (**elem).clone());
-        return with_param_types(types, || emit_expr(body));
+        return with_rebound_vars_scope(|| {
+            ctx.local_var_types.borrow_mut().remove(param);
+            ctx.rebound_vars.borrow_mut().remove(param);
+            with_param_types(types, || emit_expr(body))
+        });
     }
     emit_expr(body)
-}
-
-// Rust indexing yields the stored element, without the extra nil arm
-// introduced by analysis for an out-of-bounds Ruby read.
-pub(super) fn equality_operand(expr: &Expr) -> Option<&crate::ty::Ty> {
-    if send::is_array_index_read(expr)
-        && let ExprNode::Send { recv: Some(array), .. } = &*expr.node
-        && let Some(crate::ty::Ty::Array { elem }) = &array.ty
-    {
-        return Some(elem);
-    }
-    expr.ty.as_ref()
 }
 
 /// Shared narrowing-write-back: when the body-typer narrowed `name`
