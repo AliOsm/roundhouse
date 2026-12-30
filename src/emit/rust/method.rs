@@ -697,7 +697,10 @@ pub(super) fn emit_instance_method(
         None
     };
     let (body, mut_params) = super::expr::with_iter_mut_params(|| super::expr::with_param_types(param_types, || super::expr::with_current_return_ty(return_ty.clone().filter(|_| !is_writer_name(m.name.as_str())), || super::expr::with_method_scope(&m.body, || {
-        if let Some((_, _, body)) = &initializer {
+        Ok::<_, String>(if let Some((_, _, body)) = &initializer {
+            if super::expr::initializer_return_in_closure(body) {
+                return Err("initialize: return from a block emitted as a Rust closure is unsupported".into());
+            }
             emit_expr(body)
         } else if is_init {
             let mut fields: Vec<_> = ivars.iter()
@@ -729,8 +732,9 @@ pub(super) fn emit_instance_method(
             super::expr::with_case_tail_option(case_tail_option(&m.body, return_ty.as_ref()), || {
                 super::expr::with_return_tail(true, || super::expr::emit_expr_tail(&m.body))
             })
-        }
+        })
     }))));
+    let body = body?;
     if let Some((init, seed, _)) = initializer {
         // The helper has an ordinary receiver, so assignments before and
         // after another instance method call observe the same storage.

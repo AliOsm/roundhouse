@@ -27,6 +27,11 @@ class Bucket
       [1].each { return finish }
       advance
     end
+    if instance == -5
+      [1].each { [2].each { return finish } }
+      advance
+    end
+    ["x"].each { advance } if instance == -6
     return finish if instance == 0
     return if instance == -1
     return (return finish if instance == -3) if instance < -2
@@ -85,12 +90,49 @@ fn main() {
     // finish runs once and returns from initialize, skipping the final advance.
     let from_block = Bucket::new(Owner(8), -4);
     assert_eq!((from_block.snapshot, from_block.count), (-3, -2));
+    assert_eq!(Bucket::new(Owner(8), -5).count, -3);
+    assert_eq!(Bucket::new(Owner(8), -6).count, -4);
     let skipped = Bucket::new(Owner(9), -2);
     assert_eq!((skipped.snapshot, skipped.count), (-1, -1));
 }
 "#,
     );
     compile_and_run(&rs);
+}
+
+#[test]
+fn initializer_returns_cannot_stop_at_a_closure_boundary() {
+    let rbs = r#"
+class Counter
+  @count: Integer
+  def initialize: (Array[Integer]? values) -> void
+  def bump: () -> Integer
+end
+"#;
+    for block in [
+        r#"["x"].each { return bump }"#,
+        "values.each { return bump }",
+        "{a: 1}.each { |k, v| return bump }",
+        "[1].map { return bump }",
+        r#"["x"].each { return }"#,
+        r#"[1].each { ["x"].each { return bump } }"#,
+        r#"["x"].each { [1].each { return bump } }"#,
+    ] {
+        let source = format!(r#"
+class Counter
+  def initialize(values)
+    @count = 0
+    bump
+    {block}
+    bump
+  end
+  def bump; @count += 1; @count; end
+end
+"#);
+        let classes = parse_library_with_rbs(source.as_bytes(), rbs, "counter.rb").unwrap();
+        let err = rust::emit_library_classes(&classes).expect_err(block);
+        assert!(err.contains("initialize: return from a block"), "{block}: {err}");
+    }
 }
 
 #[test]

@@ -1193,24 +1193,7 @@ fn emit_expr_inner(e: &Expr) -> String {
                     // and binds none: the closure's parameter is `_`.
                     if is_array_after_peel && (params.len() == 1 || no_params) {
                         let p = params.first().map_or("_", |s| s.as_str());
-                        // `Option<Vec<T>>` recv (`Union<Nil, Array>`)
-                        // takes the read-only `.iter().flatten()` chain
-                        // below; the mutating no-clone path applies only
-                        // to the plain-Vec `.iter_mut()` case.
-                        let is_option = |t: &crate::ty::Ty| {
-                            matches!(t, crate::ty::Ty::Union { variants }
-                                if variants.iter().any(|v| matches!(v, crate::ty::Ty::Nil)))
-                        };
-                        // An ivar read can carry `| nil` while its field is
-                        // a plain `Vec`; the field table is the authority.
-                        let field_ty = match &*r.node {
-                            ExprNode::Ivar { name } => ivar_field_ty(name.as_str()),
-                            _ => None,
-                        };
-                        let was_option = match field_ty {
-                            Some(t) => is_option(&t),
-                            None => r.ty.as_ref().is_some_and(is_option),
-                        };
+                        let (was_option, declared) = each_storage(r);
                         // A block that mutates its element (calls a
                         // `mutates_self` method on the param — the
                         // `_preload_<assoc>` distribute loop) must
@@ -1232,22 +1215,7 @@ fn emit_expr_inner(e: &Expr) -> String {
                             && each_block_mutates_param(body, p)
                             && matches!(&*r.node, ExprNode::Var { name, .. } if is_mut_var(name.as_str()));
                         let recv_s = if recv_mutated { emit_send_recv(r) } else { emit_expr(r) };
-                        // A `serde_json::Value` an `is_a?(Array)` narrowed, as the Hash case above routes through
-                        // `.as_object()`: the Value itself has no `.iter_mut()`.
-                        let declared = match &*r.node {
-                            ExprNode::Var { name, .. } => var_decl_ty(name.as_str()).filter(super::ty::rust_value_shaped),
-                            _ => None,
-                        };
-                        // A return inside Ruby each exits the surrounding
-                        // method. A for_each closure would catch it. Use a
-                        // loop for scalar arrays so the binding is a value,
-                        // and retain existing storage rules for other types.
-                        if !was_option
-                            && declared.is_none()
-                            && matches!(r.ty.as_ref(), Some(crate::ty::Ty::Array { elem }) if is_copy_ty(elem))
-                            && !block.as_ref().is_some_and(|b| is_strict_lambda(b))
-                            && (contains_jump(body) || contains_each_return(body))
-                        {
+                        if native_each_loop(e, was_option, declared.as_ref()) {
                             let param = (p != "_").then_some(p);
                             let mut assignments = crate::det::HashMap::default();
                             collect_var_assign_counts(body, &mut assignments);
@@ -1730,6 +1698,56 @@ fn collect_var_reads(e: &Expr, out: &mut crate::det::HashSet<String>) {
         out.insert(name.as_str().to_string());
     }
     e.node.for_each_child(&mut |c| collect_var_reads(c, out));
+}
+
+// A field's actual storage wins over the type at a narrowed read. A
+// narrowed JSON value still needs the JSON iterator bridge.
+fn each_storage(r: &Expr) -> (bool, Option<crate::ty::Ty>) {
+    let optional = |ty: &crate::ty::Ty| matches!(ty, crate::ty::Ty::Union { variants }
+        if variants.iter().any(|v| matches!(v, crate::ty::Ty::Nil)));
+    let field = match &*r.node {
+        ExprNode::Ivar { name } => ivar_field_ty(name.as_str()),
+        _ => None,
+    };
+    let declared = match &*r.node {
+        ExprNode::Var { name, .. } => var_decl_ty(name.as_str()).filter(super::ty::rust_value_shaped),
+        _ => None,
+    };
+    (field.as_ref().or(r.ty.as_ref()).is_some_and(optional), declared)
+}
+
+// Only a native loop lets a Ruby block return from the enclosing method.
+// Keep the initializer check and the choice of iterator in agreement.
+fn native_each_loop(e: &Expr, optional: bool, declared: Option<&crate::ty::Ty>) -> bool {
+    let ExprNode::Send { recv: Some(r), method, args, block: Some(block), .. } = &*e.node else { return false };
+    let ExprNode::Lambda { params, rest_param, extra_params, block_param, body, .. } = &*block.node else { return false };
+    method.as_str() == "each" && args.is_empty() && !optional && declared.is_none()
+        && matches!(r.ty.as_ref(), Some(crate::ty::Ty::Array { elem }) if is_copy_ty(elem))
+        && (params.len() == 1 || no_params_at_all(params, rest_param, extra_params, block_param))
+        && !is_strict_lambda(block) && (contains_jump(body) || contains_each_return(body))
+}
+
+pub(super) fn initializer_return_in_closure(e: &Expr) -> bool {
+    fn visit(e: &Expr, closure: bool) -> bool {
+        match &*e.node {
+            ExprNode::Return { .. } if closure => return true,
+            ExprNode::Lambda { .. } => return false,
+            ExprNode::Send { recv, block: Some(block), .. } if !is_strict_lambda(block) => {
+                if let ExprNode::Lambda { body, .. } = &*block.node {
+                    let native = recv.as_ref().is_some_and(|r| {
+                        let (optional, declared) = each_storage(r);
+                        native_each_loop(e, optional, declared.as_ref())
+                    });
+                    if visit(body, closure || !native) { return true; }
+                }
+            }
+            _ => {}
+        }
+        let mut found = false;
+        e.node.for_each_child(&mut |c| found = found || visit(c, closure));
+        found
+    }
+    visit(e, false)
 }
 
 fn is_strict_lambda(block: &Expr) -> bool {
