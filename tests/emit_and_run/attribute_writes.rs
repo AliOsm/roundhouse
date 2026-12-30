@@ -407,6 +407,12 @@ check "with an autosaved one that refuses", [ledger.update_attribute(:name, "x")
 hung = Room.new(title: "hung")
 ledger = Ledger.new(room: hung, name: "kept")
 check "with an autosaved one", [ledger.save, hung.asked, Ledger.find(ledger.id).room_id == hung.id], [true, 1, true]
+apart = Room.new
+ledger = Ledger.new(name: "l")
+ledger.room = apart
+apart.save!
+ledger.save!
+check "with an autosaved one saved apart", [Ledger.find(ledger.id).room_id == apart.id, ledger.room.equal?(apart)], [true, true]
 
 room = Room.create!(title: "r")
 child = Lamp.create!(room_id: room.id, name: "c", prefs: { "k" => 1 })

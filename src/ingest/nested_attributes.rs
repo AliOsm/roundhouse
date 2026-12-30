@@ -705,7 +705,7 @@ pub(crate) fn expand_autosave(app: &mut App) {
 /// parent that is new or changed is validated with the owner (unless
 /// `validate: false`) and saved before the owner so the owner carries
 /// its configured association key. Not validated again by that save, and
-/// the owner is not saved where it is refused, as in Rails.
+/// the owner is not saved where it is refused, as in Rails. One saved apart since needs no save, but its key is copied.
 fn belongs_to_autosave_source(name: &str, foreign_key: &str, assoc_pk: &str, human: &str, skip_validate: bool) -> String {
     let valid_block = if skip_validate {
         String::new()
@@ -716,7 +716,7 @@ fn belongs_to_autosave_source(name: &str, foreign_key: &str, assoc_pk: &str, hum
         )
     };
     format!(
-        "{valid_block}  def __autosave_{name}_save\n    return unless {name}_loaded?\n    child = self.{name}\n    return if child.nil?\n    if child.marked_for_destruction?\n      self.{foreign_key} = nil\n      throw :abort if child.persisted? && !child.destroy\n      return\n    end\n    return unless child.new_record? || child.changed?\n    throw :abort unless child.save(validate: false)\n    self.{foreign_key} = child.{assoc_pk} if self.{foreign_key} != child.{assoc_pk}\n  end\n\n  before_save :__autosave_{name}_save\n\n  def __autosave_{name}_marked\n    return false unless {name}_loaded?\n    child = self.{name}\n    !child.nil? && child.marked_for_destruction?\n  end\n\n"
+        "{valid_block}  def __autosave_{name}_save\n    return unless {name}_loaded?\n    child = self.{name}\n    return if child.nil?\n    if child.marked_for_destruction?\n      self.{foreign_key} = nil\n      throw :abort if child.persisted? && !child.destroy\n      return\n    end\n    __rh_saves = child.new_record? || child.changed?\n    throw :abort if __rh_saves && !child.save(validate: false)\n    if (__rh_saves || !self.{foreign_key} || self.{foreign_key} == 0) && self.{foreign_key} != child.{assoc_pk}\n      self.{foreign_key} = child.{assoc_pk}\n      _preload_{name}(child)\n    end\n  end\n\n  before_save :__autosave_{name}_save\n\n  def __autosave_{name}_marked\n    return false unless {name}_loaded?\n    child = self.{name}\n    !child.nil? && child.marked_for_destruction?\n  end\n\n"
     )
 }
 
