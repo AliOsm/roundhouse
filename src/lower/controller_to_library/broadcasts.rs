@@ -41,8 +41,17 @@ pub(super) fn rewrite_broadcast_to_in_place(
     expr: &mut Expr,
     module_name: Option<&str>,
     partials: &super::PartialMap,
+    suppressed: &[crate::ident::ClassId],
 ) -> bool {
-    super::util::map_expr_mut(expr, &|e| try_rewrite(e, module_name, partials))
+    super::util::map_expr_mut(expr, &|e| {
+        let call = try_rewrite(e, module_name, partials)?;
+        let ExprNode::Send { recv: Some(record), .. } = &*e.node else { return Some(call) };
+        let class = match record.ty.as_ref().map(Ty::peel_nilable) {
+            Some(Ty::Class { id, .. }) => id.clone(),
+            _ => crate::ident::ClassId(Symbol::from(crate::naming::camelize(&record_singular(record)?))),
+        };
+        Some(crate::lower::broadcast_calls::suppress::unless_suppressed(call, &class, suppressed, false, Some(record)))
+    })
 }
 
 fn try_rewrite(
@@ -73,11 +82,17 @@ fn try_rewrite(
     let target = match opts.iter().find(|(k, _)| k.as_str() == "target") {
         Some((_, value)) => dom_target(value, e.span)?,
         // Rails defaults an omitted target to the broadcasting
-        // record's dom_id. That needs a receiver to name.
+        // record's dom_id, and to the model's plural where the action adds
+        // to a list. That needs a receiver to name.
         None => {
             let recv = recv.as_ref()?;
             let singular = record_singular(recv)?;
-            record_dom_id(&singular, recv, e.span)
+            match action {
+                Act::Append | Act::Prepend => {
+                    lit_str(&crate::naming::pluralize_snake(&crate::naming::camelize(&singular)).replace('/', "_"), e.span)
+                }
+                Act::Replace | Act::Remove => record_dom_id(&singular, recv, e.span),
+            }
         }
     };
 
@@ -126,14 +141,14 @@ fn try_rewrite(
 /// LITERALS ONLY. A computed value would have to be composed at run time
 /// on every target; declining leaves the call as written and files the
 /// reason, which is the same trade the rest of this file makes.
-fn element_attributes(value: &Expr, span: Span) -> Option<String> {
+pub(crate) fn element_attributes(value: &Expr, span: Span) -> Option<String> {
     let ExprNode::Hash { entries, .. } = &*value.node else {
         return decline(span, "attributes: is not a literal hash");
     };
     let mut out = String::new();
     for (k, v) in entries {
-        let ExprNode::Lit { value: Literal::Sym { value: key } } = &*k.node else {
-            return decline(span, "attributes: key is not a symbol");
+        let Some(key) = literal_text(k) else {
+            return decline(span, "attributes: key is not a literal");
         };
         let text = match &*v.node {
             ExprNode::Lit { value: Literal::Nil } => continue,
@@ -143,6 +158,11 @@ fn element_attributes(value: &Expr, span: Span) -> Option<String> {
             ExprNode::Lit { value: Literal::Sym { value } } => value.as_str().to_string(),
             _ => return decline(span, "attributes: value is not a literal"),
         };
+        let boolean = crate::lower::view_to_library::attr_parts::is_boolean_attr(key.as_str());
+        if boolean && matches!(&*v.node, ExprNode::Lit { value: Literal::Bool { value: false } }) {
+            continue;
+        }
+        let text = if boolean { key.as_str().to_string() } else { text };
         out.push(' ');
         out.push_str(key.as_str());
         out.push_str("=\"");
@@ -209,6 +229,47 @@ fn payload(
     )))
 }
 
+/// An interpolated `target:` escaped, for the targets whose runtime writes it into the tag as given. Not CRuby's or JRuby's,
+/// which escapes it as it sends: a second time would send another id. Spinel's `broadcast_action_to` does too, and is not one of these.
+pub fn lower_for_target(app: &crate::App, target: crate::build_target::BuildTarget) -> Option<crate::App> {
+    use crate::build_target::BuildTarget::{Blog, Futamura, Jruby, Roda, Ruby};
+    fn written_as_given(method: &str) -> bool {
+        matches!(method, "broadcast_append_to" | "broadcast_prepend_to" | "broadcast_replace_to" | "broadcast_update_to" | "broadcast_remove_to")
+    }
+    fn escape(e: &mut Expr, found: &mut bool) {
+        e.node.for_each_child_mut(&mut |c| escape(c, found));
+        let ExprNode::Send { method, args, .. } = &mut *e.node else { return };
+        if !written_as_given(method.as_str()) {
+            return;
+        }
+        let Some(ExprNode::Hash { entries, .. }) = args.last_mut().map(|a| &mut *a.node) else { return };
+        for (key, value) in entries {
+            if literal_text(key).is_some_and(|k| k.as_str() == "target") && matches!(&*value.node, ExprNode::StringInterp { .. }) {
+                *value = Expr { ty: Some(Ty::Str), ..crate::lower::view_to_library::view_helpers_call("html_escape", vec![value.clone()]) };
+                *found = true;
+            }
+        }
+    }
+    fn broadcasts(e: &Expr) -> bool {
+        let mut any = matches!(&*e.node, ExprNode::Send { method, .. } if written_as_given(method.as_str()));
+        e.node.for_each_child(&mut |c| any = any || broadcasts(c));
+        any
+    }
+    if matches!(target, Blog | Futamura | Jruby | Roda | Ruby) || !app.controllers.iter().flat_map(|c| c.actions()).any(|a| broadcasts(&a.body)) {
+        return None;
+    }
+    let mut lowered = app.clone();
+    let mut found = false;
+    for controller in &mut lowered.controllers {
+        for item in &mut controller.body {
+            if let crate::dialect::ControllerBodyItem::Action { action, .. } = item {
+                escape(&mut action.body, &mut found);
+            }
+        }
+    }
+    found.then_some(lowered)
+}
+
 /// `target: :shared_rooms` → `"shared_rooms"`; record DOM targets use
 /// `ViewHelpers.dom_id` at runtime so its persisted-record branch is
 /// preserved (`new_article`, not `article_0`, for an unsaved record).
@@ -220,6 +281,12 @@ fn dom_target(value: &Expr, span: Span) -> Option<Expr> {
         // — an id the app spells itself. Already a String; nothing to
         // resolve, and rebuilding it would only be a chance to differ.
         ExprNode::StringInterp { .. } => Some(value.clone()),
+        // One `lower_for_target` escaped.
+        ExprNode::Send { recv: Some(r), method, .. }
+            if method.as_str() == "html_escape" && matches!(&*r.node, ExprNode::Const { path } if path.last().is_some_and(|s| s.as_str() == "ViewHelpers")) =>
+        {
+            Some(value.clone())
+        }
         // `target: helpers.dom_id(record[, :prefix])` (or a bare
         // `dom_id(…)`). Keep this as the runtime helper call: lowering
         // it to dom_prefix/dom_record_key interpolation loses Rails'
@@ -267,7 +334,7 @@ fn record_dom_id(_singular: &str, record: &Expr, span: Span) -> Expr {
 /// Call the shared Rails-shaped helper instead of spelling the saved
 /// identity directly. `dom_id` owns the unsaved-record case, including
 /// the distinct prefixed form (`prefix_model`, not `prefix_new_model`).
-fn runtime_dom_id(record: Expr, suffix: Option<Expr>, span: Span) -> Expr {
+pub(crate) fn runtime_dom_id(record: Expr, suffix: Option<Expr>, span: Span) -> Expr {
     let mut args = vec![record];
     if let Some(suffix) = suffix {
         args.push(suffix);
@@ -303,7 +370,7 @@ fn runtime_dom_id(record: Expr, suffix: Option<Expr>, span: Span) -> Expr {
 /// AOT lane when it captures into a heap poly proc (matz/spinel#4245),
 /// and a proc argument needs `.call` + function-type arms in all nine
 /// target emitters the runtime file lowers through.
-fn wrap_broadcast_render(html: Expr) -> Expr {
+pub(crate) fn wrap_broadcast_render(html: Expr) -> Expr {
     // The render answers String by contract, but the model lowering's
     // typing registry has no Views surface (views lower AFTER models),
     // so a bare stamp gets overwritten to `Var` by the body-typer and

@@ -27,7 +27,7 @@ pub(super) fn mapper_methods(app: &App) -> HashSet<String> {
 fn extensions(app: &App) -> Vec<(&LibraryClass, &MethodDef)> {
     let mut modules: Vec<String> = Vec::new();
     for lc in &app.library_classes {
-        let bodies = lc.methods.iter().map(|m| &m.body).chain(lc.calls());
+        let bodies = lc.methods().map(|m| &m.body).chain(lc.calls());
         for body in bodies {
             visit(body, &mut |e| {
                 let ExprNode::Send { recv: Some(r), method, args, .. } = &*e.node else { return };
@@ -54,7 +54,7 @@ fn extensions(app: &App) -> Vec<(&LibraryClass, &MethodDef)> {
         .iter()
         // The mapper reopened (`class ActionDispatch::Routing::Mapper; def devise_for`), as Devise writes it.
         .filter(|lc| (lc.is_module && modules.iter().any(|m| m == lc.name.0.as_str())) || lc.name.0.as_str() == "ActionDispatch::Routing::Mapper")
-        .flat_map(|lc| lc.methods.iter().filter(|m| m.receiver == MethodReceiver::Instance).map(move |m| (lc, m)))
+        .flat_map(|lc| lc.methods().filter(|m| m.receiver == MethodReceiver::Instance).map(move |m| (lc, m)))
         .collect()
 }
 
@@ -129,8 +129,8 @@ fn write_load_time_evals(app: &mut App) {
     for (class, methods) in defs {
         let Some(lc) = app.library_classes.iter_mut().find(|lc| lc.name.0.as_str() == class) else { continue };
         for m in methods {
-            if !lc.methods.iter().any(|d| d.name == m.name && d.receiver == m.receiver) {
-                lc.methods.push(m);
+            if !lc.methods().any(|d| d.name == m.name && d.receiver == m.receiver) {
+                lc.add_method(m);
             }
         }
     }
@@ -147,7 +147,7 @@ fn write_load_time_evals(app: &mut App) {
     for (owner, name, class_side) in definers {
         let receiver = if class_side { MethodReceiver::Class } else { MethodReceiver::Instance };
         for lc in app.library_classes.iter_mut().filter(|lc| lc.name.0.as_str() == owner) {
-            for m in lc.methods.iter_mut().filter(|m| m.name.as_str() == name && m.receiver == receiver && only_string_evals(&m.body)) {
+            for m in lc.methods_mut().filter(|m| m.name.as_str() == name && m.receiver == receiver && only_string_evals(&m.body)) {
                 m.body = Expr::new(m.body.span, ExprNode::Lit { value: Literal::Nil });
             }
         }
@@ -178,11 +178,11 @@ fn write_mapping_helpers(app: &mut App) {
         }
         let Some(lc) = app.library_classes.iter_mut().find(|lc| lc.name.0.as_str() == module) else { continue };
         for def in defs {
-            if !lc.methods.iter().any(|m| m.name == def.name && m.receiver == def.receiver) {
-                lc.methods.push(def);
+            if !lc.methods().any(|m| m.name == def.name && m.receiver == def.receiver) {
+                lc.add_method(def);
             }
         }
-        for m in lc.methods.iter_mut().filter(|m| m.receiver == MethodReceiver::Class && m.name.as_str() == "define_helpers") {
+        for m in lc.methods_mut().filter(|m| m.receiver == MethodReceiver::Class && m.name.as_str() == "define_helpers") {
             m.body = Expr::new(m.body.span, ExprNode::Lit { value: Literal::Nil });
         }
         app.declare_helper_methods(names.into_iter().map(|n| crate::ident::Symbol::from(n.as_str())), &[crate::ident::ClassId(crate::ident::Symbol::from(super::helper_method_scope::EVERY_CONTROLLER))]);
@@ -230,10 +230,11 @@ fn write_devise_url_helpers(app: &mut App, draws: DeviseDraws) {
     super::gem_hooks::fold_devise_view_scope(app, &named);
     super::gem_hooks::fold_devise_failure_route(app, &named);
     super::gem_hooks::fold_devise_unnamed_router(app);
+    super::gem_hooks::fold_devise_rack_status(app);
     super::gem_hooks::fold_devise_time_inflector(app);
     super::gem_hooks::fold_devise_module_probes(app);
     super::gem_hooks::devise_warden_compat(app);
-    let scope_defined_by_program = app.library_classes.iter().filter(|c| c.name.0.as_str() != "ActionDispatch::Routing::Mapper").any(|c| c.methods.iter().any(|m| m.name.as_str() == "devise_scope"))
+    let scope_defined_by_program = app.library_classes.iter().filter(|c| c.name.0.as_str() != "ActionDispatch::Routing::Mapper").any(|c| c.methods().any(|m| m.name.as_str() == "devise_scope"))
         || app.models.iter().any(|m| m.methods().any(|d| d.name.as_str() == "devise_scope"));
     if scope_defined_by_program {
         app.gem_route_gaps.push(crate::diagnostic::Diagnostic::unsupported(span, None, "devise_for", "Devise's url helpers are not written: a class defines `devise_scope`, which `Devise::Mapping.find_scope!` asks first".to_string()));
@@ -250,10 +251,10 @@ fn write_devise_url_helpers(app: &mut App, draws: DeviseDraws) {
         return;
     };
     let Some(class) = classes.pop() else { return };
-    app.generated_route_helpers = class.methods;
+    app.generated_route_helpers = class.into_methods();
     app.generated_route_helper_calls = calls;
     for lc in app.library_classes.iter_mut().filter(|lc| lc.name.0.as_str() == "Devise::Controllers::UrlHelpers") {
-        for m in lc.methods.iter_mut().filter(|m| m.receiver == MethodReceiver::Class && matches!(m.name.as_str(), "generate_helpers!" | "remove_helpers!")) {
+        for m in lc.methods_mut().filter(|m| m.receiver == MethodReceiver::Class && matches!(m.name.as_str(), "generate_helpers!" | "remove_helpers!")) {
             m.body = Expr::new(m.body.span, ExprNode::Lit { value: Literal::Nil });
         }
     }
@@ -296,7 +297,7 @@ fn consume_installs(app: &mut App, failed_modules: &HashSet<String>) {
     for index in 0..app.library_classes.len() {
         let owner = app.library_classes[index].name.0.as_str().to_string();
         let mut lc = std::mem::replace(&mut app.library_classes[index], placeholder());
-        for m in &mut lc.methods {
+        for m in lc.methods_mut() {
             rewrite(&mut m.body, &mut |e| install_of(e).is_some_and(|written| resolve(app, &written, &owner).is_some_and(|full| modules.contains(&full))));
         }
         app.library_classes[index] = lc;
@@ -307,7 +308,7 @@ fn consume_installs(app: &mut App, failed_modules: &HashSet<String>) {
     };
     let dead: HashSet<String> = modules.into_iter().filter(|m| !included_elsewhere(m)).collect();
     for lc in app.library_classes.iter_mut().filter(|lc| dead.contains(lc.name.0.as_str())) {
-        lc.methods.retain(|m| m.receiver != MethodReceiver::Instance);
+        lc.retain_methods(|m| m.receiver != MethodReceiver::Instance);
     }
 }
 

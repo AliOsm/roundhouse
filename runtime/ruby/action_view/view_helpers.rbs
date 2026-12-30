@@ -253,6 +253,14 @@ module ActionView
       ?String entry
     ) -> String
   
+    def self.importmap_tags: (String json, Array[String] preloads, String imports) -> String
+    def self.importmap_tags_for: (String json, Array[String] paths, String named, String entry) -> String
+    def self.importmap_json_tag: (String json) -> String
+    def self.importmap_preload_tags: (Array[String] paths) -> String
+    def self.importmap_preload_tags_for: (Array[String] paths, String named, String entry) -> String
+    def self.importmap_module_tag: (String imports) -> String
+    def self.importmap_nonce_attr: () -> String
+  
     # String channel name or composed Array; JSON.generate handles either.
     def self.turbo_stream_from: (String | Array[untyped] stream, String channel) -> String
     def self.signed_stream_name: (String | Array[untyped] stream) -> String
@@ -266,6 +274,7 @@ module ActionView
     def self.csrf_token_hidden_input: () -> String
     def self.csrf_token_hidden_input_for: (String action, String method) -> String
     def self.csrf_token_hidden_input_with: (untyped token) -> String
+    def self.csrf_token_hidden_input_option: (untyped token, String action, String method) -> String
     def self.button_to_params: (radio_dynamic_arg params) -> String
     def self.button_to_param_input: (String name, untyped value) -> String
     def self.form_authenticity_token_for: (String action, String method) -> String

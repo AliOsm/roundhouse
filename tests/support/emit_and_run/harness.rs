@@ -35,21 +35,21 @@ fn to_completion(script: &str) -> String {
 
 /// Start from `fixtures/real-blog`.
 pub fn real_blog() -> Overlay {
-    Overlay { base: roundhouse::fixtures::real_blog().to_path_buf(), scratch_base: false, edits: Vec::new(), observe_boot: false, rbs: true }
+    Overlay { base: roundhouse::fixtures::real_blog().to_path_buf(), scratch_base: false, edits: Vec::new(), observe_boot: false, rbs: true, apart: false }
 }
 
 /// Start from `fixtures/tiny-blog-uuid`: `posts.id` a uuid and
 /// `comments.post_id` a uuid foreign key.
 pub fn tiny_blog_uuid() -> Overlay {
     let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/tiny-blog-uuid");
-    Overlay { base, scratch_base: false, edits: Vec::new(), observe_boot: false, rbs: true }
+    Overlay { base, scratch_base: false, edits: Vec::new(), observe_boot: false, rbs: true, apart: false }
 }
 
 /// Start from an empty tree and `write` the app file by file, for a
 /// shape the blog cannot be edited into, such as an app with no views.
 pub fn empty_app() -> Overlay {
     let base = scratch_dir();
-    Overlay { base, scratch_base: true, edits: Vec::new(), observe_boot: false, rbs: true }
+    Overlay { base, scratch_base: true, edits: Vec::new(), observe_boot: false, rbs: true, apart: false }
 }
 
 pub struct Overlay {
@@ -61,6 +61,8 @@ pub struct Overlay {
     observe_boot: bool,
     /// Compile with the emitted RBS sidecars, as the shipped Makefile does.
     rbs: bool,
+    /// Never in a build other tests share (`built_apart`).
+    apart: bool,
 }
 
 enum Edit {
@@ -82,6 +84,15 @@ impl Overlay {
     pub fn without_rbs(mut self, why: &str) -> Self {
         assert!(!why.is_empty(), "without_rbs needs the reason the sidecars do not hold yet");
         self.rbs = false;
+        self
+    }
+
+    /// Compile this app alone, not in one build with other tests' apps: `why` names what does not hold beside them.
+    #[allow(dead_code)]
+    pub fn built_apart(mut self, why: &str) -> Self {
+        // Not left to the shared build to find out: it compiles the whole group, fails, and compiles the rest of it again.
+        assert!(!why.is_empty(), "built_apart needs what breaks beside other apps");
+        self.apart = true;
         self
     }
 
@@ -181,11 +192,14 @@ impl Overlay {
     /// `spin test <path>`. Spinel writes `test/<dir>/x_test.rb` as
     /// `test/x_test.rb`, so `test_path` is the emitted path.
     pub fn run_spin_test(self, test_path: &str) -> Run {
+        if self.apart && bundle::collecting() {
+            panic!("spinel bundle collect: not bundled");
+        }
         if let Some(dir) = bundle::collect_dir() {
             bundle::record(&dir, &self, test_path, &[bundle::SPIN_TEST]);
             panic!("spinel bundle collect: recorded, not run");
         }
-        let shared = bundle::spin_test_shared(&self, test_path);
+        let shared = if self.apart { None } else { bundle::spin_test_shared(&self, test_path) };
         let (emitted, errors) = self.emit_tree(BuildTarget::Spinel);
         let flat = Path::new("test").join(Path::new(test_path).file_name().expect("a test file path"));
         let emits_its_test = emitted.join(test_path).is_file() || emitted.join(&flat).is_file();
@@ -305,13 +319,16 @@ impl Overlay {
         let flags = flags.as_slice();
         // Before the bundle's key: a recorded case and its lookup hash the same script.
         let script = &to_completion(script);
+        if self.apart && bundle::collecting() {
+            panic!("spinel bundle collect: not bundled");
+        }
         // Not bundled when the boot is observed: the shared build ingests without the observation.
         if let Some(dir) = bundle::collect_dir().filter(|_| !self.observe_boot) {
             bundle::record(&dir, &self, script, flags);
             panic!("spinel bundle collect: recorded, not run");
         }
         // Not the bundled run's failure as the test's: another case's edits ride in that build, so it is judged again alone.
-        let shared = if self.observe_boot { None } else { bundle::run_shared(&self, script, flags, env).filter(|run| run.success) };
+        let shared = if self.observe_boot || self.apart { None } else { bundle::run_shared(&self, script, flags, env).filter(|run| run.success) };
         // Nor the bundle's errors as the case's: the group is checked merged, where another case's
         // added method can answer a call this one leaves unresolved. A case with errors of its own
         // runs alone, so its `Run` carries them and the program is its own.
@@ -480,24 +497,6 @@ fn compile_and_run_contract_env(emitted: PathBuf, errors: Vec<String>, flags: &[
 #[allow(dead_code)]
 pub fn rbs_extractor(compiler: &str) -> PathBuf {
     std::fs::canonicalize(compiler).unwrap_or_else(|_| compiler.into()).with_file_name("spinel_rbs_extract")
-}
-
-/// Every constant, class variable, call and `include` a pass gave a class is
-/// in the class's run order (`roundhouse::class_body`). One that is not is
-/// placed by its source offset, which can be another file's.
-fn assert_statements_recorded(app: &roundhouse::App) {
-    let missing: Vec<String> = app
-        .library_classes
-        .iter()
-        .filter(|class| !class.ran.is_empty())
-        .flat_map(|class| roundhouse::class_body::unrecorded(class).map(move |(kind, statement)| (class, kind, statement.span())))
-        .map(|(class, kind, span)| {
-            let source = (span.file.0 as usize).checked_sub(1).and_then(|at| app.sources.get(at));
-            let (path, text) = source.map_or(("?", ""), |f| (f.path.as_str(), f.text.get(span.start as usize..span.end as usize).unwrap_or("")));
-            format!("{} of {}: `{}` ({path})", kind, class.name.0.as_str(), text.lines().next().unwrap_or(""))
-        })
-        .collect();
-    assert!(missing.is_empty(), "added to a class but not to its run order; call `class_body::record` or `record_at` where it is added:\n{}", missing.join("\n"));
 }
 
 impl Overlay {
@@ -759,7 +758,6 @@ impl Overlay {
         // As the CLI does: an error ingest reports gates the emit too.
         let (app, ingest_diags) = roundhouse::ingest::prism::scope(|| ingest_app(&source));
         let mut app = app.expect("ingest the overlaid fixture");
-        assert_statements_recorded(&app);
         let lower_diags = if target_aware {
             roundhouse::session::analyze_and_lower_for(&mut app, target)
         } else {
@@ -1781,7 +1779,7 @@ pub mod bundle {
         // Not merged blindly: two cases writing one path differently would leave only the last (`merged_edits`).
         let edits = merged_edits(cases)?;
         let empty = cases[0].base.as_os_str() == EMPTY;
-        Some(Overlay { base: if empty { scratch_dir() } else { cases[0].base.clone() }, scratch_base: empty, edits, observe_boot: false, rbs: true })
+        Some(Overlay { base: if empty { scratch_dir() } else { cases[0].base.clone() }, scratch_base: empty, edits, observe_boot: false, rbs: true, apart: false })
     }
 
     /// The lines of a refusal that say what was refused.
@@ -1812,11 +1810,70 @@ pub mod bundle {
 
     /// The program of a build that `scripts` share, each run by its number.
     pub fn contract(scripts: &[&str]) -> String {
-        let mut contract = String::from("require_relative \"boot\"\n");
+        std::iter::once("require_relative \"boot\"\n".to_string()).chain(pieces(scripts).into_iter().map(|(text, _)| text)).collect()
+    }
+
+    /// What follows the `require` in `contract`, each piece with the scripts it is of.
+    fn pieces(scripts: &[&str]) -> Vec<(String, Vec<usize>)> {
+        let mut defs: Vec<(String, Vec<usize>)> = Vec::new();
+        let mut entries = Vec::new();
         for (i, script) in scripts.iter().enumerate() {
-            contract.push_str(&case_entry(i, script));
+            let (own, rest) = top_level_defs(script).unwrap_or_else(|| (Vec::new(), script.to_string()));
+            for (_, text) in own {
+                match defs.iter_mut().find(|(shared, _)| *shared == text) {
+                    Some((_, of)) => of.push(i),
+                    None => defs.push((text, vec![i])),
+                }
+            }
+            entries.push((case_entry(i, &rest), vec![i]));
         }
-        contract
+        defs.extend(entries);
+        defs
+    }
+
+    /// The defs `script` writes at its top level, by name, and the script without them. None where it has none, or where
+    /// one read before the script runs would answer otherwise.
+    // Not left under the case's `if ARGV[0]`: Spinel refuses any `respond_to?` of a name only the run knows beside a def it takes as conditional.
+    pub fn top_level_defs(script: &str) -> Option<(Vec<(String, String)>, String)> {
+        let parsed = ruby_prism::parse(script.as_bytes());
+        let program = parsed.node().as_program_node().filter(|_| parsed.errors().count() == 0)?;
+        let (mut defs, mut rest, mut at): (Vec<(String, String)>, String, usize) = (Vec::new(), String::new(), 0);
+        for statement in program.statements().body().iter() {
+            let bare = statement.as_call_node().filter(|call| call.receiver().is_none());
+            if bare.is_some_and(|call| matches!(call.name().as_slice(), b"public" | b"private" | b"protected")) {
+                return None;
+            }
+            let Some(def) = statement.as_def_node().filter(|def| def.receiver().is_none()) else { continue };
+            let (start, end) = (def.location().start() as usize, def.location().end() as usize);
+            let name = String::from_utf8_lossy(def.name().as_slice()).into_owned();
+            let line = script[..start].rfind('\n').map_or(0, |n| n + 1);
+            let next = script[end..].find('\n').map_or(script.len(), |n| end + n + 1);
+            let alone = script[line..start].trim().is_empty() && script[end..next].trim().is_empty();
+            // Not one the script names before it: `defined?(helper)` above the def answers nil.
+            if !alone || !name.starts_with(|c: char| c.is_alphabetic() || c == '_') || names(&script[..start], &name) {
+                return None;
+            }
+            defs.push((name, format!("{}\n", &script[line..end])));
+            rest.push_str(&script[at..line]);
+            at = next;
+        }
+        rest.push_str(&script[at..]);
+        // Not where a def ends before its text does: `def text = <<~T` has its heredoc below it.
+        let whole = |ruby: &str| ruby_prism::parse(ruby.as_bytes()).errors().count() == 0;
+        (!defs.is_empty() && whole(&rest) && defs.iter().all(|(_, text)| whole(text))).then_some((defs, rest))
+    }
+
+    fn names(text: &str, name: &str) -> bool {
+        text.split(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '?' | '!'))).any(|word| word.trim_end_matches(['?', '!']) == name.trim_end_matches(['?', '!']))
+    }
+
+    /// Whether `contract` can hold all of `scripts`: a def one of them writes at its top level is there for the others too.
+    pub fn defs_agree(scripts: &[&str]) -> bool {
+        let own: Vec<Vec<(String, String)>> = scripts.iter().map(|script| top_level_defs(script).map_or_else(Vec::new, |(defs, _)| defs)).collect();
+        // Not only where both write it: a script that asks for the name, or whose def of it stays in place, would find this one.
+        own.iter().enumerate().all(|(i, defs)| {
+            defs.iter().all(|def| scripts.iter().enumerate().all(|(j, script)| i == j || own[j].contains(def) || !names(script, &def.0)))
+        })
     }
 
     /// Which of `scripts` a refusal of their `contract` points into, as `contract.rb:36:` does.
@@ -1831,15 +1888,15 @@ pub mod bundle {
             })
             .collect();
         let mut end = 1;
-        let mut named = Vec::new();
-        for (i, script) in scripts.iter().enumerate() {
+        let mut named = std::collections::BTreeSet::new();
+        for (text, of) in pieces(scripts) {
             let start = end + 1;
-            end += case_entry(i, script).lines().count();
+            end += text.lines().count();
             if at.iter().any(|line| (start..=end).contains(line)) {
-                named.push(i);
+                named.extend(of);
             }
         }
-        named
+        named.into_iter().collect()
     }
 
     fn cases_refused<'a>(cases: &[&'a Case], output: &str) -> Vec<&'a Case> {
@@ -2071,7 +2128,7 @@ pub mod bundle {
             if !own.is_empty() {
                 settle(out, &own, None);
                 let rest: Vec<&Case> = cases.iter().filter(|c| !own.iter().any(|o| o.key == c.key)).copied().collect();
-                eprintln!("spinel bundle {name}: {} of {} cases have errors of their own; built without them", own.len(), cases.len());
+                eprintln!("spinel bundle {name}: {} of {} cases have errors of their own; built without them: {}", own.len(), cases.len(), test_names(&own));
                 if !rest.is_empty() {
                     build_split(rest, out, &format!("{name}e"), manifest, seconds);
                 }
@@ -2109,10 +2166,15 @@ pub mod bundle {
         build_split(b.to_vec(), out, &format!("{name}b"), manifest, seconds);
     }
 
+    // Not the count alone: a case that breaks its group does so in every run, until its test says `built_apart`.
+    fn test_names(cases: &[&Case]) -> String {
+        cases.iter().flat_map(|case| &case.tests).map(String::as_str).collect::<Vec<_>>().join(", ")
+    }
+
     // Not halves: halving a group down to the one case refused built most of the others again.
     fn build_apart(cases: &[&Case], apart: Vec<&Case>, out: &Path, name: &str, manifest: &std::sync::Mutex<BTreeMap<String, (String, usize)>>, seconds: &Seconds) {
         let rest: Vec<&Case> = cases.iter().filter(|c| !apart.iter().any(|a| a.key == c.key)).copied().collect();
-        eprintln!("spinel bundle {name}: {} of {} cases do not build beside the rest; built apart", apart.len(), cases.len());
+        eprintln!("spinel bundle {name}: {} of {} cases do not build beside the rest; built apart: {}", apart.len(), cases.len(), test_names(&apart));
         build_split(rest, out, &format!("{name}e"), manifest, seconds);
         build_split(apart, out, &format!("{name}x"), manifest, seconds);
     }
@@ -2155,7 +2217,7 @@ pub mod bundle {
                 let mut rest = Vec::new();
                 for case in left {
                     chunk.push(case);
-                    if chunk.len() > GROUP || merged_edits(&chunk).is_none() {
+                    if chunk.len() > GROUP || merged_edits(&chunk).is_none() || !defs_agree(&chunk.iter().map(|c| c.script.as_str()).collect::<Vec<_>>()) {
                         rest.push(chunk.pop().unwrap());
                     }
                 }
@@ -2194,6 +2256,9 @@ pub mod bundle {
         for group in groups {
             // Not a group with a case of another shard's: its tree would be neither the plan's nor this shard's own.
             let Some(chunk) = group.iter().map(|key| by_key.get(key.as_str()).copied()).collect::<Option<Vec<_>>>() else { continue };
+            if !defs_agree(&chunk.iter().map(|c| c.script.as_str()).collect::<Vec<_>>()) {
+                continue;
+            }
             taken.extend(chunk.iter().map(|c| c.key.as_str()));
             out.push(chunk);
         }

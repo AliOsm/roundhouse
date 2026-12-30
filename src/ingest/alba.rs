@@ -408,7 +408,7 @@ fn validate_resource_graph(
                 return Err(fail("reopened resource"));
             }
             let class = classes[0];
-            if class.is_module || !class.methods.is_empty() || !class.constants.is_empty() {
+            if class.is_module || class.has_methods() || class.has_constants() {
                 return Err(fail("custom resource methods or constants are unsupported"));
             }
             if !resources.contains(current) {
@@ -549,11 +549,11 @@ fn synthesize_methods(class: &mut LibraryClass, fields: &[Field], span: Span) ->
         expr.span = span;
         expr.node.for_each_child_mut(&mut |child| mark(child, span));
     }
-    for method in &mut parsed[0].methods {
+    for method in parsed[0].methods_mut() {
         mark(&mut method.body, span);
         method.name_span = span;
     }
-    class.methods.append(&mut parsed.remove(0).methods);
+    class.add_methods(parsed.remove(0).take_methods());
     class.origin = Some(LibraryClassOrigin::AlbaResource {
         declaration_span: span,
     });

@@ -2,6 +2,7 @@
 """Whether a candidate Spinel may replace the pinned one (.github/spinel-revision)."""
 
 import argparse
+import datetime as dt
 import json
 import os
 import re
@@ -233,6 +234,12 @@ def work_most(candidate, baseline):
     return ", ".join(f"{step} +{giga(delta)}" for delta, step in grown if delta > 0)
 
 
+def work_units(directory):
+    path = Path(directory) / "work.json"
+    work = json.loads(path.read_text()) if path.is_file() else {}
+    return (work.get("candidate") or {}).get("units") or None
+
+
 def work_grew(directory):
     path = Path(directory) / "work.json"
     work = json.loads(path.read_text()) if path.is_file() else {}
@@ -282,24 +289,60 @@ def read_campfire(directory):
         text = path.read_text().strip() if path.is_file() else ""
         return int(text) if text.lstrip("-").isdigit() else None
 
+    def seconds(name):
+        path = directory / f"{name}.seconds"
+        text = path.read_text().strip() if path.is_file() else ""
+        return int(text) if text.isdigit() else None
+
     built = {}
     for revision in REVISIONS:
         code = status(revision)
         # Not a failure: timeout(1) ends a build at its limit with 124, or 137 once it has to kill it, and a build that was stopped has not said whether it builds.
         stopped = code in (124, 137)
         built[revision] = None if code is None else {"ok": code == 0, "stopped": stopped, "said": "" if code == 0 else "stopped at the build's limit" if stopped else said(directory / f"{revision}.log")}
+    for revision in REVISIONS:
+        if built[revision] is not None:
+            built[revision]["seconds"] = seconds(revision)
     emitted = status("emit")
     return {"emitted": None if emitted is None else emitted == 0, "emit_said": "" if emitted in (None, 0) else said(directory / "emit.log"), **built}
+
+
+def campfire_seconds(directory):
+    path = Path(directory) / "campfire.json"
+    candidate = (json.loads(path.read_text()) if path.is_file() else {}).get("candidate") or {}
+    return candidate.get("seconds") if candidate.get("ok") else None
 
 
 def campfire_verdict(directory):
     return campfire_judged(directory)[:2]
 
 
-def campfire_judged(directory):
+def campfire_ended(logs):
+    path = Path(logs) / "campfire-job.json" if logs else None
+    try:
+        job = json.loads(path.read_text()) if path and path.is_file() and path.read_text().strip() else None
+    except ValueError:
+        job = None
+    if not isinstance(job, dict) or not job.get("conclusion"):
+        return ""
+    step = next((item for item in job.get("steps") or [] if item.get("conclusion") not in ("success", "skipped", None)), None)
+    took = ""
+    if step and step.get("started_at") and step.get("completed_at"):
+        began, ended = (dt.datetime.fromisoformat(step[key].replace("Z", "+00:00")) for key in ("started_at", "completed_at"))
+        took = f" after {round((ended - began).total_seconds() / 60)} min"
+    log = Path(logs) / "campfire.log"
+    # Not said(): that reads what a compiler says of a test, and a runner that is shut down says it in the job's own error line.
+    lines = [line.split("##[error]", 1)[1].strip() for line in log.read_text(errors="replace").splitlines() if "##[error]" in line] if log.is_file() else []
+    where = f" in \"{step['name']}\"" if step and step.get("name") else ""
+    return f"its job ended as {job['conclusion']}{where}{took}" + (f": {lines[0][:200]}" if lines else "")
+
+
+def campfire_judged(directory, logs=None):
     path = Path(directory) / "campfire.json"
     if not path.is_file():
-        return "undetermined", "Campfire's build: no result", False
+        # Not the bare "no result": a runner shut down 48 minutes into the build left no artifact, and the issue did not say the job had died (2026-12-29).
+        ended = campfire_ended(logs)
+        return "undetermined", "Campfire's build: no result" + (f", {ended}" if ended else ""), False
     built = json.loads(path.read_text())
     if built.get("emitted") is None:
         return "undetermined", "Campfire's build: the emit left no result", False
@@ -329,11 +372,15 @@ def verdict(directory, shards, lanes, candidate, baseline, campfire=False, logs=
         found["items"].append({"key": "work", "heading": key, "line": ""})
     # Not in every verdict: a roll before this job existed, and the tests of the rest, have no Campfire build to read.
     if campfire:
-        key, note, changed = campfire_judged(directory)
+        # Not only pass or fail: Campfire's compile grew by half between two candidates that both built it, and nothing said so.
+        took = campfire_seconds(directory)
+        if took:
+            work_line = f"{work_line} Campfire built in {round(took / 60)} min on the candidate.".strip()
+        key, note, changed = campfire_judged(directory, logs)
         if key:
             found[key].append(note)
-            stopped = "stopped at the build's limit" in note
-            found["items"].append({"key": "campfire", "heading": key, "line": "" if key != "regressions" or stopped else note.removeprefix("Campfire's build: ")})
+            # Not without a sentence where the build was stopped: the issue went on quoting a refusal that was fixed, under a build its limit had stopped (2026-12-29).
+            found["items"].append({"key": "campfire", "heading": key, "line": "" if key != "regressions" else note.removeprefix("Campfire's build: ")})
         if changed:
             found["changed"].append(note)
     for lane, result in lanes:
@@ -355,7 +402,7 @@ def verdict(directory, shards, lanes, candidate, baseline, campfire=False, logs=
     for key, heading in HEADINGS.items():
         if found[key]:
             lines += ["", f"### {heading}", "", *(f"- {item}" for item in found[key])]
-    return {"advance": advance, "candidate": candidate, "baseline": baseline, "work": work_line, "grew": work_grew(directory), **found}, "\n".join(lines) + "\n"
+    return {"advance": advance, "candidate": candidate, "baseline": baseline, "work": work_line, "grew": work_grew(directory), "units": work_units(directory), **found}, "\n".join(lines) + "\n"
 
 
 STARTS = re.compile(r"<!-- spinel-roll-starts: (.*?) -->", re.S)
@@ -386,8 +433,15 @@ def read_starts(body, baseline):
             for key, kept in (state.get("starts") or {}).items()
         }
     except (IndexError, TypeError, ValueError):
-        return {"pin": baseline, "whole": baseline, "unknown": {}, "starts": {}}
-    return {"pin": baseline, "whole": state.get("whole") or baseline, "unknown": unknown, "starts": starts}
+        return {"pin": baseline, "whole": baseline, "unknown": {}, "starts": {}, "light": None, "last": None}
+    return {"pin": baseline, "whole": state.get("whole") or baseline, "unknown": unknown, "starts": starts, **{key: counted(state.get(key)) for key in ("light", "last")}}
+
+
+def counted(kept):
+    # (units, the candidate they were counted on), or nothing where the issue holds something else
+    if isinstance(kept, list) and len(kept) == 2 and isinstance(kept[0], int) and kept[0] > 0 and isinstance(kept[1], str):
+        return {"units": kept[0], "at": kept[1]}
+    return None
 
 
 def kept_starts(state):
@@ -412,7 +466,8 @@ def kept_starts(state):
             "starts": {key: [[at(e["good"]), at(e["bad"]), at_line(e["line"]), at(e["seen"])] for e in entries] for key, entries in starts.items()},
             "unknown": {key: at(good) for key, good in unknown.items()},
         }
-        return json.dumps({"pin": state["pin"], "whole": state["whole"], "words": words, **kept}, separators=(",", ":")).replace("-->", "--\\u003e")
+        work = {key: [state[key]["units"], state[key]["at"]] for key in ("light", "last") if state.get(key)}
+        return json.dumps({"pin": state["pin"], "whole": state["whole"], "words": words, **kept, **work}, separators=(",", ":")).replace("-->", "--\\u003e")
 
     for unknown, starts in ((state["unknown"], state["starts"]), ({}, state["starts"]), ({}, {})):
         text = written(unknown, starts)
@@ -459,7 +514,12 @@ def next_starts(state, result):
         for key, good in state["unknown"].items():
             if key not in named:
                 unknown[key] = good
-    return {"pin": state["pin"], "whole": state["whole"] if gap else candidate, "unknown": unknown, "starts": starts}
+    # Not the roll before alone: four rolls of 1 to 4% each were 11% together, and none of them was a step worth a line.
+    units, light = result.get("units"), state.get("light")
+    last = {"units": units, "at": candidate} if units else None
+    if last and (not light or units < light["units"]):
+        light = last
+    return {"pin": state["pin"], "whole": state["whole"] if gap else candidate, "unknown": unknown, "starts": starts, "light": light, "last": last}
 
 
 def spinel_commits(good, bad):
@@ -501,6 +561,17 @@ def starts_report(state, commits=spinel_commits):
             more = [f"- and {len(listed) - SHOWN_COMMITS} more"] if len(listed) > SHOWN_COMMITS else []
             shown = [f"- `{sha}` {subject}" for sha, _, subject in (line.partition(" ") for line in listed[:SHOWN_COMMITS])]
             lines += ["", f"<details><summary>{len(listed)} commits</summary>", "", *shown, *more, "", "</details>"]
+    light, last = state.get("light"), state.get("last")
+    if light and last and last["at"] != light["at"] and last["units"] / light["units"] >= WORK_NOTICE:
+        # Not held by it: the pin holds from a tenth over the pinned revision, and this candidate may still be under that.
+        lines += [
+            "",
+            "### Compile work since the lightest candidate",
+            "",
+            f"Compiling real-blog takes {giga(last['units'])} units on this candidate, {(last['units'] / light['units'] - 1) * 100:.1f}% more than on "
+            f"`{light['at'][:10]}` ({giga(light['units'])}), the lightest this pin has been rolled against: "
+            f"[the commits between the two](https://github.com/matz/spinel/compare/{light['at']}...{last['at']}).",
+        ]
     # Not a file of the run: the next roll is another run, and the issue is what it can read.
     return "\n".join([*lines, "", f"<!-- spinel-roll-starts: {kept_starts(state)} -->", ""])
 

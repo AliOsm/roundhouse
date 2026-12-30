@@ -11,10 +11,13 @@
 //! emitted on every target, and most have no request type for it to name.
 //!
 //! Left as written, and refused by `analyze::diagnostics`: the `url_for`
-//! options form (`current_page?(controller: …)`), `check_parameters:` and
-//! `method:`. A splat or forwarded arguments are left too, as is a call in
-//! an `app/helpers` module (only views are rewritten). A call the app's own
+//! options form (`current_page?(controller: …)`) and
+//! `method:`. A splat or forwarded arguments are left too. A call the app's own
 //! `current_page?` answers (`ingest::helper_overrides`) is neither.
+//!
+//! A call in an `app/helpers` module, which no view hands its request, and one
+//! with `check_parameters:` run `ActionView::ViewHelpers.current_page?`
+//! (`view_helpers_ext.rb`), which reads the request being answered.
 
 use crate::App;
 use crate::expr::{Expr, ExprNode};
@@ -36,16 +39,14 @@ pub(crate) fn for_each_view_context_body(app: &App, f: &mut impl FnMut(&Expr)) {
         return;
     }
     for lc in app.library_classes.iter().filter(|lc| app.helper_modules.contains(&lc.name)) {
-        for method in &lc.methods {
+        for method in lc.methods() {
             f(&method.body);
         }
     }
 }
 
 pub(super) fn lower_current_page(app: &mut App) {
-    // Views only: in an `app/helpers` module the runtime's
-    // `ActionView::ViewHelpers` is not a constant analysis resolves, so a
-    // helper's `current_page?` is left as written and refused.
+    // Not a helper module's: analysis resolves no `ActionView::ViewHelpers` there, and the emit qualifies the bare call.
     for view in &mut app.views {
         rewrite(&mut view.body);
     }
@@ -65,13 +66,48 @@ pub(crate) fn rewritten_calls(app: &App) -> Vec<(crate::span::Span, bool)> {
         {
             out.push((e.span, unreachable));
         }
+        if here_call(e).is_some() {
+            out.push((e.span, unreachable));
+        }
         e.node.for_each_child(&mut |c| visit(c, unreachable, out));
     }
     let mut out = Vec::new();
     for view in &app.views {
         visit(&view.body, app.unreachable_views.contains(&view.name), &mut out);
     }
+    for lc in app.library_classes.iter().filter(|lc| app.helper_modules.contains(&lc.name)) {
+        lc.methods().for_each(|method| visit(&method.body, false, &mut out));
+    }
     out
+}
+
+/// The path of a bare `current_page?(path)` or `current_page?(path, check_parameters: …)` that Action View answers.
+pub(crate) fn here_call(e: &Expr) -> Option<&Expr> {
+    let ExprNode::Send { recv: None, method, args, block: None, .. } = &*e.node else { return None };
+    if method.as_str() != "current_page?" || e.decisions & crate::expr::APP_HELPER_CALL != 0 {
+        return None;
+    }
+    let only_parameters = |options: &Expr| matches!(&*options.node, ExprNode::Hash { entries, kwargs: true }
+        if entries.iter().all(|(k, _)| matches!(&*k.node, ExprNode::Lit { value: crate::expr::Literal::Sym { value } } if value.as_str() == "check_parameters")));
+    let path = match args.as_slice() {
+        [path] => path,
+        [path, options] if only_parameters(options) => path,
+        _ => return None,
+    };
+    (!opaque(path)).then_some(path)
+}
+
+/// A splat or forwarded arguments may be anything, the options form included.
+fn opaque(path: &Expr) -> bool {
+    matches!(
+        &*path.node,
+        ExprNode::Splat { .. }
+            | ExprNode::KeywordSplat { .. }
+            | ExprNode::ForwardArgs
+            | ExprNode::ForwardKeywords
+            | ExprNode::ForwardKeywordsWithPairs { .. }
+            | ExprNode::Hash { .. }
+    )
 }
 
 fn rewrite(e: &mut Expr) {
@@ -82,21 +118,9 @@ fn rewrite(e: &mut Expr) {
 }
 
 fn as_path_check(e: &Expr) -> Option<Expr> {
-    let ExprNode::Send { recv: None, method, args, block: None, .. } = &*e.node else { return None };
-    if method.as_str() != "current_page?" || e.decisions & crate::expr::APP_HELPER_CALL != 0 {
-        return None;
-    }
-    let [path] = args.as_slice() else { return None };
-    // A splat or forwarded arguments may be anything, the options form included.
-    let opaque = matches!(
-        &*path.node,
-        ExprNode::Splat { .. }
-            | ExprNode::KeywordSplat { .. }
-            | ExprNode::ForwardArgs
-            | ExprNode::ForwardKeywords
-            | ExprNode::ForwardKeywordsWithPairs { .. }
-    );
-    if opaque || matches!(&*path.node, ExprNode::Hash { .. }) {
+    let path = here_call(e)?;
+    let ExprNode::Send { args, .. } = &*e.node else { return None };
+    if args.len() > 1 {
         return None;
     }
     let span = e.span;

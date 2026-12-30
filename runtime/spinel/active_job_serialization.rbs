@@ -63,6 +63,7 @@ module ActiveJob
 
   module Payload
     def self.build: (String job_class, String queue_name, String arguments_json) -> String
+    def self.placed: (Float at, String queue, String json) -> String
     def self.build_at: (String job_class, String queue_name, Float at, String arguments_json) -> String
   end
 end
@@ -79,6 +80,8 @@ module ActiveJob
     attr_accessor provider_job_id: untyped
     attr_accessor successfully_enqueued: bool?
     attr_accessor enqueue_error: ActiveJob::EnqueueError?
+    def arguments: () -> Array[untyped]
+    def take_payload: (Hash[String, untyped]? job_data, Array[untyped] own) -> nil
     def successfully_enqueued?: () -> bool
     def set: (?Hash[Symbol, untyped] options) -> self
     def concurrency_key: () -> nil

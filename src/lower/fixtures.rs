@@ -12,9 +12,11 @@
 //! plus a thread-local id map; Python might use sqlite3 directly;
 //! Crystal might emit DB.exec. That's per-target.
 
+use super::clock_columns;
 use crate::dialect::{Association, Fixture, FixtureFileBlob, FixtureValue, Model};
 use crate::expr::Expr;
 use crate::ident::{ClassId, Symbol};
+use crate::schema::ColumnType;
 use crate::ty::Ty;
 use crate::App;
 
@@ -216,6 +218,22 @@ fn resolve_field_inner(
 ) -> Option<Vec<LoweredFixtureField>> {
     let model = model?;
 
+    let col_type = app.schema.tables.get(&model.table.0).and_then(|t| t.columns.iter().find(|c| c.name == *key)).map(|c| &c.col_type);
+    let clock = matches!(col_type, Some(ColumnType::Time | ColumnType::Clock));
+    if clock && let Some(raw) = value.as_scalar().and_then(clock_columns::stored_text) {
+        return Some(vec![LoweredFixtureField { column: key.clone(), value: LoweredFixtureValue::Literal { ty: Ty::Str, raw } }]);
+    }
+    if matches!(col_type, Some(ColumnType::Clock)) {
+        let written = match value {
+            FixtureValue::Scalar(raw) => super::model_to_library::lit_str(raw.clone()),
+            // Not its `inspect`: Rails' YAML reads the quotes off the text again.
+            FixtureValue::Ruby(expr) => match &*expr.node {
+                crate::expr::ExprNode::Send { recv: Some(value), method, args, block: None, .. } if method.as_str() == "inspect" && args.is_empty() => value.clone(),
+                _ => expr.clone(),
+            },
+        };
+        return Some(vec![LoweredFixtureField { column: key.clone(), value: LoweredFixtureValue::Ruby(clock_columns::fixture_text(written)) }]);
+    }
     if let Some(ty) = model.attributes.fields.get(key) {
         return Some(vec![LoweredFixtureField {
             column: key.clone(),

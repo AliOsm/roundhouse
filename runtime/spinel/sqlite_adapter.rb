@@ -164,18 +164,23 @@ module SqliteAdapter
         i += 1
       end
       while Db.step?(stmt)
-        row = {}
-        i = 0
-        while i < ncols
-          row[names[i]] = Db.column_value(stmt, i)
-          i += 1
-        end
-        yield row
+        # Not filled here: Spinel gives a `{}` it sees yielded keys of any kind, and `from_raw` then takes every row boxed.
+        yield read_row(stmt, names, ncols)
       end
     ensure
       Db.finalize(stmt)
     end
     nil
+  end
+
+  def self.read_row(stmt, names, ncols)
+    row = {}
+    i = 0
+    while i < ncols
+      row[names[i]] = Db.column_value(stmt, i)
+      i += 1
+    end
+    row
   end
 
   def self.select_rows(sql)

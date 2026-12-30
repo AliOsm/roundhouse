@@ -52,6 +52,40 @@ struct CreationModel {
     deferred_hook: bool,
 }
 
+fn hook_flags(app: &App, model: &crate::dialect::Model) -> (bool, bool, bool) {
+    let initialization_hook = std::iter::successors(Some(model), |model| {
+        model.parent.as_ref().and_then(|parent| app.models.iter().find(|m| &m.name == parent))
+    }).take(app.models.len()).any(|model| model.body.iter().any(|item| match item {
+        crate::dialect::ModelBodyItem::Method { method, .. } =>
+            method.receiver == crate::dialect::MethodReceiver::Instance
+                && matches!(method.name.as_str(), "initialize" | "after_initialize"),
+        crate::dialect::ModelBodyItem::Callback { callback, .. } =>
+            callback.hook == crate::dialect::CallbackHook::AfterInitialize,
+        crate::dialect::ModelBodyItem::Unknown { expr, .. } => matches!(&*expr.node,
+            ExprNode::Send { recv: None, method, .. } if method.as_str() == "after_initialize"),
+        _ => false,
+    }));
+    let own_hook = crate::lower::model_to_library::schema::model_declares_after_initialize(model);
+    let defines = |model: &crate::dialect::Model, name: &str| model.body.iter().any(|item| matches!(item,
+        crate::dialect::ModelBodyItem::Method { method, .. }
+            if method.receiver == crate::dialect::MethodReceiver::Instance && method.name.as_str() == name));
+    // Not a private or protected `def after_initialize`: the factory calls the hook on the record from the caller's scope, which both refuse.
+    let private_hook = model.body.iter().any(|item| matches!(item,
+        crate::dialect::ModelBodyItem::Method { method, .. }
+            if method.receiver == crate::dialect::MethodReceiver::Instance && method.name.as_str() == "after_initialize"
+                && method.visibility != crate::dialect::MethodVisibility::Public));
+    let other_hook = defines(model, "initialize") || private_hook
+        || std::iter::successors(model.parent.as_ref().and_then(|p| app.models.iter().find(|m| &m.name == p)), |model| {
+            model.parent.as_ref().and_then(|parent| app.models.iter().find(|m| &m.name == parent))
+        }).take(app.models.len()).any(|ancestor| defines(ancestor, "initialize")
+            || crate::lower::model_to_library::schema::model_declares_after_initialize(ancestor));
+    (initialization_hook, other_hook, own_hook)
+}
+
+pub(crate) fn deferring_models(app: &App) -> crate::det::HashSet<ClassId> {
+    app.models.iter().filter(|model| matches!(hook_flags(app, model), (_, false, true))).map(|model| model.name.clone()).collect()
+}
+
 pub fn apply_first_or_create_lowering(app: &mut App) -> Vec<crate::diagnostic::Diagnostic> {
     let models = app.models.iter().map(|model| {
         let primary_key = model.primary_key.clone().unwrap_or_else(|| Symbol::from("id"));
@@ -72,32 +106,7 @@ pub fn apply_first_or_create_lowering(app: &mut App) -> Vec<crate::diagnostic::D
             crate::dialect::ModelBodyItem::Unknown { expr, .. }
                 if matches!(&*expr.node, ExprNode::Send { recv: None, method, block: None, .. }
                     if method.as_str() == "after_initialize")));
-        let initialization_hook = std::iter::successors(Some(model), |model| {
-            model.parent.as_ref().and_then(|parent| app.models.iter().find(|m| &m.name == parent))
-        }).take(app.models.len()).any(|model| model.body.iter().any(|item| match item {
-            crate::dialect::ModelBodyItem::Method { method, .. } =>
-                method.receiver == crate::dialect::MethodReceiver::Instance
-                    && matches!(method.name.as_str(), "initialize" | "after_initialize"),
-            crate::dialect::ModelBodyItem::Callback { callback, .. } =>
-                callback.hook == crate::dialect::CallbackHook::AfterInitialize,
-            crate::dialect::ModelBodyItem::Unknown { expr, .. } => matches!(&*expr.node,
-                ExprNode::Send { recv: None, method, .. } if method.as_str() == "after_initialize"),
-            _ => false,
-        }));
-        let own_hook = crate::lower::model_to_library::schema::model_declares_after_initialize(model);
-        let defines = |model: &crate::dialect::Model, name: &str| model.body.iter().any(|item| matches!(item,
-            crate::dialect::ModelBodyItem::Method { method, .. }
-                if method.receiver == crate::dialect::MethodReceiver::Instance && method.name.as_str() == name));
-        // Not a private or protected `def after_initialize`: the factory calls the hook on the record from the caller's scope, which both refuse.
-        let private_hook = model.body.iter().any(|item| matches!(item,
-            crate::dialect::ModelBodyItem::Method { method, .. }
-                if method.receiver == crate::dialect::MethodReceiver::Instance && method.name.as_str() == "after_initialize"
-                    && method.visibility != crate::dialect::MethodVisibility::Public));
-        let other_hook = defines(model, "initialize") || private_hook
-            || std::iter::successors(model.parent.as_ref().and_then(|p| app.models.iter().find(|m| &m.name == p)), |model| {
-                model.parent.as_ref().and_then(|parent| app.models.iter().find(|m| &m.name == parent))
-            }).take(app.models.len()).any(|ancestor| defines(ancestor, "initialize")
-                || crate::lower::model_to_library::schema::model_declares_after_initialize(ancestor));
+        let (initialization_hook, other_hook, own_hook) = hook_flags(app, model);
         let lists = model.associations().filter_map(|assoc| match assoc {
             crate::dialect::Association::HasMany { name, foreign_key, through, scope, .. } =>
                 Some((name.clone(), (through.is_none() && scope.is_none()).then(|| foreign_key.clone()))),
@@ -109,7 +118,7 @@ pub fn apply_first_or_create_lowering(app: &mut App) -> Vec<crate::diagnostic::D
         })
     }).collect();
     let mut diagnostics = Vec::new();
-    super::for_each_hook_body(app, &mut |body| {
+    let claim = |body: &mut Expr, diagnostics: &mut Vec<crate::diagnostic::Diagnostic>| {
         // A one-statement method body is not a Seq, so the statement
         // walk below never saw it — lobsters'
         // `def find_or_initialize_domain; @domain = Domain
@@ -119,8 +128,13 @@ pub fn apply_first_or_create_lowering(app: &mut App) -> Vec<crate::diagnostic::D
             *body = Expr::new(stmt.span, ExprNode::Seq { exprs: vec![stmt] });
         }
         rewrite(body, &models);
-        ledger_scoped_creations(body, &models, &mut diagnostics);
-    });
+        ledger_scoped_creations(body, &models, diagnostics);
+    };
+    super::for_each_hook_body(app, &mut |body| claim(body, &mut diagnostics));
+    let mut in_tests = Vec::new();
+    super::for_each_test_body(app, &mut |body| claim(body, &mut in_tests));
+    // A test's own call refuses no app.
+    diagnostics.extend(in_tests.into_iter().map(|d| crate::diagnostic::Diagnostic { severity: crate::diagnostic::Severity::Warning, ..d }));
     diagnostics
 }
 

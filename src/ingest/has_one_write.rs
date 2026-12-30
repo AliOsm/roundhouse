@@ -69,7 +69,7 @@ pub(super) fn assigned_names(app: &App) -> BTreeSet<String> {
         controller.class_methods().for_each(|m| walk(&m.body, &mut out));
     }
     for lc in &app.library_classes {
-        lc.methods.iter().for_each(|m| walk(&m.body, &mut out));
+        lc.methods().for_each(|m| walk(&m.body, &mut out));
     }
     for view in &app.views {
         walk(&view.body, &mut out);
@@ -109,7 +109,7 @@ fn attribute_names(app: &App) -> BTreeSet<String> {
     if names.is_empty() {
         return out;
     }
-    let methods = app.models.iter().flat_map(|m| m.methods()).chain(app.library_classes.iter().flat_map(|lc| &lc.methods));
+    let methods = app.models.iter().flat_map(|m| m.methods()).chain(app.library_classes.iter().flat_map(|lc| lc.methods()));
     methods.for_each(|m| walk(&m.body, &names, &mut out));
     for controller in &app.controllers {
         controller.actions().for_each(|a| walk(&a.body, &names, &mut out));

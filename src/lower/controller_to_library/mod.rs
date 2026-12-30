@@ -24,7 +24,7 @@
 //! top by transforming each action's `body` Expr before it's hung off
 //! the synthesized `MethodDef`.
 
-mod broadcasts;
+pub(crate) mod broadcasts;
 mod inertia;
 mod process_action;
 pub mod params;
@@ -523,7 +523,7 @@ pub(crate) fn lower_controllers_with_arel_views_assocs_routes_and_relation_slots
     crate::timings::phase("lower: controllers jbuilder sigs", || {
         for lc in crate::lower::jbuilder_signature_classes(views, &app_stub) {
         let info = classes.entry(lc.name.clone()).or_default();
-        for m in &lc.methods {
+        for m in lc.methods() {
             if let Some(sig) = &m.signature {
                 if matches!(m.receiver, MethodReceiver::Class) {
                     info.class_methods.insert(m.name.clone(), sig.clone());
@@ -540,7 +540,7 @@ pub(crate) fn lower_controllers_with_arel_views_assocs_routes_and_relation_slots
         if last != raw {
             let alias_id = ClassId(Symbol::from(last));
             let entry = classes.entry(alias_id).or_default();
-            for m in &lc.methods {
+            for m in lc.methods() {
                 if let Some(sig) = &m.signature {
                     if matches!(m.receiver, MethodReceiver::Class) {
                         entry.class_methods.insert(m.name.clone(), sig.clone());
@@ -668,6 +668,7 @@ pub(crate) fn lower_controllers_with_arel_views_assocs_routes_and_relation_slots
                 &mut method.body,
                 views_module_name(controller).as_deref(),
                 &partials,
+                models.first().map_or(&[], |m| m.suppressed_broadcasts.as_slice()),
             );
             let refined_across_methods = refined_result_methods.contains(&method.name);
             if let Some(schema) = schema {
@@ -715,17 +716,11 @@ pub(crate) fn lower_controllers_with_arel_views_assocs_routes_and_relation_slots
         let mut lc = LibraryClass {
             parent: controller.parent.clone(),
             parent_span: controller.parent_span,
-            methods,
-            constants: collect_class_constants(controller),
-            ran: {
-                let mut ran = class_variables(controller);
-                ran.take_calls(collect_delegate_calls(controller));
-                ran
-            },
+            ran: class_statements(controller),
             ..LibraryClass::new(controller.name.clone())
-        };
+        }.with_methods(methods);
         let forwarders = crate::ingest::delegate::expand_delegates_in_class(&mut lc);
-        lc.methods.extend(forwarders);
+        lc.add_methods(forwarders);
         out.push(lc);
     }
     // Type-check synthesized Params class method bodies with a per-class
@@ -753,7 +748,7 @@ pub(crate) fn lower_controllers_with_arel_views_assocs_routes_and_relation_slots
             );
             params_ivars.insert(self::params::multiparameter_unsupported_field(), Ty::Bool);
         }
-        for method in &mut params_lc.methods {
+        for method in params_lc.methods_mut() {
             crate::lower::typing::type_method_body(method, &classes, &params_ivars);
         }
     }
@@ -797,70 +792,60 @@ pub fn lower_controller_to_library_class(controller: &Controller) -> LibraryClas
     let mut lc = LibraryClass {
         parent: controller.parent.clone(),
         parent_span: controller.parent_span,
-        methods,
-        constants: collect_class_constants(controller),
-        ran: {
-            let mut ran = class_variables(controller);
-            ran.take_calls(collect_delegate_calls(controller));
-            ran
-        },
+        ran: class_statements(controller),
         ..LibraryClass::new(controller.name.clone())
-    };
+    }.with_methods(methods);
     let forwarders = crate::ingest::delegate::expand_delegates_in_class(&mut lc);
-    lc.methods.extend(forwarders);
+    lc.add_methods(forwarders);
     lc
 }
 
-fn class_variables(controller: &Controller) -> crate::class_body::ClassBody {
+/// What the controller's body runs, in its order: its writes to the class
+/// object's variables, its constants and its `delegate`s.
+fn class_statements(controller: &Controller) -> crate::class_body::ClassBody {
     let mut ran = crate::class_body::ClassBody::default();
     for item in &controller.body {
-        if let ControllerBodyItem::ClassIvarInit { expr, .. } = item {
-            ran.take(expr.clone());
+        match item {
+            ControllerBodyItem::ClassIvarInit { expr, .. } => ran.take(expr.clone()),
+            ControllerBodyItem::Unknown { expr, .. } if is_delegate_call(expr) => ran.add_call(expr.clone()),
+            ControllerBodyItem::Unknown { expr, .. } => {
+                if let Some((name, value)) = class_constant(expr) {
+                    ran.add_constant(name, value);
+                }
+            }
+            _ => {}
         }
     }
     ran
 }
 
-/// Collect class-level constant definitions (`NAME = <expr>`) from a
-/// controller body. They ride in as `Unknown` items wrapping an `Assign`
+/// The class-level constant `expr`, an item of a controller body, defines
+/// (`NAME = <expr>`). They ride in as `Unknown` items wrapping an `Assign`
 /// to a single-segment `Const` lvalue; everything else (filters,
 /// `caches_page`, …) stays dropped. Carried onto the `LibraryClass` so
 /// refs like `ApplicationController::TAG_FILTER_COOKIE` resolve.
-fn collect_class_constants(controller: &Controller) -> Vec<(Symbol, Expr)> {
-    let mut out = Vec::new();
-    for item in &controller.body {
-        let ControllerBodyItem::Unknown { expr, .. } = item else { continue };
-        if let ExprNode::Assign {
-            target: crate::expr::LValue::Const { path },
-            value,
-        } = &*expr.node
+fn class_constant(expr: &Expr) -> Option<(Symbol, Expr)> {
+    let ExprNode::Assign { target: crate::expr::LValue::Const { path }, value } = &*expr.node else { return None };
+    let [name] = path.as_slice() else { return None };
+    // A proc constant that reads INSTANCE state is a filter
+    // condition Rails `instance_exec`s on the controller
+    // (upstream lobsters' `CACHE_PAGE = proc { @user.blank? && …
+    // && clear_session_cookie? }` for `caches_page … if:
+    // CACHE_PAGE`). Its consumers are the dropped class-body
+    // calls, and as a class constant the body reads state from no
+    // instance — spinel refuses it. Dropped with them. A body
+    // that reads none (the bench copy's `proc { false }`, after
+    // `bool_fold`) is an ordinary constant and stays.
+    let instance_proc = match &*value.node {
+        ExprNode::Lambda { body, .. } => reads_instance_state(body),
+        ExprNode::Send { recv: None, method, args, block: Some(b), .. }
+            if args.is_empty() && matches!(method.as_str(), "proc" | "lambda") =>
         {
-            // A proc constant that reads INSTANCE state is a filter
-            // condition Rails `instance_exec`s on the controller
-            // (upstream lobsters' `CACHE_PAGE = proc { @user.blank? && …
-            // && clear_session_cookie? }` for `caches_page … if:
-            // CACHE_PAGE`). Its consumers are the dropped class-body
-            // calls, and as a class constant the body reads state from no
-            // instance — spinel refuses it. Dropped with them. A body
-            // that reads none (the bench copy's `proc { false }`, after
-            // `bool_fold`) is an ordinary constant and stays.
-            let instance_proc = match &*value.node {
-                ExprNode::Lambda { body, .. } => reads_instance_state(body),
-                ExprNode::Send { recv: None, method, args, block: Some(b), .. }
-                    if args.is_empty() && matches!(method.as_str(), "proc" | "lambda") =>
-                {
-                    reads_instance_state(b)
-                }
-                _ => false,
-            };
-            if let [name] = path.as_slice() {
-                if !instance_proc {
-                    out.push((name.clone(), value.clone()));
-                }
-            }
+            reads_instance_state(b)
         }
-    }
-    out
+        _ => false,
+    };
+    (!instance_proc).then(|| (name.clone(), value.clone()))
 }
 
 /// `delegate :a, :b, to: :assoc` calls from a controller body, as
@@ -877,12 +862,15 @@ fn collect_delegate_calls(controller: &Controller) -> Vec<Expr> {
     let mut out = Vec::new();
     for item in &controller.body {
         let ControllerBodyItem::Unknown { expr, .. } = item else { continue };
-        let ExprNode::Send { recv: None, method, .. } = &*expr.node else { continue };
-        if method.as_str() == "delegate" {
+        if is_delegate_call(expr) {
             out.push(expr.clone());
         }
     }
     out
+}
+
+fn is_delegate_call(expr: &Expr) -> bool {
+    matches!(&*expr.node, ExprNode::Send { recv: None, method, .. } if method.as_str() == "delegate")
 }
 
 /// Pure, side-effect-free extraction of instance method names that `delegate`
@@ -1253,22 +1241,13 @@ fn subclass_template_hooks(
                 // inheritor's own context — the rewrite's string-valued
                 // arm hands back the bare `Views::…` call.
                 let span = Span::synthetic();
-                let mut args = vec![Expr::new(
-                    span,
-                    ExprNode::Lit { value: Literal::Sym { value: Symbol::from(template.as_str()) } },
-                )];
+                let sym = |name: &str| Expr::new(span, ExprNode::Lit { value: Literal::Sym { value: Symbol::from(name) } });
+                // The `render` around it gives the layout.
+                let mut entries = vec![(sym("layout"), Expr::new(span, ExprNode::Lit { value: Literal::Bool { value: false } }))];
                 if let Some(f) = &format {
-                    args.push(Expr::new(
-                        span,
-                        ExprNode::Hash {
-                            entries: vec![(
-                                Expr::new(span, ExprNode::Lit { value: Literal::Sym { value: Symbol::from("format") } }),
-                                Expr::new(span, ExprNode::Lit { value: Literal::Sym { value: Symbol::from(f.as_str()) } }),
-                            )],
-                            kwargs: true,
-                        },
-                    ));
+                    entries.push((sym("format"), sym(f.as_str())));
                 }
+                let args = vec![sym(template.as_str()), Expr::new(span, ExprNode::Hash { entries, kwargs: true })];
                 let render = Expr::new(
                     span,
                     ExprNode::Send {
@@ -2174,20 +2153,17 @@ fn build_methods(
     // Specialize `controller_name` / `controller_path` as string
     // literals so Base does not need `self.class.to_s` reflection or
     // an ActiveSupport char-walk that several AOT string emits cannot
-    // host yet. Upsert (retain + push) so a source-defined method of
-    // the same name cannot leave a duplicate MethodDef.
-    upsert_controller_string_method(
-        &mut methods,
-        controller,
-        "controller_name",
-        &crate::analyze::controller_name_of(&controller.name),
-    );
-    upsert_controller_string_method(
-        &mut methods,
-        controller,
-        "controller_path",
-        &crate::analyze::controller_view_prefix(&controller.name),
-    );
+    // host yet.
+    // Not over the app's own (`def controller_name = params[:controller].camelize`), nor below one it inherits.
+    for (name, value) in [
+        ("controller_name", crate::analyze::controller_name_of(&controller.name)),
+        ("controller_path", crate::analyze::controller_view_prefix(&controller.name)),
+    ] {
+        let own = |c: &Controller| c.actions().any(|a| a.name.as_str() == name);
+        if !own(controller) && !ancestor_chain(controller, all_controllers).into_iter().any(own) {
+            methods.push(synthesize_controller_string_method(controller, name, &value));
+        }
+    }
 
     methods
 }
@@ -2247,18 +2223,6 @@ fn controller_json_escape(controller: &Controller, all: &[Controller]) -> Result
         return Err(controller_provenance_span(controller).unwrap_or_default());
     }
     Ok(predicate.or(getter).or(assigned))
-}
-
-/// Replace any prior def of `name`, then push the AOT string-literal
-/// override — duplicate MethodDefs break several emitters.
-fn upsert_controller_string_method(
-    methods: &mut Vec<MethodDef>,
-    controller: &Controller,
-    name: &str,
-    value: &str,
-) {
-    methods.retain(|m| m.name.as_str() != name);
-    methods.push(synthesize_controller_string_method(controller, name, value));
 }
 
 /// A real span in this controller's source file — same provenance rule
@@ -3297,6 +3261,13 @@ fn formats_only_render_template(
     Some(first.name.clone())
 }
 
+/// The routed action's name under a controller's own `action_name` (`lower::params_permit`).
+fn reads_ivar(body: &Expr, name: &Symbol) -> bool {
+    let mut found = matches!(&*body.node, ExprNode::Ivar { name: n } if n == name);
+    body.node.for_each_child(&mut |c| found = found || reads_ivar(c, name));
+    found
+}
+
 /// Does this body call `name` with no receiver (or on `self`)?
 fn body_calls_method(body: &Expr, name: &Symbol) -> bool {
     let hit = matches!(
@@ -3624,7 +3595,8 @@ fn reads_action_name(
     partials: &PartialMap,
 ) -> bool {
     let action_name = Symbol::from("action_name");
-    let reads = |e: &Expr| body_calls_method(e, &action_name);
+    let overridden = all.iter().any(|c| c.actions().any(|a| a.name == action_name));
+    let reads = |e: &Expr| body_calls_method(e, &action_name) || (overridden && reads_ivar(e, &action_name));
     let mut chain = ancestor_chain(controller, all);
     chain.push(controller);
     // A method that renders a partial passes the request's `action_name` on to it, outside an action too (a helper, an inherited one).
@@ -3805,6 +3777,7 @@ fn answers_within(
         }
         if let ExprNode::Send { recv, method, .. } = &*e.node {
             if method.as_str() == "render_404"
+                || method.as_str() == "render_unsupported_browser"
                 || crate::lower::controller::HTTP_AUTH_CHALLENGES.contains(&method.as_str())
             {
                 *found = true;
@@ -5108,7 +5081,7 @@ fn lower_action_body(
     let with_typed_params =
         self::params::rewrite_to_from_raw(&with_params, params_specs, format_breadth.raises_param_missing);
     let with_typed_params = if format_breadth.raises_param_missing {
-        self::params::read_permitted_locals(self::params::refuse_missing_keys(with_typed_params))
+        self::params::read_permitted_locals(self::params::refuse_missing_keys(with_typed_params), params_privs, params_specs)
     } else {
         with_typed_params
     };

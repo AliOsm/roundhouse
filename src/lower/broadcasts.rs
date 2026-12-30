@@ -177,7 +177,7 @@ pub fn app_broadcasts_live(app: &crate::app::App) -> bool {
     let library_bodies = app
         .library_classes
         .iter()
-        .flat_map(|lc| lc.methods.iter().map(|m| &m.body));
+        .flat_map(|lc| lc.methods().map(|m| &m.body));
     model_bodies.chain(library_bodies).any(is_live_broadcast_call)
 }
 
@@ -234,7 +234,7 @@ fn is_live_broadcast_call(expr: &Expr) -> bool {
                 })
             );
             if names_broadcasts
-                && matches!(method.as_str(), "append" | "prepend" | "replace" | "remove")
+                && matches!(method.as_str(), "append" | "prepend" | "replace" | "update" | "remove" | "record" | "broadcast_raw")
             {
                 return true;
             }
@@ -366,7 +366,7 @@ fn str_expr(value: &str) -> Expr {
     e
 }
 
-fn lambda_value(model: &Model, lambda: &Expr) -> Result<Expr, String> {
+pub(crate) fn lambda_value(model: &Model, lambda: &Expr) -> Result<Expr, String> {
     let ExprNode::Lambda { params, extra_params, rest_param, body, .. } = &*lambda.node else { unreachable!() };
     let ([param], true, None) = (params.as_slice(), extra_params.is_empty(), rest_param) else {
         return Err("its lambda does not take the record alone".to_string());

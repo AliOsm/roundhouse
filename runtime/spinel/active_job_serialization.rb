@@ -463,6 +463,15 @@ module ActiveJob
       build_at(job_class, queue_name, 0.0, arguments_json)
     end
 
+    # Not in `build`: only a job that reads its own payload needs `set`'s queue and time in it.
+    def self.placed(at, queue, json)
+      return json if at <= 0.0 && queue == ""
+      job = JSON.parse(json)
+      job["queue_name"] = queue unless queue == ""
+      job["scheduled_at"] = Time.at(at).utc.iso8601(9) if at > 0.0
+      JSON.generate(job)
+    end
+
     # `build` for a job scheduled at `at` (epoch seconds; 0.0 when it
     # isn't scheduled). Rails writes `scheduled_at.utc.iso8601(9)` from
     # an exact Time; this derives it from the Float epoch, so the digits
@@ -493,6 +502,10 @@ module ActiveJob
   class Base
     attr_accessor :job_id, :queue_name, :priority, :scheduled_at, :enqueued_at, :executions, :arguments_json, :provider_job_id, :successfully_enqueued, :enqueue_error
 
+    def arguments
+      @arguments
+    end
+
     def successfully_enqueued?
       @successfully_enqueued == true
     end
@@ -517,6 +530,18 @@ module ActiveJob
 
     def serialize
       JSON.parse(Payload.of(self))
+    end
+
+    # What `perform` reads of its own job: only a job whose code reads any of it is given its payload (`job_payload::reads_itself`).
+    # Not its arguments read again here: `own` are the ones `perform` gets, a record of an STI subclass among them.
+    def take_payload(job_data, own)
+      return nil if job_data.nil?
+      deserialize(job_data)
+      # Beside the JSON it was read from, which `serialize` writes again.
+      @arguments_taken = true
+      @arguments = own
+      @executions = job_data["executions"].to_i + 1
+      nil
     end
 
     def deserialize(job_data)

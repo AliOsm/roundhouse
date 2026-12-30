@@ -357,10 +357,8 @@ end
         .run_test("test/models/lina_rack_lambda_and_turbo_all_test.rb");
 
     assert!(
-        run.errors.len() == 3
-            && run.errors.iter().filter(|e| e.contains("lambda endpoint")).count() == 2
-            && run.errors.iter().any(|e| e.contains("format.turbo_stream")),
-        "expected only strict-target lambda endpoint + turbo_stream *_all diagnostics, got:\n{}",
+        run.errors.len() == 2 && run.errors.iter().all(|e| e.contains("lambda endpoint")),
+        "expected only strict-target lambda endpoint diagnostics, got:\n{}",
         run.errors.join("\n")
     );
     assert!(

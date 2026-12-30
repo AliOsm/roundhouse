@@ -274,11 +274,11 @@ fn sequel_column_type(ty: &ColumnType) -> (&'static str, &'static str) {
         ColumnType::Boolean => ("TrueClass", ""),
         ColumnType::Date => ("Date", ""),
         ColumnType::DateTime => ("DateTime", ""),
-        ColumnType::Time => ("Time", ""),
+        ColumnType::Time | ColumnType::Clock => ("Time", ""),
         ColumnType::Binary => ("File", ""),
         // No 1:1 Sequel generic type; store as text.
         ColumnType::Json => ("String", ", text: true"),
-        ColumnType::Jsonb => ("String", ", text: true"),
+        ColumnType::Jsonb | ColumnType::Hstore => ("String", ", text: true"),
         ColumnType::Uuid => ("String", ", fixed: true, size: 36"),
         ColumnType::Interval => ("String", ", text: true"),
         ColumnType::Reference { .. } => ("Integer", ""),
@@ -403,26 +403,32 @@ fn model_for(model: &Model, schema: &Schema) -> String {
                         // `:allow_nil` here would claim that match. The
                         // field is named so the drop is visible.
                         ValidationRule::Length { min, max, is, message, allow_nil: _ } => {
-                            let msg = message
-                                .as_ref()
-                                .map(|m| format!(", message: {}", crate::emit::ruby::expr::ruby_str_literal(m)))
-                                .unwrap_or_else(|| custom.clone());
+                            let msg = |count: &u32| {
+                                message
+                                    .as_ref()
+                                    .map(|m| m.replace("%{count}", &count.to_string()))
+                                    .map(|m| format!(", message: {}", crate::emit::ruby::expr::ruby_str_literal(&m)))
+                                    .unwrap_or_else(|| custom.clone())
+                            };
                             if let Some(min) = min {
                                 validate_lines.push(format!(
-                                    "    validates_min_length {min}, :{}{msg}",
-                                    validation.attribute
+                                    "    validates_min_length {min}, :{}{}",
+                                    validation.attribute,
+                                    msg(min)
                                 ));
                             }
                             if let Some(max) = max {
                                 validate_lines.push(format!(
-                                    "    validates_max_length {max}, :{}{msg}",
-                                    validation.attribute
+                                    "    validates_max_length {max}, :{}{}",
+                                    validation.attribute,
+                                    msg(max)
                                 ));
                             }
                             if let Some(is) = is {
                                 validate_lines.push(format!(
-                                    "    validates_exact_length {is}, :{}{msg}",
-                                    validation.attribute
+                                    "    validates_exact_length {is}, :{}{}",
+                                    validation.attribute,
+                                    msg(is)
                                 ));
                             }
                         }
@@ -1594,7 +1600,7 @@ fn unconverted_comment(stmt: &Expr) -> Vec<String> {
 /// wrong.
 const RAILS_VOCABULARY: &[&str] = &[
     // persistence
-    "save", "save!", "update", "update!", "update_attribute", "update_attributes",
+    "save", "save!", "update", "update!", "update_attribute", "update_attribute!", "update_attributes",
     "update_column", "update_columns", "touch", "reload", "becomes", "toggle!",
     "increment!", "decrement!", "destroy_all", "delete_all", "record_timestamps=",
     "valid?", "invalid?", "errors", "full_messages", "transaction",
@@ -2322,7 +2328,7 @@ mod tests {
             .split('/')
             .filter_map(|s| s.strip_prefix(':').map(|p| p.to_string()))
             .collect();
-        FlatRoute { span: crate::span::Span::synthetic(), undrawable: None, request_defaults: Vec::new(),
+        FlatRoute { span: crate::span::Span::synthetic(), undrawable: None, scope_options: Vec::new(), request_defaults: Vec::new(),
             method,
             source_path: path.to_string(),
             path: path.to_string(),

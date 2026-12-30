@@ -41,6 +41,7 @@ pub mod model_associations;
 pub mod persistence;
 pub mod controller_to_library;
 pub mod fixture_to_library;
+pub(crate) mod importmap_tags;
 pub mod importmap_to_library;
 pub mod jbuilder_to_library;
 pub mod library_extras;
@@ -77,6 +78,7 @@ pub mod case_lambda;
 pub mod first_or_create;
 pub mod default_self_recv;
 mod attr_or_assign;
+mod json_or_assign;
 mod system_exception;
 mod case_class_narrow;
 pub(crate) mod reset_counters;
@@ -166,6 +168,8 @@ mod framework_named_actions;
 pub mod dirty_predicate_kwargs;
 pub mod job_test_only;
 pub mod test_cookie_jar;
+mod mutable_attributes;
+mod record_class_calls;
 pub mod sti_scope;
 pub mod composite_key;
 pub mod default_scope;
@@ -181,6 +185,7 @@ pub mod including;
 pub mod enum_symbols;
 pub mod has_json;
 pub mod serialize;
+pub mod clock_columns;
 pub mod column_slot;
 pub mod assoc_loaded;
 pub mod object_extend;
@@ -188,10 +193,13 @@ pub mod nested_def;
 pub mod param_rebind;
 pub mod to_sgid;
 pub mod cable_test_case;
+pub mod view_calls;
 pub mod view_test_case;
 pub mod controller_test_case;
 pub mod current_set;
 pub mod update_writer_check;
+pub(crate) mod nested_hidden_id;
+pub(crate) mod relation_update;
 pub mod uploaded_copy_stream;
 pub mod unscope_check;
 pub mod route_format_suffix;
@@ -213,6 +221,8 @@ pub mod redirect_back;
 mod render_content_type;
 pub mod numeric_unary;
 pub mod tag_builder;
+pub mod turbo_assertions;
+pub mod turbo_stream_forms;
 pub mod view_helper_proxy;
 pub mod kwsplat;
 pub mod arel_sql_order;
@@ -278,6 +288,7 @@ pub mod view_instrumentation;
 pub mod tag_block_passing;
 pub mod lazy_model_state;
 pub mod missing_attribute;
+pub mod readonly_attributes;
 pub mod ractor_shareable;
 pub(crate) mod eager_load;
 pub mod view_to_library;
@@ -401,6 +412,8 @@ const POST_ANALYZE_PASS_ORDER: &[(&str, &[&str])] = &[
     // Before the views and the helper bodies write a link's attributes out.
     ("link_method_option", &["bool_fold"]),
     ("html_attribute_keys", &["bool_fold"]),
+    ("record_class_calls", &["bool_fold"]),
+    ("mutable_attributes", &["bool_fold"]),
     ("association_new", &["bool_fold"]),
     // Before every `errors` rewrite, which match an `errors` send as the receiver.
     ("errors_safe_nav", &["bool_fold"]),
@@ -418,6 +431,7 @@ const POST_ANALYZE_PASS_ORDER: &[(&str, &[&str])] = &[
     ("params_value_reads", &["params_permit"]),
     // Not with `symbolize_keys`: by then `update!(settings: …)`, which says a merge goes into a JSON column, is taken apart.
     ("deep_merge", &["forwarding_keywords", "params_value_reads"]),
+    ("json_or_assign", &[]),
     // Before the fused rewrites, which key on the plain Hash type this pass leaves on an indifferent hash.
     ("indifferent_access", &[]),
     // Independent send rewrites: one fused tree walk in
@@ -576,6 +590,9 @@ const POST_ANALYZE_PASS_ORDER: &[(&str, &[&str])] = &[
     // Before `tag_builder`, which takes a `tag.div` call apart.
     ("class_lists", &[]),
     ("view_helper_proxy", &[]),
+    ("turbo_stream_forms", &[]),
+    ("turbo_assertions", &[]),
+    ("importmap_tags", &[]),
     ("tag_builder", &["view_helper_proxy"]),
     // Independent rewrites after tag_builder, before kwsplat: one fused
     // controller/library/model walk in `fused::apply_fused_narrow_rewrites`
@@ -674,6 +691,8 @@ const POST_ANALYZE_PASS_ORDER: &[(&str, &[&str])] = &[
     // App. No ordering constraints among the lowerings; the view
     // lowerer reads what it records, and that runs later, at emit.
     ("html_safe", &["tag_builder"]),
+    // `html_safe` reads the parts of `safe_join` through `compact_blank`, so the call has to stand until then.
+    ("view_compact_blank", &["html_safe"]),
     // Initializer `X.prepend Y` / `X.include Y`: drop the ones naming a
     // constant this tree does not define, and report them. Reads only
     // the class lists, which every earlier pass has finished populating,
@@ -946,7 +965,7 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     // classes so inference could type their fields.
     for gql in &app.graphql_types {
         if let Some(class) = app.library_classes.iter_mut().find(|c| c.name == gql.class) {
-            class.methods.retain(|m| !gql.synthesized.contains(&m.name));
+            class.retain_methods(|m| !gql.synthesized.contains(&m.name));
         }
     }
     for (class, name) in &app.graphql_signatures {
@@ -1010,6 +1029,14 @@ pub(crate) fn apply_post_analyze_lowerings_for(
         html_attribute_keys::apply(app);
     }
     ran!("html_attribute_keys");
+    if target.has_runtime_relation() {
+        record_class_calls::apply(app);
+    }
+    ran!("record_class_calls");
+    if target.has_runtime_relation() {
+        mutable_attributes::apply(app);
+    }
+    ran!("mutable_attributes");
     association_new::apply_association_new_lowering(app);
     ran!("association_new");
     errors_safe_nav::apply_errors_safe_nav_lowering(app);
@@ -1040,6 +1067,10 @@ pub(crate) fn apply_post_analyze_lowerings_for(
         deep_merge::apply(app);
     }
     ran!("deep_merge");
+    if target.has_runtime_relation() {
+        json_or_assign::apply(app);
+    }
+    ran!("json_or_assign");
     diags.extend(indifferent_access::apply_indifferent_access_lowering(app));
     ran!("indifferent_access");
     // Not fused: a local bound to `arel_table` is a whole-body fact, which a per-node rewrite cannot see
@@ -1174,6 +1205,12 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     ran!("class_lists");
     diags.extend(view_helper_proxy::apply_view_helper_proxy_lowering(app, target));
     ran!("view_helper_proxy");
+    turbo_stream_forms::apply(app, target);
+    ran!("turbo_stream_forms");
+    turbo_assertions::apply(app, target);
+    ran!("turbo_assertions");
+    diags.extend(importmap_tags::apply(app));
+    ran!("importmap_tags");
     diags.extend(tag_builder::apply_tag_builder_lowering(app, registry));
     ran!("tag_builder");
     crate::timings::phase("post-analyze: fused narrow rewrites", || {
@@ -1230,6 +1267,10 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     ran!("send_file");
     html_safe::apply_html_safe_lowering(app);
     ran!("html_safe");
+    if target == crate::build_target::BuildTarget::Spinel {
+        diags.extend(blank::apply_compact_blank_in_views(app));
+    }
+    ran!("view_compact_blank");
     diags.extend(crate::ingest::rake_tasks::gap_diagnostics(app));
     diags.extend(module_mixins::apply_module_mixins_lowering(app));
     ran!("module_mixins");
@@ -1264,13 +1305,13 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     ran!("errors_add");
     diags.extend(errors_index::apply_errors_index_lowering_for(app, target));
     ran!("errors_index");
-    human_attribute_name::apply_human_attribute_name_lowering(app, target);
+    diags.extend(human_attribute_name::apply_human_attribute_name_lowering(app, target));
     ran!("human_attribute_name");
     i18n_translate::apply_i18n_translate_lowering(app);
     ran!("i18n_translate");
     create_rows::apply_create_rows_lowering(app);
     ran!("create_rows");
-    diags.extend(create_block::apply_create_block_inline(app));
+    diags.extend(create_block::apply_create_block_inline_for(app, target.has_runtime_relation()));
     ran!("create_block");
     diags.extend(params_merge::apply_params_merge_lowering(app));
     ran!("params_merge");
@@ -1280,7 +1321,7 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     if !target.has_runtime_relation() {
         diags.extend(as_json_poro::rooted_resources(app, target));
     }
-    as_json_poro::apply_as_json_synthesis(app, registry);
+    as_json_poro::apply_as_json_synthesis(app, registry, target.has_runtime_relation());
     if !target.has_runtime_relation() {
         diags.extend(as_json_poro::encoded_resources(app, target));
     }
@@ -1309,6 +1350,7 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     ran!("current_set");
     diags.extend(mailer_class_side::apply_mailer_class_side(app));
     ran!("mailer_class_side");
+    crate::ingest::delegate_missing::settle(app, target);
     diags.extend(mailer_templates::apply_mailer_templates_for(app, target));
     ran!("mailer_templates");
     // Not on CRuby and JRuby, which replay the declarations, nor on a strict target, which refuses a job object.
@@ -1347,7 +1389,7 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     ran!("helper_kwargs");
     view_to_library::form_wrapper::preserve_argument_owners(app, registry);
     ran!("form_wrapper_owners");
-    broadcast_calls::apply_broadcast_calls_lowering(app);
+    diags.extend(broadcast_calls::apply_broadcast_calls_lowering(app, target));
     ran!("broadcast_calls");
     diags.extend(crate::timings::phase("post-analyze: relation_residue", || {
         relation_residue::apply_relation_residue_ledger(app, registry)
@@ -1507,7 +1549,7 @@ pub(crate) fn for_each_model_body_named(
             continue;
         }
         let name = namespace.to_string();
-        for m in &mut lc.methods {
+        for m in lc.methods_mut() {
             f(&name, &mut m.body);
         }
     }
@@ -1683,16 +1725,16 @@ pub(crate) fn for_each_sided_hook_body(
         }
     }
     for lc in &mut app.library_classes {
-        let crate::dialect::LibraryClass { name, methods, constants, ran, .. } = lc;
-        let f = &mut |e: &mut crate::expr::Expr| f(Some(&*name), None, e);
-        for method in methods.iter_mut() {
+        let name = lc.name.clone();
+        let f = &mut |e: &mut crate::expr::Expr| f(Some(&name), None, e);
+        for method in lc.methods_mut() {
             visit_param_defaults(&mut method.params, f);
             f(&mut method.body);
         }
-        for (_name, value) in constants.iter_mut() {
+        for (_name, value) in lc.constants_mut() {
             f(value);
         }
-        for statement in ran.held_mut() {
+        for statement in lc.ran.held_mut() {
             f(statement);
         }
     }
@@ -1704,16 +1746,16 @@ pub(crate) fn for_each_sided_hook_body(
     // compiled to `undefined method 'presence' for an instance of
     // String`: a body that ships has to be walked.
     if let Some(lc) = &mut app.rails_application {
-        let crate::dialect::LibraryClass { name, methods, constants, ran, .. } = lc;
-        let f = &mut |e: &mut crate::expr::Expr| f(Some(&*name), None, e);
-        for method in methods.iter_mut() {
+        let name = lc.name.clone();
+        let f = &mut |e: &mut crate::expr::Expr| f(Some(&name), None, e);
+        for method in lc.methods_mut() {
             visit_param_defaults(&mut method.params, f);
             f(&mut method.body);
         }
-        for (_name, value) in constants.iter_mut() {
+        for (_name, value) in lc.constants_mut() {
             f(value);
         }
-        for statement in ran.held_mut() {
+        for statement in lc.ran.held_mut() {
             f(statement);
         }
     }
@@ -1858,11 +1900,11 @@ pub(crate) fn for_each_sided_hook_body_ref(
     }
     for lc in &app.library_classes {
         let f = &mut |e: &crate::expr::Expr| f(Some(&lc.name), None, e);
-        for method in &lc.methods {
+        for method in lc.methods() {
             visit_param_defaults(&method.params, f);
             f(&method.body);
         }
-        for (_name, value) in &lc.constants {
+        for (_name, value) in lc.constants() {
             f(value);
         }
         for call in lc.calls() {
@@ -1875,11 +1917,11 @@ pub(crate) fn for_each_sided_hook_body_ref(
     // Same set as the mutable twin — see the note there.
     if let Some(lc) = &app.rails_application {
         let f = &mut |e: &crate::expr::Expr| f(Some(&lc.name), None, e);
-        for method in &lc.methods {
+        for method in lc.methods() {
             visit_param_defaults(&method.params, f);
             f(&method.body);
         }
-        for (_name, value) in &lc.constants {
+        for (_name, value) in lc.constants() {
             f(value);
         }
         for call in lc.calls() {
@@ -1939,6 +1981,16 @@ macro_rules! held {
     ($class:ident, mut) => { $class.ran.held_mut() };
 }
 
+macro_rules! methods {
+    ($class:ident) => { $class.methods() };
+    ($class:ident, mut) => { $class.methods_mut() };
+}
+
+macro_rules! constants {
+    ($class:ident) => { $class.constants() };
+    ($class:ident, mut) => { $class.constants_mut() };
+}
+
 // Every emit-bound body of one test module: its setup, tests, constants,
 // helpers (and their defaults), and its own classes' methods (and
 // defaults), constants, class-body calls and class-level ivars.
@@ -1952,11 +2004,11 @@ macro_rules! test_module_roots {
             for default in method.params.$iter().filter_map(|p| p.default.$option()) { $f(default); }
         }
         for class in & $($mutable)? $tm.inner_classes {
-            for method in & $($mutable)? class.methods {
+            for method in methods!(class $(, $mutable)?) {
                 $f(& $($mutable)? method.body);
                 for default in method.params.$iter().filter_map(|p| p.default.$option()) { $f(default); }
             }
-            for (_, value) in & $($mutable)? class.constants { $f(value); }
+            for (_, value) in constants!(class $(, $mutable)?) { $f(value); }
             for statement in held!(class $(, $mutable)?) { $f(statement); }
         }
     }
@@ -2155,7 +2207,7 @@ pub(crate) fn for_each_method_name(app: &crate::App, f: &mut impl FnMut(&crate::
         }
     }
     for class in app.library_classes.iter().chain(&app.rails_application) {
-        for method in &class.methods {
+        for method in class.methods() {
             f(&method.name, method.name_span);
         }
     }
@@ -2172,7 +2224,7 @@ pub(crate) fn for_each_method_name(app: &crate::App, f: &mut impl FnMut(&crate::
         }
     }
     for tm in &app.test_modules {
-        for method in tm.helpers.iter().chain(tm.inner_classes.iter().flat_map(|class| &class.methods)) {
+        for method in tm.helpers.iter().chain(tm.inner_classes.iter().flat_map(|class| class.methods())) {
             f(&method.name, method.name_span);
         }
     }
@@ -2293,9 +2345,8 @@ pub fn module_funcs_to_library_class(
         .collect();
     LibraryClass {
         is_module: true,
-        methods,
         ..LibraryClass::new(ClassId(crate::ident::Symbol::from(name)))
-    }
+    }.with_methods(methods)
 }
 
 #[cfg(test)]
@@ -2356,8 +2407,8 @@ mod body_root_tests {
         // Config ingest filters class-body DSL. The walker still owns every
         // LibraryClass field, including roots supplied by later passes.
         let config = app.rails_application.as_mut().unwrap();
-        config.constants.push((crate::ident::Symbol::from("ITEM"),
-            Expr::new(crate::span::Span::synthetic(), ExprNode::Lit { value: Literal::Int { value: 32 } })));
+        config.add_constant(crate::ident::Symbol::from("ITEM"),
+            Expr::new(crate::span::Span::synthetic(), ExprNode::Lit { value: Literal::Int { value: 32 } }));
         config.add_call(Expr::new(crate::span::Span::synthetic(),
             ExprNode::Lit { value: Literal::Int { value: 33 } }));
         let hooks = ["11", "12", "13", "14", "15", "16", "17", "18",

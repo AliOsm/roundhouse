@@ -103,11 +103,11 @@ pub(super) fn mark(app: &mut App) {
         class_side
             .entry(name.clone())
             .or_default()
-            .extend(lc.methods.iter().filter(|m| m.receiver == MethodReceiver::Class).map(|m| m.name.as_str().to_string()));
+            .extend(lc.methods().filter(|m| m.receiver == MethodReceiver::Class).map(|m| m.name.as_str().to_string()));
         instance_side
             .entry(name.clone())
             .or_default()
-            .extend(lc.methods.iter().filter(|m| m.receiver == MethodReceiver::Instance).map(|m| m.name.as_str().to_string()));
+            .extend(lc.methods().filter(|m| m.receiver == MethodReceiver::Instance).map(|m| m.name.as_str().to_string()));
         if !lc.is_module {
             let parent = lc.parent.as_ref().map(|p| p.0.as_str().to_string());
             let entry = parents.entry(name).or_insert(None);
@@ -148,10 +148,9 @@ pub(super) fn mark(app: &mut App) {
     for lc in app.library_classes.iter_mut().filter(|lc| lc.origin.is_none()) {
         let name = lc.name.0.as_str().to_string();
         let singleton_ok = lc.is_module || index.answered_by_app(&name);
-        let constants: HashSet<String> = lc.constants.iter().map(|(n, _)| n.as_str().to_string()).collect();
+        let constants: HashSet<String> = lc.constants().map(|(n, _)| n.as_str().to_string()).collect();
         let alias_copies: HashSet<(String, bool)> = lc
-            .methods
-            .iter()
+            .methods()
             .filter(|m| m.body.decisions & crate::expr::INHERITED_ALIAS_COPY != 0)
             .map(|m| (m.name.as_str().to_string(), m.receiver == MethodReceiver::Class))
             .collect();

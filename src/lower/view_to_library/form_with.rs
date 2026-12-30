@@ -107,12 +107,13 @@ pub(super) fn emit_form_tag_inline(args: &[Expr], block: &Expr, ctx: &ViewCtx) -
     emit_open_form_tag(&mut out, &comps, ctx, multipart);
     if !is_get(&comps.method) {
         out.push(accumulator_append_call(view_helpers_call("method_override_input", vec![comps.method.clone()]), ctx));
-        let token = csrf_token_input_for(&comps.action, &comps.method);
-        let token = match answers_get(&comps.method) {
-            Some(get) => Expr::new(Span::synthetic(), ExprNode::If { cond: get, then_branch: lit_str(String::new()), else_branch: token }),
-            None => token,
-        };
-        out.push(accumulator_append_call(token, ctx));
+        if let Some(token) = csrf_token_input(&comps.opts_entries, &comps.action, &comps.method, ctx, None) {
+            let token = match answers_get(&comps.method) {
+                Some(get) => Expr::new(Span::synthetic(), ExprNode::If { cond: get, then_branch: lit_str(String::new()), else_branch: token }),
+                None => token,
+            };
+            out.push(accumulator_append_call(token, ctx));
+        }
     }
     out.extend(walk_body(body, &ctx.inlined()));
     out.push(accumulator_append_call(lit_str("</form>".to_string()), ctx));
@@ -136,8 +137,7 @@ fn form_with_entry(ctx: &ViewCtx) -> Option<Expr> {
             path: vec![Symbol::from("ActionView"), Symbol::from("Base")],
         },
     );
-    let instance = send(Some(base), "new", Vec::new(), None, false);
-    Some(send(Some(instance), "form_with", Vec::new(), None, false))
+    Some(send(Some(base), "_form_with_entry", Vec::new(), None, false))
 }
 
 /// `<%= form_with url: …, method: :delete, id: … %>` with NO block.
@@ -216,19 +216,42 @@ pub(super) fn emit_form_with_blockless(args: &[Expr], ctx: &ViewCtx) -> Option<V
     let mut empty_lead: Vec<(Expr, Expr)> = Vec::new();
     bind_form_options_if_needed(&mut out, &mut comps.opts_entries, &mut empty_lead, false, ctx);
     let multipart = explicit_multipart(&comps.opts_entries);
-    emit_open_form_tag(&mut out, &comps, ctx, multipart);
-    if !is_get(&comps.method) {
-        // (bound once: the override and the token read one evaluation of `method:`)
-        let method_var = Symbol::from("form_method_rh");
+    let may_be_get = !is_get(&comps.method) && !is_definitely_non_get(&comps.method);
+    let method_var = Symbol::from("form_method_rh");
+    let comps = if may_be_get {
         out.push(Expr::new(
             Span::synthetic(),
             ExprNode::Assign { target: LValue::Var { id: VarId(0), name: method_var.clone() }, value: method },
         ));
-        let method = Expr::new(Span::synthetic(), ExprNode::Var { id: VarId(0), name: method_var });
-        let comps = FormWithComponents { method: method.clone(), ..comps };
-        out.push(accumulator_append_call(view_helpers_call("method_override_input", vec![method]), ctx));
-        if sends_token(&comps.opts_entries) {
-            out.push(accumulator_append_call(csrf_token_input_for(&comps.action, &comps.method), ctx));
+        let bound_method = Expr::new(Span::synthetic(), ExprNode::Var { id: VarId(0), name: method_var.clone() });
+        FormWithComponents { method: bound_method, ..comps }
+    } else {
+        comps
+    };
+    emit_open_form_tag(&mut out, &comps, ctx, multipart);
+    if !is_get(&comps.method) {
+        // (bound once: the opening tag, the override, and the token read one evaluation of `method:`)
+        let comps = if !may_be_get {
+            out.push(Expr::new(
+                Span::synthetic(),
+                ExprNode::Assign { target: LValue::Var { id: VarId(0), name: method_var.clone() }, value: comps.method.clone() },
+            ));
+            let bound_method = Expr::new(Span::synthetic(), ExprNode::Var { id: VarId(0), name: method_var });
+            FormWithComponents { method: bound_method, ..comps }
+        } else {
+            comps
+        };
+        out.push(accumulator_append_call(view_helpers_call("method_override_input", vec![comps.method.clone()]), ctx));
+        if let Some(token) = csrf_token_input(&comps.opts_entries, &comps.action, &comps.method, ctx, None) {
+            let token = if may_be_get {
+                match answers_get(&comps.method) {
+                    Some(get) => Expr::new(Span::synthetic(), ExprNode::If { cond: get, then_branch: lit_str(String::new()), else_branch: token }),
+                    None => token,
+                }
+            } else {
+                token
+            };
+            out.push(accumulator_append_call(token, ctx));
         }
     }
     Some(out)
@@ -346,7 +369,7 @@ fn emit_form_inline(
     let record_local = find_kwarg_local_name(args).filter(|name| form_for.is_none() || ctx.locals.iter().any(|l| l == name));
 
     let synth_record = format!("{}_record", form_param.as_str());
-    let Some(comps) = classify_form_with_components(args, ctx, &synth_record) else {
+    let Some(mut comps) = classify_form_with_components(args, ctx, &synth_record) else {
         // Dynamic options Hash / keyword splat (`form_with(**footer) do ... end`)
         // on the Ruby family: render `<form ...>` + hidden inputs at runtime via
         // `ViewHelpers.form_with_open_tag`, walk the block body, and close `</form>`.
@@ -437,6 +460,10 @@ fn emit_form_inline(
         return vec![accumulator_append_call(lit_str(String::new()), ctx)];
     };
 
+    let row_name = named_by_row(&comps, args, body, form_param.as_str(), ctx);
+    if let Some(row) = &row_name {
+        comps.model_name = format!("{}[name]", row.mark);
+    }
     let mut out: Vec<Expr> = form_with_entry(ctx).into_iter().collect();
 
     // Bind locals before emitting the open tag so the open-tag's
@@ -464,6 +491,10 @@ fn emit_form_inline(
             Symbol::from(synth)
         }
     };
+    if let Some(row) = &row_name {
+        out.push(row.bind(&record_var));
+    }
+    let may_be_get = !is_get(&comps.method) && !is_definitely_non_get(&comps.method);
     let form_method_var = Symbol::from(format!("{form_param_str}_method"));
     out.push(Expr::new(
         Span::synthetic(),
@@ -491,6 +522,12 @@ fn emit_form_inline(
     let has_custom_builder =
         custom_builder(args).is_some() && calls_unexpanded(body, form_param_str, &overridden);
     let mut comps = bind_action(&mut out, comps, &format!("{form_param_str}_action"));
+    if may_be_get {
+        comps.method = Expr::new(
+            Span::synthetic(),
+            ExprNode::Var { id: VarId(0), name: form_method_var.clone() },
+        );
+    }
     let mut lead = form_for.map(|html| form_for_lead(&comps, &record_var, html)).unwrap_or_default();
     let has_file_field = block_has_file_field(body, form_param_str, ctx);
     bind_form_options_if_needed(&mut out, &mut comps.opts_entries, &mut lead, has_file_field, ctx);
@@ -515,6 +552,7 @@ fn emit_form_inline(
     //    local so the conditional evaluates once.
     // 3. CSRF token hidden input, in Rails' position (after _method,
     //    before the body). Neither for a GET form, as Rails writes none.
+    let mut bound_auth_token: Option<(bool, Expr)> = None;
     if !is_get(&comps.method) {
         let method_var_ref = Expr::new(
             Span::synthetic(),
@@ -524,9 +562,45 @@ fn emit_form_inline(
             view_helpers_call("method_override_input", vec![method_var_ref]),
             ctx,
         ));
-        if sends_token(&comps.opts_entries) {
-            let method_ref = Expr::new(Span::synthetic(), ExprNode::Var { id: VarId(0), name: form_method_var.clone() });
-            out.push(accumulator_append_call(csrf_token_input_for(&comps.action, &method_ref), ctx));
+        if let Some((from_html, raw_tok)) = tag_option_with_origin(&comps.opts_entries, "authenticity_token")
+            && !matches!(&*raw_tok.node, ExprNode::Lit { .. })
+        {
+            let rewritten = super::predicates::rewrite_predicates_in(
+                &rewrite_helpers_in_expr(&raw_tok, ctx),
+                ctx,
+            );
+            let mut tok_name = format!("__rh_auth_token_{}", raw_tok.span.start);
+            while ctx.locals.iter().any(|l| l == &tok_name)
+                || ctx.assigned_locals.iter().any(|l| l == &tok_name)
+                || ctx.nested_assigned_locals.iter().any(|l| l == &tok_name)
+            {
+                tok_name.push('_');
+            }
+            let tok_sym = Symbol::from(tok_name);
+            out.push(Expr::new(
+                Span::synthetic(),
+                ExprNode::Assign {
+                    target: LValue::Var { id: VarId(0), name: tok_sym.clone() },
+                    value: rewritten,
+                },
+            ));
+            bound_auth_token = Some((
+                from_html,
+                Expr::new(Span::synthetic(), ExprNode::Var { id: VarId(0), name: tok_sym }),
+            ));
+        }
+        let method_ref = Expr::new(Span::synthetic(), ExprNode::Var { id: VarId(0), name: form_method_var.clone() });
+        let bound_ref = bound_auth_token.as_ref().map(|(_, e)| e);
+        if let Some(token) = csrf_token_input(&comps.opts_entries, &comps.action, &method_ref, ctx, bound_ref) {
+            let token = if may_be_get {
+                match answers_get(&method_ref) {
+                    Some(get) => Expr::new(Span::synthetic(), ExprNode::If { cond: get, then_branch: lit_str(String::new()), else_branch: token }),
+                    None => token,
+                }
+            } else {
+                token
+            };
+            out.push(accumulator_append_call(token, ctx));
         }
     }
 
@@ -569,6 +643,24 @@ fn emit_form_inline(
                 entries.iter_mut().rev().find(|(k, _)| is_sym(k, "multipart"))
             {
                 *mp_val = var_ref.clone();
+            }
+        }
+        if let Some((from_html, ref var_ref)) = bound_auth_token {
+            let is_sym = |k: &Expr, want: &str| {
+                matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == want)
+            };
+            if from_html {
+                if let Some((_, html_val)) = entries.iter_mut().rev().find(|(k, _)| is_sym(k, "html"))
+                    && let ExprNode::Hash { entries: html_entries, .. } = &mut *html_val.node
+                    && let Some((_, tok_val)) =
+                        html_entries.iter_mut().rev().find(|(k, _)| is_sym(k, "authenticity_token"))
+                {
+                    *tok_val = var_ref.clone();
+                }
+            } else if let Some((_, tok_val)) =
+                entries.iter_mut().rev().find(|(k, _)| is_sym(k, "authenticity_token"))
+            {
+                *tok_val = var_ref.clone();
             }
         }
         if !entries.iter().any(|(k, _)| {
@@ -686,7 +778,60 @@ fn emit_form_inline(
         ctx,
     ));
 
+    if let Some(row) = row_name {
+        // No escaping of its own, nor a spelling for an id: a class's name has nothing that needs either.
+        let read = Expr::new(Span::synthetic(), ExprNode::Var { id: VarId(0), name: row.local });
+        for statement in &mut out {
+            super::form_builder::mark_text(statement, &format!("{}[name]", row.mark), &read, &read);
+            super::form_builder::mark_text(statement, &format!("{}_name", row.mark), &read, &read);
+        }
+    }
     out
+}
+
+/// A form's name that only its row tells: `form_with model: Paper.find(9)` names its fields `memo[…]` where that row is
+/// a Memo.
+struct RowName {
+    mark: String,
+    local: Symbol,
+    /// The base's own name, and each subclass's `dom_prefix` with its.
+    base: String,
+    rows: Vec<(String, String)>,
+}
+
+impl RowName {
+    /// `rh_form_name_0 = record.dom_prefix == "memo" ? "memo" : "paper"`
+    fn bind(&self, record: &Symbol) -> Expr {
+        let read = || Expr::new(Span::synthetic(), ExprNode::Var { id: VarId(0), name: record.clone() });
+        let value = self.rows.iter().rev().fold(lit_str(self.base.clone()), |name, (prefix, key)| {
+            let cond = send(Some(send(Some(read()), "dom_prefix", Vec::new(), None, true)), "==", vec![lit_str(prefix.clone())], None, false);
+            Expr::new(Span::synthetic(), ExprNode::If { cond, then_branch: lit_str(key.clone()), else_branch: name })
+        });
+        Expr::new(Span::synthetic(), ExprNode::Assign { target: LValue::Var { id: VarId(0), name: self.local.clone() }, value })
+    }
+}
+
+/// None for any form but one over a row of an STI base, whose name is written as it is.
+fn named_by_row(comps: &FormWithComponents, args: &[Expr], body: &Expr, form_param: &str, ctx: &ViewCtx) -> Option<RowName> {
+    let Some(crate::ty::Ty::Class { id, .. }) = comps.model.ty.as_ref().map(crate::ty::Ty::peel_nilable) else { return None };
+    let rows = ctx.sti_named_by_row.get(id.0.as_str())?;
+    let made = matches!(&*comps.model.node, ExprNode::Send { method, .. } if method.as_str() == "new");
+    let scoped = args.iter().any(|arg| matches!(&*arg.node, ExprNode::Hash { entries, .. }
+        if entries.iter().any(|(k, _)| matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "scope"))));
+    // Not beside a partial handed the builder: its fields are named once, for the base class.
+    fn hands(e: &Expr, param: &str) -> bool {
+        let mut found = matches!(&*e.node, ExprNode::Send { recv: None, method, args, .. }
+            if method.as_str() == "render" && args.iter().any(|a| super::form_builder::holds_builder(a, param)));
+        e.node.for_each_child(&mut |c| found = found || hands(c, param));
+        found
+    }
+    if made || scoped || hands(body, form_param) {
+        return None;
+    }
+    let seq = ctx.temp_seq.get();
+    ctx.temp_seq.set(seq + 1);
+    let base = comps.model_name.clone();
+    Some(RowName { mark: super::form_builder::row_mark(seq, &base), local: Symbol::from(format!("rh_form_name_{seq}")), base, rows: rows.clone() })
 }
 
 /// Which of `form_with`'s options actually become `<form>` attributes,
@@ -788,6 +933,19 @@ pub(super) fn is_get(method: &Expr) -> bool {
     str_or_sym_literal(method).is_some_and(|m| m.eq_ignore_ascii_case("get"))
 }
 
+/// True when `method` is statically known to evaluate only to non-GET HTTP
+/// verb literals (e.g. `:post`, `"patch"`, or `if record.persisted? then :patch else :post end`).
+fn is_definitely_non_get(method: &Expr) -> bool {
+    match &*method.node {
+        ExprNode::Lit { value: Literal::Sym { value } } => !value.as_str().eq_ignore_ascii_case("get"),
+        ExprNode::Lit { value: Literal::Str { value } } => !value.eq_ignore_ascii_case("get"),
+        ExprNode::If { then_branch, else_branch, .. } => {
+            is_definitely_non_get(then_branch) && is_definitely_non_get(else_branch)
+        }
+        _ => false,
+    }
+}
+
 /// Whether a `form_tag`'s computed `method:`, bound to a local, is GET.
 fn answers_get(method: &Expr) -> Option<Expr> {
     matches!(&*method.node, ExprNode::Var { .. }).then(|| {
@@ -835,8 +993,65 @@ pub(super) fn csrf_token_input_for(action: &Expr, method: &Expr) -> Expr {
     )
 }
 
-fn sends_token(entries: &[(Expr, Expr)]) -> bool {
-    !matches!(tag_option(entries, "authenticity_token").map(|v| v.node), Some(n) if matches!(&*n, ExprNode::Lit { value: Literal::Bool { value: false } }))
+fn tag_option_with_origin(entries: &[(Expr, Expr)], name: &str) -> Option<(bool, Expr)> {
+    if let Some(v) = tag_option_in_html(entries, name) {
+        return Some((true, v));
+    }
+    let key_is = |k: &Expr, want: &str| matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == want);
+    entries.iter().rev().find(|(k, _)| key_is(k, name)).map(|(_, v)| (false, v.clone()))
+}
+
+/// Lower a form's `authenticity_token:` option:
+/// - absent, `true`, or `nil` literal -> per-form token (`csrf_token_hidden_input_for`)
+/// - `false` literal -> omitted (`None`)
+/// - string literal, interpolated string, or `form_authenticity_token` ->
+///   `csrf_token_hidden_input_with(expr)`
+/// - any other dynamic expression -> `csrf_token_hidden_input_option(expr, action, method)`,
+///   which evaluates `expr` once and handles runtime `nil`/`true`/`false`/String across all targets.
+fn csrf_token_input(
+    entries: &[(Expr, Expr)],
+    action: &Expr,
+    method: &Expr,
+    ctx: &ViewCtx,
+    bound_token: Option<&Expr>,
+) -> Option<Expr> {
+    match tag_option(entries, "authenticity_token") {
+        None => Some(csrf_token_input_for(action, method)),
+        Some(v) => match &*v.node {
+            ExprNode::Lit { value: Literal::Bool { value: false } } => None,
+            ExprNode::Lit { value: Literal::Bool { value: true } | Literal::Nil } => {
+                Some(csrf_token_input_for(action, method))
+            }
+            _ => {
+                let rewritten = super::predicates::rewrite_predicates_in(
+                    &rewrite_helpers_in_expr(&v, ctx),
+                    ctx,
+                );
+                let statically_string = matches!(
+                    &*rewritten.node,
+                    ExprNode::Lit { value: Literal::Str { .. } } | ExprNode::StringInterp { .. }
+                ) || matches!(
+                    &*rewritten.node,
+                    ExprNode::Send { recv: Some(r), method: m, args, block: None, .. }
+                        if m.as_str() == "form_authenticity_token"
+                            && args.is_empty()
+                            && matches!(&*r.node, ExprNode::Const { path } if path.iter().map(|p| p.as_str()).eq(["ActionView", "ViewHelpers"]))
+                );
+                let token_arg = bound_token.cloned().unwrap_or(rewritten);
+                if statically_string {
+                    return Some(view_helpers_call("csrf_token_hidden_input_with", vec![token_arg]));
+                }
+                Some(view_helpers_call(
+                    "csrf_token_hidden_input_option",
+                    vec![
+                        token_arg,
+                        send(Some(action.clone()), "to_s", Vec::new(), None, false),
+                        send(Some(method.clone()), "to_s", Vec::new(), None, false),
+                    ],
+                ))
+            }
+        },
+    }
 }
 
 enum MultipartAttr {
@@ -1923,7 +2138,7 @@ fn classify_form_with_components(
         });
         return Some(FormWithComponents {
             model: nested_model,
-            model_name: nested_name,
+            model_name: scope.clone().unwrap_or(nested_name),
             // Not the nested route when `url:` is given: Rails' form_with takes the url first. A `nil` is `url ||=`'s
             // fallback; a Hash `url:` keeps the nested route, which `route_helperize` does not resolve (the plain form's gap).
             action: match &url_expr {
@@ -1947,7 +2162,17 @@ fn classify_form_with_components(
     // .persisted?`, `[:mod, tag].id`, and (with the namespaced view
     // dir) a literal slash in the helper name — three refusals from
     // one hole, found on the lobsters mod forms.
-    if let Some((record, record_singular, scope_prefix)) = scoped_record_form(&model) {
+    let scoped = scoped_record_form(&model, ctx);
+    // Not left to the plain record below: it would ask the list itself for `persisted?` and `id`.
+    if scoped.is_none() && matches!(&*model.node, ExprNode::Array { .. }) {
+        crate::emit::diagnostics::push(crate::diagnostic::Diagnostic::unsupported(
+            model.span,
+            None,
+            "form record list",
+            "a form whose record is a list with an element of no known model: each names a segment of the form's URL",
+        ));
+    }
+    if let Some((record, record_singular, scope_prefix)) = scoped {
         let record_plural = crate::naming::pluralize_snake(&record_singular);
         let member_name = format!("{scope_prefix}_{record_singular}_path");
         let collection_name = format!(
@@ -1961,7 +2186,7 @@ fn classify_form_with_components(
         } else {
             send(Some(record.clone()), "id", Vec::new(), None, false)
         };
-        let member_path = super::member_path_call(ctx, &member_name, member_arg);
+        let member_path = super::member_path_call(ctx, &member_name, member_arg.clone());
         let collection_path =
             send(Some(route_helpers()), &collection_name, Vec::new(), None, false);
         let has_member = ctx.route_helper_names.is_empty()
@@ -1980,6 +2205,7 @@ fn classify_form_with_components(
                 },
             ),
         };
+        let action = sti_action(ctx, &record, &record_singular, &persisted, &member_arg, action, (&format!("{scope_prefix}_"), &[]));
         let method = method_expr.clone().unwrap_or_else(|| {
             Expr::new(
                 Span::synthetic(),
@@ -1992,7 +2218,7 @@ fn classify_form_with_components(
         });
         return Some(FormWithComponents {
             model: record,
-            model_name: record_singular,
+            model_name: scope.clone().unwrap_or(record_singular),
             action,
             method,
             opts_entries,
@@ -2166,7 +2392,7 @@ fn classify_form_with_components(
             },
         ),
     };
-    let action = sti_action(ctx, &model, &singular, &persisted, &member_arg, action);
+    let action = sti_action(ctx, &model, &singular, &persisted, &member_arg, action, ("", &[]));
     // An explicit `method:` wins (Rails honors it verbatim); otherwise
     // the resource convention — PATCH for a persisted record, POST for a
     // new one. Feeds both the `<form>`'s `_method` override and
@@ -2199,13 +2425,21 @@ fn classify_form_with_components(
 /// subclass takes its routes directly; one typed as an STI base asks
 /// `dom_prefix` at run time, one arm per subclass the routes declare,
 /// the base action last (as `tag_builder` does for `link_to [:edit, @room]`).
-fn sti_action(ctx: &ViewCtx, record: &Expr, singular: &str, persisted: &Expr, member_arg: &Expr, base: Expr) -> Expr {
+/// `under` is what a list names ahead of the record: the start of the helper's name, and the parents' keys.
+fn sti_action(ctx: &ViewCtx, record: &Expr, singular: &str, persisted: &Expr, member_arg: &Expr, base: Expr, under: (&str, &[Expr])) -> Expr {
+    let (prefix, keys) = under;
     let has = |n: &str| ctx.route_helper_names.contains(n);
     let arm = |stem: &str| {
-        let member_name = format!("{stem}_path");
-        let collection_name = format!("{}_path", crate::lower::routes::collection_name(stem, &crate::naming::pluralize_snake(stem)));
-        let member = has(&member_name).then(|| super::member_path_call(ctx, &member_name, member_arg.clone()));
-        let collection = has(&collection_name).then(|| super::route_helpers_call(&collection_name, Vec::new()));
+        let member_name = format!("{prefix}{stem}_path");
+        let collection_name = format!("{prefix}{}_path", crate::lower::routes::collection_name(stem, &crate::naming::pluralize_snake(stem)));
+        let member = has(&member_name).then(|| {
+            if keys.is_empty() {
+                super::member_path_call(ctx, &member_name, member_arg.clone())
+            } else {
+                super::route_helpers_call(&member_name, keys.iter().cloned().chain([member_arg.clone()]).collect())
+            }
+        });
+        let collection = has(&collection_name).then(|| super::route_helpers_call(&collection_name, keys.to_vec()));
         match (member, collection) {
             (Some(m), Some(c)) => Some(Expr::new(Span::synthetic(), ExprNode::If { cond: persisted.clone(), then_branch: m, else_branch: c })),
             (m, c) => m.or(c),
@@ -2357,7 +2591,7 @@ pub(super) fn strip_yield_local_prefix(mut name: &str) -> &str {
 /// the underscore-joined symbol chain (`[:mod, :admin]` → "mod_admin").
 /// The record must be a bare local/ivar so its singular can be read
 /// from the name; anything else returns None and falls through.
-fn scoped_record_form(model: &Expr) -> Option<(Expr, String, String)> {
+fn scoped_record_form(model: &Expr, ctx: &ViewCtx) -> Option<(Expr, String, String)> {
     let ExprNode::Array { elements, .. } = &*model.node else {
         return None;
     };
@@ -2372,6 +2606,9 @@ fn scoped_record_form(model: &Expr) -> Option<(Expr, String, String)> {
         };
         prefix_parts.push(value.as_str().to_string());
     }
+    if crate::ingest::form_record_lists::held(record) {
+        return None;
+    }
     let record_name = match &*record.node {
         ExprNode::Var { name, .. } | ExprNode::Ivar { name } => name.as_str().to_string(),
         ExprNode::Send { recv: None, method, args, block: None, .. } if args.is_empty() => {
@@ -2379,7 +2616,12 @@ fn scoped_record_form(model: &Expr) -> Option<(Expr, String, String)> {
         }
         _ => return None,
     };
-    let record_singular = singularize(&snake_case(strip_yield_local_prefix(&record_name)));
+    // By its model: `@other` holding a Loan routes as `loan`.
+    let record_singular = if is_known_model_record(record, ctx) {
+        parent_model_key(record, &record_name, ctx)
+    } else {
+        singularize(&snake_case(strip_yield_local_prefix(&record_name)))
+    };
     Some((record.clone(), record_singular, prefix_parts.join("_")))
 }
 
@@ -2397,42 +2639,51 @@ fn nested_resource_form(
     let ExprNode::Array { elements, .. } = &*model.node else {
         return None;
     };
-    if elements.len() < 2 {
+    // A held element is named by its model alone, where any other local's name may tell it.
+    let held = crate::ingest::form_record_lists::held;
+    if elements.len() < 2 && !elements.iter().any(held) || elements.iter().any(|e| held(e) && !is_known_model_record(e, ctx)) {
         return None;
     }
     let (child, prefix) = elements.split_last()?;
     // Rails' `polymorphic_path` reads every element ahead of the record: a scope symbol (`:admin`) names a route
     // segment and takes no argument, a parent record (`article`) names one and takes its key. Not the first element
     // alone: `[:admin, article, comment]` and `[project, task, note]` route through all of them.
-    let mut parts: Vec<String> = Vec::new();
-    let mut parents: Vec<(Expr, String)> = Vec::new();
+    let mut segments: Vec<Segment> = Vec::new();
     for element in prefix {
         match &*element.node {
-            ExprNode::Lit { value: Literal::Sym { value } } => parts.push(value.as_str().to_string()),
+            ExprNode::Lit { value: Literal::Sym { value } } => segments.push(Segment { name: value.as_str().to_string(), record: None }),
             // An ivar would have been pre-rewritten to a local.
             ExprNode::Var { name, .. } => {
                 let singular = parent_model_key(element, name.as_str(), ctx);
-                parts.push(singular.clone());
-                parents.push((element.clone(), singular));
+                segments.push(Segment { name: singular, record: Some(element.clone()) });
             }
             ExprNode::Send { recv: None, method, args, block: None, .. } if args.is_empty() => {
                 let singular = parent_model_key(element, method.as_str(), ctx);
-                parts.push(singular.clone());
-                parents.push((element.clone(), singular));
+                segments.push(Segment { name: singular, record: Some(element.clone()) });
+            }
+            // `@card.loan`: its model names the segment, never the method (`loan.owner` holding a Reader is `reader`).
+            _ if matches!(element.ty.as_ref().map(|t| t.peel_nilable()), Some(crate::ty::Ty::Class { .. })) => {
+                let singular = parent_model_key(element, "", ctx);
+                segments.push(Segment { name: singular, record: Some(element.clone()) });
             }
             _ => return None,
         }
     }
-    // Scope symbols alone are `scoped_record_form`'s.
-    if parents.is_empty() {
+    // Scope symbols alone are `scoped_record_form`'s, where the record is a name.
+    let named = match &*child.node {
+        ExprNode::Var { .. } => !held(child),
+        ExprNode::Ivar { .. } => true,
+        ExprNode::Send { recv: None, args, block: None, .. } => args.is_empty(),
+        _ => false,
+    };
+    if segments.iter().all(|segment| segment.record.is_none()) && named {
         return None;
     }
-    let prefix_name = parts.join("_");
 
     // `Class.new(...)`, by definition not persisted: the nested collection path with method :post.
     let constructed = match &*child.node {
         ExprNode::Send { recv: Some(child_recv), method, .. } if method.as_str() == "new" => match &*child_recv.node {
-            ExprNode::Const { path } => Some(path.last()?.as_str().to_string()),
+            ExprNode::Const { path } => Some(path.iter().map(|p| p.as_str()).collect::<Vec<_>>().join("::")),
             _ => None,
         },
         _ => None,
@@ -2440,41 +2691,72 @@ fn nested_resource_form(
     // A record of a known model (`comment`): the member path once persisted, as Rails' `polymorphic_path` picks.
     let typed = match child.ty.as_ref().map(|t| t.peel_nilable()) {
         Some(crate::ty::Ty::Class { id, .. }) if constructed.is_none() && !matches!(&*child.node, ExprNode::Send { method, .. } if method.as_str() == "new") => {
-            Some(id.0.as_str().rsplit("::").next()?.to_string())
+            Some(id.0.as_str().to_string())
         }
         _ => None,
     };
     let class_name = constructed.clone().or(typed)?;
-    let class_name = class_name.as_str();
-    let child_singular = snake_case(class_name);
+    let child_singular = ctx.model_param_keys.get(&class_name).cloned().unwrap_or_else(|| crate::naming::model_param_key(&class_name));
     let child_plural = crate::naming::pluralize_snake(&child_singular);
     let child_collection = crate::lower::routes::collection_name(&child_singular, &child_plural);
 
     let key = |e: Expr, singular: &str| send(Some(e), if ctx.slug_models.contains(singular) { "to_param" } else { "id" }, Vec::new(), None, false);
-    let parent_keys: Vec<Expr> = parents.iter().map(|(e, singular)| key(e.clone(), singular)).collect();
-    // RouteHelpers.<prefix>_<child collection>_path(parent.id, ...)
-    let collection_name = format!("{prefix_name}_{child_collection}_path");
-    let action = send(Some(route_helpers()), &collection_name, parent_keys.clone(), None, true);
-
-    if constructed.is_some() {
-        return Some((child.clone(), child_singular, action, None));
-    }
     // Not the child again: the form binds it to `record` first, and a `comments.build` read three times builds three.
-    let read = Expr::new(Span::synthetic(), ExprNode::Var { id: VarId(0), name: Symbol::from(record) });
+    let mut read = Expr::new(Span::synthetic(), ExprNode::Var { id: VarId(0), name: Symbol::from(record) });
+    read.ty = child.ty.clone();
     let persisted = send(Some(read.clone()), "persisted?", Vec::new(), None, false);
-    let member_name = format!("{prefix_name}_{child_singular}_path");
-    let mut member_args = parent_keys;
-    member_args.push(key(read, &child_singular));
-    let member = send(Some(route_helpers()), &member_name, member_args, None, true);
-    // Only the arms the route table defines, as the plain record's form does.
-    let has_member = ctx.route_helper_names.is_empty() || ctx.route_helper_names.contains(&member_name);
-    let has_collection = ctx.route_helper_names.is_empty() || ctx.route_helper_names.contains(&collection_name);
-    let action = match (has_member, has_collection) {
-        (true, false) => member,
-        (false, true) => action,
-        _ => Expr::new(Span::synthetic(), ExprNode::If { cond: persisted.clone(), then_branch: member, else_branch: action }),
+    let has = |name: &str| ctx.route_helper_names.contains(name);
+    // RouteHelpers.<prefix>_<child>_path(parent.id, …, record.id) once persisted, else <prefix>_<children>_path(parent.id, …).
+    let action_under = |kept: &[Segment]| -> (Expr, bool) {
+        let prefix: String = kept.iter().map(|segment| format!("{}_", segment.name)).collect();
+        let keys: Vec<Expr> = kept.iter().filter_map(|segment| Some(key(segment.record.clone()?, &segment.name))).collect();
+        let (collection_name, member_name) = (format!("{prefix}{child_collection}_path"), format!("{prefix}{child_singular}_path"));
+        let collection = send(Some(route_helpers()), &collection_name, keys.clone(), None, true);
+        if constructed.is_some() {
+            return (collection, has(&collection_name));
+        }
+        let record_key = key(read.clone(), &child_singular);
+        let member = send(Some(route_helpers()), &member_name, keys.iter().cloned().chain([record_key.clone()]).collect(), None, true);
+        // Only the arms the route table defines, as the plain record's form does.
+        let action = match (has(&member_name), has(&collection_name)) {
+            (true, false) => member,
+            (false, true) => collection,
+            _ => Expr::new(Span::synthetic(), ExprNode::If { cond: persisted.clone(), then_branch: member, else_branch: collection }),
+        };
+        // The record's own class picks its route.
+        let action = sti_action(ctx, &read, &child_singular, &persisted, &record_key, action, (&prefix, &keys));
+        (action, has(&member_name) || has(&collection_name))
     };
-    Some((child.clone(), child_singular, action, Some(persisted)))
+    let action = without_nil_parents(&segments, Vec::new(), &action_under).0;
+    let persisted = constructed.is_none().then_some(persisted);
+    Some((child.clone(), child_singular, action, persisted))
+}
+
+/// What one element ahead of the record adds to the route: a scope's name, or a parent's and its key.
+#[derive(Clone)]
+struct Segment {
+    name: String,
+    record: Option<Expr>,
+}
+
+/// The action under `rest`, with a route of its own for each parent that is nil: Rails drops a nil from the list before
+/// it names the route.
+fn without_nil_parents(rest: &[Segment], kept: Vec<Segment>, action_under: &dyn Fn(&[Segment]) -> (Expr, bool)) -> (Expr, bool) {
+    let Some((next, rest)) = rest.split_first() else { return action_under(&kept) };
+    let mut with = kept.clone();
+    with.push(next.clone());
+    let present = without_nil_parents(rest, with, action_under);
+    let nilable = next.record.as_ref().filter(|parent| {
+        matches!(parent.ty.as_ref(), Some(crate::ty::Ty::Union { variants }) if variants.iter().any(|v| matches!(v, crate::ty::Ty::Nil)))
+    });
+    let Some(parent) = nilable else { return present };
+    // Not where the shorter route does not exist: Rails raises there, and so does the nil's key.
+    let absent = without_nil_parents(rest, kept, action_under);
+    if !absent.1 {
+        return present;
+    }
+    let cond = send(Some(parent.clone()), "nil?", Vec::new(), None, false);
+    (Expr::new(Span::synthetic(), ExprNode::If { cond, then_branch: absent.0, else_branch: present.0 }), true)
 }
 
 /// A parent record's route segment and `slug_models` key: its model's, not its local's spelling (`parent_article`
@@ -3014,7 +3296,7 @@ mod tests {
         let text = emitted_text(&out);
         // Rails slices `id` ahead of the `action` it adds (html_options_for_form_with).
         assert!(text.contains("<form\u{0} action="), "{text:?}");
-        assert!(text.contains("<form_with>"), "{text}");
+        assert!(text.contains("<_form_with_entry>"), "{text}");
         assert!(text.contains("method_override_input"), "{text}");
         assert!(text.contains("csrf_token_hidden_input"), "{text}");
     }
@@ -3062,6 +3344,7 @@ mod tests {
             locals: Vec::new(),
             ivar_params: Vec::new(),
             assigned_locals: Vec::new(),
+            captured_locals: Default::default(),
             nested_assigned_locals: Vec::new(),
             arg_name: String::new(),
             resource_dir: String::new(),
@@ -3081,9 +3364,11 @@ mod tests {
             model_lineage: Default::default(),
             slug_models: Default::default(),
             sti_route_stems: Default::default(),
+            sti_named_by_row: Default::default(),
             bool_readers: Default::default(),
             int_readers: Default::default(),
             scalar_columns: Default::default(),
+            column_names: Default::default(),
             kept_empty_columns: Default::default(),
             time_columns: Default::default(),
             store_readers: Default::default(),

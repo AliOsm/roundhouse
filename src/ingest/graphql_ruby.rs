@@ -431,7 +431,7 @@ pub(super) fn lower_graphql_types(app: &mut crate::App) {
     // of the same name (GitLab's `Lazy.force(value)`) is the same operation.
     for (class, force) in &lazy {
         let index = by_name[class];
-        for method in &mut app.library_classes[index].methods {
+        for method in app.library_classes[index].methods_mut() {
             if method.name == *force {
                 method.signature = Some(Ty::Fn(Box::new(FnTy {
                     params: Vec::new().into(),
@@ -450,7 +450,7 @@ pub(super) fn lower_graphql_types(app: &mut crate::App) {
         let Some(mut methods) = synthesize(&app.library_classes[index], &source, &spans) else {
             continue;
         };
-        app.library_classes[index].methods.append(&mut methods);
+        app.library_classes[index].add_methods(std::mem::take(&mut methods));
         match record {
             Some(mut record) => {
                 record.synthesized = synthesized;
@@ -574,7 +574,7 @@ impl<'a> Ctx<'a> {
     fn field_macros(&self, chain: &[&'a LibraryClass]) -> HashSet<Symbol> {
         let mut out = HashSet::default();
         for class in chain {
-            for method in &class.methods {
+            for method in class.methods() {
                 if !matches!(method.receiver, MethodReceiver::Class) {
                     continue;
                 }
@@ -616,8 +616,7 @@ impl<'a> Ctx<'a> {
     /// The nearest instance method `name` along `chain`.
     fn defined(&self, chain: &[&'a LibraryClass], name: &str) -> Option<&'a MethodDef> {
         chain.iter().find_map(|c| {
-            c.methods
-                .iter()
+            c.methods()
                 .find(|m| m.name.as_str() == name && matches!(m.receiver, MethodReceiver::Instance))
         })
     }
@@ -643,8 +642,7 @@ fn plumbing(
 ) -> Option<()> {
     let instance_defs = |name: &'static str| {
         chain.iter().enumerate().flat_map(move |(depth, c)| {
-            c.methods
-                .iter()
+            c.methods()
                 .filter(move |m| {
                     m.name.as_str() == name && matches!(m.receiver, MethodReceiver::Instance)
                 })
@@ -1164,11 +1162,10 @@ fn synthesize(
         expr.node.for_each_child_mut(&mut |child| mark(child, span));
     }
     let fallback = class
-        .methods
-        .first()
+        .methods().next()
         .map(|m| m.name_span)
         .unwrap_or_else(Span::synthetic);
-    let mut methods = parsed.remove(0).methods;
+    let mut methods = parsed.remove(0).take_methods();
     for method in &mut methods {
         let span = spans.get(&method.name).copied().unwrap_or(fallback);
         mark(&mut method.body, span);
@@ -1506,24 +1503,6 @@ fn root_types(
 /// A constant written inside `scope`, resolved against `known` the way
 /// Ruby's lexical lookup would find it (innermost namespace first).
 fn resolve_const(path: &[Symbol], scope: &ClassId, known: &HashSet<ClassId>) -> Option<ClassId> {
-    // `::Types::Foo` keeps its root as an empty first segment, and skips the
-    // lexical walk: only the top level answers it.
-    if path.first().is_some_and(|s| s.as_str().is_empty()) {
-        let id = ClassId(Symbol::from(
-            path[1..]
-                .iter()
-                .map(|s| s.as_str())
-                .collect::<Vec<_>>()
-                .join("::"),
-        ));
-        return known.contains(&id).then_some(id);
-    }
-    let written: Vec<&str> = path.iter().map(|s| s.as_str()).collect();
-    let segments: Vec<&str> = scope.0.as_str().split("::").collect();
-    (0..=segments.len()).rev().find_map(|n| {
-        let mut candidate: Vec<&str> = segments[..n].to_vec();
-        candidate.extend(&written);
-        let id = ClassId(Symbol::from(candidate.join("::")));
-        known.contains(&id).then_some(id)
-    })
+    super::lexical_const::resolve(path, scope.0.as_str(), |name| known.contains(&ClassId(Symbol::from(name))))
+        .map(|name| ClassId(Symbol::from(name.as_str())))
 }

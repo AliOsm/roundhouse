@@ -24,6 +24,20 @@ pub(crate) mod ty;
 
 pub use runtime_method::emit_method;
 
+/// Render a library unit with the same cross-class constructor signatures
+/// used in project emission.
+pub fn emit_library_classes(classes: &[crate::dialect::LibraryClass]) -> Result<String, String> {
+    let mut classes = classes.to_vec();
+    let registry = decide::str_color::build_registry(&classes, &[]);
+    decide::str_color::color_classes(&mut classes, &registry);
+    crate::analyze::mutates_self::propagate(&mut classes);
+    decide::decide_classes(&mut classes);
+    let ctx = collect_global_class_methods(&[], None, None, &[], &[], &[], &classes);
+    expr::with_emit_ctx(ctx, || {
+        classes.iter().map(library::emit_library_class).collect()
+    })
+}
+
 pub(crate) use ctx::EmitCtx;
 
 // Not `library::emit_module` itself: it needs an emit context, which a test outside the crate cannot make.
@@ -550,13 +564,15 @@ pub fn emit(app: &App) -> Vec<EmittedFile> {
     let (mut model_lcs, model_registry): (
         Vec<crate::dialect::LibraryClass>,
         crate::det::HashMap<crate::ident::ClassId, crate::analyze::ClassInfo>,
-    ) = if !app.models.is_empty() {
-        let (mut lcs, registry) = crate::lower::lower_models_with_registry_params_and_views(
-            &app.models,
-            &app.schema,
-            &app.views,
-            vec![],
-            &params_specs,
+    ) = if app.models.is_empty() && !app.library_classes.iter().any(|lc| {
+        crate::lower::model_to_library::emits_generic_class(app, lc)
+    }) {
+        // With no model namespace, framework tests must use their RBS
+        // signatures. A synthetic model registry would shadow those entries.
+        (Vec::new(), crate::det::HashMap::default())
+    } else {
+        let (mut lcs, registry) = crate::lower::model_to_library::lower_with_generic_classes(
+            app, vec![], &params_specs,
         );
         let str_color_registry = crate::emit::rust::decide::str_color::build_registry(&lcs, &[]);
         crate::emit::rust::decide::str_color::color_classes(&mut lcs, &str_color_registry);
@@ -564,8 +580,6 @@ pub fn emit(app: &App) -> Vec<EmittedFile> {
         crate::analyze::block_refine::propagate(&mut lcs);
         decide::decide_classes(&mut lcs);
         (lcs, registry)
-    } else {
-        (Vec::new(), crate::det::HashMap::default())
     };
 
     let route_helper_funcs = crate::lower::lower_rust_route_helpers(app);
@@ -630,10 +644,10 @@ pub fn emit(app: &App) -> Vec<EmittedFile> {
                 .entry(struct_name)
                 .and_modify(|acc: &mut crate::dialect::LibraryClass| {
                     let seen: std::collections::BTreeSet<String> =
-                        acc.methods.iter().map(|m| m.name.as_str().to_string()).collect();
-                    for m in lc.methods.clone() {
+                        acc.methods().map(|m| m.name.as_str().to_string()).collect();
+                    for m in lc.methods().cloned().collect::<Vec<_>>() {
                         if !seen.contains(m.name.as_str()) {
-                            acc.methods.push(m);
+                            acc.add_method(m);
                         }
                     }
                 })
@@ -784,8 +798,7 @@ pub fn emit(app: &App) -> Vec<EmittedFile> {
             // (abstract, no table) and synthesized Row classes (no
             // adapter methods).
             let needs_ar_shim = lc
-                .methods
-                .iter()
+                .methods()
                 .any(|m| m.name.as_str() == "_adapter_insert");
             // Per-model lifecycle hooks emitted by the lowerer:
             // `before_destroy` exists when the model declares
@@ -800,8 +813,7 @@ pub fn emit(app: &App) -> Vec<EmittedFile> {
             // not every model has the hook; emitting a bare call to
             // a missing method would E0599.
             let has_before_destroy = lc
-                .methods
-                .iter()
+                .methods()
                 .any(|m| m.name.as_str() == "before_destroy");
             // After-commit lifecycle hooks emitted by the lowerer when the
             // model declares `broadcasts_to` / `after_*_commit` (Comment in
@@ -814,7 +826,7 @@ pub fn emit(app: &App) -> Vec<EmittedFile> {
             // The hooks are `&self` methods; calling them on `&mut self`
             // auto-reborrows. Fired after the adapter write so `self.id`
             // (and the persisted row) are in place.
-            let has_method = |n: &str| lc.methods.iter().any(|m| m.name.as_str() == n);
+            let has_method = |n: &str| lc.methods().any(|m| m.name.as_str() == n);
             // In the runtime Base's order: the lifecycle's own hook, then `after_save_commit`, then `after_commit`.
             let hooks = |names: &[&str]| -> String {
                 names.iter().filter(|n| has_method(n)).map(|n| format!(" self.{n}();")).collect()
@@ -1155,6 +1167,9 @@ pub fn emit(app: &App) -> Vec<EmittedFile> {
             view_entries.push((stem, struct_name));
         }
         files.push(emit_views_mod_rs(&view_entries));
+    } else if !model_lcs.is_empty() {
+        // MODEL_IMPORTS includes crate::views even for a library-only project.
+        files.push(emit_views_mod_rs(&[]));
     }
 
     // Controllers — controller LCs with `origin: None` go to
@@ -1452,7 +1467,7 @@ pub fn emit(app: &App) -> Vec<EmittedFile> {
             // `impl`. Helpers (non-test methods on the test class) ride
             // along with the same flip; they become free fns reachable
             // by tests in the same file.
-            for m in &mut lc.methods {
+            for m in lc.methods_mut() {
                 m.receiver = crate::dialect::MethodReceiver::Class;
             }
 
@@ -1464,7 +1479,7 @@ pub fn emit(app: &App) -> Vec<EmittedFile> {
             decide::decide_classes(&mut tmp_lcs);
             let lc = tmp_lcs.into_iter().next().unwrap();
 
-            let body = match library::emit_module(&lc.methods) {
+            let body = match library::emit_module(&lc.methods().cloned().collect::<Vec<_>>()) {
                 Ok(s) => s,
                 Err(e) => emit_failure_stub(&format!("test `{class_name}`"), &e),
             };
@@ -1695,7 +1710,7 @@ fn lc_calls_method(lc: &crate::dialect::LibraryClass, method: &str) -> bool {
         e.node.for_each_child(&mut |c| found = found || walk(c, method));
         found
     }
-    lc.methods.iter().any(|m| walk(&m.body, method))
+    lc.methods().any(|m| walk(&m.body, method))
 }
 
 /// Add the `action_name` field to the controller struct in `body`. The
@@ -2062,7 +2077,7 @@ fn render_route_helpers_bare_wrappers(lc: &crate::dialect::LibraryClass) -> Stri
     let mut out = String::from(
         "\n// Wedge 2c.3 bare-fn compat shims — delegate to `impl RouteHelpers`.\n",
     );
-    for m in &lc.methods {
+    for m in lc.methods() {
         let name = m.name.as_str();
         // Skip non-public / synthetic helpers.
         if name.starts_with('_') {
@@ -2117,7 +2132,7 @@ fn render_fixture_bare_wrappers(
     let mut out = String::from(
         "\n// Wedge 2c.3 bare-fn compat shims — delegate to the impl.\n",
     );
-    for m in &lc.methods {
+    for m in lc.methods() {
         if !matches!(m.receiver, MethodReceiver::Class) {
             continue;
         }
@@ -2367,10 +2382,10 @@ fn emit_models_mod_rs(lcs: &[crate::dialect::LibraryClass]) -> EmittedFile {
     // in Comment's own belongs_to validate, `Vec<Comment>` in
     // Article#comments) compiles without per-target use plumbing.
     for (stem, _) in &entries {
-        lines.push(format!("pub mod {stem};"));
+        lines.push(format!("pub mod {};", expr::util::escape_rust_keyword(stem)));
     }
     for (stem, name) in &entries {
-        lines.push(format!("pub use {stem}::{name};"));
+        lines.push(format!("pub use {}::{name};", expr::util::escape_rust_keyword(stem)));
     }
     EmittedFile {
         path: PathBuf::from("src/models/mod.rs"),
@@ -2530,7 +2545,7 @@ fn collect_global_class_methods(
         // name call across the recv kinds. The downstream caller
         // (emit_send Const-recv arm) picks the entry by method name;
         // it doesn't care about receiver kind.
-        for m in &lc.methods {
+        for (m, key) in LibraryClass::parameter_keys(lc.methods()) {
             if m.mutates_self {
                 out_mutating.insert(m.name.as_str().to_string());
             }
@@ -2569,12 +2584,12 @@ fn collect_global_class_methods(
             // syntactic difference; Rust always names the constructor
             // `new`). Mirrors the same alias in `collect_class_method
             // _param_tys` (library.rs) used for self-class lookups.
-            if m.name.as_str() == "initialize" {
+            if m.receiver == crate::dialect::MethodReceiver::Instance && m.name.as_str() == "initialize" {
                 entry.insert("new".to_string(), params.clone());
                 defaults_entry.insert("new".to_string(), defaults.clone());
             }
-            entry.insert(m.name.as_str().to_string(), params);
-            defaults_entry.insert(m.name.as_str().to_string(), defaults);
+            entry.insert(key.to_string(), params);
+            defaults_entry.insert(key.into_owned(), defaults);
         }
     }
 
@@ -2613,7 +2628,35 @@ fn collect_global_class_methods(
     for lc in runtime_lcs {
         collect_one(lc, &mut out, &mut out_defaults, &mut out_mutating, &mut out_instance);
     }
+    let mut generic_classes = crate::det::HashMap::default();
+    for class in model_lcs.iter().chain(runtime_lcs) {
+        let Some(params) = class.class_params() else { continue };
+        let name = class.name.0.as_str().rsplit("::").next().unwrap();
+        let mut info = ctx::GenericClass { arity: params.names.len(), ..Default::default() };
+        let mut occupied: crate::det::HashSet<String> = class.methods()
+            .map(|m| expr::sanitize_ident(m.name.as_str())).collect();
+        for method in class.methods() {
+            let key = method.name.as_str();
+            if method.receiver == crate::dialect::MethodReceiver::Instance {
+                if let Some(Ty::Fn(sig)) = &method.signature
+                    && sig.ret.contains_class_param()
+                {
+                    info.results.insert(key.to_owned(), sig.ret.clone());
+                }
+            } else if out_instance[name].contains(key) {
+                let alias = expr::util::method_alias("class_", key, &mut occupied);
+                info.aliases.insert(key.to_owned(), alias);
+            }
+        }
+        generic_classes.insert(name.to_owned(), info);
+    }
+    let (generic_hash_keys, generic_hash_defaults, generic_json) =
+        library::generic_bounds(model_lcs.iter().chain(runtime_lcs), &out);
     EmitCtx {
+        generic_classes,
+        generic_hash_keys,
+        generic_hash_defaults,
+        generic_json,
         global_class_methods: out,
         global_class_method_defaults: out_defaults,
         global_mutating_methods: out_mutating,

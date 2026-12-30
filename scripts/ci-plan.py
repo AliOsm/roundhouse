@@ -443,12 +443,15 @@ SPINEL = [
 ]
 # Path-owned or Full-only; not in the bulk SPINEL / spinel_lane suite.
 SPINEL_FULL_OR_PATH = ("campfire-smoke", "sidekiq-live")
+# The TypeScript and Go ledgers of tests/differential_probes.rs: Full, or a change to the probes themselves.
+PROBES = "differential-probes"
+PROBE_INPUTS = ("tests/differential_probes", "tests/support/differential_probes")
 # Unknown-input / explicit spinel_lane advisory suite. PR `ci:spinel` uses the
 # narrower CORE focus lane (built in focus_plan) and makes those jobs required.
 # Main pushes no longer force this lane: path ownership, `ci:spinel`, or Full
 # (`full-ci` / `ci:full` / `[ci full]`) select Spinel instead.
 SPINEL_LANE = [*BASE, *SPINEL, "build-site", "archive-results"]
-ADVISORY = (set(SPINEL) | set(SPINEL_FULL_OR_PATH)) - {"campfire-archive-build"}
+ADVISORY = (set(SPINEL) | set(SPINEL_FULL_OR_PATH) | {PROBES}) - {"campfire-archive-build"}
 # Extra-language ledger jobs: advisory on Full/path unless a focus label
 # makes them required for a fix round.
 LEDGER_EXTRAS = {"compare-extra", "smoke-extra"}
@@ -944,6 +947,8 @@ def native_coverage(path):
             "sqlite_adapter.rb",
         }:
             owned_tests.add("date_columns_spinel")
+        if name == "sqlite_adapter.rb":
+            owned_tests.add("row_from_raw_hash_spinel")
         if name in {
             "active_record_date_serialization.rb",
             "active_record_serialization.rb",
@@ -1056,6 +1061,7 @@ def select(
     targets, smoke = set(), set()
     jobs_selected, spinel_tests = set(), set()
     wasm = site = spinel = False
+    wasm_check = ""
     reasons = []
     for path in paths:
         # The module every suite names, not the file it presents: the owners below are keyed by the module.
@@ -1160,6 +1166,9 @@ def select(
             spinel = True
             jobs_selected.add("sidekiq-live")
             reasons.append(f"{path}: live Sidekiq gate")
+        if path.startswith(PROBE_INPUTS):
+            jobs_selected.add(PROBES)
+            reasons.append(f"{path}: differential probes on TypeScript and Go")
         if target in TARGETS or target == "spinel":
             owners = (
                 {"ruby", "jruby", "spinel"}
@@ -1189,6 +1198,9 @@ def select(
         if path.startswith("wasm/"):
             wasm = True
             reasons.append(f"{path}: WASM/browser compiler")
+        # Not only wasm/: the browser compiler is the whole crate with modules left out for wasm32, and a src/ change that named one of them reached main green (#3543).
+        if not wasm_check and (path.startswith(("src/", ".github/actions/build-wasm/")) or path in {"Cargo.toml", "Cargo.lock", "build.rs"}):
+            wasm_check = path
         if path.startswith(("site/", "docs/guide/")):
             site = wasm = True
         # The docs renderer and Progress build alone and offline, with no
@@ -1229,6 +1241,7 @@ def select(
         reasons.append("full validation requested")
         jobs_selected.update(SPINEL)
         jobs_selected.update(SPINEL_FULL_OR_PATH)
+        jobs_selected.add(PROBES)
         spinel_tests.update(SPINEL_TESTS)
     if spinel:
         jobs_selected.add("spinel-build")
@@ -1254,6 +1267,10 @@ def select(
         jobs.append("browser-smoke-typescript")
     if wasm:
         jobs.extend(["build-wasm", "browser-smoke-ide"])
+    elif wasm_check:
+        # Not the release build: a check answers whether the crate still compiles for wasm32, in a fraction of the time.
+        jobs.append("wasm-check")
+        reasons.append(f"{wasm_check}: the browser compiler must still compile")
     if floor_smoke or extra_smoke or site:
         jobs.append("build-site")
     if floor_smoke:
@@ -1270,7 +1287,7 @@ def select(
         jobs_selected.add("archive-results")
     jobs.extend(
         j
-        for j in [*SPINEL, *SPINEL_FULL_OR_PATH, "archive-results", "docs-site"]
+        for j in [*SPINEL, *SPINEL_FULL_OR_PATH, PROBES, "archive-results", "docs-site"]
         if j in jobs_selected
     )
     if publish:

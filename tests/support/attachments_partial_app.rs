@@ -6,7 +6,7 @@ use super::emit_and_run;
 pub const WANT: &str = "<ul><li class=\"att\">notes v1.txt</li> </ul>";
 
 pub const SCRIPT: &str = r##"doc = Doc.create!(name: "doc")
-doc.files.attach("hello", "notes v1.txt", "text/plain")
+doc.files.attach_blob(ActiveStorage::Blob.create_and_upload!("hello", "notes v1.txt", "text/plain"))
 puts Views::Docs.show(doc).gsub(/\s+/, " ")
 "##;
 

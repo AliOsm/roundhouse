@@ -149,6 +149,10 @@ pub struct JobPlan {
     /// place: each key and its value as JSON text.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sidekiq_options: Vec<(String, String)>,
+    /// The job's code may read what its payload says of it (`job_id`, `arguments`): not every job, as reading it back costs
+    /// each run.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reads_itself: bool,
 }
 
 impl JobPlan {
@@ -184,10 +188,10 @@ pub fn plan_jobs(app: &App, jobs: &BTreeSet<String>, wrapped: &BTreeSet<String>)
     let mut plans = Vec::new();
     for name in wrapped {
         let Some(lc) = app.library_classes.iter().rev().find(|lc| lc.name.0.as_str() == name
-            && lc.methods.iter().any(|m| m.receiver == crate::dialect::MethodReceiver::Instance && m.name.as_str() == "perform")) else {
+            && lc.methods().any(|m| m.receiver == crate::dialect::MethodReceiver::Instance && m.name.as_str() == "perform")) else {
             continue;
         };
-        let Some(perform) = lc.methods.iter().find(|m| {
+        let Some(perform) = lc.methods().find(|m| {
             m.receiver == crate::dialect::MethodReceiver::Instance && m.name.as_str() == "perform"
         }) else {
             continue;
@@ -221,9 +225,49 @@ pub fn plan_jobs(app: &App, jobs: &BTreeSet<String>, wrapped: &BTreeSet<String>)
             handlers: if sidekiq { handlers(app, lc) } else { Vec::new() },
             retry_jitter: retry_jitter(app, lc),
             sidekiq_options: if sidekiq { sidekiq_options(app, lc) } else { Vec::new() },
+            reads_itself: reads_itself(app, lc),
         });
     }
     plans
+}
+
+fn reads_itself(app: &App, lc: &LibraryClass) -> bool {
+    const READ: &[&str] = &[
+        "job_id", "arguments", "queue_name", "priority", "executions", "provider_job_id", "scheduled_at", "enqueued_at", "serialize",
+        "deserialize", "retry_job",
+    ];
+    fn hands_self(arg: &Expr) -> bool {
+        match &*arg.node {
+            ExprNode::SelfRef => true,
+            ExprNode::Array { elements, .. } => elements.iter().any(hands_self),
+            ExprNode::Hash { entries, .. } => entries.iter().any(|(_, v)| hands_self(v)),
+            _ => false,
+        }
+    }
+    // Not by a read's receiver alone: a job handed to other code (`Audit.record(self)`) may be read there.
+    fn reads(e: &Expr) -> bool {
+        if let ExprNode::Send { method, args, .. } = &*e.node
+            && (READ.contains(&method.as_str()) || args.iter().any(hands_self))
+        {
+            return true;
+        }
+        let mut hit = false;
+        e.node.for_each_child(&mut |c| hit = hit || reads(c));
+        hit
+    }
+    // Not one opening of each: a helper `perform` calls may sit in another file's.
+    let mut names: Vec<crate::ident::ClassId> = ancestry(app, lc).into_iter().map(|c| c.name.clone()).collect();
+    let mut at = 0;
+    while at < names.len() {
+        let name = names[at].clone();
+        for opening in app.library_classes.iter().filter(|c| c.name == name) {
+            let more: Vec<_> = opening.includes().filter(|id| !names.contains(id)).cloned().collect();
+            names.extend(more);
+        }
+        at += 1;
+    }
+    let mut seen = app.library_classes.iter().filter(|c| names.contains(&c.name));
+    seen.any(|c| c.methods().any(|m| READ.contains(&m.name.as_str()) || reads(&m.body)) || c.calls().any(reads))
 }
 
 /// One call site: the positional argument types, in order (`None` for an
@@ -316,7 +360,7 @@ fn unattributed_jobs(app: &App, jobs: &BTreeSet<String>) -> (BTreeSet<String>, V
         if !jobs.contains(lc.name.0.as_str()) {
             continue;
         }
-        for m in &lc.methods {
+        for m in lc.methods() {
             let mut hit = false;
             find_self_enqueues(&m.body, &mut hit);
             if hit {
@@ -738,7 +782,7 @@ fn handler_literal(app: &App, owner: &LibraryClass, call: &Expr) -> Option<JobHa
     handler_form(app, owner, call)?.ok()
 }
 
-/// `None` for a call that is neither `retry_on` nor `discard_on`; else
+/// `None` for a call that declares no handler; else
 /// the handler, or why the runtime can't carry it: a block, an option
 /// that isn't literal or isn't known, or an exception class the emitted
 /// tree doesn't define. Under `:sidekiq` that is an error
@@ -749,6 +793,7 @@ fn handler_form(app: &App, owner: &LibraryClass, call: &Expr) -> Option<Result<J
     let retry = match method.as_str() {
         "retry_on" => true,
         "discard_on" => false,
+        "rescue_from" | "after_discard" => return Some(Err(format!("`{method}` isn't supported"))),
         _ => return None,
     };
     Some(handler_parts(app, owner, method.as_str(), retry, args, block.is_some()))
@@ -1095,7 +1140,7 @@ pub fn apply_ruby(lcs: &mut [LibraryClass], app: &App) {
         // a scheduled payload job is reloaded and held to COMMIT as an
         // unscheduled one is.
         if plan.is_payload() {
-            if let Some(with) = lc.methods.iter_mut().find(|m| {
+            if let Some(with) = lc.methods_mut().find(|m| {
                 m.receiver == crate::dialect::MethodReceiver::Class && m.name.as_str() == "perform_later_with"
             }) {
                 let span = with.name_span;
@@ -1115,7 +1160,7 @@ pub fn apply_ruby(lcs: &mut [LibraryClass], app: &App) {
                 }
             }
         }
-        let Some(wrapper) = lc.methods.iter_mut().find(|m| {
+        let Some(wrapper) = lc.methods_mut().find(|m| {
             m.receiver == crate::dialect::MethodReceiver::Class && m.name.as_str() == "perform_later"
         }) else {
             continue;
@@ -1189,7 +1234,7 @@ fn fallback_spans(app: &App, plan: &JobPlan) -> Vec<crate::span::Span> {
     let mut spans = Vec::new();
     crate::lower::for_each_hook_body_ref(app, &mut |body| visit(body, &plan.job, None, &mut spans));
     for lc in &app.library_classes {
-        for m in &lc.methods { visit(&m.body, &plan.job, Some(lc.name.0.as_str()), &mut spans); }
+        for m in lc.methods() { visit(&m.body, &plan.job, Some(lc.name.0.as_str()), &mut spans); }
     }
     for (i, source) in app.sources.iter().enumerate().filter(|(_, s)| s.path.ends_with("config/recurring.yml")) {
         let mut parser = Parser::new_from_str(&source.text);
@@ -1368,6 +1413,20 @@ fn rewrite_enqueue(body: &mut Expr, plan: &JobPlan, args: Vec<Expr>, sidekiq: Op
             },
         );
         payload.ty = Some(Ty::Str);
+        if let Some(at) = at.as_ref().filter(|_| plan.reads_itself) {
+            // Not left to the queue alone: `set(queue:, wait:)` is what the job's own `queue_name` and `scheduled_at` answer.
+            payload = Expr::new(
+                span,
+                ExprNode::Send {
+                    recv: Some(Expr::new(span, ExprNode::Const { path: vec![Symbol::from("ActiveJob"), Symbol::from("Payload")] })),
+                    method: Symbol::from("placed"),
+                    args: vec![at.clone(), queue.clone(), payload],
+                    block: None,
+                    parenthesized: true,
+                },
+            );
+            payload.ty = Some(Ty::Str);
+        }
         let mut call = Expr::new(
             span,
             ExprNode::Send {
@@ -1571,7 +1630,7 @@ pub fn registry_source_with_broadcasts(
         }
     }
 
-    s.push_str("  def self.perform(job_class, args)\n");
+    s.push_str("  def self.perform(job_class, args, job_data = nil)\n");
     if payload.is_empty() && broadcasts.is_empty() {
         s.push_str("    false\n");
     } else {
@@ -1599,10 +1658,40 @@ pub fn registry_source_with_broadcasts(
                     call_args.push(read_expr(&p.codec, &format!("args, {i}")));
                 }
             }
-            if call_args.is_empty() {
-                s.push_str(&format!("      {}.new.perform\n", plan.job));
+            let job = if plan.reads_itself {
+                // Not read inside the call: one that raises (a record gone since) must leave nothing of this job behind it.
+                let mut own = String::from("      own = []\n");
+                let mut keywords = String::new();
+                for (i, (arg, p)) in call_args.iter_mut().zip(&plan.params).enumerate() {
+                    let local = format!("a{i}");
+                    let value = arg.trim_start_matches('*');
+                    let value = if p.keyword { value.split_once(": ").map_or(value, |(_, v)| v) } else { value };
+                    s.push_str(&format!("      {local} = {value}\n"));
+                    if p.rest {
+                        own.push_str(&format!("      {local}.each {{ |x| own << x }}\n"));
+                        *arg = format!("*{local}");
+                    } else if p.keyword {
+                        let key = ruby_str(p.name.as_str());
+                        keywords.push_str(&format!("      named[:{}] = {local} if ActiveJob::Arguments.keyword_given?(args, {key})\n", p.name.as_str()));
+                        *arg = format!("{}: {local}", p.name.as_str());
+                    } else {
+                        own.push_str(&format!("      own << {local}\n"));
+                        *arg = local;
+                    }
+                }
+                s.push_str(&own);
+                if !keywords.is_empty() {
+                    s.push_str(&format!("      named = {{}}\n{keywords}      own << named unless named.empty?\n"));
+                }
+                s.push_str(&format!("      job = {}.new\n      job.take_payload(job_data, own)\n", plan.job));
+                "job".to_string()
             } else {
-                s.push_str(&format!("      {}.new.perform({})\n", plan.job, call_args.join(", ")));
+                format!("{}.new", plan.job)
+            };
+            if call_args.is_empty() {
+                s.push_str(&format!("      {job}.perform\n"));
+            } else {
+                s.push_str(&format!("      {job}.perform({})\n", call_args.join(", ")));
             }
             s.push_str("      true\n");
         }

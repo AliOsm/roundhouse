@@ -19,8 +19,7 @@ pub(crate) fn diagnostics(app: &App, target: Option<BuildTarget>) -> Vec<Diagnos
         .iter()
         .filter(|lc| lc.is_module)
         .flat_map(|lc| {
-            lc.methods
-                .iter()
+            lc.methods()
                 .filter(|m| m.receiver == MethodReceiver::Class && m.name.as_str() == "included")
                 .map(|m| (&lc.name, m))
         })
@@ -29,7 +28,7 @@ pub(crate) fn diagnostics(app: &App, target: Option<BuildTarget>) -> Vec<Diagnos
         .library_classes
         .iter()
         .filter(|class| !class.is_module)
-        .flat_map(|class| class.methods.iter().map(|m| (class.name.0.as_str(), m)))
+        .flat_map(|class| class.methods().map(|m| (class.name.0.as_str(), m)))
         .chain(app.models.iter().flat_map(|model| model.methods().map(|m| (model.name.0.as_str(), m))))
         .filter(|(_, m)| m.receiver == MethodReceiver::Class && m.name.as_str() == "inherited")
         .collect();

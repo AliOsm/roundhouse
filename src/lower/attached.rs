@@ -98,7 +98,7 @@ fn reuse_when_same_record(cached: Expr) -> Expr {
 /// diagnostic keeps naming the declaration so the variant gap stays
 /// visible.
 /// `x.attach(io: F, filename: N, content_type: C)` →
-/// `x.attach(F.read, N, C)`.
+/// `x.attach_blob(ActiveStorage::Blob.create_and_upload!(F.read, N, C))`.
 ///
 /// Ground the io at the CALL SITE, the same way `signed_id(expires_in:)`
 /// and the controller's `expires_in` are grounded. The runtime's
@@ -319,6 +319,18 @@ fn grounded_io_call(
     );
     let initial_ct = content_type.unwrap_or_else(|| syn(ExprNode::Lit { value: Literal::Nil }, Ty::Nil));
     let ret_ty = if method == "create_and_upload!" { blob_class_ty() } else { Ty::Nil };
+    let send = |recv: Expr, method: &str, args: Vec<Expr>, ty: Ty| {
+        syn(ExprNode::Send { recv: Some(recv), method: Symbol::from(method), args, block: None, parenthesized: true }, ty)
+    };
+    let upload = vec![data, fn_var(), ct_var()];
+    // Not `recv.attach(data, filename, content_type)`: to Rails, three arguments are three attachables.
+    let call = if method == "attach" {
+        let blob = syn(ExprNode::Const { path: vec![Symbol::from("ActiveStorage"), Symbol::from("Blob")] }, blob_class_ty());
+        let blob = send(blob, "create_and_upload!", upload, blob_class_ty());
+        send(recv, "attach_blob", vec![blob], ret_ty)
+    } else {
+        send(recv, method, upload, ret_ty)
+    };
     ExprNode::Seq {
         exprs: vec![
             syn(
@@ -368,16 +380,7 @@ fn grounded_io_call(
                 },
                 Ty::Nil,
             ),
-            syn(
-                ExprNode::Send {
-                    recv: Some(recv),
-                    method: Symbol::from(method),
-                    args: vec![data, fn_var(), ct_var()],
-                    block: None,
-                    parenthesized: true,
-                },
-                ret_ty,
-            ),
+            call,
         ],
     }
 }
@@ -1115,7 +1118,16 @@ pub fn attachment_changes_ty() -> Ty {
 /// ```ruby
 /// def attachment_changes
 ///   changes = {}
-///   changes["logo"] = @logo_pending unless @logo_pending.nil?
+///   staged = @logo_pending
+///   if staged.nil?
+///     cached = @logo_cache
+///     staged = cached.staged_blob if !cached.nil?
+///   end
+///   if staged.nil?
+///     changes["logo"] = nil if @logo_purge
+///   else
+///     changes["logo"] = staged
+///   end
 ///   changes
 /// end
 /// ```
@@ -1124,9 +1136,11 @@ pub fn attachment_changes_ty() -> Ty {
 /// keyed by attribute name — campfire's `Message::Searchable` asks
 /// `attachment_changes.key?("attachment")` in a `before_update` to learn
 /// the file was replaced. The writer's staged blob IS that record here:
-/// it is set by `<attr>=` and cleared once the save attaches it, so the
-/// hash answers through every callback up to `after_save`. Rails keeps
-/// an `ActiveStorage::Attached::Changes::CreateOne` as the value; this
+/// it is set by `<attr>=`, transferred into `@<attr>_cache` if the proxy
+/// is read before save (e.g., in `before_validation` or `validate`), and
+/// cleared once the save attaches it, so the hash answers through every
+/// callback up to `after_save`. Rails keeps an
+/// `ActiveStorage::Attached::Changes::CreateOne` as the value; this
 /// keeps the blob it wraps, so a caller reading the value's own API
 /// (`.attachable`, `.upload`) does not type.
 fn push_attachment_changes(methods: &mut Vec<MethodDef>, model: &Model) {
@@ -1140,18 +1154,69 @@ fn push_attachment_changes(methods: &mut Vec<MethodDef>, model: &Model) {
     }
     let syn = |node: ExprNode| Expr::new(Span::synthetic(), node);
     let changes = Symbol::from("changes");
-    let var = || syn(ExprNode::Var { id: crate::ident::VarId(0), name: changes.clone() });
+    let staged = Symbol::from("staged");
+    let cached = Symbol::from("cached");
+    let var = |name: &Symbol| syn(ExprNode::Var { id: crate::ident::VarId(0), name: name.clone() });
     let mut exprs = vec![syn(ExprNode::Assign {
         target: crate::expr::LValue::Var { id: crate::ident::VarId(0), name: changes.clone() },
         value: syn(ExprNode::Hash { entries: vec![], kwargs: false }),
     })];
     for (_span, attr) in &attrs {
         let pending = || syn(ExprNode::Ivar { name: Symbol::from(format!("{}_pending", attr.as_str())) });
+        let cache = || syn(ExprNode::Ivar { name: Symbol::from(format!("{}_cache", attr.as_str())) });
         let purge = || syn(ExprNode::Ivar { name: Symbol::from(format!("{}_purge", attr.as_str())) });
         let key = || syn(ExprNode::Lit { value: Literal::Str { value: attr.as_str().to_string() } });
+        exprs.push(syn(ExprNode::Assign {
+            target: crate::expr::LValue::Var { id: crate::ident::VarId(0), name: staged.clone() },
+            value: pending(),
+        }));
         exprs.push(syn(ExprNode::If {
             cond: syn(ExprNode::Send {
-                recv: Some(pending()),
+                recv: Some(var(&staged)),
+                method: Symbol::from("nil?"),
+                args: vec![],
+                block: None,
+                parenthesized: false,
+            }),
+            then_branch: syn(ExprNode::Seq {
+                exprs: vec![
+                    syn(ExprNode::Assign {
+                        target: crate::expr::LValue::Var { id: crate::ident::VarId(0), name: cached.clone() },
+                        value: cache(),
+                    }),
+                    syn(ExprNode::If {
+                        cond: syn(ExprNode::Send {
+                            recv: Some(syn(ExprNode::Send {
+                                recv: Some(var(&cached)),
+                                method: Symbol::from("nil?"),
+                                args: vec![],
+                                block: None,
+                                parenthesized: false,
+                            })),
+                            method: Symbol::from("!"),
+                            args: vec![],
+                            block: None,
+                            parenthesized: false,
+                        }),
+                        then_branch: syn(ExprNode::Assign {
+                            target: crate::expr::LValue::Var { id: crate::ident::VarId(0), name: staged.clone() },
+                            value: syn(ExprNode::Send {
+                                recv: Some(var(&cached)),
+                                method: Symbol::from("staged_blob"),
+                                args: vec![],
+                                block: None,
+                                parenthesized: false,
+                            }),
+                        }),
+                        else_branch: syn(ExprNode::Lit { value: Literal::Nil }),
+                    }),
+                ],
+            }),
+            else_branch: syn(ExprNode::Lit { value: Literal::Nil }),
+        }));
+        exprs.push(syn(ExprNode::If {
+            cond: syn(ExprNode::Send {
+                recv: Some(var(&staged)),
                 method: Symbol::from("nil?"),
                 args: vec![],
                 block: None,
@@ -1160,7 +1225,7 @@ fn push_attachment_changes(methods: &mut Vec<MethodDef>, model: &Model) {
             then_branch: syn(ExprNode::If {
                 cond: purge(),
                 then_branch: syn(ExprNode::Send {
-                    recv: Some(var()),
+                    recv: Some(var(&changes)),
                     method: Symbol::from("[]="),
                     args: vec![key(), syn(ExprNode::Lit { value: Literal::Nil })],
                     block: None,
@@ -1169,15 +1234,15 @@ fn push_attachment_changes(methods: &mut Vec<MethodDef>, model: &Model) {
                 else_branch: syn(ExprNode::Lit { value: Literal::Nil }),
             }),
             else_branch: syn(ExprNode::Send {
-                recv: Some(var()),
+                recv: Some(var(&changes)),
                 method: Symbol::from("[]="),
-                args: vec![key(), pending()],
+                args: vec![key(), var(&staged)],
                 block: None,
                 parenthesized: false,
             }),
         }));
     }
-    exprs.push(var());
+    exprs.push(var(&changes));
     super::model_to_library::push_synth_instance_method(
         methods,
         model,

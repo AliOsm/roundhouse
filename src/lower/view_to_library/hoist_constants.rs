@@ -55,6 +55,12 @@ const HOISTABLE_TAG_HELPERS: &[&str] = &[
     "stylesheet_link_tag",
     "javascript_include_tag",
     "javascript_importmap_tags",
+    "importmap_tags",
+    "importmap_tags_for",
+    "importmap_json_tag",
+    "importmap_preload_tags",
+    "importmap_preload_tags_for",
+    "importmap_module_tag",
 ];
 
 /// Argument-less reads of emitted TABLES that a hoistable call may take
@@ -157,7 +163,7 @@ fn hoistable_call_key(e: &Expr) -> Option<String> {
     }
     // Not a tag carrying the request's CSP nonce: the importmap's under an app's nonce generator, or any given
     // `nonce: true`. Built once at load, it would carry no nonce, and a `script-src` policy blocks the script.
-    if method.as_str() == "javascript_importmap_tags" && REQUEST_NONCES.with(|n| n.get()) {
+    if method.as_str().contains("importmap") && REQUEST_NONCES.with(|n| n.get()) {
         return None;
     }
     if args.iter().any(has_nonce_option) {
@@ -438,7 +444,7 @@ pub(crate) fn hoist_pure_helper_constants(lcs: &mut [LibraryClass]) {
     // app constant defined in a sibling file of the same namespace either.
     let mut used: crate::det::HashSet<String> = lcs
         .iter()
-        .flat_map(|lc| lc.constants.iter().map(|(n, _)| n.as_str().to_string()))
+        .flat_map(|lc| lc.constants().map(|(n, _)| n.as_str().to_string()))
         .collect();
     for lc in lcs.iter_mut() {
         let mut minted: crate::det::HashMap<String, Symbol> =
@@ -446,9 +452,10 @@ pub(crate) fn hoist_pure_helper_constants(lcs: &mut [LibraryClass]) {
         // Source order of first use, so the emitted constants read down the
         // file in the order the template reaches them.
         let mut order: Vec<(Symbol, Expr)> = Vec::new();
-        for m in &mut lc.methods {
+        for m in lc.methods_mut() {
             hoist_in_expr(&mut m.body, &mut minted, &mut order, &mut used);
         }
-        lc.constants.extend(order);
+        // One may be built from those before it, and none reads a constant the class writes.
+        lc.ran.prepend_constants(order);
     }
 }

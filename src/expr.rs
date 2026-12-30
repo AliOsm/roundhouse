@@ -27,6 +27,13 @@ pub const REFINED_EMPTY_SEED: u64 = 1 << 45;
 /// A receiverless call the source wrote with empty parentheses (`h()`): the Ruby emit keeps them, as bare the name
 /// reads a local of the same name. A synthesized call's `parenthesized` is a default and says nothing.
 pub const WRITTEN_EMPTY_PARENS: u64 = 1 << 46;
+/// On an `ExprNode::Hash` whose `kwargs` flag was flipped from `true` to `false` by
+/// `normalize_trailing_kwargs` for strict-typed targets: the source wrote bare `k: v`
+/// call arguments, so CRuby/JRuby (`carries_body_statements()`) still emit bare `k: v`
+/// in trailing call-argument position so both positional-Hash methods and `**kwargs`
+/// stubs receive them as written. Shares its bit with [`WRITTEN_EMPTY_PARENS`], which
+/// only lives on `Send` nodes.
+pub const NORMALIZED_TRAILING_KWARGS: u64 = WRITTEN_EMPTY_PARENS;
 /// An `include M` written in a Concern's `class_methods do … end`: Ruby's ClassMethods includes M, so M's methods are
 /// the includer's class methods (`ingest::app::class_methods_includes` copies them onto the Concern's class side).
 pub const CLASS_METHODS_INCLUDE: u64 = 1 << 47;
@@ -42,7 +49,7 @@ pub const INDEXER_INSTANCE_VALUE: u64 = 1 << 39;
 /// A class-valued query, possibly an unknown subclass. Unlike
 /// `CLASS_OBJECT_VALUE`, this does not establish exact class identity.
 pub const INDEXER_CLASS_QUERY_VALUE: u64 = 1 << 38;
-/// This receiver's operator call is backed by a registered method definition.
+/// This receiver's operator or `class` call is backed by a registered method definition.
 pub const RESOLVED_OPERATOR_RECEIVER: u64 = 1 << 6;
 /// The cast's type was declared by source, rather than synthesized by lowering.
 pub const SOURCE_TYPE_ASCRIPTION: u64 = 1 << 7;
@@ -160,6 +167,11 @@ pub const BUILTIN_ALIAS: u64 = 1 << 26;
 /// `@article.x` the build replaced, which read the owner unconditionally.
 pub const BUILD_OWNER: u64 = 1 << 24;
 
+/// The `new` of an inlined `owner.items.create! { |item| … }` (`lower::create_block`) whose association has callbacks: the
+/// record is not added where it is built, but by the save after the block. Shares its bit with [`FORMAT_VARIANT_CALL`],
+/// which only a route helper's call carries: every bit is taken.
+pub const ADDED_AFTER_BLOCK: u64 = FORMAT_VARIANT_CALL;
+
 /// A constant path whose parent is a value (`self.class::KINDS`), ingested
 /// as the analysis' `const_get(:KINDS)`. The ruby family writes it back as
 /// the path: `const_get` also finds a top-level constant, which `::` does
@@ -247,6 +259,10 @@ pub const NILABLE_OPERATOR_RECEIVER: u64 = 1 << 43;
 pub const COERCED_OPERAND: u64 = 1 << 44;
 /// On `x ||= v` where analyze typed the local `x` as never nil nor false: Ruby never assigns, so `v` is dead.
 pub const DEAD_OR_ASSIGN: u64 = 1 << 58;
+/// On the view call a `render_to_string` of a template became, where Rails wraps it in the layout `render` would: every
+/// call without `layout: false`. The Ruby family's layout pass reads it. Shares its bit with [`DEAD_OR_ASSIGN`], which
+/// only an `||=` carries: every bit is taken.
+pub const STRING_IN_LAYOUT: u64 = DEAD_OR_ASSIGN;
 /// A class-body `include M` / `prepend M` standing for a file's top-level `X.include(M)` / `X.prepend(M)`: the
 /// opening of `X` it sits in waits for `X`'s declaration to give it its kind (`ingest::top_level_mixins`).
 pub const TOP_LEVEL_MIXIN: u64 = 1 << 62;
@@ -606,6 +622,16 @@ impl Expr {
             cold: None,
             decisions: 0,
         }
+    }
+
+    /// This argument as a value of its own: a bare keyword hash
+    /// (`eq("id" => 1)`) becomes a braced one, for a lowering that moves
+    /// it out of the argument list (`x == { "id" => 1 }`, `y = { "id" => 1 }`).
+    pub fn braced(mut self) -> Self {
+        if let ExprNode::Hash { kwargs, .. } = &mut *self.node {
+            *kwargs = false;
+        }
+        self
     }
 
     /// The rarely-set annotations; all `None` when the node has none.

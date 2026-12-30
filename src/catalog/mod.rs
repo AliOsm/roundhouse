@@ -160,6 +160,8 @@ pub enum ReturnKind {
     /// Returns `Bool`. Example: `Model.exists?`, `#save`,
     /// `#valid?`, `#persisted?`.
     Bool,
+    /// Returns `Bool | Nil`. `#update_attribute!` returns nil on `ActiveRecord::Rollback`.
+    BoolOrNil,
     /// Returns `Hash<Str, untyped>`. Example: `#attributes` and
     /// `#attributes_before_type_cast` — each column's value (cast or
     /// raw stored), String-keyed as Rails keys it.
@@ -324,6 +326,29 @@ pub const AR_CATALOG: &[CatalogedMethod] = &[
         receiver: ReceiverContext::Class,
         effect: EffectClass::DbRead,
         chain: ChainKind::Terminal,
+        return_kind: Some(ReturnKind::SelfType),
+    },
+    // Rails delegates the `first_or_*` calls to `all`, as it does the
+    // `find_or_*` ones below.
+    CatalogedMethod {
+        name: "first_or_initialize",
+        receiver: ReceiverContext::Class,
+        effect: EffectClass::DbRead,
+        chain: ChainKind::Terminal,
+        return_kind: Some(ReturnKind::SelfType),
+    },
+    CatalogedMethod {
+        name: "first_or_create",
+        receiver: ReceiverContext::Class,
+        effect: EffectClass::DbWrite,
+        chain: ChainKind::NotApplicable,
+        return_kind: Some(ReturnKind::SelfType),
+    },
+    CatalogedMethod {
+        name: "first_or_create!",
+        receiver: ReceiverContext::Class,
+        effect: EffectClass::DbWrite,
+        chain: ChainKind::NotApplicable,
         return_kind: Some(ReturnKind::SelfType),
     },
     // `find_or_initialize_by` reads, and on a miss builds an unsaved
@@ -946,6 +971,20 @@ pub const AR_CATALOG: &[CatalogedMethod] = &[
         effect: EffectClass::DbWrite,
         chain: ChainKind::NotApplicable,
         return_kind: Some(ReturnKind::SelfType),
+    },
+    CatalogedMethod {
+        name: "update_attribute",
+        receiver: ReceiverContext::Instance,
+        effect: EffectClass::DbWrite,
+        chain: ChainKind::NotApplicable,
+        return_kind: Some(ReturnKind::Bool),
+    },
+    CatalogedMethod {
+        name: "update_attribute!",
+        receiver: ReceiverContext::Instance,
+        effect: EffectClass::DbWrite,
+        chain: ChainKind::NotApplicable,
+        return_kind: Some(ReturnKind::BoolOrNil),
     },
     // `destroy`/`destroy!` are `() -> Base` in the same sidecar, for
     // the same reason `save!` is — see the comment there.

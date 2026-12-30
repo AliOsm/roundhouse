@@ -35,7 +35,7 @@ use crate::span::Span;
 
 /// The `attribute` types whose writer casts as ActiveModel's: `:boolean` inline on every target, the others in the
 /// Ruby family's writers (`emit::ruby::library`); `project::report_attribute_casts` refuses those elsewhere.
-pub(crate) const ATTRIBUTE_CASTS: &[&str] = &["boolean", "string", "integer", "float", "decimal", "date", "datetime"];
+pub(crate) const ATTRIBUTE_CASTS: &[&str] = &["boolean", "string", "text", "integer", "float", "decimal", "date", "datetime"];
 
 /// One unclaimed class-body statement.
 pub(crate) struct Unclaimed {
@@ -157,6 +157,10 @@ fn calls(
         }
         // Claimed by `apply_inherited_visibility` and `analyze::private_calls`.
         if expr.decisions & crate::expr::INHERITED_VISIBILITY != 0 {
+            continue;
+        }
+        // Kernel's own call around the class's state runs there too (`loop do @l << 1 … end`).
+        if super::touches_class_ivar(expr) && plain_call_without_macros(expr) {
             continue;
         }
         // Class-scope constants — claimed by analyze::extract_const_assignments.
@@ -462,6 +466,28 @@ fn calls(
     out
 }
 
+/// A receiverless or `self.` call in `PLAIN_CALLS` whose block and arguments
+/// make no call that could be a macro of the class.
+fn plain_call_without_macros(statement: &crate::expr::Expr) -> bool {
+    use crate::expr::Expr;
+    fn on_class(e: &Expr) -> Option<&str> {
+        match &*e.node {
+            ExprNode::Send { recv, method, .. } if recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef)) => {
+                Some(method.as_str())
+            }
+            _ => None,
+        }
+    }
+    fn macro_inside(e: &Expr) -> bool {
+        let mut found = false;
+        e.node.for_each_child(&mut |child| {
+            found = found || on_class(child).is_some_and(|m| !super::PLAIN_CALLS.contains(&m)) || macro_inside(child);
+        });
+        found
+    }
+    on_class(statement).is_some_and(|m| super::PLAIN_CALLS.contains(&m)) && !macro_inside(statement)
+}
+
 /// One error per unclaimed statement of every model.
 pub(crate) fn diagnostics(app: &App) -> Vec<Diagnostic> {
     use crate::diagnostic::Severity;
@@ -469,10 +495,14 @@ pub(crate) fn diagnostics(app: &App) -> Vec<Diagnostic> {
     let resolver = app.const_resolver.for_sources(&app.sources);
     for model in &app.models {
         let mut unclaimed = calls(model, &app.schema, Some((&resolver, &app.extensions)));
-        // The ruby family runs these as methods; every other target refuses them itself (`validate_block::refuse`).
+        // The ruby family runs these as methods; every other target refuses them itself (each module's `refuse`).
         unclaimed.retain(|call| {
             !model.body.iter().any(|item| matches!(item, crate::dialect::ModelBodyItem::Unknown { expr, .. }
-                if expr.span == call.span && crate::ingest::validate_block::expands(app, model, expr)))
+                if expr.span == call.span
+                    && (crate::ingest::validate_block::expands(app, model, expr)
+                        || crate::ingest::validates_with::expands(app, model, expr)
+                        || crate::ingest::each_validator::expands(app, model, expr)
+                        || crate::ingest::nested_attributes::expands(app, model, expr))))
         });
         // The same for a type declared over a column (`project::report_attribute_column_types`).
         if unclaimed.iter().any(|call| call.name == "attribute") {
@@ -494,6 +524,7 @@ pub(crate) fn diagnostics(app: &App) -> Vec<Diagnostic> {
     out.extend(app.models.iter().filter_map(|model| own_initialize(app, model)));
     out.extend(subclasses::diagnostics(app));
     out.extend(crate::lower::composite_key::diagnostics(app));
+    out.extend(crate::lower::composite_key::id_reads(app));
     // The caller keeps the earlier, more specific error at a declaration's span.
     out.extend(hooks::diagnostics(app, None));
     out
@@ -580,6 +611,7 @@ mod tests {
             shares_attributes_with_clones: false,
             imported_by_gem: false,
             commit_callbacks_reversed: false,
+            suppressed_broadcasts: Vec::new(),
             singleton_coders: Vec::new(),
             sti_subclass_names: Vec::new(),
             i18n: Default::default(),

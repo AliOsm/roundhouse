@@ -17,7 +17,7 @@ use crate::ty::Ty;
 // Only a retained instance body overrides the catalog's instance return;
 // the other spellings keep their existing concern-fold behavior.
 pub(in crate::analyze) fn has_instance_helper(app: &App, name: &Symbol, owner: &ClassId) -> bool {
-    app.library_classes.iter().any(|class| &class.name == owner && class.methods.iter().any(|method| {
+    app.library_classes.iter().any(|class| &class.name == owner && class.methods().any(|method| {
         &method.name == name && method.receiver == crate::dialect::MethodReceiver::Instance
     })) || app.controllers.iter().any(|controller| {
         &controller.name == owner && controller.actions().any(|action| &action.name == name)
@@ -36,7 +36,7 @@ impl<'a> InstanceHelpers<'a> {
         let owners: crate::det::HashSet<&ClassId> = app.helper_method_index.values().collect();
         let mut defined = crate::det::HashSet::default();
         for class in app.library_classes.iter().filter(|class| owners.contains(&class.name)) {
-            for method in class.methods.iter().filter(|m| m.receiver == crate::dialect::MethodReceiver::Instance) {
+            for method in class.methods().filter(|m| m.receiver == crate::dialect::MethodReceiver::Instance) {
                 defined.insert((&class.name, &method.name));
             }
         }
@@ -249,7 +249,7 @@ pub(in crate::analyze) fn register(
             if !action_view.includes.contains(m) {
                 action_view.includes.push(m.clone());
             }
-            for name in app.library_classes.iter().filter(|c| c.name == *m).flat_map(|c| c.methods.iter()).filter(|d| d.receiver == crate::dialect::MethodReceiver::Instance).map(|d| d.name.clone()) {
+            for name in app.library_classes.iter().filter(|c| c.name == *m).flat_map(|c| c.methods()).filter(|d| d.receiver == crate::dialect::MethodReceiver::Instance).map(|d| d.name.clone()) {
                 action_view.instance_methods.remove(&name);
             }
         }
@@ -406,6 +406,8 @@ pub(crate) const VIEW_HELPERS: &[&str] = &[
     "favicon_link_tag", "stylesheet_link_tag", "stylesheet_path",
     "javascript_include_tag", "javascript_path",
     "javascript_importmap_tags", "javascript_tag",
+    "javascript_inline_importmap_tag", "javascript_importmap_module_preload_tags",
+    "javascript_import_module_tag", "javascript_module_preload_tag",
     "stylesheet_pack_tag", "javascript_pack_tag", "csrf_meta_tags",
     "csrf_meta_tag", "csp_meta_tag", "auto_discovery_link_tag",
     "turbo_refresh_method_tag", "turbo_refresh_scroll_tag",

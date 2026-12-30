@@ -79,7 +79,7 @@ fn builder_defines(app: &App, id: &crate::ident::ClassId, method: &str) -> bool 
         }
         let mut classes = app.library_classes.iter().filter(|c| c.name == current);
         let Some(class) = classes.next() else { return false };
-        if std::iter::once(class).chain(classes).any(|c| c.methods.iter().any(|m| m.name.as_str() == method && m.receiver == crate::dialect::MethodReceiver::Instance)) {
+        if std::iter::once(class).chain(classes).any(|c| c.methods().any(|m| m.name.as_str() == method && m.receiver == crate::dialect::MethodReceiver::Instance)) {
             return true;
         }
         let Some(parent) = app.library_classes.iter().filter(|c| c.name == current).find_map(|c| c.parent.clone()) else { return false };
@@ -343,22 +343,6 @@ fn unlowered_form_builder_calls(app: &App) -> Vec<Diagnostic> {
         }
         expr.node.for_each_child(&mut |c| nested(c, overrides, scope, out));
     }
-    // Rails adds the persisted child's hidden id unless the body wrote it at render; one written only under a
-    // condition is known then, and the lowering decides at compile time.
-    fn conditional_hidden_id(e: &Expr, param: &Symbol, under: bool) -> bool {
-        if let ExprNode::Send { recv: Some(r), method, args, .. } = &*e.node
-            && under
-            && method.as_str() == "hidden_field"
-            && matches!(&*r.node, ExprNode::Var { name, .. } if name == param)
-            && matches!(args.first().map(|a| &*a.node), Some(ExprNode::Lit { value: crate::expr::Literal::Sym { value } }) if value.as_str() == "id")
-        {
-            return true;
-        }
-        let branch = under || matches!(&*e.node, ExprNode::If { .. } | ExprNode::Case { .. } | ExprNode::While { .. } | ExprNode::BoolOp { .. } | ExprNode::Lambda { .. });
-        let mut found = false;
-        e.node.for_each_child(&mut |c| found |= conditional_hidden_id(c, param, branch));
-        found
-    }
     fn nested_attributes_fields(nested: &crate::det::HashMap<(String, String), bool>, expr: &Expr, out: &mut Vec<Diagnostic>) {
         if let ExprNode::Send { recv: Some(r), method, args, block: Some(b), .. } = &*expr.node
             && method.as_str() == "fields_for"
@@ -368,14 +352,10 @@ fn unlowered_form_builder_calls(app: &App) -> Vec<Diagnostic> {
             && nested.contains_key(&(model.0.as_str().to_string(), assoc.as_str().to_string()))
             && let ExprNode::Lambda { params, body, .. } = &*b.node
             && let Some(param) = params.first()
-            && conditional_hidden_id(body, param, false)
+            && crate::lower::nested_hidden_id::conditional(body, param)
+            && crate::lower::nested_hidden_id::mark(body, param).is_none()
         {
-            out.push(Diagnostic::unsupported(
-                expr.span,
-                None,
-                "fields_for nested attributes",
-                format!("`fields_for :{}` writes the record's hidden id only under a condition: Rails adds it unless the body wrote it at render, which the lowering decides at compile time", assoc.as_str()),
-            ));
+            out.push(crate::lower::nested_hidden_id::refusal(expr.span, assoc.as_str()));
         }
         expr.node.for_each_child(&mut |c| nested_attributes_fields(nested, c, out));
     }
@@ -467,10 +447,10 @@ fn time_select_column_refusal(app: &App, builder: Option<&Ty>, args: &[Expr]) ->
     };
     let column = app.schema.tables.get(&model.table.0).and_then(|t| t.columns.iter().find(|c| c.name.as_str() == field));
     match column.map(|c| &c.col_type) {
-        Some(ColumnType::Time | ColumnType::DateTime) if crate::emit::ruby::app_presents_time_zoned(app) => {
+        Some(ColumnType::Time | ColumnType::Clock | ColumnType::DateTime) if crate::emit::ruby::app_presents_time_zoned(app) => {
             Some(format!("`{field}` is shown in the app's `config.time_zone`, and the lowering writes the stored time"))
         }
-        Some(ColumnType::Time | ColumnType::DateTime) => None,
+        Some(ColumnType::Time | ColumnType::Clock | ColumnType::DateTime) => None,
         _ => Some(format!("`{field}` is not a time or datetime column of {}, so its value isn't one the lowering reads", model.name.0)),
     }
 }
@@ -531,11 +511,11 @@ fn datetime_local_refusal(app: &App, builder: Option<&Ty>, args: &[Expr], kind: 
     };
     let column = app.schema.tables.get(&model.table.0).and_then(|t| t.columns.iter().find(|c| c.name.as_str() == field));
     match column.map(|c| &c.col_type) {
-        Some(ColumnType::DateTime | ColumnType::Time) if crate::emit::ruby::app_presents_time_zoned(app) => Some(format!(
+        Some(ColumnType::DateTime | ColumnType::Time | ColumnType::Clock) if crate::emit::ruby::app_presents_time_zoned(app) => Some(format!(
             "`{field}` is shown in the app's `config.time_zone`, and the lowering writes the stored UTC time"
         )),
         Some(ColumnType::DateTime | ColumnType::Date | ColumnType::String { .. } | ColumnType::Text) => None,
-        Some(ColumnType::Time) if kind == "time" => None,
+        Some(ColumnType::Time | ColumnType::Clock) if kind == "time" => None,
         Some(_) => Some(format!("`{field}` is not a datetime, date or string column, so its value isn't one the lowering formats")),
         None => Some(format!("`{field}` is not a column of {}, so its value isn't one the lowering formats", model.name.0)),
     }
@@ -645,7 +625,7 @@ pub(crate) fn datetime_local_time_reads(app: &App) -> Vec<(crate::span::Span, Sy
             });
             let read = !has_value
                 && column.is_some_and(|c| {
-                    matches!(c.col_type, crate::schema::ColumnType::DateTime | crate::schema::ColumnType::Date | crate::schema::ColumnType::Time)
+                    matches!(c.col_type, crate::schema::ColumnType::DateTime | crate::schema::ColumnType::Date | crate::schema::ColumnType::Time | crate::schema::ColumnType::Clock)
                 });
             if given || read {
                 // Measured off the ruby family for the first of these alone, and for a column's own value.
@@ -925,17 +905,27 @@ fn unmodeled_block_renders(app: &App) -> Vec<Diagnostic> {
 }
 
 /// A `current_page?` that `ingest::current_page` left as written: Rails
-/// answers it through `url_for(options)` (an options hash, or
-/// `check_parameters:`/`method:`), which the runtime does not model.
+/// answers it through `url_for(options)` (an options hash) or for another
+/// `method:`, which the runtime does not model.
 fn unlowered_current_page(app: &App) -> Vec<Diagnostic> {
+    // Not a type left open: `ActionView::ViewHelpers.current_page?` raises for what is no String.
+    fn may_be_a_path(ty: &Ty) -> bool {
+        match ty {
+            Ty::Str | Ty::Nil | Ty::Untyped | Ty::Var { .. } => true,
+            // `item[:route]` of a Hash with other values beside its paths.
+            Ty::Union { variants } => variants.iter().any(|v| !matches!(v, Ty::Nil) && may_be_a_path(v)),
+            _ => false,
+        }
+    }
     // The app's own `current_page?` is a call like any other.
     fn visit(expr: &Expr, out: &mut Vec<Diagnostic>) {
         if let ExprNode::Send { recv: None, method, .. } = &*expr.node
             && method.as_str() == "current_page?"
             && expr.decisions & crate::expr::APP_HELPER_CALL == 0
+            && !crate::ingest::current_page::here_call(expr).is_some_and(|path| path.ty.as_ref().is_none_or(may_be_a_path))
             && !expr.span.is_synthetic()
         {
-            let reason = "only a path or URL argument is modeled (not an options hash, a splat, `check_parameters:` or `method:`)";
+            let reason = "only a path or URL argument is modeled (not an options hash, a record, a splat or `method:`)";
             out.push(Diagnostic::unsupported(expr.span, None, "current_page?", reason));
         }
         // `ingest::current_page` rewrites before types: a path analysis
@@ -1004,7 +994,7 @@ fn helper_stylesheet_link_tags(app: &App) -> Vec<Diagnostic> {
     }
     let mut out = Vec::new();
     for lc in app.library_classes.iter().filter(|lc| app.helper_modules.contains(&lc.name)) {
-        for method in &lc.methods {
+        for method in lc.methods() {
             for default in method.params.iter().filter_map(|p| p.default.as_ref()) {
                 visit(default, &mut out);
             }
@@ -1042,7 +1032,7 @@ fn unlowered_time_tags(app: &App) -> Vec<Diagnostic> {
         visit(&view.body, app.unreachable_views.contains(&view.name), &mut out);
     }
     for lc in &app.library_classes {
-        for method in &lc.methods {
+        for method in lc.methods() {
             visit(&method.body, false, &mut out);
         }
     }
@@ -1309,15 +1299,17 @@ fn unlowered_simple_format(app: &App) -> Vec<Diagnostic> {
     if app.helper_method_index.contains_key(&name) || app.view_visible_controller_methods.contains(&name) {
         return Vec::new();
     }
-    fn visit(expr: &Expr, site: Option<bool>, out: &mut Vec<Diagnostic>) {
+    fn visit(expr: &Expr, site: Option<bool>, helper: Option<&App>, out: &mut Vec<Diagnostic>) {
         if !expr.span.is_synthetic()
-            && let ExprNode::Send { recv: None, method, args, .. } = &*expr.node
+            && let ExprNode::Send { recv: None, method, args, block, .. } = &*expr.node
             && method.as_str() == "simple_format"
         {
             // `Some(unreachable)` for a template, `None` for a library class.
-            let reason = match site {
-                Some(_) => crate::lower::view::simple_format_form(args).err(),
-                None => Some("a library class's `simple_format` is not lowered (only a template's `sanitize: false` form is)"),
+            let reason = match (site, helper) {
+                (Some(_), _) => crate::lower::view::simple_format_form(args).err(),
+                (None, Some(_)) if block.is_some() => Some("a block is not lowered"),
+                (None, Some(app)) => crate::lower::view_helper_proxy::helper_simple_format_refusal(app, args, expr.span),
+                (None, None) => Some("a library class's `simple_format` is not lowered (only a template's `sanitize: false` form is)"),
             };
             if let Some(reason) = reason {
                 let mut d = Diagnostic::unsupported(expr.span, None, "simple_format", reason);
@@ -1327,17 +1319,21 @@ fn unlowered_simple_format(app: &App) -> Vec<Diagnostic> {
                 out.push(d);
             }
         }
-        expr.node.for_each_child(&mut |child| visit(child, site, out));
+        expr.node.for_each_child(&mut |child| visit(child, site, helper, out));
     }
     let mut out = Vec::new();
     for view in &app.views {
-        visit(&view.body, Some(app.unreachable_views.contains(&view.name)), &mut out);
+        visit(&view.body, Some(app.unreachable_views.contains(&view.name)), None, &mut out);
     }
     // An app helper's runs on CRuby and JRuby (`ViewHelpers.simple_format_text`), and so does one of a module a helper includes.
-    let in_a_view = |name: &ClassId| app.helper_modules.contains(name) || app.helper_method_index.values().any(|owner| owner == name);
-    for lc in app.library_classes.iter().filter(|lc| !(app.native_object_extend && in_a_view(&lc.name))) {
-        for method in &lc.methods {
-            visit(&method.body, None, &mut out);
+    // Elsewhere the lowering writes one it can read (`lower::view_helper_proxy`).
+    for lc in &app.library_classes {
+        let helper = crate::lower::view_helper_proxy::answers_a_view(app, &lc.name);
+        if helper && app.native_object_extend {
+            continue;
+        }
+        for method in lc.methods() {
+            visit(&method.body, None, helper.then_some(app), &mut out);
         }
     }
     out
@@ -1414,7 +1410,7 @@ fn controller_shadowed_view_helpers(app: &App) -> Vec<Diagnostic> {
                 }) || app.library_classes.iter().any(|lc| {
                     lc.is_module
                         && !app.helper_modules.contains(&lc.name)
-                        && lc.methods.iter().any(|m| m.name == name && matches!(m.receiver, crate::dialect::MethodReceiver::Instance))
+                        && lc.methods().any(|m| m.name == name && matches!(m.receiver, crate::dialect::MethodReceiver::Instance))
                 })
             };
             let everywhere = app.helper_method_index.get(&name).is_some_and(|owner| {
@@ -1454,7 +1450,7 @@ fn controller_shadowed_view_helpers(app: &App) -> Vec<Diagnostic> {
         visit(&view.body, &names, app.unreachable_views.contains(&view.name), &mut out);
     }
     for lc in &app.library_classes {
-        for method in &lc.methods {
+        for method in lc.methods() {
             visit(&method.body, &names, false, &mut out);
         }
     }
@@ -1800,7 +1796,7 @@ fn diagnose_head(app: &App) -> Vec<Diagnostic> {
     // Declaration DSL arguments are handled by the class-body ledger;
     // this pass covers executable support methods and initializers.
     for class in app.library_classes.iter().chain(app.rails_application.iter()) {
-        for method in &class.methods {
+        for method in class.methods() {
             if class.name.0.as_str() == crate::ingest::puma_boot::CLASS {
                 diagnose_expr_in(&method.body, &mut out, false);
                 unchecked_boot_calls(&method.body, method.name_span, &mut out);
@@ -1811,7 +1807,7 @@ fn diagnose_head(app: &App) -> Vec<Diagnostic> {
                 if let Some(default) = &param.default { collect_constants(default, &mut out); }
             }
         }
-        for (_, value) in &class.constants { collect_constants(value, &mut out); }
+        for (_, value) in class.constants() { collect_constants(value, &mut out); }
         for call in class.calls() { collect_constants(call, &mut out); }
     }
     // The analyzer resolves model include identities against the registry.
@@ -1931,8 +1927,10 @@ fn diagnose_head(app: &App) -> Vec<Diagnostic> {
     out.extend(crate::ingest::delayed_job::refusals(app));
     out.extend(crate::ingest::audited::refusals(app));
     out.extend(app.gem_middleware_refusals.iter().cloned());
+    out.extend(app.mail_hooks.refusals.iter().cloned());
     out.extend(app.included_hoist_conflicts.iter().cloned());
     out.extend(app.superclass_refusals.iter().cloned());
+    cache_store_uses(app, &mut out);
     out.extend(app.current_attribute_refusals.iter().cloned());
     out.extend(app.gem_route_gaps.iter().cloned());
     out.extend(app.sitemap_gaps.iter().cloned());
@@ -1943,7 +1941,7 @@ fn diagnose_head(app: &App) -> Vec<Diagnostic> {
     // the library policy, so a call with no runtime behind it is an error.
     if app.runs_after_initialize {
         for class in app.library_classes.iter().filter(|c| c.name.0.as_str() == crate::app::AFTER_INITIALIZE_RUNNER) {
-            for method in &class.methods {
+            for method in class.methods() {
                 diagnose_expr(&method.body, &mut out);
                 // `run` is generated; only the callbacks carry the app's spans.
                 if !method.name_span.is_synthetic() {
@@ -1965,6 +1963,29 @@ fn diagnose_head(app: &App) -> Vec<Diagnostic> {
     }
     unresolved_test_constants(app, &mut out);
     out
+}
+
+/// `ActiveSupport::Cache::Store` is a name to ask for (`is_a?`, `when`, a declared type): the runtime has none of what a
+/// store inherits from Rails' (`read_entry` behind `fetch`), so inheriting it or building one is an error.
+fn cache_store_uses(app: &App, out: &mut Vec<Diagnostic>) {
+    const NAME: &str = "ActiveSupport::Cache::Store";
+    for class in &app.library_classes {
+        if class.parent.as_ref().is_some_and(|p| p.0.as_str().trim_start_matches("::") == NAME) {
+            let detail = format!("`{}` inherits {NAME}, whose own methods the runtime does not have", class.name.0.as_str());
+            out.push(Diagnostic::unsupported(class.parent_span, None, "superclass", detail));
+        }
+    }
+    fn walk(e: &Expr, out: &mut Vec<Diagnostic>) {
+        if let ExprNode::Send { recv: Some(recv), method, .. } = &*e.node
+            && !matches!(method.as_str(), "===" | "==" | "name" | "to_s")
+            && matches!(&*recv.node, ExprNode::Const { path }
+                if path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).eq(["ActiveSupport", "Cache", "Store"]))
+        {
+            out.push(Diagnostic::unsupported(e.span, None, format!("{NAME}.{method}"), "the runtime has the class's name to ask for, not its own methods"));
+        }
+        e.node.for_each_child(&mut |c| walk(c, out));
+    }
+    crate::lower::for_each_emit_body_ref(app, &mut |body| walk(body, out));
 }
 
 /// A test that names a member of a Ruby core or standard-library
@@ -2178,7 +2199,7 @@ pub fn diagnose_helper_modules(app: &App) -> Vec<Diagnostic> {
     let helper_modules: crate::det::HashSet<&crate::ident::ClassId> = app.helper_method_index.values().chain(app.helper_modules.iter()).collect();
     let mut helper_out = Vec::new();
     for class in app.library_classes.iter().filter(|c| helper_modules.contains(&c.name)) {
-        for method in &class.methods {
+        for method in class.methods() {
             for default in method.params.iter().filter_map(|p| p.default.as_ref()) {
                 diagnose_expr(default, &mut helper_out);
             }
@@ -2294,7 +2315,7 @@ fn route_guard_untyped_sends(app: &App) -> Vec<Diagnostic> {
     }
     let mut out = Vec::new();
     for class in app.library_classes.iter().filter(|c| c.name.0.as_str() == crate::lower::route_guards::GUARD_CLASS) {
-        for method in &class.methods {
+        for method in class.methods() {
             // One per constraint, its first such call: the rest follow from the same value.
             let mut found = Vec::new();
             visit(&method.body, method.body.span, &mut found);

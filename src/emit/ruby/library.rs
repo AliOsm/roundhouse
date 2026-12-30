@@ -40,7 +40,7 @@ pub(super) fn preserve_record_receiver_returns(lcs: &mut [LibraryClass], app: &A
         }
         let self_ty = Ty::Class { id: lc.name.clone(), args: vec![].into() };
         for template in &templates {
-            if lc.methods.iter().any(|m| m.name == template.name && m.receiver == MethodReceiver::Instance)
+            if lc.methods().any(|m| m.name == template.name && m.receiver == MethodReceiver::Instance)
                 || record_return_overridden(&source_methods, &lc.name, template.name.as_str())
             {
                 continue;
@@ -65,7 +65,7 @@ pub(super) fn preserve_record_receiver_returns(lcs: &mut [LibraryClass], app: &A
                 block: None,
                 effects: crate::effect::EffectSet::default(),
             })));
-            lc.methods.push(method);
+            lc.add_method(method);
         }
     }
 }
@@ -96,14 +96,14 @@ pub(super) fn apply_reload_not_found(lcs: &mut [LibraryClass], app: &App) {
         if !tabled.contains(&lc.name) {
             continue;
         }
+        let class_name = lc.name.clone();
         let Some(m) = lc
-            .methods
-            .iter_mut()
+            .methods_mut()
             .find(|m| m.name.as_str() == "_adapter_reload" && m.receiver == MethodReceiver::Instance)
         else {
             continue;
         };
-        let model_name = lc.name.0.as_str().to_string();
+        let model_name = class_name.0.as_str().to_string();
         rewrite_reload_body_not_found(&mut m.body, &model_name);
     }
 }
@@ -274,6 +274,10 @@ fn rewrite_reload_body_not_found(body: &mut Expr, model_name: &str) -> bool {
 /// participate in lowering but emit inside their owner's constant declaration,
 /// never as standalone class files.
 pub(super) fn emit_library_class_decls(app: &App) -> Vec<EmittedFile> {
+    emit_library_class_decls_for_target(app, false)
+}
+
+pub(super) fn emit_library_class_decls_for_target(app: &App, cruby: bool) -> Vec<EmittedFile> {
     let _indexes = install_lookup_indexes(app);
     let mut lcs: Vec<LibraryClass> = app.library_classes.clone();
     order_openings_by_load(&mut lcs, app);
@@ -307,7 +311,7 @@ pub(super) fn emit_library_class_decls(app: &App) -> Vec<EmittedFile> {
             continue;
         }
         if let Some(lc) = lcs.iter_mut().find(|lc| lc.name == binding.class) {
-            crate::lower::attachable::push_attachment_delegation(&mut lc.methods, &binding.class);
+            lc.edit_methods(|methods| crate::lower::attachable::push_attachment_delegation(methods, &binding.class));
         }
     }
     apply_helper_lowering(&mut lcs, app);
@@ -379,7 +383,7 @@ pub(super) fn emit_library_class_decls(app: &App) -> Vec<EmittedFile> {
     let spliced_factories: crate::det::HashSet<String> = lcs
         .iter()
         .flat_map(|lc| {
-            lc.constants.iter().filter(|(_, value)| is_data_factory(value)).map(move |(name, _)| {
+            lc.constants().filter(|(_, value)| is_data_factory(value)).map(move |(name, _)| {
                 format!("{}::{}", lc.name.0.as_str(), name.as_str())
             })
         })
@@ -470,10 +474,9 @@ pub(super) fn emit_library_class_decls(app: &App) -> Vec<EmittedFile> {
                 });
                 LibraryClass {
                     parent: m.parent.clone(),
-                    include_list: crate::dialect::Include::zip(crate::analyze::model_includes(m), Vec::new(), Vec::new()),
-                    methods,
+                    ran: crate::class_body::ClassBody::of_includes(crate::analyze::model_includes(m).into_iter().map(crate::dialect::Include::generated)),
                     ..LibraryClass::new(m.name.clone())
-                }
+                }.with_methods(methods)
             })
             .collect();
         // Run the Ruby-family model method synthesizers (scopes, preload scopes,
@@ -683,21 +686,21 @@ fn order_unranked_openings<'a>(roots: &mut [(&'a LibraryClass, Vec<&'a LibraryCl
                             *entry = true;
                         }
                     }
-                    for (cname, _) in &kid.constants {
+                    for (cname, _) in kid.constants() {
                         record_writer(kname, cname.as_str(), unit_idx, &mut const_writers, &mut known_consts_by_class);
                     }
-                    for m in &kid.methods {
+                    for m in kid.methods() {
                         method_owners
                             .entry((kname.to_string(), m.name.as_str().to_string(), m.receiver))
                             .or_default()
                             .insert(unit_idx);
                     }
                 }
-                for (cname, _) in &lc.constants {
+                for (cname, _) in lc.constants() {
                     const_owner.entry(cname.as_str()).or_insert(unit_idx);
                     record_writer(name, cname.as_str(), unit_idx, &mut const_writers, &mut known_consts_by_class);
                 }
-                for m in &lc.methods {
+                for m in lc.methods() {
                     method_owners
                         .entry((name.to_string(), m.name.as_str().to_string(), m.receiver))
                         .or_default()
@@ -795,7 +798,7 @@ fn order_unranked_openings<'a>(roots: &mut [(&'a LibraryClass, Vec<&'a LibraryCl
                     const_writes: &mut dyn_const_writes,
                 };
                 let empty_guard = BTreeSet::new();
-                for value in lc.constants.iter().map(|(_, v)| v)
+                for value in lc.constants().map(|(_, v)| v)
                     .chain(lc.ran.variables())
                     .chain(lc.calls())
                 {
@@ -847,7 +850,7 @@ fn order_unranked_openings<'a>(roots: &mut [(&'a LibraryClass, Vec<&'a LibraryCl
                         cvar_writes: &mut cvar_writes,
                         const_writes: &mut dyn_const_writes,
                     };
-                    for value in kid.constants.iter().map(|(_, v)| v)
+                    for value in kid.constants().map(|(_, v)| v)
                         .chain(kid.ran.variables())
                         .chain(kid.calls())
                     {
@@ -1116,7 +1119,7 @@ fn hoist_nested_superclasses<'a>(roots: &mut [(&'a LibraryClass, Vec<&'a Library
                         || base.ran.has_variables()
                         || base.has_calls()
                         || !base.conditional_definitions.is_empty()
-                        || base.methods.iter().any(|m| {
+                        || base.methods().any(|m| {
                             matches!(m.name.as_str(), "method_added" | "singleton_method_added" | "inherited")
                         })
                     {
@@ -1140,7 +1143,7 @@ fn hoist_nested_superclasses<'a>(roots: &mut [(&'a LibraryClass, Vec<&'a Library
                     let mut later_symbols: BTreeSet<&str> = BTreeSet::new();
                     for &mid_slot in &group[(earlier + 1)..=later] {
                         let (mid_lc, mid_kids) = &roots[mid_slot];
-                        for (cname, _) in &mid_lc.constants {
+                        for (cname, _) in mid_lc.constants() {
                             later_symbols.insert(cname.as_str());
                         }
                         for mk in mid_kids {
@@ -1150,13 +1153,13 @@ fn hoist_nested_superclasses<'a>(roots: &mut [(&'a LibraryClass, Vec<&'a Library
                             if let Some(short) = mk.name.0.as_str().strip_prefix(&prefix).and_then(|r| r.split("::").next()) {
                                 later_symbols.insert(short);
                             }
-                            for (cname, _) in &mk.constants {
+                            for (cname, _) in mk.constants() {
                                 later_symbols.insert(cname.as_str());
                             }
                         }
                     }
                     let mut paths: BTreeSet<Vec<String>> = BTreeSet::new();
-                    for (_, v) in &base.constants {
+                    for (_, v) in base.constants() {
                         walk_load_time_paths(v, base, &mut BTreeSet::new(), &mut paths);
                     }
                     for cls in base.parent.iter().chain(base.includes()) {
@@ -1438,8 +1441,8 @@ fn walk_method_definition_callbacks(
     guarded: &BTreeSet<ConstIdentity>,
     ctx: &mut OpeningWalkCtx<'_>,
 ) {
-    let has_class_method = lc.methods.iter().any(|m| m.receiver == MethodReceiver::Class);
-    let has_instance_method = lc.methods.iter().any(|m| m.receiver == MethodReceiver::Instance);
+    let has_class_method = lc.methods().any(|m| m.receiver == MethodReceiver::Class);
+    let has_instance_method = lc.methods().any(|m| m.receiver == MethodReceiver::Instance);
     let dummy_name = [Expr::new(
         Span::synthetic(),
         ExprNode::Lit { value: Literal::Sym { value: Symbol::from("__method") } },
@@ -1524,7 +1527,7 @@ fn walk_include_hooks(
             .get(&mod_name)
             .into_iter()
             .flat_map(|openings| openings.iter())
-            .flat_map(|o| o.methods.iter())
+            .flat_map(|o| o.methods())
             .filter(|m| m.name.as_str() == "included" && m.receiver == MethodReceiver::Class)
             .collect();
         if !defs.is_empty() {
@@ -1993,8 +1996,8 @@ fn invoke_class_or_instance_method(
             .unwrap_or_default();
         let matching: Vec<&crate::dialect::MethodDef> = local_defs
             .iter()
-            .flat_map(|o| o.methods.iter())
-            .filter(|m| m.name.as_str() == called && m.receiver == on)
+            .flat_map(|o| o.methods())
+            .filter(|m| m.load_time_name() == called && m.receiver == on)
             .collect();
         if !matching.is_empty() {
             invoke_resolved_methods(
@@ -2031,8 +2034,8 @@ fn invoke_class_or_instance_method(
                     .and_then(|m| m.get(&cur_cls))
                     .into_iter()
                     .flat_map(|openings| openings.iter())
-                    .flat_map(|o| o.methods.iter())
-                    .filter(|m| m.name.as_str() == called && m.receiver == on)
+                    .flat_map(|o| o.methods())
+                    .filter(|m| m.load_time_name() == called && m.receiver == on)
                     .collect();
                 if !provider_matching.is_empty() {
                     invoke_resolved_methods(
@@ -2844,7 +2847,7 @@ fn associate_data_factories(classes: &[LibraryClass]) -> Vec<DataFactoryOwner> {
     }
     let mut owners = Vec::new();
     for class in classes {
-        for (name, value) in &class.constants {
+        for (name, value) in class.constants() {
             let Some(&index) = by_span.get(&value.span) else { continue };
             let owner = class.name.0.as_str();
             let constant = name.as_str();
@@ -2872,7 +2875,7 @@ pub(super) fn lifted_data_factory<'a>(
         let index = factories.iter().find(|link| link.owner == owner_name && link.constant == constant)?.index;
         return classes.get(index);
     }
-    let span = owner.constants.iter().find(|(name, _)| name.as_str() == constant)?.1.span;
+    let span = owner.constants().find(|(name, _)| name.as_str() == constant)?.1.span;
     classes.iter().find(|class| {
         matches!(class.origin, Some(LibraryClassOrigin::DataFactory { declaration_span })
             if declaration_span == span)
@@ -2891,7 +2894,7 @@ fn lifted_data_factory_in<'a>(
         let index = factories.iter().find(|link| link.owner == owner_name && link.constant == constant)?.index;
         return classes.base.get(index);
     }
-    let span = owner.constants.iter().find(|(name, _)| name.as_str() == constant)?.1.span;
+    let span = owner.constants().find(|(name, _)| name.as_str() == constant)?.1.span;
     let key = (span.file.0, span.start, span.end);
     let in_base = match NameIndex::current(app).filter(|index| index.covers(classes.base)) {
         Some(index) => {
@@ -2957,7 +2960,7 @@ fn splice_data_block(
     let body_lines: Vec<&str> = lines.iter().copied().filter(|line| !line.starts_with("require")).collect();
     let Some(body) = unwrapped(&body_lines, depth) else {
         assert!(
-            block.methods.is_empty() && hoisted.is_empty(),
+            !block.has_methods() && hoisted.is_empty(),
             "Data.define methods or requires were not emitted for {name}"
         );
         return;
@@ -2966,7 +2969,7 @@ fn splice_data_block(
     let sidecar_lines: Vec<&str> = sidecar.content.lines().collect();
     let sidecar_body = unwrapped(&sidecar_lines, depth);
     assert!(
-        block.methods.is_empty() || sidecar_body.is_some(),
+        !block.has_methods() || sidecar_body.is_some(),
         "Data.define methods were not emitted to the RBS sidecar for {name}"
     );
     for file in files.iter_mut() {
@@ -3018,7 +3021,7 @@ fn splice_data_block(
             }
             file.content = format!("{content}{trailing}");
         }
-        if !block.methods.is_empty() {
+        if block.has_methods() {
             assert!(spliced, "Data.define methods were not spliced into {file:?} for {name}");
         }
     }
@@ -3303,7 +3306,7 @@ struct NestedBlock {
 
 fn nested_dependencies(kid: &LibraryClass, kids: &[&LibraryClass]) -> BTreeSet<String> {
     let mut paths = BTreeSet::new();
-    for value in kid.constants.iter().map(|(_, value)| value)
+    for value in kid.constants().map(|(_, value)| value)
         .chain(kid.ran.variables()).chain(kid.calls())
     {
         walk_load_time_paths(value, kid, &mut BTreeSet::new(), &mut paths);
@@ -3338,7 +3341,7 @@ fn nested_dependencies(kid: &LibraryClass, kids: &[&LibraryClass]) -> BTreeSet<S
 }
 
 fn nested_names_in_paths(owner: &LibraryClass, paths: &BTreeSet<Vec<String>>, names: &BTreeSet<String>) -> BTreeSet<String> {
-    let local: BTreeSet<&str> = owner.constants.iter().map(|(name, _)| name.as_str()).collect();
+    let local: BTreeSet<&str> = owner.constants().map(|(name, _)| name.as_str()).collect();
     let mut out = BTreeSet::new();
     for path in paths {
         if path.len() == 1 && local.contains(path[0].as_str()) {
@@ -3506,7 +3509,7 @@ fn walk_load_time_paths_on(expr: &Expr, owner: &LibraryClass, side: MethodReceiv
             ExprNode::Const { path } => path.iter().map(|part| part.as_str()).filter(|part| !part.is_empty()).collect::<Vec<_>>().join("::") == owner.name.0.as_str(),
             _ => false,
         });
-        let overridden_new = owner.methods.iter().any(|m| m.name.as_str() == "new" && m.receiver == MethodReceiver::Class);
+        let overridden_new = owner.methods().any(|m| m.name.as_str() == "new" && m.receiver == MethodReceiver::Class);
         let (called, on) = if method.as_str() == "new" && side == MethodReceiver::Class && !overridden_new {
             ("initialize", MethodReceiver::Instance)
         } else {
@@ -3520,7 +3523,7 @@ fn walk_load_time_paths_on(expr: &Expr, owner: &LibraryClass, side: MethodReceiv
         };
         for (called, on) in targets {
             if own && visited.insert(format!("{}{called}", if on == MethodReceiver::Class { "." } else { "#" })) {
-                for method in owner.methods.iter().filter(|method| method.name.as_str() == called && method.receiver == on) {
+                for method in owner.methods().filter(|method| method.load_time_name() == called && method.receiver == on) {
                     walk_param_defaults(&method.params, owner, on, visited, paths);
                     if let Some(block) = &method.block_param {
                         walk_param_defaults(std::slice::from_ref(block), owner, on, visited, paths);
@@ -3673,12 +3676,8 @@ fn within_namespaces(block: String, parent: &str, child: &str, classes: &[Librar
 }
 
 fn program_writes_constant<'a>(name: &str, classes: impl IntoIterator<Item = &'a LibraryClass>) -> bool {
-    let (owner, last) = name.rsplit_once("::").unwrap_or(("", name));
     classes.into_iter().any(|class| {
-        class.constants.iter().any(|(constant, _)| {
-            (class.name.0.as_str() == owner && constant.as_str() == last)
-                || (class.is_file_constants() && constant.as_str() == name)
-        })
+        class.constants_by_full_name().any(|(constant, _)| constant == name)
     })
 }
 
@@ -3686,14 +3685,14 @@ fn program_writes_constant_in(name: &str, app: &App, classes: ClassScope<'_>) ->
     let (owner, last) = name.rsplit_once("::").unwrap_or(("", name));
     if library_classes_named(owner, app, classes)
         .iter()
-        .any(|class| class.constants.iter().any(|(constant, _)| constant.as_str() == last))
+        .any(|class| class.own_constants().any(|(constant, _)| constant.as_str() == last))
     {
         return true;
     }
     if !std::ptr::eq(classes.base, app.library_classes.as_slice())
         && library_classes_named(owner, app, ClassScope::from_slice(&app.library_classes))
             .iter()
-            .any(|class| class.constants.iter().any(|(constant, _)| constant.as_str() == last))
+            .any(|class| class.own_constants().any(|(constant, _)| constant.as_str() == last))
     {
         return true;
     }
@@ -3916,7 +3915,7 @@ pub(crate) fn apply_library_partial_render_lowering(lcs: &mut [LibraryClass], ap
     let helper_modules = helper_module_ids(app);
     for lc in lcs.iter_mut() {
         let in_helper = helper_modules.contains(&lc.name);
-        for m in &mut lc.methods {
+        for m in lc.methods_mut() {
             let in_scope: Vec<Symbol> = m.params.iter().map(|p| p.name.clone()).collect();
             rewrite_library_partial_render(&mut m.body, &contracts, &in_scope, in_helper);
         }
@@ -4823,19 +4822,21 @@ pub(crate) fn apply_scope_lowering(lcs: &mut [LibraryClass], app: &App) {
         // A model that binds a content type, with a superclass or without one: a tableless form object
         // (campfire's `OpengraphEmbed`) has none, and the partial still reads the Attachment's `caption` off it.
         if by_content_type.contains(&lc.name) && model_named.contains_key(&lc.name) {
-            crate::lower::attachable::push_attachment_delegation(&mut lc.methods, &lc.name.clone());
+            let class_name = lc.name.clone();
+            lc.edit_methods(|methods| crate::lower::attachable::push_attachment_delegation(methods, &class_name));
         }
         if lc.parent.is_some()
             && let Some(model) = model_named.get(&lc.name).copied()
         {
-            crate::lower::rich_text::push_preload_scope_methods(&mut lc.methods, model);
+            lc.edit_methods(|methods| crate::lower::rich_text::push_preload_scope_methods(methods, model));
             if crate::lower::plain_text_attr::record_table_present(&app.schema) {
-                crate::lower::plain_text_attr::push_preload_scope_methods(&mut lc.methods, model);
+                lc.edit_methods(|methods| crate::lower::plain_text_attr::push_preload_scope_methods(methods, model));
             }
-            crate::lower::attached::push_preload_scope_methods(&mut lc.methods, model);
-            crate::lower::attachable::push_attachable_sgid(&mut lc.methods, model, &attachable);
-            crate::lower::broadcasts::push_to_gid_param(&mut lc.methods, model);
-            crate::lower::job_payload::push_model_to_gid_uri(&mut lc.methods, model);
+            lc.edit_methods(|methods| crate::lower::attached::push_preload_scope_methods(methods, model));
+            lc.edit_methods(|methods| crate::lower::attachable::push_attachable_sgid(methods, model, &attachable));
+            lc.edit_methods(|methods| crate::lower::broadcasts::push_to_gid_param(methods, model));
+            lc.edit_methods(|methods| methods.extend(crate::lower::model_to_library::dom_key_text(model, methods)));
+            lc.edit_methods(|methods| crate::lower::job_payload::push_model_to_gid_uri(methods, model));
         }
     }
     // `broadcasts_to` on `:sidekiq`: the create and update broadcasts
@@ -4859,7 +4860,7 @@ pub(crate) fn apply_scope_lowering(lcs: &mut [LibraryClass], app: &App) {
     drop(_span);
     let _span = crate::timings::begin("scope lowering: ground");
     for lc in lcs.iter_mut() {
-        for method in &mut lc.methods {
+        for method in lc.methods_mut() {
             crate::lower::scope_chain::ground_literal_model_dispatch(&mut method.body, app, &assocs);
         }
     }
@@ -5036,14 +5037,14 @@ pub(crate) fn apply_scope_lowering(lcs: &mut [LibraryClass], app: &App) {
             && !cardinality_alone
             && let Some(model) = model_named.get(&lc.name).copied()
         {
-            crate::lower::model_to_library::push_scope_methods(
-                &mut lc.methods,
+            lc.edit_methods(|methods| crate::lower::model_to_library::push_scope_methods(
+                methods,
                 model,
                 &scopes,
                 &models,
                 &assocs,
                 &unique_keys,
-            );
+            ));
         }
         // User-written class methods the registry admitted as
         // relation-taking (`def self.arrange_for_user` with bare
@@ -5059,7 +5060,8 @@ pub(crate) fn apply_scope_lowering(lcs: &mut [LibraryClass], app: &App) {
                 .get(&lc.name)
                 .map(|m| m.keys().cloned().collect())
                 .unwrap_or_default();
-            for m in &mut lc.methods {
+            let class_name = lc.name.clone();
+            for m in lc.methods_mut() {
                 if m.receiver == MethodReceiver::Class
                     && registered.contains(&m.name)
                     // Any-position check: push_scope_methods inserts
@@ -5067,11 +5069,11 @@ pub(crate) fn apply_scope_lowering(lcs: &mut [LibraryClass], app: &App) {
                     // scope's __rel is not last.
                     && !m.params.iter().any(|p| p.as_str() == "__rel")
                 {
-                    if !insert_rel_param(m, &rel_param, &lc.name) { continue; }
+                    if !insert_rel_param(m, &rel_param, &class_name) { continue; }
                     // Not `rewrite_scope_body`: ingest qualified this method's bare `where` with the model, which there is a fresh relation (#670).
                     crate::lower::scope_chain::rewrite_assoc_scope_body(
                         &mut m.body,
-                        &lc.name,
+                        &class_name,
                         &rel_param,
                         &scopes,
                         &models,
@@ -5093,10 +5095,10 @@ pub(crate) fn apply_scope_lowering(lcs: &mut [LibraryClass], app: &App) {
             // records no scope attributes, so a direct `Session.start!`
             // / `Message.paged?` is unchanged.
             let assoc_registered: Vec<(Symbol, bool, bool)> = assoc_class_methods
-                .get(&lc.name)
+                .get(&class_name)
                 .map(|m| m.iter().map(|(n, e)| (n.clone(), e.creates, e.queries)).collect())
                 .unwrap_or_default();
-            for m in &mut lc.methods {
+            for m in lc.methods_mut() {
                 let Some(&(_, creates, queries)) = assoc_registered
                     .iter()
                     .find(|(n, _, _)| *n == m.name)
@@ -5108,18 +5110,18 @@ pub(crate) fn apply_scope_lowering(lcs: &mut [LibraryClass], app: &App) {
                 {
                     continue;
                 }
-                if !insert_rel_param(m, &rel_param, &lc.name) { continue; }
+                if !insert_rel_param(m, &rel_param, &class_name) { continue; }
                 if creates {
                     crate::lower::scope_chain::merge_scope_attributes(
                         &mut m.body,
-                        &lc.name,
+                        &class_name,
                         &rel_param,
                     );
                 }
                 if queries {
                     crate::lower::scope_chain::rewrite_assoc_scope_body(
                         &mut m.body,
-                        &lc.name,
+                        &class_name,
                         &rel_param,
                         &scopes,
                         &models,
@@ -5133,13 +5135,14 @@ pub(crate) fn apply_scope_lowering(lcs: &mut [LibraryClass], app: &App) {
         // relation on to the class methods they call at implicit self.
         if is_model {
             let rel_param = Symbol::from("__rel");
-            for m in &mut lc.methods {
+            let class_name = lc.name.clone();
+            for m in lc.methods_mut() {
                 if m.receiver == MethodReceiver::Class
                     && m.params.iter().any(|p| p.as_str() == "__rel")
                 {
                     crate::lower::scope_chain::thread_rel_into_class_method_calls(
                         &mut m.body,
-                        &lc.name,
+                        &class_name,
                         &rel_param,
                         &assoc_class_methods,
                     );
@@ -5156,7 +5159,7 @@ pub(crate) fn apply_scope_lowering(lcs: &mut [LibraryClass], app: &App) {
         // Ivars every method that assigns them binds to one association
         // read, for the methods that only read them (a controller's
         // private helper after its `before_action`).
-        let ivar_bindings = crate::lower::scope_chain::class_ivar_assoc_bindings(&lc.methods, &assocs);
+        let ivar_bindings = crate::lower::scope_chain::class_ivar_assoc_bindings(lc.methods(), &assocs);
         // A concern several models include runs its instance methods on
         // each of them, and `tokens.create!` there is each includer's own
         // association: its own foreign key, its own polymorphic type. The
@@ -5209,8 +5212,7 @@ pub(crate) fn apply_scope_lowering(lcs: &mut [LibraryClass], app: &App) {
                 out
             };
             let mut settled: std::collections::BTreeSet<Symbol> = lc
-                .methods
-                .iter()
+                .methods()
                 .filter(|own| own.receiver == MethodReceiver::Instance)
                 .map(|own| own.name.clone())
                 .collect();
@@ -5232,7 +5234,7 @@ pub(crate) fn apply_scope_lowering(lcs: &mut [LibraryClass], app: &App) {
                     format!("{:?}{:?}", here.body, here.params) != format!("{:?}{:?}", module_side.body, module_side.params)
                 };
                 // Last to first: a later `def` of a name replaces an earlier one.
-                for m in module.methods.iter().rev() {
+                for m in module.methods().rev() {
                     if m.receiver != MethodReceiver::Instance
                         || m.name.as_str().starts_with("__scope_")
                         || !settled.insert(m.name.clone())
@@ -5257,8 +5259,7 @@ pub(crate) fn apply_scope_lowering(lcs: &mut [LibraryClass], app: &App) {
                     // Every definition of the name in it goes, so each
                     // branch runs its own last one, as in the module.
                     let members: Vec<&MethodDef> = module
-                        .methods
-                        .iter()
+                        .methods()
                         .filter(|other| other.receiver == m.receiver && other.name == m.name && conditional.contains(other))
                         .collect();
                     if members.iter().any(|other| has_super(other)) || !members.iter().any(|other| needs_copy(other)) {
@@ -5284,7 +5285,7 @@ pub(crate) fn apply_scope_lowering(lcs: &mut [LibraryClass], app: &App) {
             // reads its own name (`__method__`), or one behind a load-time
             // condition all stay as they were.
             let instance_def = |module: &crate::dialect::LibraryClass, name: &Symbol| {
-                module.methods.iter().rev().find(|m| m.receiver == MethodReceiver::Instance && m.name == *name).cloned()
+                module.methods().rev().find(|m| m.receiver == MethodReceiver::Instance && m.name == *name).cloned()
             };
             let modules: Vec<&crate::dialect::LibraryClass> = chain
                 .iter()
@@ -5295,10 +5296,11 @@ pub(crate) fn apply_scope_lowering(lcs: &mut [LibraryClass], app: &App) {
             };
             // The definition a winner's `super` reaches, from `from` on,
             // when it is one this model needs its own lowered copy of.
+            let class_name = lc.name.clone();
             let reached = |from: usize, name: &Symbol| -> Option<(Symbol, MethodDef)> {
                 let (module, target) =
                     modules[from..].iter().find_map(|module| instance_def(module, name).map(|m| (*module, m)))?;
-                let shared = shared_concerns.get(&module.name).is_some_and(|models| models.contains(&lc.name));
+                let shared = shared_concerns.get(&module.name).is_some_and(|models| models.contains(&class_name));
                 if !shared
                     || !unconditional(module, &target)
                     || contains_super(&target.body)
@@ -5311,7 +5313,7 @@ pub(crate) fn apply_scope_lowering(lcs: &mut [LibraryClass], app: &App) {
                     return None;
                 }
                 let module_side = lowered(&target, &module.name, None);
-                let here = lowered(&target, &module.name, Some(&lc.name));
+                let here = lowered(&target, &module.name, Some(&class_name));
                 if format!("{:?}{:?}", here.body, here.params) == format!("{:?}{:?}", module_side.body, module_side.params) {
                     return None;
                 }
@@ -5320,7 +5322,7 @@ pub(crate) fn apply_scope_lowering(lcs: &mut [LibraryClass], app: &App) {
                 let mut copy = here;
                 copy.name = private.clone();
                 copy.visibility = crate::dialect::MethodVisibility::Private;
-                copy.enclosing_class = Some(Symbol::from(lc.name.0.as_str().rsplit("::").next().unwrap_or_default()));
+                copy.enclosing_class = Some(Symbol::from(class_name.0.as_str().rsplit("::").next().unwrap_or_default()));
                 Some((private, copy))
             };
             let plain_name = |name: &Symbol| {
@@ -5337,13 +5339,12 @@ pub(crate) fn apply_scope_lowering(lcs: &mut [LibraryClass], app: &App) {
             // The model's own defs: Ruby keeps the last of each name, and
             // its `super` starts at the first module.
             let own_last: crate::det::HashMap<Symbol, usize> = lc
-                .methods
-                .iter()
+                .methods()
                 .enumerate()
                 .filter(|(_, m)| m.receiver == MethodReceiver::Instance)
                 .map(|(i, m)| (m.name.clone(), i))
                 .collect();
-            for (i, own) in lc.methods.iter_mut().enumerate() {
+            for (i, own) in lc.methods_mut().enumerate() {
                 if own_last.get(&own.name) != Some(&i)
                     || !plain_name(&own.name)
                     || !calls_super_explicitly(own)
@@ -5359,8 +5360,7 @@ pub(crate) fn apply_scope_lowering(lcs: &mut [LibraryClass], app: &App) {
             let mut module_settled: std::collections::BTreeSet<Symbol> = own_last.keys().cloned().collect();
             for (index, module) in modules.iter().enumerate() {
                 let names: Vec<Symbol> = module
-                    .methods
-                    .iter()
+                    .methods()
                     .filter(|m| m.receiver == MethodReceiver::Instance)
                     .map(|m| m.name.clone())
                     .collect();
@@ -5382,7 +5382,8 @@ pub(crate) fn apply_scope_lowering(lcs: &mut [LibraryClass], app: &App) {
             }
             includer_copies.extend(super_copies);
         }
-        for m in &mut lc.methods {
+        let class_name = lc.name.clone();
+        for m in lc.methods_mut() {
             // A `__scope_` entry's forward body already carries `__rel`
             // exactly once — never re-thread it (re-entrancy guard for
             // a second apply_scope_lowering over the same lcs).
@@ -5395,13 +5396,13 @@ pub(crate) fn apply_scope_lowering(lcs: &mut [LibraryClass], app: &App) {
                 crate::lower::scope_chain::ivar_seeds_for(&m.body, &ivar_bindings)
             };
             let class_self = (m.receiver == MethodReceiver::Class)
-                .then(|| if is_model { Some(lc.name.clone()) } else { concern_owner.clone() })
+                .then(|| if is_model { Some(class_name.clone()) } else { concern_owner.clone() })
                 .flatten();
             // A model's own INSTANCE methods know their self model too —
             // `self.<has_many>.<scope>` there seeds a Relation from the
             // association's foreign key (recent_threads' comment chain).
             let instance_self = (m.receiver == MethodReceiver::Instance)
-                .then(|| if is_model { Some(lc.name.clone()) } else { concern_owner.clone() })
+                .then(|| if is_model { Some(class_name.clone()) } else { concern_owner.clone() })
                 .flatten();
             let mentions = |e: &Expr| {
                 crate::lower::scope_chain::mentions_scope(e, &names)
@@ -5474,7 +5475,7 @@ pub(crate) fn apply_scope_lowering(lcs: &mut [LibraryClass], app: &App) {
                 }
             }
         }
-        lc.methods.extend(includer_copies);
+        lc.ran.insert_methods(includer_copies, |s| s.include().is_some());
         lc.conditional_definitions.extend(carried_conditionals);
     }
     drop(_span);
@@ -5492,16 +5493,17 @@ pub(crate) fn apply_scope_lowering(lcs: &mut [LibraryClass], app: &App) {
                 .unwrap_or_else(|e| panic!("default scope methods: generated source failed to parse: {e}\n{source}"));
             for mut method in methods {
                 method.enclosing_class = Some(lc.name.0.clone());
-                lc.methods.push(method);
+                lc.add_method(method);
             }
         }
         if let Some(per_model) = scopes.get(&lc.name) {
             if !per_model.is_empty() {
-                crate::lower::model_to_library::push_scope_variants(
-                    &mut lc.methods,
-                    &lc.name,
+                let class_name = lc.name.clone();
+                lc.edit_methods(|methods| crate::lower::model_to_library::push_scope_variants(
+                    methods,
+                    &class_name,
                     per_model,
-                );
+                ));
             }
         }
     }
@@ -5612,8 +5614,7 @@ pub(crate) fn apply_belongs_to_memoization(lcs: &mut [LibraryClass], app: &App) 
 /// otherwise answer the record it held before it.
 fn reset_on_reload(lc: &mut LibraryClass, name: &Symbol) {
     let Some(m) = lc
-        .methods
-        .iter_mut()
+        .methods_mut()
         .find(|m| m.name.as_str() == "_adapter_reload" && m.receiver == MethodReceiver::Instance)
     else {
         return;
@@ -5634,7 +5635,7 @@ fn reset_on_reload(lc: &mut LibraryClass, name: &Symbol) {
 /// the model writes one of its own (`ingest::column_accessors`).
 fn stored_reader(lc: &LibraryClass, name: &Symbol) -> Symbol {
     let kept = Symbol::from(format!("_read_{}_raw", name.as_str()));
-    if lc.methods.iter().any(|m| m.name == kept && m.receiver == MethodReceiver::Instance) { kept } else { name.clone() }
+    if lc.methods().any(|m| m.name == kept && m.receiver == MethodReceiver::Instance) { kept } else { name.clone() }
 }
 
 /// `body` -> `Seq[return @cache if @loaded, body]`, unless it opens
@@ -5643,8 +5644,7 @@ fn ensure_cache_guard(lc: &mut LibraryClass, name: &Symbol) {
     let reader = stored_reader(lc, name);
     let loaded = Symbol::from(format!("{}_loaded", name.as_str()));
     let Some(m) = lc
-        .methods
-        .iter_mut()
+        .methods_mut()
         .find(|m| m.name == reader && m.receiver == MethodReceiver::Instance)
     else {
         return;
@@ -5671,8 +5671,7 @@ fn memoize_reader(lc: &mut LibraryClass, name: &Symbol, cache_nil: bool) {
     let cache = Symbol::from(format!("{}_cache", name.as_str()));
     let loaded = Symbol::from(format!("{}_loaded", name.as_str()));
     let Some(m) = lc
-        .methods
-        .iter_mut()
+        .methods_mut()
         .find(|m| m.name == reader && m.receiver == MethodReceiver::Instance)
     else {
         return;
@@ -5754,8 +5753,7 @@ fn memoize_reader(lc: &mut LibraryClass, name: &Symbol, cache_nil: bool) {
 fn invalidate_on_assoc_write(lc: &mut LibraryClass, name: &Symbol, fk: &Symbol) {
     let writer = Symbol::from(format!("{}=", name.as_str()));
     let Some(m) = lc
-        .methods
-        .iter_mut()
+        .methods_mut()
         .find(|m| m.name == writer && m.receiver == MethodReceiver::Instance)
     else {
         return;
@@ -5801,15 +5799,13 @@ fn invalidate_on_assoc_write(lc: &mut LibraryClass, name: &Symbol, fk: &Symbol) 
 fn invalidate_on_fk_write(lc: &mut LibraryClass, name: &Symbol, fk: &Symbol) {
     let writer = Symbol::from(format!("{}=", fk.as_str()));
     if let Some(m) = lc
-        .methods
-        .iter_mut()
+        .methods_mut()
         .find(|m| m.name == writer && m.receiver == MethodReceiver::Instance)
     {
         m.body = keep_target_unless_key_changes(&m.body, name, fk);
     }
     let Some(index) = lc
-        .methods
-        .iter_mut()
+        .methods_mut()
         .find(|m| m.name.as_str() == "[]=" && m.receiver == MethodReceiver::Instance)
     else {
         return;
@@ -5914,10 +5910,10 @@ fn keep_target_unless_key_changes(write: &Expr, name: &Symbol, fk: &Symbol) -> E
 /// they read the base's whole table, and `delete_all` emptied it. Both answers come from the subclass's relation.
 fn scope_class_level_queries(lc: &mut LibraryClass) {
     let mut define = |name: &str, body: Expr, ret: Ty| {
-        if lc.methods.iter().any(|m| m.receiver == crate::dialect::MethodReceiver::Class && m.name.as_str() == name) {
+        if lc.methods().any(|m| m.receiver == crate::dialect::MethodReceiver::Class && m.name.as_str() == name) {
             return;
         }
-        lc.methods.push(crate::dialect::MethodDef {
+        lc.add_method(crate::dialect::MethodDef {
             visibility: crate::dialect::MethodVisibility::Public, unsupported_formals: None,
             has_anonymous_block: false, name_span: Span::synthetic(),
             name: Symbol::from(name), receiver: crate::dialect::MethodReceiver::Class,
@@ -5989,7 +5985,7 @@ pub(crate) fn apply_sti_hydration(lcs: &mut [LibraryClass], app: &App) {
     let defaulted_bases: std::collections::HashSet<ClassId> = app
         .library_classes
         .iter()
-        .filter(|lc| lc.methods.iter().any(|m| m.name.as_str() == "initialize" && m.name_span.is_synthetic() && mentions_hydrate_attrs(&m.body)))
+        .filter(|lc| lc.methods().any(|m| m.name.as_str() == "initialize" && m.name_span.is_synthetic() && mentions_hydrate_attrs(&m.body)))
         .filter_map(|lc| bases.get(&lc.name).or_else(|| plain.get(&lc.name)).cloned())
         .collect();
     // Deterministic arm order — the map's iteration order is not.
@@ -6003,7 +5999,7 @@ pub(crate) fn apply_sti_hydration(lcs: &mut [LibraryClass], app: &App) {
         {
             // A disabled sibling inherits the base's factories but must not
             // dispatch its rows to that base's STI subclasses.
-            lc.methods.push(crate::dialect::MethodDef {
+            lc.add_method(crate::dialect::MethodDef {
                 visibility: crate::dialect::MethodVisibility::Public, unsupported_formals: None,
                 has_anonymous_block: false, name_span: Span::synthetic(),
                 name: Symbol::from("_sti_hydrates_subclasses"), receiver: crate::dialect::MethodReceiver::Class,
@@ -6035,7 +6031,7 @@ pub(crate) fn apply_sti_hydration(lcs: &mut [LibraryClass], app: &App) {
                     value: Literal::Str { value: id.0.as_str().to_owned() },
                 })).collect(), style: crate::expr::ArrayStyle::Brackets,
             });
-            lc.methods.push(crate::dialect::MethodDef {
+            lc.add_method(crate::dialect::MethodDef {
                 visibility: crate::dialect::MethodVisibility::Public, unsupported_formals: None,
                 has_anonymous_block: false, name_span: Span::synthetic(),
                 name: Symbol::from("_sti_type_names"), receiver: crate::dialect::MethodReceiver::Class,
@@ -6055,7 +6051,7 @@ pub(crate) fn apply_sti_hydration(lcs: &mut [LibraryClass], app: &App) {
         // `HYDRATE_ATTRS`, so a loaded row never runs them; every `new` of the hierarchy passes it, as the base's own
         // constructor already takes it.
         let defaulted = defaulted_bases.contains(&base);
-        for m in lc.methods.iter_mut() {
+        for m in lc.methods_mut() {
             if !m.name_span.is_synthetic() { continue; }
             if m.receiver == crate::dialect::MethodReceiver::Class {
                 self_from_row(&mut m.body, &base);
@@ -6489,11 +6485,11 @@ pub(crate) fn apply_has_one_builders(lcs: &mut Vec<LibraryClass>, app: &App) {
                 continue;
             }
             for mut c in classes {
-                for m in &mut c.methods {
+                for m in c.methods_mut() {
                     m.body.inherit_span(span);
                 }
                 match module.as_mut() {
-                    Some(existing) => existing.methods.append(&mut c.methods),
+                    Some(existing) => existing.add_methods(c.into_methods()),
                     None => module = Some(c),
                 }
             }
@@ -6623,27 +6619,52 @@ impl<'a> NamedBuilders<'a> {
     }
 }
 
+/// `child.save` of an `autosave: true` hook, called for a `save` the app defines, with the `validate: false` Rails gives
+/// it: the owner's validation ran the target's. Not in the shared source, where that call becomes one that passes the
+/// app's `save` over, nor on Spinel, whose `save` takes no argument.
+fn skip_second_autosave_validation(lc: &mut LibraryClass) {
+    fn rewrite(expr: &mut Expr) {
+        expr.node.for_each_child_mut(&mut rewrite);
+        let span = expr.span;
+        let ExprNode::Send { recv: Some(recv), method, args, block: None, parenthesized } = &mut *expr.node else { return };
+        if method.as_str() != "save" || !args.is_empty() || !matches!(&*recv.node, ExprNode::Var { name, .. } if name.as_str() == "child") {
+            return;
+        }
+        let lit = |value: Literal| Expr::new(span, ExprNode::Lit { value });
+        let entries = vec![(lit(Literal::Sym { value: Symbol::from("validate") }), lit(Literal::Bool { value: false }))];
+        args.push(Expr::new(span, ExprNode::Hash { entries, kwargs: true }));
+        *parenthesized = true;
+    }
+    for method in lc.methods_mut() {
+        if method.name.as_str().strip_prefix("__autosave_").is_some_and(|rest| rest.ends_with("_save")) {
+            rewrite(&mut method.body);
+        }
+    }
+}
+
 pub(crate) fn apply_belongs_to_autosave(lcs: &mut [LibraryClass], app: &App) {
     use crate::dialect::Association;
 
     for lc in lcs.iter_mut() {
+        if app.native_library_keywords {
+            skip_second_autosave_validation(lc);
+        }
         let Some(model) = app.models.iter().find(|m| m.name == lc.name) else { continue };
-        let names: Vec<(Symbol, Symbol, bool)> = model
+        let names: Vec<(Symbol, Symbol, bool, bool)> = model
             .spanned_associations()
             .filter_map(|(span, a)| match a {
                 Association::BelongsTo { name, foreign_key, .. } => {
                     // `autosave: false`: the target is held, and never saved for the owner.
                     let saves = !crate::ingest::nested_attributes::declares_no_autosave(&app.sources, span);
-                    Some((name.clone(), foreign_key.clone(), saves))
+                    Some((name.clone(), foreign_key.clone(), saves, crate::ingest::nested_attributes::declares_autosave(&app.sources, span)))
                 }
                 _ => None,
             })
             .collect();
-        for (name, fk, saves) in names {
+        for (name, fk, saves, declared) in names {
             let writer = Symbol::from(format!("{}=", name.as_str()));
             let Some(w) = lc
-                .methods
-                .iter_mut()
+                .methods_mut()
                 .find(|m| m.name == writer && m.receiver == MethodReceiver::Instance)
             else {
                 continue;
@@ -6691,14 +6712,18 @@ pub(crate) fn apply_belongs_to_autosave(lcs: &mut [LibraryClass], app: &App) {
             // A polymorphic writer reads the record's declared key, which
             // need not be its `id`: the autosave assigns through it again.
             // Rails inserts no autosaved target marked for destruction; without autosave the mark has no effect.
-            let skips_marked = [format!("__autosave_{}_save", name.as_str()), format!("__nested_{}_save", name.as_str())]
-                .iter()
-                .any(|hook| lc.methods.iter().any(|m| m.name.as_str() == hook));
+            let has_hook = |hook: String| lc.methods().any(|m| m.name.as_str() == hook);
+            let nested = has_hook(format!("__nested_{}_save", name.as_str()));
+            // A polymorphic one has neither hook.
+            let autosaves = nested || declared;
+            // Not with `autosave: true`, whose own `before_save` saves it: a target that refuses was asked twice.
+            let saves = saves && !has_hook(format!("__autosave_{}_save", name.as_str()));
             if saves {
-                lc.methods.push(autosave_method(&lc.name, &name, &fk, &key, keyed_switch || sequence, skips_marked));
-                fold_autosave_call_into_hook(&mut lc.methods, &lc.name, &name);
+                lc.add_method(autosave_method(&lc.name, &name, &fk, &key, keyed_switch || sequence, nested, autosaves));
+                let class_name = lc.name.clone();
+                lc.edit_methods(|methods| fold_autosave_call_into_hook(methods, &class_name, &name));
             }
-            guard_default_on_reader(&mut lc.methods, &name, &fk);
+            lc.edit_methods(|methods| guard_default_on_reader(methods, &name, &fk));
             route_init_through_writer(lc, &name, &fk);
         }
     }
@@ -6797,8 +6822,7 @@ fn stash_target(name: &Symbol, span: Span) -> Expr {
 /// `Message.new(room: room).room` is `room`, as in Rails.
 fn route_init_through_writer(lc: &mut LibraryClass, name: &Symbol, fk: &Symbol) {
     let Some(init) = lc
-        .methods
-        .iter_mut()
+        .methods_mut()
         .find(|m| m.name.as_str() == "initialize" && m.receiver == MethodReceiver::Instance)
     else {
         return;
@@ -6879,7 +6903,8 @@ fn autosave_method(
     fk: &Symbol,
     key: &Symbol,
     rekey_through_writer: bool,
-    skips_marked: bool,
+    nested: bool,
+    autosaves: bool,
 ) -> crate::dialect::MethodDef {
     let span = Span::synthetic();
     let syn = |n| Expr::new(span, n);
@@ -6901,6 +6926,14 @@ fn autosave_method(
             right: r,
         })
     };
+    let or = |l: Expr, r: Expr| {
+        syn(ExprNode::BoolOp {
+            op: crate::expr::BoolOpKind::Or,
+            surface: crate::expr::BoolOpSurface::default(),
+            left: l,
+            right: r,
+        })
+    };
     // (nil: a key the writer took from an unsaved target, whose `id` is Rails' nil; 0: the sentinel a key keeps)
     let fk_zero = syn(ExprNode::BoolOp {
         op: crate::expr::BoolOpKind::Or,
@@ -6915,12 +6948,7 @@ fn autosave_method(
         }),
     });
     // Not the empty key alone: an unsaved target may have its key already (`Shop.new(id: 5)`, a `primary_key: :code`).
-    let unsaved = syn(ExprNode::BoolOp {
-        op: crate::expr::BoolOpKind::Or,
-        surface: crate::expr::BoolOpSurface::default(),
-        left: fk_zero,
-        right: send(cache(), "new_record?"),
-    });
+    let unsaved = or(fk_zero, send(cache(), "new_record?"));
     let cond = and(
         and(
             syn(ExprNode::Ivar { name: Symbol::from(format!("{}_loaded", name.as_str())) }),
@@ -6928,12 +6956,25 @@ fn autosave_method(
         ),
         unsaved,
     );
-    let cond = if skips_marked { and(cond, send(send(cache(), "marked_for_destruction?"), "!")) } else { cond };
+    let cond = and(cond, send(send(cache(), "destroyed?"), "!"));
+    // Nor one that `<name>_attributes=` was given another for, which `__nested_<name>_save` saves.
+    let given = send(syn(ExprNode::SelfRef), &format!("__nested_{}_given", name.as_str()));
+    let cond = if nested { and(and(cond, send(send(cache(), "marked_for_destruction?"), "!")), send(given, "!")) } else { cond };
     let body = syn(ExprNode::If {
         cond,
         then_branch: syn(ExprNode::Seq {
             exprs: vec![
-                send(cache(), "save"),
+                // Not a target saved meanwhile, whose key alone Rails takes, but where it is autosaved: what it saves with
+                // it does not show in `changed?`.
+                if autosaves {
+                    send(cache(), "save")
+                } else {
+                    syn(ExprNode::If {
+                        cond: send(cache(), "new_record?"),
+                        then_branch: send(cache(), "save"),
+                        else_branch: syn(ExprNode::Lit { value: Literal::Nil }),
+                    })
+                },
                 // A polymorphic writer reads the saved record's declared
                 // key, which is not every class's `id`.
                 if rekey_through_writer {
@@ -7072,7 +7113,7 @@ pub(crate) fn apply_through_assoc_lowering(lcs: &mut [LibraryClass], app: &App) 
             };
             // A refused association has no reader.
             let Some(m) =
-                lc.methods.iter_mut().find(|m| {
+                lc.methods_mut().find(|m| {
                     m.name == *name && m.receiver == crate::dialect::MethodReceiver::Instance
                 })
             else {
@@ -7719,7 +7760,7 @@ pub(crate) fn apply_helper_lowering(lcs: &mut [LibraryClass], app: &App) {
         // Every opening of a module, not the last one's alone.
         let mut methods: HashMap<String, std::collections::HashSet<String>> = HashMap::default();
         for lc in app.library_classes.iter().filter(|lc| helper_modules.contains(&lc.name)) {
-            methods.entry(lc.name.0.as_str().to_string()).or_default().extend(lc.methods.iter().map(|m| m.name.as_str().to_string()));
+            methods.entry(lc.name.0.as_str().to_string()).or_default().extend(lc.methods().map(|m| m.name.as_str().to_string()));
         }
         *p.borrow_mut() = methods;
     });
@@ -7748,7 +7789,7 @@ pub(crate) fn apply_helper_lowering(lcs: &mut [LibraryClass], app: &App) {
             .library_classes
             .iter()
             .filter(|lc| url_helper_classes.contains(&lc.name.0))
-            .filter(|lc| lc.methods.iter().any(|m| m.receiver == MethodReceiver::Class && m.name.as_str() == "default_url_options"))
+            .filter(|lc| lc.methods().any(|m| m.receiver == MethodReceiver::Class && m.name.as_str() == "default_url_options"))
             .map(|lc| lc.name.0.clone())
             .collect()
     });
@@ -7770,7 +7811,7 @@ pub(crate) fn apply_helper_lowering(lcs: &mut [LibraryClass], app: &App) {
                 .iter()
                 .chain(app.library_classes.iter())
                 .filter(|lc| in_helpers || (!helper_modules.contains(&lc.name) && !app.helper_modules.contains(&lc.name)))
-                .any(|lc| lc.methods.iter().any(|m| m.name.as_str() == name))
+                .any(|lc| lc.methods().any(|m| m.name.as_str() == name))
     };
     let app_defines_pluralize = defined("pluralize", false);
     let inflections: Vec<&'static str> =
@@ -7779,7 +7820,7 @@ pub(crate) fn apply_helper_lowering(lcs: &mut [LibraryClass], app: &App) {
         .models
         .iter()
         .flat_map(|m| m.methods().map(|d| d.name.as_str().to_string()).collect::<Vec<_>>())
-        .chain(app.library_classes.iter().flat_map(|c| c.methods.iter().map(|d| d.name.as_str().to_string())))
+        .chain(app.library_classes.iter().flat_map(|c| c.methods().map(|d| d.name.as_str().to_string())))
         .filter(|n| is_framework_view_helper(n))
         .collect();
     let source_methods = crate::analyze::SourceMethodIndex::new(app);
@@ -7801,8 +7842,7 @@ pub(crate) fn apply_helper_lowering(lcs: &mut [LibraryClass], app: &App) {
         .iter()
         .filter(|lc| helper_modules.contains(&lc.name) && !controller_names.contains(&lc.name))
         .flat_map(|lc| {
-            lc.methods
-                .iter()
+            lc.methods()
                 .filter(|m| m.visibility == crate::dialect::MethodVisibility::Private)
                 .map(|m| (lc.name.clone(), m.name.clone()))
         })
@@ -7843,8 +7883,7 @@ pub(crate) fn apply_helper_lowering(lcs: &mut [LibraryClass], app: &App) {
             class_url_options_reader(lc, &source_methods, route_helpers);
         }
         let declared_on = |class_side: bool| -> crate::det::HashSet<Symbol> {
-            lc.methods
-                .iter()
+            lc.methods()
                 .filter(|_| !is_template)
                 .filter(|m| {
                     is_helper_module
@@ -7914,7 +7953,7 @@ pub(crate) fn apply_helper_lowering(lcs: &mut [LibraryClass], app: &App) {
                 // The same test that turns a helper module's methods into its functions (`is_helper_module`).
                 let keeps_call = !helper_modules.contains(*class) || controller_names.contains(*class);
                 for c in openings.get(*class).into_iter().flatten() {
-                    for m in &c.methods {
+                    for m in c.methods() {
                         if m.receiver == MethodReceiver::Instance
                             && app.helper_method_index.contains_key(&m.name)
                             && answered.insert(m.name.clone())
@@ -7952,22 +7991,22 @@ pub(crate) fn apply_helper_lowering(lcs: &mut [LibraryClass], app: &App) {
             }
         }
         let named = |of: &dyn Fn(&MethodDef) -> bool| -> Vec<(Symbol, Span)> {
-            lc.methods.iter().filter(|m| of(m)).map(|m| (m.name.clone(), m.body.span)).collect()
+            lc.methods().filter(|m| of(m)).map(|m| (m.name.clone(), m.body.span)).collect()
         };
-        let modules_own = named(&|m| keeps_state_on_module(m, &lc.methods, called_by_name.contains(&lc.name)));
+        let modules_own = named(&|m| keeps_state_on_module(m, lc.methods(), called_by_name.contains(&lc.name)));
         if is_helper_module {
             // Not flipped too: `module_function`'s private instance copy would become a second, private `def self.x`.
             let class_side: Vec<(Symbol, crate::span::Span)> = lc
-                .methods
-                .iter()
+                .methods()
                 .filter(|m| m.receiver == MethodReceiver::Class)
                 .map(|m| (m.name.clone(), m.body.span))
                 .collect();
-            lc.methods.retain(|m| {
+            lc.retain_methods(|m| {
                 m.receiver == MethodReceiver::Class || !class_side.iter().any(|(n, span)| *n == m.name && *span == m.body.span)
             });
         }
-        for m in &mut lc.methods {
+        let class_name = lc.name.clone();
+        for m in lc.methods_mut() {
             let ivars = is_helper_module.then(|| {
                 let on_module = modules_own.iter().any(|(name, span)| *name == m.name && *span == m.body.span);
                 if on_module { &read_ivars } else { &*helper_ivar_data }
@@ -8002,7 +8041,7 @@ pub(crate) fn apply_helper_lowering(lcs: &mut [LibraryClass], app: &App) {
             };
             if m.receiver == MethodReceiver::Instance {
                 own_methods.extend(controller_shadows.iter().cloned());
-                if controller_names.contains(&lc.name) {
+                if controller_names.contains(&class_name) {
                     own_methods.insert(Symbol::from("turbo_frame_request?"));
                     own_methods.insert(Symbol::from("turbo_frame_request_id"));
                 }
@@ -8013,7 +8052,7 @@ pub(crate) fn apply_helper_lowering(lcs: &mut [LibraryClass], app: &App) {
             });
             let url_options = Symbol::from("default_url_options");
             // Not inherited_instance: it holds only framework view helper names, so an ancestor's would be missed.
-            if m.receiver == MethodReceiver::Instance && source_methods.instance_method(&lc.name, "default_url_options") {
+            if m.receiver == MethodReceiver::Instance && source_methods.instance_method(&class_name, "default_url_options") {
                 own_methods.insert(url_options);
             }
             // An ancestor's own `x_url` is what a bare or `self.` call reaches, ahead of the generated helper.
@@ -8021,8 +8060,8 @@ pub(crate) fn apply_helper_lowering(lcs: &mut [LibraryClass], app: &App) {
                 let Some(stem) = helper.as_str().strip_suffix("_path") else { continue };
                 let url = format!("{stem}_url");
                 let defines = match m.receiver {
-                    MethodReceiver::Instance => source_methods.instance_method(&lc.name, &url),
-                    MethodReceiver::Class => source_methods.class_method(&lc.name, &url),
+                    MethodReceiver::Instance => source_methods.instance_method(&class_name, &url),
+                    MethodReceiver::Class => source_methods.class_method(&class_name, &url),
                 };
                 if defines {
                     own_methods.insert(Symbol::from(url));
@@ -8091,11 +8130,11 @@ pub(crate) fn apply_helper_lowering(lcs: &mut [LibraryClass], app: &App) {
             if let Some(ivars) = ivars {
                 rewrite_helper_ivars(&mut m.body, ivars);
             }
-            if lc.name.0.as_str().starts_with("Views::") {
+            if class_name.0.as_str().starts_with("Views::") {
                 rewrite_view_ivar_writes(&mut m.body, &view_ivars);
             }
         }
-        for (_, value) in &mut lc.constants {
+        for (_, value) in lc.constants_mut() {
             rewrite_url_helpers_absolute(value);
             collapse_url_helpers_in_expr(value);
         }
@@ -8105,9 +8144,10 @@ pub(crate) fn apply_helper_lowering(lcs: &mut [LibraryClass], app: &App) {
         // Here `self` is the module, so it answers them with the
         // dispatch's, as the view's own readers do. A module that
         // defines either keeps its own.
-        if is_helper_module && lc.methods.iter().any(method_hands_self_on) {
+        if is_helper_module && lc.methods().any(method_hands_self_on) {
             for name in ["request", "controller"] {
-                push_view_context_reader(&mut lc.methods, name, &lc.name);
+                let class_name = lc.name.clone();
+                lc.edit_methods(|methods| push_view_context_reader(methods, name, &class_name));
             }
         }
         // The other half: the reader the rewrite dispatches to. It goes
@@ -8116,20 +8156,21 @@ pub(crate) fn apply_helper_lowering(lcs: &mut [LibraryClass], app: &App) {
         // Rails' answer for an assign that controller never made is
         // nil, which is exactly what reading an unassigned ivar gives.
         if is_base_controller(lc) {
-            push_helper_ivar_readers(&mut lc.methods, helper_ivars, helper_controller_methods, &lc.name);
+            let class_name = lc.name.clone();
+            lc.edit_methods(|methods| push_helper_ivar_readers(methods, helper_ivars, helper_controller_methods, &class_name));
             // The name a template WRITES needs a reader too, not only
             // the setter: `page_title_tag` reads what `rooms/show`
             // set, and a name no helper happens to read still has to
             // answer nil rather than NoMethodError.
-            push_helper_ivar_readers(&mut lc.methods, &view_ivars, helper_controller_methods, &lc.name);
-            push_helper_ivar_writers(&mut lc.methods, &view_ivars, &lc.name);
+            lc.edit_methods(|methods| push_helper_ivar_readers(methods, &view_ivars, helper_controller_methods, &class_name));
+            lc.edit_methods(|methods| push_helper_ivar_writers(methods, &view_ivars, &class_name));
         }
     }
     // LAST, because it matches the qualified call shape the rewrite above
     // produces — and over the whole slice at once, because constant NAMES
     // have to be unique across every class that shares a Ruby namespace.
     let request_nonces = app.rails_application.as_ref().is_some_and(|application| {
-        application.methods.iter().any(|m| m.name.as_str() == "content_security_policy_nonce_generator?")
+        application.methods().any(|m| m.name.as_str() == "content_security_policy_nonce_generator?")
     });
     hoist_pure_helper_constants_with_nonces(lcs, request_nonces);
 }
@@ -8256,9 +8297,9 @@ fn helper_read_ivars_walk(app: &App) -> HelperIvars {
         if !helper_modules.contains(&lc.name) {
             continue;
         }
-        for m in &lc.methods {
+        for m in lc.methods() {
             collect_library_partial_keys(&m.body, &mut rendered);
-            let on_module = keeps_state_on_module(m, &lc.methods, called_by_name.contains(&lc.name));
+            let on_module = keeps_state_on_module(m, lc.methods(), called_by_name.contains(&lc.name));
             for e in m.params.iter().filter_map(|p| p.default.as_ref()).chain([&m.body]) {
                 collect_ivar_reads(e, &mut out);
                 if !on_module {
@@ -8316,7 +8357,7 @@ fn helper_read_ivars_walk(app: &App) -> HelperIvars {
     let mixed_into = app.includers_of_modules();
     let in_controller = |module: &ClassId| mixed_into.get(module).is_some_and(|by| app.controllers.iter().any(|c| by.contains(&c.name)));
     for lc in app.library_classes.iter().filter(|lc| !helper_modules.contains(&lc.name) && in_controller(&lc.name)) {
-        lc.methods.iter().for_each(|m| collect_ivar_targets(&m.body, &mut shared));
+        lc.methods().for_each(|m| collect_ivar_targets(&m.body, &mut shared));
     }
     // `instance_variable_set("@#{name}", …)` can mean one that is asked for by its literal name, which it keeps then.
     // An ivar written by helpers that no controller or view ever assigns (`!shared.contains`)
@@ -8345,10 +8386,10 @@ fn helper_read_ivars_walk(app: &App) -> HelperIvars {
 /// calls the module by its name ([`helpers_called_by_name`]). The latter two
 /// answer a view's bare call as well, and one method is emitted for both:
 /// where nothing calls the module by name it is the view's.
-fn keeps_state_on_module(m: &MethodDef, methods: &[MethodDef], called_by_name: bool) -> bool {
+fn keeps_state_on_module<'a>(m: &MethodDef, mut methods: impl Iterator<Item = &'a MethodDef>, called_by_name: bool) -> bool {
     called_by_name
         && (m.receiver == MethodReceiver::Class
-            || methods.iter().any(|o| o.receiver != m.receiver && o.name == m.name && o.body.span == m.body.span))
+            || methods.any(|o| o.receiver != m.receiver && o.name == m.name && o.body.span == m.body.span))
 }
 
 fn helper_module_ids(app: &App) -> BTreeSet<ClassId> {
@@ -8947,6 +8988,7 @@ fn is_framework_view_helper(name: &str) -> bool {
             // reference to the vanished symbol. Same hole and same
             // answer as `polymorphic_url` above.
             | "form_with"
+            | "current_page?"
             | "content_tag"
             | "time_ago_in_words"
             | "distance_of_time_in_words"
@@ -9099,7 +9141,7 @@ fn element_helpers(
     let methods: Vec<(String, &crate::dialect::MethodDef)> = lcs
         .iter()
         .filter(|lc| helper_modules.contains(&lc.name))
-        .flat_map(|lc| lc.methods.iter().map(move |m| (lc.name.0.as_str().to_string(), m)))
+        .flat_map(|lc| lc.methods().map(move |m| (lc.name.0.as_str().to_string(), m)))
         .collect();
     let defines = |module: &str, name: &str| methods.iter().any(|(md, m)| md == module && m.name.as_str() == name);
     // Seeded from `html_safe_whole_defs` (every return marked: a tag builder's element), not `html_safe_method_owners`,
@@ -9212,7 +9254,7 @@ fn plain_text_helpers(
     let methods: Vec<(String, &crate::dialect::MethodDef)> = lcs
         .iter()
         .filter(|lc| helper_modules.contains(&lc.name))
-        .flat_map(|lc| lc.methods.iter().map(move |m| (lc.name.0.as_str().to_string(), m)))
+        .flat_map(|lc| lc.methods().map(move |m| (lc.name.0.as_str().to_string(), m)))
         .collect();
     let mut read: HashMap<(String, String), HelperReturn> = HashMap::default();
     loop {
@@ -9576,7 +9618,7 @@ fn helpers_called_with_block(lcs: &[LibraryClass], app: &App) -> crate::det::Has
     }
     let mut out = crate::det::HashSet::default();
     for lc in lcs {
-        for m in &lc.methods {
+        for m in lc.methods() {
             walk(&m.body, &mut out);
         }
     }
@@ -10803,8 +10845,9 @@ pub(crate) fn apply_layout_lowering(lcs: &mut [LibraryClass], app: &App, turbo_f
         // `MessagesController`) leaves `index` bare — a turbo-frame
         // fragment loaded into a page that already has a layout — while
         // `show` and `edit` keep theirs.
-        for m in &mut lc.methods {
-            let site = LayoutSite { layouts: &layouts, class: lc.name.0.as_str(), method: m.name.as_str(), turbo_frame_layout };
+        let class_name = lc.name.clone();
+        for m in lc.methods_mut() {
+            let site = LayoutSite { layouts: &layouts, class: class_name.0.as_str(), method: m.name.as_str(), turbo_frame_layout };
             let mut used_frame_vary = false;
             rewrite_layout_wrap(&mut m.body, app, &closures, &site, &mut used_frame_vary);
             if used_frame_vary {
@@ -10898,6 +10941,20 @@ fn rewrite_layout_wrap(
 ) {
     expr.node.for_each_child_mut(&mut |c| rewrite_layout_wrap(c, app, closures, site, used_frame_vary));
     let span = expr.span;
+    if matches!(&*expr.node, ExprNode::Send { .. }) && expr.decisions & crate::expr::STRING_IN_LAYOUT != 0 {
+        // The layout a `render` of the same view gets, without the response.
+        expr.decisions &= !crate::expr::STRING_IN_LAYOUT;
+        let ty = expr.ty.clone();
+        let view = std::mem::replace(expr, Expr::new(span, ExprNode::Lit { value: crate::expr::Literal::Nil }));
+        let mut sent =
+            Expr::new(span, ExprNode::Send { recv: None, method: Symbol::from("render"), args: vec![view], block: None, parenthesized: true });
+        rewrite_layout_wrap(&mut sent, app, closures, site, used_frame_vary);
+        if let ExprNode::Send { args, .. } = *sent.node {
+            *expr = args.into_iter().next().expect("the view");
+        }
+        expr.ty = ty;
+        return;
+    }
     // Post-lowering action bodies carry `render` as a SelfRef-receiver
     // Send (`self.render(...)` shape); accept the bare form too.
     let ExprNode::Send { recv, method, args, .. } = &mut *expr.node else {
@@ -11300,8 +11357,8 @@ fn class_url_options_reader(
 ) {
     if !source_methods.class_method(&lc.name, "default_url_options")
         || source_methods.instance_method(&lc.name, "default_url_options")
-        || lc.methods.iter().any(|m| m.name.as_str() == "default_url_options" && m.receiver == MethodReceiver::Instance)
-        || !lc.methods.iter().any(|m| {
+        || lc.methods().any(|m| m.name.as_str() == "default_url_options" && m.receiver == MethodReceiver::Instance)
+        || !lc.methods().any(|m| {
             m.receiver == MethodReceiver::Instance
                 && (calls_bare_url(&m.body, route_helpers)
                     || m.params.iter().filter_map(|p| p.default.as_ref()).any(|d| calls_bare_url(d, route_helpers)))
@@ -11312,7 +11369,7 @@ fn class_url_options_reader(
     let synth = |node: ExprNode| Expr::new(Span::synthetic(), node);
     let class = synth(ExprNode::Send { recv: Some(synth(ExprNode::SelfRef)), method: Symbol::from("class"), args: vec![], block: None, parenthesized: false });
     let body = synth(ExprNode::Send { recv: Some(class), method: Symbol::from("default_url_options"), args: vec![], block: None, parenthesized: false });
-    lc.methods.push(crate::dialect::MethodDef {
+    lc.add_method(crate::dialect::MethodDef {
         visibility: crate::dialect::MethodVisibility::Public, unsupported_formals: None,
         has_anonymous_block: false, name_span: Span::synthetic(),
         name: Symbol::from("default_url_options"), receiver: MethodReceiver::Instance,
@@ -11736,7 +11793,7 @@ fn is_url_helpers_chain(e: &Expr) -> bool {
 /// idempotent no-op — `Time.current` no longer occurs).
 pub(crate) fn apply_time_current_lowering(lcs: &mut [LibraryClass], app: &App) {
     for lc in lcs.iter_mut() {
-        for m in &mut lc.methods {
+        for m in lc.methods_mut() {
             crate::lower::time_current::rewrite_time_current(&mut m.body, &crate::lower::time_current::TimeFormats::of(app), true);
         }
     }
@@ -11787,15 +11844,14 @@ pub(crate) fn apply_time_current_lowering(lcs: &mut [LibraryClass], app: &App) {
 pub(crate) fn apply_fixture_memoization(lcs: &mut [LibraryClass]) {
     for lc in lcs.iter_mut() {
         let labels: Vec<Symbol> = lc
-            .methods
-            .iter()
+            .methods()
             .filter(|m| m.receiver == MethodReceiver::Class && is_fixture_lookup(&m.body))
             .map(|m| m.name.clone())
             .collect();
         if labels.is_empty() {
             continue;
         }
-        for m in &mut lc.methods {
+        for m in lc.methods_mut() {
             if m.receiver != MethodReceiver::Class {
                 continue;
             }
@@ -11886,7 +11942,7 @@ pub(crate) fn apply_duration_lowering(lcs: &mut [LibraryClass], app: &App) {
     let temporal_predicates = !crate::lower::duration::app_defines_temporal_predicates(app);
     let defined = crate::lower::duration::app_defined_units(app);
     for lc in lcs.iter_mut() {
-        for m in &mut lc.methods {
+        for m in lc.methods_mut() {
             crate::lower::duration::apply_duration_rewrites(&mut m.body, temporal_predicates, true, &defined);
         }
     }
@@ -12040,8 +12096,7 @@ fn route_param_lowering(lcs: &mut [LibraryClass], app: &App, tests: bool) {
         for _ in 0..8 {
             let mut grew = false;
             let slice_methods = lcs.iter().flat_map(|lc| {
-                lc.methods
-                    .iter()
+                lc.methods()
                     .filter(|m| m.receiver == MethodReceiver::Instance)
                     .map(|m| (m.name.as_str(), &m.body))
             });
@@ -12085,8 +12140,7 @@ fn route_param_lowering(lcs: &mut [LibraryClass], app: &App, tests: bool) {
         sig.self_model = Some(lc.name.0.as_str().to_string())
             .filter(|n| all_models.contains(n));
         let wrapper_scalar_params: crate::det::HashMap<String, Vec<String>> = lc
-            .methods
-            .iter()
+            .methods()
             .filter_map(|m| {
                 let Some(crate::ty::Ty::Fn(fn_ty)) = &m.signature else { return None };
                 let scalars: Vec<String> = fn_ty
@@ -12098,7 +12152,7 @@ fn route_param_lowering(lcs: &mut [LibraryClass], app: &App, tests: bool) {
                 (!scalars.is_empty()).then(|| (m.name.as_str().to_string(), scalars))
             })
             .collect();
-        for m in &mut lc.methods {
+        for m in lc.methods_mut() {
             sig.local_records.clear();
             sig.scalar_locals.clear();
             sig.non_name_locals.clear();
@@ -12379,7 +12433,7 @@ fn singular_association_targets(app: &App) -> crate::det::HashMap<String, String
         {
             continue;
         }
-        for m in &lc.methods {
+        for m in lc.methods() {
             if m.receiver != MethodReceiver::Instance {
                 continue;
             }
@@ -13360,8 +13414,7 @@ fn ancestry_methods(
         let class = &lcs[i];
         names.extend(
             class
-                .methods
-                .iter()
+                .methods()
                 .filter(|m| m.receiver == MethodReceiver::Instance)
                 .map(|m| m.name.as_str().to_string()),
         );
@@ -13714,6 +13767,7 @@ pub(crate) fn apply_datetime_lowering(lcs: &mut [LibraryClass], app: &App) {
                     crate::schema::ColumnType::Date
                         | crate::schema::ColumnType::DateTime
                         | crate::schema::ColumnType::Time
+                        | crate::schema::ColumnType::Clock
                 )
             })
             .map(|c| c.name.clone())
@@ -13724,7 +13778,7 @@ pub(crate) fn apply_datetime_lowering(lcs: &mut [LibraryClass], app: &App) {
         let Some(lc) = lcs.iter_mut().find(|lc| lc.name == model.name) else {
             continue;
         };
-        for m in &mut lc.methods {
+        for m in lc.methods_mut() {
             if m.receiver != MethodReceiver::Instance {
                 continue;
             }
@@ -13758,7 +13812,7 @@ pub(crate) fn apply_datetime_lowering(lcs: &mut [LibraryClass], app: &App) {
                             // Date uses the shared date-only formatter.
                             // Keep the pre-existing legacy timestamp
                             // iso8601 policy, not a Time storage refactor.
-                            m.body = temporal_writer_body(&col, &param.name, (ty == Ty::Date).then_some(formatter));
+                            m.body = temporal_writer_body(&col, &param.name, (ty == Ty::Date || column.col_type == crate::schema::ColumnType::Clock).then_some(formatter));
                         }
                     }
                     // The synthesized `<col>_raw=` writer's own store
@@ -13819,11 +13873,17 @@ pub(crate) fn apply_datetime_lowering(lcs: &mut [LibraryClass], app: &App) {
         // Statement positions only (a method body, a `Seq` element, an
         // `If` branch): the replacement is a two-statement `Seq`, and
         // a `Seq` spliced into an expression slot is not Ruby.
-        for m in &mut lc.methods {
+        // Not every temporal column: a `t.time` column's reader keeps no memo to drop.
+        let memoized: BTreeSet<Symbol> = temporal
+            .iter()
+            .filter(|name| !table.columns.iter().any(|c| c.name == **name && c.col_type == crate::schema::ColumnType::Clock))
+            .cloned()
+            .collect();
+        for m in lc.methods_mut() {
             if m.receiver != MethodReceiver::Instance {
                 continue;
             }
-            invalidate_parse_memo_on_raw_writes(&mut m.body, &temporal);
+            invalidate_parse_memo_on_raw_writes(&mut m.body, &memoized);
         }
 
         // The public `<col>=` writer (`self.<col>_raw =
@@ -13937,18 +13997,18 @@ pub(crate) fn apply_rich_text_record_touch(lcs: &mut [LibraryClass], app: &App) 
     for lc in lcs.iter_mut() {
         if lc.name == record {
             let Some(model) = app.models.iter().find(|m| m.name == record) else { continue };
-            crate::lower::model_to_library::markers::fold_into_or_push(
-                &mut lc.methods,
+            lc.edit_methods(|methods| crate::lower::model_to_library::markers::fold_into_or_push(
+                methods,
                 model,
                 "after_save",
                 touch_call(),
-            );
-            crate::lower::model_to_library::markers::fold_into_or_push(
-                &mut lc.methods,
+            ));
+            lc.edit_methods(|methods| crate::lower::model_to_library::markers::fold_into_or_push(
+                methods,
                 model,
                 "after_destroy",
                 touch_call(),
-            );
+            ));
             continue;
         }
         let Some(model) = app.models.iter().find(|m| m.name == lc.name) else { continue };
@@ -13960,7 +14020,7 @@ pub(crate) fn apply_rich_text_record_touch(lcs: &mut [LibraryClass], app: &App) 
                 builder.clone(),
                 format!("_preload_rich_text_{}", attr.as_str()),
             ];
-            for m in lc.methods.iter_mut() {
+            for m in lc.methods_mut() {
                 if m.receiver != MethodReceiver::Instance || !writers.iter().any(|w| w == m.name.as_str()) {
                     continue;
                 }
@@ -14065,15 +14125,14 @@ fn adopt_after_slot_writes(e: &mut Expr, slot: &Symbol) {
 pub(crate) fn apply_rich_text_content_memo(lcs: &mut [LibraryClass]) {
     for lc in lcs.iter_mut() {
         let memoized: BTreeSet<Symbol> = lc
-            .methods
-            .iter()
+            .methods()
             .filter(|m| m.receiver == MethodReceiver::Instance && m.params.is_empty())
             .filter_map(|m| content_new_of_ivar(&m.body).filter(|iv| *iv == m.name))
             .collect();
         if memoized.is_empty() {
             continue;
         }
-        for m in &mut lc.methods {
+        for m in lc.methods_mut() {
             if m.receiver != MethodReceiver::Instance {
                 continue;
             }
@@ -14182,7 +14241,7 @@ pub(crate) fn apply_loaded_row_seeds(lcs: &mut [LibraryClass], app: &App) {
     use crate::dialect::MethodReceiver;
     let defines = |name: &ClassId| {
         app.library_classes.iter().any(|lc| {
-            &lc.name == name && lc.methods.iter().any(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == "initialize" && !m.name_span.is_synthetic())
+            &lc.name == name && lc.methods().any(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == "initialize" && !m.name_span.is_synthetic())
         })
     };
     let runs_app_code = |class: &ClassId| {
@@ -14224,7 +14283,7 @@ pub(crate) fn apply_loaded_row_seeds(lcs: &mut [LibraryClass], app: &App) {
         );
         let parsed = crate::runtime_src::parse_methods(&source).expect("the loaded row's seeds parse");
         let [enter, seed, leave] = &parsed[..] else { unreachable!("three methods") };
-        for method in lc.methods.iter_mut().filter(|m| m.name_span.is_synthetic()) {
+        for method in lc.methods_mut().filter(|m| m.name_span.is_synthetic()) {
             let ExprNode::Seq { exprs } = &mut *method.body.node else { continue };
             match (method.receiver, method.name.as_str()) {
                 (MethodReceiver::Instance, "initialize") => exprs.push(seed.body.clone()),
@@ -14282,7 +14341,7 @@ pub(crate) fn apply_hydration_nil_lowering(lcs: &mut [LibraryClass], app: &App) 
         read_nil.extend(table.columns.iter().filter(|c| c.primary_key || c.name.as_str() == "id").map(|c| c.name.clone()));
         let row_id = ClassId(Symbol::from(format!("{}Row", model.name.0.as_str())));
         if let Some(row_lc) = lcs.iter_mut().find(|lc| lc.name == row_id) {
-            for m in &mut row_lc.methods {
+            for m in row_lc.methods_mut() {
                 if m.name.as_str() == "from_raw" {
                     nil_guard_from_raw_slots(&mut m.body, &read_nil);
                 }
@@ -14303,7 +14362,7 @@ pub(crate) fn apply_hydration_nil_lowering(lcs: &mut [LibraryClass], app: &App) 
         let widened: BTreeSet<Symbol> =
             nullable_fks.iter().filter(|n| table.columns.iter().any(|c| c.name == **n && !c.refuses_null())).cloned().collect();
         if let Some(lc) = lcs.iter_mut().find(|lc| lc.name == model.name) {
-            for m in &mut lc.methods {
+            for m in lc.methods_mut() {
                 widen_fk_zero_guards(&mut m.body, &widened);
                 // Polymorphic readers dispatch on the type discriminator,
                 // so they have no zero-sentinel guard to widen. Guard their
@@ -14439,7 +14498,7 @@ fn widen_fk_zero_guards(expr: &mut Expr, fks: &BTreeSet<Symbol>) {
 
 pub(crate) fn apply_time_format_lowering(lcs: &mut [LibraryClass], app: &App) {
     for lc in lcs.iter_mut() {
-        for m in &mut lc.methods {
+        for m in lc.methods_mut() {
             rewrite_time_parse(&mut m.body);
         }
     }
@@ -14456,7 +14515,7 @@ pub(crate) fn apply_zoned_json_time_lowering(lcs: &mut [LibraryClass], app: &App
         return;
     }
     for lc in lcs.iter_mut() {
-        for m in &mut lc.methods {
+        for m in lc.methods_mut() {
             rewrite_zoned_encode_datetime(&mut m.body);
         }
     }
@@ -14476,7 +14535,7 @@ pub(crate) fn app_presents_time_zoned(app: &App) -> bool {
     const UTC_ZONES: [&str; 8] =
         ["UTC", "Etc/UTC", "Universal", "Etc/Universal", "Zulu", "Etc/Zulu", "UCT", "Etc/UCT"];
     let Some(application) = &app.rails_application else { return false };
-    let Some(method) = application.methods.iter().find(|m| m.name.as_str() == "config_time_zone") else {
+    let Some(method) = application.methods().find(|m| m.name.as_str() == "config_time_zone") else {
         return false;
     };
     let lit = match &*method.body.node {
@@ -14746,13 +14805,18 @@ pub(crate) fn apply_constant_rooting(
         .iter()
         .chain(lcs.iter())
         .flat_map(|c| {
-            c.constants
-                .iter()
+            c.constants_by_full_name()
                 .filter(|(_, value)| value.decisions & crate::expr::SINGLETON_BODY == 0)
-                .map(|(constant, _)| format!("{}::{constant}", c.name.0))
+                .map(|(constant, _)| constant)
         })
         .collect();
     let known_value = |n: &str| value_names.contains(n);
+    let hosted: crate::det::HashSet<Symbol> = app
+        .library_classes
+        .iter()
+        .chain(lcs.iter())
+        .flat_map(|c| c.hosted_constants().map(|(constant, _)| constant.clone()))
+        .collect();
     // A top-level path the app defines, counting a namespace it only
     // opens on the way to a class: `module Audit; module Events; class
     // Item` gives `Audit::Events` no record of its own, yet a template's
@@ -14769,10 +14833,11 @@ pub(crate) fn apply_constant_rooting(
         .collect();
     let top_level = |n: &str| known(n) || app_namespaces.contains(n);
     for lc in lcs.iter_mut() {
+        let class_name = lc.name.clone();
         let name = if matches!(lc.origin, Some(LibraryClassOrigin::DataFactory { .. })) {
-            lc.name.0.as_str().rsplit_once("::").unwrap().0
+            class_name.0.as_str().rsplit_once("::").unwrap().0
         } else {
-            lc.name.0.as_str()
+            class_name.0.as_str()
         };
         let mut shadowing: Vec<String> = name
             .split("::")
@@ -14813,12 +14878,40 @@ pub(crate) fn apply_constant_rooting(
             .filter(|seg| !value_names.contains(&format!("{name}::{seg}")))
             .cloned()
             .collect();
-        for m in &mut lc.methods {
+        // Analysis spells a read of an enclosing class's constant in full, so
+        // one still bare is of the top level, where the emit's nesting puts
+        // that class's constant of the same name in its way.
+        let hidden: crate::det::HashSet<Symbol> = hosted
+            .iter()
+            .filter(|constant| prefixes.iter().any(|p| known_value(&format!("{p}::{constant}"))))
+            .cloned()
+            .collect();
+        for m in lc.methods_mut() {
             root_shadowed_constants(&mut m.body, name, &shadowing, &unopened, &prefixes, &known, &known_value, &top_level);
             for default in m.params.iter_mut().filter_map(|p| p.default.as_mut()) {
                 root_shadowed_constants(default, name, &shadowing, &unopened, &prefixes, &known, &known_value, &top_level);
             }
         }
+        if hidden.is_empty() {
+            continue;
+        }
+        for m in lc.methods_mut() {
+            root_named(&mut m.body, &hidden);
+            m.params.iter_mut().filter_map(|p| p.default.as_mut()).for_each(|default| root_named(default, &hidden));
+        }
+        lc.constants_mut().for_each(|(_, value)| root_named(value, &hidden));
+        lc.ran.held_mut().for_each(|statement| root_named(statement, &hidden));
+    }
+}
+
+/// Writes each bare read of one of `names` as a read from the top level.
+fn root_named(expr: &mut Expr, names: &crate::det::HashSet<Symbol>) {
+    expr.node.for_each_child_mut(&mut |child| root_named(child, names));
+    if let ExprNode::Const { path } = &mut *expr.node
+        && let [name] = path.as_mut_slice()
+        && names.contains(name)
+    {
+        *name = Symbol::from(format!("::{name}"));
     }
 }
 
@@ -14937,7 +15030,7 @@ fn root_shadowed_constants(
 /// partials (move this collapse to the shared controller lowering then).
 pub(crate) fn apply_dynamic_render_options_lowering(lcs: &mut [LibraryClass]) {
     for lc in lcs.iter_mut() {
-        for m in &mut lc.methods {
+        for m in lc.methods_mut() {
             rewrite_render_options_assign(&mut m.body);
         }
     }
@@ -15203,11 +15296,11 @@ fn read_statement_cleanup(lc: &LibraryClass) -> std::borrow::Cow<'_, LibraryClas
             start += 1;
         }
     }
-    if !lc.methods.iter().any(|m| needs_cleanup(&m.body)) {
+    if !lc.methods().any(|m| needs_cleanup(&m.body)) {
         return std::borrow::Cow::Borrowed(lc);
     }
     let mut adapted = lc.clone();
-    for method in &mut adapted.methods {
+    for method in adapted.methods_mut() {
         rewrite(&mut method.body);
     }
     std::borrow::Cow::Owned(adapted)
@@ -15314,9 +15407,8 @@ fn synthesize_module_lc(
         .collect();
     LibraryClass {
         is_module: true,
-        methods,
         ..LibraryClass::new(module_id)
-    }
+    }.with_methods(methods)
 }
 
 #[test]
@@ -15327,7 +15419,7 @@ fn module_adapter_preserves_parameter_declaration_facts() {
     ).unwrap().unwrap();
     let functions = crate::lower::view_to_library::flatten_lcs_to_functions(&[source]);
     let restored = synthesize_module_lc(&functions);
-    assert_eq!(restored.methods[0].unsupported_formals,
+    assert_eq!(restored.method_at(0).unsupported_formals,
         Some(crate::dialect::UnsupportedFormal::NoKeywords));
 }
 
@@ -15570,8 +15662,7 @@ fn renamed_concern_super_origin<'a>(lc: &LibraryClass, m: &'a MethodDef) -> Opti
     if orig.is_empty() {
         return None;
     }
-    lc.methods
-        .iter()
+    lc.methods()
         .any(|other| other.receiver == MethodReceiver::Instance && other.name.as_str() == orig)
         .then_some(orig)
 }
@@ -15734,7 +15825,7 @@ fn emit_library_class_decl_inner(
     // names its constants when it is called, not here.
     if lc.is_file_constants() {
         let mut required: BTreeSet<String> = BTreeSet::new();
-        for (cname, value) in &lc.constants {
+        for (cname, value) in lc.constants() {
             let mut paths: BTreeSet<Vec<String>> = BTreeSet::new();
             walk_load_time_const_paths(value, &mut paths);
             let requires: BTreeSet<String> = paths
@@ -15781,7 +15872,7 @@ fn emit_library_class_decl_inner(
     }
 
     // A constant whose initializer runs this class's own methods at load
-    // time (see `partition_deferred_constants`) drags those method
+    // time (see `deferred_constants`) drags those method
     // bodies' constant refs into LOAD time with it — `Sound::BUILTIN`
     // calls `initialize`, which reads `Sound::Image`. Those refs would
     // otherwise be classified body-only and left to the aggregator.
@@ -15802,10 +15893,20 @@ fn emit_library_class_decl_inner(
                     && recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef))
         )
     };
+    let has_in_place_gem_macro = lc
+        .calls()
+        .any(|call| !call.span.is_synthetic() && gem_include_in_place_macro_call(lc, call));
+    let in_place_app_extensions: Vec<&Expr> = if has_in_place_gem_macro {
+        app_extension_calls(lc, app, classes)
+    } else {
+        Vec::new()
+    };
     let eligible_in_place = |call: &&Expr| -> bool {
         (call.decisions & (crate::expr::REPLAYED_CLASS_BODY | crate::expr::CONSTANT_STATEMENT) != 0
             || (call.decisions & crate::expr::BODY_STATEMENT != 0 && super::expr::carries_body_statements())
-            || inherited_class_method_call(app, classes, lc, call))
+            || inherited_class_method_call(app, classes, lc, call)
+            || gem_include_in_place_macro_call(lc, call)
+            || in_place_app_extensions.iter().any(|ext| std::ptr::eq(*ext, *call)))
             && !call.span.is_synthetic()
             && call.decisions & crate::expr::INHERITED_VISIBILITY == 0
             && !is_local_only_visibility_marker(lc, call)
@@ -15829,14 +15930,15 @@ fn emit_library_class_decl_inner(
         && (lc.has_source_ivar_initializers()
             || !replayed_in_place.is_empty()
             || !in_place_freezes.is_empty()
-            || (lc.data_define().is_some() && !lc.constants.is_empty()))
+            || (lc.data_define().is_some() && lc.has_constants()))
         && !app.controllers.iter().any(|controller| controller.name == lc.name);
-    let (mut eager, mut deferred, initializers_call_self) = partition_deferred_constants(lc);
+    let (mut deferred, initializers_call_self) = deferred_constants(lc);
     let load_time_bodies = !deferred.is_empty();
     if ordered_body {
-        eager = (0..lc.constants.len()).collect();
         deferred.clear();
     }
+    // One that runs in its place in the body, not after the methods.
+    let is_eager = |constant: &(Symbol, Expr)| !deferred.iter().any(|d| std::ptr::eq(*d, constant));
 
     // Parent + body-derived `require_relative` headers. Helpers return
     // project-root-anchored paths; we relpath each one against `out_dir`
@@ -15998,7 +16100,7 @@ fn emit_library_class_decl_inner(
             if !module.calls().all(is_load_inert_module_call)
                 || module.ran.has_variables()
                 || !module.conditional_definitions.is_empty()
-                || !module.constants.iter().all(|(_, value)| is_literal_value(value))
+                || !module.constants().all(|(_, value)| is_literal_value(value))
             {
                 return false;
             }
@@ -16028,8 +16130,7 @@ fn emit_library_class_decl_inner(
         .collect();
     // A lifted `X = Data.define(…) { include M }` this file writes runs its include where the constant stands, as the class's own does.
     let factory_includes: Vec<crate::ident::ClassId> = lc
-        .constants
-        .iter()
+        .constants()
         .filter_map(|(cname, _)| lifted_data_factory_in(lc, cname.as_str(), app, classes, factories))
         .flat_map(|factory| factory.includes().cloned())
         .collect();
@@ -16157,7 +16258,7 @@ fn emit_library_class_decl_inner(
     // Initializers and eager constants share the source's load-time order,
     // including when a dependency requires closing and reopening the class.
     enum BodyItem<'a> {
-        Constant(usize, &'a Expr),
+        Constant(&'a (Symbol, Expr)),
         Initializer(&'a Expr),
         Call(&'a Expr),
         Include(&'a ClassId),
@@ -16171,42 +16272,38 @@ fn emit_library_class_decl_inner(
         .iter()
         .find(|m| m.name == lc.name && !m.span.is_synthetic())
         .map(|m| m.span.file);
-    let carried_visibility: Vec<Expr> = lc
-        .calls()
-        .filter(|call| call.decisions & crate::expr::INHERITED_VISIBILITY != 0)
-        .filter_map(|call| filter_carried_visibility_call(call, lc, app, classes, lowered_models))
-        .collect();
     let blocks: &[crate::app::IncludedBlock] = app.included_blocks.get(&lc.name).map_or(&[], Vec::as_slice);
     let in_block = |span: &crate::span::Span| app.in_included_block(&lc.name, *span);
-    // The one order of the body, whichever file or list has the item (`crate::class_body`).
-    let ran = crate::class_body::RunOrder { file: model_file, body: &lc.ran };
-    let mut body: Vec<_> = eager.iter().map(|&i| {
-        (ran.place_of(&lc.constants[i].1), BodyItem::Constant(i, &lc.constants[i].1))
-    }).collect();
-    body.extend(lc.ran.variables().filter(|init| {
+    // `lc.ran` has the one order of the body, whichever file has the item.
+    use crate::class_body::{BodyPlace, BodyStatement};
+    // Each where the call it narrows runs.
+    let carried_visibility: Vec<(BodyPlace, Expr)> = lc.ran
+        .placed(BodyStatement::call)
+        .filter(|(_, call)| call.decisions & crate::expr::INHERITED_VISIBILITY != 0)
+        .filter_map(|(place, call)| Some((place, filter_carried_visibility_call(call, lc, app, classes, lowered_models)?)))
+        .collect();
+    let mut body: Vec<_> = lc.ran.placed(BodyStatement::constant).filter(|(_, constant)| is_eager(constant))
+        .map(|(place, constant)| (place, BodyItem::Constant(constant))).collect();
+    body.extend(lc.ran.placed(BodyStatement::write).filter(|(_, init)| {
         // Source-ordered bodies interleave only real `@ivar` and `@@cvar` writes; keep
         // synthetic mattr/cattr `@@` seeds on the partitioned path below.
         !ordered_body || source_ordered_initializer(init)
-    }).map(|init| {
-        (ran.place_of(init), BodyItem::Initializer(init))
-    }));
+    }).map(|(place, init)| (place, BodyItem::Initializer(init))));
     // Where the source has them: a method defined before the call is the macro's to override, one after it overrides the macro's.
-    if ordered_body {
-        body.extend(replayed_in_place.iter().map(|call| (ran.place_of(call), BodyItem::Initializer(call))));
-    }
-    body.extend(constant_calls.iter().filter(|call| {
-        !(ordered_body && replayed_in_place.iter().any(|kept| std::ptr::eq(*kept, **call)))
-    }).map(|call| (ran.place_of(call), BodyItem::Call(call))));
+    body.extend(lc.ran.placed(BodyStatement::call).filter_map(|(place, call)| {
+        let among = |calls: &[&Expr]| calls.iter().any(|kept| std::ptr::eq(*kept, call));
+        if ordered_body && among(&replayed_in_place) {
+            Some((place, BodyItem::Initializer(call)))
+        } else {
+            among(&constant_calls).then_some((place, BodyItem::Call(call)))
+        }
+    }));
     // Concern-spliced and other foreign-file methods keep foreign
     // `name_span` offsets; interleave only same-file declarations.
     let body_file = model_file.or_else(|| lc.ran.variables().find_map(|init| {
         (!init.span.is_synthetic()
             && !in_block(&init.span)
-            && matches!(
-                &*init.node,
-                ExprNode::Assign { target: LValue::Ivar { .. }, .. }
-                    | ExprNode::OpAssign { target: LValue::Ivar { .. }, .. }
-            ))
+            && crate::lower::model_to_library::touches_class_ivar(init))
         .then_some(init.span.file)
     })).or_else(|| replayed_in_place.iter().find(|call| !in_block(&call.span)).map(|call| call.span.file))
         // Only a Concern's block runs statements here: the file is the `include`'s.
@@ -16222,7 +16319,8 @@ fn emit_library_class_decl_inner(
     let mut positioned: Vec<(usize, &ClassId)> = Vec::new();
     // An ordered body writes such an include where the source has it,
     // after the methods above it its hook calls on `base`.
-    let mut ordered_includes: Vec<(u32, &ClassId)> = Vec::new();
+    let mut ordered_includes: Vec<(BodyPlace, &ClassId)> = Vec::new();
+    let placed_includes: Vec<_> = lc.ran.placed(BodyStatement::include).collect();
     if !ordered_body {
         for inc in lc.includes() {
             let floor = positioned.last().map(|(at, _)| *at);
@@ -16231,36 +16329,40 @@ fn emit_library_class_decl_inner(
             }
         }
     } else {
-        for crate::dialect::Include { module: inc, span, .. } in lc.include_entries() {
+        for (place, crate::dialect::Include { module: inc, span }) in &placed_includes {
             let in_body = !span.is_synthetic() && body_file.is_some_and(|file| span.file == file);
-            let after_first = ordered_includes.last().is_some_and(|(start, _)| *start <= span.start);
-            if in_body && (after_first || hooked_include_position(lc, inc, app, classes).is_some()) {
-                ordered_includes.push((span.start, inc));
+            if in_body && (!ordered_includes.is_empty() || hooked_include_position(lc, inc, app, classes).is_some()) {
+                ordered_includes.push((*place, inc));
             }
         }
     }
     let (mut moved_methods, moved_includes) =
         methods_traveling_with_constant_call(lc, &positioned, same_file_method);
-    let method_in_ordered_body = |m: &MethodDef| {
+    // In the order of `lc.methods()`, each with whether a macro's call defined it.
+    let placed_methods: Vec<_> =
+        lc.ran.placed(|s| Some((s.step().is_some(), s.method()?))).map(|(place, (by_macro, m))| (place, by_macro, m)).collect();
+    let method_in_ordered_body = |index: usize| {
+        let (_, by_macro, m) = placed_methods[index];
         ordered_body
-            && !m.name_span.is_synthetic()
-            && body_file.is_some_and(|file| m.name_span.file == file)
+            && (by_macro
+                || !m.name_span.is_synthetic() && body_file.is_some_and(|file| m.name_span.file == file))
     };
     if ordered_body {
         body.extend(
-            lc.methods
+            placed_methods
                 .iter()
-                .filter(|m| method_in_ordered_body(m))
-                .map(|m| (ran.place(m.name_span), BodyItem::Method(m))),
+                .enumerate()
+                .filter(|(index, _)| method_in_ordered_body(*index))
+                .map(|(_, (place, _, m))| (*place, BodyItem::Method(m))),
         );
     }
-    for (slot, start) in &moved_includes {
-        body.push((ran.place_at(*start), BodyItem::Include(positioned[*slot].1)));
+    for (slot, place) in &moved_includes {
+        body.push((*place, BodyItem::Include(positioned[*slot].1)));
     }
-    body.extend(ordered_includes.iter().map(|(start, inc)| (ran.place_at(*start), BodyItem::Include(inc))));
+    body.extend(ordered_includes.iter().map(|(place, inc)| (*place, BodyItem::Include(inc))));
     for index in &moved_methods {
-        let method = &lc.methods[*index];
-        body.push((ran.place(method.name_span), BodyItem::Method(method)));
+        let (place, _, method) = placed_methods[*index];
+        body.push((place, BodyItem::Method(method)));
     }
     body.sort_by_key(|(at, _)| *at);
     // Every require the file needs at its TOP: the class-body calls and
@@ -16285,10 +16387,10 @@ fn emit_library_class_decl_inner(
         walk_load_time_paths(call, lc, &mut BTreeSet::new(), &mut paths);
         body_requires.extend(paths.iter().filter_map(|p| resolve(p, true)));
     }
-    for &i in &deferred {
-        body_requires.extend(resolve_all(&lc.constants[i].1, true));
-        if let Some(factory) = lifted_data_factory_in(lc, lc.constants[i].0.as_str(), app, classes, factories) {
-            for (_, fc_val) in &factory.constants {
+    for (name, value) in &deferred {
+        body_requires.extend(resolve_all(value, true));
+        if let Some(factory) = lifted_data_factory_in(lc, name.as_str(), app, classes, factories) {
+            for (_, fc_val) in factory.constants() {
                 let (load_reqs, stored_reqs) = resolve_factory_const(fc_val, factory);
                 body_requires.extend(load_reqs);
                 tail_requires.extend(stored_reqs);
@@ -16334,12 +16436,11 @@ fn emit_library_class_decl_inner(
     let views_require = has_subclasses.then(|| relpath(&out_dir, "app/views"));
     let mut tail_requires: BTreeSet<String> = BTreeSet::new();
     let factory_methods: Vec<&MethodDef> = lc
-        .constants
-        .iter()
+        .constants()
         .filter_map(|(name, _)| lifted_data_factory_in(lc, name.as_str(), app, classes, factories))
-        .flat_map(|class| class.methods.iter())
+        .flat_map(|class| class.methods())
         .collect();
-    for m in &lc.methods {
+    for m in lc.methods() {
         // Not request-time for a hook: `self.included` runs while the includer's file loads, before the aggregator reaches its constants.
         // Either side for method_added: a module that is extended carries it as an instance method (raabro's).
         let hook = matches!(m.name.as_str(), "method_added" | "singleton_method_added")
@@ -16379,32 +16480,11 @@ fn emit_library_class_decl_inner(
     // file loads there: the split below closes the class after the
     // constant and requires the file, as for a constant initializer.
     let readers = constant_readers(lc, app, classes, &resolve);
-    let include_span = |i: usize, inc: &ClassId| -> Option<Span> {
-        if let Some(span) = lc.include_source(i) {
-            return Some(span);
-        }
-        let written = inc.0.as_str().trim_start_matches("::");
-        app.models.iter().filter(|m| m.name == lc.name && Some(m.span.file) == model_file).find_map(|m| {
-            m.body.iter().find_map(|item| {
-                let crate::dialect::ModelBodyItem::Unknown { expr, .. } = item else { return None };
-                let ExprNode::Send { recv: None, method, args, .. } = &*expr.node else { return None };
-                let names = args.iter().any(|arg| match &*arg.node {
-                    ExprNode::Const { path } => {
-                        let path = path.iter().map(|seg| seg.as_str()).collect::<Vec<_>>().join("::");
-                        written == path || written.ends_with(&format!("::{path}"))
-                    }
-                    _ => false,
-                });
-                (method.as_str() == "include" && names && Some(expr.span.file) == model_file).then_some(expr.span)
-            })
-        })
-    };
     let mut late_requires: BTreeSet<String> = BTreeSet::new();
-    let mut late_from: Option<u32> = None;
-    let mut late_file = None;
+    let mut late_from: Option<BodyPlace> = None;
     let mut late_includes: Vec<(&ClassId, String)> = Vec::new();
-    for (i, inc) in lc.includes().enumerate() {
-        let Some(span) = include_span(i, inc) else { continue };
+    for (i, (place, include)) in placed_includes.iter().enumerate() {
+        let inc = &include.module;
         let Some((_, require)) = include_require_of.iter().find(|(of, _)| of == inc) else { continue };
         if non_include_requires.contains(require)
             || pinned_include_requires.contains(require)
@@ -16414,11 +16494,8 @@ fn emit_library_class_decl_inner(
         }
         // Keep the top-level require if an earlier include in the same class
         // also depends on the same file.
-        let needed_earlier = lc.includes().enumerate().any(|(j, other)| {
-            j != i
-                && include_require_of.iter().any(|(of, r)| of == other && r == require)
-                && include_span(j, other).is_none_or(|other_span| other_span.file != span.file || other_span.start < span.start)
-        });
+        let needed_earlier =
+            placed_includes[..i].iter().any(|(_, other)| include_require_of.iter().any(|(of, r)| *of == other.module && r == require));
         if needed_earlier {
             continue;
         }
@@ -16428,44 +16505,18 @@ fn emit_library_class_decl_inner(
             continue;
         }
         let reads_earlier = body.iter().any(|(at, item)| match item {
-            BodyItem::Constant(c, value) => {
-                *at < ran.place_at(span.start)
-                    && value.span.file == span.file
-                    && readers.get(lc.constants[*c].0.as_str()).is_some_and(|r| r.contains(require))
-            }
+            BodyItem::Constant((name, _)) => at < place && readers.get(name.as_str()).is_some_and(|r| r.contains(require)),
             _ => false,
         });
-        // Offsets compare only within one file: a late include in another
-        // file than the first one keeps main's class-top shape.
-        if reads_earlier && late_file.is_none_or(|file| file == span.file) {
+        if reads_earlier {
             late_requires.insert(require.clone());
-            late_from = Some(late_from.map_or(span.start, |from| from.min(span.start)));
-            late_file = Some(span.file);
+            late_from.get_or_insert(*place);
         }
     }
     let mut moved_to_body: Vec<&ClassId> = Vec::new();
-    if let (Some(from), Some(file)) = (late_from, late_file) {
-        // Offsets order includes only within the late include's file. One
-        // with no span there (an `include` a hook writes in its concern's
-        // file, or one in another opening) has no place of its own in this
-        // body: once an include has moved, it follows the include before
-        // it, so the moved includes keep the order `lc.includes` gives
-        // them. Before that, it stays at the class top.
-        let mut last_at: Option<u32> = None;
-        for (i, inc) in lc.includes().enumerate() {
-            let at = match include_span(i, inc) {
-                Some(span) if span.file == file => {
-                    if span.start < from {
-                        continue;
-                    }
-                    span.start
-                }
-                _ => match last_at {
-                    Some(at) => at,
-                    None => continue,
-                },
-            };
-            last_at = Some(at);
+    if let Some(from) = late_from {
+        for (at, include) in placed_includes.iter().filter(|(at, _)| *at >= from) {
+            let inc = &include.module;
             if ordered_includes.iter().any(|(_, o)| *o == inc) {
                 continue;
             }
@@ -16476,12 +16527,12 @@ fn emit_library_class_decl_inner(
             if positioned.iter().any(|(_, p)| *p == inc) {
                 // Its hook needs the methods above it: only its file loads here.
                 if late_includes.iter().any(|(late, _)| *late == inc) {
-                    body.push((ran.place_at(at), BodyItem::Load(inc)));
+                    body.push((*at, BodyItem::Load(inc)));
                 }
                 continue;
             }
             moved_to_body.push(inc);
-            body.push((ran.place_at(at), BodyItem::Include(inc)));
+            body.push((*at, BodyItem::Include(inc)));
         }
         body.sort_by_key(|(at, _)| *at);
     }
@@ -16495,10 +16546,10 @@ fn emit_library_class_decl_inner(
     // the narrowed visibility while earlier statements keep the original one.
     let visibility_body_file = body_file
         .or(model_file)
-        .or_else(|| eager.first().map(|&i| lc.constants[i].1.span.file))
+        .or_else(|| lc.constants().find(|constant| is_eager(constant)).map(|(_, value)| value.span.file))
         .or_else(|| (!lc.parent_span.is_synthetic()).then_some(lc.parent_span.file))
         .or_else(|| lc.include_entries().find_map(|include| include.source()).map(|s| s.file))
-        .or_else(|| lc.methods.iter().find(|m| !m.name_span.is_synthetic()).map(|m| m.name_span.file));
+        .or_else(|| lc.methods().find(|m| !m.name_span.is_synthetic()).map(|m| m.name_span.file));
     let mut in_body_visibility: Vec<&Expr> = Vec::new();
     let mut in_body_replayed: Vec<&Expr> = Vec::new();
     if positioned.is_empty()
@@ -16515,7 +16566,7 @@ fn emit_library_class_decl_inner(
         } else {
             replayed_class_body_calls_in(lc, app, classes)
         };
-        for call in &carried_visibility {
+        for (place, call) in &carried_visibility {
             if !call.span.is_synthetic() && call.span.file == vfile {
                 if let ExprNode::Send { method: marker, args, .. } = &*call.node {
                     let side = if marker.as_str().ends_with("_class_method") {
@@ -16524,19 +16575,19 @@ fn emit_library_class_decl_inner(
                         MethodReceiver::Instance
                     };
                     if side == MethodReceiver::Class {
-                        for ext in &replayed_for_extend {
-                            if matches!(
+                        for (ext_place, ext) in lc.ran.placed(BodyStatement::call) {
+                            if replayed_for_extend.iter().any(|kept| std::ptr::eq(*kept, ext)) && matches!(
                                 &*ext.node,
                                 ExprNode::Send { recv: None, method, block: None, .. }
                                     if method.as_str() == "extend"
                             ) && !ext.span.is_synthetic()
                                 && ext.span.file == vfile
-                                && ext.span.start < call.span.start
-                                && !in_body_replayed.iter().any(|kept| std::ptr::eq(*kept, *ext))
-                                && !constant_calls.iter().any(|kept| std::ptr::eq(*kept, *ext))
-                                && !(ordered_body && replayed_in_place.iter().any(|kept| std::ptr::eq(*kept, *ext)))
+                                && ext_place < *place
+                                && !in_body_replayed.iter().any(|kept| std::ptr::eq(*kept, ext))
+                                && !constant_calls.iter().any(|kept| std::ptr::eq(*kept, ext))
+                                && !(ordered_body && replayed_in_place.iter().any(|kept| std::ptr::eq(*kept, ext)))
                             {
-                                body.push((ran.place_of(ext), BodyItem::Call(ext)));
+                                body.push((ext_place, BodyItem::Call(ext)));
                                 in_body_replayed.push(ext);
                             }
                         }
@@ -16548,16 +16599,17 @@ fn emit_library_class_decl_inner(
                                 ExprNode::Lit { value: Literal::Str { value } } => value.as_str(),
                                 _ => continue,
                             };
-                            for (m_idx, m) in lc.methods.iter().enumerate() {
+                            for (m_idx, m) in lc.methods().enumerate() {
                                 if m.receiver == side
                                     && m.name.as_str() == target_name
                                     && moved_methods.binary_search(&m_idx).is_err()
                                 {
                                     let same_file = !m.name_span.is_synthetic() && m.name_span.file == vfile;
-                                    if same_file && m.name_span.start > call.span.start {
+                                    let own = placed_methods[m_idx].0;
+                                    if same_file && own > *place {
                                         continue;
                                     }
-                                    let method_at = if same_file { ran.place(m.name_span) } else { ran.place_of(call) };
+                                    let method_at = if same_file { own } else { *place };
                                     body.push((method_at, BodyItem::Method(m)));
                                     let pos = moved_methods.binary_search(&m_idx).unwrap_err();
                                     moved_methods.insert(pos, m_idx);
@@ -16566,7 +16618,7 @@ fn emit_library_class_decl_inner(
                         }
                     }
                 }
-                body.push((ran.place_of(call), BodyItem::Call(call)));
+                body.push((*place, BodyItem::Call(call)));
                 in_body_visibility.push(call);
             }
         }
@@ -16596,10 +16648,10 @@ fn emit_library_class_decl_inner(
     let mut per_body: Vec<BTreeSet<String>> = Vec::with_capacity(body.len());
     for (_, item) in &body {
         let reqs = match item {
-            BodyItem::Constant(i, expr) => {
-                let mut reqs = resolve_all(expr, true);
-                if let Some(factory) = lifted_data_factory_in(lc, lc.constants[*i].0.as_str(), app, classes, factories) {
-                    for (_, fc_val) in &factory.constants {
+            BodyItem::Constant((name, value)) => {
+                let mut reqs = resolve_all(value, true);
+                if let Some(factory) = lifted_data_factory_in(lc, name.as_str(), app, classes, factories) {
+                    for (_, fc_val) in factory.constants() {
                         let (load_reqs, stored_reqs) = resolve_factory_const(fc_val, factory);
                         reqs.extend(load_reqs);
                         tail_requires.extend(stored_reqs);
@@ -16625,7 +16677,7 @@ fn emit_library_class_decl_inner(
         let earlier: BTreeSet<&String> = body[..p]
             .iter()
             .filter_map(|(_, item)| match item {
-                BodyItem::Constant(i, _) => readers.get(lc.constants[*i].0.as_str()),
+                BodyItem::Constant((name, _)) => readers.get(name.as_str()),
                 _ => None,
             })
             .flatten()
@@ -16705,7 +16757,16 @@ fn emit_library_class_decl_inner(
         let qualified = segments[..=i].join("::");
         let parent = outer_class_parent(&qualified, app, classes);
         match (is_app_class(&qualified, app, classes), parent) {
-            (true, Some(p)) => format!("class {seg} < {}", lexically_qualified(p.0.as_str(), &segments[..i], app, classes)),
+            (true, Some(p)) => format!(
+                "class {seg} < {}",
+                qualify_parent(
+                    p.0.as_str(),
+                    outer_class_parent_rooted(&qualified, app, classes),
+                    &segments[..i],
+                    app,
+                    classes,
+                )
+            ),
             (true, None) => format!("class {seg}"),
             (false, _) => format!("module {seg}"),
         }
@@ -16753,7 +16814,13 @@ fn emit_library_class_decl_inner(
             }
             match lc.parent.as_ref() {
                 Some(p) => {
-                    let parent = lexically_qualified(p.0.as_str(), &segments[..depth - 1], app, classes);
+                    let parent = qualify_parent(
+                        p.0.as_str(),
+                        span_is_rooted(lc.parent_span, app),
+                        &segments[..depth - 1],
+                        app,
+                        classes,
+                    );
                     writeln!(s, "{pad}class {last} < {parent}").unwrap()
                 }
                 None => writeln!(s, "{pad}class {last}").unwrap(),
@@ -16848,7 +16915,7 @@ fn emit_library_class_decl_inner(
                     }
                 });
             if let Some(mod_lc) = found {
-                for m in &mod_lc.methods {
+                for m in mod_lc.methods() {
                     if m.receiver == MethodReceiver::Instance {
                         concern_methods.insert(m.name.clone());
                     }
@@ -16859,7 +16926,7 @@ fn emit_library_class_decl_inner(
             }
         }
         if !concern_methods.is_empty() {
-            for (index, m) in lc.methods.iter().enumerate() {
+            for (index, m) in lc.methods().enumerate() {
                 if m.receiver != MethodReceiver::Instance || !m.name_span.is_synthetic() {
                     continue;
                 }
@@ -16897,7 +16964,7 @@ fn emit_library_class_decl_inner(
                 if lc.conditional_definitions.iter().any(|c| c.contains(m)) {
                     continue;
                 }
-                if lc.methods.iter().any(|other| {
+                if lc.methods().any(|other| {
                     other.receiver == MethodReceiver::Instance
                         && other.name == m.name
                         && !other.name_span.is_synthetic()
@@ -16909,7 +16976,7 @@ fn emit_library_class_decl_inner(
         }
     }
     if !generated_for_super.is_empty() {
-        let mod_name = if lc.constants.iter().any(|(c, _)| c.as_str() == "GeneratedAttributeMethods")
+        let mod_name = if lc.constants().any(|(c, _)| c.as_str() == "GeneratedAttributeMethods")
             || nested.borrow().names.iter().any(|n| n.as_str() == "GeneratedAttributeMethods")
         {
             "RoundhouseGeneratedAttributeMethods"
@@ -16922,7 +16989,7 @@ fn emit_library_class_decl_inner(
             if slot > 0 {
                 writeln!(s).unwrap();
             }
-            render_library_method(&mut s, &lc.methods[index], &inner_pad);
+            render_library_method(&mut s, lc.method_at(index), &inner_pad);
         }
         writeln!(s, "{body_pad}end").unwrap();
         writeln!(s, "{body_pad}include {mod_name}").unwrap();
@@ -16960,7 +17027,7 @@ fn emit_library_class_decl_inner(
         let names: Vec<String> = statement.iter().map(|inc| include_name(inc)).collect();
         writeln!(s, "{body_pad}prepend {}", names.join(", ")).unwrap();
     }
-    if lc.include_count() > positioned.len() + ordered_includes.len() + moved_to_body.len() && !lc.methods.is_empty() {
+    if lc.include_count() > positioned.len() + ordered_includes.len() + moved_to_body.len() && lc.has_methods() {
         writeln!(s).unwrap();
     }
 
@@ -16974,13 +17041,18 @@ fn emit_library_class_decl_inner(
     // reaches Object#initialize and raises. Those (and any constant
     // reading them) emit after the methods, which is where the source
     // had them. `emit_deferred_constants` renders that tail.
-    let render_constants = |s: &mut String, which: &[usize]| {
-        for &i in which {
-            let (cname, value) = &lc.constants[i];
-            let own = lc.data_class_constant(i);
-            let scope = if data_block && !own { "::" } else { "" };
+    let render_constants = |s: &mut String, which: &[&(Symbol, Expr)]| {
+        for constant @ (cname, value) in which.iter().copied() {
+            let own = !lc.hosts(constant);
+            let scope = if own { "" } else { "::" };
             nested.borrow_mut().write_expr(s, depth, lc, value);
-            let rendered = if own { super::emit_expr(value) } else { super::emit_expr(&top_level(value)) };
+            let rendered = if own {
+                super::emit_expr(value)
+            } else {
+                let mut value = value.clone();
+                read_constants_from_top_level(&mut value);
+                super::emit_expr(&value)
+            };
             // Not the statements written after `NAME =`: only the first would be the constant's, the rest would run as the body's own.
             let rendered = if matches!(&*value.node, ExprNode::Seq { exprs } if exprs.len() > 1) {
                 let inner: String = rendered.lines().map(|l| format!("  {l}\n")).collect();
@@ -17000,25 +17072,14 @@ fn emit_library_class_decl_inner(
                 for include in factory.includes() {
                     nested.borrow_mut().write_include(s, depth, lc, include);
                 }
-                for (_, fc_val) in &factory.constants {
+                for (_, fc_val) in factory.constants() {
                     nested.borrow_mut().write_expr(s, depth, factory, fc_val);
                 }
                 writeln!(s, "{body_pad}{} = {rendered} do", cname.as_str()).unwrap();
-                // Each `include A, B` and `const_set(:NAME, val)` interleaved among the methods in source
-                // order: Ruby includes a call's arguments last first, an `included` hook may read a method
+                // Each `include` and `const_set(:NAME, val)` interleaved among the methods in source
+                // order: an `included` hook may read a method
                 // or constant defined above it, and a `const_set` initializer may call a singleton method
                 // or rely on an include written above it.
-                let mut groups: Vec<(u32, Vec<&str>)> = Vec::new();
-                let ids = factory.include_statement_ids();
-                for (i, include) in factory.includes().enumerate() {
-                    let start = factory.include_span_at(i).start;
-                    // Not by the span alone: `concern_order` splits one statement, its span kept
-                    let same = i > 0 && ids.as_ref().map(|ids| ids[i]) == ids.as_ref().map(|ids| ids[i - 1]);
-                    match groups.last_mut() {
-                        Some((at, names)) if same && *at == start => names.push(include.0.as_str()),
-                        _ => groups.push((start, vec![include.0.as_str()])),
-                    }
-                }
                 let factory_span = match factory.origin {
                     Some(crate::dialect::LibraryClassOrigin::DataFactory { declaration_span })
                         if !declaration_span.is_synthetic() =>
@@ -17033,7 +17094,7 @@ fn emit_library_class_decl_inner(
                 };
                 let mut block_constants: Vec<(&Symbol, &Expr)> = Vec::new();
                 let mut below_constants: Vec<(&Symbol, &Expr)> = Vec::new();
-                for (fc_name, fc_val) in &factory.constants {
+                for (fc_name, fc_val) in factory.constants() {
                     if in_factory_block(fc_val.span) {
                         block_constants.push((fc_name, fc_val));
                     } else {
@@ -17041,12 +17102,12 @@ fn emit_library_class_decl_inner(
                     }
                 }
                 enum FactoryStmt<'a> {
-                    Include(Vec<&'a str>),
+                    Include(&'a str),
                     Const(&'a Symbol, &'a Expr),
                 }
-                let mut stmts: Vec<(u32, FactoryStmt<'_>)> = groups
-                    .into_iter()
-                    .map(|(at, names)| (at, FactoryStmt::Include(names)))
+                let mut stmts: Vec<(u32, FactoryStmt<'_>)> = factory
+                    .include_entries()
+                    .map(|include| (include.span.start, FactoryStmt::Include(include.module.0.as_str())))
                     .chain(
                         block_constants
                             .into_iter()
@@ -17056,8 +17117,8 @@ fn emit_library_class_decl_inner(
                 stmts.sort_by_key(|(at, _)| *at);
                 let mut pending = stmts.into_iter().peekable();
                 let write_stmt = |s: &mut String, stmt: FactoryStmt<'_>| match stmt {
-                    FactoryStmt::Include(names) => {
-                        writeln!(s, "{body_pad}  include {}", names.join(", ")).unwrap();
+                    FactoryStmt::Include(name) => {
+                        writeln!(s, "{body_pad}  include {name}").unwrap();
                     }
                     FactoryStmt::Const(fc_name, fc_val) => {
                         writeln!(s, "{body_pad}  const_set(:{}, {})", fc_name.as_str(), super::expr::emit_arg(fc_val)).unwrap();
@@ -17065,7 +17126,7 @@ fn emit_library_class_decl_inner(
                 };
                 let mut owner_methods: Vec<&MethodDef> = Vec::new();
                 let mut other_methods: Vec<&MethodDef> = Vec::new();
-                for method in &factory.methods {
+                for method in factory.methods() {
                     let in_owner = match factory_span {
                         Some(ds) => {
                             !method.name_span.is_synthetic()
@@ -17162,7 +17223,7 @@ fn emit_library_class_decl_inner(
             }
             let mut parts: Vec<(u32, Part<'_>)> = Vec::new();
             for member in &arm.methods {
-                if let Some(method) = lc.methods.iter().find(|m| member.is(m)) {
+                if let Some(method) = lc.methods().find(|m| member.is(m)) {
                     parts.push((member.name_span.start, Part::Method(method)));
                 }
             }
@@ -17249,7 +17310,7 @@ fn emit_library_class_decl_inner(
             && m.name.as_str() == "errors"
             && m.name_span.is_synthetic()
             && m.params.is_empty()
-            && lc.methods.iter().any(|other| other.receiver == MethodReceiver::Instance && other.name.as_str() == "error_details")
+            && lc.methods().any(|other| other.receiver == MethodReceiver::Instance && other.name.as_str() == "error_details")
         {
             writeln!(s, "{body_pad}def errors").unwrap();
             writeln!(s, "{body_pad}  e = @errors").unwrap();
@@ -17276,6 +17337,9 @@ fn emit_library_class_decl_inner(
             let block_param = copy.block_param.clone();
             rewrite_renamed_concern_super(&mut copy.body, &lc.name, orig, &params, block_param.as_ref());
         }
+        if let Some(name) = m.replaced_name() {
+            owned.get_or_insert_with(|| m.clone()).name = Symbol::from(name);
+        }
         render_library_method(s, owned.as_ref().unwrap_or(m), &body_pad);
         if super::record_reads::marks_as_written(lc, m) {
             writeln!(s, "{body_pad}alias_method :_attributes_as_written, :attributes").unwrap();
@@ -17295,10 +17359,10 @@ fn emit_library_class_decl_inner(
             .unwrap();
         }
     };
-    let render_body = |s: &mut String, items: &[(crate::class_body::BodyPlace, BodyItem<'_>)]| {
+    let render_body = |s: &mut String, items: &[(BodyPlace, BodyItem<'_>)]| {
         for (_, item) in items {
             match item {
-                BodyItem::Constant(i, _) => render_constants(s, &[*i]),
+                BodyItem::Constant(constant) => render_constants(s, &[*constant]),
                 BodyItem::Call(expr) => {
                     nested.borrow_mut().write_expr(s, depth, lc, expr);
                     for line in super::emit_expr(&top_level(expr)).lines() {
@@ -17331,7 +17395,7 @@ fn emit_library_class_decl_inner(
     // source `@ivar` writes; emit them before the interleaved body.
     if ordered_body {
         let mut first = true;
-        for (index, m) in lc.methods.iter().enumerate().filter(|(_, m)| !method_in_ordered_body(m)) {
+        for (index, m) in lc.methods().enumerate().filter(|(index, _)| !method_in_ordered_body(*index)) {
             if generated_for_super.binary_search(&index).is_ok() {
                 continue;
             }
@@ -17341,7 +17405,7 @@ fn emit_library_class_decl_inner(
             first = false;
             render_method(&mut s, m);
         }
-        if lc.methods.iter().enumerate().any(|(index, m)| !method_in_ordered_body(m) && generated_for_super.binary_search(&index).is_err()) && !body.is_empty() {
+        if (0..placed_methods.len()).any(|index| !method_in_ordered_body(index) && generated_for_super.binary_search(&index).is_err()) && !body.is_empty() {
             writeln!(s).unwrap();
         }
     }
@@ -17361,7 +17425,7 @@ fn emit_library_class_decl_inner(
         start = *at;
     }
     render_body(&mut s, &body[start..]);
-    if !eager.is_empty() && !lc.methods.is_empty() {
+    if lc.constants().any(&is_eager) && lc.has_methods() {
         writeln!(s).unwrap();
     }
 
@@ -17394,7 +17458,7 @@ fn emit_library_class_decl_inner(
     } else {
         // Not by an inherited runner alone: a declaration of its own that was not read made it none.
         let runs_callbacks = crate::lower::job_instances::runs_enqueue_callbacks(app, lc)
-            && lc.methods.iter().any(|m| m.name.as_str() == crate::lower::job_instances::CALLBACK_RUNNER);
+            && lc.methods().any(|m| m.name.as_str() == crate::lower::job_instances::CALLBACK_RUNNER);
         for call in &dropped {
             if !(runs_callbacks && crate::ingest::is_enqueue_callback(call)) {
                 report_dropped_class_body_call(lc, call);
@@ -17424,7 +17488,7 @@ fn emit_library_class_decl_inner(
             }
         }
     }
-    if !eager_replayed.is_empty() && !lc.methods.is_empty() {
+    if !eager_replayed.is_empty() && lc.has_methods() {
         writeln!(s).unwrap();
     }
 
@@ -17433,7 +17497,7 @@ fn emit_library_class_decl_inner(
     // methods inside the interleaved body.
     if !ordered_body {
         let mut first = true;
-        for (index, m) in lc.methods.iter().enumerate() {
+        for (index, m) in lc.methods().enumerate() {
             if !first {
                 writeln!(s).unwrap();
             }
@@ -17451,7 +17515,7 @@ fn emit_library_class_decl_inner(
             }
             render_method(&mut s, m);
         }
-        for (slot, (_, inc)) in positioned.iter().enumerate().filter(|(_, (at, _))| *at >= lc.methods.len()) {
+        for (slot, (_, inc)) in positioned.iter().enumerate().filter(|(_, (at, _))| *at >= lc.method_count()) {
             if moved_includes.iter().any(|(moved, _)| *moved == slot) {
                 continue;
             }
@@ -17468,10 +17532,11 @@ fn emit_library_class_decl_inner(
     // ancestor.
     let inherited_visibility_calls: Vec<&Expr> = carried_visibility
         .iter()
+        .map(|(_, call)| call)
         .filter(|call| !in_body_visibility.iter().any(|kept| std::ptr::eq(*kept, *call)))
         .collect();
     if !inherited_visibility_calls.is_empty() {
-        if !lc.methods.is_empty() || lc.has_includes() {
+        if lc.has_methods() || lc.has_includes() {
             writeln!(s).unwrap();
         }
         for call in inherited_visibility_calls {
@@ -17503,7 +17568,7 @@ fn emit_library_class_decl_inner(
     //   run AFTER `deferred` so the constant is already defined.
     let remaining_inits = |init: &Expr| !ordered_body || !source_ordered_initializer(init);
     let deferred_const_names: crate::det::HashSet<&str> =
-        deferred.iter().map(|&idx| lc.constants[idx].0.as_str()).collect();
+        deferred.iter().map(|(name, _)| name.as_str()).collect();
     let owner_segments: Vec<&str> = lc.name.0.as_str().split("::").collect();
     fn is_const_named(expr: &Expr, want: &str) -> bool {
         let ExprNode::Const { path } = &*expr.node else { return false };
@@ -17603,7 +17668,7 @@ fn emit_library_class_decl_inner(
         });
     let mut emitted_after_methods = false;
     if !early_vars.is_empty() {
-        if !lc.methods.is_empty() {
+        if lc.has_methods() {
             writeln!(s).unwrap();
         }
         for init in &early_vars {
@@ -17616,7 +17681,7 @@ fn emit_library_class_decl_inner(
     }
 
     if !deferred.is_empty() {
-        if !lc.methods.is_empty() || emitted_after_methods {
+        if lc.has_methods() || emitted_after_methods {
             writeln!(s).unwrap();
         }
         render_constants(&mut s, &deferred);
@@ -17624,7 +17689,7 @@ fn emit_library_class_decl_inner(
     }
 
     if !late_vars.is_empty() {
-        if !lc.methods.is_empty() || emitted_after_methods {
+        if lc.has_methods() || emitted_after_methods {
             writeln!(s).unwrap();
         }
         for init in &late_vars {
@@ -17691,7 +17756,7 @@ fn expr_has_bare_dynamic_send(expr: &Expr) -> bool {
 fn helper_module_needs_route_extend(lc: &LibraryClass, app: &App) -> bool {
     helper_module_is_promoted(lc, app)
         && !route_helpers_of(app).names.is_empty()
-        && lc.methods.iter().any(|m| expr_has_bare_dynamic_send(&m.body))
+        && lc.methods().any(|m| expr_has_bare_dynamic_send(&m.body))
 }
 
 /// CRuby-only forwarding hooks on promoted `app/helpers` modules:
@@ -17708,8 +17773,7 @@ fn emit_cruby_helper_module_hooks(s: &mut String, lc: &LibraryClass, app: &App, 
         writeln!(s, "{pad}extend RouteHelpers").unwrap();
     }
     let defines_included = lc
-        .methods
-        .iter()
+        .methods()
         .any(|m| m.receiver == MethodReceiver::Class && m.name.as_str() == "included");
     if !defines_included {
         writeln!(s).unwrap();
@@ -17734,13 +17798,11 @@ fn emit_cruby_struct_methods(s: &mut String, lc: &LibraryClass, pad: &str) {
         _ => return,
     };
     let has_instance = |name: &str| {
-        lc.methods
-            .iter()
+        lc.methods()
             .any(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == name)
     };
     let has_class = |name: &str| {
-        lc.methods
-            .iter()
+        lc.methods()
             .any(|m| m.receiver == MethodReceiver::Class && m.name.as_str() == name)
     };
     let slot_of = |member: &str| -> String {
@@ -17921,8 +17983,8 @@ fn in_singleton_scope(expr: &Expr, text: String) -> String {
 /// includes that sit between them.
 ///
 /// Returns method indices (ascending) and `(slot, anchor)` into
-/// `positioned`. The anchor is the include's own offset, and not
-/// before the end of the method the hook calls. A call written on
+/// `positioned`. The anchor is the include's own place, and not
+/// ahead of the method the hook calls. A call written on
 /// either side of the include stays there. An include that cannot
 /// move stays with the later method loop, and so does every method
 /// that would otherwise pass it.
@@ -17930,10 +17992,12 @@ fn methods_traveling_with_constant_call<'a>(
     lc: &'a LibraryClass,
     positioned: &[(usize, &'a ClassId)],
     same_file: impl Fn(&MethodDef) -> bool,
-) -> (Vec<usize>, Vec<(usize, u32)>) {
-    let mut method_moves = vec![false; lc.methods.len()];
+) -> (Vec<usize>, Vec<(usize, crate::class_body::BodyPlace)>) {
+    let mut method_moves = vec![false; lc.method_count()];
     let mut include_moves = vec![false; positioned.len()];
-    for (index, method) in lc.methods.iter().enumerate() {
+    let placed_methods: Vec<_> = lc.ran.placed(crate::class_body::BodyStatement::method).map(|(place, _)| place).collect();
+    let placed_includes: Vec<_> = lc.ran.placed(crate::class_body::BodyStatement::include).collect();
+    for (index, method) in lc.methods().enumerate() {
         let blocked = positioned
             .iter()
             .enumerate()
@@ -17959,14 +18023,9 @@ fn methods_traveling_with_constant_call<'a>(
         .enumerate()
         .filter(|(_, moves)| **moves)
         .map(|(slot, _)| {
-            let followed = &lc.methods[positioned[slot].0 - 1];
-            let after_method = followed.name_span.end.max(followed.name_span.start.saturating_add(1));
-            let source = lc
-                .include_entries()
-                .find(|include| std::ptr::eq(&include.module, positioned[slot].1))
-                .and_then(|include| include.source())
-                .map(|span| span.start);
-            (slot, source.map(|start| start.max(after_method)).unwrap_or(after_method))
+            let followed = placed_methods[positioned[slot].0 - 1].behind();
+            let own = placed_includes.iter().find(|(_, include)| std::ptr::eq(&include.module, positioned[slot].1));
+            (slot, own.map_or(followed, |(place, _)| followed.max(*place)))
         })
         .collect();
     (methods, includes)
@@ -17995,7 +18054,7 @@ fn hooked_include_position(lc: &LibraryClass, inc: &ClassId, app: &App, classes:
     let bare = |c: &ClassId| c.0.as_str().trim_start_matches("::").to_string();
     let target = bare(inc);
     fn included_hook(module: &LibraryClass) -> Option<&MethodDef> {
-        module.methods.iter().find(|m| {
+        module.methods().find(|m| {
             m.receiver == MethodReceiver::Class && m.name.as_str() == "included" && m.params.len() == 1
         })
     }
@@ -18060,8 +18119,7 @@ fn hooked_include_position(lc: &LibraryClass, inc: &ClassId, app: &App, classes:
         e.node.for_each_child(&mut |c| walk(c, base, called, named));
     }
     walk(&hook.body, &base, &mut called, &mut named);
-    lc.methods
-        .iter()
+    lc.methods().collect::<Vec<_>>().iter()
         .rposition(|m| (m.receiver == MethodReceiver::Class && called.contains(&m.name)) || named.contains(&m.name))
         .map(|i| i + 1)
 }
@@ -18079,13 +18137,13 @@ fn constant_readers(
 ) -> crate::det::HashMap<String, BTreeSet<String>> {
     let mut out: crate::det::HashMap<String, BTreeSet<String>> =
         crate::det::HashMap::default();
-    if lc.constants.is_empty() {
+    if !lc.has_constants() {
         return out;
     }
     let own = lc.name.0.as_str();
     let own_segs: Vec<&str> = own.split("::").collect();
     let names: crate::det::HashSet<&str> =
-        lc.constants.iter().map(|(n, _)| n.as_str()).collect();
+        lc.constants().map(|(n, _)| n.as_str()).collect();
     let scan_one = |other: &LibraryClass, out: &mut crate::det::HashMap<String, BTreeSet<String>>| {
         #[cfg(test)]
         lookup_tests::READER_SCAN_VISITS.with(|n| n.set(n.get() + 1));
@@ -18095,7 +18153,7 @@ fn constant_readers(
         }
         let nested = other_name.starts_with(&format!("{own}::"));
         let mut paths: BTreeSet<Vec<String>> = BTreeSet::new();
-        for (_, v) in &other.constants {
+        for (_, v) in other.constants() {
             walk_const_paths(v, &mut paths);
         }
         for call in other.calls().chain(other.ran.variables()) {
@@ -18122,7 +18180,7 @@ fn constant_readers(
         // The same reads as the walk below, looked up: a qualified
         // `Own::NAME` from any other class, or a bare `NAME` from a
         // class nested inside this one.
-        for (cname, _) in &lc.constants {
+        for (cname, _) in lc.constants() {
             let mut qualified: Vec<String> = own_segs.iter().map(|s| s.to_string()).collect();
             qualified.push(cname.as_str().to_string());
             let bare = vec![cname.as_str().to_string()];
@@ -18207,7 +18265,7 @@ impl ConstantReaderIndex {
             #[cfg(test)]
             lookup_tests::READER_CLASS_VISITS.with(|n| n.set(n.get() + 1));
             let mut paths: BTreeSet<Vec<String>> = BTreeSet::new();
-            for (_, v) in &other.constants {
+            for (_, v) in other.constants() {
                 walk_const_paths(v, &mut paths);
             }
             for call in other.calls().chain(other.ran.variables()) {
@@ -18284,6 +18342,8 @@ struct NameIndex {
     /// How each declared signature spelled its class names
     /// (`app.rbs_spellings`), by `Owner#method`, for `rbs::type_name`.
     written: HashMap<String, crate::rbs::Spellings>,
+    /// Application classes whose generated sidecar has no type parameters.
+    erased_parameters: crate::det::HashSet<String>,
     /// `route_helpers_of` this app, built at the first ask.
     route_helpers: std::cell::OnceCell<std::rc::Rc<RouteHelpers>>,
     /// `core_changes_of` this app, read at the first ask.
@@ -18336,6 +18396,7 @@ impl NameIndex {
             children_by_parent: std::cell::OnceCell::new(),
             data_factories_by_span: std::cell::OnceCell::new(),
             written: declared_spellings(app),
+            erased_parameters: erased_parameters(app),
             source_ptr: classes.as_ptr() as usize,
             source_len: classes.len(),
         };
@@ -18490,15 +18551,14 @@ fn is_model_or_library_class(name: &str, app: &App, classes: ClassScope<'_>) -> 
     is_model_named(name, app) || !library_classes_named(name, app, classes).is_empty()
 }
 
-/// Split a class's constants into the ones that can be initialized
-/// before its methods exist and the ones that can't. A constant defers
+/// The class's constants that can't be initialized before its methods
+/// exist, in run order. A constant defers
 /// when its initializer dispatches to this class — a bare `new(…)` or a
 /// receiverless call naming one of its own methods, or either of those
 /// SPELLED WITH THE CLASS NAME (`Sound.new(…)`) — or when it reads a
 /// constant that already deferred. A self-dispatch inside a STORED
-/// closure doesn't count: that body runs on call, not on load. Returns
-/// index lists so both groups keep source order, and whether class-ivar
-/// initializers also reach method bodies at load time.
+/// closure doesn't count: that body runs on call, not on load. Also
+/// whether class-ivar initializers reach method bodies at load time.
 ///
 /// The class-name spelling is not hypothetical: `lower::class_body_new`
 /// gives a class body's bare `new` its receiver (a receiverless call is
@@ -18510,36 +18570,26 @@ fn is_model_or_library_class(name: &str, app: &App, classes: ClassScope<'_>) -> 
 /// suite's 52 files. The fact the rule is about is "does this
 /// initializer dispatch to this class", and both spellings are that
 /// fact.
-fn partition_deferred_constants(lc: &LibraryClass) -> (Vec<usize>, Vec<usize>, bool) {
+fn deferred_constants(lc: &LibraryClass) -> (Vec<&(Symbol, Expr)>, bool) {
     fn is_own_class(recv: &Option<Expr>, class_name: &str) -> bool {
         let Some(r) = recv else { return false };
         if matches!(&*r.node, ExprNode::SelfRef) { return true; }
         let ExprNode::Const { path } = &*r.node else { return false };
         path.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("::") == class_name
     }
-    /// Does this Const name a constant already marked deferred — bare
-    /// `BUILTIN`, or `OwnClass::BUILTIN` (qualified by a later rewrite)?
+    /// Does this Const name a constant already marked deferred, held by its
+    /// full name: the class's `BUILTIN`, bare or as `OwnClass::BUILTIN`
+    /// (qualified by a later rewrite), or a top-level one it hosts?
     fn const_names_deferred(
         path: &[crate::ident::Symbol],
         deferred_names: &crate::det::HashSet<String>,
         class_name: &str,
     ) -> bool {
-        if path.is_empty() {
-            return false;
+        let written = path.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("::");
+        match written.strip_prefix("::") {
+            Some(from_the_top) => deferred_names.contains(from_the_top),
+            None => deferred_names.contains(&written) || deferred_names.contains(&format!("{class_name}::{written}")),
         }
-        if path.len() == 1 {
-            return deferred_names.contains(path[0].as_str());
-        }
-        let leaf = path[path.len() - 1].as_str();
-        if !deferred_names.contains(leaf) {
-            return false;
-        }
-        let prefix = path[..path.len() - 1]
-            .iter()
-            .map(|s| s.as_str())
-            .collect::<Vec<_>>()
-            .join("::");
-        prefix == class_name
     }
     fn calls_self(expr: &Expr, own: &crate::det::HashSet<&str>, deferred_names: &crate::det::HashSet<String>, class_name: &str) -> bool {
         match &*expr.node {
@@ -18607,31 +18657,29 @@ fn partition_deferred_constants(lc: &LibraryClass) -> (Vec<usize>, Vec<usize>, b
     /// child, including blocks and branches the typing registry excludes.
     /// Deferring a constant that reads one of those is harmless: a later
     /// definition order is always valid, a missing one is not.
-    fn written_constants(expr: &Expr, out: &mut crate::det::HashSet<String>) {
+    fn written_constants(expr: &Expr, class_name: &str, out: &mut crate::det::HashSet<String>) {
         if let ExprNode::Assign { target: crate::expr::LValue::Const { path }, .. } = &*expr.node {
             if let [name] = path.as_slice() {
-                out.insert(name.as_str().to_string());
+                out.insert(format!("{class_name}::{name}"));
             }
         }
-        expr.node.for_each_child(&mut |child| written_constants(child, out));
+        expr.node.for_each_child(&mut |child| written_constants(child, class_name, out));
     }
 
     let own: crate::det::HashSet<&str> =
-        lc.methods.iter().map(|m| m.name.as_str()).collect();
+        lc.methods().map(|m| m.name.as_str()).collect();
     let mut deferred_names: crate::det::HashSet<String> = crate::det::HashSet::default();
-    let (mut eager, mut deferred) = (Vec::new(), Vec::new());
-    for (i, (name, value)) in lc.constants.iter().enumerate() {
+    let mut deferred = Vec::new();
+    for (constant, (full_name, value)) in lc.constants().zip(lc.constants_by_full_name()) {
         if calls_self(value, &own, &deferred_names, lc.name.0.as_str()) {
-            deferred_names.insert(name.as_str().to_string());
-            written_constants(value, &mut deferred_names);
-            deferred.push(i);
-        } else {
-            eager.push(i);
+            deferred_names.insert(full_name);
+            written_constants(value, lc.name.0.as_str(), &mut deferred_names);
+            deferred.push(constant);
         }
     }
     let initializers_call_self = lc.ran.variables()
         .any(|init| calls_self(init, &own, &deferred_names, lc.name.0.as_str()));
-    (eager, deferred, initializers_call_self)
+    (deferred, initializers_call_self)
 }
 
 /// Writes every relative constant read in `expr` as a read from the top
@@ -18733,6 +18781,8 @@ fn replayed_class_body_calls_in<'a>(lc: &'a LibraryClass, app: &App, classes: Cl
                         method.as_str(),
                         "discard_on"
                             | "retry_on"
+                            | "rescue_from"
+                            | "after_discard"
                             | "limits_concurrency"
                             // The generated methods name the queue themselves, but a job with a callback is enqueued without them.
                             | "queue_as"
@@ -18909,7 +18959,7 @@ fn method_carried_on_hierarchy(
     target_name: &str,
     marker_span: Span,
 ) -> bool {
-    if lc.methods.iter().any(|m| {
+    if lc.methods().any(|m| {
         m.receiver == side
             && m.name.as_str() == target_name
             && !( !marker_span.is_synthetic()
@@ -18934,7 +18984,7 @@ fn method_carried_on_hierarchy(
             let mut found_in_lowered = false;
             for lm in lowered_models.iter().filter(|c| c.name == cur) {
                 found_in_lowered = true;
-                if lm.methods.iter().any(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == target_name) {
+                if lm.methods().any(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == target_name) {
                     return true;
                 }
                 if let Some(p) = &lm.parent {
@@ -18945,7 +18995,7 @@ fn method_carried_on_hierarchy(
             let mut found_in_classes = false;
             for opening in library_classes_named(cur.0.as_str(), app, classes) {
                 found_in_classes = true;
-                if opening.methods.iter().any(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == target_name) {
+                if opening.methods().any(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == target_name) {
                     return true;
                 }
                 if let Some(p) = &opening.parent {
@@ -18955,7 +19005,7 @@ fn method_carried_on_hierarchy(
             }
             if !found_in_classes && !std::ptr::eq(classes.base, app.library_classes.as_slice()) {
                 for opening in library_classes_named(cur.0.as_str(), app, ClassScope::from_slice(&app.library_classes)) {
-                    if opening.methods.iter().any(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == target_name) {
+                    if opening.methods().any(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == target_name) {
                         return true;
                     }
                     if let Some(p) = &opening.parent {
@@ -18994,7 +19044,7 @@ fn method_carried_on_hierarchy(
         let mut found_in_lowered = false;
         for lm in lowered_models.iter().filter(|c| c.name == cur) {
             found_in_lowered = true;
-            if lm.methods.iter().any(|m| m.receiver == MethodReceiver::Class && m.name.as_str() == target_name) {
+            if lm.methods().any(|m| m.receiver == MethodReceiver::Class && m.name.as_str() == target_name) {
                 return true;
             }
             if let Some(p) = &lm.parent {
@@ -19008,7 +19058,7 @@ fn method_carried_on_hierarchy(
             .filter(|c| !c.is_module)
         {
             found_in_classes = true;
-            if opening.methods.iter().any(|m| m.receiver == MethodReceiver::Class && m.name.as_str() == target_name) {
+            if opening.methods().any(|m| m.receiver == MethodReceiver::Class && m.name.as_str() == target_name) {
                 return true;
             }
             if let Some(p) = &opening.parent {
@@ -19021,7 +19071,7 @@ fn method_carried_on_hierarchy(
                 .into_iter()
                 .filter(|c| !c.is_module)
             {
-                if opening.methods.iter().any(|m| m.receiver == MethodReceiver::Class && m.name.as_str() == target_name) {
+                if opening.methods().any(|m| m.receiver == MethodReceiver::Class && m.name.as_str() == target_name) {
                     return true;
                 }
                 if let Some(p) = &opening.parent {
@@ -19048,7 +19098,7 @@ fn method_carried_on_hierarchy(
             .then(|| library_classes_named(mod_id.0.as_str(), app, ClassScope::from_slice(&app.library_classes)))
             .unwrap_or_default();
         for opening in library_classes_named(mod_id.0.as_str(), app, classes).into_iter().chain(extra_app) {
-            if opening.methods.iter().any(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == target_name) {
+            if opening.methods().any(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == target_name) {
                 return true;
             }
             extended_mods.extend(opening.includes().cloned());
@@ -19132,10 +19182,9 @@ fn is_local_only_visibility_marker(lc: &LibraryClass, call: &Expr) -> bool {
             _ => return false,
         };
         let has_instance = lc
-            .methods
-            .iter()
+            .methods()
             .any(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == target_name);
-        lc.methods.iter().any(|m| {
+        lc.methods().any(|m| {
             let receiver_matches = m.receiver == side
                 || (lc.is_module
                     && side == MethodReceiver::Instance
@@ -19241,7 +19290,7 @@ fn app_extension_calls<'a>(lc: &'a LibraryClass, app: &App, classes: ClassScope<
             continue;
         }
         let defines = |c: &LibraryClass| {
-            c.methods.iter().any(|m| m.name == *method && m.receiver == MethodReceiver::Instance)
+            c.methods().any(|m| m.name == *method && m.receiver == MethodReceiver::Instance)
         };
         if extended.iter().any(|m| defines(m)) {
             out.push(call);
@@ -19254,14 +19303,29 @@ fn app_extension_calls<'a>(lc: &'a LibraryClass, app: &App, classes: ClassScope<
 /// includer (`include ElasticAPM::SpanHelpers`, then `span_method :call`).
 /// The gem is loaded on this tree, so the call is what Ruby runs. A target
 /// that refuses the gem drops the include first, so nothing replays there.
-const GEM_INCLUDE_MACROS: &[(&str, &[&str])] =
-    &[("ElasticAPM::SpanHelpers", &["span_method", "span_class_method"])];
+const GEM_INCLUDE_MACROS: &[(&str, &[&str], bool)] = &[
+    // `span_method` wraps methods defined in the class body, so it runs after `def`s.
+    ("ElasticAPM::SpanHelpers", &["span_method", "span_class_method"], false),
+    // `aasm` defines state/event methods that later constants may inspect, so it replays in source order.
+    ("AASM", &["aasm"], true),
+];
+
+fn gem_include_in_place_macro_call(lc: &LibraryClass, call: &Expr) -> bool {
+    let ExprNode::Send { recv: None, method, .. } = &*call.node else {
+        return false;
+    };
+    GEM_INCLUDE_MACROS.iter().any(|(module, macros, in_place)| {
+        *in_place
+            && macros.contains(&method.as_str())
+            && lc.includes().any(|id| id.0.as_str() == *module)
+    })
+}
 
 fn gem_include_macro_calls(lc: &LibraryClass) -> Vec<&Expr> {
     let macros: Vec<&str> = GEM_INCLUDE_MACROS
         .iter()
-        .filter(|(module, _)| lc.includes().any(|id| id.0.as_str() == *module))
-        .flat_map(|(_, macros)| macros.iter().copied())
+        .filter(|(module, _, _)| lc.includes().any(|id| id.0.as_str() == *module))
+        .flat_map(|(_, macros, _)| macros.iter().copied())
         .collect();
     lc.calls()
         .filter(|call| matches!(&*call.node, ExprNode::Send { recv: None, method, .. } if macros.contains(&method.as_str())))
@@ -19317,7 +19381,7 @@ fn singleton_method_visible(app: &App, classes: ClassScope<'_>, lc: &LibraryClas
         }
         // The require loads the ancestor's anchor file, the first fragment.
         if let Some(class) = library_classes_named(id.0.as_str(), app, classes).into_iter().next() {
-            if class.methods.iter().any(defines) {
+            if class.methods().any(defines) {
                 return true;
             }
             current = class.parent.clone();
@@ -19462,8 +19526,7 @@ fn file_owner_in(name: &str, app: &App, classes: ClassScope<'_>) -> String {
     if let Some((parent, leaf)) = name.rsplit_once("::")
         && library_classes_named(parent, app, classes).iter().any(|owner| {
             owner
-                .constants
-                .iter()
+                .constants()
                 .any(|(cname, val)| cname.as_str() == leaf && is_data_factory(val))
         })
     {
@@ -19495,8 +19558,8 @@ fn owns_a_file(name: &str, app: &App, classes: ClassScope<'_>) -> bool {
     library_classes_named(name, app, classes).iter().any(|c| !c.is_module)
 }
 
-/// The first file of constants alone, among `classes` and then the app's
-/// library classes, that defines the constant `name`.
+/// The first class or file of constants alone, among `classes` and then the
+/// app's library classes, whose file writes the top-level constant `name`.
 fn file_constant_owner(name: &str, app: &App, classes: ClassScope<'_>) -> Option<String> {
     let base_is_app = std::ptr::eq(classes.base, app.library_classes.as_slice());
     let base_files = || {
@@ -19504,7 +19567,6 @@ fn file_constant_owner(name: &str, app: &App, classes: ClassScope<'_>) -> Option
             .base
             .iter()
             .chain(if base_is_app { [].as_slice() } else { app.library_classes.as_slice() })
-            .filter(|class| class.is_file_constants())
     };
     let in_base = match NameIndex::current(app).filter(|index| index.covers(classes.base)) {
         Some(index) => index
@@ -19512,7 +19574,7 @@ fn file_constant_owner(name: &str, app: &App, classes: ClassScope<'_>) -> Option
             .get_or_init(|| {
                 let mut owners: HashMap<String, String> = HashMap::default();
                 for class in base_files() {
-                    for (constant, _) in &class.constants {
+                    for (constant, _) in class.hosted_constants() {
                         owners
                             .entry(constant.as_str().to_string())
                             .or_insert_with(|| class.name.0.as_str().to_string());
@@ -19523,7 +19585,7 @@ fn file_constant_owner(name: &str, app: &App, classes: ClassScope<'_>) -> Option
             .get(name)
             .cloned(),
         None => base_files()
-            .find(|class| class.constants.iter().any(|(constant, _)| constant.as_str() == name))
+            .find(|class| class.hosted_constants().any(|(constant, _)| constant.as_str() == name))
             .map(|class| class.name.0.as_str().to_string()),
     };
     in_base.or_else(|| {
@@ -19531,8 +19593,7 @@ fn file_constant_owner(name: &str, app: &App, classes: ClassScope<'_>) -> Option
             .extra
             .iter()
             .copied()
-            .filter(|class| class.is_file_constants())
-            .find(|class| class.constants.iter().any(|(constant, _)| constant.as_str() == name))
+            .find(|class| class.hosted_constants().any(|(constant, _)| constant.as_str() == name))
             .map(|class| class.name.0.as_str().to_string())
     })
 }
@@ -19592,6 +19653,19 @@ pub(super) fn written_names(owner: &str, method: &str) -> Option<crate::rbs::Spe
     NAME_INDEX.with(|slot| slot.borrow().as_ref().and_then(|(_, index)| index.written.get(&format!("{owner}#{method}")).cloned()))
 }
 
+fn erased_parameters(app: &App) -> crate::det::HashSet<String> {
+    app.library_classes.iter()
+        .filter(|lc| crate::lower::model_to_library::emits_generic_class(app, lc))
+        .map(|lc| lc.name.0.as_str().to_owned())
+        .collect()
+}
+
+pub(super) fn erases_parameters(path: &str) -> bool {
+    NAME_INDEX.with(|slot| slot.borrow().as_ref().is_some_and(|(_, index)| {
+        index.erased_parameters.contains(path)
+    }))
+}
+
 /// For an RBS sidecar: whether `path` is a model, controller or library
 /// class or module, the classes analysis resolves a written name against
 /// (`analyze::body::lexical_class`). False with no index installed.
@@ -19649,6 +19723,35 @@ fn is_framework_runtime_root(name: &str) -> bool {
 /// `Adapters::ActiveRecord::Model < ::ActiveRecord::Base`) unless that
 /// scope declares the full path itself. Any other undeclared name stays
 /// as written.
+fn assigns_constant_path(path: &str, app: &App, classes: ClassScope<'_>) -> bool {
+    let Some((owner, leaf)) = path.rsplit_once("::") else {
+        return false;
+    };
+    library_classes_named(owner, app, classes)
+        .into_iter()
+        .any(|lc| lc.own_constants().any(|(c, _)| c.as_str() == leaf))
+}
+
+fn span_is_rooted(span: Span, app: &App) -> bool {
+    if span.is_synthetic() {
+        return false;
+    }
+    let Some(index) = span.file.0.checked_sub(1) else {
+        return false;
+    };
+    app.sources
+        .get(index as usize)
+        .and_then(|file| file.text.get(span.start as usize..))
+        .is_some_and(|written| written.starts_with("::"))
+}
+
+fn qualify_parent(name: &str, rooted: bool, scopes: &[&str], app: &App, classes: ClassScope<'_>) -> String {
+    if rooted && !scopes.is_empty() && !name.starts_with("::") {
+        return format!("::{name}");
+    }
+    lexically_qualified(name, scopes, app, classes)
+}
+
 fn lexically_qualified(name: &str, scopes: &[&str], app: &App, classes: ClassScope<'_>) -> String {
     if name.starts_with("::") || scopes.is_empty() {
         return name.to_string();
@@ -19661,9 +19764,11 @@ fn lexically_qualified(name: &str, scopes: &[&str], app: &App, classes: ClassSco
     let Some(shadow_scope) = shadow_scope else {
         return name.to_string();
     };
+    let shadowed_full = format!("{shadow_scope}::{name}");
     if declares_constant_path(name, app, classes)
         || (is_framework_runtime_root(name)
-            && !declares_constant_path(&format!("{shadow_scope}::{name}"), app, classes))
+            && !declares_constant_path(&shadowed_full, app, classes)
+            && !assigns_constant_path(&shadowed_full, app, classes))
     {
         return format!("::{name}");
     }
@@ -19691,6 +19796,23 @@ fn outer_class_parent(name: &str, app: &App, classes: ClassScope<'_>) -> Option<
     }
     library_classes_named(name, app, classes).into_iter()
         .find(|c| !c.is_module).and_then(|c| c.parent.clone())
+}
+
+fn outer_class_parent_rooted(name: &str, app: &App, classes: ClassScope<'_>) -> bool {
+    if is_model_named(name, app) {
+        if let Some(m) = app.models.iter().find(|m| m.name.0.as_str() == name) {
+            return span_is_rooted(m.parent_span, app);
+        }
+    }
+    if is_controller_named(name, app) {
+        if let Some(c) = app.controllers.iter().find(|c| c.name.0.as_str() == name) {
+            return span_is_rooted(c.parent_span, app);
+        }
+    }
+    library_classes_named(name, app, classes)
+        .into_iter()
+        .find(|c| !c.is_module && c.parent.is_some())
+        .is_some_and(|c| span_is_rooted(c.parent_span, app))
 }
 
 fn require_path_for_parent(parent: &ClassId, app: &App, classes: ClassScope<'_>) -> Option<String> {
@@ -19863,7 +19985,7 @@ fn require_path_for_body_const(
         && self_name != "Object"
         && library_classes_named("Object", app, ClassScope::from_slice(&app.library_classes))
             .iter()
-            .any(|class| class.constants.iter().any(|(name, _)| name.as_str() == path[1]))
+            .any(|class| class.constants().any(|(name, _)| name.as_str() == path[1]))
     {
         return Some("app/models/object".to_string());
     }
@@ -19927,9 +20049,10 @@ fn require_path_for_body_const(
             scope = prefix.rsplit_once("::").map(|(outer, _)| outer);
         }
     }
-    // Any constant of a file of constants alone is that file's, not only
-    // the one it is named for: `Labels = DEFAULT` beside `DEFAULT = […]`.
-    if let Some(owner) = file_constant_owner(first, app, classes) {
+    // A top-level constant is the file's that writes it, whatever the file
+    // is named for: `Labels = DEFAULT` beside `DEFAULT = […]`.
+    if let Some(host) = file_constant_owner(first, app, classes) {
+        let owner = file_owner_in(&host, app, classes);
         return (owner != self_name).then(|| super::class_paths::class_anchor(&owner));
     }
     if first == self_name {
@@ -20187,7 +20310,7 @@ pub(super) fn walk_const_paths(e: &Expr, out: &mut BTreeSet<Vec<String>>) {
 /// body of a closure it stores (`-> { … }`, `proc { … }`, `lambda { … }`,
 /// `Proc.new { … }`), which runs when something calls it, unless the
 /// expression calls it right there (`(-> { … }).call`). A block a call
-/// runs now (`map`, `each`) is walked, as `partition_deferred_constants`
+/// runs now (`map`, `each`) is walked, as `deferred_constants`
 /// reads it.
 /// The constants the methods `e` calls name, as they run: `K.m(…)` on a class of `classes` walks `K.m` (`K.new` its
 /// `initialize`), and a receiverless call in a method the same class's method of the name on that side, to `depth`
@@ -20236,7 +20359,7 @@ fn walk_load_time_callee_paths(
         };
         if let Some((class, side)) = target {
             // `new` runs `initialize` on the instance it makes, unless the class or an ancestor defines its own `new`.
-            let own_new = |c: &LibraryClass| c.methods.iter().any(|m| m.name.as_str() == "new" && m.receiver == MethodReceiver::Class);
+            let own_new = |c: &LibraryClass| c.methods().any(|m| m.name.as_str() == "new" && m.receiver == MethodReceiver::Class);
             let mut chain = Some(class);
             let mut steps = 0;
             let mut defines_new = false;
@@ -20244,7 +20367,7 @@ fn walk_load_time_callee_paths(
             while let Some(c) = chain.filter(|_| steps < 32) {
                 if own_new(c) {
                     defines_new = true;
-                    new_supers = c.methods.iter().any(|m| m.name.as_str() == "new" && m.receiver == MethodReceiver::Class && contains_super(&m.body));
+                    new_supers = c.methods().any(|m| m.name.as_str() == "new" && m.receiver == MethodReceiver::Class && contains_super(&m.body));
                     break;
                 }
                 steps += 1;
@@ -20319,8 +20442,8 @@ fn reach_called_gems(app: &App, lc: &LibraryClass, e: &Expr, classes: ClassScope
 /// The source gem a class was compiled from (`tzinfo-2.0.6`), by its file's path under `source_gems/`.
 fn source_gem_dir(app: &App, c: &LibraryClass) -> Option<String> {
     let file = std::iter::once(c.parent_span.file)
-        .chain(c.constants.iter().map(|(_, value)| value.span.file))
-        .chain(c.methods.iter().map(|m| m.body.span.file))
+        .chain(c.constants().map(|(_, value)| value.span.file))
+        .chain(c.methods().map(|m| m.body.span.file))
         .find(|file| file.0 != 0)?;
     let path = app.source_path(file)?;
     let (_, rest) = path.split_once("source_gems/")?;
@@ -20423,7 +20546,7 @@ fn walk_load_time_method(
     let mut given = given;
     let mut supplied = supplied;
     while let Some(c) = owner {
-        let defs: Vec<&MethodDef> = c.methods.iter().filter(|m| m.name.as_str() == called && m.receiver == on).collect();
+        let defs: Vec<&MethodDef> = c.methods().filter(|m| m.load_time_name() == called && m.receiver == on).collect();
         if !defs.is_empty() {
             // The receiver's class too: an inherited method's receiverless calls reach each receiver's overrides.
             // (and the count it is given, fewer arguments running more defaults, and the depth left: a shallower visit
@@ -20643,7 +20766,7 @@ pub(crate) fn apply_boolean_lowering(lcs: &mut [LibraryClass], app: &App) {
         let Some(lc) = lcs.iter_mut().find(|lc| lc.name == model.name) else {
             continue;
         };
-        for m in &mut lc.methods {
+        for m in lc.methods_mut() {
             if m.receiver != MethodReceiver::Instance {
                 continue;
             }
@@ -20744,7 +20867,7 @@ pub(crate) fn apply_typed_writer_cast_lowering(lcs: &mut [LibraryClass], app: &A
                     continue;
                 }
                 let cast = match ty.as_str() {
-                    "string" => "cast_string",
+                    "string" | "text" => "cast_string",
                     "integer" => "cast_integer",
                     "float" => "cast_float",
                     "decimal" => "cast_decimal",
@@ -20766,7 +20889,7 @@ pub(crate) fn apply_typed_writer_cast_lowering(lcs: &mut [LibraryClass], app: &A
         // The columns a `numericality:` validation checks: their writer
         // keeps what the user assigned, and the check reads it.
         let mut checked: BTreeSet<Symbol> = BTreeSet::new();
-        for m in &lc.methods {
+        for m in lc.methods() {
             collect_numericality_checks(&m.body, &mut checked);
         }
         // Columns only: an ActiveModel attribute has no `_before_type_cast`,
@@ -20784,7 +20907,7 @@ pub(crate) fn apply_typed_writer_cast_lowering(lcs: &mut [LibraryClass], app: &A
                 && m.name.as_str().strip_suffix('=').is_some_and(|c| held.iter().any(|h| h.as_str() == c))
         };
         let mut cast_cols: BTreeSet<Symbol> = BTreeSet::new();
-        for m in &mut lc.methods {
+        for m in lc.methods_mut() {
             if m.receiver == MethodReceiver::Instance {
                 cast_stored_defaults(&mut m.body, &casts);
                 if m.name.as_str() == "initialize" && !held.is_empty() {
@@ -20794,8 +20917,9 @@ pub(crate) fn apply_typed_writer_cast_lowering(lcs: &mut [LibraryClass], app: &A
             // Not an app's method of such a name: `self.score = text.to_i` there casts by hand.
             if !checked.is_empty()
                 && m.name_span.is_synthetic()
-                && (m.name.as_str() == "assign_attribute"
+                && (matches!(m.name.as_str(), "assign_attribute" | "_assign_mass_attribute" | "update" | "update!")
                     || m.name.as_str().starts_with("from_params")
+                    || (m.name.as_str().starts_with("from_") && m.name.as_str().ends_with("_params"))
                     || m.name.as_str().starts_with("update_from_")
                     || m.name.as_str().starts_with("assign_from_"))
             {
@@ -20857,7 +20981,7 @@ pub(crate) fn apply_typed_writer_cast_lowering(lcs: &mut [LibraryClass], app: &A
             }
         }
         // Not only the body that casts: a clone-shared writer keeps its public `<col>=` as a wrapper around it.
-        for m in lc.methods.iter_mut().filter(|m| m.receiver == MethodReceiver::Instance) {
+        for m in lc.methods_mut().filter(|m| m.receiver == MethodReceiver::Instance) {
             if m.name.as_str().strip_suffix('=').is_some_and(|c| cast_cols.contains(&Symbol::from(c))) {
                 widen_cast_writer_signature(m);
             }
@@ -20877,30 +21001,30 @@ fn cast_to_scale(e: &mut Expr, scale: i64) {
     }
 }
 
-/// Not in the shared lowering: a strict target's writer takes no String. Nor for a `t.time` column, whose String Rails reads on 2000-01-01.
+/// Not in the shared lowering: a strict target's writer takes no String.
 fn apply_datetime_text_cast_lowering(lcs: &mut [LibraryClass], app: &App) {
     for model in &app.models {
         let Some(table) = app.schema.tables.get(&model.table.0) else { continue };
-        let columns: BTreeSet<Symbol> = table
+        let columns: BTreeMap<Symbol, &'static str> = table
             .columns
             .iter()
-            .filter(|c| matches!(c.col_type, crate::schema::ColumnType::DateTime) && !c.array)
-            .map(|c| c.name.clone())
+            .filter(|c| matches!(c.col_type, crate::schema::ColumnType::DateTime | crate::schema::ColumnType::Clock) && !c.array)
+            .map(|c| (c.name.clone(), if c.col_type == crate::schema::ColumnType::Clock { "format_db_clock" } else { "cast_db_time" }))
             .collect();
         if columns.is_empty() {
             continue;
         }
         let Some(lc) = lcs.iter_mut().find(|lc| lc.name == model.name) else { continue };
-        for m in &mut lc.methods {
+        for m in lc.methods_mut() {
             let params = m.name_span.is_synthetic() && matches!(m.params.as_slice(), [p] if p.name.as_str() == "p");
             cast_datetime_text(&mut m.body, &columns, params);
         }
     }
 }
 
-fn cast_datetime_text(e: &mut Expr, columns: &BTreeSet<Symbol>, params: bool) {
+fn cast_datetime_text(e: &mut Expr, columns: &BTreeMap<Symbol, &'static str>, params: bool) {
     e.node.for_each_child_mut(&mut |c| cast_datetime_text(c, columns, params));
-    let column = |name: &str| name.strip_suffix("_raw").map(Symbol::from).filter(|c| columns.contains(c));
+    let column = |name: &str| name.strip_suffix("_raw").map(Symbol::from).filter(|c| columns.contains_key(c));
     let (column, value) = match &mut *e.node {
         ExprNode::Assign { target: LValue::Attr { name, .. } | LValue::Ivar { name }, value } => (column(name.as_str()), value),
         ExprNode::Send { recv: Some(_), method, args, .. } if args.len() == 1 => {
@@ -20926,7 +21050,7 @@ fn cast_datetime_text(e: &mut Expr, columns: &BTreeSet<Symbol>, params: bool) {
         let text = std::mem::replace(value, sp_expr(ExprNode::Lit { value: Literal::Nil }));
         *value = sp_expr(ExprNode::Send {
             recv: Some(sp_expr(ExprNode::Const { path: vec![Symbol::from("ActiveSupport")] })),
-            method: Symbol::from("cast_db_time"),
+            method: Symbol::from(columns[&column]),
             args: vec![text],
             block: None,
             parenthesized: true,
@@ -20967,6 +21091,29 @@ fn rewrite_held_init_setters(
     }
 }
 
+fn unwrap_numericality_cast(rhs: &Expr) -> Option<Expr> {
+    match &*rhs.node {
+        ExprNode::Send { recv: Some(inner), method, args, block: None, .. }
+            if args.is_empty() && matches!(method.as_str(), "to_i" | "to_f") =>
+        {
+            Some(inner.clone())
+        }
+        ExprNode::Send { recv: Some(r), method, args, block: None, .. }
+            if args.len() == 1
+                && matches!(
+                    method.as_str(),
+                    "cast_integer" | "cast_bigint" | "cast_float" | "cast_decimal"
+                )
+                && matches!(&*r.node, ExprNode::Const { path } if path.len() == 1 && path[0].as_str() == "ActiveSupport") =>
+        {
+            Some(args[0].clone())
+        }
+        // `update`'s, of the untyped value it was given.
+        ExprNode::Cast { value, .. } => Some(value.clone()),
+        _ => None,
+    }
+}
+
 /// Preserve raw form/attribute inputs for columns validated with `numericality:`
 /// by stripping premature `.to_i`/`.to_f` and `ActiveSupport.cast_integer`/
 /// `cast_bigint`/`cast_float`/`cast_decimal` casts on calls to `<col>=` (the
@@ -20987,26 +21134,24 @@ fn preserve_raw_numericality_assigns(e: &mut Expr, checked: &BTreeSet<Symbol>) {
     if !checked.contains(&Symbol::from(col_name.as_str())) {
         return;
     }
-    let unwrapped = match &*rhs.node {
-        ExprNode::Send { recv: Some(inner), method, args, block: None, .. }
-            if args.is_empty() && matches!(method.as_str(), "to_i" | "to_f") =>
-        {
-            Some(inner.clone())
-        }
-        ExprNode::Send { recv: Some(r), method, args, block: None, .. }
-            if args.len() == 1
-                && matches!(
-                    method.as_str(),
-                    "cast_integer" | "cast_bigint" | "cast_float" | "cast_decimal"
-                )
-                && matches!(&*r.node, ExprNode::Const { path } if path.len() == 1 && path[0].as_str() == "ActiveSupport") =>
-        {
-            Some(args[0].clone())
-        }
-        _ => None,
-    };
-    if let Some(inner) = unwrapped {
+    if let Some(inner) = unwrap_numericality_cast(rhs) {
         *rhs = inner;
+        return;
+    }
+    // Nullable integer/float params lower to
+    // `p.col.strip.empty? ? nil : p.col.to_i` (or `.to_f`). Unwrap the non-nil
+    // branch so the writer keeps the raw input in `@<col>_before_type_cast`
+    // while blank strings still assign `nil` for `allow_nil: true`.
+    if let ExprNode::If { then_branch, else_branch, .. } = &mut *rhs.node {
+        if matches!(&*then_branch.node, ExprNode::Lit { value: Literal::Nil })
+            && let Some(inner) = unwrap_numericality_cast(else_branch)
+        {
+            *else_branch = inner;
+        } else if matches!(&*else_branch.node, ExprNode::Lit { value: Literal::Nil })
+            && let Some(inner) = unwrap_numericality_cast(then_branch)
+        {
+            *then_branch = inner;
+        }
     }
 }
 
@@ -21114,13 +21259,13 @@ fn apply_string_keyed_attrs_lowering(lcs: &mut [LibraryClass], app: &App) {
         let Some(lc) = lcs.iter_mut().find(|lc| lc.name == model.name) else { continue };
         // Not `initialize` alone: `update(attrs)` reads the same Symbol keys (Devise's `update_with_password(params)`).
         // Only the generated `update`: one the model writes takes its arguments as it reads them.
-        for init in lc.methods.iter_mut().filter(|m| m.receiver == MethodReceiver::Instance && (m.name.as_str() == "initialize" || (matches!(m.name.as_str(), "update" | "update!") && m.name_span.is_synthetic()))) {
+        for init in lc.methods_mut().filter(|m| m.receiver == MethodReceiver::Instance && (m.name.as_str() == "initialize" || (matches!(m.name.as_str(), "update" | "update!") && m.name_span.is_synthetic()))) {
         if init.params.first().is_none_or(|p| p.name.as_str() != "attrs") {
             continue;
         }
         // Not a runtime helper: a tree that loads its models without the boot (a framework test) has none, and this
         // reads nothing of a typed params object, nor allocates for the empty Hash a bare record is built from.
-        // `attrs = attrs.to_h { |k, v| [k.to_s.to_sym, v] } if attrs.is_a?(Hash) && attrs.any? { |k, _| k.is_a?(String) }`
+        // `attrs = attrs.to_a.reverse.uniq { |k, _| k.to_s }.reverse.to_h { |k, v| [k.to_s.to_sym, v] } if attrs.is_a?(Hash) && attrs.any? { |k, _| k.is_a?(String) }`
         let string_key = send(var("k"), "is_a?", vec![sp_expr(ExprNode::Const { path: vec![Symbol::from("String")] })], None);
         let cond = sp_expr(ExprNode::BoolOp {
             op: crate::expr::BoolOpKind::And,
@@ -21132,7 +21277,12 @@ fn apply_string_keyed_attrs_lowering(lcs: &mut [LibraryClass], app: &App) {
             elements: vec![send(send(var("k"), "to_s", Vec::new(), None), "to_sym", Vec::new(), None), var("v")],
             style: Default::default(),
         });
-        let symbolized = send(var("attrs"), "to_h", Vec::new(), Some(block(&["k", "v"], pair)));
+        // Of a name given both as a String and as a Symbol the last stands, in its own place: `new` may assign in turn.
+        let key_text = || send(var("k"), "to_s", Vec::new(), None);
+        let last_of_each = ["reverse", "uniq", "reverse"].into_iter().fold(send(var("attrs"), "to_a", Vec::new(), None), |pairs, method| {
+            send(pairs, method, Vec::new(), (method == "uniq").then(|| block(&["k", "_"], key_text())))
+        });
+        let symbolized = send(last_of_each, "to_h", Vec::new(), Some(block(&["k", "v"], pair)));
         let assign = sp_expr(ExprNode::Assign { target: crate::expr::LValue::Var { id: crate::ident::VarId(0), name: Symbol::from("attrs") }, value: symbolized });
         let guarded = sp_expr(ExprNode::If { cond, then_branch: assign, else_branch: sp_expr(ExprNode::Lit { value: Literal::Nil }) });
         let body = std::mem::replace(&mut init.body, sp_expr(ExprNode::Lit { value: Literal::Nil }));
@@ -21160,7 +21310,7 @@ fn apply_dynamic_human_attribute_name(lcs: &mut [LibraryClass], app: &App) {
             continue;
         }
         let Some(lc) = lcs.iter_mut().find(|lc| lc.name == model.name) else { continue };
-        if lc.methods.iter().any(|m| m.receiver == MethodReceiver::Class && m.name.as_str() == "human_attribute_name")
+        if lc.methods().any(|m| m.receiver == MethodReceiver::Class && m.name.as_str() == "human_attribute_name")
             || index.class_method(&model.name, "human_attribute_name")
         {
             continue;
@@ -21187,7 +21337,7 @@ fn apply_dynamic_human_attribute_name(lcs: &mut [LibraryClass], app: &App) {
             m.receiver = MethodReceiver::Class;
             m.enclosing_class = Some(model.name.0.clone());
         }
-        lc.methods.extend(methods);
+        lc.add_methods(methods);
     }
 }
 
@@ -21211,7 +21361,7 @@ fn apply_enum_raw_input_lowering(lcs: &mut [LibraryClass], app: &App) {
         let Some(lc) = lcs.iter_mut().find(|lc| lc.name == model.name) else {
             continue;
         };
-        for m in lc.methods.iter_mut().filter(|m| m.receiver == MethodReceiver::Instance) {
+        for m in lc.methods_mut().filter(|m| m.receiver == MethodReceiver::Instance) {
             let defaults = (m.name.as_str() == "initialize").then_some(model);
             remember_enum_input(&mut m.body, &columns, defaults);
             // A loaded record's load writer, as well as saving and reloading.
@@ -21227,7 +21377,7 @@ fn apply_enum_raw_input_lowering(lcs: &mut [LibraryClass], app: &App) {
             }
         }
         for column in &columns {
-            let Some(reader) = lc.methods.iter().find(|m| m.receiver == MethodReceiver::Instance && m.name == *column) else {
+            let Some(reader) = lc.methods().find(|m| m.receiver == MethodReceiver::Instance && m.name == *column) else {
                 continue;
             };
             let mut raw_reader = reader.clone();
@@ -21246,7 +21396,7 @@ fn apply_enum_raw_input_lowering(lcs: &mut [LibraryClass], app: &App) {
                 then_branch: ivar(column.clone()),
                 else_branch: ivar(raw_ivar(column)),
             });
-            lc.methods.push(raw_reader);
+            lc.add_method(raw_reader);
         }
     }
 }
@@ -21442,7 +21592,7 @@ pub(crate) fn parse_untyped_numericality_input(lcs: &mut [LibraryClass], app: &A
         let Some(lc) = lcs.iter_mut().find(|lc| lc.name == model.name) else {
             continue;
         };
-        for method in &mut lc.methods {
+        for method in lc.methods_mut() {
             read_parsed_in_numericality_checks(&mut method.body, &untyped);
         }
     }
@@ -21485,6 +21635,7 @@ fn read_raw_in_numericality_checks(e: &mut Expr, checked: &BTreeSet<Symbol>) {
 }
 
 fn replace_ivar_reads(e: &mut Expr, col: &Symbol, with: &Expr) {
+    crate::lower::model_to_library::validations::whole_bound(e, col);
     if matches!(&*e.node, ExprNode::Ivar { name } if name == col) {
         *e = with.clone();
         return;
@@ -21664,7 +21815,7 @@ pub(crate) fn apply_missing_join_lowering(lcs: &mut [LibraryClass], app: &App) {
         }
     }
     for lc in lcs.iter_mut() {
-        if lc.methods.iter().any(|m| m.name.as_str() == "_missing_join" && m.receiver == MethodReceiver::Class) {
+        if lc.methods().any(|m| m.name.as_str() == "_missing_join" && m.receiver == MethodReceiver::Class) {
             continue;
         }
         let mut merged: std::collections::BTreeMap<&str, (&str, &str)> = std::collections::BTreeMap::new();
@@ -21709,7 +21860,7 @@ pub(crate) fn apply_missing_join_lowering(lcs: &mut [LibraryClass], app: &App) {
         let parsed = crate::runtime_src::parse_methods(&src).unwrap_or_else(|e| {
             panic!("apply_missing_join_lowering: generated source failed to parse: {e}\n{src}")
         });
-        lc.methods.extend(parsed);
+        lc.add_methods(parsed);
     }
 }
 
@@ -21738,7 +21889,7 @@ pub(crate) fn apply_preload_lowering(lcs: &mut [LibraryClass], app: &App) {
         for assoc in model.associations() {
             let Association::BelongsTo { name, .. } = assoc else { continue };
             let reader = stored_reader(lc, name);
-            let Some(m) = lc.methods.iter_mut().find(|m| {
+            let Some(m) = lc.methods_mut().find(|m| {
                 m.name == reader && m.receiver == MethodReceiver::Instance
             }) else {
                 continue;
@@ -21758,13 +21909,13 @@ pub(crate) fn apply_preload_lowering(lcs: &mut [LibraryClass], app: &App) {
             panic!("apply_preload_lowering: generated source failed to parse: {e}\n{src}")
         });
         for mut m in methods {
-            if lc.methods.iter().any(|existing| {
+            if lc.methods().any(|existing| {
                 existing.name == m.name && existing.receiver == m.receiver
             }) {
                 continue; // user-defined names win
             }
             m.enclosing_class = Some(lc.name.0.clone());
-            lc.methods.push(m);
+            lc.add_method(m);
         }
     }
 }
@@ -21805,7 +21956,7 @@ pub(crate) fn apply_join_tail_lowering(lcs: &mut [LibraryClass], app: &App) {
     }
     for lc in lcs.iter_mut() {
         let Some(entries) = by_model.get_mut(lc.name.0.as_str()) else { continue };
-        if lc.methods.iter().any(|m| m.name.as_str() == "_join_tail" && m.receiver == MethodReceiver::Class) {
+        if lc.methods().any(|m| m.name.as_str() == "_join_tail" && m.receiver == MethodReceiver::Class) {
             continue;
         }
         entries.sort_by_key(|(assoc, _)| *assoc);
@@ -21831,7 +21982,7 @@ pub(crate) fn apply_join_tail_lowering(lcs: &mut [LibraryClass], app: &App) {
         });
         for mut m in methods {
             m.enclosing_class = Some(lc.name.0.clone());
-            lc.methods.push(m);
+            lc.add_method(m);
         }
     }
 }
@@ -21883,7 +22034,7 @@ fn app_mentions_includes(app: &App) -> bool {
             ControllerBodyItem::Action { action, .. } => in_expr(&action.body),
             _ => false,
         })
-    }) || app.library_classes.iter().any(|lc| lc.methods.iter().any(|m| in_expr(&m.body)))
+    }) || app.library_classes.iter().any(|lc| lc.methods().any(|m| in_expr(&m.body)))
         || app.models.iter().any(|m| {
             m.body.iter().any(|item| match item {
                 ModelBodyItem::Scope { scope, .. } => in_expr(&scope.body),
@@ -21895,7 +22046,7 @@ fn app_mentions_includes(app: &App) -> bool {
             tm.setup.as_ref().is_some_and(in_expr)
                 || tm.tests.iter().any(|t| in_expr(&t.body))
                 || tm.helpers.iter().any(|m| in_expr(&m.body))
-                || tm.inner_classes.iter().any(|lc| lc.methods.iter().any(|m| in_expr(&m.body)))
+                || tm.inner_classes.iter().any(|lc| lc.methods().any(|m| in_expr(&m.body)))
         })
 }
 
@@ -22501,8 +22652,7 @@ fn scoped_has_many_batch_expr(
     owner_key: &Symbol,
 ) -> Option<String> {
     let reader = lc
-        .methods
-        .iter()
+        .methods()
         .find(|m| m.receiver == MethodReceiver::Instance && m.name == *assoc_name)?;
     let cache_ivar = Symbol::from(format!("{}_cache", assoc_name.as_str()));
     let mut query = match &*reader.body.node {
@@ -23621,7 +23771,7 @@ pub(crate) fn apply_raw_helper_monomorphization(lcs: &mut [LibraryClass], app: &
     // Definition side: synthesize the `_raw` clone next to the original.
     for lc in lcs.iter_mut() {
         let mut synthesized: Vec<crate::dialect::MethodDef> = Vec::new();
-        for m in &lc.methods {
+        for m in lc.methods() {
             for (name, idx) in &sites {
                 if &m.name != name {
                     continue;
@@ -23634,11 +23784,11 @@ pub(crate) fn apply_raw_helper_monomorphization(lcs: &mut [LibraryClass], app: &
                 synthesized.push(clone);
             }
         }
-        lc.methods.extend(synthesized);
+        lc.add_methods(synthesized);
     }
     // Call side: `M.helper(raw(x), …)` → `M.helper_raw(x, …)`.
     for lc in lcs.iter_mut() {
-        for m in &mut lc.methods {
+        for m in lc.methods_mut() {
             rewrite_raw_helper_calls(&mut m.body, &sites);
         }
     }
@@ -23997,14 +24147,9 @@ fn contains_super(expr: &Expr) -> bool {
 }
 
 /// A class-body write a source-ordered body places where the source has it:
-/// a written `@ivar` or `@@cvar` assignment, not a synthesized seed.
+/// a written statement that touches an `@ivar` or `@@cvar`, not a synthesized seed.
 fn source_ordered_initializer(init: &Expr) -> bool {
-    !init.span.is_synthetic()
-        && match &*init.node {
-            ExprNode::Assign { target: LValue::Ivar { .. }, .. } | ExprNode::OpAssign { target: LValue::Ivar { .. }, .. } => true,
-            ExprNode::Assign { target: LValue::Var { name, .. }, .. } => name.as_str().starts_with("@@"),
-            _ => false,
-        }
+    !init.span.is_synthetic() && crate::lower::model_to_library::touches_class_state(init, true)
 }
 
 #[cfg(test)]

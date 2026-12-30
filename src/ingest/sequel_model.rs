@@ -104,6 +104,7 @@ pub fn ingest_sequel_model(
         shares_attributes_with_clones: false,
         imported_by_gem: false,
         commit_callbacks_reversed: false,
+        suppressed_broadcasts: Vec::new(),
         singleton_coders: Vec::new(),
         sti_subclass_names: Vec::new(),
         mixin_sends: Vec::new(),
@@ -259,6 +260,7 @@ fn parse_sequel_association(
                 // Sequel has no association-extension block — its
                 // `one_to_many` takes a dataset block, a different thing.
                 extension: Vec::new(),
+                callbacks: Vec::new(),
                 primary_key: None,
                 inverse_of: None,
             }

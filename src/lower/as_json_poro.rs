@@ -91,7 +91,7 @@ pub fn rooted_resources(app: &App, target: crate::build_target::BuildTarget) -> 
     app.library_classes
         .iter()
         .filter(|c| matches!(c.origin, Some(crate::dialect::LibraryClassOrigin::ActiveModelSerializer { .. })))
-        .filter_map(|c| c.methods.iter().find(|m| m.name.as_str() == ROOTED_HASH))
+        .filter_map(|c| c.methods().find(|m| m.name.as_str() == ROOTED_HASH))
         .map(|m| {
             crate::diagnostic::Diagnostic::unsupported(
                 m.name_span,
@@ -108,8 +108,8 @@ pub fn encoded_resources(app: &App, target: crate::build_target::BuildTarget) ->
     app.library_classes
         .iter()
         .filter(|c| matches!(c.origin, Some(crate::dialect::LibraryClassOrigin::ActiveModelSerializer { .. })))
-        .filter(|c| !c.methods.iter().any(|m| m.name.as_str() == WRITER_METHOD))
-        .filter_map(|c| c.methods.iter().find(|m| m.name.as_str() == AMS_JSON))
+        .filter(|c| !c.methods().any(|m| m.name.as_str() == WRITER_METHOD))
+        .filter_map(|c| c.methods().find(|m| m.name.as_str() == AMS_JSON))
         .map(|m| {
             crate::diagnostic::Diagnostic::unsupported(
                 m.name_span,
@@ -127,7 +127,7 @@ pub(crate) const ROOTED_HASH: &str = "amsresource_rooted_hash";
 pub(crate) const AMS_JSON: &str = "amsresource_json";
 pub(crate) const ROOTED_JSON: &str = "amsresource_rooted_json";
 
-pub fn apply_as_json_synthesis(app: &mut App, registry: &HashMap<ClassId, ClassInfo>) {
+pub fn apply_as_json_synthesis(app: &mut App, registry: &HashMap<ClassId, ClassInfo>, runtime_encoder: bool) {
     let wanted = json_rendered_classes(app);
     // BOTH homes. A tableless class under `app/models/` — which is what
     // campfire's `Opengraph::Metadata` is — rides in `app.models`, not
@@ -218,17 +218,17 @@ pub fn apply_as_json_synthesis(app: &mut App, registry: &HashMap<ClassId, ClassI
         if !wanted.contains(&lc.name) {
             continue;
         }
-        if lc.methods.iter().any(|m| m.name.as_str() == "as_json") {
+        if lc.methods().any(|m| m.name.as_str() == "as_json") {
             continue;
         }
         // A library class DOES already carry its readers: ingest lowers
         // `attr_reader :x` to a `MethodDef` there.
-        let readers = attribute_readers(&lc.methods);
+        let readers = attribute_readers(lc.methods());
         if readers.is_empty() {
             continue;
         }
-        lc.methods.push(as_json_method(&lc.name, &readers));
-        lc.methods.push(as_json_str_method(&lc.name, &readers));
+        lc.add_method(as_json_method(&lc.name, &readers));
+        lc.add_method(as_json_str_method(&lc.name, &readers));
         written.insert(lc.name.clone());
     }
     // `render json: record.as_json(k: v)`: the model's own `as_json` specialized to the keys the call passes, once its
@@ -258,6 +258,12 @@ pub fn apply_as_json_synthesis(app: &mut App, registry: &HashMap<ClassId, ClassI
         }
     }
     let plain = plain_records(app);
+    let tabled: HashSet<ClassId> = app
+        .models
+        .iter()
+        .filter(|m| runtime_encoder && app.schema.tables.contains_key(&m.table.0))
+        .map(|m| m.name.clone())
+        .collect();
     let representers = settle_representable_writers(app, registry);
     let serializers = settle_ams_writers(app, registry);
     // Runs even when no class was given a PORO writer: a representer
@@ -269,12 +275,72 @@ pub fn apply_as_json_synthesis(app: &mut App, registry: &HashMap<ClassId, ClassI
                     .or_else(|| rewrite_render_json_methods(e, &plain))
                     .or_else(|| rewrite_render_json_representer(e, &representers))
                     .or_else(|| rewrite_render_json_serializer(e, &serializers))
+                    .or_else(|| rewrite_render_json_unwritten(e, &tabled))
             });
         }
     }
     super::for_each_hook_body(app, &mut |body| rewrite_to_json(body, &written, &variants, &plain));
     for view in &mut app.views {
         rewrite_to_json(&mut view.body, &written, &variants, &plain);
+    }
+    let own = classes_with_own_as_json(app);
+    if !own.is_empty() {
+        super::for_each_hook_body(app, &mut |body| encode_through_as_json(body, &own));
+        for view in &mut app.views {
+            encode_through_as_json(&mut view.body, &own);
+        }
+    }
+}
+
+/// The classes no table backs that answer their own `as_json`, or an ancestor's, and no `to_json` of the app's.
+fn classes_with_own_as_json(app: &App) -> HashSet<ClassId> {
+    let mut parents: HashMap<ClassId, Option<ClassId>> = HashMap::default();
+    let mut defines: HashMap<ClassId, (bool, bool)> = HashMap::default();
+    let mut add = |id: &ClassId, parent: Option<ClassId>, names: Vec<&str>| {
+        parents.insert(id.clone(), parent);
+        defines.insert(id.clone(), (names.contains(&"as_json"), names.contains(&"to_json")));
+    };
+    let instance = |m: &MethodDef| m.receiver == MethodReceiver::Instance;
+    for c in app.library_classes.iter().filter(|c| !c.is_module) {
+        let mixed_in = app.library_classes.iter().filter(|module| module.is_module && c.includes().any(|id| *id == module.name));
+        let methods = c.methods().chain(mixed_in.flat_map(|module| module.methods()));
+        add(&c.name, c.parent.clone(), methods.filter(|m| instance(m)).map(|m| m.name.as_str()).collect());
+    }
+    for m in app.models.iter().filter(|m| !app.schema.tables.contains_key(&m.table.0)) {
+        add(&m.name, m.parent.clone(), m.methods().filter(|m| instance(m)).map(|m| m.name.as_str()).collect());
+    }
+    parents
+        .keys()
+        .filter(|id| {
+            let mut at = Some((*id).clone());
+            let mut answers = false;
+            // Bounded: a parent chain written in a circle has no end.
+            for _ in 0..32 {
+                let Some(id) = at else { break };
+                match defines.get(&id) {
+                    // An inherited `to_json` too, above the class whose `as_json` it is.
+                    Some((_, true)) => return false,
+                    Some((as_json, false)) => answers |= as_json,
+                    None => break,
+                }
+                at = parents.get(&id).cloned().flatten();
+            }
+            answers
+        })
+        .cloned()
+        .collect()
+}
+
+/// `shape.to_json`: Ruby's `Object#to_json` is the `to_s`, quoted, where Rails' writes what `as_json` answers.
+fn encode_through_as_json(e: &mut Expr, own: &HashSet<ClassId>) {
+    e.node.for_each_child_mut(&mut |c| encode_through_as_json(c, own));
+    let ExprNode::Send { recv: Some(r), method, args, block: None, .. } = &mut *e.node else { return };
+    if method.as_str() == "to_json"
+        && args.is_empty()
+        && matches!(r.ty.as_ref(), Some(Ty::Class { id, .. }) if own.contains(id))
+    {
+        let value = std::mem::replace(r, Expr::new(e.span, ExprNode::SelfRef));
+        *e = super::to_json::encoded(value);
     }
 }
 
@@ -387,7 +453,7 @@ fn held_and(name: &str, value: Expr, ty: Ty, then: impl FnOnce(Expr) -> Expr) ->
 fn plain_records(app: &App) -> HashSet<ClassId> {
     let defines = |m: &MethodDef| m.name.as_str() == "as_json";
     // Not by each model's ancestors: a module that writes one may reach it through another module.
-    if app.library_classes.iter().any(|lc| lc.is_module && lc.methods.iter().any(defines)) {
+    if app.library_classes.iter().any(|lc| lc.is_module && lc.methods().any(defines)) {
         return HashSet::default();
     }
     let own = |model: &crate::dialect::Model| model.body.iter().any(|item| matches!(item, ModelBodyItem::Method { method, .. } if defines(method)));
@@ -398,6 +464,34 @@ fn plain_records(app: &App) -> HashSet<ClassId> {
         .filter(|m| app.schema.tables.contains_key(&m.table.0) && !ancestors(*m).any(own))
         .map(|m| m.name.clone())
         .collect()
+}
+
+/// `render json: <record or records>` of a model given no writer → `render plain: ActionController::JsonRender.encode(…)`.
+// Not left as `json:`: a `respond_to` arm keeps only a text that is already written.
+fn rewrite_render_json_unwritten(e: &Expr, tabled: &HashSet<ClassId>) -> Option<Expr> {
+    let ExprNode::Send { recv: None, method, args, .. } = &*e.node else { return None };
+    let [arg] = args.as_slice() else { return None };
+    let ExprNode::Hash { entries, kwargs: true } = &*arg.node else { return None };
+    // Not with `only:`, `include:` or a `callback:`: the encoder is handed the record alone.
+    if method.as_str() != "render" || !entries.iter().all(|(k, _)| RENDER_OWN_OPTIONS.iter().any(|name| is_sym(k, name))) {
+        return None;
+    }
+    let value = entries.iter().find_map(|(k, v)| is_sym(k, "json").then_some(v))?;
+    let given = match value.ty.as_ref()? {
+        Ty::Union { variants } => {
+            let mut present = variants.iter().filter(|v| !matches!(v, Ty::Nil));
+            let one = present.next()?;
+            if present.next().is_some() {
+                return None;
+            }
+            one
+        }
+        ty => ty,
+    };
+    rendered_class(given).filter(|(id, _)| tabled.contains(*id))?;
+    // The controller's own setting, as `rewrites::json_render_encode` reads it outside an arm.
+    let escape = Expr::new(value.span, ExprNode::Send { recv: None, method: Symbol::from("json_render_escape"), args: vec![], block: None, parenthesized: true });
+    Some(with_plain_text(e, runtime_encoded(value.clone(), with_ty(escape, Ty::Bool))))
 }
 
 /// `render json: record, methods: [:a]` of a `plain` model → `render json: record.as_json(…).merge("a" => record.a)`.
@@ -541,7 +635,7 @@ fn settle_representable_writers(
                     Some(Ty::Fn(fn_ty)) => Some((*fn_ty.ret).clone()),
                     _ => None,
                 })
-                .or_else(|| lc.methods.iter().find(|m| m.name.as_str() == reader).and_then(|m| m.body.ty.clone()));
+                .or_else(|| lc.methods().find(|m| m.name.as_str() == reader).and_then(|m| m.body.ty.clone()));
             let Some(ty) = ty else {
                 ok = false;
                 break;
@@ -579,12 +673,12 @@ fn settle_representable_writers(
             continue;
         }
         if !valid.contains(&lc.name) {
-            lc.methods.retain(|m| m.name.as_str() != WRITER_METHOD);
+            lc.retain_methods(|m| m.name.as_str() != WRITER_METHOD);
             continue;
         }
         let Some(names) = renames.get(&lc.name) else { continue };
         let locals: HashSet<String> = names.iter().map(|n| format!("j_{}", n.as_str())).collect();
-        for m in lc.methods.iter_mut().filter(|m| m.name.as_str() == WRITER_METHOD) {
+        for m in lc.methods_mut().filter(|m| m.name.as_str() == WRITER_METHOD) {
             replace_in(&mut m.body, &mut |e| {
                 let ExprNode::Send { recv: Some(r), method, args, block, parenthesized } = &*e.node else {
                     return None;
@@ -701,7 +795,7 @@ fn settle_ams_writers(app: &mut App, registry: &HashMap<ClassId, ClassInfo>) -> 
         let mut rewrites = Vec::new();
         for field in fields {
             let reader = format!("ams_{}", field.as_str());
-            let body = lc.methods.iter().find(|m| m.name.as_str() == reader).map(|m| &m.body);
+            let body = lc.methods().find(|m| m.name.as_str() == reader).map(|m| &m.body);
             // `object.<col>` of a temporal column.
             let temporal = body.and_then(|b| match &*b.node {
                 ExprNode::Send { recv: Some(r), method, args, .. } if args.is_empty() => match (&*r.node, r.ty.as_ref()) {
@@ -710,6 +804,7 @@ fn settle_ams_writers(app: &mut App, registry: &HashMap<ClassId, ClassInfo>) -> 
                             Some(crate::schema::ColumnType::DateTime | crate::schema::ColumnType::Time) => {
                                 Some(("time", method.as_str().to_string()))
                             }
+                            Some(crate::schema::ColumnType::Clock) => Some(("clock", method.as_str().to_string())),
                             Some(crate::schema::ColumnType::Date) => Some(("date", method.as_str().to_string())),
                             _ => None,
                         }
@@ -748,15 +843,15 @@ fn settle_ams_writers(app: &mut App, registry: &HashMap<ClassId, ClassInfo>) -> 
     for (name, ok, rewrites) in plans {
         let Some(lc) = app.library_classes.iter_mut().find(|c| c.name == name) else { continue };
         if !ok {
-            lc.methods.retain(|m| m.name.as_str() != WRITER_METHOD);
+            lc.retain_methods(|m| m.name.as_str() != WRITER_METHOD);
             continue;
         }
         valid.insert(name);
-        for m in lc.methods.iter_mut().filter(|m| m.name.as_str() == AMS_JSON) {
+        for m in lc.methods_mut().filter(|m| m.name.as_str() == AMS_JSON) {
             let writer = ExprNode::Send { recv: None, method: Symbol::from(WRITER_METHOD), args: vec![], block: None, parenthesized: false };
             m.body = with_ty(Expr::new(m.body.span, writer), Ty::Str);
         }
-        for m in lc.methods.iter_mut().filter(|m| m.name.as_str() == WRITER_METHOD) {
+        for m in lc.methods_mut().filter(|m| m.name.as_str() == WRITER_METHOD) {
             replace_in(&mut m.body, &mut |e| {
                 let ExprNode::Send { recv: Some(r), method, args, block, parenthesized } = &*e.node else { return None };
                 let is_builder = matches!(&*r.node, ExprNode::Const { path } if path.len() == 1 && path[0].as_str() == "JsonBuilder");
@@ -783,7 +878,7 @@ fn settle_ams_writers(app: &mut App, registry: &HashMap<ClassId, ClassInfo>) -> 
                         } else {
                             let support = Expr::new(span, ExprNode::Const { path: vec![Symbol::from("ActiveSupport")] });
                             with_ty(
-                                Expr::new(span, ExprNode::Send { recv: Some(support), method: Symbol::from("json_time"), args: vec![raw], block: None, parenthesized: true }),
+                                Expr::new(span, ExprNode::Send { recv: Some(support), method: Symbol::from(if kind == "clock" { "json_clock" } else { "json_time" }), args: vec![raw], block: None, parenthesized: true }),
                                 Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() },
                             )
                         };
@@ -896,7 +991,7 @@ fn render_text(text: Expr) -> Expr {
 }
 
 fn with_plain_json(e: &Expr, encoded: Expr) -> Expr {
-    let ExprNode::Send { method, args, block, parenthesized, .. } = &*e.node else {
+    let ExprNode::Send { args, .. } = &*e.node else {
         unreachable!("with_plain_json is handed a render Send")
     };
     let ExprNode::Hash { entries, .. } = &*args[0].node else {
@@ -904,6 +999,17 @@ fn with_plain_json(e: &Expr, encoded: Expr) -> Expr {
     };
     // Not for JSONP: Rails keeps the encoder's escaping inside a callback.
     let encoded = if entries.iter().any(|(k, _)| is_sym(k, "callback")) { encoded } else { render_text(encoded) };
+    with_plain_text(e, encoded)
+}
+
+/// [`with_plain_json`] of a text that already follows the response's escaping.
+fn with_plain_text(e: &Expr, encoded: Expr) -> Expr {
+    let ExprNode::Send { method, args, block, parenthesized, .. } = &*e.node else {
+        unreachable!("with_plain_text is handed a render Send")
+    };
+    let ExprNode::Hash { entries, .. } = &*args[0].node else {
+        unreachable!("with_plain_text is handed render's keyword Hash")
+    };
     let span = encoded.span;
     let sym = |name: &str| {
         with_ty(
@@ -923,7 +1029,7 @@ fn with_plain_json(e: &Expr, encoded: Expr) -> Expr {
         new_entries.push((
             sym("content_type"),
             with_ty(
-                Expr::new(span, ExprNode::Lit { value: Literal::Str { value: "application/json".to_string() } }),
+                Expr::new(span, ExprNode::Lit { value: Literal::Str { value: crate::lower::controller_to_library::rewrites::JSON_RESPONSE_TYPE.to_string() } }),
                 Ty::Str,
             ),
         ));
@@ -1089,30 +1195,20 @@ pub(super) fn collection_text(value: &Expr, id: &ClassId) -> Expr {
 /// `"[" + <v>.map { |item| ActionController::JsonRender.encode(item.as_json, JsonRender.response_escape) }.join(",") + "]"`.
 fn runtime_collection_text(value: &Expr, id: &ClassId) -> Expr {
     collection_text_with(value, id, |item| {
-        let span = item.span;
-        let as_json = with_ty(
-            Expr::new(span, ExprNode::Send { recv: Some(item), method: Symbol::from("as_json"), args: vec![], block: None, parenthesized: true }),
-            Ty::Untyped,
-        );
-        let json_render = || Expr::new(span, ExprNode::Const { path: vec![Symbol::from("ActionController"), Symbol::from("JsonRender")] });
-        let escape = with_ty(
-            Expr::new(span, ExprNode::Send { recv: Some(json_render()), method: Symbol::from("response_escape"), args: vec![], block: None, parenthesized: true }),
-            Ty::Bool,
-        );
-        with_ty(
-            Expr::new(
-                span,
-                ExprNode::Send {
-                    recv: Some(json_render()),
-                    method: Symbol::from("encode"),
-                    args: vec![as_json, escape],
-                    block: None,
-                    parenthesized: true,
-                },
-            ),
-            Ty::Str,
-        )
+        let as_json = ExprNode::Send { recv: Some(item.clone()), method: Symbol::from("as_json"), args: vec![], block: None, parenthesized: true };
+        let escape = json_render_call(item.span, "response_escape", vec![], Ty::Bool);
+        runtime_encoded(with_ty(Expr::new(item.span, as_json), Ty::Untyped), escape)
     })
+}
+
+/// `ActionController::JsonRender.encode(<v>, <escape>)`.
+fn runtime_encoded(value: Expr, escape: Expr) -> Expr {
+    json_render_call(value.span, "encode", vec![value, escape], Ty::Str)
+}
+
+fn json_render_call(span: crate::span::Span, method: &str, args: Vec<Expr>, ty: Ty) -> Expr {
+    let recv = Expr::new(span, ExprNode::Const { path: vec![Symbol::from("ActionController"), Symbol::from("JsonRender")] });
+    with_ty(Expr::new(span, ExprNode::Send { recv: Some(recv), method: Symbol::from(method), args, block: None, parenthesized: true }), ty)
 }
 
 fn collection_text_named(value: &Expr, id: &ClassId, name: &str) -> Expr {
@@ -1358,6 +1454,9 @@ fn pair_encoding(pair: &JsonPair, table: Option<&crate::schema::Table>, info: &C
                 if matches!(c.col_type, crate::schema::ColumnType::DateTime | crate::schema::ColumnType::Time) {
                     return Ok(PairEncoding::ZonedTime);
                 }
+                if c.col_type == crate::schema::ColumnType::Clock {
+                    return Ok(PairEncoding::ClockColumn);
+                }
             }
             let ty = match info.instance_methods.get(name) {
                 Some(Ty::Fn(fn_ty)) => (*fn_ty.ret).clone(),
@@ -1506,7 +1605,7 @@ fn json_rendered_classes(app: &App) -> HashSet<ClassId> {
 /// A computed method is deliberately NOT called — `as_json` must not
 /// run app code that queries or raises just because a response is being
 /// encoded.
-fn attribute_readers(methods: &[MethodDef]) -> Vec<Symbol> {
+fn attribute_readers<'a>(methods: impl Iterator<Item = &'a MethodDef>) -> Vec<Symbol> {
     let mut out = Vec::new();
     for m in methods {
         if m.receiver != MethodReceiver::Instance || !m.params.is_empty() {

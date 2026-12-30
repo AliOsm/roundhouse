@@ -1,29 +1,91 @@
 //! Not left to the runtime's `ViewHelpers`: its `tag` and `simple_format` take other arguments, and it has no `render`.
 
+//!
+//! A bare `simple_format` in a helper goes the same way off CRuby and JRuby, whose runtime answers the call as written.
+
 use crate::app::App;
 use crate::build_target::BuildTarget;
 use crate::diagnostic::Diagnostic;
 use crate::expr::{Expr, ExprNode, Literal};
-use crate::ident::Symbol;
+use crate::ident::{ClassId, Symbol};
 use crate::lower::tag_builder;
 use crate::lower::view_to_library::view_helpers_call;
 
 pub fn apply_view_helper_proxy_lowering(app: &mut App, target: BuildTarget) -> Vec<Diagnostic> {
     let own = app.library_classes.iter().any(|lc| {
         lc.name.0.as_str() == "ActionController::Base"
-            && lc.methods.iter().any(|m| m.name.as_str() == "helpers" && m.receiver == crate::dialect::MethodReceiver::Class)
+            && lc.methods().any(|m| m.name.as_str() == "helpers" && m.receiver == crate::dialect::MethodReceiver::Class)
     });
-    let mut diags = Vec::new();
+    let mut diags = helper_simple_format(app, target);
     if own {
         return diags;
     }
-    let refused = (!matches!(
+    let refused = refused_on(target);
+    super::for_each_hook_body(app, &mut |body| rewrite(body, refused.as_ref(), &mut diags));
+    diags
+}
+
+/// Whether a view calls `name`'s methods: a helper, or a module a helper includes.
+pub(crate) fn answers_a_view(app: &App, name: &ClassId) -> bool {
+    app.helper_modules.contains(name) || app.helper_method_index.values().any(|owner| owner == name)
+}
+
+/// Rails' `simple_format` calls `sanitize` on the view, so the app's own would answer it.
+fn sanitizes_itself(app: &App) -> bool {
+    let name = Symbol::from("sanitize");
+    app.helper_method_index.contains_key(&name) || app.view_visible_controller_methods.contains(&name)
+}
+
+/// Why a helper's bare `simple_format(args)` is not lowered, if it is not.
+pub(crate) fn helper_simple_format_refusal(app: &App, args: &[Expr], span: crate::span::Span) -> Option<&'static str> {
+    if sanitizes_itself(app) {
+        return Some("it sanitizes with the app's own `sanitize`, which is not lowered");
+    }
+    simple_format(args, span).err()
+}
+
+fn helper_simple_format(app: &mut App, target: BuildTarget) -> Vec<Diagnostic> {
+    let name = Symbol::from("simple_format");
+    let mut diags = Vec::new();
+    if app.native_object_extend || app.helper_method_index.contains_key(&name) || app.view_visible_controller_methods.contains(&name) {
+        return diags;
+    }
+    let refused = refused_on(target);
+    let helpers: Vec<ClassId> = app.library_classes.iter().map(|lc| lc.name.clone()).filter(|name| answers_a_view(app, name)).collect();
+    if sanitizes_itself(app) {
+        return diags;
+    }
+    fn walk(expr: &mut Expr, refused: Option<&Symbol>, diags: &mut Vec<Diagnostic>) {
+        expr.node.for_each_child_mut(&mut |child| walk(child, refused, diags));
+        let ExprNode::Send { recv: None, method, args, block: None, .. } = &*expr.node else { return };
+        if method.as_str() != "simple_format" {
+            return;
+        }
+        if refused.is_some() {
+            diags.push(Diagnostic::unsupported(
+                expr.span,
+                refused.cloned(),
+                "simple_format",
+                "a helper's `simple_format` needs the ruby family's HTML sanitizer; this target has none outside a view",
+            ));
+        } else if let Ok(lowered) = simple_format(args, expr.span) {
+            *expr = lowered;
+        }
+    }
+    super::for_each_owned_hook_body(app, &mut |owner, body| {
+        if owner.is_some_and(|owner| helpers.contains(owner)) {
+            walk(body, refused.as_ref(), &mut diags);
+        }
+    });
+    diags
+}
+
+fn refused_on(target: BuildTarget) -> Option<Symbol> {
+    (!matches!(
         target,
         BuildTarget::Blog | BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Spinel | BuildTarget::Roda | BuildTarget::Futamura
     ))
-    .then(|| Symbol::from(target.as_str()));
-    super::for_each_hook_body(app, &mut |body| rewrite(body, refused.as_ref(), &mut diags));
-    diags
+    .then(|| Symbol::from(target.as_str()))
 }
 
 fn rewrite(expr: &mut Expr, refused: Option<&Symbol>, diags: &mut Vec<Diagnostic>) {

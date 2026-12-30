@@ -536,6 +536,57 @@ fn controller_state_ivars(files: &mut [(String, String)]) -> Result<(), String> 
     Ok(())
 }
 
+/// The builder of a template not written as text, only where a view makes one.
+fn ship_jbuilder(files: &mut Vec<(String, String)>) -> Result<(), String> {
+    if files.iter().any(|(p, text)| p.starts_with("app/views/") && text.contains("Jbuilder.new")) {
+        return Ok(());
+    }
+    files.retain(|(p, _)| p != "runtime/jbuilder.rb");
+    let require = "require_relative \"runtime/jbuilder\"\n";
+    let (_, boot) = files.iter_mut().find(|(p, _)| p == "boot.rb").ok_or("ship_jbuilder: no boot.rb")?;
+    if !boot.contains(require) {
+        return Err("ship_jbuilder: boot.rb no longer requires runtime/jbuilder".into());
+    }
+    *boot = boot.replacen(require, "", 1);
+    Ok(())
+}
+
+/// `fresh_when` and `stale?` of the Ruby family take Rails' arguments, where every other target keeps base.rb's stubs: those
+/// go from its tree, and the runtime's `VIEWS_DIGEST` becomes the digest of the app's views.
+fn ship_freshness(app: &App, files: &mut [(String, String)]) -> Result<(), String> {
+    use sha2::{Digest, Sha256};
+    let mut views: Vec<(&str, String)> = app.views.iter().map(|v| (v.name.as_str(), crate::emit::ruby::expr::emit_expr(&v.body))).collect();
+    views.sort();
+    let mut digest = Sha256::new();
+    for (name, body) in &views {
+        digest.update(name.as_bytes());
+        digest.update([0]);
+        digest.update(body.as_bytes());
+        digest.update([0]);
+    }
+    let digest: String = digest.finalize().iter().take(8).map(|b| format!("{b:02x}")).collect();
+    let expires_in = {
+        let base = &files.iter().find(|(p, _)| p == "runtime/action_controller/base.rb").ok_or("ship_freshness: no base.rb")?.1;
+        let at = base.find("    def expires_in(").ok_or("ship_freshness: base.rb defines no expires_in")?;
+        let end = base[at..].find("\n    end\n").ok_or("ship_freshness: base.rb's expires_in has no end")?;
+        base[at..at + end + "\n    end\n".len()].to_string()
+    };
+    for (path, cut, put) in [
+        ("runtime/action_controller/base.rb", expires_in.as_str(), String::new()),
+        ("sig/runtime/action_controller/base.rbs", "    def expires_in: (Integer seconds, ?public: bool, ?must_revalidate: bool,\n                      ?stale_while_revalidate: Integer, ?stale_if_error: Integer,\n                      ?immutable: bool) -> void\n", String::new()),
+        ("runtime/action_controller/base.rb", "    def fresh_when(subject)\n    end\n\n    def stale?(etag: nil, last_modified: nil, public: false)\n      true\n    end\n\n", String::new()),
+        ("sig/runtime/action_controller/base.rbs", "    def fresh_when: (untyped subject) -> void\n    def stale?: (?etag: untyped, ?last_modified: untyped, ?public: bool) -> bool\n", String::new()),
+        ("runtime/action_controller_freshness.rb", "    VIEWS_DIGEST = \"\"\n", format!("    VIEWS_DIGEST = \"{digest}\"\n")),
+    ] {
+        let (_, text) = files.iter_mut().find(|(p, _)| p == path).ok_or_else(|| format!("ship_freshness: no {path}"))?;
+        if !text.contains(cut) {
+            return Err(format!("ship_freshness: {path} no longer has {cut:?}"));
+        }
+        *text = text.replacen(cut, &put, 1);
+    }
+    Ok(())
+}
+
 /// Produce the file set for `target`. `app` must already be ingested
 /// and analyzed. `fixture` is the source-app path on disk — needed
 /// by `Blog` (walks the fixture) and `Ruby` (copies `app/javascript`
@@ -1217,9 +1268,13 @@ fn report_unemitted_library_classes(app: &App, target: BuildTarget) {
         if lc.is_module || lc.origin.is_some() || !is_plain_ruby_class(app, lc) {
             continue;
         }
+        if matches!(target, BuildTarget::Rust | BuildTarget::Kotlin)
+            && crate::lower::model_to_library::emits_generic_class(app, lc)
+        {
+            continue;
+        }
         let span = lc
-            .methods
-            .first()
+            .methods().next()
             .map(|m| m.name_span)
             .unwrap_or_else(crate::span::Span::synthetic);
         emit::diagnostics::report_unsupported(
@@ -1258,7 +1313,7 @@ fn report_typescript_enumerable(app: &App, target: BuildTarget) {
     }
     for lc in app.library_classes.iter().filter(|lc| lc.origin.is_none() && lc.includes().any(|m| m.0.as_str() == "Enumerable")) {
         emit::diagnostics::report_unsupported(
-            lc.methods.first().map(|m| m.name_span).unwrap_or(lc.parent_span),
+            lc.methods().next().map(|m| m.name_span).unwrap_or(lc.parent_span),
             target.as_str(),
             "Enumerable mixin",
             format!("`{}` includes Enumerable, which the {} runtime does not port", lc.name.0.as_str(), target.as_str()),
@@ -1378,8 +1433,7 @@ fn report_mailers(app: &App, target: BuildTarget) {
     // Not every mailer: real-blog's bare `ApplicationMailer` has no action to deliver.
     for lc in app.library_classes.iter().filter(|lc| mailers.contains(lc.name.0.as_str())) {
         let Some(span) = lc
-            .methods
-            .iter()
+            .methods()
             .filter(|m| m.receiver == crate::dialect::MethodReceiver::Instance && m.name.as_str() != "initialize")
             .map(|m| m.name_span)
             .find(|s| !s.is_synthetic())
@@ -1477,6 +1531,11 @@ fn reject_model_name_collisions(app: &App, target: BuildTarget) -> Result<(), St
         }
         for spec in crate::lower::controller_to_library::params::collect_specs(&app.controllers).iter() {
             names.push((spec.class_id.0.as_str().to_string(), spec.span, "the params class".to_string()));
+        }
+    }
+    if rust {
+        for class in app.library_classes.iter().filter(|c| crate::lower::model_to_library::emits_generic_class(app, c)) {
+            names.push((class.name.0.as_str().to_string(), class.parent_span, "the generic class".to_string()));
         }
     }
     // Only where they are written: elsewhere the class is refused already (`report_unemitted_library_classes`).
@@ -1592,7 +1651,7 @@ fn report_counted_words(app: &App, target: BuildTarget) {
     if runs_ruby_family_runtime(target) {
         return;
     }
-    let helpers = || app.library_classes.iter().filter(|lc| app.helper_modules.contains(&lc.name)).flat_map(|lc| &lc.methods);
+    let helpers = || app.library_classes.iter().filter(|lc| app.helper_modules.contains(&lc.name)).flat_map(|lc| lc.methods());
     if helpers().any(|m| m.name.as_str() == "pluralize") {
         return;
     }
@@ -1936,7 +1995,7 @@ fn report_unrun_after_initialize(app: &App, target: BuildTarget) {
         return;
     }
     for class in app.library_classes.iter().filter(|c| c.name.0.as_str() == crate::app::AFTER_INITIALIZE_RUNNER) {
-        for method in class.methods.iter().filter(|m| !m.name_span.is_synthetic()) {
+        for method in class.methods().filter(|m| !m.name_span.is_synthetic()) {
             emit::diagnostics::report_unsupported(
                 method.name_span,
                 target.as_str(),
@@ -2038,8 +2097,8 @@ fn app_uses_date(app: &App) -> bool {
             || m.params.iter().filter_map(|p| p.default.as_ref()).any(expr_has_date)
     }
     fn class_has_date(lc: &crate::dialect::LibraryClass) -> bool {
-        lc.methods.iter().any(method_has_date)
-            || lc.constants.iter().any(|(_, e)| expr_has_date(e))
+        lc.methods().any(method_has_date)
+            || lc.constants().any(|(_, e)| expr_has_date(e))
             || lc.calls().any(expr_has_date)
     }
     let mut has_date = app.schema.tables.values().any(|table|
@@ -2188,11 +2247,19 @@ fn inject_spinel_active_support_requires(files: &mut Vec<(String, String)>, app:
     for (alias, method) in crate::lower::string_core_ext::STRING_ALIASES {
         requires.push_str(&format!("  alias_method :{alias}, :{method}\n"));
     }
+    // A call the lowering left on a receiver not known to be a String alone: a column that may be null, a view's, a test's.
+    if own(&|text| text.replace("Inflector.parameterize", "").contains(".parameterize")) {
+        requires.push_str("  def parameterize(separator: \"-\", preserve_case: false)\n    Inflector.parameterize_with(self, separator.to_s, preserve_case)\n  end\n");
+    }
     requires.push_str("end\n");
     let mut sigs = Vec::new();
-    if own(&|text| text.contains("OrderedOptions")) {
+    if own(&|text| text.contains("OrderedOptions")) || app.config_for_options {
         requires.push_str("require_relative \"runtime/ordered_options_spinel\"\n");
         sigs.push("ordered_options_spinel");
+    }
+    if own(&|text| text.contains("Turbo::Streams::ActionHelper")) {
+        requires.push_str("require_relative \"runtime/turbo_action_helper_spinel\"\n");
+        sigs.push("turbo_action_helper_spinel");
     }
     if own(&|text| text.contains("Gzip.decompress") || text.contains("Gzip.compress") || text.contains("ActiveSupport::Gzip")) {
         requires.push_str("require_relative \"runtime/active_support_gzip_spinel\"\n");
@@ -2323,6 +2390,42 @@ fn inject_array_column_require(files: &mut [(String, String)], app: &App) -> Res
     Ok(())
 }
 
+/// Whether the app has an `hstore` column, or the extension one needs.
+fn app_uses_hstore(app: &App) -> bool {
+    app.schema.extensions.iter().any(|e| e.name.as_str() == "hstore")
+        || app.schema.tables.values().any(|t| t.columns.iter().any(|c| c.col_type == crate::schema::ColumnType::Hstore))
+}
+
+/// Whether a migration the ruby family carries as written ([`ruby_family_runtime_files`]) names hstore: run there, it
+/// writes the column's default through the codec, though the schema may have dropped the column since.
+fn carried_migrations_use_hstore(fixture: &Path) -> Result<bool, String> {
+    let dir = fixture.join("db/migrate");
+    if !dir.is_dir() {
+        return Ok(false);
+    }
+    let mut migrations = Vec::new();
+    walk_dir_into(&dir, "db/migrate/", &mut migrations)?;
+    Ok(migrations.iter().any(|(_, text)| text.lines().any(|line| !line.trim_start().starts_with('#') && line.contains("hstore"))))
+}
+
+/// `boot.rb` requires `runtime/hstore_column` after the JSON-column seam it adds to, only in a tree that ships it.
+/// Both Spinel and the ruby overlay call this.
+fn inject_hstore_column_require(files: &mut [(String, String)]) -> Result<(), String> {
+    if !files.iter().any(|(p, _)| p == "runtime/hstore_column.rb") {
+        return Ok(());
+    }
+    let anchor = "require_relative \"runtime/json_column\"\n";
+    let Some((_, boot)) = files.iter_mut().find(|(p, _)| p == "boot.rb") else {
+        return Err("boot.rb missing for the hstore-column require".into());
+    };
+    if boot.contains("require_relative \"runtime/hstore_column\"") {
+        return Ok(());
+    }
+    let at = boot.find(anchor).ok_or("boot.rb missing the json_column require (hstore-column anchor)")?;
+    boot.insert_str(at + anchor.len(), "require_relative \"runtime/hstore_column\"\n");
+    Ok(())
+}
+
 fn app_uses_active_record_encryption(app: &App) -> bool {
     if app.models.iter().any(|m| !crate::lower::encrypts::encrypts_decls(m).is_empty()) {
         return true;
@@ -2352,8 +2455,8 @@ fn app_uses_active_record_encryption(app: &App) -> bool {
             || m.params.iter().filter_map(|p| p.default.as_ref()).any(mentions_ar_encryption)
     }
     fn class_mentions(lc: &crate::dialect::LibraryClass) -> bool {
-        lc.methods.iter().any(method_mentions)
-            || lc.constants.iter().any(|(_, e)| mentions_ar_encryption(e))
+        lc.methods().any(method_mentions)
+            || lc.constants().any(|(_, e)| mentions_ar_encryption(e))
             || lc.calls().any(mentions_ar_encryption)
     }
     if app.boot_program.iter().any(mentions_ar_encryption) {
@@ -2428,6 +2531,29 @@ fn app_uses_active_record_encryption(app: &App) -> bool {
         }
     }
     false
+}
+
+/// Not in every tree: an app without a `t.time` column keeps the output it had.
+fn settle_clock_columns(files: &mut Vec<(String, String)>, app: &App) -> Result<(), String> {
+    const FILES: [&str; 2] = ["runtime/active_record_clock_columns.rb", "runtime/active_support_clock_parts.rb"];
+    const SIG: &str = "sig/runtime/active_record_clock_columns.rbs";
+    const ANCHOR: &str = "require_relative \"runtime/json_column\"\n";
+    const REQUIRE: &str = "require_relative \"runtime/active_record_clock_columns\"\n";
+    if !crate::lower::clock_columns::has_clock_column(app) {
+        files.retain(|(path, _)| !FILES.contains(&path.as_str()));
+        return Ok(());
+    }
+    if !files.iter().any(|(path, _)| path == SIG) {
+        let rbs = crate::runtime_files::read_to_string("runtime/spinel/active_record_clock_columns.rbs")
+            .map_err(|e| format!("read runtime/spinel/active_record_clock_columns.rbs: {e}"))?;
+        files.push((SIG.to_string(), rbs));
+    }
+    let (_, boot) = files.iter_mut().rfind(|(path, _)| path == "boot.rb").ok_or("boot.rb missing for the t.time require")?;
+    if !boot.contains(REQUIRE) {
+        let at = boot.find(ANCHOR).ok_or("boot.rb missing the json_column require (t.time anchor)")?;
+        boot.insert_str(at + ANCHOR.len(), REQUIRE);
+    }
+    Ok(())
 }
 
 /// `boot.rb` requires `runtime/active_record_encryption` after the JSON-column
@@ -2515,7 +2641,7 @@ fn refuse_file_constants(app: &App, target: BuildTarget) -> Result<(), String> {
     let Some(holder) = app.library_classes.iter().find(|lc| lc.is_file_constants()) else {
         return Ok(());
     };
-    let span = holder.constants.first().map(|(_, value)| value.span).unwrap_or_default();
+    let span = holder.constants().next().map(|(_, value)| value.span).unwrap_or_default();
     let message = format!(
         "{} is a file of top-level constants with no class or module, which this target has no representation for; use Ruby, JRuby or Spinel",
         holder.name.0.as_str()
@@ -2550,7 +2676,7 @@ fn report_spinel_file_constant_uses(app: &App) {
         .library_classes
         .iter()
         .filter(|lc| lc.is_file_constants())
-        .flat_map(|lc| lc.constants.iter().map(|(name, value)| (name.as_str(), value)))
+        .flat_map(|lc| lc.constants().map(|(name, value)| (name.as_str(), value)))
         .collect();
     if constants.is_empty() {
         return;
@@ -2657,8 +2783,8 @@ fn report_spinel_file_constant_uses(app: &App) {
         .map(|lc| {
             let mut spans = vec![lc.parent_span];
             spans.extend(lc.include_spans().copied());
-            spans.extend(lc.methods.iter().map(|m| m.name_span));
-            spans.extend(lc.constants.iter().map(|(_, value)| value.span));
+            spans.extend(lc.methods().map(|m| m.name_span));
+            spans.extend(lc.constants().map(|(_, value)| value.span));
             (lc.name.0.as_str(), lc.parent.as_ref(), lc.parent_span, spans)
         })
         .chain(app.models.iter().map(|m| (m.name.0.as_str(), m.parent.as_ref(), m.parent_span, vec![m.parent_span, m.span])))
@@ -2695,7 +2821,7 @@ fn report_spinel_file_constant_uses(app: &App) {
         }
         mixins(owner, &lc.calls().collect::<Vec<_>>());
         // A class-body call the tree replays (`register Object::Legacy`) runs as the class loads too.
-        for expr in lc.constants.iter().map(|(_, value)| value).chain(lc.calls()) {
+        for expr in lc.constants().map(|(_, value)| value).chain(lc.calls()) {
             object_reads(expr, owner);
         }
     }
@@ -3048,7 +3174,7 @@ fn report_controller_content_type_writers(app: &App, target: BuildTarget) {
             if c.actions().any(|a| a.name.as_str() == "content_type=") { return Some(false); }
             (c.parent.as_ref(), crate::analyze::controller_includes(c))
         } else if let Some(c) = app.library_classes.iter().find(|c| &c.name == id) {
-            if c.methods.iter().any(|m| m.name.as_str() == "content_type="
+            if c.methods().any(|m| m.name.as_str() == "content_type="
                 && m.receiver == crate::dialect::MethodReceiver::Instance) { return Some(false); }
             (c.parent.as_ref(), c.cloned_includes())
         } else {
@@ -3189,6 +3315,72 @@ fn report_array_columns(app: &App, target: BuildTarget) {
             );
             d.severity = crate::diagnostic::Severity::Warning;
             emit::diagnostics::push(d);
+        }
+    }
+}
+
+/// An `hstore` column is a Hash only through the ruby family's runtime (`runtime/spinel/hstore_column.rb`): elsewhere
+/// the column would read as PostgreSQL's text of it, so each is an error there, as it was before the type was read.
+fn report_hstore_columns(app: &App, target: BuildTarget) {
+    // Not Blog's or futamura's: both keep the app on Rails.
+    if matches!(target, BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Spinel | BuildTarget::Blog | BuildTarget::Futamura) {
+        return;
+    }
+    for table in app.schema.tables.values() {
+        for column in table.columns.iter().filter(|c| c.col_type == crate::schema::ColumnType::Hstore) {
+            crate::emit::diagnostics::report_unsupported(
+                crate::span::Span::synthetic(),
+                target.as_str(),
+                "hstore",
+                &format!("table {}: `{}` is a PostgreSQL hstore column, whose Hash this target's runtime does not read", table.name.as_str(), column.name.as_str()),
+            );
+        }
+    }
+}
+
+/// `serialize` or `store` over an `hstore` column: Rails gives the coder the Hash and writes what it dumps as hstore, so
+/// one that dumps text (JSON's, YAML's) raises there. Here a coder is given the stored text, so each is an error.
+fn report_serialized_hstore_columns(app: &App, target: BuildTarget) {
+    // Not Blog's or futamura's: both keep the app on Rails.
+    if matches!(target, BuildTarget::Blog | BuildTarget::Futamura) {
+        return;
+    }
+    let sym = |e: &crate::expr::Expr| match &*e.node {
+        crate::expr::ExprNode::Lit { value: crate::expr::Literal::Sym { value } } => Some(value.clone()),
+        crate::expr::ExprNode::Lit { value: crate::expr::Literal::Str { value } } => Some(crate::ident::Symbol::from(value.as_str())),
+        _ => None,
+    };
+    for model in &app.models {
+        let Some(table) = app.schema.tables.get(&model.table.0) else { continue };
+        for item in &model.body {
+            let crate::dialect::ModelBodyItem::Unknown { expr, .. } = item else { continue };
+            let crate::expr::ExprNode::Send { recv: None, method, args, .. } = &*expr.node else { continue };
+            let Some((first, rest)) = args.split_first().filter(|_| matches!(method.as_str(), "serialize" | "store")) else { continue };
+            let Some(column) = sym(first) else { continue };
+            if !table.columns.iter().any(|c| c.name == column && c.col_type == crate::schema::ColumnType::Hstore) {
+                continue;
+            }
+            // (`coder: Coder`, or the coder alone, as older Rails took it)
+            let coder = rest.iter().find_map(|arg| match &*arg.node {
+                crate::expr::ExprNode::Hash { entries, .. } => entries.iter().find(|(k, _)| sym(k).is_some_and(|k| k.as_str() == "coder")).map(|(_, v)| v),
+                _ => Some(arg),
+            });
+            let coder = match coder.map(|c| &*c.node) {
+                Some(crate::expr::ExprNode::Const { path }) => format!(" through `{}`", path.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("::")),
+                Some(_) => " through a coder".to_string(),
+                None => String::new(),
+            };
+            crate::emit::diagnostics::report_unsupported(
+                expr.span,
+                target.as_str(),
+                "hstore",
+                &format!(
+                    "`{} :{}`{coder} in the body of `{}` is over a PostgreSQL hstore column, whose Hash the coder is not given here",
+                    method.as_str(),
+                    column.as_str(),
+                    model.name.0.as_str()
+                ),
+            );
         }
     }
 }
@@ -3435,11 +3627,11 @@ fn report_dry_struct_stdlib(app: &App, target: BuildTarget) {
                     | crate::dialect::LibraryClassOrigin::DryValidation
             )
         ) {
-            for method in &lc.methods {
+            for method in lc.methods() {
                 visit(&method.body, target);
             }
             // Shared defaults are class constants, evaluated at load.
-            for (_, value) in &lc.constants {
+            for (_, value) in lc.constants() {
                 visit(value, target);
             }
         }
@@ -3485,6 +3677,12 @@ fn report_native_ruby_syntax(app: &App, target: BuildTarget) {
                     && matches!(&*operand.node, ExprNode::Send { recv: Some(r), method, args, block: None, .. }
                         if method.as_str() == "const_get" && !matches!(&*r.node, ExprNode::Const { .. })
                             && matches!(args.as_slice(), [a] if matches!(&*a.node, ExprNode::Lit { value: crate::expr::Literal::Sym { .. } }))) => None,
+            // `defined?(@@x)`: Spinel answers whether a line that has run set it, up the hierarchy too, as CRuby does.
+            // While the program loads, only the one ingest writes, which guards the nil a `mattr_accessor` with no
+            // `default:` starts with (`mattr_nil_seed`): the emitted body can move one the app wrote past a write of `@@x`.
+            ExprNode::Defined { operand }
+                if target == BuildTarget::Spinel && (!load_time || operand.span.is_synthetic())
+                    && matches!(&*operand.node, ExprNode::Var { name, .. } if name.as_str().starts_with("@@")) => None,
             ExprNode::Defined { .. } => Some("runtime defined? query"),
             // A `define_method` block's `&block`, kept by ingest: only the Ruby emitter (Spinel's and Roda's too) binds it.
             ExprNode::Lambda { block_param: Some(_), .. } if !matches!(target, BuildTarget::Spinel | BuildTarget::Roda) => {
@@ -3529,7 +3727,7 @@ fn report_native_ruby_syntax(app: &App, target: BuildTarget) {
     // `report_ruby_only_sends` keeps them: the call's body carries no mark of the method it dispatched to.
     let defines = |name: &str| {
         app.models.iter().any(|model| model.methods().any(|method| method.name.as_str() == name))
-            || app.library_classes.iter().any(|class| class.methods.iter().any(|method| method.name.as_str() == name))
+            || app.library_classes.iter().any(|class| class.methods().any(|method| method.name.as_str() == name))
             || app.controllers.iter().any(|controller| controller.actions().any(|action| action.name.as_str() == name))
     };
     let app_loaders: Vec<&str> = ["require", "load"].into_iter().filter(|name| defines(name)).collect();
@@ -3593,7 +3791,7 @@ fn report_builtin_aliases(app: &App, target: BuildTarget) {
         e.node.for_each_child(&mut |c| find(c, out));
     }
     for class in &app.library_classes {
-        for method in &class.methods {
+        for method in class.methods() {
             let mut found = Vec::new();
             find(&method.body, &mut found);
             for (span, builtin) in found {
@@ -3704,6 +3902,29 @@ fn report_flash_types(app: &App, target: BuildTarget) {
     }
 }
 
+/// The modules of turbo-rails whose methods only the Ruby family's trees carry (runtime/turbo_action_helper.rb and
+/// turbo_broadcastable.rb of the overlay), included by a class that is no record.
+const FAMILY_TURBO_MODULES: [&str; 2] = ["Turbo::Streams::ActionHelper", "Turbo::Broadcastable"];
+
+fn report_family_only_includes(app: &App, target: BuildTarget) {
+    if matches!(target, BuildTarget::Blog | BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Roda | BuildTarget::Spinel) {
+        return;
+    }
+    for class in &app.library_classes {
+        for include in class.include_entries() {
+            let module = include.module.0.as_str().trim_start_matches("::");
+            if FAMILY_TURBO_MODULES.contains(&module) {
+                crate::emit::diagnostics::push(crate::diagnostic::Diagnostic::unsupported(
+                    include.span,
+                    Some(crate::ident::Symbol::from(target.as_str())),
+                    "include",
+                    format!("`{}` includes `{module}`, whose methods only the Ruby family's trees carry", class.name.0.as_str()),
+                ));
+            }
+        }
+    }
+}
+
 fn report_ruby_only_sends(app: &App, target: BuildTarget) {
     if matches!(target, BuildTarget::Blog | BuildTarget::Ruby | BuildTarget::Jruby
         | BuildTarget::Spinel | BuildTarget::Roda) {
@@ -3715,10 +3936,10 @@ fn report_ruby_only_sends(app: &App, target: BuildTarget) {
     // of the same name anywhere keeps its calls out of the refusal.
     let defines = |name: &str| {
         app.models.iter().any(|model| model.methods().any(|method| method.name.as_str() == name))
-            || app.library_classes.iter().any(|class| class.methods.iter().any(|method| method.name.as_str() == name))
+            || app.library_classes.iter().any(|class| class.methods().any(|method| method.name.as_str() == name))
             || app.controllers.iter().any(|controller| controller.actions().any(|action| action.name.as_str() == name))
     };
-    let kernel: Vec<&str> = ["Rational", "Integer", "Float", "throw", "catch", "update_attribute", "attribute_in_database", "attribute_present?", "increment!", "decrement!", "mark_for_destruction", "marked_for_destruction?", "create_or_find_by", "create_or_find_by!", "find_by_sql", "cache_page", "expire_page", "page_cache_directory", "view_context"]
+    let kernel: Vec<&str> = ["Rational", "Integer", "Float", "throw", "catch", "update_attribute", "update_attribute!", "attribute_in_database", "attribute_present?", "increment!", "decrement!", "mark_for_destruction", "marked_for_destruction?", "create_or_find_by", "create_or_find_by!", "find_by_sql", "cache_page", "expire_page", "page_cache_directory", "view_context"]
         .into_iter()
         .filter(|name| !defines(name))
         .collect();
@@ -3800,7 +4021,7 @@ fn report_ruby_only_sends(app: &App, target: BuildTarget) {
                 (Some(_), "new") if admitted => Some("Kernel#Pathname"),
                 (None, "throw") if kernel.contains(&"throw") => Some("Kernel#throw"),
                 (None, "catch") if kernel.contains(&"catch") => Some("Kernel#catch"),
-                (_, "update_attribute") if kernel.contains(&"update_attribute") => Some("ActiveRecord::Base#update_attribute"),
+                (_, name @ ("update_attribute" | "update_attribute!")) if kernel.contains(&name) => Some("ActiveRecord::Base#update_attribute"),
                 (_, name @ ("mark_for_destruction" | "marked_for_destruction?")) if kernel.contains(&name) => Some("ActiveRecord::Base#mark_for_destruction"),
                 // The bare form: `touch: true` is written out where it is called (`lower::column_ops`).
                 (_, name @ ("increment!" | "decrement!")) if kernel.contains(&name) => Some("ActiveRecord::Base#increment!"),
@@ -3857,6 +4078,7 @@ fn report_ruby_only_sends(app: &App, target: BuildTarget) {
                 // only the ruby family and spinel load); no strict runtime writes a String's byte in place.
                 (Some(_), "setbyte") if recv_ty.is_some_and(answers_as_string) => Some("String#setbyte"),
                 (Some(_), _) if sends_setbyte && recv_ty.is_some_and(answers_as_string) => Some("String#setbyte"),
+                (Some(_), "each_line") if recv_ty.is_some_and(answers_as_string) => Some("String#each_line"),
                 (Some(_), "each_slice") if matches!(recv_ty, Some(Ty::Array { .. })) => Some("Array#each_slice"),
                 (Some(_), "grep") if matches!(recv_ty, Some(Ty::Array { .. })) => Some("Array#grep"),
                 (Some(_), "grep_v") if matches!(recv_ty, Some(Ty::Array { .. })) => Some("Array#grep_v"),
@@ -3889,7 +4111,7 @@ fn report_ruby_only_sends(app: &App, target: BuildTarget) {
                     if matches!(&*r.node, ExprNode::Const { path } if path.last().is_some_and(|c| c.as_str() == "ViewHelpers")) => Some("request variant template"),
                 (Some(_), "ip" | "scheme" | "standard_port?" | "port_string" | "delete?" | "options?" | "xml_http_request?" | "GET" | "POST"
                 | "has_header?" | "local?" | "cookies" | "origin" | "accept" | "accept_language" | "accept_encoding"
-                | "if_none_match" | "x_csrf_token" | "x_forwarded_for" | "variant" | "variant=")
+                | "if_none_match" | "x_csrf_token" | "x_forwarded_for" | "variant" | "variant=" | "requested_variant")
                     if recv_ty.is_some_and(|t| matches!(t, Ty::Class { id, .. } if id.0.as_str() == "ActionDispatch::Request")) => Some("ActionDispatch::Request reader"),
                 _ => None,
             };
@@ -4058,8 +4280,7 @@ fn report_test_unknown_constants(app: &App, target: BuildTarget) {
             let full = c.name.0.as_str().to_string();
             let last = full.rsplit("::").next().unwrap_or_default().to_string();
             let constants: Vec<String> = c
-                .constants
-                .iter()
+                .constants()
                 .flat_map(|(name, _)| [format!("{full}::{}", name.as_str()), format!("{last}::{}", name.as_str())])
                 .collect();
             [full, last].into_iter().chain(constants)
@@ -4089,7 +4310,7 @@ fn report_test_unknown_constants(app: &App, target: BuildTarget) {
         if let Some(setup) = &module.setup {
             walk(setup);
         }
-        let methods = module.helpers.iter().chain(module.inner_classes.iter().flat_map(|c| c.methods.iter()));
+        let methods = module.helpers.iter().chain(module.inner_classes.iter().flat_map(|c| c.methods()));
         for method in methods {
             walk(&method.body);
             for default in method.params.iter().filter_map(|p| p.default.as_ref()) {
@@ -4804,15 +5025,6 @@ fn without_auto_source_gems(app: &App, target: BuildTarget) -> Option<App> {
         })
     };
     let mut trimmed = app.clone();
-    // A class records no span of its own: the first real file among its parts names where it was written.
-    let file_of_class = |c: &crate::dialect::LibraryClass| {
-        // The class's own header first: a macro the gem defines (parslet's `rule`) leaves its expanded methods' spans in the gem.
-        std::iter::once(c.parent_span.file)
-            .chain(c.include_spans().map(|span| span.file))
-            .chain(c.constants.iter().map(|(_, value)| value.span.file))
-            .chain(c.methods.iter().map(|m| m.body.span.file))
-            .find(|file| file.0 != 0)
-    };
     let dropped: crate::det::HashSet<String> = app
         .library_classes
         .iter()
@@ -4845,7 +5057,7 @@ fn without_auto_source_gems(app: &App, target: BuildTarget) -> Option<App> {
     Some(trimmed)
 }
 
-pub(crate) use crate::source_gem_shake::{compiled_on_the_ruby_family, shakes_source_gems};
+pub(crate) use crate::source_gem_shake::{compiled_on_the_ruby_family, file_of_class, shakes_source_gems};
 
 fn target_files_inner(
     mut lent: Lent<'_>,
@@ -5004,6 +5216,22 @@ fn target_files_inner(
         }
         None => app,
     };
+    let with_view_calls;
+    let app = match crate::lower::view_calls::lower_for_target(app, target) {
+        Some(lowered) => {
+            with_view_calls = lowered;
+            &with_view_calls
+        }
+        None => app,
+    };
+    let with_escaped_targets;
+    let app = match crate::lower::controller_to_library::broadcasts::lower_for_target(app, target) {
+        Some(lowered) => {
+            with_escaped_targets = lowered;
+            &with_escaped_targets
+        }
+        None => app,
+    };
     let with_iso8601;
     let app = match crate::lower::time_iso8601::lower_for_target(app, target) {
         Some((lowered, refused)) => {
@@ -5096,6 +5324,9 @@ fn target_files_inner(
     report_unrun_after_initialize(app, target);
     reject_model_name_collisions(app, target)?;
     report_datetime_local_reads(app, target);
+    for d in crate::lower::clock_columns::refusals(app, target.as_str()) {
+        emit::diagnostics::push(d);
+    }
     report_counted_words(app, target);
     report_own_field_error_proc(app, target);
     report_roda_form_fields(app, target);
@@ -5147,6 +5378,8 @@ fn target_files_inner(
     report_mailers(app, target);
     report_sqlite_index_predicates(app);
     report_array_columns(app, target);
+    report_hstore_columns(app, target);
+    report_serialized_hstore_columns(app, target);
     report_forgery_protection(app, target);
     if !matches!(target, BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Blog | BuildTarget::Roda | BuildTarget::Futamura) {
         for diagnostic in crate::lower::model_to_library::unclaimed::hooks::diagnostics(app, Some(target)) {
@@ -5167,6 +5400,7 @@ fn target_files_inner(
     report_native_ruby_syntax(app, target);
     report_self_bindings(app, target);
     report_ruby_only_sends(app, target);
+    report_family_only_includes(app, target);
     report_reader_overrides(app, target);
     report_untranslated_spaceship(app, target);
     report_core_calls(app, target);
@@ -5287,7 +5521,7 @@ fn target_files_inner(
             }
         }
         let model_class_ivars = app.models.iter().any(|m| {
-            m.body.iter().any(|item| matches!(item, crate::dialect::ModelBodyItem::Unknown { expr, .. } if crate::lower::model_to_library::writes_class_ivar(expr)))
+            m.body.iter().any(|item| matches!(item, crate::dialect::ModelBodyItem::Unknown { expr, .. } if crate::lower::model_to_library::touches_class_ivar(expr)))
         });
         if model_class_ivars || app.library_classes.iter().any(|lc| lc.ran.has_variables()) {
             return Err(format!("class-instance-variable initialization is not supported ({})", target.as_str()));
@@ -5310,7 +5544,7 @@ fn target_files_inner(
                 continue;
             }
             let mut methods = crate::det::HashSet::default();
-            for m in declarations.iter().flat_map(|lc| &lc.methods) {
+            for m in declarations.iter().flat_map(|lc| lc.methods()) {
                 if !methods.insert((m.receiver == crate::dialect::MethodReceiver::Class, &m.name)) {
                     return Err(format!(
                         "class-instance-variable initialization with method redefinition is not supported (spinel): {}.{}",
@@ -6335,6 +6569,120 @@ module MochaBridge
     end
     arg.nil? ? public_send(name) : public_send(name, arg)
   end
+
+  # rspec-mocks' `expect(object).to have_received(meth)`: whether the calls the object's stubs of `meth` have answered
+  # so far, those `with(...)` admits, are `bound` (:exactly, :at_least, :at_most) `count`. Mocha keeps every
+  # invocation, but only its error messages read them. As in rspec, a message nothing stubs, or one an
+  # `expect(...).to receive` watches, fails either way round.
+  def self.received(object, meth, bound, count, args = nil)
+    expectations = (Mocha::Mock === object ? object : object.mocha).__expectations__.to_a.select { |e| e.matches_method?(meth) }
+    failed!("#{object.mocha_inspect} expected to have received #{meth}, but that method has not been stubbed on it") if expectations.empty?
+    cardinalities = expectations.map { |e| e.instance_variable_get(:@cardinality) }
+    if cardinalities.any?(&:needs_verifying?)
+      failed!("#{object.mocha_inspect} expected to have received #{meth}, but that method has been mocked instead of stubbed")
+    end
+    failed!("at_least(0) is no check of `have_received` (rspec refuses it)") if bound == :at_least && count == 0
+    calls = cardinalities.flat_map { |c| c.instance_variable_get(:@invocations) }.map(&:arguments)
+    if args && (parameters = original_parameters(object, meth)).any? { |_, name| name == :__rel }
+      calls = calls.map { |call| written_arguments(call, parameters, meth) }
+    end
+    seen = args ? calls.count { |call| arguments_match?(args, call) } : calls.length
+    met = { exactly: seen == count, at_least: seen >= count, at_most: seen <= count }.fetch(bound)
+    return if met
+    wanted = " with (#{args.map(&:mocha_inspect).join(", ")})" if args
+    got = calls.map { |call| "\n  (#{call.map(&:mocha_inspect).join(", ")})" }.join
+    failed!("expected #{object.mocha_inspect}.#{meth} to have been received#{wanted} #{bound} #{count} time(s), got #{seen}; calls:#{got}")
+  end
+
+  # The parameters of the method a stub hides, [] for one the object never had.
+  def self.original_parameters(object, meth)
+    method = Object.instance_method(:method).bind_call(object, meth)
+    method = method.super_method while method && Mocha::StubbedMethod::PrependedModule === method.owner
+    method ? method.parameters : []
+  rescue NameError
+    []
+  end
+
+  # A recorded call without the `__rel` the lowering passes a model class method a relation reaches, which the app's
+  # call does not have (`lower::scope_chain::thread_rel`): a keyword after a rest parameter, else a positional ahead of
+  # any keywords.
+  def self.written_arguments(call, parameters, meth)
+    at = parameters.index { |_, name| name == :__rel }
+    if parameters[at].first == :key
+      return call unless Hash === call.last && call.last.key?(:__rel)
+      keywords = call.last.reject { |key, _| key == :__rel }
+      return call[0...-1] + (keywords.empty? ? [] : [keywords])
+    end
+    return call if call.length <= at || (Hash === call[at] && Hash.ruby2_keywords_hash?(call[at]))
+    # The lowering fills the optional parameters the call left out, and the record does not tell which.
+    if parameters.first(at).any? { |kind, _| kind == :opt }
+      failed!("`have_received(:#{meth}).with` cannot read a call through a relation of a method with optional parameters")
+    end
+    call[0...at] + call[(at + 1)..]
+  end
+
+  def self.failed!(message)
+    raise Mocha::ExpectationErrorFactory.build(message, caller)
+  end
+
+  # rspec's ArgumentListMatcher#args_match?
+  def self.arguments_match?(expected, actual)
+    if (at = expected.index { |e| Argument === e && e.name == :any_args })
+      rest = expected.length - at - 1
+      return false if actual.length < at + rest
+      expected = expected.first(at) + [argument(:anything)] * (actual.length - at - rest) + expected.last(rest)
+    end
+    return false if expected.length != actual.length
+    expected.zip(actual).all? { |e, a| value_matches?(e, a) }
+  end
+
+  # rspec's FuzzyMatcher.values_match?
+  def self.value_matches?(expected, actual)
+    failed!("a Mocha parameter matcher is not one `have_received` compares with") if expected.class.name.to_s.start_with?("Mocha::ParameterMatchers")
+    if Hash === actual && Hash === expected
+      return expected.size == actual.size && expected.all? { |k, v| actual.key?(k) && value_matches?(v, actual[k]) }
+    elsif !(Hash === actual) && Array === expected && Enumerable === actual && !(Struct === actual)
+      actual = actual.to_a
+      return expected.length == actual.length && expected.zip(actual).all? { |e, a| value_matches?(e, a) }
+    end
+    return true if expected == actual
+    met = expected === actual
+    failed!("rspec's versions compare a Range `have_received` argument differently") if met && Range === expected
+    met
+  rescue ArgumentError
+    false
+  end
+
+  # An argument matcher of rspec's, compared with `===`.
+  class Argument
+    attr_reader :name
+
+    def initialize(name, operand)
+      @name = name
+      @operand = operand
+    end
+
+    def ===(actual)
+      case @name
+      when :anything then true
+      when :instance_of then actual.instance_of?(@operand)
+      when :kind_of then actual.kind_of?(@operand)
+      when :a_string_including then actual.respond_to?(:include?) && actual.include?(@operand)
+      when :a_string_matching
+        @operand == actual || @operand === actual || (actual.respond_to?(:match) && !actual.match(@operand).nil?)
+      when :hash_including
+        actual.respond_to?(:key?) && @operand.all? { |k, v| actual.key?(k) && MochaBridge.value_matches?(v, actual[k]) }
+      end
+    end
+
+    def mocha_inspect
+      @operand.nil? ? @name.to_s : "#{@name}(#{@operand.mocha_inspect})"
+    end
+  end
+
+  def self.argument(name, operand = nil)
+    Argument.new(name, operand)
+  end
 end
 "##;
 
@@ -7154,7 +7502,12 @@ fn ruby_family_runtime_files(
     // Carry FactoryBot definition files (`test/factories/*.rb`, `spec/factories/*.rb`)
     // for the Ruby target so test suites that `include FactoryBot::Syntax::Methods`
     // can load their factories against the CRuby runtime.
+    let before_factories = files.len();
     carry_factory_files(fixture, &mut files)?;
+    if files.len() > before_factories {
+        let faker = files[before_factories..].iter().any(|(_, text)| names_constant(text, "Faker"));
+        declare_test_gems(&mut files, if faker { &["factory_bot", "faker"] } else { &["factory_bot"] });
+    }
 
     // Gem façades are SPINEL-ONLY: spinel AOT can't link the native
     // gems, so it ships loudly-raising stubs. On the ruby family the
@@ -7402,6 +7755,7 @@ fn ruby_family_runtime_files(
     // the ruby family is the one that can run the lines.
     apply_module_mixins(&mut files, app, MixinForm::ExplicitReceiver);
     apply_boot_program(&mut files, app, RequireTarget::RubyFamily);
+    apply_cache_store_name(&mut files, true)?;
     // Overlay boot replaced the spinel boot, so the flags written into
     // that file in `spinel_files` are gone. Write them again here.
     apply_environment_flags(&mut files, app);
@@ -7419,7 +7773,9 @@ fn ruby_family_runtime_files(
         inject_cruby_date_calendar_boot_requires(&mut files)?;
     }
     settle_typed_store_dates(&mut files, app)?;
+    settle_clock_columns(&mut files, app)?;
     inject_array_column_require(&mut files, app)?;
+    inject_hstore_column_require(&mut files)?;
     inject_active_record_encryption_require(&mut files, app)?;
     // The overlay's json_column carries the store codec over ActiveSupport's own indifferent Hash, and the serialize
     // coders over CRuby's Psych.
@@ -7436,6 +7792,7 @@ fn ruby_family_runtime_files(
     mark_gem_file_stubs_loaded(&mut files, app);
     // After the file programs: a gem's top-level file may be the only code that calls it.
     drop_unnamed_gzip(&mut files);
+    ship_jbuilder(&mut files)?;
     // After every pass that writes app code into a file: the boot
     // program (an initializer may be the only caller) and the file
     // programs (a top-level statement may be).
@@ -8089,8 +8446,8 @@ fn apply_file_programs(files: &mut Vec<(String, String)>, app: &App) {
         source.is_none_or(|source| programs.contains_key(&normalize_source(&source.path)))
     };
     let gem_alone = |lc: &crate::dialect::LibraryClass| {
-        lc.methods.iter().all(|m| in_program(m.body.span))
-            && lc.constants.iter().all(|(_, value)| in_program(value.span))
+        lc.methods().all(|m| in_program(m.body.span))
+            && lc.constants().all(|(_, value)| in_program(value.span))
             && lc.include_spans().all(|span| in_program(*span))
     };
     for lc in &app.library_classes {
@@ -8169,7 +8526,7 @@ fn conditional_names_answered_elsewhere(app: &App, lc: &crate::dialect::LibraryC
             let Some(id) = current else { break };
             let mut parent = None;
             for class in app.library_classes.iter().filter(|c| c.name == id) {
-                let elsewhere = class.methods.iter().any(|m| {
+                let elsewhere = class.methods().any(|m| {
                     &m.name == name
                         && m.receiver == *receiver
                         && (class.name != lc.name || !class.conditional_definitions.iter().any(|c| c.contains(m)))
@@ -8478,7 +8835,16 @@ at_exit { Db.exec(\"DROP SCHEMA IF EXISTS \" + TEST_SCHEMA + \" CASCADE\") }\n";
     if !helper.1.contains(TEST_SQLITE) {
         return Err("PostgreSQL tree: test_helper.rb's database setup no longer matches".to_string());
     }
-    helper.1 = helper.1.replace(TEST_SQLITE, test_postgresql);
+    // An extension is installed once per database, usually in `public`, where the test's own schema alone would not
+    // find its type and operators.
+    let test_postgresql = if app_uses_hstore(app) {
+        test_postgresql
+            .replace("search_path=\" + _test_schema\n", "search_path=\" + _test_schema + \",public\"\n")
+            .replace("schema_search_path: TEST_SCHEMA)", "schema_search_path: TEST_SCHEMA + \",public\")")
+    } else {
+        test_postgresql.to_string()
+    };
+    helper.1 = helper.1.replace(TEST_SQLITE, &test_postgresql);
     const SCHEMA_LOOP: &str = "Schema.statements.each { |sql| Db.exec(sql) }\n";
     if matches!(target, RequireTarget::RubyFamily) && helper.1.contains(SCHEMA_LOOP) {
         // Wrap DDL creation in one transaction on PostgreSQL so hundreds of
@@ -9433,7 +9799,7 @@ fn apply_cable_actions(files: &mut [(String, String)], app: &App) {
         let mut effective: Vec<(&str, &crate::dialect::MethodDef, bool)> = Vec::new();
         let mut own_public: Vec<&str> = Vec::new();
         for (lc, own) in order {
-            for method in &lc.methods {
+            for method in lc.methods() {
                 let name = method.name.as_str();
                 if method.receiver != MethodReceiver::Instance {
                     continue;
@@ -10538,7 +10904,7 @@ enum RequireTarget {
 
 fn puma_boot_hooks(app: &App) -> bool {
     app.library_classes.iter().any(|class| class.name.0.as_str() == crate::ingest::puma_boot::CLASS && {
-        class.methods.iter().any(|method| method.name.as_str() == crate::ingest::puma_boot::BOOTED)
+        class.methods().any(|method| method.name.as_str() == crate::ingest::puma_boot::BOOTED)
     })
 }
 
@@ -11092,7 +11458,7 @@ fn append_cruby_current_attributes_set(files: &mut Vec<(String, String)>, app: &
         let name = class_id.0.as_str();
         let has_custom_set = app.library_classes.iter().any(|lc| {
             lc.name == *class_id
-                && lc.methods.iter().any(|m| {
+                && lc.methods().any(|m| {
                     m.receiver == crate::dialect::MethodReceiver::Class
                         && m.name.as_str() == "set"
                         && !m.name_span.is_synthetic()
@@ -11941,7 +12307,9 @@ fn apply_route_table_root(files: &mut [(String, String)], app: &App) {
     // The test helper's route generation puts the root back among the
     // declarations (`RoutingAssertions#generated_route`).
     const ROOT_INSERT: &str = "        routes.insert(RouteTable.root_position, RouteTable.root)\n";
-    let has_root = crate::lower::flatten_routes(app).iter().any(|r| r.path == "/");
+    // Not the flattened routes alone: a root with a constraint is no route to those, and the Ruby family serves it.
+    let has_root = crate::lower::flatten_routes(app).iter().any(|r| r.path == "/")
+        || files.iter().any(|(path, content)| path == "config/routes.rb" && content.contains("def self.root\n"));
     if has_root {
         return;
     }
@@ -12093,6 +12461,7 @@ fn report_keyword_params(app: &App, target: &str) {
 pub const RUBY_FAMILY_RUNTIME_CONSTANTS: &[&str] = &[
     "ActionController::ParameterMissing",
     "ActionController::UnpermittedParameters",
+    "ActionController::UnfilteredParameters",
     "ActionController::UnknownFormat",
     "ActionController::BadRequest",
     "ActionController::Redirecting::UnsafeRedirectError",
@@ -12348,7 +12717,7 @@ fn unavailable_class_module_construct(name: &str, target: &str) -> Option<&'stat
         | "FileUtils" | "ActiveRecord::ConnectionAdapters::SQLite3Adapter"
         // runtime/spinel/active_support_cache.rb.
         | "ActiveSupport::Cache" | "ActiveSupport::Cache::MemoryStore"
-        | "ActiveSupport::Cache::NullStore"
+        | "ActiveSupport::Cache::NullStore" | "ActiveSupport::Cache::Store"
         // rqrcode_core's / spinel-rqrcode's.
         | "RQRCodeCore::QRCodeRunTimeError" | "RQRCodeCore::QRCodeArgumentError"
         | "GC" | "OpenSSL::HMAC" | "CSV::MalformedCSVError"
@@ -12532,7 +12901,7 @@ fn calls_synthesized_method(recv: &crate::expr::Expr, method: &str, app: &App) -
             m.body.iter().any(|item| matches!(item, crate::dialect::ModelBodyItem::Method { method: def, .. }
                 if def.name.as_str() == method && def.name_span.is_synthetic()))
         }) || app.library_classes.iter().filter(|c| c.name == *id).any(|c| {
-            c.methods.iter().any(|def| def.name.as_str() == method && def.name_span.is_synthetic())
+            c.methods().any(|def| def.name.as_str() == method && def.name_span.is_synthetic())
         })
     })
 }
@@ -12586,7 +12955,7 @@ fn report_unavailable_class_value(
 /// lowers-added exception Consts surveyed from a throwaway controller
 /// lower (emit still lowers controllers after this gate today).
 fn unrolled_define(app: &App, name: crate::span::Span) -> bool {
-    app.models.iter().flat_map(|m| m.methods()).chain(app.library_classes.iter().flat_map(|lc| lc.methods.iter())).any(|m| m.name_span == name)
+    app.models.iter().flat_map(|m| m.methods()).chain(app.library_classes.iter().flat_map(|lc| lc.methods())).any(|m| m.name_span == name)
 }
 
 /// A call of `not_nil!` with no arguments, no block and no diagnostic
@@ -12634,18 +13003,26 @@ fn report_not_nil(expr: &crate::expr::Expr, app: &App, target: &str) {
 
 /// `config_for` parses YAML when it runs
 /// (`runtime/ruby/active_support_configuration_file.rb`). The CRuby and
-/// JRuby trees ship that file, `futamura` runs the app on Rails itself,
-/// and `blog` walks the source as written. Spinel leaves YAML out of its
-/// boot, and the other targets have no YAML parser. A call that ingest
-/// already refused (`ingest::config_for`) keeps that one error.
+/// JRuby trees ship that file, and so does a Spinel tree that calls
+/// `config_for`. `futamura` runs the app on Rails itself, and `blog` walks
+/// the source as written. The other targets have no YAML parser. Spinel
+/// dispatches no `method_missing`, so a key read there needs the type that
+/// only `App::config_for_options` gives. A call that ingest already refused (`ingest::config_for`) keeps that one error.
 fn report_config_for(app: &App, target: BuildTarget) {
-    if matches!(target, BuildTarget::Blog | BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Futamura) {
+    if matches!(target, BuildTarget::Blog | BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Futamura)
+        || (target == BuildTarget::Spinel && app.config_for_options)
+    {
         return;
     }
     // The application's bodies are walked twice: the first walk counts
     // only a call with no receiver or on `self`, which the second walk
     // never counts.
-    fn visit(expr: &crate::expr::Expr, in_application: bool, target: &str) {
+    let reason = if target == BuildTarget::Spinel {
+        "each file that `config_for` reads must exist and hold only sections with keys on the spinel runtime, and one does not".to_string()
+    } else {
+        format!("`config_for` parses its YAML file when it runs, and the {} runtime has no YAML parser", target.as_str())
+    };
+    fn visit(expr: &crate::expr::Expr, in_application: bool, target: &str, reason: &str) {
         let bare = matches!(&*expr.node, crate::expr::ExprNode::Send { recv, .. }
             if recv.as_ref().is_none_or(|r| matches!(&*r.node, crate::expr::ExprNode::SelfRef)));
         if crate::ingest::config_for::may_be_app_config_for(expr, in_application)
@@ -12657,15 +13034,15 @@ fn report_config_for(app: &App, target: BuildTarget) {
                 expr.span,
                 target,
                 "config_for",
-                format!("`config_for` parses its YAML file when it runs, and the {target} runtime has no YAML parser"),
+                reason.to_string(),
             );
         }
-        expr.node.for_each_child(&mut |child| visit(child, in_application, target));
+        expr.node.for_each_child(&mut |child| visit(child, in_application, target, reason));
     }
-    for method in app.rails_application.iter().flat_map(|class| class.methods.iter()) {
-        visit(&method.body, true, target.as_str());
+    for method in app.rails_application.iter().flat_map(|class| class.methods()) {
+        visit(&method.body, true, target.as_str(), &reason);
     }
-    crate::lower::for_each_emit_body_ref(app, &mut |expr| visit(expr, false, target.as_str()));
+    crate::lower::for_each_emit_body_ref(app, &mut |expr| visit(expr, false, target.as_str(), &reason));
 }
 
 /// A generated enum `<column>_before_type_cast` needs the value as
@@ -12693,10 +13070,29 @@ fn report_enum_before_type_cast(app: &App, target: BuildTarget) {
 const UNION_ANSWERED_MODULE_QUERIES: &[&str] =
     &["method_defined?", "public_method_defined?", "private_method_defined?", "include?"];
 
+/// `first_or_create(!)`, and `first_or_initialize` given attributes or a block, called on a class: the CRuby and JRuby
+/// overlay's (`active_record_bang.rb`). Spinel's class answers a plain `first_or_initialize`.
+fn class_first_or(expr: &crate::expr::Expr, target: &str) -> bool {
+    let crate::expr::ExprNode::Send { method, args, block, .. } = &*expr.node else { return false };
+    !matches!(target, "jruby" | "futamura")
+        && matches!(method.as_str(), "first_or_create" | "first_or_create!" | "first_or_initialize")
+        && !(target == "spinel" && method.as_str() == "first_or_initialize" && args.is_empty() && block.is_none())
+}
+
+fn report_class_first_or(expr: &crate::expr::Expr, target: &str) {
+    let crate::expr::ExprNode::Send { method, .. } = &*expr.node else { return };
+    emit::diagnostics::report_unsupported(
+        expr.span,
+        target,
+        "first_or_create on a model class",
+        format!("`{}` called on the class is the Ruby runtime's; the {target} runtime ships none", method.as_str()),
+    );
+}
+
 fn report_unsupported_bundled_constants(app: &App, target: BuildTarget) {
     report_enum_before_type_cast(app, target);
     if puma_boot_hooks(app) && !matches!(target, BuildTarget::Blog | BuildTarget::Futamura | BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Spinel) {
-        let method = app.library_classes.iter().find(|c| c.name.0.as_str() == crate::ingest::puma_boot::CLASS).unwrap().methods.iter()
+        let method = app.library_classes.iter().find(|c| c.name.0.as_str() == crate::ingest::puma_boot::CLASS).unwrap().methods()
             .find(|method| method.name.as_str() == crate::ingest::puma_boot::BOOTED).unwrap();
         emit::diagnostics::report_unsupported(
             method.name_span,
@@ -12840,6 +13236,36 @@ fn report_unsupported_bundled_constants(app: &App, target: BuildTarget) {
             }
         }
     }
+    // `first_or_create` with no receiver is the class's only in a model's class method: elsewhere the name is that
+    // class's own (a controller's private method).
+    fn bare_first_or(expr: &crate::expr::Expr, defined: &dyn Fn(&crate::ident::Symbol) -> bool, target: &str) {
+        if let crate::expr::ExprNode::Send { recv: None, method, .. } = &*expr.node
+            && class_first_or(expr, target)
+            && !defined(method)
+        {
+            report_class_first_or(expr, target);
+        }
+        expr.node.for_each_child(&mut |child| bare_first_or(child, defined, target));
+    }
+    if !matches!(target, BuildTarget::Jruby | BuildTarget::Futamura) {
+        let declared = crate::analyze::merged_source_classes(app);
+        // A subclass of a model is a library class.
+        let methods = app.models.iter().flat_map(|m| m.methods().map(move |method| (&m.name, method))).chain(
+            app.library_classes.iter().flat_map(|c| c.methods().map(move |method| (&c.name, method))),
+        );
+        for (owner, method) in methods {
+            if method.receiver == crate::dialect::MethodReceiver::Class
+                && crate::analyze::ClassInfo::active_record_class(&declared, owner)
+            {
+                let defined = |name: &crate::ident::Symbol| {
+                    crate::analyze::ClassInfo::class_method_implementation_exists(&declared, owner, name)
+                };
+                for expr in method.params.iter().filter_map(|param| param.default.as_ref()).chain([&method.body]) {
+                    bare_first_or(expr, &defined, target.as_str());
+                }
+            }
+        }
+    }
     fn visit(expr: &crate::expr::Expr, app: &App, target: &str) {
         if target == "spinel"
             && let crate::expr::ExprNode::Send { recv: Some(recv), method, args, .. } = &*expr.node
@@ -12857,7 +13283,7 @@ fn report_unsupported_bundled_constants(app: &App, target: BuildTarget) {
                 let cipher = std::cell::Cell::new(false);
                 ty.map_class_ids(&|id| { cipher.set(cipher.get() || (id.0.as_str() == "OpenSSL::Cipher"
                     && !["new", method.as_str()].iter().any(|m| crate::analyze::source_class_method(app, id, m))
-                    && !app.library_classes.iter().any(|c| c.name == *id && c.methods.iter().any(|m|
+                    && !app.library_classes.iter().any(|c| c.name == *id && c.methods().any(|m|
                         m.name.as_str() == "initialize" && m.receiver == crate::dialect::MethodReceiver::Instance)))); id.clone() });
                 cipher.get()
             })
@@ -12890,7 +13316,7 @@ fn report_unsupported_bundled_constants(app: &App, target: BuildTarget) {
                                     .any(|m| crate::analyze::source_class_method(app, id, m))
                                 && !app.library_classes.iter().any(|c| {
                                     c.name == *id
-                                        && c.methods.iter().any(|m| {
+                                        && c.methods().any(|m| {
                                             m.name.as_str() == "initialize"
                                                 && m.receiver == crate::dialect::MethodReceiver::Instance
                                         })
@@ -13072,7 +13498,7 @@ fn report_unsupported_bundled_constants(app: &App, target: BuildTarget) {
                 let matches_owner = |cls: &str| cls == owner || (!rooted && cls.ends_with(&suffix));
                 app.library_classes
                     .iter()
-                    .any(|c| matches_owner(c.name.0.as_str()) && c.constants.iter().any(|(k, _)| k.as_str() == name))
+                    .any(|c| matches_owner(c.name.0.as_str()) && c.own_constants().any(|(k, _)| k.as_str() == name))
             };
             let segs: Vec<&str> = path.iter().map(|s| s.as_str()).skip_while(|s| matches!(*s, "" | "Object")).collect();
             match segs.as_slice() {
@@ -13332,6 +13758,23 @@ fn report_unsupported_bundled_constants(app: &App, target: BuildTarget) {
                 format!("a find-or-create through a scope, with a block, or with `!` is lowered for {target} only in statement position with literal or variable conditions"),
             );
         }
+        if let crate::expr::ExprNode::Send { recv: Some(recv), method, .. } = &*expr.node
+            && recv.decisions & crate::expr::CLASS_OBJECT_VALUE != 0
+            && class_first_or(expr, target)
+        {
+            // `(flag ? A : B).first_or_create`: refused when either class leaves it to Rails.
+            let classes = match recv.ty.as_ref() {
+                Some(crate::ty::Ty::Union { variants }) => variants.as_slice(),
+                Some(ty) => std::slice::from_ref(ty),
+                None => &[],
+            };
+            let declared = crate::analyze::merged_source_classes(app);
+            if classes.iter().any(|ty| matches!(ty, crate::ty::Ty::Class { id, .. }
+                if !crate::analyze::ClassInfo::class_method_implementation_exists(&declared, id, method)))
+            {
+                report_class_first_or(expr, target);
+            }
+        }
         // `translate_site` / `translate_runtime` are reported with their call (`report_i18n_table_sites`).
         if let crate::expr::ExprNode::Send { recv: Some(recv), method, .. } = &*expr.node
             && matches!(&*recv.node, crate::expr::ExprNode::Const { path } if path.iter().map(|s| s.as_str()).skip_while(|s| s.is_empty()).eq(["I18n"]))
@@ -13484,7 +13927,7 @@ fn report_unsupported_bundled_constants(app: &App, target: BuildTarget) {
         )
     });
     for class in &lowered_controllers {
-        for method in &class.methods {
+        for method in class.methods() {
             visit(&method.body);
             for param in &method.params {
                 if let Some(default) = &param.default {
@@ -13588,7 +14031,7 @@ fn report_unsupported_bundled_constants(app: &App, target: BuildTarget) {
             visit(value);
         }
         for class in &module.inner_classes {
-            for method in &class.methods {
+            for method in class.methods() {
                 visit(&method.body);
                 for param in &method.params {
                     if let Some(default) = &param.default {
@@ -13596,7 +14039,7 @@ fn report_unsupported_bundled_constants(app: &App, target: BuildTarget) {
                     }
                 }
             }
-            for (_, value) in &class.constants {
+            for (_, value) in class.constants() {
                 visit(value);
             }
             for call in class.calls() {
@@ -13718,8 +14161,11 @@ fn spinel_files_with_source_markers(
     // `spinel_base_files` (the toolchain tree) and `--target spinel`
     // both come through here. The ruby family calls `spinel_files`
     // directly and keeps `ConfigurationFile`.
-    drop_yaml_configuration_file(&mut files);
+    if !app.config_for_options {
+        drop_yaml_configuration_file(&mut files);
+    }
     inject_spinel_active_support_requires(&mut files, app)?;
+    ship_jbuilder(&mut files)?;
     Ok((files, stems))
 }
 
@@ -14327,6 +14773,7 @@ fn spinel_files(app: &App, fixture: &Path, param_binds: bool, cruby: bool) -> Re
         files.retain(|(p, _)| !DATE_PACKAGE_FILES.contains(&p.as_str()));
     }
     settle_typed_store_dates(&mut files, app)?;
+    settle_clock_columns(&mut files, app)?;
 
     // Always-on AR JSON entrypoint signatures (date rewrite RBS is gated above).
     {
@@ -14361,6 +14808,17 @@ fn spinel_files(app: &App, fixture: &Path, param_binds: bool, cruby: bool) -> Re
     // ships it under its own name.
     files.retain(|(p, _)| p != "runtime/array_column_pg.rb");
     inject_array_column_require(&mut files, app)?;
+
+    // PostgreSQL's hstore text, read and written through the JSON-column seam, only for an app that uses hstore.
+    if app_uses_hstore(app) || (cruby && carried_migrations_use_hstore(fixture)?) {
+        let rbs = crate::runtime_files::read_to_string("runtime/spinel/hstore_column.rbs")
+            .map_err(|e| format!("read runtime/spinel/hstore_column.rbs: {e}"))?;
+        files.push(("sig/runtime/hstore_column.rbs".to_string(), rbs));
+    } else {
+        files.retain(|(p, _)| p != "runtime/hstore_column.rb");
+    }
+    files.retain(|(p, _)| p != "runtime/hstore_column.rbs");
+    inject_hstore_column_require(&mut files)?;
 
     // `encrypts :col` column encryption seam (`ActiveRecord::Encryption`), only
     // for an app that declares `encrypts` or configures encryption at boot.
@@ -14713,6 +15171,7 @@ fn spinel_files(app: &App, fixture: &Path, param_binds: bool, cruby: bool) -> Re
     widen_key_contract(app, &mut files)?;
     widen_unknown_attribute_record(app, &mut files)?;
     controller_state_ivars(&mut files)?;
+    ship_freshness(app, &mut files)?;
     // Relation Base→untyped rewrite is Spinel-only (see
     // `spinel_relation_model_handle` call sites). `ruby_family_runtime_files`
     // shares this tree and must keep Base for CRuby/JRuby Bar A/B.
@@ -14907,7 +15366,7 @@ fn spinel_files(app: &App, fixture: &Path, param_binds: bool, cruby: bool) -> Re
     }
 
     let ((app_files, library_files), route_helpers_rbs) = emit::ruby::route_args::covering_calls(app, || {
-        (emit::ruby::emit_spinel_with_param_binds(app, param_binds, cruby), emit::ruby::emit_library(app))
+        (emit::ruby::emit_spinel_with_param_binds(app, param_binds, cruby), emit::ruby::emit_library_for_target(app, cruby))
     });
     let test_stems = app_test_stems(&app_files);
     files.extend(sort_files(app_files));
@@ -15137,6 +15596,10 @@ fn spinel_files(app: &App, fixture: &Path, param_binds: bool, cruby: bool) -> Re
     drop_solid_queue_standin(app, &mut files);
     apply_job_instances(app, &mut files);
     apply_app_initializers(&mut files, app, RequireTarget::Spinel)?;
+    apply_mail_hooks(&mut files, app)?;
+    if !cruby {
+        apply_cache_store_name(&mut files, false)?;
+    }
     // Not the sending deliveries for an app with no mailer of its own: it sends nothing, and net/smtp and openssl
     // would cost its build about 44% more analysis (real-blog).
     if !cruby {
@@ -15152,6 +15615,65 @@ fn spinel_files(app: &App, fixture: &Path, param_binds: bool, cruby: bool) -> Re
     Ok((files, test_stems))
 }
 
+/// `ActiveSupport::Cache::Store`, the parent Rails' stores share, for an app that names it. Every store of the Spinel
+/// tree is a `Rails::Cache`, so there it is that class by another name. The Ruby family's `Rails.cache` is a class of its
+/// own (`runtime/rails_cache.rb`), so there it is a module both include.
+fn apply_cache_store_name(files: &mut Vec<(String, String)>, cruby: bool) -> Result<(), String> {
+    const NAME: &str = "ActiveSupport::Cache::Store";
+    if !files.iter().any(|(p, c)| p.ends_with(".rb") && !p.starts_with("runtime/") && c.contains(NAME)) {
+        return Ok(());
+    }
+    let (path, text) = if cruby {
+        ("runtime/rails_cache.rb", "\nmodule ActiveSupport\n  module Cache\n    module Store\n    end\n  end\nend\nRails::Cache.include(ActiveSupport::Cache::Store)\nRails::MemoryStore.include(ActiveSupport::Cache::Store)\n")
+    } else {
+        ("runtime/active_support_cache.rb", "\nmodule ActiveSupport\n  module Cache\n    Store = Rails::Cache\n  end\nend\n")
+    };
+    let file = files.iter_mut().find(|(p, _)| p == path).ok_or_else(|| format!("the tree has no {path}"))?;
+    file.1.push_str(text);
+    if !cruby {
+        // Not the alias: Spinel reads a signature's type by the class's own name.
+        for (_, sig) in files.iter_mut().filter(|(p, _)| p.ends_with(".rbs") && !p.starts_with("sig/runtime/")) {
+            *sig = sig.replace(NAME, "Rails::Cache");
+        }
+    }
+    Ok(())
+}
+
+/// `runtime/ruby/action_mailer_hooks.rb` rides the tree only for an app that registers a mail interceptor or observer
+/// (`ingest::mail_hooks`): it redefines how `ActionMailer::Message` delivers, and any other app keeps the plain one.
+fn apply_mail_hooks(files: &mut Vec<(String, String)>, app: &App) -> Result<(), String> {
+    if !app.mail_hooks.wanted() {
+        return Ok(());
+    }
+    // Not redefinitions of the whole methods: the one line the reopened class changes in each.
+    const DELIVERS: &str = "ActionMailer::Base.__deliver_message(self) if @perform_deliveries\n";
+    const ANCHOR: &str = "      unless @attachments.empty?\n        out = out + \"Content-Type: multipart/mixed;";
+    let mailer = files
+        .iter_mut()
+        .find(|(p, _)| p == "runtime/action_mailer.rb")
+        .ok_or("the tree has no runtime/action_mailer.rb")?;
+    if mailer.1.matches(ANCHOR).count() != 1 || mailer.1.matches(DELIVERS).count() != 1 {
+        return Err("runtime/action_mailer.rb: `__push` or `encoded` no longer has the line a mail's hooks take the place of".into());
+    }
+    mailer.1 = mailer.1.replacen(DELIVERS, "__deliver_hooked\n", 1);
+    mailer.1 = mailer.1.replacen(ANCHOR, &format!("      __set_headers.each {{ |header| added = added + header.__line }}\n{ANCHOR}"), 1);
+    mailer.1.push_str("\nrequire_relative \"action_mailer_hooks\"\n");
+    // Not left beside the reopened class's wider signatures: Spinel takes one declaration per method.
+    if let Some((_, sig)) = files.iter_mut().find(|(p, _)| p == "sig/runtime/action_mailer.rbs") {
+        for narrow in ["    def headers: () -> Hash[String, String]\n", "    def []: (String name) -> Header?\n"] {
+            if sig.matches(narrow).count() != 1 {
+                return Err(format!("runtime/action_mailer.rbs no longer declares {:?} once", narrow.trim()));
+            }
+            *sig = sig.replacen(narrow, "", 1);
+        }
+    }
+    for (extension, folder) in [("rb", "runtime"), ("rbs", "sig/runtime")] {
+        let content = crate::runtime_files::read_to_string(&format!("runtime/ruby/action_mailer_hooks.{extension}"))?;
+        files.push((format!("{folder}/action_mailer_hooks.{extension}"), content));
+    }
+    Ok(())
+}
+
 /// geared_pagination's `set_page_and_extract_portion_from` sets `@page` on
 /// the controller (runtime/ruby/action_controller/pagination.rb reopens
 /// `ActionController::Base` to do it). An app that never calls it gets
@@ -15162,8 +15684,8 @@ fn spinel_files(app: &App, fixture: &Path, param_binds: bool, cruby: bool) -> Re
 /// which paginates through it, keeps both.
 /// `ConfigurationFile.parse` loads YAML, and `rails.rb` would pull that
 /// file, and with it spinel's whole psych package, into every Spinel
-/// boot; an app that names YAML gets the require itself (`BUNDLED`).
-/// The ruby family keeps both.
+/// boot; an app that names YAML gets the require itself (`BUNDLED`), and
+/// an app that calls `config_for` keeps the file. The ruby family keeps both.
 fn drop_yaml_configuration_file(files: &mut Vec<(String, String)>) {
     const REQUIRE: &str = "require_relative \"active_support_configuration_file\"\n";
     if let Some((_, rails)) = files.iter_mut().find(|(path, _)| path == "runtime/rails.rb") {
@@ -15535,7 +16057,7 @@ fn apply_test_gem_wiring(files: &mut Vec<(String, String)>, lock: Option<&crate:
     // every understood `stub_request` chain to the slot by the time this
     // scan runs, so on the ruby family the slot's delegate is what reaches
     // the gem — and that is the demand.
-    const TEST_GEMS: [(Marker, &str, &str); 12] = [
+    const TEST_GEMS: [(Marker, &str, &str); 14] = [
         (Marker::AnyText(&["WebMock.", "WebMock::", "HttpStub."]), "webmock", "webmock/minitest"),
         // `MochaBridge.` is the lowering's own spelling of a chain it hands
         // back to the gem (`lower::mocha`), and the paren-less forms are
@@ -15563,6 +16085,10 @@ fn apply_test_gem_wiring(files: &mut Vec<(String, String)>, lock: Option<&crate:
         (Marker::Constant("Marcel"), "marcel", "marcel"),
         (Marker::Constant("Net::SSH"), "net-ssh", "net/ssh"),
         (Marker::Constant("Ed25519"), "ed25519", "ed25519"),
+        // Not required here: `test_support_cruby.rb` loads these two, keeping the gems the runtime stands in for out,
+        // where `RH_<GEM>` says a test names one.
+        (Marker::Constant("FactoryBot"), "factory_bot", ""),
+        (Marker::Constant("Faker"), "faker", ""),
     ];
 
     let mut needed: Vec<(&str, &str)> = Vec::new();
@@ -15579,6 +16105,7 @@ fn apply_test_gem_wiring(files: &mut Vec<(String, String)>, lock: Option<&crate:
                 // for every app, and the blog fixture (which has no such
                 // gem) stopped loading at all.
                 && p != "test/test_helper.rb"
+                && p != "test/test_support_cruby.rb"
                 && match marker {
                     Marker::Constant(konst) => names_constant(c, konst),
                     Marker::AnyText(needles) => needles.iter().any(|n| c.contains(n)),
@@ -15605,7 +16132,7 @@ fn apply_test_gem_wiring(files: &mut Vec<(String, String)>, lock: Option<&crate:
     // app put it.
     if let Some((_, helper)) = files.iter_mut().find(|(p, _)| p == "test/test_helper.rb") {
         for (gem, entry) in &needed {
-            let line = format!("require {entry:?}");
+            let line = if entry.is_empty() { format!("RH_{} = true", gem.to_uppercase()) } else { format!("require {entry:?}") };
             if helper.contains(&line) {
                 continue;
             }
@@ -15638,6 +16165,22 @@ fn apply_test_gem_wiring(files: &mut Vec<(String, String)>, lock: Option<&crate:
             patch_webmock_api_include(helper);
         }
     }
+    let mut declared: Vec<&str> = needed.iter().map(|(gem, _)| *gem).collect();
+    for (gem, companions) in LOCKED_COMPANIONS {
+        if !declared.contains(gem) {
+            continue;
+        }
+        for companion in *companions {
+            if !declared.contains(companion) && lock.is_some_and(|l| l.has(companion)) {
+                declared.push(companion);
+            }
+        }
+    }
+    declare_test_gems(files, &declared);
+}
+
+/// The emitted Gemfile's `group :test`, with each of `gems` it does not name yet.
+fn declare_test_gems(files: &mut Vec<(String, String)>, gems: &[&str]) {
     // Declared as well as required: a tree whose tests load a gem its
     // Gemfile does not name is a tree that only runs where the gem
     // happens to be installed, which is exactly how three ambient
@@ -15651,18 +16194,7 @@ fn apply_test_gem_wiring(files: &mut Vec<(String, String)>, lock: Option<&crate:
              # tree runs where the gems are NOT already installed.\n\
              group :test do\n",
         );
-        let mut declared: Vec<&str> = needed.iter().map(|(gem, _)| *gem).collect();
-        for (gem, companions) in LOCKED_COMPANIONS {
-            if !declared.contains(gem) {
-                continue;
-            }
-            for companion in *companions {
-                if !declared.contains(companion) && lock.is_some_and(|l| l.has(companion)) {
-                    declared.push(companion);
-                }
-            }
-        }
-        for gem in &declared {
+        for gem in gems {
             if gemfile.contains(&format!("gem {gem:?}")) {
                 continue;
             }
@@ -16863,8 +17395,7 @@ fn propshaft_stylesheet_asset_name(app: &App, stem: &str) -> Option<String> {
         .is_some_and(|lock| lock.has("propshaft"))
         && app.rails_application.as_ref().is_some_and(|class| {
             class
-                .methods
-                .iter()
+                .methods()
                 .any(|method| method.name.as_str() == "propshaft_asset_path")
         });
     if !propshaft {
@@ -19976,7 +20507,7 @@ fn carry_source_file_path_targets(
     let mut needed = BTreeSet::new();
     crate::lower::for_each_emit_body_ref(app, &mut |e| collect(e, &mut needed));
     for lc in &app.library_classes {
-        for (_, val) in &lc.constants {
+        for (_, val) in lc.constants() {
             collect(val, &mut needed);
         }
         for init in lc.ran.variables() {
@@ -20155,7 +20686,7 @@ fn carry_rails_root_joined_files(
         collect(&view.body, &mut candidates);
     }
     for lc in &app.library_classes {
-        for (_, val) in &lc.constants {
+        for (_, val) in lc.constants() {
             collect(val, &mut candidates);
         }
     }
@@ -20176,10 +20707,10 @@ fn carry_rails_root_joined_files(
             collect(&helper.body, &mut candidates);
         }
         for inner in &tm.inner_classes {
-            for (_, val) in &inner.constants {
+            for (_, val) in inner.constants() {
                 collect(val, &mut candidates);
             }
-            for method in &inner.methods {
+            for method in inner.methods() {
                 collect(&method.body, &mut candidates);
             }
         }
@@ -20706,7 +21237,7 @@ fn walk_ruby(
 }
 
 /// Copy `.rb` FactoryBot definition files from `test/factories/` and
-/// `spec/factories/` for the Ruby target. Rejects hidden entries and symlinks,
+/// `spec/factories/`, and `test/factories.rb` / `spec/factories.rb`, for the Ruby target. Rejects hidden entries and symlinks,
 /// and enforces canonical containment inside `fixture`. Secret data-filename
 /// filtering is intentionally not applied because these are Ruby code files
 /// (e.g. `test/factories/api_tokens.rb`), not raw data/credential assets.
@@ -20746,6 +21277,15 @@ fn carry_factory_files(fixture: &Path, out: &mut Vec<(String, String)>) -> Resul
     }
 
     let Ok(canon_fixture) = fs::canonicalize(fixture) else { return Ok(()) };
+    for single in ["test/factories.rb", "spec/factories.rb"] {
+        let path = fixture.join(single);
+        if fs::symlink_metadata(&path).is_ok_and(|m| m.is_file())
+            && fs::canonicalize(&path).is_ok_and(|p| p.starts_with(&canon_fixture))
+            && let Ok(text) = fs::read_to_string(&path)
+        {
+            out.push((single.to_string(), text));
+        }
+    }
     for (src_rel, dst_prefix) in [
         ("test/factories", "test/factories/"),
         ("spec/factories", "spec/factories/"),
@@ -20820,9 +21360,8 @@ mod tests {
     fn puma_boot_hooks_refuse_a_missing_native_startup_anchor() {
         let mut app = App::new();
         app.library_classes.push(crate::dialect::LibraryClass {
-            methods: crate::runtime_src::parse_methods("def __roundhouse_puma_after_booted\n  nil\nend").unwrap(),
             ..crate::dialect::LibraryClass::new(crate::ident::ClassId(crate::ident::Symbol::from(crate::ingest::puma_boot::CLASS)))
-        });
+        }.with_methods(crate::runtime_src::parse_methods("def __roundhouse_puma_after_booted\n  nil\nend").unwrap()));
         let mut files = vec![("main.rb".into(), "Main.configure_default_adapter!\n".into())];
         let error = apply_puma_boot_hooks(&mut files, &app, RequireTarget::Spinel).unwrap_err();
         assert!(error.contains("main.rb lost its configure_default_adapter! anchor"), "{error}");
@@ -21080,7 +21619,7 @@ mod tests {
         let mut empty_reopen = app.library_classes.iter()
             .find(|class| class.name.0.as_str() == "RawValues")
             .unwrap().clone();
-        empty_reopen.methods.clear();
+        empty_reopen.set_methods(Vec::new());
         app.library_classes.insert(0, empty_reopen);
         let receiver = |node, ty| {
             let mut expr = Expr::new(Span::synthetic(), node);
@@ -21151,7 +21690,7 @@ mod tests {
         ].into_iter().map(|(path, text)| (PathBuf::from(path), text.as_bytes().to_vec())).collect();
         let mut base = crate::ingest::ingest_app_from_tree(tree).unwrap();
         let method = base.library_classes.iter().find(|class| class.name.0.as_str() == "Probe")
-            .unwrap().methods[0].clone();
+            .unwrap().method_at(0).clone();
         base.library_classes.clear();
 
         for root in 0..8 {
@@ -21776,10 +22315,7 @@ mod tests {
                    "/assets/actiontext.js",
                    "/assets/nowhere.js"]
                 .iter()
-                .map(|p| crate::app::ImportmapPin {
-                    name: p.to_string(),
-                    path: p.to_string(),
-                })
+                .map(|p| crate::app::ImportmapPin::new(*p, *p))
                 .collect(),
         });
         let mut files = vec![
@@ -21829,7 +22365,7 @@ mod tests {
         app.importmap = Some(crate::app::Importmap {
             pins: ["/assets/application-bfcdf840.js", "/assets/controllers/index-ee64e1f1.js", "/assets/stray-0123abcd.js"]
                 .iter()
-                .map(|p| crate::app::ImportmapPin { name: p.to_string(), path: p.to_string() })
+                .map(|p| crate::app::ImportmapPin::new(*p, *p))
                 .collect(),
         });
         // application's compiled bytes differ from its source (a rewritten RAILS_ASSET_URL); index's do not.

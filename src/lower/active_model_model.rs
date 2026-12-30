@@ -90,7 +90,7 @@ pub fn apply_active_model_model_synthesis(app: &mut App) -> Vec<Diagnostic> {
         if !lc.includes().any(|i| i.0.as_str() == MODULE) {
             continue;
         }
-        let errors_read = lc.methods.iter().filter(|m| m.receiver == MethodReceiver::Instance).find_map(|m| reads_errors(&m.body));
+        let errors_read = lc.methods().filter(|m| m.receiver == MethodReceiver::Instance).find_map(|m| reads_errors(&m.body));
         if let Some(span) = errors_read.filter(|_| !supplies_errors.contains(&lc.name)) {
             let reason = "class reads `errors`, which only a file's own tableless model has";
             let mut diag = crate::lower::residue_diagnostic(
@@ -122,26 +122,37 @@ pub fn apply_active_model_model_synthesis(app: &mut App) -> Vec<Diagnostic> {
             ));
             continue;
         }
-        let (writers, custom_setters) = attribute_writers(&lc.methods);
-        let owner = lc.name.clone();
-        if !defines(lc, "initialize") {
-            lc.methods.push(attributes_initialize(&owner, Span::synthetic(), &writers, &custom_setters, &custom_setters));
+        synthesize(lc);
+    }
+    // Not one it declines: no app is refused for its test's class, which stays as it was written.
+    for lc in app.test_modules.iter_mut().flat_map(|tm| &mut tm.inner_classes) {
+        let reads_errors = lc.methods().any(|m| reads_errors(&m.body).is_some());
+        if lc.includes().any(|i| i.0.as_str() == MODULE) && !reads_errors && decline_reason(lc).is_none() {
+            synthesize(lc);
         }
-        if !defines(lc, "assign_attributes") {
-            lc.methods.push(attributes_assign_attributes(&owner, Span::synthetic(), &writers));
-        }
-        if !defines(lc, "valid?") {
-            lc.methods.push(constant_predicate(&owner, "valid?", true));
-        }
-        if !defines(lc, "invalid?") {
-            lc.methods.push(constant_predicate(&owner, "invalid?", false));
-        }
-        if !defines(lc, "persisted?") {
-            lc.methods.push(constant_predicate(&owner, "persisted?", false));
-        }
-        lc.retain_includes(|i| i.0.as_str() != MODULE);
     }
     diags
+}
+
+fn synthesize(lc: &mut LibraryClass) {
+    let (writers, custom_setters) = attribute_writers(lc.methods());
+    let owner = lc.name.clone();
+    if !defines(lc, "initialize") {
+        lc.add_method(attributes_initialize(&owner, Span::synthetic(), &writers, &custom_setters, &custom_setters));
+    }
+    if !defines(lc, "assign_attributes") {
+        lc.add_method(attributes_assign_attributes(&owner, Span::synthetic(), &writers));
+    }
+    if !defines(lc, "valid?") {
+        lc.add_method(constant_predicate(&owner, "valid?", true));
+    }
+    if !defines(lc, "invalid?") {
+        lc.add_method(constant_predicate(&owner, "invalid?", false));
+    }
+    if !defines(lc, "persisted?") {
+        lc.add_method(constant_predicate(&owner, "persisted?", false));
+    }
+    lc.retain_includes(|i| i.0.as_str() != MODULE);
 }
 
 /// Does a module the class includes, or one its ancestors do, define `errors`?
@@ -178,7 +189,7 @@ fn decline_reason(lc: &LibraryClass) -> Option<&'static str> {
     if defines(lc, "validate") || declares_validates(lc) {
         return Some("class declares validations, which this pass does not lower");
     }
-    if attribute_writers(&lc.methods).0.is_empty() {
+    if attribute_writers(lc.methods()).0.is_empty() {
         return Some("class declares no attribute writers to assign through");
     }
     None
@@ -199,8 +210,7 @@ fn reads_errors(e: &Expr) -> Option<Span> {
 }
 
 fn defines(lc: &LibraryClass, name: &str) -> bool {
-    lc.methods
-        .iter()
+    lc.methods()
         .any(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == name)
 }
 
@@ -218,7 +228,7 @@ fn declares_validates(lc: &LibraryClass) -> bool {
 /// 1-arg `def foo=` setters), in declaration order, using the effective (final)
 /// visibility of each writer. Returns `(all_public_writers, custom_setters)`
 /// so `initialize` routes hand-written setters through their setter method.
-fn attribute_writers(methods: &[MethodDef]) -> (Vec<Symbol>, Vec<Symbol>) {
+fn attribute_writers<'a>(methods: impl Iterator<Item = &'a MethodDef>) -> (Vec<Symbol>, Vec<Symbol>) {
     let mut effective: crate::det::HashMap<Symbol, (crate::dialect::MethodVisibility, bool)> =
         crate::det::HashMap::default();
     let mut order: Vec<Symbol> = Vec::new();

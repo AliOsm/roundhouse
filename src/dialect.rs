@@ -13,7 +13,7 @@ use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 
 use crate::effect::EffectSet;
-use crate::expr::{Expr, ExprNode, LValue, Literal};
+use crate::expr::{Expr, ExprNode, Literal};
 use crate::ident::{ClassId, Symbol, TableRef};
 use crate::span::Span;
 use crate::ty::{FnTy, Row, Ty};
@@ -157,6 +157,10 @@ pub struct Model {
     /// before 7.1, or it sets `active_record.run_after_transaction_callbacks_in_order_defined = false`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub commit_callbacks_reversed: bool,
+    /// The classes the app keeps quiet with `suppressing_turbo_broadcasts`, stamped after analysis by
+    /// `lower::broadcast_calls::suppress`; the lowering of a broadcast asks before it sends for one of them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub suppressed_broadcasts: Vec<ClassId>,
 
     /// `serialize … coder: Const` paths that resolve to a program class with its own `load` and `dump` (stamped by
     /// `lower::serialize::stamp_singleton_coders` at the end of ingest). Only these are claimed as coder classes.
@@ -518,6 +522,22 @@ pub enum CounterCache {
     Column(Symbol),
 }
 
+/// One `before_add:`, `after_add:`, `before_remove:` or `after_remove:` option of a has_many.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AssociationCallback {
+    pub kind: Symbol,
+    /// In their order; `None` when one of them is a form no target expands.
+    pub handlers: Option<Vec<AssociationCallbackHandler>>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum AssociationCallbackHandler {
+    Method(Symbol),
+    /// `->(owner, record) { … }`, its body as source: it closes over nothing, so a method of the owner's can hold it.
+    Proc { owner: String, record: String, body: String },
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Association {
@@ -629,6 +649,9 @@ pub enum Association {
         /// blockless common case.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         extension: Vec<MethodDef>,
+        /// `before_add:` and its three siblings, as written, for the ruby family to expand (`ingest::has_many_hold`).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        callbacks: Vec<AssociationCallback>,
         /// `primary_key: :source_id` — the OWNER column the foreign key
         /// matches (Rails' `join_primary_key`). `None` means the owner's
         /// own key, `id`. Every reader of this association must go
@@ -1214,6 +1237,27 @@ impl UnsupportedFormal {
     }
 }
 
+impl MethodDef {
+    /// What the name of a definition a later one of its name replaced starts with, then its number and `_`.
+    const REPLACED: &str = "__roundhouse_replaced_";
+
+    /// Names a definition a macro's later one of the name replaced, `number` among those of the call. Every pass
+    /// sees it as a method of its own, and the emit writes the name it had, where the macro defined it.
+    pub fn hide_replaced(&mut self, number: usize) {
+        self.name = Symbol::from(format!("{}{number}_{}", Self::REPLACED, self.name.as_str()));
+    }
+
+    /// The name such a definition had; none for any other method.
+    pub fn replaced_name(&self) -> Option<&str> {
+        self.name.as_str().strip_prefix(Self::REPLACED)?.split_once('_').map(|(_, name)| name)
+    }
+
+    /// The name a call that runs while the class loads may reach it by: that of a replaced definition is the one it had.
+    pub fn load_time_name(&self) -> &str {
+        self.replaced_name().unwrap_or(self.name.as_str())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MethodDef {
     pub name: Symbol,
@@ -1345,25 +1389,13 @@ pub struct LibraryClass {
     /// Synthetic for synthesized classes and modules with no parent.
     #[serde(default, skip_serializing_if = "Span::is_synthetic")]
     pub parent_span: Span,
-    /// The modules this opening includes, in the order Ruby takes them.
-    /// Read through [`LibraryClass::includes`] and its neighbours.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub include_list: Vec<Include>,
     /// What this opening ran, in run order: see [`crate::class_body`].
-    /// Empty for a class with no source body of its own. A pass that
-    /// gives a class a constant, class variable, call or `include` written in
-    /// source follows it with `class_body::record` or `record_at`.
-    /// It holds the class object's own `@x` and `@@x` writes itself
-    /// (`ran.variables()`): methods inherit, but an `@x` does not. It holds
-    /// the calls no other list takes too (`LibraryClass::calls`).
+    /// It holds the class's constants (`LibraryClass::constants`), the class
+    /// object's own `@x` and `@@x` writes (`ran.variables()`): methods
+    /// inherit, but an `@x` does not. It holds the calls no other list takes
+    /// too (`LibraryClass::calls`), and the includes (`LibraryClass::includes`).
     #[serde(default, skip_serializing_if = "crate::class_body::ClassBody::is_empty")]
     pub ran: crate::class_body::ClassBody,
-    /// All instance + class methods in the class. `attr_reader` /
-    /// `attr_writer` / `attr_accessor` are lowered to synthetic
-    /// `MethodDef`s at ingest time (not preserved as attr declarations
-    /// — surface form is sacrificed for downstream uniformity per the
-    /// lowerer-first architecture).
-    pub methods: Vec<MethodDef>,
     /// Schema columns this class stores that the DB declares NULLABLE.
     /// The slot types already say `Union{[T, Nil]}`, but that shape is
     /// not by itself a column: a framework slot like Flash's `@notice`
@@ -1390,17 +1422,16 @@ pub struct LibraryClass {
     /// instantiated it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<LibraryClassOrigin>,
-    /// Class-level constant definitions (`NAME = <expr>`), in source
-    /// order. Carried from a controller's / model's class body so refs
-    /// like `ApplicationController::TAG_FILTER_COOKIE` or
-    /// `Story::COMMENTABLE_DAYS` resolve. Emitted before the methods.
-    /// Most synthesized classes have none.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub constants: Vec<(Symbol, Expr)>,
     /// Class-body `if` / `unless` statements whose branches define
     /// methods. See [`ConditionalDefinitions`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub conditional_definitions: Vec<ConditionalDefinitions>,
+    /// True when the class body itself says `extend T::Generic`, i.e. the
+    /// class is a Sorbet generic and `Foo[Bar]` on it applies type
+    /// arguments rather than indexing. `T::Sig` / `T::Helpers` don't set it,
+    /// and a module never does, so `Mod[X]` on one stays a `[]` send.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_sorbet_generic: bool,
 }
 
 impl LibraryClass {
@@ -1414,13 +1445,11 @@ impl LibraryClass {
             is_module: false,
             parent: None,
             parent_span: Span::synthetic(),
-            include_list: Vec::new(),
-            methods: Vec::new(),
             nullable_columns: Vec::new(),
             unopened_name_segments: Vec::new(),
             origin: None,
-            constants: Vec::new(),
             conditional_definitions: Vec::new(),
+            is_sorbet_generic: false,
         }
     }
 
@@ -1462,19 +1491,180 @@ impl LibraryClass {
         self.ran.insert_calls(index, calls);
     }
 
+    /// Gives the class another body and keeps its methods, which assigning `ran` would drop. For a class just
+    /// made: what its macros defined would lose its place.
+    pub fn replace_body(&mut self, ran: crate::class_body::ClassBody) {
+        debug_assert!(!self.methods().any(|m| m.replaced_name().is_some()));
+        let methods = self.take_methods();
+        self.ran = ran;
+        self.add_methods(methods);
+    }
+
+    /// The class's methods, in run order.
+    pub fn methods(&self) -> impl DoubleEndedIterator<Item = &MethodDef> + Clone + '_ {
+        self.ran.methods()
+    }
+
+    pub fn methods_mut(&mut self) -> impl DoubleEndedIterator<Item = &mut MethodDef> + '_ {
+        self.ran.methods_mut()
+    }
+
+    /// The body of each method, then the value of each constant.
+    pub fn bodies_mut(&mut self) -> impl Iterator<Item = &mut Expr> + '_ {
+        self.ran.bodies_mut()
+    }
+
+    pub fn has_methods(&self) -> bool {
+        self.methods().next().is_some()
+    }
+
+    pub fn method_count(&self) -> usize {
+        self.methods().count()
+    }
+
+    /// The method at `index` of [`LibraryClass::methods`].
+    pub fn method_at(&self, index: usize) -> &MethodDef {
+        self.methods().nth(index).expect("a method at the index")
+    }
+
+    pub fn method_at_mut(&mut self, index: usize) -> &mut MethodDef {
+        self.methods_mut().nth(index).expect("a method at the index")
+    }
+
+    pub fn add_method(&mut self, method: MethodDef) {
+        self.ran.add_method(method);
+    }
+
+    pub fn add_methods(&mut self, methods: impl IntoIterator<Item = MethodDef>) {
+        self.ran.add_methods(methods);
+    }
+
+    /// See [`ClassBody::add_overridable_methods`].
+    pub fn add_overridable_methods(&mut self, methods: impl IntoIterator<Item = MethodDef>) {
+        self.ran.add_overridable_methods(methods);
+    }
+
+    /// Drops the methods `keep` refuses.
+    pub fn retain_methods(&mut self, mut keep: impl FnMut(&MethodDef) -> bool) {
+        self.ran.extract_methods(|method| !keep(method));
+    }
+
+    /// Removes the methods `taken` picks, and gives them.
+    pub fn extract_methods(&mut self, taken: impl FnMut(&mut MethodDef) -> bool) -> Vec<MethodDef> {
+        self.ran.extract_methods(taken)
+    }
+
+    /// Removes every method, and gives them.
+    pub fn take_methods(&mut self) -> Vec<MethodDef> {
+        self.ran.extract_methods(|_| true)
+    }
+
+    /// The methods of a class given up for them.
+    pub fn into_methods(mut self) -> Vec<MethodDef> {
+        self.take_methods()
+    }
+
+    pub fn set_methods(&mut self, methods: Vec<MethodDef>) {
+        self.take_methods();
+        self.add_methods(methods);
+    }
+
+    /// For what changes the methods as a list.
+    pub fn edit_methods<R>(&mut self, edit: impl FnOnce(&mut Vec<MethodDef>) -> R) -> R {
+        self.ran.edit_methods(edit)
+    }
+
+    /// The class with `methods` added: what a literal ends with.
+    pub fn with_methods(mut self, methods: impl IntoIterator<Item = MethodDef>) -> Self {
+        self.add_methods(methods);
+        self
+    }
+
+    /// The class's constants, each a name and its value, in run order.
+    pub fn constants(&self) -> impl DoubleEndedIterator<Item = &(Symbol, Expr)> + Clone + '_ {
+        self.ran.constants()
+    }
+
+    /// The constants that are the class's own (`Outer::LIMIT`), without the top-level ones it only hosts.
+    pub fn own_constants(&self) -> impl DoubleEndedIterator<Item = &(Symbol, Expr)> + Clone + '_ {
+        self.ran.own_constants()
+    }
+
+    /// The top-level constants (`::LIMIT`) the class only hosts.
+    pub fn hosted_constants(&self) -> impl DoubleEndedIterator<Item = &(Symbol, Expr)> + Clone + '_ {
+        self.ran.hosted_constants()
+    }
+
+    /// Whether `constant`, one of [`LibraryClass::constants`], is a top-level one.
+    pub fn hosts(&self, constant: &(Symbol, Expr)) -> bool {
+        self.hosted_constants().any(|hosted| std::ptr::eq(hosted, constant))
+    }
+
+    /// Each constant's value by the full name Ruby gives it: `Outer::LIMIT` for the class's own, `LIMIT` for a
+    /// top-level one it hosts.
+    pub fn constants_by_full_name(&self) -> impl Iterator<Item = (String, &Expr)> + '_ {
+        self.constants().map(|constant| {
+            let (name, value) = constant;
+            let full = if self.hosts(constant) { name.as_str().to_string() } else { format!("{}::{name}", self.name.0) };
+            (full, value)
+        })
+    }
+
+    pub fn constants_mut(&mut self) -> impl DoubleEndedIterator<Item = &mut (Symbol, Expr)> + '_ {
+        self.ran.constants_mut()
+    }
+
+    pub fn constant_at(&self, index: usize) -> &(Symbol, Expr) {
+        self.constants().nth(index).expect("a constant at this index")
+    }
+
+    pub fn constant_count(&self) -> usize {
+        self.constants().count()
+    }
+
+    pub fn has_constants(&self) -> bool {
+        self.constants().next().is_some()
+    }
+
+    /// The same as a list of its own.
+    pub fn cloned_constants(&self) -> Vec<(Symbol, Expr)> {
+        self.constants().cloned().collect()
+    }
+
+    /// One more constant, placed by where it is written.
+    pub fn add_constant(&mut self, name: Symbol, value: Expr) {
+        self.ran.add_constant(name, value);
+    }
+
+    /// Drops the constants, and answers them.
+    pub fn take_constants(&mut self) -> Vec<(Symbol, Expr)> {
+        let constants = self.cloned_constants();
+        self.ran.retain_constants(|_| false);
+        constants
+    }
+
+    /// Keeps the constants `keep` answers for.
+    pub fn retain_constants(&mut self, keep: impl FnMut(&(Symbol, Expr)) -> bool) {
+        self.ran.retain_constants(keep);
+    }
+
     /// The modules this opening includes.
-    pub fn includes(&self) -> impl DoubleEndedIterator<Item = &ClassId> + ExactSizeIterator + Clone + '_ {
-        self.include_list.iter().map(|include| &include.module)
+    pub fn includes(&self) -> impl DoubleEndedIterator<Item = &ClassId> + Clone + '_ {
+        self.include_entries().map(|include| &include.module)
     }
 
     /// Each include with its span and statement.
-    pub fn include_entries(&self) -> std::slice::Iter<'_, Include> {
-        self.include_list.iter()
+    pub fn include_entries(&self) -> impl DoubleEndedIterator<Item = &Include> + Clone + '_ {
+        self.ran.includes()
+    }
+
+    fn include_entry(&self, index: usize) -> &Include {
+        self.include_entries().nth(index).expect("an include at this index")
     }
 
     /// [`Include::source`] of the include at `index`.
     pub fn include_source(&self, index: usize) -> Option<Span> {
-        self.include_list[index].source()
+        self.include_entry(index).source()
     }
 
     /// The same as a list of its own.
@@ -1483,19 +1673,19 @@ impl LibraryClass {
     }
 
     pub fn include_at(&self, index: usize) -> &ClassId {
-        &self.include_list[index].module
+        &self.include_entry(index).module
     }
 
     pub fn include_span_at(&self, index: usize) -> Span {
-        self.include_list[index].span
+        self.include_entry(index).span
     }
 
     pub fn include_count(&self) -> usize {
-        self.include_list.len()
+        self.include_entries().count()
     }
 
     pub fn has_includes(&self) -> bool {
-        !self.include_list.is_empty()
+        self.include_entries().next().is_some()
     }
 
     pub fn has_include(&self, module: &ClassId) -> bool {
@@ -1504,124 +1694,53 @@ impl LibraryClass {
 
     /// Where each `include` call is, in step with [`LibraryClass::includes`];
     /// synthetic for one no source wrote.
-    pub fn include_spans(&self) -> impl DoubleEndedIterator<Item = &Span> + ExactSizeIterator + Clone + '_ {
-        self.include_list.iter().map(|include| &include.span)
-    }
-
-    /// The statement each include came from, when that is recorded for all.
-    pub fn include_statement_ids(&self) -> Option<Vec<u32>> {
-        self.include_list.iter().map(|include| include.statement).collect()
-    }
-
-    fn fresh_statement(&self) -> Option<u32> {
-        self.include_statement_ids().filter(|ids| !ids.is_empty()).map(|ids| include_statements::fresh(&ids))
+    pub fn include_spans(&self) -> impl DoubleEndedIterator<Item = &Span> + Clone + '_ {
+        self.include_entries().map(|include| &include.span)
     }
 
     /// Keeps the modules `keep` answers for.
     pub fn retain_includes(&mut self, mut keep: impl FnMut(&ClassId) -> bool) {
-        self.include_list.retain(|include| keep(&include.module));
+        self.ran.retain_includes(|include| keep(&include.module));
     }
 
     /// Keeps the entries `keep` answers for, where it needs an include's span.
     pub fn retain_include_entries(&mut self, keep: impl FnMut(&Include) -> bool) {
-        self.include_list.retain(keep);
+        self.ran.retain_includes(keep);
     }
 
     /// The included modules, to rename in place.
     pub fn includes_mut(&mut self) -> impl Iterator<Item = &mut ClassId> + '_ {
-        self.include_list.iter_mut().map(|include| &mut include.module)
+        self.ran.includes_mut().map(|include| &mut include.module)
     }
 
     pub fn include_mut(&mut self, index: usize) -> &mut ClassId {
-        &mut self.include_list[index].module
-    }
-
-    pub fn set_includes(&mut self, includes: Vec<Include>) {
-        self.include_list = includes;
+        self.includes_mut().nth(index).expect("an include at this index")
     }
 
     pub fn clear_includes(&mut self) {
-        self.include_list.clear();
+        self.ran.retain_includes(|_| false);
     }
 
-    /// `module` ahead of the include at `index`, as part of its statement and
-    /// at its span.
-    pub fn insert_include_beside(&mut self, index: usize, module: ClassId) {
-        let beside = self.include_list[index].clone();
-        self.include_list.insert(index, Include { module, ..beside });
-    }
-
-    /// `module` at `index`, as a statement of its own.
+    /// `module` at `index`.
     pub fn insert_include(&mut self, index: usize, module: ClassId, span: Span) {
-        let statement = self.fresh_statement();
-        self.include_list.insert(index, Include { module, span, statement });
-    }
-
-    /// Records each include's statement from the spans, where none is recorded.
-    pub fn record_include_statements(&mut self) {
-        if self.include_statement_ids().is_some() {
-            return;
-        }
-        let spans: Vec<Span> = self.include_spans().copied().collect();
-        for (include, id) in self.include_list.iter_mut().zip(include_statements::of_spans(&spans)) {
-            include.statement = Some(id);
-        }
-    }
-
-    /// Every include written at `span`, as one `call` there.
-    pub fn move_includes_to(&mut self, span: Span) {
-        let recorded = self.include_statement_ids().is_some();
-        for include in &mut self.include_list {
-            include.span = span;
-            include.statement = recorded.then_some(0);
-        }
+        self.ran.insert_include(index, Include { module, span });
     }
 
     /// The includes of another opening of this class that this one lacks.
     pub fn include_missing(&mut self, other: &LibraryClass) {
         let missing: Vec<Include> =
-            other.include_list.iter().filter(|include| !self.has_include(&include.module)).cloned().collect();
-        self.include_list.extend(missing);
+            other.include_entries().filter(|include| !self.has_include(&include.module)).cloned().collect();
+        missing.into_iter().for_each(|include| self.ran.add_include(include));
     }
 
-    /// One more `include`, after those there are: of the last statement when
-    /// it shares that one's span, else a statement of its own.
+    /// One more `include`, after those there are.
     pub fn push_include(&mut self, module: ClassId, span: Span) {
-        let statement = match self.include_list.last() {
-            Some(last) if last.span == span && !span.is_synthetic() => last.statement,
-            _ => self.fresh_statement(),
-        };
-        self.include_list.push(Include { module, span, statement });
+        self.ran.add_include(Include { module, span });
     }
 
-    /// An `include` a pass adds ahead of the others, a statement of its own
-    /// with no source.
+    /// An `include` a pass adds ahead of the others, with no source.
     pub fn prepend_include(&mut self, module: ClassId) {
-        let statement = self.fresh_statement();
-        self.include_list.insert(0, Include { module, span: Span::synthetic(), statement });
-    }
-
-    /// Another body's includes after these. Ids of one body say nothing in
-    /// another, so they are numbered on from these; a side with none recorded
-    /// reads its statements from its spans.
-    pub fn append_includes(&mut self, mut other: Vec<Include>) {
-        let recorded = |list: &[Include]| !list.is_empty() && list.iter().all(|i| i.statement.is_some());
-        if recorded(&self.include_list) || recorded(&other) {
-            let number = |list: &mut [Include], from: u32| {
-                let ids = match list.iter().map(|i| i.statement).collect::<Option<Vec<_>>>() {
-                    Some(ids) => ids,
-                    None => include_statements::of_spans(&list.iter().map(|i| i.span).collect::<Vec<_>>()),
-                };
-                let low = ids.iter().min().copied().unwrap_or(0);
-                for (include, id) in list.iter_mut().zip(ids) {
-                    include.statement = Some(from + (id - low));
-                }
-            };
-            number(&mut self.include_list, 0);
-            let from = self.include_list.iter().filter_map(|i| i.statement).max().map_or(0, |id| id + 1);
-            number(&mut other, from);
-        }
-        self.include_list.extend(other);
+        self.insert_include(0, module, Span::synthetic());
     }
 
     /// The first of this opening's spans that points at a source, which
@@ -1633,9 +1752,9 @@ impl LibraryClass {
     pub fn source_span(&self) -> Option<Span> {
         std::iter::once(self.parent_span)
             .chain(self.include_spans().copied())
-            .chain(self.constants.iter().map(|(_, v)| v.span))
-            .chain(self.methods.iter().map(|m| m.name_span))
-            .chain(self.methods.iter().map(|m| m.body.span))
+            .chain(self.constants().map(|(_, v)| v.span))
+            .chain(self.methods().map(|m| m.name_span))
+            .chain(self.methods().map(|m| m.body.span))
             .chain(self.ran.variables().map(|e| e.span))
             .chain(self.ran.calls().map(|c| c.span))
             .find(|s| !s.is_synthetic())
@@ -1666,10 +1785,6 @@ impl LibraryClass {
         }
     }
 
-    pub(crate) fn data_class_constant(&self, index: usize) -> bool {
-        matches!(&self.origin, Some(LibraryClassOrigin::DataDefine { class_constant_start: Some(start), .. }) if index >= *start)
-    }
-
     pub(crate) fn data_constructor_visibility(&self) -> Option<Span> {
         self.data_define()?;
         self.ran.calls().find(|call| {
@@ -1681,23 +1796,13 @@ impl LibraryClass {
         }).map(|call| call.span)
     }
 
-    /// Direct source `@ivar` / compound `@ivar` writes — the shapes that
+    /// Source statements that touch an `@ivar` (`touches_class_ivar`), which
     /// need source-ordered emission. Synthetic `mattr_*` / `cattr_*` `@@`
     /// seeds and other framework initialization stay on the partitioned
     /// path.
     pub fn has_source_ivar_initializers(&self) -> bool {
         self.ran.variables().any(|expr| {
-            !expr.span.is_synthetic()
-                && matches!(
-                    &*expr.node,
-                    ExprNode::Assign {
-                        target: LValue::Ivar { .. },
-                        ..
-                    } | ExprNode::OpAssign {
-                        target: LValue::Ivar { .. },
-                        ..
-                    }
-                )
+            !expr.span.is_synthetic() && crate::lower::model_to_library::touches_class_ivar(expr)
         })
     }
 }
@@ -1815,8 +1920,6 @@ pub enum LibraryClassOrigin {
     DataDefine {
         members: Vec<Symbol>,
         span: Span,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        class_constant_start: Option<usize>,
         /// The full path of `X` when this is the generated base of a
         /// `class X < Data.define(:a, :b)`, as `StructSuperclass`'s `owner`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2591,6 +2694,9 @@ pub enum ResourceScope {
     /// Declared inside `collection do … end` — acts on the whole
     /// collection, no id segment (`/photos/search`).
     Collection,
+    /// Declared inside `new do … end` or `on: :new` — acts on a record
+    /// not saved yet, under the resource's `/new` (`/replies/new/preview`).
+    New,
 }
 
 impl ResourceScope {
@@ -2892,6 +2998,14 @@ pub struct View {
     /// `check`, the LSP and the MCP keep them.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub analysis_only: bool,
+    /// The locals a broadcast gave this partial by a call that `broadcast_calls::records` has since written out: the
+    /// partial's parameters are read off the calls, and that one no longer names it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub broadcast_locals: Vec<String>,
+    /// A broadcast hands this partial something that is no record under its record's name (`locals: { message: "hello" }`), so
+    /// the parameter is not the model's alone.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub any_record: bool,
     /// A `.jbuilder` template: its body is `json.*` DSL Ruby, lowered by
     /// `jbuilder_to_library`, not `_buf` text. Format alone can't say so
     /// any more — a `.json.erb` (campfire's PWA manifest) is json-format
@@ -3031,7 +3145,7 @@ impl TestModule {
         self.inner_classes
             .iter()
             .filter(|lc| lc.is_module && self.includes.contains(&lc.name))
-            .flat_map(|lc| lc.methods.iter())
+            .flat_map(|lc| lc.methods())
             .filter(|m| m.receiver == MethodReceiver::Instance)
             .map(|m| &m.name)
     }
@@ -3339,97 +3453,31 @@ impl ConditionalDefinitions {
     }
 }
 
-/// Keeping `LibraryClass::include_statements` (or a body's) in step with `includes` where an include is added,
-/// dropped or moved. A record out of step is never read (the spans alone are), so each helper either keeps it in
-/// step or clears it: a class falls back to the span-only reading, never to a wrong order.
-/// One module an `include` took into a class.
+/// One module an `include` took into a class. `include A, B` is two, `B` then
+/// `A`, as Ruby takes them.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Include {
     pub module: ClassId,
     /// The `include` call; synthetic for one no source wrote.
     #[serde(default, skip_serializing_if = "Span::is_synthetic")]
     pub span: Span,
-    /// The statement it came from, where spans can't tell them apart: every
-    /// statement a `class_eval` loop's strings run is placed at the loop
-    /// (#2278). See [`include_statements`].
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub statement: Option<u32>,
 }
 
 impl Include {
+    /// One no source wrote.
+    pub fn generated(module: ClassId) -> Self {
+        Include { module, span: Span::synthetic() }
+    }
+
+    /// What the call at `span` takes, given its arguments as written: Ruby
+    /// takes the last first.
+    pub fn of_call(modules: Vec<ClassId>, span: Span) -> impl Iterator<Item = Include> {
+        modules.into_iter().rev().map(move |module| Include { module, span })
+    }
+
     /// Where the source wrote this `include`; `None` for one a pass added,
-    /// which is beside no other include and in no file.
+    /// which is in no file.
     pub fn source(&self) -> Option<Span> {
         Some(self.span).filter(|span| !span.is_synthetic())
-    }
-
-    /// What a body walk's three lists say, one entry a module. A span or a
-    /// statement list out of step with the modules says nothing.
-    pub fn zip(modules: Vec<ClassId>, spans: Vec<Span>, statements: Vec<u32>) -> Vec<Include> {
-        debug_assert!(spans.is_empty() || spans.len() == modules.len(), "include spans out of step with modules");
-        debug_assert!(statements.is_empty() || statements.len() == modules.len(), "include statements out of step with modules");
-        let spanned = spans.len() == modules.len();
-        let recorded = statements.len() == modules.len();
-        modules
-            .into_iter()
-            .enumerate()
-            .map(|(i, module)| Include {
-                module,
-                span: if spanned { spans[i] } else { Span::synthetic() },
-                statement: recorded.then(|| statements[i]),
-            })
-            .collect()
-    }
-}
-
-pub mod include_statements {
-    use crate::span::Span;
-
-    /// One id per include from its span alone: a new statement wherever the span changes or is synthetic.
-    pub fn of_spans(spans: &[Span]) -> Vec<u32> {
-        let mut ids = Vec::with_capacity(spans.len());
-        let mut id = 0u32;
-        for (i, span) in spans.iter().enumerate() {
-            if i > 0 && (span.is_synthetic() || *span != spans[i - 1]) {
-                id += 1;
-            }
-            ids.push(id);
-        }
-        ids
-    }
-
-    /// An id no include has yet.
-    pub fn fresh(ids: &[u32]) -> u32 {
-        ids.iter().max().map_or(0, |max| max + 1)
-    }
-
-    /// The includes kept by `keep`, one flag per include before the filter.
-    pub fn retained(ids: &mut Vec<u32>, keep: &[bool]) {
-        if ids.is_empty() {
-            return;
-        }
-        if ids.len() != keep.len() {
-            ids.clear();
-            return;
-        }
-        let mut k = keep.iter();
-        ids.retain(|_| *k.next().unwrap());
-    }
-
-    /// `other`'s includes appended after `spans`' (both with their spans, in step with their includes): a record on
-    /// either side is kept, the other side's statements read from its spans; another body's ids never meet this one's.
-    pub fn extended(ids: &mut Vec<u32>, spans: &[Span], len: usize, other: Vec<u32>, other_spans: &[Span], other_len: usize) {
-        if ids.is_empty() && other.is_empty() {
-            return;
-        }
-        let mine = if ids.len() == len { std::mem::take(ids) } else if ids.is_empty() && spans.len() == len { of_spans(spans) } else { Vec::new() };
-        let theirs = if other.len() == other_len { other } else if other.is_empty() && other_spans.len() == other_len { of_spans(other_spans) } else { Vec::new() };
-        if mine.len() != len || theirs.len() != other_len {
-            ids.clear();
-            return;
-        }
-        let offset = fresh(&mine);
-        *ids = mine;
-        ids.extend(theirs.into_iter().map(|id| id + offset));
     }
 }

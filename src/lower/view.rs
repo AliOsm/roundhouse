@@ -159,6 +159,8 @@ pub enum ViewHelperKind<'a> {
     /// `<%= csrf_meta_tags %>` (or Rails' alias `csrf_meta_tag`) — no
     /// args.
     CsrfMetaTags,
+    /// `<%= form_authenticity_token %>` — masked session CSRF token string.
+    FormAuthenticityToken,
     /// `<%= csp_meta_tag %>` — no args.
     CspMetaTag,
     /// `<%= turbo_refresh_method_tag :morph %>` /
@@ -171,6 +173,8 @@ pub enum ViewHelperKind<'a> {
     /// `javascript_importmap_tags "application", importmap: M.importmap`:
     /// an engine's own import map (`App::engine_importmaps`).
     EngineImportmapTags { entry: &'a Expr, module: String },
+    /// A call `lower::importmap_tags` settled: the `ViewHelpers` method, and its arguments as they are.
+    SettledImportmap { method: &'static str, args: &'a [Expr] },
     /// `<%= turbo_stream_from "channel" %>` and the multi-streamable
     /// form campfire writes (`turbo_stream_from room, :messages`). The
     /// stream NAME is spelled by `lower::broadcasts::stream_name`,
@@ -783,6 +787,29 @@ pub struct TurboStreamCall<'a> {
     pub content: Option<&'a Expr>,
 }
 
+/// A builder call's action, whether it names its targets by a selector, and its arguments from the target on.
+pub fn turbo_stream_action<'a>(method: &'a str, args: &'a [Expr]) -> Option<(&'a str, bool, &'a [Expr])> {
+    let known = |m: &str| matches!(m, "append" | "prepend" | "replace" | "update" | "remove" | "before" | "after");
+    if known(method) {
+        return Some((method, false, args));
+    }
+    if let Some(action) = method.strip_suffix("_all").filter(|m| known(m)) {
+        return Some((action, true, args));
+    }
+    if !matches!(method, "action" | "action_all") {
+        return None;
+    }
+    let (name, rest) = args.split_first()?;
+    let name = match &*name.node {
+        ExprNode::Lit { value: Literal::Sym { value } } => value.as_str(),
+        ExprNode::Lit { value: Literal::Str { value } } => value.as_str(),
+        _ => return None,
+    };
+    // Not a name the tag would have to escape, nor `refresh`, which has no target.
+    let plain = !name.is_empty() && name != "refresh" && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+    plain.then_some((name, method == "action_all", rest))
+}
+
 /// Classify `turbo_stream.<action>(target[, content])`.
 ///
 /// Unlike `classify_view_helper` this needs the RECEIVER: `turbo_stream`
@@ -806,21 +833,11 @@ pub fn classify_turbo_stream_call<'a>(
     if !is_builder {
         return None;
     }
-    let (action, targets_attr) = match method {
-        "append" | "prepend" | "replace" | "update" | "remove" | "before" | "after" => (method, false),
-        "append_all" => ("append", true),
-        "prepend_all" => ("prepend", true),
-        "replace_all" => ("replace", true),
-        "update_all" => ("update", true),
-        "remove_all" => ("remove", true),
-        "before_all" => ("before", true),
-        "after_all" => ("after", true),
-        _ => return None,
-    };
+    let (action, targets_attr, args) = turbo_stream_action(method, args)?;
     match args {
         // `turbo_stream.remove @message` / `turbo_stream.remove_all ".flash"` — target(s) only, no template.
-        [target] if action == "remove" => Some(TurboStreamCall {
-            action: "remove",
+        [target, ..] if action == "remove" => Some(TurboStreamCall {
+            action,
             target,
             targets_attr,
             content: None,
@@ -956,10 +973,15 @@ pub fn classify_view_helper<'a>(
 ) -> Option<ViewHelperKind<'a>> {
     match (method, args.len()) {
         ("csrf_meta_tags" | "csrf_meta_tag", 0) => Some(ViewHelperKind::CsrfMetaTags),
+        ("form_authenticity_token", 0) => Some(ViewHelperKind::FormAuthenticityToken),
         ("csp_meta_tag", 0) => Some(ViewHelperKind::CspMetaTag),
         ("turbo_refresh_method_tag" | "turbo_refresh_scroll_tag", _) => turbo_refresh_tag_form(method, args)
             .ok()
             .map(|(name, content)| ViewHelperKind::TurboRefreshTag { name, content }),
+        _ if crate::lower::importmap_tags::SETTLED.contains(&method) => {
+            let method = crate::lower::importmap_tags::SETTLED.iter().find(|m| **m == method)?.trim_start_matches('_');
+            Some(ViewHelperKind::SettledImportmap { method, args })
+        }
         ("javascript_importmap_tags", 0) => {
             Some(ViewHelperKind::JavascriptImportmapTags { entry: None })
         }
@@ -1286,10 +1308,15 @@ pub fn view_method_name_for(stem: &str, format: &str) -> crate::ident::Symbol {
     view_method_name(&format!("{stem}_{format}"))
 }
 
+/// Stems a view module already answers as a module. `Views::Articles.name` of a `_name.html.erb` is not only a surprise to what
+/// asks a class its name: Spinel refuses the build, as every `x.name` there may then be the partial's.
+const MODULE_METHODS: [&str; 11] =
+    ["new", "name", "class", "hash", "method", "send", "inspect", "freeze", "include", "extend", "instance_method"];
+
 pub fn view_method_name(stem: &str) -> crate::ident::Symbol {
     // A template file name need not be an identifier (`shop-404.html.erb`).
     let stem = &stem.replace(|c: char| !(c.is_alphanumeric() || c == '_'), "_");
-    if stem.chars().next().is_some_and(|c| c.is_ascii_digit()) || stem == "new" {
+    if stem.chars().next().is_some_and(|c| c.is_ascii_digit()) || MODULE_METHODS.contains(&stem.as_str()) {
         crate::ident::Symbol::from(format!("_{stem}"))
     } else {
         crate::ident::Symbol::from(stem.as_str())
@@ -1326,7 +1353,7 @@ pub fn form_builder_overrides_in(classes: &[crate::dialect::LibraryClass]) -> cr
                 if !seen.insert(owner as *const _) {
                     continue;
                 }
-                for m in owner.methods.iter().filter(|m| m.receiver == crate::dialect::MethodReceiver::Instance) {
+                for m in owner.methods().filter(|m| m.receiver == crate::dialect::MethodReceiver::Instance) {
                     // `index` too, which no FormBuilderMethod names: a builder's own `index` takes `form.index` from the stock read.
                     if classify_form_builder_method(m.name.as_str()).is_some() || m.name.as_str() == "index" {
                         overrides.insert(m.name.as_str().to_string());
@@ -1413,7 +1440,7 @@ pub fn nested_attribute_associations(app: &crate::App) -> crate::det::HashMap<(S
             let writer = format!("{assoc}_attributes=");
             for name in &order {
                 let Some(module) = modules.get(name.as_str()) else { continue };
-                if let Some(m) = module.methods.iter().find(|m| m.receiver == crate::dialect::MethodReceiver::Instance && m.name.as_str() == writer) {
+                if let Some(m) = module.methods().find(|m| m.receiver == crate::dialect::MethodReceiver::Instance && m.name.as_str() == writer) {
                     return m.visibility == crate::dialect::MethodVisibility::Public;
                 }
             }
@@ -1499,18 +1526,23 @@ pub fn collection_check_boxes_refusal(args: &[Expr], block: Option<&Expr>) -> Op
     if literal(field).is_none() || literal(text_method).is_none() {
         return Some("the field and the text method must be literal Symbols or Strings");
     }
-    if literal(value_method).as_deref() != Some("id") {
-        return Some("only an `:id` value method is lowered: another value's box id is sanitized at render (`sanitize_attribute_name`), which has no lowering");
+    if literal(value_method).is_none() {
+        return Some("the value method must be a literal Symbol or String");
     }
     for option in rest {
         let ExprNode::Hash { entries, .. } = &*option.node else {
             return Some("its options must be literal Hashes");
         };
         for (k, v) in entries {
-            let allowed = literal(k).as_deref() == Some("include_hidden")
-                && matches!(&*v.node, ExprNode::Lit { value: Literal::Bool { .. } });
+            let asked = matches!(&*v.node, ExprNode::Lambda { .. } | ExprNode::MethodRef { .. })
+                || matches!(&*v.node, ExprNode::Send { recv: None, method, block: Some(_), .. } if matches!(method.as_str(), "lambda" | "proc"));
+            let allowed = match literal(k).as_deref() {
+                Some("include_hidden") => matches!(&*v.node, ExprNode::Lit { value: Literal::Bool { .. } }),
+                Some("checked") => !asked,
+                _ => false,
+            };
             if !allowed {
-                return Some("an option other than a literal `include_hidden:` (`checked:`, html attributes, …) is not modeled");
+                return Some("an option other than a literal `include_hidden:` or a `checked:` that is a value or a list (html attributes, …) is not modeled");
             }
         }
     }
@@ -1523,6 +1555,18 @@ pub fn collection_check_boxes_refusal(args: &[Expr], block: Option<&Expr>) -> Op
     };
     if !extra_params.is_empty() {
         return Some("its block must take the builder as its one parameter");
+    }
+    /// `{ c.text }`, what the label shows without a block.
+    fn shows_text(block: &Expr, builder: &crate::ident::Symbol) -> bool {
+        let ExprNode::Lambda { params, extra_params, rest_param: None, body, .. } = &*block.node else { return false };
+        let body = match &*body.node {
+            ExprNode::Seq { exprs } if exprs.len() == 1 => &exprs[0],
+            _ => body,
+        };
+        params.is_empty()
+            && extra_params.is_empty()
+            && matches!(&*body.node, ExprNode::Send { recv: Some(r), method, args, block: None, .. }
+                if method.as_str() == "text" && args.is_empty() && matches!(&*r.node, ExprNode::Var { name, .. } if name == builder))
     }
     fn uses_only_known(e: &Expr, builder: &crate::ident::Symbol) -> bool {
         // An inner block naming its own parameter like the builder would
@@ -1539,9 +1583,23 @@ pub fn collection_check_boxes_refusal(args: &[Expr], block: Option<&Expr>) -> Op
         if let ExprNode::Send { recv: Some(r), method, args, block, .. } = &*e.node
             && matches!(&*r.node, ExprNode::Var { name, .. } if name == builder)
         {
-            return args.is_empty()
-                && block.is_none()
-                && matches!(method.as_str(), "check_box" | "checkbox" | "label" | "text" | "value" | "object");
+            // Attributes written out, less those Rails' builder decides or its tags read as options.
+            let attributes = || match args.as_slice() {
+                [] => true,
+                [options] => matches!(&*options.node, ExprNode::Hash { entries, .. } if entries.iter().all(|(k, v)| {
+                    matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } }
+                        if !matches!(value.as_str(), "checked" | "value" | "index" | "multiple" | "object" | "namespace" | "include_hidden" | "skip_default_ids" | "type"))
+                        && uses_only_known(v, builder)
+                })),
+                _ => false,
+            };
+            return match method.as_str() {
+                // Rails takes no block there: one is never run.
+                "check_box" | "checkbox" => attributes(),
+                "label" => attributes() && block.as_ref().is_none_or(|block| shows_text(block, builder)),
+                "text" | "value" | "object" => args.is_empty() && block.is_none(),
+                _ => false,
+            };
         }
         if matches!(&*e.node, ExprNode::Var { name, .. } if name == builder) {
             return false;
@@ -1551,7 +1609,7 @@ pub fn collection_check_boxes_refusal(args: &[Expr], block: Option<&Expr>) -> Op
         ok
     }
     if !uses_only_known(body, builder) {
-        return Some("its block uses the builder other than as `check_box`, `label`, `text`, `value` or `object` without arguments, or rebinds its name");
+        return Some("its block uses the builder other than as `text`, `value`, `object`, or `check_box` and `label` with attributes written out, or rebinds its name");
     }
     None
 }
@@ -1573,7 +1631,8 @@ pub fn collection_select_refusal(args: &[Expr], grouped: bool) -> Option<&'stati
         return Some("it needs the field, the collection, and each method that reads it");
     }
     let (named, rest) = args.split_at(2 + methods);
-    if !literal(&named[0]) || !named[2..].iter().all(literal) {
+    // Not a field name worked out at render: the lowering writes it, or refuses it by the form's model.
+    if !(literal(&named[0]) || !matches!(&*named[0].node, ExprNode::Lit { .. })) || !named[2..].iter().all(literal) {
         return Some("needs its collection, then its value and text methods as literal Symbols or Strings: each option reads them by name, and a method named at render has no lowering");
     }
     if matches!(&*named[1].node, ExprNode::Hash { .. }) {

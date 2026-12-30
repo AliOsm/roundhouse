@@ -1554,6 +1554,44 @@ module ActionView
       parts << %(<script type="module") + attr + %(>import "#{entry}"</script>)
       parts.join("\n")
     end
+
+    # The import map's tags where the call or the map asks for more than `javascript_importmap_tags` above writes: the JSON,
+    # the paths to preload and the `import` lines are the caller's.
+    def self.importmap_tags(json, preloads, imports)
+      importmap_json_tag(json) + "\n" + importmap_preload_tags(preloads) + "\n" + importmap_module_tag(imports)
+    end
+
+    # `named` holds a line for each entry point a path is preloaded for, the entry point and the path, and `*` for all of them.
+    # Not a list beside `paths`: no way to walk two at once emits for every target.
+    def self.importmap_tags_for(json, paths, named, entry)
+      importmap_json_tag(json) + "\n" + importmap_preload_tags_for(paths, named, entry) + "\n" + importmap_module_tag(%(import "#{entry}"))
+    end
+
+    def self.importmap_json_tag(json)
+      %(<script type="importmap" data-turbo-track="reload") + importmap_nonce_attr + ">" + json + %(</script>)
+    end
+
+    def self.importmap_preload_tags(paths)
+      attr = importmap_nonce_attr
+      paths.map { |path| %(<link rel="modulepreload" href="#{attr_escape(path)}") + attr + ">" }.join("\n")
+    end
+
+    def self.importmap_preload_tags_for(paths, named, entry)
+      chosen = []
+      paths.each do |path|
+        chosen << path if named.include?("\n#{entry} #{path}\n") || named.include?("\n* #{path}\n")
+      end
+      importmap_preload_tags(chosen)
+    end
+
+    def self.importmap_module_tag(imports)
+      %(<script type="module") + importmap_nonce_attr + ">" + imports + %(</script>)
+    end
+
+    def self.importmap_nonce_attr
+      nonce = content_security_policy_nonce
+      nonce.nil? ? "" : %( nonce="#{nonce}")
+    end
   
     # Matches Rails' `turbo_stream_from` byte-output: the stream name
     # travels through `signed-stream-name` as `signed_stream_name`
@@ -1686,6 +1724,15 @@ module ActionView
       return "" if token_fields_omitted?
       return "" if token.nil? || token.is_a?(FalseClass)
       return csrf_token_hidden_input if token.is_a?(TrueClass)
+      %(<input type="hidden" name="authenticity_token" value="#{attr_escape(token.to_s)}"#{hidden_autocomplete_attr} />)
+    end
+
+    def self.csrf_token_hidden_input_option(token, action, method)
+      return "" if @broadcast_rendering == true
+      return "" if ActionController.forgery_switched_off
+      return "" if token_fields_omitted?
+      return "" if token.is_a?(FalseClass)
+      return csrf_token_hidden_input_for(action, method) if token.nil? || token.is_a?(TrueClass)
       %(<input type="hidden" name="authenticity_token" value="#{attr_escape(token.to_s)}"#{hidden_autocomplete_attr} />)
     end
 

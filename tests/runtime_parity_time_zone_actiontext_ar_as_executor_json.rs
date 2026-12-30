@@ -100,6 +100,8 @@ check("rich_text association unloaded after reset", rt_proxy.loaded?, false)
 
 # 7. Turbo refresh broadcasts (preserving explicit attributes)
 Broadcasts.reset_log!
+# As a test case has it: out of one, a refresh is sent half a second later.
+Turbo::ThreadDebouncer.debouncer_class = Turbo::ImmediateDebouncer
 Turbo::StreamsChannel.broadcast_refresh_later_to("board_1", request_id: "request-1")
 a.broadcast_refresh_to("board_2")
 a.broadcast_refresh_later_to("board_3")

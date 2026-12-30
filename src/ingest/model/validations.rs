@@ -74,6 +74,7 @@ pub(super) enum ParsedValidates {
     Custom(Vec<crate::dialect::Validation>, Vec<String>, Vec<String>),
 }
 
+#[derive(Clone)]
 struct BuiltRule {
     prepend: bool,
     rule: crate::dialect::ValidationRule,
@@ -100,8 +101,8 @@ struct BuiltRule {
     /// under each validator's own).
     own_allow_nil: bool,
     own_allow_blank: bool,
-    /// Message options this build does not lower (`too_long:`, a Proc
-    /// `message:`). The rule still runs, with its default message: it
+    /// Message options this build does not lower (a Proc `message:` or
+    /// `too_long:`). The rule still runs, with its default message: it
     /// accepts and rejects the records Rails does, and only the error
     /// text differs, where dropping it would save records Rails rejects.
     message_gaps: Vec<String>,
@@ -138,6 +139,8 @@ enum RuleParse {
     /// `presence: false` — Rails adds no validator.
     Skip,
     Rule(BuiltRule),
+    /// `length:` whose bounds have messages of their own (`too_long:`): a rule for each bound, in the order they are checked.
+    Rules(Vec<BuiltRule>),
     Gap(Vec<String>),
 }
 
@@ -272,6 +275,7 @@ pub(super) fn parse_validates_call(
     // `on: :create` / `:update`: a guard ANDed into every rule's `if`.
     let mut on_guard: Option<Expr> = None;
     let mut drafts: Vec<BuiltRule> = Vec::new();
+    let mut split_bounds: Vec<std::ops::Range<usize>> = Vec::new();
 
     if let Some(node) = &option_node {
         let elements = hash_elements(node).unwrap();
@@ -312,6 +316,11 @@ pub(super) fn parse_validates_call(
                                 kept.push(other.to_string());
                                 drafts.push(built);
                             }
+                            RuleParse::Rules(built) => {
+                                kept.push(other.to_string());
+                                split_bounds.push(drafts.len()..drafts.len() + built.len());
+                                drafts.extend(built);
+                            }
                             RuleParse::Gap(more) if !BUILT_IN_VALIDATORS.contains(&other) && more == [other] => {
                                 custom.push(other.to_string())
                             }
@@ -350,6 +359,18 @@ pub(super) fn parse_validates_call(
             ValidatesKind::Format => "format".to_string(),
             ValidatesKind::Numericality | ValidatesKind::Map => "options".to_string(),
         });
+    }
+
+    for draft in split_bounds.into_iter().filter(|bounds| bounds.len() > 1).flatten() {
+        let draft = &mut drafts[draft];
+        let ValidationRule::Length { min, max, message, allow_nil: own, .. } = &mut draft.rule else { continue };
+        // Not each bound's own text where nil fails them all: Rails gives every one the first failed bound's.
+        if own.or(allow_nil) == Some(false)
+            && (message.take().is_some() | draft.message_key.take().is_some() | draft.message_translation.take().is_some())
+        {
+            let key = if min.is_some() { "too_short" } else if max.is_some() { "too_long" } else { "wrong_length" };
+            draft.message_gaps.push(format!("length: {key}"));
+        }
     }
 
     // Uniqueness, Numericality and Format store both flags, so a call-level
@@ -2063,6 +2084,9 @@ fn parse_length_rule(value: &ruby_prism::Node<'_>, file: &str, class_consts: &su
     let mut is: Option<u32> = None;
     let mut allow_nil: Option<bool> = None;
     let mut message: Option<String> = None;
+    let mut has_message = false;
+    let mut has_prepend = false;
+    let mut bound_messages: std::collections::BTreeMap<String, BuiltRule> = Default::default();
     let mut built = BuiltRule::bare(ValidationRule::Length {
         min: None,
         max: None,
@@ -2082,7 +2106,7 @@ fn parse_length_rule(value: &ruby_prism::Node<'_>, file: &str, class_consts: &su
         };
         let child = assoc.value();
         match key.as_str() {
-            "prepend" => {} // Read once by parse_validator.
+            "prepend" => has_prepend = class_consts.truthiness(&child) != Some(false), // Read once by parse_validator.
             "minimum" | "maximum" => match class_consts.integer(&child) {
                 Some(n) if n >= 0 => {
                     let n = n as u32;
@@ -2099,6 +2123,7 @@ fn parse_length_rule(value: &ruby_prism::Node<'_>, file: &str, class_consts: &su
                 None => gaps.push("length: allow_nil".to_string()),
             },
             "message" => {
+                has_message = true;
                 built.message_translation = translated_message(&child, class_consts);
                 if built.message_translation.is_some() {
                     message = None;
@@ -2113,7 +2138,11 @@ fn parse_length_rule(value: &ruby_prism::Node<'_>, file: &str, class_consts: &su
                     built.message_gaps.push("length: message".to_string());
                 }
             }
-            "too_long" | "too_short" | "wrong_length" => built.message_gaps.push(format!("length: {key}")),
+            "too_long" | "too_short" | "wrong_length" => {
+                let mut own = BuiltRule::bare(ValidationRule::Presence);
+                push_message(&child, "length", true, class_consts, &mut own);
+                bound_messages.insert(key, own);
+            }
             "on" => match context_guard(&child) {
                 Some(guard) => built.on_guard = Some(guard),
                 None => gaps.push("on".to_string()),
@@ -2143,6 +2172,38 @@ fn parse_length_rule(value: &ruby_prism::Node<'_>, file: &str, class_consts: &su
     }
     if min.is_none() && max.is_none() && is.is_none() {
         return built.gap(vec!["length".to_string()]);
+    }
+    if !has_message {
+        let bounds = [("too_short", min, None, None), ("too_long", None, max, None), ("wrong_length", None, None, is)];
+        let beside_is = is.is_some() && min.or(max).is_some();
+        let mut rules = Vec::new();
+        for (key, min, max, is) in bounds {
+            if min.or(max).or(is).is_none() {
+                continue;
+            }
+            let mut rule = built.clone();
+            let mut message = None;
+            if let Some(own) = bound_messages.remove(key) {
+                // Not split under `prepend:`, which would run a second attribute's first bound before this one's next, nor
+                // beside `is:`: a value can fail both, and Rails then gives each the first one's text.
+                if !own.message_gaps.is_empty() || has_prepend || beside_is {
+                    built.message_gaps.push(format!("length: {key}"));
+                } else {
+                    message = own.message;
+                    rule.message_key = own.message_key;
+                    rule.message_translation = own.message_translation;
+                }
+            }
+            rule.rule = ValidationRule::Length { min, max, is, message, allow_nil };
+            rules.push(rule);
+        }
+        let own_message = |r: &BuiltRule| {
+            r.message_key.is_some() || r.message_translation.is_some() || matches!(r.rule, ValidationRule::Length { message: Some(_), .. })
+        };
+        if rules.iter().any(own_message) {
+            rules[0].message_gaps = built.message_gaps;
+            return RuleParse::Rules(rules);
+        }
     }
     built.rule = ValidationRule::Length {
         min,

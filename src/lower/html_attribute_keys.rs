@@ -27,7 +27,7 @@ fn calls_of_the_class(app: &App) -> crate::det::HashSet<crate::span::Span> {
     let defines: Vec<(&crate::ident::ClassId, crate::dialect::MethodReceiver, &Symbol)> = app
         .library_classes
         .iter()
-        .flat_map(|lc| lc.methods.iter().map(move |m| (&lc.name, m.receiver, &m.name)))
+        .flat_map(|lc| lc.methods().map(move |m| (&lc.name, m.receiver, &m.name)))
         .chain(app.models.iter().flat_map(|model| model.methods().map(move |m| (&model.name, m.receiver, &m.name))))
         .filter(|(_, _, name)| attributes_after(name.as_str()).is_some())
         .collect();

@@ -27,7 +27,7 @@ pub(super) fn lower(app: &mut App) {
         .library_classes
         .iter()
         .filter(|c| c.is_module)
-        .flat_map(|c| c.methods.iter().map(|m| m.name.clone()))
+        .flat_map(|c| c.methods().map(|m| m.name.clone()))
         .chain(app.view_visible_controller_methods.iter().cloned())
         .chain(app.helper_method_declarers.keys().cloned())
         .chain(app.generated_helper_methods.values().flatten().cloned())
@@ -71,9 +71,17 @@ pub(super) fn assigned(e: &Expr, out: &mut HashSet<Symbol>) {
             out.extend(extra_params.iter().map(|p| p.name.clone()));
         }
         ExprNode::BeginRescue { rescues, .. } => out.extend(rescues.iter().filter_map(|r| r.binding.clone())),
+        ExprNode::CaseMatch { arms, .. } => arms.iter().for_each(|arm| bound(&arm.pattern, out)),
+        ExprNode::MatchPredicate { pattern, .. } | ExprNode::MatchRequired { pattern, .. } => bound(pattern, out),
         _ => {}
     }
     e.node.for_each_child(&mut |c| assigned(c, out));
+}
+
+fn bound(pattern: &crate::expr::MatchPattern, out: &mut HashSet<Symbol>) {
+    let mut names = Vec::new();
+    pattern.bound_names(&mut names);
+    out.extend(names);
 }
 
 fn local(target: &LValue, out: &mut HashSet<Symbol>) {

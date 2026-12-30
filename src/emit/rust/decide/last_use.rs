@@ -38,7 +38,7 @@ use super::bits::{CLONE_AT, LAST_USE};
 /// `CLONE_AT` on each Var read per the rules above.
 pub fn stamp(classes: &mut [LibraryClass]) {
     for class in classes {
-        for m in class.methods.iter_mut() {
+        for m in class.methods_mut() {
             stamp_method(&mut m.body);
         }
     }
@@ -389,6 +389,18 @@ fn stamp_var_reads(
         ExprNode::While { cond, body, .. } => {
             stamp_var_reads(cond, seq, counts, last_seq);
             stamp_var_reads(body, seq, counts, last_seq);
+            // Even a single lexical read of a generic value can move it on
+            // the first iteration. Keep it available for the next one.
+            fn repeated(e: &mut Expr) {
+                if matches!(&*e.node, ExprNode::Var { .. })
+                    && e.ty.as_ref().is_some_and(|ty| ty.contains_class_param())
+                {
+                    e.decisions |= CLONE_AT;
+                }
+                e.node.for_each_child_mut(&mut repeated);
+            }
+            repeated(cond);
+            repeated(body);
         }
         ExprNode::Seq { exprs } => {
             for x in exprs {

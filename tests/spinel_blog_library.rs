@@ -37,7 +37,7 @@ fn errors_rb_ingests_and_emits_via_library_path() {
     // qualified — `ingest_library_classes` walks enclosing module
     // nesting and prepends the path to each class's syntactic name.
     let names: Vec<&str> = classes.iter().map(|c| c.name.0.as_str()).collect();
-    assert_eq!(classes.len(), 31, "names: {names:?}");
+    assert_eq!(classes.len(), 32, "names: {names:?}");
 
     // Rails 8.1's ActiveRecord hierarchy, plus ActiveModel's NoMethodError subclasses.
     for lc in &classes {
@@ -49,7 +49,7 @@ fn errors_rb_ingests_and_emits_via_library_path() {
             "ActiveRecord::ActiveRecordError" => "StandardError",
             "ActiveRecord::RecordNotFound" | "ActiveRecord::RecordInvalid" | "ActiveRecord::RecordNotSaved"
             | "ActiveRecord::RecordNotDestroyed"
-            | "ActiveRecord::ReadOnlyRecord" | "ActiveRecord::DeleteRestrictionError"
+            | "ActiveRecord::ReadOnlyRecord" | "ActiveRecord::ReadonlyAttributeError" | "ActiveRecord::DeleteRestrictionError"
             | "ActiveRecord::SoleRecordExceeded" | "ActiveRecord::StatementInvalid"
             | "ActiveRecord::ReadOnlyError" | "ActiveRecord::SerializationTypeMismatch"
             | "ActiveRecord::IrreversibleMigration"
@@ -69,7 +69,7 @@ fn errors_rb_ingests_and_emits_via_library_path() {
         .iter()
         .find(|c| c.name.0.as_str() == "ActiveRecord::RecordInvalid")
         .expect("ActiveRecord::RecordInvalid present");
-    let method_names: Vec<&str> = invalid.methods.iter().map(|m| m.name.as_str()).collect();
+    let method_names: Vec<&str> = invalid.methods().map(|m| m.name.as_str()).collect();
     assert!(
         method_names.contains(&"record"),
         "expected synthesized getter for attr_reader :record; got {method_names:?}",
@@ -88,7 +88,7 @@ fn errors_rb_ingests_and_emits_via_library_path() {
         .iter()
         .filter(|f| f.path.extension().and_then(|e| e.to_str()) == Some("rb"))
         .count();
-    assert_eq!(rb_count, 31, "one .rb file per LibraryClass");
+    assert_eq!(rb_count, 32, "one .rb file per LibraryClass");
 
     let invalid_file = files
         .iter()
@@ -134,14 +134,13 @@ fn inflector_rb_ingests_module_as_namespace() {
     assert!(inflector.is_module, "Inflector is a module in source");
     assert!(inflector.parent.is_none(), "module has no parent");
     assert_eq!(
-        inflector.methods.len(),
+        inflector.method_count(),
         4,
         "Integer, formatted, count-label, and explicit-plural pluralize — parameterize lives in inflector_ext.rb"
     );
 
     let m = inflector
-        .methods
-        .iter()
+        .methods()
         .find(|m| m.name.as_str() == "pluralize")
         .expect("pluralize present");
     // `def self.pluralize` → MethodReceiver::Class.
@@ -201,11 +200,11 @@ fn base_rb_ingests_module_with_singleton_class_and_class() {
     // ActiveRecord module surfaces because of the class << self block.
     let ar = classes.iter().find(|c| c.name.0.as_str() == "ActiveRecord").unwrap();
     assert!(ar.is_module);
-    let ar_method_names: Vec<&str> = ar.methods.iter().map(|m| m.name.as_str()).collect();
+    let ar_method_names: Vec<&str> = ar.methods().map(|m| m.name.as_str()).collect();
     assert!(ar_method_names.contains(&"adapter"), "ActiveRecord methods: {ar_method_names:?}");
     assert!(ar_method_names.contains(&"adapter="), "ActiveRecord methods: {ar_method_names:?}");
     // Singleton-class attr_accessor → class receiver on both pair members.
-    for m in &ar.methods {
+    for m in ar.methods() {
         assert!(
             matches!(m.receiver, roundhouse::dialect::MethodReceiver::Class),
             "ActiveRecord.{} should be class method",
@@ -226,7 +225,7 @@ fn base_rb_ingests_module_with_singleton_class_and_class() {
         base.cloned_includes(),
     );
 
-    let base_methods: Vec<&str> = base.methods.iter().map(|m| m.name.as_str()).collect();
+    let base_methods: Vec<&str> = base.methods().map(|m| m.name.as_str()).collect();
     // `id` / `id=` are the base's CONTRACT (raise-bodied arms for
     // dispatch to land on); the slot and the typed accessors live on
     // each model (roundhouse#90).
@@ -253,7 +252,7 @@ fn base_rb_ingests_module_with_singleton_class_and_class() {
     // Receiver checks: def self.* land as Class, def x as Instance.
     let class_methods = ["table_name", "all", "find", "where", "count", "exists?"];
     let instance_methods = ["save", "destroy", "persisted?", "reload"];
-    for m in &base.methods {
+    for m in base.methods() {
         let n = m.name.as_str();
         if class_methods.contains(&n) {
             assert!(

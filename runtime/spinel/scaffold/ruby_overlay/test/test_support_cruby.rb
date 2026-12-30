@@ -28,6 +28,34 @@ class TestBase
       mod.const_set(constant, old_value)
     end
   end
+
+  # RSpec's `stub_const("Owner::NAME", value)` (`ingest::spec` gives it
+  # this name): in place until the example ends, and defined for it where
+  # the constant, or a module on the way to it, is not.
+  def stub_const_until_teardown(path, value)
+    owner = Object
+    *modules, constant = path.delete_prefix("::").split("::")
+    modules.each do |name|
+      __replace_const(owner, name, Module.new) unless owner.const_defined?(name, owner.equal?(Object))
+      owner = owner.const_get(name)
+    end
+    __replace_const(owner, constant, value)
+    value
+  end
+
+  def __replace_const(owner, name, value)
+    defined = owner.const_defined?(name, false)
+    (@__replaced_consts ||= []) << [owner, name, defined, defined ? owner.send(:remove_const, name) : nil]
+    owner.const_set(name, value)
+  end
+
+  def __restore_consts
+    while (entry = @__replaced_consts&.pop)
+      owner, name, defined, value = entry
+      owner.send(:remove_const, name) if owner.const_defined?(name, false)
+      owner.const_set(name, value) if defined
+    end
+  end
 end
 
 # Rails-dom-testing's `css_select`: the elements of the last response
@@ -213,12 +241,12 @@ module RoundhouseSelectorAssertions
     count = matches.size
     if tests[:minimum] && count < tests[:minimum]
       detail = message ? "#{message}. " : ""
-      raise "#{detail}expected at least #{tests[:minimum]} element(s) matching #{selector.inspect}" \
+      raise Minitest::Assertion, "#{detail}expected at least #{tests[:minimum]} element(s) matching #{selector.inspect}" \
             "#{match_with ? " with #{match_with.inspect}" : ""}, found #{count}"
     end
     if tests[:maximum] && count > tests[:maximum]
       detail = message ? "#{message}. " : ""
-      raise "#{detail}expected at most #{tests[:maximum]} element(s) matching #{selector.inspect}" \
+      raise Minitest::Assertion, "#{detail}expected at most #{tests[:maximum]} element(s) matching #{selector.inspect}" \
             "#{match_with ? " with #{match_with.inspect}" : ""}, found #{count}"
     end
 
@@ -240,6 +268,14 @@ class TestBase
   include RoundhouseSelectorAssertions
 end
 
+# turbo-rails' module of the Turbo stream assertions, which every test case has here: a test class may be named under it.
+module Turbo
+  module Broadcastable
+    module TestHelper
+    end
+  end
+end
+
 # ActionCable::TestHelper#assert_broadcast_on: some broadcast to
 # `stream` — during the block, or so far in this test without one —
 # carries `data`, compared as Rails compares it, after a JSON round
@@ -256,11 +292,20 @@ module ActionCable
       # The CRuby tree logs the Hash it publishes; the shared harness's
       # version, which this replaces, reads the spinel tree's JSON text.
       # Both compare after the same round trip.
-      wire = ->(value) { ::JSON.parse(value.is_a?(String) ? value : ::JSON.generate(value)) }
+      wire = lambda do |value|
+        [:json, ::JSON.parse(value.is_a?(String) ? value : ::JSON.generate(value))]
+      rescue ::JSON::ParserError
+        # Not JSON: a Turbo stream goes out as its markup, which is no JSON String of the same text.
+        [:text, value]
+      end
       want = wire.(data)
-      payloads = entries.map { |entry| entry[:payload] }.compact
+      # A Turbo action is logged as its parts, not as a payload.
+      payloads = entries.map do |entry|
+        next entry[:payload] if entry[:action] == :message
+        Broadcasts.render_fragment(action: entry[:action], target: entry[:target], html: entry[:html], attributes: entry[:attributes].to_s)
+      end.compact
       return if payloads.any? { |payload| wire.(payload) == want }
-      raise "assert_broadcast_on failed: no broadcast to #{stream.inspect} carried #{want.inspect}; " \
+      raise "assert_broadcast_on failed: no broadcast to #{stream.inspect} carried #{want.last.inspect}; " \
             "got #{payloads.inspect}"
     end
   end
@@ -470,6 +515,9 @@ module RequestDispatch
           run_dispatch.call
         end
       ensure
+        # Not where the app's own `handle_unverified_request` rendered over it.
+        refusal = controller.instance_variable_get(:@_forgery_refusal)
+        @__answered_error = true if refusal && controller.status.to_i == 422 && controller.__rh_response_body == refusal
         Thread.current[:__rh_executor_depth] = prev_executor_depth
         ActiveSupport.reset_current_attributes! if prev_executor_depth == 0
       end
@@ -526,10 +574,48 @@ module Minitest
   class Assertion < RuntimeError; end unless const_defined?(:Assertion)
 end
 
+# As turbo-rails' engine sets it for a test case.
+Turbo::ThreadDebouncer.debouncer_class = Turbo::ImmediateDebouncer if defined?(Turbo::ThreadDebouncer)
+
 class TestBase
   def before_setup
     nil
   end unless method_defined?(:before_setup)
+
+  # A route helper a test names as it runs (`send("edit_#{name}_url")`); one it names itself is written out.
+  def method_missing(name, *args, **options, &block)
+    path = name.to_s.sub(/_(url|path)\z/, "_path")
+    return super unless name.end_with?("_url", "_path") && RouteHelpers.respond_to?(path)
+    path = options.empty? ? RouteHelpers.public_send(path, *args) : RouteHelpers.public_send(path, *args, **options)
+    name.end_with?("_url") ? ActionView::ViewHelpers.url_for_path(path) : path
+  end
+
+  def respond_to_missing?(name, include_private = false)
+    name = name.to_s
+    (name.end_with?("_url", "_path") && RouteHelpers.respond_to?(name.sub(/_url\z/, "_path"))) || super
+  end
+
+  private
+
+  # The shared harness fails with a String alone, as Spinel has no `Minitest::Assertion`; a test may expect one.
+  def raise(*args, **options)
+    return super if args.empty?
+    if args[0].is_a?(String)
+      failed = caller_locations(1, 1).first&.path.to_s.end_with?("test/test_helper.rb")
+      error = (failed ? Minitest::Assertion : RuntimeError).new(args[0])
+    elsif args[0].respond_to?(:exception)
+      # What is not Kernel's own is the exception's: `raise PolicyError, query: 1`.
+      given = options.reject { |key, _| key == :cause }
+      options = options.slice(:cause)
+      error = args[0].exception(*args[1, 1], **given)
+      error = error.dup if error.frozen?
+    else
+      return super
+    end
+    # Not left to `super`, which would name this method as where it was raised.
+    error.set_backtrace(args[2] || caller(1)) if args[2] || error.backtrace.nil?
+    super(error, **options)
+  end
 end
 
 module RoundhouseAfterTeardown
@@ -542,6 +628,7 @@ module RoundhouseAfterTeardown
   def teardown
     super
   ensure
+    __restore_consts
     ActiveJob::PERFORMED_CRUBY.clear if defined?(ActiveJob::PERFORMED_CRUBY)
     @html_document = nil
     @__select_root = nil
@@ -699,6 +786,31 @@ module ActiveJob
       ActiveJob::PERFORMED_CRUBY.clear
       nil
     end
+
+    def assert_performed_jobs(count, only: [], except: [], &block)
+      only_names = Array(only).map { |j| j.is_a?(Module) ? j.name.to_s : j.to_s }
+      except_names = Array(except).map { |j| j.is_a?(Module) ? j.name.to_s : j.to_s }
+      before = 0
+      if block
+        before = ActiveJob::PERFORMED_CRUBY.length
+        perform_enqueued_jobs(only: only_names, &block)
+      end
+      slice = ActiveJob::PERFORMED_CRUBY[before..] || []
+      matching = slice.select do |entry|
+        cls = entry["job_class"] || (entry[:job].is_a?(Module) ? entry[:job].name : entry[:job])
+        cls_name = cls.to_s
+        (only_names.empty? || only_names.include?(cls_name)) && !except_names.include?(cls_name)
+      end
+      actual = matching.length
+      return if actual == count
+      raise(Minitest::Assertion,
+            "assert_performed_jobs failed: expected #{count} " \
+            "job(s)#{only_names.empty? ? "" : " of #{only_names.join(", ")}"}, got #{actual}")
+    end
+
+    def assert_no_performed_jobs(only: [], except: [], &block)
+      assert_performed_jobs(0, only: only, except: except, &block)
+    end
   end
 end
 
@@ -736,6 +848,10 @@ class TestBase
 
     def at_css(*args)
       dom_node.at_css(*args)
+    end
+
+    def at(*args)
+      dom_node.at(*args)
     end
 
     def css(*args)
@@ -1371,12 +1487,12 @@ module RequestDispatch
 end
 
 # CRuby `ActionCable::Connection::TestCase#connect` parity: accepts optional
-# path, `headers:`, `params:`, `cookies:`, and `session:` keyword arguments.
+# path, `headers:`, `params:`, `cookies:`, `session:`, and `env:` keyword arguments.
 if defined?(ActionCable::Connection::TestCase)
   module ActionCable
     module Connection
       class TestCase
-        def connect(path = "/cable", headers: {}, params: {}, cookies: nil, session: nil)
+        def connect(path = "/cable", headers: {}, params: {}, cookies: nil, session: nil, env: nil)
           jar = cookies || self.cookies
           sock = ActionCable::Connection::TestSocket.new(
             ActionCable::Connection::TestSocket.build_request(path.to_s, cookies: jar)
@@ -1385,13 +1501,16 @@ if defined?(ActionCable::Connection::TestCase)
           conn = ActionCable::Connection.build(jar)
           path_str = path.to_s
           path_info, query_string = path_str.split("?", 2)
-          env = {
+          req_env = {
             "REQUEST_METHOD" => "GET",
             "PATH_INFO" => path_info.empty? ? "/cable" : path_info,
             "QUERY_STRING" => query_string.to_s
           }
-          ActionDispatch::Http::Headers.new(env).merge!(headers) if headers.is_a?(Hash)
-          req = ActionDispatch::Request.new(env, params.is_a?(Hash) ? params : {})
+          if env.is_a?(Hash)
+            env.each { |k, v| req_env[k.to_s] = v }
+          end
+          ActionDispatch::Http::Headers.new(req_env).merge!(headers) if headers.is_a?(Hash)
+          req = ActionDispatch::Request.new(req_env, params.is_a?(Hash) ? params : {})
           if session.is_a?(Hash)
             sess = ActionDispatch::Session.new
             session.each { |k, v| sess[k.to_s] = v }
@@ -1764,6 +1883,7 @@ if defined?(RequestDispatch)
     end
 
     def dispatch_request(method, path, *rest, **kwargs)
+      @__answered_error = false
       if rest[0].is_a?(Hash) && rest[0].keys.any? { |k| k.is_a?(String) && k.include?("[") }
         rest = rest.dup
         rest[0] = _rh_expand_bracket_params(rest[0])
@@ -1841,14 +1961,8 @@ if defined?(RequestDispatch)
         end
         raise
       end
-      if _rh_show_all_exceptions? && _rh_exceptions_app && @__response
-        b = @__response.body.to_s
-        if (@__response.status == 404 && (b == "<h1>404 Not Found</h1>" || b == %({"status":404,"error":"Not Found"}))) ||
-           (@__response.status == 400 && b == "<h1>400 Bad Request</h1>") ||
-           (@__response.status == 409 && b == "<h1>409 Conflict</h1>") ||
-           (@__response.status == 422 && b == "<h1>422 Unprocessable Content</h1>")
-          return _rh_dispatch_exceptions_app(@__response.status, nil, method, headers_arg, raw_env_arg)
-        end
+      if _rh_show_all_exceptions? && _rh_exceptions_app && @__answered_error
+        return _rh_dispatch_exceptions_app(@__response.status, nil, method, headers_arg, raw_env_arg)
       end
       res
     end
@@ -1919,6 +2033,9 @@ end
 if defined?(ActionView::TestCase)
   module ActionView
     class TestCase
+      # Every view helper is the test case's own method in Rails.
+      include ActionView::ViewDynamicDispatch
+
       class TestController < ActionController::Base
         attr_accessor :__rh_test_case
 
@@ -2454,31 +2571,93 @@ if defined?(TestBase) && !TestBase.method_defined?(:name)
   end
 end
 
-# Load FactoryBot definitions when the emitted tree carries `test/factories` or `spec/factories`
-# and the `factory_bot` gem is available. Guard ActiveSupport requires while loading `factory_bot`
+# `require gem`, with the features Roundhouse's CRuby runtime stands in for (and what is under them) left out.
+_rh_require_over_runtime = lambda do |gem, provided|
+  original = Kernel.instance_method(:require)
+  Kernel.define_method(:require) do |path|
+    str = path.to_s
+    return false if str == provided || str.start_with?("#{provided}/")
+    original.bind_call(self, path)
+  end
+  Kernel.send(:module_function, :require)
+  begin
+    require gem
+  ensure
+    Kernel.define_method(:require, original)
+    Kernel.send(:module_function, :require)
+  end
+end
+
+# Load FactoryBot definitions when the emitted tree carries `test/factories` or `spec/factories` (a folder, or
+# one `.rb` file) and the `factory_bot` gem is available. Guard ActiveSupport requires while loading `factory_bot`
 # so it binds to Roundhouse's CRuby runtime instead of pulling real `activesupport` on top of it.
 _rh_factory_paths = [
   File.expand_path("factories", __dir__),
   File.expand_path("../spec/factories", __dir__),
-].select { |dir| File.directory?(dir) }
-unless _rh_factory_paths.empty?
+].select { |path| File.directory?(path) || File.file?("#{path}.rb") }
+# The I18n methods the faker gem calls. The app's own calls are lowered, so the runtime has none of these; a key under
+# `faker.` is read from the gem's locale files, then the app's, as Rails orders them.
+module RoundhouseFakerI18n
+  attr_writer :load_path
+
+  def load_path
+    @load_path ||= []
+  end
+
+  def with_locale(locale = nil)
+    previous = enter_locale(locale)
+    yield
+  ensure
+    leave_locale(previous)
+  end
+
+  def translate(key, **options)
+    path = normalize_key(key.to_s).split(".")
+    return translate_any(key, options, "", false, options[:raise] == true) unless path.first == "faker"
+    locale = (options[:locale] || self.locale).to_s
+    found = path.reduce(faker_translations(locale)) { |node, name| node.is_a?(Hash) ? node[name.to_sym] : nil }
+    return found unless found.nil?
+    message = "Translation missing: #{locale}.#{path.join(".")}"
+    raise I18n::MissingTranslationData, message if options[:raise]
+    message
+  end
+
+  private
+
+  # One locale at a time: the gem carries some 300 files, and a test process reads one or two languages.
+  def faker_translations(locale)
+    (@faker_translations ||= {})[locale] ||= begin
+      merge = ->(_key, old, new) { old.is_a?(Hash) && new.is_a?(Hash) ? old.merge(new, &merge) : new }
+      files = load_path + Dir[File.expand_path("../config/locales/**/*.yml", __dir__)].sort
+      files.uniq.reduce({}) do |tree, file|
+        next tree unless File.foreach(file).any? { |line| line.match?(/\A["']?#{Regexp.escape(locale)}["']?:/) }
+        own = YAML.unsafe_load_file(file, symbolize_names: true)[locale.to_sym]
+        own.is_a?(Hash) ? tree.merge(own.slice(:faker), &merge) : tree
+      end
+    end
+  end
+end
+
+# `RH_FAKER`: a test names `Faker` (`project::apply_test_gem_wiring`). A factory that does says so itself.
+_rh_factory_files = _rh_factory_paths.flat_map { |path| ["#{path}.rb", *Dir["#{path}/**/*.rb"]] }.select { |f| File.file?(f) }
+if defined?(RH_FAKER) || _rh_factory_files.any? { |file| File.read(file).match?(/\bFaker::/) }
   begin
-    _rh_orig_req = Kernel.instance_method(:require)
-    Kernel.define_method(:require) do |path|
-      str = path.to_s
-      return false if str == "active_support" || str.start_with?("active_support/")
-      _rh_orig_req.bind_call(self, path)
-    end
-    Kernel.send(:module_function, :require)
-    begin
-      require "factory_bot"
-    ensure
-      Kernel.define_method(:require, _rh_orig_req)
-      Kernel.send(:module_function, :require)
-    end
+    I18n.extend(RoundhouseFakerI18n)
+    _rh_require_over_runtime.call("faker", "i18n")
+  rescue LoadError
+    nil
+  end
+end
+
+# `RH_FACTORY_BOT`: a test class includes `FactoryBot::Syntax::Methods` itself (`project::apply_test_gem_wiring`), so the
+# gem is loaded with no definitions too, and an RSpec suite's other classes go without the module, as its `type:` filter says.
+unless _rh_factory_paths.empty? && !defined?(RH_FACTORY_BOT)
+  begin
+    _rh_require_over_runtime.call("factory_bot", "active_support")
     FactoryBot.definition_file_paths = _rh_factory_paths
     FactoryBot.find_definitions
-    TestBase.include(FactoryBot::Syntax::Methods) if defined?(TestBase) && !TestBase.ancestors.include?(FactoryBot::Syntax::Methods)
+    _rh_own_includes = defined?(RH_FACTORY_BOT) && _rh_factory_paths.none? { |path| path.start_with?(__dir__) }
+    TestBase.include(FactoryBot::Syntax::Methods) if !_rh_own_includes && defined?(TestBase) && !TestBase.ancestors.include?(FactoryBot::Syntax::Methods)
   rescue LoadError
     nil
   end

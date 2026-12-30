@@ -86,7 +86,7 @@ pub struct Variant {
 pub fn variants(app: &App) -> HashMap<(String, String), Variant> {
     let mut out = HashMap::default();
     for lc in &app.library_classes {
-        for m in &lc.methods {
+        for m in lc.methods() {
             if let Some((parts, idx)) = tag_block_shape(m) {
                 let h = halves(&parts, idx);
                 out.insert(
@@ -276,7 +276,7 @@ fn half_name(method: &str, half: &str) -> String {
 pub fn apply_helpers(lcs: &mut [LibraryClass]) {
     for lc in lcs.iter_mut() {
         let mut added: Vec<MethodDef> = Vec::new();
-        for m in &lc.methods {
+        for m in lc.methods() {
             if let Some((parts, idx)) = tag_block_shape(m) {
                 let h = halves(&parts, idx);
                 added.push(half_variant(m, "open", h.open));
@@ -285,7 +285,7 @@ pub fn apply_helpers(lcs: &mut [LibraryClass]) {
                 }
             }
         }
-        lc.methods.extend(added);
+        lc.add_methods(added);
     }
 }
 
@@ -303,7 +303,7 @@ fn appends_directly(body: &Expr, acc: &str) -> bool {
 }
 
 /// Replace every read of local `from` with a read of `to`.
-fn rename_var(e: &mut Expr, from: &str, to: &str) {
+pub(crate) fn rename_var(e: &mut Expr, from: &str, to: &str) {
     if let ExprNode::Var { name, .. } = &mut *e.node {
         if name.as_str() == from {
             *name = Symbol::from(to);
@@ -447,7 +447,7 @@ pub fn apply_views(lcs: &mut [LibraryClass], variants: &HashMap<(String, String)
         return;
     }
     for lc in lcs.iter_mut() {
-        for m in lc.methods.iter_mut() {
+        for m in lc.methods_mut() {
             // The buffer is the first parameter of an `_into` variant
             // or the accumulator local a returning view initialises —
             // not whichever local the first `<<` happens to name (the

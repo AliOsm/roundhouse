@@ -258,6 +258,9 @@ pub struct App {
     /// The insertions it could not read, reported by analyze.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub gem_middleware_refusals: Vec<crate::diagnostic::Diagnostic>,
+    /// The classes ActionMailer's `register_interceptor` and `register_observer` name (`ingest::mail_hooks`).
+    #[serde(default, skip_serializing_if = "crate::ingest::mail_hooks::MailHooks::is_empty")]
+    pub mail_hooks: crate::ingest::mail_hooks::MailHooks,
     /// A def hoisted out of a concern's `included do` that a module the same block includes also defines.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub included_hoist_conflicts: Vec<crate::diagnostic::Diagnostic>,
@@ -324,6 +327,9 @@ pub struct App {
     /// Empty when the app ships no `sig/` directory.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub rbs_signatures: HashMap<ClassId, HashMap<Symbol, Ty>>,
+    /// Declared instance storage for supported generic classes.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub rbs_generic_ivars: crate::rbs::IvarTable,
     /// How the `sig/` sidecars and inline signatures behind
     /// `rbs_signatures` spelled each class name (`crate::rbs::Spellings`).
     /// Provenance only: the Ruby RBS writer reads it to keep a declared
@@ -801,6 +807,10 @@ pub struct App {
     /// `ingest::storage_yml`), which the disk service stores files under.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub storage_roots: Vec<(String, String)>,
+    /// Whether every file that the app's `config_for` calls name answers
+    /// an `ActiveSupport::OrderedOptions` (see `ingest::config_for`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub config_for_options: bool,
     /// `config/database.yml`'s per-environment `pragmas:` for the primary
     /// database with typed YAML scalar values, exposed in
     /// `ActiveRecord::Base.connection_db_config.configuration_hash[:pragmas]`.
@@ -937,6 +947,10 @@ pub struct App {
     /// every construction site including a dozen in tests.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub concern_spliced_actions: HashMap<ClassId, HashMap<Symbol, ClassId>>,
+    /// The class each name a controller builds from its path and action finds (`analyze::action_names`): the closed
+    /// lookup of a target with no `const_get` by name has to answer them, an inherited constant's included.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub named_constants: std::collections::BTreeMap<String, ClassId>,
     /// Templates no action, route or render reaches
     /// (`ingest::unreachable_views`): kept and emitted, but their errors
     /// are reported as warnings, since Rails never runs them.
@@ -1114,6 +1128,11 @@ pub struct App {
     /// sets `config.action_view.remove_hidden_field_autocomplete = false`). Off, the runtime's default, is 8.1's.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hidden_field_autocomplete: bool,
+    /// Rails wraps every `ActiveSupport::TestCase` example in `Rails.application.executor`
+    /// (enabling the ActiveRecord query cache across the test): on when `config.load_defaults`
+    /// is 7.0 or later, unless `config.active_support.executor_around_test_case = false`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub executor_around_test_case: bool,
     /// `ActiveJob::Base.retry_jitter`, app-wide: 0.15 when
     /// `config.load_defaults` is 6.1 or later, else 0.0, unless
     /// `config.active_job.retry_jitter = <number>` sets it (application,
@@ -1433,6 +1452,17 @@ pub struct Importmap {
     pub pins: Vec<ImportmapPin>,
 }
 
+/// importmap-rails' `preload:`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Preload {
+    #[default]
+    Always,
+    Never,
+    /// On a page of one of these entry points; a Symbol keeps its colon, as it matches no String.
+    For(Vec<String>),
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ImportmapPin {
     /// Module specifier the page imports (`"application"`,
@@ -1442,6 +1472,25 @@ pub struct ImportmapPin {
     /// `/assets/turbo.min.js`, …). Canonical (no fingerprint);
     /// real deployments sprinkle digests in here.
     pub path: String,
+    #[serde(default)]
+    pub preload: Preload,
+    /// `pin_all_from`'s: the app's own file, so one no asset path serves is missing, and no gem's.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub of_a_directory: bool,
+}
+
+impl ImportmapPin {
+    pub fn new(name: impl Into<String>, path: impl Into<String>) -> Self {
+        ImportmapPin { name: name.into(), path: path.into(), preload: Preload::Always, of_a_directory: false }
+    }
+
+    pub fn preloads(&self, entries: &[&str]) -> bool {
+        match &self.preload {
+            Preload::Always => true,
+            Preload::Never => false,
+            Preload::For(named) => named.iter().any(|n| entries.contains(&n.as_str())),
+        }
+    }
 }
 
 impl App {
@@ -1517,19 +1566,21 @@ impl App {
     /// on a model or form/library class: Rails derives the param key from the
     /// explicit name literal (`"Loop"` -> `"loop"`) rather than the class name.
     fn explicit_model_name(&self, name: &str) -> Option<&str> {
-        for model in &self.models {
-            if model.name.0.as_str() == name {
-                if let Some(lit) = explicit_model_name_of_methods(model.methods()) {
-                    return Some(lit);
-                }
+        let mut at = Some(name);
+        // Inherited too, from an abstract parent. Bounded: a class written as its own ancestor would never end.
+        for _ in 0..64 {
+            let class = at?;
+            // Each opening of it: a class written in two places is two here.
+            let models = || self.models.iter().filter(|m| m.name.0.as_str() == class);
+            let openings = || self.library_classes.iter().filter(|lc| lc.name.0.as_str() == class);
+            let own = models().find_map(|m| explicit_model_name_of_methods(m.methods()))
+                .or_else(|| openings().find_map(|lc| explicit_model_name_of_methods(lc.methods())));
+            // One this cannot read answers for the classes below it as well.
+            let answers = |m: &crate::dialect::MethodDef| m.name.as_str() == "model_name" && m.receiver == crate::dialect::MethodReceiver::Class;
+            if own.is_some() || models().any(|m| m.methods().any(answers)) || openings().any(|lc| lc.methods().any(answers)) {
+                return own;
             }
-        }
-        for lc in &self.library_classes {
-            if lc.name.0.as_str() == name {
-                if let Some(lit) = explicit_model_name_of_methods(lc.methods.iter()) {
-                    return Some(lit);
-                }
-            }
+            at = models().find_map(|m| m.parent.as_ref()).or_else(|| openings().find_map(|lc| lc.parent.as_ref())).map(|parent| parent.0.as_str());
         }
         None
     }
@@ -1826,6 +1877,7 @@ impl App {
             shard_resolver_source: None,
             config_ru_url_map: None,
             gem_middleware_refusals: Vec::new(),
+            mail_hooks: Default::default(),
             included_hoist_conflicts: Vec::new(),
             superclass_refusals: Vec::new(),
             current_attribute_refusals: Vec::new(),
@@ -1843,6 +1895,7 @@ impl App {
             vite_manifest: None,
             stylesheets: Vec::new(),
             rbs_signatures: HashMap::default(),
+            rbs_generic_ivars: HashMap::default(),
             rbs_spellings: HashMap::default(),
             rbs_instance_methods: HashMap::default(),
             rbs_includes: HashMap::default(),
@@ -1907,6 +1960,7 @@ impl App {
             sql_functions: Vec::new(),
             database_pragmas: Vec::new(),
             storage_roots: Vec::new(),
+            config_for_options: false,
             database_pragma_options: Vec::new(),
             database_timeouts: Vec::new(),
             database_pool_sizes: Vec::new(),
@@ -1929,6 +1983,7 @@ impl App {
             class_method_factory_fallbacks: Vec::new(),
             class_method_factory_aot_attrs: Vec::new(),
             concern_spliced_actions: HashMap::default(),
+            named_constants: Default::default(),
             unreachable_views: BTreeSet::new(),
             pagy: PagyConfig::default(),
             yield_specialized: Vec::new(),
@@ -1957,6 +2012,7 @@ impl App {
             sources: Vec::new(),
             wrap_parameters_by_default: false,
             hidden_field_autocomplete: false,
+            executor_around_test_case: false,
             active_job_retry_jitter: 0.0,
             yjit: Yjit::default(),
             ports_active_model_validator: false,
@@ -2016,7 +2072,7 @@ mod includers_of_modules_tests {
     fn opening(name: &str, is_module: bool, includes: &[&str]) -> LibraryClass {
         LibraryClass {
             is_module,
-            include_list: crate::dialect::Include::zip(includes.iter().map(|n| ClassId(Symbol::from(*n))).collect(), Vec::new(), Vec::new()),
+            ran: crate::class_body::ClassBody::of_includes(includes.iter().map(|n| ClassId(Symbol::from(*n))).map(crate::dialect::Include::generated)),
             ..LibraryClass::new(ClassId(Symbol::from(name)))
         }
     }

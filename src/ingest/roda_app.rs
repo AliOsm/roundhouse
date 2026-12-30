@@ -142,6 +142,7 @@ pub fn ingest_roda_app_with_vfs<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> IngestR
         shares_attributes_with_clones: false,
         imported_by_gem: false,
         commit_callbacks_reversed: false,
+        suppressed_broadcasts: Vec::new(),
         singleton_coders: Vec::new(),
         sti_subclass_names: Vec::new(),
         mixin_sends: Vec::new(),
@@ -367,9 +368,8 @@ fn ingest_roda_class(source: &[u8], file: &str, app: &mut App) -> IngestResult<S
         }
         app.library_classes.push(LibraryClass {
             is_module: true,
-            methods: helper_methods,
             ..LibraryClass::new(helper_id)
-        });
+        }.with_methods(helper_methods));
     }
 
     // ApplicationController — the synthesized parent every linearized

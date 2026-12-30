@@ -312,9 +312,8 @@ fn build_fixture_class(
 
     LibraryClass {
         is_module: true,
-        methods,
         ..LibraryClass::new(owner_id)
-    }
+    }.with_methods(methods)
 }
 
 /// On PostgreSQL, the statement that moves a keyed table's id sequence
@@ -647,6 +646,7 @@ fn build_load_method_body(
             // Likewise, a JSON / `serialize :, coder: JSON` column in a fixture carries raw stored JSON text (whether
             // written as a YAML scalar or ERB `*.to_json[.inspect]`): writing through `<col>=` would double-encode it
             // via `RoundhouseJsonColumn.dump`, so route those straight to `_write_<col>_json_raw`.
+            // An `hstore` column's text is hstore's; ingest wrote any other value as the Ruby Hash `<col>=` takes.
             let is_json_raw = json_cols.contains(&field.column)
                 && match &field.value {
                     LoweredFixtureValue::Literal { .. } => true,
@@ -802,13 +802,13 @@ fn load_file_blob(id: i64, blob: &crate::dialect::FixtureFileBlob) -> Expr {
 /// YAML-string values come through as raw strings; cast to the
 /// column's typed literal. Number-shaped raws to Int/Float; "true"/
 /// "false" to Bool; everything else to Str.
-/// A model's date and datetime columns, each with whether it is a date.
+/// A model's date, datetime and time columns, each with whether it is a date.
 pub(crate) fn temporal_columns(app: &App, class: &ClassId) -> HashMap<Symbol, bool> {
     app.models.iter()
         .find(|m| &m.name == class)
         .and_then(|m| app.schema.tables.get(&m.table.0))
         .map(|t| t.columns.iter()
-            .filter(|c| matches!(c.col_type, crate::schema::ColumnType::Date | crate::schema::ColumnType::DateTime))
+            .filter(|c| matches!(c.col_type, crate::schema::ColumnType::Date | crate::schema::ColumnType::DateTime | crate::schema::ColumnType::Time | crate::schema::ColumnType::Clock))
             .map(|c| (c.name.clone(), c.col_type == crate::schema::ColumnType::Date)).collect())
         .unwrap_or_default()
 }
@@ -867,6 +867,19 @@ fn is_json_string_fixture_expr(expr: &Expr) -> bool {
     }
 }
 
+/// Whether an ERB fixture expression answers JSON text the program makes, not a text the fixture has.
+pub(crate) fn renders_json(expr: &Expr) -> bool {
+    match &*expr.node {
+        ExprNode::Lit { .. } => false,
+        ExprNode::Send { recv: Some(inner), method, args, block: None, .. }
+            if matches!(method.as_str(), "to_s" | "inspect") && args.is_empty() =>
+        {
+            renders_json(inner)
+        }
+        _ => is_json_string_fixture_expr(expr),
+    }
+}
+
 /// Whether a fixture's text for `column` is already what the column stores, so a loader writes it to `<column>_raw`.
 pub(crate) fn is_stored_temporal(temporal: &HashMap<Symbol, bool>, column: &Symbol, raw: &str) -> bool {
     temporal.get(column).is_some_and(|&date| is_stored_temporal_text(raw, date))
@@ -879,6 +892,9 @@ pub(crate) fn is_stored_temporal(temporal: &HashMap<Symbol, bool>, column: &Symb
 /// writer would refuse a String on a strict target.
 fn formats_stored_temporal(temporal: &HashMap<Symbol, bool>, column: &Symbol, expr: &Expr) -> bool {
     let Some(&date_column) = temporal.get(column) else { return false };
+    if crate::lower::clock_columns::is_fixture_text(expr) {
+        return true;
+    }
     let ExprNode::Send { recv: Some(_), method, args, block: None, .. } = &*expr.node else { return false };
     let [format] = args.as_slice() else { return false };
     let ExprNode::Lit { value: crate::expr::Literal::Str { value } } = &*format.node else { return false };

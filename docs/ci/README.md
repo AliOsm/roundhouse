@@ -89,6 +89,12 @@ left out where the required `compare` already builds it (`compare-extra` is
 advisory, so its targets are not). Pushes to main and focus labels do not
 select it. CLI help and other `src/bin/roundhouse.rs` edits stay on the Ruby
 floor.
+A change to `src/`, `Cargo.toml`, `Cargo.lock`, `build.rs` or the
+`build-wasm` action runs `wasm-check` (required), on pull requests and on
+main: `cargo check` of the browser compiler for `wasm32-wasip1`, which is
+the whole crate with some modules left out. Where `build-wasm` is selected
+(`wasm/`, `site/`, `docs/guide/`, full validation), its release build
+answers the same and `wasm-check` is not run.
 The planner diffs the PR merge tree (or the PR head) against its base,
 includes both sides of a rename, and does not expand to extra SDKs when
 the trees cannot be identified. A newer main than the event's `base.sha`
@@ -237,11 +243,17 @@ both hold:
   with `--rbs .`; the count without the signatures is reported beside it
   and holds nothing. A roll that moves the pin onto 3% more work or over
   says so in the issue "Compile work on real-blog grew with a Spinel roll",
-  with the Spinel commits of that roll, one comment a roll;
+  with the Spinel commits of that roll, one comment a roll. While the pin
+  is held, the issue that says why also says when a candidate takes 3% more
+  than the lightest candidate that pin was rolled against, with the commits
+  between the two. A roll whose candidate builds Campfire adds how long the
+  build took to the same line, which the pin's log then keeps;
 - nothing is left undecided: a shard that did not report, a ninth failure in
   one shard, a test the limit stopped on the pinned revision that did not
   pass on the candidate either, compile work that was not counted, a Campfire build without an answer, or a failed `spinel-build` or `spinel-compare` (those
-  two have no second run).
+  two have no second run). A Campfire job that left no result, as one whose
+  runner was shut down, is named with how it ended: its conclusion, the step,
+  the minutes and the job's first error line.
 
 A test that fails on both revisions does not hold the pin: the failure is
 Roundhouse's, or one Spinel already had. The report quotes what each
@@ -281,9 +293,13 @@ fail (not the only one: each run also takes the packages and the runner
 image of its day), so the last job of Full validation (`spinel-pinned`,
 `scripts/ci-spinel-pinned.sh`) writes the issue "Spinel lanes fail on the
 pinned revision": each failing test, what the compiler said in the shard's
-log, the commit of the run before and of this one, and the pull requests
-merged between the two. It rewrites the one issue while anything fails,
-keeps a test the limit stopped or whose shard left no record, and closes
+log, the commit of the last run that passed it and of this one, and the
+pull requests merged between the two. The last run that passed it is read
+from the records of the five runs before (not cancelled ones); a test none
+of them passed, because it failed or its shard's limit stopped it, is
+listed without a range. It rewrites the one issue while anything fails,
+keeps a test the limit stopped or whose shard left no record, marked as
+not answered in that run with the commit where it last failed, and closes
 the issue when every test that ran passes. Where the pin moved inside a
 range the issue says so, since the change may then be Spinel's. A run
 whose commit is older than the one the issue was last written for (a run

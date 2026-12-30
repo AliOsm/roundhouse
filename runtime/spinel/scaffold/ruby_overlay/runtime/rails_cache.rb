@@ -693,7 +693,7 @@ module Rails
       encoded
     end
 
-    FAST_PATH_MAX_NODES = 250_000
+    FAST_PATH_MAX_NODES = 2_000_000
 
     # Entry = [encoded_value, expires_at_or_nil, version_or_nil, estimated_bytes].
     # - Plain String / SafeString: frozen copy (shared zero-copy by `read_str`,
@@ -716,8 +716,11 @@ module Rails
         return ImmutableBox.new(value, value.size)
       end
       if value.instance_of?(String)
-        return value.dup.freeze if value.instance_variables.empty? && value.singleton_methods.empty?
+        if value.instance_variables.empty? && value.singleton_methods.empty?
+          return value.frozen? ? value : value.dup.freeze
+        end
       elsif plain_safe_string?(value)
+        return value if value.frozen?
         copy = ::SafeString.new(::String.new(value))
         copy.instance_variable_set(:@html_safe, false) unless value.html_safe?
         return copy.freeze
@@ -725,9 +728,12 @@ module Rails
         if plain_time?(value)
           return ImmutableBox.new(value, 64) if value.frozen?
           copy = value.dup
-          if defined?(ActiveSupport::RH_TIME_ZONES)
+          if defined?(ActiveSupport::RH_TIME_ZONES) &&
+             (!value.utc? || ActiveSupport.instance_variable_get(:@__rh_utc_alias_tz_count).to_i > 0)
             rz = ActiveSupport::RH_TIME_ZONES[value]
-            ActiveSupport::RH_TIME_ZONES[copy] = rz unless rz.nil?
+            if !rz.nil?
+              ActiveSupport.respond_to?(:_rh_tag_time_zone) ? ActiveSupport._rh_tag_time_zone(copy, rz) : (ActiveSupport::RH_TIME_ZONES[copy] = rz)
+            end
           end
           return CopyBox.new(copy, nil, 64)
         end
@@ -810,8 +816,9 @@ module Rails
       return false unless klass.instance_method(:initialize).owner == ::Data
       return false unless klass.respond_to?(:new)
       m = klass.method(:new)
+      raw_loc = m.respond_to?(:__rubun_orig_source_location) ? m.__rubun_orig_source_location : m.source_location
       m.original_name == :new &&
-        m.source_location.nil? &&
+        raw_loc.nil? &&
         m.owner == klass.singleton_class &&
         m.parameters == DATA_NEW_PARAMS
     rescue NameError
@@ -996,9 +1003,12 @@ module Rails
       return memo[val] if memo.key?(val)
       if val.instance_of?(Time)
         copy = val.frozen? ? val : val.dup
-        if !copy.equal?(val) && defined?(ActiveSupport::RH_TIME_ZONES)
+        if !copy.equal?(val) && defined?(ActiveSupport::RH_TIME_ZONES) &&
+           (!val.utc? || ActiveSupport.instance_variable_get(:@__rh_utc_alias_tz_count).to_i > 0)
           rz = ActiveSupport::RH_TIME_ZONES[val]
-          ActiveSupport::RH_TIME_ZONES[copy] = rz unless rz.nil?
+          if !rz.nil?
+            ActiveSupport.respond_to?(:_rh_tag_time_zone) ? ActiveSupport._rh_tag_time_zone(copy, rz) : (ActiveSupport::RH_TIME_ZONES[copy] = rz)
+          end
         end
         memo[val] = copy
         return copy
@@ -1114,13 +1124,13 @@ module ActiveSupport
         end
 
         def read(name, options = nil)
-          entry = read_entry(entry_path(name))
+          entry = read_entry(entry_path(name, options))
           entry.nil? ? nil : entry[:value]
         end
 
         def write(name, value, options = nil)
           opts = options.is_a?(Hash) ? options : {}
-          path = entry_path(name)
+          path = entry_path(name, opts)
           ttl = opts[:expires_in] || opts["expires_in"]
           expires_at = ttl ? (Time.now.to_f + ttl.to_f) : nil
           if opts[:unless_exist] || opts["unless_exist"]
@@ -1142,20 +1152,64 @@ module ActiveSupport
         end
 
         def fetch(name, options = nil, &block)
-          existing = read(name, options)
-          return existing unless existing.nil?
+          opts = options.is_a?(Hash) ? options : {}
+          force = opts[:force] || opts["force"]
+          raise ArgumentError, "Missing block: Calling `Cache#fetch` with `force: true` requires a block." if force && !block_given?
+          unless force
+            entry = read_entry(entry_path(name, opts))
+            return entry[:value] unless entry.nil?
+          end
           return nil unless block_given?
           val = yield
-          write(name, val, options)
+          write(name, val, opts) unless val.nil? && (opts[:skip_nil] || opts["skip_nil"])
           val
         end
 
-        def delete(name, _options = nil)
-          delete_file(entry_path(name))
+        def read_multi(*names)
+          opts = names.last.instance_of?(Hash) ? names.pop : nil
+          out = {}
+          names.each do |name|
+            entry = read_entry(entry_path(name, opts))
+            out[name] = entry[:value] unless entry.nil?
+          end
+          out
+        end
+
+        def write_multi(hash, options = nil)
+          hash.each { |name, value| write(name, value, options) }
+          true
+        end
+
+        def fetch_multi(*names, **opts)
+          raise ArgumentError, "Missing block: `Cache#fetch_multi` requires a block." unless block_given?
+          pos_opts = names.last.instance_of?(Hash) ? names.pop : nil
+          merged = pos_opts ? pos_opts.merge(opts) : opts
+          force = merged[:force] || merged["force"]
+          skip_nil = merged[:skip_nil] || merged["skip_nil"]
+          found = force ? {} : read_multi(*names, merged)
+          out = {}
+          names.each do |name|
+            if found.key?(name)
+              out[name] = found[name]
+            else
+              value = yield(name)
+              write(name, value, merged) unless value.nil? && skip_nil
+              out[name] = value
+            end
+          end
+          out
+        end
+
+        def delete(name, options = nil)
+          delete_file(entry_path(name, options))
+        end
+
+        def delete_multi(names, options = nil)
+          names.count { |name| delete(name, options) }
         end
 
         def exist?(name, options = nil)
-          !read(name, options).nil?
+          !read_entry(entry_path(name, options)).nil?
         end
 
         def clear(_options = nil)
@@ -1186,13 +1240,13 @@ module ActiveSupport
         end
 
         def increment(name, amount = 1, options = nil)
-          path = entry_path(name)
+          opts = options.is_a?(Hash) ? options : {}
+          path = entry_path(name, opts)
           entry = read_entry(path)
           if entry
             cur = entry[:value].to_i + amount.to_i
             write_entry(path, cur, entry[:expires_at])
           else
-            opts = options.is_a?(Hash) ? options : {}
             ttl = opts[:expires_in] || opts["expires_in"]
             expires_at = ttl ? (Time.now.to_f + ttl.to_f) : nil
             cur = amount.to_i
@@ -1238,8 +1292,26 @@ module ActiveSupport
           true
         end
 
-        def entry_path(name)
-          digest = ::Digest::SHA256.hexdigest(name.to_s)
+        def entry_path(name, options = nil)
+          key = if name.is_a?(String)
+            name
+          elsif ActiveSupport::Cache.respond_to?(:expanded_key)
+            ActiveSupport::Cache.expanded_key(name)
+          else
+            name.to_s
+          end
+          ns = if options.is_a?(Hash) && options.key?(:namespace)
+            options[:namespace]
+          elsif options.is_a?(Hash) && options.key?("namespace")
+            options["namespace"]
+          elsif @options.key?(:namespace)
+            @options[:namespace]
+          else
+            @options["namespace"]
+          end
+          ns = ns.call if ns.respond_to?(:call)
+          key = "#{ns}:#{key}" unless ns.nil?
+          digest = ::Digest::SHA256.hexdigest(key.to_s)
           File.join(@cache_path, digest[0, 2], digest[2, 2], digest)
         end
 

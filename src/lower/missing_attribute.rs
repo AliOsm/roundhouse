@@ -63,27 +63,29 @@ const UNLOADED_IVAR: &str = "__unloaded_columns";
 
 pub fn apply(lcs: &mut [LibraryClass], app: &App) {
     for model in &app.models {
-        let Some(table) = app.schema.tables.get(&model.table.0) else { continue };
+        // An ignored column is no attribute: a method of its name (a `delegate`, since it moved to another table) reads none.
+        let read = crate::lower::model_to_library::schema_without_ignored(model, &app.models, &app.schema);
+        let Some(table) = read.as_ref().unwrap_or(&app.schema).tables.get(&model.table.0) else { continue };
         let Some(lc) = lcs.iter_mut().find(|lc| lc.name == model.name) else { continue };
         let primary_key = model.primary_key.clone().unwrap_or_else(|| Symbol::from("id"));
         for col in table.columns.iter().filter(|c| c.name != primary_key) {
             let instance = |name: String| {
                 let name = Symbol::from(name);
-                lc.methods.iter().position(|m| m.receiver == MethodReceiver::Instance && m.name == name)
+                lc.methods().position(|m| m.receiver == MethodReceiver::Instance && m.name == name)
             };
             let col_name = col.name.as_str();
             let reader = instance(format!("_read_{col_name}_raw")).or_else(|| instance(col_name.to_string()));
             let writer = instance(format!("_write_{col_name}_raw")).or_else(|| instance(format!("{col_name}=")));
             if let Some(at) = reader {
-                prepend(&mut lc.methods[at].body, if_unloaded("_missing_attribute", &col.name));
+                prepend(&mut lc.method_at_mut(at).body, if_unloaded("_missing_attribute", &col.name));
             }
             if let Some(at) = writer {
-                prepend(&mut lc.methods[at].body, if_unloaded("_note_loaded", &col.name));
+                prepend(&mut lc.method_at_mut(at).body, if_unloaded("_note_loaded", &col.name));
             }
         }
         // `record[key]` raises for a left-out column as its reader does
         // (Rails' `[]` reads with the `missing_attribute` block).
-        if let Some(m) = lc.methods.iter_mut().find(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == "[]")
+        if let Some(m) = lc.methods_mut().find(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == "[]")
             && let ExprNode::Case { arms, .. } = &mut *m.body.node
         {
             for arm in arms {
@@ -95,7 +97,7 @@ pub fn apply(lcs: &mut [LibraryClass], app: &App) {
             }
         }
         // `record[:col] = value` / `record["col"] = value` loads the column as its writer does.
-        if let Some(m) = lc.methods.iter_mut().find(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == "[]=")
+        if let Some(m) = lc.methods_mut().find(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == "[]=")
             && let ExprNode::Case { arms, .. } = &mut *m.body.node
         {
             for arm in arms {
@@ -111,9 +113,8 @@ pub fn apply(lcs: &mut [LibraryClass], app: &App) {
             }
         }
         if let Some(m) = lc
-            .methods
-            .iter_mut()
-            .find(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == "serializable_hash")
+            .methods_mut()
+            .find(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == crate::ingest::own_serializable_hash::COLUMNS)
         {
             loaded_serializable_hash(&mut m.body);
         }
@@ -125,7 +126,7 @@ pub fn apply(lcs: &mut [LibraryClass], app: &App) {
         });
         if !own_as_json {
             let columns: Vec<&str> = table.columns.iter().map(|c| c.name.as_str()).collect();
-            for m in lc.methods.iter_mut().filter(|m| {
+            for m in lc.methods_mut().filter(|m| {
                 m.receiver == MethodReceiver::Instance
                     && (m.name.as_str() == WRITER || m.name.as_str().starts_with(&format!("{WRITER}__")))
             }) {
@@ -279,7 +280,7 @@ fn loaded_serializable_hash(body: &mut Expr) {
 }
 
 /// `body` with `stmt` run first, its value still the body's.
-fn prepend(body: &mut Expr, stmt: Expr) {
+pub(super) fn prepend(body: &mut Expr, stmt: Expr) {
     match &mut *body.node {
         ExprNode::Seq { exprs } => exprs.insert(0, stmt),
         _ => {

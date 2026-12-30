@@ -66,7 +66,8 @@ module ActiveJob
 
   # Not `perform_payload`: what the job raises reaches the caller here, as from `perform_later` run inline or held.
   def self.perform_instance(name, json)
-    JobRegistry.perform(name, JSON.parse(json)["arguments"])
+    job = JSON.parse(json)
+    JobRegistry.perform(name, job["arguments"], job)
     nil
   end
 
@@ -94,7 +95,7 @@ module ActiveJob
 
     def arguments
       json = @arguments_json
-      unless json.nil?
+      unless json.nil? || @arguments_taken == true
         @arguments = Arguments.deserialize(JSON.parse(json))
         @arguments_json = nil
       end
@@ -109,7 +110,8 @@ module ActiveJob
     # Not written when the job is built: what a callback, or the caller, changes in the arguments before the enqueue counts.
     def arguments_json
       json = @arguments_json
-      return json unless json.nil?
+      # Not the JSON a performing job was read from: `perform` may have changed the arguments it enqueues again.
+      return json unless json.nil? || @arguments_taken == true
       args = @arguments
       last = args.last
       if last.is_a?(Hash) && JobRegistry.keywords?(self.class.name.to_s)

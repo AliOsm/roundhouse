@@ -1775,8 +1775,7 @@ fn source_for_library_class<'a>(
     from_file(class.parent_span.file)
         .or_else(|| {
             class
-                .methods
-                .iter()
+                .methods()
                 .find_map(|method| from_file(method.name_span.file))
         })
         .or_else(|| {
@@ -1786,8 +1785,7 @@ fn source_for_library_class<'a>(
         })
         .or_else(|| {
             class
-                .constants
-                .iter()
+                .constants()
                 .find_map(|(_, expr)| from_file(expr.span.file))
         })
         .or_else(|| {
@@ -1908,9 +1906,7 @@ impl AppConstants {
         classes.extend(app.controllers.iter().map(|controller| controller.name.0.as_str().to_string()));
         classes.extend(app.library_classes.iter().map(|class| class.name.0.as_str().to_string()));
         for class in app.library_classes.iter().chain(app.rails_application.iter()) {
-            for (name, _) in &class.constants {
-                values.insert(format!("{}::{}", class.name.0.as_str(), name.as_str()));
-            }
+            values.extend(class.constants_by_full_name().map(|(name, _)| name));
         }
         for model in &app.models {
             for item in &model.body {

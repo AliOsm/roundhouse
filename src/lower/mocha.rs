@@ -511,6 +511,7 @@ pub fn apply_mocha_lowering(app: &mut App) {
     for tm in &mut app.test_modules {
         ctx.setup = tm.setup.clone();
         ctx.helpers = tm.helpers.clone();
+        ctx.spied = spied_messages(tm);
         if let Some(setup) = &mut tm.setup {
             lower_mock_graphs(setup, &ctx);
             ctx.body = None;
@@ -554,6 +555,28 @@ struct AppMethods {
     signatures: BTreeMap<(String, String, bool), (Vec<Param>, Option<Ty>)>,
     /// The answer slots the test bodies filed, by (class, method, class side).
     answer_slots: BTreeMap<(String, String, bool), AnswerSlot>,
+    /// The messages the enclosing test module asks `MochaBridge.received`
+    /// about. Their stubs stay the gem's: a slot keeps no arguments.
+    spied: BTreeSet<Symbol>,
+}
+
+/// The message names of the module's `MochaBridge.received(x, :m, ...)`
+/// calls (`ingest::spec`'s reading of `have_received`).
+fn spied_messages(tm: &crate::dialect::TestModule) -> BTreeSet<Symbol> {
+    fn walk(e: &Expr, found: &mut BTreeSet<Symbol>) {
+        if let ExprNode::Send { recv: Some(recv), method, args, .. } = &*e.node {
+            if method.as_str() == "received" && head_path(recv) == "MochaBridge" {
+                if let Some(ExprNode::Lit { value: Literal::Sym { value } }) = args.get(1).map(|a| &*a.node) {
+                    found.insert(value.clone());
+                }
+            }
+        }
+        e.node.for_each_child(&mut |c| walk(c, found));
+    }
+    let mut found = BTreeSet::new();
+    let bodies = tm.setup.iter().chain(tm.tests.iter().map(|t| &t.body)).chain(tm.helpers.iter().map(|m| &m.body));
+    bodies.for_each(|body| walk(body, &mut found));
+    found
 }
 
 /// A stubbed app method's typed answer slot: `MochaSlots::<stem>_*`.
@@ -612,7 +635,7 @@ impl AppMethods {
             if lc.is_module {
                 continue;
             }
-            for def in &lc.methods {
+            for def in lc.methods() {
                 file(lc.name.0.as_str(), def);
             }
         }
@@ -626,6 +649,7 @@ impl AppMethods {
             helpers: Vec::new(),
             signatures,
             answer_slots: BTreeMap::new(),
+            spied: BTreeSet::new(),
         }
     }
 
@@ -641,6 +665,7 @@ impl AppMethods {
             helpers: Vec::new(),
             signatures: BTreeMap::new(),
             answer_slots: BTreeMap::new(),
+            spied: BTreeSet::new(),
         }
     }
 
@@ -1210,6 +1235,9 @@ fn rewrite(expr: &mut Expr, ctx: &mut AppMethods) {
 /// `None` leaves the expression as written: an object head naming an
 /// app class that has no such method is not this pass's to judge.
 fn lower_chain(span: crate::span::Span, chain: Chain, ctx: &mut AppMethods) -> Option<Expr> {
+    if ctx.spied.contains(&chain.method) {
+        return chain.instance.is_none().then(|| bridge_chain(span, chain));
+    }
     if chain.instance.is_none() && !chain.any_instance {
         if let Some(row) = row_for(&chain.path, chain.method.as_str()) {
             if let Some(served) = lower_known(span, &chain, row) {
@@ -1675,7 +1703,7 @@ fn guard_answer_slots(app: &mut App, slots: &BTreeMap<(String, String, bool), An
                 prepend(def);
             }
         } else if let Some(lc) = app.library_classes.iter_mut().find(|c| c.name.0.as_str() == class) {
-            if let Some(def) = lc.methods.iter_mut().find(|d| d.name.as_str() == method && d.receiver == receiver) {
+            if let Some(def) = lc.methods_mut().find(|d| d.name.as_str() == method && d.receiver == receiver) {
                 prepend(def);
             }
         }
@@ -1708,10 +1736,9 @@ fn guard_answer_slots(app: &mut App, slots: &BTreeMap<(String, String, bool), An
         block_param: None,
     };
     app.library_classes.push(crate::dialect::LibraryClass {
-        methods: vec![clear],
-        constants,
+        ran: crate::class_body::ClassBody::of_constants(constants),
         ..crate::dialect::LibraryClass::new(ClassId(Symbol::from(SLOTS_CLASS)))
-    });
+    }.with_methods(vec![clear]));
 }
 
 /// The class a receiver's static type names, its nil arm stripped.

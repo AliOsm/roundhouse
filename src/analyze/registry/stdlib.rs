@@ -320,6 +320,11 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         ("broadcast_action_to", Ty::Nil), ("broadcast_action_later_to", Ty::Nil),
         ("broadcast_render_to", Ty::Nil), ("broadcast_render_later_to", Ty::Nil),
     ], &[]);
+    // The id of the request being served (runtime/spinel/turbo_streams.rb), nil outside one.
+    register_stdlib_class(classes, "Turbo", &[
+        ("current_request_id", Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() }),
+        ("current_request_id=", Ty::Untyped), ("with_request_id", Ty::Untyped),
+    ], &[]);
     // turbo-rails' helper modules, which a component includes (maybe's ApplicationComponent); the runtime defines
     // them empty, as a template's `turbo_frame_tag` is lowered where it is written.
     register_stdlib_class(classes, "Turbo::FramesHelper", &[], &[]);
@@ -497,6 +502,8 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         "ActionText::Attachable",
         "Turbo::Streams::StreamName",
         "Turbo::Streams::StreamName::ClassMethods",
+        "Turbo::Streams::ActionHelper",
+        "Turbo::Broadcastable",
         "ActiveModel::Validations::Callbacks",
         "ActionView::Helpers::SanitizeHelper",
     ] {
@@ -936,6 +943,17 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         ("read_multi", Ty::Hash { key: std::sync::Arc::new(Ty::Untyped), value: std::sync::Arc::new(Ty::Untyped) }),
         ("write_multi", Ty::Bool),
     ]);
+    // The name both stores answer to (`is_a?(ActiveSupport::Cache::Store)`), with what each of them and `Rails.cache` has.
+    // Not `new`: Rails' is abstract, and the runtime has the name only (`project::apply_cache_store_name`).
+    register_stdlib_class(classes, "ActiveSupport::Cache::Store", &[], &[
+        ("read", Ty::Untyped),
+        ("write", Ty::Untyped),
+        ("fetch", Ty::Untyped),
+        ("delete", Ty::Untyped),
+        ("exist?", Ty::Bool),
+        ("clear", Ty::Untyped),
+        ("increment", Ty::Untyped),
+    ]);
     let null_store = Ty::Class { id: ClassId(Symbol::from("ActiveSupport::Cache::NullStore")), args: vec![].into() };
     register_stdlib_class(classes, "ActiveSupport::Cache::NullStore", &[
         ("new", null_store),
@@ -964,7 +982,7 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
     // `ActiveSupport::JSON` — Rails' coder, in `runtime/ruby/
     // active_support_ext.rb` (the ruby family and spinel). `encode`
     // answers the document; `decode` whatever the document holds.
-    register_stdlib_class(classes, "ActiveSupport::JSON", &[
+    register_stdlib_class(classes, "ActiveSupport::JSON", &[("jsonable", Ty::Untyped), 
         ("encode", Ty::Str),
         ("encode_without_escape", Ty::Str),
         ("decode", Ty::Untyped),
@@ -1422,6 +1440,7 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         ("ActiveRecord::RecordNotDestroyed", Some(("record", Ty::Untyped))),
         ("ActiveRecord::StaleObjectError", Some(("record", Ty::Untyped))),
         ("ActiveRecord::ReadOnlyRecord", None),
+        ("ActiveRecord::ReadonlyAttributeError", None),
         ("ActiveRecord::DeleteRestrictionError", None),
         ("ActiveRecord::IrreversibleMigration", None),
         ("ActiveRecord::ConnectionNotEstablished", None),
@@ -1438,6 +1457,7 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         // ledger). Keep extras here — inference needs the readers.
         ("ActionController::ParameterMissing", Some(("param", Ty::Str))),
         ("ActionController::UnpermittedParameters", None),
+        ("ActionController::UnfilteredParameters", None),
         ("ActionController::UnknownFormat", None),
         ("ActionController::BadRequest", None),
         ("ActionController::Redirecting::UnsafeRedirectError", None),
@@ -2500,6 +2520,7 @@ pub(crate) const BUILTIN_BLOCK_VALUE_METHODS: &[(&str, &str)] = &[
     ("MonitorMixin", "synchronize"),
     ("ActiveSupport::Cache::MemoryStore", "fetch"),
     ("ActiveSupport::Cache::NullStore", "fetch"),
+    ("ActiveSupport::Cache::Store", "fetch"),
     ("ActiveSupport::Notifications", "subscribed"),
     ("ActiveJob::Continuable", "step"),
     // rest-client: a verb given a block hands it the response and answers
@@ -2513,8 +2534,51 @@ pub(crate) const BUILTIN_BLOCK_VALUE_METHODS: &[(&str, &str)] = &[
     ("RestClient", "options"),
 ];
 
-/// The classes behind `Rails.application` and its `config`: open, so a name missing here answers untyped as before.
-pub(crate) const OPEN_FRAMEWORK_RECEIVERS: &[&str] = &["Rails::Application", "Rails::FrameworkConfig"];
+/// The classes behind `Rails.application`, its `config` and `config.x`: open, so a name missing here answers untyped as before.
+pub(crate) const OPEN_FRAMEWORK_RECEIVERS: &[&str] = &["Rails::Application", "Rails::FrameworkConfig", "Rails::FrameworkConfig::Custom"];
+
+/// `config_for`, and each `config.<key> = config_for(:name)`, typed as the options object they answer: a key read on it
+/// is then known to go through `method_missing`. Ingest lifts the value to `<key>__build`, or to one `<key>__from_<n>`
+/// for each file that assigns the key.
+pub(crate) fn register_config_for(classes: &mut HashMap<ClassId, ClassInfo>, app: &crate::app::App) {
+    use crate::expr::{Expr, ExprNode, LValue};
+    if !app.config_for_options {
+        return;
+    }
+    // Nil too: an environment can have no section, or can leave the key unassigned.
+    let options = Ty::Union { variants: vec![Ty::Class { id: ClassId(Symbol::from("ActiveSupport::OrderedOptions")), args: vec![].into() }, Ty::Nil].into() };
+    let config = ClassId(Symbol::from("Rails::FrameworkConfig"));
+    let custom = ClassId(Symbol::from("Rails::FrameworkConfig::Custom"));
+    fn answers_options(e: &Expr) -> bool {
+        crate::ingest::config_for::is_app_config_for(e, true)
+            || matches!(&*e.node, ExprNode::Send { recv: Some(r), method, .. } if method.as_str() == "merge!" && answers_options(r))
+    }
+    fn assigned(e: &Expr, all: &mut bool) {
+        if let ExprNode::Assign { target: LValue::Var { name, .. }, value } = &*e.node
+            && name.as_str() == "__value"
+        {
+            *all &= answers_options(value);
+        }
+        e.node.for_each_child(&mut |c| assigned(c, all));
+    }
+    let mut keys: std::collections::BTreeMap<&str, bool> = Default::default();
+    for m in app.rails_application.iter().flat_map(|c| c.methods()) {
+        if let Some((key, _)) = m.name.as_str().split_once("__from_") {
+            assigned(&m.body, keys.entry(key).or_insert(true));
+        } else if let Some(key) = m.name.as_str().strip_suffix("__build").filter(|_| answers_options(&m.body)) {
+            keys.insert(key, true);
+        }
+    }
+    for key in keys.into_iter().filter_map(|(key, options)| options.then_some(key)) {
+        classes.entry(config.clone()).or_default().instance_methods.insert(Symbol::from(key), options.clone());
+        // Ingest lifts `config.x.<key>` as `x_<key>`, the name it also gives `config.x_<key>`.
+        if let Some(key) = key.strip_prefix("x_") {
+            classes.entry(custom.clone()).or_default().instance_methods.insert(Symbol::from(key), options.clone());
+        }
+    }
+    classes.entry(config).or_default().instance_methods.insert(Symbol::from("x"), Ty::Class { id: custom, args: vec![].into() });
+    classes.entry(ClassId(Symbol::from("Rails::Application"))).or_default().instance_methods.insert(Symbol::from("config_for"), options);
+}
 
 /// `Rails.application` and `Rails.application.config` (`Rails.configuration`), with what runtime/ruby/rails.rb answers
 /// on them typed. Open, not closed: an app's config takes keys of its own, which ingest lifts and `lower::config_reader`

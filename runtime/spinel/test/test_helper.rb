@@ -907,12 +907,30 @@ module ActiveJob
         ActiveJob.perform_held(only)
         return nil
       end
-      ActiveJob.run_enqueued
+      was_enqueue_only = ActiveJob.enqueue_only
+      ActiveJob.run_enqueued if was_enqueue_only
       begin
         block.call
       ensure
-        ActiveJob.enqueue_without_running
+        ActiveJob.enqueue_without_running if was_enqueue_only
       end
+    end
+
+    def assert_performed_jobs(count, only: [], except: [], &block)
+      before = @__jobs_from || 0
+      if block
+        before = ActiveJob.performed.length
+        perform_enqueued_jobs(only: only, &block)
+      end
+      slice = ActiveJob.performed[before..] || []
+      actual = slice.select { |name| (only.empty? || only.include?(name)) && !except.include?(name) }.length
+      return if actual == count
+      raise("assert_performed_jobs failed: expected #{count} " \
+            "job(s)#{only.empty? ? "" : " of #{only.join(", ")}"}, got #{actual}")
+    end
+
+    def assert_no_performed_jobs(only: [], except: [], &block)
+      assert_performed_jobs(0, only: only, except: except, &block)
     end
 
     # `assert_enqueued_with(job: RemoveBannedContentJob, args: [ user ])`.
@@ -961,6 +979,14 @@ end
 # which is precisely the path (`after_create_commit` →
 # `Room::PushMessageJob.perform_later`) that made this necessary.
 ActiveJob.enqueue_without_running
+
+# What a test of a broadcast includes; the harness has its methods.
+module Turbo
+  module Broadcastable
+    module TestHelper
+    end
+  end
+end
 
 # ---- ActionCable::TestHelper ----------------------------------------
 #
@@ -1014,9 +1040,16 @@ module ActionCable
         else
           Broadcasts.log.select { |entry| entry[:stream] == stream }
         end
+      # As the text it goes out as: a Turbo action is logged as its parts, and `pubsub` writes the two alike.
       want = JSON.parse(ActionCable.payload_json(data))
-      payloads = entries.map { |entry| entry[:payload] }.compact
-      return if payloads.any? { |payload| JSON.parse(payload.to_s) == want }
+      payloads = entries.map do |entry|
+        if entry[:action] == :message
+          entry[:payload].to_s
+        else
+          JSON.generate(Broadcasts.render_fragment(action: entry[:action], target: entry[:target], html: entry[:html], attributes: entry[:attributes].to_s))
+        end
+      end
+      return if payloads.any? { |payload| JSON.parse(payload) == want }
       raise "assert_broadcast_on failed: no broadcast to #{stream.inspect} carried #{JSON.generate(want)}; " \
             "got #{payloads.inspect}"
     end
@@ -1499,6 +1532,11 @@ class TestBase
           "the stub changes the constant's type, or names a constant the lowering could not find"
   end
 
+  # RSpec's `stub_const("Owner::NAME", value)`, for the same reason.
+  def stub_const_until_teardown(path, _value)
+    raise "stub_const(#{path.inspect}) has no compiled form here"
+  end
+
   # Minitest's `assert_nothing_raised`: the block runs, and an exception
   # from it fails the test by propagating, as any error does here.
   def assert_nothing_raised(*_exceptions)
@@ -1587,6 +1625,16 @@ class TestBase
   def assert_not_same(exp, act, msg = nil)
     return unless exp.equal?(act)
     raise(msg || "Expected #{act.inspect} to not be the same object as #{exp.inspect}")
+  end
+
+  def assert_path_exists(path, msg = nil)
+    return if File.exist?(path.to_s)
+    raise(msg || "Expected path '#{path}' to exist")
+  end
+
+  def refute_path_exists(path, msg = nil)
+    return unless File.exist?(path.to_s)
+    raise(msg || "Expected path '#{path}' to not exist")
   end
 
   # ---- ActiveSupport::Testing::Assertions ------------------------
@@ -1697,6 +1745,8 @@ class TestBase
         payload = entry[:payload].to_s
         html = payload.start_with?("\"") ? JSON.parse(payload).to_s : payload
         TurboStreamElement.scan(html, elements)
+      elsif entry[:action] == :__document
+        TurboStreamElement.scan(entry[:html].to_s, elements)
       else
         action = entry[:action].to_s
         elements << TurboStreamElement.new(action, action == "refresh" ? nil : entry[:target].to_s, entry[:html].to_s)
@@ -1705,15 +1755,21 @@ class TestBase
     elements
   end
 
-  def assert_turbo_stream_broadcasts(streamables, count: 1, &block)
+  # With no `count:`, one or more. -1 and not nil: Spinel types `count` as the Integer every other call gives.
+  def assert_turbo_stream_broadcasts(streamables, count: -1, &block)
     actual = capture_turbo_stream_broadcasts(streamables, &block).length
+    name = turbo_stream_name(streamables).inspect
+    if count < 0
+      raise("Expected at least one broadcast on #{name}, but there were none") if actual == 0
+      return
+    end
     return if actual == count
-    raise("assert_turbo_stream_broadcasts failed: expected #{count} " \
-          "broadcast(s) to #{turbo_stream_name(streamables).inspect}, got #{actual}")
+    raise("Expected #{count} Turbo Stream #{count == 1 ? "broadcast" : "broadcasts"} on #{name}, but there were #{actual}")
   end
 
   def assert_no_turbo_stream_broadcasts(streamables, &block)
-    assert_turbo_stream_broadcasts(streamables, count: 0, &block)
+    actual = capture_turbo_stream_broadcasts(streamables, &block).length
+    raise("Expected no broadcasts on #{turbo_stream_name(streamables).inspect}, but there were #{actual}") unless actual == 0
   end
 
   # One broadcast as the `<turbo-stream>` element it went out as: the
@@ -1721,11 +1777,57 @@ class TestBase
   # is what Nokogiri's `element["name"]` answers. `Broadcasts.
   # render_fragment` writes `action` always and `target` for every
   # action but `refresh`.
+  class StreamTemplate
+    def initialize(html)
+      @html = html
+    end
+
+    def inner_html
+      @html
+    end
+
+    # The elements at the top of the markup, each its start tag's.
+    def element_children
+      found = []
+      depth = 0
+      at = 0
+      while (lt = @html.index("<", at))
+        close = @html.index(">", lt)
+        break if close.nil?
+        tag = @html[lt, close - lt + 1].to_s
+        at = close + 1
+        next if tag.start_with?("<!")
+        if tag.start_with?("</")
+          depth -= 1
+        else
+          found << TurboStreamElement.new("", "", "", tag) if depth == 0
+          name = tag[1, tag.length].to_s.split(/[ >\/]/).first.to_s.downcase
+          depth += 1 unless tag.end_with?("/>") || VOID.include?(name)
+        end
+      end
+      found
+    end
+
+    VOID = ["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"]
+  end
+
   class TurboStreamElement
-    def initialize(action, target, html = "")
+    # `tag`: the start tag of an element inside a stream, which is one of these too. Not a class of its own: Spinel types the
+    # whole program at once, and one more `[]` retypes the calls of it elsewhere.
+    def initialize(action, target, html = "", tag = "")
       @action = action
       @target = target
       @html = html
+      @tag = tag
+    end
+
+    def tag_attribute(name)
+      open = " " + name + "=\""
+      at = @tag.index(open)
+      return nil if at.nil?
+      from = at + open.length
+      close = @tag.index("\"", from)
+      close.nil? ? nil : @tag[from, close - from]
     end
 
     # Each `<turbo-stream …>` start tag in `html`, appended to `into`.
@@ -1757,6 +1859,12 @@ class TestBase
         end
       end
       into
+    end
+
+    # `at("template")`, the one element of its own a stream holds: nil for an action that renders none.
+    def at(name)
+      return nil if name != "template" || @action == "remove" || @action == "refresh"
+      StreamTemplate.new(@html)
     end
 
     # The elements whose content an HTML parser reads as text.
@@ -1878,6 +1986,7 @@ class TestBase
     end
 
     def [](name)
+      return tag_attribute(name.to_s) unless @tag.empty?
       case name.to_s
       when "action" then @action
       when "target" then @target
@@ -2918,6 +3027,7 @@ module RequestDispatch
     @__flash = nil
     @__cookies = nil
     @__response = nil
+    @__answered_error = false
     @__host = nil
     @__https = false
     sync_url_origin
@@ -2958,6 +3068,7 @@ module RequestDispatch
   end
 
   def dispatch_request(method, path, params, headers = {}, as = nil, raw_env = {})
+    @__answered_error = false
     path = integration_request_path(path)
     # turbo-rails' `as: :turbo_stream` encoder: the params travel as
     # they are, and the request accepts a stream first, then HTML,
@@ -3045,17 +3156,21 @@ module RequestDispatch
       )
       if matched.nil?
         if Rails.application.config_test_show_exceptions == "rescuable"
+          @__answered_error = true
+          json = ActionDispatch::MimeNegotiation.json_format?("", last_segment.include?(".") ? last_segment.split(".").last.to_s : "",
+            asked_env.fetch("HTTP_ACCEPT", "").to_s, asked_env.fetch("HTTP_X_REQUESTED_WITH", "").to_s,
+            (as == :json || json_body?(headers)) ? "application/json" : "") || as == :json
           @__response = ActionResponse.new(
             status: 404,
-            body: "<h1>404 Not Found</h1>",
+            body: ActionDispatch::PublicExceptions.body(404, "Not Found", json),
             location: nil,
             flash: ActionDispatch::Flash.new,
             cookies: ActionController::CookieJar.new({}),
-            content_type: "text/html; charset=utf-8",
+            content_type: ActionDispatch::PublicExceptions.content_type(json),
             headers: {},
           )
           @response = @__response
-          next [404, { "Content-Type" => "text/html; charset=utf-8" }, [@__response.body]]
+          next [404, { "Content-Type" => ActionDispatch::PublicExceptions.content_type(json) }, [@__response.body]]
         end
         raise "No route matches #{method} #{path}"
       end
@@ -3413,6 +3528,7 @@ module RequestDispatch
     # (campfire's setting). `:all`'s 500 page is not modeled.
     rescues = Rails.application.config_test_show_exceptions != "none"
     handled_error = false
+    @__answered_error = false
     begin
       raise ActionController::BadRequest.new("Invalid JSON body") if bad_json && !defer_bad_json?
       if Db.in_lease?
@@ -3441,15 +3557,11 @@ module RequestDispatch
     rescue ActiveRecord::RecordNotFound, ActionController::RoutingError, AbstractController::ActionNotFound => e
       raise e unless rescues
       handled_error = true
-      if controller.request_format == :json
-        controller.render(%({"status":404,"error":"Not Found"}), status: 404, content_type: "application/json; charset=UTF-8")
-      else
-        controller.render("<h1>404 Not Found</h1>", status: 404, content_type: "text/html; charset=utf-8")
-      end
+      render_error(controller, 404, "Not Found")
     rescue ActionController::ParameterMissing, ActionController::BadRequest => e
       raise e if !rescues || e.is_a?(ActionController::ExpectedParameterMissing)
       handled_error = true
-      controller.render("<h1>400 Bad Request</h1>", status: 400, content_type: "text/html; charset=utf-8")
+      render_error(controller, 400, "Bad Request")
     rescue ActionController::UnknownFormat => e
       raise e unless rescues
       handled_error = true
@@ -3457,11 +3569,11 @@ module RequestDispatch
     rescue ActiveRecord::StaleObjectError => e
       raise e unless rescues
       handled_error = true
-      controller.render("<h1>409 Conflict</h1>", status: 409, content_type: "text/html; charset=utf-8")
+      render_error(controller, 409, "Conflict")
     rescue ActiveRecord::RecordInvalid, ActiveRecord::RecordNotSaved, ActionController::InvalidAuthenticityToken, ActionController::InvalidCrossOriginRequest => e
       raise e unless rescues
       handled_error = true
-      controller.render("<h1>422 Unprocessable Content</h1>", status: 422, content_type: "text/html; charset=utf-8")
+      render_error(controller, 422, "Unprocessable Content")
     end
     @__flash = controller.flash
     # Fold this response's Set-Cookie writes back into the browser.
@@ -3508,8 +3620,20 @@ module RequestDispatch
     @__response
   end
 
+  def render_error(controller, status, reason)
+    @__answered_error = true
+    json = controller.request_format == :json
+    controller.render(ActionDispatch::PublicExceptions.body(status, reason, json), status: status, content_type: ActionDispatch::PublicExceptions.content_type(json))
+    nil
+  end
+
   def dispatch_controller_action(controller, action)
-    controller.process_action(action)
+    Thread.current[:turbo_request_over] = false
+    begin
+      controller.process_action(action)
+    ensure
+      Thread.current[:turbo_request_over] = true
+    end
   end
 
   # A `headers:` key as the env spells it — Rails' `Http::Headers#

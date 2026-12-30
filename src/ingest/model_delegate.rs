@@ -55,10 +55,12 @@ pub(crate) fn lower_model_delegates(app: &mut crate::App) {
             .iter()
             .filter(|model| delegated_models.contains(&model.name))
             .map(|model| {
+                // Not an ignored column's: `delegate` is what answers its name since it moved to another table.
+                let read = crate::lower::model_to_library::schema_without_ignored(model, &app.models, &app.schema);
                 let names = crate::lower::model_to_library::method_names(
                     model,
                     &app.models,
-                    &app.schema,
+                    read.as_ref().unwrap_or(&app.schema),
                     &params_specs,
                 );
                 (model.name.clone(), names)
@@ -71,7 +73,7 @@ pub(crate) fn lower_model_delegates(app: &mut crate::App) {
             .map(|class| {
                 (
                     class.name.clone(),
-                    (class.methods.as_slice(), class.cloned_includes()),
+                    (class.methods().collect::<Vec<_>>(), class.cloned_includes()),
                 )
             })
             .collect();
@@ -180,7 +182,7 @@ pub(crate) fn lower_model_delegates(app: &mut crate::App) {
                 .expect("delegate reader targets");
             let generated = expand_delegates(
                 &model.name,
-                &methods,
+                methods.iter(),
                 &mut unknown_calls,
                 &additional_methods,
                 blocked,
@@ -254,7 +256,7 @@ fn inherited_associations<'a>(
 fn inherited_reader_targets(
     model: &Model,
     models_by_name: &HashMap<ClassId, &Model>,
-    concern_methods: &HashMap<ClassId, (&[MethodDef], Vec<ClassId>)>,
+    concern_methods: &HashMap<ClassId, (Vec<&MethodDef>, Vec<ClassId>)>,
 ) -> HashSet<String> {
     let mut names = HashSet::default();
     let mut seen_models = HashSet::default();
@@ -396,7 +398,7 @@ pub(super) fn concern_class_shapes(
                 break;
             }
             levels.push((
-                parts.iter().flat_map(|part| part.methods.iter()).collect(),
+                parts.iter().flat_map(|part| part.methods()).collect(),
                 parts.iter().flat_map(|part| super::app::include_statements(part)).collect(),
             ));
             current = parts.iter().find_map(|part| part.parent.as_ref());
@@ -429,7 +431,7 @@ fn class_side_shapes(app: &crate::App, levels: Vec<(Vec<&MethodDef>, Vec<Vec<Cla
     // Not one opening per module: a reopened module's carrier defs may sit in any of its openings.
     let mut modules_by_name: HashMap<ClassId, Vec<&MethodDef>> = HashMap::default();
     for class in app.library_classes.iter().filter(|class| class.is_module) {
-        modules_by_name.entry(class.name.clone()).or_default().extend(class.methods.iter());
+        modules_by_name.entry(class.name.clone()).or_default().extend(class.methods());
     }
     // Not each level's includes on their own: a module a superclass already mixes in keeps the superclass's place.
     let include_graph = crate::app::IncludeGraph::new(&app.library_classes);
@@ -479,7 +481,7 @@ fn accepts_zero_args(method: &MethodDef) -> bool {
 
 fn included_concern_method_bodies(
     model: &Model,
-    concern_methods: &HashMap<ClassId, (&[MethodDef], Vec<ClassId>)>,
+    concern_methods: &HashMap<ClassId, (Vec<&MethodDef>, Vec<ClassId>)>,
 ) -> Vec<Expr> {
     let mut pending = crate::analyze::model_includes(model);
     let mut methods = Vec::new();
@@ -554,8 +556,10 @@ fn model_zero_argument_surface(
     // Use the same synthesized model methods that the emitter will lower;
     // hand-building fields and association accessors here can silently drift
     // from the real model surface as Rails support grows.
+    // Each model by the columns it reads itself: a parent may read one its subclass ignores.
+    let read = crate::lower::model_to_library::schema_without_ignored(model, all_models, schema);
     let model_methods =
-        crate::lower::model_to_library::build_methods(model, all_models, schema, params_specs);
+        crate::lower::model_to_library::build_methods(model, all_models, read.as_ref().unwrap_or(schema), params_specs);
     add_method_definitions(model_methods.iter(), &mut surface);
 
     let mut seen = HashSet::default();
@@ -585,7 +589,7 @@ fn append_concern_surface(
     for include in class.includes() {
         append_concern_surface(include, library_classes, seen, surface);
     }
-    add_method_definitions(&class.methods, surface);
+    add_method_definitions(class.methods(), surface);
 }
 
 fn add_method_definitions<'a>(

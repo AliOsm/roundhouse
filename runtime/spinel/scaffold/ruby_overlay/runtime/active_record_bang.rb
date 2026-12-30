@@ -8,6 +8,8 @@
 # to call (elixir CI: `undefined function find_by/1` in every model).
 # Class-method inheritance makes this reach every model on CRuby. When
 # lobsters comes up on another target, that target grows its own variant.
+require_relative "turbo_broadcastable"
+
 module ActiveModel
   class ForbiddenAttributesError < StandardError
   end unless const_defined?(:ForbiddenAttributesError, false)
@@ -17,6 +19,267 @@ module ActiveRecord
   class Base
     EMPTY_SCHEMA_SYMBOLS = [].freeze
     EMPTY_SCHEMA_HASH = {}.freeze
+    RH_BATCH_PEERS_MAX = 512
+    RH_PEER_PINS_MAX = 256
+    RH_SINGLE_ALIAS_IVARS = true
+    RH_PEER_MISS = Object.new.freeze
+
+    def _rh_set_batch_peers(peers)
+      if peers.nil?
+        pm = ::Fiber[:__rh_peer_map]
+        pm.delete(self) unless pm.nil?
+      else
+        (::Fiber[:__rh_peer_map] ||= ::ObjectSpace::WeakMap.new)[self] = peers
+        unless ::Fiber[:rh_qcache].nil?
+          pins = (::Fiber[:__rh_peer_pins] ||= [])
+          pins << peers if pins.length < RH_PEER_PINS_MAX && !pins.last.equal?(peers)
+        end
+      end
+    end
+
+    def _rh_batch_peers
+      pm = ::Fiber[:__rh_peer_map]
+      pm.nil? ? nil : pm[self]
+    end
+
+    def _rh_peer_detached_copy(seen = nil)
+      seen ||= {}.compare_by_identity
+      return seen[self] if seen.key?(self)
+      copy = self.class.allocate
+      seen[self] = copy
+      instance_variables.each do |iv|
+        v = instance_variable_get(iv)
+        copy.instance_variable_set(iv, ActiveRecord::Base._rh_deep_dup_peer_val(v, seen))
+      end
+      copy
+    end
+
+    def self._rh_deep_dup_peer_val(v, seen)
+      if v.is_a?(::String)
+        v.frozen? ? v : v.dup
+      elsif v.is_a?(::Array)
+        return seen[v] if seen.key?(v)
+        out = ::Array.new(v.length)
+        seen[v] = out
+        i = 0
+        while i < v.length
+          out[i] = _rh_deep_dup_peer_val(v[i], seen)
+          i += 1
+        end
+        out
+      elsif v.is_a?(::Hash)
+        return seen[v] if seen.key?(v)
+        h = v.dup
+        h.clear
+        seen[v] = h
+        v.each { |hk, hv| h[hk] = _rh_deep_dup_peer_val(hv, seen) }
+        h
+      elsif v.is_a?(::ActiveRecord::Base)
+        v._rh_peer_detached_copy(seen)
+      else
+        v
+      end
+    end
+
+    def self._rh_detach_peer_value(val)
+      if val.is_a?(::ActiveRecord::Base)
+        val._rh_peer_detached_copy
+      elsif val.is_a?(::Array)
+        seen = {}.compare_by_identity
+        val.map { |el| el.is_a?(::ActiveRecord::Base) ? el._rh_peer_detached_copy(seen) : el }
+      else
+        val
+      end
+    end
+
+    def _rh_clear_destroyed_associations
+      _rh_set_batch_peers(nil)
+      ac = ::Fiber[:__rh_assoc_cache]
+      ac.delete(self) unless ac.nil?
+      instance_variables.each do |iv|
+        s = iv.name
+        next unless s.end_with?("_loaded") && s.start_with?("@")
+        next unless instance_variable_get(iv)
+        base = s.byteslice(1, s.bytesize - 8)
+        cache_iv = :"@#{base}_cache"
+        cached = instance_variable_defined?(cache_iv) ? instance_variable_get(cache_iv) : nil
+        if cached.is_a?(::Array) || (cached.is_a?(::ActiveRecord::Base) && cached.destroyed?)
+          instance_variable_set(iv, false)
+          instance_variable_set(cache_iv, nil) if instance_variable_defined?(cache_iv)
+          held_iv = :"@__held_#{base}"
+          instance_variable_set(held_iv, nil) if instance_variable_defined?(held_iv)
+          nil_iv = :"@#{base}_nil_wgen"
+          instance_variable_set(nil_iv, nil) if instance_variable_defined?(nil_iv)
+        end
+      end
+      nil
+    end
+
+    def self._rh_peer_batch_lookup(rec, assoc, key, owner_key_col = nil)
+      return RH_PEER_MISS unless defined?(::Db) && ::Db.respond_to?(:write_generation)
+      return RH_PEER_MISS unless ::Db.respond_to?(:query_cache_enabled?) && ::Db.query_cache_enabled?
+      return RH_PEER_MISS if ::Db.respond_to?(:_current_scopes) && !::Db._current_scopes.nil?
+      # Primary write_generation / snapshot_token / data_version do not track
+      # secondary DB pools; bypass peer batching when a non-primary pool is active.
+      return RH_PEER_MISS if ::Db.respond_to?(:active_db_pool) && !::Db.active_db_pool.nil?
+      return RH_PEER_MISS if respond_to?(:_rh_active_secondary_pool) && !_rh_active_secondary_pool.nil?
+      return RH_PEER_MISS if rec.destroyed?
+      pm = ::Fiber[:__rh_peer_map]
+      return RH_PEER_MISS if pm.nil?
+      peers = pm[rec]
+      return RH_PEER_MISS if peers.nil?
+      wgen = ::Db.write_generation
+      snap_tok = ::Db.respond_to?(:read_snapshot_token) ? ::Db.read_snapshot_token : nil
+      dv = nil
+      dv_conn = nil
+      if snap_tok.nil?
+        dv = ::Db.respond_to?(:current_data_version) ? ::Db.current_data_version : nil
+        dv_conn = ::Db.respond_to?(:current_dbh) ? ::Db.current_dbh : nil
+      end
+      cache_valid = Fiber[:__rh_peer_batches_wgen] == wgen &&
+                    (snap_tok ? (Fiber[:__rh_peer_batches_snap] == snap_tok) : (Fiber[:__rh_peer_batches_snap].nil? && Fiber[:__rh_peer_batches_dv] == dv && Fiber[:__rh_peer_batches_conn].equal?(dv_conn)))
+      if cache_valid
+        batches = Fiber[:__rh_peer_batches]
+        if !batches.nil? && (pmap = batches[peers]) && (amap = pmap[assoc])
+          return amap.key?(key) ? amap.delete(key) : RH_PEER_MISS
+        end
+        shared_batches = Fiber[:__rh_peer_shared_batches]
+        if !shared_batches.nil? && (spmap = shared_batches[peers]) && (entry = spmap[assoc])
+          amap = entry[0]
+          return RH_PEER_MISS unless amap.key?(key)
+          shared_keys = entry[1]
+          if shared_keys.nil? || shared_keys.key?(key)
+            val = amap[key]
+            return val.nil? ? nil : _rh_detach_peer_value(val)
+          else
+            return amap.delete(key)
+          end
+        end
+      end
+      return RH_PEER_MISS unless peers.is_a?(::Array)
+      n = peers.length
+      return RH_PEER_MISS if n < 2 || n > RH_BATCH_PEERS_MAX
+      return RH_PEER_MISS if rec.new_record?
+      batch_m = :"_preload_batch_#{assoc}"
+      return RH_PEER_MISS unless respond_to?(batch_m)
+      loaded_iv = :"@#{assoc}_loaded"
+      key_sym = nil
+      key_iv = nil
+      key_bit = nil
+      key_str = nil
+      unless owner_key_col.nil?
+        key_sym = owner_key_col.is_a?(::Symbol) ? owner_key_col : owner_key_col.to_sym
+        key_iv = :"@#{key_sym}"
+        key_str = key_sym.name
+        key_bit = respond_to?(:_rh_schema_column_bits) ? _rh_schema_column_bits[key_sym] : nil
+      end
+      eligible = []
+      seen_keys = key_iv.nil? ? nil : {}
+      shared_keys = nil
+      i = 0
+      while i < n
+        p = peers[i]
+        if p.instance_of?(self) && !p.new_record? && !p.destroyed? && !p.instance_variable_get(loaded_iv)
+          um = p.instance_variable_get(:@__unloaded_mask)
+          uc = p.instance_variable_get(:@__unloaded_columns)
+          keep = false
+          if um.nil? && uc.nil?
+            keep = true
+          elsif !owner_key_col.nil?
+            if !um.nil?
+              keep = key_bit.nil? || (um & key_bit) == 0
+            elsif uc.is_a?(::Hash)
+              keep = !(uc.key?(key_sym) || uc.key?(key_str))
+            elsif uc.is_a?(::Array)
+              keep = !(uc.include?(key_sym) || uc.include?(key_str))
+            end
+          end
+          if keep
+            eligible << p
+            unless seen_keys.nil?
+              pk = p.instance_variable_defined?(key_iv) ? p.instance_variable_get(key_iv) : p.public_send(key_sym)
+              unless pk.nil?
+                if seen_keys.key?(pk)
+                  (shared_keys ||= {})[pk] = true
+                else
+                  seen_keys[pk] = true
+                end
+              end
+            end
+          end
+        end
+        i += 1
+      end
+      return RH_PEER_MISS if eligible.length < 2
+      inflight = Fiber[:__rh_peer_inflight]
+      if !inflight.nil? && (ip = inflight[peers]) && ip[assoc]
+        return RH_PEER_MISS
+      end
+      inflight ||= (Fiber[:__rh_peer_inflight] = {}.compare_by_identity)
+      ip = (inflight[peers] ||= {})
+      ip[assoc] = true
+      amap = {}
+      begin
+        public_send(batch_m, eligible, amap)
+      ensure
+        ip.delete(assoc)
+        inflight.delete(peers) if ip.empty?
+      end
+      # Revalidate DB generation/snapshot after loading in case a hydration
+      # callback wrote or changed snapshots during `batch_m`.
+      post_wgen = ::Db.write_generation
+      post_snap = ::Db.respond_to?(:read_snapshot_token) ? ::Db.read_snapshot_token : nil
+      post_dv = nil
+      post_conn = nil
+      if post_snap.nil?
+        post_dv = ::Db.respond_to?(:current_data_version) ? ::Db.current_data_version : nil
+        post_conn = ::Db.respond_to?(:current_dbh) ? ::Db.current_dbh : nil
+      end
+      context_unchanged = post_wgen == wgen &&
+                          (snap_tok ? (post_snap == snap_tok) : (post_snap.nil? && post_dv == dv && post_conn.equal?(dv_conn)))
+      has_shared = owner_key_col.nil? || !shared_keys.nil?
+      if context_unchanged
+        post_cache_valid = Fiber[:__rh_peer_batches_wgen] == wgen &&
+                           (snap_tok ? (Fiber[:__rh_peer_batches_snap] == snap_tok) : (Fiber[:__rh_peer_batches_snap].nil? && Fiber[:__rh_peer_batches_dv] == dv && Fiber[:__rh_peer_batches_conn].equal?(dv_conn)))
+        if !post_cache_valid || (Fiber[:__rh_peer_batches].nil? && Fiber[:__rh_peer_shared_batches].nil?)
+          Fiber[:__rh_peer_batches] = {}.compare_by_identity
+          Fiber[:__rh_peer_shared_batches] = nil
+          Fiber[:__rh_peer_batches_wgen] = wgen
+          Fiber[:__rh_peer_batches_snap] = snap_tok
+          Fiber[:__rh_peer_batches_dv] = dv
+          Fiber[:__rh_peer_batches_conn] = dv_conn
+        end
+        if has_shared
+          # Keep shared-key batches out of Fiber[:__rh_peer_batches] so direct
+          # Hash-lookup callers fall through to Ruby and receive detached copies
+          # rather than mutating a single target instance across sibling owners.
+          shared_batches = (Fiber[:__rh_peer_shared_batches] ||= {}.compare_by_identity)
+          (shared_batches[peers] ||= {})[assoc] = [amap, shared_keys]
+        else
+          batches = (Fiber[:__rh_peer_batches] ||= {}.compare_by_identity)
+          (batches[peers] ||= {})[assoc] = amap
+        end
+      end
+      return RH_PEER_MISS unless amap.key?(key)
+      if has_shared && (shared_keys.nil? || shared_keys.key?(key))
+        val = amap[key]
+        val.nil? ? nil : _rh_detach_peer_value(val)
+      else
+        amap.delete(key)
+      end
+    end
+
+    def self.clear_query_caches_for_current_thread
+      if defined?(::Db) && ::Db.respond_to?(:query_cache_enabled?) && ::Db.query_cache_enabled?
+        if ::Db.respond_to?(:empty_query_cache)
+          ::Db.empty_query_cache
+        else
+          ::Db.query_cache_end
+          ::Db.query_cache_begin
+        end
+      end
+      nil
+    end
     DIRTY_UNSET = Object.new.freeze unless const_defined?(:DIRTY_UNSET, false)
 
     def will_save_change_to_attribute?(name, from: DIRTY_UNSET, to: DIRTY_UNSET)
@@ -48,6 +311,10 @@ module ActiveRecord
     end
 
     def self.schema_json_coder_columns
+      EMPTY_SCHEMA_SYMBOLS
+    end
+
+    def self.schema_integer_enum_columns
       EMPTY_SCHEMA_SYMBOLS
     end
 
@@ -123,17 +390,51 @@ module ActiveRecord
     alias_method :_shared_assign_attributes_hash, :_assign_attributes_hash if method_defined?(:_assign_attributes_hash) && !method_defined?(:_shared_assign_attributes_hash)
 
     def _assign_attributes_hash(attributes)
+      _shared_assign_attributes_hash(_attributes_given(attributes))
+    end
+
+    # The Hash of what was given: a permitted `<Resource>Params`, say, is none.
+    def _attributes_given(attributes)
       if !attributes.is_a?(Hash) && !attributes.is_a?(Array)
         if attributes.instance_variable_defined?(:@__rh_permitted_values)
           attributes = attributes.to_h
         elsif attributes.respond_to?(:permitted?)
+          return {} if attributes.empty?
           raise ActiveModel::ForbiddenAttributesError unless attributes.permitted?
           attributes = attributes.to_h
         elsif attributes.respond_to?(:to_hash)
           attributes = attributes.to_hash
         end
       end
-      _shared_assign_attributes_hash(attributes)
+      attributes
+    end
+
+    # The values of the relation the record is built in first, and then the given ones, a Hash value last, as Rails does.
+    # Each name with the Hash that has its value: the two may give one name.
+    def _each_attribute_given(attrs)
+      given = _attributes_given(attrs)
+      # Rails asks for `each_pair` alone, with a block.
+      names = []
+      given.each_pair { |name, _value| names << name }
+      if given.is_a?(ActiveRecord::Relation::ScopeValues)
+        names = given.given || []
+        scope = given.scope || given
+        scope.each_key { |name| yield name.to_sym, scope }
+      end
+      hashes, others = names.partition { |name| given[name].is_a?(Hash) }
+      # Not `given`: permitted params keep the names as Strings and read either.
+      others.each { |name| yield name.to_sym, attrs }
+      hashes.each { |name| yield name.to_sym, attrs }
+      nil
+    end
+
+    # A permitted `<Resource>Params` keeps the names as Strings.
+    def _each_attribute_in_turn(attrs)
+      given = _attributes_given(attrs)
+      raise ArgumentError, "When assigning attributes, you must pass a hash as an argument, #{attrs.class} passed." unless given.is_a?(Hash)
+      given.each { |name, value| yield name.to_sym unless value.is_a?(Hash) }
+      given.each { |name, value| yield name.to_sym if value.is_a?(Hash) }
+      nil
     end
 
     class << self
@@ -162,6 +463,21 @@ module ActiveRecord
 
     def self.first_or_initialize(attrs = nil, &block)
       all.first_or_initialize(attrs, &block)
+    end
+
+    def self.first_or_create(attributes = nil, &block)
+      _all_in_scope.first_or_create(attributes, &block)
+    end
+
+    def self.first_or_create!(attributes = nil, &block)
+      _all_in_scope.first_or_create!(attributes, &block)
+    end
+
+    # Rails' `all` clones the current scope, which keeps the association it was built off: the record joins that list,
+    # and an unsaved owner refuses it. The shared `all` copies only the query.
+    def self._all_in_scope
+      scope = ActiveRecord::Relation.current_scope_for(self)
+      scope.nil? ? all : scope.unloaded_spawn
     end
 
     def self.cache
@@ -1074,7 +1390,7 @@ module ActiveRecord
           if api_writers && (writer = api_writers[col_name])
             declared_ops << [idx, writer, col_type].freeze
           end
-          alias_ops << [idx, col_name.freeze, col_type].freeze
+          alias_ops << [idx, -col_name, col_type].freeze
         end
       end
       missing = nil
@@ -1192,7 +1508,11 @@ module ActiveRecord
             lines << "  #{target} = raw[#{idx}]\n"
           end
         end
-        unless alias_ops.empty?
+        if alias_ops.length == 1
+          aop = alias_ops[0]
+          lines << "  @__rh_alias0_key = alias_names[0]\n"
+          lines << "  @__rh_alias0_val = ::Db._row_value(raw[#{aop[0].to_i}], alias_types[0])\n"
+        elsif !alias_ops.empty?
           lines << "  aliases = {}\n"
           alias_ops.each_with_index do |aop, j|
             lines << "  aliases[alias_names[#{j}]] = ::Db._row_value(raw[#{aop[0].to_i}], alias_types[#{j}])\n"
@@ -1231,6 +1551,13 @@ module ActiveRecord
         lines << "  while i < n\n"
         lines << "    out[i] = allocate.#{inst_name}(rows[i], cols, unloaded, alias_names, alias_types, declared_types, track_dirty)\n"
         lines << "    i += 1\n"
+        lines << "  end\n"
+        lines << "  if n >= 2 && n <= ::ActiveRecord::Base::RH_BATCH_PEERS_MAX\n"
+        lines << "    i = 0\n"
+        lines << "    while i < n\n"
+        lines << "      out[i]._rh_set_batch_peers(out)\n"
+        lines << "      i += 1\n"
+        lines << "    end\n"
         lines << "  end\n"
         lines << "  out\n"
         lines << "end\n"
@@ -1311,15 +1638,21 @@ module ActiveRecord
         i += 1
       end
       if alias_ops
-        aliases = {}
-        j = 0
-        m = alias_ops.length
-        while j < m
-          aop = alias_ops[j]
-          aliases[aop[1]] = ::Db._row_value(raw[aop[0]], aop[2])
-          j += 1
+        if alias_ops.length == 1
+          aop = alias_ops[0]
+          rec.instance_variable_set(:@__rh_alias0_key, aop[1])
+          rec.instance_variable_set(:@__rh_alias0_val, ::Db._row_value(raw[aop[0]], aop[2]))
+        else
+          aliases = {}
+          j = 0
+          m = alias_ops.length
+          while j < m
+            aop = alias_ops[j]
+            aliases[aop[1]] = ::Db._row_value(raw[aop[0]], aop[2])
+            j += 1
+          end
+          rec.instance_variable_set(:@__selected_aliases, aliases)
         end
-        rec.instance_variable_set(:@__selected_aliases, aliases)
       end
       if declared_ops
         coerced = true
@@ -1381,6 +1714,13 @@ module ActiveRecord
                 records[i] = _rh_hydrate_selected_instance(plan, rows[i], cols, true)
                 i += 1
               end
+              if n >= 2 && n <= RH_BATCH_PEERS_MAX
+                i = 0
+                while i < n
+                  records[i]._rh_set_batch_peers(records)
+                  i += 1
+                end
+              end
             end
           end
         else
@@ -1426,112 +1766,13 @@ module ActiveRecord
     end
 
     # Rails / turbo-rails `Turbo::Broadcastable` instance methods delegating to
-    # `Turbo::StreamsChannel` (respecting `suppressing_turbo_broadcasts?`).
-    def _turbo_broadcast_suppressed?
-      self.class.respond_to?(:suppressing_turbo_broadcasts?) && self.class.suppressing_turbo_broadcasts?
-    end
-    private :_turbo_broadcast_suppressed?
+    # `Turbo::StreamsChannel` (respecting `suppressing_turbo_broadcasts`).
+    include ::Turbo::Broadcastable
 
-    def broadcast_replace_to(*streamables, **rendering)
-      return nil if _turbo_broadcast_suppressed? || !defined?(::Turbo::StreamsChannel)
-      ::Turbo::StreamsChannel.broadcast_replace_to(*streamables, **rendering)
-    end
-
-    def broadcast_replace_later_to(*streamables, **rendering)
-      return nil if _turbo_broadcast_suppressed? || !defined?(::Turbo::StreamsChannel)
-      ::Turbo::StreamsChannel.broadcast_replace_later_to(*streamables, **rendering)
-    end
-
-    def broadcast_update_to(*streamables, **rendering)
-      return nil if _turbo_broadcast_suppressed? || !defined?(::Turbo::StreamsChannel)
-      ::Turbo::StreamsChannel.broadcast_update_to(*streamables, **rendering)
-    end
-
-    def broadcast_update_later_to(*streamables, **rendering)
-      return nil if _turbo_broadcast_suppressed? || !defined?(::Turbo::StreamsChannel)
-      ::Turbo::StreamsChannel.broadcast_update_later_to(*streamables, **rendering)
-    end
-
-    def broadcast_append_to(*streamables, **rendering)
-      return nil if _turbo_broadcast_suppressed? || !defined?(::Turbo::StreamsChannel)
-      ::Turbo::StreamsChannel.broadcast_append_to(*streamables, **rendering)
-    end
-
-    def broadcast_append_later_to(*streamables, **rendering)
-      return nil if _turbo_broadcast_suppressed? || !defined?(::Turbo::StreamsChannel)
-      ::Turbo::StreamsChannel.broadcast_append_later_to(*streamables, **rendering)
-    end
-
-    def broadcast_prepend_to(*streamables, **rendering)
-      return nil if _turbo_broadcast_suppressed? || !defined?(::Turbo::StreamsChannel)
-      ::Turbo::StreamsChannel.broadcast_prepend_to(*streamables, **rendering)
-    end
-
-    def broadcast_prepend_later_to(*streamables, **rendering)
-      return nil if _turbo_broadcast_suppressed? || !defined?(::Turbo::StreamsChannel)
-      ::Turbo::StreamsChannel.broadcast_prepend_later_to(*streamables, **rendering)
-    end
-
-    def broadcast_remove_to(*streamables, **rendering)
-      return nil if _turbo_broadcast_suppressed? || !defined?(::Turbo::StreamsChannel)
-      ::Turbo::StreamsChannel.broadcast_remove_to(*streamables, **rendering)
-    end
-
-    def broadcast_before_to(*streamables, **rendering)
-      return nil if _turbo_broadcast_suppressed? || !defined?(::Turbo::StreamsChannel)
-      ::Turbo::StreamsChannel.broadcast_before_to(*streamables, **rendering)
-    end
-
-    def broadcast_after_to(*streamables, **rendering)
-      return nil if _turbo_broadcast_suppressed? || !defined?(::Turbo::StreamsChannel)
-      ::Turbo::StreamsChannel.broadcast_after_to(*streamables, **rendering)
-    end
-
-    def broadcast_action_to(*streamables, **rendering)
-      return nil if _turbo_broadcast_suppressed? || !defined?(::Turbo::StreamsChannel)
-      ::Turbo::StreamsChannel.broadcast_action_to(*streamables, **rendering)
-    end
-
-    def broadcast_action_later_to(*streamables, **rendering)
-      return nil if _turbo_broadcast_suppressed? || !defined?(::Turbo::StreamsChannel)
-      ::Turbo::StreamsChannel.broadcast_action_later_to(*streamables, **rendering)
-    end
-
-    def broadcast_render_to(*streamables, **rendering)
-      return nil if _turbo_broadcast_suppressed? || !defined?(::Turbo::StreamsChannel)
-      ::Turbo::StreamsChannel.broadcast_render_to(*streamables, **rendering)
-    end
-
-    def broadcast_render_later_to(*streamables, **rendering)
-      return nil if _turbo_broadcast_suppressed? || !defined?(::Turbo::StreamsChannel)
-      ::Turbo::StreamsChannel.broadcast_render_later_to(*streamables, **rendering)
-    end
-
-    def _default_broadcast_target_options(rendering)
-      return rendering if rendering.key?(:target) || rendering.key?(:targets)
-      target = defined?(::ActionView::ViewHelpers) ? ::ActionView::ViewHelpers.dom_id(self) : "#{self.class.name.downcase}_#{id}"
-      rendering.merge(target: target)
-    end
-    private :_default_broadcast_target_options
-
-    def broadcast_replace(**rendering)
-      broadcast_replace_to(self, **_default_broadcast_target_options(rendering))
-    end
-
-    def broadcast_replace_later(**rendering)
-      broadcast_replace_later_to(self, **_default_broadcast_target_options(rendering))
-    end
-
-    def broadcast_update(**rendering)
-      broadcast_update_to(self, **_default_broadcast_target_options(rendering))
-    end
-
-    def broadcast_update_later(**rendering)
-      broadcast_update_later_to(self, **_default_broadcast_target_options(rendering))
-    end
-
-    def broadcast_remove(**rendering)
-      broadcast_remove_to(self, **_default_broadcast_target_options(rendering))
+    # `ActiveModel::Conversion#to_partial_path`; a model's own wins.
+    def to_partial_path
+      path = ActiveSupport::Inflector.underscore(self.class.name)
+      "#{ActiveSupport::Inflector.pluralize(path)}/#{path.split("/").last}"
     end
 
     # Rails' `ActiveRecord::AttributeMethods#values_at(*methods)`: returns an
@@ -1558,40 +1799,6 @@ module ActiveRecord
     # by model lowering.
     def association(name)
       ActiveRecord::Associations::AssociationProxy.new(self, name)
-    end
-
-    # Turbo::Broadcastable instance helpers delegating to `Turbo::StreamsChannel`.
-    def broadcast_refresh(**attributes)
-      broadcast_refresh_to(self, **attributes)
-    end
-
-    def broadcast_refresh_later(**attributes)
-      broadcast_refresh_later_to(self, **attributes)
-    end
-
-    def broadcast_refresh_to(*streamables, **attributes)
-      return nil unless defined?(::Turbo::StreamsChannel)
-      ::Turbo::StreamsChannel.broadcast_refresh_to(*streamables, **attributes)
-    end
-
-    def broadcast_refresh_later_to(*streamables, **attributes)
-      return nil unless defined?(::Turbo::StreamsChannel)
-      ::Turbo::StreamsChannel.broadcast_refresh_later_to(*streamables, **attributes)
-    end
-
-    # Rails / turbo-rails `Turbo::Broadcastable::ClassMethods#suppressing_turbo_broadcasts`:
-    # yields while suppressing model turbo broadcasts on the current thread.
-    def self.suppressing_turbo_broadcasts(&block)
-      return unless block_given?
-      prev = Thread.current[:__rh_suppressing_turbo_broadcasts]
-      Thread.current[:__rh_suppressing_turbo_broadcasts] = true
-      yield
-    ensure
-      Thread.current[:__rh_suppressing_turbo_broadcasts] = prev
-    end
-
-    def self.suppressing_turbo_broadcasts?
-      Thread.current[:__rh_suppressing_turbo_broadcasts] == true
     end
 
     # Parse stored String values for temporal (`Time` / `Date`) columns when
@@ -1651,7 +1858,7 @@ module ActiveRecord
       ignored = ignored_columns
       reset = @__cruby_column_names_reset ||
         (respond_to?(:__cruby_table_reset?) && respond_to?(:table_name) && __cruby_table_reset?(table_name))
-      if !reset && respond_to?(:schema_columns) && !(cols = schema_columns).empty?
+      if !reset && respond_to?(:schema_columns) && method(:schema_columns).owner != ActiveRecord::Base.singleton_class && !(cols = schema_columns).empty?
         names = (@__cruby_schema_column_names ||= cols.map(&:to_s).freeze)
         return ignored.empty? ? names : names.reject { |name| ignored.include?(name) }.freeze
       end
@@ -1743,7 +1950,7 @@ module ActiveRecord
         next if enums.include?(col_sym)
         if col_types
           ct = col_types[col_sym]
-          next if ct == :json || ct == :jsonb || ct == :binary || ct == :decimal
+          next if ct == :json || ct == :jsonb || ct == :hstore || ct == :binary || ct == :decimal
         end
         out[col_str] = [idx, kind, spec[1], col_sym].freeze
       end
@@ -1819,8 +2026,10 @@ module ActiveRecord
       return false unless changes.key?(key)
       pair = changes[key]
       return false unless pair.is_a?(Array)
-      return false if !from.equal?(DIRTY_UNSET) && pair[0] != from
-      return false if !to.equal?(DIRTY_UNSET) && pair[1] != to
+      # The stored text, or the Time or Date `attribute_was` reads it as.
+      cast = _cast_dirty_pairs({ key => pair })[key]
+      return false if !from.equal?(DIRTY_UNSET) && pair[0] != from && cast[0] != from
+      return false if !to.equal?(DIRTY_UNSET) && pair[1] != to && cast[1] != to
       true
     end
 
@@ -1872,6 +2081,7 @@ module ActiveRecord
       end
       @__before_last_save = previous
       @__last_saved_attributes = _attributes_snapshot
+      _reread_held_columns
       @__rh_raw_row = nil
       @__rh_raw_cols = nil
       @__touched_updated_at = nil
@@ -1893,45 +2103,108 @@ module ActiveRecord
 
     def attribute_was(name)
       key = name.to_s
+      if @__rh_has_singleton_override.nil? && self.class._rh_default_changes_to_save?
+        previous = _dirty_baseline
+        if previous.nil?
+          defaults = self.class._new_record_defaults_snapshot
+          if defaults.key?(key)
+            val = defaults[key]
+            if val == ""
+              cur = self[key]
+              val = (!cur.nil? && cur != "") || (!@__forced_changes.nil? && @__forced_changes.include?(key)) ? nil : cur
+            end
+            val = @__touched_updated_at if key == "updated_at" && !@__touched_updated_at.nil?
+            return _cast_dirty_temporal(key, val)
+          end
+        elsif previous.key?(key)
+          prev = previous[key]
+          prev = prev.decode if defined?(RoundhouseJsonColumn::RawBaseline) && prev.is_a?(RoundhouseJsonColumn::RawBaseline)
+          prev = @__touched_updated_at if key == "updated_at" && !@__touched_updated_at.nil?
+          return _cast_dirty_temporal(key, prev)
+        end
+      end
       pair = changes_to_save[key]
-      pair.nil? ? attributes[key] : pair[0]
+      _cast_dirty_temporal(key, pair.nil? ? attributes[key] : pair[0])
     end
 
-    # Schema column defaults read via `PRAGMA table_info` directly on the raw
-    # DB handle (avoiding SQL notification pollution) so newly created records
-    # diff `saved_changes` against the table's defaults, matching Rails'
-    # ActiveRecord::Dirty.
+    # Schema column defaults read directly on the raw DB handle (avoiding SQL
+    # notification pollution) so newly created records diff `saved_changes`
+    # against the table's defaults, matching Rails' ActiveRecord::Dirty.
     def self._rh_column_defaults
       return @__rh_column_defaults if instance_variable_defined?(:@__rh_column_defaults) && !@__rh_column_defaults.nil?
       return {} unless respond_to?(:table_name) && table_name && !table_name.empty?
-      return {} unless defined?(Db) && Db.respond_to?(:current_dbh)
-      dbh = Db.current_dbh
-      return {} if dbh.nil?
+      return {} unless defined?(Db)
 
-      quoted = ActiveRecord::Base.connection.quote(table_name.to_s)
-      rows = dbh.execute("PRAGMA table_info(#{quoted})")
+      conn = ActiveRecord::Base.connection
+      pg = conn.respond_to?(:postgresql_adapter?) && conn.postgresql_adapter?
+      col_rows = if pg
+        return {} unless Db.respond_to?(:current_conn)
+        pg_conn = Db.current_conn
+        return {} if pg_conn.nil?
+        raw_pg = pg_conn.client
+        return {} if raw_pg.nil?
+        # Do not issue a catalog query on an aborted PG transaction.
+        return {} if defined?(PG::PQTRANS_INERROR) && raw_pg.respond_to?(:transaction_status) && raw_pg.transaction_status == PG::PQTRANS_INERROR
+        sql = "SELECT a.attname, pg_catalog.format_type(a.atttypid, a.atttypmod), " \
+              "pg_catalog.pg_get_expr(ad.adbin, ad.adrelid) " \
+              "FROM pg_catalog.pg_attribute a " \
+              "JOIN pg_catalog.pg_class c ON a.attrelid = c.oid " \
+              "JOIN pg_catalog.pg_namespace n ON c.relnamespace = n.oid " \
+              "LEFT JOIN pg_catalog.pg_attrdef ad ON a.attrelid = ad.adrelid AND a.attnum = ad.adnum " \
+              "WHERE #{conn.pg_table_filter(table_name)} AND a.attnum > 0 AND NOT a.attisdropped " \
+              "ORDER BY a.attnum"
+        res = raw_pg.exec(sql)
+        extracted = []
+        begin
+          res.ntuples.times do |i|
+            extracted << [res.getvalue(i, 0), res.getvalue(i, 1), res.getvalue(i, 2)]
+          end
+        ensure
+          res.clear if res.respond_to?(:clear)
+        end
+        extracted
+      else
+        return {} unless Db.respond_to?(:current_dbh)
+        dbh = Db.current_dbh
+        return {} if dbh.nil?
+        quoted = conn.quote(table_name.to_s)
+        dbh.execute("PRAGMA table_info(#{quoted})").map { |row| [row[1], row[2], row[4]] }
+      end
+
       col_types = respond_to?(:schema_column_types) ? schema_column_types : {}
       json_cols = respond_to?(:schema_json_coder_columns) ? schema_json_coder_columns : []
       defaults = {}
-      rows.each do |row|
-        col = row[1].to_s
-        raw = row[4]
+      col_rows.each do |col_raw, type_raw, raw|
+        col = col_raw.to_s
         next if raw.nil?
-        raw_s = raw.to_s.strip
-        next if raw_s.upcase == "NULL"
-        unquoted = if raw_s.length >= 2 && ((raw_s.start_with?("'") && raw_s.end_with?("'")) || (raw_s.start_with?('"') && raw_s.end_with?('"')))
-          raw_s[1..-2].gsub("''", "'")
+        unquoted = if pg
+          ActiveRecord::Connection.parse_pg_column_default(raw)
         else
-          raw_s
+          raw_s = raw.to_s.strip
+          next if raw_s.upcase == "NULL"
+          if raw_s.length >= 2 && ((raw_s.start_with?("'") && raw_s.end_with?("'")) || (raw_s.start_with?('"') && raw_s.end_with?('"')))
+            raw_s[1..-2].gsub("''", "'")
+          else
+            raw_s
+          end
         end
+        next if unquoted.nil?
         col_sym = col.to_sym
         ctype = col_types[col_sym]
-        sql_type = row[2].to_s.downcase
-        val = if ctype == :boolean || sql_type.include?("bool")
+        sql_type = type_raw.to_s.downcase
+        val = if sql_type.end_with?("[]")
+          unquoted == "{}" ? [] : next
+        elsif ctype == :hstore || sql_type == "hstore" || sql_type.end_with?(".hstore")
+          begin
+            RoundhouseJsonColumn.load_hstore(unquoted)
+          rescue ArgumentError
+            unquoted
+          end
+        elsif ctype == :boolean || sql_type.include?("bool")
           !%w[0 false f off no].include?(unquoted.downcase)
         elsif ctype == :integer || sql_type.include?("int")
           unquoted.to_i
-        elsif ctype == :float || ctype == :decimal || sql_type.include?("real") || sql_type.include?("float") || sql_type.include?("dec")
+        elsif ctype == :float || ctype == :decimal || sql_type.include?("real") || sql_type.include?("float") || sql_type.include?("dec") || sql_type.include?("numeric") || sql_type.include?("double")
           unquoted.to_f
         elsif ctype == :json || json_cols.include?(col_sym) || sql_type.include?("json")
           begin
@@ -1949,18 +2222,19 @@ module ActiveRecord
       {}
     end
 
-    # Bulk-insert / upsert SQL serialization: pass Arrays through `encode_written`
-    # first (for PG array columns), a String through the column's type as the
+    # Bulk-insert / upsert SQL serialization: pass Arrays, Hashes and `ActionController::Parameters` through
+    # `encode_written` first (for PG array and hstore columns), a String through the column's type as the
     # shared body does, then JSON-encode remaining Hash/Array values (JSON /
     # `serialize ..., coder: JSON` columns) so `insert_all` writes valid JSON
     # instead of Ruby's `Hash#to_s` / `Array#to_s`.
     def self._written_sql(column, value)
       return value.to_s if value.is_a?(Arel::Nodes::SqlLiteral)
-      value = encode_written(column, value) if value.is_a?(Array)
+      value = encode_written(column, value) if value.is_a?(Array) || value.is_a?(Hash) || value.respond_to?(:to_unsafe_h)
       scale = schema_decimal_scales[column.to_sym]
       return ActiveRecord.adapter.escape_value(ActiveSupport.cast_decimal_to_scale(value, scale)) unless scale.nil? || value.nil?
       return _written_text_sql(column.to_sym, value) if value.is_a?(String)
-      return ActiveRecord.adapter.escape_value(JSON.generate(value)) if (value.is_a?(Hash) || value.is_a?(Array)) && !schema_integer_query_limits.key?(column.to_sym)
+      json = value.is_a?(Array) || (value.is_a?(Hash) && schema_column_types[column.to_sym] != :integer)
+      return ActiveRecord.adapter.escape_value(JSON.generate(value)) if json && !schema_integer_query_limits.key?(column.to_sym)
       ActiveRecord.adapter.escape_value(_cast_written(column.to_sym, value))
     end
 
@@ -2191,6 +2465,8 @@ module ActiveRecord
       @__unloaded_columns = missing
 
       @__selected_aliases = nil
+      @__rh_alias0_key = nil
+      @__rh_alias0_val = nil
       row.each_key do |k|
         unless col_set.key?(k)
           @__selected_aliases = row
@@ -2202,20 +2478,26 @@ module ActiveRecord
 
     def _note_reloaded
       @__selected_aliases = nil
+      @__rh_alias0_key = nil
+      @__rh_alias0_val = nil
+      _rh_set_batch_peers(nil)
       super
     end
 
     def has_attribute?(name)
       return true if super
+      key = name.is_a?(Symbol) ? name.name : name.to_s
+      return true if @__rh_alias0_key == key
       selected = @__selected_aliases
       return false if selected.nil?
-      selected.key?(name.is_a?(Symbol) ? name.name : name.to_s)
+      selected.key?(key)
     end
 
     def respond_to?(name, include_all = false)
       if self.class.respond_to?(:_rh_selected_alias_reader?)
         key = name.is_a?(Symbol) ? name.name : name.to_s
         if self.class._rh_selected_alias_reader?(key)
+          return true if @__rh_alias0_key == key
           selected = @__selected_aliases
           return !selected.nil? && selected.key?(key)
         end
@@ -2225,9 +2507,10 @@ module ActiveRecord
 
     def method_missing(name, *args, &block)
       if args.empty? && block.nil?
+        key = name.is_a?(Symbol) ? name.name : name.to_s
+        return @__rh_alias0_val if @__rh_alias0_key == key
         selected = @__selected_aliases
         unless selected.nil?
-          key = name.is_a?(Symbol) ? name.name : name.to_s
           return selected[key] if selected.key?(key)
         end
       end
@@ -2235,8 +2518,10 @@ module ActiveRecord
     end
 
     def respond_to_missing?(name, include_private = false)
+      key = name.is_a?(Symbol) ? name.name : name.to_s
+      return true if @__rh_alias0_key == key
       selected = @__selected_aliases
-      (!selected.nil? && selected.key?(name.is_a?(Symbol) ? name.name : name.to_s)) || super
+      (!selected.nil? && selected.key?(key)) || super
     end
   end
   Base.prepend(DynamicSelectedAliases)
@@ -2307,6 +2592,7 @@ module ActiveRecord
         @owner.instance_variable_set(@loaded_ivar, false)
         @owner.instance_variable_set(@cache_ivar, nil)
         @owner.instance_variable_set(@held_ivar, nil) if @held_ivar && @owner.instance_variable_defined?(@held_ivar)
+        @owner._rh_set_batch_peers(nil) if @owner.respond_to?(:_rh_set_batch_peers)
         nil
       end
     end
@@ -2665,6 +2951,8 @@ if defined?(ActiveSupport)
       ZONE_CACHE_MUTEX = Mutex.new
 
       def find_zone!(zone)
+        # A TimeZone's `to_s` is its label ("(GMT+00:00) UTC"), not a name.
+        zone = zone.name if zone.is_a?(ActiveSupport::TimeZone)
         raw = zone.to_s
         iana = ActiveSupport::ZONE_NAMES[raw] || raw
         dir = ENV["TZDIR"] || "/usr/share/zoneinfo"
@@ -2688,9 +2976,23 @@ if defined?(ActiveSupport)
     RH_NO_CANON_UTC = Object.new.freeze
     RH_THREAD_TZ_MUTEX = Mutex.new
     @__rh_thread_tz_depth = 0
+    @__rh_utc_alias_tz_count = 0
     @__rh_canon_utc_zone = (
       (dz = DEFAULT_ZONE[0]) && dz.respond_to?(:name) && dz.name == "UTC"
     ) ? dz : RH_NO_CANON_UTC
+
+    def self._rh_canonical_utc_now?
+      @__rh_thread_tz_depth == 0 && DEFAULT_ZONE[0].equal?(@__rh_canon_utc_zone)
+    end
+
+    def self._rh_tag_time_zone(t, zname, is_utc = nil)
+      RH_TIME_ZONES[t] = zname
+      name_str = zname.is_a?(String) ? zname : zname.name
+      if name_str != "UTC" && (is_utc.nil? ? ActiveSupport::JSON.utc_zone_name?(name_str) : is_utc)
+        @__rh_utc_alias_tz_count += 1
+      end
+      zname
+    end
 
     def self.retain_time_zone_name(name)
       s = name.to_s
@@ -2718,12 +3020,16 @@ if defined?(ActiveSupport)
     end
 
     def self.use_zone(zone)
+      zone = zone.name if zone.is_a?(TimeZone)
       previous = Thread.current[:rh_time_zone]
       previous_label = Thread.current[:rh_time_zone_label]
+      previous_name = Thread.current[:rh_time_zone_name]
       new_zone = zone.nil? ? nil : find_zone!(zone)
       _rh_note_thread_tz_change(previous, new_zone)
       Thread.current[:rh_time_zone] = new_zone
       Thread.current[:rh_time_zone_label] = zone.nil? ? nil : zone.to_s
+      # Two names of one zone share its data, so the name goes with the scope.
+      Thread.current[:rh_time_zone_name] = zone.nil? ? nil : [new_zone, zone.to_s]
       begin
         yield
       ensure
@@ -2731,6 +3037,7 @@ if defined?(ActiveSupport)
         _rh_note_thread_tz_change(cur, previous)
         Thread.current[:rh_time_zone] = previous
         Thread.current[:rh_time_zone_label] = previous_label
+        Thread.current[:rh_time_zone_name] = previous_name
       end
     end
 
@@ -2794,21 +3101,22 @@ if defined?(ActiveSupport)
       if is_utc
         if zname == "UTC"
           return t.getutc if t.utc? && t.frozen?
-          existing = RH_TIME_ZONES[t]
+          return t if t.utc? && !t.frozen? && @__rh_utc_alias_tz_count == 0
+          existing = (!t.utc? || @__rh_utc_alias_tz_count > 0) ? RH_TIME_ZONES[t] : nil
           return t if t.utc? && !t.frozen? && existing.nil?
           res = t.getutc
           RH_TIME_ZONES.delete(res) unless existing.nil?
           return res
         else
-          existing = RH_TIME_ZONES[t]
+          existing = (!t.utc? || @__rh_utc_alias_tz_count > 0) ? RH_TIME_ZONES[t] : nil
           return t if t.utc? && !t.frozen? && time_zone_name_match?(existing, zname)
           res = t.getutc
-          RH_TIME_ZONES[res] = zname
+          _rh_tag_time_zone(res, zname, true)
           return res
         end
       end
       off = zone.respond_to?(:_rh_offset_at) ? zone._rh_offset_at(t.to_i) : zone.offset_at(t.to_i)
-      existing = RH_TIME_ZONES[t]
+      existing = (!t.utc? || @__rh_utc_alias_tz_count > 0) ? RH_TIME_ZONES[t] : nil
       if time_zone_name_match?(existing, zname) && t.utc_offset == off
         return t unless t.frozen?
         res = t.dup
@@ -2824,13 +3132,13 @@ if defined?(ActiveSupport)
       return nil if t.nil?
       if @__rh_thread_tz_depth == 0 && DEFAULT_ZONE[0].equal?(@__rh_canon_utc_zone) && t.utc?
         return t.getutc if t.frozen?
-        return t if RH_TIME_ZONES.size == 0 || RH_TIME_ZONES[t].nil?
+        return t if @__rh_utc_alias_tz_count == 0 || RH_TIME_ZONES[t].nil?
       end
       zone = Thread.current[:rh_time_zone] || DEFAULT_ZONE[0]
       return t.getlocal if zone.nil?
       if zone.respond_to?(:_rh_canonical_utc?) && zone._rh_canonical_utc? && t.utc?
         return t.getutc if t.frozen?
-        return t if RH_TIME_ZONES.size == 0 || RH_TIME_ZONES[t].nil?
+        return t if @__rh_utc_alias_tz_count == 0 || RH_TIME_ZONES[t].nil?
       end
       present_in_zone(t, zone)
     end
@@ -2838,13 +3146,13 @@ if defined?(ActiveSupport)
     def self.present(t)
       if @__rh_thread_tz_depth == 0 && DEFAULT_ZONE[0].equal?(@__rh_canon_utc_zone) && t.utc?
         return t.getutc if t.frozen?
-        return t if RH_TIME_ZONES.size == 0 || RH_TIME_ZONES[t].nil?
+        return t if @__rh_utc_alias_tz_count == 0 || RH_TIME_ZONES[t].nil?
       end
       zone = Thread.current[:rh_time_zone] || DEFAULT_ZONE[0]
       return t.getlocal if zone.nil?
       if zone.respond_to?(:_rh_canonical_utc?) && zone._rh_canonical_utc? && t.utc?
         return t.getutc if t.frozen?
-        return t if RH_TIME_ZONES.size == 0 || RH_TIME_ZONES[t].nil?
+        return t if @__rh_utc_alias_tz_count == 0 || RH_TIME_ZONES[t].nil?
       end
       present_in_zone(t, zone)
     end
@@ -2869,7 +3177,8 @@ if defined?(ActiveSupport)
       end
       return t.getlocal if resolved.nil?
       if req_name == "UTC" && ActiveSupport::JSON.utc_zone_name?(resolved.name)
-        existing = RH_TIME_ZONES[t]
+        return t if t.utc? && !t.frozen? && @__rh_utc_alias_tz_count == 0
+        existing = (!t.utc? || @__rh_utc_alias_tz_count > 0) ? RH_TIME_ZONES[t] : nil
         return t if t.utc? && !t.frozen? && existing.nil?
         res = t.getutc
         RH_TIME_ZONES.delete(res) unless existing.nil?
@@ -2894,6 +3203,7 @@ if defined?(ActiveSupport)
     end
 
     def self.stored_zone_for_time(t)
+      return nil if t.utc? && @__rh_utc_alias_tz_count == 0
       z = RH_TIME_ZONES[t]
       return nil if z.nil?
       if t.utc?
@@ -3040,7 +3350,7 @@ if defined?(ActiveSupport)
         res = super
         zname = instance_variable_defined?(:@name) ? instance_variable_get(:@name) : nil
         if res.is_a?(Time) && zname && zname != "UTC"
-          ActiveSupport::RH_TIME_ZONES[res] = ActiveSupport.retain_time_zone_name(zname)
+          ActiveSupport._rh_tag_time_zone(res, ActiveSupport.retain_time_zone_name(zname))
         end
         res
       end
@@ -3278,8 +3588,15 @@ module ActiveRecord
 
     # Not `_assign_mass_attribute`, which knows the names the model itself declares: a parent class, a module or a gem may give a writer too.
     def _assign_unlisted_attribute(name, value)
+      _assign_undeclared_attribute(name.to_s, value)
+    end
+
+    def _assign_undeclared_attribute(name, value)
       setter = "#{name}="
-      respond_to?(setter) ? public_send(setter, value) : _unknown_mass_attribute(name.to_s)
+      # A date or time column's own `x_raw=` is no attribute.
+      column = name.end_with?("_raw") ? name.delete_suffix("_raw").to_sym : nil
+      raw = column && (self.class.schema_time_columns.include?(column) || self.class.schema_date_columns.include?(column))
+      respond_to?(setter) && !raw ? public_send(setter, value) : _unknown_mass_attribute(name)
       nil
     end
 
@@ -3614,8 +3931,12 @@ module ActiveRecord
   class Connection
     def clear_query_cache
       if defined?(::Db) && ::Db.respond_to?(:query_cache_enabled?) && ::Db.query_cache_enabled?
-        ::Db.query_cache_end
-        ::Db.query_cache_begin
+        if ::Db.respond_to?(:empty_query_cache)
+          ::Db.empty_query_cache
+        else
+          ::Db.query_cache_end
+          ::Db.query_cache_begin
+        end
       end
       nil
     end
@@ -3632,7 +3953,11 @@ module ActiveRecord
     end
 
     def raw_connection
-      bound_pool = defined?(@__rh_pool) && @__rh_pool ? @__rh_pool : Db.active_db_pool
+      bound_pool = if defined?(@__rh_pool) && @__rh_pool
+        @__rh_pool
+      elsif defined?(::Db) && ::Db.respond_to?(:active_db_pool)
+        ::Db.active_db_pool
+      end
       if bound_pool.nil? && defined?(::Db) && ::Db.respond_to?(:connection_slot) && ::Db.connection_slot(false) >= 0
         raise NotImplementedError, "raw_connection is not carried in an app that routes by role and shard"
       end
@@ -3695,7 +4020,19 @@ module ActiveRecord
         Db.empty_query_cache if defined?(::Db) && ::Db.respond_to?(:empty_query_cache)
         dbh = _rh_target_dbh
         raise "No active raw database connection" if dbh.nil?
-        binds.empty? ? dbh.execute(sql) : dbh.execute(sql, *binds)
+        sql_s = sql.to_s
+        b0 = sql_s.getbyte(0)
+        if b0 && (b0 <= 32 || b0 == 65 || b0 == 97 || b0 == 45 || b0 == 47) &&
+           (defined?(::Db::ATTACH_SQL_RE) ? ::Db::ATTACH_SQL_RE.match?(sql_s.b) : sql_s.match?(/\A\s*ATTACH\b/i))
+          dbh.instance_variable_set(:@rh_has_attached_db, true)
+          xreq = dbh.instance_variable_get(:@rh_xreq_qcache)
+          xreq.clear unless xreq.nil?
+        end
+        begin
+          binds.empty? ? dbh.execute(sql) : dbh.execute(sql, *binds)
+        ensure
+          Db.release_ended_txn(dbh) if @pool.nil? && defined?(::Db) && ::Db.respond_to?(:release_ended_txn)
+        end
       end
     end
 
@@ -3792,6 +4129,11 @@ module ActiveRecord
                   Db.exec("COMMIT")
                 end
               rescue StandardError
+                # A COMMIT that fails (a deferred foreign key) leaves the transaction, and the writers' queue, held.
+                begin
+                  Db.exec("ROLLBACK")
+                rescue StandardError
+                end
               end
             end
           end
@@ -3809,6 +4151,7 @@ module ActiveRecord
 
       def deserialize(value)
         return nil if value.nil?
+        return value.is_a?(::String) ? RoundhouseJsonColumn.load_hstore(value) : value if @type == :hstore
         if json_encoded?
           return value.is_a?(::String) ? RoundhouseJsonColumn.load(value) : value
         end
@@ -4150,6 +4493,8 @@ module RoundhouseJsonColumn
         RoundhouseJsonColumn.load(@raw)
       when :load_store
         RoundhouseJsonColumn.load_store(@raw)
+      when :load_hstore
+        RoundhouseJsonColumn.load_hstore(@raw)
       when :load_coded
         RoundhouseJsonColumn.load_coded(@coder, @raw)
       when :decrypt
@@ -4185,6 +4530,18 @@ module RoundhouseJsonColumn
 
   def self.raw_store_baseline(raw)
     RawBaseline.new(raw, :load_store)
+  end
+
+  # `runtime/hstore_column`'s, given what a controller has: Rails writes the pairs of an `ActionController::Parameters`.
+  module HstoreParameters
+    def dump_hstore(value)
+      super(value.respond_to?(:to_unsafe_h) ? value.to_unsafe_h : value)
+    end
+  end
+  singleton_class.prepend(HstoreParameters)
+
+  def self.raw_hstore_baseline(raw)
+    raw.nil? ? nil : RawBaseline.new(raw, :load_hstore)
   end
 
   def self.raw_coded_baseline(coder, raw)

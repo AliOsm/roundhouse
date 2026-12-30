@@ -21,9 +21,11 @@ pub fn apply_params_permit_lowering(app: &mut App) {
             rewrite_helper_list_blocks(&mut action.body, helpers, lists);
         }
     }
+    // Not `action_name` where a controller defines its own: Rails' `params[:action]` is the route's, whatever that answers.
+    let overridden = app.controllers.iter().any(|c| c.actions().any(|a| a.name.as_str() == "action_name"));
     for controller in &mut app.controllers {
         for action in controller.actions_mut() {
-            name_the_routed_action(&mut action.body);
+            name_the_routed_action(&mut action.body, overridden);
         }
     }
     super::for_each_owned_hook_body(app, &mut |owner, body| rewrite(body, owner.and_then(|o| lists.get(o)).unwrap_or(&none)));
@@ -31,8 +33,8 @@ pub fn apply_params_permit_lowering(app: &mut App) {
 
 /// `params[:action]` → `action_name` and `params[:controller]` → `controller_path`: Rails' router puts the two among the
 /// params, and the emitted dispatch does not.
-fn name_the_routed_action(expr: &mut Expr) {
-    expr.node.for_each_child_mut(&mut name_the_routed_action);
+fn name_the_routed_action(expr: &mut Expr, overridden: bool) {
+    expr.node.for_each_child_mut(&mut |c| name_the_routed_action(c, overridden));
     let ExprNode::Send { recv: Some(r), method, args, block: None, .. } = &*expr.node else { return };
     let [key] = args.as_slice() else { return };
     if !matches!(method.as_str(), "[]" | "fetch" | "dig") || !(is_request_params(r) && is_request_part(r)) {
@@ -43,7 +45,11 @@ fn name_the_routed_action(expr: &mut Expr) {
         Some("controller") => "controller_path",
         _ => return,
     };
-    let mut read = send(expr.span, None, reader, vec![]);
+    let mut read = if overridden && reader == "action_name" {
+        Expr::new(expr.span, ExprNode::Ivar { name: Symbol::from(reader) })
+    } else {
+        send(expr.span, None, reader, vec![])
+    };
     read.ty = Some(Ty::Str);
     *expr = read;
 }
@@ -67,7 +73,7 @@ pub fn apply_keyed_calls_on_parameters(app: &mut App) {
     }
     for class in &mut app.library_classes {
         let kept = handed.kept_by(&families[&class.name]);
-        for method in &mut class.methods {
+        for method in class.methods_mut() {
             if handed.methods.contains(&method.name) || reads_any_ivar(&method.body, &kept) {
                 keyed_calls_on_parameters(&mut method.body, &kept);
             }
@@ -134,7 +140,7 @@ impl HandedParams {
             }
         }
         let methods: Vec<(&ClassId, &crate::dialect::MethodDef)> = (app.models.iter().flat_map(|m| m.methods().map(|d| (&m.name, d))))
-            .chain(app.library_classes.iter().flat_map(|c| c.methods.iter().map(|d| (&c.name, d))))
+            .chain(app.library_classes.iter().flat_map(|c| c.methods().map(|d| (&c.name, d))))
             .collect();
         // A method handed the params hands them on (`search(options)` to `filtered(options)`), and one that keeps them
         // in an ivar hands them to the methods that read it.
@@ -658,7 +664,7 @@ fn rewrite_element_block(expr: &mut Expr, lists: &HelperLists) {
 /// binding (`=> w`, `in w`, a `case … in` arm) and a `rescue … => w`. `for w in …` and a named capture
 /// (`/(?<w>…)/ =~ s`) arrive as plain assignments, as ingest desugars them. Not inside a nested block or lambda that
 /// binds its own `name`: that write is to its parameter.
-fn assigns_local(expr: &Expr, name: &Symbol) -> bool {
+pub(crate) fn assigns_local(expr: &Expr, name: &Symbol) -> bool {
     if binds_name(expr, name) {
         return false;
     }

@@ -45,7 +45,7 @@ use crate::ty::Ty;
 pub(crate) fn app_defines_as_json(app: &App) -> bool {
     use crate::dialect::MethodReceiver;
     app.library_classes.iter().any(|lc| {
-        lc.methods.iter().any(|m| {
+        lc.methods().any(|m| {
             m.receiver == MethodReceiver::Instance
                 && m.name.as_str() == "as_json"
                 && !m.name_span.is_synthetic()
@@ -63,6 +63,7 @@ pub fn apply_symbolize_keys_grounding(app: &mut App) {
     let preserve_native_keys = app.native_object_extend;
     let custom_as_json = app_defines_as_json(app);
     super::for_each_hook_body(app, &mut |e| rewrite_with_options(e, preserve_native_keys, custom_as_json));
+    super::for_each_test_body(app, &mut |e| rewrite_with_options(e, preserve_native_keys, custom_as_json));
     for view in &mut app.views {
         rewrite_with_options(&mut view.body, preserve_native_keys, custom_as_json);
     }

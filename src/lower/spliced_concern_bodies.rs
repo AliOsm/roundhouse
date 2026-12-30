@@ -72,7 +72,7 @@ pub fn apply_spliced_concern_body_prune(app: &mut App) {
     if !app.concern_class_side_spans.is_empty() {
         let spans = &app.concern_class_side_spans;
         for lc in app.library_classes.iter_mut().filter(|lc| lc.is_module) {
-            lc.methods.retain(|m| !(m.receiver == MethodReceiver::Class && spans.contains(&m.name_span)));
+            lc.retain_methods(|m| !(m.receiver == MethodReceiver::Class && spans.contains(&m.name_span)));
         }
     }
     // Modules that handed at least one instance method to a controller.
@@ -114,12 +114,11 @@ pub fn apply_spliced_concern_body_prune(app: &mut App) {
             continue;
         }
         let pruned: HashSet<Symbol> = lc
-            .methods
-            .iter()
+            .methods()
             .filter(|m| matches!(m.receiver, MethodReceiver::Instance))
             .map(|m| m.name.clone())
             .collect();
-        lc.methods.retain(|m| !matches!(m.receiver, MethodReceiver::Instance));
+        lc.retain_methods(|m| !matches!(m.receiver, MethodReceiver::Instance));
         lc.retain_calls(|call| !decorates(call, &pruned));
     }
 }

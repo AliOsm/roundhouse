@@ -265,6 +265,41 @@ impl<'a> BodyTyper<'a> {
         })
     }
 
+    /// `reader_projection` where the reader is surely the column's: `Enumerable#pluck` reads `record[:name]`, which no `def name`
+    /// answers, and nil for a name that is no column.
+    pub(super) fn plain_column_projection(&self, recv: &Ty, columns: &[Symbol]) -> Option<Ty> {
+        let Ty::Array { elem } = recv else { return None };
+        // Not a nil element's own answer: the read raises on it, as Rails' does.
+        let elem = match &**elem {
+            Ty::Union { variants } => {
+                let mut records = variants.iter().filter(|variant| !matches!(variant, Ty::Nil));
+                records.next().filter(|_| records.next().is_none())?
+            }
+            elem => elem,
+        };
+        let Ty::Class { id, .. } = elem else { return None };
+        let model = self.classes().get(id).filter(|class| class.active_record_model)?;
+        if !columns.iter().all(|name| model.has_schema_column(name) && !self.defines_reader(id, name, 0)) {
+            return None;
+        }
+        self.reader_projection(&Ty::Array { elem: std::sync::Arc::new(elem.clone()) }, columns)
+    }
+
+    fn defines_reader(&self, id: &ClassId, name: &Symbol, depth: usize) -> bool {
+        let Some(class) = self.classes().get(id) else { return false };
+        depth > 32
+            || class.overridden_attributes.contains(name)
+            || class.source_instance_methods.contains(name)
+            || class.includes.iter().chain(&class.parent).any(|above| self.defines_reader(above, name, depth + 1))
+    }
+
+    pub(super) fn defines_update(&self, id: &ClassId, depth: usize) -> bool {
+        let Some(class) = self.classes().get(id) else { return false };
+        depth > 32
+            || ["update", "update!"].iter().any(|name| class.source_instance_methods.contains(&Symbol::from(*name)))
+            || class.includes.iter().chain(&class.parent).any(|above| self.defines_update(above, depth + 1))
+    }
+
     pub(super) fn reader_projection(&self, recv: &Ty, columns: &[Symbol]) -> Option<Ty> {
         let id = match recv {
             Ty::Array { elem } => match elem.as_ref() {
@@ -927,6 +962,18 @@ impl<'a> BodyTyper<'a> {
                 }
             }
         }
+        // `fields_for "loan[cards][0]", card do |f|` on nothing: the stock builder, over the record given, or the one its
+        // first argument is.
+        if method.as_str() == "fields_for"
+            && recv_ty.is_none_or(|ty| matches!(ty, Ty::Class { id, .. } if id.0.as_str() == "ActionView::Base"))
+            && let Some(name) = params.first()
+        {
+            let record = args.get(1).filter(|a| !matches!(&*a.node, ExprNode::Hash { .. })).or(args.first());
+            let record = record.and_then(|r| r.ty.as_ref()).map(super::narrowing::remove_nil).filter(|ty| matches!(ty, Ty::Class { .. }));
+            let id = ClassId(Symbol::from("ActionView::Helpers::FormBuilder"));
+            new_ctx.local_bindings.insert(name.clone(), Ty::Class { id, args: record.into_iter().collect() });
+            return new_ctx;
+        }
         // `form.fields_for :detail do |detail|`: Rails builds the nested builder, of the parent's class, for the record a
         // nested-attributes association answers (each record of a collection), or for the object given after the name.
         if method.as_str() == "fields_for"
@@ -1271,7 +1318,7 @@ impl<'a> BodyTyper<'a> {
         }
         if matches!(recv_ty, Ty::Class { id, .. } if id.0.as_str() == PARAM_VALUE) {
             return match method.as_str() {
-                "each_with_index" | "each_with_object" => Some(vec![param_value_ty(), Ty::Int]),
+                "each_with_index" | "with_index" | "each_with_object" => Some(vec![param_value_ty(), Ty::Int]),
                 "each" | "each_pair" | "map" | "collect" | "flat_map" | "filter_map" | "select"
                 | "filter" | "reject" | "any?" | "all?" | "none?" | "count" | "find" | "detect"
                 | "each_value" | "each_key" | "sort_by" | "group_by" | "partition" | "sum" => {
@@ -1493,7 +1540,7 @@ impl<'a> BodyTyper<'a> {
                             // (`{ (instance) -> void }`); substitute
                             // against the class the walk started from,
                             // as dispatch does.
-                            let self_ty = Ty::Class { id: id.clone(), args: Vec::new().into() };
+                            let self_ty = recv_ty;
                             return match sig {
                                 // A block that yields SEVERAL values
                                 // names them in its own `Ty::Fn`
@@ -1516,11 +1563,11 @@ impl<'a> BodyTyper<'a> {
                                         Some(
                                             params
                                                 .iter()
-                                                .map(|p| p.ty.subst_self(&self_ty))
+                                                .map(|p| p.ty.subst_receiver(&cid, self_ty))
                                                 .collect(),
                                         )
                                     },
-                                    _ => Some(vec![block_ty.subst_self(&self_ty)]),
+                                    _ => Some(vec![block_ty.subst_receiver(&cid, self_ty)]),
                                 },
                                 _ => None,
                             };
@@ -1759,8 +1806,7 @@ impl<'a> BodyTyper<'a> {
         }
         let arg_count = args.len();
         let Some(last) = args.last_mut() else { return };
-        let ExprNode::Hash { kwargs, .. } = &mut *last.node else { return };
-        if !*kwargs {
+        if !matches!(&*last.node, ExprNode::Hash { kwargs: true, .. }) {
             return;
         }
         let Some(Ty::Class { id, .. }) = recv_ty else { return };
@@ -1783,11 +1829,16 @@ impl<'a> BodyTyper<'a> {
                 break None;
             }
             let Some(cls) = self.classes().get(cid) else { break None };
-            if let Some(s) = cls
-                .instance_methods
-                .get(&lookup_name)
-                .or_else(|| cls.class_methods.get(&lookup_name))
-            {
+            if let Some(s) = cls.instance_methods.get(&lookup_name) {
+                if cls.from_keyword_instance_methods.contains(&lookup_name) {
+                    return;
+                }
+                break Some(s);
+            }
+            if let Some(s) = cls.class_methods.get(&lookup_name) {
+                if cls.from_keyword_class_methods.contains(&lookup_name) {
+                    return;
+                }
                 break Some(s);
             }
             current_id = cls.parent.as_ref();
@@ -1818,7 +1869,10 @@ impl<'a> BodyTyper<'a> {
                 .iter()
                 .all(|p| matches!(p.kind, ParamKind::Required | ParamKind::Optional));
         if !has_keyword_params && last_kind_positional && last_ty_is_hash && lands_on_last {
-            *kwargs = false;
+            if let ExprNode::Hash { kwargs, .. } = &mut *last.node {
+                *kwargs = false;
+            }
+            last.decisions |= crate::expr::NORMALIZED_TRAILING_KWARGS;
         }
     }
 
@@ -2380,14 +2434,20 @@ impl<'a> BodyTyper<'a> {
                 return ty;
             }
         }
-        // A tuple (a method returning `[a, b]` of mixed types — see
-        // `tuple_return_ty`) is still an Array at runtime: anything but
-        // destructuring reads it as one, over the union of its slots.
-        if let Some(Ty::Tuple { elems }) = recv_ty {
-            let as_array = Ty::Array {
-                elem: std::sync::Arc::new(elems.iter().cloned().reduce(union_of).unwrap_or(Ty::Untyped)),
-            };
-            return self.dispatch(Some(&as_array), method, block_ret, args);
+        // Literal indexes can select a known tuple slot. Other array
+        // operations and reads after mutation use the union of the slots.
+        if let Some(ty @ Ty::Tuple { elems }) = recv_ty {
+            if method.as_str() == "[]" && let [index] = args
+                && let Some((selection, _)) = ty.tuple_index(index)
+            {
+                use crate::ty::TupleIndex;
+                return match selection {
+                    TupleIndex::Field(at) => elems[at].clone(),
+                    TupleIndex::Missing => Ty::Nil,
+                    TupleIndex::Dynamic => elems.iter().cloned().fold(Ty::Nil, union_of),
+                };
+            }
+            return self.dispatch(Some(&tuple_as_array(elems)), method, block_ret, args);
         }
         // `Class[C]` — a method that returns the class object itself
         // (see `class_object_return_ty`). Dispatch reads it back as
@@ -2498,7 +2558,7 @@ impl<'a> BodyTyper<'a> {
             // User?`) answers the same: `nil.try` is nil, already in the
             // union below.
             let recv_ty = recv_ty.map(|t| t.clone().strip_nil());
-            if let (Some(Ty::Class { id, .. }), Some(first)) = (recv_ty.as_ref(), args.first()) {
+            if let (Some(Ty::Class { id, args }), Some(first)) = (recv_ty.as_ref(), args.first()) {
                 // `try(:m)` and `try("m")` name the same method.
                 let name = match &*first.node {
                     ExprNode::Lit { value: crate::expr::Literal::Sym { value } } => Some(value.clone()),
@@ -2514,7 +2574,7 @@ impl<'a> BodyTyper<'a> {
                             // Same substitution as dispatch, against the
                             // receiver's class: `try(:instance)` on a
                             // subclass answers the subclass.
-                            let ty = ty.subst_self(&Ty::Class { id: id.clone(), args: Vec::new().into() });
+                            let ty = ty.subst_receiver(&cid, &Ty::Class { id: id.clone(), args: args.clone() });
                             return union_of(unwrap_fn_ret(&ty), Ty::Nil);
                         }
                         depth += 1;
@@ -2837,7 +2897,7 @@ impl<'a> BodyTyper<'a> {
                 // renders natively (`parse_db_time` → `RhDateTime.parse`
                 // etc.) — so it's resolved here rather than via the class
                 // registry, which would leave it an unresolved `Ty::Var`.
-                if id.0.as_str() == "ActiveSupport" && method.as_str() == "parse_db_time" {
+                if id.0.as_str() == "ActiveSupport" && matches!(method.as_str(), "parse_db_time" | "parse_db_clock") {
                     return Ty::Union { variants: vec![Ty::Time, Ty::Nil].into() };
                 }
                 if id.0.as_str() == "ActiveSupport" && method.as_str() == "parse_db_date" {
@@ -2951,7 +3011,10 @@ impl<'a> BodyTyper<'a> {
                 // synthesized public `<col>=` temporal writer
                 // normalizes through it (`schema::synth_temporal_
                 // writer`).
-                if id.0.as_str() == "ActiveSupport" && method.as_str() == "format_db_time" {
+                if id.0.as_str() == "ActiveSupport" && matches!(method.as_str(), "json_clock" | "clock_text" | "clock_query_text") {
+                    return Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() };
+                }
+                if id.0.as_str() == "ActiveSupport" && matches!(method.as_str(), "format_db_time" | "format_db_clock") {
                     return if first_arg_is_plain_time {
                         Ty::Str
                     } else {
@@ -3212,7 +3275,7 @@ impl<'a> BodyTyper<'a> {
                     // kwargs-flip checks see a concrete type.
                     // Not the ancestor's own class either: an inherited scope or finder answers the receiver's (`User.active` is a `Relation[User]`).
                     let subst = |ty: &Ty| {
-                        let ty = ty.subst_self(&Ty::Class { id: id.clone(), args: Vec::new().into() });
+                        let ty = ty.subst_receiver(&cid, &Ty::Class { id: id.clone(), args: args.clone() });
                         let receiver_is_model = self.classes().get(id).is_some_and(|c| c.table.is_some())
                             || (method.as_str() == "new" && ClassInfo::active_record_class(self.classes(), id)
                                 && !self.source_class_side(id, method) && !matches!(ty, Ty::Fn { .. }));
@@ -3404,7 +3467,11 @@ impl<'a> BodyTyper<'a> {
                 {
                     return ty;
                 }
-                let _ = args; // already shadowed below for new-call shortcut
+                if method.as_str() == "new" && args.is_empty()
+                    && let Some(applied) = self.generic_instance_type(id, call_args)
+                {
+                    return applied;
+                }
                 // Every class in Ruby responds to `.new`, returning an
                 // instance of itself. Serve this universally — covers
                 // unregistered classes (user-defined helpers) without
@@ -3965,6 +4032,12 @@ impl<'a> BodyTyper<'a> {
             //      element (`each`/`map`/`size`/…) — same types the
             //      Array representation gives.
             Some(Ty::Relation { of }) => {
+                if matches!(method.as_str(), "where!" | "order!") {
+                    return Ty::Relation { of: of.clone() };
+                }
+                if block_ret.is_none() && crate::lower::relation_update::attributes(method, args).is_some() {
+                    return Ty::Array { elem: std::sync::Arc::new(Ty::Class { id: of.clone(), args: vec![].into() }) };
+                }
                 if (matches!(method.as_str(), "find_by" | "find_by!") || method.as_str().starts_with("find_by_"))
                     && ClassInfo::class_method_ownership_unknown(self.classes(), of, method)
                 { return Ty::Untyped; }
@@ -4116,7 +4189,7 @@ impl<'a> BodyTyper<'a> {
             }
             // A method the app adds by reopening `String` (campfire's
             // `all_emoji?`) answers where the builtin table has nothing.
-            Some(Ty::Str) if method.as_str() == "bytes" && block_ret.is_some() => Ty::Str,
+            Some(Ty::Str) if matches!(method.as_str(), "bytes" | "each_line" | "each_char") && block_ret.is_some() => Ty::Str,
             // Not typed with a zone of its own or a block: only `Time.zone.parse(self)` lowers (invariant 6).
             // Not on every String-like receiver: a subclass (`Rails.env`'s StringInquirer) keeps its nominal type, which the
             // rewrite to `Time.zone.parse` does not see, so only a plain String's zone-less, blockless call is typed.
@@ -4398,7 +4471,7 @@ impl<'a> BodyTyper<'a> {
             for ty in cls.instance_methods.values() {
                 // `-> self` on an ancestor answers the receiver, not
                 // the ancestor — substitute before the return is read.
-                let r = unwrap_fn_ret(&ty.subst_self(recv_ty));
+                let r = unwrap_fn_ret(&ty.subst_receiver(&cid, recv_ty));
                 // A single gradual method makes the dynamic union
                 // gradual — bail early with the absorbing type.
                 if matches!(r, Ty::Untyped) {
@@ -4615,8 +4688,16 @@ fn date_constructor(method: &Symbol, args: &[crate::expr::Expr]) -> Option<Ty> {
         }
         Some(actual) => actual == expected || matches!(expected, Ty::Union { variants } if variants.contains(actual)),
     };
+    // How many a splat gives is not known, so its elements have to fit each place it may reach.
+    let splat = args.iter().position(|a| matches!(&*a.node, ExprNode::Splat { .. })).unwrap_or(args.len());
+    let spread = |a: &crate::expr::Expr| match (&*a.node, a.ty.as_ref()) {
+        (ExprNode::Splat { .. }, Some(Ty::Array { elem })) => Some((**elem).clone()),
+        (ExprNode::Splat { .. }, _) => None,
+        (_, ty) => ty.cloned(),
+    };
     Some(if args.len() <= expected.len()
-        && args.iter().zip(&expected).all(|(a, t)| accepts(a.ty.as_ref(), t)) {
+        && args[..splat].iter().zip(&expected).all(|(a, t)| accepts(a.ty.as_ref(), t))
+        && args[splat..].iter().map(spread).all(|a| expected[splat..].iter().all(|t| accepts(a.as_ref(), t))) {
         Ty::Date
     } else {
         unknown()
@@ -4815,9 +4896,20 @@ pub(crate) fn indexed_pluck(method: &Symbol, elem: &Ty, args: &[crate::expr::Exp
         Ty::Array { elem } if matches!(key.ty, Some(Ty::Int)) || matches!(&*key.node, ExprNode::Lit { value: crate::expr::Literal::Int { .. } }) => {
             if **elem == Ty::Untyped { Ty::Untyped } else { super::union_of((**elem).clone(), Ty::Nil) }
         }
+        // One whose columns differ (`where(…).pluck(:id, :book_id)`): the column's own type, where the index is written out.
+        Ty::Tuple { elems } => match &*key.node {
+            ExprNode::Lit { value: crate::expr::Literal::Int { value } } => {
+                let at = if *value < 0 { *value + elems.len() as i64 } else { *value };
+                usize::try_from(at).ok().and_then(|at| elems.get(at)).cloned().unwrap_or(Ty::Nil)
+            }
+            _ if matches!(key.ty, Some(Ty::Int)) => elems.iter().cloned().fold(Ty::Nil, super::union_of),
+            _ => return None,
+        },
         Ty::Untyped | Ty::Var { .. } => Ty::Untyped,
+        // Not the nil of one: Rails' `pluck` raises on it, as `nil[key]` does.
         Ty::Union { variants } => variants
             .iter()
+            .filter(|variant| !matches!(variant, Ty::Nil))
             .map(|variant| match indexed_pluck(method, variant, args)? {
                 Ty::Array { elem } => Some((*elem).clone()),
                 _ => None,
@@ -4866,6 +4958,7 @@ fn relation_return_on_array_repr(kind: crate::catalog::ReturnKind, elem: &Ty) ->
         ReturnKind::Int => Ty::Int,
         ReturnKind::IntOrNil => union_of(Ty::Int, Ty::Nil),
         ReturnKind::Bool => Ty::Bool,
+        ReturnKind::BoolOrNil => union_of(Ty::Bool, Ty::Nil),
         ReturnKind::ArrayOfInt => Ty::Array { elem: std::sync::Arc::new(Ty::Int) },
         ReturnKind::ArrayOfUntyped => Ty::Array { elem: std::sync::Arc::new(Ty::Untyped) },
         ReturnKind::Untyped => Ty::Untyped,
@@ -4900,6 +4993,12 @@ fn non_nil_elem(elem: &Ty) -> Ty {
             }
         }
         other => other.clone(),
+    }
+}
+
+pub(super) fn tuple_as_array(elems: &[Ty]) -> Ty {
+    Ty::Array {
+        elem: std::sync::Arc::new(elems.iter().cloned().reduce(union_of).unwrap_or(Ty::Untyped)),
     }
 }
 
@@ -5663,7 +5762,7 @@ pub(super) fn str_method(method: &Symbol) -> Ty {
         // `index`/`rindex` → the substring position or nil.
         "index" | "rindex" => Ty::Union { variants: vec![Ty::Int, Ty::Nil].into() },
         "bytes" => Ty::Array { elem: std::sync::Arc::new(Ty::Int) },
-        "chars" | "lines" | "split" | "scan" | "each_char" | "grapheme_clusters" => Ty::Array { elem: std::sync::Arc::new(Ty::Str) },
+        "chars" | "lines" | "split" | "scan" | "each_char" | "each_line" | "grapheme_clusters" => Ty::Array { elem: std::sync::Arc::new(Ty::Str) },
         // `String#count(chars)` — how many of the given characters occur.
         "count" => Ty::Int,
         // `String#ascii_only?`, `valid_encoding?` and
@@ -5890,25 +5989,35 @@ pub(super) fn bigdecimal() -> Ty {
     Ty::Class { id: crate::ident::ClassId(Symbol::from("BigDecimal")), args: vec![].into() }
 }
 
-pub(super) fn is_bigdecimal(ty: &Ty) -> bool {
+pub(crate) fn is_bigdecimal(ty: &Ty) -> bool {
     matches!(ty, Ty::Class { id, .. } if id.0.as_str() == "BigDecimal")
 }
 
 /// The BigDecimal surface both the CRuby library and spinel's
-/// `packages/bigdecimal` answer, plus the `floor`/`ceil` forms
-/// `lower::bigdecimal` rewrites onto `round`.
+/// `packages/bigdecimal` answer.
 fn bigdecimal_method(method: &Symbol, args: &[crate::expr::Expr]) -> Option<Ty> {
-    let numeric = |a: &crate::expr::Expr| match a.ty.as_ref() {
-        None | Some(Ty::Int | Ty::Float | Ty::Var { .. }) => true,
-        Some(t) => is_bigdecimal(t),
-    };
+    fn number(t: &Ty) -> bool {
+        match t {
+            Ty::Int | Ty::Float | Ty::Var { .. } | Ty::Untyped => true,
+            Ty::Union { variants } => variants.iter().all(|v| matches!(v, Ty::Nil) || number(v)),
+            t => is_bigdecimal(t),
+        }
+    }
+    let numeric = |a: &crate::expr::Expr| a.ty.as_ref().is_none_or(number);
     let int = |a: &crate::expr::Expr| matches!(a.ty.as_ref(), None | Some(Ty::Int | Ty::Var { .. }));
     Some(match (method.as_str(), args) {
-        ("+" | "-" | "*" | "/", [a]) if numeric(a) => bigdecimal(),
+        ("+" | "-" | "*" | "/" | "%" | "modulo" | "remainder", [a]) if numeric(a) => bigdecimal(),
+        // Not a Float power of a negative number, which raises.
+        ("**" | "power", [n]) if int(n) => bigdecimal(),
+        ("divmod", [a]) if numeric(a) => Ty::Tuple { elems: vec![Ty::Int, bigdecimal()].into() },
         ("<" | ">" | "<=" | ">=" | "==" | "!=", [a]) if numeric(a) => Ty::Bool,
         ("<=>", [a]) if numeric(a) => Ty::Union { variants: vec![Ty::Int, Ty::Nil].into() },
-        ("-@" | "+@" | "abs" | "to_d", []) => bigdecimal(),
-        ("zero?" | "negative?" | "positive?", []) => Ty::Bool,
+        ("-@" | "+@" | "abs" | "to_d" | "frac" | "fix", []) => bigdecimal(),
+        ("zero?" | "negative?" | "positive?" | "nan?" | "finite?", []) => Ty::Bool,
+        ("nonzero?", []) => union_of(bigdecimal(), Ty::Nil),
+        ("infinite?", []) => union_of(Ty::Int, Ty::Nil),
+        ("precision" | "scale" | "exponent" | "sign", []) => Ty::Int,
+        ("to_fs" | "to_formatted_s", args) if crate::lower::number_to_fs::is_number_to_fs(method, args) => Ty::Str,
         // Comparable's: `clamp` answers the receiver or the bound it fell past, which keeps that bound's own class
         ("between?", [lo, hi]) if numeric(lo) && numeric(hi) => Ty::Bool,
         ("clamp", [lo, hi]) if numeric(lo) && numeric(hi) => clamp_ty([lo, hi]),
@@ -5919,12 +6028,14 @@ fn bigdecimal_method(method: &Symbol, args: &[crate::expr::Expr]) -> Option<Ty> 
         ("to_f", []) => Ty::Float,
         ("to_i" | "to_int", []) => Ty::Int,
         ("to_s" | "inspect", []) => Ty::Str,
-        ("round" | "floor" | "ceil", []) => Ty::Int,
-        ("floor" | "ceil", [n]) if int(n) => bigdecimal(),
+        ("to_s", [format]) if matches!(format.ty.as_ref(), None | Some(Ty::Str | Ty::Int | Ty::Var { .. })) => Ty::Str,
+        ("round" | "floor" | "ceil" | "truncate", []) => Ty::Int,
+        ("floor" | "ceil" | "truncate", [n]) if int(n) => bigdecimal(),
         // Not a BigDecimal for every digit count: `round(n)` answers an Integer below one digit, in CRuby and spinel alike.
         ("round", [n]) => match &*n.node {
             crate::expr::ExprNode::Lit { value: crate::expr::Literal::Int { value } } if *value >= 1 => bigdecimal(),
             crate::expr::ExprNode::Lit { value: crate::expr::Literal::Int { .. } } => Ty::Int,
+            _ if int(n) => union_of(Ty::Int, bigdecimal()),
             _ => return None,
         },
         _ => return None,
@@ -6463,6 +6574,7 @@ fn param_value_method(method: &Symbol, block_ret: Option<&Ty>) -> Option<Ty> {
         "map" | "collect" | "flat_map" | "filter_map" => {
             Ty::Array { elem: std::sync::Arc::new(block_ret.cloned().unwrap_or(Ty::Untyped)) }
         }
+        "map!" | "collect!" if block_ret.is_some() => Ty::Array { elem: std::sync::Arc::new(block_ret.cloned().unwrap_or(Ty::Untyped)) },
         "keys" => Ty::Array { elem: std::sync::Arc::new(Ty::Str) },
         "values" | "to_a" => Ty::Array { elem: std::sync::Arc::new(pv()) },
         "size" | "length" | "count" | "to_i" => Ty::Int,
@@ -6472,6 +6584,14 @@ fn param_value_method(method: &Symbol, block_ret: Option<&Ty>) -> Option<Ty> {
         "to_s" | "join" => Ty::Str,
         "to_sym" => Ty::Sym,
         "tap" | "dup" | "freeze" | "compact_blank" => pv(),
+        // Not `select!`/`reject!`: Rails' Parameters answer themselves where the Hash emitted for them answers nil.
+        "keep_if" | "delete_if" if block_ret.is_some() => pv(),
+        "&" | "|" => Ty::Untyped,
+        // Not an Array: a JSON body's number answers these too.
+        "-" => Ty::Untyped,
+        "between?" => Ty::Bool,
+        // Not an uploaded file's `content_type` or `tempfile`: the part parsed here has a type Rails leaves nil, and no whole Tempfile.
+        "original_filename" => Ty::Str,
         "!" => Ty::Bool,
         "inspect" | "to_json" => Ty::Str,
         _ => return None,

@@ -26,7 +26,7 @@ pub(super) fn expand<V: Vfs + ?Sized>(app: &mut App, vfs: &V, dir: &Path) {
         .filter(|(call, sent)| {
             task.methods().any(|m| m.receiver == MethodReceiver::Class && m.name.as_str() == *sent)
                 && !app.library_classes.iter().any(|lc| {
-                    lc.name.0.as_str() == "SolidQueue" && lc.methods.iter().any(|m| m.name.as_str() == *call)
+                    lc.name.0.as_str() == "SolidQueue" && lc.methods().any(|m| m.name.as_str() == *call)
                 })
         })
         .copied()

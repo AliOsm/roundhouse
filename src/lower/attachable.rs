@@ -206,7 +206,7 @@ fn find_on_model_or_concerns<T>(
             if lc.name.0 != inc && lc_last != last {
                 continue;
             }
-            if let Some(found) = lc.methods.iter().find_map(&pick) {
+            if let Some(found) = lc.methods().find_map(&pick) {
                 return Some(found);
             }
             queue.extend(lc.includes().map(|i| i.0.clone()));
@@ -284,7 +284,7 @@ pub fn attachable_partial_bindings(app: &App) -> Vec<AttachablePartial> {
         .library_classes
         .iter()
         .filter(|lc| !lc.is_module)
-        .map(|lc| (&lc.name, lc.methods.iter().collect::<Vec<_>>(), lc.constants.clone()));
+        .map(|lc| (&lc.name, lc.methods().collect::<Vec<_>>(), lc.cloned_constants()));
     for (class, methods, constants) in tableless.chain(library) {
         if by_content_type.iter().any(|b| b.class == *class) {
             continue;

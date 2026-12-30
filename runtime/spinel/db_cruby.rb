@@ -102,7 +102,7 @@ module Db
   # cap covers the lobsters sequence's per-iteration distinct-SQL
   # working set with room; a prepared stmt is ~KBs, so worst case is a
   # few MB per connection.
-  STMT_CACHE_CAP = 512
+  STMT_CACHE_CAP = 1024
   # Skip caching SQL strings with very large post-FROM tails (e.g., wide transient
   # `IN (...)` lists) or non-SELECT statements past this byte threshold so one-off
   # multi-kilobyte statements do not bloat per-connection C memory. Wide-table
@@ -112,7 +112,8 @@ module Db
   # by `STMT_CACHE_MAX_TOTAL_BYTES` via LRU eviction.
   STMT_CACHE_MAX_SQL_BYTES = 12_288
   STMT_CACHE_MAX_TOTAL_SQL_BYTES = 32_768
-  STMT_CACHE_MAX_TOTAL_BYTES = 8 * 1024 * 1024
+  _rh_stmt_max_env = ENV["ROUNDHOUSE_STMT_CACHE_MAX_BYTES"].to_i
+  STMT_CACHE_MAX_TOTAL_BYTES = _rh_stmt_max_env > 0 ? _rh_stmt_max_env : (32 * 1024 * 1024)
   STMT_CACHE_SELECT_RE = /\A\s*SELECT\b/i.freeze
 
   class StmtHandle
@@ -256,6 +257,7 @@ module Db
         _recompute_secondary_table_route(key)
       end
     end
+    ActiveRecord._install_secondary_pool_wrappers! if defined?(ActiveRecord) && ActiveRecord.respond_to?(:_install_secondary_pool_wrappers!)
     nil
   end
 
@@ -327,6 +329,7 @@ module Db
   def self.configure(path, pool_size: configured_pool_size(ENV.fetch("RAILS_MAX_THREADS", "3").to_i))
     @path      = path
     @pool_size = pool_size
+    @xreq_qcache_enabled = nil
     @mutex     = Mutex.new
     @cv        = ConditionVariable.new
     @quarantined = []
@@ -574,6 +577,20 @@ module Db
     # takes the gem's defaults, which are the same flags minus URI.
     flags = SQLite3::Constants::Open::READWRITE | SQLite3::Constants::Open::CREATE
     flags |= SQLite3::Constants::Open::URI if path.start_with?("file:")
+    # Opt-in `NOMUTEX` (`ROUNDHOUSE_SQLITE_NOMUTEX=1`) avoids per-step/column/reset
+    # SQLite mutex locking (`pthread_mutex_lock`) when pooled connections are leased
+    # exclusively per thread (`Fiber[:db_owner] == Thread.current`). Default stays
+    # `FULLMUTEX` so helper threads sharing a handle inside a transaction remain safe.
+    if defined?(SQLite3::Constants::Open::NOMUTEX)
+      nomutex_env = ENV["ROUNDHOUSE_SQLITE_NOMUTEX"]
+      use_nomutex = if nomutex_env && !nomutex_env.empty?
+        v = nomutex_env.strip.downcase
+        v != "0" && v != "false" && v != "off"
+      else
+        false
+      end
+      flags |= SQLite3::Constants::Open::NOMUTEX if use_nomutex
+    end
     db = SQLite3::Database.new(path, flags: flags)
     db.results_as_hash = false
     # PINNED, not inherited. This lane reads `synchronous = NORMAL`
@@ -951,6 +968,8 @@ module Db
     return nil if sql.nil?
     return nil unless txn_word(sql).nil?
     @write_generation = write_generation + 1
+    Fiber[:__rh_peer_batches] = nil
+    Fiber[:__rh_peer_shared_batches] = nil
     nil
   end
 
@@ -1173,6 +1192,9 @@ module Db
       ensure
         Fiber[:db_handle] = nil
         Fiber[:db_owner] = nil
+        Fiber[:__rh_peer_batches] = nil
+        Fiber[:__rh_peer_shared_batches] = nil
+        Fiber[:__rh_peer_map] = nil
         begin
           # `Db.close` inside the lease nils `@pool` and closes `h`.
           # Checking that handle into a pool `configure` opened afterwards
@@ -1251,6 +1273,7 @@ module Db
     # This shim's live handle is the fiber lease, not Thread[:db_conn].
     # Schema switch closes that checkout too: leaving it set makes the
     # next statement keep writing the file we just replaced.
+    @xreq_qcache_enabled = nil
     leased = Fiber[:db_handle]
     Fiber[:db_handle] = nil
     Fiber[:db_owner] = nil
@@ -1318,7 +1341,7 @@ module Db
       begin
         record_query(sql, spent)
       rescue Exception => notify_err
-        if exec_conn && sql == "BEGIN"
+        if exec_conn && opens_write_txn?(sql)
           begin
             write("ROLLBACK") { |c, s| run_exec(c, s) }
           rescue StandardError
@@ -1467,7 +1490,8 @@ module Db
     # invalidates the whole query cache on write; so do we.
     complete_before_write(sql)
     empty_query_cache
-    conn = sql == "BEGIN" && !in_lease? ? reserve_txn_connection : current_dbh
+    opens = opens_write_txn?(sql)
+    conn = opens && !in_lease? ? reserve_txn_connection : current_dbh
     # A write can't run inside the request's read snapshot: if another
     # connection committed since the snapshot began, SQLite refuses the
     # upgrade at once with SQLITE_BUSY (no busy handler is consulted).
@@ -1477,24 +1501,25 @@ module Db
     begin
       if permit_owned?
         # Inside this fiber's own transaction: the permit is already held.
+        inside = conn.transaction_active?
         begin
           yield(conn, sql)
         ensure
-          word = txn_word(sql)
-          release_permit if word == "ROLLBACK" || ((word == "COMMIT" || word == "END") && !conn.transaction_active?)
+          # Not at a COMMIT or ROLLBACK alone: `INSERT OR ROLLBACK` ends the transaction as well.
+          release_permit if txn_word(sql) == "ROLLBACK" || (inside && !conn.transaction_active?)
         end
       elsif conn.transaction_active?
         # Inside a transaction that began WITHOUT the permit (its wait
         # timed out — see `acquire_permit`): SQLite's lock is already
         # held, so there is nothing to queue for.
         yield(conn, sql)
-      elsif sql == "BEGIN"
+      elsif opens
         # IMMEDIATE, as Rails 8's SQLite adapter begins: the write lock is
         # taken at BEGIN, not at the first write, so a transaction never
         # fails part way through upgrading a stale read.
         got = acquire_permit
         begin
-          yield(conn, "BEGIN IMMEDIATE")
+          yield(conn, sql == "BEGIN" ? "BEGIN IMMEDIATE" : sql)
         rescue Exception
           release_permit if got
           raise
@@ -1514,8 +1539,30 @@ module Db
     end
   end
 
+  # Not `BEGIN` alone: `raw_connection.transaction(:immediate)` writes its mode out, and let go of the permit with SQLite's
+  # lock in hand. `flock` gives up the GVL, so a thread that waits in SQLite's own C handler then kept it from committing.
+  def self.opens_write_txn?(sql)
+    # Bytes, and the first alone: a write may hold invalid UTF-8, and be long.
+    sql == "BEGIN" || sql.byteslice(0, 64).b.match?(/\A\s*BEGIN\s+(?:IMMEDIATE|EXCLUSIVE)\b/i)
+  end
+
+  # For SQL that went past `write`: a COMMIT the app hands to `raw_connection.execute`.
+  def self.release_ended_txn(conn)
+    return if conn.closed? || conn.transaction_active?
+    release_permit if permit_owned?
+    release_txn_pin_if_idle(conn)
+  end
+
+  ATTACH_SQL_RE = /\A(?:[ \t\r\n\f\v]|--[^\n]*\n|\/\*.*?\*\/)*ATTACH\b/imn
+
   def self.run_exec(conn, sql)
     conn.execute(sql)
+    b0 = sql.getbyte(0)
+    if b0 && (b0 <= 32 || b0 == 65 || b0 == 97 || b0 == 45 || b0 == 47) && ATTACH_SQL_RE.match?(sql.b)
+      conn.instance_variable_set(:@rh_has_attached_db, true)
+      xreq = conn.instance_variable_get(:@rh_xreq_qcache)
+      xreq.clear if xreq
+    end
   rescue SQLite3::Exception => e
     Db.raise_statement_error(e.message, e.is_a?(SQLite3::BusyException))
   end
@@ -1728,6 +1775,7 @@ module Db
     return if depth > 0
     state = conn.instance_variable_get(:@rh_snapshot)
     conn.instance_variable_set(:@rh_snapshot, nil)
+    conn.instance_variable_set(:@rh_snapshot_tok, nil)
     conn.execute("COMMIT") if state == :open
   end
 
@@ -1736,12 +1784,45 @@ module Db
     return if conn.transaction_active?
     conn.execute("BEGIN")
     conn.instance_variable_set(:@rh_snapshot, :open)
+    tok = (@rh_snapshot_seq = (@rh_snapshot_seq || 0) + 1)
+    conn.instance_variable_set(:@rh_snapshot_tok, tok)
+    if conn.equal?(Fiber[:rh_qcache_xreq_conn])
+      xreq = conn.instance_variable_get(:@rh_xreq_qcache)
+      if !xreq.nil? && !xreq.empty?
+        # SQLite `BEGIN` is deferred and does not acquire a WAL read snapshot
+        # until the first read statement executes (`PRAGMA data_version` alone
+        # does not start a read transaction). Pin the snapshot here so retained
+        # cache hits and later misses in this request see the exact same state.
+        conn.fixed_statement_first_value("SELECT 1 FROM sqlite_master LIMIT 1")
+        dv = conn.fixed_statement_first_value("PRAGMA data_version")
+        wgen = write_generation
+        lwgen = conn.instance_variable_get(:@rh_local_write_gen).to_i
+        if conn.instance_variable_get(:@rh_xreq_dv) != dv ||
+           conn.instance_variable_get(:@rh_xreq_wgen) != wgen ||
+           conn.instance_variable_get(:@rh_xreq_local_wgen) != lwgen
+          xreq.clear
+          xrows = conn.instance_variable_get(:@rh_xreq_rows)
+          xrows[0] = 0 unless xrows.nil?
+          xbytes = conn.instance_variable_get(:@rh_xreq_bytes)
+          xbytes[0] = 0 unless xbytes.nil?
+          conn.instance_variable_set(:@rh_xreq_dv, dv)
+          conn.instance_variable_set(:@rh_xreq_wgen, wgen)
+          conn.instance_variable_set(:@rh_xreq_local_wgen, lwgen)
+          holder = Fiber[:rh_qcache]
+          holder[1] = Object.new unless holder.nil?
+          @qc_write_epoch = Object.new
+          Fiber[:rh_qcache_xreq_new] = nil
+          Fiber[:rh_qcache_xreq_seen] = nil
+        end
+      end
+    end
   end
 
   def self.end_snapshot(conn)
     return unless conn.instance_variable_get(:@rh_snapshot) == :open
     conn.execute("COMMIT")
     conn.instance_variable_set(:@rh_snapshot, :wanted)
+    conn.instance_variable_set(:@rh_snapshot_tok, nil)
   end
 
   # ── Checkpoints off the request path ──
@@ -1993,23 +2074,282 @@ module Db
   # consumer wanting more rows promotes to a real re-executed
   # statement (rare). Enabled per-request by the dispatch; nil ⇒ off
   # (tests, scripts) with a single fiber-storage read of overhead.
-  QC_CAPTURE_ROWS = 1_024
-  QC_MAX_ENTRIES = 128
-  QC_MAX_CACHED_ROWS = 8_192
-  QC_MAX_ENTRY_BYTES = 262_144
-  QC_MAX_TOTAL_BYTES = 2 * 1024 * 1024
+  QC_CAPTURE_ROWS = 256
+  _rh_qc_entries_env = ENV["ROUNDHOUSE_QC_MAX_ENTRIES"].to_i
+  QC_MAX_ENTRIES = _rh_qc_entries_env > 0 ? _rh_qc_entries_env : 1_024
+  _rh_qc_rows_env = ENV["ROUNDHOUSE_QC_MAX_ROWS"].to_i
+  QC_MAX_CACHED_ROWS = _rh_qc_rows_env > 0 ? _rh_qc_rows_env : 32_768
+  QC_MAX_ENTRY_BYTES = 4 * 1024 * 1024
+  _rh_qc_bytes_env = ENV["ROUNDHOUSE_XREQ_QC_MAX_BYTES"].to_i
+  QC_MAX_TOTAL_BYTES = _rh_qc_bytes_env > 0 ? _rh_qc_bytes_env : (32 * 1024 * 1024)
+  XREQ_QC_MAX_TOTAL_SQL_BYTES = 16_384
+  XREQ_QC_MAX_TAIL_SQL_BYTES = 16_384
+  # Reject non-deterministic SQL functions unconditionally; SQLite date/time
+  # calls are validated by a strict positive allowlist (`xreq_deterministic_datetime_calls?`)
+  # so only proven-deterministic column expressions (e.g. `date(created_at, '-10800 seconds')`,
+  # `strftime('%H', created_at, '-10800 seconds')`) remain eligible for cross-request caching.
+  XREQ_NON_DETERMINISTIC_RE = /\b(?:CURRENT_TIME(?:STAMP)?|CURRENT_DATE|RANDOM|RANDOMBLOB|CHANGES|LAST_INSERT_ROWID|TOTAL_CHANGES|SQLITE_VERSION)\b/i.freeze
+  XREQ_DATETIME_CALL_RE = /\b(DATETIME|DATE|TIME|JULIANDAY|STRFTIME|UNIXEPOCH)\s*\(/i.freeze
+  XREQ_DATETIME_ANY_CALL_RE = /(?:\b|["`\[])(?:DATETIME|DATE|TIME|JULIANDAY|STRFTIME|UNIXEPOCH)(?:\b|["`\]])(?:\s|\/\*.*?\*\/|--[^\n]*\n)*\(/im.freeze
+  XREQ_QUOTED_DATETIME_CALL_RE = /["`\[](?:DATETIME|DATE|TIME|JULIANDAY|STRFTIME|UNIXEPOCH)["`\]](?:\s|\/\*.*?\*\/|--[^\n]*\n)*\(/im.freeze
+  XREQ_SQL_COMMENT_RE = /--|\/\*/.freeze
+  XREQ_SAFE_COL_REF_RE = /\A(?:"[A-Za-z_][A-Za-z0-9_]*"|[A-Za-z_][A-Za-z0-9_]*)(?:\.(?:"[A-Za-z_][A-Za-z0-9_]*"|[A-Za-z_][A-Za-z0-9_]*))?\z/.freeze
+  XREQ_SAFE_STRFTIME_FMT_RE = /\A'[A-Za-z0-9%:_\/T \-+.]*'\z/.freeze
+  XREQ_SAFE_DT_MODIFIER_RE = /\A'(?:[+-]?\d+(?:\.\d+)?\s+(?:years?|months?|days?|hours?|minutes?|seconds?)|start of (?:month|year|day))'\z/i.freeze
+  XREQ_ATTACHED_SCHEMA_RE = /\b(?:FROM|JOIN)\s+(?:["`\[][^"`\]]+["`\]]|\w+)\s*\./i.freeze
+
+  def self.in_read_snapshot?
+    conn = (@pool.nil? && Fiber[:db_handle].nil?) ? nil : current_dbh
+    !conn.nil? && !conn.closed? && conn.instance_variable_get(:@rh_snapshot) == :open
+  end
+
+  def self.read_snapshot_token
+    conn = (@pool.nil? && Fiber[:db_handle].nil?) ? nil : current_dbh
+    return nil if conn.nil? || conn.closed? || !conn.instance_variable_get(:@rh_snapshot).equal?(:open)
+    conn.instance_variable_get(:@rh_snapshot_tok)
+  end
+
+  def self.current_data_version
+    conn = (@pool.nil? && Fiber[:db_handle].nil?) ? nil : current_dbh
+    return nil if conn.nil? || conn.closed?
+    conn.fixed_statement_first_value("PRAGMA data_version")
+  end
+
+  def self.xreq_qcache_enabled?
+    cached = @xreq_qcache_enabled
+    return cached unless cached.nil?
+    path = @path
+    return false if path.nil? || path == ":memory:" || path.start_with?("file:")
+    env_flag = ENV["ROUNDHOUSE_XREQ_QCACHE"]
+    if env_flag && !env_flag.empty?
+      v = env_flag.strip.downcase
+      enabled = v != "0" && v != "false" && v != "off"
+    else
+      enabled = !(defined?(Rails) && Rails.respond_to?(:env_name) && Rails.env_name.to_s == "test")
+    end
+    if defined?(Rails) && Rails.respond_to?(:env_name) && Rails.env_name.to_s == "production"
+      @xreq_qcache_enabled = enabled
+    end
+    enabled
+  end
+
+  def self.xreq_connection_views_re(conn)
+    return false if conn.nil? || conn.closed?
+    sv = conn.fixed_statement_first_value("PRAGMA schema_version")
+    if conn.instance_variable_get(:@rh_xreq_views_sv) == sv
+      return conn.instance_variable_get(:@rh_xreq_views_re)
+    end
+    rows = conn.execute("SELECT name FROM sqlite_master WHERE type = 'view'")
+    re = if rows.empty?
+      false
+    else
+      alts = []
+      rows.each do |r|
+        raw = r[0].to_s.b
+        alts << Regexp.escape(raw)
+        if raw.include?('"'.b)
+          alts << Regexp.escape(raw.gsub('"'.b, '""'.b))
+        end
+      end
+      Regexp.new("(?<![A-Za-z0-9_])(?:" + alts.join("|") + ")(?![A-Za-z0-9_])".b, Regexp::IGNORECASE).freeze
+    end
+    conn.instance_variable_set(:@rh_xreq_views_sv, sv)
+    conn.instance_variable_set(:@rh_xreq_views_re, re)
+    re
+  end
+
+  def self.xreq_deterministic_datetime_calls?(sql_b)
+    return false if XREQ_SQL_COMMENT_RE.match?(sql_b)
+    return false if XREQ_QUOTED_DATETIME_CALL_RE.match?(sql_b)
+    pos = 0
+    matched = 0
+    while (m = XREQ_DATETIME_CALL_RE.match(sql_b, pos))
+      matched += 1
+      fn = m[1].downcase
+      open_end = m.end(0)
+      close_idx = sql_b.byteindex(")", open_end)
+      return false if close_idx.nil?
+      inner = sql_b.byteslice(open_end, close_idx - open_end)
+      return false if inner.include?("(") || inner.include?(")")
+      args = inner.split(",").map(&:strip)
+      return false if args.empty? || args.any?(&:empty?)
+      if fn == "strftime"
+        return false if args.length < 2
+        return false unless XREQ_SAFE_STRFTIME_FMT_RE.match?(args[0])
+        return false unless XREQ_SAFE_COL_REF_RE.match?(args[1])
+        i = 2
+      else
+        return false unless XREQ_SAFE_COL_REF_RE.match?(args[0])
+        i = 1
+      end
+      while i < args.length
+        return false unless XREQ_SAFE_DT_MODIFIER_RE.match?(args[i])
+        i += 1
+      end
+      pos = close_idx + 1
+    end
+    matched > 0
+  end
+
+  def self.xreq_cacheable_sql?(sql, conn = nil, views_re = nil)
+    sz = sql.bytesize
+    return false if sz > XREQ_QC_MAX_TOTAL_SQL_BYTES
+    sql_b = sql.b
+    return false unless sql.start_with?("SELECT ") || sql.start_with?("WITH ") || STMT_CACHE_SELECT_RE.match?(sql_b)
+    from_idx = sql.byteindex(" FROM ")
+    tail = from_idx ? (sz - from_idx) : sz
+    return false if tail > XREQ_QC_MAX_TAIL_SQL_BYTES
+    return false if defined?(SqlFunctions)
+    return false if XREQ_NON_DETERMINISTIC_RE.match?(sql_b)
+    return false if XREQ_DATETIME_ANY_CALL_RE.match?(sql_b) && !xreq_deterministic_datetime_calls?(sql_b)
+    return false if XREQ_ATTACHED_SCHEMA_RE.match?(sql_b)
+    if views_re.nil? && !conn.nil?
+      views_re = xreq_connection_views_re(conn)
+    end
+    if views_re
+      return false if views_re.match?(sql_b)
+    end
+    true
+  end
+
+  def self.clear_xreq_qcache!
+    @xreq_qcache_enabled = nil
+    conn = (@pool.nil? && Fiber[:db_handle].nil?) ? nil : current_dbh
+    if conn && !conn.closed?
+      xreq = conn.instance_variable_get(:@rh_xreq_qcache)
+      xreq.clear unless xreq.nil?
+      xrows = conn.instance_variable_get(:@rh_xreq_rows)
+      xrows[0] = 0 unless xrows.nil?
+      xbytes = conn.instance_variable_get(:@rh_xreq_bytes)
+      xbytes[0] = 0 unless xbytes.nil?
+      conn.instance_variable_set(:@rh_local_write_gen, conn.instance_variable_get(:@rh_local_write_gen).to_i + 1)
+    end
+    @write_generation = write_generation + 1
+    Fiber[:__rh_peer_batches] = nil
+    Fiber[:__rh_peer_shared_batches] = nil
+    Fiber[:__rh_peer_map] = nil
+    Fiber[:__rh_assoc_cache] = nil
+    nil
+  end
 
   def self.query_cache_begin
     # The partial replays stay registered: `uncached` and `exec_params`
     # turn the cache back on inside the same request, and a later write
     # must still reach them. A lease's end drops an abandoned request's
     # (`release_open_statements`).
+    # Materialize lazily on the first query (`own_qcache`) so 0-query
+    # requests (e.g. health checks) execute zero SQLite pragmas and
+    # allocate zero cache/generation objects. Store state in a shared
+    # mutable Array holder `[cache_or_lazy, gen, rows_box, bytes_box]` so
+    # child fibers/threads created before materialization still invalidate
+    # the parent's cache on write.
     Fiber[:rh_qcache_owner] = Fiber.current
-    Fiber[:rh_qcache] = {}
-    # Shared, not an integer in the slot: a child thread copies the slot, and its write must reach this fiber's captures.
-    Fiber[:rh_qc_gen] = [Object.new]
-    Fiber[:rh_qc_rows] = [0]
-    Fiber[:rh_qc_bytes] = [0]
+    Fiber[:rh_qcache] = [:lazy, nil, nil, nil]
+    Fiber[:rh_qcache_xreq_conn] = nil
+    Fiber[:rh_qcache_xreq_new] = nil
+    Fiber[:rh_qcache_xreq_seen] = nil
+    nil
+  end
+
+  def self.materialize_qcache(holder)
+    conn = if !defined?(SqlFunctions) && xreq_qcache_enabled? && @query_log.nil? && (!@pool.nil? || !Fiber[:db_handle].nil?)
+      current_dbh
+    end
+    if !conn.nil? && !conn.closed? && !(conn.transaction_active? && conn.instance_variable_get(:@rh_snapshot) != :open) && !conn.instance_variable_get(:@rh_has_attached_db)
+      xreq = conn.instance_variable_get(:@rh_xreq_qcache)
+      if xreq.nil? && conn.execute("PRAGMA database_list").any? { |r| r[1] != "main" && r[1] != "temp" }
+        conn.instance_variable_set(:@rh_has_attached_db, true)
+      else
+        # If a read snapshot is wanted for this request, open and pin it once
+        # right here before checking `PRAGMA data_version` so the immediately
+        # following `begin_snapshot` is a no-op instead of running a second
+        # `PRAGMA data_version` on every warm GET request.
+        if conn.instance_variable_get(:@rh_snapshot) == :wanted && !conn.transaction_active?
+          conn.execute("BEGIN")
+          conn.instance_variable_set(:@rh_snapshot, :open)
+          tok = (@rh_snapshot_seq = (@rh_snapshot_seq || 0) + 1)
+          conn.instance_variable_set(:@rh_snapshot_tok, tok)
+          conn.fixed_statement_first_value("SELECT 1 FROM sqlite_master LIMIT 1")
+        end
+        dv = conn.fixed_statement_first_value("PRAGMA data_version")
+        wgen = write_generation
+        lwgen = conn.instance_variable_get(:@rh_local_write_gen).to_i
+        if xreq.nil?
+          xreq = {}
+          xrows = [0]
+          xbytes = [0]
+          conn.instance_variable_set(:@rh_xreq_qcache, xreq)
+          conn.instance_variable_set(:@rh_xreq_rows, xrows)
+          conn.instance_variable_set(:@rh_xreq_bytes, xbytes)
+          conn.instance_variable_set(:@rh_xreq_dv, dv)
+          conn.instance_variable_set(:@rh_xreq_wgen, wgen)
+          conn.instance_variable_set(:@rh_xreq_local_wgen, lwgen)
+        else
+          xrows = conn.instance_variable_get(:@rh_xreq_rows)
+          xbytes = conn.instance_variable_get(:@rh_xreq_bytes)
+          if conn.instance_variable_get(:@rh_xreq_dv) != dv ||
+             conn.instance_variable_get(:@rh_xreq_wgen) != wgen ||
+             conn.instance_variable_get(:@rh_xreq_local_wgen) != lwgen
+            xreq.clear
+            xrows[0] = 0
+            xbytes[0] = 0
+            conn.instance_variable_set(:@rh_xreq_dv, dv)
+            conn.instance_variable_set(:@rh_xreq_wgen, wgen)
+            conn.instance_variable_set(:@rh_xreq_local_wgen, lwgen)
+          end
+        end
+        holder[0] = xreq
+        holder[1] = Object.new
+        holder[2] = xrows
+        holder[3] = xbytes
+        Fiber[:rh_qcache_xreq_conn] = conn
+        Fiber[:rh_qcache_xreq_new] = nil
+        Fiber[:rh_qcache_xreq_seen] = nil
+        return xreq
+      end
+    end
+    qcache = {}
+    holder[0] = qcache
+    # Shared via holder: a child thread copies the holder reference, so its write reaches this fiber's cache and captures.
+    holder[1] = Object.new
+    holder[2] = [0]
+    holder[3] = [0]
+    Fiber[:rh_qcache_xreq_conn] = nil
+    Fiber[:rh_qcache_xreq_new] = nil
+    Fiber[:rh_qcache_xreq_seen] = nil
+    qcache
+  end
+
+  def self.xreq_lookup(qcache, conn, key)
+    hit = qcache[key]
+    return nil if hit.nil?
+    return hit unless conn.equal?(Fiber[:rh_qcache_xreq_conn])
+    return hit if conn.instance_variable_get(:@rh_snapshot) == :open
+    seen = Fiber[:rh_qcache_xreq_seen]
+    return hit if !seen.nil? && seen.key?(key)
+    dv = conn.fixed_statement_first_value("PRAGMA data_version")
+    wgen = write_generation
+    lwgen = conn.instance_variable_get(:@rh_local_write_gen).to_i
+    if conn.instance_variable_get(:@rh_xreq_dv) != dv ||
+       conn.instance_variable_get(:@rh_xreq_wgen) != wgen ||
+       conn.instance_variable_get(:@rh_xreq_local_wgen) != lwgen
+      qcache.clear
+      xrows = conn.instance_variable_get(:@rh_xreq_rows)
+      xrows[0] = 0 unless xrows.nil?
+      xbytes = conn.instance_variable_get(:@rh_xreq_bytes)
+      xbytes[0] = 0 unless xbytes.nil?
+      conn.instance_variable_set(:@rh_xreq_dv, dv)
+      conn.instance_variable_set(:@rh_xreq_wgen, wgen)
+      conn.instance_variable_set(:@rh_xreq_local_wgen, lwgen)
+      holder = Fiber[:rh_qcache]
+      holder[1] = Object.new unless holder.nil?
+      @qc_write_epoch = Object.new
+      Fiber[:rh_qcache_xreq_new] = nil
+      Fiber[:rh_qcache_xreq_seen] = nil
+      return nil
+    end
+    (seen || (Fiber[:rh_qcache_xreq_seen] = {}))[key] = true
+    hit
   end
 
   # This fiber's query cache, or nil. Fiber storage is copied into a
@@ -2021,9 +2361,10 @@ module Db
   # A write is not asked who owns the cache: whoever copied the slot
   # still empties it (`write`), as before.
   def self.own_qcache
-    qcache = Fiber[:rh_qcache]
-    return nil if qcache.nil? || !Fiber[:rh_qcache_owner].equal?(Fiber.current)
-    qcache
+    holder = Fiber[:rh_qcache]
+    return nil if holder.nil? || !Fiber[:rh_qcache_owner].equal?(Fiber.current)
+    qc = holder[0]
+    qc.equal?(:lazy) ? materialize_qcache(holder) : qc
   end
   # Whether a statement's SQL writes, for one prepared rather than run
   # through `Db.write`. The Spinel shim asks SQLite (`sqlite3_stmt_readonly`);
@@ -2081,6 +2422,7 @@ module Db
       Fiber[:rh_exec_changes] = nil
     end
     return nil if !is_write
+    note_data_write(sql)
     partials = own_partials(false)
     if !partials.nil? && !partials.empty?
       # A ROLLBACK runs even when a completion fails, as through `Db.write`.
@@ -2096,29 +2438,87 @@ module Db
   def self.query_cache_end
     complete_partial_replays
   ensure
+    conn = Fiber[:rh_qcache_xreq_conn]
+    holder = Fiber[:rh_qcache]
+    qcache = holder.nil? ? nil : holder[0]
+    if !conn.nil? && !qcache.nil? && !qcache.equal?(:lazy) && !conn.closed? && qcache.equal?(conn.instance_variable_get(:@rh_xreq_qcache))
+      xrows = conn.instance_variable_get(:@rh_xreq_rows)
+      xbytes = conn.instance_variable_get(:@rh_xreq_bytes)
+      if conn.transaction_active? && conn.instance_variable_get(:@rh_snapshot) != :open
+        qcache.clear
+        xrows[0] = 0 unless xrows.nil?
+        xbytes[0] = 0 unless xbytes.nil?
+      elsif (added = Fiber[:rh_qcache_xreq_new])
+        views_re = xreq_connection_views_re(conn)
+        i = 0
+        n = added.length
+        while i < n
+          sql = added[i]
+          hit = qcache[sql]
+          if !hit.nil? && (!hit[:eof] || hit[:rows].nil? || hit[:rows].length > QC_CAPTURE_ROWS || !xreq_cacheable_sql?(sql, nil, views_re))
+            qcache.delete(sql)
+            if xrows && hit[:rows]
+              r = xrows[0] - hit[:rows].length
+              xrows[0] = r > 0 ? r : 0
+            end
+            if xbytes
+              b = xbytes[0] - hit[:bytes].to_i
+              xbytes[0] = b > 0 ? b : 0
+            end
+          end
+          i += 1
+        end
+      end
+    end
     # Off even when a completion raised, as the Spinel shim's `qc_end`.
     Fiber[:rh_qcache] = nil
-    Fiber[:rh_qc_gen] = nil
-    Fiber[:rh_qc_rows] = nil
-    Fiber[:rh_qc_bytes] = nil
+    Fiber[:rh_qcache_xreq_conn] = nil
+    Fiber[:rh_qcache_xreq_new] = nil
+    Fiber[:rh_qcache_xreq_seen] = nil
+    Fiber[:__rh_peer_batches] = nil
+    Fiber[:__rh_peer_shared_batches] = nil
+    Fiber[:__rh_peer_pins] = nil
+    Fiber[:__rh_assoc_cache] = nil
   end
 
   def self.qc_generation
-    gen = Fiber[:rh_qc_gen]
-    gen.nil? ? nil : gen[0]
+    holder = Fiber[:rh_qcache]
+    holder.nil? ? nil : holder[1]
   end
 
   # The slots, not `own_qcache`: a write by a fiber or thread the request started must reach the request's cache too.
   def self.empty_query_cache
-    gen = Fiber[:rh_qc_gen]
-    # A new object, not a count: two threads adding to one count can lose a write.
-    gen[0] = Object.new unless gen.nil?
-    qcache = Fiber[:rh_qcache]
-    qcache.clear unless qcache.nil?
-    qc_rows = Fiber[:rh_qc_rows]
-    qc_rows[0] = 0 unless qc_rows.nil?
-    qc_bytes = Fiber[:rh_qc_bytes]
-    qc_bytes[0] = 0 unless qc_bytes.nil?
+    @qc_write_epoch = Object.new
+    holder = Fiber[:rh_qcache]
+    qcache = nil
+    if !holder.nil?
+      # A new object, not a count: two threads adding to one count can lose a write.
+      holder[1] = Object.new
+      qcache = holder[0]
+      qcache.clear unless qcache.nil? || qcache.equal?(:lazy)
+      qc_rows = holder[2]
+      qc_rows[0] = 0 unless qc_rows.nil?
+      qc_bytes = holder[3]
+      qc_bytes[0] = 0 unless qc_bytes.nil?
+    end
+    Fiber[:rh_qcache_xreq_new] = nil
+    Fiber[:rh_qcache_xreq_seen] = nil
+    Fiber[:__rh_peer_batches] = nil
+    Fiber[:__rh_peer_shared_batches] = nil
+    Fiber[:__rh_peer_pins] = nil
+    Fiber[:__rh_assoc_cache] = nil
+    conn = (!@pool.nil? || !Fiber[:db_handle].nil?) ? current_dbh : nil
+    if conn && !conn.closed?
+      xreq = conn.instance_variable_get(:@rh_xreq_qcache)
+      if !xreq.nil?
+        xreq.clear unless xreq.equal?(qcache)
+        xrows = conn.instance_variable_get(:@rh_xreq_rows)
+        xrows[0] = 0 unless xrows.nil?
+        xbytes = conn.instance_variable_get(:@rh_xreq_bytes)
+        xbytes[0] = 0 unless xbytes.nil?
+      end
+      conn.instance_variable_set(:@rh_local_write_gen, conn.instance_variable_get(:@rh_local_write_gen).to_i + 1)
+    end
   end
 
   # A replay handle over a cached result. One whose result is partial (the
@@ -2248,7 +2648,8 @@ module Db
 
   # Is the replay cache on for this fiber? (`ActiveRecord::Base.uncached`)
   def self.query_cache_enabled?
-    !own_qcache.nil?
+    qcache = Fiber[:rh_qcache]
+    !qcache.nil? && Fiber[:rh_qcache_owner].equal?(Fiber.current)
   end
 
   # Statement identity => owning handle, on the leased connection. This
@@ -2305,7 +2706,9 @@ module Db
     # wrong result.)
     parameterized = sql.include?("?")
     qcache = own_qcache
-    if !qcache.nil? && !parameterized && (hit = qcache[sql])
+    conn = current_dbh
+    begin_snapshot(conn)
+    if !qcache.nil? && !parameterized && (hit = xreq_lookup(qcache, conn, sql))
       # A replay is not a round trip, and `capture_sql` does not count
       # it — the same rule as Rails' SQLCounter, which skips CACHE
       # events, and as the spinel lane's `Db.prepare`.
@@ -2316,8 +2719,6 @@ module Db
     end
     @query_log.push(LOGGED_TRANSACTION_SQL.fetch(sql, sql)) unless @query_log.nil?
     t0 = sql_instrumenting? ? Process.clock_gettime(Process::CLOCK_MONOTONIC, :nanosecond) : nil
-    conn  = current_dbh
-    begin_snapshot(conn)
     cache = conn.instance_variable_get(:@rh_stmt_cache)
     if cache.nil?
       cache = {}
@@ -2423,7 +2824,7 @@ module Db
     handle = StmtHandle.new(stmt, cached, open, sql)
     handle.sql_spent = Process.clock_gettime(Process::CLOCK_MONOTONIC, :nanosecond) - t0 if t0
     open[stmt] = handle
-    handle.capture = { rows: [], names: stmt.columns, types: (stmt.respond_to?(:types) ? stmt.types : nil), eof: false, sql: sql, gen: qc_generation, bytes: 0 } if !qcache.nil? && !parameterized
+    handle.capture = { rows: [], names: stmt.columns, types: (stmt.respond_to?(:types) ? stmt.types : nil), eof: false, sql: sql, gen: qc_generation, epoch: @qc_write_epoch, bytes: 0 } if !qcache.nil? && !parameterized
     handle
   end
 
@@ -2440,9 +2841,12 @@ module Db
     sql = binds[0].to_s
     key = binds[1].to_s
     return prepare_plain(key) if binds.length <= 2
-    qcache = (@secondary_pools.empty? || _active_secondary_pool(sql).nil?) ? own_qcache : nil
+    primary = @secondary_pools.empty? || _active_secondary_pool(sql).nil?
+    qcache = primary ? own_qcache : nil
+    conn = primary ? current_dbh : nil
+    begin_snapshot(conn) if primary
     cacheable = !qcache.nil? && !key.include?("?")
-    if cacheable && (hit = qcache[key])
+    if cacheable && (hit = xreq_lookup(qcache, conn, key))
       if sql_instrumenting? && ActiveSupport::Notifications.respond_to?(:sql_cached)
         ActiveSupport::Notifications.sql_cached(key)
       end
@@ -2458,7 +2862,7 @@ module Db
       end
       i += 2
     end
-    handle.capture = { rows: [], names: handle.stmt.columns, types: (handle.stmt.respond_to?(:types) ? handle.stmt.types : nil), eof: false, sql: key, gen: qc_generation, bytes: 0 } if cacheable
+    handle.capture = { rows: [], names: handle.stmt.columns, types: (handle.stmt.respond_to?(:types) ? handle.stmt.types : nil), eof: false, sql: key, gen: qc_generation, epoch: @qc_write_epoch, bytes: 0 } if cacheable
     handle
   end
 
@@ -2471,8 +2875,10 @@ module Db
     end
     check_writable!(sql)
     qcache = own_qcache
+    conn = current_dbh
+    begin_snapshot(conn)
     parameterized = sql.include?("?")
-    if !qcache.nil? && !parameterized && (hit = qcache[sql])
+    if !qcache.nil? && !parameterized && (hit = xreq_lookup(qcache, conn, sql))
       if sql_instrumenting? && ActiveSupport::Notifications.respond_to?(:sql_cached)
         ActiveSupport::Notifications.sql_cached(sql)
       end
@@ -2480,8 +2886,6 @@ module Db
     end
     @query_log.push(LOGGED_TRANSACTION_SQL.fetch(sql, sql)) unless @query_log.nil?
     t0 = sql_instrumenting? ? Process.clock_gettime(Process::CLOCK_MONOTONIC, :nanosecond) : nil
-    conn = current_dbh
-    begin_snapshot(conn)
     begin
       stmt = conn.prepare(sql)
     rescue StandardError
@@ -2500,7 +2904,7 @@ module Db
   def self.statement_handle(open, stmt, sql, cached, capture_rows)
     handle = StmtHandle.new(stmt, cached, open, sql)
     open[stmt] = handle
-    handle.capture = { rows: [], names: stmt.columns, types: (stmt.respond_to?(:types) ? stmt.types : nil), eof: false, sql: sql, gen: qc_generation, bytes: 0 } if capture_rows
+    handle.capture = { rows: [], names: stmt.columns, types: (stmt.respond_to?(:types) ? stmt.types : nil), eof: false, sql: sql, gen: qc_generation, epoch: @qc_write_epoch, bytes: 0 } if capture_rows
     handle
   end
 
@@ -2631,6 +3035,7 @@ module Db
       # early) — promote to a real transient statement, fast-forwarded
       # past the rows already replayed.
       conn = current_dbh
+      begin_snapshot(conn)
       stmt = conn.prepare(entry.sql)
       entry.stmt = stmt
       entry.replay = nil
@@ -2912,28 +3317,64 @@ module Db
       flush_statement_timing(entry)
       if (c = entry.capture)
         qcache = own_qcache
+        # Single-row queries (`LIMIT 1` or non-grouped `SELECT COUNT(...)`)
+        # normally stop after reading their sole row without a second `step` to
+        # reach `SQLITE_DONE`. Probe once while the cursor is still positioned
+        # so completed single-row captures record `eof: true` and survive
+        # cross-request query-cache pruning.
+        if !qcache.nil? && !c[:eof] && !entry.stale && !entry.stmt.closed? &&
+           !c[:rows].nil? && c[:rows].length == 1
+          csql = c[:sql]
+          if csql.end_with?(" LIMIT 1") ||
+             (csql.start_with?("SELECT COUNT(") && !csql.include?(" GROUP BY ") && !csql.include?(" UNION "))
+            begin
+              c[:eof] = true if entry.stmt.step.nil?
+            rescue StandardError
+              # Leave eof false on any SQLite error; release_statement will reset/close.
+            end
+          end
+        end
         # A capture a write crossed holds rows from both sides of it;
         # Rails' cache never sees those (the write empties it after the
         # read), so it is not published.
-        if !qcache.nil? && !qcache.key?(c[:sql]) && c[:gen].equal?(qc_generation)
+        if !qcache.nil? && !qcache.key?(c[:sql]) && c[:gen].equal?(qc_generation) && c[:epoch].equal?(@qc_write_epoch)
           c_rows = c[:rows].length
           c_bytes = c[:bytes].to_i
-          qc_rows = Fiber[:rh_qc_rows]
-          qc_bytes = Fiber[:rh_qc_bytes]
-          total_rows = qc_rows ? qc_rows[0] : 0
-          total_bytes = qc_bytes ? qc_bytes[0] : 0
-          while !qcache.empty? && (qcache.size >= QC_MAX_ENTRIES || total_rows + c_rows > QC_MAX_CACHED_ROWS || total_bytes + c_bytes > QC_MAX_TOTAL_BYTES)
-            _, evicted = qcache.shift
-            if evicted
-              total_rows -= evicted[:rows].length if evicted[:rows]
-              total_bytes -= evicted[:bytes].to_i
+          if c_rows <= QC_MAX_CACHED_ROWS && c_bytes <= QC_MAX_TOTAL_BYTES
+            holder = Fiber[:rh_qcache]
+            qc_rows = holder.nil? ? nil : holder[2]
+            qc_bytes = holder.nil? ? nil : holder[3]
+            total_rows = qc_rows ? qc_rows[0] : 0
+            total_bytes = qc_bytes ? qc_bytes[0] : 0
+            while !qcache.empty? && (qcache.size >= QC_MAX_ENTRIES || total_rows + c_rows > QC_MAX_CACHED_ROWS || total_bytes + c_bytes > QC_MAX_TOTAL_BYTES)
+              _, evicted = qcache.shift
+              if evicted
+                total_rows -= evicted[:rows].length if evicted[:rows]
+                total_bytes -= evicted[:bytes].to_i
+              end
+              total_rows = 0 if total_rows < 0
+              total_bytes = 0 if total_bytes < 0
             end
-            total_rows = 0 if total_rows < 0
-            total_bytes = 0 if total_bytes < 0
+            sql_key = c[:sql]
+            unless sql_key.frozen?
+              sql_key = sql_key.dup.freeze
+              c[:sql] = sql_key
+            end
+            qcache[sql_key] = c
+            qc_rows[0] = total_rows + c_rows if qc_rows
+            qc_bytes[0] = total_bytes + c_bytes if qc_bytes
+            if (xconn = Fiber[:rh_qcache_xreq_conn])
+              added = Fiber[:rh_qcache_xreq_new]
+              if added.nil?
+                Fiber[:rh_qcache_xreq_new] = [sql_key]
+              else
+                added << sql_key
+              end
+              if xconn.instance_variable_get(:@rh_snapshot) != :open
+                (Fiber[:rh_qcache_xreq_seen] ||= {})[sql_key] = true
+              end
+            end
           end
-          qcache[c[:sql]] = c
-          qc_rows[0] = total_rows + c_rows if qc_rows
-          qc_bytes[0] = total_bytes + c_bytes if qc_bytes
         end
       end
     ensure
@@ -3592,6 +4033,16 @@ module SQLite3
       super
     end
 
+    def fixed_statement_first_value(sql)
+      stmt = fixed_statement(sql)
+      begin
+        row = stmt.step
+      ensure
+        stmt.reset!
+      end
+      row.nil? ? nil : row[0]
+    end
+
     private
 
     def fixed_statement(sql)
@@ -3602,16 +4053,6 @@ module SQLite3
         cache[sql] = stmt
       end
       stmt
-    end
-
-    def fixed_statement_first_value(sql)
-      stmt = fixed_statement(sql)
-      begin
-        row = stmt.step
-      ensure
-        stmt.reset!
-      end
-      row.nil? ? nil : row[0]
     end
   end
 end

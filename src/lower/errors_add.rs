@@ -50,6 +50,10 @@ pub fn apply_errors_add_lowering(app: &mut App) -> Vec<Diagnostic> {
     super::for_each_owned_hook_body(app, &mut |owner, body| {
         rewrite_errors_add(body, &data.at(owner), &mut diags, cruby_runtime)
     });
+    let mut in_tests = Vec::new();
+    super::for_each_test_body(app, &mut |body| rewrite_errors_add(body, &data.at(None), &mut in_tests, cruby_runtime));
+    // A test's own call refuses no app.
+    diags.extend(in_tests.into_iter().map(|d| Diagnostic { severity: crate::diagnostic::Severity::Warning, ..d }));
     if data.used.get() {
         app.library_classes.push(error_tables_class(&data));
     }
@@ -62,9 +66,8 @@ pub fn apply_errors_add_lowering(app: &mut App) -> Vec<Diagnostic> {
 /// `Hash[String, String]` (empty for a model with none).
 fn error_tables_class(data: &LabelData) -> crate::dialect::LibraryClass {
     crate::dialect::LibraryClass {
-        methods: vec![table_method("names", &data.names), table_method("overrides", &data.overrides)],
         ..crate::dialect::LibraryClass::new(crate::ident::ClassId(Symbol::from("ErrorTables")))
-    }
+    }.with_methods(vec![table_method("names", &data.names), table_method("overrides", &data.overrides)])
 }
 
 /// `def self.<name>(class_name)`: `if class_name == "<Model>" then {…}
