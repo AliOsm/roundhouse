@@ -41,8 +41,17 @@ pub(super) fn rewrite_broadcast_to_in_place(
     expr: &mut Expr,
     module_name: Option<&str>,
     partials: &super::PartialMap,
+    suppressed: &[crate::ident::ClassId],
 ) -> bool {
-    super::util::map_expr_mut(expr, &|e| try_rewrite(e, module_name, partials))
+    super::util::map_expr_mut(expr, &|e| {
+        let call = try_rewrite(e, module_name, partials)?;
+        let ExprNode::Send { recv: Some(record), .. } = &*e.node else { return Some(call) };
+        let class = match record.ty.as_ref().map(Ty::peel_nilable) {
+            Some(Ty::Class { id, .. }) => id.clone(),
+            _ => crate::ident::ClassId(Symbol::from(crate::naming::camelize(&record_singular(record)?))),
+        };
+        Some(crate::lower::broadcast_calls::suppress::unless_suppressed(call, &class, suppressed, false, Some(record)))
+    })
 }
 
 fn try_rewrite(

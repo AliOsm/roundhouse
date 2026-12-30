@@ -671,6 +671,18 @@ mod block_arg_conditional_contract;
 mod active_model_conversion_contract;
 #[path = "emit_and_run/active_model_conversion.rs"]
 mod active_model_conversion;
+#[path = "support/named_segments.rs"]
+mod named_segments_contract;
+#[path = "emit_and_run/named_segments.rs"]
+mod named_segments;
+#[path = "support/turbo_native.rs"]
+mod turbo_native_contract;
+#[path = "emit_and_run/turbo_native.rs"]
+mod turbo_native;
+#[path = "support/turbo_suppress.rs"]
+mod turbo_suppress_contract;
+#[path = "emit_and_run/turbo_suppress.rs"]
+mod turbo_suppress;
 #[path = "support/turbo_sender.rs"]
 mod turbo_sender_contract;
 #[path = "emit_and_run/turbo_broadcastable.rs"]

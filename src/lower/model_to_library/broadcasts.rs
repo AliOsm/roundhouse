@@ -22,6 +22,7 @@ use crate::lower::view_to_library::PartialStems;
 use crate::span::Span;
 
 use super::markers::fold_into_or_push;
+use crate::lower::broadcast_calls::suppress::unless_suppressed;
 use super::{lit_sym, nil_lit, self_ref, var_ref};
 
 pub(super) fn push_broadcasts_methods(
@@ -84,6 +85,8 @@ pub(super) fn push_broadcasts_methods(
         create_call.inherit_span(expr.span);
         update_call.inherit_span(expr.span);
         destroy_call.inherit_span(expr.span);
+        let [create_call, update_call, destroy_call] = [create_call, update_call, destroy_call]
+            .map(|call| unless_suppressed(call, &model.name, &model.suppressed_broadcasts, !model.sti_subclass_names.is_empty(), None));
 
         fold_into_or_push(methods, model, "after_create_commit", guarded(create_call, guard.as_ref()));
         fold_into_or_push(methods, model, "after_update_commit", guarded(update_call, guard.as_ref()));
@@ -592,6 +595,7 @@ fn try_rewrite_call(expr: &Expr, model: &Model, stems: &PartialStems) -> Option<
         Some(views_call)
     };
     let broadcast_call = broadcasts_call(action, stream_arg, target_str, html);
+    let broadcast_call = unless_suppressed(broadcast_call, target_class, &model.suppressed_broadcasts, false, Some(&var_ref(parent_sym.clone())));
 
     Some(Expr::new(
         Span::synthetic(),
@@ -694,6 +698,7 @@ fn rewrite_self_broadcast(
         )),
     };
     let call = broadcasts_call(action, stream, target, html);
+    let call = unless_suppressed(call, &model.name, &model.suppressed_broadcasts, !model.sti_subclass_names.is_empty(), None);
 
     // A record streamable is read through an association, so bind it
     // once and skip the broadcast when it is missing — same guard the
