@@ -43,11 +43,23 @@ fn a_subclass_redeclaring_an_association_as_optional_runs() {
     assert!(run.stdout.contains("probe passed"), "{}", run.stdout);
 }
 
-/// Without `optional: true` the subclass has a check of its own; with another key or class, written or Rails' default
-/// for the name, it is another association; and the model's counter cache is not the subclass's.
+/// Without `optional: true` the subclass has a check of its own.
+#[test]
+fn a_subclass_redeclaring_an_association_as_required_checks_it() {
+    let run = app("class DateItem < Item\n  belongs_to :user, class_name: \"Ticket\", optional: false\nend\n").run_ruby(
+        "ticket = Ticket.create!(name: \"t\")\n\
+         puts [DateItem, Item].map { |item| item.new(ticket: ticket).tap(&:valid?).errors.full_messages }.inspect\n\
+         puts DateItem.new(ticket: ticket, user: ticket).valid?\n",
+    );
+    run.assert_passes();
+    assert!(run.stdout.contains("[[\"User must exist\"], []]\ntrue"), "{}", run.stdout);
+}
+
+/// With another key or class, written or Rails' default for the name, it is another association; and the model's counter
+/// cache is not the subclass's.
 #[test]
 fn a_redeclaration_that_changes_something_is_reported() {
-    for line in ["belongs_to :user, class_name: \"Ticket\"", "belongs_to :ticket, foreign_key: :user_id, optional: true", "belongs_to :other, class_name: \"Ticket\", optional: true",
+    for line in ["belongs_to :ticket, foreign_key: :user_id, optional: true", "belongs_to :other, class_name: \"Ticket\", optional: true",
         "belongs_to :user, optional: true", "belongs_to :holder, class_name: \"Ticket\", optional: true", "belongs_to :counted, class_name: \"Ticket\", optional: true"] {
         let errors = app(&format!("class DateItem < Item\n  {line}\nend\n")).check_errors();
         assert!(errors.iter().any(|e| e.contains("a subclass of a model")), "{line}: {errors:#?}");
