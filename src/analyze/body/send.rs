@@ -180,6 +180,31 @@ impl<'a> BodyTyper<'a> {
         })
     }
 
+    /// `Book.find(params[:ids])` where the call made on it is a list's and no record's: the request sent a list.
+    pub(super) fn found_by_a_sent_list(&self, found: &crate::expr::Expr, asked: &Symbol, ctx: &Ctx) -> Option<Ty> {
+        let ExprNode::Send { recv, method, args, block: None, .. } = &*found.node else { return None };
+        let (Some(Ty::Class { id, .. }), [key]) = (found.ty.as_ref(), args.as_slice()) else { return None };
+        if recv.is_none() && !(ctx.class_side && matches!(ctx.self_ty.as_ref(), Some(Ty::Class { id: own, .. }) if own == id)) {
+            return None;
+        }
+        let sent = match key.ty.as_ref()? {
+            Ty::Untyped => true,
+            // `params.require(:ids)`, whose value is a Hash's unless a list was sent.
+            Ty::Class { id, .. } if id.0.as_str() == "ActionController::Parameters" => true,
+            Ty::Var { .. } => true,
+            ty => is_request_row(ty),
+        };
+        let composite = || self.classes().get(id).is_some_and(|cls| matches!(cls.class_methods.get(&Symbol::from("primary_key")).map(unwrap_fn_ret), Some(Ty::Array { .. })));
+        (method.as_str() == "find"
+            && sent
+            && (matches!(asked.as_str(), "each" | "size" | "length") || ENUMERABLE_METHODS.contains(&asked.as_str()))
+            && super::ClassInfo::active_record_class(self.classes(), id)
+            && !super::ClassInfo::source_class_method(self.classes(), id, method)
+            && !self.declares_instance_method(id, asked)
+            && !composite())
+        .then(|| Ty::Array { elem: std::sync::Arc::new(Ty::Class { id: id.clone(), args: vec![].into() }) })
+    }
+
     /// `find([1, 2])` of a model keyed on several columns: the list is one key, not two.
     fn one_composite_key(&self, model: &ClassId, args: &[Expr]) -> bool {
         fn is_key(ty: &Ty) -> bool {
@@ -3037,6 +3062,16 @@ impl<'a> BodyTyper<'a> {
                         elem: std::sync::Arc::new(Ty::Class { id: id.clone(), args: vec![].into() }),
                     };
                 }
+                // `Book.find(ids)`, which `lower::scope_chain` asks of a relation.
+                if array_find(method, call_args, block_ret)
+                    && !self.one_composite_key(id, call_args)
+                    && super::ClassInfo::active_record_class(self.classes(), id)
+                    && !super::ClassInfo::source_class_method(self.classes(), id, method)
+                {
+                    return Ty::Array {
+                        elem: std::sync::Arc::new(Ty::Class { id: id.clone(), args: vec![].into() }),
+                    };
+                }
                 // TLS writers belong to an HTTP instance, unless the app owns a class-side override.
                 if !instance_receiver && matches!(method.as_str(), "verify_mode=" | "verify_hostname=" | "cert_store=")
                 {
@@ -4861,8 +4896,21 @@ pub(crate) fn counted_first_last(method: &Symbol, args: &[crate::expr::Expr]) ->
 }
 
 fn array_find(method: &Symbol, args: &[crate::expr::Expr], block_ret: Option<&Ty>) -> bool {
+    // The name lowering gives one it knows by the type its argument had.
+    if method.as_str() == "find_list" {
+        return true;
+    }
     method.as_str() == "find" && block_ret.is_none() && args.len() == 1
-        && matches!(args[0].ty, Some(Ty::Array { .. }))
+        && args[0].ty.as_ref().is_some_and(lists)
+}
+
+/// An Array, or one that may be nil: `find(nil)` raises, so what is answered is the list's.
+fn lists(ty: &Ty) -> bool {
+    match ty {
+        Ty::Array { .. } => true,
+        Ty::Union { variants } => variants.iter().any(lists) && variants.iter().all(|v| matches!(v, Ty::Nil) || lists(v)),
+        _ => false,
+    }
 }
 
 /// Must match `lower::enumerable_ext::ground_indexed_pluck` — typing a

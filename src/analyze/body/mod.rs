@@ -3592,6 +3592,16 @@ impl<'a> BodyTyper<'a> {
                     }
                     _ => recv_ty,
                 };
+                let recv_ty = match recv.as_mut() {
+                    Some(r) => match self.found_by_a_sent_list(r, method, ctx) {
+                        Some(list) => {
+                            r.ty = Some(list.clone());
+                            Some(list)
+                        }
+                        None => recv_ty,
+                    },
+                    None => recv_ty,
+                };
                 // `t("term.js").to_json`: the Hash a key naming a node of Strings answers, written as JSON, which `lower::i18n_translate` folds to its text.
                 if method.as_str() == "to_json" && args.is_empty() && block.is_none()
                     && let Some(r) = recv.as_mut()

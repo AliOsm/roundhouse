@@ -23140,6 +23140,11 @@ mod job_instance_enqueue;
 mod param_rows_pluck_app;
 #[path = "emit_and_run/param_rows_pluck.rs"]
 mod param_rows_pluck;
+||||||| parent of bd2cedc2467 (Find by a list on the model itself)
+#[path = "support/find_a_list_app.rs"]
+mod find_a_list_app;
+#[path = "emit_and_run/find_a_list.rs"]
+mod find_a_list;
 #[path = "emit_and_run/delegate_missing_to.rs"]
 mod delegate_missing_to;
 #[path = "support/delegate_over_ignored_column_app.rs"]

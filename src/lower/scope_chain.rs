@@ -4337,6 +4337,7 @@ pub fn mentions_model_chain_start(expr: &Expr, models: &HashSet<ClassId>) -> boo
                 || CLASS_ROOT_TERMINALS.contains(&method.as_str())
                 // The condition may name a polymorphic association, which only the rewriter knows.
                 || matches!(method.as_str(), "find_by" | "find_by!") && matches!(args.as_slice(), [a] if matches!(&*a.node, ExprNode::Hash { .. }))
+                || finds_a_list(e).is_some()
                 || counted_terminal(method, args, block.as_ref()).is_some())
                 && const_model(r, models).is_some()
             {
@@ -4434,6 +4435,7 @@ pub fn mentions_bare_chain_start(expr: &Expr, own_unscoped: bool) -> bool {
                 && (is_relation_chain_method(method.as_str())
                     || method.as_str() == "all"
                     || (!own_unscoped && is_unscoped_root(method, args, block.as_ref()))
+                    || finds_a_list(e).is_some()
                     || (recv.is_none() && counted_terminal(method, args, block.as_ref()).is_some()))
             {
                 *found = true;
@@ -7506,10 +7508,54 @@ fn is_unscoped_root(method: &Symbol, args: &[Expr], block: Option<&Expr>) -> boo
 }
 
 fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<ClassId> {
-    match dispatch_undecided_owner(expr, ctx, locals) {
+    let list = finds_a_list(expr).cloned();
+    let model = match dispatch_undecided_owner(expr, ctx, locals) {
         Some(model) => model,
         None => rewrite_send_to_one(expr, ctx, locals),
+    };
+    if let Some(of) = list {
+        find_a_list(expr, &of, ctx, locals);
     }
+    model
+}
+
+/// The model of a `find(ids)` the analyzer typed as a list of records.
+fn finds_a_list(expr: &Expr) -> Option<&ClassId> {
+    match (&*expr.node, expr.ty.as_ref()) {
+        (ExprNode::Send { method, args, block: None, .. }, Some(crate::ty::Ty::Array { elem })) if method.as_str() == "find" && args.len() == 1 => match &**elem {
+            crate::ty::Ty::Class { id, .. } => Some(id),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// `Book.find(ids)` → `Relation.new(Book).find(ids)`: the class's own takes one id. And `find_list` where only the type
+/// says a list was given, which a later typing of the argument would not.
+fn find_a_list(expr: &mut Expr, of: &ClassId, ctx: &Ctx, locals: &Locals) {
+    let span = expr.span;
+    let list = expr.ty.clone();
+    let ExprNode::Send { recv, method, args, .. } = &mut *expr.node else { return };
+    if method.as_str() != "find" {
+        return;
+    }
+    let own = match recv.as_ref() {
+        None => ctx.class_self.as_ref() == Some(of),
+        Some(r) if matches!(&*r.node, ExprNode::SelfRef) => ctx.class_self.as_ref() == Some(of),
+        Some(r) => const_model(r, ctx.models).as_ref() == Some(of),
+    };
+    if own {
+        if crate::analyze::ClassInfo::source_class_method(&ctx.assocs.finder_classes, of, method) {
+            return;
+        }
+        *recv = Some(relation_new(span, of));
+    } else if !recv.as_ref().is_some_and(|r| is_relation_expr(r, ctx, locals)) {
+        return;
+    }
+    if !matches!(args[0].ty, Some(crate::ty::Ty::Array { .. })) {
+        *method = Symbol::from("find_list");
+    }
+    expr.ty = list.or_else(|| Some(crate::ty::Ty::Array { elem: std::sync::Arc::new(crate::ty::Ty::Class { id: of.clone(), args: vec![].into() }) }));
 }
 
 fn rewrite_send_to_one(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<ClassId> {

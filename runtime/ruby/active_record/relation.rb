@@ -5068,6 +5068,14 @@ module ActiveRecord
       record
     end
 
+    # `find(ids)` where the program goes on to read a list.
+    def find_list(ids)
+      found = find_primary_key(ids)
+      # As the record itself answers what is asked of the list next.
+      raise NoMethodError, "undefined method 'each' for an instance of #{@model.name}" unless found.is_a?(Array)
+      found
+    end
+
     # Array form: deduplicate BEFORE the column cast, as Rails does.
     # Unordered relations follow the requested IDs (after slicing by
     # offset/limit); explicitly ordered relations follow their SQL order.
