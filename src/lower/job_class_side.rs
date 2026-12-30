@@ -751,10 +751,9 @@ pub fn apply_job_class_side_for(app: &mut App, drains: bool) -> Vec<Diagnostic> 
                 }
                 if let Some(Ty::Fn(fn_ty)) = &mut w.signature {
                     let mut params = fn_ty.params.to_vec();
-                    if let Some(param) = params.iter_mut().find(|p| p.name == *keyword)
-                        && !matches!(&*param.ty, Ty::Untyped | Ty::Var { .. })
-                    {
-                        param.ty = Ty::Union { variants: vec![(*param.ty).clone(), Ty::Nil].into() }.into();
+                    // Not `String?`: Spinel never runs a default that sets a local under a declared type, and the job got nil.
+                    if let Some(param) = params.iter_mut().find(|p| p.name == *keyword) {
+                        param.ty = Ty::Untyped.into();
                     }
                     fn_ty.params = params.into();
                 }
