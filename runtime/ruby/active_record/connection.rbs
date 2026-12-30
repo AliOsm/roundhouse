@@ -147,7 +147,7 @@ module ActiveRecord
     def _assign_attributes_hash: (Hash[String | Symbol, untyped] attributes) -> nil
     def _assign_mass_attribute: (String name, untyped value) -> nil
     def _assign_unlisted_attribute: (Symbol name, untyped value) -> nil
-    def _each_attribute_given: (Hash[Symbol, untyped] attrs) { (Symbol) -> void } -> nil
+    def _each_attribute_given: (Hash[Symbol, untyped] attrs) { (Symbol, Hash[Symbol, untyped]) -> void } -> nil
     def _each_attribute_in_turn: (Hash[Symbol, untyped] attrs) { (Symbol) -> void } -> nil
     def _assign_undeclared_attribute: (String name, untyped value) -> nil
     def _unknown_mass_attribute: (String name) -> nil

@@ -13626,9 +13626,8 @@ fn map_enum_labels(app: &mut App) {
 
     type EnumTable = indexmap::IndexMap<Symbol, Vec<(String, Literal)>>;
 
-    fn is_writer(expr: &Expr) -> bool {
-        matches!(&*expr.node, ExprNode::Send { method, .. }
-            if crate::lower::ENUM_WRITER_METHODS.contains(&method.as_str()))
+    fn single_attribute(method: &Symbol) -> bool {
+        matches!(method.as_str(), "update_attribute" | "update_attribute!")
     }
 
     /// Rewrite every hash entry in this subtree whose key names a column
@@ -13643,7 +13642,7 @@ fn map_enum_labels(app: &mut App) {
             if let Some(recv) = recv {
                 map_in_subtree(recv, table, kept, merged);
             }
-            let one_value = matches!(method.as_str(), "update_attribute" | "update_attribute!");
+            let one_value = single_attribute(method);
             for arg in args.iter_mut() {
                 if one_value {
                     map_in_value(arg, table, kept);
@@ -13685,18 +13684,15 @@ fn map_enum_labels(app: &mut App) {
         }
     }
 
-    /// What one attribute is given: a Hash there is a json column's value, whose keys name no column.
+    /// What one attribute is given: a Hash anywhere in it is a json column's value, whose keys name no column, but for
+    /// what a query or a write within it takes.
     fn map_in_value(expr: &mut Expr, table: &EnumTable, kept: &BTreeSet<Symbol>) {
-        match &mut *expr.node {
-            node @ (ExprNode::Hash { .. } | ExprNode::Array { .. } | ExprNode::BoolOp { .. }) => {
-                node.for_each_child_mut(&mut |child| map_in_value(child, table, kept))
-            }
-            ExprNode::If { cond, then_branch, else_branch } => {
-                map_in_subtree(cond, table, kept, false);
-                map_in_value(then_branch, table, kept);
-                map_in_value(else_branch, table, kept);
-            }
-            _ => map_in_subtree(expr, table, kept, false),
+        if matches!(&*expr.node, ExprNode::Send { method, .. }
+            if crate::lower::enum_symbols::takes_attributes(method.as_str()))
+        {
+            map_in_subtree(expr, table, kept, false);
+        } else {
+            expr.node.for_each_child_mut(&mut |child| map_in_value(child, table, kept));
         }
     }
 
@@ -13711,15 +13707,29 @@ fn map_enum_labels(app: &mut App) {
         expr: &mut Expr,
         tables: &HashMap<ClassId, EnumTable>,
         kept: &BTreeSet<Symbol>,
+        in_value: bool,
     ) {
-        expr.node.for_each_child_mut(&mut |child| map_const_receiver_sites(child, tables, kept));
-        let in_writer = is_writer(expr);
-        let ExprNode::Send { recv: Some(recv), args, .. } = &mut *expr.node else { return };
+        let ExprNode::Send { recv, method, args, block, .. } = &mut *expr.node else {
+            expr.node.for_each_child_mut(&mut |child| map_const_receiver_sites(child, tables, kept, in_value));
+            return;
+        };
+        for child in recv.iter_mut().chain(block.iter_mut()) {
+            map_const_receiver_sites(child, tables, kept, in_value);
+        }
+        let one_value = single_attribute(method);
+        for arg in args.iter_mut() {
+            map_const_receiver_sites(arg, tables, kept, in_value || one_value);
+        }
+        if one_value || (in_value && !crate::lower::enum_symbols::takes_attributes(method.as_str())) {
+            return;
+        }
+        let Some(recv) = recv else { return };
         let ExprNode::Const { path } = &*recv.node else { return };
         let id = ClassId(Symbol::from(
             path.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("::"),
         ));
         let Some(table) = tables.get(&id) else { return };
+        let in_writer = crate::lower::ENUM_WRITER_METHODS.contains(&method.as_str());
         for arg in args.iter_mut() {
             map_in_subtree(arg, table, kept, in_writer);
         }
@@ -13747,7 +13757,7 @@ fn map_enum_labels(app: &mut App) {
             }
         }
     }
-    crate::lower::for_each_hook_body(app, &mut |expr| map_const_receiver_sites(expr, &tables, &kept));
+    crate::lower::for_each_hook_body(app, &mut |expr| map_const_receiver_sites(expr, &tables, &kept, false));
 }
 
 /// Fill each `belongs_to …, polymorphic: true` association's target

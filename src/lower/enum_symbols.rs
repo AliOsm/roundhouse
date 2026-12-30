@@ -268,9 +268,38 @@ fn literal_eq(a: &Literal, b: &Literal) -> bool {
     }
 }
 
+/// Whether a call takes a Hash of attributes, and not one it only adds to, as `merge` does.
+pub(crate) fn takes_attributes(method: &str) -> bool {
+    method != "merge" && ATTR_METHODS.contains(&method)
+}
+
+/// The `merge`s that build what `update_attribute` gives one attribute (`update_attribute(:extra, {}.merge(kind: :gold))`):
+/// a json column's value. Not one within a query or a write in it.
+pub(crate) fn merges_in_a_value(body: &Expr) -> Vec<crate::span::Span> {
+    fn walk(e: &Expr, in_value: bool, found: &mut Vec<crate::span::Span>) {
+        let ExprNode::Send { recv, method, args, block, .. } = &*e.node else {
+            return e.node.for_each_child(&mut |child| walk(child, in_value, found));
+        };
+        let in_value = in_value && !takes_attributes(method.as_str());
+        if in_value && method.as_str() == "merge" && e.span != crate::span::Span::synthetic() {
+            found.push(e.span);
+        }
+        let one_value = matches!(method.as_str(), "update_attribute" | "update_attribute!");
+        recv.iter().chain(block).for_each(|child| walk(child, in_value, found));
+        args.iter().for_each(|arg| walk(arg, in_value || one_value, found));
+    }
+    let mut found = Vec::new();
+    walk(body, false, &mut found);
+    found
+}
+
 /// `owner` is the class whose body the expression sits in, if any: a
 /// receiverless `where(role: …)` in a model's body is on that model.
-pub(crate) fn rewrite_node(expr: &mut Expr, map: &EnumMap, owner: Option<&crate::ident::ClassId>) {
+/// `values` are the calls [`merges_in_a_value`] found: their keys are no columns.
+pub(crate) fn rewrite_node(expr: &mut Expr, map: &EnumMap, owner: Option<&crate::ident::ClassId>, values: &[crate::span::Span]) {
+    if values.contains(&expr.span) && matches!(&*expr.node, ExprNode::Send { method, .. } if method.as_str() == "merge") {
+        return;
+    }
     let ExprNode::Send { recv, method, args, .. } = &mut *expr.node else {
         return;
     };

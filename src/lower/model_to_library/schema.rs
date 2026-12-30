@@ -5054,16 +5054,17 @@ fn synth_initialize(
             ExprNode::Const { path: vec![Symbol::from("ActiveRecord"), Symbol::from("Base"), Symbol::from("EMPTY_ATTRS")] },
         );
         stmts.splice(1..1, [set(&given, var_ref(attrs.clone())), unless_loading(set(&attrs, empty))]);
-        // Computed for a writer that may read it before it is assigned, as Rails computes it at that read.
+        // Computed for a writer that may read it before it is assigned, as Rails computes it at that read, and before one
+        // that may assign it: computed later, it would take the place of what that one assigned.
         let mut before = Vec::new();
         for (name, default) in late_defaults {
             let late = Symbol::from(format!("__rh_late_{}", name.as_str()));
             let set_late = |value: Expr| set(&late, with_ty(value, Ty::Bool));
             stmts.push(set_late(bool_send(var_ref(given.clone()), "key?", lit_sym(name.clone()))));
-            // Not before a name whose writer reads no such attribute. Another may be a subclass's.
+            // Not before a name whose writer has nothing to do with the attribute. Another may be a subclass's.
             let plain = table.columns.iter().map(|c| c.name.clone())
                 .chain(virtual_writer_fields(model, table))
-                .filter(|field| *field == name || !own_writer_may_read(model, field, &name))
+                .filter(|field| *field == name || !own_writer_may_use(model, field, &name))
                 .map(lit_sym)
                 .collect();
             let plain = Expr::new(Span::synthetic(), ExprNode::Array { elements: plain, style: Default::default() });
@@ -7993,7 +7994,7 @@ fn synth_mass_attribute_writer(model: &Model, table: &Table, through_joins: &sup
     }
 }
 
-/// `_each_attribute_given(given) { |name| _assign_mass_attribute(name.to_s, given[name]) }`, but for the names of `apart`, assigned by its own.
+/// `_each_attribute_given(given) { |name, from| _assign_mass_attribute(name.to_s, from[name]) }`, but for the names of `apart`, assigned by its own.
 // Not `_each_attribute_in_turn`: a relation's own values come in the same Hash, and Rails assigns those first.
 fn assign_given_in_turn(given: &Symbol, mut before: Vec<Expr>, apart: Vec<(Symbol, Expr)>) -> Expr {
     let syn = |node| Expr::new(Span::synthetic(), node);
@@ -8014,9 +8015,12 @@ fn assign_given_in_turn(given: &Symbol, mut before: Vec<Expr>, apart: Vec<(Symbo
         syn(ExprNode::Case { scrutinee: key_ref(), arms })
     };
     before.push(body);
-    let body = seq(before);
+    let mut body = seq(before);
+    // Not from what was given: a relation's own value may have the same name.
+    let from = Symbol::from("__rh_from");
+    crate::lower::tag_block_passing::rename_var(&mut body, given.as_str(), from.as_str());
     let block = syn(ExprNode::Lambda {
-        params: vec![key.clone()],
+        params: vec![key.clone(), from],
         rest_param: None,
         extra_params: Vec::new(),
         block_param: None,
@@ -8027,19 +8031,25 @@ fn assign_given_in_turn(given: &Symbol, mut before: Vec<Expr>, apart: Vec<(Symbo
     call(Some(self_ref()), "_each_attribute_given", vec![var_ref(given.clone())], Some(block))
 }
 
-/// Whether the model's own writer of `field`, or a method of the model it calls, may read `name` from the record: by the
-/// name, through what reads any (`attributes`, `self[key]`, `send`), or by handing the record on.
-fn own_writer_may_read(model: &Model, field: &Symbol, name: &Symbol) -> bool {
-    fn reads(e: &Expr, name: &str, calls: &mut Vec<Symbol>) -> bool {
-        let named = |text: &str| text.trim_end_matches('?') == name;
+/// Whether the model's own writer of `field`, or a method of the model it calls, may read or assign `name`: by the name,
+/// through what takes any (`attributes`, `self[key]`, `send`), or by handing the record on.
+fn own_writer_may_use(model: &Model, field: &Symbol, name: &Symbol) -> bool {
+    fn uses(e: &Expr, name: &str, calls: &mut Vec<Symbol>) -> bool {
+        let named = |text: &str| text.trim_end_matches(['?', '=']) == name;
+        let literal = |key: &Expr| matches!(&*key.node, ExprNode::Lit { .. });
+        let assigns = |target: &LValue| match target {
+            LValue::Attr { name, .. } | LValue::Ivar { name } => named(name.as_str()),
+            LValue::Index { recv, index } => matches!(&*recv.node, ExprNode::SelfRef) && !literal(index),
+            _ => false,
+        };
         let mut found = match &*e.node {
             ExprNode::Send { recv, method, args, .. } => {
                 if recv.as_ref().is_none_or(|recv| matches!(&*recv.node, ExprNode::SelfRef)) {
                     calls.push(method.clone());
                 }
                 named(method.as_str())
-                    || matches!(method.as_str(), "attributes" | "as_json" | "to_json" | "serializable_hash" | "send" | "public_send" | "__send__" | "slice" | "inspect")
-                    || matches!(method.as_str(), "[]" | "read_attribute" | "_read_attribute") && !args.iter().all(|a| matches!(&*a.node, ExprNode::Lit { .. }))
+                    || matches!(method.as_str(), "attributes" | "as_json" | "to_json" | "serializable_hash" | "send" | "public_send" | "__send__" | "slice" | "inspect" | "attributes=" | "assign_attributes" | "instance_variable_set")
+                    || matches!(method.as_str(), "[]" | "[]=" | "read_attribute" | "_read_attribute" | "write_attribute" | "_write_attribute") && !args.first().is_some_and(literal)
                     || args.iter().any(|a| matches!(&*a.node, ExprNode::SelfRef))
             }
             ExprNode::Assign { target: LValue::Attr { recv, name }, .. } | ExprNode::OpAssign { target: LValue::Attr { recv, name }, .. }
@@ -8054,8 +8064,12 @@ fn own_writer_may_read(model: &Model, field: &Symbol, name: &Symbol) -> bool {
             ExprNode::Ivar { name: ivar } => named(ivar.as_str()),
             _ => false,
         };
-        found |= matches!(&*e.node, ExprNode::OpAssign { target: LValue::Attr { name: attr, .. }, .. } if named(attr.as_str()));
-        e.node.for_each_child(&mut |child| found |= reads(child, name, calls));
+        found |= match &*e.node {
+            ExprNode::Assign { target, .. } | ExprNode::OpAssign { target, .. } => assigns(target),
+            ExprNode::MultiAssign { targets, .. } => targets.iter().any(assigns),
+            _ => false,
+        };
+        e.node.for_each_child(&mut |child| found |= uses(child, name, calls));
         found
     }
     let mut left = vec![Symbol::from(format!("{}=", field.as_str()))];
@@ -8064,7 +8078,7 @@ fn own_writer_may_read(model: &Model, field: &Symbol, name: &Symbol) -> bool {
         if !seen.insert(called.clone()) {
             continue;
         }
-        if model.methods().any(|m| m.receiver == MethodReceiver::Instance && !m.name_span.is_synthetic() && m.name == called && reads(&m.body, name.as_str(), &mut left)) {
+        if model.methods().any(|m| m.receiver == MethodReceiver::Instance && !m.name_span.is_synthetic() && m.name == called && uses(&m.body, name.as_str(), &mut left)) {
             return true;
         }
     }

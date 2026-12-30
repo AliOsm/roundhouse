@@ -39,7 +39,18 @@ const BADGE: &str = r#"class Badge < Pinned
     self.name = token
   end
 
+  def seed=(value)
+    self.token = value
+  end
+
   def label!(value) = update_attribute!(:extra, value ? { kind: :gold } : {})
+
+  def label_set! = update_attribute!(:extra, (given = { kind: :gold }))
+
+  def label_merged! = update_attribute!(:extra, { "a" => 1 }.merge(kind: :gold))
+
+  # A query's label is the column's, also within the value.
+  def label_counted! = update_attribute!(:extra, { "gold" => Badge.where(kind: :gold).count })
 end
 "#;
 
@@ -62,9 +73,17 @@ end
 const PAIR: &str = r#"class Pair < ApplicationRecord
   self.table_name = "badges"
 
+  class Hash
+  end
+
   def name=(value)
     super
     self.code = value
+  end
+
+  def fill
+    (self.extra ||= {})["k"] = "v"
+    extra
   end
 end
 "#;
@@ -100,6 +119,7 @@ const LAMP: &str = r#"class Lamp < ApplicationRecord
   attr_accessor :memo
   before_save { throw :abort if name == "halt" }
   before_update { raise ActiveRecord::Rollback if name == "rolled" }
+  before_update { Lamp.new(name: "halt").save!(validate: false) if name == "nested" }
   validates :name, exclusion: { in: ["refused"] }
 
   def nick=(value)
@@ -164,6 +184,10 @@ const LAMP: &str = r#"class Lamp < ApplicationRecord
   # With a Symbol it is not: Rails has the Hash itself here.
   def self.symbol_kept
     (Lamp.new.prefs ||= { z: 0 })[:z]
+  end
+
+  def self.symbol_kept_within
+    (Lamp.new.prefs ||= { "in" => { a: 1 } })["in"][:a]
   end
 
   def name!(value) = update_attribute!(:name, value)
@@ -331,6 +355,12 @@ rescue ActiveRecord::RecordNotSaved
   :refused
 end
 check "halted", halted, :refused
+nested = begin
+  made.name!("nested")
+rescue ActiveRecord::RecordNotSaved
+  :refused
+end
+check "another record's save halted", [nested, Lamp.find(made.id).name], [:refused, "refused"]
 check "rolled back", [made.name!("rolled"), Lamp.find(made.id).name], [nil, "refused"]
 
 room = Room.create!(title: "r")
@@ -365,6 +395,7 @@ check "filled with values", Lamp.filled_with(2), { "z" => 0, "in" => { "on" => t
 check "filled as the local changes", Lamp.filled_as_it_changes, [{ "z" => "two", "k" => "v" }, nil]
 check "a writer that adds to it", Plate.filled, [{ "a" => 1 }, { "a" => 1, "by" => "w" }]
 check "a Symbol key", Lamp.symbol_kept, 0
+check "a Symbol key within", Lamp.symbol_kept_within, 1
 Lamp.create!(name: "own")
 check "a local of the same name", Lamp.beside_own_local, "mine"
 check "a writer that keeps it as nil", Lamp.new.fill_extra, "Hash"
@@ -390,10 +421,23 @@ badge.label!(true)
 check "a default read by its name", Badge.new(indexed: 1, token: "x").name, "fresh"
 badge = Badge.new(cleared: 1, token: "x")
 check "a default after a nil", [badge.name, badge.token], [nil, "x"]
+badge = Badge.new(seed: "s", copied: 1, token: "x")
+check "a default another writer replaced", [badge.name, badge.token], ["s", "x"]
+badge = Badge.new(seed: nil, copied: 1, token: "x")
+check "a default another writer cleared", [badge.name, badge.token], [nil, "x"]
+check "filled beside a class named Hash", Pair.new.fill, { "k" => "v" }
 check "a column's own writer in turn", [Pair.new(code: "a", name: "b").code, Pair.new(name: "b", code: "a").code], ["b", "a"]
 check "a serialize column's own writer", [Ledger.new.token, Ledger.new(token: { "a" => 1 }).token], [nil, { "a" => 1, "by" => "w" }]
 badge = Badge.find_by!(name: "labelled")
 check "a label in a json value", Badge.find(badge.id).extra, { "kind" => "gold" }
+badge = Badge.find(badge.id)
+badge.label_set!
+check "a label in an assigned value", Badge.find(badge.id).extra, { "kind" => "gold" }
+badge.label_merged!
+check "a label in a merged value", Badge.find(badge.id).extra, { "a" => 1, "kind" => "gold" }
+Badge.create!(name: "golden", kind: :gold)
+badge.label_counted!
+check "a label in a query in the value", Badge.find(badge.id).extra, { "gold" => 1 }
 check "a scope's nil normalized", [Plate.new.code, Plate.new(both: "n").code], ["none", "none"]
 room.hang(%w[p q])
 check "built", Lamp.where(name: %w[p q]).order(:name).map(&:prefs), [{ "k" => "p" }, { "k" => "q" }]
@@ -408,6 +452,8 @@ check "a Rational equal to", [over, 1r, 1].map { |exact| Attic.new(exact: exact)
 check "filled where a lambda sets the local", Attic.filled_by_lambda, [{ "z" => 1, "k" => "v" }, nil]
 check "filled with a value that is cast", Lamp.filled_with(:two)["n"], "two"
 check "a scope's value read by a writer", [Badge.where(token: "x").new(copied: 1, token: "y")].map { |b| [b.name, b.token] }, [["x", "y"]]
+scoped = Badge.where(name: "scope").scope_attributes.merge(name: "own").freeze
+check "a scope's values frozen", Badge.new(scoped).name, "own"
 check "one name as a String and a Symbol", Lamp.new("both" => "first", name: "middle", both: "last").name, "last"
 check "a Complex checked", Attic.new(phase: Complex(1, 2)).valid?, true
 check "read through a json column", Room.fill_notes, { "k" => "v" }

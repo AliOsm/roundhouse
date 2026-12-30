@@ -6,13 +6,14 @@
 //! put into it before then is saved. The emitted writer dumps it at once, and only the object its reader answers is
 //! written back.
 //!
-//! Not what is read back with other keys than were given: a Symbol the cast made a String, one a writer added, the text
-//! of a String column of that name. A value the cast changed (a Time) is read back: what is put in beside it is saved. Only for a Hash or Array literal, and only where the value is used. A receiver
-//! that may answer another record the second time (`Lamp.first`, an ivar a writer sets) is held in a local.
+//! Not what is read back with other keys than were given: a Symbol the cast made a String (in a Hash within it too), one
+//! a writer added, the text of a String column of that name. A value the cast changed (a Time) is read back: what is put
+//! in beside it is saved. Only for a Hash or Array literal, and only where the value is used. A receiver that may answer
+//! another record the second time (`Lamp.first`, an ivar a writer sets) is held in a local.
 
 use crate::app::App;
 use crate::det::HashSet;
-use crate::expr::{BoolOpKind, BoolOpSurface, Expr, ExprNode, LValue, OpAssignOp};
+use crate::expr::{BoolOpKind, BoolOpSurface, Expr, ExprNode, LValue, Literal, OpAssignOp};
 use crate::ident::{Symbol, VarId};
 use crate::ty::Ty;
 
@@ -126,7 +127,7 @@ impl Pass {
             ExprNode::Hash { .. } => ("Hash", "keys", Ty::Untyped),
             _ => ("Array", "length", Ty::Int),
         };
-        let class = node(ExprNode::Const { path: vec![Symbol::from(class)] });
+        let class = node(ExprNode::Const { path: vec![Symbol::from(""), Symbol::from(class)] });
         let kept = super::typing::with_ty(
             node(ExprNode::BoolOp {
                 op: BoolOpKind::And,
@@ -136,14 +137,25 @@ impl Pass {
             }),
             Ty::Bool,
         );
-        let answer = node(ExprNode::If { cond: kept, then_branch: held, else_branch: given });
+        let answer = node(ExprNode::If { cond: kept, then_branch: held, else_branch: given.clone() });
         // Where a class body runs the statement stays where the rewrite runs it.
         let placement = e.decisions & (crate::expr::REPLAYED_CLASS_BODY | crate::expr::BODY_STATEMENT | crate::expr::SINGLETON_BODY);
         // Not `assign && held`: Spinel answers what the writer returns for the assignment.
-        let mut filled = both(read_of(first), node(ExprNode::Seq { exprs: vec![give, assign, hold, answer] }));
+        let mut filled = both(read_of(first), node(ExprNode::Seq { exprs: if has_symbol_key(value) { vec![give, assign, given] } else { vec![give, assign, hold, answer] } }));
         filled.ty = e.ty.clone();
         *e = filled;
         e.decisions |= placement;
+    }
+}
+
+/// Whether the cast makes a Symbol key of the literal, or of one within it, a String.
+fn has_symbol_key(value: &Expr) -> bool {
+    match &*value.node {
+        ExprNode::Hash { entries, .. } => {
+            entries.iter().any(|(key, value)| matches!(&*key.node, ExprNode::Lit { value: Literal::Sym { .. } }) || has_symbol_key(value))
+        }
+        ExprNode::Array { elements, .. } => elements.iter().any(has_symbol_key),
+        _ => matches!(&value.ty, Some(Ty::Hash { key, .. }) if **key == Ty::Sym),
     }
 }
 

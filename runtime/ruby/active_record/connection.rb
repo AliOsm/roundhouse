@@ -862,9 +862,9 @@ module ActiveRecord
       nil
     end
 
-    # Each name `new` was given, in turn.
+    # Each name `new` was given, in turn, with the Hash that has its value.
     def _each_attribute_given(attrs)
-      attrs.each { |name, _value| yield name }
+      attrs.each { |name, _value| yield name, attrs }
       nil
     end
 
@@ -3012,13 +3012,16 @@ module ActiveRecord
     # the transaction takes.
     def update_attribute!(name, value)
       _assign_mass_attribute(name.to_s, value)
-      begin
-        save_after_validation!
-      rescue RecordNotSaved
-        raise unless @_save_rolled_back
-        return nil
+      @_save_halted = false
+      saved = false
+      refused = false
+      self.class.transaction do
+        saved = create_or_update
+        refused = !saved
+        raise ActiveRecord::Rollback unless saved
       end
-      true
+      raise RecordNotSaved.new("Failed to save the record", self) if refused
+      saved ? true : nil
     end
 
     # Rails' `save` runs inside a transaction (`with_transaction_
@@ -3127,10 +3130,8 @@ module ActiveRecord
     def save_after_validation!
       @_save_halted = false
       status = false
-      @_save_rolled_back = true
       self.class.transaction do
         status = create_or_update
-        @_save_rolled_back = false
         raise ActiveRecord::Rollback unless status
       end
       raise RecordNotSaved.new("Failed to save the record", self) unless status

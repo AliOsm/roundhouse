@@ -407,21 +407,19 @@ module ActiveRecord
     end
 
     # The values of the relation the record is built in first, and then the given ones, a Hash value last, as Rails does.
+    # Each name with the Hash that has its value: the two may give one name.
     def _each_attribute_given(attrs)
       given = _attributes_given(attrs)
       names = given.keys
       if given.is_a?(ActiveRecord::Relation::ScopeValues)
         names = given.given || []
-        (given.scope || given.dup).each do |name, value|
-          own = given[name]
-          given[name] = value
-          yield name.to_sym
-          given[name] = own
-        end
+        scope = given.scope || given
+        scope.each_key { |name| yield name.to_sym, scope }
       end
       hashes, others = names.partition { |name| given[name].is_a?(Hash) }
-      others.each { |name| yield name.to_sym }
-      hashes.each { |name| yield name.to_sym }
+      # Not `given`: permitted params keep the names as Strings and read either.
+      others.each { |name| yield name.to_sym, attrs }
+      hashes.each { |name| yield name.to_sym, attrs }
       nil
     end
 
