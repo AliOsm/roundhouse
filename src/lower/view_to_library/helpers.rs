@@ -109,7 +109,7 @@ pub(super) fn turbo_stream_block_method<'a>(action: &str, args: &'a [Expr]) -> O
 /// dropping any of them would render the partial wrong.
 pub(super) fn turbo_stream_partial<'a>(
     recv: Option<&Expr>,
-    method: &str,
+    method: &'a str,
     args: &'a [Expr],
 ) -> Option<TurboStreamPartial<'a>> {
     if !is_turbo_stream_builder(recv) {
