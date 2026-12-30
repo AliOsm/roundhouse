@@ -5196,6 +5196,14 @@ fn target_files_inner(
         }
         None => app,
     };
+    let with_escaped_targets;
+    let app = match crate::lower::controller_to_library::broadcasts::lower_for_target(app, target) {
+        Some(lowered) => {
+            with_escaped_targets = lowered;
+            &with_escaped_targets
+        }
+        None => app,
+    };
     let with_iso8601;
     let app = match crate::lower::time_iso8601::lower_for_target(app, target) {
         Some((lowered, refused)) => {
