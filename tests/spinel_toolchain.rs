@@ -669,6 +669,10 @@ mod turbo_view_helpers;
 mod turbo_target_escape_contract;
 #[path = "spinel_toolchain/turbo_target_escape.rs"]
 mod turbo_target_escape;
+#[path = "support/test_creates.rs"]
+mod test_creates_contract;
+#[path = "spinel_toolchain/test_creates.rs"]
+mod test_creates;
 #[path = "support/broadcasts_declared.rs"]
 mod broadcasts_declared_contract;
 #[path = "spinel_toolchain/broadcasts_declared.rs"]

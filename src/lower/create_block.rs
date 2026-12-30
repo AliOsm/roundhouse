@@ -79,17 +79,23 @@ pub(crate) fn apply_create_block_inline_for(app: &mut App, tap: bool) -> Vec<Dia
         .iter()
         .flat_map(|m| m.methods().filter_map(|d| Some((m.name.clone(), d.name.as_str().strip_prefix("__hold_")?.to_string()))))
         .collect();
+    let own: crate::det::HashSet<crate::ident::ClassId> = {
+        let index = crate::analyze::SourceMethodIndex::new(app);
+        models.iter().filter(|m| ["create", "create!", "new"].iter().any(|name| index.class_method(m, name))).cloned().collect()
+    };
     if called_back.is_empty() && held.is_empty() {
-        super::for_each_hook_body(app, &mut |body| {
+        let mut inline = |body: &mut Expr, tests: Option<&crate::det::HashSet<crate::ident::ClassId>>| {
             let names = local_name_counts(body);
-            let cx = Cx { models: &models, non_model_classes: &non_model_classes, adder: &|_| None, holder: &|_| None, unknown: &|_| false, deferred: &deferred, tap, names: &names };
+            let cx = Cx { models: &models, non_model_classes: &non_model_classes, adder: &|_| None, holder: &|_| None, unknown: &|_| false, deferred: &deferred, tap, tests, names: &names };
             rewrite_create_block(body, &cx, &mut diags)
-        });
+        };
+        super::for_each_hook_body(app, &mut |body| inline(body, None));
+        super::for_each_test_body(app, &mut |body| inline(body, Some(&own)));
         return diags;
     }
     let scopes: crate::det::HashSet<Symbol> = app.models.iter().flat_map(|m| m.scopes().map(|s| s.name.clone())).collect();
     let narrows = |hop: &Symbol| crate::catalog::is_relation_builder_name(hop.as_str()) || scopes.contains(hop);
-    super::for_each_owned_hook_body(app, &mut |class, body| {
+    let mut inline = |class: Option<&crate::ident::ClassId>, body: &mut Expr, tests: Option<&crate::det::HashSet<crate::ident::ClassId>>| {
         let adder = |recv: &Expr| association_owner(recv, class, &called_back, &narrows);
         let holder = |recv: &Expr| association_owner(recv, class, &held, &narrows);
         let unknown = |recv: &Expr| {
@@ -99,9 +105,11 @@ pub(crate) fn apply_create_block_inline_for(app: &mut App, tap: bool) -> Vec<Dia
                     && called_back.iter().any(|(_, name)| name == method.as_str()))
         };
         let names = local_name_counts(body);
-        let cx = Cx { models: &models, non_model_classes: &non_model_classes, adder: &adder, holder: &holder, unknown: &unknown, deferred: &deferred, tap, names: &names };
+        let cx = Cx { models: &models, non_model_classes: &non_model_classes, adder: &adder, holder: &holder, unknown: &unknown, deferred: &deferred, tap, tests, names: &names };
         rewrite_create_block(body, &cx, &mut diags)
-    });
+    };
+    super::for_each_owned_hook_body(app, &mut |class, body| inline(class, body, None));
+    super::for_each_test_body(app, &mut |body| inline(None, body, Some(&own)));
     diags
 }
 
@@ -190,6 +198,8 @@ struct Cx<'a> {
     unknown: &'a dyn Fn(&Expr) -> bool,
     deferred: &'a crate::det::HashSet<crate::ident::ClassId>,
     tap: bool,
+    /// The models that define a `create`, `create!` or `new` of their own, in a test's body: there it is that one that runs.
+    tests: Option<&'a crate::det::HashSet<crate::ident::ClassId>>,
     names: &'a crate::det::HashMap<Symbol, usize>,
 }
 
@@ -341,6 +351,11 @@ fn rewrite_create_block(expr: &mut Expr, cx: &Cx<'_>, diags: &mut Vec<Diagnostic
     // record factory, and rewriting it to `.new` + `.save` breaks runtime calls
     // even when analysis leaves the expression type open or as the block value.
     if let ExprNode::Send { recv: Some(r), .. } = &*expr.node {
+        if let ExprNode::Const { path } = &*r.node
+            && cx.tests.is_some_and(|own| own.iter().any(|id| path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).eq(id.0.as_str().split("::"))))
+        {
+            return;
+        }
         if let ExprNode::Const { path } = &*r.node {
             if is_non_model_const(path, models, non_model_classes) {
                 return;
@@ -449,6 +464,8 @@ fn rewrite_create_block(expr: &mut Expr, cx: &Cx<'_>, diags: &mut Vec<Diagnostic
         }
         args.push(with_ty(Expr::new(span, ExprNode::Lit { value: Literal::Bool { value: true } }), Ty::Bool));
     }
+    // `new` there is asked of the reader's Array: only `build` is written out with its owner in a test.
+    let of_an_association = cx.tests.is_some() && matches!(recv.as_ref().and_then(|r| r.ty.as_ref()), Some(Ty::Array { .. }));
     let assign = Expr::new(
         span,
         ExprNode::Assign {
@@ -457,7 +474,7 @@ fn rewrite_create_block(expr: &mut Expr, cx: &Cx<'_>, diags: &mut Vec<Diagnostic
                 span,
                 ExprNode::Send {
                     recv: new_recv,
-                    method: Symbol::from(if added.is_some() || method.as_str() == "build" { "build" } else { "new" }),
+                    method: Symbol::from(if added.is_some() || method.as_str() == "build" || of_an_association { "build" } else { "new" }),
                     args,
                     block: None,
                     parenthesized: true,
