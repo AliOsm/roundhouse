@@ -459,6 +459,8 @@ impl Ty {
             }
             Ty::Union { variants } if variants.len() == 2 && variants.contains(&Ty::Nil) => {
                 let (single, layers) = self.collapse_nilable();
+                // T? with T = nil has just one possible Ruby value.
+                if single.peel_nilable() == &Ty::Nil { return Some(Ty::Nil); }
                 match single.peel_nilable().normalized_result() {
                     Some(inner) => Some(Ty::Union { variants: vec![inner, Ty::Nil].into() }),
                     None => (layers > 0).then(|| single.clone()),

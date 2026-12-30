@@ -54,8 +54,12 @@ fn registered_receiver<'a>(recv: &'a Expr, method: &str) -> Option<&'a str> {
 
 /// Keep validation and emission on the same positional and keyword slots.
 pub(in crate::emit::rust) fn aligned_args(args: &[Expr], params: Option<&[crate::ty::Param]>) -> Vec<Option<Expr>> {
-    params.and_then(|p| unpack_trailing_kwargs(args, p))
-        .unwrap_or_else(|| args.iter().cloned().map(Some).collect())
+    let slots = argument_slots(args, params);
+    let mut aligned = vec![None; params.map_or(args.len(), |p| p.len().max(args.len()))];
+    for (i, arg) in slots {
+        aligned[i] = Some(arg.clone());
+    }
+    aligned
 }
 
 pub(super) fn emit_send(
@@ -418,7 +422,7 @@ pub(super) fn emit_send(
         // supplies every positional.
         if let Some(param_tys) = current_class_method_param_tys(effective_method) {
             for i in coerced.len()..param_tys.len() {
-                match omitted_arg(super::class_method_param_default(effective_method, i), &param_tys[i]) {
+                match omitted_arg(super::class_method_param_default(effective_method, i), &param_tys[i], None) {
                     Some(d) => coerced.push(d),
                     None => break,
                 }
@@ -443,6 +447,8 @@ pub(super) fn emit_send(
     //    through the per-class registry. Hardcoded
     //    `external_class_method_param_tys` covers Db today; future
     //    modules add entries as their sites surface.
+    let mut recv_s = emit_send_recv(r);
+    let mut bindings = None;
     let final_args: Vec<String> = if matches!(&*r.node, ExprNode::SelfRef) {
         let mut out: Vec<String> = args
             .iter()
@@ -480,7 +486,7 @@ pub(super) fn emit_send(
         // (Full-val compare(rust) E0061).
         if let Some(param_tys) = current_class_method_param_tys(effective_method) {
             for i in out.len()..param_tys.len() {
-                match omitted_arg(super::class_method_param_default(effective_method, i), &param_tys[i]) {
+                match omitted_arg(super::class_method_param_default(effective_method, i), &param_tys[i], None) {
                     Some(d) => out.push(d),
                     None => break,
                 }
@@ -497,59 +503,51 @@ pub(super) fn emit_send(
         // (#832). Same-class Const calls resolve via the global registry.
         let param_tys = external_class_method_param_tys(class, method)
             .or_else(|| super::global_class_method_param_tys(class, method));
-        // Kwargs-unpack pre-pass: when the callee declares keyword
-        // params and the trailing arg is a kwargs Hash literal, expand
-        // the Hash entries into positional slots by name. Without this,
-        // `ViewHelpers::truncate(text, length: 100)` emits the Hash
-        // literal at the `length: Integer` slot, tripping E0308. Only
-        // fires when the rich-param lookup is available (global
-        // registry), so call sites unknown to the registry retain the
-        // existing positional fallback.
-        let rich_params = super::global_class_method_params(class, method);
-        let effective_args = aligned_args(args, rich_params.as_deref());
         if let Some(param_tys) = param_tys {
-            let mut out: Vec<String> = Vec::with_capacity(param_tys.len().max(effective_args.len()));
-            for (i, _) in param_tys.iter().enumerate() {
-                match (effective_args.get(i).and_then(Option::as_ref), param_tys.get(i)) {
-                    // Caller-supplied arg: apply per-param coercion.
-                    (Some(a), Some(pt)) => {
-                        let receiver = if method == "new" && matches!(&*r.node, ExprNode::Const { .. }) {
-                            outer_ty
-                        } else {
-                            r.ty.as_ref()
-                        };
-                        if let Some(bound @ crate::ty::Ty::Class { id, args }) = receiver
-                            && !args.is_empty() && pt.class_binder(id).is_some()
-                        {
-                            out.push(generic_value(a, &pt.subst_self(bound)));
-                        } else {
-                            out.push(coerce_arg_for_param_ty(a, pt));
-                        }
-                    }
-                    // Missing trailing arg: prefer the source-level
-                    // default (e.g. Ruby `omission: "..."`) when the
-                    // collected registry has one for this position;
-                    // otherwise fall back to the Ty-only default
-                    // (Hash → `HashMap::new()`, Str → `""`, etc.).
-                    // The source-level path is what gets Rails'
-                    // `truncate(text, length: 100)` to render
-                    // `...`-suffixed output instead of mid-word
-                    // truncation.
-                    (None, Some(pt)) => {
-                        match omitted_arg(super::global_class_method_param_default(class, method, i), pt) {
-                            Some(d) => out.push(d),
-                            None => break,
-                        }
-                    }
-                    _ => break,
+            let rich_params = super::global_class_method_params(class, method);
+            let slots = argument_slots(args, rich_params.as_deref());
+            let constant = matches!(&*r.node, ExprNode::Const { .. });
+            let receiver = if method == "new" && constant { outer_ty } else { r.ty.as_ref() };
+
+            // Ruby evaluates the receiver and arguments once in source order.
+            // If Rust's positional call would reorder them, bind that tuple first.
+            let reordered = slots.windows(2).any(|w| w[0].0 >= w[1].0);
+            let (mut names, mut values) = (Vec::new(), Vec::new());
+            // Evaluate computed receivers first. Borrowing a local or field
+            // this early would conflict with arguments that read from it.
+            if reordered && !constant && !matches!(&*r.node,
+                ExprNode::Var { .. } | ExprNode::Ivar { .. } | ExprNode::SelfRef)
+            {
+                let borrow = if super::is_global_mutating_method(method) { "&mut " } else { "&" };
+                names.push("__rh_recv".to_string());
+                values.push(format!("{borrow}({recv_s})"));
+                recv_s = "__rh_recv".to_string();
+            }
+            let arity = slots.iter().map(|(i, _)| i + 1).max().unwrap_or(0);
+            let mut out = vec![None; param_tys.len().max(arity)];
+            for (n, (i, arg)) in slots.into_iter().enumerate() {
+                let value = match param_tys.get(i) {
+                    Some(pt) => registered_arg(arg, pt, receiver),
+                    None => emit_expr(arg),
+                };
+                out[i] = Some(if reordered {
+                    let name = format!("__rh_arg{n}");
+                    names.push(name.clone());
+                    values.push(value);
+                    name
+                } else { value });
+            }
+            if reordered {
+                bindings = Some((names.join(", "), values.join(", ")));
+            }
+            for (i, pt) in param_tys.iter().enumerate() {
+                if out[i].is_none() {
+                    let default = super::global_class_method_param_default(class, method, i);
+                    out[i] = omitted_arg(default, pt, receiver);
+                    if out[i].is_none() { break; }
                 }
             }
-            // If caller passed MORE args than callee declares (rare —
-            // splat / overload patterns), append the extras un-coerced.
-            for a in effective_args.iter().skip(param_tys.len()).flatten() {
-                out.push(emit_expr(a));
-            }
-            out
+            out.into_iter().flatten().collect()
         } else {
             render_args()
         }
@@ -587,7 +585,6 @@ pub(super) fn emit_send(
     } else {
         render_args()
     };
-    let mut recv_s = emit_send_recv(r);
     // No value constrains T in Maybe.new(nil). Make the inferred fallback
     // explicit when a chained call also supplies no expected result type.
     if method == "new" && matches!(&*r.node, ExprNode::Const { .. })
@@ -608,10 +605,11 @@ pub(super) fn emit_send(
     } else {
         "."
     };
-    if final_args.is_empty() {
-        format!("{recv_s}{dispatch}{rewritten_method}()")
-    } else {
-        format!("{recv_s}{dispatch}{rewritten_method}({})", final_args.join(", "))
+    let call = format!("{recv_s}{dispatch}{rewritten_method}({})", final_args.join(", "));
+    match bindings {
+        // The match keeps borrowed temporaries alive through the call.
+        Some((names, values)) => format!("match ({values}) {{ ({names}) => {call} }}"),
+        None => call,
     }
 }
 
@@ -709,8 +707,24 @@ fn fold_const_escape(arg: &Expr) -> Option<String> {
     }
 }
 
-fn omitted_arg(default: Option<Expr>, param_ty: &crate::ty::Ty) -> Option<String> {
-    let Some(default) = default else { return synth_default_for_ty(param_ty) };
+// Source defaults occupy the same storage as explicit arguments, including
+// class parameters inferred from other arguments to the constructor.
+fn bound_param(param_ty: &crate::ty::Ty, receiver: Option<&crate::ty::Ty>) -> Option<crate::ty::Ty> {
+    let bound @ crate::ty::Ty::Class { id, args } = receiver? else { return None };
+    (!args.is_empty() && param_ty.class_binder(id).is_some()).then(|| param_ty.subst_self(bound))
+}
+
+fn registered_arg(arg: &Expr, param_ty: &crate::ty::Ty, receiver: Option<&crate::ty::Ty>) -> String {
+    match bound_param(param_ty, receiver) {
+        Some(storage) => generic_value(arg, &storage),
+        None => coerce_arg_for_param_ty(arg, param_ty),
+    }
+}
+
+fn omitted_arg(default: Option<Expr>, param_ty: &crate::ty::Ty, receiver: Option<&crate::ty::Ty>) -> Option<String> {
+    let Some(default) = default else {
+        return synth_default_for_ty(bound_param(param_ty, receiver).as_ref().unwrap_or(param_ty));
+    };
     if !is_constant_default(&default) {
         // Not the type's own empty value: `size = compute` is not 0.
         return Some(crate::emit::diagnostics::report_unsupported(
@@ -720,7 +734,7 @@ fn omitted_arg(default: Option<Expr>, param_ty: &crate::ty::Ty) -> Option<String
             "a call leaves this parameter to a default that is computed, which Rust has no place to compute",
         ));
     }
-    Some(coerce_arg_for_param_ty(&default, param_ty))
+    Some(registered_arg(&default, param_ty, receiver))
 }
 
 fn is_constant_default(default: &Expr) -> bool {
@@ -796,72 +810,34 @@ fn try_view_helpers_dom_id(
     Some(named(suffix_lit, &format!("{suffix_lit}_")))
 }
 
-/// Rewrite a positional-Hash call shape into a positional-only shape
-/// when the callee declares Keyword params. Returns `None` if no
-/// rewrite is applicable (no trailing kwargs Hash, or callee has no
-/// keyword params), so the caller can keep its existing args list.
-///
-/// Triggers when:
-///   * the last arg is `ExprNode::Hash { kwargs: true, … }`, AND
-///   * the callee's param list (after the leading positionals already
-///     supplied by the caller) contains at least one Keyword param.
-///
-/// For each remaining param, look up the matching entry by name in
-/// the Hash; if found, push that value; if missing (kwargs Hash
-/// silently omits optional kwargs), leave the slot `None` and let the
-/// caller's loop fill in the default.
-fn unpack_trailing_kwargs(
-    args: &[Expr],
-    params: &[crate::ty::Param],
-) -> Option<Vec<Option<Expr>>> {
-    use crate::expr::{ExprNode, Literal};
+/// Keep source order, tagging each argument with its destination slot.
+/// Without declared keywords a trailing hash is an ordinary positional value.
+fn argument_slots<'a>(
+    args: &'a [Expr],
+    params: Option<&[crate::ty::Param]>,
+) -> Vec<(usize, &'a Expr)> {
+    use crate::expr::Literal;
     use crate::ty::ParamKind;
-    let last = args.last()?;
-    let (entries, _) = match &*last.node {
-        ExprNode::Hash { entries, kwargs } if *kwargs => (entries, true),
-        _ => return None,
-    };
-    let positional_count = args.len() - 1;
-    // Need at least one Keyword param at-or-after the supplied
-    // positional count. Otherwise this is a regular trailing-Hash
-    // shape and the existing positional dispatch handles it.
-    let any_kw_after = params
-        .iter()
-        .skip(positional_count)
-        .any(|p| matches!(p.kind, ParamKind::Keyword { .. }));
-    if !any_kw_after {
-        return None;
-    }
-    // Index the Hash literal's entries by key-name. Accept both Symbol
-    // and String literal keys (Ruby kwargs surface either way through
-    // the parser depending on call shape).
-    let mut by_name: crate::det::HashMap<String, &Expr> =
-        crate::det::HashMap::default();
-    for (k, v) in entries.iter() {
-        let name = match &*k.node {
-            ExprNode::Lit { value: Literal::Sym { value } } => value.as_str().to_string(),
-            ExprNode::Lit { value: Literal::Str { value } } => value.clone(),
-            _ => return None, // dynamic key — can't unpack at emit
+    let positional = || args.iter().enumerate().collect();
+    let (head, entries) = crate::emit::shared::args::split_trailing_kwargs(args);
+    let (Some(entries), Some(params)) = (entries, params) else { return positional() };
+    let keywords: crate::det::HashMap<_, _> = params.iter().enumerate().skip(head.len())
+        .filter(|(_, p)| matches!(p.kind, ParamKind::Keyword { .. }))
+        .map(|(i, p)| (p.name.as_str(), i))
+        .collect();
+    if keywords.is_empty() { return positional(); }
+    let mut slots: Vec<_> = head.iter().enumerate().collect();
+    for (key, arg) in entries {
+        let name = match &*key.node {
+            ExprNode::Lit { value: Literal::Sym { value } } => value.as_str(),
+            ExprNode::Lit { value: Literal::Str { value } } => value.as_str(),
+            _ => return positional(),
         };
-        by_name.insert(name, v);
-    }
-    let mut out: Vec<Option<Expr>> = args[..positional_count].iter().cloned().map(Some).collect();
-    for p in params.iter().skip(positional_count) {
-        match p.kind {
-            ParamKind::Keyword { .. } => {
-                // Not a stop at the first missing one: the keywords after it were passed too.
-                out.push(by_name.get(p.name.as_str()).map(|v| (*v).clone()));
-            }
-            ParamKind::Required | ParamKind::Optional => {
-                // Positional param past the supplied count and before
-                // any Keyword params — the caller didn't supply it, so
-                // leave the slot for the trailing-default loop.
-                break;
-            }
-            _ => break,
+        if let Some(&i) = keywords.get(name) {
+            slots.push((i, arg));
         }
     }
-    Some(out)
+    slots
 }
 
 /// Does `arg` read an element out of an Array by integer index?

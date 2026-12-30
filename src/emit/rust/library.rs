@@ -299,6 +299,7 @@ pub fn emit_library_class(class: &LibraryClass) -> Result<String, String> {
                 let param = (class.name.clone(), i);
                 if ctx.generic_hash_keys.contains(&param) { bound.push_str(" + Eq + std::hash::Hash"); }
                 if ctx.generic_hash_defaults.contains(&param) { bound.push_str(" + Default"); }
+                if ctx.generic_json.string_keys.contains(&param) { bound.push_str(" + ToString"); }
                 if ctx.generic_json.params.contains(&param) { bound.push_str(" + serde::Serialize"); }
                 if ctx.generic_json.decode.contains(&param) { bound.push_str(" + serde::de::DeserializeOwned"); }
             }
@@ -598,6 +599,7 @@ type ParamSet = crate::det::HashSet<(crate::ident::ClassId, usize)>;
 pub(crate) struct JsonBounds {
     pub params: ParamSet,
     pub decode: ParamSet,
+    pub string_keys: ParamSet,
     pub classes: crate::det::HashSet<crate::ident::ClassId>,
 }
 
@@ -607,7 +609,10 @@ impl JsonBounds {
     fn require_value(&mut self, expr: &Expr) {
         match &*expr.node {
             ExprNode::Array { elements, .. } => for item in elements { self.require_value(item); },
-            ExprNode::Hash { entries, .. } => for (_, value) in entries { self.require_value(value); },
+            ExprNode::Hash { entries, .. } => for (key, value) in entries {
+                if let Some(ty) = &key.ty { self.require_string_key(ty); }
+                self.require_value(value);
+            },
             ExprNode::If { then_branch: a, else_branch: b, .. }
             | ExprNode::BoolOp { left: a, right: b, .. } => {
                 self.require_value(a);
@@ -619,6 +624,17 @@ impl JsonBounds {
                 self.require_value(value),
             _ => if let Some(ty) = &expr.ty { self.require(ty); },
         }
+    }
+
+    // into_value calls to_string on each key when building a JSON object.
+    fn require_string_key(&mut self, key: &Ty) {
+        if let Ty::TypeParam { binder, index } = key {
+            self.string_keys.insert((binder.owner.clone(), *index));
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.params.len() + self.decode.len() + self.string_keys.len() + self.classes.len()
     }
 
     fn require_decode(&mut self, storage: &Ty) {
@@ -796,7 +812,7 @@ pub(super) fn generic_bounds<'a>(
     let mut keys = crate::det::HashSet::default();
     let mut visited = crate::det::HashSet::default();
     loop {
-        let before = keys.len() + defaults.len() + json.params.len() + json.decode.len() + json.classes.len();
+        let before = keys.len() + defaults.len() + json.len();
         for (class, types) in &inputs {
             if json.classes.contains(&class.name) && visited.insert(class.name.clone()) {
                 for (_, field) in collect_ivar_types(class.methods()) {
@@ -807,13 +823,14 @@ pub(super) fn generic_bounds<'a>(
             }
             // Propagate a callee's bound to each concrete argument, even
             // when the caller has no class parameters of its own.
-            if !json.params.is_empty() || !json.decode.is_empty() {
+            if !json.params.is_empty() || !json.decode.is_empty() || !json.string_keys.is_empty() {
                 for ty in types {
                     super::ty::visit_rendered(ty, &mut |ty| {
                         if let Ty::Class { id, args } = ty {
                             for (i, arg) in args.iter().enumerate() {
                                 if json.params.contains(&(id.clone(), i)) { json.require(arg); }
                                 if json.decode.contains(&(id.clone(), i)) { json.require_decode(arg); }
+                                if json.string_keys.contains(&(id.clone(), i)) { json.require_string_key(arg); }
                             }
                         }
                     });
@@ -840,7 +857,7 @@ pub(super) fn generic_bounds<'a>(
                 }
             }
         }
-        if keys.len() + defaults.len() + json.params.len() + json.decode.len() + json.classes.len() == before { return (keys, defaults, json); }
+        if keys.len() + defaults.len() + json.len() == before { return (keys, defaults, json); }
     }
 }
 

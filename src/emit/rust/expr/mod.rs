@@ -1347,7 +1347,7 @@ fn emit_expr_inner(e: &Expr) -> String {
             // caller sees the same single nil as receiver substitution.
             if let Some(bound @ crate::ty::Ty::Class { id, args }) = recv.as_ref()
                 .and_then(|r| r.ty.as_ref()).map(crate::ty::Ty::peel_nilable)
-                && args.iter().any(util::is_option_ty)
+                && args.iter().any(|t| matches!(t, crate::ty::Ty::Nil) || util::is_option_ty(t))
                 && let Some(ctx) = current_emit_ctx()
                 && let Some(info) = ctx.generic_classes.get(id.0.as_str().rsplit("::").next().unwrap())
                 && let Some(result) = info.results.get(method.as_str())

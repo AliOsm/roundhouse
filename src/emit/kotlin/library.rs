@@ -787,6 +787,7 @@ fn register_params_for<'a>(receiver: &str, methods: impl Iterator<Item = &'a Met
             _ => &[],
         };
         register_method_param_tys(receiver, &key, params);
+        super::expr::register_raw_method(receiver, &key, m);
     }
 }
 
@@ -984,6 +985,14 @@ pub fn register_class_hierarchy(classes: &[LibraryClass]) {
             members.properties.extend(properties);
         });
     }
+    // A non-generic method can forward a raw generic to a writer. All
+    // class arities must be known before checking for those parameters.
+    for lc in classes {
+        let name = type_name(lc.name.0.as_str());
+        for (m, key) in LibraryClass::parameter_keys(lc.methods()) {
+            super::expr::register_raw_method(&name, &key, m);
+        }
+    }
     for lc in classes.iter().filter(|lc| !lc.is_module) {
         report_runtime_accessor_clash(lc, &earlier);
     }
@@ -1101,10 +1110,16 @@ fn method_params(m: &MethodDef) -> Vec<String> {
             let pn = camel(p.name.as_str());
             let ty = sig_params
                 .and_then(|sp| sp.get(i))
-                .map(|sp| kotlin_ty(&sp.ty))
+                .map(|sp| super::expr::parameter_ty(&sp.ty, &p.name, m))
                 .unwrap_or_else(|| "Any?".to_string());
             match &p.default {
-                Some(d) => format!("{pn}: {ty} = {}", emit_expr(d)),
+                Some(d) => {
+                    let value = match sig_params.and_then(|sp| sp.get(i)) {
+                        Some(sp) if sp.ty.contains_class_param() => super::expr::emit_generic_literal(d, &sp.ty),
+                        _ => emit_expr(d),
+                    };
+                    format!("{pn}: {ty} = {value}")
+                }
                 None => format!("{pn}: {ty}"),
             }
         })

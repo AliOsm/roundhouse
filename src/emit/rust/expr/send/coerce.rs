@@ -45,6 +45,10 @@ pub(super) fn coerce_arg_for_class_method(method: &str, idx: usize, arg: &Expr) 
 pub(in crate::emit::rust::expr) fn tuple_component(raw: String, from: &crate::ty::Ty, to: &crate::ty::Ty) -> String {
     use crate::ty::Ty;
     if from == to { return raw; }
+    // T? stored as Option<()> can be Some(()) or None. Both mean nil.
+    if matches!(to, Ty::Nil) && is_option_ty(from) {
+        return format!("{{ let _ = {raw}; }}");
+    }
     if is_option_ty(to) {
         if matches!(from, Ty::Nil) { return "None".into(); }
         if is_option_ty(from) {
@@ -141,6 +145,9 @@ pub(in crate::emit::rust::expr) fn generic_value(arg: &Expr, storage: &crate::ty
         }
     }
     if matches!(arg.ty, Some(Ty::Str | Ty::Sym)) && storage.is_stringish() {
+        if arg.decisions & super::super::super::decide::bits::STR_TO_OWNED != 0 {
+            return emit_expr(arg);
+        }
         return format!("({}).to_string()", emit_expr(arg));
     }
     if value_slot(storage) && let Some(from) = source

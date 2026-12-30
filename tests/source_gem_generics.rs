@@ -572,7 +572,9 @@ fn runtime_ivars_keep_their_receiver_and_container_shape() {
         "{instance:?}"
     );
     assert!(
-        matches!(singleton, Ty::Union { variants } if variants.contains(&Ty::Nil) && variants.iter().any(|t| matches!(t, Ty::Array { elem } if **elem == Ty::Str))),
+        matches!(singleton, Ty::Union { variants } if variants.len() == 2
+            && variants.contains(&Ty::Nil)
+            && variants.iter().any(|t| matches!(t, Ty::Array { elem } if **elem == Ty::Str))),
         "{singleton:?}"
     );
 }

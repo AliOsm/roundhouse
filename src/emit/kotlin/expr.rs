@@ -100,7 +100,9 @@ thread_local! {
     /// the safe default.
     static METHOD_PARAMS: RefCell<HashMap<String, HashSet<String>>> =
         RefCell::new(HashMap::default());
-    // A raw constructor result may give no evidence for any type parameter.
+    // Retain bodies only for methods that can forward a raw generic.
+    static RAW_METHODS: RefCell<HashMap<String, std::rc::Rc<crate::dialect::MethodDef>>> =
+        RefCell::new(HashMap::default());
     static CLASS_ARITY: RefCell<HashMap<String, usize>> = RefCell::new(HashMap::default());
     /// Receiver and method name to RBS parameters. A hash literal passed in one of
     /// those slots is pinned to that `Hash[K, V]` instead of the
@@ -233,6 +235,7 @@ pub(super) fn reset_method_params() {
     METHOD_PARAMS.with(|m| m.borrow_mut().clear());
     METHOD_PARAM_TYS.with(|m| m.borrow_mut().clear());
     CLASS_ARITY.with(|m| m.borrow_mut().clear());
+    RAW_METHODS.with(|m| m.borrow_mut().clear());
 }
 
 pub(super) fn class_arity(name: &str) -> Option<usize> {
@@ -254,6 +257,17 @@ pub(super) fn register_method_param_tys(receiver: &str, method: &str, params: &[
     METHOD_PARAM_TYS.with(|m| {
         m.borrow_mut().insert(format!("{receiver}.{}", camel(method)), params.to_vec());
     });
+}
+
+pub(super) fn register_raw_method(receiver: &str, key: &str, method: &crate::dialect::MethodDef) {
+    if let Some(crate::Ty::Fn(sig)) = &method.signature
+        && sig.params.iter().any(|p| matches!(&*p.ty, crate::Ty::Class { id, args }
+            if args.is_empty() && class_arity(&type_name(id.0.as_str())).is_some()))
+    {
+        RAW_METHODS.with(|m| {
+            m.borrow_mut().insert(format!("{receiver}.{}", camel(key)), std::rc::Rc::new(method.clone()));
+        });
+    }
 }
 
 fn class_side_call(recv: Option<&Expr>) -> bool {
@@ -942,6 +956,23 @@ fn indent(s: &str) -> String {
         .join("\n")
 }
 
+// An unbounded T can hold null or false. Keep the operand's type and
+// evaluate it once, without calling equals(false) on a user object.
+fn generic_truthy(value: &str) -> String {
+    format!("({value}).takeUnless {{ it is Boolean && !it }}")
+}
+
+fn is_type_parameter(e: &Expr) -> bool {
+    fn has_param(ty: &crate::ty::Ty) -> bool {
+        match ty {
+            crate::ty::Ty::TypeParam { .. } => true,
+            crate::ty::Ty::Union { variants } => variants.iter().any(has_param),
+            _ => false,
+        }
+    }
+    e.ty.as_ref().is_some_and(has_param)
+}
+
 /// A Ruby argument typed as Any? cannot be used directly as a Kotlin
 /// Boolean. Only nil and false fail the test, even for zero or empty text.
 fn emit_condition(cond: &Expr) -> String {
@@ -959,6 +990,9 @@ fn emit_condition(cond: &Expr) -> String {
             let l = l.unwrap_or_else(|| emit_expr(left));
             let r = r.unwrap_or_else(|| emit_expr(right));
             return Some(format!("(({l}) {operator} ({r}))"));
+        }
+        if is_type_parameter(e) {
+            return Some(format!("{} != null", generic_truthy(&emit_expr(e))));
         }
         if matches!(e.ty, None | Some(crate::ty::Ty::Untyped | crate::ty::Ty::Var { .. }))
             && matches!(&*e.node, ExprNode::Var { name, .. } if is_param(name.as_str()))
@@ -1529,6 +1563,12 @@ fn emit_bool_op(op: BoolOpKind, left: &Expr, right: &Expr, e: &Expr) -> String {
         {
             format!("(if ({l}) ({r} as Any?) else false)")
         }
+        BoolOpKind::And if is_type_parameter(left) => {
+            // Keep the original false/nil and evaluate the RHS lazily.
+            let mut value = "__rhLeft".to_string();
+            while r.contains(&value) { value.push('_'); }
+            format!("({l}).let {{ {value} -> if ({} != null) {r} else {value} }}", generic_truthy(&value))
+        }
         BoolOpKind::And => format!("{l} && {r}"),
         // `||` is logical-or for Bool results, but Ruby's `x || default`
         // nil-coalescing idiom maps to Kotlin's `?:` when the result
@@ -1538,6 +1578,7 @@ fn emit_bool_op(op: BoolOpKind, left: &Expr, right: &Expr, e: &Expr) -> String {
             OrLeft::Logical => format!("{l} || {r}"),
             OrLeft::NilOnly => format!("({l} ?: {r})"),
             // Not `?:` alone: it tests null, and a `false` left takes the default in Ruby too.
+            OrLeft::NilOrFalse if is_type_parameter(left) => format!("({} ?: {r})", generic_truthy(&l)),
             OrLeft::NilOrFalse => format!("(rhTruthy({l}) ?: {r})"),
         },
     }
@@ -1936,6 +1977,9 @@ fn emit_send(
     // Ruby logical-not `!x` lowers to a no-receiver `!` send with one arg
     // (e.g. `any?`/`present?` normalize to `! …empty?` / `! …nil?`).
     if recv.is_none() && method == "!" && args.len() == 1 {
+        if is_type_parameter(&args[0]) {
+            return format!("({} == null)", generic_truthy(&emit_expr(&args[0])));
+        }
         return format!("!({})", emit_expr(&args[0]));
     }
 
@@ -2400,6 +2444,7 @@ fn emit_send(
                 return format!("run {{ {rs}; true }}")
             }
             "nil?" => return format!("({rs} == null)"),
+            "!" if is_type_parameter(r) => return format!("({} == null)", generic_truthy(&rs)),
             "!" => return format!("!({rs})"),
             // Ruby's `nil.to_s` is "" where Kotlin's `null.toString()` is
             // "null": a receiver typed as possibly nil defaults first.
@@ -2599,40 +2644,38 @@ fn emit_call_args(recv: Option<&Expr>, method: &str, args: &[Expr], constructed:
     // X.new uses instance initialize, even if X.initialize also exists.
     let class_side = constructed.is_none() && class_side_call(recv);
     let receiver_ty = constructed.or_else(|| recv.and_then(|r| r.ty.as_ref()));
-    let argument = |slot, arg: &Expr| emit_argument(recv, method, class_side, slot, arg, receiver_ty);
-    if let (head, Some(entries)) = crate::emit::shared::args::split_trailing_kwargs(args) {
-        if !entries.is_empty() {
-            let keys: Option<Vec<String>> = entries
-                .iter()
-                .map(|(k, _)| match &*k.node {
-                    ExprNode::Lit { value: Literal::Sym { value } } => {
-                        Some(camel(value.as_str()))
-                    }
-                    _ => None,
-                })
-                .collect();
-            if let Some(keys) = keys {
-                if method_params_for(recv, method, class_side).is_some_and(|p| keys.iter().all(|k| p.contains(k))) {
-                    let mut parts: Vec<String> = head
-                        .iter()
-                        .enumerate()
-                        .map(|(i, a)| argument(ArgSlot::Positional(i), a))
-                        .collect();
-                    for (k, (_, v)) in keys.iter().zip(entries.iter()) {
-                        parts.push(format!("{k} = {}", argument(ArgSlot::Keyword(k), v)));
-                    }
-                    return parts.join(", ");
-                }
-            }
-        }
-    }
-    args.iter()
-        .enumerate()
-        .map(|(i, a)| argument(ArgSlot::Positional(i), a))
-        .collect::<Vec<_>>()
-        .join(", ")
+    let mut parts = Vec::new();
+    visit_call_args(args, || method_params_for(recv, method, class_side), |slot, arg| {
+        let value = emit_argument(recv, method, class_side, slot, arg, receiver_ty);
+        parts.push(match slot {
+            ArgSlot::Keyword(k) => format!("{k} = {value}"),
+            ArgSlot::Positional(_) => value,
+        });
+    });
+    parts.join(", ")
 }
 
+// Rendering and raw write inference must agree on whether a trailing
+// keyword hash fills named slots or a single positional map parameter.
+fn visit_call_args(args: &[Expr], params: impl FnOnce() -> Option<HashSet<String>>,
+                   mut visit: impl FnMut(ArgSlot<'_>, &Expr)) {
+    if let (head, Some(entries)) = crate::emit::shared::args::split_trailing_kwargs(args)
+        && !entries.is_empty()
+        && let Some(params) = params()
+        && let Some(keys) = entries.iter().map(|(key, _)| match &*key.node {
+            ExprNode::Lit { value: Literal::Sym { value } } => Some(camel(value.as_str())),
+            _ => None,
+        }).collect::<Option<Vec<_>>>()
+        && keys.iter().all(|k| params.contains(k))
+    {
+        for (i, arg) in head.iter().enumerate() { visit(ArgSlot::Positional(i), arg); }
+        for (k, (_, v)) in keys.iter().zip(entries) { visit(ArgSlot::Keyword(k), v); }
+        return;
+    }
+    for (i, arg) in args.iter().enumerate() { visit(ArgSlot::Positional(i), arg); }
+}
+
+#[derive(Clone, Copy)]
 enum ArgSlot<'a> {
     Positional(usize),
     Keyword(&'a str),
@@ -2641,6 +2684,7 @@ enum ArgSlot<'a> {
 fn emit_argument(
     recv: Option<&Expr>, method: &str, class_side: bool, slot: ArgSlot<'_>, arg: &Expr, receiver_ty: Option<&crate::ty::Ty>,
 ) -> String {
+    use crate::Ty;
     if let Some(ty) = method_param_ty(recv, method, class_side, &slot)
         && (matches!(&*arg.node, ExprNode::Hash { .. } | ExprNode::Array { .. })
             || ty.tuple_branches(arg).is_some() || ty.tuple_sequence(arg).is_some() || ty.accepts_tuple_union(arg)
@@ -2652,6 +2696,14 @@ fn emit_argument(
                 && !args.is_empty() && ty.class_binder(id).is_some()
             {
                 return emit_generic_literal(arg, &ty.subst_self(receiver));
+            }
+            // For an erased receiver the writer projection is inferred from
+            // this argument. Pin invariant container literals to the same type.
+            if let Some(Ty::Class { args, .. }) = receiver_ty
+                && args.is_empty() && matches!(ty.peel_nilable(), Ty::TypeParam { .. })
+                && let Some(actual) = arg.ty.as_ref()
+            {
+                return emit_generic_literal(arg, actual);
             }
             if method == "initialize"
                 && let Some(storage) = ty.argument_storage_type(arg)
@@ -2671,7 +2723,7 @@ fn emit_argument(
 
 /// A generic constructor infers its invariant mutable containers from
 /// the argument. Pin nested literals to the same storage types as the IR.
-fn emit_generic_literal(arg: &Expr, ty: &crate::ty::Ty) -> String {
+pub(super) fn emit_generic_literal(arg: &Expr, ty: &crate::ty::Ty) -> String {
     use crate::ty::Ty;
     if let Some((last, prefix)) = ty.tuple_sequence(arg) {
         let outer = DECLARED.with(|d| d.borrow().clone());
@@ -2732,12 +2784,106 @@ fn emit_generic_literal(arg: &Expr, ty: &crate::ty::Ty) -> String {
     }
 }
 
-fn method_param_ty(
-    recv: Option<&Expr>,
-    method: &str,
-    class_side: bool,
-    slot: &ArgSlot<'_>,
-) -> Option<crate::ty::Ty> {
+/// A raw `Box` accepts any instantiation until a method consumes T. A call
+/// like `box.put(42)` needs `Box<in Long>`: callers may pass `Box<Long>` or
+/// `Box<Any?>`, and reads still have type `Any?` without an unchecked cast.
+pub(super) fn parameter_ty(ty: &crate::Ty, name: &crate::Symbol, method: &crate::dialect::MethodDef) -> String {
+    use crate::Ty;
+    let Ty::Class { id, args } = ty else { return kotlin_ty(ty) };
+    let class = type_name(id.0.as_str());
+    let Some(arity) = class_arity(&class).filter(|_| args.is_empty()) else { return kotlin_ty(ty) };
+
+    // Resolve implicit sends relative to the method being scanned, even
+    // when it is on another class. Instantiate inputs in that receiver.
+    struct Scope<'a> {
+        owner: &'a str,
+        class_side: bool,
+        receiver: Option<Ty>,
+    }
+    impl Scope<'_> {
+        fn bind(&self, ty: &Ty) -> Ty {
+            self.receiver.as_ref().map_or_else(|| ty.clone(), |r| ty.subst_self(r))
+        }
+    }
+
+    fn scan(e: &Expr, name: &crate::Symbol, id: &crate::ClassId, scope: &Scope<'_>,
+            inputs: &mut [Option<Ty>], active: &mut HashSet<(String, String, bool, usize)>) {
+        if matches!(&*e.node, ExprNode::Lambda { params, .. } if params.contains(name)) {
+            return;
+        }
+        if let ExprNode::Send { recv, method, args, .. } = &*e.node {
+            let implicit = matches!(recv.as_ref().map(|r| &*r.node), None | Some(ExprNode::SelfRef));
+            let owner = if implicit { scope.owner.to_owned() } else { parameter_owner(recv.as_ref()).unwrap_or_default() };
+            let side = if implicit { scope.class_side } else { class_side_call(recv.as_ref()) };
+            let constructor = method.as_str() == "new" && method_params_lookup(&owner, "new", side).is_none();
+            let (key, side) = if constructor { ("initialize", false) } else { (method.as_str(), side) };
+            let callee = RAW_METHODS.with(|m| parameter_entry(&m.borrow(), &owner, key, side).cloned());
+            let params = || match &callee {
+                Some(m) => Some(m.params.iter().filter(|p| !constructor || p.keyword || p.from_keyword)
+                    .map(|p| camel(p.name.as_str())).collect()),
+                None => method_params_up_chain(owner.clone(), key, side),
+            };
+            visit_call_args(args, params, |slot, arg| {
+                // A raw argument forwarded to a writer must accept the same
+                // inputs. Stop at cycles and keep separate specializations.
+                if matches!(&*arg.node, ExprNode::Var { name: n, .. } if n == name) {
+                    if let Some(m) = &callee && let Some(Ty::Fn(sig)) = &m.signature
+                        && let Some(i) = param_index(&sig.params, &slot)
+                        && let Some(param) = m.params.get(i)
+                        && matches!(&*sig.params[i].ty, Ty::Class { id: other, args } if other == id && args.is_empty())
+                    {
+                        let key = (owner.clone(), key.to_owned(), side, i);
+                        if active.insert(key.clone()) {
+                            let receiver = if constructor {
+                                e.ty.as_ref().map(|t| scope.bind(t))
+                            } else if implicit {
+                                scope.receiver.clone()
+                            } else {
+                                recv.as_ref().and_then(|r| r.ty.as_ref()).map(|t| scope.bind(t))
+                            };
+                            let next = Scope { owner: &owner, class_side: side, receiver };
+                            scan(&m.body, &param.name, id, &next, inputs, active);
+                            active.remove(&key);
+                        }
+                    }
+                }
+                let Some(r) = recv.as_ref() else { return };
+                if !matches!(&*r.node, ExprNode::Var { name: n, .. } if n == name) { return; }
+                let Some(formal) = method_param_ty(Some(r), method.as_str(), false, &slot) else { return };
+                let Ty::TypeParam { binder, index } = formal.peel_nilable() else { return };
+                if &binder.owner != id { return; }
+                let Some(input) = inputs.get_mut(*index) else { return };
+                let bound = scope.bind(arg.ty.as_ref().unwrap_or(&Ty::Untyped));
+                let mut actual = &bound;
+                if matches!(formal, Ty::Union { .. }) {
+                    if matches!(actual, Ty::Nil) { return; }
+                    actual = actual.peel_nilable();
+                }
+                *input = Some(match input.take() {
+                    Some(previous) if &previous != actual => Ty::Untyped,
+                    _ => actual.clone(),
+                });
+            });
+        }
+        e.node.for_each_child(&mut |child| scan(child, name, id, scope, inputs, active));
+    }
+
+    let mut inputs = vec![None; arity];
+    let owner = CURRENT_CLASS.with(|c| c.borrow().clone());
+    let scope = Scope {
+        owner: &owner,
+        class_side: method.receiver == crate::dialect::MethodReceiver::Class,
+        receiver: None,
+    };
+    scan(&method.body, name, id, &scope, &mut inputs, &mut HashSet::default());
+    let params = inputs.iter().map(|input| match input {
+        Some(ty) => format!("in {}", storage_ty(ty)),
+        None => "*".to_string(),
+    }).collect::<Vec<_>>();
+    format!("{class}<{}>", params.join(", "))
+}
+
+fn parameter_owner(recv: Option<&Expr>) -> Option<String> {
     let start = match recv.map(|r| &*r.node) {
         Some(ExprNode::Const { path }) => {
             type_name(&path.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("::"))
@@ -2748,6 +2894,26 @@ fn method_param_ty(
             _ => return None,
         },
     };
+    Some(start)
+}
+
+fn param_index(params: &[crate::ty::Param], slot: &ArgSlot<'_>) -> Option<usize> {
+    use crate::ty::ParamKind;
+    match slot {
+        ArgSlot::Keyword(name) => params.iter().position(|p|
+            matches!(p.kind, ParamKind::Keyword { .. }) && camel(p.name.as_str()) == *name),
+        ArgSlot::Positional(i) => params.iter().enumerate().filter(|(_, p)|
+            matches!(p.kind, ParamKind::Required | ParamKind::Optional)).nth(*i).map(|(i, _)| i),
+    }
+}
+
+fn method_param_ty(
+    recv: Option<&Expr>,
+    method: &str,
+    class_side: bool,
+    slot: &ArgSlot<'_>,
+) -> Option<crate::ty::Ty> {
+    let start = parameter_owner(recv)?;
     let mut cur = Some(start);
     let mut guard = 0;
     while let Some(c) = cur {
@@ -2757,15 +2923,7 @@ fn method_param_ty(
         }
         let found = METHOD_PARAM_TYS.with(|m| {
             parameter_entry(&m.borrow(), &c, method, class_side)
-                .and_then(|params| {
-                    use crate::ty::ParamKind;
-                    match slot {
-                        ArgSlot::Keyword(name) => params.iter().find(|p|
-                            matches!(p.kind, ParamKind::Keyword { .. }) && camel(p.name.as_str()) == *name),
-                        ArgSlot::Positional(i) => params.iter().filter(|p|
-                            matches!(p.kind, ParamKind::Required | ParamKind::Optional)).nth(*i),
-                    }
-                })
+                .and_then(|params| param_index(params, slot).map(|i| &params[i]))
                 .map(|p| (*p.ty).clone())
         });
         if found.is_some() {

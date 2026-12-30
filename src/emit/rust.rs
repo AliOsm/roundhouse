@@ -28,6 +28,8 @@ pub use runtime_method::emit_method;
 /// used in project emission.
 pub fn emit_library_classes(classes: &[crate::dialect::LibraryClass]) -> Result<String, String> {
     let mut classes = classes.to_vec();
+    let registry = decide::str_color::build_registry(&classes, &[]);
+    decide::str_color::color_classes(&mut classes, &registry);
     crate::analyze::mutates_self::propagate(&mut classes);
     decide::decide_classes(&mut classes);
     let ctx = collect_global_class_methods(&[], None, None, &[], &[], &[], &classes);

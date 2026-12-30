@@ -2422,9 +2422,8 @@ impl<'a> BodyTyper<'a> {
                 return ty;
             }
         }
-        // A tuple (a method returning `[a, b]` of mixed types — see
-        // `tuple_return_ty`) is still an Array at runtime: anything but
-        // destructuring reads it as one, over the union of its slots.
+        // Literal indexes can select a known tuple slot. Other array
+        // operations and reads after mutation use the union of the slots.
         if let Some(ty @ Ty::Tuple { elems }) = recv_ty {
             if method.as_str() == "[]" && let [index] = args
                 && let Some((selection, _)) = ty.tuple_index(index)
@@ -2436,10 +2435,7 @@ impl<'a> BodyTyper<'a> {
                     TupleIndex::Dynamic => elems.iter().cloned().fold(Ty::Nil, union_of),
                 };
             }
-            let as_array = Ty::Array {
-                elem: std::sync::Arc::new(elems.iter().cloned().reduce(union_of).unwrap_or(Ty::Untyped)),
-            };
-            return self.dispatch(Some(&as_array), method, block_ret, args);
+            return self.dispatch(Some(&tuple_as_array(elems)), method, block_ret, args);
         }
         // `Class[C]` — a method that returns the class object itself
         // (see `class_object_return_ty`). Dispatch reads it back as
@@ -4976,6 +4972,12 @@ fn non_nil_elem(elem: &Ty) -> Ty {
             }
         }
         other => other.clone(),
+    }
+}
+
+pub(super) fn tuple_as_array(elems: &[Ty]) -> Ty {
+    Ty::Array {
+        elem: std::sync::Arc::new(elems.iter().cloned().reduce(union_of).unwrap_or(Ty::Untyped)),
     }
 }
 

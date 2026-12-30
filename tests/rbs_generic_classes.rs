@@ -1716,6 +1716,7 @@ fun main() {
     check(NullableResult.reverse(false) == "ok")
     val ratings = Ratings<Long>(mutableMapOf("ok" to 42L, "nil" to null))
     check(ratings.lookup("ok", 1L) == 42L)
+    check(Ratings<Boolean>(mutableMapOf("no" to false)).lookup("no", true))
     check(ratings.orNil("ok") == 42L)
     for (key in listOf("nil", "absent")) {
         check(ratings.lookup(key, 1L) == 1L)
@@ -3206,4 +3207,95 @@ end
             assert!(code.contains("fun value(): String"), "{code}");
         }
     }
+}
+
+include!("support/rbs_generic_analysis_review.inc");
+include!("support/rbs_generic_call_review.inc");
+include!("support/rbs_generic_kotlin_review.inc");
+
+#[test]
+fn rust_optional_generic_result_observes_nil_and_preserves_owned_labels() {
+    let classes = parse_library_with_rbs(
+        br#"class Maybe
+  def initialize(item); @item = item; end
+  def optional(x); x; end
+  def self.label; "box"; end
+end
+class Check
+  def self.empty; Maybe.new(nil).optional(nil).nil?; end
+  def self.present; Maybe.new(1).optional(1).nil?; end
+end"#,
+        "class Maybe[T]\n @item: T\n def initialize: (T item) -> void\n def optional: (T x) -> T?\n def self.label: () -> String\nend\nclass Check\n def self.empty: () -> bool\n def self.present: () -> bool\nend",
+        "maybe.rb",
+    ).unwrap();
+    let mut rs = rust::emit_library_classes(&classes).unwrap();
+    rs.push_str(r#"
+fn main() {
+    assert_eq!(Maybe::label(), "box");
+    assert!(Check::empty());
+    assert!(!Check::present());
+}
+"#);
+    let dir = scratch::dir("rust-generic-nil");
+    std::fs::write(dir.join("main.rs"), rs).unwrap();
+    run(Command::new("rustc").current_dir(&dir).args(["--edition=2021", "main.rs", "-o", "probe"]));
+    run(&mut Command::new(dir.join("probe")));
+}
+
+#[test]
+fn rust_inner_test_class_shadows_an_app_class_with_type_parameters() {
+    use roundhouse::project::{BuildTarget, target_files};
+    let dir = box_app("inner-box");
+    std::fs::create_dir_all(dir.join("test/models")).unwrap();
+    std::fs::write(dir.join("test/models/article_test.rb"), r#"
+class ArticleTest < ActiveSupport::TestCase
+  class Box
+    def initialize(item); @item = item; end
+    def value; @item; end
+    def self.build; Box.new(1); end
+  end
+  def test_local_box
+    assert_equal 1, Box.build.value
+  end
+end
+"#).unwrap();
+    let mut app = roundhouse::ingest::ingest_app(&dir).unwrap();
+    roundhouse::analyze::Analyzer::new(&app).analyze(&mut app);
+    let files = target_files(&app, &dir, BuildTarget::Rust).unwrap();
+    assert!(files.iter().any(|(path, code)| path.ends_with("/models/box.rs") && code.contains("struct Box<T>")));
+    let (_, test) = files.iter().find(|(path, _)| path.ends_with("/tests/article.rs")).unwrap();
+    assert!(test.contains("struct Box {") && test.contains("fn build() -> Box {"), "{test}");
+}
+
+mod packed_json {
+    include!("support/rbs_generic_packed.inc");
+}
+
+#[test]
+fn rust_boxing_keeps_json_null_and_stringifies_only_the_key() {
+    let classes = parse_library_with_rbs(
+        br#"class Packed
+  def initialize(key, items, other); @key = key; @items = items; @other = other; end
+  def pack(key, value); [{key => value}, 1]; end
+end
+class Builder
+  def self.build; Packed.new(7, [1, nil], "x"); end
+end"#,
+        r#"class Packed[K, V]
+  @key: K
+  @items: Array[V]
+  @other: V
+  def initialize: (K key, Array[V] items, V other) -> void
+  def pack: (K key, V value) -> Array[Hash[K, V] | Integer]
+end
+class Builder
+  def self.build: () -> Packed[Integer, untyped]
+end"#,
+        "packed.rb",
+    ).unwrap();
+    let rs = rust::emit_library_classes(&classes).unwrap();
+    assert_eq!(rs.trim(), include_str!("support/rbs_generic_packed.inc").trim());
+    let packed = packed_json::Builder::build();
+    assert_eq!(packed.items, [serde_json::json!(1), serde_json::Value::Null]);
+    assert_eq!(packed.pack(7, serde_json::json!("ok"))[0], serde_json::json!({"7": "ok"}));
 }

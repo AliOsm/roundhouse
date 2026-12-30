@@ -159,7 +159,7 @@ impl<U: Clone + serde::Serialize> TupleReturn<U> {
     }
 
     pub fn mixed(&self, x: U) -> LocalTuple<serde_json::Value> {
-        LocalTuple::<serde_json::Value>::new((serde_json::to_value((x).clone()).expect("tuple component"), serde_json::Value::from("x")))
+        LocalTuple::<serde_json::Value>::new((serde_json::to_value((x).clone()).expect("tuple component"), serde_json::Value::from(("x").to_string())))
     }
 }
 #[derive(Clone, Default)]
