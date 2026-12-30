@@ -41,6 +41,10 @@ mod route_params;
 mod paginate_array_app;
 #[path = "emit_and_run/paginate_array.rs"]
 mod paginate_array;
+#[path = "support/paginate_helper_app.rs"]
+mod paginate_helper_app;
+#[path = "emit_and_run/paginate_helper.rs"]
+mod paginate_helper;
 #[path = "support/relation_argument_forms_app.rs"]
 mod relation_argument_forms_app;
 #[path = "emit_and_run/relation_argument_forms.rs"]

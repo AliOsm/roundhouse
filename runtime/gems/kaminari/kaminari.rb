@@ -140,4 +140,182 @@ module Kaminari
       raise NoMethodError, "undefined method '#{name}' for an instance of Kaminari::PaginatableArray" unless @paged
     end
   end
+
+  module Helpers
+    # What the pagination templates ask (`ingest::kaminari_views`): the pages near the one shown, and their links.
+    class Paginator
+      attr_reader :total_pages, :per_page, :remote, :number, :window, :left, :right
+
+      def initialize(total_pages, number, per_page, remote, path, query, params, param_name, window, left, right)
+        @total_pages = total_pages
+        @number = number
+        @per_page = per_page
+        @remote = remote
+        @path = path
+        @query = query
+        @params = params
+        @param_name = param_name.to_s
+        @window = window
+        @left = left
+        @right = right
+        @gapped = false
+      end
+
+      def many?
+        @total_pages > 1
+      end
+
+      def current_page
+        PageProxy.new(self, @number)
+      end
+
+      def each_page
+        relevant_pages.each { |number| yield PageProxy.new(self, number) }
+      end
+
+      def relevant_pages
+        near = (1..@left + 1).to_a | (@number - @window - 1..@number + @window + 1).to_a | (@total_pages - @right..@total_pages).to_a
+        near.sort.reject { |number| number < 1 || number > @total_pages }
+      end
+
+      def gapped?
+        @gapped
+      end
+
+      def gap
+        @gapped = true
+        self
+      end
+
+      # The link of a tag, which is then the last one shown.
+      def url_of(number)
+        @gapped = false
+        asked = {}
+        @query.each { |key, value| asked[key.to_s] = value }
+        %w[authenticity_token commit utf8 _method script_name original_script_name].each { |key| asked.delete(key) }
+        @params.each { |key, value| asked[key.to_s] = value }
+        asked = with_page(asked, @param_name.scan(/[\w.]+/), number <= 1 ? nil : number)
+        # As the router drops them, at the top alone.
+        given = {}
+        asked.each { |key, value| given[key] = value unless value.nil? }
+        query = ActiveSupport.to_query(given)
+        query.empty? ? @path : "#{@path}?#{query}"
+      end
+
+      def with_page(params, names, number)
+        out = {}
+        params.each { |key, value| out[key.to_s] = value }
+        name = names[0]
+        if names.length == 1
+          out[name] = number
+        else
+          inner = out[name]
+          out[name] = with_page(inner.is_a?(Hash) ? inner : {}, names[1..], number)
+        end
+        out
+      end
+    end
+
+    class PageProxy
+      attr_reader :number
+
+      def initialize(paginator, number)
+        @paginator = paginator
+        @number = number
+      end
+
+      def current?
+        @number == @paginator.number
+      end
+
+      def first?
+        @number == 1
+      end
+
+      def last?
+        @number == @paginator.total_pages
+      end
+
+      def prev?
+        @number == @paginator.number - 1
+      end
+
+      def next?
+        @number == @paginator.number + 1
+      end
+
+      def rel
+        if next?
+          "next"
+        elsif prev?
+          "prev"
+        end
+      end
+
+      def left_outer?
+        @number <= @paginator.left
+      end
+
+      def right_outer?
+        @paginator.total_pages - @number < @paginator.right
+      end
+
+      def inside_window?
+        (@paginator.number - @number).abs <= @paginator.window
+      end
+
+      def single_gap?
+        (@number == @paginator.number - @paginator.window - 1 && @number == @paginator.left + 1) ||
+          (@number == @paginator.number + @paginator.window + 1 && @number == @paginator.total_pages - @paginator.right)
+      end
+
+      def out_of_range?
+        @number > @paginator.total_pages
+      end
+
+      def was_truncated?
+        @paginator.gapped?
+      end
+
+      def display_tag?
+        left_outer? || right_outer? || inside_window? || single_gap?
+      end
+
+      def to_i
+        @number
+      end
+
+      def to_s
+        @number.to_s
+      end
+
+      def +(other)
+        @number + other.to_i
+      end
+
+      def -(other)
+        @number - other.to_i
+      end
+
+      def ==(other)
+        @number == other.to_i
+      end
+
+      def <(other)
+        @number < other.to_i
+      end
+
+      def >(other)
+        @number > other.to_i
+      end
+
+      def <=(other)
+        @number <= other.to_i
+      end
+
+      def >=(other)
+        @number >= other.to_i
+      end
+    end
+  end
 end

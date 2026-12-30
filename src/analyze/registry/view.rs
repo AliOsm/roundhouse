@@ -192,13 +192,7 @@ pub(in crate::analyze) fn register(
             .entry(Symbol::from(name.as_str()))
             .or_insert(Ty::Str);
     }
-    // View-side paginator helper renders to a SafeBuffer string,
-    // like the tag helpers above.
-    action_view
-        .instance_methods
-        .entry(Symbol::from("paginate"))
-        .or_insert(Ty::Str);
-    // will_paginate's view helper — same shape (the Rails tutorial's
+    // will_paginate's view helper — a String like the tag helpers above (the Rails tutorial's
     // `<%= will_paginate %>`), plus its `page_entries_info` caption.
     for m in ["will_paginate", "page_entries_info"] {
         action_view
