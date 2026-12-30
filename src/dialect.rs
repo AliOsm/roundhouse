@@ -846,6 +846,9 @@ pub struct Validation {
     /// writes the text into `message`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message_translation: Option<String>,
+    /// What a `message:` Proc answers (`proc { I18n.t("taken") }`), its record parameter read as `self`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_proc: Option<Expr>,
 }
 
 /// Inclusive or exclusive numeric range from `inclusion: { in: 1..3 }`.
