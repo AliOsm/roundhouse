@@ -23168,14 +23168,6 @@ mod solid_queue_worker;
 mod recurring_task_api;
 #[path = "emit_and_run/job_instance_enqueue.rs"]
 mod job_instance_enqueue;
-#[path = "support/param_rows_pluck_app.rs"]
-mod param_rows_pluck_app;
-#[path = "emit_and_run/param_rows_pluck.rs"]
-mod param_rows_pluck;
-#[path = "support/find_a_list_app.rs"]
-mod find_a_list_app;
-#[path = "emit_and_run/find_a_list.rs"]
-mod find_a_list;
 #[path = "support/job_keyword_defaults_app.rs"]
 mod job_keyword_defaults_app;
 #[path = "emit_and_run/job_keyword_defaults.rs"]
@@ -24724,6 +24716,14 @@ mod execution_context_per_test;
 mod included_setup_block_self;
 #[path = "emit_and_run/private_lifecycle_hooks.rs"]
 mod private_lifecycle_hooks;
+#[path = "support/param_rows_pluck_app.rs"]
+mod param_rows_pluck_app;
+#[path = "emit_and_run/param_rows_pluck.rs"]
+mod param_rows_pluck;
+#[path = "support/find_a_list_app.rs"]
+mod find_a_list_app;
+#[path = "emit_and_run/find_a_list.rs"]
+mod find_a_list;
 #[path = "emit_and_run/test_case_load_hooks.rs"]
 mod test_case_load_hooks;
 #[path = "emit_and_run/test_class_statement_between_constants.rs"]
