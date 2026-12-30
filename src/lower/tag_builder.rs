@@ -2122,6 +2122,25 @@ pub(crate) fn sti_route_stems(app: &crate::App) -> crate::det::HashMap<String, V
         .collect()
 }
 
+/// The STI bases whose rows name a form's fields by their own class. Not one whose family answers `model_name` itself,
+/// as `def self.model_name = Room.model_name` does to keep them all `room`.
+pub(crate) fn sti_named_by_row(app: &crate::App) -> crate::det::HashSet<String> {
+    let own_name = |class: &crate::ident::ClassId| {
+        let named = |m: &crate::dialect::MethodDef| m.name.as_str() == "model_name";
+        app.models.iter().any(|m| m.name == *class && m.methods().any(named))
+            || app.library_classes.iter().any(|lc| lc.name == *class && lc.methods().any(named))
+    };
+    // A module of the app's with one may reach any of them.
+    if app.library_classes.iter().any(|lc| lc.is_module && lc.methods().any(|m| m.name.as_str() == "model_name")) {
+        return Default::default();
+    }
+    app.models
+        .iter()
+        .filter(|m| !m.sti_subclass_names.is_empty() && !own_name(&m.name) && !m.sti_subclass_names.iter().any(own_name))
+        .map(|m| m.name.0.as_str().to_string())
+        .collect()
+}
+
 /// `Rooms::Open` → `rooms_open`, the stem of its route helpers.
 pub(crate) fn class_route_stem(class: &str) -> String {
     class.split("::").map(crate::naming::snake_case).collect::<Vec<_>>().join("_")

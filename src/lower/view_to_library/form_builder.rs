@@ -3911,7 +3911,7 @@ fn mentions_var(e: &Expr, name: &Symbol) -> bool {
 
 /// What stands for the name of a `fields_for` of its own that the page works out, followed by its number and `[name]`, or
 /// `_name` in an `id`.
-const FORMLESS_NAME_MARK: &str = "rhformlessmark";
+pub(super) const FORMLESS_NAME_MARK: &str = "rhformlessmark";
 
 /// `fields_for "loan[cards_attributes][#{i}]", card do |f|` outside a form: fields named for the name, over the record.
 pub(super) fn emit_formless_fields_for(span: Span, args: &[Expr], block: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
@@ -4372,7 +4372,7 @@ fn raise_where_handed(e: &mut Expr, param: &str) {
 }
 
 /// `cf: cf`, or `locals: { cf: cf }`: the builder itself, not `cf.object`.
-fn holds_builder(e: &Expr, param: &str) -> bool {
+pub(super) fn holds_builder(e: &Expr, param: &str) -> bool {
     match &*e.node {
         ExprNode::Var { name, .. } => name.as_str() == param,
         ExprNode::Hash { entries, .. } => entries.iter().any(|(_, v)| holds_builder(v, param)),

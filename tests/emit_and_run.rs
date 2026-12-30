@@ -24549,6 +24549,10 @@ mod select_without_text_key;
 mod self_join_nested_hop;
 #[path = "emit_and_run/sti_custom_inheritance_column.rs"]
 mod sti_custom_inheritance_column;
+#[path = "support/sti_field_names_app.rs"]
+mod sti_field_names_app;
+#[path = "emit_and_run/sti_field_names.rs"]
+mod sti_field_names;
 #[path = "emit_and_run/where_bound_sql_literal.rs"]
 mod where_bound_sql_literal;
 

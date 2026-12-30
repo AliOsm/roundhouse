@@ -369,7 +369,7 @@ fn emit_form_inline(
     let record_local = find_kwarg_local_name(args).filter(|name| form_for.is_none() || ctx.locals.iter().any(|l| l == name));
 
     let synth_record = format!("{}_record", form_param.as_str());
-    let Some(comps) = classify_form_with_components(args, ctx, &synth_record) else {
+    let Some(mut comps) = classify_form_with_components(args, ctx, &synth_record) else {
         // Dynamic options Hash / keyword splat (`form_with(**footer) do ... end`)
         // on the Ruby family: render `<form ...>` + hidden inputs at runtime via
         // `ViewHelpers.form_with_open_tag`, walk the block body, and close `</form>`.
@@ -460,6 +460,10 @@ fn emit_form_inline(
         return vec![accumulator_append_call(lit_str(String::new()), ctx)];
     };
 
+    let row_name = named_by_row(&comps, args, body, form_param.as_str(), ctx);
+    if let Some((mark, _)) = &row_name {
+        comps.model_name = format!("{mark}[name]");
+    }
     let mut out: Vec<Expr> = form_with_entry(ctx).into_iter().collect();
 
     // Bind locals before emitting the open tag so the open-tag's
@@ -771,7 +775,42 @@ fn emit_form_inline(
         ctx,
     ));
 
+    if let Some((mark, name)) = row_name {
+        // No escaping of its own, nor a spelling for an id: a class's name has nothing that needs either.
+        let read = Expr::new(Span::synthetic(), ExprNode::Var { id: VarId(0), name: name.clone() });
+        for statement in &mut out {
+            super::form_builder::mark_text(statement, &format!("{mark}[name]"), &read, &read);
+            super::form_builder::mark_text(statement, &format!("{mark}_name"), &read, &read);
+        }
+        let bound = |e: &Expr| matches!(&*e.node, ExprNode::Assign { target: LValue::Var { name, .. }, .. } if *name == record_var);
+        let at = out.iter().position(bound).map_or(0, |at| at + 1);
+        let record = Expr::new(Span::synthetic(), ExprNode::Var { id: VarId(0), name: record_var.clone() });
+        let value = send(Some(record), "dom_prefix", Vec::new(), None, true);
+        out.insert(at, Expr::new(Span::synthetic(), ExprNode::Assign { target: LValue::Var { id: VarId(0), name }, value }));
+    }
     out
+}
+
+/// The mark and the local of a form's name that only its row tells: `form_with model: Paper.find(9)` names its fields
+/// `memo[…]` where that row is a Memo. None for any other form, whose name is written as it is.
+fn named_by_row(comps: &FormWithComponents, args: &[Expr], body: &Expr, form_param: &str, ctx: &ViewCtx) -> Option<(String, Symbol)> {
+    let Some(crate::ty::Ty::Class { id, .. }) = comps.model.ty.as_ref().map(crate::ty::Ty::peel_nilable) else { return None };
+    let made = matches!(&*comps.model.node, ExprNode::Send { method, .. } if method.as_str() == "new");
+    let scoped = args.iter().any(|arg| matches!(&*arg.node, ExprNode::Hash { entries, .. }
+        if entries.iter().any(|(k, _)| matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "scope"))));
+    // Not beside a partial handed the builder: its fields are named once, for the base class.
+    fn hands(e: &Expr, param: &str) -> bool {
+        let mut found = matches!(&*e.node, ExprNode::Send { recv: None, method, args, .. }
+            if method.as_str() == "render" && args.iter().any(|a| super::form_builder::holds_builder(a, param)));
+        e.node.for_each_child(&mut |c| found = found || hands(c, param));
+        found
+    }
+    if made || scoped || !ctx.sti_named_by_row.contains(id.0.as_str()) || hands(body, form_param) {
+        return None;
+    }
+    let seq = ctx.temp_seq.get();
+    ctx.temp_seq.set(seq + 1);
+    Some((format!("{}{seq}", super::form_builder::FORMLESS_NAME_MARK), Symbol::from(format!("rh_form_name_{seq}"))))
 }
 
 /// Which of `form_with`'s options actually become `<form>` attributes,
@@ -3304,6 +3343,7 @@ mod tests {
             model_lineage: Default::default(),
             slug_models: Default::default(),
             sti_route_stems: Default::default(),
+            sti_named_by_row: Default::default(),
             bool_readers: Default::default(),
             int_readers: Default::default(),
             scalar_columns: Default::default(),

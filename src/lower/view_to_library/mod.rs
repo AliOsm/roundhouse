@@ -284,6 +284,7 @@ pub struct ViewLowerCtx<'a> {
     model_lineage: std::rc::Rc<crate::det::HashMap<String, Vec<String>>>,
     slug_models: std::rc::Rc<crate::det::HashSet<String>>,
     sti_route_stems: std::rc::Rc<crate::det::HashMap<String, Vec<String>>>,
+    sti_named_by_row: std::rc::Rc<crate::det::HashSet<String>>,
     bool_readers: std::rc::Rc<crate::det::HashMap<String, crate::det::HashSet<String>>>,
     int_readers: std::rc::Rc<crate::det::HashMap<String, crate::det::HashSet<String>>>,
     scalar_columns: std::rc::Rc<crate::det::HashMap<String, crate::det::HashSet<String>>>,
@@ -420,6 +421,7 @@ impl<'a> ViewLowerCtx<'a> {
             ),
             model_lineage: std::rc::Rc::new(model_lineage(app)),
             sti_route_stems: std::rc::Rc::new(crate::lower::tag_builder::sti_route_stems(app)),
+            sti_named_by_row: std::rc::Rc::new(crate::lower::tag_builder::sti_named_by_row(app)),
             slug_models: std::rc::Rc::new(
                 app.models
                     .iter()
@@ -1409,6 +1411,7 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
         model_lineage: lx.model_lineage.clone(),
         slug_models: lx.slug_models.clone(),
         sti_route_stems: lx.sti_route_stems.clone(),
+        sti_named_by_row: lx.sti_named_by_row.clone(),
         bool_readers: lx.bool_readers.clone(),
         int_readers: lx.int_readers.clone(),
         scalar_columns: lx.scalar_columns.clone(),
@@ -8348,6 +8351,8 @@ pub(super) struct ViewCtx {
     pub(super) slug_models: std::rc::Rc<crate::det::HashSet<String>>,
     /// STI base → subclass route stems (`tag_builder::sti_route_stems`).
     pub(super) sti_route_stems: std::rc::Rc<crate::det::HashMap<String, Vec<String>>>,
+    /// The STI bases whose forms are named by the row (`tag_builder::sti_named_by_row`).
+    pub(super) sti_named_by_row: std::rc::Rc<crate::det::HashSet<String>>,
     /// Per-model bool-reader names (`bool_reader_names`): Boolean
     /// columns + bool typed_store attrs. `f.check_box` grounds its
     /// checked state through these (typed ternary instead of the
