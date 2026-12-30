@@ -699,10 +699,34 @@ mod partial_named_name;
 mod named_segments_contract;
 #[path = "emit_and_run/named_segments.rs"]
 mod named_segments;
+#[path = "support/controller_turbo_streams.rs"]
+mod controller_turbo_streams_contract;
+#[path = "emit_and_run/controller_turbo_streams.rs"]
+mod controller_turbo_streams;
+#[path = "support/turbo_counts.rs"]
+mod turbo_counts_contract;
+#[path = "emit_and_run/turbo_counts.rs"]
+mod turbo_counts;
+#[path = "support/view_test_calls.rs"]
+mod view_test_calls_contract;
+#[path = "emit_and_run/view_test_calls.rs"]
+mod view_test_calls;
+#[path = "support/turbo_view_helpers.rs"]
+mod turbo_view_helpers_contract;
+#[path = "emit_and_run/turbo_view_helpers.rs"]
+mod turbo_view_helpers;
 #[path = "support/turbo_target_escape.rs"]
 mod turbo_target_escape_contract;
 #[path = "emit_and_run/turbo_target_escape.rs"]
 mod turbo_target_escape;
+#[path = "support/test_creates.rs"]
+mod test_creates_contract;
+#[path = "emit_and_run/test_creates.rs"]
+mod test_creates;
+#[path = "support/broadcasts_declared.rs"]
+mod broadcasts_declared_contract;
+#[path = "emit_and_run/broadcasts_declared.rs"]
+mod broadcasts_declared;
 #[path = "support/turbo_forms.rs"]
 mod turbo_forms_contract;
 #[path = "emit_and_run/turbo_forms.rs"]
@@ -743,6 +767,10 @@ mod gem_routes;
 mod route_request_guards;
 #[path = "support/option_dsl.rs"]
 mod option_dsl;
+#[path = "support/owner_create_app.rs"]
+mod owner_create_app;
+#[path = "emit_and_run/owner_create.rs"]
+mod owner_create;
 #[path = "emit_and_run/option_dsl.rs"]
 mod option_dsl_runs;
 #[path = "support/string_truncate.rs"]
@@ -1202,6 +1230,10 @@ mod inline_filter_guard;
 mod concern_guarded_filter;
 #[path = "emit_and_run/before_action_return.rs"]
 mod before_action_return;
+#[path = "support/before_commit_app.rs"]
+mod before_commit_app;
+#[path = "emit_and_run/before_commit.rs"]
+mod before_commit;
 #[path = "emit_and_run/sti_global_id.rs"]
 mod sti_global_id;
 #[path = "emit_and_run/sti_has_many.rs"]
@@ -23070,6 +23102,10 @@ mod solid_queue_surface;
 mod included_block_attribute_writes;
 #[path = "support/included_block_app.rs"]
 mod included_block_app;
+#[path = "support/accessor_without_default_app.rs"]
+mod accessor_without_default_app;
+#[path = "emit_and_run/accessor_without_default.rs"]
+mod accessor_without_default;
 #[path = "emit_and_run/included_block_statements.rs"]
 mod included_block_statements;
 #[path = "emit_and_run/concern_call_order.rs"]
@@ -23112,6 +23148,10 @@ mod solid_queue_worker;
 mod recurring_task_api;
 #[path = "emit_and_run/job_instance_enqueue.rs"]
 mod job_instance_enqueue;
+#[path = "support/job_keyword_defaults_app.rs"]
+mod job_keyword_defaults_app;
+#[path = "emit_and_run/job_keyword_defaults.rs"]
+mod job_keyword_defaults;
 #[path = "emit_and_run/delegate_missing_to.rs"]
 mod delegate_missing_to;
 #[path = "support/delegate_over_ignored_column_app.rs"]
@@ -23188,6 +23228,8 @@ mod roda_form_fields;
 mod boolop_precedence;
 #[path = "emit_and_run/concern_marker_then_copy.rs"]
 mod concern_marker_then_copy;
+#[path = "emit_and_run/concern_extend_order.rs"]
+mod concern_extend_order;
 #[path = "emit_and_run/concern_with_options.rs"]
 mod concern_with_options;
 

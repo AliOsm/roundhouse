@@ -2442,10 +2442,28 @@ fn read_parsed_number(expr: &mut Expr, attr: &Symbol) {
     {
         return read_parsed_number(else_branch, attr);
     }
+    whole_bound(expr, attr);
     expr.node.for_each_child_mut(&mut |c| read_parsed_number(c, attr));
     if matches!(&*expr.node, ExprNode::Ivar { name } if name == attr) {
         let support = class_const(&ClassId(Symbol::from("ActiveSupport")));
         *expr = send(support, "numericality_number", vec![nil(), ivar(attr)]);
+    }
+}
+
+/// A whole bound `@attr` is compared with is an Integer again (`1`, not `1.0`), for the parsed number that takes the
+/// place of `@attr`: a Rational is compared with it exactly.
+pub(crate) fn whole_bound(expr: &mut Expr, attr: &Symbol) {
+    if let ExprNode::Send { recv: Some(recv), method, args, .. } = &mut *expr.node
+        && matches!(&*recv.node, ExprNode::Ivar { name } if name == attr)
+        && matches!(method.as_str(), "<" | "<=" | ">" | ">=" | "==" | "!=")
+        && let [bound] = args.as_mut_slice()
+        && let ExprNode::Lit { value } = &mut *bound.node
+        && let Literal::Float { value: float } = value
+        && *float == float.trunc()
+        && float.abs() < 9_007_199_254_740_992.0
+    {
+        *value = Literal::Int { value: *float as i64 };
+        bound.ty = Some(Ty::Int);
     }
 }
 

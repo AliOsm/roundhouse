@@ -1268,6 +1268,11 @@ fn report_unemitted_library_classes(app: &App, target: BuildTarget) {
         if lc.is_module || lc.origin.is_some() || !is_plain_ruby_class(app, lc) {
             continue;
         }
+        if matches!(target, BuildTarget::Rust | BuildTarget::Kotlin)
+            && crate::lower::model_to_library::emits_generic_class(app, lc)
+        {
+            continue;
+        }
         let span = lc
             .methods().next()
             .map(|m| m.name_span)
@@ -1526,6 +1531,11 @@ fn reject_model_name_collisions(app: &App, target: BuildTarget) -> Result<(), St
         }
         for spec in crate::lower::controller_to_library::params::collect_specs(&app.controllers).iter() {
             names.push((spec.class_id.0.as_str().to_string(), spec.span, "the params class".to_string()));
+        }
+    }
+    if rust {
+        for class in app.library_classes.iter().filter(|c| crate::lower::model_to_library::emits_generic_class(app, c)) {
+            names.push((class.name.0.as_str().to_string(), class.parent_span, "the generic class".to_string()));
         }
     }
     // Only where they are written: elsewhere the class is refused already (`report_unemitted_library_classes`).
@@ -2236,6 +2246,10 @@ fn inject_spinel_active_support_requires(files: &mut Vec<(String, String)>, app:
     let mut requires = String::from("class String\n");
     for (alias, method) in crate::lower::string_core_ext::STRING_ALIASES {
         requires.push_str(&format!("  alias_method :{alias}, :{method}\n"));
+    }
+    // A call the lowering left on a receiver not known to be a String alone: a column that may be null, a view's, a test's.
+    if own(&|text| text.replace("Inflector.parameterize", "").contains(".parameterize")) {
+        requires.push_str("  def parameterize(separator: \"-\", preserve_case: false)\n    Inflector.parameterize_with(self, separator.to_s, preserve_case)\n  end\n");
     }
     requires.push_str("end\n");
     let mut sigs = Vec::new();
@@ -3663,6 +3677,12 @@ fn report_native_ruby_syntax(app: &App, target: BuildTarget) {
                     && matches!(&*operand.node, ExprNode::Send { recv: Some(r), method, args, block: None, .. }
                         if method.as_str() == "const_get" && !matches!(&*r.node, ExprNode::Const { .. })
                             && matches!(args.as_slice(), [a] if matches!(&*a.node, ExprNode::Lit { value: crate::expr::Literal::Sym { .. } }))) => None,
+            // `defined?(@@x)`: Spinel answers whether a line that has run set it, up the hierarchy too, as CRuby does.
+            // While the program loads, only the one ingest writes, which guards the nil a `mattr_accessor` with no
+            // `default:` starts with (`mattr_nil_seed`): the emitted body can move one the app wrote past a write of `@@x`.
+            ExprNode::Defined { operand }
+                if target == BuildTarget::Spinel && (!load_time || operand.span.is_synthetic())
+                    && matches!(&*operand.node, ExprNode::Var { name, .. } if name.as_str().starts_with("@@")) => None,
             ExprNode::Defined { .. } => Some("runtime defined? query"),
             // A `define_method` block's `&block`, kept by ingest: only the Ruby emitter (Spinel's and Roda's too) binds it.
             ExprNode::Lambda { block_param: Some(_), .. } if !matches!(target, BuildTarget::Spinel | BuildTarget::Roda) => {
@@ -3919,7 +3939,7 @@ fn report_ruby_only_sends(app: &App, target: BuildTarget) {
             || app.library_classes.iter().any(|class| class.methods().any(|method| method.name.as_str() == name))
             || app.controllers.iter().any(|controller| controller.actions().any(|action| action.name.as_str() == name))
     };
-    let kernel: Vec<&str> = ["Rational", "Integer", "Float", "throw", "catch", "update_attribute", "attribute_in_database", "attribute_present?", "increment!", "decrement!", "mark_for_destruction", "marked_for_destruction?", "create_or_find_by", "create_or_find_by!", "find_by_sql", "cache_page", "expire_page", "page_cache_directory", "view_context"]
+    let kernel: Vec<&str> = ["Rational", "Integer", "Float", "throw", "catch", "update_attribute", "update_attribute!", "attribute_in_database", "attribute_present?", "increment!", "decrement!", "mark_for_destruction", "marked_for_destruction?", "create_or_find_by", "create_or_find_by!", "find_by_sql", "cache_page", "expire_page", "page_cache_directory", "view_context"]
         .into_iter()
         .filter(|name| !defines(name))
         .collect();
@@ -4001,7 +4021,7 @@ fn report_ruby_only_sends(app: &App, target: BuildTarget) {
                 (Some(_), "new") if admitted => Some("Kernel#Pathname"),
                 (None, "throw") if kernel.contains(&"throw") => Some("Kernel#throw"),
                 (None, "catch") if kernel.contains(&"catch") => Some("Kernel#catch"),
-                (_, "update_attribute") if kernel.contains(&"update_attribute") => Some("ActiveRecord::Base#update_attribute"),
+                (_, name @ ("update_attribute" | "update_attribute!")) if kernel.contains(&name) => Some("ActiveRecord::Base#update_attribute"),
                 (_, name @ ("mark_for_destruction" | "marked_for_destruction?")) if kernel.contains(&name) => Some("ActiveRecord::Base#mark_for_destruction"),
                 // The bare form: `touch: true` is written out where it is called (`lower::column_ops`).
                 (_, name @ ("increment!" | "decrement!")) if kernel.contains(&name) => Some("ActiveRecord::Base#increment!"),
@@ -5193,6 +5213,14 @@ fn target_files_inner(
         Some(lowered) => {
             with_redirects = lowered;
             &with_redirects
+        }
+        None => app,
+    };
+    let with_view_calls;
+    let app = match crate::lower::view_calls::lower_for_target(app, target) {
+        Some(lowered) => {
+            with_view_calls = lowered;
+            &with_view_calls
         }
         None => app,
     };

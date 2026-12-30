@@ -114,26 +114,33 @@ pub fn rewrite_assoc_create_with_models_in_place_opts(
     })
 }
 
+/// The `has_many` that `class` or the nearest of its parents declares as `assoc`, and the model that declares it.
+fn declared_has_many<'a>(
+    models: &'a [crate::dialect::Model],
+    class: &str,
+    assoc: &Symbol,
+) -> Option<(&'a crate::dialect::Model, &'a crate::dialect::Association)> {
+    let mut model = models.iter().find(|m| m.name.0.as_str() == class)?;
+    for _ in 0..models.len() {
+        if let Some(found) = model.associations().filter(|a| a.name() == assoc).last() {
+            return matches!(found, crate::dialect::Association::HasMany { .. }).then_some((model, found));
+        }
+        // An override in between is what the call reaches.
+        if model.methods().any(|m| m.name == *assoc && m.receiver == crate::dialect::MethodReceiver::Instance) {
+            return None;
+        }
+        let parent = model.parent.as_ref()?;
+        model = models.iter().find(|m| m.name == *parent)?;
+    }
+    None
+}
+
 fn assoc_create_rewrite(
     e: &Expr,
     models: &[crate::dialect::Model],
     owner_objects: bool,
     keep_scoped_creates: bool,
 ) -> Option<Expr> {
-    // (target class, declared foreign key, owner column it matches).
-    // The key and column are the declaration's own: a `foreign_key:` or
-    // `primary_key:` is not derivable from the owner's name and `id`.
-    let declared_target = |parent: &str, assoc: &str| -> Option<(String, Symbol, Symbol)> {
-        let model = models.iter().find(|m| m.name.0.as_str() == parent)?;
-        model.associations().find_map(|a| match a {
-            crate::dialect::Association::HasMany { name, target, foreign_key, .. }
-                if name.as_str() == assoc =>
-            {
-                Some((target.0.as_str().to_string(), foreign_key.clone(), a.owner_key()))
-            }
-            _ => None,
-        })
-    };
     let ExprNode::Send {
         recv: Some(outer_recv),
         method: outer_method,
@@ -173,10 +180,18 @@ fn assoc_create_rewrite(
         Some(Ty::Class { id, .. }) => id.0.as_str().to_string(),
         _ => return None,
     };
-    let declared = declared_target(&parent_class, assoc_method.as_str());
+    let declaration = declared_has_many(models, &parent_class, assoc_method);
+    // (target class, declared foreign key, owner column it matches).
+    // The key and column are the declaration's own: a `foreign_key:` or
+    // `primary_key:` is not derivable from the owner's name and `id`.
+    let declared = declaration.and_then(|(_, a)| match a {
+        crate::dialect::Association::HasMany { target, foreign_key, .. } => {
+            Some((target.0.as_str().to_string(), foreign_key.clone(), a.owner_key()))
+        }
+        _ => None,
+    });
     if keep_scoped_creates
-        && declared.is_some()
-        && models.iter().find(|m| m.name.0.as_str() == parent_class).is_some_and(|m| {
+        && declaration.is_some_and(|(m, _)| {
             let scoped_create = matches!(outer_method_str, "create" | "create!")
                 && m.associations().any(|a| {
                     matches!(
@@ -226,41 +241,36 @@ fn assoc_create_rewrite(
         }
     }
     let inverse = if owner_objects {
-        models.iter().find(|m| m.name.0.as_str() == parent_class).and_then(|owner| {
-            owner
-                .associations()
-                .find(|a| matches!(a, crate::dialect::Association::HasMany { name, .. } if name == assoc_method))
-                .and_then(|a| {
-                    if let crate::dialect::Association::HasMany {
-                        target,
-                        foreign_key,
-                        through: None,
-                        as_interface: None,
-                        inverse_of: Some(inv),
-                        ..
-                    } = a
-                    {
-                        if a.owner_key().as_str() == "id"
-                            && models.iter().find(|tm| &tm.name == target).is_some_and(|tm| {
-                                tm.associations().any(|ta| {
-                                    matches!(
-                                        ta,
-                                        crate::dialect::Association::BelongsTo {
-                                            name: bt,
-                                            foreign_key: bt_fk,
-                                            polymorphic: false,
-                                            primary_key: None,
-                                            ..
-                                        } if bt == inv && bt_fk == foreign_key
-                                    )
-                                })
-                            })
-                        {
-                            return Some(inv.clone());
-                        }
-                    }
-                    crate::lower::scope_chain::automatic_inverse(models, owner, a)
-                })
+        declaration.and_then(|(owner, a)| {
+            if let crate::dialect::Association::HasMany {
+                target,
+                foreign_key,
+                through: None,
+                as_interface: None,
+                inverse_of: Some(inv),
+                ..
+            } = a
+            {
+                if a.owner_key().as_str() == "id"
+                    && models.iter().find(|tm| &tm.name == target).is_some_and(|tm| {
+                        tm.associations().any(|ta| {
+                            matches!(
+                                ta,
+                                crate::dialect::Association::BelongsTo {
+                                    name: bt,
+                                    foreign_key: bt_fk,
+                                    polymorphic: false,
+                                    primary_key: None,
+                                    ..
+                                } if bt == inv && bt_fk == foreign_key
+                            )
+                        })
+                    })
+                {
+                    return Some(inv.clone());
+                }
+            }
+            crate::lower::scope_chain::automatic_inverse(models, owner, a)
         })
     } else {
         None
@@ -302,6 +312,16 @@ fn assoc_create_rewrite(
         ),
     };
 
+    let mut owner_entries = vec![fk_entry];
+    if let Some((owner, crate::dialect::Association::HasMany { as_interface: Some(interface), .. })) = declaration {
+        let base = crate::lower::scope_chain::table_base(models, owner);
+        let sym = Symbol::from(format!("{interface}_type"));
+        owner_entries.push((
+            Expr::new(e.span, ExprNode::Lit { value: crate::expr::Literal::Sym { value: sym } }),
+            Expr::new(e.span, ExprNode::Lit { value: crate::expr::Literal::Str { value: base.name.0.as_str().to_string() } }),
+        ));
+    }
+
     // Merge FK entry with original kwargs/hash. Real-blog's
     // `article.comments.create!(commenter:, body:)` parses the
     // trailing kwargs as a single Hash arg. The FK goes LAST: the
@@ -312,11 +332,11 @@ fn assoc_create_rewrite(
     // DROPPING the caller's attributes (every message the helper made
     // failed "Creator must exist"). Two or more arguments decline.
     let merged_hash = match outer_args.as_slice() {
-        [] => Expr::new(e.span, ExprNode::Hash { entries: vec![fk_entry], kwargs: true }),
+        [] => Expr::new(e.span, ExprNode::Hash { entries: owner_entries, kwargs: true }),
         [arg] => match &*arg.node {
             ExprNode::Hash { entries, kwargs } => {
                 let mut new_entries = entries.clone();
-                new_entries.push(fk_entry);
+                new_entries.extend(owner_entries);
                 Expr::new(arg.span, ExprNode::Hash { entries: new_entries, kwargs: *kwargs })
             }
             _ => Expr::new(
@@ -326,7 +346,7 @@ fn assoc_create_rewrite(
                     method: Symbol::from("merge"),
                     args: vec![Expr::new(
                         e.span,
-                        ExprNode::Hash { entries: vec![fk_entry], kwargs: true },
+                        ExprNode::Hash { entries: owner_entries, kwargs: true },
                     )],
                     block: None,
                     parenthesized: true,

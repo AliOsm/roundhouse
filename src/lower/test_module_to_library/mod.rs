@@ -9,6 +9,7 @@
 //! kind as `Method`.
 
 pub mod inline_assertions;
+pub mod model_subclasses;
 
 use crate::det::HashMap;
 

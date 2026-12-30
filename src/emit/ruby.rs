@@ -307,6 +307,7 @@ fn materialize_models_with_param_binds(
 }
 
 pub fn emit_lowered_models(app: &App) -> Vec<EmittedFile> {
+    let _indexes = library::install_lookup_indexes(app);
     let (lcs, params_specs) = lowered_model_lcs(app);
     emit_model_classes(&lcs, app, &params_specs)
 }
@@ -2078,10 +2079,16 @@ fn emit_spinel_with_param_binds_inner(app: &App, param_binds: bool, cruby: bool)
         // `unsupported` entries into campfire's ledger — the same gaps,
         // counted twice, which is worse than not knowing.
         let model_registry = crate::lower::model_to_library::request_finder_registry(&app.models, &app.schema, false);
+        let subclasses = crate::lower::test_module_to_library::model_subclasses::model_subclasses(app, &model_registry);
+        let mut test_models = std::borrow::Cow::Borrowed(&app.models[..]);
+        if !subclasses.is_empty() {
+            test_models.to_mut().extend(subclasses.iter().map(|(model, _)| model.clone()));
+        }
         let fixture_extras: Vec<(crate::ident::ClassId, crate::analyze::ClassInfo)> = fixture_lcs
             .iter()
             .map(|lc| (lc.name.clone(), crate::lower::class_info_from_library_class(lc)))
             .chain(model_registry.iter().map(|(id, info)| (id.clone(), info.clone())))
+            .chain(subclasses.into_iter().map(|(model, info)| (model.name, info)))
             .collect();
         // A test body's `_url` answers absolute, on the session's host,
         // as the Ruby family's jbuilder `_url` does (see the pass).
@@ -2090,7 +2097,7 @@ fn emit_spinel_with_param_binds_inner(app: &App, param_binds: bool, cruby: bool)
         let mut test_lowered = crate::lower::test_module_to_library::lower_test_modules_with_inner_full(
             &test_modules,
             &app.fixtures,
-            &app.models,
+            &test_models,
             fixture_extras,
             &crate::lower::routes::ruby_family_helper_id_segments(app),
             &crate::lower::routes::direct_helper_names(app),

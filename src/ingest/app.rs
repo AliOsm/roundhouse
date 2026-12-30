@@ -3951,6 +3951,8 @@ end
     // Rails conventions can't fully type on their own. Recursively
     // walk the sig dir, parse each file, merge into app.rbs_signatures
     // keyed by the declared class/module's fully-qualified name.
+    let mut receivers = crate::rbs::LibraryReceivers::default();
+    let mut app_fields = Vec::new();
     let sig_dir = dir.join("sig");
     if vfs.is_dir(&sig_dir) {
         let mut stack = vec![sig_dir];
@@ -3967,14 +3969,17 @@ end
                 }
                 let Some(source) = read_to_string_or_ledger(vfs, &entry)? else { continue };
                 let path_str = entry.display().to_string();
-                let (parsed, spellings) = crate::rbs::collect_spellings(|| crate::rbs::parse_app_signatures(&source));
+                let (parsed, spellings) = crate::rbs::collect_spellings(|| crate::rbs::parse_sidecar(&source, None, Some(&mut receivers)));
                 let parsed = parsed.map_err(|message| {
                     IngestError::Parse {
                         file: path_str.clone(),
                         message,
                     }
                 });
-                if let Some(sigs) = unwrap_or_record(parsed)? {
+                let sidecar = unwrap_or_record(parsed)?;
+                let has_fields = sidecar.is_some() && source.contains('@');
+                if let Some(sidecar) = sidecar {
+                    let sigs = sidecar.for_libraries(&app, None);
                     let instance = crate::rbs::parse_unambiguous_instance_method_names(&source).unwrap_or_default();
                     for (class_id, methods) in sigs {
                         // This file's word on each method wins, so it also says which side it was declared on.
@@ -4005,6 +4010,9 @@ end
                         app.rbs_includes.entry(class_id).or_default().extend(modules);
                     }
                 }
+                if has_fields {
+                    app_fields.push((path_str, source));
+                }
             }
         }
     }
@@ -4026,6 +4034,12 @@ end
     // target-conditional inference would let the CRuby and spinel lanes
     // disagree about types, which is what dual-runtime parity forbids.
     for (class_id, methods) in crate::facades::signatures_for(&app) {
+        for name in methods.keys() {
+            receivers.replace(&class_id, name);
+            if let Some(sides) = app.rbs_instance_methods.get_mut(&class_id) {
+                sides.remove(name);
+            }
+        }
         app.rbs_signatures
             .entry(class_id)
             .or_default()
@@ -4049,7 +4063,7 @@ end
         for entry in entries {
             let Ok(source) = vfs.read(&entry) else { continue };
             let ((signatures, abstracts), spellings) =
-                crate::rbs::collect_spellings(|| super::sorbet_sig::ingest_sorbet_declarations(&source));
+                crate::rbs::collect_spellings(|| super::sorbet_sig::declarations_for_libraries(&source, Some(&mut receivers)));
             drop_abstract_stubs(&mut app, &abstracts);
             for (class_id, methods) in &signatures {
                 let declared = app.rbs_signatures.entry(class_id.clone()).or_default();
@@ -4074,7 +4088,29 @@ end
 
     // The `sig/**/*.rbs` a gem compiled from source ships: a default, under everything the app declares itself (its
     // `sig/`, the façade contracts, its own `sig` blocks), so it is read last and only fills what is still vacant.
-    read_source_gem_sigs(vfs, dir, &mut app);
+    let mut gem_fields = Vec::new();
+    read_source_gem_sigs(vfs, dir, &mut app, &mut receivers, &mut gem_fields);
+
+    // All binders are now known, including ones supplied by a different
+    // opening. App files override each other, gems only supply defaults.
+    for (file, source) in app_fields {
+        let fields = receivers.generic_ivars(&source).map_err(|message| IngestError::Parse { file, message });
+        if let Some(ivars) = unwrap_or_record(fields)? {
+            for (class, fields) in ivars {
+                app.rbs_generic_ivars.entry(class).or_default().extend(fields);
+            }
+        }
+    }
+    for source in gem_fields {
+        if let Ok(ivars) = receivers.generic_ivars(&source) {
+            for (class, fields) in ivars {
+                let declared = app.rbs_generic_ivars.entry(class).or_default();
+                for (field, ty) in fields {
+                    declared.entry(field).or_insert(ty);
+                }
+            }
+        }
+    }
 
     // The boot sources were observed before the folds; observing them
     // again would count each of their writes twice.
@@ -4637,6 +4673,7 @@ end
     crate::lower::default_scope::name_relation_scopes(&mut app);
     super::model_delegate::lower_model_delegates(&mut app);
     super::around_callbacks::lower_around_callbacks(&mut app);
+    super::before_commit::lower_before_commit(&mut app);
     super::on_load_reopen::drain_pending(&mut app);
     // `numericality:` on an untyped attribute is decided per target
     // (`refuse_numericality_allow_on_untyped`, `session::analyze_and_lower_for`).
@@ -4805,6 +4842,9 @@ end
     let (rake_tasks_source, rake_task_gaps) = super::rake_tasks::ingest(vfs, dir);
     app.rake_tasks_source = rake_tasks_source;
     app.rake_task_gaps = rake_task_gaps;
+    // Resolve against the final openings, including methods lifted from
+    // class_eval and instance_eval, before consumers stamp their contracts.
+    receivers.finish(&mut app);
     crate::lower::serialize::stamp_singleton_coders(&mut app);
     crate::lower::encrypts::stamp_declined_encrypts(&mut app);
     crate::timings::phase("ingest: compact", || app.compact_units());
@@ -5053,7 +5093,10 @@ fn collect_binary_assets<V: Vfs + ?Sized>(vfs: &V, dir: &Path, app: &mut App) {
 /// declares itself wins: a method the app's `sig/`, a façade contract or an app `sig` block already declares keeps that
 /// (this is read after all three), and the gem's earlier name wins over a later one. A gem's RBS the parser cannot read is skipped whole, which only leaves its methods undeclared. Only a
 /// gem compiled from source is read: for one that is not, its RBS would describe a class the app does not compile.
-fn read_source_gem_sigs<V: Vfs + ?Sized>(vfs: &V, dir: &Path, app: &mut App) {
+fn read_source_gem_sigs<V: Vfs + ?Sized>(
+    vfs: &V, dir: &Path, app: &mut App, receivers: &mut crate::rbs::LibraryReceivers,
+    gem_fields: &mut Vec<String>,
+) {
     /// Not an unbounded walk: a gem's `sig/` is small, and a link loop would not end.
     const LIMIT: usize = 512;
     let Some(lock) = app.gem_lock.clone() else { return };
@@ -5093,9 +5136,13 @@ fn read_source_gem_sigs<V: Vfs + ?Sized>(vfs: &V, dir: &Path, app: &mut App) {
         files.sort();
         for file in files {
             let Ok(source) = vfs.read_to_string(&file) else { continue };
-            let (parsed, spellings) = crate::rbs::collect_spellings(|| crate::rbs::parse_app_signatures(&source));
-            let Ok(signatures) = parsed else { continue };
+            let (parsed, spellings) = crate::rbs::collect_spellings(|| crate::rbs::parse_sidecar(&source, None, Some(receivers)));
+            let Ok(sidecar) = parsed else { continue };
+            let signatures = sidecar.for_libraries(app, Some(name));
             let instance = crate::rbs::parse_unambiguous_instance_method_names(&source).unwrap_or_default();
+            if source.contains('@') {
+                gem_fields.push(source);
+            }
             for (class_id, methods) in signatures {
                 let declared = app.rbs_signatures.entry(class_id.clone()).or_default();
                 for (method, ty) in methods {
@@ -7052,6 +7099,8 @@ pub(super) fn concern_class_method_copy(
 /// mixin is a Ruby-family-only mechanism, and this lands once in the IR
 /// for all thirteen targets.
 ///
+/// Except where a module the class extends overrides one: see `concern_extends`.
+///
 /// Precedence follows Ruby's ancestor order for the LIST form campfire
 /// writes (`include Attachment, Broadcasts, Mentionee`), where
 /// `Module#include` inserts left to right so the EARLIER argument wins;
@@ -7155,6 +7204,7 @@ fn splice_concern_class_methods_into_includers(
     use crate::dialect::ModelBodyItem;
     use crate::ident::{ClassId, Symbol};
     use crate::det::{HashMap, HashSet};
+    use super::concern_extends::{self, AppModules};
 
     let nested_carriers: HashSet<&ClassId> = carriers.iter()
         .filter(|c| c.has_nested_carrier).map(|c| &c.owner).collect();
@@ -7319,7 +7369,7 @@ fn splice_concern_class_methods_into_includers(
         Some((forwarded, block, synth_block_param))
     };
 
-    let copies = |order: Vec<ClassId>, mut taken: HashSet<Symbol>, own: &mut [&mut crate::dialect::MethodDef], prepended: &HashSet<ClassId>| {
+    let copies = |order: Vec<ClassId>, mut taken: HashSet<Symbol>, own: &mut [&mut crate::dialect::MethodDef], prepended: &HashSet<ClassId>, overridden: &HashSet<Symbol>| {
         let mut added: Vec<crate::dialect::MethodDef> = Vec::new();
         let mut provenance: HashMap<Symbol, ClassId> = HashMap::default();
         let mut chain_origin: HashMap<Symbol, Symbol> = HashMap::default();
@@ -7334,6 +7384,9 @@ fn splice_concern_class_methods_into_includers(
         for (idx, concern) in order.iter().enumerate() {
             let Some((methods, consts)) = class_side.get(concern) else { continue };
             for m in methods {
+                if !prepended.contains(concern) && overridden.contains(&m.name) {
+                    continue;
+                }
                 if taken.insert(m.name.clone()) {
                     provenance.insert(m.name.clone(), concern.clone());
                     added.push(concern_class_method_copy(m, consts));
@@ -7485,6 +7538,21 @@ fn splice_concern_class_methods_into_includers(
         inherited
     };
 
+    // For the names a module the class extends overrides: see `concern_extends`.
+    let app_modules = AppModules::of(&app.library_classes);
+    // Farthest first, as `include` extends them.
+    let extendable = |order: &[ClassId], prepended: &HashSet<ClassId>| -> Vec<ClassId> {
+        order.iter().rev().filter(|c| !prepended.contains(c) && class_side.contains_key(c)).cloned().collect()
+    };
+    let class_methods_of = |concerns: &[ClassId]| {
+        concerns.iter().filter_map(|c| class_side.get_key_value(c)).flat_map(|(c, (methods, _))| methods.iter().map(move |m| (c, m))).collect::<Vec<_>>()
+    };
+    let brings = |module: &ClassId, concern: &ClassId| include_graph.ancestors(vec![vec![module.clone()]], &HashSet::default()).contains(concern);
+    let defined_of = |concern: &ClassId, names: &HashSet<Symbol>| -> HashSet<Symbol> {
+        class_methods_of(std::slice::from_ref(concern)).iter().map(|(_, m)| &m.name).filter(|name| names.contains(*name)).cloned().collect()
+    };
+    let mut overridden_modules = concern_extends::OverriddenModules::default();
+
     let mut spliced: HashMap<ClassId, HashMap<Symbol, ClassId>> = HashMap::default();
     for model in &mut app.models {
         let taken: HashSet<Symbol> = model.methods()
@@ -7526,6 +7594,19 @@ fn splice_concern_class_methods_into_includers(
             }
         }
         let prepended: HashSet<ClassId> = prepends.into_iter().collect();
+        let calls = model.body.iter().filter_map(|item| match item {
+            ModelBodyItem::Unknown { expr, .. } => Some(expr),
+            _ => None,
+        });
+        let concerns = extendable(&order, &prepended);
+        let overridden = app_modules.overridden(&model.name, calls, &class_methods_of(&concerns), brings);
+        for concern in &concerns {
+            let names = defined_of(concern, &overridden);
+            if !names.is_empty() {
+                let module = overridden_modules.module(concern, names);
+                concern_extends::extend_in_model(model, &module, |included| brings(included, concern));
+            }
+        }
         let mut own_class_methods: Vec<&mut crate::dialect::MethodDef> = model
             .body
             .iter_mut()
@@ -7534,7 +7615,7 @@ fn splice_concern_class_methods_into_includers(
                 _ => None,
             })
             .collect();
-        let (added, provenance) = copies(order, taken, &mut own_class_methods, &prepended);
+        let (added, provenance) = copies(order, taken, &mut own_class_methods, &prepended, &overridden);
         model.body.extend(added.into_iter().map(|method| ModelBodyItem::Method {
             method,
             leading_comments: Vec::new(),
@@ -7593,16 +7674,31 @@ fn splice_concern_class_methods_into_includers(
             entry.insert(m.name.clone());
         }
     }
+    // What any opening of a class extends counts for all of them.
+    let mut lc_overridden: HashMap<ClassId, HashSet<Symbol>> = HashMap::default();
+    for (lc, order) in app.library_classes.iter().zip(&lc_orders).filter(|(lc, _)| !lc.is_module) {
+        let calls = app.library_classes.iter().filter(|o| !o.is_module && o.name == lc.name).flat_map(|o| o.calls());
+        let names = app_modules.overridden(&lc.name, calls, &class_methods_of(&extendable(order, &no_prepends)), brings);
+        lc_overridden.entry(lc.name.clone()).or_default().extend(names);
+    }
     for (lc, order) in app.library_classes.iter_mut().zip(lc_orders) {
         if lc.is_module {
             continue;
+        }
+        let overridden = lc_overridden.get(&lc.name).cloned().unwrap_or_default();
+        for concern in &extendable(&order, &no_prepends) {
+            let names = defined_of(concern, &overridden);
+            if !names.is_empty() {
+                let module = overridden_modules.module(concern, names);
+                concern_extends::extend_in_class(lc, &module, |included| brought[included].contains(concern));
+            }
         }
         let taken = lc_taken_by_class.get(&lc.name).cloned().unwrap_or_default();
         let mut own_class_methods: Vec<&mut crate::dialect::MethodDef> = lc
             .methods_mut()
             .filter(|m| m.receiver == MethodReceiver::Class)
             .collect();
-        let (added, provenance) = copies(order, taken, &mut own_class_methods, &no_prepends);
+        let (added, provenance) = copies(order, taken, &mut own_class_methods, &no_prepends, &overridden);
         {
             let taken_entry = lc_taken_by_class.entry(lc.name.clone()).or_default();
             for m in &added {
@@ -7617,6 +7713,11 @@ fn splice_concern_class_methods_into_includers(
         if !provenance.is_empty() {
             spliced.entry(lc.name.clone()).or_default().extend(provenance);
         }
+    }
+    for (concern, module, names) in overridden_modules.into_modules() {
+        let Some((methods, constants)) = class_side.get(&concern) else { continue };
+        let methods = methods.iter().filter(|m| names.contains(&m.name));
+        app.library_classes.push(concern_extends::overridden_module(module, methods, constants));
     }
     app.concern_spliced_class_methods = spliced;
 }
@@ -13633,32 +13734,62 @@ fn map_enum_labels(app: &mut App) {
 
     type EnumTable = indexmap::IndexMap<Symbol, Vec<(String, Literal)>>;
 
-    fn is_writer(expr: &Expr) -> bool {
-        matches!(&*expr.node, ExprNode::Send { method, .. }
-            if crate::lower::ENUM_WRITER_METHODS.contains(&method.as_str()))
+    fn single_attribute(method: &Symbol) -> bool {
+        matches!(method.as_str(), "update_attribute" | "update_attribute!")
+    }
+
+    /// Whether a call chain starts at another model (`Medal.active.where(kind: :gold)` in `Badge`): the keys are not
+    /// this one's columns.
+    fn on_another_model(recv: &Expr, others: &[ClassId]) -> bool {
+        match &*recv.node {
+            ExprNode::Send { recv: Some(recv), .. } => on_another_model(recv, others),
+            ExprNode::Const { path } => {
+                let name = path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("::");
+                others.iter().any(|other| other.0.as_str().strip_suffix(name.as_str()).is_some_and(|scope| scope.is_empty() || scope.ends_with("::")))
+            }
+            _ => false,
+        }
+    }
+
+    /// The calls within what another model's call is given: a query of this one may be there.
+    fn map_in_calls(expr: &mut Expr, table: &EnumTable, others: &[ClassId], kept: &BTreeSet<Symbol>) {
+        match &*expr.node {
+            ExprNode::Send { method, .. } if !matches!(method.as_str(), "merge" | "merge!" | "reverse_merge" | "reverse_merge!") => {
+                map_in_subtree(expr, table, others, kept, false)
+            }
+            _ => expr.node.for_each_child_mut(&mut |child| map_in_calls(child, table, others, kept)),
+        }
     }
 
     /// Rewrite every hash entry in this subtree whose key names a column
     /// in `table` and whose value is a label of that column.
-    fn map_in_subtree(expr: &mut Expr, table: &EnumTable, kept: &BTreeSet<Symbol>, in_writer: bool) {
+    fn map_in_subtree(expr: &mut Expr, table: &EnumTable, others: &[ClassId], kept: &BTreeSet<Symbol>, in_writer: bool) {
         if let ExprNode::Send { recv, method, args, block, .. } = &mut *expr.node {
             // Only a writer's own arguments, through the `merge` a double
             // splat desugars to, are assigned. A query in its receiver or
             // inside an argument compares against the column.
             let writer = crate::lower::ENUM_WRITER_METHODS.contains(&method.as_str());
             let merged = in_writer && matches!(method.as_str(), "merge" | "merge!" | "reverse_merge" | "reverse_merge!");
+            let others_call = recv.as_ref().is_some_and(|recv| on_another_model(recv, others));
             if let Some(recv) = recv {
-                map_in_subtree(recv, table, kept, merged);
+                map_in_subtree(recv, table, others, kept, merged);
             }
+            let one_value = single_attribute(method);
             for arg in args.iter_mut() {
-                map_in_subtree(arg, table, kept, writer || merged);
+                if one_value {
+                    map_in_value(arg, table, others, kept);
+                } else if others_call {
+                    map_in_calls(arg, table, others, kept);
+                } else {
+                    map_in_subtree(arg, table, others, kept, writer || merged);
+                }
             }
             if let Some(block) = block {
-                map_in_subtree(block, table, kept, false);
+                map_in_subtree(block, table, others, kept, false);
             }
             return;
         }
-        expr.node.for_each_child_mut(&mut |child| map_in_subtree(child, table, kept, in_writer));
+        expr.node.for_each_child_mut(&mut |child| map_in_subtree(child, table, others, kept, in_writer));
         let ExprNode::Hash { entries, .. } = &mut *expr.node else { return };
         for (key, value) in entries.iter_mut() {
             let ExprNode::Lit { value: Literal::Sym { value: column } } = &*key.node else {
@@ -13687,6 +13818,18 @@ fn map_enum_labels(app: &mut App) {
         }
     }
 
+    /// What one attribute is given: a Hash anywhere in it is a json column's value, whose keys name no column, but for
+    /// what a query or a write within it takes.
+    fn map_in_value(expr: &mut Expr, table: &EnumTable, others: &[ClassId], kept: &BTreeSet<Symbol>) {
+        if matches!(&*expr.node, ExprNode::Send { recv, method, .. }
+            if crate::lower::enum_symbols::takes_attributes(recv.as_ref(), method.as_str()))
+        {
+            map_in_subtree(expr, table, others, kept, false);
+        } else {
+            expr.node.for_each_child_mut(&mut |child| map_in_value(child, table, others, kept));
+        }
+    }
+
     /// Every stored value a String (the `nil` entry aside).
     fn string_mapping(mapping: &[(String, Literal)]) -> bool {
         let mut stored = mapping.iter().map(|(_, v)| v).filter(|v| !matches!(v, Literal::Nil)).peekable();
@@ -13696,27 +13839,43 @@ fn map_enum_labels(app: &mut App) {
     /// Rule two: `Model.method(…)` anywhere in the app.
     fn map_const_receiver_sites(
         expr: &mut Expr,
-        tables: &HashMap<ClassId, EnumTable>,
+        tables: &HashMap<ClassId, (EnumTable, Vec<ClassId>)>,
         kept: &BTreeSet<Symbol>,
+        in_value: bool,
     ) {
-        expr.node.for_each_child_mut(&mut |child| map_const_receiver_sites(child, tables, kept));
-        let in_writer = is_writer(expr);
-        let ExprNode::Send { recv: Some(recv), args, .. } = &mut *expr.node else { return };
+        let ExprNode::Send { recv, method, args, block, .. } = &mut *expr.node else {
+            expr.node.for_each_child_mut(&mut |child| map_const_receiver_sites(child, tables, kept, in_value));
+            return;
+        };
+        for child in recv.iter_mut().chain(block.iter_mut()) {
+            map_const_receiver_sites(child, tables, kept, in_value);
+        }
+        let one_value = single_attribute(method);
+        for arg in args.iter_mut() {
+            map_const_receiver_sites(arg, tables, kept, in_value || one_value);
+        }
+        if one_value || (in_value && !crate::lower::enum_symbols::takes_attributes(recv.as_ref(), method.as_str())) {
+            return;
+        }
+        let Some(recv) = recv else { return };
         let ExprNode::Const { path } = &*recv.node else { return };
         let id = ClassId(Symbol::from(
             path.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("::"),
         ));
-        let Some(table) = tables.get(&id) else { return };
+        let Some((table, others)) = tables.get(&id) else { return };
+        let in_writer = crate::lower::ENUM_WRITER_METHODS.contains(&method.as_str());
         for arg in args.iter_mut() {
-            map_in_subtree(arg, table, kept, in_writer);
+            map_in_subtree(arg, table, others, kept, in_writer);
         }
     }
 
-    let tables: HashMap<ClassId, EnumTable> = app
+    // Each model's own labels, and the other models.
+    let models: Vec<ClassId> = app.models.iter().map(|m| m.name.clone()).collect();
+    let tables: HashMap<ClassId, (EnumTable, Vec<ClassId>)> = app
         .models
         .iter()
         .filter(|m| !m.enums.is_empty())
-        .map(|m| (m.name.clone(), m.enums.clone()))
+        .map(|m| (m.name.clone(), (m.enums.clone(), models.iter().filter(|name| **name != m.name).cloned().collect())))
         .collect();
     if tables.is_empty() {
         return;
@@ -13724,17 +13883,17 @@ fn map_enum_labels(app: &mut App) {
     let kept = crate::analyze::raw_input_columns(app);
 
     for model in &mut app.models {
-        let Some(table) = tables.get(&model.name).cloned() else { continue };
+        let Some((table, others)) = tables.get(&model.name) else { continue };
         for item in &mut model.body {
             match item {
-                ModelBodyItem::Method { method, .. } => map_in_subtree(&mut method.body, &table, &kept, false),
-                ModelBodyItem::Scope { scope, .. } => map_in_subtree(&mut scope.body, &table, &kept, false),
-                ModelBodyItem::Unknown { expr, .. } => map_in_subtree(expr, &table, &kept, false),
+                ModelBodyItem::Method { method, .. } => map_in_subtree(&mut method.body, table, others, &kept, false),
+                ModelBodyItem::Scope { scope, .. } => map_in_subtree(&mut scope.body, table, others, &kept, false),
+                ModelBodyItem::Unknown { expr, .. } => map_in_subtree(expr, table, others, &kept, false),
                 _ => {}
             }
         }
     }
-    crate::lower::for_each_hook_body(app, &mut |expr| map_const_receiver_sites(expr, &tables, &kept));
+    crate::lower::for_each_hook_body(app, &mut |expr| map_const_receiver_sites(expr, &tables, &kept, false));
 }
 
 /// Fill each `belongs_to …, polymorphic: true` association's target

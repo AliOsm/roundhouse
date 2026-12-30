@@ -436,6 +436,7 @@ pub fn apply_fused_mid_rewrites(app: &mut App, target: crate::build_target::Buil
     let own_url_options = super::route_url_options::classes_with_own_url_options(app);
 
     super::for_each_owned_hook_body(app, &mut |owner, body| {
+        let values = if enum_map.is_empty() { Vec::new() } else { super::enum_symbols::merges_in_a_value(body) };
         walk_postorder(body, &mut |e| {
             rewrite_mid_node(
                 e,
@@ -444,6 +445,7 @@ pub fn apply_fused_mid_rewrites(app: &mut App, target: crate::build_target::Buil
                 &path_params,
                 true,
                 &enum_map,
+                &values,
                 &json_map,
                 &sole_includer,
                 &by_model,
@@ -454,6 +456,7 @@ pub fn apply_fused_mid_rewrites(app: &mut App, target: crate::build_target::Buil
         });
     });
     for view in &mut app.views {
+        let values = if enum_map.is_empty() { Vec::new() } else { super::enum_symbols::merges_in_a_value(&view.body) };
         walk_postorder(&mut view.body, &mut |e| {
             rewrite_mid_node(
                 e,
@@ -462,6 +465,7 @@ pub fn apply_fused_mid_rewrites(app: &mut App, target: crate::build_target::Buil
                 &path_params,
                 true,
                 &enum_map,
+                &values,
                 &json_map,
                 &sole_includer,
                 &by_model,
@@ -472,6 +476,7 @@ pub fn apply_fused_mid_rewrites(app: &mut App, target: crate::build_target::Buil
         });
     }
     super::for_each_test_body(app, &mut |body| {
+        let values = if enum_map.is_empty() { Vec::new() } else { super::enum_symbols::merges_in_a_value(body) };
         walk_postorder(body, &mut |e| {
             rewrite_mid_node(
                 e,
@@ -480,6 +485,7 @@ pub fn apply_fused_mid_rewrites(app: &mut App, target: crate::build_target::Buil
                 &path_params,
                 false,
                 &enum_map,
+                &values,
                 &json_map,
                 &sole_includer,
                 &by_model,
@@ -498,6 +504,7 @@ fn rewrite_mid_node(
     path_params: &crate::det::HashMap<String, Vec<String>>,
     position_path: bool,
     enum_map: &super::enum_symbols::EnumMap,
+    values: &[crate::span::Span],
     json_map: &super::has_json::HasJsonColumns,
     sole_includer: &crate::det::HashMap<crate::ident::ClassId, crate::ident::ClassId>,
     by_model: &crate::det::HashMap<crate::ident::ClassId, crate::det::HashSet<Symbol>>,
@@ -520,7 +527,7 @@ fn rewrite_mid_node(
         }
     }
     if !enum_map.is_empty() {
-        super::enum_symbols::rewrite_node(e, enum_map, enclosing);
+        super::enum_symbols::rewrite_node(e, enum_map, enclosing, values);
     }
     if !json_map.is_empty() {
         super::has_json::rewrite_node(e, json_map);

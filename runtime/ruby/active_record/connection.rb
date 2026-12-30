@@ -890,6 +890,12 @@ module ActiveRecord
       nil
     end
 
+    # Each name `new` was given, in turn, with the Hash that has its value.
+    def _each_attribute_given(attrs)
+      attrs.each { |name, _value| yield name, attrs }
+      nil
+    end
+
     # Each name `update` was given, those of a Hash value last, as Rails assigns them.
     def _each_attribute_in_turn(attrs)
       attrs.each { |name, value| yield name unless value.is_a?(Hash) }
@@ -3033,6 +3039,23 @@ module ActiveRecord
       save_after_validation
     end
 
+    # `update_attribute`, raising where a callback halts the save. nil where one raises `ActiveRecord::Rollback`, which
+    # the transaction takes.
+    def update_attribute!(name, value)
+      _assign_mass_attribute(name.to_s, value)
+      @_save_halted = false
+      saved = false
+      refused = false
+      self.class.transaction do
+        _autosave_belongs_to
+        saved = create_or_update
+        refused = !saved
+        raise ActiveRecord::Rollback unless saved
+      end
+      raise RecordNotSaved.new("Failed to save the record", self) if refused
+      saved ? true : nil
+    end
+
     # Rails' `save` runs inside a transaction (`with_transaction_
     # returning_status`): the row write, the callbacks and every write
     # they make (autosaved associations, an `after_save` that inserts
@@ -3123,6 +3146,7 @@ module ActiveRecord
       @_save_halted = false
       self.class.transaction do
         begin
+          _autosave_belongs_to
           status = create_or_update
         rescue ActiveRecord::RecordInvalid
           status = false
@@ -3140,6 +3164,7 @@ module ActiveRecord
       @_save_halted = false
       status = false
       self.class.transaction do
+        _autosave_belongs_to
         status = create_or_update
         raise ActiveRecord::Rollback unless status
       end
@@ -3480,6 +3505,39 @@ module ActiveRecord
         touched << record
         record._touch_unnoted
       end
+      _run_before_commits_from(from)
+      nil
+    end
+
+    # Rails' `before_commit`, still inside the transaction: once for each record it wrote that has one, told what
+    # happened to it as the commit callbacks are. What one of them writes joins the transaction and is not gone through
+    # again. A `throw :abort` ends that record's, and an exception the whole transaction.
+    def self._run_before_commits_from(from)
+      waiting = []
+      i = from
+      while i < Db._txn_records.length
+        entry = Db._txn_records[i]
+        i += 1
+        next if entry.kind > 2 || !entry.record._before_commits?
+        waiting << entry.record unless waiting.any? { |other| other.equal?(entry.record) }
+      end
+      waiting.each do |record|
+        kind = -1
+        Db._txn_records.each do |other|
+          next if other.kind > 2 || !other.record.equal?(record)
+          kind = other.kind if kind == -1 || other.kind == 2 || (other.kind == 0 && kind == 1)
+        end
+        record._halted_by_abort { record._before_commit(kind) }
+      end
+      nil
+    end
+
+    # A model with a `before_commit` answers both itself (`ingest::before_commit`).
+    def _before_commits?
+      false
+    end
+
+    def _before_commit(_kind)
       nil
     end
 
@@ -3502,6 +3560,8 @@ module ActiveRecord
     # share this `Db` walk; only the callback kind differs.
     def _enlist_or_run(kind)
       if Db._txn_depth == 0
+        # Beneath a transaction the app opened on the raw connection, whose COMMIT is not seen here.
+        _halted_by_abort { _before_commit(kind) } if _before_commits?
         _run_commit_callbacks(kind)
       else
         Db._txn_records << ActiveRecord::EnlistedRecord.new(self, kind)

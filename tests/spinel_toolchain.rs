@@ -105,6 +105,10 @@ mod comparable_view_contract;
 mod comparable_view;
 #[path = "support/option_dsl.rs"]
 mod option_dsl;
+#[path = "support/owner_create_app.rs"]
+mod owner_create_app;
+#[path = "spinel_toolchain/owner_create.rs"]
+mod owner_create;
 #[path = "spinel_toolchain/option_dsl.rs"]
 mod option_dsl_native;
 #[path = "support/string_truncate.rs"]
@@ -121,6 +125,10 @@ mod haml_class_shortcut_merge;
 mod haml_class_shortcut_merge_native;
 #[path = "support/included_block_app.rs"]
 mod included_block_app;
+#[path = "support/accessor_without_default_app.rs"]
+mod accessor_without_default_app;
+#[path = "spinel_toolchain/accessor_without_default.rs"]
+mod accessor_without_default;
 #[path = "spinel_toolchain/included_block_statements.rs"]
 mod included_block_statements;
 #[path = "spinel_toolchain/lobsters_zero.rs"]
@@ -641,10 +649,34 @@ mod partial_named_name;
 mod named_segments_contract;
 #[path = "spinel_toolchain/named_segments.rs"]
 mod named_segments;
+#[path = "support/controller_turbo_streams.rs"]
+mod controller_turbo_streams_contract;
+#[path = "spinel_toolchain/controller_turbo_streams.rs"]
+mod controller_turbo_streams;
+#[path = "support/turbo_counts.rs"]
+mod turbo_counts_contract;
+#[path = "spinel_toolchain/turbo_counts.rs"]
+mod turbo_counts;
+#[path = "support/view_test_calls.rs"]
+mod view_test_calls_contract;
+#[path = "spinel_toolchain/view_test_calls.rs"]
+mod view_test_calls;
+#[path = "support/turbo_view_helpers.rs"]
+mod turbo_view_helpers_contract;
+#[path = "spinel_toolchain/turbo_view_helpers.rs"]
+mod turbo_view_helpers;
 #[path = "support/turbo_target_escape.rs"]
 mod turbo_target_escape_contract;
 #[path = "spinel_toolchain/turbo_target_escape.rs"]
 mod turbo_target_escape;
+#[path = "support/test_creates.rs"]
+mod test_creates_contract;
+#[path = "spinel_toolchain/test_creates.rs"]
+mod test_creates;
+#[path = "support/broadcasts_declared.rs"]
+mod broadcasts_declared_contract;
+#[path = "spinel_toolchain/broadcasts_declared.rs"]
+mod broadcasts_declared;
 #[path = "support/turbo_forms.rs"]
 mod turbo_forms_contract;
 #[path = "spinel_toolchain/turbo_forms.rs"]
@@ -2029,6 +2061,10 @@ mod jbuilder_cases;
 mod jbuilder_trees_app;
 #[path = "spinel_toolchain/jbuilder_trees.rs"]
 mod jbuilder_trees;
+#[path = "support/job_keyword_defaults_app.rs"]
+mod job_keyword_defaults_app;
+#[path = "spinel_toolchain/job_keyword_defaults.rs"]
+mod job_keyword_defaults;
 #[path = "spinel_toolchain/jbuilder_blocks_and_values.rs"]
 mod jbuilder_blocks_and_values;
 #[path = "support/time_tag_text_app.rs"]
@@ -2077,6 +2113,10 @@ mod temporal_bounds;
 mod base_helpers_app;
 #[path = "spinel_toolchain/base_helpers.rs"]
 mod base_helpers;
+#[path = "support/before_commit_app.rs"]
+mod before_commit_app;
+#[path = "spinel_toolchain/before_commit.rs"]
+mod before_commit;
 #[path = "support/literal_hash_labels_app.rs"]
 mod literal_hash_labels_app;
 #[path = "spinel_toolchain/literal_hash_labels.rs"]

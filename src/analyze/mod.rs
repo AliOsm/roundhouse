@@ -1031,6 +1031,7 @@ impl Analyzer {
                 ("update_column", Ty::Bool),
                 ("update_columns", Ty::Bool),
                 ("update_attribute", Ty::Bool),
+                ("update_attribute!", instantiate(ReturnKind::BoolOrNil)),
                 // The record itself, as `Base` in connection.rb answers a self call.
                 ("increment!", Ty::Untyped),
                 ("decrement!", Ty::Untyped),
@@ -2636,6 +2637,7 @@ impl Analyzer {
                 lexical_self: None,
                 ivar_bindings: HashMap::default(),
                 local_bindings,
+                tuple_flow: Default::default(),
                 class_objects: Default::default(),
                 query_class_objects: Default::default(),
                 call_site_params: Default::default(),
@@ -2784,10 +2786,7 @@ impl Analyzer {
         let declared = |owner: &ClassId, method: &crate::dialect::MethodDef| -> Option<Ty> {
             let sig = declared_sigs.get(owner)?.get(&method.name)?;
             let sig = resolve_bare_indifferent_ty(sig, owner.0.as_str(), &self.classes);
-            let Ty::Fn(fn_ty) = &sig else { return None };
-            let FnTy { params, .. } = &**fn_ty;
-            (params.len() == method.params.len() && params.iter().zip(&method.params).all(|(d, p)| d.kind == p.ty_kind()))
-                .then_some(sig)
+            method.accepts_rbs_parameters(&sig).then_some(sig)
         };
         // Not left to the model lowering, which types only a method's return: an author's `sig/` declaration of a model method names its parameters too.
         for model in &mut app.models {
@@ -2816,7 +2815,11 @@ impl Analyzer {
                     crate::dialect::MethodReceiver::Class => &ci.class_methods,
                 });
                 // Not the call sites' types over an author's `sig/` declaration: a method no site reaches would read `untyped` where the author wrote the type.
-                if let Some(sig) = declared(&owner, method) {
+                // A rejected singleton must not pick up its namesake's
+                // instance-only declaration from the shared lookup slot.
+                let instance_only = method.receiver == crate::dialect::MethodReceiver::Class
+                    && app.rbs_instance_methods.get(&owner).is_some_and(|names| names.contains_key(&method.name));
+                if !instance_only && let Some(sig) = declared(&owner, method) {
                     method.signature = Some(sig);
                     continue;
                 }
@@ -3124,6 +3127,7 @@ impl Analyzer {
                     lexical_self: None,
                     ivar_bindings: HashMap::default(),
                     local_bindings: HashMap::default(),
+                    tuple_flow: Default::default(),
                     class_objects: Default::default(),
                     query_class_objects: Default::default(),
                     call_site_params: Default::default(),
@@ -3440,6 +3444,7 @@ impl Analyzer {
                 lexical_self: None,
                 ivar_bindings: class_ivars.clone(),
                 local_bindings: HashMap::default(),
+                tuple_flow: Default::default(),
                 class_objects: Default::default(),
                 query_class_objects: Default::default(),
                 call_site_params: Default::default(),
@@ -3460,6 +3465,7 @@ impl Analyzer {
                 lexical_self: None,
                 ivar_bindings: class_ivars.clone(),
                 local_bindings: HashMap::default(),
+                tuple_flow: Default::default(),
                 class_objects: Default::default(),
                 query_class_objects: Default::default(),
                 call_site_params: Default::default(),
@@ -3534,6 +3540,7 @@ impl Analyzer {
                     lexical_self: None,
                     ivar_bindings: reseeded,
                     local_bindings: HashMap::default(),
+                    tuple_flow: Default::default(),
                     class_objects: Default::default(),
                     query_class_objects: Default::default(),
                     call_site_params: Default::default(),
@@ -3590,6 +3597,7 @@ impl Analyzer {
                 lexical_self: None,
                 ivar_bindings: HashMap::default(),
                 local_bindings: HashMap::default(),
+                tuple_flow: Default::default(),
                 class_objects: Default::default(),
                 query_class_objects: Default::default(),
                 call_site_params: Default::default(),
@@ -3614,6 +3622,7 @@ impl Analyzer {
                 lexical_self: None,
                 ivar_bindings: HashMap::default(),
                 local_bindings: HashMap::default(),
+                tuple_flow: Default::default(),
                 class_objects: Default::default(),
                 query_class_objects: Default::default(),
                 call_site_params: Default::default(),
@@ -4234,6 +4243,7 @@ impl Analyzer {
                             lexical_self: None,
                             ivar_bindings: seed,
                             local_bindings: HashMap::default(),
+                            tuple_flow: Default::default(),
                             class_objects: Default::default(),
                             query_class_objects: Default::default(),
                             call_site_params: Default::default(),
@@ -4933,6 +4943,7 @@ impl Analyzer {
                         lexical_self: None,
                         ivar_bindings: seed,
                         local_bindings: HashMap::default(),
+                        tuple_flow: Default::default(),
                         class_objects: Default::default(),
                         query_class_objects: Default::default(),
                         call_site_params: Default::default(),
@@ -5007,6 +5018,7 @@ impl Analyzer {
                         lexical_self: None,
                         ivar_bindings: seed,
                         local_bindings: HashMap::default(),
+                        tuple_flow: Default::default(),
                         class_objects: Default::default(),
                         query_class_objects: Default::default(),
                         call_site_params: Default::default(),
@@ -5257,6 +5269,7 @@ impl Analyzer {
                 lexical_self: None,
                 ivar_bindings: HashMap::default(),
                 local_bindings: HashMap::default(),
+                tuple_flow: Default::default(),
                 class_objects: Default::default(),
                 query_class_objects: Default::default(),
                 call_site_params: Default::default(),
@@ -5452,6 +5465,7 @@ impl Analyzer {
                     lexical_self: None,
                     ivar_bindings: reseeded,
                     local_bindings: HashMap::default(),
+                    tuple_flow: Default::default(),
                     class_objects: Default::default(),
                     query_class_objects: Default::default(),
                     call_site_params: Default::default(),
@@ -10105,6 +10119,7 @@ pub(crate) fn instantiate_return_kind(
         ReturnKind::Int => Ty::Int,
         ReturnKind::IntOrNil => Ty::Union { variants: vec![Ty::Int, Ty::Nil].into() },
         ReturnKind::Bool => Ty::Bool,
+        ReturnKind::BoolOrNil => Ty::Union { variants: vec![Ty::Bool, Ty::Nil].into() },
         ReturnKind::HashStrUntyped => Ty::Hash {
             key: std::sync::Arc::new(Ty::Str),
             value: std::sync::Arc::new(Ty::Untyped),
@@ -11358,14 +11373,36 @@ fn class_object_union(answers: &[Option<&Ty>]) -> Option<Ty> {
     })
 }
 
+/// Generic library classes keep instance slots separate from singleton
+/// storage. A caller may read a class ivar before any writer has run.
+pub(crate) fn library_ivars<'a>(
+    methods: impl Iterator<Item = &'a crate::dialect::MethodDef>,
+    separate_class: bool,
+) -> (HashMap<Symbol, Ty>, HashMap<Symbol, Ty>) {
+    let (mut instance, mut class) = (HashMap::default(), HashMap::default());
+    for m in methods {
+        let bindings = if separate_class && m.receiver == crate::dialect::MethodReceiver::Class {
+            &mut class
+        } else {
+            &mut instance
+        };
+        extract_ivar_assignments(&m.body, bindings);
+    }
+    for ty in class.values_mut() {
+        *ty = union_of(ty.clone(), Ty::Nil);
+    }
+    (instance, class)
+}
+
 // Recorded flat, a class object argument would type its parameter as an instance of that class.
-fn class_object_arg_ty(arg: &Expr, ty: Ty) -> Ty {
+pub(crate) fn class_object_arg_ty(arg: &Expr, ty: Ty) -> Ty {
     // `x.class` is typed as x's own class (so `self.class.find` dispatches), which as a parameter declared an instance.
     if let ExprNode::Send { recv: Some(r), method, args, block: None, .. } = &*arg.node
         && method.as_str() == "class"
         && args.is_empty()
-        && r.decisions & crate::expr::CLASS_OBJECT_VALUE == 0
-        && matches!(&ty, Ty::Class { id, args } if args.is_empty() && !matches!(id.0.as_str(), "Class" | "Module"))
+        // An overridden `class` returns the declared value, which can be an instance.
+        && r.decisions & (crate::expr::CLASS_OBJECT_VALUE | crate::expr::RESOLVED_OPERATOR_RECEIVER) == 0
+        && matches!(&ty, Ty::Class { id, .. } if !matches!(id.0.as_str(), "Class" | "Module"))
     {
         return Ty::Class { id: ClassId(Symbol::from("Class")), args: vec![ty].into() };
     }
