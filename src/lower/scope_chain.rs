@@ -2676,6 +2676,17 @@ pub(crate) fn association_primary_key(
         .unwrap_or_else(|| Symbol::from("id"))
 }
 
+/// The model whose name a polymorphic `*_type` holds for `model`'s rows: the root of those that share its table.
+pub(crate) fn table_base<'a>(models: &'a [Model], model: &'a Model) -> &'a Model {
+    let mut base = model;
+    while let Some(parent) =
+        base.parent.as_ref().and_then(|p| models.iter().find(|x| &x.name == p)).filter(|p| p.table == base.table)
+    {
+        base = parent;
+    }
+    base
+}
+
 /// Build the association registry. Table names use the same
 /// `pluralize_snake` the synthesized `table_name` methods use, so the
 /// generated SQL and the runtime agree by construction.
@@ -2948,15 +2959,7 @@ impl AssocRegistry {
                             excluded.insert(key);
                             continue;
                         }
-                        let mut base = m;
-                        while let Some(parent) = base
-                            .parent
-                            .as_ref()
-                            .and_then(|p| models.iter().find(|x| &x.name == p))
-                            .filter(|p| p.table == base.table)
-                        {
-                            base = parent;
-                        }
+                        let base = table_base(models, m);
                         let table = self.table_for(target);
                         has_one_poly.insert(
                             (m.name.clone(), name.clone()),
@@ -3275,16 +3278,7 @@ pub fn build_assoc_registry(models: &[Model]) -> AssocRegistry {
                         reg.has_many_reader_counts.insert((m.name.clone(), name.clone()));
                     }
                     if let Some(interface) = as_interface {
-                        // Rails stores the base class: an STI subclass's rows name its table's root model
-                        let mut base = m;
-                        while let Some(parent) = base
-                            .parent
-                            .as_ref()
-                            .and_then(|p| models.iter().find(|x| &x.name == p))
-                            .filter(|p| p.table == base.table)
-                        {
-                            base = parent;
-                        }
+                        let base = table_base(models, m);
                         reg.has_many_poly.insert(
                             (m.name.clone(), name.clone()),
                             (Symbol::from(format!("{}_type", interface.as_str())), base.name.0.as_str().to_string()),
@@ -3349,15 +3343,7 @@ pub fn build_assoc_registry(models: &[Model]) -> AssocRegistry {
                     let poly_sql = as_interface
                         .as_ref()
                         .map(|interface| {
-                            let mut base = m;
-                            while let Some(parent) = base
-                                .parent
-                                .as_ref()
-                                .and_then(|p| models.iter().find(|x| &x.name == p))
-                                .filter(|p| p.table == base.table)
-                            {
-                                base = parent;
-                            }
+                            let base = table_base(models, m);
                             format!(" AND {qa}.{}_type = '{}'", interface.as_str(), base.name.0.as_str())
                         })
                         .unwrap_or_default();
