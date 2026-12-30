@@ -182,6 +182,8 @@ pub struct Ctx {
     /// assignments accumulated through a `Seq`, and block parameters
     /// seeded from a receiver-aware dispatch.
     pub local_bindings: HashMap<Symbol, Ty>,
+    /// Tuple aliases follow the same nested scopes as local bindings.
+    pub tuple_flow: TupleFlow,
     /// Locals whose assigned value is proven to be a class/module object.
     /// Nominal instance types alone do not establish this identity.
     pub class_objects: crate::det::HashSet<Symbol>,
@@ -3253,6 +3255,7 @@ impl<'a> BodyTyper<'a> {
             ExprNode::Let { name, value, body, .. } => {
                 let v_ty = self.analyze_expr(value, ctx);
                 let mut inner = ctx.clone();
+                inner.tuple_flow.bind(&(false, name.clone()), None);
                 inner.local_bindings.insert(name.clone(), v_ty);
                 inner.class_objects.remove(name);
                 inner.query_class_objects.remove(name);
@@ -3317,10 +3320,11 @@ impl<'a> BodyTyper<'a> {
                 }
                 // Captures can change on an earlier invocation. Parameters
                 // are fresh each time, so preserve their slots until a write.
-                let mut fresh = params.iter().chain(rest_param.iter()).chain(block_param.iter())
+                let mut fresh: Vec<Symbol> = params.iter().chain(rest_param.iter()).chain(block_param.iter())
                     .chain(block_locals.iter()).chain(extra_params.iter().map(|p| &p.name))
                     .cloned().collect();
-                visit_tuple_writes(body, &mut inner, &mut fresh);
+                for name in &fresh { inner.tuple_flow.bind(&(false, name.clone()), None); }
+                widen_mutated_tuples(body, &mut inner, &mut fresh);
                 let body_ty = self.analyze_expr(body, &inner);
                 self.block_depth.set(self.block_depth.get() - 1);
                 // A block's parameter types were seeded into `ctx` and are
@@ -5475,6 +5479,12 @@ impl<'a> BodyTyper<'a> {
                     }
                     let (head_exprs, tail_exprs) = exprs.split_at_mut(i + 1);
                     let e = &mut head_exprs[i];
+                    // Assignment effects precede rebinding (u = u.shift).
+                    // Branch effects must instead follow the join below.
+                    let assigning = matches!(&*e.node, ExprNode::Assign { .. } | ExprNode::MultiAssign { .. });
+                    if assigning {
+                        widen_mutated_tuples(e, &mut local_ctx, &mut Vec::new());
+                    }
                     if let ExprNode::Assign { .. } = &*e.node {
                         let mut targets: Vec<(bool, Symbol)> = Vec::new();
                         let mut rhs: &Expr = e;
@@ -5485,6 +5495,10 @@ impl<'a> BodyTyper<'a> {
                                 _ => {}
                             }
                             rhs = value;
+                        }
+                        let source = local_ctx.tuple_flow.source(rhs);
+                        for slot in &targets {
+                            local_ctx.tuple_flow.bind(slot, source.as_ref());
                         }
                         let mut read_structurally_later: Option<bool> = None;
                         for (is_ivar, name) in targets {
@@ -5642,22 +5656,29 @@ impl<'a> BodyTyper<'a> {
                     // a target with no usable RHS signal is unknown, not
                     // what it held before.
                     if let ExprNode::MultiAssign { targets, value } = &*e.node {
+                        // Parallel assignment reads all sources before overwriting
+                        // any binding. In t, u = pair, t the old t survives as u.
+                        let sources: Vec<_> = match &*value.node {
+                            ExprNode::Array { elements, .. } => elements.iter()
+                                .map(|rhs| local_ctx.tuple_flow.source(rhs)).collect(),
+                            _ => Vec::new(),
+                        };
                         for (i, target) in targets.iter().enumerate() {
                             let ty = multiassign_target_ty(value, i).unwrap_or_else(unknown);
-                            match target {
-                                LValue::Ivar { name } => {
-                                    local_ctx.ivar_bindings.insert(name.clone(), ty);
-                                }
-                                LValue::Var { name, .. } => {
-                                    local_ctx.local_bindings.insert(name.clone(), ty);
-                                }
-                                _ => {}
-                            }
+                            let slot = match target {
+                                LValue::Ivar { name } => (true, name.clone()),
+                                LValue::Var { name, .. } => (false, name.clone()),
+                                _ => continue,
+                            };
+                            local_ctx.tuple_flow.bind(&slot, sources.get(i).and_then(Option::as_ref));
+                            let bindings = if slot.0 { &mut local_ctx.ivar_bindings } else { &mut local_ctx.local_bindings };
+                            bindings.insert(slot.1, ty);
                         }
                     }
                     self.propagate_match_bindings(e, &mut local_ctx, true);
-                    // A mutation on any continuing path invalidates the slot order.
-                    widen_mutated_tuples(e, &mut local_ctx);
+                    if !assigning {
+                        widen_mutated_tuples(e, &mut local_ctx, &mut Vec::new());
+                    }
                     // Container element write — `hash[k] ||= []` /
                     // `hash[k] = v`. Widen the container's value type so
                     // a following `hash[k].push x` / `.join` in the same
@@ -6111,8 +6132,8 @@ impl<'a> BodyTyper<'a> {
             ExprNode::While { cond, body, .. } => {
                 // Both the test and the body may observe an earlier iteration's writes.
                 let mut repeated = ctx.clone();
-                widen_mutated_tuples(cond, &mut repeated);
-                widen_mutated_tuples(body, &mut repeated);
+                widen_mutated_tuples(cond, &mut repeated, &mut Vec::new());
+                widen_mutated_tuples(body, &mut repeated, &mut Vec::new());
                 self.analyze_expr(cond, &repeated);
                 self.analyze_expr(body, &repeated);
                 Ty::Nil
@@ -6828,14 +6849,82 @@ fn collect_array_pushes(expr: &Expr, out: &mut Vec<(bool, Symbol, Ty)>) {
     expr.node.for_each_child(&mut |child| collect_array_pushes(child, out));
 }
 
-/// Ruby tuples are arrays. A write, removal or reorder can invalidate
-/// even a literal index. Widen only the named receiver, including writes
-/// nested in a branch, loop or block. A fresh assignment restores its shape.
-fn widen_mutated_tuples(expr: &Expr, ctx: &mut Ctx) {
-    visit_tuple_writes(expr, ctx, &mut Vec::new());
+// (is_ivar, name), as in the sequence's assignment targets.
+type TupleSlot = (bool, Symbol);
+
+fn tuple_slot(expr: &Expr) -> Option<TupleSlot> {
+    match &*expr.node {
+        ExprNode::Var { name, .. } => Some((false, name.clone())),
+        ExprNode::Ivar { name } => Some((true, name.clone())),
+        _ => None,
+    }
 }
 
-fn visit_tuple_writes(expr: &Expr, ctx: &mut Ctx, shadowed: &mut Vec<Symbol>) {
+/// A copied array shares its identity. A copied closure instead writes to
+/// the captured names, even if those names have since been rebound.
+enum TupleSource {
+    Array,
+    Closure(Vec<TupleSlot>),
+}
+
+#[derive(Clone, Default)]
+pub struct TupleFlow {
+    bindings: Vec<(TupleSlot, std::sync::Arc<TupleSource>)>,
+}
+
+impl TupleFlow {
+    fn get(&self, slot: &TupleSlot) -> Option<&std::sync::Arc<TupleSource>> {
+        self.bindings.iter().find(|(s, _)| s == slot).map(|(_, value)| value)
+    }
+
+    fn bind(&mut self, slot: &TupleSlot, source: Option<&std::sync::Arc<TupleSource>>) {
+        self.bindings.retain(|(s, _)| s != slot);
+        if let Some(value) = source {
+            self.bindings.push((slot.clone(), value.clone()));
+        }
+    }
+
+    fn source(&mut self, rhs: &Expr) -> Option<std::sync::Arc<TupleSource>> {
+        if let Some(slot) = tuple_slot(rhs) {
+            if let Some(value) = self.get(&slot) { return Some(value.clone()); }
+            // A parameter may be read before any assignment in this scope.
+            if matches!(rhs.ty.as_ref().map(Ty::peel_nilable), Some(Ty::Tuple { .. })) {
+                let value = std::sync::Arc::new(TupleSource::Array);
+                self.bind(&slot, Some(&value));
+                return Some(value);
+            }
+        } else if matches!(&*rhs.node, ExprNode::Lambda { .. }) {
+            let mut writes = Vec::new();
+            collect_tuple_writes(rhs, self, &mut Vec::new(), &mut writes);
+            if !writes.is_empty() { return Some(std::sync::Arc::new(TupleSource::Closure(writes))); }
+        } else if matches!(rhs.ty.as_ref().map(Ty::peel_nilable), Some(Ty::Tuple { .. })) {
+            return Some(std::sync::Arc::new(TupleSource::Array));
+        }
+        None
+    }
+}
+
+/// Ruby tuples are arrays. A write, removal or reorder can invalidate
+/// even a literal index through any name for the same array.
+fn widen_mutated_tuples(expr: &Expr, ctx: &mut Ctx, shadowed: &mut Vec<Symbol>) {
+    let mut writes = Vec::new();
+    collect_tuple_writes(expr, &ctx.tuple_flow, shadowed, &mut writes);
+    for slot in writes {
+        let source = ctx.tuple_flow.get(&slot);
+        let aliases = ctx.tuple_flow.bindings.iter().filter_map(|(other, value)| {
+            (other != &slot && source.is_some_and(|s| std::sync::Arc::ptr_eq(s, value))).then_some(other)
+        });
+        for (is_ivar, name) in std::iter::once(&slot).chain(aliases) {
+            let bindings = if *is_ivar { &mut ctx.ivar_bindings } else { &mut ctx.local_bindings };
+            if let Some(ty) = bindings.get_mut(name) && let Ty::Tuple { elems } = ty.peel_nilable() {
+                let array = send::tuple_as_array(elems);
+                *ty = if matches!(ty, Ty::Union { .. }) { union_of(array, Ty::Nil) } else { array };
+            }
+        }
+    }
+}
+
+fn collect_tuple_writes(expr: &Expr, flow: &TupleFlow, shadowed: &mut Vec<Symbol>, writes: &mut Vec<TupleSlot>) {
     let outer = shadowed.len();
     match &*expr.node {
         ExprNode::Lambda { params, rest_param, extra_params, block_param, block_locals, .. } => {
@@ -6843,24 +6932,17 @@ fn visit_tuple_writes(expr: &Expr, ctx: &mut Ctx, shadowed: &mut Vec<Symbol>) {
             shadowed.extend(extra_params.iter().map(|p| p.name.clone()));
         }
         ExprNode::Let { name, value, body, .. } => {
-            visit_tuple_writes(value, ctx, shadowed);
+            collect_tuple_writes(value, flow, shadowed, writes);
             shadowed.push(name.clone());
-            visit_tuple_writes(body, ctx, shadowed);
+            collect_tuple_writes(body, flow, shadowed, writes);
             shadowed.truncate(outer);
             return;
         }
         _ => {}
     }
+    let visible = |(ivar, name): &TupleSlot| *ivar || !shadowed.contains(name);
     let mut widen = |recv: &Expr| {
-        let binding = match &*recv.node {
-            ExprNode::Var { name, .. } if !shadowed.contains(name) => ctx.local_bindings.get_mut(name),
-            ExprNode::Ivar { name } => ctx.ivar_bindings.get_mut(name),
-            _ => None,
-        };
-        if let Some(ty) = binding && let Ty::Tuple { elems } = ty.peel_nilable() {
-            let array = send::tuple_as_array(elems);
-            *ty = if matches!(ty, Ty::Union { .. }) { union_of(array, Ty::Nil) } else { array };
-        }
+        if let Some(slot) = tuple_slot(recv).filter(visible) { writes.push(slot); }
     };
     match &*expr.node {
         ExprNode::MultiAssign { targets, .. } => {
@@ -6871,6 +6953,14 @@ fn visit_tuple_writes(expr: &Expr, ctx: &mut Ctx, shadowed: &mut Vec<Symbol>) {
         ExprNode::Assign { target: LValue::Index { recv, .. }, .. }
         | ExprNode::OpAssign { target: LValue::Index { recv, .. }, .. } => widen(recv),
         ExprNode::Send { recv: Some(recv), method, .. }
+            if matches!(method.as_str(), "call" | "[]" | "yield" | "===") && !flow.bindings.is_empty() => {
+                if let Some(slot) = tuple_slot(recv).filter(visible)
+                    && let Some(TupleSource::Closure(captured)) = flow.get(&slot).map(AsRef::as_ref)
+                {
+                    writes.extend(captured.iter().cloned());
+                }
+            }
+        ExprNode::Send { recv: Some(recv), method, .. }
             if matches!(method.as_str(),
                 "reverse!" | "rotate!" | "shuffle!" | "sort!" | "sort_by!" | "slice!"
                 | "map!" | "collect!" | "compact!" | "flatten!" | "uniq!" | "select!" | "reject!" | "filter!"
@@ -6880,7 +6970,7 @@ fn visit_tuple_writes(expr: &Expr, ctx: &mut Ctx, shadowed: &mut Vec<Symbol>) {
                 | "delete_at" | "delete_if" | "keep_if") => widen(recv),
         _ => {}
     };
-    expr.node.for_each_child(&mut |child| visit_tuple_writes(child, ctx, shadowed));
+    expr.node.for_each_child(&mut |child| collect_tuple_writes(child, flow, shadowed, writes));
     shadowed.truncate(outer);
 }
 

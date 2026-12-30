@@ -69,6 +69,28 @@ pub(super) fn emit_send(
     block: Option<&Expr>,
     outer_ty: Option<&crate::ty::Ty>,
 ) -> String {
+    let mut bindings = None;
+    let base = emit_send_base(recv, method, args, block, outer_ty, &mut bindings);
+    // The block is the last argument to the call, inside any match used
+    // to preserve Ruby keyword evaluation order and temporary lifetimes.
+    let call = match block {
+        Some(b) => super::literal::attach_block(&base, b),
+        None => base,
+    };
+    match bindings {
+        Some((names, values)) => format!("match ({values}) {{ ({names}) => {call} }}"),
+        None => call,
+    }
+}
+
+fn emit_send_base(
+    recv: Option<&Expr>,
+    method: &str,
+    args: &[Expr],
+    block: Option<&Expr>,
+    outer_ty: Option<&crate::ty::Ty>,
+    bindings: &mut Option<(String, String)>,
+) -> String {
     let ret = (method == "new" && super::in_return_tail()).then(super::current_return_ty).flatten();
     let outer_ty = if ret.is_some() {
         outer_ty.map(|t| crate::ty::constructor_storage(t, ret.as_ref()))
@@ -188,7 +210,7 @@ pub(super) fn emit_send(
             let class = Expr::new(crate::span::Span::synthetic(), ExprNode::Const {
                 path: vec![crate::ident::Symbol::new(name.as_str())],
             });
-            return emit_send(Some(&class), method, args, block, outer_ty);
+            return emit_send_base(Some(&class), method, args, block, outer_ty, bindings);
         }
     }
     if let Some(s) = try_stdlib_class_method(recv, method, args) { return s; }
@@ -448,7 +470,6 @@ pub(super) fn emit_send(
     //    `external_class_method_param_tys` covers Db today; future
     //    modules add entries as their sites surface.
     let mut recv_s = emit_send_recv(r);
-    let mut bindings = None;
     let final_args: Vec<String> = if matches!(&*r.node, ExprNode::SelfRef) {
         let mut out: Vec<String> = args
             .iter()
@@ -513,15 +534,23 @@ pub(super) fn emit_send(
             // If Rust's positional call would reorder them, bind that tuple first.
             let reordered = slots.windows(2).any(|w| w[0].0 >= w[1].0);
             let (mut names, mut values) = (Vec::new(), Vec::new());
+            // The match arm contains the receiver and the attached closure.
+            // Avoid hiding a captured Ruby local with a generated binding.
+            let mut prefix = "__rh_".to_owned();
+            if reordered {
+                while recv_s.contains(&prefix) || block.is_some_and(|b| uses_prefix(b, &prefix)) {
+                    prefix.push('_');
+                }
+            }
             // Evaluate computed receivers first. Borrowing a local or field
             // this early would conflict with arguments that read from it.
             if reordered && !constant && !matches!(&*r.node,
                 ExprNode::Var { .. } | ExprNode::Ivar { .. } | ExprNode::SelfRef)
             {
                 let borrow = if super::is_global_mutating_method(method) { "&mut " } else { "&" };
-                names.push("__rh_recv".to_string());
                 values.push(format!("{borrow}({recv_s})"));
-                recv_s = "__rh_recv".to_string();
+                recv_s = format!("{prefix}recv");
+                names.push(recv_s.clone());
             }
             let arity = slots.iter().map(|(i, _)| i + 1).max().unwrap_or(0);
             let mut out = vec![None; param_tys.len().max(arity)];
@@ -531,14 +560,14 @@ pub(super) fn emit_send(
                     None => emit_expr(arg),
                 };
                 out[i] = Some(if reordered {
-                    let name = format!("__rh_arg{n}");
+                    let name = format!("{prefix}arg{n}");
                     names.push(name.clone());
                     values.push(value);
                     name
                 } else { value });
             }
             if reordered {
-                bindings = Some((names.join(", "), values.join(", ")));
+                *bindings = Some((names.join(", "), values.join(", ")));
             }
             for (i, pt) in param_tys.iter().enumerate() {
                 if out[i].is_none() {
@@ -605,12 +634,21 @@ pub(super) fn emit_send(
     } else {
         "."
     };
-    let call = format!("{recv_s}{dispatch}{rewritten_method}({})", final_args.join(", "));
-    match bindings {
-        // The match keeps borrowed temporaries alive through the call.
-        Some((names, values)) => format!("match ({values}) {{ ({names}) => {call} }}"),
-        None => call,
+    format!("{recv_s}{dispatch}{rewritten_method}({})", final_args.join(", "))
+}
+
+fn uses_prefix(e: &Expr, prefix: &str) -> bool {
+    use crate::expr::LValue;
+    match &*e.node {
+        ExprNode::Var { name, .. }
+        | ExprNode::Assign { target: LValue::Var { name, .. }, .. }
+        | ExprNode::OpAssign { target: LValue::Var { name, .. }, .. }
+            if name.as_str().starts_with(prefix) => return true,
+        _ => {}
     }
+    let mut found = false;
+    e.node.for_each_child(&mut |child| found = found || uses_prefix(child, prefix));
+    found
 }
 
 /// Inline `ViewHelpers::dom_id(record, suffix)` when `record`'s type

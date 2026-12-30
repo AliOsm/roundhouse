@@ -125,37 +125,11 @@ pub(super) fn emit_module_method(m: &MethodDef) -> Result<String, String> {
 }
 
 fn render_params(m: &MethodDef, mut_params: &crate::det::HashSet<String>) -> String {
-    // Pull positional + kwarg sig params (filter Block — handled separately).
-    // The Ruby `def` syntax omits `&block` from `m.params` but the
-    // RBS-derived signature appends a `Block` Param at the end. Without
-    // this filter, `def self.form_with(model:, ...)` (5 params) +
-    // RBS-block (6th sig param) trips the length-mismatch fallback
-    // and renders every param as `()`.
-    let (sig_params_filtered, block_param): (
-        Option<Vec<&crate::ty::Param>>,
-        Option<&crate::ty::Param>,
-    ) = match m.signature.as_ref() {
-        Some(Ty::Fn(fn_ty)) => {
-            let FnTy { params, .. } = &**fn_ty;
-            let non_block: Vec<&crate::ty::Param> = params
-                .iter()
-                .filter(|p| !matches!(p.kind, crate::ty::ParamKind::Block))
-                .collect();
-            let block = params
-                .iter()
-                .find(|p| matches!(p.kind, crate::ty::ParamKind::Block));
-            (Some(non_block), block)
-        }
-        _ => (None, None),
-    };
-
+    let (sig_params, block_param) = signature_params(m);
     if m.params.is_empty() && block_param.is_none() && m.block_param.is_none() {
         return "()".to_string();
     }
 
-    let sig_params = sig_params_filtered
-        .as_ref()
-        .filter(|sp| sp.len() == m.params.len());
     let mut parts: Vec<String> = m
         .params
         .iter()
@@ -883,6 +857,17 @@ fn default_value_for_ty(ty: &Ty) -> String {
     }
 }
 
+// RBS appends the block to the signature. Ruby keeps it separate from
+// positional and keyword parameters, even for an implicit yield.
+fn signature_params(m: &MethodDef) -> (Option<&[crate::ty::Param]>, Option<&crate::ty::Param>) {
+    let Some(Ty::Fn(sig)) = &m.signature else { return (None, None) };
+    let (values, block) = match sig.params.split_last() {
+        Some((p, rest)) if p.kind == crate::ty::ParamKind::Block => (rest, Some(p)),
+        _ => (sig.params.as_slice(), None),
+    };
+    ((values.len() == m.params.len()).then_some(values), block)
+}
+
 /// Build a map from each declared parameter name to its RBS-declared
 /// Ty for the supplied method. Empty when the method has no
 /// signature or no params. Used to thread param-shape information
@@ -891,13 +876,7 @@ fn default_value_for_ty(ty: &Ty) -> String {
 /// the authoritative source.
 pub(super) fn collect_param_types(m: &MethodDef) -> crate::det::HashMap<String, Ty> {
     let mut out = crate::det::HashMap::default();
-    let Some(Ty::Fn(fn_ty)) = m.signature.as_ref() else {
-        return out;
-    };
-    let FnTy { params, .. } = &**fn_ty;
-    if params.len() != m.params.len() {
-        return out;
-    }
+    let Some(params) = signature_params(m).0 else { return out };
     for (p, sig_p) in m.params.iter().zip(params.iter()) {
         out.insert(p.name.as_str().to_string(), (*sig_p.ty).clone());
     }
@@ -910,10 +889,7 @@ fn render_instance_params(
     block_param: Option<&str>,
     mut_params: &crate::det::HashSet<String>,
 ) -> String {
-    let sig_params = match m.signature.as_ref() {
-        Some(Ty::Fn(fn_ty)) if fn_ty.params.len() == m.params.len() => Some(&fn_ty.params),
-        _ => None,
-    };
+    let (sig_params, _) = signature_params(m);
     let mut parts: Vec<String> = Vec::new();
     if let Some(r) = receiver {
         parts.push(r.to_string());

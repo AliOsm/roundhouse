@@ -52,6 +52,23 @@ class Pairer
   def pair; [1, "x"]; end
   def run; t = pair; t.reverse!; t[0].upcase; end
   def branch(flag); t = pair; t.reverse! if flag; t[0]; end
+  def joined(flag); if flag; t = pair; t.reverse!; else; t = pair; end; t[0]; end
+  def assigned; t = pair; v = t; t, u = pair, t; u.reverse!; v[0]; end
+  def copied; t = pair; f = -> { t.reverse! }; t = pair; f, g = nil, f; g.call; t[0]; end
+  def replaced; t = pair; u = t; v = pair; t, _ = v, 0; u.reverse!; t[0]; end
+  def nested_alias(flag); t = pair; u = t; if flag; u.reverse!; t[0]; else; t[0]; end; end
+  def block_alias(rows); t = pair; u = t; rows.map { |_| x = t[0]; u.reverse!; x }; end
+  def shift_rebind; t = pair; u = t; u = u.shift; t[0]; end
+  def call_rebind; t = pair; f = -> { t.reverse! }; t = pair; f = f.call; t[0]; end
+  def call_alias; t = pair; f = -> { t.reverse! }; g = f; t = pair; g.call; t[0]; end
+  def through_alias; t = pair; u = t; u.reverse!; t[0]; end
+  def through_chain; t = pair; u = t; v = u; u = pair; v[0] = "y"; t[0]; end
+  def through_source; t = u = pair; t.reverse!; u[0]; end
+  def closure; t = pair; f = -> { t.reverse! }; t = pair; f.call; t[0]; end
+  def read_only; t = pair; u = t; u.reverse; t[0]; end
+  def detached; t = pair; u = t; t = pair; u.reverse!; t[0]; end
+  def shadow_alias(rows); t = pair; u = t; rows.each { |u| u.clear }; t[0]; end
+  def after_call; t = pair; f = -> { t.reverse! }; f.call; t = pair; t[0]; end
   def multi; t = pair; t[0], y = "y", 2; t[0]; end
   def write; t = pair; t[0] = "y"; t[0].upcase; end
   def repeated(n)
@@ -74,6 +91,23 @@ class Pairer
   def pair: () -> [Integer, String]
   def run: () -> String
   def branch: (bool flag) -> (Integer | String | nil)
+  def joined: (bool flag) -> (Integer | String | nil)
+  def assigned: () -> (Integer | String | nil)
+  def copied: () -> (Integer | String | nil)
+  def replaced: () -> Integer
+  def nested_alias: (bool flag) -> (Integer | String | nil)
+  def block_alias: (Array[Integer] rows) -> Array[Integer | String | nil]
+  def shift_rebind: () -> (Integer | String | nil)
+  def call_rebind: () -> (Integer | String | nil)
+  def call_alias: () -> (Integer | String | nil)
+  def through_alias: () -> (Integer | String | nil)
+  def through_chain: () -> (Integer | String | nil)
+  def through_source: () -> (Integer | String | nil)
+  def closure: () -> (Integer | String | nil)
+  def read_only: () -> Integer
+  def detached: () -> Integer
+  def shadow_alias: (Array[Array[Integer]] rows) -> Integer
+  def after_call: () -> Integer
   def multi: () -> (Integer | String | nil)
   def write: () -> String
   def repeated: (Integer n) -> (Integer | String | nil)
@@ -98,7 +132,28 @@ end
             .unwrap()
     };
     assert_eq!(result("run"), &Ty::Str);
-    assert!(matches!(result("branch"), Ty::Union { .. }));
+    let Ty::Union { variants } = result("branch") else {
+        panic!("expected a union after conditional mutation")
+    };
+    assert_eq!(variants.len(), 2);
+    assert!(variants.contains(&Ty::Nil));
+    let Some(Ty::Union { variants: slots }) = variants.iter().find(|ty| **ty != Ty::Nil) else {
+        panic!("expected both tuple slots before adding nil")
+    };
+    assert_eq!(slots.len(), 2);
+    assert!(slots.contains(&Ty::Int) && slots.contains(&Ty::Str));
+    fn includes(ty: &Ty, expected: &Ty) -> bool {
+        ty == expected || matches!(ty, Ty::Union { variants } if variants.iter().any(|t| includes(t, expected)))
+    }
+    assert!(includes(result("nested_alias"), &Ty::Int));
+    assert!(includes(result("nested_alias"), &Ty::Str));
+    assert!(matches!(result("block_alias"), Ty::Array { elem } if &**elem == result("branch")));
+    for method in ["joined", "assigned", "copied", "through_alias", "through_chain", "through_source", "closure", "shift_rebind", "call_rebind", "call_alias"] {
+        assert_eq!(result(method), result("branch"), "{method}");
+    }
+    for method in ["replaced", "read_only", "detached", "shadow_alias", "after_call"] {
+        assert_eq!(result(method), &Ty::Int, "{method}");
+    }
     assert_eq!(result("multi"), result("branch"));
     assert_eq!(result("write"), &Ty::Str);
     assert_eq!(result("repeated"), result("branch"));

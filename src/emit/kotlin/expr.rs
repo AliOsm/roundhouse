@@ -21,6 +21,9 @@ use crate::emit::shared::truth::OrLeft;
 use super::naming::{camel, type_name};
 use super::ty::{kotlin_ty, storage_ty};
 
+type RawMethod = std::rc::Rc<crate::dialect::MethodDef>;
+type RawMethodKey = (String, String, bool);
+
 thread_local! {
     /// Local names already declared in the current method body (so the
     /// first `Assign` emits `val`/`var` and later ones emit bare `=`).
@@ -100,8 +103,9 @@ thread_local! {
     /// the safe default.
     static METHOD_PARAMS: RefCell<HashMap<String, HashSet<String>>> =
         RefCell::new(HashMap::default());
-    // Retain bodies only for methods that can forward a raw generic.
-    static RAW_METHODS: RefCell<HashMap<String, std::rc::Rc<crate::dialect::MethodDef>>> =
+    // A declaration without a raw parameter still hides an inherited writer.
+    // Only methods that can forward a raw generic need their bodies retained.
+    static RAW_METHODS: RefCell<HashMap<RawMethodKey, Option<RawMethod>>> =
         RefCell::new(HashMap::default());
     static CLASS_ARITY: RefCell<HashMap<String, usize>> = RefCell::new(HashMap::default());
     /// Receiver and method name to RBS parameters. A hash literal passed in one of
@@ -259,15 +263,34 @@ pub(super) fn register_method_param_tys(receiver: &str, method: &str, params: &[
     });
 }
 
-pub(super) fn register_raw_method(receiver: &str, key: &str, method: &crate::dialect::MethodDef) {
-    if let Some(crate::Ty::Fn(sig)) = &method.signature
+pub(super) fn register_raw_method(receiver: &str, method: &crate::dialect::MethodDef) {
+    let class_side = method.receiver == crate::dialect::MethodReceiver::Class;
+    let key = (receiver.to_owned(), method.name.as_str().to_owned(), class_side);
+    let body = if let Some(crate::Ty::Fn(sig)) = &method.signature
         && sig.params.iter().any(|p| matches!(&*p.ty, crate::Ty::Class { id, args }
             if args.is_empty() && class_arity(&type_name(id.0.as_str())).is_some()))
     {
-        RAW_METHODS.with(|m| {
-            m.borrow_mut().insert(format!("{receiver}.{}", camel(key)), std::rc::Rc::new(method.clone()));
-        });
-    }
+        Some(std::rc::Rc::new(method.clone()))
+    } else {
+        None
+    };
+    RAW_METHODS.with(|m| m.borrow_mut().insert(key, body));
+}
+
+/// Resolve to the declaring class, keeping instance and singleton methods
+/// separate even when only one side accepts a raw generic.
+fn raw_method(receiver: &str, method: &str, class_side: bool) -> Option<(RawMethodKey, RawMethod)> {
+    let mut key = (receiver.to_owned(), method.to_owned(), class_side);
+    CLASS_HIERARCHY.with_borrow(|classes| RAW_METHODS.with_borrow(|methods| {
+        // At most one visit per class is needed even for a malformed cycle.
+        for _ in 0..=classes.len() {
+            if let Some(entry) = methods.get(&key) {
+                return entry.clone().map(|m| (key, m));
+            }
+            key.0 = classes.get(&key.0)?.0.clone()?;
+        }
+        None
+    }))
 }
 
 fn class_side_call(recv: Option<&Expr>) -> bool {
@@ -2787,7 +2810,9 @@ pub(super) fn emit_generic_literal(arg: &Expr, ty: &crate::ty::Ty) -> String {
 /// A raw `Box` accepts any instantiation until a method consumes T. A call
 /// like `box.put(42)` needs `Box<in Long>`: callers may pass `Box<Long>` or
 /// `Box<Any?>`, and reads still have type `Any?` without an unchecked cast.
-pub(super) fn parameter_ty(ty: &crate::Ty, name: &crate::Symbol, method: &crate::dialect::MethodDef) -> String {
+pub(super) fn parameter_ty(
+    ty: &crate::Ty, name: &crate::Symbol, owner: &str, method: &crate::dialect::MethodDef,
+) -> String {
     use crate::Ty;
     let Ty::Class { id, args } = ty else { return kotlin_ty(ty) };
     let class = type_name(id.0.as_str());
@@ -2807,7 +2832,7 @@ pub(super) fn parameter_ty(ty: &crate::Ty, name: &crate::Symbol, method: &crate:
     }
 
     fn scan(e: &Expr, name: &crate::Symbol, id: &crate::ClassId, scope: &Scope<'_>,
-            inputs: &mut [Option<Ty>], active: &mut HashSet<(String, String, bool, usize)>) {
+            inputs: &mut [Option<Ty>], active: &mut HashSet<(RawMethodKey, usize)>) {
         if matches!(&*e.node, ExprNode::Lambda { params, .. } if params.contains(name)) {
             return;
         }
@@ -2817,9 +2842,9 @@ pub(super) fn parameter_ty(ty: &crate::Ty, name: &crate::Symbol, method: &crate:
             let side = if implicit { scope.class_side } else { class_side_call(recv.as_ref()) };
             let constructor = method.as_str() == "new" && method_params_lookup(&owner, "new", side).is_none();
             let (key, side) = if constructor { ("initialize", false) } else { (method.as_str(), side) };
-            let callee = RAW_METHODS.with(|m| parameter_entry(&m.borrow(), &owner, key, side).cloned());
+            let callee = raw_method(&owner, key, side);
             let params = || match &callee {
-                Some(m) => Some(m.params.iter().filter(|p| !constructor || p.keyword || p.from_keyword)
+                Some((_, m)) => Some(m.params.iter().filter(|p| !constructor || p.keyword || p.from_keyword)
                     .map(|p| camel(p.name.as_str())).collect()),
                 None => method_params_up_chain(owner.clone(), key, side),
             };
@@ -2827,12 +2852,12 @@ pub(super) fn parameter_ty(ty: &crate::Ty, name: &crate::Symbol, method: &crate:
                 // A raw argument forwarded to a writer must accept the same
                 // inputs. Stop at cycles and keep separate specializations.
                 if matches!(&*arg.node, ExprNode::Var { name: n, .. } if n == name) {
-                    if let Some(m) = &callee && let Some(Ty::Fn(sig)) = &m.signature
+                    if let Some((decl, m)) = &callee && let Some(Ty::Fn(sig)) = &m.signature
                         && let Some(i) = param_index(&sig.params, &slot)
                         && let Some(param) = m.params.get(i)
                         && matches!(&*sig.params[i].ty, Ty::Class { id: other, args } if other == id && args.is_empty())
                     {
-                        let key = (owner.clone(), key.to_owned(), side, i);
+                        let key = (decl.clone(), i);
                         if active.insert(key.clone()) {
                             let receiver = if constructor {
                                 e.ty.as_ref().map(|t| scope.bind(t))
@@ -2841,7 +2866,7 @@ pub(super) fn parameter_ty(ty: &crate::Ty, name: &crate::Symbol, method: &crate:
                             } else {
                                 recv.as_ref().and_then(|r| r.ty.as_ref()).map(|t| scope.bind(t))
                             };
-                            let next = Scope { owner: &owner, class_side: side, receiver };
+                            let next = Scope { owner: &decl.0, class_side: side, receiver };
                             scan(&m.body, &param.name, id, &next, inputs, active);
                             active.remove(&key);
                         }
@@ -2869,9 +2894,8 @@ pub(super) fn parameter_ty(ty: &crate::Ty, name: &crate::Symbol, method: &crate:
     }
 
     let mut inputs = vec![None; arity];
-    let owner = CURRENT_CLASS.with(|c| c.borrow().clone());
     let scope = Scope {
-        owner: &owner,
+        owner,
         class_side: method.receiver == crate::dialect::MethodReceiver::Class,
         receiver: None,
     };

@@ -14,7 +14,7 @@ mod send;
 pub(crate) mod util;
 use assign::emit_assign;
 use control::{emit_bool_op, emit_case, emit_if, emit_return, emit_seq, emit_while};
-use literal::{attach_block, emit_array, emit_closure, emit_hash, emit_string_interp};
+use literal::{emit_array, emit_closure, emit_hash, emit_string_interp};
 pub(super) use control::{owned_literal, with_case_tail_option};
 pub(super) use literal::emit_literal;
 use send::{cast_via_value_for_union, coerce_arg_for_field_ty, emit_send};
@@ -854,8 +854,35 @@ fn emit_loop_body(body: &Expr, param: Option<&str>) -> String {
     }))
 }
 
+/// A generic read keeps its concrete storage up to the method boundary.
+/// Match the same return sites when collecting serialization bounds.
+pub(super) fn boxes_generic_return(e: &Expr, ret: Option<&crate::ty::Ty>) -> bool {
+    let Some(ty) = e.ty.as_ref() else { return false };
+    matches!(ret, Some(crate::ty::Ty::Untyped))
+        && ty.contains_class_param()
+        && match &*e.node {
+            ExprNode::Array { .. } | ExprNode::Hash { .. } => true,
+            // A mixed union is already stored as Value. Preserve the normal
+            // tail read, including the clone required by a borrowed field.
+            ExprNode::Ivar { .. } | ExprNode::Var { .. } | ExprNode::Send { .. } =>
+                !super::ty::rust_value_shaped(ty),
+            _ => false,
+        }
+}
+
 /// Render a Rust expression node after shared complete-call primitive classification.
 fn emit_expr_inner(e: &Expr) -> String {
+    if in_return_tail() && boxes_generic_return(e, current_return_ty().as_ref()) {
+        // Analysis may add nil to a field read even when the declared
+        // field already stores the whole union as a JSON value.
+        if let ExprNode::Ivar { name } = &*e.node
+            && ivar_field_ty(name.as_str()).as_ref().is_some_and(super::ty::rust_value_shaped)
+        {
+            return format!("{}.clone()", emit_expr(e));
+        }
+        // emit_expr clears the tail flag, so the read is borrowed only once.
+        return send::into_value(e, &emit_expr);
+    }
     let native_loop = current_emit_ctx().is_some_and(|ctx| ctx.in_native_loop.get());
     if native_loop && matches!(&*e.node, ExprNode::Lambda { .. } | ExprNode::Send { block: Some(_), .. }) {
         return with_native_loop(false, || emit_expr_inner(e));
@@ -1332,17 +1359,7 @@ fn emit_expr_inner(e: &Expr) -> String {
                     }
                 }
             }
-            let base = emit_send(recv.as_ref(), method.as_str(), args, block.as_ref(), e.ty.as_ref());
-            // A Send with attached block becomes a closure passed as
-            // the last arg. `other.each do |k, v| ... end` (Ruby) →
-            // `other.each(|k, v| { ... })` (Rust). Whether the
-            // receiver-type's method actually accepts a closure is
-            // a per-target concern; the emit shape is right and the
-            // type-checker surfaces mismatches when present.
-            let call = match block.as_ref() {
-                None => base,
-                Some(b) => attach_block(&base, b),
-            };
+            let call = emit_send(recv.as_ref(), method.as_str(), args, block.as_ref(), e.ty.as_ref());
             // The declaration retains its Rust storage layers, but the
             // caller sees the same single nil as receiver substitution.
             if let Some(bound @ crate::ty::Ty::Class { id, args }) = recv.as_ref()
@@ -1402,12 +1419,6 @@ fn emit_expr_inner(e: &Expr) -> String {
         ExprNode::Next { value: None } if native_loop => "continue".to_string(),
         ExprNode::Break { value: None } if native_loop => "break".to_string(),
         ExprNode::While { cond, body, until_form } => emit_while(cond, body, *until_form),
-        // A generic collection returned as untyped needs the outer Value
-        // as well as conversions for its individual elements.
-        ExprNode::Array { .. } | ExprNode::Hash { .. } if in_return_tail()
-            && e.ty.as_ref().is_some_and(crate::ty::Ty::contains_class_param)
-            && matches!(current_return_ty(), Some(crate::ty::Ty::Untyped)) =>
-            send::into_value(e, &emit_expr),
         ExprNode::Hash { entries, .. } => emit_hash(entries, e),
         ExprNode::Array { elements, .. } => emit_array(elements, e.ty.as_ref()),
         ExprNode::Range { begin, end, exclusive } => {

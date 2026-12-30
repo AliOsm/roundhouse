@@ -719,7 +719,9 @@ pub(super) fn generic_bounds<'a>(
         // type: [x, 1] stored as (T, i64) needs no serialization.
         let mut contextual = Vec::new();
         let collection = matches!(&*e.node, ExprNode::Array { .. } | ExprNode::Hash { .. });
-        if collection && !matches!(position, Position::Contextual)
+        if tail && super::expr::boxes_generic_return(e, ret) {
+            json.require_value(e);
+        } else if collection && !matches!(position, Position::Contextual)
             && let Some(storage) = ret.filter(|_| tail).or(e.ty.as_ref())
             && (storage.contains_class_param() || e.ty.as_ref().is_some_and(Ty::contains_class_param))
         {

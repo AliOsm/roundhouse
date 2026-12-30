@@ -110,7 +110,7 @@ pub fn emit_module(methods: &[MethodDef]) -> Result<String, String> {
         out.push('\n');
     }
     for m in methods {
-        out.push_str(&indent_method(&emit_method(m, "")));
+        out.push_str(&indent_method(&emit_method(&name, m, "")));
         out.push('\n');
     }
     out.push_str("}\n");
@@ -205,7 +205,7 @@ pub fn emit_library_class(lc: &LibraryClass) -> String {
             // Skip the synthetic getter/setter funs — the `var` is the
             // accessor.
             if m.kind == AccessorKind::Method {
-                out.push_str(&indent_method(&emit_method(m, "")));
+                out.push_str(&indent_method(&emit_method(&class_name, m, "")));
                 out.push('\n');
             }
         }
@@ -353,7 +353,7 @@ pub fn emit_library_class(lc: &LibraryClass) -> String {
     };
     let header = match init {
         Some(m) => {
-            format!("open class {declaration}({}){parent_clause}", method_params(m).join(", "))
+            format!("open class {declaration}({}){parent_clause}", method_params(&class_name, m).join(", "))
         }
         None if message_ctor => format!("open class {declaration}(message: String? = null){parent_clause}"),
         None => format!("open class {declaration}{parent_clause}"),
@@ -508,7 +508,7 @@ pub fn emit_library_class(lc: &LibraryClass) -> String {
             && m.kind == AccessorKind::Method
             && m.name.as_str() != "initialize"
         {
-            out.push_str(&indent_method(&emit_method(m, member_modifier(&member_name(m)))));
+            out.push_str(&indent_method(&emit_method(&class_name, m, member_modifier(&member_name(m)))));
             out.push('\n');
         }
     }
@@ -588,7 +588,7 @@ pub fn emit_library_class(lc: &LibraryClass) -> String {
             ));
         }
         for m in class_methods {
-            out.push_str(&indent_method(&indent_method(&emit_method(m, ""))));
+            out.push_str(&indent_method(&indent_method(&emit_method(&class_name, m, ""))));
             out.push('\n');
         }
         out.push_str(&synth_finders);
@@ -699,11 +699,11 @@ pub fn emit_test_class(
         // @BeforeEach — JUnit orders superclass lifecycle methods first).
         // Other helpers stay plain (called by the test body).
         let rendered = if m.name.as_str().starts_with("test_") {
-            format!("@org.junit.jupiter.api.Test\n{}", emit_method(m, ""))
+            format!("@org.junit.jupiter.api.Test\n{}", emit_method(&class_name, m, ""))
         } else if m.name.as_str() == "setup" {
-            format!("@org.junit.jupiter.api.BeforeEach\n{}", emit_method(m, ""))
+            format!("@org.junit.jupiter.api.BeforeEach\n{}", emit_method(&class_name, m, ""))
         } else {
-            emit_method(m, "")
+            emit_method(&class_name, m, "")
         };
         out.push_str(&indent_method(&rendered));
         out.push('\n');
@@ -787,7 +787,7 @@ fn register_params_for<'a>(receiver: &str, methods: impl Iterator<Item = &'a Met
             _ => &[],
         };
         register_method_param_tys(receiver, &key, params);
-        super::expr::register_raw_method(receiver, &key, m);
+        super::expr::register_raw_method(receiver, m);
     }
 }
 
@@ -989,8 +989,8 @@ pub fn register_class_hierarchy(classes: &[LibraryClass]) {
     // class arities must be known before checking for those parameters.
     for lc in classes {
         let name = type_name(lc.name.0.as_str());
-        for (m, key) in LibraryClass::parameter_keys(lc.methods()) {
-            super::expr::register_raw_method(&name, &key, m);
+        for m in lc.methods() {
+            super::expr::register_raw_method(&name, m);
         }
     }
     for lc in classes.iter().filter(|lc| !lc.is_module) {
@@ -1015,7 +1015,7 @@ fn instance_method_names(lc: &LibraryClass) -> HashSet<String> {
         .collect()
 }
 
-fn emit_method(m: &MethodDef, modifier: &str) -> String {
+fn emit_method(owner: &str, m: &MethodDef, modifier: &str) -> String {
     // Ruby `[]` / `[]=` → Kotlin indexing operators. `set` is always
     // Unit-returning (the source RBS union return is dropped).
     let (decl_kw, name, force_unit) = match m.name.as_str() {
@@ -1024,7 +1024,7 @@ fn emit_method(m: &MethodDef, modifier: &str) -> String {
         _ => ("fun", camel(m.name.as_str()), false),
     };
 
-    let mut params = method_params(m);
+    let mut params = method_params(owner, m);
     // The Kotlin AR base declares the indexer over String keys
     // (`operator fun get(_name: String)` / `set(_name: String, …)`). A
     // subclass `[]`/`[]=` whose key param infers `Any?` (common when the
@@ -1098,7 +1098,7 @@ fn emit_method(m: &MethodDef, modifier: &str) -> String {
 
 /// Render a method's params, always typed (Kotlin requirement); falls
 /// back to `Any?` where the signature is missing.
-fn method_params(m: &MethodDef) -> Vec<String> {
+fn method_params(owner: &str, m: &MethodDef) -> Vec<String> {
     let sig_params = match m.signature.as_ref() {
         Some(Ty::Fn(fn_ty)) => Some(&fn_ty.params),
         _ => None,
@@ -1110,7 +1110,7 @@ fn method_params(m: &MethodDef) -> Vec<String> {
             let pn = camel(p.name.as_str());
             let ty = sig_params
                 .and_then(|sp| sp.get(i))
-                .map(|sp| super::expr::parameter_ty(&sp.ty, &p.name, m))
+                .map(|sp| super::expr::parameter_ty(&sp.ty, &p.name, owner, m))
                 .unwrap_or_else(|| "Any?".to_string());
             match &p.default {
                 Some(d) => {

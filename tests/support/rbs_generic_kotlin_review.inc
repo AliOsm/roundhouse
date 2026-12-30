@@ -17,10 +17,19 @@ class Defaults
   def pick(first: {}, last:); last; end
 end
 class Sink
-  def initialize(box); box.put(42); end
+  def initialize(box); consume(box); end
+  def consume(box); box.put(42); end
+end
+class Base
+  def consume(box); box.put(42); end
+end
+class Child < Base
+  def self.consume(box); box; end
+  def forward_number(box); consume(box); end
 end
 class Caller
   def self.route(box); Consumer.forward(box); end
+  def self.inherited(child, box); child.consume(box); end
 end
 class Writer
   def initialize(x); @x = x; end
@@ -58,9 +67,18 @@ class Defaults[T]
 end
 class Sink
   def initialize: (Box box) -> void
+  def consume: (Box box) -> void
+end
+class Base
+  def consume: (Box box) -> void
+end
+class Child < Base
+  def self.consume: (Box box) -> Box
+  def forward_number: (Box box) -> void
 end
 class Caller
   def self.route: (Box box) -> void
+  def self.inherited: (Child child, Box box) -> void
 end
 class Writer[U]
   @x: U
@@ -98,6 +116,16 @@ fn kotlin_raw_write_constrains_only_the_consumed_parameter() {
 }
 
 #[test]
+fn kotlin_raw_write_follows_constructor_and_inherited_calls() {
+    let kt = kotlin_generic_truth_and_writes();
+    assert!(kt.contains("class Sink(box: Box<in Long>)"), "{kt}");
+    assert!(kt.contains("fun make(box: Box<in Long>): Sink"), "{kt}");
+    assert!(kt.contains("fun forwardNumber(box: Box<in Long>)"), "{kt}");
+    assert!(kt.contains("fun inherited(child: Child, box: Box<in Long>)"), "{kt}");
+    assert!(kt.contains("fun consume(box: Box<*>): Box<*>"), "{kt}");
+}
+
+#[test]
 #[ignore = "requires kotlinc and java"]
 fn kotlin_generic_truth_and_writes_run() {
     let dir = scratch::dir("kotlin-generic-truth");
@@ -131,6 +159,14 @@ fun main() {
     val sink = Box(1L)
     Consumer.make(sink)
     check(sink.item == 42L)
+    val child = Child()
+    val direct = Box(0L)
+    child.forwardNumber(direct)
+    check(direct.item == 42L)
+    val indirect = Box<Any?>(null)
+    Caller.inherited(child, indirect)
+    check(indirect.item == 42L)
+    check(Child.consume(Box("ok")).item == "ok")
     val numbers = Box(1L)
     check(Consumer.nullable(numbers) == 42L)
     Caller.route(numbers)
