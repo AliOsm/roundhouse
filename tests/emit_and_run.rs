@@ -13,6 +13,10 @@ mod formless_builder_handed;
 mod named_for_a_model_app;
 #[path = "emit_and_run/named_for_a_model.rs"]
 mod named_for_a_model;
+#[path = "support/record_in_json_arm_app.rs"]
+mod record_in_json_arm_app;
+#[path = "emit_and_run/record_in_json_arm.rs"]
+mod record_in_json_arm;
 #[path = "support/numbered_fields_for_app.rs"]
 mod numbered_fields_for_app;
 #[path = "emit_and_run/numbered_fields_for.rs"]
@@ -23070,6 +23074,8 @@ mod solid_queue_worker;
 mod recurring_task_api;
 #[path = "emit_and_run/job_instance_enqueue.rs"]
 mod job_instance_enqueue;
+#[path = "emit_and_run/job_rescue_from.rs"]
+mod job_rescue_from;
 #[path = "emit_and_run/enqueue_callback_abort.rs"]
 mod enqueue_callback_abort;
 #[path = "emit_and_run/payload_time_beside_time_subclass.rs"]

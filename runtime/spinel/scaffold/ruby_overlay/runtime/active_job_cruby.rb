@@ -546,6 +546,23 @@ module ActiveJob
       nil
     end
 
+    def rescue_from(*exceptions, with: nil, &block)
+      handler = with || block
+      raise ArgumentError, "Need a handler. Pass the with: keyword argument or provide a block." if handler.nil?
+      @rh_job_handlers ||= []
+      @rh_job_handlers << { kind: :rescue, exceptions: exceptions, handler: handler }
+      nil
+    end
+
+    def after_discard(&block)
+      (@rh_after_discard ||= []) << block
+      nil
+    end
+
+    def rh_after_discard_procs
+      (superclass.respond_to?(:rh_after_discard_procs) ? superclass.rh_after_discard_procs : []) + (@rh_after_discard || [])
+    end
+
     def rh_all_handlers
       list = []
       klass = self
@@ -562,10 +579,50 @@ module ActiveJob
       when Module
         error.is_a?(spec)
       when String
-        error.class.ancestors.any? { |a| a.name == spec }
+        # Not the job's own constant alone: a module of its own may hide the one the name starts with.
+        [self, Object].any? do |scope|
+          named = scope.const_get(spec)
+          named.is_a?(Module) && error.is_a?(named)
+        rescue NameError
+          false
+        end
       else
         false
       end
+    end
+
+    # The handler of `error`, or of what caused it, and the one of the two it takes.
+    def rh_handler_for(error)
+      handlers = rh_all_handlers
+      seen = []
+      until error.nil? || seen.include?(error)
+        handler = handlers.find { |h| h[:exceptions].any? { |spec| rh_exception_matches?(spec, error) } }
+        return [handler, error] if handler
+        seen << error
+        error = error.cause
+      end
+      [nil, nil]
+    end
+
+    def rh_run_rescue(job, handler, error)
+      if handler.is_a?(Symbol)
+        target = job.method(handler)
+        target.arity == 0 ? target.call : target.call(error)
+      elsif handler.arity == 0
+        job.instance_exec(&handler)
+      else
+        job.instance_exec(error, &handler)
+      end
+    end
+
+    def rh_run_after_discard(job, error)
+      raised = nil
+      rh_after_discard_procs.each do |block|
+        job.instance_exec(job, error, &block)
+      rescue StandardError => e
+        raised = e
+      end
+      raise raised if raised
     end
 
     def rh_invoke_handler_block(block, job, error)
@@ -623,14 +680,22 @@ module ActiveJob
     end
 
     def rh_handle_job_error(job, error, args, kwargs, deser_payload_failed: false)
-      handler = rh_all_handlers.find do |h|
-        h[:exceptions].any? { |spec| rh_exception_matches?(spec, error) }
+      handler, handled = rh_handler_for(error)
+      unless handler
+        rh_run_after_discard(job, error)
+        raise error
       end
-      raise error unless handler
+      error = handled
+
+      if handler[:kind] == :rescue
+        rh_run_rescue(job, handler[:handler], error)
+        return error
+      end
 
       if handler[:kind] == :discard
         rh_invoke_handler_block(handler[:block], job, error)
-        return nil
+        rh_run_after_discard(job, error)
+        return error
       end
 
       attempts = handler[:attempts]
@@ -694,7 +759,7 @@ module ActiveJob
           ActiveJob::HELD_SERIALIZED[retry_proc.object_id] = held_meta
         end
         at = ActiveJob.clock + delay
-        queue_name = (handler[:queue] || "default").to_s
+        queue_name = (handler[:queue] || job.instance_variable_get(:@queue_name) || rh_declared_queue).to_s
         if _rh_hold_for_test_adapter?
           ActiveJob.record_performed(name.to_s)
           ActiveJob.hold_at(name.to_s, at, retry_proc)
@@ -706,15 +771,13 @@ module ActiveJob
         else
           retry_proc.call
         end
-        return nil
+        return error
       end
 
-      if handler[:block]
-        rh_invoke_handler_block(handler[:block], job, error)
-        nil
-      else
-        raise error
-      end
+      rh_invoke_handler_block(handler[:block], job, error)
+      rh_run_after_discard(job, error)
+      raise error unless handler[:block]
+      error
     end
   end
 
@@ -986,6 +1049,15 @@ module ActiveJob
         enqueued_ok = true
       end
       enqueued_ok ? self : false
+    end
+
+    def retry_job(options = {})
+      placed = [@scheduled_at, @queue_name, @priority, @executions]
+      # Not the count so far, as Rails writes it: the try that takes the payload here does not add its own.
+      @executions = executions.to_i + 1
+      enqueue(options.slice(:wait, :wait_until, :queue, :priority))
+    ensure
+      @scheduled_at, @queue_name, @priority, @executions = placed
     end
 
     private
