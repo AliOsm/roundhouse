@@ -2117,8 +2117,10 @@ module ActiveRecord
     # `record.update_column(name, value)` — write one attribute straight
     # to the row, skipping validations and callbacks. Sets the in-memory
     # value via the `[]=` indexer, then persists via the same adapter
-    # path `save` uses.
+    # path `save` uses. A record with no row raises, as in Rails.
     def update_column(name, value)
+      raise ActiveRecordError, "cannot update a new record" if new_record?
+      raise ActiveRecordError, "cannot update a destroyed record" if destroyed?
       _raise_readonly_record_error if readonly?
       _enlist_direct_write
       key = name.to_s
@@ -2207,8 +2209,11 @@ module ActiveRecord
     # `touch: [:col, time: t]`, or `touch: { time: t }`).
     #
     # Only the named columns are written, and they stop being pending
-    # changes, as in Rails; other unsaved changes stay pending.
+    # changes, as in Rails; other unsaved changes stay pending. A record
+    # with no row raises.
     def update_columns(attributes)
+      raise ActiveRecordError, "cannot update a new record" if new_record?
+      raise ActiveRecordError, "cannot update a destroyed record" if destroyed?
       _raise_readonly_record_error if readonly?
       _enlist_direct_write
       names = [""]

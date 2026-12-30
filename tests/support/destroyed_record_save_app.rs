@@ -47,5 +47,16 @@ rescue ActiveRecord::ActiveRecordError => e
   got = e.message
 end
 raise "with increment!: #{got.inspect}" unless got == "cannot update a destroyed record"
+got = [sheet, Sheet.new(label: "n")].map do |one|
+  [:one_column, :two_columns].map do |write|
+    begin
+      write == :one_column ? one.update_column(:label, "z") : one.update_columns(label: "z", views: 2)
+      "written"
+    rescue ActiveRecord::ActiveRecordError => e
+      e.message
+    end
+  end
+end
+raise "with update_column and update_columns: #{got.inspect}" unless got == [["cannot update a destroyed record"] * 2, ["cannot update a new record"] * 2]
 puts "PASS"
 "##;
