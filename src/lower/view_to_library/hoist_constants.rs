@@ -55,6 +55,12 @@ const HOISTABLE_TAG_HELPERS: &[&str] = &[
     "stylesheet_link_tag",
     "javascript_include_tag",
     "javascript_importmap_tags",
+    "importmap_tags",
+    "importmap_tags_for",
+    "importmap_json_tag",
+    "importmap_preload_tags",
+    "importmap_preload_tags_for",
+    "importmap_module_tag",
 ];
 
 /// Argument-less reads of emitted TABLES that a hoistable call may take
@@ -157,7 +163,7 @@ fn hoistable_call_key(e: &Expr) -> Option<String> {
     }
     // Not a tag carrying the request's CSP nonce: the importmap's under an app's nonce generator, or any given
     // `nonce: true`. Built once at load, it would carry no nonce, and a `script-src` policy blocks the script.
-    if method.as_str() == "javascript_importmap_tags" && REQUEST_NONCES.with(|n| n.get()) {
+    if method.as_str().contains("importmap") && REQUEST_NONCES.with(|n| n.get()) {
         return None;
     }
     if args.iter().any(has_nonce_option) {
