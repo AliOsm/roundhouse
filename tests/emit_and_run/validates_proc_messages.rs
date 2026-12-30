@@ -128,6 +128,12 @@ fn a_proc_message_that_is_not_read_says_so() {
     for body in [
         "proc { \"%{attribute} is odd\" }",
         "proc { I18n.t(\"replies.filled\") }",
+        "proc { \"so #{I18n.t(\"replies.filled\")}\" }",
+        "proc { I18n.t(\"filled\", scope: :replies) }",
+        "proc { I18n.t(\"replies.missing\", default: \"%{attribute} is odd\") }",
+        "proc { I18n.t(\"replies.missing\", default: [:\"replies.other\", :\"replies.filled\"]) }",
+        "proc { |reply| I18n.t(\"replies.fill#{reply.kind}\") }",
+        "proc { \"#{@kind ||= \"fallback\"}\" }",
         "->(_reply, data) { \"is #{data[:value]}\" }",
         "proc { default_text }",
         "proc { self.default_text }",
@@ -139,6 +145,17 @@ fn a_proc_message_that_is_not_read_says_so() {
         let told = warnings.iter().any(|w| w.contains("validates :body") && w.contains("message") && w.contains("the rule runs with its default message"));
         assert!(told, "{body}: {warnings:#?}");
     }
+}
+
+/// A text that asks I18n for no translation is kept there: only a key built as the app runs is dropped.
+#[test]
+fn strict_targets_keep_a_message_naming_the_locale() {
+    let (out, errors) = app()
+        .edit("app/models/reply.rb", "proc { I18n.t(\"replies.body\") }", "proc { \"invalid in #{I18n.default_locale}\" }")
+        .emit(roundhouse::project::BuildTarget::Rust);
+    assert!(errors.is_empty(), "{errors:#?}");
+    let reply = std::fs::read_to_string(out.join("src/models/reply.rs")).unwrap();
+    assert!(reply.contains("invalid in"), "{reply}");
 }
 
 #[test]

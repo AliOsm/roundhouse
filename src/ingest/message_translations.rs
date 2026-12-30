@@ -4,22 +4,19 @@
 
 use crate::app::App;
 use crate::dialect::{ModelBodyItem, ValidationRule};
-use crate::expr::{Expr, ExprNode, Literal};
+use crate::expr::{Expr, ExprNode, InterpPart, Literal};
 use crate::i18n::{Catalog, Translate, Translation};
 
 pub(super) fn write_messages(app: &mut App) {
     let catalog = app.i18n.clone();
     for item in app.models.iter_mut().flat_map(|m| &mut m.body) {
         let ModelBodyItem::Validation { validation, span, .. } = item else { continue };
-        if let Some(key) = validation.message_proc.as_ref().and_then(filled_key)
-            && fills(&catalog, &key)
-        {
-            validation.message_proc = None;
+        if validation.message_proc.take_if(|message| leaves_a_value(&catalog, message)).is_some() {
             let mut gap = crate::diagnostic::Diagnostic::unsupported(
                 *span,
                 None,
                 format!("validates :{}, message:", validation.attribute),
-                format!("the translation `{key}` names a value Rails fills in after the Proc answers; the rule runs with its default message"),
+                "a translation it reads names a value Rails fills in after the Proc answers; the rule runs with its default message",
             );
             gap.severity = crate::diagnostic::Severity::Warning;
             super::prism::push(gap);
@@ -46,17 +43,79 @@ pub(super) fn write_messages(app: &mut App) {
     }
 }
 
-/// The key of `I18n.t("key")` with nothing beside it: with values of its own, I18n fills the text in or raises.
-fn filled_key(expr: &Expr) -> Option<String> {
-    let ExprNode::Send { args, .. } = &*expr.node else { return None };
-    match args.as_slice() {
-        [key] => match &*key.node {
-            ExprNode::Lit { value: Literal::Str { value } } => Some(value.clone()),
-            ExprNode::Lit { value: Literal::Sym { value } } => Some(value.to_string()),
-            _ => None,
-        },
-        _ => None,
+/// Whether an `I18n.t` anywhere in `expr` can answer a text naming a value: given none of its own, I18n leaves the text
+/// as written, and Rails fills it in once the Proc has answered.
+fn leaves_a_value(catalog: &Catalog, expr: &Expr) -> bool {
+    let mut found = translate_args(expr).is_some_and(|args| call_leaves_a_value(catalog, args));
+    expr.node.for_each_child(&mut |c| found = found || leaves_a_value(catalog, c));
+    found
+}
+
+/// The arguments of `I18n.t(…)` / `I18n.translate(…)`.
+fn translate_args(expr: &Expr) -> Option<&[Expr]> {
+    let ExprNode::Send { recv: Some(recv), method, args, .. } = &*expr.node else { return None };
+    let of_i18n = matches!(&*recv.node, ExprNode::Const { path } if path.last().is_some_and(|p| p.as_str() == "I18n"));
+    (of_i18n && matches!(method.as_str(), "t" | "translate")).then_some(args)
+}
+
+fn call_leaves_a_value(catalog: &Catalog, args: &[Expr]) -> bool {
+    let [key, options @ ..] = args else { return false };
+    let entries: Vec<(&str, &Expr)> = options
+        .iter()
+        .filter_map(|o| if let ExprNode::Hash { entries, .. } = &*o.node { Some(entries) } else { None })
+        .flatten()
+        .filter_map(|(k, v)| if let ExprNode::Lit { value: Literal::Sym { value } } = &*k.node { Some((value.as_str(), v)) } else { None })
+        .collect();
+    if entries.iter().any(|(name, _)| !matches!(*name, "default" | "scope" | "locale" | "raise" | "throw")) {
+        return false;
     }
+    let mut start = String::new();
+    if let Some((_, scope)) = entries.iter().find(|(name, _)| *name == "scope") {
+        let parts = if let ExprNode::Array { elements, .. } = &*scope.node { elements.iter().collect() } else { vec![*scope] };
+        for part in parts {
+            let (text, whole) = known_start(part);
+            start.push_str(&text);
+            if !whole {
+                return any_fills(catalog, &start);
+            }
+            start.push('.');
+        }
+    }
+    let reads = |key: &Expr| {
+        let (text, whole) = known_start(key);
+        let key = format!("{start}{text}");
+        if whole { fills(catalog, &key) } else { any_fills(catalog, &key) }
+    };
+    let falls_back = entries.iter().filter(|(name, _)| *name == "default").any(|(_, default)| {
+        let list = if let ExprNode::Array { elements, .. } = &*default.node { elements.iter().collect() } else { vec![*default] };
+        list.into_iter().any(|one| match &*one.node {
+            ExprNode::Lit { value: Literal::Sym { .. } } => reads(one),
+            ExprNode::Lit { value: Literal::Str { value } } => filled_in(value),
+            ExprNode::StringInterp { parts } => parts.iter().any(|p| matches!(p, InterpPart::Text { value } if filled_in(value))),
+            _ => false,
+        })
+    });
+    falls_back || reads(key)
+}
+
+/// The text a key starts with, and whether that is all of it.
+fn known_start(key: &Expr) -> (String, bool) {
+    match &*key.node {
+        ExprNode::Lit { value: Literal::Str { value } } => (value.clone(), true),
+        ExprNode::Lit { value: Literal::Sym { value } } => (value.to_string(), true),
+        ExprNode::StringInterp { parts } => match parts.first() {
+            Some(InterpPart::Text { value }) => (value.clone(), false),
+            _ => (String::new(), false),
+        },
+        _ => (String::new(), false),
+    }
+}
+
+/// Whether a text under a key starting with `start` names a value in any locale.
+fn any_fills(catalog: &Catalog, start: &str) -> bool {
+    let mut locales = catalog.locales();
+    locales.push(catalog.locale.clone());
+    locales.iter().filter_map(|locale| catalog.catalog_for(locale)).any(|c| c.ordered_nodes().iter().any(|(key, text)| key.starts_with(start) && text.is_some_and(filled_in)))
 }
 
 /// Whether Rails, which reads a Proc's answer as a translation, changes it: a value named, or a `%%`.
@@ -68,10 +127,7 @@ pub(super) fn filled_in(text: &str) -> bool {
 /// those targets do not write inside another expression.
 pub(crate) fn drop_computed_keys(app: &mut App, target: &str) -> Vec<crate::diagnostic::Diagnostic> {
     fn computed(e: &Expr) -> bool {
-        let here = matches!(&*e.node, ExprNode::Send { recv: Some(recv), args, .. }
-            if matches!(&*recv.node, ExprNode::Const { path } if path.last().is_some_and(|p| p.as_str() == "I18n"))
-                && !args.first().is_some_and(|key| matches!(&*key.node, ExprNode::Lit { .. })));
-        let mut found = here;
+        let mut found = translate_args(e).is_some_and(|args| !args.first().is_some_and(|key| matches!(&*key.node, ExprNode::Lit { .. })));
         e.node.for_each_child(&mut |c| found |= computed(c));
         found
     }
