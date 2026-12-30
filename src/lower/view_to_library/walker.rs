@@ -529,6 +529,11 @@ fn walk_stmt(stmt: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
             if matches!(method.as_str(), "raise" | "fail" | "throw") && !ctx.reads_local(stmt) {
                 return vec![rewrite_helpers_in_expr(stmt, ctx)];
             }
+            // Not dropped where the typer knows no helper of the name: Rails raises as the page renders, and the emit says
+            // that nothing defines it.
+            if !ctx.reads_local(stmt) && matches!(stmt.ty, None | Some(crate::ty::Ty::Untyped | crate::ty::Ty::Var { .. })) {
+                return vec![rewrite_helpers_in_expr(stmt, ctx)];
+            }
             vec![todo_io_append("unknown stmt", stmt.span)]
         }
         // `<% case action_name when "all" %>…<% when … %>…<% end %>` at
