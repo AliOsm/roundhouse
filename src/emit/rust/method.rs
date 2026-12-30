@@ -71,6 +71,12 @@ fn render_self_receiver(mutates: bool) -> &'static str {
 /// so no extra `mod NAME { ... }` wrapping is needed — callers use
 /// `crate::inflector::pluralize(...)`.
 pub(super) fn emit_module_method(m: &MethodDef) -> Result<String, String> {
+    emit_module_method_as(m, &super::expr::sanitize_ident(m.name.as_str()))
+}
+
+// Keep the Ruby name for writer semantics, even when Rust needs a
+// different identifier for a class method and an instance method.
+pub(super) fn emit_module_method_as(m: &MethodDef, fn_name: &str) -> Result<String, String> {
     if !matches!(m.receiver, MethodReceiver::Class) {
         return Err(format!(
             "rust::emit_module_method: only class methods supported in Module mode, \
@@ -79,9 +85,10 @@ pub(super) fn emit_module_method(m: &MethodDef) -> Result<String, String> {
         ));
     }
     let mut out = String::new();
-    let return_ty = effective_return_ty(m);
+    let is_setter = is_writer_name(m.name.as_str());
+    let return_ty = effective_return_ty(m).filter(|_| !is_setter);
     let param_types = collect_param_types(m);
-    let (body, mut_params) = super::expr::with_iter_mut_params(|| super::expr::with_param_types(param_types, || super::expr::with_current_return_ty(return_ty.clone().filter(|_| !is_writer_name(m.name.as_str())), || super::expr::with_class_method_scope(|| {
+    let (body, mut_params) = super::expr::with_iter_mut_params(|| super::expr::with_param_types(param_types, || super::expr::with_current_return_ty(return_ty.clone(), || super::expr::with_class_method_scope(|| {
         super::expr::with_method_scope(&m.body, || {
             // Same as emit_instance_method: enable the return-tail
             // flag so the body's top-level expression (Seq tail / If
@@ -93,7 +100,6 @@ pub(super) fn emit_module_method(m: &MethodDef) -> Result<String, String> {
     }))));
     let params = render_params(m, &mut_params);
     let ret_clause = render_return(m);
-    let fn_name = super::expr::sanitize_ident(m.name.as_str());
     writeln!(out, "pub fn {fn_name}{params}{ret_clause} {{").unwrap();
     // Function-tail Some(...) wrap — same logic as emit_instance_method.
     // Class methods that return Option<T> need their last expression
@@ -110,7 +116,6 @@ pub(super) fn emit_module_method(m: &MethodDef) -> Result<String, String> {
     // empty per the spinel-AOT comment) take this path.
     let body = synthesize_default_body_if_empty(body, return_ty.as_ref());
     // A writer is emitted void (`render_return`), so a tail that is a value is a statement there, as in emit_instance_method
-    let is_setter = is_writer_name(m.name.as_str());
     let lines: Vec<&str> = body.lines().collect();
     for (i, line) in lines.iter().enumerate() {
         let t = line.trim_end();
@@ -262,7 +267,7 @@ fn render_block_closure_param(name: &str, block_ty: &Ty, repeated: bool) -> Stri
 
 /// `def x=` / `def []=` / `attr_writer`: an assignment writer, not a
 /// comparison operator (`==`, `<=`, `>=`, `!=`), which also end in `=`.
-fn is_writer_name(name: &str) -> bool {
+pub(super) fn is_writer_name(name: &str) -> bool {
     name.ends_with('=') && !matches!(name, "==" | "!=" | "<=" | ">=" | "===")
 }
 
@@ -515,6 +520,7 @@ pub(super) fn emit_instance_method(
     m: &MethodDef,
     mutates_self: bool,
     is_static: bool,
+    helper_name: Option<&str>,
     marker: Option<&str>,
     ivars: &[(String, Ty)],
 ) -> Result<String, String> {
@@ -526,7 +532,8 @@ pub(super) fn emit_instance_method(
     }
     let mut out = String::new();
     let is_init = m.name.as_str() == "initialize";
-    let sanitized = super::expr::sanitize_ident(m.name.as_str());
+    let sanitized = helper_name.map(str::to_owned)
+        .unwrap_or_else(|| super::expr::sanitize_ident(m.name.as_str()));
     // `pub fn new(...)` constructors and static-safe methods both
     // drop the `&self` receiver — the latter were identified by
     // `library.rs::method_reads_self`. Call sites for static methods
@@ -611,7 +618,8 @@ pub(super) fn emit_instance_method(
     } else {
         render_return(m)
     };
-    writeln!(out, "pub fn {fn_name}{params}{ret_clause} {{").unwrap();
+    let visibility = if helper_name.is_some() { "" } else { "pub " };
+    writeln!(out, "{visibility}fn {fn_name}{params}{ret_clause} {{").unwrap();
     // Function-tail Some(...) wrap: if the method returns Option<T>
     // and the body's tail expression is T-typed (non-Option), wrap
     // the last line in `Some(...)`. The Ruby idiom returns the last
@@ -1192,7 +1200,7 @@ mod tests {
             block_param: Some(Param::positional(Symbol::from("blk"))),
         };
         let emitted = with_emit_ctx(EmitCtx::default(), || {
-            emit_instance_method(&m, false, false, None, &[])
+            emit_instance_method(&m, false, false, None, None, &[])
         })
         .expect("emit");
         assert!(

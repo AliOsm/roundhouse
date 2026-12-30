@@ -125,13 +125,264 @@ fn kotlin_raw_write_follows_constructor_and_inherited_calls() {
     assert!(kt.contains("fun consume(box: Box<*>): Box<*>"), "{kt}");
 }
 
+fn kotlin_standalone_writer() -> String {
+    // No earlier emit on this thread can have populated the class registry.
+    std::thread::spawn(|| {
+        let classes = parse_library_with_rbs(
+            br#"
+class Standalone
+  def initialize(item); @item = item; end
+  def put(value); @item = value; end
+  def forward(other); consume(other); end
+  def consume(other); other.put(42); end
+end
+"#,
+            r#"
+class Standalone[T]
+  @item: T
+  def initialize: (T item) -> void
+  def put: (T value) -> void
+  def forward: (Standalone other) -> void
+  def consume: (Standalone other) -> void
+end
+"#,
+            "standalone.rb",
+        ).unwrap();
+        kotlin::emit_library_class_result(&classes[0]).unwrap()
+    }).join().unwrap()
+}
+
+#[test]
+fn kotlin_raw_write_registers_own_arity_before_standalone_forwarding() {
+    let kt = kotlin_standalone_writer();
+    assert!(kt.contains("fun forward(other: Standalone<in Long>)"), "{kt}");
+}
+
+fn kotlin_collection_writers() -> String {
+    let classes = parse_library_with_rbs(
+        br#"
+class Store
+  def initialize(item, rows, index); @item = item; @rows = rows; @index = index; end
+  def put(value); @item = value; end
+  def put_rows(values); @rows = values; end
+  def put_index(values); @index = values; end
+  def put_optional(values); @optional = values; end
+end
+class Writes
+  def via_alias(box); first = box; target = first; target.put(42); end
+  def fallback(box); target = nil; target ||= box; target.put(42); end
+  def sequence(box); (target = box; target).put(42); end
+  def concrete(box, other); target = box; target.put(42); target = other; target.put("s"); end
+  def clear(box); box.put_rows([]); end
+  def put_and_clear(box); box.put(42); box.put_rows([]); end
+  def empty(box); box.put(42); box.put([]); end
+  def branch_rows(box, other, rows, flag)
+    target = box
+    if flag
+      target = other
+      target.put("ok")
+    else
+      target.put("a")
+      target.put_rows(rows)
+    end
+  end
+  def choose_switch(box, alt, other, flag)
+    target = flag ? box : alt
+    target.put(42)
+    target = other
+    target.put("ok")
+  end
+  def switch_rows(box, other, rows)
+    target = box
+    target.put("ok")
+    target.put_rows(rows)
+    target = other
+    target.put(42)
+  end
+  def rebound(box, other); target = box; target = other; target.put(42); end
+  def shadow(box, others); target = box; others.each { |target| target.put("ok") }; target.put(42); end
+  def literals(box); box.put_rows([42]); box.put_index({"n" => 42}); end
+  def variables(box, rows, index); box.put_rows(rows); box.put_index(index); end
+  def optional(box, rows); box.put_optional(rows); end
+  def reset(box); box.put_rows([]); box.put_rows([42]); end
+  def mixed(box); box.put(42); box.put_rows(["ok"]); end
+  def mixed_rows(box, rows); box.put("ok"); box.put_rows(rows); end
+  def conditional(box, flag); box.put_index(flag ? {"n" => 42} : {}); end
+  def branch(box, other, k)
+    target = box
+    case k
+    when 1 then target = other
+    when 2 then target.put(42)
+    end
+  end
+  def switch(box, other); target = box; target.put(42); target = other; target.put("ok"); end
+  def choose(box, other, flag); target = flag ? box : other; target.put(42); end
+  def loop_write(box, other, n)
+    target = box
+    i = 0
+    while i < n
+      target.put(42)
+      target = other
+      i = i + 1
+    end
+  end
+  def block_write(box, other, rows); target = box; rows.each { |x| target = other }; target.put(42); end
+end
+"#,
+        r#"
+class Store[T]
+  @item: T
+  @rows: Array[T]
+  @index: Hash[String, T]
+  @optional: Array[T?]
+  def initialize: (T item, Array[T] rows, Hash[String, T] index) -> void
+  def put: (T value) -> void
+  def put_rows: (Array[T] values) -> void
+  def put_index: (Hash[String, T] values) -> void
+  def put_optional: (Array[T?] values) -> void
+end
+class Writes
+  def via_alias: (Store box) -> void
+  def fallback: (Store box) -> void
+  def sequence: (Store box) -> void
+  def concrete: (Store box, Store[String] other) -> void
+  def clear: (Store box) -> void
+  def put_and_clear: (Store box) -> void
+  def empty: (Store box) -> void
+  def branch_rows: (Store box, Store[String] other, Array[Integer] rows, bool flag) -> void
+  def choose_switch: (Store box, Store alt, Store other, bool flag) -> void
+  def switch_rows: (Store box, Store other, Array[Integer] rows) -> void
+  def rebound: (Store box, Store other) -> void
+  def shadow: (Store box, Array[Store[String]] others) -> void
+  def literals: (Store box) -> void
+  def variables: (Store box, Array[Integer] rows, Hash[String, Integer] index) -> void
+  def optional: (Store box, Array[Integer] rows) -> void
+  def reset: (Store box) -> void
+  def mixed: (Store box) -> void
+  def mixed_rows: (Store box, Array[Integer] rows) -> void
+  def conditional: (Store box, bool flag) -> void
+  def branch: (Store box, Store other, Integer k) -> void
+  def switch: (Store box, Store other) -> void
+  def choose: (Store box, Store other, bool flag) -> void
+  def loop_write: (Store box, Store other, Integer n) -> void
+  def block_write: (Store box, Store other, Array[Integer] rows) -> void
+end
+"#,
+        "writes.rb",
+    ).unwrap();
+    let (kt, diagnostics) = roundhouse::emit::diagnostics::scope(|| {
+        kotlin::emit_library_classes(&classes).unwrap()
+    });
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    kt
+}
+
+#[test]
+fn kotlin_raw_write_tracks_aliases_and_invariant_collection_inputs() {
+    let kt = kotlin_collection_writers();
+    assert!(kt.contains("fun viaAlias(box: Store<in Long>)"), "{kt}");
+    assert!(kt.contains("fun rebound(box: Store<*>, other: Store<in Long>)"), "{kt}");
+    assert!(kt.contains("fun shadow(box: Store<in Long>, others: MutableList<Store<String>>)"), "{kt}");
+    assert!(kt.contains("fun literals(box: Store<Long>)"), "{kt}");
+    assert!(kt.contains("fun variables(box: Store<Long>,"), "{kt}");
+    assert!(kt.contains("fun reset(box: Store<Long>)"), "{kt}");
+    assert!(kt.contains("fun mixed(box: Store<Any?>)"), "{kt}");
+    assert!(kt.contains("fun mixedRows(box: Store<Any?>, rows: MutableList<Long>)"), "{kt}");
+    assert!(kt.contains("fun conditional(box: Store<Long>,"), "{kt}");
+    assert!(kt.contains("fun optional(box: Store<Long>,"), "{kt}");
+}
+
+#[test]
+fn kotlin_raw_write_joins_alternative_receivers_and_loop_iterations() {
+    let kt = kotlin_collection_writers();
+    assert!(kt.contains("fun branch(box: Store<in Long>, other: Store<*>,"), "{kt}");
+    assert!(kt.contains("fun switch(box: Store<in Long>, other: Store<in String>)"), "{kt}");
+    for method in ["choose", "loopWrite", "blockWrite"] {
+        assert!(kt.contains(&format!("fun {method}(box: Store<in Long>, other: Store<in Long>,")), "{kt}");
+    }
+}
+
 #[test]
 #[ignore = "requires kotlinc and java"]
 fn kotlin_generic_truth_and_writes_run() {
     let dir = scratch::dir("kotlin-generic-truth");
-    let mut kt = kotlin_generic_truth_and_writes();
+    let mut kt = String::from("import roundhouse.rhTruthy\n");
+    kt.push_str(&kotlin_generic_truth_and_writes());
+    kt.push_str(&kotlin_standalone_writer());
+    kt.push_str(&kotlin_collection_writers());
     kt.push_str(r#"
 fun main() {
+    val receiver = Standalone(0L)
+    Standalone("x").forward(receiver)
+    check(receiver.item == 42L)
+    val writes = Writes()
+    val store = Store(0L, mutableListOf<Long>(), mutableMapOf<String, Long>())
+    val text = Store("x", mutableListOf<String>(), mutableMapOf<String, String>())
+    writes.viaAlias(store)
+    check(store.item == 42L)
+    store.put(0L)
+    writes.rebound(text, store)
+    check(text.item == "x" && store.item == 42L)
+    store.put(0L)
+    writes.shadow(store, mutableListOf(text))
+    check(text.item == "ok" && store.item == 42L)
+    writes.literals(store)
+    check(store.rows == listOf(42L) && store.index["n"] == 42L)
+    val rows = mutableListOf(7L)
+    val index = mutableMapOf("n" to 7L)
+    writes.variables(store, rows, index)
+    check(store.rows === rows && store.index === index)
+    writes.optional(store, rows)
+    check(store.optional === rows)
+    writes.clear(store)
+    check(store.rows.isEmpty())
+    writes.fallback(store)
+    check(store.item == 42L)
+    store.put(0L)
+    writes.sequence(store)
+    check(store.item == 42L)
+    writes.concrete(store, text)
+    check(text.item == "s" && store.item == 42L)
+    writes.reset(store)
+    check(store.rows == listOf(42L))
+    val mixed = Store<Any?>(null, mutableListOf(), mutableMapOf())
+    writes.putAndClear(store)
+    check(store.item == 42L && store.rows.isEmpty())
+    writes.empty(mixed)
+    check((mixed.item as List<*>).isEmpty())
+    writes.branchRows(mixed, text, rows, false)
+    check(mixed.rows === rows && mixed.item == "a")
+    writes.branchRows(mixed, text, rows, true)
+    check(text.item == "ok")
+    writes.switchRows(mixed, store, rows)
+    check(mixed.rows === rows && store.item == 42L)
+    writes.mixed(mixed)
+    check(mixed.item == 42L && mixed.rows.single() == "ok")
+    writes.mixedRows(mixed, rows)
+    check(mixed.item == "ok" && mixed.rows === rows && mixed.rows.single() == 7L)
+    writes.conditional(store, true)
+    check(store.index["n"] == 42L)
+    writes.conditional(store, false)
+    check(store.index.isEmpty())
+    store.put(0L)
+    writes.branch(store, text, 2L)
+    check(store.item == 42L)
+    store.put(0L)
+    text.put("x")
+    writes.switch(store, text)
+    check(store.item == 42L && text.item == "ok")
+    val other = Store(0L, mutableListOf<Long>(), mutableMapOf<String, Long>())
+    writes.chooseSwitch(store, other, text, true)
+    check(store.item == 42L && text.item == "ok")
+    writes.choose(store, other, false)
+    check(other.item == 42L)
+    store.put(0L)
+    other.put(0L)
+    writes.loopWrite(store, other, 2L)
+    check(store.item == 42L && other.item == 42L)
+    other.put(0L)
+    writes.blockWrite(store, other, rows)
+    check(other.item == 42L)
     val box = Box<Any?>(null)
     for (value in listOf(null, false)) {
         check(box.inverse(value))
@@ -180,8 +431,9 @@ fun main() {
 }
 "#);
     std::fs::write(dir.join("Main.kt"), kt).unwrap();
+    std::fs::write(dir.join("rh_core.kt"), include_str!("../../runtime/kotlin/rh_core.kt")).unwrap();
     run(Command::new("kotlinc").current_dir(&dir).args([
-        "Main.kt", "-include-runtime", "-d", "probe.jar",
+        "Main.kt", "rh_core.kt", "-include-runtime", "-d", "probe.jar",
     ]));
     run(Command::new("java").current_dir(&dir).args(["-jar", "probe.jar"]));
 }

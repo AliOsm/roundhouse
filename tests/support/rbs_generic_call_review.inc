@@ -190,3 +190,105 @@ end
     assert_eq!(mixed.raw(), serde_json::json!("word"));
     assert_eq!(mixed.raw(), mixed.x);
 }
+
+#[test]
+fn rust_generic_aliases_preserve_writer_semantics_and_index_dispatch() {
+    // All three natural aliases are occupied by real Ruby methods. A
+    // collision must change both the definition and every generated call.
+    let classes = parse_library_with_rbs(
+        br#"
+class Box
+  def initialize(x); @x = self[x]; end
+  def [](x); x; end
+  def self.[](x); x + 1; end
+  def []=(i, x); @x = x; end
+  def self.[]=(i, x); x = x + 1; end
+  def value=(x); @x = x; end
+  def self.value=(x); x = x + 1; end
+  def self.run(x); self.value = x; self[1] = x; self[x]; end
+  def self.assign(x); self.value = x; end
+  def class_get_index(x); x + 10; end
+  def class_set_value(x); x + 20; end
+  def __rh_constructor_get_index(x); x + 30; end
+end
+class Index
+  def initialize(x); @x = x; end
+  def self.[](x); x + 1; end
+  def self.run(x); self[x]; end
+  def self.value=(x); x; end
+  def self.assign; self.value = 42; end
+  def self.discard(x); self.value = x; end
+  def self.clear; self.value = nil; end
+  def self.maybe(flag); self.value = 42 if flag; 1; end
+end
+class Caller
+  def self.read(x); Index[x]; end
+  def self.run(x); Box.value = x; Box[1] = x; Box[x]; end
+  def self.assign(x); y = (Box[1] = x); y; end
+end
+"#,
+        r#"
+class Box[T]
+  @x: T
+  def initialize: (T x) -> void
+  def []: (T x) -> T
+  def self.[]: (Integer x) -> Integer
+  def []=: (Integer i, T x) -> T
+  def self.[]=: (Integer i, Integer x) -> Integer
+  def value=: (T x) -> T
+  def self.value=: (Integer x) -> Integer
+  def self.run: (Integer x) -> Integer
+  def self.assign: (Integer x) -> Integer
+  def class_get_index: (Integer x) -> Integer
+  def class_set_value: (Integer x) -> Integer
+  def __rh_constructor_get_index: (Integer x) -> Integer
+end
+class Index[T]
+  @x: T
+  def initialize: (T x) -> void
+  def self.[]: (Integer x) -> Integer
+  def self.value=: (Integer? x) -> void
+  def self.assign: () -> Integer
+  def self.discard: (Integer? x) -> void
+  def self.clear: () -> Integer?
+  def self.maybe: (bool flag) -> Integer
+  def self.run: (Integer x) -> Integer
+end
+class Caller
+  def self.read: (Integer x) -> Integer
+  def self.run: (Integer x) -> Integer
+  def self.assign: (Integer x) -> Integer
+end
+"#,
+        "aliases.rb",
+    ).unwrap();
+    let mut code = rust::emit_library_classes(&classes).unwrap();
+    code.push_str(r#"
+fn main() {
+    let mut b = Box::new(1_i64);
+    assert_eq!(b.x, 1);
+    assert_eq!(b.get_index(2), 2);
+    b.set_value(3);
+    assert_eq!(b.x, 3);
+    b.set_index(0, 4);
+    assert_eq!(b.x, 4);
+    assert_eq!(Box::run(41), 42);
+    assert_eq!(Caller::run(43), 44);
+    assert_eq!(Index::run(4), 5);
+    assert_eq!(Index::assign(), 42);
+    Index::discard(None);
+    assert_eq!(Index::clear(), None);
+    assert_eq!(Index::maybe(true), 1);
+    assert_eq!(Caller::read(5), 6);
+    assert_eq!(Box::assign(11), 11);
+    assert_eq!(Caller::assign(13), 13);
+    assert_eq!(b.class_get_index(1), 11);
+    assert_eq!(b.class_set_value(1), 21);
+    assert_eq!(b.__rh_constructor_get_index(1), 31);
+}
+"#);
+    let dir = scratch::dir("rust-generic-aliases");
+    std::fs::write(dir.join("main.rs"), code).unwrap();
+    run(Command::new("rustc").current_dir(&dir).args(["--edition=2021", "main.rs", "-o", "probe"]));
+    run(&mut Command::new(dir.join("probe")));
+}

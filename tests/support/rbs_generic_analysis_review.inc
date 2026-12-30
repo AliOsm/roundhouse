@@ -163,3 +163,60 @@ end
     assert_eq!(result("unchanged"), &Ty::Int);
     assert_eq!(result("rebound"), &Ty::Int);
 }
+
+#[test]
+fn dual_rbs_methods_supply_both_runtime_receivers() {
+    let ruby = br#"
+class Box
+  def shout(x); x.upcase; end
+  def self.shout(x); x.upcase; end
+end
+"#;
+    for owner in ["Box", "Box[T]"] {
+        let sig = format!("class {owner}\n def self?.shout: (String x) -> String\nend\n");
+        let classes = parse_library_with_rbs(ruby, &sig, "box.rb").unwrap();
+        assert_eq!(classes[0].methods().count(), 2);
+        for method in classes[0].methods() {
+            assert_eq!(method.body.ty, Some(Ty::Str));
+        }
+        for receiver in ["", "self."] {
+            let one_side = sig.replace("self?.", receiver);
+            let error = parse_library_with_rbs(ruby, &one_side, "box.rb").unwrap_err();
+            assert!(error.contains("no matching RBS signature"), "{error}");
+        }
+    }
+}
+
+#[test]
+fn dual_rbs_scopes_match_separate_declarations() {
+    use roundhouse::dialect::MethodReceiver::{Class, Instance};
+    use roundhouse::rbs::{
+        parse_instance_method_names, parse_signatures, parse_signatures_on,
+        parse_unambiguous_instance_method_names,
+    };
+    let dual = "class Box[T]\n def self?.item: () -> Array[self]\nend\n";
+    let instance = dual.replace("self?.", "");
+    assert_eq!(
+        parse_signatures_on(dual, Some(Instance)).unwrap(),
+        parse_signatures_on(&instance, Some(Instance)).unwrap()
+    );
+    for error in [
+        parse_signatures_on(dual, Some(Class)).unwrap_err(),
+        parse_app_signatures(dual).unwrap_err(),
+        parse_signatures(dual).unwrap_err(),
+    ] {
+        assert!(error.contains("SelfType"), "{error}");
+    }
+
+    let dual = "class Box[T]\n def self?.item: (T x) -> Array[T]\nend\n";
+    for (side, prefix) in [(Instance, ""), (Class, "self.")] {
+        assert_eq!(
+            parse_signatures_on(dual, Some(side)).unwrap(),
+            parse_signatures_on(&dual.replace("self?.", prefix), Some(side)).unwrap()
+        );
+    }
+    let id = ClassId(Symbol::from("Box"));
+    let item = Symbol::from("item");
+    assert!(parse_instance_method_names(dual).unwrap()[&id].contains(&item));
+    assert!(!parse_unambiguous_instance_method_names(dual).unwrap()[&id].contains(&item));
+}

@@ -165,6 +165,13 @@ pub fn emit_library_class(lc: &LibraryClass) -> String {
     mixed_ivars::enter(lc);
     let name = lc.name.0.as_str();
     let class_name = type_name(name);
+    // Standalone emit has no hierarchy prepass. Raw methods that accept
+    // this class need its arity before their parameters are registered.
+    let binder = lc.class_params();
+    if let Some(binder) = binder {
+        super::expr::register_class_arity(&class_name, binder.names.len());
+        super::expr::register_instance_methods(&class_name, instance_method_names(lc));
+    }
     register_params_for(&class_name, lc.methods());
 
     // A Ruby `module` (only module-functions, no instance state) → a
@@ -341,11 +348,8 @@ pub fn emit_library_class(lc: &LibraryClass) -> String {
         }
     };
 
-    let declaration = match lc.class_params() {
+    let declaration = match binder {
         Some(binder) => {
-            super::expr::register_class_arity(&class_name, binder.names.len());
-            // Standalone library emit has no project-wide hierarchy prepass.
-            super::expr::register_instance_methods(&class_name, instance_method_names(lc));
             let names = (0..binder.names.len()).map(|i| crate::emit::shared::class_param_name(binder, i)).collect::<Vec<_>>();
             format!("{class_name}<{}>", names.join(", "))
         }
@@ -1103,14 +1107,15 @@ fn method_params(owner: &str, m: &MethodDef) -> Vec<String> {
         Some(Ty::Fn(fn_ty)) => Some(&fn_ty.params),
         _ => None,
     };
-    m.params
+    let mut projections = super::expr::WriterPlan::default();
+    let params = m.params
         .iter()
         .enumerate()
         .map(|(i, p)| {
             let pn = camel(p.name.as_str());
             let ty = sig_params
                 .and_then(|sp| sp.get(i))
-                .map(|sp| super::expr::parameter_ty(&sp.ty, &p.name, owner, m))
+                .map(|sp| super::expr::parameter_ty(&sp.ty, &p.name, owner, m, &mut projections))
                 .unwrap_or_else(|| "Any?".to_string());
             match &p.default {
                 Some(d) => {
@@ -1123,7 +1128,9 @@ fn method_params(owner: &str, m: &MethodDef) -> Vec<String> {
                 None => format!("{pn}: {ty}"),
             }
         })
-        .collect()
+        .collect();
+    super::expr::set_raw_aliases(&m.body, projections);
+    params
 }
 
 fn indent4(s: &str) -> String {

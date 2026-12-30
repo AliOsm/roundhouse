@@ -646,3 +646,73 @@ fn app_generic_ivar_declaration_is_retained_for_lowering() {
     assert!(bag.contains("MutableList<T>"), "{bag}");
     assert!(!bag.contains("MutableList<Any?>"), "{bag}");
 }
+
+#[test]
+fn dual_rbs_declarations_survive_app_and_gem_ingest() {
+    let ruby = r#"
+class Box
+  def initialize(x); @x = x; end
+  def value; @x; end
+  def shout_instance(x); x.upcase; end
+  def self.shout(x); x.upcase; end
+  def self.control(x); x.upcase; end
+  def item; "a"; end
+  def self.item; "b"; end
+  def self.number; 42; end
+end
+"#;
+    for (owner, field) in [("Box", "Integer"), ("Box[T]", "T")] {
+        let sig = format!(r#"
+class {owner}
+  @x: {field}
+  def initialize: ({field} x) -> void
+  def value: () -> {field}
+  def self?.shout_instance: (String x) -> String
+  def self?.shout: (String x) -> String
+  def self.control: (String x) -> String
+  def self?.item: () -> String?
+  def number: () -> String
+end
+"#);
+        for (files, gem) in [(vec![sig.as_str()], None), (vec![], Some(sig.as_str()))] {
+            // No call to shout or control supplies their parameter types.
+            let app = receiver_app(ruby, &files, gem, "Box.item");
+            let nullable = Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() };
+            assert_item_signatures(&app, nullable.clone(), nullable.clone());
+            assert_eq!(probe(&app), &nullable);
+            for (name, side) in [
+                ("shout_instance", MethodReceiver::Instance),
+                ("shout", MethodReceiver::Class),
+                ("control", MethodReceiver::Class),
+            ] {
+                let method = app.library_classes.iter()
+                    .filter(|class| class.name.0.as_str() == "Box")
+                    .flat_map(|class| class.methods())
+                    .find(|m| m.receiver == side && m.name.as_str() == name)
+                    .unwrap();
+                let Some(Ty::Fn(f)) = &method.signature else { panic!("missing {owner}.{name}") };
+                assert_eq!(*f.params[0].ty, Ty::Str, "{owner}.{name} gem={gem:?}");
+            }
+            // Only the instance has a declaration for number.
+            assert_eq!(result(&app, "Box", "number", MethodReceiver::Class), Ty::Int);
+        }
+    }
+}
+
+#[test]
+fn dual_declarations_override_each_receiver_independently() {
+    let ruby = "class Box\n def item; 1; end\n def self.item; 1; end\nend\n";
+    let dual = "class Box[T]\n def self?.item: () -> Integer\nend\n";
+    let class = "class Box[T]\n def self.item: () -> Integer?\nend\n";
+    let instance = "class Box[T]\n def item: () -> Integer?\nend\n";
+    let nullable = Ty::Union { variants: vec![Ty::Int, Ty::Nil].into() };
+    for (files, gem, reader, factory) in [
+        (vec![dual], Some(class), Ty::Int, Ty::Int),
+        (vec![dual, instance], None, nullable.clone(), Ty::Int),
+        (vec![class], Some(dual), Ty::Int, nullable),
+    ] {
+        let app = receiver_app(ruby, &files, gem, "Box.item");
+        assert_item_signatures(&app, reader, factory.clone());
+        assert_eq!(probe(&app), &factory);
+    }
+}

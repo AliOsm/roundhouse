@@ -11,7 +11,7 @@
 //! Keyword args, blocks, rest/splat, and multi-overloads are recognized
 //! but rejected with `Err` rather than silently dropped.
 
-use ruby_rbs::node::{Node, parse};
+use ruby_rbs::node::{MethodDefinitionKind, Node, parse};
 
 use crate::dialect::MethodReceiver;
 use crate::effect::EffectSet;
@@ -179,11 +179,13 @@ impl LibraryReceivers {
         }
 
         // Separate the lookup slots once, independent of definition order.
-        // Leave ordinary unpaired methods on the normal analyzer path.
+        // A dual declaration (`self?.`) supplies both contracts even if
+        // Ruby only defines the singleton locally.
         self.declarations.retain(|key, seen| {
             !seen.shadowed_default && !self.replaced.contains(key)
-                && (seen.singleton.is_some() && seen.local_instance && seen.class_method
-                    || self.generic_classes.contains(&key.0) && (seen.local_instance || seen.class_method))
+                && (seen.local_instance || seen.class_method)
+                && (self.generic_classes.contains(&key.0)
+                    || seen.singleton.is_some() && (seen.instance.is_some() || seen.class_method && seen.local_instance))
         });
         for ((owner, name), seen) in &mut self.declarations {
             let shared = app.rbs_signatures.entry(owner.clone()).or_default();
@@ -287,6 +289,16 @@ pub(crate) fn parse_sidecar<'a>(
     Ok(out)
 }
 
+/// A dual declaration has the same receiver scopes as two separate declarations.
+fn method_receivers(kind: MethodDefinitionKind) -> &'static [MethodReceiver] {
+    use MethodReceiver::{Class, Instance};
+    match kind {
+        MethodDefinitionKind::Instance => &[Instance],
+        MethodDefinitionKind::Singleton => &[Class],
+        MethodDefinitionKind::SingletonInstance => &[Class, Instance],
+    }
+}
+
 /// The instance methods each class or module of an RBS source declares, by name only (a class's `def self.x` is
 /// not one: an instance of it answers no `x`).
 pub fn parse_instance_method_names(source: &str) -> Result<crate::det::HashMap<ClassId, crate::det::HashSet<Symbol>>, String> {
@@ -299,7 +311,7 @@ pub fn parse_instance_method_names(source: &str) -> Result<crate::det::HashMap<C
         for member in members {
             match &member {
                 Node::MethodDefinition(method)
-                    if matches!(method.kind(), ruby_rbs::node::MethodDefinitionKind::Instance | ruby_rbs::node::MethodDefinitionKind::SingletonInstance) =>
+                    if method_receivers(method.kind()).contains(&MethodReceiver::Instance) =>
                 {
                     out.entry(ClassId(Symbol::new(&name))).or_default().insert(Symbol::new(method.name().as_str()));
                 }
@@ -328,7 +340,7 @@ pub fn parse_unambiguous_instance_method_names(source: &str) -> Result<crate::de
         };
         for member in members {
             match &member {
-                Node::MethodDefinition(method) if matches!(method.kind(), ruby_rbs::node::MethodDefinitionKind::Singleton) => {
+                Node::MethodDefinition(method) if method_receivers(method.kind()).contains(&MethodReceiver::Class) => {
                     singleton.entry(ClassId(Symbol::new(&name))).or_default().insert(Symbol::new(method.name().as_str()));
                 }
                 Node::Class(_) | Node::Module(_) => walk(&member, Some(&name), singleton),
@@ -575,6 +587,7 @@ fn collect_class_ivars<'a, I: Iterator<Item = Node<'a>>>(
         method_vars: &[],
         scope: Some(class_name),
         self_is_instance: true,
+        dual_instance: false,
         aliases,
     };
     for member in members {
@@ -629,32 +642,34 @@ fn collect_class_methods<'a, I: Iterator<Item = Node<'a>>>(
     for member in members {
         match member {
             Node::MethodDefinition(method) => {
-                let on_class = matches!(method.kind(), ruby_rbs::node::MethodDefinitionKind::Singleton);
-                if side.is_some_and(|side| (side == MethodReceiver::Class) != on_class) {
-                    continue;
-                }
                 let name = Symbol::new(method.name().as_str());
-                let (ty, spelled) = spelled(|| method_signature_ty(binder.as_ref(), &method, Some(class_name), aliases));
-                let ty = ty?;
-                if out.receivers.is_some() {
-                    let file = out.declarations.entry((class_id.clone(), name.clone())).or_default();
-                    if on_class {
-                        file.singleton = Some(ty.clone());
-                    } else {
-                        file.instance = Some(ty.clone());
-                        file.instance_spellings = spelled.clone();
-                        for (_, matches) in file.instance_spellings.values_mut() { *matches = nesting_matches; }
+                for &receiver in method_receivers(method.kind()) {
+                    if side.is_some_and(|side| side != receiver) {
+                        continue;
                     }
+                    let (ty, spelled) = spelled(|| method_signature_ty(binder.as_ref(), &method, receiver, Some(class_name), aliases));
+                    let ty = ty?;
+                    let on_class = receiver == MethodReceiver::Class;
+                    if out.receivers.is_some() {
+                        let file = out.declarations.entry((class_id.clone(), name.clone())).or_default();
+                        if on_class {
+                            file.singleton = Some(ty.clone());
+                        } else {
+                            file.instance = Some(ty.clone());
+                            file.instance_spellings = spelled.clone();
+                            for (_, matches) in file.instance_spellings.values_mut() { *matches = nesting_matches; }
+                        }
+                    }
+                    file_spellings(&class_id, &name, spelled, nesting_matches);
+                    let table = if side.is_none() && on_class
+                        && (binder.is_some() || out.singletons.get(&class_id).is_some_and(|sigs| sigs.contains_key(&name)))
+                    {
+                        &mut out.singletons
+                    } else {
+                        &mut out.methods
+                    };
+                    table.entry(class_id.clone()).or_default().insert(name.clone(), ty);
                 }
-                file_spellings(&class_id, &name, spelled, nesting_matches);
-                let table = if side.is_none() && on_class
-                    && (binder.is_some() || out.singletons.get(&class_id).is_some_and(|sigs| sigs.contains_key(&name)))
-                {
-                    &mut out.singletons
-                } else {
-                    &mut out.methods
-                };
-                table.entry(class_id.clone()).or_default().insert(name, ty);
             }
             // Nested class/module inside this one — recurse with the
             // combined namespace.
@@ -698,7 +713,10 @@ fn collect_members<'a, I: Iterator<Item = Node<'a>>>(
                 if method_is_abstract(&method) {
                     out.abstract_methods.insert(name.clone());
                 }
-                let ty = method_signature_ty(binder.as_ref(), &method, scope, aliases)?;
+                // Keep one entry per declaration in the flat API. A dual
+                // signature has to be readable on the singleton side too.
+                let receiver = method_receivers(method.kind())[0];
+                let ty = method_signature_ty(binder.as_ref(), &method, receiver, scope, aliases)?;
                 out.methods.push((name, ty));
             }
             // Nested class / module / interface — recurse so methods
@@ -744,6 +762,7 @@ fn method_is_abstract(method: &ruby_rbs::node::MethodDefinitionNode<'_>) -> bool
 fn method_signature_ty(
     binder: Option<&Binder>,
     method: &ruby_rbs::node::MethodDefinitionNode<'_>,
+    receiver: MethodReceiver,
     scope: Option<&str>,
     aliases: &AliasTable,
 ) -> Result<Ty, String> {
@@ -754,11 +773,8 @@ fn method_signature_ty(
         method_vars: &[],
         scope,
         aliases,
-        self_is_instance: matches!(
-            method.kind(),
-            ruby_rbs::node::MethodDefinitionKind::Instance
-                | ruby_rbs::node::MethodDefinitionKind::SingletonInstance
-        ),
+        self_is_instance: receiver == MethodReceiver::Instance,
+        dual_instance: receiver == MethodReceiver::Instance && matches!(method.kind(), MethodDefinitionKind::SingletonInstance),
     };
     let mut overloads = method.overloads().iter();
     let first = overloads
@@ -1133,6 +1149,7 @@ struct TyCtx<'a> {
     method_vars: &'a [Symbol],
     scope: Option<&'a str>,
     self_is_instance: bool,
+    dual_instance: bool,
     /// The `type name = ...` aliases visible here, already read to `Ty`.
     aliases: &'a AliasTable,
 }
@@ -1191,6 +1208,16 @@ pub fn collect_spellings<T>(run: impl FnOnce() -> T) -> (T, MethodSpellings) {
 fn ty_from_node(node: &Node<'_>, ctx: TyCtx<'_>) -> Result<Ty, String> {
     match node {
         Node::ClassInstanceType(class_type) => {
+            // ruby-rbs resets class variables for both `self.` and `self?.`.
+            // Recover a bare T only for the instance half of the latter.
+            if ctx.dual_instance && let Some(binder) = ctx.binder
+                && class_type.args().iter().next().is_none()
+                && !class_type.name().namespace().absolute()
+                && class_type.name().namespace().path().iter().next().is_none()
+                && let Some(index) = binder.names.iter().position(|v| v.as_str() == class_type.name().name().as_str())
+            {
+                return Ok(Ty::TypeParam { binder: binder.clone(), index });
+            }
             let qualified = qualify_class_ref(&class_type.name(), ctx.scope);
             let args: Vec<Ty> = class_type
                 .args()
@@ -1399,7 +1426,7 @@ pub(crate) fn resolve_aliases(members: &[Node<'_>], scope: Option<&str>, outer: 
     while !pending.is_empty() {
         let before = pending.len();
         pending.retain(|(name, node)| {
-            let ctx = TyCtx { binder: None, method_vars: &[], scope, self_is_instance: true, aliases: &table };
+            let ctx = TyCtx { binder: None, method_vars: &[], scope, self_is_instance: true, dual_instance: false, aliases: &table };
             match ty_from_node(node, ctx) {
                 Ok(ty) => {
                     table.insert(name.clone(), ty);

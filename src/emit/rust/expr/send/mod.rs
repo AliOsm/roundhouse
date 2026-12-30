@@ -67,10 +67,10 @@ pub(super) fn emit_send(
     method: &str,
     args: &[Expr],
     block: Option<&Expr>,
-    outer_ty: Option<&crate::ty::Ty>,
+    expr: &Expr,
 ) -> String {
     let mut bindings = None;
-    let base = emit_send_base(recv, method, args, block, outer_ty, &mut bindings);
+    let base = emit_send_base(recv, method, args, block, expr, &mut bindings);
     // The block is the last argument to the call, inside any match used
     // to preserve Ruby keyword evaluation order and temporary lifetimes.
     let call = match block {
@@ -88,9 +88,10 @@ fn emit_send_base(
     method: &str,
     args: &[Expr],
     block: Option<&Expr>,
-    outer_ty: Option<&crate::ty::Ty>,
+    expr: &Expr,
     bindings: &mut Option<(String, String)>,
 ) -> String {
+    let outer_ty = expr.ty.as_ref();
     let ret = (method == "new" && super::in_return_tail()).then(super::current_return_ty).flatten();
     let outer_ty = if ret.is_some() {
         outer_ty.map(|t| crate::ty::constructor_storage(t, ret.as_ref()))
@@ -210,7 +211,7 @@ fn emit_send_base(
             let class = Expr::new(crate::span::Span::synthetic(), ExprNode::Const {
                 path: vec![crate::ident::Symbol::new(name.as_str())],
             });
-            return emit_send_base(Some(&class), method, args, block, outer_ty, bindings);
+            return emit_send_base(Some(&class), method, args, block, expr, bindings);
         }
     }
     if let Some(s) = try_stdlib_class_method(recv, method, args) { return s; }
@@ -218,7 +219,39 @@ fn emit_send_base(
     if let Some(s) = try_unary_not(recv, method, args) { return s; }
     if let Some(s) = try_array_push(recv, method, args) { return s; }
     if let Some(s) = try_string_append(recv, method, args) { return s; }
-    if let Some(s) = try_recv_typed_method(recv, method, args, outer_ty) { return s; }
+    let class_method = super::current_emit_ctx().and_then(|ctx| {
+        if ctx.generic_classes.is_empty() { return None; }
+        let enclosing = ctx.enclosing_class.borrow();
+        let class = match recv.map(|r| &*r.node) {
+            Some(ExprNode::Const { path }) => path.last()?.as_str(),
+            None | Some(ExprNode::SelfRef) if in_class_method() => enclosing.as_str(),
+            _ => return None,
+        };
+        let info = ctx.generic_classes.get(class)?;
+        if let Some(alias) = info.aliases.get(method) {
+            return Some((alias.clone(), Some(format!("self.{method}"))));
+        }
+        // A singleton-only [] has no alias, but it is still a static
+        // method. Don't let the fallback for collection indexing take it.
+        if !(method == "[]" || super::super::method::is_writer_name(method))
+            || ctx.global_instance_methods.get(class)?.contains(method)
+            || !ctx.global_class_methods.get(class)?.contains_key(method)
+        {
+            return None;
+        }
+        Some((super::util::sanitize_ident(method), None))
+    });
+    let constructor_alias = if recv.is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef))
+    {
+        super::current_emit_ctx().and_then(|ctx| ctx.constructor_helpers.borrow().get(method).cloned())
+    } else { None };
+    // A user-defined class index or constructor helper must reach the
+    // registered alias before the generic indexing fallback can claim it.
+    if class_method.is_none() && constructor_alias.is_none()
+        && let Some(s) = try_recv_typed_method(recv, method, args, outer_ty)
+    {
+        return s;
+    }
     if let Some(s) = try_view_helpers_dom_id(recv, method, args) { return s; }
     if let Some(s) = try_view_helpers_const_escape(recv, method, args) { return s; }
     // Ruby/Rust method-name bridge. Sanitize predicates (`foo?` →
@@ -260,24 +293,25 @@ fn emit_send_base(
     } else {
         rewrite_method_name(&effective_method)
     };
-    let class_alias = super::current_emit_ctx().and_then(|ctx| {
-        if ctx.generic_classes.is_empty() { return None; }
-        let enclosing = ctx.enclosing_class.borrow();
-        let class = match recv.map(|r| &*r.node) {
-            Some(ExprNode::Const { path }) => path.last()?.as_str(),
-            None | Some(ExprNode::SelfRef) if in_class_method() => enclosing.as_str(),
-            _ => return None,
-        };
-        ctx.generic_classes.get(class)?.aliases.get(method).cloned()
-    });
-    let class_key = class_alias.as_ref().map(|_| format!("self.{method}"));
+    let writer = class_method.is_some() && super::super::method::is_writer_name(method)
+        && expr.decisions & crate::expr::DISCARDED_VALUE == 0
+        && !(super::in_return_tail() && matches!(super::current_return_ty(), None | Some(crate::ty::Ty::Nil)));
+    let (rewritten_method, class_key) = class_method.unwrap_or((rewritten_method, None));
     let effective_method = class_key.as_deref().unwrap_or(&effective_method);
-    let constructor_alias = if recv.is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef))
-    {
-        super::current_emit_ctx().and_then(|ctx| ctx.constructor_helpers.borrow().get(method).cloned())
-    } else { None };
-    let rewritten_method = constructor_alias.as_ref().or(class_alias.as_ref())
-        .map(|name| super::util::sanitize_ident(name)).unwrap_or(rewritten_method);
+    let rewritten_method = constructor_alias.clone().unwrap_or(rewritten_method);
+    if writer && let Some(receiver) = recv {
+        let (path, params) = if let ExprNode::Const { path } = &*receiver.node {
+            let params = path.last().and_then(|c| super::global_class_method_param_tys(c.as_str(), effective_method));
+            (emit_send_recv(receiver), params)
+        } else {
+            ("Self".to_owned(), current_class_method_param_tys(effective_method))
+        };
+        if let Some(params) = params
+            && let Some(value) = writer_expression(&path, &rewritten_method, args, &params)
+        {
+            return value;
+        }
+    }
     // Typed calls render arguments against their parameter types below.
     // Rendering twice can consume a local declaration in a discarded pass.
     let render_args = || args.iter().map(emit_expr).collect::<Vec<_>>();
@@ -324,7 +358,7 @@ fn emit_send_base(
                 return format!("crate::errors_ext::raise_class({:?}, {msg})", raised_class_name(path));
             }
         }
-        if constructor_alias.is_some() {
+        if constructor_alias.is_some() || class_key.is_some() {
             return format!("Self::{rewritten_method}({})", args_s.join(", "));
         }
         return format!("{}({})", rewritten_method, args_s.join(", "));
@@ -635,6 +669,32 @@ fn emit_send_base(
         "."
     };
     format!("{recv_s}{dispatch}{rewritten_method}({})", final_args.join(", "))
+}
+
+// A Ruby assignment yields its original RHS, even when the writer takes
+// a wider type or reassigns the parameter. Bind the indices and RHS in
+// order before converting the value for the unit-returning Rust writer.
+fn writer_expression(path: &str, method: &str, args: &[Expr], params: &[crate::Ty]) -> Option<String> {
+    let (rhs, indices) = args.split_last()?;
+    let (formal, keys) = params.split_last()?;
+    if indices.len() != keys.len() { return None; }
+    let actual = rhs.ty.as_ref().unwrap_or(formal);
+    let mut values = indices.iter().zip(keys)
+        .map(|(index, ty)| coerce_arg_for_param_ty(index, ty)).collect::<Vec<_>>();
+    let nil_tail = matches!(actual, crate::Ty::Nil) && super::in_return_tail()
+        && super::current_return_ty().as_ref().is_some_and(super::util::is_option_ty);
+    values.push(generic_value(rhs, actual));
+    let mut names = (0..indices.len()).map(|i| format!("__rh_idx{i}")).collect::<Vec<_>>();
+    names.push("__rh_rhs".into());
+    let pattern = names.join(", ");
+    *names.last_mut()? = if formal.is_stringish() {
+        "&__rh_rhs".into()
+    } else {
+        tuple_component("__rh_rhs.clone()".into(), actual, formal)
+    };
+    let result = if nil_tail { "None" } else { "__rh_rhs" };
+    Some(format!("match ({},) {{ ({pattern},) => {{ {path}::{method}({}); {result} }} }}",
+        values.join(", "), names.join(", ")))
 }
 
 fn uses_prefix(e: &Expr, prefix: &str) -> bool {

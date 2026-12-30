@@ -1359,7 +1359,7 @@ fn emit_expr_inner(e: &Expr) -> String {
                     }
                 }
             }
-            let call = emit_send(recv.as_ref(), method.as_str(), args, block.as_ref(), e.ty.as_ref());
+            let call = emit_send(recv.as_ref(), method.as_str(), args, block.as_ref(), e);
             // The declaration retains its Rust storage layers, but the
             // caller sees the same single nil as receiver substitution.
             if let Some(bound @ crate::ty::Ty::Class { id, args }) = recv.as_ref()

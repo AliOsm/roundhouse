@@ -376,9 +376,7 @@ pub fn emit_library_class(class: &LibraryClass) -> Result<String, String> {
                     // Module-style call from within the impl block.
                     let ctx = super::expr::current_emit_ctx().unwrap();
                     if let Some(alias) = ctx.generic_classes.get(name.as_str()).and_then(|info| info.aliases.get(m.name.as_str())) {
-                        let mut renamed = m.clone();
-                        renamed.name = crate::ident::Symbol::new(alias);
-                        emit_module_method(&renamed)?
+                        super::method::emit_module_method_as(m, alias)?
                     } else {
                         emit_module_method(m)?
                     }
@@ -386,16 +384,14 @@ pub fn emit_library_class(class: &LibraryClass) -> Result<String, String> {
                 MethodReceiver::Instance => {
                     let is_static = static_method_names.contains(m.name.as_str());
                     let mutates = mutating_methods.contains(m.name.as_str());
-                    let render = || emit_instance_method(m, mutates, is_static, marker.as_deref(), &ivars);
+                    let render = || emit_instance_method(m, mutates, is_static, None, marker.as_deref(), &ivars);
                     if !helpers.is_empty() && m.name.as_str() == "initialize" {
                         super::expr::with_constructor_helpers(helpers.clone(), render)?
                     } else if let Some(alias) = helpers.get(m.name.as_str()) {
-                        let mut helper = m.clone();
-                        helper.name = crate::ident::Symbol::new(alias);
                         let private = super::expr::with_constructor_helpers(helpers.clone(), || {
-                            emit_instance_method(&helper, false, true, marker.as_deref(), &ivars)
+                            emit_instance_method(m, false, true, Some(alias), marker.as_deref(), &ivars)
                         })?;
-                        format!("{}\n{}", render()?, private.replacen("pub fn ", "fn ", 1))
+                        format!("{}\n{private}", render()?)
                     } else {
                         render()?
                     }
@@ -1015,8 +1011,7 @@ fn constructor_helpers(class: &LibraryClass) -> Result<crate::det::HashMap<Strin
         if key == "initialize" || collect(&method.body, &mut queue) {
             return Err(format!("{}#initialize calls {key} before its instance is available", class.name.0.as_str()));
         }
-        let mut alias = super::expr::sanitize_ident(&format!("__rh_constructor_{key}"));
-        while !occupied.insert(alias.clone()) { alias.push('_'); }
+        let alias = super::expr::util::method_alias("__rh_constructor_", &key, &mut occupied);
         helpers.insert(key, alias);
     }
     Ok(helpers)

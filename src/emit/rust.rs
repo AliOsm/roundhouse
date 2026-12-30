@@ -2644,9 +2644,7 @@ fn collect_global_class_methods(
                     info.results.insert(key.to_owned(), sig.ret.clone());
                 }
             } else if out_instance[name].contains(key) {
-                let mut alias = expr::sanitize_ident(&format!("class_{key}"));
-                while occupied.contains(&alias) { alias.push('_'); }
-                occupied.insert(alias.clone());
+                let alias = expr::util::method_alias("class_", key, &mut occupied);
                 info.aliases.insert(key.to_owned(), alias);
             }
         }

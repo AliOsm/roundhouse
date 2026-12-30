@@ -348,7 +348,7 @@ impl Ty {
         Some((selection, elems))
     }
 
-    fn bind_expr_argument(&self, owner: &ClassId, arg: &crate::Expr, slots: &mut [Option<Ty>]) {
+    pub(crate) fn bind_expr_argument(&self, owner: &ClassId, arg: &crate::Expr, slots: &mut [Option<Ty>]) {
         // A divergent branch never passes a value to the constructor.
         if matches!(arg.ty, Some(Ty::Bottom)) { return; }
         if let Some((last, _)) = self.tuple_sequence(arg) {
