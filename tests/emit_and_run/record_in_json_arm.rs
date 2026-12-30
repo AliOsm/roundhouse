@@ -15,7 +15,7 @@ fn it_is_not_reported_on_spinel() {
 /// The encoder is handed the record alone.
 #[test]
 fn an_included_association_is_still_reported() {
-    let controller = "class LoansController < ApplicationController\n  def show\n    @card = Card.find(params[:id])\n    respond_to do |format|\n      format.html { render plain: \"html\" }\n      format.json { render json: @card, include: :loan }\n    end\n  end\nend\n";
+    let controller = "class LoansController < ApplicationController\n  def show\n    @card = Card.find(params[:id])\n    respond_to do |format|\n      format.json { render json: @card, include: :loan }\n    end\n  end\nend\n";
     let (_emitted, errors) = app().write("app/controllers/loans_controller.rb", controller).emit(BuildTarget::Spinel);
     assert!(errors.iter().any(|e| e.contains("format.json")), "{errors:?}");
 }
