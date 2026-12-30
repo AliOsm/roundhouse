@@ -1190,12 +1190,11 @@ fn unanswered_grouped_calculations(app: &App) -> Vec<Diagnostic> {
             },
             _ => return None,
         };
-        let mut group = crate::lower::group_count::group_in_relation_chain(recv)?;
-        let mut group_args: Vec<&Expr> = group.group_args.iter().collect();
-        // Not the nearest `group` alone: Rails keys the Hash by each one's columns.
-        while let Some(outer) = group.base.and_then(crate::lower::group_count::group_in_relation_chain) {
-            group_args.extend(outer.group_args);
-            group = outer;
+        // Not the nearest `group` alone: Rails keys the Hash by each one's columns, a scope's among them.
+        let groups = crate::lower::group_count::groups_past_scopes(recv, &|name| crate::lower::group_count::scope_body(model, name));
+        let group_args: Vec<&Expr> = groups.into_iter().flatten().collect();
+        if group_args.is_empty() {
+            return None;
         }
         if name == "average" {
             return Some((name, "no runtime computes a grouped average".to_string()));

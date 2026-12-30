@@ -158,7 +158,7 @@ fn register_record_key_surface(classes: &mut HashMap<ClassId, ClassInfo>) {
     let id = ClassId(Symbol::from("ActiveRecord::Base"));
     for (rbs, class_side, instance) in [
         (BASE, &["primary_key", "table_name"][..], BASE_INSTANCE),
-        (KEYS, &["base_class"][..], &[][..]),
+        (KEYS, &["base_class", "polymorphic_name"][..], &[][..]),
     ] {
         let Ok(parsed) = crate::rbs::parse_app_signatures(rbs) else { continue };
         let Some(methods) = parsed.get(&id) else { continue };

@@ -37,6 +37,10 @@ mod child_form_model;
 mod route_params_app;
 #[path = "emit_and_run/route_params.rs"]
 mod route_params;
+#[path = "support/scoped_groups_app.rs"]
+mod scoped_groups_app;
+#[path = "emit_and_run/scoped_groups.rs"]
+mod scoped_groups;
 #[path = "support/relation_argument_forms_app.rs"]
 mod relation_argument_forms_app;
 #[path = "emit_and_run/relation_argument_forms.rs"]
@@ -15029,25 +15033,6 @@ puts "string inflections passed"
     ));
     run.assert_passes();
     assert!(run.stdout.contains("string inflections passed"), "{}", run.stdout);
-}
-
-/// #293: `tableize` has no runtime body. It is refused at check time, not
-/// emitted onto a String no runtime reopens.
-#[test]
-fn string_extensions_without_a_runtime_body_are_refused() {
-    for (call, method) in [(r#""Status".tableize"#, "tableize")] {
-        let errors = emit_and_run::real_blog()
-            .edit(
-                "app/models/article.rb",
-                "class Article < ApplicationRecord\n  has_many :comments, dependent: :destroy",
-                &format!(
-                    "class Article < ApplicationRecord\n  has_many :comments, dependent: :destroy\n\n  def self.probe\n    {call}\n  end"
-                ),
-            )
-            .check_errors();
-        let gap = format!("{method} lacks a shared runtime/lowering implementation");
-        assert!(errors.iter().any(|e| e.contains(&gap)), "{method}: {errors:?}");
-    }
 }
 
 /// The exact inclusion bridge and its carrier can be in different

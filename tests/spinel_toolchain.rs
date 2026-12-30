@@ -36,6 +36,10 @@ mod layout_by_action;
 mod route_params_app;
 #[path = "spinel_toolchain/route_params.rs"]
 mod route_params;
+#[path = "support/scoped_groups_app.rs"]
+mod scoped_groups_app;
+#[path = "spinel_toolchain/scoped_groups.rs"]
+mod scoped_groups;
 #[path = "support/relation_argument_forms_app.rs"]
 mod relation_argument_forms_app;
 #[path = "spinel_toolchain/relation_argument_forms.rs"]

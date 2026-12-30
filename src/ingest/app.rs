@@ -4484,6 +4484,7 @@ end
     super::discard::expand_discard_models(&mut app)?;
     super::closure_tree::expand(&mut app)?;
     super::lockbox::expand(&mut app)?;
+    super::parent_changed::expand(&mut app);
     super::audited::expand(&mut app, vfs, dir)?;
     super::delayed_job::expand(&mut app);
     // After the splice (a concern's `included do` can write it), before a concern's own `to_param` is copied in.

@@ -4267,6 +4267,7 @@ fn build_class_info_with_finder_inputs(
         }
     }
     info.source_class_methods.extend(model.scopes().map(|s| s.name.clone()));
+    info.grouping_scopes = crate::lower::group_count::grouping_scopes(model);
 
     // Attributes row from schema columns.
     if let Some(t) = table {

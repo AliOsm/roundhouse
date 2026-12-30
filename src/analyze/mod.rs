@@ -520,7 +520,7 @@ impl Analyzer {
             for family in ["descendants", "subclasses"] {
                 cls.class_methods.insert(Symbol::from(family), Ty::Array { elem: std::sync::Arc::new(class_ty.clone()) });
             }
-            for text in ["quoted_table_name", "inheritance_column", "sti_name"] {
+            for text in ["quoted_table_name", "inheritance_column", "sti_name", "polymorphic_name"] {
                 cls.class_methods.insert(Symbol::from(text), Ty::Str);
             }
             if composite.is_some() {
@@ -831,6 +831,7 @@ impl Analyzer {
                     cls.materializing_scopes.insert(scope.name.clone());
                 }
             }
+            cls.grouping_scopes = crate::lower::group_count::grouping_scopes(model);
             // What aasm's block defines as the class loads (`aasm_surface`); a method the app writes itself wins.
             for (name, ty) in aasm_surface::instance_methods(model) {
                 cls.instance_methods.entry(name).or_insert(ty);

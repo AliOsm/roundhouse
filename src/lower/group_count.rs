@@ -120,6 +120,61 @@ pub fn group_in_relation_chain(expr: &Expr) -> Option<GroupedCount<'_>> {
     }
 }
 
+/// The `group(...)` arguments a relation chain gathers, nearest first, past the model's own scopes: `scope` answers a
+/// scope's body.
+pub(crate) fn groups_past_scopes<'a>(expr: &'a Expr, scope: &dyn Fn(&Symbol) -> Option<&'a Expr>) -> Vec<&'a [Expr]> {
+    fn walk<'a>(e: &'a Expr, scope: &dyn Fn(&Symbol) -> Option<&'a Expr>, depth: usize, out: &mut Vec<&'a [Expr]>) {
+        match &*e.node {
+            ExprNode::Seq { exprs } => {
+                if let Some(last) = exprs.last() {
+                    walk(last, scope, depth, out);
+                }
+            }
+            ExprNode::Lambda { body, .. } => walk(body, scope, depth, out),
+            ExprNode::If { then_branch, else_branch, .. } => {
+                walk(then_branch, scope, depth, out);
+                walk(else_branch, scope, depth, out);
+            }
+            ExprNode::Send { recv, method, args, block: None, .. } => {
+                if method.as_str() == "group" {
+                    out.push(args);
+                } else if !COUNT_CHAIN_REFINERS.contains(&method.as_str()) {
+                    let Some(body) = scope(method) else { return };
+                    // Not without end: two scopes may name each other.
+                    if depth < 8 {
+                        walk(body, scope, depth + 1, out);
+                    }
+                }
+                if let Some(recv) = recv {
+                    walk(recv, scope, depth, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    walk(expr, scope, 0, &mut out);
+    out
+}
+
+/// The model's scopes and class methods whose own chain has a `group(...)`.
+pub(crate) fn grouping_scopes(model: &crate::dialect::Model) -> crate::det::HashSet<Symbol> {
+    let class_methods = model.methods().filter(|m| m.receiver == crate::dialect::MethodReceiver::Class).map(|m| (&m.name, &m.body));
+    model
+        .scopes()
+        .map(|s| (&s.name, &s.body))
+        .chain(class_methods)
+        .filter(|(_, body)| !groups_past_scopes(body, &|name| scope_body(model, name)).is_empty())
+        .map(|(name, _)| name.clone())
+        .collect()
+}
+
+/// The body of the model's own scope, or class method, called `name`.
+pub(crate) fn scope_body<'a>(model: &'a crate::dialect::Model, name: &Symbol) -> Option<&'a Expr> {
+    let class_method = |m: &&crate::dialect::MethodDef| m.receiver == crate::dialect::MethodReceiver::Class && m.name == *name;
+    model.scopes().find(|s| s.name == *name).map(|s| &s.body).or_else(|| model.methods().find(class_method).map(|m| &m.body))
+}
+
 pub(crate) fn rewrite_body(expr: &mut Expr) -> bool {
     let mut changed = false;
     expr.node.for_each_child_mut(&mut |c| {
@@ -138,7 +193,9 @@ fn rewrite(expr: &mut Expr) {
 /// name: the typer read the schema, and its value type is what callers were checked against.
 fn rewrite_column_aggregate(expr: &mut Expr) -> bool {
     let ExprNode::Send { recv: Some(recv), method, args, block: None, .. } = &*expr.node else { return false };
-    if !takes_column(args) || group_in_relation_chain(recv).is_none() || !may_be_relation(recv) {
+    // Not the chain alone: the typer has followed a scope that groups, or that a group stands behind.
+    let grouped = group_in_relation_chain(recv).is_some() || typed_grouped(expr, recv);
+    if !takes_column(args) || !grouped || !may_be_relation(recv) {
         return false;
     }
     let (name, value) = match method.as_str() {
@@ -153,6 +210,11 @@ fn rewrite_column_aggregate(expr: &mut Expr) -> bool {
         expr.ty = Some(Ty::Hash { key: std::sync::Arc::new(Ty::Untyped), value: std::sync::Arc::new(value) });
     }
     true
+}
+
+/// Whether the typer answered a Hash for a calculation over a relation, which only a grouped one has.
+fn typed_grouped(expr: &Expr, recv: &Expr) -> bool {
+    matches!(expr.ty, Some(Ty::Hash { .. })) && recv.ty.as_ref().is_some_and(super::relation_select_block::relation_shaped)
 }
 
 /// Not an app class with a `group` of its own, which answers `sum` itself.
@@ -176,7 +238,9 @@ pub(crate) fn rewrite_node(expr: &mut Expr) -> bool {
         &*expr.node,
         // `size` on a relation not loaded yet is Rails' `count(:all)`.
         ExprNode::Send { recv: Some(recv), method, args, block: None, .. }
-            if matches!(method.as_str(), "count" | "size") && args.is_empty() && group_in_relation_chain(recv).is_some() && may_be_relation(recv)
+            if matches!(method.as_str(), "count" | "size") && args.is_empty()
+                && (group_in_relation_chain(recv).is_some() || typed_grouped(expr, recv))
+                && may_be_relation(recv)
     );
     if is_source_count {
         let ExprNode::Send { method, .. } = &mut *expr.node else { unreachable!() };
