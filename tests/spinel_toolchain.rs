@@ -407,6 +407,10 @@ mod local_object_defs;
 mod form_choice_fields_app;
 #[path = "spinel_toolchain/form_choice_fields.rs"]
 mod form_choice_fields;
+#[path = "support/association_in_form_list_app.rs"]
+mod association_in_form_list_app;
+#[path = "spinel_toolchain/association_in_form_list.rs"]
+mod association_in_form_list;
 #[path = "support/temporal_fields_app.rs"]
 mod temporal_fields_app;
 #[path = "spinel_toolchain/temporal_fields.rs"]
@@ -621,6 +625,10 @@ mod cable_transmit_contract;
 mod active_model_conversion_contract;
 #[path = "spinel_toolchain/active_model_conversion.rs"]
 mod active_model_conversion;
+#[path = "support/partial_named_name.rs"]
+mod partial_named_name_contract;
+#[path = "spinel_toolchain/partial_named_name.rs"]
+mod partial_named_name;
 #[path = "support/named_segments.rs"]
 mod named_segments_contract;
 #[path = "spinel_toolchain/named_segments.rs"]
@@ -773,6 +781,10 @@ mod after_commit_on_list;
 mod after_commit_on_list_app;
 #[path = "spinel_toolchain/decimal_scale.rs"]
 mod decimal_scale;
+#[path = "support/bigdecimal_methods_app.rs"]
+mod bigdecimal_methods_app;
+#[path = "spinel_toolchain/bigdecimal_methods.rs"]
+mod bigdecimal_methods;
 #[path = "support/decimal_scale_app.rs"]
 mod decimal_scale_app;
 #[path = "spinel_toolchain/attributes_writer.rs"]

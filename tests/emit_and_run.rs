@@ -257,6 +257,10 @@ mod multiparameter_params;
 mod fields_for_records;
 #[path = "emit_and_run/form_record_lists.rs"]
 mod form_record_lists;
+#[path = "support/association_in_form_list_app.rs"]
+mod association_in_form_list_app;
+#[path = "emit_and_run/association_in_form_list.rs"]
+mod association_in_form_list;
 #[path = "emit_and_run/time_select.rs"]
 mod time_select;
 #[path = "support/time_select_app.rs"]
@@ -683,6 +687,10 @@ mod block_arg_conditional_contract;
 mod active_model_conversion_contract;
 #[path = "emit_and_run/active_model_conversion.rs"]
 mod active_model_conversion;
+#[path = "support/partial_named_name.rs"]
+mod partial_named_name_contract;
+#[path = "emit_and_run/partial_named_name.rs"]
+mod partial_named_name;
 #[path = "support/named_segments.rs"]
 mod named_segments_contract;
 #[path = "emit_and_run/named_segments.rs"]
@@ -22741,6 +22749,10 @@ mod url_helpers_include;
 mod length_is_in_within;
 #[path = "emit_and_run/bigdecimal_clamp.rs"]
 mod bigdecimal_clamp;
+#[path = "support/bigdecimal_methods_app.rs"]
+mod bigdecimal_methods_app;
+#[path = "emit_and_run/bigdecimal_methods.rs"]
+mod bigdecimal_methods;
 #[path = "emit_and_run/partial_binop.rs"]
 mod partial_binop;
 #[path = "emit_and_run/union_block_params.rs"]

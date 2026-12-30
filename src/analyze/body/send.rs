@@ -5964,25 +5964,35 @@ pub(super) fn bigdecimal() -> Ty {
     Ty::Class { id: crate::ident::ClassId(Symbol::from("BigDecimal")), args: vec![].into() }
 }
 
-pub(super) fn is_bigdecimal(ty: &Ty) -> bool {
+pub(crate) fn is_bigdecimal(ty: &Ty) -> bool {
     matches!(ty, Ty::Class { id, .. } if id.0.as_str() == "BigDecimal")
 }
 
 /// The BigDecimal surface both the CRuby library and spinel's
-/// `packages/bigdecimal` answer, plus the `floor`/`ceil` forms
-/// `lower::bigdecimal` rewrites onto `round`.
+/// `packages/bigdecimal` answer.
 fn bigdecimal_method(method: &Symbol, args: &[crate::expr::Expr]) -> Option<Ty> {
-    let numeric = |a: &crate::expr::Expr| match a.ty.as_ref() {
-        None | Some(Ty::Int | Ty::Float | Ty::Var { .. }) => true,
-        Some(t) => is_bigdecimal(t),
-    };
+    fn number(t: &Ty) -> bool {
+        match t {
+            Ty::Int | Ty::Float | Ty::Var { .. } | Ty::Untyped => true,
+            Ty::Union { variants } => variants.iter().all(|v| matches!(v, Ty::Nil) || number(v)),
+            t => is_bigdecimal(t),
+        }
+    }
+    let numeric = |a: &crate::expr::Expr| a.ty.as_ref().is_none_or(number);
     let int = |a: &crate::expr::Expr| matches!(a.ty.as_ref(), None | Some(Ty::Int | Ty::Var { .. }));
     Some(match (method.as_str(), args) {
-        ("+" | "-" | "*" | "/", [a]) if numeric(a) => bigdecimal(),
+        ("+" | "-" | "*" | "/" | "%" | "modulo" | "remainder", [a]) if numeric(a) => bigdecimal(),
+        // Not a Float power of a negative number, which raises.
+        ("**" | "power", [n]) if int(n) => bigdecimal(),
+        ("divmod", [a]) if numeric(a) => Ty::Tuple { elems: vec![Ty::Int, bigdecimal()].into() },
         ("<" | ">" | "<=" | ">=" | "==" | "!=", [a]) if numeric(a) => Ty::Bool,
         ("<=>", [a]) if numeric(a) => Ty::Union { variants: vec![Ty::Int, Ty::Nil].into() },
-        ("-@" | "+@" | "abs" | "to_d", []) => bigdecimal(),
-        ("zero?" | "negative?" | "positive?", []) => Ty::Bool,
+        ("-@" | "+@" | "abs" | "to_d" | "frac" | "fix", []) => bigdecimal(),
+        ("zero?" | "negative?" | "positive?" | "nan?" | "finite?", []) => Ty::Bool,
+        ("nonzero?", []) => union_of(bigdecimal(), Ty::Nil),
+        ("infinite?", []) => union_of(Ty::Int, Ty::Nil),
+        ("precision" | "scale" | "exponent" | "sign", []) => Ty::Int,
+        ("to_fs" | "to_formatted_s", args) if crate::lower::number_to_fs::is_number_to_fs(method, args) => Ty::Str,
         // Comparable's: `clamp` answers the receiver or the bound it fell past, which keeps that bound's own class
         ("between?", [lo, hi]) if numeric(lo) && numeric(hi) => Ty::Bool,
         ("clamp", [lo, hi]) if numeric(lo) && numeric(hi) => clamp_ty([lo, hi]),
@@ -5993,12 +6003,14 @@ fn bigdecimal_method(method: &Symbol, args: &[crate::expr::Expr]) -> Option<Ty> 
         ("to_f", []) => Ty::Float,
         ("to_i" | "to_int", []) => Ty::Int,
         ("to_s" | "inspect", []) => Ty::Str,
-        ("round" | "floor" | "ceil", []) => Ty::Int,
-        ("floor" | "ceil", [n]) if int(n) => bigdecimal(),
+        ("to_s", [format]) if matches!(format.ty.as_ref(), None | Some(Ty::Str | Ty::Int | Ty::Var { .. })) => Ty::Str,
+        ("round" | "floor" | "ceil" | "truncate", []) => Ty::Int,
+        ("floor" | "ceil" | "truncate", [n]) if int(n) => bigdecimal(),
         // Not a BigDecimal for every digit count: `round(n)` answers an Integer below one digit, in CRuby and spinel alike.
         ("round", [n]) => match &*n.node {
             crate::expr::ExprNode::Lit { value: crate::expr::Literal::Int { value } } if *value >= 1 => bigdecimal(),
             crate::expr::ExprNode::Lit { value: crate::expr::Literal::Int { .. } } => Ty::Int,
+            _ if int(n) => union_of(Ty::Int, bigdecimal()),
             _ => return None,
         },
         _ => return None,
