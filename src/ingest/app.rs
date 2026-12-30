@@ -4637,6 +4637,7 @@ end
     crate::lower::default_scope::name_relation_scopes(&mut app);
     super::model_delegate::lower_model_delegates(&mut app);
     super::around_callbacks::lower_around_callbacks(&mut app);
+    super::before_commit::lower_before_commit(&mut app);
     super::on_load_reopen::drain_pending(&mut app);
     // `numericality:` on an untyped attribute is decided per target
     // (`refuse_numericality_allow_on_untyped`, `session::analyze_and_lower_for`).

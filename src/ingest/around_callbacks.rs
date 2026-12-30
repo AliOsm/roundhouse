@@ -174,12 +174,12 @@ fn declared(item: &ModelBodyItem) -> Option<Declared> {
     Some((name, hooks, target.clone(), condition))
 }
 
-fn both(left: Expr, right: Expr) -> Expr {
+pub(super) fn both(left: Expr, right: Expr) -> Expr {
     Expr::new(left.span, ExprNode::BoolOp { op: BoolOpKind::And, surface: Default::default(), left, right })
 }
 
 /// `:active?`, `-> { active? }` or a list of them, each of which must hold (or, for `unless:`, must not).
-fn every(value: &Expr, negated: bool) -> Option<Expr> {
+pub(super) fn every(value: &Expr, negated: bool) -> Option<Expr> {
     if let ExprNode::Array { elements, .. } = &*value.node {
         return elements.iter().map(|e| every(e, negated)).collect::<Option<Vec<_>>>()?.into_iter().reduce(both);
     }
@@ -203,7 +203,7 @@ fn yields(e: &Expr) -> usize {
 }
 
 /// Whether it may leave the method, which here would leave one half of it.
-fn leaves(e: &Expr) -> bool {
+pub(super) fn leaves(e: &Expr) -> bool {
     let mut found = matches!(&*e.node, ExprNode::Return { .. });
     e.node.for_each_child(&mut |c| found = found || leaves(c));
     found
