@@ -501,7 +501,8 @@ pub(crate) fn diagnostics(app: &App) -> Vec<Diagnostic> {
                 if expr.span == call.span
                     && (crate::ingest::validate_block::expands(app, model, expr)
                         || crate::ingest::validates_with::expands(app, model, expr)
-                        || crate::ingest::each_validator::expands(app, model, expr))))
+                        || crate::ingest::each_validator::expands(app, model, expr)
+                        || crate::ingest::nested_attributes::expands(app, model, expr))))
         });
         // The same for a type declared over a column (`project::report_attribute_column_types`).
         if unclaimed.iter().any(|call| call.name == "attribute") {

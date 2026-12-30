@@ -604,7 +604,11 @@ class TestBase
       failed = caller_locations(1, 1).first&.path.to_s.end_with?("test/test_helper.rb")
       error = (failed ? Minitest::Assertion : RuntimeError).new(args[0])
     elsif args[0].respond_to?(:exception)
-      error = args.length > 1 ? args[0].exception(args[1]) : args[0].exception
+      # What is not Kernel's own is the exception's: `raise PolicyError, query: 1`.
+      given = options.reject { |key, _| key == :cause }
+      options = options.slice(:cause)
+      error = args[0].exception(*args[1, 1], **given)
+      error = error.dup if error.frozen?
     else
       return super
     end

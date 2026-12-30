@@ -311,13 +311,16 @@ module Turbo
 
   # One for a key in each thread, which holds it until its work is done.
   class ThreadDebouncer
+    LOCK = Mutex.new
+
     class << self
       attr_writer :debouncer_class
 
       def debouncer_class = @debouncer_class || Debouncer
 
       def for(key, delay: Debouncer::DEFAULT_DELAY)
-        Thread.current[key] ||= new(key, Thread.current, delay: delay)
+        # In one Hash of the thread, whose names are Symbols CRuby keeps. An app's test may clear every name of `turbo-…`, as turbo-rails' own does.
+        LOCK.synchronize { (Thread.current[:"turbo-refresh-debouncers"] ||= {})[key] ||= new(key, Thread.current, delay: delay) }
       end
 
       def with(debouncer_class:)
@@ -341,7 +344,11 @@ module Turbo
       @debouncer.debounce do
         yield
       ensure
-        @thread[@key] = nil
+        LOCK.synchronize do
+          held = @thread[:"turbo-refresh-debouncers"]
+          held&.delete(@key)
+          @thread[:"turbo-refresh-debouncers"] = nil if held&.empty?
+        end
       end
     end
 

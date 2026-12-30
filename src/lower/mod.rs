@@ -41,6 +41,7 @@ pub mod model_associations;
 pub mod persistence;
 pub mod controller_to_library;
 pub mod fixture_to_library;
+pub(crate) mod importmap_tags;
 pub mod importmap_to_library;
 pub mod jbuilder_to_library;
 pub mod library_extras;
@@ -591,6 +592,7 @@ const POST_ANALYZE_PASS_ORDER: &[(&str, &[&str])] = &[
     ("view_helper_proxy", &[]),
     ("turbo_stream_forms", &[]),
     ("turbo_assertions", &[]),
+    ("importmap_tags", &[]),
     ("tag_builder", &["view_helper_proxy"]),
     // Independent rewrites after tag_builder, before kwsplat: one fused
     // controller/library/model walk in `fused::apply_fused_narrow_rewrites`
@@ -1207,6 +1209,8 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     ran!("turbo_stream_forms");
     turbo_assertions::apply(app, target);
     ran!("turbo_assertions");
+    diags.extend(importmap_tags::apply(app));
+    ran!("importmap_tags");
     diags.extend(tag_builder::apply_tag_builder_lowering(app, registry));
     ran!("tag_builder");
     crate::timings::phase("post-analyze: fused narrow rewrites", || {
@@ -1301,7 +1305,7 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     ran!("errors_add");
     diags.extend(errors_index::apply_errors_index_lowering_for(app, target));
     ran!("errors_index");
-    human_attribute_name::apply_human_attribute_name_lowering(app, target);
+    diags.extend(human_attribute_name::apply_human_attribute_name_lowering(app, target));
     ran!("human_attribute_name");
     i18n_translate::apply_i18n_translate_lowering(app);
     ran!("i18n_translate");
