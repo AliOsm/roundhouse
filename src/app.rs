@@ -1537,16 +1537,17 @@ impl App {
         // Inherited too, from an abstract parent. Bounded: a class written as its own ancestor would never end.
         for _ in 0..64 {
             let class = at?;
-            let model = self.models.iter().find(|m| m.name.0.as_str() == class);
-            let library = self.library_classes.iter().find(|lc| lc.name.0.as_str() == class);
-            let own = model.and_then(|m| explicit_model_name_of_methods(m.methods()))
-                .or_else(|| library.and_then(|lc| explicit_model_name_of_methods(lc.methods())));
+            // Each opening of it: a class written in two places is two here.
+            let models = || self.models.iter().filter(|m| m.name.0.as_str() == class);
+            let openings = || self.library_classes.iter().filter(|lc| lc.name.0.as_str() == class);
+            let own = models().find_map(|m| explicit_model_name_of_methods(m.methods()))
+                .or_else(|| openings().find_map(|lc| explicit_model_name_of_methods(lc.methods())));
             // One this cannot read answers for the classes below it as well.
             let answers = |m: &crate::dialect::MethodDef| m.name.as_str() == "model_name" && m.receiver == crate::dialect::MethodReceiver::Class;
-            if own.is_some() || model.is_some_and(|m| m.methods().any(answers)) || library.is_some_and(|lc| lc.methods().any(answers)) {
+            if own.is_some() || models().any(|m| m.methods().any(answers)) || openings().any(|lc| lc.methods().any(answers)) {
                 return own;
             }
-            at = model.and_then(|m| m.parent.as_ref()).or_else(|| library.and_then(|lc| lc.parent.as_ref())).map(|parent| parent.0.as_str());
+            at = models().find_map(|m| m.parent.as_ref()).or_else(|| openings().find_map(|lc| lc.parent.as_ref())).map(|parent| parent.0.as_str());
         }
         None
     }
