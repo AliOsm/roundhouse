@@ -33,6 +33,7 @@ pub fn overlay() -> emit_and_run::Overlay {
   def self.of_no_record(article)
     Turbo::StreamsChannel.broadcast_replace_to "n", target: "t", partial: "articles/name", locals: { article: "text <" }
     article.broadcast_replace_to "n", partial: "articles/name"
+    Turbo::StreamsChannel.broadcast_replace_to "n", target: "t", partial: "articles/said", locals: { article: "text", mark: "!" }
   end
 
   def self.page
@@ -41,6 +42,7 @@ pub fn overlay() -> emit_and_run::Overlay {
 end
 "##,
         )
+        .write("app/views/articles/_said.html.erb", "<%# locals: (article:, mark: nil) %>\n<u><%= article %><%= mark %></u>\n")
         .write("app/views/articles/_name.html.erb", "<b><%= article.respond_to?(:title) ? article.title : article %></b>\n")
         .write("app/views/pages/plain.html.erb", "<p>plain</p>\n")
         .write("app/views/pages/_both.html.erb", "<b><%= article.title %><%= mark %></b>\n")
@@ -86,7 +88,8 @@ class FormsTest < ActionCable::Channel::TestCase
     Forms.of_no_record(article)
     assert_equal [
       %(<turbo-stream action="replace" target="t"><template><b>text &lt;</b>\n</template></turbo-stream>),
-      %(<turbo-stream action="replace" target="article_#{article.id}"><template><b>#{article.title}</b>\n</template></turbo-stream>)
+      %(<turbo-stream action="replace" target="article_#{article.id}"><template><b>#{article.title}</b>\n</template></turbo-stream>),
+      %(<turbo-stream action="replace" target="t"><template><u>text!</u>\n</template></turbo-stream>)
     ], sent("n")
   end
 
