@@ -7109,6 +7109,8 @@ fn memoize_finder_owner(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Opti
                 for value in elements { bind(value, span, used, params, arguments); }
                 return;
             }
+            // Not the splat itself: the call would spread it over the parameters.
+            ExprNode::Splat { value } => return bind(value, span, used, params, arguments),
             ExprNode::Lit { .. } => return,
             _ => {}
         }
@@ -7530,9 +7532,19 @@ fn finds_a_list(expr: &Expr) -> Option<&ClassId> {
     }
 }
 
+/// `normal`, or `stubbed` while a test's `stub` answers `method` on the class `r`.
+fn unless_stubbed(span: crate::span::Span, r: Expr, method: Symbol, stubbed: Expr, normal: Expr) -> Expr {
+    let send = |recv, name, arg| ExprNode::Send { recv: Some(recv), method: Symbol::from(name), args: vec![syn(span, ExprNode::Lit { value: arg })], block: None, parenthesized: true };
+    let own = syn(span, send(r, "singleton_methods", Literal::Bool { value: false }));
+    let cond = syn(span, send(own, "include?", Literal::Sym { value: method }));
+    syn(span, ExprNode::If { cond, then_branch: stubbed, else_branch: normal })
+}
+
 /// `Book.find(ids)` → `Relation.new(Book).find(ids)`: the class's own takes one id. And `find_list` where only the type
 /// says a list was given, which a later typing of the argument would not.
 fn find_a_list(expr: &mut Expr, of: &ClassId, ctx: &Ctx, locals: &Locals) {
+    let before = expr.clone();
+    let mut stubbed = None;
     let span = expr.span;
     let ExprNode::Send { recv, method, args, .. } = &mut *expr.node else { return };
     if method.as_str() != "find" {
@@ -7547,6 +7559,9 @@ fn find_a_list(expr: &mut Expr, of: &ClassId, ctx: &Ctx, locals: &Locals) {
         if crate::analyze::ClassInfo::source_class_method(&ctx.assocs.finder_classes, of, method) {
             return;
         }
+        if ctx.owner_objects && ctx.assocs.stubbed_class_methods.contains(&(of.clone(), method.clone())) && let Some(class) = recv.clone() {
+            stubbed = Some((class, method.clone(), before));
+        }
         *recv = Some(relation_new(span, of));
     } else if !recv.as_ref().is_some_and(|r| is_relation_expr(r, ctx, locals)) {
         return;
@@ -7555,6 +7570,11 @@ fn find_a_list(expr: &mut Expr, of: &ClassId, ctx: &Ctx, locals: &Locals) {
         *method = Symbol::from("find_list");
     }
     expr.ty = Some(crate::ty::Ty::Array { elem: std::sync::Arc::new(crate::ty::Ty::Class { id: of.clone(), args: vec![].into() }) });
+    if let Some((class, method, before)) = stubbed {
+        let ty = expr.ty.clone();
+        *expr = unless_stubbed(span, class, method, before, expr.clone());
+        expr.ty = ty;
+    }
 }
 
 fn rewrite_send_to_one(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<ClassId> {
@@ -7936,30 +7956,7 @@ fn rewrite_send_to_one(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Optio
                         put(span, Some(seed), method.clone(), args, block, parenthesized)
                     };
                     if let Some(stub_call) = stub_call {
-                        let singleton_methods = put(
-                            span,
-                            Some(r),
-                            Symbol::from("singleton_methods"),
-                            vec![syn(span, ExprNode::Lit { value: Literal::Bool { value: false } })],
-                            None,
-                            true,
-                        );
-                        let has_stub = put(
-                            span,
-                            Some(singleton_methods),
-                            Symbol::from("include?"),
-                            vec![syn(span, ExprNode::Lit { value: Literal::Sym { value: method } })],
-                            None,
-                            true,
-                        );
-                        *expr = syn(
-                            span,
-                            ExprNode::If {
-                                cond: has_stub,
-                                then_branch: stub_call,
-                                else_branch: normal_call,
-                            },
-                        );
+                        *expr = unless_stubbed(span, r, method, stub_call, normal_call);
                     } else {
                         *expr = normal_call;
                     }

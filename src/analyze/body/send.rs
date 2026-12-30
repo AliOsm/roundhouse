@@ -197,11 +197,14 @@ impl<'a> BodyTyper<'a> {
         };
         let composite = || self.classes().get(id).is_some_and(|cls| matches!(cls.class_methods.get(&Symbol::from("primary_key")).map(unwrap_fn_ret), Some(Ty::Array { .. })));
         (method.as_str() == "find"
+            // How many a splat gives decides between a record and a list.
+            && !matches!(&*key.node, ExprNode::Splat { .. })
             && sent
             && (matches!(asked.as_str(), "each" | "size" | "length") || ENUMERABLE_METHODS.contains(&asked.as_str()))
             && super::ClassInfo::active_record_class(self.classes(), id)
             && !super::ClassInfo::source_class_method(self.classes(), id, method)
             && !self.declares_instance_method(id, asked)
+            && !self.reads_generated(id, asked)
             && !composite())
         .then(|| Ty::Array { elem: std::sync::Arc::new(Ty::Class { id: id.clone(), args: vec![].into() }) })
     }
@@ -1966,6 +1969,19 @@ impl<'a> BodyTyper<'a> {
         false
     }
 
+    /// Whether `of`'s records answer `method` with a reader made for them: a column's (`size`) or an association's.
+    fn reads_generated(&self, of: &ClassId, method: &Symbol) -> bool {
+        let mut at = Some(of);
+        for _ in 0..32 {
+            let Some(cls) = at.and_then(|id| self.classes().get(id)) else { return false };
+            if cls.instance_methods.contains_key(method) {
+                return true;
+            }
+            at = cls.parent.as_ref();
+        }
+        false
+    }
+
     /// The return types of `method` as the strict subclasses of `of` define it, each its own first definition below
     /// `of`; empty when none does.
     fn descendant_instance_answers(&self, of: &ClassId, method: &Symbol) -> Vec<Ty> {
@@ -3064,7 +3080,8 @@ impl<'a> BodyTyper<'a> {
                     };
                 }
                 // `Book.find(ids)`, which `lower::scope_chain` asks of a relation.
-                if array_find(method, call_args, block_ret)
+                if !instance_receiver
+                    && array_find(method, call_args, block_ret)
                     && !self.one_composite_key(id, call_args)
                     && super::ClassInfo::active_record_class(self.classes(), id)
                     && !super::ClassInfo::source_class_method(self.classes(), id, method)

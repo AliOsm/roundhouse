@@ -25,6 +25,7 @@ const SCHEMA: &str = r##"ActiveRecord::Schema.define(version: 1) do
     t.string "title"
     t.integer "shelf_id"
     t.integer "place"
+    t.integer "size"
   end
 end
 "##;
@@ -57,7 +58,7 @@ const CONTROLLER: &str = r##"class BooksController < ApplicationController
 
   def show
     book = params[:shelf] ? Shelf.find(params[:shelf]).books.find(params[:id]) : Book.find(params[:id])
-    render plain: book.title
+    render plain: "#{book.title}#{Book.find(params[:id]).size}"
   end
 
   private
@@ -74,7 +75,7 @@ class BooksControllerTest < ActionDispatch::IntegrationTest
   setup do
     @shelf = Shelf.create!(name: "low")
     @a = Book.create!(title: "a", shelf: @shelf)
-    @b = Book.create!(title: "b", shelf: @shelf)
+    @b = Book.create!(title: "b", shelf: @shelf, size: 7)
     @c = Book.create!(title: "c")
   end
 
@@ -101,7 +102,7 @@ class BooksControllerTest < ActionDispatch::IntegrationTest
     get "/books/#{@c.id}"
     assert_equal "c", response.body
     get "/books/#{@b.id}", params: { shelf: @shelf.id }
-    assert_equal "b", response.body
+    assert_equal "b7", response.body
   end
 
   test "one of another shelf is not found" do
