@@ -274,6 +274,32 @@ fn a_block_parameter_is_not_the_constants_local() {
         .assert_passes();
 }
 
+/// A model does not run `@@` statements, so a local one of them sets is missing.
+#[test]
+fn a_model_statement_sharing_a_local_with_a_class_variable_statement_is_an_error() {
+    for first in ["key = (@@seed = 1)", "@@n = 0\n  key = (@@n += 1)", "[key = 1, @@z = 2]"] {
+        let body = format!("class Article < ApplicationRecord\n  @probe = []\n  {first}\n  @probe << key\n");
+        let (_emitted, errors) = real_blog()
+            .edit("app/models/article.rb", "class Article < ApplicationRecord\n", &body)
+            .emit(BuildTarget::Ruby);
+        assert!(errors.iter().any(|e| e.contains("it shares a local")), "{first}: {errors:#?}");
+    }
+}
+
+/// A load hook's block has locals of its own, apart from the model body's.
+#[test]
+fn a_load_hooks_local_is_not_the_model_bodys() {
+    real_blog()
+        .write("config/initializers/review.rb", "ActiveSupport.on_load(:review) do\n  @probe = [key = 2]\nend\n")
+        .edit(
+            "app/models/article.rb",
+            "class Article < ApplicationRecord\n",
+            "class Article < ApplicationRecord\n  key = :unused\n  ActiveSupport.run_load_hooks(:review, self)\n  def self.probe = @probe\n",
+        )
+        .run_ruby("raise Article.probe.inspect unless Article.probe == [2]\nputs \"ran\"\n")
+        .assert_passes();
+}
+
 /// Refusals only a plain class can raise.
 #[test]
 fn a_statement_that_would_read_the_wrong_value_is_an_error() {

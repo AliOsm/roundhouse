@@ -3636,7 +3636,8 @@ fn drop_followed_autoload_registrations(module: &ruby_prism::ModuleNode<'_>, met
 /// run where it stands: the syntax half of `touches_class_state`, asked first
 /// because ingesting a statement records what it cannot express. A direct
 /// `@@x = …` and a call on `@@x` itself have their own rules in the walk.
-pub(super) fn runs_for_state(stmt: &ruby_prism::Node<'_>) -> bool {
+/// `cvars` is whether the class runs `@@` statements; a model does not.
+pub(super) fn runs_for_state(stmt: &ruby_prism::Node<'_>, cvars: bool) -> bool {
     use crate::lower::model_to_library::{METHOD_BODY_CALLS, PLAIN_CALLS};
     struct Found(bool);
     impl<'pr> ruby_prism::Visit<'pr> for Found {
@@ -3695,7 +3696,7 @@ pub(super) fn runs_for_state(stmt: &ruby_prism::Node<'_>) -> bool {
     }
     let mut found = Found(false);
     ruby_prism::Visit::visit(&mut found, stmt);
-    found.0 || refers_to_class_variable(stmt)
+    found.0 || (cvars && refers_to_class_variable(stmt))
 }
 
 /// The locals of the class body `stmt` names. Prism's `depth` says whose a
@@ -3759,8 +3760,8 @@ fn body_locals_named(stmt: &ruby_prism::Node<'_>) -> HashSet<Vec<u8>> {
 
 /// The locals named by the statements of a body that are not run as written:
 /// those dropped, or replayed to build a constant.
-pub(super) fn unkept_locals<'a, 'pr: 'a>(statements: impl IntoIterator<Item = &'a ruby_prism::Node<'pr>>) -> HashSet<Vec<u8>> {
-    statements.into_iter().filter(|s| !runs_for_state(s)).flat_map(body_locals_named).collect()
+pub(super) fn unkept_locals<'a, 'pr: 'a>(statements: impl IntoIterator<Item = &'a ruby_prism::Node<'pr>>, cvars: bool) -> HashSet<Vec<u8>> {
+    statements.into_iter().filter(|s| !runs_for_state(s, cvars)).flat_map(body_locals_named).collect()
 }
 
 /// Whether a state statement shares a local with a statement the emitted class
@@ -3791,7 +3792,7 @@ fn take_state_statement(
     unkept: &HashSet<Vec<u8>>,
     out: &mut DeclBody,
 ) -> IngestResult<bool> {
-    if !runs_for_state(stmt) {
+    if !runs_for_state(stmt, true) {
         return Ok(false);
     }
     let refuse = |why: &str| refuse_state_statement(stmt, file, why);
@@ -4939,7 +4940,7 @@ fn walk_decl_body_hosted<'pr>(
     // A module mixed in before `X = … unless defined?(X)` may hold `X` already.
     let mut mixed_in = false;
     let const_locals = constant_body_locals(&statements);
-    let unkept = unkept_locals(&statements);
+    let unkept = unkept_locals(&statements, true);
     // `extend self` closing the body (auto_html's `TagHelper`) reaches the defs above it: Ruby looks a singleton method up when it is called.
     // Those defs keep their instance form (the module may be included as well) and gain a class-method copy; the defs
     // below the line took the class-method form alone before this and still do.
@@ -4963,7 +4964,7 @@ fn walk_decl_body_hosted<'pr>(
             && !statement.as_multi_write_node().is_some_and(|write| super::multi_constants::names_constant(&write))
             && statement.as_def_node().is_none()
             && reads_local(&statement, &const_locals)
-            && !runs_for_state(&statement)
+            && !runs_for_state(&statement, true)
         {
             local_history.push(ingest_expr(&statement, file)?);
             continue;
