@@ -2200,7 +2200,19 @@ fn frame_args(args: &[Expr], ctx: &ViewCtx) -> Vec<Expr> {
                         .iter()
                         .map(|(k, v)| {
                             let src = matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "src");
-                            let url = (src && frame_record(v, ctx)).then(|| super::helpers::emit_url_arg(v, ctx, true)).flatten();
+                            let url = (src && frame_record(v, ctx)).then(|| super::helpers::record_url(v, ctx)).flatten();
+                            let url = url.map(|url| match &v.ty {
+                                Some(crate::ty::Ty::Class { .. }) => url,
+                                // Where it is nil Rails writes no `src`, and there is no id to ask it for.
+                                _ => Expr::new(
+                                    v.span,
+                                    ExprNode::If {
+                                        cond: send(Some(rewrite_helpers_in_expr(v, ctx)), "nil?", Vec::new(), None, false),
+                                        then_branch: Expr::new(v.span, ExprNode::Lit { value: Literal::Nil }),
+                                        else_branch: url,
+                                    },
+                                ),
+                            });
                             (k.clone(), url.unwrap_or_else(|| rewrite_helpers_in_expr(v, ctx)))
                         })
                         .collect(),

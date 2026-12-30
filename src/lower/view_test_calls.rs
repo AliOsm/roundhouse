@@ -53,6 +53,23 @@ fn is_call(e: &Expr) -> bool {
     }
 }
 
+/// `channel: RoomChannel` as Rails writes it, the class's name: the test's own class is no constant of a template.
+fn channel_by_name(call: &mut Expr) {
+    let ExprNode::Send { method, args, .. } = &mut *call.node else { return };
+    if method.as_str() != "turbo_stream_from" {
+        return;
+    }
+    let Some(ExprNode::Hash { entries, .. }) = args.last_mut().map(|a| &mut *a.node) else { return };
+    for (k, v) in entries {
+        if matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "channel")
+            && let ExprNode::Const { path } = &*v.node
+        {
+            let name = path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("::");
+            *v.node = ExprNode::Lit { value: Literal::Str { value: name } };
+        }
+    }
+}
+
 fn contains_call(e: &Expr) -> bool {
     let mut found = is_call(e);
     e.node.for_each_child(&mut |c| found = found || contains_call(c));
@@ -68,6 +85,7 @@ fn extract(
     }
     let span = e.span;
     let mut call = e.clone();
+    channel_by_name(&mut call);
     let mut given = Given { own, constants, values: BTreeMap::new(), refused: false };
     given.take(&mut call, &mut Vec::new());
     if given.refused || matches!(&*call.node, ExprNode::Send { method, .. } if own.contains(method)) {

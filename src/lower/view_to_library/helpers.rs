@@ -359,6 +359,10 @@ pub(super) fn emit_turbo_stream_fragment(
                     }
                 }
             }
+            // Its partial is one this pass cannot name; its `to_s` would be `#<Message>`.
+            if is_model_typed(content, ctx) {
+                return None;
+            }
             send(Some(rewrite_helpers_in_expr(content, ctx)), "to_s", Vec::new(), None, false)
         }
     };
@@ -1619,12 +1623,20 @@ fn typed_record_path(ctx: &ViewCtx, model: &str, record: &Expr) -> Option<Expr> 
     Some(super::member_path_call(ctx, &helper, member))
 }
 
+pub(super) fn record_url(record: &Expr, ctx: &ViewCtx) -> Option<Expr> {
+    let by_type = match record.ty.as_ref().map(Ty::peel_nilable) {
+        Some(Ty::Class { id, .. }) => typed_record_path(ctx, id.0.as_str(), record),
+        _ => None,
+    };
+    by_type.or_else(|| emit_url_arg(record, ctx, true))
+}
+
 /// Translate the URL-position argument (`link_to text, URL, opts`)
 /// into spinel shape: literal strings pass through, path-helper calls
 /// rewrite to `RouteHelpers.<name>(...)`, bare local records rewrite
 /// to `RouteHelpers.<singular>_path(name.id)`. Nested arrays defer
 /// to a later slice (form_with's nested-resource fixture forces them).
-pub(super) fn emit_url_arg(url: &Expr, ctx: &ViewCtx, string_ok: bool) -> Option<Expr> {
+fn emit_url_arg(url: &Expr, ctx: &ViewCtx, string_ok: bool) -> Option<Expr> {
     // A CONDITIONAL url (`@root_path ? "/page/#{n}" : {controller: …}`
     // — every lobsters index's pagination link) is two urls, not one.
     // Resolve each branch on its own; the classifier below sees only the

@@ -226,6 +226,8 @@ fn stream_name_of(streamables: &Expr) -> Option<Expr> {
         match &*el.node {
             ExprNode::Lit { value: Literal::Sym { value } } => pending.push_str(value.as_str()),
             ExprNode::Lit { value: Literal::Str { value } } => pending.push_str(value),
+            // An empty segment, as its `to_param` is.
+            ExprNode::Lit { value: Literal::Nil } => {}
             _ => {
                 if !pending.is_empty() {
                     parts.push(InterpPart::Text { value: std::mem::take(&mut pending) });

@@ -113,8 +113,20 @@ impl Forms {
         let nil = |e: &Expr| matches!(&*e.node, ExprNode::Lit { value: Literal::Nil });
         if let Some(content) = content.filter(|c| !nil(c)) {
             // The other arms' options and block are not read where there is content.
-            let record = self.typed(content).filter(|_| !self.names_itself(content))?;
-            return with(&entries, None, Some(ruby_block(self.render(record, content, e.span), e.span)));
+            let turbo: Vec<(Expr, Expr)> = entries.iter().filter(|(k, _)| named(k, "method")).cloned().collect();
+            if let Some(record) = self.typed(content) {
+                return (!self.names_itself(content) || !turbo.is_empty())
+                    .then(|| with(&turbo, None, Some(ruby_block(self.render(record, content, e.span), e.span))))
+                    .flatten();
+            }
+            if entries.is_empty() || !id_text(content) {
+                return None;
+            }
+            if turbo.is_empty() {
+                return with(&[], Some(content.clone()), None);
+            }
+            let raw = Expr::new(e.span, ExprNode::Send { recv: None, method: Symbol::from("raw"), args: vec![content.clone()], block: None, parenthesized: true });
+            return with(&turbo, None, Some(ruby_block(raw, e.span)));
         }
         if let Some(block) = block {
             let (Some(path), locals) = (take("partial").or_else(|| take("layout")), take("locals")) else { return None };
@@ -158,7 +170,7 @@ impl Forms {
     }
 
     fn typed(&self, e: &Expr) -> Option<&(String, String)> {
-        match &e.ty {
+        match e.ty.as_ref().map(Ty::peel_nilable) {
             Some(Ty::Class { id, .. }) => self.partials.get(id.0.as_str()),
             _ => None,
         }
