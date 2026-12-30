@@ -229,14 +229,17 @@ fn payload(
     )))
 }
 
-/// An interpolated `target:` escaped, for the targets whose runtime writes it into the tag as given. Not the Ruby family's,
-/// which escapes it as it sends: a second time would send another id.
+/// An interpolated `target:` escaped, for the targets whose runtime writes it into the tag as given. Not CRuby's or JRuby's,
+/// which escapes it as it sends: a second time would send another id. Spinel's `broadcast_action_to` does too, and is not one of these.
 pub fn lower_for_target(app: &crate::App, target: crate::build_target::BuildTarget) -> Option<crate::App> {
-    use crate::build_target::BuildTarget::{Blog, Futamura, Jruby, Roda, Ruby, Spinel};
+    use crate::build_target::BuildTarget::{Blog, Futamura, Jruby, Roda, Ruby};
+    fn written_as_given(method: &str) -> bool {
+        matches!(method, "broadcast_append_to" | "broadcast_prepend_to" | "broadcast_replace_to" | "broadcast_update_to" | "broadcast_remove_to")
+    }
     fn escape(e: &mut Expr, found: &mut bool) {
         e.node.for_each_child_mut(&mut |c| escape(c, found));
         let ExprNode::Send { method, args, .. } = &mut *e.node else { return };
-        if !method.as_str().starts_with("broadcast_") {
+        if !written_as_given(method.as_str()) {
             return;
         }
         let Some(ExprNode::Hash { entries, .. }) = args.last_mut().map(|a| &mut *a.node) else { return };
@@ -248,11 +251,11 @@ pub fn lower_for_target(app: &crate::App, target: crate::build_target::BuildTarg
         }
     }
     fn broadcasts(e: &Expr) -> bool {
-        let mut any = matches!(&*e.node, ExprNode::Send { method, .. } if method.as_str().starts_with("broadcast_"));
+        let mut any = matches!(&*e.node, ExprNode::Send { method, .. } if written_as_given(method.as_str()));
         e.node.for_each_child(&mut |c| any = any || broadcasts(c));
         any
     }
-    if matches!(target, Blog | Futamura | Jruby | Roda | Ruby | Spinel) || !app.controllers.iter().flat_map(|c| c.actions()).any(|a| broadcasts(&a.body)) {
+    if matches!(target, Blog | Futamura | Jruby | Roda | Ruby) || !app.controllers.iter().flat_map(|c| c.actions()).any(|a| broadcasts(&a.body)) {
         return None;
     }
     let mut lowered = app.clone();
