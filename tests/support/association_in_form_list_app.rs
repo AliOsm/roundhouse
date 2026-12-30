@@ -10,9 +10,11 @@ pub fn app() -> Overlay {
         .write("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\n  self.abstract_class = true\nend\n")
         .write("app/models/reader.rb", "class Reader < ApplicationRecord\nend\n")
         .write("app/models/loan.rb", "class Loan < ApplicationRecord\n  belongs_to :owner, class_name: \"Reader\"\n  has_many :cards\nend\n")
-        .write("app/models/card.rb", "class Card < ApplicationRecord\n  belongs_to :loan\nend\n")
+        .write("app/models/card.rb", "class Card < ApplicationRecord\n  belongs_to :loan, optional: true\nend\n")
         .write("app/models/billing.rb", "module Billing\n  def self.table_name_prefix\n    \"billing_\"\n  end\nend\n")
         .write("app/models/billing/invoice.rb", "class Billing::Invoice < ApplicationRecord\nend\n")
+        .write("app/models/paper.rb", "class Paper < ApplicationRecord\nend\n")
+        .write("app/models/papers/map.rb", "class Papers::Map < Paper\nend\n")
         .write("app/models/bill.rb", "class Bill < ApplicationRecord\n  belongs_to :invoice, class_name: \"Billing::Invoice\"\nend\n")
         .write("app/controllers/application_controller.rb", "class ApplicationController < ActionController::Base\nend\n")
         .write("app/controllers/loans_controller.rb", CONTROLLER)
@@ -24,6 +26,8 @@ pub const TEST: &str = "test/controllers/loans_controller_test.rb";
 
 const ROUTES: &str = r##"Rails.application.routes.draw do
   resources :billing_invoices
+  resources :papers
+  resources :papers_maps
   resources :cards
   resources :loans do
     resources :cards
@@ -55,6 +59,11 @@ const SCHEMA: &str = r##"ActiveRecord::Schema.define(version: 1) do
     t.string "name"
   end
 
+  create_table "papers" do |t|
+    t.string "name"
+    t.string "type"
+  end
+
   create_table "bills" do |t|
     t.integer "invoice_id"
   end
@@ -72,6 +81,8 @@ const CONTROLLER: &str = r##"class LoansController < ApplicationController
     loan = Loan.create!(id: 3, name: "n", owner: reader)
     @card = Card.create!(id: 7, tag1: "a", loan: loan)
     @blank = Card.new
+    @lone = Card.create!(id: 8, tag1: "l")
+    Papers::Map.create!(id: 9, name: "m")
     @other = Loan.create!(id: 4, name: "o", owner: reader)
     @bill = Bill.create!(invoice: Billing::Invoice.create!(id: 5, name: "i"))
   end
@@ -97,6 +108,10 @@ const PAGE: &str = r##"<%= form_with model: [@card.loan, @card] do |f| %><%= f.t
 <%= form_with model: [@bill.invoice] do |f| %><%= f.text_field :name %><% end %>
 <%= form_with model: [@other.cards.build(tag1: "c")] do |f| %><%= f.text_field :tag1 %><% end %><p><%= @other.cards.size %></p>
 <% if @card.loan %><%= form_with model: [Loan.create!(name: "p", owner: @card.loan.owner), @card], url: "/made" do |f| %><%= f.text_field :tag1 %><% end %><% end %><p><%= Loan.count %></p>
+<%= form_with model: [@lone.loan, @lone] do |f| %><%= f.text_field :tag1 %><% end %>
+<%= form_with model: [:admin, @lone.loan, @lone] do |f| %><%= f.text_field :tag1 %><% end %>
+<%= form_with model: [@lone.loan, Card.new] do |f| %><%= f.text_field :tag1 %><% end %>
+<%= form_with model: [Paper.find(9)], scope: :paper do |f| %><%= f.text_field :name %><% end %>
 "##;
 
 const REQUESTS: &str = r##"require "test_helper"
@@ -122,6 +137,10 @@ class LoansControllerTest < ActionDispatch::IntegrationTest
     ["/billing_invoices/5", "patch", "billing_invoice[name]", "i"],
     ["/cards", "", "card[tag1]", "c"],
     ["/made", "patch", "card[tag1]", "a"],
+    ["/cards/8", "patch", "card[tag1]", "l"],
+    ["/admin/cards/8", "patch", "card[tag1]", "l"],
+    ["/cards", "", "card[tag1]", ""],
+    ["/papers_maps/9", "patch", "paper[name]", "m"],
   ]
 
   test "the forms" do
