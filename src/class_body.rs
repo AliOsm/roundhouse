@@ -826,7 +826,7 @@ pub fn of_model(model: &Model) -> ClassBody {
         let listed = |span: Span, step: Option<MacroStep>| BodyItem::Listed { span, step };
         let statement = match item {
             ModelBodyItem::Method { method, .. } => listed(method.name_span, None),
-            ModelBodyItem::Unknown { expr, .. } if crate::lower::model_to_library::writes_class_ivar(expr) => {
+            ModelBodyItem::Unknown { expr, .. } if crate::lower::model_to_library::touches_class_ivar(expr) => {
                 BodyItem::Variable(expr.clone())
             }
             ModelBodyItem::Unknown { expr, .. } if let Some(constant) = constant_of(expr) => BodyItem::Constant(constant),

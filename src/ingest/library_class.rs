@@ -3632,11 +3632,129 @@ fn drop_followed_autoload_registrations(module: &ruby_prism::ModuleNode<'_>, met
     }
 }
 
+/// Whether a class-body statement touches the class's state and so has to
+/// run where it stands: the syntax half of `touches_class_state`, asked first
+/// because ingesting a statement records what it cannot express. A direct
+/// `@@x = …` and a call on `@@x` itself have their own rules in the walk.
+fn runs_for_state(stmt: &ruby_prism::Node<'_>) -> bool {
+    use crate::lower::model_to_library::{METHOD_BODY_CALLS, PLAIN_CALLS};
+    struct Found(bool);
+    impl<'pr> ruby_prism::Visit<'pr> for Found {
+        fn visit_def_node(&mut self, _: &ruby_prism::DefNode<'pr>) {}
+        fn visit_class_node(&mut self, _: &ruby_prism::ClassNode<'pr>) {}
+        fn visit_module_node(&mut self, _: &ruby_prism::ModuleNode<'pr>) {}
+        fn visit_singleton_class_node(&mut self, _: &ruby_prism::SingletonClassNode<'pr>) {}
+        fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
+            if !METHOD_BODY_CALLS.contains(&constant_id_str(&node.name())) {
+                return ruby_prism::visit_call_node(self, node);
+            }
+            if let Some(receiver) = node.receiver() {
+                ruby_prism::Visit::visit(self, &receiver);
+            }
+            if let Some(arguments) = node.arguments() {
+                ruby_prism::Visit::visit_arguments_node(self, &arguments);
+            }
+        }
+        fn visit_instance_variable_read_node(&mut self, _: &ruby_prism::InstanceVariableReadNode<'pr>) {
+            self.0 = true;
+        }
+        fn visit_instance_variable_write_node(&mut self, _: &ruby_prism::InstanceVariableWriteNode<'pr>) {
+            self.0 = true;
+        }
+        fn visit_instance_variable_target_node(&mut self, _: &ruby_prism::InstanceVariableTargetNode<'pr>) {
+            self.0 = true;
+        }
+        fn visit_instance_variable_operator_write_node(&mut self, _: &ruby_prism::InstanceVariableOperatorWriteNode<'pr>) {
+            self.0 = true;
+        }
+        fn visit_instance_variable_and_write_node(&mut self, _: &ruby_prism::InstanceVariableAndWriteNode<'pr>) {
+            self.0 = true;
+        }
+        fn visit_instance_variable_or_write_node(&mut self, _: &ruby_prism::InstanceVariableOrWriteNode<'pr>) {
+            self.0 = true;
+        }
+    }
+    // A definition and a macro of the class are walked by their own rules.
+    if stmt.as_def_node().is_some()
+        || stmt.as_class_node().is_some()
+        || stmt.as_module_node().is_some()
+        || stmt.as_singleton_class_node().is_some()
+        || stmt.as_constant_write_node().is_some()
+        || stmt.as_constant_path_write_node().is_some()
+        || stmt.as_class_variable_write_node().is_some()
+        || stmt.as_call_node().is_some_and(|call| match call.receiver() {
+            None => !PLAIN_CALLS.contains(&constant_id_str(&call.name())),
+            Some(r) if r.as_self_node().is_some() => !PLAIN_CALLS.contains(&constant_id_str(&call.name())),
+            Some(r) => call.block().is_none() && r.as_class_variable_read_node().is_some(),
+        })
+        || stmt.as_call_or_write_node().is_some_and(|w| w.receiver().is_some_and(|r| r.as_self_node().is_some()))
+        || stmt.as_call_and_write_node().is_some_and(|w| w.receiver().is_some_and(|r| r.as_self_node().is_some()))
+        || stmt.as_call_operator_write_node().is_some_and(|w| w.receiver().is_some_and(|r| r.as_self_node().is_some()))
+    {
+        return false;
+    }
+    let mut found = Found(false);
+    ruby_prism::Visit::visit(&mut found, stmt);
+    found.0 || refers_to_class_variable(stmt)
+}
+
+/// Keeps a statement [`runs_for_state`] picks, or reports why it cannot run
+/// where it stands. It is never dropped without one of the two.
+fn take_state_statement(
+    stmt: &ruby_prism::Node<'_>,
+    file: &str,
+    mode: DeclBodyMode,
+    body_locals: &[String],
+    out: &mut DeclBody,
+) -> IngestResult<bool> {
+    if !runs_for_state(stmt) {
+        return Ok(false);
+    }
+    let refuse = |why: &str| {
+        super::prism::push(crate::diagnostic::Diagnostic::unsupported(
+            super::util::node_span(stmt, file),
+            None,
+            "class-body statement",
+            why,
+        ));
+    };
+    if mode.is_class_side() {
+        refuse("it changes the singleton class's own state, which the emitted class does not run");
+        return Ok(true);
+    }
+    // Not the one the statement itself writes (`fill = @l << 1`).
+    let own = stmt.as_local_variable_write_node().map(|w| constant_id_str(&w.name()).to_string());
+    let others: Vec<String> = body_locals.iter().filter(|name| Some(*name) != own.as_ref()).cloned().collect();
+    if reads_local(stmt, &others) {
+        refuse("it reads a local of the class body, which the emitted class does not have");
+        return Ok(true);
+    }
+    let write = match ingest_expr(stmt, file) {
+        Ok(write) => write,
+        Err(err) => {
+            refuse(&err.to_string());
+            return Ok(true);
+        }
+    };
+    if let ExprNode::OpAssign { target: LValue::Var { .. }, value, .. } = &*write.node
+        && !is_order_safe_value(value)
+    {
+        return Err(IngestError::Unsupported {
+            file: file.into(),
+            message: "class-variable initializer with a non-literal value".into(),
+        });
+    }
+    // With the body's `@x = …` writes, or else with its `@@` initializers.
+    if crate::lower::model_to_library::touches_class_ivar(&write) {
+        out.unknown_calls.push(write);
+    } else {
+        out.variable(write);
+    }
+    Ok(true)
+}
+
 fn take_class_ivar_initializers(calls: &mut Vec<Expr>) -> Vec<Expr> {
-    calls.extract_if(.., |expr| matches!(&*expr.node,
-        ExprNode::Assign { target: LValue::Ivar { .. }, .. }
-        | ExprNode::OpAssign { target: LValue::Ivar { .. }, .. }
-    )).collect()
+    calls.extract_if(.., |expr| crate::lower::model_to_library::touches_class_ivar(expr)).collect()
 }
 
 /// Walk a class or module body, collecting `include` directives and
@@ -3806,7 +3924,7 @@ impl DeclBody {
         // Not only literals: a value that reads no class variable, ivar, local or implicit-self method sees the same constants in the emitted order, which keeps the source's (tzinfo's `@@search_path = DEFAULT_SEARCH_PATH.dup`).
         let order_independent = self.constants.iter().all(|(_, value)| is_order_safe_value(value))
             && self.ran.variables().all(|expr| match &*expr.node {
-                ExprNode::Assign { value, .. } => is_order_safe_value(value),
+                ExprNode::Assign { value, .. } | ExprNode::OpAssign { value, .. } => is_order_safe_value(value),
                 _ => is_cvar_mutation(expr),
             });
         let literal_inits = self.ran.variables().all(|expr| match &*expr.node {
@@ -3862,7 +3980,7 @@ impl DeclBody {
             _ => false,
         });
         let safe_inits = self.ran.variables().all(|expr| match &*expr.node {
-            ExprNode::Assign { value, .. } => is_order_safe_value(value),
+            ExprNode::Assign { value, .. } | ExprNode::OpAssign { value, .. } => is_order_safe_value(value),
             _ => is_cvar_mutation(expr),
         });
         // Not an ancestor whose `@@x` this body's would share: Ruby's own mixins hold none.
@@ -4747,6 +4865,10 @@ fn walk_decl_body_hosted<'pr>(
     // A module mixed in before `X = … unless defined?(X)` may hold `X` already.
     let mut mixed_in = false;
     let const_locals = constant_body_locals(&statements);
+    let body_locals: Vec<String> = statements
+        .iter()
+        .filter_map(|s| s.as_local_variable_write_node().map(|w| constant_id_str(&w.name()).to_string()))
+        .collect();
     // `extend self` closing the body (auto_html's `TagHelper`) reaches the defs above it: Ruby looks a singleton method up when it is called.
     // Those defs keep their instance form (the module may be included as well) and gain a class-method copy; the defs
     // below the line took the class-method form alone before this and still do.
@@ -4770,6 +4892,7 @@ fn walk_decl_body_hosted<'pr>(
             && !statement.as_multi_write_node().is_some_and(|write| super::multi_constants::names_constant(&write))
             && statement.as_def_node().is_none()
             && reads_local(&statement, &const_locals)
+            && !runs_for_state(&statement)
         {
             local_history.push(ingest_expr(&statement, file)?);
             continue;
@@ -4849,6 +4972,7 @@ fn walk_decl_body_hosted<'pr>(
         if statement.as_if_node().is_some() || statement.as_unless_node().is_some() {
             Visibility::reject_conditional_declaration(&statement, file)?;
             reject_conditional_accessor(&statement, file)?;
+            take_state_statement(&statement, file, mode, &body_locals, &mut out)?;
             continue;
         }
         let definition = visibility::definition(&statement).map(|d| d.as_node());
@@ -4983,15 +5107,9 @@ fn walk_decl_body_hosted<'pr>(
             }
             continue;
         }
-        // A direct write initializes this class/module object. Inside
-        // `class << self` the receiver is its singleton class instead.
-        if !mode.is_class_side()
-            && (stmt.as_instance_variable_write_node().is_some()
-                || stmt.as_instance_variable_or_write_node().is_some()
-                || stmt.as_instance_variable_and_write_node().is_some()
-                || stmt.as_instance_variable_operator_write_node().is_some())
-        {
-            out.unknown_calls.push(ingest_expr(&stmt, file)?);
+        // Whatever else names the class's state: `@x = 1`, `@l << 1`,
+        // `@@n += 1`, `3.times { @l << 1 }`.
+        if take_state_statement(&stmt, file, mode, &body_locals, &mut out)? {
             continue;
         }
         // `self.strict ||= :on`: a compound write through a class-side

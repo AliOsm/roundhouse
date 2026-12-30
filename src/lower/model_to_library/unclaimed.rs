@@ -159,6 +159,19 @@ fn calls(
         if expr.decisions & crate::expr::INHERITED_VISIBILITY != 0 {
             continue;
         }
+        // It runs where it stands (`touches_class_ivar`), without the body's locals.
+        if super::touches_class_ivar(expr) && reads_body_local(model, expr) {
+            out.push(Unclaimed {
+                span: expr.span,
+                name: "class-body statement".to_string(),
+                reason: Some("it reads a local of the class body, which the emitted class does not have".to_string()),
+            });
+            continue;
+        }
+        // Kernel's own call around the class's state runs there too (`loop do @l << 1 … end`).
+        if super::touches_class_ivar(expr) && plain_call_without_macros(expr) {
+            continue;
+        }
         // Class-scope constants — claimed by analyze::extract_const_assignments.
         if matches!(&*expr.node, ExprNode::Assign { target: LValue::Const { .. }, .. }) {
             continue;
@@ -460,6 +473,56 @@ fn calls(
         out.push(Unclaimed { span: expr.span, name: name.to_string(), reason });
     }
     out
+}
+
+/// A receiverless or `self.` call in `PLAIN_CALLS` whose block and arguments
+/// make no call that could be a macro of the class.
+fn plain_call_without_macros(statement: &crate::expr::Expr) -> bool {
+    use crate::expr::Expr;
+    fn on_class(e: &Expr) -> Option<&str> {
+        match &*e.node {
+            ExprNode::Send { recv, method, .. } if recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef)) => {
+                Some(method.as_str())
+            }
+            _ => None,
+        }
+    }
+    fn macro_inside(e: &Expr) -> bool {
+        let mut found = false;
+        e.node.for_each_child(&mut |child| {
+            found = found || on_class(child).is_some_and(|m| !super::PLAIN_CALLS.contains(&m)) || macro_inside(child);
+        });
+        found
+    }
+    on_class(statement).is_some_and(|m| super::PLAIN_CALLS.contains(&m)) && !macro_inside(statement)
+}
+
+/// Whether `statement` reads a local that another statement of the body writes.
+fn reads_body_local(model: &Model, statement: &crate::expr::Expr) -> bool {
+    use crate::expr::{Expr, LValue};
+    fn written(e: &Expr) -> Option<&crate::ident::Symbol> {
+        match &*e.node {
+            ExprNode::Assign { target: LValue::Var { name, .. }, .. } if !name.as_str().starts_with("@@") => Some(name),
+            _ => None,
+        }
+    }
+    let locals: Vec<&crate::ident::Symbol> = model
+        .body
+        .iter()
+        .filter_map(|item| match item {
+            crate::dialect::ModelBodyItem::Unknown { expr, .. } if expr.span != statement.span => written(expr),
+            _ => None,
+        })
+        .collect();
+    fn reads(e: &Expr, locals: &[&crate::ident::Symbol]) -> bool {
+        if matches!(&*e.node, ExprNode::Var { name, .. } if locals.contains(&name)) {
+            return true;
+        }
+        let mut found = false;
+        e.node.for_each_child(&mut |child| found = found || reads(child, locals));
+        found
+    }
+    !locals.is_empty() && reads(statement, &locals)
 }
 
 /// One error per unclaimed statement of every model.

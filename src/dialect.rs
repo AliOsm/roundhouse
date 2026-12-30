@@ -13,7 +13,7 @@ use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 
 use crate::effect::EffectSet;
-use crate::expr::{Expr, ExprNode, LValue, Literal};
+use crate::expr::{Expr, ExprNode, Literal};
 use crate::ident::{ClassId, Symbol, TableRef};
 use crate::span::Span;
 use crate::ty::{FnTy, Row, Ty};
@@ -1796,23 +1796,13 @@ impl LibraryClass {
         }).map(|call| call.span)
     }
 
-    /// Direct source `@ivar` / compound `@ivar` writes — the shapes that
+    /// Source statements that touch an `@ivar` (`touches_class_ivar`), which
     /// need source-ordered emission. Synthetic `mattr_*` / `cattr_*` `@@`
     /// seeds and other framework initialization stay on the partitioned
     /// path.
     pub fn has_source_ivar_initializers(&self) -> bool {
         self.ran.variables().any(|expr| {
-            !expr.span.is_synthetic()
-                && matches!(
-                    &*expr.node,
-                    ExprNode::Assign {
-                        target: LValue::Ivar { .. },
-                        ..
-                    } | ExprNode::OpAssign {
-                        target: LValue::Ivar { .. },
-                        ..
-                    }
-                )
+            !expr.span.is_synthetic() && crate::lower::model_to_library::touches_class_ivar(expr)
         })
     }
 }
