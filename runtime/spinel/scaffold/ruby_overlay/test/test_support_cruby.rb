@@ -578,6 +578,27 @@ class TestBase
   def before_setup
     nil
   end unless method_defined?(:before_setup)
+
+  # A route helper a test names as it runs (`send("edit_#{name}_url")`); one it names itself is written out.
+  def method_missing(name, *args, **options, &block)
+    path = name.to_s.delete_suffix("_url").delete_suffix("_path") + "_path"
+    return super unless name.end_with?("_url", "_path") && RouteHelpers.respond_to?(path)
+    path = options.empty? ? RouteHelpers.public_send(path, *args) : RouteHelpers.public_send(path, *args, **options)
+    name.end_with?("_url") ? ActionView::ViewHelpers.url_for_path(path) : path
+  end
+
+  def respond_to_missing?(name, include_private = false)
+    name = name.to_s
+    (name.end_with?("_url", "_path") && RouteHelpers.respond_to?(name.delete_suffix("_url").delete_suffix("_path") + "_path")) || super
+  end
+
+  private
+
+  # The shared harness fails with a String alone, as Spinel has no `Minitest::Assertion`; a test may expect one.
+  def raise(*args, **options)
+    return super unless args.length == 1 && args[0].is_a?(String) && caller_locations(1, 1).first&.path.to_s.end_with?("test/test_helper.rb")
+    super(Minitest::Assertion, args[0], caller(1))
+  end
 end
 
 module RoundhouseAfterTeardown
