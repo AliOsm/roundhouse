@@ -1206,6 +1206,10 @@ mod before_action_return;
 mod sti_global_id;
 #[path = "emit_and_run/sti_has_many.rs"]
 mod sti_has_many;
+#[path = "support/sti_nested_attributes_app.rs"]
+mod sti_nested_attributes_app;
+#[path = "emit_and_run/sti_nested_attributes.rs"]
+mod sti_nested_attributes;
 #[path = "support/sti_repeated_app.rs"]
 mod sti_repeated_app;
 #[path = "emit_and_run/sti_repeated.rs"]

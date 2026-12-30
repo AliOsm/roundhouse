@@ -30,6 +30,8 @@
 //! the subclass's precedes ([`hooked_before`]).
 //!
 //! So does a `scope`: called on the subclass, a model's scope is limited to the subclass's rows (`lower::sti_scope`).
+//! An `accepts_nested_attributes_for` follows the subclass's `has_many` or `has_one` it names, for `nested_attributes::expand`
+//! to write there; the subclass's own `<name>_attributes=` still answers first, and its `super` finds that one.
 //! Neither for a table with no `type`, where a row does not say which class it is.
 //! One that names a constant or a class method of the subclass's own stays reported, as the model has neither.
 
@@ -52,6 +54,8 @@ pub(super) struct Harvested {
     presence: Vec<(Symbol, crate::dialect::Validation)>,
     /// Each `scope`, and its call's source offsets.
     scopes: Vec<(ModelBodyItem, (u32, u32))>,
+    /// Each `accepts_nested_attributes_for`, the associations it names, and its call's source offsets.
+    nested: Vec<(ModelBodyItem, Vec<Symbol>, (u32, u32))>,
     guard: Expr,
     hooks: Hooks,
     calls: Vec<(u32, u32)>,
@@ -80,23 +84,35 @@ pub(super) fn harvest(source: &[u8], file: &str) -> Vec<Harvested> {
             // Its declarations stay where they are, but a hook of a subclass's reopening runs with the others.
             let hooks = Hooks::of(&stmts, file);
             if !hooks.destroy.is_empty() || !hooks.mixins.is_empty() {
-                out.push(Harvested { class: id, items: vec![], presence: vec![], scopes: vec![], guard, hooks, calls: vec![], guards: vec![] });
+                out.push(Harvested { class: id, items: vec![], presence: vec![], scopes: vec![], nested: vec![], guard, hooks, calls: vec![], guards: vec![] });
             }
             continue;
         }
         let mut items = Vec::new();
         let mut presence = Vec::new();
         let mut scopes = Vec::new();
+        let mut nested = Vec::new();
         let own = own_names(&stmts);
         let mut calls = Vec::new();
         let mut guards = Vec::new();
         for stmt in &stmts {
             let Some(call) = stmt.as_call_node() else { continue };
             let method = constant_id_str(&call.name());
+            let (start, end) = (stmt.location().start_offset(), stmt.location().end_offset());
+            if call.receiver().is_none() && method == "accepts_nested_attributes_for" {
+                let read = super::model::ingest_model_body_items(stmt, &id, file, Vec::new(), None, &consts).ok();
+                if let Some([item @ ModelBodyItem::Unknown { expr, .. }]) = read.as_deref()
+                    && let Some(names) = super::nested_attributes::moved_names(expr)
+                    && !names_any(expr, &own)
+                    && !saves_ahead(&stmts, start)
+                {
+                    nested.push((item.clone(), names, (start as u32, end as u32)));
+                }
+                continue;
+            }
             if call.receiver().is_some() || !DECLARATIONS.contains(&method) {
                 continue;
             }
-            let (start, end) = (stmt.location().start_offset(), stmt.location().end_offset());
             let got = if method == "validates_with" {
                 if has_condition(&call) {
                     continue;
@@ -151,7 +167,7 @@ pub(super) fn harvest(source: &[u8], file: &str) -> Vec<Harvested> {
             let items = items.into_iter().map(|item| guarded(item, &guard)).collect();
             let file_id = super::sources::file_id(file).0;
             let guards = guards.into_iter().filter(|g| calls.iter().any(|(s, _)| s == g)).map(|g| (file_id, g)).collect();
-            out.push(Harvested { class: id, items, presence, scopes, guard, hooks: hooks.clone(), calls, guards });
+            out.push(Harvested { class: id, items, presence, scopes, nested, guard, hooks: hooks.clone(), calls, guards });
         }
     }
     out
@@ -362,6 +378,16 @@ fn keyed_apart(app: &App, class: &ClassId, model: &crate::dialect::Model) -> boo
         || app.library_classes.iter().filter(|lc| lc.name == *class || descends(app, class, &lc.name)).any(|lc| lc.methods().any(names) || lc.calls().any(constrains))
 }
 
+/// Whether a callback of the class's own, or a module that may bring one, stands ahead of `at`: the model runs all of its
+/// callbacks before a subclass's, and Rails would run this one's save after that.
+fn saves_ahead(stmts: &[ruby_prism::Node<'_>], at: usize) -> bool {
+    stmts.iter().filter(|stmt| stmt.location().start_offset() < at).filter_map(|stmt| stmt.as_call_node()).any(|call| {
+        let name = constant_id_str(&call.name());
+        matches!(name, "include" | "extend" | "prepend" | "set_callback")
+            || ["before_", "after_", "around_"].iter().any(|when| name.starts_with(when)) && !name.ends_with("_destroy")
+    })
+}
+
 /// Whether `class` has `ancestor` above it.
 fn descends(app: &App, class: &ClassId, ancestor: &ClassId) -> bool {
     let mut at = class.0.to_string();
@@ -457,6 +483,14 @@ pub(super) fn apply(
     }
     keep_repeated(app, &mut placed, required_by_default);
     decline_shared_names(app, &mut placed);
+    for (_, i, h) in &mut placed {
+        // Rails' generated writer of the subclass stands below one the model writes; moved, the two would be one method.
+        let written = |name: &Symbol| app.models[*i].methods().any(|m| m.name.as_str() == format!("{name}_attributes="));
+        let moved = |name: &Symbol| h.items.iter().any(|item| matches!(item, ModelBodyItem::Association { assoc: assoc @ (Association::HasMany { .. } | Association::HasOne { .. }), .. } if assoc.name() == name));
+        let keep: Vec<bool> = h.nested.iter().map(|(_, names, _)| names.iter().all(|name| moved(name) && !written(name))).collect();
+        let mut keep = keep.into_iter();
+        h.nested.retain(|_| keep.next().unwrap_or(false));
+    }
     for (_, i, mut h) in placed {
         require_parents(&mut h, required_by_default);
         limit_dependents(&mut h, &mut app.models[i]);
@@ -485,6 +519,10 @@ pub(super) fn apply(
         app.models[i].body.extend(h.items);
         for (scope, call) in h.scopes {
             app.models[i].body.push(scope);
+            h.calls.push(call);
+        }
+        for (item, _, call) in h.nested {
+            app.models[i].body.push(item);
             h.calls.push(call);
         }
         for key in h.guards {
