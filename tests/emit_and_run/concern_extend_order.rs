@@ -39,6 +39,24 @@ module Hooked
   end
 end
 
+module Deep
+  extend ActiveSupport::Concern
+
+  included do
+    extend Loud
+  end
+end
+
+module Over
+  extend ActiveSupport::Concern
+  include Deep
+
+  class_methods do
+    def shout = "over"
+    def whisper = "whisper"
+  end
+end
+
 module Quiet
   def hush = "quiet"
 end
@@ -48,7 +66,7 @@ end
 #[test]
 fn an_extended_module_and_a_concerns_class_methods_answer_in_rubys_order() {
     let mut app = real_blog();
-    for name in ["Loud", "Louder", "Outer", "Conc", "Hooked", "Quiet"] {
+    for name in ["Loud", "Louder", "Outer", "Conc", "Hooked", "Deep", "Over", "Quiet"] {
         app = app.write(&format!("app/models/concerns/{}.rb", name.to_lowercase()), &module_of(name));
     }
     let cases = [
@@ -59,6 +77,9 @@ fn an_extended_module_and_a_concerns_class_methods_answer_in_rubys_order() {
         ("Twice", "  include Conc\n  include Outer\n  extend Louder\n", "loud, outer, concern"),
         ("Own", "  include Conc\n  extend Louder\n  def self.shout = \"own, \" + super\n", "own, loud, concern"),
         ("Selfdot", "  include Conc\n  self.extend Loud\n", "loud"),
+        ("Dependency", "  include Over\n", "over"),
+        ("Dependencyunder", "  include Over\n  extend Loud\n", "loud"),
+        ("Shadowed", "  class Conc\n    X = 1\n  end\n  include ::Conc\n  extend Loud\n", "loud"),
         ("Unrelated", "  include Conc\n  extend Quiet\n", "concern"),
     ];
     let mut script = String::from("wrong = []\n");
@@ -100,5 +121,19 @@ fn a_clash_leaves_the_other_class_methods_as_they_were() {
         .write("app/models/ordered.rb", "class Ordered\n  include Tags\n  @limit = 2\n  noted\n  @limit = 3\n  noted\n  extend Loud\nend\n")
         .edit("app/models/article.rb", "class Article < ApplicationRecord\n", "class Article < ApplicationRecord\n  include Tags\n  extend Loud\n  tagged :extra_comments\n")
         .run_ruby("got = [Ordered.shout, Ordered.notes, Article.shout, Article.new.respond_to?(:extra_comments)]\nraise got.inspect unless got == ['loud', [2, 3], 'loud', true]\n")
+        .assert_passes();
+}
+
+/// What one includer has overridden is not in the ancestors of another, whose copy would reach it by `super`.
+#[test]
+fn includers_with_other_clashes_do_not_share_a_module() {
+    real_blog()
+        .write("app/models/concerns/pair.rb", "module Pair\n  extend ActiveSupport::Concern\n\n  class_methods do\n    def one = \"pair one\"\n    def two = \"pair, \" + super\n  end\nend\n")
+        .write("app/models/concerns/has_one_name.rb", "module HasOneName\n  def one = \"first\"\nend\n")
+        .write("app/models/concerns/has_two_name.rb", "module HasTwoName\n  def two = \"second, \" + super\nend\n")
+        .write("app/models/pair_base.rb", "class PairBase\n  def self.two = \"base\"\nend\n")
+        .write("app/models/pair_a.rb", "class PairA < PairBase\n  include Pair\n  extend HasOneName\nend\n")
+        .write("app/models/pair_b.rb", "class PairB < PairBase\n  include Pair\n  extend HasTwoName\nend\n")
+        .run_ruby("got = [PairA.one, PairA.two, PairB.one, PairB.two]\nraise got.inspect unless got == ['first', 'pair, base', 'pair one', 'second, pair, base']\n")
         .assert_passes();
 }

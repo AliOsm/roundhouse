@@ -19,8 +19,12 @@ use crate::span::Span;
 
 use super::lexical_constants::LexicalConstants;
 
-/// What each module of the app gives a class that extends it.
-pub(super) struct AppModules(HashMap<ClassId, HashSet<Symbol>>);
+pub(super) struct AppModules {
+    /// What each module of the app gives a class that extends it.
+    given: HashMap<ClassId, HashSet<Symbol>>,
+    /// Each `included do`, and the Concern it is of.
+    blocks: Vec<(Span, ClassId)>,
+}
 
 impl AppModules {
     pub(super) fn of(classes: &[LibraryClass]) -> Self {
@@ -34,28 +38,38 @@ impl AppModules {
             let ancestors = graph.ancestors(vec![vec![name.clone()]], &HashSet::default());
             (name.clone(), ancestors.iter().filter_map(|a| own.get(a)).flatten().map(|&m| m.clone()).collect())
         });
-        Self(given.collect())
+        let modules: HashSet<&ClassId> = classes.iter().filter(|c| c.is_module).map(|c| &c.name).collect();
+        let blocks = modules.into_iter().flat_map(|module| {
+            super::included_blocks::block_spans(classes, module, "included").into_iter().map(|span| (span, module.clone()))
+        });
+        Self { given: given.collect(), blocks: blocks.collect() }
     }
 
-    /// The names of `methods` that a module `calls`, in the body of `owner`, extend also defines.
+    /// The names of `methods`, each with its Concern, that a module `calls`, in the body of `owner`, extend also defines.
+    /// Not one a Concern's `included do` extends, where a Concern that `brings` that one defines the name: ActiveSupport
+    /// extends its class methods after that block, so its copy answers first.
     pub(super) fn overridden<'a, 'm>(
         &self,
         owner: &ClassId,
         calls: impl Iterator<Item = &'a Expr>,
-        methods: impl Iterator<Item = &'m MethodDef>,
+        methods: &[(&'m ClassId, &'m MethodDef)],
+        brings: impl Fn(&ClassId, &ClassId) -> bool,
     ) -> HashSet<Symbol> {
         let scope: Vec<&str> = owner.0.as_str().split("::").collect();
-        // Each name as Ruby looks it up: from the class outward.
-        let extended: Vec<&HashSet<Symbol>> = calls
-            .flat_map(|call| mixed_in(call, "extend"))
-            .filter_map(|written| {
-                (0..=scope.len()).rev().find_map(|n| {
-                    let path = scope[..n].iter().copied().chain([written.0.as_str()]).collect::<Vec<_>>().join("::");
-                    self.0.get(&ClassId(Symbol::from(path)))
-                })
-            })
-            .collect();
-        methods.filter(|m| extended.iter().any(|names| names.contains(&m.name))).map(|m| m.name.clone()).collect()
+        let mut overridden = HashSet::default();
+        for (call, written) in calls.flat_map(|call| mixed_in(call, "extend").map(move |written| (call, written))) {
+            // Each name as Ruby looks it up: from the class outward.
+            let names = (0..=scope.len()).rev().find_map(|n| {
+                let path = scope[..n].iter().copied().chain([written.0.as_str()]).collect::<Vec<_>>().join("::");
+                self.given.get(&ClassId(Symbol::from(path)))
+            });
+            let Some(names) = names else { continue };
+            let from = self.blocks.iter().find(|(block, _)| block.contains(call.span)).map(|(_, concern)| concern);
+            let extends_later = |concern: &ClassId| from.is_some_and(|from| from != concern && brings(concern, from));
+            let kept: HashSet<&Symbol> = methods.iter().filter(|(concern, _)| extends_later(concern)).map(|(_, m)| &m.name).collect();
+            overridden.extend(methods.iter().map(|(_, m)| &m.name).filter(|name| names.contains(*name) && !kept.contains(name)).cloned());
+        }
+        overridden
     }
 }
 
@@ -75,31 +89,55 @@ pub(super) fn mixed_in<'a>(call: &'a Expr, mixin: &'a str) -> impl Iterator<Item
     })
 }
 
-/// Writes `extend concern::OverriddenClassMethods` ahead of the `include` that `brings` the Concern.
-pub(super) fn extend_in_model(model: &mut Model, concern: &ClassId, brings: impl Fn(&ClassId) -> bool) {
+/// The modules made of each Concern's class methods: one for each set of names an includer has overridden. Not one for
+/// all: an includer that copies a name would find it there again by `super`.
+#[derive(Default)]
+pub(super) struct OverriddenModules(HashMap<ClassId, Vec<HashSet<Symbol>>>);
+
+impl OverriddenModules {
+    /// The module that holds `names` of `concern`.
+    pub(super) fn module(&mut self, concern: &ClassId, names: HashSet<Symbol>) -> ClassId {
+        let sets = self.0.entry(concern.clone()).or_default();
+        let index = sets.iter().position(|set| *set == names).unwrap_or_else(|| {
+            sets.push(names);
+            sets.len() - 1
+        });
+        module_name(concern, index)
+    }
+
+    /// Each Concern, with the name of a module made of it and the methods that one holds.
+    pub(super) fn into_modules(self) -> impl Iterator<Item = (ClassId, ClassId, HashSet<Symbol>)> {
+        self.0.into_iter().flat_map(|(concern, sets)| {
+            sets.into_iter().enumerate().map(move |(index, names)| (concern.clone(), module_name(&concern, index), names))
+        })
+    }
+}
+
+/// Writes `extend module` ahead of the `include` that `brings` its Concern.
+pub(super) fn extend_in_model(model: &mut Model, module: &ClassId, brings: impl Fn(&ClassId) -> bool) {
     let include = model.body.iter().enumerate().find_map(|(i, item)| match item {
         ModelBodyItem::Unknown { expr, .. } if mixed_in(expr, "include").any(|m| brings(&m)) => Some((i, expr.span)),
         _ => None,
     });
     let (at, span) = include.unwrap_or((model.body.len(), Span::synthetic()));
-    let item = ModelBodyItem::Unknown { expr: extend_call(concern, span), leading_comments: Vec::new(), leading_blank_line: false };
+    let item = ModelBodyItem::Unknown { expr: extend_call(module, span), leading_comments: Vec::new(), leading_blank_line: false };
     model.body.insert(at, item);
 }
 
 /// [`extend_in_model`], for a plain class.
-pub(super) fn extend_in_class(class: &mut LibraryClass, concern: &ClassId, brings: impl Fn(&ClassId) -> bool) {
+pub(super) fn extend_in_class(class: &mut LibraryClass, module: &ClassId, brings: impl Fn(&ClassId) -> bool) {
     let there = |s: &crate::class_body::BodyStatement| s.include().is_some_and(|include| brings(&include.module));
     let span = class.ran.statements().iter().find(|s| there(s)).map_or(Span::synthetic(), |s| s.span());
-    class.ran.insert_call_before(extend_call(concern, span), there);
+    class.ran.insert_call_before(extend_call(module, span), there);
 }
 
 /// The module those `extend`s name. Not `ClassMethods`, which in Rails holds all of the Concern's.
 pub(super) fn overridden_module<'a>(
-    concern: &ClassId,
+    name: ClassId,
     methods: impl Iterator<Item = &'a MethodDef>,
     constants: &LexicalConstants,
 ) -> LibraryClass {
-    let mut module = LibraryClass::new(module_name(concern));
+    let mut module = LibraryClass::new(name);
     module.is_module = true;
     for method in methods {
         let mut method = super::app::concern_class_method_copy(method, constants);
@@ -110,12 +148,14 @@ pub(super) fn overridden_module<'a>(
     module
 }
 
-fn module_name(concern: &ClassId) -> ClassId {
-    ClassId(Symbol::from(format!("{}::OverriddenClassMethods", concern.0.as_str())))
+fn module_name(concern: &ClassId, index: usize) -> ClassId {
+    let number = if index == 0 { String::new() } else { (index + 1).to_string() };
+    ClassId(Symbol::from(format!("{}::OverriddenClassMethods{number}", concern.0.as_str())))
 }
 
-fn extend_call(concern: &ClassId, span: Span) -> Expr {
-    let path = module_name(concern).0.as_str().split("::").map(Symbol::from).collect();
+fn extend_call(module: &ClassId, span: Span) -> Expr {
+    // Not from the class outward: a constant of its own may have the Concern's name.
+    let path = std::iter::once(Symbol::from("")).chain(module.0.as_str().split("::").map(Symbol::from)).collect();
     let mut module = Expr::new(span, ExprNode::Const { path });
     module.decisions |= crate::expr::GENERATED_CONST_REF;
     Expr::new(span, ExprNode::Send { recv: None, method: Symbol::from("extend"), args: vec![module], block: None, parenthesized: false })
