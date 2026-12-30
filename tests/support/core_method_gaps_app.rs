@@ -35,6 +35,10 @@ const LOAN: &str = r##"class Loan < ApplicationRecord
     pluck(:reader).intersection(names)
   end
 
+  def self.sorted_readers_in(names)
+    order(:id).readers_in(names)
+  end
+
   def self.last_first
     out = []
     order(:id).group_by(&:reader).reverse_each { |reader, loans| out << "#{reader}#{loans.size}" }
@@ -43,12 +47,16 @@ const LOAN: &str = r##"class Loan < ApplicationRecord
 
   def self.links(text)
     spans = []
-    text.scan(URI::DEFAULT_PARSER.make_regexp(%w[http https])) do
+    text.scan(%r{https?://[a-z./]+}) do
       from = Regexp.last_match.begin(0)
       to = Regexp.last_match.end(0)
       spans << text[from...to]
     end
     spans
+  end
+
+  def self.link?(text)
+    URI::DEFAULT_PARSER.make_regexp(%w[http https]).match?(text)
   end
 
   def due_by(latest)
@@ -77,7 +85,7 @@ class LoanTest < ActionDispatch::IntegrationTest
 
   test "sets of an array keep the first list's order" do
     ["cy", "ann", nil, "ann", "bob"].each { |name| Loan.create!(reader: name) }
-    assert_equal ["ann", nil], Loan.order(:id).readers_in([nil, "ann"])
+    assert_equal ["ann", nil], Loan.sorted_readers_in([nil, "ann"])
     assert_equal ["cy", nil, "bob"], Loan.order(:id).pluck(:reader).difference(["ann"])
     assert_equal ["b", "a", "c"], ["b", "a", "b"].union(["c", "a"])
     assert_equal ["b"], ["b", "a", "b"].intersection(["b", "c"], ["b"])
@@ -105,6 +113,8 @@ class LoanTest < ActionDispatch::IntegrationTest
   test "a match says where it stands" do
     assert_equal ["http://a.example/x", "https://b.example"], Loan.links("日 http://a.example/x and https://b.example !")
     assert_equal [], Loan.links("none")
+    assert Loan.link?("at https://b.example")
+    assert_not Loan.link?("ftp://b.example")
   end
 
   test "permitted parameters take an optional hash" do
