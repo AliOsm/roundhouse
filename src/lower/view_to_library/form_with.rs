@@ -2537,6 +2537,9 @@ fn scoped_record_form(model: &Expr) -> Option<(Expr, String, String)> {
         };
         prefix_parts.push(value.as_str().to_string());
     }
+    if crate::ingest::form_record_lists::held(record) {
+        return None;
+    }
     let record_name = match &*record.node {
         ExprNode::Var { name, .. } | ExprNode::Ivar { name } => name.as_str().to_string(),
         ExprNode::Send { recv: None, method, args, block: None, .. } if args.is_empty() => {
@@ -2562,7 +2565,9 @@ fn nested_resource_form(
     let ExprNode::Array { elements, .. } = &*model.node else {
         return None;
     };
-    if elements.len() < 2 {
+    // A held element is named by its model alone, where any other local's name may tell it.
+    let held = crate::ingest::form_record_lists::held;
+    if elements.len() < 2 && !elements.iter().any(held) || elements.iter().any(|e| held(e) && !is_known_model_record(e, ctx)) {
         return None;
     }
     let (child, prefix) = elements.split_last()?;
@@ -2596,7 +2601,7 @@ fn nested_resource_form(
     }
     // Scope symbols alone are `scoped_record_form`'s, where the record is a name.
     let named = match &*child.node {
-        ExprNode::Var { name, .. } => !name.as_str().starts_with(crate::ingest::form_record_lists::HELD_ELEMENT),
+        ExprNode::Var { .. } => !held(child),
         ExprNode::Ivar { .. } => true,
         ExprNode::Send { recv: None, args, block: None, .. } => args.is_empty(),
         _ => false,
@@ -2604,7 +2609,7 @@ fn nested_resource_form(
     if parents.is_empty() && named {
         return None;
     }
-    let prefix_name = parts.join("_");
+    let prefix_name: String = parts.iter().map(|part| format!("{part}_")).collect();
 
     // `Class.new(...)`, by definition not persisted: the nested collection path with method :post.
     let constructed = match &*child.node {
@@ -2629,7 +2634,7 @@ fn nested_resource_form(
     let key = |e: Expr, singular: &str| send(Some(e), if ctx.slug_models.contains(singular) { "to_param" } else { "id" }, Vec::new(), None, false);
     let parent_keys: Vec<Expr> = parents.iter().map(|(e, singular)| key(e.clone(), singular)).collect();
     // RouteHelpers.<prefix>_<child collection>_path(parent.id, ...)
-    let collection_name = format!("{prefix_name}_{child_collection}_path");
+    let collection_name = format!("{prefix_name}{child_collection}_path");
     let action = send(Some(route_helpers()), &collection_name, parent_keys.clone(), None, true);
 
     if constructed.is_some() {
@@ -2638,7 +2643,7 @@ fn nested_resource_form(
     // Not the child again: the form binds it to `record` first, and a `comments.build` read three times builds three.
     let read = Expr::new(Span::synthetic(), ExprNode::Var { id: VarId(0), name: Symbol::from(record) });
     let persisted = send(Some(read.clone()), "persisted?", Vec::new(), None, false);
-    let member_name = format!("{prefix_name}_{child_singular}_path");
+    let member_name = format!("{prefix_name}{child_singular}_path");
     let mut member_args = parent_keys;
     member_args.push(key(read, &child_singular));
     let member = send(Some(route_helpers()), &member_name, member_args, None, true);

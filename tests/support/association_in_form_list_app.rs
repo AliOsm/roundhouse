@@ -23,6 +23,8 @@ pub fn app() -> Overlay {
 pub const TEST: &str = "test/controllers/loans_controller_test.rb";
 
 const ROUTES: &str = r##"Rails.application.routes.draw do
+  resources :billing_invoices
+  resources :cards
   resources :loans do
     resources :cards
   end
@@ -91,6 +93,10 @@ const PAGE: &str = r##"<%= form_with model: [@card.loan, @card] do |f| %><%= f.t
 <%= form_with model: [:admin, Card.new] do |f| %><%= f.text_field :tag1 %><% end %>
 <%= form_with model: [@other] do |f| %><%= f.text_field :name %><% end %>
 <%= form_for [@blank], url: "/made" do |f| %><%= f.text_field :tag1 %><% end %>
+<%= form_with model: [@card.loan], url: "/made" do |f| %><%= f.text_field :name %><% end %>
+<%= form_with model: [@bill.invoice] do |f| %><%= f.text_field :name %><% end %>
+<%= form_with model: [@other.cards.build(tag1: "c")] do |f| %><%= f.text_field :tag1 %><% end %><p><%= @other.cards.size %></p>
+<% if @card.loan %><%= form_with model: [Loan.create!(name: "p", owner: @card.loan.owner), @card], url: "/made" do |f| %><%= f.text_field :tag1 %><% end %><% end %><p><%= Loan.count %></p>
 "##;
 
 const REQUESTS: &str = r##"require "test_helper"
@@ -112,6 +118,10 @@ class LoansControllerTest < ActionDispatch::IntegrationTest
     ["/admin/cards", "", "card[tag1]", ""],
     ["/loans/4", "patch", "loan[name]", "o"],
     ["/made", "", "card[tag1]", ""],
+    ["/made", "patch", "loan[name]", "o"],
+    ["/billing_invoices/5", "patch", "billing_invoice[name]", "i"],
+    ["/cards", "", "card[tag1]", "c"],
+    ["/made", "patch", "card[tag1]", "a"],
   ]
 
   test "the forms" do
@@ -123,7 +133,7 @@ class LoansControllerTest < ActionDispatch::IntegrationTest
       [form[/action="([^"]*)"/, 1].to_s, verb[/value="([^"]*)"/, 1].to_s, field[/name="([^"]*)"/, 1].to_s, field[/value="([^"]*)"/, 1].to_s]
     end
     assert_equal WANT, forms
-    assert_includes response.body, "<p>1</p>"
+    assert_equal %w[1 2 3], response.body.scan(/<p>(\d+)<\/p>/).flatten
   end
 end
 "##;
