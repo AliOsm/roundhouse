@@ -6894,6 +6894,9 @@ pub(crate) fn partial_record_ty(
     use crate::ty::Ty;
     let by_dir = record_arg_ty(dir, is_layout, known_models);
     let Ty::Class { id: dir_model, .. } = &by_dir else { return by_dir };
+    if app.views.iter().any(|v| v.name == *view && v.any_record) {
+        return Ty::Untyped;
+    }
     // Not where the local is named for that model too: the render sites' types hold only the last site's.
     if ivar_ty(arg, known_models) == by_dir {
         return by_dir;

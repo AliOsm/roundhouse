@@ -77,6 +77,8 @@ struct Records<'a> {
     streams: Partials,
     /// The HTML templates that read nothing of a controller's, by the path a render names.
     alone: HashMap<String, (String, Symbol)>,
+    /// The partials a call here hands something else under their record's name.
+    loose: std::cell::RefCell<crate::det::HashSet<(String, String)>>,
     /// Every method the app defines: a call of one of these names on a receiver of no known type may be the app's own.
     own: crate::det::HashSet<Symbol>,
 }
@@ -93,7 +95,7 @@ pub(super) fn apply(app: &mut App) -> Vec<Diagnostic> {
     let (streams, pages): (Vec<_>, Vec<_>) = app.views.iter().cloned().partition(|v| v.format.as_str() == "turbo_stream");
     let contracts = |views: &[crate::dialect::View]| crate::lower::view_to_library::partial_call_contracts(views, &app.controllers, &app.library_classes, &app.models);
     let (partials, streams) = (contracts(&pages), contracts(&streams));
-    let records = Records { models: classes.iter().map(|c| (c.name.0.as_str(), Kind::of_class(c))).chain(owners.iter().map(|m| (m.name.0.as_str(), Kind::of_model(m)))).collect(), partials, streams, own: own_methods(app), alone: templates_alone(app) };
+    let records = Records { models: classes.iter().map(|c| (c.name.0.as_str(), Kind::of_class(c))).chain(owners.iter().map(|m| (m.name.0.as_str(), Kind::of_model(m)))).collect(), partials, streams, own: own_methods(app), alone: templates_alone(app), loose: Default::default() };
     for model in &mut app.models {
         let owner = records.models.get(model.name.0.as_str());
         for item in &mut model.body {
@@ -134,7 +136,14 @@ pub(super) fn apply(app: &mut App) -> Vec<Diagnostic> {
         records.rewrite(body, None);
     });
     let after = given(app);
+    let loose = records.loose.take();
     keep_locals(app, &before, &after);
+    for view in &mut app.views {
+        view.any_record = view.name.as_str().rsplit_once('/').is_some_and(|(dir, base)| {
+            let stem = base.split('.').next().unwrap_or(base);
+            stem.starts_with('_') && loose.contains(&(crate::naming::camelize_path(&snake_case(dir)), stem.trim_start_matches('_').to_string()))
+        });
+    }
     left
 }
 
@@ -626,8 +635,15 @@ impl<'a> Records<'a> {
         // Rails looks for a Turbo Stream template where the call renders the stream itself, and for HTML otherwise.
         let partials = if stream { &self.streams } else { &self.partials };
         // Not one that reads a controller's `@…`: there is no request here to answer it.
-        if !partials.get(&at)?.closure.is_empty() {
+        let contract = partials.get(&at)?;
+        if !contract.closure.is_empty() {
             return None;
+        }
+        let plain = |v: &Expr| {
+            matches!(&*v.node, ExprNode::Lit { value } if !matches!(value, Literal::Nil)) || matches!(&*v.node, ExprNode::StringInterp { .. }) || matches!(v.ty, Some(Ty::Str | Ty::Sym | Ty::Int))
+        };
+        if given.iter().any(|(k, v)| k.as_str() == contract.record && plain(v)) {
+            self.loose.borrow_mut().insert(at.clone());
         }
         let mut view = crate::lower::controller_to_library::rewrites::partial_view_call_with_record(path, &given, None, None, partials, None, span)?;
         if stream && let ExprNode::Send { method, .. } = &mut *view.node {

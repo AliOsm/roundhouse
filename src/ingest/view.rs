@@ -149,6 +149,7 @@ pub fn ingest_template(
         name: Symbol::from(name),
         analysis_only: false,
         broadcast_locals: Vec::new(),
+        any_record: false,
         jbuilder: false,
         format: Symbol::from(format),
         locals: Row::closed(),

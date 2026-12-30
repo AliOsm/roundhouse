@@ -29,12 +29,19 @@ pub fn overlay() -> emit_and_run::Overlay {
     Turbo::StreamsChannel.broadcast_stream_to "c", content: "<i>j</i>"
   end
 
+  # A String where the partial of the model's directory takes its record.
+  def self.of_no_record(article)
+    Turbo::StreamsChannel.broadcast_replace_to "n", target: "t", partial: "articles/name", locals: { article: "text <" }
+    article.broadcast_replace_to "n", partial: "articles/name"
+  end
+
   def self.page
     ApplicationController.render("pages/plain", layout: false)
   end
 end
 "##,
         )
+        .write("app/views/articles/_name.html.erb", "<b><%= article.respond_to?(:title) ? article.title : article %></b>\n")
         .write("app/views/pages/plain.html.erb", "<p>plain</p>\n")
         .write("app/views/pages/_both.html.erb", "<b><%= article.title %><%= mark %></b>\n")
         .write("app/views/pages/_both.turbo_stream.erb", "<%= turbo_stream.remove article %><i><%= mark %></i>\n")
@@ -72,6 +79,15 @@ class FormsTest < ActionCable::Channel::TestCase
     ], sent("c")
     assert_equal [%(<turbo-stream action="append" targets=".t"><template><b>#{article.title}f</b>\n</template></turbo-stream>)],
       sent("#{article.to_gid_param}:part")
+  end
+
+  test "something that is no record" do
+    article = articles(:one)
+    Forms.of_no_record(article)
+    assert_equal [
+      %(<turbo-stream action="replace" target="t"><template><b>text &lt;</b>\n</template></turbo-stream>),
+      %(<turbo-stream action="replace" target="article_#{article.id}"><template><b>#{article.title}</b>\n</template></turbo-stream>)
+    ], sent("n")
   end
 
   test "a page with no layout" do
